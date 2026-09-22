@@ -137,15 +137,7 @@ pub fn languageId(path: []const u8) []const u8 {
     return "";
 }
 
-/// Last component of a path, tolerating both separators and the
-/// `host:/path` spec form (same rule as editor/syntax.zig's).
-pub fn basenameOf(path: []const u8) []const u8 {
-    var start: usize = 0;
-    for (path, 0..) |ch, i| {
-        if (ch == '/' or ch == '\\' or ch == ':') start = i + 1;
-    }
-    return path[start..];
-}
+const basenameOf = @import("../util/pathz.zig").basenameAny;
 
 /// Directory part of an absolute path ("/" for a top-level file).
 pub fn dirnameOf(path: []const u8) []const u8 {

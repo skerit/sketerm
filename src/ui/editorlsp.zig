@@ -2396,7 +2396,7 @@ pub const Manager = struct {
         const path = (servers.uriToPath(self.alloc, uri) catch return) orelse return;
         defer self.alloc.free(path);
         const spec = self.specForConnPath(cn, path) orelse return;
-        const base = servers.basenameOf(path);
+        const base = @import("../util/pathz.zig").basenameAny(path);
         const label = std.fmt.allocPrint(self.alloc, "{s}:{d}", .{ base, rng.start.line + 1 }) catch {
             self.alloc.free(spec);
             return;
@@ -3997,14 +3997,6 @@ pub const Manager = struct {
         }
     }
 
-    pub fn popupOpen(self: *const Manager) bool {
-        return self.list.open;
-    }
-
-    pub fn hoverOpen(self: *const Manager) bool {
-        return self.hover.open;
-    }
-
     /// Narrow `shown` to the labels matching the typed filter.
     ///
     /// The MATCHER is the shared `suggest.subsequenceMatch` — this file
@@ -4219,10 +4211,6 @@ pub const Manager = struct {
         if (!self.sig.open) return;
         self.sig.open = false;
         if (self.sig.popover) |p| c.gtk_popover_popdown(@ptrCast(p));
-    }
-
-    pub fn signatureOpen(self: *const Manager) bool {
-        return self.sig.open;
     }
 
     pub fn closeHover(self: *Manager) void {

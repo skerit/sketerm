@@ -99,6 +99,24 @@ pub fn removeTree(path: []const u8) void {
     _ = c.rmdir(zpath);
 }
 
+/// Last component of a path or host-qualified spec, splitting on `/`,
+/// `\` and `:`; unlike `std.fs.path.basename` it never depends on the
+/// host separator, so `box:/etc/x` and a Windows-ish path both reduce.
+pub fn basenameAny(path: []const u8) []const u8 {
+    var start: usize = 0;
+    for (path, 0..) |ch, i| {
+        if (ch == '/' or ch == '\\' or ch == ':') start = i + 1;
+    }
+    return path[start..];
+}
+
+test "pathz: basenameAny handles specs and both separators" {
+    try std.testing.expectEqualStrings("x.zig", basenameAny("box:/src/x.zig"));
+    try std.testing.expectEqualStrings("x.zig", basenameAny("C:\\src\\x.zig"));
+    try std.testing.expectEqualStrings("x.zig", basenameAny("x.zig"));
+    try std.testing.expectEqualStrings("", basenameAny("/src/"));
+}
+
 /// Unlink `path`, ignoring every failure (already gone, permissions,
 /// oversize path). For the "drop the file we own" call sites, where
 /// nothing can be done about a failure and nothing wants to know.

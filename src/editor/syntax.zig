@@ -302,16 +302,7 @@ pub fn detectFromPath(path: []const u8) ?Lang {
     return null;
 }
 
-fn basenameOf(path: []const u8) []const u8 {
-    // Not std.fs.path.basename: a host-qualified spec ("box:/etc/x")
-    // and a Windows-ish path both reduce correctly here, and we must
-    // not depend on the host separator.
-    var start: usize = 0;
-    for (path, 0..) |ch, i| {
-        if (ch == '/' or ch == '\\' or ch == ':') start = i + 1;
-    }
-    return path[start..];
-}
+const basenameOf = @import("../util/pathz.zig").basenameAny;
 
 /// Shebang fallback for extensionless scripts. Only reports languages
 /// we actually have a grammar for, so most shebangs yield null.
@@ -524,21 +515,12 @@ pub const TreeNode = struct {
         return std.mem.span(p);
     }
 
-    pub fn isNamed(self: TreeNode) bool {
-        return ts.ts_node_is_named(self.raw);
-    }
-
     pub fn startByte(self: TreeNode) usize {
         return ts.ts_node_start_byte(self.raw);
     }
 
     pub fn endByte(self: TreeNode) usize {
         return ts.ts_node_end_byte(self.raw);
-    }
-
-    /// 0-based row of the node's first byte.
-    pub fn startRow(self: TreeNode) usize {
-        return ts.ts_node_start_point(self.raw).row;
     }
 
     pub fn namedChildCount(self: TreeNode) u32 {
