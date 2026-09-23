@@ -157,6 +157,12 @@ comptime {
     _ = @import("ui/editorlsp.zig");
     _ = @import("ui/editorproj.zig");
     _ = @import("ui/editoroutline.zig");
+    _ = @import("ui/editorfind.zig");
+    _ = @import("ui/editorkeys.zig");
+    _ = @import("ui/editorio.zig");
+    _ = @import("ui/editorjournal.zig");
+    _ = @import("ui/editorlsp_conn.zig");
+    _ = @import("ui/editorlsp_link.zig");
     // The browser facade only re-exports a few decls, which is NOT
     // enough to pull its package's tests in: a test block in one of
     // these modules silently never runs unless the file is referenced
@@ -374,9 +380,11 @@ comptime {
     _ = @import("lsp/session_test.zig");
     _ = @import("lsp/diagnostics.zig");
     _ = @import("lsp/docsync.zig");
-    _ = @import("lsp/pending.zig");
+    _ = @import("editor/deferred.zig");
     _ = @import("lsp/symbols.zig");
     _ = @import("lsp/proc.zig");
+    _ = @import("lsp/stderrtail.zig");
+    _ = @import("lsp/progress.zig");
     _ = @import("render/editor_font.zig");
     _ = @import("render/editor_layout.zig");
     _ = @import("render/editor_viewport.zig");
