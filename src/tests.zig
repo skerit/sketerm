@@ -235,6 +235,8 @@ comptime {
     _ = @import("util/titlefmt.zig");
     _ = @import("util/ocr.zig");
     _ = @import("util/mounts.zig");
+    _ = @import("util/xdg.zig");
+    _ = @import("util/dirsweep.zig");
     _ = @import("util/markdown.zig");
     _ = @import("render/bg_pass.zig");
     _ = @import("render/shader_pass.zig");
@@ -243,6 +245,7 @@ comptime {
     _ = @import("mux/fsserve.zig");
     _ = @import("mux/disk_usage.zig");
     _ = @import("mux/fsjob.zig");
+    _ = @import("mux/crosscopy.zig");
     _ = @import("mux/mediameta.zig");
     _ = @import("mux/mediameta_test.zig");
     _ = @import("mux/fsjournal.zig");
@@ -258,6 +261,7 @@ comptime {
     _ = @import("filebrowser/transfers.zig");
     _ = @import("filebrowser/paths.zig");
     _ = @import("filebrowser/jobop.zig");
+    _ = @import("filebrowser/bypass.zig");
     _ = @import("filebrowser/entry.zig");
     _ = @import("filebrowser/incomplete.zig");
     _ = @import("filebrowser/crumbs.zig");

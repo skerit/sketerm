@@ -4355,7 +4355,7 @@ fn fsTool(arena: std.mem.Allocator, name: []const u8, args: std.json.Value) ![]c
         if (eql(u8, name, "file_copy")) {
             const src = argStr(args, "src") orelse return errRes(arena, .invalid_args, "missing src");
             const dst = argStr(args, "dst") orelse return errRes(arena, .invalid_args, "missing dst");
-            job = fs.startCopy(src, dst, argBool(args, "resume")) catch |err| return fsFail(arena, fs, "copy", err);
+            job = fs.startCopy(src, dst, .{ .resumable = argBool(args, "resume") }) catch |err| return fsFail(arena, fs, "copy", err);
             opname = "copy";
         } else if (eql(u8, name, "file_delete_tree")) {
             const path = argStr(args, "path") orelse return errRes(arena, .invalid_args, "missing path");

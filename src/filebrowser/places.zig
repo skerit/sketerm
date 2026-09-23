@@ -8,7 +8,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const atomicwrite = @import("../util/atomicwrite.zig");
 const readfile = @import("../util/readfile.zig");
-const profile = @import("../util/profile.zig");
+const xdg = @import("../util/xdg.zig");
 
 /// Cap on this state file. Past it there is no usable record to read,
 /// and the cap is what stops a doctored one exhausting memory.
@@ -49,6 +49,14 @@ pub const WidgetSection = struct {
     widgets: []const Widget = &.{},
 };
 
+/// A remembered mount-bypass answer: which host string reaches the
+/// machine an sshfs/NFS mount's source names, chosen once when more
+/// than one known host named it (filebrowser/bypass.zig).
+pub const MountAlias = struct {
+    source: []const u8 = "",
+    host: []const u8 = "",
+};
+
 pub const Places = struct {
     bookmarks: []const []const u8 = &.{},
     /// Display labels parallel to `bookmarks`; "" (or a missing tail,
@@ -78,6 +86,8 @@ pub const Places = struct {
     /// User widget sections (rendered between the built-in sections
     /// per `section_order`).
     widget_sections: []const WidgetSection = &.{},
+    /// Remembered mount-bypass host choices, by mount source.
+    mount_aliases: []const MountAlias = &.{},
     /// Width of the places sidebar, in pixels (the GtkPaned position).
     sidebar_px: i32 = DEFAULT_SIDEBAR_PX,
     /// Whether the sidebar is shown. `null` = never toggled, so the
@@ -185,13 +195,7 @@ pub fn splitRecentLabel(spec: []const u8) RecentLabel {
 }
 
 pub fn filePath(allocator: std.mem.Allocator) ![]u8 {
-    if (profile.getenv("XDG_STATE_HOME")) |xs| {
-        return std.fmt.allocPrint(allocator, "{s}/sketerm/places.json", .{xs});
-    }
-    if (profile.getenv("HOME")) |home| {
-        return std.fmt.allocPrint(allocator, "{s}/.local/state/sketerm/places.json", .{home});
-    }
-    return std.fmt.allocPrint(allocator, "/tmp/sketerm-places.json", .{});
+    return xdg.statePath(allocator, "places.json");
 }
 
 pub fn load(allocator: std.mem.Allocator) ?std.json.Parsed(Places) {

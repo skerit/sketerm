@@ -68,6 +68,7 @@ comptime {
     _ = @import("filebrowser/model.zig");
     _ = @import("filebrowser/paths.zig");
     _ = @import("filebrowser/jobop.zig");
+    _ = @import("filebrowser/bypass.zig");
     _ = @import("filebrowser/places.zig");
     _ = @import("filebrowser/previewers.zig");
     _ = @import("filebrowser/progress.zig");
@@ -160,6 +161,7 @@ comptime {
     _ = @import("mux/drmdev.zig");
     _ = @import("mux/disk_usage.zig");
     _ = @import("mux/fsjob.zig");
+    _ = @import("mux/crosscopy.zig");
     _ = @import("mux/fs_boundary.zig");
     _ = @import("mux/fsjournal.zig");
     _ = @import("mux/fsserve.zig");
@@ -272,6 +274,8 @@ comptime {
     _ = @import("util/markdown.zig");
     _ = @import("util/marks.zig");
     _ = @import("util/mounts.zig");
+    _ = @import("util/xdg.zig");
+    _ = @import("util/dirsweep.zig");
     _ = @import("util/ocr.zig");
     _ = @import("util/pathz.zig");
     _ = @import("util/readfile.zig");

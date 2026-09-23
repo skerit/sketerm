@@ -54,6 +54,7 @@ const MAX_ATTR_COLUMNS = @import("render.zig").MAX_ATTR_COLUMNS;
 const OpenWithCtx = @import("open.zig").OpenWithCtx;
 const PendingOpen = @import("open.zig").PendingOpen;
 const OwnedSearch = @import("types.zig").OwnedSearch;
+const OwnedAlias = @import("types.zig").OwnedAlias;
 const PathCompletion = @import("nav.zig").PathCompletion;
 const Pending = @import("types.zig").Pending;
 const PendingHistory = @import("types.zig").PendingHistory;
@@ -77,6 +78,7 @@ const tabsmod = @import("tabs.zig");
 const tabhost_mod = @import("../tabhost.zig");
 const facehost = @import("../facehost.zig");
 const templates_mod = @import("templates.zig");
+const mountbypass = @import("mountbypass.zig");
 const viewsmod = @import("views.zig");
 const cast = @import("../../util/cast.zig");
 
@@ -339,6 +341,12 @@ pub const BrowserView = struct {
     /// are ONE concept here -- what a query text means is decided by
     /// filebrowser/query.zig when it runs, not by a stored mode.
     saved_searches: std.ArrayList(OwnedSearch) = .empty,
+    /// Remembered mount-bypass host choices (places.json).
+    mount_aliases: std.ArrayList(OwnedAlias) = .empty,
+    /// Mount-bypass identity probes in flight, and the mounts already
+    /// proven to be the host's own files (mountbypass.zig).
+    bypass_probes: std.ArrayList(*mountbypass.Probe) = .empty,
+    bypass_verified: std.ArrayList(mountbypass.Verified) = .empty,
     /// The most recent query run (owned), for the save button.
     last_search: ?OwnedSearch = null,
     /// Relative-time filter for the NEXT find job ("@7d pattern").
@@ -476,7 +484,6 @@ pub const BrowserView = struct {
     pub const newTabSpec = @import("nav.zig").newTabSpec;
     pub const newTab = @import("nav.zig").newTab;
     pub const currentTab = @import("nav.zig").currentTab;
-    pub const onTabCloseClicked = @import("nav.zig").onTabCloseClicked;
     pub const closeTab = @import("nav.zig").closeTab;
     pub const navigate = @import("nav.zig").navigate;
     pub const navigateMode = @import("nav.zig").navigateMode;
@@ -563,7 +570,6 @@ pub const BrowserView = struct {
     pub const reopenTabListing = @import("render.zig").reopenTabListing;
     pub const onHeaderClicked = @import("render.zig").onHeaderClicked;
     pub const updateSortHeader = @import("render.zig").updateSortHeader;
-    pub const onColumnPicker = @import("render.zig").onColumnPicker;
     pub const onColumnToggled = @import("render.zig").onColumnToggled;
     pub const renderList = @import("render.zig").renderList;
     pub const ensureFlowbox = @import("render.zig").ensureFlowbox;
@@ -589,7 +595,6 @@ pub const BrowserView = struct {
     pub const activateEntry = @import("render.zig").activateEntry;
     pub const loadFileColors = @import("render.zig").loadFileColors;
     pub const fileColorFor = @import("render.zig").fileColorFor;
-    pub const sortClicked = @import("render.zig").sortClicked;
 
     // mediacols.zig -- media-metadata columns (batched, bounded fetch)
     pub const mediaApplyValues = @import("mediacols.zig").applyValues;
@@ -688,22 +693,22 @@ pub const BrowserView = struct {
     pub const linkHere = @import("ops.zig").linkHere;
     pub const hardlinkPossible = @import("ops.zig").hardlinkPossible;
     pub const findEntryTags = @import("ops.zig").findEntryTags;
-    pub const onMenuTags = @import("ops.zig").onMenuTags;
-    pub const onTagsActivate = @import("ops.zig").onTagsActivate;
+    pub const onMenuTags = @import("prompts.zig").onMenuTags;
+    pub const onTagsActivate = @import("prompts.zig").onTagsActivate;
     pub const onMenuExportSel = @import("ops.zig").onMenuExportSel;
     pub const onMenuEditorRename = @import("ops.zig").onMenuEditorRename;
     pub const onEditorRenameDone = @import("ops.zig").onEditorRenameDone;
-    pub const onMenuBatchRename = @import("ops.zig").onMenuBatchRename;
-    pub const onBatchRenameApply = @import("ops.zig").onBatchRenameApply;
+    pub const onMenuBatchRename = @import("prompts.zig").onMenuBatchRename;
+    pub const onBatchRenameApply = @import("prompts.zig").onBatchRenameApply;
     pub const setMountXattr = @import("ops.zig").setMountXattr;
     pub const onMenuTrash = @import("ops.zig").onMenuTrash;
     pub const onMenuDelete = @import("ops.zig").onMenuDelete;
     pub const onDeleteConfirmed = @import("ops.zig").onDeleteConfirmed;
-    pub const entryDialog = @import("ops.zig").entryDialog;
+    pub const entryDialog = @import("prompts.zig").entryDialog;
     pub const startInlineRename = @import("ops.zig").startInlineRename;
     pub const cancelInlineRename = @import("ops.zig").cancelInlineRename;
     pub const verifyInlineRenameTeardown = @import("ops.zig").verifyInlineRenameTeardown;
-    pub const onEntryDialogActivate = @import("ops.zig").onEntryDialogActivate;
+    pub const onEntryDialogActivate = @import("prompts.zig").onEntryDialogActivate;
     pub const startTrashRestore = @import("ops.zig").startTrashRestore;
     pub const feedRestore = @import("ops.zig").feedRestore;
     pub const clearRedo = @import("ops.zig").clearRedo;
@@ -724,7 +729,6 @@ pub const BrowserView = struct {
     pub const onArchiveMember = @import("ops.zig").onArchiveMember;
     pub const extractAndOpenMember = @import("ops.zig").extractAndOpenMember;
     pub const onListDrop = @import("ops.zig").onListDrop;
-    pub const dropSpecInto = @import("ops.zig").dropSpecInto;
     pub const peerView = @import("ops.zig").peerView;
     pub const sendToPeer = @import("ops.zig").sendToPeer;
 
@@ -1545,6 +1549,9 @@ pub const BrowserView = struct {
         self.widgets.deinit(self.allocator);
         for (self.saved_searches.items) |sq| sq.deinitOwned(self.allocator);
         self.saved_searches.deinit(self.allocator);
+        for (self.mount_aliases.items) |alias| alias.deinitOwned(self.allocator);
+        self.mount_aliases.deinit(self.allocator);
+        mountbypass.deinit(self);
         if (self.last_search) |ls| ls.deinitOwned(self.allocator);
         for (self.file_colors.items) |fc| self.allocator.free(fc.glob);
         self.file_colors.deinit(self.allocator);
