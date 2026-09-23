@@ -951,7 +951,7 @@ pub const Fs = struct {
     }
 
     pub fn renameNoReplace(self: *Fs, from: []const u8, to: []const u8) Error!void {
-        if (!self.conn.copy_no_replace) return Error.BadRequest;
+        if (!self.conn.caps.copy_no_replace) return Error.BadRequest;
         try self.simpleOp("rename", .{ .path = from, .to = to, .no_replace = true });
     }
 
@@ -1358,7 +1358,7 @@ pub const Fs = struct {
     }
 
     pub fn startCopyTokenMode(self: *Fs, src: []const u8, dst: []const u8, resumable: bool, client_token: []const u8, mode: CopyMode) Error!u64 {
-        if (mode.no_replace and !self.conn.copy_no_replace) return Error.BadRequest;
+        if (mode.no_replace and !self.conn.caps.copy_no_replace) return Error.BadRequest;
         return self.startJob("copy", .{
             .path = src,
             .to = dst,
@@ -1380,7 +1380,7 @@ pub const Fs = struct {
     };
 
     pub fn startCopyMode(self: *Fs, src: []const u8, dst: []const u8, mode: CopyMode) Error!u64 {
-        if (mode.no_replace and !self.conn.copy_no_replace) return Error.BadRequest;
+        if (mode.no_replace and !self.conn.caps.copy_no_replace) return Error.BadRequest;
         return self.startJob("copy", .{ .path = src, .to = dst, .conflict = mode.conflict, .dir_mode = mode.dir_mode, .no_replace = mode.no_replace });
     }
 
@@ -1714,7 +1714,7 @@ pub const Fs = struct {
         resumable: bool,
         opts: CrossOpts,
     ) Error!u64 {
-        if (opts.no_replace and !self.conn.copy_no_replace) return Error.BadRequest;
+        if (opts.no_replace and !self.conn.caps.copy_no_replace) return Error.BadRequest;
         return self.startJob("cross_copy", .{
             .path = src,
             .to = dst,
@@ -1759,7 +1759,7 @@ pub const Fs = struct {
         client_token: []const u8,
         opts: CrossOpts,
     ) Error!u64 {
-        if (opts.no_replace and !self.conn.copy_no_replace) return Error.BadRequest;
+        if (opts.no_replace and !self.conn.caps.copy_no_replace) return Error.BadRequest;
         return self.startJob("cross_copy", .{
             .path = src,
             .to = dst,

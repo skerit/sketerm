@@ -239,6 +239,7 @@ comptime {
     _ = @import("render/bg_pass.zig");
     _ = @import("render/shader_pass.zig");
     _ = @import("mux/wire.zig");
+    _ = @import("mux/capabilities.zig");
     _ = @import("mux/webstore.zig");
     _ = @import("mux/fsserve.zig");
     _ = @import("mux/disk_usage.zig");
@@ -284,6 +285,14 @@ comptime {
     _ = @import("mux/daemon_fsjobs.zig");
     _ = @import("mux/daemon_native.zig");
     _ = @import("mux/daemon_serve.zig");
+    _ = @import("mux/daemon_apps.zig");
+    _ = @import("mux/daemon_browse.zig");
+    _ = @import("mux/daemon_control.zig");
+    _ = @import("mux/daemon_fsops.zig");
+    _ = @import("mux/daemon_transfer.zig");
+    _ = @import("mux/daemon_udp.zig");
+    _ = @import("mux/daemon_web.zig");
+    _ = @import("mux/daemon_webengine.zig");
     _ = @import("mux/daemon_sessions.zig");
     _ = @import("mux/fs_boundary.zig");
     _ = @import("mux/log.zig");
@@ -334,11 +343,14 @@ comptime {
     _ = @import("wlhost/track.zig");
     _ = @import("wlhost/pipe.zig");
     _ = @import("wlhost/compositor.zig");
+    _ = @import("wlhost/requests.zig");
+    _ = @import("winapp.zig");
     _ = @import("wlhost/zpool.zig");
     _ = @import("wlhost/pixcodec.zig");
     _ = @import("wlhost/vcodec.zig");
     _ = @import("winstream/proto.zig");
     _ = @import("winstream/source.zig");
+    _ = @import("winstream/sck.zig");
     _ = @import("winstream/keymap.zig");
     _ = @import("remote_window.zig");
     _ = @import("remote_menu.zig");

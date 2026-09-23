@@ -1,8 +1,8 @@
-//! UDP connection-ticket brokering stage, run against a monolith
+//! UDP connection-ticket brokering stage, run against an in-process
 //! (smoke-mux) AND a real broker (smoke-broker). The broker run is
 //! load-bearing: an ATTACHED client's frames are served by the
 //! WORKER, whose Daemon has an empty `sock_path` and must mint
-//! through `broker_sock` — monolith-only coverage would miss exactly
+//! through `broker_sock` — broker-only coverage would miss exactly
 //! that hop (the native-backlog lesson). Requires $SKETERM_MUX_BIN:
 //! the daemon spawns the ticket listener and the client spawns the
 //! --udp-connect bridge from it (both rigs host the Daemon inside a
@@ -39,7 +39,7 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
     //    (non-empty sock_path branch).
     var conn = client_mod.Conn.connectProbed(allocator, sock_path) catch fail("connect");
     defer conn.deinit();
-    if (!conn.udp_tickets) fail("welcome does not advertise udp_ticket");
+    if (!conn.caps.udp_ticket) fail("welcome does not advertise udp_ticket");
     const t1 = conn.requestUdpTicket(null, 15_000) catch fail("unattached mint");
     dialTicket(allocator, t1, "unattached (broker-served) ticket");
 

@@ -355,11 +355,31 @@ pub const Session = struct {
         self.allocator.destroy(self);
     }
 
+    /// Point the session's Screen sink at this session; the one home
+    /// for the wiring, so every spawn path (PTY, cast, cast reseek)
+    /// gets the same callbacks.
+    pub fn installScreenSink(self: *Session) void {
+        self.screen.sink = .{
+            .ctx = @ptrCast(self),
+            .on_write_pty = sinkWritePty,
+            .on_decanm = sinkDecanm,
+        };
+    }
+
     /// Screen sink: DSR/DA replies go straight back to the child.
     /// A cast session has no child — replies are safely discarded.
     pub fn sinkWritePty(ctx: ?*anyopaque, bytes: []const u8) void {
         const self: *Session = @ptrCast(@alignCast(ctx.?));
         self.writeToChild(bytes);
+    }
+
+    /// Screen sink: DECANM (`CSI ? 2 h/l`, and RIS) switches THIS
+    /// parser between ANSI and VT52, since it is the one that parses
+    /// the bytes following the sequence; the GUI only replays events.
+    pub fn sinkDecanm(ctx: ?*anyopaque, ansi: bool) void {
+        const self: *Session = @ptrCast(@alignCast(ctx.?));
+        self.parser.vt52_mode = !ansi;
+        if (ansi) self.parser.vt52_y_state = 0;
     }
 
     /// Hand bytes to the child's PTY: delivered now, or queued for the
@@ -986,23 +1006,28 @@ pub const Channel = struct {
     }
 };
 
-/// Per-channel state of the sketerm-native app pipe: the session's
-/// app connects straight to the daemon. Owns the protocol tracker
-/// and the mmapped shm pool mirrors.
-/// Brackets CPU reads, accepting ENOTTY from coherent memfd exporters.
-fn dmabufSync(fd: c_int, end: bool) bool {
-    const DmaBufSync = extern struct { flags: u64 };
+/// What DMA_BUF_IOCTL_SYNC says about a descriptor an app handed over
+/// as a dma-buf plane. `not_dmabuf` (ENOTTY) is a memfd, shm or plain
+/// file posing as one: readable with pread but NEVER mappable, since
+/// the app can ftruncate it and a shared mapping would SIGBUS the
+/// daemon. A real dma-buf has an immutable size, so mapping it is safe.
+pub const DmabufSync = enum { synced, not_dmabuf, failed };
+
+/// Brackets CPU reads of a real dma-buf; classifies anything else.
+pub fn dmabufSync(fd: c_int, end: bool) DmabufSync {
+    const Req = extern struct { flags: u64 };
     const DMA_BUF_SYNC_READ: u64 = 1;
     const DMA_BUF_SYNC_END: u64 = 1 << 2;
-    var s = DmaBufSync{ .flags = DMA_BUF_SYNC_READ | (if (end) DMA_BUF_SYNC_END else 0) };
+    var s = Req{ .flags = DMA_BUF_SYNC_READ | (if (end) DMA_BUF_SYNC_END else 0) };
     var retries: u8 = 0;
     while (retries < 64) : (retries += 1) {
         const result = c.ioctl(fd, 0x40086200, &s); // DMA_BUF_IOCTL_SYNC = _IOW('b', 0, u64)
-        if (result == 0 or std.posix.errno(result) == .NOTTY) return true;
+        if (result == 0) return .synced;
         const errno = std.posix.errno(result);
-        if (errno != .INTR and errno != .AGAIN) return false;
+        if (errno == .NOTTY) return .not_dmabuf;
+        if (errno != .INTR and errno != .AGAIN) return .failed;
     }
-    return false;
+    return .failed;
 }
 
 /// Copies padded dma-buf storage into a tight top-down staging image.
@@ -1022,6 +1047,78 @@ fn copyDmabufRows(dst: []u8, src: []const u8, width: u32, height: u32, offset: u
         @memcpy(dst[dst_row * row_bytes ..][0..row_bytes], src[src_start..src_end]);
     }
     return true;
+}
+
+/// The pread twin of `copyDmabufRows` for a file-backed LINEAR source:
+/// the daemon never maps the app's object, so a shrunk one costs a
+/// short read here instead of a SIGBUS.
+fn preadDmabufRows(fd: c_int, dst: []u8, width: u32, height: u32, offset: u32, stride: u32, y_invert: bool) error{ BufferShrunk, ReadFailed, BadGeometry }!void {
+    const row_bytes = std.math.mul(usize, width, 4) catch return error.BadGeometry;
+    const staging_size = std.math.mul(usize, row_bytes, height) catch return error.BadGeometry;
+    if (dst.len != staging_size or stride < row_bytes) return error.BadGeometry;
+    for (0..height) |dst_row| {
+        const src_row = if (y_invert) height - 1 - dst_row else dst_row;
+        const src_start = std.math.add(usize, offset, std.math.mul(usize, src_row, stride) catch return error.BadGeometry) catch return error.BadGeometry;
+        const row = dst[dst_row * row_bytes ..][0..row_bytes];
+        var done: usize = 0;
+        while (done < row_bytes) {
+            const n = c.pread(fd, row.ptr + done, row_bytes - done, @intCast(src_start + done));
+            if (n == 0) return error.BufferShrunk;
+            if (n < 0) {
+                if (std.posix.errno(n) == .INTR) continue;
+                return error.ReadFailed;
+            }
+            done += @intCast(n);
+        }
+    }
+}
+
+test "a file-backed LINEAR dmabuf is read, never mapped, and a shrunk one fails the capture" {
+    const t = std.testing;
+    // 2x2 XRGB rows of 8 bytes at stride 12 behind a 4-byte offset.
+    const source = [_]u8{
+        0xa0, 0xa1, 0xa2, 0xa3,
+        0x11, 0x12, 0x13, 0xff,
+        0x21, 0x22, 0x23, 0xff,
+        0xb0, 0xb1, 0xb2, 0xb3,
+        0x31, 0x32, 0x33, 0xff,
+        0x41, 0x42, 0x43, 0xff,
+        0xc0, 0xc1, 0xc2, 0xc3,
+    };
+    const fd = platform.anonFileFd(source.len);
+    try t.expect(fd >= 0);
+    try t.expectEqual(@as(isize, source.len), c.pwrite(fd, &source, source.len, 0));
+    // A memfd is exactly the object the classification must keep off
+    // the mmap path; an unstattable descriptor fails closed.
+    try t.expectEqual(DmabufSync.not_dmabuf, dmabufSync(fd, false));
+    try t.expectEqual(DmabufSync.failed, dmabufSync(-1, false));
+
+    var mirror = Native.DmabufMirror{
+        .allocator = t.allocator,
+        .source_fds = .{ fd, -1, -1, -1 },
+        .linear_file = true,
+        .staging = try t.allocator.alloc(u8, 16),
+        .width = 2,
+        .height = 2,
+        .offset = 4,
+        .stride = 12,
+        .flags = 0,
+    };
+    defer mirror.deinit();
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(t.allocator);
+    try mirror.capture(&scratch);
+    try t.expectEqualSlices(u8, &.{
+        0x11, 0x12, 0x13, 0xff, 0x21, 0x22, 0x23, 0xff,
+        0x31, 0x32, 0x33, 0xff, 0x41, 0x42, 0x43, 0xff,
+    }, mirror.staging);
+
+    // The app truncates its object under a committed buffer: with a
+    // shared mapping this was the SIGBUS that killed every session.
+    try t.expect(c.ftruncate(fd, 8) == 0);
+    try t.expectError(error.BufferShrunk, mirror.capture(&scratch));
+    // The last good pixels are retained for the caller to decide about.
+    try t.expectEqual(@as(u8, 0x11), mirror.staging[0]);
 }
 
 test "dmabuf staging copy removes padding and honors Y_INVERT" {
@@ -1226,9 +1323,8 @@ test "--idle-exit retires a daemon holding nothing; 0 never does" {
     try t.expectEqual(@as(i64, 0), d.idle_since_ms);
 
     // Armed: the first idle tick starts the clock, a later one past the
-    // budget clears `running`. Broker mode counts workers the same way.
+    // budget clears `running`.
     d.idle_exit_ms = 1;
-    d.is_broker = true;
     d.reap();
     try t.expect(d.running);
     try t.expect(d.idle_since_ms != 0);
@@ -1239,7 +1335,6 @@ test "--idle-exit retires a daemon holding nothing; 0 never does" {
     // Something held resets the clock rather than letting it run on.
     d.running = true;
     d.idle_since_ms = nowMs() - 10_000;
-    d.is_broker = false;
     var a_client = try t.allocator.create(Client);
     a_client.* = .{ .fd = -1, .allocator = t.allocator, .id = 1 };
     try d.clients.append(t.allocator, a_client);
@@ -1603,6 +1698,9 @@ test "web_helper_connect: bridges a helper serving beside the daemon socket, des
     }
 }
 
+/// Per-channel state of the sketerm-native app pipe: the session's
+/// app connects straight to the daemon. Owns the protocol tracker
+/// and the daemon-owned shm pool mirrors.
 pub const Native = struct {
     allocator: std.mem.Allocator,
     tracker: wltrack.Tracker,
@@ -1779,10 +1877,17 @@ pub const Native = struct {
         }
     };
 
+    /// One imported wl_buffer's pixel source plus the tight BGRA copy
+    /// taken at every commit. Exactly one of three sources: a mapped
+    /// REAL dma-buf (`linear`, size immutable so the mapping cannot
+    /// fault), a file-backed LINEAR object the app can still truncate
+    /// (`linear_file`, read with pread and never mapped, like a wl_shm
+    /// pool), or an EGL import (`imported`).
     pub const DmabufMirror = struct {
         allocator: std.mem.Allocator,
         source_fds: [dmabuf.MAX_PLANES]c_int,
         linear: ?LinearMap = null,
+        linear_file: bool = false,
         imported: ?dmabuf_egl.Buffer = null,
         staging: []u8,
         width: u32,
@@ -1806,12 +1911,16 @@ pub const Native = struct {
             self.allocator.free(self.staging);
         }
 
+        /// Refresh `staging` from the source. `error.BufferShrunk` is the
+        /// app truncating a file-backed object under a committed buffer:
+        /// its protocol violation, and the caller ends its connection.
         pub fn capture(self: *DmabufMirror, scratch: *std.ArrayList(u8)) !void {
+            const y_invert = self.flags & dmabuf.FLAG_Y_INVERT != 0;
             if (self.linear) |mapping| {
                 const fd = self.source_fds[0];
                 if (fd < 0) return error.MissingFd;
                 try scratch.resize(self.allocator, self.staging.len);
-                if (!dmabufSync(fd, false)) return error.SyncFailed;
+                if (dmabufSync(fd, false) != .synced) return error.SyncFailed;
                 const copied = copyDmabufRows(
                     scratch.items,
                     mapping.ptr[0..mapping.size],
@@ -1819,10 +1928,21 @@ pub const Native = struct {
                     self.height,
                     self.offset,
                     self.stride,
-                    self.flags & dmabuf.FLAG_Y_INVERT != 0,
+                    y_invert,
                 );
-                if (!dmabufSync(fd, true)) return error.SyncFailed;
+                if (dmabufSync(fd, true) != .synced) return error.SyncFailed;
                 if (!copied) return error.CaptureFailed;
+                @memcpy(self.staging, scratch.items);
+                return;
+            }
+            if (self.linear_file) {
+                const fd = self.source_fds[0];
+                if (fd < 0) return error.MissingFd;
+                try scratch.resize(self.allocator, self.staging.len);
+                preadDmabufRows(fd, scratch.items, self.width, self.height, self.offset, self.stride, y_invert) catch |err| switch (err) {
+                    error.BufferShrunk => return error.BufferShrunk,
+                    error.ReadFailed, error.BadGeometry => return error.CaptureFailed,
+                };
                 @memcpy(self.staging, scratch.items);
                 return;
             }
@@ -2064,6 +2184,18 @@ pub fn canonicalSocketPath(allocator: std.mem.Allocator, path: []const u8) ![]u8
 
 test "daemon listener paths are canonicalized before bind and export" {
     const t = std.testing;
+    // A relative spelling resolves against the CURRENT directory, so the
+    // test moves into a short /tmp root first: canonicalization ends in a
+    // sockaddr_un length check, and a checkout under a long path (a git
+    // worktree, a CI workspace) would fail it for the wrong reason.
+    var orig_cwd_buf: [4096]u8 = undefined;
+    try t.expect(c.getcwd(&orig_cwd_buf, orig_cwd_buf.len) != null);
+    var root_buf: [64:0]u8 = undefined;
+    const root = try std.fmt.bufPrintZ(&root_buf, "/tmp/sk-canon-{d}", .{c.getpid()});
+    _ = c.mkdir(root.ptr, 0o700);
+    defer _ = c.rmdir(root.ptr);
+    try t.expectEqual(@as(c_int, 0), c.chdir(root.ptr));
+    defer _ = c.chdir(@as([*:0]const u8, @ptrCast(&orig_cwd_buf)));
     var cwd_buf: [4096]u8 = undefined;
     try t.expect(c.getcwd(&cwd_buf, cwd_buf.len) != null);
     const cwd = std.mem.sliceTo(&cwd_buf, 0);
@@ -2568,15 +2700,6 @@ pub const Daemon = struct {
     lsp_reaps: std.ArrayList(LspReap) = .empty,
     /// Monotonic client-connection id (controller labels + viewer age).
     next_client_id: u32 = 1,
-    /// Monotonic id for per-session Wayland socket paths (session
-    /// names are user input — not path-safe).
-    next_wl_id: u32 = 1,
-    /// Audio hub sockets ("pa-N") — separate counter so wl-N naming
-    /// stays sequential (the smoke rigs derive it).
-    next_pa_id: u32 = 1,
-    /// Monotonic id for isolated sessions' private runtime dirs (same
-    /// path-safety reason as next_wl_id).
-    next_rt_id: u32 = 1,
     running: bool = true,
     /// Opt-in self-retirement (`--idle-exit N`): once no session (broker:
     /// no worker) and no client has existed for this long, `running`
@@ -2590,15 +2713,24 @@ pub const Daemon = struct {
     /// is gone by whatever path, and `running` clears. -1 = unfenced,
     /// the per-user daemon's permanent state.
     lifetime_fd: c_int = -1,
-    /// Process-isolation mode (Firefox-style). A WORKER process owns exactly
-    /// one session and has `control_fd` >= 0 (a socketpair to the broker)
-    /// instead of a listen socket — new clients arrive as passed fds, not via
-    /// accept(). A BROKER process listens, holds NO sessions, and forks one
-    /// worker per session, handing client fds to workers on attach. The
-    /// default (both -1 / false) is the legacy monolith — kept working until
-    /// the broker path is the proven default.
+    /// Which of the two roles this process plays. The LISTENING process is
+    /// the broker: it holds no session, forks one worker per session and
+    /// hands client fds to workers on attach. A WORKER owns exactly one
+    /// session and receives its clients as passed fds over `control_fd`,
+    /// never via accept(). There is no third role: session-hosting logic
+    /// runs in workers only.
+    role: Role = .broker,
+    /// Worker only: the socketpair to the broker (passed client fds,
+    /// kill/rename control bytes, metadata pushes). -1 in the broker.
     control_fd: c_int = -1,
-    is_broker: bool = false,
+    /// What the forked worker child runs; the default serves the session
+    /// on the broker's allocator. A rig substitutes an entry that runs the
+    /// same worker on a leak-checked allocator of its own.
+    worker_entry: WorkerEntry = daemon_sessions.defaultWorkerEntry,
+    /// Broker only: workers that exited with a NONZERO status. A signal
+    /// death is logged but not counted, since rigs SIGKILL workers on
+    /// purpose and the OOM killer is not the worker's fault.
+    worker_failures: u32 = 0,
     /// Broker only: forked session workers, by session name.
     workers: std.ArrayList(*Worker) = .empty,
     /// Worker only: an attached client's rename forwarded to the broker (the
@@ -2610,13 +2742,13 @@ pub const Daemon = struct {
     wpush: WorkerPush = .{},
     /// Worker only: runtime dir (owned) for the session's Wayland display /
     /// isolated rt sockets. A worker has no listen socket, so it can't derive
-    /// the dir from `sock_path` ("") the way the monolith/broker does — the
-    /// broker hands it the dir at fork time. null in monolith/broker.
+    /// the dir from `sock_path` ("") the way the broker does — the broker
+    /// hands it the dir at fork time. null in the broker.
     base_dir: ?[]u8 = null,
     /// Worker only: the broker's full listen-socket path (owned). Kept
     /// separately from `sock_path` (empty in workers so deinit never
     /// unlinks the broker's socket); the udp-ticket listener uses it to
-    /// aim its bridge back at this daemon instance. null in monolith/broker.
+    /// aim its bridge back at this daemon instance. null in the broker.
     broker_sock: ?[]u8 = null,
     /// One EGL display/context owner per process. EGL displays are commonly
     /// shared handles, so terminating a per-channel importer could invalidate
@@ -2633,14 +2765,14 @@ pub const Daemon = struct {
     /// serving until everything drained or this deadline passes.
     drain_deadline_ms: i64 = 0,
     /// Lazily-opened web store (history/bookmarks/site settings) under
-    /// $XDG_STATE_HOME/sketerm/web — see daemon_serve.handleWebOp.
+    /// $XDG_STATE_HOME/sketerm/web — see daemon_web.handleWebOp.
     web_store: ?@import("webstore.zig").WebStore = null,
     /// Headless browser-profile stores this daemon OWNS, one per
     /// instance key, opened on the first web_op profile op naming that
     /// key and held (flock included) for the daemon's lifetime — the
     /// whole point: the store's owner must outlive every MCP client so
-    /// N of them can share one profile namespace. Broker/monolith only;
-    /// workers refuse the ops (daemon_serve.handleWebProfileOp).
+    /// N of them can share one profile namespace. Broker only; workers
+    /// refuse the ops (daemon_web.handleWebProfileOp).
     web_profile_stores: std.ArrayList(NamedProfileStore) = .empty,
     /// Browser engines this broker SPAWNED (web_op engine_open). The
     /// engine reaps ITSELF through its linger TTL; this list exists to
@@ -2649,6 +2781,9 @@ pub const Daemon = struct {
     /// killed at daemon teardown: a lingering engine keeps serving its
     /// clients without the broker (it is reparented and self-reaps).
     web_engines: std.ArrayList(WebEngine) = .empty,
+
+    pub const Role = enum { broker, worker };
+    pub const WorkerEntry = daemon_sessions.WorkerEntry;
 
     pub const NamedProfileStore = struct {
         /// Owned copy of the instance key the client sent.
@@ -2719,59 +2854,6 @@ pub const Daemon = struct {
         return std.fmt.allocPrint(allocator, "{s}/fsjobs/{x:0>16}", .{ base, h });
     }
 
-    /// One-time adoption of journals from the pre-relocation socket-sibling
-    /// directory. rename first; the runtime dir is usually a different
-    /// filesystem, so EXDEV falls back to a staged copy plus rename, which a
-    /// crash can only ever leave behind as a discardable `.part` file.
-    /// Best effort: a record that cannot move stays where the old code would
-    /// still have found nothing anyway.
-    fn migrateLegacyFsJournals(sock_dir: []const u8, new_dir: []const u8) void {
-        var legacy_buf: [4096:0]u8 = undefined;
-        const legacy = std.fmt.bufPrintZ(&legacy_buf, "{s}/fsjobs", .{sock_dir}) catch return;
-        if (std.mem.eql(u8, legacy, new_dir)) return;
-        const dir = c.opendir(legacy.ptr) orelse return;
-        defer _ = c.closedir(dir);
-        var target_ready = false;
-        while (c.readdir(dir)) |de| {
-            const name = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
-            if (!std.mem.endsWith(u8, name, ".json")) continue;
-            if (!target_ready) {
-                if (!fsjournal.ensureDir(new_dir)) return;
-                target_ready = true;
-            }
-            var from_buf: [4096:0]u8 = undefined;
-            var to_buf: [4096:0]u8 = undefined;
-            var stage_buf: [4096:0]u8 = undefined;
-            const from = std.fmt.bufPrintZ(&from_buf, "{s}/{s}", .{ legacy, name }) catch continue;
-            const to = std.fmt.bufPrintZ(&to_buf, "{s}/{s}", .{ new_dir, name }) catch continue;
-            if (c.rename(from.ptr, to.ptr) == 0) continue;
-            const stage = std.fmt.bufPrintZ(&stage_buf, "{s}/.{s}.{d}.part", .{ new_dir, name, c.getpid() }) catch continue;
-            if (copyJournalFile(from.ptr, stage.ptr) and c.rename(stage.ptr, to.ptr) == 0) {
-                _ = c.unlink(from.ptr);
-            } else _ = c.unlink(stage.ptr);
-        }
-    }
-
-    /// Byte copy into a staging path; false means nothing usable was written.
-    fn copyJournalFile(from: [*:0]const u8, stage: [*:0]const u8) bool {
-        _ = c.unlink(stage);
-        const in = c.fopen(from, "rb") orelse return false;
-        defer _ = c.fclose(in);
-        const out = c.fopen(stage, "wb") orelse return false;
-        var ok = true;
-        var buf: [16 * 1024]u8 = undefined;
-        while (true) {
-            const n = c.fread(&buf, 1, buf.len, in);
-            if (n == 0) break;
-            if (c.fwrite(&buf, 1, n, out) != n) {
-                ok = false;
-                break;
-            }
-        }
-        if (c.fclose(out) != 0) ok = false;
-        return ok;
-    }
-
     pub fn init(allocator: std.mem.Allocator, sock_path: []const u8) !*Daemon {
         const absolute_path = try canonicalSocketPath(allocator, sock_path);
         var path_owned = true;
@@ -2834,7 +2916,6 @@ pub const Daemon = struct {
         // No eager ensureDir: journal saves create the directory on
         // first use, so short-lived isolated daemons leave no empty
         // per-socket litter under the user's state dir.
-        migrateLegacyFsJournals(absolute_path[0..dir_end], job_dir);
         return self;
     }
 
@@ -2944,7 +3025,7 @@ pub const Daemon = struct {
         self.restoreFsJobs();
         log.info("daemon up v{s} mode={s} socket={s}", .{
             version.string,
-            if (self.is_broker) "broker" else if (self.isWorker()) "worker" else "monolith",
+            @tagName(self.role),
             if (self.sock_path.len > 0) self.sock_path else "-",
         });
         while (self.running) try self.tick(500);
@@ -3028,7 +3109,7 @@ pub const Daemon = struct {
 
         try fds.append(self.allocator, .{ .fd = self.listen_fd, .events = c.POLLIN, .revents = 0 });
         // Worker: the broker↔worker control channel (passed client fds + kill/
-        // rename/metadata). -1 in broker/monolith → ignored by poll.
+        // rename/metadata). -1 in the broker → ignored by poll.
         const control_idx = fds.items.len;
         try fds.append(self.allocator, .{ .fd = self.control_fd, .events = c.POLLIN, .revents = 0 });
         // Lifetime fence: EOF means the owning harness is gone. -1 when
@@ -3347,7 +3428,7 @@ pub const Daemon = struct {
         self.pumpDownloads();
         self.pumpFsListings();
         // Worker: tell the broker our latest metadata (throttled).
-        if (self.control_fd >= 0 and !self.is_broker) self.maybePushMeta();
+        if (self.isWorker()) self.maybePushMeta();
         self.refreshDetachedFsJobs();
         self.reap();
         self.flushPendingBrains();
@@ -3374,56 +3455,66 @@ pub const Daemon = struct {
         };
     }
 
-    // ── Client serving (broker/worker, frames, fs ops): split out to daemon_serve.zig ──
+    // ── Client serving, split by service: dispatch in daemon_serve.zig, the
+    // control channel, tickets, transfers, apps, browse, fs ops and web in
+    // their own modules ──
+    const daemon_apps = @import("daemon_apps.zig");
+    const daemon_browse = @import("daemon_browse.zig");
+    const daemon_control = @import("daemon_control.zig");
+    const daemon_fsops = @import("daemon_fsops.zig");
     const daemon_serve = @import("daemon_serve.zig");
-    pub const initWorker = daemon_serve.initWorker;
-    pub const runWorker = daemon_serve.runWorker;
-    const workerOnControl = daemon_serve.workerOnControl;
-    const PassedClient = daemon_serve.PassedClient;
-    const addPassedClient = daemon_serve.addPassedClient;
-    const brokerOnWorkerControl = daemon_serve.brokerOnWorkerControl;
-    const workerRequestRename = daemon_serve.workerRequestRename;
-    const applyWorkerReady = daemon_serve.applyWorkerReady;
-    const replyPendingSpawn = daemon_serve.replyPendingSpawn;
-    const maybePushMeta = daemon_serve.maybePushMeta;
-    const controlRecv = daemon_serve.controlRecv;
+    const daemon_transfer = @import("daemon_transfer.zig");
+    const daemon_udp = @import("daemon_udp.zig");
+    const daemon_web = @import("daemon_web.zig");
+    const daemon_webengine = @import("daemon_webengine.zig");
+    pub const initWorker = daemon_control.initWorker;
+    pub const runWorker = daemon_control.runWorker;
+    const workerOnControl = daemon_control.workerOnControl;
+    const PassedClient = daemon_control.PassedClient;
+    const addPassedClient = daemon_control.addPassedClient;
+    const brokerOnWorkerControl = daemon_control.brokerOnWorkerControl;
+    const workerRequestRename = daemon_control.workerRequestRename;
+    const applyWorkerReady = daemon_control.applyWorkerReady;
+    const replyPendingSpawn = daemon_control.replyPendingSpawn;
+    const maybePushMeta = daemon_control.maybePushMeta;
+    const controlRecv = daemon_control.controlRecv;
     const clientReadable = daemon_serve.clientReadable;
-    const pumpFsListings = daemon_serve.pumpFsListings;
+    const pumpFsListings = daemon_fsops.pumpFsListings;
     const clientWritable = daemon_serve.clientWritable;
     const handleFrame = daemon_serve.handleFrame;
     const findChannel = daemon_serve.findChannel;
-    const findUpload = daemon_serve.findUpload;
-    const fileReply = daemon_serve.fileReply;
-    const dropUpload = daemon_serve.dropUpload;
-    const uploadBaseName = daemon_serve.uploadBaseName;
-    const openUploadDest = daemon_serve.openUploadDest;
-    const handleFileOpen = daemon_serve.handleFileOpen;
-    const handleFileData = daemon_serve.handleFileData;
-    const handleFileClose = daemon_serve.handleFileClose;
-    const dropDownload = daemon_serve.dropDownload;
-    const handleFileGet = daemon_serve.handleFileGet;
-    const handleAppList = daemon_serve.handleAppList;
+    const findUpload = daemon_transfer.findUpload;
+    const fileReply = daemon_transfer.fileReply;
+    const dropUpload = daemon_transfer.dropUpload;
+    const uploadBaseName = daemon_transfer.uploadBaseName;
+    const openUploadDest = daemon_transfer.openUploadDest;
+    const handleFileOpen = daemon_transfer.handleFileOpen;
+    const handleFileData = daemon_transfer.handleFileData;
+    const handleFileClose = daemon_transfer.handleFileClose;
+    const dropDownload = daemon_transfer.dropDownload;
+    const handleFileGet = daemon_transfer.handleFileGet;
+    const handleAppList = daemon_apps.handleAppList;
     const handleAppA11y = daemon_serve.handleAppA11y;
-    const handleRecStart = daemon_serve.handleRecStart;
-    const ListEntry = daemon_serve.ListEntry;
-    const listingError = daemon_serve.listingError;
-    const handleFileList = daemon_serve.handleFileList;
-    const FsOpReq = daemon_serve.FsOpReq;
-    const FsChange = daemon_serve.FsChange;
-    const fsReplyErr = daemon_serve.fsReplyErr;
-    const handleFsOp = daemon_serve.handleFsOp;
-    const millisTimespec = daemon_serve.millisTimespec;
-    const fsOpenView = daemon_serve.fsOpenView;
-    const fsCloseView = daemon_serve.fsCloseView;
-    const dropFsViewAt = daemon_serve.dropFsViewAt;
-    const splitAttrs = daemon_serve.splitAttrs;
-    const fsStartListing = daemon_serve.fsStartListing;
-    const fsStat = daemon_serve.fsStat;
-    const fsRead = daemon_serve.fsRead;
-    const AppEntry = daemon_serve.AppEntry;
-    const fsApps = daemon_serve.fsApps;
-    const handleFsWrite = daemon_serve.handleFsWrite;
-    const fsWatchReadable = daemon_serve.fsWatchReadable;
+    const handleRecStart = daemon_apps.handleRecStart;
+    const ListEntry = daemon_browse.ListEntry;
+    const listingError = daemon_browse.listingError;
+    const handleFileList = daemon_browse.handleFileList;
+    const FsOpReq = daemon_fsops.FsOpReq;
+    const FsChange = daemon_fsops.FsChange;
+    const fsReplyErr = daemon_fsops.fsReplyErr;
+    const handleFsOp = daemon_fsops.handleFsOp;
+    const millisTimespec = daemon_fsops.millisTimespec;
+    const fsOpenView = daemon_fsops.fsOpenView;
+    const fsCloseView = daemon_fsops.fsCloseView;
+    const dropFsViewAt = daemon_fsops.dropFsViewAt;
+    const splitAttrs = daemon_fsops.splitAttrs;
+    const fsStartListing = daemon_fsops.fsStartListing;
+    const fsStat = daemon_fsops.fsStat;
+    const fsRead = daemon_fsops.fsRead;
+    const AppEntry = daemon_fsops.AppEntry;
+    const fsApps = daemon_fsops.fsApps;
+    const handleFsWrite = daemon_fsops.handleFsWrite;
+    const fsWatchReadable = daemon_fsops.fsWatchReadable;
 
     // ── File jobs: split out to daemon_fsjobs.zig ──
     const daemon_fsjobs = @import("daemon_fsjobs.zig");
@@ -4052,14 +4143,10 @@ pub const Daemon = struct {
         ) catch return &dmabuf.linear_capabilities;
         self.dmabuf_initialized = true;
 
-        // EGL vendors may own background threads and internal locks. A
-        // monolith can fork another PTY after this app connects, which makes
-        // child-side pre-exec work unsafe; workers never fork another session.
-        if (!self.isWorker()) {
-            log.info("dmabuf import: modifier path disabled outside an isolated worker", .{});
-            return self.dmabuf_capabilities.items;
-        }
-
+        // EGL vendors may own background threads and internal locks, which
+        // would make child-side pre-exec work unsafe after a fork. App
+        // channels only ever live in a worker, and a worker never forks
+        // another session, so the importer is safe to bring up here.
         if (dmabuf_egl.Importer.init(self.allocator)) |importer_value| {
             var importer = importer_value;
             self.dmabuf_capabilities.ensureTotalCapacity(
@@ -4324,6 +4411,7 @@ pub const Daemon = struct {
     pub const spawnSession = daemon_sessions.spawnSession;
     pub const spawnSessionWithOrigin = daemon_sessions.spawnSessionWithOrigin;
     pub const handleAttach = daemon_sessions.handleAttach;
+    pub const attachClientToSession = daemon_sessions.attachClientToSession;
     const findSession = daemon_sessions.findSession;
     const brokerFindWorker = daemon_sessions.brokerFindWorker;
     const applyWorkerLimits = daemon_sessions.applyWorkerLimits;
@@ -4351,7 +4439,7 @@ pub const Daemon = struct {
     // human operator sharing one app.
 
     /// Label for the current controller ("<kind>#<id>"), written into
-    /// `buf`. Empty when nobody holds the lease. Same shape in monolith
+    /// `buf`. Empty when nobody holds the lease. Same shape in the broker
     /// and worker so the broker can pass it through verbatim.
     pub fn controllerLabel(self: *const Daemon, s: *const Session, buf: []u8) []const u8 {
         _ = self;
@@ -5361,7 +5449,7 @@ pub const Daemon = struct {
     }
 
     pub fn handleList(self: *Daemon, cl: *Client) void {
-        if (self.is_broker) return self.brokerList(cl);
+        if (!self.isWorker()) return self.brokerList(cl);
         var infos: std.ArrayList(SessionInfo) = .empty;
         defer infos.deinit(self.allocator);
         // Per-session cwd strings, owned for the life of this call (the
@@ -5513,6 +5601,71 @@ pub const Daemon = struct {
         };
         var ob: [5]u8 = undefined;
         cl.queueFrame(.chan_open, wire.encodeChanOpen(&ob, ch.id, .tcp_forward));
+    }
+
+    test "forward_open dials loopback, answers chan_open and refuses bad requests" {
+        const t = std.testing;
+        const a = t.allocator;
+        // A loopback listener stands in for the forwarded service.
+        const lfd = platform.socketCloexec(c.AF_INET, c.SOCK_STREAM, 0);
+        try t.expect(lfd >= 0);
+        defer _ = c.close(lfd);
+        var sa = std.mem.zeroes(c.struct_sockaddr_in);
+        sa.sin_family = c.AF_INET;
+        sa.sin_addr.s_addr = std.mem.nativeToBig(u32, c.INADDR_LOOPBACK);
+        try t.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), @sizeOf(c.struct_sockaddr_in)));
+        try t.expectEqual(@as(c_int, 0), c.listen(lfd, 1));
+        var sa_len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+        try t.expectEqual(@as(c_int, 0), c.getsockname(lfd, @ptrCast(&sa), &sa_len));
+        const port = std.mem.bigToNative(u16, sa.sin_port);
+
+        var empty: [0]u8 = .{};
+        var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
+        defer {
+            for (d.channels.items) |ch| ch.deinit();
+            d.channels.deinit(a);
+        }
+        var cl = Client{ .allocator = a, .fd = -1 };
+        defer cl.rbuf.deinit(a);
+        defer cl.wbuf.deinit(a);
+        defer cl.audio_wbuf.deinit(a);
+
+        var req_buf: [64]u8 = undefined;
+        d.handleForward(&cl, try std.fmt.bufPrint(&req_buf, "{{\"port\":{d}}}", .{port}));
+        try t.expectEqual(@as(usize, 1), d.channels.items.len);
+        const ch = d.channels.items[0];
+        try t.expect(ch.tcp);
+        try t.expect(ch.session == null);
+        try t.expectEqual(@as(?*Client, &cl), ch.client);
+        const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(wire.FrameType.chan_open, reply.frame.ftype);
+        const open = wire.decodeChanOpen(reply.frame.payload) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(ch.id, open.id);
+        try t.expectEqual(wire.ChannelKind.tcp_forward, open.kind);
+        // The nonblocking connect lands on the listener: the channel's
+        // fd IS the forwarded connection.
+        var pfd = c.struct_pollfd{ .fd = lfd, .events = c.POLLIN, .revents = 0 };
+        try t.expect(c.poll(&pfd, 1, 2_000) > 0);
+        const peer = c.accept(lfd, null, null);
+        try t.expect(peer >= 0);
+        defer _ = c.close(peer);
+        try t.expectEqual(@as(isize, 2), c.send(peer, "hi", 2, 0));
+        var got: [2]u8 = undefined;
+        var cfd = c.struct_pollfd{ .fd = ch.fd, .events = c.POLLIN, .revents = 0 };
+        try t.expect(c.poll(&cfd, 1, 2_000) > 0);
+        try t.expectEqual(@as(isize, 2), c.recv(ch.fd, &got, 2, 0));
+        try t.expectEqualStrings("hi", &got);
+
+        // Port 0 and malformed JSON are answered, never dialed.
+        cl.wbuf.clearRetainingCapacity();
+        d.handleForward(&cl, "{\"port\":0}");
+        var refusal = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(wire.FrameType.err, refusal.frame.ftype);
+        cl.wbuf.clearRetainingCapacity();
+        d.handleForward(&cl, "{");
+        refusal = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(wire.FrameType.err, refusal.frame.ftype);
+        try t.expectEqual(@as(usize, 1), d.channels.items.len);
     }
 
     const StreamReq = struct { req: u32 = 0, host: []const u8 = "", port: u16 = 0 };
@@ -5947,7 +6100,7 @@ pub const Daemon = struct {
     }
 
     pub fn handleKill(self: *Daemon, cl: *Client, payload: []const u8) void {
-        if (self.is_broker) return self.brokerKill(cl, payload);
+        if (!self.isWorker()) return self.brokerKill(cl, payload);
         var parsed = std.json.parseFromSlice(KillReq, self.allocator, payload, .{
             .ignore_unknown_fields = true,
         }) catch {
@@ -5988,7 +6141,7 @@ pub const Daemon = struct {
         const t = std.testing;
         const a = t.allocator;
         var empty: [0]u8 = .{};
-        var daemon = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
+        var daemon = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..], .role = .worker };
         defer daemon.sessions.deinit(a);
         defer daemon.clients.deinit(a);
         defer daemon.channels.deinit(a);
@@ -6031,8 +6184,10 @@ pub const Daemon = struct {
         try t.expectEqual(wire.FrameType.ok, reply.frame.ftype);
     }
 
+    /// A worker owns one session, so `name` can only be that one; the
+    /// broker is the rename authority and answers through the worker.
     pub fn handleRename(self: *Daemon, cl: *Client, payload: []const u8) void {
-        if (self.is_broker) return self.brokerRename(cl, payload);
+        if (!self.isWorker()) return self.brokerRename(cl, payload);
         var parsed = std.json.parseFromSlice(RenameReq, self.allocator, payload, .{
             .ignore_unknown_fields = true,
         }) catch {
@@ -6045,26 +6200,11 @@ pub const Daemon = struct {
             cl.queueErr("rename needs a name (1-64 chars)");
             return;
         }
-        const s = self.findSession(req.name) orelse {
+        if (self.findSession(req.name) == null) {
             cl.queueErr("no such session");
             return;
-        };
-        if (self.findSession(req.new_name)) |other| {
-            if (other != s) {
-                cl.queueErr("session name already exists");
-                return;
-            }
         }
-        if (self.isWorker()) {
-            self.workerRequestRename(cl, req.new_name);
-            return;
-        }
-        s.renameTo(req.new_name) catch {
-            cl.queueErr("oom");
-            return;
-        };
-        self.broadcastSessionIdentity(s);
-        cl.queueJson(.ok, .{ .ok = true, .name = s.name });
+        self.workerRequestRename(cl, req.new_name);
     }
 
     pub fn removeSession(self: *Daemon, s: *Session) void {
@@ -6664,8 +6804,8 @@ pub const Daemon = struct {
         // reason to live — tear it down so the broker sees control EOF and
         // reaps it (otherwise it polls forever, orphaned, and `list` keeps a
         // stale entry). The `.exit`/`.gone` already queued to the client is
-        // delivered by run()'s flushClientsFinal before we close. The monolith
-        // (no control_fd) keeps running client-less — that's its whole point.
+        // delivered by run()'s flushClientsFinal before we close. The broker
+        // keeps running client-less — that's its whole point.
         if (self.isWorker() and self.sessions.items.len == 0) {
             // Don't exit while a live client still has queued bytes: the
             // post-mortem log push + `.exit` may sit behind megabytes of
@@ -6701,6 +6841,7 @@ pub const Daemon = struct {
                     i += 1; // still alive; check again next tick
                     continue;
                 }
+                if (r == w.pid) self.noteWorkerExit(w, status);
                 _ = self.workers.swapRemove(i);
                 w.deinit();
                 continue;
@@ -6710,13 +6851,27 @@ pub const Daemon = struct {
         self.idleExitCheck();
     }
 
-    /// `--idle-exit`: retire a daemon that has held nothing for anyone
+    /// A clean worker exits 0; anything else is worth a line in the log
+    /// (a signal is usually someone else's doing, a nonzero status the
+    /// worker's own verdict, so only the latter counts as a failure).
+    fn noteWorkerExit(self: *Daemon, w: *Worker, status: c_int) void {
+        if (c.WIFEXITED(status)) {
+            const code = c.WEXITSTATUS(status);
+            if (code == 0) return;
+            self.worker_failures += 1;
+            log.warn("worker pid={d} session='{s}' exited with status {d}", .{ w.pid, w.name, code });
+        } else if (c.WIFSIGNALED(status)) {
+            log.warn("worker pid={d} session='{s}' killed by signal {d}", .{ w.pid, w.name, c.WTERMSIG(status) });
+        }
+    }
+
+    /// `--idle-exit`: retire a broker that has held nothing for anyone
     /// long enough. Counts are taken AFTER the reaps above, so a session
     /// exiting and its viewer leaving in the same tick start the clock
     /// together.
     fn idleExitCheck(self: *Daemon) void {
         if (self.idle_exit_ms <= 0 or self.isWorker()) return;
-        const held = if (self.is_broker) self.workers.items.len else self.sessions.items.len;
+        const held = self.workers.items.len;
         if (held > 0 or self.clients.items.len > 0) {
             self.idle_since_ms = 0;
             return;
@@ -6961,7 +7116,7 @@ const EventIngestTestHarness = struct {
             .screen = self.screen,
             .log = logring.LogRing.init(allocator),
         };
-        self.daemon = .{ .allocator = allocator, .listen_fd = -1, .sock_path = &.{} };
+        self.daemon = .{ .allocator = allocator, .listen_fd = -1, .sock_path = &.{}, .role = .worker };
         self.clients = .{
             .{ .allocator = allocator, .fd = -1, .attached = &self.session },
             .{ .allocator = allocator, .fd = -1, .attached = &self.session },
@@ -7127,6 +7282,35 @@ test "event collector serialization failure snapshots every client before later 
         try t.expectEqual(@as(usize, 0), summary.snapshots);
         try t.expectEqual(@as(usize, 1), summary.events);
     }
+}
+
+test "DECANM switches the daemon's own parser into and out of VT52" {
+    const t = std.testing;
+    const harness = try EventIngestTestHarness.init(t.allocator);
+    defer harness.deinit();
+    harness.session.installScreenSink();
+    var batch = harness.daemon.ingestBegin(&harness.session);
+    defer harness.daemon.ingestFinish(&harness.session, &batch, false);
+
+    // DECRST 2 leaves ANSI: everything after it is VT52, so the parser
+    // that reads those bytes (this one, not a viewer's) must switch.
+    ingestBytes(&harness.session, &batch, "\x1b[?2l");
+    try t.expect(harness.session.parser.vt52_mode);
+    // VT52 direct cursor address: ESC Y <row+32> <col+32>.
+    ingestBytes(&harness.session, &batch, "\x1bY" ++ [_]u8{ 0x20 + 2, 0x20 + 5 });
+    try t.expectEqual(@as(u16, 2), harness.screen.row);
+    try t.expectEqual(@as(u16, 5), harness.screen.col);
+    // ESC < is VT52's own way back, after which CSI parses again.
+    ingestBytes(&harness.session, &batch, "\x1b<");
+    try t.expect(!harness.session.parser.vt52_mode);
+    ingestBytes(&harness.session, &batch, "\x1b[1;2H");
+    try t.expectEqual(@as(u16, 0), harness.screen.row);
+    try t.expectEqual(@as(u16, 1), harness.screen.col);
+    // A second DECRST 2 re-enters VT52 through the same sink.
+    ingestBytes(&harness.session, &batch, "\x1b[?2l\x1bY" ++ [_]u8{ 0x20 + 1, 0x20 + 3 });
+    try t.expect(harness.session.parser.vt52_mode);
+    try t.expectEqual(@as(u16, 1), harness.screen.row);
+    try t.expectEqual(@as(u16, 3), harness.screen.col);
 }
 
 fn runEventsPayloadAllocationFailure(fail_index: ?usize) !usize {

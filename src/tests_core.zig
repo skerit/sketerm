@@ -172,6 +172,14 @@ comptime {
     _ = @import("mux/daemon_fsjobs.zig");
     _ = @import("mux/daemon_native.zig");
     _ = @import("mux/daemon_serve.zig");
+    _ = @import("mux/daemon_apps.zig");
+    _ = @import("mux/daemon_browse.zig");
+    _ = @import("mux/daemon_control.zig");
+    _ = @import("mux/daemon_fsops.zig");
+    _ = @import("mux/daemon_transfer.zig");
+    _ = @import("mux/daemon_udp.zig");
+    _ = @import("mux/daemon_web.zig");
+    _ = @import("mux/daemon_webengine.zig");
     _ = @import("mux/daemon_sessions.zig");
     _ = @import("mux/log.zig");
     _ = @import("mux/logring.zig");
@@ -183,6 +191,7 @@ comptime {
     _ = @import("mux/predict.zig");
     _ = @import("mux/pulse.zig");
     _ = @import("mux/client.zig");
+    _ = @import("mux/capabilities.zig");
     _ = @import("mux/punch.zig");
     _ = @import("mux/rudp.zig");
     _ = @import("mux/selfexec.zig");
@@ -296,7 +305,9 @@ comptime {
     _ = @import("winstream/keymap.zig");
     _ = @import("winstream/proto.zig");
     _ = @import("winstream/source.zig");
+    _ = @import("winstream/sck.zig");
     _ = @import("wlhost/compositor.zig");
+    _ = @import("wlhost/requests.zig");
     _ = @import("wlhost/dmabuf.zig");
     _ = @import("wlhost/keymaps.zig");
     _ = @import("wlhost/pipe.zig");

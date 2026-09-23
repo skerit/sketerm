@@ -14,7 +14,7 @@
 //! compare the hash it prints against the one computed here — a missing,
 //! reordered or duplicated byte changes the digest.
 //!
-//! Run by BOTH smoke-mux (monolith) and smoke-broker (the worker owns
+//! Run by BOTH smoke-mux and smoke-broker (the worker owns
 //! the PTY there; same poll loop, different process).
 
 const std = @import("std");
