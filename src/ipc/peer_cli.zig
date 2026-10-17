@@ -1,4 +1,4 @@
-//! `sketerm peer list|send|read|subject|note|alias`: any program is a peer
+//! `sketerm peer list|send|read|absorbed|subject|note|alias`: any program is a peer
 //! by running this, a client of the same `peer_*` frames the MCP server
 //! speaks (`peerclient.Peer`, no wire of its own). `read --follow`
 //! registers a durable address (`n-`, from its name, which it asks for as
@@ -370,6 +370,32 @@ pub fn sentLine(arena: std.mem.Allocator, id: []const u8, x: peermail.RecipientR
     return aw.written();
 }
 
+/// One absorbed message as `peer_read absorbed` and `sketerm peer
+/// absorbed` print it: who sent it (and to whom, with `show_to`), when,
+/// the gate's probability, then its text.
+pub fn writeAbsorbed(w: *std.Io.Writer, x: peermail.AbsorbedInfo, now_ms: i64, show_to: bool) !void {
+    var ab: [48]u8 = undefined;
+    const when = clock.ago(&ab, now_ms, now_ms - @max(x.age_ms, 1), .short);
+    try w.print("[{s}] from {s}", .{ x.id, if (x.from.alias.len > 0) x.from.alias else x.from.address });
+    if (show_to) try w.print(" to {s}", .{x.to});
+    try w.print(", {s}, p {d:.2}", .{ when, x.p });
+    if (x.reply_to) |r| try w.print(", in reply to {s}", .{r});
+    try w.print(":\n{s}", .{x.text});
+}
+
+const AbsorbedLine = struct {
+    kind: []const u8 = "absorbed",
+    id: []const u8,
+    from: []const u8,
+    from_alias: ?[]const u8 = null,
+    to: []const u8,
+    sent_ms: i64,
+    age_ms: i64,
+    p: f64,
+    text: []const u8,
+    reply_to: ?[]const u8 = null,
+};
+
 // ── what a received item prints as ──────────────────────────────
 
 const MessageLine = struct {
@@ -493,7 +519,7 @@ fn sendReq(arena: std.mem.Allocator, to: []const u8, text: []const u8, reply_to:
 
 // ── arguments ────────────────────────────────────────────────────
 
-pub const Verb = enum { list, send, read, subject, note, alias };
+pub const Verb = enum { list, send, read, absorbed, subject, note, alias };
 
 pub const Cli = struct {
     verb: ?Verb = null,
@@ -563,6 +589,7 @@ pub const Cli = struct {
         switch (verb) {
             .list => if (o.to != null) return error.ExtraArgument,
             .read => if (o.to != null) return error.ExtraArgument,
+            .absorbed => if (o.text != null) return error.ExtraArgument,
             .send => if (o.to == null) return error.NoAddress,
             .subject, .note => {
                 if (o.text != null) return error.ExtraArgument;
@@ -585,7 +612,7 @@ pub const Cli = struct {
         if ((o.reply_to != null or o.quiet) and verb != .send) return error.NotForVerb;
         if (verb == .send and std.mem.count(u8, o.to.?, ",") >= peermail.PEER_TO_MAX) return error.TooManyAddresses;
         if (o.clear and verb != .subject and verb != .note) return error.NotForVerb;
-        if (verb != .list and verb != .alias) {
+        if (verb != .list and verb != .alias and verb != .absorbed) {
             const n = o.name orelse if (verb == .subject or verb == .note) return o else return error.NoName;
             const addr = peeraddr.Address.parse(n) catch return error.BadName;
             if (addr.host != null) return error.BadName;
@@ -598,6 +625,7 @@ pub const HELP =
     \\Usage: sketerm peer list [--json] [--detail]
     \\       sketerm peer send --name NAME [--json] [--quiet] [--reply-to ID] TO[,TO...] [TEXT]
     \\       sketerm peer read --name NAME [--json] [--follow]
+    \\       sketerm peer absorbed [--json] [ADDRESS]
     \\       sketerm peer subject [--name NAME] [TEXT | --clear]
     \\       sketerm peer note [--name NAME] [TEXT | --clear]
     \\       sketerm peer alias [ALIAS]
@@ -625,6 +653,11 @@ pub const HELP =
     \\messages {"kind":"message","id","from","from_alias"?,"sent_ms","age_ms",
     \\"queued","sender_live","sender_state","sender_subject"?,"sender_note"?,"text",
     \\"reply_to"?,"slow"?}, and "event" / "expired_away" for what became of mail.
+    \\
+    \\absorbed prints the messages a sender's peer gate (config peer_gate)
+    \\absorbed for ADDRESS (an alias or an address; default every peer of
+    \\this host), newest first, at most 50 per address: kept apart from the
+    \\mailbox, never pushed to or woken for. Reading them changes nothing.
     \\
     \\subject sets what a session works on, shown by peer_list, in its peer
     \\messages and on its sketerm tab: at most 200 bytes of text without
@@ -780,6 +813,23 @@ pub fn cli(allocator: std.mem.Allocator, args: []const []const u8) u8 {
                 ids.append(arena, idOf(item)) catch break;
             }
             link.peer.ack(ids.items) catch {};
+            return 0;
+        },
+        .absorbed => {
+            if (!link.peer.absorbs()) return fail("the per-user sketerm daemon predates absorbed mail (restart it idle)", .{});
+            const reply = link.peer.absorbed(arena, o.to orelse "", REPLY_MS) catch return fail("the daemon did not answer the absorbed read", .{});
+            var aw: std.Io.Writer.Allocating = .init(arena);
+            const now = clock.wallMs();
+            for (reply.value.absorbed) |x| {
+                if (o.json) {
+                    aw.writer.writeAll(jsonLine(arena, AbsorbedLine{ .id = x.id, .from = x.from.address, .from_alias = nonEmpty(x.from.alias), .to = x.to, .sent_ms = x.sent_ms, .age_ms = x.age_ms, .p = x.p, .text = x.text, .reply_to = x.reply_to }) catch return 1) catch return 1;
+                } else {
+                    writeAbsorbed(&aw.writer, x, now, o.to == null) catch return 1;
+                    aw.writer.writeAll("\n\n") catch return 1;
+                }
+            }
+            if (!o.json and reply.value.absorbed.len == 0) aw.writer.writeAll("no absorbed messages\n") catch return 1;
+            say(1, aw.written());
             return 0;
         },
         .subject, .note, .alias => unreachable,

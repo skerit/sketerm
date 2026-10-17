@@ -18,6 +18,7 @@ const readfile = @import("util/readfile.zig");
 const predict = @import("mux/predict.zig");
 const diag = @import("util/diag.zig");
 const socks5_client = @import("mux/socks5_client.zig");
+const decisions = @import("ipc/decisions.zig");
 const webroute = @import("web/route.zig");
 pub const titlefmt = @import("util/titlefmt.zig");
 
@@ -70,6 +71,9 @@ pub const AppView = enum { window, tab };
 
 /// `app_video_codec`: the viewer's forwarded-app video preference.
 pub const AppVideoCodec = @import("wlhost/vcodec.zig").Preference;
+
+/// `peer_gate` (`vocab.PeerGateMode`).
+pub const PeerGateMode = @import("agent/vocab.zig").PeerGateMode;
 
 /// Which GtkIMContext implementation the keyboard faces use.
 ///
@@ -954,6 +958,20 @@ pub const Config = struct {
     /// host) and joins the hub's federation from its side. Refused with
     /// `peer_hub`. Empty = never dial.
     peer_hub_domain: []const u8 = "",
+    /// Who decides, per recipient, whether a peer message needs it
+    /// (`sketerm mcp`'s peer_send). A message judged unneeded is absorbed:
+    /// kept where only `peer_read absorbed` shows it.
+    peer_gate: PeerGateMode = .off,
+    /// The OpenRouter key; empty = `$OPENROUTER_API_KEY`.
+    peer_gate_key: []const u8 = "",
+    /// The OpenRouter Decisions model.
+    peer_gate_model: []const u8 = decisions.DEFAULT_MODEL,
+    /// The Decisions endpoint (rigs point it at a local fake).
+    peer_gate_url: []const u8 = decisions.DEFAULT_URL,
+    /// How long peer_send waits for the gate before delivering anyway.
+    peer_gate_timeout_ms: u32 = 2000,
+    /// Below this probability a recipient is absorbed.
+    peer_gate_threshold: f32 = 0.3,
     /// Smart copy: when no selection is active, Ctrl+Shift+C
     /// forwards as Ctrl+C (interrupt) instead of being a no-op.
     smart_copy: bool = true,
@@ -2750,6 +2768,12 @@ pub const keys = [_]Key{
     .{ .name = "peer_mail_ttl_hours", .codec = .{ .int = .{ .min = 0, .max = 30 * 24 } } },
     .{ .name = "peer_hub", .codec = .bool },
     .{ .name = "peer_hub_domain", .codec = .string },
+    .{ .name = "peer_gate", .codec = .{ .enum_ = .{} } },
+    .{ .name = "peer_gate_key", .codec = .string },
+    .{ .name = "peer_gate_model", .codec = .string },
+    .{ .name = "peer_gate_url", .codec = .string },
+    .{ .name = "peer_gate_timeout_ms", .codec = .{ .int = .{ .min = 100, .max = 30_000 } } },
+    .{ .name = "peer_gate_threshold", .codec = .{ .float = .{ .min = 0, .max = 1 } } },
     // File browser.
     .{ .name = "files_default_view", .codec = .{ .enum_ = .{} } },
     .{ .name = "files_show_hidden", .codec = .bool },
@@ -6051,4 +6075,28 @@ test "config: every table key is documented in docs/config.md" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "config: the peer gate keys parse and default off; a bad mode or int is refused, a float clamped" {
+    var def = try Config.loadFromBytes(std.testing.allocator, "");
+    defer def.deinit();
+    try std.testing.expectEqual(PeerGateMode.off, def.peer_gate);
+    try std.testing.expectEqualStrings(decisions.DEFAULT_MODEL, def.peer_gate_model);
+    try std.testing.expectEqualStrings(decisions.DEFAULT_URL, def.peer_gate_url);
+    try std.testing.expectEqual(@as(u32, 2000), def.peer_gate_timeout_ms);
+    try std.testing.expectEqual(@as(f32, 0.3), def.peer_gate_threshold);
+    var on = try Config.loadFromBytes(std.testing.allocator, "peer_gate = openrouter\npeer_gate_key = sk-x\npeer_gate_model = m/n\npeer_gate_url = http://127.0.0.1:9/d\npeer_gate_timeout_ms = 500\npeer_gate_threshold = 0.25\n");
+    defer on.deinit();
+    try std.testing.expectEqual(PeerGateMode.openrouter, on.peer_gate);
+    try std.testing.expectEqualStrings("sk-x", on.peer_gate_key);
+    try std.testing.expectEqualStrings("m/n", on.peer_gate_model);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/d", on.peer_gate_url);
+    try std.testing.expectEqual(@as(u32, 500), on.peer_gate_timeout_ms);
+    try std.testing.expectEqual(@as(f32, 0.25), on.peer_gate_threshold);
+    var bad = try Config.loadFromBytes(std.testing.allocator, "peer_gate = maybe\npeer_gate_timeout_ms = 5\npeer_gate_threshold = 1.5\n");
+    defer bad.deinit();
+    try std.testing.expectEqual(PeerGateMode.off, bad.peer_gate);
+    try std.testing.expectEqual(@as(u32, 2000), bad.peer_gate_timeout_ms);
+    // A float out of range is clamped, as every float key is.
+    try std.testing.expectEqual(@as(f32, 1), bad.peer_gate_threshold);
 }

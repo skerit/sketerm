@@ -1071,8 +1071,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) u8 {
     if (policy.allows("peer_send") or policy.allows("peer_read") or policy.allows("peer_list")) {
         const explicit: ?[]const u8 = if (opts.name) |n| (if (std.mem.eql(u8, n, DURABLE_DEFAULT_NAME)) null else n) else null;
         mcp_peer.configure(allocator, .{ .explicit = explicit, .cwd = cwd, .lease = if (registry_lease) |*lease| lease else null });
+        @import("peergate.zig").configure(allocator, &cfg);
     }
     defer mcp_peer.shutdown();
+    defer @import("peergate.zig").shutdown();
 
     // Headless web fallback: with no GUI socket the web_* tools run
     // their own sketerm-webengine inside the instance dir (spawned

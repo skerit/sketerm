@@ -67,6 +67,7 @@ pub const Peer = struct {
     pub fn send(self: *Peer, allocator: std.mem.Allocator, req: peermail.SendReq, timeout_ms: i64) !std.json.Parsed(peermail.SendReply) {
         if (!self.available()) return error.Unsupported;
         if ((req.quiet or req.to_list.len > 0) and !self.slowMail()) return error.Unsupported;
+        if ((req.absorbed.len > 0 or req.urgent) and !self.absorbs()) return error.Unsupported;
         var r = req;
         r.req = self.nextReq();
         try self.conn.sendJson(.peer_send, r);
@@ -105,6 +106,21 @@ pub const Peer = struct {
     /// Whether the broker keeps each live peer's note (welcome flag `peer_note`).
     pub fn notes(self: *const Peer) bool {
         return self.conn.caps.peer_note;
+    }
+
+    /// Whether the broker keeps absorbed mail and takes `urgent` (welcome
+    /// flag `peer_absorb`).
+    pub fn absorbs(self: *const Peer) bool {
+        return self.conn.caps.peer_absorb;
+    }
+
+    /// The absorbed ring of `address` ("" = every address on the broker's
+    /// host), newest first, in the reply's `absorbed`.
+    pub fn absorbed(self: *Peer, allocator: std.mem.Allocator, address: []const u8, timeout_ms: i64) !std.json.Parsed(peermail.ListReply) {
+        if (!self.absorbs()) return error.Unsupported;
+        const req = self.nextReq();
+        try self.conn.sendJson(.peer_list_req, peermail.ListReq{ .req = req, .absorbed = address });
+        return self.awaitReply(peermail.ListReply, allocator, .peer_list, req, timeout_ms);
     }
 
     /// Ask (`subject` null), set or clear (`""`) the subject of `address`.

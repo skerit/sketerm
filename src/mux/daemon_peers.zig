@@ -165,12 +165,19 @@ pub fn handleRegister(d: *Daemon, cl: *Client, payload: []const u8) void {
     s.flush(cl.id, now);
 }
 
-/// `peer_list_req`: every known peer, echoing `req`.
+/// `peer_list_req`: every known peer, echoing `req`; with `absorbed`, the
+/// absorbed ring of that address (every address for "") and no peers.
 pub fn handleListReq(d: *Daemon, cl: *Client, payload: []const u8) void {
     const s = storeFor(d, cl, "peer_list_req") orelse return;
     var parsed = std.json.parseFromSlice(peermail.ListReq, d.allocator, payload, .{ .ignore_unknown_fields = true }) catch
         return cl.queueErrFor("bad peer_list_req request", "peer_list_req");
     defer parsed.deinit();
+    if (parsed.value.absorbed) |address| {
+        var arena: std.heap.ArenaAllocator = .init(d.allocator);
+        defer arena.deinit();
+        const got = s.absorbedList(arena.allocator(), address, clock.wallMs()) catch return cl.queueErrFor("peer list failed on the broker", "peer_list_req");
+        return cl.queueJson(.peer_list, peermail.ListReply{ .req = parsed.value.req, .federation = s.federation(), .absorbed = got });
+    }
     queueList(d, s, cl, parsed.value.req);
 }
 
@@ -279,7 +286,7 @@ pub fn handleMemberHello(d: *Daemon, cl: *Client, payload: []const u8) void {
         .refuse => |r| return refuseHeld(cl, frame, "another daemon of this host holds its link to the hub", l.domain, r, far.instance),
     }
     // The hello goes out before `up` relays the domain's queued mail.
-    cl.queueJson(.peer_hub_hello, peermail.HubHello{ .host = s.host, .as = l.domain, .slow_mail = true, .instance = s.selfInstance(), .beat = true });
+    cl.queueJson(.peer_hub_hello, peermail.HubHello{ .host = s.host, .as = l.domain, .slow_mail = true, .instance = s.selfInstance(), .beat = true, .absorb = true });
     links.acceptCallin(l, cl.id, far, s, clock.wallMs(), clock.nowMs());
 }
 

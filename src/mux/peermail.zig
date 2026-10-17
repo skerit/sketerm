@@ -106,6 +106,11 @@ pub const PEER_TO_MAX: usize = 32;
 /// few missed runs never flip it; a session that ended without its
 /// `SessionEnd` hook reads gone at most this long after.
 pub const HOOK_FRESH_MS: i64 = 120_000;
+/// Absorbed messages kept per address (`peer_send` `absorbed`), newest
+/// last; the oldest goes first.
+pub const ABSORBED_RING: usize = 50;
+/// Text bytes the absorbed ring of one address holds at most.
+pub const ABSORBED_BYTES: usize = 256 * 1024;
 
 // ---------------------------------------------------------------- wire
 
@@ -238,6 +243,26 @@ pub const RegisterReq = struct {
 /// `peer_list_req` body.
 pub const ListReq = struct {
     req: u32 = 0,
+    /// Welcome `peer_absorb`: answer with the absorbed ring of this
+    /// address (an alias works; "" = every address of this host) in
+    /// `ListReply.absorbed`, and no peers. Null = an ordinary list.
+    absorbed: ?[]const u8 = null,
+};
+
+/// One absorbed message (`ListReply.absorbed`): what its sender's gate
+/// judged its recipient need not see. Never pending, never pushed.
+pub const AbsorbedInfo = struct {
+    id: []const u8 = "",
+    from: From = .{},
+    /// The recipient's address.
+    to: []const u8 = "",
+    sent_ms: i64 = 0,
+    /// Broker wall clock at the read minus `sent_ms`.
+    age_ms: i64 = 0,
+    text: []const u8 = "",
+    reply_to: ?[]const u8 = null,
+    /// The gate's probability that the recipient needed it.
+    p: f64 = 0,
 };
 
 /// One id that expired in this address's mailbox before it was read.
@@ -346,6 +371,8 @@ pub const ListReply = struct {
     /// Federated hosts and their links (empty without federation).
     hosts: []const HostInfo = &.{},
     federation: PeerFederation = .off,
+    /// The answer to a `ListReq.absorbed`, newest first.
+    absorbed: []const AbsorbedInfo = &.{},
 };
 
 /// `peer_send` body. `to_list` (welcome `peer_slow_mail`) sends ONE
@@ -359,6 +386,22 @@ pub const SendReq = struct {
     /// Never wake the recipient: slow mail (welcome `peer_slow_mail`).
     quiet: bool = false,
     to_list: []const []const u8 = &.{},
+    /// Welcome `peer_absorb`: the recipients (as named in `to` or
+    /// `to_list`) the sender's gate judged unconcerned, with its
+    /// probability: each gets the message in its absorbed ring instead of
+    /// its mailbox (outcome `absorbed`). A recipient not named here gets
+    /// ordinary mail.
+    absorbed: []const Absorb = &.{},
+    /// Welcome `peer_absorb`: the gate judged it asks to stop or hold
+    /// something now; it wakes past dormancy and the loop cap (not past
+    /// `quiet`).
+    urgent: bool = false,
+};
+
+/// One absorbed recipient of a `SendReq`.
+pub const Absorb = struct {
+    to: []const u8,
+    p: f64 = 0,
 };
 
 /// What became of a message for one address of a `to_list`.
@@ -417,6 +460,8 @@ pub const Deliver = struct {
     /// Slow mail: the server hands it with the session's next turn (or
     /// `peer_read`) and never wakes the session with it.
     quiet: bool = false,
+    /// Its sender's gate judged it asks to stop or hold something now.
+    urgent: bool = false,
 };
 
 /// `peer_event` body: what became of a message this connection sent.
@@ -445,9 +490,11 @@ pub const HubHello = struct {
     instance: Instance = .{},
     /// The hub beats on this link and takes beats (`peer_link_beat`).
     beat: bool = false,
+    /// The hub keeps absorbed mail and judges `urgent` (`peer_absorb`).
+    absorb: bool = false,
 
     pub fn far(self: HubHello) Far {
-        return .{ .instance = self.instance, .beats = self.beat, .slow = self.slow_mail };
+        return .{ .instance = self.instance, .beats = self.beat, .slow = self.slow_mail, .absorb = self.absorb };
     }
 };
 
@@ -461,9 +508,11 @@ pub const MemberHello = struct {
     instance: Instance = .{},
     /// As `HubHello.beat`, for the member.
     beat: bool = false,
+    /// As `HubHello.absorb`, for the member.
+    absorb: bool = false,
 
     pub fn far(self: MemberHello) Far {
-        return .{ .instance = self.instance, .beats = self.beat, .slow = self.slow_mail };
+        return .{ .instance = self.instance, .beats = self.beat, .slow = self.slow_mail, .absorb = self.absorb };
     }
 };
 
@@ -475,6 +524,8 @@ pub const Far = struct {
     beats: bool = false,
     /// It reads slow mail and keys relays by (id, to).
     slow: bool = false,
+    /// It keeps absorbed mail and judges `urgent` (`peer_absorb`).
+    absorb: bool = false,
 };
 
 /// The `.err` body a link end refuses a hello with. `link_held`: another
@@ -602,6 +653,13 @@ pub const Relay = struct {
     /// member's own peers (a newer claim that conflicted), addresses as
     /// the member names them. A member that predates aliases ignores it.
     grants: []const Grant = &.{},
+    /// `mail`: absorbed for its recipient (`SendReq.absorbed`), with the
+    /// gate's probability; sent only to a far broker that said `absorb`,
+    /// any other gets it as ordinary mail.
+    absorbed: bool = false,
+    gate_p: f64 = 0,
+    /// `mail`: `SendReq.urgent`; a far broker without `absorb` ignores it.
+    urgent: bool = false,
 };
 
 /// The alias the hub decided for one peer of a member.
@@ -683,6 +741,13 @@ pub const Item = struct {
     to_alias: []const u8 = "",
     /// A message: slow mail (`Deliver.quiet`), decided when it was routed.
     quiet: bool = false,
+    /// A message: absorbed for its recipient (an outbound one keeps the
+    /// flag for its relay; a local one lives in its box's absorbed ring),
+    /// with the gate's probability.
+    absorbed: bool = false,
+    gate_p: f64 = 0,
+    /// A message: `SendReq.urgent`.
+    urgent: bool = false,
 
     pub const Kind = enum { message, event };
 };
@@ -733,6 +798,11 @@ const Box = struct {
     note: []u8 = &.{},
     /// Wall ms the note was last set; 0 = none.
     note_ms: i64 = 0,
+    /// Absorbed messages (`Item.absorbed`), oldest first, bounded by
+    /// `ABSORBED_RING` and `ABSORBED_BYTES`; never pending, never
+    /// persisted, read only by `absorbedList`.
+    absorbed: std.ArrayList(*Stored) = .empty,
+    absorbed_bytes: usize = 0,
 
     /// Its session runs while its server is down (`PeerInfo.no_mcp`).
     fn noMcp(self: *const Box, now: i64) bool {
@@ -913,6 +983,9 @@ const Route = struct {
     /// The far broker reads slow mail and keys relays by (id, to) (its
     /// welcome or hello said `slow_mail`); learned anew on every link-up.
     far_slow: bool = false,
+    /// The far broker keeps absorbed mail (`Far.absorb`); learned anew on
+    /// every link-up. Without it absorbed mail is relayed as ordinary mail.
+    far_absorb: bool = false,
     /// Hub: aliases decided for this link's peers (`Grant`, addresses as
     /// the hub names them, owned), sent with each presence until the
     /// member reports them.
@@ -1067,6 +1140,9 @@ const Msg = struct {
     text: []const u8,
     reply_to: ?[]const u8 = null,
     quiet: bool = false,
+    /// Absorbed for its recipient, with the gate's probability.
+    absorb: ?f64 = null,
+    urgent: bool = false,
 };
 
 pub const Store = struct {
@@ -1382,6 +1458,9 @@ pub const Store = struct {
     }
 
     fn msgFrom(self: *const Store, sender: *const Peer, req: SendReq, now: i64, id: ?[]const u8) Msg {
+        const absorb: ?f64 = for (req.absorbed) |x| {
+            if (std.mem.eql(u8, x.to, req.to)) break x.p;
+        } else null;
         return .{
             .id = id,
             .from = .{ .address = sender.address, .host = self.host, .cwd = sender.cwd, .app = sender.app, .pid = sender.pid, .alias = self.aliasOf(sender.address) },
@@ -1390,6 +1469,8 @@ pub const Store = struct {
             .text = req.text,
             .reply_to = req.reply_to,
             .quiet = req.quiet,
+            .absorb = absorb,
+            .urgent = req.urgent,
         };
     }
 
@@ -1418,10 +1499,17 @@ pub const Store = struct {
             if (self.liveClaimant(addr.name)) return refused(.name_taken_ambiguous);
             break :blk b;
         };
+        // Absorbed: its ring, never its mailbox; nothing is pushed, woken
+        // or counted against the loop cap.
+        if (msg.absorb) |p| {
+            const id = msg.id orelse try mintId(id_buf);
+            try self.keepAbsorbed(box, .{ .kind = .message, .id = id, .from = msg.from, .to = addr.name, .sent_ms = msg.sent_ms, .text = msg.text, .reply_to = msg.reply_to, .absorbed = true, .gate_p = p, .urgent = msg.urgent });
+            return .{ .id = id, .outcome = .absorbed, .to_state = if (live) |l| l.state else .gone };
+        }
         if (full(box, msg.text.len)) return refused(.mailbox_full);
 
         // A recipient that cannot hold slow mail is woken, as before.
-        const verdict: peerwake.Verdict = if (live) |l| (if (l.slow_mail) peerwake.judge(self.wake, &self.limiter, self.allocator, msg.quiet, msg.from.address, addr.name, recipientOf(l), now) else .wake) else .wake;
+        const verdict: peerwake.Verdict = if (live) |l| (if (l.slow_mail) peerwake.judge(self.wake, &self.limiter, self.allocator, .{ .quiet = msg.quiet, .urgent = msg.urgent }, msg.from.address, addr.name, recipientOf(l), now) else .wake) else .wake;
         const slow = switch (verdict) {
             .wake => false,
             .slow => true,
@@ -1438,6 +1526,7 @@ pub const Store = struct {
             .queued = live == null,
             // Mail waiting for a server keeps the sender's word.
             .quiet = if (live != null) slow else msg.quiet,
+            .urgent = msg.urgent,
         });
         try self.appendItem(box, s);
         if (live) |l| {
@@ -1476,6 +1565,9 @@ pub const Store = struct {
             .text = msg.text,
             .reply_to = msg.reply_to,
             .quiet = msg.quiet,
+            .absorbed = msg.absorb != null,
+            .gate_p = msg.absorb orelse 0,
+            .urgent = msg.urgent,
         });
         try self.appendItem(r.box, s);
         if (r.conn != 0 and self.relayItem(r, s, now)) {
@@ -1607,6 +1699,46 @@ pub const Store = struct {
                 .alias = b.alias,
                 .no_mcp = no_mcp,
             });
+        }
+    }
+
+    /// The absorbed ring of `address` (resolved like a send's `to`; "" =
+    /// every address of this host), newest first. Strings borrow the
+    /// store; valid until its next mutation.
+    pub fn absorbedList(self: *Store, arena: std.mem.Allocator, address: []const u8, now: i64) error{OutOfMemory}![]AbsorbedInfo {
+        var out: std.ArrayList(AbsorbedInfo) = .empty;
+        const want: ?[]const u8 = if (address.len == 0) null else self.resolve(address);
+        for (self.boxes.items) |b| {
+            if (b.isRoute()) continue;
+            if (want) |w| if (!std.mem.eql(u8, b.address, w)) continue;
+            var i = b.absorbed.items.len;
+            while (i > 0) {
+                i -= 1;
+                const it = &b.absorbed.items[i].item;
+                try out.append(arena, .{ .id = it.id, .from = it.from, .to = it.to, .sent_ms = it.sent_ms, .age_ms = now - it.sent_ms, .text = it.text, .reply_to = it.reply_to, .p = it.gate_p });
+            }
+        }
+        const newest = struct {
+            fn first(_: void, x: AbsorbedInfo, y: AbsorbedInfo) bool {
+                return x.sent_ms > y.sent_ms;
+            }
+        };
+        if (want == null) std.mem.sort(AbsorbedInfo, out.items, {}, newest.first);
+        return out.items;
+    }
+
+    /// Keep `item` in `box`'s absorbed ring, dropping the oldest past its bounds.
+    fn keepAbsorbed(self: *Store, box: *Box, item: Item) error{OutOfMemory}!void {
+        const s = try self.newStored(item);
+        box.absorbed.append(self.allocator, s) catch |e| {
+            freeStored(self.allocator, s);
+            return e;
+        };
+        box.absorbed_bytes += s.item.text.len;
+        while (box.absorbed.items.len > ABSORBED_RING or (box.absorbed_bytes > ABSORBED_BYTES and box.absorbed.items.len > 1)) {
+            const old = box.absorbed.orderedRemove(0);
+            box.absorbed_bytes -= old.item.text.len;
+            freeStored(self.allocator, old);
         }
     }
 
@@ -2151,6 +2283,7 @@ pub const Store = struct {
     pub fn linkUp(self: *Store, domain: []const u8, conn: u32, far: Far, now: i64, mono: i64) void {
         const r = self.routeNamed(domain) orelse return;
         r.far_slow = far.slow;
+        r.far_absorb = far.absorb;
         self.hold(r, conn, far, now, mono);
     }
 
@@ -2182,6 +2315,7 @@ pub const Store = struct {
         self.touchFile(r.box);
         r.direction = direction;
         r.far_slow = hello.slow_mail;
+        r.far_absorb = hello.absorb;
         self.hold(r, conn, hello.far(), now, mono);
     }
 
@@ -2391,6 +2525,8 @@ pub const Store = struct {
             .text = rl.text,
             .reply_to = rl.reply_to,
             .quiet = rl.quiet,
+            .absorb = if (rl.absorbed) rl.gate_p else null,
+            .urgent = rl.urgent,
         }, .{ .link = r.conn }, now, &idb);
         if (!res.deferred) self.answerStored(r, rl.id, .message, to, .{ .outcome = res.outcome, .reason = res.reason, .to_state = res.to_state, .to_polls = res.to_polls, .to_no_mcp = res.to_no_mcp });
     }
@@ -2485,6 +2621,10 @@ pub const Store = struct {
                 .text = it.text,
                 .reply_to = it.reply_to,
                 .quiet = it.quiet,
+                // A far broker without `absorb` takes it as ordinary mail.
+                .absorbed = it.absorbed and r.far_absorb,
+                .gate_p = it.gate_p,
+                .urgent = it.urgent and r.far_absorb,
             },
             .event => .{
                 .kind = .event,
@@ -2514,7 +2654,7 @@ pub const Store = struct {
             .id = id,
             .of = of,
             .to = self.outAddr(&tb, r, to),
-            .outcome = if (r.far_slow) ans.outcome else ans.outcome.compat(),
+            .outcome = if (!r.far_absorb and ans.outcome == .absorbed) .delivered else if (r.far_slow) ans.outcome else ans.outcome.compat(),
             .reason = if (r.far_slow) ans.reason else if (ans.reason) |why| why.compat() else null,
             .to_state = ans.to_state,
             .to_polls = ans.to_polls,
@@ -2889,6 +3029,7 @@ pub const Store = struct {
                     .sender_note = sp.note,
                     .queued = it.queued,
                     .quiet = it.quiet,
+                    .urgent = it.urgent,
                 } });
             },
             .event => self.emit.call(conn, .{ .event = .{
@@ -3137,6 +3278,8 @@ pub const Store = struct {
     fn freeBox(self: *Store, b: *Box) void {
         for (b.items.items) |s| freeStored(self.allocator, s);
         b.items.deinit(self.allocator);
+        for (b.absorbed.items) |s| freeStored(self.allocator, s);
+        b.absorbed.deinit(self.allocator);
         self.allocator.free(b.address);
         self.allocator.free(b.subject);
         self.allocator.free(b.note);
@@ -3275,6 +3418,7 @@ const Rec = struct {
         results: []const RecipientResult = &.{},
         to_polls: bool = false,
         to_alias: []const u8 = "",
+        urgent: bool = false,
     };
 
     fn init() Rec {
@@ -3294,7 +3438,7 @@ const Rec = struct {
         const a = self.arena.allocator();
         for (self.dead.items) |d| if (d == conn) return false;
         const g: Got = switch (out) {
-            .deliver => |d| .{ .conn = conn, .kind = .deliver, .id = a.dupe(u8, d.id) catch "", .to = a.dupe(u8, d.to) catch "", .queued = d.queued, .age_ms = d.age_ms, .text = a.dupe(u8, d.text) catch "", .from = a.dupe(u8, d.from.address) catch "", .sender_state = d.sender_state, .sender_subject = a.dupe(u8, d.sender_subject) catch "", .sender_note = a.dupe(u8, d.sender_note) catch "", .quiet = d.quiet, .from_alias = a.dupe(u8, d.from.alias) catch "" },
+            .deliver => |d| .{ .conn = conn, .kind = .deliver, .id = a.dupe(u8, d.id) catch "", .to = a.dupe(u8, d.to) catch "", .queued = d.queued, .age_ms = d.age_ms, .text = a.dupe(u8, d.text) catch "", .from = a.dupe(u8, d.from.address) catch "", .sender_state = d.sender_state, .sender_subject = a.dupe(u8, d.sender_subject) catch "", .sender_note = a.dupe(u8, d.sender_note) catch "", .quiet = d.quiet, .urgent = d.urgent, .from_alias = a.dupe(u8, d.from.alias) catch "" },
             .event => |e| .{ .conn = conn, .kind = .event, .id = a.dupe(u8, e.id) catch "", .outcome = e.outcome, .reason = e.reason, .to = a.dupe(u8, e.to) catch "", .queued_ms = e.queued_ms, .quiet = e.quiet, .to_alias = a.dupe(u8, e.to_alias) catch "" },
             .reply => |r| .{ .conn = conn, .kind = .reply, .id = a.dupe(u8, r.id) catch "", .outcome = r.outcome, .reason = r.reason, .to_state = r.to_state, .to_polls = r.to_polls, .req = r.req, .results = dupeResults(a, r.results) },
             .relay => |r| .{ .conn = conn, .kind = .relay, .id = a.dupe(u8, r.id) catch "", .relay = r.kind, .outcome = r.outcome, .reason = r.reason },
@@ -4431,6 +4575,8 @@ const Net = struct {
     hub_daemon: Instance = .{},
     mem_daemon: Instance = .{},
     beats: bool = false,
+    /// Each side keeps absorbed mail (`Far.absorb`); false = both predate it.
+    absorb: bool = true,
 
     fn init(net: *Net, dir: ?[]const u8) !void {
         return net.initLink(dir, .outbound);
@@ -4466,8 +4612,8 @@ const Net = struct {
 
     fn connect(net: *Net, now: i64) !void {
         net.up = true;
-        try net.mem.uplinkUp(net.mem_link, .{ .host = "hub", .as = "box", .slow_mail = net.slow, .instance = net.hub_daemon, .beat = net.beats }, net.mem_direction, now + net.skew, now);
-        net.hub.linkUp("box", net.hub_link, .{ .slow = net.slow, .instance = net.mem_daemon, .beats = net.beats }, now, now);
+        try net.mem.uplinkUp(net.mem_link, .{ .host = "hub", .as = "box", .slow_mail = net.slow, .instance = net.hub_daemon, .beat = net.beats, .absorb = net.absorb }, net.mem_direction, now + net.skew, now);
+        net.hub.linkUp("box", net.hub_link, .{ .slow = net.slow, .instance = net.mem_daemon, .beats = net.beats, .absorb = net.absorb }, now, now);
     }
 
     /// Both ends see the link drop; the next one gets new connection ids.
@@ -5139,4 +5285,130 @@ test "federation: a member keeps the hub that holds its uplink; a second hub is 
     // The hub holding it hangs up: the second hub may link.
     net.mem.connGone(net.mem_link, 10);
     try t.expect(net.mem.admit("", .{ .id = "hub2", .pid = 21 }) == .take);
+}
+
+test "absorbed: the ring, never the mailbox: nothing pushed, pending or redelivered, no sender event; read explicitly, bounded" {
+    var rec = Rec.init();
+    defer rec.deinit();
+    var s = try Store.init(t.allocator, .{ .host = "h", .ttl_ms = 1000, .emit = rec.emit() });
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try s.register(1, regSlow("zenit"), 0);
+    try s.register(2, regSlow("qq"), 0);
+    try s.register(3, regSlow("rr"), 0);
+    var idb: [ID_LEN]u8 = undefined;
+    // 1. qq is named absorbed: its ring, outcome absorbed, nothing pushed.
+    const r = try s.send(1, .{ .to = "qq", .text = "LANDED x", .absorbed = &.{.{ .to = "qq", .p = 0.06 }} }, 100, &idb);
+    try t.expectEqual(PeerOutcome.absorbed, r.outcome);
+    try t.expectEqual(@as(?PeerState, .idle), r.to_state);
+    const id = try a.dupe(u8, r.id);
+    try t.expectEqual(@as(usize, 0), rec.count(2, .deliver));
+    try t.expectEqual(@as(u32, 0), listed(&s, a, "qq").?.pending);
+    // 2. A reconnect redelivers nothing; the TTL sweep raises no event.
+    s.deregister(2, 200);
+    try s.register(4, regSlow("qq"), 300);
+    s.flush(4, 300);
+    try t.expectEqual(@as(usize, 0), rec.count(4, .deliver));
+    s.sweep(5000);
+    try t.expectEqual(@as(usize, 0), rec.count(1, .event));
+    try t.expectEqual(@as(usize, 0), rec.count(4, .event));
+    // 3. The explicit read: by address, by every address; another has none.
+    const got = try s.absorbedList(a, "qq", 1100);
+    try t.expectEqual(@as(usize, 1), got.len);
+    try t.expectEqualStrings(id, got[0].id);
+    try t.expectEqualStrings("LANDED x", got[0].text);
+    try t.expectEqualStrings("zenit", got[0].from.address);
+    try t.expectEqual(@as(f64, 0.06), got[0].p);
+    try t.expectEqual(@as(i64, 1000), got[0].age_ms);
+    try t.expectEqual(@as(usize, 1), (try s.absorbedList(a, "", 1100)).len);
+    try t.expectEqual(@as(usize, 0), (try s.absorbedList(a, "rr", 1100)).len);
+    // 4. A to list: each recipient on its own, under one id.
+    const m = try s.sendMany(a, 1, .{ .to_list = &.{ "qq", "rr" }, .text = "please review", .absorbed = &.{.{ .to = "qq", .p = 0.1 }} }, 2000, &idb);
+    try t.expectEqual(PeerOutcome.absorbed, m.results[0].outcome);
+    try t.expectEqual(PeerOutcome.delivered, m.results[1].outcome);
+    try t.expectEqual(@as(usize, 0), rec.count(4, .deliver));
+    try t.expectEqual(@as(usize, 1), rec.count(3, .deliver));
+    // 5. Bounded: the newest ABSORBED_RING by count, newest first.
+    var tb: [16]u8 = undefined;
+    for (0..ABSORBED_RING + 10) |i| _ = try s.send(1, .{ .to = "qq", .text = try std.fmt.bufPrint(&tb, "m{d}", .{i}), .absorbed = &.{.{ .to = "qq" }} }, @intCast(3000 + i), &idb);
+    const ring = try s.absorbedList(a, "qq", 9000);
+    try t.expectEqual(ABSORBED_RING, ring.len);
+    try t.expectEqualStrings(try std.fmt.bufPrint(&tb, "m{d}", .{ABSORBED_RING + 9}), ring[0].text);
+    // ... and by bytes.
+    const big = try a.alloc(u8, 60 * 1024);
+    @memset(big, 'b');
+    for (0..6) |i| try t.expectEqual(PeerOutcome.absorbed, (try s.send(1, .{ .to = "qq", .text = big, .absorbed = &.{.{ .to = "qq" }} }, @intCast(9000 + i), &idb)).outcome);
+    const box = s.boxOf("qq").?;
+    try t.expect(box.absorbed_bytes <= ABSORBED_BYTES);
+    try t.expectEqual(@as(usize, 4), box.absorbed.items.len);
+    // 6. Refusals still come first: an unknown address is refused, not absorbed.
+    try t.expectEqual(PeerOutcome.refused, (try s.send(1, .{ .to = "nobody", .text = "x", .absorbed = &.{.{ .to = "nobody" }} }, 9500, &idb)).outcome);
+}
+
+test "urgent: wakes a dormant recipient and a loop-limited pair, never past quiet; the delivery says so" {
+    var rec = Rec.init();
+    defer rec.deinit();
+    var s = try Store.init(t.allocator, .{ .host = "h", .emit = rec.emit() });
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const MIN: i64 = 60_000;
+    try s.register(1, regSlow("alice"), 0);
+    var bob = regSlow("bob");
+    bob.facts = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"context_used_tokens\":400000}", .{});
+    try s.register(2, bob, 0);
+    var idb: [ID_LEN]u8 = undefined;
+    const later = 61 * MIN;
+    try t.expectEqual(PeerOutcome.queued_slow, (try s.send(1, .{ .to = "bob", .text = "fyi" }, later, &idb)).outcome);
+    const u = try s.send(1, .{ .to = "bob", .text = "stop the push", .urgent = true }, later, &idb);
+    try t.expectEqual(PeerOutcome.delivered, u.outcome);
+    try t.expect(rec.last().urgent and !rec.last().quiet);
+    const q = try s.send(1, .{ .to = "bob", .text = "x", .urgent = true, .quiet = true }, later, &idb);
+    try t.expectEqual(PeerOutcome.queued_slow, q.outcome);
+    // The loop cap: past it, urgent still wakes.
+    try s.register(3, regSlow("carol"), later);
+    for (0..peerwake.LOOP_WAKES_MAX) |_| _ = try s.send(1, .{ .to = "carol", .text = "x" }, later, &idb);
+    try t.expectEqual(PeerOutcome.queued_slow, (try s.send(1, .{ .to = "carol", .text = "x" }, later, &idb)).outcome);
+    try t.expectEqual(PeerOutcome.delivered, (try s.send(1, .{ .to = "carol", .text = "x", .urgent = true }, later, &idb)).outcome);
+}
+
+test "federation: absorbed and urgent cross a link that says absorb; an older far side gets ordinary mail" {
+    for ([_]bool{ true, false }) |absorb| {
+        var net: Net = undefined;
+        try net.init(null);
+        defer net.deinit();
+        net.absorb = absorb;
+        var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        try net.hub.register(1, regSlow("zenit"), 0);
+        try net.mem.register(1, regSlow("alice"), 0);
+        try net.connect(100);
+        try net.pump(100);
+        var idb: [ID_LEN]u8 = undefined;
+        const r = try net.hub.send(1, .{ .req = 5, .to = "box/alice", .text = "LANDED y", .absorbed = &.{.{ .to = "box/alice", .p = 0.04 }} }, 200, &idb);
+        try t.expect(r.deferred);
+        try net.pump(200);
+        const rep = lastOf(&net.hub_rec, 1, .reply) orelse return error.TestUnexpectedResult;
+        if (absorb) {
+            try t.expectEqual(PeerOutcome.absorbed, rep.outcome);
+            try t.expectEqual(@as(usize, 0), net.mem_rec.count(1, .deliver));
+            const ring = try net.mem.absorbedList(a, "alice", 300);
+            try t.expectEqual(@as(usize, 1), ring.len);
+            try t.expectEqual(@as(f64, 0.04), ring[0].p);
+            try t.expectEqualStrings("LANDED y", ring[0].text);
+        } else {
+            // Fail-open: the far side never heard of absorbed mail.
+            try t.expectEqual(PeerOutcome.delivered, rep.outcome);
+            try t.expectEqual(@as(usize, 1), net.mem_rec.count(1, .deliver));
+            try t.expectEqual(@as(usize, 0), (try net.mem.absorbedList(a, "", 300)).len);
+        }
+        // urgent rides the relay to a far side that keeps it.
+        _ = try net.hub.send(1, .{ .req = 6, .to = "box/alice", .text = "hold", .urgent = true }, 300, &idb);
+        try net.pump(300);
+        try t.expectEqual(absorb, (lastOf(&net.mem_rec, 1, .deliver) orelse return error.TestUnexpectedResult).urgent);
+    }
 }

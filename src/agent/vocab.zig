@@ -164,12 +164,17 @@ pub const PeerOutcome = enum {
     /// (or `peer_read`). The sender asked `quiet`, or the reason says why
     /// (`dormant`, `loop_limited`).
     queued_slow,
+    /// The sender's gate judged it needs no action from this recipient
+    /// (`peer_gate`): kept in the recipient's absorbed ring, never in its
+    /// mailbox, so nothing pushes, wakes or hands it out; only an explicit
+    /// `peer_read absorbed` shows it (welcome `peer_absorb`).
+    absorbed,
 
-    /// What a client that predates `queued_slow` reads instead: such a
-    /// client fails to parse a member it does not know.
+    /// What a client that predates `queued_slow` (and `absorbed`) reads
+    /// instead: such a client fails to parse a member it does not know.
     pub fn compat(self: PeerOutcome) PeerOutcome {
         return switch (self) {
-            .queued_slow => .delivered,
+            .queued_slow, .absorbed => .delivered,
             .delivered, .queued, .refused, .expired => self,
         };
     }
@@ -326,6 +331,86 @@ pub const PeerUnavailable = enum {
         };
     }
 };
+
+/// `peer_gate`: who decides whether a peer message needs each recipient.
+/// `off` delivers everything; `openrouter` asks OpenRouter's Decisions
+/// endpoint once per send (the message text leaves the host, with ZDR).
+pub const PeerGateMode = enum { off, openrouter };
+
+/// What the peer gate made of one recipient (`peer_send` `disposition`).
+pub const GateDisposition = enum {
+    /// Judged needed (p at or above the threshold): delivered.
+    needed,
+    /// Judged unneeded: absorbed, never in its mailbox.
+    absorbed,
+    /// Not judged (`gate_reason` says why): delivered, fail-open.
+    ungated,
+};
+
+/// Why the peer gate did not judge a recipient, besides a failed request
+/// (`DecisionFailure`); the two share no member, so one `gate_reason`
+/// string names either.
+pub const GateSkip = enum {
+    /// `peer_gate = off`.
+    off,
+    /// `peer_gate = openrouter` without `peer_gate_key` or `$OPENROUTER_API_KEY`.
+    no_key,
+    /// OpenRouter refused the key (401/402/403) earlier in this process.
+    auth_off,
+    /// The per-user daemon predates absorbed mail (welcome `peer_absorb`).
+    daemon_too_old,
+    /// The peer list does not know the recipient.
+    unknown_recipient,
+    /// The peer list could not be read.
+    list_failed,
+
+    pub fn describe(self: GateSkip) []const u8 {
+        return switch (self) {
+            .off => "the gate is off",
+            .no_key => "no OpenRouter key (peer_gate_key or OPENROUTER_API_KEY)",
+            .auth_off => "the gate turned itself off after OpenRouter refused the key",
+            .daemon_too_old => "the per-user daemon predates absorbed mail",
+            .unknown_recipient => "the peer list does not know that recipient",
+            .list_failed => "the peer list could not be read",
+        };
+    }
+};
+
+/// Why a decisions request (`ipc/decisions.zig`) has no answers.
+pub const DecisionFailure = enum {
+    /// The deadline passed before an answer.
+    timeout,
+    /// Too many requests are still running.
+    busy,
+    /// Connecting, TLS, sending or reading failed.
+    network,
+    /// 401, 402 or 403: retrying cannot help, so the caller stops asking.
+    auth,
+    /// Any other non-200 status.
+    http,
+    /// A 200 whose body lacks a probability in [0, 1] for an asked id.
+    invalid_answer,
+    /// The URL or the body could not be built.
+    invalid_request,
+
+    pub fn describe(self: DecisionFailure) []const u8 {
+        return switch (self) {
+            .timeout => "no answer before the deadline",
+            .busy => "too many decision requests are still running",
+            .network => "the decision endpoint could not be reached",
+            .auth => "the decision endpoint refused the key",
+            .http => "the decision endpoint answered an error status",
+            .invalid_answer => "the decision endpoint's answer lacked a valid probability",
+            .invalid_request => "the decision request could not be built",
+        };
+    }
+};
+
+comptime {
+    for (std.meta.fieldNames(GateSkip)) |a| for (std.meta.fieldNames(DecisionFailure)) |b| {
+        if (std.mem.eql(u8, a, b)) @compileError("gate reason '" ++ a ++ "' is both a skip and a failure");
+    };
+}
 
 pub const State = enum {
     starting,
@@ -639,12 +724,12 @@ test "peer vocabulary: every state ranked except unknown, every reason described
     for (std.enums.values(PeerUnavailable)) |r| try t.expect(r.describe().len > 0);
     for (std.enums.values(PeerLinkWhy)) |w| try t.expect(w.label().len > 0);
     try t.expectEqualStrings("waiting_user", names(PeerState)[3]);
-    try t.expectEqual(@as(usize, 5), names(PeerOutcome).len);
+    try t.expectEqual(@as(usize, 6), names(PeerOutcome).len);
     try t.expect(RefuseReason.host_unreachable.queues());
     try t.expect(RefuseReason.dormant.queues() and RefuseReason.loop_limited.queues());
     try t.expect(!RefuseReason.unknown_address.queues());
     // An old client never sees a member it predates.
-    for (std.enums.values(PeerOutcome)) |o| try t.expect(o.compat() != .queued_slow);
+    for (std.enums.values(PeerOutcome)) |o| try t.expect(o.compat() != .queued_slow and o.compat() != .absorbed);
     for (std.enums.values(RefuseReason)) |r| if (r.compat()) |x| try t.expect(x != .dormant and x != .loop_limited);
     try t.expectEqualStrings("unsupported", names(PeerLink)[2]);
     try t.expectEqualStrings("member", names(PeerFederation)[1]);

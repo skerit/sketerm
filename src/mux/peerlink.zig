@@ -59,6 +59,7 @@ pub const DialResult = struct {
     peer_callin: bool = false,
     peer_slow_mail: bool = false,
     peer_link_beat: bool = false,
+    peer_absorb: bool = false,
     /// A failed dial: why (`dialWhy`), and what said so.
     why: ?PeerLinkWhy = null,
     detail: []const u8 = "",
@@ -426,11 +427,12 @@ pub const Links = struct {
                 l.conn.?.caps.peer_callin = res.peer_callin;
                 l.conn.?.caps.peer_slow_mail = res.peer_slow_mail;
                 l.conn.?.caps.peer_link_beat = res.peer_link_beat;
-                const far: peermail.Far = .{ .beats = res.peer_link_beat, .slow = res.peer_slow_mail };
+                l.conn.?.caps.peer_absorb = res.peer_absorb;
+                const far: peermail.Far = .{ .beats = res.peer_link_beat, .slow = res.peer_slow_mail, .absorb = res.peer_absorb };
                 const hello = if (self.hub)
-                    l.conn.?.queueJson(.peer_hub_hello, peermail.HubHello{ .host = store.host, .as = l.domain, .slow_mail = true, .instance = store.selfInstance(), .beat = true })
+                    l.conn.?.queueJson(.peer_hub_hello, peermail.HubHello{ .host = store.host, .as = l.domain, .slow_mail = true, .instance = store.selfInstance(), .beat = true, .absorb = true })
                 else
-                    l.conn.?.queueJson(.peer_member_hello, peermail.MemberHello{ .host = store.host, .slow_mail = true, .instance = store.selfInstance(), .beat = true });
+                    l.conn.?.queueJson(.peer_member_hello, peermail.MemberHello{ .host = store.host, .slow_mail = true, .instance = store.selfInstance(), .beat = true, .absorb = true });
                 hello catch return self.drop(l, store, now, wall, .dropped, "the hello could not be sent");
                 if (self.hub) return self.up(l, id, far, store, wall, now);
                 l.phase = .greeting;
@@ -565,6 +567,7 @@ fn dialChild(spec: []const u8, out_fd: c_int) noreturn {
             .peer_callin = conn.caps.peer_callin,
             .peer_slow_mail = conn.caps.peer_slow_mail,
             .peer_link_beat = conn.caps.peer_link_beat,
+            .peer_absorb = conn.caps.peer_absorb,
             .version = conn.serverVersion(),
         };
         conn_fd = conn.fd;

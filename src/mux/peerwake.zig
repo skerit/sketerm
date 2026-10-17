@@ -177,12 +177,22 @@ pub const Limiter = struct {
     }
 };
 
+/// What the sender said of a message: `quiet` asks for slow mail; `urgent`
+/// (its gate judged it asks to stop or hold something now) wakes past
+/// dormancy and the loop cap, but never past `quiet`.
+pub const Mark = struct {
+    quiet: bool = false,
+    urgent: bool = false,
+};
+
 /// The verdict for one message from `from` to the live recipient `r`
 /// (`to`); a wake is recorded against the pair.
-pub fn judge(p: Policy, limiter: *Limiter, allocator: std.mem.Allocator, quiet: bool, from: []const u8, to: []const u8, r: Recipient, now: i64) Verdict {
-    if (quiet) return .{ .slow = null };
-    if (dormant(p, r, now)) return .{ .slow = .dormant };
-    if (limiter.limited(from, to, now)) return .{ .slow = .loop_limited };
+pub fn judge(p: Policy, limiter: *Limiter, allocator: std.mem.Allocator, mark: Mark, from: []const u8, to: []const u8, r: Recipient, now: i64) Verdict {
+    if (mark.quiet) return .{ .slow = null };
+    if (!mark.urgent) {
+        if (dormant(p, r, now)) return .{ .slow = .dormant };
+        if (limiter.limited(from, to, now)) return .{ .slow = .loop_limited };
+    }
     limiter.record(allocator, from, to, now);
     return .wake;
 }
@@ -239,21 +249,25 @@ test "the loop cap: six wakes per pair in ten minutes, then slow until the windo
     const p: Policy = .{};
     var now: i64 = 1_000_000;
     for (0..LOOP_WAKES_MAX) |_| {
-        try t.expectEqual(Verdict.wake, judge(p, &l, t.allocator, false, "alice", "bob", awake, now));
+        try t.expectEqual(Verdict.wake, judge(p, &l, t.allocator, .{}, "alice", "bob", awake, now));
         now += MIN;
     }
     // The seventh within ten minutes of the first is slow, and is not counted.
-    try t.expectEqual(Verdict{ .slow = .loop_limited }, judge(p, &l, t.allocator, false, "alice", "bob", awake, now));
+    try t.expectEqual(Verdict{ .slow = .loop_limited }, judge(p, &l, t.allocator, .{}, "alice", "bob", awake, now));
     // Other pairs are their own: the reverse direction, another sender.
-    try t.expectEqual(Verdict.wake, judge(p, &l, t.allocator, false, "bob", "alice", awake, now));
-    try t.expectEqual(Verdict.wake, judge(p, &l, t.allocator, false, "carol", "bob", awake, now));
+    try t.expectEqual(Verdict.wake, judge(p, &l, t.allocator, .{}, "bob", "alice", awake, now));
+    try t.expectEqual(Verdict.wake, judge(p, &l, t.allocator, .{}, "carol", "bob", awake, now));
     // The first wake leaves the window: one more is allowed, then slow again.
     now = 1_000_000 + LOOP_WINDOW_MS;
-    try t.expectEqual(Verdict.wake, judge(p, &l, t.allocator, false, "alice", "bob", awake, now));
-    try t.expectEqual(Verdict{ .slow = .loop_limited }, judge(p, &l, t.allocator, false, "alice", "bob", awake, now));
+    try t.expectEqual(Verdict.wake, judge(p, &l, t.allocator, .{}, "alice", "bob", awake, now));
+    try t.expectEqual(Verdict{ .slow = .loop_limited }, judge(p, &l, t.allocator, .{}, "alice", "bob", awake, now));
     // quiet is slow without a reason; dormant comes before the cap.
-    try t.expectEqual(Verdict{ .slow = null }, judge(p, &l, t.allocator, true, "zed", "bob", awake, now));
-    try t.expectEqual(Verdict{ .slow = .dormant }, judge(p, &l, t.allocator, false, "zed", "bob", .{ .state = .idle, .active_ms = now - 2 * DORMANT_SILENCE_MS, .context_tokens = 400_000 }, now));
+    try t.expectEqual(Verdict{ .slow = null }, judge(p, &l, t.allocator, .{ .quiet = true }, "zed", "bob", awake, now));
+    try t.expectEqual(Verdict{ .slow = .dormant }, judge(p, &l, t.allocator, .{}, "zed", "bob", .{ .state = .idle, .active_ms = now - 2 * DORMANT_SILENCE_MS, .context_tokens = 400_000 }, now));
+    // urgent wakes a loop-limited pair and a dormant recipient, but quiet still wins.
+    try t.expectEqual(Verdict.wake, judge(p, &l, t.allocator, .{ .urgent = true }, "alice", "bob", awake, now));
+    try t.expectEqual(Verdict.wake, judge(p, &l, t.allocator, .{ .urgent = true }, "zed", "bob", .{ .state = .idle, .active_ms = now - 2 * DORMANT_SILENCE_MS, .context_tokens = 400_000 }, now));
+    try t.expectEqual(Verdict{ .slow = null }, judge(p, &l, t.allocator, .{ .quiet = true, .urgent = true }, "alice", "bob", awake, now));
     // A key is (from, to), not their concatenation.
     try t.expect(!l.limited("alic", "ebob", now));
 }

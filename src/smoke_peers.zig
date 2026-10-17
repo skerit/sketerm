@@ -1018,10 +1018,215 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         std.debug.print("smoke: peers: a claude-code peer's subagents, shells and monitor read off its session's screen ok\n", .{});
     }
 
+    runGate(&stage, arena);
+
     dave.closeStdinWait();
     bob2.closeStdinWait();
     alice.closeStdinWait();
     std.debug.print("smoke: peers stage ok ({d} ms)\n", .{nowMs() - started});
+}
+
+// ── the peer admission gate (peer_gate) ──────────────────────────
+
+/// A fake OpenRouter Decisions endpoint: a recipient whose alias starts
+/// with "gwant" is needed (0.9), any other is not (0.05), nothing is
+/// urgent. `delay_ms` holds every answer back.
+const FakeGate = struct {
+    fd: c_int = -1,
+    port: u16 = 0,
+    thread: ?std.Thread = null,
+    delay_ms: std.atomic.Value(u32) = .init(0),
+    asked: std.atomic.Value(u32) = .init(0),
+
+    fn start(self: *FakeGate) void {
+        self.fd = c.socket(c.AF_INET, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0);
+        if (self.fd < 0) fail("gate: socket");
+        var addr = std.mem.zeroes(c.struct_sockaddr_in);
+        addr.sin_family = c.AF_INET;
+        addr.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
+        if (c.bind(self.fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_in)) != 0) fail("gate: bind");
+        if (c.listen(self.fd, 8) != 0) fail("gate: listen");
+        var len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+        _ = c.getsockname(self.fd, @ptrCast(&addr), &len);
+        self.port = std.mem.bigToNative(u16, addr.sin_port);
+        self.thread = std.Thread.spawn(.{}, serve, .{self}) catch fail("gate: thread");
+    }
+
+    fn stop(self: *FakeGate) void {
+        _ = c.shutdown(self.fd, c.SHUT_RDWR);
+        _ = c.close(self.fd);
+        if (self.thread) |th| th.join();
+        self.thread = null;
+    }
+
+    fn serve(self: *FakeGate) void {
+        while (true) {
+            const fd = c.accept(self.fd, null, null);
+            if (fd < 0) return;
+            self.answer(fd);
+            _ = c.close(fd);
+        }
+    }
+
+    fn answer(self: *FakeGate, fd: c_int) void {
+        var buf: [65536]u8 = undefined;
+        var n: usize = 0;
+        const body = while (n < buf.len) {
+            const got = c.read(fd, buf[n..].ptr, buf.len - n);
+            if (got <= 0) return;
+            n += @intCast(got);
+            const head_end = std.mem.indexOf(u8, buf[0..n], "\r\n\r\n") orelse continue;
+            var want: usize = 0;
+            var lines = std.mem.splitSequence(u8, buf[0..head_end], "\r\n");
+            while (lines.next()) |l| if (std.ascii.startsWithIgnoreCase(l, "content-length:")) {
+                want = std.fmt.parseInt(usize, std.mem.trim(u8, l["content-length:".len..], " "), 10) catch 0;
+            };
+            if (n - head_end - 4 >= want) break buf[head_end + 4 .. head_end + 4 + want];
+        } else return;
+        _ = self.asked.fetchAdd(1, .acq_rel);
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return;
+        const rs = v.object.get("state").?.object.get("recipients").?.object;
+        var out: std.Io.Writer.Allocating = .init(a);
+        out.writer.writeAll("{\"model\":\"fake\",\"answers\":{") catch return;
+        var it = rs.iterator();
+        while (it.next()) |e| {
+            const alias = e.value_ptr.object.get("alias").?.string;
+            out.writer.print("\"{s}\":{{\"type\":\"noul\",\"noul\":{s}}},", .{ e.key_ptr.*, if (std.mem.startsWith(u8, alias, "gwant")) "0.9" else "0.05" }) catch return;
+        }
+        out.writer.writeAll("\"urgent\":{\"type\":\"noul\",\"noul\":0}},\"usage\":{\"input_tokens\":10,\"cost\":0}}") catch return;
+        const d = self.delay_ms.load(.acquire);
+        if (d > 0) _ = c.usleep(d * 1000);
+        const resp = std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ out.written().len, out.written() }) catch return;
+        _ = c.write(fd, resp.ptr, resp.len);
+    }
+};
+
+/// A channel-armed Claude Code server named `name` (as dave in g).
+fn channelServer(stage: *Stage, arena: std.mem.Allocator, name: [*:0]const u8, comptime what: []const u8) Mcp {
+    var m = stage.server(name, &.{ "--dangerously-load-development-channels", "server:sketerm" });
+    contains(m.initializeAs("claude-code"), "\"claude/channel\"", what ++ ": initialize declares claude/channel");
+    m.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    if (!boolOf(registered(&m, arena, what), "channel_armed", what)) fail(what ++ ": the channel is not armed");
+    return m;
+}
+
+/// Whether a channel notification reaches `m` within `budget_ms`.
+fn channelPushed(m: *Mcp, budget_ms: i64) ?[]const u8 {
+    const deadline = nowMs() + budget_ms;
+    while (nowMs() < deadline) {
+        const line = m.recvLineOrNull(deadline - nowMs()) orelse return null;
+        if (std.mem.indexOf(u8, line, "\"notifications/claude/channel\"") != null) return line;
+    }
+    return null;
+}
+
+/// One peer_send result's line for `to` (a to list's `results` entry).
+fn resultFor(r: std.json.ObjectMap, to: []const u8, comptime what: []const u8) std.json.ObjectMap {
+    for ((r.get("results") orelse fail(what ++ ": no results")).array.items) |x| {
+        if (std.mem.eql(u8, str(x.object, "to", what), to)) return x.object;
+    }
+    fail(what ++ ": no result for a recipient");
+}
+
+/// The gate stage: `peer_gate = openrouter` against a fake endpoint. A
+/// recipient the gate judges unneeded gets nothing pushed and nothing in
+/// peer_read, while peer_read absorbed shows it; a needed one is
+/// delivered; an endpoint that is slow or down delivers within the gate's
+/// deadline.
+fn runGate(stage: *Stage, arena: std.mem.Allocator) void {
+    const started = nowMs();
+    var gate: FakeGate = .{};
+    gate.start();
+    const TIMEOUT_MS: i64 = 1500;
+    // G1. The isolated config turns the gate on for servers started now.
+    const cfg_dir = std.fmt.allocPrint(arena, "{s}/sketerm", .{std.mem.sliceTo(&cfg_buf, 0)}) catch fail("oom");
+    const cfg_dir_z = arena.dupeZ(u8, cfg_dir) catch fail("oom");
+    _ = c.mkdir(cfg_dir_z.ptr, 0o700);
+    const cfg_path = std.fmt.allocPrint(arena, "{s}/config.conf", .{cfg_dir}) catch fail("oom");
+    const before = readfile.capped(arena, cfg_path, 1 << 20);
+    const gate_keys = std.fmt.allocPrint(arena, "{s}\npeer_gate = openrouter\npeer_gate_key = rig-key\npeer_gate_url = http://127.0.0.1:{d}/api/alpha/decisions\npeer_gate_timeout_ms = {d}\n", .{ before orelse "", gate.port, TIMEOUT_MS }) catch fail("oom");
+    atomicwrite.writeFile(cfg_path, gate_keys, 0o600) catch fail("G1. write the isolated config");
+    defer if (before) |b| (atomicwrite.writeFile(cfg_path, b, 0o600) catch {}) else {
+        const z = arena.dupeZ(u8, cfg_path) catch unreachable;
+        _ = c.unlink(z.ptr);
+    };
+
+    var sender = stage.server("gsend", null);
+    sender.initialize();
+    {
+        const caps = registered(&sender, arena, "G1. gsend");
+        if (!boolOf(caps, "absorbed", "G1.")) fail("G1. the rig broker does not keep absorbed mail");
+        const g = (caps.get("gate") orelse fail("G1. capabilities.peers has no gate")).object;
+        expectStr(g, "mode", "openrouter", "G1. gate mode");
+        if (g.get("reason_off") != null) fail("G1. a configured gate with a key reads off");
+    }
+    var want = channelServer(stage, arena, "gwant", "G1. gwant");
+    var skip = channelServer(stage, arena, "gskip", "G1. gskip");
+    expectLiveDurable(&sender, arena, "gwant", "G1. gwant listed");
+    expectLiveDurable(&sender, arena, "gskip", "G1. gskip listed");
+
+    // G2. One message to both: gwant needs it, gskip does not.
+    {
+        const r = call(&sender, arena, "peer_send", "{\"to\":[\"gwant\",\"gskip\"],\"text\":\"gwant: please rebase your branch onto master before the push\"}", "G2. send");
+        const w = resultFor(r, "gwant", "G2. gwant");
+        expectStr(w, "outcome", "delivered", "G2. gwant outcome");
+        expectStr(w, "disposition", "needed", "G2. gwant disposition");
+        const s = resultFor(r, "gskip", "G2. gskip");
+        expectStr(s, "outcome", "absorbed", "G2. gskip outcome");
+        expectStr(s, "disposition", "absorbed", "G2. gskip disposition");
+        if (s.get("gate_p") == null) fail("G2. the absorbed recipient's p is missing");
+        if (gate.asked.load(.acquire) != 1) fail("G2. the gate was not asked exactly once for one send");
+        const pushed = channelPushed(&want, 10_000) orelse fail("G2. gwant got no channel notification");
+        contains(pushed, "rebase your branch", "G2. gwant's pushed body");
+        if (channelPushed(&skip, 1_500)) |line| {
+            std.debug.print("{s}\n", .{line});
+            fail("G2. the absorbed message was pushed into gskip");
+        }
+        if (items(&skip, arena, "G2. gskip peer_read").len != 0) fail("G2. the absorbed message is in gskip's default peer_read");
+        const ab = call(&skip, arena, "peer_read", "{\"absorbed\":true}", "G2. gskip absorbed read");
+        const got = (ab.get("items") orelse fail("G2. no absorbed items")).array.items;
+        if (got.len != 1) fail("G2. gskip's absorbed read does not hold exactly the one message");
+        expectStr(got[0].object, "from_alias", "gsend", "G2. absorbed from");
+        contains(str(got[0].object, "text", "G2."), "rebase your branch", "G2. absorbed text");
+        // Reading it acknowledged nothing: it is still there, and still not pending.
+        if ((call(&skip, arena, "peer_read", "{\"absorbed\":true}", "G2. again").get("items") orelse fail("G2.")).array.items.len != 1) fail("G2. an absorbed read consumed the message");
+        if (items(&skip, arena, "G2. gskip peer_read again").len != 0) fail("G2. an absorbed read made the message pending");
+    }
+    std.debug.print("smoke: peers: gate absorbs for the unconcerned recipient, delivers to the needed one ok\n", .{});
+
+    // G3. A slow endpoint: delivered (ungated, timeout) within the deadline.
+    {
+        gate.delay_ms.store(4_000, .release);
+        const t0 = nowMs();
+        const r = send(&sender, arena, "gskip", "slow gate, deliver anyway", "G3. send");
+        const took = nowMs() - t0;
+        expectStr(r, "outcome", "delivered", "G3. outcome");
+        expectStr(r, "disposition", "ungated", "G3. disposition");
+        expectStr(r, "gate_reason", "timeout", "G3. gate_reason");
+        if (took > TIMEOUT_MS + 1_500) fail("G3. the send waited past the gate's deadline");
+        _ = channelPushed(&skip, 10_000) orelse fail("G3. the ungated message was not pushed");
+        gate.delay_ms.store(0, .release);
+    }
+    // G4. The endpoint is down: delivered (ungated, network) within the deadline.
+    gate.stop();
+    {
+        const t0 = nowMs();
+        const r = send(&sender, arena, "gskip", "gate down, deliver anyway", "G4. send");
+        const took = nowMs() - t0;
+        expectStr(r, "outcome", "delivered", "G4. outcome");
+        expectStr(r, "disposition", "ungated", "G4. disposition");
+        expectStr(r, "gate_reason", "network", "G4. gate_reason");
+        if (took > TIMEOUT_MS + 1_500) fail("G4. the send waited past the gate's deadline");
+        _ = channelPushed(&skip, 10_000) orelse fail("G4. the ungated message was not pushed");
+    }
+    std.debug.print("smoke: peers: a slow or down gate delivers within its deadline ok\n", .{});
+    skip.closeStdinWait();
+    want.closeStdinWait();
+    sender.closeStdinWait();
+    std.debug.print("smoke: peers: gate stage ok ({d} ms)\n", .{nowMs() - started});
 }
 
 // ── federation ───────────────────────────────────────────────────

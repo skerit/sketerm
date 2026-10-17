@@ -241,6 +241,7 @@ pub fn composePeer(arena: std.mem.Allocator, item: PeerItem) !Push {
             }
             if (m.queued) try w.writeAll(" while you were offline");
             try w.print(". id {s}.", .{m.id});
+            if (m.urgent) try w.writeAll(" Urgent: it asks you to stop or hold something now.");
             if (m.reply_to) |r| try w.print(" In reply to {s}.", .{r});
             try w.print(" Reply with peer_send to \"{s}\".", .{who});
             try w.print("\n\n{s}", .{m.text});

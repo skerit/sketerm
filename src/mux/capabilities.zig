@@ -184,6 +184,15 @@ pub const Flag = enum {
     /// older daemon answers an unknown frame with `.err`); its links are
     /// live until the transport closes, as before.
     peer_link_beat,
+    /// The broker keeps ABSORBED mail: `peer_send` `absorbed` names the
+    /// recipients the sender's gate judged unconcerned, whose copy goes to
+    /// a bounded ring outside their mailbox (outcome `absorbed`, never
+    /// pushed, pending or woken), read only with `peer_list_req`
+    /// `absorbed`; `urgent` wakes past dormancy and the loop cap; relays
+    /// carry both to a far broker that says `absorb` in its hello or
+    /// welcome. Absent = never send them: every recipient gets ordinary
+    /// mail, and a relay to such a far side is ordinary mail.
+    peer_absorb,
 };
 
 /// One bool per flag, keyed by wire name; the parsed form on the

@@ -286,7 +286,7 @@ is kept by a `:ro` policy term. The full descriptions and schemas are in
 ### `peer`
 
 - `peer_list` (read-only): List the peers on this host and, through peer federation, on linked hosts (addressed host/name, with via_host and the link's state; a host whose link is down keeps its peers listed with their last state): every MCP client session (Claude Code, opencode) whose sketerm server registered with the per-user daemon, one line each.
-- `peer_send`: Send a message to another peer (another assistant's session) by address, or one message to several (to as a list of distinct addresses: one id, one outcome per recipient in results; yourself is answered refused/self), and learn what became of it: delivered (its live server pushed it into the session; with to_polls the session gets nothing pushed and reads it with its next turn or peer_read, so it may be delayed), queued_slow (slow mail: its live server holds it without waking the session), queued (a durable address with no live server: it arrives when one starts, within the mail TTL), or refused with a reason; a host/name on a federated host whose link is down is queued with reason host_unreachable and goes out when the link is back.
+- `peer_send`: Send a message to another peer (another assistant's session) by address, or one message to several (to as a list of distinct addresses: one id, one outcome per recipient in results; yourself is answered refused/self), and learn what became of it: delivered (its live server pushed it into the session; with to_polls the session gets nothing pushed and reads it with its next turn or peer_read, so it may be delayed), queued_slow (slow mail: its live server holds it without waking the session), queued (a durable address with no live server: it arrives when one starts, within the mail TTL), absorbed (the sender's gate, config peer_gate, judged the message needs nothing from that recipient: it is kept apart and never pushed or woken, and that recipient reads it only with peer_read absorbed), or refused with a reason; a host/name on a federated host whose link is down is queued with reason host_unreachable and goes out when the link is back.
 - `peer_read` (read-only): Read the peer messages that reached this session and were not handed to you before (a pushed one is never repeated), what became of messages you sent (expired), and mail that expired while no server of yours ran: each is returned once and acknowledged to the daemon.
 - `peer_set_note`: Set your own note: one line other sessions see at the end of your peer_list row and in the header of every peer message you send, so they know what you are doing without messaging you.
 
@@ -3092,6 +3092,68 @@ which never pushes it, and read by the session with its next turn.
   federation, mail is identified by (id, to); a far daemon that predates
   that takes only the first recipient of a list on its host, the others
   are refused `federation_unavailable`.
+
+### Peer admission gate (`peer_gate`)
+
+Most peer traffic is reports ("LANDED x", lane announcements, thanks,
+FYIs), and every message either wakes its recipient (a full turn over a
+large context) or lands in its next turn. The gate decides, per
+recipient, whether a message needs that recipient; one that does not is
+**absorbed**: it never enters that recipient's context by any path.
+
+- **Off by default.** `peer_gate = openrouter` in config.conf turns it on
+  for `sketerm mcp` (keys in [config.md](config.md): `peer_gate_key` else
+  `$OPENROUTER_API_KEY`, `peer_gate_model` default `typesafe/jev-1.14`,
+  `peer_gate_url`, `peer_gate_timeout_ms` default 2000,
+  `peer_gate_threshold` default 0.3). `openrouter` without a key warns at
+  startup and stays off. **When on, every `peer_send` sends the message
+  text (cut to 6000 bytes), the text of the message it answers (when this
+  session holds it), and the sender's and recipients' aliases, subjects,
+  notes and working directories to OpenRouter's Decisions endpoint**, with
+  `provider: {zdr: true, data_collection: "deny"}`. Nothing else leaves
+  the host.
+- **One request per send.** The recipients' facts come from the daemon's
+  peer list; each gets one `noul` question ("Does `message` need
+  `recipients.rN` to act, answer, decide, stop, wait, or change its own
+  work, given what `recipients.rN` works on?", wording measured on 245
+  real peer messages), plus one `urgent` question ("Does `message` ask its
+  recipients to stop, hold back, or not do something right now?").
+  A recipient at or above the threshold is delivered as before; one below
+  it is absorbed. A delivered message with `urgent` at 0.6 or more wakes
+  its recipient past dormancy and the loop cap (never past the sender's
+  own `quiet`), and its push says so.
+- **Fail open, always.** The gate off or without a key, a daemon without
+  `peer_absorb`, a recipient the peer list does not know, the peer list
+  unreadable, a timeout, too many requests in flight, a network or HTTP
+  error, an invalid answer: the message is delivered and the result names
+  the reason (`gate_reason`). A 401, 402 or 403 turns the gate off for the
+  rest of the process (`capabilities.peers.gate.reason_off: auth_off`);
+  429, 5xx and network errors are retried once when the deadline allows
+  (`Retry-After` honoured). The request runs on a detached worker; the
+  tool call waits at most `peer_gate_timeout_ms` and then delivers while
+  the worker finishes on its own.
+- **What the sender reads.** Per recipient one line, for example `m-x to
+  zenit: absorbed, it is idle (no action for zenit, p 0.06); readable with
+  peer_read absorbed`, `m-x to arcana: delivered, it is idle (p 0.83)` or
+  `... delivered, it is idle (gate failed: timeout)`. With `--structured`
+  the facts are `disposition` (`needed`, `absorbed`, `ungated`), `gate_p`,
+  `gate_reason`, `urgent` (per entry of `results` for a list) and
+  `gate_ms`; the outcome itself is `absorbed`.
+- **Where absorbed mail goes.** The recipient's daemon keeps it in a ring
+  outside the mailbox: the newest 50 per address (256 KiB of text at
+  most), in memory only, never counted as pending, never pushed, never in
+  the next turn's slow mail, the default `peer_read`, a reconnect's
+  redelivery or an expiry notice, and no event goes back to the sender.
+  `peer_read absorbed:true` returns this session's (newest first; reading
+  acknowledges nothing), and `sketerm peer absorbed [ADDRESS]` shows any
+  address's to the user (`--json` for one object per line).
+- **Across hosts.** The relay carries `absorbed` (with the gate's p) and
+  `urgent` to the recipient's host, where its own daemon keeps the ring. A
+  far daemon that does not say `absorb` in its hello or welcome gets the
+  message as ordinary mail: never dropped.
+- **Facts.** `capabilities.peers.absorbed` (the daemon keeps absorbed mail,
+  welcome `peer_absorb`) and `capabilities.peers.gate` (`mode`, `model`,
+  `threshold`, `reason_off`).
 
 ### Presence: hooks and status line
 
