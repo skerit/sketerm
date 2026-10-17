@@ -1,5 +1,29 @@
 # Autonomous build session — 2026-04-25
 
+## 2026-10-17: lanes, the work areas assistants announce, kept and overlapped by code
+
+Lane announcements ("taking src/mux", "LANDED zenit-cms") stop needing every
+peer to read and compare them. `src/ipc/peerlanes.zig` finds candidates in a
+`peer_send` or `peer_set_note` text deterministically: path-shaped tokens,
+then bare names, resolved against the sender's cwd and every enclosing
+repository's top; only directories that exist on its disk, inside a repo,
+as `(repo, path)` scopes (repo = origin URL's last component, else the top
+directory's name; `.git/config` read directly, `.git` files followed), at
+most 12. The gate's ONE request (`peergate`) asks `lane_cN`/`done_cN` per
+candidate (a note: `lane_cN` only); at `peer_lane_threshold` 0.6 a scope is
+declared or released. The broker keeps up to 8 lanes per address (welcome
+`peer_lanes`, `peermail.Store.setLanes`), with the address across server
+reconnects, persisted in `<address>.meta.json`, stale after 8 h, relayed in
+presence as ages; a note's lanes replace the previous note's, a release drops
+the scope and everything under it. `peermail.Scope.covers`/`overlaps` is the
+one overlap rule: the sender's result names every other live peer's
+overlapping lane, an overlapping recipient is delivered whatever its p
+(`disposition: forced`, `gate_reason: lane_overlap`, `vocab.GateForce`), and
+the gate's state carries every party's lanes. `peer_list` and `sketerm peer
+list` show `lanes: zenit-cms, sketerm/src/mux 2h`. smoke_peers' lane stage
+(L1-L4) drives the fake endpoint; a live call on the three real announcements
+declared every intended scope at 0.69-0.96 and released a landed one at 0.99.
+
 ## 2026-10-17: the peer admission gate absorbs mail a recipient does not need
 
 `peer_gate = openrouter` (config.conf, off by default) makes `sketerm mcp`'s
