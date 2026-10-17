@@ -345,6 +345,35 @@ pub const GateDisposition = enum {
     absorbed,
     /// Not judged (`gate_reason` says why): delivered, fail-open.
     ungated,
+    /// Delivered whatever the gate judged (`gate_reason` is a `GateForce`).
+    forced,
+};
+
+/// Why a recipient was delivered whatever the gate judged.
+pub const GateForce = enum {
+    /// Its fresh lane overlaps a scope this message declared or released.
+    lane_overlap,
+
+    pub fn describe(self: GateForce) []const u8 {
+        return switch (self) {
+            .lane_overlap => "its lane overlaps a lane this message declares or releases",
+        };
+    }
+};
+
+/// Where a peer's lane (a repository or directory it says it changes)
+/// came from: a `peer_send` message, or its `peer_set_note` note, whose
+/// lanes the next note replaces.
+pub const LaneSource = enum { message, note };
+
+/// What the gate made of one lane candidate of a message.
+pub const LaneAnswer = enum {
+    /// The sender starts or does work there: its lane is kept.
+    declared,
+    /// The sender's work there ended: its lane (and every one under it) is dropped.
+    released,
+    /// Only mentioned: no lane change.
+    mentioned,
 };
 
 /// Why the peer gate did not judge a recipient, besides a failed request
@@ -407,8 +436,9 @@ pub const DecisionFailure = enum {
 };
 
 comptime {
-    for (std.meta.fieldNames(GateSkip)) |a| for (std.meta.fieldNames(DecisionFailure)) |b| {
-        if (std.mem.eql(u8, a, b)) @compileError("gate reason '" ++ a ++ "' is both a skip and a failure");
+    const sets = .{ std.meta.fieldNames(GateSkip), std.meta.fieldNames(DecisionFailure), std.meta.fieldNames(GateForce) };
+    for (0..sets.len) |i| for (i + 1..sets.len) |j| for (sets[i]) |a| for (sets[j]) |b| {
+        if (std.mem.eql(u8, a, b)) @compileError("gate reason '" ++ a ++ "' is in two reason sets");
     };
 }
 

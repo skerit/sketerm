@@ -972,6 +972,9 @@ pub const Config = struct {
     peer_gate_timeout_ms: u32 = 2000,
     /// Below this probability a recipient is absorbed.
     peer_gate_threshold: f32 = 0.3,
+    /// At or above this probability a lane candidate of a peer message (or
+    /// note) is declared (`lane_cN`) or released (`done_cN`).
+    peer_lane_threshold: f32 = 0.6,
     /// Smart copy: when no selection is active, Ctrl+Shift+C
     /// forwards as Ctrl+C (interrupt) instead of being a no-op.
     smart_copy: bool = true,
@@ -2774,6 +2777,7 @@ pub const keys = [_]Key{
     .{ .name = "peer_gate_url", .codec = .string },
     .{ .name = "peer_gate_timeout_ms", .codec = .{ .int = .{ .min = 100, .max = 30_000 } } },
     .{ .name = "peer_gate_threshold", .codec = .{ .float = .{ .min = 0, .max = 1 } } },
+    .{ .name = "peer_lane_threshold", .codec = .{ .float = .{ .min = 0, .max = 1 } } },
     // File browser.
     .{ .name = "files_default_view", .codec = .{ .enum_ = .{} } },
     .{ .name = "files_show_hidden", .codec = .bool },
@@ -6085,7 +6089,8 @@ test "config: the peer gate keys parse and default off; a bad mode or int is ref
     try std.testing.expectEqualStrings(decisions.DEFAULT_URL, def.peer_gate_url);
     try std.testing.expectEqual(@as(u32, 2000), def.peer_gate_timeout_ms);
     try std.testing.expectEqual(@as(f32, 0.3), def.peer_gate_threshold);
-    var on = try Config.loadFromBytes(std.testing.allocator, "peer_gate = openrouter\npeer_gate_key = sk-x\npeer_gate_model = m/n\npeer_gate_url = http://127.0.0.1:9/d\npeer_gate_timeout_ms = 500\npeer_gate_threshold = 0.25\n");
+    try std.testing.expectEqual(@as(f32, 0.6), def.peer_lane_threshold);
+    var on = try Config.loadFromBytes(std.testing.allocator, "peer_gate = openrouter\npeer_gate_key = sk-x\npeer_gate_model = m/n\npeer_gate_url = http://127.0.0.1:9/d\npeer_gate_timeout_ms = 500\npeer_gate_threshold = 0.25\npeer_lane_threshold = 0.7\n");
     defer on.deinit();
     try std.testing.expectEqual(PeerGateMode.openrouter, on.peer_gate);
     try std.testing.expectEqualStrings("sk-x", on.peer_gate_key);
@@ -6093,6 +6098,7 @@ test "config: the peer gate keys parse and default off; a bad mode or int is ref
     try std.testing.expectEqualStrings("http://127.0.0.1:9/d", on.peer_gate_url);
     try std.testing.expectEqual(@as(u32, 500), on.peer_gate_timeout_ms);
     try std.testing.expectEqual(@as(f32, 0.25), on.peer_gate_threshold);
+    try std.testing.expectEqual(@as(f32, 0.7), on.peer_lane_threshold);
     var bad = try Config.loadFromBytes(std.testing.allocator, "peer_gate = maybe\npeer_gate_timeout_ms = 5\npeer_gate_threshold = 1.5\n");
     defer bad.deinit();
     try std.testing.expectEqual(PeerGateMode.off, bad.peer_gate);

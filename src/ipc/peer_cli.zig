@@ -77,6 +77,9 @@ pub const ListLine = struct {
     note: ?[]const u8 = null,
     /// When the note was set (wall ms); absent with it.
     note_ms: ?i64 = null,
+    /// Its fresh lanes (the repositories and directories its assistant
+    /// said it changes); absent when none. `listLineAt` fills it.
+    lanes: ?[]const LaneLine = null,
     /// Its known facts (`data/agents/facts.json` names).
     facts: ?std.json.Value = null,
     self: ?bool = null,
@@ -186,6 +189,43 @@ pub fn listLine(pi: peermail.PeerInfo, is_self: bool, detail: bool) ListLine {
     return l;
 }
 
+/// One lane as `peer_list` and `sketerm peer list --json` report it.
+pub const LaneLine = struct {
+    repo: []const u8,
+    /// The directory in it; absent = the whole repository.
+    path: ?[]const u8 = null,
+    /// Seconds since it was last declared.
+    age_s: i64,
+    source: []const u8,
+};
+
+/// `listLine` with its lanes, aged at `now`.
+pub fn listLineAt(a: std.mem.Allocator, pi: peermail.PeerInfo, is_self: bool, detail: bool, now_ms: i64) !ListLine {
+    var l = listLine(pi, is_self, detail);
+    if (pi.lanes.len > 0) {
+        const out = try a.alloc(LaneLine, pi.lanes.len);
+        for (pi.lanes, out) |x, *o| o.* = .{ .repo = x.repo, .path = nonEmpty(x.path), .age_s = @divTrunc(@max(now_ms - x.since_ms, 0), 1000), .source = @tagName(x.source) };
+        l.lanes = out;
+    }
+    return l;
+}
+
+/// A lane younger than this shows no age in the list text.
+const LANE_AGE_SHOWN_MS: i64 = 3_600_000;
+
+/// `  lanes: zenit-cms, sketerm/src/mux 2h` (an age once a lane is an
+/// hour old); nothing without one.
+pub fn writeLanes(w: *std.Io.Writer, lanes: []const peermail.Lane, now_ms: i64) !void {
+    if (lanes.len == 0) return;
+    try w.writeAll("  lanes: ");
+    for (lanes, 0..) |l, i| {
+        if (i > 0) try w.writeAll(", ");
+        try w.print("{f}", .{l.scope()});
+        var buf: [32]u8 = undefined;
+        if (now_ms - l.since_ms >= LANE_AGE_SHOWN_MS) try w.print(" {s}", .{clock.span(&buf, now_ms - l.since_ms, .short)});
+    }
+}
+
 /// The session the list is read from, for its one `you:` line.
 pub const SelfLine = struct { address: []const u8, alias: []const u8 = "", durable: bool, name_taken: bool };
 
@@ -261,7 +301,10 @@ pub fn writeList(w: *std.Io.Writer, peers: []const peermail.PeerInfo, hosts: []c
         try w.print("you: {s}", .{if (s.alias.len > 0) s.alias else addr});
         for (notes[0..n], 0..) |note, i| try w.print("{s}{s}", .{ if (i == 0) " (" else ", ", note });
         if (n > 0) try w.writeAll(")");
-        for (peers) |pi| if (isSelf(pi, self)) try writeNote(w, pi, now_ms);
+        for (peers) |pi| if (isSelf(pi, self)) {
+            try writeLanes(w, pi.lanes, now_ms);
+            try writeNote(w, pi, now_ms);
+        };
         try w.writeAll("\n");
     }
     const show_model = varies(peers, self, "model");
@@ -325,6 +368,7 @@ pub fn writeList(w: *std.Io.Writer, peers: []const peermail.PeerInfo, hosts: []c
         }
         if (pi.alias.len > 0) try w.print("  {s}", .{pi.address});
         // Free text last, so every other column keeps its place.
+        try writeLanes(w, pi.lanes, now_ms);
         try writeNote(w, pi, now_ms);
         try w.writeAll("\n");
     }
@@ -784,7 +828,8 @@ pub fn cli(allocator: std.mem.Allocator, args: []const []const u8) u8 {
             var aw: std.Io.Writer.Allocating = .init(arena);
             if (o.json) {
                 const lines = arena.alloc(ListLine, reply.value.peers.len) catch return 1;
-                for (reply.value.peers, lines) |pi, *l| l.* = listLine(pi, false, o.detail);
+                const now = clock.wallMs();
+                for (reply.value.peers, lines) |pi, *l| l.* = listLineAt(arena, pi, false, o.detail, now) catch return 1;
                 const hosts = arena.alloc(HostLine, reply.value.hosts.len) catch return 1;
                 for (reply.value.hosts, hosts) |h, *l| l.* = hostLine(h);
                 aw.writer.print("{f}\n", .{std.json.fmt(.{ .peers = lines, .hosts = hosts, .federation = @tagName(reply.value.federation) }, .{ .emit_null_optional_fields = false })}) catch return 1;
@@ -888,7 +933,7 @@ fn noteCmd(allocator: std.mem.Allocator, arena: std.mem.Allocator, o: Cli) u8 {
     var link = Link.open(allocator) catch |e| return fail("{s}", .{linkError(e)});
     defer link.close();
     if (!link.peer.notes()) return fail("the per-user sketerm daemon predates peer notes (restart it idle)", .{});
-    const r = link.peer.note(arena, target, value, REPLY_MS) catch return fail("the daemon did not answer the note request", .{});
+    const r = link.peer.note(arena, target, value, null, REPLY_MS) catch return fail("the daemon did not answer the note request", .{});
     if (r.value.refused) |why| return fail("{s}", .{why});
     if (!r.value.found) return fail("no peer {s} here: neither a live peer nor a durable address this daemon knows", .{target});
     say(1, setText(arena, "note", shown, value, r.value.note) catch return 1);
@@ -1324,6 +1369,31 @@ test "the list: a peer's own note ends its row, with its age from an hour on; th
     // A received message's JSON line carries the sender's note.
     const line = try itemText(a, .{ .message = .{ .id = "m-1", .from = .{ .address = "zenit" }, .text = "x", .sender_note = "landing M015" } }, true);
     try t.expect(std.mem.indexOf(u8, line, "\"sender_note\":\"landing M015\"") != null);
+}
+
+test "the list: a peer's lanes precede its note, each aged from an hour on; the JSON line carries them aged" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const now: i64 = 10_000_000_000;
+    const peers = [_]peermail.PeerInfo{
+        .{ .address = "p-3fa9c2e1", .alias = "zenit", .state = .working, .live = true, .last_seen_ms = now, .note = "on it", .note_ms = now, .lanes = &.{ .{ .repo = "zenit-cms", .since_ms = now - 60_000 }, .{ .repo = "sketerm", .path = "src/mux", .since_ms = now - 2 * 3_600_000, .source = .note } } },
+        .{ .address = "p-00000009", .alias = "me", .state = .idle, .live = true, .last_seen_ms = now, .lanes = &.{.{ .repo = "sketerm", .since_ms = now }} },
+    };
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try writeList(&aw.writer, &peers, &.{}, .{ .address = "p-00000009", .alias = "me", .durable = true, .name_taken = false }, now, false);
+    try t.expectEqualStrings(
+        \\you: me (p-00000009, durable)  lanes: sketerm
+        \\zenit  working  p-3fa9c2e1  lanes: zenit-cms, sketerm/src/mux 2h  note: on it
+        \\
+    , aw.written());
+    const l = try listLineAt(a, peers[0], false, false, now);
+    try t.expectEqual(@as(usize, 2), l.lanes.?.len);
+    try t.expect(l.lanes.?[0].path == null);
+    try t.expectEqual(@as(i64, 60), l.lanes.?[0].age_s);
+    try t.expectEqualStrings("src/mux", l.lanes.?[1].path.?);
+    try t.expectEqualStrings("note", l.lanes.?[1].source);
+    try t.expect((try listLineAt(a, .{ .address = "carol" }, false, false, now)).lanes == null);
 }
 
 test "a received message prints as one JSON line with the documented fields" {

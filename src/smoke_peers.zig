@@ -27,6 +27,7 @@ const muxclient = @import("mux/client.zig");
 const nowMs = @import("util/clock.zig").nowMs;
 const atomicwrite = @import("util/atomicwrite.zig");
 const readfile = @import("util/readfile.zig");
+const pathz = @import("util/pathz.zig");
 const envutil = @import("util/env.zig");
 const facts = @import("agent/facts.zig");
 const peerwork = @import("mux/peerwork.zig");
@@ -1028,15 +1029,132 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
 
 // ── the peer admission gate (peer_gate) ──────────────────────────
 
+/// One send's structuredContent and its raw reply line (the text lane).
+fn sendLine(m: *Mcp, arena: std.mem.Allocator, to: []const u8, text: []const u8, comptime what: []const u8) struct { sc: std.json.ObjectMap, line: []const u8 } {
+    const args = std.fmt.allocPrint(arena, "{{\"to\":{f},\"text\":{f}}}", .{ std.json.fmt(to, .{}), std.json.fmt(text, .{}) }) catch fail("oom");
+    const r = resultOf(m, arena, "peer_send", args, what);
+    if (isError(r.result)) {
+        std.debug.print("{s}\n", .{r.line});
+        fail(what ++ ": error result");
+    }
+    return .{ .sc = (r.result.get("structuredContent") orelse fail(what ++ ": no structuredContent")).object, .line = r.line };
+}
+
+/// The lanes `peer_list` on `m` shows for `alias` (`repo` or `repo/path`).
+fn listedLanes(m: *Mcp, arena: std.mem.Allocator, alias: []const u8, comptime what: []const u8) []const []const u8 {
+    const r = call(m, arena, "peer_list", "{}", what);
+    for ((r.get("peers") orelse fail(what ++ ": no peers")).array.items) |p| {
+        const a = p.object.get("alias") orelse continue;
+        if (!std.mem.eql(u8, a.string, alias)) continue;
+        const ls = (p.object.get("lanes") orelse return &.{}).array.items;
+        const out = arena.alloc([]const u8, ls.len) catch fail("oom");
+        for (ls, out) |l, *o| {
+            const repo = str(l.object, "repo", what);
+            o.* = if (l.object.get("path")) |pa| std.fmt.allocPrint(arena, "{s}/{s}", .{ repo, pa.string }) catch fail("oom") else repo;
+        }
+        return out;
+    }
+    fail(what ++ ": the peer is not listed");
+}
+
+/// The lane stage (needs the fake gate up): lanes declared by one peer
+/// show in another's peer_list; an overlapping declaration is delivered
+/// whatever the gate's p and names the overlap; a "landed" message
+/// releases the lane; a note's lanes are kept as the note's.
+fn runLanes(stage: *Stage, arena: std.mem.Allocator, gate: *FakeGate) void {
+    const started = nowMs();
+    // A repository both servers run in: sketerm, with src/mux and src/ipc.
+    const repo = std.fmt.allocPrintSentinel(arena, "{s}/lanes/sketerm", .{std.mem.sliceTo(&root_buf, 0)}, 0) catch fail("oom");
+    for ([_][]const u8{ "/src/mux/wl", "/src/ipc", "/.git" }) |sub| {
+        const p = std.fmt.allocPrint(arena, "{s}{s}", .{ repo, sub }) catch fail("oom");
+        pathz.makeDirs(p, 0o700) catch fail("L0. make the lane repository");
+    }
+    const git_cfg = std.fmt.allocPrint(arena, "{s}/.git/config", .{repo}) catch fail("oom");
+    atomicwrite.writeFile(git_cfg, "[remote \"origin\"]\n\turl = git@github.com:skerit/sketerm.git\n", 0o600) catch fail("L0. write the lane repository's config");
+    var la = Mcp.spawnWith(stage.allocator, stage.exe, .{ .extra = &.{"--no-record"}, .unset_env = &UNSET, .set_env = stage.env("lanea"), .cwd = repo });
+    la.initialize();
+    var lb = Mcp.spawnWith(stage.allocator, stage.exe, .{ .extra = &.{"--no-record"}, .unset_env = &UNSET, .set_env = stage.env("laneb"), .cwd = repo });
+    lb.initialize();
+    if (!boolOf(registered(&la, arena, "L0. lanea"), "lanes", "L0.")) fail("L0. the rig broker does not keep lanes");
+    _ = registered(&lb, arena, "L0. laneb");
+    expectLiveDurable(&la, arena, "laneb", "L0. laneb listed");
+
+    // L1. lanea declares src/mux: kept, one request, visible in laneb's list.
+    {
+        const asked_before = gate.asked.load(.acquire);
+        const r = sendLine(&la, arena, "laneb", "taking src/mux for the transport rework", "L1. declare");
+        if (gate.asked.load(.acquire) != asked_before + 1) fail("L1. the gate was not asked exactly once");
+        if (gate.lane_asked.load(.acquire) == 0) fail("L1. no lane question was asked");
+        const ls = (r.sc.get("lanes") orelse fail("L1. no lanes fact")).array.items;
+        if (ls.len != 1) fail("L1. not exactly the one candidate");
+        expectStr(ls[0].object, "lane", "sketerm/src/mux", "L1. the candidate");
+        expectStr(ls[0].object, "answer", "declared", "L1. declared");
+        contains(r.line, "lanes declared: sketerm/src/mux", "L1. the text names it");
+        const shown = listedLanes(&lb, arena, "lanea", "L1. laneb's list");
+        if (shown.len != 1 or !std.mem.eql(u8, shown[0], "sketerm/src/mux")) fail("L1. laneb's peer_list does not show lanea's lane");
+        contains(listText(&lb, arena, "L1. text list"), "lanes: sketerm/src/mux", "L1. the list text shows it");
+    }
+    std.debug.print("smoke: peers: a declared lane is kept and listed to other peers ok\n", .{});
+
+    // L2. laneb declares src/mux/wl, under lanea's: delivered to lanea
+    // although the gate judged it unneeded, and laneb's result names it.
+    {
+        const r = sendLine(&lb, arena, "lanea", "taking src/mux/wl, the wayland side", "L2. overlapping declaration");
+        expectStr(r.sc, "outcome", "delivered", "L2. outcome");
+        expectStr(r.sc, "disposition", "forced", "L2. disposition");
+        expectStr(r.sc, "gate_reason", "lane_overlap", "L2. gate_reason");
+        const ov = (r.sc.get("overlaps") orelse fail("L2. no overlaps fact")).array.items;
+        if (ov.len != 1) fail("L2. not exactly one overlap");
+        expectStr(ov[0].object, "peer", "lanea", "L2. the overlapping peer");
+        expectStr(ov[0].object, "peer_lane", "sketerm/src/mux", "L2. its lane");
+        contains(r.line, "lane sketerm/src/mux/wl overlaps lanea's lane sketerm/src/mux (declared just now)", "L2. the overlap line");
+        const got = readOne(&la, arena, 10_000, "L2. lanea reads it");
+        contains(str(got, "text", "L2."), "the wayland side", "L2. the delivered text");
+    }
+    std.debug.print("smoke: peers: an overlapping lane is delivered past the gate and named to its sender ok\n", .{});
+
+    // L3. lanea landed src/mux: its lane is released (laneb's under it is
+    // laneb's own and stays), and laneb, whose lane overlaps, gets it.
+    {
+        const r = sendLine(&la, arena, "laneb", "landed src/mux, pushed to master", "L3. release");
+        contains(r.line, "lanes released: sketerm/src/mux", "L3. the text names the release");
+        expectStr(r.sc, "disposition", "forced", "L3. laneb's lane overlaps the released one");
+        if (listedLanes(&lb, arena, "lanea", "L3. laneb's list").len != 0) fail("L3. lanea's lane is still listed");
+        const own = listedLanes(&la, arena, "laneb", "L3. lanea's list");
+        if (own.len != 1 or !std.mem.eql(u8, own[0], "sketerm/src/mux/wl")) fail("L3. laneb's own lane was touched");
+    }
+    std.debug.print("smoke: peers: a landed lane is released ok\n", .{});
+
+    // L4. A note's lanes: kept as the note's, replaced by the next note.
+    {
+        const n = call(&la, arena, "peer_set_note", "{\"text\":\"taking src/ipc next\"}", "L4. note");
+        const ls = (n.get("lanes") orelse fail("L4. no lanes fact")).array.items;
+        if (ls.len != 1) fail("L4. not exactly the one candidate");
+        expectStr(ls[0].object, "answer", "declared", "L4. declared");
+        const shown = listedLanes(&lb, arena, "lanea", "L4. laneb's list");
+        if (shown.len != 1 or !std.mem.eql(u8, shown[0], "sketerm/src/ipc")) fail("L4. the note's lane is not listed");
+        _ = call(&la, arena, "peer_set_note", "{\"text\":\"\"}", "L4. clear");
+        if (listedLanes(&lb, arena, "lanea", "L4. after clearing").len != 0) fail("L4. clearing the note kept its lane");
+    }
+    std.debug.print("smoke: peers: a note's lanes follow the note ok\n", .{});
+    lb.closeStdinWait();
+    la.closeStdinWait();
+    std.debug.print("smoke: peers: lane stage ok ({d} ms)\n", .{nowMs() - started});
+}
+
 /// A fake OpenRouter Decisions endpoint: a recipient whose alias starts
 /// with "gwant" is needed (0.9), any other is not (0.05), nothing is
-/// urgent. `delay_ms` holds every answer back.
+/// urgent; a message saying "taking" declares every lane candidate (0.9),
+/// one saying "landed" releases them (0.92). `delay_ms` holds every
+/// answer back.
 const FakeGate = struct {
     fd: c_int = -1,
     port: u16 = 0,
     thread: ?std.Thread = null,
     delay_ms: std.atomic.Value(u32) = .init(0),
     asked: std.atomic.Value(u32) = .init(0),
+    /// `lane_cN` questions asked.
+    lane_asked: std.atomic.Value(u32) = .init(0),
 
     fn start(self: *FakeGate) void {
         self.fd = c.socket(c.AF_INET, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0);
@@ -1088,15 +1206,32 @@ const FakeGate = struct {
         defer arena_state.deinit();
         const a = arena_state.allocator();
         const v = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return;
-        const rs = v.object.get("state").?.object.get("recipients").?.object;
+        const state = v.object.get("state").?.object;
+        const rs: ?std.json.ObjectMap = if (state.get("recipients")) |x| x.object else null;
+        const msg = state.get("message").?.string;
+        const landed = std.mem.indexOf(u8, msg, "landed") != null;
+        const taking = std.mem.indexOf(u8, msg, "taking") != null;
         var out: std.Io.Writer.Allocating = .init(a);
         out.writer.writeAll("{\"model\":\"fake\",\"answers\":{") catch return;
-        var it = rs.iterator();
+        var it = v.object.get("questions").?.object.iterator();
+        var first = true;
         while (it.next()) |e| {
-            const alias = e.value_ptr.object.get("alias").?.string;
-            out.writer.print("\"{s}\":{{\"type\":\"noul\",\"noul\":{s}}},", .{ e.key_ptr.*, if (std.mem.startsWith(u8, alias, "gwant")) "0.9" else "0.05" }) catch return;
+            const id = e.key_ptr.*;
+            const p: []const u8 = if (std.mem.eql(u8, id, "urgent"))
+                "0"
+            else if (std.mem.startsWith(u8, id, "lane_c")) blk: {
+                _ = self.lane_asked.fetchAdd(1, .acq_rel);
+                break :blk if (taking and !landed) "0.9" else "0.05";
+            } else if (std.mem.startsWith(u8, id, "done_c"))
+                (if (landed) "0.92" else "0.05")
+            else blk: {
+                const alias = rs.?.get(id).?.object.get("alias").?.string;
+                break :blk if (std.mem.startsWith(u8, alias, "gwant")) "0.9" else "0.05";
+            };
+            out.writer.print("{s}\"{s}\":{{\"type\":\"noul\",\"noul\":{s}}}", .{ if (first) "" else ",", id, p }) catch return;
+            first = false;
         }
-        out.writer.writeAll("\"urgent\":{\"type\":\"noul\",\"noul\":0}},\"usage\":{\"input_tokens\":10,\"cost\":0}}") catch return;
+        out.writer.writeAll("},\"usage\":{\"input_tokens\":10,\"cost\":0}}") catch return;
         const d = self.delay_ms.load(.acquire);
         if (d > 0) _ = c.usleep(d * 1000);
         const resp = std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ out.written().len, out.written() }) catch return;
@@ -1196,6 +1331,7 @@ fn runGate(stage: *Stage, arena: std.mem.Allocator) void {
         if (items(&skip, arena, "G2. gskip peer_read again").len != 0) fail("G2. an absorbed read made the message pending");
     }
     std.debug.print("smoke: peers: gate absorbs for the unconcerned recipient, delivers to the needed one ok\n", .{});
+    runLanes(stage, arena, &gate);
 
     // G3. A slow endpoint: delivered (ungated, timeout) within the deadline.
     {

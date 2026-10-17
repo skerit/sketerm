@@ -183,6 +183,132 @@ pub fn freshNote(note: []const u8, note_ms: i64, now: i64) []const u8 {
     return if (note.len > 0 and now - note_ms <= NOTE_STALE_MS) note else "";
 }
 
+// ---------------------------------------------------------------- lanes
+
+/// Lanes one address holds at most; declaring one more drops the oldest.
+pub const LANES_MAX: usize = 8;
+/// A lane not declared again for this long (wall ms) is stale: no list
+/// shows it and no overlap counts it.
+pub const LANE_STALE_MS: i64 = 8 * 3_600_000;
+/// Longest repository name of a lane (bytes).
+pub const LANE_REPO_MAX: usize = 100;
+/// Longest directory of a lane, relative to its repository (bytes).
+pub const LANE_PATH_MAX: usize = 240;
+pub const LaneSource = vocab.LaneSource;
+
+/// A work area: a repository by name (its `origin`'s last component, else
+/// its top directory's name, so it reads alike on every host) and a
+/// directory relative to its top level ("" = the whole repository).
+pub const Scope = struct {
+    repo: []const u8 = "",
+    path: []const u8 = "",
+
+    /// `inner` is this directory or one under it, in the same repository.
+    pub fn covers(self: Scope, inner: Scope) bool {
+        if (!std.mem.eql(u8, self.repo, inner.repo)) return false;
+        if (self.path.len == 0) return true;
+        if (!std.mem.startsWith(u8, inner.path, self.path)) return false;
+        return inner.path.len == self.path.len or inner.path[self.path.len] == '/';
+    }
+
+    /// One is the other or under it (`src/mu` and `src/mux` do not overlap).
+    pub fn overlaps(self: Scope, other: Scope) bool {
+        return self.covers(other) or other.covers(self);
+    }
+
+    pub fn eql(self: Scope, other: Scope) bool {
+        return std.mem.eql(u8, self.repo, other.repo) and std.mem.eql(u8, self.path, other.path);
+    }
+
+    /// `repo`, or `repo/path`: how every surface names a lane.
+    pub fn format(self: Scope, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll(self.repo);
+        if (self.path.len > 0) try w.print("/{s}", .{self.path});
+    }
+
+    /// The one rule for a scope on the wire: a repository name of 1 to
+    /// `LANE_REPO_MAX` bytes without `/`, and a relative path of plain
+    /// components (no empty, `.` or `..` one), both `oneLine` text.
+    pub fn check(self: Scope) error{LaneNotScope}!void {
+        if (self.repo.len == 0 or self.repo.len > LANE_REPO_MAX or !oneLine(self.repo)) return error.LaneNotScope;
+        if (std.mem.indexOfScalar(u8, self.repo, '/') != null) return error.LaneNotScope;
+        if (std.mem.eql(u8, self.repo, ".") or std.mem.eql(u8, self.repo, "..")) return error.LaneNotScope;
+        if (self.path.len == 0) return;
+        if (self.path.len > LANE_PATH_MAX or !oneLine(self.path)) return error.LaneNotScope;
+        var it = std.mem.splitScalar(u8, self.path, '/');
+        while (it.next()) |part| {
+            if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.LaneNotScope;
+        }
+    }
+};
+
+/// Why a lane update is refused.
+pub const LANE_REFUSAL = std.fmt.comptimePrint("a lane names a repository (1-{d} bytes, no /) and a directory in it of plain relative components (at most {d} bytes)", .{ LANE_REPO_MAX, LANE_PATH_MAX });
+
+/// One lane of an address: a scope its assistant said it changes.
+pub const Lane = struct {
+    repo: []const u8 = "",
+    path: []const u8 = "",
+    /// Wall ms it was last declared, on the reader's clock; a relay
+    /// carries it as an age.
+    since_ms: i64 = 0,
+    source: LaneSource = .message,
+    /// The message that declared it last ("" = a note).
+    msg_id: []const u8 = "",
+
+    pub fn scope(self: Lane) Scope {
+        return .{ .repo = self.repo, .path = self.path };
+    }
+
+    /// Not `LANE_STALE_MS` old at `now`.
+    pub fn fresh(self: Lane, now: i64) bool {
+        return now - self.since_ms <= LANE_STALE_MS;
+    }
+};
+
+/// `peer_subject` `lanes`: what one message or note says about lanes.
+/// From a note, `declare` REPLACES the address's note lanes (empty drops
+/// them) and `release` is unused; from a message, `declare` adds or
+/// refreshes and `release` drops a scope and every one under it.
+pub const LaneUpdate = struct {
+    source: LaneSource = .message,
+    msg_id: []const u8 = "",
+    declare: []const Scope = &.{},
+    release: []const Scope = &.{},
+};
+
+/// The fresh members of `lanes` at `now`, oldest first, in `arena`.
+pub fn freshLanes(arena: std.mem.Allocator, lanes: []const Lane, now: i64) error{OutOfMemory}![]const Lane {
+    var n: usize = 0;
+    for (lanes) |l| n += @intFromBool(l.fresh(now));
+    if (n == lanes.len) return lanes;
+    const out = try arena.alloc(Lane, n);
+    var i: usize = 0;
+    for (lanes) |l| if (l.fresh(now)) {
+        out[i] = l;
+        i += 1;
+    };
+    return out;
+}
+
+/// Largest `META_EXT` file read (a subject, an alias and `LANES_MAX` lanes).
+pub const META_MAX: usize = 16 * 1024;
+
+fn anyIs(scopes: []const Scope, s: Scope) bool {
+    for (scopes) |x| if (x.eql(s)) return true;
+    return false;
+}
+
+fn anyCovers(scopes: []const Scope, s: Scope) bool {
+    for (scopes) |x| if (x.covers(s)) return true;
+    return false;
+}
+
+fn indexOfScope(lanes: []const Lane, s: Scope) ?usize {
+    for (lanes, 0..) |l, i| if (l.scope().eql(s)) return i;
+    return null;
+}
+
 /// What `<address>` + `META_EXT` holds.
 pub const AddressMeta = struct {
     subject: []const u8 = "",
@@ -193,6 +319,8 @@ pub const AddressMeta = struct {
     /// The alias came from the working directory (no title yet): the
     /// first title replaces it once (`offerTitle`).
     alias_from_dir: bool = false,
+    /// Its lanes (`Lane.since_ms` wall), kept like its mailbox.
+    lanes: []const Lane = &.{},
 };
 
 /// `peer_register` body; re-sent whenever a field changes.
@@ -338,6 +466,9 @@ pub const PeerInfo = struct {
     /// session outside sketerm, an app without a screen reader, an older
     /// daemon).
     work: ?PeerWork = null,
+    /// Its fresh lanes, oldest first (welcome `peer_lanes`); a relay
+    /// carries each `since_ms` as an age.
+    lanes: []const Lane = &.{},
 };
 
 /// One federated host as this broker sees it.
@@ -554,6 +685,9 @@ pub const SubjectReq = struct {
     /// On a broker connection only (welcome `peer_note`): set ("" clears)
     /// the note of the live peer `address`. Null = unchanged.
     note: ?[]const u8 = null,
+    /// On a broker connection only (welcome `peer_lanes`): what one
+    /// message or note of `address` says about its lanes. Null = unchanged.
+    lanes: ?LaneUpdate = null,
 };
 
 /// `peer_subject_reply` body, echoing `req`.
@@ -566,6 +700,8 @@ pub const SubjectReply = struct {
     note: []const u8 = "",
     /// Why a set was refused (`subjectRefusal`, `noteRefusal`, `NOT_LIVE_NOTE`).
     refused: ?[]const u8 = null,
+    /// The address's fresh lanes after the request (welcome `peer_lanes`).
+    lanes: []const Lane = &.{},
 };
 
 /// Why a note for an address with no live server is refused.
@@ -689,6 +825,28 @@ const RelayAge = struct {
     }
 };
 
+/// `lanes` as a presence relay carries them (`out`: `since_ms` an age) or
+/// as they land (`in`: a time on this clock; at most `LANES_MAX`, a scope
+/// the rule refuses dropped), strings in `a`.
+fn relayLanes(a: std.mem.Allocator, lanes: []const Lane, now: i64, comptime dir: enum { out, in }) error{OutOfMemory}![]const Lane {
+    var out: std.ArrayList(Lane) = .empty;
+    for (lanes) |l| {
+        if (out.items.len == LANES_MAX) break;
+        if (dir == .in) l.scope().check() catch continue;
+        try out.append(a, .{
+            .repo = try a.dupe(u8, l.repo),
+            .path = try a.dupe(u8, l.path),
+            .since_ms = switch (dir) {
+                .out => RelayAge.of(now, l.since_ms),
+                .in => RelayAge.at(now, l.since_ms),
+            },
+            .source = l.source,
+            .msg_id = try a.dupe(u8, l.msg_id),
+        });
+    }
+    return out.items;
+}
+
 // --------------------------------------------------------------- store
 
 /// What the store hands its owner, synchronously.
@@ -798,6 +956,9 @@ const Box = struct {
     note: []u8 = &.{},
     /// Wall ms the note was last set; 0 = none.
     note_ms: i64 = 0,
+    /// Owned strings; its lanes, oldest first (`setLanes`). They stay with
+    /// the address across its servers, persisted beside a durable mailbox.
+    lanes: std.ArrayList(Lane) = .empty,
     /// Absorbed messages (`Item.absorbed`), oldest first, bounded by
     /// `ABSORBED_RING` and `ABSORBED_BYTES`; never pending, never
     /// persisted, read only by `absorbedList`.
@@ -1654,6 +1815,7 @@ pub const Store = struct {
             // A relayed note ages here too: no presence follows staleness.
             e.note = freshNote(p.note, p.note_ms, now);
             if (e.note.len == 0) e.note_ms = 0;
+            e.lanes = try freshLanes(arena, p.lanes, now);
             try out.append(arena, e);
         };
         return out.items;
@@ -1683,6 +1845,7 @@ pub const Store = struct {
                 .note_ms = if (box) |b| (if (freshNote(b.note, b.note_ms, now).len > 0) b.note_ms else 0) else 0,
                 .alias = if (box) |b| b.alias else "",
                 .work = if (box) |b| (if (b.work.isEmpty()) null else b.work) else null,
+                .lanes = if (box) |b| try freshLanes(arena, b.lanes.items, now) else &.{},
             });
         }
         for (self.boxes.items) |b| {
@@ -1698,6 +1861,7 @@ pub const Store = struct {
                 .subject = b.subject,
                 .alias = b.alias,
                 .no_mcp = no_mcp,
+                .lanes = try freshLanes(arena, b.lanes.items, now),
             });
         }
     }
@@ -1883,6 +2047,82 @@ pub const Store = struct {
         box.note_ms = 0;
     }
 
+    // ------------------------------------------------------------ lanes
+
+    /// Apply what one message or note of `address` says about its lanes
+    /// (`LaneUpdate`); stale lanes go first, a declared one already held
+    /// is refreshed, and past `LANES_MAX` the oldest goes. A scope the rule
+    /// refuses (`Scope.check`) refuses the whole update.
+    /// @return error.UnknownAddress when `address` is neither live here nor durable.
+    pub fn setLanes(self: *Store, address: []const u8, upd: LaneUpdate, now: i64) error{ LaneNotScope, UnknownAddress, OutOfMemory }!void {
+        for (upd.declare) |sc| try sc.check();
+        for (upd.release) |sc| try sc.check();
+        if (!self.knows(address)) return error.UnknownAddress;
+        const box = self.boxOf(address).?;
+        const lanes = &box.lanes;
+        defer {
+            self.presence_dirty = true;
+            self.writeMeta(box);
+        }
+        var i: usize = 0;
+        while (i < lanes.items.len) {
+            const l = lanes.items[i];
+            const renoted = upd.source == .note and l.source == .note and !anyIs(upd.declare, l.scope());
+            if (!l.fresh(now) or anyCovers(upd.release, l.scope()) or renoted) {
+                self.freeLane(lanes.orderedRemove(i));
+            } else i += 1;
+        }
+        const msg_id = if (upd.source == .message) upd.msg_id else "";
+        for (upd.declare) |sc| {
+            if (indexOfScope(lanes.items, sc)) |k| {
+                const l = &lanes.items[k];
+                l.since_ms = now;
+                // A message's declaration outlives a later note's change.
+                if (upd.source == .message) {
+                    const id = try self.allocator.dupe(u8, msg_id);
+                    self.allocator.free(l.msg_id);
+                    l.msg_id = id;
+                    l.source = .message;
+                }
+                continue;
+            }
+            if (lanes.items.len >= LANES_MAX) {
+                var oldest: usize = 0;
+                for (lanes.items, 0..) |l, k| if (l.since_ms < lanes.items[oldest].since_ms) {
+                    oldest = k;
+                };
+                self.freeLane(lanes.orderedRemove(oldest));
+            }
+            const owned = try self.ownLane(.{ .repo = sc.repo, .path = sc.path, .since_ms = now, .source = upd.source, .msg_id = msg_id });
+            lanes.append(self.allocator, owned) catch |e| {
+                self.freeLane(owned);
+                return e;
+            };
+        }
+    }
+
+    /// The fresh lanes of `address` at `now`, oldest first; strings borrow
+    /// the store until its next mutation.
+    pub fn lanesOf(self: *const Store, arena: std.mem.Allocator, address: []const u8, now: i64) error{OutOfMemory}![]const Lane {
+        const box = self.boxOf(address) orelse return &.{};
+        return freshLanes(arena, box.lanes.items, now);
+    }
+
+    fn ownLane(self: *Store, l: Lane) error{OutOfMemory}!Lane {
+        const repo = try self.allocator.dupe(u8, l.repo);
+        errdefer self.allocator.free(repo);
+        const path = try self.allocator.dupe(u8, l.path);
+        errdefer self.allocator.free(path);
+        const id = try self.allocator.dupe(u8, l.msg_id);
+        return .{ .repo = repo, .path = path, .since_ms = l.since_ms, .source = l.source, .msg_id = id };
+    }
+
+    fn freeLane(self: *Store, l: Lane) void {
+        self.allocator.free(l.repo);
+        self.allocator.free(l.path);
+        self.allocator.free(l.msg_id);
+    }
+
     // ---------------------------------------------------------- aliases
 
     /// The alias of `address` here, "" when none.
@@ -2048,6 +2288,10 @@ pub const Store = struct {
         defer items.deinit(self.allocator);
         if (local) |nb| {
             if (nb.subject.len == 0 and old.subject.len > 0) self.subjectFromRegistration(nb.address, old.subject);
+            if (nb.lanes.items.len == 0 and old.lanes.items.len > 0) {
+                std.mem.swap(std.ArrayList(Lane), &nb.lanes, &old.lanes);
+                self.writeMeta(nb);
+            }
             for (items.items) |s| {
                 if (s.item.kind == .message) s.item.to = s.arena.allocator().dupe(u8, nb.address) catch s.item.to;
                 s.delivered_to = 0;
@@ -2473,6 +2717,7 @@ pub const Store = struct {
                 .subject = try a.dupe(u8, p.subject),
                 .note = try a.dupe(u8, p.note),
                 .note_ms = RelayAge.seenAt(now, p.note_ms),
+                .lanes = try relayLanes(a, p.lanes, now, .in),
                 .alias = try a.dupe(u8, p.alias),
                 .work = p.work,
                 .via_host = via,
@@ -2597,6 +2842,7 @@ pub const Store = struct {
             p.address = try a.dupe(u8, self.outAddr(&b, r, p.address));
             p.last_seen_ms = RelayAge.seenAgo(now, p.last_seen_ms);
             p.note_ms = RelayAge.seenAgo(now, p.note_ms);
+            p.lanes = try relayLanes(a, p.lanes, now, .out);
         }
         const grants = try a.alloc(Grant, r.grants.items.len);
         for (r.grants.items, grants) |g, *o| {
@@ -2877,11 +3123,11 @@ pub const Store = struct {
         if (!box.durable or self.dir == null) return;
         var pbuf: [4096]u8 = undefined;
         const path = self.metaPath(&pbuf, box.address) orelse return;
-        if (box.subject.len == 0 and box.alias.len == 0 and !box.titled and !box.alias_from_dir) return self.unlinkPath(path);
+        if (box.subject.len == 0 and box.alias.len == 0 and !box.titled and !box.alias_from_dir and box.lanes.items.len == 0) return self.unlinkPath(path);
         pathz.makeDirs(self.dir.?, 0o700) catch return self.warnf("peermail: cannot create {s}; the subject and alias of {s} are kept in memory only", .{ self.dir.?, box.address });
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         defer aw.deinit();
-        std.json.Stringify.value(AddressMeta{ .subject = box.subject, .alias = box.alias, .titled = box.titled, .alias_from_dir = box.alias_from_dir }, .{}, &aw.writer) catch return self.warnf("peermail: out of memory writing {s}", .{path});
+        std.json.Stringify.value(AddressMeta{ .subject = box.subject, .alias = box.alias, .titled = box.titled, .alias_from_dir = box.alias_from_dir, .lanes = box.lanes.items }, .{}, &aw.writer) catch return self.warnf("peermail: out of memory writing {s}", .{path});
         atomicwrite.writeFileExact(path, aw.written(), 0o600) catch |e| self.warnf("peermail: cannot write {s} ({s})", .{ path, @errorName(e) });
     }
 
@@ -2890,7 +3136,7 @@ pub const Store = struct {
     fn loadMeta(self: *Store, box: *Box) void {
         var pbuf: [4096]u8 = undefined;
         const path = self.metaPath(&pbuf, box.address) orelse return;
-        const parsed = readfile.json(AddressMeta, self.allocator, path, 4096) orelse return;
+        const parsed = readfile.json(AddressMeta, self.allocator, path, META_MAX) orelse return;
         defer parsed.deinit();
         const m = parsed.value;
         box.titled = m.titled;
@@ -2902,6 +3148,18 @@ pub const Store = struct {
                 self.allocator.free(box.alias);
                 box.alias = owned;
             } else |_| {}
+        }
+        for (m.lanes) |l| {
+            if (box.lanes.items.len >= LANES_MAX) break;
+            l.scope().check() catch {
+                self.warnf("peermail: {s}: a lane is not one, ignored", .{path});
+                continue;
+            };
+            const owned = self.ownLane(l) catch break;
+            box.lanes.append(self.allocator, owned) catch {
+                self.freeLane(owned);
+                break;
+            };
         }
         checkSubject(m.subject) catch return self.warnf("peermail: {s}: the subject is refused, ignored", .{path});
         const owned = self.allocator.dupe(u8, m.subject) catch return;
@@ -3283,6 +3541,8 @@ pub const Store = struct {
         self.allocator.free(b.address);
         self.allocator.free(b.subject);
         self.allocator.free(b.note);
+        for (b.lanes.items) |l| self.freeLane(l);
+        b.lanes.deinit(self.allocator);
         self.allocator.free(b.alias);
         self.allocator.destroy(b);
     }
@@ -3962,6 +4222,152 @@ test "notes: a live peer's own, trimmed, refused too long or multi-line, stale a
     try t.expectError(error.NotLive, s.setNote("nobody", "x", late + 6));
     try s.register(3, regSlow("zenit"), late + 7);
     try t.expectEqualStrings("", (listedAt(&s, a, "zenit", late + 7) orelse return error.TestUnexpectedResult).note);
+}
+
+test "lane scopes: one overlaps another by whole path components only; the rule refuses what is no scope" {
+    const mux: Scope = .{ .repo = "sketerm", .path = "src/mux" };
+    try t.expect((Scope{ .repo = "sketerm" }).covers(mux));
+    try t.expect((Scope{ .repo = "sketerm", .path = "src" }).covers(mux));
+    try t.expect(mux.covers(mux));
+    try t.expect(mux.covers(.{ .repo = "sketerm", .path = "src/mux/wl" }));
+    try t.expect(!mux.covers(.{ .repo = "sketerm", .path = "src" }));
+    try t.expect(mux.overlaps(.{ .repo = "sketerm", .path = "src" }));
+    // A sibling sharing a prefix, another repository: no overlap.
+    try t.expect(!mux.overlaps(.{ .repo = "sketerm", .path = "src/mu" }));
+    try t.expect(!mux.overlaps(.{ .repo = "sketerm", .path = "src/muxer" }));
+    try t.expect(!mux.overlaps(.{ .repo = "zenit", .path = "src/mux" }));
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("sketerm/src/mux", try std.fmt.bufPrint(&buf, "{f}", .{mux}));
+    try t.expectEqualStrings("zenit-cms", try std.fmt.bufPrint(&buf, "{f}", .{Scope{ .repo = "zenit-cms" }}));
+    try mux.check();
+    for ([_]Scope{ .{}, .{ .repo = "a/b" }, .{ .repo = ".." }, .{ .repo = "r", .path = "/abs" }, .{ .repo = "r", .path = "a//b" }, .{ .repo = "r", .path = "a/../b" }, .{ .repo = "r", .path = "a/" }, .{ .repo = "r", .path = "tab\there" } }) |bad|
+        try t.expectError(error.LaneNotScope, bad.check());
+}
+
+fn lanesAt(s: *Store, a: std.mem.Allocator, address: []const u8, now: i64) []const Lane {
+    return (listedAt(s, a, address, now) orelse return &.{}).lanes;
+}
+
+fn hasLane(lanes: []const Lane, repo: []const u8, path: []const u8) ?Lane {
+    for (lanes) |l| if (l.scope().eql(.{ .repo = repo, .path = path })) return l;
+    return null;
+}
+
+test "lanes: declared and refreshed, released with what is under them, a note's replaced by the next note, capped, stale after 8 h, kept across a reconnect and a restart" {
+    var td = pathz.TempDir.make("peermail-lanes") orelse return error.SkipZigTest;
+    defer td.remove();
+    var rec = Rec.init();
+    defer rec.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mux: Scope = .{ .repo = "sketerm", .path = "src/mux" };
+    const ipc: Scope = .{ .repo = "sketerm", .path = "src/ipc" };
+    const cms: Scope = .{ .repo = "zenit-cms" };
+    {
+        var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
+        defer s.deinit();
+        try s.register(1, regSlow("zenit"), 0);
+        try s.register(2, regSlow("qq"), 0);
+        // 1. A message declares two: listed with when and where from.
+        try s.setLanes("zenit", .{ .msg_id = "m-aaaaaaaa", .declare = &.{ mux, ipc } }, 1000);
+        var l = lanesAt(&s, a, "zenit", 2000);
+        try t.expectEqual(@as(usize, 2), l.len);
+        try t.expectEqual(@as(i64, 1000), hasLane(l, "sketerm", "src/mux").?.since_ms);
+        try t.expectEqualStrings("m-aaaaaaaa", hasLane(l, "sketerm", "src/mux").?.msg_id);
+        try t.expectEqual(LaneSource.message, l[0].source);
+        try t.expectEqual(@as(usize, 0), lanesAt(&s, a, "qq", 2000).len);
+        // 2. Re-declaring refreshes; a sibling prefix releases nothing; the
+        // parent releases both; one release leaves the others.
+        try s.setLanes("zenit", .{ .msg_id = "m-bbbbbbbb", .declare = &.{mux} }, 3000);
+        try t.expectEqual(@as(i64, 3000), hasLane(lanesAt(&s, a, "zenit", 3000), "sketerm", "src/mux").?.since_ms);
+        try s.setLanes("zenit", .{ .release = &.{.{ .repo = "sketerm", .path = "src/mu" }} }, 3100);
+        try t.expectEqual(@as(usize, 2), lanesAt(&s, a, "zenit", 3100).len);
+        try s.setLanes("zenit", .{ .release = &.{.{ .repo = "sketerm", .path = "src" }} }, 3200);
+        try t.expectEqual(@as(usize, 0), lanesAt(&s, a, "zenit", 3200).len);
+        try s.setLanes("zenit", .{ .declare = &.{ mux, ipc, cms } }, 3300);
+        try s.setLanes("zenit", .{ .release = &.{mux} }, 3400);
+        l = lanesAt(&s, a, "zenit", 3400);
+        try t.expectEqual(@as(usize, 2), l.len);
+        try t.expect(hasLane(l, "sketerm", "src/mux") == null);
+        // 3. A note's lanes replace the earlier note's only; a scope a
+        // message declared stays the message's.
+        try s.setLanes("zenit", .{ .source = .note, .declare = &.{ .{ .repo = "zenit", .path = "tools" }, cms } }, 4000);
+        l = lanesAt(&s, a, "zenit", 4000);
+        try t.expectEqual(@as(usize, 3), l.len);
+        try t.expectEqual(LaneSource.note, hasLane(l, "zenit", "tools").?.source);
+        try t.expectEqual(LaneSource.message, hasLane(l, "zenit-cms", "").?.source);
+        try s.setLanes("zenit", .{ .source = .note, .declare = &.{.{ .repo = "zenit-folio" }} }, 4100);
+        l = lanesAt(&s, a, "zenit", 4100);
+        try t.expect(hasLane(l, "zenit", "tools") == null);
+        try t.expect(hasLane(l, "zenit-folio", "") != null and hasLane(l, "zenit-cms", "") != null and hasLane(l, "sketerm", "src/ipc") != null);
+        try s.setLanes("zenit", .{ .source = .note }, 4200);
+        l = lanesAt(&s, a, "zenit", 4200);
+        try t.expectEqual(@as(usize, 2), l.len);
+        try t.expect(hasLane(l, "zenit-folio", "") == null);
+        // 4. Refused: a scope the rule refuses, an unknown address.
+        try t.expectError(error.LaneNotScope, s.setLanes("zenit", .{ .declare = &.{.{ .repo = "a/b" }} }, 4300));
+        try t.expectError(error.UnknownAddress, s.setLanes("nobody", .{ .declare = &.{mux} }, 4300));
+        // 5. Kept across its server going and coming back.
+        s.deregister(1, 5000);
+        try t.expectEqual(@as(usize, 2), lanesAt(&s, a, "zenit", 5000).len);
+        try s.register(3, regSlow("zenit"), 6000);
+        try t.expectEqual(@as(usize, 2), lanesAt(&s, a, "zenit", 6000).len);
+    }
+    {
+        // 6. ... and a broker restart.
+        var s = try Store.init(t.allocator, .{ .dir = td.path(), .host = "h", .emit = rec.emit() });
+        defer s.deinit();
+        s.load();
+        try s.register(1, regSlow("zenit"), 7000);
+        const l = lanesAt(&s, a, "zenit", 7000);
+        try t.expectEqual(@as(usize, 2), l.len);
+        try t.expectEqual(@as(i64, 3300), hasLane(l, "sketerm", "src/ipc").?.since_ms);
+        // 7. Stale 8 h after the last declaration: not listed; declaring
+        // again brings it back.
+        try s.setLanes("zenit", .{ .declare = &.{cms} }, 8000);
+        const late = 3300 + LANE_STALE_MS + 1;
+        const ll = lanesAt(&s, a, "zenit", late);
+        try t.expectEqual(@as(usize, 1), ll.len);
+        try t.expect(hasLane(ll, "zenit-cms", "") != null);
+        // 8. At most LANES_MAX: the oldest goes.
+        var names: [LANES_MAX + 2][8]u8 = undefined;
+        for (&names, 0..) |*nb, i| {
+            const name = try std.fmt.bufPrint(nb, "r{d}", .{i});
+            try s.setLanes("zenit", .{ .declare = &.{.{ .repo = name }} }, 9000 + @as(i64, @intCast(i)));
+        }
+        const capped = lanesAt(&s, a, "zenit", 9100);
+        try t.expectEqual(LANES_MAX, capped.len);
+        try t.expect(hasLane(capped, "zenit-cms", "") == null);
+        try t.expect(hasLane(capped, "r0", "") == null and hasLane(capped, "r1", "") == null);
+        try t.expect(hasLane(capped, "r9", "") != null);
+    }
+}
+
+test "federation: lanes cross the hub as ages, go stale on the hub's own clock and follow a release" {
+    var net: Net = undefined;
+    try net.init(null);
+    defer net.deinit();
+    net.skew = 3_600_000;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try net.hub.register(1, regSlow("Zenit"), 0);
+    try net.mem.register(1, regSlow("bob"), net.skew);
+    try net.connect(100);
+    try net.pump(100);
+    try net.mem.setLanes("bob", .{ .msg_id = "m-cccccccc", .declare = &.{ .{ .repo = "zenit-cms" }, .{ .repo = "sketerm", .path = "src/mux" } } }, 200 + net.skew);
+    try net.pump(200);
+    const h = lanesAt(&net.hub, a, "box/bob", 300);
+    try t.expectEqual(@as(usize, 2), h.len);
+    try t.expectEqual(@as(i64, 200), hasLane(h, "zenit-cms", "").?.since_ms);
+    try t.expectEqualStrings("m-cccccccc", hasLane(h, "sketerm", "src/mux").?.msg_id);
+    try t.expectEqual(@as(usize, 0), lanesAt(&net.hub, a, "box/bob", 200 + LANE_STALE_MS + 1).len);
+    try net.mem.setLanes("bob", .{ .release = &.{.{ .repo = "sketerm" }} }, 400 + net.skew);
+    try net.pump(400);
+    const r = lanesAt(&net.hub, a, "box/bob", 400);
+    try t.expectEqual(@as(usize, 1), r.len);
+    try t.expect(hasLane(r, "zenit-cms", "") != null);
 }
 
 test "federation: a peer's note crosses the hub as an age, goes stale on the hub's own clock, and rides its mail" {

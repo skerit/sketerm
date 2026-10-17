@@ -114,6 +114,18 @@ pub const Peer = struct {
         return self.conn.caps.peer_absorb;
     }
 
+    /// Whether the broker keeps each address's lanes (welcome flag `peer_lanes`).
+    pub fn keepsLanes(self: *const Peer) bool {
+        return self.conn.caps.peer_lanes;
+    }
+
+    /// Apply what one message of `address` says about its lanes; the reply
+    /// carries its fresh lanes.
+    pub fn lanes(self: *Peer, allocator: std.mem.Allocator, address: []const u8, update: peermail.LaneUpdate, timeout_ms: i64) !std.json.Parsed(peermail.SubjectReply) {
+        if (!self.keepsLanes()) return error.Unsupported;
+        return self.identity(allocator, .{ .address = address, .lanes = update }, timeout_ms);
+    }
+
     /// The absorbed ring of `address` ("" = every address on the broker's
     /// host), newest first, in the reply's `absorbed`.
     pub fn absorbed(self: *Peer, allocator: std.mem.Allocator, address: []const u8, timeout_ms: i64) !std.json.Parsed(peermail.ListReply) {
@@ -130,10 +142,14 @@ pub const Peer = struct {
     }
 
     /// Ask (`value` null), set or clear (`""`) the note of the live peer
-    /// `address`; the reply carries the subject too.
-    pub fn note(self: *Peer, allocator: std.mem.Allocator, address: []const u8, value: ?[]const u8, timeout_ms: i64) !std.json.Parsed(peermail.SubjectReply) {
+    /// `address`, with the lanes the note declares (`note_lanes`, which
+    /// replace its earlier note lanes; null = unchanged, and it is
+    /// dropped for a broker without `peer_lanes`); the reply carries the
+    /// subject too.
+    pub fn note(self: *Peer, allocator: std.mem.Allocator, address: []const u8, value: ?[]const u8, note_lanes: ?[]const peermail.Scope, timeout_ms: i64) !std.json.Parsed(peermail.SubjectReply) {
         if (!self.notes()) return error.Unsupported;
-        return self.identity(allocator, .{ .address = address, .note = value }, timeout_ms);
+        const upd: ?peermail.LaneUpdate = if (note_lanes) |l| (if (self.keepsLanes()) .{ .source = .note, .declare = l } else null) else null;
+        return self.identity(allocator, .{ .address = address, .note = value, .lanes = upd }, timeout_ms);
     }
 
     /// One `peer_subject` request (`req.req` is set here) and its reply.
@@ -278,4 +294,35 @@ test "nextPush 0 takes frames already buffered or arrived, then reports nothing"
     try t.expectEqualStrings("m-00000002", p2.deliver.value.id);
     // 3. Nothing left: null at once, the connection still usable.
     try t.expect((try peer.nextPush(a, 0)) == null);
+}
+
+test "a note's lanes go only to a broker that keeps lanes; an older one is never sent them" {
+    const t = std.testing;
+    const a = t.allocator;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), @import("../util/platform.zig").socketpairCloexec(&pair));
+    var conn = Conn{ .allocator = a, .fd = pair[0], .proto = wire.PROTO_VERSION };
+    defer conn.deinit();
+    var broker = Conn{ .allocator = a, .fd = pair[1], .proto = wire.PROTO_VERSION };
+    defer broker.deinit();
+    var peer = Peer.init(&conn);
+    defer peer.deinit();
+    conn.caps.peer_note = true;
+    const lanes = [_]peermail.Scope{.{ .repo = "zenit-cms" }};
+    for ([_]bool{ false, true }) |keeps| {
+        conn.caps.peer_lanes = keeps;
+        // No answer comes: the request times out, and what it carried is read.
+        try t.expectError(error.Timeout, peer.note(a, "zenit", "taking zenit-cms", &lanes, 50));
+        const f = try broker.recvFrameFor(1_000);
+        defer f.deinit(a);
+        const q = try std.json.parseFromSlice(peermail.SubjectReq, a, f.payload, .{ .ignore_unknown_fields = true });
+        defer q.deinit();
+        try t.expectEqualStrings("taking zenit-cms", q.value.note.?);
+        if (keeps) {
+            try t.expectEqual(peermail.LaneSource.note, q.value.lanes.?.source);
+            try t.expectEqualStrings("zenit-cms", q.value.lanes.?.declare[0].repo);
+        } else try t.expect(q.value.lanes == null);
+        // Setting lanes from a message is refused outright without the flag.
+        if (!keeps) try t.expectError(error.Unsupported, peer.lanes(a, "zenit", .{ .declare = &lanes }, 50));
+    }
 }

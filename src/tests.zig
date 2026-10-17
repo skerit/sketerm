@@ -42,6 +42,7 @@ comptime {
     _ = @import("ipc/peer_cli.zig");
     _ = @import("ipc/decisions.zig");
     _ = @import("ipc/peergate.zig");
+    _ = @import("ipc/peerlanes.zig");
     _ = @import("ipc/peer_setup.zig");
     _ = @import("config_edit.zig");
     _ = @import("ipc/agentglance.zig");

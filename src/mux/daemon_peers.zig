@@ -344,6 +344,7 @@ pub fn handleSubject(d: *Daemon, cl: *Client, payload: []const u8) void {
         if (cl.attached == null) return cl.queueErrFor("peer_subject: not attached", frame);
         if (!cl.actsOnSession()) return cl.queueErrFor("a view-only attachment cannot set the subject", frame);
         if (q.note != null) return cl.queueErrFor("a peer's note is set by its own assistant (peer_set_note, sketerm peer note), never through a viewer", frame);
+        if (q.lanes != null) return cl.queueErrFor("a peer's lanes come from its own messages and note, never through a viewer", frame);
         if (q.title) |title| setUserTitle(d, title);
         const subject = q.subject orelse return;
         peermail.checkSubject(subject) catch |e| return cl.queueErrFor(peermail.subjectRefusal(e), frame);
@@ -365,13 +366,29 @@ pub fn handleSubject(d: *Daemon, cl: *Client, payload: []const u8) void {
         error.OutOfMemory => return cl.queueErrFor("peer_subject failed on the broker", frame),
     };
     const now = clock.wallMs();
+    var note_refused = false;
     if (q.note) |note| s.setNote(address, note, now) catch |e| switch (e) {
-        error.NoteTooLong, error.NoteNotText => reply.refused = peermail.noteRefusal(@errorCast(e)),
-        error.NotLive => reply.refused = peermail.NOT_LIVE_NOTE,
+        error.NoteTooLong, error.NoteNotText => {
+            reply.refused = peermail.noteRefusal(@errorCast(e));
+            note_refused = true;
+        },
+        error.NotLive => {
+            reply.refused = peermail.NOT_LIVE_NOTE;
+            note_refused = true;
+        },
         error.OutOfMemory => return cl.queueErrFor("peer_subject failed on the broker", frame),
     };
+    // A note's lanes go with the note: a refused note changes none.
+    if (q.lanes) |upd| if (!note_refused) s.setLanes(address, upd, now) catch |e| switch (e) {
+        error.LaneNotScope => reply.refused = peermail.LANE_REFUSAL,
+        error.UnknownAddress => {},
+        error.OutOfMemory => return cl.queueErrFor("peer_subject failed on the broker", frame),
+    };
+    var arena_state = std.heap.ArenaAllocator.init(d.allocator);
+    defer arena_state.deinit();
     reply.subject = s.subjectOf(address);
     reply.note = s.noteOf(address, now);
+    reply.lanes = s.lanesOf(arena_state.allocator(), address, now) catch &.{};
     cl.queueJson(.peer_subject_reply, reply);
 }
 

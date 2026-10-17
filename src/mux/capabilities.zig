@@ -193,6 +193,13 @@ pub const Flag = enum {
     /// welcome. Absent = never send them: every recipient gets ordinary
     /// mail, and a relay to such a far side is ordinary mail.
     peer_absorb,
+    /// The broker keeps each address's lanes (the repositories and
+    /// directories its assistant said it changes): `peer_subject` `lanes`
+    /// declares, releases or (from a note) replaces them, and `lanes` in
+    /// `peer_list`, `peer_subject_reply` and the federation presence carry
+    /// them. Absent = never send it; lanes are not kept and
+    /// `capabilities.peers.lanes` is false.
+    peer_lanes,
 };
 
 /// One bool per flag, keyed by wire name; the parsed form on the

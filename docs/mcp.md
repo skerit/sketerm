@@ -3109,7 +3109,8 @@ recipient, whether a message needs that recipient; one that does not is
   startup and stays off. **When on, every `peer_send` sends the message
   text (cut to 6000 bytes), the text of the message it answers (when this
   session holds it), and the sender's and recipients' aliases, subjects,
-  notes and working directories to OpenRouter's Decisions endpoint**, with
+  notes, lanes and working directories, and the message's lane candidates
+  (see "Lanes") to OpenRouter's Decisions endpoint**, with
   `provider: {zdr: true, data_collection: "deny"}`. Nothing else leaves
   the host.
 - **One request per send.** The recipients' facts come from the daemon's
@@ -3136,7 +3137,7 @@ recipient, whether a message needs that recipient; one that does not is
   zenit: absorbed, it is idle (no action for zenit, p 0.06); readable with
   peer_read absorbed`, `m-x to arcana: delivered, it is idle (p 0.83)` or
   `... delivered, it is idle (gate failed: timeout)`. With `--structured`
-  the facts are `disposition` (`needed`, `absorbed`, `ungated`), `gate_p`,
+  the facts are `disposition` (`needed`, `absorbed`, `ungated`, `forced`), `gate_p`,
   `gate_reason`, `urgent` (per entry of `results` for a list) and
   `gate_ms`; the outcome itself is `absorbed`.
 - **Where absorbed mail goes.** The recipient's daemon keeps it in a ring
@@ -3154,6 +3155,76 @@ recipient, whether a message needs that recipient; one that does not is
 - **Facts.** `capabilities.peers.absorbed` (the daemon keeps absorbed mail,
   welcome `peer_absorb`) and `capabilities.peers.gate` (`mode`, `model`,
   `threshold`, `reason_off`).
+
+### Lanes
+
+Assistants announce what they are changing ("taking src/mux", "LANDED the
+zenit-cms layout") to every peer. sketerm turns those announcements into
+machine state, at repository and directory level, with no tool to call:
+the messages and notes assistants already send are read.
+
+- **A lane is a scope `(repo, path)`.** `repo` is the innermost git
+  repository holding the directory, named by its `origin` URL's last
+  component without `.git` (`git@github.com:11ways/zenit-cms.git` ->
+  `zenit-cms`), else its top-level directory's name (a worktree's: its
+  main checkout's); `path` is the directory relative to that top level
+  (`""` = the whole repository). It reads the same on every host whatever
+  the checkout path. `.git/config` is read directly (a `.git` file is
+  followed for worktrees and submodules); git is never run. Shown as `repo`
+  or `repo/path`.
+- **Candidates are found by code** (`src/ipc/peerlanes.zig`): path-shaped
+  tokens (`src/mux`, `zenit/tools/zenit-dev`, `src/mux/peermail.zig`) and
+  then bare names (`zenit-cms`), sentence punctuation stripped, resolved
+  against the sender's working directory, then against the top level of
+  every repository enclosing it (absolute and `~/` paths as given). A file
+  names its directory. Only a directory that exists on the sender's disk,
+  inside a repository, is a candidate; a bare name of an enclosing
+  repository is all of it. At most 12 per message. A word that happens to
+  be a directory (`docs`) is a candidate; the gate judges it.
+- **The gate decides, in its one request.** Per candidate `cN`
+  (`candidates.cN` in the state), `lane_cN` asks "Does `message` say the
+  sender is starting or currently doing work that changes
+  `candidates.cN`?" and `done_cN` "Does `message` say the sender finished,
+  landed, pushed, merged or dropped its work in `candidates.cN`?". At or
+  above `peer_lane_threshold` (default 0.6) the larger answer wins: the
+  scope is **declared** (kept as the sender's lane, refreshed if held) or
+  **released** (the sender's lane there and every lane under it dropped,
+  never its other lanes). Candidates are asked even when no recipient is
+  judged. Lanes therefore need `peer_gate = openrouter`; a gate failure
+  changes no lane (`lanes_unchanged` names why).
+- **Notes too.** `peer_set_note` text with candidates costs one request
+  with only the `lane_cN` questions; the declared ones become the note's
+  lanes, REPLACING the previous note's (a message's lanes stay). A note
+  without candidates, or clearing the note, drops the note's lanes and
+  costs no request.
+- **The registry is the daemon's** (welcome capability `peer_lanes`): up to
+  8 lanes per address `{repo, path, since_ms, source: message|note,
+  msg_id}`, the oldest dropped past 8. Lanes belong to the address, not the
+  connection: they survive the MCP server reconnecting (`/clear`, a
+  restart), persist beside a durable mailbox (`<address>.meta.json`) and go
+  with the mailbox. A lane not declared again for 8 hours is stale: not
+  listed, not counted. Federation presence carries them with ages (like
+  notes), so every host's `peer_list` shows every peer's. No arbitration:
+  lanes are intent, not locks; two declarations of one scope both stand.
+- **Overlap** = the same repository and one path a whole-component prefix
+  of the other (`""` overlaps everything in the repository; `src/mu` does
+  not overlap `src/mux`). After a declaration the send's result has one
+  line per other live peer's overlapping fresh lane, `lane zenit-cms
+  overlaps arcana's lane zenit-cms (declared 2h ago)` (`overlaps` with
+  `--structured`), and a recipient whose lane overlaps a scope the message
+  declared or released is delivered whatever the gate's p (`disposition:
+  forced`, `gate_reason: lane_overlap`). Nobody who was not a recipient is
+  told.
+- **The model sees them.** The gate's state carries `lanes` for the sender
+  and each recipient, so the per-recipient question judges against real
+  work areas.
+- **Shown.** `peer_list` rows (and `sketerm peer list`) end with `lanes:
+  zenit-cms, sketerm/src/mux 2h` before the note (an age once a lane is an
+  hour old); the structured row has `lanes: [{repo, path, age_s,
+  source}]`. `peer_send` reports `lanes` (each candidate with its answer
+  and probabilities) and prints `lanes declared: ...` / `lanes released:
+  ...`. `capabilities.peers.lanes` says whether the daemon keeps them; an
+  older daemon keeps none and nothing is asked about them.
 
 ### Presence: hooks and status line
 
