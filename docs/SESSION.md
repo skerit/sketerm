@@ -1,5 +1,24 @@
 # Autonomous build session — 2026-04-25
 
+## 2026-10-17: the peer admission gate absorbs mail a recipient does not need
+
+`peer_gate = openrouter` (config.conf, off by default) makes `sketerm mcp`'s
+`peer_send` ask OpenRouter's Decisions endpoint ONE question per recipient
+(the wording measured on 245 real peer messages) plus `urgent`, through the
+new `src/ipc/decisions.zig` (std.http over a private `std.Io.Threaded`, HTTPS
+with no new library, a detached worker the tool waits on for
+`peer_gate_timeout_ms`, nib's retry and 401-off rules) and `src/ipc/peergate.zig`
+(state, questions, verdicts). Below `peer_gate_threshold` a recipient's copy
+is ABSORBED: the daemon (welcome `peer_absorb`) keeps it in a bounded ring
+outside the mailbox (50 per address, 256 KiB), so no push, next-turn text,
+default peer_read, redelivery or expiry notice carries it; `peer_read
+absorbed` and `sketerm peer absorbed` read it. `urgent >= 0.6` wakes past
+dormancy and the loop cap (`peerwake.Mark`). Relays carry both to a far side
+that says `absorb`; an older one gets ordinary mail. Every failure delivers.
+The vocabulary (`PeerGateMode`, `GateDisposition`, `GateSkip`,
+`DecisionFailure`) lives in `vocab.zig`. smoke_peers' gate stage drives a fake
+endpoint; one live HTTPS call answered in 0.3-0.4 s.
+
 ## 2026-10-16: MCP results are text by default; `--structured` opts into the facts lane
 
 `sketerm mcp` answers with the text block (plus images) alone and declares no
