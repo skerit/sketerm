@@ -24090,3 +24090,24 @@ The pure rules (`State`/`Tone` vocabularies, order, summary, ring, title) live i
 `emblem-ok-symbolic` (absent from Adwaita 50) are now `document-open-recent-symbolic` and
 `object-select-symbolic`. `smoke-e2e`'s files-transfers stage drives the popover, Show All
 and the center's close button.
+
+## 2026-11-29: headless web_screenshot is a repaint fence
+
+`webdrive.Engine.screenshotPng` waited up to 500 ms for a paint "already on its way" before
+settling for the buffer it had, and a still page never repaints (the engine paints only on
+damage), so every screenshot of a finished page took 536-541 ms; a consumer that renders only
+still pages paid that on every picture. The wait is gone where the helper can do better: new
+wire frames `frame_repaint` (0x35, client token) and `ev_frame_repainted` (0x36, token +
+`RepaintOutcome`), capability `frame-repaint`, served by `web/cefhost/repaint.zig`. The helper
+runs `Page.captureScreenshot` on the view's DevTools session (a quality-0 JPEG, thrown away)
+for Chromium's forced redraw, which draws a new frame after the renderer received it and
+answers once that frame was presented, i.e. after `onPaint` copied it and posted its
+`frame_damage`; the answer therefore trails the pixels. Measured with an untrusted 800x600
+view through `sketerm mcp`: still page 536 -> 51 ms median, DOM change then shoot 536 -> 57 ms
+(0 of 24 stale), animating page 30 -> 68 ms (the fence costs two to three engine frames where
+the old wait took the next paint). `invalidate(PET_VIEW)` was measured and rejected as the
+fence: it re-delivers the last drawn frame and left 1 of 24 DOM changes and 6 of 6 clicks
+stale (smoke-web stage 22r, which now asserts 0 of each). An older helper, or an answer other
+than `painted`, keeps the old grace; results say which with `repainted` (and a text note when
+false), `capabilities` reports `web_screenshot_repaint`. `frameAfter` and the GUI capture
+path never had the wait and are unchanged.
