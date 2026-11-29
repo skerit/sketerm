@@ -175,6 +175,7 @@ const unconditional_caps = [_]proto.Cap{
     .drag_drop,
     .web_perf,
     .web_trace,
+    .frame_repaint,
 };
 
 /// Test-only negotiation seam: an environment switch that withholds one
@@ -207,6 +208,7 @@ fn withheld(cap: proto.Cap) bool {
         .motion_drift => "SKETERM_WEB_DISABLE_MOTION_DRIFT",
         // Holding early reports means nothing without the frame itself.
         .view_screen_early => if (withheld(.view_screen)) return true else "SKETERM_WEB_DISABLE_VIEW_SCREEN_EARLY",
+        .frame_repaint => "SKETERM_WEB_DISABLE_FRAME_REPAINT",
         else => return false,
     };
     return c.getenv(env) != null;
@@ -985,6 +987,7 @@ pub const Server = struct {
             // (`cefhost.externalPacingLatency`). Older clients still send
             // it, and it is accepted and ignored.
             .frame_request => {},
+            .frame_repaint => self.host.frameRepaint(try self.dec(cn, proto.FrameRepaint, frame.payload)),
             .frame_mode => {
                 const req = try proto.decode(proto.FrameMode, frame.payload);
                 // Per-connection, latching (an anonymous buffer is

@@ -301,9 +301,12 @@ pub const View = struct {
     buf_w: u16 = 0,
     buf_h: u16 = 0,
     buf_stride: u32 = 0,
-    /// Paint counter; a screenshot briefly waits for it to move so a
-    /// just-acted-on page is photographed after the repaint.
+    /// Paint counter (one per `frame_damage`): `frameAfter` long-polls on
+    /// it, and a screenshot without the repaint fence waits for it to move.
     frame_gen: u32 = 0,
+    /// The last `ev_frame_repainted` of this view (token 0 = none yet).
+    repainted_token: u32 = 0,
+    repainted_outcome: u8 = 0,
 
     // Semantic bookkeeping. This driver is called synchronously, so a
     // parked reply per kind suffices; request ids reject late replies
@@ -1273,6 +1276,8 @@ pub const Engine = struct {
     next_perf_req: u32 = 1,
     next_sem_request: u32 = 1,
     next_stream_request: u32 = 1,
+    /// Stamps every `frame_repaint`; never 0, which means "none".
+    next_repaint_token: u32 = 1,
     /// Stamps every `net_policy_set`; `ev_net_policy` echoes it so a
     /// stale event for a replaced policy is ignorable.
     next_policy_serial: u32 = 1,
@@ -4539,24 +4544,65 @@ pub const Engine = struct {
 
     // ---- frames / screenshot ----------------------------------------
 
-    /// PNG of the view's newest software frame. Briefly waits for a
-    /// paint already on its way (the engine paces itself), but settles
-    /// for the existing buffer — a static page repaints nothing, which is
-    /// correct, not stale.
-    pub fn screenshotPng(self: *Engine, arena: std.mem.Allocator, view_id: u32, budget_ms: i64) ![]u8 {
+    /// PNG of the view's newest software frame.
+    ///
+    /// With the helper's `frame-repaint` the rule is a fence, not a wait:
+    /// the pixels come from a frame the renderer drew after it received
+    /// this call's repaint request, so every DOM change finished before
+    /// the call is in them and a still page answers within one engine
+    /// frame. An older helper, or a repaint the engine could not make
+    /// (hidden view, refused method), gets the old grace instead: a paint
+    /// already on its way is waited for, at most 500ms, else the existing
+    /// buffer is settled for. The budget bounds both; at its end the
+    /// newest buffer is returned.
+    pub fn screenshotPng(self: *Engine, arena: std.mem.Allocator, view_id: u32, budget_ms: i64) !Shot {
         if (!self.ensure()) return error.Unavailable;
+        if (self.findView(view_id) == null) return error.NoView;
+        const start = clock.nowMs();
+        const deadline = start + @max(budget_ms, 200);
+        if (self.has(.frame_repaint) and self.awaitRepaint(view_id, deadline))
+            return .{ .png = try self.framePng(arena, view_id), .repainted = true };
         const v0 = self.findView(view_id) orelse return error.NoView;
         const gen0 = v0.frame_gen;
         const had_frame = v0.buf_fd >= 0;
-        const deadline = clock.nowMs() + @max(budget_ms, 200);
-        while (clock.nowMs() < deadline) {
+        // With a frame already in hand, only a short grace for a fresher
+        // paint; without one, wait the whole budget.
+        const grace_end = if (had_frame) start + @min(@max(budget_ms, 200), 500) else deadline;
+        while (clock.nowMs() < grace_end) {
             const v = self.findView(view_id) orelse return error.NoView;
             if (v.frame_gen > gen0 and v.buf_fd >= 0) break;
-            // With a frame already in hand, only a short grace for a
-            // fresher paint; without one, wait the whole budget.
-            if (had_frame and clock.nowMs() >= deadline - @max(budget_ms - 500, 0)) break;
             self.pumpOnce(40);
         }
+        return .{ .png = try self.framePng(arena, view_id), .repainted = false };
+    }
+
+    /// A screenshot and whether its frame was drawn after the call began.
+    pub const Shot = struct { png: []u8, repainted: bool };
+
+    /// Ask the helper to repaint `view_id` and wait for its answer.
+    /// @return true when the buffer holds a frame drawn after the request
+    fn awaitRepaint(self: *Engine, view_id: u32, deadline: i64) bool {
+        // A repaint needs a buffer to land in; the first paint brings it.
+        while (true) {
+            const v = self.findView(view_id) orelse return false;
+            if (v.buf_fd >= 0) break;
+            if (clock.nowMs() >= deadline or self.state != .ready) return false;
+            self.pumpOnce(20);
+        }
+        const token = self.next_repaint_token;
+        self.next_repaint_token +%= 1;
+        if (self.next_repaint_token == 0) self.next_repaint_token = 1;
+        self.send(proto.FrameRepaint{ .view = view_id, .token = token }) catch return false;
+        while (true) {
+            const v = self.findView(view_id) orelse return false;
+            if (v.repainted_token == token)
+                return v.repainted_outcome == @intFromEnum(proto.RepaintOutcome.painted) and v.buf_fd >= 0;
+            if (clock.nowMs() >= deadline or self.state != .ready) return false;
+            self.pumpOnce(5);
+        }
+    }
+
+    fn framePng(self: *Engine, arena: std.mem.Allocator, view_id: u32) ![]u8 {
         const v = self.findView(view_id) orelse return error.NoView;
         const rgba = try frameRgba(arena, v);
         return png.encodeRgba(arena, rgba, v.buf_w, v.buf_h);
@@ -4789,6 +4835,13 @@ pub const Engine = struct {
                 const dmg = proto.FrameDamage.decodeAlloc(frame.payload, self.gpa) catch return;
                 self.gpa.free(dmg.rects);
                 if (self.findView(dmg.view)) |v| v.frame_gen +%= 1;
+            },
+            .ev_frame_repainted => {
+                const ev = proto.decode(proto.EvFrameRepainted, frame.payload) catch return;
+                if (self.findView(ev.view)) |v| {
+                    v.repainted_token = ev.token;
+                    v.repainted_outcome = ev.outcome;
+                }
             },
             .ev_title => {
                 const ev = proto.decode(proto.EvTitle, frame.payload) catch return;
@@ -7763,6 +7816,24 @@ test "frameAfter answers a newer paint at once, and nothing when the page stayed
     try std.testing.expect((try pair.eng.frameAfter(arena, view.id, 0, 30)) == null);
 
     // 2. A 4x2 BGRX buffer at serial 3 is returned for any older serial, as RGBA with the logical viewport.
+    try fakeFrame(view);
+    view.frame_gen = 3;
+    const frame = (try pair.eng.frameAfter(arena, view.id, 0, 30)).?;
+    try std.testing.expectEqual(@as(u32, 3), frame.gen);
+    try std.testing.expectEqual(@as(u16, 4), frame.w);
+    try std.testing.expectEqual(@as(u16, 800), frame.view_w);
+    try std.testing.expectEqual(@as(u16, 600), frame.view_h);
+    try std.testing.expectEqualSlices(u8, &.{ 0x33, 0x66, 0xcc, 0xff }, frame.rgba[0..4]);
+
+    // 3. Asking past the serial already drawn waits for a paint that never comes: null, not the same frame again.
+    try std.testing.expect((try pair.eng.frameAfter(arena, view.id, 3, 30)) == null);
+    // 4. The next paint is answered.
+    view.frame_gen = 4;
+    try std.testing.expectEqual(@as(u32, 4), (try pair.eng.frameAfter(arena, view.id, 3, 30)).?.gen);
+}
+
+/// Give `view` a painted 4x2 BGRX buffer of one colour (R 0x33, G 0x66, B 0xcc).
+fn fakeFrame(view: *View) !void {
     const fd = platform.anonFileFd(4 * 2 * 4);
     try std.testing.expect(fd >= 0);
     var pixels: [4 * 2 * 4]u8 = undefined;
@@ -7778,17 +7849,53 @@ test "frameAfter answers a newer paint at once, and nothing when the page stayed
     view.buf_w = 4;
     view.buf_h = 2;
     view.buf_stride = 16;
-    view.frame_gen = 3;
-    const frame = (try pair.eng.frameAfter(arena, view.id, 0, 30)).?;
-    try std.testing.expectEqual(@as(u32, 3), frame.gen);
-    try std.testing.expectEqual(@as(u16, 4), frame.w);
-    try std.testing.expectEqual(@as(u16, 800), frame.view_w);
-    try std.testing.expectEqual(@as(u16, 600), frame.view_h);
-    try std.testing.expectEqualSlices(u8, &.{ 0x33, 0x66, 0xcc, 0xff }, frame.rgba[0..4]);
+    view.frame_gen = 1;
+}
 
-    // 3. Asking past the serial already drawn waits for a paint that never comes: null, not the same frame again.
-    try std.testing.expect((try pair.eng.frameAfter(arena, view.id, 3, 30)) == null);
-    // 4. The next paint is answered.
-    view.frame_gen = 4;
-    try std.testing.expectEqual(@as(u32, 4), (try pair.eng.frameAfter(arena, view.id, 3, 30)).?.gen);
+test "a screenshot is fenced by the helper's repaint answer, and takes the grace without one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var pair = try Pair.init(std.testing.allocator);
+    defer pair.deinit();
+    var buf: [8192]u8 = undefined;
+    const view = try pair.eng.openViewIn("https://site.example/", 800, 600, .default, null);
+    try fakeFrame(view);
+    _ = pair.drain(&buf);
+    const answer = struct {
+        fn f(p: *Pair, v: u32, token: u32, outcome: proto.RepaintOutcome) !void {
+            var frame: std.ArrayList(u8) = .empty;
+            defer frame.deinit(std.testing.allocator);
+            try proto.encode(std.testing.allocator, &frame, proto.EvFrameRepainted{ .view = v, .token = token, .outcome = @intFromEnum(outcome) });
+            try std.testing.expectEqual(@as(isize, @intCast(frame.items.len)), c.write(p.peer, frame.items.ptr, frame.items.len));
+        }
+    }.f;
+
+    // 1. With frame-repaint the call asks for a repaint under a fresh token and a `painted`
+    // answer to THAT token returns the buffer at once, marked repainted.
+    pair.eng.caps.insert(.frame_repaint);
+    const token = pair.eng.next_repaint_token;
+    try answer(&pair, view.id, token, .painted);
+    const fenced = try pair.eng.screenshotPng(arena, view.id, 3000);
+    try std.testing.expect(fenced.repainted);
+    try std.testing.expect(std.mem.startsWith(u8, fenced.png, "\x89PNG"));
+    {
+        var reader = proto.Reader.init(pair.drain(&buf));
+        const req = try proto.decode(proto.FrameRepaint, (try reader.next()).?.payload);
+        try std.testing.expectEqual(view.id, req.view);
+        try std.testing.expectEqual(token, req.token);
+        try std.testing.expect((try reader.next()) == null);
+    }
+
+    // 2. A late `painted` for an older token proves nothing; this call's own answer says the
+    // view is not drawing, so the frame is the grace's, marked not repainted.
+    try answer(&pair, view.id, token, .painted);
+    try answer(&pair, view.id, pair.eng.next_repaint_token, .not_drawing);
+    try std.testing.expect(!(try pair.eng.screenshotPng(arena, view.id, 200)).repainted);
+    _ = pair.drain(&buf);
+
+    // 3. A helper without the capability is never sent the frame.
+    pair.eng.caps.remove(.frame_repaint);
+    try std.testing.expect(!(try pair.eng.screenshotPng(arena, view.id, 200)).repainted);
+    try std.testing.expectEqual(@as(usize, 0), pair.drain(&buf).len);
 }

@@ -488,7 +488,12 @@ CDP: input is delivered as real engine events, so a page sees
 `isTrusted` clicks and keystrokes.
 
 `web_open`, `web_navigate`, `web_tabs`, `web_wait`, `web_scroll`,
-`web_screenshot` do the obvious things. The rest are the semantic layer:
+`web_screenshot` do the obvious things. A headless `web_screenshot` asks
+the engine to repaint and returns a frame drawn after the call began, so
+a still page answers in about one engine frame and a DOM change made just
+before is in it (`repainted:true`); a helper without `frame-repaint`
+falls back to waiting at most 500 ms for a paint (`repainted:false`). The
+rest are the semantic layer:
 
 - `web_open route:` picks the tab's network route. The grammar is one
   string: `direct` (the default), `tor` (through the SOCKS5 endpoint

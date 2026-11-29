@@ -64,6 +64,7 @@ pub const untrusted = @import("cefhost/untrusted.zig");
 const emulation = @import("cefhost/emulation.zig");
 const devtools_session = @import("cefhost/devtools_session.zig");
 const host_perf = @import("cefhost/perf.zig");
+const host_repaint = @import("cefhost/repaint.zig");
 const SpinLock = @import("../util/spinlock.zig").SpinLock;
 const builtin = @import("builtin");
 const cef = @import("cef");
@@ -431,6 +432,8 @@ pub const View = struct {
     /// The view's one DevTools session, created by the first feature that needs it.
     devtools: ?*devtools_session.Session = null,
     perf: host_perf.State = .{},
+    /// `frame_repaint` fences awaiting the engine.
+    repaint: host_repaint.State = .{},
     /// Main-view paints of this view, counted for the perf metrics.
     paints: u32 = 0,
     media_generation: u64 = 0,
@@ -1848,6 +1851,7 @@ pub const Host = struct {
     }
 
     pub const perfReq = host_perf.perfReq;
+    pub const frameRepaint = host_repaint.request;
 
     /// Post while ownership still exists, then retire only this view.
     pub fn failView(self: *Host, id: u32, reason: []const u8) void {
@@ -2911,6 +2915,7 @@ pub const Host = struct {
         var browser_closed = false;
         v.media_ack = null;
         host_perf.browserGone(self, v);
+        host_repaint.browserGone(self, v);
         host_upload.browserGone(self, v);
         if (v.devtools) |session| {
             v.devtools = null;
@@ -3180,6 +3185,7 @@ pub const Host = struct {
             mi += 1;
         }
         host_perf.pump(self, now_ms);
+        host_repaint.pump(self);
         host_upload.pump(self);
         filterSubPump(self, now_ms);
         filterSubTick(self, now_ms);
@@ -3284,7 +3290,7 @@ pub const Host = struct {
         }
     }
 
-    fn viewInline(self: *const Host, v: *const View) bool {
+    pub fn viewInline(self: *const Host, v: *const View) bool {
         return self.inline_mode or v.inline_view;
     }
 

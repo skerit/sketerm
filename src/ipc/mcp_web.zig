@@ -4673,7 +4673,7 @@ fn networkResult(
     return res.finish();
 }
 
-fn screenshotResult(arena: std.mem.Allocator, mode: Mode, v: View, png: []const u8) ![]const u8 {
+fn screenshotResult(arena: std.mem.Allocator, mode: Mode, v: View, png: []const u8, repainted: ?bool) ![]const u8 {
     var res = mcp.Res.init(arena);
     try head(&res, arena, mode, v);
     try res.fact("bytes", png.len);
@@ -4682,14 +4682,17 @@ fn screenshotResult(arena: std.mem.Allocator, mode: Mode, v: View, png: []const 
         try res.fact("width", s.w);
         try res.fact("height", s.h);
     }
+    if (repainted) |r| try res.fact("repainted", r);
     const what: []const u8 = switch (mode) {
         .gui => "web page screenshot (the pixels the user sees)",
         .headless => "headless screenshot (software raster; nothing was ever on a screen)",
     };
+    // Only the exception is worth words: a frame not repainted for this call.
+    const note: []const u8 = if (repainted == false) "; NOT repainted for this call (an older helper, a hidden view or a refused repaint): the newest frame after a grace of at most 500 ms" else "";
     if (size) |s|
-        try res.textf("{s}, {d}x{d}", .{ what, s.w, s.h })
+        try res.textf("{s}, {d}x{d}{s}", .{ what, s.w, s.h, note })
     else
-        try res.text(what);
+        try res.textf("{s}{s}", .{ what, note });
     try res.text(TRUST_LINE);
     return res.finishWithImages(&.{png}, &.{"web"});
 }
@@ -5500,11 +5503,11 @@ fn webBody(
         return @import("mcp_webperf.zig").tool(drv, arena, name, args, view);
 
     if (eql(u8, name, "web_screenshot")) {
-        const png = switch (try capturePng(drv, arena, view, timeoutOf(args, 3000))) {
-            .done => |bytes| bytes,
+        const shot = switch (try capturePng(drv, arena, view, timeoutOf(args, 3000))) {
+            .done => |s| s,
             .err => |f| return failRes(arena, f),
         };
-        return screenshotResult(arena, drv.mode(), view, png);
+        return screenshotResult(arena, drv.mode(), view, shot.png, shot.repainted);
     }
 
     return mcp.errRes(arena, .unknown_tool, "unknown web tool");
@@ -6130,8 +6133,12 @@ fn parseMaxFps(arena: std.mem.Allocator, args: std.json.Value) !union(enum) { ab
     return .{ .value = @intCast(value.integer) };
 }
 
-pub fn capturePng(drv: Driver, arena: std.mem.Allocator, view: View, timeout: i64) !union(enum) { done: []const u8, err: Fail } {
-    const png: []const u8 = switch (drv) {
+/// A captured PNG; `repainted` says whether a headless frame was drawn
+/// after the call began (null: the GUI's pixels, taken as shown).
+pub const Capture = struct { png: []const u8, repainted: ?bool = null };
+
+pub fn capturePng(drv: Driver, arena: std.mem.Allocator, view: View, timeout: i64) !union(enum) { done: Capture, err: Fail } {
+    const shot: Capture = switch (drv) {
         // Deliberately the SAME capture path as screenshot_pane: the
         // GUI's screenshot command photographs a web-visible pane as
         // the PAGE. The pane is resolved HERE though — defaulting to
@@ -6139,12 +6146,15 @@ pub fn capturePng(drv: Driver, arena: std.mem.Allocator, view: View, timeout: i6
         // user happens to be on, not the view the tools are driving.
         .gui => |b| switch (try mcp.paneScreenshotPng(arena, b, view.pane)) {
             .err => |e| return .{ .err = fail(.io_failed, e) },
-            .png => |bytes| bytes,
+            .png => |bytes| .{ .png = bytes },
         },
-        .headless => |e| e.screenshotPng(arena, view.pane, timeout) catch |err|
-            return .{ .err = try headlessFail(arena, e, err) },
+        .headless => |e| blk: {
+            const s = e.screenshotPng(arena, view.pane, timeout) catch |err|
+                return .{ .err = try headlessFail(arena, e, err) };
+            break :blk .{ .png = s.png, .repainted = s.repainted };
+        },
     };
-    return .{ .done = png };
+    return .{ .done = shot };
 }
 
 /// Close one web view. GUI-attached this is ONE PAGE of the pane's
@@ -10508,7 +10518,7 @@ test "web_screenshot: image block plus structured pixel facts" {
     std.mem.writeInt(u32, png[16..20], 1280, .big);
     std.mem.writeInt(u32, png[20..24], 800, .big);
 
-    const out = try screenshotResult(arena, .headless, EXAMPLE, &png);
+    const out = try screenshotResult(arena, .headless, EXAMPLE, &png, true);
     const parsed = try mcp.expectToolResultShape(arena, "web_screenshot", out);
     const sc = parsed.object.get("structuredContent").?.object;
     try t.expectEqual(@as(i64, 1280), sc.get("width").?.integer);
@@ -10519,11 +10529,19 @@ test "web_screenshot: image block plus structured pixel facts" {
     try t.expectEqual(@as(usize, 2), content.len);
     try t.expectEqualStrings("image", content[1].object.get("type").?.string);
     try t.expectEqualStrings("image/png", content[1].object.get("mimeType").?.string);
+    try t.expect(sc.get("repainted").?.bool);
+    try t.expect(std.mem.indexOf(u8, content[0].object.get("text").?.string, "NOT repainted") == null);
+
+    // An older helper's frame says so, in both lanes.
+    const graced = try mcp.expectToolResultShape(arena, "web_screenshot", try screenshotResult(arena, .headless, EXAMPLE, &png, false));
+    try t.expect(!graced.object.get("structuredContent").?.object.get("repainted").?.bool);
+    try t.expect(std.mem.indexOf(u8, graced.object.get("content").?.array.items[0].object.get("text").?.string, "NOT repainted") != null);
 
     // Something that is not a PNG costs the dimensions, not the result.
-    const opaque_shot = try screenshotResult(arena, .gui, EXAMPLE, "not a png at all");
+    const opaque_shot = try screenshotResult(arena, .gui, EXAMPLE, "not a png at all", null);
     const osc = (try mcp.expectToolResultShape(arena, "web_screenshot", opaque_shot)).object.get("structuredContent").?.object;
     try t.expect(osc.get("width") == null);
+    try t.expect(osc.get("repainted") == null);
     try t.expect(mcp.pngSize("short") == null);
 }
 

@@ -2488,7 +2488,7 @@ const TOOL_DECLS = [_]ToolDef{
         \\{"type":"object","properties":{"pane":{"type":"integer","description":"View handle from web_tabs/web_open"}}}
         ,
         .output_schema = WEB_RESULT_HEAD ++
-            \\"bytes":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"}},"required":["backend","origin","url","title","loading","bytes"]}
+            \\"bytes":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"},"repainted":{"type":"boolean","description":"Headless only: true = the pixels are from a frame the renderer drew after this call began (every DOM change finished before the call is in them); false = not repainted (an older helper, a hidden view or a refused repaint): the newest frame after a grace of at most 500 ms"}},"required":["backend","origin","url","title","loading","bytes"]}
         ,
     },
     // Opens (background) tabs and can write files.
@@ -2714,7 +2714,7 @@ pub const TOOLS = blk: {
             tool.description = tool.description ++ " Untrusted loading: policy.untrusted:true requires Linux, ephemeral:true, a direct, tor or proxy:<url> route and verified untrusted-web + net-policy-ack capabilities. It uses a dedicated restricted helper, native socket confinement and a separate address-validating HTTP broker. Cross-origin fetch/XHR/images/media and all worker networking are denied; cross-origin GET scripts/styles/fonts from HTTP(S) documents require exactly one ACAO:*, matching MIME and 2xx. Downloads, popups, native permission prompts and clipboard reads are denied; CEF may allow sanitized clipboard writes. web_policy.enforced names the full contract and limits. Native-code exploits are outside this protection. Emulation options are headless-only and require web-emulation; media execution is acknowledged before the initial URL loads, with a 5s deadline. Scale 0.5..4 uses native view geometry and survives resize.";
         }
         if (std.mem.eql(u8, tool.name, "capabilities")) tool.output_schema = schemaProperties(tool.output_schema.?,
-            \\"web_untrusted":{"type":"boolean","description":"This build can open untrusted views here: Linux headless backend with a resolvable helper. Each open still requires the launched helper to advertise untrusted-web and fails closed otherwise. Absent in sketerm builds without untrusted mode"},"web_policy_ack":{"type":["boolean","null"],"description":"Verified net-policy-ack capability of the current helper; null before handshake. Required for untrusted opens and all live policy updates"},"web_untrusted_mode":{"type":"boolean","description":"The current engine was launched in untrusted mode; selection is not verification"},"web_emulation":{"type":["boolean","null"]},"web_hide_scrollbars":{"type":"boolean","description":"web_open hide_scrollbars is honoured: headless, and before the engine starts or with a helper advertising hide-scrollbars"},
+            \\"web_untrusted":{"type":"boolean","description":"This build can open untrusted views here: Linux headless backend with a resolvable helper. Each open still requires the launched helper to advertise untrusted-web and fails closed otherwise. Absent in sketerm builds without untrusted mode"},"web_policy_ack":{"type":["boolean","null"],"description":"Verified net-policy-ack capability of the current helper; null before handshake. Required for untrusted opens and all live policy updates"},"web_untrusted_mode":{"type":"boolean","description":"The current engine was launched in untrusted mode; selection is not verification"},"web_emulation":{"type":["boolean","null"]},"web_screenshot_repaint":{"type":["boolean","null"],"description":"The current helper repaints on request (frame-repaint): a headless web_screenshot is then a frame drawn after the call began, answered within an engine frame on a still page (its result says repainted:true); false = an older helper, where a screenshot waits up to 500 ms for a paint; null before handshake"},"web_hide_scrollbars":{"type":"boolean","description":"web_open hide_scrollbars is honoured: headless, and before the engine starts or with a helper advertising hide-scrollbars"},
         );
         if (std.mem.eql(u8, tool.name, "web_policy")) {
             tool.output_schema = schemaProperties(tool.output_schema.?,
@@ -3033,7 +3033,7 @@ test "restricted web schemas expose nullable policy acknowledgements and explici
     const caps = try std.json.parseFromSliceLeaky(std.json.Value, arena, find("capabilities").?.output_schema.?, .{});
     try testing.expectEqualStrings("boolean", caps.object.get("properties").?.object.get("web_untrusted").?.object.get("type").?.string);
     try testing.expectEqualStrings("boolean", caps.object.get("properties").?.object.get("web_hide_scrollbars").?.object.get("type").?.string);
-    for ([_][]const u8{ "web_policy_ack", "web_emulation" }) |name| {
+    for ([_][]const u8{ "web_policy_ack", "web_emulation", "web_screenshot_repaint" }) |name| {
         const types = caps.object.get("properties").?.object.get(name).?.object.get("type").?.array.items;
         try testing.expectEqual(@as(usize, 2), types.len);
         try testing.expectEqualStrings("boolean", types[0].string);

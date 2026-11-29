@@ -5903,6 +5903,12 @@ fn webStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) vo
     // The pixel facts ride the machine lane beside the image block.
     if (std.mem.indexOf(u8, shot, "\"width\":") == null or std.mem.indexOf(u8, shot, "\"height\":") == null)
         fail("web_screenshot did not report its pixel size in structuredContent");
+    // The page is still by now: the shot is a repainted frame, answered
+    // through the helper's fence, never the grace an older pair waits out.
+    if (std.mem.indexOf(u8, shot, "\"repainted\":true") == null)
+        fail("web_screenshot of a still page was not repainted for the call (it took the grace path)");
+    if (std.mem.indexOf(u8, m.callTool("capabilities", "{}"), "\"web_screenshot_repaint\":true") == null)
+        fail("capabilities does not report web_screenshot_repaint:true once the helper advertised frame-repaint");
 
     // The web_open settle regression: a page that takes SECONDS to
     // finish loading must still come back as ITSELF. The blocking

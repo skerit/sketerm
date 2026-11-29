@@ -224,6 +224,33 @@ hidden view is stopped outright by `view_hide`. The GUI installs no
 frame-clock tick for a page at all; the cap follows the output the view
 is on (`WebFace.syncMaxFps`, re-read on realize and `enter-monitor`).
 
+**A still page is photographed through a repaint FENCE, never a wait
+(`frame_repaint` 0x35 / `ev_frame_repainted` 0x36, capability
+`frame-repaint`, `cefhost/repaint.zig`).** Because a static page paints
+nothing, a client that waited "briefly for a paint already on its way"
+always waited out its grace (webdrive's headless screenshot: 536-541 ms
+on every still page, 0.5 s per picture for a consumer that renders only
+still pages). Now the client sends a token and the helper answers it
+once the view's CURRENT content is in the client's buffer: it runs
+`Page.captureScreenshot` on the view's DevTools session (smallest JPEG,
+thrown away) purely for Chromium's `ForceRedraw`, which commits and draws
+a new frame after the renderer received the method and answers once that
+frame was presented; under software compositing that presentation waits
+for the `OnPaint` that copies the pixels and posts `frame_damage`, so the
+answer trails the pixels on the one ordered stream. MEASURED 2026-11-29
+(smoke-web stage 22r): 25-32 ms on a still page (one cold call, the first
+agent attach, took 88-304 ms), 0 of 24 DOM changes and 0 of 6 clicks
+missing from the buffer. **`invalidate(PET_VIEW)` is not a fence**: it
+re-delivers the frame the display drew last, synchronously (1 ms), and in
+the same stage left 1 of 24 DOM changes and 6 of 6 clicks stale; do not
+"simplify" the fence into it. The agent attaches only on a client's
+request (the dt stage still passes). Hidden, discarded and browserless
+views answer `not_drawing`, in-band views `in_band` (their frames leave on
+the flush's schedule, so the answer could overtake them), and every
+request is answered exactly once, a vanished browser included.
+`SKETERM_WEB_DISABLE_FRAME_REPAINT` withholds the capability, and a client
+without it keeps the old grace.
+
 ## The canvas is opaque only if the BROWSER says so
 
 A windowless CEF browser defaults to a TRANSPARENT canvas, so a page

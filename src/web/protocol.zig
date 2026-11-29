@@ -525,6 +525,11 @@ pub const CAP_VIEW_SCREEN_EARLY = "view-screen-early";
 /// browser does (a dropped file or link is opened). Without it a client
 /// can only open what was dropped itself.
 pub const CAP_DRAG_DROP = "drag-drop";
+/// The helper accepts `frame_repaint` and answers each one with
+/// `ev_frame_repainted` carrying the same token. A client without it
+/// cannot tell a still page from a paint still on its way, so it waits
+/// out a grace period instead.
+pub const CAP_FRAME_REPAINT = "frame-repaint";
 pub const MAX_VIEW_FPS: u16 = 240;
 pub const DEFAULT_HEADLESS_FPS: u16 = 60;
 
@@ -613,6 +618,7 @@ pub const Cap = enum {
     web_trace,
     upload,
     upload_staging,
+    frame_repaint,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -811,6 +817,8 @@ pub const Tag = enum(u8) {
     frame_release = 0x32,
     frame_request = 0x33,
     frame_dmabuf = 0x34,
+    frame_repaint = 0x35,
+    ev_frame_repainted = 0x36,
     ev_load = 0x40,
     ev_load_error = 0x41,
     ev_title = 0x42,
@@ -1666,6 +1674,43 @@ pub const FrameRequest = struct {
     /// Reserved, must be 0. Room for future per-request hints (force a
     /// full repaint, "this one is a resize settle", …) without a tag.
     flags: u8,
+};
+
+/// Client -> helper (capability "frame-repaint"): repaint the view now
+/// and say so with `ev_frame_repainted{token}`. Unlike `frame_request`
+/// this one IS acknowledged: the answer is a fence, and a paint alone
+/// cannot say whether it was drawn before or after the request.
+pub const FrameRepaint = struct {
+    pub const tag: Tag = .frame_repaint;
+    view: u32,
+    /// Client-chosen; echoed by the answer.
+    token: u32,
+};
+
+/// What a `frame_repaint` achieved; the one vocabulary both sides read.
+pub const RepaintOutcome = enum(u8) {
+    /// The renderer drew the view after it received the request, and
+    /// that frame reached this connection before this answer.
+    painted = 0,
+    /// No such view on this connection.
+    no_view = 1,
+    /// Hidden, discarded or browserless: nothing is drawn until shown.
+    not_drawing = 2,
+    /// The engine refused or did not finish the repaint in time.
+    failed = 3,
+    /// The view's frames travel in-band (`frame_inline`/`frame_encoded`),
+    /// which leave on the flush's schedule: this fence does not cover them.
+    in_band = 4,
+    _,
+};
+
+/// Helper -> client: the answer to one `frame_repaint`, sent exactly once.
+pub const EvFrameRepainted = struct {
+    pub const tag: Tag = .ev_frame_repainted;
+    view: u32,
+    token: u32,
+    /// A `RepaintOutcome`.
+    outcome: u8,
 };
 
 /// Client -> helper: cap this view's frame production at `fps` (0 =
@@ -6036,6 +6081,8 @@ test "round-trip: scalar and string frames" {
     try roundTrip(FrameBuffer, .{ .view = 7, .buf_id = 3, .w = 800, .h = 600, .stride = 3200 });
     try roundTrip(FrameRelease, .{ .view = 7, .buf_id = 2 });
     try roundTrip(FrameRequest, .{ .view = 7, .flags = 0 });
+    try roundTrip(FrameRepaint, .{ .view = 7, .token = 41 });
+    try roundTrip(EvFrameRepainted, .{ .view = 7, .token = 41, .outcome = @intFromEnum(RepaintOutcome.painted) });
     try roundTrip(ViewMaxFps, .{ .view = 7, .fps = 144 });
     try roundTrip(EvLoad, .{ .view = 7, .state = 2, .url = "about:blank" });
     try roundTrip(EvLoadError, .{ .view = 7, .code = -105, .url = "http://x/", .msg = "NAME_NOT_RESOLVED" });

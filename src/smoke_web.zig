@@ -1284,6 +1284,11 @@ const Client = struct {
     /// Bumped per `ev_flushed`; the token it carried.
     flushed_seq: u32 = 0,
     last_flush_token: u32 = 0,
+    /// The last `ev_frame_repainted`, and the paint count when it arrived.
+    repaint_seq: u32 = 0,
+    repaint_token: u32 = 0,
+    repaint_outcome: u8 = 0xff,
+    repaint_dmg_seq: u32 = 0,
 
     /// Last `ev_net_policy` observed (the multi-client budget stage),
     /// plus a pinned probe: dirty policy status streams one frame per
@@ -1919,6 +1924,13 @@ const Client = struct {
                 const f = proto.decode(proto.EvFlushed, frame.payload) catch fail("ev_flushed decode");
                 self.last_flush_token = f.token;
                 self.flushed_seq += 1;
+            },
+            .ev_frame_repainted => {
+                const ev = proto.decode(proto.EvFrameRepainted, frame.payload) catch fail("ev_frame_repainted decode");
+                self.repaint_token = ev.token;
+                self.repaint_outcome = ev.outcome;
+                self.repaint_dmg_seq = self.dmg_seq;
+                self.repaint_seq += 1;
             },
             .frame_inline => {
                 const fi = proto.FrameInline.decodeAlloc(frame.payload, self.gpa) catch fail("frame_inline decode");
@@ -2761,6 +2773,27 @@ const Client = struct {
         self.send(proto.InputPointer{ .view = view_id, .kind = @intFromEnum(proto.PointerKind.move), .x = x, .y = y, .button = 0, .clicks = 0, .mods = 0 });
         self.send(proto.InputPointer{ .view = view_id, .kind = @intFromEnum(proto.PointerKind.down), .x = x, .y = y, .button = 0, .clicks = 1, .mods = 0 });
         self.send(proto.InputPointer{ .view = view_id, .kind = @intFromEnum(proto.PointerKind.up), .x = x, .y = y, .button = 0, .clicks = 1, .mods = 0 });
+    }
+
+    /// Send one `frame_repaint` and wait for ITS answer: the outcome, how
+    /// long it took and how many paints arrived before it.
+    fn repaint(self: *Client, view: u32, timeout_ms: i64) struct { outcome: proto.RepaintOutcome, ms: i64, paints: u32 } {
+        const token = self.repaint_token +% 1;
+        const dmg0 = self.dmg_seq;
+        const t0 = nowMs();
+        self.send(proto.FrameRepaint{ .view = view, .token = token });
+        while (self.repaint_token != token) {
+            if (nowMs() - t0 > timeout_ms) fail("frame_repaint was never answered");
+            _ = self.pumpRaw(1);
+        }
+        return .{ .outcome = @enumFromInt(self.repaint_outcome), .ms = nowMs() - t0, .paints = self.repaint_dmg_seq -% dmg0 };
+    }
+
+    /// BGR at logical (x, y) of the buffer announced last, remapped first.
+    fn bgrAt(self: *Client, x: u32, y: u32) [3]u8 {
+        self.mapBuffer();
+        const px = self.pixel(x, y);
+        return .{ px[0], px[1], px[2] };
     }
 
     fn typeKey(self: *Client, keysym: u32, text: []const u8) void {
@@ -9518,6 +9551,77 @@ fn runMotionStage(cl: *Client, gpa: std.mem.Allocator) void {
     _ = cl.drive(500, 0);
 }
 
+/// Stage 22r: the repaint fence (`frame_repaint`, capability "frame-repaint").
+///
+/// A still page paints nothing (stage 20), so a client photographing one
+/// used to wait out a grace for a paint that never came. With
+/// `frame_repaint` it asks instead, and the answer trails a frame the
+/// renderer drew AFTER it got the request: a still page is answered within
+/// an engine frame, and a page that changed its DOM just before the request
+/// is answered with the change in the buffer.
+fn runRepaintStage(cl: *Client) void {
+    if (!cl.acks(.frame_repaint)) fail("stage 22r: hello_ack lacks the frame-repaint capability");
+    cl.navigate(static_page);
+    _ = cl.drive(1000, 0);
+    if (cl.drive(300, 0).paints != 0) fail("stage 22r: the static page was not quiet before the repaint");
+    // 1. A still page: answered `painted`, after a paint of its own.
+    var still_worst: i64 = 0;
+    for (0..5) |_| {
+        const r = cl.repaint(view_id, 5_000);
+        if (r.outcome != .painted) fail("stage 22r: a still page's repaint was not answered painted");
+        if (r.paints == 0) fail("stage 22r: a still page's repaint was answered without a paint before it");
+        still_worst = @max(still_worst, r.ms);
+    }
+    // 2. A DOM change, then the repaint at once: the buffer the answer
+    // vouches for holds the change, every round.
+    const Color = struct { css: []const u8, bgr: [3]u8 };
+    const colors = [_]Color{
+        .{ .css = "document.body.style.background='#ff0000'", .bgr = .{ 0, 0, 255 } },
+        .{ .css = "document.body.style.background='#00ff00'", .bgr = .{ 0, 255, 0 } },
+        .{ .css = "document.body.style.background='#0000ff'", .bgr = .{ 255, 0, 0 } },
+        .{ .css = "document.body.style.background='#ffff00'", .bgr = .{ 0, 255, 255 } },
+    };
+    var stale: u32 = 0;
+    var dom_worst: i64 = 0;
+    const rounds = 24;
+    for (0..rounds) |i| {
+        const col = colors[i % colors.len];
+        _ = cl.evalWait(col.css, false, 5_000);
+        const r = cl.repaint(view_id, 5_000);
+        if (r.outcome != .painted) fail("stage 22r: a repaint after a DOM change was not answered painted");
+        dom_worst = @max(dom_worst, r.ms);
+        const got = cl.bgrAt(400, 300);
+        for (0..3) |k| if (@abs(@as(i32, got[k]) - @as(i32, col.bgr[k])) > 24) {
+            stale += 1;
+            break;
+        };
+    }
+    // 3. A click, then the repaint without waiting for anything: the
+    // mousedown's repaint is in the buffer the answer vouches for.
+    var click_stale: u32 = 0;
+    const clicks = 6;
+    for (0..clicks) |_| {
+        cl.navigate(click_paint_page);
+        if (!cl.waitCenterColor(.{ 0, 255, 0 }, 10_000)) fail("stage 22r: the click probe page never painted");
+        _ = cl.drive(300, 0);
+        cl.send(proto.InputFocus{ .view = view_id, .focused = 1 });
+        cl.clickCenter();
+        const r = cl.repaint(view_id, 5_000);
+        if (r.outcome != .painted) fail("stage 22r: a repaint after a click was not answered painted");
+        const got = cl.bgrAt(400, 300);
+        if (got[0] < 200 or got[1] > 40 or got[2] < 200) click_stale += 1;
+    }
+    std.debug.print(
+        "smoke-web: MEASURED repaint fence: still page worst {d} ms; DOM change worst {d} ms, {d} of {d} stale; click {d} of {d} stale\n",
+        .{ still_worst, dom_worst, stale, rounds, click_stale, clicks },
+    );
+    if (stale != 0) fail("stage 22r: a repaint was answered before the DOM change it followed was drawn");
+    if (click_stale != 0) fail("stage 22r: a repaint was answered before the click it followed was drawn");
+    // 4. A view that does not exist is answered too, never left waiting.
+    if (cl.repaint(99, 5_000).outcome != .no_view) fail("stage 22r: a repaint of an unknown view was not answered no_view");
+    pass("stage 22r repaint fence (still page answered at once; DOM changes and clicks always in the buffer)");
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     _ = c.signal(c.SIGPIPE, &sigNoop);
     const argv = init.args.vector;
@@ -9708,6 +9812,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 0;
     }
 
+    // Focused run for the repaint fence (stage 22r).
+    if (c.getenv("SKETERM_SMOKE_WEB_REPAINT_ONLY") != null) {
+        runRepaintStage(&cl);
+        cl.send(proto.ViewDestroy{ .view = view_id });
+        cl.deinit();
+        reapHelperTimeout(pid, "repaint-only teardown", 15_000);
+        cleanup();
+        say("smoke-web: PASS (repaint only)");
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_WEB_MOTION_ONLY") != null) {
         runMotionStage(&cl, gpa);
         pass("stage 3d motion replay");
@@ -11115,6 +11229,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (latency > 150) fail("stage 22 input: the paint after a click took more than 150 ms");
     }
     pass("stage 22 input paints (a click paints within a frame or two)");
+
+    runRepaintStage(&cl);
 
     // ── Stage 22b: a view created AT a url mints ONE document ──────
     //

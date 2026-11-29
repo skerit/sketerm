@@ -283,7 +283,7 @@ pub fn tool(drv: web.Driver, arena: std.mem.Allocator, name: []const u8, args: J
     if (mcp.argBool(args, "screenshot")) {
         png = switch (try web.capturePng(drv, arena, view, timeout)) {
             .err => |f| return web.failRes(arena, f),
-            .done => |bytes| bytes,
+            .done => |shot| shot.png,
         };
         const probe = try observation(drv, arena, view, "{\"identity_only\":true}", timeout);
         switch (probe) {
