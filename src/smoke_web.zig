@@ -363,8 +363,13 @@ const modal_page =
 const article_page =
     "data:text/html,<html><head><title>Journal</title></head><body>" ++
     "<nav><a href=%23x>Nav One</a><a href=%23y>Nav Two</a></nav>" ++
+    "<div hidden><article>Inactive screen. This landmark must not win merely by appearing first.</article></div>" ++
     "<article><h1>Article Heading</h1><p>" ++ long_text ++ "</p>" ++
     "<p>A second paragraph so the extractor has real text density.</p>" ++
+    "<figure><img alt='' src='about:blank?diagram'><figcaption>System overview</figcaption></figure>" ++
+    "<img alt='' src='about:blank?decoration'>" ++
+    "<details><summary>Setup fee?</summary>Hidden fee answer</details>" ++
+    "<details open><summary>Monthly fee?</summary>Visible fee answer</details>" ++
     "<table><tr><th>Name</th><th>Type</th></tr><tr><td>local</td><td>Docker</td></tr>" ++
     "<tr><td>remote</td><td>SSH</td></tr></table>" ++
     "<label>Owner <input value=jelle></label>" ++
@@ -379,6 +384,7 @@ const article_page =
 /// 3's, the near-miss that opened the wrong device in the field.
 const grid_page =
     "data:text/html,<html><head><title>Grid</title></head><body><h1>Devices</h1>" ++
+    "<div style='display:none'><div>Inactive contact panel " ++ long_text ++ "</div></div>" ++
     "<div id=list><div class=hint>Six devices are known</div>" ++
     "<div class=r><div class=c>PC-1</div><div class=c>LAN 1</div><div class=c>10.47.1.1</div><div class=c><button onclick=\"document.title='edit:1'\">Edit</button></div></div>" ++
     "<div class=r><div class=c>PC-2</div><div class=c>LAN 2</div><div class=c>10.47.1.2</div><div class=c><button onclick=\"document.title='edit:2'\">Edit</button></div></div>" ++
@@ -10412,6 +10418,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             fail("stage 12 form: the controls are not listed with their values and states");
         }
     }
+    const disclosure_md = cl.md[0..cl.md_len];
+    if (std.mem.indexOf(u8, disclosure_md, "[collapsed] Setup fee?") == null or
+        std.mem.indexOf(u8, disclosure_md, "[expanded] Monthly fee?") == null or
+        std.mem.indexOf(u8, disclosure_md, "Visible fee answer") == null or
+        std.mem.indexOf(u8, disclosure_md, "Hidden fee answer") != null) fail("reader: disclosure state/content mismatch");
+    if (std.mem.indexOf(u8, disclosure_md, "![](about:blank?diagram)") == null or
+        std.mem.indexOf(u8, disclosure_md, "System overview") == null or
+        std.mem.indexOf(u8, disclosure_md, "?decoration") != null) fail("reader: lost captioned image or included decorative image");
     pass("stage 12 sem_read");
 
     // ── Stage 12b: a div grid — rows, reader table, within_text, echo ──
@@ -10432,11 +10446,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         cl.send(proto.SemRead{ .view = view_id });
         if (!cl.waitSeq(&cl.md_seq, seq, 20_000)) fail("stage 12b grid: no sem_read_result");
         const markdown = cl.md[0..cl.md_len];
-        if (std.mem.indexOf(u8, markdown, "| PC-3 | LAN 3 | 10.47.1.3 | Edit |") == null or
-            std.mem.indexOf(u8, markdown, "| PC-1 | LAN 1 | 10.47.1.1 | Edit |\n| --- | --- | --- | --- |") == null)
+        if (std.mem.indexOf(u8, markdown, "PC-3 LAN 3 10.47.1.3 [button] Edit") == null or
+            std.mem.indexOf(u8, markdown, "| ---") != null)
         {
             std.debug.print("smoke-web: markdown was:\n{s}\n", .{markdown});
-            fail("stage 12b grid: the div rows are not a table in the markdown");
+            fail("stage 12b grid: div rows lost their content or invented a table header");
         }
         // A bare div with text beside the rows is a paragraph, not
         // nothing (the footer OUTSIDE the densest region is dropped by

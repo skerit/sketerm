@@ -1497,17 +1497,25 @@
   }
 
   function mainRegion() {
-    var explicit = document.querySelector("article, main, [role=main]");
-    if (explicit && textOf(explicit).length > 40) return explicit;
+    // A flat selector also finds descendants of inactive SPA panels. Prune
+    // those subtrees before selecting a landmark or scoring its text.
+    var walk = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT, {
+      acceptNode: function (el) {
+        return hidden(el) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    var candidates = [];
+    for (var el = walk.nextNode(); el; el = walk.nextNode()) {
+      if (el.matches("article, main, [role=main]") && textOf(el).length > 40) return el;
+      if (el.matches("div, section, article, main, td")) candidates.push(el);
+    }
     var best = null;
     var bestScore = 0;
-    var all = document.querySelectorAll("div, section, article, main, td");
-    for (var i = 0; i < all.length; i++) {
-      if (hidden(all[i])) continue;
-      var s = densityScore(all[i]);
+    for (var i = 0; i < candidates.length; i++) {
+      var s = densityScore(candidates[i]);
       if (s > bestScore) {
         bestScore = s;
-        best = all[i];
+        best = candidates[i];
       }
     }
     return best || document.body;
@@ -1617,12 +1625,17 @@
   // means); a data: URI is bytes, not something to read.
   function imageMd(img) {
     var alt = oneLine(img.getAttribute("alt") || "");
-    if (!alt) return "";
+    // In a captioned figure the image is content even when the author
+    // leaves alt empty. Keep the target; the caption renders separately.
+    if (!alt) {
+      var figure = img.closest("figure");
+      if (!figure || !figure.querySelector(":scope > figcaption")) return "";
+    }
     var src = "";
     try {
       src = String(img.currentSrc || img.src || "");
     } catch (e) {}
-    if (!src || /^data:/i.test(src)) return "[image: " + alt + "]";
+    if (!src || /^data:/i.test(src)) return alt ? "[image: " + alt + "]" : "";
     return "![" + alt + "](" + cleanUrl(src) + ")";
   }
 
@@ -1657,6 +1670,7 @@
   }
 
   function inlineEl(n, t, entities) {
+    if (t === "BUTTON") return buttonText(n, entities);
     if (t === "A" && n.hasAttribute("href")) {
       var url = linkUrl(n);
       if (url && unit.suppress === url) return "";
@@ -1683,6 +1697,10 @@
     for (var i = 0; i < el.children.length; i++) markdownNode(el.children[i], depth, out, entities);
   }
 
+  function buttonText(n, entities) {
+    var label = oneLine(inline(n, entities)) || n.getAttribute("aria-label") || n.title;
+    return (n.matches(":disabled,[aria-disabled=true]") ? "[button, disabled]" : "[button]") + (label ? " " + label : "");
+  }
   // A block's own text with its block children rendered apart: inline
   // runs become paragraphs, a block child goes through markdownNode.
   function blockSplit(el, depth, out, entities) {
@@ -1846,6 +1864,15 @@
       if (!h) return;
       readerEntity(n, "heading", entities);
       out.push(new Array(+t[1] + 1).join("#") + " " + h);
+    } else if (t === "BUTTON") {
+      out.push(buttonText(n, entities));
+    } else if (t === "DETAILS") {
+      var summary = n.querySelector(":scope > summary");
+      out.push((n.open ? "[expanded] " : "[collapsed] ") + (summary ? oneLine(inline(summary, entities)) : "Details"));
+      if (n.open) withUnit(function () {
+        unit.skip = summary;
+        blockSplit(n, depth, out, entities);
+      });
     } else if (t === "P") {
       var p = squash(inline(n, entities));
       if (p) out.push(p);
@@ -2083,7 +2110,7 @@
   // Descendants the markdown walk renders on their own (controls,
   // blocks, tables): a container holding one is walked, never
   // flattened to a paragraph or a table row.
-  var STRUCTURE_SEL = "input,select,textarea,table,ul,ol,dl,h1,h2,h3,h4,h5,h6,p,pre,blockquote,[role=table],[role=grid],[role=treegrid]";
+  var STRUCTURE_SEL = "details,input,select,textarea,table,ul,ol,dl,h1,h2,h3,h4,h5,h6,p,pre,blockquote,[role=table],[role=grid],[role=treegrid]";
 
   function hasStructure(el) {
     try {
@@ -2093,47 +2120,19 @@
     }
   }
 
-  // A row container in document order: the rows become ONE table where
-  // the first of them stands, and the children that are not rows (a
-  // header line, a count) render as themselves rather than vanish.
+  // Repetition gives us a reading unit, not column boundaries or headers.
+  // Use the ordinary inline renderer so links, emphasis and controls survive.
   function rowsBlock(el, rows, depth, out, entities) {
     var isRow = new Set(rows);
-    var tabled = false;
     for (var i = 0; i < el.children.length; i++) {
       var k = el.children[i];
-      if (isRow.has(k)) {
-        if (!tabled) rowsTable(rows, out, entities);
-        tabled = true;
-        continue;
-      }
-      markdownNode(k, depth + 1, out, entities);
-    }
-  }
-
-  // Repeated div rows as a pipe table, cells being each row's text
-  // pieces; the first row is the header, as `table` treats a <tr>.
-  function rowsTable(rows, out, entities) {
-    var lines = [];
-    var width = 0;
-    var shown = 0;
-    for (var r = 0; r < rows.length && shown < TABLE_ROWS; r++) {
-      var cells = leafTexts(rows[r], [], 0);
-      if (!cells.length) continue;
-      if (cells.length > 16) cells = cells.slice(0, 16);
-      readerEntity(rows[r], "item", entities);
-      var vals = [];
-      for (var k = 0; k < cells.length; k++) vals.push(cells[k].replace(/\|/g, "\\|"));
-      lines.push("| " + vals.join(" | ") + " |");
-      shown++;
-      if (!width) {
-        width = vals.length;
-        var sep = "|";
-        for (var q = 0; q < width; q++) sep += " --- |";
-        lines.push(sep);
+      if (!isRow.has(k)) markdownNode(k, depth + 1, out, entities);
+      else {
+        readerEntity(k, "item", entities);
+        var line = oneLine(withUnit(function () { return inlineNode(k, entities, false); }));
+        if (line) out.push(line);
       }
     }
-    if (rows.length > shown) lines.push("| ... and " + (rows.length - shown) + " more rows |");
-    if (lines.length) out.push(lines.join("\n"));
   }
 
   function definitions(dl, out, entities) {
