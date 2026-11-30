@@ -468,6 +468,7 @@ pub const Pane = struct {
         // layout restore reparent the whole stack rather than just
         // the area.
         const wrap = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
+        @import("panechrome.zig").installDrag(tb_label_w);
         c.gtk_widget_set_hexpand(wrap, 1);
         c.gtk_widget_set_vexpand(wrap, 1);
         c.gtk_box_append(@ptrCast(wrap), tb_box);
@@ -2103,7 +2104,10 @@ fn onTakeControlClicked(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 /// anchored at the button.
 fn onTitlebarMenuClicked(btn: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Pane, user);
-    if (self.nonTerminalFaceVisible()) return;
+    if (self.nonTerminalFaceVisible()) {
+        const w: *c.GtkWidget = @ptrCast(btn orelse return);
+        return @import("panechrome.zig").faceMenu(self, w, 0, @floatFromInt(c.gtk_widget_get_height(w)));
+    }
     var out: c.graphene_point_t = undefined;
     const from = c.graphene_point_t{ .x = 0, .y = 0 };
     if (c.gtk_widget_compute_point(@ptrCast(@alignCast(btn)), @ptrCast(self.surface.area), &from, &out) == 0) return;
@@ -2466,7 +2470,7 @@ fn paneMenuPrePopup(ctx: ?*anyopaque, group: *c.GSimpleActionGroup, x: f64, y: f
 /// the bar would just trap focus on the (un-focusable) Box.
 fn onTitlebarClicked(_: *c.GtkGestureClick, n_press: c_int, _: f64, _: f64, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Pane, user);
-    _ = c.gtk_widget_grab_focus(@ptrCast(self.surface.area));
+    @import("remotectl.zig").focusPaneFace(self);
     // Double-click → dispatch the menu's `set_pane_title` action
     // (same path as the right-click "Set Pane Title…" entry).
     if (n_press == 2) {
@@ -2481,8 +2485,11 @@ fn onTitlebarClicked(_: *c.GtkGestureClick, n_press: c_int, _: f64, _: f64, user
 /// exactly what tells `paneMenuPrePopup` not to probe for a link.
 fn onTitlebarRightClicked(g: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Pane, user);
-    if (self.nonTerminalFaceVisible()) return;
     const widget = c.gtk_event_controller_get_widget(@ptrCast(@alignCast(g))) orelse return;
+    if (self.nonTerminalFaceVisible()) {
+        _ = c.gtk_gesture_set_state(@ptrCast(g), c.GTK_EVENT_SEQUENCE_CLAIMED);
+        return @import("panechrome.zig").faceMenu(self, widget, x, y);
+    }
     var out: c.graphene_point_t = undefined;
     const from = c.graphene_point_t{ .x = @floatCast(x), .y = @floatCast(y) };
     if (c.gtk_widget_compute_point(widget, @ptrCast(self.surface.area), &from, &out) == 0) return;

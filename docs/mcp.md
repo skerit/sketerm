@@ -104,8 +104,10 @@ in the AI badge (or its button in the Session Overview), for an assistant on
 this machine or on a remote host alike. The same action relocates an existing
 viewer. The viewer retains its
 place when the assistant closes its last tab: it waits for the next tab in
-that browser and displays it automatically. Closing the viewer yourself stops
-following and leaves the assistant's pages running.
+that browser and displays it automatically. To stop following, open the viewer's
+pane menu (☰ at the left of its title) and choose **Close Viewer**. The assistant's
+pages keep running. To swap two panes in the same tab, drag the title text of
+one pane onto the other pane.
 
 ## Tool reference
 

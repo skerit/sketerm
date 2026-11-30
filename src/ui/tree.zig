@@ -128,6 +128,13 @@ pub fn Tree(comptime Leaf: type) type {
             slot.* = .{ .split = s };
         }
 
+        /// Move live panes between slots without changing any split or ratio.
+        pub fn swapLeaves(self: *Self, a: Leaf, b: Leaf) !void {
+            const first = findLeafSlot(&self.root, a) orelse return error.LeafNotFound;
+            const second = findLeafSlot(&self.root, b) orelse return error.LeafNotFound;
+            first.* = .{ .leaf = b };
+            second.* = .{ .leaf = a };
+        }
         /// Swap one leaf for another in place (mux takeover).
         pub fn replaceLeaf(self: *Self, old: Leaf, new: Leaf) !void {
             const slot = findLeafSlot(&self.root, old) orelse return error.LeafNotFound;
@@ -214,6 +221,16 @@ test "single leaf basics" {
     try std.testing.expectEqual(@as(u32, 1), t.firstLeaf());
 }
 
+test "swap across a nested split, then close the moved pane" {
+    var t = TestTree.initLeaf(std.testing.allocator, 1);
+    defer t.deinit();
+    try t.splitLeaf(1, 2, .horizontal, 0.4, null);
+    try t.splitLeaf(2, 3, .vertical, 0.7, null);
+    try std.testing.expectError(error.LeafNotFound, t.swapLeaves(1, 4));
+    try t.swapLeaves(1, 3);
+    try std.testing.expectEqual(@as(u32, 3), t.firstLeaf());
+    try std.testing.expectEqual(@as(?u32, 2), (try t.removeLeaf(1)).focus_hint);
+}
 test "removeLeaf on root leaf signals tab close" {
     var t = TestTree.initLeaf(std.testing.allocator, 1);
     defer t.deinit();

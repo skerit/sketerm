@@ -205,6 +205,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (waited > 100) return fail("private mux socket never appeared", .{});
     }
     g_mux_sock = mux_sock;
+    var config_buf: [256]u8 = undefined;
+    const config = std.fmt.bufPrintSentinel(&config_buf, "{s}/sketerm/config.conf", .{rt}, 0) catch return fail("config path", .{});
+    const conf = c.fopen(config.ptr, "w") orelse return fail("opening fixture config", .{});
+    _ = c.fputs("show_titlebar = true\n", conf);
+    _ = c.fclose(conf);
 
     // ── display session + viewer (BEFORE the GUI) ─────────────────
     var wl_z: [4096:0]u8 = undefined;
@@ -350,6 +355,31 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     savePng(app, win_id, "4-restored");
     if (checkSplit(app, gui_sock, 1, even, "file views restored")) |why| return fail("{s} (zig-out/smoke-split-4-restored.png)", .{why});
 
+    // Move the left file pane to the right; close the pane now at the left
+    // via its titlebar. The original left pane must be the only survivor.
+    app.drag(win_id, 220, 120, 980, 120, 1) catch return fail("dragging the pane title", .{});
+    pumpFor(app, 500);
+    app.clickEx(win_id, 40, 120, 1, 100, 1) catch return fail("opening the pane menu", .{});
+    const pop = blk: {
+        const deadline = clock.nowMs() + 5000;
+        while (clock.nowMs() < deadline) {
+            pumpFor(app, 100);
+            for (app.windows.items) |w| if (w.popup and w.frames > 0) break :blk w.id;
+        }
+        return fail("pane menu did not open", .{});
+    };
+    pumpFor(app, 250);
+    savePng(app, pop, "5-menu");
+    app.clickEx(pop, 80, 90, 1, 100, 1) catch return fail("clicking Close Pane", .{});
+    pumpFor(app, 600);
+    const reply = ctlsock.roundtrip(allocator, app, gui_sock, "{\"cmd\":\"list\"}\n") orelse return fail("listing remaining panes", .{});
+    defer allocator.free(reply);
+    const PaneList = struct { tabs: []struct { panes: []struct { id: u32 } } };
+    const listing = std.json.parseFromSlice(PaneList, allocator, reply, .{ .ignore_unknown_fields = true }) catch return fail("bad list reply", .{});
+    defer listing.deinit();
+    const tabs = listing.value.tabs;
+    if (tabs.len != 1 or tabs[0].panes.len != 1 or tabs[0].panes[0].id != 1) return fail("drag/close left the wrong panes: {s}", .{reply});
+    say("title drag and non-terminal hamburger closed the intended pane", .{});
     say("PASS: splits hold their fraction through resizes, a drag and a squeeze at scale 1.3", .{});
     teardown();
     return 0;
