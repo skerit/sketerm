@@ -58,6 +58,7 @@ const unsetEnv = @import("util/env.zig").unset;
 const smoke_tls = @import("smoke_tls.zig");
 const smoke_pdf = @import("smoke/pdf.zig");
 const tcpserver = @import("smoke/tcpserver.zig");
+const FedcmFixture = @import("smoke/fedcm_fixture.zig").FedcmFixture;
 const unixsock = @import("smoke/unixsock.zig");
 const proto = @import("web/protocol.zig");
 const zpool = @import("wlhost/zpool.zig");
@@ -1244,6 +1245,20 @@ const Client = struct {
     gpa: std.mem.Allocator,
     fd: c_int,
     in: std.ArrayList(u8) = .empty,
+
+    /// Stage fc: the last `ev_fedcm_dialog` and `ev_fedcm_closed`.
+    fc_seq: u32 = 0,
+    fc_view: u32 = 0,
+    fc_dialog: u32 = 0,
+    fc_kind: u8 = 0xff,
+    fc_accounts: u32 = 0,
+    /// The accounts' email addresses, comma-joined in list order.
+    fc_emails: [256]u8 = undefined,
+    fc_emails_len: usize = 0,
+    fc_first_flags: u8 = 0,
+    fc_first_terms: bool = false,
+    fc_closed_seq: u32 = 0,
+    fc_closed_dialog: u32 = 0,
 
     /// Descriptors harvested from SCM_RIGHTS, consumed in order by the
     /// `frame_buffer` frames they accompany.
@@ -2565,6 +2580,32 @@ const Client = struct {
                 self.sub_failed = d.failed;
                 self.sub_rules = d.rules;
                 self.sub_done_seq += 1;
+            },
+            .ev_fedcm_dialog => {
+                const d = proto.EvFedcmDialog.decodeAlloc(frame.payload, self.gpa) catch fail("ev_fedcm_dialog decode");
+                defer self.gpa.free(d.accounts);
+                self.fc_seq += 1;
+                self.fc_view = d.view;
+                self.fc_dialog = d.dialog;
+                self.fc_kind = d.kind;
+                self.fc_accounts = @intCast(d.accounts.len);
+                self.fc_emails_len = 0;
+                for (d.accounts, 0..) |a, i| {
+                    if (i != 0 and self.fc_emails_len < self.fc_emails.len) {
+                        self.fc_emails[self.fc_emails_len] = ',';
+                        self.fc_emails_len += 1;
+                    }
+                    const n = @min(a.email.len, self.fc_emails.len - self.fc_emails_len);
+                    @memcpy(self.fc_emails[self.fc_emails_len..][0..n], a.email[0..n]);
+                    self.fc_emails_len += n;
+                }
+                self.fc_first_flags = if (d.accounts.len != 0) d.accounts[0].flags else 0;
+                self.fc_first_terms = d.accounts.len != 0 and d.accounts[0].terms_url.len != 0;
+            },
+            .ev_fedcm_closed => {
+                const d = proto.decode(proto.EvFedcmClosed, frame.payload) catch fail("ev_fedcm_closed decode");
+                self.fc_closed_seq += 1;
+                self.fc_closed_dialog = d.dialog;
             },
             else => {},
         }
@@ -7815,6 +7856,239 @@ const devtools_ratio_max_x100: u64 = 400;
 /// A paused `debugger` never returns at all; anything near 100ms is a stall.
 const devtools_debugger_max_us: u64 = 50_000;
 
+// ---------------------------------------------------------------------
+// Stage fc: federated sign-in (FedCM) through the client's own chooser
+// ---------------------------------------------------------------------
+
+/// Pump `cl` (and `other`, when another client shares the helper) until `seq` passes `before`.
+fn fcWait(cl: *Client, other: ?*Client, seq: *const u32, before: u32, timeout_ms: i64) bool {
+    const deadline = nowMs() + timeout_ms;
+    while (seq.* == before and nowMs() < deadline) {
+        cl.pump(50);
+        if (other) |o| o.pump(0);
+    }
+    return seq.* != before;
+}
+
+/// A trusted click on the sign-in button. A click sent before the document is hit-testable is dropped, so it is
+/// repeated while the page still shows that its handler has not run.
+fn fcClick(cl: *Client) void {
+    cl.send(proto.InputFocus{ .view = view_id, .focused = 1 });
+    var tries: u8 = 0;
+    while (tries < 10) : (tries += 1) {
+        cl.clickCenter();
+        const deadline = nowMs() + 500;
+        while (nowMs() < deadline) {
+            cl.pump(50);
+            if (!std.mem.startsWith(u8, cl.titleSlice(), "fc:ready")) return;
+        }
+    }
+}
+
+fn fcDecide(cl: *Client, dialog: u32, action: proto.FedcmAct, account: u32) void {
+    cl.send(proto.FedcmDecision{ .view = view_id, .dialog = dialog, .action = @intFromEnum(action), .account = account });
+}
+
+fn fcEmails(cl: *const Client) []const u8 {
+    return cl.fc_emails[0..cl.fc_emails_len];
+}
+
+fn fcDump(cl: *const Client, comptime what: []const u8) void {
+    std.debug.print("smoke-web: " ++ what ++ ": dialogs {d} last kind {d} accounts {d} emails \"{s}\" closed {d} title \"{s}\" popups {d}/{d}\n", .{
+        cl.fc_seq,                   cl.fc_kind,       cl.fc_accounts,   fcEmails(cl), cl.fc_closed_seq,
+        @constCast(cl).titleSlice(), cl.pp_opened_seq, cl.pp_closed_seq,
+    });
+}
+
+/// The whole sign-in on the system engine: a trusted click, the provider's sign-in popup, the account list at
+/// the owner alone, the chosen account's token in the ORIGINAL page, and every way of not answering.
+fn runFedcmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    var fx = FedcmFixture{};
+    if (!fx.start()) fail("stage fc: the sign-in fixture did not start");
+    defer fx.shutdown();
+    var url_buf: [64]u8 = undefined;
+    const url = std.fmt.bufPrint(&url_buf, "http://localhost:{d}/", .{fx.rp.port}) catch fail("stage fc url");
+    var sock_buf: [96]u8 = undefined;
+    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/fc.sock", .{dir}, 0) catch fail("fc sock path");
+    var cache_buf: [96]u8 = undefined;
+    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/fc-cache", .{dir}, 0) catch fail("fc cache path");
+    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
+    g_pid = pid;
+    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-fc" });
+    {
+        const d = nowMs() + 15_000;
+        while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
+    }
+    if (cl.ack_proto != proto.PROTO_VERSION) fail("stage fc: no hello_ack");
+    if (!cl.acks(.fedcm)) fail("stage fc: hello_ack lacks the fedcm capability");
+    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
+    if (!cl.waitBufferAfter(0, 20_000)) fail("stage fc: no frame_buffer");
+
+    // ── fc1: signed out of the provider -> its sign-in popup -> the account list -> the chosen token ──
+    cl.navigate(url);
+    if (!cl.waitTitle("fc:ready", 20_000)) fail("stage fc1: the relying party never loaded");
+    fcClick(&cl);
+    if (!fcWait(&cl, null, &cl.pp_opened_seq, 0, 20_000)) {
+        fcDump(&cl, "fc1");
+        fail("stage fc1: the provider's sign-in page was not opened as a page popup");
+    }
+    if (cl.pp_owner != view_id or cl.pp_chromeless != 1) fail("stage fc1: the sign-in popup names the wrong opener or is not popup-shaped");
+    if (!fcWait(&cl, null, &cl.fc_seq, 0, 20_000)) {
+        fcDump(&cl, "fc1");
+        fail("stage fc1: no account list after the provider sign-in");
+    }
+    const first_dialog = cl.fc_dialog;
+    if (cl.fc_view != view_id or first_dialog == 0) fail("stage fc1: the dialog names the wrong view or no id");
+    if (cl.fc_kind != @intFromEnum(proto.FedcmKind.accounts)) fail("stage fc1: the dialog is not an account list");
+    if (!std.mem.eql(u8, fcEmails(&cl), "alice@idp.test,bob@idp.test")) {
+        fcDump(&cl, "fc1");
+        fail("stage fc1: the account list is not the provider's two accounts in order");
+    }
+    if (cl.fc_first_flags & proto.fedcm_account_new == 0 or !cl.fc_first_terms) fail("stage fc1: a first-time account lost its disclosure (new flag or terms url)");
+    if (cl.pp_closed_seq == 0 and !fcWait(&cl, null, &cl.pp_closed_seq, 0, 10_000)) fail("stage fc1: the sign-in popup was left open after the account list arrived");
+    if (fx.login_hits.load(.acquire) == 0) fail("stage fc1: the popup never loaded the provider's sign-in page");
+    if (!std.mem.startsWith(u8, cl.titleSlice(), "fc:pending")) fail("stage fc1: the page did not keep waiting while the list was up (it navigated, or was answered unasked)");
+    if (fx.assert_hits.load(.acquire) != 0) fail("stage fc1: a token was requested before anybody chose an account");
+    fcDecide(&cl, first_dialog, .select, 1);
+    if (!cl.waitTitle("fc:token:tok-acc-bob", 20_000)) {
+        fcDump(&cl, "fc1");
+        fail("stage fc1: the original page did not receive the chosen account's token");
+    }
+    if (cl.fc_closed_seq == 0 and !fcWait(&cl, null, &cl.fc_closed_seq, 0, 5_000)) fail("stage fc1: the answered dialog was never withdrawn");
+    if (cl.fc_closed_dialog != first_dialog) fail("stage fc1: ev_fedcm_closed names another dialog");
+    pass("stage fc1 federated sign-in: provider popup, account list, the chosen account's token reaches the original page");
+
+    // ── fc2: a returning account is announced as a sign-in in progress ──
+    {
+        const before = cl.fc_seq;
+        cl.navigate(url);
+        fcClick(&cl);
+        if (!fcWait(&cl, null, &cl.fc_seq, before, 20_000)) {
+            fcDump(&cl, "fc2");
+            fail("stage fc2: a returning account's sign-in was not announced");
+        }
+        if (cl.fc_kind != @intFromEnum(proto.FedcmKind.auto_signin) or !std.mem.eql(u8, fcEmails(&cl), "bob@idp.test")) {
+            fcDump(&cl, "fc2");
+            fail("stage fc2: expected an auto sign-in naming the returning account alone");
+        }
+        if (!cl.waitTitle("fc:token:tok-acc-bob", 20_000)) fail("stage fc2: the returning account was not signed in");
+        pass("stage fc2 a returning account's automatic sign-in is announced with that account");
+    }
+
+    // ── fc3: only the owner is asked, only the live dialog can be answered ──
+    {
+        cl.navigate(url);
+        _ = cl.evalWait("med='required'", false, 15_000);
+        var ob = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+        ob.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-fc-ob" });
+        {
+            const d = nowMs() + 15_000;
+            while (ob.ack_proto == 0 and nowMs() < d) pumpBoth(&ob, &cl, 50);
+        }
+        if (ob.ack_proto != proto.PROTO_VERSION) fail("stage fc3: the observer got no hello_ack");
+        const target: u32 = proto.CONN_ID_WINDOW + view_id;
+        ob.send(proto.ObserveEnable{ .enable = 1 });
+        ob.send(proto.ObserveSubscribe{ .view = 1, .target = target, .control = 1 });
+        if (!fcWait(&ob, &cl, &ob.ost_seq, 0, 10_000) or ob.ost_state != proto.observe_subscribed or ob.ost_control != 1)
+            fail("stage fc3: the controlling observer was not subscribed");
+        const before = cl.fc_seq;
+        fcClick(&cl);
+        if (!fcWait(&cl, &ob, &cl.fc_seq, before, 20_000)) {
+            fcDump(&cl, "fc3");
+            fail("stage fc3: mediation \"required\" did not bring up the account list");
+        }
+        const live = cl.fc_dialog;
+        if (cl.fc_kind != @intFromEnum(proto.FedcmKind.accounts) or cl.fc_accounts != 2) fail("stage fc3: expected the two-account list");
+        pumpBoth(&ob, &cl, 1000);
+        if (ob.fc_seq != 0) fail("stage fc3: a controlling observer was sent the owner's account list");
+        // The observer answers under its alias; then every wrong answer the owner can give.
+        ob.send(proto.FedcmDecision{ .view = 1, .dialog = live, .action = @intFromEnum(proto.FedcmAct.select), .account = 0 });
+        fcDecide(&cl, live + 1000, .select, 0);
+        fcDecide(&cl, first_dialog, .select, 0);
+        fcDecide(&cl, live, .select, 9);
+        fcDecide(&cl, live, .proceed, 0);
+        pumpBoth(&cl, &ob, 1500);
+        if (!std.mem.startsWith(u8, cl.titleSlice(), "fc:pending")) {
+            fcDump(&cl, "fc3");
+            fail("stage fc3: an observer's answer, a stale or foreign dialog id, an index past the list or a misfit action ended the request");
+        }
+        if (ob.fc_closed_seq != 0) fail("stage fc3: an observer was told about the owner's dialog");
+        // A navigation ends the request; the late answer names nothing.
+        const closed = cl.fc_closed_seq;
+        const asserted = fx.assert_hits.load(.acquire);
+        cl.navigate(url);
+        if (cl.fc_closed_seq == closed and !fcWait(&cl, &ob, &cl.fc_closed_seq, closed, 10_000)) fail("stage fc3: a navigation did not withdraw the dialog");
+        if (cl.fc_closed_dialog != live) fail("stage fc3: the navigation withdrew another dialog");
+        fcDecide(&cl, live, .select, 0);
+        pumpBoth(&cl, &ob, 1500);
+        if (!std.mem.startsWith(u8, cl.titleSlice(), "fc:ready")) fail("stage fc3: an answer to a withdrawn dialog reached the next document");
+        if (fx.assert_hits.load(.acquire) != asserted) fail("stage fc3: an answer to a withdrawn dialog requested a token");
+        ob.deinit();
+        pass("stage fc3 the account list goes to the owner alone; observers, stale ids and misfit answers change nothing; a navigation withdraws it");
+    }
+
+    // ── fc4: the user closes the list -> the page is refused, nobody signed in ──
+    {
+        const before = cl.fc_seq;
+        const asserted = fx.assert_hits.load(.acquire);
+        _ = cl.evalWait("med='required'", false, 15_000);
+        fcClick(&cl);
+        if (!fcWait(&cl, null, &cl.fc_seq, before, 20_000)) fail("stage fc4: no account list");
+        fcDecide(&cl, cl.fc_dialog, .close, 0);
+        if (!cl.waitTitle("fc:err:", 30_000)) {
+            fcDump(&cl, "fc4");
+            fail("stage fc4: closing the list did not refuse the page's request");
+        }
+        if (fx.assert_hits.load(.acquire) != asserted) fail("stage fc4: a closed list still requested a token");
+        pass("stage fc4 closing the account list refuses the request without signing anybody in");
+    }
+
+    // ── fc5: the sign-in popup goes away unanswered -> offered again -> finished ──
+    {
+        fx.signed_out.store(true, .release);
+        fx.login_refuses.store(true, .release);
+        const opened = cl.pp_opened_seq;
+        const before = cl.fc_seq;
+        cl.navigate(url);
+        _ = cl.evalWait("med='required'", false, 15_000);
+        fcClick(&cl);
+        if (!fcWait(&cl, null, &cl.pp_opened_seq, opened, 20_000)) {
+            fcDump(&cl, "fc5");
+            fail("stage fc5: a provider that no longer knows the user did not get its sign-in popup");
+        }
+        if (cl.fc_seq != before) fail("stage fc5: a dialog arrived while the provider had signed nobody in");
+        cl.send(proto.ViewDestroy{ .view = cl.pp_view });
+        if (!fcWait(&cl, null, &cl.fc_seq, before, 15_000)) {
+            fcDump(&cl, "fc5");
+            fail("stage fc5: an abandoned sign-in popup was never reported");
+        }
+        if (cl.fc_kind != @intFromEnum(proto.FedcmKind.login_abandoned) or cl.fc_accounts != 0) fail("stage fc5: expected the abandoned-sign-in dialog");
+        if (!std.mem.startsWith(u8, cl.titleSlice(), "fc:pending")) fail("stage fc5: the page stopped waiting although nothing ended its request");
+        fx.signed_out.store(false, .release);
+        fx.login_refuses.store(false, .release);
+        const reopened = cl.pp_opened_seq;
+        const again = cl.fc_seq;
+        fcDecide(&cl, cl.fc_dialog, .proceed, 0);
+        if (!fcWait(&cl, null, &cl.pp_opened_seq, reopened, 20_000)) fail("stage fc5: \"sign in again\" did not reopen the provider's page");
+        if (!fcWait(&cl, null, &cl.fc_seq, again, 20_000)) {
+            fcDump(&cl, "fc5");
+            fail("stage fc5: no account list after the second sign-in");
+        }
+        if (cl.fc_kind != @intFromEnum(proto.FedcmKind.accounts)) fail("stage fc5: expected the account list after signing in");
+        fcDecide(&cl, cl.fc_dialog, .select, 0);
+        if (!cl.waitTitle("fc:token:tok-acc-alice", 20_000)) {
+            fcDump(&cl, "fc5");
+            fail("stage fc5: the reopened sign-in did not finish in the original page");
+        }
+        pass("stage fc5 an abandoned provider sign-in is reported, reopened on request and finished in the original page");
+    }
+
+    if (fx.bare_hits.load(.acquire) != 0) fail("stage fc: a provider endpoint was fetched outside the engine's own sign-in requests");
+    cl.deinit();
+    reapHelperTimeout(pid, "stage fc", 30_000);
+}
+
 /// The default helper (semantic layer, console mirror) on `devtools_page`.
 fn runDevtoolsTimingStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     var http = HttpProbe{ .body = devtools_page };
@@ -9727,6 +10001,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             return 1;
         }
         say("smoke-web: PASS (encoded frames only)");
+        return 0;
+    }
+    if (c.getenv("SKETERM_SMOKE_WEB_FEDCM_ONLY") != null) {
+        runFedcmStage(gpa, exe, dir);
+        cleanup();
+        if (gpa_state.deinit() == .leak) {
+            say("smoke-web: FAIL leaked memory (see GPA report above)");
+            return 1;
+        }
+        say("smoke-web: PASS (federated sign-in only)");
         return 0;
     }
     if (c.getenv("SKETERM_SMOKE_WEB_DT_ONLY") != null) {
@@ -12478,6 +12762,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     runObserveStage(gpa, exe, dir);
     runGlobalsStage(gpa, exe, dir);
     runDevtoolsTimingStage(gpa, exe, dir);
+    runFedcmStage(gpa, exe, dir);
     runEncodedStage(gpa, exe, dir);
     // ── Stage fl: flush + linger (broker-owned lifecycle) ─────────
     runFlushLingerStage(gpa, exe, dir);

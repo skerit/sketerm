@@ -49,6 +49,7 @@ const host_us = @import("cefhost/usercontent.zig");
 const host_sec = @import("cefhost/security.zig");
 const host_dl = @import("cefhost/downloads.zig");
 const host_upload = @import("cefhost/upload.zig");
+const host_fedcm = @import("cefhost/fedcm.zig");
 const host_a11y = @import("cefhost/a11y.zig");
 const host_icpt = @import("cefhost/intercept.zig");
 const host_cap = @import("cefhost/capture.zig");
@@ -534,6 +535,8 @@ pub const View = struct {
     perms: [max_pending_perms]PendingPerm = @splat(.{}),
     /// Files a client armed for this view's next file chooser.
     upload: host_upload.State = .{},
+    /// Federated sign-in: the FedCm DevTools domain, the dialog the client holds, the provider's sign-in popup.
+    fedcm: host_fedcm.State = .{},
 
     /// Semantic-layer state: the shadow tree plus the requests waiting
     /// on a reply from the injected script.
@@ -2097,6 +2100,70 @@ pub const Host = struct {
         return true;
     }
 
+    /// Open a page popup the ENGINE asked for outside `on_before_popup`, at `url`, announced and presented as
+    /// any page popup is. It has no `window.opener`: the engine opened it, not a script.
+    /// @return the popup's view id, or 0 when it could not be opened.
+    pub fn openEnginePopup(self: *Host, opener: *View, url: []const u8, w: u16, h: u16) u32 {
+        const pv = self.registerView(.{
+            .view = self.nextEngineView(),
+            .w = @min(w, opener.w),
+            .h = @min(h, opener.h),
+            .scale_x1000 = opener.scale_x1000,
+            .context = opener.context,
+            .max_fps = opener.max_fps,
+        }) catch return 0;
+        // Outside a dispatch `registerView` reads no owner; see `openPopupFor`.
+        pv.owner = opener.owner;
+        pv.inline_view = opener.inline_view;
+        pv.page_popup = true;
+        pv.opener_view = opener.id;
+        pv.popup_disposition = @intFromEnum(proto.Disposition.popup);
+        pv.popup_chromeless = true;
+        pv.popup_allow = opener.popup_allow;
+        const id = pv.id;
+        host_icpt.inheritPopupPolicy(self.gpa, id, opener.id) catch {
+            self.destroyView(id);
+            return 0;
+        };
+        // The id goes out before the frame buffer `spawnBrowser` announces, as in `claimPopupBrowser`.
+        self.announcePagePopup(pv, url) catch {
+            self.destroyView(id);
+            return 0;
+        };
+        self.spawnBrowser(pv, url) catch |err| {
+            logLine("engine popup for view {d}: {s}", .{ opener.id, @errorName(err) });
+            self.destroyView(id);
+            return 0;
+        };
+        pv.popup_opened_ms = nowMs();
+        self.observeViewPresent(pv);
+        self.streamFollowPopup(pv);
+        return id;
+    }
+
+    /// Tell the opener's owner that page popup `v` exists, with the policy it inherited.
+    fn announcePagePopup(self: *Host, v: *View, url: []const u8) !void {
+        const policy = try host_icpt.popupPolicySnapshot(self.gpa, v.id);
+        defer self.gpa.free(policy.bytes);
+        self.post(proto.EvPagePopup{
+            .owner_view = v.opener_view,
+            .popup_view = v.id,
+            .state = proto.page_popup_opened,
+            .disposition = v.popup_disposition,
+            .user_gesture = 1,
+            .chromeless = if (v.popup_chromeless) 1 else 0,
+            .w = v.w,
+            .h = v.h,
+            .url = url,
+            .frame_name = "",
+            .policy = .{ .s = policy.bytes },
+            .block_ads = policy.block_ads,
+        });
+        // Earlier dirty-accounting pushes can precede adoption and be
+        // ignored; send a current snapshot after announcing the view.
+        self.post(host_icpt.netPolicyFrame(v.id));
+    }
+
     fn freePopupSlot(self: *Host) ?*PendingPopup {
         for (&self.pending_popups) |*p| {
             if (p.view == null) return p;
@@ -2386,31 +2453,13 @@ pub const Host = struct {
         interceptRegister(self.gpa, v.id, v.cef_id);
         applyZoom(v);
         applyA11yState(v);
-        const policy = host_icpt.popupPolicySnapshot(self.gpa, v.id) catch {
-            self.destroyView(v.id);
-            return true;
-        };
-        defer self.gpa.free(policy.bytes);
         // THE ID GOES OUT FIRST, before the frame buffer: a client
         // drops a `frame_buffer` for a view it has never heard of and
         // then waits for a repaint only a geometry change produces.
-        self.post(proto.EvPagePopup{
-            .owner_view = v.opener_view,
-            .popup_view = v.id,
-            .state = proto.page_popup_opened,
-            .disposition = v.popup_disposition,
-            .user_gesture = 1,
-            .chromeless = if (v.popup_chromeless) 1 else 0,
-            .w = v.w,
-            .h = v.h,
-            .url = if (v.url.len != 0) v.url else "",
-            .frame_name = "",
-            .policy = .{ .s = policy.bytes },
-            .block_ads = policy.block_ads,
-        });
-        // Earlier dirty-accounting pushes can precede adoption and be
-        // ignored; send a current snapshot after announcing the view.
-        self.post(host_icpt.netPolicyFrame(v.id));
+        self.announcePagePopup(v, if (v.url.len != 0) v.url else "") catch {
+            self.destroyView(v.id);
+            return true;
+        };
         // The popup is already announced; without a buffer it never paints.
         self.allocBuffer(v) catch |err| logLine("popup view {d}: frame buffer allocation failed ({s}); it cannot paint", .{ v.id, @errorName(err) });
         self.observeViewPresent(v);
@@ -2917,6 +2966,7 @@ pub const Host = struct {
         host_perf.browserGone(self, v);
         host_repaint.browserGone(self, v);
         host_upload.browserGone(self, v);
+        host_fedcm.browserGone(self, v);
         if (v.devtools) |session| {
             v.devtools = null;
             browser_closed = session.browser_closed;
@@ -2991,6 +3041,7 @@ pub const Host = struct {
         self.dropBrowser(v, close);
         self.motionDriftFree(v);
         v.upload.clear(self.gpa);
+        v.fedcm.clear(self.gpa);
         if (v.url.len != 0) self.gpa.free(v.url);
         if (v.title.len != 0) self.gpa.free(v.title);
         if (v.sel_text.len != 0) self.gpa.free(v.sel_text);
@@ -3187,6 +3238,7 @@ pub const Host = struct {
         host_perf.pump(self, now_ms);
         host_repaint.pump(self);
         host_upload.pump(self);
+        host_fedcm.pump(self, now_ms);
         filterSubPump(self, now_ms);
         filterSubTick(self, now_ms);
         // A scroll that STOPPED left its resting position behind the
@@ -3261,6 +3313,7 @@ pub const Host = struct {
     pub const uploadArm = host_upload.uploadArm;
     pub const uploadWatch = host_upload.uploadWatch;
     pub const uploadStage = host_upload.uploadStage;
+    pub const fedcmDecision = host_fedcm.decision;
     pub const dlPendingReq = host_dl.dlPendingReq;
     pub const expireDlPending = host_dl.expireDlPending;
 
@@ -4485,6 +4538,7 @@ const MediaTest = struct {
     var refused_registration = false;
     var refused_submission = false;
     var queued_id: c_int = 0;
+    var fedcm_ids: c_int = 0;
     var navigations: usize = 0;
     var registration_releases: usize = 0;
     var closes: usize = 0;
@@ -4562,6 +4616,12 @@ const MediaTest = struct {
         if (refused_submission) return 0;
         var name = Utf8.init(method);
         defer name.free();
+        // The sign-in domain is enabled on every page view by default (`cefhost/fedcm.zig`); it is not one of
+        // the methods these tests acknowledge, so it gets ids of its own.
+        if (std.mem.startsWith(u8, name.slice(), "FedCm.")) {
+            fedcm_ids += 1;
+            return 1_000_000 + fedcm_ids;
+        }
         if (std.mem.eql(u8, name.slice(), "Emulation.setCPUThrottlingRate")) throttles += 1;
         queued_id += 1;
         return queued_id;
@@ -7086,6 +7146,8 @@ fn installHandlers() void {
     request_handler.base = staticBase(cef.cef_request_handler_t);
     request_handler.on_before_browse = onBeforeBrowse;
     request_handler.on_render_process_terminated = onRenderProcessTerminated;
+    // The FedCM controller's popup request; see `cefhost/fedcm.zig`.
+    request_handler.on_open_urlfrom_tab = host_fedcm.onOpenUrlFromTab;
     // Interception: the request handler hands out ONE shared resource
     // request handler, whose IO-thread callbacks run the filter engine
     // inline (see the Intercept registry above).
@@ -8153,6 +8215,7 @@ fn onLoadStart(
         v.exec_nav_pending = false;
         host.flushExecAtStart(v, f);
         host_perf.onMainLoadStart(host, v);
+        host_fedcm.onMainLoadStart(host, v);
     }
     host.injectMatchingExtensions(v, f, .document_start);
     // CEF reports a document only once it COMMITS, so the two events

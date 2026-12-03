@@ -35,4 +35,5 @@ test {
     _ = @import("web/cefhost/trace.zig");
     _ = @import("web/cefhost/dragdrop.zig");
     _ = @import("web/cefhost/upload.zig");
+    _ = @import("web/cefhost/fedcm.zig");
 }

@@ -5,14 +5,16 @@ const std = @import("std");
 pub const disable_features_prefix = "--disable-features=";
 pub const read_anything_feature = "ImmersiveReadAnything";
 const no_first_run = "--no-first-run";
+/// Chromium's content-layer FedCM dialog controller, with NO value: it then selects nothing by itself.
+pub const fedcm_content_ui = "--use-fake-ui-for-fedcm";
 
 /// Copy argv while reserving the helper's mandatory startup switches.
 pub fn withDefaults(argv: []const [*:0]const u8, disable_features: [:0]u8, buf: *[64][*c]u8) [][*c]u8 {
     var n: usize = 0;
     for (argv) |a| {
         const arg = std.mem.span(a);
-        if (disableFeaturesValue(arg) != null or std.mem.eql(u8, arg, no_first_run)) continue;
-        if (n + 2 >= buf.len) break;
+        if (disableFeaturesValue(arg) != null or std.mem.eql(u8, arg, no_first_run) or isFedcmUiSwitch(arg)) continue;
+        if (n + 3 >= buf.len) break;
         buf[n] = @ptrCast(@constCast(a));
         n += 1;
     }
@@ -21,7 +23,20 @@ pub fn withDefaults(argv: []const [*:0]const u8, disable_features: [:0]u8, buf: 
     // fresh cache, before our control socket exists. Sketerm owns the UI;
     // Chromium must never start its onboarding, even on a Wayland helper.
     buf[n + 1] = @ptrCast(@constCast(no_first_run));
-    return buf[0 .. n + 2];
+    // AIDEV-NOTE: an Alloy windowless view has no Chrome window, and Chrome's
+    // own FedCM account chooser dereferences that null window (SIGSEGV in
+    // IdentityDialogController::ShowLoadingDialog, CEF 158). This switch
+    // selects the content-layer controller instead, which shows nothing and
+    // waits for cefhost/fedcm.zig to answer over the view's DevTools session.
+    buf[n + 2] = @ptrCast(@constCast(fedcm_content_ui));
+    return buf[0 .. n + 3];
+}
+
+/// Whether `arg` is the FedCM controller switch in any spelling; an inherited one is dropped because a VALUE
+/// (`=account-id`) makes Chromium sign that account in with no question asked.
+pub fn isFedcmUiSwitch(arg: []const u8) bool {
+    if (!std.mem.startsWith(u8, arg, fedcm_content_ui)) return false;
+    return arg.len == fedcm_content_ui.len or arg[fedcm_content_ui.len] == '=';
 }
 
 /// Returns the feature list carried by a Chromium disable-features switch.
@@ -120,21 +135,39 @@ test "CEF startup defaults survive fresh, inherited and full argument lists" {
     var buf: [64][*c]u8 = undefined;
 
     const fresh = withDefaults(&.{ "helper", "--socket", "/tmp/browser.sock" }, features, &buf);
-    try t.expectEqual(@as(usize, 5), fresh.len);
+    try t.expectEqual(@as(usize, 6), fresh.len);
     try t.expectEqualStrings("helper", std.mem.span(fresh[0]));
     try t.expectEqualStrings("/tmp/browser.sock", std.mem.span(fresh[2]));
     try t.expectEqualStrings(features, std.mem.span(fresh[3]));
     try t.expectEqualStrings(no_first_run, std.mem.span(fresh[4]));
+    try t.expectEqualStrings(fedcm_content_ui, std.mem.span(fresh[5]));
 
-    const inherited = withDefaults(&.{ "helper", no_first_run, "--type=renderer", features.ptr }, features, &buf);
-    try t.expectEqual(@as(usize, 4), inherited.len);
+    const inherited = withDefaults(&.{ "helper", no_first_run, "--type=renderer", features.ptr, fedcm_content_ui }, features, &buf);
+    try t.expectEqual(@as(usize, 5), inherited.len);
     try t.expectEqualStrings("--type=renderer", std.mem.span(inherited[1]));
     try t.expectEqualStrings(features, std.mem.span(inherited[2]));
     try t.expectEqualStrings(no_first_run, std.mem.span(inherited[3]));
+    try t.expectEqualStrings(fedcm_content_ui, std.mem.span(inherited[4]));
 
     const many: [80][*:0]const u8 = @splat("--extra");
     const full = withDefaults(&many, features, &buf);
     try t.expectEqual(buf.len, full.len);
-    try t.expectEqualStrings(features, std.mem.span(full[full.len - 2]));
-    try t.expectEqualStrings(no_first_run, std.mem.span(full[full.len - 1]));
+    try t.expectEqualStrings(features, std.mem.span(full[full.len - 3]));
+    try t.expectEqualStrings(no_first_run, std.mem.span(full[full.len - 2]));
+    try t.expectEqualStrings(fedcm_content_ui, std.mem.span(full[full.len - 1]));
+}
+
+test "an inherited FedCM controller switch can never carry an account to sign in" {
+    const t = std.testing;
+    var storage: [128]u8 = undefined;
+    var builder = try Builder.init(&storage);
+    const features = try builder.finish();
+    var buf: [64][*c]u8 = undefined;
+    const out = withDefaults(&.{ "helper", "--use-fake-ui-for-fedcm=acc-1", "--use-fake-ui-for-fedcm-other" }, features, &buf);
+    try t.expectEqual(@as(usize, 5), out.len);
+    try t.expectEqualStrings("--use-fake-ui-for-fedcm-other", std.mem.span(out[1]));
+    try t.expectEqualStrings(fedcm_content_ui, std.mem.span(out[4]));
+    try t.expect(isFedcmUiSwitch("--use-fake-ui-for-fedcm"));
+    try t.expect(isFedcmUiSwitch("--use-fake-ui-for-fedcm=x"));
+    try t.expect(!isFedcmUiSwitch("--use-fake-ui-for-fedcm-other"));
 }

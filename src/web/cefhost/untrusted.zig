@@ -17,8 +17,10 @@ pub const blink_features = "WebUSB,WebBluetooth,WebBluetoothGetDevices,WebBlueto
 // Chromium 152: content/public/common/content_features.cc and third_party/blink/common/features.cc.
 // BackForwardCache is the ONLY disable of that cache (cefargs adds just ImmersiveReadAnything):
 // a cache restore activates a document without a request, past every navigation gate.
+// FedCm (Chromium 158) goes too: federated sign-in ends in the provider's popup, which this helper never
+// opens, so the page is better off without the API than with a request nothing can finish.
 pub const chromium_features = "PrefetchProxy,PrefetchPrerenderIntegration," ++
-    "Prerender2FallbackPrefetchSpecRules,AutoSpeculationRules,BackForwardCache";
+    "Prerender2FallbackPrefetchSpecRules,AutoSpeculationRules,BackForwardCache,FedCm";
 
 const blocked_settings = [_]struct { kind: cef.cef_content_setting_types_t, pref: []const u8 }{
     .{ .kind = cef.CEF_CONTENT_SETTING_TYPE_USB_GUARD, .pref = "usb_guard" },

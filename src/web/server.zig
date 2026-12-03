@@ -176,6 +176,7 @@ const unconditional_caps = [_]proto.Cap{
     .web_perf,
     .web_trace,
     .frame_repaint,
+    .fedcm,
 };
 
 /// Test-only negotiation seam: an environment switch that withholds one
@@ -961,6 +962,7 @@ pub const Server = struct {
             .view_screen => try self.host.setScreen(try self.dec(cn, proto.ViewScreen, frame.payload), !withheld(.view_screen_early)),
             .cert_decision => self.host.certDecision(try self.dec(cn, proto.CertDecision, frame.payload)),
             .permission_decision => self.host.permissionDecision(try self.dec(cn, proto.PermissionDecision, frame.payload)),
+            .fedcm_decision => self.host.fedcmDecision(try self.dec(cn, proto.FedcmDecision, frame.payload)),
             .navigate => self.host.navigate(try self.dec(cn, proto.Navigate, frame.payload)),
             .nav_action => self.host.navAction(try self.dec(cn, proto.NavAction, frame.payload)),
             .find => self.host.findInPage(try self.dec(cn, proto.Find, frame.payload)),

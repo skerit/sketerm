@@ -114,6 +114,9 @@ UI. Reproduced on 2026-09-15: headless startup timed out with and without
 `--disable-gpu`, but bound in about 0.2s with `--no-first-run`. The concurrent
 EGL/X-display errors were not the cause of that hang.
 
+It also appends `--use-fake-ui-for-fedcm` and drops any inherited spelling of
+it; "Federated sign-in" below says why the switch must never carry a value.
+
 ## Ozone platform decides whether a GPU exists at all
 
 Measured, not inferred:
@@ -1125,6 +1128,98 @@ Rules:
   SIGTRAP at `Profiler.start`). Never give this binary a large `threadlocal`.
 
 `docs/web-perf.md` has the tools.
+
+## Federated sign-in (FedCM, 0x59-0x5B, capability "fedcm")
+
+A page that calls `navigator.credentials.get({identity})` needs an account
+chooser, and an Alloy windowless view has no Chrome window to show Chrome's
+in: on CEF 158 `IdentityDialogController::ShowLoadingDialog` dereferences the
+null window in `TrySetAccountView` and the whole helper dies (CEF issue 4373;
+smoke-web reproduced it on a clean tree). CEF's C API has no hook for the
+chooser, so the mechanism is the two things the prebuilt engine does offer:
+
+- **`--use-fake-ui-for-fedcm`, WITHOUT a value** (`cefargs.withDefaults`).
+  It selects Chromium's content-layer `FakeIdentityRequestDialogController`
+  instead of Chrome's. With no value that controller selects NOTHING: every
+  dialog waits. With `=<account id>` it signs that account in unasked, which
+  is why `cefargs.isFedcmUiSwitch` drops an inherited switch in any spelling
+  and a unit test pins it. `FedCmIdPRegistration`, the one thing that
+  controller auto-accepts, is off by default; do not enable it.
+- **The `FedCm` DevTools domain on every presentable view**
+  (`cefhost/fedcm.zig`, through the view's one `devtools_session`):
+  `FedCm.dialogShown` becomes `ev_fedcm_dialog`, the client answers with
+  `fedcm_decision`, and that becomes `FedCm.selectAccount` /
+  `dismissDialog` / `clickDialogButton`. Chromium still does every fetch and
+  the token exchange; only "which account" crosses the wire.
+
+What was measured, and the rule each finding left:
+
+- **The DevTools domain alone does not help.** Without the switch the crash
+  happens with `FedCm.enable` already sent (the loading dialog precedes any
+  interception).
+- **This is an agent attached to every page view by default**, the thing the
+  "DevTools open" section warns about. Stage dt is the gate and it reads
+  0.89x-1.00x / 0us with the agent on: `FedCm.enable` enables a browser-side
+  handler and no renderer domain. It must stay the ONLY method sent by
+  default, and never `Runtime.enable`.
+- **`FedCm.*` method RESULTS never reach the observer** (CEF 158), only the
+  events do. So nothing here waits on a result: a method's answer is the
+  dialog event that follows, and `submit` forgets its request slot at once.
+- **The engine closes a dialog from INSIDE the method that answers it**
+  (`dialogClosed` re-enters during `selectAccount`). State is settled before
+  the send, never after.
+- **The provider's sign-in page is asked for through `on_open_urlfrom_tab`
+  with the new-popup disposition.** Left alone, CEF loads it in the ASKING
+  page (ending the request) and the controller then closes that page:
+  SIGSEGV again. The handler cancels and `fedcm.pump` opens an engine page
+  popup (`Host.openEnginePopup`, announced as `ev_page_popup` like an OAuth
+  popup), never from inside the callback: creating a browser pumps CEF.
+  When the account list arrives the helper closes that popup, which is what
+  Chromium does with its own.
+- **While the engine waits on that popup, `FedCm.enable` is a NOTREACHED**
+  (`ConvertDialogType(kLoginToIdpPopup)` in its handler). An agent that
+  detached is therefore not re-enabled while `login_pending` holds; a
+  dialog or a main-frame commit ends it.
+- **An abandoned sign-in popup cannot be ended from outside.** The engine
+  holds the dismiss callback against a popup `WebContents` we never gave it,
+  no DevTools method reaches that state, and a second active request is
+  refused while the first waits. The helper reports it (`login_abandoned`,
+  after a 3s grace for a popup that closes itself a fetch ahead of the list)
+  and the client offers the sign-in page again or a reload; only a
+  navigation of the view ends the page's wait.
+
+Rules:
+
+- **Fail closed everywhere.** A request nobody answers waits until its page
+  navigates: a view without an agent, a client without the capability, a
+  dialog type this build does not know. No path selects an account without a
+  `fedcm_decision{select}` naming the live dialog.
+- **A decision names ONE dialog** (`dialog`, unique per helper process) and
+  must fit it (`fedcm.methodFor`): a stale id, another view's id, an index
+  past the list or a misfit action is dropped. Nothing is remembered on
+  either side, unlike a permission answer.
+- **Owner only.** `ev_fedcm_dialog` carries names and addresses: it is posted
+  through `fedcm.postOwner` (which clears the observer reply route) and is
+  not in `observedEvent`; `observerAllows` refuses `fedcm_decision` whatever
+  the lease. Stage fc3 holds both with a controlling observer attached.
+- **Every client answers.** The GUI asks its user (`webface/fedcm.zig`); a
+  headless driver dismisses and reports it as the view's `federated_signin`
+  fact (`webdrive.zig`); a GUI client with no face for the view dismisses.
+- **The untrusted helper has no FedCM at all** (`FedCm` in
+  `untrusted.chromium_features`, capability withheld, `fedcm_decision`
+  refused): the flow ends in a popup it never opens.
+- Not supported, and why: a provider that finishes the sign-in from INSIDE
+  its popup (`IdentityProvider.resolve()`, the continuation API) or relies on
+  `IdentityProvider.close()` alone. Both need Chromium's `IdentityRegistry`
+  on the popup's `WebContents`, which only the controller's own popup gets.
+  The common flow (the provider reports the sign-in with `Set-Login` or
+  `navigator.login.setStatus`) works and is what stage fc drives.
+
+smoke-web stage fc (`SKETERM_SMOKE_WEB_FEDCM_ONLY`) runs a relying party and
+an identity provider on loopback against the real engine: provider popup,
+account list, the chosen token in the ORIGINAL page (fc1), a returning
+account's automatic sign-in (fc2), owner-only delivery and every wrong
+answer (fc3), a user close (fc4), an abandoned and reopened sign-in (fc5).
 
 ## The headful audit: "looks headful" is a gate (smoke-mcp)
 

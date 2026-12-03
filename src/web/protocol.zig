@@ -530,6 +530,12 @@ pub const CAP_DRAG_DROP = "drag-drop";
 /// cannot tell a still page from a paint still on its way, so it waits
 /// out a grace period instead.
 pub const CAP_FRAME_REPAINT = "frame-repaint";
+/// The helper presents federated sign-in (FedCM, `navigator.credentials.get({identity})`) through the client:
+/// `ev_fedcm_dialog` names what the engine is waiting on (an account choice, a sign-in in progress, a confirmation
+/// or a failure), `fedcm_decision` answers it and `ev_fedcm_closed` withdraws it. The engine keeps every network
+/// step and the token; only the choice crosses the wire, to the view's OWNER alone. A client without it is never
+/// asked, and the page's request then waits until it navigates, which is the fail-closed outcome.
+pub const CAP_FEDCM = "fedcm";
 pub const MAX_VIEW_FPS: u16 = 240;
 pub const DEFAULT_HEADLESS_FPS: u16 = 60;
 
@@ -619,6 +625,7 @@ pub const Cap = enum {
     upload,
     upload_staging,
     frame_repaint,
+    fedcm,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -840,6 +847,10 @@ pub const Tag = enum(u8) {
     cert_decision = 0x56,
     ev_permission = 0x57,
     permission_decision = 0x58,
+    // Capability "fedcm" (see CAP_FEDCM): the rest of the held-decision block.
+    ev_fedcm_dialog = 0x59,
+    fedcm_decision = 0x5A,
+    ev_fedcm_closed = 0x5B,
     sem_snapshot_req = 0x60,
     sem_snapshot = 0x61,
     sem_act = 0x62,
@@ -1059,6 +1070,8 @@ test "observerAllows: read-only observers pace and pause, control drives, geomet
     try std.testing.expect(!observerAllows(.a11y_enable, true));
     try std.testing.expect(!observerAllows(.devtools_show, true));
     try std.testing.expect(!observerAllows(.cert_decision, true));
+    // An account choice is the owner's alone, like a certificate decision.
+    try std.testing.expect(!observerAllows(.fedcm_decision, true));
 }
 
 /// `nav_action` action byte.
@@ -2342,6 +2355,132 @@ pub const PermissionDecision = struct {
     view: u32,
     prompt: u64,
     allow: u8,
+};
+
+// -- federated sign-in (capability "fedcm") ----------------------------
+
+/// What an `ev_fedcm_dialog` asks of the client.
+pub const FedcmKind = enum(u8) {
+    /// Choose one of `accounts`, or dismiss.
+    accounts = 0,
+    /// The engine is already signing `accounts[0]` in (a returning account); only a dismiss can stop it.
+    auto_signin = 1,
+    /// The provider wants the user signed in to IT first; `proceed` opens its sign-in page as a page popup.
+    confirm_login = 2,
+    /// The provider refused the sign-in; a dismiss acknowledges it.
+    failed = 3,
+    /// The provider's sign-in popup went away with nobody signed in and the engine cannot end the page's request
+    /// from outside: `proceed` opens the sign-in page again, and only a navigation of the view ends the wait.
+    login_abandoned = 4,
+    _,
+};
+
+/// `FedcmAccount.flags`: the account has not been used on this site, so the provider will share its name,
+/// email address and picture with the site; `terms_url`/`privacy_url` are the site's own, when it named any.
+pub const fedcm_account_new: u8 = 1;
+
+/// One account of an `ev_fedcm_dialog`, addressed by its INDEX in `accounts`. The provider's own account id
+/// never crosses the wire.
+pub const FedcmAccount = struct {
+    name: []const u8,
+    email: []const u8,
+    given_name: []const u8,
+    picture_url: []const u8,
+    /// The identity provider's config url, which names who vouches for the account.
+    idp: []const u8,
+    terms_url: []const u8,
+    privacy_url: []const u8,
+    flags: u8,
+};
+
+/// The engine is HOLDING a federated sign-in of `view` on the client. `dialog` identifies it for the matching
+/// `fedcm_decision` and is unique per helper process; a newer dialog for the same view replaces an older one.
+/// Sent to the view's owner only: account names and addresses are never fanned out to an observer.
+pub const EvFedcmDialog = struct {
+    pub const tag: Tag = .ev_fedcm_dialog;
+    view: u32,
+    dialog: u32,
+    /// A `FedcmKind`.
+    kind: u8,
+    /// The engine's own wording of what is asked ("Sign in to example.com"); may be empty.
+    title: []const u8,
+    subtitle: []const u8,
+    accounts: []const FedcmAccount,
+
+    pub fn encodeTo(self: EvFedcmDialog, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        try putU32(gpa, out, self.view);
+        try putU32(gpa, out, self.dialog);
+        try putU8(gpa, out, self.kind);
+        try putStr(gpa, out, self.title);
+        try putStr(gpa, out, self.subtitle);
+        try putU16(gpa, out, @intCast(self.accounts.len));
+        for (self.accounts) |a| {
+            try putStr(gpa, out, a.name);
+            try putStr(gpa, out, a.email);
+            try putStr(gpa, out, a.given_name);
+            try putStr(gpa, out, a.picture_url);
+            try putStr(gpa, out, a.idp);
+            try putStr(gpa, out, a.terms_url);
+            try putStr(gpa, out, a.privacy_url);
+            try putU8(gpa, out, a.flags);
+        }
+    }
+
+    /// @return a dialog whose `accounts` slice the caller frees; its strings borrow from `payload`.
+    pub fn decodeAlloc(payload: []const u8, gpa: std.mem.Allocator) !EvFedcmDialog {
+        var cur = Cur{ .buf = payload };
+        const view = try cur.readU32();
+        const dialog = try cur.readU32();
+        const kind = try cur.readU8();
+        const title = try cur.readStr();
+        const subtitle = try cur.readStr();
+        const n = try cur.readU16();
+        const accounts = try gpa.alloc(FedcmAccount, n);
+        errdefer gpa.free(accounts);
+        for (accounts) |*a| {
+            a.name = try cur.readStr();
+            a.email = try cur.readStr();
+            a.given_name = try cur.readStr();
+            a.picture_url = try cur.readStr();
+            a.idp = try cur.readStr();
+            a.terms_url = try cur.readStr();
+            a.privacy_url = try cur.readStr();
+            a.flags = try cur.readU8();
+        }
+        return .{ .view = view, .dialog = dialog, .kind = kind, .title = title, .subtitle = subtitle, .accounts = accounts };
+    }
+};
+
+/// `dialog` of `view` is no longer waiting: answered, ended by a navigation, or replaced by a newer one.
+pub const EvFedcmClosed = struct {
+    pub const tag: Tag = .ev_fedcm_closed;
+    view: u32,
+    dialog: u32,
+};
+
+/// `fedcm_decision` action byte.
+pub const FedcmAct = enum(u8) {
+    /// Withdraw without a verdict on the site (a client that cannot ask anybody, a pane going away).
+    dismiss = 0,
+    /// Sign in with `accounts[account]`.
+    select = 1,
+    /// The USER closed the dialog; the engine may hold the site back from asking again for a while.
+    close = 2,
+    /// `confirm_login` and `login_abandoned`: open the provider's sign-in page.
+    proceed = 3,
+    _,
+};
+
+/// Answer to `ev_fedcm_dialog`. It names ONE dialog: an id the helper no longer holds is ignored, so a late
+/// answer can never approve a later request, and nothing about it is remembered on either side.
+pub const FedcmDecision = struct {
+    pub const tag: Tag = .fedcm_decision;
+    view: u32,
+    dialog: u32,
+    /// A `FedcmAct`.
+    action: u8,
+    /// `select`: the index into the dialog's `accounts`.
+    account: u32,
 };
 
 // -- downloads (0x78 block, capability "downloads") -------------------
@@ -4561,7 +4700,7 @@ pub const EvRequestRefused = struct {
 /// Capabilities an untrusted helper leaves out of `hello_ack`; `untrustedWithheld` refuses their frames.
 pub fn untrustedWithholdsCap(cap: Cap) bool {
     return switch (cap) {
-        .devtools, .clipboard, .popup_open, .downloads, .download_start, .download_staging, .download_errors, .upload, .upload_staging, .userscripts, .userscripts_gm, .webext, .webext_tabs, .webext_action, .webext_events, .webext_transaction, .filter_subscribe, .cookie_sync, .observe, .observe_notify, .drag_drop => true,
+        .devtools, .clipboard, .popup_open, .downloads, .download_start, .download_staging, .download_errors, .upload, .upload_staging, .userscripts, .userscripts_gm, .webext, .webext_tabs, .webext_action, .webext_events, .webext_transaction, .filter_subscribe, .cookie_sync, .observe, .observe_notify, .drag_drop, .fedcm => true,
         else => false,
     };
 }
@@ -4605,6 +4744,7 @@ pub fn untrustedWithheld(tag: Tag) bool {
         .observe_enable,
         .observe_subscribe,
         .observe_control,
+        .fedcm_decision,
         => true,
         else => false,
     };
@@ -6158,6 +6298,31 @@ test "round-trip: tls and permission frames" {
     try roundTrip(PermissionDecision, .{ .view = 7, .prompt = 0xdead_beef_0000_0001, .allow = 0 });
 }
 
+test "round-trip: federated sign-in frames keep every account and refuse a cut list" {
+    const gpa = std.testing.allocator;
+    try roundTrip(FedcmDecision, .{ .view = 7, .dialog = 3, .action = @intFromEnum(FedcmAct.select), .account = 1 });
+    try roundTrip(EvFedcmClosed, .{ .view = 7, .dialog = 3 });
+    const accounts = [_]FedcmAccount{
+        .{ .name = "Alice Example", .email = "alice@idp.test", .given_name = "Alice", .picture_url = "", .idp = "https://idp.test/config.json", .terms_url = "https://rp.test/tos", .privacy_url = "https://rp.test/pp", .flags = fedcm_account_new },
+        .{ .name = "Bob", .email = "bob@idp.test", .given_name = "", .picture_url = "https://idp.test/b.png", .idp = "https://idp.test/config.json", .terms_url = "", .privacy_url = "", .flags = 0 },
+    };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try encode(gpa, &buf, EvFedcmDialog{ .view = 7, .dialog = 3, .kind = @intFromEnum(FedcmKind.accounts), .title = "Sign in to rp.test", .subtitle = "", .accounts = &accounts });
+    var r = Reader.init(buf.items);
+    const frame = (try r.next()).?;
+    try std.testing.expectEqual(Tag.ev_fedcm_dialog, frame.tag);
+    const got = try EvFedcmDialog.decodeAlloc(frame.payload, gpa);
+    defer gpa.free(got.accounts);
+    try std.testing.expectEqual(@as(u32, 3), got.dialog);
+    try std.testing.expectEqualStrings("Sign in to rp.test", got.title);
+    try std.testing.expectEqual(@as(usize, 2), got.accounts.len);
+    try std.testing.expectEqualStrings("alice@idp.test", got.accounts[0].email);
+    try std.testing.expectEqual(fedcm_account_new, got.accounts[0].flags);
+    try std.testing.expectEqualStrings("https://idp.test/b.png", got.accounts[1].picture_url);
+    try std.testing.expectError(error.Truncated, EvFedcmDialog.decodeAlloc(frame.payload[0 .. frame.payload.len - 1], gpa));
+}
+
 test "round-trip: download frames" {
     try roundTrip(DownloadDecide, .{ .view = 7, .id = 41, .path = "report.pdf", .stage = 1 });
     try roundTrip(EvDownloadProgress, .{ .view = 7, .id = 41, .received = 3, .total = 0, .done = 0, .failed = 1, .path = "/tmp/sketerm-webdl-test", .interrupt_reason = 3 });
@@ -7666,6 +7831,8 @@ test "an untrusted helper refuses the request frames of every capability it with
         .{ .cap = .observe, .tags = &.{ .observe_enable, .observe_subscribe, .observe_control } },
         // A drop hands the page host files and text, like the clipboard.
         .{ .cap = .drag_drop, .tags = &.{.input_drag} },
+        // Federated sign-in needs the provider's popup, which this helper never opens.
+        .{ .cap = .fedcm, .tags = &.{.fedcm_decision} },
     };
     for (families) |f| {
         try std.testing.expect(untrustedWithholdsCap(f.cap));

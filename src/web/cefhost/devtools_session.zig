@@ -71,6 +71,8 @@ pub const Session = struct {
     /// Receives `Page.fileChooserOpened` alone (`upload.zig`), apart from
     /// `events` so an upload and a trace never contend for the one sink.
     chooser: ?EventSink = null,
+    /// Receives the `FedCm.*` events alone (`fedcm.zig`), apart from `events` for the same reason.
+    fedcm: ?EventSink = null,
     /// Events received, for diagnostics.
     event_count: u32 = 0,
 
@@ -167,6 +169,7 @@ pub const Session = struct {
         self.active = false;
         self.events = null;
         self.chooser = null;
+        self.fedcm = null;
         if (self.registration) |r| {
             self.registration = null;
             host_mod.release(&r.base);
@@ -271,6 +274,10 @@ pub const Session = struct {
             for (self.requests.items) |*r| if (r.state == .pending) self.fail(r, "the page's renderer crashed");
         }
         if (self.chooser) |hook| if (std.mem.eql(u8, name.slice(), "Page.fileChooserOpened")) {
+            const body: []const u8 = if (params) |p| @as([*]const u8, @ptrCast(p))[0..size] else "";
+            hook.on_event(hook.ctx, name.slice(), body);
+        };
+        if (self.fedcm) |hook| if (std.mem.startsWith(u8, name.slice(), "FedCm.")) {
             const body: []const u8 = if (params) |p| @as([*]const u8, @ptrCast(p))[0..size] else "";
             hook.on_event(hook.ctx, name.slice(), body);
         };
