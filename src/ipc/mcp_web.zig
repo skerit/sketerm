@@ -872,6 +872,15 @@ pub fn downloadCapability() struct { supported: bool, started: bool } {
     return .{ .supported = e.has(.downloads) and e.has(.download_start), .started = true };
 }
 
+/// What `capabilities` reports as `web_federated_signin`: the user's own chooser behind the GUI, a dismissal in
+/// a headless view, null when a running headless helper does not offer federated sign-in at all.
+pub fn fedcmCapability(gui_web: bool) ?webdrive.FedcmPolicy {
+    if (gui_web) return .user;
+    const e = headlessEngine() orelse return .dismissed;
+    if (e.state != .ready) return .dismissed;
+    return if (e.has(.fedcm)) .dismissed else null;
+}
+
 /// What `capabilities` reports about `web_upload`: headless only, and a
 /// code fact until a helper is running to say whether it answers choosers.
 pub fn uploadCapability() bool {
@@ -1176,6 +1185,10 @@ pub const View = struct {
     /// `ERR_NETWORK_CHANGED` during the navigation this client last
     /// asked for (headless only; the GUI's faces keep no such record).
     load_retry: ?LoadErrState = null,
+    /// Headless only: the page asked for federated sign-in and the view
+    /// dismissed it (nobody to choose an account). Cleared by the next
+    /// started load.
+    fedcm: ?FedcmState = null,
     /// The caller's label from `web_open label:` ("" = none).
     label: []const u8 = "",
     /// Headless: a person watches this tab (Watch / Take control); null
@@ -1210,6 +1223,13 @@ pub const View = struct {
 /// The JSON shapes both backends report (`navfault`), parsed from the
 /// GUI's `web-list` and copied from the headless engine's records.
 const CertState = navfault.CertWire;
+
+/// The `federated_signin` fact of a view.
+const FedcmState = struct {
+    state: []const u8 = "dismissed",
+    kind: []const u8,
+    accounts: u32,
+};
 const LoadErrState = navfault.LoadErrWire;
 
 fn dupeCert(arena: std.mem.Allocator, w: CertState) !CertState {
@@ -1842,6 +1862,7 @@ pub fn viewRecord(arena: std.mem.Allocator, e: *webdrive.Engine, v: *const webdr
         .cert = if (v.cert) |*rec| try dupeCert(arena, rec.wire()) else null,
         .load_error = if (v.load_error) |*rec| try dupeLoadErr(arena, rec.wire()) else null,
         .load_retry = if (v.load_retry) |*rec| try dupeLoadErr(arena, rec.wire()) else null,
+        .fedcm = if (v.fedcm) |f| .{ .kind = f.kindName(), .accounts = f.accounts } else null,
         .watched = if (e.watchKnown()) v.watchers > 0 else null,
         .controlled = v.controllers > 0,
         // A fetch view is never idle-closed, and must not enter the
@@ -2700,6 +2721,10 @@ pub fn head(res: *mcp.Res, arena: std.mem.Allocator, mode: Mode, v: View) !void 
     // Healed, not failed, but stated: a caller timing a load, or one
     // that saw a fetch reject at the same moment, needs to know the
     // local network blinked underneath the page.
+    if (v.fedcm) |f| {
+        try res.raw("federated_signin", try fedcmJson(arena, f));
+        try res.textf("federated sign-in (FedCM) was DISMISSED on this page: a headless view has nobody to choose an account ({d} offered, waiting on {s}). The page was refused and nobody was signed in; use another sign-in method of the site, or the user's own browser", .{ f.accounts, f.kind });
+    }
     if (v.load_retry) |lr| {
         try res.raw("load_retry", try loadErrJson(arena, lr));
         try res.textf("the browser reloaded {s} once after {s} ({d}): a local network interface came or went (a container starting, a VPN) and the engine abandoned the in-flight load; in-page fetches at that moment failed too", .{ if (lr.url.len > 0) lr.url else v.url, lr.msg, lr.code });
@@ -2709,6 +2734,12 @@ pub fn head(res: *mcp.Res, arena: std.mem.Allocator, mode: Mode, v: View) !void 
 fn certJson(arena: std.mem.Allocator, ce: CertState) ![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.value(ce, .{}, &aw.writer);
+    return aw.written();
+}
+
+fn fedcmJson(arena: std.mem.Allocator, f: FedcmState) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(f, .{}, &aw.writer);
     return aw.written();
 }
 
@@ -2786,6 +2817,10 @@ fn tabsResult(arena: std.mem.Allocator, mode: Mode, vs: Views) ![]const u8 {
         if (v.load_error) |le| {
             try w.writeAll(",\"load_error\":");
             try w.writeAll(try loadErrJson(arena, le));
+        }
+        if (v.fedcm) |f| {
+            try w.writeAll(",\"federated_signin\":");
+            try w.writeAll(try fedcmJson(arena, f));
         }
         if (v.load_retry) |lr| {
             try w.writeAll(",\"load_retry\":");
@@ -11849,6 +11884,36 @@ test "web_query schemas: the kind enum is web_proto.SemQuery, drift-tested" {
         // not be advertised as valid.
         try t.expectEqual(n, std.mem.count(u8, listed, "\"") / 2);
     }
+}
+
+test "capabilities schema: web_federated_signin enum is webdrive.FedcmPolicy, drift-tested" {
+    const t = std.testing;
+    const mcp_tools = @import("mcp_tools.zig");
+    const tool = for (mcp_tools.TOOLS) |tool| {
+        if (std.mem.eql(u8, tool.name, "capabilities")) break tool;
+    } else return error.MissingCapabilitiesTool;
+    const schema = tool.output_schema.?;
+    const key = "\"web_federated_signin\":{\"type\":\"string\",\"enum\":[";
+    const start = (std.mem.indexOf(u8, schema, key) orelse return error.MissingFedcmEnum) + key.len;
+    const end = std.mem.indexOfPos(u8, schema, start, "]") orelse return error.MissingFedcmEnum;
+    const listed = schema[start..end];
+    var n: usize = 0;
+    for (std.enums.values(webdrive.FedcmPolicy)) |o| {
+        const quoted = try std.fmt.allocPrint(t.allocator, "\"{s}\"", .{o.name()});
+        defer t.allocator.free(quoted);
+        try t.expect(std.mem.indexOf(u8, listed, quoted) != null);
+        n += 1;
+    }
+    try t.expectEqual(n, std.mem.count(u8, listed, "\"") / 2);
+}
+
+test "a dismissed federated sign-in is a fact of the view, in its state and in the tabs row" {
+    const t = std.testing;
+    var arena_state = testArena();
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const json = try fedcmJson(arena, .{ .kind = "accounts", .accounts = 2 });
+    try t.expectEqualStrings("{\"state\":\"dismissed\",\"kind\":\"accounts\",\"accounts\":2}", json);
 }
 
 test "capabilities schema: web_engine_owner enum is webdrive.Owner, drift-tested" {

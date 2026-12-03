@@ -403,6 +403,9 @@ pub const View = struct {
     /// request (`navfault.navigationRequested`), so the caller who asked
     /// for the page learns its load was interrupted and healed.
     load_retry: ?navfault.LoadErrRec = null,
+    /// A federated sign-in this driver dismissed (`ev_fedcm_dialog`): nobody is here to choose an account.
+    /// Cleared by the next started load.
+    fedcm: ?FedcmDismissed = null,
     /// SHA-256 (lowercase hex) of the ONE certificate this view may
     /// proceed on. Every other certificate error is refused; nothing is
     /// remembered engine-side either (`proto.CertDecision`). Owned.
@@ -621,6 +624,38 @@ pub const Owner = enum {
             .broker => "broker",
             .self_spawned => "self",
             .adopted => "adopted",
+        };
+    }
+};
+
+/// Who answers a page's federated sign-in (FedCM) account chooser. THE vocabulary behind the
+/// `web_federated_signin` capability fact.
+pub const FedcmPolicy = enum {
+    /// The person at the GUI's browser chooses, in that pane.
+    user,
+    /// A headless view has nobody to ask: the request is refused and reported.
+    dismissed,
+
+    pub fn name(self: FedcmPolicy) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// A federated sign-in a headless view handed back unanswered.
+pub const FedcmDismissed = struct {
+    kind: proto.FedcmKind,
+    /// How many accounts the identity provider offered.
+    accounts: u32,
+
+    /// The kind as the `federated_signin` fact spells it; a kind newer than this build reads "other".
+    pub fn kindName(self: FedcmDismissed) []const u8 {
+        return switch (self.kind) {
+            .accounts => "accounts",
+            .auto_signin => "auto_signin",
+            .confirm_login => "confirm_login",
+            .failed => "failed",
+            .login_abandoned => "login_abandoned",
+            _ => "other",
         };
     }
 };
@@ -3424,6 +3459,7 @@ pub const Engine = struct {
     /// The one rule for when the records stop describing the view.
     fn loadStarted(self: *Engine, v: *View, url: []const u8) void {
         navfault.loadStarted(self.gpa, &v.cert, &v.load_error, url);
+        v.fedcm = null;
     }
 
     /// Let ONE certificate through on this view, by fingerprint. Set
@@ -4950,6 +4986,16 @@ pub const Engine = struct {
                     self.send(proto.CertDecision{ .view = ev.view, .proceed = if (accept) 1 else 0 }) catch {};
                 }
             },
+            .ev_fedcm_dialog => {
+                // The helper HOLDS the page's sign-in until somebody
+                // chooses an account, and nobody is here to choose:
+                // hand it back, so the page is refused instead of left
+                // waiting, and keep what was asked for the caller.
+                const ev = proto.EvFedcmDialog.decodeAlloc(frame.payload, self.gpa) catch return;
+                defer self.gpa.free(ev.accounts);
+                if (self.findView(ev.view)) |v| v.fedcm = .{ .kind = @enumFromInt(ev.kind), .accounts = @intCast(ev.accounts.len) };
+                self.send(proto.FedcmDecision{ .view = ev.view, .dialog = ev.dialog, .action = @intFromEnum(proto.FedcmAct.dismiss), .account = 0 }) catch {};
+            },
             .ev_route_refused => {
                 // Fail closed: the helper will open nothing, so let it go
                 // and say why; the next call starts a fresh one, which
@@ -6390,6 +6436,40 @@ test "ev_load_retry is kept through the retried load's start and cleared by the 
     try p.eng.navigate(v.id, "https://b.test/");
     try std.testing.expect(v.load_retry == null);
     _ = p.drain(&buf);
+}
+
+test "ev_fedcm_dialog is answered: a headless view dismisses the account chooser and records what was asked" {
+    const gpa = std.testing.allocator;
+    var p = try Pair.init(gpa);
+    defer p.deinit();
+    var buf: [8192]u8 = undefined;
+
+    const v = try p.eng.openViewIn("https://rp.test/", 800, 600, .default, null);
+    _ = p.drain(&buf);
+    const accounts = [_]proto.FedcmAccount{
+        .{ .name = "Alice", .email = "alice@idp.test", .given_name = "", .picture_url = "", .idp = "https://idp.test/c.json", .terms_url = "", .privacy_url = "", .flags = proto.fedcm_account_new },
+        .{ .name = "Bob", .email = "bob@idp.test", .given_name = "", .picture_url = "", .idp = "https://idp.test/c.json", .terms_url = "", .privacy_url = "", .flags = 0 },
+    };
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(gpa);
+    try proto.encodePayload(gpa, &payload, proto.EvFedcmDialog{
+        .view = v.id,
+        .dialog = 41,
+        .kind = @intFromEnum(proto.FedcmKind.accounts),
+        .title = "Sign in to rp.test",
+        .subtitle = "",
+        .accounts = &accounts,
+    });
+    p.eng.dispatch(.{ .tag = .ev_fedcm_dialog, .payload = payload.items });
+    // Never a select: nobody chose, so no account may be signed in.
+    const answer = frameOf(proto.FedcmDecision, p.drain(&buf)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(v.id, answer.view);
+    try std.testing.expectEqual(@as(u32, 41), answer.dialog);
+    try std.testing.expectEqual(@intFromEnum(proto.FedcmAct.dismiss), answer.action);
+    try std.testing.expectEqual(proto.FedcmKind.accounts, v.fedcm.?.kind);
+    try std.testing.expectEqual(@as(u32, 2), v.fedcm.?.accounts);
+    try std.testing.expectEqualStrings("accounts", v.fedcm.?.kindName());
+    try std.testing.expectEqualStrings("other", (FedcmDismissed{ .kind = @enumFromInt(99), .accounts = 0 }).kindName());
 }
 
 test "ev_cert_error is answered: refused by default, accepted only for the named fingerprint" {

@@ -471,6 +471,14 @@ pub fn capabilitiesTool(arena: std.mem.Allocator, backend: Backend) ![]const u8 
             "certificate errors: the user's interstitial decides"
         else
             "certificate errors fail closed in headless views; web_open accept_cert trusts one fingerprint for one view");
+        // Federated sign-in (FedCM): who answers the page's account chooser.
+        if (@import("mcp_web.zig").fedcmCapability(gui_web)) |who| {
+            try res.fact("web_federated_signin", who.name());
+            try res.text(if (who == .user)
+                "federated sign-in (FedCM): the user chooses the account in the browser pane"
+            else
+                "federated sign-in (FedCM) is dismissed in headless views (nobody to choose an account); the view reports it as federated_signin");
+        }
         if (profiles.store.len > 0) try res.fact("web_profile_store", profiles.store);
         try res.fact("web_profile_save", @import("mcp_web.zig").profileSaveCapability());
         try verdicts.add(arena, "named profiles", profiles.available);
