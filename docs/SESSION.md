@@ -24111,3 +24111,29 @@ stale (smoke-web stage 22r, which now asserts 0 of each). An older helper, or an
 than `painted`, keeps the old grace; results say which with `repainted` (and a text note when
 false), `capabilities` reports `web_screenshot_repaint`. `frameAfter` and the GUI capture
 path never had the wait and are unchanged.
+
+## 2026-12-03: federated sign-in (FedCM) works, and no longer crashes the browser
+
+Clicking Sign in on a site that uses `navigator.credentials.get({identity})` killed
+`sketerm-webengine` (and with it every tab): an Alloy windowless view has no Chrome window,
+and Chrome's account chooser dereferenced that null window (CEF 158.0.6,
+`IdentityDialogController::ShowLoadingDialog`; CEF issue 4373). The stock engine has no C API
+for the chooser, so sketerm now draws it itself. The helper starts with
+`--use-fake-ui-for-fedcm` (no value: Chromium's content-layer controller, which shows nothing
+and selects nothing) and enables the `FedCm` DevTools domain on every page view
+(`web/cefhost/fedcm.zig`); new wire frames `ev_fedcm_dialog` (0x59), `fedcm_decision` (0x5A)
+and `ev_fedcm_closed` (0x5B), capability `fedcm`, carry the account list to the view's owner
+and one answer back. The GUI shows a strip above the page (`ui/webface/fedcm.zig`): the
+provider's accounts as rows, the disclosure and the site's policy links for a first-time
+account, "Signing in as ..." for a returning one, Continue when the provider wants a sign-in
+first. The provider's own sign-in page opens as a page popup (the engine asks through
+`on_open_urlfrom_tab`, which CEF would otherwise load over the asking page and then close)
+and the helper closes it when the account list arrives. Chromium keeps every fetch and the
+token. Nothing selects an account without that answer: an unanswered request waits until its
+page navigates, a headless view dismisses and reports `federated_signin`
+(`capabilities.web_federated_signin`), an observer is neither told nor heard, and the
+untrusted helper has no FedCM at all. Not supported: a provider that completes the sign-in
+from inside its popup (`IdentityProvider.resolve()`), and a sign-in popup closed unanswered
+can only be reopened or ended by reloading, which the strip offers. smoke-web stage fc drives
+all of it against the system engine with a loopback relying party and provider; stage dt
+confirms the always-attached agent is not visible to a DevTools detector (0.89x and 1.00x in two runs, 0us).
