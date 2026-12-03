@@ -35,6 +35,7 @@ const a11ynode = @import("smoke/a11ynode.zig");
 const mcp_registry = @import("ipc/mcp_registry.zig");
 const ctlsock = @import("smoke/ctlsock.zig");
 const tcpserver = @import("smoke/tcpserver.zig");
+const FedcmFixture = @import("smoke/fedcm_fixture.zig").FedcmFixture;
 const editorlang_stage = @import("smoke/editorlang.zig");
 const editorops_stage = @import("smoke/editorops.zig");
 const rigwin = @import("smoke/rigwin.zig");
@@ -1263,6 +1264,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         teardown();
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_E2E_WEB_FEDCM_ONLY") != null) {
+        const app = drive orelse return fail("focused web sign-in smoke has no display driver");
+        if (!have_web_action) return fail("focused web sign-in smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
+        if (app.windows.items.len == 0) return fail("focused web sign-in smoke lost its window");
+        app.focusWindow(mainWin(app).id) catch return fail("focused web sign-in smoke could not focus the window");
+        if (webFedcmStage(allocator, app, sock_path)) |why| return failMsg(why);
+        say("web federated sign-in: focused provider-popup, account-strip, chosen-account and cancel stage passed");
+        teardown();
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_E2E_WEB_SCREEN_ONLY") != null) {
         const app = drive orelse return fail("focused web screen smoke has no display driver");
         if (!have_web_action) return fail("focused web screen smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
@@ -1461,6 +1472,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
             if (webPopupStage(allocator, app, sock_path)) |why| return failMsg(why);
             say("web popups: a popup-shaped open became a ~500x600 toplevel and no tab, its window.close() took the toplevel down with no shell left, a featureless open became a tab that closed itself, and a user-opened page could not close its own tab");
+
+            if (webFedcmStage(allocator, app, sock_path)) |why| return failMsg(why);
+            say("web federated sign-in: a click on Sign in opened and closed the provider's popup, the account strip listed both accounts, a click on one signed the ORIGINAL page in with it, and Cancel refused the next request");
 
             if (webScreenStage(allocator, app, sock_path)) |why| return failMsg(why);
             say("web screen: a page in a web tab saw the display's 1920x1080 output as screen and avail, its toplevel as outer (larger than the viewport) and the window at the output's origin");
@@ -6949,6 +6963,112 @@ fn webScreenStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]co
     }
     if (!matched) return "outerWidth/outerHeight match no toplevel's window geometry";
     return null;
+}
+
+/// Click the page's magenta sign-in button until its handler has run (the title leaves `idle`); a click sent
+/// before the document is hit-testable is dropped.
+fn fedcmClick(allocator: std.mem.Allocator, sock: [:0]const u8, app: *appdrive.App, win: u32, pane: u32, idle: []const u8) bool {
+    var attempt: u32 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        const at = waitPageColor(app, win, .magenta, 5_000) orelse return false;
+        app.clickEx(win, at.x, at.y, 1, 100, 1) catch return false;
+        var waited: u32 = 0;
+        while (waited < 2_000) : (waited += 200) {
+            pumpFor(app, 200);
+            if (!webPaneTitled(allocator, sock, pane, idle)) return true;
+        }
+    }
+    return false;
+}
+
+/// Federated sign-in (FedCM) on the real GUI, with a loopback relying party and identity provider: a seat
+/// click on the page's Sign in opens the provider's sign-in page as a popup, which goes away again once the
+/// provider knows the user; the account strip then lists both accounts in the pane's own chrome, a seat click
+/// on one signs the ORIGINAL page in with exactly that account, and Cancel on the next request refuses it.
+fn webFedcmStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8) ?[]const u8 {
+    if (!@import("util/ocr.zig").available()) return "the web sign-in stage requires tesseract (it clicks the account strip by its text)";
+    _ = app.drainLive(1_000);
+    var known_buf: [16]u32 = undefined;
+    const known = known_buf[0..knownToplevels(app, &known_buf)];
+    var fx = FedcmFixture{};
+    if (!fx.start()) return "the sign-in fixture did not start";
+    defer fx.shutdown();
+
+    var req_buf: [256]u8 = undefined;
+    const open_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"web-open\",\"target\":\"tab\",\"data\":\"http://localhost:{d}/\"}}\n", .{fx.rp.port}) catch return "web-open request";
+    const opened = roundtrip(allocator, sock, open_req) orelse return "opening the relying party failed";
+    defer allocator.free(opened);
+    if (std.mem.indexOf(u8, opened, "\"ok\":true") == null) return "the relying party page was rejected";
+    const pane = parseNumAfter(opened, "\"pane\":") orelse return "the relying party reply named no pane";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "fc:ready", 30_000)) return "the relying party never loaded in the GUI";
+
+    var gui_win: u32 = 0;
+    {
+        var waited: u32 = 0;
+        while (gui_win == 0 and waited < 20_000) : (waited += 200) {
+            for (known) |id| if (findPageColor(app, id, .magenta) != null) {
+                gui_win = id;
+                break;
+            };
+            if (gui_win == 0) pumpFor(app, 200);
+        }
+    }
+    if (gui_win == 0) {
+        for (known) |id| if (app.screenshotPng(id, 1024, null, 0)) |shot| {
+            defer allocator.free(shot.png);
+            writePng("/tmp/sketerm-e2e-webfedcm-fail.png", shot.png);
+        } else |_| {};
+        return "the relying party never painted its sign-in button in any toplevel (see /tmp/sketerm-e2e-webfedcm-fail.png)";
+    }
+    app.focusWindow(gui_win) catch return "focusing the relying party's window failed";
+
+    // 1. Signed out of the provider: its sign-in page opens, signs the user in, and is taken down again.
+    if (!fedcmClick(allocator, sock, app, gui_win, pane, "fc:ready")) return "a seat click on Sign in never reached the page";
+    {
+        var waited: u32 = 0;
+        while (fx.login_hits.load(.acquire) == 0 and waited < 20_000) : (waited += 200) pumpFor(app, 200);
+    }
+    if (fx.login_hits.load(.acquire) == 0) return "the provider's sign-in page was never opened";
+    // 2. The strip lists the accounts; nothing is signed in until one is clicked.
+    if (!clickOcrWordScaled(allocator, app, gui_win, "Bob", 1, 30_000)) {
+        if (app.screenshotPng(gui_win, 1024, null, 0)) |shot| {
+            defer allocator.free(shot.png);
+            writePng("/tmp/sketerm-e2e-webfedcm-fail.png", shot.png);
+        } else |_| {}
+        return "the account strip never showed the provider's second account (see /tmp/sketerm-e2e-webfedcm-fail.png)";
+    }
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "fc:token:tok-acc-bob", 20_000)) {
+        if (webPaneTitled(allocator, sock, pane, "fc:token:")) return "the page was signed in with an account other than the one clicked";
+        return "clicking an account did not sign the original page in";
+    }
+    {
+        var waited: u32 = 0;
+        while (hasToplevelOtherThan(app, known) != null and waited < 10_000) : (waited += 200) pumpFor(app, 200);
+    }
+    if (hasToplevelOtherThan(app, known) != null) return "the provider's sign-in popup was left open after the sign-in";
+    pumpFor(app, 500);
+    if (ocrWordCenter(allocator, app, gui_win, "Alice") != null) return "the account strip stayed up after its answer";
+
+    // 3. The same page asks again and the person cancels: refused, nobody signed in.
+    const asserted = fx.assert_hits.load(.acquire);
+    const set = webEval(allocator, sock, pane, "med='required'", 5_000) orelse return "setting the request's mediation never answered";
+    allocator.free(set);
+    if (!fedcmClick(allocator, sock, app, gui_win, pane, "fc:token:")) return "the second seat click on Sign in never reached the page";
+    if (ocrWordCenter(allocator, app, gui_win, "Alice") == null and !waitOcrWord(allocator, app, gui_win, "Alice", 20_000)) return "the account strip did not come back for the second request";
+    if (!clickOcrWordScaled(allocator, app, gui_win, "Cancel", 1, 20_000)) return "the account strip has no Cancel to click";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "fc:err:", 30_000)) return "Cancel did not refuse the page's request";
+    if (fx.assert_hits.load(.acquire) != asserted) return "a cancelled request still fetched a token";
+    if (fx.bare_hits.load(.acquire) != 0) return "a provider endpoint was fetched outside the engine's own sign-in requests";
+    return null;
+}
+
+fn waitOcrWord(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, needle: []const u8, timeout_ms: i64) bool {
+    const deadline = clock.nowMs() + timeout_ms;
+    while (clock.nowMs() < deadline) {
+        if (ocrWordCenter(allocator, app, win_id, needle) != null) return true;
+        pumpFor(app, 300);
+    }
+    return false;
 }
 
 /// Popups the way a browser does them, on the real GUI: a page's

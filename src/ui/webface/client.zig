@@ -1112,6 +1112,20 @@ pub const Client = struct {
                 const ev = proto.decode(proto.EvPermission, frame.payload) catch return;
                 if (self.findFace(ev.view)) |face| face.onPermission(ev);
             },
+            .ev_fedcm_dialog => {
+                const ev = proto.EvFedcmDialog.decodeAlloc(frame.payload, self.gpa) catch return;
+                defer self.gpa.free(ev.accounts);
+                if (self.findFace(ev.view)) |face| {
+                    face.onFedcmDialog(ev);
+                } else {
+                    // Nobody to ask: hand the request back instead of leaving the page waiting.
+                    self.post(proto.FedcmDecision{ .view = ev.view, .dialog = ev.dialog, .action = @intFromEnum(proto.FedcmAct.dismiss), .account = 0 });
+                }
+            },
+            .ev_fedcm_closed => {
+                const ev = proto.decode(proto.EvFedcmClosed, frame.payload) catch return;
+                if (self.findFace(ev.view)) |face| face.onFedcmClosed(ev);
+            },
             .ev_find_result => {
                 const ev = proto.decode(proto.EvFindResult, frame.payload) catch return;
                 if (self.findFace(ev.view)) |face| face.onFindResult(ev);

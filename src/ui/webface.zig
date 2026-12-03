@@ -204,8 +204,16 @@
 //!   `getPermissionHandler` in `src/web/cefhost.zig` and smoke-web
 //!   stage 22g, which fails the day that changes.
 //!
-//! A helper that advertises neither capability sends neither event, so
-//! it behaves exactly as it did before both existed.
+//! - A federated sign-in (`ev_fedcm_dialog`, capability "fedcm") raises
+//!   the same kind of strip, listing the accounts the identity provider
+//!   offers for THIS request (`webface/fedcm.zig`). One row is one
+//!   answer for one dialog; nothing is remembered and nothing persisted,
+//!   and the token never leaves the engine. The provider's own sign-in
+//!   page arrives as an ordinary page popup, which the helper closes
+//!   again once the account list is up.
+//!
+//! A helper that advertises none of these capabilities sends none of the
+//! events, so it behaves exactly as it did before they existed.
 
 const std = @import("std");
 const wf_print = @import("webface/print.zig");
@@ -221,6 +229,7 @@ const wf_frames = @import("webface/frames.zig");
 const wf_screen = @import("webface/screen.zig");
 const wf_store = @import("webface/store.zig");
 const wf_prompts = @import("webface/prompts.zig");
+const wf_fedcm = @import("webface/fedcm.zig");
 const wf_menus = @import("webface/menus.zig");
 const wf_dl = @import("webface/downloads.zig");
 const wf_client = @import("webface/client.zig");
@@ -930,6 +939,13 @@ const WEBFACE_CSS =
     \\.sketerm-web-interstitial .detail { color: #e0c8c8; font-family: monospace; font-size: 0.9em; }
     \\.sketerm-web-permbar { background: #303030; color: #ffffff; padding: 6px; }
     \\.sketerm-web-permbar label { color: #ffffff; }
+    \\.sketerm-web-fedcm { background: #303030; color: #ffffff; padding: 8px; }
+    \\.sketerm-web-fedcm label { color: #ffffff; }
+    \\.sketerm-web-fedcm label.who { font-weight: bold; }
+    \\.sketerm-web-fedcm label.sub { color: #c8c8c8; font-size: 0.9em; }
+    \\.sketerm-web-fedcm list { background: transparent; }
+    \\.sketerm-web-fedcm row { padding: 6px; border-radius: 6px; }
+    \\.sketerm-web-fedcm row:hover { background: #454545; }
     \\.sketerm-web-dlstrip { background: @headerbar_bg_color; padding: 3px 6px; }
     \\.sketerm-web-dlrow progressbar { min-width: 120px; }
 ;
@@ -1119,7 +1135,7 @@ pub const WebFace = struct {
     /// freed face. Count the `track` calls in `buildUi`,
     /// `buildCertOverlay`, `buildFindBar` and `wireInput` before
     /// shrinking it.
-    signal_objs: [32]?*c.GObject = @splat(null),
+    signal_objs: [48]?*c.GObject = @splat(null),
     signal_count: usize = 0,
 
     /// Refcounted read-only mapping of the helper's frame memfd. Each
@@ -1246,6 +1262,8 @@ pub const WebFace = struct {
     /// first; the banner shows `[0]`. Bounded by the helper, which holds
     /// at most four per view.
     perm_queue: std.ArrayList(PermPrompt) = .empty,
+    /// The federated sign-in strip and the dialog it shows (`webface/fedcm.zig`).
+    fedcm: wf_fedcm.State = .{},
     /// Decisions this face remembers for the rest of its life, keyed on
     /// (origin, permission bits). In-process only — persistence belongs
     /// to whatever `SiteSettingSink` is set.
@@ -1894,6 +1912,7 @@ pub const WebFace = struct {
         // view, so nothing is answered here — only freed.
         for (self.perm_queue.items) |p| self.allocator.free(p.origin);
         self.perm_queue.deinit(self.allocator);
+        self.deinitFedcm();
         for (self.site_settings.items) |s| self.allocator.free(s.origin);
         self.site_settings.deinit(self.allocator);
         if (self.nav_origin) |o| self.allocator.free(o);
@@ -2311,7 +2330,7 @@ pub const WebFace = struct {
 
     // ---- UI ---------------------------------------------------------
 
-    fn track(self: *WebFace, obj: anytype) void {
+    pub fn track(self: *WebFace, obj: anytype) void {
         if (self.signal_count >= self.signal_objs.len) return;
         self.signal_objs[self.signal_count] = @ptrCast(@alignCast(obj));
         self.signal_count += 1;
@@ -2466,6 +2485,8 @@ pub const WebFace = struct {
         c.gtk_box_append(@ptrCast(self.perm_bar), block_btn);
         c.gtk_widget_set_visible(self.perm_bar, 0);
         c.gtk_box_append(@ptrCast(self.root_box), self.perm_bar);
+        // Same construction, same reason: choosing an account is the page's own business, not the window's.
+        wf_fedcm.build(self);
 
         // Find-in-page bar (Ctrl+F), hidden until opened. Same toolbar
         // styling as the address bar above it.
@@ -2756,6 +2777,7 @@ pub const WebFace = struct {
         self.reader_guards.resetEpoch();
         self.exitReader();
         self.clearPermPrompts();
+        self.clearFedcm();
         self.dropMap();
         if (self.actions) |a| a.helperGone();
         old.unregister(self);
@@ -3198,6 +3220,11 @@ pub const WebFace = struct {
     pub const clearPermPrompts = wf_prompts.clearPermPrompts;
     pub const onPermAllow = wf_prompts.onPermAllow;
     pub const onPermBlock = wf_prompts.onPermBlock;
+    pub const onFedcmDialog = wf_fedcm.onFedcmDialog;
+    pub const onFedcmClosed = wf_fedcm.onFedcmClosed;
+    pub const answerFedcm = wf_fedcm.answerFedcm;
+    pub const clearFedcm = wf_fedcm.clearFedcm;
+    pub const deinitFedcm = wf_fedcm.deinitFedcm;
     pub fn onCursor(self: *WebFace, cursor: u8) void {
         if (self.widgets_dead) return;
         const name: [*:0]const u8 = switch (@as(proto.Cursor, @enumFromInt(cursor))) {
@@ -4005,7 +4032,7 @@ fn normalizeUrl(buf: []u8, spec: []const u8) ?[]const u8 {
 
 /// Host part of a url for a message that names a site. Falls back to
 /// the whole string, which is still better than naming nothing.
-fn hostOf(url: []const u8) []const u8 {
+pub fn hostOf(url: []const u8) []const u8 {
     return urlhost.hostOf(url, urlhost.prose);
 }
 
