@@ -511,6 +511,21 @@ fn listHeadless(arena: std.mem.Allocator, family: Family) ![]const u8 {
     return res.finish();
 }
 
+/// A TUI can paint literal spaces all the way to the right margin. Drop
+/// that padding from the MCP snapshot, keeping row breaks and columns.
+fn trimScreenPadding(arena: std.mem.Allocator, screen: []const u8) ![]const u8 {
+    const body = std.mem.trimEnd(u8, screen, " ");
+    if (std.mem.indexOf(u8, body, " \n") == null) return body;
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var rows = std.mem.splitScalar(u8, body, '\n');
+    while (rows.next()) |row| {
+        try out.writer.writeAll(std.mem.trimEnd(u8, row, " "));
+        if (rows.index != null) try out.writer.writeByte('\n');
+    }
+    return out.written();
+}
+
 /// read_screen / term_read.
 pub fn readScreen(arena: std.mem.Allocator, family: Family, backend: ?Backend, args: std.json.Value) ![]const u8 {
     const target = switch (Target.resolve(family, backend, args)) {
@@ -539,7 +554,7 @@ pub fn readScreen(arena: std.mem.Allocator, family: Family, backend: ?Backend, a
         .fail => |f| return failRes(arena, f),
     };
     const txt = switch (target.text(arena, scrollback)) {
-        .ok => |v| v,
+        .ok => |v| try trimScreenPadding(arena, v),
         .fail => |f| return failRes(arena, f),
     };
     const ex = target.exited();
