@@ -243,6 +243,8 @@ Installer makepkg passthrough is deliberately an allowlist, not makepkg's full C
 
 `dist/stage.sh` is the single implementation of version derivation (`sketerm_pkgver`), the build recipe (`sketerm_build`) and the package content (`sketerm_stage`), used by both `PKGBUILD` and the dpkg/plain paths — each caller is one line, and `dist/test-install.sh` asserts the two backends still agree. Only the CEF paths differ: `install.sh` passes the probed `$CEF_INCLUDE`/`$CEF_LIB`, while `PKGBUILD` passes the distro locations as literals so the Arch package cannot be redirected by the caller's environment. GUI packages therefore stage the same five identities, icons, portal files, and shared assets. Non-Arch paths also build and package `sketerm-webengine` when `CEF_INCLUDE` and `CEF_LIB` identify a system CEF header/runtime pair (defaults `/usr/include/cef` and `/usr/lib/cef`); without one, the browser identity still ships but the installer warns explicitly that the helper is omitted. On dpkg hosts, `--deps` installs GUI development packages before the eligibility probe for GUI/auto mode. Without `--deps`, `--gui-only` fails on missing/old dependencies and auto mode degrades to mux-only with a warning.
 
+The GitHub release asset, a headless browser-server bundle for Docker images, is built by `dist/headless/build.sh` from HEAD in a pinned container; `docs/release.md` is how a release is cut.
+
 ```bash
 git config filter.pkgver.clean  "sed -E 's/^pkgver=.*/pkgver=0.0.0/'"
 git config filter.pkgver.smudge cat

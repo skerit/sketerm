@@ -131,11 +131,16 @@ sketerm_portable_artifact_name() {
     esac
 }
 
-# The one derivation of the semver whose one source of truth is .version in
-# build.zig.zon. A non-git tree (release tarball) simply has no .r<n>.g<sha>.
+# The semver alone; its one source of truth is .version in build.zig.zon.
+sketerm_semver() {
+    grep -m1 '\.version' "$1/build.zig.zon" | sed -E 's/.*"([^"]+)".*/\1/'
+}
+
+# The one derivation of the package version. A non-git tree (release
+# tarball) simply has no .r<n>.g<sha>.
 sketerm_pkgver() {
     local root=$1 ver
-    ver=$(grep -m1 '\.version' "$root/build.zig.zon" | sed -E 's/.*"([^"]+)".*/\1/')
+    ver=$(sketerm_semver "$root")
     if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         printf '%s.r%s.g%s' "$ver" \
             "$(git -C "$root" rev-list --count HEAD)" \

@@ -1,0 +1,52 @@
+Sketerm @VERSION@ headless browser server, linux x86_64
+=======================================================
+
+Built from commit @COMMIT@ (stamp @STAMP@) of
+https://github.com/skerit/sketerm, which also holds the source.
+
+This is Sketerm's MCP server without the GUI: terminals, headless GUI apps,
+files, and a headless Chromium (CEF) browser that can open pages, drive them
+and print them to PDF. It speaks MCP over stdio.
+
+Contents
+  bin/sketerm-mcp        the MCP server
+  bin/sketerm            symlink to sketerm-mcp
+  bin/sketerm-mux        the session daemon sketerm-mcp starts (static musl)
+  bin/sketerm-webengine  the CEF browser helper sketerm-mcp starts
+  cef/                   the CEF runtime (libcef.so stripped, no chrome-sandbox)
+  share/                 shell integration for the terminal tools
+  LICENSE                Sketerm's license (GPL-3.0-or-later)
+  licenses/              CEF, Chromium credits, zstd and musl notices
+
+Install
+  The bundle must live at /opt/sketerm: sketerm-webengine finds libcef.so
+  through an absolute path set at build time.
+
+    tar -xzf sketerm-headless-@VERSION@-linux-x86_64.tar.gz -C /opt
+    ln -s /opt/sketerm/bin/sketerm-mcp /usr/local/bin/sketerm
+
+Run
+    sketerm mcp --structured --tools browser,core
+  or, without the symlink,
+    /opt/sketerm/bin/sketerm-mcp mcp --structured --tools browser,core
+
+  HOME must be writable (profiles, the daemon's state).
+
+Runtime packages (Ubuntu 24.04)
+  The libraries libcef.so and sketerm-webengine link:
+    libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64
+    libcairo2 libcups2t64 libdbus-1-3 libgbm1 libglib2.0-0t64 libnspr4 libnss3
+    libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6
+    libxfixes3 libxkbcommon0 libxrandr2
+  Fonts (fonts-liberation is metric-compatible with Arial, Times, Courier):
+    fontconfig fonts-dejavu-core fonts-liberation
+  For untrusted views, whose network broker dlopens libcurl.so.4:
+    libcurl4t64 ca-certificates
+  sketerm-mux is static and sketerm-mcp needs only glibc 2.36 or newer.
+
+Sandbox
+  Pages render without Chromium's sandbox unless a view is opened untrusted
+  (web_open policy.untrusted). Untrusted renderers use Chromium's namespace
+  sandbox, which needs unprivileged user namespaces. The untrusted helper
+  sets NO_NEW_PRIVS, which rules out the setuid chrome-sandbox, so that is
+  not shipped.
