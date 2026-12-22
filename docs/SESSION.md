@@ -24227,3 +24227,34 @@ is `zig fmt`-clean under 0.16.
   With and browser history. GTK's `search-changed` comes 150 ms late, so the palette ran the top
   row of the old list. A list that filters in memory connects `changed`.
 - Escape in the History window's search clears it, then closes the window; it did nothing.
+
+## 2026-12-22: drives in the sidebar, and what the logs of real use showed
+
+- Files: the sidebar's Devices section lists drives instead of mount paths, live. A stick shows
+  up when plugged in (KDE does not mount it by itself, which is why nothing happened), a click
+  mounts and opens it or asks its passphrase, eject unmounts every volume, locks and powers off.
+  UDisks2 over the system bus (`src/ui/drivewatch.zig`), rules in `src/filebrowser/drives.zig`,
+  the mount table without it. `zig build smoke-drives` plugs a fake stick into a fake UDisks2.
+- An idle session's worker wakes every 5 s instead of twice a second (`Daemon.restMs`); with 26
+  quiet sessions that was 45 wake-ups a second. The previous entry's audit had listed this and it
+  was not done then.
+- Icons: a theme whose `icon-theme.cache` lists files it does not have showed broken images for
+  every `.js` file, in the Disk Usage list and in the terminal's menus. `iconload` now tries a
+  file type's other icon names and Adwaita, the palette's own copy of that rule is gone, and one
+  line on stderr names the file and the command that repairs the theme. smoke-e2e runs its GUI
+  under such a theme (`SKETERM_SMOKE_E2E_ICONS_ONLY` for that alone).
+- Files: Disk Usage fits a narrow pane. It asked for 654 px whatever it got, so a split showed no
+  sizes; below 700 it drops the treemap, below 600 the Contents column.
+- `sketerm <word>` with an unknown word says so and exits 2 instead of opening a terminal window
+  (`src/cmdword.zig`). An assistant app configured with `args = ["mcp --log DIR"]`, one string,
+  opened a window each time it looked for the MCP server.
+- Rigs: smoke-mcp's headful audit accepts the two limits that need a patched CEF (no keyboard
+  layout map, no EyeDropper) by their exact values, so the rig can be green; anything else still
+  fails. Its `doctor` runs no longer attach to the sessions of whoever runs the rig
+  (`SKETERM_DOCTOR_UNDER`). The rigs that fork a broker no longer read the user's settings or
+  write to their log (`muxrig.leaveUserHomes`), and a passing rig removes its folder in /tmp.
+- Daemon: deleting a session's private folders never crosses into a mounted file system
+  (`pathz.removeTree`, `dirsweep`). An app's private bus starts gvfsd, which mounts `gvfs` in that
+  folder; a teardown that ran while it was still mounted could have deleted files on a share the
+  app had open, and otherwise left an empty `a11y-w<pid>` folder behind for every app session.
+  `Hub.deinit` waits for the unmount, at most a second; smoke-mux checks that no folder stays.
