@@ -566,9 +566,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // shell on <host> as a tab in the running window. Sugar for
     // `sketerm mux [udp:|ssh:]<host> new`. Bare hosts automatically
     // probe UDP then fall back to SSH; -u forces encrypted UDP.
-    if (argv.len >= 3 and std.mem.eql(u8, std.mem.span(argv[1]), "ssh")) {
-        const use_udp = std.mem.eql(u8, std.mem.span(argv[2]), "-u");
-        if (use_udp and argv.len < 4) return 2;
+    if (argv.len >= 2 and std.mem.eql(u8, std.mem.span(argv[1]), "ssh")) {
+        const use_udp = argv.len >= 3 and std.mem.eql(u8, std.mem.span(argv[2]), "-u");
+        if (argv.len < @as(usize, if (use_udp) 4 else 3)) {
+            _ = c.fputs("usage: sketerm ssh [-u] <host>\n", platform.stderr());
+            return 2;
+        }
         var host_raw: []const u8 = std.mem.span(argv[if (use_udp) 3 else 2]);
         // [domain.<name>] resolution: a bare name from config.conf
         // expands to its host (transport prefix included).
@@ -702,6 +705,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         g_app.mode = .web;
         g_app.web_request = req;
         Window.setWebIdentity();
+    }
+
+    // Before anything starts: a word nothing above answered would open a
+    // terminal window and say nothing.
+    if (g_app.mode == .terminal and argv.len >= 2) {
+        const cmdword = @import("cmdword.zig");
+        if (cmdword.check(std.mem.span(argv[1]))) |stray| {
+            var msg: [512]u8 = undefined;
+            _ = c.fputs(cmdword.message(&msg, stray).ptr, platform.stderr());
+            return 2;
+        }
     }
 
     // A leftover local daemon from before a binary upgrade keeps
