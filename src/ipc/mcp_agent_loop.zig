@@ -136,7 +136,7 @@ fn screenNeedsTick(e: *const screen_source.Engine) bool {
     if (e.exited or e.disconnected) return false;
     // Idle with background tasks needs no ticks: their line changing is
     // output, and the cap is a deadline (`backgroundDueIn`).
-    return !e.ready or e.end_pending or e.lone_bell or e.retry_since_ms != null or (e.state != .idle and e.state != .waiting_background);
+    return !e.ready or e.held != null or e.end_pending or e.lone_bell or e.retry_since_ms != null or (e.state != .idle and e.state != .waiting_background);
 }
 
 /// Read every agent's sources and deliver waiter wake-ups. Never blocks:

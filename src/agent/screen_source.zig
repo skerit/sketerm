@@ -53,6 +53,9 @@ pub const Turn = struct {
 
 /// Wait this long after a retrying error first shows before surfacing it.
 pub const RETRY_SURFACE_MS: i64 = vocab.ErrorClass.retrying.surfaceAfterMs();
+/// Longest an open synchronized update holds back reading: far more than
+/// a redraw takes, since a half-drawn screen can read as a finished turn.
+const SYNC_HOLD_MS: i64 = 2_000;
 /// Consecutive records an earlier job holds that make a stretch of a turn
 /// a redraw of that job rather than a repeat (`Engine.knownRuns`).
 const KNOWN_RUN = 3;
@@ -129,6 +132,8 @@ pub const Engine = struct {
     interaction: ?Interaction = null,
     /// Identity of the interaction a needs_input was pushed for.
     announced_interaction: ?u64 = null,
+    /// The synchronized update `feed` waits out, by its serial.
+    held: ?struct { serial: u32, since_ms: i64 } = null,
     /// The `now_ms` of the evaluation in progress.
     clock_ms: i64 = 0,
     /// `class \x00 text` of errors already pushed this turn; owned.
@@ -178,9 +183,7 @@ pub const Engine = struct {
     /// Observe the screen after a batch of events was applied to it.
     pub fn feed(self: *Engine, screen: *const Screen, now_ms: i64) !void {
         if (self.exited) return;
-        // Inside a synchronized-output update the app has not finished
-        // drawing; the batch that closes it feeds again.
-        if (screen.sync_output) return;
+        if (self.holds(screen, now_ms)) return;
         if (self.disconnected) {
             self.disconnected = false;
             _ = try self.queue.push(now_ms, .connection_restored, null, "the connection to the agent's session is back", "");
@@ -190,6 +193,19 @@ pub const Engine = struct {
         try self.readRows(screen, now_ms);
         self.title_busy = titleBusy(self.sc, screen.last_title);
         try self.evaluate(now_ms);
+    }
+
+    /// Whether to wait with reading `screen`: inside a synchronized-output
+    /// update the app has not finished drawing. An app that hangs in one
+    /// is read as it stands, or its agent would never report again.
+    fn holds(self: *Engine, screen: *const Screen, now_ms: i64) bool {
+        if (!screen.sync_output) {
+            self.held = null;
+            return false;
+        }
+        if (self.held) |h| if (h.serial == screen.sync_serial) return now_ms - h.since_ms < SYNC_HOLD_MS;
+        self.held = .{ .serial = screen.sync_serial, .since_ms = now_ms };
+        return true;
     }
 
     /// Time passed without new output.
@@ -1292,6 +1308,32 @@ test "a turn: prompt, streamed answer, OSC 133 end, footer; done once with the f
     try t.expectEqualStrings("Hello\nthere, friend.", done.text);
     try rig.engine.tick(9000);
     try t.expectEqual(@as(usize, 1), countKind(&rig.engine, .done));
+}
+
+test "an app that hangs inside a synchronized update is read after a while" {
+    var rig: Rig = undefined;
+    try rig.init(80, 24);
+    defer rig.deinit();
+    rig.write("\x1b]0;\xe2\x9c\xb3 Claude Code\x07banner\r\n" ++ live);
+    try rig.feed(0);
+    try rig.engine.tick(1000);
+    try t.expectEqual(vocab.State.idle, rig.engine.state);
+
+    rig.write("\x1b[?2026h\x1b]133;A\x07\x1b]0;\xe2\x97\x90 Working\x07" ++ erase ++ "you: say hi\r\nPuttering\xe2\x80\xa6\r\n" ++ live);
+    try rig.feed(1100);
+    try rig.feed(1100 + SYNC_HOLD_MS - 1);
+    try t.expectEqual(vocab.State.idle, rig.engine.state);
+    try rig.feed(1100 + SYNC_HOLD_MS);
+    try t.expectEqual(vocab.State.working, rig.engine.state);
+    // The next update is waited out from its own start.
+    rig.write("\x1b[?2026l\x1b[?2026h\x1b[2K\x1b[1A" ++ erase ++ "claude: Hello\r\n" ++ live);
+    const records = rig.engine.records.items.len;
+    try rig.feed(9000);
+    try t.expect(rig.engine.held != null);
+    try t.expectEqual(records, rig.engine.records.items.len);
+    rig.write("\x1b[?2026l");
+    try rig.feed(9001);
+    try t.expect(rig.engine.held == null);
 }
 
 test "a backlog applied in one burst yields the same records and one done" {
