@@ -11,7 +11,8 @@
 //!
 //! v1 scope (docs/proposal-macos-remote-apps.md): shm only,
 //! toplevels only (popups refused), single output, integer scale 1.
-//! Frame callbacks fire at commit time.
+//! Frame callbacks fire at commit time, or on the daemon's brain at
+//! 60 per second (`pace_frames`).
 //!
 //! Input: wl_seat (v5 advertised) with pointer+keyboard. The view
 //! injects via
@@ -55,6 +56,25 @@ pub const Error = error{
 } || wire.Error;
 
 pub const Rect = struct { x: i32, y: i32, w: i32, h: i32 };
+
+/// Least time between two frames of a paced surface: the 60 Hz that
+/// wl_output.mode and wp_presentation announce, in whole milliseconds.
+pub const FRAME_MS: u32 = 16;
+
+/// Milliseconds until `due`, 0 once it has passed. The clock wraps, so a
+/// time further ahead than one frame is an old one, not a far one.
+fn frameWait(due: u32, now: u32) u32 {
+    const left = due -% now;
+    return if (left <= FRAME_MS) left else 0;
+}
+
+/// The answer to one frame request, waiting for its surface's next frame.
+const HeldFrame = struct {
+    surface: u32,
+    id: u32,
+    due_ms: u32,
+    kind: enum { callback, feedback },
+};
 
 /// `wl_region.subtract`: remove `cut` from a rect list, splitting every
 /// overlapped rect into up to four remainders. Exact, not approximate.
@@ -421,7 +441,7 @@ pub const globals = [_]Global{
     .{ .name = 16, .iface = &protocol.zwp_text_input_manager_v3, .version = 1 },
     // xdg-activation: tokens are minted freely; activate = raise.
     .{ .name = 17, .iface = &protocol.xdg_activation_v1, .version = 1 },
-    // presentation-time: feedbacks answer at commit time with the
+    // presentation-time: feedbacks answer with the frame callbacks, on the
     // brain clock (frame-callback semantics — good enough for A/V).
     .{ .name = 18, .iface = &protocol.wp_presentation, .version = 1 },
     // Accepted-inert: inhibitors are tracked objects with no effect;
@@ -576,6 +596,9 @@ pub const Surface = struct {
     release_cbs: std.ArrayList(u32) = .empty,
     /// wp_presentation_feedback ids answered at the next commit.
     feedbacks: std.ArrayList(u32) = .empty,
+    /// When this surface may be told to draw again (`now_ms` clock); null
+    /// until it was told once.
+    frame_due_ms: ?u32 = null,
     /// Initial configure sent (xdg dance).
     configured: bool = false,
     /// Double-buffered input region: set_input_region stages, the
@@ -808,6 +831,14 @@ pub const Compositor = struct {
     serial: u32 = 1,
     /// Caller-provided clock for frame-callback timestamps (ms).
     now_ms: u32 = 0,
+    /// Hold a surface's frame callbacks until `FRAME_MS` after its previous
+    /// ones. Set on the daemon's brain, whose owner then calls
+    /// `fireDueFrames`: answered at once, an app with a running animation
+    /// draws as fast as the socket allows (GTK 750 times a second for a
+    /// blinking cursor) and every viewer falls behind. A replica's answers
+    /// go nowhere, so it leaves this off.
+    pace_frames: bool = false,
+    held_frames: std.ArrayList(HeldFrame) = .empty,
     /// Set on fatal protocol error after wl_display.error went out;
     /// the caller should close the channel once out is drained.
     dead: bool = false,
@@ -1011,6 +1042,7 @@ pub const Compositor = struct {
         var sit = self.surfaces.valueIterator();
         while (sit.next()) |s| s.freeOwned(a);
         self.surfaces.deinit(a);
+        self.held_frames.deinit(a);
         self.xdg_map.deinit(a);
         self.sub_map.deinit(a);
         self.positioners.deinit(a);
@@ -2441,6 +2473,80 @@ pub const Compositor = struct {
         var b = wire.Builder.init(&buf, 1, 1); // wl_display.delete_id
         b.putUint(id);
         try self.send(try b.finish());
+    }
+
+    /// Answer the frame callbacks and presentation feedbacks a commit
+    /// carried, or hold them while the surface's next frame is not due.
+    pub fn answerFrames(self: *Compositor, sid: u32, surf: *Surface) Error!void {
+        if (surf.frame_cbs.items.len == 0 and surf.feedbacks.items.len == 0) return;
+        const due = surf.frame_due_ms orelse self.now_ms;
+        const hold = self.pace_frames and frameWait(due, self.now_ms) > 0;
+        if (!hold) surf.frame_due_ms = self.now_ms +% FRAME_MS;
+        inline for (.{ &surf.frame_cbs, &surf.feedbacks }, .{ .callback, .feedback }) |ids, kind| {
+            for (ids.items) |id| {
+                const frame = HeldFrame{ .surface = sid, .id = id, .due_ms = due, .kind = kind };
+                if (hold) {
+                    try self.held_frames.append(self.allocator, frame);
+                    // Gone from here on, as it is in every replica of this
+                    // commit; the client may reuse the id after delete_id.
+                    _ = self.objects.remove(id);
+                    _ = self.obj_versions.remove(id);
+                } else try self.sendFrame(frame);
+            }
+            ids.clearRetainingCapacity();
+        }
+    }
+
+    /// Send the held answers whose time has come (`now_ms`). Returns the
+    /// milliseconds until the next one, null when none is held.
+    pub fn fireDueFrames(self: *Compositor) Error!?u32 {
+        var next: ?u32 = null;
+        var kept: usize = 0;
+        for (self.held_frames.items) |frame| {
+            const wait = frameWait(frame.due_ms, self.now_ms);
+            if (wait > 0) {
+                self.held_frames.items[kept] = frame;
+                kept += 1;
+                next = @min(next orelse wait, wait);
+                continue;
+            }
+            if (self.surfaces.getPtr(frame.surface)) |surf| {
+                // Counted from the due time while the caller keeps up, so a
+                // poll loop that wakes a little late does not add up.
+                if (surf.frame_due_ms == frame.due_ms) {
+                    const late = self.now_ms -% frame.due_ms;
+                    surf.frame_due_ms = (if (late < FRAME_MS) frame.due_ms else self.now_ms) +% FRAME_MS;
+                }
+            }
+            try self.sendFrame(frame);
+        }
+        self.held_frames.shrinkRetainingCapacity(kept);
+        return next;
+    }
+
+    /// Both objects are one-shot: the server destroys them after the event.
+    fn sendFrame(self: *Compositor, frame: HeldFrame) Error!void {
+        var buf: [48]u8 = undefined;
+        switch (frame.kind) {
+            .callback => {
+                var b = wire.Builder.init(&buf, frame.id, 0); // done
+                b.putUint(self.now_ms);
+                try self.send(try b.finish());
+            },
+            // The brain's clock, not a real vsync, so no flags are claimed.
+            .feedback => {
+                var b = wire.Builder.init(&buf, frame.id, 1); // presented
+                b.putUint(0); // tv_sec_hi
+                b.putUint(self.now_ms / 1000); // tv_sec_lo
+                b.putUint((self.now_ms % 1000) * 1_000_000); // tv_nsec
+                b.putUint(16_666_666); // refresh (60 Hz)
+                b.putUint(0); // seq_hi
+                b.putUint(0); // seq_lo
+                b.putUint(0); // flags
+                try self.send(try b.finish());
+            },
+        }
+        try self.deleteId(frame.id);
     }
 
     pub fn notifyGone(self: *Compositor, sid: u32) void {
@@ -6475,6 +6581,85 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
     try drainEvents(&comp, &evs);
     try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 7, 4 }}, evs.items);
     try t.expect(!comp.drag.dropped);
+    try t.expect(!comp.dead);
+}
+
+test "a paced brain answers frame callbacks at 60 per second, the first one at once" {
+    var tv = TestView{};
+    var comp = try Compositor.init(t.allocator, tv.view());
+    defer comp.deinit();
+    comp.pace_frames = true;
+    var buf: [64]u8 = undefined;
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
+    try bindGlobal(&comp, 18, "wp_presentation", 1, 4);
+    for ([_]u32{ 5, 6 }) |surface| {
+        var b = wire.Builder.init(&buf, 3, 0); // create_surface
+        b.putNewId(surface);
+        try req(&comp, try b.finish());
+    }
+    comp.clearOut();
+    var evs: std.ArrayList([2]u32) = .empty;
+    defer evs.deinit(t.allocator);
+    const Frame = struct {
+        fn ask(c: *Compositor, surface: u32, cb: u32) !void {
+            var bytes: [64]u8 = undefined;
+            var b = wire.Builder.init(&bytes, surface, 3); // frame
+            b.putNewId(cb);
+            try req(c, try b.finish());
+            var b2 = wire.Builder.init(&bytes, surface, 6); // commit
+            try req(c, try b2.finish());
+        }
+    };
+    const answered = [_][2]u32{ .{ 10, 0 }, .{ 1, 1 } }; // done, delete_id
+
+    // Nothing drawn lately: no delay, on a clock about to wrap.
+    comp.now_ms = 0xffff_fff8;
+    try Frame.ask(&comp, 5, 10);
+    try drainEvents(&comp, &evs);
+    try t.expectEqualSlices([2]u32, &answered, evs.items);
+    try t.expectEqual(@as(?u32, null), try comp.fireDueFrames());
+
+    // Drawn again 2 ms later: both answers wait for the next frame, and
+    // the id is not one a replica or a snapshot would still hold.
+    comp.now_ms = 0xffff_fffa;
+    { // feedback(surface 5, id 11)
+        var b = wire.Builder.init(&buf, 4, 1);
+        b.putObject(5);
+        b.putNewId(11);
+        try req(&comp, try b.finish());
+    }
+    try Frame.ask(&comp, 5, 10);
+    try t.expect(comp.objects.get(10) == null);
+    evs.clearRetainingCapacity();
+    try drainEvents(&comp, &evs);
+    try t.expectEqual(@as(usize, 0), evs.items.len);
+    try t.expectEqual(@as(?u32, 14), try comp.fireDueFrames());
+    // Another surface has its own pace.
+    try Frame.ask(&comp, 6, 20);
+    try drainEvents(&comp, &evs);
+    try t.expectEqualSlices([2]u32, &.{ .{ 20, 0 }, .{ 1, 1 } }, evs.items);
+
+    // Fired 3 ms late, the next frame is still due 16 ms after the due time.
+    comp.now_ms = 8 + 3;
+    evs.clearRetainingCapacity();
+    try t.expectEqual(@as(?u32, null), try comp.fireDueFrames());
+    try drainEvents(&comp, &evs);
+    try t.expectEqualSlices([2]u32, &.{ .{ 10, 0 }, .{ 1, 1 }, .{ 11, 1 }, .{ 1, 1 } }, evs.items);
+    try Frame.ask(&comp, 5, 10);
+    try t.expectEqual(@as(?u32, 13), try comp.fireDueFrames());
+
+    // A surface destroyed in between still frees its callback's id.
+    {
+        var b = wire.Builder.init(&buf, 5, 0); // destroy
+        try req(&comp, try b.finish());
+    }
+    comp.clearOut();
+    comp.now_ms = 24;
+    evs.clearRetainingCapacity();
+    try t.expectEqual(@as(?u32, null), try comp.fireDueFrames());
+    try drainEvents(&comp, &evs);
+    try t.expectEqualSlices([2]u32, &answered, evs.items);
     try t.expect(!comp.dead);
 }
 

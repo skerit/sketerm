@@ -1594,33 +1594,7 @@ pub fn commit(self: *Compositor, sid: u32, surf: *Surface) Error!void {
         surf.release_cbs.clearRetainingCapacity();
     }
 
-    // Frame callbacks: done + delete_id, in request order.
-    for (surf.frame_cbs.items) |cb| {
-        var buf: [16]u8 = undefined;
-        var b = wire.Builder.init(&buf, cb, 0); // done
-        b.putUint(self.now_ms);
-        try self.send(try b.finish());
-        try self.deleteId(cb);
-    }
-    surf.frame_cbs.clearRetainingCapacity();
-
-    // Presentation feedbacks: answered at commit time with the
-    // brain clock (frame-callback timing, not real vsync — no
-    // flags claimed). One-shot: server-destroyed after the event.
-    for (surf.feedbacks.items) |fb| {
-        var buf: [48]u8 = undefined;
-        var b = wire.Builder.init(&buf, fb, 1); // presented
-        b.putUint(0); // tv_sec_hi
-        b.putUint(self.now_ms / 1000); // tv_sec_lo
-        b.putUint((self.now_ms % 1000) * 1_000_000); // tv_nsec
-        b.putUint(16_666_666); // refresh (60 Hz)
-        b.putUint(0); // seq_hi
-        b.putUint(0); // seq_lo
-        b.putUint(0); // flags
-        try self.send(try b.finish());
-        try self.deleteId(fb);
-    }
-    surf.feedbacks.clearRetainingCapacity();
+    try self.answerFrames(sid, surf);
 }
 
 /// Copy the committed pixels tightly packed and hand them to the

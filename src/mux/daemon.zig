@@ -3787,6 +3787,8 @@ pub const Daemon = struct {
         var poll_timeout = self.pulseTick(timeout_ms);
         // Cast playback: deliver due events, clamp to the next deadline.
         poll_timeout = self.castTick(poll_timeout);
+        // Forwarded apps: the frame callbacks held for the 60 Hz pace.
+        poll_timeout = self.framesTick(poll_timeout);
         // Listing work pending: don't sleep on poll. The pump makes
         // bounded progress per tick, so this converges rather than
         // spins; usually POLLOUT re-wakes the loop anyway, but the
@@ -5005,6 +5007,7 @@ pub const Daemon = struct {
         brain.foreign_shared = &s.foreign;
         brain.keymap = s.kb_keymap;
         brain.materialize_pools = false;
+        brain.pace_frames = true;
         // Opt-in (see get_registry); the softgl force in pty.zig is
         // dropped by the same switches. Per-session via SpawnReq.gpu
         // (`sketerm app --gpu`), daemon-wide via env.
@@ -5143,6 +5146,7 @@ pub const Daemon = struct {
     const nativeProcess = daemon_native.nativeProcess;
     const flushBrain = daemon_native.flushBrain;
     const flushPendingBrains = daemon_native.flushPendingBrains;
+    const framesTick = daemon_native.framesTick;
     const POOL_CHUNK = daemon_native.POOL_CHUNK;
     const nativeAction = daemon_native.nativeAction;
     const queueUnits = daemon_native.queueUnits;

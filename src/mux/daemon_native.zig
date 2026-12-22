@@ -194,6 +194,29 @@ pub fn flushPendingBrains(self: *Daemon) void {
     }
 }
 
+/// Send every app the frame callbacks that came due
+/// (`Compositor.pace_frames`) and return the poll timeout clamped to the
+/// next ones.
+pub fn framesTick(self: *Daemon, timeout_ms: i32) i32 {
+    var to = timeout_ms;
+    for (self.channels.items) |ch| {
+        if (ch.dead) continue;
+        const nv = ch.native orelse continue;
+        if (nv.brain.held_frames.items.len == 0) continue;
+        nv.brain.now_ms = brainClockMs();
+        const next = nv.brain.fireDueFrames() catch {
+            self.closeChannel(ch, true);
+            continue;
+        };
+        if (nv.brain.out.items.len > 0) {
+            flushBrain(self, ch);
+            if (!ch.dead) self.channelWritable(ch);
+        }
+        if (next) |ms| to = @min(to, @as(i32, @intCast(ms)));
+    }
+    return to;
+}
+
 /// Apply the brain's queued output (events toward the app,
 /// keymap/clip side-band) and close the channel on a brain-fatal
 /// protocol error.

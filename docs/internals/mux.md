@@ -249,6 +249,21 @@ raw), `pcm_opus` units carry a raw-byte count so non-decoding consumers keep the
 missing library, unsupported formats/rates, mixed deployments and WAV capture all fall back to
 raw PCM.
 
+## Forwarded apps draw at 60 per second
+
+The brain answers `wl_surface.frame` and `wp_presentation` feedback at most once per
+`compositor.FRAME_MS` (16 ms) per surface: at once when the surface drew nothing lately, else
+when its next frame is due (`Compositor.answerFrames`, `held_frames`; `Daemon.framesTick` clamps
+the poll timeout and sends them). It used to answer at commit time, and an app with any running
+animation then drew as fast as the socket allows: GTK redrew a 1x19 pixel cursor strip up to 750
+times a second. That cost CPU in the app, the daemon and every viewer, and an MCP viewer fell
+behind far enough to pass `MCP_NATIVE_BACKLOG`, so an assistant read a picture seconds old.
+60 Hz is what `wl_output.mode` and `presented.refresh` announce. Buffer releases are NOT paced
+(the pixels are already copied, and a client waiting for a buffer would stall). A held callback
+leaves the object table when it is held, as it does in every replica at that commit, so a
+snapshot taken in between never carries an id the app is about to reuse. Only the daemon sets
+`pace_frames`: a replica's answers go nowhere.
+
 ## Forwarded-app video (`pool_vtile`, see `docs/app-video.md`)
 
 Hot + photographic shm surfaces are encoded whole in the channel's NEGOTIATED codec

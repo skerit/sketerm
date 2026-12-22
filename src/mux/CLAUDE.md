@@ -101,6 +101,7 @@ put new detail there rather than here.
 - Browser helper bridges
 - Debugger access is a daemon privilege (`app_debug`)
 - Wayland app forwarding (proto v2)
+- Forwarded apps draw at 60 per second
 - Forwarded-app video (`pool_vtile`, see `docs/app-video.md`)
 - shm pools are never mapped
 - Rootless Xwayland for external displays
