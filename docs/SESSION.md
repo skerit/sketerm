@@ -24216,3 +24216,14 @@ is `zig fmt`-clean under 0.16.
 - Editor: a `.git` folder without a `HEAD` is no project (sandboxes leave an empty `/tmp/.git`).
 - Terminal titles and notifications are cleaned to valid UTF-8, and a long notification is cut
   between characters; GLib showed "[Invalid UTF-8]" instead of the message.
+- Forwarded apps draw at most 60 frames per second (`Compositor.pace_frames`). Every frame
+  callback was answered at once, and GTK redrew its blinking cursor up to 750 times a second; an
+  assistant's viewer fell behind and read old pictures, which is why smoke-e2e's palette stage
+  failed one run in three. After it that stage failed once more in hundreds of rounds (typed text
+  on screen, list not redrawn), unexplained; it no longer waits for the picture.
+- A client that alternates two buffers no longer shows old rows: the daemon copied only the
+  damage of the last commit, not what the buffer missed before it (`BufferInfo.behind`).
+- Enter right after typing acts on the typed text in the command palette, the app switcher, Open
+  With and browser history. GTK's `search-changed` comes 150 ms late, so the palette ran the top
+  row of the old list. A list that filters in memory connects `changed`.
+- Escape in the History window's search clears it, then closes the window; it did nothing.
