@@ -4073,18 +4073,13 @@ fn onClosePage(view: *c.AdwTabView, page: *c.AdwTabPage, user: ?*anyopaque) call
         return 1;
     }
 
-    // For the "multiple" policy, only ask when this tab actually
-    // contains > 1 pane (i.e. the user has split-panes inside).
-    if (self.config.confirm_close == .multiple) {
-        const child = c.adw_tab_page_get_child(page);
-        const npanes: usize = if (child != null)
-            countPanesInTree(self, @ptrCast(child))
-        else
-            0;
-        if (npanes <= 1) {
-            acceptTabClose(self, view, page);
-            return 1;
-        }
+    // The "multiple" policy only asks when the tab holds more than one
+    // pane; "always" asks for a single shell too, so the text differs.
+    const child = c.adw_tab_page_get_child(page);
+    const npanes: usize = if (child != null) countPanesInTree(self, @ptrCast(child)) else 0;
+    if (self.config.confirm_close == .multiple and npanes <= 1) {
+        acceptTabClose(self, view, page);
+        return 1;
     }
 
     const pending = self.allocator.create(PendingCloseTab) catch {
@@ -4096,7 +4091,10 @@ fn onClosePage(view: *c.AdwTabView, page: *c.AdwTabPage, user: ?*anyopaque) call
 
     if (confirm.present(self.app_window, .{
         .heading = "Close tab?",
-        .body = "This tab has split panes. Closing it will end every shell inside.",
+        .body = if (npanes > 1)
+            "This tab has split panes. Closing it will end every shell inside."
+        else
+            "Closing this tab ends the shell inside.",
         .responses = &.{
             .{ .id = "cancel", .label = "Cancel", .is_default = true, .is_close = true },
             .{ .id = "close", .label = "Close", .appearance = .destructive },
