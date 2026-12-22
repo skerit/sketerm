@@ -404,6 +404,7 @@ comptime {
     _ = @import("filebrowser/dragout.zig");
     _ = @import("filebrowser/emblems.zig");
     _ = @import("filebrowser/places.zig");
+    _ = @import("filebrowser/drives.zig");
     _ = @import("filebrowser/thumbs.zig");
     _ = @import("filebrowser/transfers.zig");
     _ = @import("filebrowser/transfer.zig");

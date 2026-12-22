@@ -1651,6 +1651,7 @@ pub const BrowserView = struct {
             \\  min-height: 24px;
             \\}
             \\.sketerm-fb-section arrow, .sketerm-fb-section image { opacity: 0.6; }
+            \\.sketerm-fb-eject { min-width: 20px; min-height: 16px; padding: 0 2px; }
             \\.sketerm-fb-path button:hover {
             \\  background: alpha(currentColor, 0.10);
             \\}

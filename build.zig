@@ -774,6 +774,20 @@ pub fn build(b: *std.Build) void {
     const smoke_columns_step = b.step("smoke-columns", "A file view's columns never starve the Name column: grip drags into GTK's autoscroll edge, squeezes (headless, no X)");
     smoke_columns_step.dependOn(&smoke_columns_run.step);
 
+    // Sidebar drives smoke — `zig build smoke-drives`. A stick plugged
+    // in on a fake UDisks2 (private bus) appears, mounts, ejects and
+    // unlocks from the file manager's sidebar (src/smoke_drives.zig).
+    const smoke_drives_mod = dev.module(b, target, "src/smoke_drives.zig");
+    configureSysDeps(b, smoke_drives_mod, cbindings_mod);
+    smoke_drives_mod.addImport("build_options", dev.glib_opts);
+    addVideo(b, smoke_drives_mod);
+    const smoke_drives = dev.executable(b, "sketerm-smoke-drives", smoke_drives_mod);
+    const smoke_drives_run = b.addRunArtifact(smoke_drives);
+    dev_bins.drive(smoke_drives_run, &.{ dev_bins.gui, dev_bins.mux });
+    smoke_drives_run.setCwd(b.path("."));
+    const smoke_drives_step = b.step("smoke-drives", "A USB stick appears in the sidebar, opens, ejects and unlocks, on a fake UDisks2 (headless, no X)");
+    smoke_drives_step.dependOn(&smoke_drives_run.step);
+
     // File-view tree smoke — `zig build smoke-tree`. Expanding and
     // collapsing directory rows in a scrolled listing keeps the scroll
     // offset and the keyboard cursor (src/smoke_tree.zig).

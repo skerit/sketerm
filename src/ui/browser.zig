@@ -25,6 +25,9 @@ pub const rowsReport = @import("browser/colview.zig").rowsReport;
 pub const UsageRow = @import("browser/diskusage.zig").UsageRow;
 pub const usageReport = @import("browser/diskusage.zig").report;
 pub const startDiskUsage = @import("browser/diskusage.zig").start;
+/// The sidebar's rows, for the `browser-places` verification command.
+pub const PlaceGeometry = @import("browser/places.zig").PlaceGeometry;
+pub const placesReport = @import("browser/places.zig").placesReport;
 
 /// Location specs are plain data, so the parser and the network-mount
 /// bypass live GTK-free under src/filebrowser.

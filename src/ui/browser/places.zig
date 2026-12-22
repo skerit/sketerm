@@ -1,5 +1,5 @@
 //! The places sidebar: bookmarks, recent locations, saved queries and
-//! the daemon-reported devices, persisted through filebrowser/places.
+//! this machine's drives, persisted through filebrowser/places.
 //!
 //! A saved query and a saved search are ONE record: the root spec plus
 //! the query text as typed. Whether opening it subscribes (a live name
@@ -8,7 +8,6 @@
 //! for one concept.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const c = @import("../../c.zig").c;
 const clipboard = @import("../clipboard.zig");
 const places_mod = @import("../../filebrowser/places.zig");
@@ -22,8 +21,12 @@ const sidewidgets = @import("sidewidgets.zig");
 const cast = @import("../../util/cast.zig");
 const clock = @import("../../util/clock.zig");
 const fsserve = @import("../../mux/fsserve.zig");
-const mounts = @import("../../util/mounts.zig");
+const drivewatch = @import("../drivewatch.zig");
+const drives = @import("../../filebrowser/drives.zig");
+const toolbtn = @import("../toolbtn.zig");
+const window_mod = @import("../window.zig");
 const HostConn = @import("types.zig").HostConn;
+const BTab = @import("types.zig").BTab;
 
 /// Browser faces in this process. `authoritative` owns the one
 /// process-wide places snapshot; registered views are synchronized to
@@ -32,7 +35,12 @@ const LiveView = struct {
     view: *BrowserView,
     /// False only when an allocation failure prevented synchronization.
     synced: bool = true,
+    /// Names this view to work that may outlive it (a drive being
+    /// mounted): never given out twice, unlike its address.
+    serial: u64 = 0,
 };
+
+var next_serial: u64 = 1;
 
 var live_views: std.ArrayList(LiveView) = .empty;
 var live_allocator: ?std.mem.Allocator = null;
@@ -616,7 +624,8 @@ pub fn registerView(self: *BrowserView) void {
     }
     const allocator = live_allocator orelse self.allocator;
     live_allocator = allocator;
-    live_views.append(allocator, .{ .view = self }) catch {
+    next_serial += 1;
+    live_views.append(allocator, .{ .view = self, .serial = next_serial }) catch {
         if (live_views.items.len == 0) {
             if (authoritative) |*current| current.deinit();
             authoritative = null;
@@ -635,6 +644,7 @@ pub fn unregisterView(self: *BrowserView) void {
             live_allocator = null;
             if (authoritative) |*current| current.deinit();
             authoritative = null;
+            drivewatch.stop();
         }
         return;
     }
@@ -651,13 +661,21 @@ fn bookmarksChanged(self: *BrowserView) bool {
 pub const PlaceCtx = struct {
     allocator: std.mem.Allocator,
     view: *BrowserView,
-    /// Host-qualified location spec; empty = section header.
+    /// Host-qualified location spec; empty = section header, or a drive
+    /// that is not mounted.
     spec: []u8,
     is_bookmark: bool,
+    /// UDisks2 object of a drive's row ("" on every other one). A spec
+    /// prefix could not say this: `drive:/x` is a path on a host.
+    block: []u8 = &.{},
+    /// Borrowed from the row, for the verification report.
+    label: ?*c.GtkWidget = null,
+    eject: ?*c.GtkWidget = null,
 
     pub fn free(user: ?*anyopaque) callconv(.c) void {
         const p = cast.userData(PlaceCtx, user);
         p.allocator.free(p.spec);
+        p.allocator.free(p.block);
         p.allocator.destroy(p);
     }
 };
@@ -879,10 +897,15 @@ fn makePlaceCtx(self: *BrowserView, spec: []const u8, is_bookmark: bool) ?*Place
 }
 
 fn appendPlaceRow(self: *BrowserView, hbox: *c.GtkWidget, ctx: *PlaceCtx) void {
+    var tip: [4300:0]u8 = undefined;
+    const text = std.fmt.bufPrintSentinel(&tip, "{s}", .{ctx.spec}, 0) catch null;
+    appendPlaceRowTip(self, hbox, ctx, if (text) |t| t.ptr else null);
+}
+
+fn appendPlaceRowTip(self: *BrowserView, hbox: *c.GtkWidget, ctx: *PlaceCtx, tip: ?[*:0]const u8) void {
     const row = c.gtk_list_box_row_new();
     c.gtk_list_box_row_set_child(@ptrCast(row), hbox);
-    var tip: [4300:0]u8 = undefined;
-    if (std.fmt.bufPrintSentinel(&tip, "{s}", .{ctx.spec}, 0)) |t| c.gtk_widget_set_tooltip_text(@ptrCast(row), t.ptr) else |_| {}
+    if (tip) |t| c.gtk_widget_set_tooltip_text(@ptrCast(row), t);
     c.g_object_set_data_full(@ptrCast(row), "sketerm-place", @ptrCast(ctx), @ptrCast(&PlaceCtx.free));
     c.gtk_list_box_append(self.places_list, row);
 }
@@ -960,6 +983,14 @@ pub fn placeRow(self: *BrowserView, icon: [*:0]const u8, label: []const u8, spec
 /// A places row whose icon widget the caller already built (custom
 /// bookmark icons: image files and emoji are not themed icon names).
 fn placeRowWithIcon(self: *BrowserView, icon_widget: *c.GtkWidget, label: []const u8, spec: []const u8, is_bookmark: bool) void {
+    var lab: *c.GtkWidget = undefined;
+    const hbox = iconLabelBox(icon_widget, label, &lab);
+    const ctx = makePlaceCtx(self, spec, is_bookmark) orelse return;
+    ctx.label = lab;
+    appendPlaceRow(self, hbox, ctx);
+}
+
+fn iconLabelBox(icon_widget: *c.GtkWidget, label: []const u8, label_out: **c.GtkWidget) *c.GtkWidget {
     const hbox = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 6);
     c.gtk_widget_set_margin_start(hbox, 10);
     c.gtk_box_append(@ptrCast(hbox), icon_widget);
@@ -972,8 +1003,8 @@ fn placeRowWithIcon(self: *BrowserView, icon_widget: *c.GtkWidget, label: []cons
     c.gtk_label_set_ellipsize(@ptrCast(lab), c.PANGO_ELLIPSIZE_MIDDLE);
     c.gtk_widget_set_hexpand(lab, 1);
     c.gtk_box_append(@ptrCast(hbox), lab);
-    const ctx = makePlaceCtx(self, spec, is_bookmark) orelse return;
-    appendPlaceRow(self, hbox, ctx);
+    label_out.* = lab;
+    return hbox;
 }
 
 const DEFAULT_BOOKMARK_ICON = "starred-symbolic";
@@ -1192,69 +1223,279 @@ fn renderRecentSection(self: *BrowserView) void {
     for (self.recent.items) |r| recentRow(self, r);
 }
 
-/// One Devices row, plus the row budget and the lazily emitted header.
-/// Both mount-table readers below go through this, so the cap, the
-/// header and the "local:" qualification cannot drift apart per
-/// platform the way the readers themselves did.
-const DeviceRows = struct {
-    view: *BrowserView,
-    folded: bool,
-    shown: usize = 0,
-    first: bool = true,
+// ── drives ──────────────────────────────────────────────────────
 
-    /// False once the caller should stop reading the mount table.
-    fn add(rows: *DeviceRows, mountpoint: []const u8) bool {
-        if (rows.shown >= 12) return false;
-        if (rows.first) {
-            rows.view.placeHeader("Devices");
-            rows.first = false;
-            if (rows.folded) return false;
+/// Devices: the drives and network mounts of THIS machine, plugged-in
+/// ones that are not mounted yet included. `drivewatch` keeps the list
+/// and calls back when a stick comes or goes.
+fn renderDevicesSection(self: *BrowserView) void {
+    drivewatch.start(live_allocator orelse self.allocator, &onDrivesChanged);
+    const rows = drivewatch.rows();
+    if (rows.len == 0) return;
+    self.placeHeader("Devices");
+    if (sectionCollapsed(self, "Devices")) return;
+    for (rows) |r| deviceRow(self, r);
+}
+
+fn onDrivesChanged() void {
+    for (live_views.items) |entry| {
+        const view = entry.view;
+        if (!view.widgets_dead and view.places_on and !sectionHidden(view, "devices")) view.renderPlaces();
+    }
+}
+
+fn deviceRow(self: *BrowserView, r: drivewatch.Row) void {
+    // "local:"-qualified: this is THIS machine's drive, and a bare path
+    // would resolve against a remote tab's host.
+    var spec_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
+    const spec = if (r.state == .mounted)
+        std.fmt.bufPrint(&spec_buf, "local:{s}", .{r.mountpoint}) catch return
+    else
+        "";
+    const anchor: *c.GtkWidget = @ptrCast(@alignCast(self.places_list));
+    // GTK itself ships only the disk; without a theme the others would
+    // be drawn as a broken picture.
+    const kind = if (toolbtn.iconAvailable(r.kind.icon().ptr)) r.kind else .disk;
+    const icon = iconload.newImageIcon(anchor, kind.icon().ptr, 16);
+    var lab: *c.GtkWidget = undefined;
+    const hbox = iconLabelBox(icon, r.name, &lab);
+    const ctx = makePlaceCtx(self, spec, false) orelse return;
+    ctx.label = lab;
+    ctx.block = self.allocator.dupe(u8, r.block) catch &.{};
+    if (r.state != .mounted) c.gtk_widget_add_css_class(lab, "dim-label");
+    if (r.state == .locked)
+        c.gtk_box_append(@ptrCast(hbox), iconload.newImageIcon(anchor, "changes-prevent-symbolic", 12));
+    if (drivewatch.isBusy(r.block)) {
+        const spin = c.gtk_spinner_new();
+        c.gtk_spinner_start(@ptrCast(spin));
+        c.gtk_widget_set_margin_end(spin, 8);
+        c.gtk_box_append(@ptrCast(hbox), spin);
+    } else if (r.removable and r.state == .mounted) {
+        const btn = c.gtk_button_new();
+        c.gtk_button_set_child(@ptrCast(btn), iconload.newImageIcon(anchor, "media-eject-symbolic", 12));
+        c.gtk_widget_add_css_class(btn, "flat");
+        c.gtk_widget_add_css_class(btn, "sketerm-fb-eject");
+        c.gtk_widget_set_valign(btn, c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_margin_end(btn, 4);
+        c.gtk_widget_set_tooltip_text(btn, "Safely remove");
+        // The row owns ctx and outlives its own button.
+        _ = c.g_signal_connect_data(btn, "clicked", @ptrCast(&onEjectClicked), @ptrCast(ctx), null, c.G_CONNECT_DEFAULT);
+        c.gtk_box_append(@ptrCast(hbox), btn);
+        ctx.eject = btn;
+    }
+    var tip_buf: [4600:0]u8 = undefined;
+    const tip = std.fmt.bufPrintSentinel(&tip_buf, "{s}\n{s}", .{ r.detail, switch (r.state) {
+        .mounted => r.mountpoint,
+        .unmounted => "Not mounted. Click to mount and open it.",
+        .locked => "Encrypted. Click to unlock and open it.",
+    } }, 0) catch null;
+    appendPlaceRowTip(self, hbox, ctx, if (tip) |t| t.ptr else null);
+}
+
+fn viewOf(serial: u64) ?*BrowserView {
+    for (live_views.items) |entry| {
+        if (entry.serial == serial) return if (entry.view.widgets_dead) null else entry.view;
+    }
+    return null;
+}
+
+fn askerFor(self: *BrowserView, new_tab: bool) drivewatch.Asker {
+    const tab = self.currentTab();
+    return .{
+        .view = if (registeredIndex(self)) |i| live_views.items[i].serial else 0,
+        .tab = if (tab) |t| @intFromPtr(t) else 0,
+        .navigation = if (tab) |t| t.navigation_generation else 0,
+        .new_tab = new_tab or tab == null,
+    };
+}
+
+/// The tab that asked, unless it has closed or gone elsewhere since.
+fn askingTab(self: *BrowserView, asker: drivewatch.Asker) ?*BTab {
+    for (self.tabs.items) |tab| {
+        if (@intFromPtr(tab) == asker.tab and tab.navigation_generation == asker.navigation) return tab;
+    }
+    return null;
+}
+
+/// Open the drive `block`, mounting or unlocking it first when it needs
+/// that. `block` may be a row's own string: `drivewatch` redraws only
+/// from the main loop, and navigating comes last.
+fn openDrive(self: *BrowserView, block: []const u8, new_tab: bool) void {
+    const row = drivewatch.rowFor(block) orelse return self.setStatus("that drive is no longer there");
+    switch (row.state) {
+        .mounted => openMounted(self, askerFor(self, new_tab), row.name, row.mountpoint),
+        .unmounted => {
+            self.setStatusFmt("mounting {s}…", .{row.name});
+            if (!drivewatch.mount(row, askerFor(self, new_tab), &onDriveDone)) driveBusy(self, row.name);
+        },
+        .locked => if (drivewatch.isBusy(block)) driveBusy(self, row.name) else promptPassphrase(self, row.block, row.name, null),
+    }
+}
+
+fn driveBusy(self: *BrowserView, name: []const u8) void {
+    self.setStatusFmt("still working on {s}", .{name});
+}
+
+fn openMounted(self: *BrowserView, asker: drivewatch.Asker, name: []const u8, mountpoint: []const u8) void {
+    var buf: [paths.SPEC_BUF_LEN]u8 = undefined;
+    const spec = std.fmt.bufPrint(&buf, "local:{s}", .{mountpoint}) catch return;
+    if (asker.new_tab) {
+        _ = self.newTabSpec(spec);
+    } else if (askingTab(self, asker)) |tab| {
+        self.navigateSpec(tab, spec);
+    } else self.setStatusFmt("{s} is mounted", .{name});
+}
+
+fn promptPassphrase(self: *BrowserView, block: []const u8, name: []const u8, hint: ?[*:0]const u8) void {
+    var title: [300:0]u8 = undefined;
+    const text = std.fmt.bufPrintSentinel(&title, "Unlock {s}", .{name}, 0) catch "Unlock Drive";
+    openNamePrompt(self, .unlock_drive, block, text.ptr, "passphrase", "", hint);
+}
+
+fn unlockDrive(self: *BrowserView, block: []const u8, passphrase: []const u8) void {
+    const row = drivewatch.rowFor(block) orelse return self.setStatus("that drive is no longer there");
+    var z: [513:0]u8 = undefined;
+    defer std.crypto.secureZero(u8, &z);
+    const secret = std.fmt.bufPrintSentinel(&z, "{s}", .{passphrase}, 0) catch return self.setStatus("that passphrase is too long");
+    self.setStatusFmt("unlocking {s}…", .{row.name});
+    if (!drivewatch.unlock(row, secret, askerFor(self, false), &onDriveDone)) driveBusy(self, row.name);
+}
+
+fn ejectDrive(self: *BrowserView, block: []const u8) void {
+    const row = drivewatch.rowFor(block) orelse return self.setStatus("that drive is no longer there");
+    if (row.removable)
+        self.setStatusFmt("finishing the writes to {s}, leave it plugged in…", .{row.name})
+    else
+        self.setStatusFmt("unmounting {s}…", .{row.name});
+    if (!drivewatch.eject(row, askerFor(self, false), &onDriveDone)) driveBusy(self, row.name);
+}
+
+fn onEjectClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(PlaceCtx, user);
+    ejectDrive(ctx.view, ctx.block);
+}
+
+fn onDriveDone(asker: drivewatch.Asker, block: []const u8, name: []const u8, outcome: drivewatch.Outcome) void {
+    if (outcome == .released) leaveMounts(outcome.released.mountpoints);
+    const self = viewOf(asker.view) orelse return;
+    switch (outcome) {
+        .mounted => |mountpoint| openMounted(self, asker, name, mountpoint),
+        .released => |r| {
+            // A toast: a tab that was on the drive goes home, and the
+            // listing there writes over the status line at once.
+            var buf: [400]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{s} {s}", .{ name, if (r.gone) "can be unplugged now" else "is unmounted" }) catch return;
+            self.setStatus(text);
+            if (self.ownerWindow()) |win| window_mod.showToast(win, text);
+        },
+        .wrong_passphrase => {
+            self.setStatusFmt("that passphrase does not open {s}", .{name});
+            promptPassphrase(self, block, name, "That passphrase does not open it. Try again.");
+        },
+        .failed => |why| self.setStatusFmt("{s}: {s}", .{ name, why }),
+    }
+}
+
+/// Every tab that shows something on a drive that was just unmounted
+/// goes home: what it lists is not there any more.
+fn leaveMounts(mountpoints: []const []const u8) void {
+    for (live_views.items) |entry| {
+        const view = entry.view;
+        if (view.widgets_dead) continue;
+        for (view.tabs.items) |tab| {
+            if (tab.hc.host != null or tab.root.isFlat()) continue;
+            const on_it = for (mountpoints) |mp| {
+                if (drives.within(tab.root.path, mp)) break true;
+            } else false;
+            if (!on_it) continue;
+            var buf: [4096]u8 = undefined;
+            const home = tab.hc.home_dir orelse if (c.getenv("HOME")) |h| std.mem.span(@as([*:0]const u8, @ptrCast(h))) else "/";
+            if (home.len > buf.len) continue;
+            @memcpy(buf[0..home.len], home);
+            view.navigate(tab, null, buf[0..home.len]);
         }
-        // "local:"-qualified: this is THIS machine's mount table, and a
-        // bare path would resolve against a remote tab's host.
-        var mp_spec_buf: [1200]u8 = undefined;
-        const mp_spec = std.fmt.bufPrint(&mp_spec_buf, "local:{s}", .{mountpoint}) catch mountpoint;
-        rows.view.placeRow("drive-harddisk-symbolic", mountpoint, mp_spec, false);
-        rows.shown += 1;
-        return true;
     }
+}
 
-    /// `mounts.forEach` contract: false stops the walk.
-    ///
-    /// The two platforms keep their OWN interesting-set on purpose.
-    /// The duplication that mattered was the mount-table READER, not
-    /// this predicate: /proc/mounts and getmntinfo list different
-    /// things, and widening Linux to every `fuse.*` here would fill
-    /// the sidebar with gvfsd and portal mounts nobody browses.
-    pub fn visit(rows: *DeviceRows, e: mounts.Entry) bool {
-        // macOS only; always false on Linux, so this hides nothing there.
-        if (e.dont_browse) return true;
-        const interesting = if (comptime builtin.os.tag == .macos)
-            std.mem.startsWith(u8, e.source, "/dev/") or
-                std.mem.startsWith(u8, e.fstype, "nfs") or
-                std.mem.eql(u8, e.fstype, "smbfs") or
-                std.mem.eql(u8, e.fstype, "afpfs") or
-                std.mem.eql(u8, e.fstype, "webdav") or
-                std.mem.startsWith(u8, e.fstype, "fuse")
-        else
-            std.mem.startsWith(u8, e.source, "/dev/") or
-                std.mem.startsWith(u8, e.fstype, "nfs") or
-                std.mem.eql(u8, e.fstype, "fuse.sshfs");
-        if (!interesting) return true;
-        return rows.add(e.mountpoint);
-    }
+/// One sidebar row as the verification report gives it, in surface
+/// coordinates (0 = no such widget, or not laid out yet).
+pub const PlaceGeometry = struct {
+    label: []const u8,
+    spec: []const u8,
+    block: []const u8,
+    busy: bool,
+    x: f64,
+    y: f64,
+    eject_x: f64 = 0,
+    eject_y: f64 = 0,
 };
 
-/// Devices: real block-device and network mounts of THIS machine.
-///
-/// The mount table itself is `util/mounts.zig`'s job, shared with the
-/// direct-mux bypass. Reading /proc here directly is how the section
-/// came to render as NOTHING on a Mac -- `fopen` returned null, the
-/// function returned, and an absent section is indistinguishable from
-/// a machine with no devices.
-fn renderDevicesSection(self: *BrowserView) void {
-    var rows: DeviceRows = .{ .view = self, .folded = sectionCollapsed(self, "Devices") };
-    mounts.forEach(&rows);
+pub const PlacesReport = struct {
+    status: []const u8,
+    /// The toast on screen, "" when there is none.
+    toast: []const u8 = "",
+    path: []const u8,
+    rows: []PlaceGeometry,
+};
+
+fn firstLabel(widget: ?*c.GtkWidget) ?[]const u8 {
+    if (c.g_type_check_instance_is_a(@ptrCast(widget), c.gtk_label_get_type()) != 0) return std.mem.span(@as([*:0]const u8, @ptrCast(c.gtk_label_get_text(@ptrCast(widget)))));
+    var child = c.gtk_widget_get_first_child(widget);
+    while (child != null) : (child = c.gtk_widget_get_next_sibling(child)) {
+        if (firstLabel(child)) |text| if (text.len > 0) return text;
+    }
+    return null;
+}
+
+pub fn placesReport(self: *BrowserView, out: []PlaceGeometry) PlacesReport {
+    var rep: PlacesReport = .{
+        .status = std.mem.span(@as([*:0]const u8, @ptrCast(c.gtk_label_get_text(self.status_label)))),
+        .path = if (self.currentTab()) |tab| tab.root.path else "",
+        .rows = out[0..0],
+    };
+    if (self.ownerWindow()) |win| {
+        // The overlay's own child comes first, the toast after it.
+        const main = c.adw_toast_overlay_get_child(win.toast_overlay);
+        var child = c.gtk_widget_get_first_child(@ptrCast(@alignCast(win.toast_overlay)));
+        while (child != null) : (child = c.gtk_widget_get_next_sibling(child)) {
+            if (child != main) rep.toast = firstLabel(child) orelse continue;
+        }
+    }
+    const native = c.gtk_widget_get_native(@ptrCast(@alignCast(self.places_list))) orelse return rep;
+    const nat: *c.GtkWidget = @ptrCast(@alignCast(native));
+    var sx: f64 = 0;
+    var sy: f64 = 0;
+    c.gtk_native_get_surface_transform(native, &sx, &sy);
+    var n: usize = 0;
+    var i: c_int = 0;
+    while (c.gtk_list_box_get_row_at_index(self.places_list, i)) |row| : (i += 1) {
+        if (n >= out.len) break;
+        const ctx: *PlaceCtx = @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(row), "sketerm-place") orelse continue));
+        const lab = ctx.label orelse continue;
+        var g: PlaceGeometry = .{
+            .label = std.mem.span(@as([*:0]const u8, @ptrCast(c.gtk_label_get_text(@ptrCast(lab))))),
+            .spec = ctx.spec,
+            .block = ctx.block,
+            .busy = drivewatch.isBusy(ctx.block),
+            .x = 0,
+            .y = 0,
+        };
+        var b: c.graphene_rect_t = undefined;
+        // A widget without a place yet still has bounds: its padding.
+        const placed = c.gtk_widget_get_height(@ptrCast(@alignCast(row))) > 0;
+        if (placed and c.gtk_widget_compute_bounds(lab, nat, &b) != 0) {
+            g.x = sx + b.origin.x + b.size.width / 2;
+            g.y = sy + b.origin.y + b.size.height / 2;
+        }
+        if (ctx.eject) |e| if (placed and c.gtk_widget_compute_bounds(e, nat, &b) != 0) {
+            g.eject_x = sx + b.origin.x + b.size.width / 2;
+            g.eject_y = sy + b.origin.y + b.size.height / 2;
+        };
+        out[n] = g;
+        n += 1;
+    }
+    rep.rows = out[0..n];
+    return rep;
 }
 
 // ── row context menu ─────────────────────────────────────────────
@@ -1266,11 +1507,14 @@ const PlacesMenuCtx = struct {
     /// The row's spec, copied: renderPlaces may destroy the row (and
     /// its PlaceCtx) while this menu is still up.
     spec: []u8,
+    /// The row's drive, copied like `spec`; "" on every other row.
+    block: []u8 = &.{},
     popover: *c.GtkWidget,
 
     fn free(user: ?*anyopaque) callconv(.c) void {
         const ctx = cast.userData(PlacesMenuCtx, user);
         ctx.allocator.free(ctx.spec);
+        ctx.allocator.free(ctx.block);
         ctx.allocator.destroy(ctx);
     }
 };
@@ -1286,11 +1530,13 @@ fn isRecentSpec(self: *BrowserView, spec: []const u8) bool {
 pub fn onPlacesRightClick(_: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(BrowserView, user);
     var spec: []const u8 = "";
+    var block: []const u8 = "";
     var is_bookmark = false;
     if (c.gtk_list_box_get_row_at_y(self.places_list, @intFromFloat(y))) |row| {
         if (c.g_object_get_data(@ptrCast(row), "sketerm-place")) |data| {
             const pctx: *PlaceCtx = @ptrCast(@alignCast(data));
             spec = pctx.spec;
+            block = pctx.block;
             is_bookmark = pctx.is_bookmark;
         }
     }
@@ -1302,7 +1548,7 @@ pub fn onPlacesRightClick(_: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user:
         showWidgetRowMenu(self, spec, x, y);
         return;
     }
-    if (spec.len == 0) {
+    if (spec.len == 0 and block.len == 0) {
         // Empty sidebar space: the sidebar's own configuration menu.
         showSidebarConfigMenu(self, x, y);
         return;
@@ -1319,9 +1565,9 @@ pub fn onPlacesRightClick(_: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user:
         .spec = spec_owned,
         .popover = undefined,
     };
+    ctx.block = self.allocator.dupe(u8, block) catch &.{};
     const root = self.newMenu() orelse {
-        self.allocator.free(ctx.spec);
-        self.allocator.destroy(ctx);
+        PlacesMenuCtx.free(@ptrCast(ctx));
         return;
     };
     const m = root.top();
@@ -1332,6 +1578,10 @@ pub fn onPlacesRightClick(_: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user:
         m.item("Remove Saved Query", &onPlacesMenuRemove, @ptrCast(ctx));
     } else if (is_register) {
         m.item("Open Register", &onPlacesMenuOpen, @ptrCast(ctx));
+    } else if (ctx.spec.len == 0) {
+        // A drive that is not mounted: nothing to copy or bookmark yet.
+        m.item("Open", &onPlacesMenuOpen, @ptrCast(ctx));
+        m.item("Open in New Tab", &onPlacesMenuOpenTab, @ptrCast(ctx));
     } else {
         m.item("Open in New Tab", &onPlacesMenuOpenTab, @ptrCast(ctx));
         m.item("Open Here", &onPlacesMenuOpen, @ptrCast(ctx));
@@ -1347,6 +1597,8 @@ pub fn onPlacesRightClick(_: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user:
             extra.item("Remove from Recent", &onPlacesMenuRemove, @ptrCast(ctx))
         else
             extra.item("Add Bookmark", &onPlacesMenuBookmark, @ptrCast(ctx));
+        if (drivewatch.rowFor(ctx.block)) |drive|
+            extra.itemIcon(if (drive.removable) "Safely Remove" else "Unmount", .{ .name = "media-eject-symbolic" }, &onPlacesMenuEject, @ptrCast(ctx));
     }
     appendSidebarConfigItems(self, root, m.section());
     const popover = root.popupVia(@ptrCast(@alignCast(self.places_list)), self.root_box, x, y);
@@ -1595,8 +1847,8 @@ fn onBookmarkMoveDown(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 const NamePromptCtx = struct {
     allocator: std.mem.Allocator,
     view: *BrowserView,
-    purpose: enum { new_section, rename_bookmark, set_bookmark_icon },
-    /// Owned bookmark spec; null for prompts without a bookmark target.
+    purpose: enum { new_section, rename_bookmark, set_bookmark_icon, unlock_drive },
+    /// Owned bookmark spec or drive; null for prompts without a target.
     target: ?[]u8,
     window: *c.GtkWidget,
     entry: *c.GtkWidget,
@@ -1628,8 +1880,12 @@ fn openNamePrompt(
     c.gtk_widget_set_margin_end(vbox, 14);
     c.gtk_widget_set_margin_top(vbox, 14);
     c.gtk_widget_set_margin_bottom(vbox, 14);
-    const entry = c.gtk_entry_new();
-    c.gtk_entry_set_placeholder_text(@ptrCast(entry), placeholder);
+    const secret = purpose == .unlock_drive;
+    const entry = if (secret) c.gtk_password_entry_new() else c.gtk_entry_new();
+    if (secret)
+        c.gtk_password_entry_set_show_peek_icon(@ptrCast(entry), 1)
+    else
+        c.gtk_entry_set_placeholder_text(@ptrCast(entry), placeholder);
     if (initial.len > 0) {
         var z: [512:0]u8 = undefined;
         const n = @min(initial.len, z.len - 1);
@@ -1650,7 +1906,7 @@ fn openNamePrompt(
     const btnbox = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8);
     c.gtk_widget_set_halign(btnbox, c.GTK_ALIGN_END);
     const cancel = c.gtk_button_new_with_label("Cancel");
-    const ok = c.gtk_button_new_with_label("OK");
+    const ok = c.gtk_button_new_with_label(if (secret) "Unlock" else "OK");
     c.gtk_widget_add_css_class(ok, "suggested-action");
     c.gtk_box_append(@ptrCast(btnbox), cancel);
     c.gtk_box_append(@ptrCast(btnbox), ok);
@@ -1695,6 +1951,7 @@ fn onNamePromptOk(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const self = ctx.view;
     const text = std.mem.span(c.gtk_editable_get_text(@ptrCast(ctx.entry)));
     var nbuf: [512]u8 = undefined;
+    defer std.crypto.secureZero(u8, &nbuf);
     const n = @min(text.len, nbuf.len);
     @memcpy(nbuf[0..n], text[0..n]);
     const name = nbuf[0..n];
@@ -1707,6 +1964,10 @@ fn onNamePromptOk(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
         .set_bookmark_icon => if (ctx.target) |target| {
             if (bookmarkIndexOf(self, target)) |i| setBookmarkIcon(self, i, name);
         },
+        .unlock_drive => if (ctx.target) |target| {
+            if (name.len == 0) return;
+            unlockDrive(self, target, name);
+        },
     }
     c.gtk_window_destroy(@ptrCast(ctx.window));
 }
@@ -1717,6 +1978,7 @@ fn onPlacesMenuOpen(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(PlacesMenuCtx, user);
     const self = ctx.view;
     c.gtk_popover_popdown(@ptrCast(ctx.popover));
+    if (ctx.block.len > 0 and ctx.spec.len == 0) return openDrive(self, ctx.block, false);
     var buf: [4600]u8 = undefined;
     if (ctx.spec.len >= buf.len) return;
     @memcpy(buf[0..ctx.spec.len], ctx.spec);
@@ -1741,10 +2003,17 @@ fn onPlacesMenuOpenTab(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(PlacesMenuCtx, user);
     const self = ctx.view;
     c.gtk_popover_popdown(@ptrCast(ctx.popover));
+    if (ctx.block.len > 0 and ctx.spec.len == 0) return openDrive(self, ctx.block, true);
     var buf: [4600]u8 = undefined;
     if (ctx.spec.len >= buf.len) return;
     @memcpy(buf[0..ctx.spec.len], ctx.spec);
     _ = self.newTabSpec(buf[0..ctx.spec.len]);
+}
+
+fn onPlacesMenuEject(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(PlacesMenuCtx, user);
+    c.gtk_popover_popdown(@ptrCast(ctx.popover));
+    ejectDrive(ctx.view, ctx.block);
 }
 
 fn onPlacesMenuCopy(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1802,6 +2071,7 @@ pub fn onPlaceActivated(_: *c.GtkListBox, row: *c.GtkListBoxRow, user: ?*anyopaq
     const self = cast.userData(BrowserView, user);
     const data = c.g_object_get_data(@ptrCast(row), "sketerm-place") orelse return;
     const ctx: *PlaceCtx = @ptrCast(@alignCast(data));
+    if (ctx.block.len > 0 and ctx.spec.len == 0) return openDrive(self, ctx.block, false);
     if (ctx.spec.len == 0) return;
     if (std.mem.startsWith(u8, ctx.spec, "section:")) {
         // renderPlaces destroys every row -- and this ctx with it --

@@ -74,6 +74,7 @@ optdepends=(
     # sketerm-mux keeps its libc-only ELF graph; absent = lossless frames.
     'x264: H.264 encode of forwarded-app video streams (daemon)'
     'svt-av1: AV1 encode of forwarded-app video streams (daemon)'
+    'udisks2: list, mount and eject drives in the file manager sidebar'
     'xorg-xwayland: X11 application support in external displays'
     'xwayland-satellite>=0.8.1: rootless X window management in external displays'
 )
