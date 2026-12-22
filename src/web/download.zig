@@ -128,6 +128,8 @@ pub const Stage = struct {
     pin: StagePin = .{},
 
     const leaf = "/data";
+    /// What `settle` ends the name of the file it leaves with.
+    const settled_ext = ".data";
 
     /// Make a fresh directory `<prefix>-XXXXXX` for the engine to write `path` in.
     pub fn begin(self: *Stage, a: std.mem.Allocator, prefix: []const u8) !void {
@@ -172,7 +174,7 @@ pub const Stage = struct {
         if (!self.complete(received)) return error.Incomplete;
         if (self.dir < 0) return;
         if (mode) |m| if (c.fchmod(self.pin.fd, m) != 0) return error.PublishFailed;
-        const out = try std.fmt.allocPrintSentinel(a, "{s}.data", .{p[0 .. p.len - leaf.len]}, 0);
+        const out = try std.fmt.allocPrintSentinel(a, "{s}" ++ settled_ext, .{p[0 .. p.len - leaf.len]}, 0);
         errdefer a.free(out);
         if (platform.renameNoReplace(p.ptr, out.ptr) != .ok) return error.PublishFailed;
         self.dropDir(true);
@@ -243,6 +245,34 @@ pub const Stage = struct {
         return error.NoDestination;
     }
 };
+
+/// What a helper names its stages by.
+pub const HELPER_STAGE = "sketerm-webdl";
+
+/// Whether `path`, reported by a helper, is a finished stage of its own
+/// (`Stage.settle`): the one file we may delete there on its word.
+pub fn isHelperStage(path: []const u8) bool {
+    const name = std.fs.path.basename(path);
+    return path.len > 0 and path[0] == '/' and std.mem.startsWith(u8, name, HELPER_STAGE ++ "-") and
+        std.mem.endsWith(u8, name, Stage.settled_ext);
+}
+
+test "only a helper's finished stage counts as one" {
+    const a = std.testing.allocator;
+    const td = pathz.TempDir.make("dl-helper-stage") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [512]u8 = undefined;
+    var stage: Stage = .{};
+    defer stage.discard(a);
+    try stage.begin(a, try std.fmt.bufPrint(&buf, "{s}/" ++ HELPER_STAGE, .{td.path()}));
+    try std.testing.expect(!isHelperStage(stage.path.?));
+    const file = c.fopen(stage.path.?.ptr, "wb") orelse return error.CreateFailed;
+    _ = c.fclose(file);
+    try stage.settle(a, 0, null);
+    try std.testing.expect(isHelperStage(stage.path.?));
+    for ([_][]const u8{ "", "/home/u/notes.data", "sketerm-webdl-abc.data", "/tmp/sketerm-webdl-abc/x", "/tmp/sketerm-webdl-abc" }) |other|
+        try std.testing.expect(!isHelperStage(other));
+}
 
 pub const Retry = enum { unavailable, download, delivery };
 

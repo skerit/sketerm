@@ -10,6 +10,8 @@ const clock = @import("../../util/clock.zig");
 const download_policy = @import("../../web/download.zig");
 const fpicker = @import("../../filebrowser/picker.zig");
 const fsserve = @import("../../mux/fsserve.zig");
+const fsdrive = @import("../../ipc/fsdrive.zig");
+const editorio = @import("../editorio.zig");
 const proto = @import("../../web/protocol.zig");
 const host_mod = @import("../webface.zig");
 const WebFace = host_mod.WebFace;
@@ -969,7 +971,46 @@ pub fn finishHandoff(self: *WebFace, d: *Download, ok: bool) void {
     self.updateDlRow(d);
 }
 
+/// The finished file on the helper's host that this row alone knows of: a
+/// delivery that was recorded belongs to the transfer service.
+pub fn orphanedStage(d: *const Download) ?[]const u8 {
+    if (d.source_host.len == 0 or d.upload_token != null or !download_policy.isHelperStage(d.path)) return null;
+    return d.path;
+}
+
+/// Deletes one file on another host, off the main thread and best effort.
+const RemoteUnlink = struct {
+    host: []u8,
+    path: []u8,
+
+    const a = std.heap.c_allocator;
+
+    fn start(host: []const u8, path: []const u8) void {
+        const host_copy = a.dupe(u8, host) catch return;
+        const path_copy = a.dupe(u8, path) catch return a.free(host_copy);
+        const job: RemoteUnlink = .{ .host = host_copy, .path = path_copy };
+        const thread = std.Thread.spawn(.{}, run, .{job}) catch return job.free();
+        thread.detach();
+    }
+
+    fn run(job: RemoteUnlink) void {
+        defer job.free();
+        editorio.withFs(job.host, job.path, unlink) catch |err|
+            std.debug.print("sketerm: a canceled download stays at {s}:{s}: {s}\n", .{ job.host, job.path, @errorName(err) });
+    }
+
+    fn unlink(path: []const u8, fs: *fsdrive.Fs) !void {
+        try fs.unlink(path);
+    }
+
+    fn free(job: RemoteUnlink) void {
+        a.free(job.host);
+        a.free(job.path);
+    }
+};
+
 pub fn removeDownload(self: *WebFace, d: *Download) void {
+    if (orphanedStage(d)) |path| RemoteUnlink.start(d.source_host, path);
     for (self.downloads.items, 0..) |it, idx| {
         if (it != d) continue;
         _ = self.downloads.orderedRemove(idx);

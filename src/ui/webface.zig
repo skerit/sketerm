@@ -4349,6 +4349,23 @@ test "an auto-accepted delivery takes the next free name instead of a file the u
     try t.expect(svc.submitted > 1 and svc.submitted == svc.dismissed);
 }
 
+test "a file a helper staged is ours to delete until its delivery is recorded" {
+    const t = std.testing;
+    var cl: Client = .{};
+    var face: WebFace = .{ .allocator = t.allocator, .cl = &cl, .widgets_dead = true };
+    defer face.downloads.deinit(t.allocator);
+    defer for (face.downloads.items) |d| d.free(t.allocator);
+    face.recordFailedRequest(1, "/tmp/sketerm-webdl-a1B2c3.data", "about:blank", "");
+    const d = face.downloads.items[0];
+    // On this machine the stage itself owns the file.
+    try t.expect(wf_dl.orphanedStage(d) == null);
+    t.allocator.free(d.source_host);
+    d.source_host = try t.allocator.dupe(u8, "box");
+    try t.expectEqualStrings(d.path, wf_dl.orphanedStage(d).?);
+    d.upload_token = try t.allocator.dupe(u8, "token");
+    try t.expect(wf_dl.orphanedStage(d) == null);
+}
+
 test "losing the helper withdraws the sign-in strip it was holding" {
     const t = std.testing;
     var cl: Client = .{};

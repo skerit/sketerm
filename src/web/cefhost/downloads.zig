@@ -72,7 +72,7 @@ pub fn downloadDecide(self: *Host, req: proto.DownloadDecide) void {
 fn beginStage(gpa: std.mem.Allocator, d: *Dl) ![:0]const u8 {
     var buf: [host_mod.STAGING_PATH_MAX]u8 = undefined;
     const dir = host_mod.stagingDir() orelse return error.NoStaging;
-    try d.stage.begin(gpa, try std.fmt.bufPrint(&buf, "{s}/sketerm-webdl", .{dir}));
+    try d.stage.begin(gpa, try std.fmt.bufPrint(&buf, "{s}/" ++ download.HELPER_STAGE, .{dir}));
     return d.stage.path.?;
 }
 
