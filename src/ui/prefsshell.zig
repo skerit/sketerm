@@ -116,6 +116,10 @@ pub const Shell = struct {
         const keys = c.gtk_event_controller_key_new();
         _ = c.g_signal_connect_data(keys, "key-pressed", @ptrCast(&onKey), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(window, @ptrCast(keys));
+        const space = c.gtk_event_controller_key_new();
+        c.gtk_event_controller_set_propagation_phase(@ptrCast(space), c.GTK_PHASE_CAPTURE);
+        _ = c.g_signal_connect_data(space, "key-pressed", @ptrCast(&onSpace), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        c.gtk_widget_add_controller(window, @ptrCast(space));
         return self;
     }
 
@@ -338,6 +342,17 @@ fn onSearchStarted(entry: *c.GtkSearchEntry, user: ?*anyopaque) callconv(.c) voi
     c.adw_navigation_split_view_set_show_content(self.split, 0);
     _ = c.gtk_widget_grab_focus(@ptrCast(@alignCast(entry)));
     c.gtk_editable_set_position(@ptrCast(@alignCast(entry)), -1);
+}
+
+/// Space on a setting works it. The search would take it otherwise, as it
+/// takes any letter typed outside a field.
+fn onSpace(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, mods: c.GdkModifierType, user: ?*anyopaque) callconv(.c) c.gboolean {
+    if (keyval != c.GDK_KEY_space and keyval != c.GDK_KEY_KP_Space) return 0;
+    if (mods & c.gtk_accelerator_get_default_mod_mask() != 0) return 0;
+    const focus = c.gtk_window_get_focus(@ptrCast(cast.userData(Shell, user).window)) orelse return 0;
+    if (!isA(focus, c.gtk_list_box_row_get_type())) return 0;
+    _ = c.gtk_widget_activate(focus);
+    return 1;
 }
 
 fn onKey(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, mods: c.GdkModifierType, user: ?*anyopaque) callconv(.c) c.gboolean {

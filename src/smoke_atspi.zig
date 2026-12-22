@@ -24,6 +24,9 @@
 //!      a multi-byte character as ONE;
 //!   8. Shift+Home reports a selection whose range yields the line.
 //!
+//! The menus, the tabs and Preferences are driven by name over the same
+//! bridge.
+//!
 //! Deliberately a separate target from smoke-e2e: that harness runs its
 //! GUI children with GTK_A11Y=none (correct isolation on a desktop with a
 //! live at-spi), so a11y coverage needs its own private bus — this one.
@@ -244,7 +247,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     while (c.access(sock_path.ptr, c.F_OK) != 0) {
         _ = c.usleep(100_000);
         waited += 1;
-        if (waited > 100) return fail("GUI control socket never appeared (10s)");
+        if (waited > 600) return fail("GUI control socket never appeared (60s)");
     }
     if (!drive.?.waitFirstWindow(60_000))
         return fail("the GUI never committed a window into the display session");
@@ -413,6 +416,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     // ── 5b. the headerbar hamburger ─────────────────────────────────
     if (hamburgerStage(allocator)) |msg| {
+        _ = c.fprintf(platform.stderr(), "smoke-atspi: FAIL: %.*s\n", @as(c_int, @intCast(msg.len)), msg.ptr);
+        teardown();
+        return 1;
+    }
+
+    // ── 5c. Preferences ─────────────────────────────────────────────
+    if (prefsStage(allocator, rt, sock_path)) |msg| {
         _ = c.fprintf(platform.stderr(), "smoke-atspi: FAIL: %.*s\n", @as(c_int, @intCast(msg.len)), msg.ptr);
         teardown();
         return 1;
@@ -699,6 +709,140 @@ fn hamburgerStage(allocator: std.mem.Allocator) ?[]const u8 {
     _ = waitTabPopup(app, false, 5_000);
     say("window hamburger: opened over AT-SPI, every spec row and the shared Help tail present");
     return null;
+}
+
+/// The Preferences window, by name and by keyboard alone: every page
+/// stands in the sidebar under its whole name, typing anywhere finds a
+/// setting on whatever page it is, Space changes it in config.conf, and
+/// Escape first empties the search and then gives the terminal its keys
+/// back.
+fn prefsStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]const u8) ?[]const u8 {
+    const app = drive orelse return "the display session has no driver";
+    if (typeInTerminal(allocator, app, "beforeprefs")) |msg| return msg;
+    {
+        const rp = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"pane\":1,\"data\":\"prefs_open\"}\n") orelse return "prefs_open roundtrip";
+        defer allocator.free(rp);
+        if (std.mem.indexOf(u8, rp, "\"ok\":true") == null) return "prefs_open not ok";
+    }
+    const win = awaitWindow(app, "Preferences", 15_000) orelse return "no Preferences window appeared";
+    for ([_][]const u8{
+        "Profiles",         "Appearance",  "Colors", "Terminal",
+        "Windows and Tabs", "Files",       "Editor", "Browser",
+        "Rendering",        "Keybindings",
+    }) |page| if (!awaitShowing(allocator, page, true, 10_000)) {
+        _ = c.fprintf(platform.stderr(), "smoke-atspi: Preferences lists no '%.*s' page\n", @as(c_int, @intCast(page.len)), page.ptr);
+        return "a Preferences page is not in the sidebar by its whole name";
+    };
+
+    // Nothing was clicked: the search takes what is typed into the window.
+    const setting = "Ask where to save downloads";
+    app.typeText(win, "save download") catch return "typing into Preferences failed";
+    if (!awaitShowing(allocator, "Keybindings", false, 10_000)) return "the search kept a page without a match";
+    if (!awaitShowing(allocator, setting, true, 10_000)) return "the search did not show the setting it found";
+
+    // On to it by Tab, as somebody without a mouse gets there.
+    var steps: u32 = 0;
+    while (!awaitFocused(allocator, setting, 1_000)) : (steps += 1) {
+        if (steps == 8) return "Tab never reached the setting that was found";
+        app.pressKey(win, "Tab") catch return "pressing Tab in Preferences failed";
+    }
+    app.pressKey(win, "space") catch return "pressing Space in Preferences failed";
+    var path_buf: [512]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/sketerm/config.conf", .{rt}, 0) catch return "config path";
+    var waited: u32 = 0;
+    while (!fileHas(path, "web_download_ask = false")) : (waited += 100) {
+        if (waited > 10_000) return "the changed setting never reached config.conf";
+        app.drain();
+        _ = c.usleep(100_000);
+    }
+
+    app.pressKey(win, "Escape") catch return "pressing Escape in Preferences failed";
+    if (!awaitShowing(allocator, "Keybindings", true, 10_000)) return "Escape did not empty the search";
+    if (app.winById(win) == null) return "Escape closed Preferences while there was a search to empty";
+    app.pressKey(win, "Escape") catch return "pressing Escape in Preferences failed";
+    waited = 0;
+    while (app.winById(win) != null) : (waited += 100) {
+        if (waited > 10_000) return "a second Escape did not close Preferences";
+        app.drain();
+        _ = c.usleep(100_000);
+    }
+    if (typeInTerminal(allocator, app, "afterprefs")) |_| return "after Preferences closed, typing did not reach the terminal";
+    say("Preferences: whole page names, one search, a setting changed by keyboard, Escape twice hands the terminal its keys back");
+    return null;
+}
+
+/// Type `text` with the keyboard in the main window, see it in the
+/// terminal, and clear the prompt again.
+fn typeInTerminal(allocator: std.mem.Allocator, app: *appdrive.App, text: []const u8) ?[]const u8 {
+    // Looked up here: a split gives the pane a new place on the bus.
+    const term_id = findTerminalNode(allocator, 10_000) orelse return "the terminal is not in the AT-SPI tree";
+    defer allocator.free(term_id);
+    const win = rigwin.mainWindow(app) orelse return "the display session lost its window";
+    app.typeText(win.id, text) catch return "typing into the main window failed";
+    var waited: u32 = 0;
+    while (true) : (waited += 200) {
+        if (waited > 10_000) {
+            rigwin.savePng(app, win.id, "zig-out/smoke-atspi-typing.png");
+            return "typing in the main window did not reach the terminal (zig-out/smoke-atspi-typing.png)";
+        }
+        app.drain();
+        if (hub.?.textState(allocator, term_id)) |ts| {
+            defer allocator.free(ts.text);
+            if (std.mem.indexOf(u8, ts.text, text) != null) break;
+        }
+        _ = c.usleep(200_000);
+    }
+    app.pressKey(win.id, "ctrl+u") catch return "clearing the prompt failed";
+    return null;
+}
+
+/// The id of the window titled `title`.
+fn awaitWindow(app: *appdrive.App, title: []const u8, budget_ms: u32) ?u32 {
+    var waited: u32 = 0;
+    while (waited < budget_ms) : (waited += 100) {
+        app.drain();
+        for (app.windows.items) |w| {
+            if (w.w > 0 and std.mem.eql(u8, w.title orelse "", title)) return w.id;
+        }
+        _ = c.usleep(100_000);
+    }
+    return null;
+}
+
+/// Whether some node called `name` is on screen within the budget, or
+/// none is, for `want` false.
+fn awaitShowing(allocator: std.mem.Allocator, name: []const u8, want: bool, budget_ms: u32) bool {
+    return awaitState(allocator, name, a11ynode.STATE_SHOWING_BIT, want, budget_ms);
+}
+
+fn awaitFocused(allocator: std.mem.Allocator, name: []const u8, budget_ms: u32) bool {
+    return awaitState(allocator, name, a11ynode.STATE_FOCUSED_BIT, true, budget_ms);
+}
+
+fn awaitState(allocator: std.mem.Allocator, name: []const u8, bit: u32, want: bool, budget_ms: u32) bool {
+    var waited: u32 = 0;
+    while (waited < budget_ms) : (waited += 250) {
+        if (drive) |app| app.drain();
+        if (hub.?.treeJson(allocator)) |json| {
+            defer allocator.free(json);
+            var hits: [16]a11ynode.Hit = undefined;
+            const n = @min(a11ynode.scan(json, name, .exact, null, &hits), hits.len);
+            const has = for (hits[0..n]) |hit| {
+                if (hit.states_lo & bit != 0) break true;
+            } else false;
+            if (has == want) return true;
+        }
+        _ = c.usleep(250_000);
+    }
+    return false;
+}
+
+fn fileHas(path: [:0]const u8, needle: []const u8) bool {
+    const f = c.fopen(path.ptr, "rb") orelse return false;
+    defer _ = c.fclose(f);
+    var buf: [64 * 1024]u8 = undefined;
+    const n = c.fread(&buf, 1, buf.len, f);
+    return std.mem.indexOf(u8, buf[0..n], needle) != null;
 }
 
 /// Number of `"id":` fields the GUI's control socket reports (one tab

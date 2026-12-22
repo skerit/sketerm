@@ -15,6 +15,7 @@ pub const ROLE_HEADING: u32 = 83;
 
 /// Low-word `AtspiStateType` bits.
 pub const STATE_EXPANDED_BIT: u32 = 1 << 10;
+pub const STATE_FOCUSED_BIT: u32 = 1 << 12;
 pub const STATE_SENSITIVE_BIT: u32 = 1 << 24;
 pub const STATE_SHOWING_BIT: u32 = 1 << 25;
 
