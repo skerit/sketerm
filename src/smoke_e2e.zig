@@ -6126,8 +6126,45 @@ fn webPrivateStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]c
         } else _ = c.fprintf(platform.stderr(), "smoke-e2e: no history.jsonl at %s (did the GUI's web store reach another daemon?)\n", history.ptr);
         return "the ordinary tab's page never reached the history journal, so the incognito absence proves nothing";
     }
+    if (historyEnter(allocator, app, sock, normal_pane, doc.lis.port)) |why| return why;
     if (!closePaneGone(allocator, sock, normal_pane)) return "the ordinary tab survived close-pane";
     if (!closePaneGone(allocator, sock, private_pane)) return "the incognito tab survived close-pane";
+    return null;
+}
+
+/// The History window opens the page that matches a query when Return
+/// follows the typing at once. `pane` shows /e2e-normal-visit; it visits a
+/// newer page first, so the list the window opens with has that on top.
+fn historyEnter(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8, pane: u32, port: u16) ?[]const u8 {
+    var req_buf: [256]u8 = undefined;
+    const nav = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"web-navigate\",\"pane\":{d},\"data\":\"http://127.0.0.1:{d}/e2e-newer-visit\"}}\n", .{ pane, port }) catch return "web-navigate request";
+    if (roundtrip(allocator, sock, nav)) |r| allocator.free(r) else return "navigating to the newer page failed";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "/e2e-newer-visit", 20_000)) return "the newer page never loaded";
+    const focus = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{pane}) catch return "focus request";
+    if (roundtrip(allocator, sock, focus)) |r| allocator.free(r) else return "focusing the browser pane failed";
+    const open = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"action\",\"pane\":{d},\"data\":\"web_history\"}}\n", .{pane}) catch return "web_history request";
+    if (roundtrip(allocator, sock, open)) |r| allocator.free(r) else return "web_history roundtrip failed";
+    const win = waitTitled(app, "History", 10_000) orelse return "web_history opened no History window";
+    app.focusWindow(win) catch return "activating the History window failed";
+    _ = app.waitIdle(300, 5_000);
+    app.typeText(win, "normal") catch return "typing the history query failed";
+    app.pressKey(win, "return") catch return "injecting return into the History window failed";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "/e2e-normal-visit", 15_000)) {
+        dumpWebList(allocator, sock);
+        if (app.screenshotPng(win, 1024, null, 0)) |shot| {
+            defer allocator.free(shot.png);
+            writePng("/tmp/sketerm-e2e-history-enter-fail.png", shot.png);
+        } else |_| {}
+        return "Return right after a history query did not open the page that matches it (/tmp/sketerm-e2e-history-enter-fail.png)";
+    }
+    // The first Escape clears the search, the second closes the window.
+    app.pressKey(win, "Escape") catch return "injecting Escape into the History window failed";
+    app.pressKey(win, "Escape") catch return "injecting Escape into the History window failed";
+    var waited: u32 = 0;
+    while (app.winById(win) != null) : (waited += 100) {
+        if (waited >= 5_000) return "Escape did not close the History window";
+        pumpFor(app, 100);
+    }
     return null;
 }
 
@@ -6650,8 +6687,8 @@ fn webEval(allocator: std.mem.Allocator, sock: [:0]const u8, pane: u32, code: []
     return null;
 }
 
-/// A title `web-list` reports for `pane`'s visible page contains
-/// `needle`.
+/// The title or address `web-list` reports for one of `pane`'s pages
+/// contains `needle`.
 fn webPaneTitled(allocator: std.mem.Allocator, sock: [:0]const u8, pane: u32, needle: []const u8) bool {
     const list = roundtrip(allocator, sock, "{\"cmd\":\"web-list\"}\n") orelse return false;
     defer allocator.free(list);

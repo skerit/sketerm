@@ -219,9 +219,11 @@ fn onEscape(_: ?*c.GtkWidget, _: ?*c.GVariant, user: ?*anyopaque) callconv(.c) c
 
 fn onStopSearch(_: *c.GtkSearchEntry, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(List, user);
-    // Escape in a search entry clears it first; an empty box means the
-    // user wants the window gone.
-    if (std.mem.span(c.gtk_editable_get_text(@ptrCast(self.search))).len == 0)
+    // Escape clears the search first; an empty box means the user wants
+    // the window gone.
+    if (cast.editableText(self.search).len > 0)
+        c.gtk_editable_set_text(@ptrCast(self.search), "")
+    else
         c.gtk_window_destroy(@ptrCast(self.window));
 }
 
