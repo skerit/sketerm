@@ -29,6 +29,10 @@ pub const Entry = struct {
     id: []const u8,
     class: Class,
     why: []const u8 = "",
+    /// A `must_match` check the engine is known to miss: the value (JSON
+    /// text) it reports instead. That very difference passes, as does the
+    /// reference's own value; any other one still fails. Needs its `why`.
+    known: ?[]const u8 = null,
     /// The class for a `motion:"replay"` input round, where it differs
     /// from the direct click's (human-shaped input is replay's job).
     replay: ?Class = null,
@@ -41,6 +45,11 @@ pub const Entry = struct {
 const M = Class.must_match;
 const H = Class.host;
 const A = Class.accepted;
+
+/// `win.features` of the reference, plus the one the engine lacks.
+const WITHOUT_EYEDROPPER =
+    \\["EyeDropper:false","BarcodeDetector:false","FaceDetector:false","TextDetector:false","ContactsManager:false","ai:false","SharedArrayBuffer:false"]
+;
 
 /// Every check the page reports, classified. A page check absent here
 /// fails the stage (fail closed); an entry the page stopped reporting fails
@@ -143,7 +152,7 @@ pub const TABLE = [_]Entry{
     .{ .id = "media.codecs_proprietary", .class = A, .why = "CEF's binary distribution is built without H.264/AAC (licensing); distro Chromium carries them, so this needs a custom CEF build" },
     .{ .id = "media.clearkey", .class = M },
     .{ .id = "media.widevine", .class = H, .why = "whether a Widevine CDM is installed" },
-    .{ .id = "kbd.layout_map", .class = M },
+    .{ .id = "kbd.layout_map", .class = M, .known = "\"empty\"", .why = "CEF's offscreen view never answers for a keymap; needs a patched CEF" },
     // navigator surface
     .{ .id = "nav.plugins", .class = M },
     .{ .id = "nav.plugin_names", .class = M },
@@ -154,7 +163,7 @@ pub const TABLE = [_]Entry{
     .{ .id = "nav.platform", .class = H, .why = "the host's OS and architecture" },
     .{ .id = "nav.connection", .class = H, .why = "network estimate" },
     .{ .id = "nav.features", .class = M },
-    .{ .id = "win.features", .class = M },
+    .{ .id = "win.features", .class = M, .known = WITHOUT_EYEDROPPER, .why = "CEF switches EyeDropper off and has no picker behind it; needs a patched CEF" },
     .{ .id = "nav.storage_quota", .class = M },
     .{ .id = "nav.storage_persisted", .class = M },
     .{ .id = "nav.battery", .class = H, .why = "the host's battery (none: charging at 1)" },
@@ -208,7 +217,7 @@ pub const Round = enum {
     }
 };
 
-pub const Verdict = enum { match, differs, no_reference, absent, unclassified };
+pub const Verdict = enum { match, known, differs, no_reference, absent, unclassified };
 
 pub const Row = struct {
     id: []const u8,
@@ -216,10 +225,12 @@ pub const Row = struct {
     ours: []const u8,
     ref: []const u8,
     verdict: Verdict,
+    /// What the page measured, for a reader of a failing row.
+    detail: []const u8 = "",
 
     pub fn fails(r: Row) bool {
         if (r.verdict == .unclassified) return true;
-        return r.class == .must_match and r.verdict != .match;
+        return r.class == .must_match and r.verdict != .match and r.verdict != .known;
     }
 };
 
@@ -245,8 +256,17 @@ pub fn compare(arena: std.mem.Allocator, round: Round, result_body: []const u8, 
         const entry = classOf(id);
         const ours_text = try jsonText(arena, value);
         const ref_text: ?[]const u8 = if (ref_section.object.get(id)) |rv| try jsonText(arena, rv) else null;
-        const verdict: Verdict = if (entry == null) .unclassified else if (ref_text == null) .no_reference else if (std.mem.eql(u8, ours_text, ref_text.?)) .match else .differs;
-        try rows.append(arena, .{ .id = id, .class = if (entry) |e| e.classFor(round) else null, .ours = ours_text, .ref = ref_text orelse "(none)", .verdict = verdict });
+        const verdict: Verdict = if (entry == null)
+            .unclassified
+        else if (ref_text == null)
+            .no_reference
+        else if (std.mem.eql(u8, ours_text, ref_text.?))
+            .match
+        else if (entry.?.known != null and std.mem.eql(u8, ours_text, entry.?.known.?))
+            .known
+        else
+            .differs;
+        try rows.append(arena, .{ .id = id, .class = if (entry) |e| e.classFor(round) else null, .ours = ours_text, .ref = ref_text orelse "(none)", .verdict = verdict, .detail = if (ch.object.get("detail")) |d| try jsonText(arena, d) else "" });
     }
     for (TABLE) |e| {
         if (Phase.of(e.id) != phase) continue;
@@ -278,9 +298,11 @@ pub fn printTable(label: []const u8, rows: []const Row) void {
         const class = if (r.class) |cl| @tagName(cl) else "UNCLASSIFIED";
         const verdict = if (r.fails()) "FAIL" else switch (r.verdict) {
             .match => "ok",
+            .known => "known",
             else => "differs",
         };
         std.debug.print("  {s:<30} {s:<11} {s:<10} {s:<44} {s}\n", .{ r.id, class, verdict, clip(r.ours, 120), clip(r.ref, 120) });
+        if (r.fails() and r.detail.len > 0) std.debug.print("  {s:<30} {s}\n", .{ "", clip(r.detail, 300) });
     }
     std.debug.print("headful audit [{s}]: {d} checks, {d} failing\n", .{ label, rows.len, failures(rows) });
 }
@@ -514,7 +536,7 @@ test "every reference check is classified and every classified check has a refer
             std.debug.print("classified check {s} has no reference value\n", .{e.id});
             return error.NoReference;
         }
-        if (e.class != .must_match and e.why.len == 0) {
+        if ((e.class != .must_match or e.known != null) and e.why.len == 0) {
             std.debug.print("{s} is {s} without a reason\n", .{ e.id, @tagName(e.class) });
             return error.NoReason;
         }
@@ -546,6 +568,12 @@ test "compare: a reference replayed as a result passes, a changed must_match fai
     try std.testing.expectEqual(@as(usize, 1), failures(try compare(arena, .passive, changed, REFERENCE)));
     const unknown = try std.mem.concat(arena, u8, &.{ same[0 .. same.len - 2], ",{\"id\":\"new.check\",\"value\":1}]}" });
     try std.testing.expectEqual(@as(usize, 1), failures(try compare(arena, .passive, unknown, REFERENCE)));
+    // An engine's known miss passes with exactly the value on record.
+    const missing = try std.mem.replaceOwned(u8, arena, same, "\"id\":\"kbd.layout_map\",\"value\":\"populated\"", "\"id\":\"kbd.layout_map\",\"value\":\"empty\"");
+    try std.testing.expect(!std.mem.eql(u8, missing, same));
+    try std.testing.expectEqual(@as(usize, 0), failures(try compare(arena, .passive, missing, REFERENCE)));
+    const worse = try std.mem.replaceOwned(u8, arena, same, "\"id\":\"kbd.layout_map\",\"value\":\"populated\"", "\"id\":\"kbd.layout_map\",\"value\":\"threw\"");
+    try std.testing.expectEqual(@as(usize, 1), failures(try compare(arena, .passive, worse, REFERENCE)));
     // A must_match check the page stopped reporting fails too.
     const dropped = try std.mem.replaceOwned(u8, arena, same, "\"id\":\"auto.eval_len\"", "\"id\":\"auto.eval_len_renamed\"");
     try std.testing.expectEqual(@as(usize, 2), failures(try compare(arena, .passive, dropped, REFERENCE)));

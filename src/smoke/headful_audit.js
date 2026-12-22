@@ -331,7 +331,10 @@ async function runAudit() {
   await safe('dt.table_vs_log', 'devtools', () => {
     const o = {}; for (let g = 0; g < 500; g++) o['' + g] = '' + g;
     const a = []; for (let i = 0; i < 50; i++) a.push(o);
-    const per = (f) => { const s = performance.now(); for (let i = 0; i < 20; i++) f(a); return (performance.now() - s) / 20; };
+    // Enough calls for many ticks of a 0.1 ms clock: with 20, one tick
+    // was a sixth of the sample and a busy host could fake the ratio.
+    const N = 100;
+    const per = (f) => { const s = performance.now(); for (let i = 0; i < N; i++) f(a); return (performance.now() - s) / N; };
     for (let w = 0; w < 3; w++) { console.table(a); console.log(a); }
     let tb = 1e9, lg = 1e9;
     for (let r = 0; r < 5; r++) { tb = Math.min(tb, per(x => console.table(x))); lg = Math.min(lg, per(x => console.log(x))); }

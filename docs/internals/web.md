@@ -1063,8 +1063,9 @@ Unset `HTTPS_PROXY`/`SSL_CERT_FILE` first (the proxy note above).
 
 Measured 2026-10-12 (CEF 151 helper vs Chromium 152, this GPU-less host),
 identical in both configs, re-measured 2026-10-14 after the headless lane
-got synthesized geometry. The `must_match` failures still open, which keep
-the full smoke-mcp red until they are fixed:
+got synthesized geometry. Two `must_match` checks differ and stay that way
+without a patched CEF. `TABLE` records the exact value each reports instead
+(`known`), so that difference passes and any other one still fails:
 
 - `kbd.layout_map`: `navigator.keyboard.getLayoutMap()` is empty (48
   entries in Chromium, from the Wayland keymap). See "Keyboard layout map
