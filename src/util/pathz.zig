@@ -100,7 +100,16 @@ pub fn makeParentDirs(path: []const u8) Error!void {
 /// ignored and a plain file or symlink is unlinked rather than descended.
 /// Names are collected BEFORE anything is unlinked: deleting during
 /// readdir skips entries and quietly leaves half the tree behind.
+///
+/// It never enters a directory on another file system. A runtime folder
+/// we made for an app can hold mounts of the app's (gvfsd's `gvfs` with
+/// its network shares, the document portal's `doc`), and deleting through
+/// one deletes the user's files on the other side.
 pub fn removeTree(path: []const u8) void {
+    removeTreeOn(path, null);
+}
+
+fn removeTreeOn(path: []const u8, device: ?c.dev_t) void {
     var z_buf: [4096]u8 = undefined;
     const zpath = pathZ(&z_buf, path) catch return;
     // lstat BEFORE opendir: opendir follows a symlink, and a link to a
@@ -112,6 +121,8 @@ pub fn removeTree(path: []const u8) void {
         _ = c.unlink(zpath);
         return;
     }
+    // Directories only: overlayfs reports other devices for plain files.
+    if (device) |dev| if (st.st_dev != dev) return;
     if (c.opendir(zpath)) |dir| {
         const a = std.heap.page_allocator;
         var kids: std.ArrayList([]u8) = .empty;
@@ -126,7 +137,7 @@ pub fn removeTree(path: []const u8) void {
             kids.append(a, child) catch a.free(child);
         }
         _ = c.closedir(dir);
-        for (kids.items) |child| removeTree(child);
+        for (kids.items) |child| removeTreeOn(child, st.st_dev);
     }
     _ = c.rmdir(zpath);
 }
@@ -555,4 +566,54 @@ test "findExecutable: PATH entries, direct paths, and never a directory" {
     // Empty PATH: nothing resolves, and "." is not consulted.
     try std.testing.expect(c.setenv("PATH", "", 1) == 0);
     try std.testing.expect(!executableOnPath("sketerm-fake-tool"));
+}
+
+test "removeTree leaves a mounted file system alone" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const t = std.testing;
+    const td = TempDir.make("rmtree-mount") orelse return error.SkipZigTest;
+    defer td.remove();
+    var b1: [256]u8 = undefined;
+    var b2: [256]u8 = undefined;
+    var b3: [256]u8 = undefined;
+    var b4: [256]u8 = undefined;
+    const tree = try std.fmt.bufPrintSentinel(&b1, "{s}/tree", .{td.path()}, 0);
+    const own = try std.fmt.bufPrintSentinel(&b2, "{s}/tree/own", .{td.path()}, 0);
+    const share = try std.fmt.bufPrintSentinel(&b3, "{s}/tree/share", .{td.path()}, 0);
+    const file = try std.fmt.bufPrintSentinel(&b4, "{s}/tree/share/report.txt", .{td.path()}, 0);
+    for ([_][:0]const u8{ tree, own, share }) |d| try t.expectEqual(@as(c_int, 0), c.mkdir(d.ptr, 0o700));
+
+    // A tmpfs stands in for the share, in a mount namespace of a child.
+    const SKIP = 77;
+    const uid = c.getuid();
+    const gid = c.getgid();
+    const pid = c.fork();
+    try t.expect(pid >= 0);
+    if (pid == 0) {
+        if (linux.errno(linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNS)) != .SUCCESS) c._exit(SKIP);
+        // Both ids need a mapping, or no file can be made on the tmpfs.
+        var map: [2][32]u8 = undefined;
+        for ([_]struct { [*:0]const u8, []const u8 }{
+            .{ "/proc/self/setgroups", "deny" },
+            .{ "/proc/self/uid_map", std.fmt.bufPrint(&map[0], "0 {d} 1", .{uid}) catch unreachable },
+            .{ "/proc/self/gid_map", std.fmt.bufPrint(&map[1], "0 {d} 1", .{gid}) catch unreachable },
+        }) |w| {
+            const fd = c.open(w[0], c.O_WRONLY);
+            if (fd < 0 or c.write(fd, w[1].ptr, w[1].len) != w[1].len) c._exit(SKIP);
+            _ = c.close(fd);
+        }
+        if (linux.errno(linux.mount("tmpfs", share.ptr, "tmpfs", 0, 0)) != .SUCCESS) c._exit(SKIP);
+        const f = c.fopen(file.ptr, "w") orelse c._exit(2);
+        _ = c.fclose(f);
+        removeTree(tree);
+        c._exit(if (c.access(file.ptr, c.F_OK) == 0 and c.access(own.ptr, c.F_OK) != 0) 0 else 1);
+    }
+    var status: c_int = 0;
+    try t.expectEqual(pid, c.waitpid(pid, &status, 0));
+    if (c.WIFEXITED(status) and c.WEXITSTATUS(status) == SKIP) return error.SkipZigTest;
+    try t.expectEqual(@as(c_int, 0), status);
+    // Unmounted, the same call takes the rest.
+    removeTree(tree);
+    try t.expect(c.access(tree.ptr, c.F_OK) != 0);
 }

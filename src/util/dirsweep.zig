@@ -125,7 +125,8 @@ pub fn sweepTrees(dir: [*:0]const u8, policy: Policy) void {
 }
 
 /// Remove `name` (a directory under `parent`) and its contents. Best
-/// effort: whatever cannot be removed stays.
+/// effort: whatever cannot be removed stays, and a directory another file
+/// system is mounted on is not entered (see `pathz.removeTree`).
 fn removeTree(parent: c_int, name: [*:0]const u8, depth: usize) void {
     if (depth < MAX_TREE_DEPTH) {
         const fd = c.openat(parent, name, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
@@ -133,16 +134,17 @@ fn removeTree(parent: c_int, name: [*:0]const u8, depth: usize) void {
             if (c.fdopendir(fd)) |d| {
                 defer _ = c.closedir(d);
                 const inner = c.dirfd(d);
+                var here: c.struct_stat = undefined;
+                if (c.fstat(inner, &here) != 0) return;
                 while (c.readdir(d)) |ent| {
                     const child: [*:0]const u8 = @ptrCast(&ent.*.d_name);
                     const span = std.mem.span(child);
                     if (std.mem.eql(u8, span, ".") or std.mem.eql(u8, span, "..")) continue;
                     var st: c.struct_stat = undefined;
                     if (c.fstatat(inner, child, &st, c.AT_SYMLINK_NOFOLLOW) != 0) continue;
-                    if ((st.st_mode & c.S_IFMT) == c.S_IFDIR)
-                        removeTree(inner, child, depth + 1)
-                    else
-                        _ = c.unlinkat(inner, child, 0);
+                    if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) {
+                        if (st.st_dev == here.st_dev) removeTree(inner, child, depth + 1);
+                    } else _ = c.unlinkat(inner, child, 0);
                 }
             } else _ = c.close(fd);
         }

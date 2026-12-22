@@ -13,6 +13,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const dbus = @import("dbus.zig");
 const dbusconn = @import("dbusconn.zig");
+const pathz = @import("../util/pathz.zig");
 
 const nowMs = @import("../util/clock.zig").nowMs;
 const appendJsonString = @import("../util/jsonstr.zig").append;
@@ -251,31 +252,32 @@ pub const Hub = struct {
             _ = c.unlink(@ptrCast(&zbuf));
         }
         if (self.rt_dir) |dir| {
-            removeA11yTree(dir);
+            waitGvfsGone(dir);
+            pathz.removeTree(dir);
             self.allocator.free(dir);
         }
         self.allocator.free(self.bus_path);
         self.allocator.free(self.bus_addr_z);
     }
 
-    /// Removes the private a11y runtime tree without forking after EGL init.
-    fn removeA11yTree(dir: []const u8) void {
-        var zbuf: [4096]u8 = undefined;
-        const zdir = std.fmt.bufPrintSentinel(&zbuf, "{s}", .{dir}, 0) catch return;
-        if (c.opendir(zdir.ptr)) |dp| {
-            while (c.readdir(dp)) |entry| {
-                const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry.*.d_name)));
-                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-                var child_buf: [4096]u8 = undefined;
-                const child = std.fmt.bufPrintSentinel(&child_buf, "{s}/{s}", .{ dir, name }, 0) catch continue;
-                if (c.unlinkat(c.AT_FDCWD, child.ptr, 0) != 0) {
-                    removeA11yTree(child);
-                    _ = c.unlinkat(c.AT_FDCWD, child.ptr, c.AT_REMOVEDIR);
-                }
-            }
-            _ = c.closedir(dp);
+    /// gvfsd mounts `gvfs` in the bus's runtime folder and takes it away
+    /// when the bus is gone, a moment after it: the folder is only empty,
+    /// and removable, then. Bounded; a mount that stays is left alone.
+    fn waitGvfsGone(dir: []const u8) void {
+        var buf: [4096]u8 = undefined;
+        const mount = std.fmt.bufPrintSentinel(&buf, "{s}/gvfs", .{dir}, 0) catch return;
+        var outer: c.struct_stat = undefined;
+        var dir_buf: [4096]u8 = undefined;
+        if (c.stat(pathz.pathZ(&dir_buf, dir) catch return, &outer) != 0) return;
+        const deadline = nowMs() + 1_000;
+        while (nowMs() < deadline) {
+            var inner: c.struct_stat = undefined;
+            // A mount whose server just died fails with ENOTCONN.
+            const rc = c.lstat(mount.ptr, &inner);
+            if (rc == 0 and inner.st_dev == outer.st_dev) return;
+            if (rc != 0 and std.posix.errno(rc) == .NOENT) return;
+            _ = c.usleep(10_000);
         }
-        _ = c.rmdir(zdir.ptr);
     }
 
     /// Connect to the a11y bus and serialize the tree from the

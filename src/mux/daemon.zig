@@ -368,10 +368,6 @@ pub const Session = struct {
             self.allocator.free(p);
         }
         if (self.audio_capture_base) |p| self.allocator.free(p);
-        if (self.runtime_dir_path) |p| {
-            pathz.removeTree(p);
-            self.allocator.free(p);
-        }
         if (self.a11y) |*h| h.deinit();
         self.foreign.deinit();
         switch (self.source) {
@@ -379,6 +375,11 @@ pub const Session = struct {
                 self.exit_status = code;
             },
             .cast => |cp| cp.destroy(),
+        }
+        // After the app: it may still write there while it runs.
+        if (self.runtime_dir_path) |p| {
+            pathz.removeTree(p);
+            self.allocator.free(p);
         }
         self.parser.deinit();
         self.screen.deinit();
