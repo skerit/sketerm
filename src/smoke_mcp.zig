@@ -716,6 +716,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         say("smoke-mcp: focused refused documents ok");
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_MCP_WEBPREFETCH_ONLY") != null) {
+        var bin_buf: [4096:0]u8 = undefined;
+        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the prefetch stage");
+        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
+        defer _ = unsetEnv("SKETERM_WEB_BIN");
+        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
+        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
+        webPrefetchStage(allocator, exe);
+        say("smoke-mcp: focused pages fetched ahead of time ok");
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_MCP_WEBFETCH_ONLY") != null) {
         var bin_buf: [4096:0]u8 = undefined;
         const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the web_fetch stage");
@@ -8699,6 +8710,214 @@ fn webRefusedStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const
     m.closeStdinWait();
 }
 
+/// Stage pf's site. `/from/<way>/<host>` announces `/ahead` on that host the
+/// way it is called; nobody ever asks for `/ahead` but the browser itself,
+/// until its link is clicked.
+const AheadHttp = struct {
+    lis: tcpserver.Listener = .{ .backlog = 32, .poll_ms = 100 },
+    /// Requests for `/ahead` per host.
+    here: std.atomic.Value(u32) = .init(0),
+    there: std.atomic.Value(u32) = .init(0),
+    /// `/ahead` ran as a page that nobody had opened yet.
+    ran_ahead: std.atomic.Value(u32) = .init(0),
+
+    /// Every way a page has. The first is Chromium's hidden page, which
+    /// shows in no log: it comes first, so that the rest of the stage is
+    /// the time its request has to arrive.
+    const Way = enum { link_prerender, link_prefetch, link_as_document, link_header, rules, rules_header, rules_by_script, prerender_rules };
+    const ahead = "<!doctype html><title>pf-ahead</title><p>AHEAD-BODY</p><script>if (document.prerendering) fetch('/ran-ahead')</script>";
+    /// Announces a new url every few ms for as long as it stands.
+    const restless =
+        \\<!doctype html><title>pf-restless</title><script>let n = 0; setInterval(() => {
+        \\  const s = document.createElement("script"); s.type = "speculationrules";
+        \\  s.textContent = JSON.stringify({ prefetch: [{ urls: ["http://localhost:" + location.port + "/ahead?" + n++], eagerness: "immediate" }] });
+        \\  document.head.append(s); }, 10);</script>
+    ;
+
+    fn onConn(user: ?*anyopaque, afd: c_int) bool {
+        const self: *AheadHttp = @ptrCast(@alignCast(user.?));
+        var buf: [16384]u8 = undefined;
+        const raw = tcpserver.readRequest(afd, &buf, 3000);
+        const path_start = (std.mem.indexOfScalar(u8, raw, ' ') orelse return false) + 1;
+        const path_end = std.mem.indexOfScalarPos(u8, raw, path_start, ' ') orelse return false;
+        const path = raw[path_start..path_end];
+        if (std.mem.startsWith(u8, path, "/from/")) {
+            var parts = std.mem.splitScalar(u8, path["/from/".len..], '/');
+            const way = std.meta.stringToEnum(Way, parts.first()) orelse return false;
+            self.announce(afd, way, parts.rest()) catch {};
+        } else if (std.mem.startsWith(u8, path, "/ahead")) {
+            _ = (if (std.mem.indexOf(u8, raw, "Host: localhost:") != null) &self.there else &self.here).fetchAdd(1, .acq_rel);
+            tcpserver.respondOk(afd, "text/html", ahead, "");
+        } else if (std.mem.startsWith(u8, path, "/rules/")) {
+            var body: [256]u8 = undefined;
+            tcpserver.respondOk(afd, "application/speculationrules+json", std.fmt.bufPrint(&body, "{{\"prefetch\":[{{\"urls\":[\"http://{s}:{d}/ahead\"],\"eagerness\":\"immediate\"}}]}}", .{ path["/rules/".len..], self.lis.port }) catch return false, "");
+        } else if (std.mem.eql(u8, path, "/ran-ahead")) {
+            _ = self.ran_ahead.fetchAdd(1, .acq_rel);
+            tcpserver.respondOk(afd, "text/plain", "", "");
+        } else if (std.mem.eql(u8, path, "/restless")) {
+            tcpserver.respondOk(afd, "text/html", restless, "");
+        } else if (std.mem.eql(u8, path, "/slow")) {
+            _ = c.usleep(300_000);
+            tcpserver.respondOk(afd, "text/html", "<!doctype html><title>pf-slow</title><p>SLOW</p>", "");
+        } else tcpserver.respond(afd, "404 Not Found", "text/plain", "?", "");
+        return false;
+    }
+
+    fn announce(self: *AheadHttp, afd: c_int, way: Way, host: []const u8) !void {
+        var url_buf: [128]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://{s}:{d}/ahead", .{ host, self.lis.port });
+        var rules_buf: [256]u8 = undefined;
+        const rules = try std.fmt.bufPrint(&rules_buf, "{{\"{s}\":[{{\"urls\":[\"{s}\"],\"eagerness\":\"immediate\"}}]}}", .{ if (way == .prerender_rules) "prerender" else "prefetch", url });
+        var head_buf: [512]u8 = undefined;
+        const head = switch (way) {
+            .link_prerender => try std.fmt.bufPrint(&head_buf, "<link rel=\"prerender\" href=\"{s}\">", .{url}),
+            .link_prefetch => try std.fmt.bufPrint(&head_buf, "<link rel=\"prefetch\" href=\"{s}\">", .{url}),
+            .link_as_document => try std.fmt.bufPrint(&head_buf, "<link rel=\"prefetch\" as=\"document\" href=\"{s}\">", .{url}),
+            .rules, .prerender_rules => try std.fmt.bufPrint(&head_buf, "<script type=\"speculationrules\">{s}</script>", .{rules}),
+            .rules_by_script => try std.fmt.bufPrint(&head_buf, "<script>const s = document.createElement('script'); s.type = 'speculationrules'; s.textContent = '{s}'; document.head.append(s);</script>", .{rules}),
+            .link_header, .rules_header => "",
+        };
+        var extra_buf: [256]u8 = undefined;
+        const extra = switch (way) {
+            .link_header => try std.fmt.bufPrint(&extra_buf, "Link: <{s}>; rel=prefetch\r\n", .{url}),
+            .rules_header => try std.fmt.bufPrint(&extra_buf, "Speculation-Rules: \"/rules/{s}\"\r\n", .{host}),
+            else => "",
+        };
+        var body_buf: [1024]u8 = undefined;
+        tcpserver.respondOk(afd, "text/html", try std.fmt.bufPrint(&body_buf, "<!doctype html><title>pf-announces</title>{s}<p>ANNOUNCES</p><a href=\"{s}\">Open it</a>", .{ head, url }), extra);
+    }
+};
+
+/// The row for `/ahead` in the view's log past `since`, fetched ahead of time
+/// or opened as a `document`, once it has an answer.
+fn answeredRow(m: *Mcp, arena: std.mem.Allocator, pane: i64, since: i64, document: bool, comptime what: []const u8) std.json.ObjectMap {
+    const until = nowMs() + 20_000;
+    while (nowMs() < until) : (_ = c.usleep(30_000)) {
+        const net = capSc(arena, m.callTool("web_network", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"since\":{d}}}", .{ pane, since }) catch fail("oom")), what, false);
+        for (net.get("requests").?.array.items) |row| {
+            const r = row.object;
+            if (!std.mem.endsWith(u8, scStr(r, "url", what), "/ahead") or r.get("pending") != null) continue;
+            if (std.mem.eql(u8, scStr(r, "type", what), "document") == document) return r;
+        }
+    }
+    say(m.callTool("web_network", std.fmt.allocPrint(arena, "{{\"pane\":{d}}}", .{pane}) catch fail("oom")));
+    fail(what ++ ": the request never showed in the log");
+}
+
+/// Stage pf: what a page has the browser fetch before anybody opened it, in
+/// every way a page can. Refused, it is a row in the log and nothing about
+/// the page: a speculation rule's fetch comes typed as a main document, and
+/// the page that announced it was called blocked. Allowed, it is no visit.
+/// Opened after all, it is judged as a navigation although it is here already.
+fn webPrefetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var http = AheadHttp{};
+    if (!http.lis.start(&http, &AheadHttp.onConn)) fail("pf: could not bind the loopback fixture");
+    defer http.lis.deinit();
+    const port = http.lis.port;
+    const print = std.fmt.allocPrint;
+    const here = "{\"allow_hosts\":[\"127.0.0.1\"],\"allow_private_addresses\":true}";
+
+    var m = Mcp.spawn(allocator, exe, &.{});
+    m.initialize();
+
+    // (1) Refused, on web_open and on web_navigate.
+    var tab: i64 = 0;
+    for ([_][]const u8{ "web_open", "web_navigate" }) |tool| {
+        for (std.enums.values(AheadHttp.Way)) |way| {
+            const where = (if (tab == 0) print(arena, "\"policy\":{s}", .{here}) else print(arena, "\"pane\":{d}", .{tab})) catch fail("oom");
+            const since = if (tab == 0) 0 else capInt(capSc(arena, m.callTool("web_network", print(arena, "{{\"pane\":{d},\"max\":1}}", .{tab}) catch fail("oom")), "pf: log head", false), "next_seq");
+            // Whatever the page announces has been announced when it is idle.
+            const line = m.callToolTimeout(tool, print(arena, "{{{s},\"url\":\"http://127.0.0.1:{d}/from/{s}/localhost\",\"snapshot\":\"full\",\"wait\":\"network_idle\"}}", .{ where, port, @tagName(way) }) catch fail("oom"), 60_000);
+            const r = capSc(arena, line, "pf: a page that announces another", false);
+            std.debug.print("smoke-mcp: pf {s} {s}\n", .{ tool, @tagName(way) });
+            const n = navOf(r, "pf: announces");
+            if (!std.mem.eql(u8, scStr(n, "outcome", "pf: outcome"), "page") or n.get("blocked_reason").? != .null or
+                !std.mem.endsWith(u8, scStr(n, "url", "pf: url"), "/localhost") or !r.get("settled").?.bool or
+                r.get("load_error") != null or r.get("document") == null or !r.get("wait").?.object.get("met").?.bool)
+            {
+                say(line);
+                fail("pf: a refused prefetch reads as the page's own refusal");
+            }
+            const pane = capInt(r, "view");
+            // The hidden page belongs to no view, so no log can show it.
+            if (way != .link_prerender) {
+                const row = answeredRow(&m, arena, pane, since, false, "pf: refused");
+                if (!row.get("blocked").?.bool) fail("pf: the policy let a prefetch through");
+                expectFact(row, "reason", switch (way) {
+                    .rules, .rules_header, .rules_by_script, .prerender_rules => "top_host",
+                    else => "sub_host",
+                }, "pf: a refused prefetch does not say why");
+            }
+            if (tab == 0) {
+                const p = capSc(arena, m.callTool("web_policy", print(arena, "{{\"pane\":{d}}}", .{pane}) catch fail("oom")), "pf: policy", false);
+                if (capInt(p, "navigations") != 1 or p.get("exhausted").?.bool) fail("pf: a refused prefetch counts as a visit");
+                if (way == .prerender_rules) tab = pane else _ = capSc(arena, m.callTool("web_close", print(arena, "{{\"pane\":{d}}}", .{pane}) catch fail("oom")), "pf: close", false);
+            }
+        }
+    }
+
+    // (2) The page before goes on announcing while the client waits for its
+    // next one: what is refused meanwhile is not that one.
+    for (0..3) |_| {
+        _ = capSc(arena, m.callTool("web_navigate", print(arena, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/restless\"}}", .{ tab, port }) catch fail("oom")), "pf: restless", false);
+        const line = m.callToolTimeout("web_navigate", print(arena, "{{\"pane\":{d},\"url\":\"http://127.0.0.1:{d}/slow\"}}", .{ tab, port }) catch fail("oom"), 60_000);
+        const r = capSc(arena, line, "pf: slow", false);
+        if (r.get("load_error") != null or !std.mem.eql(u8, scStr(navOf(r, "pf: slow"), "outcome", "pf: slow"), "page") or !std.mem.eql(u8, scStr(r, "title", "pf: slow"), "pf-slow")) {
+            say(line);
+            fail("pf: a prefetch of the page before was taken for the page the client waits for");
+        }
+    }
+    if (http.there.load(.acquire) != 0) fail("pf: a refused prefetch reached the network");
+
+    // (3) Allowed and then opened.
+    for ([_]AheadHttp.Way{ .rules, .prerender_rules }) |way| {
+        http.here.store(0, .release);
+        const r = capSc(arena, m.callToolTimeout("web_open", print(arena, "{{\"url\":\"http://127.0.0.1:{d}/from/{s}/127.0.0.1\",\"wait\":\"network_idle\",\"policy\":{{\"allow_hosts\":[\"127.0.0.1\"],\"allow_private_addresses\":true,\"max_navigations\":2}}}}", .{ port, @tagName(way) }) catch fail("oom"), 60_000), "pf: allowed", false);
+        const n = navOf(r, "pf: allowed");
+        expectFact(n, "outcome", "page", "pf: an allowed prefetch reads as the page's replacement");
+        if (!std.mem.endsWith(u8, scStr(n, "url", "pf: allowed"), "/127.0.0.1")) fail("pf: the reply names the prefetched url as the page's");
+        const pane = capInt(r, "view");
+        if (capInt(answeredRow(&m, arena, pane, 0, false, "pf: fetched"), "status") != 200) fail("pf: an allowed prefetch has no answer in the log");
+        const policy = print(arena, "{{\"pane\":{d}}}", .{pane}) catch fail("oom");
+        if (capInt(capSc(arena, m.callTool("web_policy", policy), "pf: before", false), "navigations") != 1) fail("pf: a prefetch counts as a visit");
+        _ = capSc(arena, m.callTool("web_act", print(arena, "{{\"pane\":{d},\"name\":\"Open it\",\"action\":\"click\"}}", .{pane}) catch fail("oom")), "pf: click", false);
+        _ = capSc(arena, m.callTool("web_wait", print(arena, "{{\"pane\":{d},\"for\":\"title\",\"arg\":\"pf-ahead\"}}", .{pane}) catch fail("oom")), "pf: opened", false);
+        if (answeredRow(&m, arena, pane, 0, true, "pf: opened").get("blocked").?.bool) fail("pf: the opened page is logged as refused");
+        if (capInt(capSc(arena, m.callTool("web_policy", policy), "pf: after", false), "navigations") != 2) fail("pf: opening a prefetched page is no visit");
+        // Which is what makes the next check one: the bytes were here.
+        if (http.here.load(.acquire) != 1) fail("pf: the opened page was not served from its prefetch");
+        _ = capSc(arena, m.callTool("web_close", policy), "pf: close", false);
+    }
+
+    // (4) Fetched while the policy allowed it, opened when it no longer does.
+    {
+        const r = capSc(arena, m.callToolTimeout("web_open", print(arena, "{{\"url\":\"http://127.0.0.1:{d}/from/rules/localhost\",\"wait\":\"network_idle\",\"policy\":{{\"allow_hosts\":[\"127.0.0.1\",\"localhost\"],\"allow_private_addresses\":true}}}}", .{port}) catch fail("oom"), 60_000), "pf: wide", false);
+        const pane = capInt(r, "view");
+        if (capInt(answeredRow(&m, arena, pane, 0, false, "pf: wide"), "status") != 200) fail("pf: the wide policy refused the prefetch");
+        _ = capSc(arena, m.callTool("web_policy_set", print(arena, "{{\"pane\":{d},\"policy\":{s}}}", .{ pane, here }) catch fail("oom")), "pf: narrow", false);
+        _ = capSc(arena, m.callTool("web_act", print(arena, "{{\"pane\":{d},\"name\":\"Open it\",\"action\":\"click\"}}", .{pane}) catch fail("oom")), "pf: click", false);
+        const row = answeredRow(&m, arena, pane, 0, true, "pf: narrowed");
+        if (!row.get("blocked").?.bool) fail("pf: a page fetched ahead of time opened past the policy");
+        expectFact(row, "reason", "top_host", "pf: the refused page does not say why");
+    }
+
+    // (5) web_fetch hands over the page it was asked for.
+    {
+        const line = m.callToolTimeout("web_fetch", print(arena, "{{\"urls\":[\"http://127.0.0.1:{d}/from/rules/127.0.0.1\"],\"mode\":\"raw\"}}", .{port}) catch fail("oom"), 60_000);
+        const row = fetchResults(capSc(arena, line, "pf: fetch", false), "pf: fetch")[0].object;
+        expectFact(navOf(row, "pf: fetch"), "outcome", "page", "pf: web_fetch reports the prefetch");
+        if (std.mem.indexOf(u8, line, "ANNOUNCES") == null or std.mem.indexOf(u8, line, "AHEAD-BODY") != null) {
+            say(line);
+            fail("pf: web_fetch handed over the prefetched page");
+        }
+    }
+    if (http.ran_ahead.load(.acquire) != 0) fail("pf: this engine prerenders pages, which would open past the gate (docs/internals/web.md, network policy)");
+    m.closeStdinWait();
+}
+
 /// Calls answered from `m` in any order: each one's reply line by the
 /// request id it carries, and when it arrived (ms after `t0`).
 fn recvAll(m: *Mcp, arena: std.mem.Allocator, ids: []const i64, t0: i64, comptime what: []const u8) struct { lines: [][]const u8, at: []i64, order: []usize } {
@@ -10069,6 +10288,8 @@ fn webOnly(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) u
     say("smoke-mcp: focused navigation results ok");
     webRefusedStage(allocator, exe, rt);
     say("smoke-mcp: focused refused documents ok");
+    webPrefetchStage(allocator, exe);
+    say("smoke-mcp: focused pages fetched ahead of time ok");
     webFetchStage(allocator, exe, rt);
     say("smoke-mcp: focused web_fetch ok");
     webConcStage(allocator, exe);

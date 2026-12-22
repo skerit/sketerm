@@ -357,10 +357,15 @@ pub fn commit(c: *Counters, is_top: bool) void {
     if (is_top) c.navigations +%= 1;
 }
 
-/// Record one refusal, latching budget reasons.
-pub fn deny(c: *Counters, reason: proto.NetReason) void {
+/// Record one refusal without ending any budget.
+pub fn count(c: *Counters, reason: proto.NetReason) void {
     const idx = @intFromEnum(reason);
     if (idx < c.denied.len) c.denied[idx] +%= 1;
+}
+
+/// Record one refusal, latching budget reasons.
+pub fn deny(c: *Counters, reason: proto.NetReason) void {
+    count(c, reason);
     switch (reason) {
         .request_cap, .byte_cap, .nav_cap, .deadline => {
             if (c.exhausted == .none) c.exhausted = reason;

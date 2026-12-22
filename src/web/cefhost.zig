@@ -5973,6 +5973,62 @@ const RefusalTest = struct {
         return false;
     }
 
+    /// A document the page has the engine fetch ahead of time, as the
+    /// engine runs it (traced on CEF 158, 2026-12-22): no
+    /// `on_before_browse`, always request 0, and the callbacks asked for
+    /// again on every hop. Whether the last of `hops` was refused.
+    fn fetchAhead(browser: ?*cef.cef_browser_t, hops: []const []const u8) bool {
+        return fetchAheadBy(browser, hops, null);
+    }
+
+    fn setUrl(_: [*c]cef.cef_request_t, to: [*c]const cef.cef_string_t) callconv(.c) void {
+        var next = Utf8.init(to);
+        defer next.free();
+        const n = @min(next.slice().len, url_buf.len);
+        @memcpy(url_buf[0..n], next.slice()[0..n]);
+        url = url_buf[0..n];
+    }
+    var url_buf: [256]u8 = undefined;
+
+    /// With an `extension`, it is one that sends the request to the next
+    /// hop: the request is held at the gate and gets the new url there.
+    fn fetchAheadBy(browser: ?*cef.cef_browser_t, hops: []const []const u8, extension: ?struct { host: *Host, view: u32 }) bool {
+        const frame = &CallbackArgTest.frame;
+        var request = std.mem.zeroes(cef.cef_request_t);
+        request.base.release = CallbackArgTest.rel;
+        request.get_url = getUrl;
+        request.get_method = getMethod;
+        request.get_resource_type = getType;
+        request.get_identifier = getId;
+        request.set_url = setUrl;
+        var response = std.mem.zeroes(cef.cef_response_t);
+        response.base.release = CallbackArgTest.rel;
+        response.get_status = getStatus;
+        const navigations_id = id;
+        defer id = navigations_id;
+        id = 0;
+        rtype = cef.RT_MAIN_FRAME;
+        for (hops, 0..) |hop, i| {
+            url = hop;
+            var disable_default: c_int = 0;
+            const h: *cef.cef_resource_request_handler_t = onGetResourceRequestHandler(null, browser, frame, &request, 0, 0, null, &disable_default);
+            if (h.on_before_resource_load.?(h, browser, frame, &request, null) == cef.RV_CANCEL) return true;
+            if (i + 1 == hops.len) return false;
+            if (extension) |by| {
+                const hold = &host_wreq.g_wreq.holds[0];
+                hold.* = .{ .used = true, .hid = 1, .view_id = by.view, .req = &request };
+                _ = hold.verdict.fold(.{ .redirect = hops[i + 1] });
+                _ = host_wreq.g_wreq.outstanding.fetchAdd(1, .release);
+                by.host.wreqFinish(1);
+            }
+            var next = std.mem.zeroes(cef.cef_string_t);
+            setStr(hops[i + 1], &next);
+            defer cef.cef_string_utf16_clear(&next);
+            h.on_resource_redirect.?(h, browser, frame, &request, &response, &next);
+        }
+        unreachable;
+    }
+
     fn navigate(hops: []const []const u8, how: cef.cef_transition_type_t) bool {
         return load(hops, cef.RT_MAIN_FRAME, how);
     }
@@ -6131,6 +6187,136 @@ test "a main document the helper refuses is answered to the client that asked fo
         try std.testing.expectEqual(@as(u32, if (case.hops.len > 1) last.seq - 1 else 0), last.prev_seq);
         try std.testing.expectEqual(@as(u32, 1), slot.blocked);
         try std.testing.expectEqual(@as(u32, @intCast(case.hops.len)), slot.total);
+    }
+}
+
+test "a document fetched ahead of time is judged as one, and says nothing about the page" {
+    installHandlers();
+    const site = "https://site.example/r";
+    const other = "https://other.example/t";
+    const blocked = "https://blocked.example/t";
+    for ([_]struct { what: []const u8, hops: []const []const u8, reason: proto.NetReason, max_navigations: u32 = 0, guard: bool = false, extension: bool = false }{
+        .{ .what = "policy", .hops = &.{other}, .reason = .top_host },
+        .{ .what = "policy, redirect hop", .hops = &.{ site, other }, .reason = .redirect_host },
+        .{ .what = "filter", .hops = &.{blocked}, .reason = .filter_list },
+        .{ .what = "filter, redirect hop", .hops = &.{ site, blocked }, .reason = .filter_list },
+        .{ .what = "a spent navigation budget", .hops = &.{site}, .reason = .nav_cap, .max_navigations = 1 },
+        // Its client is told of every refused navigation, the page's own too.
+        .{ .what = "navigation guard", .hops = &.{other}, .reason = .top_host, .guard = true },
+        .{ .what = "navigation guard, redirect hop", .hops = &.{ site, other }, .reason = .top_host, .guard = true },
+        .{ .what = "allowed", .hops = &.{ site, site ++ "2" }, .reason = .none },
+        .{ .what = "allowed, sent on by an extension", .hops = &.{ site, site ++ "2" }, .reason = .none, .extension = true },
+        .{ .what = "policy, sent on by an extension", .hops = &.{ site, other }, .reason = .redirect_host, .extension = true },
+    }) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.what});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        var out = proto.Outbox.init(std.testing.allocator);
+        defer out.deinit();
+        var host = Host.init(std.testing.allocator, &out);
+        defer host.deinit();
+        var engine = filter.Engine.init(std.testing.allocator);
+        defer engine.deinit();
+        const v = try RefusalTest.begin(&host, &engine, case.max_navigations, 0);
+        defer RefusalTest.end();
+        const slot = host_icpt.interceptSlotFor(host.gpa, v.id).?;
+        if (case.guard) slot.pol.?.navigation_guard = .{ .hosts = &.{.{ .host = "site.example" }} };
+
+        // The worst moment: the client already waits for its next page.
+        host.beginClientNavigation(v);
+        try std.testing.expect(!RefusalTest.navigate(&.{"https://site.example/next"}, RefusalTest.address));
+        _ = try RefusalTest.told(&host, &out, arena_state.allocator());
+        const before = slot.pc;
+        // Another one is still on its way, under the same request id.
+        const refused = case.reason != .none;
+        if (refused and case.max_navigations == 0) try std.testing.expect(!RefusalTest.fetchAhead(&CallbackArgTest.browser, &.{"https://site.example/slow"}));
+        const first_row = slot.next_seq;
+        try std.testing.expectEqual(refused, RefusalTest.fetchAheadBy(&CallbackArgTest.browser, case.hops, if (case.extension) .{ .host = &host, .view = v.id } else null));
+
+        const got = try RefusalTest.told(&host, &out, arena_state.allocator());
+        try std.testing.expectEqual(@as(usize, 0), got.errors);
+        try std.testing.expectEqual(@as(usize, 0), got.failed);
+        try std.testing.expect(v.sem_nav.waiting_load_start);
+        // No visit, and none of the page's own requests pays for it.
+        try std.testing.expectEqual(before.navigations, slot.pc.navigations);
+        try std.testing.expectEqual(proto.NetReason.none, slot.pc.exhausted);
+        try std.testing.expect(!RefusalTest.load(&.{site}, cef.RT_IMAGE, 0));
+
+        // The log has every hop, linked, with the reason, as a resource.
+        var rows: usize = 0;
+        for (slot.ring.?) |*row| {
+            if (row.seq < first_row or row.rtype == @intFromEnum(filter.RType.image)) continue;
+            rows += 1;
+            const hop = row.seq - first_row;
+            const last = hop + 1 == case.hops.len;
+            try std.testing.expectEqualStrings(case.hops[hop], row.url[0..row.url_len]);
+            try std.testing.expectEqual(@intFromEnum(filter.RType.other), row.rtype);
+            try std.testing.expectEqual(@as(u32, if (hop > 0) row.seq - 1 else 0), row.prev_seq);
+            try std.testing.expectEqual(last and refused, row.blocked);
+            // One left open would keep the page from ever being idle.
+            try std.testing.expectEqual(!last or refused, row.done);
+            try std.testing.expectEqual(if (last) @intFromEnum(case.reason) else 0, row.reason);
+        }
+        try std.testing.expectEqual(case.hops.len, rows);
+
+        // Opened after all, it is a navigation and passes the gate as one.
+        slot.pc = before;
+        try std.testing.expectEqual(refused, RefusalTest.navigate(case.hops, cef.TT_LINK));
+        if (!refused) try std.testing.expectEqual(before.navigations + 2, slot.pc.navigations);
+    }
+}
+
+test "an extension hears of the response to the tab's next document, not to one fetched ahead of time" {
+    installHandlers();
+    CallbackArgTest.reset();
+    const gpa = std.testing.allocator;
+    var man = try extmanifest.parse(gpa,
+        \\{"manifest_version":2,"name":"t","version":"1","permissions":["webRequest","<all_urls>"]}
+    );
+    defer man.deinit();
+    var reg = webrequest.Registry{};
+    defer reg.deinit(gpa);
+    reg.buildHosts(gpa, &man);
+    try reg.add(gpa, &man, 1, .response_started, .{}, webrequest.RType.main_frame.bit(), &.{"<all_urls>"});
+    const ext = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try std.testing.expect(webrequest.publish(ext, &reg));
+    defer webrequest.unpublish(ext);
+    defer host_wreq.wreqAbandonExt(ext);
+    webrequest.setBgView(ext, 7);
+    var request = std.mem.zeroes(cef.cef_request_t);
+    request.base.release = CallbackArgTest.rel;
+    request.get_url = RefusalTest.getUrl;
+    request.get_resource_type = RefusalTest.getType;
+    RefusalTest.url = "https://site.example/";
+    RefusalTest.rtype = cef.RT_MAIN_FRAME;
+    for ([_]c_int{ 0, 1 }) |is_navigation| {
+        var disable_default: c_int = 0;
+        const h: *cef.cef_resource_request_handler_t = onGetResourceRequestHandler(null, &CallbackArgTest.browser, null, &request, is_navigation, 0, null, &disable_default);
+        _ = h.on_resource_response.?(h, &CallbackArgTest.browser, null, &request, null);
+        try std.testing.expectEqual(is_navigation != 0, host_wreq.webrequestBusy());
+    }
+}
+
+test "a document no view shows is never fetched, a worker's request still is" {
+    installHandlers();
+    CallbackArgTest.reset();
+    try std.testing.expect(RefusalTest.fetchAhead(null, &.{"https://site.example/"}));
+    var request = std.mem.zeroes(cef.cef_request_t);
+    request.base.release = CallbackArgTest.rel;
+    request.get_url = RefusalTest.getUrl;
+    request.get_resource_type = RefusalTest.getType;
+    for ([_]struct { kind: cef.cef_resource_type_t, url: []const u8, refused: bool }{
+        // `<link rel=prerender>`: Chromium navigates a page of its own.
+        .{ .kind = cef.RT_MAIN_FRAME, .url = "http://site.example/", .refused = true },
+        .{ .kind = cef.RT_XHR, .url = "https://site.example/", .refused = false },
+        .{ .kind = cef.RT_SERVICE_WORKER, .url = "https://site.example/sw.js", .refused = false },
+        .{ .kind = cef.RT_MAIN_FRAME, .url = "chrome://print/", .refused = false },
+    }) |case| {
+        RefusalTest.url = case.url;
+        RefusalTest.rtype = case.kind;
+        var disable_default: c_int = 0;
+        const h: *cef.cef_resource_request_handler_t = onGetResourceRequestHandler(null, null, null, &request, 1, 0, null, &disable_default);
+        try std.testing.expectEqual(case.refused, h.on_before_resource_load.?(h, null, null, &request, null) == cef.RV_CANCEL);
     }
 }
 
@@ -7552,6 +7738,8 @@ var load_handler: cef.cef_load_handler_t = undefined;
 var request_handler: cef.cef_request_handler_t = undefined;
 var context_resource_handler: cef.cef_request_context_handler_t = undefined;
 pub var resource_request_handler: cef.cef_resource_request_handler_t = undefined;
+/// The same for a document fetched ahead of time (`intercept.callbacksFor`).
+pub var ahead_request_handler: cef.cef_resource_request_handler_t = undefined;
 var find_handler: cef.cef_find_handler_t = undefined;
 var context_menu_handler: cef.cef_context_menu_handler_t = undefined;
 var permission_handler: cef.cef_permission_handler_t = undefined;
@@ -7702,6 +7890,7 @@ fn installHandlers() void {
     // capture matched, NULL (no filter at all) for everything else.
     resource_request_handler.get_resource_response_filter = host_cap.onGetResourceResponseFilter;
     resource_request_handler.on_resource_load_complete = onResourceLoadComplete;
+    ahead_request_handler = host_icpt.aheadCallbacks(resource_request_handler);
     request_handler.on_certificate_error = onCertificateError;
 
     permission_handler = std.mem.zeroes(cef.cef_permission_handler_t);

@@ -249,35 +249,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // initialized by whichever runs first, and switches missing there
     // are silently ignored (a browser process that keeps its GPU
     // process paints EMPTY frames in windowless mode).
-    var disable_cap = cefargs.disable_features_prefix.len + cefargs.read_anything_feature.len + 2 +
-        (if (restricted) untrusted.chromium_features.len + 1 else @as(usize, 0));
-    for (argv) |a| {
-        const value = cefargs.disableFeaturesValue(std.mem.span(a)) orelse continue;
-        const extra = std.math.add(usize, value.len, 1) catch {
-            std.debug.print("sketerm-web: --disable-features is too large\n", .{});
-            return 1;
-        };
-        disable_cap = std.math.add(usize, disable_cap, extra) catch {
-            std.debug.print("sketerm-web: --disable-features is too large\n", .{});
-            return 1;
-        };
-    }
-    const disable_storage = std.heap.c_allocator.alloc(u8, disable_cap) catch {
-        std.debug.print("sketerm-web: cannot allocate CEF arguments\n", .{});
-        return 1;
+    const features = [2][:0]u8{
+        featureSwitch(argv, cefargs.disable_features, if (restricted) untrusted.chromium_features else "") orelse return 1,
+        featureSwitch(argv, cefargs.enable_features, "") orelse return 1,
     };
-    defer std.heap.c_allocator.free(disable_storage);
-    var disable_builder = cefargs.Builder.init(disable_storage) catch return 1;
-    for (argv) |a| {
-        const value = cefargs.disableFeaturesValue(std.mem.span(a)) orelse continue;
-        disable_builder.add(value) catch return 1;
-    }
-    if (restricted) disable_builder.add(untrusted.chromium_features) catch return 1;
-    const disable_features = disable_builder.finish() catch return 1;
 
     var argv_buf: [64][*c]u8 = undefined;
     var route_buf: cefargs.RouteBuf = undefined;
-    const cef_argv = buildCefArgv(argv, disable_features, instance_proxy, &route_buf, &argv_buf);
+    const cef_argv = buildCefArgv(argv, features, instance_proxy, &route_buf, &argv_buf);
 
     // (5) CEF subprocess passthrough (renderer, gpu, zygote, ...).
     if (cefhost.executeProcess(@intCast(cef_argv.len), cef_argv.ptr)) |code| return code;
@@ -388,9 +367,24 @@ fn reexecPreloaded(argv: []const [*:0]const u8) void {
     _ = c.execv(path.ptr, @ptrCast(&vec));
 }
 
+/// One feature switch for CEF: every value `argv` carries for it, `extra`, and the helper's own. It is kept for
+/// the life of the process, because CEF reads its arguments in place. Null when it cannot be built.
+fn featureSwitch(argv: []const [*:0]const u8, which: cefargs.FeatureSwitch, extra: []const u8) ?[:0]u8 {
+    var cap = which.prefix.len + which.own.len + extra.len + 3;
+    for (argv) |a| cap += if (which.value(std.mem.span(a))) |value| value.len + 1 else 0;
+    const storage = std.heap.c_allocator.alloc(u8, cap) catch {
+        std.debug.print("sketerm-web: cannot allocate CEF arguments\n", .{});
+        return null;
+    };
+    var builder = cefargs.Builder.init(storage, which) catch return null;
+    for (argv) |a| if (which.value(std.mem.span(a))) |value| builder.add(value) catch return null;
+    builder.add(extra) catch return null;
+    return builder.finish() catch null;
+}
+
 /// The argv handed to CEF: ours plus compatibility and platform switches.
-/// Existing disable-features values are replaced by `disable_features`,
-/// which coalesces them so Chromium's last-switch-wins parser loses none.
+/// Existing feature switches are replaced by `features`, which coalesces
+/// them so Chromium's last-switch-wins parser loses none.
 /// The pointer list is truncated rather than overflowed.
 ///
 /// The default accelerated-paint decision is runtime-probed
@@ -424,8 +418,8 @@ fn reexecPreloaded(argv: []const [*:0]const u8) void {
 ///
 /// `--disable-gpu` and an explicit `--ozone-platform=` are passed
 /// through untouched: that is how the smoke rig pins a mode.
-fn buildCefArgv(argv: []const [*:0]const u8, disable_features: [:0]u8, proxy: []const u8, route_buf: *cefargs.RouteBuf, buf: *[64][*c]u8) [][*c]u8 {
-    var n = cefargs.withDefaults(argv, disable_features, buf).len;
+fn buildCefArgv(argv: []const [*:0]const u8, features: [2][:0]u8, proxy: []const u8, route_buf: *cefargs.RouteBuf, buf: *[64][*c]u8) [][*c]u8 {
+    var n = cefargs.withDefaults(argv, features, buf).len;
     if (proxy.len != 0) {
         n = (cefargs.appendRoute(buf, n, proxy, route_buf) catch {
             std.debug.print("sketerm-web: too many arguments to put the engine on its route\n", .{});

@@ -14,6 +14,7 @@ const proto = @import("../protocol.zig");
 const webexthost = @import("../webext/host.zig");
 const webrequest = @import("../webext/webrequest.zig");
 const host_mod = @import("../cefhost.zig");
+const host_icpt = @import("intercept.zig");
 const Host = host_mod.Host;
 const Utf8 = host_mod.Utf8;
 const View = host_mod.View;
@@ -451,7 +452,11 @@ pub fn wreqFinish(self: *Host, hid: u32) void {
                 var s = std.mem.zeroes(cef.cef_string_t);
                 setStr(u, &s);
                 defer cef.cef_string_utf16_clear(&s);
+                const before = host_icpt.requestKey(r);
                 f(r, &s);
+                // CEF reports the redirect with the request's new url, never the one its log row was made with.
+                const after = host_icpt.requestKey(r);
+                if (after != before) host_icpt.rekey(view_id, before, after);
             };
         } else {
             _ = wreqNotifyAll(.{
@@ -1338,9 +1343,10 @@ pub fn onGetResourceRequestHandler(
     defer releaseArg(browser);
     defer releaseArg(frame);
     defer releaseArg(request);
+    const callbacks = host_icpt.callbacksFor(request, is_navigation != 0, is_download != 0);
     if (host_mod.untrusted.enabled) {
         if (disable_default_handling != null) disable_default_handling.* = 1;
-        return cef.sk_web_untrusted_request_handler(&host_mod.resource_request_handler, request, is_navigation, is_download, request_initiator);
+        return cef.sk_web_untrusted_request_handler(callbacks, request, is_navigation, is_download, request_initiator);
     }
-    return &host_mod.resource_request_handler;
+    return callbacks;
 }

@@ -2363,6 +2363,74 @@ pub fn userfreeInto(raw: cef.cef_string_userfree_t, buf: []u8) []const u8 {
 /// Longest url the gate reads whole; the untrusted broker refuses anything longer.
 const URL_MAX = proto.UNTRUSTED_URL_CAP;
 
+/// What tells a request from the others of its view, the same in each of its callbacks.
+///
+/// CEF hands on the id Chromium started the request with, and Chromium starts EVERY document it fetches ahead of
+/// time as request 0 (`PrefetchStreamingURLLoader::Start`, 151 and 158): two of those at once would read as one
+/// request and its redirect. Their url tells them apart (`rekey` follows it over a redirect).
+pub fn requestKey(req: *cef.cef_request_t) u64 {
+    const id: u64 = if (req.get_identifier) |gid| gid(req) else 0;
+    if (id != 0 or !isWebDocument(req)) return id;
+    var url_buf: [URL_MAX + 1]u8 = undefined;
+    return urlKey(userfreeInto(req.get_url.?(req), &url_buf));
+}
+
+/// Outside the engine's ids, which are 32 bits wide with the sign extended.
+fn urlKey(url: []const u8) u64 {
+    return (std.hash.Wyhash.hash(0, url[0..@min(url.len, URL_MAX + 1)]) >> 2) | (1 << 62);
+}
+
+/// What is kept of the view's request `from` goes by `to` from here on, for `hopOf` to link the hop its new url
+/// leads to; a capture pending on it is over. For a request that `requestKey` names by its url.
+pub fn rekey(view: u32, from: u64, to: u64) void {
+    var cap: ?*capture.Store = null;
+    {
+        g_int.acquire();
+        defer g_int.release();
+        const s = g_int.slotByView(view) orelse return;
+        if (s.cap) |cs| cap = cs.retain();
+        if (s.ring) |ring| if (hopOf(ring, from)) |hop| {
+            hop.req_id = to;
+        };
+    }
+    if (cap) |cs| {
+        defer cs.release();
+        cs.forget(from);
+    }
+}
+
+/// Whether `req` is for a top-level http(s) document. Only the browser process makes such a request, never a
+/// page's own fetch (`RequestContextToResourceType` in Blink has no main frame).
+fn isWebDocument(req: *cef.cef_request_t) bool {
+    const grt = req.get_resource_type orelse return false;
+    if (grt(req) != cef.RT_MAIN_FRAME) return false;
+    const gu = req.get_url orelse return false;
+    var head: [8]u8 = undefined;
+    const url = userfreeInto(gu(req), &head);
+    return std.mem.startsWith(u8, url, "http://") or std.mem.eql(u8, url, "https://");
+}
+
+/// IO THREAD. The callbacks that serve `req`, as the engine asks for them once per request and hop.
+///
+/// A page can have Chromium fetch a document nobody has opened yet (a speculation rule's `prefetch`, and its
+/// `prerender`, which CEF turns into one). It arrives typed as a main document, and nothing in the request
+/// itself is a safe mark; but it does not come from a navigation, and that the ENGINE says, by the loader it
+/// came through (`URLLoaderFactoryType::kNavigation`, CEF's `is_navigation`). Opening such a document later is
+/// a navigation like any other and is judged again, although its bytes are already here.
+pub fn callbacksFor(request: ?*cef.cef_request_t, is_navigation: bool, is_download: bool) *cef.cef_resource_request_handler_t {
+    const ahead = !is_navigation and !is_download and if (request) |req| isWebDocument(req) else false;
+    return if (ahead) &host_mod.ahead_request_handler else &host_mod.resource_request_handler;
+}
+
+/// The callbacks of a document fetched ahead of time: `ordinary` but for what makes a request the view's own document.
+pub fn aheadCallbacks(ordinary: cef.cef_resource_request_handler_t) cef.cef_resource_request_handler_t {
+    var out = ordinary;
+    out.on_before_resource_load = onBeforeAheadLoad;
+    out.on_resource_redirect = onAheadRedirect;
+    out.on_resource_response = onAheadResponse;
+    return out;
+}
+
 /// Under the lock. Append one request to the view's ring; a `reason` other than `.none` marks it refused and final.
 fn logRequest(s: *ISlot, req_id: u64, now: i64, rtype: filter.RType, reason: proto.NetReason, method: []const u8, url: []const u8) void {
     const ring = s.ring orelse return;
@@ -2488,6 +2556,30 @@ pub fn onBeforeResourceLoad(
     request: [*c]cef.cef_request_t,
     callback: [*c]cef.cef_callback_t,
 ) callconv(.c) cef.cef_return_value_t {
+    return gate(browser, frame, request, callback, false);
+}
+
+/// IO THREAD. The same for a document fetched ahead of time (`callbacksFor`).
+fn onBeforeAheadLoad(
+    _: [*c]cef.cef_resource_request_handler_t,
+    browser: [*c]cef.cef_browser_t,
+    frame: [*c]cef.cef_frame_t,
+    request: [*c]cef.cef_request_t,
+    callback: [*c]cef.cef_callback_t,
+) callconv(.c) cef.cef_return_value_t {
+    return gate(browser, frame, request, callback, true);
+}
+
+/// `ahead`: the filter and the policy judge it as the document it is, so it gets no further than opening it
+/// would. In all that is said about the view it is a resource of the page that announced it: refusing it
+/// refuses no page, fetching it visits none.
+fn gate(
+    browser: [*c]cef.cef_browser_t,
+    frame: [*c]cef.cef_frame_t,
+    request: [*c]cef.cef_request_t,
+    callback: [*c]cef.cef_callback_t,
+    ahead: bool,
+) cef.cef_return_value_t {
     defer releaseArg(browser);
     defer releaseArg(frame);
     // A hold KEEPS `request` and `callback` (the answer path releases
@@ -2515,12 +2607,17 @@ pub fn onBeforeResourceLoad(
     // view to attribute it to; it passes unfiltered (matching without
     // a first-party context would misapply domain=/third-party rules).
     const b: *cef.cef_browser_t = browser orelse {
+        // Asked of CEF before the lock is taken.
+        const document = isWebDocument(req);
         g_int.acquire();
         defer g_int.release();
         // Browserless requests cannot be attributed safely. A protected helper
         // refuses that lane, including service-worker networking.
         for (&g_int.slots) |*slot| if (slot.used) if (slot.pol) |p| if (p.navigation_guard != null) return cef.RV_CANCEL;
-        return if (untrusted) cef.RV_CANCEL else cef.RV_CONTINUE;
+        // A document no view shows is Chromium's own hidden page for a
+        // `<link rel=prerender>`: no policy, filter or log could judge it.
+        // `cefargs` keeps the engine from starting one.
+        return if (untrusted or document) cef.RV_CANCEL else cef.RV_CONTINUE;
     };
     const gi = b.get_identifier orelse return if (untrusted) cef.RV_CANCEL else cef.RV_CONTINUE;
     const cef_id = gi(b);
@@ -2533,13 +2630,14 @@ pub fn onBeforeResourceLoad(
     const gu = req.get_url orelse return if (untrusted) cef.RV_CANCEL else cef.RV_CONTINUE;
     const url_unf = userfreeInto(gu(req), &url_raw);
     const rtype = if (req.get_resource_type) |grt| rtypeOf(grt(req)) else filter.RType.other;
-    const req_id: u64 = if (req.get_identifier) |gid| gid(req) else 0;
+    const logged: filter.RType = if (ahead) .other else rtype;
+    const req_id = requestKey(req);
     var method_buf: [8]u8 = undefined;
     var method: []const u8 = "";
     if (req.get_method) |gm| method = userfreeInto(gm(req), &method_buf);
     const now = nowMs();
     if (untrusted) {
-        const raw_rt = if (req.get_resource_type) |rt| rt(req) else cef.RT_SUB_RESOURCE;
+        const raw_rt: cef.cef_resource_type_t = if (ahead) cef.RT_PREFETCH else if (req.get_resource_type) |rt| rt(req) else cef.RT_SUB_RESOURCE;
         const refusal: proto.NetReason = if (url_unf.len > URL_MAX)
             .url_too_long
         else if (untrustedPrivateAllowed(cef_id) == null)
@@ -2549,7 +2647,7 @@ pub fn onBeforeResourceLoad(
         else
             .none;
         if (refusal != .none) {
-            denyRequest(cef_id, refusal, req_id, rtype, method, url_unf, now);
+            denyRequest(cef_id, refusal, req_id, logged, method, url_unf, now);
             return cef.RV_CANCEL;
         }
     }
@@ -2639,9 +2737,10 @@ pub fn onBeforeResourceLoad(
                         .is_redirect_hop = is_hop,
                     }, now) else .malformed_url;
                     if (pol_reason == .none) {
-                        netpolicy.commit(&s.pc, is_top);
+                        netpolicy.commit(&s.pc, is_top and !ahead);
                     } else {
-                        netpolicy.deny(&s.pc, pol_reason);
+                        // No visit, so it cannot be the one that ends the budget for visits.
+                        if (ahead and pol_reason == .nav_cap) netpolicy.count(&s.pc, pol_reason) else netpolicy.deny(&s.pc, pol_reason);
                         verdict = true;
                     }
                     s.pol_dirty = true;
@@ -2660,13 +2759,13 @@ pub fn onBeforeResourceLoad(
             }
             const reason: proto.NetReason = if (pol_reason != .none) pol_reason else if (verdict) .filter_list else .none;
             // An unfollowed redirect is what its caller asked for, no failure.
-            if (verdict and rtype == .document and reason != .redirect_refused) recordNavigationRefusal(s, url_unf, reason);
-            logRequest(s, req_id, now, rtype, reason, method, url_unf);
+            if (verdict and logged == .document and reason != .redirect_refused) recordNavigationRefusal(s, url_unf, reason);
+            logRequest(s, req_id, now, logged, reason, method, url_unf);
         }
     }
     // Only a request that will reach the network can have a response to
     // capture; a refused one never took a store reference above.
-    if (cap_store) |cs| cs.admitRequest(req_id, cap_seq, url_unf, host, rtype, method, now);
+    if (cap_store) |cs| cs.admitRequest(req_id, cap_seq, url_unf, host, logged, method, now);
     // PRECEDENCE, step 1: the native engine's cancel is FINAL, and a
     // policy denial is equally final. An extension is never asked about
     // a request either already refused, and never asked at all while
@@ -2701,6 +2800,27 @@ pub fn onResourceResponse(
     request: [*c]cef.cef_request_t,
     response: [*c]cef.cef_response_t,
 ) callconv(.c) c_int {
+    return responded(browser, frame, request, response, false);
+}
+
+/// IO THREAD. The same for a document fetched ahead of time (`callbacksFor`).
+fn onAheadResponse(
+    _: [*c]cef.cef_resource_request_handler_t,
+    browser: [*c]cef.cef_browser_t,
+    frame: [*c]cef.cef_frame_t,
+    request: [*c]cef.cef_request_t,
+    response: [*c]cef.cef_response_t,
+) callconv(.c) c_int {
+    return responded(browser, frame, request, response, true);
+}
+
+fn responded(
+    browser: [*c]cef.cef_browser_t,
+    frame: [*c]cef.cef_frame_t,
+    request: [*c]cef.cef_request_t,
+    response: [*c]cef.cef_response_t,
+    ahead: bool,
+) c_int {
     defer releaseArg(browser);
     defer releaseArg(frame);
     defer releaseArg(request);
@@ -2713,7 +2833,9 @@ pub fn onResourceResponse(
     const gu = req.get_url orelse return 0;
     const url = userfreeInto(gu(req), &url_raw);
     if (std.mem.startsWith(u8, url, ext_scheme ++ "://")) return 0;
-    const rtype = wreqTypeOf(if (req.get_resource_type) |grt| grt(req) else cef.RT_SUB_RESOURCE);
+    // A main frame's response tells an extension, and `webrequestPump`, that
+    // the tab's next document is here: what they inject then is meant for it.
+    const rtype = if (ahead) .other else wreqTypeOf(if (req.get_resource_type) |grt| grt(req) else cef.RT_SUB_RESOURCE);
     const view_id = viewIdOfBrowser(browser);
 
     var hdr_buf: [HOLD_HDR_MAX]u8 = undefined;
@@ -2750,7 +2872,7 @@ fn noteResponse(browser: ?*cef.cef_browser_t, req: *cef.cef_request_t, resp: *ce
     const b: *cef.cef_browser_t = browser orelse return;
     const gi = b.get_identifier orelse return;
     const cef_id = gi(b);
-    const req_id: u64 = if (req.get_identifier) |gid| gid(req) else return;
+    const req_id = requestKey(req);
     var status: u16 = 0;
     if (resp.get_status) |gs| status = @intCast(std.math.clamp(gs(resp), 0, 999));
     var mime_buf: [LOG_MIME_MAX]u8 = undefined;
@@ -2823,6 +2945,28 @@ pub fn onResourceRedirect(
     const guard = policy.navigation_guard orelse return;
     const reason = guard.decide(target.slice(), .document);
     if (reason != .none) recordNavigationRefusal(slot, target.slice(), reason);
+}
+
+/// IO THREAD. A redirect of a document fetched ahead of time. No client waits for it, so the hop it leads to is
+/// left to the gate; the row it ends takes that hop's `requestKey`.
+fn onAheadRedirect(
+    _: [*c]cef.cef_resource_request_handler_t,
+    browser: [*c]cef.cef_browser_t,
+    frame: [*c]cef.cef_frame_t,
+    request: [*c]cef.cef_request_t,
+    response: [*c]cef.cef_response_t,
+    destination: [*c]cef.cef_string_t,
+) callconv(.c) void {
+    defer releaseArg(browser);
+    defer releaseArg(frame);
+    defer releaseArg(request);
+    defer releaseArg(response);
+    const req: *cef.cef_request_t = request orelse return;
+    const resp: *cef.cef_response_t = response orelse return;
+    noteResponse(browser, req, resp, nowMs());
+    var target = Utf8.init(destination);
+    defer target.free();
+    rekey(viewIdOfBrowser(browser), requestKey(req), urlKey(target.slice()));
 }
 
 /// The net error a finished load ended with: the response's own code,
@@ -2929,7 +3073,7 @@ pub fn onResourceLoadComplete(
     const b: *cef.cef_browser_t = browser orelse return;
     const gi = b.get_identifier orelse return;
     const cef_id = gi(b);
-    const req_id: u64 = if (req.get_identifier) |gid| gid(req) else return;
+    const req_id = requestKey(req);
     var status: u16 = 0;
     var mime_buf: [LOG_MIME_MAX]u8 = undefined;
     var mime: []const u8 = "";

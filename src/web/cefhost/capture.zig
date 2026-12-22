@@ -289,8 +289,7 @@ pub fn onGetResourceResponseFilter(
     // Given to the filter on success, released on every other path.
     var keep_store = false;
     defer if (!keep_store) store.release();
-    const gid = req.get_identifier orelse return null;
-    const req_id = gid(req);
+    const req_id = icpt.requestKey(req);
 
     var url_buf: [8192]u8 = undefined;
     const url = if (req.get_url) |gu| userfreeInto(gu(req), &url_buf) else "";

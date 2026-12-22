@@ -740,12 +740,21 @@ the reply carries `navigation` as above (`url` is the refused address,
 `wait` is reported unmet without waiting. A document that a policy's
 `deadline_ms` stops on its way is answered at once too (`aborted`). After
 a refused `web_navigate` the page before it still shows and can be read.
-Only a navigation the call asked for ends so: a refused iframe or image
-does not end the page's load, and a refused link leaves the page it is on
+Only a navigation the call asked for ends so: a refused iframe, image or
+prefetch does not end the page's load, and a refused link leaves the page it is on
 without a `load_error` (`web_network` lists the refused request). The one
 exception is a view with a navigation guard, whose client is told of every
 refused navigation, the page's own included.
 Older browser helpers answered all of this only when the budget ran out.
+
+A page can have the browser fetch other pages ahead of time: `<link
+rel="prefetch">`, a `Link` header, speculation rules in the page or in a
+header. That says nothing about the page itself, on any tool or kind of
+view. Such a request is a row of type `other` in `web_network`, refused or
+not, never a `document`, and never the reply's `navigation`. When the page
+is then opened, that is a navigation of its own, with its own `document`
+row, also when the browser still has the bytes. `<link rel="prerender">` is
+ignored: Chromium would load it in a hidden page that belongs to no tab.
 
 `capabilities.web_nav_result` is the preflight: `outcomes`, the `wait`
 conditions, and `helper_detail` (whether the running helper sends
@@ -1532,6 +1541,12 @@ capability). Headless only; with a GUI it is `unavailable`, and
   is the machine-readable accounting (requests, bytes, navigations,
   time left, refusals by reason). `max_bytes` stops the NEXT request
   after the crossing response completes.
+- **Pages fetched ahead of time.** A page that a speculation rule has the
+  browser prefetch passes the same checks as opening it would, on the
+  top-level list, and again when it is opened. It costs a request and its
+  bytes. It is no visit: `max_navigations` does not count it, and one that is
+  refused because that budget is spent ends nothing (`nav_cap` in
+  `web_policy`'s refusals, `exhausted` still false).
 - **Only tighter.** `web_policy_set pane:` patches a live view: host
   lists shrink, budgets lower, blocked types grow, private addresses
   only turn off. A field the call omits stays as it was. A pure

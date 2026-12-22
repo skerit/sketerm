@@ -324,6 +324,14 @@ H.264/AAC) while the distro build enables them.
   for its whole budget. Never report one the PAGE started, except on a
   guarded view: its document stands. Detail in "Cookies and site data",
   under the network policy.
+- **A main-document request is the view's own only when a navigation made
+  it.** The engine types a speculation rule's prefetch as RT_MAIN_FRAME
+  too; `intercept.callbacksFor` tells it apart by the engine's
+  `is_navigation`, never by a header. Judge it as strictly as a document,
+  and say nothing about the page for it. Key a request by `requestKey`:
+  all those prefetches are request 0. A document request with no browser
+  is Chromium's hidden page for a link, which no policy sees: keep it
+  refused. Detail in the same place.
 - **A held security decision must always be answered.** A certificate
   error (`ev_cert_error`) and a permission prompt (`ev_permission`)
   both keep an engine callback alive in `View` until a

@@ -1528,6 +1528,62 @@ Facts that bound the design, each measured:
   report: it is what its caller asked for, read from the log. An extension
   that cancels a main document (`webRequest`) is not reported either.
   Smoke-web and smoke-mcp stages rd.
+- **A document the page fetches AHEAD OF TIME is no document of the view.**
+  A speculation rule (`<script type="speculationrules">`, or the
+  `Speculation-Rules` header) has Chromium's browser process fetch a page
+  nobody has opened, and that request reaches the gate typed RT_MAIN_FRAME
+  with `top_host` for its refusal. Until 2026-12 it was logged as one, and
+  the page that announced it was reported by it: `blocked` when it was
+  refused, `replaced` when it was not, a `load_error` when it was refused
+  while the client waited for its next page, a visit off `max_navigations`
+  each time, and the whole budget latched when that was the last one. Seen
+  first on Bing's result pages. Read in CEF 158.0.7 / Chromium
+  158.0.8127.108 (and 151, the pinned one) and measured on 158:
+  - *What tells it apart.* Not the resource type, the frame or the
+    transition: those are a navigation's. `Sec-Purpose: prefetch` is there,
+    but a header is no ground for a decision about a gate. The engine says
+    it: a navigation's loader is made as `URLLoaderFactoryType::kNavigation`,
+    this one as `kPrefetch` (`prefetch_url_loader_factory_utils.cc`), and CEF
+    hands that on as `is_navigation` of `get_resource_request_handler`
+    (`chrome_content_browser_client_cef.cc`). `intercept.callbacksFor` picks
+    `ahead_request_handler` by it. `on_before_browse` never fires for one.
+  - *The verdict stays a document's*: the filter's `$document` rules, the
+    top-level host list, the guard, every budget. It gets no further than
+    opening it would. Only what is said about the VIEW changes: it is logged
+    and captured as `other`, never reaches `recordNavigationRefusal`, and
+    counts as a request but as no visit. One refused for `nav_cap` ends
+    nobody's budget (`netpolicy.count`).
+    An extension's blocking listener is asked about it as a `main_frame`, as
+    in Chrome; the response events say `other`, because a main frame's
+    response is where an extension injects into the tab's next document.
+  - *All of them are request 0* (`PrefetchStreamingURLLoader::Start`), so the
+    log took one for the redirect of another. `requestKey` puts their url in
+    the id's place, and `rekey` carries it over a redirect, a server's or an
+    extension's (CEF reports the latter with the url already changed). A row
+    left open under the old url would keep the page from ever being idle.
+  - *Opened after all*, it is a navigation: `on_before_browse` fires, and
+    Chromium serves the bytes it has through a factory of the navigation kind
+    (`PrefetchURLLoaderInterceptor::OnGetPrefetchComplete`), so the gate
+    judges it again, counts the visit, and refuses it when the policy was
+    narrowed meanwhile.
+  - *Prerendering does not exist here.* CEF answers `IsPrerender2Supported`
+    with no, and a `prerender` rule becomes a prefetch. An engine that did
+    prerender would activate the page past every navigation gate, as the
+    back/forward cache does; smoke-mcp's stage pf fails on the first one.
+  - *`<link rel=prerender>` is something else*: Chromium loads the link in a
+    hidden page of its own (NoStatePrefetch), with no CEF browser. Such a
+    request passed every policy, filter and guard, in no log, and in the
+    default profile (which has no request context handler) no callback of
+    ours was asked at all. `net.network_prediction_options` does not stop it.
+    The helper starts the engine with `NoStatePrefetchHoldback`
+    (`cefargs.enable_features`), so nothing is requested; and the gate refuses
+    a document without a browser wherever it is asked.
+  - `<link rel=prefetch>`, also with `as=document`, and the `Link` header come
+    typed RT_PREFETCH and were `other`, with `sub_host`, all along.
+  - `net.network_prediction_options = 2` would stop the speculation rules, as
+    it does in the untrusted helper. It stays on elsewhere: a person's next
+    page opens faster for it, and under a policy a refused one costs nothing.
+  Smoke-mcp stage pf.
 - **Response-side ceilings are real:** headers cannot be held
   (`on_resource_response` has no callback) and a body cannot be
   pre-empted, so `max_bytes` is accounted in

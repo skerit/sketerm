@@ -3,34 +3,52 @@
 const std = @import("std");
 const webroute = @import("route.zig");
 
-pub const disable_features_prefix = "--disable-features=";
-pub const read_anything_feature = "ImmersiveReadAnything";
+/// A Chromium switch that carries a list of features, and the one the helper always puts in it.
+pub const FeatureSwitch = struct {
+    prefix: []const u8,
+    own: []const u8,
+
+    /// The feature list `arg` carries when it is this switch.
+    pub fn value(self: FeatureSwitch, arg: []const u8) ?[]const u8 {
+        return if (std.mem.startsWith(u8, arg, self.prefix)) arg[self.prefix.len..] else null;
+    }
+};
+pub const disable_features: FeatureSwitch = .{ .prefix = "--disable-features=", .own = "ImmersiveReadAnything" };
+/// `<link rel=prerender>` makes Chromium load the link in a hidden page of its own. That page is no view: its
+/// requests carry no browser, so a view's policy, filter and request log never see them, and in the default
+/// profile not even `intercept.gate` does. Chromium starts it whatever `net.network_prediction_options` says
+/// (`NoStatePrefetchManager::IsPredictionEnabled`); held back, it does nothing for the link at all.
+/// Prefetching by `<link rel=prefetch>` and speculation rules belongs to the page's view and stays on.
+pub const enable_features: FeatureSwitch = .{ .prefix = "--enable-features=", .own = "NoStatePrefetchHoldback" };
 const no_first_run = "--no-first-run";
 /// Chromium's content-layer FedCM dialog controller, with NO value: it then selects nothing by itself.
 pub const fedcm_content_ui = "--use-fake-ui-for-fedcm";
 
 /// Copy argv while reserving the helper's mandatory startup switches.
-pub fn withDefaults(argv: []const [*:0]const u8, disable_features: [:0]u8, buf: *[64][*c]u8) [][*c]u8 {
+pub fn withDefaults(argv: []const [*:0]const u8, features: [2][:0]u8, buf: *[64][*c]u8) [][*c]u8 {
     var n: usize = 0;
     for (argv) |a| {
         const arg = std.mem.span(a);
-        if (disableFeaturesValue(arg) != null or std.mem.eql(u8, arg, no_first_run) or isFedcmUiSwitch(arg)) continue;
-        if (n + 3 >= buf.len) break;
+        if (disable_features.value(arg) != null or enable_features.value(arg) != null or std.mem.eql(u8, arg, no_first_run) or isFedcmUiSwitch(arg)) continue;
+        if (n + 4 >= buf.len) break;
         buf[n] = @ptrCast(@constCast(a));
         n += 1;
     }
-    buf[n] = @ptrCast(disable_features.ptr);
+    for (features) |list| {
+        buf[n] = @ptrCast(list.ptr);
+        n += 1;
+    }
     // AIDEV-NOTE: CEF's first-run UI can block cef_initialize forever on a
     // fresh cache, before our control socket exists. Sketerm owns the UI;
     // Chromium must never start its onboarding, even on a Wayland helper.
-    buf[n + 1] = @ptrCast(@constCast(no_first_run));
+    buf[n] = @ptrCast(@constCast(no_first_run));
     // AIDEV-NOTE: an Alloy windowless view has no Chrome window, and Chrome's
     // own FedCM account chooser dereferences that null window (SIGSEGV in
     // IdentityDialogController::ShowLoadingDialog, CEF 158). This switch
     // selects the content-layer controller instead, which shows nothing and
     // waits for cefhost/fedcm.zig to answer over the view's DevTools session.
-    buf[n + 2] = @ptrCast(@constCast(fedcm_content_ui));
-    return buf[0 .. n + 3];
+    buf[n + 1] = @ptrCast(@constCast(fedcm_content_ui));
+    return buf[0 .. n + 2];
 }
 
 /// The helper's own switches that decide where it connects or how it is confined.
@@ -93,24 +111,20 @@ pub fn isFedcmUiSwitch(arg: []const u8) bool {
     return arg.len == fedcm_content_ui.len or arg[fedcm_content_ui.len] == '=';
 }
 
-/// Returns the feature list carried by a Chromium disable-features switch.
-pub fn disableFeaturesValue(arg: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, arg, disable_features_prefix)) return null;
-    return arg[disable_features_prefix.len..];
-}
-
+/// Merges every inherited value of one feature switch, because Chromium's parser keeps only the last.
 pub const Builder = struct {
     out: []u8,
     len: usize,
-    have_read_anything: bool = false,
+    which: FeatureSwitch,
+    have_own: bool = false,
 
     pub const Error = error{NoSpace};
 
-    /// Starts one merged disable-features switch in caller-owned storage.
-    pub fn init(out: []u8) Error!Builder {
-        if (out.len <= disable_features_prefix.len) return error.NoSpace;
-        @memcpy(out[0..disable_features_prefix.len], disable_features_prefix);
-        return .{ .out = out, .len = disable_features_prefix.len };
+    /// Starts one merged switch in caller-owned storage.
+    pub fn init(out: []u8, which: FeatureSwitch) Error!Builder {
+        if (out.len <= which.prefix.len) return error.NoSpace;
+        @memcpy(out[0..which.prefix.len], which.prefix);
+        return .{ .out = out, .len = which.prefix.len, .which = which };
     }
 
     /// Adds a comma-separated feature list without changing feature order.
@@ -118,8 +132,8 @@ pub const Builder = struct {
         var it = std.mem.splitScalar(u8, value, ',');
         while (it.next()) |feature| {
             if (feature.len == 0) continue;
-            if (std.mem.eql(u8, feature, read_anything_feature)) self.have_read_anything = true;
-            const separator: usize = @intFromBool(self.len != disable_features_prefix.len);
+            if (std.mem.eql(u8, feature, self.which.own)) self.have_own = true;
+            const separator: usize = @intFromBool(self.len != self.which.prefix.len);
             if (feature.len > self.out.len -| self.len -| separator -| 1) return error.NoSpace;
             if (separator != 0) {
                 self.out[self.len] = ',';
@@ -130,9 +144,9 @@ pub const Builder = struct {
         }
     }
 
-    /// Appends the compatibility disable when absent and terminates the switch.
+    /// Appends the helper's own feature when absent and terminates the switch.
     pub fn finish(self: *Builder) Error![:0]u8 {
-        if (!self.have_read_anything) try self.add(read_anything_feature);
+        if (!self.have_own) try self.add(self.which.own);
         if (self.len >= self.out.len) return error.NoSpace;
         self.out[self.len] = 0;
         return self.out[0..self.len :0];
@@ -141,7 +155,7 @@ pub const Builder = struct {
 
 test "CEF disable-features builder adds the Read Anything workaround" {
     var buf: [128]u8 = undefined;
-    var builder = try Builder.init(&buf);
+    var builder = try Builder.init(&buf, disable_features);
     try std.testing.expectEqualStrings(
         "--disable-features=ImmersiveReadAnything",
         try builder.finish(),
@@ -150,7 +164,7 @@ test "CEF disable-features builder adds the Read Anything workaround" {
 
 test "CEF disable-features builder preserves and coalesces existing values" {
     var buf: [256]u8 = undefined;
-    var builder = try Builder.init(&buf);
+    var builder = try Builder.init(&buf, disable_features);
     try builder.add("BackForwardCache,Translate");
     try builder.add("OptimizationHints");
     try std.testing.expectEqualStrings(
@@ -161,7 +175,7 @@ test "CEF disable-features builder preserves and coalesces existing values" {
 
 test "CEF disable-features builder does not duplicate the workaround" {
     var buf: [256]u8 = undefined;
-    var builder = try Builder.init(&buf);
+    var builder = try Builder.init(&buf, disable_features);
     try builder.add("BackForwardCache,ImmersiveReadAnything");
     try builder.add("");
     try std.testing.expectEqualStrings(
@@ -170,43 +184,65 @@ test "CEF disable-features builder does not duplicate the workaround" {
     );
     try std.testing.expectEqualStrings(
         "BackForwardCache,ImmersiveReadAnything",
-        disableFeaturesValue("--disable-features=BackForwardCache,ImmersiveReadAnything").?,
+        disable_features.value("--disable-features=BackForwardCache,ImmersiveReadAnything").?,
     );
-    try std.testing.expect(disableFeaturesValue("--enable-features=BackForwardCache") == null);
+    try std.testing.expect(disable_features.value("--enable-features=BackForwardCache") == null);
+}
+
+test "a hidden prerender page is held back beside whatever a child process inherits" {
+    // Chromium hands its children the features in force as this same switch.
+    for ([_][]const u8{ "--enable-features=PdfOopif<Trial", "--enable-features=PdfOopif<Trial,NoStatePrefetchHoldback" }) |inherited| {
+        var buf: [256]u8 = undefined;
+        var builder = try Builder.init(&buf, enable_features);
+        try builder.add(enable_features.value(inherited).?);
+        try std.testing.expectEqualStrings("--enable-features=PdfOopif<Trial,NoStatePrefetchHoldback", try builder.finish());
+    }
 }
 
 test "CEF disable-features builder reports insufficient storage" {
     var buf: [32]u8 = undefined;
-    var builder = try Builder.init(&buf);
+    var builder = try Builder.init(&buf, disable_features);
     try std.testing.expectError(error.NoSpace, builder.finish());
+}
+
+/// Both feature switches as a launch without any inherits them.
+fn testFeatures(storage: *[2][128]u8) ![2][:0]u8 {
+    var out: [2][:0]u8 = undefined;
+    for (&out, storage, [_]FeatureSwitch{ disable_features, enable_features }) |*list, *buf, which| {
+        var builder = try Builder.init(buf, which);
+        list.* = try builder.finish();
+    }
+    return out;
 }
 
 test "CEF startup defaults survive fresh, inherited and full argument lists" {
     const t = std.testing;
-    var storage: [128]u8 = undefined;
-    var builder = try Builder.init(&storage);
-    const features = try builder.finish();
+    var storage: [2][128]u8 = undefined;
+    const features = try testFeatures(&storage);
     var buf: [64][*c]u8 = undefined;
 
     const fresh = withDefaults(&.{ "helper", "--socket", "/tmp/browser.sock" }, features, &buf);
-    try t.expectEqual(@as(usize, 6), fresh.len);
+    try t.expectEqual(@as(usize, 7), fresh.len);
     try t.expectEqualStrings("helper", std.mem.span(fresh[0]));
     try t.expectEqualStrings("/tmp/browser.sock", std.mem.span(fresh[2]));
-    try t.expectEqualStrings(features, std.mem.span(fresh[3]));
-    try t.expectEqualStrings(no_first_run, std.mem.span(fresh[4]));
-    try t.expectEqualStrings(fedcm_content_ui, std.mem.span(fresh[5]));
+    try t.expectEqualStrings(features[0], std.mem.span(fresh[3]));
+    try t.expectEqualStrings(features[1], std.mem.span(fresh[4]));
+    try t.expectEqualStrings(no_first_run, std.mem.span(fresh[5]));
+    try t.expectEqualStrings(fedcm_content_ui, std.mem.span(fresh[6]));
 
-    const inherited = withDefaults(&.{ "helper", no_first_run, "--type=renderer", features.ptr, fedcm_content_ui }, features, &buf);
-    try t.expectEqual(@as(usize, 5), inherited.len);
+    const inherited = withDefaults(&.{ "helper", no_first_run, "--type=renderer", features[0].ptr, features[1].ptr, fedcm_content_ui }, features, &buf);
+    try t.expectEqual(@as(usize, 6), inherited.len);
     try t.expectEqualStrings("--type=renderer", std.mem.span(inherited[1]));
-    try t.expectEqualStrings(features, std.mem.span(inherited[2]));
-    try t.expectEqualStrings(no_first_run, std.mem.span(inherited[3]));
-    try t.expectEqualStrings(fedcm_content_ui, std.mem.span(inherited[4]));
+    try t.expectEqualStrings(features[0], std.mem.span(inherited[2]));
+    try t.expectEqualStrings(features[1], std.mem.span(inherited[3]));
+    try t.expectEqualStrings(no_first_run, std.mem.span(inherited[4]));
+    try t.expectEqualStrings(fedcm_content_ui, std.mem.span(inherited[5]));
 
     const many: [80][*:0]const u8 = @splat("--extra");
     const full = withDefaults(&many, features, &buf);
     try t.expectEqual(buf.len, full.len);
-    try t.expectEqualStrings(features, std.mem.span(full[full.len - 3]));
+    try t.expectEqualStrings(features[0], std.mem.span(full[full.len - 4]));
+    try t.expectEqualStrings(features[1], std.mem.span(full[full.len - 3]));
     try t.expectEqualStrings(no_first_run, std.mem.span(full[full.len - 2]));
     try t.expectEqualStrings(fedcm_content_ui, std.mem.span(full[full.len - 1]));
 }
@@ -249,14 +285,13 @@ test "a route's switches come last and never fit halfway" {
 
 test "an inherited FedCM controller switch can never carry an account to sign in" {
     const t = std.testing;
-    var storage: [128]u8 = undefined;
-    var builder = try Builder.init(&storage);
-    const features = try builder.finish();
+    var storage: [2][128]u8 = undefined;
+    const features = try testFeatures(&storage);
     var buf: [64][*c]u8 = undefined;
     const out = withDefaults(&.{ "helper", "--use-fake-ui-for-fedcm=acc-1", "--use-fake-ui-for-fedcm-other" }, features, &buf);
-    try t.expectEqual(@as(usize, 5), out.len);
+    try t.expectEqual(@as(usize, 6), out.len);
     try t.expectEqualStrings("--use-fake-ui-for-fedcm-other", std.mem.span(out[1]));
-    try t.expectEqualStrings(fedcm_content_ui, std.mem.span(out[4]));
+    try t.expectEqualStrings(fedcm_content_ui, std.mem.span(out[5]));
     try t.expect(isFedcmUiSwitch("--use-fake-ui-for-fedcm"));
     try t.expect(isFedcmUiSwitch("--use-fake-ui-for-fedcm=x"));
     try t.expect(!isFedcmUiSwitch("--use-fake-ui-for-fedcm-other"));
