@@ -99,12 +99,14 @@ pub const Action = union(enum) {
     /// [offset, offset + stride*height) without its own bookkeeping.
     /// `damage` is the row range the client declared dirty since
     /// its last commit (full height when it declared nothing —
-    /// trust-but-clamp, like any compositor).
+    /// trust-but-clamp, like any compositor). `copy` is what the buffer
+    /// needs copied for it: the damage and every row it is `behind`.
     commit: struct {
         surface: u32,
         buffer: u32,
         info: BufferInfo,
         damage: ?RowRange,
+        copy: ?RowRange,
         /// True only when this commit consumes a new attach request.
         attached_now: bool,
     },
@@ -117,11 +119,15 @@ pub const RowRange = struct {
     y0: i32,
     y1: i32,
 
+    pub const none: RowRange = .{ .y0 = 0, .y1 = 0 };
+
     /// Bounding union of two optional ranges, where null means "full
     /// buffer" (the conservative no-damage reading) and thus wins.
     pub fn mergeOpt(a: ?RowRange, b: ?RowRange) ?RowRange {
         const ra = a orelse return null;
         const rb = b orelse return null;
+        if (ra.y0 >= ra.y1) return rb;
+        if (rb.y0 >= rb.y1) return ra;
         return .{ .y0 = @min(ra.y0, rb.y0), .y1 = @max(ra.y1, rb.y1) };
     }
 };
@@ -140,9 +146,14 @@ pub const BufferInfo = struct {
     /// dmabuf). Refcount/mirror operations must target this
     /// incarnation, not whatever currently owns the pool id.
     serial: u64 = 0,
-    /// Daemon-side: the buffer's whole region has been copied into the
-    /// pool mirror at least once, so later commits copy damage only.
-    pulled: bool = false,
+    /// The surface that committed this buffer last; 0 = none yet.
+    surface: u32 = 0,
+    /// Rows in which the copies of this buffer lag the surface: null = all
+    /// (never committed). Damage says what changed since the surface's last
+    /// frame, and that frame was usually in ANOTHER buffer. Copying only the
+    /// damage left a client that alternates two buffers (Mesa's software
+    /// GL) with the frame before last, on screen until it redrew the rows.
+    behind: ?RowRange = null,
 };
 
 pub const Tracker = struct {
@@ -443,12 +454,12 @@ pub const Tracker = struct {
                 };
                 // Attach named a buffer we never saw created (or one
                 // already destroyed): relay, nothing to replicate.
-                const info = self.buffers.get(buffer) orelse return .relay;
+                const info = self.buffers.getPtr(buffer) orelse return .relay;
                 // Damage-using clients: absent damage on a commit
                 // means "content unchanged" → copy nothing (empty
                 // range), not everything.
                 var dmg: ?RowRange = if (self.uses_damage.contains(hdr.object))
-                    (self.damage.get(hdr.object) orelse RowRange{ .y0 = 0, .y1 = 0 })
+                    (self.damage.get(hdr.object) orelse RowRange.none)
                 else
                     null;
                 // Fractional-scale surfaces (viewport destination set,
@@ -467,11 +478,19 @@ pub const Tracker = struct {
                     }
                 }
                 _ = self.damage.remove(hdr.object);
+                const copy = if (info.surface == hdr.object) RowRange.mergeOpt(info.behind, dmg) else null;
+                info.surface = hdr.object;
+                info.behind = RowRange.none;
+                var others = self.buffers.valueIterator();
+                while (others.next()) |other| if (other != info and other.surface == hdr.object) {
+                    other.behind = if (other.height == info.height) RowRange.mergeOpt(other.behind, dmg) else null;
+                };
                 return .{ .commit = .{
                     .surface = hdr.object,
                     .buffer = buffer,
-                    .info = info,
+                    .info = info.*,
                     .damage = dmg,
+                    .copy = copy,
                     .attached_now = attached_now,
                 } };
             },
@@ -721,6 +740,48 @@ test "damage rows: accumulate, reset on commit, trust-but-clamp semantics" {
     const c3 = enc(&buf, 4, 6, .{});
     const dmg3 = (try tr.clientMessage(c3.hdr, c3.body)).commit.damage.?;
     try t.expectEqual(@as(i32, 0), dmg3.y1 - dmg3.y0);
+}
+
+test "a buffer coming back is owed every row that changed while others were shown" {
+    var tr = try Tracker.init(t.allocator);
+    defer tr.deinit();
+    var buf: [64]u8 = undefined;
+    const send = struct {
+        fn send(track: *Tracker, m: anytype) !Action {
+            return track.clientMessage(m.hdr, m.body);
+        }
+    }.send;
+    // compositor(3) → surfaces 4 and 5; shm(7) → pool(8) → buffers 9, 10, 11
+    _ = try send(&tr, enc(&buf, 1, 1, .{2}));
+    _ = try send(&tr, enc(&buf, 2, 0, .{ 1, @as([]const u8, "wl_compositor"), 6, 3 }));
+    _ = try send(&tr, enc(&buf, 3, 0, .{4}));
+    _ = try send(&tr, enc(&buf, 3, 0, .{5}));
+    try bindShm(&tr, 2, 7);
+    _ = try send(&tr, enc(&buf, 7, 0, .{ 8, 1 << 20 }));
+    for ([_]u32{ 9, 10, 11 }, 0..) |id, i|
+        _ = try send(&tr, enc(&buf, 8, 0, .{ id, @as(i32, @intCast(i * 4096)), 32, 32, 128, 1 }));
+    const Frame = struct { surface: u32 = 4, buffer: u32, y: i32, h: i32, copy: ?RowRange };
+    for ([_]Frame{
+        // A buffer's first commit is owed all of it, whatever the damage.
+        .{ .buffer = 9, .y = 0, .h = 32, .copy = null },
+        .{ .buffer = 10, .y = 8, .h = 12, .copy = null },
+        // Back in 9 for a one-row change: 9 has not seen rows 8..20 yet.
+        .{ .buffer = 9, .y = 2, .h = 1, .copy = .{ .y0 = 2, .y1 = 20 } },
+        // The same buffer again: only what changed.
+        .{ .buffer = 9, .y = 2, .h = 1, .copy = .{ .y0 = 2, .y1 = 3 } },
+        .{ .buffer = 10, .y = 30, .h = 2, .copy = .{ .y0 = 2, .y1 = 32 } },
+        // Another surface's frames owe this one nothing.
+        .{ .surface = 5, .buffer = 11, .y = 0, .h = 32, .copy = null },
+        .{ .buffer = 10, .y = 4, .h = 1, .copy = .{ .y0 = 4, .y1 = 5 } },
+        // A buffer moving between surfaces holds the other one's picture.
+        .{ .buffer = 11, .y = 4, .h = 1, .copy = null },
+    }) |f| {
+        _ = try send(&tr, enc(&buf, f.surface, 1, .{ f.buffer, 0, 0 }));
+        _ = try send(&tr, enc(&buf, f.surface, 9, .{ 0, f.y, 32, f.h }));
+        const cm = (try send(&tr, enc(&buf, f.surface, 6, .{}))).commit;
+        try t.expectEqual(f.copy, cm.copy);
+        try t.expectEqual(RowRange{ .y0 = f.y, .y1 = f.y + f.h }, cm.damage.?);
+    }
 }
 
 test "HiDPI: wl_surface.damage scales by buffer scale, damage_buffer does not" {

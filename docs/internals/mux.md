@@ -269,8 +269,11 @@ real mpv through every codec.
 ## shm pools are never mapped
 
 A `wl_shm_pool`'s `PoolMirror` is daemon-owned anonymous memory; the client's bytes are copied
-in with `pread` when a buffer is committed (`daemon_native.pullPoolRows`: the whole buffer
-region on its first commit, the damaged rows after). Reading a `MAP_SHARED` mapping of the
+in with `pread` when a buffer is committed (`daemon_native.pullPoolRows`): the whole buffer
+region on its first commit, after that the damaged rows plus the rows that changed while the
+surface showed another buffer (`track.zig`, `BufferInfo.behind`). Damage describes the surface,
+not the buffer, so copying the damage alone leaves a client that alternates two buffers with
+stale rows in both the mirror and every viewer. Reading a `MAP_SHARED` mapping of the
 client's fd is a SIGBUS the client controls (`ftruncate` after `create_pool`), and that signal
 kills the daemon and every session on the host. `fdBacksBytes` is only the fast refusal for a
 declared size the object cannot back; the boundary is that no page the daemon touches belongs to

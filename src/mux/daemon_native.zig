@@ -643,7 +643,10 @@ pub fn nativeAction(self: *Daemon, nv: *Native, units: *std.ArrayList(u8), msgb:
                     // A successfully-created wl_buffer must not become a
                     // protocol error after a later import/readback failure.
                     // Keep its last capture and still commit/release it.
-                    else => log.warn("dmabuf buffer {d}: capture failed ({s}); retaining previous pixels", .{ cm.buffer, @errorName(err) }),
+                    else => {
+                        log.warn("dmabuf buffer {d}: capture failed ({s}); retaining previous pixels", .{ cm.buffer, @errorName(err) });
+                        if (nv.tracker.buffers.getPtr(cm.buffer)) |b| b.behind = cm.copy;
+                    },
                 };
                 dmabuf_mirror = mirror;
             }
@@ -652,11 +655,9 @@ pub fn nativeAction(self: *Daemon, nv: *Native, units: *std.ArrayList(u8), msgb:
             // daemon-owned mirror BEFORE anything reads it, viewer or
             // no viewer -- the mirror is what a reattaching replica and
             // the video path read, so it must be current after every
-            // commit, not only after shipped ones. The first commit of
-            // a buffer pulls its whole region: rows outside the declared
-            // damage are still this buffer's content and a replay ships
-            // them. Later commits pull the damaged rows only, the same
-            // rows a shared mapping would have shown changed.
+            // commit, not only after shipped ones. `cm.copy` is the rows
+            // this buffer needs: all of them on its first commit, later
+            // the damage plus what it missed (`BufferInfo.behind`).
             if (!cm.info.dmabuf and cm.info.offset >= 0 and cm.info.stride > 0 and cm.info.height > 0) {
                 const shm: ?Native.PoolMirror = blk: {
                     if (nv.pools.get(cm.info.pool)) |m| {
@@ -665,14 +666,11 @@ pub fn nativeAction(self: *Daemon, nv: *Native, units: *std.ArrayList(u8), msgb:
                     break :blk nv.orphan_pools.get(cm.info.serial);
                 };
                 if (shm) |m| {
-                    const first = if (nv.tracker.buffers.getPtr(cm.buffer)) |b| !b.pulled else true;
                     var py0: i64 = 0;
                     var py1: i64 = cm.info.height;
-                    if (!first) {
-                        if (cm.damage) |d| {
-                            py0 = @max(py0, @as(i64, d.y0));
-                            py1 = @min(py1, @as(i64, d.y1));
-                        }
+                    if (cm.copy) |d| {
+                        py0 = @max(py0, @as(i64, d.y0));
+                        py1 = @min(py1, @as(i64, d.y1));
                     }
                     if (py0 < py1) {
                         const off: usize = @intCast(@as(i64, cm.info.offset) + py0 * cm.info.stride);
@@ -694,13 +692,11 @@ pub fn nativeAction(self: *Daemon, nv: *Native, units: *std.ArrayList(u8), msgb:
                             };
                         }
                     }
-                    if (nv.tracker.buffers.getPtr(cm.buffer)) |b| b.pulled = true;
                 }
             }
 
-            // Copy the damaged rows (full buffer when the client
-            // never declares damage). Rows are contiguous in shm;
-            // dmabufs expose the same layout through tight staging.
+            // Ship the same rows. They are contiguous in shm; dmabufs
+            // expose the same layout through tight staging.
             //
             // Skip the whole pixel copy+encode when no client is
             // watching this session: the units would be dropped by
@@ -754,30 +750,20 @@ pub fn nativeAction(self: *Daemon, nv: *Native, units: *std.ArrayList(u8), msgb:
                     else => {},
                 }
             }
-            if (pix_state == 2) {
-                // Pixels skipped with a viewer set to recover:
-                // remember the missed rows so the next SHIPPED
-                // commit re-covers them (regions the app never
-                // re-damages would otherwise stay stale forever).
+            if (mirror_opt == null) {
+                // Nothing reached the viewers: the buffer still owes these
+                // rows (regions the app never re-damages would otherwise
+                // stay stale forever).
+                if (nv.tracker.buffers.getPtr(cm.buffer)) |b| b.behind = cm.copy;
                 // A video stream skipping a frame breaks the viewers'
                 // reference chain: restart it with a keyframe.
-                nv.forceSurfaceKeyframe(cm.surface);
-                const gop = nv.skipped.getOrPut(a, cm.surface) catch null;
-                if (gop) |g| {
-                    g.value_ptr.* = if (g.found_existing)
-                        wltrack.RowRange.mergeOpt(g.value_ptr.*, cm.damage)
-                    else
-                        cm.damage;
-                }
+                if (pix_state == 2) nv.forceSurfaceKeyframe(cm.surface);
             }
             if (mirror_opt) |mirror| {
                 if (cm.info.offset >= 0 and cm.info.stride > 0 and cm.info.height > 0) {
-                    var eff_damage = cm.damage;
-                    if (nv.skipped.fetchRemove(cm.surface)) |kv|
-                        eff_damage = wltrack.RowRange.mergeOpt(eff_damage, kv.value);
                     var y0: i64 = 0;
                     var y1: i64 = cm.info.height;
-                    if (eff_damage) |d| {
+                    if (cm.copy) |d| {
                         y0 = @max(y0, @as(i64, d.y0));
                         y1 = @min(y1, @as(i64, d.y1));
                     }
@@ -1652,18 +1638,33 @@ test "a committed buffer's rows are copied out of the client fd, and a pool shru
     try rig.act(.{ .pool_create = .{ .id = 3, .size = 4096, .serial = 1 } });
     const info: wltrack.BufferInfo = .{ .pool = 3, .offset = 0, .width = 16, .height = 16, .stride = 64, .format = 0, .serial = 1 };
     try rig.nv.tracker.buffers.put(t.allocator, 7, info);
-    const commit: wltrack.Action = .{ .commit = .{ .surface = 9, .buffer = 7, .info = info, .damage = .{ .y0 = 2, .y1 = 3 }, .attached_now = true } };
-    try rig.act(commit);
-    // First commit pulls the WHOLE buffer despite the one-row damage.
+    const row: wltrack.RowRange = .{ .y0 = 2, .y1 = 3 };
+    // First commit pulls and ships the WHOLE buffer despite the one-row damage.
+    try rig.act(.{ .commit = .{ .surface = 9, .buffer = 7, .info = info, .damage = row, .copy = null, .attached_now = true } });
+    const shippedRows = struct {
+        fn shippedRows(units: []const u8, stride: u32) !wltrack.RowRange {
+            var rows: ?wltrack.RowRange = wltrack.RowRange.none;
+            var rest = units;
+            while (try wlpipe.peelUnit(rest)) |p| : (rest = rest[p.consumed..]) {
+                if (p.unit.tag != .pool_update_c) continue;
+                const u = wlpipe.decodePoolUpdateC(p.unit.payload).?;
+                rows = wltrack.RowRange.mergeOpt(rows, .{ .y0 = @intCast(u.offset / stride), .y1 = @intCast((u.offset + u.body.raw_len) / stride) });
+            }
+            return rows.?;
+        }
+    }.shippedRows;
+    try t.expectEqual(wltrack.RowRange{ .y0 = 0, .y1 = 16 }, try shippedRows(rig.units.items, 64));
+    rig.units.clearRetainingCapacity();
     const mirror = rig.nv.pools.get(3).?;
     try t.expect(std.mem.allEqual(u8, mirror.ptr[0..1024], 0xAB));
-    try t.expect(rig.nv.tracker.buffers.get(7).?.pulled);
-    // A later commit copies only the damaged rows.
+    // A later commit copies only the rows it is owed.
+    const commit: wltrack.Action = .{ .commit = .{ .surface = 9, .buffer = 7, .info = info, .damage = row, .copy = row, .attached_now = true } };
     @memset(&fill, 0xCD);
     try t.expectEqual(@as(isize, 4096), c.pwrite(fd, &fill, fill.len, 0));
     try rig.act(commit);
     try t.expect(std.mem.allEqual(u8, mirror.ptr[128..192], 0xCD)); // row 2
     try t.expect(std.mem.allEqual(u8, mirror.ptr[0..128], 0xAB)); // rows 0-1 untouched
+    try t.expectEqual(row, try shippedRows(rig.units.items, 64));
     // The client shrinks the object under its own buffer: the daemon
     // used to SIGBUS reading the mapping; now the app gets wl_shm's
     // invalid_fd and the channel closes after the flush.

@@ -2437,12 +2437,6 @@ pub const Native = struct {
     /// Last logged commit pixel-path state (see nativeAction .commit)
     /// so the debug log records transitions, not every frame.
     pix_state: u8 = 0,
-    /// surface id → damage rows of commits whose PIXEL copy was
-    /// skipped (no viewer had queue room). Null value = full buffer.
-    /// Merged into the next shipped commit's range so a recovering
-    /// viewer isn't left with permanently stale regions the app
-    /// never re-damages (partial-damage clients).
-    skipped: std.AutoHashMapUnmanaged(u32, ?wltrack.RowRange) = .empty,
     /// Current surface id -> shipped icon bytes for durable reattach.
     surface_icons: SurfaceIconCache = .{},
     /// Resolved xdg-foreign relations owned by THIS channel's surfaces:
@@ -2655,7 +2649,6 @@ pub const Native = struct {
         var hit = self.vheat.valueIterator();
         while (hit.next()) |v| v.deinit();
         self.vheat.deinit(self.allocator);
-        self.skipped.deinit(self.allocator);
         self.vscratch.deinit(self.allocator);
         self.vblob.deinit(self.allocator);
         self.pixscratch.deinit(self.allocator);
