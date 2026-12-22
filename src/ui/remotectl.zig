@@ -891,6 +891,14 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
         var buf: [32]winlayout.SplitGeometry = undefined;
         const n = winlayout.splitGeometry(ownerWindow(self, pane), pane, &buf);
         try ipc_protocol.writeOk(out, allocator, "splits", buf[0..n]);
+    } else if (eql(u8, req.cmd, "main-menu")) {
+        // Verification hook for smoke rigs: where the headerbar's main
+        // menu button is, so a rig can click it with the pointer.
+        if (c.getenv("SKETERM_VERIFY_TREE") == null)
+            return ipc_protocol.writeErr(out, allocator, .unavailable, "the main menu is reported only under SKETERM_VERIFY_TREE");
+        const pane = reqPaneExact(self, req) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "no such pane");
+        const at = @import("winmenu.zig").buttonCenter(ownerWindow(self, pane)) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "the window has no main menu button");
+        try ipc_protocol.writeOk(out, allocator, "button", .{ .x = at.x, .y = at.y });
     } else if (eql(u8, req.cmd, "browser-columns")) {
         // Verification hook for smoke rigs: the live column widths of
         // the addressed pane's current file-view tab.

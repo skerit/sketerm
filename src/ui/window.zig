@@ -647,7 +647,7 @@ pub const Window = struct {
         // second one in the headerbar there would be two primary
         // menus in one window.
         if (!files_identity and !web_identity) {
-            const burger = @import("winmenu.zig").button(self);
+            const burger = @import("winmenu.zig").button(self, @ptrCast(@alignCast(app_window)));
             c.gtk_widget_set_margin_end(burger, 6);
             c.adw_header_bar_pack_end(@ptrCast(header_bar), burger);
         } else {

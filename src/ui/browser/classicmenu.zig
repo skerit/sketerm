@@ -94,6 +94,8 @@ pub const Root = struct {
     /// Where a closing menu sends focus when `prior_focus` is gone or
     /// cannot take it; null leaves it to GTK.
     focus_home: ?FocusHome = null,
+    /// An item ran, and may have moved focus on purpose.
+    activated: bool = false,
 
     pub const FocusHome = struct { cb: *const fn (?*anyopaque) void, ctx: ?*anyopaque };
 
@@ -279,6 +281,7 @@ fn unparentIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     // must come off before their parents are disposed.
     if (c.g_object_get_data(@ptrCast(@alignCast(pop)), "sketerm-classicmenu")) |data| {
         const root: *Root = @ptrCast(@alignCast(data));
+        if (!root.activated) handBackFocus(root, pop);
         for (root.subpops.items) |sp| {
             c.gtk_popover_popdown(@ptrCast(sp));
             if (c.gtk_widget_get_parent(sp) != null) c.gtk_widget_unparent(sp);
@@ -298,11 +301,16 @@ fn unparentIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
 /// widget cancels it. Focus goes back to the widget that held it when
 /// the menu opened, else to the host's `focus_home`. An activated item
 /// runs after this, so focus it moves elsewhere is left alone.
+///
+/// A host that takes focus itself (a toolbar button) gets it from GTK as
+/// soon as `closed` returns, whatever was grabbed there, so this runs
+/// again after that: before an item's handler, which may act on the
+/// focused pane, and for a dismissed menu from `unparentIdle`.
 fn handBackFocus(root: *Root, pop: *c.GtkWidget) void {
     const parent = c.gtk_widget_get_parent(pop) orelse return;
     const win = c.gtk_widget_get_root(parent) orelse return;
     if (c.gtk_root_get_focus(win)) |f| {
-        if (f != pop and c.gtk_widget_is_ancestor(f, pop) == 0) return;
+        if (f != pop and f != parent and c.gtk_widget_is_ancestor(f, pop) == 0) return;
     }
     if (root.prior_focus) |w| {
         if (c.gtk_widget_get_root(w) == win and c.gtk_widget_is_visible(w) != 0 and c.gtk_widget_grab_focus(w) != 0) return;
@@ -328,7 +336,11 @@ fn onItemClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     if (c.getenv("SKETERM_DEBUG_MENU") != null) std.debug.print("menu: item clicked\n", .{});
     // Close first: handlers open dialogs/popovers of their own, and
     // the new grab must not race this one.
-    if (ictx.root.pop) |pop| c.gtk_popover_popdown(@ptrCast(pop));
+    if (ictx.root.pop) |pop| {
+        c.gtk_popover_popdown(@ptrCast(pop));
+        handBackFocus(ictx.root, pop);
+        ictx.root.activated = true;
+    }
     ictx.cb(null, ictx.ctx);
 }
 

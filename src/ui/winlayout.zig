@@ -94,25 +94,27 @@ pub const SplitGeometry = struct {
         };
         const bar = pane.titlebar.box orelse return null;
         if (c.gtk_widget_get_mapped(bar) == 0) return null;
-        const label = center(@ptrCast(@alignCast(pane.titlebar.label orelse return null))) orelse return null;
+        const label = surfaceCenter(@ptrCast(@alignCast(pane.titlebar.label orelse return null))) orelse return null;
         // Pane builds the hamburger as the first child of the titlebar.
-        const menu = center(c.gtk_widget_get_first_child(bar) orelse return null) orelse return null;
+        const menu = surfaceCenter(c.gtk_widget_get_first_child(bar) orelse return null) orelse return null;
         return .{ .id = pane.id, .x = label.x, .y = label.y, .menu_x = menu.x, .menu_y = menu.y };
     }
-
-    fn center(widget: *c.GtkWidget) ?c.graphene_point_t {
-        const native = c.gtk_widget_get_native(widget) orelse return null;
-        var bounds: c.graphene_rect_t = undefined;
-        if (c.gtk_widget_compute_bounds(widget, @ptrCast(@alignCast(native)), &bounds) == 0) return null;
-        var sx: f64 = 0;
-        var sy: f64 = 0;
-        c.gtk_native_get_surface_transform(native, &sx, &sy);
-        return .{
-            .x = @floatCast(sx + bounds.origin.x + bounds.size.width / 2),
-            .y = @floatCast(sy + bounds.origin.y + bounds.size.height / 2),
-        };
-    }
 };
+
+/// A widget's centre in its surface's coordinates (what a pointer on
+/// that surface reports).
+pub fn surfaceCenter(widget: *c.GtkWidget) ?c.graphene_point_t {
+    const native = c.gtk_widget_get_native(widget) orelse return null;
+    var bounds: c.graphene_rect_t = undefined;
+    if (c.gtk_widget_compute_bounds(widget, @ptrCast(@alignCast(native)), &bounds) == 0) return null;
+    var sx: f64 = 0;
+    var sy: f64 = 0;
+    c.gtk_native_get_surface_transform(native, &sx, &sy);
+    return .{
+        .x = @floatCast(sx + bounds.origin.x + bounds.size.width / 2),
+        .y = @floatCast(sy + bounds.origin.y + bounds.size.height / 2),
+    };
+}
 
 /// The splits of `pane`'s tab, depth-first, into `out`. @return how many.
 pub fn splitGeometry(self: *Window, pane: *Pane, out: []SplitGeometry) usize {

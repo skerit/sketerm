@@ -161,6 +161,98 @@ fn parseNumAfter(s: []const u8, key: []const u8) ?u32 {
     return std.fmt.parseInt(u32, s[i..end], 10) catch null;
 }
 
+const PaneList = struct { tabs: []struct { panes: []struct { id: u32 } } };
+
+/// Click the headerbar's main menu button. @return the menu's popup.
+fn openMainMenu(app: *appdrive.App, gui_sock: [:0]const u8, win_id: u32) !u32 {
+    const Reply = struct { ok: bool = false, button: struct { x: f64 = 0, y: f64 = 0 } = .{} };
+    const raw = ctlsock.roundtrip(g_alloc, app, gui_sock, "{\"cmd\":\"main-menu\",\"pane\":1}\n") orelse return error.NoReply;
+    defer g_alloc.free(raw);
+    const at = try std.json.parseFromSlice(Reply, g_alloc, raw, .{ .ignore_unknown_fields = true });
+    defer at.deinit();
+    if (!at.value.ok) return error.NoMainMenuButton;
+    try app.clickEx(win_id, at.value.button.x, at.value.button.y, 1, 100, 1);
+    const deadline = clock.nowMs() + 5000;
+    while (clock.nowMs() < deadline) {
+        pumpFor(app, 100);
+        for (app.windows.items) |w| if (w.popup and w.frames > 0) {
+            pumpFor(app, 500);
+            return w.id;
+        };
+    }
+    return error.MenuDidNotOpen;
+}
+
+/// Escape out of the main menu and type: the text belongs to the pane.
+fn typeAfterMainMenu(app: *appdrive.App, gui_sock: [:0]const u8, win_id: u32, rt: []const u8) !void {
+    _ = try openMainMenu(app, gui_sock, win_id);
+    try app.pressKey(null, "Escape");
+    pumpFor(app, 800);
+    var cmd_buf: [200]u8 = undefined;
+    var path_buf: [160]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/typed", .{rt}, 0);
+    try app.typeText(win_id, try std.fmt.bufPrint(&cmd_buf, "touch {s}", .{path}));
+    try app.pressKey(win_id, "Enter");
+    const deadline = clock.nowMs() + 8000;
+    while (clock.nowMs() < deadline) {
+        pumpFor(app, 200);
+        if (c.access(path.ptr, c.F_OK) == 0) {
+            say("main menu: Escape gives the keyboard back to the pane", .{});
+            return;
+        }
+    }
+    return error.TextDidNotReachThePane;
+}
+
+/// Split pane 1 the way a user does: the headerbar's main menu, then its
+/// Split Left / Right row. The pointer matters: a click on that button
+/// once took the focus out of the pane, which greyed out every row about
+/// panes, while opening the menu over accessibility kept showing them
+/// all. Without a text reader the row cannot be found, and the split
+/// comes from the control socket. @return the new pane.
+fn splitFromMainMenu(app: *appdrive.App, gui_sock: [:0]const u8, win_id: u32) !u32 {
+    const ocr = @import("util/ocr.zig");
+    if (!ocr.available()) {
+        say("main menu: tesseract unavailable; splitting over the control socket", .{});
+        const r = ctlsock.roundtrip(g_alloc, app, gui_sock, "{\"cmd\":\"split\",\"pane\":1,\"direction\":\"h\"}\n") orelse return error.NoReply;
+        defer g_alloc.free(r);
+        return parseNumAfter(r, "\"pane\":") orelse error.BadReply;
+    }
+    const pop = try openMainMenu(app, gui_sock, win_id);
+    savePng(app, pop, "1-menu");
+
+    const shot = try app.snapshotRgba(pop, null);
+    defer g_alloc.free(shot.px);
+    var read = try ocr.recognize(g_alloc, shot.px, shot.w, shot.h, .{ .psm = 11, .back = .average });
+    defer read.deinit(g_alloc);
+    // "Split Left / Right" is above "Split Top / Bottom".
+    const row = for (read.words) |word| {
+        if (std.mem.eql(u8, word.text, "Left")) break word;
+    } else return error.NoSplitRow;
+    const scale = @as(f64, SCALE120) / 120;
+    try app.clickEx(
+        pop,
+        (@as(f64, @floatFromInt(row.x)) + @as(f64, @floatFromInt(row.w)) / 2) / scale,
+        (@as(f64, @floatFromInt(row.y)) + @as(f64, @floatFromInt(row.h)) / 2) / scale,
+        1,
+        100,
+        1,
+    );
+    const deadline = clock.nowMs() + 5000;
+    while (clock.nowMs() < deadline) {
+        pumpFor(app, 200);
+        const reply = ctlsock.roundtrip(g_alloc, app, gui_sock, "{\"cmd\":\"list\"}\n") orelse return error.NoReply;
+        defer g_alloc.free(reply);
+        const listing = try std.json.parseFromSlice(PaneList, g_alloc, reply, .{ .ignore_unknown_fields = true });
+        defer listing.deinit();
+        for (listing.value.tabs) |tab| for (tab.panes) |p| if (p.id != 1) {
+            say("main menu: Split Left / Right made pane {d}", .{p.id});
+            return p.id;
+        };
+    }
+    return error.MenuRowDidNothing;
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     var gpa_state: std.heap.DebugAllocator(.{}) = .{};
     defer _ = gpa_state.deinit();
@@ -290,15 +382,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 
     // ── 1. split a terminal pane: an even split ───────────────────
-    const second: u32 = blk: {
-        const r = ctlsock.roundtrip(allocator, app, gui_sock, "{\"cmd\":\"split\",\"pane\":1,\"direction\":\"h\"}\n") orelse
-            return fail("split roundtrip", .{});
-        defer allocator.free(r);
-        break :blk parseNumAfter(r, "\"pane\":") orelse return fail("split reply has no pane: {s}", .{r});
+    const second = splitFromMainMenu(app, gui_sock, win_id) catch |err| {
+        savePng(app, win_id, "1-FAIL");
+        return fail("splitting through the main menu: {s} (zig-out/smoke-split-1-FAIL.png, zig-out/smoke-split-1-menu.png)", .{@errorName(err)});
     };
     pumpFor(app, 1500);
     savePng(app, win_id, "1-split");
     if (checkSplit(app, gui_sock, 1, 0.5, "after split")) |why| return fail("{s} (zig-out/smoke-split-1-split.png)", .{why});
+
+    typeAfterMainMenu(app, gui_sock, win_id, rt) catch |err| {
+        savePng(app, win_id, "1-FAIL");
+        return fail("typing after closing the main menu: {s} (zig-out/smoke-split-1-FAIL.png)", .{@errorName(err)});
+    };
 
     // ── 2. interactive-style resizes keep it even ─────────────────
     for ([_]i32{ 7, 3, 13 }) |step| {
@@ -401,7 +496,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     savePng(app, win_id, "6-closed");
     const reply = ctlsock.roundtrip(allocator, app, gui_sock, "{\"cmd\":\"list\"}\n") orelse return fail("listing remaining panes", .{});
     defer allocator.free(reply);
-    const PaneList = struct { tabs: []struct { panes: []struct { id: u32 } } };
     const listing = std.json.parseFromSlice(PaneList, allocator, reply, .{ .ignore_unknown_fields = true }) catch return fail("bad list reply", .{});
     defer listing.deinit();
     const tabs = listing.value.tabs;

@@ -121,11 +121,26 @@ fn onBurgerClicked(btn: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     show(cast.userData(Window, user), @ptrCast(@alignCast(btn)));
 }
 
+/// Where the button hangs on its window, for `buttonCenter`.
+const BUTTON_KEY = "sketerm-main-menu";
+
 /// The headerbar button itself. Packed by the caller so it lands
-/// end-most, next to the tab-overview button.
-pub fn button(win: *Window) *c.GtkWidget {
+/// end-most, next to the tab-overview button. `window` is `win`'s own:
+/// the headerbar is built before `win.app_window` is set.
+pub fn button(win: *Window, window: *c.GtkWidget) *c.GtkWidget {
     const btn = c.gtk_button_new_from_icon_name("open-menu-symbolic").?;
     c.gtk_widget_set_tooltip_text(btn, "Main Menu");
+    // The rows act on the focused pane. A click that took the focus to
+    // this button left no pane focused, and nearly every row greyed out.
+    c.gtk_widget_set_focus_on_click(btn, 0);
+    c.g_object_set_data(@ptrCast(window), BUTTON_KEY, @ptrCast(btn));
     _ = c.g_signal_connect_data(btn, "clicked", @ptrCast(&onBurgerClicked), @ptrCast(win), null, c.G_CONNECT_DEFAULT);
     return btn;
+}
+
+/// The button's centre in the window surface's coordinates, for a rig
+/// that clicks it as a user does; null in a window without one.
+pub fn buttonCenter(win: *Window) ?c.graphene_point_t {
+    const btn = c.g_object_get_data(@ptrCast(win.app_window), BUTTON_KEY) orelse return null;
+    return @import("winlayout.zig").surfaceCenter(@ptrCast(@alignCast(btn)));
 }
