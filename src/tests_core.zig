@@ -104,6 +104,7 @@ comptime {
     _ = @import("grid/bidi.zig");
     _ = @import("grid/cell.zig");
     _ = @import("grid/links.zig");
+    _ = @import("grid/viewplace.zig");
     _ = @import("grid/image_pipeline_test.zig");
     _ = @import("grid/image_size.zig");
     _ = @import("grid/image_store.zig");

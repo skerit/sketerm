@@ -85,8 +85,9 @@ pub const WindowSinks = struct {
     /// The daemon-sampled foreground process name, for a
     /// `{{ PROGRAM }}` title template.
     on_program: ?*const fn (ctx: ?*anyopaque, pane: *Pane, program: []const u8) void = null,
-    /// A resize changed the column/row COUNT, so a `{{ COLUMNS }}` /
-    /// `{{ LINES }}` title can follow.
+    /// The grid was laid out anew, by a resize that changed the column/row
+    /// COUNT or by a snapshot: a `{{ COLUMNS }}` / `{{ LINES }}` title and
+    /// whatever holds rows of the old layout can follow.
     on_geometry: ?*const fn (ctx: ?*anyopaque, pane: *Pane) void = null,
     /// OSC 1337 ; SetProfile, so Window can restyle this pane.
     on_set_profile: ?*const fn (ctx: ?*anyopaque, pane: *Pane, name: []const u8) void = null,
@@ -332,7 +333,7 @@ pub const Pane = struct {
         self.surface.host_ctx = @ptrCast(self);
         self.surface.on_child_exit = onSurfaceChildExit;
         self.surface.on_before_redraw = onSurfaceBeforeRedraw;
-        self.surface.on_grid_geometry = onSurfaceGridGeometry;
+        self.surface.on_grid_geometry = onGridGeometry;
         self.surface.on_continuous_frames = onSurfaceContinuousFrames;
         const area_widget: *c.GtkWidget = self.surface.widget();
         // Widget → Pane back-pointer for tree walks that only have
@@ -509,6 +510,7 @@ pub const Pane = struct {
         terminal.on_clipboard_get = onClipboardGetEvent;
         terminal.on_glyph_coverage = onGlyphCoverageEvent;
         terminal.on_render_request = onRenderRequest;
+        terminal.on_snapshot = onGridGeometry;
         terminal.on_crashed = onCrashEvent;
         terminal.on_connection_state = onConnectionStateEvent;
         terminal.on_activity = onActivityEvent;
@@ -1535,9 +1537,8 @@ fn onSurfaceBeforeRedraw(ctx: ?*anyopaque) void {
     };
 }
 
-/// A resize changed the pane's column/row COUNT — forward so a
-/// `{{ COLUMNS }}`/`{{ LINES }}` title can follow.
-fn onSurfaceGridGeometry(ctx: ?*anyopaque) void {
+/// The surface resized the grid, or a snapshot replaced it.
+fn onGridGeometry(ctx: ?*anyopaque) void {
     const self = cast.userData(Pane, ctx);
     if (self.sinks.on_geometry) |f| f(self.sinks.ctx, self);
 }

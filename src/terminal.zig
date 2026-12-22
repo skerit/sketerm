@@ -20,6 +20,7 @@ const mux_client = @import("mux/client.zig");
 const mux_wire = @import("mux/wire.zig");
 const peermail = @import("mux/peermail.zig");
 const mux_snapshot = @import("mux/snapshot.zig");
+const viewplace = @import("grid/viewplace.zig");
 const platform = @import("util/platform.zig");
 const predict_mod = @import("mux/predict.zig");
 const cell_mod = @import("grid/cell.zig");
@@ -129,6 +130,9 @@ pub const Terminal = struct {
     /// the dirty bit — saves up to one frame of latency on
     /// keystroke echo + heavy output.
     on_render_request: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// A snapshot replaced `screen`: whatever was worked out from its text
+    /// or its rows is out of date.
+    on_snapshot: ?*const fn (ctx: ?*anyopaque) void = null,
     /// Fired when the session died UNEXPECTEDLY (worker/daemon crash — the
     /// conn dropped without a clean .exit/.gone). The GUI shows a crashed-tab
     /// overlay (sad face + "Start new session"). Distinct from a clean exit,
@@ -1835,7 +1839,9 @@ pub const Terminal = struct {
         try fresh.setScrollbackCapacity(self.screen.scrollback_capacity);
         mux_snapshot.keepViewerSettings(fresh, self.screen);
         mux_snapshot.keepViewerColors(fresh, self.screen);
+        const viewer = viewplace.note(self.screen);
         restored.commitReplacing(&self.screen);
+        if (viewer) |place| place.restore(self.screen);
         self.wireScreenSink();
         self.capSyncHold();
         if (self.debug_to_stderr) std.debug.print("sketerm: [{s}] snapshot {d}x{d} seq={d}\n", .{
@@ -1852,6 +1858,7 @@ pub const Terminal = struct {
             remote.predictor.overlay.clearRetainingCapacity();
         }
         self.replayRetainedImages();
+        if (self.on_snapshot) |f| f(self.user_ctx);
         if (self.on_render_request) |f| f(self.user_ctx);
     }
 
@@ -3315,6 +3322,7 @@ pub const Terminal = struct {
         self.on_clipboard_get = null;
         self.on_glyph_coverage = null;
         self.on_render_request = null;
+        self.on_snapshot = null;
         self.on_crashed = null;
         self.on_connection_state = null;
         self.on_activity = null;

@@ -24,6 +24,7 @@ const utf8 = @import("../util/utf8.zig");
 const palette_default_256 = @import("palette.zig").default_256;
 const kitty_ph = @import("kitty_placeholder.zig");
 const links_mod = @import("links.zig");
+const viewplace = @import("viewplace.zig");
 const glyph_protocol = @import("../parser/glyph_protocol.zig");
 
 pub const CMD_ZONE_CAP = 64;
@@ -1603,7 +1604,9 @@ pub const Screen = struct {
     /// we run a full soft-wrap reflow (scrollback + active joined,
     /// re-chunked at new_cols, redistributed). The alt buffer always
     /// truncates/pads — apps that use it (vim, less, htop) handle
-    /// their own resize. Cursor is re-placed at its logical position.
+    /// their own resize. Cursor is re-placed at its logical position, and
+    /// the viewer's scroll position, selection and copy cursor stay on
+    /// their text (`viewplace.zig`).
     ///
     /// Failure-atomic: every allocation is staged before anything
     /// observable changes, so an OOM leaves the screen exactly as it
@@ -1614,6 +1617,7 @@ pub const Screen = struct {
     pub fn resize(self: *Screen, new_cols: u16, new_rows: u16) !void {
         if (new_cols == self.cols and new_rows == self.rows) return;
 
+        const viewer = viewplace.note(self);
         const cols_changed = new_cols != self.cols;
         // reflowMain remaps active (row, col)-keyed clusters itself and
         // is failure-atomic on its own; every other buffer is staged.
@@ -1726,6 +1730,7 @@ pub const Screen = struct {
         self.scroll_bot = if (new_rows > 0) new_rows - 1 else 0;
         if (self.row >= new_rows) self.row = if (new_rows == 0) 0 else new_rows - 1;
         if (self.col >= new_cols) self.col = if (new_cols == 0) 0 else new_cols - 1;
+        if (viewer) |place| place.restore(self);
         self.dirty = true;
         if (self.in_band_resize) self.sendResizeReport();
     }
@@ -2901,7 +2906,7 @@ pub const Screen = struct {
     }
 
     /// Returns a *const Line at a display row, or null on OOB.
-    fn lineAt(self: *const Screen, row: i32) ?*const Line {
+    pub fn lineAt(self: *const Screen, row: i32) ?*const Line {
         if (row >= 0 and row < @as(i32, @intCast(self.rows))) {
             const buf_const = if (self.use_alt) self.alt.? else self.active;
             return &buf_const[@intCast(row)];

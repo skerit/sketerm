@@ -451,10 +451,10 @@ pub fn onTermProgramChanged(ctx: ?*anyopaque, pane: *Pane, _: []const u8) void {
     titleFactChanged(self, pane, .program);
 }
 
-/// Wired from `Pane.sinks.on_geometry` — the pane's column/row count
-/// changed.
+/// Wired from `Pane.sinks.on_geometry`: the pane's grid was laid out anew.
 pub fn onPaneGeometryChanged(ctx: ?*anyopaque, pane: *Pane) void {
     const self = cast.userData(Window, ctx);
+    @import("modes.zig").relayout(self, pane);
     titleFactChanged(self, pane, .columns);
     titleFactChanged(self, pane, .lines);
 }

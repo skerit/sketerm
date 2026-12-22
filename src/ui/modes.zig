@@ -364,24 +364,7 @@ pub fn closeSearch(self: *Window) void {
 
 pub fn updateSearch(self: *Window, query: []const u8) void {
     const pane = self.search.pane orelse return;
-    // The screen borrows the matches: a failed search must not leave it
-    // the freed ones.
-    pane.terminal.screen.setSearchHighlights(&.{});
-    self.search.matches.deinit(self.allocator);
-    self.search.matches = .empty;
-    self.search.idx = 0;
-    if (query.len > 0) {
-        const ci = searchIgnoresCase(query, self.search.case_insensitive, self.search.force_cs);
-        const matches = if (self.search.regex)
-            pane.terminal.screen.searchOptsRegex(self.allocator, query, ci) catch return
-        else
-            pane.terminal.screen.searchOpts(self.allocator, query, ci) catch return;
-        defer self.allocator.free(matches);
-        self.search.matches.appendSlice(self.allocator, matches) catch return;
-    }
-    // Publish to the renderer — every match gets a translucent
-    // overlay; the active one is brighter.
-    pane.terminal.screen.setSearchHighlights(self.search.matches.items);
+    findMatches(self, pane, query) catch return;
     refreshSearchLabel(self);
     if (self.search.matches.items.len > 0) {
         // Jump to the last (most-recent) match — usually what users want.
@@ -396,6 +379,49 @@ pub fn updateSearch(self: *Window, query: []const u8) void {
         // render needed to clear the previous highlight overlay.
         c.gtk_gl_area_queue_render(@ptrCast(pane.surface.area));
     }
+}
+
+/// Fill `search.matches` and publish them to the renderer, which gives
+/// every match a translucent overlay.
+fn findMatches(self: *Window, pane: *Pane, query: []const u8) !void {
+    const screen = pane.terminal.screen;
+    // The screen borrows the matches: a failed search must not leave it
+    // the freed ones.
+    screen.setSearchHighlights(&.{});
+    self.search.matches.deinit(self.allocator);
+    self.search.matches = .empty;
+    self.search.idx = 0;
+    if (query.len > 0) {
+        const ci = searchIgnoresCase(query, self.search.case_insensitive, self.search.force_cs);
+        const matches = if (self.search.regex)
+            try screen.searchOptsRegex(self.allocator, query, ci)
+        else
+            try screen.searchOpts(self.allocator, query, ci);
+        defer self.allocator.free(matches);
+        try self.search.matches.appendSlice(self.allocator, matches);
+    }
+    screen.setSearchHighlights(self.search.matches.items);
+}
+
+/// The grid of `pane` was laid out anew, by a resize or a snapshot. What a
+/// mode holds in rows of the old layout is found again, or given up.
+pub fn relayout(self: *Window, pane: *Pane) void {
+    // The labels are placed for the old rows, and a snapshot drops them.
+    if (self.hints.pane == pane) exitHints(self);
+    if (self.search.pane == pane) refindMatches(self, pane);
+}
+
+/// Repeat the search without moving the view: the active match stays the
+/// same one counted from the newest, which output cannot renumber downwards.
+fn refindMatches(self: *Window, pane: *Pane) void {
+    const entry = self.search.entry orelse return;
+    const text = c.gtk_editable_get_text(@ptrCast(entry)) orelse return;
+    const newer = self.search.matches.items.len -| self.search.idx;
+    findMatches(self, pane, std.mem.span(text)) catch {};
+    const count = self.search.matches.items.len;
+    self.search.idx = count -| @max(newer, 1);
+    pane.terminal.screen.search_active_idx = if (count == 0) -1 else @intCast(self.search.idx);
+    refreshSearchLabel(self);
 }
 
 pub fn refreshSearchLabel(self: *Window) void {

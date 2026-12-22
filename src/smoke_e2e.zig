@@ -1400,6 +1400,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         teardown();
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_E2E_SCROLLBACK_ONLY") != null) {
+        const app = drive orelse return fail("the scrollback stages need the display session driver");
+        if (copyModeStage(allocator, app, sock_path)) |why| return failMsg(why);
+        if (hintsStage(allocator, app, sock_path)) |why| return failMsg(why);
+        if (scrollbarStage(allocator, app, sock_path)) |why| return failMsg(why);
+        say("scrollback: copy mode, hints and the scrollbar; the view kept its text across font sizes");
+        teardown();
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_E2E_WINDOW_TITLE_ONLY") != null) {
         const app = drive orelse return fail("the window-title stage needs the display session driver");
         if (windowTitleStage(allocator, app, sock_path)) |why| return failMsg(why);
@@ -17029,6 +17038,26 @@ fn scrollbarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [
     if (!waitPaneTextAbsent(allocator, sock_path, 1, "SBLINE400END", 10_000))
         return "dragging the scrollbar thumb did not scroll the view back";
 
+    // 1b. Another font size lays the grid out anew and brings a snapshot
+    //     back from the daemon: the text being read must stay in place.
+    const reading = firstScrollLine(allocator, sock_path) orelse return "no filler line in the scrolled-back view";
+    for ([_][]const u8{ "ctrl+=", "ctrl+=", "ctrl+0" }) |key| {
+        const was = gridSize(allocator, sock_path) orelse return "screen-info reported no grid size";
+        app.pressKey(null, key) catch return "changing the font size failed";
+        var waited: u32 = 0;
+        while (waited < 10_000) : (waited += 100) {
+            const now = gridSize(allocator, sock_path) orelse return "screen-info reported no grid size";
+            if (now != was) break;
+            _ = c.usleep(100_000);
+        } else return "the font size key did not change the grid";
+        _ = app.waitIdle(500, 5_000);
+        const now = firstScrollLine(allocator, sock_path) orelse 0;
+        if (now != reading) {
+            _ = c.fprintf(platform.stderr(), "smoke-e2e: top line was SBLINE%u, after %.*s it is SBLINE%u\n", reading, @as(c_int, @intCast(key.len)), key.ptr, now);
+            return "a font size change moved the scrolled-back view";
+        }
+    }
+
     // 2. A click in the trough BELOW the thumb pages toward the
     //    click, the way every scrollbar does.
     const before = roundtrip(allocator, sock_path, "{\"cmd\":\"get-text\",\"pane\":1}\n") orelse
@@ -17070,6 +17099,25 @@ fn scrollbarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [
     }
     app.typeText(null, "clear\n") catch return "clearing after the scrollbar stage failed";
     return null;
+}
+
+/// The number of the first `SBLINE<n>END` pane 1 shows.
+fn firstScrollLine(allocator: std.mem.Allocator, sock: [:0]const u8) ?u32 {
+    const resp = roundtrip(allocator, sock, "{\"cmd\":\"get-text\",\"pane\":1}\n") orelse return null;
+    defer allocator.free(resp);
+    const at = (std.mem.indexOf(u8, resp, "SBLINE") orelse return null) + "SBLINE".len;
+    const end = std.mem.indexOfPos(u8, resp, at, "END") orelse return null;
+    return std.fmt.parseInt(u32, resp[at..end], 10) catch null;
+}
+
+/// Pane 1's column and row count as one comparable number.
+fn gridSize(allocator: std.mem.Allocator, sock: [:0]const u8) ?u32 {
+    const resp = roundtrip(allocator, sock, "{\"cmd\":\"screen-info\",\"pane\":1}\n") orelse return null;
+    defer allocator.free(resp);
+    const Info = struct { screen: struct { cols: u16, rows: u16 } };
+    const info = std.json.parseFromSlice(Info, allocator, resp, .{ .ignore_unknown_fields = true }) catch return null;
+    defer info.deinit();
+    return @as(u32, info.value.screen.cols) << 16 | info.value.screen.rows;
 }
 
 /// Poll a pane's text until `needle` is NOT in it.

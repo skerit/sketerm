@@ -1145,11 +1145,13 @@ pub const TerminalSurface = struct {
                 // different size from what the renderer is using —
                 // mismatched winsize makes the shell wrap output
                 // off-screen.
+                const changed = cols != self.terminal.screen.cols or rows != self.terminal.screen.rows;
                 self.terminal.screen.resize(cols, rows) catch |err| {
                     std.debug.print("sketerm: pane resize failed: {s}\n", .{@errorName(err)});
                     return;
                 };
                 self.terminal.requestResize(rows, cols);
+                if (changed) if (self.on_grid_geometry) |f| f(self.host_ctx);
             }
         }
 

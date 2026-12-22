@@ -174,6 +174,7 @@ comptime {
     _ = @import("parser/wezterm_conformance_test.zig");
     _ = @import("grid/cell.zig");
     _ = @import("grid/links.zig");
+    _ = @import("grid/viewplace.zig");
     _ = @import("grid/style_pool.zig");
     _ = @import("grid/borders.zig");
     _ = @import("grid/borders_screen_test.zig");
