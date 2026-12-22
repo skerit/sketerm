@@ -120,6 +120,8 @@ fn doctorOutput(exe: [*:0]const u8, buf: []u8) []const u8 {
         _ = c.dup2(pipe[1], 1);
         _ = c.close(pipe[0]);
         _ = c.close(pipe[1]);
+        // Only this rig's daemons: the user's own are none of its business.
+        _ = c.setenv("SKETERM_DOCTOR_UNDER", c.getenv("XDG_RUNTIME_DIR"), 1);
         var argv: [3:null]?[*:0]const u8 = .{ exe, "doctor", null };
         _ = c.execv(exe, @ptrCast(@constCast(&argv)));
         c._exit(127);
@@ -147,6 +149,13 @@ fn doctorOutput(exe: [*:0]const u8, buf: []u8) []const u8 {
     if (c.waitpid(pid, &status, 0) != pid or (status != 0 and status != 256)) {
         say(buf[0..used]);
         fail("doctor failed");
+    }
+    // A daemon that was asked shows its session count; none may be elsewhere.
+    const under = std.mem.span(c.getenv("XDG_RUNTIME_DIR").?);
+    var lines = std.mem.splitScalar(u8, buf[0..used], '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, " daemon ") != null and std.mem.indexOf(u8, line, " session(s)") != null and
+            std.mem.indexOf(u8, line, under) == null) fail("doctor asked a daemon outside the rig");
     }
     return buf[0..used];
 }

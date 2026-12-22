@@ -484,12 +484,22 @@ const attach_probe_ms: i64 = 3_000;
 /// Session names keyed by the listed process holding each session.
 const SessionNames = std.AutoHashMapUnmanaged(c.pid_t, std.ArrayList([]const u8));
 
+/// `SKETERM_DOCTOR_UNDER=<dir>` keeps doctor away from daemons whose socket
+/// is elsewhere: it finds daemons by process, so a rig's doctor attached to
+/// every live session of the user running the rig.
+fn mayProbe(path: []const u8) bool {
+    const raw = c.getenv("SKETERM_DOCTOR_UNDER") orelse return true;
+    const dir = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+    return std.mem.startsWith(u8, path, dir) and path.len > dir.len and path[dir.len] == '/';
+}
+
 /// Resolve a daemon's socket, check the daemon itself answers it, and note which listed
 /// process holds each of its sessions. Reads only; a socket it cannot reach is reported.
 fn probeDaemon(a: std.mem.Allocator, inv: *const procinv.Inventory, p: *const procinv.Proc, names: *SessionNames) DaemonProbe {
     const env_buf = a.alloc(u8, 1 << 16) catch return .{};
     const environ = platform.environOfPid(p.pid, env_buf);
     const path = (procinv.daemonSocket(a, p, environ) catch null) orelse return .{};
+    if (!mayProbe(path)) return .{ .path = path };
     const support = relisten.support(p.pid, environ);
     const raw = mux_client.Conn.connect(a, path) catch
         return .{ .path = path, .state = if (pathExists(path)) .refused else .gone, .support = support };
