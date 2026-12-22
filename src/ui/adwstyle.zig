@@ -74,7 +74,9 @@ const CSS: [:0]const u8 =
     \\dialog.alert .response-area { padding: 12px 24px 24px; border-spacing: 12px; }
     \\dialog.alert .response-area > button { min-width: 60px; padding: 6px 16px; }
     // ── toasts ──
-    \\toast { margin: 12px 12px 24px; padding: 6px; border-spacing: 6px; border-radius: 150px; }
+    \\toast { margin: 12px 12px 24px; padding: 6px; border-spacing: 6px; border-radius: 150px;
+    \\  color: @theme_fg_color; background-color: @theme_bg_color;
+    \\  box-shadow: 0 0 0 1px alpha(currentColor, 0.25), 0 2px 10px 2px rgba(0, 0, 0, 0.35); }
     \\toast:dir(ltr) { padding-left: 12px; }
     \\toast:dir(rtl) { padding-right: 12px; }
     \\toast > widget { margin: 0 6px; }
