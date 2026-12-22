@@ -142,6 +142,7 @@ fn onStartup(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
     // No window at startup; the hold keeps the service alive until the
     // session bus (or the user) kills it.
     c.g_application_hold(app);
+    @import("adwstyle.zig").install();
 
     const fc_node = c.g_dbus_node_info_new_for_xml(FILECHOOSER_XML, null);
     const req_node = c.g_dbus_node_info_new_for_xml(REQUEST_XML, null);

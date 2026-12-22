@@ -217,6 +217,7 @@ comptime {
     _ = @import("ui/filedrop.zig");
     _ = @import("ui/commandcat.zig");
     _ = @import("ui/action.zig");
+    _ = @import("ui/adwstyle.zig");
     _ = @import("ui/quake.zig");
     _ = @import("ui/hints.zig");
     _ = @import("ui/pane.zig");

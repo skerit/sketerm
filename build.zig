@@ -266,6 +266,9 @@ pub fn build(b: *std.Build) void {
         .mcp = &b.addInstallArtifact(dev_mcp_exe, .{ .dest_dir = .{ .override = dev_bin_dir } }).step,
         .lsp_stub = &b.addInstallArtifact(dev.executable(b, "sketerm-lsp-stub", lsp_stub_mod), .{ .dest_dir = .{ .override = dev_bin_dir } }).step,
     };
+    const dev_gui_step = b.step("dev-gui", "Build the dev-profile GUI and daemon (into zig-out/dev-bin), to look at a change");
+    dev_gui_step.dependOn(dev_bins.gui);
+    dev_gui_step.dependOn(dev_bins.mux);
     const lsp_stub_step = b.step("lsp-stub", "Build the scripted stub language server the smoke rigs drive (into zig-out/dev-bin)");
     lsp_stub_step.dependOn(dev_bins.lsp_stub);
 

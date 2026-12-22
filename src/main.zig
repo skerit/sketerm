@@ -1129,6 +1129,7 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
 
         const theme = c.gtk_icon_theme_get_for_display(display);
         c.gtk_icon_theme_add_search_path(theme, "data/icons");
+        @import("ui/adwstyle.zig").install();
     }
 
     if (g_app.mode == .editor) {

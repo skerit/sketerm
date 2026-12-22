@@ -1230,5 +1230,6 @@ pub fn runStandalone(allocator: std.mem.Allocator, opts: Options) u8 {
 var g_standalone: struct { allocator: std.mem.Allocator, opts: Options } = undefined;
 
 fn onStandaloneActivate(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
+    @import("adwstyle.zig").install();
     open(g_standalone.allocator, @ptrCast(app), null, g_standalone.opts);
 }
