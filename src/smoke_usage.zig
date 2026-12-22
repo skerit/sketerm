@@ -129,6 +129,9 @@ const Usage = struct {
     chart_y: f64 = 0,
     chart_w: f64 = 0,
     chart_h: f64 = 0,
+    fit: []const u8 = "",
+    page_w: i32 = 0,
+    need_w: i32 = 0,
     rows: []Row = &.{},
 };
 const Reply = struct { ok: bool = false, usage: Usage = .{} };
@@ -284,6 +287,37 @@ fn hoverStage(app: *appdrive.App) ?[]const u8 {
     say("hover: {d} chart draws, {d} child-list scans (was {d} draws, {d} scans)", .{ after.draws, after.scans, before.draws, before.scans });
     if (after.draws < before.draws + 3) return "hovering did not redraw the chart: the stage exercised nothing";
     if (after.scans != before.scans) return "a hover redraw rebuilt the child list";
+    return null;
+}
+
+/// Narrow the window step by step: everything the page still shows must
+/// fit in it, and widening it again brings the chart back.
+fn narrowStage(app: *appdrive.App) ?[]const u8 {
+    const s0 = usage(app, "before narrowing") orelse return "no report";
+    defer s0.deinit();
+    var seen_list = false;
+    var seen_tight = false;
+    for ([_]i32{ 940, 860, 780, 700, 620, 540 }) |w| {
+        app.resizeWindow(g_win, w, 700) catch return "sizing the window";
+        pumpFor(app, 900);
+        const s = usageCmd(app, "narrow", null, true) orelse return "no report";
+        defer s.deinit();
+        const u = s.value.usage;
+        say("window {d}: page {d} px, needs {d}, layout {s}", .{ w, u.page_w, u.need_w, u.fit });
+        if (u.need_w > u.page_w)
+            return std.fmt.bufPrint(&why_buf, "the page is {d} px wide and needs {d}: its right edge is cut off", .{ u.page_w, u.need_w }) catch "cut off";
+        if (std.mem.eql(u8, u.fit, "list")) seen_list = true;
+        if (std.mem.eql(u8, u.fit, "tight")) seen_tight = true;
+    }
+    savePng(app, "narrow");
+    if (!seen_list or !seen_tight) return "the window never got narrow enough for both narrower layouts";
+    app.resizeWindow(g_win, 1200, 700) catch return "sizing the window back";
+    pumpFor(app, 900);
+    const s1 = usage(app, "after widening") orelse return "no report";
+    defer s1.deinit();
+    const u = s1.value.usage;
+    if (!std.mem.eql(u8, u.fit, "full") or u.chart_w < 50) return "the chart did not come back";
+    if (u.rows_built != s0.value.usage.rows_built) return "changing the width rebuilt the rows";
     return null;
 }
 
@@ -537,6 +571,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (u.rows.len < 5) return fail("only {d} rows on screen", .{u.rows.len});
     }
     if (hoverStage(app)) |why| return fail("hovering the chart: {s}", .{why});
+    if (narrowStage(app)) |why| return fail("a narrow pane: {s} (zig-out/smoke-usage-narrow.png)", .{why});
 
     if (selectStage(app, "select at the top", 2)) |why| return fail("selection at the top: {s} (zig-out/smoke-usage-selected.png)", .{why});
     {

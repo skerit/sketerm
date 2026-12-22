@@ -29,6 +29,21 @@ const Hit = struct {
     h: f64,
 };
 
+/// What the page shows at its width. All of it asks for some 660 px, and a
+/// narrower pane cut the numbers off at the right edge.
+pub const Fit = enum {
+    full,
+    /// No treemap.
+    list,
+    /// Nor the Contents column, and the options take two lines.
+    tight,
+
+    /// Widths from which the two narrower layouts apply; `sp` follows the
+    /// text scale.
+    const LIST_AT = "max-width: 700sp";
+    const TIGHT_AT = "max-width: 600sp";
+};
+
 pub const State = struct {
     allocator: std.mem.Allocator,
     tab: *BTab,
@@ -55,6 +70,7 @@ pub const State = struct {
     progress_file_len: usize = 0,
     render_source: c.guint = 0,
     page: *c.GtkWidget = undefined,
+    content: *c.GtkWidget = undefined,
     listbox: *c.GtkListBox = undefined,
     current_label: *c.GtkLabel = undefined,
     path_label: *c.GtkLabel = undefined,
@@ -68,6 +84,12 @@ pub const State = struct {
     allocated_check: *c.GtkCheckButton = undefined,
     apparent_check: *c.GtkCheckButton = undefined,
     chart: *c.GtkWidget = undefined,
+    fit: Fit = .full,
+    /// The parts `setFit` hides or rearranges.
+    chart_box: *c.GtkWidget = undefined,
+    options: *c.GtkWidget = undefined,
+    items_head: *c.GtkWidget = undefined,
+    tight_point: ?*c.AdwBreakpoint = null,
     /// Children of `current` by `metric`, largest first. Rebuilt only when
     /// `children_gen` no longer matches the model (null: the folder or the
     /// metric changed): a scan of every node per redraw made each hover
@@ -271,11 +293,16 @@ fn createState(tab: *BTab, root: []const u8) ?*State {
         .trail = model_mod.Trail.init(allocator),
     };
 
+    const bin: *c.GtkWidget = c.adw_breakpoint_bin_new().?;
+    c.gtk_widget_set_hexpand(bin, 1);
+    c.gtk_widget_set_vexpand(bin, 1);
+    // The bin measures as its own request, never as its content.
+    c.gtk_widget_set_size_request(bin, 200, 150);
+    self.page = bin;
+    c.g_object_set_data_full(@ptrCast(bin), STATE_QDATA, @ptrCast(self), @ptrCast(&State.free));
     const page = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0).?;
-    c.gtk_widget_set_hexpand(page, 1);
-    c.gtk_widget_set_vexpand(page, 1);
-    self.page = page;
-    c.g_object_set_data_full(@ptrCast(page), STATE_QDATA, @ptrCast(self), @ptrCast(&State.free));
+    self.content = page;
+    c.adw_breakpoint_bin_set_child(@ptrCast(bin), page);
 
     const toolbar = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8).?;
     c.gtk_widget_set_margin_start(toolbar, 12);
@@ -315,17 +342,20 @@ fn createState(tab: *BTab, root: []const u8) ?*State {
     c.gtk_widget_set_margin_start(options, 12);
     c.gtk_widget_set_margin_end(options, 12);
     c.gtk_widget_set_margin_bottom(options, 10);
+    self.options = options;
+    const metrics = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 12).?;
+    c.gtk_box_append(@ptrCast(options), metrics);
     const metric_label = c.gtk_label_new("Measure:").?;
     c.gtk_widget_add_css_class(metric_label, "dim-label");
-    c.gtk_box_append(@ptrCast(options), metric_label);
+    c.gtk_box_append(@ptrCast(metrics), metric_label);
     self.allocated_check = @ptrCast(@alignCast(c.gtk_check_button_new_with_label("On disk").?));
     self.apparent_check = @ptrCast(@alignCast(c.gtk_check_button_new_with_label("Apparent size").?));
     c.gtk_check_button_set_group(self.apparent_check, self.allocated_check);
     c.gtk_check_button_set_active(self.allocated_check, 1);
     _ = c.g_signal_connect_data(self.allocated_check, "toggled", @ptrCast(&onMetricToggled), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
     _ = c.g_signal_connect_data(self.apparent_check, "toggled", @ptrCast(&onMetricToggled), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-    c.gtk_box_append(@ptrCast(options), @ptrCast(@alignCast(self.allocated_check)));
-    c.gtk_box_append(@ptrCast(options), @ptrCast(@alignCast(self.apparent_check)));
+    c.gtk_box_append(@ptrCast(metrics), @ptrCast(@alignCast(self.allocated_check)));
+    c.gtk_box_append(@ptrCast(metrics), @ptrCast(@alignCast(self.apparent_check)));
     self.mounts_check = @ptrCast(@alignCast(c.gtk_check_button_new_with_label("Include mounted filesystems").?));
     c.gtk_widget_set_tooltip_text(@ptrCast(@alignCast(self.mounts_check)), "Applied on the next rescan; off avoids crossing into other drives and network mounts");
     c.gtk_box_append(@ptrCast(options), @ptrCast(@alignCast(self.mounts_check)));
@@ -370,6 +400,7 @@ fn createState(tab: *BTab, root: []const u8) ?*State {
     c.gtk_widget_set_size_request(items_head, 78, -1);
     c.gtk_label_set_xalign(@ptrCast(items_head), 1);
     c.gtk_box_append(@ptrCast(columns), items_head);
+    self.items_head = items_head;
     c.gtk_box_append(@ptrCast(left), columns);
 
     const scroll = c.gtk_scrolled_window_new().?;
@@ -426,8 +457,33 @@ fn createState(tab: *BTab, root: []const u8) ?*State {
     c.gtk_widget_add_css_class(hint, "dim-label");
     c.gtk_box_append(@ptrCast(chart_box), hint);
     c.gtk_paned_set_end_child(@ptrCast(body), chart_box);
+    self.chart_box = chart_box;
     c.gtk_box_append(@ptrCast(page), body);
+    // The last matching breakpoint wins, so the narrowest comes last. Both
+    // are owned by the bin, as is this State.
+    _ = addBreakpoint(bin, Fit.LIST_AT);
+    self.tight_point = addBreakpoint(bin, Fit.TIGHT_AT);
+    _ = c.g_signal_connect_data(bin, "notify::current-breakpoint", @ptrCast(&onBreakpoint), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
     return self;
+}
+
+fn addBreakpoint(bin: *c.GtkWidget, condition: [*:0]const u8) ?*c.AdwBreakpoint {
+    const point = c.adw_breakpoint_new(c.adw_breakpoint_condition_parse(condition) orelse return null) orelse return null;
+    c.adw_breakpoint_bin_add_breakpoint(@ptrCast(@alignCast(bin)), point);
+    return point;
+}
+
+fn onBreakpoint(bin: *c.AdwBreakpointBin, _: *c.GParamSpec, user: ?*anyopaque) callconv(.c) void {
+    // The parts below are gone before the State is.
+    if (c.gtk_widget_in_destruction(@ptrCast(@alignCast(bin))) != 0) return;
+    const self = cast.userData(State, user);
+    const point = c.adw_breakpoint_bin_get_current_breakpoint(bin);
+    self.fit = if (point == null) .full else if (point == self.tight_point) .tight else .list;
+    c.gtk_widget_set_visible(self.chart_box, @intFromBool(self.fit == .full));
+    c.gtk_orientable_set_orientation(@ptrCast(self.options), if (self.fit == .tight) c.GTK_ORIENTATION_VERTICAL else c.GTK_ORIENTATION_HORIZONTAL);
+    c.gtk_widget_set_visible(self.items_head, @intFromBool(self.fit != .tight));
+    var it = self.rows.valueIterator();
+    while (it.next()) |ctx| c.gtk_widget_set_visible(ctx.*.items, @intFromBool(self.fit != .tight));
 }
 
 pub fn start(tab: *BTab, root: []const u8) void {
@@ -853,6 +909,7 @@ fn buildRow(self: *State, id: usize, order: usize) ?*RowCtx {
     const percent = fixedLabel(58, 1);
     c.gtk_box_append(@ptrCast(box), percent);
     const items = fixedLabel(78, 1);
+    c.gtk_widget_set_visible(items, @intFromBool(self.fit != .tight));
     c.gtk_box_append(@ptrCast(box), items);
     c.gtk_list_box_row_set_child(@ptrCast(row), box);
     ctx.* = .{
@@ -1197,6 +1254,10 @@ pub const UsageReport = struct {
     chart_y: f64 = 0,
     chart_w: f64 = 0,
     chart_h: f64 = 0,
+    fit: Fit = .full,
+    /// The page's width, and the least its content can do with.
+    page_w: c_int = 0,
+    need_w: c_int = 0,
     rows: []UsageRow,
 };
 
@@ -1229,8 +1290,11 @@ pub fn report(tab: *BTab, out: []UsageRow) ?UsageReport {
         .scans = self.scans,
         .status = std.mem.span(c.gtk_label_get_text(self.tab.view.status_label)),
         .draws = self.draws,
+        .fit = self.fit,
+        .page_w = c.gtk_widget_get_width(self.page),
         .rows = out[0..0],
     };
+    c.gtk_widget_measure(self.content, c.GTK_ORIENTATION_HORIZONTAL, -1, &rep.need_w, null, null, null);
     if (c.gtk_list_box_get_selected_row(self.listbox)) |row| rep.selected = rowPath(self, @ptrCast(@alignCast(row)));
     const lb: *c.GtkWidget = @ptrCast(@alignCast(self.listbox));
     if (c.gtk_widget_get_root(lb)) |root| if (c.gtk_root_get_focus(root)) |focused| {
@@ -1246,7 +1310,7 @@ pub fn report(tab: *BTab, out: []UsageRow) ?UsageReport {
     c.gtk_native_get_surface_transform(native, &sx, &sy);
     var vb: c.graphene_rect_t = undefined;
     var cb: c.graphene_rect_t = undefined;
-    if (c.gtk_widget_compute_bounds(self.chart, nat, &cb) != 0) {
+    if (c.gtk_widget_get_mapped(self.chart) != 0 and c.gtk_widget_compute_bounds(self.chart, nat, &cb) != 0) {
         rep.chart_x = sx + cb.origin.x;
         rep.chart_y = sy + cb.origin.y;
         rep.chart_w = cb.size.width;
