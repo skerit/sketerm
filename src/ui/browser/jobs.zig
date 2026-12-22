@@ -1945,7 +1945,7 @@ pub fn onJobEvent(self: *BrowserView, hc: *HostConn, payload: []const u8) void {
             row.history_op = null;
             const direction = row.history_direction.?;
             row.history_direction = null;
-            const trashed = op.kind == .trash_restore and direction == .redo or op.kind == .file_created and direction == .undo;
+            const trashed = op.kind == .trash_restore and direction == .redo or op.kind == .created and direction == .undo;
             if (trashed and e.path.len > 0) self.updateTrashResult(op, e.path, e.text);
             self.finishHistory(op, direction);
         }

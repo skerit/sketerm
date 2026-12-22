@@ -1611,7 +1611,7 @@ fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{Mutati
             // the tabs showing its folder, so a new folder is where
             // the next keystroke acts and a rename keeps its row.
             switch (pu.op.kind) {
-                .rmdir_created, .delete_created, .file_created, .link_created, .rename_back => {
+                .rmdir_created, .created, .link_created, .rename_back => {
                     if (self.hostConnFor(if (pu.op.host) |h| @as(?[]const u8, h) else null)) |op_hc|
                         self.queueSelectOnHost(op_hc, pu.op.a, rep.req);
                 },

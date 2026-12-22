@@ -1205,7 +1205,7 @@ fn pasteOneAdmittedOn(
         var lbl: [128]u8 = undefined;
         const label = std.fmt.bufPrint(&lbl, "copy {s}", .{base}) catch base;
         const undo = if (opts.undoable)
-            self.makeUndo(dst_hc.host, .delete_created, dst, src, "")
+            self.makeUndo(dst_hc.host, .created, dst, "", "")
         else
             null;
         const admitted = self.startDaemonJobUndo(dst_hc, "copy", src, dst, label, undo, .{
@@ -1241,7 +1241,7 @@ fn pasteOneAdmittedOn(
 }
 
 /// Copy an entry beside itself under a free name ("x.txt" -> "x (copy).txt").
-/// Undoable like any other copy: the created path is what undo drops.
+/// Undoable like any other copy: undo moves the created path to the trash.
 pub fn duplicateEntry(self: *BrowserView, tab: *BTab, path: []const u8) bool {
     const base = std.fs.path.basename(path);
     var name_buf: [512]u8 = undefined;
@@ -1259,7 +1259,7 @@ pub fn duplicateEntry(self: *BrowserView, tab: *BTab, path: []const u8) bool {
     };
     var lbl: [128]u8 = undefined;
     const label = std.fmt.bufPrint(&lbl, "duplicate {s}", .{base}) catch "duplicate";
-    if (!self.startDaemonJobUndo(tab.hc, "copy", path, dst, label, self.makeUndo(tab.hc.host, .delete_created, dst, path, ""), .{ .no_replace = true })) return false;
+    if (!self.startDaemonJobUndo(tab.hc, "copy", path, dst, label, self.makeUndo(tab.hc.host, .created, dst, "", ""), .{ .no_replace = true })) return false;
     self.setStatusFmt("duplicating {s} -> {s}", .{ base, unique });
     return true;
 }
@@ -1828,7 +1828,7 @@ pub fn createEntry(self: *BrowserView, tab: *BTab, kind: NewEntryKind, name: []c
         .file => "create",
     };
     if (!self.sendOpOk(tab.hc, .{ .req = req, .op = verb, .path = path })) return;
-    self.deferUndo(req, self.makeUndo(tab.hc.host, if (kind == .directory) .rmdir_created else .file_created, path, "", ""));
+    self.deferUndo(req, self.makeUndo(tab.hc.host, if (kind == .directory) .rmdir_created else .created, path, "", ""));
 }
 
 /// Replace the entry's tag list (comma-separated; empty clears).
@@ -2644,25 +2644,15 @@ pub fn beginHistory(self: *BrowserView, direction: HistoryDirection) void {
             }
             sendHistory(self, hc, op, direction, .{ .req = self.nextReq(), .op = "rename", .path = if (direction == .undo) op.a else op.b, .to = if (direction == .undo) op.b else op.a, .no_replace = true });
         },
-        .delete_created => {
+        .created => {
             var lbl: [128]u8 = undefined;
-            const label = std.fmt.bufPrint(&lbl, "{s} copy {s}", .{ @tagName(direction), std.fs.path.basename(op.a) }) catch "copy history";
-            if (direction == .undo)
-                self.startHistoryJob(hc, "delete_tree", op.a, "", "", label, op, direction, false)
-            else if (op.b.len > 0)
-                self.startHistoryJob(hc, "copy", op.b, op.a, "", label, op, direction, true)
-            else
-                self.restoreHistory(op, direction);
-        },
-        .file_created => {
-            var lbl: [128]u8 = undefined;
-            const label = std.fmt.bufPrint(&lbl, "{s} new file {s}", .{ @tagName(direction), std.fs.path.basename(op.a) }) catch "new file history";
+            const label = std.fmt.bufPrint(&lbl, "{s} creation of {s}", .{ @tagName(direction), std.fs.path.basename(op.a) }) catch "creation history";
             if (direction == .undo) {
                 self.startHistoryJob(hc, "trash", op.a, "", "", label, op, direction, false);
             } else if (op.b.len > 0) {
                 self.startHistoryJob(hc, "trash_restore", op.b, op.a, op.p, label, op, direction, false);
             } else {
-                self.setStatus("the host did not say where it put the file in the trash");
+                self.setStatus("the host did not say where it put the item in the trash");
                 self.restoreHistory(op, direction);
             }
         },
@@ -2720,7 +2710,7 @@ test "queue refusal retains every undo and redo step without creating phantom un
     defer view.redo_stack.deinit(a);
     for ([_]HistoryDirection{ .undo, .redo }) |direction| {
         const source = if (direction == .undo) &view.undo_stack else &view.redo_stack;
-        for ([_]@FieldType(UndoOp, "kind"){ .rename_back, .rmdir_created, .link_created, .delete_created, .file_created, .trash_restore, .rename_batch }) |kind| {
+        for ([_]@FieldType(UndoOp, "kind"){ .rename_back, .rmdir_created, .link_created, .created, .trash_restore, .rename_batch }) |kind| {
             const op = view.makeUndo(null, kind, "/new", "/old", "symlink") orelse return error.OutOfMemory;
             defer op.destroy(a);
             try source.append(a, op);
@@ -2776,7 +2766,7 @@ test "undo retries after mutation tracking allocation fails and advances only on
     try t.expectEqual(@as(usize, 0), hc.pending_mutations.count());
 }
 
-test "undoing a new file trashes it, and redo restores what it held" {
+test "undoing a creation trashes the item, and redo restores what it held" {
     const t = std.testing;
     const a = t.allocator;
     var view = BrowserView{ .allocator = a, .widgets_dead = true };
@@ -2796,7 +2786,7 @@ test "undoing a new file trashes it, and redo restores what it held" {
         a.free(j.label);
         a.destroy(j);
     };
-    const op = view.makeUndo(null, .file_created, "/d/new.txt", "", "") orelse return error.OutOfMemory;
+    const op = view.makeUndo(null, .created, "/d/new.txt", "", "") orelse return error.OutOfMemory;
     defer op.destroy(a);
     try view.undo_stack.append(a, op);
 
@@ -2847,7 +2837,7 @@ pub fn updateTrashResult(self: *BrowserView, op: *UndoOp, trashed: []const u8, i
         self.allocator.free(path);
         return;
     };
-    const slot = if (op.kind == .file_created) &op.b else &op.a;
+    const slot = if (op.kind == .created) &op.b else &op.a;
     if (slot.len > 0) self.allocator.free(slot.*);
     if (op.p.len > 0) self.allocator.free(op.p);
     slot.* = path;
