@@ -317,17 +317,32 @@ pub const Window = struct {
     }
 };
 
+/// How many 4-byte pixels differ between two equally long runs. Most of a
+/// window is unchanged from one frame to the next, so equal blocks are
+/// passed over whole.
+fn countDiffPixels(cur: []const u8, base: []const u8) usize {
+    const BLOCK = 1024;
+    var diff: usize = 0;
+    var at: usize = 0;
+    while (at < cur.len) {
+        const end = @min(at + BLOCK, cur.len);
+        if (!std.mem.eql(u8, cur[at..end], base[at..end])) {
+            var i = at;
+            while (i + 4 <= end) : (i += 4) {
+                if (!std.mem.eql(u8, cur[i..][0..4], base[i..][0..4])) diff += 1;
+            }
+        }
+        at = end;
+    }
+    return diff;
+}
+
 /// Fraction (0..100) of 4-byte pixels differing between two equally
 /// sized buffers; 100 on a length mismatch.
 fn pctDiffBuf(cur: []const u8, base: []const u8) f64 {
     const n = cur.len;
     if (base.len != n or n < 4) return 100.0;
-    var diff: usize = 0;
-    var i: usize = 0;
-    while (i + 4 <= n) : (i += 4) {
-        if (!std.mem.eql(u8, cur[i..][0..4], base[i..][0..4])) diff += 1;
-    }
-    return @as(f64, @floatFromInt(diff)) * 100.0 / @as(f64, @floatFromInt(n / 4));
+    return @as(f64, @floatFromInt(countDiffPixels(cur, base))) * 100.0 / @as(f64, @floatFromInt(n / 4));
 }
 
 /// Region-scoped pctDiffBuf over tightly-packed w*4 buffers. A rect
@@ -343,10 +358,7 @@ fn pctDiffRegion(cur: []const u8, base: []const u8, full_w: usize, r: App.Region
     var y: usize = 0;
     while (y < rh) : (y += 1) {
         const row = ((@as(usize, r.y) + y) * full_w + r.x) * 4;
-        var i: usize = 0;
-        while (i < rw * 4) : (i += 4) {
-            if (!std.mem.eql(u8, cur[row + i ..][0..4], base[row + i ..][0..4])) diff += 1;
-        }
+        diff += countDiffPixels(cur[row..][0 .. rw * 4], base[row..][0 .. rw * 4]);
     }
     return @as(f64, @floatFromInt(diff)) * 100.0 / @as(f64, @floatFromInt(rw * rh));
 }
@@ -3938,6 +3950,20 @@ test "moveMouseRel first contact places the pointer before the delta motion" {
     try t.expectEqual(@as(usize, 1), motions.items.len);
     try t.expectEqual(@as(f64, 40), motions.items[0].x);
     try t.expectEqual(@as(f64, 37), motions.items[0].y);
+}
+
+test "pctDiffBuf counts single pixels across block borders" {
+    const t = std.testing;
+    // 1500 pixels: blocks that are equal, blocks that differ, a short last one.
+    var cur: [6000]u8 = @splat(7);
+    const base: [6000]u8 = @splat(7);
+    try t.expectEqual(@as(f64, 0.0), pctDiffBuf(&cur, &base));
+    cur[1023] = 1; // the last byte of block 0
+    cur[1024] = 1; // the first of block 1
+    cur[1025] = 1; // same pixel
+    cur[5999] = 1;
+    try t.expectEqual(@as(usize, 3), countDiffPixels(&cur, &base));
+    try t.expectApproxEqAbs(@as(f64, 0.2), pctDiffBuf(&cur, &base), 0.0001);
 }
 
 test "pctDiffRegion: scoped diff, clamping, out-of-bounds rects" {
