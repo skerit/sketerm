@@ -10024,16 +10024,23 @@ fn waitOcrCountIn(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32,
 
 /// Count matches at native scale and optionally 2x, keeping the best read.
 fn ocrCountScaled(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, needle: []const u8, max_scale: u32) ?usize {
+    var n: [1]usize = undefined;
+    return if (ocrCounts(allocator, app, win_id, &.{needle}, max_scale, &n)) n[0] else null;
+}
+
+/// `ocrCountScaled` for several texts in one picture, read once.
+/// @return false when there is no OCR.
+fn ocrCounts(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, needles: []const []const u8, max_scale: u32, out: []usize) bool {
     const ocr = @import("util/ocr.zig");
-    if (!ocr.available()) return null;
+    if (!ocr.available()) return false;
+    @memset(out, 0);
     // The live head, not a stale replica: an mcp-kind viewer's frame
     // backlog pauses frames on a big window (see viewerWaitOcr).
     _ = app.drainLive(2_000);
-    const shot = app.snapshotRgba(win_id, null) catch return 0;
+    const shot = app.snapshotRgba(win_id, null) catch return true;
     defer allocator.free(shot.px);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var best: usize = 0;
     for ([_]u32{ 1, 2 }) |scale| {
         if (scale > max_scale) break;
         const px = if (scale == 1)
@@ -10042,10 +10049,10 @@ fn ocrCountScaled(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32,
             @import("util/png.zig").upscaleRgba(arena.allocator(), shot.px, shot.w, shot.h, scale) catch continue;
         for ([_]i32{ 6, 11 }) |psm| {
             const res = ocr.recognize(arena.allocator(), px, shot.w * scale, shot.h * scale, .{ .psm = psm }) catch continue;
-            best = @max(best, std.mem.count(u8, res.text, needle));
+            for (needles, out) |needle, *n| n.* = @max(n.*, std.mem.count(u8, res.text, needle));
         }
     }
-    return best;
+    return true;
 }
 
 /// Restart the harness's fake-SSH daemon after a deliberate kill: the
@@ -10224,29 +10231,26 @@ fn filesReconnectStage(
     // the re-listing and the throttled render room, then require a
     // stable single listing: each seed name exactly once, and none of
     // the daemon's refusal on screen.
+    // Reading a picture takes seconds on a busy machine, so one reading
+    // answers for every name, and a run of good ones may finish late.
     const deadline = clock.nowMs() + 90_000;
     var stable: u32 = 0;
-    var last: [3]usize = .{ 0, 0, 0 };
-    while (clock.nowMs() < deadline) {
+    var last: [4]usize = .{ 0, 0, 0, 0 };
+    while (stable < 3 and (clock.nowMs() < deadline or stable > 0)) {
         pumpFor(app, 500);
-        const a = ocrCountScaled(allocator, app, child.win, "ALPHAROW", 2) orelse return "files reconnect: OCR unavailable";
-        const b = ocrCountScaled(allocator, app, child.win, "BETAROW", 2) orelse return "files reconnect: OCR unavailable";
-        // Without its first letter: tesseract reads "cAMMAROW" at times.
-        const g = ocrCountScaled(allocator, app, child.win, "AMMAROW", 2) orelse return "files reconnect: OCR unavailable";
-        last = .{ a, b, g };
-        const refused = ocrCount(allocator, app, child.win, "in use") orelse 0;
-        if (refused > 0) {
+        // GAMMAROW without its first letter: tesseract reads "cAMMAROW"
+        // at times.
+        if (!ocrCounts(allocator, app, child.win, &.{ "ALPHAROW", "BETAROW", "AMMAROW", "in use" }, 2, &last))
+            return "files reconnect: OCR unavailable";
+        if (last[3] > 0) {
             viewerShot(allocator, app, child.win, "files-reconnect-refused");
             return "files reconnect: the daemon refused a re-subscription (view id in use)";
         }
-        if (a > 1 or b > 1 or g > 1) {
+        if (@max(last[0], last[1], last[2]) > 1) {
             viewerShot(allocator, app, child.win, "files-reconnect-twice");
             return "files reconnect: a row was listed twice after the reconnect";
         }
-        if (a == 1 and b == 1 and g == 1) {
-            stable += 1;
-            if (stable >= 3) break;
-        } else stable = 0;
+        stable = if (std.mem.eql(usize, last[0..3], &.{ 1, 1, 1 })) stable + 1 else 0;
     }
     if (stable < 3) {
         _ = c.fprintf(platform.stderr(), "smoke-e2e: files reconnect: last counts alpha=%zu beta=%zu gamma=%zu\n", last[0], last[1], last[2]);
