@@ -24190,3 +24190,27 @@ source maps, `wl_fixed`) saturate or are refused instead of overflowing.
 moved word for word to `docs/internals/{ipc,mux,web}.md`. Unused code went, including three
 key encoders that only their own tests called: those tests now drive `input.encode`. The tree
 is `zig fmt`-clean under 0.16.
+
+## 2026-12-22: after the audit: links, your place in the text, hangs, file names
+
+- Links: a screen that saw more than 255 distinct OSC 8 targets gave new links the id of old
+  ones, so a click opened the wrong page. Ids are 11 bits and never given to a second target
+  while text names them; past 2047 links the oldest text loses its link (`src/grid/links.zig`,
+  snapshot v16).
+- A resize, a font change or a snapshot keeps the scroll position, the selection and the copy
+  cursor on the same text (`src/grid/viewplace.zig`); the search runs again, hint mode ends.
+  smoke-e2e's scrollbar stage guards it.
+- Hangs: one stuck session, or one daemon that accepts and never answers, no longer blocks the
+  broker, the CLI or the GUI. Connecting gives up after 10 s with `DaemonBusy`, and no second
+  daemon is started beside a busy one. An agent that dies inside a synchronized update is read
+  after 2 s.
+- Files: undoing a copy moves it to the trash; undoing a big batch rename no longer scans the
+  batch once per file. Copies and moves take names that are not UTF-8 byte for byte: a folder
+  copy used to leave them out and report "done", a move to another disk stopped halfway.
+  Listings still cannot show such names and now say how many they left out (`skipped_names`;
+  the status line in the file manager). smoke-fs `rawNamesStage`.
+- Browser: canceling a download on another host in its last moment no longer leaves the file
+  in that host's temporary folder.
+- Editor: a `.git` folder without a `HEAD` is no project (sandboxes leave an empty `/tmp/.git`).
+- Terminal titles and notifications are cleaned to valid UTF-8, and a long notification is cut
+  between characters; GLib showed "[Invalid UTF-8]" instead of the message.

@@ -1957,6 +1957,11 @@ land — including for a download the client itself asked for.
   remove the directory whole; the inode is compared first, so only the
   one we made is ever emptied. The helper moves a finished stage to
   `/tmp/sketerm-webdl-XXXXXX.data` (0600) and names it only on `done`.
+- **A finished stage nobody will deliver is deleted by the row that
+  leaves** (`orphanedStage`, `RemoteUnlink`): a cancel can lose the race
+  against the last bytes, and only the client knows the file then. It
+  deletes nothing but a path shaped like the helper's own stage
+  (`download.isHelperStage`), and nothing once a delivery is recorded.
 - **An auto-accepted remote download never replaces a file**: its
   delivery asks for `no_replace` and takes the next free name, at most 20
   times. A name the user picked is delivered as picked.
