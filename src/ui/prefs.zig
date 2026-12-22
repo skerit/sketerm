@@ -21,6 +21,8 @@ const config_mod = @import("../config.zig");
 const TabPosition = @import("../config.zig").TabPosition;
 const editor_theme = @import("../editor/theme.zig");
 const ecmd = @import("../editor/commands.zig");
+const Shell = @import("prefsshell.zig").Shell;
+const suggest = @import("../util/suggest.zig");
 
 // Forward-declare the Window pointer type. We can't import window.zig
 // directly without creating a cycle, so we receive it as anyopaque and
@@ -162,9 +164,10 @@ const Ctx = struct {
     edit_name: []const u8,
     /// Needed to reopen the dialog bound to another profile.
     parent_window: *c.GtkWindow,
-    /// The AdwPreferencesWindow (a real toplevel, not an attached
-    /// sheet).
+    /// The window (a real toplevel, not an attached sheet).
     dialog: ?*c.GtkWidget = null,
+    /// Its sidebar and search. Owned by `dialog`, gone with it.
+    shell: ?*Shell = null,
     /// The Colors page, kept so its colour groups can be torn down
     /// and rebuilt in place when `auto_theme` is toggled — the flat
     /// and the light/dark presentations are different widget trees.
@@ -181,7 +184,7 @@ const Ctx = struct {
     /// where they were.
     appearance_page: ?*c.AdwPreferencesPage = null,
     symbol_group: ?*c.GtkWidget = null,
-    behavior_page: ?*c.AdwPreferencesPage = null,
+    terminal_page: ?*c.AdwPreferencesPage = null,
     hint_group: ?*c.GtkWidget = null,
     tab_sidebar_switch: ?*c.GtkWidget = null,
     tab_sidebar_switch_handler: c.gulong = 0,
@@ -264,8 +267,15 @@ fn openForProfile(
     // A real window, deliberately NOT modal and not an AdwDialog
     // sheet: preferences should not pin themselves over (or inside)
     // the main window.
-    const dialog = c.adw_preferences_window_new();
+    var sub_buf: [160:0]u8 = undefined;
+    const subtitle: [:0]const u8 = if (ctx.edit_name.len == 0)
+        ""
+    else
+        std.fmt.bufPrintSentinel(&sub_buf, "Profile “{s}”", .{ctx.edit_name}, 0) catch "";
+    const shell = try Shell.create(allocator, subtitle.ptr);
+    const dialog = shell.window;
     ctx.dialog = dialog;
+    ctx.shell = shell;
     c.gtk_window_set_title(@ptrCast(dialog), "Preferences");
     if (ctx.edit_name.len > 0) {
         var title_buf: [160:0]u8 = undefined;
@@ -285,18 +295,27 @@ fn openForProfile(
         null,
         c.G_CONNECT_DEFAULT,
     );
+    _ = c.g_signal_connect_data(dialog, "close-request", @ptrCast(&onCloseRequest), @ptrCast(ctx), null, c.G_CONNECT_DEFAULT);
     ctx.live_next = first_context;
     first_context = ctx;
 
-    appendPage(@ptrCast(@alignCast(dialog)), ctx, &profilesPage);
-    appendPage(@ptrCast(@alignCast(dialog)), ctx, &appearancePage);
-    appendPage(@ptrCast(@alignCast(dialog)), ctx, &colorsPage);
-    appendPage(@ptrCast(@alignCast(dialog)), ctx, &behaviorPage);
-    appendPage(@ptrCast(@alignCast(dialog)), ctx, &filesPage);
-    appendPage(@ptrCast(@alignCast(dialog)), ctx, &editorPage);
-    appendPage(@ptrCast(@alignCast(dialog)), ctx, &renderingPage);
-    appendPage(@ptrCast(@alignCast(dialog)), ctx, &windowPage);
-    appendPage(@ptrCast(@alignCast(dialog)), ctx, &keybindsPage);
+    for ([_]PageBuilder{
+        &profilesPage,
+        &appearancePage,
+        &colorsPage,
+        &terminalPage,
+        &windowPage,
+        &filesPage,
+        &editorPage,
+        &browserPage,
+        &renderingPage,
+        &keybindsPage,
+    }) |builder| {
+        const page: *c.AdwPreferencesPage = @ptrCast(@alignCast(c.adw_preferences_page_new()));
+        builder(page, ctx);
+        shell.add(page);
+    }
+    shell.select(last_page);
 
     // Force the on-demand GL panes to repaint so the overlay composites
     // over an idle terminal (and the dimming clears on close).
@@ -310,7 +329,21 @@ fn onClosed(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
     unlinkContext(ctx);
     ctx.win = null;
     ctx.dialog = null;
+    ctx.shell = null;
 }
+
+/// Before the window goes, by whichever way: the page it showed, which
+/// the next one opens at.
+fn rememberPage(ctx: *Ctx) void {
+    if (ctx.shell) |shell| last_page = shell.selected();
+}
+
+fn onCloseRequest(_: *c.GtkWindow, user: ?*anyopaque) callconv(.c) c.gboolean {
+    rememberPage(cast.userData(Ctx, user));
+    return 0;
+}
+
+var last_page: usize = 0;
 
 fn freeCtx(user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(Ctx, user);
@@ -334,10 +367,8 @@ pub fn noteSaved(win: *WindowOpaque, previous: Config.DiskRevision, current: Con
 
 pub fn showNotice(win: *WindowOpaque, text: [:0]const u8) bool {
     const ctx = contextForWindow(win) orelse return false;
-    const dialog = ctx.dialog orelse return false;
-    const toast = c.adw_toast_new(text.ptr);
-    c.adw_toast_set_timeout(toast, 10);
-    c.adw_preferences_window_add_toast(@ptrCast(@alignCast(dialog)), toast);
+    const shell = ctx.shell orelse return false;
+    shell.toast(text.ptr, 10);
     return true;
 }
 
@@ -474,12 +505,6 @@ test "Preferences: an open dialog does not undo what the window learned since" {
 
 const PageBuilder = *const fn (page: *c.AdwPreferencesPage, ctx: *Ctx) void;
 
-fn appendPage(dialog: *c.AdwPreferencesWindow, ctx: *Ctx, builder: PageBuilder) void {
-    const page = c.adw_preferences_page_new();
-    builder(@ptrCast(@alignCast(page)), ctx);
-    c.adw_preferences_window_add(dialog, @ptrCast(@alignCast(page)));
-}
-
 // ── Profiles page ───────────────────────────────────────────────
 
 fn profilesPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
@@ -570,6 +595,7 @@ fn reopenForProfile(ctx: *Ctx, name: []const u8) void {
     @memcpy(name_buf[0..n], name[0..n]);
     var snapshot = ctx.cfg.clone(allocator) catch return;
     defer snapshot.deinit();
+    rememberPage(ctx);
     // Destroying the window frees ctx via onClosed — no Ctx access
     // past here.
     if (dialog) |d| c.gtk_window_destroy(@ptrCast(d));
@@ -1513,12 +1539,12 @@ fn applyOnly(ctx: *Ctx) void {
     ctx.ev();
 }
 
-// ── Behavior page ──────────────────────────────────────────────
+// ── Terminal page ──────────────────────────────────────────────
 
-fn behaviorPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
-    c.adw_preferences_page_set_title(page, "Behavior");
-    c.adw_preferences_page_set_icon_name(page, "preferences-system-symbolic");
-    ctx.behavior_page = page;
+fn terminalPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
+    c.adw_preferences_page_set_title(page, "Terminal");
+    c.adw_preferences_page_set_icon_name(page, "utilities-terminal-symbolic");
+    ctx.terminal_page = page;
 
     // Shell — note: applies to NEW panes, not running shells.
     const shell_group = c.adw_preferences_group_new();
@@ -1529,41 +1555,6 @@ fn behaviorPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     addSwitchRow(@ptrCast(@alignCast(shell_group)), ctx, "Login shell", "Prepend a `-` to argv[0] so the shell sources login profile.", &ctx.edit.login_shell, applyOnly);
     addExitActionRow(@ptrCast(@alignCast(shell_group)), ctx);
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(shell_group)));
-
-    // Configuration file.
-    const cfgfile_group = c.adw_preferences_group_new();
-    c.adw_preferences_group_set_title(@ptrCast(@alignCast(cfgfile_group)), "Configuration file");
-    addSwitchRow(
-        @ptrCast(@alignCast(cfgfile_group)),
-        ctx,
-        "Reload automatically",
-        "Apply config.conf as soon as it changes on disk, without the reload_config keybind.",
-        &ctx.cfg.config_auto_reload,
-        applyOnly,
-    );
-    c.adw_preferences_page_add(page, @ptrCast(@alignCast(cfgfile_group)));
-
-    // Forwarded GUI apps.
-    const apps_group = c.adw_preferences_group_new();
-    c.adw_preferences_group_set_title(@ptrCast(@alignCast(apps_group)), "Applications");
-    addAppViewRow(@ptrCast(@alignCast(apps_group)), ctx);
-    c.adw_preferences_page_add(page, @ptrCast(@alignCast(apps_group)));
-
-    // Browser panes. App-level, like the rest of the web keys: one
-    // helper client, one policy.
-    const web_group = c.adw_preferences_group_new();
-    c.adw_preferences_group_set_title(@ptrCast(@alignCast(web_group)), "Web pages");
-    addSpinRowU32(
-        @ptrCast(@alignCast(web_group)),
-        ctx,
-        "Discard after (minutes)",
-        "Free an off-screen browser pane's renderer after this long; the pane keeps its last frame, dimmed, and RELOADS (losing back/forward history) when looked at again. 0 = never.",
-        0,
-        1440,
-        &ctx.cfg.web_discard_minutes,
-        applyOnly,
-    );
-    c.adw_preferences_page_add(page, @ptrCast(@alignCast(web_group)));
 
     // Input.
     const input_group = c.adw_preferences_group_new();
@@ -1602,19 +1593,6 @@ fn behaviorPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     c.adw_preferences_group_set_title(@ptrCast(@alignCast(search_group)), "Search");
     addSwitchRow(@ptrCast(@alignCast(search_group)), ctx, "Case sensitive default", "Skip smart-case; treat every search as case-sensitive.", &ctx.cfg.search_case_sensitive, applyOnly);
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(search_group)));
-
-    // Bold.
-    const bold_group = c.adw_preferences_group_new();
-    c.adw_preferences_group_set_title(@ptrCast(@alignCast(bold_group)), "Bold");
-    addSwitchRow(@ptrCast(@alignCast(bold_group)), ctx, "Allow bold", "Honour the bold attribute (font weight + bright color).", &ctx.cfg.allow_bold, applyOnly);
-    addSwitchRow(@ptrCast(@alignCast(bold_group)), ctx, "Bold is bright", "Bold text uses bright palette 8..15 instead of normal 0..7.", &ctx.cfg.bold_is_bright, applyOnly);
-    c.adw_preferences_page_add(page, @ptrCast(@alignCast(bold_group)));
-
-    // Compositing.
-    const comp_group = c.adw_preferences_group_new();
-    c.adw_preferences_group_set_title(@ptrCast(@alignCast(comp_group)), "Compositing");
-    addSwitchRow(@ptrCast(@alignCast(comp_group)), ctx, "Graphics offload", "Wayland subsurface scanout fast path. Automatically suspended during continuous shader animation.", &ctx.cfg.graphics_offload, applyOnly);
-    c.adw_preferences_page_add(page, @ptrCast(@alignCast(comp_group)));
 
     // LAST on this page: a rebuild re-appends it (see Ctx.hint_group).
     buildHintGroup(page, ctx);
@@ -1830,6 +1808,115 @@ fn exitActionSelected(ctx: *Ctx, idx: c_uint) void {
         else => .close,
     };
     ctx.ev();
+}
+
+// ── Browser page ───────────────────────────────────────────────
+
+/// One helper client serves every web page, so all of this is app-level.
+fn browserPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
+    c.adw_preferences_page_set_title(page, "Browser");
+    c.adw_preferences_page_set_icon_name(page, "web-browser-symbolic");
+
+    const search_group = c.adw_preferences_group_new();
+    c.adw_preferences_group_set_title(@ptrCast(@alignCast(search_group)), "Address bar");
+    c.adw_preferences_group_set_description(@ptrCast(@alignCast(search_group)), "An engine that is not in the list can be set as web_search_engine in config.conf.");
+    addSearchEngineRow(@ptrCast(@alignCast(search_group)), ctx);
+    c.adw_preferences_page_add(page, @ptrCast(@alignCast(search_group)));
+
+    const pages_group = c.adw_preferences_group_new();
+    c.adw_preferences_group_set_title(@ptrCast(@alignCast(pages_group)), "Pages");
+    c.adw_preferences_group_set_description(@ptrCast(@alignCast(pages_group)), "Extensions, user scripts and filter lists have their own windows: main menu, Browser.");
+    addSwitchRow(@ptrCast(@alignCast(pages_group)), ctx, "Ask where to save downloads", "Off saves straight into Downloads under the page's own name.", &ctx.cfg.web_download_ask, applyOnly);
+    addPopupPolicyRow(@ptrCast(@alignCast(pages_group)), ctx);
+    addSpinRowU32(
+        @ptrCast(@alignCast(pages_group)),
+        ctx,
+        "Free hidden pages after (minutes)",
+        "Saves memory. The page loads again when you look at it, without its history. 0 = never.",
+        0,
+        1440,
+        &ctx.cfg.web_discard_minutes,
+        applyOnly,
+    );
+    c.adw_preferences_page_add(page, @ptrCast(@alignCast(pages_group)));
+}
+
+const SearchEngine = struct { name: [*:0]const u8, template: []const u8 };
+
+const search_engines = [_]SearchEngine{
+    .{ .name = "DuckDuckGo", .template = suggest.default_search_template },
+    .{ .name = "Google", .template = "https://www.google.com/search?q={q}" },
+    .{ .name = "Bing", .template = "https://www.bing.com/search?q={q}" },
+    .{ .name = "Brave Search", .template = "https://search.brave.com/search?q={q}" },
+    .{ .name = "Ecosia", .template = "https://www.ecosia.org/search?q={q}" },
+    .{ .name = "Startpage", .template = "https://www.startpage.com/sp/search?query={q}" },
+};
+
+/// The list entry of a `web_search_engine` value; null for one of the
+/// user's own.
+fn searchEngineIndex(template: []const u8) ?usize {
+    for (search_engines, 0..) |e, i| if (std.mem.eql(u8, e.template, template)) return i;
+    return null;
+}
+
+fn addSearchEngineRow(group: *c.AdwPreferencesGroup, ctx: *Ctx) void {
+    // One more entry stands for an address of the user's own, only while
+    // config.conf holds one.
+    var names: [search_engines.len + 2]?[*:0]const u8 = @splat(null);
+    for (search_engines, 0..) |e, i| names[i] = e.name;
+    const known = searchEngineIndex(ctx.cfg.web_search_engine);
+    if (known == null) names[search_engines.len] = "Your own";
+    const items = c.gtk_string_list_new(@ptrCast(&names));
+    const row = c.adw_combo_row_new();
+    c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), "Search engine");
+    c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), "For anything typed that is not an address.");
+    c.adw_combo_row_set_model(@ptrCast(@alignCast(row)), @ptrCast(@alignCast(items)));
+    c.g_object_unref(items);
+    c.adw_combo_row_set_selected(@ptrCast(@alignCast(row)), @intCast(known orelse search_engines.len));
+    const cctx = ctx.allocator.create(ComboCtx) catch return;
+    cctx.* = .{ .allocator = ctx.allocator, .parent = ctx, .on_change = searchEngineSelected };
+    _ = c.g_signal_connect_data(row, "notify::selected", @ptrCast(&comboChanged), @ptrCast(cctx), @ptrCast(cast.destroyCtx(ComboCtx)), c.G_CONNECT_DEFAULT);
+    c.adw_preferences_group_add(group, @ptrCast(@alignCast(row)));
+}
+
+fn searchEngineSelected(ctx: *Ctx, idx: c_uint) void {
+    // The user's own address has no template here, so choosing it again
+    // after another one leaves that other one in place.
+    if (idx >= search_engines.len) return;
+    ctx.cfg.web_search_engine = search_engines[idx].template;
+    ctx.ev();
+}
+
+fn addPopupPolicyRow(group: *c.AdwPreferencesGroup, ctx: *Ctx) void {
+    // In the enum's own order.
+    const items = c.gtk_string_list_new(&[_:null]?[*:0]const u8{ "After a click", "Always", "Never" });
+    const row = c.adw_combo_row_new();
+    c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), "Let pages open windows");
+    c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), "A blocked one is offered in a message.");
+    c.adw_combo_row_set_model(@ptrCast(@alignCast(row)), @ptrCast(@alignCast(items)));
+    c.g_object_unref(items);
+    c.adw_combo_row_set_selected(@ptrCast(@alignCast(row)), @intFromEnum(ctx.cfg.web_popup_policy));
+    const cctx = ctx.allocator.create(ComboCtx) catch return;
+    cctx.* = .{ .allocator = ctx.allocator, .parent = ctx, .on_change = popupPolicySelected };
+    _ = c.g_signal_connect_data(row, "notify::selected", @ptrCast(&comboChanged), @ptrCast(cctx), @ptrCast(cast.destroyCtx(ComboCtx)), c.G_CONNECT_DEFAULT);
+    c.adw_preferences_group_add(group, @ptrCast(@alignCast(row)));
+}
+
+fn popupPolicySelected(ctx: *Ctx, idx: c_uint) void {
+    ctx.cfg.web_popup_policy = std.enums.fromInt(config_mod.WebPopupPolicy, idx) orelse return;
+    ctx.ev();
+}
+
+test "every search engine on offer is a template the config accepts" {
+    const t = std.testing;
+    for (search_engines, 0..) |e, i| {
+        try t.expectEqual(@as(?usize, i), searchEngineIndex(e.template));
+        var buf: [256]u8 = undefined;
+        var cfg = try Config.loadFromBytes(t.allocator, try std.fmt.bufPrint(&buf, "web_search_engine = {s}\n", .{e.template}));
+        defer cfg.deinit();
+        try t.expectEqualStrings(e.template, cfg.web_search_engine);
+    }
+    try t.expectEqual(@as(?usize, null), searchEngineIndex("https://example.org/?q={q}"));
 }
 
 // ── Files page (the `sketerm files` browser) ───────────────────
@@ -2209,6 +2296,19 @@ fn renderingPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     addSwitchRow(@ptrCast(@alignCast(text_group)), ctx, "Bidi", "Hebrew / Arabic / Indic reorder via fribidi. Pure-ASCII rows skip this for free.", &ctx.cfg.bidi, applyOnly);
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(text_group)));
 
+    // Bold.
+    const bold_group = c.adw_preferences_group_new();
+    c.adw_preferences_group_set_title(@ptrCast(@alignCast(bold_group)), "Bold");
+    addSwitchRow(@ptrCast(@alignCast(bold_group)), ctx, "Allow bold", "Honour the bold attribute (font weight + bright color).", &ctx.cfg.allow_bold, applyOnly);
+    addSwitchRow(@ptrCast(@alignCast(bold_group)), ctx, "Bold is bright", "Bold text uses bright palette 8..15 instead of normal 0..7.", &ctx.cfg.bold_is_bright, applyOnly);
+    c.adw_preferences_page_add(page, @ptrCast(@alignCast(bold_group)));
+
+    // Compositing.
+    const comp_group = c.adw_preferences_group_new();
+    c.adw_preferences_group_set_title(@ptrCast(@alignCast(comp_group)), "Compositing");
+    addSwitchRow(@ptrCast(@alignCast(comp_group)), ctx, "Graphics offload", "Wayland subsurface scanout fast path. Automatically suspended during continuous shader animation.", &ctx.cfg.graphics_offload, applyOnly);
+    c.adw_preferences_page_add(page, @ptrCast(@alignCast(comp_group)));
+
     const bell_group = c.adw_preferences_group_new();
     c.adw_preferences_group_set_title(@ptrCast(@alignCast(bell_group)), "Bell");
     addSwitchRow(@ptrCast(@alignCast(bell_group)), ctx, "Audible (system beep)", "Fire gdk_display_beep on BEL. Off by default.", &ctx.cfg.bell_audible, applyOnly);
@@ -2221,7 +2321,7 @@ fn renderingPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
 // ── Window page ────────────────────────────────────────────────
 
 fn windowPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
-    c.adw_preferences_page_set_title(page, "Window");
+    c.adw_preferences_page_set_title(page, "Windows and Tabs");
     c.adw_preferences_page_set_icon_name(page, "view-grid-symbolic");
 
     const tabs_group = c.adw_preferences_group_new();
@@ -2307,11 +2407,30 @@ fn windowPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     addSpinRowF32Step(@ptrCast(@alignCast(quake_group)), ctx, "Width (% of monitor)", "", 1.0, 100.0, 5.0, 0, &ctx.cfg.quake_width_percent, applyOnly);
     addSpinRowF32Step(@ptrCast(@alignCast(quake_group)), ctx, "Height (% of monitor)", "", 1.0, 100.0, 5.0, 0, &ctx.cfg.quake_height_percent, applyOnly);
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(quake_group)));
+
+    // Forwarded GUI apps.
+    const apps_group = c.adw_preferences_group_new();
+    c.adw_preferences_group_set_title(@ptrCast(@alignCast(apps_group)), "Applications");
+    addAppViewRow(@ptrCast(@alignCast(apps_group)), ctx);
+    c.adw_preferences_page_add(page, @ptrCast(@alignCast(apps_group)));
+
+    // Configuration file.
+    const cfgfile_group = c.adw_preferences_group_new();
+    c.adw_preferences_group_set_title(@ptrCast(@alignCast(cfgfile_group)), "Configuration file");
+    addSwitchRow(
+        @ptrCast(@alignCast(cfgfile_group)),
+        ctx,
+        "Reload automatically",
+        "Apply config.conf as soon as it changes on disk, without the reload_config keybind.",
+        &ctx.cfg.config_auto_reload,
+        applyOnly,
+    );
+    c.adw_preferences_page_add(page, @ptrCast(@alignCast(cfgfile_group)));
 }
 
 /// `scrollbar` — never / auto / always, in the enum's own order.
 fn addScrollbarModeRow(group: *c.AdwPreferencesGroup, ctx: *Ctx) void {
-    const items = c.gtk_string_list_new(&[_:null]?[*:0]const u8{ "Never", "When there is scrollback", "Always" });
+    const items = c.gtk_string_list_new(&[_:null]?[*:0]const u8{ "Never", "When needed", "Always" });
     const row = c.adw_combo_row_new();
     c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), "Show");
     c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), "There is no timed fade-out — the bar is either drawn or it is not.");
@@ -3298,7 +3417,7 @@ fn rebuildListGroup(ctx: *Ctx, kind: ListKind) void {
             buildSymbolMapGroup(page, ctx);
         },
         .hint_rule => {
-            const page = ctx.behavior_page orelse return;
+            const page = ctx.terminal_page orelse return;
             if (ctx.hint_group) |g| c.adw_preferences_page_remove(page, @ptrCast(@alignCast(g)));
             ctx.hint_group = null;
             buildHintGroup(page, ctx);
