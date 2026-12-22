@@ -19,6 +19,7 @@ const showToast = winmod.showToast;
 const tab_effects = @import("tab_effects.zig");
 const remotectl = @import("remotectl.zig");
 const titlefmt = @import("../util/titlefmt.zig");
+const strz = @import("../util/strz.zig");
 const sessname = @import("../mux/sessname.zig");
 
 /// A pane's file transfer (upload or download) changed state: drive
@@ -235,7 +236,8 @@ pub fn onTermCmdStatus(ctx: ?*anyopaque, pane: *Pane, running: bool, exit: i32, 
     const secs = @divTrunc(duration_ms, 1000);
     var body_buf: [256]u8 = undefined;
     if (std.fmt.bufPrintSentinel(&body_buf, "{s} ({d}m {d}s)", .{
-        if (tab_title != null) std.mem.span(tab_title) else "sketerm",
+        // The body holds this much and the time behind it.
+        if (tab_title != null) strz.clipUtf8(std.mem.span(tab_title), 200) else "sketerm",
         @divTrunc(secs, 60),
         @mod(secs, 60),
     }, 0)) |body_z| {
@@ -508,7 +510,7 @@ pub fn onTermNotification(ctx: ?*anyopaque, pane: *Pane, ev: Screen.Notification
     const effective_title = if (ev.title.len > 0) ev.title else "sketerm";
     const title_z = self.allocator.allocSentinel(u8, effective_title.len, 0) catch return;
     defer self.allocator.free(title_z);
-    @memcpy(title_z, effective_title);
+    _ = strz.displayText(title_z, effective_title);
     const notif = c.g_notification_new(title_z.ptr);
     if (notif == null) return;
     defer c.g_object_unref(notif);
@@ -516,7 +518,7 @@ pub fn onTermNotification(ctx: ?*anyopaque, pane: *Pane, ev: Screen.Notification
     if (ev.body.len > 0) {
         const body_z = self.allocator.allocSentinel(u8, ev.body.len, 0) catch return;
         defer self.allocator.free(body_z);
-        @memcpy(body_z, ev.body);
+        _ = strz.displayText(body_z, ev.body);
         c.g_notification_set_body(notif, body_z.ptr);
     }
 
@@ -571,7 +573,7 @@ pub fn onTermNotification(ctx: ?*anyopaque, pane: *Pane, ev: Screen.Notification
             n_btn += 1;
             const label_z = self.allocator.allocSentinel(u8, label.len, 0) catch break;
             defer self.allocator.free(label_z);
-            @memcpy(label_z, label);
+            _ = strz.displayText(label_z, label);
             c.g_notification_add_button_with_target(
                 notif,
                 label_z.ptr,

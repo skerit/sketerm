@@ -21,6 +21,8 @@ const borders = @import("borders.zig");
 const overlay = @import("overlay.zig");
 const Event = @import("../parser/event.zig").Event;
 const utf8 = @import("../util/utf8.zig");
+const strz = @import("../util/strz.zig");
+const repeat = @import("../util/repeat.zig").repeat;
 const palette_default_256 = @import("palette.zig").default_256;
 const kitty_ph = @import("kitty_placeholder.zig");
 const links_mod = @import("links.zig");
@@ -3327,8 +3329,9 @@ pub const Screen = struct {
             .icon => MAX_ICON,
             else => unreachable,
         };
-        const take = @min(payload.len, cap -| dst.items.len);
-        dst.appendSlice(self.allocator, payload[0..take]) catch {};
+        const room = cap -| dst.items.len;
+        const part = if (kind == .icon) payload[0..@min(payload.len, room)] else strz.clipUtf8(payload, room);
+        dst.appendSlice(self.allocator, part) catch {};
 
         if (!done) return;
         const title: []const u8 = if (self.notify_title.items.len > 0)
@@ -4254,8 +4257,13 @@ pub const Screen = struct {
         switch (num) {
             0, 2 => {
                 if (self.last_title) |old| self.allocator.free(old);
-                self.last_title = self.allocator.dupe(u8, rest) catch null;
-                if (self.sink.on_title) |f| f(self.sink.ctx, rest);
+                self.last_title = null;
+                // A title is text; a shell in a folder with an old Latin-1
+                // name sends that name's raw bytes.
+                const title = self.allocator.alloc(u8, rest.len) catch return;
+                _ = strz.displayText(title, rest);
+                self.last_title = title;
+                if (self.sink.on_title) |f| f(self.sink.ctx, title);
             },
             // OSC 1 — set icon name only. We have no separate icon-name
             // surface (GTK uses the window title), so accept and ignore
@@ -7781,6 +7789,38 @@ test "mux mirror: mute_responses silences queries, GUI-owned paths still answer"
     testCsiPrivate(s, 1, .{996}, 'n');
     s.onOsc("52;c;?");
     try std.testing.expectEqual(@as(usize, 0), Cap.len);
+}
+
+test "a title that is not UTF-8 becomes text" {
+    var pool = try Pool.init(std.testing.allocator);
+    defer pool.deinit();
+    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
+    defer s.deinit();
+    s.onOsc("2;~/caf\xe9");
+    try std.testing.expectEqualStrings("~/caf?", s.last_title.?);
+    s.onOsc("2;~/caf\u{e9}");
+    try std.testing.expectEqualStrings("~/caf\u{e9}", s.last_title.?);
+    s.onOsc("2;");
+    try std.testing.expectEqualStrings("", s.last_title.?);
+}
+
+test "OSC 99: a title over the limit is cut between characters" {
+    const Sink = struct {
+        var len: usize = 0;
+        var valid = false;
+        fn notify(_: ?*anyopaque, ev: Screen.NotificationEvent) void {
+            len = ev.title.len;
+            valid = std.unicode.utf8ValidateSlice(ev.title);
+        }
+    };
+    var pool = try Pool.init(std.testing.allocator);
+    defer pool.deinit();
+    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
+    defer s.deinit();
+    s.sink = .{ .on_notification = Sink.notify };
+    s.onOsc("99;;" ++ comptime repeat("\u{20ac}", 300));
+    try std.testing.expectEqual(@as(usize, 510), Sink.len);
+    try std.testing.expect(Sink.valid);
 }
 
 test "OSC 99 kitty notifications: chunked title+body, base64, id switch" {
