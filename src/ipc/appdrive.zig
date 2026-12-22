@@ -317,23 +317,15 @@ pub const Window = struct {
     }
 };
 
-/// How many 4-byte pixels differ between two equally long runs. Most of a
-/// window is unchanged from one frame to the next, so equal blocks are
-/// passed over whole.
+/// How many 4-byte pixels differ between two equally long runs. This runs
+/// over a whole window for every frame a wait looks at, so it stays a plain
+/// loop over whole pixels: the compiler vectorizes it, and it is quick in the
+/// self-hosted dev build, where a `mem.eql` call per pixel cost 44 ms a frame
+/// and left the rigs' driver behind the app.
 fn countDiffPixels(cur: []const u8, base: []const u8) usize {
-    const BLOCK = 1024;
+    const n = @min(cur.len, base.len) / 4 * 4;
     var diff: usize = 0;
-    var at: usize = 0;
-    while (at < cur.len) {
-        const end = @min(at + BLOCK, cur.len);
-        if (!std.mem.eql(u8, cur[at..end], base[at..end])) {
-            var i = at;
-            while (i + 4 <= end) : (i += 4) {
-                if (!std.mem.eql(u8, cur[i..][0..4], base[i..][0..4])) diff += 1;
-            }
-        }
-        at = end;
-    }
+    for (std.mem.bytesAsSlice(u32, cur[0..n]), std.mem.bytesAsSlice(u32, base[0..n])) |x, y| diff += @intFromBool(x != y);
     return diff;
 }
 
@@ -3952,14 +3944,13 @@ test "moveMouseRel first contact places the pointer before the delta motion" {
     try t.expectEqual(@as(f64, 37), motions.items[0].y);
 }
 
-test "pctDiffBuf counts single pixels across block borders" {
+test "pctDiffBuf counts pixels, not bytes" {
     const t = std.testing;
-    // 1500 pixels: blocks that are equal, blocks that differ, a short last one.
     var cur: [6000]u8 = @splat(7);
     const base: [6000]u8 = @splat(7);
     try t.expectEqual(@as(f64, 0.0), pctDiffBuf(&cur, &base));
-    cur[1023] = 1; // the last byte of block 0
-    cur[1024] = 1; // the first of block 1
+    cur[1023] = 1; // the last byte of a pixel
+    cur[1024] = 1; // the first of the next
     cur[1025] = 1; // same pixel
     cur[5999] = 1;
     try t.expectEqual(@as(usize, 3), countDiffPixels(&cur, &base));
