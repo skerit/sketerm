@@ -235,18 +235,17 @@ fn scanRowAll(
     out: *std.ArrayList(Match),
 ) !void {
 
-    // 1. OSC 8 hyperlink runs (consecutive cells with the link flag
-    //    and the same link id).
+    // 1. OSC 8 hyperlink runs (consecutive cells of one link).
     {
         var col: usize = 0;
         while (col < cells.len) {
-            if ((cells[col].flags & cell_mod.FLAG_HAS_LINK) == 0 or cells[col].reserved == 0) {
+            const id = cells[col].linkId();
+            if (id == 0) {
                 col += 1;
                 continue;
             }
-            const id = cells[col].reserved;
             const start = col;
-            while (col < cells.len and (cells[col].flags & cell_mod.FLAG_HAS_LINK) != 0 and cells[col].reserved == id) : (col += 1) {}
+            while (col < cells.len and cells[col].linkId() == id) : (col += 1) {}
             if (screen.linkUri(id)) |uri| {
                 try out.append(allocator, .{
                     .row = row,

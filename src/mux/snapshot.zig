@@ -40,7 +40,9 @@ const reflect = @import("../util/reflect.zig");
 const grid = @import("../grid/screen.zig");
 const Screen = grid.Screen;
 const Line = @import("../grid/line.zig").Line;
-const Cell = @import("../grid/cell.zig").Cell;
+const cell_mod = @import("../grid/cell.zig");
+const Cell = cell_mod.Cell;
+const links_mod = @import("../grid/links.zig");
 const style_pool = @import("../grid/style_pool.zig");
 const wire = @import("wire.zig");
 const Pool = style_pool.Pool;
@@ -55,7 +57,9 @@ const palette_default_256 = @import("../grid/palette.zig").default_256;
 /// and saved-overstrike flags. Older bodies restore with no layers.
 /// v15: the v8 slot remains the main return cursor. A tail adds its
 /// presence, pending wrap and the optional independent alternate-buffer save.
-pub const SNAPSHOT_VERSION = 15;
+/// v16: OSC 8 link ids are two bytes wide. An older body leaves out the
+/// links past id 255 and carries their text unlinked.
+pub const SNAPSHOT_VERSION = 16;
 pub const LEGACY_SNAPSHOT_VERSION = 3;
 
 /// What a `Screen` field means to a snapshot.
@@ -178,8 +182,6 @@ const field_policy = [_]struct { name: []const u8, class: FieldClass }{
     .{ .name = "allocator", .class = .derived },
 
     .{ .name = "current_link_id", .class = .carried },
-    .{ .name = "next_link_id", .class = .carried },
-    .{ .name = "link_keys", .class = .transient },
     .{ .name = "links", .class = .carried },
     // IME preedit and the bell timestamp belong to the local frame.
     .{ .name = "preedit_text", .class = .transient },
@@ -303,8 +305,8 @@ pub const GLYPH_SNAPSHOT_BUDGET: usize = 8 * 1024 * 1024;
 pub const BODY_BUDGET: usize = wire.MAX_SEND_FRAME - 4096;
 
 /// Room held back for the sections written AFTER the scrollback whose
-/// own size is not budgeted (palette, title, links, clusters, prompt
-/// marks and the fixed tails). Images and glyphs budget themselves
+/// own size is not budgeted (palette, title, clusters, prompt marks and
+/// the fixed tails); the links add their own size to it. Images and glyphs budget themselves
 /// against whatever is left when they are reached.
 const SCROLLBACK_TAIL_RESERVE: usize = 1024 * 1024;
 
@@ -351,6 +353,7 @@ const V4_COMMAND_TAIL_LEN: usize = 8 + 1 + 8 + 8 + 4 + 8;
 const Sink = struct {
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
+    version: u32,
 
     fn int(self: Sink, comptime T: type, v: T) !void {
         var tmp: [@sizeOf(T)]u8 = undefined;
@@ -400,7 +403,18 @@ const Sink = struct {
         try self.byte(@intFromEnum(saved.charset_g0));
         try self.byte(@intFromEnum(saved.charset_g1));
         try self.byte(@intFromEnum(saved.active_charset));
-        try self.byte(saved.link_id);
+        try self.linkId(saved.link_id);
+    }
+
+    /// Whether this body can name link `id`.
+    fn carriesLink(self: Sink, id: links_mod.Id) bool {
+        return self.version >= 16 or id <= std.math.maxInt(u8);
+    }
+
+    /// A link id, or 0 for one this body cannot name.
+    fn linkId(self: Sink, id: links_mod.Id) !void {
+        const named = if (self.carriesLink(id)) id else 0;
+        if (self.version >= 16) try self.int(u16, named) else try self.byte(@intCast(named));
     }
 
     fn line(self: Sink, ln: *const Line) !void {
@@ -408,7 +422,15 @@ const Sink = struct {
         try self.boolean(ln.continues_above);
         try self.byte(@intFromEnum(ln.scaling));
         try self.int(u16, @intCast(ln.cells.len));
+        const at = self.out.items.len;
         try self.out.appendSlice(self.allocator, std.mem.sliceAsBytes(ln.cells));
+        if (self.version >= 16) return;
+        for (ln.cells, 0..) |cell, i| {
+            if (self.carriesLink(cell.linkId())) continue;
+            var plain = cell;
+            plain.setLink(0);
+            @memcpy(self.out.items[at + i * @sizeOf(Cell) ..][0..@sizeOf(Cell)], std.mem.asBytes(&plain));
+        }
     }
 };
 
@@ -421,7 +443,7 @@ pub fn serialize(screen: *const Screen, out: *std.ArrayList(u8), allocator: std.
 pub fn serializeVersion(screen: *const Screen, out: *std.ArrayList(u8), allocator: std.mem.Allocator, version: u32) !void {
     if (version < 1 or version > SNAPSHOT_VERSION)
         return error.UnsupportedSnapshotVersion;
-    const s = Sink{ .out = out, .allocator = allocator };
+    const s = Sink{ .out = out, .allocator = allocator, .version = version };
 
     try s.int(u32, version);
     try s.int(u16, screen.cols);
@@ -460,7 +482,8 @@ pub fn serializeVersion(screen: *const Screen, out: *std.ArrayList(u8), allocato
     const sb_count = screen.scrollbackCount();
     var first_sb: u32 = sb_count;
     {
-        var budget = budgetLeft(out) -| SCROLLBACK_TAIL_RESERVE;
+        const links_size = screen.links.bytes + screen.links.count() * (2 + 4);
+        var budget = budgetLeft(out) -| SCROLLBACK_TAIL_RESERVE -| links_size;
         while (first_sb > 0) {
             const need = lineBytes(screen.scrollbackLine(first_sb - 1));
             if (need > budget) break;
@@ -511,14 +534,18 @@ pub fn serializeVersion(screen: *const Screen, out: *std.ArrayList(u8), allocato
     try s.bytes(if (screen.last_title) |t| t else "");
 
     // Hyperlinks (OSC 8 side table).
-    try s.int(u16, @intCast(screen.links.count()));
-    var link_it = screen.links.iterator();
+    var named: u16 = 0;
+    var link_it = screen.links.entries.iterator();
+    while (link_it.next()) |kv| named += @intFromBool(s.carriesLink(kv.key_ptr.*));
+    try s.int(u16, named);
+    link_it = screen.links.entries.iterator();
     while (link_it.next()) |kv| {
-        try s.byte(kv.key_ptr.*);
-        try s.bytes(kv.value_ptr.*);
+        if (!s.carriesLink(kv.key_ptr.*)) continue;
+        try s.linkId(kv.key_ptr.*);
+        try s.bytes(kv.value_ptr.uri);
     }
-    try s.byte(screen.current_link_id);
-    try s.byte(screen.next_link_id);
+    try s.linkId(screen.current_link_id);
+    try s.linkId(screen.links.next);
 
     // Grapheme clusters (combining marks on active rows).
     try s.int(u32, @intCast(screen.clusters.count()));
@@ -916,6 +943,7 @@ pub fn peelEnvelope(payload: []const u8) !Envelope {
 const Src = struct {
     bytes: []const u8,
     pos: usize = 0,
+    version: u32 = SNAPSHOT_VERSION,
 
     const Error = error{ Truncated, BadSnapshot, OutOfMemory };
 
@@ -957,10 +985,15 @@ const Src = struct {
             .charset_g0 = std.enums.fromInt(Screen.Charset, try self.byte()) orelse return error.BadSnapshot,
             .charset_g1 = std.enums.fromInt(Screen.Charset, try self.byte()) orelse return error.BadSnapshot,
             .active_charset = std.enums.fromInt(Screen.ActiveCharset, try self.byte()) orelse return error.BadSnapshot,
-            .link_id = try self.byte(),
+            .link_id = try self.linkId(),
         };
         if (saved.style >= n_styles) return error.BadSnapshot;
         return saved;
+    }
+
+    fn linkId(self: *Src) Error!links_mod.Id {
+        if (self.version < 16) return try self.byte();
+        return std.math.cast(links_mod.Id, try self.int(u16)) orelse error.BadSnapshot;
     }
 
     fn color(self: *Src) Error!style_pool.Color {
@@ -1153,6 +1186,7 @@ pub fn restoreStaged(allocator: std.mem.Allocator, pool: *Pool, bytes: []const u
     // Historical bodies stay readable so a newer client can attach without
     // replacing the daemon that owns its durable sessions.
     if (version < 1 or version > SNAPSHOT_VERSION) return error.SnapshotVersionMismatch;
+    src.version = version;
     const cols = try src.int(u16);
     const rows = try src.int(u16);
     // The same grid bound every other entry point uses: a snapshot body is
@@ -1283,18 +1317,15 @@ pub fn restoreStaged(allocator: std.mem.Allocator, pool: *Pool, bytes: []const u
     }
 
     const n_links = try src.int(u16);
-    if (n_links > 255) return error.BadSnapshot;
+    if (n_links > links_mod.MAX_LINKS) return error.BadSnapshot;
     for (0..n_links) |_| {
-        const key = try src.byte();
-        if (key == 0 or screen.links.contains(key)) return error.BadSnapshot;
+        const id = try src.linkId();
+        if (id == 0 or screen.links.contains(id)) return error.BadSnapshot;
         const uri_len = try src.int(u32);
-        const uri = try src.take(uri_len);
-        const copy = try allocator.dupe(u8, uri);
-        errdefer allocator.free(copy);
-        try screen.links.put(key, copy);
+        try screen.links.restore(id, try src.take(uri_len));
     }
-    screen.current_link_id = try src.byte();
-    screen.next_link_id = try src.byte();
+    screen.current_link_id = try src.linkId();
+    screen.links.next = try src.linkId();
 
     const n_clusters = try src.int(u32);
     for (0..n_clusters) |_| {
@@ -1741,11 +1772,11 @@ fn expectScreensEqual(expected: *const Screen, actual: *const Screen) !void {
     try testing.expectEqualSlices(u8, &expected.kitty_kbd_other_stack, &actual.kitty_kbd_other_stack);
 
     try testing.expectEqual(expected.current_link_id, actual.current_link_id);
-    try testing.expectEqual(expected.next_link_id, actual.next_link_id);
+    try testing.expectEqual(expected.links.next, actual.links.next);
     try testing.expectEqual(expected.links.count(), actual.links.count());
-    var links = expected.links.iterator();
+    var links = expected.links.entries.iterator();
     while (links.next()) |entry| {
-        try testing.expectEqualStrings(entry.value_ptr.*, actual.links.get(entry.key_ptr.*) orelse return error.TestExpectedEqual);
+        try testing.expectEqualStrings(entry.value_ptr.uri, actual.links.get(entry.key_ptr.*) orelse return error.TestExpectedEqual);
     }
 
     try expectOptionalStringEqual(expected.last_title, actual.last_title);
@@ -1856,11 +1887,9 @@ fn initPopulatedLiveScreen(allocator: std.mem.Allocator, pool: *Pool) !*Screen {
     screen.col = 2;
     screen.scrollback_capacity = 2;
     screen.last_title = try allocator.dupe(u8, "live screen");
-    const uri = try allocator.dupe(u8, "https://live.invalid");
-    errdefer allocator.free(uri);
-    try screen.links.put(7, uri);
+    try screen.links.restore(7, "https://live.invalid");
     screen.current_link_id = 7;
-    screen.next_link_id = 8;
+    screen.links.next = 8;
     return screen;
 }
 
@@ -2316,7 +2345,7 @@ test "snapshot: v8 interpreter state stays aligned after attach" {
     try expectScreensEqual(h.screen, client);
     try testing.expectEqual(@as(u32, 0x2500), client.alt.?[0].cells[0].rune);
     try testing.expectEqual(alt_style, client.alt.?[0].cells[0].style_ref);
-    try testing.expectEqual(alt_link, client.alt.?[0].cells[0].reserved);
+    try testing.expectEqual(alt_link, client.alt.?[0].cells[0].linkId());
 
     // Explicit DECRC must restore every saved field, not merely row/col.
     pair.feed("\x1b8");
@@ -2361,7 +2390,7 @@ test "snapshot: v8 interpreter state stays aligned after attach" {
     const restored_cell = client.active[main_row].cells[main_col];
     try testing.expectEqual(@as(u32, 0x2500), restored_cell.rune);
     try testing.expectEqual(main_style, restored_cell.style_ref);
-    try testing.expectEqual(main_link, restored_cell.reserved);
+    try testing.expectEqual(main_link, restored_cell.linkId());
 }
 
 fn runSingleShiftSnapshotCase(shift: []const u8) !void {
@@ -2659,7 +2688,7 @@ test "snapshot: v7 interpreter omissions restore documented defaults" {
     try testing.expectEqual(Screen.Charset.ascii, restored.saved.charset_g0);
     try testing.expectEqual(Screen.Charset.ascii, restored.saved.charset_g1);
     try testing.expectEqual(Screen.ActiveCharset.g0, restored.saved.active_charset);
-    try testing.expectEqual(@as(u8, 0), restored.saved.link_id);
+    try testing.expectEqual(@as(links_mod.Id, 0), restored.saved.link_id);
     try testing.expectEqual(Screen.Charset.ascii, restored.charset_g0);
     try testing.expectEqual(Screen.Charset.ascii, restored.charset_g1);
     try testing.expectEqual(Screen.ActiveCharset.g0, restored.active_charset);
@@ -3775,4 +3804,63 @@ test "snapshot: a layer table the interning paths could not write is BadSnapshot
         defer pool.deinit();
         try testing.expectError(error.BadSnapshot, restore(a, &pool, bad));
     }
+}
+
+test "every link survives a snapshot, and an older peer gets the ones it can name" {
+    const a = testing.allocator;
+    var pool = try Pool.init(a);
+    defer pool.deinit();
+    const screen = try Screen.init(a, &pool, 4, 2);
+    defer screen.deinit();
+    var uri_buf: [32]u8 = undefined;
+    for (1..601) |n| {
+        links_mod.open(screen, try std.fmt.bufPrint(&uri_buf, ";https://t/{d}", .{n}));
+        screen.apply(.{ .print = 'x' });
+        screen.apply(.{ .execute = '\r' });
+        screen.apply(.{ .execute = '\n' });
+    }
+    for ([_]u32{ 15, SNAPSHOT_VERSION }) |version| {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(a);
+        try serializeVersion(screen, &body, a, version);
+        var client_pool = try Pool.init(a);
+        defer client_pool.deinit();
+        const client = try restore(a, &client_pool, body.items);
+        defer client.deinit();
+        const reach: usize = if (version >= 16) 600 else 255;
+        try testing.expectEqual(reach, client.links.count());
+        try testing.expectEqual(@as(links_mod.Id, if (version >= 16) 600 else 0), client.current_link_id);
+        for (0..screen.scrollbackCount()) |i| {
+            const id = client.scrollbackLine(@intCast(i)).cells[0].linkId();
+            const want = try std.fmt.bufPrint(&uri_buf, "https://t/{d}", .{i + 1});
+            if (i < reach) try testing.expectEqualStrings(want, client.linkUri(id).?) else try testing.expectEqual(0, id);
+        }
+    }
+}
+
+test "a screen full of long links still fits one frame" {
+    const a = testing.allocator;
+    var pool = try Pool.init(a);
+    defer pool.deinit();
+    const screen = try Screen.init(a, &pool, 400, 4);
+    defer screen.deinit();
+    const long = try a.alloc(u8, links_mod.URI_CAP);
+    defer a.free(long);
+    @memset(long, 'x');
+    long[0] = ';';
+    // More scrollback than a frame holds, then as many bytes of links as the table takes.
+    for (0..6_000) |n| {
+        if (n >= 5_700) {
+            _ = try std.fmt.bufPrint(long[1..], "https://{d}/", .{n});
+            links_mod.open(screen, long);
+        }
+        screen.apply(.{ .print = 'x' });
+        screen.apply(.{ .execute = '\r' });
+        screen.apply(.{ .execute = '\n' });
+    }
+    try testing.expect(screen.links.bytes > SCROLLBACK_TAIL_RESERVE);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try serialize(screen, &body, a);
+    try testing.expect(body.items.len <= BODY_BUDGET);
 }

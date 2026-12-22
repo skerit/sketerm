@@ -532,7 +532,7 @@ pub fn escFinal(self: *Screen, ef: Event.EscFinal) void {
     if (ef.n_intermediates == 1 and ef.intermediates[0] == '#' and ef.final == '8') {
         const blank = self.blankStyle();
         for (self.buf()) |*ln| {
-            for (ln.cells) |*cell| cell.* = .{ .rune = 'E', .style_ref = blank, .flags = 0, .reserved = 0 };
+            for (ln.cells) |*cell| cell.* = .{ .rune = 'E', .style_ref = blank, .flags = 0 };
             ln.dirty = true;
         }
         self.row = 0;
@@ -676,12 +676,9 @@ pub fn fullReset(self: *Screen) void {
     self.ph_pending = null;
     self.ph_last = null;
     self.bell_at_us = 0;
-    // OSC 8 link table — drop every URI string. Cells holding
-    // link references were just zeroed by `l.clear()` above, so
-    // nothing dangles after this drain.
-    var link_it = self.links.iterator();
-    while (link_it.next()) |entry| self.allocator.free(entry.value_ptr.*);
-    self.links.clearRetainingCapacity();
+    // Cells holding link references were just zeroed by `l.clear()`
+    // above, so nothing dangles.
+    self.links.clear();
     // Title stack — free each saved title before zeroing the
     // depth. RIS is "factory reset" so the saved-title chain
     // shouldn't survive it.

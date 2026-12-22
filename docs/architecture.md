@@ -217,8 +217,8 @@ pub const Cell = extern struct {
     rune: u32,                // Unicode codepoint (0 = blank)
     style_ref: u16,           // index into the StylePool (fg+bg+attrs)
     flags: u8,                // bits: wide left/continuation, has_link,
-                              //       has_image, is_cluster, ...
-    reserved: u8,             // OSC 8 link id while has_link is set
+                              //       has_image, is_cluster, link_hi (3)
+    link_lo: u8,              // OSC 8 link id, low byte; read `linkId()`
 };
 comptime {
     std.debug.assert(@sizeOf(Cell) == 8);
@@ -238,8 +238,9 @@ Side tables (all on `Screen`, per pane, main-thread-owned in the GUI):
 
 - `pool` (`grid/style_pool.zig`) — interned `{fg, bg, underline
   colour, attrs}` entries; deduplicated.
-- `links: AutoHashMap(u8, []u8)` — OSC 8 id to URI; the id rides in
-  the cell's `reserved` byte.
+- `links` (`grid/links.zig`) — OSC 8 id (11 bits, in the cell) to URI.
+  An id a cell still holds is never given to another target: when they
+  run out, the oldest text on record gives up its links first.
 - `clusters: AutoHashMap(u32, ArrayList(u32))` — the extending
   codepoints of a multi-codepoint grapheme, keyed by `(row << 16) |
   col`.

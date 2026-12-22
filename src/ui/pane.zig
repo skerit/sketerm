@@ -2461,13 +2461,11 @@ fn paneMenuPrePopup(ctx: ?*anyopaque, group: *c.GSimpleActionGroup, x: f64, y: f
             }
             if (logical_col < cells.len) {
                 const c_cell = cells[logical_col];
-                if (c_cell.flags & cell_mod.FLAG_HAS_LINK != 0) {
-                    if (screen.linkUri(c_cell.reserved)) |uri| {
-                        if (self.allocator.dupe(u8, uri)) |copy| {
-                            self.menu_link_uri = copy;
-                            has_link = true;
-                        } else |_| {}
-                    }
+                if (screen.linkUri(c_cell.linkId())) |uri| {
+                    if (self.allocator.dupe(u8, uri)) |copy| {
+                        self.menu_link_uri = copy;
+                        has_link = true;
+                    } else |_| {}
                 }
             }
         }
@@ -2628,11 +2626,9 @@ fn onMotion(g: *c.GtkEventControllerMotion, x: f64, y: f64, user: ?*anyopaque) c
         const c_row: u16 = @intCast(cell.row);
         const c_col: u16 = @intCast(cell.col);
         const cell_data = screen.cellAt(c_row, c_col);
-        if (cell_data.flags & cell_mod.FLAG_HAS_LINK != 0) {
-            if (screen.linkUri(cell_data.reserved)) |uri| {
-                self.setLinkTooltip(uri);
-                over_link = true;
-            }
+        if (screen.linkUri(cell_data.linkId())) |uri| {
+            self.setLinkTooltip(uri);
+            over_link = true;
         }
         if (!over_link and self.surface.urlDetectEnabled()) {
             if (screen.urlAtVisible(self.allocator, @intCast(c_row), @intCast(c_col)) catch null) |url| {
@@ -3009,11 +3005,9 @@ fn onDragEnd(g: *c.GtkGestureDrag, dx: f64, dy: f64, user: ?*anyopaque) callconv
     const cell_data = screen.cellAt(@intCast(cell.row), @intCast(cell.col));
 
     // OSC 8 hyperlink — preferred path when the cell carries one.
-    if (cell_data.flags & cell_mod.FLAG_HAS_LINK != 0) {
-        if (screen.linkUri(cell_data.reserved)) |uri| {
-            launchUri(uri);
-            return;
-        }
+    if (screen.linkUri(cell_data.linkId())) |uri| {
+        launchUri(uri);
+        return;
     }
 
     // No OSC 8 — fall back to the auto-URL detector.

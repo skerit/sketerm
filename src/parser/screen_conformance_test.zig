@@ -325,7 +325,7 @@ test "screen.py: OSC 8 stamps link_id on cells" {
     while (col < 4) : (col += 1) {
         const cell = h.screen.cellAt(0, col);
         try std.testing.expect(cell.flags & cell_mod.FLAG_HAS_LINK != 0); // has link
-        try std.testing.expect(cell.reserved != 0);
+        try std.testing.expect(cell.linkId() != 0);
     }
     // After end-link, no link on subsequent cells.
     h.feed("X");
@@ -797,7 +797,7 @@ test "OSC 8: a repeated link keeps its id, so older links keep their target" {
     defer h.deinit();
     h.arm();
     h.feed("\x1b]8;;https://first.example\x07a\x1b]8;;\x07\r\n");
-    const first = h.screen.cellAt(0, 0).reserved;
+    const first = h.screen.cellAt(0, 0).linkId();
     // More opens than there are ids, over two targets.
     for (0..300) |_| {
         h.feed("\x1b]8;;https://b.example\x07b\x1b]8;;\x07");
@@ -812,14 +812,23 @@ test "OSC 8: links with different id= stay apart, the same id= rejoins" {
     defer h.deinit();
     h.arm();
     h.feed("\x1b]8;id=x;https://a\x07a\x1b]8;id=y;https://a\x07b\x1b]8;;https://a\x07c\x1b]8;id=x;https://a\x07d\x1b]8;id=x;https://b\x07e");
-    const x = h.screen.cellAt(0, 0).reserved;
-    const y = h.screen.cellAt(0, 1).reserved;
-    const none = h.screen.cellAt(0, 2).reserved;
+    const x = h.screen.cellAt(0, 0).linkId();
+    const y = h.screen.cellAt(0, 1).linkId();
+    const none = h.screen.cellAt(0, 2).linkId();
     try std.testing.expect(x != y and y != none and x != none);
-    try std.testing.expectEqual(x, h.screen.cellAt(0, 3).reserved);
+    try std.testing.expectEqual(x, h.screen.cellAt(0, 3).linkId());
     // The same id= on another target is another link.
-    try std.testing.expect(h.screen.cellAt(0, 4).reserved != x);
-    try std.testing.expectEqualStrings("https://b", h.screen.linkUri(h.screen.cellAt(0, 4).reserved).?);
+    try std.testing.expect(h.screen.cellAt(0, 4).linkId() != x);
+    try std.testing.expectEqualStrings("https://b", h.screen.linkUri(h.screen.cellAt(0, 4).linkId()).?);
+}
+
+test "OSC 8: both halves of a wide character are the link" {
+    var h = try Harness.init(std.testing.allocator, 10, 2);
+    defer h.deinit();
+    h.arm();
+    h.feed("\x1b]8;;https://cjk\x07\xe4\xb8\xad\xe6\x96\x87\x1b]8;;\x07.");
+    for (0..4) |col| try std.testing.expectEqualStrings("https://cjk", h.screen.linkUri(h.screen.cellAt(0, @intCast(col)).linkId()).?);
+    try std.testing.expectEqual(0, h.screen.cellAt(0, 4).linkId());
 }
 
 test "OSC 8: an oversized target links nothing" {
@@ -828,8 +837,8 @@ test "OSC 8: an oversized target links nothing" {
     h.arm();
     const uri = "https://e/" ++ @import("../util/repeat.zig").repeat("x", 9000);
     h.feed("\x1b]8;;https://ok\x07a\x1b]8;;" ++ uri ++ "\x07b");
-    try std.testing.expect(h.screen.cellAt(0, 0).reserved != 0);
-    try std.testing.expectEqual(@as(u8, 0), h.screen.cellAt(0, 1).reserved);
+    try std.testing.expect(h.screen.cellAt(0, 0).linkId() != 0);
+    try std.testing.expectEqual(0, h.screen.cellAt(0, 1).linkId());
     try std.testing.expectEqual(@as(usize, 1), h.screen.links.count());
 }
 

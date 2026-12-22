@@ -33,7 +33,7 @@ const Shadow = struct {
     /// Left half of a 2-column glyph (the right half is `cont`).
     wide: bool = false,
     cont: bool = false,
-    link: u8 = 0,
+    link: cell_mod.LinkId = 0,
     /// Hash of the extending codepoints attached to the cell, 0 = none.
     cluster: u32 = 0,
 
@@ -113,7 +113,9 @@ pub const Renderer = struct {
     out_col: i32 = -1,
     /// The SGR state the host is in; null = unknown (emit a full SGR).
     out_style: ?Entry = null,
-    out_link: u8 = 0,
+    out_link: cell_mod.LinkId = 0,
+    /// The session's `links.generation` the shadow's link ids belong to.
+    link_generation: u32 = 0,
     /// Scroll-mode offset from the bottom, in lines. 0 = live view.
     view_offset: u32 = 0,
     /// Scroll mode is on (the indicator shows even at offset 0, so
@@ -269,7 +271,7 @@ pub const Renderer = struct {
         self.out_link = 0;
     }
 
-    fn setLink(self: *Renderer, out: *std.ArrayList(u8), screen: *const Screen, link: u8) !void {
+    fn setLink(self: *Renderer, out: *std.ArrayList(u8), screen: *const Screen, link: cell_mod.LinkId) !void {
         if (self.out_link == link) return;
         if (link == 0) return self.closeLink(out);
         const uri = screen.linkUri(link) orelse return self.closeLink(out);
@@ -323,6 +325,12 @@ pub const Renderer = struct {
             self.bell_seen = screen.bell_at_us;
         }
 
+        if (screen.links.generation != self.link_generation) {
+            // Ids changed hands: an equal id no longer means an equal target.
+            self.link_generation = screen.links.generation;
+            try self.closeLink(out);
+            self.invalidate();
+        }
         if (!self.valid) {
             try out.appendSlice(a, ESC ++ "[0m" ++ ESC ++ "[H" ++ ESC ++ "[2J");
             self.out_style = null;
@@ -444,7 +452,7 @@ pub const Renderer = struct {
         var d: Shadow = .{
             .rune = cell.rune,
             .style = screen.pool.get(cell.style_ref),
-            .link = if (flags.has_link) cell.reserved else 0,
+            .link = cell.linkId(),
         };
         if (flags.is_wide_cont) {
             // Only reachable when the left half was clipped or is
@@ -617,7 +625,27 @@ test "ttyrender: wide glyphs, truecolor and hyperlinks round-trip" {
     try testing.expect(cell_mod.flagsFromU8(rig.host.cellAt(0, 1).flags).is_wide_cont);
     const link_cell = rig.host.cellAt(0, 5);
     try testing.expect(cell_mod.flagsFromU8(link_cell.flags).has_link);
-    try testing.expectEqualStrings("https://x.y/", rig.host.linkUri(link_cell.reserved).?);
+    try testing.expectEqualStrings("https://x.y/", rig.host.linkUri(link_cell.linkId()).?);
+}
+
+test "ttyrender: a link id that names a new target reaches the host" {
+    var rig = try Rig.init(10, 2);
+    rig.fix();
+    defer rig.deinit();
+    feed(rig.screen, "\x1b[H\x1b]8;;https://t/first\x1b\\x\x1b]8;;\x1b\\");
+    _ = try rig.frame();
+    const id = rig.screen.cellAt(0, 0).linkId();
+    // Overwrite the same cell until the ids came round to that one again.
+    var n: usize = 0;
+    var buf: [64]u8 = undefined;
+    while (n == 0 or rig.screen.cellAt(0, 0).linkId() != id) : (n += 1) {
+        try testing.expect(n < 10_000);
+        feed(rig.screen, try std.fmt.bufPrint(&buf, "\x1b[H\x1b]8;;https://t/{d}\x1b\\x\x1b]8;;\x1b\\", .{n}));
+    }
+    _ = try rig.frame();
+    const want = rig.screen.linkUri(id).?;
+    try testing.expectEqualStrings(want, rig.host.linkUri(rig.host.cellAt(0, 0).linkId()).?);
+    try testing.expect(!std.mem.eql(u8, want, "https://t/first"));
 }
 
 test "ttyrender: session modes are mirrored to the host and reset on leave" {

@@ -21,9 +21,23 @@ pub const Cell = extern struct {
     /// Bit-packed flags. See `Flags` for layout.
     flags: u8 = 0,
 
-    /// Reserved for future use (alignment/padding to 8 bytes).
-    reserved: u8 = 0,
+    /// Low byte of the OSC 8 link id; `Flags.link_hi` has the rest. Read
+    /// and write both through `linkId` and `setLink`.
+    link_lo: u8 = 0,
+
+    /// The OSC 8 link this cell is part of, 0 = none (`grid/links.zig`).
+    pub fn linkId(self: Cell) LinkId {
+        if (self.flags & FLAG_HAS_LINK == 0) return 0;
+        return @as(LinkId, flagsFromU8(self.flags).link_hi) << 8 | self.link_lo;
+    }
+
+    pub fn setLink(self: *Cell, id: LinkId) void {
+        self.flags = self.flags & ~FLAGS_LINK | linkFlags(id);
+        self.link_lo = @truncate(id);
+    }
 };
+
+pub const LinkId = u11;
 
 comptime {
     std.debug.assert(@sizeOf(Cell) == 8);
@@ -35,13 +49,14 @@ pub const Flags = packed struct(u8) {
     is_wide_left: bool = false,
     /// Wide cell, right half. Placeholder; real rune is in left neighbour.
     is_wide_cont: bool = false,
-    /// has OSC 8 hyperlink id in side table.
+    /// has an OSC 8 hyperlink: `Cell.linkId`.
     has_link: bool = false,
     /// covered by an image placement (see image_store).
     has_image: bool = false,
     /// `rune` is a ClusterId, look up grapheme cluster in rune_pool.
     is_cluster: bool = false,
-    _pad: u3 = 0,
+    /// High bits of the link id.
+    link_hi: u3 = 0,
 };
 
 /// Raw `Cell.flags` masks, derived from `Flags` so the two cannot drift;
@@ -51,6 +66,14 @@ pub const FLAG_WIDE_CONT: u8 = flagsToU8(.{ .is_wide_cont = true });
 pub const FLAG_HAS_LINK: u8 = flagsToU8(.{ .has_link = true });
 pub const FLAG_HAS_IMAGE: u8 = flagsToU8(.{ .has_image = true });
 pub const FLAG_IS_CLUSTER: u8 = flagsToU8(.{ .is_cluster = true });
+/// Every bit `Cell.setLink` owns.
+pub const FLAGS_LINK: u8 = flagsToU8(.{ .has_link = true, .link_hi = std.math.maxInt(u3) });
+
+/// The flag bits of a cell in link `id`; none for 0.
+pub fn linkFlags(id: LinkId) u8 {
+    if (id == 0) return 0;
+    return flagsToU8(.{ .has_link = true, .link_hi = @intCast(id >> 8) });
+}
 
 comptime {
     std.debug.assert(FLAG_WIDE_LEFT == 1 and FLAG_WIDE_CONT == 2 and FLAG_HAS_LINK == 4);
@@ -74,6 +97,17 @@ test "Cell default is blank" {
     try std.testing.expectEqual(@as(u32, 0), c.rune);
     try std.testing.expectEqual(@as(u16, 0), c.style_ref);
     try std.testing.expectEqual(@as(u8, 0), c.flags);
+}
+
+test "a link id survives beside the other flags" {
+    var cell = Cell{ .rune = 'x', .flags = FLAG_WIDE_LEFT | FLAG_IS_CLUSTER };
+    for ([_]LinkId{ 1, 255, 256, std.math.maxInt(LinkId), 0 }) |id| {
+        cell.setLink(id);
+        try std.testing.expectEqual(id, cell.linkId());
+        try std.testing.expectEqual(id != 0, flagsFromU8(cell.flags).has_link);
+        try std.testing.expectEqual(FLAG_WIDE_LEFT | FLAG_IS_CLUSTER, cell.flags & ~FLAGS_LINK);
+    }
+    try std.testing.expectEqual(@as(u8, 0), cell.link_lo);
 }
 
 test "Flags pack/unpack" {

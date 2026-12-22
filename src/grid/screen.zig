@@ -23,13 +23,10 @@ const Event = @import("../parser/event.zig").Event;
 const utf8 = @import("../util/utf8.zig");
 const palette_default_256 = @import("palette.zig").default_256;
 const kitty_ph = @import("kitty_placeholder.zig");
+const links_mod = @import("links.zig");
 const glyph_protocol = @import("../parser/glyph_protocol.zig");
 
 pub const CMD_ZONE_CAP = 64;
-
-/// Longest OSC 8 target kept; every id can hold one, and each snapshot
-/// carries them all.
-const LINK_URI_CAP = 8 * 1024;
 
 /// How many OSC 133 prompt rows are remembered.
 const PROMPT_MARK_CAP = 256;
@@ -346,16 +343,10 @@ pub const Screen = struct {
     pool: *Pool,
     allocator: std.mem.Allocator,
 
-    /// OSC 8 hyperlinks. `current_link_id` is the id stamped on
-    /// cells written while a link is active; 0 means no link.
-    /// `links` stores id → URI. Cap of 255 distinct active ids
-    /// (Cell.reserved is u8); on overflow, ids wrap and replace.
-    current_link_id: u8 = 0,
-    next_link_id: u8 = 1,
-    links: std.AutoHashMap(u8, []u8),
-    /// `linkKey` per link id, so a repeated link reuses its id. 0 = not
-    /// known (free, or restored from a snapshot, which has no `id=`).
-    link_keys: [256]u64 = @splat(0),
+    /// OSC 8 hyperlinks: the targets, and the id stamped on cells
+    /// written while a link is open (0 = none).
+    links: links_mod.Table,
+    current_link_id: links_mod.Id = 0,
 
     /// IME preedit (composition-in-progress). UTF-8, owned. Empty
     /// when no composition active. Renderer overlays at cursor.
@@ -566,7 +557,7 @@ pub const Screen = struct {
         charset_g0: Charset = .ascii,
         charset_g1: Charset = .ascii,
         active_charset: ActiveCharset = .g0,
-        link_id: u8 = 0,
+        link_id: links_mod.Id = 0,
         overstrike: bool = false,
 
         fn resizeClipped(self: *SavedCursor, old_cols: u16, cols: u16, rows: u16, dropped: u16) void {
@@ -1085,7 +1076,7 @@ pub const Screen = struct {
             .scroll_bot = if (rows > 0) rows - 1 else 0,
             .pool = pool,
             .allocator = allocator,
-            .links = std.AutoHashMap(u8, []u8).init(allocator),
+            .links = .init(allocator),
             .clusters = std.AutoHashMap(u32, std.ArrayList(u32)).init(allocator),
             .kitty_images = @import("kitty_images.zig").Manager.init(allocator),
             .glyphs = @import("glyph_glossary.zig").Glossary.init(allocator),
@@ -1117,9 +1108,6 @@ pub const Screen = struct {
         for (self.scrollback.items) |*l| l.deinit(self.allocator);
         self.scrollback.deinit(self.allocator);
         self.tab_stops.deinit(self.allocator);
-        // Free OSC 8 link URIs.
-        var link_it = self.links.iterator();
-        while (link_it.next()) |entry| self.allocator.free(entry.value_ptr.*);
         self.links.deinit();
         // Free grapheme clusters.
         var cl_it = self.clusters.iterator();
@@ -2378,7 +2366,7 @@ pub const Screen = struct {
         allocator: std.mem.Allocator,
         out: *std.ArrayList(u8),
         /// Currently open OSC 8 link, 0 = none.
-        open_link_id: u8 = 0,
+        open_link_id: links_mod.Id = 0,
 
         /// Emits cells [lo, hi) of display row `row`; `links` turns
         /// OSC 8 markdown emission on (extractRowRange wants plain text).
@@ -2392,8 +2380,7 @@ pub const Screen = struct {
 
                 if (links) {
                     // Run boundaries are link_id changes.
-                    const has_link = (cell.flags & cell_mod.FLAG_HAS_LINK) != 0;
-                    const cell_link_id: u8 = if (has_link) cell.reserved else 0;
+                    const cell_link_id = cell.linkId();
                     if (cell_link_id != self.open_link_id) {
                         try self.closeLink();
                         if (cell_link_id != 0) try self.out.append(self.allocator, '[');
@@ -3358,58 +3345,9 @@ pub const Screen = struct {
         self.clearNotifyAccum();
     }
 
-    fn handleOsc8(self: *Screen, params: []const u8) void {
-        // Format: `id=foo;URI` or just `URI` (params optional).
-        // Empty URI = end of link.
-        const semi = std.mem.indexOfScalar(u8, params, ';');
-        const uri = if (semi) |s| params[s + 1 ..] else params;
-        // A link that cannot be kept leaves its text unlinked, never
-        // linked to the target before it.
-        self.current_link_id = 0;
-        if (uri.len == 0 or uri.len > LINK_URI_CAP) return;
-
-        // Ids are a byte wide: one per open would soon hand an id still
-        // on screen to another target.
-        const key = linkKey(if (semi) |s| params[0..s] else "", uri);
-        for (self.link_keys, 0..) |k, id| {
-            if (k != key) continue;
-            const known = self.links.get(@intCast(id)) orelse continue;
-            if (!std.mem.eql(u8, known, uri)) continue;
-            self.current_link_id = @intCast(id);
-            return;
-        }
-
-        const owned = self.allocator.dupe(u8, uri) catch return;
-        if (self.next_link_id == 0) self.next_link_id = 1;
-        const id = self.next_link_id;
-        // Replace any existing entry at this id (free old).
-        if (self.links.fetchRemove(id)) |old| self.allocator.free(old.value);
-        self.links.put(id, owned) catch {
-            self.allocator.free(owned);
-            return;
-        };
-        self.link_keys[id] = key;
-        self.next_link_id +%= 1; // wraps from 255 → 1 (we set 0 → 1 above)
-        if (self.next_link_id == 0) self.next_link_id = 1;
-        self.current_link_id = id;
-    }
-
-    /// What makes two OSC 8 opens one link: the same target under the
-    /// same explicit `id=`, or both without one. Never 0.
-    fn linkKey(params: []const u8, uri: []const u8) u64 {
-        var explicit: []const u8 = "";
-        var it = std.mem.splitScalar(u8, params, ':');
-        while (it.next()) |param| {
-            if (std.mem.startsWith(u8, param, "id=")) explicit = param["id=".len..];
-        }
-        const id_hash = std.hash.Wyhash.hash(0, explicit);
-        return std.hash.Wyhash.hash(id_hash, uri) | 1;
-    }
-
-    /// Look up the URI for a cell's link_id (from Cell.reserved).
-    pub fn linkUri(self: *const Screen, link_id: u8) ?[]const u8 {
-        if (link_id == 0) return null;
-        return if (self.links.get(link_id)) |u| u else null;
+    /// The target of the link a cell names (`Cell.linkId`).
+    pub fn linkUri(self: *const Screen, link_id: links_mod.Id) ?[]const u8 {
+        return self.links.get(link_id);
     }
 
     /// Auto-URL detector lookup at a visible (row, col). Considers
@@ -4328,7 +4266,7 @@ pub const Screen = struct {
                 if (self.sink.on_pointer_shape) |f| f(self.sink.ctx, rest);
             },
             4 => self.handleOsc4(rest),
-            8 => self.handleOsc8(rest),
+            8 => links_mod.open(self, rest),
             99 => self.handleOsc99(rest),
             9 => {
                 // OSC 9 is two colliding extensions: ConEmu progress
@@ -4511,7 +4449,7 @@ pub const Screen = struct {
         if (self.ph_pending != null) self.flushPlaceholder();
         const total: u16 = @intCast(bytes.len);
         const link_id = self.current_link_id;
-        const flags: u8 = if (link_id != 0) cell_mod.FLAG_HAS_LINK else 0;
+        const flags = cell_mod.linkFlags(link_id);
         const style = self.cur_style;
         var i: u16 = 0;
         while (i < total) {
@@ -4543,7 +4481,7 @@ pub const Screen = struct {
                     .rune = bytes[i + k],
                     .style_ref = style,
                     .flags = flags,
-                    .reserved = link_id,
+                    .link_lo = @truncate(link_id),
                 };
             }
             ln.dirty = true;
@@ -4712,21 +4650,22 @@ pub const Screen = struct {
         // — `reflow.rechunk` already degrades such a pair to a narrow
         // cell at width 1, so this is the same rule applied at print.
         const has_cont = width == 2 and self.col + 1 < self.cols;
-        var flags: u8 = if (self.current_link_id != 0) cell_mod.FLAG_HAS_LINK else 0;
+        const link_flags = cell_mod.linkFlags(self.current_link_id);
+        var flags = link_flags;
         if (has_cont) flags |= cell_mod.FLAG_WIDE_LEFT; // is_wide_left
         ln.cells[self.col] = .{
             .rune = cp,
             .style_ref = if (has_cont) self.withoutSegments(self.cur_style, borders.group.right) else self.cur_style,
             .flags = flags,
-            .reserved = self.current_link_id,
+            .link_lo = @truncate(self.current_link_id),
         };
         if (has_cont) {
             // Continuation cell: empty rune, is_wide_cont flag.
             ln.cells[self.col + 1] = .{
                 .rune = 0,
                 .style_ref = self.withoutSegments(self.cur_style, borders.group.left),
-                .flags = cell_mod.FLAG_WIDE_CONT,
-                .reserved = self.current_link_id,
+                .flags = cell_mod.FLAG_WIDE_CONT | link_flags,
+                .link_lo = @truncate(self.current_link_id),
             };
         }
         ln.dirty = true;
@@ -5944,11 +5883,8 @@ fn prepareScrollFailureScreen(screen: *Screen, scenario: ScrollFailureScenario) 
         line.scaling = if (i % 2 == 0) .dwl else .single;
     }
     screen.appendCluster(2, 1, 0x0301);
-    const uri = try screen.allocator.dupe(u8, "https://scroll.test");
-    errdefer screen.allocator.free(uri);
-    try screen.links.put(1, uri);
-    screen.active[2].cells[0].flags |= cell_mod.FLAG_HAS_LINK;
-    screen.active[2].cells[0].reserved = 1;
+    try screen.links.restore(1, "https://scroll.test");
+    screen.active[2].cells[0].setLink(1);
 
     if (scenario == .full_ring) {
         for ("abcde") |rune| try pushScrollbackRune(screen, rune);
