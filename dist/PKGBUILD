@@ -30,9 +30,9 @@ arch=('x86_64')
 url='https://github.com/skerit/sketerm'
 license=('GPL-3.0-or-later')
 depends=(
-    'gtk4>=4.14'
-    'libadwaita>=1.4'
-    'glib2>=2.74'
+    'gtk4>=4.16'
+    'libadwaita>=1.5'
+    'glib2>=2.80'
     'freetype2'
     'harfbuzz'
     'libepoxy'

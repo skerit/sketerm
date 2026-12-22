@@ -65,7 +65,7 @@ own window. See [docs/mcp.md](docs/mcp.md).
 
 ## Install
 
-You need Zig 0.16 or 0.17 and the development packages for GTK 4.14+,
+You need Zig 0.16 or 0.17 and the development packages for GTK 4.16+,
 libadwaita, FreeType, HarfBuzz, Fontconfig, FriBidi, libepoxy and libvpx.
 
 ```bash

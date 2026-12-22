@@ -1125,7 +1125,7 @@ pub fn build(b: *std.Build) void {
 
     // GTK-free subset — `zig build test-core`. The full `test` step
     // above compiles the GUI, so on a host whose GTK is older than the
-    // GUI requires (Ubuntu 22.04 ships 4.6 against the 4.14 the GUI
+    // GUI requires (Ubuntu 22.04 ships 4.6 against the 4.16 the GUI
     // calls into) NOTHING is runnable, daemon logic included. This step
     // uses the same lean dependency set as `sketerm-mux` so the core is
     // always testable wherever the daemon itself builds.

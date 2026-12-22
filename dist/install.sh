@@ -34,9 +34,9 @@ source "$here/stage.sh"
 # The GUI calls into APIs that landed in these releases; below them it
 # does not compile at all (missing symbols, not deprecation warnings).
 # Bump these together with whatever new call made them necessary.
-GTK_MIN=4.14
-ADW_MIN=1.4
-GLIB_MIN=2.74
+GTK_MIN=4.16
+ADW_MIN=1.5
+GLIB_MIN=2.80
 ZIG_MIN=0.16.0
 ZIG_MAX=0.18.0
 CEF_INCLUDE=${CEF_INCLUDE:-/usr/include/cef}
@@ -130,7 +130,7 @@ as_root() {
     if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
 }
 
-# Sort-based ">=" so 4.9 does not compare above 4.14.
+# Sort-based ">=" so 4.9 does not compare above 4.16.
 version_ge() {
     [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]
 }
