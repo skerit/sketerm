@@ -24219,8 +24219,8 @@ is `zig fmt`-clean under 0.16.
 - Forwarded apps draw at most 60 frames per second (`Compositor.pace_frames`). Every frame
   callback was answered at once, and GTK redrew its blinking cursor up to 750 times a second; an
   assistant's viewer fell behind and read old pictures, which is why smoke-e2e's palette stage
-  failed one run in three. After it that stage failed once more in hundreds of rounds (typed text
-  on screen, list not redrawn), unexplained; it no longer waits for the picture.
+  failed one run in three. The rest of that lag was the rig's own: comparing two frames took 44 ms
+  in the dev build (`appdrive.countDiffPixels`, now 3 ms; release builds were always fast).
 - A client that alternates two buffers no longer shows old rows: the daemon copied only the
   damage of the last commit, not what the buffer missed before it (`BufferInfo.behind`).
 - Enter right after typing acts on the typed text in the command palette, the app switcher, Open
