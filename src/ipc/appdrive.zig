@@ -2583,7 +2583,7 @@ pub const App = struct {
     /// answers this connection's frames in arrival order and applies a
     /// seat intent as it reads it, so its reply to a later `.list`
     /// proves the intents reached the app.
-    fn awaitIntentsApplied(self: *App, timeout_ms: i64) Error!void {
+    pub fn awaitIntentsApplied(self: *App, timeout_ms: i64) Error!void {
         if (self.exited) return Error.NotConnected;
         self.conn.sendFrame(.list, "") catch return Error.NotConnected;
         self.allocator.free(try self.awaitReply(.welcome, timeout_ms));

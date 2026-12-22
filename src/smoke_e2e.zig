@@ -17165,7 +17165,20 @@ fn scrollbarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [
 
     // 1b. Another font size lays the grid out anew and brings a snapshot
     //     back from the daemon: the text being read must stay in place.
-    const reading = firstScrollLine(allocator, sock_path) orelse return "no filler line in the scrolled-back view";
+    //     The last line leaves the view early in the drag, so wait for its
+    //     end: the drag delivered, then the same top line for a second.
+    app.awaitIntentsApplied(10_000) catch return "the scrollbar drag was never delivered";
+    var reading: u32 = 0;
+    var same: u32 = 0;
+    var resting: u32 = 0;
+    while (same < 10) : (resting += 100) {
+        if (resting > 15_000) return "the dragged view never came to rest";
+        app.drain();
+        _ = c.usleep(100_000);
+        const top = firstScrollLine(allocator, sock_path) orelse 0;
+        same = if (top != 0 and top == reading) same + 1 else 0;
+        reading = top;
+    }
     for ([_][]const u8{ "ctrl+=", "ctrl+=", "ctrl+0" }) |key| {
         const was = gridSize(allocator, sock_path) orelse return "screen-info reported no grid size";
         app.pressKey(null, key) catch return "changing the font size failed";
