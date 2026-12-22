@@ -24,6 +24,11 @@ const no_first_run = "--no-first-run";
 /// Chromium's content-layer FedCM dialog controller, with NO value: it then selects nothing by itself.
 pub const fedcm_content_ui = "--use-fake-ui-for-fedcm";
 
+/// Chromium installs every extension listed under /usr/share/chromium/extensions into each new profile, from the
+/// web store: KDE's browser integration reads history and downloads and replaces functions in every page. An
+/// assistant's browser starts with this switch. Sketerm's own extensions are not Chromium's and keep working.
+pub const no_extensions = "--disable-extensions";
+
 /// Copy argv while reserving the helper's mandatory startup switches.
 pub fn withDefaults(argv: []const [*:0]const u8, features: [2][:0]u8, buf: *[64][*c]u8) [][*c]u8 {
     var n: usize = 0;

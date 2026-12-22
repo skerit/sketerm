@@ -72,6 +72,7 @@
 const std = @import("std");
 const repeat = @import("../util/repeat.zig").repeat;
 const reflect = @import("../util/reflect.zig");
+const cefargs = @import("../web/cefargs.zig");
 const diagnostic = @import("../web/diagnostic.zig");
 const c = @import("../c.zig").c;
 const platform = @import("../util/platform.zig");
@@ -2379,9 +2380,9 @@ pub const Engine = struct {
             return self.failStart("could not prepare the browser helper's environment");
         };
         defer child_env.deinit();
-        var argv: [13:null]?[*:0]const u8 = @splat(null);
+        var argv: [14:null]?[*:0]const u8 = @splat(null);
         var argc: usize = 0;
-        for ([_][*:0]const u8{ bin, "--socket", sock_z, "--cache-dir", cache_z }) |arg| {
+        for ([_][*:0]const u8{ bin, "--socket", sock_z, "--cache-dir", cache_z, cefargs.no_extensions }) |arg| {
             argv[argc] = arg;
             argc += 1;
         }

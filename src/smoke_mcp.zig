@@ -4858,6 +4858,9 @@ fn headfulAuditStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []con
         const replay = auditAwait(&srv, arena, 1, 20_000) orelse fail("headful audit: the replayed click never reached the page");
         failing += auditJudge(arena, std.fmt.allocPrint(arena, "{s}, replayed click", .{run.label}) catch run.label, .replay, replay);
         m.closeStdinWait();
+        // Only a host that lists some (KDE does) can fail this.
+        const extensions = std.fmt.allocPrintSentinel(arena, "{s}/sketerm/web-profiles/anon/Default/Extensions", .{rt}, 0) catch fail("extensions path");
+        if (c.access(extensions.ptr, c.F_OK) == 0) fail("headful audit: the assistant's browser installed the host's Chromium extensions");
     }
     if (failing > 0) {
         std.debug.print("smoke-mcp: headful audit: {d} must_match row(s) differ from headful Chromium (FAIL rows above)\n", .{failing});

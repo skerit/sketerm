@@ -11,6 +11,7 @@ const Daemon = dmod.Daemon;
 const Client = dmod.Client;
 const wallMs = @import("../util/clock.zig").wallMs;
 const webfindbin = @import("../web/findbin.zig");
+const cefargs = @import("../web/cefargs.zig");
 
 const daemon_web = @import("daemon_web.zig");
 const WebOpReq = daemon_web.WebOpReq;
@@ -223,7 +224,7 @@ pub fn handleWebEngineOpen(self: *Daemon, cl: *Client, r: WebOpReq) void {
             _ = c.dup2(devnull, 1);
             if (devnull > 2) _ = c.close(devnull);
         }
-        var argv: [10:null]?[*:0]const u8 = .{ bin, "--socket", sock_arg.ptr, "--cache-dir", cache_arg.ptr, "--linger-ms", linger_z[0..linger_arg.len :0].ptr, "--stream-dir", stream_arg.ptr, null };
+        var argv: [10:null]?[*:0]const u8 = .{ bin, "--socket", sock_arg.ptr, "--cache-dir", cache_arg.ptr, "--linger-ms", linger_z[0..linger_arg.len :0].ptr, "--stream-dir", stream_arg.ptr, cefargs.no_extensions };
         _ = c.execv(bin, @ptrCast(@constCast(&argv)));
         @import("../web/diagnostic.zig").Capture.execFailed();
         c._exit(127);

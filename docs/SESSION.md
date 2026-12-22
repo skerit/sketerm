@@ -24210,7 +24210,9 @@ is `zig fmt`-clean under 0.16.
   Listings still cannot show such names and now say how many they left out (`skipped_names`;
   the status line in the file manager). smoke-fs `rawNamesStage`.
 - Browser: canceling a download on another host in its last moment no longer leaves the file
-  in that host's temporary folder.
+  in that host's temporary folder. Assistants' browsers no longer install the Chromium
+  extensions the host lists: on KDE every new profile downloaded Plasma Integration, which
+  reads history and replaces functions in every page (`cefargs.no_extensions`).
 - Editor: a `.git` folder without a `HEAD` is no project (sandboxes leave an empty `/tmp/.git`).
 - Terminal titles and notifications are cleaned to valid UTF-8, and a long notification is cut
   between characters; GLib showed "[Invalid UTF-8]" instead of the message.

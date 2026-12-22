@@ -1109,6 +1109,25 @@ Everything else matched, including every automation marker, the
 `toString` scan in both realms, worker/iframe facts, devtools-detector's
 tricks, permissions, client hints, ClearKey and the storage quota.
 
+## Chromium's own extensions are off for assistants (found 2026-12-22)
+
+Chromium installs what `/usr/share/chromium/extensions/*.json` lists into
+every new profile, downloading it from the web store, and CEF asks nobody.
+KDE's `plasma-browser-integration` package lists its extension there: it
+reads history and downloads, talks to a desktop process, and its page
+script replaces `document.createElement` (and more) in every page. All 47
+fresh rig profiles on a KDE host had it, and so had the durable ones; the
+audit's `lie.native_scan` saw it once in about 40 rounds, because the
+download usually loses against a 12 s test.
+
+Both spawns of an assistant's helper (`webdrive.zig`,
+`daemon_webengine.zig`) therefore pass `cefargs.no_extensions`, which also
+keeps an installed one from loading. The engine's own component extensions
+(the PDF viewer) and sketerm's WebExtensions host are not affected. The
+GUI's helper does NOT pass it: there the host's extension is the user's
+own choice, and it gives KDE media controls for tabs. The audit stage
+fails when a profile has an `Extensions` directory.
+
 ## Real geometry for GUI views (`view_screen`, capability "view-screen")
 
 A windowless browser knows no screen: CEF asks the client for the view

@@ -446,7 +446,7 @@ fn buildCefArgv(argv: []const [*:0]const u8, features: [2][:0]u8, proxy: []const
             "--disable-setuid-sandbox",
             "--disable-background-networking",
             "--disable-component-update",
-            "--disable-extensions",
+            cefargs.no_extensions,
             "--disable-component-extensions-with-background-pages",
             "--disable-quic",
             "--disable-breakpad",

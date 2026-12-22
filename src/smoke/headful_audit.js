@@ -181,7 +181,7 @@ async function runAudit() {
     for (const [label, fn, name] of targets) {
       let s;
       try { s = ts.call(fn); } catch (e) { bad.push(label + ':threw'); continue; }
-      if (!NATIVE_RE.test(s)) bad.push(label);
+      if (!NATIVE_RE.test(s)) bad.push(label + ' ' + s.slice(0, 200));
       else if (!s.startsWith('function ' + name + '()') && typeof name === 'string' && !/^Symbol/.test(name) && fn.name === name) bad.push(label + ':name');
     }
     add('lie.native_scan', 'lies', bad.sort(), targets.length + ' functions scanned');
