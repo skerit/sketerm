@@ -24258,3 +24258,29 @@ is `zig fmt`-clean under 0.16.
   folder; a teardown that ran while it was still mounted could have deleted files on a share the
   app had open, and otherwise left an empty `a11y-w<pid>` folder behind for every app session.
   `Hub.deinit` waits for the unmount, at most a second; smoke-mux checks that no folder stays.
+
+## 2026-12-22: Preferences in one place, and lists that breathe
+
+- Lists and dialogs: a libadwaita patched to keep the desktop's GTK theme (Arch's
+  `libadwaita-without-adwaita`), or GTK_THEME, loads no stylesheet, and every margin of its rows,
+  pages, sheets and toasts goes with it: icons touched text, a toast had no background.
+  `src/ui/adwstyle.zig` adds only those distances, above the theme (GTK adds that at the SETTINGS
+  priority, not at THEME) and below the user's `gtk.css`. With libadwaita's own stylesheet it does
+  nothing. `zig build dev-gui` builds the GUI to look at such a change.
+- Preferences: the pages stand in a sidebar by their full names, with one search over all of them
+  (`src/ui/prefsshell.zig`); type anywhere, Escape empties the search and then closes. A Browser
+  page is new (search engine, where downloads go, popups, freeing hidden pages). A chosen value is
+  no longer cut to "Af…" by a long description. Shortcuts read "Shift+Ctrl+T", and one that was
+  taken from another action says from which. smoke-atspi drives the window by name and keyboard.
+- Browser: "ask where to save" applies without a restart (`winconfig.applyWebConfig` is the one
+  list of browser settings, at start and on a change).
+- The window's main menu acts on the pane again: a click on its button took the focus out of the
+  pane, which greyed out nearly every row, and after Escape typing went nowhere. smoke-split.
+- Files: the default column widths follow the interface font (`colfit.forText`); at 10 pt on a
+  133 dpi screen the Permissions column was cut off.
+- `confirm_close = always` asks about a tab with one shell without calling it split. The About
+  windows of the editor and the viewer show their own icon.
+- Rigs: a popup is also read over its own average colour when white finds nothing
+  (`ocr.Options.back`), which is what failed smoke-e2e's Batch Rename.
+- Packaging: the minimums are what the code calls: GTK 4.16, libadwaita 1.5, GLib 2.80. The
+  installer accepted older ones and the build then failed instead of falling back to the daemon.
