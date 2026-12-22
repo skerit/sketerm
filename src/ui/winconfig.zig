@@ -801,6 +801,22 @@ pub const ApplyOpts = struct {
     persist: bool = true,
 };
 
+/// Hand the browser its app-level settings: at start and on every change,
+/// so none of them can wait for a restart.
+pub fn applyWebConfig(cfg: *const Config) void {
+    const webface = @import("webface.zig");
+    webface.setMaxFps(cfg.browser_max_fps);
+    webface.setRouteDefaults(cfg.web_route, cfg.mux_tor_socks_endpoint);
+    webface.setDiscardMinutes(cfg.web_discard_minutes);
+    webface.setDownloadAsk(cfg.web_download_ask);
+    webface.setPopupPolicy(switch (cfg.web_popup_policy) {
+        .block_gestureless => .block_gestureless,
+        .allow => .allow,
+        .block_all => .block_all,
+    });
+    webface.setSearchEngine(cfg.web_search_engine);
+}
+
 /// Push a (possibly-mutated) Config into all live state. Called
 /// by the prefs dialog whenever the user changes anything; also
 /// persists the new values to disk so they survive restart.
@@ -830,15 +846,7 @@ pub fn applyConfigChangeOpts(self: *Window, new_cfg: *const Config, opts: ApplyO
     // Applies to the next hello (new or reconnecting connections).
     @import("../mux/client.zig").video_preference = self.config.app_video_codec;
     rebuildSymbolSpecs(self);
-    @import("webface.zig").setMaxFps(self.config.browser_max_fps);
-    @import("webface.zig").setRouteDefaults(self.config.web_route, self.config.mux_tor_socks_endpoint);
-    @import("webface.zig").setDiscardMinutes(self.config.web_discard_minutes);
-    @import("webface.zig").setPopupPolicy(switch (self.config.web_popup_policy) {
-        .block_gestureless => .block_gestureless,
-        .allow => .allow,
-        .block_all => .block_all,
-    });
-    @import("webface.zig").setSearchEngine(self.config.web_search_engine);
+    applyWebConfig(&self.config);
     @import("webface.zig").setFilterSubscriptions(self.allocator, self.config.filter_lists.items, self.config.filter_update_hours);
     // IM strategy is app-level; faces read it at construction time.
     @import("imhost.zig").setPreference(switch (self.config.input_method) {

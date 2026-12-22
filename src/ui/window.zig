@@ -721,18 +721,7 @@ pub const Window = struct {
         // the daemon's host-paste requests (wlapp.zig).
         @import("../mux/client.zig").app_viewer = true;
 
-        // Browser frame cap: app-level like the IM strategy below, and
-        // module-level in webface, which owns the one helper client.
-        @import("webface.zig").setMaxFps(self.config.browser_max_fps);
-        @import("webface.zig").setRouteDefaults(self.config.web_route, self.config.mux_tor_socks_endpoint);
-        @import("webface.zig").setDiscardMinutes(self.config.web_discard_minutes);
-        @import("webface.zig").setDownloadAsk(self.config.web_download_ask);
-        @import("webface.zig").setPopupPolicy(switch (self.config.web_popup_policy) {
-            .block_gestureless => .block_gestureless,
-            .allow => .allow,
-            .block_all => .block_all,
-        });
-        @import("webface.zig").setSearchEngine(self.config.web_search_engine);
+        winconfig_mod.applyWebConfig(&self.config);
         // Permission answers outlive the face that made them: the
         // daemon web store is where they go.
         @import("webface.zig").installStoreSiteSink(allocator);
