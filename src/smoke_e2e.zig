@@ -9832,9 +9832,21 @@ fn closeRenameFiles(app: *appdrive.App, child: RenameFilesChild) bool {
 /// hosted a browser tab also shuts its CEF helper down (gracefully,
 /// so the profile flushes), which can outlast the default.
 fn closeRenameFilesWithin(app: *appdrive.App, child: RenameFilesChild, exit_ms: i64) bool {
+    const t0 = clock.nowMs();
     app.closeWindow(child.win) catch return false;
     if (!waitWindowGone(app, child.win, 15_000)) {
-        _ = c.fprintf(platform.stderr(), "smoke-e2e: Files window %u stayed visible after close\n", child.win);
+        // Which side is late: the program, or this viewer's picture of it?
+        const exited = c.waitpid(child.pid, null, c.WNOHANG) == child.pid;
+        if (exited) renamefiles_pid = -1;
+        _ = c.fprintf(
+            platform.stderr(),
+            "smoke-e2e: Files window %u stayed visible after close (process %s, viewer %s)\n",
+            child.win,
+            if (exited) @as([*:0]const u8, "exited") else @as([*:0]const u8, "running"),
+            if (app.behind) @as([*:0]const u8, "behind") else @as([*:0]const u8, "current"),
+        );
+        if (waitWindowGone(app, child.win, 60_000))
+            _ = c.fprintf(platform.stderr(), "smoke-e2e: it went after %lld ms\n", @as(c_longlong, clock.nowMs() - t0));
         return false;
     }
     var status: c_int = 0;
@@ -10219,7 +10231,8 @@ fn filesReconnectStage(
         pumpFor(app, 500);
         const a = ocrCountScaled(allocator, app, child.win, "ALPHAROW", 2) orelse return "files reconnect: OCR unavailable";
         const b = ocrCountScaled(allocator, app, child.win, "BETAROW", 2) orelse return "files reconnect: OCR unavailable";
-        const g = ocrCountScaled(allocator, app, child.win, "GAMMAROW", 2) orelse return "files reconnect: OCR unavailable";
+        // Without its first letter: tesseract reads "cAMMAROW" at times.
+        const g = ocrCountScaled(allocator, app, child.win, "AMMAROW", 2) orelse return "files reconnect: OCR unavailable";
         last = .{ a, b, g };
         const refused = ocrCount(allocator, app, child.win, "in use") orelse 0;
         if (refused > 0) {
