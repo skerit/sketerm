@@ -73,6 +73,8 @@ pub const Listing = struct {
     path: []const u8 = "",
     entries: []Entry = &.{},
     truncated: bool = false,
+    /// Entries left out because their name is not UTF-8.
+    skipped_names: u32 = 0,
     /// The daemon could not register a filesystem watch for this
     /// view (kqueue descriptors / inotify slots exhausted): the
     /// entries are real, but no delta will ever update them. A fresh
@@ -224,6 +226,8 @@ pub const Reply = struct {
     entries: []Entry = &.{},
     more: bool = false,
     truncated: bool = false,
+    /// Entries of the listing left out because their name is not UTF-8.
+    skipped_names: u32 = 0,
     /// This live view holds NO filesystem watch, because the host ran
     /// out of watch capacity (kqueue descriptors, inotify slots). The
     /// rows are real; nothing will update them.
@@ -835,6 +839,7 @@ pub const Fs = struct {
             delete_src: bool = false,
             dial_tries: u32 = 0,
             attrs: []const u8 = "",
+            raw_names: bool = false,
             image_codecs: []const u8 = "",
             bound: u32 = 0,
             /// install: the destination mtime the caller last saw.
@@ -866,6 +871,7 @@ pub const Fs = struct {
                 out.path = a.dupe(u8, rep.path) catch return Error.OutOfMemory;
             if (rep.dev != 0) out.dev = rep.dev;
             if (rep.truncated) out.truncated = true;
+            out.skipped_names = @max(out.skipped_names, rep.skipped_names);
             if (rep.watch_limit) out.watch_limit = true;
             for (rep.entries) |e| {
                 entries.append(a, dupeEntry(a, e) catch return Error.OutOfMemory) catch
@@ -959,6 +965,13 @@ pub const Fs = struct {
     pub fn list(self: *Fs, path: []const u8) Error!Listing {
         const req = self.nextReq();
         try self.sendOp("list", req, .{ .path = path });
+        return self.collectListing(req);
+    }
+
+    /// `list` for copying: every entry, whatever bytes its name holds.
+    pub fn listRaw(self: *Fs, path: []const u8) Error!Listing {
+        const req = self.nextReq();
+        try self.sendOp("list", req, .{ .path = path, .raw_names = true });
         return self.collectListing(req);
     }
 

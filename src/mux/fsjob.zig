@@ -23,6 +23,7 @@ const fsserve = @import("fsserve.zig");
 const fsjournal = @import("fsjournal.zig");
 const crosscopy = @import("crosscopy.zig");
 const platform = @import("../util/platform.zig");
+const strz = @import("../util/strz.zig");
 const archive = @import("jobs/archive.zig");
 const copy = @import("jobs/copy.zig");
 const filetools = @import("jobs/filetools.zig");
@@ -260,7 +261,7 @@ const DurableState = struct {
     cancel_complete: bool = false,
     delete_started: bool = false,
     error_kind: Str(32) = .{},
-    message: Str(512) = .{},
+    message: Str(MESSAGE_MAX) = .{},
     defer_terminal: bool = false,
     terminal_event: Str(32 * 1024) = .{},
 };
@@ -293,7 +294,12 @@ pub fn emit(value: anytype) void {
     emitRaw(encoded);
 }
 
-pub fn emitError(msg: []const u8) u8 {
+/// The longest message a job reports; it may quote a file name.
+const MESSAGE_MAX = 512;
+
+pub fn emitError(raw: []const u8) u8 {
+    var buf: [MESSAGE_MAX]u8 = undefined;
+    const msg = strz.displayText(&buf, raw);
     durable_state.message.set(msg);
     emit(.{ .ev = "error", .message = msg });
     return 1;
@@ -308,7 +314,9 @@ pub const NO_GENERATOR_KIND = "no_generator";
 /// "unreachable" = a cross_copy side never answered the dial — the
 /// browser retries the same job through a different coordinator
 /// instead of burning resume attempts.
-pub fn emitErrorKind(kind: []const u8, msg: []const u8) u8 {
+pub fn emitErrorKind(kind: []const u8, raw: []const u8) u8 {
+    var buf: [MESSAGE_MAX]u8 = undefined;
+    const msg = strz.displayText(&buf, raw);
     durable_state.error_kind.set(kind);
     durable_state.message.set(msg);
     emit(.{ .ev = "error", .message = msg, .kind = kind });
@@ -390,7 +398,8 @@ pub const Progress = struct {
     file_dirty: bool = false,
 
     pub fn setFile(self: *Progress, path: []const u8) void {
-        const tail = if (path.len <= CURRENT_FILE_MAX) path else path[path.len - CURRENT_FILE_MAX ..];
+        var shown: [CURRENT_FILE_MAX]u8 = undefined;
+        const tail = strz.displayText(&shown, if (path.len <= CURRENT_FILE_MAX) path else path[path.len - CURRENT_FILE_MAX ..]);
         if (std.mem.eql(u8, self.file[0..self.file_len], tail)) return;
         @memcpy(self.file[0..tail.len], tail);
         self.file_len = tail.len;

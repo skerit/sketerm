@@ -2999,6 +2999,7 @@ pub const FsListing = struct {
     idx: usize = 0,
     dev: u64 = 0,
     truncated: bool = false,
+    skipped_names: u32 = 0,
     /// Live view whose snapshot boundary this listing participates in;
     /// null for plain lists from non-view clients.
     view: ?*FsView,

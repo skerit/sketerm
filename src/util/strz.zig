@@ -18,6 +18,33 @@ pub fn clipUtf8(s: []const u8, max: usize) []const u8 {
     return s[0..end];
 }
 
+/// Copy `s` into `buf`, at most its length, with '?' for every byte that is
+/// not UTF-8: a file name may hold any byte, text on screen may not.
+pub fn displayText(buf: []u8, s: []const u8) []const u8 {
+    const out = buf[0..@min(s.len, buf.len)];
+    @memcpy(out, s[0..out.len]);
+    var i: usize = 0;
+    while (i < out.len) {
+        const len = std.unicode.utf8ByteSequenceLength(out[i]) catch 1;
+        if (i + len <= out.len and std.unicode.utf8ValidateSlice(out[i..][0..len])) {
+            i += len;
+        } else {
+            out[i] = '?';
+            i += 1;
+        }
+    }
+    return out;
+}
+
+test "displayText keeps text and marks the bytes that are none" {
+    var buf: [16]u8 = undefined;
+    try t.expectEqualStrings("caf\u{e9}", displayText(&buf, "caf\u{e9}"));
+    try t.expectEqualStrings("caf?.txt", displayText(&buf, "caf\xe9.txt"));
+    try t.expectEqualStrings("??a?", displayText(&buf, "\x80\xffa\xe2"));
+    // A sequence the buffer cuts in two is no text either.
+    try t.expectEqualStrings("a??", displayText(buf[0..3], "a\u{20ac}"));
+}
+
 /// Membership of `needle` in an unsorted list of strings.
 pub fn contains(list: []const []const u8, needle: []const u8) bool {
     for (list) |s| {

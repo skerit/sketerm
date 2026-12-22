@@ -38,6 +38,7 @@ const cancelRequested = fsjob.cancelRequested;
 const sleepMs = fsjob.sleepMs;
 const Backoff = @import("../util/backoff.zig").Backoff;
 const nowMs = @import("../util/clock.zig").nowMs;
+const strz = @import("../util/strz.zig");
 
 fn connectHostFs(allocator: std.mem.Allocator, host: []const u8) !fsdrive.Fs {
     const conn = if (host.len == 0)
@@ -304,12 +305,13 @@ const CrossCopy = struct {
         var w = std.Io.Writer.fixed(&self.notice_buf);
         w.print(fmt, args) catch {};
         self.notice_len = w.buffered().len;
+        var shown: [@sizeOf(@FieldType(CrossCopy, "notice_buf"))]u8 = undefined;
         emit(.{
             .ev = "progress",
             .done = self.progress.done,
             .total = self.progress.total,
             .resumed_from = self.progress.resumed,
-            .message = self.notice_buf[0..self.notice_len],
+            .message = strz.displayText(&shown, self.notice_buf[0..self.notice_len]),
             .files_done = self.progress.entries_done,
             .files_total = self.progress.entries_total,
         });
@@ -770,7 +772,7 @@ const CrossCopy = struct {
 
     fn listSide(self: *CrossCopy, side: Side, path: []const u8) ?fsdrive.Listing {
         while (true) {
-            return self.fsOf(side).list(path) catch |err| {
+            return self.fsOf(side).listRaw(path) catch |err| {
                 if (!self.recoverOrFail(side, "list", path, err)) return null;
                 continue;
             };

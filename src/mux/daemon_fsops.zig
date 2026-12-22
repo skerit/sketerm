@@ -145,6 +145,9 @@ pub const FsOpReq = struct {
     /// Comma-separated extended-attribute names to include with
     /// every entry (listings, stat and deltas).
     attrs: []const u8 = "",
+    /// list: also entries whose name is not UTF-8, for a client that
+    /// copies the directory. Without it the reply counts them.
+    raw_names: bool = false,
     /// Preferred image transport codecs supported by the receiver.
     image_codecs: []const u8 = "",
     /// preview: longest side to render at (0 = the legacy 512 px tier;
@@ -394,7 +397,7 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
         else for (self.fs_views.items) |v| {
             if (v.client == cl and !v.gone and std.mem.eql(u8, v.path, r.path)) break v;
         } else null;
-        _ = fsStartListing(self, cl, r.req, if (view) |v| v.path else r.path, r.attrs, view);
+        _ = fsStartListing(self, cl, r.req, if (view) |v| v.path else r.path, r.attrs, if (r.raw_names) .any else .utf8, view);
     } else if (std.mem.eql(u8, r.op, "stat")) {
         fsStat(self, cl, r);
     } else if (std.mem.eql(u8, r.op, "read")) {
@@ -863,7 +866,7 @@ pub fn fsOpenView(self: *Daemon, cl: *Client, r: FsOpReq) void {
     };
     // Listing failure (dir vanished between checks) → the open as
     // a whole failed; the view must not linger daemon-side.
-    if (!fsStartListing(self, cl, r.req, canon, r.attrs, view))
+    if (!fsStartListing(self, cl, r.req, canon, r.attrs, .utf8, view))
         dropFsViewAt(self, self.fs_views.items.len - 1);
 }
 
@@ -1024,13 +1027,13 @@ const LISTING_WATERMARK: usize = 1 << 20;
 /// chunk run (`more:true` until the last) every client already
 /// accumulates. `view` non-null schedules async child counts after
 /// the listing, delivered as upsert deltas on that view.
-pub fn fsStartListing(self: *Daemon, cl: *Client, req: u32, dir_path: []const u8, attr_spec: []const u8, view: ?*FsView) bool {
+pub fn fsStartListing(self: *Daemon, cl: *Client, req: u32, dir_path: []const u8, attr_spec: []const u8, rule: fsserve.NameRule, view: ?*FsView) bool {
     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
     // The REASON travels: "cannot open directory" made a permission
     // denial and a vanished directory indistinguishable, and a
     // client cannot report what it was never told.
     var why: []const u8 = "";
-    const names = fsserve.readNames(arena_state.allocator(), dir_path, fsserve.MAX_ENTRIES, &why) catch {
+    const names = fsserve.readNames(arena_state.allocator(), dir_path, fsserve.MAX_ENTRIES, rule, &why) catch {
         arena_state.deinit();
         fsReplyErr(cl, req, if (why.len > 0) why else "cannot open directory");
         return false;
@@ -1073,6 +1076,7 @@ pub fn fsStartListing(self: *Daemon, cl: *Client, req: u32, dir_path: []const u8
         .attrs = attrs_owned,
         .names = names.names,
         .truncated = names.truncated,
+        .skipped_names = names.skipped,
         .dev = dev,
         .view = view,
     };
@@ -1142,6 +1146,7 @@ fn pumpListing(self: *Daemon, listing: *dmod.FsListing) bool {
                     .entries = chunk.items,
                     .more = !last,
                     .truncated = listing.truncated,
+                    .skipped_names = listing.skipped_names,
                     .watch_limit = fsViewWatchLimited(self, listing.view),
                 });
             }

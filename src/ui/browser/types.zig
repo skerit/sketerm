@@ -311,6 +311,8 @@ pub const Dir = struct {
     /// silently. Rides the DIR (like `load_error`) so every render
     /// keeps saying it; a refresh re-reads and re-answers it.
     watch_limit: bool = false,
+    /// Entries the listing left out because their name is not UTF-8.
+    skipped_names: u32 = 0,
     /// Why the last listing of this directory was refused (owned), or
     /// null. It rides the DIR so it dies with it, and so every render
     /// keeps saying it: a status-bar line alone is erased by the next

@@ -1474,7 +1474,7 @@ const TOOL_DECLS = [_]ToolDef{
         .input_schema =
         \\{"type":"object","properties":{"path":{"type":"string","description":"Absolute directory path"}},"required":["path"]}
         ,
-        .output_schema = "{\"type\":\"object\",\"properties\":{" ++ "\"path\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"},\"entries\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}" ++ "},\"required\":[\"path\",\"count\",\"truncated\",\"entries\"]}",
+        .output_schema = "{\"type\":\"object\",\"properties\":{" ++ "\"path\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"},\"skipped_names\":{\"type\":\"integer\"},\"entries\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}" ++ "},\"required\":[\"path\",\"count\",\"truncated\",\"entries\"]}",
     },
     .{
         .name = "file_stat",

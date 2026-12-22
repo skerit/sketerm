@@ -323,10 +323,12 @@ fn fileList(arena: std.mem.Allocator, fs: *fsdrive.Fs, args: std.json.Value) ![]
     try res.fact("path", l.path);
     try res.fact("count", l.entries.len);
     try res.fact("truncated", l.truncated);
+    if (l.skipped_names > 0) try res.fact("skipped_names", l.skipped_names);
     try res.raw("entries", entries.written());
     try res.textf("{s}: {d} entries{s}", .{
         l.path, l.entries.len, if (l.truncated) " (TRUNCATED at the listing cap)" else "",
     });
+    if (l.skipped_names > 0) try res.textf("{d} more not listed: their names are not valid UTF-8 (`ls -b` shows them)", .{l.skipped_names});
     if (l.entries.len > 0) try res.section("entries", table.written());
     return res.finish();
 }

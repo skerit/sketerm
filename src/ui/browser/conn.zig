@@ -1367,6 +1367,7 @@ fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{Mutati
         // directory that got its watch back would keep claiming it
         // is stale forever.
         p.dir.watch_limit = rep.watch_limit;
+        p.dir.skipped_names = rep.skipped_names;
 
         if (p.op == .list) {
             // Refresh of a live directory: the rows on screen stay

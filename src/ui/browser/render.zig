@@ -219,12 +219,18 @@ pub fn renderTab(self: *BrowserView, tab: *BTab) void {
     // A clean repository says so; a directory outside one says
     // nothing at all.
     var git_buf: [240]u8 = undefined;
-    const gnote = self.gitSummaryNote(tab, &git_buf);
+    const git_note = self.gitSummaryNote(tab, &git_buf);
+    // Files that are there and have no row must not go unmentioned.
+    var gnote_buf: [320]u8 = undefined;
+    const gnote = if (tab.root.skipped_names == 0)
+        git_note
+    else
+        std.fmt.bufPrint(&gnote_buf, ", {d} not shown: name is not valid UTF-8{s}", .{ tab.root.skipped_names, git_note }) catch git_note;
     // What is on screen is real, but nothing will update it: the host
     // could not register a watch for this directory. Said on every
     // render (a status message would erase it) and right next to the
     // count, which is the figure it qualifies.
-    var tail_buf: [360]u8 = undefined;
+    var tail_buf: [440]u8 = undefined;
     const tail: []const u8 = if (!tab.root.watch_limit)
         gnote
     else

@@ -406,9 +406,7 @@ fn sizeTree(allocator: std.mem.Allocator, dir_path: []const u8, total: *u64, fil
     stampEntry(hash, dir_path, "dir", 0, @intCast(dir_st.st_mode & 0o7777), fsserve.mtimeNs(&dir_st), fsserve.ctimeNs(&dir_st), @intCast(dir_st.st_dev), @intCast(dir_st.st_ino), "");
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    const l = fsserve.listDir(arena_state.allocator(), dir_path, fsserve.MAX_ENTRIES) catch return false;
-    if (l.truncated) return false;
-    for (l.entries) |e| {
+    for (fsserve.listWhole(arena_state.allocator(), dir_path) catch return false) |e| {
         var buf: [4096]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
         w.print("{s}/{s}", .{ dir_path, e.name }) catch return false;
@@ -458,11 +456,10 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    const l = fsserve.listDir(arena_state.allocator(), src_dir, fsserve.MAX_ENTRIES) catch
-        return .{ .err = "cannot list source dir" };
-    if (l.truncated) return .{ .err = "source directory listing truncated" };
+    const entries = fsserve.listWhole(arena_state.allocator(), src_dir) catch
+        return .{ .err = "cannot list source dir completely" };
 
-    for (l.entries) |e| {
+    for (entries) |e| {
         var sbuf: [4096]u8 = undefined;
         var sw = std.Io.Writer.fixed(&sbuf);
         sw.print("{s}/{s}", .{ src_dir, e.name }) catch return .{ .err = "path too long" };

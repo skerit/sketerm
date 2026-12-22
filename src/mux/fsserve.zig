@@ -454,18 +454,51 @@ pub fn listDirAttrsWhy(
     return .{ .entries = entries.items, .truncated = truncated };
 }
 
+/// Every entry of a directory, for a job that must not miss one: names of
+/// any bytes, and an error where `listDir` leaves something out (more than
+/// `MAX_ENTRIES`, or an entry that is there and cannot be looked at).
+pub fn listWhole(arena: std.mem.Allocator, dir_path: []const u8) error{ OpenFailed, Incomplete }![]Entry {
+    var why: []const u8 = "";
+    const names = try readNames(arena, dir_path, MAX_ENTRIES, .any, &why);
+    if (names.truncated) return error.Incomplete;
+    var entries: std.ArrayList(Entry) = .empty;
+    for (names.names) |name| {
+        const e = statEntryAttrs(arena, dir_path, name, &.{}, false) orelse {
+            if (vanished(dir_path, name)) continue;
+            return error.Incomplete;
+        };
+        entries.append(arena, e) catch return error.Incomplete;
+    }
+    sortEntries(entries.items);
+    return entries.items;
+}
+
+fn vanished(dir_path: []const u8, name: []const u8) bool {
+    var z: [4096]u8 = undefined;
+    var st: c.struct_stat = undefined;
+    const rc = c.lstat(joinZ(&z, dir_path, name) catch return false, &st);
+    return rc != 0 and std.posix.errno(rc) == .NOENT;
+}
+
 pub const Names = struct {
     names: [][]u8,
     truncated: bool,
+    /// Names left out because they are not UTF-8.
+    skipped: u32 = 0,
 };
+
+/// A file name may hold any byte. `utf8` leaves out the names that are no
+/// text, for a reader that shows them; `any` is for one that copies.
+pub const NameRule = enum { utf8, any };
 
 /// Just the entry NAMES of a directory, sorted case-insensitively —
 /// the cheap first phase of an incremental listing: one readdir pass,
-/// no stats. Same filters as listDir (".", "..", non-UTF-8 skipped).
+/// no stats.
 pub fn readNames(
     arena: std.mem.Allocator,
     dir_path: []const u8,
     max: usize,
+    rule: NameRule,
     why: *[]const u8,
 ) error{OpenFailed}!Names {
     var z_buf: [4096]u8 = undefined;
@@ -479,25 +512,35 @@ pub fn readNames(
     };
     defer _ = c.closedir(dir);
     var names: std.ArrayList([]u8) = .empty;
+    var skipped: u32 = 0;
     var truncated = false;
     while (c.readdir(dir)) |de| {
         const name = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
         if (name.len == 0) continue;
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        if (!std.unicode.utf8ValidateSlice(name)) continue;
+        if (rule == .utf8 and !std.unicode.utf8ValidateSlice(name)) {
+            skipped += 1;
+            continue;
+        }
         if (names.items.len >= max) {
             truncated = true;
             break;
         }
-        const owned = arena.dupe(u8, name) catch break;
-        names.append(arena, owned) catch break;
+        const owned = arena.dupe(u8, name) catch {
+            truncated = true;
+            break;
+        };
+        names.append(arena, owned) catch {
+            truncated = true;
+            break;
+        };
     }
     std.mem.sort([]u8, names.items, {}, struct {
         fn lt(_: void, a: []u8, b: []u8) bool {
             return std.ascii.lessThanIgnoreCase(a, b);
         }
     }.lt);
-    return .{ .names = names.items, .truncated = truncated };
+    return .{ .names = names.items, .truncated = truncated, .skipped = skipped };
 }
 
 pub fn sortEntries(entries: []Entry) void {
@@ -1222,15 +1265,41 @@ test "readNames: sorted cheap phase with the same filters" {
     var z: [4096]u8 = undefined;
     _ = c.mkdir(try joinZ(&z, dir, "sub"), 0o755);
     var why: []const u8 = "";
-    const n = try readNames(arena, dir, MAX_ENTRIES, &why);
+    const n = try readNames(arena, dir, MAX_ENTRIES, .utf8, &why);
     try std.testing.expectEqual(@as(usize, 3), n.names.len);
     try std.testing.expect(!n.truncated);
     try std.testing.expectEqualStrings("alpha.txt", n.names[0]);
     try std.testing.expectEqualStrings("Beta.txt", n.names[1]);
     try std.testing.expectEqualStrings("sub", n.names[2]);
-    const capped = try readNames(arena, dir, 2, &why);
+    const capped = try readNames(arena, dir, 2, .utf8, &why);
     try std.testing.expect(capped.truncated);
     try std.testing.expectEqual(@as(usize, 2), capped.names.len);
+}
+
+test "a name that is not UTF-8 is counted where it is left out, and there for a job" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const td = pathz.TempDir.make("fsserve") orelse return error.SkipZigTest;
+    defer td.remove();
+    const dir = td.path();
+    try touch(dir, "plain.txt", "");
+    // Some filesystems (APFS) refuse such a name.
+    touch(dir, "caf\xe9.txt", "1234") catch return error.SkipZigTest;
+    var why: []const u8 = "";
+    const shown = try readNames(arena, dir, MAX_ENTRIES, .utf8, &why);
+    try std.testing.expectEqual(@as(usize, 1), shown.names.len);
+    try std.testing.expectEqual(@as(u32, 1), shown.skipped);
+    const whole = try listWhole(arena, dir);
+    try std.testing.expectEqual(@as(usize, 2), whole.len);
+    try std.testing.expectEqualStrings("caf\xe9.txt", whole[0].name);
+    try std.testing.expectEqual(@as(u64, 4), whole[0].size);
+    // A folder that can be read but not entered lists names it cannot stat.
+    if (c.geteuid() == 0) return;
+    var z: [4096]u8 = undefined;
+    _ = c.chmod(try pathz.pathZ(&z, dir), 0o400);
+    defer _ = c.chmod(pathz.pathZ(&z, dir) catch unreachable, 0o700);
+    try std.testing.expectError(error.Incomplete, listWhole(arena, dir));
 }
 
 test "listDir: entry cap sets truncated" {

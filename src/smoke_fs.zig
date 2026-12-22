@@ -3140,6 +3140,43 @@ fn writeScript(path: [:0]const u8, body: []const u8) void {
     if (c.chmod(path.ptr, 0o755) != 0) fail("chmod fake-ssh");
 }
 
+/// Names that are not UTF-8 (an old Latin-1 archive): a listing says how
+/// many it left out, and a copy or move takes them along byte for byte.
+fn rawNamesStage(fs: *fsdrive.Fs, dir: []const u8) void {
+    const names = [_][]const u8{ "plain.txt", "caf\xe9.txt", "sub/na\xefve.txt", "s\xfcb/deep.txt" };
+    var buf: [3][512]u8 = undefined;
+    const src = std.fmt.bufPrint(&buf[0], "{s}/raw-names", .{dir}) catch unreachable;
+    mkdirAt(src);
+    for ([_][]const u8{ "sub", "s\xfcb" }) |sub| mkdirAt(std.fmt.bufPrint(&buf[1], "{s}/{s}", .{ src, sub }) catch unreachable);
+    for (names) |name| writeFile(std.fmt.bufPrint(&buf[1], "{s}/{s}", .{ src, name }) catch unreachable, name);
+
+    var shown = fs.list(src) catch failErr("raw names: list", fs.lastErr());
+    defer shown.deinit();
+    if (shown.entries.len != 2 or shown.skipped_names != 2) fail("raw names: the listing did not say what it left out");
+
+    const arrived = struct {
+        fn check(root: []const u8, comptime what: []const u8) void {
+            var path: [512]u8 = undefined;
+            for (names) |name| expectText(std.fmt.bufPrint(&path, "{s}/{s}", .{ root, name }) catch unreachable, name, "raw names: " ++ what);
+        }
+    }.check;
+    const copied = std.fmt.bufPrint(&buf[1], "{s}/raw-names-copy", .{dir}) catch unreachable;
+    const job = fs.startCopy(src, copied, .{}) catch failErr("raw names: start copy", fs.lastErr());
+    const res = collectJob(fs, job, 60_000);
+    if (!res.is("done")) failErr("raw names: copy", res.messageText());
+    arrived(copied, "copy");
+
+    // Another filesystem, so the move is a copy and a verified delete.
+    const moved = std.fmt.bufPrint(&buf[2], "/dev/shm/sketerm-smoke-fs-raw-{d}", .{c.getpid()}) catch unreachable;
+    defer pathz.removeTree(moved);
+    const move = fs.startCrossCopy("", src, "", moved, .{ .resumable = true, .client_token = "raw-names", .delete_src = true, .no_replace = true }) catch
+        failErr("raw names: start move", fs.lastErr());
+    const move_res = collectJob(fs, move, 60_000);
+    if (!move_res.is("done")) failErr("raw names: move", move_res.messageText());
+    arrived(moved, "move");
+    if (exists(src)) fail("raw names: the move left its source");
+}
+
 /// Both stages of the cross-host copy: a clean one, then one whose
 /// source link dies partway. `sock_src` is the source host's daemon;
 /// `dst_runtime` is the runtime dir whose mux.sock is the destination
@@ -3393,6 +3430,8 @@ fn crossStage(
             } else |_| {}
         }
     }
+
+    if (@import("builtin").os.tag == .linux) rawNamesStage(&fs, src_dir);
 
     // ── clean cross-host copy ──────────────────────────────────
     _ = c.setenv("SKETERM_SSH", ssh_ok.ptr, 1);
