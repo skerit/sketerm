@@ -348,7 +348,7 @@ fn paletteRun(ctx: *Ctx, label: []const u8) ?[]const u8 {
     // The chord a user presses, from the focused editor canvas.
     app.pressKey(null, "ctrl+shift+p") catch return "injecting ctrl+shift+p failed";
     if (!app.waitChangeSince(win_id, &ref, 15_000, 0.01, null)) return "ctrl+shift+p did not open the command palette";
-    return paletteQuery(ctx.allocator, app, win_id, win_id, label, label);
+    return paletteQuery(app, win_id, win_id, label);
 }
 
 /// A focus grab can precede mapping, when GTK still drops keystrokes.
@@ -380,31 +380,17 @@ pub fn waitEntry(app: *appdrive.App, kind: []const u8, query: ?[]const u8, title
     return false;
 }
 
-/// Type `label` into the command palette open in `win_id`, wait until
-/// the list is FILTERED to it, and press Return. `kbd` is the keyboard
-/// target (null = the seat's current one). Shared by every stage that
-/// drives the palette, so the waits below exist once.
-pub fn paletteQuery(allocator: std.mem.Allocator, app: *appdrive.App, kbd: ?u32, win_id: u32, label: []const u8, title: []const u8) ?[]const u8 {
-    if (!platform.is_macos and !waitEntry(app, "palette", "", "")) return "palette entry was not ready for keyboard input";
-    _ = app.waitVisualSettle(win_id, 600, 8_000, 0.0005, null);
-    var ref2 = app.frameRef(win_id, true) orelse return "no pre-typing palette frame";
-    defer ref2.deinit(allocator);
-    // Wait for the FILTERED list, not the echoed text: GtkSearchEntry
-    // runs the search after a delay, and a Return before it lands runs
-    // the unfiltered top row. Emptying all but one of the visible rows
-    // repaints several percent of the window; the echoed query alone is
-    // a fraction of one.
-    const FILTERED: f64 = 1.0;
-    app.typeText(kbd, label) catch return "typing the palette query failed";
-    if (!app.waitChangeSince(win_id, &ref2, 8_000, FILTERED, null)) {
-        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-palette-FAIL.png");
-        return "the palette never filtered down to the typed query (zig-out/smoke-e2e-palette-FAIL.png)";
-    }
+/// Type `label` into the command palette open in `win_id` and press
+/// Return at once, as somebody who knows the command does: the palette
+/// must act on what was typed, not on the list from before it. `kbd` is
+/// the keyboard target (null = the seat's current one). What ran is the
+/// caller's to check. Shared by every stage that drives the palette.
+pub fn paletteQuery(app: *appdrive.App, kbd: ?u32, win_id: u32, label: []const u8) ?[]const u8 {
     if (platform.is_macos) {
         // The GTK preload is Linux-only.
-        _ = app.waitVisualSettle(win_id, 1_000, 8_000, 0.002, null);
-        _ = app.waitFrameAfter(win_id, app.frameCount(win_id), 3_000);
-    } else if (!waitEntry(app, "palette", label, title)) return "palette did not select the requested command";
+        _ = app.waitVisualSettle(win_id, 600, 8_000, 0.0005, null);
+    } else if (!waitEntry(app, "palette", "", "")) return "palette entry was not ready for keyboard input";
+    app.typeText(kbd, label) catch return "typing the palette query failed";
     app.pressKey(kbd, "return") catch return "injecting return into the palette failed";
     _ = app.waitIdle(300, 5_000);
     return null;

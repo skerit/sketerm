@@ -56,6 +56,13 @@ const List = struct {
     /// Wall-clock ms at the last refresh, so every row in one list ages
     /// against the same instant.
     now_ms: i64 = 0,
+    /// The history search the listed rows answer, or will once `waiting`
+    /// replies are in.
+    asked: std.ArrayList(u8) = .empty,
+    waiting: u32 = 0,
+    /// Enter was pressed before the answer to `asked` arrived: open its
+    /// first page when it does.
+    open_first: bool = false,
 
     fn liveFace(self: *List) ?*WebFace {
         const pane = self.pane orelse return null;
@@ -200,6 +207,7 @@ fn onDestroy(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
     // The store's async replies resolve through `self`; this is the
     // single choke point its contract asks for.
     webstore.cancelFor(@ptrCast(self));
+    self.asked.deinit(self.allocator);
     self.allocator.destroy(self);
 }
 
@@ -223,14 +231,29 @@ fn onSearchChanged(_: *c.GtkSearchEntry, user: ?*anyopaque) callconv(.c) void {
         // Server-side ranking: re-query rather than filter what is
         // already listed, or a match outside the first page never
         // shows up.
-        .history => refresh(self),
+        .history => {
+            // Asked already when Enter came before this delayed signal.
+            if (std.mem.eql(u8, self.asked.items, cast.editableText(self.search))) return;
+            self.open_first = false;
+            refresh(self);
+        },
         .bookmarks => c.gtk_list_box_invalidate_filter(@ptrCast(self.listbox)),
     }
 }
 
-/// Enter in the search box opens the first visible row.
+/// Enter in the search box opens the first visible row, or for history
+/// the first page of the answer still on its way.
 fn onSearchActivate(_: *c.GtkSearchEntry, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(List, user);
+    if (self.kind == .history) {
+        if (!std.mem.eql(u8, self.asked.items, cast.editableText(self.search))) refresh(self);
+        self.open_first = self.waiting > 0;
+        if (self.open_first) return;
+    }
+    openFirst(self);
+}
+
+fn openFirst(self: *List) void {
     var i: c_int = 0;
     while (c.gtk_list_box_get_row_at_index(@ptrCast(self.listbox), i)) |row| : (i += 1) {
         if (self.kind == .bookmarks and filterRow(@ptrCast(row), @ptrCast(self)) == 0) continue;
@@ -253,8 +276,12 @@ fn refresh(self: *List) void {
     self.now_ms = wallMs();
     const ok = switch (self.kind) {
         .history => blk: {
-            const q = std.mem.span(c.gtk_editable_get_text(@ptrCast(self.search)));
-            break :blk webstore.historyQuery(self.allocator, q, 200, @ptrCast(self), &onHits);
+            const q = cast.editableText(self.search);
+            self.asked.clearRetainingCapacity();
+            self.asked.appendSlice(self.allocator, q) catch break :blk false;
+            const sent = webstore.historyQuery(self.allocator, q, 200, @ptrCast(self), &onHits);
+            if (sent) self.waiting += 1;
+            break :blk sent;
         },
         .bookmarks => webstore.bookmarkList(self.allocator, @ptrCast(self), &onBookmarks),
     };
@@ -266,7 +293,9 @@ fn refresh(self: *List) void {
 
 fn onHits(ctx: ?*anyopaque, ok: bool, payload: []const u8) void {
     const self = cast.userData(List, ctx);
+    self.waiting -|= 1;
     if (!ok) {
+        self.open_first = false;
         self.setStatus("The web store connection dropped.");
         return;
     }
@@ -289,6 +318,10 @@ fn onHits(ctx: ?*anyopaque, ok: bool, payload: []const u8) void {
             if (hits.len == 200) " (best matches)" else "",
         }, 0) catch "";
     self.setStatus(msg.ptr);
+    if (self.open_first and self.waiting == 0) {
+        self.open_first = false;
+        openFirst(self);
+    }
 }
 
 fn onBookmarks(ctx: ?*anyopaque, ok: bool, payload: []const u8) void {

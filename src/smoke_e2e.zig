@@ -1400,6 +1400,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         teardown();
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_E2E_PALETTE_ONLY")) |rounds| {
+        const app = drive orelse return fail("the palette stage needs the display session driver");
+        const n = std.fmt.parseInt(u32, std.mem.span(rounds), 10) catch 1;
+        for (0..n) |_| if (commandPaletteStage(allocator, app, sock_path)) |why| return failMsg(why);
+        say("command palette: typing 'tab' ranked New Tab top, and Enter ran it");
+        teardown();
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_E2E_SCROLLBACK_ONLY") != null) {
         const app = drive orelse return fail("the scrollback stages need the display session driver");
         if (copyModeStage(allocator, app, sock_path)) |why| return failMsg(why);
@@ -2912,15 +2920,14 @@ fn commandPaletteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_pa
     allocator.free(opened);
     if (!app.waitChangeSince(win_id, &ref, 15_000, 0.01, null))
         return "the command palette did not open";
-    // Type the query, wait for the FILTERED list (the palette narrows
-    // ~80 rows to a handful; the search runs after a delay, and a Return
-    // before it lands runs the unfiltered top row) and press Return.
+    // Type the query and press Return at once: GTK's search signal waits
+    // 150 ms, and the palette used to run the unfiltered top row.
     // One palette driver, shared with the editor-languages stage. Aimed
     // at the palette's window, not the seat's last target: a small
     // toplevel an earlier stage left mapped had taken the keyboard.
     // No screenshot on the happy path: the verdict below is behavioural,
     // and the failure branch keeps a frame.
-    if (editorlang_stage.paletteQuery(allocator, app, win_id, win_id, "tab", "New Tab")) |why| return why;
+    if (editorlang_stage.paletteQuery(app, win_id, win_id, "tab")) |why| return why;
 
     // This check is self-validating, which is why it is the one that
     // matters: with an EMPTY entry the top row is the catalogue's first,
@@ -6700,7 +6707,7 @@ fn webManagersStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
         return "command_palette action roundtrip failed";
     allocator.free(opened);
     if (!app.waitChangeSince(win_id, &ref, 15_000, 0.01, null)) return "the command palette did not open";
-    if (editorlang_stage.paletteQuery(allocator, app, win_id, win_id, "filter lists", "Filter Lists (Web)")) |why| return why;
+    if (editorlang_stage.paletteQuery(app, win_id, win_id, "filter lists")) |why| return why;
 
     // The manager is its own toplevel.
     var mgr_id: ?u32 = null;
@@ -6903,7 +6910,7 @@ fn openMotionTrainer(allocator: std.mem.Allocator, app: *appdrive.App, sock_path
         return "command_palette action roundtrip failed";
     allocator.free(opened);
     if (!app.waitChangeSince(main_id, &ref, 15_000, 0.01, null)) return "the command palette did not open";
-    if (editorlang_stage.paletteQuery(allocator, app, main_id, main_id, "record motion", "Record Motion Pack")) |why| return why;
+    if (editorlang_stage.paletteQuery(app, main_id, main_id, "record motion")) |why| return why;
     out.* = waitTitled(app, "Record Motion Pack", 15_000) orelse return "the palette's Record Motion Pack row did not open the trainer";
     _ = app.waitIdle(300, 5_000);
     app.focusWindow(out.*) catch return "activating the trainer failed";

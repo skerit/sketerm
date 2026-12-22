@@ -332,7 +332,9 @@ pub fn open(win: *Window) void {
     c.adw_window_set_content(@ptrCast(window), toolbar);
 
     _ = c.g_signal_connect_data(window, "destroy", @ptrCast(&onDestroy), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-    _ = c.g_signal_connect_data(search, "search-changed", @ptrCast(&onSearchChanged), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+    // "changed", not the delayed "search-changed": Enter acts on the list
+    // for what was typed.
+    _ = c.g_signal_connect_data(search, "changed", @ptrCast(&onSearchChanged), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
     _ = c.g_signal_connect_data(refresh_button, "clicked", @ptrCast(&onRefreshClicked), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
     const keys = c.gtk_event_controller_key_new().?;
     c.gtk_event_controller_set_propagation_phase(@ptrCast(keys), c.GTK_PHASE_CAPTURE);
@@ -975,7 +977,7 @@ fn selectOnly(self: *Switcher, entry: *Entry) void {
     c.gtk_list_box_select_row(@ptrCast(list), @ptrCast(entry.row));
 }
 
-fn onSearchChanged(_: *c.GtkSearchEntry, user: ?*anyopaque) callconv(.c) void {
+fn onSearchChanged(_: *c.GtkEditable, user: ?*anyopaque) callconv(.c) void {
     applySearch(cast.userData(Switcher, user), null);
 }
 

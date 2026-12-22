@@ -243,10 +243,12 @@ pub fn open(window: *Window) !void {
     ctx.model.view_ctx = @ptrCast(ctx);
     ctx.model.on_changed = &onRanked;
 
-    // Search filter.
+    // Search filter. "changed", not "search-changed": that one waits
+    // 150 ms after the last key, and an Enter typed before it ran the top
+    // row of the previous list.
     _ = c.g_signal_connect_data(
         search,
-        "search-changed",
+        "changed",
         @ptrCast(&onSearchChanged),
         @ptrCast(ctx),
         null,
@@ -470,7 +472,7 @@ fn pageStillThere(win: *Window, page: *c.AdwTabPage) bool {
 
 // ── ranking → widgets ─────────────────────────────────────────────
 
-fn onSearchChanged(entry: *c.GtkSearchEntry, user: ?*anyopaque) callconv(.c) void {
+fn onSearchChanged(entry: *c.GtkEditable, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(Ctx, user);
     ctx.model.setQuery(cast.editableText(entry));
 }

@@ -279,7 +279,9 @@ fn buildFileInfo(ctx: *Ctx, anchor: *c.GtkWidget) *c.GtkWidget {
 
     const search = c.gtk_search_entry_new();
     c.gtk_search_entry_set_placeholder_text(@ptrCast(@alignCast(search)), "Search applications");
-    _ = c.g_signal_connect_data(search, "search-changed", @ptrCast(&onSearchChanged), @ptrCast(ctx), null, c.G_CONNECT_DEFAULT);
+    // "changed", not the delayed "search-changed": Enter acts on the list
+    // for what was typed.
+    _ = c.g_signal_connect_data(search, "changed", @ptrCast(&onSearchChanged), @ptrCast(ctx), null, c.G_CONNECT_DEFAULT);
     _ = c.g_signal_connect_data(search, "activate", @ptrCast(&onSearchActivate), @ptrCast(ctx), null, c.G_CONNECT_DEFAULT);
     c.gtk_box_append(@ptrCast(box), search);
     ctx.search = search;
