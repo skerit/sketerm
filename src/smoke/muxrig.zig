@@ -75,12 +75,29 @@ fn leakCheckedWorker(
     return rc;
 }
 
+/// Move every XDG home the rig did not choose itself beside the socket. A
+/// daemon reads the settings of whoever runs the rig (a peer hub to dial
+/// over ssh, for one) and writes to their log otherwise.
+pub fn leaveUserHomes(comptime rig: []const u8, sock_path: []const u8) void {
+    const home: []const u8 = if (c.getenv("HOME")) |h| std.mem.span(h) else "";
+    var buf: [4096:0]u8 = undefined;
+    const mine = std.fmt.bufPrintSentinel(&buf, "{s}/xdg", .{std.fs.path.dirname(sock_path) orelse "/tmp"}, 0) catch fail(rig, "socket path too long");
+    for ([_][*:0]const u8{ "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME" }) |name| {
+        if (c.getenv(name)) |v| {
+            const chosen = std.mem.span(v);
+            if (chosen.len > 0 and (home.len == 0 or !std.mem.startsWith(u8, chosen, home))) continue;
+        }
+        _ = c.setenv(name, mine.ptr, 1);
+    }
+}
+
 /// Fork the broker serving `sock_path` and wait until it listens. The
 /// caller must have armed the lifetime fence (the broker and its workers
 /// then retire when the rig dies by any path) and must not have started
 /// a thread yet.
 pub fn forkBroker(comptime rig: []const u8, sock_path: []const u8) c.pid_t {
     if (!lifetime.armed()) fail(rig, "the lifetime fence must be armed before the broker is forked");
+    leaveUserHomes(rig, sock_path);
     if (c.getenv(BROKER_BIN_ENV)) |v| {
         var bin_buf: [4096:0]u8 = undefined;
         const bin = std.fmt.bufPrintSentinel(&bin_buf, "{s}", .{std.mem.span(@as([*:0]const u8, @ptrCast(v)))}, 0) catch fail(rig, BROKER_BIN_ENV ++ " is too long");
@@ -124,6 +141,7 @@ pub fn forkBroker(comptime rig: []const u8, sock_path: []const u8) c.pid_t {
 /// armed it.
 pub fn execBroker(comptime rig: []const u8, bin: [:0]const u8, sock_path: []const u8) c.pid_t {
     if (!lifetime.armed()) fail(rig, "the lifetime fence must be armed before the broker is exec'd");
+    leaveUserHomes(rig, sock_path);
     var sock_z_buf: [4096:0]u8 = undefined;
     const sock_z = std.fmt.bufPrintSentinel(&sock_z_buf, "{s}", .{sock_path}, 0) catch fail(rig, "socket path too long");
     const pid = c.fork();
