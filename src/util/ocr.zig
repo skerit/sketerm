@@ -45,6 +45,16 @@ pub const Options = struct {
     psm: i32 = 6,
     /// Source resolution hint; upscaled game pixels are fine at 96.
     ppi: i32 = 96,
+    back: Back = .white,
+};
+
+/// What stands in for the transparent parts of a frame (see `toGray`).
+/// Neither reads everything: over white, a small dark popover lost the
+/// one dim line in it; over its average, a narrow titlebar lost its chip.
+pub const Back = enum {
+    white,
+    /// The average colour of what the frame does show.
+    average,
 };
 
 // DO NOT add a "dark image? invert it" pre-pass here. It is the obvious
@@ -78,7 +88,7 @@ pub fn shows(text: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// Rec. 601 luma over WHITE, one byte per pixel, tightly packed.
+/// Rec. 601 luma over `back`, one byte per pixel, tightly packed.
 ///
 /// The source is straight R,G,B,A — verified by dumping a real window
 /// snapshot: a panel painted `rgb(51,31,31)` arrives with 51 in byte 0.
@@ -95,36 +105,49 @@ pub fn shows(text: []const u8, needle: []const u8) bool {
 /// whole reason a frame the tesseract CLI read perfectly came back as
 /// "- -" through this module: the PNG we dumped to compare against
 /// CARRIED its alpha, so leptonica blended it over white and the CLI
-/// never saw the fabricated black. Compositing here is that same blend,
-/// and it restores the CLI's exact reading.
+/// never saw the fabricated black. Compositing over white is that same
+/// blend, and it restores the CLI's exact reading.
 ///
 /// The input carries STRAIGHT alpha, not premultiplied: the compositor
 /// hands out premultiplied ARGB8888 but `png.shmToRgba` un-premultiplies
 /// on the way here, and it is the only producer for every caller. The
-/// blend is therefore `rgb*a/255 + (255-a)`, which cannot exceed 255. A
-/// premultiplied `rgb + (255-a)` agrees at a=0 and a=255 — the two cases
-/// the panel frame happened to contain — and over-brightens everything
-/// between, clipping a half-transparent overlay to white.
-fn toGray(allocator: std.mem.Allocator, rgba: []const u8, w: u32, h: u32) Error![]u8 {
+/// blend is therefore `(luma*a + back*(255-a)) / 255`, which cannot
+/// exceed 255. A premultiplied `luma + back*(255-a)/255` agrees at a=0
+/// and a=255 — the two cases the panel frame happened to contain — and
+/// over-brightens everything between.
+fn toGray(allocator: std.mem.Allocator, rgba: []const u8, w: u32, h: u32, back: Back) Error![]u8 {
     const px = @as(usize, w) * h;
     const out = allocator.alloc(u8, px) catch return Error.OutOfMemory;
-    var i: usize = 0;
-    while (i < px) : (i += 1) {
-        const o = i * 4;
-        // A short source leaves the tail WHITE (background), never the
-        // uninitialized bytes `alloc` hands back.
-        if (o + 3 >= rgba.len) {
-            @memset(out[i..], 0xff);
-            break;
-        }
-        const a: u32 = rgba[o + 3];
-        const unlit: u32 = 255 - a;
-        const r = (@as(u32, rgba[o]) * a) / 255 + unlit;
-        const g = (@as(u32, rgba[o + 1]) * a) / 255 + unlit;
-        const b = (@as(u32, rgba[o + 2]) * a) / 255 + unlit;
-        out[i] = @intCast((r * 77 + g * 150 + b * 29) >> 8);
+    const have = @min(px, rgba.len / 4);
+    const fill: u32 = switch (back) {
+        .white => 255,
+        .average => average(rgba[0 .. have * 4]),
+    };
+    for (0..have) |i| {
+        const p = rgba[i * 4 ..][0..4];
+        const a: u32 = p[3];
+        out[i] = @intCast((luma(p) * a + fill * (255 - a)) / 255);
     }
+    // A short source leaves the tail as background, never the
+    // uninitialized bytes `alloc` hands back.
+    @memset(out[have..], @intCast(fill));
     return out;
+}
+
+/// Mean luma, each pixel counting for as much as it covers.
+fn average(rgba: []const u8) u32 {
+    var sum: u64 = 0;
+    var cover: u64 = 0;
+    for (0..rgba.len / 4) |i| {
+        const p = rgba[i * 4 ..][0..4];
+        sum += @as(u64, luma(p)) * p[3];
+        cover += p[3];
+    }
+    return if (cover == 0) 255 else @intCast(sum / cover);
+}
+
+fn luma(p: *const [4]u8) u32 {
+    return (@as(u32, p[0]) * 77 + @as(u32, p[1]) * 150 + @as(u32, p[2]) * 29) >> 8;
 }
 
 const Create = *const fn () callconv(.c) ?*anyopaque;
@@ -303,7 +326,7 @@ pub fn recognize(
     // converting here settles the byte-order and alpha questions
     // instead of leaving them to the library, and costs a quarter of
     // the data.
-    const gray = try toGray(allocator, rgba, w, h);
+    const gray = try toGray(allocator, rgba, w, h, opts.back);
     defer allocator.free(gray);
     api.set_image(t, gray.ptr, @intCast(w), @intCast(h), 1, @intCast(w));
     api.set_resolution(t, opts.ppi);
@@ -436,7 +459,7 @@ test "toGray collapses a frame to one byte per pixel" {
     const a = std.testing.allocator;
     // Two pixels: opaque white, then black.
     const src = [_]u8{ 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0xff };
-    const g = try toGray(a, &src, 2, 1);
+    const g = try toGray(a, &src, 2, 1, .white);
     defer a.free(g);
     try std.testing.expectEqual(@as(usize, 2), g.len);
     try std.testing.expect(g[0] > 240);
@@ -454,24 +477,45 @@ test "toGray composites STRAIGHT alpha over white, not over black" {
         0x80, 0x80, 0x80, 0x80, // 50% grey at 50% alpha over white
         0x00, 0x00, 0x00, 0xff, // opaque black -> black
     };
-    const g = try toGray(a, &src, 3, 1);
+    const g = try toGray(a, &src, 3, 1, .white);
     defer a.free(g);
-    try std.testing.expectEqual(@as(u8, 255), g[0]);
-    // 128*128/255 + 127 = 191. A PREMULTIPLIED blend would say 255 and
-    // clip this pixel to white — the reason the model matters even
-    // though both agree at the two extremes.
-    try std.testing.expectEqual(@as(u8, 191), g[1]);
-    try std.testing.expectEqual(@as(u8, 0), g[2]);
+    // (128*128 + 255*127) / 255 = 191. A PREMULTIPLIED blend would say
+    // 255 and clip this pixel to white — the reason the model matters
+    // even though both agree at the two extremes.
+    try std.testing.expectEqualSlices(u8, &.{ 255, 191, 0 }, g);
 }
 
-test "toGray leaves a short source white rather than uninitialized" {
+test "toGray over the average adds no colour the frame lacks" {
+    const a = std.testing.allocator;
+    // A dark popover: its shadow, a half-covered edge, its background
+    // twice and one glyph.
+    const src = [_]u8{
+        0x00, 0x00, 0x00, 0x00,
+        0x28, 0x28, 0x28, 0x80,
+        0x28, 0x28, 0x28, 0xff,
+        0x28, 0x28, 0x28, 0xff,
+        0xc8, 0xc8, 0xc8, 0xff,
+    };
+    const g = try toGray(a, &src, 5, 1, .average);
+    defer a.free(g);
+    // The shadow: (40*128 + 40*255*2 + 200*255) / (128 + 255*3).
+    try std.testing.expectEqualSlices(u8, &.{ 85, 62, 40, 40, 200 }, g);
+}
+
+test "toGray leaves a short source background rather than uninitialized" {
     const a = std.testing.allocator;
     // One pixel of data, two claimed: the tail must be background, not
     // whatever the allocator handed back.
-    const src = [_]u8{ 0x00, 0x00, 0x00, 0xff };
-    const g = try toGray(a, &src, 2, 1);
-    defer a.free(g);
-    try std.testing.expectEqual(@as(usize, 2), g.len);
-    try std.testing.expectEqual(@as(u8, 0), g[0]);
-    try std.testing.expectEqual(@as(u8, 255), g[1]);
+    const src = [_]u8{ 0x10, 0x10, 0x10, 0xff };
+    const white = try toGray(a, &src, 2, 1, .white);
+    defer a.free(white);
+    try std.testing.expectEqualSlices(u8, &.{ 0x10, 255 }, white);
+    const own = try toGray(a, &src, 2, 1, .average);
+    defer a.free(own);
+    try std.testing.expectEqualSlices(u8, &.{ 0x10, 0x10 }, own);
+    // Nothing visible has no average; white stands in.
+    const clear: [4]u8 = @splat(0);
+    const none = try toGray(a, &clear, 1, 1, .average);
+    defer a.free(none);
+    try std.testing.expectEqualSlices(u8, &.{255}, none);
 }

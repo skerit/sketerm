@@ -8577,6 +8577,11 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
     // daemon log showing a 13s pause across the key. Drain to the live
     // head before every capture, and OCR a frame only once.
     var last_frame: u64 = 0;
+    // A popup is small enough for its transparent edge to decide what is
+    // read, and a still one reads the same way every time: when the usual
+    // white behind it shows nothing, try its own average colour.
+    const backs = [_]ocr.Back{ .white, .average };
+    var popup = false;
     while (clock.nowMs() < deadline) {
         _ = app.drainLive(2_000);
         if (app.winById(win_id)) |w| {
@@ -8585,6 +8590,7 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
                 continue;
             }
             last_frame = w.frames;
+            popup = w.popup;
         }
         const shot = app.snapshotRgba(win_id, null) catch continue;
         defer allocator.free(shot.px);
@@ -8601,20 +8607,20 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
         // it is better on the viewer's paragraphs, then sparse.
         var found = false;
         var recognized: []const u8 = "";
-        outer: for ([_]u32{ 1, 2 }) |scale| {
+        outer: for (backs[0..if (popup) 2 else 1]) |back| for ([_]u32{ 1, 2 }) |scale| {
             const px = if (scale == 1)
                 shot.px
             else
                 png_util.upscaleRgba(arena.allocator(), shot.px, shot.w, shot.h, scale) catch continue;
             for ([_]i32{ 6, 11 }) |psm| {
-                const res = ocr.recognize(arena.allocator(), px, shot.w * scale, shot.h * scale, .{ .psm = psm }) catch continue;
+                const res = ocr.recognize(arena.allocator(), px, shot.w * scale, shot.h * scale, .{ .psm = psm, .back = back }) catch continue;
                 if (res.text.len > recognized.len) recognized = res.text;
                 if (ocr.shows(res.text, needle)) {
                     found = true;
                     break :outer;
                 }
             }
-        }
+        };
         if (found) return true;
         const res = .{ .text = recognized };
         // Failure forensics: a round that ends past the deadline is the
