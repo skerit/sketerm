@@ -18,12 +18,13 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
+const iconload = @import("iconload.zig");
 
 /// Build one flat icon+label menu-row button. `arrow` appends the
 /// submenu chevron at the trailing edge.
 pub fn makeRow(icon: [*:0]const u8, label: [*:0]const u8, arrow: bool) *c.GtkWidget {
-    const row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8);
-    const img = c.gtk_image_new_from_icon_name(icon);
+    const row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8).?;
+    const img = iconload.newImageIcon(row, icon, iconload.NORMAL_PX);
     const lbl = c.gtk_label_new(label);
     c.gtk_label_set_xalign(@ptrCast(lbl), 0.0);
     c.gtk_widget_set_hexpand(lbl, 1);

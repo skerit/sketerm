@@ -5,6 +5,7 @@ const c = @import("../../c.zig").c;
 const model_mod = @import("../../filebrowser/diskusage.zig");
 const format = @import("../../filebrowser/format.zig");
 const toolbtn = @import("../toolbtn.zig");
+const iconload = @import("../iconload.zig");
 
 const BTab = @import("types.zig").BTab;
 const BrowserView = @import("view.zig").BrowserView;
@@ -832,7 +833,7 @@ fn buildRow(self: *State, id: usize, order: usize) ?*RowCtx {
     var bar: ?*c.GtkWidget = null;
     if (other) {
         c.gtk_widget_add_css_class(name, "dim-label");
-        c.gtk_image_set_from_icon_name(@ptrCast(icon), "view-more-symbolic");
+        iconload.setImageIcon(icon, row, "view-more-symbolic", iconload.NORMAL_PX);
         // Nothing to open or act on: the remainder is not a target.
         c.gtk_list_box_row_set_activatable(@ptrCast(row), 0);
         c.gtk_list_box_row_set_selectable(@ptrCast(row), 0);
@@ -879,11 +880,11 @@ fn applyFace(ctx: *RowCtx, face: model_mod.RowFace, total: u64) void {
     const old = ctx.face;
     ctx.face = face;
     if (!face.other and (old == null or old.?.kind != face.kind)) {
-        c.gtk_image_set_from_icon_name(@ptrCast(ctx.icon), switch (face.kind) {
+        iconload.setImageIcon(ctx.icon, ctx.row, switch (face.kind) {
             .dir => "folder-symbolic",
             .mount => "drive-harddisk-symbolic",
             .file => "text-x-generic-symbolic",
-        });
+        }, iconload.NORMAL_PX);
         if (face.kind == .mount) c.gtk_widget_add_css_class(ctx.name, "dim-label") else c.gtk_widget_remove_css_class(ctx.name, "dim-label");
     }
     if (face.warning) c.gtk_widget_add_css_class(ctx.name, "warning") else c.gtk_widget_remove_css_class(ctx.name, "warning");

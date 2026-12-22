@@ -31,6 +31,7 @@ const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
 const suggest = @import("../util/suggest.zig");
 const commandcat = @import("commandcat.zig");
+const iconload = @import("iconload.zig");
 const webstore = @import("webstore.zig");
 const webface = @import("webface.zig");
 const window_mod = @import("window.zig");
@@ -551,12 +552,12 @@ pub const Omnibox = struct {
         for (self.model.items.items) |cand| {
             self.shown.append(self.allocator, cand) catch break;
 
-            const row_box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8);
+            const row_box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8).?;
             c.gtk_widget_set_margin_start(row_box, 8);
             c.gtk_widget_set_margin_end(row_box, 8);
             c.gtk_widget_set_margin_top(row_box, 4);
             c.gtk_widget_set_margin_bottom(row_box, 4);
-            c.gtk_box_append(@ptrCast(row_box), c.gtk_image_new_from_icon_name(kindIcon(cand.kind)));
+            c.gtk_box_append(@ptrCast(row_box), iconload.newImageIcon(row_box, kindIcon(cand.kind), iconload.NORMAL_PX));
 
             const title = c.gtk_label_new(null);
             setLabel(title, cand.title, arena);

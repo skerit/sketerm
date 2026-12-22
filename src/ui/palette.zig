@@ -39,6 +39,7 @@ const input = @import("input.zig");
 const ecmd = @import("../editor/commands.zig");
 const EditorView = @import("editorview.zig").EditorView;
 const remotectl = @import("remotectl.zig");
+const iconload = @import("iconload.zig");
 const window_mod = @import("window.zig");
 const Window = window_mod.Window;
 const Domain = @import("../config.zig").Domain;
@@ -127,25 +128,6 @@ pub fn open(window: *Window) !void {
         c.G_CONNECT_DEFAULT,
     );
 
-    // Adwaita fallback theme for `iconImage`. A user's active icon theme
-    // can ship a stale icon-theme.cache that advertises HiDPI (@2x)
-    // variants it doesn't actually contain; the cache short-circuits the
-    // usual inheritance, so a plain GtkImage.from_icon_name renders the
-    // broken-image placeholder. Adwaita always resolves, so we route
-    // around the broken theme per-icon. Built once, freed at the bottom.
-    const fallback_theme: ?*c.GtkIconTheme = blk: {
-        const display = c.gtk_widget_get_display(window.app_window);
-        const ft = c.gtk_icon_theme_new() orelse break :blk null;
-        const sp = c.gtk_icon_theme_get_search_path(c.gtk_icon_theme_get_for_display(display));
-        if (sp != null) {
-            c.gtk_icon_theme_set_search_path(ft, @ptrCast(sp));
-            c.g_strfreev(sp);
-        }
-        c.gtk_icon_theme_set_theme_name(ft, "Adwaita");
-        break :blk ft;
-    };
-    defer if (fallback_theme) |ft| c.g_object_unref(ft);
-
     try buildCatalog(ctx, arena, window);
     collectTabs(ctx, arena, window);
 
@@ -176,7 +158,7 @@ pub fn open(window: *Window) !void {
         c.gtk_list_box_row_set_activatable(@ptrCast(@alignCast(row)), 1);
         c.adw_action_row_add_prefix(
             @ptrCast(@alignCast(row)),
-            iconImage(window, fallback_theme, entry.icon, 20),
+            iconload.newImageIcon(window.app_window, entry.icon, 20),
         );
 
         // Keybind hint suffix — the active binding for this row, if any.
@@ -216,7 +198,7 @@ pub fn open(window: *Window) !void {
         c.gtk_list_box_row_set_activatable(@ptrCast(@alignCast(row)), 1);
         c.adw_action_row_add_prefix(
             @ptrCast(@alignCast(row)),
-            iconImage(window, fallback_theme, "go-jump-symbolic", 20),
+            iconload.newImageIcon(window.app_window, "go-jump-symbolic", 20),
         );
         c.g_object_set_data(@ptrCast(@alignCast(row)), "palette-row", @ptrCast(rctx));
         c.gtk_list_box_append(@ptrCast(@alignCast(listbox)), row);
@@ -636,46 +618,6 @@ fn freeCtx(user: ?*anyopaque) callconv(.c) void {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────
-
-/// Resolve a symbolic icon into a prefix image that survives a broken
-/// active icon theme. We look the paintable up ourselves at the display
-/// scale; if the active theme resolves to a file that isn't on disk (a
-/// stale @2x cache entry), we re-resolve through Adwaita so the row never
-/// shows the broken-image placeholder. The returned GtkIconPaintable is
-/// a GtkSymbolicPaintable, so recolouring to the row's foreground still
-/// works, and SVG sources stay crisp at the requested size.
-fn iconImage(window: *Window, fallback: ?*c.GtkIconTheme, name: [*c]const u8, size: c_int) *c.GtkWidget {
-    const display = c.gtk_widget_get_display(window.app_window);
-    const scale = c.gtk_widget_get_scale_factor(window.app_window);
-    const theme = c.gtk_icon_theme_get_for_display(display);
-
-    var paintable = c.gtk_icon_theme_lookup_icon(theme, name, null, size, scale, c.GTK_TEXT_DIR_LTR, 0);
-    if (!iconFileExists(paintable)) {
-        if (fallback) |ft| {
-            const alt = c.gtk_icon_theme_lookup_icon(ft, name, null, size, scale, c.GTK_TEXT_DIR_LTR, 0);
-            if (iconFileExists(alt)) {
-                if (paintable != null) c.g_object_unref(paintable);
-                paintable = alt;
-            } else if (alt != null) {
-                c.g_object_unref(alt);
-            }
-        }
-    }
-
-    const img = c.gtk_image_new_from_paintable(@ptrCast(paintable));
-    c.gtk_image_set_pixel_size(@ptrCast(@alignCast(img)), size);
-    if (paintable != null) c.g_object_unref(paintable);
-    return img;
-}
-
-/// Whether a looked-up icon points at a real file. A null GFile means a
-/// resource/builtin icon (no on-disk path to check) — treat it as valid.
-fn iconFileExists(paintable: ?*c.GtkIconPaintable) bool {
-    if (paintable == null) return false;
-    const file = c.gtk_icon_paintable_get_file(paintable) orelse return true;
-    defer c.g_object_unref(file);
-    return c.g_file_query_exists(file, null) != 0;
-}
 
 /// Keybind hint for an editor-command row: the `editor_keybind.*`
 /// override when one exists, else the command's default accelerator.

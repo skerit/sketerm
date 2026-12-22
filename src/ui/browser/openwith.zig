@@ -377,10 +377,10 @@ fn buildCustom(ctx: *Ctx) *c.GtkWidget {
     const list = c.gtk_list_box_new();
     c.gtk_list_box_set_selection_mode(@ptrCast(@alignCast(list)), c.GTK_SELECTION_NONE);
     c.gtk_widget_add_css_class(list, "boxed-list");
-    const row = c.adw_entry_row_new();
+    const row = c.adw_entry_row_new().?;
     c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), "Command, for example: gimp %f");
     c.adw_preferences_row_set_use_markup(@ptrCast(@alignCast(row)), 0);
-    c.adw_entry_row_add_prefix(@ptrCast(@alignCast(row)), c.gtk_image_new_from_icon_name("utilities-terminal-symbolic"));
+    c.adw_entry_row_add_prefix(@ptrCast(@alignCast(row)), iconload.newImageIcon(row, "utilities-terminal-symbolic", iconload.NORMAL_PX));
     c.gtk_widget_set_visible(ctx.custom_check, 0);
     c.adw_entry_row_add_suffix(@ptrCast(@alignCast(row)), ctx.custom_check);
     _ = c.g_signal_connect_data(row, "changed", @ptrCast(&onCustomChanged), @ptrCast(ctx), null, c.G_CONNECT_DEFAULT);

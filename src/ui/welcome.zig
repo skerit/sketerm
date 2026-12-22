@@ -41,6 +41,7 @@ const render_kick = @import("../util/render_kick.zig");
 const profile = @import("../util/profile.zig");
 const pathz = @import("../util/pathz.zig");
 const muxtabs = @import("muxtabs.zig");
+const iconload = @import("iconload.zig");
 
 const Window = @import("window.zig").Window;
 
@@ -450,8 +451,8 @@ fn pageWidget(status: *c.GtkWidget) *c.GtkWidget {
 }
 
 fn buildTourPage(p: Page) *c.GtkWidget {
-    const status = pageWidget(c.adw_status_page_new());
-    c.adw_status_page_set_icon_name(@ptrCast(status), p.icon);
+    const status = pageWidget(c.adw_status_page_new().?);
+    iconload.setStatusIcon(status, p.icon);
     c.adw_status_page_set_title(@ptrCast(status), p.title);
     c.adw_status_page_set_description(@ptrCast(status), p.body);
     if (p.binding) |b| {

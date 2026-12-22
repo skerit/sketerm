@@ -17,6 +17,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
+const iconload = @import("iconload.zig");
 const fmtSize = @import("../filebrowser/format.zig").fmtSize;
 const fpicker = @import("../filebrowser/picker.zig");
 const picker = @import("picker.zig");
@@ -270,13 +271,13 @@ fn addRow(self: *Browser, e: Terminal.DirEntry) void {
     const name_z = std.fmt.bufPrintSentinel(&name_buf, "{s}", .{e.name}, 0) catch return;
 
     const row = c.gtk_list_box_row_new();
-    const box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8);
+    const box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8).?;
     c.gtk_widget_set_margin_start(box, 6);
     c.gtk_widget_set_margin_end(box, 6);
     c.gtk_widget_set_margin_top(box, 3);
     c.gtk_widget_set_margin_bottom(box, 3);
 
-    const icon = c.gtk_image_new_from_icon_name(if (e.is_dir) "folder-symbolic" else "text-x-generic-symbolic");
+    const icon = iconload.newImageIcon(box, if (e.is_dir) "folder-symbolic" else "text-x-generic-symbolic", iconload.NORMAL_PX);
     const label = c.gtk_label_new(name_z.ptr);
     c.gtk_label_set_xalign(@ptrCast(label), 0.0);
     c.gtk_widget_set_hexpand(label, 1);

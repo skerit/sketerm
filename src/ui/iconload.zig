@@ -5,9 +5,9 @@
 //! that does not exist and silently render the missing-image icon --
 //! `gtk_image_set_from_icon_name` has no failure path. Every themed
 //! icon a face shows goes through here instead: the lookup's
-//! chosen file is stat'ed, and when the cache lied, other sizes,
-//! scales and the non-symbolic name variant are tried until one
-//! resolves to a real file.
+//! chosen file is stat'ed, and when the cache lied, other sizes and
+//! scales, Adwaita's icon of that name and the non-symbolic name
+//! variant are tried until one resolves to a real file.
 //!
 //! `anchor` supplies the display/theme; it does not have to be
 //! rooted (the validation scale comes from the monitors, see
@@ -15,10 +15,16 @@
 
 const std = @import("std");
 const c = @import("../c.zig").c;
+const platform = @import("../util/platform.zig");
 
 /// Sizes tried (after the requested one) when the cache lies. Covers
 /// the directory sizes real themes ship.
 const FALLBACK_SIZES = [_]i32{ 64, 48, 32, 24, 22, 16 };
+
+/// What GTK draws an icon at when nobody gives a size (menu rows, lists),
+/// and libadwaita the icon of a status page.
+pub const NORMAL_PX: i32 = 16;
+const STATUS_PX: i32 = 128;
 
 fn themeOf(widget: *c.GtkWidget) ?*c.GtkIconTheme {
     return c.gtk_icon_theme_get_for_display(c.gtk_widget_get_display(widget));
@@ -56,6 +62,36 @@ fn paintableOk(p: *c.GtkIconPaintable) bool {
     return c.access(path, c.F_OK) == 0;
 }
 
+/// Adwaita, beside the user's theme, for as long as the process runs:
+/// GTK's own inheritance stops at the theme whose cache claims the name.
+var g_adwaita: ?*c.GtkIconTheme = null;
+
+fn adwaita(th: *c.GtkIconTheme) ?*c.GtkIconTheme {
+    if (g_adwaita) |t| return t;
+    const t = c.gtk_icon_theme_new() orelse return null;
+    if (c.gtk_icon_theme_get_search_path(th)) |path| {
+        defer c.g_strfreev(path);
+        c.gtk_icon_theme_set_search_path(t, @ptrCast(path));
+    }
+    c.gtk_icon_theme_set_theme_name(t, "Adwaita");
+    g_adwaita = t;
+    return t;
+}
+
+var g_lie_noted = false;
+
+/// Say once per run which file the theme lists and does not have: the fix
+/// is one command, and it helps every GTK program.
+fn noteLie(p: *c.GtkIconPaintable) void {
+    if (g_lie_noted) return;
+    const f = c.gtk_icon_paintable_get_file(p) orelse return;
+    defer c.g_object_unref(@as(?*anyopaque, @ptrCast(f)));
+    const path = c.g_file_get_path(f) orelse return;
+    defer c.g_free(path);
+    g_lie_noted = true;
+    _ = c.fprintf(platform.stderr(), "sketerm: the icon theme lists %s, which does not exist; its icon-theme.cache is out of date (gtk4-update-icon-cache -f <theme folder> rebuilds it)\n", path);
+}
+
 fn tryLookup(th: *c.GtkIconTheme, name: [*:0]const u8, px: i32, scale: i32) ?*c.GtkIconPaintable {
     const p = c.gtk_icon_theme_lookup_icon(th, name, null, px, scale, c.GTK_TEXT_DIR_NONE, 0) orelse return null;
     if (paintableOk(p)) return p;
@@ -72,10 +108,11 @@ fn fallbackPaintable(th: *c.GtkIconTheme, name: [*:0]const u8, px: i32, scale: i
         c.g_object_unref(@as(?*anyopaque, @ptrCast(first)));
         return null;
     }
+    noteLie(first);
     c.g_object_unref(@as(?*anyopaque, @ptrCast(first)));
-    // The cache lied. Try the plain name at other sizes/scales, then
-    // the non-symbolic variant (a theme that ships user-bookmarks.svg
-    // but whose cache claims the -symbolic one exists).
+    // The cache lied. Try the name at other sizes/scales, then
+    // Adwaita's, then the non-symbolic variant (a theme that ships
+    // user-bookmarks.svg but whose cache claims the -symbolic one exists).
     var plain_buf: [64:0]u8 = undefined;
     const span = std.mem.span(name);
     var plain: ?[*:0]const u8 = null;
@@ -84,37 +121,36 @@ fn fallbackPaintable(th: *c.GtkIconTheme, name: [*:0]const u8, px: i32, scale: i
         plain_buf[span.len - 9] = 0;
         plain = @ptrCast(&plain_buf);
     }
-    const names = [_]?[*:0]const u8{ name, plain };
-    for (names, 0..) |cand, ni| {
-        const nm = cand orelse continue;
-        const scales = [_]i32{ scale, 1 };
-        for (scales) |s| {
-            for (FALLBACK_SIZES) |sz| {
-                if (ni == 0 and sz == px and s == scale) continue; // the failed first try
-                if (tryLookup(th, nm, sz, s)) |p| return p;
-            }
-        }
+    if (anySize(th, name, scale)) |p| return p;
+    if (adwaita(th)) |ad| if (anySize(ad, name, scale)) |p| return p;
+    return if (plain) |nm| anySize(th, nm, scale) else null;
+}
+
+/// `name` from a file that exists, at whatever size `th` has it; null for a
+/// name it does not know, which would resolve to the placeholder.
+fn anySize(th: *c.GtkIconTheme, name: [*:0]const u8, scale: i32) ?*c.GtkIconPaintable {
+    if (c.gtk_icon_theme_has_icon(th, name) == 0) return null;
+    for ([_]i32{ scale, 1 }) |s| {
+        for (FALLBACK_SIZES) |sz| if (tryLookup(th, name, sz, s)) |p| return p;
     }
     return null;
 }
 
-/// Like fallbackPaintable but for a GIcon (content-type icons).
+/// Like fallbackPaintable but for a GIcon (content-type icons). A type's
+/// icon is a list of names, best first; GTK takes the first one the cache
+/// claims, at every size, so the next names have to be tried one by one.
 fn fallbackPaintableGicon(th: *c.GtkIconTheme, gicon: *c.GIcon, px: i32, scale: i32) ?*c.GtkIconPaintable {
     const first = c.gtk_icon_theme_lookup_by_gicon(th, gicon, px, scale, c.GTK_TEXT_DIR_NONE, 0) orelse return null;
-    if (paintableOk(first)) {
-        c.g_object_unref(@as(?*anyopaque, @ptrCast(first)));
-        return null;
-    }
+    const fine = paintableOk(first);
+    if (!fine) noteLie(first);
     c.g_object_unref(@as(?*anyopaque, @ptrCast(first)));
-    const scales = [_]i32{ scale, 1 };
-    for (scales) |s| {
-        for (FALLBACK_SIZES) |sz| {
-            if (sz == px and s == scale) continue;
-            const p = c.gtk_icon_theme_lookup_by_gicon(th, gicon, sz, s, c.GTK_TEXT_DIR_NONE, 0) orelse continue;
-            if (paintableOk(p)) return p;
-            c.g_object_unref(@as(?*anyopaque, @ptrCast(p)));
-        }
-    }
+    if (fine or c.g_type_check_instance_is_a(@ptrCast(@alignCast(gicon)), c.g_themed_icon_get_type()) == 0) return null;
+    const names = c.g_themed_icon_get_names(@ptrCast(gicon)) orelse return null;
+    var i: usize = 0;
+    while (names[i]) |name| : (i += 1) if (anySize(th, name, scale)) |p| return p;
+    const ad = adwaita(th) orelse return null;
+    i = 0;
+    while (names[i]) |name| : (i += 1) if (anySize(ad, name, scale)) |p| return p;
     return null;
 }
 
@@ -144,6 +180,17 @@ pub fn setImageGicon(img: *c.GtkWidget, anchor: *c.GtkWidget, gicon: *c.GIcon, p
         }
     }
     c.gtk_image_set_from_gicon(@ptrCast(@alignCast(img)), gicon);
+}
+
+/// Set the big icon of an AdwStatusPage, dodging cache lies.
+pub fn setStatusIcon(page: *c.GtkWidget, name: [*:0]const u8) void {
+    if (themeOf(page)) |th| {
+        if (fallbackPaintable(th, name, STATUS_PX, scaleOf(page))) |p| {
+            defer c.g_object_unref(@as(?*anyopaque, @ptrCast(p)));
+            return c.adw_status_page_set_paintable(@ptrCast(page), @ptrCast(p));
+        }
+    }
+    c.adw_status_page_set_icon_name(@ptrCast(page), name);
 }
 
 /// A fresh GtkImage showing a named icon, dodging cache lies.

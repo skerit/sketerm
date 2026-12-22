@@ -788,6 +788,19 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (!writeFile(css_path, "graphicsoffload { opacity: 0.5; }\n")) return fail("offload CSS write");
     }
 
+    // The runs that keep the GUI's stderr for themselves have no use for it.
+    var icon_tee: c_int = -1;
+    const own_stderr = for ([_][*:0]const u8{ "KILL_IMAGES", "OFFLOAD_ONLY", "WORKSPACE_ONLY", "WATCH_ONLY", "REMOTE_WEB_WATCH_ONLY" }) |tail| {
+        var name_buf: [64]u8 = undefined;
+        const name = std.fmt.bufPrintSentinel(&name_buf, "SKETERM_SMOKE_E2E_{s}", .{tail}, 0) catch unreachable;
+        if (c.getenv(name.ptr) != null) break true;
+    } else false;
+    if (!platform.is_macos and !own_stderr) {
+        icon_tee = lyingIconTheme(rt) catch return fail("setting up the icon theme with a stale cache failed");
+        icon_theme_lies = icon_tee >= 0;
+        if (!icon_theme_lies) say("icons: gtk4-update-icon-cache is not installed; the stale-cache check is off");
+    }
+
     var offload_lib_buf: [512:0]u8 = undefined;
     const offload_lib = std.fmt.bufPrintSentinel(&offload_lib_buf, "{s}/offload-probe.so", .{rt}, 0) catch return fail("offload observer path");
     if (!platform.is_macos and !prepareOffloadProbe(rt, offload_lib)) return fail("building the private GTK offload observer failed");
@@ -889,11 +902,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             // The remote web watch reads the face's encoded-frame facts.
             _ = c.setenv("SKETERM_WEB_STATS", "1", 1);
         }
+        if (icon_tee >= 0) {
+            _ = c.dup2(icon_tee, 2);
+            _ = c.close(icon_tee);
+        }
         const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "--no-save", if (debug_events) "--debug-events" else null, null };
         _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
         c._exit(127);
     }
     child_pid = pid;
+    if (icon_tee >= 0) _ = c.close(icon_tee);
 
     // Wait for the socket to appear (app startup + bind).
     const sock_path = std.fmt.allocPrintSentinel(allocator, "{s}/sketerm/{d}.sock", .{ rt, pid }, 0) catch return fail("alloc");
@@ -1408,6 +1426,27 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         teardown();
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_E2E_ICONS_ONLY") != null) {
+        const app = drive orelse return fail("the icon stage needs the display session driver");
+        if (commandPaletteStage(allocator, app, sock_path)) |why| return failMsg(why);
+        if (contextMenuStage(allocator, app, sock_path)) |why| return failMsg(why);
+        if (jsFolder(rt)) |dir| {
+            var req_buf: [256]u8 = undefined;
+            const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"browser-here\",\"pane\":1,\"data\":\"{s}\"}}\n", .{dir}) catch return fail("icon folder request");
+            const reply = roundtrip(allocator, sock_path, req) orelse return fail("icon folder roundtrip");
+            defer allocator.free(reply);
+            if (std.mem.indexOf(u8, reply, "\"ok\":true") == null) return fail("icon folder not ok");
+        } else return fail("icon folder");
+        pumpFor(app, 2_000);
+        if (wsMainWindow(app)) |win| if (app.screenshotPng(win, 0, null, 0)) |shot| {
+            defer allocator.free(shot.png);
+            writePng("zig-out/smoke-e2e-icons.png", shot.png);
+        } else |_| {};
+        if (iconLogStage(allocator)) |why| return failMsg(why);
+        say("icons: the palette, the context menu and a file view drew no icon that the theme only promises");
+        teardown();
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_E2E_SCROLLBACK_ONLY") != null) {
         const app = drive orelse return fail("the scrollback stages need the display session driver");
         if (copyModeStage(allocator, app, sock_path)) |why| return failMsg(why);
@@ -1575,6 +1614,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         say("Kill Session: socket/SSH/auto/UDP split/tab sessions removed; both windows accept real input");
         if (contextMenuStage(allocator, app, sock_path)) |why| return failMsg(why);
         say("context menu: right-click and Shift+F10 both opened it, Escape closed it, focus returned to the pane");
+        if (iconLogStage(allocator)) |why| return failMsg(why);
+        say("icons: nothing drawn so far fell for a theme that promises files it does not have");
 
         // 3d. The standalone image viewer's canvas menu — a second
         // application identity in the same display session.
@@ -18110,6 +18151,79 @@ const WATCH_GUI_LOG: [:0]const u8 = "zig-out/smoke-e2e-watch-gui.log";
 /// `--debug-events` printed the events the workspace stage caused and
 /// the snapshot swaps its font resizes forced (a resize answers with a
 /// SNAPSHOT), each tagged with its session.
+const ICON_LOG = "zig-out/smoke-e2e-gui.log";
+/// Icons the rig's theme promises and does not have: what the terminal's
+/// menus and the palette draw, and what a real theme got wrong.
+const LYING_ICONS = [_][]const u8{ "utilities-terminal-symbolic", "system-file-manager-symbolic", "text-javascript" };
+
+/// Give the GUI an icon theme whose cache names files that are gone, and
+/// keep its stderr, where GTK reports each one it was sent to.
+/// @return the descriptor for the GUI's stderr; -1 when GTK's cache tool is missing.
+fn lyingIconTheme(rt: [:0]const u8) !c_int {
+    var cmd_buf: [2048]u8 = undefined;
+    const cmd = try std.fmt.bufPrintSentinel(&cmd_buf,
+        \\set -e; command -v gtk4-update-icon-cache >/dev/null || exit 7
+        \\cd {s}; mkdir -p icons/Liar/apps/16 gtk-4.0 glib-2.0/settings
+        \\printf '[Icon Theme]\nName=Liar\nInherits=Adwaita,hicolor\nDirectories=apps/16\n[apps/16]\nSize=16\nType=Scalable\nMinSize=8\nMaxSize=512\n' > icons/Liar/index.theme
+        \\for n in {s} {s} {s}; do echo '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>' > icons/Liar/apps/16/$n.svg; done
+        \\gtk4-update-icon-cache -q -f icons/Liar; rm icons/Liar/apps/16/*.svg
+        \\printf '[Settings]\ngtk-icon-theme-name=Liar\n' > gtk-4.0/settings.ini
+        \\printf "[org/gnome/desktop/interface]\nicon-theme='Liar'\n" > glib-2.0/settings/keyfile
+    , .{ rt, LYING_ICONS[0], LYING_ICONS[1], LYING_ICONS[2] }, 0);
+    const status = c.system(cmd.ptr);
+    if (c.WIFEXITED(status) and c.WEXITSTATUS(status) == 7) return -1;
+    if (status != 0) return error.ThemeFailed;
+    _ = c.setenv("GSETTINGS_BACKEND", "keyfile", 1);
+    // Else the desktop's settings portal names the user's own theme.
+    _ = c.setenv("GDK_DEBUG", "no-portals", 1);
+
+    // Through tee: a failing run still shows the GUI's own words.
+    var pipe: [2]c_int = undefined;
+    if (c.pipe(&pipe) != 0) return error.PipeFailed;
+    const pid = c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        _ = c.dup2(pipe[0], 0);
+        _ = c.dup2(2, 1);
+        _ = c.close(pipe[0]);
+        _ = c.close(pipe[1]);
+        const argv = [_:null]?[*:0]const u8{ "tee", ICON_LOG };
+        _ = c.execvp("tee", @ptrCast(@constCast(&argv)));
+        c._exit(127);
+    }
+    _ = c.close(pipe[0]);
+    return pipe[1];
+}
+
+var js_folder_buf: [256]u8 = undefined;
+/// A folder with a JavaScript file, whose icon is one of `LYING_ICONS`.
+fn jsFolder(rt: [:0]const u8) ?[]const u8 {
+    const dir = std.fmt.bufPrintSentinel(&js_folder_buf, "{s}/js", .{rt}, 0) catch return null;
+    _ = c.mkdir(dir.ptr, 0o700);
+    var file_buf: [300]u8 = undefined;
+    const file = std.fmt.bufPrintSentinel(&file_buf, "{s}/page.js", .{dir}, 0) catch return null;
+    return if (writeFile(file, "let x = 1;\n")) dir else null;
+}
+
+/// Null when the lying theme was in use and GTK never went for one of the
+/// files it does not have.
+fn iconLogStage(allocator: std.mem.Allocator) ?[]const u8 {
+    if (!icon_theme_lies) return null;
+    const log = readFileAlloc(allocator, ICON_LOG) orelse return "the GUI's stderr log is missing";
+    defer allocator.free(log);
+    if (std.mem.indexOf(u8, log, "Failed to load icon")) |at| {
+        const end = std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len;
+        say(log[at..@min(end, at + 300)]);
+        return "an icon was drawn from a file the theme only promises: it shows as a broken image";
+    }
+    if (std.mem.indexOf(u8, log, "/icons/Liar/") == null)
+        return "the GUI never met the theme with the stale cache: the icon check proved nothing";
+    return null;
+}
+
+/// Set once the GUI runs under `lyingIconTheme`.
+var icon_theme_lies = false;
+
 fn debugEventsLogStage(allocator: std.mem.Allocator) ?[]const u8 {
     const log = readFileAlloc(allocator, std.mem.span(debug_events_log)) orelse
         return "--debug-events: the GUI's stderr log is missing";
