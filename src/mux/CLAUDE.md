@@ -63,6 +63,11 @@ redial from inside a server loop is bounded by `REDIAL_MS` (1 s). An EVENTS batc
 once it drained, and a resize to the size a session already has answers only its sender. A
 `Client`'s queue is consumed by moving `wbuf_head`; sliding `wbuf` on every write made a large
 snapshot quadratic.
+**A worker with nothing timed to do sleeps 5 s, everything else ticks at 500 ms** (`Daemon.restMs`,
+`quietWorker`). Whatever `tick` or `reap` does by the CLOCK, rather than because a descriptor is
+ready, must be in `quietWorker`'s list or clamp the poll timeout itself as `castTick` and
+`framesTick` do; missing from both it runs up to 5 s late, and only on an idle session.
+
 
 **A copy resumed by path is a NEW job** under the request's own policy, which takes over the
 failed job's stage (`<id>.copy`; `keep_partial` is what keeps one) and starts again when the

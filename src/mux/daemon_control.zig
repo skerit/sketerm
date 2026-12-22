@@ -999,6 +999,56 @@ fn testWorkerRetired(d: *Daemon) bool {
     return !d.running;
 }
 
+test "a worker rests long only while nothing it does by the clock is pending" {
+    const t = std.testing;
+    const a = t.allocator;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, WORKER_META_BUF));
+    defer _ = c.close(pair[0]);
+    const worker = try initWorker(a, pair[1], "", "");
+    defer worker.deinit();
+    const s = try worker.spawnSession(.{ .name = "quiet", .argv = &.{ "/bin/sh", "-c", "read x" }, .local = true, .rows = 24, .cols = 80 });
+    try worker.sessions.append(a, s);
+    // The broker has not heard of the session yet.
+    try t.expectEqual(Daemon.TICK_MS, worker.restMs());
+    try worker.tick(0);
+    try t.expectEqual(Daemon.QUIET_TICK_MS, worker.restMs());
+
+    // Output the throttled push still owes the broker.
+    s.last_activity_ms += 1;
+    try t.expectEqual(Daemon.TICK_MS, worker.restMs());
+    s.last_activity_ms -= 1;
+    // A session that expires, and one held for its spawner after its exit.
+    s.ttl_ms = 1000;
+    try t.expectEqual(Daemon.TICK_MS, worker.restMs());
+    s.ttl_ms = 0;
+    s.exited = true;
+    try t.expectEqual(Daemon.TICK_MS, worker.restMs());
+    s.exited = false;
+    // A viewer that came or went since the last push.
+    worker.wpush.clients = 1;
+    try t.expectEqual(Daemon.TICK_MS, worker.restMs());
+    worker.wpush.clients = 0;
+    // An assistant in the session: its screen is read on a timer.
+    worker.peers.session_peer = .{};
+    try t.expectEqual(Daemon.TICK_MS, worker.restMs());
+    worker.peers.session_peer = null;
+    try t.expectEqual(Daemon.QUIET_TICK_MS, worker.restMs());
+
+    // An orphan has no broker to owe anything.
+    s.last_activity_ms += 1;
+    const control = worker.control_fd;
+    worker.control_fd = -1;
+    try t.expectEqual(Daemon.QUIET_TICK_MS, worker.restMs());
+    worker.control_fd = control;
+    s.last_activity_ms -= 1;
+
+    // A broker keeps its pace: links, tickets and scans all count on it.
+    worker.role = .broker;
+    try t.expectEqual(Daemon.TICK_MS, worker.restMs());
+    worker.role = .worker;
+}
+
 test "a child that exits before the broker hands its spawner over still delivers screen, log and exit" {
     const t = std.testing;
     const a = t.allocator;

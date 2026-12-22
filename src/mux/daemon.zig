@@ -3692,6 +3692,45 @@ pub const Daemon = struct {
         self.allocator.destroy(self);
     }
 
+    /// Poll timeout of the loop, and of a worker with nothing timed to do.
+    pub const TICK_MS: i32 = 500;
+    pub const QUIET_TICK_MS: i32 = 5000;
+
+    /// How long the loop may sleep when no descriptor wakes it. Every
+    /// session has a worker, and most sit at a prompt nobody types at;
+    /// each woke twice a second to look at timers it did not have.
+    pub fn restMs(self: *const Daemon) i32 {
+        return if (self.quietWorker()) QUIET_TICK_MS else TICK_MS;
+    }
+
+    /// Nothing in `tick` is due by the clock: what is left (the adoption
+    /// listener's own check) can wait. A new thing that `tick` or `reap`
+    /// does by time, rather than when a descriptor is ready, belongs in
+    /// this list, or it runs up to `QUIET_TICK_MS` late.
+    fn quietWorker(self: *const Daemon) bool {
+        if (!self.isWorker() or self.sessions.items.len == 0) return false;
+        inline for (.{
+            "channels",   "uploads",   "downloads",    "fs_views",    "fs_listings", "fs_jobs",
+            "debug_jobs", "lsp_reaps", "panel_routes", "web_engines",
+        }) |list| if (@field(self, list).items.len != 0) return false;
+        if (self.peers.session_peer != null or self.unsent_end != null or self.drain_deadline_ms != 0) return false;
+        for (self.sessions.items) |s| {
+            if (s.exited or s.ttl_ms != 0 or s.display or s.app) return false;
+            if (s.castPtr() != null or s.cast_recorder != null) return false;
+            if (s.xwayland != null or s.a11y != null or s.winstream != null) return false;
+        }
+        // `reap` drops a client after this tick's metadata push, so the
+        // broker still has to hear about it.
+        const told = self.wpush;
+        if (self.control_fd >= 0 and (!told.inited or told.refused or
+            told.clients != self.clients.items.len or
+            told.activity != self.sessions.items[0].last_activity_ms)) return false;
+        for (self.clients.items) |cl| {
+            if (cl.dead or cl.needs_resync or cl.queuedBytes() > 0) return false;
+        }
+        return true;
+    }
+
     /// Run until a SHUTDOWN frame arrives or `running` is cleared.
     pub fn run(self: *Daemon) !void {
         log.init();
@@ -3706,7 +3745,7 @@ pub const Daemon = struct {
             @tagName(self.role),
             if (self.sock_path.len > 0) self.sock_path else "-",
         });
-        while (self.running) try self.tick(500);
+        while (self.running) try self.tick(self.restMs());
         log.info("daemon shutting down", .{});
         // A broker that is NOT handing over ends its sessions: every
         // worker gets the graceful 'K' (idempotent after `retire`). A
