@@ -2090,12 +2090,13 @@ fn replayRenameBatch(self: *BrowserView, hc: *HostConn, op: *UndoOp, direction: 
             return self.restoreHistory(op, direction);
         };
     }
-    var k: usize = 0;
-    while (k < n) : (k += 1) {
+    var current = batchrename.Walk{ .rest = op.a, .backwards = direction == .undo };
+    var original = batchrename.Walk{ .rest = op.b, .backwards = direction == .undo };
+    for (0..n) |k| {
+        const cur = current.next() orelse break;
+        const orig = original.next() orelse break;
         const i = if (direction == .undo) n - 1 - k else k;
         if (op.batch_members.len != 0 and !op.batch_members[i]) continue;
-        const cur = batchrename.nth(op.a, i) orelse break;
-        const orig = batchrename.nth(op.b, i) orelse break;
         const sent = if (direction == .undo) addRenameToRun(self, run, cur, orig) else addRenameToRun(self, run, orig, cur);
         if (!sent) break;
     }

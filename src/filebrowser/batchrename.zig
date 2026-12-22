@@ -229,25 +229,28 @@ pub fn encodePairs(allocator: std.mem.Allocator, pairs: []const [2][]const u8) !
     return .{ .current = try cur.toOwnedSlice(allocator), .original = try orig.toOwnedSlice(allocator) };
 }
 
-/// Iterate an encoded list (see `encodePairs`).
-pub fn iterate(list: []const u8) std.mem.SplitIterator(u8, .scalar) {
-    return std.mem.splitScalar(u8, list, 0);
-}
-
 pub fn count(list: []const u8) usize {
     if (list.len == 0) return 0;
     return std.mem.count(u8, list, "\x00") + 1;
 }
 
-/// The n-th element of an encoded list.
-pub fn nth(list: []const u8, n: usize) ?[]const u8 {
-    var it = iterate(list);
-    var i: usize = 0;
-    while (it.next()) |p| : (i += 1) {
-        if (i == n) return p;
+/// Walks an encoded list (see `encodePairs`) from either end.
+pub const Walk = struct {
+    rest: ?[]const u8,
+    backwards: bool = false,
+
+    pub fn next(self: *Walk) ?[]const u8 {
+        const rest = self.rest orelse return null;
+        if (self.backwards) {
+            const cut = std.mem.lastIndexOfScalar(u8, rest, 0);
+            self.rest = if (cut) |at| rest[0..at] else null;
+            return if (cut) |at| rest[at + 1 ..] else rest;
+        }
+        const cut = std.mem.indexOfScalar(u8, rest, 0);
+        self.rest = if (cut) |at| rest[at + 1 ..] else null;
+        return rest[0 .. cut orelse rest.len];
     }
-    return null;
-}
+};
 
 const t = std.testing;
 
@@ -318,9 +321,17 @@ test "undo pairs round-trip through the NUL-separated encoding" {
     defer a.free(enc.current);
     defer a.free(enc.original);
     try t.expectEqual(@as(usize, 2), count(enc.current));
-    try t.expectEqualStrings("/d/b", nth(enc.current, 0).?);
-    try t.expectEqualStrings("/d/c d", nth(enc.original, 1).?);
-    try t.expectEqual(@as(?[]const u8, null), nth(enc.original, 2));
+    for ([_]bool{ false, true }) |backwards| {
+        var current = Walk{ .rest = enc.current, .backwards = backwards };
+        var original = Walk{ .rest = enc.original, .backwards = backwards };
+        for (0..2) |k| {
+            const pair = pairs[if (backwards) 1 - k else k];
+            try t.expectEqualStrings(pair[1], current.next().?);
+            try t.expectEqualStrings(pair[0], original.next().?);
+        }
+        try t.expectEqual(@as(?[]const u8, null), current.next());
+        try t.expectEqual(@as(?[]const u8, null), original.next());
+    }
     try t.expectEqual(@as(usize, 0), count(""));
 }
 
