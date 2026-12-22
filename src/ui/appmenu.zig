@@ -44,13 +44,14 @@ pub const Identity = enum {
         };
     }
 
-    /// Only three app icons ship; the editor and the viewer are hosted
-    /// by the terminal identity and use its icon.
+    /// Every identity ships its own icon, named after its app id.
     fn iconName(self: Identity) [*:0]const u8 {
         return switch (self) {
+            .terminal => "dev.sker.sketerm",
             .files => "dev.sker.sketerm.files",
             .web => "dev.sker.sketerm.web",
-            else => "dev.sker.sketerm",
+            .editor => "dev.sker.sketerm.editor",
+            .viewer => "dev.sker.sketerm.viewer",
         };
     }
 };
