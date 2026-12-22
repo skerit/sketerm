@@ -2572,15 +2572,24 @@ fn tabChildInsertSelected(ctx: *Ctx, idx: c_uint) void {
 
 const input_mod = @import("input.zig");
 
+const KeybindRow = union(enum) {
+    act: input_mod.Action,
+    ed: ecmd.Command,
+
+    fn title(self: KeybindRow) []const u8 {
+        return switch (self) {
+            .act => |a| input_mod.actionLabel(a),
+            .ed => |cmd| ecmd.label(cmd),
+        };
+    }
+};
+
 const KeybindRowCtx = struct {
     allocator: std.mem.Allocator,
     parent: *Ctx,
     /// Which binding this row edits: a window/pane action
     /// (`keybind.*`) or an editor-face command (`editor_keybind.*`).
-    which: union(enum) {
-        act: input_mod.Action,
-        ed: ecmd.Command,
-    },
+    which: KeybindRow,
     button: *c.GtkButton,
     /// Captures the next keypress when "Press a key…" is active.
     capture_ctrl: ?*c.GtkEventController = null,
@@ -2594,8 +2603,7 @@ fn keybindsPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
 
     const group = c.adw_preferences_group_new();
     c.adw_preferences_group_set_title(@ptrCast(@alignCast(group)), "Keybindings");
-    c.adw_preferences_group_set_description(@ptrCast(@alignCast(group)), "Click an action's button to record a new shortcut. Esc cancels; " ++
-        "Backspace unbinds. Conflicts log a warning to stderr.");
+    c.adw_preferences_group_set_description(@ptrCast(@alignCast(group)), "Click a shortcut, then press the new keys. Escape cancels, Backspace removes the shortcut.");
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(group)));
 
     inline for (reflect.fields(input_mod.Action)) |field| {
@@ -2605,10 +2613,7 @@ fn keybindsPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
 
     const ed_group = c.adw_preferences_group_new();
     c.adw_preferences_group_set_title(@ptrCast(@alignCast(ed_group)), "Editor Commands");
-    c.adw_preferences_group_set_description(@ptrCast(@alignCast(ed_group)), "Chords active only while the editor canvas has focus. " ++
-        // The description is Pango markup: a bare <command> is an unclosed
-        // tag, and a parse failure drops the WHOLE description silently.
-        "Stored as editor_keybind.&lt;command&gt; lines; they never shadow a terminal key.");
+    c.adw_preferences_group_set_description(@ptrCast(@alignCast(ed_group)), "These work only while an editor has the focus, and never take a key away from the terminal.");
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(ed_group)));
 
     inline for (reflect.fields(ecmd.Command)) |field| {
@@ -2617,17 +2622,13 @@ fn keybindsPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     }
 }
 
-fn addKeybindRow(group: *c.AdwPreferencesGroup, ctx: *Ctx, which: @FieldType(KeybindRowCtx, "which")) void {
+fn addKeybindRow(group: *c.AdwPreferencesGroup, ctx: *Ctx, which: KeybindRow) void {
     const row = c.adw_action_row_new();
-    const lbl = switch (which) {
-        .act => |a| input_mod.actionLabel(a),
-        .ed => |cmd| ecmd.label(cmd),
-    };
     // No label carries a markup character today, but the two tables are
     // extended by hand and the row title is a markup label: an added
     // "Find & replace" would silently render as nothing at all.
     var label_buf: [256]u8 = undefined;
-    c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), (markupEscape(&label_buf, lbl) catch MARKUP_TOO_LONG).ptr);
+    c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), (markupEscape(&label_buf, which.title()) catch MARKUP_TOO_LONG).ptr);
 
     const button = c.gtk_button_new();
     c.gtk_widget_set_valign(button, c.GTK_ALIGN_CENTER);
@@ -2648,57 +2649,128 @@ fn addKeybindRow(group: *c.AdwPreferencesGroup, ctx: *Ctx, which: @FieldType(Key
 /// Whether config entry `name` binds this row's command. Terminal rows
 /// resolve through `actionFromName`, so a legacy alias (`keybind.copy`)
 /// is the row it always meant.
-fn keybindRowMatches(which: @FieldType(KeybindRowCtx, "which"), name: []const u8) bool {
+fn keybindRowMatches(which: KeybindRow, name: []const u8) bool {
     return switch (which) {
         .act => |a| input_mod.actionFromName(name) == a,
         .ed => |cmd| std.mem.eql(u8, name, ecmd.name(cmd)),
     };
 }
 
-fn refreshKeybindButtonLabel(rctx: *KeybindRowCtx) void {
-    // Look up the active accel: config override wins, otherwise the
-    // default table for this row's kind.
-    const list = switch (rctx.which) {
-        .act => rctx.parent.cfg.keybinds.items,
-        .ed => rctx.parent.cfg.editor_keybinds.items,
+/// The config's own shortcut for a row, "" for none; null when the config
+/// leaves the default. The LAST entry is the one `rebuildBindings` leaves
+/// in force.
+fn keybindOverride(ctx: *Ctx, which: KeybindRow) ?[]const u8 {
+    const list = switch (which) {
+        .act => ctx.cfg.keybinds.items,
+        .ed => ctx.cfg.editor_keybinds.items,
     };
-    var accel: []const u8 = "";
-    var found_in_config = false;
-    // The LAST matching entry is the one `rebuildBindings` leaves in force.
-    for (list) |kb| {
-        if (keybindRowMatches(rctx.which, kb.name)) {
-            accel = kb.accel;
-            found_in_config = true;
+    var i = list.len;
+    while (i > 0) {
+        i -= 1;
+        if (keybindRowMatches(which, list[i].name)) return list[i].accel;
+    }
+    return null;
+}
+
+const Chord = struct {
+    keyval: c_uint,
+    mods: c_uint,
+
+    fn parse(accel: []const u8) ?Chord {
+        const p = input_mod.parseAccel(accel) orelse return null;
+        return .{ .keyval = p.keyval, .mods = p.mods & input_mod.SIGNIFICANT_MODS };
+    }
+};
+
+/// The shortcuts a row has now, the one to show first.
+fn keybindChords(ctx: *Ctx, which: KeybindRow, buf: *[8]Chord) []const Chord {
+    var n: usize = 0;
+    if (keybindOverride(ctx, which)) |accel| {
+        if (Chord.parse(accel)) |k| {
+            buf[0] = k;
+            n = 1;
         }
+    } else switch (which) {
+        .act => |action| for (input_mod.default_bindings) |b| {
+            if (b.action != action or n == buf.len) continue;
+            buf[n] = .{ .keyval = b.keyval, .mods = b.mods & input_mod.SIGNIFICANT_MODS };
+            n += 1;
+        },
+        .ed => |cmd| for (ecmd.defaultAccels(cmd)) |accel| {
+            if (n == buf.len) break;
+            buf[n] = Chord.parse(accel) orelse continue;
+            n += 1;
+        },
     }
-    if (!found_in_config) {
-        switch (rctx.which) {
-            .act => |action| {
-                // Fall back to first matching default.
-                for (input_mod.default_bindings) |b| {
-                    if (b.action == action) {
-                        const s = input_mod.accelToString(rctx.parent.allocator, b.keyval, b.mods) catch return;
-                        defer rctx.parent.allocator.free(s);
-                        setButtonLabel(rctx.button, s);
-                        return;
-                    }
-                }
-            },
-            .ed => |cmd| {
-                // Palette-only commands ship without a chord.
-                const d = ecmd.defaultAccel(cmd);
-                setButtonLabel(rctx.button, if (d.len > 0) d else "(unbound)");
-                return;
-            },
-        }
-        setButtonLabel(rctx.button, "(unbound)");
+    return buf[0..n];
+}
+
+/// Another row of the same kind that already has this shortcut.
+fn keybindHolder(ctx: *Ctx, which: KeybindRow, key: Chord) ?KeybindRow {
+    switch (which) {
+        .act => |own| for (std.enums.values(input_mod.Action)) |a| {
+            if (a != own and keybindHas(ctx, .{ .act = a }, key)) return .{ .act = a };
+        },
+        .ed => |own| for (std.enums.values(ecmd.Command)) |cmd| {
+            if (cmd != own and keybindHas(ctx, .{ .ed = cmd }, key)) return .{ .ed = cmd };
+        },
+    }
+    return null;
+}
+
+fn keybindHas(ctx: *Ctx, which: KeybindRow, key: Chord) bool {
+    var buf: [8]Chord = undefined;
+    for (keybindChords(ctx, which, &buf)) |k| if (std.meta.eql(k, key)) return true;
+    return false;
+}
+
+test "a shortcut finds the other action that has it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const defaults: Config = .{};
+    var ctx: Ctx = undefined;
+    ctx.cfg = try defaults.cloneInto(arena.allocator());
+    const key = Chord.parse("<Control><Shift>t").?;
+    try t.expectEqual(KeybindRow{ .act = .new_tab }, keybindHolder(&ctx, .{ .act = .close_tab }, key).?);
+    try t.expectEqual(@as(?KeybindRow, null), keybindHolder(&ctx, .{ .act = .new_tab }, key));
+    // The config moved it, unset it, and spelled the last word wrong.
+    for ([_][]const u8{ "<Control>F9", "", "<Nope>x" }) |accel| {
+        try ctx.cfg.keybinds.append(arena.allocator(), .{ .name = "new_tab", .accel = accel });
+        try t.expectEqual(@as(?KeybindRow, null), keybindHolder(&ctx, .{ .act = .close_tab }, key));
+    }
+    // An editor key is not a terminal key's rival.
+    const save = Chord.parse(ecmd.defaultAccel(.save)).?;
+    try t.expectEqual(@as(?KeybindRow, null), keybindHolder(&ctx, .{ .ed = .save }, save));
+    try t.expect(keybindHas(&ctx, .{ .ed = .save }, save));
+}
+
+fn refreshKeybindButtonLabel(rctx: *KeybindRowCtx) void {
+    const allocator = rctx.parent.allocator;
+    var buf: [8]Chord = undefined;
+    const chords = keybindChords(rctx.parent, rctx.which, &buf);
+    if (chords.len > 0) if (input_mod.accelLabel(allocator, chords[0].keyval, chords[0].mods)) |label| {
+        defer allocator.free(label);
+        setButtonLabel(rctx.button, label);
         return;
-    }
-    if (accel.len == 0) {
-        setButtonLabel(rctx.button, "(unbound)");
-        return;
-    }
-    setButtonLabel(rctx.button, accel);
+    };
+    // A shortcut the config spells wrong stays readable here.
+    const accel = keybindOverride(rctx.parent, rctx.which) orelse "";
+    setButtonLabel(rctx.button, if (accel.len > 0) accel else "Not set");
+}
+
+/// Say so when a new shortcut was taken from something else: both rows
+/// show it, and only the new one gets the key.
+fn tellKeybindTaken(rctx: *KeybindRowCtx, key: Chord) void {
+    const shell = rctx.parent.shell orelse return;
+    const holder = keybindHolder(rctx.parent, rctx.which, key) orelse return;
+    const label = input_mod.accelLabel(rctx.parent.allocator, key.keyval, key.mods) orelse return;
+    defer rctx.parent.allocator.free(label);
+    var text: [512]u8 = undefined;
+    // A toast's title is markup, and a key's name may be "<".
+    const plain = std.fmt.bufPrint(&text, "{s} was already used for \u{201c}{s}\u{201d}", .{ label, holder.title() }) catch return;
+    var escaped: [1024]u8 = undefined;
+    shell.toast((markupEscape(&escaped, plain) catch return).ptr, 8);
 }
 
 fn setButtonLabel(button: *c.GtkButton, text: []const u8) void {
@@ -2771,6 +2843,7 @@ fn onKeybindCapture(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, stat
     defer rctx.parent.allocator.free(accel);
     setKeybind(rctx, accel);
     finishCapture(rctx);
+    if (Chord.parse(accel)) |key| tellKeybindTaken(rctx, key);
     return 1;
 }
 

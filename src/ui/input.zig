@@ -601,6 +601,16 @@ fn rewriteCmdAliases(accel: []const u8, out: []u8) ?usize {
     return w;
 }
 
+/// A key the way menus write it, "Shift+Ctrl+T". Null when there is none.
+pub fn accelLabel(allocator: std.mem.Allocator, keyval: c_uint, mods: c_uint) ?[:0]u8 {
+    if (keyval == 0) return null;
+    // What X11 calls Shift+Tab; the user pressed Tab.
+    const key: c_uint = if (keyval == c.GDK_KEY_ISO_Left_Tab) c.GDK_KEY_Tab else keyval;
+    const ptr = c.gtk_accelerator_get_label(key, mods) orelse return null;
+    defer c.g_free(ptr);
+    return allocator.dupeSentinel(u8, std.mem.span(@as([*:0]const u8, @ptrCast(ptr))), 0) catch null;
+}
+
 /// Parse a GTK accelerator string. Returns null on failure (e.g. the
 /// user typed garbage in their config). Caller filters.
 pub fn parseAccel(accel: []const u8) ?struct { keyval: c_uint, mods: c_uint } {

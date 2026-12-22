@@ -116,9 +116,9 @@ pub fn showShortcuts(allocator: std.mem.Allocator, parent: ?*c.GtkWindow) void {
 
     for (list.items) |b| {
         const row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 12).?;
-        const accel_ptr = c.gtk_accelerator_get_label(b.keyval, b.mods);
-        const accel = c.gtk_label_new(accel_ptr).?;
-        if (accel_ptr != null) c.g_free(accel_ptr);
+        const key = input.accelLabel(allocator, b.keyval, b.mods);
+        defer if (key) |k| allocator.free(k);
+        const accel = c.gtk_label_new(if (key) |k| k.ptr else null).?;
         c.gtk_label_set_xalign(@ptrCast(accel), 1);
         c.gtk_widget_set_size_request(accel, 190, -1);
         c.gtk_widget_add_css_class(accel, "sketerm-shortcut-accel");

@@ -628,25 +628,12 @@ fn findEdBindingLabel(arena: std.mem.Allocator, window: *Window, cmd: ecmd.Comma
     }
     if (accel.len == 0) return null;
     const parsed = input.parseAccel(accel) orelse return null;
-    const label_ptr = c.gtk_accelerator_get_label(parsed.keyval, parsed.mods);
-    if (label_ptr == null) return null;
-    defer c.g_free(label_ptr);
-    const label = std.mem.span(@as([*:0]const u8, @ptrCast(label_ptr)));
-    const z = arena.allocSentinel(u8, label.len, 0) catch return null;
-    @memcpy(z, label);
-    return z.ptr;
+    return (input.accelLabel(arena, parsed.keyval, parsed.mods) orelse return null).ptr;
 }
 
 fn findBindingLabel(arena: std.mem.Allocator, window: *Window, action: input.Action) ?[*:0]const u8 {
     for (window.bindings.items) |b| {
-        if (b.action != action) continue;
-        const label_ptr = c.gtk_accelerator_get_label(b.keyval, b.mods);
-        if (label_ptr == null) return null;
-        defer c.g_free(label_ptr);
-        const label = std.mem.span(@as([*:0]const u8, @ptrCast(label_ptr)));
-        const z = arena.allocSentinel(u8, label.len, 0) catch return null;
-        @memcpy(z, label);
-        return z.ptr;
+        if (b.action == action) return (input.accelLabel(arena, b.keyval, b.mods) orelse return null).ptr;
     }
     return null;
 }
