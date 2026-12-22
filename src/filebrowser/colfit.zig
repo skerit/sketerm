@@ -31,6 +31,16 @@ pub fn nameReserve(viewport: i32) i32 {
     return @max(MIN_NAME_WIDTH, @divFloor(viewport, NAME_SHARE_DIV));
 }
 
+/// A default width for interface text of `points` at `dpi` (GTK's
+/// 1024ths; not positive = unset, 96). The defaults are measured at
+/// 11 pt and 96 dpi, and a larger font cut the values off in them.
+/// Never narrower than the default itself.
+pub fn forText(width: i32, points: f64, dpi: i32) i32 {
+    const real: f64 = if (dpi > 0) @as(f64, @floatFromInt(dpi)) / 1024 else 96;
+    const scale = std.math.clamp((points / 11) * (real / 96), 1, 4);
+    return @intFromFloat(@ceil(@as(f64, @floatFromInt(width)) * scale));
+}
+
 /// One non-Name column's wish.
 pub const Want = struct {
     /// Stored (dragged) width, or the default when never dragged.
@@ -86,6 +96,15 @@ pub fn dragCap(viewport: i32, others: i32, default: i32) i32 {
 }
 
 const t = std.testing;
+
+test "forText widens with the font and never narrows" {
+    try t.expectEqual(@as(i32, 104), forText(104, 11, 96 * 1024));
+    try t.expectEqual(@as(i32, 104), forText(104, 11, -1));
+    try t.expectEqual(@as(i32, 104), forText(104, 9, 96 * 1024));
+    // 10 pt at 124.8 dpi, a KDE desktop with 130 % text.
+    try t.expectEqual(@as(i32, 123), forText(104, 10, 127795));
+    try t.expectEqual(@as(i32, 416), forText(104, 200, 96 * 1024));
+}
 
 test "clampStored keeps never-dragged and bounds the rest" {
     try t.expectEqual(@as(i32, 0), clampStored(0));

@@ -576,15 +576,28 @@ pub const ColumnRef = union(enum) {
 /// Below this a dragged Name column is nothing but an icon stub.
 pub const MIN_NAME_WIDTH: i32 = colfit.MIN_NAME_WIDTH;
 
-/// The width of a column when the user has never dragged it.
+/// The width of a column when the user has never dragged it, for the
+/// font the interface is drawn in.
 pub fn defaultColumnWidth(ref: ColumnRef) i32 {
-    return switch (ref) {
+    const width = switch (ref) {
         // Auto: the name column takes the leftover width instead of a
         // fixed number; callers treat 0 as that mode.
-        .name => 0,
+        .name => return 0,
         .fixed => |col| col.width(),
         .attr => browser_model.ATTR_COLUMN_WIDTH,
     };
+    const display = c.gdk_display_get_default() orelse return width;
+    const settings = c.gtk_settings_get_for_display(display) orelse return width;
+    var name: ?[*:0]u8 = null;
+    var dpi: c_int = -1;
+    c.g_object_get(@as(?*anyopaque, @ptrCast(settings)), "gtk-font-name", &name, "gtk-xft-dpi", &dpi, @as(?*anyopaque, null));
+    const font = name orelse return width;
+    defer c.g_free(font);
+    const desc = c.pango_font_description_from_string(font) orelse return width;
+    defer c.pango_font_description_free(desc);
+    const size = c.pango_font_description_get_size(desc);
+    if (size <= 0 or c.pango_font_description_get_size_is_absolute(desc) != 0) return width;
+    return colfit.forText(width, @as(f64, @floatFromInt(size)) / @as(f64, c.PANGO_SCALE), dpi);
 }
 
 /// THE width of one details column, in the header and in every row.
