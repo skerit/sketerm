@@ -576,6 +576,26 @@ pub const Worker = struct {
         self.allocator.destroy(self);
     }
 
+    /// Send the worker one control datagram; false when it has no room,
+    /// because it stopped reading them, or is gone.
+    pub fn tell(self: *const Worker, msg: []const u8) bool {
+        return @import("daemon_control.zig").controlTrySend(self.control_fd, msg, -1);
+    }
+
+    /// End the session: 'K', which lets the worker tell its clients, or a
+    /// signal when it stopped reading so long ago that no 'K' fits.
+    pub fn stop(self: *const Worker) void {
+        if (self.tell("K")) return;
+        // Any other failure means it is gone, and its pid may be another's.
+        switch (std.posix.errno(@as(c_int, -1))) {
+            .AGAIN, .NOBUFS => {},
+            else => return,
+        }
+        if (self.pid <= 0) return;
+        log.warn("session {s}: its worker pid={d} no longer listens; killing it", .{ self.name, self.pid });
+        _ = c.kill(self.pid, c.SIGKILL);
+    }
+
     pub fn matchesName(self: *const Worker, candidate: []const u8) bool {
         return identityMatches(self.name, self.origin_name, candidate);
     }
@@ -3700,7 +3720,7 @@ pub const Daemon = struct {
         // which is the handover's and a crash's path, not a stop's.
         if (!self.isWorker() and !self.handing_over) {
             for (self.workers.items) |w| {
-                if (!w.dead and !w.adopting) _ = daemon_control.controlSend(w.control_fd, "K", -1);
+                if (!w.dead and !w.adopting) w.stop();
             }
         }
         // The run loop exits the same tick `running` is cleared, so any frame
@@ -6981,7 +7001,7 @@ pub const Daemon = struct {
         if (!self.isWorker() or self.control_fd < 0) return;
         var buf: [160]u8 = undefined;
         const msg = endDatagram(&buf, end) orelse return;
-        self.unsent_end = if (daemon_control.controlTrySend(self.control_fd, msg)) null else end;
+        self.unsent_end = if (daemon_control.controlTrySend(self.control_fd, msg, -1)) null else end;
     }
 
     pub fn flushUnsentEnd(self: *Daemon) void {

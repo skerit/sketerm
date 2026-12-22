@@ -31,7 +31,6 @@ const SessionInfo = dmod.SessionInfo;
 const RenameReq = dmod.RenameReq;
 const SessionOriginId = dmod.SessionOriginId;
 const daemon_control = @import("daemon_control.zig");
-const controlSend = daemon_control.controlSend;
 const PassedClient = daemon_control.PassedClient;
 const WORKER_META_BUF = daemon_control.WORKER_META_BUF;
 const runWorker = daemon_control.runWorker;
@@ -927,7 +926,7 @@ pub fn brokerAttach(self: *Daemon, cl: *Client, payload: []const u8) void {
     @memcpy(msg[1..], &encoded);
     // The one control datagram whose loss the client can see: without it the
     // attach silently never lands. Report it instead of dropping the fd.
-    if (!controlSend(w.control_fd, &msg, cl.fd)) {
+    if (!daemon_control.controlTrySend(w.control_fd, &msg, cl.fd)) {
         cl.queueErr("session worker did not accept the client handoff");
         return;
     }
@@ -1136,7 +1135,7 @@ pub fn brokerKill(self: *Daemon, cl: *Client, payload: []const u8) void {
         cl.queueErr("display session identity changed");
         return;
     }
-    _ = controlSend(w.control_fd, "K", -1);
+    w.stop();
     w.dead = true;
     if (w.end == null) w.end = .{ .reason = .closed };
     cl.queueJson(.ok, .{ .ok = true });
@@ -1196,6 +1195,59 @@ test "broker kill origin fence preserves replacements and accepts exact or absen
     try t.expectEqual(@as(u8, 'K'), marker[0]);
 }
 
+test "a worker that stopped reading never blocks the broker, and a kill still ends it" {
+    const t = std.testing;
+    const a = t.allocator;
+    var control: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&control, 4096));
+    defer _ = c.close(control[0]);
+    defer _ = c.close(control[1]);
+    // Bounds a blocking send, so a regression fails instead of hanging.
+    const guard = c.struct_timeval{ .tv_sec = 1, .tv_usec = 0 };
+    try t.expectEqual(@as(c_int, 0), c.setsockopt(control[0], c.SOL_SOCKET, c.SO_SNDTIMEO, &guard, @sizeOf(c.struct_timeval)));
+
+    const pid = c.fork();
+    try t.expect(pid >= 0);
+    if (pid == 0) while (true) {
+        _ = c.usleep(1_000_000);
+    };
+    var alive = true;
+    defer if (alive) {
+        _ = c.kill(pid, c.SIGKILL);
+        _ = c.waitpid(pid, null, 0);
+    };
+
+    var empty: [0]u8 = .{};
+    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
+    defer broker.workers.deinit(a);
+    var requester = Client{ .allocator = a, .fd = -1 };
+    defer requester.rbuf.deinit(a);
+    defer requester.wbuf.deinit(a);
+    defer requester.audio_wbuf.deinit(a);
+    var stuck = Worker{
+        .allocator = a,
+        .name = @constCast("stuck"),
+        .origin_name = @constCast("stuck"),
+        .origin_id = "30000000000000000000000000000003".*,
+        .pid = pid,
+        .control_fd = control[0],
+    };
+    try broker.workers.append(a, &stuck);
+
+    while (stuck.tell("Zfiller")) {}
+    const before = nowMs();
+    replyBrokerRename(&broker, &stuck, 0, 1, true, "", "renamed");
+    brokerKill(&broker, &requester, "{\"name\":\"stuck\"}");
+    try t.expect(nowMs() - before < 500);
+    try t.expect(stuck.dead);
+    var waited: u32 = 0;
+    while (alive and waited < 200) : (waited += 1) {
+        alive = c.waitpid(pid, null, c.WNOHANG) != pid;
+        if (alive) _ = c.usleep(10_000);
+    }
+    try t.expect(!alive);
+}
+
 /// Answer whoever asked for a rename: a broker client directly, or the worker
 /// that forwarded one of its attached clients' requests.
 fn replyBrokerRename(
@@ -1215,7 +1267,7 @@ fn replyBrokerRename(
         const detail = if (ok) name else message;
         const n = @min(detail.len, msg.len - 10);
         @memcpy(msg[10..][0..n], detail[0..n]);
-        _ = controlSend(w.control_fd, msg[0 .. 10 + n], -1);
+        _ = w.tell(msg[0 .. 10 + n]);
         return;
     }
     for (self.clients.items) |candidate| {
@@ -1249,7 +1301,7 @@ fn applyBrokerRename(
     var msg: [1 + dmod.MAX_SESSION_NAME]u8 = undefined;
     msg[0] = 'R';
     @memcpy(msg[1..][0..new_name.len], new_name);
-    _ = controlSend(w.control_fd, msg[0 .. 1 + new_name.len], -1);
+    _ = w.tell(msg[0 .. 1 + new_name.len]);
     replyBrokerRename(self, w, requester_id, worker_request_id, true, "", w.name);
 }
 

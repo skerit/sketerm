@@ -36,7 +36,6 @@ const daemon_fsops = @import("daemon_fsops.zig");
 const daemon_transfer = @import("daemon_transfer.zig");
 const daemon_udp = @import("daemon_udp.zig");
 const daemon_web = @import("daemon_web.zig");
-const controlSend = daemon_control.controlSend;
 const handleAppA11y = daemon_apps.handleAppA11y;
 const handleAppList = daemon_apps.handleAppList;
 const handleFileClose = daemon_transfer.handleFileClose;
@@ -460,7 +459,7 @@ fn retire(self: *Daemon, cl: *Client) void {
     // adopt: no 'K', and the control-fd close at exit orphans them.
     if (!self.handing_over) {
         for (self.workers.items) |w| {
-            if (!w.dead and !w.adopting) _ = controlSend(w.control_fd, "K", -1);
+            if (!w.dead and !w.adopting) w.stop();
         }
     }
     self.running = false;

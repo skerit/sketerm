@@ -130,7 +130,7 @@ pub fn workerRequestRename(self: *Daemon, cl: *Client, new_name: []const u8) voi
     msg[0] = 'N';
     std.mem.writeInt(u64, msg[1..9], request_id, .little);
     @memcpy(msg[9..][0..new_name.len], new_name);
-    if (!controlTrySend(self.control_fd, msg[0 .. 9 + new_name.len])) {
+    if (!controlTrySend(self.control_fd, msg[0 .. 9 + new_name.len], -1)) {
         cl.queueErr("session rename could not reach the broker");
         return;
     }
@@ -785,7 +785,7 @@ pub fn maybePushMeta(self: *Daemon) void {
     defer aw.deinit();
     aw.writer.writeByte('M') catch return;
     std.json.Stringify.value(meta, .{}, &aw.writer) catch return;
-    if (!controlTrySend(self.control_fd, aw.written())) {
+    if (!controlTrySend(self.control_fd, aw.written(), -1)) {
         self.wpush.refused = true;
         self.wpush.last_push_ms = now;
         return;
@@ -850,18 +850,18 @@ pub fn controlRecv(fd: c_int, buf: []u8, fd_out: *c_int) isize {
     return n;
 }
 
-/// Send one broker/worker control datagram (+ optional fd). Returns false if
-/// the kernel refused it, which for the client-fd handoff is the one case the
-/// caller must report rather than swallow.
+/// Send one broker/worker control datagram (+ optional fd), waiting for
+/// room. Returns false if the kernel refused it. Only for a worker that is
+/// starting or ending, which has nothing else to do.
 pub fn controlSend(fd: c_int, bytes: []const u8, pass_fd: c_int) bool {
     return sendDatagram(fd, bytes, pass_fd, 0);
 }
 
-/// `controlSend` that fails instead of waiting for room. For everything a
-/// worker sends while its session lives: a broker stuck on a dead mount
-/// must not stop the shell too.
-pub fn controlTrySend(fd: c_int, bytes: []const u8) bool {
-    return sendDatagram(fd, bytes, -1, c.MSG_DONTWAIT);
+/// `controlSend` that fails instead of waiting. A side stuck on a dead
+/// mount must not stop the other: not the shell of a worker, and not the
+/// broker every other session and new tab depends on (`Worker.tell`).
+pub fn controlTrySend(fd: c_int, bytes: []const u8, pass_fd: c_int) bool {
+    return sendDatagram(fd, bytes, pass_fd, c.MSG_DONTWAIT);
 }
 
 fn sendDatagram(fd: c_int, bytes: []const u8, pass_fd: c_int, extra_flags: c_int) bool {
@@ -1139,7 +1139,7 @@ test "a broker that stops reading never blocks its worker, and hears everything 
     try t.expectEqual(@as(c_int, 0), c.setsockopt(pair[1], c.SOL_SOCKET, c.SO_SNDTIMEO, &guard, @sizeOf(c.struct_timeval)));
 
     maybePushMeta(worker);
-    while (controlTrySend(pair[1], "Zfiller")) {}
+    while (controlTrySend(pair[1], "Zfiller", -1)) {}
     try s.screen.resize(100, 30);
     const before = nowMs();
     maybePushMeta(worker);

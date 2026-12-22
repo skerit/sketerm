@@ -474,13 +474,15 @@ pub const Conn = struct {
     /// Last `tombstone_get` request id (replies echo it).
     tombstone_req: u32 = 0,
 
+    /// @throws error.NoDaemon when none listens there, error.DaemonBusy
+    ///   when one does and stopped accepting.
     pub fn connect(allocator: std.mem.Allocator, sock_path: []const u8) !Conn {
-        return connectWithin(allocator, sock_path, null);
+        return connectWithin(allocator, sock_path, PROBE_MS);
     }
 
-    /// `connect`, waiting at most `timeout_ms` (null = for ever) for room
-    /// in the backlog of a daemon that stopped accepting.
-    fn connectWithin(allocator: std.mem.Allocator, sock_path: []const u8, timeout_ms: ?i64) !Conn {
+    /// `connect`, waiting at most `timeout_ms` for room in the backlog of a
+    /// daemon that stopped accepting.
+    fn connectWithin(allocator: std.mem.Allocator, sock_path: []const u8, timeout_ms: i64) !Conn {
         const fd = @import("../util/platform.zig").socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
         if (fd < 0) return error.SocketFailed;
         errdefer _ = c.close(fd);
@@ -488,17 +490,18 @@ pub const Conn = struct {
         try sockpath.fillSockaddrUn(&addr, sock_path);
         // Linux bounds an AF_UNIX connect by the send timeout; Darwin
         // refuses at once on a full backlog, so nothing waits there.
-        if (timeout_ms) |ms| setSendTimeout(fd, @max(ms, 1));
+        setSendTimeout(fd, @max(timeout_ms, 1));
         if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) != 0) {
             // No socket file, or nobody listening on it: no daemon runs
             // there (never started, or retired), as opposed to one that
             // exists and refuses or breaks.
             return switch (std.posix.errno(@as(c_int, -1))) {
                 .NOENT, .CONNREFUSED => error.NoDaemon,
+                .AGAIN, .TIMEDOUT => error.DaemonBusy,
                 else => error.ConnectFailed,
             };
         }
-        if (timeout_ms != null) setSendTimeout(fd, 0);
+        setSendTimeout(fd, 0);
         return .{ .allocator = allocator, .fd = fd };
     }
 
@@ -609,11 +612,11 @@ pub const Conn = struct {
         defer allocator.free(path);
         if (Conn.connect(allocator, path)) |conn| {
             return probe(allocator, conn);
-        } else |_| {}
+        } else |err| if (err == error.DaemonBusy) return err; // it holds the sessions: no second one
         // A daemon that lost this path (its runtime dir was removed) still
         // holds sessions; bring it back instead of starting a second one.
         if (relisten.reclaim(allocator, path)) {
-            if (Conn.connect(allocator, path)) |conn| return probe(allocator, conn) else |_| {}
+            if (Conn.connect(allocator, path)) |conn| return probe(allocator, conn) else |err| if (err == error.DaemonBusy) return err;
         }
 
         // NUL-terminated socket arg for the child; prepared before fork
@@ -688,7 +691,7 @@ pub const Conn = struct {
             _ = c.usleep(50_000);
             if (Conn.connect(allocator, path)) |conn| {
                 return probe(allocator, conn);
-            } else |_| {}
+            } else |err| if (err == error.DaemonBusy) return err;
         }
         return error.MuxDaemonUnreachable;
     }
@@ -2620,7 +2623,7 @@ test "a bounded connect gives up on a daemon that stopped accepting" {
     const thread = try std.Thread.spawn(.{}, Relief.run, .{listener});
     defer thread.join();
     const start = nowMs();
-    try t.expectError(error.ConnectFailed, Conn.connectProbedWithin(t.allocator, path, 100));
+    try t.expectError(error.DaemonBusy, Conn.connectProbedWithin(t.allocator, path, 100));
     try t.expect(nowMs() - start < 1_000);
 }
 

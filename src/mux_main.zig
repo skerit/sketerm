@@ -284,7 +284,11 @@ fn runProxy(allocator: std.mem.Allocator) u8 {
     defer allocator.free(path);
 
     const client = @import("mux/client.zig");
-    var conn = client.Conn.connect(allocator, path) catch blk: {
+    var conn = client.Conn.connect(allocator, path) catch |err| blk: {
+        if (err == error.DaemonBusy) {
+            std.debug.print("sketerm-mux --proxy: the daemon does not answer\n", .{});
+            return 1;
+        }
         // A daemon that lost this path gets it back; otherwise start one.
         if (relisten.reclaim(allocator, path)) {
             if (client.Conn.connect(allocator, path)) |conn2| break :blk conn2 else |_| {}
@@ -734,7 +738,7 @@ fn connectDaemonRetry(allocator: std.mem.Allocator, sock_path: ?[]const u8) ?c_i
         const fd = conn.fd;
         conn.rbuf.deinit(conn.allocator); // keep fd, drop the wrapper
         return fd;
-    } else |_| {}
+    } else |err| if (err == error.DaemonBusy) return null; // it holds the sessions: no second one
     if (sock_path != null) return null;
 
     if (relisten.reclaim(allocator, path)) {

@@ -391,7 +391,7 @@ pub fn brokerOnAdoptRecord(self: *Daemon, w: *Worker, payload: []const u8) void 
         var msg: [1 + dmod.MAX_SESSION_NAME]u8 = undefined;
         msg[0] = 'R';
         @memcpy(msg[1..][0..name.len], name);
-        _ = daemon_control.controlSend(w.control_fd, msg[0 .. 1 + name.len], -1);
+        _ = w.tell(msg[0 .. 1 + name.len]);
     }
     w.renameTo(name) catch {
         w.dead = true;
