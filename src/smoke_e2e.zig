@@ -10603,6 +10603,7 @@ fn ocrRowCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, n
                 }
             }
         }
+        if (ocrRowStrip(allocator, shot, needle)) |row| return row;
         pumpFor(app, 300);
     }
     // Keep the exact frame OCR was given (the failure screenshot is a
@@ -10615,6 +10616,34 @@ fn ocrRowCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, n
             _ = c.fprintf(platform.stderr(), "smoke-e2e: ocrRowCenter: no %.*s; frame %ux%u kept at /tmp/sketerm-e2e-ocrrow-frame.png\n", @as(c_int, @intCast(needle.len)), needle.ptr, shot.w, shot.h);
         } else |_| {}
     } else |_| {}
+    return null;
+}
+
+/// The same search in strips one row high. In a whole window tesseract can
+/// miss a row that is plainly there, and a still frame reads the same way
+/// however often it is tried; a single line it reads right.
+fn ocrRowStrip(allocator: std.mem.Allocator, shot: appdrive.App.RgbaShot, needle: []const u8) ?Point {
+    const ocr = @import("util/ocr.zig");
+    const LEFT = 215;
+    const ROW = 28;
+    const width: u32 = @min(shot.w, 700) -| LEFT;
+    if (width == 0) return null;
+    const strip = allocator.alloc(u8, @as(usize, width) * ROW * 4) catch return null;
+    defer allocator.free(strip);
+    // Where the rows start is not known: a quarter row further each time.
+    var top: usize = 230;
+    while (top + ROW + 40 <= shot.h) : (top += ROW / 4) {
+        for (0..ROW) |y| {
+            const from = ((top + y) * shot.w + LEFT) * 4;
+            @memcpy(strip[y * width * 4 ..][0 .. width * 4], shot.px[from..][0 .. width * 4]);
+        }
+        var res = ocr.recognize(allocator, strip, width, ROW, .{ .psm = 7 }) catch return null;
+        defer res.deinit(allocator);
+        for (res.words) |w| if (std.mem.indexOf(u8, w.text, needle) != null) return .{
+            .x = LEFT + @as(f64, @floatFromInt(w.x)) + @as(f64, @floatFromInt(w.w)) / 2,
+            .y = @as(f64, @floatFromInt(top)) + @as(f64, @floatFromInt(w.y)) + @as(f64, @floatFromInt(w.h)) / 2,
+        };
+    }
     return null;
 }
 
