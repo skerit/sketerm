@@ -593,6 +593,7 @@ pub fn main() u8 {
     }
     v1.deinit();
     muxrig.waitBroker("smoke-foreign", bpid, 10_000);
+    muxrig.tidy("smoke-foreign", std.fs.path.dirname(sock_path).?);
 
     std.debug.print("smoke-foreign: PASS\n", .{});
     return 0;

@@ -440,6 +440,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         conn.sendFrame(.shutdown, "") catch fail("shutdown: the shutdown frame could not be sent");
     }
     muxrig.waitBroker("smoke-broker", bpid, 10_000);
+    muxrig.tidy("smoke-broker", std.fs.path.dirname(sock_path).?);
+    @import("smoke_peers.zig").tidy("smoke-broker");
 
     std.debug.print("smoke-broker: PASS\n", .{});
     return 0;

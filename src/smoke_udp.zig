@@ -223,8 +223,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     conn.deinit();
     muxrig.waitBroker("smoke-udp", bpid, 10_000);
 
-    _ = c.unlink(ssh1.ptr);
-    _ = c.unlink(ssh2.ptr);
+    muxrig.tidy("smoke-udp", dir);
     std.debug.print("smoke-udp: PASS\n", .{});
     return 0;
 }

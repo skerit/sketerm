@@ -608,6 +608,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine missing for the headful audit");
         _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
         headfulAuditStage(allocator, exe, rt);
+        pathz.removeTree(rt);
         return 0;
     }
     // Refresh the audit's reference from a stock browser (no helper needed).

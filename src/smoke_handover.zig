@@ -210,6 +210,7 @@ pub fn run(allocator: std.mem.Allocator) void {
     std.debug.print(RIG ++ ": adopted kill + shutdown end sessions ok\n", .{});
 
     orphanReapedByFence(allocator);
+    muxrig.tidy(RIG, std.fs.path.dirname(sock).?);
     std.debug.print(RIG ++ ": orphan reaped by the lifetime fence ok\n", .{});
 }
 
@@ -287,5 +288,7 @@ fn orphanReapedByFence(allocator: std.mem.Allocator) void {
         _ = c.kill(child, c.SIGKILL);
         fail("orphaned worker outlived its harness's lifetime fence");
     }
+    var dir_buf: [64]u8 = undefined;
+    muxrig.tidy(RIG, std.fmt.bufPrint(&dir_buf, "/tmp/sketerm-ho-{d}", .{sub}) catch unreachable);
     _ = allocator;
 }

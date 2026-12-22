@@ -2511,6 +2511,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     conn.deinit();
     conn2.deinit();
     muxrig.waitBroker("smoke-mux", bpid, 10_000);
+    muxrig.expectNoBusFolders("smoke-mux", std.fs.path.dirname(sock_path).?);
+    muxrig.tidy("smoke-mux", std.fs.path.dirname(sock_path).?);
+    @import("smoke_peers.zig").tidy("smoke-mux");
 
     std.debug.print("smoke-mux: PASS\n", .{});
     return 0;

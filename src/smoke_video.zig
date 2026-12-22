@@ -379,6 +379,8 @@ pub fn main() u8 {
         ctl.deinit();
     }
     muxrig.waitBroker(RIG, bpid, 10_000);
+    muxrig.expectNoBusFolders(RIG, std.fs.path.dirname(sock_path).?);
+    muxrig.tidy(RIG, std.fs.path.dirname(sock_path).?);
     std.debug.print(RIG ++ ": PASS ({d} video stage(s) + lossless reference)\n", .{ran});
     return 0;
 }

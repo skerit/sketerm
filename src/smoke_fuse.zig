@@ -311,6 +311,7 @@ pub fn main() u8 {
         sconn.sendFrame(.shutdown, "") catch fail("shutdown send");
     }
     muxrig.waitBroker("smoke-fuse", bpid, 10_000);
+    muxrig.tidy("smoke-fuse", std.fs.path.dirname(sock).?);
 
     std.debug.print("smoke-fuse: OK\n", .{});
     return 0;

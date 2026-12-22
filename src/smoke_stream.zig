@@ -135,6 +135,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var state_buf: [128:0]u8 = undefined;
     const state_dir = std.fmt.bufPrintSentinel(&state_buf, "/tmp/sketerm-smoke-stream-state-{d}", .{c.getpid()}, 0) catch unreachable;
     _ = c.setenv("XDG_STATE_HOME", state_dir.ptr, 1);
+    // The daemon reads its settings here: this rig's (none), not the user's.
+    _ = c.setenv("XDG_CONFIG_HOME", state_dir.ptr, 1);
     var cache_buf: [128:0]u8 = undefined;
     const cache_dir = std.fmt.bufPrintSentinel(&cache_buf, "/tmp/sketerm-smoke-stream-cache-{d}", .{c.getpid()}, 0) catch unreachable;
     _ = c.setenv("XDG_CACHE_HOME", cache_dir.ptr, 1);

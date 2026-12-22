@@ -64,6 +64,11 @@ fn mkdirOrFail(path: [:0]const u8) void {
     if (c.access(path.ptr, c.F_OK) != 0) fail("mkdir of an isolated directory");
 }
 
+/// After the rig's broker stopped, when the rig passed.
+pub fn tidy(comptime rig: []const u8) void {
+    muxrig.tidy(rig, std.mem.sliceTo(&root_buf, 0));
+}
+
 /// Before the rig forks its broker: a short private root, the broker's
 /// state home inside it (mailboxes never land in the user's), the TTL.
 pub fn prepare() void {

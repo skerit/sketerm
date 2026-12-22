@@ -19,6 +19,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const platform = @import("../util/platform.zig");
 const lifetime = @import("../util/lifetime.zig");
+const pathz = @import("../util/pathz.zig");
 const daemon_mod = @import("../mux/daemon.zig");
 const client_mod = @import("../mux/client.zig");
 const selfexec = @import("../mux/selfexec.zig");
@@ -199,6 +200,35 @@ pub fn waitBroker(comptime rig: []const u8, pid: c.pid_t, timeout_ms: u32) void 
     };
     std.debug.print(rig ++ ": broker exit code {d}: {s}\n", .{ code, why });
     fail(rig, "broker exited nonzero");
+}
+
+/// The rig passed: remove `dir`, the folder it kept its daemon in. A
+/// failed rig leaves the folder to be looked at.
+pub fn tidy(comptime rig: []const u8, dir: []const u8) void {
+    if (!std.mem.startsWith(u8, dir, "/tmp/s")) fail(rig, "not a folder of this rig");
+    pathz.removeTree(dir);
+}
+
+/// Every app session's private bus folder left with its session. gvfsd
+/// mounts a file system in it, so a teardown that does not wait for that
+/// leaves the folder. The last worker may finish after the broker.
+pub fn expectNoBusFolders(comptime rig: []const u8, dir: []const u8) void {
+    var z: [4096]u8 = undefined;
+    const path = pathz.pathZ(&z, dir) catch fail(rig, "socket path too long");
+    var left: usize = 0;
+    for (0..200) |_| {
+        const d = c.opendir(path) orelse fail(rig, "opendir of the socket folder");
+        defer _ = c.closedir(d);
+        left = 0;
+        while (c.readdir(d)) |ent| {
+            const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
+            if (std.mem.startsWith(u8, name, "a11y-")) left += 1;
+        }
+        if (left == 0) return;
+        _ = c.usleep(20_000);
+    }
+    std.debug.print(rig ++ ": {d} a11y-* folders left in {s}\n", .{ left, dir });
+    fail(rig, "an app session left its private bus folder behind");
 }
 
 const SessionList = struct {
