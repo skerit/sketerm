@@ -14,6 +14,8 @@
 
 const std = @import("std");
 const c = @import("../c.zig").c;
+const pathz = @import("../util/pathz.zig");
+const servers = @import("servers.zig");
 
 pub const Error = error{
     PipeFailed,
@@ -276,11 +278,16 @@ pub fn spawnSock(
     return .{ .pid = pid, .fd = pair[0], .err_fd = errp[0] };
 }
 
-/// `servers.ExistsFn` against this host's filesystem: does `<dir>/<name>` exist?
+/// `servers.ExistsFn` against this host's filesystem: does `<dir>/<name>`
+/// exist, and is it a repository when it is a `.git` directory?
 pub fn rootMarkerExists(_: ?*anyopaque, dir: []const u8, name: []const u8) bool {
     var buf: [4096]u8 = undefined;
     const full = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0) catch return false;
-    return c.access(full.ptr, c.F_OK) == 0;
+    var st: c.struct_stat = undefined;
+    if (c.stat(full.ptr, &st) != 0) return false;
+    if (!std.mem.eql(u8, name, servers.GIT_DIR) or st.st_mode & c.S_IFMT != c.S_IFDIR) return true;
+    const proof = std.fmt.bufPrintSentinel(&buf, "{s}/{s}/{s}", .{ dir, name, servers.GIT_DIR_PROOF }, 0) catch return false;
+    return c.access(proof.ptr, c.F_OK) == 0;
 }
 
 // ======================================================================
@@ -288,6 +295,24 @@ pub fn rootMarkerExists(_: ?*anyopaque, dir: []const u8, name: []const u8) bool 
 // ======================================================================
 
 const testing = std.testing;
+
+test "proc: an empty .git directory is no project, a .git file is one" {
+    const td = pathz.TempDir.make("lsp-root") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [512]u8 = undefined;
+    const git = try std.fmt.bufPrintSentinel(&buf, "{s}/.git", .{td.path()}, 0);
+    try testing.expect(!rootMarkerExists(null, td.path(), ".git"));
+    try testing.expectEqual(@as(c_int, 0), c.mkdir(git.ptr, 0o755));
+    try testing.expect(!rootMarkerExists(null, td.path(), ".git"));
+    var head_buf: [512]u8 = undefined;
+    const head = try std.fmt.bufPrintSentinel(&head_buf, "{s}/HEAD", .{git}, 0);
+    _ = c.close(c.open(head.ptr, c.O_CREAT | c.O_WRONLY, @as(c_uint, 0o644)));
+    try testing.expect(rootMarkerExists(null, td.path(), ".git"));
+    _ = c.unlink(head.ptr);
+    _ = c.rmdir(git.ptr);
+    _ = c.close(c.open(git.ptr, c.O_CREAT | c.O_WRONLY, @as(c_uint, 0o644)));
+    try testing.expect(rootMarkerExists(null, td.path(), ".git"));
+}
 
 test "proc: splitArgs tokenizes on whitespace" {
     var list: std.ArrayList([]const u8) = .empty;

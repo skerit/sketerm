@@ -1002,12 +1002,12 @@ fn tabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]con
 
     // The documents live in the isolated runtime dir, which has no
     // project marker above it — project.zig answers null, so there is
-    // nothing for a relative path to be relative TO. A sandbox that left
-    // a /tmp/.git behind makes /tmp itself the project.
+    // nothing for a relative path to be relative TO. An empty /tmp/.git,
+    // which sandboxes leave behind, makes no project of /tmp.
     const rel = findMenuRow(allocator, "Copy Relative Path", 5_000) orelse
         return "the tab menu exposes no Copy Relative Path row";
     defer allocator.free(rel.id);
-    if (rel.states_lo & STATE_SENSITIVE_BIT != 0 and c.access("/tmp/.git", c.F_OK) != 0)
+    if (rel.states_lo & STATE_SENSITIVE_BIT != 0 and c.access("/tmp/.git/HEAD", c.F_OK) != 0)
         return "Copy Relative Path is sensitive on a document with no project";
 
     const others = findMenuRow(allocator, "Close Other Tabs", 5_000) orelse

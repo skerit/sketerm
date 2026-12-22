@@ -110,6 +110,12 @@ pub fn dirnameOf(path: []const u8) []const u8 {
 /// <dir>/<name> exist?".
 pub const ExistsFn = *const fn (ctx: ?*anyopaque, dir: []const u8, name: []const u8) bool;
 
+/// A `.git` directory marks a project only with this file in it: git
+/// itself walks on past an empty one. A `.git` FILE (worktree, submodule)
+/// always counts.
+pub const GIT_DIR = ".git";
+pub const GIT_DIR_PROOF = "HEAD";
+
 /// Nearest ancestor of `dir` (inclusive) holding one of `root_files`.
 /// Falls back to `dir` itself — a server must always get SOME root, and
 /// the document's own directory is the least surprising one.

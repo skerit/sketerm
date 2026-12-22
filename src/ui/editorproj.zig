@@ -28,6 +28,7 @@ const EditorView = ev.EditorView;
 const ETab = ev.ETab;
 const Fence = ev.Fence;
 const project_mod = @import("../editor/project.zig");
+const servers = @import("../lsp/servers.zig");
 const findbar = @import("findbar.zig");
 const psearch = @import("../editor/psearch.zig");
 const gitdiff = @import("../editor/gitdiff.zig");
@@ -60,14 +61,15 @@ const DirCache = struct {
     /// and the job retries on a fresh connection.
     transport_err: ?anyerror = null,
 
-    const Entry = struct { dir: []u8, names: [][]u8 };
+    const Name = struct { text: []u8, is_dir: bool };
+    const Entry = struct { dir: []u8, names: []Name };
 
     fn deinit(self: *DirCache) void {
         self.arena.deinit();
         self.dirs.deinit(wa);
     }
 
-    fn namesOf(self: *DirCache, dir: []const u8) ?[][]u8 {
+    fn namesOf(self: *DirCache, dir: []const u8) ?[]Name {
         for (self.dirs.items) |e| {
             if (std.mem.eql(u8, e.dir, dir)) return e.names;
         }
@@ -80,10 +82,10 @@ const DirCache = struct {
             return &.{};
         };
         defer listing.deinit();
-        var names: std.ArrayList([]u8) = .empty;
+        var names: std.ArrayList(Name) = .empty;
         for (listing.entries) |entry| {
             const nm = a.dupe(u8, entry.name) catch continue;
-            names.append(a, nm) catch continue;
+            names.append(a, .{ .text = nm, .is_dir = std.mem.eql(u8, entry.kind, "dir") }) catch continue;
         }
         const owned = names.toOwnedSlice(a) catch return null;
         const key = a.dupe(u8, dir) catch return null;
@@ -95,9 +97,19 @@ const DirCache = struct {
         const self = cast.userData(DirCache, ctx);
         const names = self.namesOf(dir) orelse return false;
         for (names) |n| {
-            if (std.mem.eql(u8, n, name)) return true;
+            if (std.mem.eql(u8, n.text, name)) return !n.is_dir or !std.mem.eql(u8, name, servers.GIT_DIR) or self.isRepo(dir);
         }
         return false;
+    }
+
+    fn isRepo(self: *DirCache, dir: []const u8) bool {
+        const a = self.arena.allocator();
+        const proof = std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ dir, servers.GIT_DIR, servers.GIT_DIR_PROOF }) catch return false;
+        _ = self.fs.statPath(a, proof) catch |err| {
+            if (editorio.isTransportError(err)) self.transport_err = err;
+            return false;
+        };
+        return true;
     }
 };
 
