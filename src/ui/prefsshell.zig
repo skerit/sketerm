@@ -13,6 +13,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
+const iconload = @import("iconload.zig");
 
 const HIDDEN_KEY = "sketerm-prefs-search-hidden";
 const EMPTY = "sketerm-no-match";
@@ -66,7 +67,7 @@ pub const Shell = struct {
         const stack = c.gtk_stack_new().?;
         c.gtk_stack_set_vhomogeneous(@ptrCast(@alignCast(stack)), 0);
         const none = c.adw_status_page_new().?;
-        c.adw_status_page_set_icon_name(@ptrCast(@alignCast(none)), "edit-find-symbolic");
+        iconload.setStatusIcon(none, "edit-find-symbolic");
         c.adw_status_page_set_title(@ptrCast(@alignCast(none)), "No Settings Found");
         c.adw_status_page_set_description(@ptrCast(@alignCast(none)), "Try another word.");
         _ = c.gtk_stack_add_named(@ptrCast(@alignCast(stack)), none, EMPTY);
@@ -132,7 +133,8 @@ pub const Shell = struct {
     /// Append a page, listed under its own title and icon.
     pub fn add(self: *Shell, page: *c.AdwPreferencesPage) void {
         const box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 10).?;
-        c.gtk_box_append(@ptrCast(box), c.gtk_image_new_from_icon_name(c.adw_preferences_page_get_icon_name(page)));
+        if (c.adw_preferences_page_get_icon_name(page)) |icon|
+            c.gtk_box_append(@ptrCast(box), iconload.newImageIcon(self.window, icon, iconload.NORMAL_PX));
         const label = c.gtk_label_new(c.adw_preferences_page_get_title(page)).?;
         c.gtk_label_set_xalign(@ptrCast(@alignCast(label)), 0);
         c.gtk_box_append(@ptrCast(box), label);

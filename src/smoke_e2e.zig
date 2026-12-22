@@ -1438,12 +1438,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (std.mem.indexOf(u8, reply, "\"ok\":true") == null) return fail("icon folder not ok");
         } else return fail("icon folder");
         pumpFor(app, 2_000);
+        if (roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"pane\":1,\"data\":\"prefs_open\"}\n")) |reply| {
+            defer allocator.free(reply);
+            if (std.mem.indexOf(u8, reply, "\"ok\":true") == null) return fail("icon stage: prefs_open not ok");
+        } else return fail("icon stage: prefs_open roundtrip");
+        pumpFor(app, 2_000);
         if (wsMainWindow(app)) |win| if (app.screenshotPng(win, 0, null, 0)) |shot| {
             defer allocator.free(shot.png);
             writePng("zig-out/smoke-e2e-icons.png", shot.png);
         } else |_| {};
         if (iconLogStage(allocator)) |why| return failMsg(why);
-        say("icons: the palette, the context menu and a file view drew no icon that the theme only promises");
+        say("icons: the palette, the context menu, a file view and Preferences drew no icon that the theme only promises");
         teardown();
         return 0;
     }
