@@ -46,9 +46,10 @@ Gotchas that bite:
 - **Every verb of the pane is a command** in `filebrowser/commands.zig` (name, explanation, icon, keys);
   `commands.zig` here runs it and says whether it can act. The menu bar (each command in exactly one menu,
   tested), the toolbar menu, the palette, the key handler and the Keyboard Shortcuts window all read that
-  list: add a verb there, never a row with a label of its own. `nav.browser_chords` keeps only the chords
-  that are no command. An audit test checks both against `input.default_bindings`: a key that shadows a
-  global action must be named in `nav.shadowedAction`.
+  list: add a verb there, never a row with a label of its own. A verb that a window action does too is paired
+  with it in `commandcat.windowAction`, so the palette offers it once, with that action's key.
+  `nav.browser_chords` keeps only the chords that are no command. An audit test checks both against
+  `input.default_bindings`: a key that shadows a global action must be named in `nav.shadowedAction`.
 - **In `sketerm files` a tab is a folder.** `winfaces.folderTabAction` hands the window's tab actions ("+",
   Ctrl+Shift+T, Alt+1..9, Ctrl+Tab) to the folder tabs, whose row shows from the second one on (`refreshStrip`);
   the window's own row shows only while a terminal is open beside them (`Window.refreshTabRow`). There is no ☰

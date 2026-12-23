@@ -21,7 +21,6 @@ pub const Command = enum {
     new_folder,
     new_document,
     terminal_here,
-    terminal_tab,
     search,
     filter,
     location,
@@ -66,6 +65,7 @@ pub const Command = enum {
     transfer_center,
     // Tabs, panes and windows.
     new_tab,
+    terminal_tab,
     new_window,
     reopen_tab,
     close_tab,

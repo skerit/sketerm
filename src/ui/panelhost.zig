@@ -3421,44 +3421,36 @@ pub fn renameOrigin(terminal: *Terminal, name: []const u8) void {
 /// palette's "Close Panel"), with the same teardown as `panel-close`.
 /// @return whether one was closed.
 ///
-/// The ladder — the pane itself, then its tab, then the window when it
-/// hosts exactly one panel — is not generosity: a panel face has no key
-/// controller of its own, so the command palette can only be opened
-/// from a pane that is NOT the panel, and "the focused pane's panel"
-/// alone would be an action nobody could ever reach. Standalone panel
-/// windows are excluded: they have a titlebar close button.
+/// The ladder is the pane itself, then its tab, then the window when it
+/// hosts exactly one panel: the panel that is meant often stands beside
+/// the shell in use. Standalone panel windows are excluded: they have a
+/// titlebar close button.
 pub fn closeNearest(self: *Window, pane: ?*Pane) bool {
+    closeEntry(self, nearest(self, pane) orelse return false);
+    return true;
+}
+
+/// Whether `closeNearest` would close one.
+pub fn canCloseNearest(self: *Window, pane: ?*Pane) bool {
+    return nearest(self, pane) != null;
+}
+
+fn nearest(self: *Window, pane: ?*Pane) ?*Entry {
     if (pane) |p| {
-        for (panels.items) |e| {
-            if (e.pane == p) {
-                closeEntry(self, e);
-                return true;
-            }
-        }
+        for (panels.items) |e| if (e.pane == p) return e;
         if (winmod.tabPageForPane(self, p)) |page| {
             if (Window.tabTreeOf(page)) |t| {
-                for (panels.items) |e| {
-                    const ep = e.pane orelse continue;
-                    if (t.contains(ep)) {
-                        closeEntry(self, e);
-                        return true;
-                    }
-                }
+                for (panels.items) |e| if (e.pane) |ep| if (t.contains(ep)) return e;
             }
         }
     }
     var only: ?*Entry = null;
     for (panels.items) |e| {
-        const ep = e.pane orelse continue;
-        if (!ownsPane(self, ep)) continue;
-        if (only != null) return false; // ambiguous: say nothing, do nothing
+        if (!ownsPane(self, e.pane orelse continue)) continue;
+        if (only != null) return null; // ambiguous: say nothing, do nothing
         only = e;
     }
-    if (only) |e| {
-        closeEntry(self, e);
-        return true;
-    }
-    return false;
+    return only;
 }
 
 fn ownsPane(self: *Window, pane: *Pane) bool {

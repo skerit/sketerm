@@ -1,55 +1,126 @@
-//! The command catalogue — every palette row as DATA, with no widget
-//! anywhere in sight.
-//!
-//! This used to be built inside `palette.zig`'s `open()`, interleaved
-//! with AdwActionRow construction, which meant the command set could
-//! not be queried unless a dialog was on screen. That was the concrete
-//! blocker on "the omnibox and the palette become ONE system": a
-//! source you can only run from inside a
-//! dialog cannot be installed in another surface. Here the rows are a
-//! plain slice and `source()` hands them to `suggest.merge` from
-//! anywhere — a palette, an omnibox, or a test.
+//! The command catalogue: every command the palette and the address bar
+//! can offer, as data. A row says what has to be in front of the user
+//! for it to mean anything, in which applications it exists and under
+//! which heading it is listed; `build` picks the rows of one moment.
 //!
 //! GTK-free, so it lives in BOTH test roots. Icon names are carried as
-//! strings and resolved by whichever view renders them.
+//! strings and resolved by whichever view draws them.
 
 const std = @import("std");
 const reflect = @import("../util/reflect.zig");
 const Action = @import("action.zig").Action;
 const ecmd = @import("../editor/commands.zig");
+const fcmd = @import("../filebrowser/commands.zig");
 const suggest = @import("../util/suggest.zig");
 
 pub const Kind = enum {
     /// Dispatched through `Window.dispatchAction`.
     action,
-    /// Run against the focused pane's editor view.
+    /// Run against the editor of the pane in front.
     editor,
+    /// Run against the file browser of the pane in front.
+    file,
     /// Opens a durable tab on a configured `[domain.<name>]` host.
     domain,
+};
+
+/// The application a window belongs to: a process of `sketerm files` or
+/// `sketerm web` has no other windows than its own kind.
+pub const App = enum { terminal, files, web };
+
+/// What the pane shows.
+pub const Front = enum {
+    terminal,
+    files,
+    web,
+    editor,
+    panel,
+
+    /// The heading of the commands that are about it.
+    pub fn title(self: Front) [:0]const u8 {
+        return switch (self) {
+            .terminal => "Terminal",
+            .files => "Files",
+            .web => "Web page",
+            .editor => "Editor",
+            .panel => "Panel",
+        };
+    }
+};
+
+pub const Apps = std.EnumSet(App);
+pub const Fronts = std.EnumSet(Front);
+pub const Actions = std.EnumSet(Action);
+
+/// The headings of the bare list, in the order they come in.
+pub const Group = enum {
+    /// What is about the thing in front, whose name heads it.
+    front,
+    tabs,
+    panes,
+    sessions,
+    web,
+    layouts,
+    sketerm,
+
+    pub fn title(self: Group, front: Front) [:0]const u8 {
+        return switch (self) {
+            .front => front.title(),
+            .tabs => "Tabs",
+            .panes => "Panes",
+            .sessions => "Sessions",
+            .web => "Web",
+            .layouts => "Layouts",
+            .sketerm => "Sketerm",
+        };
+    }
 };
 
 pub const Row = struct {
     icon: [:0]const u8,
     title: [:0]const u8,
     desc: [:0]const u8,
+    /// Other words that find it. They are not on screen.
+    also: []const u8 = "",
+    group: Group,
     kind: Kind = .action,
     /// Meaningful for `.action` (and left at a harmless default for
     /// the other kinds, which dispatch through their own field).
     action: Action = .command_palette,
+    /// What has to be in front.
+    on: Fronts = .full,
+    /// The applications that have it.
+    in: Apps = .full,
+    /// What the pane must have besides what is in front: a swap says
+    /// what it brings up, so it needs that to be there.
+    behind: ?Front = null,
+    /// Whether a toggle is on; null for a row that is no toggle.
+    checked: ?bool = null,
     /// `.domain`: the transport-prefixed host spec `newDurableTab`
     /// takes. Borrowed from the caller's arena.
     host: []const u8 = "",
-    /// `.editor`: the command to run on the focused editor view.
     editor_cmd: ?ecmd.Command = null,
+    file_cmd: ?fcmd.Command = null,
 };
 
-/// What varies between two palette openings. Everything else about the
-/// catalogue is static.
+/// The moment a catalogue is built for.
 pub const Context = struct {
-    /// The focused pane wears an editor face, so the editor-command
-    /// rows are worth offering.
-    editor: bool = false,
+    app: App = .terminal,
+    front: Front = .terminal,
+    /// What the pane can swap to.
+    behind: Fronts = .empty,
+    /// The actions with nothing to act on right now.
+    cannot: Actions = .empty,
+    /// The commands of the file browser in front that can act.
+    files: []const FileRow = &.{},
     domains: []const DomainRow = &.{},
+};
+
+/// One command of the file browser in front, as it is called right now.
+pub const FileRow = struct {
+    cmd: fcmd.Command,
+    title: [:0]const u8,
+    checked: ?bool = null,
 };
 
 /// A configured `[domain.<name>]`, flattened by the caller so this
@@ -65,153 +136,232 @@ pub const DomainRow = struct {
     desc: [:0]const u8,
 };
 
-/// Curated action set — every row that "makes sense" in a discoverable
-/// list. Actions reachable only via context-menu / per-pane chords
-/// are intentionally excluded; keybind-only actions where the chord
-/// is the entire UX (Alt+digit goto-tab) are excluded too.
-pub const curated = [_]Row{
-    // Clipboard
-    .{ .icon = "edit-copy-symbolic", .title = "Copy", .desc = "Copy the selected text to the clipboard.", .action = .copy_selection },
-    .{ .icon = "edit-paste-symbolic", .title = "Paste", .desc = "Paste clipboard contents at the cursor.", .action = .paste_clipboard },
-    .{ .icon = "edit-select-all-symbolic", .title = "Select All", .desc = "Select the whole buffer: scrollback ring plus the visible screen.", .action = .select_all },
-    .{ .icon = "open-menu-symbolic", .title = "Context Menu", .desc = "Open the pane's right-click menu at the text cursor (Menu key / Shift+F10).", .action = .context_menu },
-    .{ .icon = "view-fullscreen-symbolic", .title = "Copy Screen", .desc = "Copy the entire visible terminal area.", .action = .copy_screen },
-    .{ .icon = "document-save-symbolic", .title = "Copy Scrollback", .desc = "Copy the full scrollback buffer plus the visible screen.", .action = .copy_scrollback },
-    .{ .icon = "utilities-terminal-symbolic", .title = "Copy Command Output", .desc = "Copy the output of the last command (needs OSC 133 shell integration).", .action = .copy_command_output },
-    .{ .icon = "find-location-symbolic", .title = "Keyboard Hints", .desc = "Label matches on screen; type a label to act on one. Shift copies, Alt pastes, Tab collects several.", .action = .hints_open },
-    .{ .icon = "edit-select-all-symbolic", .title = "Copy Mode", .desc = "Keyboard-driven selection: vi motions (w/e/b, H/M/L, %, f), select with v, copy with y.", .action = .copy_mode },
-    .{ .icon = "view-fullscreen-symbolic", .title = "Zoom Pane", .desc = "Toggle the focused pane to fill the whole tab (tmux z).", .action = .zoom_pane },
+/// The window action that does the same as the file browser's `cmd`: its
+/// key works there too, and only one of the two is offered.
+pub fn windowAction(app: App, cmd: fcmd.Command) ?Action {
+    return switch (cmd) {
+        .search => .search_open,
+        .show_shell => .toggle_browser_face,
+        .split_right => .new_browser_split,
+        .close_pane => .close_pane,
+        .preferences => .prefs_open,
+        // Only the file manager's own windows give their folder tabs
+        // the window's tab keys (`winfaces.folderTabAction`).
+        .new_tab => if (app == .files) .new_tab else null,
+        .close_tab => if (app == .files) .close_tab else null,
+        .reopen_tab => if (app == .files) .restore_closed_tab else null,
+        else => null,
+    };
+}
 
-    // Tabs
-    .{ .icon = "tab-new-symbolic", .title = "New Tab", .desc = "Open a new tab in the current window.", .action = .new_tab },
-    .{ .icon = "tab-new-symbolic", .title = "New Tab as Profile…", .desc = "Pick a profile, then open a new tab wearing its font, colours and shell.", .action = .new_tab_as_profile },
-    .{ .icon = "document-edit-symbolic", .title = "Rename Tab…", .desc = "Give the current tab a title of its own.", .action = .rename_tab },
-    .{ .icon = "color-select-symbolic", .title = "Set Tab Colour…", .desc = "Mark the current tab with a colour in the tab strip.", .action = .color_tab },
-    .{ .icon = "edit-copy-symbolic", .title = "Duplicate Tab", .desc = "Open a new tab inheriting this tab's working directory and profile.", .action = .duplicate_tab },
-    .{ .icon = "window-close-symbolic", .title = "Close Tab", .desc = "Close the active tab.", .action = .close_tab },
-    .{ .icon = "view-pin-symbolic", .title = "Pin / Unpin Tab", .desc = "Toggle pinning. Pinned tabs sit at the start of the tab bar.", .action = .toggle_pin_tab },
-    .{ .icon = "edit-undo-symbolic", .title = "Restore Closed Tab", .desc = "Reopen the most recently closed tab.", .action = .restore_closed_tab },
-    .{ .icon = "view-grid-symbolic", .title = "Toggle Tab Bar", .desc = "Show or hide the tab bar at the top of the window.", .action = .toggle_tab_bar },
-    .{ .icon = "go-next-symbolic", .title = "Next Tab", .desc = "Switch focus to the next tab.", .action = .next_tab },
-    .{ .icon = "go-previous-symbolic", .title = "Previous Tab", .desc = "Switch focus to the previous tab.", .action = .prev_tab },
-    .{ .icon = "sidebar-show-symbolic", .title = "Toggle Tab Tree Sidebar", .desc = "Show or hide the vertical tree-style tab sidebar.", .action = .toggle_tab_sidebar },
-    .{ .icon = "pan-end-symbolic", .title = "Collapse Tab Subtree", .desc = "Hide the current tab's child tabs (tree-style tabs).", .action = .tab_collapse },
-    .{ .icon = "pan-down-symbolic", .title = "Expand Tab Subtree", .desc = "Show the current tab's child tabs again.", .action = .tab_expand },
-    .{ .icon = "go-next-symbolic", .title = "Next Tab (Tree Order)", .desc = "Switch to the next tab in tree order, skipping collapsed subtrees.", .action = .tab_tree_next },
-    .{ .icon = "go-previous-symbolic", .title = "Previous Tab (Tree Order)", .desc = "Switch to the previous tab in tree order, skipping collapsed subtrees.", .action = .tab_tree_prev },
+const terminal_front: Fronts = .initOne(.terminal);
+const files_front: Fronts = .initOne(.files);
+const page_front: Fronts = .initOne(.web);
+const editor_front: Fronts = .initOne(.editor);
+const panel_front: Fronts = .initOne(.panel);
+const text_front: Fronts = .initMany(&.{ .terminal, .web });
+const not_files: Fronts = files_front.complement();
+
+const terminal_app: Apps = .initOne(.terminal);
+const files_app: Apps = .initOne(.files);
+const web_app: Apps = .initOne(.web);
+const not_files_app: Apps = files_app.complement();
+const not_web_app: Apps = web_app.complement();
+
+/// Every window action worth finding by name. What only makes sense at a
+/// pointer (Open Link) or as a key (go to tab 1..9) is left out. The
+/// first rows of a group are the ones wanted most, and the very first
+/// one of `.front` is harmless: Enter on the bare list runs it.
+pub const curated = [_]Row{
+    // What is in front: text.
+    .{ .group = .front, .icon = "edit-find-symbolic", .title = "Search…", .desc = "Find text in this terminal, also in what has scrolled away.", .action = .search_open, .on = terminal_front },
+    .{ .group = .front, .icon = "edit-find-symbolic", .title = "Find in Page…", .desc = "Find text on this page.", .action = .search_open, .on = page_front },
+    .{ .group = .front, .icon = "edit-copy-symbolic", .title = "Copy", .desc = "Copy the selected text.", .action = .copy_selection, .on = text_front },
+    .{ .group = .front, .icon = "edit-paste-symbolic", .title = "Paste", .desc = "Insert the text you copied.", .action = .paste_clipboard, .on = text_front },
+    .{ .group = .front, .icon = "edit-select-all-symbolic", .title = "Select All", .desc = "Select everything in this terminal, also what has scrolled away.", .action = .select_all, .on = terminal_front },
+    .{ .group = .front, .icon = "find-location-symbolic", .title = "Keyboard Hints", .desc = "Label the links, paths and codes on screen, and type a label to open or copy one. Tab collects several.", .action = .hints_open, .on = terminal_front },
+    .{ .group = .front, .icon = "input-keyboard-symbolic", .title = "Link Hints", .desc = "Label every link and button on this page, and type a label to click it. Shift opens a link in a new tab.", .action = .web_hints, .on = page_front },
+    .{ .group = .front, .icon = "edit-select-all-symbolic", .title = "Copy Mode", .desc = "Move and select with the keyboard, with the keys of vi.", .action = .copy_mode, .on = terminal_front },
+    .{ .group = .front, .icon = "utilities-terminal-symbolic", .title = "Copy Command Output", .desc = "Copy what the last command printed.", .action = .copy_command_output, .on = terminal_front },
+    .{ .group = .front, .icon = "edit-select-all-symbolic", .title = "Select Command Output", .desc = "Select what the last command printed.", .action = .select_command_output, .on = terminal_front },
+    .{ .group = .front, .icon = "edit-select-all-symbolic", .title = "Copy Screen", .desc = "Copy what this terminal shows now.", .action = .copy_screen, .on = terminal_front },
+    .{ .group = .front, .icon = "document-save-symbolic", .title = "Copy Scrollback", .desc = "Copy everything this terminal remembers, from the oldest line on.", .action = .copy_scrollback, .on = terminal_front },
+
+    // Moving through a terminal.
+    .{ .group = .front, .icon = "go-up-symbolic", .title = "Previous Prompt", .desc = "Go back to the command before this one.", .action = .prompt_prev, .on = terminal_front },
+    .{ .group = .front, .icon = "go-down-symbolic", .title = "Next Prompt", .desc = "Go to the next command.", .action = .prompt_next, .on = terminal_front },
+    .{ .group = .front, .icon = "go-top-symbolic", .title = "Scroll to Top", .desc = "Go to the oldest line this terminal remembers.", .action = .scrollback_top, .on = terminal_front },
+    .{ .group = .front, .icon = "go-bottom-symbolic", .title = "Scroll to Bottom", .desc = "Go back to the newest line.", .action = .scrollback_bottom, .on = terminal_front },
+    .{ .group = .front, .icon = "go-up-symbolic", .title = "Page Up", .desc = "Scroll back one screen.", .action = .scrollback_page_up, .on = terminal_front },
+    .{ .group = .front, .icon = "go-down-symbolic", .title = "Page Down", .desc = "Scroll forward one screen.", .action = .scrollback_page_down, .on = terminal_front },
+    .{ .group = .front, .icon = "view-list-symbolic", .title = "Show Scrollback in Pager", .desc = "Read everything this terminal remembers in a new tab, with less or your own $PAGER.", .action = .show_scrollback, .on = terminal_front },
+    .{ .group = .front, .icon = "edit-clear-all-symbolic", .title = "Clear Scrollback", .desc = "Forget what has scrolled away. What is on screen stays.", .action = .clear_scrollback, .on = terminal_front },
+    .{ .group = .front, .icon = "edit-clear-all-symbolic", .title = "Clear Screen and Scrollback", .desc = "Forget what this terminal shows and all that has scrolled away.", .action = .clear_and_scrollback, .on = terminal_front },
+
+    // A web page.
+    .{ .group = .front, .icon = "sketerm-reader-symbolic", .title = "Reader View", .desc = "Show only the article of this page, or go back to the page.", .action = .web_reader, .on = page_front },
+    .{ .group = .front, .icon = "zoom-in-symbolic", .title = "Zoom In", .desc = "Show this page larger.", .action = .font_inc, .on = page_front },
+    .{ .group = .front, .icon = "zoom-out-symbolic", .title = "Zoom Out", .desc = "Show this page smaller.", .action = .font_dec, .on = page_front },
+    .{ .group = .front, .icon = "zoom-original-symbolic", .title = "Reset Zoom", .desc = "Show this page at its normal size.", .action = .font_reset, .on = page_front },
+    .{ .group = .front, .icon = "document-print-symbolic", .title = "Print to PDF…", .desc = "Save this page as a PDF file.", .action = .web_print_pdf, .on = page_front },
+    .{ .group = .front, .icon = "dialog-password-symbolic", .title = "Fill Password…", .desc = "Type a login from your keyring into this page. Click its user name field first.", .action = .web_fill_password, .on = page_front },
+    .{ .group = .front, .icon = "channel-secure-symbolic", .title = "Site Information", .desc = "See what this site may do and what it has stored, and undo it.", .action = .web_site_info, .on = page_front },
+    .{ .group = .front, .icon = "sketerm-route-via-symbolic", .title = "Route…", .desc = "Choose how this tab reaches the internet: directly, through Tor or through one of your servers.", .action = .web_route_menu, .on = page_front },
+    .{ .group = .front, .icon = "sketerm-route-tor-symbolic", .title = "Route Through Tor", .desc = "Load this page again through Tor, and keep this tab on it.", .action = .web_route_tor, .on = page_front },
+    .{ .group = .front, .icon = "sketerm-route-direct-symbolic", .title = "Route Directly", .desc = "Load this page again over this computer's own connection.", .action = .web_route_direct, .on = page_front },
+    .{ .group = .front, .icon = "applications-engineering-symbolic", .title = "Open DevTools", .desc = "Look inside this page with the browser engine's developer tools.", .action = .web_devtools, .on = page_front },
+
+    // The rest of what a terminal pane can do.
+    .{ .group = .front, .icon = "zoom-in-symbolic", .title = "Increase Font Size", .desc = "Make the text in this pane larger.", .action = .font_inc, .on = terminal_front.unionWith(editor_front) },
+    .{ .group = .front, .icon = "zoom-out-symbolic", .title = "Decrease Font Size", .desc = "Make the text in this pane smaller.", .action = .font_dec, .on = terminal_front.unionWith(editor_front) },
+    .{ .group = .front, .icon = "zoom-original-symbolic", .title = "Reset Font Size", .desc = "Go back to the font size from Preferences.", .action = .font_reset, .on = terminal_front.unionWith(editor_front) },
+    .{ .group = .front, .icon = "folder-open-symbolic", .title = "Browse Files Here", .desc = "Show this terminal's folder as a file browser in this pane.", .action = .files_browse_here, .on = terminal_front },
+    .{ .group = .front, .icon = "system-file-manager-symbolic", .title = "Open in Sketerm Files", .desc = "Open this terminal's folder in a file manager window.", .action = .files_open_app, .on = terminal_front },
+    .{ .group = .front, .icon = "document-send-symbolic", .title = "Upload File…", .desc = "Send a file to the computer this terminal runs on.", .action = .upload_file, .on = terminal_front },
+    .{ .group = .front, .icon = "folder-download-symbolic", .title = "Download File…", .desc = "Fetch a file from the computer this terminal runs on.", .action = .download_file, .on = terminal_front },
+    .{ .group = .front, .icon = "camera-photo-symbolic", .title = "Screenshot Pane…", .desc = "Save what this terminal shows as a picture.", .action = .screenshot_pane, .on = terminal_front },
+    .{ .group = .front, .icon = "document-edit-symbolic", .title = "Set Subject…", .desc = "Say what the assistant in this pane works on, for its tab and for other assistants.", .action = .set_peer_subject, .on = terminal_front },
+    .{ .group = .front, .icon = "input-keyboard-symbolic", .title = "Broadcast Mode", .desc = "Type in several panes at once. Goes from off to this pane's group, to all panes, and back to off.", .action = .broadcast_cycle, .on = terminal_front },
+    .{ .group = .front, .icon = "preferences-other-symbolic", .title = "Apply Profile to Pane…", .desc = "Give this pane the font, colours and history length of another profile.", .action = .apply_profile, .on = terminal_front },
+    .{ .group = .front, .icon = "sketerm-rendering-symbolic", .title = "Pane Shader…", .desc = "Pick a shader file to draw over this pane.", .action = .shader_pick, .on = terminal_front },
+    .{ .group = .front, .icon = "sketerm-starred-symbolic", .title = "Shader Preset…", .desc = "Use or delete a shader you saved with its settings.", .action = .shader_preset_pick, .on = terminal_front },
+    .{ .group = .front, .icon = "preferences-other-symbolic", .title = "Configure Shader…", .desc = "Change the settings of this pane's shader.", .action = .configure_shader, .on = terminal_front },
+    .{ .group = .front, .icon = "edit-clear-symbolic", .title = "Clear Pane Shader", .desc = "Draw this pane without a shader.", .action = .shader_clear, .on = terminal_front },
+    .{ .group = .front, .icon = "open-menu-symbolic", .title = "Context Menu", .desc = "Open this pane's menu at the text cursor.", .action = .context_menu, .on = terminal_front },
+    .{ .group = .front, .icon = "view-refresh-symbolic", .title = "Reset Terminal", .desc = "Clear this terminal's screen and put its colours and cursor back to normal.", .action = .reset_terminal, .on = terminal_front },
+
+    // Swapping what the pane shows. A file browser's own Show Shell is
+    // one of its commands.
+    .{ .group = .front, .icon = "sketerm-terminal-symbolic", .title = "Show Shell", .desc = "Show the shell of this pane. The page stays open behind it.", .action = .toggle_web_face, .on = page_front, .behind = .terminal },
+    .{ .group = .front, .icon = "sketerm-terminal-symbolic", .title = "Show Shell", .desc = "Show the shell of this pane. The editor stays open behind it.", .action = .toggle_editor_face, .on = editor_front, .behind = .terminal },
+    .{ .group = .front, .icon = "sketerm-terminal-symbolic", .title = "Show Shell", .desc = "Show the shell of this pane. The panel stays open behind it.", .action = .toggle_panel_face, .on = panel_front, .behind = .terminal },
+    .{ .group = .front, .icon = "folder-symbolic", .title = "Show File Browser", .desc = "Go back to the file browser of this pane.", .action = .toggle_browser_face, .on = not_files, .behind = .files },
+    .{ .group = .front, .icon = "document-edit-symbolic", .title = "Show Editor", .desc = "Go back to the editor of this pane.", .action = .toggle_editor_face, .on = editor_front.complement(), .behind = .editor },
+    .{ .group = .front, .icon = "web-browser-symbolic", .title = "Show Web Page", .desc = "Go back to the web page of this pane.", .action = .toggle_web_face, .on = page_front.complement(), .behind = .web },
+    .{ .group = .front, .icon = "view-paged-symbolic", .title = "Show Panel", .desc = "Go back to the panel of this pane.", .action = .toggle_panel_face, .on = panel_front.complement(), .behind = .panel },
+    .{ .group = .front, .icon = "window-close-symbolic", .title = "Close Panel", .desc = "Take this panel away. A shell that was behind it comes back.", .action = .panel_close, .on = panel_front },
+
+    // Tabs. Over a file browser "tab" is a folder, so the window's own
+    // tabs say what they are.
+    .{ .group = .tabs, .icon = "tab-new-symbolic", .title = "New Tab", .desc = "Open another tab in this window.", .action = .new_tab, .on = not_files },
+    .{ .group = .tabs, .icon = "tab-new-symbolic", .title = "New Terminal Tab", .desc = "Open a terminal in a new tab.", .action = .new_tab, .on = files_front, .in = terminal_app },
+    .{ .group = .tabs, .icon = "tab-new-symbolic", .title = "New Tab as Profile…", .desc = "Pick a profile, and open a terminal tab with its font, colours and shell.", .action = .new_tab_as_profile, .in = terminal_app },
+    .{ .group = .tabs, .icon = "folder-symbolic", .title = "New File Browser Tab", .desc = "Browse files in a new tab.", .action = .new_browser_tab, .in = terminal_app },
+    .{ .group = .tabs, .icon = "document-edit-symbolic", .title = "New Editor Tab", .desc = "Edit text in a new tab.", .action = .new_editor_tab, .in = terminal_app },
+    .{ .group = .tabs, .icon = "edit-copy-symbolic", .title = "Duplicate Tab", .desc = "Open another terminal tab in the same folder, with the same profile.", .action = .duplicate_tab, .on = terminal_front, .in = terminal_app },
+    .{ .group = .tabs, .icon = "edit-copy-symbolic", .title = "Duplicate Tab", .desc = "Open another tab on this folder, with the same view and history.", .action = .duplicate_tab, .on = files_front, .in = files_app },
+    .{ .group = .tabs, .icon = "document-edit-symbolic", .title = "Rename Tab…", .desc = "Give this tab a name of its own.", .action = .rename_tab, .in = terminal_app },
+    .{ .group = .tabs, .icon = "color-select-symbolic", .title = "Set Tab Colour…", .desc = "Mark this tab with a colour.", .action = .color_tab, .in = terminal_app },
+    .{ .group = .tabs, .icon = "view-pin-symbolic", .title = "Pin / Unpin Tab", .desc = "Keep this tab at the start of the row, or let it go.", .action = .toggle_pin_tab, .in = terminal_app },
+    .{ .group = .tabs, .icon = "window-new-symbolic", .title = "Move Tab to New Window", .desc = "Give this tab a window of its own.", .action = .detach_tab, .in = not_files_app },
+    .{ .group = .tabs, .icon = "window-close-symbolic", .title = "Close Tab", .desc = "Close this tab.", .action = .close_tab, .on = not_files },
+    .{ .group = .tabs, .icon = "window-close-symbolic", .title = "Close Window Tab", .desc = "Close this window's tab with everything in it.", .action = .close_tab, .on = files_front, .in = not_files_app },
+    // What a browser window closed was a page, and this brings back shells.
+    .{ .group = .tabs, .icon = "edit-undo-symbolic", .title = "Restore Closed Tab", .desc = "Bring back the tab you closed last.", .action = .restore_closed_tab, .on = not_files, .in = not_web_app },
+    .{ .group = .tabs, .icon = "edit-undo-symbolic", .title = "Restore Closed Window Tab", .desc = "Bring back the window tab you closed last.", .action = .restore_closed_tab, .on = files_front, .in = terminal_app },
+    .{ .group = .tabs, .icon = "go-next-symbolic", .title = "Next Tab", .desc = "Go to the next tab.", .action = .next_tab },
+    .{ .group = .tabs, .icon = "go-previous-symbolic", .title = "Previous Tab", .desc = "Go to the previous tab.", .action = .prev_tab },
+    .{ .group = .tabs, .icon = "go-next-symbolic", .title = "Next Tab (Tree Order)", .desc = "Go to the next tab in the tree at the side, past what is folded.", .action = .tab_tree_next, .in = not_files_app },
+    .{ .group = .tabs, .icon = "go-previous-symbolic", .title = "Previous Tab (Tree Order)", .desc = "Go to the previous tab in the tree at the side, past what is folded.", .action = .tab_tree_prev, .in = not_files_app },
+    .{ .group = .tabs, .icon = "sidebar-show-symbolic", .title = "Toggle Tab Tree Sidebar", .desc = "Show or hide the tabs as a tree at the side.", .action = .toggle_tab_sidebar, .in = not_files_app },
+    .{ .group = .tabs, .icon = "pan-end-symbolic", .title = "Collapse Tab Subtree", .desc = "Fold the tabs that were opened from this one.", .action = .tab_collapse, .in = not_files_app },
+    .{ .group = .tabs, .icon = "pan-down-symbolic", .title = "Expand Tab Subtree", .desc = "Unfold the tabs that were opened from this one.", .action = .tab_expand, .in = not_files_app },
+    .{ .group = .tabs, .icon = "view-grid-symbolic", .title = "Toggle Tab Bar", .desc = "Show or hide the row of tabs.", .action = .toggle_tab_bar, .in = terminal_app },
 
     // Panes
-    .{ .icon = "view-dual-symbolic", .title = "Split Horizontal", .desc = "Split the active pane left and right.", .action = .split_h },
-    .{ .icon = "view-paged-symbolic", .title = "Split Vertical", .desc = "Split the active pane top and bottom.", .action = .split_v },
-    .{ .icon = "go-next-symbolic", .title = "Next Pane", .desc = "Move focus to the next pane within this tab.", .action = .pane_next },
-    .{ .icon = "go-previous-symbolic", .title = "Previous Pane", .desc = "Move focus to the previous pane within this tab.", .action = .pane_prev },
-    .{ .icon = "document-edit-symbolic", .title = "Set Pane Title…", .desc = "Give the focused pane a title of its own, shown on its titlebar and tab.", .action = .set_pane_title },
-    .{ .icon = "document-edit-symbolic", .title = "Set Subject…", .desc = "Say what the assistant in the focused pane works on: shown on its tab, in peer_list and in its peer messages.", .action = .set_peer_subject },
-    .{ .icon = "camera-photo-symbolic", .title = "Screenshot Pane…", .desc = "Save the focused pane as a PNG image.", .action = .screenshot_pane },
-    .{ .icon = "view-refresh-symbolic", .title = "Reset Terminal", .desc = "Hard-reset the focused pane's screen: modes, colours, scroll region and cursor.", .action = .reset_terminal },
-    .{ .icon = "folder-open-symbolic", .title = "Browse Files Here", .desc = "Give the focused pane a file browser at its working directory.", .action = .files_browse_here },
-    .{ .icon = "system-file-manager-symbolic", .title = "Open in Sketerm Files", .desc = "Open the focused pane's working directory in the Sketerm Files window.", .action = .files_open_app },
+    .{ .group = .panes, .icon = "sketerm-split-left-right-symbolic", .title = "Split Left / Right", .desc = "Put a terminal beside this pane.", .action = .split_h, .on = not_files, .in = terminal_app },
+    .{ .group = .panes, .icon = "sketerm-split-top-bottom-symbolic", .title = "Split Top / Bottom", .desc = "Put a terminal below this pane.", .action = .split_v, .on = not_files, .in = terminal_app },
+    .{ .group = .panes, .icon = "sketerm-split-left-right-symbolic", .title = "Split Left / Right (Terminal)", .desc = "Put a terminal beside this file browser.", .action = .split_h, .on = files_front, .in = terminal_app },
+    .{ .group = .panes, .icon = "sketerm-split-top-bottom-symbolic", .title = "Split Top / Bottom (Terminal)", .desc = "Put a terminal below this file browser.", .action = .split_v, .on = files_front, .in = terminal_app },
+    .{ .group = .panes, .icon = "folder-symbolic", .title = "New File Browser Pane (Split)", .desc = "Put a file browser beside this pane.", .action = .new_browser_split, .on = not_files, .in = terminal_app },
+    .{ .group = .panes, .icon = "document-edit-symbolic", .title = "New Editor Pane (Split)", .desc = "Put a text editor beside this pane.", .action = .new_editor_split, .in = terminal_app },
+    .{ .group = .panes, .icon = "go-next-symbolic", .title = "Next Pane", .desc = "Go to the next pane of this tab.", .action = .pane_next },
+    .{ .group = .panes, .icon = "go-previous-symbolic", .title = "Previous Pane", .desc = "Go to the previous pane of this tab.", .action = .pane_prev },
+    .{ .group = .panes, .icon = "view-fullscreen-symbolic", .title = "Zoom Pane", .desc = "Let this pane fill the tab, or put the other panes back.", .action = .zoom_pane },
+    .{ .group = .panes, .icon = "document-edit-symbolic", .title = "Set Pane Title…", .desc = "Give this pane a name of its own.", .action = .set_pane_title, .in = terminal_app },
+    .{ .group = .panes, .icon = "view-paged-symbolic", .title = "Open Saved Panel…", .desc = "Open a panel that was saved for this session.", .action = .panel_open, .in = terminal_app },
+    .{ .group = .panes, .icon = "window-new-symbolic", .title = "Open Saved Panel in Window…", .desc = "Open a saved panel in a window of its own.", .action = .panel_open_window, .in = terminal_app },
+    .{ .group = .panes, .icon = "window-close-symbolic", .title = "Close Panel", .desc = "Take the panel in this tab away. A shell that was behind it comes back.", .action = .panel_close, .on = panel_front.complement() },
+    .{ .group = .panes, .icon = "window-close-symbolic", .title = "Close Pane", .desc = "Close this pane, and its tab when it is the only one.", .action = .close_pane },
 
-    // Search & scrollback
-    .{ .icon = "edit-find-symbolic", .title = "Search", .desc = "Search the scrollback for a string.", .action = .search_open },
-    .{ .icon = "system-search-symbolic", .title = "Search All Sessions", .desc = "Search every mux session's scrollback (local daemon).", .action = .cross_search },
-    .{ .icon = "view-restore-symbolic", .title = "Attach All Sessions", .desc = "Open every durable session not already shown (bulk handoff).", .action = .attach_all },
-    .{ .icon = "network-offline-symbolic", .title = "Detach Session", .desc = "Leave the focused durable session running in its daemon; the pane drops to a local shell.", .action = .mux_detach },
-    .{ .icon = "document-edit-symbolic", .title = "Rename Session…", .desc = "Rename the focused durable mux session.", .action = .mux_rename },
-    .{ .icon = "process-stop-symbolic", .title = "Kill Session", .desc = "End the focused durable mux session and everything running in it.", .action = .mux_kill },
-    .{ .icon = "media-record-symbolic", .title = "Record Session (asciicast)…", .desc = "Record the focused session to a .cast file, written by the session's own host.", .action = .record_session },
-    .{ .icon = "media-playback-stop-symbolic", .title = "Stop Session Recording", .desc = "Stop the focused session's asciicast recording.", .action = .record_session_stop },
-    .{ .icon = "document-send-symbolic", .title = "Upload File…", .desc = "Send a local file to the focused pane's remote host.", .action = .upload_file },
-    .{ .icon = "folder-download-symbolic", .title = "Download File…", .desc = "Fetch a file from the focused pane's remote host.", .action = .download_file },
-    .{ .icon = "go-up-symbolic", .title = "Previous Prompt", .desc = "Jump to the previous shell prompt (uses OSC 133 marks).", .action = .prompt_prev },
-    .{ .icon = "go-down-symbolic", .title = "Next Prompt", .desc = "Jump to the next shell prompt.", .action = .prompt_next },
-    .{ .icon = "go-top-symbolic", .title = "Scroll to Top", .desc = "Jump to the oldest line in the scrollback.", .action = .scrollback_top },
-    .{ .icon = "go-bottom-symbolic", .title = "Scroll to Bottom", .desc = "Return to the live screen position.", .action = .scrollback_bottom },
-    .{ .icon = "go-up-symbolic", .title = "Page Up", .desc = "Scroll back one screenful.", .action = .scrollback_page_up },
-    .{ .icon = "go-down-symbolic", .title = "Page Down", .desc = "Scroll forward one screenful.", .action = .scrollback_page_down },
-    .{ .icon = "edit-clear-all-symbolic", .title = "Clear Scrollback", .desc = "Wipe the scrollback ring. The visible screen stays.", .action = .clear_scrollback },
-    .{ .icon = "view-list-symbolic", .title = "Show Scrollback in Pager", .desc = "Open the scrollback buffer plus visible screen in a pager tab.", .action = .show_scrollback },
-    .{ .icon = "network-server-symbolic", .title = "New Durable Tab (mux)", .desc = "Shell in the sketerm-mux daemon; survives GUI restarts.", .action = .new_durable_tab },
-    .{ .icon = "folder-symbolic", .title = "New File Browser Tab", .desc = "Browse files with live listings; the pane's shell is one click away.", .action = .new_browser_tab },
-    .{ .icon = "view-dual-symbolic", .title = "New Browser Pane (Split)", .desc = "Add a browser pane beside this one. Dual-pane source/target: F5 copies to the other pane, F6 moves.", .action = .new_browser_split },
-    .{ .icon = "web-browser-symbolic", .title = "New Web Tab", .desc = "Open a web page in a pane (needs the opt-in browser helper: zig build fetch-cef && zig build web).", .action = .new_web_tab },
-    .{ .icon = "web-browser-symbolic", .title = "New Web Pane (Split)", .desc = "Add a web pane beside this one; the pane's shell stays one click away.", .action = .new_web_split },
-    .{ .icon = "view-private-symbolic", .title = "New Incognito Web Tab", .desc = "Open a web tab in a private, throwaway container: its own cookie jar and cache, wiped when it closes.", .action = .new_incognito_web_tab },
-    .{ .icon = "network-vpn-symbolic", .title = "New Tor Web Tab", .desc = "Open a web tab whose traffic leaves through Tor (the SOCKS5 endpoint in mux_tor_socks_endpoint). The page is never loaded directly first.", .action = .new_tor_web_tab },
-    .{ .icon = "network-wired-symbolic", .title = "Route (Web Tab)…", .desc = "Choose where this web tab's traffic leaves: Direct, Tor, via a mux/SSH server, or a browser running on a server. The toolbar's route button.", .action = .web_route_menu },
-    .{ .icon = "network-vpn-symbolic", .title = "Route Web Tab Through Tor", .desc = "Move this web tab onto the Tor route: it reloads inside the Tor browser instance and stays there for its lifetime.", .action = .web_route_tor },
-    .{ .icon = "network-wired-symbolic", .title = "Route Web Tab Directly", .desc = "Move this web tab back onto the direct route (this machine's own network).", .action = .web_route_direct },
-    .{ .icon = "input-keyboard-symbolic", .title = "Link Hints (Web Page)", .desc = "Label every link and control on the page; type a label to click it (Shift opens links in a new tab).", .action = .web_hints },
-    .{ .icon = "sketerm-reader-symbolic", .title = "Reader View / Show Page", .desc = "Swap this pane's web page for its article as plain text, and back. The page keeps running underneath.", .action = .web_reader },
-    .{ .icon = "web-browser-symbolic", .title = "Discard Background Web Tabs", .desc = "Let go of every web page that is not on screen. Each pane keeps its last frame, dimmed, and reloads when you look at it again.", .action = .web_discard_background },
-    .{ .icon = "applications-engineering-symbolic", .title = "Open DevTools (Web Pane)", .desc = "Open the browser engine's inspector for this web pane. The engine opens it in a window of its own; no remote debugging port is opened.", .action = .web_devtools },
-    .{ .icon = "document-print-symbolic", .title = "Print Web Page to PDF…", .desc = "Save this web pane's page as a PDF file; the browser engine renders it.", .action = .web_print_pdf },
-    .{ .icon = "dialog-password-symbolic", .title = "Fill Password (Web Pane)…", .desc = "Pick a login saved in your keyring for this page's site and type it in as username, Tab, password. Focus the username field first; nothing is ever saved back.", .action = .web_fill_password },
-    .{ .icon = "channel-secure-symbolic", .title = "Site Information (Web Pane)", .desc = "What this site is, what it was allowed to do, and what it has stored — with the way to undo each.", .action = .web_site_info },
-    .{ .icon = "document-open-recent-symbolic", .title = "History (Web)", .desc = "Search the pages this daemon remembers visiting; open, or forget, any of them.", .action = .web_history },
-    .{ .icon = "sketerm-starred-symbolic", .title = "Bookmarks (Web)", .desc = "Open, rename, re-folder and reorder bookmarks; the web toolbar's star adds them.", .action = .web_bookmarks },
-    .{ .icon = "application-x-addon-symbolic", .title = "Extensions (Web)…", .desc = "Install, enable, disable or remove browser extensions (uBlock Origin and other MV2 add-ons).", .action = .web_extensions },
-    .{ .icon = "text-x-script-symbolic", .title = "Userscripts (Web)…", .desc = "Add, enable or remove userscripts; granted GM_* functions work on every page they match.", .action = .web_userscripts },
-    .{ .icon = "security-high-symbolic", .title = "Filter Lists (Web)…", .desc = "Subscribe to ad-block filter lists (EasyList and others) by url, or drop one; the browser keeps them updated.", .action = .web_filter_lists },
-    .{ .icon = "input-mouse-symbolic", .title = "Record Motion Pack…", .desc = "Record your own pointer reaches, typing rhythm and scrolling as a motion pack the headless browser can replay.", .action = .motion_trainer },
-    .{ .icon = "window-close-symbolic", .title = "Close Pane", .desc = "Close the focused pane and give its space back (un-split).", .action = .close_pane },
-    .{ .icon = "sketerm-terminal-symbolic", .title = "Show File Browser / Show Shell", .desc = "Swap this pane between its file browser and its shell. Both stay alive; neither is closed.", .action = .toggle_browser_face },
-    .{ .icon = "document-edit-symbolic", .title = "New Editor Tab", .desc = "Edit text files (local or remote) with multi-caret editing; the pane's shell is one click away.", .action = .new_editor_tab },
-    .{ .icon = "document-edit-symbolic", .title = "New Editor Pane (Split)", .desc = "Add a text editor pane beside this one; the pane's shell stays one click away.", .action = .new_editor_split },
-    .{ .icon = "document-edit-symbolic", .title = "Show Editor / Show Shell", .desc = "Swap this pane between its text editor and its shell. Both stay alive; neither is closed.", .action = .toggle_editor_face },
-    .{ .icon = "web-browser-symbolic", .title = "Show Browser / Show Shell", .desc = "Swap this pane between its web browser and its shell. Both stay alive; neither is closed.", .action = .toggle_web_face },
-    .{ .icon = "view-paged-symbolic", .title = "Open Saved Panel…", .desc = "Reopen a declarative UI panel saved for this pane's session. Broken documents are listed with the reason; each row can be deleted.", .action = .panel_open },
-    .{ .icon = "window-new-symbolic", .title = "Open Saved Panel in Window…", .desc = "Reopen a saved panel in a standalone window instead of a tab, beside the terminal rather than in it.", .action = .panel_open_window },
-    .{ .icon = "window-close-symbolic", .title = "Close Panel", .desc = "Take the panel off this pane, or off this tab. A panel that replaced a shell gives the shell back.", .action = .panel_close },
-    .{ .icon = "view-paged-symbolic", .title = "Show Panel / Show Shell", .desc = "Swap this pane between the panel shown on it and its shell. Both stay alive; neither is closed.", .action = .toggle_panel_face },
+    // Sessions. The configured `[domain.<name>]` hosts follow.
+    .{ .group = .sessions, .icon = "network-workgroup-symbolic", .title = "Computers and Sessions…", .desc = "Every computer you work on, how busy it is and what runs there. Go to a session, start one again or end it.", .also = "session overview, hosts, servers, machines", .action = .app_windows, .in = terminal_app },
+    .{ .group = .sessions, .icon = "network-server-symbolic", .title = "New Durable Tab", .desc = "Open a terminal tab that goes on running when sketerm is closed.", .action = .new_durable_tab, .in = terminal_app },
+    .{ .group = .sessions, .icon = "system-search-symbolic", .title = "Search All Sessions…", .desc = "Find text in every session on this computer.", .action = .cross_search, .in = terminal_app },
+    .{ .group = .sessions, .icon = "view-restore-symbolic", .title = "Attach All Sessions", .desc = "Open a tab for every session that has none here.", .action = .attach_all, .in = terminal_app },
+    .{ .group = .sessions, .icon = "application-x-executable-symbolic", .title = "Launch App…", .desc = "Start an application on the computer this pane is on, and show its window here.", .action = .launch_app, .in = terminal_app },
+    .{ .group = .sessions, .icon = "media-record-symbolic", .title = "Record Session (asciicast)…", .desc = "Record this terminal to a file that can be played back.", .action = .record_session, .on = terminal_front },
+    .{ .group = .sessions, .icon = "media-playback-stop-symbolic", .title = "Stop Session Recording", .desc = "Stop recording this terminal and keep the file.", .action = .record_session_stop, .on = terminal_front },
+    .{ .group = .sessions, .icon = "network-offline-symbolic", .title = "Detach Session", .desc = "Let this session go on without this pane, which gets a new shell.", .action = .mux_detach, .on = terminal_front, .in = terminal_app },
+    .{ .group = .sessions, .icon = "document-edit-symbolic", .title = "Rename Session…", .desc = "Give this session another name.", .action = .mux_rename, .on = terminal_front, .in = terminal_app },
+    .{ .group = .sessions, .icon = "process-stop-symbolic", .title = "Kill Session", .desc = "End this session and everything that runs in it.", .action = .mux_kill, .on = terminal_front, .in = terminal_app },
 
-    // Font
-    .{ .icon = "zoom-in-symbolic", .title = "Increase Font Size", .desc = "Bump the cell font up by one point.", .action = .font_inc },
-    .{ .icon = "zoom-out-symbolic", .title = "Decrease Font Size", .desc = "Drop the cell font down by one point.", .action = .font_dec },
-    .{ .icon = "zoom-original-symbolic", .title = "Reset Font Size", .desc = "Restore the configured default size.", .action = .font_reset },
+    // Web. In a browser window New Tab opens a page already.
+    .{ .group = .web, .icon = "web-browser-symbolic", .title = "New Web Tab", .desc = "Open a web page in a new tab.", .action = .new_web_tab, .in = terminal_app },
+    .{ .group = .web, .icon = "web-browser-symbolic", .title = "New Web Tab", .desc = "Open a web page in a new tab.", .action = .new_web_tab, .on = files_front, .in = web_app },
+    .{ .group = .web, .icon = "web-browser-symbolic", .title = "New Web Pane (Split)", .desc = "Put a web page beside this pane.", .action = .new_web_split, .in = not_files_app },
+    .{ .group = .web, .icon = "view-private-symbolic", .title = "New Incognito Web Tab", .desc = "Browse without history. Cookies and stored data go when the tab closes.", .action = .new_incognito_web_tab, .in = not_files_app },
+    .{ .group = .web, .icon = "sketerm-route-tor-symbolic", .title = "New Tor Web Tab", .desc = "Browse through Tor in a new tab.", .action = .new_tor_web_tab, .in = not_files_app },
+    .{ .group = .web, .icon = "document-open-recent-symbolic", .title = "History (Web)…", .desc = "Search the pages you visited, and open or forget them.", .action = .web_history, .in = not_files_app },
+    .{ .group = .web, .icon = "sketerm-starred-symbolic", .title = "Bookmarks (Web)…", .desc = "Open, rename and sort your web bookmarks.", .action = .web_bookmarks, .in = not_files_app },
+    .{ .group = .web, .icon = "application-x-addon-symbolic", .title = "Extensions (Web)…", .desc = "Install, switch off or remove browser extensions.", .action = .web_extensions, .in = not_files_app },
+    .{ .group = .web, .icon = "text-x-script-symbolic", .title = "Userscripts (Web)…", .desc = "Add, switch off or remove scripts that change web pages.", .action = .web_userscripts, .in = not_files_app },
+    .{ .group = .web, .icon = "security-high-symbolic", .title = "Filter Lists (Web)…", .desc = "Choose the lists that block ads, and add your own.", .action = .web_filter_lists, .in = not_files_app },
+    .{ .group = .web, .icon = "web-browser-symbolic", .title = "Discard Background Web Tabs", .desc = "Free the memory of the web pages that are not on screen. They load again when you look at them.", .action = .web_discard_background, .in = not_files_app },
+    .{ .group = .web, .icon = "input-mouse-symbolic", .title = "Record Motion Pack…", .desc = "Record how you move the mouse, type and scroll, for an assistant's browser to imitate.", .action = .motion_trainer, .in = not_files_app },
 
-    // Layout & config
-    .{ .icon = "document-save-symbolic", .title = "Save Layout", .desc = "Write the current tabs and panes to last.json.", .action = .save_layout },
-    .{ .icon = "document-save-as-symbolic", .title = "Save Layout As…", .desc = "Pick a path and save the current layout there.", .action = .save_layout_as },
-    .{ .icon = "sketerm-starred-symbolic", .title = "Save Default Layout", .desc = "Save current tabs and panes as the default for every new launch.", .action = .save_default_layout },
-    .{ .icon = "document-open-symbolic", .title = "Load Layout…", .desc = "Pick a saved layout file and open its tabs in a new window.", .action = .load_layout },
-    .{ .icon = "view-refresh-symbolic", .title = "Reload Config", .desc = "Re-read config.conf from disk and apply live.", .action = .reload_config },
-    .{ .icon = "application-x-executable-symbolic", .title = "Launch App…", .desc = "Pick an installed GUI app on this pane's host and run it as a forwarded app.", .action = .launch_app },
-    .{ .icon = "view-grid-symbolic", .title = "Session Overview…", .desc = "Every session and app window, local and remote: raise, attach, or kill; shows which one is playing audio.", .action = .app_windows },
-    .{ .icon = "preferences-other-symbolic", .title = "Apply Profile to Pane…", .desc = "Re-style the focused pane with a profile's font/colors/scrollback.", .action = .apply_profile },
+    // Layouts
+    .{ .group = .layouts, .icon = "document-save-symbolic", .title = "Save Layout", .desc = "Save the tabs and panes now, for the next start with --restore.", .action = .save_layout, .in = terminal_app },
+    .{ .group = .layouts, .icon = "document-save-as-symbolic", .title = "Save Layout As…", .desc = "Save the tabs and panes of this window in a file.", .action = .save_layout_as, .in = terminal_app },
+    .{ .group = .layouts, .icon = "sketerm-starred-symbolic", .title = "Save Default Layout", .desc = "Start with these tabs and panes from now on.", .action = .save_default_layout, .in = terminal_app },
+    .{ .group = .layouts, .icon = "document-open-symbolic", .title = "Load Layout…", .desc = "Open the tabs of a saved layout in a new window.", .action = .load_layout, .in = terminal_app },
 
-    // Shaders
-    .{ .icon = "sketerm-starred-symbolic", .title = "Shader Preset…", .desc = "Apply or delete a saved shader preset on the focused pane.", .action = .shader_preset_pick },
-    .{ .icon = "sketerm-rendering-symbolic", .title = "Pane Shader…", .desc = "Pick a custom post-process shader file for the focused pane.", .action = .shader_pick },
-    .{ .icon = "preferences-other-symbolic", .title = "Configure Shader…", .desc = "Sliders and colours for the parameters the focused pane's shader declares.", .action = .configure_shader },
-    .{ .icon = "edit-clear-symbolic", .title = "Clear Pane Shader", .desc = "Drop the focused pane's custom shader.", .action = .shader_clear },
-
-    // Misc
-    .{ .icon = "input-keyboard-symbolic", .title = "Broadcast Mode", .desc = "Cycle broadcast typing across panes: off → group → all → off.", .action = .broadcast_cycle },
-    .{ .icon = "preferences-system-symbolic", .title = "Preferences", .desc = "Open the preferences dialog.", .action = .prefs_open },
-    .{ .icon = "help-about-symbolic", .title = "Welcome Tour", .desc = "Re-open the first-run tour of what sketerm can do.", .action = .welcome_open },
+    // Sketerm
+    .{ .group = .sketerm, .icon = "preferences-system-symbolic", .title = "Preferences…", .desc = "Settings for how sketerm looks and works.", .action = .prefs_open },
+    .{ .group = .sketerm, .icon = "view-refresh-symbolic", .title = "Reload Config", .desc = "Read the configuration file again.", .action = .reload_config },
+    .{ .group = .sketerm, .icon = "help-about-symbolic", .title = "Welcome Tour…", .desc = "See once more what sketerm can do.", .action = .welcome_open },
 };
 
-/// Every row for `ctx`, in catalogue order: the curated set, then the
-/// editor commands when an editor face is focused, then one per
-/// configured domain. `out` is cleared first.
+/// The editor commands wanted most, listed before the others; the first
+/// one changes nothing in the text.
+const editor_first = [_]ecmd.Command{
+    .find, .replace, .goto_line, .undo, .redo, .cut, .copy, .paste, .select_all, .save, .save_as, .open_file,
+};
+
+/// Every row for `ctx`, group by group. `out` is cleared first.
 pub fn build(gpa: std.mem.Allocator, ctx: Context, out: *std.ArrayList(Row)) error{OutOfMemory}!void {
     out.clearRetainingCapacity();
-    try out.appendSlice(gpa, &curated);
-    if (ctx.editor) {
-        inline for (reflect.fields(ecmd.Command)) |field| {
-            const cmd: ecmd.Command = @enumFromInt(field.value);
-            try out.append(gpa, .{
-                .icon = "document-edit-symbolic",
-                .title = ecmd.label(cmd),
-                .desc = ecmd.describe(cmd),
-                .kind = .editor,
-                .editor_cmd = cmd,
-            });
-        }
+    var left_out = ctx.cannot;
+    if (ctx.front == .files) {
+        for (ctx.files) |f| if (windowAction(ctx.app, f.cmd)) |same| left_out.insert(same);
     }
-    for (ctx.domains) |dom| {
-        try out.append(gpa, .{
+    for (std.enums.values(Group)) |group| {
+        if (group == .front) switch (ctx.front) {
+            .files => for (ctx.files) |f| try out.append(gpa, .{
+                .group = .front,
+                .icon = fcmd.icon(f.cmd),
+                .title = f.title,
+                .desc = fcmd.describe(f.cmd),
+                .kind = .file,
+                .file_cmd = f.cmd,
+                .checked = f.checked,
+            }),
+            .editor => {
+                for (editor_first) |cmd| try out.append(gpa, editorRow(cmd));
+                for (std.enums.values(ecmd.Command)) |cmd| {
+                    if (std.mem.indexOfScalar(ecmd.Command, &editor_first, cmd) == null) try out.append(gpa, editorRow(cmd));
+                }
+            },
+            .terminal, .web, .panel => {},
+        };
+        for (&curated) |*row| {
+            if (row.group != group or left_out.contains(row.action)) continue;
+            if (!row.on.contains(ctx.front) or !row.in.contains(ctx.app)) continue;
+            if (row.behind) |face| if (!ctx.behind.contains(face)) continue;
+            try out.append(gpa, row.*);
+        }
+        if (group == .sessions) for (ctx.domains) |dom| try out.append(gpa, .{
+            .group = .sessions,
             .icon = "network-server-symbolic",
             .title = dom.title,
             .desc = dom.desc,
@@ -222,11 +372,21 @@ pub fn build(gpa: std.mem.Allocator, ctx: Context, out: *std.ArrayList(Row)) err
     }
 }
 
+fn editorRow(cmd: ecmd.Command) Row {
+    return .{
+        .group = .front,
+        .icon = "document-edit-symbolic",
+        .title = ecmd.label(cmd),
+        .desc = ecmd.describe(cmd),
+        .kind = .editor,
+        .editor_cmd = cmd,
+    };
+}
+
 // ── recency ──────────────────────────────────────────────────────
 
-/// A row's identity ACROSS palette openings. Row indices change with
-/// the focused pane (editor rows appear and vanish), so recency has to
-/// key on what the row does, not on where it sat.
+/// A row's identity ACROSS palette openings: what it does, because where
+/// it sits changes with what is in front.
 pub const Key = struct {
     kind: Kind,
     id: u32,
@@ -237,59 +397,33 @@ pub const Key = struct {
 };
 
 pub fn keyOf(row: Row) Key {
-    return switch (row.kind) {
-        .action => .{ .kind = .action, .id = @intFromEnum(row.action) },
-        .editor => .{ .kind = .editor, .id = if (row.editor_cmd) |cmd| @intFromEnum(cmd) else 0 },
-        // Domains have no enum to key on; the host spec is what makes
-        // one distinct from another.
-        .domain => .{ .kind = .domain, .id = hash32(row.host) },
+    return .{
+        .kind = row.kind,
+        .id = switch (row.kind) {
+            .action => @intFromEnum(row.action),
+            .editor => if (row.editor_cmd) |cmd| @intFromEnum(cmd) else 0,
+            .file => if (row.file_cmd) |cmd| @intFromEnum(cmd) else 0,
+            // Domains have no enum to key on; the host spec is what makes
+            // one distinct from another.
+            .domain => std.hash.Crc32.hash(row.host),
+        },
     };
 }
 
-fn hash32(s: []const u8) u32 {
-    var h: u32 = 0x811c9dc5; // FNV-1a
-    for (s) |ch| {
-        h ^= ch;
-        h *%= 0x01000193;
-    }
-    return h;
-}
+/// How many commands are remembered: more than are shown, since most of
+/// them may belong to another kind of pane.
+pub const mru_cap = 16;
+/// How many the bare list starts with.
+pub const recent_max = 4;
 
-/// How many recently-run commands are remembered.
-pub const mru_cap = 8;
-
-/// The largest bonus a recently-run row can earn.
-///
-/// `matchScore` grades a clear step apart — 1.0 prefix, 0.8 word
-/// boundary, 0.7 detail prefix, 0.6 substring — so a bonus below 0.05
-/// reorders rows WITHIN a grade and can never lift one across a grade
-/// boundary. That is the safety property the whole feature rests on:
-/// recency breaks ties between equally good matches, it never
-/// overrules what the user actually typed. The
-/// "never promotes a row across a match grade" test pins it, and any
-/// future re-grading of `matchScore` has to keep the gaps wider than
-/// this constant.
-pub const mru_max_boost: f32 = 0.04;
-
-/// Most-recently-activated commands, newest first.
-///
-/// Deliberately in-process and session-scoped rather than persisted.
-/// `app_launcher.zig` does persist its recents (recent-apps.json), so
-/// the precedent exists and this could follow it later; the reason it
-/// does not today is that writing state files from a module that
-/// compiles into `sketerm-mux`'s test root means dragging path
-/// resolution and file IO in behind it, for a feature whose value is
-/// almost entirely within one sitting.
-/// The process-wide recency store, shared by every surface that offers
-/// commands. "Recently used" is a property of the user, not of the
-/// window they happened to reach for: running a command from the
-/// omnibox should float it in the palette too. Surfaces are built and
-/// destroyed constantly, so this cannot live in any of them.
+/// The commands run last, by every surface that offers them. "Recently
+/// used" is a property of the user, not of one window.
 ///
 /// Main-loop state, mutated only from the GTK thread. Tests construct
 /// their own `Mru` rather than touching this.
 pub var recent: Mru = .{};
 
+/// Most-recently-activated commands, newest first, for one sitting.
 pub const Mru = struct {
     keys: [mru_cap]Key = @splat(.{ .kind = .action, .id = 0 }),
     /// Occupied prefix of `keys`.
@@ -312,34 +446,31 @@ pub const Mru = struct {
         self.keys[0] = key;
     }
 
-    /// 0 = most recent. Null when the key was never activated.
-    pub fn rank(self: *const Mru, key: Key) ?usize {
-        for (self.keys[0..self.n], 0..) |k, i| {
-            if (k.eql(key)) return i;
+    /// The `recent_max` rows used last, newest first, as indices into
+    /// `rows`. What the moment does not offer is passed over.
+    pub fn pick(self: *const Mru, rows: []const Row, buf: *[recent_max]usize) []const usize {
+        var n: usize = 0;
+        for (self.keys[0..self.n]) |key| {
+            const at = for (rows, 0..) |row, i| {
+                if (keyOf(row).eql(key)) break i;
+            } else continue;
+            buf[n] = at;
+            n += 1;
+            if (n == buf.len) break;
         }
-        return null;
-    }
-
-    /// Score bonus for `key`, decaying with age and always below
-    /// `mru_max_boost`.
-    pub fn boost(self: *const Mru, key: Key) f32 {
-        const r = self.rank(key) orelse return 0.0;
-        const frac = 1.0 - (@as(f32, @floatFromInt(r)) / @as(f32, @floatFromInt(mru_cap)));
-        return mru_max_boost * frac;
+        return buf[0..n];
     }
 };
 
 // ── the source ───────────────────────────────────────────────────
 
-/// The catalogue wired up as a `suggest.Source`: rows plus the recency
-/// that ranks them. Embed one in whatever context owns the surface.
+/// The catalogue wired up as a `suggest.Source`. Embed one in whatever
+/// context owns the surface.
+///
+/// Recency takes no part in the ranking: a command would change places
+/// under a query the user has learned to type blind.
 pub const Feed = struct {
     rows: []const Row = &.{},
-    /// BORROWED, never owned: recency has to outlive the surface that
-    /// records it. The palette's feed dies with its dialog, and a
-    /// per-dialog MRU would forget everything the moment you ran a
-    /// command — so the consumer keeps the store and lends it here.
-    mru: *Mru,
 
     /// `act` is the consumer's dispatch and `act_ctx` the object it
     /// needs (a Window, say) — the feed itself is only the row store,
@@ -357,7 +488,7 @@ pub const Feed = struct {
     fn query(ctx: ?*anyopaque, q: []const u8, gpa: std.mem.Allocator, out: *std.ArrayList(suggest.Candidate)) void {
         const self: *Feed = @ptrCast(@alignCast(ctx.?));
         for (self.rows, 0..) |row, i| {
-            const score = suggest.fieldsScore(q, row.title, row.desc);
+            const score = @max(suggest.fieldsScore(q, row.title, row.desc), suggest.fieldsScore(q, "", row.also));
             if (score <= 0) continue;
             // A title typed out in full outranks the longer titles it
             // prefixes ("Save" over "Save Layout"), which tie otherwise.
@@ -366,7 +497,7 @@ pub const Feed = struct {
                 .title = row.title,
                 .detail = row.desc,
                 .kind = .command,
-                .score = score + whole + self.mru.boost(keyOf(row)),
+                .score = score + whole,
                 .payload = i,
             }) catch {};
         }
@@ -377,174 +508,341 @@ pub const Feed = struct {
 
 const t = std.testing;
 
-test "the curated set carries the panel actions" {
-    // The palette is one of the saved-panel picker's two entry points
-    // (the menus are the other; no default chord), so a missing row is
-    // half the feature missing.
-    var open_row = false;
-    var window_row = false;
-    var close_row = false;
-    for (curated) |e| {
-        if (e.action == .panel_open) open_row = true;
-        if (e.action == .panel_open_window) window_row = true;
-        if (e.action == .panel_close) close_row = true;
+const every_file_cmd = blk: {
+    var rows: [fcmd.COMMAND_COUNT]FileRow = undefined;
+    for (&rows, 0..) |*row, i| {
+        const cmd: fcmd.Command = @enumFromInt(i);
+        row.* = .{ .cmd = cmd, .title = fcmd.label(cmd) };
     }
-    try t.expect(open_row);
-    try t.expect(window_row);
-    try t.expect(close_row);
-}
+    break :blk rows;
+};
 
-test "build adds editor rows only for an editor pane, and one row per domain" {
-    var rows: std.ArrayList(Row) = .empty;
-    defer rows.deinit(t.allocator);
+const a_domain = [_]DomainRow{.{
+    .name = "box",
+    .host_spec = "ssh:box.example",
+    .title = "New Tab on box",
+    .desc = "Open a terminal on box.example that goes on running there (ssh).",
+}};
 
-    try build(t.allocator, .{}, &rows);
-    try t.expectEqual(curated.len, rows.items.len);
+/// Every application with everything in front, over every set of things
+/// the pane may have behind it.
+const Contexts = struct {
+    i: usize = 0,
 
-    try build(t.allocator, .{ .editor = true }, &rows);
-    try t.expectEqual(curated.len + ecmd.COMMAND_COUNT, rows.items.len);
-    try t.expectEqual(Kind.editor, rows.items[curated.len].kind);
+    const apps = std.enums.values(App);
+    const fronts = std.enums.values(Front);
+    const sets = 1 << fronts.len;
 
-    const domains = [_]DomainRow{.{
-        .name = "box",
-        .host_spec = "ssh:box.example",
-        .title = "New Tab on box",
-        .desc = "Durable remote shell on box.example (ssh).",
-    }};
-    try build(t.allocator, .{ .domains = &domains }, &rows);
-    try t.expectEqual(curated.len + 1, rows.items.len);
-    const last = rows.items[rows.items.len - 1];
-    try t.expectEqual(Kind.domain, last.kind);
-    try t.expectEqualStrings("ssh:box.example", last.host);
-}
-
-/// Rank the catalogue exactly as a surface would.
-fn rankQuery(feed: *Feed, q: []const u8, out: *std.ArrayList(suggest.Candidate)) !void {
-    const sources = [_]suggest.Source{feed.source(null, null, 1.0)};
-    try suggest.merge(t.allocator, &sources, q, 32, out);
-}
-
-test "typing 'tab' ranks New Tab above every description-only hit" {
-    // This is the ranking `commandPaletteStage` asserts end to end in
-    // smoke-e2e: a filter-only palette would offer "Keyboard Hints"
-    // (whose description mentions Tab) because it is earlier in the
-    // curated order. Pinning it here means a ranking regression fails
-    // in CI without a GUI.
-    var rows: std.ArrayList(Row) = .empty;
-    defer rows.deinit(t.allocator);
-    try build(t.allocator, .{}, &rows);
-    var mru = Mru{};
-    var feed = Feed{ .rows = rows.items, .mru = &mru };
-
-    var out: std.ArrayList(suggest.Candidate) = .empty;
-    defer out.deinit(t.allocator);
-    try rankQuery(&feed, "tab", &out);
-    try t.expect(out.items.len > 1);
-    try t.expectEqualStrings("New Tab", out.items[0].title);
-
-    // And the decoy really is in the result set, just below.
-    var saw_hints = false;
-    for (out.items) |cand| {
-        if (std.mem.eql(u8, cand.title, "Keyboard Hints")) saw_hints = true;
+    fn next(self: *Contexts) ?Context {
+        if (self.i == apps.len * fronts.len * sets) return null;
+        defer self.i += 1;
+        const front = fronts[self.i / sets % fronts.len];
+        var ctx: Context = .{ .app = apps[self.i / sets / fronts.len], .front = front, .domains = &a_domain };
+        for (fronts, 0..) |face, bit| {
+            if (face != front and self.i >> @intCast(bit) & 1 == 1) ctx.behind.insert(face);
+        }
+        if (front == .files) ctx.files = &every_file_cmd;
+        return ctx;
     }
-    try t.expect(saw_hints);
+};
+
+/// The rows of one moment, for the tests that look at only one.
+const Moment = struct {
+    rows: std.ArrayList(Row) = .empty,
+
+    fn init(ctx: Context) !Moment {
+        var self: Moment = .{};
+        errdefer self.deinit();
+        try build(t.allocator, ctx, &self.rows);
+        return self;
+    }
+
+    fn deinit(self: *Moment) void {
+        self.rows.deinit(t.allocator);
+    }
+
+    fn find(self: *const Moment, title: []const u8) ?Row {
+        for (self.rows.items) |row| if (std.mem.eql(u8, row.title, title)) return row;
+        return null;
+    }
+
+    fn has(self: *const Moment, title: []const u8) bool {
+        return self.find(title) != null;
+    }
+
+    /// What typing `q` puts first.
+    fn best(self: *const Moment, q: []const u8) ![]const u8 {
+        var feed: Feed = .{ .rows = self.rows.items };
+        const sources = [_]suggest.Source{feed.source(null, null, 1.0)};
+        var out: std.ArrayList(suggest.Candidate) = .empty;
+        defer out.deinit(t.allocator);
+        try suggest.merge(t.allocator, &sources, q, 1, &out);
+        return if (out.items.len > 0) out.items[0].title else "";
+    }
+};
+
+/// Fails when two rows read the same or do the same.
+fn expectDistinct(ctx: Context, rows: []const Row) !void {
+    for (rows, 0..) |row, i| for (rows[0..i]) |other| {
+        errdefer std.debug.print("{s} window, {s} in front: \"{s}\" beside \"{s}\"\n", .{
+            @tagName(ctx.app), @tagName(ctx.front), row.title, other.title,
+        });
+        try t.expect(!std.ascii.eqlIgnoreCase(row.title, other.title));
+        try t.expect(!keyOf(row).eql(keyOf(other)));
+    };
 }
 
-test "a bare query keeps the curated order" {
+test "no two rows offered together read or do the same" {
     var rows: std.ArrayList(Row) = .empty;
     defer rows.deinit(t.allocator);
-    try build(t.allocator, .{}, &rows);
-    var mru = Mru{};
-    var feed = Feed{ .rows = rows.items, .mru = &mru };
+    var some: std.ArrayList(FileRow) = .empty;
+    defer some.deinit(t.allocator);
+    var it: Contexts = .{};
+    while (it.next()) |ctx| {
+        try build(t.allocator, ctx, &rows);
+        try expectDistinct(ctx, rows.items);
+        // A file command that cannot act must not let in a window row
+        // that reads like another file command.
+        if (ctx.front == .files and ctx.behind.eql(.empty)) for (every_file_cmd) |gone| {
+            some.clearRetainingCapacity();
+            for (every_file_cmd) |f| if (f.cmd != gone.cmd) try some.append(t.allocator, f);
+            var without = ctx;
+            without.files = some.items;
+            try build(t.allocator, without, &rows);
+            try expectDistinct(without, rows.items);
+        };
+    }
+}
 
-    var out: std.ArrayList(suggest.Candidate) = .empty;
-    defer out.deinit(t.allocator);
-    try rankQuery(&feed, "", &out);
-    try t.expectEqualStrings(curated[0].title, out.items[0].title);
-    try t.expectEqualStrings(curated[1].title, out.items[1].title);
+test "every row says what it does, and is offered somewhere" {
+    var seen: [curated.len]bool = @splat(false);
+    var rows: std.ArrayList(Row) = .empty;
+    defer rows.deinit(t.allocator);
+    var it: Contexts = .{};
+    while (it.next()) |ctx| {
+        try build(t.allocator, ctx, &rows);
+        for (&curated, &seen) |*row, *offered| {
+            // The same text may stand in the catalogue twice, for two places.
+            for (rows.items) |r| offered.* = offered.* or
+                (r.title.ptr == row.title.ptr and r.desc.ptr == row.desc.ptr and r.on.eql(row.on) and r.in.eql(row.in));
+        }
+    }
+    for (&curated, seen) |*row, offered| {
+        errdefer std.debug.print("the row \"{s}\" ({s})\n", .{ row.title, @tagName(row.action) });
+        try t.expect(offered);
+        try t.expect(row.icon.len > 0 and row.title.len > 0);
+        try t.expect(std.mem.endsWith(u8, row.desc, "."));
+        // "(Web)" tells a browser row from the others, and over a web
+        // page there are no others.
+        if (row.on.eql(page_front)) try t.expect(std.mem.indexOf(u8, row.title, "(Web") == null);
+    }
+}
+
+test "every window action has a row, or is only of use at a pointer or as a key" {
+    var without: Actions = .initMany(&.{ .open_link, .copy_link, .interrupt_or_copy, .command_palette });
+    for (std.enums.values(Action)) |action| {
+        if (std.mem.startsWith(u8, @tagName(action), "goto_tab_")) without.insert(action);
+    }
+    for (std.enums.values(Action)) |action| {
+        errdefer std.debug.print("the action {s}\n", .{@tagName(action)});
+        const listed = for (&curated) |*row| {
+            if (row.action == action) break true;
+        } else false;
+        try t.expect(listed != without.contains(action));
+    }
+}
+
+test "a catalogue starts with what is in front and lists every group once" {
+    const firsts = std.EnumArray(Front, []const u8).init(.{
+        .terminal = "Search…",
+        .files = "Create New Folder…",
+        .web = "Find in Page…",
+        .editor = "Find…",
+        .panel = "Close Panel",
+    });
+    var rows: std.ArrayList(Row) = .empty;
+    defer rows.deinit(t.allocator);
+    var it: Contexts = .{};
+    while (it.next()) |ctx| {
+        try build(t.allocator, ctx, &rows);
+        try t.expectEqual(Group.front, rows.items[0].group);
+        if (ctx.behind.eql(.empty)) try t.expectEqualStrings(firsts.get(ctx.front), rows.items[0].title);
+        for (rows.items[1..], rows.items[0 .. rows.items.len - 1]) |row, before|
+            try t.expect(@intFromEnum(row.group) >= @intFromEnum(before.group));
+    }
+}
+
+test "a pane is offered what it shows, and nothing about the rest" {
+    var shell = try Moment.init(.{});
+    defer shell.deinit();
+    for ([_][]const u8{ "Copy", "Paste", "Copy Mode", "Reset Terminal", "New Tab", "Split Left / Right", "New Durable Tab", "History (Web)…", "Save Layout" }) |title|
+        try t.expect(shell.has(title));
+    for ([_][]const u8{ "Link Hints", "Reader View", "Open DevTools", "Zoom In", "Find…", "Create New Folder…", "New Terminal Tab" }) |title|
+        try t.expect(!shell.has(title));
+
+    var page = try Moment.init(.{ .app = .web, .front = .web });
+    defer page.deinit();
+    for ([_][]const u8{ "Copy", "Find in Page…", "Zoom In", "Link Hints", "New Tab", "New Incognito Web Tab", "Preferences…" }) |title|
+        try t.expect(page.has(title));
+    // A browser window has no sessions, layouts or terminals of its own,
+    // and its New Tab is a web tab.
+    for ([_][]const u8{ "Search…", "Copy Mode", "Reset Terminal", "New Web Tab", "New Durable Tab", "Save Layout", "Split Left / Right", "Restore Closed Tab" }) |title|
+        try t.expect(!page.has(title));
+    for (page.rows.items) |row| try t.expect(row.group != .sessions and row.group != .layouts);
+
+    var editor = try Moment.init(.{ .front = .editor });
+    defer editor.deinit();
+    try t.expectEqual(Kind.editor, editor.find("Copy").?.kind);
+    try t.expect(editor.has("Indent Using Tabs") and editor.has("Increase Font Size"));
+    try t.expect(!editor.has("Copy Mode") and !editor.has("Copy Screen"));
+    var editor_rows: usize = 0;
+    for (editor.rows.items) |row| editor_rows += @intFromBool(row.kind == .editor);
+    try t.expectEqual(ecmd.COMMAND_COUNT, editor_rows);
+}
+
+test "over a file browser its own commands stand in for the window's" {
+    var manager = try Moment.init(.{ .app = .files, .front = .files, .files = &every_file_cmd });
+    defer manager.deinit();
+    for ([_][]const u8{ "New Tab", "Close Tab", "Close Pane", "Preferences…", "Split Left / Right", "Show Shell", "Create New Folder…" }) |title|
+        try t.expectEqual(Kind.file, manager.find(title).?.kind);
+    for ([_][]const u8{ "Restore Closed Tab", "Close Window Tab", "New Web Tab", "New Durable Tab", "Copy Screen", "Bookmarks (Web)…" }) |title|
+        try t.expect(!manager.has(title));
+    try t.expect(manager.has("Next Tab") and manager.has("Zoom Pane") and manager.has("Reload Config"));
+
+    // In a terminal window the folder tabs and the window's tabs are two
+    // things, and so are a second folder and a terminal beside this one.
+    var pane = try Moment.init(.{ .front = .files, .files = &every_file_cmd });
+    defer pane.deinit();
+    try t.expectEqual(Kind.file, pane.find("New Tab").?.kind);
+    try t.expectEqual(Action.new_tab, pane.find("New Terminal Tab").?.action);
+    try t.expectEqual(Action.close_tab, pane.find("Close Window Tab").?.action);
+    try t.expectEqual(Action.split_h, pane.find("Split Left / Right (Terminal)").?.action);
+    try t.expectEqual(Kind.file, pane.find("Split Left / Right").?.kind);
+    try t.expect(!pane.has("New File Browser Pane (Split)"));
+
+    // Without the file command, the window's own is there to do it.
+    var bare = try Moment.init(.{ .front = .files });
+    defer bare.deinit();
+    try t.expectEqual(Kind.action, bare.find("Close Pane").?.kind);
+}
+
+test "a swap says where it goes, and is offered when that is there" {
+    var alone = try Moment.init(.{ .front = .web });
+    defer alone.deinit();
+    for ([_][]const u8{ "Show Shell", "Show File Browser", "Show Editor", "Show Web Page", "Show Panel" }) |title|
+        try t.expect(!alone.has(title));
+
+    var page = try Moment.init(.{ .front = .web, .behind = .initMany(&.{ .terminal, .files }) });
+    defer page.deinit();
+    try t.expectEqual(Action.toggle_web_face, page.find("Show Shell").?.action);
+    try t.expectEqual(Action.toggle_browser_face, page.find("Show File Browser").?.action);
+    try t.expect(!page.has("Show Web Page") and !page.has("Show Editor"));
+
+    var shell = try Moment.init(.{ .behind = .initOne(.web) });
+    defer shell.deinit();
+    try t.expectEqual(Action.toggle_web_face, shell.find("Show Web Page").?.action);
+    try t.expect(!shell.has("Show Shell"));
+}
+
+test "what cannot act is left out" {
+    var some = try Moment.init(.{ .cannot = .initMany(&.{ .copy_selection, .mux_kill, .zoom_pane }) });
+    defer some.deinit();
+    try t.expect(!some.has("Copy") and !some.has("Kill Session") and !some.has("Zoom Pane"));
+    try t.expect(some.has("Paste") and some.has("Rename Session…") and some.has("Next Pane"));
+}
+
+test "a configured domain is a session row of its own" {
+    var with = try Moment.init(.{ .domains = &a_domain });
+    defer with.deinit();
+    const row = with.find("New Tab on box").?;
+    try t.expectEqual(Kind.domain, row.kind);
+    try t.expectEqual(Group.sessions, row.group);
+    try t.expectEqualStrings("ssh:box.example", row.host);
+}
+
+test "typing finds the command that is meant" {
+    var shell = try Moment.init(.{});
+    defer shell.deinit();
+    // Not Keyboard Hints, which comes first and mentions Tab.
+    try t.expect(suggest.fieldsScore("tab", "Keyboard Hints", shell.find("Keyboard Hints").?.desc) > 0);
+    try t.expectEqualStrings("New Tab", try shell.best("tab"));
+    try t.expectEqualStrings("Filter Lists (Web)…", try shell.best("filter lists"));
+    try t.expectEqualStrings("Record Motion Pack…", try shell.best("record motion"));
+    try t.expectEqualStrings("Preferences…", try shell.best("settings"));
+    for ([_][]const u8{ "session", "sessions", "session overview", "computer", "machine", "machines", "host", "hosts", "servers" }) |q|
+        try t.expectEqualStrings("Computers and Sessions…", try shell.best(q));
+
+    var page = try Moment.init(.{ .app = .web, .front = .web });
+    defer page.deinit();
+    try t.expectEqualStrings("New Tab", try page.best("tab"));
+
+    var folder = try Moment.init(.{ .app = .files, .front = .files, .files = &every_file_cmd });
+    defer folder.deinit();
+    try t.expectEqualStrings("Create New Folder…", try folder.best("folder"));
+    try t.expectEqualStrings("Rename…", try folder.best("rename"));
+    try t.expectEqualStrings("New Tab", try folder.best("tab"));
+}
+
+test "every command comes first when its own name is typed" {
+    var rows: std.ArrayList(Row) = .empty;
+    defer rows.deinit(t.allocator);
+    var it: Contexts = .{};
+    while (it.next()) |ctx| {
+        // Swaps are the only rows that depend on what is behind.
+        if (!ctx.behind.eql(.empty) and !ctx.behind.eql(Fronts.initOne(ctx.front).complement())) continue;
+        try build(t.allocator, ctx, &rows);
+        const moment: Moment = .{ .rows = rows };
+        var lower: [128]u8 = undefined;
+        for (rows.items) |row| {
+            try t.expectEqualStrings(row.title, try moment.best(row.title));
+            // Matching folds ASCII case.
+            try t.expectEqualStrings(row.title, try moment.best(std.ascii.lowerString(&lower, row.title)));
+        }
+    }
 }
 
 test "Mru moves a repeat to the front and forgets past the cap" {
     var mru = Mru{};
     const a = Key{ .kind = .action, .id = 1 };
     const b = Key{ .kind = .action, .id = 2 };
-    try t.expect(mru.rank(a) == null);
-
     mru.note(a);
     mru.note(b);
-    try t.expectEqual(@as(?usize, 0), mru.rank(b));
-    try t.expectEqual(@as(?usize, 1), mru.rank(a));
+    try t.expect(mru.keys[0].eql(b) and mru.keys[1].eql(a));
 
     // A repeat re-fronts without growing the list.
     mru.note(a);
-    try t.expectEqual(@as(?usize, 0), mru.rank(a));
-    try t.expectEqual(@as(?usize, 1), mru.rank(b));
+    try t.expect(mru.keys[0].eql(a) and mru.keys[1].eql(b));
     try t.expectEqual(@as(usize, 2), mru.n);
 
     // Overflow drops the oldest.
     var i: u32 = 10;
     while (i < 10 + mru_cap) : (i += 1) mru.note(.{ .kind = .action, .id = i });
     try t.expectEqual(@as(usize, mru_cap), mru.n);
-    try t.expect(mru.rank(a) == null);
-    try t.expect(mru.rank(b) == null);
+    for (mru.keys) |key| try t.expect(!key.eql(a) and !key.eql(b));
 
     // Kinds are part of the identity: same id, different kind.
-    var k = Mru{};
-    k.note(.{ .kind = .action, .id = 3 });
-    try t.expect(k.rank(.{ .kind = .editor, .id = 3 }) == null);
+    try t.expect(!a.eql(.{ .kind = .editor, .id = 1 }));
 }
 
-test "the MRU boost re-orders within a grade but never across one" {
-    var rows: std.ArrayList(Row) = .empty;
-    defer rows.deinit(t.allocator);
-    try build(t.allocator, .{}, &rows);
+test "the recent rows are the newest ones this moment offers" {
+    var shell = try Moment.init(.{});
+    defer shell.deinit();
     var mru = Mru{};
-    var feed = Feed{ .rows = rows.items, .mru = &mru };
+    var buf: [recent_max]usize = undefined;
+    try t.expectEqual(@as(usize, 0), mru.pick(shell.rows.items, &buf).len);
 
-    var out: std.ArrayList(suggest.Candidate) = .empty;
-    defer out.deinit(t.allocator);
+    mru.note(keyOf(shell.find("Zoom Pane").?));
+    mru.note(keyOf(shell.find("New Tab").?));
+    // Over a file browser this was run, and no terminal offers it.
+    mru.note(.{ .kind = .file, .id = @intFromEnum(fcmd.Command.new_folder) });
+    mru.note(keyOf(shell.find("Copy Screen").?));
+    const picked = mru.pick(shell.rows.items, &buf);
+    try t.expectEqual(@as(usize, 3), picked.len);
+    for (picked, [_][]const u8{ "Copy Screen", "New Tab", "Zoom Pane" }) |at, title|
+        try t.expectEqualStrings(title, shell.rows.items[at].title);
 
-    // "Zoom Pane" scores a word-boundary 0.8 on "pane"; "Close Pane"
-    // scores the same and sits later in the curated order, so it is
-    // normally below.
-    try rankQuery(&feed, "pane", &out);
-    var zoom_first: usize = 0;
-    var close_first: usize = 0;
-    for (out.items, 0..) |cand, i| {
-        if (std.mem.eql(u8, cand.title, "Zoom Pane")) zoom_first = i;
-        if (std.mem.eql(u8, cand.title, "Close Pane")) close_first = i;
-    }
-    try t.expect(zoom_first < close_first);
-
-    // Running Close Pane lifts it above its equal-scoring peer...
-    feed.mru.note(.{ .kind = .action, .id = @intFromEnum(@import("action.zig").Action.close_pane) });
-    try rankQuery(&feed, "pane", &out);
-    var zoom_after: usize = 0;
-    var close_after: usize = 0;
-    for (out.items, 0..) |cand, i| {
-        if (std.mem.eql(u8, cand.title, "Zoom Pane")) zoom_after = i;
-        if (std.mem.eql(u8, cand.title, "Close Pane")) close_after = i;
-    }
-    try t.expect(close_after < zoom_after);
-
-    // ...but a prefix match still wins outright. "New Tab" is a 1.0 on
-    // "new tab"; boosting a mere substring holder must not overtake it.
-    feed.mru.note(.{ .kind = .action, .id = @intFromEnum(@import("action.zig").Action.new_incognito_web_tab) });
-    try rankQuery(&feed, "new tab", &out);
-    try t.expectEqualStrings("New Tab", out.items[0].title);
-}
-
-test "the boost stays under the grade gap for every rank" {
-    var mru = Mru{};
-    var i: u32 = 0;
-    while (i < mru_cap) : (i += 1) mru.note(.{ .kind = .action, .id = i });
-    i = 0;
-    while (i < mru_cap) : (i += 1) {
-        const b = mru.boost(.{ .kind = .action, .id = i });
-        try t.expect(b > 0.0);
-        try t.expect(b <= mru_max_boost);
-    }
-    // The gap between adjacent match grades is 0.1; the bonus must
-    // stay well inside it or ranking stops meaning what it says.
-    try t.expect(mru_max_boost < 0.05);
+    for ([_][]const u8{ "Paste", "Next Tab", "Next Pane" }) |title| mru.note(keyOf(shell.find(title).?));
+    const full = mru.pick(shell.rows.items, &buf);
+    try t.expectEqual(@as(usize, recent_max), full.len);
+    try t.expectEqualStrings("Next Pane", shell.rows.items[full[0]].title);
 }

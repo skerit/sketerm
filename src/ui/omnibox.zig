@@ -32,6 +32,7 @@ const cast = @import("../util/cast.zig");
 const suggest = @import("../util/suggest.zig");
 const commandcat = @import("commandcat.zig");
 const iconload = @import("iconload.zig");
+const palette = @import("palette.zig");
 const webstore = @import("webstore.zig");
 const webface = @import("webface.zig");
 const window_mod = @import("window.zig");
@@ -60,12 +61,10 @@ pub const Omnibox = struct {
     bm_arena: std.heap.ArenaAllocator,
     bookmarks: std.ArrayList(webstore.BookmarkEntry) = .empty,
     bm_state: enum { empty, loading, ready } = .empty,
-    /// The command catalogue, built once — it does not vary with the
-    /// query, only with the focused pane, and a web pane wears no
-    /// editor face.
+    /// What the palette would offer over this page (`loadCommands`).
     cat_arena: std.heap.ArenaAllocator,
     catalog: std.ArrayList(commandcat.Row) = .empty,
-    feed: commandcat.Feed = undefined,
+    feed: commandcat.Feed = .{},
 
     /// Stable storage: `model` borrows this slice for its lifetime.
     sources: [5]suggest.Source = undefined,
@@ -96,9 +95,6 @@ pub const Omnibox = struct {
             .cat_arena = std.heap.ArenaAllocator.init(allocator),
         };
         errdefer allocator.destroy(self);
-
-        commandcat.build(self.cat_arena.allocator(), .{}, &self.catalog) catch {};
-        self.feed = .{ .rows = self.catalog.items, .mru = &commandcat.recent };
 
         // Autohide OFF: the popover must never grab focus away from
         // the entry the user is typing into.
@@ -205,7 +201,6 @@ pub const Omnibox = struct {
         self.shown.deinit(self.allocator);
         self.hits.deinit(self.allocator);
         self.bookmarks.deinit(self.allocator);
-        self.catalog.deinit(self.cat_arena.allocator());
         self.render_arena.deinit();
         self.hist_arena.deinit();
         self.bm_arena.deinit();
@@ -245,8 +240,24 @@ pub const Omnibox = struct {
             if (!webstore.bookmarkList(self.allocator, @ptrCast(&self.bm_anchor), &onBookmarksReply))
                 self.bm_state = .empty; // degraded daemon: filter nothing
         }
+        self.loadCommands();
         self.model.setQuery(text);
         return 0; // one-shot
+    }
+
+    /// Read again which commands can act here. The rows on screen point
+    /// into the list, so only just before the model ranks a new query.
+    fn loadCommands(self: *Omnibox) void {
+        self.feed.rows = &.{};
+        self.catalog = .empty;
+        _ = self.cat_arena.reset(.retain_capacity);
+        const arena = self.cat_arena.allocator();
+        const win = self.face.ownerWindow() orelse return;
+        var moment = palette.momentOf(arena, win, self.face.pane) catch return;
+        // `activateCommand` runs actions only.
+        moment.domains = &.{};
+        commandcat.build(arena, moment, &self.catalog) catch return;
+        self.feed.rows = self.catalog.items;
     }
 
     fn onKeyPressed(
@@ -509,8 +520,6 @@ pub const Omnibox = struct {
         const idx: usize = @intCast(cand.payload);
         if (idx >= self.catalog.items.len) return;
         const row = self.catalog.items[idx];
-        // Only plain actions are offered here: the catalogue is built
-        // with no editor face and no domains for a web pane.
         if (row.kind != .action) return;
         commandcat.recent.note(commandcat.keyOf(row));
         const win = self.face.ownerWindow() orelse return;

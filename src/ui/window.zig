@@ -541,6 +541,12 @@ pub const Window = struct {
         return web_identity;
     }
 
+    /// Which of the applications this process is, for the catalogue of
+    /// commands its windows offer.
+    pub fn application() @import("commandcat.zig").App {
+        return if (files_identity) .files else if (web_identity) .web else .terminal;
+    }
+
     pub fn initWithConfig(
         allocator: std.mem.Allocator,
         app: ?*c.GtkApplication,

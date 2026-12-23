@@ -76,9 +76,9 @@ key. Defaults follow VS Code / Sublime muscle memory where one exists.
 | `indent_auto` | -- | Drop the tab's override and re-read `.editorconfig` and the content |
 
 Escape collapses back to the primary caret (pre-existing). All
-commands appear in the command palette (Ctrl+Shift+P) whenever the
-focused pane wears an editor face; the palette rows show the active
-binding and dispatch through the same `runCommand` path as the keys.
+commands appear in the command palette (Ctrl+Shift+P) while the pane
+shows the editor; the palette rows show the active binding and dispatch
+through the same `runCommand` path as the keys.
 
 Occurrence matching is literal and case-sensitive; there is no
 whole-word restriction carried from a word-grown start (documented

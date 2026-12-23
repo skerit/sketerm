@@ -1,29 +1,21 @@
-//! Command palette — Ctrl+Shift+P. Modal AdwDialog with a search
-//! entry and a scrolling list, each row an AdwActionRow (icon + bold
-//! title + dim subtitle + keybind hint).
+//! Command palette — Ctrl+Shift+P. Modal AdwDialog with a search entry
+//! and a list of AdwActionRows (icon, name, what it does, key).
+//!
+//! It is about the pane it opens over. The command catalogue
+//! (`commandcat.zig`) gives the commands for what that pane shows and
+//! the application it is in; the bookmarks of its file browser and the
+//! open tabs follow. With nothing typed the rows stand under headings,
+//! the commands run last first; typing ranks them, best match first.
 //!
 //! This is one of the two views over the shared suggestion model
 //! (`src/util/suggest.zig`); the omnibox is the other. The palette owns
-//! no ranking, no matching and no dispatch of its own: it builds a row
-//! per candidate slot, hands `suggest.Model` its sources, and renders
-//! what comes back. Rows are activated by calling the candidate's own
-//! `fire()`, so adding a source means adding it to `ctx.sources` — not
-//! extending a dispatch switch here.
+//! no matching and no ranking of its own, and a row is activated by
+//! calling its candidate's own `fire()`: adding a source means adding
+//! it to `ctx.sources`.
 //!
-//! Sources, in weight order:
-//!   - the command catalogue (`commandcat.zig`) — curated actions,
-//!     editor-face commands, one row per `[domain.<name>]`;
-//!   - open tabs across every window, which activate by switching to
-//!     the tab rather than doing anything.
-//!
-//! Why the palette hosts every source that can be ENUMERATED when it
-//! opens, and no async ones: its rows are AdwActionRows carrying icon
-//! theme lookups and keybind-label lookups, built once and thereafter
-//! only re-sorted and shown/hidden. That is the right cost model for
-//! ~80 rows and the wrong one for a set that changes per keystroke. The
-//! omnibox rebuilds cheap GtkBox rows every keystroke and so can carry
-//! daemon-backed history; the framework supports both and neither view
-//! has to know about the other. See `suggest.Model`'s docblock.
+//! Its sources are the ones that can be ENUMERATED when it opens: the
+//! rows carry icon and key lookups, so they are built once and then
+//! only sorted, shown and hidden. See `suggest.Model`'s docblock.
 //!
 //! Keyboard: Up/Down move selection while focus stays in the entry,
 //! Enter activates, Escape dismisses.
@@ -31,6 +23,9 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
+const pathz = @import("../util/pathz.zig");
+const profile_util = @import("../util/profile.zig");
+const paths = @import("../filebrowser/paths.zig");
 const listdialog = @import("listdialog.zig");
 const suggest = @import("../util/suggest.zig");
 const commandcat = @import("commandcat.zig");
@@ -38,32 +33,51 @@ const render_kick = @import("../util/render_kick.zig");
 const input = @import("input.zig");
 const ecmd = @import("../editor/commands.zig");
 const EditorView = @import("editorview.zig").EditorView;
+const BrowserView = @import("browser/view.zig").BrowserView;
+const BTab = @import("browser/types.zig").BTab;
+const file_commands = @import("browser/commands.zig");
+const places_ui = @import("browser/places.zig");
+const paneface = @import("paneface.zig");
+const Pane = @import("pane.zig").Pane;
 const remotectl = @import("remotectl.zig");
 const iconload = @import("iconload.zig");
 const window_mod = @import("window.zig");
 const Window = window_mod.Window;
 const Domain = @import("../config.zig").Domain;
 
-/// A "switch to this tab" row. Kept as a resolved page pointer rather
-/// than an index because tabs can close while the dialog is up; the
-/// activation re-checks the page is still in its view before selecting.
+/// A bookmark of the file browser the palette is about.
+const Place = struct {
+    title: [:0]const u8,
+    detail: [:0]const u8,
+    spec: []const u8,
+    icon: []const u8,
+};
+
+/// An open tab to switch to. It can close while the dialog is up, so
+/// what is kept here is only ever compared with what is still open.
 const TabRow = struct {
     title: [:0]const u8,
     detail: [:0]const u8,
-    win: *Window,
+    win: u32,
     page: *c.AdwTabPage,
+    /// In the file manager's windows a tab is a folder: the pane whose
+    /// file browser has it, and which one it is there.
+    folder: ?Folder = null,
+
+    const Folder = struct { pane: u32, tab: *BTab };
 };
 
-/// Per-widget-row state. Rows sit in ONE index space — catalogue rows
-/// first, then tab rows — which both sources emit as `payload`; that is
-/// what lets a single merged ranking address rows from either source.
+/// Per-widget-row state. Rows sit in ONE index space — commands, then
+/// bookmarks, then tabs — which every source emits as `payload`; that is
+/// what lets a single merged ranking address rows from any source.
 /// `ctx.rows[cand.payload]` is the row a candidate stands for.
 const RowCtx = struct {
-    /// Build order — the sort tie-break that keeps catalogue order for
-    /// rows the merger scored equally.
-    orig_index: usize,
-    /// Last merge score; 0 = filtered out (row hidden).
-    score: f32 = 1.0,
+    /// Where the list has this row while nothing is typed, and under
+    /// which heading.
+    bare: usize = 0,
+    heading: [:0]const u8 = "",
+    /// Where the list has it now; null hides it.
+    at: ?usize = null,
     /// The candidate this row last stood for. Carries the framework's
     /// activation, so `fire()` is the whole of dispatch.
     cand: ?suggest.Candidate = null,
@@ -73,17 +87,20 @@ const Ctx = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     window: *Window,
-    dialog: *c.AdwDialog,
-    search_entry: *c.GtkWidget,
-    listbox: *c.GtkWidget,
-    rows: []*RowCtx,
-    /// The two row stores the shared index space addresses, in order:
-    /// a payload below `catalog.len` is a command, at or above it a tab.
+    /// The pane the palette is about; 0 in a window without one.
+    pane: u32 = 0,
+    front: commandcat.Front = .terminal,
+    dialog: *c.AdwDialog = undefined,
+    search_entry: *c.GtkWidget = undefined,
+    listbox: *c.GtkWidget = undefined,
+    /// The three row stores, in the order the shared index space has them.
     catalog: std.ArrayList(commandcat.Row) = .empty,
+    places: std.ArrayList(Place) = .empty,
     tabs: std.ArrayList(TabRow) = .empty,
-    feed: commandcat.Feed = undefined,
+    rows: []RowCtx = &.{},
+    feed: commandcat.Feed = .{},
     /// Stable storage: `model` borrows this slice for its lifetime.
-    sources: [2]suggest.Source = undefined,
+    sources: [3]suggest.Source = undefined,
     model: suggest.Model = undefined,
 };
 
@@ -95,115 +112,50 @@ pub fn open(window: *Window) !void {
         .allocator = allocator,
         .arena = std.heap.ArenaAllocator.init(allocator),
         .window = window,
-        .dialog = undefined,
-        .search_entry = undefined,
-        .listbox = undefined,
-        .rows = undefined,
     };
     errdefer ctx.arena.deinit();
     const arena = ctx.arena.allocator();
+
+    const pane = window.focusedPane() orelse window.selectedTabPane();
+    if (pane) |p| ctx.pane = p.id;
+    const moment = try momentOf(arena, window, pane);
+    ctx.front = moment.front;
+    try commandcat.build(arena, moment, &ctx.catalog);
+    // Only a file browser in front has bookmarks to go to.
+    const folders: ?*BrowserView = if (moment.front == .files) BrowserView.fromPane(pane.?) else null;
+    if (folders) |view| try collectPlaces(ctx, view);
+    collectTabs(ctx, window);
+    try layOut(ctx, &commandcat.recent);
 
     const ld = listdialog.build(.{
         .title = "Command Palette",
         .width = 640,
         .height = 480,
-        .search_placeholder = "Search actions and tabs…",
+        .search_placeholder = "Search commands and tabs…",
     });
     const dialog = ld.dialog;
-    const root = ld.root;
     const search = ld.search.?;
-    const listbox = ld.listbox;
+    const listbox: *c.GtkListBox = @ptrCast(@alignCast(ld.listbox));
     ctx.dialog = dialog;
     ctx.search_entry = search;
-    ctx.listbox = listbox;
+    ctx.listbox = ld.listbox;
 
-    // The dialog owns the context: the "closed" handler's destroy-notify
-    // is its single free (CLAUDE.md mechanism 1).
-    _ = c.g_signal_connect_data(
-        dialog,
-        "closed",
-        @ptrCast(&onClosed),
-        @ptrCast(ctx),
-        @ptrCast(&freeCtx),
-        c.G_CONNECT_DEFAULT,
-    );
-
-    try buildCatalog(ctx, arena, window);
-    collectTabs(ctx, arena, window);
-
-    const total = ctx.catalog.items.len + ctx.tabs.items.len;
-    const rows = try arena.alloc(*RowCtx, total);
-    var built: usize = 0;
-
-    for (ctx.catalog.items) |entry| {
-        const rctx = try arena.create(RowCtx);
-        rctx.* = .{ .orig_index = built };
-        rows[built] = rctx;
-        built += 1;
-
-        const row = c.adw_action_row_new();
-        // AdwActionRow's template binds BOTH the title and the subtitle
-        // label's `use-markup` to the row's, and it defaults to TRUE — so
-        // a plain `&`, `<` or `>` anywhere in a row's text is parsed as
-        // Pango markup, fails, and GTK renders the label EMPTY (with a
-        // console warning nobody reads). Every string here is prose or
-        // user data, never markup: one command description says
-        // "zig build fetch-cef && zig build web" and lost its whole
-        // subtitle to this. Turning markup off is the fix at the source
-        // rather than escaping at each of the call sites.
-        c.adw_preferences_row_set_use_markup(@ptrCast(@alignCast(row)), 0);
-        c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), entry.title);
-        c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), entry.desc);
-        // Activatable is on the GtkListBoxRow base class.
-        c.gtk_list_box_row_set_activatable(@ptrCast(@alignCast(row)), 1);
-        c.adw_action_row_add_prefix(
-            @ptrCast(@alignCast(row)),
-            iconload.newImageIcon(window.app_window, entry.icon, 20),
-        );
-
-        // Keybind hint suffix — the active binding for this row, if any.
-        // No binding → no suffix (keeps the row clean).
-        const label_z: ?[*:0]const u8 = switch (entry.kind) {
-            .action => findBindingLabel(arena, window, entry.action),
-            .editor => if (entry.editor_cmd) |cmd| findEdBindingLabel(arena, window, cmd) else null,
-            .domain => null,
-        };
-        if (label_z) |lz| {
-            const kbd = c.gtk_label_new(lz);
+    for (ctx.catalog.items, 0..) |entry, i| {
+        const row = addRow(ctx, i, entry.title, entry.desc, iconload.newImageIcon(window.app_window, entry.icon, iconload.NORMAL_PX));
+        if (entry.checked orelse false)
+            c.adw_action_row_add_suffix(row, iconload.newImageIcon(window.app_window, "object-select-symbolic", iconload.NORMAL_PX));
+        // The key that runs it, if any (no key, no suffix).
+        if (keyText(arena, window, entry)) |text| {
+            const kbd = c.gtk_label_new(text.ptr);
             c.gtk_widget_add_css_class(kbd, "dim-label");
             c.gtk_widget_add_css_class(kbd, "monospace");
-            c.adw_action_row_add_suffix(@ptrCast(@alignCast(row)), kbd);
+            c.adw_action_row_add_suffix(row, kbd);
         }
-
-        // Stash the rctx pointer on the row so the listbox-level
-        // `row-activated` signal can recover it. AdwActionRow is a
-        // GObject; the arena owns rctx for the dialog's lifetime.
-        c.g_object_set_data(@ptrCast(@alignCast(row)), "palette-row", @ptrCast(rctx));
-        c.gtk_list_box_append(@ptrCast(@alignCast(listbox)), row);
     }
-
-    for (ctx.tabs.items) |tab| {
-        const rctx = try arena.create(RowCtx);
-        rctx.* = .{ .orig_index = built };
-        rows[built] = rctx;
-        built += 1;
-
-        const row = c.adw_action_row_new();
-        // Same markup trap as the catalogue rows above, and worse here:
-        // a tab title is whatever the shell set it to, so an ordinary
-        // `make && ./run` title would render as an EMPTY row.
-        c.adw_preferences_row_set_use_markup(@ptrCast(@alignCast(row)), 0);
-        c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), tab.title);
-        c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), tab.detail);
-        c.gtk_list_box_row_set_activatable(@ptrCast(@alignCast(row)), 1);
-        c.adw_action_row_add_prefix(
-            @ptrCast(@alignCast(row)),
-            iconload.newImageIcon(window.app_window, "go-jump-symbolic", 20),
-        );
-        c.g_object_set_data(@ptrCast(@alignCast(row)), "palette-row", @ptrCast(rctx));
-        c.gtk_list_box_append(@ptrCast(@alignCast(listbox)), row);
-    }
-    ctx.rows = rows[0..built];
+    for (ctx.places.items, ctx.catalog.items.len..) |place, i|
+        _ = addRow(ctx, i, place.title, place.detail, places_ui.bookmarkIconWidget(folders.?, place.icon));
+    for (ctx.tabs.items, ctx.catalog.items.len + ctx.places.items.len..) |tab, i|
+        _ = addRow(ctx, i, tab.title, tab.detail, iconload.newImageIcon(window.app_window, "go-jump-symbolic", iconload.NORMAL_PX));
 
     // Single listbox-level activation handler — fires for click,
     // double-click on AdwActionRow, and our Enter forwarding.
@@ -216,12 +168,12 @@ pub fn open(window: *Window) !void {
         c.G_CONNECT_DEFAULT,
     );
 
-    // Ranked ordering: best match first, catalogue order on ties. The
-    // RowCtx carries the scores; the qdata pointer outlives every sort
-    // because the arena lives until the dialog's destroy-notify.
-    c.gtk_list_box_set_sort_func(@ptrCast(@alignCast(listbox)), @ptrCast(&onSortRows), null, null);
+    c.gtk_list_box_set_sort_func(listbox, @ptrCast(&onSortRows), null, null);
+    // The LIST owns the context, not the dialog: it asks for a heading
+    // for every row it drops while it is torn down, and by then the
+    // dialog's own handlers are gone (CLAUDE.md mechanism 1).
+    c.gtk_list_box_set_header_func(listbox, @ptrCast(&onHeading), @ptrCast(ctx), @ptrCast(&freeCtx));
 
-    wireRanking(ctx, &commandcat.recent);
     ctx.model.view_ctx = @ptrCast(ctx);
     ctx.model.on_changed = &onRanked;
 
@@ -259,34 +211,104 @@ pub fn open(window: *Window) !void {
     // then select the top row so Enter always has a target.
     ctx.model.setQuery("");
 
-    c.adw_dialog_set_child(dialog, root);
+    c.adw_dialog_set_child(dialog, ld.root);
     _ = c.g_signal_connect_data(dialog, "closed", @ptrCast(&render_kick.onDialogClosed), @ptrCast(window.app_window), null, c.G_CONNECT_DEFAULT);
+    _ = c.g_signal_connect_data(dialog, "closed", @ptrCast(&onClosed), @ptrFromInt(ctx.pane), null, c.G_CONNECT_DEFAULT);
     c.adw_dialog_present(dialog, @ptrCast(window.app_window));
     render_kick.dialogPresented(window.app_window);
     // Defer focus-grab to after the dialog is shown — grabbing during
     // construction races with AdwDialog's own focus handling.
     _ = c.gtk_widget_grab_focus(search);
+    // The dialog shows its content two frames from now. Realized, the
+    // entry's key controller gets what is typed until then (`typeEarly`);
+    // and focused as an entry when it shows, it does not select that text
+    // for the next letter to replace.
+    c.gtk_widget_realize(search);
+    c.adw_dialog_set_focus(dialog, search);
 }
 
-// ── row construction ──────────────────────────────────────────────
+// ── what the palette is about ─────────────────────────────────────
 
-/// The catalogue for this opening: curated actions, the editor-face
-/// commands when the focused pane wears an editor, and one row per
-/// configured `[domain.<name>]`.
-fn buildCatalog(ctx: *Ctx, arena: std.mem.Allocator, window: *Window) !void {
-    const editor_here: bool = blk: {
-        const pane = window.focusedPane() orelse break :blk false;
-        break :blk EditorView.fromPane(pane) != null;
+/// What `pane` shows and can swap to, and what has something to act on
+/// there: everything the catalogue is built from.
+pub fn momentOf(arena: std.mem.Allocator, window: *Window, pane: ?*Pane) !commandcat.Context {
+    var out: commandcat.Context = .{ .app = Window.application() };
+    out.domains = try domainRows(arena, window.config.domains.items);
+    for (std.enums.values(input.Action)) |action| {
+        const can = windowCanAct(window, pane, action) and (pane == null or pane.?.canAct(action));
+        if (!can) out.cannot.insert(action);
+    }
+    const p = pane orelse return out;
+    out.front = frontOf(p.faces.front());
+    for (std.enums.values(paneface.Kind)) |kind| {
+        if (p.faces.slot(kind).present()) out.behind.insert(frontOf(kind));
+    }
+    // An editor opened from the file browser goes back to that.
+    if (!(out.front == .editor and p.editorReturnsToBrowser())) out.behind.insert(.terminal);
+    out.behind.remove(out.front);
+    if (out.front == .files) if (BrowserView.fromPane(p)) |view| {
+        out.files = try fileRows(arena, view);
     };
+    return out;
+}
 
-    var domains: std.ArrayList(commandcat.DomainRow) = .empty;
-    try domainRows(arena, window.config.domains.items, &domains);
-    try commandcat.build(arena, .{ .editor = editor_here, .domains = domains.items }, &ctx.catalog);
+fn frontOf(kind: ?paneface.Kind) commandcat.Front {
+    return switch (kind orelse return .terminal) {
+        .browser => .files,
+        .editor => .editor,
+        .panel => .panel,
+        .web => .web,
+    };
+}
+
+/// Whether `window` has something for `action` to act on, as far as
+/// `Pane.canAct` cannot know it.
+fn windowCanAct(window: *Window, pane: ?*Pane, action: input.Action) bool {
+    const pages = c.adw_tab_view_get_n_pages(window.tab_view);
+    const page = c.adw_tab_view_get_selected_page(window.tab_view);
+    const folders: ?*BrowserView = if (Window.filesIdentity()) (if (pane) |p| BrowserView.fromPane(p) else null) else null;
+    return switch (action) {
+        .next_tab, .prev_tab => pages > 1 or (folders != null and pane.?.browserFaceVisible() and folders.?.tabs.items.len > 1),
+        .detach_tab => pages > 1,
+        .tab_tree_next, .tab_tree_prev => if (window.sidebarGroup()) |group| group.count() > 1 else pages > 1,
+        .tab_collapse, .tab_expand => blk: {
+            const want_folded = action == .tab_expand;
+            if (window.sidebarGroup()) |group| {
+                const face = group.active() orelse break :blk false;
+                break :blk group.forest.hasChildren(face) and group.forest.isCollapsed(face) == want_folded;
+            }
+            const p = page orelse break :blk false;
+            break :blk window.tab_forest.hasChildren(p) and window.tab_forest.isCollapsed(p) == want_folded;
+        },
+        .restore_closed_tab => if (folders) |view| view.closed_tabs.closed.items.len > 0 else window.closed.ring.items.len > 0,
+        .pane_next, .pane_prev, .zoom_pane => blk: {
+            const tree = Window.tabTreeOf(page orelse break :blk false) orelse break :blk false;
+            break :blk tree.countLeaves() > 1;
+        },
+        .panel_close => @import("panelhost.zig").canCloseNearest(window, pane),
+        else => true,
+    };
+}
+
+/// The commands of `view` that have something to act on now.
+fn fileRows(arena: std.mem.Allocator, view: *BrowserView) ![]const commandcat.FileRow {
+    var out: std.ArrayList(commandcat.FileRow) = .empty;
+    for (std.enums.values(file_commands.Command)) |cmd| {
+        if (!file_commands.available(view, cmd)) continue;
+        var buf: [64]u8 = undefined;
+        try out.append(arena, .{
+            .cmd = cmd,
+            .title = try arena.dupeSentinel(u8, file_commands.label(view, cmd, &buf), 0),
+            .checked = file_commands.checked(view, cmd),
+        });
+    }
+    return out.items;
 }
 
 /// One "New Tab on <name>" row per configured domain; a domain with
 /// no host is an ignored section and gets none.
-fn domainRows(arena: std.mem.Allocator, domains: []const Domain, out: *std.ArrayList(commandcat.DomainRow)) !void {
+fn domainRows(arena: std.mem.Allocator, domains: []const Domain) ![]const commandcat.DomainRow {
+    var out: std.ArrayList(commandcat.DomainRow) = .empty;
     for (domains) |dom| {
         if (dom.host.len == 0) continue;
         try out.append(arena, .{
@@ -295,17 +317,32 @@ fn domainRows(arena: std.mem.Allocator, domains: []const Domain, out: *std.Array
             .title = try std.fmt.allocPrintSentinel(arena, "New Tab on {s}", .{dom.name}, 0),
             .desc = try std.fmt.allocPrintSentinel(
                 arena,
-                "Durable remote shell on {s} ({s}).",
+                "Open a terminal on {s} that goes on running there ({s}).",
                 .{ dom.host, @tagName(dom.transport) },
                 0,
             ),
+        });
+    }
+    return out.items;
+}
+
+fn collectPlaces(ctx: *Ctx, view: *BrowserView) !void {
+    const arena = ctx.arena.allocator();
+    for (view.bookmarks.items, 0..) |spec, i| {
+        const loc = paths.parseSpec(spec);
+        try ctx.places.append(arena, .{
+            .title = try labelText(arena, places_ui.bookmarkName(view, i)),
+            .detail = try labelText(arena, try folderText(arena, loc.host, loc.path)),
+            .spec = try arena.dupe(u8, spec),
+            .icon = try arena.dupe(u8, places_ui.bookmarkIconAt(view, i)),
         });
     }
 }
 
 /// Every tab of every window of this process. Failure to enumerate is
 /// not fatal: the palette simply offers no tab rows.
-fn collectTabs(ctx: *Ctx, arena: std.mem.Allocator, window: *Window) void {
+fn collectTabs(ctx: *Ctx, window: *Window) void {
+    const arena = ctx.arena.allocator();
     const app = c.gtk_window_get_application(@ptrCast(window.app_window));
     const wins = remotectl.liveWindows(arena, app) catch return;
     const many = wins.len > 1;
@@ -314,133 +351,209 @@ fn collectTabs(ctx: *Ctx, arena: std.mem.Allocator, window: *Window) void {
         var i: c_int = 0;
         while (i < n) : (i += 1) {
             const page = c.adw_tab_view_get_nth_page(win.tab_view, i) orelse continue;
+            if (Window.filesIdentity() and (collectFolderTabs(ctx, win, page, many) catch return)) continue;
             const title_c = c.adw_tab_page_get_title(page);
             const title = if (title_c != null) std.mem.span(title_c) else "";
-            const labels = tabLabels(arena, title, many, win.id, @intCast(i)) catch continue;
+            const labels = tabLabels(arena, title, many, win.id, @intCast(i), "") catch continue;
             ctx.tabs.append(arena, .{
                 .title = labels.title,
                 .detail = labels.detail,
-                .win = win,
+                .win = win.id,
                 .page = page,
             }) catch return;
         }
     }
 }
 
+/// The folder tabs of the file browsers in `page`.
+/// @return false when it has none: a terminal opened beside the folders.
+fn collectFolderTabs(ctx: *Ctx, win: *Window, page: *c.AdwTabPage, many: bool) !bool {
+    const arena = ctx.arena.allocator();
+    var panes: std.ArrayList(*Pane) = .empty;
+    if (Window.tabTreeOf(page)) |tree| try tree.appendLeaves(arena, &panes);
+    var any = false;
+    for (panes.items) |pane| {
+        const view = BrowserView.fromPane(pane) orelse continue;
+        for (view.tabs.items, 0..) |tab, i| {
+            const name = std.mem.span(@as([*:0]const u8, c.gtk_label_get_text(tab.tab_label)));
+            const labels = try tabLabels(arena, name, many, win.id, i, try folderText(arena, tab.hc.host, tab.root.path));
+            try ctx.tabs.append(arena, .{
+                .title = labels.title,
+                .detail = labels.detail,
+                .win = win.id,
+                .page = page,
+                .folder = .{ .pane = pane.id, .tab = tab },
+            });
+            any = true;
+        }
+    }
+    return any;
+}
+
 const TabLabels = struct { title: [:0]const u8, detail: [:0]const u8 };
 
-/// A tab row's text: an untitled tab still gets a title, and the
-/// detail names the window only when there is more than one.
-fn tabLabels(arena: std.mem.Allocator, title: []const u8, many: bool, win_id: u32, index: usize) !TabLabels {
+/// A tab row's text: an untitled tab still gets a title, and the detail
+/// names the window only when there is more than one. `folder` is what
+/// a file manager's tab shows, empty for a tab that is none.
+fn tabLabels(arena: std.mem.Allocator, title: []const u8, many: bool, win_id: u32, index: usize, folder: []const u8) !TabLabels {
+    const at = if (many)
+        try std.fmt.allocPrint(arena, "Window {d} \u{b7} tab {d}", .{ win_id, index + 1 })
+    else
+        try std.fmt.allocPrint(arena, "Tab {d}", .{index + 1});
     return .{
-        .title = try arena.dupeSentinel(u8, if (title.len > 0) title else "Untitled tab", 0),
-        .detail = if (many)
-            try std.fmt.allocPrintSentinel(arena, "Window {d} \u{b7} tab {d}", .{ win_id, index + 1 }, 0)
-        else
-            try std.fmt.allocPrintSentinel(arena, "Tab {d}", .{index + 1}, 0),
+        .title = try labelText(arena, if (title.len > 0) title else "Untitled tab"),
+        .detail = try labelText(arena, if (folder.len > 0) try std.fmt.allocPrint(arena, "{s} \u{b7} {s}", .{ at, folder }) else at),
     };
 }
 
-// ── sources ───────────────────────────────────────────────────────
+/// A folder the way it is written: `~/notes`, or `host:/path`.
+fn folderText(arena: std.mem.Allocator, host: ?[]const u8, path: []const u8) ![]const u8 {
+    if (host) |h| return std.fmt.allocPrint(arena, "{s}:{s}", .{ h, path });
+    var buf: [paths.SPEC_BUF_LEN]u8 = undefined;
+    return arena.dupe(u8, pathz.abbreviateHome(path, profile_util.getenv("HOME"), &buf));
+}
 
-/// Point `ctx.model` at this opening's catalogue and tabs, ranking the
-/// catalogue with the recency in `mru`. `ctx` must not move afterwards:
-/// the model borrows `ctx.sources`, which borrow `ctx.feed`.
-fn wireRanking(ctx: *Ctx, mru: *commandcat.Mru) void {
-    ctx.feed = .{ .rows = ctx.catalog.items, .mru = mru };
+/// `text` as a label can show it: a file name need not be UTF-8.
+fn labelText(arena: std.mem.Allocator, text: []const u8) ![:0]const u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return arena.dupeSentinel(u8, text, 0);
+    const valid = c.g_utf8_make_valid(text.ptr, @intCast(text.len));
+    defer c.g_free(valid);
+    return arena.dupeSentinel(u8, std.mem.span(@as([*:0]const u8, @ptrCast(valid))), 0);
+}
+
+// ── order and headings ────────────────────────────────────────────
+
+/// Give every row its place in the bare list, and point the model at
+/// the three sources. `ctx` must not move afterwards: the model borrows
+/// `ctx.sources`, which borrow `ctx`.
+fn layOut(ctx: *Ctx, mru: *const commandcat.Mru) !void {
+    const commands = ctx.catalog.items;
+    ctx.rows = try ctx.arena.allocator().alloc(RowCtx, commands.len + ctx.places.items.len + ctx.tabs.items.len);
+
+    var buf: [commandcat.recent_max]usize = undefined;
+    const recent = mru.pick(commands, &buf);
+    for (recent, 0..) |i, n| ctx.rows[i] = .{ .bare = n, .heading = "Recently used" };
+    var next = recent.len;
+    for (commands, 0..) |row, i| {
+        if (std.mem.indexOfScalar(usize, recent, i) != null) continue;
+        ctx.rows[i] = .{ .bare = next, .heading = row.group.title(ctx.front) };
+        next += 1;
+    }
+    for (ctx.rows[commands.len..], commands.len..) |*row, i|
+        row.* = .{ .bare = i, .heading = if (i < commands.len + ctx.places.items.len) "Go to" else "Open tabs" };
+
+    ctx.feed = .{ .rows = commands };
     ctx.sources = .{
         ctx.feed.source(&activateCommand, @ptrCast(ctx), 1.0),
-        // Below the catalogue on purpose: a command you named exactly
-        // must still win over a tab whose title happens to contain the
-        // same word. 0.75 keeps even a perfect tab-title hit under a
-        // command's word-boundary match (0.8).
-        .{
-            .ctx = @ptrCast(ctx),
-            .weight = 0.75,
-            .query = &tabsQuery,
-            .activate = &activateTab,
-        },
+        // Below the commands on purpose: a command you named exactly
+        // must still win over a folder or a tab whose name happens to
+        // contain the same word. 0.75 keeps even a perfect hit there
+        // under a command's word-boundary match (0.8).
+        .{ .ctx = @ptrCast(ctx), .weight = 0.75, .query = &placesQuery, .activate = &activatePlace },
+        .{ .ctx = @ptrCast(ctx), .weight = 0.75, .query = &tabsQuery, .activate = &activateTab },
     };
-    ctx.model = suggest.Model.init(ctx.allocator, &ctx.sources, ctx.catalog.items.len + ctx.tabs.items.len);
+    ctx.model = suggest.Model.init(ctx.allocator, &ctx.sources, ctx.rows.len);
 }
 
-/// Open tabs as suggestion rows. `payload` continues the catalogue's
-/// index space so a merged candidate maps straight back to a widget.
+fn placesQuery(ctx_: ?*anyopaque, q: []const u8, gpa: std.mem.Allocator, out: *std.ArrayList(suggest.Candidate)) void {
+    const ctx: *Ctx = @ptrCast(@alignCast(ctx_.?));
+    for (ctx.places.items, ctx.catalog.items.len..) |place, i| offer(q, place.title, place.detail, .bookmark, i, gpa, out);
+}
+
 fn tabsQuery(ctx_: ?*anyopaque, q: []const u8, gpa: std.mem.Allocator, out: *std.ArrayList(suggest.Candidate)) void {
     const ctx: *Ctx = @ptrCast(@alignCast(ctx_.?));
-    for (ctx.tabs.items, 0..) |tab, i| {
-        const score = suggest.fieldsScore(q, tab.title, tab.detail);
-        if (score <= 0) continue;
-        out.append(gpa, .{
-            .title = tab.title,
-            .detail = tab.detail,
-            .kind = .session,
-            .score = score,
-            .payload = ctx.catalog.items.len + i,
-        }) catch {};
-    }
+    for (ctx.tabs.items, ctx.catalog.items.len + ctx.places.items.len..) |tab, i| offer(q, tab.title, tab.detail, .session, i, gpa, out);
 }
 
-/// Dispatch a catalogue row. Everything arena-owned that survives the
-/// dialog has to be copied first: `force_close` runs the destroy-notify
-/// that frees the arena.
+fn offer(q: []const u8, title: []const u8, detail: []const u8, kind: suggest.Kind, row: usize, gpa: std.mem.Allocator, out: *std.ArrayList(suggest.Candidate)) void {
+    const score = suggest.fieldsScore(q, title, detail);
+    if (score <= 0) return;
+    out.append(gpa, .{ .title = title, .detail = detail, .kind = kind, .score = score, .payload = row }) catch {};
+}
+
+// ── dispatch ──────────────────────────────────────────────────────
+
+/// Close the palette, which gives the keyboard back to where it was.
+/// Before the row acts, because what it opens would otherwise lie under
+/// the palette. `ctx` may be gone after this, arena and all: a caller
+/// has copied what it still needs.
+fn close(ctx: *Ctx) void {
+    c.adw_dialog_force_close(@ptrCast(@alignCast(ctx.dialog)));
+}
+
+/// AdwDialog has just given the keyboard back to the widget that had
+/// it. A listing may have dropped that one in the meantime, which leaves
+/// the window without a focus and every key dead: the pane takes it then.
+fn onClosed(dialog: *c.GtkWidget, pane: ?*anyopaque) callconv(.c) void {
+    const ref = remotectl.livePaneById(@intCast(@intFromPtr(pane))) orelse return;
+    if (c.gtk_window_get_focus(@ptrCast(ref.win.app_window))) |focus| {
+        if (c.gtk_widget_is_ancestor(focus, dialog) == 0) return;
+    }
+    ref.pane.grabFocus();
+}
+
 fn activateCommand(ctx_: ?*anyopaque, cand: suggest.Candidate) void {
     const ctx: *Ctx = @ptrCast(@alignCast(ctx_.?));
-    const idx: usize = @intCast(cand.payload);
-    if (idx >= ctx.catalog.items.len) return;
-    const row = ctx.catalog.items[idx];
+    const row = ctx.catalog.items[@intCast(cand.payload)];
     const win = ctx.window;
-
-    // Recency goes to the process-wide store, which outlives this
-    // dialog by design — and is shared with the omnibox.
-    commandcat.recent.note(commandcat.keyOf(row));
-
+    const pane = ctx.pane;
     var host_buf: [512]u8 = undefined;
-    const host: ?[]const u8 = if (row.kind == .domain and row.host.len > 0 and row.host.len < host_buf.len) blk: {
-        @memcpy(host_buf[0..row.host.len], row.host);
-        break :blk host_buf[0..row.host.len];
-    } else null;
-    const kind = row.kind;
-    const action = row.action;
-    const editor_cmd = row.editor_cmd;
+    const host = copied(&host_buf, row.host) orelse return;
 
-    // Dismiss BEFORE dispatching: actions like .prefs_open open another
-    // dialog, and the palette would otherwise stack on top.
-    c.adw_dialog_force_close(@ptrCast(@alignCast(ctx.dialog)));
+    // The process-wide store, shared with the omnibox.
+    commandcat.recent.note(commandcat.keyOf(row));
+    close(ctx);
 
-    switch (kind) {
-        .domain => {
-            const h = host orelse return;
-            win.newDurableTab(h) catch {
-                std.debug.print("sketerm: durable tab on {s} failed (ssh/key auth?)\n", .{h});
-            };
-        },
+    if (row.kind == .domain) return win.newDurableTab(host) catch {
+        std.debug.print("sketerm: durable tab on {s} failed (ssh/key auth?)\n", .{host});
+    };
+    // The pane may have closed or moved to another window meanwhile.
+    const ref = remotectl.livePaneById(pane) orelse {
+        if (row.kind == .action) window_mod.dispatchAction(win, row.action);
+        return;
+    };
+    // The window acts on its focused pane, and the palette may have been
+    // opened from a sidebar.
+    ref.pane.grabFocus();
+    switch (row.kind) {
+        .domain => unreachable,
+        .action => window_mod.dispatchAction(ref.win, row.action),
         .editor => {
-            const cmd = editor_cmd orelse return;
-            const pane = win.focusedPane() orelse return;
-            const view = EditorView.fromPane(pane) orelse return;
-            const tab = view.activeTab() orelse return;
-            view.runCommand(tab, cmd);
+            const view = EditorView.fromPane(ref.pane) orelse return;
+            view.runCommand(view.activeTab() orelse return, row.editor_cmd.?);
         },
-        .action => window_mod.dispatchAction(win, action),
+        .file => file_commands.run(BrowserView.fromPane(ref.pane) orelse return, row.file_cmd.?),
     }
 }
 
-/// Switch to an open tab. The page is re-checked against its view
-/// because a tab can close while the dialog is up.
+fn activatePlace(ctx_: ?*anyopaque, cand: suggest.Candidate) void {
+    const ctx: *Ctx = @ptrCast(@alignCast(ctx_.?));
+    const place = ctx.places.items[@as(usize, @intCast(cand.payload)) - ctx.catalog.items.len];
+    const pane = ctx.pane;
+    var buf: [paths.SPEC_BUF_LEN]u8 = undefined;
+    const spec = copied(&buf, place.spec) orelse return;
+    close(ctx);
+    const ref = remotectl.livePaneById(pane) orelse return;
+    places_ui.openPlace(BrowserView.fromPane(ref.pane) orelse return, spec);
+}
+
+fn copied(buf: []u8, text: []const u8) ?[]const u8 {
+    if (text.len > buf.len) return null;
+    @memcpy(buf[0..text.len], text);
+    return buf[0..text.len];
+}
+
+/// Switch to an open tab, if it is still open.
 fn activateTab(ctx_: ?*anyopaque, cand: suggest.Candidate) void {
     const ctx: *Ctx = @ptrCast(@alignCast(ctx_.?));
-    const idx: usize = @intCast(cand.payload);
-    if (idx < ctx.catalog.items.len) return;
-    const at = idx - ctx.catalog.items.len;
-    if (at >= ctx.tabs.items.len) return;
-    const tab = ctx.tabs.items[at];
-    const win = tab.win;
-    const page = tab.page;
-    c.adw_dialog_force_close(@ptrCast(@alignCast(ctx.dialog)));
-    if (!pageStillThere(win, page)) return;
-    c.adw_tab_view_set_selected_page(win.tab_view, page);
+    const tab = ctx.tabs.items[@as(usize, @intCast(cand.payload)) - ctx.catalog.items.len - ctx.places.items.len];
+    const app = c.gtk_window_get_application(@ptrCast(ctx.window.app_window));
+    close(ctx);
+    const win = remotectl.windowById(app, tab.win) orelse return;
+    if (!pageStillThere(win, tab.page)) return;
+    c.adw_tab_view_set_selected_page(win.tab_view, tab.page);
     c.gtk_window_present(@ptrCast(win.app_window));
+    if (tab.folder) |folder| showFolder(folder);
 }
 
 fn pageStillThere(win: *Window, page: *c.AdwTabPage) bool {
@@ -452,54 +565,84 @@ fn pageStillThere(win: *Window, page: *c.AdwTabPage) bool {
     return false;
 }
 
+fn showFolder(folder: TabRow.Folder) void {
+    const ref = remotectl.livePaneById(folder.pane) orelse return;
+    const view = BrowserView.fromPane(ref.pane) orelse return;
+    const at = std.mem.indexOfScalar(*BTab, view.tabs.items, folder.tab) orelse return;
+    if (!ref.pane.browserFaceVisible()) ref.pane.setBrowserVisible(true);
+    view.showTabAt(at);
+    view.focusListing();
+}
+
 // ── ranking → widgets ─────────────────────────────────────────────
+
+/// Add the row for `ctx.rows[at]` to the list.
+fn addRow(ctx: *Ctx, at: usize, title: [:0]const u8, detail: [:0]const u8, icon: *c.GtkWidget) *c.AdwActionRow {
+    const row = c.adw_action_row_new();
+    // AdwActionRow's template binds BOTH the title and the subtitle
+    // label's `use-markup` to the row's, and it defaults to TRUE — so a
+    // plain `&`, `<` or `>` anywhere in a row's text is parsed as Pango
+    // markup, fails, and GTK renders the label EMPTY (with a console
+    // warning nobody reads). Every string here is prose or user data: an
+    // ordinary `make && ./run` tab title would be an empty row.
+    c.adw_preferences_row_set_use_markup(@ptrCast(@alignCast(row)), 0);
+    c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), title.ptr);
+    c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), detail.ptr);
+    // Activatable is on the GtkListBoxRow base class.
+    c.gtk_list_box_row_set_activatable(@ptrCast(@alignCast(row)), 1);
+    c.adw_action_row_add_prefix(@ptrCast(@alignCast(row)), icon);
+    // Stash the RowCtx on the row so the listbox-level `row-activated`
+    // signal can recover it.
+    c.g_object_set_data(@ptrCast(@alignCast(row)), "palette-row", @ptrCast(&ctx.rows[at]));
+    c.gtk_list_box_append(@ptrCast(@alignCast(ctx.listbox)), row);
+    return @ptrCast(@alignCast(row));
+}
 
 fn onSearchChanged(entry: *c.GtkEditable, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(Ctx, user);
     ctx.model.setQuery(cast.editableText(entry));
 }
 
-/// The model's single "results changed" hook: stamp the merge result
-/// onto the rows, hide what did not match, re-sort, and keep a
-/// selection under Enter.
+/// The model's single "results changed" hook: put every row in its
+/// place, hide what did not match, and keep a selection under Enter.
 fn onRanked(user: ?*anyopaque) void {
     const ctx = cast.userData(Ctx, user);
     const lb: *c.GtkListBox = @ptrCast(@alignCast(ctx.listbox));
-    stampRanking(ctx.rows, ctx.model.items.items);
+    stampRanking(ctx.rows, ctx.model.items.items, ctx.model.query().len == 0);
 
     var idx: i32 = 0;
     while (idx < @as(i32, @intCast(ctx.rows.len))) : (idx += 1) {
         const row = c.gtk_list_box_get_row_at_index(lb, idx) orelse break;
         const rctx = rowCtxOf(row) orelse continue;
-        c.gtk_widget_set_visible(@ptrCast(row), if (rctx.score > 0) 1 else 0);
+        c.gtk_widget_set_visible(@ptrCast(row), @intFromBool(rctx.at != null));
     }
+    // Sorts, and asks for every heading again.
     c.gtk_list_box_invalidate_sort(lb);
 
-    // Always select the first visible row (post-sort: the best match)
-    // so Enter has a target.
-    idx = 0;
-    while (idx < @as(i32, @intCast(ctx.rows.len))) : (idx += 1) {
-        const row = c.gtk_list_box_get_row_at_index(lb, idx) orelse break;
-        if (c.gtk_widget_get_visible(@ptrCast(row)) != 0) {
-            c.gtk_list_box_select_row(lb, row);
-            return;
-        }
-    }
-    c.gtk_list_box_unselect_all(lb);
+    // The best row is the first one now: Enter's target, in view.
+    if (ctx.model.items.items.len > 0)
+        c.gtk_list_box_select_row(lb, c.gtk_list_box_get_row_at_index(lb, 0))
+    else
+        c.gtk_list_box_unselect_all(lb);
+    scrollToTop(lb);
 }
 
-/// Stamp a merge result onto the rows its payloads address; a row the
-/// merge left out scores 0, which is what hides it.
-fn stampRanking(rows: []const *RowCtx, items: []const suggest.Candidate) void {
-    for (rows) |rctx| {
-        rctx.score = 0;
-        rctx.cand = null;
+fn scrollToTop(lb: *c.GtkListBox) void {
+    if (c.gtk_list_box_get_adjustment(lb)) |adj| c.gtk_adjustment_set_value(adj, 0);
+}
+
+/// Stamp a merge result onto the rows its payloads address: ranked as
+/// it came, or as the bare list has them. A row the merge left out has
+/// no place, which is what hides it.
+fn stampRanking(rows: []RowCtx, items: []const suggest.Candidate, bare: bool) void {
+    for (rows) |*row| {
+        row.at = null;
+        row.cand = null;
     }
-    for (items) |cand| {
-        const at: usize = @intCast(cand.payload);
-        if (at >= rows.len) continue;
-        rows[at].score = cand.score;
-        rows[at].cand = cand;
+    for (items, 0..) |cand, i| {
+        const row = &rows[@intCast(cand.payload)];
+        row.at = if (bare) row.bare else i;
+        row.cand = cand;
     }
 }
 
@@ -509,13 +652,38 @@ fn onSortRows(row1: ?*c.GtkListBoxRow, row2: ?*c.GtkListBoxRow, _: ?*anyopaque) 
     return rowOrder(a, b);
 }
 
-/// GtkListBox sort: score descending, catalogue build order on ties.
+/// GtkListBox sort: by place, hidden rows last.
 fn rowOrder(a: *const RowCtx, b: *const RowCtx) c_int {
-    if (a.score > b.score) return -1;
-    if (a.score < b.score) return 1;
-    if (a.orig_index < b.orig_index) return -1;
-    if (a.orig_index > b.orig_index) return 1;
-    return 0;
+    const last = std.math.maxInt(usize);
+    return switch (std.math.order(a.at orelse last, b.at orelse last)) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
+}
+
+/// GtkListBox header: the heading above the first row that has it.
+/// Ranked rows come from everywhere and have none.
+fn onHeading(row: ?*c.GtkListBoxRow, before: ?*c.GtkListBoxRow, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(Ctx, user);
+    const own = rowCtxOf(row) orelse return;
+    const above = rowCtxOf(before);
+    if (ctx.model.query().len > 0 or !startsHeading(own, above)) return c.gtk_list_box_row_set_header(row, null);
+    if (c.gtk_list_box_row_get_header(row) != null) return;
+    const label = c.gtk_label_new(own.heading.ptr);
+    c.gtk_label_set_xalign(@ptrCast(label), 0);
+    c.gtk_widget_add_css_class(label, "heading");
+    c.gtk_widget_add_css_class(label, "dim-label");
+    c.gtk_widget_set_margin_start(label, 12);
+    c.gtk_widget_set_margin_end(label, 12);
+    c.gtk_widget_set_margin_top(label, 14);
+    c.gtk_widget_set_margin_bottom(label, 6);
+    c.gtk_list_box_row_set_header(row, label);
+}
+
+fn startsHeading(row: *const RowCtx, above: ?*const RowCtx) bool {
+    const prev = above orelse return true;
+    return !std.mem.eql(u8, prev.heading, row.heading);
 }
 
 fn rowCtxOf(row: ?*c.GtkListBoxRow) ?*RowCtx {
@@ -527,7 +695,7 @@ fn onKeyPressed(
     _: *c.GtkEventControllerKey,
     keyval: c_uint,
     _: c_uint,
-    _: c.GdkModifierType,
+    state: c.GdkModifierType,
     user: ?*anyopaque,
 ) callconv(.c) c.gboolean {
     const ctx = cast.userData(Ctx, user);
@@ -548,33 +716,44 @@ fn onKeyPressed(
         // handler before AdwDialog's default close-on-Escape sees it,
         // so dismiss explicitly here.
         c.GDK_KEY_Escape => {
-            c.adw_dialog_force_close(@ptrCast(@alignCast(ctx.dialog)));
+            close(ctx);
             return 1;
         },
-        else => return 0,
+        else => return @intFromBool(typeEarly(ctx, keyval, state)),
     }
+}
+
+/// Put a letter in the entry by hand while the dialog is not on screen
+/// yet: GTK gives a text field no keys before it is mapped, and Enter
+/// would then run a row for only half of what was typed.
+fn typeEarly(ctx: *Ctx, keyval: c_uint, state: c.GdkModifierType) bool {
+    if (c.gtk_widget_get_mapped(ctx.search_entry) != 0) return false;
+    if (state & (c.GDK_CONTROL_MASK | c.GDK_ALT_MASK | c.GDK_SUPER_MASK | c.GDK_META_MASK) != 0) return false;
+    const letter = c.gdk_keyval_to_unicode(keyval);
+    if (letter < ' ' or letter == 0x7f) return false;
+    var utf8: [4]u8 = undefined;
+    const len = std.unicode.utf8Encode(@intCast(letter), &utf8) catch return false;
+    const entry: *c.GtkEditable = @ptrCast(ctx.search_entry);
+    var at: c_int = -1;
+    c.gtk_editable_insert_text(entry, &utf8, len, &at);
+    c.gtk_editable_set_position(entry, -1);
+    return true;
 }
 
 fn moveSelection(ctx: *Ctx, delta: i32) void {
     const lb: *c.GtkListBox = @ptrCast(@alignCast(ctx.listbox));
     const cur = c.gtk_list_box_get_selected_row(lb);
-    const cur_idx: i32 = if (cur == null) -1 else c.gtk_list_box_row_get_index(cur);
-
-    // Step in `delta` direction, skipping invisible (filtered) rows.
-    const total: i32 = @intCast(ctx.rows.len);
-    var i: i32 = cur_idx + delta;
-    while (i >= 0 and i < total) : (i += delta) {
-        const row = c.gtk_list_box_get_row_at_index(lb, i);
-        if (row == null) break;
-        if (c.gtk_widget_get_visible(@ptrCast(row)) != 0) {
-            c.gtk_list_box_select_row(lb, row);
-            // gtk_widget_grab_focus returns gboolean; we don't need it.
-            _ = c.gtk_widget_grab_focus(@ptrCast(row));
-            // Re-focus the entry so typing keeps working.
-            _ = c.gtk_widget_grab_focus(ctx.search_entry);
-            return;
-        }
-    }
+    const at = (if (cur == null) -1 else c.gtk_list_box_row_get_index(cur)) + delta;
+    // The rows that are shown come before the hidden ones.
+    if (at < 0 or at >= @as(i32, @intCast(ctx.model.items.items.len))) return;
+    const row = c.gtk_list_box_get_row_at_index(lb, at) orelse return;
+    c.gtk_list_box_select_row(lb, row);
+    // Focus brings the row into view; the entry gets it back so typing
+    // keeps working.
+    _ = c.gtk_widget_grab_focus(@ptrCast(row));
+    _ = c.gtk_widget_grab_focus(ctx.search_entry);
+    // And the first heading, which is above the first row.
+    if (at == 0) scrollToTop(lb);
 }
 
 fn activateSelected(ctx: *Ctx) void {
@@ -602,12 +781,6 @@ fn onListBoxRowActivated(
     _ = cand.fire();
 }
 
-fn onClosed(_: *c.AdwDialog, user: ?*anyopaque) callconv(.c) void {
-    _ = user;
-    // Cleanup runs via the GDestroyNotify (`freeCtx`) the
-    // `g_signal_connect_data` call attached.
-}
-
 fn freeCtx(user: ?*anyopaque) callconv(.c) void {
     if (user) |u| {
         const ctx: *Ctx = @ptrCast(@alignCast(u));
@@ -619,20 +792,26 @@ fn freeCtx(user: ?*anyopaque) callconv(.c) void {
 
 // ── Helpers ───────────────────────────────────────────────────────
 
-/// Keybind hint for an editor-command row: the `editor_keybind.*`
-/// override when one exists, else the command's default accelerator.
-fn findEdBindingLabel(arena: std.mem.Allocator, window: *Window, cmd: ecmd.Command) ?[*:0]const u8 {
+/// The key that runs `row`, as text.
+fn keyText(arena: std.mem.Allocator, window: *Window, row: commandcat.Row) ?[:0]const u8 {
+    return switch (row.kind) {
+        .action => input.actionKey(arena, window.bindings.items, row.action),
+        .editor => editorKeyText(arena, window, row.editor_cmd.?),
+        .file => file_commands.keyLabel(arena, window, row.file_cmd.?),
+        .domain => null,
+    };
+}
+
+/// The `editor_keybind.*` override when one exists, else the command's
+/// default accelerator.
+fn editorKeyText(arena: std.mem.Allocator, window: *Window, cmd: ecmd.Command) ?[:0]const u8 {
     var accel: []const u8 = ecmd.defaultAccel(cmd);
     for (window.config.editor_keybinds.items) |kb| {
         if (std.mem.eql(u8, kb.name, ecmd.name(cmd))) accel = kb.accel;
     }
     if (accel.len == 0) return null;
     const parsed = input.parseAccel(accel) orelse return null;
-    return (input.accelLabel(arena, parsed.keyval, parsed.mods) orelse return null).ptr;
-}
-
-fn findBindingLabel(arena: std.mem.Allocator, window: *Window, action: input.Action) ?[*:0]const u8 {
-    return (input.actionKey(arena, window.bindings.items, action) orelse return null).ptr;
+    return input.accelLabel(arena, parsed.keyval, parsed.mods);
 }
 
 // -- tests --------------------------------------------------------------
@@ -640,43 +819,41 @@ fn findBindingLabel(arena: std.mem.Allocator, window: *Window, action: input.Act
 const t = std.testing;
 
 /// A palette with every widget left out: the real catalogue, the real
-/// ranking wiring and the list's own sort, with plain tab rows
-/// standing in for open tabs. Initialised in place, because the model
+/// ranking wiring and the list's own order, with plain rows standing in
+/// for bookmarks and open tabs. Initialised in place, because the model
 /// borrows the context.
 const TestPalette = struct {
     ctx: Ctx,
-    mru: commandcat.Mru,
 
-    fn init(self: *TestPalette, cat: commandcat.Context, tab_titles: []const []const u8) !void {
-        self.mru = .{};
+    const Extra = struct {
+        bookmarks: []const []const u8 = &.{},
+        tabs: []const []const u8 = &.{},
+        used: []const commandcat.Key = &.{},
+    };
+
+    fn init(self: *TestPalette, moment: commandcat.Context, extra: Extra) !void {
         self.ctx = .{
             .allocator = t.allocator,
             .arena = std.heap.ArenaAllocator.init(t.allocator),
             .window = undefined,
-            .dialog = undefined,
-            .search_entry = undefined,
-            .listbox = undefined,
-            .rows = &.{},
+            .front = moment.front,
         };
         errdefer self.ctx.arena.deinit();
         const arena = self.ctx.arena.allocator();
-        try commandcat.build(arena, cat, &self.ctx.catalog);
-        for (tab_titles, 0..) |title, i| {
-            const labels = try tabLabels(arena, title, false, 1, i);
-            try self.ctx.tabs.append(arena, .{
-                .title = labels.title,
-                .detail = labels.detail,
-                .win = undefined,
-                .page = undefined,
-            });
+        try commandcat.build(arena, moment, &self.ctx.catalog);
+        for (extra.bookmarks) |name| try self.ctx.places.append(arena, .{
+            .title = try arena.dupeSentinel(u8, name, 0),
+            .detail = "/srv",
+            .spec = "local:/srv",
+            .icon = "",
+        });
+        for (extra.tabs, 0..) |title, i| {
+            const labels = try tabLabels(arena, title, false, 1, i, "");
+            try self.ctx.tabs.append(arena, .{ .title = labels.title, .detail = labels.detail, .win = 1, .page = undefined });
         }
-        const rows = try arena.alloc(*RowCtx, self.ctx.catalog.items.len + self.ctx.tabs.items.len);
-        for (rows, 0..) |*slot, i| {
-            slot.* = try arena.create(RowCtx);
-            slot.*.* = .{ .orig_index = i };
-        }
-        self.ctx.rows = rows;
-        wireRanking(&self.ctx, &self.mru);
+        var mru: commandcat.Mru = .{};
+        for (extra.used) |key| mru.note(key);
+        try layOut(&self.ctx, &mru);
     }
 
     fn deinit(self: *TestPalette) void {
@@ -685,61 +862,119 @@ const TestPalette = struct {
     }
 
     /// The rows the list shows for `q`, in the order it shows them.
-    fn shown(self: *TestPalette, q: []const u8) ![]const suggest.Candidate {
+    fn shown(self: *TestPalette, q: []const u8) ![]const RowCtx {
         self.ctx.model.setQuery(q);
-        stampRanking(self.ctx.rows, self.ctx.model.items.items);
-        const arena = self.ctx.arena.allocator();
-        const order = try arena.dupe(*RowCtx, self.ctx.rows);
-        std.sort.insertion(*RowCtx, order, {}, sortsBefore);
-        var out: std.ArrayList(suggest.Candidate) = .empty;
-        for (order) |r| {
-            if (r.score <= 0) continue;
-            try out.append(arena, r.cand.?);
-        }
-        return out.items;
+        stampRanking(self.ctx.rows, self.ctx.model.items.items, q.len == 0);
+        const order = try self.ctx.arena.allocator().dupe(RowCtx, self.ctx.rows);
+        std.sort.insertion(RowCtx, order, {}, sortsBefore);
+        for (order, 0..) |row, i| if (row.at == null) return order[0..i];
+        return order;
     }
 
-    fn sortsBefore(_: void, a: *RowCtx, b: *RowCtx) bool {
-        return rowOrder(a, b) < 0;
+    fn sortsBefore(_: void, a: RowCtx, b: RowCtx) bool {
+        return rowOrder(&a, &b) < 0;
     }
 
-    fn catalogRow(self: *TestPalette, title: []const u8) commandcat.Row {
+    fn keyFor(self: *TestPalette, title: []const u8) commandcat.Key {
         for (self.ctx.catalog.items) |row| {
-            if (std.mem.eql(u8, row.title, title)) return row;
+            if (std.mem.eql(u8, row.title, title)) return commandcat.keyOf(row);
         }
         @panic("no such catalogue row");
     }
 };
 
-fn position(rows: []const suggest.Candidate, title: []const u8, kind: suggest.Kind) ?usize {
-    for (rows, 0..) |r, i| {
-        if (r.kind == kind and std.mem.eql(u8, r.title, title)) return i;
+fn position(rows: []const RowCtx, title: []const u8, kind: suggest.Kind) ?usize {
+    for (rows, 0..) |row, i| {
+        if (row.cand.?.kind == kind and std.mem.eql(u8, row.cand.?.title, title)) return i;
     }
     return null;
 }
 
-test "an empty query lists every command in catalogue order, then every tab" {
+fn actionKey(action: input.Action) commandcat.Key {
+    return .{ .kind = .action, .id = @intFromEnum(action) };
+}
+
+test "the bare list goes group by group, then the bookmarks, then the tabs" {
     var p: TestPalette = undefined;
-    try p.init(.{}, &.{ "vim notes", "htop" });
+    try p.init(.{ .front = .files }, .{ .bookmarks = &.{"Notes"}, .tabs = &.{ "vim notes", "htop" } });
     defer p.deinit();
     const rows = try p.shown("");
-    try t.expectEqual(commandcat.curated.len + 2, rows.len);
-    for (commandcat.curated, 0..) |row, i| try t.expectEqualStrings(row.title, rows[i].title);
-    try t.expectEqualStrings("vim notes", rows[rows.len - 2].title);
-    try t.expectEqualStrings("htop", rows[rows.len - 1].title);
+    try t.expectEqual(p.ctx.catalog.items.len + 3, rows.len);
+    for (p.ctx.catalog.items, 0..) |row, i| try t.expectEqualStrings(row.title, rows[i].cand.?.title);
+    try t.expectEqualStrings("Go to", rows[rows.len - 3].heading);
+    try t.expectEqualStrings("Notes", rows[rows.len - 3].cand.?.title);
+    try t.expectEqualStrings("Open tabs", rows[rows.len - 1].heading);
+    try t.expectEqualStrings("htop", rows[rows.len - 1].cand.?.title);
+}
+
+test "every heading of the bare list stands once, recent commands first" {
+    for (std.enums.values(commandcat.App)) |app| for (std.enums.values(commandcat.Front)) |front| {
+        var p: TestPalette = undefined;
+        try p.init(.{ .app = app, .front = front }, .{
+            .bookmarks = &.{"Notes"},
+            .tabs = &.{"htop"},
+            .used = &.{ actionKey(.prefs_open), actionKey(.close_tab) },
+        });
+        defer p.deinit();
+        const rows = try p.shown("");
+        var seen: std.ArrayList([]const u8) = .empty;
+        defer seen.deinit(t.allocator);
+        for (rows, 0..) |*row, i| {
+            if (!startsHeading(row, if (i > 0) &rows[i - 1] else null)) continue;
+            for (seen.items) |heading| try t.expect(!std.mem.eql(u8, heading, row.heading));
+            try seen.append(t.allocator, row.heading);
+        }
+        try t.expectEqualStrings("Recently used", seen.items[0]);
+        if (front != .files) try t.expectEqualStrings(front.title(), seen.items[1]);
+        try t.expectEqualStrings("Open tabs", seen.items[seen.items.len - 1]);
+    };
+}
+
+test "recent commands lead the bare list, newest first, and leave their group" {
+    var p: TestPalette = undefined;
+    try p.init(.{}, .{
+        .used = &.{
+            actionKey(.zoom_pane),    actionKey(.new_tab),    actionKey(.copy_mode),
+            // Nothing to a terminal pane.
+            actionKey(.web_devtools), actionKey(.prefs_open), actionKey(.close_tab),
+        },
+    });
+    defer p.deinit();
+    const rows = try p.shown("");
+    for ([_][]const u8{ "Close Tab", "Preferences…", "Copy Mode", "New Tab" }, 0..) |title, i| {
+        try t.expectEqualStrings(title, rows[i].cand.?.title);
+        try t.expectEqualStrings("Recently used", rows[i].heading);
+        try t.expect(position(rows[commandcat.recent_max..], title, .command) == null);
+    }
+    // The fifth is back in its own group.
+    try t.expectEqualStrings("Panes", rows[position(rows, "Zoom Pane", .command).?].heading);
+}
+
+test "typing ranks the same whatever was used last" {
+    var fresh: TestPalette = undefined;
+    try fresh.init(.{}, .{});
+    defer fresh.deinit();
+    var used: TestPalette = undefined;
+    try used.init(.{}, .{ .used = &.{ actionKey(.new_tab), actionKey(.close_tab) } });
+    defer used.deinit();
+    const before = try fresh.shown("tab");
+    const after = try used.shown("tab");
+    try t.expectEqualStrings("New Tab", after[0].cand.?.title);
+    try t.expectEqual(before.len, after.len);
+    for (before, after) |a, b| try t.expectEqualStrings(a.cand.?.title, b.cand.?.title);
 }
 
 test "title prefix beats word boundary beats description, ties keep catalogue order" {
     var p: TestPalette = undefined;
-    try p.init(.{}, &.{});
+    try p.init(.{}, .{});
     defer p.deinit();
     const rows = try p.shown("scroll");
     const top = position(rows, "Scroll to Top", .command).?;
     const bottom = position(rows, "Scroll to Bottom", .command).?;
     const copy = position(rows, "Copy Scrollback", .command).?;
     const clear = position(rows, "Clear Scrollback", .command).?;
-    // "Scroll back one screenful." is a description prefix; "...whole
-    // buffer: scrollback ring..." a description word boundary.
+    // "Scroll back one screen." is a description prefix; "...also what
+    // has scrolled away." a description word boundary.
     const page_up = position(rows, "Page Up", .command).?;
     const select_all = position(rows, "Select All", .command).?;
     try t.expectEqual(@as(usize, 0), top);
@@ -757,78 +992,47 @@ test "title prefix beats word boundary beats description, ties keep catalogue or
     try t.expect(position(back, "Copy Scrollback", .command).? < position(back, "Page Up", .command).?);
 }
 
-test "a tab never outranks a command, and sits above description-only hits" {
+test "a folder or a tab never outranks a command, and sits above description-only hits" {
     var p: TestPalette = undefined;
-    try p.init(.{}, &.{ "New Tab", "pane logs" });
+    try p.init(.{}, .{ .bookmarks = &.{ "New Tab", "pane drafts" }, .tabs = &.{ "New Tab", "pane logs" } });
     defer p.deinit();
 
     const named = try p.shown("new tab");
-    try t.expectEqual(suggest.Kind.command, named[0].kind);
-    try t.expectEqualStrings("New Tab", named[0].title);
+    try t.expectEqual(suggest.Kind.command, named[0].cand.?.kind);
+    try t.expectEqualStrings("New Tab", named[0].cand.?.title);
+    try t.expect(position(named, "New Tab", .bookmark) != null);
     try t.expect(position(named, "New Tab", .session) != null);
 
     const pane = try p.shown("pane");
+    const folder = position(pane, "pane drafts", .bookmark).?;
     const tab = position(pane, "pane logs", .session).?;
     // Below a command's word-boundary title hit...
-    try t.expect(position(pane, "Zoom Pane", .command).? < tab);
+    try t.expect(position(pane, "Zoom Pane", .command).? < folder);
+    try t.expect(folder < tab);
     // ...above a command that only mentions it in its description.
-    try t.expect(tab < position(pane, "Split Horizontal", .command).?);
+    try t.expect(tab < position(pane, "Split Left / Right", .command).?);
 }
 
-test "every catalogue row comes first when its own title is typed" {
-    const domains = [_]commandcat.DomainRow{.{
-        .name = "box",
-        .host_spec = "ssh:box",
-        .title = "New Tab on box",
-        .desc = "Durable remote shell on box (ssh).",
-    }};
-    // Editor rows and a domain row too, plus tabs whose titles collide
-    // with commands on purpose.
+test "bookmarks and tabs continue the commands' index space and dispatch as what they are" {
     var p: TestPalette = undefined;
-    try p.init(.{ .editor = true, .domains = &domains }, &.{ "Copy", "Preferences" });
+    try p.init(.{}, .{ .bookmarks = &.{ "alpha", "beta-7" }, .tabs = &.{ "alpha", "zeta-7" } });
     defer p.deinit();
-    try t.expect(p.ctx.catalog.items.len > commandcat.curated.len);
-
-    var lower: [128]u8 = undefined;
-    for (p.ctx.catalog.items) |row| {
-        const exact = try p.shown(row.title);
-        try t.expectEqual(suggest.Kind.command, exact[0].kind);
-        try t.expectEqualStrings(row.title, exact[0].title);
-        // Matching folds ASCII case, so typing it in lower case works too.
-        const folded = try p.shown(std.ascii.lowerString(&lower, row.title));
-        try t.expectEqualStrings(row.title, folded[0].title);
-    }
-}
-
-test "a recently run command floats above its equals, as the palette wires recency" {
-    var p: TestPalette = undefined;
-    try p.init(.{}, &.{});
-    defer p.deinit();
-    const before = try p.shown("pane");
-    try t.expect(position(before, "Zoom Pane", .command).? < position(before, "Close Pane", .command).?);
-    p.mru.note(commandcat.keyOf(p.catalogRow("Close Pane")));
-    const after = try p.shown("pane");
-    try t.expect(position(after, "Close Pane", .command).? < position(after, "Zoom Pane", .command).?);
-}
-
-test "tab rows continue the catalogue's index space and dispatch as tabs" {
-    var p: TestPalette = undefined;
-    try p.init(.{}, &.{ "alpha", "zeta-7" });
-    defer p.deinit();
-    _ = try p.shown("zeta-7");
+    _ = try p.shown("-7");
     const n = p.ctx.catalog.items.len;
-    const hit = p.ctx.rows[n + 1];
-    try t.expectEqualStrings("zeta-7", hit.cand.?.title);
-    try t.expect(hit.cand.?.activate.? == &activateTab);
-    // The other tab did not match, so its row is hidden.
-    try t.expectEqual(@as(f32, 0), p.ctx.rows[n].score);
-    try t.expect(p.ctx.rows[n].cand == null);
+    try t.expectEqualStrings("beta-7", p.ctx.rows[n + 1].cand.?.title);
+    try t.expect(p.ctx.rows[n + 1].cand.?.activate.? == &activatePlace);
+    try t.expectEqualStrings("zeta-7", p.ctx.rows[n + 3].cand.?.title);
+    try t.expect(p.ctx.rows[n + 3].cand.?.activate.? == &activateTab);
+    // The others did not match, so their rows are hidden.
+    for ([_]usize{ n, n + 2 }) |i| {
+        try t.expect(p.ctx.rows[i].at == null);
+        try t.expect(p.ctx.rows[i].cand == null);
+    }
 
-    // Commands dispatch through the catalogue, not the tab switcher.
     _ = try p.shown("preferences");
     var commands: usize = 0;
-    for (p.ctx.rows[0..n]) |r| {
-        const cand = r.cand orelse continue;
+    for (p.ctx.rows[0..n]) |row| {
+        const cand = row.cand orelse continue;
         commands += 1;
         try t.expect(cand.activate.? == &activateCommand);
     }
@@ -837,35 +1041,32 @@ test "tab rows continue the catalogue's index space and dispatch as tabs" {
 
 test "a query nothing matches hides every row and clears stale candidates" {
     var p: TestPalette = undefined;
-    try p.init(.{}, &.{"htop"});
+    try p.init(.{}, .{ .tabs = &.{"htop"} });
     defer p.deinit();
     try t.expect((try p.shown("tab")).len > 0);
     try t.expectEqual(@as(usize, 0), (try p.shown("qqqqzz")).len);
-    for (p.ctx.rows) |r| {
-        try t.expectEqual(@as(f32, 0), r.score);
-        try t.expect(r.cand == null);
+    for (p.ctx.rows) |row| {
+        try t.expect(row.at == null);
+        try t.expect(row.cand == null);
     }
 }
 
-test "the list sorts by score, then by build order" {
-    var a = RowCtx{ .orig_index = 4, .score = 0.8 };
-    var b = RowCtx{ .orig_index = 1, .score = 0.8 };
-    var hi = RowCtx{ .orig_index = 9, .score = 1.0 };
-    try t.expectEqual(@as(c_int, 1), rowOrder(&a, &b));
-    try t.expectEqual(@as(c_int, -1), rowOrder(&b, &a));
-    try t.expectEqual(@as(c_int, -1), rowOrder(&hi, &b));
-    try t.expectEqual(@as(c_int, 0), rowOrder(&a, &a));
-}
-
-test "tab rows name the window only when there are several" {
+test "tab rows name the window only when there are several, and a folder's path" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const one = try tabLabels(arena.allocator(), "vim", false, 3, 0);
+    const a = arena.allocator();
+    const one = try tabLabels(a, "vim", false, 3, 0, "");
     try t.expectEqualStrings("vim", one.title);
     try t.expectEqualStrings("Tab 1", one.detail);
-    const many = try tabLabels(arena.allocator(), "", true, 3, 4);
+    const many = try tabLabels(a, "", true, 3, 4, "");
     try t.expectEqualStrings("Untitled tab", many.title);
     try t.expectEqualStrings("Window 3 \u{b7} tab 5", many.detail);
+    const folder = try tabLabels(a, "notes", false, 3, 1, try folderText(a, "box", "/srv/notes"));
+    try t.expectEqualStrings("Tab 2 \u{b7} box:/srv/notes", folder.detail);
+    // A name that is not UTF-8 still shows.
+    const odd = try tabLabels(a, "caf\xe9", false, 3, 0, "");
+    try t.expect(std.unicode.utf8ValidateSlice(odd.title));
+    try t.expect(std.mem.startsWith(u8, odd.title, "caf"));
 }
 
 test "configured domains become New Tab rows, a hostless one does not" {
@@ -876,13 +1077,12 @@ test "configured domains become New Tab rows, a hostless one does not" {
         .{ .name = "empty" },
         .{ .name = "lab", .host = "lab.local" },
     };
-    var out: std.ArrayList(commandcat.DomainRow) = .empty;
-    try domainRows(arena.allocator(), &doms, &out);
-    try t.expectEqual(@as(usize, 2), out.items.len);
-    try t.expectEqualStrings("New Tab on box", out.items[0].title);
-    try t.expectEqualStrings("Durable remote shell on user@box.example (ssh).", out.items[0].desc);
-    try t.expectEqualStrings("ssh:user@box.example", out.items[0].host_spec);
+    const out = try domainRows(arena.allocator(), &doms);
+    try t.expectEqual(@as(usize, 2), out.len);
+    try t.expectEqualStrings("New Tab on box", out[0].title);
+    try t.expectEqualStrings("Open a terminal on user@box.example that goes on running there (ssh).", out[0].desc);
+    try t.expectEqualStrings("ssh:user@box.example", out[0].host_spec);
     // The automatic transport keeps the host bare.
-    try t.expectEqualStrings("lab.local", out.items[1].host_spec);
-    try t.expectEqualStrings("Durable remote shell on lab.local (auto).", out.items[1].desc);
+    try t.expectEqualStrings("lab.local", out[1].host_spec);
+    try t.expectEqualStrings("Open a terminal on lab.local that goes on running there (auto).", out[1].desc);
 }

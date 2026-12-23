@@ -101,7 +101,7 @@ There is a preferences dialog (`Ctrl+,`), an annotated
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Shift+T` / `W` | New tab / close tab |
-| `Ctrl+Shift+D` / `R` | Split horizontal / vertical |
+| `Ctrl+Shift+D` / `R` | Split left / right, top / bottom |
 | `Ctrl+Shift+Left` / `Right` | Move focus between panes |
 | `Ctrl+Shift+P` | Command palette |
 | `Ctrl+Shift+Y` | Computers and Sessions |

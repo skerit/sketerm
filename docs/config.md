@@ -457,9 +457,9 @@ tabs opened in it; and a single tab's route is changed from the
 always reads the current route ("Direct", "Tor", "via host", "on
 host") and opens a one-click menu of the four choices (the host-bound
 two open the site popover for the host). The same rows are under the
-toolbar's burger menu ("Route: ..."), the palette has `New Tor Web Tab`,
-`Route Web Tab Through Tor`, `Route Web Tab Directly` and `Route (Web
-Tab)...`, a routed tab's title is badged (`[Tor] Example`), and
+toolbar's burger menu ("Route: ..."), the palette has `New Tor Web Tab`
+and, over a web page, `Route Through Tor`, `Route Directly` and
+`Route…`, a routed tab's title is badged (`[Tor] Example`), and
 `sketerm web --route tor <url>` opens tabs born on a route so the
 address is never loaded directly first. Because stock Chromium
 gives one profile one proxy, a route is a whole `sketerm-webengine`
@@ -708,6 +708,17 @@ zoom_pane select_all context_menu reset_terminal open_link copy_link
 macOS): the `close_tab` chord plus Alt, for the smaller unit.
 `open_link` / `copy_link` act on the link the pane's context menu was
 last raised on.
+
+The command palette (`Ctrl+Shift+P`) lists the actions that mean
+something where you are: for what the pane shows (its terminal, a file
+browser, a web page, an editor or a panel), and for the application
+whose window it is. One that has nothing to act on, like Copy without a
+selection, is left out. With nothing typed the list has headings: the
+four commands you used last, then those of what you are looking at, then
+tabs, panes, sessions, the web, layouts and sketerm itself. A file
+browser adds its own commands and its bookmarks, an editor its own
+commands. The open tabs come last; in `sketerm files` those are the open
+folders. Type part of a name to rank the whole list, best match first.
 
 The tree-style-tab actions use platform-specific defaults:
 

@@ -314,15 +314,15 @@ const HELP_TEXT =
     \\  Ctrl+Tab              Next tab
     \\  Ctrl+Shift+Tab        Previous tab
     \\  Alt+1 .. Alt+9        Jump to tab N
-    \\  Ctrl+Shift+D          Split horizontal
-    \\  Ctrl+Shift+R          Split vertical
+    \\  Ctrl+Shift+D          Split left / right
+    \\  Ctrl+Shift+R          Split top / bottom
     \\  Ctrl+Shift+C          Copy selection
     \\  Ctrl+Shift+V          Paste
     \\  Ctrl+Shift+A          Copy whole visible screen
     \\                        (bind keybind.copy_scrollback for the
     \\                        full scrollback ring)
     \\  Ctrl+Shift+K          Clear screen + scrollback
-    \\  Ctrl+Shift+F          Open scrollback search
+    \\  Ctrl+Shift+F          Search what the pane shows
     \\  Ctrl+I (in search)    Toggle case-insensitive override
     \\                          (default: smart-case — uppercase → CS)
     \\  Ctrl+R (in search)    Toggle regex mode (POSIX ERE)

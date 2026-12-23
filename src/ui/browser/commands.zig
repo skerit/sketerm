@@ -8,6 +8,7 @@ const c = @import("../../c.zig").c;
 const cmds = @import("../../filebrowser/commands.zig");
 const browser_model = @import("../../filebrowser/model.zig");
 const paths = @import("../../filebrowser/paths.zig");
+const commandcat = @import("../commandcat.zig");
 const input = @import("../input.zig");
 const classicmenu = @import("classicmenu.zig");
 const colview = @import("colview.zig");
@@ -231,21 +232,6 @@ pub fn forKey(keyval: c_uint, mods: c_uint) ?Command {
     return null;
 }
 
-/// The window action that does the same as `cmd`, whose key then works
-/// here too.
-fn windowAction(cmd: Command) ?input.Action {
-    return switch (cmd) {
-        .show_shell => .toggle_browser_face,
-        .split_right => .new_browser_split,
-        .close_pane => .close_pane,
-        .preferences => .prefs_open,
-        // Only the file manager's own windows give their folder tabs
-        // the window's tab keys (`winfaces.folderTabAction`).
-        .reopen_tab => if (Window.filesIdentity()) .restore_closed_tab else null,
-        else => null,
-    };
-}
-
 /// The key that runs `cmd`, as text for a menu or the palette: the
 /// browser's own, else the one bound to the window action that does the
 /// same. Caller frees.
@@ -255,7 +241,7 @@ pub fn keyLabel(allocator: std.mem.Allocator, win: ?*Window, cmd: Command) ?[:0]
         const parsed = input.parseAccel(accels[0]) orelse return null;
         return input.accelLabel(allocator, parsed.keyval, parsed.mods);
     }
-    const action = windowAction(cmd) orelse return null;
+    const action = commandcat.windowAction(Window.application(), cmd) orelse return null;
     const w = win orelse return null;
     return input.actionKey(allocator, w.bindings.items, action);
 }
