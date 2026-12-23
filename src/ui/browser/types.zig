@@ -1516,14 +1516,15 @@ pub const UndoOp = struct {
         };
     }
 
+    /// What was done, as it reads after "Undo" and "Redo".
     pub fn describe(self: *const UndoOp) []const u8 {
         return switch (self.kind) {
-            .rename_back => "undo rename/move",
-            .created => "undo creation (move it to the trash)",
-            .trash_restore => "undo trash (restore)",
-            .rmdir_created => "undo new folder",
-            .link_created => "undo link creation",
-            .rename_batch => "undo batch rename",
+            .rename_back => if (std.mem.eql(u8, std.fs.path.dirname(self.a) orelse "", std.fs.path.dirname(self.b) orelse "")) "Rename" else "Move",
+            .created => "Create",
+            .trash_restore => "Move to Trash",
+            .rmdir_created => "New Folder",
+            .link_created => "New Link",
+            .rename_batch => "Batch Rename",
         };
     }
 };

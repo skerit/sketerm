@@ -23,6 +23,7 @@ const input = @import("input.zig");
 const version = @import("../version.zig");
 const build_options = @import("build_options");
 const Config = @import("../config.zig").Config;
+const file_commands = @import("../filebrowser/commands.zig");
 
 /// Which application the About window should name itself after. Each
 /// mode is its own application identity (own desktop entry, own icon),
@@ -80,14 +81,12 @@ pub fn showAbout(parent: ?*c.GtkWindow, identity: Identity) void {
     c.gtk_window_present(@ptrCast(about));
 }
 
-/// The ACTIVE keybinding table, laid out as one scrolling list of
-/// chord + description rows.
-///
-/// Built from `input.default_bindings` overlaid with the user's
-/// `keybind.*` config, i.e. exactly what `input.zig` dispatches — a
-/// hardcoded cheat sheet would drift from the config the first time
-/// somebody rebinds something.
-pub fn showShortcuts(allocator: std.mem.Allocator, parent: ?*c.GtkWindow) void {
+/// Every key that works, as rows of key + what it does: the ACTIVE
+/// binding table, i.e. exactly what `input.zig` dispatches (the
+/// defaults overlaid with the user's `keybind.*` config), and the file
+/// browser's own, from its command list. The application the window
+/// belongs to comes first.
+pub fn showShortcuts(allocator: std.mem.Allocator, parent: ?*c.GtkWindow, identity: Identity) void {
     // Nothing built here outlives this function: the rows become GTK
     // widgets, and the table is only read while they are built.
     var config = Config.load(allocator);
@@ -114,31 +113,56 @@ pub fn showShortcuts(allocator: std.mem.Allocator, parent: ?*c.GtkWindow) void {
     c.gtk_widget_set_margin_bottom(box, 18);
     installCss(box);
 
+    if (identity == .files) addFileKeys(box, allocator);
+    // The heading also says why a key listed twice does the first thing.
+    addHeading(box, if (identity == .files) "Everywhere, unless the file browser uses the key" else "Everywhere");
     for (list.items) |b| {
-        const row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 12).?;
-        const key = input.accelLabel(allocator, b.keyval, b.mods);
-        defer if (key) |k| allocator.free(k);
-        const accel = c.gtk_label_new(if (key) |k| k.ptr else null).?;
-        c.gtk_label_set_xalign(@ptrCast(accel), 1);
-        c.gtk_widget_set_size_request(accel, 190, -1);
-        c.gtk_widget_add_css_class(accel, "sketerm-shortcut-accel");
-        c.gtk_box_append(@ptrCast(row), accel);
+        const key = input.accelLabel(allocator, b.keyval, b.mods) orelse continue;
+        defer allocator.free(key);
         var zbuf: [160:0]u8 = undefined;
-        const label = input.actionLabel(b.action);
-        const n = @min(label.len, zbuf.len - 1);
-        @memcpy(zbuf[0..n], label[0..n]);
-        zbuf[n] = 0;
-        const desc = c.gtk_label_new(&zbuf).?;
-        c.gtk_label_set_xalign(@ptrCast(desc), 0);
-        c.gtk_widget_set_hexpand(desc, 1);
-        c.gtk_box_append(@ptrCast(row), desc);
-        c.gtk_box_append(@ptrCast(box), row);
+        const label = std.fmt.bufPrintSentinel(&zbuf, "{s}", .{input.actionLabel(b.action)}, 0) catch continue;
+        addKey(box, key, label);
     }
+    if (identity == .terminal) addFileKeys(box, allocator);
 
     c.gtk_scrolled_window_set_child(@ptrCast(scroll), box);
     c.adw_toolbar_view_set_content(@ptrCast(toolbar), scroll);
     c.adw_window_set_content(@ptrCast(window), toolbar);
     c.gtk_window_present(@ptrCast(window));
+}
+
+fn addFileKeys(box: *c.GtkWidget, allocator: std.mem.Allocator) void {
+    addHeading(box, "In a file browser");
+    for (0..file_commands.COMMAND_COUNT) |i| {
+        const cmd: file_commands.Command = @enumFromInt(i);
+        if (file_commands.accels(cmd).len == 0) continue;
+        const key = @import("browser/commands.zig").keyLabel(allocator, null, cmd) orelse continue;
+        defer allocator.free(key);
+        addKey(box, key, file_commands.label(cmd));
+    }
+}
+
+fn addHeading(box: *c.GtkWidget, text: [*:0]const u8) void {
+    const label = c.gtk_label_new(text).?;
+    c.gtk_label_set_xalign(@ptrCast(label), 0);
+    c.gtk_widget_add_css_class(label, "heading");
+    c.gtk_widget_set_margin_top(label, if (c.gtk_widget_get_first_child(box) == null) 0 else 18);
+    c.gtk_widget_set_margin_bottom(label, 6);
+    c.gtk_box_append(@ptrCast(box), label);
+}
+
+fn addKey(box: *c.GtkWidget, key: [:0]const u8, does: [:0]const u8) void {
+    const row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 12).?;
+    const accel = c.gtk_label_new(key.ptr).?;
+    c.gtk_label_set_xalign(@ptrCast(accel), 1);
+    c.gtk_widget_set_size_request(accel, 190, -1);
+    c.gtk_widget_add_css_class(accel, "sketerm-shortcut-accel");
+    c.gtk_box_append(@ptrCast(row), accel);
+    const desc = c.gtk_label_new(does.ptr).?;
+    c.gtk_label_set_xalign(@ptrCast(desc), 0);
+    c.gtk_widget_set_hexpand(desc, 1);
+    c.gtk_box_append(@ptrCast(row), desc);
+    c.gtk_box_append(@ptrCast(box), row);
 }
 
 fn installCss(any_widget: *c.GtkWidget) void {
@@ -165,7 +189,7 @@ const HelpCtx = struct {
 
 fn onShortcuts(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(HelpCtx, user);
-    showShortcuts(ctx.allocator, ctx.parent);
+    showShortcuts(ctx.allocator, ctx.parent, ctx.identity);
 }
 
 fn onAbout(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {

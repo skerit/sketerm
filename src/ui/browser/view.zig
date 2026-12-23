@@ -522,9 +522,8 @@ pub const BrowserView = struct {
     pub const onBackClicked = @import("nav.zig").onBackClicked;
     pub const onFwdClicked = @import("nav.zig").onFwdClicked;
     pub const onUpClicked = @import("nav.zig").onUpClicked;
-    pub const onNewTabClicked = @import("nav.zig").onNewTabClicked;
+    pub const newTabHere = @import("nav.zig").newTabHere;
     pub const onTerminalClicked = @import("nav.zig").onTerminalClicked;
-    pub const onCwdSyncClicked = @import("nav.zig").onCwdSyncClicked;
     pub const onHiddenToggled = @import("nav.zig").onHiddenToggled;
     pub const cancelPathCompletion = @import("nav.zig").cancelPathCompletion;
     pub const closePathCompletion = @import("nav.zig").closePathCompletion;
@@ -678,7 +677,6 @@ pub const BrowserView = struct {
     pub const onMenuPin = @import("menu.zig").onMenuPin;
     pub const onMenuEvict = @import("menu.zig").onMenuEvict;
     pub const onMenuTrashRestoreItem = @import("menu.zig").onMenuTrashRestoreItem;
-    pub const onMenuUndo = @import("menu.zig").onMenuUndo;
     pub const onMenuCalcSize = @import("menu.zig").onMenuCalcSize;
     pub const onMenuAnalyzeUsage = @import("menu.zig").onMenuAnalyzeUsage;
     pub const onMenuFindDups = @import("menu.zig").onMenuFindDups;
@@ -1676,29 +1674,6 @@ pub const BrowserView = struct {
         self.refreshTab(tab);
     }
 
-    /// Split into a second browser pane. The pane binding table owns
-    /// what a split IS (it can differ per profile), so this forwards
-    /// the action rather than reimplementing it.
-    pub fn onSplitClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-        const self = cast.userData(BrowserView, user);
-        const pane = self.pane orelse return;
-        const ictx = pane.input_ctx orelse return;
-        // splitFocused acts on the WINDOW's focused pane; a toolbar
-        // click does not focus anything (the buttons are out of the
-        // focus chain), so focus is pointed here first or the action
-        // silently hits whichever pane last had it.
-        self.focusOwnPane();
-        _ = input.runAction(ictx, .new_browser_split);
-    }
-
-    /// The top/bottom split (the only global action splits left/right).
-    pub fn onSplitVerticalClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-        const self = cast.userData(BrowserView, user);
-        const win = self.ownerWindow() orelse return;
-        self.focusOwnPane();
-        win.newBrowserSplit(@intCast(c.GTK_ORIENTATION_VERTICAL)) catch |err| @import("../window.zig").logActionError("new_browser_split", err);
-    }
-
     /// Point the window's focus at THIS pane, so pane-scoped window
     /// actions (split, close) act on the pane whose control was
     /// clicked rather than wherever focus happened to sit.
@@ -1964,10 +1939,9 @@ pub const BrowserView = struct {
         }
     }
 
-    /// TabHost strip double-click: same behavior as the new-tab
-    /// button — the new tab opens on the current tab's directory.
+    /// TabHost strip double-click: a new tab on the folder shown.
     fn hostNewCb(ctx: ?*anyopaque) void {
-        BrowserView.onNewTabClicked(undefined, ctx);
+        cast.userData(BrowserView, ctx).newTabHere();
     }
 
     fn hostStripMenuCb(ctx: ?*anyopaque, x: f64, y: f64) void {
@@ -2091,8 +2065,8 @@ pub const BrowserView = struct {
         if (self.widgets_dead) return 0;
         const pane = self.pane orelse return 0;
         const ictx = pane.input_ctx orelse return 0;
-        // closeFocusedPane closes the WINDOW's focused pane; see
-        // onSplitClicked for why focus must be pointed here first.
+        // closeFocusedPane closes the WINDOW's focused pane, so focus
+        // is pointed here first.
         self.focusOwnPane();
         _ = input.runAction(ictx, .close_pane);
         return 0;

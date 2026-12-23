@@ -1126,17 +1126,6 @@ pub fn onDeleteRegisterConfirmed(_: *c.GtkButton, user: ?*anyopaque) callconv(.c
     deleteRegister(self, name);
 }
 
-// -- chord entry points (nav.zig's browser_chords table) ---------
-
-pub fn chordVisual(self: *BrowserView) bool {
-    return toggleVisual(self);
-}
-
-pub fn chordMark(self: *BrowserView) bool {
-    markDialog(self);
-    return true;
-}
-
 test "committing visual mode preserves selected paths and releases the old anchor" {
     const t = std.testing;
     const a = t.allocator;

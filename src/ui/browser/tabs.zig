@@ -129,7 +129,7 @@ pub fn tabStateOf(arena: std.mem.Allocator, tab: *BTab) !browser_model.TabState 
 
 /// True for the tabs a snapshot can reopen: a search/collection/
 /// archive tab's rows come from a job, not from its own directory.
-fn snapshotable(tab: *BTab) bool {
+pub fn snapshotable(tab: *BTab) bool {
     return !tab.root.flat and !tab.root.collection and tab.root.archive.len == 0;
 }
 
@@ -359,7 +359,7 @@ pub fn showStripMenu(self: *BrowserView, x: f64, y: f64) void {
 }
 
 fn onStripNewTab(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    BrowserView.onNewTabClicked(undefined, user);
+    cast.userData(BrowserView, user).newTabHere();
 }
 
 fn onStripReopen(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {

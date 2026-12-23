@@ -78,6 +78,7 @@ comptime {
     _ = @import("filebrowser/gitstatus.zig");
     _ = @import("filebrowser/hexdump.zig");
     _ = @import("filebrowser/colfit.zig");
+    _ = @import("filebrowser/commands.zig");
     _ = @import("filebrowser/model.zig");
     _ = @import("filebrowser/paths.zig");
     _ = @import("filebrowser/jobop.zig");

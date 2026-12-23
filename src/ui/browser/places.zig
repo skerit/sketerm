@@ -2239,6 +2239,19 @@ fn bookmarkIndexOf(self: *BrowserView, spec: []const u8) ?usize {
     return bookmarkIndexIn(self.bookmarks.items, spec);
 }
 
+/// The bookmark spec of the folder `tab` shows.
+fn tabSpec(tab: *BTab, buf: []u8) ?[]const u8 {
+    return if (tab.hc.host) |host|
+        std.fmt.bufPrint(buf, "{s}:{s}", .{ host, tab.root.path }) catch null
+    else
+        std.fmt.bufPrint(buf, "local:{s}", .{tab.root.path}) catch null;
+}
+
+pub fn isBookmarked(self: *BrowserView, tab: *BTab) bool {
+    var buf: [4600]u8 = undefined;
+    return bookmarkIndexOf(self, tabSpec(tab, &buf) orelse return false) != null;
+}
+
 /// Pad an owned-string parallel list with "" up to index `i`.
 fn padParallel(self: *BrowserView, list: *std.ArrayList([]u8), i: usize) bool {
     while (list.items.len <= i) {
@@ -2319,11 +2332,7 @@ pub fn addBookmark(self: *BrowserView, spec: []const u8) void {
 pub fn bookmarkCurrent(self: *BrowserView) void {
     const tab = self.currentTab() orelse return;
     var buf: [4600]u8 = undefined;
-    const spec = if (tab.hc.host) |host|
-        std.fmt.bufPrint(&buf, "{s}:{s}", .{ host, tab.root.path }) catch return
-    else
-        std.fmt.bufPrint(&buf, "local:{s}", .{tab.root.path}) catch return;
-    addBookmark(self, spec);
+    addBookmark(self, tabSpec(tab, &buf) orelse return);
 }
 
 pub fn recordRecentSpec(self: *BrowserView, spec: []const u8) void {

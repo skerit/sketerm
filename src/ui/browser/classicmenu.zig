@@ -63,6 +63,9 @@ fn installCss(any_widget: *c.GtkWidget) void {
         \\button.sketerm-cm-row:hover {
         \\  background: alpha(currentColor, 0.1);
         \\}
+        \\label.sketerm-cm-key {
+        \\  margin-left: 24px;
+        \\}
         \\popover.sketerm-cm > contents {
         \\  padding: 4px;
         \\}
@@ -416,9 +419,7 @@ pub const Menu = struct {
     /// nothing to act on right now. The handler is connected either
     /// way — an insensitive GtkButton never emits `clicked`.
     pub fn itemIconEnabled(self: Menu, label: [*:0]const u8, icon: Icon, enabled: bool, cb: anytype, ctx: ?*anyopaque) void {
-        const row = self.makeRow(label, icon, false);
-        if (!enabled) c.gtk_widget_set_sensitive(row, 0);
-        self.connectActivate(row, cb, ctx);
+        self.row(.{ .label = label, .icon = icon, .enabled = enabled }, cb, ctx);
     }
 
     /// A check row (Nemo's Show Hidden Files). The mark reflects
@@ -430,14 +431,39 @@ pub const Menu = struct {
     /// `check` for a state that exists but cannot be changed right now
     /// — greyed out rather than hidden, exactly like `itemIconEnabled`.
     pub fn checkEnabled(self: Menu, label: [*:0]const u8, checked: bool, enabled: bool, cb: anytype, ctx: ?*anyopaque) void {
-        const row = self.makeRow(label, .none, false);
-        if (!enabled) c.gtk_widget_set_sensitive(row, 0);
-        const img = c.g_object_get_data(@ptrCast(@alignCast(row)), "sketerm-cm-icon");
-        if (img != null) {
-            c.gtk_image_set_from_icon_name(@ptrCast(@alignCast(img)), "object-select-symbolic");
-            c.gtk_widget_set_opacity(@ptrCast(@alignCast(img)), if (checked) 1 else 0);
+        self.row(.{ .label = label, .checked = checked, .enabled = enabled }, cb, ctx);
+    }
+
+    pub const Row = struct {
+        label: [*:0]const u8,
+        icon: Icon = .none,
+        /// The key that does the same, shown at the row's end.
+        key: ?[*:0]const u8 = null,
+        /// Not null = a check row: the mark takes the icon's place.
+        checked: ?bool = null,
+        enabled: bool = true,
+    };
+
+    /// Any activatable row; the other row functions are its shorthands.
+    pub fn row(self: Menu, spec: Row, cb: anytype, ctx: ?*anyopaque) void {
+        const w = self.makeRow(spec.label, if (spec.checked != null) .none else spec.icon, false);
+        if (!spec.enabled) c.gtk_widget_set_sensitive(w, 0);
+        if (spec.checked) |on| {
+            if (c.g_object_get_data(@ptrCast(@alignCast(w)), "sketerm-cm-icon")) |img| {
+                c.gtk_image_set_from_icon_name(@ptrCast(@alignCast(img)), "object-select-symbolic");
+                c.gtk_widget_set_opacity(@ptrCast(@alignCast(img)), if (on) 1 else 0);
+            }
         }
-        self.connectActivate(row, cb, ctx);
+        if (spec.key) |key| {
+            const lab = c.gtk_label_new(key);
+            c.gtk_widget_add_css_class(lab, "dim-label");
+            c.gtk_widget_add_css_class(lab, "sketerm-cm-key");
+            c.gtk_widget_set_halign(lab, c.GTK_ALIGN_END);
+            // The key belongs to the row's text, not to its name.
+            c.gtk_accessible_update_state(@ptrCast(lab), c.GTK_ACCESSIBLE_STATE_HIDDEN, @as(c_int, 1), @as(c_int, -1));
+            if (c.gtk_button_get_child(@ptrCast(w))) |box| c.gtk_box_append(@ptrCast(box), lab);
+        }
+        self.connectActivate(w, cb, ctx);
     }
 
     /// A hover-opening side submenu.
@@ -446,7 +472,7 @@ pub const Menu = struct {
     }
 
     pub fn submenuIcon(self: Menu, label: [*:0]const u8, icon: Icon) Menu {
-        const row = self.makeRow(label, icon, true);
+        const btn = self.makeRow(label, icon, true);
         const sbox = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0).?;
         c.gtk_widget_set_size_request(sbox, 160, -1);
         const spop = c.gtk_popover_new().?;
@@ -456,7 +482,7 @@ pub const Menu = struct {
         c.gtk_popover_set_autohide(@ptrCast(spop), 0);
         c.gtk_popover_set_position(@ptrCast(spop), c.GTK_POS_RIGHT);
         c.gtk_popover_set_child(@ptrCast(spop), wrapScroll(sbox, 700));
-        c.gtk_widget_set_parent(spop, row);
+        c.gtk_widget_set_parent(spop, btn);
         const keys = c.gtk_event_controller_key_new();
         _ = c.g_signal_connect_data(keys, "key-pressed", @ptrCast(&onSubKey), @ptrCast(self.root), null, c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(spop, @ptrCast(keys));
@@ -466,8 +492,8 @@ pub const Menu = struct {
             _ = c.g_signal_connect_data(dbg, "pressed", @ptrCast(&onSubDebugPress), null, null, c.G_CONNECT_DEFAULT);
             c.gtk_widget_add_controller(spop, @ptrCast(dbg));
         }
-        c.g_object_set_data(@ptrCast(@alignCast(row)), "sketerm-cm-sub", @ptrCast(spop));
-        c.g_object_set_data(@ptrCast(@alignCast(row)), "sketerm-cm-subbox", @ptrCast(sbox));
+        c.g_object_set_data(@ptrCast(@alignCast(btn)), "sketerm-cm-sub", @ptrCast(spop));
+        c.g_object_set_data(@ptrCast(@alignCast(btn)), "sketerm-cm-subbox", @ptrCast(sbox));
         self.root.subpops.append(self.root.allocator, spop) catch {};
         return .{ .root = self.root, .box = sbox };
     }
@@ -526,10 +552,10 @@ pub const Menu = struct {
         return btn;
     }
 
-    fn connectActivate(self: Menu, row: *c.GtkWidget, cb: anytype, ctx: ?*anyopaque) void {
+    fn connectActivate(self: Menu, btn: *c.GtkWidget, cb: anytype, ctx: ?*anyopaque) void {
         const ictx = self.root.allocator.create(ItemCtx) catch return;
         ictx.* = .{ .allocator = self.root.allocator, .root = self.root, .cb = @ptrCast(cb), .ctx = ctx };
-        _ = c.g_signal_connect_data(row, "clicked", @ptrCast(&onItemClicked), @ptrCast(ictx), @ptrCast(&ItemCtx.free), c.G_CONNECT_DEFAULT);
+        _ = c.g_signal_connect_data(btn, "clicked", @ptrCast(&onItemClicked), @ptrCast(ictx), @ptrCast(&ItemCtx.free), c.G_CONNECT_DEFAULT);
     }
 };
 

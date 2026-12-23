@@ -3,21 +3,66 @@
 //! from the active browser view's state (check marks, bookmark list),
 //! using the classicmenu popover machinery the context menus already
 //! use, so the rows look and behave identically everywhere.
+//!
+//! These windows have no other menu button, so the bar holds EVERY
+//! command of `filebrowser/commands.zig`, each in one place (`MENUS`);
+//! a test keeps it that way.
 
 const std = @import("std");
 const c = @import("../../c.zig").c;
 const appmenu = @import("../appmenu.zig");
-const places_mod = @import("../../filebrowser/places.zig");
-const browser_model = @import("../../filebrowser/model.zig");
+const cmds = @import("../../filebrowser/commands.zig");
+const Command = cmds.Command;
 
 const Window = @import("../window.zig").Window;
 const Pane = @import("../pane.zig").Pane;
 const BrowserView = @import("view.zig").BrowserView;
 const classicmenu = @import("classicmenu.zig");
+const commands = @import("commands.zig");
 const cssutil = @import("../cssutil.zig");
-const ops = @import("ops.zig");
+const menu = @import("menu.zig");
 const places_ui = @import("places.zig");
 const cast = @import("../../util/cast.zig");
+
+const Which = enum { file, edit, view, go, bookmarks, help };
+
+const MENUS = [_]struct { which: Which, label: [*:0]const u8, sections: []const []const Command }{
+    .{
+        .which = .file,
+        .label = "File",
+        .sections = &.{
+            &.{ .new_tab, .new_window },
+            // `new_document` is a submenu here: the host's templates.
+            &.{ .new_folder, .new_document },
+            &.{ .terminal_here, .terminal_tab, .show_shell },
+            &.{ .split_right, .split_down, .close_pane },
+            &.{.properties},
+            &.{ .reopen_tab, .close_tab, .close_window },
+        },
+    },
+    .{ .which = .edit, .label = "Edit", .sections = &.{
+        &.{ .undo, .redo },
+        &.{ .cut, .copy, .paste },
+        &.{ .copy_to_peer, .move_to_peer },
+        &.{ .rename, .trash, .delete },
+        &.{ .select_all, .select_pattern, .invert_selection, .visual_select, .mark },
+        &.{.preferences},
+    } },
+    .{ .which = .view, .label = "View", .sections = &.{
+        &.{.reload},
+        &.{ .hidden_files, .places_sidebar, .info_panel, .transfer_center },
+        &.{ .view_icons, .view_details, .view_compact, .view_columns },
+        &.{ .flat_view, .filter, .disk_usage, .open_preview },
+    } },
+    .{ .which = .go, .label = "Go", .sections = &.{
+        &.{ .back, .forward, .up },
+        &.{ .home, .trash_folder, .shell_directory },
+        &.{ .location, .jump, .search },
+    } },
+    // The bookmarks themselves follow, then Help's rows (appmenu.zig).
+    .{ .which = .bookmarks, .label = "Bookmarks", .sections = &.{&.{.bookmark}} },
+    .{ .which = .help, .label = "Help", .sections = &.{} },
+};
 
 /// One top-level menu button's ctx (lives as long as the window).
 const BarCtx = struct {
@@ -25,8 +70,6 @@ const BarCtx = struct {
     win: *Window,
     state: *BarState,
     which: Which,
-
-    const Which = enum { file, edit, view, go, bookmarks, help };
 };
 
 const BarState = struct {
@@ -62,15 +105,7 @@ pub fn build(allocator: std.mem.Allocator, win: *Window, app_window: *c.GtkWidge
     state.* = .{ .allocator = allocator, .bar = bar };
     c.g_object_set_data_full(@ptrCast(app_window), "sketerm-fb-menubar-state", @ptrCast(state), @ptrCast(cast.destroyCtx(BarState)));
     _ = c.g_signal_connect_data(bar, "destroy", @ptrCast(&onBarDestroyed), @ptrCast(state), null, c.G_CONNECT_DEFAULT);
-    const entries = [_]struct { label: [*:0]const u8, which: BarCtx.Which }{
-        .{ .label = "File", .which = .file },
-        .{ .label = "Edit", .which = .edit },
-        .{ .label = "View", .which = .view },
-        .{ .label = "Go", .which = .go },
-        .{ .label = "Bookmarks", .which = .bookmarks },
-        .{ .label = "Help", .which = .help },
-    };
-    for (entries) |e| {
+    for (MENUS) |e| {
         const btn = c.gtk_button_new_with_label(e.label);
         c.gtk_button_set_has_frame(@ptrCast(btn), 0);
         c.gtk_widget_set_can_focus(btn, 0);
@@ -121,63 +156,94 @@ fn targetBrowser(win: *Window, target: ?*Pane) ?*BrowserView {
     return null;
 }
 
-/// Per-item ctx: window + verb id (+ an owned spec for bookmarks).
+/// Per-item ctx: the window, the pane the menu was opened for and what
+/// the row does to it.
 const ItemCtx = struct {
     allocator: std.mem.Allocator,
     win: *Window,
     target_pane: ?*Pane,
-    verb: Verb,
-    spec: []u8 = &.{},
+    what: What,
 
-    const Verb = enum {
-        new_tab,
-        new_window,
-        split_pane,
-        split_pane_v,
-        close_pane,
-        close_window,
-        cut,
-        copy,
-        paste,
-        select_all,
-        invert_selection,
-        prefs,
-        reload,
-        toggle_hidden,
-        toggle_sidebar,
-        toggle_transfers,
-        mode_details,
-        mode_compact,
-        mode_icons,
-        mode_miller,
-        back,
-        forward,
-        up,
-        home,
-        trash,
-        add_bookmark,
-        open_bookmark,
-        shortcuts,
-        about,
+    const What = union(enum) {
+        cmd: Command,
+        /// A bookmark's spec / a template's path, owned.
+        bookmark: []u8,
+        template: []u8,
+        /// The templates are still being listed: the popover that waits.
+        from_template,
     };
-
-    fn make(root: *classicmenu.Root, allocator: std.mem.Allocator, win: *Window, target_pane: ?*Pane, verb: Verb, spec: []const u8) ?*ItemCtx {
-        const ctx = allocator.create(ItemCtx) catch return null;
-        ctx.* = .{
-            .allocator = allocator,
-            .win = win,
-            .target_pane = target_pane,
-            .verb = verb,
-            .spec = allocator.dupe(u8, spec) catch &.{},
-        };
-        root.own(&ItemCtx.free, @ptrCast(ctx));
-        return ctx;
-    }
 
     fn free(user: ?*anyopaque) callconv(.c) void {
         const ctx = cast.userData(ItemCtx, user);
-        if (ctx.spec.len > 0) ctx.allocator.free(ctx.spec);
+        switch (ctx.what) {
+            .bookmark, .template => |s| ctx.allocator.free(s),
+            else => {},
+        }
         ctx.allocator.destroy(ctx);
+    }
+};
+
+/// What the rows of one menu share while it is built.
+const Builder = struct {
+    root: *classicmenu.Root,
+    allocator: std.mem.Allocator,
+    win: *Window,
+    target_pane: ?*Pane,
+    view: ?*BrowserView,
+
+    /// The row's context, owned by the menu. Takes `what`'s text.
+    fn item(self: Builder, what: ItemCtx.What) ?*ItemCtx {
+        const ctx = self.allocator.create(ItemCtx) catch {
+            switch (what) {
+                .bookmark, .template => |s| self.allocator.free(s),
+                else => {},
+            }
+            return null;
+        };
+        ctx.* = .{ .allocator = self.allocator, .win = self.win, .target_pane = self.target_pane, .what = what };
+        self.root.own(&ItemCtx.free, @ptrCast(ctx));
+        return ctx;
+    }
+
+    fn command(self: Builder, m: classicmenu.Menu, cmd: Command) void {
+        if (cmd == .new_document) return self.documents(m);
+        const ctx = self.item(.{ .cmd = cmd }) orelse return;
+        commands.addRow(m, self.allocator, self.win, self.view, cmd, &onItem, @ptrCast(ctx));
+    }
+
+    /// Create New Document: the templates of the machine shown, then an
+    /// empty file.
+    fn documents(self: Builder, m: classicmenu.Menu) void {
+        const icon: classicmenu.Icon = .{ .name = cmds.icon(.new_document).ptr };
+        const view = self.view orelse return;
+        const tab = view.currentTab() orelse return;
+        if (!commands.available(view, .new_document))
+            return m.itemIconEnabled(menu.DOCUMENTS_LABEL, icon, false, &onItem, null);
+        const docs = m.submenuIcon(menu.DOCUMENTS_LABEL, icon);
+        var sources: std.ArrayList([]u8) = .empty;
+        defer menu.freeSources(self.allocator, &sources);
+        if (!menu.templateSources(view, tab.hc, &sources)) {
+            if (self.item(.from_template)) |ctx| docs.item(menu.FROM_TEMPLATE_LABEL, &onItem, @ptrCast(ctx));
+        }
+        for (sources.items) |source| {
+            const owned = self.allocator.dupe(u8, source) catch break;
+            const ctx = self.item(.{ .template = owned }) orelse break;
+            menu.addTemplateRow(docs, source, &onItem, @ptrCast(ctx));
+        }
+        if (self.item(.{ .cmd = .new_document })) |ctx|
+            docs.section().itemIcon(menu.EMPTY_DOCUMENT_LABEL, icon, &onItem, @ptrCast(ctx));
+    }
+
+    fn bookmarks(self: Builder, m: classicmenu.Menu) void {
+        const view = self.view orelse return;
+        const list = m.section();
+        for (view.bookmarks.items, 0..) |spec, i| {
+            var lz: [256]u8 = undefined;
+            const name = places_ui.bookmarkLabelAt(view, i) orelse std.fs.path.basename(spec);
+            const owned = self.allocator.dupe(u8, spec) catch return;
+            const ctx = self.item(.{ .bookmark = owned }) orelse return;
+            list.itemIcon(classicmenu.escapeLabel(name, &lz), .{ .name = "starred-symbolic" }, &onItem, @ptrCast(ctx));
+        }
     }
 };
 
@@ -311,189 +377,74 @@ fn onBarDestroyed(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
 
 fn openMenu(btn: *c.GtkButton, ctx: *BarCtx) ?*c.GtkWidget {
     const win = ctx.win;
-    const a = ctx.allocator;
-    const bv = targetBrowser(win, ctx.state.target_pane);
-    const root = (if (bv) |v| v.newMenu() else classicmenu.Root.create(a)) orelse return null;
+    const view = targetBrowser(win, ctx.state.target_pane);
+    const root = (if (view) |v| v.newMenu() else classicmenu.Root.create(ctx.allocator)) orelse return null;
+    const b = Builder{
+        .root = root,
+        .allocator = ctx.allocator,
+        .win = win,
+        .target_pane = ctx.state.target_pane,
+        .view = view,
+    };
     const m = root.top();
-    const target_pane = ctx.state.target_pane;
+    for (MENUS) |entry| {
+        if (entry.which != ctx.which) continue;
+        for (entry.sections) |section| {
+            const s = m.section();
+            for (section) |cmd| b.command(s, cmd);
+        }
+    }
     switch (ctx.which) {
-        .file => {
-            addItem(root, m, a, win, target_pane, "New Tab", .{ .name = "tab-new-symbolic" }, .new_tab);
-            addItem(root, m, a, win, target_pane, "New Window", .{ .name = "window-new-symbolic" }, .new_window);
-            const pane = m.section();
-            addItem(root, pane, a, win, target_pane, "Split Left / Right", .{ .name = "sketerm-split-left-right-symbolic" }, .split_pane);
-            addItem(root, pane, a, win, target_pane, "Split Top / Bottom", .{ .name = "sketerm-split-top-bottom-symbolic" }, .split_pane_v);
-            addItem(root, pane, a, win, target_pane, "Close Pane", .{ .name = "window-close-symbolic" }, .close_pane);
-            const tail = m.section();
-            addItem(root, tail, a, win, target_pane, "Close Window", .{ .name = "window-close-symbolic" }, .close_window);
-        },
-        .edit => {
-            addItem(root, m, a, win, target_pane, "Cut", .{ .name = "edit-cut-symbolic" }, .cut);
-            addItem(root, m, a, win, target_pane, "Copy", .{ .name = "edit-copy-symbolic" }, .copy);
-            addItem(root, m, a, win, target_pane, "Paste", .{ .name = "edit-paste-symbolic" }, .paste);
-            const sel = m.section();
-            addItem(root, sel, a, win, target_pane, "Select All", .{ .name = "edit-select-all-symbolic" }, .select_all);
-            addItem(root, sel, a, win, target_pane, "Invert Selection", .none, .invert_selection);
-            const tail = m.section();
-            addItem(root, tail, a, win, target_pane, "Preferences…", .{ .name = "preferences-system-symbolic" }, .prefs);
-        },
-        .view => {
-            addItem(root, m, a, win, target_pane, "Reload", .{ .name = "view-refresh-symbolic" }, .reload);
-            const toggles = m.section();
-            const tab = if (bv) |v| v.currentTab() else null;
-            addCheck(root, toggles, a, win, target_pane, "Show Hidden Files", if (tab) |t| t.show_hidden else false, .toggle_hidden);
-            addCheck(root, toggles, a, win, target_pane, "Places Sidebar", if (bv) |v| v.places_on else true, .toggle_sidebar);
-            addCheck(root, toggles, a, win, target_pane, "Transfer Center", if (bv) |v| v.jobs_panel.center_open else false, .toggle_transfers);
-            const modes = m.section();
-            const mode: ?browser_model.ViewMode = if (tab) |t| t.view_mode else null;
-            addCheck(root, modes, a, win, target_pane, "Details List", mode == .details, .mode_details);
-            addCheck(root, modes, a, win, target_pane, "Compact List", mode == .compact, .mode_compact);
-            addCheck(root, modes, a, win, target_pane, "Icon Grid", mode == .icons, .mode_icons);
-            addCheck(root, modes, a, win, target_pane, "Miller Columns", mode == .miller, .mode_miller);
-        },
-        .go => {
-            addItem(root, m, a, win, target_pane, "Back", .{ .name = "go-previous-symbolic" }, .back);
-            addItem(root, m, a, win, target_pane, "Forward", .{ .name = "go-next-symbolic" }, .forward);
-            addItem(root, m, a, win, target_pane, "Up", .{ .name = "go-up-symbolic" }, .up);
-            const placesec = m.section();
-            addItem(root, placesec, a, win, target_pane, "Home", .{ .name = "user-home-symbolic" }, .home);
-            addItem(root, placesec, a, win, target_pane, "Trash", .{ .name = "user-trash-symbolic" }, .trash);
-        },
-        .bookmarks => {
-            addItem(root, m, a, win, target_pane, "Add Bookmark", .{ .name = "bookmark-new-symbolic" }, .add_bookmark);
-            if (bv) |v| {
-                if (v.bookmarks.items.len > 0) {
-                    const list = m.section();
-                    for (v.bookmarks.items, 0..) |b, i| {
-                        var lz: [256:0]u8 = undefined;
-                        const label = places_ui.bookmarkLabelAt(v, i) orelse std.fs.path.basename(b);
-                        const n = @min(label.len, lz.len - 1);
-                        @memcpy(lz[0..n], label[0..n]);
-                        lz[n] = 0;
-                        const ictx = ItemCtx.make(root, a, win, target_pane, .open_bookmark, b) orelse continue;
-                        list.itemIcon(&lz, .{ .name = "starred-symbolic" }, &onItem, @ptrCast(ictx));
-                    }
-                }
-            }
-        },
-        .help => {
-            addItem(root, m, a, win, target_pane, "Keyboard Shortcuts", .{ .name = "preferences-desktop-keyboard-shortcuts-symbolic" }, .shortcuts);
-            addItem(root, m, a, win, target_pane, "About Sketerm Files", .{ .name = "help-about-symbolic" }, .about);
-        },
+        .bookmarks => b.bookmarks(m),
+        .help => appmenu.appendHelp(m, ctx.allocator, @ptrCast(@alignCast(win.app_window)), .files),
+        else => {},
     }
     // Anchor under the button, classic menubar drop.
     const w: *c.GtkWidget = @ptrCast(@alignCast(btn));
     return root.popupStyled(w, 0, @floatFromInt(c.gtk_widget_get_height(w)), "sketerm-cm-menubar");
 }
 
-fn addItem(root: *classicmenu.Root, m: classicmenu.Menu, a: std.mem.Allocator, win: *Window, target_pane: ?*Pane, label: [*:0]const u8, icon: classicmenu.Icon, verb: ItemCtx.Verb) void {
-    const ctx = ItemCtx.make(root, a, win, target_pane, verb, "") orelse return;
-    m.itemIcon(label, icon, &onItem, @ptrCast(ctx));
-}
-
-fn addCheck(root: *classicmenu.Root, m: classicmenu.Menu, a: std.mem.Allocator, win: *Window, target_pane: ?*Pane, label: [*:0]const u8, checked: bool, verb: ItemCtx.Verb) void {
-    const ctx = ItemCtx.make(root, a, win, target_pane, verb, "") orelse return;
-    m.check(label, checked, &onItem, @ptrCast(ctx));
-}
-
-fn onItem(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const ctx = cast.userData(ItemCtx, user);
-    const win = ctx.win;
-    const target = targetBrowser(win, ctx.target_pane);
-    const bv = target;
-    switch (ctx.verb) {
-        .new_tab => win.newBrowserTabFrom(if (target) |v| v.pane else null, null) catch |err| @import("../window.zig").logActionError("new_browser_tab", err),
-        .new_window => _ = win.openFilesWindow(null, null) catch |err| @import("../window.zig").logActionError("new_files_window", err),
-        .split_pane => if (target) |v| {
-            v.focusOwnPane();
-            win.newBrowserSplit(@intCast(c.GTK_ORIENTATION_HORIZONTAL)) catch |err| @import("../window.zig").logActionError("new_browser_split", err);
-        },
-        .split_pane_v => if (target) |v| {
-            v.focusOwnPane();
-            win.newBrowserSplit(@intCast(c.GTK_ORIENTATION_VERTICAL)) catch |err| @import("../window.zig").logActionError("new_browser_split", err);
-        },
-        .close_pane => if (bv) |v| v.closePaneDeferred(),
-        .close_window => c.gtk_window_close(@ptrCast(win.app_window)),
-        .cut => if (bv) |v| ops.clipSelection(v, true),
-        .copy => if (bv) |v| ops.clipSelection(v, false),
-        .paste => if (bv) |v| ops.pasteIntoCurrent(v),
-        .select_all => if (bv) |v| v.selectPattern("*", false),
-        .invert_selection => if (bv) |v| v.selectPattern("*", true),
-        .prefs => win.openPrefs(),
-        .reload => if (bv) |v| {
-            if (v.currentTab()) |tab| {
-                v.refreshTab(tab);
-            }
-        },
-        .toggle_hidden => if (bv) |v| {
-            const active = c.gtk_toggle_button_get_active(v.hidden_toggle);
-            c.gtk_toggle_button_set_active(v.hidden_toggle, @intFromBool(active == 0));
-        },
-        .toggle_sidebar => if (bv) |v| {
-            const active = c.gtk_toggle_button_get_active(v.places_toggle);
-            c.gtk_toggle_button_set_active(v.places_toggle, @intFromBool(active == 0));
-        },
-        .toggle_transfers => if (bv) |v| @import("jobpanel.zig").toggleTransferCenter(v),
-        .mode_details => setMode(bv, .details),
-        .mode_compact => setMode(bv, .compact),
-        .mode_icons => setMode(bv, .icons),
-        .mode_miller => setMode(bv, .miller),
-        .back => if (bv) |v| {
-            if (v.currentTab()) |t| v.goBack(t);
-        },
-        .forward => if (bv) |v| {
-            if (v.currentTab()) |t| v.goForward(t);
-        },
-        .up => if (bv) |v| {
-            if (v.currentTab()) |t| v.goUp(t);
-        },
-        .home => if (bv) |v| goHome(v),
-        .trash => if (bv) |v| goTrash(v),
-        .add_bookmark => if (bv) |v| places_ui.bookmarkCurrent(v),
-        .open_bookmark => if (bv) |v| {
-            var buf: [4600]u8 = undefined;
-            if (ctx.spec.len == 0 or ctx.spec.len >= buf.len) return;
-            @memcpy(buf[0..ctx.spec.len], ctx.spec);
-            const tab = v.currentTab() orelse {
-                _ = v.newTabSpec(buf[0..ctx.spec.len]);
-                return;
-            };
-            v.navigateSpec(tab, buf[0..ctx.spec.len]);
-        },
-        .shortcuts => appmenu.showShortcuts(ctx.allocator, @ptrCast(@alignCast(win.app_window))),
-        .about => appmenu.showAbout(@ptrCast(@alignCast(win.app_window)), .files),
-    }
-}
-
-fn setMode(bv: ?*BrowserView, mode: browser_model.ViewMode) void {
-    const v = bv orelse return;
-    const tab = v.currentTab() orelse return;
-    if (tab.view_mode == mode) return;
-    tab.view_mode = mode;
-    @import("views.zig").rememberFolder(v, tab);
-    v.renderTab(tab);
-}
-
-fn goHome(v: *BrowserView) void {
-    const tab = v.currentTab() orelse return;
-    if (tab.hc.host) |host| {
-        var buf: [4600]u8 = undefined;
-        const hd = tab.hc.home_dir orelse "/";
-        const spec = std.fmt.bufPrint(&buf, "{s}:{s}", .{ host, hd }) catch return;
-        v.navigateSpec(tab, spec);
+/// Every row of the bar. The pane is looked up again: it can close
+/// under an open menu (remote control, a session that ends).
+fn onItem(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(ItemCtx, user orelse return);
+    const view = targetBrowser(ctx.win, ctx.target_pane) orelse {
+        if (ctx.what == .cmd) runInWindow(ctx.win, ctx.what.cmd);
         return;
+    };
+    switch (ctx.what) {
+        .cmd => |cmd| commands.run(view, cmd),
+        .bookmark => |spec| openBookmark(view, spec),
+        .template => |source| if (view.currentTab()) |tab| @import("templates.zig").instantiate(view, tab, source),
+        .from_template => if (view.currentTab()) |tab| view.showTemplateMenu(tab),
     }
-    const home = if (c.getenv("HOME")) |h| std.mem.span(@as([*:0]const u8, @ptrCast(h))) else "/";
-    var buf: [4300]u8 = undefined;
-    const spec = std.fmt.bufPrint(&buf, "local:{s}", .{home}) catch return;
-    v.navigateSpec(tab, spec);
 }
 
-/// Go > Trash opens the trash of the host the tab shows: a remote
-/// tab's is that machine's, resolved by its daemon.
-fn goTrash(v: *BrowserView) void {
-    const tab = v.currentTab() orelse return;
-    var spec_buf: [@import("../../filebrowser/paths.zig").SPEC_BUF_LEN]u8 = undefined;
-    const spec = tab.hc.trashSpec(&spec_buf) orelse return;
-    v.navigateSpec(tab, spec);
+/// A command in a window with no file browser left (`needsNoBrowser`).
+fn runInWindow(win: *Window, cmd: Command) void {
+    const logActionError = @import("../window.zig").logActionError;
+    switch (cmd) {
+        .new_tab => win.newBrowserTabFrom(null, null) catch |err| logActionError("new_browser_tab", err),
+        .new_window => _ = win.openFilesWindow(null, null) catch |err| logActionError("new_files_window", err),
+        .close_window => c.gtk_window_close(@ptrCast(win.app_window)),
+        .preferences => win.openPrefs(),
+        else => {},
+    }
+}
+
+fn openBookmark(view: *BrowserView, spec: []const u8) void {
+    if (spec.len == 0) return;
+    if (view.currentTab()) |tab| view.navigateSpec(tab, spec) else _ = view.newTabSpec(spec);
+}
+
+test "the menu bar holds every file command, each in one place" {
+    for (0..cmds.COMMAND_COUNT) |i| {
+        const cmd: Command = @enumFromInt(i);
+        var seen: usize = 0;
+        for (MENUS) |entry| {
+            for (entry.sections) |section| seen += std.mem.count(Command, section, &.{cmd});
+        }
+        errdefer std.debug.print("{s} is in {d} menus\n", .{ @tagName(cmd), seen });
+        try std.testing.expectEqual(@as(usize, 1), seen);
+    }
 }

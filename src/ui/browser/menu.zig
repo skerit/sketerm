@@ -6,11 +6,14 @@ const std = @import("std");
 const useractions = @import("../../filebrowser/useractions.zig");
 const c = @import("../../c.zig").c;
 const clipboard = @import("../clipboard.zig");
-const browser_model = @import("../../filebrowser/model.zig");
 
 const classicmenu = @import("classicmenu.zig");
 
+const Command = cmds.Command;
+const cmds = @import("../../filebrowser/commands.zig");
+const commands = @import("commands.zig");
 const BTab = @import("types.zig").BTab;
+const HostConn = @import("types.zig").HostConn;
 const BrowserView = @import("view.zig").BrowserView;
 const colview = @import("colview.zig");
 const copyToClip = @import("ops.zig").copyToClip;
@@ -204,17 +207,17 @@ pub fn showEntryMenu(
         const tools = toolsApply(ctx, is_dir, is_local);
         buildOpen(self, ctx, m, is_dir, is_local);
         const edit = m.section();
-        edit.itemIcon("Cut", .{ .name = "edit-cut-symbolic" }, &onMenuCut, ctx);
-        edit.itemIcon("Copy", .{ .name = "edit-copy-symbolic" }, &onMenuCopy, ctx);
+        commandLike(self, edit, .cut, &onMenuCut, ctx);
+        commandLike(self, edit, .copy, &onMenuCopy, ctx);
         // The clipboard is process-wide, so this offers Paste for a
         // copy made in ANY pane -- which is what made a remote folder
         // look like it had no Paste at all.
         if (!self.clipboard().isEmpty())
             buildPaste(self, tab, ctx, edit.submenuIcon("Paste", .{ .name = "edit-paste-symbolic" }))
         else if (@import("ops.zig").canPaste(self, tab))
-            edit.itemIcon("Paste", .{ .name = "edit-paste-symbolic" }, &onMenuPaste, ctx);
+            commandLike(self, edit, .paste, &onMenuPaste, ctx);
         const org = m.section();
-        org.item("Rename…", &onMenuRename, ctx);
+        commandLike(self, org, .rename, &onMenuRename, ctx);
         buildCopyTo(self, ctx, org.submenu("Copy To"));
         buildOrganize(tab, ctx, org.submenu("Organize"), is_dir);
         // Compress is its own top-level submenu, like Dolphin's --
@@ -231,12 +234,12 @@ pub fn showEntryMenu(
         const acts = m.section();
         self.appendActionItems(acts, ctx);
         const danger = m.section();
-        danger.itemIcon("Move to Trash", .{ .name = "user-trash-symbolic" }, &onMenuTrash, ctx);
-        danger.item("Delete Permanently…", &onMenuDelete, ctx);
+        commandLike(self, danger, .trash, &onMenuTrash, ctx);
+        commandLike(self, danger, .delete, &onMenuDelete, ctx);
         if (!is_dir) danger.item("Secure Delete…", &onMenuSecureDelete, ctx);
         const tail = m.section();
-        appendUndoItem(self, tail, ctx);
-        tail.itemIcon("Properties…", .{ .name = "document-properties-symbolic" }, &onMenuProperties, ctx);
+        if (self.undo_stack.items.len > 0) commandRow(self, tail, .undo);
+        commandLike(self, tail, .properties, &onMenuProperties, ctx);
     } else {
         // ── the background menu, Nemo's order: create-new first,
         // Paste, the view toggles, terminal, then folder Properties
@@ -245,23 +248,23 @@ pub fn showEntryMenu(
         buildCreateNew(self, ctx, m, false);
         const paste = m.section();
         if (@import("ops.zig").canPaste(self, tab)) {
-            paste.itemIcon("Paste", .{ .name = "edit-paste-symbolic" }, &onMenuPaste, ctx);
+            commandLike(self, paste, .paste, &onMenuPaste, ctx);
             if (!self.clipboard().isEmpty()) buildPasteSpecial(self, tab, ctx, paste.submenu("Paste Special"));
         }
         const viewsec = m.section();
-        viewsec.check("Show Hidden Files", tab.show_hidden, &onMenuToggleHidden, ctx);
+        commandRow(self, viewsec, .hidden_files);
         const term = m.section();
-        term.itemIcon("Analyze Disk Usage", .{ .name = "drive-harddisk-symbolic" }, &onMenuAnalyzeUsage, ctx);
-        if (@import("ops.zig").shellVerdict(self, tab) != .other_host) term.itemIcon("Open in Terminal", .{ .name = "sketerm-terminal-symbolic" }, &onMenuTerminalHere, ctx);
-        if (self.on_host_term != null) term.item("Open Terminal Tab Here", &onMenuTermTab, ctx);
+        commandRow(self, term, .disk_usage);
+        if (@import("ops.zig").shellVerdict(self, tab) != .other_host) commandLike(self, term, .terminal_here, &onMenuTerminalHere, ctx);
+        if (self.on_host_term != null) commandLike(self, term, .terminal_tab, &onMenuTermTab, ctx);
         const acts = m.section();
         self.appendActionItems(acts, ctx);
         const pane = m.section();
-        appendUndoItem(self, pane, ctx);
-        pane.item("Close Pane", &onMenuClosePane, ctx);
+        if (self.undo_stack.items.len > 0) commandRow(self, pane, .undo);
+        commandLike(self, pane, .close_pane, &onMenuClosePane, ctx);
         const tail = m.section();
-        tail.itemIcon("Properties…", .{ .name = "document-properties-symbolic" }, &onMenuFolderProperties, ctx);
-        tail.itemIcon("Preferences…", .{ .name = "preferences-system-symbolic" }, &onMenuPrefs, ctx);
+        commandLike(self, tail, .properties, &onMenuFolderProperties, ctx);
+        commandLike(self, tail, .preferences, &onMenuPrefs, ctx);
     }
 
     const popover = root.popupVia(parent, self.root_box, x, y);
@@ -269,40 +272,47 @@ pub fn showEntryMenu(
     c.g_object_set_data_full(@ptrCast(popover), "sketerm-menu", @ptrCast(ctx), @ptrCast(&MenuCtx.free));
 }
 
-/// Heap context for one hamburger view-mode row.
-const HamModeCtx = struct {
+/// Heap context for one command row; owned by the menu root.
+const CommandRowCtx = struct {
     allocator: std.mem.Allocator,
     view: *BrowserView,
-    mode: browser_model.ViewMode,
+    cmd: Command,
 };
 
-fn onHamModeChosen(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const hm = cast.userData(HamModeCtx, user);
-    const self = hm.view;
-    const tab = self.currentTab() orelse return;
-    if (tab.view_mode == hm.mode) return;
-    tab.view_mode = hm.mode;
-    self.setStatusFmt("view: {s}", .{@tagName(hm.mode)});
-    @import("views.zig").rememberFolder(self, tab);
-    self.renderTab(tab);
+fn onCommandRow(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const row = cast.userData(CommandRowCtx, user);
+    commands.run(row.view, row.cmd);
 }
 
-fn onHamTogglePlaces(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(BrowserView, user);
-    const on = c.gtk_toggle_button_get_active(self.places_toggle);
-    c.gtk_toggle_button_set_active(self.places_toggle, @intFromBool(on == 0));
+/// A row that runs `cmd` on this browser.
+fn commandRow(self: *BrowserView, m: classicmenu.Menu, cmd: Command) void {
+    const row = self.allocator.create(CommandRowCtx) catch return;
+    row.* = .{ .allocator = self.allocator, .view = self, .cmd = cmd };
+    m.root.own(cast.destroyCtx(CommandRowCtx), @ptrCast(row));
+    commands.addRow(m, self.allocator, self.ownerWindow(), self, cmd, &onCommandRow, @ptrCast(row));
 }
 
-fn onHamToggleInfo(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(BrowserView, user);
-    const on = c.gtk_toggle_button_get_active(self.info_toggle);
-    c.gtk_toggle_button_set_active(self.info_toggle, @intFromBool(on == 0));
+/// A context-menu row for what `cmd` does, applied to what was
+/// clicked: the command's name, icon and key with the menu's own
+/// handler.
+fn commandLike(self: *BrowserView, m: classicmenu.Menu, cmd: Command, cb: anytype, ctx: *MenuCtx) void {
+    const key = commands.keyLabel(self.allocator, self.ownerWindow(), cmd);
+    defer if (key) |k| self.allocator.free(k);
+    m.row(.{
+        .label = cmds.label(cmd).ptr,
+        .icon = .{ .name = cmds.icon(cmd).ptr },
+        .key = if (key) |k| k.ptr else null,
+    }, cb, ctx);
 }
 
 /// The toolbar hamburger's menu, Dolphin's shape: Create New on top,
 /// the view toggles as check rows (plus the collapsed toolbar
 /// cluster's toggles when the bar is narrow), a View Mode submenu
 /// instead of a blind "cycle" row, then the tab/pane verbs.
+///
+/// A browser in a terminal window and the file picker have it; the
+/// file manager's own windows have the menu bar, which holds every
+/// command (menubar.zig).
 pub fn showHamburgerMenu(self: *BrowserView, anchor: *c.GtkWidget) void {
     const tab = self.currentTab() orelse return;
     const ctx = self.allocator.create(MenuCtx) catch return;
@@ -325,42 +335,23 @@ pub fn showHamburgerMenu(self: *BrowserView, anchor: *c.GtkWidget) void {
 
     const toggles = m.section();
     if (self.bar_collapsed) {
-        toggles.check("Places Sidebar", c.gtk_toggle_button_get_active(self.places_toggle) != 0, &onHamTogglePlaces, @ptrCast(self));
-        toggles.check("Information Panel", c.gtk_toggle_button_get_active(self.info_toggle) != 0, &onHamToggleInfo, @ptrCast(self));
+        commandRow(self, toggles, .places_sidebar);
+        commandRow(self, toggles, .info_panel);
     }
-    toggles.check("Show Hidden Files", tab.show_hidden, &onMenuToggleHidden, ctx);
+    commandRow(self, toggles, .hidden_files);
 
     const modes = m.section().submenu("View Mode");
-    const mode_rows = [_]struct { label: [*:0]const u8, mode: browser_model.ViewMode }{
-        .{ .label = "Details list", .mode = .details },
-        .{ .label = "Compact list", .mode = .compact },
-        .{ .label = "Icon grid", .mode = .icons },
-        .{ .label = "Miller columns", .mode = .miller },
-    };
-    for (mode_rows) |mr| {
-        const hm = self.allocator.create(HamModeCtx) catch break;
-        hm.* = .{ .allocator = self.allocator, .view = self, .mode = mr.mode };
-        root.own(cast.destroyCtx(HamModeCtx), @ptrCast(hm));
-        modes.check(mr.label, tab.view_mode == mr.mode, &onHamModeChosen, @ptrCast(hm));
-    }
+    for ([_]Command{ .view_icons, .view_details, .view_compact, .view_columns }) |mode| commandRow(self, modes, mode);
 
     // Picker mode: no pane/tab/shell verbs -- the tab strip is
     // hidden and there is no pane, so every one of these rows would
     // be a dead end.
     if (self.picker == null) {
-        const analysis = m.section();
-        analysis.itemIcon("Analyze Disk Usage", .{ .name = "drive-harddisk-symbolic" }, &onMenuAnalyzeUsage, ctx);
+        commandRow(self, m.section(), .disk_usage);
         const panes = m.section();
-        // Same labels and icons as the terminal window's hamburger, so
-        // the two menus read as one application.
-        panes.itemIcon("New Tab", .{ .name = "tab-new-symbolic" }, &BrowserView.onNewTabClicked, @ptrCast(self));
-        panes.itemIcon("Split Left / Right", .{ .name = "sketerm-split-left-right-symbolic" }, &BrowserView.onSplitClicked, @ptrCast(self));
-        panes.itemIcon("Split Top / Bottom", .{ .name = "sketerm-split-top-bottom-symbolic" }, &BrowserView.onSplitVerticalClicked, @ptrCast(self));
-        panes.itemIcon("Close Pane", .{ .name = "window-close-symbolic" }, &onMenuClosePane, ctx);
-
+        for ([_]Command{ .new_tab, .split_right, .split_down, .close_pane }) |cmd| commandRow(self, panes, cmd);
         const tail = m.section();
-        tail.itemIcon("Go to Shell Directory", .{ .name = "sketerm-terminal-symbolic" }, &BrowserView.onCwdSyncClicked, @ptrCast(self));
-        tail.itemIcon("Preferences…", .{ .name = "preferences-system-symbolic" }, &onMenuPrefs, ctx);
+        for ([_]Command{ .shell_directory, .preferences }) |cmd| commandRow(self, tail, cmd);
     }
     // The shared tail every identity's hamburger ends with.
     @import("../appmenu.zig").appendHelp(
@@ -395,9 +386,9 @@ fn buildOpen(
     if (!has_more) return;
     const p = m.submenu("Open");
     if (is_dir) {
-        if (is_local) p.item("Open Terminal Here", &onMenuTerminalHere, ctx);
+        if (is_local) commandLike(self, p, .terminal_here, &onMenuTerminalHere, ctx);
         if (self.on_host_term != null)
-            p.item("Open Terminal Tab Here", &onMenuTermTab, ctx);
+            commandLike(self, p, .terminal_tab, &onMenuTermTab, ctx);
     } else if (!is_local and self.on_host_open != null) {
         p.item("Open on Host (app forward)", &onMenuHostOpen, ctx);
     }
@@ -559,17 +550,6 @@ fn buildPasteSpecial(self: *BrowserView, tab: *BTab, ctx: *MenuCtx, p: classicme
     p.item("Compare / Sync with Copied…", &onMenuCompare, ctx);
 }
 
-/// The tail Undo row, present on both menus when there is anything
-/// to undo.
-fn appendUndoItem(self: *BrowserView, m: classicmenu.Menu, ctx: *MenuCtx) void {
-    if (self.undo_stack.items.len == 0) return;
-    var ubuf: [96]u8 = undefined;
-    var uz: [200]u8 = undefined;
-    const last = self.undo_stack.items[self.undo_stack.items.len - 1];
-    const utxt = std.fmt.bufPrint(&ubuf, "Undo ({s})", .{last.describe()}) catch "Undo";
-    m.itemIcon(classicmenu.escapeLabel(utxt, &uz), .{ .name = "edit-undo-symbolic" }, &onMenuUndo, ctx);
-}
-
 /// Everywhere the selection can be sent: the other pane, the
 /// collection, a named register, the shell.
 fn buildCopyTo(self: *BrowserView, ctx: *MenuCtx, p: classicmenu.Menu) void {
@@ -579,12 +559,16 @@ fn buildCopyTo(self: *BrowserView, ctx: *MenuCtx, p: classicmenu.Menu) void {
             var lbuf: [4400]u8 = undefined;
             var ebuf: [4500]u8 = undefined;
             const dest = pt.spec(&pbuf);
-            if (std.fmt.bufPrint(&lbuf, "Copy to Other Pane ({s})  F5", .{dest})) |t| {
-                p.item(classicmenu.escapeLabel(t, &ebuf), &onMenuCopyToPeer, ctx);
-            } else |_| {}
-            if (std.fmt.bufPrint(&lbuf, "Move to Other Pane ({s})  F6", .{dest})) |t| {
-                p.item(classicmenu.escapeLabel(t, &ebuf), &onMenuMoveToPeer, ctx);
-            } else |_| {}
+            const rows = [_]struct { cmd: Command, cb: classicmenu.Handler }{
+                .{ .cmd = .copy_to_peer, .cb = @ptrCast(&onMenuCopyToPeer) },
+                .{ .cmd = .move_to_peer, .cb = @ptrCast(&onMenuMoveToPeer) },
+            };
+            for (rows) |row| {
+                const text = std.fmt.bufPrint(&lbuf, "{s} ({s})", .{ cmds.label(row.cmd), dest }) catch continue;
+                const key = commands.keyLabel(self.allocator, null, row.cmd);
+                defer if (key) |k| self.allocator.free(k);
+                p.row(.{ .label = classicmenu.escapeLabel(text, &ebuf), .key = if (key) |k| k.ptr else null }, row.cb, ctx);
+            }
         }
     }
     p.item("Copy Path", &onMenuCopyPath, ctx);
@@ -743,27 +727,39 @@ pub fn onMenuCombine(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 /// submenus must not nest: a popover three surfaces deep never
 /// receives pointer input (see classicmenu's module doc).
 fn buildCreateNew(self: *BrowserView, ctx: *MenuCtx, m: classicmenu.Menu, in_submenu: bool) void {
-    m.itemIcon(
-        if (in_submenu) "New Folder…" else "Create New Folder…",
-        .{ .name = "folder-new-symbolic" },
-        &onMenuNewFolder,
-        ctx,
-    );
+    const key = commands.keyLabel(self.allocator, null, .new_folder);
+    defer if (key) |k| self.allocator.free(k);
+    m.row(.{
+        .label = if (in_submenu) "New Folder…" else cmds.label(.new_folder).ptr,
+        .icon = .{ .name = cmds.icon(.new_folder).ptr },
+        .key = if (key) |k| k.ptr else null,
+    }, &onMenuNewFolder, ctx);
     const docs = if (in_submenu)
         m.section()
     else
-        m.submenuIcon("Create New Document", .{ .name = "document-new-symbolic" });
-    const hc = ctx.tab.hc;
-    const listed = appendTemplateItems(self, ctx, docs);
+        m.submenuIcon(DOCUMENTS_LABEL, .{ .name = cmds.icon(.new_document).ptr });
+    var sources: std.ArrayList([]u8) = .empty;
+    defer freeSources(self.allocator, &sources);
     // The listing has not landed yet (a fresh connection): the async
     // popover fills itself in when it does. Once the host has answered
     // -- even "no templates" -- there is nothing to wait for.
-    const may_exist = !hc.templates_cache.warm and !(hc.dirs_known and hc.templates_dir == null);
-    if (!listed and may_exist)
-        docs.item("From Template…", &onMenuNewFromTemplate, ctx);
-    const tail = if (listed or may_exist) docs.section() else docs;
-    tail.itemIcon("Empty Document…", .{ .name = "document-new-symbolic" }, &onMenuNewEmptyFile, ctx);
+    if (!templateSources(self, ctx.tab.hc, &sources))
+        docs.item(FROM_TEMPLATE_LABEL, &onMenuNewFromTemplate, ctx);
+    for (sources.items) |source| {
+        const t = self.allocator.create(TemplateItemCtx) catch break;
+        t.* = .{ .allocator = self.allocator, .view = self, .tab = ctx.tab, .source = self.allocator.dupe(u8, source) catch {
+            self.allocator.destroy(t);
+            break;
+        } };
+        docs.root.own(&templateItemCleanup, @ptrCast(t));
+        addTemplateRow(docs, source, &onTemplateItemActivated, @ptrCast(t));
+    }
+    docs.section().itemIcon(EMPTY_DOCUMENT_LABEL, .{ .name = cmds.icon(.new_document).ptr }, &onMenuNewEmptyFile, ctx);
 }
+
+pub const DOCUMENTS_LABEL = "Create New Document";
+pub const FROM_TEMPLATE_LABEL = "From Template…";
+pub const EMPTY_DOCUMENT_LABEL = "Empty Document…";
 
 /// Cap on the template rows the Create New Document submenu lists; a
 /// Templates directory is a hand-curated place.
@@ -788,42 +784,41 @@ fn onTemplateItemActivated(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void 
     @import("templates.zig").instantiate(t.view, t.tab, t.source);
 }
 
-/// List the host's Templates directory straight into the submenu,
-/// Nemo-style: each template is one row with its type's icon. The
-/// names come from the daemon's listing cached on the connection
-/// (templates.zig), for the local host as for a remote one; the menu
-/// also kicks a refresh so the NEXT open sees an edited folder. The
-/// only time the GUI reads the directory itself is the fallback for a
-/// daemon too old to report a Templates directory at all.
-/// @return true when at least one template row was added.
-fn appendTemplateItems(self: *BrowserView, ctx: *MenuCtx, docs: classicmenu.Menu) bool {
-    const hc = ctx.tab.hc;
-    if (hc.templates_cache.warm) {
-        @import("templates.zig").refreshCache(self, hc);
-        const dir = hc.templates_dir orelse return false;
-        var count: usize = 0;
-        for (hc.templates_cache.names.items) |name| {
-            if (!appendTemplateRow(self, ctx, docs, dir, name)) break;
-            count += 1;
-        }
-        return count > 0;
-    }
-    if (hc.host != null or !hc.dirs_known or hc.templates_dir != null) return false;
-    return appendLocalTemplatesFallback(self, ctx, docs);
+pub fn freeSources(allocator: std.mem.Allocator, sources: *std.ArrayList([]u8)) void {
+    for (sources.items) |s| allocator.free(s);
+    sources.deinit(allocator);
 }
 
-/// One template row: the name without its extension, the type's icon.
-/// @return false when the row could not be allocated.
-fn appendTemplateRow(self: *BrowserView, ctx: *MenuCtx, docs: classicmenu.Menu, dir: []const u8, name: []const u8) bool {
-    const t = self.allocator.create(TemplateItemCtx) catch return false;
-    const source = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ if (dir.len == 1) "" else dir, name }) catch {
-        self.allocator.destroy(t);
-        return false;
-    };
-    t.* = .{ .allocator = self.allocator, .view = self, .tab = ctx.tab, .source = @constCast(source) };
-    docs.root.own(&templateItemCleanup, @ptrCast(t));
-    // Label without the extension, with the type's icon -- the way
-    // Nemo presents templates.
+/// The files in the host's Templates directory, as full paths on that
+/// host: each is one row of a Create New Document menu. The names come
+/// from the daemon's listing cached on the connection (templates.zig),
+/// for the local host as for a remote one; the menu also kicks a
+/// refresh so the NEXT open sees an edited folder. The only time the
+/// GUI reads the directory itself is the fallback for a daemon too old
+/// to report a Templates directory at all.
+/// @return false while the host has not answered yet, so there may be
+///         more than `out` holds. The caller frees with `freeSources`.
+pub fn templateSources(self: *BrowserView, hc: *HostConn, out: *std.ArrayList([]u8)) bool {
+    if (hc.templates_cache.warm) {
+        @import("templates.zig").refreshCache(self, hc);
+        const dir = hc.templates_dir orelse return true;
+        for (hc.templates_cache.names.items) |name| appendSource(self.allocator, out, dir, name);
+        return true;
+    }
+    if (!hc.dirs_known or hc.templates_dir != null) return false;
+    if (hc.host == null) appendLocalTemplates(self.allocator, out);
+    return true;
+}
+
+fn appendSource(allocator: std.mem.Allocator, out: *std.ArrayList([]u8), dir: []const u8, name: []const u8) void {
+    const source = std.fmt.allocPrint(allocator, "{s}/{s}", .{ if (dir.len == 1) "" else dir, name }) catch return;
+    out.append(allocator, source) catch allocator.free(source);
+}
+
+/// One template row: the name without its extension, the type's icon,
+/// the way Nemo presents templates.
+pub fn addTemplateRow(docs: classicmenu.Menu, source: []const u8, cb: classicmenu.Handler, ctx: ?*anyopaque) void {
+    const name = std.fs.path.basename(source);
     const stem = if (std.mem.lastIndexOfScalar(u8, name, '.')) |i| name[0..i] else name;
     var lz: [300]u8 = undefined;
     const label = classicmenu.escapeLabel(stem, &lz);
@@ -837,51 +832,35 @@ fn appendTemplateRow(self: *BrowserView, ctx: *MenuCtx, docs: classicmenu.Menu, 
         defer c.g_free(ctype);
         if (c.g_content_type_get_icon(ctype)) |gicon| {
             defer c.g_object_unref(gicon);
-            docs.itemIcon(label, .{ .gicon = @ptrCast(gicon) }, &onTemplateItemActivated, @ptrCast(t));
-            return true;
+            docs.itemIcon(label, .{ .gicon = @ptrCast(gicon) }, cb, ctx);
+            return;
         }
     }
-    docs.item(label, &onTemplateItemActivated, @ptrCast(t));
-    return true;
+    docs.item(label, cb, ctx);
 }
 
 /// A daemon that predates the `templates` answer cannot list the
 /// directory for us; the LOCAL host's is read here instead, so an old
-/// daemon costs no feature. Remote tabs on such a daemon get nothing,
-/// as before.
-fn appendLocalTemplatesFallback(self: *BrowserView, ctx: *MenuCtx, docs: classicmenu.Menu) bool {
+/// daemon costs no feature. Remote tabs on such a daemon get nothing.
+fn appendLocalTemplates(allocator: std.mem.Allocator, out: *std.ArrayList([]u8)) void {
     var dbuf: [4096]u8 = undefined;
-    const dir = localTemplatesDir(&dbuf) orelse return false;
+    const dir = localTemplatesDir(&dbuf) orelse return;
     var dz: [4096:0]u8 = undefined;
-    const dzs = std.fmt.bufPrintSentinel(&dz, "{s}", .{dir}, 0) catch return false;
-    const d = c.opendir(dzs.ptr) orelse return false;
+    const dzs = std.fmt.bufPrintSentinel(&dz, "{s}", .{dir}, 0) catch return;
+    const d = c.opendir(dzs.ptr) orelse return;
     defer _ = c.closedir(d);
-
-    // readdir order is arbitrary; collect and sort so the menu is
-    // stable across opens.
-    var names_buf: [MAX_INLINE_TEMPLATES][256]u8 = undefined;
-    var names: [MAX_INLINE_TEMPLATES][]const u8 = undefined;
-    var count: usize = 0;
     while (c.readdir(d)) |de| {
-        if (count >= MAX_INLINE_TEMPLATES) break;
+        if (out.items.len >= MAX_INLINE_TEMPLATES) break;
         const fname = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
         if (fname.len == 0 or fname[0] == '.') continue;
-        if (fname.len >= names_buf[count].len) continue;
-        @memcpy(names_buf[count][0..fname.len], fname);
-        names[count] = names_buf[count][0..fname.len];
-        count += 1;
+        appendSource(allocator, out, dir, fname);
     }
-    std.mem.sort([]const u8, names[0..count], {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
+    // readdir order is arbitrary; sorted, the menu is stable across opens.
+    std.mem.sort([]u8, out.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
             return std.ascii.lessThanIgnoreCase(a, b);
         }
     }.lt);
-    var added: usize = 0;
-    for (names[0..count]) |name| {
-        if (!appendTemplateRow(self, ctx, docs, dir, name)) break;
-        added += 1;
-    }
-    return added > 0;
 }
 
 /// The local freedesktop Templates directory (XDG special dir with
@@ -952,27 +931,32 @@ pub fn onMenuClosePane(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     view.closePaneDeferred();
 }
 
+/// Change the pane's shell to `path` and show it -- when that shell is
+/// on the tab's host and at a prompt. Otherwise a fresh terminal opens
+/// on the tab's host, in the folder (a local shell cannot cd into a
+/// remote path).
+pub fn openTerminalAt(self: *BrowserView, tab: *BTab, path: []const u8) void {
+    const ops = @import("ops.zig");
+    if (ops.shellVerdict(self, tab) == .other_host and openTerminalTabAt(self, tab, path)) return;
+    const line = @import("../../filebrowser/shellverb.zig").cdLine(self.allocator, path) catch return;
+    defer self.allocator.free(line);
+    _ = ops.typeIntoShell(self, tab, line);
+}
+
+/// A terminal tab in `path`, on the tab's host.
+/// @return false when this browser has no window to open one in.
+pub fn openTerminalTabAt(self: *BrowserView, tab: *BTab, path: []const u8) bool {
+    const cb = self.on_host_term orelse return false;
+    const hctx = self.hooks_ctx orelse return false;
+    cb(hctx, tab.hc.host orelse "", path);
+    return true;
+}
+
 pub fn onMenuTerminalHere(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     // Entry menus target the clicked directory; the background menu
     // (no path) targets the folder being shown.
-    const path = ctx.path orelse ctx.tab.root.path;
-    // cd the pane's shell into the target and flip to the terminal
-    // face -- when that shell is on the tab's host and at a prompt.
-    // Otherwise a fresh terminal opens on the tab's host, in the
-    // folder (a local shell cannot cd into a remote path).
-    const ops = @import("ops.zig");
-    if (ops.shellVerdict(ctx.view, ctx.tab) == .other_host) {
-        if (ctx.view.on_host_term) |cb| {
-            if (ctx.view.hooks_ctx) |hctx| {
-                cb(hctx, ctx.tab.hc.host orelse "", path);
-                return menuDone(ctx);
-            }
-        }
-    }
-    const line = @import("../../filebrowser/shellverb.zig").cdLine(ctx.allocator, path) catch return menuDone(ctx);
-    defer ctx.allocator.free(line);
-    _ = ops.typeIntoShell(ctx.view, ctx.tab, line);
+    openTerminalAt(ctx.view, ctx.tab, ctx.path orelse ctx.tab.root.path);
     menuDone(ctx);
 }
 
@@ -1025,11 +1009,7 @@ pub fn onMenuPaste(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 
 pub fn onMenuTermTab(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
-    const self = ctx.view;
-    const path = ctx.path orelse ctx.tab.root.path;
-    if (self.on_host_term) |cb| {
-        if (self.hooks_ctx) |hctx| cb(hctx, ctx.tab.hc.host orelse "", path);
-    }
+    _ = openTerminalTabAt(ctx.view, ctx.tab, ctx.path orelse ctx.tab.root.path);
     menuDone(ctx);
 }
 
@@ -1259,13 +1239,6 @@ pub fn onMenuTrashRestoreItem(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) v
     self.startTrashRestore(tab, pcopy);
 }
 
-pub fn onMenuUndo(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const ctx = cast.userData(MenuCtx, user);
-    const view = ctx.view;
-    menuDone(ctx);
-    view.performUndo();
-}
-
 pub fn onMenuCalcSize(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     const path = ctx.path orelse return menuDone(ctx);
@@ -1423,16 +1396,6 @@ pub fn onMenuNewEmptyFile(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void 
     const ctx = cast.userData(MenuCtx, user);
     ctx.view.entryDialog(ctx.tab, .newfile, null);
     menuDone(ctx);
-}
-
-/// The background menu's Show Hidden Files check row: flips the real
-/// hamburger toggle so every surface stays in sync.
-pub fn onMenuToggleHidden(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const ctx = cast.userData(MenuCtx, user);
-    const view = ctx.view;
-    menuDone(ctx);
-    const active = c.gtk_toggle_button_get_active(view.hidden_toggle);
-    c.gtk_toggle_button_set_active(view.hidden_toggle, @intFromBool(active == 0));
 }
 
 /// Open the application preferences (same dialog as terminal mode).

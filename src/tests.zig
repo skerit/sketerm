@@ -279,6 +279,8 @@ comptime {
     _ = @import("ui/browser/tabs.zig");
     _ = @import("ui/browser/menu.zig");
     _ = @import("ui/browser/classicmenu.zig");
+    _ = @import("ui/browser/commands.zig");
+    _ = @import("ui/browser/menubar.zig");
     _ = @import("ui/browser/ops.zig");
     _ = @import("ui/browser/oproots.zig");
     _ = @import("ui/browser/jobs.zig");
@@ -398,6 +400,7 @@ comptime {
     _ = @import("ipc/fstransfer.zig");
     _ = @import("ipc/filesync.zig");
     _ = @import("filebrowser/colfit.zig");
+    _ = @import("filebrowser/commands.zig");
     _ = @import("filebrowser/model.zig");
     _ = @import("filebrowser/colkeys.zig");
     _ = @import("filebrowser/cache.zig");

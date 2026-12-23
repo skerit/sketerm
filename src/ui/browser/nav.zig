@@ -21,7 +21,7 @@ const Pending = @import("types.zig").Pending;
 const SelectionSet = @import("types.zig").SelectionSet;
 const colview = @import("colview.zig");
 const render_mod = @import("render.zig");
-const selection = @import("selection.zig");
+const commands = @import("commands.zig");
 const mountbypass = @import("mountbypass.zig");
 const completionMatches = @import("../../filebrowser/paths.zig").completionMatches;
 const hostEq = @import("../../filebrowser/paths.zig").hostEq;
@@ -677,11 +677,11 @@ pub fn entryForPath(tab: *BTab, path: []const u8) ?*Entry {
 }
 
 /// One chord the browser face claims before the global binding table
-/// ever sees it.
+/// ever sees it, beyond the commands' own keys (`commands.keys`).
 ///
-/// This table IS the enumeration: `onBrowserKey` dispatches through
-/// it, and the audit test below cross-references every entry against
-/// `input.default_bindings`, so a chord that starts shadowing a
+/// The two tables ARE the enumeration: `onBrowserKey` dispatches
+/// through them, and the audit test below cross-references every entry
+/// against `input.default_bindings`, so a chord that starts shadowing a
 /// global action fails the suite instead of waiting for a reviewer.
 pub const Chord = struct {
     /// Lower-cased keyval (`gdk_keyval_to_lower` is identity for the
@@ -690,13 +690,8 @@ pub const Chord = struct {
     mods: c_uint,
     /// What the browser face does with it (audit failure message).
     what: []const u8,
-    /// The global action this DELIBERATELY shadows while the browser
-    /// face has focus. Non-null is the allow-list: null means the
-    /// chord must stay free in `input.zig`.
-    shadows: ?input.Action = null,
     /// Returns true when the chord was consumed; false keeps
-    /// dispatching (conditional chords: F5 without a peer pane,
-    /// Escape with no type-ahead prefix, Space mid-word).
+    /// dispatching (Escape with no type-ahead prefix).
     /// null = the chord is consumed by a per-tab CAPTURE-phase
     /// controller instead (visual mode's movement keys, which
     /// GtkListBox would otherwise swallow before this handler runs);
@@ -704,54 +699,18 @@ pub const Chord = struct {
     run: ?*const fn (self: *BrowserView) bool = null,
 };
 
-/// The chords the browser face intercepts, and why the two shadowed
-/// globals are intentional:
+/// The chords that are no command of their own: gestures on the
+/// listing and its type-ahead, and the transfers popover.
 ///
-/// - Ctrl+Shift+A shadows `copy_screen`. The browser face COVERS the
-///   pane's terminal, so copying its screen has no visible subject;
-///   Ctrl+Shift+A is Dolphin's invert-selection chord.
-/// - Ctrl+Shift+X shadows `copy_mode`. Copy mode is the terminal's
-///   keyboard-selection mode; visual select mode is the browser's.
-///   Same chord, same concept, whichever face is showing.
-///
-/// Everything else here is free in `input.zig` and the audit test
-/// keeps it that way. Note that these chords are HARDCODED: a user
-/// who rebinds an action in config.conf changes the global table
-/// (which this handler still consults, last), not this list.
+/// These and the command keys are HARDCODED: a user who rebinds an
+/// action in config.conf changes the global table (which this handler
+/// still consults, last), not this list.
 pub const browser_chords = [_]Chord{
-    .{ .keyval = c.GDK_KEY_z, .mods = c.GDK_CONTROL_MASK, .what = "undo", .run = &chordUndo },
-    .{ .keyval = c.GDK_KEY_y, .mods = c.GDK_CONTROL_MASK, .what = "redo", .run = &chordRedo },
-    .{ .keyval = c.GDK_KEY_l, .mods = c.GDK_CONTROL_MASK, .what = "edit location", .run = &chordLocation },
-    .{ .keyval = c.GDK_KEY_s, .mods = c.GDK_CONTROL_MASK, .what = "select by pattern", .run = &chordSelectPattern },
-    .{ .keyval = c.GDK_KEY_a, .mods = c.GDK_CONTROL_MASK, .what = "select all", .run = &chordSelectAll },
-    .{
-        .keyval = c.GDK_KEY_a,
-        .mods = c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK,
-        .what = "invert selection",
-        .shadows = .copy_screen,
-        .run = &chordInvertSelection,
-    },
-    .{ .keyval = c.GDK_KEY_x, .mods = c.GDK_CONTROL_MASK, .what = "cut selection", .run = &chordCut },
-    .{ .keyval = c.GDK_KEY_c, .mods = c.GDK_CONTROL_MASK, .what = "copy selection", .run = &chordCopy },
-    .{ .keyval = c.GDK_KEY_v, .mods = c.GDK_CONTROL_MASK, .what = "paste", .run = &chordPaste },
-    .{ .keyval = c.GDK_KEY_f, .mods = c.GDK_CONTROL_MASK, .what = "search this directory", .run = &chordSearch },
-    .{ .keyval = c.GDK_KEY_i, .mods = c.GDK_CONTROL_MASK, .what = "filter listing", .run = &chordFilter },
-    .{ .keyval = c.GDK_KEY_b, .mods = c.GDK_CONTROL_MASK, .what = "flat view", .run = &chordFlat },
-    .{ .keyval = c.GDK_KEY_m, .mods = c.GDK_CONTROL_MASK, .what = "mark selection in a register", .run = &selection.chordMark },
-    .{ .keyval = c.GDK_KEY_d, .mods = c.GDK_CONTROL_MASK, .what = "bookmark current folder", .run = &chordBookmark },
-    .{ .keyval = c.GDK_KEY_j, .mods = c.GDK_CONTROL_MASK, .what = "frecency jump", .run = &chordJump },
     .{
         .keyval = c.GDK_KEY_j,
         .mods = c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK,
         .what = "toggle the transfers popover",
         .run = &chordTransfers,
-    },
-    .{
-        .keyval = c.GDK_KEY_x,
-        .mods = c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK,
-        .what = "visual select mode",
-        .shadows = .copy_mode,
-        .run = &selection.chordVisual,
     },
     // Marking is capture phase too: GtkListBox binds Ctrl+Space to
     // activate-cursor-row, which OPENS the focused file.
@@ -761,20 +720,8 @@ pub const browser_chords = [_]Chord{
     // Tree navigation, consumed by selection.zig's capture handler.
     .{ .keyval = c.GDK_KEY_Right, .mods = 0, .what = "expand focused directory (tree)" },
     .{ .keyval = c.GDK_KEY_Left, .mods = 0, .what = "collapse focused directory / go to parent row (tree)" },
-    .{ .keyval = c.GDK_KEY_Left, .mods = c.GDK_ALT_MASK, .what = "back", .run = &chordBack },
-    .{ .keyval = c.GDK_KEY_Right, .mods = c.GDK_ALT_MASK, .what = "forward", .run = &chordForward },
-    .{ .keyval = c.GDK_KEY_Up, .mods = c.GDK_ALT_MASK, .what = "up one directory", .run = &chordUp },
-    .{ .keyval = c.GDK_KEY_F2, .mods = 0, .what = "rename", .run = &chordRename },
-    .{ .keyval = c.GDK_KEY_Delete, .mods = 0, .what = "move selection to trash", .run = &chordTrash },
-    .{ .keyval = c.GDK_KEY_KP_Delete, .mods = 0, .what = "move selection to trash", .run = &chordTrash },
-    .{ .keyval = c.GDK_KEY_Delete, .mods = c.GDK_SHIFT_MASK, .what = "permanently delete selection (confirmed)", .run = &chordDelete },
-    .{ .keyval = c.GDK_KEY_KP_Delete, .mods = c.GDK_SHIFT_MASK, .what = "permanently delete selection (confirmed)", .run = &chordDelete },
-    .{ .keyval = c.GDK_KEY_F5, .mods = 0, .what = "copy to the other pane", .run = &chordCopyPeer },
-    .{ .keyval = c.GDK_KEY_F6, .mods = 0, .what = "move to the other pane", .run = &chordMovePeer },
     .{ .keyval = c.GDK_KEY_BackSpace, .mods = 0, .what = "type-ahead backspace", .run = &chordTypeaheadBackspace },
     .{ .keyval = c.GDK_KEY_Escape, .mods = 0, .what = "clear the type-ahead prefix", .run = &chordTypeaheadReset },
-    .{ .keyval = c.GDK_KEY_space, .mods = 0, .what = "Quick Look", .run = &chordQuickLook },
-    .{ .keyval = c.GDK_KEY_KP_Space, .mods = 0, .what = "Quick Look", .run = &chordQuickLook },
     // Visual mode's own keys: consumed per tab, in capture phase.
     .{ .keyval = c.GDK_KEY_Up, .mods = 0, .what = "visual mode: extend up" },
     .{ .keyval = c.GDK_KEY_Down, .mods = 0, .what = "visual mode: extend down" },
@@ -784,10 +731,29 @@ pub const browser_chords = [_]Chord{
     .{ .keyval = c.GDK_KEY_KP_Enter, .mods = 0, .what = "visual mode: commit" },
 };
 
+/// The global action a command's key DELIBERATELY shadows while the
+/// browser face has focus; null means the key must stay free in
+/// `input.zig`.
+///
+/// - Ctrl+Shift+A shadows `copy_screen`. The browser face COVERS the
+///   pane's terminal, so copying its screen has no visible subject;
+///   Ctrl+Shift+A is Dolphin's invert-selection chord.
+/// - Ctrl+Shift+X shadows `copy_mode`. Copy mode is the terminal's
+///   keyboard-selection mode; visual select mode is the browser's.
+///   Same chord, same concept, whichever face is showing.
+fn shadowedAction(cmd: commands.Command) ?input.Action {
+    return switch (cmd) {
+        .invert_selection => .copy_screen,
+        .visual_select => .copy_mode,
+        else => null,
+    };
+}
+
 /// Return whether the browser's bubble handler must see this chord before global bindings.
 pub fn hasBubbleChord(keyval: c_uint, state: c.GdkModifierType) bool {
     const lower = c.gdk_keyval_to_lower(keyval);
     const mods = state & input.SIGNIFICANT_MODS;
+    if (commands.forKey(lower, mods) != null) return true;
     for (browser_chords) |chord| {
         if (chord.run != null and chord.keyval == lower and chord.mods == mods) return true;
     }
@@ -815,161 +781,8 @@ fn printableKey(uni: u32) bool {
     return uni <= 0x10ffff and !(uni >= 0xd800 and uni <= 0xdfff);
 }
 
-fn chordUndo(self: *BrowserView) bool {
-    self.performUndo();
-    return true;
-}
-
 fn chordTransfers(self: *BrowserView) bool {
     @import("jobpanel.zig").togglePopover(self);
-    return true;
-}
-
-/// F2: inline-rename the focused row, else a single selected entry;
-/// over a multi-row selection, Batch Rename (as Nautilus and Dolphin
-/// do).
-fn chordRename(self: *BrowserView) bool {
-    const tab = self.currentTab() orelse return false;
-    if (tab.selected.items.len > 1) {
-        @import("prompts.zig").openBatchRename(self, tab);
-        return true;
-    }
-    var target: ?[]const u8 = null;
-    if (colview.focusedItem(tab)) |p| {
-        if (p.data.kind == .entry) target = p.data.path;
-    }
-    if (target == null and tab.selected.items.len == 1)
-        target = tab.selected.items[0];
-    const path = target orelse return false;
-    var buf: [4096]u8 = undefined;
-    if (path.len >= buf.len) return false;
-    @memcpy(buf[0..path.len], path);
-    self.startInlineRename(tab, buf[0..path.len]);
-    return true;
-}
-
-/// Ctrl+D, Nemo's add-bookmark chord.
-fn chordBookmark(self: *BrowserView) bool {
-    @import("places.zig").bookmarkCurrent(self);
-    return true;
-}
-
-/// Delete: the selection goes to the trash, no confirmation (it is
-/// undoable). Nothing selected = the key is not ours.
-fn chordTrash(self: *BrowserView) bool {
-    const tab = self.currentTab() orelse return false;
-    if (tab.selected.items.len == 0) return false;
-    @import("ops.zig").trashSelection(self);
-    return true;
-}
-
-/// Shift+Delete: permanent delete, behind the modal confirmation.
-fn chordDelete(self: *BrowserView) bool {
-    const tab = self.currentTab() orelse return false;
-    if (tab.selected.items.len == 0) return false;
-    @import("ops.zig").deleteSelection(self);
-    return true;
-}
-
-fn chordCut(self: *BrowserView) bool {
-    @import("ops.zig").clipSelection(self, true);
-    return true;
-}
-
-fn chordCopy(self: *BrowserView) bool {
-    @import("ops.zig").clipSelection(self, false);
-    return true;
-}
-
-fn chordPaste(self: *BrowserView) bool {
-    @import("ops.zig").pasteIntoCurrent(self);
-    return true;
-}
-
-fn chordRedo(self: *BrowserView) bool {
-    self.performRedo();
-    return true;
-}
-
-/// Ctrl+L OPENS this pane's location entry and selects it, the way
-/// every browser and file manager does -- it does not toggle. Toggling
-/// meant the second press in a dual-pane window closed an entry the
-/// user was trying to reach, and left the other pane's entry standing
-/// open next to it. Escape is the way back to the breadcrumb.
-fn chordLocation(self: *BrowserView) bool {
-    if (self.peerView()) |peer| _ = peer.foldLocationFace();
-    self.showEntryFace();
-    return true;
-}
-
-fn chordSelectPattern(self: *BrowserView) bool {
-    self.showSelectPattern();
-    return true;
-}
-
-fn chordSelectAll(self: *BrowserView) bool {
-    self.selectPattern("*", false);
-    return true;
-}
-
-fn chordInvertSelection(self: *BrowserView) bool {
-    self.selectPattern("*", true);
-    return true;
-}
-
-/// Ctrl+F opens the search row by flipping the toolbar's Search
-/// toggle (one code path, one visible state). Already open, it only
-/// refocuses the entry -- same reasoning as Ctrl+L: a toggle-close
-/// here would shut a row the user was trying to reach. Escape and
-/// the toolbar button are the way back.
-fn chordSearch(self: *BrowserView) bool {
-    if (c.gtk_toggle_button_get_active(self.search_toggle) == 0) {
-        c.gtk_toggle_button_set_active(self.search_toggle, 1);
-    } else {
-        _ = c.gtk_widget_grab_focus(@ptrCast(@alignCast(self.search_entry)));
-    }
-    return true;
-}
-
-fn chordFilter(self: *BrowserView) bool {
-    self.toggleFilter();
-    return true;
-}
-
-fn chordFlat(self: *BrowserView) bool {
-    if (self.currentTab()) |tab| self.toggleFlat(tab);
-    return true;
-}
-
-fn chordBack(self: *BrowserView) bool {
-    const tab = self.currentTab() orelse return false;
-    self.goBack(tab);
-    return true;
-}
-
-fn chordForward(self: *BrowserView) bool {
-    const tab = self.currentTab() orelse return false;
-    self.goForward(tab);
-    return true;
-}
-
-fn chordUp(self: *BrowserView) bool {
-    const tab = self.currentTab() orelse return false;
-    self.goUp(tab);
-    return true;
-}
-
-/// Orthodox dual-pane verbs: the other browser pane in this sketerm
-/// tab is the implicit destination. With no peer the key is not ours.
-fn chordCopyPeer(self: *BrowserView) bool {
-    if (self.peerView() == null) return false;
-    self.sendToPeer(false, null);
-    return true;
-}
-
-fn chordMovePeer(self: *BrowserView) bool {
-    if (self.peerView() == null) return false;
-    self.sendToPeer(true, null);
     return true;
 }
 
@@ -982,13 +795,6 @@ fn chordTypeaheadReset(self: *BrowserView) bool {
     if (!self.typeaheadLive()) return false;
     self.typeaheadReset();
     return true;
-}
-
-/// Space previews the focused entry full-pane (preview.zig owns the
-/// overlay and its own Escape/arrow/Enter keys). Mid-word the space
-/// belongs to type-ahead instead.
-fn chordQuickLook(self: *BrowserView) bool {
-    return quickLookKey(self);
 }
 
 /// Capture- and bubble-phase entry point for Space. A stale type-ahead
@@ -1006,19 +812,6 @@ pub fn quickLookKey(self: *BrowserView) bool {
     return self.quickLookToggle();
 }
 
-/// The chords a picker (suppress_ops) never runs: everything that
-/// mutates files or types into the pane's shell. Compared by run
-/// pointer so the table itself stays untouched.
-fn chordIsFileOp(run: *const fn (*BrowserView) bool) bool {
-    const blocked = [_]*const fn (*BrowserView) bool{
-        &chordUndo,     &chordRedo,   &chordCut,    &chordPaste,
-        &chordTrash,    &chordDelete, &chordRename, &chordCopyPeer,
-        &chordMovePeer,
-    };
-    for (blocked) |b| if (run == b) return true;
-    return false;
-}
-
 pub fn onBrowserKey(
     _: *c.GtkEventControllerKey,
     keyval: c_uint,
@@ -1029,10 +822,12 @@ pub fn onBrowserKey(
     const self: *BrowserView = @ptrCast(@alignCast(user.?));
     const lower_pre: c_uint = c.gdk_keyval_to_lower(keyval);
     const mods = state & input.SIGNIFICANT_MODS;
+    if (commands.forKey(lower_pre, mods)) |cmd| {
+        if (commands.key(self, cmd)) return 1;
+    }
     for (browser_chords) |chord| {
         if (chord.keyval != lower_pre or chord.mods != mods) continue;
         const run = chord.run orelse continue;
-        if (self.picker) |pk| if (pk.suppress_ops and chordIsFileOp(run)) continue;
         if (run(self)) return 1;
     }
     // Type-ahead: plain printable keys jump to the first matching
@@ -1090,38 +885,22 @@ pub fn onUpClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     if (self.currentTab()) |t| self.goUp(t);
 }
 
-pub fn onNewTabClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(BrowserView, user);
-    if (self.currentTab()) |t| {
-        var buf: [4096]u8 = undefined;
-        if (t.root.path.len >= buf.len) return;
-        @memcpy(buf[0..t.root.path.len], t.root.path);
-        _ = self.newTab(t.hc.host, buf[0..t.root.path.len]);
-    } else {
+/// Another tab on the folder the current one shows.
+pub fn newTabHere(self: *BrowserView) void {
+    const tab = self.currentTab() orelse {
         _ = self.newTab(null, "/");
-    }
+        return;
+    };
+    var buf: [4096]u8 = undefined;
+    const path = tab.root.path;
+    if (path.len >= buf.len) return;
+    @memcpy(buf[0..path.len], path);
+    _ = self.newTab(tab.hc.host, buf[0..path.len]);
 }
 
 pub fn onTerminalClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(BrowserView, user);
-    const pane = self.pane orelse return;
-    pane.setBrowserVisible(false);
-}
-
-pub fn onCwdSyncClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(BrowserView, user);
-    const tab = self.currentTab() orelse return;
-    const pane = self.pane orelse return;
-    const cwd = pane.terminal.cwd orelse {
-        self.setStatus("the terminal session has not reported a directory yet");
-        return;
-    };
-    var buf: [4096]u8 = undefined;
-    if (cwd.len >= buf.len) return;
-    @memcpy(buf[0..cwd.len], cwd);
-    const raw: ?[]const u8 = if (pane.terminal.remote) |remote| remote.host else null;
-    const host = @import("../../filebrowser/paths.zig").browserHost(raw);
-    self.navigate(tab, host, buf[0..cwd.len]);
+    commands.run(self, .show_shell);
 }
 
 pub fn onHiddenToggled(btn: *c.GtkToggleButton, user: ?*anyopaque) callconv(.c) void {
@@ -1472,11 +1251,6 @@ fn onJumpRow(_: *c.GtkListBox, row: *c.GtkListBoxRow, user: ?*anyopaque) callcon
     jumpTo(@ptrCast(@alignCast(user.?)), c.gtk_list_box_row_get_index(row));
 }
 
-fn chordJump(self: *BrowserView) bool {
-    self.showFrecencyJump();
-    return true;
-}
-
 pub const PatternCtx = struct {
     allocator: std.mem.Allocator,
     view: *BrowserView,
@@ -1818,38 +1592,52 @@ test "navigation preserves a live statfs request for one late refresh" {
     try t.expectEqual(FreeNavigationState{ .req = 0, .dirty = false }, freeNavigationState(0, true));
 }
 
+/// One key the browser takes, against one platform's global table.
+/// `declared` is the action it may hide (`shadowedAction`).
+fn auditKey(bindings: []const input.Binding, other: []const input.Binding, keyval: c_uint, mods: c_uint, what: []const u8, declared: ?input.Action) !void {
+    if (input.matchBinding(bindings, keyval, mods)) |action| {
+        const allowed = declared orelse {
+            std.debug.print("browser key ({s}) silently shadows the global action {s}\n", .{ what, input.actionName(action) });
+            return error.UndeclaredBrowserChordShadow;
+        };
+        if (allowed != action) {
+            std.debug.print("browser key ({s}) declares a shadow of {s} but now shadows {s}\n", .{
+                what, input.actionName(allowed), input.actionName(action),
+            });
+            return error.BrowserChordShadowDrifted;
+        }
+    } else if (declared) |stale| {
+        // The platform tables diverge (macOS globals live on
+        // Command), so a key may shadow on one platform only —
+        // copy_screen sits on Ctrl+Shift+A on Linux and Cmd+Shift+A on
+        // macOS. A declaration is stale only when NEITHER table binds
+        // the key.
+        if (input.matchBinding(other, keyval, mods) == null) {
+            std.debug.print("browser key ({s}) still declares a shadow of {s}, which no longer binds it on any platform\n", .{
+                what, input.actionName(stale),
+            });
+            return error.StaleBrowserChordShadow;
+        }
+    }
+}
+
 fn expectBrowserChordShadowsDeclared(bindings: []const input.Binding, other: []const input.Binding) !void {
     // onBrowserKey runs in the bubble phase and returns 1 for every
-    // chord it claims, so anything in `browser_chords` is INVISIBLE
-    // to the global binding table while a browser face has focus.
-    // A shadow is therefore only allowed when the entry declares it.
+    // key it claims, so anything in the two tables is INVISIBLE to the
+    // global binding table while a browser face has focus. A shadow is
+    // therefore only allowed when it is declared.
+    for (browser_chords) |chord| try auditKey(bindings, other, chord.keyval, chord.mods, chord.what, null);
+    for (commands.keys()) |k| try auditKey(bindings, other, k.keyval, k.mods, @tagName(k.cmd), shadowedAction(k.cmd));
+}
+
+test "no listing chord takes a key a command already has" {
+    // The command keys are asked first, so the chord would be dead.
+    // Visual mode's Return and the marking keys are capture phase and
+    // free here; Space is a command that yields to type-ahead itself.
     for (browser_chords) |chord| {
-        const hit = input.matchBinding(bindings, chord.keyval, chord.mods);
-        if (hit) |action| {
-            const declared = chord.shadows orelse {
-                std.debug.print("browser chord ({s}) silently shadows the global action {s}\n", .{
-                    chord.what, input.actionName(action),
-                });
-                return error.UndeclaredBrowserChordShadow;
-            };
-            if (declared != action) {
-                std.debug.print("browser chord ({s}) declares a shadow of {s} but now shadows {s}\n", .{
-                    chord.what, input.actionName(declared), input.actionName(action),
-                });
-                return error.BrowserChordShadowDrifted;
-            }
-        } else if (chord.shadows) |stale| {
-            // The platform tables diverge (macOS globals live on
-            // Command), so a chord may shadow on one platform only —
-            // copy_screen sits on Ctrl+Shift+A on Linux and
-            // Cmd+Shift+A on macOS. A declaration is stale only when
-            // NEITHER table binds the chord.
-            if (input.matchBinding(other, chord.keyval, chord.mods) == null) {
-                std.debug.print("browser chord ({s}) still declares a shadow of {s}, which no longer binds it on any platform\n", .{
-                    chord.what, input.actionName(stale),
-                });
-                return error.StaleBrowserChordShadow;
-            }
+        if (commands.forKey(chord.keyval, chord.mods)) |cmd| {
+            std.debug.print("{s} is the key of {s} too\n", .{ chord.what, @tagName(cmd) });
+            return error.DeadBrowserChord;
         }
     }
 }
