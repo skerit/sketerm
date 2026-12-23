@@ -1719,6 +1719,24 @@ pub const AudioInfo = struct {
     running: bool = false,
 };
 
+/// The coding assistant that runs in a session, as it registered with the
+/// session's daemon (`mux/peermail.zig`).
+pub const SessionAssistant = struct {
+    /// The client name its server registered ("claude-code", "opencode").
+    app: []const u8 = "",
+    /// A `vocab.PeerState` by name: as an enum, a state added later would
+    /// cost an older client the whole reply.
+    state: []const u8 = "unknown",
+    alias: []const u8 = "",
+    /// What its user says it works on.
+    subject: []const u8 = "",
+    /// What it says itself that it is doing now.
+    note: []const u8 = "",
+    model: []const u8 = "",
+    /// How full its context is, 0..100.
+    context_pct: ?u8 = null,
+};
+
 pub const SessionInfo = struct {
     name: []const u8,
     /// Immutable spawn-time name retained as display/legacy metadata. It may
@@ -1751,6 +1769,10 @@ pub const SessionInfo = struct {
     argv: []const []const u8 = &.{},
     /// Wall ms it was created; 0 = unknown.
     started_ms: i64 = 0,
+    /// The name a person gave the session or its tab, else the one its
+    /// spawner did ("" = neither); `title` may be the running program's.
+    user_title: []const u8 = "",
+    assistant: ?SessionAssistant = null,
     /// The session child's pid ON THE DAEMON'S HOST (0 = unknown). For a
     /// string-command spawn this is the wrapping `/bin/sh`, not the app.
     pid: i32 = 0,

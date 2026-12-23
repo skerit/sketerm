@@ -32,6 +32,7 @@ const SessionInfo = dmod.SessionInfo;
 const RenameReq = dmod.RenameReq;
 const SessionOriginId = dmod.SessionOriginId;
 const daemon_control = @import("daemon_control.zig");
+const daemon_peers = @import("daemon_peers.zig");
 const PassedClient = daemon_control.PassedClient;
 const WORKER_META_BUF = daemon_control.WORKER_META_BUF;
 const runWorker = daemon_control.runWorker;
@@ -949,8 +950,12 @@ pub fn brokerAttach(self: *Daemon, cl: *Client, payload: []const u8) void {
 pub fn brokerList(self: *Daemon, cl: *Client) void {
     var infos: std.ArrayList(SessionInfo) = .empty;
     defer infos.deinit(self.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena_state.deinit();
+    // Best effort: a list without them beats no list.
+    const assistants = daemon_peers.sessionAssistants(self, arena_state.allocator()) catch &.{};
     const now = nowMs();
-    for (self.workers.items) |w| {
+    for (self.workers.items, 0..) |w, i| {
         if (w.dead or w.adopting) continue;
         infos.append(self.allocator, .{
             .name = w.name,
@@ -969,6 +974,8 @@ pub fn brokerList(self: *Daemon, cl: *Client) void {
             .program = if (w.program) |p| p else "",
             .argv = w.argv,
             .started_ms = w.started_ms,
+            .user_title = if (w.user_title) |t| t else "",
+            .assistant = if (i < assistants.len) assistants[i] else null,
             .pid = w.child_pid,
             .audio = w.audio,
             .audio_streams = w.audio_streams,

@@ -6427,6 +6427,7 @@ pub const Daemon = struct {
                 .program = s.listProgram(),
                 .argv = s.argv,
                 .started_ms = s.started_ms,
+                .user_title = s.peerTitle(),
                 .pid = s.childPid(),
                 .audio = self.sessionAudioRunning(s, null),
                 .audio_streams = audio_streams,

@@ -332,6 +332,19 @@ pub const PeerInfo = struct {
     work: ?PeerWork = null,
 };
 
+/// An assistant whose session runs, as `Store.present` lists it.
+pub const Present = struct {
+    address: []const u8,
+    /// Its server is connected; what only a server reports is unknown otherwise.
+    live: bool,
+    state: PeerState,
+    alias: []const u8,
+    subject: []const u8,
+    note: []const u8 = "",
+    model: []const u8 = "",
+    context_pct: ?u8 = null,
+};
+
 /// One federated host as this broker sees it.
 pub const HostInfo = struct {
     host: []const u8,
@@ -765,6 +778,9 @@ const Box = struct {
     client_pid: i32 = 0,
     /// Wall ms of the last hook report while no server was live; 0 = none.
     hook_ms: i64 = 0,
+    /// What its session last said it was doing, through its last server or
+    /// a hook since; only for an address without a live server.
+    last_state: PeerState = .unknown,
     /// What its live session runs besides its main turn (`setWork`).
     work: PeerWork = .{},
     /// Owned; what its own assistant says it is doing (`setNote`), "" =
@@ -891,6 +907,8 @@ const Peer = struct {
     active_ms: i64,
     /// Its reported context size (`peerwake.contextOf`).
     context_tokens: ?u64,
+    /// How full its context is (`contextPercent`).
+    context_pct: ?u8 = null,
     /// Owned; the live holder that refused its last explicit alias
     /// request (`SelfInfo.alias_refused`), "" = none.
     alias_refused: []u8 = &.{},
@@ -1401,6 +1419,7 @@ pub const Store = struct {
         const box = self.boxes.items[bi];
         box.last_seen_ms = now;
         box.client_pid = p.client_pid;
+        box.last_state = p.state;
         box.work = .{};
         self.clearNote(box);
         if (box.durable) return self.writeMeta(box);
@@ -1828,6 +1847,39 @@ pub const Store = struct {
         }
     }
 
+    /// Every assistant of this host whose session runs: the live peers, and
+    /// the addresses whose server is down while the session's hooks still
+    /// report (`PeerInfo.no_mcp`). Strings borrow the store; valid until its
+    /// next mutation.
+    pub fn present(self: *const Store, arena: std.mem.Allocator, now: i64) error{OutOfMemory}![]Present {
+        var out: std.ArrayList(Present) = .empty;
+        for (self.peers.items) |p| {
+            const box = self.boxOf(p.address);
+            try out.append(arena, .{
+                .address = p.address,
+                .live = true,
+                .state = p.state,
+                .alias = if (box) |b| b.alias else "",
+                .subject = if (box) |b| b.subject else "",
+                .note = if (box) |b| freshNote(b.note, b.note_ms, now) else "",
+                .model = p.model,
+                .context_pct = p.context_pct,
+            });
+        }
+        for (self.boxes.items) |b| {
+            if (!b.noMcp(now) or self.livePeer(b.address) != null) continue;
+            try out.append(arena, .{
+                .address = b.address,
+                .live = false,
+                // Its hooks report, so it is not gone, whatever it said last.
+                .state = if (b.last_state == .gone) .unknown else b.last_state,
+                .alias = b.alias,
+                .subject = b.subject,
+            });
+        }
+        return out.items;
+    }
+
     /// `conn`'s own registration view; null when it is not registered.
     pub fn selfInfo(self: *Store, arena: std.mem.Allocator, conn: u32) error{OutOfMemory}!?SelfInfo {
         const p = self.peerOf(conn) orelse return null;
@@ -1915,6 +1967,7 @@ pub const Store = struct {
                 const was = b.noMcp(now);
                 const ended = if (state) |s| s == .gone else false;
                 b.hook_ms = if (ended) 0 else now;
+                if (state) |s| b.last_state = s;
                 if (was != b.noMcp(now)) self.presence_dirty = true;
                 return b.address;
             }
@@ -3313,6 +3366,7 @@ pub const Store = struct {
         p.model = model;
         p.last_notification = note;
         p.context_tokens = peerwake.contextOf(req.facts);
+        p.context_pct = contextPercent(req.facts);
     }
 
     fn ensureBox(self: *Store, address: []const u8, durable: bool) error{OutOfMemory}!*Box {
@@ -3477,6 +3531,21 @@ fn linkOf(r: *const Route, reported: ?PeerLink) PeerLink {
         .up => reported orelse .up,
         .down, .unsupported => r.link,
     };
+}
+
+/// The `data/agents/facts.json` fact that says how full a context is.
+const CONTEXT_PERCENT_FACT = "context_used_percent";
+
+/// How full the context is by a registration's facts, 0..100; null when they do not say.
+fn contextPercent(facts: ?std.json.Value) ?u8 {
+    const f = facts orelse return null;
+    if (f != .object) return null;
+    const v: f64 = switch (f.object.get(CONTEXT_PERCENT_FACT) orelse return null) {
+        .integer => |i| @floatFromInt(i),
+        .float => |x| x,
+        else => return null,
+    };
+    return if (v >= 0) @intFromFloat(@round(@min(v, 100))) else null;
 }
 
 fn full(box: *const Box, text_len: usize) bool {
@@ -5583,6 +5652,79 @@ test "a session whose server is gone but whose hooks still report reads no_mcp, 
     const back = listedAt(s, a, "Zenit", late + 60) orelse return error.TestUnexpectedResult;
     try t.expect(back.live and !back.no_mcp);
     try t.expect(s.hookPresence(&.{4242}, .working, late + 70) == null);
+}
+
+test "the assistants present are the live ones, and those whose session outlives its server with what it last said" {
+    var rec = Rec.init();
+    defer rec.deinit();
+    var s = try Store.init(t.allocator, .{ .emit = rec.emit() });
+    defer s.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var zenit = regSlow("p-3fa9c2e1");
+    zenit.client_pid = 4242;
+    zenit.state = .working;
+    zenit.model = "Opus";
+    zenit.facts = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"context_used_percent\":41.6}", .{});
+    try s.register(1, zenit, 0);
+    try s.setSubject("p-3fa9c2e1", "the parser");
+    try s.setNote("p-3fa9c2e1", "writing tests", 10);
+    // 1. A live one says all there is to say; a stale note is none.
+    var got = try s.present(a, 20);
+    try t.expectEqual(@as(usize, 1), got.len);
+    try t.expect(got[0].live);
+    try t.expectEqual(PeerState.working, got[0].state);
+    try t.expectEqualStrings("the parser", got[0].subject);
+    try t.expectEqualStrings("writing tests", got[0].note);
+    try t.expectEqualStrings("Opus", got[0].model);
+    try t.expectEqual(@as(?u8, 42), got[0].context_pct);
+    try t.expectEqualStrings("", (try s.present(a, 10 + NOTE_STALE_MS + 1))[0].note);
+    // 2. Its server stops: gone, until a hook says that the session runs.
+    s.deregister(1, 100);
+    try t.expectEqual(@as(usize, 0), (try s.present(a, 110)).len);
+    _ = s.hookPresence(&.{4242}, null, 120);
+    got = try s.present(a, 130);
+    try t.expectEqual(@as(usize, 1), got.len);
+    try t.expect(!got[0].live);
+    try t.expectEqual(PeerState.working, got[0].state);
+    try t.expectEqualStrings("the parser", got[0].subject);
+    try t.expectEqualStrings("", got[0].note);
+    try t.expectEqual(@as(?u8, null), got[0].context_pct);
+    // 3. The hooks' later word counts, and their silence.
+    _ = s.hookPresence(&.{4242}, .waiting_user, 140);
+    try t.expectEqual(PeerState.waiting_user, (try s.present(a, 150))[0].state);
+    try t.expectEqual(@as(usize, 0), (try s.present(a, 140 + HOOK_FRESH_MS + 1)).len);
+    // 4. The session ended; the next one in its place has not said anything.
+    _ = s.hookPresence(&.{4242}, .gone, 160);
+    try t.expectEqual(@as(usize, 0), (try s.present(a, 170)).len);
+    _ = s.hookPresence(&.{4242}, null, 180);
+    try t.expectEqual(PeerState.unknown, (try s.present(a, 190))[0].state);
+    // 5. Back, its server is the only voice again.
+    zenit.state = .idle;
+    try s.register(2, zenit, 200);
+    got = try s.present(a, 210);
+    try t.expectEqual(@as(usize, 1), got.len);
+    try t.expect(got[0].live and got[0].state == .idle);
+}
+
+test "a context percentage is a whole number from 0 to 100, or unknown" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]struct { json: []const u8, want: ?u8 }{
+        .{ .json = "{\"context_used_percent\":14}", .want = 14 },
+        .{ .json = "{\"context_used_percent\":99.7}", .want = 100 },
+        .{ .json = "{\"context_used_percent\":131}", .want = 100 },
+        .{ .json = "{\"context_used_percent\":0}", .want = 0 },
+        .{ .json = "{\"context_used_percent\":-1}", .want = null },
+        .{ .json = "{\"context_used_percent\":\"14\"}", .want = null },
+        .{ .json = "{\"cost_usd\":1.5}", .want = null },
+        .{ .json = "[14]", .want = null },
+    }) |case| {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), case.json, .{});
+        try t.expectEqual(case.want, contextPercent(v));
+    }
+    try t.expectEqual(@as(?u8, null), contextPercent(null));
 }
 
 test "a link that is not up says why: its host line and its peers, with when it is dialed again; up clears it" {

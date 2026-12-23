@@ -96,6 +96,8 @@ const MUX_HELP =
     \\
 ;
 
+pub const SessionAssistant = mux_wire.SessionAssistant;
+
 pub const SessionInfo = struct {
     name: []const u8,
     origin_name: []const u8 = "",
@@ -122,6 +124,11 @@ pub const SessionInfo = struct {
     argv: []const []const u8 = &.{},
     /// Wall ms it was created; 0 = not known.
     started_ms: i64 = 0,
+    /// The name a person gave the session or its tab; "" = none, or an older
+    /// daemon.
+    user_title: []const u8 = "",
+    /// Null = none runs in it, or an older daemon.
+    assistant: ?SessionAssistant = null,
     /// An uncorked audio stream is playing right now (false from an
     /// older daemon) — how "what is making that sound?" gets answered.
     audio: bool = false,

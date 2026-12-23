@@ -34,6 +34,7 @@ const daemon_control = @import("daemon_control.zig");
 const platform = @import("../util/platform.zig");
 const agentsline = @import("../ipc/agentsline.zig");
 const peeraddr = @import("../ipc/peeraddr.zig");
+const peer_cli = @import("../ipc/peer_cli.zig");
 const sessname = @import("sessname.zig");
 const env = @import("../util/env.zig");
 const xdg = @import("../util/xdg.zig");
@@ -76,7 +77,13 @@ pub const State = struct {
 /// The `'S'` control payload, also the `session_meta` `peer` member.
 pub const SessionPeer = peermail.SessionPeer;
 
-const Told = struct { worker_pid: c.pid_t, json: []u8 };
+const Told = struct {
+    worker_pid: c.pid_t,
+    json: []u8,
+    /// Owned; the last `json` that named a peer while the current one names
+    /// none, "" = none: that peer may only have lost its server.
+    last: []u8 = &.{},
+};
 
 /// Load the durable mailboxes; a broker calls this before serving.
 pub fn start(d: *Daemon) void {
@@ -88,7 +95,7 @@ pub fn deinit(d: *Daemon) void {
     d.peers.links = null;
     if (d.peers.store) |*s| s.deinit();
     d.peers.store = null;
-    for (d.peers.told.items) |tl| d.allocator.free(tl.json);
+    for (d.peers.told.items) |tl| freeTold(d, tl);
     d.peers.told.deinit(d.allocator);
     freeSessionPeer(d);
     d.peers.reader.deinit();
@@ -556,8 +563,10 @@ fn remap(d: *Daemon, s: *peermail.Store) void {
         if (!w.tell(msg)) continue;
         const owned = d.allocator.dupe(u8, json) catch continue;
         if (ti) |k| {
-            d.allocator.free(d.peers.told.items[k].json);
-            d.peers.told.items[k].json = owned;
+            const tl = &d.peers.told.items[k];
+            if (sp.address.len == 0) std.mem.swap([]u8, &tl.json, &tl.last);
+            d.allocator.free(tl.json);
+            tl.json = owned;
         } else d.peers.told.append(d.allocator, .{ .worker_pid = w.pid, .json = owned }) catch d.allocator.free(owned);
     }
     // Forget workers that are gone.
@@ -571,9 +580,51 @@ fn remap(d: *Daemon, s: *peermail.Store) void {
             i += 1;
             continue;
         }
-        d.allocator.free(d.peers.told.items[i].json);
-        _ = d.peers.told.swapRemove(i);
+        freeTold(d, d.peers.told.swapRemove(i));
     }
+}
+
+fn freeTold(d: *Daemon, tl: Told) void {
+    d.allocator.free(tl.json);
+    d.allocator.free(tl.last);
+}
+
+/// The assistant in each worker's session, in the order of `d.workers`
+/// (null = none), by the peers `remap` last found in their process trees.
+/// Strings borrow the store or `arena`.
+pub fn sessionAssistants(d: *Daemon, arena: std.mem.Allocator) error{OutOfMemory}![]const ?wire.SessionAssistant {
+    const out = try arena.alloc(?wire.SessionAssistant, d.workers.items.len);
+    @memset(out, null);
+    const s = if (d.peers.store) |*st| st else return out;
+    if (d.peers.told.items.len == 0) return out;
+    var by_address: std.StringHashMapUnmanaged(peermail.Present) = .empty;
+    for (try s.present(arena, clock.wallMs())) |p| try by_address.put(arena, p.address, p);
+    for (d.workers.items, out) |w, *o| {
+        const tl = d.peers.told.items[toldIndex(d, w.pid) orelse continue];
+        const now = readTold(arena, tl.json);
+        const live = now.address.len > 0;
+        const sp = if (live) now else readTold(arena, tl.last);
+        // A program that only reads or sends mail (`sketerm peer`).
+        if (std.mem.eql(u8, sp.app, peer_cli.APP_DEFAULT)) continue;
+        const p = by_address.get(sp.address) orelse continue;
+        // A peer that left this session may live on in another one.
+        if (p.live != live) continue;
+        o.* = .{
+            .app = sp.app,
+            .state = @tagName(p.state),
+            .alias = p.alias,
+            .subject = p.subject,
+            .note = p.note,
+            .model = p.model,
+            .context_pct = p.context_pct,
+        };
+    }
+    return out;
+}
+
+/// What a worker was told, back as it was; no peer when there is nothing.
+fn readTold(arena: std.mem.Allocator, json: []const u8) SessionPeer {
+    return std.json.parseFromSliceLeaky(SessionPeer, arena, json, .{ .ignore_unknown_fields = true }) catch .{};
 }
 
 fn toldIndex(d: *Daemon, worker_pid: c.pid_t) ?usize {
@@ -874,4 +925,92 @@ test "a pane's peer is the nearest one in its process tree; a pane without one h
     // 4. A pane nothing runs in, and an unknown child pid, have none.
     try t.expectEqual(@as(?usize, null), peerInTree(&peers, 77, fakeParent));
     try t.expectEqual(@as(?usize, null), peerInTree(&peers, 0, fakeParent));
+}
+
+test "a session lists the assistant in its process tree, also once only its server is gone" {
+    const t = std.testing;
+    const a = t.allocator;
+    var empty: [0]u8 = .{};
+    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
+    defer broker.workers.deinit(a);
+    defer deinit(&broker);
+    broker.peers.store = try peermail.Store.init(a, .{ .emit = .{ .ctx = &broker, .func = emit } });
+    const s = &broker.peers.store.?;
+    var pairs: [2][2]c_int = undefined;
+    var workers: [2]Worker = undefined;
+    for (&pairs, &workers, 0..) |*pair, *w, i| {
+        try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(pair, 4096));
+        w.* = .{
+            .allocator = a,
+            .name = @constCast(if (i == 0) "pane" else "other"),
+            .origin_name = @constCast("s1-1"),
+            .origin_id = "30000000000000000000000000000003".*,
+            .pid = @intCast(9001 + i),
+            .control_fd = pair[0],
+            // This process stands for the pane's shell and all it runs.
+            .child_pid = if (i == 0) c.getpid() else 0,
+        };
+        try broker.workers.append(a, w);
+    }
+    defer for (pairs) |pair| for (pair) |fd| {
+        _ = c.close(fd);
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Nobody registered: nothing in either.
+    remap(&broker, s);
+    for (try sessionAssistants(&broker, arena)) |got| try t.expect(got == null);
+
+    // 2. A server under the pane's shell, at an address of its own choice.
+    const facts = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"context_used_percent\":61}", .{});
+    var req = peermail.RegisterReq{ .address = "n-0a1b2c3d", .durable = true, .app = "claude-code", .pid = c.getpid(), .client_pid = 4242, .state = .working, .model = "Opus", .facts = facts };
+    try s.register(7, req, clock.wallMs());
+    try s.setSubject("n-0a1b2c3d", "TCG");
+    try s.setNote("n-0a1b2c3d", "reading", clock.wallMs());
+    remap(&broker, s);
+    var got = try sessionAssistants(&broker, arena);
+    try t.expect(got[1] == null);
+    const live = got[0].?;
+    try t.expectEqualStrings("claude-code", live.app);
+    try t.expectEqualStrings("working", live.state);
+    try t.expectEqualStrings("TCG", live.subject);
+    try t.expectEqualStrings("reading", live.note);
+    try t.expectEqualStrings("Opus", live.model);
+    try t.expectEqual(@as(?u8, 61), live.context_pct);
+
+    // A mail program at the same place is no assistant.
+    req.app = "cli";
+    try s.register(7, req, clock.wallMs());
+    remap(&broker, s);
+    try t.expect((try sessionAssistants(&broker, arena))[0] == null);
+    req.app = "claude-code";
+    try s.register(7, req, clock.wallMs());
+    remap(&broker, s);
+
+    // 3. The server stops: no assistant, until its session's hook reports.
+    s.deregister(7, clock.wallMs());
+    remap(&broker, s);
+    try t.expect((try sessionAssistants(&broker, arena))[0] == null);
+    _ = s.hookPresence(&.{4242}, .waiting_user, clock.wallMs());
+    const alone = (try sessionAssistants(&broker, arena))[0].?;
+    try t.expectEqualStrings("claude-code", alone.app);
+    try t.expectEqualStrings("waiting_user", alone.state);
+    try t.expectEqualStrings("TCG", alone.subject);
+    try t.expectEqualStrings("", alone.note);
+    try t.expectEqual(@as(?u8, null), alone.context_pct);
+
+    // 4. The same address lives in the other session now: it left this one.
+    req.pid = 0;
+    try s.register(8, req, clock.wallMs());
+    remap(&broker, s);
+    try t.expect((try sessionAssistants(&broker, arena))[0] == null);
+
+    // 5. Its session ended for good.
+    s.deregister(8, clock.wallMs());
+    _ = s.hookPresence(&.{4242}, .gone, clock.wallMs());
+    remap(&broker, s);
+    got = try sessionAssistants(&broker, arena);
+    try t.expect(got[0] == null and got[1] == null);
 }
