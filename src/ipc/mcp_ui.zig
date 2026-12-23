@@ -251,16 +251,19 @@ pub const UiTransport = struct {
     }
 
     pub fn talkFor(self: *UiTransport, req: protocol.Request, timeout_ms: i64) IpcReply {
-        const deadline_ms = clock.nowMs() + @max(timeout_ms, 0);
-        switch (self.mode) {
-            .gui_socket => return self.directUntil(req, deadline_ms),
-            .none => return .{ .ok = false, .value = .null, .err = UI_NEEDS_TRANSPORT, .code = .unavailable },
-            .mux_relay, .auto => return self.relayUntil(req, deadline_ms),
-        }
+        const budget_ms = @max(timeout_ms, 0);
+        return switch (self.mode) {
+            .gui_socket => self.direct(req, budget_ms),
+            .none => .{ .ok = false, .value = .null, .err = UI_NEEDS_TRANSPORT, .code = .unavailable },
+            .mux_relay, .auto => self.relayUntil(req, clock.nowMs() + budget_ms),
+        };
     }
 
     pub fn directUntil(self: *UiTransport, req: protocol.Request, deadline_ms: i64) IpcReply {
-        const remain = deadline_ms - clock.nowMs();
+        return self.direct(req, deadline_ms - clock.nowMs());
+    }
+
+    pub fn direct(self: *UiTransport, req: protocol.Request, remain: i64) IpcReply {
         if (remain <= 0) return .{
             .ok = false,
             .value = .null,
@@ -303,10 +306,6 @@ pub const UiTransport = struct {
             .delivery = .uncertain_delivery,
         };
         return parsed;
-    }
-
-    pub fn direct(self: *UiTransport, req: protocol.Request, timeout_ms: i64) IpcReply {
-        return self.directUntil(req, clock.nowMs() + @max(timeout_ms, 0));
     }
 
     /// Validate and retain persistence identity before a live request can fail.
