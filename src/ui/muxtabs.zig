@@ -54,7 +54,7 @@ pub fn attachSessionByHost(self: *Window, name: []const u8, host: ?[]const u8) b
 pub fn focusPaneTab(self: *Window, pane: *Pane) void {
     if (winmod.tabPageForPane(self, pane)) |page| {
         c.adw_tab_view_set_selected_page(self.tab_view, page);
-        _ = c.gtk_widget_grab_focus(@ptrCast(pane.surface.area));
+        pane.grabFocus();
     }
     c.gtk_window_present(@ptrCast(self.app_window));
 }
@@ -232,7 +232,7 @@ pub fn focusOrAttachSession(self: *Window, name: []const u8) void {
         if (!std.mem.eql(u8, r.session, name)) continue;
         if (winmod.tabPageForPane(self, p)) |page| {
             c.adw_tab_view_set_selected_page(self.tab_view, page);
-            _ = c.gtk_widget_grab_focus(@ptrCast(p.surface.area));
+            p.grabFocus();
             return;
         }
     }

@@ -980,7 +980,7 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
             const win = ownerWindow(self, pane);
             if (winmod.tabPageForPane(win, pane)) |page| c.adw_tab_view_set_selected_page(win.tab_view, page);
             c.gtk_window_present(@ptrCast(win.app_window));
-            focusPaneFace(pane);
+            pane.focusFace();
             try ipc_protocol.writeOk(out, allocator, null, {});
         } else if (req.tab != null) {
             const ref = tabRefById(self, req.tab) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "no such tab");
@@ -1155,22 +1155,6 @@ fn onIpcAttachReady(_: ?*anyopaque, job: *muxtabs.AttachJob) void {
 // the one exhaustive switch below.
 
 const input = @import("input.zig");
-
-/// Put keyboard focus on `pane`, on whichever face it is actually
-/// showing: an editor/web/browser face hides the terminal GLArea, and a
-/// hidden widget cannot hold GTK focus. Shared by the `focus` command
-/// and the focus-derived action route, which is also the setup path for
-/// real seat-key automation.
-pub fn focusPaneFace(pane: *Pane) void {
-    if (pane.editorFaceVisible()) {
-        if (@import("editorview.zig").EditorView.fromPane(pane)) |ev| return ev.focusFace();
-    } else if (pane.webFaceVisible()) {
-        if (@import("webface.zig").WebFace.fromPane(pane)) |face| return face.focusFace();
-    } else if (pane.browserFaceVisible()) {
-        if (@import("browser.zig").BrowserView.fromPane(pane)) |view| return view.focusListing();
-    }
-    _ = c.gtk_widget_grab_focus(@ptrCast(pane.surface.area));
-}
 
 /// How the `action` command reaches a NAMED pane. The payload members
 /// carry the argument their explicit-target `Window` entry point needs,
@@ -1380,11 +1364,11 @@ fn runPaneAction(win: *Window, pane: *Pane, action: input.Action) !?[]const u8 {
             // its cwd, the palette's rows) should read the pane the
             // caller named, exactly as the keybind path reads the pane
             // the user is in.
-            focusPaneFace(pane);
+            pane.focusFace();
             winmod.dispatchAction(win, action);
         },
         .focus_derived => {
-            focusPaneFace(pane);
+            pane.focusFace();
             if (win.focusedPane() != pane)
                 return "this action acts on the focused pane and that pane cannot take focus (background tab, hidden behind a browser/editor/web face, or hidden by pane zoom); focus it first";
             winmod.dispatchAction(win, action);
@@ -1568,7 +1552,7 @@ fn webCmd(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList(u8), all
         // Show the face first: grabbing focus on the GLArea and then
         // hiding it behind the web face left nothing focused.
         pane.setWebVisible(true);
-        focusPaneFace(pane);
+        pane.focusFace();
         // Route first: the page must load on the right instance.
         if (route_spec) |spec| face.setRoute(spec) catch |e| return ipc_protocol.writeErr(out, allocator, .invalid_request, switch (e) {
             error.InvalidRoute => "route must be " ++ webroute.GRAMMAR,

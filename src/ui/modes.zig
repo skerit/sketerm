@@ -355,7 +355,7 @@ pub fn closeSearch(self: *Window) void {
         p.terminal.screen.setSearchHighlights(&.{});
         p.terminal.screen.search_active_idx = -1;
         p.terminal.screen.dirty = true;
-        if (!self.destroying) _ = c.gtk_widget_grab_focus(@ptrCast(p.surface.area));
+        if (!self.destroying) p.grabFocus();
     }
     self.search.pane = null;
     self.search.matches.clearRetainingCapacity();

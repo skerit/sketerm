@@ -923,6 +923,28 @@ pub const Pane = struct {
         return self.faces.browser.present();
     }
 
+    /// Put the keyboard in what the pane shows: the raised face, else
+    /// the terminal. A face hides the terminal's area, and a hidden
+    /// widget cannot hold the focus: aiming at that loses the keyboard.
+    pub fn focusFace(self: *Pane) void {
+        if (self.faces.raised()) |slot| return slot.grabFocus();
+        _ = c.gtk_widget_grab_focus(@ptrCast(self.surface.area));
+    }
+
+    /// `focusFace` for a pane that comes to the front, unless the
+    /// keyboard is somewhere in it already (a web page's address bar).
+    pub fn grabFocus(self: *Pane) void {
+        const mine = self.widget();
+        if (c.gtk_widget_get_root(mine)) |root| if (c.gtk_root_get_focus(root)) |focus| {
+            if (c.gtk_widget_is_visible(focus) != 0 and c.gtk_widget_is_ancestor(focus, mine) != 0) {
+                // Asked for again all the same: after a reparent GTK
+                // still has it here, and takes it away at the next frame.
+                return c.gtk_root_set_focus(root, focus);
+            }
+        };
+        self.focusFace();
+    }
+
     /// True while the browser face is the one showing.
     pub fn browserFaceVisible(self: *Pane) bool {
         return self.faces.browser.visible();
@@ -2491,7 +2513,7 @@ fn paneMenuPrePopup(ctx: ?*anyopaque, group: *c.GSimpleActionGroup, x: f64, y: f
 /// the bar would just trap focus on the (un-focusable) Box.
 fn onTitlebarClicked(_: *c.GtkGestureClick, n_press: c_int, _: f64, _: f64, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Pane, user);
-    @import("remotectl.zig").focusPaneFace(self);
+    self.focusFace();
     // Double-click → dispatch the menu's `set_pane_title` action
     // (same path as the right-click "Set Pane Title…" entry).
     if (n_press == 2) {

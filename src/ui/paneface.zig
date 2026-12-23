@@ -130,6 +130,15 @@ pub const Faces = struct {
         };
     }
 
+    /// The raised face; null while the terminal shows.
+    pub fn raised(self: *Faces) ?*Slot {
+        for ([_]Kind{ .browser, .editor, .panel, .web }) |kind| {
+            const s = self.slot(kind);
+            if (s.visible()) return s;
+        }
+        return null;
+    }
+
     pub fn hideAllBut(self: *const Faces, keep: Kind) void {
         if (keep != .browser) self.browser.hide();
         if (keep != .editor) self.editor.hide();

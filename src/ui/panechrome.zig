@@ -64,7 +64,7 @@ fn onDragEnd(gesture: *c.GtkGestureDrag, dx: f64, dy: f64, _: ?*anyopaque) callc
     second.set(null);
     first.set(dest);
     second.set(src);
-    remote.focusPaneFace(a);
+    a.focusFace();
     @import("winlayout.zig").verifyAllTabs(win);
 }
 

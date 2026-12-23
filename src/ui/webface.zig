@@ -2394,13 +2394,6 @@ pub const WebFace = struct {
         c.gtk_widget_set_hexpand(self.entry, 1);
         c.gtk_entry_set_placeholder_text(@ptrCast(self.entry), "Enter an address");
         _ = c.g_signal_connect_data(@ptrCast(self.entry), "activate", @ptrCast(&onEntryActivate), self, null, 0);
-        // `attach` already asks for the blank tab's address bar through
-        // focusCb, but a face built before its window is presented
-        // cannot take focus yet (grab_focus on an unmapped widget is a
-        // no-op) — the first `sketerm web` tab is exactly that case.
-        // Re-asking on map is the fix; the "still blank" test keeps it
-        // from stealing focus from a page later on.
-        _ = c.g_signal_connect_data(@ptrCast(self.entry), "map", @ptrCast(&onEntryMap), self, null, 0);
         self.track(self.entry);
         c.gtk_box_append(@ptrCast(bar), self.entry);
 
@@ -3697,17 +3690,6 @@ pub const WebFace = struct {
 
     fn onFindCloseClicked(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
         cast.userData(WebFace, user).closeFind();
-    }
-
-    /// A blank tab's address bar takes focus the moment it can.
-    fn onEntryMap(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
-        const self = cast.userData(WebFace, user);
-        if (self.widgets_dead) return;
-        // An observed page has an address (seeded right after
-        // attach); a focused bar would then refuse to show it.
-        if (self.observed) return;
-        if (self.url != null or self.pending_url != null) return;
-        _ = c.gtk_widget_grab_focus(self.entry);
     }
 
     fn onAreaMap(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {

@@ -444,9 +444,9 @@ pub const Window = struct {
     /// Set before deinit starts so lifecycle helpers do not enqueue GTK work
     /// carrying this Window beyond its final teardown.
     destroying: bool = false,
-    /// The first-run tour is considered at most once per window;
-    /// `present()` runs again on a quake reveal and a layout restore.
-    welcome_checked: bool = false,
+    /// `present()` ran before; it runs again on a quake reveal and a
+    /// layout restore.
+    shown_once: bool = false,
     /// Keep the page refs and source IDs reachable even if quit stops GLib.
     pending_page_detaches: ?*PendingPageDetach = null,
     /// Destroyed secondaries leave GTK's window list before their finalizer runs.
@@ -1383,15 +1383,18 @@ pub const Window = struct {
 
     pub fn present(self: *Window) void {
         c.gtk_window_present(@ptrCast(self.app_window));
+        // What follows is for the first time only, not for a quake
+        // reveal or a restore.
+        if (self.shown_once) return;
+        self.shown_once = true;
+        // A face that covered its terminal before the window was up has
+        // the focus only until the first frame, when GTK moves it out of
+        // the hidden terminal. Asked again now, it stays.
+        if (self.selectedTabPane()) |pane| pane.focusFace();
         // First-run tour, once per user. Deferred to an idle so the
-        // window is mapped before a dialog is attached to it, and
-        // guarded so a second present() (quake reveal, restore) cannot
-        // re-open it.
-        if (!self.welcome_checked) {
-            self.welcome_checked = true;
-            if (@import("welcome.zig").shouldShow())
-                _ = c.g_idle_add(@ptrCast(&welcomeIdle), @ptrCast(self));
-        }
+        // window is mapped before a dialog is attached to it.
+        if (@import("welcome.zig").shouldShow())
+            _ = c.g_idle_add(@ptrCast(&welcomeIdle), @ptrCast(self));
     }
 
     /// Open the welcome tour on demand, independent of first-run state.
@@ -2314,7 +2317,7 @@ pub const Window = struct {
         if (self.zoom.hidden.items.len == 0) return; // single pane — nothing to zoom
         self.zoom.pane = pane;
         termsinks_mod.titleFactChanged(self, pane, .zoom);
-        _ = c.gtk_widget_grab_focus(@ptrCast(pane.surface.area));
+        pane.grabFocus();
     }
 
     pub fn unzoomPane(self: *Window) void {
@@ -2326,7 +2329,7 @@ pub const Window = struct {
             c.g_object_unref(w);
         }
         self.zoom.hidden.clearRetainingCapacity();
-        if (!self.destroying) _ = c.gtk_widget_grab_focus(@ptrCast(pane.surface.area));
+        if (!self.destroying) pane.grabFocus();
     }
 
     /// Split whatever currently has keyboard focus. A no-op when focus
@@ -2436,9 +2439,8 @@ pub const Window = struct {
         c.gtk_gl_area_queue_render(@ptrCast(new_pane.surface.area));
         c.gtk_widget_queue_resize(@ptrCast(paned));
 
-        // focused_w is the pane's wrapper Box, which cannot take focus;
-        // the reparent dropped focus, so give it back to the GLArea.
-        _ = c.gtk_widget_grab_focus(@ptrCast(focused_pane.surface.area));
+        // The reparent dropped the focus, so give it back.
+        focused_pane.grabFocus();
     }
 
     pub fn closeCurrentTab(self: *Window) void {
@@ -2798,22 +2800,16 @@ pub const Window = struct {
             }
         }
         if (in_tab.items.len <= 1) return;
-        const focus = c.gtk_window_get_focus(@ptrCast(self.app_window));
-        var idx: usize = 0;
-        if (focus != null) {
-            for (in_tab.items, 0..) |p, i| {
-                if (focus == @as(*c.GtkWidget, @ptrCast(p.surface.area))) {
-                    idx = i;
-                    break;
-                }
-            }
-        }
+        const focused = self.focusedPane();
+        const idx = for (in_tab.items, 0..) |p, i| {
+            if (p == focused) break i;
+        } else 0;
         const n = in_tab.items.len;
         const next = switch (dir) {
             .next => (idx + 1) % n,
             .prev => (idx + n - 1) % n,
         };
-        _ = c.gtk_widget_grab_focus(@ptrCast(in_tab.items[next].surface.area));
+        in_tab.items[next].grabFocus();
     }
 
     /// Insert a new tab into self.tab_view, honouring the
@@ -3421,11 +3417,11 @@ pub const Window = struct {
         // subtree (model hint) — without this, focus can land on the
         // now-empty GtkPaned wrapper and keypresses go nowhere.
         if (focus_hint) |fp| {
-            _ = c.gtk_widget_grab_focus(@ptrCast(fp.surface.area));
+            fp.grabFocus();
         } else if (sibling) |sib| {
             for (self.panes.items) |p| {
                 if (widgetIsAncestor(@ptrCast(sib), @ptrCast(p.widget()))) {
-                    _ = c.gtk_widget_grab_focus(@ptrCast(p.surface.area));
+                    p.grabFocus();
                     break;
                 }
             }

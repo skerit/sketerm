@@ -617,7 +617,7 @@ pub fn onNotifyActivate(_: *c.GSimpleAction, param: ?*c.GVariant, _: ?*anyopaque
         // Not a bare grab_focus on the GLArea: a pane wearing a
         // browser/editor/web face keeps that area hidden, and a hidden
         // widget cannot hold GTK focus.
-        remotectl.focusPaneFace(slot.pane);
+        slot.pane.focusFace();
     }
     if (slot.want_report) {
         // Spec: OSC 99 ; i=<id> ; <button-or-empty>. id was sanitized
