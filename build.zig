@@ -805,6 +805,19 @@ pub fn build(b: *std.Build) void {
     const smoke_tree_step = b.step("smoke-tree", "Expanding/collapsing file-view tree rows keeps the scroll offset and the keyboard cursor (headless, no X)");
     smoke_tree_step.dependOn(&smoke_tree_run.step);
 
+    // File manager smoke — `zig build smoke-files`. Folder tabs, the last
+    // tab and the first window of `sketerm files` (src/smoke_files.zig).
+    const smoke_files_mod = dev.module(b, target, "src/smoke_files.zig");
+    configureSysDeps(b, smoke_files_mod, cbindings_mod);
+    smoke_files_mod.addImport("build_options", dev.glib_opts);
+    addVideo(b, smoke_files_mod);
+    const smoke_files = dev.executable(b, "sketerm-smoke-files", smoke_files_mod);
+    const smoke_files_run = b.addRunArtifact(smoke_files);
+    dev_bins.drive(smoke_files_run, &.{ dev_bins.gui, dev_bins.mux });
+    smoke_files_run.setCwd(b.path("."));
+    const smoke_files_step = b.step("smoke-files", "The file manager's folder tabs and windows open and close as an application's do (headless, no X)");
+    smoke_files_step.dependOn(&smoke_files_run.step);
+
     // Drag-out smoke — `zig build smoke-dragout`. File-browser entries
     // dragged onto a foreign-style receiver arrive as file:// URIs,
     // remote ones fetched into the staging cache on request, while

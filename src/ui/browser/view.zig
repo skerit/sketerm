@@ -72,6 +72,7 @@ const ThumbCtx = @import("preview.zig").ThumbCtx;
 const UndoOp = @import("types.zig").UndoOp;
 const colkeys = @import("../../filebrowser/colkeys.zig");
 const input = @import("../input.zig");
+const Window = @import("../window.zig").Window;
 const locbar = @import("locbar.zig");
 const mediacols = @import("mediacols.zig");
 const parseSpec = @import("../../filebrowser/paths.zig").parseSpec;
@@ -568,6 +569,9 @@ pub const BrowserView = struct {
     pub const duplicateTab = @import("tabs.zig").duplicateTab;
     pub const stashClosedTab = @import("tabs.zig").stashClosedTab;
     pub const reopenClosedTab = @import("tabs.zig").reopenClosedTab;
+    pub const refreshStrip = @import("tabs.zig").refreshStrip;
+    pub const stepTab = @import("tabs.zig").stepTab;
+    pub const showTabAt = @import("tabs.zig").showTabAt;
     pub const installTabConveniences = @import("tabs.zig").installTabConveniences;
     pub const installGridMiddleClick = @import("tabs.zig").installGridMiddleClick;
 
@@ -936,8 +940,6 @@ pub const BrowserView = struct {
         // Before the first tab: its host connection is the lent one.
         if (lender) |drain| self.adoptLender(drain);
         self.buildUi();
-        // The picker is one location, not a tab set.
-        c.gtk_notebook_set_show_tabs(self.notebook, 0);
         @import("places.zig").registerView(self);
         self.installViewMenu();
         self.installSelectionMenu();
@@ -1056,7 +1058,7 @@ pub const BrowserView = struct {
     /// `root_box` (the pane's wrapper box holds its only reference),
     /// so once the widgets are gone the pointer is dangling while the
     /// view itself lives on until the pane's deferred deinit.
-    pub fn ownerWindow(self: *BrowserView) ?*@import("../window.zig").Window {
+    pub fn ownerWindow(self: *BrowserView) ?*Window {
         if (self.widgets_dead) return null;
         return facehost.windowOf(self.root_box);
     }
@@ -1140,6 +1142,12 @@ pub const BrowserView = struct {
             if (c.gtk_widget_is_visible(focused) != 0) return;
         }
         self.focusListing();
+    }
+
+    /// Whether `widget` holds the window's keyboard focus.
+    pub fn focusIsOn(self: *BrowserView, widget: *c.GtkWidget) bool {
+        const root = c.gtk_widget_get_root(self.root_box) orelse return false;
+        return c.gtk_root_get_focus(root) == widget;
     }
 
     /// Select `path` (a full path on `hc`) in every tab of this view
@@ -1722,17 +1730,16 @@ pub const BrowserView = struct {
         // breadcrumb shows by default, Ctrl+L swaps to the entry.
         self.installLocationFace(bar, entry);
 
-        // The right end of the toolbar, in two halves: `cluster`
-        // collapses into the hamburger when the bar runs out of room,
-        // `keep` never does (search and the way back to the shell stay
-        // one click away at any width).
+        // The right end of the toolbar, in two halves: `cluster` goes
+        // when the bar runs out of room (the hamburger or the menu bar
+        // has its toggles too), `keep` never does: search and the way
+        // back to the shell stay one click away at any width.
         //
         // Dolphin's uncluttered-toolbar rule applies: only the
-        // constantly-used toggles stay as buttons; everything else
-        // lives in the always-visible hamburger menu.
+        // constantly-used toggles are buttons.
         const right = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 2);
         const cluster = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 2);
-        const places_btn = self.barToggle(cluster, "user-bookmarks-symbolic", "Places", "Places sidebar (bookmarks, recent, devices)", &onPlacesToggled);
+        const places_btn = self.barToggle(cluster, "sidebar-show-symbolic", "Places", "Places sidebar: bookmarks, recent folders, drives (F9)", &onPlacesToggled);
         const info_btn = self.barToggle(cluster, "sketerm-preview-pane-symbolic", "Information", "Information panel (preview, metadata)", &onPreviewToggled);
         self.info_toggle = @ptrCast(@alignCast(info_btn));
         c.gtk_box_append(@ptrCast(right), cluster);
@@ -1763,11 +1770,11 @@ pub const BrowserView = struct {
         _ = c.g_object_ref_sink(@ptrCast(hidden));
         _ = c.g_signal_connect_data(hidden, "toggled", @ptrCast(&onHiddenToggled), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
 
-        // The hamburger: always visible; its menu is a classic menu
-        // built fresh per open (Dolphin's shape -- Create New on top,
-        // check rows for the toggles, a View Mode submenu).
-        const burger = self.barButton(right, "open-menu-symbolic", "Menu", "Menu", &onBurgerClicked);
-        _ = burger;
+        // The hamburger, a classic menu built fresh per open. Not in
+        // the file manager's own windows: their menu bar holds every
+        // command (menubar.zig). The picker has no menu bar.
+        if (self.picker != null or !Window.filesIdentity())
+            _ = self.barButton(right, "open-menu-symbolic", "Menu", "Menu", &onBurgerClicked);
 
         c.gtk_box_append(@ptrCast(vbox), bar);
 
@@ -1933,7 +1940,7 @@ pub const BrowserView = struct {
         const self = cast.userData(BrowserView, ctx);
         for (self.tabs.items) |t| {
             if (t.page == page) {
-                self.closeTab(t);
+                @import("commands.zig").closeFolderTab(self, t);
                 return;
             }
         }
@@ -2012,7 +2019,7 @@ pub const BrowserView = struct {
         return 0;
     }
 
-    /// Should the tool cluster be in the hamburger right now? The
+    /// Should the tool cluster be hidden right now? The
     /// breadcrumb scroller's page size IS the width the toolbar has
     /// left over for the path, so that is the measure.
     /// @return null when the toolbar has never been laid out.
@@ -2031,9 +2038,9 @@ pub const BrowserView = struct {
         return page <= BAR_COLLAPSE_PX + back + 24;
     }
 
-    /// Collapse = hide the tool cluster; the hamburger menu carries
-    /// the same toggles as check rows, so nothing becomes unreachable
-    /// and no widget is reparented mid-layout.
+    /// Collapse = hide the tool cluster; the hamburger menu or the menu
+    /// bar carries the same toggles as check rows, so nothing becomes
+    /// unreachable and no widget is reparented mid-layout.
     fn setBarCollapsed(self: *BrowserView, on: bool) void {
         if (self.bar_collapsed == on) return;
         const cluster = self.right_cluster;
@@ -2114,7 +2121,7 @@ pub const BrowserView = struct {
         c.gtk_paned_set_position(@ptrCast(self.content_paned), self.sidebar_px);
         // Imported here rather than at file scope: the browser modules
         // are below the window in the dependency order.
-        const want = self.sidebar_open orelse @import("../window.zig").Window.filesIdentity();
+        const want = self.sidebar_open orelse Window.filesIdentity();
         if (want) c.gtk_toggle_button_set_active(self.places_toggle, 1);
         if (self.side_info) {
             c.gtk_widget_set_visible(self.side_card, 1);

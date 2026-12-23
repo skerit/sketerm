@@ -1029,7 +1029,7 @@ pub fn applyConfigChangeOpts(self: *Window, new_cfg: *const Config, opts: ApplyO
     self.setAlwaysOnTop(self.config.always_on_top);
     self.refreshOpaqueRegion();
     self.refreshBindings();
-    c.gtk_widget_set_visible(self.tab_bar, if (self.config.show_tab_bar) 1 else 0);
+    self.refreshTabRow();
     // The web store's daemon can move at reload; the client drops any
     // open connection when it does (src/ui/webstore.zig).
     @import("webstore.zig").setStoreSocket(self.config.web_store_socket);

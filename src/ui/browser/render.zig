@@ -173,6 +173,7 @@ pub fn renderTab(self: *BrowserView, tab: *BTab) void {
     // What an empty listing area MEANS, decided once and shown in both
     // places (the area itself and the status line) so they cannot
     // disagree.
+    const message_focused = self.focusIsOn(tab.empty_box);
     const state = applyListingState(tab);
 
     var count_buf: [560]u8 = undefined;
@@ -261,8 +262,12 @@ pub fn renderTab(self: *BrowserView, tab: *BTab) void {
     // A rebuild can have destroyed or hidden the focused widget (the
     // clicked row, most navigations); without focus INSIDE the face
     // every chord goes dead. Self-guarding: focus that legitimately
-    // sits elsewhere is left alone.
-    if (self.currentTab() == tab) self.refocusListingIfLost();
+    // sits elsewhere is left alone. The message of a listing that was
+    // still coming is not elsewhere: hiding it makes GTK pick another
+    // widget by itself, a tab label for one.
+    if (self.currentTab() == tab) {
+        if (message_focused) self.focusListing() else self.refocusListingIfLost();
+    }
 }
 
 fn applyPendingReveal(self: *BrowserView, tab: *BTab) void {
@@ -455,7 +460,7 @@ pub fn applyListingState(tab: *BTab) format.ListingState {
             c.gtk_label_set_text(tab.empty_title, copyZ(&title_buf, format.listingHeadline(state)));
             c.gtk_label_set_text(tab.empty_detail, copyZ(&detail_buf, switch (state) {
                 .no_matches => "Nothing matched this query.",
-                .empty => "This folder has no items. Hidden files may exist -- use the eye button to show them.",
+                .empty => "This folder has no items. Ctrl+H shows hidden files, if there are any.",
                 else => "",
             }));
         }

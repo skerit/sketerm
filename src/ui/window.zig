@@ -325,6 +325,8 @@ pub const Window = struct {
     /// can measure its chrome and drop the new-tab affordance.
     header_bar: *c.GtkWidget,
     new_tab_btn: *c.GtkWidget,
+    /// The tab overview's button; see `refreshTabRow`.
+    tab_btn: *c.GtkWidget,
     toolbar_view: *c.GtkWidget,
     /// Floats transient notices (upload finished/failed) over the grid.
     toast_overlay: *c.AdwToastOverlay,
@@ -569,7 +571,7 @@ pub const Window = struct {
         // "+" button in the header bar to create a new tab even when
         // there are no panes left to right-click on.
         const new_tab_btn = c.gtk_button_new_from_icon_name("list-add-symbolic");
-        c.gtk_widget_set_tooltip_text(new_tab_btn, "New Tab (Ctrl+Shift+T)");
+        c.gtk_widget_set_tooltip_text(new_tab_btn, if (files_identity) "New Tab (Ctrl+T)" else "New Tab (Ctrl+Shift+T)");
         c.gtk_actionable_set_action_name(@ptrCast(new_tab_btn), "win.new-tab");
         c.adw_header_bar_pack_start(@ptrCast(header_bar), new_tab_btn);
 
@@ -632,7 +634,9 @@ pub const Window = struct {
         const overview = c.adw_tab_overview_new();
         c.adw_tab_overview_set_view(@ptrCast(overview), @ptrCast(tab_view_w));
         c.adw_tab_overview_set_child(@ptrCast(overview), toolbar_view);
-        c.adw_tab_overview_set_enable_new_tab(@ptrCast(overview), 1);
+        // A new tab is a folder in the file manager, and the folder tabs
+        // are the browser's: they are not among these pages.
+        c.adw_tab_overview_set_enable_new_tab(@ptrCast(overview), @intFromBool(!files_identity));
         _ = c.g_signal_connect_data(overview, "create-tab", @ptrCast(&onOverviewCreateTab), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         _ = c.g_signal_connect_data(overview, "notify::open", @ptrCast(&onOverviewOpen), null, null, c.G_CONNECT_DEFAULT);
         const tab_btn = c.adw_tab_button_new();
@@ -705,6 +709,7 @@ pub const Window = struct {
             .tabbar = tabbar,
             .header_bar = header_bar,
             .new_tab_btn = new_tab_btn,
+            .tab_btn = tab_btn,
             .toolbar_view = @ptrCast(@alignCast(toolbar_view)),
             .toast_overlay = @ptrCast(@alignCast(toast_overlay)),
             .tab_forest = TabForest.init(allocator),
@@ -778,10 +783,8 @@ pub const Window = struct {
         // it) so the user's tab styling applies to our real `tab` nodes.
         tabbar_mod.loadTheme(self.tabbar, self.config.gtk_theme);
 
-        // Honour Config.show_tab_bar at startup. Default true matches
-        // the GTK widget default; users can hide via config or the
-        // toggle_tab_bar action at runtime.
-        if (!self.config.show_tab_bar) c.gtk_widget_set_visible(self.tab_bar, 0);
+        self.refreshTabRow();
+        if (files_identity) _ = c.g_signal_connect_data(tab_view_w, "notify::n-pages", @ptrCast(&onPageCount), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
 
         // Which daemon holds history/bookmarks (empty = resolve at
         // connect time). Set before any face can issue a store request.
@@ -1442,6 +1445,7 @@ pub const Window = struct {
     pub const paneDirtyCount = winfaces.paneDirtyCount;
     pub const openBrowserHere = winfaces.openBrowserHere;
     pub const newBrowserSplit = winfaces.newBrowserSplit;
+    pub const folderTabAction = winfaces.folderTabAction;
     pub const heirOf = winfaces.heirOf;
     pub const transferService = winfaces.transferService;
     pub const installBrowserHooks = winfaces.installBrowserHooks;
@@ -1450,9 +1454,13 @@ pub const Window = struct {
         _ = try self.spawnShellTab(title_opt, profile_name);
     }
 
-    /// The user's "New Tab" command (header and sidebar "+", the `new_tab` keybind): a browser owning the sidebar takes it, else a terminal tab.
+    /// The user's "New Tab" command (header and sidebar "+", the
+    /// `new_tab` keybind). A tab holds what the application is for: a
+    /// folder in the file manager, a page in the browser and where one
+    /// owns the sidebar, else a terminal.
     pub fn newTabCommand(self: *Window) !void {
-        if (self.newTabInBrowser()) return;
+        if (self.folderTabAction(.new_tab) or self.newTabInBrowser()) return;
+        if (web_identity) return self.newWebTabAt(null);
         try self.newTerminalTab();
     }
 
@@ -2056,7 +2064,7 @@ pub const Window = struct {
         const win = self.spawnSecondaryWindowHidden() orelse return error.WindowSpawnFailed;
         win.popup_window = true;
         c.gtk_window_set_transient_for(@ptrCast(win.app_window), @ptrCast(self.app_window));
-        c.gtk_widget_set_visible(win.tab_bar, 0);
+        win.refreshTabRow();
         c.gtk_widget_set_visible(win.new_tab_btn, 0);
         if (win.tab_sidebar) |sb| c.gtk_widget_set_visible(sb.root, 0);
         win.newWebTabForView(view, on, null, .window) catch |err| {
@@ -2446,6 +2454,22 @@ pub const Window = struct {
 
         // The reparent dropped the focus, so give it back.
         focused_pane.grabFocus();
+    }
+
+    /// Show the window's tab row and its overview button: as
+    /// `show_tab_bar` says and, in the file manager, from the second
+    /// tab on. A tab is a folder there and the browser has its own row
+    /// for those; a window tab is a terminal opened beside them.
+    pub fn refreshTabRow(self: *Window) void {
+        const needed = !self.popup_window and
+            (!files_identity or c.adw_tab_view_get_n_pages(self.tab_view) > 1);
+        c.gtk_widget_set_visible(self.tab_bar, @intFromBool(needed and self.config.show_tab_bar));
+        c.gtk_widget_set_visible(self.tab_btn, @intFromBool(needed));
+    }
+
+    fn onPageCount(_: *c.GObject, _: *c.GParamSpec, user: ?*anyopaque) callconv(.c) void {
+        const self = cast.userData(Window, user);
+        if (!windowEnding(self)) self.refreshTabRow();
     }
 
     pub fn closeCurrentTab(self: *Window) void {
@@ -3553,6 +3577,7 @@ pub const Window = struct {
 
 fn onShortcut(ctx: ?*anyopaque, action: @import("input.zig").Action) void {
     const self = cast.userData(Window, ctx);
+    if (self.folderTabAction(action)) return;
     switch (action) {
         // A browser owning the sidebar takes "new tab" for itself.
         .new_tab => self.newTabCommand() catch |err| logActionError("new_tab", err),
@@ -3891,14 +3916,6 @@ pub fn isDarkBg(bg: [4]f32) bool {
 /// and is the safety net when no pane has focus.
 fn onNewTabAction(_: *c.GSimpleAction, _: ?*c.GVariant, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Window, user);
-    if (files_identity) {
-        // The "+" of a file-manager window makes a browser tab (at the
-        // focused browser's location), not a terminal tab.
-        self.newBrowserTabFrom(self.focusedPane(), null) catch |err| {
-            std.debug.print("sketerm: new-tab action failed: {s}\n", .{@errorName(err)});
-        };
-        return;
-    }
     self.newTabCommand() catch |err| {
         std.debug.print("sketerm: new-tab action failed: {s}\n", .{@errorName(err)});
     };

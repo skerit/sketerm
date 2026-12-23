@@ -13,6 +13,8 @@ const file_transfers = @import("file_transfers.zig");
 const webgroup = @import("webgroup.zig");
 const Terminal = @import("../terminal.zig").Terminal;
 const files_entry = @import("../filebrowser/entry.zig");
+const browser_commands = @import("browser/commands.zig");
+const input = @import("input.zig");
 const logActionError = winmod.logActionError;
 const showToast = winmod.showToast;
 const tabPageForPane = winmod.tabPageForPane;
@@ -60,6 +62,45 @@ pub fn newBrowserTabFromReveal(self: *Window, origin: ?*Pane, spec: ?[]const u8,
     };
     self.installBrowserHooks(bv);
     if (reveal) |target| bv.queueReveal(target);
+}
+
+/// In the file manager's windows a tab is a folder, so the tab keys and
+/// the "+" button are about the folder tabs of the browser on screen.
+/// @return false when the window should handle `action` itself.
+pub fn folderTabAction(self: *Window, action: input.Action) bool {
+    if (!Window.filesIdentity()) return false;
+    switch (action) {
+        .new_tab, .new_browser_tab, .close_tab, .next_tab, .prev_tab, .restore_closed_tab, .duplicate_tab => {},
+        .goto_tab_1, .goto_tab_2, .goto_tab_3, .goto_tab_4, .goto_tab_5, .goto_tab_6, .goto_tab_7, .goto_tab_8, .goto_tab_9 => {},
+        else => return false,
+    }
+    const pane = self.selectedTabPane() orelse return false;
+    const bv = @import("browser.zig").BrowserView.fromPane(pane) orelse {
+        // A terminal opened beside the folders: its "New Tab" is still
+        // a folder, the rest is about the window's tabs.
+        if (action != .new_tab and action != .new_browser_tab) return false;
+        newBrowserTabAt(self, null) catch |err| logActionError("new_browser_tab", err);
+        return true;
+    };
+    if (!pane.browserFaceVisible()) switch (action) {
+        // Showing its shell: these bring the folders back, and the
+        // others must not change what is not on screen.
+        .new_tab, .new_browser_tab, .restore_closed_tab => pane.setBrowserVisible(true),
+        else => return false,
+    };
+    const several = bv.tabs.items.len > 1;
+    switch (action) {
+        .new_tab, .new_browser_tab => bv.newTabHere(),
+        .close_tab => browser_commands.run(bv, .close_tab),
+        .restore_closed_tab => bv.reopenClosedTab(),
+        .duplicate_tab => if (bv.currentTab()) |tab| bv.duplicateTab(tab),
+        // With one folder there is nothing to step through, but there
+        // may be terminals beside it.
+        .next_tab => if (several) bv.stepTab(1) else return false,
+        .prev_tab => if (several) bv.stepTab(-1) else return false,
+        else => if (several) bv.showTabAt(@intFromEnum(action) - @intFromEnum(input.Action.goto_tab_1)) else return false,
+    }
+    return true;
 }
 
 /// New tab whose pane wears the WEB face (src/ui/webface.zig): a

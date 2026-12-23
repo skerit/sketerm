@@ -1017,6 +1017,12 @@ pub const RowsReport = struct {
     render_us: u64 = 0,
     sort_us: u64 = 0,
     list_us: u64 = 0,
+    /// The pane's folder tabs, which one is `tab`, and whether their row
+    /// and the window's own tab row are on screen.
+    folders: usize = 0,
+    folder: usize = 0,
+    folder_row: bool = false,
+    window_row: bool = false,
     selected: []const []u8,
     rows: []RowGeometry,
 };
@@ -1040,6 +1046,10 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
         .selected = tab.selected.items,
         .rows = out[0..0],
     };
+    rep.folders = tab.view.tabs.items.len;
+    rep.folder = std.mem.indexOfScalar(*BTab, tab.view.tabs.items, tab) orelse 0;
+    rep.folder_row = c.gtk_notebook_get_show_tabs(tab.view.notebook) != 0;
+    if (tab.view.ownerWindow()) |win| rep.window_row = c.gtk_widget_get_visible(win.tab_bar) != 0;
     if (focusedItem(tab)) |f| {
         rep.focus = f.pos;
         rep.focus_path = f.data.path;

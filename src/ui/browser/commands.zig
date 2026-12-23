@@ -454,7 +454,7 @@ fn openWindow(self: *BrowserView, tab: ?*BTab) void {
 /// Close `tab`. The pane goes with its last folder tab in the file
 /// manager's own windows only: in a terminal window there is a shell
 /// under the browser, which this must not end.
-fn closeFolderTab(self: *BrowserView, tab: *BTab) void {
+pub fn closeFolderTab(self: *BrowserView, tab: *BTab) void {
     if (self.tabs.items.len > 1) return self.closeTab(tab);
     if (Window.filesIdentity()) return self.closePaneDeferred();
     self.setStatus("this pane's only folder tab; Close Pane closes the file browser");

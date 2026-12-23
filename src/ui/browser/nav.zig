@@ -203,6 +203,7 @@ pub fn newTab(self: *BrowserView, host: ?[]const u8, path: []const u8) ?*BTab {
     tab.tab_label = handle.label;
     self.installTabConveniences(tab, handle.box);
     self.tabhost.setCurrentPage(page.?);
+    self.refreshStrip();
     self.updateTabLabel(tab);
     self.openDir(tab, dir);
     // Render once now: the listing area then says "Listing..." (or the
@@ -262,6 +263,7 @@ pub fn closeTab(self: *BrowserView, tab: *BTab) void {
         }
     }
     tab.deinit();
+    self.refreshStrip();
     if (self.currentTab()) |t| {
         self.syncPathEntry(t);
         self.renderTab(t);
@@ -841,8 +843,9 @@ pub fn onBrowserKey(
     return 0;
 }
 
-/// The tab-tree action a browser-root CAPTURE controller runs for this
-/// key, ahead of the inner widgets whose own bindings would claim it.
+/// The tab action a browser-root CAPTURE controller runs for this key,
+/// ahead of the inner widgets whose own bindings would claim it (the
+/// folder tabs' GtkNotebook has Ctrl+Tab move the focus out of itself).
 /// @return null for every other key, and for one the browser's own
 /// chords or type-ahead own.
 pub fn treeChordAction(bindings: []const input.Binding, keyval: c_uint, state: c.GdkModifierType) ?input.Action {
@@ -850,6 +853,7 @@ pub fn treeChordAction(bindings: []const input.Binding, keyval: c_uint, state: c
     const a = input.matchWithDefaults(bindings, keyval, state) orelse return null;
     return switch (a) {
         .toggle_tab_sidebar, .tab_collapse, .tab_expand, .tab_tree_next, .tab_tree_prev => a,
+        .next_tab, .prev_tab => a,
         else => null,
     };
 }
@@ -885,8 +889,10 @@ pub fn onUpClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     if (self.currentTab()) |t| self.goUp(t);
 }
 
-/// Another tab on the folder the current one shows.
+/// Another tab on the folder the current one shows, with the keyboard
+/// in it: the "+" button that asked for it keeps the focus otherwise.
 pub fn newTabHere(self: *BrowserView) void {
+    defer self.focusListing();
     const tab = self.currentTab() orelse {
         _ = self.newTab(null, "/");
         return;
@@ -1687,16 +1693,18 @@ test "type-ahead takes any printable codepoint, not just ASCII" {
     try t.expect(!printableKey(0x110000));
 }
 
-test "the root capture forwards only tab-tree chords, never browser chords or type-ahead" {
+test "the root capture forwards only tab chords, never browser chords or type-ahead" {
     try std.testing.expect(hasBubbleChord(c.GDK_KEY_l, c.GDK_CONTROL_MASK));
     try std.testing.expect(!hasBubbleChord(c.GDK_KEY_Page_Up, c.GDK_CONTROL_MASK | c.GDK_ALT_MASK));
     try std.testing.expect(!hasBubbleChord(c.GDK_KEY_Up, 0));
     try std.testing.expect(isTypeaheadKey(c.GDK_KEY_a, 0));
     try std.testing.expect(isTypeaheadKey(c.GDK_KEY_A, c.GDK_SHIFT_MASK));
     try std.testing.expect(!isTypeaheadKey(c.GDK_KEY_a, c.GDK_CONTROL_MASK));
-    // GtkNotebook binds exactly these two; the capture must win them.
+    // GtkNotebook binds these four; the capture must win them.
     try std.testing.expectEqual(@as(?input.Action, .tab_tree_prev), treeChordAction(&.{}, c.GDK_KEY_Page_Up, c.GDK_CONTROL_MASK | c.GDK_ALT_MASK));
     try std.testing.expectEqual(@as(?input.Action, .tab_tree_next), treeChordAction(&.{}, c.GDK_KEY_Page_Down, c.GDK_CONTROL_MASK | c.GDK_ALT_MASK));
+    try std.testing.expectEqual(@as(?input.Action, .next_tab), treeChordAction(&.{}, c.GDK_KEY_Tab, c.GDK_CONTROL_MASK));
+    try std.testing.expectEqual(@as(?input.Action, .prev_tab), treeChordAction(&.{}, c.GDK_KEY_ISO_Left_Tab, c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK));
     // A pane binding that is not a tree action still bubbles.
     try std.testing.expectEqual(@as(?input.Action, null), treeChordAction(&.{}, c.GDK_KEY_Page_Up, c.GDK_CONTROL_MASK));
     // A tree action rebound onto a browser chord leaves it to the browser.

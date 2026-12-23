@@ -133,6 +133,24 @@ pub fn snapshotable(tab: *BTab) bool {
     return !tab.root.flat and !tab.root.collection and tab.root.archive.len == 0;
 }
 
+/// The tab row is there from the second folder on: with one, the window
+/// title and the location bar name it already. The picker is one
+/// location and never has a row.
+pub fn refreshStrip(self: *BrowserView) void {
+    c.gtk_notebook_set_show_tabs(self.notebook, @intFromBool(self.picker == null and self.tabs.items.len > 1));
+}
+
+/// Show the next (`by` = 1) or the previous (-1) tab, round the end.
+pub fn stepTab(self: *BrowserView, by: c_int) void {
+    const n = c.gtk_notebook_get_n_pages(self.notebook);
+    if (n > 0) c.gtk_notebook_set_current_page(self.notebook, @mod(c.gtk_notebook_get_current_page(self.notebook) + by, n));
+}
+
+/// Show the tab at `index`, if there is one.
+pub fn showTabAt(self: *BrowserView, index: usize) void {
+    if (index < self.tabs.items.len) c.gtk_notebook_set_current_page(self.notebook, @intCast(index));
+}
+
 /// Open a tab from a snapshot (same host, same history, same view
 /// state) and make it current.
 fn openFromState(self: *BrowserView, state: browser_model.TabState) ?*BTab {
