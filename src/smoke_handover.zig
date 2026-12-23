@@ -87,11 +87,15 @@ const Viewer = struct {
 
 const Listing = struct {
     daemon_pid: c.pid_t = 0,
-    sessions: []struct { name: []const u8 = "", pid: i32 = 0 } = &.{},
+    machine: struct { boot_ms: i64 = 0 } = .{},
+    sessions: []struct { name: []const u8 = "", pid: i32 = 0, argv: []const []const u8 = &.{}, started_ms: i64 = 0 } = &.{},
 };
 
-/// Child pid of every listed session called `a` / `b` (0 = not listed).
-fn listed(allocator: std.mem.Allocator, sock: []const u8, a: []const u8, b: []const u8) struct { a: i32, b: i32, daemon: c.pid_t } {
+/// What a broker lists of two sessions: their child pids (0 = not listed),
+/// and of the first when it was started and how many words its command has.
+const Found = struct { a: i32 = 0, b: i32 = 0, daemon: c.pid_t, boot_ms: i64, started_ms: i64 = 0, argc: usize = 0 };
+
+fn listed(allocator: std.mem.Allocator, sock: []const u8, a: []const u8, b: []const u8) Found {
     var conn = connect(allocator, sock);
     defer conn.deinit();
     conn.sendFrame(.list, "") catch fail("list send");
@@ -99,9 +103,13 @@ fn listed(allocator: std.mem.Allocator, sock: []const u8, a: []const u8, b: []co
     defer f.deinit(allocator);
     const parsed = std.json.parseFromSlice(Listing, allocator, f.payload, .{ .ignore_unknown_fields = true }) catch fail("list parse");
     defer parsed.deinit();
-    var out: @TypeOf(listed(allocator, sock, a, b)) = .{ .a = 0, .b = 0, .daemon = parsed.value.daemon_pid };
+    var out = Found{ .daemon = parsed.value.daemon_pid, .boot_ms = parsed.value.machine.boot_ms };
     for (parsed.value.sessions) |s| {
-        if (std.mem.eql(u8, s.name, a)) out.a = s.pid;
+        if (std.mem.eql(u8, s.name, a)) {
+            out.a = s.pid;
+            out.started_ms = s.started_ms;
+            out.argc = s.argv.len;
+        }
         if (std.mem.eql(u8, s.name, b)) out.b = s.pid;
     }
     return out;
@@ -111,12 +119,15 @@ fn alive(pid: i32) bool {
     return pid > 0 and c.kill(pid, 0) == 0;
 }
 
-/// A fresh broker must list both sessions with the SAME child pids.
-fn expectAdopted(allocator: std.mem.Allocator, sock: []const u8, broker: c.pid_t, shell_pid: i32, cat_pid: i32, comptime what: []const u8) void {
+/// A fresh broker must list both sessions as `before` had them: the SAME
+/// child pids, command and start, on a computer that did not restart.
+fn expectAdopted(allocator: std.mem.Allocator, sock: []const u8, broker: c.pid_t, before: Found, comptime what: []const u8) void {
     const l = listed(allocator, sock, "keep", "second");
     if (l.daemon != broker) fail(what ++ ": list not answered by the new broker");
-    if (l.a != shell_pid) fail(what ++ ": the shell session was not adopted (or is a different process)");
-    if (l.b != cat_pid) fail(what ++ ": the cat session was not adopted");
+    if (l.a != before.a) fail(what ++ ": the shell session was not adopted (or is a different process)");
+    if (l.b != before.b) fail(what ++ ": the cat session was not adopted");
+    if (l.argc != before.argc or l.started_ms != before.started_ms) fail(what ++ ": what the session was started with, or when, was lost");
+    if (l.boot_ms != before.boot_ms) fail(what ++ ": the computer reads as restarted");
 }
 
 pub fn run(allocator: std.mem.Allocator) void {
@@ -140,10 +151,11 @@ pub fn run(allocator: std.mem.Allocator) void {
     const holder = Viewer.attach(allocator, sock, "keep");
     defer holder.deinit();
     holder.expect("HVX=HV-STATE-91; echo ${HVX}Z\n", "HV-STATE-91Z", "shell state");
-    var pids = listed(allocator, sock, "keep", "second");
-    const shell_pid = pids.a;
-    const cat_pid = pids.b;
+    const before = listed(allocator, sock, "keep", "second");
+    const shell_pid = before.a;
+    const cat_pid = before.b;
     if (!alive(shell_pid) or !alive(cat_pid)) fail("session child pids not listed");
+    if (before.argc != 2 or before.started_ms == 0 or before.boot_ms == 0) fail("command, start or boot time not listed");
 
     // ── 1. graceful upgrade: hand over, then a new broker adopts ──
     {
@@ -161,7 +173,7 @@ pub fn run(allocator: std.mem.Allocator) void {
     if (!alive(shell_pid) or !alive(cat_pid)) fail("handover: a session died with its broker");
     holder.expect("echo ${HVX}Y\n", "HV-STATE-91Y", "handover: attached client while no broker runs");
     const b_pid = muxrig.forkBroker(RIG, sock);
-    expectAdopted(allocator, sock, b_pid, shell_pid, cat_pid, "handover");
+    expectAdopted(allocator, sock, b_pid, before, "handover");
     {
         const v = Viewer.attach(allocator, sock, "keep");
         defer v.deinit();
@@ -177,7 +189,7 @@ pub fn run(allocator: std.mem.Allocator) void {
     if (!alive(shell_pid) or !alive(cat_pid)) fail("sigkill: a session died with its broker");
     holder.expect("echo ${HVX}V\n", "HV-STATE-91V", "sigkill: attached client while no broker runs");
     const c_pid = muxrig.forkBroker(RIG, sock);
-    expectAdopted(allocator, sock, c_pid, shell_pid, cat_pid, "sigkill");
+    expectAdopted(allocator, sock, c_pid, before, "sigkill");
     {
         const v = Viewer.attach(allocator, sock, "keep");
         defer v.deinit();
@@ -196,8 +208,7 @@ pub fn run(allocator: std.mem.Allocator) void {
     var waited: usize = 0;
     while (waited < 250 and (alive(cat_pid) or listed(allocator, sock, "keep", "second").b != 0)) : (waited += 1) _ = c.usleep(20_000);
     if (alive(cat_pid)) fail("kill: adopted worker's session survived kill");
-    pids = listed(allocator, sock, "keep", "second");
-    if (pids.b != 0) fail("kill: adopted worker still listed");
+    if (listed(allocator, sock, "keep", "second").b != 0) fail("kill: adopted worker still listed");
     {
         var conn = client_mod.Conn.connect(allocator, sock) catch fail("shutdown connect");
         defer conn.deinit();

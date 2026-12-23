@@ -39,6 +39,7 @@ const pathz = @import("util/pathz.zig");
 const nowMs = @import("util/clock.zig").nowMs;
 const muxrig = @import("smoke/muxrig.zig");
 const client_mod = @import("mux/client.zig");
+const mux_cli = @import("ipc/mux_cli.zig");
 const attachprobe = @import("mux/attachprobe.zig");
 const Pool = @import("grid/style_pool.zig").Pool;
 
@@ -139,7 +140,17 @@ fn connect(allocator: std.mem.Allocator, sock: []const u8) client_mod.Conn {
     return client_mod.Conn.probe(allocator, raw) catch |err| fail("hello/welcome: {s}", .{@errorName(err)});
 }
 
-const Listed = struct { pid: i32 = 0, origin_id: [64]u8 = undefined, origin_len: usize = 0, daemon: c.pid_t = 0 };
+const Listed = struct {
+    pid: i32 = 0,
+    origin_id: [64]u8 = undefined,
+    origin_len: usize = 0,
+    daemon: c.pid_t = 0,
+    /// The reply tells of the computer, and of the session what it was
+    /// started with and when (`capabilities.machine_facts`).
+    machine: bool = false,
+    argc: usize = 0,
+    started_ms: i64 = 0,
+};
 
 /// The listing of `SESSION` (pid 0 when it is not listed) and the answering daemon's pid.
 fn listed(allocator: std.mem.Allocator, sock: []const u8) Listed {
@@ -155,6 +166,15 @@ fn listed(allocator: std.mem.Allocator, sock: []const u8) Listed {
     const parsed = std.json.parseFromSlice(Listing, allocator, f.payload, .{ .ignore_unknown_fields = true }) catch fail("list parse: {s}", .{f.payload});
     defer parsed.deinit();
     var out = Listed{ .daemon = parsed.value.daemon_pid };
+    // The structs every client reads the reply with, whichever build wrote it.
+    const client = std.json.parseFromSlice(mux_cli.Welcome, allocator, f.payload, .{ .ignore_unknown_fields = true }) catch fail("the client cannot read this list: {s}", .{f.payload});
+    defer client.deinit();
+    out.machine = client.value.machine != null;
+    if (out.machine != conn.caps.machine_facts) fail("machine_facts is advertised {} and the list has a machine {}", .{ conn.caps.machine_facts, out.machine });
+    for (client.value.sessions) |s| if (std.mem.eql(u8, s.name, SESSION)) {
+        out.argc = s.argv.len;
+        out.started_ms = s.started_ms;
+    };
     for (parsed.value.sessions) |s| {
         if (!std.mem.eql(u8, s.name, SESSION)) continue;
         out.pid = s.pid;
@@ -327,6 +347,7 @@ fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     step("{s} forward: this build's broker adopts the old worker", .{short});
     const head_pid = muxrig.execBroker(RIG, head_bin, w.sock());
     const l = adopted(allocator, w.sock(), head_pid, before);
+    if (!l.machine or l.argc != 0 or l.started_ms != 0) fail("this build's broker invents facts for an old worker, or tells none of its computer", .{});
     step("{s} forward: GUI attach to the adopted old worker", .{short});
     guiAttach(allocator, w.sock(), marker, 2, false);
     step("{s} forward: doctor attach probe", .{short});
@@ -345,6 +366,7 @@ fn reverse(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     step("{s} reverse: this build's broker + worker", .{short});
     const head_pid = muxrig.execBroker(RIG, head_bin, w.sock());
     const before = spawnShell(allocator, w.sock(), marker);
+    if (!before.machine or before.argc != 3 or before.started_ms == 0) fail("this build does not list what its session was started with", .{});
     step("{s} reverse: this build's broker hands over", .{short});
     handoverReply(allocator, w.sock());
     waitExit(head_pid, STEP_MS, "handover");

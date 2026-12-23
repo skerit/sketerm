@@ -25,6 +25,7 @@ const peerwake = @import("mux/peerwake.zig");
 const peerhold = @import("mux/peerhold.zig");
 const mcp_peer = @import("ipc/mcp_peer.zig");
 const muxclient = @import("mux/client.zig");
+const mux_cli = @import("ipc/mux_cli.zig");
 const nowMs = @import("util/clock.zig").nowMs;
 const atomicwrite = @import("util/atomicwrite.zig");
 const readfile = @import("util/readfile.zig");
@@ -414,6 +415,46 @@ fn awaitSubject(m: *Mcp, arena: std.mem.Allocator, address: []const u8, subject:
         _ = c.usleep(50_000);
     }
     fail(what ++ ": peer_list never showed the expected subject");
+}
+
+/// The list entry of the session called `name` on the rig's broker.
+fn listedSession(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []const u8, comptime what: []const u8) mux_cli.SessionInfo {
+    conn.sendFrame(.list, "") catch fail(what ++ ": list send");
+    const f = conn.recvExpectFor(&.{.welcome}, 10_000) catch fail(what ++ ": list reply");
+    defer f.deinit(conn.allocator);
+    const w = std.json.parseFromSliceLeaky(mux_cli.Welcome, arena, arena.dupe(u8, f.payload) catch fail("oom"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch fail(what ++ ": list parse");
+    for (w.sessions) |s| if (std.mem.eql(u8, s.name, name)) return s;
+    fail(what ++ ": the session is not listed");
+}
+
+/// Poll the list until `name` has an assistant in `state`; its entry.
+fn awaitAssistant(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []const u8, state: []const u8, comptime what: []const u8) mux_cli.SessionInfo {
+    const deadline = nowMs() + 10_000;
+    while (true) {
+        const s = listedSession(conn, arena, name, what);
+        if (s.assistant) |it| if (std.mem.eql(u8, it.state, state)) return s;
+        if (nowMs() > deadline) fail(what);
+        _ = c.usleep(50_000);
+    }
+}
+
+fn awaitNoAssistant(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []const u8, comptime what: []const u8) void {
+    const deadline = nowMs() + 10_000;
+    while (listedSession(conn, arena, name, what).assistant != null) {
+        if (nowMs() > deadline) fail(what);
+        _ = c.usleep(50_000);
+    }
+}
+
+/// The pid of a session's first process.
+fn sessionPid(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []const u8) i32 {
+    conn.sendFrame(.list, "") catch fail("list send");
+    const f = conn.recvExpectFor(&.{.welcome}, 10_000) catch fail("list reply");
+    defer f.deinit(conn.allocator);
+    const List = struct { sessions: []const struct { name: []const u8 = "", pid: i32 = 0 } = &.{} };
+    const l = std.json.parseFromSliceLeaky(List, arena, arena.dupe(u8, f.payload) catch fail("oom"), .{ .ignore_unknown_fields = true }) catch fail("list parse");
+    for (l.sessions) |s| if (std.mem.eql(u8, s.name, name) and s.pid > 0) return s.pid;
+    fail("no pid listed for the session");
 }
 
 pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const u8) void {
@@ -1056,7 +1097,7 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         };
         var conn = muxclient.Conn.connectProbed(allocator, sock_path) catch fail("45. connect to the rig broker");
         defer conn.deinit();
-        conn.sendJson(.spawn, .{ .name = "claude-work", .argv = [_][]const u8{ "/bin/sh", "-c", script }, .env = &env, .rows = @as(u16, 24), .cols = @as(u16, 100) }) catch fail("45. spawn send");
+        conn.sendJson(.spawn, .{ .name = "claude-work", .title = "TCG @ box", .argv = [_][]const u8{ "/bin/sh", "-c", script }, .env = &env, .rows = @as(u16, 24), .cols = @as(u16, 100) }) catch fail("45. spawn send");
         (conn.recvExpectFor(&.{.ok}, 10_000) catch fail("45. spawn ok")).deinit(allocator);
         var obs = stage.server(null, null);
         obs.initialize();
@@ -1076,10 +1117,27 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         };
         if (work.get("subagents").?.integer != 2 or work.get("shells").?.integer != 2 or work.get("monitors").?.integer != 1) fail("45. the counts read off the screen are wrong");
         contains(listText(&obs, arena, "45. text"), "  2 subagents, 2 shells, 1 monitor", "45. the text row names the work");
+        // 46. The session list names it too, by the process tree it runs in.
+        const s = awaitAssistant(&conn, arena, "claude-work", "unknown", "46. the assistant in its session");
+        const it = s.assistant.?;
+        if (!std.mem.eql(u8, it.app, agentpush.CLAUDE_CODE_CLIENT)) fail("46. the app is not the one that registered");
+        if (!std.mem.eql(u8, s.user_title, "TCG @ box") or !std.mem.eql(u8, it.subject, "TCG @ box")) fail("46. the title is not the session's and its assistant's subject");
+        if (!std.mem.eql(u8, it.alias, "tcg-box") or it.context_pct != null) fail("46. the alias, or a context nobody reported");
+        // 47. Its server dies (its exact pid) while its client runs: the
+        //     client's hook keeps the assistant listed, with what it does.
+        const row = listed(&obs, arena, it.alias, "47.") orelse fail("47. the peer is not listed");
+        if (c.kill(@intCast((row.get("pid") orelse fail("47. no pid")).integer), c.SIGKILL) != 0) fail("47. kill the server");
+        const client = sessionPid(&conn, arena, "claude-work");
+        const hook = std.fmt.allocPrint(arena, "'{{exe}}' mcp hook --parent {d} < '{s}'", .{ client, prompt_in }) catch fail("oom");
+        awaitNoAssistant(&conn, arena, "claude-work", "47. a server that is gone and no hook yet");
+        expectSilentOk(runInTree(arena, runs, exe, hook, "47. hook"), "47. hook");
+        const alone = awaitAssistant(&conn, arena, "claude-work", "working", "47. the assistant without its server").assistant.?;
+        if (!std.mem.eql(u8, alone.app, agentpush.CLAUDE_CODE_CLIENT) or !std.mem.eql(u8, alone.subject, "TCG @ box")) fail("47. the assistant lost its name or its subject with its server");
         conn.sendJson(.kill, .{ .name = "claude-work" }) catch fail("45. kill send");
         (conn.recvExpectFor(&.{.ok}, 10_000) catch fail("45. kill ok")).deinit(allocator);
         obs.closeStdinWait();
         std.debug.print("smoke: peers: a claude-code peer's subagents, shells and monitor read off its session's screen ok\n", .{});
+        std.debug.print("smoke: peers: a session lists its assistant, also while only its server is gone ok\n", .{});
     }
 
     dave.closeStdinWait();
