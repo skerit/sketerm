@@ -2228,7 +2228,7 @@ fn projectStage(
         \\set -e
         \\rm -rf {s}/proj && mkdir -p {s}/proj/src
         \\printf 'const std = @import("std");\n\npub fn main() void {{\n    hello();\n}}\n\nfn hello() void {{\n    _ = std;\n}}\n' > {s}/proj/src/main.zig
-        \\printf 'pub const NEEDLETOKEN = 1;\npub fn use() void {{\n    _ = NEEDLETOKEN;\n}}\n' > {s}/proj/src/other.zig
+        \\printf 'const e = "é"; pub const NEEDLETOKEN = 1;\npub fn use() void {{\n    _ = "é"; _ = NEEDLETOKEN;\n}}\n' > {s}/proj/src/other.zig
         \\cd {s}/proj
         \\git init -q -b main .
         \\git config user.email s@e && git config user.name s
@@ -2385,6 +2385,13 @@ fn projectStage(
         const freq2 = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{ppane}) catch return "fmt";
         const fresp2 = roundtrip(allocator, sock_path, freq2) orelse return "outline focus roundtrip";
         allocator.free(fresp2);
+        _ = app.waitIdle(300, 4_000);
+        // The hit left the caret at the start of its match, on whichever
+        // of the two lines was clicked: each has a two-byte letter before
+        // it, so a column counted in other units lands elsewhere.
+        app.typeText(null, "HITMARK") catch return "typing at the search hit failed";
+        if (!waitPaneText(allocator, sock_path, ppane, "HITMARKNEEDLETOKEN", 8_000)) return "a project-search hit did not put the caret on its match";
+        app.pressKey(null, "ctrl+z") catch return "undoing the search marker failed";
         _ = app.waitIdle(300, 4_000);
         const opened = toggleOutline(allocator, app, win_id);
         _ = app.waitVisualSettle(win_id, 400, 8_000, 0.002, null);

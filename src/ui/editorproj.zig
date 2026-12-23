@@ -817,9 +817,7 @@ fn onResultActivated(_: *c.GtkListBox, row: *c.GtkListBoxRow, user: ?*anyopaque)
     if (idx >= view.results.hits.items.len) return;
     const hit = view.results.hits.items[idx];
     const spec = view.results.fileSpec(hit.file);
-    // Column is a BYTE column from the editor's own engine, so it lands
-    // exactly on the match rather than on a re-guessed offset.
-    view.openSpecAtLineCol(spec, hit.line + 1, hit.col + 1);
+    view.openSpecAt(spec, .{ .at = .{ .line = hit.line, .character = hit.col }, .enc = .utf8 });
 }
 
 fn onSearchActivate(_: *c.GtkEntry, user: ?*anyopaque) callconv(.c) void {

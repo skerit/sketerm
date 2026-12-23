@@ -221,6 +221,14 @@ pub const Fence = struct {
     }
 };
 
+/// A place in a document, from 0. `enc` says what its `character`
+/// counts: null for the units of the document's language server, `.utf8`
+/// for bytes.
+pub const Place = struct {
+    at: lsp_pos.Position,
+    enc: ?lsp_pos.Encoding = null,
+};
+
 /// One open document tab. Models only — the shared GLArea renders
 /// whichever tab is active.
 pub const ETab = struct {
@@ -355,10 +363,9 @@ pub const ETab = struct {
     lsp: ?*editorlsp.TabState = null,
     /// Invalidates remote opens even when no TabState was bound yet.
     lsp_epoch: u64 = 0,
-    /// LSP position (0-based, in the server's encoding) to put the
-    /// caret on once the async load lands — a go-to-definition that
-    /// had to open the file first.
-    want_pos: ?lsp_pos.Position = null,
+    /// Where the caret goes once the async load lands: a jump that had
+    /// to open the file first.
+    want_pos: ?Place = null,
 
     // ---- project layer -----------------------------------------------
     //
@@ -2619,11 +2626,11 @@ pub const EditorView = struct {
         self.afterMove(tab);
     }
 
-    /// Open `spec` and put the caret on (line, col). Goes through the
-    /// ordinary tab machinery: an already-open file is focused rather
-    /// than opened twice, and a not-yet-loaded one gets its caret once
-    /// the async load lands.
-    pub fn openSpecAtLineCol(self: *EditorView, spec: []const u8, line: u32, col: u32) void {
+    /// Open `spec` with the caret at `place`. Goes through the ordinary
+    /// tab machinery: an already-open file is focused rather than opened
+    /// twice, and a not-yet-loaded one gets its caret once the async
+    /// load lands.
+    pub fn openSpecAt(self: *EditorView, spec: []const u8, place: Place) void {
         for (self.tabs.items) |t| {
             const ts = t.spec orelse continue;
             // specEql, not an exact compare: `local:/x` and `/x` name
@@ -2633,23 +2640,21 @@ pub const EditorView = struct {
             if (!specEql(ts, spec)) continue;
             self.tabhost.setCurrentPage(t.page);
             self.active = t;
-            self.applyWantPos(t, .{ .line = line, .character = col });
+            self.applyWantPos(t, place);
             return;
         }
         const tab = self.newTab(spec) orelse return;
-        tab.want_pos = .{ .line = line, .character = col };
+        tab.want_pos = place;
     }
 
-    /// Put the caret on an LSP position. `character` is in the server's
-    /// negotiated encoding, so it goes through the position mapper
-    /// rather than being treated as a byte column.
-    pub fn applyWantPos(self: *EditorView, tab: *ETab, p: lsp_pos.Position) void {
-        const enc: lsp_pos.Encoding = blk: {
+    /// Put the caret at `place`.
+    pub fn applyWantPos(self: *EditorView, tab: *ETab, place: Place) void {
+        const enc: lsp_pos.Encoding = place.enc orelse blk: {
             const st = tab.lsp orelse break :blk .utf16;
             const cn = st.conn orelse break :blk .utf16;
             break :blk cn.sess.caps.encoding;
         };
-        const off = lsp_pos.positionToOffset(&tab.doc.rope, p, enc);
+        const off = lsp_pos.positionToOffset(&tab.doc.rope, place.at, enc);
         tab.sels.keepPrimaryOnly();
         if (tab.sels.sels.items.len == 0) {
             tab.sels.sels.append(self.allocator, Selection.caret(off)) catch return;

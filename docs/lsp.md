@@ -347,7 +347,7 @@ filter on typed characters. Completion documentation is fetched lazily
 with `completionItem/resolve` for the selected row only.
 
 **Navigation results** open in the **same** editor face as a tab, through
-`EditorView.openSpecAtLineCol`, which reuses the ordinary tab machinery:
+`EditorView.openSpecAt`, which reuses the ordinary tab machinery:
 a file that is already open is focused rather than opened twice, and a
 file that still has to load gets its caret placed once the async load
 lands. A single result jumps straight there; several open the list.

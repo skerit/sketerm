@@ -1726,7 +1726,7 @@ pub const Manager = struct {
     /// carries the "restore this caret once the async load lands"
     /// machinery a jump needs.
     fn openLocation(self: *Manager, spec: []const u8, line: u32, col: u32) void {
-        self.view.openSpecAtLineCol(spec, line, col);
+        self.view.openSpecAt(spec, .{ .at = .{ .line = line, .character = col } });
     }
 
     // ---- symbols -----------------------------------------------------------
@@ -2106,7 +2106,7 @@ pub const Manager = struct {
             return;
         }
         defer self.alloc.free(spec);
-        self.view.openSpecAtLineCol(spec, 0, 0);
+        self.view.openSpecAt(spec, .{ .at = .{ .line = 0, .character = 0 } });
         const tab = self.view.tabForSpec(spec) orelse {
             out.skipped += 1;
             return;
