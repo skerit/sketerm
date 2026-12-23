@@ -594,14 +594,28 @@ fn emptyStage(app: *appdrive.App) ?[]const u8 {
     return null;
 }
 
+/// Whether the rows on screen are the ones the scroll offset asks for: it
+/// moves at once, the rows with the next frame.
+fn rowsFollow(l: Listing) bool {
+    const row_height = l.upper / @as(f64, @floatFromInt(l.n_items));
+    return @abs(l.scroll / row_height - @as(f64, @floatFromInt(l.rows[0].pos))) < 2;
+}
+
 fn scrollDown(app: *appdrive.App, x: f64, y: f64, min_scroll: f64) bool {
     var i: u32 = 0;
     while (i < 12) : (i += 1) {
         app.scroll(g_win, x, y, 0, 3) catch return false;
-        pumpFor(app, 250);
-        const s = rows(app, "scrolling") orelse return false;
-        defer s.deinit();
-        if (s.value.listing.scroll >= min_scroll) return true;
+        const t0 = clock.nowMs();
+        while (true) {
+            pumpFor(app, 250);
+            const s = rows(app, "scrolling") orelse return false;
+            defer s.deinit();
+            if (rowsFollow(s.value.listing)) {
+                if (s.value.listing.scroll >= min_scroll) return true;
+                break;
+            }
+            if (clock.nowMs() - t0 > 10_000) return false;
+        }
     }
     return false;
 }
