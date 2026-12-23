@@ -42,6 +42,12 @@ pub const Slot = struct {
     /// Put GTK focus inside the face. Called whenever it becomes the
     /// visible one.
     focus: ?*const fn (*anyopaque) void = null,
+    /// Show the face's content `delta` steps larger; `reset` goes back
+    /// to its normal size and wins over `delta`. Null when it has one
+    /// size only. Set after the attach, like `search`.
+    zoom: ?*const fn (*anyopaque, delta: i32, reset: bool) void = null,
+    /// Open the face's own search. Null when nothing in it searches.
+    search: ?*const fn (*anyopaque) void = null,
 
     pub fn present(self: *const Slot) bool {
         return self.widget != null;

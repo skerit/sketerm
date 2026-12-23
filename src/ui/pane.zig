@@ -227,13 +227,6 @@ pub const Pane = struct {
     /// `severFaces`); a face's fd watch or helper must never outlive
     /// the pane.
     faces: paneface.Faces = .{},
-    /// Font-zoom hook for the editor face: font_inc/font_dec/
-    /// font_reset (and Ctrl+wheel routed via Window) land here while
-    /// that face is visible. delta is in points; reset=true returns to
-    /// the prefs-resolved size and wins over delta. Set by the face
-    /// AFTER attachEditor (not part of the shared five-pointer
-    /// contract); cleared by detachEditor.
-    editor_zoom: ?*const fn (*anyopaque, delta: i32, reset: bool) void = null,
     /// Which face the editor displaced when it was last raised, so
     /// hiding it again returns there instead of always falling through
     /// to the terminal ("Edit in Sketerm Editor" from the browser's
@@ -647,21 +640,23 @@ pub const Pane = struct {
         return self.editorFaceVisible() or self.browserFaceVisible() or self.webFaceVisible();
     }
 
-    /// Route a font-zoom request (font_inc/font_dec/font_reset) to the
-    /// VISIBLE face. The single dispatch point for per-face zoom — the
-    /// browser/web faces join here when they grow a zoom hook.
-    /// @return true when a non-terminal face consumed it, so the caller
-    /// must leave the terminal surface's font size alone.
+    /// Send a font size request to the face in front.
+    /// @return true when a face covers the terminal, whose font must
+    ///         then stay as it is, also when that face has one size.
     pub fn faceZoom(self: *Pane, delta: i32, reset: bool) bool {
-        if (self.editorFaceVisible()) {
-            if (self.editor_zoom) |zoom| {
-                if (self.faces.editor.ctx) |ctx| {
-                    zoom(ctx, delta, reset);
-                    return true;
-                }
-            }
-        }
-        return false;
+        const face = self.faces.raised() orelse return false;
+        if (face.zoom) |zoom| zoom(face.ctx.?, delta, reset);
+        return true;
+    }
+
+    /// Open the search of the face in front.
+    /// @return null while the terminal shows, false for a face that has
+    ///         nothing to search.
+    pub fn faceSearch(self: *Pane) ?bool {
+        const face = self.faces.raised() orelse return null;
+        const search = face.search orelse return false;
+        search(face.ctx.?);
+        return true;
     }
 
     /// Wired into input.zig's autohide_set. Lets onKeyPressed flip
@@ -1065,7 +1060,6 @@ pub const Pane = struct {
     /// of detachBrowser.
     pub fn detachEditor(self: *Pane) void {
         const old = self.faces.editor.take();
-        self.editor_zoom = null;
         self.editor_prev_face = .terminal;
         self.clearFaceTitle();
         old.teardown(self.widgets_dead, self.wrapper_box, self.offload_widget);

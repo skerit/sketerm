@@ -105,7 +105,7 @@ There is a preferences dialog (`Ctrl+,`), an annotated
 | `Ctrl+Shift+Left` / `Right` | Move focus between panes |
 | `Ctrl+Shift+P` | Command palette |
 | `Ctrl+Shift+Y` | Computers and Sessions |
-| `Ctrl+Shift+F` | Search scrollback |
+| `Ctrl+Shift+F` | Search what the pane shows: scrollback, web page, folder or document |
 | `Ctrl+Shift+E` | Hint mode |
 | `Ctrl+Shift+Up` / `Down` | Previous / next prompt |
 | `Ctrl+Shift+Alt+B` | Tab sidebar |

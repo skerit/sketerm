@@ -870,7 +870,8 @@ pub const EditorView = struct {
 
         self.buildUi();
         pane.attachEditor(self.root_box, @ptrCast(self), prepareDestroyCb, destroyCb, focusCb);
-        pane.editor_zoom = zoomCb;
+        pane.faces.editor.zoom = zoomCb;
+        pane.faces.editor.search = searchCb;
         // The face is in the widget tree now, so ownerWindow() (and
         // therefore the config) resolves.
         self.syncConfig();
@@ -1638,8 +1639,12 @@ pub const EditorView = struct {
         return cfg.disable_mousewheel_zoom;
     }
 
-    /// Pane face-zoom hook (font_inc/font_dec/font_reset while this
-    /// face is visible). reset wins over delta.
+    /// `paneface.Slot.search`.
+    fn searchCb(ctx: *anyopaque) void {
+        editorfind.open(@ptrCast(@alignCast(ctx)), false);
+    }
+
+    /// `paneface.Slot.zoom`, in points.
     fn zoomCb(ctx: *anyopaque, delta: i32, reset: bool) void {
         const self: *EditorView = @ptrCast(@alignCast(ctx));
         if (reset) {

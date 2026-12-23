@@ -337,6 +337,11 @@ fn openSearch(self: *BrowserView) void {
     }
 }
 
+/// `paneface.Slot.search`.
+pub fn searchCb(ctx: *anyopaque) void {
+    openSearch(@ptrCast(@alignCast(ctx)));
+}
+
 /// OPEN this pane's location entry and select it, the way every
 /// browser and file manager does -- it does not toggle. Toggling meant
 /// the second press in a dual-pane window closed an entry the user was

@@ -133,6 +133,8 @@ pub const Group = struct {
             allocator.destroy(self);
             return error.PaneHasNoWrapper;
         }
+        pane.faces.web.zoom = zoomCb;
+        pane.faces.web.search = searchCb;
         return self;
     }
 
@@ -459,6 +461,20 @@ pub const Group = struct {
         const self: *Group = @ptrCast(@alignCast(ctx));
         const face = self.active() orelse return;
         face.focusFace();
+    }
+
+    /// `paneface.Slot.zoom`, a step being Chromium's own.
+    fn zoomCb(ctx: *anyopaque, delta: i32, reset: bool) void {
+        const self: *Group = @ptrCast(@alignCast(ctx));
+        const face = self.active() orelse return;
+        if (reset) face.zoomReset() else face.zoomStep(delta);
+    }
+
+    /// `paneface.Slot.search`.
+    fn searchCb(ctx: *anyopaque) void {
+        const self: *Group = @ptrCast(@alignCast(ctx));
+        const face = self.active() orelse return;
+        face.openFind();
     }
 
     // ---- TabHost callbacks -------------------------------------------

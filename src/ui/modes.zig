@@ -324,9 +324,14 @@ pub fn openPathInEditor(self: *Window, pane: *Pane, text: []const u8) bool {
     return true;
 }
 
-/// Open the scrollback search bar against the focused pane.
+/// Open the search of what the focused pane shows: the find bar of the
+/// face in front, or this window's scrollback search bar.
 pub fn openSearch(self: *Window) void {
     const pane = self.focusedPane() orelse return;
+    if (pane.faceSearch()) |found| {
+        if (!found) winmod.showToast(self, "This panel has no search.");
+        return;
+    }
     self.search.pane = pane;
     if (self.search.bar) |w| c.gtk_widget_set_visible(w, 1);
     if (self.search.entry) |w| {

@@ -923,6 +923,8 @@ pub const BrowserView = struct {
         // cluster, and the sidebar toggle below renders places.
         self.applyChromeState();
         pane.attachBrowser(self.root_box, @ptrCast(self), prepareDestroyCb, destroyCb, focusCb);
+        pane.faces.browser.zoom = @import("views.zig").zoomCb;
+        pane.faces.browser.search = @import("commands.zig").searchCb;
 
         self.openStartSpec(start_spec);
         // The face is already showing (attachBrowser raised it) but had

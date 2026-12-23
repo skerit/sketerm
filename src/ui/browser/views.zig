@@ -374,6 +374,13 @@ pub fn zoomBy(self: *BrowserView, delta: i32) void {
     self.renderTab(tab);
 }
 
+/// `paneface.Slot.zoom`.
+pub fn zoomCb(ctx: *anyopaque, delta: i32, reset: bool) void {
+    const self: *BrowserView = @ptrCast(@alignCast(ctx));
+    const tab = self.currentTab() orelse return;
+    zoomBy(self, if (reset) @as(i32, DEFAULT_ZOOM) - tab.vs.zoom else delta);
+}
+
 /// Ctrl+wheel zoom. Installed in the CAPTURE phase so the scrolled
 /// window never sees the event first; a plain wheel still scrolls.
 pub fn onZoomScroll(ctrl: *c.GtkEventControllerScroll, _: f64, dy: f64, user: ?*anyopaque) callconv(.c) c.gboolean {
