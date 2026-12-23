@@ -4293,7 +4293,7 @@ fn assistantLocalTermStage(allocator: std.mem.Allocator, app: *appdrive.App, soc
 
     closeAddedPanes(allocator, sock_path, app, keep_ids[0..keep_n]);
     // The agent outlives its server: stop it, or its session lingers in
-    // every later stage's Session Overview.
+    // every later stage's "Computers and Sessions".
     {
         var close_buf: [128]u8 = undefined;
         const close_args = std.fmt.bufPrint(&close_buf, "{{\"agent\":\"{s}\"}}", .{agent}) catch return "agent_close args";
@@ -4696,7 +4696,7 @@ fn assistantNamedWebStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     // Let a poll find the engine (3 s tick) before a list is built.
     pumpFor(app, 4_000);
 
-    // The Session Overview lists it too, and its Watch opens the same tab.
+    // "Computers and Sessions" lists it too, and its Watch opens the same tab.
     {
         var before: [32]u32 = undefined;
         var before_n: usize = 0;
@@ -4704,7 +4704,7 @@ fn assistantNamedWebStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
             before[before_n] = w.id;
             before_n += 1;
         };
-        const r = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"app_windows\"}\n") orelse return "opening the Session Overview failed";
+        const r = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"app_windows\"}\n") orelse return "opening Computers and Sessions failed";
         allocator.free(r);
         var ov_id: ?u32 = null;
         var ov_waited: u32 = 0;
@@ -4715,14 +4715,14 @@ fn assistantNamedWebStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
                 ov_id = w.id;
             }
         }
-        const ov = ov_id orelse return "the Session Overview opened no window";
+        const ov = ov_id orelse return "Computers and Sessions opened no window";
         app.resizeWindow(ov, 900, 1400) catch {};
         _ = app.waitVisualSettle(ov, 400, 5_000, 0.1, null);
         if (pressNamed(allocator, app, "Watch Named review", ov, "zig-out/smoke-e2e-namedweb-overview.png", 30_000)) |why| return why;
         if (namedPageShown(allocator, app, sock_path, win_id)) |why| return why;
         closeAddedPanes(allocator, sock_path, app, keep_ids[0..keep_n]);
         _ = app.waitIdle(300, 5_000);
-        say("assistant named browser: the Session Overview listed it by its web_open name and Watch opened its page");
+        say("assistant named browser: Computers and Sessions listed it by its web_open name and Watch opened its page");
     }
 
     if (openPopup(app) != null) return "a popup surface was already open before the chip was clicked";
@@ -20567,7 +20567,7 @@ const FakeHosts = struct {
 /// fake host `hosta` (the fake ssh runs each host under its own runtime
 /// dir), on which a real `sketerm mcp` runs one sub-agent locally and
 /// one on `hostb`'s daemon. hosta's `assistants` report must put both
-/// in the Session Overview and the tab-bar popover with their hosts;
+/// in "Computers and Sessions" and the tab-bar popover with their hosts;
 /// Watch shows the hosta agent's screen without the lease; Take control on the hostb agent (through `route:hosta/hostb`)
 /// carries typed text to the fake; the server exiting retires the chip.
 fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8, rt: []const u8) ?[]const u8 {
@@ -20651,7 +20651,7 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         say(std.fmt.bufPrint(&line, "assistant remote watch: chip up {d}ms after the hosta pane", .{clock.nowMs() - started}) catch "chip up");
     }
 
-    // ── the Session Overview lists both, labelled by host ──
+    // ── "Computers and Sessions" lists both, labelled by host ──
     {
         var before: [32]u32 = undefined;
         var before_n: usize = 0;
@@ -20659,7 +20659,7 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
             before[before_n] = w.id;
             before_n += 1;
         };
-        const r = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"app_windows\"}\n") orelse return "opening the Session Overview failed";
+        const r = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"app_windows\"}\n") orelse return "opening Computers and Sessions failed";
         allocator.free(r);
         var ov_id: ?u32 = null;
         var waited: u32 = 0;
@@ -20670,20 +20670,20 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
                 ov_id = w.id;
             }
         }
-        const ov = ov_id orelse return "the Session Overview opened no window";
+        const ov = ov_id orelse return "Computers and Sessions opened no window";
         // Tall enough that every available row is on screen for OCR.
         app.resizeWindow(ov, 900, 1400) catch {};
         _ = app.waitVisualSettle(ov, 400, 5_000, 0.1, null);
         for ([_][]const u8{ agent_a, agent_b, "hostb" }) |word| {
             if (waitOcrRowAction(allocator, app, ov, word, word, 20_000) == null) {
                 shotTo(allocator, app, ov, "zig-out/smoke-e2e-remote-overview.png");
-                return whyf("the Session Overview does not show {s} (see zig-out/smoke-e2e-remote-overview.png)", .{word});
+                return whyf("Computers and Sessions does not show {s} (see zig-out/smoke-e2e-remote-overview.png)", .{word});
             }
         }
         shotTo(allocator, app, ov, "zig-out/smoke-e2e-remote-overview.png");
-        app.closeWindow(ov) catch return "closing the Session Overview failed";
+        app.closeWindow(ov) catch return "closing Computers and Sessions failed";
         pumpFor(app, 500);
-        say("assistant remote watch: the Session Overview lists both agents, the second on hostb via hosta");
+        say("assistant remote watch: Computers and Sessions lists both agents, the second on hostb via hosta");
     }
 
     // ── the popover: both agents by host, then Watch hosta's ──
