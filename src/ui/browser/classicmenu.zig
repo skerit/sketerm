@@ -473,8 +473,9 @@ pub const Menu = struct {
             c.gtk_widget_add_css_class(lab, "dim-label");
             c.gtk_widget_add_css_class(lab, "sketerm-cm-key");
             c.gtk_widget_set_halign(lab, c.GTK_ALIGN_END);
-            // The key belongs to the row's text, not to its name.
-            c.gtk_accessible_update_state(@ptrCast(lab), c.GTK_ACCESSIBLE_STATE_HIDDEN, @as(c_int, 1), @as(c_int, -1));
+            // The key belongs to the row's text, not to its name, which GTK
+            // would put together from both, a hidden label included.
+            c.gtk_accessible_update_property(@ptrCast(w), c.GTK_ACCESSIBLE_PROPERTY_LABEL, spec.label, @as(c_int, -1));
             if (c.gtk_button_get_child(@ptrCast(w))) |box| c.gtk_box_append(@ptrCast(box), lab);
         }
         self.connectActivate(w, cb, ctx);

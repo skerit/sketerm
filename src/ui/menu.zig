@@ -290,6 +290,14 @@ pub fn iconFor(comptime action: Action) [*:0]const u8 {
     return comptime bindFor(action).icon;
 }
 
+/// The icon of this menu's submenu `label`, for a menu that folds the
+/// same verbs away under the same name.
+pub fn submenuIconFor(comptime label: []const u8) [*:0]const u8 {
+    return comptime for (MENU) |it| {
+        if (it == .submenu and std.mem.eql(u8, std.mem.span(it.submenu.label), label)) break it.submenu.icon;
+    } else @compileError("no pane-menu submenu " ++ label);
+}
+
 /// Widget data key under which a menu-bearing widget publishes its
 /// ClickCtx, so `popupAt` can reach it from the keyboard path. The
 /// data is NOT owned here (no GDestroyNotify): the click gesture's

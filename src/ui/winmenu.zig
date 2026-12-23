@@ -15,6 +15,7 @@ const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
 const classicmenu = @import("browser/classicmenu.zig");
 const appmenu = @import("appmenu.zig");
+const input = @import("input.zig");
 const menu = @import("menu.zig");
 const Action = @import("action.zig").Action;
 const winmod = @import("window.zig");
@@ -39,20 +40,28 @@ fn row(m: classicmenu.Menu, win: *Window, comptime action: Action, enabled: bool
     const ctx = win.allocator.create(RowCtx) catch return;
     ctx.* = .{ .allocator = win.allocator, .win = win, .action = action };
     m.root.own(cast.destroyCtx(RowCtx), @ptrCast(ctx));
-    m.itemIconEnabled(
-        menu.labelFor(action),
-        .{ .name = menu.iconFor(action) },
-        enabled,
-        &onRow,
-        @ptrCast(ctx),
-    );
+    const key = input.actionKey(win.allocator, win.bindings.items, action);
+    defer if (key) |k| win.allocator.free(k);
+    m.row(.{
+        .label = menu.labelFor(action),
+        .icon = .{ .name = menu.iconFor(action) },
+        .key = if (key) |k| k.ptr else null,
+        .enabled = enabled,
+    }, &onRow, @ptrCast(ctx));
 }
 
 fn onPreferences(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     winmod.dispatchAction(cast.userData(Window, user), .prefs_open);
 }
 
-/// Build and pop the window menu under `anchor`.
+/// A submenu of the pane menu, under the same name and icon.
+fn submenu(m: classicmenu.Menu, comptime label: [:0]const u8) classicmenu.Menu {
+    return m.submenuIcon(label, .{ .name = menu.submenuIconFor(label) });
+}
+
+/// Build and pop the window menu under `anchor`. It has to fit a window
+/// of the default size without scrolling, so what is used less stands in
+/// a submenu.
 pub fn show(win: *Window, anchor: *c.GtkWidget) void {
     const root = classicmenu.Root.create(win.allocator) orelse return;
     const m = root.top();
@@ -67,15 +76,15 @@ pub fn show(win: *Window, anchor: *c.GtkWidget) void {
         false;
     const has_pane = pane != null;
 
-    const tabs = m;
-    row(tabs, win, .new_tab, true);
-    row(tabs, win, .new_tab_as_profile, true);
-    row(tabs, win, .duplicate_tab, has_pane);
-    row(tabs, win, .rename_tab, has_pane);
-    row(tabs, win, .close_tab, has_pane);
+    row(m, win, .new_tab, true);
+    row(m, win, .new_tab_as_profile, true);
+    row(m, win, .close_tab, has_pane);
+    const tab = submenu(m, "Tab");
+    row(tab, win, .duplicate_tab, has_pane);
+    row(tab, win, .rename_tab, has_pane);
     // Tree-style tabs. The sidebar toggle works with no pane at all;
     // collapse/expand act on the selected tab, so they follow it.
-    const tree = m.section();
+    const tree = tab.section();
     row(tree, win, .toggle_tab_sidebar, true);
     row(tree, win, .tab_collapse, has_pane);
     row(tree, win, .tab_expand, has_pane);
@@ -85,27 +94,26 @@ pub fn show(win: *Window, anchor: *c.GtkWidget) void {
     const panes = m.section();
     row(panes, win, .split_h, has_pane);
     row(panes, win, .split_v, has_pane);
-    row(panes, win, .zoom_pane, has_pane);
-    row(panes, win, .apply_profile, has_pane);
     row(panes, win, .close_pane, has_pane);
+    const this = submenu(panes, "Pane");
+    row(this, win, .zoom_pane, has_pane);
+    row(this, win, .apply_profile, has_pane);
 
-    // Saved panels: the user's own way back to what an assistant stored.
-    const panels = m.section();
-    row(panels, win, .panel_open, has_pane);
-    row(panels, win, .panel_open_window, has_pane);
-
-    // The browser's own managers: window-level, no pane needed.
-    const browser = m.section().submenu("Browser");
-    row(browser, win, .web_extensions, true);
-    row(browser, win, .web_userscripts, true);
-    row(browser, win, .web_filter_lists, true);
-
-    const sessions = m.section();
-    row(sessions, win, .app_windows, true);
-    const session = sessions.submenu("Session");
+    const rest = m.section();
+    row(rest, win, .app_windows, true);
+    const session = submenu(rest, "Session");
     row(session, win, .mux_detach, durable);
     row(session, win, .mux_rename, durable);
     row(session, win, .mux_kill, durable);
+    // Saved panels: the user's own way back to what an assistant stored.
+    const panels = submenu(rest, "Panels");
+    row(panels, win, .panel_open, has_pane);
+    row(panels, win, .panel_open_window, has_pane);
+    // The browser's own managers: window-level, no pane needed.
+    const browser = submenu(rest, "Browser");
+    row(browser, win, .web_extensions, true);
+    row(browser, win, .web_userscripts, true);
+    row(browser, win, .web_filter_lists, true);
 
     const tail = m.section();
     row(tail, win, .welcome_open, true);

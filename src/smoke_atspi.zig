@@ -683,14 +683,19 @@ fn hamburgerStage(allocator: std.mem.Allocator) ?[]const u8 {
     defer allocator.free(burger.id);
     if (!hub.?.doAction(allocator, burger.id, 0))
         return "activating the headerbar hamburger over AT-SPI failed";
-    // Rows the window menu promises: the spec-sourced verbs and the
-    // shared Help tail.
+    // Rows the window menu promises: the spec-sourced verbs, its submenus
+    // and the shared Help tail. A submenu's own rows are in a popover that
+    // is only realized on hover, so its name is what the tree can see here.
     for ([_][]const u8{
         "New Tab",
+        "Tab",
         "Split Left / Right",
         "Split Top / Bottom",
-        "Open Saved Panel\u{2026}",
-        "Open Saved Panel in Window\u{2026}",
+        "Pane",
+        "Computers and Sessions\u{2026}",
+        "Session",
+        "Panels",
+        "Browser",
         "Preferences\u{2026}",
         "Keyboard Shortcuts",
         "About Sketerm",
@@ -702,12 +707,6 @@ fn hamburgerStage(allocator: std.mem.Allocator) ?[]const u8 {
             return "the window hamburger is missing a row";
         }
     }
-    // The Session submenu's own rows live in a child popover that is
-    // only realized on hover, so the parent row is what the tree can
-    // see here; its contents are the pane menu's, already asserted.
-    if (findMenuRow(allocator, "Session", 5_000)) |n| {
-        allocator.free(n.id);
-    } else return "the window hamburger has no Session submenu row";
     if (dismissPopup(app)) |m| return m;
     _ = waitTabPopup(app, false, 5_000);
     say("window hamburger: opened over AT-SPI, every spec row and the shared Help tail present");
