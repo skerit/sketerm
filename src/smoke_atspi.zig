@@ -42,6 +42,7 @@ const platform = @import("util/platform.zig");
 const appdrive = @import("ipc/appdrive.zig");
 const ctlsock = @import("smoke/ctlsock.zig");
 const rigwin = @import("smoke/rigwin.zig");
+const FilesPane = @import("smoke/filespane.zig").FilesPane;
 const A11yHub = @import("mux/a11yhub.zig").Hub;
 const a11ynode = @import("smoke/a11ynode.zig");
 
@@ -235,6 +236,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // accounting the last stage arms is checked at that same point.
         _ = c.setenv("SKETERM_VERIFY_EDITOR_TEARDOWN", "1", 1);
         _ = c.setenv("SKETERM_VERIFY_EDITOR_ATLAS_GL", "1", 1);
+        // What `FilesPane` asks is answered only under this.
+        _ = c.setenv("SKETERM_VERIFY_TREE", "1", 1);
         const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "--no-save", null };
         _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
         c._exit(127);
@@ -1314,7 +1317,9 @@ fn browserTabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: 
         if (!hasTabNamed(allocator, names[1]) and !hasTabNamed(allocator, names[2])) break;
         _ = c.usleep(250_000);
     } else return "Close Other Tabs left the other browser tabs open";
-    if (!hasTabNamed(allocator, names[0])) return "Close Other Tabs closed the browser tab it was invoked on";
+    // The folder that is left has no tab any more; its pane still shows it.
+    if (!FilesPane.init(allocator, app, rigwin.mainWin(app).id, 1, sock_path).folderIs(names[0], 10_000))
+        return "Close Other Tabs closed the browser tab it was invoked on";
     say("browser tab menu: Close Other Tabs closed the other browser tabs and kept its own");
     if (dismissPopup(app)) |m| return m;
     return null;
