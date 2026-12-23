@@ -239,10 +239,9 @@ const Builder = struct {
         const list = m.section();
         for (view.bookmarks.items, 0..) |spec, i| {
             var lz: [256]u8 = undefined;
-            const name = places_ui.bookmarkLabelAt(view, i) orelse std.fs.path.basename(spec);
             const owned = self.allocator.dupe(u8, spec) catch return;
             const ctx = self.item(.{ .bookmark = owned }) orelse return;
-            list.itemIcon(classicmenu.escapeLabel(name, &lz), .{ .name = "starred-symbolic" }, &onItem, @ptrCast(ctx));
+            list.itemIcon(classicmenu.escapeLabel(places_ui.bookmarkName(view, i), &lz), .{ .name = "starred-symbolic" }, &onItem, @ptrCast(ctx));
         }
     }
 };
@@ -414,7 +413,7 @@ fn onItem(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     };
     switch (ctx.what) {
         .cmd => |cmd| commands.run(view, cmd),
-        .bookmark => |spec| openBookmark(view, spec),
+        .bookmark => |spec| places_ui.openPlace(view, spec),
         .template => |source| if (view.currentTab()) |tab| @import("templates.zig").instantiate(view, tab, source),
         .from_template => if (view.currentTab()) |tab| view.showTemplateMenu(tab),
     }
@@ -430,11 +429,6 @@ fn runInWindow(win: *Window, cmd: Command) void {
         .preferences => win.openPrefs(),
         else => {},
     }
-}
-
-fn openBookmark(view: *BrowserView, spec: []const u8) void {
-    if (spec.len == 0) return;
-    if (view.currentTab()) |tab| view.navigateSpec(tab, spec) else _ = view.newTabSpec(spec);
 }
 
 test "the menu bar holds every file command, each in one place" {

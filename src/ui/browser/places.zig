@@ -1007,13 +1007,13 @@ fn iconLabelBox(icon_widget: *c.GtkWidget, label: []const u8, label_out: **c.Gtk
     return hbox;
 }
 
-const DEFAULT_BOOKMARK_ICON = "starred-symbolic";
+const DEFAULT_BOOKMARK_ICON = "sketerm-starred-symbolic";
 
 /// Resolve a bookmark's icon value into a 16px widget: "" = the
 /// default star, "/..." = an image file (broken file falls back),
 /// a leading non-ASCII codepoint = emoji rendered as a label, and
 /// anything else a themed icon name.
-fn bookmarkIconWidget(self: *BrowserView, icon: []const u8) *c.GtkWidget {
+pub fn bookmarkIconWidget(self: *BrowserView, icon: []const u8) *c.GtkWidget {
     const anchor: *c.GtkWidget = @ptrCast(@alignCast(self.places_list));
     if (icon.len == 0) return iconload.newImageIcon(anchor, DEFAULT_BOOKMARK_ICON, 16);
     if (icon[0] == '/') {
@@ -1181,9 +1181,8 @@ fn renderBookmarksSection(self: *BrowserView) void {
     self.placeHeader("Bookmarks");
     if (sectionCollapsed(self, "Bookmarks")) return;
     for (self.bookmarks.items, 0..) |b, i| {
-        const label = bookmarkLabelAt(self, i) orelse std.fs.path.basename(b);
         const img = bookmarkIconWidget(self, bookmarkIconAt(self, i));
-        placeRowWithIcon(self, img, label, b, true);
+        placeRowWithIcon(self, img, bookmarkName(self, i), b, true);
     }
 }
 
@@ -1811,7 +1810,7 @@ fn onBookmarkRenameItem(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(PlacesMenuCtx, user);
     const self = ctx.view;
     const i = bookmarkIndexOf(self, ctx.spec) orelse return;
-    const current = bookmarkLabelAt(self, i) orelse std.fs.path.basename(self.bookmarks.items[i]);
+    const current = bookmarkName(self, i);
     openNamePrompt(self, .rename_bookmark, ctx.spec, "Rename Bookmark", "bookmark label", current, null);
 }
 
@@ -2100,14 +2099,17 @@ pub fn onPlaceActivated(_: *c.GtkListBox, row: *c.GtkListBoxRow, user: ?*anyopaq
         _ = self.registerTab(nbuf[0..name.len]);
         return;
     }
-    const tab = self.currentTab() orelse {
-        _ = self.newTabSpec(ctx.spec);
-        return;
-    };
-    var buf: [4300]u8 = undefined;
-    if (ctx.spec.len >= buf.len) return;
-    @memcpy(buf[0..ctx.spec.len], ctx.spec);
-    self.navigateSpec(tab, buf[0..ctx.spec.len]);
+    openPlace(self, ctx.spec);
+}
+
+/// Go to a bookmark or another folder of the sidebar: in the current
+/// tab, or in a first one. `spec` may belong to the places list, which
+/// navigating draws again.
+pub fn openPlace(self: *BrowserView, spec: []const u8) void {
+    var buf: [paths.SPEC_BUF_LEN]u8 = undefined;
+    if (spec.len == 0 or spec.len > buf.len) return;
+    @memcpy(buf[0..spec.len], spec);
+    if (self.currentTab()) |tab| self.navigateSpec(tab, buf[0..spec.len]) else _ = self.newTabSpec(buf[0..spec.len]);
 }
 
 /// Open a saved query: navigate its root, refill the search bar, and
@@ -2215,10 +2217,15 @@ pub fn savePlaces(self: *BrowserView) bool {
 /// The custom label for bookmark `i`, or null when it should derive
 /// from the spec. The labels list is kept parallel to `bookmarks`;
 /// a short list (older places.json) reads as no-label.
-pub fn bookmarkLabelAt(self: *BrowserView, i: usize) ?[]const u8 {
+fn bookmarkLabelAt(self: *BrowserView, i: usize) ?[]const u8 {
     if (i >= self.bookmark_labels.items.len) return null;
     const l = self.bookmark_labels.items[i];
     return if (l.len == 0) null else l;
+}
+
+/// What bookmark `i` is called: its own label, else its folder's name.
+pub fn bookmarkName(self: *BrowserView, i: usize) []const u8 {
+    return bookmarkLabelAt(self, i) orelse std.fs.path.basename(self.bookmarks.items[i]);
 }
 
 /// The custom icon value for bookmark `i`; "" (also for a short list,
