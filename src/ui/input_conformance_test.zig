@@ -10,6 +10,27 @@ const builtin = @import("builtin");
 const input = @import("input.zig");
 const ecmd = @import("../editor/commands.zig");
 
+test "accelLabel: Ctrl comes first, as every other text writes it" {
+    if (comptime builtin.os.tag == .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const ctrl: c_uint = c.GDK_CONTROL_MASK;
+    const shift: c_uint = c.GDK_SHIFT_MASK;
+    const alt: c_uint = c.GDK_ALT_MASK;
+    for ([_]struct { key: c_uint, mods: c_uint, label: []const u8 }{
+        .{ .key = c.GDK_KEY_t, .mods = ctrl | shift, .label = "Ctrl+Shift+T" },
+        .{ .key = c.GDK_KEY_w, .mods = ctrl | shift | alt, .label = "Ctrl+Shift+Alt+W" },
+        .{ .key = c.GDK_KEY_Left, .mods = alt, .label = "Alt+Left" },
+        .{ .key = c.GDK_KEY_t, .mods = ctrl, .label = "Ctrl+T" },
+        .{ .key = c.GDK_KEY_F5, .mods = 0, .label = "F5" },
+        // Shift+Tab as X11 and GDK name it.
+        .{ .key = c.GDK_KEY_ISO_Left_Tab, .mods = ctrl | shift, .label = "Ctrl+Shift+Tab" },
+    }) |case| {
+        const got = input.accelLabel(t.allocator, case.key, case.mods) orelse return error.TestUnexpectedResult;
+        defer t.allocator.free(got);
+        try t.expectEqualStrings(case.label, got);
+    }
+}
+
 // Sanity: modCode covers all 8 modifier combos with the xterm
 // 1+shift+alt*2+ctrl*4 formula.
 test "modCode all 8 combos" {

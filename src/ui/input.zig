@@ -601,11 +601,29 @@ fn rewriteCmdAliases(accel: []const u8, out: []u8) ?usize {
     return w;
 }
 
-/// A key the way menus write it, "Shift+Ctrl+T". Null when there is none.
+/// A key the way menus write it, "Ctrl+Shift+T". Null when there is none.
 pub fn accelLabel(allocator: std.mem.Allocator, keyval: c_uint, mods: c_uint) ?[:0]u8 {
     if (keyval == 0) return null;
     // What X11 calls Shift+Tab; the user pressed Tab.
     const key: c_uint = if (keyval == c.GDK_KEY_ISO_Left_Tab) c.GDK_KEY_Tab else keyval;
+    // GTK writes Shift before Ctrl, which no other text does (KDE's, or
+    // our own). Its words are translated, so its Ctrl is cut from the
+    // label of Ctrl and this key alone. A Mac has symbols in Apple's order.
+    const others = mods & ~@as(c_uint, c.GDK_CONTROL_MASK);
+    if (builtin.os.tag != .macos and others != mods and others != 0) {
+        const with_ctrl = gtkLabel(allocator, key, c.GDK_CONTROL_MASK) orelse return null;
+        defer allocator.free(with_ctrl);
+        const bare = gtkLabel(allocator, key, 0) orelse return null;
+        defer allocator.free(bare);
+        const rest = gtkLabel(allocator, key, others) orelse return null;
+        defer allocator.free(rest);
+        if (std.mem.endsWith(u8, with_ctrl, bare))
+            return std.fmt.allocPrintSentinel(allocator, "{s}{s}", .{ with_ctrl[0 .. with_ctrl.len - bare.len], rest }, 0) catch null;
+    }
+    return gtkLabel(allocator, key, mods);
+}
+
+fn gtkLabel(allocator: std.mem.Allocator, key: c_uint, mods: c_uint) ?[:0]u8 {
     const ptr = c.gtk_accelerator_get_label(key, mods) orelse return null;
     defer c.g_free(ptr);
     return allocator.dupeSentinel(u8, std.mem.span(@as([*:0]const u8, @ptrCast(ptr))), 0) catch null;
