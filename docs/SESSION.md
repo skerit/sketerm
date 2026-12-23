@@ -24345,16 +24345,24 @@ is `zig fmt`-clean under 0.16.
   - `src/machines/` is the GTK-free model, `ui/machinewatch.zig` asks and remembers,
     `ui/machineswin.zig` shows, `ui/sessionopen.zig` opens. Computers are asked only while the
     window is open, or every `computer_check_minutes` (default 0), because each time is a login.
-  - Not on master yet, but in `docs/computers.md` already: the daemon telling the line that was
-    typed and the assistant's conversation, and listing the whole computer over the connection of
-    an open session, which saves that login (branch `wip/facts`). Until then Start Again types
-    `claude --continue` for an assistant and nothing for another program.
+  - Start Again types the line that ran, with the id of the assistant's own conversation in place
+    of `--continue`. Was the assistant started in a second shell (`bash`, `tmux attach`), then it
+    types the assistant's command, not that shell's. A computer with an open session is asked over
+    that session's connection, which saves the login.
   - What ended stays offered for 60 days after a restart and 7 days after its window closed.
     Closing a tab takes its session off the list; closing a window does not, since a logout
     closes every window first.
 - Daemon: the list reply tells per session the program in front, the user's title, what it was
   started with and since when, and its assistant; and for the computer the load, memory, disk,
   system and start time (`docs/internals/mux.md`).
+  It carries two more facts for starting sessions again. `command` is the line typed at the
+  shell's prompt that still runs, told by the shell's own marks (OSC 133 with `cmdline_url=` or
+  `cmdline=`, OSC 633 ; E); sketerm's bash, zsh and fish scripts send it now. Any program can
+  print those marks, and Claude Code does at each turn, so `mux/shellcommand.zig` judges them by
+  who has the terminal and lists nothing where two readings are left. `assistant.conversation` is
+  the id Claude Code's hooks and status line report; the newest counts, and the end of a
+  conversation never sets it. A Claude started inside another one's shell no longer reports for
+  the outer session. An attached connection can list the whole computer (`{"scope":"host"}`).
 - A session made anew under its old name starts in the folder it had, on other computers too
   (`muxtabs.FreshShell`); a layout used to bring it back in the home folder.
 - Menus: an item that closes the window its menu is in crashed the program a moment later: GTK

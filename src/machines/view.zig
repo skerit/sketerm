@@ -663,12 +663,13 @@ fn commandAgain(arena: std.mem.Allocator, r: *const Row) error{OutOfMemory}![]co
     const how: *const Resume = for (&RESUMES) |*x| {
         if (std.mem.eql(u8, x.app, r.assistant)) break x;
     } else return typed;
-    if (typed.len == 0) return if (r.conversation.len > 0)
+    const starts = opens(typed);
+    if (typed.len == 0 or starts == .shell) return if (r.conversation.len > 0)
         std.mem.join(arena, " ", &.{ how.app, how.by_id[0], r.conversation })
     else
         std.mem.join(arena, " ", &.{ how.app, how.latest[0] });
     // More than one plain command: where its options go is a guess.
-    if (std.mem.indexOfAny(u8, typed, "|<>\n") != null or typed[typed.len - 1] == '&') return typed;
+    if (starts == .elsewhere or std.mem.indexOfAny(u8, typed, "|<>\n") != null or typed[typed.len - 1] == '&') return typed;
 
     var words: std.ArrayList([]const u8) = .empty;
     var named = false;
@@ -695,6 +696,35 @@ fn commandAgain(arena: std.mem.Allocator, r: *const Row) error{OutOfMemory}![]co
         try words.appendSlice(arena, &.{ how.by_id[0], r.conversation });
     } else if (!named) try words.append(arena, how.latest[0]);
     return std.mem.join(arena, " ", words.items);
+}
+
+/// What a typed line leads to: a program by itself, one more shell here
+/// (the assistant was started in that one, so its options are not this
+/// line's), or a shell in another place.
+const Opens = enum { program, shell, elsewhere };
+
+const SHELLS = [_][]const u8{ "sh", "bash", "zsh", "fish", "dash", "ksh", "nu", "xonsh", "tmux", "screen", "zellij" };
+const ELSEWHERE = [_][]const u8{ "ssh", "mosh", "et", "su", "machinectl", "docker", "podman", "distrobox", "toolbox", "nix-shell" };
+/// Words that stand before a command and leave it what it is.
+const BEFORE = [_][]const u8{ "exec", "env", "command", "time", "nohup", "nice", "sudo", "doas", "and", "or", "begin" };
+
+fn opens(line: []const u8) Opens {
+    var found: Opens = .program;
+    var first = true;
+    var it: Words = .{ .line = line };
+    while (it.next()) |word| {
+        const name = std.fs.path.basename(std.mem.trimEnd(u8, word, ";"));
+        if (first and !among(&BEFORE, name)) {
+            // `sudo -i` has no command: it is a shell of somebody else.
+            if (word[0] == '-') return .elsewhere;
+            if (std.mem.indexOfScalar(u8, word, '=') == null) {
+                found = if (among(&SHELLS, name)) .shell else if (among(&ELSEWHERE, name)) .elsewhere else .program;
+                first = false;
+            }
+        }
+        if (word[word.len - 1] == ';' or std.mem.eql(u8, word, "&&") or std.mem.eql(u8, word, "||")) first = true;
+    }
+    return found;
 }
 
 fn among(options: []const []const u8, word: []const u8) bool {
@@ -953,6 +983,14 @@ test "the line that starts a session again goes on with its own conversation" {
         .{ .typed = "claude --model opus \"fix the login\"", .want = "claude --model opus --resume 0f3a" },
         .{ .typed = "claude --append-system-prompt \"be nice\"", .want = "claude --append-system-prompt \"be nice\" --resume 0f3a" },
         .{ .typed = "cd app; and claude", .want = "cd app; and claude --resume 0f3a" },
+        // The assistant ran in a shell that this line only opened.
+        .{ .typed = "bash", .want = "claude --resume 0f3a" },
+        .{ .typed = "cd app && exec /usr/bin/fish -l", .want = "claude --resume 0f3a" },
+        .{ .typed = "tmux attach -t work", .want = "claude --resume 0f3a" },
+        .{ .typed = "tmux attach", .id = "", .want = "claude --continue" },
+        .{ .typed = "ssh box", .want = "ssh box" },
+        .{ .typed = "sudo -i", .want = "sudo -i" },
+        .{ .typed = "FOO=1 sudo claude", .want = "FOO=1 sudo claude --resume 0f3a" },
         .{ .typed = "claude | tee log", .want = "claude | tee log" },
         // Its conversation is not known: what was typed names it, or the last one is taken.
         .{ .typed = "claude --resume old", .id = "", .want = "claude --resume old" },
