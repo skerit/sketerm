@@ -104,6 +104,12 @@ pub fn showShortcuts(allocator: std.mem.Allocator, parent: ?*c.GtkWindow, identi
     c.gtk_window_set_title(@ptrCast(window), "Keyboard Shortcuts");
     c.gtk_window_set_default_size(@ptrCast(window), 620, 720);
     if (parent) |p| c.gtk_window_set_transient_for(@ptrCast(window), p);
+    const keys = c.gtk_shortcut_controller_new();
+    c.gtk_shortcut_controller_add_shortcut(@ptrCast(keys), c.gtk_shortcut_new(
+        c.gtk_keyval_trigger_new(c.GDK_KEY_Escape, 0),
+        c.gtk_named_action_new("window.close"),
+    ));
+    c.gtk_widget_add_controller(@ptrCast(window), @ptrCast(keys));
 
     const toolbar = c.adw_toolbar_view_new().?;
     c.adw_toolbar_view_add_top_bar(@ptrCast(toolbar), c.adw_header_bar_new().?);
