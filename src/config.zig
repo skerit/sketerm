@@ -845,6 +845,10 @@ pub const RemoteVideo = enum { auto, direct, transcode };
 /// `prose` is Markdown, plain text and the like, not code.
 pub const SoftWrap = enum { prose, always, never };
 
+/// Which editors have a minimap: `window` is the editor's own window,
+/// not a pane beside a terminal.
+pub const EditorMinimap = enum { window, always, never };
+
 /// One `shader_param.<name>` override. Defined here (not in the
 /// render graph) so the mux side can import config.zig; the shader
 /// passes import it FROM config.
@@ -1064,6 +1068,8 @@ pub const Config = struct {
     editor_insert_spaces: bool = true,
     /// Which documents start with soft wrap on (per-tab from there).
     editor_soft_wrap: SoftWrap = .prose,
+    /// The whole document in miniature, in the scroll bar's place.
+    editor_minimap: EditorMinimap = .window,
     /// Soft wrap prefers UAX #14 word/line-break opportunities; false
     /// wraps at any grapheme (denser, useful for logs/minified text).
     /// An unbreakable token wider than the view wraps mid-token either
@@ -2875,6 +2881,7 @@ pub const keys = [_]Key{
     .{ .name = "editor_tab_width", .codec = .{ .int = .{ .min = 1, .max = 16 } } },
     .{ .name = "editor_insert_spaces", .codec = .bool },
     .{ .name = "editor_soft_wrap", .codec = .{ .enum_ = .{ .was_bool = .{ .yes = "always", .no = "never" } } } },
+    .{ .name = "editor_minimap", .codec = .{ .enum_ = .{} } },
     .{ .name = "editor_wrap_words", .codec = .bool },
     .{ .name = "editor_line_numbers", .codec = .bool },
     .{ .name = "editor_highlight_current_line", .codec = .bool },

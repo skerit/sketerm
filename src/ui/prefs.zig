@@ -2048,7 +2048,8 @@ fn editorPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
 
     const view_group = c.adw_preferences_group_new();
     c.adw_preferences_group_set_title(@ptrCast(@alignCast(view_group)), "View");
-    addSoftWrapRow(@ptrCast(@alignCast(view_group)), ctx);
+    addEnumRow(@ptrCast(@alignCast(view_group)), ctx, "Wrap long lines", "How a document opens. Alt+Z changes it for one.", "editor_soft_wrap", &soft_wrap_labels);
+    addEnumRow(@ptrCast(@alignCast(view_group)), ctx, "Minimap", "The whole document in miniature, in the scroll bar's place.", "editor_minimap", &minimap_labels);
     addSwitchRow(@ptrCast(@alignCast(view_group)), ctx, "Wrap at word boundaries", "Soft wrap breaks between words (UAX #14). Off wraps at any character.", &ctx.cfg.editor_wrap_words, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(view_group)), ctx, "Line numbers", "Show the line-number gutter.", &ctx.cfg.editor_line_numbers, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(view_group)), ctx, "Crash recovery", "Snapshot unsaved editor buffers while you type, and offer them back after a crash. Off writes nothing.", &ctx.cfg.editor_crash_recovery, applyOnly);
@@ -2265,25 +2266,40 @@ const soft_wrap_labels = std.enums.EnumArray(config_mod.SoftWrap, [*:0]const u8)
     .never = "Never",
 });
 
-fn addSoftWrapRow(group: *c.AdwPreferencesGroup, ctx: *Ctx) void {
-    var labels: [soft_wrap_labels.values.len:null]?[*:0]const u8 = @splat(null);
-    for (soft_wrap_labels.values, 0..) |label, i| labels[i] = label;
+const minimap_labels = std.enums.EnumArray(config_mod.EditorMinimap, [*:0]const u8).init(.{
+    .window = "In the editor's own window",
+    .always = "Always",
+    .never = "Never",
+});
+
+/// A row to choose one of an enum's values, in the order they are declared.
+fn addEnumRow(
+    group: *c.AdwPreferencesGroup,
+    ctx: *Ctx,
+    title: [*:0]const u8,
+    subtitle: [*:0]const u8,
+    comptime field: []const u8,
+    names: *const std.enums.EnumArray(@FieldType(Config, field), [*:0]const u8),
+) void {
+    const E = @FieldType(Config, field);
+    var labels: [names.values.len:null]?[*:0]const u8 = @splat(null);
+    for (names.values, 0..) |label, i| labels[i] = label;
     const items = c.gtk_string_list_new(&labels);
     const row = c.adw_combo_row_new();
-    c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), "Wrap long lines");
-    c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), "How a document opens. Alt+Z changes it for one.");
+    c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), title);
+    c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), subtitle);
     c.adw_combo_row_set_model(@ptrCast(@alignCast(row)), @ptrCast(@alignCast(items)));
     c.g_object_unref(items);
-    c.adw_combo_row_set_selected(@ptrCast(@alignCast(row)), @intFromEnum(ctx.cfg.editor_soft_wrap));
+    c.adw_combo_row_set_selected(@ptrCast(@alignCast(row)), @intFromEnum(@field(ctx.cfg, field)));
     const cctx = ctx.allocator.create(ComboCtx) catch return;
-    cctx.* = .{ .allocator = ctx.allocator, .parent = ctx, .on_change = softWrapSelected };
+    cctx.* = .{ .allocator = ctx.allocator, .parent = ctx, .on_change = struct {
+        fn selected(cx: *Ctx, idx: c_uint) void {
+            @field(cx.cfg, field) = std.enums.fromInt(E, idx) orelse return;
+            cx.ev();
+        }
+    }.selected };
     _ = c.g_signal_connect_data(row, "notify::selected", @ptrCast(&comboChanged), @ptrCast(cctx), @ptrCast(cast.destroyCtx(ComboCtx)), c.G_CONNECT_DEFAULT);
     c.adw_preferences_group_add(group, @ptrCast(@alignCast(row)));
-}
-
-fn softWrapSelected(ctx: *Ctx, idx: c_uint) void {
-    ctx.cfg.editor_soft_wrap = std.enums.fromInt(config_mod.SoftWrap, idx) orelse .prose;
-    ctx.ev();
 }
 
 fn addEditorThemeRow(group: *c.AdwPreferencesGroup, ctx: *Ctx) void {

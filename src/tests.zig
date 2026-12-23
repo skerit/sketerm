@@ -566,6 +566,7 @@ comptime {
     _ = @import("editor/project.zig");
     _ = @import("editor/gitdiff.zig");
     _ = @import("editor/psearch.zig");
+    _ = @import("editor/minimap.zig");
     _ = @import("editor/quickopen.zig");
     _ = @import("editor/syntax.zig");
     _ = @import("editor/markdown.zig");

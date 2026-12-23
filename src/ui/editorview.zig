@@ -154,6 +154,8 @@ const editorkeys = @import("editorkeys.zig");
 const editorio = @import("editorio.zig");
 const editorjournal = @import("editorjournal.zig");
 const editorquick = @import("editorquick.zig");
+const editorminimap = @import("editorminimap.zig");
+const minimap = @import("../editor/minimap.zig");
 const deferred = @import("../editor/deferred.zig");
 const a11y = @import("../a11y/atspi.zig");
 const a11ydoc = @import("../a11y/docsource.zig");
@@ -268,6 +270,8 @@ pub const Place = struct {
 pub const ETab = struct {
     view: *EditorView,
     id: u64,
+    /// The lines as the minimap has them; empty while it is not shown.
+    mini: minimap.Map = .init(std.heap.c_allocator),
     /// When this document was last in front (`nextUse`); higher is later.
     last_used: u64 = 0,
     /// Empty strip-only notebook page (zero height).
@@ -506,6 +510,7 @@ pub const ETab = struct {
         if (self.needle.len > 0) a.free(self.needle);
         if (self.spec) |s| a.free(s);
         if (self.save_as_spec) |s| a.free(s);
+        self.mini.deinit();
         a.destroy(self);
     }
 
@@ -517,6 +522,7 @@ pub const ETab = struct {
     fn observeEdits(ctx: *anyopaque, doc: *const Document, edits: []const tr.Edit) void {
         const self: *ETab = @ptrCast(@alignCast(ctx));
         self.moveLines(doc, edits);
+        self.mini.noteEdits(doc, edits);
         if (!self.folds.isEmpty()) self.folds.mapThrough(edits);
         self.git.mapThrough(edits);
         self.outline.mapThrough(edits);
@@ -968,6 +974,7 @@ pub const EditorView = struct {
     on_scrolled: ?*const fn (ctx: *anyopaque) void = null,
     /// The quick file picker's last listing (ui/editorquick.zig).
     quick: editorquick.State = .{},
+    mini: editorminimap.State = .{},
 
     // ---- attach / teardown ------------------------------------------
 
@@ -1048,6 +1055,11 @@ pub const EditorView = struct {
             .linear_corrected => .linear_corrected,
         };
         self.git_gutter = cfg.editor_git_gutter;
+        if (!self.mini.chosen) editorminimap.setOn(self, switch (cfg.editor_minimap) {
+            .window => self.pane == null,
+            .always => true,
+            .never => false,
+        });
         self.outline_default = cfg.editor_outline;
         self.search_max_files = @max(1, cfg.editor_project_search_max_files);
         // OWNED: the config arena this slice lives in is freed under us
@@ -1928,6 +1940,7 @@ pub const EditorView = struct {
         self.widgets_dead = true;
         self.stopBlink();
         self.stopScrollbarSync();
+        editorminimap.sever(self);
         editorjournal.stopTimer(self);
         editorfind.stopTimer(self);
         self.detachIm();
@@ -1971,6 +1984,7 @@ pub const EditorView = struct {
         self.widgets_dead = true;
         self.stopBlink();
         self.stopScrollbarSync();
+        editorminimap.sever(self);
         editorjournal.stopTimer(self);
         editorfind.stopTimer(self);
         self.stopNoteExpiry();
@@ -2110,6 +2124,7 @@ pub const EditorView = struct {
         self.a11y_src.deinit();
         self.stopBlink();
         self.stopScrollbarSync();
+        editorminimap.sever(self);
         editorjournal.stopTimer(self);
         editorfind.stopTimer(self);
         self.stopNoteExpiry();
@@ -2291,6 +2306,7 @@ pub const EditorView = struct {
         c.gtk_widget_set_visible(self.hscroll, 0);
         c.gtk_grid_attach(@ptrCast(grid), vsb, 1, 0, 1, 1);
         c.gtk_grid_attach(@ptrCast(grid), hsb, 0, 1, 1, 1);
+        c.gtk_grid_attach(@ptrCast(grid), editorminimap.build(self), 2, 0, 1, 1);
         _ = c.g_signal_connect_data(self.vadj, "value-changed", @ptrCast(&onVAdjChanged), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         _ = c.g_signal_connect_data(self.hadj, "value-changed", @ptrCast(&onHAdjChanged), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
 
@@ -2949,6 +2965,7 @@ pub const EditorView = struct {
     fn installDocObservers(self: *EditorView, tab: *ETab) void {
         tab.doc.addObserver(.{ .ctx = tab, .before_apply = ETab.observeEdits });
         tab.doc.addObserver(self.a11y_src.editObserver());
+        tab.mini.restart();
     }
 
     /// Swap in a new Document (a first load, a recovered buffer).
@@ -3405,6 +3422,7 @@ pub const EditorView = struct {
         self.pass.draw(atlas, pw, ph);
         tab.max_width = @max(tab.max_width, self.pass.max_row_width);
         self.syncScrollbars(tab, @floatFromInt(pw), @floatFromInt(ph));
+        editorminimap.afterFrame(self, tab);
         return 1;
     }
 
@@ -3606,6 +3624,19 @@ pub const EditorView = struct {
         self.ensureRows(tab);
         tab.anchor = tab.rows.anchorAtRow(tab.doc.rope.lineCount(), row);
         self.clampAnchor(tab, self.viewportHeightPx());
+    }
+
+    /// Scroll so that `line` is the first one, part of a line included.
+    pub fn showLineAtTop(self: *EditorView, line: f64) void {
+        const tab = self.active orelse return;
+        const last = tab.doc.rope.lineCount() -| 1;
+        const at = std.math.clamp(line, 0, @as(f64, @floatFromInt(last)));
+        const whole: usize = @intFromFloat(@floor(at));
+        const rows = self.rowsOfLine(tab, whole);
+        const row: u32 = @intFromFloat((at - @floor(at)) * @as(f64, @floatFromInt(rows)));
+        tab.anchor = .{ .line = whole, .row = @min(row, rows -| 1) };
+        self.clampAnchor(tab, self.viewportHeightPx());
+        self.queueRender();
     }
 
     /// Never scroll past the last row (keeping one screen minus a row
@@ -4905,6 +4936,7 @@ pub const EditorView = struct {
             .unfold_all => self.unfoldAll(tab),
             .toggle_wrap => self.toggleWrap(tab),
             .toggle_outline => editoroutline.toggle(self),
+            .toggle_minimap => editorminimap.toggle(self),
             .quick_open => editorquick.open(self),
             .next_hunk => editorproj.stepHunk(self, true),
             .prev_hunk => editorproj.stepHunk(self, false),
@@ -5307,7 +5339,7 @@ pub const EditorView = struct {
 
     /// Wheel: vertical by 3 rows; horizontal (or Shift+wheel) pans when
     /// wrap is off.
-    fn onScroll(ctl: *c.GtkEventControllerScroll, dx: f64, dy: f64, user: ?*anyopaque) callconv(.c) c.gboolean {
+    pub fn onScroll(ctl: *c.GtkEventControllerScroll, dx: f64, dy: f64, user: ?*anyopaque) callconv(.c) c.gboolean {
         const self = cast.userData(EditorView, user);
         const tab = self.active orelse return 0;
         if (self.lsp) |m| m.cancelDwell();

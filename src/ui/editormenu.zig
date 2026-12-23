@@ -409,6 +409,8 @@ pub fn showMain(view: *EditorView, anchor: *c.GtkWidget, parent: *c.GtkWindow, p
     commandRow(m, view, .replace, .{ .label = "Find and Replace\u{2026}", .icon = .{ .name = "edit-find-replace-symbolic" }, .enabled = doc != null });
     commandRow(m, view, .toggle_wrap, .{ .label = "Soft Wrap", .checked = if (doc) |tab| tab.wrap else false, .enabled = doc != null });
 
+    commandRow(m, view, .toggle_minimap, .{ .label = "Minimap", .checked = view.mini.on });
+
     const file = m.section();
     if (doc) |tab| if (TabCtx.make(root, view, tab)) |cx| {
         // Where `onReveal` shows it.

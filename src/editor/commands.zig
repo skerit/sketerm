@@ -105,6 +105,7 @@ pub const Command = enum {
     unfold_all,
     toggle_wrap,
     toggle_outline,
+    toggle_minimap,
     next_hunk,
     prev_hunk,
     // Language server.
@@ -294,6 +295,7 @@ pub fn info(cmd: Command) Info {
             .describe = "Show or hide the document's symbol outline beside the text.",
             .accels = &.{"<Control><Shift>o"},
         },
+        .toggle_minimap => .{ .label = "Toggle Minimap", .describe = "Show the whole document in miniature beside the text, or the scroll bar.", .accels = &.{} },
         .next_hunk => .{ .label = "Next Change", .describe = "Jump to the next change against HEAD.", .accels = &.{"F7"} },
         .prev_hunk => .{ .label = "Previous Change", .describe = "Jump to the previous change against HEAD.", .accels = &.{"<Shift>F7"} },
         .trigger_completion => .{ .label = "Trigger Completion", .describe = "Ask the language server for completions at the caret.", .accels = &.{"<Control>space"} },

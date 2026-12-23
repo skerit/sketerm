@@ -147,7 +147,7 @@ fn collectOpen(view: *EditorView, arena: std.mem.Allocator) ![]const quickopen.O
     for (viewsOf(view, &views)) |v| {
         for (v.tabs.items) |t| {
             // An empty new document has nothing to be found by.
-            if (t.spec == null and t.doc.rope.len() == 0 and t != view.active) continue;
+            if (t.spec == null and !t.unloaded and t.doc.rope.len() == 0 and t != view.active) continue;
             try out.append(arena, .{
                 .id = t.id,
                 .spec = t.spec orelse "",
@@ -527,7 +527,7 @@ fn act(ctx: *Ctx, at: usize, beside: bool) void {
             if (beside and tab.spec != null) {
                 if (view.peers) |p| return p.open_beside(p.ctx, view, tab.spec.?, place);
             }
-            v.tabhost.setCurrentPage(tab.page);
+            v.showTab(tab);
             if (place) |p| {
                 if (tab.loading) tab.want_pos = p else v.applyWantPos(tab, p);
             }
