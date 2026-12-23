@@ -89,7 +89,9 @@ const doc_mod = @import("document.zig");
 const Document = doc_mod.Document;
 const reload = @import("reload.zig");
 
-pub const VERSION: u32 = 1;
+/// A `Header.kept` record is written as version 2, so that a sketerm from
+/// before the editor's session neither offers nor prunes it.
+pub const VERSION: u32 = 2;
 pub const MIN_READ_VERSION: u32 = 1;
 
 /// Buffers larger than this are not journaled (it equals the editor's
@@ -160,6 +162,10 @@ pub const Header = struct {
     disk_size: u64 = 0,
     disk_ino: u64 = 0,
     disk_mode: u32 = 0,
+    /// Text of the editor's own window: its session takes the record back
+    /// without asking (`editor/session.zig`), so nobody else offers it and
+    /// it never ages out.
+    kept: bool = false,
 
     pub fn baseline(self: Header) reload.DiskState {
         return .{
@@ -365,7 +371,7 @@ pub const Snapshot = struct {
     /// Hash, frame and durably replace the record.
     pub fn write(self: *Snapshot) !void {
         var h = self.header;
-        h.version = VERSION;
+        h.version = if (h.kept) 2 else 1;
         h.content_len = self.content.len;
         h.content_hash = std.hash.Wyhash.hash(0xc0ffee, self.content);
         h.updated_ms = wallMs();
@@ -721,12 +727,14 @@ fn lockPathOf(alloc: Allocator, key: []const u8) ![]u8 {
 /// Recovery that is never taken up would otherwise keep a copy of the
 /// user's text forever, but one nobody has seen yet always stays: the
 /// first editor after a crash may open weeks later.
+/// Records of the editor's own window (`Header.kept`) never age out.
 pub fn prune(alloc: Allocator, max_age_ms: i64) !usize {
     const entries = try list(alloc);
     defer freeEntries(alloc, entries);
     const cutoff = wallMs() - max_age_ms;
     var removed: usize = 0;
     for (entries) |e| {
+        if (e.header.kept) continue;
         if ((offeredAt(alloc, e.key) orelse continue) >= cutoff) continue;
         remove(alloc, e.key) catch continue;
         removed += 1;
@@ -1066,6 +1074,25 @@ test "journal: prune drops records older than the cutoff" {
     const entries = try list(alloc);
     defer freeEntries(alloc, entries);
     try testing.expectEqual(@as(usize, 0), entries.len);
+}
+
+test "journal: the editor window's own text never ages out, and older sketerms leave it alone" {
+    const alloc = testing.allocator;
+    var scope = try ScopedDir.init(alloc, "kept");
+    defer scope.deinit();
+    var h = try open(alloc, "");
+    const key = try alloc.dupe(u8, h.key);
+    defer alloc.free(key);
+    try h.write(.{ .revision = 1, .kept = true }, "a note");
+    h.release();
+    noteOffered(alloc, key);
+    try testing.expectEqual(@as(usize, 0), try prune(alloc, -10_000));
+    const entries = try list(alloc);
+    defer freeEntries(alloc, entries);
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    try testing.expect(entries[0].header.kept);
+    // Before the session, 1 was the newest version there was.
+    try testing.expectEqual(@as(u32, 2), entries[0].header.version);
 }
 
 test "journal: a record nobody has been offered is never pruned, however old" {

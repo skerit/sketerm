@@ -554,6 +554,7 @@ comptime {
     _ = @import("editor/reload.zig");
     _ = @import("editor/unicode.zig");
     _ = @import("editor/model.zig");
+    _ = @import("editor/session.zig");
     _ = @import("editor/view_model.zig");
     _ = @import("editor/commands.zig");
     _ = @import("editor/search.zig");

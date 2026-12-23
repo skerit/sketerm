@@ -1,7 +1,8 @@
 //! GTK-free persisted state of an editor pane face (layout.zig's
-//! `PaneSpec.editor`). Dirty buffers are deliberately NOT persisted:
-//! a restore reopens the files from disk, so unsaved changes do not
-//! survive a quit — matching how the layout treats shell contents.
+//! `PaneSpec.editor`), and of one half of the editor's own window
+//! (`editor/session.zig`). A LAYOUT leaves unsaved text out: it reopens
+//! the files from disk, as it starts new shells. The window's session
+//! names the journal record holding it in `FileState.text`.
 
 const std = @import("std");
 
@@ -23,6 +24,12 @@ pub const FileState = struct {
     /// round trip lands, so a restored window does not flash "no
     /// project" at every tab.
     project: []const u8 = "",
+    /// Journal record (`editor/journal.zig`) with this document's unsaved
+    /// text, "" when it has none. With an empty `spec`: a note that was
+    /// never saved to a file.
+    text: []const u8 = "",
+    /// Order of last use within the window, higher = more recent.
+    used: u64 = 0,
 };
 
 pub const PaneState = struct {
