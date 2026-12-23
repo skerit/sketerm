@@ -10524,8 +10524,10 @@ fn filesMutationSelectStage(
         const spec = std.fmt.bufPrintSentinel(&spec_buf, "localhost:{s}", .{rdir}, 0) catch return "files select: remote spec";
         const rchild = launchRenameFiles(app, spec, "selclip", "", wl) orelse
             return "files select: the remote Files window never appeared";
-        if (!viewerWaitOcr(allocator, app, rchild.win, "CLIPROW", 40_000))
+        if (!viewerWaitOcr(allocator, app, rchild.win, "CLIPROW", 40_000)) {
+            viewerShot(allocator, app, rchild.win, "files-select-remote");
             return "files select: the remote listing never rendered";
+        }
         _ = app.waitVisualSettle(rchild.win, 400, 10_000, 0.002, null);
         // Focus the listing, type-ahead to the row, copy.
         {
@@ -10672,6 +10674,10 @@ fn filesMutationSelectStage(
     return null;
 }
 
+/// The file manager's rows start below this: the location bar and the
+/// filter row are above it, the column headers just under it.
+const LISTING_TOP = 165;
+
 /// Centre of the listing ROW word `needle`, in window coordinates.
 /// Row names are set in the list's small font, which tesseract reads
 /// at native scale only sometimes; like viewerWaitOcr this retries the
@@ -10708,7 +10714,7 @@ fn ocrRowCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, n
                     // Rows only: the places sidebar's Recent entries end
                     // in the same folder names ("…g/DEEPER"), and the
                     // Copy status repeats the path below the listing.
-                    if (x < 215 or x > 700 or y < 230 or y >= @as(f64, @floatFromInt(shot.h)) - 40) {
+                    if (x < 215 or x > 700 or y < LISTING_TOP or y >= @as(f64, @floatFromInt(shot.h)) - 40) {
                         _ = c.fprintf(platform.stderr(), "smoke-e2e: ocrRowCenter: %.*s at (%.0f,%.0f) is outside the listing band\n", @as(c_int, @intCast(w.text.len)), w.text.ptr, x, y);
                         continue;
                     }
@@ -10744,7 +10750,7 @@ fn ocrRowStrip(allocator: std.mem.Allocator, shot: appdrive.App.RgbaShot, needle
     const strip = allocator.alloc(u8, @as(usize, width) * ROW * 4) catch return null;
     defer allocator.free(strip);
     // Where the rows start is not known: a quarter row further each time.
-    var top: usize = 230;
+    var top: usize = LISTING_TOP;
     while (top + ROW + 40 <= shot.h) : (top += ROW / 4) {
         for (0..ROW) |y| {
             const from = ((top + y) * shot.w + LEFT) * 4;
@@ -10784,7 +10790,7 @@ fn openFilesRow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, row:
     var before = app.frameRef(win, true) orelse return false;
     defer before.deinit(allocator);
     for (0..2) |_| app.clickEx(win, row.x, row.y, 1, 0, 1) catch return false;
-    const listing = appdrive.App.Region{ .x = 220, .y = 230, .w = 400, .h = 90 };
+    const listing = appdrive.App.Region{ .x = 220, .y = LISTING_TOP + 20, .w = 400, .h = 110 };
     return app.waitChangeSince(win, &before, 15_000, 10, listing);
 }
 
