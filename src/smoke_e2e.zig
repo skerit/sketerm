@@ -1366,7 +1366,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (c.getenv("SKETERM_SMOKE_E2E_EDITOR_OPS_ONLY") != null) {
         const app = drive orelse return fail("focused editor ops smoke has no display driver");
         if (editorops_stage.stage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("editor ops: rebound join_lines on its config chord, find-bar Replace All in one undo step, Go to Line, a fold stepped over, project Replace in buffers until Save All");
+        say("editor ops: rebound join_lines on its config chord, find-bar Replace All in one undo step, Go to Line, a fold stepped over, project Replace in buffers until Save All, a file picked by name");
         teardown();
         return 0;
     }

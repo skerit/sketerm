@@ -9,7 +9,8 @@
 //! puts the caret on the line typed; a fold (Ctrl+Shift+[) is stepped
 //! over by Down; and a project Replace (Ctrl+Shift+H, preview, Ctrl+Enter)
 //! edits BUFFERS, open and unopened files alike, writing nothing to disk
-//! until Save All.
+//! until Save All. Ctrl+P opens the file whose name was typed in part, at
+//! the line typed after it, and Ctrl+P, Enter goes back.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
@@ -216,6 +217,40 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         if (key(app, "ctrl+alt+s")) |e| return e; // Save All
         if (waitDisk(&ctx, pa, "PIN one\n", "Save All after a project replace did not write the open file")) |e| return e;
         if (waitDisk(&ctx, pb, "PIN two\n", "Save All after a project replace did not write the file it opened")) |e| return e;
+    }
+
+    // ---- the quick file picker: the file typed for, then back
+    {
+        const root = std.fmt.allocPrint(a, "{s}/pick", .{dir}) catch return "fmt";
+        const sub = std.fmt.allocPrint(a, "{s}/deep", .{root}) catch return "fmt";
+        const skipped = std.fmt.allocPrint(a, "{s}/node_modules", .{root}) catch return "fmt";
+        for ([_][]const u8{ root, sub, skipped }) |d| el.mkdir(d);
+        const first = std.fmt.allocPrint(a, "{s}/first.txt", .{root}) catch return "fmt";
+        const files = [_]struct { []const u8, []const u8 }{
+            .{ "{s}/.sketerm-project", "" },
+            .{ "{s}/deep/second_file.txt", "one\ntwo\n" },
+            .{ "{s}/node_modules/second.txt", "not this one\n" },
+        };
+        if (!el.writeFile(first, "first\n")) return "could not write the picker fixtures";
+        inline for (files) |f| {
+            const p = std.mem.concat(a, u8, &.{ root, f[0][3..] }) catch return "fmt";
+            if (!el.writeFile(p, f[1])) return "could not write the picker fixtures";
+        }
+        const pane = ctx.open(first) orelse return "the picker's first file did not open";
+        if (waitText(&ctx, pane, "first\n", "the picker's first file did not load")) |e| return e;
+        if (!ctx.focus(pane)) return "could not focus the picker's first file";
+        // No pause: the letters and Enter come before the dialog shows
+        // and before the names are in, and count all the same.
+        app.pressKey(null, "ctrl+p") catch return "injecting a key failed";
+        app.typeText(null, "secfile:2") catch return "typing failed";
+        app.pressKey(null, "enter") catch return "injecting a key failed";
+        if (waitText(&ctx, pane, "one\ntwo\n", "Ctrl+P, part of a name and Enter did not open that file")) |e| return e;
+        if (typed(app, "X")) |e| return e;
+        if (waitText(&ctx, pane, "one\nXtwo\n", "a line typed after the name was not gone to")) |e| return e;
+        if (key(app, "ctrl+z")) |e| return e;
+        app.pressKey(null, "ctrl+p") catch return "injecting a key failed";
+        app.pressKey(null, "enter") catch return "injecting a key failed";
+        if (waitText(&ctx, pane, "first\n", "Ctrl+P and Enter did not go back to the document before")) |e| return e;
     }
     return null;
 }
