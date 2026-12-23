@@ -564,6 +564,7 @@ extern fn proc_listchildpids(ppid: c.pid_t, buffer: ?*anyopaque, buffersize: c_i
 pub const ProcessBrief = struct {
     name_buf: [64]u8 = undefined,
     name_len: u8 = 0,
+    parent: c.pid_t,
     pgrp: c.pid_t,
     /// It ended and waits to be reaped.
     ended: bool,
@@ -572,6 +573,9 @@ pub const ProcessBrief = struct {
     /// When it started: on Linux in clock ticks since the kernel booted, on macOS in
     /// microseconds of wall time.
     started: u64,
+    /// Changes when the process becomes another program (exec) and keeps its pid and start time.
+    /// 0 where the system does not say: macOS, and a process that is closed to us.
+    image: u64 = 0,
 
     /// What the system calls it: Linux cuts it at 15 bytes, and a program may change it.
     pub fn name(self: *const ProcessBrief) []const u8 {
@@ -593,6 +597,7 @@ pub fn briefOf(pid: c.pid_t) ?ProcessBrief {
         const info = kinfoOf(pid) orelse return null;
         const at = info.kp_proc.p_un.__p_starttime;
         var out = ProcessBrief{
+            .parent = info.kp_eproc.e_ppid,
             .pgrp = info.kp_eproc.e_pgid,
             .ended = info.kp_proc.p_stat == c.SZOMB,
             .stuck = false,
@@ -606,10 +611,12 @@ pub fn briefOf(pid: c.pid_t) ?ProcessBrief {
     var buf: [2048]u8 = undefined;
     const fields = parseProcStat(readProcBlock(pid, "stat", &buf) orelse return null) orelse return null;
     var out = ProcessBrief{
+        .parent = fields.ppid,
         .pgrp = fields.pgrp,
         .ended = fields.state == 'Z' or fields.state == 'X',
         .stuck = fields.state == 'D',
         .started = fields.start_ticks,
+        .image = fields.stack,
     };
     out.setName(fields.comm);
     return out;
@@ -905,11 +912,11 @@ fn kinfoOf(pid: c.pid_t) ?c.struct_kinfo_proc {
     return if (len < @sizeOf(c.struct_kinfo_proc)) null else info;
 }
 
-const ProcStatFields = struct { comm: []const u8, state: u8, ppid: c.pid_t, pgrp: c.pid_t, start_ticks: u64 };
+const ProcStatFields = struct { comm: []const u8, state: u8, ppid: c.pid_t, pgrp: c.pid_t, start_ticks: u64, stack: u64 = 0 };
 
-/// The name (field 2), state (3), parent (4), process group (5) and start time in clock ticks
-/// (22) of a /proc/<pid>/stat line. The name may itself hold spaces and parentheses, so fields
-/// are counted from the LAST ')'.
+/// The name (field 2), state (3), parent (4), process group (5), start time in clock ticks (22)
+/// and address of the stack (28, new with every exec) of a /proc/<pid>/stat line. The name may
+/// itself hold spaces and parentheses, so fields are counted from the LAST ')'.
 fn parseProcStat(text: []const u8) ?ProcStatFields {
     const open = std.mem.indexOfScalar(u8, text, '(') orelse return null;
     const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
@@ -921,13 +928,14 @@ fn parseProcStat(text: []const u8) ?ProcStatFields {
         3 => out.state = token[0],
         4 => out.ppid = std.fmt.parseInt(c.pid_t, token, 10) catch return null,
         5 => out.pgrp = std.fmt.parseInt(c.pid_t, token, 10) catch return null,
-        22 => {
-            out.start_ticks = std.fmt.parseInt(u64, token, 10) catch return null;
-            return out;
+        22 => out.start_ticks = std.fmt.parseInt(u64, token, 10) catch return null,
+        28 => {
+            out.stack = std.fmt.parseInt(u64, token, 10) catch 0;
+            break;
         },
         else => {},
     };
-    return null;
+    return if (field > 22) out else null;
 }
 
 /// Milliseconds of the first field of /proc/uptime ("12345.67 ...").
@@ -948,13 +956,14 @@ fn parseUptimeMs(text: []const u8) ?i64 {
 }
 
 test "parseProcStat counts fields from the last parenthesis" {
-    const line = "4242 (sk (odd) name) S 17 4240 4242 0 -1 4194560 1234 0 0 0 5 3 0 0 20 0 1 0 987654 12345678 900\n";
+    const line = "4242 (sk (odd) name) S 17 4240 4242 0 -1 4194560 1234 0 0 0 5 3 0 0 20 0 1 0 987654 12345678 900 184 1 2 140736 0\n";
     const fields = parseProcStat(line) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("sk (odd) name", fields.comm);
     try std.testing.expectEqual(@as(u8, 'S'), fields.state);
     try std.testing.expectEqual(@as(c.pid_t, 17), fields.ppid);
     try std.testing.expectEqual(@as(c.pid_t, 4240), fields.pgrp);
     try std.testing.expectEqual(@as(u64, 987654), fields.start_ticks);
+    try std.testing.expectEqual(@as(u64, 140736), fields.stack);
     try std.testing.expect(parseProcStat("4242 (short) S 17\n") == null);
     try std.testing.expect(parseProcStat("no parenthesis") == null);
     try std.testing.expect(parseProcStat("4242 )( S 17") == null);
@@ -968,6 +977,9 @@ test "parseProcStat takes the parent after a comm holding ') ' and spaces" {
     try std.testing.expectEqualStrings("node) S 1 2 3", fields.comm);
     try std.testing.expectEqual(@as(u8, 'R'), fields.state);
     try std.testing.expectEqual(@as(c.pid_t, 4242), fields.ppid);
+    // One that ends before the stack's address.
+    try std.testing.expectEqual(@as(u64, 555), fields.start_ticks);
+    try std.testing.expectEqual(@as(u64, 0), fields.stack);
 }
 
 test "parsePids reads a children file and drops a number the buffer cut in two" {

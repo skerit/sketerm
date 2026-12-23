@@ -152,6 +152,7 @@ fn scriptName(path: []const u8) []const u8 {
 const Seen = struct {
     pid: c.pid_t = 0,
     started: u64 = 0,
+    image: u64 = 0,
     comm_buf: [NAME_MAX]u8 = undefined,
     comm_len: u8 = 0,
     name_buf: [NAME_MAX]u8 = undefined,
@@ -247,13 +248,13 @@ pub const Foreground = struct {
             self.next_seen = (self.next_seen + 1) % self.seen.len;
             break :blk &self.seen[self.next_seen];
         };
-        const again = slot.pid == pid and slot.started == brief.started and
+        const again = slot.pid == pid and slot.started == brief.started and slot.image == brief.image and
             std.mem.eql(u8, slot.comm_buf[0..slot.comm_len], brief.name());
         if (again and slot.sure) return slot.*;
         var argv_buf: [4096]u8 = undefined;
         const argv = if (brief.stuck) "" else platform.argvStartOfPid(pid, &argv_buf) orelse "";
         const named = nameOf(brief.name(), argv);
-        slot.* = .{ .pid = pid, .started = brief.started, .role = named.role, .sure = again and !brief.stuck };
+        slot.* = .{ .pid = pid, .started = brief.started, .image = brief.image, .role = named.role, .sure = again and !brief.stuck };
         slot.comm_len = @intCast(brief.name().len);
         @memcpy(slot.comm_buf[0..slot.comm_len], brief.name());
         slot.name_len = @intCast(strz.displayText(&slot.name_buf, strz.clipUtf8(named.name, NAME_MAX)).len);
@@ -478,6 +479,15 @@ test "a shell shows its command, then nothing at its prompt again; a starter and
     try term.expectProgram("sleep", false);
     try term.say("\x03");
     try term.expectProgram("", true);
+}
+
+test "a shell that replaces itself is no shell at its prompt any more, also under its own name" {
+    if (!platform.is_linux or !childrenKnown()) return error.SkipZigTest;
+    var term = try TestTerminal.start(&.{ "/bin/sh", "-i" });
+    defer term.stop();
+    try term.expectProgram("", true);
+    try term.say("exec sh -c 'sleep 30; :'\n");
+    try term.expectProgram("sleep", false);
 }
 
 test "a script goes by its own name until a program takes the terminal over" {
