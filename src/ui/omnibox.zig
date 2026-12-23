@@ -521,7 +521,7 @@ pub const Omnibox = struct {
         if (idx >= self.catalog.items.len) return;
         const row = self.catalog.items[idx];
         if (row.kind != .action) return;
-        commandcat.recent.note(commandcat.keyOf(row));
+        commandcat.used(row);
         const win = self.face.ownerWindow() orelse return;
         window_mod.dispatchAction(win, row.action);
     }

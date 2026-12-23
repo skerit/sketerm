@@ -132,6 +132,7 @@ pub fn open(window: *Window) !void {
         .width = 640,
         .height = 480,
         .search_placeholder = "Search commands and tabs…",
+        .no_match = "Nothing matches",
     });
     const dialog = ld.dialog;
     const search = ld.search.?;
@@ -522,7 +523,7 @@ fn activateCommand(ctx_: ?*anyopaque, cand: suggest.Candidate) void {
     const host = copied(&host_buf, row.host) orelse return;
 
     // The process-wide store, shared with the omnibox.
-    commandcat.recent.note(commandcat.keyOf(row));
+    commandcat.used(row);
     close(ctx);
 
     if (row.kind == .domain) return win.newDurableTab(host) catch {

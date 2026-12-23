@@ -22,6 +22,8 @@ pub const Spec = struct {
     height: c_int,
     /// Search entry above the list; null for a picker with no filter.
     search_placeholder: ?[*:0]const u8 = null,
+    /// In the list while none of its rows shows.
+    no_match: ?[*:0]const u8 = null,
     /// Dim caption between the search entry and the list.
     header: ?[*:0]const u8 = null,
 };
@@ -76,6 +78,13 @@ pub fn build(spec: Spec) ListDialog {
     const listbox = c.gtk_list_box_new();
     c.gtk_list_box_set_selection_mode(@ptrCast(@alignCast(listbox)), c.GTK_SELECTION_BROWSE);
     c.gtk_widget_add_css_class(listbox, "boxed-list");
+    if (spec.no_match) |text| {
+        const none = c.gtk_label_new(text);
+        c.gtk_widget_add_css_class(none, "dim-label");
+        c.gtk_widget_set_margin_top(none, 18);
+        c.gtk_widget_set_margin_bottom(none, 18);
+        c.gtk_list_box_set_placeholder(@ptrCast(@alignCast(listbox)), none);
+    }
     c.gtk_scrolled_window_set_child(@ptrCast(@alignCast(scrolled)), listbox);
     c.gtk_box_append(@ptrCast(root), scrolled);
 

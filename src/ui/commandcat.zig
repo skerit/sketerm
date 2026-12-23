@@ -423,6 +423,27 @@ pub const recent_max = 4;
 /// their own `Mru` rather than touching this.
 pub var recent: Mru = .{};
 
+/// Remember `row` as run, unless it ends or throws away something: the
+/// next Enter on the bare list runs what is on top.
+pub fn used(row: Row) void {
+    if (!loses(row)) recent.note(keyOf(row));
+}
+
+fn loses(row: Row) bool {
+    return switch (row.kind) {
+        .action => switch (row.action) {
+            .close_tab, .close_pane, .panel_close, .mux_kill, .clear_scrollback, .clear_and_scrollback, .shader_clear => true,
+            else => false,
+        },
+        .file => switch (row.file_cmd orelse return false) {
+            .trash, .delete, .close_tab, .close_pane, .close_window => true,
+            else => false,
+        },
+        .editor => row.editor_cmd == .close_tab,
+        .domain => false,
+    };
+}
+
 /// Most-recently-activated commands, newest first, for one sitting.
 pub const Mru = struct {
     keys: [mru_cap]Key = @splat(.{ .kind = .action, .id = 0 }),
@@ -845,4 +866,25 @@ test "the recent rows are the newest ones this moment offers" {
     const full = mru.pick(shell.rows.items, &buf);
     try t.expectEqual(@as(usize, recent_max), full.len);
     try t.expectEqualStrings("Next Pane", shell.rows.items[full[0]].title);
+}
+
+test "what ends or throws away something is never under the next Enter" {
+    const Said = struct {
+        fn loss(title: []const u8) bool {
+            for ([_][]const u8{ "Close", "Kill", "Clear", "Delete", "Move to Trash" }) |word| {
+                if (std.mem.startsWith(u8, title, word)) return true;
+            }
+            return false;
+        }
+
+        fn check(row: Row) !void {
+            errdefer std.debug.print("{s}\n", .{row.title});
+            try t.expectEqual(loss(row.title), loses(row));
+        }
+    };
+    for (curated) |row| try Said.check(row);
+    for (std.enums.values(fcmd.Command)) |cmd|
+        try Said.check(.{ .icon = "", .title = fcmd.info(cmd).label, .desc = "", .group = .front, .kind = .file, .file_cmd = cmd });
+    for (std.enums.values(ecmd.Command)) |cmd|
+        try Said.check(.{ .icon = "", .title = ecmd.label(cmd), .desc = "", .group = .front, .kind = .editor, .editor_cmd = cmd });
 }
