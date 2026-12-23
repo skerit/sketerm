@@ -9,7 +9,10 @@
 //! closing the FIRST window leaves the others open, the remote-control
 //! socket included. The last folder of the last window ends the process.
 //!
-//! A panel that ends behind the folder leaves the folder alone.
+//! The command palette offers the folder's own commands: it takes what is
+//! typed right after the key that opens it, and leaves the keyboard in
+//! what a command opened. A panel that ends behind the folder leaves the
+//! folder alone.
 //!
 //! State is read back with the `browser-rows` verification command.
 //! Screenshots land in zig-out/smoke-files-*.png. Everything created here
@@ -259,6 +262,68 @@ fn terminalBeside(app: *appdrive.App, win: u32, pane: u32) ?[]const u8 {
     return null;
 }
 
+/// Commands of the folder run from the palette, typed without waiting for
+/// it to show.
+fn paletteCommands(app: *appdrive.App, win: u32, pane: u32) ?[]const u8 {
+    if (!paletteRun(app, win, "new tab")) return "typing into the palette";
+    if (!reaches(app, pane, "palette, New Tab", .{ .folders = 2, .folder = 1, .folder_row = true })) return "New Tab in the palette did not open a folder tab";
+    if (!paletteRun(app, win, "close tab")) return "typing into the palette";
+    if (!reaches(app, pane, "palette, Close Tab", .{ .folders = 1 })) return "Close Tab in the palette did not close the folder tab";
+
+    if (!paletteRun(app, win, "create new folder")) return "typing into the palette";
+    pumpFor(app, 1000);
+    app.typeText(win, "made") catch return "typing the folder's name";
+    app.pressKey(win, "return") catch return "typing Return";
+    if (!lists(app, pane, "palette, Create New Folder", 4)) return "the new folder's name did not get the keyboard";
+
+    if (!paletteRun(app, win, "filter")) return "typing into the palette";
+    pumpFor(app, 500);
+    app.typeText(win, "alph") catch return "typing a filter";
+    if (!lists(app, pane, "palette, Filter This Folder", 1)) return "the filter did not get the keyboard";
+    savePng(app, win, "palette-filter");
+    app.pressKey(win, "Escape") catch return "typing Escape";
+    if (!lists(app, pane, "filter closed", 4)) return "Escape did not close the filter";
+    // The palette has the keyboard while it is open, and Escape puts it
+    // back in the folder.
+    app.pressKey(win, "ctrl+shift+p") catch return "typing Ctrl+Shift+P";
+    app.pressKey(win, "ctrl+t") catch return "typing Ctrl+T";
+    pumpFor(app, 2000);
+    savePng(app, win, "palette");
+    const behind = folders(app, pane) orelse return "the folder behind the palette";
+    if (behind.folders != 1) return "Ctrl+T reached the folder behind the palette";
+    app.pressKey(win, "Escape") catch return "typing Escape";
+    app.pressKey(win, "ctrl+t") catch return "typing Ctrl+T";
+    if (!reaches(app, pane, "after the palette, Ctrl+T", .{ .folders = 2, .folder = 1, .folder_row = true })) return "after Escape in the palette the folder no longer takes keys";
+    app.pressKey(win, "ctrl+w") catch return "typing Ctrl+W";
+    if (!reaches(app, pane, "after the palette, Ctrl+W", .{ .folders = 1 })) return "Ctrl+W did not close the folder tab";
+    return null;
+}
+
+fn paletteRun(app: *appdrive.App, win: u32, name: []const u8) bool {
+    app.pressKey(win, "ctrl+shift+p") catch return false;
+    app.typeText(win, name) catch return false;
+    app.pressKey(win, "return") catch return false;
+    return true;
+}
+
+/// Wait until the folder on screen lists `want` rows.
+fn lists(app: *appdrive.App, pane: u32, what: []const u8, want: usize) bool {
+    const t0 = clock.nowMs();
+    var last: usize = 0;
+    while (clock.nowMs() - t0 < STEP_MS) {
+        pumpFor(app, 150);
+        const parsed = listing(app, struct { n_items: usize = 0 }, pane) orelse continue;
+        defer parsed.deinit();
+        last = parsed.value.listing.n_items;
+        if (last == want) {
+            say("{s}: {d} row(s)", .{ what, want });
+            return true;
+        }
+    }
+    say("{s}: {d} row(s), wanted {d}", .{ what, last, want });
+    return false;
+}
+
 /// A panel that ends while the folder is in front of it leaves the
 /// folder as it was: its place in the pane, its name on the tab, the keys.
 fn panelBehind(app: *appdrive.App, win: u32, pane: u32) ?[]const u8 {
@@ -273,7 +338,8 @@ fn panelBehind(app: *appdrive.App, win: u32, pane: u32) ?[]const u8 {
     const panel = ask(app, struct { ok: bool = false, panel_id: u32 = 0 }, show) orelse return "the panel was refused";
     defer panel.deinit();
     if (listHeight(app, pane, false) == null) return "the panel did not cover the folder";
-    if (!action(app, "toggle_browser_face")) return "the toggle_browser_face action was refused";
+    // A panel has no keys of its own: the window answers the palette's.
+    if (!paletteRun(app, win, "show file browser")) return "typing into the palette";
     if (listHeight(app, pane, true) == null) return "the folder did not come back over the panel";
 
     const close = std.fmt.bufPrint(&buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d},\"pane\":{d}}}\n", .{ panel.value.panel_id, pane }) catch return "the request to close the panel";
@@ -349,10 +415,10 @@ fn firstWindowCloses(app: *appdrive.App, first: u32, first_pane: u32) ?[]const u
     app.focusWindow(second) catch return "focusing the second window";
     app.pressKey(second, "ctrl+t") catch return "typing Ctrl+T";
     if (!reaches(app, pane, "second window, Ctrl+T", .{ .folders = 2, .folder = 1, .folder_row = true })) return "the second window no longer takes keys";
-    say("closing its last folder", .{});
+    say("closing its last folder, from the palette in it", .{});
     app.pressKey(second, "ctrl+w") catch return "typing Ctrl+W";
     if (!reaches(app, pane, "second window, Ctrl+W", .{ .folders = 1 })) return "Ctrl+W did not close the folder";
-    app.pressKey(second, "ctrl+w") catch return "typing Ctrl+W";
+    if (!paletteRun(app, second, "close tab")) return "typing into the palette";
     const t0 = clock.nowMs();
     while (true) {
         pumpFor(app, 100);
@@ -476,6 +542,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     if (folderTabs(app, win, pane)) |why| return fail("folder tabs: {s}", .{why});
     if (terminalBeside(app, win, pane)) |why| return fail("a terminal beside: {s}", .{why});
+    if (paletteCommands(app, win, pane)) |why| return fail("the palette: {s}", .{why});
     if (panelBehind(app, win, pane)) |why| return fail("a panel behind the folder: {s}", .{why});
     if (firstWindowCloses(app, win, pane)) |why| return fail("two windows: {s}", .{why});
 

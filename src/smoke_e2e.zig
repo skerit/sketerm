@@ -1422,7 +1422,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const app = drive orelse return fail("the palette stage needs the display session driver");
         const n = std.fmt.parseInt(u32, std.mem.span(rounds), 10) catch 1;
         for (0..n) |_| if (commandPaletteStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("command palette: typing 'tab' ranked New Tab top, and Enter ran it");
+        say("command palette: 'tab' + Enter opened a tab, 'close tab' closed it, and 'tab' opened one again");
         teardown();
         return 0;
     }
@@ -1600,7 +1600,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // The palette RANKS rather than filters. Also before copy mode,
         // for the same reason the sidebar stage is.
         if (commandPaletteStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("command palette: typing 'tab' ranked New Tab top, and Enter ran it");
+        say("command palette: 'tab' + Enter opened a tab, 'close tab' closed it, and 'tab' opened one again");
         if (copyModeStage(allocator, app, sock_path)) |why| return failMsg(why);
         say("copy mode selected a word with vi motions and yanked it to the clipboard");
         if (hintsStage(allocator, app, sock_path)) |why| return failMsg(why);
@@ -2935,6 +2935,10 @@ fn focusNewBrowserTab(allocator: std.mem.Allocator, app: *appdrive.App, sock_pat
 /// Hints does not. The tab count is therefore the ranking assertion and
 /// it cannot pass by accident. `commandcat.zig` pins the same
 /// expectation as a unit test; this proves the GUI wires it up.
+///
+/// "close tab" then takes the tab away again, and "tab" has to open one
+/// a second time: Close Tab heads the bare list by then, so a query the
+/// entry did not take would close a tab instead of opening one.
 fn commandPaletteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8) ?[]const u8 {
     _ = app.drainLive(1_000);
     if (app.windows.items.len == 0) return "the display session lost its window";
@@ -2951,6 +2955,46 @@ fn commandPaletteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_pa
         keep_n = listPaneIds(r, &keep_ids);
     }
 
+    const steps = [_]struct { query: []const u8, tabs: usize, wrong: []const u8 }{
+        .{ .query = "tab", .tabs = before + 1, .wrong = "the palette's top-ranked row for 'tab' did not open a new tab" },
+        .{ .query = "close tab", .tabs = before, .wrong = "the palette's top-ranked row for 'close tab' did not close the tab" },
+        .{ .query = "tab", .tabs = before + 1, .wrong = "with Close Tab used last, 'tab' in the palette did not open a new tab" },
+    };
+    for (steps) |step| {
+        if (paletteTabs(allocator, app, sock_path, win_id, step.query, step.tabs, step.wrong)) |why| return why;
+    }
+
+    // Put the window back the way the later stages expect it. The
+    // count is re-read BEFORE each close, never after one is assumed to
+    // have landed, or a slow close closes a tab the next stage wanted.
+    closeAddedPanes(allocator, sock_path, app, keep_ids[0..keep_n]);
+    // ...and focused where they expect it. Closing a tab lands the
+    // selection wherever libadwaita chooses, which is not necessarily
+    // the tab holding pane 1 — and every later stage that types into
+    // "the shell" then asserts on pane 1.
+    if (roundtrip(allocator, sock_path, "{\"cmd\":\"focus\",\"pane\":1}\n")) |r| allocator.free(r);
+    _ = app.waitIdle(300, 5_000);
+    // Hand the next stage a QUIET window: the dialog dismisses with a
+    // fade, and until it finishes GTK can still route (and eat) the
+    // first keystrokes typed at the shell underneath.
+    if (app.windows.items.len > 0)
+        _ = app.waitVisualSettle(mainWin(app).id, 300, 5_000, 0.002, null);
+    return null;
+}
+
+/// Open the command palette in pane 1's window, type `query`, press
+/// Enter at once and wait for the window to have `want` tabs.
+/// @return null when it got them, `wrong` when it did not, else why the
+///         palette could not be driven.
+fn paletteTabs(
+    allocator: std.mem.Allocator,
+    app: *appdrive.App,
+    sock_path: [:0]const u8,
+    win_id: u32,
+    query: []const u8,
+    want: usize,
+    wrong: []const u8,
+) ?[]const u8 {
     // Open it through the same action the keybind dispatches, in pane
     // 1's window: unaddressed, the action goes to whichever window GTK
     // last made active, and a window an earlier stage left open opened
@@ -2973,48 +3017,24 @@ fn commandPaletteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_pa
     // toplevel an earlier stage left mapped had taken the keyboard.
     // No screenshot on the happy path: the verdict below is behavioural,
     // and the failure branch keeps a frame.
-    if (editorlang_stage.paletteQuery(app, win_id, win_id, "tab")) |why| return why;
+    if (editorlang_stage.paletteQuery(app, win_id, win_id, query)) |why| return why;
 
-    // This check is self-validating, which is why it is the one that
-    // matters: with an EMPTY entry the top row is the catalogue's first,
-    // "Copy", and copy_selection opens no tab. So a tab appearing proves
-    // BOTH that the entry took the text and that ranking chose a
-    // tab-opening row over the earlier-in-catalogue decoys.
-    var got: usize = before;
+    var got: usize = 0;
     var tries: u32 = 0;
     while (tries < 50) : (tries += 1) {
         got = tabCount(allocator, sock_path) orelse got;
-        if (got == before + 1) break;
+        if (got == want) return null;
         pumpFor(app, 100);
     }
-    if (got != before + 1) {
-        _ = c.fprintf(platform.stderr(), "smoke-e2e: palette tabs %zu -> %zu\n", before, got);
-        if (app.screenshotPng(win_id, 1400, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("/tmp/sketerm-e2e-command-palette-fail.png", shot.png);
-        } else |_| {}
-        // Leave nothing armed if the WRONG row won: hints_open (the
-        // decoy) puts the pane into hint mode.
-        app.pressKey(null, "escape") catch {};
-        return "the palette's top-ranked row for 'tab' did not open a new tab";
-    }
-
-    // Put the window back the way the later stages expect it. The
-    // count is re-read BEFORE each close, never after one is assumed to
-    // have landed, or a slow close closes a tab the next stage wanted.
-    closeAddedPanes(allocator, sock_path, app, keep_ids[0..keep_n]);
-    // ...and focused where they expect it. Closing a tab lands the
-    // selection wherever libadwaita chooses, which is not necessarily
-    // the tab holding pane 1 — and every later stage that types into
-    // "the shell" then asserts on pane 1.
-    if (roundtrip(allocator, sock_path, "{\"cmd\":\"focus\",\"pane\":1}\n")) |r| allocator.free(r);
-    _ = app.waitIdle(300, 5_000);
-    // Hand the next stage a QUIET window: the dialog dismisses with a
-    // fade, and until it finishes GTK can still route (and eat) the
-    // first keystrokes typed at the shell underneath.
-    if (app.windows.items.len > 0)
-        _ = app.waitVisualSettle(mainWin(app).id, 300, 5_000, 0.002, null);
-    return null;
+    _ = c.fprintf(platform.stderr(), "smoke-e2e: palette \"%.*s\": %zu tabs, wanted %zu\n", @as(c_int, @intCast(query.len)), query.ptr, got, want);
+    if (app.screenshotPng(win_id, 1400, null, 0)) |shot| {
+        defer allocator.free(shot.png);
+        writePng("/tmp/sketerm-e2e-command-palette-fail.png", shot.png);
+    } else |_| {}
+    // Leave nothing armed if the WRONG row won: hints_open (the decoy)
+    // puts the pane into hint mode.
+    app.pressKey(null, "escape") catch {};
+    return wrong;
 }
 
 /// Tree-style tabs, browser scope: while the sidebar is open it is the
