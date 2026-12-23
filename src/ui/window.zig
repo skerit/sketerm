@@ -1341,6 +1341,7 @@ pub const Window = struct {
     const resolveDefaultColors = winconfig.resolveDefaultColors;
     const resolveColorsFor = winconfig.resolveColorsFor;
     pub const openPrefs = winconfig.openPrefs;
+    pub const openPrefsAt = winconfig.openPrefsAt;
     const persistConfig = winconfig.persistConfig;
     const refreshBgSource = winconfig.refreshBgSource;
     const refreshShaderSource = winconfig.refreshShaderSource;

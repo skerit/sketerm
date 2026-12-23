@@ -760,12 +760,23 @@ pub fn pushPaneColors(self: *Window, pane: *Pane, s: *const ProfileSettings) voi
     );
 }
 
-/// Open the preferences dialog. Live-applies changes via
-/// applyConfigChange + persists to ~/.config/sketerm/config.conf
-/// on every mutation.
+/// Open the preferences at the page about what the focused pane shows.
+/// Changes apply live through applyConfigChange, which also saves them to
+/// config.conf.
 pub fn openPrefs(self: *Window) void {
+    const face = if (self.focusedPane()) |pane| pane.faces.front() else null;
+    openPrefsAt(self, if (face) |kind| switch (kind) {
+        .browser => .files,
+        .editor => .editor,
+        .web => .browser,
+        .panel => null,
+    } else null);
+}
+
+/// `openPrefs` at a given page, or at the one looked at last.
+pub fn openPrefsAt(self: *Window, page: ?@import("prefs.zig").Page) void {
     const prefs = @import("prefs.zig");
-    prefs.open(self.allocator, @ptrCast(self.app_window), @ptrCast(self), self.config, prefsApplyCallback) catch |err| {
+    prefs.open(self.allocator, @ptrCast(self.app_window), @ptrCast(self), self.config, prefsApplyCallback, page) catch |err| {
         std.debug.print("sketerm: prefs dialog: {s}\n", .{@errorName(err)});
     };
 }
@@ -1082,13 +1093,16 @@ test "continuous shader animation suppresses graphics offload" {
     try std.testing.expect(!graphicsOffloadEnabled(&config, false, true));
 }
 
+/// How long a changed setting waits for the next one before it is saved.
+pub const SAVE_DELAY_MS: c_uint = 400;
+
 /// Arm (or re-arm) the debounced config.conf write. The single
 /// entry point for every in-app config mutation that persists.
 pub fn scheduleConfigSave(self: *Window) void {
     @import("prefs.zig").noteTabSidebarWidth(@ptrCast(self), self.config.tab_sidebar_width);
     if (self.config_save.source != 0)
         _ = c.g_source_remove(self.config_save.source);
-    const source = c.g_timeout_add(400, @ptrCast(&onConfigSaveTick), @ptrCast(self));
+    const source = c.g_timeout_add(SAVE_DELAY_MS, @ptrCast(&onConfigSaveTick), @ptrCast(self));
     self.config_save.scheduled(source);
 }
 

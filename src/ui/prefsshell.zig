@@ -158,6 +158,13 @@ pub const Shell = struct {
         c.gtk_list_box_select_row(self.list, self.pages.items[at].row);
     }
 
+    /// `select` in a window somebody may be searching in: the search kept
+    /// only the pages it found something on.
+    pub fn goTo(self: *Shell, index: usize) void {
+        c.gtk_editable_set_text(@ptrCast(@alignCast(self.search)), "");
+        self.select(index);
+    }
+
     pub fn selected(self: *Shell) usize {
         const row = c.gtk_list_box_get_selected_row(self.list) orelse return 0;
         return @intCast(@max(0, c.gtk_list_box_row_get_index(row)));

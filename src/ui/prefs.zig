@@ -202,21 +202,23 @@ const Ctx = struct {
     }
 };
 
-/// Open a non-modal preferences window associated with `parent_window`. Caller
-/// (Window) provides the apply callback that lives-updates state and
-/// persists to disk. Memory: Ctx is heap-allocated; freed when the
-/// window emits "destroy".
+/// Open the preferences of window `win_ptr` (its identity here, whatever it
+/// points at), or bring them forward, at `page`; null shows the page that
+/// was looked at last. `apply` hears every change and also saves it.
 pub fn open(
     allocator: std.mem.Allocator,
     parent_window: *c.GtkWindow,
     win_ptr: *WindowOpaque,
     initial: Config,
     apply: ApplyFn,
+    page: ?Page,
 ) !void {
     if (contextForWindow(win_ptr)) |ctx| {
+        if (page) |p| if (ctx.shell) |shell| shell.goTo(@intFromEnum(p));
         if (ctx.dialog) |dialog| c.gtk_window_present(@ptrCast(dialog));
         return;
     }
+    if (page) |p| last_page = @intFromEnum(p);
     return openForProfile(allocator, parent_window, win_ptr, initial, apply, "");
 }
 
@@ -299,20 +301,9 @@ fn openForProfile(
     ctx.live_next = first_context;
     first_context = ctx;
 
-    for ([_]PageBuilder{
-        &profilesPage,
-        &appearancePage,
-        &colorsPage,
-        &terminalPage,
-        &windowPage,
-        &filesPage,
-        &editorPage,
-        &browserPage,
-        &renderingPage,
-        &keybindsPage,
-    }) |builder| {
+    for (std.enums.values(Page)) |p| {
         const page: *c.AdwPreferencesPage = @ptrCast(@alignCast(c.adw_preferences_page_new()));
-        builder(page, ctx);
+        p.builder()(page, ctx);
         shell.add(page);
     }
     shell.select(last_page);
@@ -504,6 +495,35 @@ test "Preferences: an open dialog does not undo what the window learned since" {
 }
 
 const PageBuilder = *const fn (page: *c.AdwPreferencesPage, ctx: *Ctx) void;
+
+/// The pages, in the order the sidebar lists them.
+pub const Page = enum {
+    profiles,
+    appearance,
+    colors,
+    terminal,
+    window,
+    files,
+    editor,
+    browser,
+    rendering,
+    keybinds,
+
+    fn builder(self: Page) PageBuilder {
+        return switch (self) {
+            .profiles => &profilesPage,
+            .appearance => &appearancePage,
+            .colors => &colorsPage,
+            .terminal => &terminalPage,
+            .window => &windowPage,
+            .files => &filesPage,
+            .editor => &editorPage,
+            .browser => &browserPage,
+            .rendering => &renderingPage,
+            .keybinds => &keybindsPage,
+        };
+    }
+};
 
 // ── Profiles page ───────────────────────────────────────────────
 
