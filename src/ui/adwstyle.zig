@@ -7,9 +7,10 @@
 //! the rest, but knows none of these widgets: icons touched the text,
 //! text touched the frame, and a description looked like its title.
 //!
-//! So this adds only what such a theme cannot: distances, sizes and
-//! dimming, and no colour but the theme's. It sits right above the theme, so
-//! the user's own gtk.css still has the last word.
+//! So this adds only what such a theme cannot: distances, sizes, dimming,
+//! and the classes that give a word the theme's colour for "look here" or
+//! "this failed". It sits right above the theme, so the user's own gtk.css
+//! still has the last word.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
@@ -18,7 +19,22 @@ const c = @import("../c.zig").c;
 /// its own stylesheet over it.
 const LOADED = "Adwaita-empty";
 
+/// The colours `CSS` asks for by name, for a theme that does not name them:
+/// this goes below the theme, whose own ones win.
+const COLORS: [:0]const u8 =
+    \\@define-color accent_color mix(@theme_selected_bg_color, @theme_fg_color, 0.25);
+    \\@define-color success_color #26a269;
+    \\@define-color warning_color #cd9309;
+    \\@define-color error_color #e01b24;
+;
+
 const CSS: [:0]const u8 =
+    // ── words that stand out ──
+    // Not on what a theme draws for these classes itself.
+    \\.accent:not(entry):not(button) { color: @accent_color; }
+    \\.success:not(entry):not(button):not(infobar):not(spinbutton) { color: @success_color; }
+    \\.warning:not(entry):not(button):not(infobar):not(spinbutton) { color: @warning_color; }
+    \\.error:not(entry):not(button):not(infobar):not(spinbutton) { color: @error_color; }
     // ── rows ──
     \\row > box.header { margin: 0 12px; border-spacing: 6px; min-height: 48px; }
     \\row > box.header > .icon:dir(ltr), row > box.header > .prefixes:dir(ltr) { margin-right: 6px; }
@@ -95,15 +111,16 @@ pub fn install() void {
     defer if (name) |n| c.g_free(n);
     if (!missing(if (name) |n| std.mem.span(n) else "")) return;
     installed = true;
+    // GTK adds the theme itself at SETTINGS, not at THEME.
+    add(display, COLORS, c.GTK_STYLE_PROVIDER_PRIORITY_FALLBACK);
+    add(display, CSS, c.GTK_STYLE_PROVIDER_PRIORITY_SETTINGS + 1);
+}
+
+fn add(display: *c.GdkDisplay, css: [:0]const u8, priority: c_uint) void {
     const provider = c.gtk_css_provider_new();
     defer c.g_object_unref(provider);
-    c.gtk_css_provider_load_from_string(provider, CSS.ptr);
-    c.gtk_style_context_add_provider_for_display(
-        display,
-        @ptrCast(@alignCast(provider)),
-        // GTK adds the theme itself at SETTINGS, not at THEME.
-        c.GTK_STYLE_PROVIDER_PRIORITY_SETTINGS + 1,
-    );
+    c.gtk_css_provider_load_from_string(provider, css.ptr);
+    c.gtk_style_context_add_provider_for_display(display, @ptrCast(@alignCast(provider)), priority);
 }
 
 fn missing(theme: []const u8) bool {
