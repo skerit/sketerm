@@ -288,6 +288,11 @@ pub const ETab = struct {
     /// through and undo walks back through the reload.
     keep_active: bool = false,
     loading: bool = false,
+    /// Never shown yet, so nothing was read, laid out, parsed or asked of
+    /// a server: the file is loaded by `EditorView.wake`. `loading` is
+    /// true and `doc` is frozen all the while, so every path that waits
+    /// for a load already leaves the tab alone.
+    unloaded: bool = false,
     /// Generation for in-flight IO; 0 = idle.
     io_gen: u64 = 0,
     /// Invalidates probes even when a load or save finished before they returned.
@@ -478,6 +483,16 @@ pub const ETab = struct {
 
     pub fn isDirty(self: *const ETab) bool {
         return self.doc.isDirty() or (self.saving_state != null and self.saving_state.? != self.doc.state());
+    }
+
+    /// Where the caret is, or will be once the file is loaded.
+    pub fn restCaret(self: *const ETab) usize {
+        return self.want_cursor orelse self.sels.primary().head;
+    }
+
+    /// The first visible line, now or once the file is loaded.
+    pub fn restTopLine(self: *const ETab) usize {
+        return self.want_top_line orelse self.anchor.line;
     }
 
     pub fn title(self: *const ETab) []const u8 {
@@ -950,6 +965,7 @@ pub const EditorView = struct {
             t.language.setConfig(self.insert_spaces, self.tab_width);
             t.layout.tab_cols = t.language.indent.tab_width;
             t.layout.theme = self.theme;
+            if (t.unloaded) continue;
             // Language/on-off may have changed with the config; this
             // also re-invalidates the layout cache.
             self.ensureHighlighter(t);
@@ -1059,6 +1075,9 @@ pub const EditorView = struct {
     /// a supported state — the affected lines simply render
     /// unhighlighted until the parse lands.
     pub fn scheduleParse(self: *EditorView, tab: *ETab) void {
+        // Nobody sees the colours of a tab that is behind another; `activate`
+        // comes back here.
+        if (tab != self.active) return;
         const hl = tab.hl orelse return;
         if (!hl.isStale(&tab.doc)) return;
         if (tab.doc.rope.len() <= SYNC_PARSE_LIMIT) {
@@ -1670,26 +1689,23 @@ pub const EditorView = struct {
         // saved set when there is one.
         if (state.files.len > 0) {
             const placeholder = self.active;
-            for (state.files) |f| self.openSpecRestored(
-                f.spec,
-                @intCast(f.cursor),
-                if (f.top_line > 0) @intCast(f.top_line) else null,
-                f.project,
-            );
+            const idx = @min(state.active, state.files.len - 1);
+            var front: ?*ETab = null;
+            for (state.files, 0..) |f, i| {
+                const tab = self.openSpecRestored(
+                    f.spec,
+                    @intCast(f.cursor),
+                    if (f.top_line > 0) @intCast(f.top_line) else null,
+                    f.project,
+                );
+                if (i == idx or front == null) front = tab orelse front;
+            }
+            // Before the placeholder goes: GTK would show its neighbour, and
+            // so load it.
+            if (front) |tab| self.showTab(tab);
             if (placeholder) |ph| {
                 if (!ph.isDirty() and ph.spec == null and self.tabs.items.len > 1)
                     self.closeTabForce(ph);
-            }
-            const idx = @min(state.active, state.files.len -| 1);
-            // Tabs were appended in file order after any placeholder.
-            var seen: u64 = 0;
-            for (self.tabs.items) |t| {
-                if (t.spec == null) continue;
-                if (seen == idx) {
-                    self.tabhost.setCurrentPage(t.page);
-                    break;
-                }
-                seen += 1;
             }
         }
         return self;
@@ -2237,8 +2253,16 @@ pub const EditorView = struct {
         return null;
     }
 
-    /// New tab; with a spec, an async load starts immediately.
+    /// New tab, shown at once; with a spec, its load starts immediately.
     pub fn newTab(self: *EditorView, spec: ?[]const u8) ?*ETab {
+        const tab = self.addTab(spec) orelse return null;
+        self.showTab(tab);
+        return tab;
+    }
+
+    /// A tab in the strip and nothing more: ninety of them cost as much as
+    /// their labels. The caller shows one tab afterwards.
+    fn addTab(self: *EditorView, spec: ?[]const u8) ?*ETab {
         const tab = self.allocator.create(ETab) catch return null;
         const page = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
         tab.* = .{
@@ -2259,7 +2283,10 @@ pub const EditorView = struct {
             .git = gitdiff.Marks.init(self.allocator),
             .outline = outline_mod.Outline.init(self.allocator),
             .language = doclang.DocLang.init(self.allocator),
+            .unloaded = true,
+            .loading = true,
         };
+        tab.doc.frozen = true;
         self.installDocObservers(tab);
         tab.language.setConfig(self.insert_spaces, self.tab_width);
         tab.layout.tab_cols = tab.language.indent.tab_width;
@@ -2276,8 +2303,23 @@ pub const EditorView = struct {
             tab.destroy();
             return null;
         };
-        self.tabhost.setCurrentPage(page.?);
-        self.active = tab;
+        return tab;
+    }
+
+    /// Bring `tab` to the front, loading it when this is the first time.
+    pub fn showTab(self: *EditorView, tab: *ETab) void {
+        self.tabhost.setCurrentPage(tab.page);
+        // GTK selects the first page by itself, before `tabs` holds it.
+        if (self.active != tab) self.activate(tab);
+    }
+
+    /// Start what a tab that was only listed put off: its load, its
+    /// language server and its project. Does nothing the second time.
+    pub fn wake(self: *EditorView, tab: *ETab) void {
+        if (!tab.unloaded) return;
+        tab.unloaded = false;
+        tab.loading = false;
+        tab.doc.frozen = false;
         self.applyWrapWidth(tab);
         tab.layout.theme = self.theme;
         self.ensureHighlighter(tab);
@@ -2285,34 +2327,41 @@ pub const EditorView = struct {
         self.attachLsp(tab);
         editorproj.resolveProject(self, tab);
         self.refresh(tab);
-        return tab;
     }
 
     /// Open (or focus) `spec`; `cursor` restores after the load.
     pub fn openSpec(self: *EditorView, spec: []const u8, cursor: ?usize) void {
-        self.openSpecRestored(spec, cursor, null, "");
+        if (self.openSpecRestored(spec, cursor, null, "")) |tab| self.showTab(tab);
     }
 
-    /// `openSpec` plus the session state a layout restore carries. An
-    /// ALREADY OPEN spec is focused, never opened twice — which is what
-    /// keeps a crash-recovered buffer (opened first, from `attach`) and
-    /// the restored session from producing two tabs for one file.
+    /// Open many files with the last one in front, as one `openSpec` after
+    /// another would; the others are not read until they are shown.
+    pub fn openSpecs(self: *EditorView, specs: []const []const u8) void {
+        var last: ?*ETab = null;
+        for (specs) |spec| last = self.openSpecRestored(spec, null, null, "") orelse last;
+        if (last) |tab| self.showTab(tab);
+    }
+
+    /// The tab of `spec`, added UNLOADED (see `ETab.unloaded`) when there is
+    /// none, with the session state a layout restore carries. An ALREADY
+    /// OPEN spec is answered, never opened twice, which is what keeps a
+    /// crash-recovered buffer (opened first, from `attach`) and the restored
+    /// session from producing two tabs for one file. Shows nothing: after
+    /// the last one, the caller calls `showTab`.
     pub fn openSpecRestored(
         self: *EditorView,
         spec: []const u8,
         cursor: ?usize,
         top_line: ?usize,
         project_root: []const u8,
-    ) void {
-        if (self.tabForSpec(spec)) |t| {
-            self.tabhost.setCurrentPage(t.page);
-            return;
-        }
-        const tab = self.newTab(spec) orelse return;
+    ) ?*ETab {
+        if (self.tabForSpec(spec)) |t| return t;
+        const tab = self.addTab(spec) orelse return null;
         tab.want_cursor = cursor;
         tab.want_top_line = top_line;
         if (project_root.len > 0)
             tab.restored_project = self.allocator.dupe(u8, project_root) catch null;
+        return tab;
     }
 
     fn hostCloseCb(ctx: ?*anyopaque, page: *c.GtkWidget) void {
@@ -2343,7 +2392,19 @@ pub const EditorView = struct {
     fn onSwitchPage(_: *c.GtkNotebook, page: *c.GtkWidget, _: c.guint, user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(EditorView, user);
         if (self.widgets_dead) return;
-        self.active = self.findTabByPage(page);
+        self.activate(self.findTabByPage(page));
+    }
+
+    /// `tab` is the one in front now: load it if nobody saw it before, and
+    /// catch up on what was put off while it was behind another.
+    fn activate(self: *EditorView, tab_or_null: ?*ETab) void {
+        self.active = tab_or_null;
+        if (tab_or_null) |tab| {
+            self.wake(tab);
+            // The view may have been resized meanwhile.
+            self.applyWrapWidth(tab);
+            self.scheduleParse(tab);
+        }
         editorio.updateBanner(self);
         self.applyPaneFaceTitle();
         if (self.active) |tab| {
@@ -2409,8 +2470,8 @@ pub const EditorView = struct {
         };
         self.closed_docs.append(self.allocator, .{
             .spec = spec_copy,
-            .cursor = @intCast(tab.sels.primary().head),
-            .top_line = tab.anchor.line,
+            .cursor = @intCast(tab.restCaret()),
+            .top_line = tab.restTopLine(),
             .project = root_copy,
         }) catch {
             self.allocator.free(spec_copy);
@@ -2437,7 +2498,7 @@ pub const EditorView = struct {
             self.allocator.free(entry.spec);
             self.allocator.free(entry.project);
         }
-        self.openSpecRestored(entry.spec, entry.cursor, entry.top_line, entry.project);
+        if (self.openSpecRestored(entry.spec, entry.cursor, entry.top_line, entry.project)) |tab| self.showTab(tab);
     }
 
     pub fn closeTabForce(self: *EditorView, tab: *ETab) void {
@@ -2525,6 +2586,7 @@ pub const EditorView = struct {
     /// Park a cross-file change for `tab`, which must be LOADING: it is
     /// applied when that load lands or reported when it cannot.
     pub fn deferEdit(self: *EditorView, tab: *ETab, kind: deferred.Kind, payload: []const u8) !void {
+        self.wake(tab);
         try self.deferred.push(self.allocator, kind, tab.spec orelse "", payload, tab.id, tab.io_gen);
     }
 
@@ -2641,9 +2703,8 @@ pub const EditorView = struct {
             // SECOND tab for it — two Documents and two DocSyncs issuing
             // didOpen/didChange for one URI, which desyncs the server.
             if (!specEql(ts, spec)) continue;
-            self.tabhost.setCurrentPage(t.page);
-            self.active = t;
-            self.applyWantPos(t, place);
+            self.showTab(t);
+            if (t.loading) t.want_pos = place else self.applyWantPos(t, place);
             return;
         }
         const tab = self.newTab(spec) orelse return;
@@ -3709,6 +3770,7 @@ pub const EditorView = struct {
     // ---- Save As / Open pickers ---------------------------------------
 
     pub fn saveTabAs(self: *EditorView, tab: *ETab) void {
+        self.wake(tab);
         if (tab.io_gen != 0 or tab.loading) {
             self.setStatus("Wait for the current load or save to finish.");
             return;
@@ -3779,7 +3841,7 @@ pub const EditorView = struct {
         }
         const view = ctx.fence.viewIfAlive() orelse return;
         const res = result orelse return;
-        for (res.specs) |spec| view.openSpec(spec, null);
+        view.openSpecs(res.specs);
     }
 
     // ---- toolbar ------------------------------------------------------
@@ -4818,8 +4880,8 @@ pub const EditorView = struct {
                 t.restored_project orelse "";
             try files.append(arena, .{
                 .spec = try arena.dupe(u8, spec),
-                .cursor = @intCast(t.sels.primary().head),
-                .top_line = @intCast(t.anchor.line),
+                .cursor = @intCast(t.restCaret()),
+                .top_line = @intCast(t.restTopLine()),
                 .project = try arena.dupe(u8, root),
             });
             i += 1;

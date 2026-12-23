@@ -718,7 +718,7 @@ pub const Manager = struct {
     /// server must never produce a dialog or an error line.
     pub fn attachTab(self: *Manager, tab: *ETab) void {
         const conf = self.cfg() orelse return;
-        if (!conf.editor_lsp) return;
+        if (!conf.editor_lsp or tab.unloaded) return;
         const spec = tab.spec orelse return;
         const loc = paths.parseSpec(spec);
         // Remote documents: the server must run near the files, so the

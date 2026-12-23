@@ -487,6 +487,7 @@ fn recoverOne(view: *EditorView, entry: journal.Entry) bool {
     if (tab.loading) {
         tab.io_gen = 0;
         tab.loading = false;
+        tab.unloaded = false;
         tab.keep_active = false;
         view.failDeferredEdits(tab.id, "the document was replaced by a recovered buffer");
     }

@@ -727,6 +727,8 @@ fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
         tab.disk = .{};
         tab.doc.frozen = false;
         tab.keep_active = false;
+        tab.want_cursor = null;
+        tab.want_top_line = null;
         clearAlert(view, tab);
         undelivered = false;
         view.deliverDeferredEdits(tab, job.gen);
@@ -784,6 +786,7 @@ fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
     if (view.lsp) |m| m.onDocumentReplaced(tab) else view.attachLsp(tab);
     if (tab.want_pos) |p| {
         tab.want_pos = null;
+        tab.want_top_line = null;
         view.applyWantPos(tab, p);
     } else if (tab.want_top_line) |top| {
         // Restored scroll: a LINE, so it survives a different pane width

@@ -122,7 +122,7 @@ pub const EditorWindow = struct {
         if (req.specs.len == 0) {
             _ = self.view.newTab(null);
         } else {
-            for (req.specs) |spec| self.view.openSpec(spec, null);
+            self.view.openSpecs(req.specs);
             if (req.position) |pos| self.armGoto(pos);
         }
 
@@ -151,7 +151,7 @@ pub const EditorWindow = struct {
     /// Open `req`'s documents as tabs of this window and bring it to
     /// the front. `req` is borrowed, exactly as in `open`.
     pub fn openMore(self: *EditorWindow, req: model.Request) void {
-        for (req.specs) |spec| self.view.openSpec(spec, null);
+        self.view.openSpecs(req.specs);
         if (req.position) |pos| self.armGoto(pos);
         self.syncTitle();
         c.gtk_window_present(@ptrCast(self.window));
