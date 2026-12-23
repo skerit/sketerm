@@ -292,6 +292,16 @@ fn Trampolines(comptime S: type) type {
     };
 }
 
+/// `modsFromState` back: the keys held with a key the page left alone.
+pub fn stateFromMods(mods: u32) c.GdkModifierType {
+    var state: c.GdkModifierType = 0;
+    if (mods & proto.mod_shift != 0) state |= c.GDK_SHIFT_MASK;
+    if (mods & proto.mod_ctrl != 0) state |= c.GDK_CONTROL_MASK;
+    if (mods & proto.mod_alt != 0) state |= c.GDK_ALT_MASK;
+    if (mods & proto.mod_super != 0) state |= c.GDK_SUPER_MASK;
+    return state;
+}
+
 pub fn modsFromState(state: c.GdkModifierType) u32 {
     var mods: u32 = 0;
     const s: c_int = @intCast(state);

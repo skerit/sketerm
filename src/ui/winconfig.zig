@@ -1504,6 +1504,7 @@ pub fn onThemeChanged(_: *c.GObject, _: *c.GParamSpec, user: ?*anyopaque) callco
     // A window in destroy still has its panes listed until the deferred
     // teardown idles run; their widgets are already dead.
     if (self.destroying) return;
+    @import("webface.zig").colorSchemeChanged();
     if (!self.config.auto_theme) return;
     for (self.panes.items) |p| {
         pushPaneColors(self, p, self.config.profileSettings(p.active_profile orelse ""));

@@ -14,6 +14,7 @@ const input = @import("../input.zig");
 const toolbtn = @import("../toolbtn.zig");
 const websession = @import("../websession.zig");
 const webfull = @import("../webfull.zig");
+const webframe = @import("../webframe.zig");
 const webhistory = @import("../webhistory.zig");
 const webroute = @import("../../web/route.zig");
 const webstore = @import("../webstore.zig");
@@ -271,6 +272,22 @@ pub fn pressed(self: *WebFace, keyval: c_uint, state: c.GdkModifierType) ?c.gboo
     }
     run(self, cmd orelse return null);
     return 1;
+}
+
+/// Whether the page is asked about a key pressed on it before `pressed`
+/// runs its command, which `keyUnused` then does.
+pub fn pageFirst(self: *WebFace, keyval: c_uint, state: c.GdkModifierType) bool {
+    if (!self.view_live or !self.cl.has(.key_unused)) return false;
+    const cmd = forKey(place(), keyval, state) orelse return false;
+    if (!cmds.info(cmd).page_first or !offered(self, cmd)) return false;
+    // A key the user gave to a window action is that action's.
+    return WindowKeys.of(self).works(cmd, keyval, state);
+}
+
+/// The page left a key of `pageFirst` alone.
+pub fn keyUnused(self: *WebFace, keyval: c_uint, mods: u32) void {
+    if (self.widgets_dead or focusWidget(self) != self.view_area) return;
+    _ = pressed(self, keyval, webframe.stateFromMods(mods));
 }
 
 /// The window's copy and paste, on the text the keyboard is in when that

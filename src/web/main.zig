@@ -41,6 +41,7 @@ const USAGE =
     \\           [--linger-ms N]
     \\           [--stream-dir PATH]  (pushed-stream sockets; default: beside
     \\            --socket, or a private dir under $XDG_RUNTIME_DIR)
+    \\           [--dark]  (pages see a dark desktop)
     \\           (--socket-fd N and --frames-inline are the daemon's
     \\            remote-helper launch shape)
     \\
@@ -159,6 +160,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             // adopts the fd, before CEF spawns any subprocess.
             i += 1;
             socket_fd = std.fmt.parseInt(c_int, std.mem.span(argv[i]), 10) catch -1;
+        } else if (std.mem.eql(u8, a, "--dark")) {
+            cefhost.desktop_dark = true;
+            cefhost.started_dark = true;
         } else if (std.mem.eql(u8, a, "--frames-inline")) {
             // Remote-helper mode: frames ride the socket in-band. The
             // GPU path would hand out dma-buf descriptors the bridge
@@ -456,6 +460,10 @@ fn buildCefArgv(argv: []const [*:0]const u8, features: [2][:0]u8, proxy: []const
             buf[n] = @ptrCast(@constCast(value));
             n += 1;
         }
+    }
+    if (cefhost.started_dark and n < buf.len) {
+        buf[n] = @ptrCast(@constCast("--force-dark-mode"));
+        n += 1;
     }
     // macOS has no ozone at all — Chromium uses its own windowing
     // layer, and `--ozone-platform=` is simply not a switch there. The

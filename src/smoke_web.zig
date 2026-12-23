@@ -1524,6 +1524,14 @@ const Client = struct {
     /// Gesture flag of the LAST popup request seen; the whole point of
     /// the GUI's popup policy, so the rig has to observe both values.
     popup_gesture: u8 = 0xff,
+    popup_disposition: u8 = 0xff,
+    popup_seq: u32 = 0,
+    /// Stage 22s: what a windowless engine leaves to its client.
+    hover: [3]struct { buf: [256]u8 = undefined, len: usize = 0 } = @splat(.{}),
+    unused_key: u32 = 0,
+    unused_seq: u32 = 0,
+    full_on: u8 = 0xff,
+    full_seq: u32 = 0,
     popup_url: [1024]u8 = @splat(0),
     popup_len: usize = 0,
 
@@ -2531,10 +2539,30 @@ const Client = struct {
                     for (p.denied) |n| self.pol_probe_denied += n;
                 }
             },
+            .ev_hover_text => {
+                const p = proto.decode(proto.EvHoverText, frame.payload) catch fail("ev_hover_text decode");
+                if (p.kind >= self.hover.len or p.text.len > 2048) fail("ev_hover_text out of range");
+                // A stage's own page can be a long `data:` link.
+                const h = &self.hover[p.kind];
+                h.len = @min(p.text.len, h.buf.len);
+                @memcpy(h.buf[0..h.len], p.text[0..h.len]);
+            },
+            .ev_key_unused => {
+                const p = proto.decode(proto.EvKeyUnused, frame.payload) catch fail("ev_key_unused decode");
+                self.unused_key = p.keyval;
+                self.unused_seq += 1;
+            },
+            .ev_fullscreen => {
+                const p = proto.decode(proto.EvFullscreen, frame.payload) catch fail("ev_fullscreen decode");
+                self.full_on = p.on;
+                self.full_seq += 1;
+            },
             .ev_popup_request => {
                 const p = proto.decode(proto.EvPopupRequest, frame.payload) catch fail("ev_popup_request decode");
                 self.popup_view = p.view;
                 self.popup_gesture = p.user_gesture;
+                self.popup_disposition = p.disposition;
+                self.popup_seq += 1;
                 self.popup_len = @min(p.url.len, self.popup_url.len);
                 @memcpy(self.popup_url[0..self.popup_len], p.url[0..self.popup_len]);
             },
@@ -2961,6 +2989,24 @@ const Client = struct {
         self.send(proto.InputPointer{ .view = view, .kind = @intFromEnum(proto.PointerKind.move), .x = x, .y = y, .button = 0, .clicks = 0, .mods = 0 });
         self.send(proto.InputPointer{ .view = view, .kind = @intFromEnum(proto.PointerKind.down), .x = x, .y = y, .button = 0, .clicks = 1, .mods = 0 });
         self.send(proto.InputPointer{ .view = view, .kind = @intFromEnum(proto.PointerKind.up), .x = x, .y = y, .button = 0, .clicks = 1, .mods = 0 });
+    }
+
+    /// Move over (x, y) until the hover text of `kind` is `want`.
+    fn waitHover(self: *Client, kind: u8, x: i32, y: i32, want: []const u8) bool {
+        const deadline = nowMs() + 10_000;
+        var nudge: i32 = 0;
+        while (nowMs() < deadline) : (nudge = 1 - nudge) {
+            self.send(proto.InputPointer{ .view = view_id, .kind = @intFromEnum(proto.PointerKind.move), .x = x + nudge, .y = y, .button = 0, .clicks = 0, .mods = 0 });
+            _ = self.drive(200, 0);
+            const got = &self.hover[kind];
+            if (std.mem.eql(u8, got.buf[0..got.len], want)) return true;
+        }
+        return false;
+    }
+
+    fn pressAsking(self: *Client, key: u8) void {
+        for ([_]proto.KeyKind{ .down, .up }) |kind|
+            self.send(proto.InputKey{ .view = view_id, .kind = @intFromEnum(kind), .keyval = key, .keycode = 0, .mods = proto.mod_ctrl, .text = "", .ask = @intFromBool(kind == .down) });
     }
 
     /// Send one `frame_repaint` and wait for ITS answer: the outcome, how
@@ -10465,6 +10511,63 @@ fn runMotionStage(cl: *Client, gpa: std.mem.Allocator) void {
     _ = cl.drive(500, 0);
 }
 
+/// Stage 22s: what a windowless engine leaves to its client. Hover text, the
+/// keys a page has no use for, full screen, and a link the user sends away.
+fn runClientShareStage(cl: *Client) void {
+    for ([_]proto.Cap{ .hover_text, .key_unused, .fullscreen, .desktop_scheme }) |cap|
+        if (!cl.acks(cap)) fail("stage 22s: hello_ack lacks a capability of the client's share");
+    cl.navigate("data:text/html,<title>share</title><style>*{position:absolute;margin:0}</style>" ++
+        "<a href='https://link.example/there' style='left:0;top:0;width:200px;height:100px'>link</a>" ++
+        "<p title='the tip' style='left:300px;top:0;width:200px;height:100px'>tip</p>" ++
+        "<div id=f style='left:0;top:200px;width:200px;height:100px;background:%23888' onclick='f.requestFullscreen()'></div>" ++
+        "<script>onkeydown=e=>{if(e.key=='h')e.preventDefault()}</script>");
+    if (!cl.waitHover(proto.hover_link, 50, 50, "https://link.example/there")) fail("stage 22s: the address of the link under the pointer never came");
+    if (!cl.waitHover(proto.hover_link, 100, 400, "")) fail("stage 22s: the link's address stayed after the pointer left it");
+    if (!cl.waitHover(proto.hover_tip, 400, 50, "the tip")) fail("stage 22s: the tooltip under the pointer never came");
+
+    // The page keeps Ctrl+H and has no use for Ctrl+J: were the first one
+    // reported too, it would come before the second.
+    cl.clickAt(view_id, 600, 400);
+    const keys = cl.unused_seq;
+    cl.pressAsking('h');
+    cl.pressAsking('j');
+    if (!cl.waitSeq(&cl.unused_seq, keys, 10_000)) fail("stage 22s: a key the page left alone was not reported");
+    if (cl.unused_key != 'j' or cl.unused_seq != keys + 1) fail("stage 22s: a key the page had a use for was reported");
+
+    const full = cl.full_seq;
+    cl.clickAt(view_id, 100, 250);
+    if (!cl.waitSeq(&cl.full_seq, full, 10_000) or cl.full_on != 1) fail("stage 22s: the page's full screen was not reported");
+    cl.send(proto.FullscreenExit{ .view = view_id });
+    if (!cl.waitSeq(&cl.full_seq, full + 1, 10_000) or cl.full_on != 0) fail("stage 22s: fullscreen_exit did not end it");
+    // The engine says so before the page has heard of it.
+    const small_by = nowMs() + 5_000;
+    while (std.mem.indexOf(u8, cl.evalWait("String(document.fullscreenElement)", false, 5_000), "null") == null) {
+        if (nowMs() > small_by) fail("stage 22s: the page still has an element on full screen");
+        _ = cl.drive(50, 0);
+    }
+
+    // The desktop turns dark and light again under an open page.
+    for ([_]bool{ true, false }) |dark| {
+        cl.send(proto.DesktopScheme{ .dark = @intFromBool(dark) });
+        const until = nowMs() + 5_000;
+        while ((std.mem.indexOf(u8, cl.evalWait("String(matchMedia('(prefers-color-scheme: dark)').matches)", false, 5_000), "true") != null) != dark) {
+            if (nowMs() > until) fail("stage 22s: an open page did not follow the desktop's colours");
+            _ = cl.drive(50, 0);
+        }
+    }
+
+    // A middle click leaves the page where it is, for a client that says so.
+    cl.send(proto.PopupPolicySet{ .view = view_id, .mode = proto.popup_mode_block, .links = 1 });
+    const popups = cl.popup_seq;
+    for ([_]proto.PointerKind{ .down, .up }) |kind|
+        cl.send(proto.InputPointer{ .view = view_id, .kind = @intFromEnum(kind), .x = 50, .y = 50, .button = 1, .clicks = 1, .mods = 0 });
+    if (!cl.waitSeq(&cl.popup_seq, popups, 10_000)) fail("stage 22s: a middle click on a link was not handed to the client");
+    if (cl.popup_disposition != @intFromEnum(proto.Disposition.link_background) or cl.popup_gesture != 1) fail("stage 22s: the middle click came as something else");
+    if (std.mem.indexOf(u8, cl.evalWait("document.title", false, 5_000), "share") == null) fail("stage 22s: the page followed the link as well");
+    cl.send(proto.PopupPolicySet{ .view = view_id, .mode = proto.popup_mode_block });
+    pass("stage 22s client's share (link and tooltip text, keys the page left alone, full screen and back, the desktop's colours, a middle click)");
+}
+
 /// Stage 22r: the repaint fence (`frame_repaint`, capability "frame-repaint").
 ///
 /// A still page paints nothing (stage 20), so a client photographing one
@@ -10754,6 +10857,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         reapHelperTimeout(pid, "repaint-only teardown", 15_000);
         cleanup();
         say("smoke-web: PASS (repaint only)");
+        return 0;
+    }
+    if (c.getenv("SKETERM_SMOKE_WEB_SHARE_ONLY") != null) {
+        runClientShareStage(&cl);
+        cl.send(proto.ViewDestroy{ .view = view_id });
+        cl.deinit();
+        reapHelperTimeout(pid, "share-only teardown", 15_000);
+        cleanup();
+        say("smoke-web: PASS (client's share only)");
         return 0;
     }
     if (c.getenv("SKETERM_SMOKE_WEB_MOTION_ONLY") != null) {
@@ -12195,6 +12307,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     pass("stage 22 input paints (a click paints within a frame or two)");
 
     runRepaintStage(&cl);
+    runClientShareStage(&cl);
 
     // ── Stage 22b: a view created AT a url mints ONE document ──────
     //

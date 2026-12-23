@@ -541,6 +541,17 @@ pub const CAP_FEDCM = "fedcm";
 /// engine has no screen: the page fills its view, and the rest is the
 /// client's.
 pub const CAP_FULLSCREEN = "fullscreen";
+/// The helper accepts `desktop_scheme`: whether the desktop is dark, which a
+/// windowless engine does not find out, for `prefers-color-scheme`.
+pub const CAP_DESKTOP_SCHEME = "desktop-scheme";
+/// The helper says what the pointer is over (`ev_hover_text`): the address
+/// of a link, and the text of a tooltip, which a windowless engine leaves
+/// to its client to show.
+pub const CAP_HOVER_TEXT = "hover-text";
+/// A key sent with `InputKey.ask` comes back as `ev_key_unused` when the
+/// page made nothing of it, so that a page's own Ctrl+F goes before the
+/// browser's.
+pub const CAP_KEY_UNUSED = "key-unused";
 pub const MAX_VIEW_FPS: u16 = 240;
 pub const DEFAULT_HEADLESS_FPS: u16 = 60;
 
@@ -632,6 +643,9 @@ pub const Cap = enum {
     frame_repaint,
     fedcm,
     fullscreen,
+    desktop_scheme,
+    hover_text,
+    key_unused,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -825,7 +839,10 @@ pub const Tag = enum(u8) {
     clipboard_read = 0x26,
     input_drag = 0x28,
     fullscreen_exit = 0x1B,
+    desktop_scheme = 0x1C,
     ev_fullscreen = 0x4C,
+    ev_hover_text = 0x4D,
+    ev_key_unused = 0x4E,
     ev_clipboard_text = 0x27,
     frame_buffer = 0x30,
     frame_damage = 0x31,
@@ -1484,12 +1501,15 @@ pub const InputScroll = struct {
 
 pub const InputKey = struct {
     pub const tag: Tag = .input_key;
+    pub const optional_from = "ask";
     view: u32,
     kind: u8,
     keyval: u32,
     keycode: u32,
     mods: u32,
     text: []const u8,
+    /// 1 = answer with `ev_key_unused` when the page has no use for it.
+    ask: u8 = 0,
 };
 
 pub const InputIme = struct {
@@ -2116,6 +2136,33 @@ pub const EvFullscreen = struct {
 pub const FullscreenExit = struct {
     pub const tag: Tag = .fullscreen_exit;
     view: u32,
+};
+
+/// Whether the desktop is dark, for every page of this helper.
+pub const DesktopScheme = struct {
+    pub const tag: Tag = .desktop_scheme;
+    dark: u8,
+};
+
+/// What the pointer is over, "" when it is over nothing of the kind.
+pub const EvHoverText = struct {
+    pub const tag: Tag = .ev_hover_text;
+    view: u32,
+    kind: u8,
+    text: []const u8,
+};
+/// `EvHoverText.kind`: the address a click would open. It is the engine's
+/// word, not the page's.
+pub const hover_link: u8 = 1;
+/// A tooltip: the page's own text.
+pub const hover_tip: u8 = 2;
+
+/// The page left this key alone (`InputKey.ask`).
+pub const EvKeyUnused = struct {
+    pub const tag: Tag = .ev_key_unused;
+    view: u32,
+    keyval: u32,
+    mods: u32,
 };
 
 /// Popup blocking, pushed AHEAD of the decision.
@@ -6256,6 +6303,10 @@ test "round-trip: scalar and string frames" {
     try roundTrip(PopupPolicySet, .{ .view = 7, .mode = popup_mode_block, .links = 1 });
     try roundTrip(EvFullscreen, .{ .view = 7, .on = 1 });
     try roundTrip(FullscreenExit, .{ .view = 7 });
+    try roundTrip(DesktopScheme, .{ .dark = 1 });
+    try roundTrip(EvHoverText, .{ .view = 7, .kind = hover_link, .text = "https://x/ê" });
+    try roundTrip(EvKeyUnused, .{ .view = 7, .keyval = 'f', .mods = mod_ctrl });
+    try roundTrip(InputKey, .{ .view = 7, .kind = 0, .keyval = 'f', .keycode = 41, .mods = mod_ctrl, .text = "", .ask = 1 });
     try roundTrip(EvPagePopup, .{
         .owner_view = 7,
         .popup_view = ENGINE_VIEW_BASE + 2,

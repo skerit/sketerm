@@ -21,9 +21,12 @@ const rigwin = @import("rigwin.zig");
 
 /// Says in its title which document it is and how wide it is, in CSS
 /// pixels: zooming in makes that fewer. Its lower half is two links, the right one for a new tab, and a
-/// click above them puts it on full screen.
+/// click above them puts it on full screen. "dark" comes first on a dark
+/// desktop, and the last key the page heard of follows the word "keys"; it
+/// keeps Ctrl+H for itself.
 pub const PAGE = "<html><head><title>-</title></head><body onclick=\"event.target==document.body&&document.body.requestFullscreen()\" style=\"margin:0;background:#20c020\"><script>" ++
-    "function say(){document.title='keys '+location.pathname+' w'+innerWidth+'.'}addEventListener('resize',say);say()" ++
+    "let k='';function say(){document.title=(matchMedia('(prefers-color-scheme: dark)').matches?'dark ':'')+'keys '+k+location.pathname+' w'+innerWidth+'.'}addEventListener('resize',say);say();" ++
+    "onkeydown=e=>{if(e.key.length==1&&(!e.ctrlKey||e.key=='h'))k=e.key;if(e.ctrlKey&&e.key=='h')e.preventDefault();say()}" ++
     "</script><style>a{position:fixed;bottom:0;width:50%;height:50%}</style><a href=\"/link\" style=\"left:0\"></a>" ++
     "<a href=\"/blank\" target=_blank style=\"right:0\"></a></body></html>";
 
@@ -121,6 +124,18 @@ const Rig = struct {
         }
         for (self.rows()) |row| std.debug.print("smoke-e2e web keys: want width {d}, have '{s}'\n", .{ want, row.title });
         rigwin.savePng(self.app, self.win, FAIL_SHOT);
+        return false;
+    }
+
+    /// Whether `key` is the last one a page heard.
+    fn heard(self: *Rig, key: []const u8) bool {
+        const deadline = clock.nowMs() + 5_000;
+        while (clock.nowMs() < deadline) : (self.pump(150)) {
+            for (self.rows()) |row| {
+                const at = std.mem.indexOf(u8, row.title, "keys ") orelse continue;
+                if (std.mem.startsWith(u8, row.title[at + 5 ..], key)) return true;
+            }
+        }
         return false;
     }
 
@@ -247,6 +262,18 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     const plain = first.width() orelse return "the page did not say how wide it is";
     if (!waitWidth(&rig, plain, "ctrl+=", .narrower)) return "Ctrl+= did not zoom the page in";
     if (!waitWidth(&rig, plain, "ctrl+0", .same)) return "Ctrl+0 did not put the zoom back";
+
+    if (!std.mem.startsWith(u8, first.title, "dark ")) return "a page of a browser on a dark desktop was not told so";
+    // A key the page wants is the page's; the browser's search, which it
+    // does not want, takes what is typed next.
+    rig.press("ctrl+h");
+    if (!rig.heard("h")) return "the page's own Ctrl+H did not reach it";
+    rig.press("ctrl+f");
+    rig.pump(700);
+    rig.press("z");
+    rig.pump(700);
+    if (!rig.heard("h")) return "what was typed after Ctrl+F went to the page";
+    rig.press("Escape");
 
     // Full screen, first the page's and then the browser's: the page is as
     // wide as the screen, and a second one right after the first ends too.

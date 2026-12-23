@@ -10000,6 +10000,7 @@ fn spawnWebGui(
     if (pid == 0) {
         platform.dieWithParent();
         _ = c.setenv("SKETERM_APP_ID", "dev.sker.sketerm.e2eweb2", 1);
+        _ = c.setenv("ADW_DEBUG_COLOR_SCHEME", "prefer-dark", 1);
         _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
         _ = c.setenv("GDK_BACKEND", "wayland", 1);
         _ = unsetEnv("DISPLAY");

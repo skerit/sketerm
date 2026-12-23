@@ -244,6 +244,7 @@ pub const Client = struct {
             break :blk proxy_z[0..url.len :0];
         };
 
+        const dark = desktopDark();
         const pid = c.fork();
         if (pid == 0) {
             // stdin/stdout to /dev/null so the helper can never wedge a
@@ -255,7 +256,7 @@ pub const Client = struct {
                 _ = c.dup2(devnull, 1);
                 if (devnull > 2) _ = c.close(devnull);
             }
-            var argv: [8:null]?[*:0]const u8 = .{ bin, "--socket", &path_z, null, null, null, null, null };
+            var argv: [9:null]?[*:0]const u8 = .{ bin, "--socket", &path_z, null, null, null, null, null, null };
             const decides = self.routeSpec().kind.proxyDecidesAddresses();
             var n: usize = 3;
             if (cache_dir) |cd| {
@@ -274,6 +275,8 @@ pub const Client = struct {
                     n += 1;
                 }
             }
+            // The first page starts before `desktop_scheme` can arrive.
+            if (dark) argv[n] = "--dark";
             _ = c.execv(bin, @ptrCast(@constCast(&argv)));
             c._exit(127);
         }
@@ -747,6 +750,16 @@ pub const Client = struct {
         return null;
     }
 
+    /// Tell the helper whether the desktop is dark, for its pages.
+    pub fn syncColorScheme(self: *Client) void {
+        if (!self.has(.desktop_scheme)) return;
+        self.post(proto.DesktopScheme{ .dark = @intFromBool(desktopDark()) });
+    }
+
+    fn desktopDark() bool {
+        return c.adw_style_manager_get_dark(c.adw_style_manager_get_default()) != 0;
+    }
+
     /// Fetch the stored userscript + userstyle sets from the daemon
     /// web store and push them to the helper as replace-all frames.
     /// Called on every hello_ack and after every management-UI edit
@@ -988,6 +1001,7 @@ pub const Client = struct {
                     return;
                 }
                 self.hello_done = true;
+                self.syncColorScheme();
                 if (self.isRemote()) {
                     // Extension package paths belong to THIS host; a
                     // remote helper is told about none of them.
@@ -1160,6 +1174,14 @@ pub const Client = struct {
             .ev_cursor => {
                 const ev = proto.decode(proto.EvCursor, frame.payload) catch return;
                 if (self.findFace(ev.view)) |face| face.onCursor(ev.cursor);
+            },
+            .ev_hover_text => {
+                const ev = proto.decode(proto.EvHoverText, frame.payload) catch return;
+                if (self.findFace(ev.view)) |face| face.onHoverText(ev.kind, ev.text);
+            },
+            .ev_key_unused => {
+                const ev = proto.decode(proto.EvKeyUnused, frame.payload) catch return;
+                if (self.findFace(ev.view)) |face| @import("commands.zig").keyUnused(face, ev.keyval, ev.mods);
             },
             .ev_fullscreen => {
                 const ev = proto.decode(proto.EvFullscreen, frame.payload) catch return;

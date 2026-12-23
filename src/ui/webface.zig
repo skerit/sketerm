@@ -794,6 +794,13 @@ pub fn findFaceGlobal(view: u32) ?*WebFace {
     return null;
 }
 
+/// The desktop went dark or light: so do the pages opened from here on. An
+/// assistant's pages are its own, and stay as it opened them.
+pub fn colorSchemeChanged() void {
+    g_client.syncColorScheme();
+    for (g_aux_clients.items) |cl| cl.syncColorScheme();
+}
+
 /// Observer clients (`webwatch.zig`), kept APART from `g_aux_clients`:
 /// every fan-out over the aux list (cookie sync, containers, filter
 /// lists, extensions, tabs) would otherwise reach an assistant's
@@ -938,6 +945,7 @@ const DISCARDED_CLASS = "sketerm-web-discarded";
 const WEBFACE_CSS =
     \\.sketerm-webview { background: @view_bg_color; }
     \\.sketerm-web-discarded { opacity: 0.65; }
+    \\.sketerm-web-link { background: #303030; color: #ffffff; padding: 2px 8px; border-top-right-radius: 6px; font-size: 0.9em; }
     \\.sketerm-web-interstitial { background: #2b1416; color: #ffffff; padding: 24px; }
     \\.sketerm-web-interstitial label { color: #ffffff; }
     \\.sketerm-web-interstitial .title { font-size: 1.6em; font-weight: bold; }
@@ -1110,6 +1118,8 @@ pub const WebFace = struct {
     /// software frame use it as GSK's update/diff base).
     tex_prev_is_shm: bool = false,
     status_box: *c.GtkWidget = undefined,
+    /// Where the link under the pointer goes, in the corner of the page.
+    link_label: *c.GtkWidget = undefined,
     status_label: *c.GtkWidget = undefined,
     /// Full-face certificate interstitial (overlay child, hidden until
     /// an `ev_cert_error` arrives) and the labels it fills in.
@@ -1648,6 +1658,7 @@ pub const WebFace = struct {
         if (opts.url) |u| self.pending_url = allocator.dupe(u8, u) catch null;
 
         self.buildUi();
+        self.syncBlank();
         // An inspector has no address of its own, so it hides the bar.
         // A POPUP does: it routinely shows a password field, and a
         // credential prompt whose origin the user cannot see is exactly
@@ -2688,6 +2699,15 @@ pub const WebFace = struct {
         c.gtk_box_append(@ptrCast(self.status_box), retry);
         c.gtk_widget_set_visible(self.status_box, 0);
         c.gtk_overlay_add_overlay(@ptrCast(self.overlay), self.status_box);
+        self.link_label = c.gtk_label_new(null);
+        c.gtk_label_set_ellipsize(@ptrCast(self.link_label), c.PANGO_ELLIPSIZE_MIDDLE);
+        c.gtk_label_set_max_width_chars(@ptrCast(self.link_label), 90);
+        c.gtk_widget_add_css_class(self.link_label, "sketerm-web-link");
+        c.gtk_widget_set_halign(self.link_label, c.GTK_ALIGN_START);
+        c.gtk_widget_set_valign(self.link_label, c.GTK_ALIGN_END);
+        c.gtk_widget_set_can_target(self.link_label, 0);
+        c.gtk_widget_set_visible(self.link_label, 0);
+        c.gtk_overlay_add_overlay(@ptrCast(self.overlay), self.link_label);
 
         self.buildCertOverlay();
 
@@ -3220,6 +3240,14 @@ pub const WebFace = struct {
         self.setUrl(ev.url);
     }
 
+    /// A new tab is as dark as the window around it: the engine's blank
+    /// document is white. A popup keeps its own, which its opener may write.
+    fn syncBlank(self: *WebFace) void {
+        const at: []const u8 = self.url orelse self.pending_url orelse "";
+        const blank = at.len == 0 or std.mem.eql(u8, at, "about:blank");
+        c.gtk_widget_set_visible(self.picture, @intFromBool(!blank or self.attached));
+    }
+
     pub fn setUrl(self: *WebFace, url: []const u8) void {
         // The blank document a fresh view holds until the navigation it
         // was created for commits is not the tab's page. Adopting it
@@ -3251,6 +3279,7 @@ pub const WebFace = struct {
             self.applyTabTitle();
         }
         if (self.widgets_dead) return;
+        self.syncBlank();
         self.updateSiteButton();
         // Never fight the user's typing.
         if (!typing) self.showAddress();
@@ -3370,6 +3399,22 @@ pub const WebFace = struct {
     pub const answerFedcm = wf_fedcm.answerFedcm;
     pub const clearFedcm = wf_fedcm.clearFedcm;
     pub const deinitFedcm = wf_fedcm.deinitFedcm;
+    /// What the pointer is over: a link says where it goes in the corner of
+    /// the page, a tooltip shows as one.
+    pub fn onHoverText(self: *WebFace, kind: u8, text: []const u8) void {
+        if (self.widgets_dead) return;
+        const z = self.allocator.dupeSentinel(u8, text, 0) catch return;
+        defer self.allocator.free(z);
+        switch (kind) {
+            proto.hover_link => {
+                if (z.len != 0) c.gtk_label_set_text(@ptrCast(self.link_label), z.ptr);
+                c.gtk_widget_set_visible(self.link_label, @intFromBool(z.len != 0));
+            },
+            proto.hover_tip => c.gtk_widget_set_tooltip_text(self.view_area, if (z.len != 0) z.ptr else null),
+            else => {},
+        }
+    }
+
     pub fn onCursor(self: *WebFace, cursor: u8) void {
         if (self.widgets_dead) return;
         const name: [*:0]const u8 = switch (@as(proto.Cursor, @enumFromInt(cursor))) {
@@ -4056,6 +4101,7 @@ pub const WebFace = struct {
             // by typing, and neither the page nor the chord table may
             // see a key until Escape or an activation ends the mode.
             if (self.hints_active) return self.hintsKey(keyval, state);
+            if (wf_cmds.pageFirst(self, keyval, state)) return self.sendKeyAsking(.down, keyval, keycode, state, true);
             if (wf_cmds.pressed(self, keyval, state)) |handled| return handled;
             if (self.clipboardKey(keyval, state)) return 1;
             return self.sendKey(.down, keyval, keycode, state);
@@ -4115,6 +4161,11 @@ pub const WebFace = struct {
         keycode: c.guint,
         state: c.GdkModifierType,
     ) c.gboolean {
+        return self.sendKeyAsking(kind, keyval, keycode, state, false);
+    }
+
+    /// `ask`: hear of it when the page has no use for the key.
+    fn sendKeyAsking(self: *WebFace, kind: proto.KeyKind, keyval: c.guint, keycode: c.guint, state: c.GdkModifierType, ask: bool) c.gboolean {
         if (!self.view_live) return 0;
         const mods = modsFromState(state);
         // GDK keyvals ARE XKB keysyms; the helper maps them itself.
@@ -4127,6 +4178,7 @@ pub const WebFace = struct {
             .keycode = keycode,
             .mods = mods,
             .text = text,
+            .ask = @intFromBool(ask),
         });
         return 1;
     }

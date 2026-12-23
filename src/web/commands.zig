@@ -62,6 +62,10 @@ pub const Info = struct {
     icon: [:0]const u8,
     /// In GTK accel-string form; menus and tooltips show the first.
     accels: []const []const u8 = &.{},
+    /// A page that has a use for the key keeps it: its own search on
+    /// Ctrl+F, its own print on Ctrl+P. What opens, closes and leaves pages
+    /// is never the page's.
+    page_first: bool = false,
 };
 
 pub fn info(cmd: Command) Info {
@@ -78,22 +82,22 @@ pub fn info(cmd: Command) Info {
         .close_tab => .{ .label = "Close Tab", .icon = "window-close-symbolic", .accels = &.{"<Control>w"} },
         .reopen_tab => .{ .label = "Reopen Closed Tab", .icon = "edit-undo-symbolic", .accels = &.{"<Control><Shift>t"} },
 
-        .find => .{ .label = "Find in Page\u{2026}", .icon = "edit-find-symbolic", .accels = &.{"<Control>f"} },
+        .find => .{ .label = "Find in Page\u{2026}", .icon = "edit-find-symbolic", .accels = &.{"<Control>f"}, .page_first = true },
         .zoom_in => .{ .label = "Zoom In", .icon = "zoom-in-symbolic", .accels = &.{ "<Control>plus", "<Control>equal", "<Control>KP_Add" } },
         .zoom_out => .{ .label = "Zoom Out", .icon = "zoom-out-symbolic", .accels = &.{ "<Control>minus", "<Control>KP_Subtract" } },
         .zoom_reset => .{ .label = "Reset Zoom", .icon = "zoom-original-symbolic", .accels = &.{ "<Control>0", "<Control>KP_0" } },
         .full_screen => .{ .label = "Full Screen", .icon = "view-fullscreen-symbolic", .accels = &.{"F11"} },
         .reader => .{ .label = "Reader View", .icon = "sketerm-reader-symbolic" },
-        .print => .{ .label = "Print to PDF\u{2026}", .icon = "document-print-symbolic", .accels = &.{"<Control>p"} },
+        .print => .{ .label = "Print to PDF\u{2026}", .icon = "document-print-symbolic", .accels = &.{"<Control>p"}, .page_first = true },
         .copy_address => .{ .label = "Copy Page URL", .icon = "edit-copy-symbolic" },
-        .bookmark => .{ .label = "Bookmark This Page", .icon = "sketerm-starred-symbolic", .accels = &.{"<Control>d"} },
+        .bookmark => .{ .label = "Bookmark This Page", .icon = "sketerm-starred-symbolic", .accels = &.{"<Control>d"}, .page_first = true },
         .fill_password => .{ .label = "Fill Password\u{2026}", .icon = "dialog-password-symbolic" },
         .allow_popups => .{ .label = "Allow Popups on This Site", .icon = "window-new-symbolic" },
         .site_style => .{ .label = "Edit Site Style\u{2026}", .icon = "applications-graphics-symbolic" },
 
         .bookmarks => .{ .label = "Bookmarks", .icon = "sketerm-starred-symbolic" },
-        .history => .{ .label = "History", .icon = "document-open-recent-symbolic", .accels = &.{"<Control>h"} },
-        .downloads => .{ .label = "Downloads", .icon = "folder-download-symbolic", .accels = &.{"<Control>j"} },
+        .history => .{ .label = "History", .icon = "document-open-recent-symbolic", .accels = &.{"<Control>h"}, .page_first = true },
+        .downloads => .{ .label = "Downloads", .icon = "folder-download-symbolic", .accels = &.{"<Control>j"}, .page_first = true },
         .containers => .{ .label = "Containers\u{2026}", .icon = "system-users-symbolic" },
         .extensions => .{ .label = "Extensions\u{2026}", .icon = "application-x-addon-symbolic" },
         .userscripts => .{ .label = "Userscripts\u{2026}", .icon = "text-x-script-symbolic" },

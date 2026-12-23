@@ -2393,3 +2393,30 @@ only the trainer records; live use never is.
 - Not done: replay and drift are headless-MCP only (the GUI's own face
   never sends a pack), and drift is set at `web_open` only (no tool turns
   it on or off for a tab that is already open; the wire frame can).
+
+## The client's share of a windowless page (capabilities "fullscreen", "desktop-scheme", "hover-text", "key-unused")
+
+A browser with a window does these itself; an OSR engine only tells its
+client. smoke-web stage 22s drives them, `WEB_KEYS` of smoke-e2e the GUI.
+
+- **Full screen** (`ev_fullscreen` 0x4C, `fullscreen_exit` 0x1B): the page
+  fills its view and nothing else happens. `ui/webfull.zig` hides the bars
+  and asks GTK for the screen; Escape goes back as `fullscreen_exit`.
+- **The desktop's colours** (`--dark`, `desktop_scheme` 0x1C). MEASURED on
+  CEF 158: a windowless page is light whatever the settings portal says;
+  `set_chrome_color_scheme` changes nothing for it;
+  `--blink-settings=preferredColorScheme=0` on a renderer's command line
+  holds under ozone wayland and is lost under headless. `--force-dark-mode`
+  on the browser process holds under both, frames of other sites included,
+  and inverts no page. A desktop that changes later reaches an open page as
+  `Emulation.setEmulatedMedia`, which leaves out those frames until the
+  helper starts again.
+- **What the pointer is over** (`ev_hover_text` 0x4D): a link's address and
+  a `title`.
+- **Keys the page left alone** (`InputKey.ask`, `ev_key_unused` 0x4E): find,
+  history, downloads, print and bookmark (`page_first` in
+  `web/commands.zig`) go to the page first, and act when they come back.
+- **Links the user sends elsewhere**: a middle or Ctrl click arrives in
+  `on_open_url_from_tab`. A client that set `PopupPolicySet.links` gets
+  `Disposition.link_background/link_tab/link_window`; for others the page
+  follows the link, as before.

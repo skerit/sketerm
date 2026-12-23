@@ -82,6 +82,7 @@ const vcodec = @import("../wlhost/vcodec.zig");
 // helper's module root is src/web/.
 const zpool = @import("zpool");
 const keymap = @import("keymap.zig");
+const strz = @import("../util/strz.zig");
 const xkblayout = @import("../ipc/xkblayout.zig");
 const presenter = @import("presenter.zig");
 const platform = @import("../util/platform.zig");
@@ -626,6 +627,9 @@ pub const View = struct {
     popup_allow: ?bool = null,
     /// The client opens links the user sends elsewhere (`onOpenUrlFromTab`).
     links_out: bool = false,
+    /// The last key the client wants back when the page leaves it alone, with
+    /// the code the engine names it by.
+    key_ask: ?struct { code: c_int, keyval: u32, mods: u32 } = null,
     popup_disposition: u8 = 0,
     /// The page asked for a popup-SHAPED window, so the client can
     /// present it as one rather than as a full-size tab.
@@ -1828,6 +1832,27 @@ pub const Host = struct {
         };
     }
 
+    /// The desktop turned dark or light. A page hears it over DevTools, which
+    /// leaves out its frames of other sites; those have the scheme the engine
+    /// started with.
+    pub fn setDesktopScheme(self: *Host, dark: bool) void {
+        if (dark == desktop_dark) return;
+        desktop_dark = dark;
+        for (self.views.items) |v| applyDesktopScheme(v);
+    }
+
+    /// Nobody waits for the answer: a page that hangs keeps its colours. A
+    /// scheme the client asked this page to have goes before the desktop's.
+    fn applyDesktopScheme(v: *View) void {
+        const browser = v.browser orelse return;
+        if (v.windowed or v.media.color_scheme != 0) return;
+        _ = emulation.apply(browser, .{
+            .view = v.id,
+            .color_scheme = if (desktop_dark) 2 else 1,
+            .reduced_motion = v.media.reduced_motion,
+        });
+    }
+
     pub fn setEmulation(self: *Host, req: proto.ViewEmulation) !void {
         if (!req.valid()) return error.InvalidEmulation;
         if (self.find(req.view)) |v| {
@@ -2258,6 +2283,7 @@ pub const Host = struct {
         v.media_generation = self.next_media_generation;
         interceptRegister(self.gpa, v.id, v.cef_id);
         try self.submitEmulation(v);
+        if (desktop_dark != started_dark) applyDesktopScheme(v);
         applyZoom(v);
         // A revived (or freshly created) browser knows nothing of the
         // client's earlier `a11y_enable`; re-apply it. ALWAYS, including
@@ -2791,6 +2817,7 @@ pub const Host = struct {
             return;
         }
         applyZoom(v);
+        if (desktop_dark != started_dark) applyDesktopScheme(v);
         // THE ID GOES OUT FIRST, before the view's `frame_buffer`.
         // A client learns which view an inspector is from this frame
         // alone, and one that has not seen it yet has nowhere to put
@@ -3827,6 +3854,7 @@ pub const Host = struct {
             return;
         }
         ev.type = cef.KEYEVENT_RAWKEYDOWN;
+        v.key_ask = if (req.ask != 0) .{ .code = ev.windows_key_code, .keyval = req.keyval, .mods = req.mods } else null;
         withHostArgs(v, sendKey, .{&ev});
 
         // Text delivery: the committed text wins when the client sent
@@ -7755,6 +7783,7 @@ pub var resource_request_handler: cef.cef_resource_request_handler_t = undefined
 /// The same for a document fetched ahead of time (`intercept.callbacksFor`).
 pub var ahead_request_handler: cef.cef_resource_request_handler_t = undefined;
 var find_handler: cef.cef_find_handler_t = undefined;
+var keyboard_handler: cef.cef_keyboard_handler_t = undefined;
 var context_menu_handler: cef.cef_context_menu_handler_t = undefined;
 var permission_handler: cef.cef_permission_handler_t = undefined;
 var download_handler: cef.cef_download_handler_t = undefined;
@@ -7776,6 +7805,18 @@ fn onFlushComplete(_: [*c]cef.cef_completion_callback_t) callconv(.c) void {
     const host = g_host orelse return;
     host.flushCompleted();
 }
+
+/// The desktop is dark: `--dark` at the start, `desktop_scheme` after it.
+pub var desktop_dark = false;
+/// What the engine itself was started with (`--force-dark-mode`), which its
+/// pages have, frames of other sites included.
+///
+/// MEASURED on CEF 158: a windowless page is light whatever the settings
+/// portal says, `cef_request_context_t.set_chrome_color_scheme` changes
+/// nothing for it, and `--blink-settings=preferredColorScheme` on a
+/// renderer's command line holds under ozone wayland and is lost under
+/// headless.
+pub var started_dark = false;
 
 fn getBrowserProcessHandler(_: [*c]cef.cef_app_t) callconv(.c) [*c]cef.cef_browser_process_handler_t {
     return &bp_handler;
@@ -7856,6 +7897,8 @@ fn installHandlers() void {
     display_handler.on_console_message = onConsoleMessage;
     display_handler.on_cursor_change = onCursorChange;
     display_handler.on_fullscreen_mode_change = onFullscreenChange;
+    display_handler.on_status_message = onStatusMessage;
+    display_handler.on_tooltip = onTooltip;
 
     life_span_handler = std.mem.zeroes(cef.cef_life_span_handler_t);
     life_span_handler.base = staticBase(cef.cef_life_span_handler_t);
@@ -7941,6 +7984,10 @@ fn installHandlers() void {
     context_menu_handler.base = staticBase(cef.cef_context_menu_handler_t);
     context_menu_handler.run_context_menu = onRunContextMenu;
 
+    keyboard_handler = std.mem.zeroes(cef.cef_keyboard_handler_t);
+    keyboard_handler.base = staticBase(cef.cef_keyboard_handler_t);
+    keyboard_handler.on_key_event = onKeyEvent;
+
     client = std.mem.zeroes(cef.cef_client_t);
     client.base = staticBase(cef.cef_client_t);
     client.get_render_handler = getRenderHandler;
@@ -7950,6 +7997,7 @@ fn installHandlers() void {
     client.get_request_handler = getRequestHandler;
     client.get_find_handler = getFindHandler;
     client.get_context_menu_handler = getContextMenuHandler;
+    client.get_keyboard_handler = getKeyboardHandler;
     client.get_permission_handler = getPermissionHandler;
     client.get_download_handler = getDownloadHandler;
     // Asked per audio stream; it captures only for a view whose stream
@@ -8639,6 +8687,49 @@ fn onFullscreenChange(_: [*c]cef.cef_display_handler_t, browser: [*c]cef.cef_bro
     const host = g_host orelse return;
     const v = viewOf(browser) orelse return;
     host.post(proto.EvFullscreen{ .view = v.id, .on = @intFromBool(on != 0) });
+}
+
+fn onStatusMessage(_: [*c]cef.cef_display_handler_t, browser: [*c]cef.cef_browser_t, value: [*c]const cef.cef_string_t) callconv(.c) void {
+    hoverText(browser, proto.hover_link, value);
+}
+
+fn onTooltip(_: [*c]cef.cef_display_handler_t, browser: [*c]cef.cef_browser_t, text: [*c]cef.cef_string_t) callconv(.c) c_int {
+    hoverText(browser, proto.hover_tip, text);
+    return 1;
+}
+
+fn hoverText(browser: [*c]cef.cef_browser_t, kind: u8, value: [*c]const cef.cef_string_t) void {
+    defer releaseArg(browser);
+    const host = g_host orelse return;
+    const v = viewOf(browser) orelse return;
+    var text = Utf8.init(value);
+    defer text.free();
+    host.post(proto.EvHoverText{ .view = v.id, .kind = kind, .text = strz.clipUtf8(text.slice(), MAX_HOVER_TEXT) });
+}
+
+/// A `data:` link is as long as what it holds; nobody reads that far.
+const MAX_HOVER_TEXT: usize = 2048;
+
+fn getKeyboardHandler(_: [*c]cef.cef_client_t) callconv(.c) [*c]cef.cef_keyboard_handler_t {
+    return &keyboard_handler;
+}
+
+/// The page had this key first and left it alone.
+fn onKeyEvent(
+    _: [*c]cef.cef_keyboard_handler_t,
+    browser: [*c]cef.cef_browser_t,
+    event: [*c]const cef.cef_key_event_t,
+    _: cef.cef_event_handle_t,
+) callconv(.c) c_int {
+    defer releaseArg(browser);
+    if (event.*.type != cef.KEYEVENT_RAWKEYDOWN) return 0;
+    const host = g_host orelse return 0;
+    const v = viewOf(browser) orelse return 0;
+    const ask = v.key_ask orelse return 0;
+    if (ask.code != event.*.windows_key_code) return 0;
+    v.key_ask = null;
+    host.post(proto.EvKeyUnused{ .view = v.id, .keyval = ask.keyval, .mods = ask.mods });
+    return 1;
 }
 
 /// The `proto.Cursor` subset of a CSS cursor name; column and row resizes fold into their axis.
