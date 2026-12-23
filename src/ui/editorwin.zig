@@ -425,8 +425,7 @@ pub const EditorWindow = struct {
     // ---- header-bar and menu handlers --------------------------------
 
     fn onNewDocument(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-        const self = cast.userData(EditorWindow, user);
-        _ = self.view.newTab(null);
+        cast.userData(EditorWindow, user).newDocument();
     }
 
     fn onOpen(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -445,6 +444,20 @@ pub const EditorWindow = struct {
 
     // ---- keys --------------------------------------------------------
 
+    /// What the window itself answers. Every other key is the editor's.
+    pub const KEYS = [_]struct { accel: []const u8, label: [:0]const u8, run: *const fn (*EditorWindow) void }{
+        .{ .accel = "<Control>n", .label = "New Document", .run = &newDocument },
+        .{ .accel = "<Control>q", .label = "Close Window", .run = &closeWindow },
+    };
+
+    fn newDocument(self: *EditorWindow) void {
+        _ = self.view.newTab(null);
+    }
+
+    fn closeWindow(self: *EditorWindow) void {
+        c.gtk_window_close(@ptrCast(self.window));
+    }
+
     fn onKey(
         _: *c.GtkEventControllerKey,
         keyval: c_uint,
@@ -462,17 +475,12 @@ pub const EditorWindow = struct {
             self.settings.openPrefs(.editor);
             return 1;
         }
-        if (mods != c.GDK_CONTROL_MASK) return 0;
-        switch (lower) {
-            c.GDK_KEY_n => {
-                _ = self.view.newTab(null);
-                return 1;
-            },
-            c.GDK_KEY_q => {
-                c.gtk_window_close(@ptrCast(self.window));
-                return 1;
-            },
-            else => return 0,
+        for (KEYS) |k| {
+            const accel = input.parseAccel(k.accel) orelse continue;
+            if (accel.keyval != lower or accel.mods != mods) continue;
+            k.run(self);
+            return 1;
         }
+        return 0;
     }
 };

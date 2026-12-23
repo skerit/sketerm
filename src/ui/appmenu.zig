@@ -24,6 +24,10 @@ const version = @import("../version.zig");
 const build_options = @import("build_options");
 const Config = @import("../config.zig").Config;
 const file_commands = @import("../filebrowser/commands.zig");
+const editor_commands = @import("../editor/commands.zig");
+const viewer_commands = @import("../viewer_commands.zig");
+const editorkeys = @import("editorkeys.zig");
+const EditorWindow = @import("editorwin.zig").EditorWindow;
 
 /// Which application the About window should name itself after. Each
 /// mode is its own application identity (own desktop entry, own icon),
@@ -81,15 +85,15 @@ pub fn showAbout(parent: ?*c.GtkWindow, identity: Identity) void {
     c.gtk_window_present(@ptrCast(about));
 }
 
-/// Every key that works, as rows of key + what it does: the ACTIVE
-/// binding table, i.e. exactly what `input.zig` dispatches (the
-/// defaults overlaid with the user's `keybind.*` config), and the file
-/// browser's own, from its command list. The application the window
-/// belongs to comes first.
+/// Every key that works in the window, as rows of key + what it does.
+/// The keys of the program come first, from the list it runs them by;
+/// then the ACTIVE binding table of a window with panes, i.e. exactly
+/// what `input.zig` dispatches (the defaults overlaid with the user's
+/// `keybind.*` config).
 pub fn showShortcuts(allocator: std.mem.Allocator, parent: ?*c.GtkWindow, identity: Identity) void {
     // Nothing built here outlives this function: the rows become GTK
-    // widgets, and the table is only read while they are built.
-    var config = Config.load(allocator);
+    // widgets, and the tables are only read while they are built.
+    var config = Config.loadWithOverride(allocator, @import("winconfig.zig").configPathOverride());
     defer config.deinit();
     var list: std.ArrayList(input.Binding) = .empty;
     defer list.deinit(allocator);
@@ -113,17 +117,31 @@ pub fn showShortcuts(allocator: std.mem.Allocator, parent: ?*c.GtkWindow, identi
     c.gtk_widget_set_margin_bottom(box, 18);
     installCss(box);
 
-    if (identity == .files) addFileKeys(box, allocator);
-    // The heading also says why a key listed twice does the first thing.
-    addHeading(box, if (identity == .files) "Everywhere, unless the file browser uses the key" else "Everywhere");
-    for (list.items) |b| {
-        const key = input.accelLabel(allocator, b.keyval, b.mods) orelse continue;
-        defer allocator.free(key);
-        var zbuf: [160:0]u8 = undefined;
-        const label = std.fmt.bufPrintSentinel(&zbuf, "{s}", .{input.actionLabel(b.action)}, 0) catch continue;
-        addKey(box, key, label);
+    // The editor and the viewer have windows of their own, without panes.
+    const panes = if (parent) |p| @import("remotectl.zig").windowFromGtk(p) != null else true;
+    switch (identity) {
+        .terminal, .web => {},
+        .files => addFileKeys(box, allocator),
+        .editor => addEditorKeys(box, allocator, &config),
+        .viewer => addViewerKeys(box, allocator),
     }
-    if (identity == .terminal) addFileKeys(box, allocator);
+    if (panes) {
+        // The heading also says why a key listed twice does the first thing.
+        addHeading(box, switch (identity) {
+            .files => "Everywhere, unless the file browser uses the key",
+            .editor => "Everywhere, unless the editor uses the key",
+            else => "Everywhere",
+        });
+        for (list.items) |b| addBinding(box, allocator, b);
+    } else {
+        addHeading(box, "This window");
+        if (identity == .editor) for (EditorWindow.KEYS) |k| addAccel(box, allocator, k.accel, k.label);
+        for (list.items) |b| if (b.action == .prefs_open) addBinding(box, allocator, b);
+    }
+    if (identity == .terminal) {
+        addFileKeys(box, allocator);
+        addEditorKeys(box, allocator, &config);
+    }
 
     c.gtk_scrolled_window_set_child(@ptrCast(scroll), box);
     c.adw_toolbar_view_set_content(@ptrCast(toolbar), scroll);
@@ -140,6 +158,45 @@ fn addFileKeys(box: *c.GtkWidget, allocator: std.mem.Allocator) void {
         defer allocator.free(key);
         addKey(box, key, file_commands.label(cmd));
     }
+}
+
+fn addEditorKeys(box: *c.GtkWidget, allocator: std.mem.Allocator, config: *const Config) void {
+    var table: editorkeys.Table = .{};
+    defer table.deinit(allocator);
+    table.rebuild(allocator, config.editor_keybinds.items);
+    addHeading(box, "In an editor");
+    for (0..editor_commands.COMMAND_COUNT) |i| {
+        const cmd: editor_commands.Command = @enumFromInt(i);
+        const chord = table.chordOf(cmd) orelse continue;
+        const key = input.accelLabel(allocator, chord.keyval, chord.mods) orelse continue;
+        defer allocator.free(key);
+        addKey(box, key, editor_commands.label(cmd));
+    }
+}
+
+fn addViewerKeys(box: *c.GtkWidget, allocator: std.mem.Allocator) void {
+    for ([_]viewer_commands.Group{ .file, .picture, .playback }) |group| {
+        addHeading(box, group.title());
+        for (0..viewer_commands.COMMAND_COUNT) |i| {
+            const cmd: viewer_commands.Command = @enumFromInt(i);
+            const accels = viewer_commands.accels(cmd);
+            if (viewer_commands.group(cmd) == group and accels.len > 0) addAccel(box, allocator, accels[0], viewer_commands.label(cmd));
+        }
+    }
+}
+
+fn addAccel(box: *c.GtkWidget, allocator: std.mem.Allocator, accel: []const u8, does: [:0]const u8) void {
+    const parsed = input.parseAccel(accel) orelse return;
+    const key = input.accelLabel(allocator, parsed.keyval, parsed.mods) orelse return;
+    defer allocator.free(key);
+    addKey(box, key, does);
+}
+
+fn addBinding(box: *c.GtkWidget, allocator: std.mem.Allocator, b: input.Binding) void {
+    const key = input.accelLabel(allocator, b.keyval, b.mods) orelse return;
+    defer allocator.free(key);
+    var zbuf: [160:0]u8 = undefined;
+    addKey(box, key, std.fmt.bufPrintSentinel(&zbuf, "{s}", .{input.actionLabel(b.action)}, 0) catch return);
 }
 
 fn addHeading(box: *c.GtkWidget, text: [*:0]const u8) void {
