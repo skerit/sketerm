@@ -492,6 +492,10 @@ fn buildCefArgv(argv: []const [*:0]const u8, features: [2][:0]u8, proxy: []const
         }
         return buf[0..n];
     }
+    if (needsTmpShm(argv) and n < buf.len) {
+        buf[n] = @ptrCast(@constCast(cefargs.no_dev_shm));
+        n += 1;
+    }
     // A CEF subprocess is this binary re-executed with Chromium's own
     // command line, which already carries the platform the browser
     // process chose — so the probes below run exactly once, in the
@@ -602,6 +606,29 @@ fn copyArg(buf: []u8, value: []const u8) ?[]const u8 {
     if (value.len > buf.len) return null;
     @memcpy(buf[0..value.len], value);
     return buf[0..value.len];
+}
+
+/// Whether to add `cefargs.no_dev_shm`. Each process decides from its own view of the machine; what the browser
+/// process passed on is kept.
+fn needsTmpShm(argv: []const [*:0]const u8) bool {
+    var subprocess = false;
+    for (argv) |a| {
+        const arg = std.mem.span(a);
+        if (std.mem.eql(u8, arg, cefargs.no_dev_shm)) return false;
+        if (std.mem.startsWith(u8, arg, "--type=")) subprocess = true;
+    }
+    const tmp: [*:0]const u8 = if (c.getenv("TMPDIR")) |d| d else "/tmp";
+    const shm = roomIn("/dev/shm");
+    if (!cefargs.shmTooSmall(shm, roomIn(tmp))) return false;
+    if (!subprocess) std.debug.print("sketerm-web: /dev/shm has {d} MB, too little for a heavy page; using {s}\n", .{ if (shm) |s| s.total >> 20 else 0, tmp });
+    return true;
+}
+
+fn roomIn(dir: [*:0]const u8) ?cefargs.Room {
+    if (c.access(dir, c.W_OK | c.X_OK) != 0) return null;
+    var st: c.struct_statvfs = undefined;
+    if (c.statvfs(dir, &st) != 0) return null;
+    return .{ .total = @as(u64, st.f_blocks) *| st.f_frsize, .free = @as(u64, st.f_bavail) *| st.f_frsize };
 }
 
 /// `SKETERM_WEB_GPU=0` (or `off`/`no`) forces the software path. The

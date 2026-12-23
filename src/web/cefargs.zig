@@ -29,6 +29,22 @@ pub const fedcm_content_ui = "--use-fake-ui-for-fedcm";
 /// assistant's browser starts with this switch. Sketerm's own extensions are not Chromium's and keep working.
 pub const no_extensions = "--disable-extensions";
 
+/// Chromium 151 keeps the memory its processes share in files under /dev/shm (158 has memfds for it). Docker gives a
+/// container 64 MB there; a page of large pictures was measured at 595 MB, and a full /dev/shm kills its renderer.
+/// With this switch the files go to the temporary directory instead.
+pub const no_dev_shm = "--disable-dev-shm-usage";
+const SHM_ENOUGH = 1 << 30;
+
+/// The file system behind a directory, in bytes. A tmpfs without a limit reports a total of 0.
+pub const Room = struct { total: u64, free: u64 };
+
+/// Whether shared memory belongs in the temporary directory. Null is a directory no file can be made in.
+pub fn shmTooSmall(shm: ?Room, tmp: ?Room) bool {
+    const t = tmp orelse return false;
+    const s = shm orelse return true;
+    return s.total != 0 and s.total < SHM_ENOUGH and t.free > s.free;
+}
+
 /// Copy argv while reserving the helper's mandatory startup switches.
 pub fn withDefaults(argv: []const [*:0]const u8, features: [2][:0]u8, buf: *[64][*c]u8) [][*c]u8 {
     var n: usize = 0;
@@ -286,6 +302,20 @@ test "a route's switches come last and never fit halfway" {
     const long: [webroute.MAX_PROXY_URL + 1]u8 = @splat('a');
     try t.expectEqualStrings(long[1..], std.mem.span((try appendRoute(&buf, 0, long[1..], &storage))[0])["--proxy-server=".len..]);
     try t.expectError(error.NoSpace, appendRoute(&buf, 0, &long, &storage));
+}
+
+test "shared memory leaves a small /dev/shm for a temporary directory with more room" {
+    const t = std.testing;
+    const mb = 1 << 20;
+    const disk: Room = .{ .total = 100_000 * mb, .free = 40_000 * mb };
+    const docker: Room = .{ .total = 64 * mb, .free = 64 * mb };
+    try t.expect(shmTooSmall(docker, disk));
+    try t.expect(shmTooSmall(null, disk)); // no /dev/shm, or not ours to write
+    try t.expect(!shmTooSmall(.{ .total = 1024 * mb, .free = 1024 * mb }, disk)); // docker run --shm-size=1g
+    try t.expect(!shmTooSmall(.{ .total = 0, .free = 0 }, disk)); // no limit
+    try t.expect(!shmTooSmall(docker, .{ .total = 32 * mb, .free = 32 * mb }));
+    try t.expect(!shmTooSmall(docker, null));
+    try t.expect(!shmTooSmall(null, null));
 }
 
 test "an inherited FedCM controller switch can never carry an account to sign in" {

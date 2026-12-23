@@ -570,7 +570,7 @@ test "findExecutable: PATH entries, direct paths, and never a directory" {
 
 test "removeTree leaves a mounted file system alone" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-    const linux = std.os.linux;
+    const userns = @import("userns.zig");
     const t = std.testing;
     const td = TempDir.make("rmtree-mount") orelse return error.SkipZigTest;
     defer td.remove();
@@ -586,24 +586,10 @@ test "removeTree leaves a mounted file system alone" {
 
     // A tmpfs stands in for the share, in a mount namespace of a child.
     const SKIP = 77;
-    const uid = c.getuid();
-    const gid = c.getgid();
     const pid = c.fork();
     try t.expect(pid >= 0);
     if (pid == 0) {
-        if (linux.errno(linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNS)) != .SUCCESS) c._exit(SKIP);
-        // Both ids need a mapping, or no file can be made on the tmpfs.
-        var map: [2][32]u8 = undefined;
-        for ([_]struct { [*:0]const u8, []const u8 }{
-            .{ "/proc/self/setgroups", "deny" },
-            .{ "/proc/self/uid_map", std.fmt.bufPrint(&map[0], "0 {d} 1", .{uid}) catch unreachable },
-            .{ "/proc/self/gid_map", std.fmt.bufPrint(&map[1], "0 {d} 1", .{gid}) catch unreachable },
-        }) |w| {
-            const fd = c.open(w[0], c.O_WRONLY);
-            if (fd < 0 or c.write(fd, w[1].ptr, w[1].len) != w[1].len) c._exit(SKIP);
-            _ = c.close(fd);
-        }
-        if (linux.errno(linux.mount("tmpfs", share.ptr, "tmpfs", 0, 0)) != .SUCCESS) c._exit(SKIP);
+        if (!userns.enter() or !userns.tmpfs(share.ptr, null)) c._exit(SKIP);
         const f = c.fopen(file.ptr, "w") orelse c._exit(2);
         _ = c.fclose(f);
         removeTree(tree);

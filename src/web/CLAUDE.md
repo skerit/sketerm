@@ -611,6 +611,7 @@ put new detail there rather than here.
 - Federated sign-in (FedCM, 0x59-0x5B, capability "fedcm")
 - The headful audit: "looks headful" is a gate (smoke-mcp)
 - Chromium's own extensions are off for assistants (found 2026-12-22)
+- Shared memory in a container (found 2026-12-22)
 - Real geometry for GUI views (`view_screen`, capability "view-screen")
 - Keyboard layout map and EyeDropper (investigated 2026-10-12, unchanged)
 - Cookies and site data: what the engine will and will not do

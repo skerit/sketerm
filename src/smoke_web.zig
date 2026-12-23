@@ -60,6 +60,7 @@ const smoke_pdf = @import("smoke/pdf.zig");
 const tcpserver = @import("smoke/tcpserver.zig");
 const FedcmFixture = @import("smoke/fedcm_fixture.zig").FedcmFixture;
 const unixsock = @import("smoke/unixsock.zig");
+const userns = @import("util/userns.zig");
 const proto = @import("web/protocol.zig");
 const zpool = @import("wlhost/zpool.zig");
 const vcodec = @import("wlhost/vcodec.zig");
@@ -1499,6 +1500,8 @@ const Client = struct {
 
     title: [1024]u8 = @splat(0),
     title_len: usize = 0,
+    /// A view's renderer died (`ev_crashed`).
+    crashed: bool = false,
     /// View id the last `ev_title` named — under multi-client this must
     /// arrive in the CLIENT's namespace, so the stage asserts on it.
     title_view: u32 = 0,
@@ -2492,6 +2495,7 @@ const Client = struct {
                     self.pp_closed_seq += 1;
                 }
             },
+            .ev_crashed => self.crashed = true,
             .ev_title => {
                 const t = proto.decode(proto.EvTitle, frame.payload) catch fail("ev_title decode");
                 if (self.pp_view != 0 and t.view == self.pp_view) {
@@ -4158,6 +4162,68 @@ fn runRefusedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     cl.pump(500);
     cl.deinit();
     reapHelper(pid, "stage rd");
+}
+
+/// Forty decoded pictures of 2000x1500 scrolled past: more shared memory than a container's /dev/shm holds.
+const heavy_page =
+    \\<!doctype html><title>heavy</title><body style="margin:0"><script>
+    \\(async()=>{
+    \\for(let i=0;i<40;i++){
+    \\ const c=document.createElement('canvas');c.width=2000;c.height=1500;const x=c.getContext('2d');
+    \\ for(let k=0;k<200;k++){x.fillStyle='hsl('+((i*37+k*11)%360)+' 80% 50%)';x.fillRect(k*61%1900,k*97%1400,200,200)}
+    \\ const b=await new Promise(r=>c.toBlob(r,'image/jpeg',.9));const m=new Image();m.src=URL.createObjectURL(b);
+    \\ m.style='width:100%;display:block;will-change:transform';await m.decode();document.body.append(m);
+    \\}
+    \\for(let y=0;y<document.body.scrollHeight;y+=600){scrollTo(0,y);await new Promise(r=>setTimeout(r,30))}
+    \\document.title='heavy:done';
+    \\})();
+    \\</script>
+;
+
+/// Docker gives a container a /dev/shm of 64 MB. The helper runs with one that small here, and the page must live.
+fn runSmallShmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    if (builtin.os.tag != .linux) return;
+    var http = HttpProbe{ .body = heavy_page };
+    if (!http.start()) fail("small /dev/shm: HTTP fixture did not start");
+    defer http.shutdown();
+    var url_buf: [128]u8 = undefined;
+    const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{http.lis.port}) catch fail("small /dev/shm: url");
+    var sock_buf: [96]u8 = undefined;
+    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/shm.sock", .{dir}, 0) catch fail("small /dev/shm: socket path");
+    var cache_buf: [96]u8 = undefined;
+    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/shm-cache", .{dir}, 0) catch fail("small /dev/shm: cache path");
+
+    const NO_NAMESPACE = 77;
+    const pid = c.fork();
+    if (pid < 0) fail("fork");
+    if (pid == 0) {
+        if (!userns.enter() or !userns.tmpfs("/dev/shm", "size=64m")) c._exit(NO_NAMESPACE);
+        // `spawnHelper` forks, so this process only waits for its result.
+        const helper = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, true);
+        var status: c_int = 0;
+        while (c.waitpid(helper, &status, 0) != helper) {}
+        c._exit(if (status == 0) 0 else 1);
+    }
+    g_pid = pid;
+    _ = c.usleep(200_000);
+    var status: c_int = 0;
+    if (c.waitpid(pid, &status, c.WNOHANG) == pid and c.WIFEXITED(status) and c.WEXITSTATUS(status) == NO_NAMESPACE) {
+        g_pid = -1;
+        say("smoke-web: NOTE small /dev/shm stage skipped (no unprivileged user namespaces)");
+        return;
+    }
+    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-shm" });
+    if (!cl.waitSeq(&cl.ack_proto, 0, 15_000)) fail("small /dev/shm: handshake");
+    cl.send(proto.ViewCreateUrl{ .view = view_id, .w = 1280, .h = 800, .scale_x1000 = 1000, .context = 0, .url = url });
+    const deadline = nowMs() + 90_000;
+    while (!cl.crashed and nowMs() < deadline and !std.mem.eql(u8, cl.titleSlice(), "heavy:done")) cl.pump(50);
+    if (cl.crashed) fail("small /dev/shm: the page's renderer died");
+    if (!std.mem.eql(u8, cl.titleSlice(), "heavy:done")) fail("small /dev/shm: the page never finished");
+    cl.send(proto.ViewDestroy{ .view = view_id });
+    cl.deinit();
+    reapHelperTimeout(pid, "small /dev/shm", 15_000);
+    pass("a page heavier than a container's /dev/shm of 64 MB lives");
 }
 
 /// Exercise popup policy ownership, engine-close stream retirement and refused-discard recovery against CEF.
@@ -10512,6 +10578,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 0;
     }
 
+    if (c.getenv("SKETERM_SMOKE_WEB_SHM_ONLY") != null) {
+        runSmallShmStage(gpa, exe, dir);
+        cleanup();
+        if (gpa_state.deinit() == .leak) return 1;
+        say("smoke-web: PASS (small /dev/shm only)");
+        return 0;
+    }
+
     // Focused run for the flush/linger family (iterating on a late
     // stage without paying the ~35 before it), the
     // SKETERM_SMOKE_MCP_WEBSHARED_ONLY precedent.
@@ -13380,6 +13454,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     runNetChangeStage(gpa, exe, dir);
     runRefusedStage(gpa, exe, dir);
     runLifecycleStage(gpa, exe, dir);
+    runSmallShmStage(gpa, exe, dir);
     runCaptureStage(gpa, exe, dir);
     // ── Stage 35: real MV2 extensions ─────────────────────────────
     runShapeStage(gpa, exe, dir);

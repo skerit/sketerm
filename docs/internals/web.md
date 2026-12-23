@@ -1129,6 +1129,20 @@ GUI's helper does NOT pass it: there the host's extension is the user's
 own choice, and it gives KDE media controls for tabs. The audit stage
 fails when a profile has an `Extensions` directory.
 
+## Shared memory in a container (found 2026-12-22)
+
+Chromium 151, the version the headless bundle ships, keeps what its processes share
+(tiles, decoded pictures) in files under `/dev/shm`; Chromium 158 uses memfds and is not
+affected. `docker run` gives a container 64 MB there. A page of large pictures was measured
+at 595 MB: with 64 MB its renderer dies and the tool answers "the renderer crashed".
+
+The helper therefore adds `--disable-dev-shm-usage` itself (`needsTmpShm` in `main.zig`,
+decided by `cefargs.shmTooSmall`) when `/dev/shm` is under 1 GiB, or cannot be written, and
+the temporary directory has more room. It says so once on stderr. `--shm-size=1g` keeps
+`/dev/shm` in use. smoke-web's "small /dev/shm" stage runs the helper in a mount namespace
+with a 64 MB one (`SKETERM_SMOKE_WEB_SHM_ONLY=1` runs it alone); against a build without the
+switch it fails.
+
 ## Real geometry for GUI views (`view_screen`, capability "view-screen")
 
 A windowless browser knows no screen: CEF asks the client for the view
