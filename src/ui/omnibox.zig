@@ -602,7 +602,9 @@ pub const Omnibox = struct {
             return;
         }
         if (c.gtk_widget_get_visible(self.popover) == 0)
-            c.gtk_popover_popup(@ptrCast(self.popover));
+            c.gtk_popover_popup(@ptrCast(self.popover))
+        else // An entry never gives its popover the size of the new rows.
+            c.gtk_popover_present(@ptrCast(self.popover));
     }
 
     fn setLabel(label: *c.GtkWidget, text: []const u8, arena: std.mem.Allocator) void {
