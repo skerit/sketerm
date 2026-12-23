@@ -1585,7 +1585,7 @@ fn terminalPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     addSwitchRow(@ptrCast(@alignCast(mouse_group)), ctx, "Single-click hyperlinks", "OSC 8 hyperlinks open on plain click instead of Ctrl+click.", &ctx.cfg.link_single_click, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(mouse_group)), ctx, "Auto-detect URLs", "Underline + open plain http(s) URLs in cell content.", &ctx.cfg.auto_url_detect, applyOnly);
     addMouseActionRow(@ptrCast(@alignCast(mouse_group)), ctx, "Middle click", "Action when apps aren't capturing the mouse.", &ctx.cfg.mouse_middle_click);
-    addMouseActionRow(@ptrCast(@alignCast(mouse_group)), ctx, "Right click", "Menu is the default; PuTTY refugees pick paste.", &ctx.cfg.mouse_right_click);
+    addMouseActionRow(@ptrCast(@alignCast(mouse_group)), ctx, "Right click", "Open the menu, or paste as PuTTY does.", &ctx.cfg.mouse_right_click);
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(mouse_group)));
 
     // Search.

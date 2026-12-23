@@ -1786,14 +1786,14 @@ pub const BrowserView = struct {
         c.gtk_widget_set_margin_bottom(sbar, 4);
         const sentry = c.gtk_entry_new();
         c.gtk_widget_set_hexpand(sentry, 1);
-        c.gtk_entry_set_placeholder_text(@ptrCast(sentry), "name/glob (live), @7d for a time window, or !command to panelize host output");
+        c.gtk_entry_set_placeholder_text(@ptrCast(sentry), "Name or pattern; @7d for the last 7 days; !command to list the files it prints");
         _ = c.g_signal_connect_data(sentry, "activate", @ptrCast(&onSearchActivate), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_box_append(@ptrCast(sbar), sentry);
         const scontent = c.gtk_check_button_new_with_label("in contents");
         c.gtk_box_append(@ptrCast(sbar), scontent);
-        _ = self.barButton(sbar, "sketerm-terminal-symbolic", "Presets", "Panelize presets: browse a command's output as a listing", &onPresetClicked);
-        _ = self.barButton(sbar, "folder-saved-search-symbolic", "Keep", "Keep these results: mark every row into a named register", &onPromoteClicked);
-        _ = self.barButton(sbar, "starred-symbolic", "Save", "Save this query (shows in the Places sidebar, reopens live)", &onSaveSearchClicked);
+        _ = self.barButton(sbar, "sketerm-terminal-symbolic", "Presets", "Commands that print files, ready to run", &onPresetClicked);
+        _ = self.barButton(sbar, "folder-saved-search-symbolic", "Keep", "Mark every result in a register, to find them back later", &onPromoteClicked);
+        _ = self.barButton(sbar, "sketerm-starred-symbolic", "Save", "Keep this search in the sidebar", &onSaveSearchClicked);
         c.gtk_widget_set_visible(sbar, 0);
         c.gtk_box_append(@ptrCast(vbox), sbar);
 

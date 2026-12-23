@@ -241,7 +241,7 @@ const Builder = struct {
             var lz: [256]u8 = undefined;
             const owned = self.allocator.dupe(u8, spec) catch return;
             const ctx = self.item(.{ .bookmark = owned }) orelse return;
-            list.itemIcon(classicmenu.escapeLabel(places_ui.bookmarkName(view, i), &lz), .{ .name = "starred-symbolic" }, &onItem, @ptrCast(ctx));
+            list.itemIcon(classicmenu.escapeLabel(places_ui.bookmarkName(view, i), &lz), .{ .name = "sketerm-starred-symbolic" }, &onItem, @ptrCast(ctx));
         }
     }
 };

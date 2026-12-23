@@ -1658,7 +1658,7 @@ fn appendSidebarConfigItems(self: *BrowserView, root: *classicmenu.Root, m: clas
     const tail = m.section();
     if (SectionCtx.make(self, root, "")) |ctx| {
         tail.item("New Widget Section…", &onNewWidgetSection, @ptrCast(ctx));
-        tail.itemIcon("Bookmark Current Folder", .{ .name = "starred-symbolic" }, &onBookmarkHere, @ptrCast(ctx));
+        tail.itemIcon("Bookmark Current Folder", .{ .name = DEFAULT_BOOKMARK_ICON }, &onBookmarkHere, @ptrCast(ctx));
     }
 }
 
