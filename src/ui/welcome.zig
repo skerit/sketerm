@@ -5,9 +5,10 @@
 //!
 //! 1. **The tour.** sketerm hides a lot behind key bindings a new user
 //!    has no reason to guess — that every terminal is a daemon-owned
-//!    session which survives the GUI, that a pane can be a file
-//!    browser or an editor or a web page, that one palette reaches all
-//!    of it. Five pages, each naming the binding that gets you there.
+//!    session which can survive the GUI, that a pane can be a file
+//!    browser or an editor or a web page, that one window shows what
+//!    runs on every computer, that one palette reaches all of it. Each
+//!    page names the binding that gets you there.
 //!
 //! 2. **The permission ask, at the only moment it is cheap.** A macOS
 //!    user typically installs sketerm on a machine they are physically
@@ -93,70 +94,96 @@ const Page = struct {
     binding: ?[*:0]const u8 = null,
 };
 
+/// `text` as paragraphs: a label wraps by itself, so a line that ends here
+/// must not end there too.
+fn flowed(comptime text: []const u8) [:0]const u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(10_000);
+        var out: [text.len:0]u8 = @splat(0);
+        for (text, 0..) |ch, i| {
+            const inside = ch == '\n' and text[i - 1] != '\n' and text[i + 1] != '\n';
+            out[i] = if (inside) ' ' else ch;
+        }
+        const final = out;
+        break :blk &final;
+    };
+}
+
 const pages = [_]Page{
     .{
         .icon = "utilities-terminal-symbolic",
         .title = "Welcome to sketerm",
-        .body =
-        \\A native terminal emulator written from scratch — its own
-        \\parser, its own grid, its own GPU renderer. No embedded
-        \\terminal core, no multiplexer bolted on top.
-        \\
-        \\This tour is five pages. You can leave at any time.
-        ,
+        .body = flowed(
+            \\A native terminal emulator written from scratch: its own
+            \\parser, its own grid, its own GPU renderer. No embedded
+            \\terminal core, no multiplexer bolted on top.
+            \\
+            \\You can leave this tour at any time.
+        ),
     },
     .{
         .icon = "media-playlist-repeat-symbolic",
-        .title = "Your shells outlive this window",
-        .body =
-        \\Every terminal here is a session owned by the sketerm-mux
-        \\daemon, not by this window. Close the window — or crash it —
-        \\and the work keeps running; reattach and the screen comes
-        \\back with its scrollback.
-        \\
-        \\A durable tab is the same idea made explicit: it is meant to
-        \\be left behind and picked up later.
-        ,
-        .binding = "Ctrl+Shift+T   new durable tab",
+        .title = "Shells that outlive this window",
+        .body = flowed(
+            \\Every terminal here is a session of the sketerm-mux daemon,
+            \\not of this window. Closing a tab ends its session, but when
+            \\the window crashes your shells go on.
+            \\
+            \\A durable tab also goes on when you close it, or the whole
+            \\window. Pick it up later, screen and scrollback included.
+        ),
+        .binding = "Ctrl+Shift+P, then type “durable”",
+    },
+    .{
+        .icon = "network-workgroup-symbolic",
+        .title = "What runs where",
+        .body = flowed(
+            \\Sessions can live on another computer, over SSH or UDP, and
+            \\work here as if they were local. So can the windows of its
+            \\applications.
+            \\
+            \\Computers and Sessions shows each computer, how busy it is
+            \\and what runs there, and starts again what a restart ended.
+        ),
+        .binding = "Ctrl+Shift+Y   Computers and Sessions",
     },
     .{
         .icon = "view-paged-symbolic",
         .title = "Split it, stack it, find it",
-        .body =
-        \\Panes split left/right and top/bottom, and tabs nest into a
-        \\tree you can collapse. Nothing is lost on exit: the layout is
-        \\saved and can be restored.
-        \\
-        \\When you cannot remember where something was, search runs
-        \\across every session's scrollback at once — not just this one.
-        ,
+        .body = flowed(
+            \\Panes split left/right and top/bottom, and tabs nest into a
+            \\tree you can fold. The layout is saved when you leave, and
+            \\can be restored.
+            \\
+            \\When you cannot remember where something was, Search All
+            \\Sessions looks through everything they printed.
+        ),
         .binding = "Ctrl+Shift+D split   ·   Ctrl+Shift+P command palette",
     },
     .{
         .icon = "folder-symbolic",
         .title = "A pane is not only a shell",
-        .body =
-        \\The same pane can hold a file browser with live listings, a
-        \\text editor with LSP and syntax highlighting, an image or
-        \\video viewer, or a web page.
-        \\
-        \\They are faces on a pane, not separate apps: the shell you
-        \\started from stays one click away.
-        ,
+        .body = flowed(
+            \\The same pane can hold a file browser, a text editor with
+            \\syntax highlighting and language servers, or a web page.
+            \\
+            \\They are faces on a pane, not separate apps: the shell you
+            \\started from stays one click away.
+        ),
         .binding = "Ctrl+Shift+P, then type “browser”, “editor” or “web”",
     },
     .{
-        .icon = "network-server-symbolic",
-        .title = "The same window, on another machine",
-        .body =
-        \\Sessions can live on a remote host over SSH or UDP and render
-        \\here as if local. A Mac host can stream its app windows to a
-        \\client; a Linux host can forward Wayland apps.
-        \\
-        \\sketerm can also be driven from outside — `sketerm cli` for
-        \\scripts, and an MCP server for assistants.
-        ,
-        .binding = "sketerm mux <host> list   ·   sketerm cli --help",
+        .icon = "applications-engineering-symbolic",
+        .title = "Driven from outside",
+        .body = flowed(
+            \\A script can open tabs, type and read the screen through
+            \\sketerm cli.
+            \\
+            \\An assistant gets terminals, applications and a browser of
+            \\its own through the MCP server. You can watch it work, and
+            \\take over.
+        ),
+        .binding = "sketerm cli --help   ·   sketerm mcp --help",
     },
 };
 
@@ -610,6 +637,14 @@ pub fn open(window: *Window) void {
 
     c.adw_dialog_present(dialog, @ptrCast(window.app_window));
     render_kick.dialogPresented(window.app_window);
+}
+
+test "the tour's text wraps by itself, and only a blank line ends a paragraph" {
+    try std.testing.expectEqualStrings("one two\n\nthree", flowed("one\ntwo\n\nthree"));
+    for (pages) |p| {
+        var paragraphs = std.mem.splitSequence(u8, std.mem.span(p.body), "\n\n");
+        while (paragraphs.next()) |text| try std.testing.expect(text.len > 0 and std.mem.indexOfScalar(u8, text, '\n') == null);
+    }
 }
 
 test "permission state mapping" {
