@@ -24396,3 +24396,28 @@ is `zig fmt`-clean under 0.16.
 - `SKETERM_SMOKE_E2E_PROJECT_ONLY` runs the editor's project stages alone. On a busy machine the
   second half of a double click took the keyboard back from the editor, and a marker sent over the
   socket overtook the F7 sent over the seat. One click, and both keys on the seat.
+
+## 2026-12-23: menus and keys of the viewer, the browser and the editor
+
+- The viewer's header went from a row of look-alike buttons to six, with Fit, Fill and Actual Size
+  behind the size it shows. The browser's menu fits its window: a dozen rows, then Zoom, This Site
+  and Tools. Pages have the keys every browser has, from the page and from the address bar. The
+  editor has a main menu, and every main menu ends with Preferences and Help
+  (`appmenu.appendTail`). `viewer_commands.zig` and `web/commands.zig` are the one list of each
+  program's commands: menus, keys, tooltips and the Keyboard Shortcuts window read them.
+- A menu under a toolbar button hangs from the bar, because a button with `can-focus` off keeps the
+  keyboard from everything below it. The file manager's menu bar had the same fault.
+- The terminal's main menu fits its window: what is used less stands in submenus, and every row
+  shows its key. A row's accessible name is its label alone, without the key.
+- Over a page Ctrl+Shift+R reloads instead of splitting. Closing the last page closes the pane,
+  unless its shell was shown.
+- Viewer: stepping quickly past a video ended the program. GTK's GStreamer backend learns its source
+  on a thread of its own and drops it when the file is cleared; cleared before that it unrefs
+  nothing, cleared at that moment it crashes. `ui/mediaretire.zig` keeps a video that has not opened
+  yet, silent and out of sight, until it has. An error at the bottom wraps now.
+- A panel that ends uncovers the face it covered (`Pane.uncover`), not the shell below both. The
+  Menu key opens the menu when the right mouse button is set to paste. Escape closes Containers,
+  Userscripts and Filter Lists. The palette shows the keys the page in front has.
+- `zig build smoke-machines` drives Computers and Sessions against two pretend computers behind a
+  fake ssh. Its first run found that a list told in the first moment of a remote shell counted
+  sketerm's own launcher as a program, which dropped the offer to start the old command again.
