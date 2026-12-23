@@ -1405,22 +1405,17 @@ pub const WebFace = struct {
     /// `url` opened in it. Never fails on a missing helper: the face
     /// exists and explains itself.
     pub fn attach(allocator: std.mem.Allocator, pane: *Pane, url: ?[]const u8) !*WebFace {
-        return attachOpts(allocator, pane, .{ .url = url });
+        return attachIn(allocator, pane, url, 0, null);
     }
 
-    /// Web face whose view lives in identity `container` (0 = default).
-    pub fn attachContainer(allocator: std.mem.Allocator, pane: *Pane, url: ?[]const u8, container: u32) !*WebFace {
-        return attachOpts(allocator, pane, .{ .url = url, .container = container });
-    }
-
-    /// Web face born ON `route`: its very first view is created in
-    /// that route's helper instance, so `url` is never handed to the
-    /// direct instance first (opening direct and then moving would
-    /// leak the address over the direct path). What "New Tor Tab" and
-    /// `sketerm web --route` use. An invalid spec is refused.
-    pub fn attachRouted(allocator: std.mem.Allocator, pane: *Pane, url: ?[]const u8, route: webroute.Spec) !*WebFace {
-        if (!route.valid()) return error.InvalidRoute;
-        return attachOpts(allocator, pane, .{ .url = url, .route = route });
+    /// Web face in identity `container` (0 = default), born ON `route`
+    /// when one is given: its very first view is created in that route's
+    /// helper instance, so `url` is never handed to the direct instance
+    /// first (opening direct and then moving would leak the address over
+    /// the direct path). An invalid route is refused.
+    pub fn attachIn(allocator: std.mem.Allocator, pane: *Pane, url: ?[]const u8, container: u32, route: ?webroute.Spec) !*WebFace {
+        if (route) |r| if (!r.valid()) return error.InvalidRoute;
+        return attachOpts(allocator, pane, .{ .url = url, .container = container, .route = route });
     }
 
     /// Put a face on `pane` that PRESENTS an existing helper-side view
@@ -1549,6 +1544,7 @@ pub const WebFace = struct {
             .as_page = true,
             .opener = opener,
             .container = container,
+            .route = if (opener) |op| op.ownRoute() else null,
         });
     }
 
@@ -1734,14 +1730,37 @@ pub const WebFace = struct {
     /// nested under the page that opened it; otherwise it becomes a
     /// window tab nested under this one, as it always did.
     pub fn openInNewTab(self: *WebFace, url: ?[]const u8) void {
+        self.openElsewhere(url, .link_tab);
+    }
+
+    /// Open `url` beside this page, in its identity and on its route: a
+    /// link of a private page, or of one on Tor, stays private and on Tor.
+    pub fn openElsewhere(self: *WebFace, url: ?[]const u8, how: proto.Disposition) void {
+        const window_mod = @import("window.zig");
         const win = self.ownerWindow() orelse return;
+        const container = containerForUrl(url, if (self.observed) 0 else self.container);
+        if ((how == .link_window or how == .new_window) and window_mod.Window.webIdentity()) {
+            const other = win.spawnSecondaryWindow() orelse return;
+            other.newWebTabFrom(url, null, container, self.ownRoute()) catch |err| window_mod.logActionError("open_in_new_window", err);
+            return;
+        }
         if (win.browserPagesInSidebar()) {
             if (self.group()) |g| {
-                _ = g.newPage(url, self) catch |err| @import("window.zig").logActionError("open_in_new_tab", err);
+                const was = g.active();
+                _ = g.newPage(url, self) catch |err| return window_mod.logActionError("open_in_new_tab", err);
+                if (how == .link_background) if (was) |face| g.setActive(face);
                 return;
             }
         }
-        win.newWebTabFrom(url, self.ownerPage()) catch |err| @import("window.zig").logActionError("open_in_new_tab", err);
+        const was = c.adw_tab_view_get_selected_page(win.tab_view);
+        win.newWebTabFrom(url, self.ownerPage(), container, self.ownRoute()) catch |err| return window_mod.logActionError("open_in_new_tab", err);
+        if (how == .link_background and was != null) c.adw_tab_view_set_selected_page(win.tab_view, was);
+    }
+
+    /// The route the user gave THIS tab, which what it opens keeps; null
+    /// when it has its container's, or the default.
+    fn ownRoute(self: *const WebFace) ?webroute.Spec {
+        return if (self.route_explicit) self.routeSpec() else null;
     }
 
     /// Snapshot for layout persistence. The address falls back to the
@@ -3319,6 +3338,7 @@ pub const WebFace = struct {
         self.cl.post(proto.PopupPolicySet{
             .view = self.view,
             .mode = if (allow) proto.popup_mode_allow else proto.popup_mode_block,
+            .links = 1,
         });
     }
 
@@ -3359,16 +3379,18 @@ pub const WebFace = struct {
         };
     }
 
-    pub fn onPopup(self: *WebFace, url: []const u8, user_gesture: bool) void {
-        const open = self.popupAllowed(user_gesture);
-        if (open) {
-            // Tree-style tabs: the popup nests under whatever opened it
-            // (opener -> child, the TST relationship) — a page of this
-            // browser, or a window tab, per `openInNewTab`.
-            self.openInNewTab(url);
-            return;
-        }
-        self.toastBlockedPopup(url);
+    pub fn onPopup(self: *WebFace, url: []const u8, disposition: u8, user_gesture: bool) void {
+        const how = std.enums.fromInt(proto.Disposition, disposition) orelse .new_tab;
+        const asked = switch (how) {
+            // The user's own click, whatever the page may open by itself.
+            .link_background, .link_tab, .link_window => user_gesture,
+            .new_tab, .new_window, .popup => false,
+        };
+        if (!asked and !self.popupAllowed(user_gesture)) return self.toastBlockedPopup(url);
+        // Tree-style tabs: it nests under whatever opened it (opener ->
+        // child, the TST relationship), a page of this browser or a
+        // window tab.
+        self.openElsewhere(url, if (asked) how else .link_tab);
     }
 
     /// Offer a blocked popup rather than swallowing it: a toast naming

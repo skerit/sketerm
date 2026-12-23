@@ -274,19 +274,9 @@ pub fn decision(self: *Host, req: proto.FedcmDecision) void {
     if (!submit(session, browser, method, out.written())) st.answered = false;
 }
 
-/// The engine asked for a popup window through `on_open_urlfrom_tab`. Only the FedCM controller does that here;
-/// left alone, CEF loads the url in the asking page and the controller later CLOSES that page.
-pub fn onOpenUrlFromTab(
-    _: [*c]cef.cef_request_handler_t,
-    browser: [*c]cef.cef_browser_t,
-    frame: [*c]cef.cef_frame_t,
-    target_url: [*c]const cef.cef_string_t,
-    disposition: cef.cef_window_open_disposition_t,
-    _: c_int,
-) callconv(.c) c_int {
-    defer host_mod.releaseArg(browser);
-    defer host_mod.releaseArg(frame);
-    if (disposition != cef.CEF_WOD_NEW_POPUP) return 0;
+/// The FedCM controller asked for its sign-in window (`onOpenUrlFromTab`). Left alone, CEF loads the url in the asking
+/// page and the controller later CLOSES that page.
+pub fn onLoginPopup(browser: [*c]cef.cef_browser_t, target_url: [*c]const cef.cef_string_t) c_int {
     const host = host_mod.g_host orelse return 1;
     const v = host_mod.viewOf(browser) orelse return 1;
     // The views `on_before_popup` refuses a popup refuse this one: the request then waits, unanswered.

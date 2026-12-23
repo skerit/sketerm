@@ -7,7 +7,9 @@
 //! GtkText keeps for itself), Ctrl+W closes one page, the main menu has
 //! the keyboard once a click opened it, Ctrl+Tab goes through the pages in
 //! the tree sidebar and on to the window's next tab, and Ctrl+Shift+N and
-//! Ctrl+N open an incognito tab and a window. In a terminal window
+//! Ctrl+N open an incognito tab and a window. A middle click on a link
+//! opens it behind the page, and a private page's as a private one. In a
+//! terminal window
 //! Ctrl+Shift+R reloads where it would split a terminal, and Ctrl+W on the
 //! only page leaves no shell nobody asked for.
 
@@ -18,10 +20,10 @@ const ctlsock = @import("ctlsock.zig");
 const rigwin = @import("rigwin.zig");
 
 /// Says in its title which document it is and how wide it is, in CSS
-/// pixels: zooming in makes that fewer.
+/// pixels: zooming in makes that fewer. Its lower half is a link.
 pub const PAGE = "<html><head><title>-</title></head><body style=\"margin:0;background:#20c020\"><script>" ++
     "function say(){document.title='keys '+location.pathname+' w'+innerWidth+'.'}addEventListener('resize',say);say()" ++
-    "</script></body></html>";
+    "</script><a href=\"/link\" style=\"position:fixed;left:0;right:0;bottom:0;height:50%\"></a></body></html>";
 
 const WAIT_MS = 20_000;
 const FAIL_SHOT = "zig-out/smoke-e2e-webkeys.png";
@@ -32,6 +34,7 @@ const Row = struct {
     url: []const u8 = "",
     title: []const u8 = "",
     focused: bool = false,
+    private: bool = false,
     load_seq: u32 = 0,
 
     fn at(self: Row, path: []const u8) bool {
@@ -158,6 +161,21 @@ const Rig = struct {
         return null;
     }
 
+    /// Middle-click the link of the page at `path`, and wait for it to
+    /// open behind that page as the last of `n`.
+    fn openBehind(self: *Rig, n: usize, path: []const u8) ?Row {
+        const win = self.app.winById(self.win) orelse return null;
+        const x: f64 = @floatFromInt(@divTrunc(win.w, 2));
+        const y: f64 = @floatFromInt(@divTrunc(win.h * 4, 5));
+        self.app.clickEx(self.win, x, y, 2, 100, 1) catch return null;
+        _ = self.wait(n, path, 0) orelse return null;
+        const deadline = clock.nowMs() + WAIT_MS;
+        while (clock.nowMs() < deadline) : (self.pump(150)) {
+            for (self.rows()) |row| if (row.at("/link")) return row;
+        }
+        return null;
+    }
+
     /// Type an address where the keyboard is, and go there.
     fn go(self: *Rig, n: usize, port: u16, path: []const u8) ?Row {
         var buf: [64]u8 = undefined;
@@ -191,6 +209,11 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     rig.press("F6");
     _ = rig.after("alt+Right", 1, "/two") orelse return "Alt+Right in the address bar did not go forward";
 
+    const behind = rig.openBehind(2, "/two") orelse return "a middle click on a link did not open it behind the page";
+    if (behind.private) return "the link of an ordinary page opened as a private one";
+    _ = rig.after("ctrl+Tab", 2, "/link") orelse return "Ctrl+Tab did not go to the link's tab";
+    _ = rig.after("ctrl+w", 1, "/two") orelse return "Ctrl+W did not close the link's tab";
+
     // A new tab opens with the keyboard in its address bar.
     _ = rig.after("ctrl+t", 2, "") orelse return "Ctrl+T opened no tab";
     _ = rig.after("ctrl+shift+t", 3, "") orelse return "Ctrl+Shift+T in the address bar opened no tab";
@@ -214,8 +237,14 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
 
     const private = rig.after("ctrl+shift+n", 3, "") orelse return "Ctrl+Shift+N opened no incognito tab";
     if (private.pane == two.pane) return "the incognito tab is a page of the ordinary browser";
+    if (!private.private) return "the incognito tab is not a private one";
+    _ = rig.go(3, port, "/secret") orelse return "the incognito tab did not load its page";
+    const secret = rig.openBehind(4, "/secret") orelse return "a middle click in the incognito tab did not open the link";
+    if (!secret.private) return "the link of an incognito tab opened outside it";
+    _ = rig.after("ctrl+Tab", 4, "/link") orelse return "Ctrl+Tab did not go to the incognito link's tab";
+    _ = rig.after("ctrl+w", 3, "/secret") orelse return "Ctrl+W did not close the incognito link's tab";
     _ = rig.after("ctrl+Tab", 3, "/two") orelse return "Ctrl+Tab did not go round from the last tab to the first page";
-    _ = rig.after("ctrl+shift+Tab", 3, "") orelse return "Ctrl+Shift+Tab did not go back to the last tab";
+    _ = rig.after("ctrl+shift+Tab", 3, "/secret") orelse return "Ctrl+Shift+Tab did not go back to the last tab";
     _ = rig.after("ctrl+w", 2, "/two") orelse return "Ctrl+W did not close the incognito tab";
 
     rig.press("ctrl+n");

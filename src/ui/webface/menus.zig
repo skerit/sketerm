@@ -294,7 +294,7 @@ fn onNavStrip(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 
 fn onMenuOpenImage(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
-    if (ctx.image) |u| ctx.face.openInNewTab(u);
+    if (ctx.image) |u| ctx.face.openElsewhere(u, .link_background);
 }
 
 fn onMenuCopyImage(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
@@ -323,7 +323,7 @@ fn onMenuCopyLink(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
 fn onMenuOpenLink(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     const link = ctx.link orelse return;
-    ctx.face.openInNewTab(link);
+    ctx.face.openElsewhere(link, .link_background);
 }
 
 // ---- main menu ---------------------------------------------------

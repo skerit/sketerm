@@ -1162,7 +1162,7 @@ pub const Client = struct {
             },
             .ev_popup_request => {
                 const ev = proto.decode(proto.EvPopupRequest, frame.payload) catch return;
-                if (self.findFace(ev.view)) |face| face.onPopup(ev.url, ev.user_gesture != 0);
+                if (self.findFace(ev.view)) |face| face.onPopup(ev.url, ev.disposition, ev.user_gesture != 0);
             },
             .ev_page_popup => {
                 const ev = proto.decode(proto.EvPagePopup, frame.payload) catch return;

@@ -381,7 +381,7 @@ fn finishPaneRestore(self: *Window, pane: *Pane, p: layout_mod.PaneSpec, node_ou
         // the ordinary way and the group rebuilds the rest with
         // their nesting.
         const first = firstWebPage(wstate);
-        if (webface.WebFace.attachContainer(self.allocator, pane, first.url, first.container)) |wf| {
+        if (webface.WebFace.attachIn(self.allocator, pane, first.url, first.container, null)) |wf| {
             wf.applyRestoredZoom(first.zoom_level_x100);
             if (first.scroll) |s| wf.applyRestoredScroll(s.x, s.y);
             if (@import("webgroup.zig").Group.fromPane(pane)) |g|

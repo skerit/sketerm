@@ -1096,8 +1096,17 @@ pub const ImeKind = enum(u8) { compose = 0, commit = 1, cancel = 2, _ };
 /// `ev_load` state byte.
 pub const LoadState = enum(u8) { started = 0, committed = 1, finished = 2, failed = 3 };
 
-/// `ev_popup_request` disposition byte.
-pub const Disposition = enum(u8) { new_tab = 0, new_window = 1, popup = 2 };
+/// `ev_popup_request` disposition byte. The `link_*` ones are a link the
+/// USER opened elsewhere (middle click, Ctrl or Shift with a click), and
+/// reach only a client that set `PopupPolicySet.links`.
+pub const Disposition = enum(u8) {
+    new_tab = 0,
+    new_window = 1,
+    popup = 2,
+    link_background = 3,
+    link_tab = 4,
+    link_window = 5,
+};
 
 /// `ev_cursor` cursor byte: a deliberately small CSS-cursor subset;
 /// anything else resolves to `default`.
@@ -2096,8 +2105,12 @@ pub const EvPopupRequest = struct {
 /// Unset = BLOCK, so a client that never sends this is unchanged.
 pub const PopupPolicySet = struct {
     pub const tag: Tag = .popup_policy_set;
+    pub const optional_from = "links";
     view: u32,
     mode: u8,
+    /// 1 = this client opens links the user sends to a new tab or window
+    /// (`Disposition.link_*`). Without it the engine follows them in place.
+    links: u8 = 0,
 };
 
 pub const popup_mode_block: u8 = 0;
@@ -6217,6 +6230,7 @@ test "round-trip: scalar and string frames" {
     }
     try roundTrip(EvClipboardText, .{ .view = 7, .seq = 3, .text = .{ .s = "selected ê" } });
     try roundTrip(PopupPolicySet, .{ .view = 0, .mode = popup_mode_allow });
+    try roundTrip(PopupPolicySet, .{ .view = 7, .mode = popup_mode_block, .links = 1 });
     try roundTrip(EvPagePopup, .{
         .owner_view = 7,
         .popup_view = ENGINE_VIEW_BASE + 2,

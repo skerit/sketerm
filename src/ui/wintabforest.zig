@@ -401,13 +401,13 @@ pub fn onTabKey(
     return @intFromBool(pageTabAction(self, action));
 }
 
-/// Web tab nested under `opener` in the tab tree (a page popup or
-/// an open-link-in-new-tab from that tab). The pending parent is
-/// consumed by the page-attached handler minting the forest node.
-pub fn newWebTabFrom(self: *Window, url: ?[]const u8, opener: ?*c.AdwTabPage) !void {
+/// Web tab nested under `opener` in the tab tree, in an identity and on
+/// a route (`newWebTabIn`). The pending parent is consumed by the
+/// page-attached handler minting the forest node.
+pub fn newWebTabFrom(self: *Window, url: ?[]const u8, opener: ?*c.AdwTabPage, container: u32, route: ?@import("../web/route.zig").Spec) !void {
     self.forest_pending_parent = opener;
     defer self.forest_pending_parent = null;
-    try self.newWebTabAt(url);
+    try @import("winfaces.zig").newWebTabIn(self, url, container, route);
 }
 
 /// Web tab PRESENTING an assistant's page (`webwatch.zig`): the

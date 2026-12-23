@@ -1433,6 +1433,8 @@ const WebViewInfo = struct {
     /// shown here. Listed so a caller can find the viewer; every verb but
     /// `web-close` refuses it, since it is not this GUI's to drive.
     observed: bool,
+    /// Nothing of it is kept (`WebFace.isPrivate`).
+    private: bool,
 };
 
 fn webFaceOf(self: *Window, req: ipc_protocol.Request) ?*webface.WebFace {
@@ -1477,6 +1479,7 @@ fn webCmd(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList(u8), all
                         .helper_lost = face.helperLost(),
                         .route = face.routeSpec().format(try arena.alloc(u8, webroute.MAX_TEXT)) orelse face.routeSpec().kind.word(),
                         .observed = face.observed,
+                        .private = face.isPrivate(),
                     });
                 }
             }

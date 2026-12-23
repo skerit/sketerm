@@ -117,33 +117,30 @@ pub fn newWebTabAt(self: *Window, url: ?[]const u8) !void {
     // "Always open this site in X" applies to a fresh tab too — a
     // popup or an external link to an assigned site must land in its
     // identity, not in the default jar.
-    const assigned = @import("webface.zig").containerForUrl(url, 0);
-    if (assigned != 0) return self.newWebTabInContainer(assigned, url);
+    try newWebTabIn(self, url, @import("webface.zig").containerForUrl(url, 0), null);
+}
+
+/// Web tab created inside an identity container (`container` = 0 is
+/// the default context).
+pub fn newWebTabInContainer(self: *Window, container: u32, url: ?[]const u8) !void {
+    try newWebTabIn(self, url, container, null);
+}
+
+/// Web tab in an identity and, when `route` is given, on that route
+/// (src/web/route.zig) from the first request on. The container's
+/// accent colors the tab.
+pub fn newWebTabIn(self: *Window, url: ?[]const u8, container: u32, route: ?@import("../web/route.zig").Spec) !void {
+    const webface = @import("webface.zig");
     // Same appended-pane rule as newBrowserTabFromReveal: focus
     // does not reliably sit on the fresh pane.
     const before = self.panes.items.len;
     try self.newShellTab("Web");
     if (self.panes.items.len <= before) return error.TabSpawnFailed;
     const pane = self.panes.items[self.panes.items.len - 1];
-    _ = @import("webface.zig").WebFace.attach(self.allocator, pane, url) catch |err| {
+    _ = webface.WebFace.attachIn(self.allocator, pane, url, container, route) catch |err| {
         logActionError("new_web_tab attach", err);
         return err;
     };
-}
-
-/// Web tab created inside an identity container (`container` = 0 is
-/// the default context). The container's accent colors the tab.
-pub fn newWebTabInContainer(self: *Window, container: u32, url: ?[]const u8) !void {
-    const webface = @import("webface.zig");
-    const before = self.panes.items.len;
-    try self.newShellTab("Web");
-    if (self.panes.items.len <= before) return error.TabSpawnFailed;
-    const pane = self.panes.items[self.panes.items.len - 1];
-    _ = webface.WebFace.attachContainer(self.allocator, pane, url, container) catch |err| {
-        logActionError("new_web_tab_in_container attach", err);
-        return err;
-    };
-    // Accent the tab with the container color.
     if (webface.containerColor(container)) |rgb| {
         if (tabPageForPane(self, pane)) |page| self.setTabColor(page, rgb);
     }
@@ -154,21 +151,7 @@ pub fn newIncognitoWebTab(self: *Window) !void {
     const webface = @import("webface.zig");
     const id = webface.createIncognito(self.allocator);
     if (id == 0) return error.ContainerCreateFailed;
-    try self.newWebTabInContainer(id, null);
-}
-
-/// Web tab born on `route` (src/web/route.zig), `url` loaded in
-/// that route's instance from the first request on. Unlike opening
-/// a tab and then moving it, no request ever takes the direct path.
-fn newWebTabRouted(self: *Window, url: ?[]const u8, route: @import("../web/route.zig").Spec) !void {
-    const before = self.panes.items.len;
-    try self.newShellTab("Web");
-    if (self.panes.items.len <= before) return error.TabSpawnFailed;
-    const pane = self.panes.items[self.panes.items.len - 1];
-    _ = @import("webface.zig").WebFace.attachRouted(self.allocator, pane, url, route) catch |err| {
-        logActionError("new_web_tab_routed attach", err);
-        return err;
-    };
+    try newWebTabIn(self, null, id, null);
 }
 
 /// `new_tor_web_tab`: a blank tab on the Tor route. A missing or
@@ -180,7 +163,7 @@ pub fn newTorWebTab(self: *Window) !void {
         showToast(self, "Tor is not configured: mux_tor_socks_endpoint must be a host:port.");
         return error.InvalidRoute;
     };
-    try newWebTabRouted(self, null, spec);
+    try newWebTabIn(self, null, 0, spec);
 }
 
 /// Fill this window with the web tabs a `sketerm web [urls...]`
@@ -200,11 +183,11 @@ pub fn openWebTabs(self: *Window, urls: []const []u8, route: ?[]const u8) !void 
     else
         null;
     if (urls.len == 0) {
-        if (spec) |s| return newWebTabRouted(self, null, s);
+        if (spec) |s| return newWebTabIn(self, null, 0, s);
         return self.newWebTabAt(null);
     }
     for (urls) |url| {
-        if (spec) |s| try newWebTabRouted(self, url, s) else try self.newWebTabAt(url);
+        if (spec) |s| try newWebTabIn(self, url, 0, s) else try self.newWebTabAt(url);
     }
 }
 

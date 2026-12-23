@@ -624,6 +624,8 @@ pub const View = struct {
     /// Per-view popup policy override (`popup_policy_set`), or null to
     /// follow the connection default.
     popup_allow: ?bool = null,
+    /// The client opens links the user sends elsewhere (`onOpenUrlFromTab`).
+    links_out: bool = false,
     popup_disposition: u8 = 0,
     /// The page asked for a popup-SHAPED window, so the client can
     /// present it as one rather than as a full-size tab.
@@ -2045,6 +2047,7 @@ pub const Host = struct {
         pv.page_popup = true;
         pv.opener_view = opener.id;
         pv.popup_allow = opener.popup_allow;
+        pv.links_out = opener.links_out;
         // Its page can open a file chooser before any client asks for
         // the watch, and one nobody intercepts stalls the page.
         pv.upload.watch = opener.upload.watch;
@@ -3973,6 +3976,7 @@ pub const Host = struct {
         }
         const v = self.find(req.view) orelse return;
         v.popup_allow = allow;
+        v.links_out = req.links != 0;
     }
 
     /// Insert the client's clipboard text at the caret, as CHAR events.
@@ -7861,7 +7865,7 @@ fn installHandlers() void {
     request_handler.on_before_browse = onBeforeBrowse;
     request_handler.on_render_process_terminated = onRenderProcessTerminated;
     // The FedCM controller's popup request; see `cefhost/fedcm.zig`.
-    request_handler.on_open_urlfrom_tab = host_fedcm.onOpenUrlFromTab;
+    request_handler.on_open_urlfrom_tab = onOpenUrlFromTab;
     // Interception: the request handler hands out ONE shared resource
     // request handler, whose IO-thread callbacks run the filter engine
     // inline (see the Intercept registry above).
@@ -8704,6 +8708,40 @@ fn onBeforePopup(
         // page ran on its own is not the same event as one the user
         // asked for by clicking.
         .user_gesture = if (user_gesture != 0) 1 else 0,
+    });
+    return 1;
+}
+
+/// A navigation the engine wants to happen in another tab: a link the user middle-clicked or clicked with Ctrl or Shift,
+/// or the sign-in window of FedCM. Left alone, CEF loads it in the page it came from.
+fn onOpenUrlFromTab(
+    _: [*c]cef.cef_request_handler_t,
+    browser: [*c]cef.cef_browser_t,
+    frame: [*c]cef.cef_frame_t,
+    target_url: [*c]const cef.cef_string_t,
+    disposition: cef.cef_window_open_disposition_t,
+    user_gesture: c_int,
+) callconv(.c) c_int {
+    defer releaseArg(browser);
+    defer releaseArg(frame);
+    if (disposition == cef.CEF_WOD_NEW_POPUP) return host_fedcm.onLoginPopup(browser, target_url);
+    const d: proto.Disposition = switch (disposition) {
+        cef.CEF_WOD_NEW_BACKGROUND_TAB => .link_background,
+        cef.CEF_WOD_NEW_FOREGROUND_TAB => .link_tab,
+        cef.CEF_WOD_NEW_WINDOW => .link_window,
+        else => return 0,
+    };
+    const host = g_host orelse return 0;
+    const v = viewOf(browser) orelse return 0;
+    if (!v.links_out or host_icpt.guardedView(v.id)) return 0;
+    var url = Utf8.init(target_url);
+    defer url.free();
+    if (url.slice().len == 0) return 0;
+    host.post(proto.EvPopupRequest{
+        .view = v.id,
+        .url = url.slice(),
+        .disposition = @intFromEnum(d),
+        .user_gesture = @intFromBool(user_gesture != 0),
     });
     return 1;
 }
