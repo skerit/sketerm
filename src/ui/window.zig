@@ -2616,14 +2616,14 @@ pub const Window = struct {
         c.gtk_popover_set_child(@ptrCast(popover), entry);
         // Anchor on the per-pane title bar when it's visible — that's
         // the natural visual anchor for "set pane title". Falls back
-        // to a thin rect at the top of the GLArea so the popover
-        // lands at the top of the pane instead of dropping below it.
+        // to a thin rect at the top of the pane so the popover lands
+        // there instead of dropping below it.
         const bar: ?*c.GtkWidget = if (pane.titlebar.box) |tb| (if (c.gtk_widget_get_visible(tb) != 0) tb else null) else null;
         if (bar) |tb| {
             parentManualPopover(popover, tb);
         } else {
-            parentManualPopover(popover, @ptrCast(pane.surface.area));
-            const w = c.gtk_widget_get_width(@ptrCast(pane.surface.area));
+            parentManualPopover(popover, pane.widget());
+            const w = c.gtk_widget_get_width(pane.widget());
             const rect = c.GdkRectangle{
                 .x = @divFloor(w, 2),
                 .y = 1,

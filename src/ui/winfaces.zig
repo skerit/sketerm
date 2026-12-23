@@ -399,7 +399,7 @@ fn addToll(toll: *CloseToll, win: *Window) void {
 /// the pane's shell stays alive underneath, one toolbar click away.
 /// A pane that ALREADY wears a browser face gains a browser tab
 /// instead -- re-attaching is a no-op that would silently drop the
-/// requested location.
+/// requested location -- and shows it.
 pub fn openBrowserHere(self: *Window, pane: *Pane, spec: ?[]const u8) !void {
     const browser_mod = @import("browser.zig");
     var spec_buf: [browser_mod.SPEC_BUF_LEN]u8 = undefined;
@@ -409,6 +409,7 @@ pub fn openBrowserHere(self: *Window, pane: *Pane, spec: ?[]const u8) !void {
         paneBrowserSpec(pane, &spec_buf);
     if (browser_mod.BrowserView.fromPane(pane)) |bv| {
         if (start_spec) |s| _ = bv.newTabSpec(s);
+        if (!pane.browserFaceVisible()) pane.setBrowserVisible(true);
         return;
     }
     const bv = try browser_mod.BrowserView.attach(self.allocator, pane, start_spec);

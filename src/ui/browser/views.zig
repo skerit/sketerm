@@ -199,6 +199,8 @@ pub fn toggleFilter(self: *BrowserView) void {
     if (c.gtk_widget_get_visible(bar) != 0) {
         setFilterText(self, "");
         c.gtk_widget_set_visible(bar, 0);
+        // The keyboard was in the bar, and goes nowhere with it.
+        self.refocusListingIfLost();
         return;
     }
     c.gtk_widget_set_visible(bar, 1);

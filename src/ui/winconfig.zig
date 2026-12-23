@@ -519,10 +519,13 @@ pub fn presentPanePopover(pane: *Pane, popover: *c.GtkWidget, content: ?*c.GtkWi
     c.gtk_scrolled_window_set_propagate_natural_width(@ptrCast(scroller), 1);
     c.gtk_scrolled_window_set_child(@ptrCast(scroller), content);
     c.gtk_popover_set_child(@ptrCast(popover), scroller);
-    parentManualPopover(popover, @ptrCast(pane.surface.area));
+    // The whole pane, not its terminal: a file browser or a web page
+    // hides that, and a popover on it with it.
+    const over = pane.widget();
+    parentManualPopover(popover, over);
     var rect = c.GdkRectangle{
-        .x = @divTrunc(c.gtk_widget_get_width(@ptrCast(pane.surface.area)), 2),
-        .y = @divTrunc(c.gtk_widget_get_height(@ptrCast(pane.surface.area)), 2),
+        .x = @divTrunc(c.gtk_widget_get_width(over), 2),
+        .y = @divTrunc(c.gtk_widget_get_height(over), 2),
         .width = 1,
         .height = 1,
     };
