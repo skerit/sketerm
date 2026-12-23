@@ -9,14 +9,13 @@
 //! every remote per-user daemon the window already talks to (a pane's or
 //! app session's host; capability `assistants`, absent = none): polled
 //! every `HOST_POLL_MS` over that pane's own session connection
-//! (`Terminal.requestHostList`), never a dial of its own; the Session
-//! Overview feeds its list replies in through `applyHostReport`. A
+//! (`Terminal.requestHostList`), never a dial of its own. A
 //! remote server is keyed by the route to its instance daemon (`sshroute.watchSpec`,
 //! `route:A#key`), so two specs reaching one machine report it once,
 //! and the local daemon's report is never read (the registry covers this
 //! machine). A remote instance's OWN daemon is polled through its route
-//! only while the popover is open (the Overview polls it itself while
-//! open); otherwise its rows are the agents its report publishes. Each
+//! only while the popover or the overview of computers shows it;
+//! otherwise its rows are the agents its report publishes. Each
 //! agent's sessions attach where `watchSpec` says: the instance daemon,
 //! or `route:A/B` for one placed on B.
 //!
@@ -29,7 +28,7 @@
 //!
 //! The result feeds four surfaces: the chip at the end of the tab bar
 //! with its popover, the per-pane "AI attached" chip's click, the
-//! Session Overview's assistant daemons and agent rows, and the agent
+//! assistants part of "Computers and Sessions" (`embed`), and the agent
 //! glance: each pane whose session an assistant runs in gets its
 //! agents' tally (titlebar chip + popover, `agentbadge.zig`), each tab
 //! the sum over its panes (`refreshGlances`, `ipc/agentglance.zig`).
@@ -483,30 +482,7 @@ fn agentsFingerprint(src: ?[]const mcp_registry.Agent) u64 {
 /// Whether `host`'s list reply describes ANOTHER machine's registry.
 pub const reportsRemote = glance.remotePerUser;
 
-/// The machine a host spec reaches, for people: `box`, `b via a`, or
-/// `this machine`; a route's instance is not a place. With `cfg`, a
-/// host its user named with a `[domain.<name>]` reads by that name.
-pub fn placeLabel(cfg: ?*const Config, buf: []u8, spec: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, spec, "sock:")) return "this machine";
-    if (!sshroute.RouteSpec.isRoute(spec)) return hostName(cfg, sshroute.RemoteSpec.parse(spec).host);
-    const r = sshroute.RouteSpec.parse(spec) catch return spec;
-    const hops = r.hops();
-    var w: std.Io.Writer = .fixed(buf);
-    w.writeAll(hostName(cfg, hops[hops.len - 1])) catch return spec;
-    if (hops.len > 1) {
-        w.writeAll(" via ") catch return spec;
-        for (hops[0 .. hops.len - 1], 0..) |hop, i| {
-            if (i > 0) w.writeByte('/') catch return spec;
-            w.writeAll(hostName(cfg, hop)) catch return spec;
-        }
-    }
-    return w.buffered();
-}
-
-fn hostName(cfg: ?*const Config, host: []const u8) []const u8 {
-    const config = cfg orelse return host;
-    return if (config.domainForHost(host)) |d| d.name else host;
-}
+pub const placeLabel = @import("../machines/hosts.zig").placeLabel;
 
 /// A sub-agent row's title: `claude-1 (claude)`, plus `on b via a` when
 /// its sessions live on another machine than its server's daemon.
@@ -758,13 +734,13 @@ pub fn accessibleName(buf: []u8, action: AttachAction, row: []const u8) [:0]cons
 }
 
 /// Icon and tooltip for each attach intent, shared by the tab-bar
-/// popover and the Session Overview so the two never disagree. The
+/// popover and "Computers and Sessions" so the two never disagree. The
 /// icons are bundled: the buttons are icon-only, so a theme without
 /// them would leave empty buttons.
 pub const AttachVerb = struct { icon: [*:0]const u8, tip: [*:0]const u8, text: [*:0]const u8 };
 
 /// The attach actions a session row offers, in display order: the one
-/// list the tab-bar popover and the Session Overview both iterate.
+/// list the tab-bar popover and "Computers and Sessions" both iterate.
 pub const AttachAction = enum {
     watch,
     control,
@@ -897,6 +873,11 @@ pub const Watcher = struct {
     /// ordered first in the popover.
     preferred_buf: [512]u8 = undefined,
     preferred_len: usize = 0,
+    /// The part of the overview of computers that lists the assistants, while
+    /// that window shows it (`embed`).
+    embedded: ?*c.GtkWidget = null,
+    /// Called when something chosen there is on screen.
+    on_opened: ?*const fn () void = null,
     /// The window's widgets are being disposed (`sever`, or the chip's
     /// own destroy): no label, popover, tooltip or tab may be touched
     /// again. `Window.deinit` (and so `stop`) runs on a LATER idle than
@@ -969,6 +950,7 @@ pub const Watcher = struct {
     /// the chip undisposed until `stop`.
     pub fn sever(self: *Watcher) void {
         self.widgets_dead = true;
+        self.embedded = null;
         if (self.tick_id != 0) {
             _ = c.g_source_remove(self.tick_id);
             self.tick_id = 0;
@@ -1049,7 +1031,28 @@ pub const Watcher = struct {
     }
 
     fn surfaceOpen(self: *Watcher) bool {
-        return !self.widgets_dead and c.gtk_widget_get_visible(self.popover) != 0;
+        return !self.widgets_dead and (self.embedded != null or c.gtk_widget_get_visible(self.popover) != 0);
+    }
+
+    /// Keep `box` filled with every instance that has sessions, the way the
+    /// popover shows them, until `unembed`; hidden while there is none.
+    pub fn embed(self: *Watcher, box: *c.GtkWidget, on_opened: *const fn () void) void {
+        if (self.dead or self.widgets_dead) return;
+        self.embedded = box;
+        self.on_opened = on_opened;
+        self.syncSections(box);
+        for (self.roster.items) |*a| if (a.reached != null) self.startFetch(a);
+    }
+
+    /// `box` is about to go.
+    pub fn unembed(self: *Watcher, box: *c.GtkWidget) void {
+        if (self.embedded == box) self.embedded = null;
+    }
+
+    /// What was asked for is on screen: the surface it was asked in goes.
+    fn opened(self: *Watcher) void {
+        c.gtk_popover_popdown(@ptrCast(self.popover));
+        if (self.embedded != null) if (self.on_opened) |tell| tell();
     }
 
     /// Re-list the registry: add newcomers, drop the departed, refresh
@@ -1237,10 +1240,9 @@ pub const Watcher = struct {
         self.applyHostReport(spec, parsed.value.assistants);
     }
 
-    /// A list reply from `host` that someone (this watcher or the
-    /// Session Overview) already fetched over a connection advertising
-    /// `assistants`. Hosts the window does not track are ignored.
-    pub fn applyHostReport(self: *Watcher, host: ?[]const u8, reports: []const mcp_registry.Report) void {
+    /// What `host` said of its assistants. A host the window does not track
+    /// is ignored.
+    fn applyHostReport(self: *Watcher, host: ?[]const u8, reports: []const mcp_registry.Report) void {
         if (self.dead) return;
         const spec = host orelse return;
         const h = self.findHost(spec) orelse return;
@@ -1254,6 +1256,7 @@ pub const Watcher = struct {
     fn refreshChip(self: *Watcher) void {
         if (self.dead or self.widgets_dead) return;
         self.refreshGlances();
+        if (self.embedded) |box| self.syncSections(box);
         var buf: [128:0]u8 = undefined;
         const text = chipLabel(buf[0 .. buf.len - 1], self.roster.items.len, summarize(self.roster.items));
         if (text.len == 0) {
@@ -1348,7 +1351,7 @@ pub const Watcher = struct {
                 if (!glance.runsIn(a.origin(), at, default_socket)) continue;
                 if (first_key.len == 0) first_key = a.host;
                 self.updateHeader(newHeader(content), a);
-                const list = newSessionList();
+                const list = newSessionList("navigation-sidebar");
                 for (a.agents.items, 0..) |*ag, i| {
                     self.appendAgentRow(list, a, ag, @intCast(i));
                     rows += 1;
@@ -1410,7 +1413,7 @@ pub const Watcher = struct {
     }
 
     /// Open the popover, ordering the assistant whose host is
-    /// `preferred` first. Falls back to the Session Overview when the
+    /// `preferred` first. Falls back to "Computers and Sessions" when the
     /// tab bar (and so the chip) is hidden.
     pub fn open(self: *Watcher, preferred_host: []const u8) void {
         if (self.dead or self.widgets_dead) return;
@@ -1418,7 +1421,7 @@ pub const Watcher = struct {
         @memcpy(self.preferred_buf[0..n], preferred_host[0..n]);
         self.preferred_len = n;
         if (c.gtk_widget_get_mapped(self.chip) == 0) {
-            @import("app_switcher.zig").open(self.win);
+            @import("machineswin.zig").open(self.win);
             return;
         }
         self.syncPopover();
@@ -1535,7 +1538,7 @@ pub const Watcher = struct {
         }
         var prev: ?*c.GtkWidget = null;
         for (wanted.items, match.kept) |a, kept| {
-            const section = if (kept) |i| shown.items[i] else newSection(allocator, box, a.host) orelse continue;
+            const section = if (kept) |i| shown.items[i] else newSection(allocator, box, a.host, if (self.embedded == box) "boxed-list" else "navigation-sidebar") orelse continue;
             self.updateHeader(section.header, a);
             self.syncRows(section.list, a);
             // Moving a child within its box never unparents it.
@@ -1786,21 +1789,17 @@ pub const Watcher = struct {
         if (web_row) |row| {
             const label = if (a.reached != null) a.label() else row.browser.title();
             const target = a.watchTarget(session);
-            const opened = if (action == .beside)
+            const shown = if (action == .beside)
                 webwatch.openBeside(self.win, label, target)
             else
                 webwatch.open(self.win, label, target, lease);
-            if (opened)
-                c.gtk_popover_popdown(@ptrCast(self.popover));
+            if (shown) self.opened();
             return;
         }
         // Already here as a tabless app session: escalate that viewer
         // rather than dialing a second attach onto the same session.
         if (self.win.sessionPlacement(session, attach_host) == .tabless) {
-            if (muxtabs.escalateTablessSession(self.win, session, attach_host, lease == .control)) {
-                c.gtk_popover_popdown(@ptrCast(self.popover));
-                return;
-            }
+            if (muxtabs.escalateTablessSession(self.win, session, attach_host, lease == .control)) return self.opened();
         }
         const target = self.findRow(attach_host, session) orelse return;
         var reuse: ?mux_client.Conn = null;
@@ -2067,8 +2066,9 @@ fn destroySectionView(user: ?*anyopaque) callconv(.c) void {
     section.allocator.destroy(section);
 }
 
-/// Append an empty section for the instance keyed `key` to `parent`.
-fn newSection(allocator: std.mem.Allocator, parent: *c.GtkWidget, key: []const u8) ?*SectionView {
+/// Append an empty section for the instance keyed `key` to `parent`, its
+/// list in the style class `look`.
+fn newSection(allocator: std.mem.Allocator, parent: *c.GtkWidget, key: []const u8, look: [*:0]const u8) ?*SectionView {
     const section = allocator.create(SectionView) catch return null;
     const owned = allocator.dupe(u8, key) catch {
         allocator.destroy(section);
@@ -2076,7 +2076,7 @@ fn newSection(allocator: std.mem.Allocator, parent: *c.GtkWidget, key: []const u
     };
     const box = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 2).?;
     const header = newHeader(box);
-    const list = newSessionList();
+    const list = newSessionList(look);
     c.gtk_list_box_set_sort_func(@ptrCast(list), &byRowOrder, null, null);
     c.gtk_box_append(@ptrCast(box), list);
     section.* = .{ .allocator = allocator, .box = box, .key = owned, .header = header, .list = list };
@@ -2167,18 +2167,18 @@ fn setMargins(w: *c.GtkWidget, px: c_int) void {
 
 /// The list one instance's session rows go in; a row's activation is
 /// its Watch (`onSessionRowActivated`).
-fn newSessionList() *c.GtkWidget {
+fn newSessionList(look: [*:0]const u8) *c.GtkWidget {
     const list = c.gtk_list_box_new().?;
     c.gtk_list_box_set_selection_mode(@ptrCast(list), c.GTK_SELECTION_NONE);
     c.gtk_list_box_set_activate_on_single_click(@ptrCast(list), 1);
-    c.gtk_widget_add_css_class(list, "navigation-sidebar");
+    c.gtk_widget_add_css_class(list, look);
     _ = c.g_signal_connect_data(list, "row-activated", @ptrCast(&onSessionRowActivated), null, null, c.G_CONNECT_DEFAULT);
     return list;
 }
 
 /// An icon-only attach button: the verb's bundled icon, its words and
 /// tip as the tooltip, and `accessibleName` as its accessible label.
-/// The one builder the popovers and the Session Overview share.
+/// The one builder the popovers and "Computers and Sessions" share.
 pub fn attachButton(action: AttachAction, row: []const u8) *c.GtkWidget {
     const verb = action.verb();
     const btn = c.gtk_button_new_from_icon_name(verb.icon).?;
@@ -2269,7 +2269,7 @@ fn onAttachReady(user: ?*anyopaque, job: *muxtabs.AttachJob) void {
     const alive = !self.dead and !self.widgets_dead;
     if (alive) {
         if (job.finish()) {
-            c.gtk_popover_popdown(@ptrCast(self.popover));
+            self.opened();
         } else {
             // Never a silent nothing: a dead instance or a refusing hop
             // is named by the route, everything else by the daemon.
@@ -2468,7 +2468,7 @@ fn rosterFingerprint(sessions: []const mux_cli.SessionInfo) u64 {
 /// pane's session when there is one, else unscoped.
 pub fn openForPane(win: *Window, pane: *Pane) void {
     const watcher = win.assistants orelse {
-        @import("app_switcher.zig").open(win);
+        @import("machineswin.zig").open(win);
         return;
     };
     var preferred: []const u8 = "";
@@ -2572,14 +2572,8 @@ test "a host its user named with a domain reads by that name; a named session na
     try t.expectEqualStrings("hub on box", kept);
 }
 
-test "place labels name the machine, through its hops" {
+test "a sub-agent's row names it, and where it runs when that is elsewhere" {
     var buf: [128]u8 = undefined;
-    try t.expectEqualStrings("box", placeLabel(null, &buf, "box"));
-    try t.expectEqualStrings("box", placeLabel(null, &buf, "ssh:box"));
-    try t.expectEqualStrings("box", placeLabel(null, &buf, "route:box#tmp-4"));
-    try t.expectEqualStrings("b via a", placeLabel(null, &buf, "route:a/b"));
-    try t.expectEqualStrings("c via a/b", placeLabel(null, &buf, "route:tor:a/b/c#hub"));
-    try t.expectEqualStrings("this machine", placeLabel(null, &buf, "sock:/x/mux.sock"));
     try t.expectEqualStrings("claude-1 (claude)", agentRowLabel(null, &buf, "claude-1", "claude", null));
     try t.expectEqualStrings("claude-2 (claude) on hostb via hosta", agentRowLabel(null, &buf, "claude-2", "claude", "route:hosta/hostb"));
 }

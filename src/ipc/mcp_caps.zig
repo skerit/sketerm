@@ -303,7 +303,7 @@ pub fn capabilitiesTool(arena: std.mem.Allocator, backend: Backend) ![]const u8 
     try res.fact("web_handoff", .{ .session_naming = !gui_web, .available = handoff_available, .entry_point = "AI badge: Watch / Take control", .backend_is_visibility = false });
     var web_sock_buf: [4096]u8 = undefined;
     if (@import("mcp_web.zig").helperSocket(&web_sock_buf)) |ws| try res.fact("web_socket", ws) else try res.raw("web_socket", "null");
-    if (web_observe) try res.text("the user can watch or take control of assistant tabs (orange AI badge / Session Overview), so backend headless does not mean invisible: give web_open a descriptive name and keep a tab open for a manual login");
+    if (web_observe) try res.text("the user can watch or take control of assistant tabs (orange AI badge / Computers and Sessions), so backend headless does not mean invisible: give web_open a descriptive name and keep a tab open for a manual login");
     if (mcp_app.app_state.mux_sock) |ms| try res.fact("mux_socket", ms) else try res.raw("mux_socket", "null");
     if (@import("mcp_web.zig").sessionInfo()) |ws| {
         if (mcp_app.app_state.mux_sock) |ms| {

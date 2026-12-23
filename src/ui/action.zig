@@ -88,8 +88,8 @@ pub const Action = enum {
     /// Open the app launcher (installed GUI apps on the focused
     /// pane's host — local daemon or SSH remote).
     launch_app,
-    /// Open the searchable task overview for applications, audio and
-    /// attached or available mux sessions.
+    /// Open "Computers and Sessions": every computer, what runs on it and
+    /// how busy it is (`machineswin.zig`).
     app_windows,
     /// Jump to a specific tab by 1-based index. Defaults: Alt+1
     /// through Alt+9 — gnome-terminal / Firefox / most multi-tab

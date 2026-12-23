@@ -1840,7 +1840,7 @@ The shape, and why each part is what it is:
 ## The presenter: watch-along pixels for a session-mode helper (capability "presenter")
 
 **What it is for now (2026-08-30).** Watch / Take control from the
-assistant chip and the Session Overview no longer attach the web
+assistant chip and Computers and Sessions no longer attach the web
 session's app session; they open the pages as browser pages through
 the observe block above. The presenter's toplevels are therefore NOT
 the GUI's watch surface any more. What still rides on the web session
@@ -1863,7 +1863,7 @@ PRESENTABLE view (`Host.presentable`: pages, never background pages,
 action popups or inspectors) as one `xdg_toplevel` on the hub, app_id
 `dev.sker.sketerm.web`, title following the page title. From there the
 whole existing app-session machinery applies with no new GUI protocol:
-Session Overview lists it, a mux viewer attaches read-only, the pane's
+Computers and Sessions lists it, a mux viewer attaches read-only, the pane's
 "AI attached" chip and driven accent light up, Take Control hands the
 seat over, and remote forwarding carries it like any app.
 

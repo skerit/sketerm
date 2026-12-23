@@ -17,7 +17,7 @@
 //! `display create` machinery, `src/mux/display.zig`) and starts the
 //! helper as a Wayland CLIENT of it: `SKETERM_WEB_OZONE=wayland` +
 //! the session's environment, software rendering. The session is what
-//! a human attaches to (`Session Overview`, or `sketerm mux
+//! a human attaches to (`Computers and Sessions`, or `sketerm mux
 //! sock:<dir>/mux.sock attach <name>`): the assistant's browsing is a
 //! session on a daemon instead of an invisible private process. What
 //! that buys: the helper PRESENTS every page view as a real Wayland

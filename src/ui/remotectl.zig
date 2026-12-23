@@ -766,6 +766,14 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
             try screen.extractScreen(allocator);
         defer allocator.free(text);
         try ipc_protocol.writeOk(out, allocator, "text", text);
+    } else if (eql(u8, req.cmd, "computers")) {
+        // What "Computers and Sessions" would show now (docs/computers.md).
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var json: std.Io.Writer.Allocating = .init(arena);
+        try @import("../ipc/machines_cli.zig").writeJson(arena, &json.writer, try @import("machinewatch.zig").build(arena));
+        try out.print(allocator, "{{\"ok\":true,\"computers\":{s}}}\n", .{json.written()});
     } else if (eql(u8, req.cmd, "new-tab")) {
         const target = activeOrSelf(self);
         var title_buf: [256:0]u8 = undefined;

@@ -153,6 +153,9 @@ const bindings_before_tree = [_]Binding{
     .{ .keyval = c.GDK_KEY_e, .mods = c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK, .action = .hints_open },
     .{ .keyval = c.GDK_KEY_z, .mods = c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK, .action = .restore_closed_tab },
     .{ .keyval = c.GDK_KEY_o, .mods = c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK, .action = .launch_app },
+    // The place to look for a session, so one key from anywhere: what runs
+    // where, on every computer.
+    .{ .keyval = c.GDK_KEY_y, .mods = c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK, .action = .app_windows },
     .{ .keyval = c.GDK_KEY_a, .mods = c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK, .action = .copy_screen },
     // Ctrl+Shift+B → swap the focused pane's browser and terminal
     // faces. Works from BOTH faces (the browser forwards unclaimed
@@ -268,6 +271,7 @@ const macos_app_bindings = [_]Binding{
     .{ .keyval = c.GDK_KEY_e, .mods = c.GDK_META_MASK | c.GDK_SHIFT_MASK, .action = .hints_open },
     .{ .keyval = c.GDK_KEY_t, .mods = c.GDK_META_MASK | c.GDK_SHIFT_MASK, .action = .restore_closed_tab },
     .{ .keyval = c.GDK_KEY_o, .mods = c.GDK_META_MASK | c.GDK_SHIFT_MASK, .action = .launch_app },
+    .{ .keyval = c.GDK_KEY_y, .mods = c.GDK_META_MASK | c.GDK_SHIFT_MASK, .action = .app_windows },
     .{ .keyval = c.GDK_KEY_b, .mods = c.GDK_META_MASK | c.GDK_SHIFT_MASK, .action = .toggle_browser_face },
     .{ .keyval = c.GDK_KEY_h, .mods = c.GDK_META_MASK | c.GDK_SHIFT_MASK, .action = .show_scrollback },
     .{ .keyval = c.GDK_KEY_p, .mods = c.GDK_META_MASK | c.GDK_SHIFT_MASK, .action = .command_palette },
@@ -467,7 +471,7 @@ pub fn actionLabel(a: Action) []const u8 {
         .tab_tree_prev => "Previous tab (tree order)",
         .reload_config => "Reload config from disk",
         .launch_app => "Launch app on this host…",
-        .app_windows => "Session overview (applications, audio and sessions)…",
+        .app_windows => "Computers and Sessions…",
         .goto_tab_1 => "Jump to tab 1",
         .goto_tab_2 => "Jump to tab 2",
         .goto_tab_3 => "Jump to tab 3",

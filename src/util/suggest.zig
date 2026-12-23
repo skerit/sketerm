@@ -303,8 +303,8 @@ pub const Model = struct {
 /// ASCII-only is a real limit, not an oversight: correct Unicode
 /// case-folding means `g_utf8_casefold`, and this module must stay
 /// GLib-free to compile into `sketerm-mux`'s test root. A picker whose
-/// data is genuinely non-ASCII (`app_switcher.zig`) is therefore
-/// better off NOT adopting this — see its `matchesSearch`.
+/// data is genuinely non-ASCII (`machineswin.zig`) is therefore
+/// better off NOT adopting this — see its `folded`.
 pub fn matchScore(q: []const u8, hay: []const u8) f32 {
     if (q.len == 0) return 1.0;
     const idx = std.ascii.findIgnoreCase(hay, q) orelse return 0.0;

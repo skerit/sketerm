@@ -96,7 +96,9 @@ pub fn show(win: *Window, anchor: *c.GtkWidget) void {
     row(browser, win, .web_userscripts, true);
     row(browser, win, .web_filter_lists, true);
 
-    const session = m.section().submenu("Session");
+    const sessions = m.section();
+    row(sessions, win, .app_windows, true);
+    const session = sessions.submenu("Session");
     row(session, win, .mux_detach, durable);
     row(session, win, .mux_rename, durable);
     row(session, win, .mux_kill, durable);

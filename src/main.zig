@@ -333,6 +333,7 @@ const HELP_TEXT =
     \\                        via keybind.save_default_layout.
     \\  Ctrl+Shift+Z          Re-open most recently closed tab
     \\  Ctrl+Shift+P          Open command palette
+    \\  Ctrl+Shift+Y          Computers and Sessions: what runs where
     \\  Ctrl+Shift+I          Pin / unpin current tab
     \\  Ctrl+Shift+Up/Down    Jump to prev/next OSC 133 prompt mark
     \\  Ctrl+Shift+Left/Right Cycle focus between panes in the tab
@@ -1256,6 +1257,7 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
     }
 
     window.present();
+    if (g_app.mode == .terminal) @import("ui/machinewatch.zig").start(g_app.allocator, app.?);
 }
 
 /// Take the pending `sketerm files [spec]` start location OUT of the
@@ -1326,6 +1328,8 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
     if (g_app.web_request) |*req| req.deinit();
     g_app.web_request = null;
     const gtk_app: ?*c.GtkApplication = @ptrCast(@alignCast(app));
+    // While the windows still tell what they show.
+    @import("ui/machinewatch.zig").stop();
     const journal = @import("ui/editorjournal.zig");
     // A window still up here was never asked about its unsaved files.
     journal.keep_unsaved = true;

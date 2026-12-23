@@ -26,6 +26,9 @@
 - **Remote shells that reconnect.** `sketerm ssh <host>` opens a shell on the
   host's own daemon. It survives disconnects and roams between networks over
   encrypted UDP, falling back to plain SSH when UDP is blocked.
+- **All your computers on one screen.** What runs where, how busy each machine
+  is, and what a reboot ended, ready to start again
+  ([docs/computers.md](docs/computers.md)).
 - **Remote and headless GUI apps.** `sketerm app <host> <cmd>` runs a GUI app
   on another machine and shows its windows here. `sketerm run <cmd>` runs one
   with no screen at all, as an Xvfb replacement.
@@ -101,6 +104,7 @@ There is a preferences dialog (`Ctrl+,`), an annotated
 | `Ctrl+Shift+D` / `R` | Split horizontal / vertical |
 | `Ctrl+Shift+Left` / `Right` | Move focus between panes |
 | `Ctrl+Shift+P` | Command palette |
+| `Ctrl+Shift+Y` | Computers and Sessions |
 | `Ctrl+Shift+F` | Search scrollback |
 | `Ctrl+Shift+E` | Hint mode |
 | `Ctrl+Shift+Up` / `Down` | Previous / next prompt |
@@ -112,6 +116,7 @@ Every binding can be changed. `sketerm --help` lists all of them.
 
 - [Configuration](docs/config.md)
 - [Remote sessions](docs/REMOTE.md)
+- [Computers and Sessions](docs/computers.md)
 - [Headless displays](docs/display.md)
 - [MCP tools](docs/mcp.md)
 - [Supported escape sequences](docs/protocols.md)

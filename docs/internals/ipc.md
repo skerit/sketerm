@@ -947,7 +947,7 @@ locally by the GUI and on a remote host by that host's daemon (`web_helper_conne
 connect-to-existing sibling of `web_helper_open`). The app session keeps its other jobs (audio,
 lifetime, mux viewers); see `src/web/CLAUDE.md`. The GUI discovers assistants through
 `src/ipc/mcp_registry.zig` alone (`mcp-servers/<pid>.json` + flock liveness;
-`src/ui/assistants.zig` is its only GUI consumer and the Session Overview reads that roster) --
+`src/ui/assistants.zig` is its only GUI consumer, and Computers and Sessions shows that roster) --
 never by scanning `mcp-*` dirs or `web.json`, and never through `--shared`. The record also
 publishes the server's sub-agents and where each runs (`mcp_agent_index.publishAgents`, called
 at every entry-list mutation), and every daemon reports its host's records in its list reply

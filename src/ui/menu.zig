@@ -145,6 +145,7 @@ const MENU = [_]Item{
     } } },
     .separator,
     .{ .bind = .{ .label = "Launch App…", .icon = "application-x-executable-symbolic", .action = .launch_app } },
+    .{ .bind = .{ .label = "Computers and Sessions…", .icon = "network-workgroup-symbolic", .action = .app_windows } },
     .{ .submenu = .{ .label = "Session", .icon = "network-server-symbolic", .remote_only = true, .items = &.{
         .{ .label = "Upload File…", .icon = "document-send-symbolic", .action = .upload_file, .host_only = true },
         .{ .label = "Download File…", .icon = "folder-download-symbolic", .action = .download_file, .host_only = true },

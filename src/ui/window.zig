@@ -462,7 +462,7 @@ pub const Window = struct {
     config_watch: ?*@import("configwatch.zig").Watcher = null,
     /// Running-assistant registry watcher + the tab-bar chip it drives
     /// (`assistants.zig`). Null when the registry directory cannot be
-    /// watched; the Session Overview then lists no assistant daemons.
+    /// watched; "Computers and Sessions" then lists no assistants.
     assistants: ?*@import("assistants.zig").Watcher = null,
     /// Intrusive registry: adopting a viewer cannot fail after disownPane.
     web_watches: ?*@import("webwatch.zig").Watch = null,
@@ -1230,6 +1230,7 @@ pub const Window = struct {
     fn beginDestroy(self: *Window) void {
         if (self.destroying) return;
         self.destroying = true;
+        @import("machineswin.zig").windowGone(self);
         self.tabbar.sever();
         if (self.assistants) |watcher| watcher.sever();
         @import("prefs.zig").closeForWindow(@ptrCast(self));
@@ -2000,6 +2001,7 @@ pub const Window = struct {
     /// widget-destroy chain. Counterpart of wirePaneSinks — the
     /// single removal path.
     pub fn unlistPane(self: *Window, pane: *Pane) void {
+        @import("machinewatch.zig").closed(pane.terminal);
         self.disownPane(pane);
         // Not in disownPane: adoption (cross-window tab drag) also
         // disowns, but there the pane lives on and must keep its faces.
@@ -3627,7 +3629,7 @@ fn onShortcut(ctx: ?*anyopaque, action: @import("input.zig").Action) void {
         .tab_tree_prev => self.tabTreeStep(false),
         .reload_config => self.reloadConfigFromDisk(),
         .launch_app => if (self.focusedPane()) |p| @import("app_launcher.zig").open(self, p),
-        .app_windows => @import("app_switcher.zig").open(self),
+        .app_windows => @import("machineswin.zig").open(self),
         .goto_tab_1 => self.gotoTab(0),
         .goto_tab_2 => self.gotoTab(1),
         .goto_tab_3 => self.gotoTab(2),
@@ -4139,6 +4141,7 @@ fn onWindowCloseRequest(_: *c.GtkWindow, user: ?*anyopaque) callconv(.c) c.gbool
     const self = cast.userData(Window, user);
 
     if (deferWindowClose(self)) return 1;
+    @import("machinewatch.zig").windowClosing(self);
     saveAcceptedClose(self);
     self.beginDestroy();
     return 0;

@@ -238,7 +238,7 @@ const FsOps = struct {
 pub const FsPool = KeyedPool(fsdrive.Fs, FsOps);
 
 /// The process-wide pool of blocking request/reply connections: every
-/// editor worker, the app switcher's list/stop ops and the welcome
+/// editor worker, the questions of `machinewatch.zig` and the welcome
 /// tour's permission probe draw from it. (Main-thread clients that
 /// stream, the file manager and the LSP links, share `hostlink.zig`.)
 pub var pool: FsPool = .{ .alloc = std.heap.c_allocator };

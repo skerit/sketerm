@@ -3,7 +3,9 @@
 Durable shells on a remote host, rendered as native sketerm tabs.
 The remote side is one lean binary, `sketerm-mux` (libc only, no
 GTK), which owns the PTYs so sessions survive disconnects, GUI
-restarts, and suspends.
+restarts, and suspends. `docs/computers.md` describes the window that
+lists all of them, over every computer, and brings them back after a
+reboot.
 
 ## Automatic deployment
 

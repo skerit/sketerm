@@ -100,7 +100,7 @@ waiting for manual login. Profiles describe cookie storage, independently of
 the human-facing name.
 
 To follow beside the assistant, select its pane and choose **Show beside pane**
-in the AI badge (or its button in the Session Overview), for an assistant on
+in the AI badge (or its button in Computers and Sessions), for an assistant on
 this machine or on a remote host alike. The same action relocates an existing
 viewer. The viewer retains its
 place when the assistant closes its last tab: it waits for the next tab in
@@ -1906,7 +1906,7 @@ TUI attached to that server for a human to watch is optional, see below).
   against the per-user index below. Its session is `agent-<id>` (opencode
   adds `agent-<id>-server`) on the PER-USER daemon of the host it runs on
   (this machine's, the one the GUI uses, or the remote host's), so the GUI's
-  AI badge and Session Overview list it for watch-along. `agent_open name:`
+  AI badge and Computers and Sessions list it for watch-along. `agent_open name:`
   gives it an alias usable wherever the id is (every `agent_*` call,
   `agent_attach`), unique among this machine's live agents (a taken name
   is `conflict`, never reused), listed by `agent_list` and used as the
@@ -2953,7 +2953,7 @@ TUI attached to that server for a human to watch is optional, see below).
   app session) on host A reads A's report on its own: the tab-bar AI
   chip counts A's agents, its popover lists each server as `<name> on
   A` with one row per agent (`claude-1 (claude)`, and `claude-2 (claude)
-  on B via A` for one placed on B), and the Session Overview lists the
+  on B via A` for one placed on B), and Computers and Sessions lists the
   same rows. Watch and Take control attach along the derived route,
   read-only or with the controller lease, exactly as for an assistant on
   this machine; a refusal (the server exited, a too-old sketerm-mux on a

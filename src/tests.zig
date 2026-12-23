@@ -234,7 +234,9 @@ comptime {
     _ = @import("ui/castview.zig");
     _ = @import("ui/secrets.zig");
     _ = @import("ui/app_launcher.zig");
-    _ = @import("ui/app_switcher.zig");
+    _ = @import("ui/machineswin.zig");
+    _ = @import("ui/machinewatch.zig");
+    _ = @import("ui/sessionopen.zig");
     _ = @import("ui/editorlsp.zig");
     _ = @import("ui/editorproj.zig");
     _ = @import("ui/editoroutline.zig");
@@ -409,6 +411,10 @@ comptime {
     _ = @import("filebrowser/emblems.zig");
     _ = @import("filebrowser/places.zig");
     _ = @import("filebrowser/drives.zig");
+    _ = @import("ipc/machines_cli.zig");
+    _ = @import("machines/hosts.zig");
+    _ = @import("machines/memory.zig");
+    _ = @import("machines/view.zig");
     _ = @import("filebrowser/thumbs.zig");
     _ = @import("filebrowser/transfers.zig");
     _ = @import("filebrowser/transfer.zig");

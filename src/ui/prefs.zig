@@ -2414,6 +2414,20 @@ fn windowPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     addAppViewRow(@ptrCast(@alignCast(apps_group)), ctx);
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(apps_group)));
 
+    const computers_group = c.adw_preferences_group_new();
+    c.adw_preferences_group_set_title(@ptrCast(@alignCast(computers_group)), "Other computers");
+    addSpinRowU32(
+        @ptrCast(@alignCast(computers_group)),
+        ctx,
+        "Check them every (minutes)",
+        "Tells you when one was restarted, and keeps Computers and Sessions current while it is closed. Each check is an SSH login. 0 = only while it is open.",
+        0,
+        1440,
+        &ctx.cfg.computer_check_minutes,
+        applyOnly,
+    );
+    c.adw_preferences_page_add(page, @ptrCast(@alignCast(computers_group)));
+
     // Configuration file.
     const cfgfile_group = c.adw_preferences_group_new();
     c.adw_preferences_group_set_title(@ptrCast(@alignCast(cfgfile_group)), "Configuration file");

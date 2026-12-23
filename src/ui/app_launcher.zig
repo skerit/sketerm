@@ -13,6 +13,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const atomicwrite = @import("../util/atomicwrite.zig");
 const cast = @import("../util/cast.zig");
+const hosts = @import("../machines/hosts.zig");
 const pathz = @import("../util/pathz.zig");
 const suggest = @import("../util/suggest.zig");
 const window_mod = @import("window.zig");
@@ -161,7 +162,8 @@ pub fn open(win: *Window, pane: *Pane) void {
     self.recents = loadRecents(allocator);
 
     var title_buf: [256]u8 = undefined;
-    const disp = if (host_str.len > 0) host_str else "this machine";
+    var place_buf: [200]u8 = undefined;
+    const disp = if (host_str.len > 0) hosts.placeLabel(&win.config, &place_buf, host_str) else "this machine";
     const title = std.fmt.bufPrintSentinel(&title_buf, "Launch App on {s}", .{disp}, 0) catch "Launch App";
     c.gtk_window_set_title(@ptrCast(window), title.ptr);
     c.gtk_window_set_default_size(@ptrCast(window), 480, 620);

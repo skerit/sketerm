@@ -1762,6 +1762,8 @@ pub const SessionAssistant = struct {
     /// What it says itself that it is doing now.
     note: []const u8 = "",
     model: []const u8 = "",
+    /// What its conversation is resumed by; "" = not known.
+    conversation: []const u8 = "",
     /// How full its context is, 0..100.
     context_pct: ?u8 = null,
 };

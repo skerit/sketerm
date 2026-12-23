@@ -323,7 +323,7 @@ pub const Target = union(enum) {
     local: struct { mux_socket: []const u8, session: []const u8 },
     remote: webface.ObserverSpec.Remote,
 
-    /// The Session Overview's host vocabulary: `sock:<mux socket>` for a
+    /// The host vocabulary of `assistants.zig`: `sock:<mux socket>` for a
     /// local assistant's private daemon, a mux host spec for one on
     /// another machine, null for the local default. The one place that
     /// vocabulary is split.

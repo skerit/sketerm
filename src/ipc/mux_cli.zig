@@ -52,6 +52,10 @@ const MUX_HELP =
     \\
     \\Commands (each accepts an optional leading host):
     \\  list                  print sessions
+    \\      --all        of every computer sketerm works with: the ones in
+    \\                   config.conf and the ones it remembers, how busy
+    \\                   each is, and what a restart ended there
+    \\      --json       with --all, for scripts
     \\  attach <name>         attach a session (here, or as a GUI tab)
     \\      --new-tab    always a NEW GUI tab; without it, running this
     \\                   INSIDE a pane takes over that pane (tmux-style)
@@ -119,6 +123,9 @@ pub const SessionInfo = struct {
     /// Which program has the terminal ("claude", "nvim"); "" while its own
     /// shell waits for a command, or from an older daemon.
     program: []const u8 = "",
+    /// The command line typed at its prompt that still runs; "" = none, or
+    /// its shell does not tell.
+    command: []const u8 = "",
     /// What it was started with; empty for the login shell, or from an older
     /// daemon. One that ends in an ellipsis was cut and cannot be run again.
     argv: []const []const u8 = &.{},
@@ -233,7 +240,11 @@ pub const Machine = mux_wire.Machine;
 
 pub const Welcome = struct {
     proto: u32 = 0,
+    daemon_pid: i32 = 0,
     sessions: []SessionInfo = &.{},
+    /// "host": every session of the computer; "" = an older daemon, which
+    /// lists only the session a connection is attached to.
+    scope: []const u8 = "",
     /// The daemon's computer; null from an older daemon.
     machine: ?Machine = null,
     /// This host's live MCP servers (capability `assistants`); absent from
@@ -363,6 +374,7 @@ pub fn run(allocator: std.mem.Allocator, args_in: []const []const u8) u8 {
         return 0;
     }
     if (std.mem.eql(u8, cmd, "list")) {
+        if (hasFlag(args[1..], "--all")) return @import("machines_cli.zig").run(allocator, hasFlag(args[1..], "--json"));
         var sessions = fetchSessions(allocator, host) orelse return 1;
         defer sessions.deinit();
         for (sessions.value.sessions) |s| {
@@ -450,6 +462,11 @@ pub fn run(allocator: std.mem.Allocator, args_in: []const []const u8) u8 {
     }
     _ = c.fputs(MUX_HELP, platform.stdout());
     return 2;
+}
+
+fn hasFlag(args: []const []const u8, flag: []const u8) bool {
+    for (args) |a| if (std.mem.eql(u8, a, flag)) return true;
+    return false;
 }
 
 // ── headless commands ───────────────────────────────────────────
@@ -1243,7 +1260,7 @@ pub fn muxConnect(allocator: std.mem.Allocator, host: ?[]const u8) ?mux_client.C
 }
 
 /// Kill one session on `host`'s daemon (muxConnect host semantics).
-/// Shared by the CLI, the TUI picker and the GUI session overview.
+/// Shared by the CLI and the TUI picker.
 pub fn killSession(allocator: std.mem.Allocator, host: ?[]const u8, name: []const u8) bool {
     var conn = muxConnect(allocator, host) orelse return false;
     defer conn.deinit();

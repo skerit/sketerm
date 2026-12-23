@@ -508,7 +508,8 @@ IO that touches no GTK, GL, `Screen` or `ImageStore` state:
 - editor file load, save and remote-host probes (`src/ui/editorview.zig`),
 - viewer file loads (`src/ui/viewer.zig`),
 - durable-tab restore and mux tab listing (`src/ui/muxtabs.zig`),
-- the app switcher's session operations (`src/ui/app_switcher.zig`),
+- asking other computers what runs there, and ending a session
+  (`src/ui/machinewatch.zig`),
 - assistant roster fetches (`src/ui/assistants.zig`),
 - the remote-browser bridge worker (`src/ui/webremote.zig`) and the
   web face's AT-SPI connect (`src/ui/webface.zig`).

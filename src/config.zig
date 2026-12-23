@@ -953,6 +953,10 @@ pub const Config = struct {
     /// connection logs in afresh (new group list, new environment). Its open
     /// sessions keep running. 0 = never stop one.
     mux_ssh_master_max_age_secs: u32 = 3600,
+    /// How often (minutes) the computers without an open session are asked
+    /// what runs on them while their window is closed; each time is a login.
+    /// 0 = never. `ui/machinewatch.zig`.
+    computer_check_minutes: u32 = 0,
     /// Hours an MCP sub-agent's sessions live on with no client attached
     /// (its MCP server exited or detached) before their daemon ends them.
     mcp_agent_idle_ttl_hours: u32 = 24,
@@ -2837,6 +2841,7 @@ pub const keys = [_]Key{
     .{ .name = "mux_udp_port_range", .codec = .{ .validated = .{ .check = checkUdpPortRange, .sample = "60000:61000" } } },
     .{ .name = "mux_tor_socks_endpoint", .codec = .{ .validated = .{ .check = checkTorSocksEndpoint, .sample = "127.0.0.1:9150" } } },
     .{ .name = "mux_ssh_master_max_age_secs", .codec = .{ .int = .{ .min = 0, .max = 30 * 24 * 3600 } } },
+    .{ .name = "computer_check_minutes", .codec = .{ .int = .{ .min = 0, .max = 24 * 60 } } },
     .{ .name = "mcp_agent_idle_ttl_hours", .codec = .{ .int = .{ .min = 1, .max = 30 * 24 } } },
     .{ .name = "mcp_agent_max_per_host", .codec = .{ .int = .{ .min = 0, .max = 1000 } } },
     .{ .name = "mcp_agent_min_free_mb", .codec = .{ .int = .{ .min = 0, .max = 1024 * 1024 } } },
