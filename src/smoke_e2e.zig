@@ -38,6 +38,7 @@ const tcpserver = @import("smoke/tcpserver.zig");
 const FedcmFixture = @import("smoke/fedcm_fixture.zig").FedcmFixture;
 const editorlang_stage = @import("smoke/editorlang.zig");
 const editorops_stage = @import("smoke/editorops.zig");
+const webkeys_stage = @import("smoke/webkeys.zig");
 const rigwin = @import("smoke/rigwin.zig");
 const filespane = @import("smoke/filespane.zig");
 const FilesPane = filespane.FilesPane;
@@ -1144,6 +1145,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         teardown();
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_E2E_WEB_KEYS_ONLY") != null) {
+        const app = drive orelse return fail("focused web keys smoke has no display driver");
+        if (!have_wl) return fail("focused web keys smoke is GTK/Wayland-only");
+        if (!have_web_action) return fail("focused web keys smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
+        if (webKeysStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
+        say(WEB_KEYS_SAY);
+        teardown();
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_E2E_FILES_RECONNECT_ONLY") != null) {
         const app = drive orelse return fail("focused files-reconnect smoke has no display driver");
         if (!have_wl) return fail("focused files-reconnect smoke is GTK/Wayland-only");
@@ -1915,8 +1925,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (have_web_action) {
             if (secondGuiBrowserStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
             say("two GUIs: a second sketerm window browsed the same profile while the first held a page");
+            if (webKeysStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
+            say(WEB_KEYS_SAY);
         } else {
-            say("SKIP two-GUI browser stage (sketerm-webengine is not built; run `zig build web` first)");
+            say("SKIP two-GUI browser and web keys stages (sketerm-webengine is not built; run `zig build web` first)");
         }
 
         if (remotePanelAssetStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
@@ -9917,6 +9929,101 @@ fn findRenameControlSocket(
     return null;
 }
 
+/// A window of `sketerm web`: a second GUI process, with a control
+/// socket of its own.
+const WebGui = struct {
+    win: u32 = 0,
+    sock_buf: [512:0]u8 = undefined,
+    sock: [:0]const u8 = "",
+};
+
+/// Start `sketerm web url` on the first GUI's profile and wait for its
+/// window and its control socket. `stopWebGui` ends it.
+fn spawnWebGui(
+    allocator: std.mem.Allocator,
+    app: *appdrive.App,
+    rt: []const u8,
+    sock_path: [:0]const u8,
+    wl: [*:0]const u8,
+    url: [:0]const u8,
+    gui: *WebGui,
+) ?[]const u8 {
+    _ = app.drainLive(2_000);
+    var known: [32]u32 = undefined;
+    var n_known: usize = 0;
+    for (app.windows.items) |w| {
+        if (w.popup or n_known >= known.len) continue;
+        known[n_known] = w.id;
+        n_known += 1;
+    }
+    const pid = c.fork();
+    if (pid < 0) return "forking the browser window failed";
+    if (pid == 0) {
+        platform.dieWithParent();
+        _ = c.setenv("SKETERM_APP_ID", "dev.sker.sketerm.e2eweb2", 1);
+        _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
+        _ = c.setenv("GDK_BACKEND", "wayland", 1);
+        _ = unsetEnv("DISPLAY");
+        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+        _ = c.setenv("SKETERM_WEB_FRAMES", "cpu", 1);
+        _ = c.setenv("GTK_A11Y", "none", 1);
+        _ = c.setenv("SKETERM_WELCOME", "0", 1);
+        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "web", url.ptr, null };
+        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
+        c._exit(127);
+    }
+    web2_pid = pid;
+    const shown_by = clock.nowMs() + 30_000;
+    gui.win = while (clock.nowMs() < shown_by) {
+        if (hasToplevelOtherThan(app, known[0..n_known])) |id| break id;
+    } else return "the second browser window never appeared";
+    const served_by = clock.nowMs() + 20_000;
+    gui.sock = while (clock.nowMs() < served_by) {
+        pumpFor(app, 200);
+        if (findRenameControlSocket(allocator, rt, sock_path, &gui.sock_buf)) |found| break found;
+    } else return "the second browser window never served a control socket";
+    return null;
+}
+
+fn stopWebGui() void {
+    if (web2_pid > 0) reap(web2_pid, c.SIGTERM, 5000);
+    web2_pid = -1;
+}
+
+const WEB_KEYS_SAY = "web keys: reload, zoom, address, back, tabs, pages, windows and close worked from the page and the address bar, in `sketerm web` and in a terminal window";
+
+/// The browser's keys (`smoke/webkeys.zig`): in a window of its own, and
+/// on a web tab of the terminal window.
+fn webKeysStage(
+    allocator: std.mem.Allocator,
+    app: *appdrive.App,
+    rt: []const u8,
+    sock_path: [:0]const u8,
+    wl: [*:0]const u8,
+) ?[]const u8 {
+    var doc = HttpDoc{ .body = webkeys_stage.PAGE };
+    if (!doc.start()) return "the web-keys document server did not start";
+    defer doc.stop();
+    var url_buf: [128:0]u8 = undefined;
+    const url = std.fmt.bufPrintSentinel(&url_buf, "http://127.0.0.1:{d}/one", .{doc.lis.port}, 0) catch return "web-keys url";
+    {
+        var gui: WebGui = .{};
+        defer stopWebGui();
+        if (spawnWebGui(allocator, app, rt, sock_path, wl, url, &gui)) |why| return why;
+        app.focusWindow(gui.win) catch return "the browser window could not be activated";
+        if (webkeys_stage.ownWindow(allocator, app, gui.win, gui.sock, doc.lis.port, tree_toggle_key)) |why| return why;
+    }
+    _ = app.waitIdle(300, 5_000);
+    const win = mainWin(app).id;
+    app.focusWindow(win) catch return "the terminal window could not be activated";
+    var req_buf: [256]u8 = undefined;
+    const open_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"web-open\",\"target\":\"tab\",\"data\":\"{s}\"}}\n", .{url}) catch return "web-keys web-open request";
+    const opened = roundtrip(allocator, sock_path, open_req) orelse return "the terminal window's web-open failed";
+    defer allocator.free(opened);
+    const pane = parseNumAfter(opened, "\"pane\":") orelse return "the terminal window's web-open named no pane";
+    return webkeys_stage.terminalWindow(allocator, app, win, sock_path, pane);
+}
+
 /// Two sketerm windows browse at once.
 ///
 /// One CEF process per profile: a second helper on the same
@@ -9947,57 +10054,10 @@ fn secondGuiBrowserStage(
     if (!waitWebPaneTitled(allocator, sock_path, app, first_pane, "e2e-two-guis", 40_000))
         return "the first window never loaded the page";
 
-    // A SECOND GUI process, the browser identity, on the same profile.
-    _ = app.drainLive(2_000);
-    var known: [32]u32 = undefined;
-    var n_known: usize = 0;
-    for (app.windows.items) |w| {
-        if (w.popup or n_known >= known.len) continue;
-        known[n_known] = w.id;
-        n_known += 1;
-    }
-    const pid = c.fork();
-    if (pid < 0) return "two-GUI fork";
-    if (pid == 0) {
-        platform.dieWithParent();
-        _ = c.setenv("SKETERM_APP_ID", "dev.sker.sketerm.e2eweb2", 1);
-        _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
-        _ = c.setenv("GDK_BACKEND", "wayland", 1);
-        _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        _ = c.setenv("SKETERM_WEB_FRAMES", "cpu", 1);
-        _ = c.setenv("GTK_A11Y", "none", 1);
-        _ = c.setenv("SKETERM_WELCOME", "0", 1);
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "web", url.ptr, null };
-        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
-        c._exit(127);
-    }
-    web2_pid = pid;
-    defer {
-        if (web2_pid > 0) reap(web2_pid, c.SIGTERM, 5000);
-        web2_pid = -1;
-    }
-    {
-        const d = clock.nowMs() + 30_000;
-        var seen = false;
-        while (clock.nowMs() < d and !seen) {
-            if (hasToplevelOtherThan(app, known[0..n_known]) != null) seen = true;
-        }
-        if (!seen) return "the second browser window never appeared";
-    }
-
-    // Its OWN control socket says whether its page loaded: the helper
-    // it shares must serve it exactly as it serves the first window.
-    var sock2_buf: [512:0]u8 = undefined;
-    var sock2: ?[:0]u8 = null;
-    {
-        const d = clock.nowMs() + 20_000;
-        while (clock.nowMs() < d and sock2 == null) {
-            pumpFor(app, 200);
-            sock2 = findRenameControlSocket(allocator, rt, sock_path, &sock2_buf);
-        }
-    }
-    const s2 = sock2 orelse return "the second browser window never served a control socket";
+    var second: WebGui = .{};
+    defer stopWebGui();
+    if (spawnWebGui(allocator, app, rt, sock_path, wl, url, &second)) |why| return why;
+    const s2 = second.sock;
     {
         const d = clock.nowMs() + 45_000;
         var loaded = false;
@@ -10017,8 +10077,7 @@ fn secondGuiBrowserStage(
     }
 
     // The first window keeps browsing after the second one goes.
-    reap(web2_pid, c.SIGTERM, 5000);
-    web2_pid = -1;
+    stopWebGui();
     _ = app.waitIdle(300, 5_000);
     const again = roundtrip(allocator, sock_path, open_req) orelse return "the first window's second web-open failed";
     defer allocator.free(again);

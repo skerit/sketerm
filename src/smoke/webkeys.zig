@@ -1,0 +1,205 @@
+//! smoke-e2e stage: a browser driven by its keys alone, through the real
+//! seat, and read back with `web-list`.
+//!
+//! In a window of `sketerm web`: the reload keys load the page again,
+//! Ctrl+= and Ctrl+0 are the page's zoom, Ctrl+L and F6 reach the address
+//! bar, from where the page's keys work too (Ctrl+Shift+T is one a
+//! GtkText keeps for itself), Ctrl+W closes one page, Ctrl+Tab goes
+//! through the pages in the tree sidebar and on to the window's next tab,
+//! and Ctrl+Shift+N and Ctrl+N open an incognito tab and a window. In a
+//! terminal window Ctrl+Shift+R reloads where it would split a terminal,
+//! and Ctrl+W on the only page leaves no shell nobody asked for.
+
+const std = @import("std");
+const appdrive = @import("../ipc/appdrive.zig");
+const clock = @import("../util/clock.zig");
+const ctlsock = @import("ctlsock.zig");
+const rigwin = @import("rigwin.zig");
+
+/// Says in its title which document it is and how wide it is, in CSS
+/// pixels: zooming in makes that fewer.
+pub const PAGE = "<html><head><title>-</title></head><body style=\"margin:0;background:#20c020\"><script>" ++
+    "function say(){document.title='keys '+location.pathname+' w'+innerWidth+'.'}addEventListener('resize',say);say()" ++
+    "</script></body></html>";
+
+const WAIT_MS = 20_000;
+const FAIL_SHOT = "zig-out/smoke-e2e-webkeys.png";
+
+const Row = struct {
+    pane: u32 = 0,
+    view: u32 = 0,
+    url: []const u8 = "",
+    title: []const u8 = "",
+    focused: bool = false,
+    load_seq: u32 = 0,
+
+    fn at(self: Row, path: []const u8) bool {
+        if (path.len == 0) return self.url.len == 0 or std.mem.eql(u8, self.url, "about:blank");
+        return std.mem.endsWith(u8, self.url, path) and std.mem.indexOf(u8, self.title, path) != null;
+    }
+
+    fn width(self: Row) ?u32 {
+        const w = std.mem.lastIndexOf(u8, self.title, " w") orelse return null;
+        return std.fmt.parseInt(u32, std.mem.trimEnd(u8, self.title[w + 2 ..], "."), 10) catch null;
+    }
+};
+
+const Rig = struct {
+    arena: std.heap.ArenaAllocator,
+    app: *appdrive.App,
+    sock: [:0]const u8,
+    win: u32,
+
+    fn rows(self: *Rig) []const Row {
+        const a = self.arena.allocator();
+        const reply = ctlsock.roundtrip(a, self.app, self.sock, "{\"cmd\":\"web-list\"}\n") orelse return &.{};
+        const List = struct { views: []const Row = &.{} };
+        const list = std.json.parseFromSliceLeaky(List, a, reply, .{ .ignore_unknown_fields = true }) catch return &.{};
+        return list.views;
+    }
+
+    /// The ids of every pane in the GUI, whatever it shows.
+    fn panes(self: *Rig) []const u32 {
+        const a = self.arena.allocator();
+        const reply = ctlsock.roundtrip(a, self.app, self.sock, "{\"cmd\":\"list\"}\n") orelse return &.{};
+        const Pane = struct { id: u32 };
+        const List = struct { tabs: []const struct { panes: []const Pane = &.{} } = &.{} };
+        const list = std.json.parseFromSliceLeaky(List, a, reply, .{ .ignore_unknown_fields = true }) catch return &.{};
+        var ids: std.ArrayList(u32) = .empty;
+        for (list.tabs) |tab| for (tab.panes) |pane| ids.append(a, pane.id) catch return &.{};
+        return ids.items;
+    }
+
+    fn pump(self: *Rig, ms: i64) void {
+        const until = clock.nowMs() + ms;
+        while (clock.nowMs() < until) _ = self.app.pumpOnce(50);
+    }
+
+    fn press(self: *Rig, key: []const u8) void {
+        self.app.pressKey(self.win, key) catch |err| std.debug.print("smoke-e2e web keys: {s}: {s}\n", .{ key, @errorName(err) });
+        self.pump(150);
+    }
+
+    /// Wait until `n` pages are open and the keyboard is in the one at
+    /// `path` ("" = a blank one), loaded more often than `loads` times.
+    fn wait(self: *Rig, n: usize, path: []const u8, loads: u32) ?Row {
+        const deadline = clock.nowMs() + WAIT_MS;
+        while (true) {
+            const all = self.rows();
+            if (all.len == n) for (all) |row| {
+                if (row.focused and row.at(path) and row.load_seq >= loads) return row;
+            };
+            if (clock.nowMs() >= deadline) {
+                std.debug.print("smoke-e2e web keys: want {d} pages with the keyboard at '{s}', have:\n", .{ n, path });
+                for (all) |row| std.debug.print("  pane {d} view {d} {s} '{s}' focused={} loads={d}\n", .{ row.pane, row.view, row.url, row.title, row.focused, row.load_seq });
+                rigwin.savePng(self.app, self.win, FAIL_SHOT);
+                return null;
+            }
+            self.pump(150);
+        }
+    }
+
+    fn after(self: *Rig, key: []const u8, n: usize, path: []const u8) ?Row {
+        self.press(key);
+        return self.wait(n, path, 0);
+    }
+
+    /// Press a key that loads the page at `path` again, among `n` pages.
+    fn reloads(self: *Rig, key: []const u8, n: usize, path: []const u8) bool {
+        const before = self.wait(n, path, 0) orelse return false;
+        self.press(key);
+        return self.wait(n, path, before.load_seq + 1) != null;
+    }
+
+    /// Type an address where the keyboard is, and go there.
+    fn go(self: *Rig, n: usize, port: u16, path: []const u8) ?Row {
+        var buf: [64]u8 = undefined;
+        const url = std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}{s}", .{ port, path }) catch return null;
+        self.app.typeText(self.win, url) catch return null;
+        self.pump(200);
+        return self.after("Enter", n, path);
+    }
+};
+
+/// The keys of a `sketerm web` window that shows /one from `port`.
+pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock: [:0]const u8, port: u16, sidebar_key: []const u8) ?[]const u8 {
+    var rig: Rig = .{ .arena = .init(allocator), .app = app, .sock = sock, .win = win };
+    defer rig.arena.deinit();
+    const first = rig.wait(1, "/one", 1) orelse return "the page of the browser window never had the keyboard";
+
+    for ([_][]const u8{ "F5", "ctrl+r", "ctrl+shift+r", "ctrl+F5" }) |key| {
+        if (rig.reloads(key, 1, "/one")) continue;
+        std.debug.print("smoke-e2e web keys: {s} did not reload\n", .{key});
+        return "a reload key did not load the page again";
+    }
+
+    const plain = first.width() orelse return "the page did not say how wide it is";
+    if (!waitWidth(&rig, plain, "ctrl+=", .narrower)) return "Ctrl+= did not zoom the page in";
+    if (!waitWidth(&rig, plain, "ctrl+0", .same)) return "Ctrl+0 did not put the zoom back";
+
+    // The address bar, and the page's keys from there.
+    rig.press("ctrl+l");
+    _ = rig.go(1, port, "/two") orelse return "an address typed after Ctrl+L did not load";
+    _ = rig.after("alt+Left", 1, "/one") orelse return "Alt+Left did not go back";
+    rig.press("F6");
+    _ = rig.after("alt+Right", 1, "/two") orelse return "Alt+Right in the address bar did not go forward";
+
+    // A new tab opens with the keyboard in its address bar.
+    _ = rig.after("ctrl+t", 2, "") orelse return "Ctrl+T opened no tab";
+    _ = rig.after("ctrl+shift+t", 3, "") orelse return "Ctrl+Shift+T in the address bar opened no tab";
+    _ = rig.after("ctrl+w", 2, "") orelse return "Ctrl+W did not close one tab";
+    const two = rig.after("ctrl+w", 1, "/two") orelse return "the second Ctrl+W did not come back to the first tab";
+
+    // With the tree sidebar, a tab is a page of the one browser.
+    rig.press(sidebar_key);
+    rig.pump(500);
+    const blank = rig.after("ctrl+t", 2, "") orelse return "Ctrl+T beside the sidebar opened no page";
+    if (blank.pane != two.pane) return "Ctrl+T beside the sidebar opened a window tab instead of a page";
+    _ = rig.go(2, port, "/three") orelse return "the page beside the sidebar did not load";
+    _ = rig.after("ctrl+Tab", 2, "/two") orelse return "Ctrl+Tab on a page did not go to the next page";
+    rig.press("F6");
+    _ = rig.after("ctrl+Tab", 2, "/three") orelse return "Ctrl+Tab in the address bar did not go to the next page";
+
+    const private = rig.after("ctrl+shift+n", 3, "") orelse return "Ctrl+Shift+N opened no incognito tab";
+    if (private.pane == two.pane) return "the incognito tab is a page of the ordinary browser";
+    _ = rig.after("ctrl+Tab", 3, "/two") orelse return "Ctrl+Tab did not go round from the last tab to the first page";
+    _ = rig.after("ctrl+shift+Tab", 3, "") orelse return "Ctrl+Shift+Tab did not go back to the last tab";
+    _ = rig.after("ctrl+w", 2, "/two") orelse return "Ctrl+W did not close the incognito tab";
+
+    rig.press("ctrl+n");
+    const deadline = clock.nowMs() + WAIT_MS;
+    while (rig.rows().len != 3) {
+        if (clock.nowMs() >= deadline) return "Ctrl+N opened no window with a page in it";
+        rig.pump(200);
+    }
+    return null;
+}
+
+fn waitWidth(rig: *Rig, plain: u32, key: []const u8, want: enum { narrower, same }) bool {
+    rig.press(key);
+    const deadline = clock.nowMs() + WAIT_MS;
+    while (clock.nowMs() < deadline) : (rig.pump(150)) {
+        for (rig.rows()) |row| {
+            const width = row.width() orelse continue;
+            if (if (want == .same) width == plain else width < plain) return true;
+        }
+    }
+    return false;
+}
+
+/// The keys of a web tab in a terminal window: `pane` shows /one.
+pub fn terminalWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock: [:0]const u8, pane: u32) ?[]const u8 {
+    var rig: Rig = .{ .arena = .init(allocator), .app = app, .sock = sock, .win = win };
+    defer rig.arena.deinit();
+    const panes = rig.panes().len;
+    if (!rig.reloads("ctrl+shift+r", rig.rows().len, "/one")) return "Ctrl+Shift+R on a page in a terminal window did not reload it";
+    if (rig.panes().len != panes) return "Ctrl+Shift+R on a page split its tab";
+    rig.press("ctrl+w");
+    const deadline = clock.nowMs() + WAIT_MS;
+    while (std.mem.indexOfScalar(u32, rig.panes(), pane) != null) {
+        if (clock.nowMs() >= deadline) return "Ctrl+W on a web tab's only page left its shell behind";
+        rig.pump(200);
+    }
+    if (rig.panes().len != panes - 1) return "Ctrl+W on a web tab closed more than that tab";
+    return null;
+}
