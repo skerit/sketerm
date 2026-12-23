@@ -32,6 +32,7 @@ const render_mod = @import("render.zig");
 const colfit = @import("../../filebrowser/colfit.zig");
 const selection = @import("selection.zig");
 const views = @import("views.zig");
+const winlayout = @import("../winlayout.zig");
 
 const BTab = @import("types.zig").BTab;
 const BrowserView = @import("view.zig").BrowserView;
@@ -980,26 +981,56 @@ pub fn columnGeometry(tab: *BTab, out: []ColumnGeometry) usize {
     return written;
 }
 
-/// One bound, on-screen details row, as the `browser-rows` verification
-/// command reports it. Coordinates are the window surface's.
+/// One entry on screen, a details row or an icon tile, as the
+/// `browser-rows` verification command reports it. Coordinates are the
+/// window surface's.
 pub const RowGeometry = struct {
     path: []const u8,
     pos: c.guint,
-    depth: u32,
-    expanded: bool,
-    /// Vertical centre of the row.
+    depth: u32 = 0,
+    expanded: bool = false,
+    /// Vertical centre of the row, or of a tile's name.
     y: f64,
     /// Centre of the expander chevron; 0 when the row has none.
-    expander_x: f64,
-    expander_y: f64,
+    expander_x: f64 = 0,
+    expander_y: f64 = 0,
     /// Horizontal centre of the name label (a plain row click lands here).
-    label_x: f64,
+    label_x: f64 = 0,
+    /// The name label's box, for a rig that reads the name off the picture.
+    name: ?c.graphene_rect_t = null,
     /// The row carries the zebra stripe class.
-    alt: bool,
+    alt: bool = false,
 };
 
-/// Scroll, keyboard focus, selection and the visible rows of `tab`.
+/// Centres of the controls around the rows, for a rig that points at
+/// one; null when it is not on screen.
+pub const Controls = struct {
+    info: ?c.graphene_point_t,
+    transfers: ?c.graphene_point_t,
+    filter: ?c.graphene_point_t,
+    folder_tab: ?c.graphene_point_t,
+
+    fn around(tab: *BTab) Controls {
+        const view = tab.view;
+        return .{
+            .info = center(@ptrCast(@alignCast(view.info_toggle))),
+            .transfers = center(view.jobs_panel.button),
+            .filter = center(@ptrCast(@alignCast(view.views.filter_entry))),
+            .folder_tab = center(@ptrCast(@alignCast(tab.tab_label))),
+        };
+    }
+
+    fn center(widget: ?*c.GtkWidget) ?c.graphene_point_t {
+        const w = widget orelse return null;
+        // One that has no place yet still has bounds: its padding.
+        if (c.gtk_widget_get_mapped(w) == 0 or c.gtk_widget_get_width(w) == 0) return null;
+        return winlayout.surfaceCenter(w);
+    }
+};
+
+/// The folder, scroll, keyboard focus, selection and visible rows of `tab`.
 pub const RowsReport = struct {
+    path: []const u8,
     scroll: f64,
     upper: f64,
     page: f64,
@@ -1023,6 +1054,7 @@ pub const RowsReport = struct {
     folder: usize = 0,
     folder_row: bool = false,
     window_row: bool = false,
+    controls: Controls,
     selected: []const []u8,
     rows: []RowGeometry,
 };
@@ -1032,6 +1064,8 @@ pub const RowsReport = struct {
 pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
     const vadj = c.gtk_scrolled_window_get_vadjustment(@ptrCast(@alignCast(tab.scroller)));
     var rep: RowsReport = .{
+        .path = tab.root.path,
+        .controls = .around(tab),
         .scroll = if (vadj) |a| c.gtk_adjustment_get_value(a) else 0,
         .upper = if (vadj) |a| c.gtk_adjustment_get_upper(a) else 0,
         .page = if (vadj) |a| c.gtk_adjustment_get_page_size(a) else 0,
@@ -1053,6 +1087,10 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
     if (focusedItem(tab)) |f| {
         rep.focus = f.pos;
         rep.focus_path = f.data.path;
+    }
+    if (tab.view_mode == .icons) {
+        rep.rows = iconRows(tab, out);
+        return rep;
     }
     const native = c.gtk_widget_get_native(@ptrCast(@alignCast(tab.colview))) orelse return rep;
     const nat: *c.GtkWidget = @ptrCast(@alignCast(native));
@@ -1084,9 +1122,6 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
             .depth = d.depth,
             .expanded = tab.subdirByPath(d.path) != null,
             .y = sy + cy,
-            .expander_x = 0,
-            .expander_y = 0,
-            .label_x = 0,
             .alt = c.gtk_widget_has_css_class(r, "sketerm-fb-alt") != 0,
         };
         var eb: c.graphene_rect_t = undefined;
@@ -1094,8 +1129,10 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
             g.expander_x = sx + eb.origin.x + eb.size.width / 2;
             g.expander_y = sy + eb.origin.y + eb.size.height / 2;
         }
-        if (c.gtk_widget_compute_bounds(nc.label, nat, &eb) != 0)
-            g.label_x = sx + eb.origin.x + @min(eb.size.width / 2, 40);
+        if (winlayout.surfaceBox(nc.label)) |name| {
+            g.name = name;
+            g.label_x = name.origin.x + @min(name.size.width / 2, 40);
+        }
         out[n] = g;
         n += 1;
     }
@@ -1106,6 +1143,27 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
     }.lt);
     rep.rows = out[0..n];
     return rep;
+}
+
+/// The icon view's visible tiles, for `rowsReport`.
+fn iconRows(tab: *BTab, out: []RowGeometry) []RowGeometry {
+    const flow = tab.flowbox orelse return out[0..0];
+    const view = winlayout.surfaceBox(tab.flow_scroller orelse return out[0..0]) orelse return out[0..0];
+    var n: usize = 0;
+    var i: c_int = 0;
+    while (c.gtk_flow_box_get_child_at_index(flow, i)) |child| : (i += 1) {
+        if (n == out.len) break;
+        const ctx: *render_mod.RowCtx = @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(child), "sketerm-row") orelse continue));
+        // The name is the last widget of a tile (`render.insertTile`).
+        const label = c.gtk_widget_get_last_child(c.gtk_flow_box_child_get_child(child)) orelse continue;
+        if (c.gtk_widget_get_mapped(label) == 0) continue;
+        const name = winlayout.surfaceBox(label) orelse continue;
+        const y = name.origin.y + name.size.height / 2;
+        if (y < view.origin.y or y > view.origin.y + view.size.height) continue;
+        out[n] = .{ .path = ctx.path, .pos = @intCast(i), .y = y, .label_x = name.origin.x + name.size.width / 2, .name = name };
+        n += 1;
+    }
+    return out[0..n];
 }
 
 /// One realized row of the column view: its row widget, its name-cell

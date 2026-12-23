@@ -101,19 +101,24 @@ pub const SplitGeometry = struct {
     }
 };
 
-/// A widget's centre in its surface's coordinates (what a pointer on
-/// that surface reports).
-pub fn surfaceCenter(widget: *c.GtkWidget) ?c.graphene_point_t {
+/// A widget's box in its surface's coordinates (what a pointer on that
+/// surface reports).
+pub fn surfaceBox(widget: *c.GtkWidget) ?c.graphene_rect_t {
     const native = c.gtk_widget_get_native(widget) orelse return null;
-    var bounds: c.graphene_rect_t = undefined;
-    if (c.gtk_widget_compute_bounds(widget, @ptrCast(@alignCast(native)), &bounds) == 0) return null;
+    var box: c.graphene_rect_t = undefined;
+    if (c.gtk_widget_compute_bounds(widget, @ptrCast(@alignCast(native)), &box) == 0) return null;
     var sx: f64 = 0;
     var sy: f64 = 0;
     c.gtk_native_get_surface_transform(native, &sx, &sy);
-    return .{
-        .x = @floatCast(sx + bounds.origin.x + bounds.size.width / 2),
-        .y = @floatCast(sy + bounds.origin.y + bounds.size.height / 2),
-    };
+    box.origin.x += @floatCast(sx);
+    box.origin.y += @floatCast(sy);
+    return box;
+}
+
+/// The centre of `surfaceBox`.
+pub fn surfaceCenter(widget: *c.GtkWidget) ?c.graphene_point_t {
+    const box = surfaceBox(widget) orelse return null;
+    return .{ .x = box.origin.x + box.size.width / 2, .y = box.origin.y + box.size.height / 2 };
 }
 
 /// The splits of `pane`'s tab, depth-first, into `out`. @return how many.
