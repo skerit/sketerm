@@ -669,5 +669,5 @@ test "welcome is suppressed for rigs and by the override" {
     try t.expect(has_permission_step == (builtin.os.tag == .macos));
     // The last tour page is the permission step on macOS only.
     const last: usize = if (has_permission_step) pages.len else pages.len - 1;
-    try t.expectEqual(@as(usize, if (builtin.os.tag == .macos) 5 else 4), last);
+    try t.expectEqual(@as(usize, if (builtin.os.tag == .macos) 6 else 5), last);
 }
