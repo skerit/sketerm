@@ -2551,6 +2551,7 @@ pub const EditorView = struct {
     fn hostNewCb(ctx: ?*anyopaque) void {
         const self = cast.userData(EditorView, ctx);
         _ = self.newTab(null);
+        _ = c.gtk_widget_grab_focus(@ptrCast(self.area));
     }
 
     fn hostStripMenuCb(ctx: ?*anyopaque, x: f64, y: f64) void {

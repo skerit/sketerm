@@ -206,6 +206,10 @@ pub const EditorWindow = struct {
         self.split_button = split_button;
         _ = c.g_signal_connect_data(split_button, "clicked", @ptrCast(&onSplit), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
 
+        // A click up here leaves the keyboard in the text, and so does the menu once it closes.
+        for ([_]*c.GtkWidget{ new_button, open_button, save_button, save_as_button, split_button, menu_button }) |b|
+            c.gtk_widget_set_focus_on_click(b, 0);
+
         c.adw_toolbar_view_add_top_bar(@ptrCast(toolbar), header);
         c.adw_toolbar_view_set_content(@ptrCast(toolbar), self.split.paned);
         c.adw_application_window_set_content(@ptrCast(self.window), toolbar);
