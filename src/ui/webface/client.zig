@@ -11,6 +11,7 @@ const mux_cli = @import("../../ipc/mux_cli.zig");
 const platform = @import("../../util/platform.zig");
 const scmrights = @import("../../util/scmrights.zig");
 const proto = @import("../../web/protocol.zig");
+const webfull = @import("../webfull.zig");
 const socksbridge = @import("../../ipc/socksbridge.zig");
 const webext = @import("../webext.zig");
 const webremote = @import("../webremote.zig");
@@ -1159,6 +1160,10 @@ pub const Client = struct {
             .ev_cursor => {
                 const ev = proto.decode(proto.EvCursor, frame.payload) catch return;
                 if (self.findFace(ev.view)) |face| face.onCursor(ev.cursor);
+            },
+            .ev_fullscreen => {
+                const ev = proto.decode(proto.EvFullscreen, frame.payload) catch return;
+                if (self.findFace(ev.view)) |face| webfull.pageChanged(face, ev.on != 0);
             },
             .ev_popup_request => {
                 const ev = proto.decode(proto.EvPopupRequest, frame.payload) catch return;

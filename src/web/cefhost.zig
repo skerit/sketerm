@@ -3979,6 +3979,11 @@ pub const Host = struct {
         v.links_out = req.links != 0;
     }
 
+    pub fn fullscreenExit(self: *Host, req: proto.FullscreenExit) void {
+        const v = self.find(req.view) orelse return;
+        withHostArgs(v, exitFullscreen, .{});
+    }
+
     /// Insert the client's clipboard text at the caret, as CHAR events.
     ///
     /// NOT `ime_commit_text`: MEASURED (smoke-web stage ob4b, which
@@ -7430,6 +7435,11 @@ pub fn withHostArgs(v: *View, comptime f: anytype, args: anytype) void {
     @call(.auto, f, .{host} ++ args);
 }
 
+fn exitFullscreen(host: *cef.cef_browser_host_t) void {
+    // The view gets its old size back.
+    if (host.exit_fullscreen) |f| f(host, 1);
+}
+
 pub fn sendMove(host: *cef.cef_browser_host_t, ev: *const cef.cef_mouse_event_t, leave: c_int) void {
     if (host.send_mouse_move_event) |f| f(host, ev, leave);
 }
@@ -7845,6 +7855,7 @@ fn installHandlers() void {
     display_handler.on_favicon_urlchange = onFaviconChange;
     display_handler.on_console_message = onConsoleMessage;
     display_handler.on_cursor_change = onCursorChange;
+    display_handler.on_fullscreen_mode_change = onFullscreenChange;
 
     life_span_handler = std.mem.zeroes(cef.cef_life_span_handler_t);
     life_span_handler.base = staticBase(cef.cef_life_span_handler_t);
@@ -8621,6 +8632,13 @@ fn onCursorChange(
     host_stream.streamCursor(host, v, ctype, info);
     host.post(proto.EvCursor{ .view = v.id, .cursor = @intFromEnum(guiCursor(host_stream.cursorName(ctype))) });
     return 0;
+}
+
+fn onFullscreenChange(_: [*c]cef.cef_display_handler_t, browser: [*c]cef.cef_browser_t, on: c_int) callconv(.c) void {
+    defer releaseArg(browser);
+    const host = g_host orelse return;
+    const v = viewOf(browser) orelse return;
+    host.post(proto.EvFullscreen{ .view = v.id, .on = @intFromBool(on != 0) });
 }
 
 /// The `proto.Cursor` subset of a CSS cursor name; column and row resizes fold into their axis.

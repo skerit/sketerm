@@ -285,6 +285,7 @@ const webremote = @import("webremote.zig");
 const webroute = @import("../web/route.zig");
 const watchgeom = @import("../web/watchgeom.zig");
 const webwatch = @import("webwatch.zig");
+const webfull = @import("webfull.zig");
 const webgroup = @import("webgroup.zig");
 const Pane = @import("pane.zig").Pane;
 const Window = @import("window.zig").Window;
@@ -1844,6 +1845,7 @@ pub const WebFace = struct {
     /// of a `WebGroup` (src/ui/webgroup.zig), and the group — not the
     /// Pane — is what runs the two-phase teardown for each of them.
     pub fn prepareDestroy(self: *WebFace, widgets_dead: bool) void {
+        if (!self.widgets_dead and !widgets_dead) webfull.drop(self);
         self.widgets_dead = self.widgets_dead or widgets_dead;
         self.cancelHints();
         // Owned reference: safe from any teardown path, dead widgets
@@ -2182,6 +2184,7 @@ pub const WebFace = struct {
             self.startLatProbe();
             return;
         }
+        webfull.drop(self);
         if (self.view_live) self.cl.post(proto.ViewHide{ .view = self.view });
         self.cancelHints();
         self.stopLatProbe();
@@ -2193,6 +2196,15 @@ pub const WebFace = struct {
         if (!self.asleep) return;
         self.asleep = false;
         self.ensureView();
+    }
+
+    /// Ask the page to end its full screen; it answers with `ev_fullscreen`.
+    pub fn leavePageFull(self: *WebFace) void {
+        if (self.view_live and self.cl.has(.fullscreen)) self.cl.post(proto.FullscreenExit{ .view = self.view });
+    }
+
+    pub fn addressFocused(self: *WebFace) bool {
+        return focusWithin(self.entry);
     }
 
     // ---- tab discard --------------------------------------------------
@@ -2943,6 +2955,7 @@ pub const WebFace = struct {
     }
 
     pub fn onHelperUnavailable(self: *WebFace, reason: []const u8, retryable: bool) void {
+        webfull.drop(self);
         wf_dl.engineLost(self);
         self.cancelHints();
         self.abandonAutoOps(true);
@@ -3508,6 +3521,7 @@ pub const WebFace = struct {
     }
 
     pub fn onCrashed(self: *WebFace) void {
+        webfull.drop(self);
         self.crashed = true;
         self.cancelHints();
         self.abandonAutoOps(false);

@@ -500,6 +500,8 @@ pub const Window = struct {
     /// (default). Group = fan out to every pane sharing the source's
     /// `group` name. All = fan out to every pane in this window.
     groupsend: GroupSend = .off,
+    /// The page that has the whole screen (webfull.zig).
+    page_full: @import("webfull.zig").State = .{},
     /// Recently-closed tab ring (winlayout.zig).
     closed: winlayout_mod.ClosedTabs = .{},
 
@@ -1245,6 +1247,7 @@ pub const Window = struct {
         if (self.destroying) return;
         self.destroying = true;
         @import("machineswin.zig").windowGone(self);
+        @import("webfull.zig").sever(self);
         self.tabbar.sever();
         if (self.assistants) |watcher| watcher.sever();
         @import("prefs.zig").closeForWindow(@ptrCast(self));

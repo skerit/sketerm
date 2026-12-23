@@ -536,6 +536,11 @@ pub const CAP_FRAME_REPAINT = "frame-repaint";
 /// step and the token; only the choice crosses the wire, to the view's OWNER alone. A client without it is never
 /// asked, and the page's request then waits until it navigates, which is the fail-closed outcome.
 pub const CAP_FEDCM = "fedcm";
+/// The helper says when a page puts an element on full screen or takes it
+/// back (`ev_fullscreen`), and `fullscreen_exit` ends it. A windowless
+/// engine has no screen: the page fills its view, and the rest is the
+/// client's.
+pub const CAP_FULLSCREEN = "fullscreen";
 pub const MAX_VIEW_FPS: u16 = 240;
 pub const DEFAULT_HEADLESS_FPS: u16 = 60;
 
@@ -626,6 +631,7 @@ pub const Cap = enum {
     upload_staging,
     frame_repaint,
     fedcm,
+    fullscreen,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -818,6 +824,8 @@ pub const Tag = enum(u8) {
     input_paste = 0x25,
     clipboard_read = 0x26,
     input_drag = 0x28,
+    fullscreen_exit = 0x1B,
+    ev_fullscreen = 0x4C,
     ev_clipboard_text = 0x27,
     frame_buffer = 0x30,
     frame_damage = 0x31,
@@ -1046,6 +1054,7 @@ pub fn observerAllows(tag: Tag, control: bool) bool {
         .find_stop,
         .scroll_to,
         .input_drag,
+        .fullscreen_exit,
         => control,
         else => false,
     };
@@ -2093,6 +2102,20 @@ pub const EvPopupRequest = struct {
     disposition: u8,
     /// 1 when the page asked from inside a real user interaction.
     user_gesture: u8 = 1,
+};
+
+/// The page put something on full screen (`on` = 1), or it is over.
+pub const EvFullscreen = struct {
+    pub const tag: Tag = .ev_fullscreen;
+    view: u32,
+    on: u8,
+};
+
+/// End it from outside, as Escape does in a browser: the page hears it as
+/// `fullscreenchange`. Answered by `ev_fullscreen`.
+pub const FullscreenExit = struct {
+    pub const tag: Tag = .fullscreen_exit;
+    view: u32,
 };
 
 /// Popup blocking, pushed AHEAD of the decision.
@@ -6231,6 +6254,8 @@ test "round-trip: scalar and string frames" {
     try roundTrip(EvClipboardText, .{ .view = 7, .seq = 3, .text = .{ .s = "selected ê" } });
     try roundTrip(PopupPolicySet, .{ .view = 0, .mode = popup_mode_allow });
     try roundTrip(PopupPolicySet, .{ .view = 7, .mode = popup_mode_block, .links = 1 });
+    try roundTrip(EvFullscreen, .{ .view = 7, .on = 1 });
+    try roundTrip(FullscreenExit, .{ .view = 7 });
     try roundTrip(EvPagePopup, .{
         .owner_view = 7,
         .popup_view = ENGINE_VIEW_BASE + 2,

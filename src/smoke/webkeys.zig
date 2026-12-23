@@ -20,8 +20,9 @@ const ctlsock = @import("ctlsock.zig");
 const rigwin = @import("rigwin.zig");
 
 /// Says in its title which document it is and how wide it is, in CSS
-/// pixels: zooming in makes that fewer. Its lower half is two links, the right one for a new tab.
-pub const PAGE = "<html><head><title>-</title></head><body style=\"margin:0;background:#20c020\"><script>" ++
+/// pixels: zooming in makes that fewer. Its lower half is two links, the right one for a new tab, and a
+/// click above them puts it on full screen.
+pub const PAGE = "<html><head><title>-</title></head><body onclick=\"event.target==document.body&&document.body.requestFullscreen()\" style=\"margin:0;background:#20c020\"><script>" ++
     "function say(){document.title='keys '+location.pathname+' w'+innerWidth+'.'}addEventListener('resize',say);say()" ++
     "</script><style>a{position:fixed;bottom:0;width:50%;height:50%}</style><a href=\"/link\" style=\"left:0\"></a>" ++
     "<a href=\"/blank\" target=_blank style=\"right:0\"></a></body></html>";
@@ -113,6 +114,25 @@ const Rig = struct {
         return true;
     }
 
+    fn widthIs(self: *Rig, want: u32) bool {
+        const deadline = clock.nowMs() + WAIT_MS;
+        while (clock.nowMs() < deadline) : (self.pump(150)) {
+            for (self.rows()) |row| if (row.focused and row.width() == want) return true;
+        }
+        for (self.rows()) |row| std.debug.print("smoke-e2e web keys: want width {d}, have '{s}'\n", .{ want, row.title });
+        rigwin.savePng(self.app, self.win, FAIL_SHOT);
+        return false;
+    }
+
+    /// The page is small again before the window has painted itself so.
+    fn windowIs(self: *Rig, want: i32) bool {
+        const deadline = clock.nowMs() + WAIT_MS;
+        while (clock.nowMs() < deadline) : (self.pump(100)) {
+            if (self.app.winById(self.win)) |w| if (w.w == want) return true;
+        }
+        return false;
+    }
+
     fn after(self: *Rig, key: []const u8, n: usize, path: []const u8) ?Row {
         self.press(key);
         return self.wait(n, path, 0);
@@ -192,9 +212,13 @@ const Rig = struct {
     /// Click low in the page, at `percent` of the window's width; the tree
     /// sidebar has less than 40 of them.
     fn click(self: *Rig, percent: i32, button: u32) void {
+        self.clickAt(percent, 80, button);
+    }
+
+    fn clickAt(self: *Rig, across: i32, down: i32, button: u32) void {
         const win = self.app.winById(self.win) orelse return;
-        const x: f64 = @floatFromInt(@divTrunc(win.w * percent, 100));
-        const y: f64 = @floatFromInt(@divTrunc(win.h * 4, 5));
+        const x: f64 = @floatFromInt(@divTrunc(win.w * across, 100));
+        const y: f64 = @floatFromInt(@divTrunc(win.h * down, 100));
         self.app.clickEx(self.win, x, y, button, 100, 1) catch |err| std.debug.print("smoke-e2e web keys: a click: {s}\n", .{@errorName(err)});
     }
 
@@ -223,6 +247,25 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     const plain = first.width() orelse return "the page did not say how wide it is";
     if (!waitWidth(&rig, plain, "ctrl+=", .narrower)) return "Ctrl+= did not zoom the page in";
     if (!waitWidth(&rig, plain, "ctrl+0", .same)) return "Ctrl+0 did not put the zoom back";
+
+    // Full screen, first the page's and then the browser's: the page is as
+    // wide as the screen, and a second one right after the first ends too.
+    const screen = 1920;
+    // A driver attached to a display was not told how large it is.
+    app.output_width = screen;
+    app.output_height = 1080;
+    const small = if (app.winById(win)) |w| w.w else return "the browser window is gone";
+    for (0..2) |_| {
+        rig.clickAt(50, 40, 1);
+        if (!rig.widthIs(screen)) return "a page that asked for full screen did not get the whole screen";
+        rig.press("Escape");
+        if (!rig.widthIs(plain)) return "Escape did not end the page's full screen";
+        if (!rig.windowIs(small)) return "Escape left the window as large as the screen";
+    }
+    rig.press("F11");
+    if (!rig.widthIs(screen)) return "F11 did not give the page the whole screen";
+    rig.press("F11");
+    if (!rig.widthIs(plain)) return "a second F11 did not bring the window back";
 
     // The address bar, and the page's keys from there.
     rig.press("ctrl+l");

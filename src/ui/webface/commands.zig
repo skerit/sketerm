@@ -13,6 +13,7 @@ const commandcat = @import("../commandcat.zig");
 const input = @import("../input.zig");
 const toolbtn = @import("../toolbtn.zig");
 const websession = @import("../websession.zig");
+const webfull = @import("../webfull.zig");
 const webhistory = @import("../webhistory.zig");
 const webroute = @import("../../web/route.zig");
 const webstore = @import("../webstore.zig");
@@ -52,6 +53,7 @@ pub fn run(self: *WebFace, cmd: Command) void {
         .zoom_in => self.zoomStep(1),
         .zoom_out => self.zoomStep(-1),
         .zoom_reset => self.zoomReset(),
+        .full_screen => webfull.toggle(self),
         .reader => self.toggleReader(),
         .print => self.printToPdf(),
         .copy_address => if (self.url) |u| self.copyText(u),
@@ -115,6 +117,7 @@ pub fn canAct(self: *const WebFace, action: input.Action) bool {
 pub fn checked(self: *WebFace, cmd: Command) ?bool {
     return switch (cmd) {
         .reader => self.reader_active,
+        .full_screen => webfull.isOn(self),
         .bookmark => self.bookmark_id != 0,
         .allow_popups => self.site_popup == .allow,
         // A mark while the strip shows; the row that finds it has its icon.
@@ -257,6 +260,7 @@ pub const WindowKeys = struct {
 /// @return null for a key that is not ours. Else the page may have been
 ///         closed and freed: touch nothing of `self`.
 pub fn pressed(self: *WebFace, keyval: c_uint, state: c.GdkModifierType) ?c.gboolean {
+    if (keyval == c.GDK_KEY_Escape and webfull.escape(self)) return 1;
     const cmd: ?Command = if (forKey(place(), keyval, state)) |found|
         (if (offered(self, found) and takesKeys(self, found)) found else null)
     else
@@ -405,6 +409,7 @@ pub fn addRow(m: classicmenu.Menu, self: *WebFace, cmd: Command) void {
 // ── what the longer ones do ──────────────────────────────────────
 
 fn focusAddress(self: *WebFace) void {
+    webfull.showBars(self);
     _ = c.gtk_widget_grab_focus(self.entry);
     c.gtk_editable_select_region(@ptrCast(self.entry), 0, -1);
 }

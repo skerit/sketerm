@@ -182,6 +182,7 @@ const unconditional_caps = [_]proto.Cap{
     .web_trace,
     .frame_repaint,
     .fedcm,
+    .fullscreen,
 };
 
 /// Test-only negotiation seam: an environment switch that withholds one
@@ -1099,6 +1100,7 @@ pub const Server = struct {
             .input_ime => self.host.ime(try self.dec(cn, proto.InputIme, frame.payload)),
             .input_paste => self.host.paste(try self.dec(cn, proto.InputPaste, frame.payload)),
             .popup_policy_set => self.host.popupPolicySet(try self.dec(cn, proto.PopupPolicySet, frame.payload)),
+            .fullscreen_exit => self.host.fullscreenExit(try self.dec(cn, proto.FullscreenExit, frame.payload)),
             .clipboard_read => self.host.clipboardRead(try self.dec(cn, proto.ClipboardRead, frame.payload)),
             .input_drag => {
                 var req = try proto.InputDrag.decodeAlloc(frame.payload, self.gpa);
