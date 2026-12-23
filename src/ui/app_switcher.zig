@@ -1598,7 +1598,14 @@ fn startAttach(self: *Switcher, target: SessionTarget, action: ?assistants.Attac
     if (findDaemon(self, target_host)) |daemon| {
         if (!daemon.busy) reuse = takeIdle(target_host);
     }
-    if (!muxtabs.AttachJob.start(self.win, target_host, target.session, target.origin_id orelse "", lease, placement, reuse, onAttachReady, @ptrCast(self))) {
+    if (!muxtabs.AttachJob.start(self.win, .{
+        .host = target_host,
+        .session = target.session,
+        .origin_id = target.origin_id orelse "",
+        .lease = lease,
+        .placement = placement,
+        .reuse = reuse,
+    }, onAttachReady, @ptrCast(self))) {
         if (reuse) |*conn| conn.deinit();
         return;
     }

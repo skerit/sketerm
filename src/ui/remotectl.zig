@@ -1045,7 +1045,7 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
                         .{ .takeover = pane.id }
                     else
                         .policy;
-                    if (!muxtabs.AttachJob.start(win, host, name, "", lease, placement, null, onIpcAttachReady, null))
+                    if (!muxtabs.AttachJob.start(win, .{ .host = host, .session = name, .lease = lease, .placement = placement }, onIpcAttachReady, null))
                         return ipc_protocol.writeErr(out, allocator, .failed, "could not start the background mux attach");
                     return ipc_protocol.writeOkFlat(out, allocator, .{ .queued = true, .session = name });
                 }

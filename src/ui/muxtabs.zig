@@ -14,12 +14,12 @@ const Pane = @import("pane.zig").Pane;
 const winmod = @import("window.zig");
 const Window = winmod.Window;
 const termsinks = @import("termsinks.zig");
+const mux_client = @import("../mux/client.zig");
 
 // ── Durable tabs (sketerm-mux) ───────────────────────────────
 
 /// Connect locally or to a remote host using its transport policy.
-pub fn muxConnect(self: *Window, host: ?[]const u8) !@import("../mux/client.zig").Conn {
-    const mux_client = @import("../mux/client.zig");
+pub fn muxConnect(self: *Window, host: ?[]const u8) !mux_client.Conn {
     // The transport handshake forks and blocks the main loop; name it so
     // a death in here is attributable. Bare hosts bootstrap over SSH and
     // Terminal upgrades the live attachment to UDP in the background.
@@ -149,7 +149,7 @@ pub fn newDurableSession(self: *Window, host: ?[]const u8, takeover: ?*Pane) !vo
     try attachMuxProfile(self, conn, name, host, takeover, profile);
 }
 
-pub fn attachMuxTab(self: *Window, conn_in: @import("../mux/client.zig").Conn, name: []const u8, host: ?[]const u8) !void {
+pub fn attachMuxTab(self: *Window, conn_in: mux_client.Conn, name: []const u8, host: ?[]const u8) !void {
     try self.attachMux(conn_in, name, host, null);
 }
 
@@ -258,11 +258,11 @@ pub const AppSession = struct {
 /// appears. Takes ownership of `conn`.
 pub fn attachMuxApp(
     self: *Window,
-    conn_in: @import("../mux/client.zig").Conn,
+    conn_in: mux_client.Conn,
     name: []const u8,
     host: ?[]const u8,
     snap_payload: []const u8,
-    identity: @import("../mux/client.zig").AttachIdentity,
+    identity: mux_client.AttachIdentity,
     lease: Lease,
 ) !void {
     var conn = conn_in;
@@ -439,11 +439,11 @@ pub fn launchRemoteAppSession(self: *Window, host: ?[]const u8, argv: []const []
 /// Takes ownership of `conn` on success and failure.
 pub fn makeRemotePaneFromSnap(
     self: *Window,
-    conn_in: @import("../mux/client.zig").Conn,
+    conn_in: mux_client.Conn,
     name: []const u8,
     host: ?[]const u8,
     snap_payload: []const u8,
-    identity: @import("../mux/client.zig").AttachIdentity,
+    identity: mux_client.AttachIdentity,
     // Pre-allocated pane id, or null to allocate one. Daemon-backed local
     // panes pre-allocate so they can export SKETERM_PANE_ID into the child
     // env at spawn time; passing it here keeps that id (no double-alloc,
@@ -506,66 +506,92 @@ fn registerPane(self: *Window, pane: *Pane, term: *Terminal) !void {
     self.syncWindowGraphicsOffload();
 }
 
+/// A shell started under the name a layout or the list of computers knows a
+/// session by, once a restart has ended that one.
+pub const FreshShell = struct {
+    name: []const u8,
+    /// Where it starts; "" = its home. A folder that is gone reads the same.
+    cwd: []const u8,
+    /// The profile's; "" = the account's own.
+    shell: []const u8,
+    login_shell: bool,
+    term: []const u8,
+    color_term: []const u8,
+    kb_layout: []const u8,
+
+    /// With the settings of `profile` ("" = the default one), whose strings
+    /// it borrows.
+    pub fn of(self: *Window, profile: []const u8, name: []const u8, cwd: []const u8) FreshShell {
+        const settings = self.config.profileSettings(profile);
+        return .{
+            .name = name,
+            // What a layout writes for a folder it does not know.
+            .cwd = if (std.mem.eql(u8, cwd, "/")) "" else cwd,
+            .shell = settings.shell orelse "",
+            .login_shell = settings.login_shell,
+            .term = settings.term_env,
+            .color_term = settings.color_term_env,
+            .kb_layout = self.config.app_keyboard_layout,
+        };
+    }
+
+    fn clone(self: FreshShell, arena: std.mem.Allocator) error{OutOfMemory}!FreshShell {
+        var out = self;
+        inline for (.{ "name", "cwd", "shell", "term", "color_term", "kb_layout" }) |field| @field(out, field) = try arena.dupe(u8, @field(self, field));
+        return out;
+    }
+
+    /// Start it on the daemon behind `conn` and wait until it runs.
+    fn spawnOn(self: *const FreshShell, conn: *mux_client.Conn, remote: bool) !void {
+        const local_shell: []const u8 = if (self.shell.len > 0) self.shell else if (c.getenv("SHELL")) |env| std.mem.span(env) else "/bin/sh";
+        var shell_buf: [512]u8 = undefined;
+        var env: [2][]const u8 = undefined;
+        var env_len: usize = 0;
+        if (remote) {
+            if (self.shell.len > 0) {
+                env[env_len] = try std.fmt.bufPrint(&shell_buf, "SKETERM_REMOTE_SHELL={s}", .{self.shell});
+                env_len += 1;
+            }
+            env[env_len] = if (self.login_shell) "SKETERM_REMOTE_LOGIN=1" else "SKETERM_REMOTE_LOGIN=0";
+            env_len += 1;
+        }
+        try conn.sendJson(.spawn, .{
+            .name = self.name,
+            // The launcher finds the account's shell on old daemons too.
+            .argv = if (remote) @as([]const []const u8, &@import("../mux/shell.zig").remote_login_argv) else &.{local_shell},
+            .env = env[0..env_len],
+            .cwd = if (self.cwd.len > 0) self.cwd else null,
+            .rows = @as(u16, 24),
+            .cols = @as(u16, 80),
+            .term = self.term,
+            .color_term = self.color_term,
+            .login_shell = !remote and self.login_shell,
+            .kb_layout = self.kb_layout,
+        });
+        (try conn.recvExpectFor(&.{.ok}, 30_000)).deinit(conn.allocator);
+    }
+};
+
 /// Layout restore for a durable mux pane: attach when the
 /// session still exists, otherwise recreate it under the SAME
 /// name (daemon restarted / server rebooted) and attach that —
 /// "resume or create". Returns the placed-nowhere pane.
 pub fn restoreMuxPane(self: *Window, spec: layout_mod.PaneSpec) !*Pane {
     const host: ?[]const u8 = if (spec.mux_host.len > 0) spec.mux_host else null;
-    const settings = self.config.profileSettings(spec.profile);
     var conn = try muxConnect(self, host);
 
-    const Owned = @TypeOf(try conn.recvFrame());
-    var snap: Owned = undefined;
-    var identity: @import("../mux/client.zig").AttachIdentity = .{};
-    {
+    const attached = blk: {
         errdefer conn.deinit();
         try conn.sendAttach(spec.mux_session, .{ .kind = "gui", .panel_rpc = conn.panel_rpc });
-        if (conn.recvGuiAttach()) |attached| {
-            snap = attached.snapshot;
-            identity = attached.identity;
-        } else |attach_err| {
+        break :blk conn.recvGuiAttach() catch |attach_err| {
             if (attach_err != error.DaemonError) return attach_err;
-            // The explicit remote launcher also works with old daemons.
-            const argv: []const []const u8 = if (host != null)
-                &@import("../mux/shell.zig").remote_login_argv
-            else blk: {
-                const sh: []const u8 = if (settings.shell) |s| s else sh2: {
-                    const env = c.getenv("SHELL");
-                    break :sh2 if (env != null) std.mem.span(env) else "/bin/sh";
-                };
-                break :blk &.{sh};
-            };
-            var remote_shell_buf: [512]u8 = undefined;
-            var remote_env_items: [2][]const u8 = undefined;
-            var remote_env_len: usize = 0;
-            if (host != null) {
-                if (settings.shell) |shell| {
-                    remote_env_items[remote_env_len] = try std.fmt.bufPrint(&remote_shell_buf, "SKETERM_REMOTE_SHELL={s}", .{shell});
-                    remote_env_len += 1;
-                }
-                remote_env_items[remote_env_len] = if (settings.login_shell) "SKETERM_REMOTE_LOGIN=1" else "SKETERM_REMOTE_LOGIN=0";
-                remote_env_len += 1;
-            }
-            try conn.sendJson(.spawn, .{
-                .name = spec.mux_session,
-                .argv = argv,
-                .env = remote_env_items[0..remote_env_len],
-                .cwd = if (host != null or spec.cwd.len == 0) null else spec.cwd,
-                .rows = @as(u16, 24),
-                .cols = @as(u16, 80),
-                .term = settings.term_env,
-                .color_term = settings.color_term_env,
-                .login_shell = host == null and settings.login_shell,
-                .kb_layout = self.config.app_keyboard_layout,
-            });
-            (try conn.recvExpect(&.{.ok})).deinit(self.allocator);
+            try FreshShell.of(self, spec.profile, spec.mux_session, spec.cwd).spawnOn(&conn, host != null);
             try conn.sendAttach(spec.mux_session, .{ .kind = "gui", .panel_rpc = conn.panel_rpc });
-            const attached = try conn.recvGuiAttach();
-            snap = attached.snapshot;
-            identity = attached.identity;
-        }
-    }
+            break :blk try conn.recvGuiAttach();
+        };
+    };
+    const snap = attached.snapshot;
+    const identity = attached.identity;
     defer snap.deinit(self.allocator);
     const pane = try makeRemotePaneFromSnap(self, conn, spec.mux_session, host, snap.payload, identity, null, .default, false);
     const profile = self.findProfile(spec.profile);
@@ -579,131 +605,61 @@ pub fn restoreMuxPane(self: *Window, spec: layout_mod.PaneSpec) !*Pane {
 /// fields; `canceled` and the result consumption are main-thread
 /// (g_idle_add's internal lock orders the hand-off).
 pub const MuxRestoreJob = struct {
-    allocator: std.mem.Allocator,
+    /// Owns every string below.
+    arena: std.heap.ArenaAllocator,
     window: *Window,
     /// Placeholder pane to take over; resolved by id on completion
     /// (the pane may have been closed meanwhile).
     pane_id: u32,
-    session: []u8,
-    host: []u8,
-    port_range: []u8,
-    tor_socks_endpoint: []u8,
-    kb_layout: []u8,
-    remote_shell: []u8,
-    term: []u8,
-    color_term: []u8,
-    login_shell: bool,
+    host: []const u8,
+    options: mux_client.ConnectOptions,
+    /// The session, and how to start it anew when it is gone.
+    session: FreshShell,
     /// Thread results — set before g_idle_add, read after.
-    conn: ?@import("../mux/client.zig").Conn = null,
-    snap: ?[]u8 = null,
-    identity: @import("../mux/client.zig").AttachIdentity = .{},
+    conn: ?mux_client.Conn = null,
+    snap: ?mux_client.Conn.OwnedFrame = null,
+    identity: mux_client.AttachIdentity = .{},
     err_name: []const u8 = "unknown",
     /// Main-thread only: window torn down; idle must not touch it.
     canceled: bool = false,
 
+    const gpa = std.heap.c_allocator;
+
+    fn create(self: *Window, pane: *Pane, spec: layout_mod.PaneSpec) error{OutOfMemory}!*MuxRestoreJob {
+        const job = try gpa.create(MuxRestoreJob);
+        errdefer gpa.destroy(job);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var options = self.config.muxConnectOptions();
+        if (options.udp_port_range) |range| options.udp_port_range = try a.dupe(u8, range);
+        options.tor_socks_endpoint = try a.dupe(u8, options.tor_socks_endpoint);
+        const host = try a.dupe(u8, spec.mux_host);
+        const session = try FreshShell.of(self, spec.profile, spec.mux_session, spec.cwd).clone(a);
+        job.* = .{ .arena = arena, .window = self, .pane_id = pane.id, .host = host, .options = options, .session = session };
+        return job;
+    }
+
     fn destroy(job: *MuxRestoreJob) void {
         if (job.conn) |*cn| cn.deinit();
-        if (job.snap) |s| job.allocator.free(s);
-        job.allocator.free(job.session);
-        job.allocator.free(job.host);
-        job.allocator.free(job.port_range);
-        job.allocator.free(job.tor_socks_endpoint);
-        job.allocator.free(job.kb_layout);
-        job.allocator.free(job.remote_shell);
-        job.allocator.free(job.term);
-        job.allocator.free(job.color_term);
-        job.allocator.destroy(job);
+        if (job.snap) |s| s.deinit(gpa);
+        job.arena.deinit();
+        gpa.destroy(job);
     }
 };
 
 /// Kick off the background reattach for a restored remote mux
 /// pane. Failure to start just leaves the placeholder shell.
 pub fn startMuxRestoreJob(self: *Window, pane: *Pane, spec: layout_mod.PaneSpec) void {
-    const a = self.allocator;
-    const settings = self.config.profileSettings(spec.profile);
-    const session = a.dupe(u8, spec.mux_session) catch return;
-    const host = a.dupe(u8, spec.mux_host) catch {
-        a.free(session);
-        return;
-    };
-    const port_range = a.dupe(u8, self.config.mux_udp_port_range) catch {
-        a.free(session);
-        a.free(host);
-        return;
-    };
-    const tor_socks_endpoint = a.dupe(u8, self.config.mux_tor_socks_endpoint) catch {
-        a.free(session);
-        a.free(host);
-        a.free(port_range);
-        return;
-    };
-    const kb_layout = a.dupe(u8, self.config.app_keyboard_layout) catch {
-        a.free(session);
-        a.free(host);
-        a.free(port_range);
-        a.free(tor_socks_endpoint);
-        return;
-    };
-    const remote_shell = a.dupe(u8, settings.shell orelse "") catch {
-        a.free(session);
-        a.free(host);
-        a.free(port_range);
-        a.free(tor_socks_endpoint);
-        a.free(kb_layout);
-        return;
-    };
-    const term = a.dupe(u8, settings.term_env) catch {
-        a.free(session);
-        a.free(host);
-        a.free(port_range);
-        a.free(tor_socks_endpoint);
-        a.free(kb_layout);
-        a.free(remote_shell);
-        return;
-    };
-    const color_term = a.dupe(u8, settings.color_term_env) catch {
-        a.free(session);
-        a.free(host);
-        a.free(port_range);
-        a.free(tor_socks_endpoint);
-        a.free(kb_layout);
-        a.free(remote_shell);
-        a.free(term);
-        return;
-    };
-    const job = a.create(MuxRestoreJob) catch {
-        a.free(session);
-        a.free(host);
-        a.free(port_range);
-        a.free(tor_socks_endpoint);
-        a.free(kb_layout);
-        a.free(remote_shell);
-        a.free(term);
-        a.free(color_term);
-        return;
-    };
-    job.* = .{
-        .allocator = a,
-        .window = self,
-        .pane_id = pane.id,
-        .session = session,
-        .host = host,
-        .port_range = port_range,
-        .tor_socks_endpoint = tor_socks_endpoint,
-        .kb_layout = kb_layout,
-        .remote_shell = remote_shell,
-        .term = term,
-        .color_term = color_term,
-        .login_shell = settings.login_shell,
-    };
-    self.mux_restore_jobs.append(a, job) catch {
+    const job = MuxRestoreJob.create(self, pane, spec) catch return;
+    self.mux_restore_jobs.append(self.allocator, job) catch {
         job.destroy();
         return;
     };
     const th = std.Thread.spawn(.{}, muxRestoreThreadMain, .{job}) catch {
         std.debug.print(
             "sketerm: mux restore '{s}' @ {s}: thread spawn failed — pane stays a local shell\n",
-            .{ job.session, job.host },
+            .{ job.session.name, job.host },
         );
         removeMuxRestoreJob(self, job);
         job.destroy();
@@ -742,15 +698,7 @@ pub fn muxRestoreThreadMain(job: *MuxRestoreJob) void {
 }
 
 pub fn muxRestoreConnect(job: *MuxRestoreJob) !void {
-    const mux_client = @import("../mux/client.zig");
-    var conn = try mux_client.Conn.connectRemote(
-        job.allocator,
-        job.host,
-        .{
-            .udp_port_range = if (job.port_range.len > 0) job.port_range else null,
-            .tor_socks_endpoint = job.tor_socks_endpoint,
-        },
-    );
+    var conn = try mux_client.Conn.connectRemote(MuxRestoreJob.gpa, job.host, job.options);
     errdefer conn.deinit();
 
     // Bound the attach handshake: a remote that answers the hello
@@ -760,40 +708,15 @@ pub fn muxRestoreConnect(job: *MuxRestoreJob) !void {
     setRecvTimeout(conn.fd, 30);
     defer setRecvTimeout(conn.fd, 0);
 
-    try conn.sendAttach(job.session, .{ .kind = "gui", .panel_rpc = conn.panel_rpc });
-    if (conn.recvGuiAttach()) |attached| {
-        job.snap = attached.snapshot.payload;
-        job.identity = attached.identity;
-    } else |attach_err| {
+    try conn.sendAttach(job.session.name, .{ .kind = "gui", .panel_rpc = conn.panel_rpc });
+    const attached = conn.recvGuiAttach() catch |attach_err| blk: {
         if (attach_err != error.DaemonError) return attach_err;
-        // Session gone: recreate through the old-daemon-compatible
-        // account-shell launcher under the same durable name.
-        var remote_shell_buf: [512]u8 = undefined;
-        var remote_env_items: [2][]const u8 = undefined;
-        var remote_env_len: usize = 0;
-        if (job.remote_shell.len > 0) {
-            remote_env_items[remote_env_len] = try std.fmt.bufPrint(&remote_shell_buf, "SKETERM_REMOTE_SHELL={s}", .{job.remote_shell});
-            remote_env_len += 1;
-        }
-        remote_env_items[remote_env_len] = if (job.login_shell) "SKETERM_REMOTE_LOGIN=1" else "SKETERM_REMOTE_LOGIN=0";
-        remote_env_len += 1;
-        try conn.sendJson(.spawn, .{
-            .name = job.session,
-            .argv = @as([]const []const u8, &@import("../mux/shell.zig").remote_login_argv),
-            .env = remote_env_items[0..remote_env_len],
-            .cwd = @as(?[]const u8, null),
-            .rows = @as(u16, 24),
-            .cols = @as(u16, 80),
-            .term = job.term,
-            .color_term = job.color_term,
-            .kb_layout = job.kb_layout,
-        });
-        (try conn.recvExpect(&.{.ok})).deinit(job.allocator);
-        try conn.sendAttach(job.session, .{ .kind = "gui", .panel_rpc = conn.panel_rpc });
-        const attached = try conn.recvGuiAttach();
-        job.snap = attached.snapshot.payload;
-        job.identity = attached.identity;
-    }
+        try job.session.spawnOn(&conn, true);
+        try conn.sendAttach(job.session.name, .{ .kind = "gui", .panel_rpc = conn.panel_rpc });
+        break :blk try conn.recvGuiAttach();
+    };
+    job.snap = attached.snapshot;
+    job.identity = attached.identity;
     job.conn = conn;
 }
 
@@ -816,13 +739,13 @@ pub fn onMuxRestoreDone(user: ?*anyopaque) callconv(.c) c_int {
     if (job.conn == null or job.snap == null) {
         std.debug.print(
             "sketerm: mux restore '{s}' @ {s} failed ({s}) — pane stays a local shell\n",
-            .{ job.session, job.host, job.err_name },
+            .{ job.session.name, job.host, job.err_name },
         );
         var buf: [256]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
             "Couldn't reattach '{s}' @ {s} ({s}) — pane is a local shell",
-            .{ job.session, job.host, job.err_name },
+            .{ job.session.name, job.host, job.err_name },
         ) catch "Couldn't reattach remote mux session";
         winmod.showToast(win, msg);
         return 0;
@@ -836,18 +759,18 @@ pub fn onMuxRestoreDone(user: ?*anyopaque) callconv(.c) c_int {
     }
     if (Window.paneDirtyCount(old) > 0) {
         var kept: [256]u8 = undefined;
-        winmod.showToast(win, std.fmt.bufPrint(&kept, "'{s}' was not reattached: its pane has unsaved editor changes", .{job.session}) catch "Not reattached: the pane has unsaved editor changes");
+        winmod.showToast(win, std.fmt.bufPrint(&kept, "'{s}' was not reattached: its pane has unsaved editor changes", .{job.session.name}) catch "Not reattached: the pane has unsaved editor changes");
         return 0;
     }
 
     const conn = job.conn.?;
-    const remote = @import("../mux/client.zig").RemoteSpec.parse(job.host);
-    const used_ssh_fallback = @import("../mux/client.zig").udpUpgradeEligible(job.host) and conn.transport == .ssh;
+    const remote = mux_client.RemoteSpec.parse(job.host);
+    const used_ssh_fallback = mux_client.udpUpgradeEligible(job.host) and conn.transport == .ssh;
     job.conn = null; // ownership moves to makeRemotePaneFromSnap
-    const pane = makeRemotePaneFromSnap(win, conn, job.session, job.host, job.snap.?, job.identity, null, .default, false) catch |err| {
+    const pane = makeRemotePaneFromSnap(win, conn, job.session.name, job.host, job.snap.?.payload, job.identity, null, .default, false) catch |err| {
         std.debug.print(
             "sketerm: mux restore '{s}' @ {s}: pane build failed ({s})\n",
-            .{ job.session, job.host, @errorName(err) },
+            .{ job.session.name, job.host, @errorName(err) },
         );
         return 0;
     };
@@ -867,17 +790,17 @@ pub fn onMuxRestoreDone(user: ?*anyopaque) callconv(.c) c_int {
 }
 
 /// Controller-lease intent for one attach.
-pub const Lease = @import("../mux/client.zig").Lease;
+pub const Lease = mux_client.Lease;
 
-pub fn attachMux(self: *Window, conn_in: @import("../mux/client.zig").Conn, name: []const u8, host: ?[]const u8, takeover: ?*Pane) !void {
+pub fn attachMux(self: *Window, conn_in: mux_client.Conn, name: []const u8, host: ?[]const u8, takeover: ?*Pane) !void {
     return attachMuxProfile(self, conn_in, name, host, takeover, null);
 }
 
-pub fn attachMuxProfile(self: *Window, conn_in: @import("../mux/client.zig").Conn, name: []const u8, host: ?[]const u8, takeover: ?*Pane, profile: ?*const @import("../config.zig").Profile) !void {
+pub fn attachMuxProfile(self: *Window, conn_in: mux_client.Conn, name: []const u8, host: ?[]const u8, takeover: ?*Pane, profile: ?*const @import("../config.zig").Profile) !void {
     return attachMuxLease(self, conn_in, name, host, takeover, profile, .default);
 }
 
-pub fn attachMuxLease(self: *Window, conn_in: @import("../mux/client.zig").Conn, name: []const u8, host: ?[]const u8, takeover: ?*Pane, profile: ?*const @import("../config.zig").Profile, lease: Lease) !void {
+pub fn attachMuxLease(self: *Window, conn_in: mux_client.Conn, name: []const u8, host: ?[]const u8, takeover: ?*Pane, profile: ?*const @import("../config.zig").Profile, lease: Lease) !void {
     var conn = conn_in;
     self.mux_attach_err_len = 0;
     crashlog.set("mux attach '{s}' @ {s} takeover={} - handshake", .{ name, host orelse "local", takeover != null });
@@ -888,7 +811,7 @@ pub fn attachMuxLease(self: *Window, conn_in: @import("../mux/client.zig").Conn,
         // default (it only lands if free); the daemon answers with
         // a control_state frame either way, so a viewer that did
         // not get it finds out.
-        try conn.sendAttach(name, (@import("../mux/client.zig").AttachOptions{
+        try conn.sendAttach(name, (mux_client.AttachOptions{
             .kind = "gui",
             .panel_rpc = conn.panel_rpc,
         }).withLease(lease));
@@ -908,7 +831,7 @@ pub fn attachMuxLease(self: *Window, conn_in: @import("../mux/client.zig").Conn,
 }
 
 /// Finish an attach whose transport handshake and snapshot ran off-thread.
-pub fn attachMuxPrepared(self: *Window, conn_in: @import("../mux/client.zig").Conn, name: []const u8, host: ?[]const u8, snapshot_payload: []const u8, identity: @import("../mux/client.zig").AttachIdentity, takeover: ?*Pane, profile: ?*const @import("../config.zig").Profile, lease: Lease) !void {
+pub fn attachMuxPrepared(self: *Window, conn_in: mux_client.Conn, name: []const u8, host: ?[]const u8, snapshot_payload: []const u8, identity: mux_client.AttachIdentity, takeover: ?*Pane, profile: ?*const @import("../config.zig").Profile, lease: Lease) !void {
     _ = try attachMuxPreparedMode(self, conn_in, name, host, snapshot_payload, identity, takeover, profile, lease, false);
 }
 
@@ -919,12 +842,12 @@ pub const PreparedTab = struct {
 
 /// Finish an off-thread attach in a new selected tab, including app sessions
 /// that ordinary app-view policy would otherwise keep tabless.
-pub fn attachMuxPreparedTab(self: *Window, conn_in: @import("../mux/client.zig").Conn, name: []const u8, host: ?[]const u8, snapshot_payload: []const u8, identity: @import("../mux/client.zig").AttachIdentity, lease: Lease) !PreparedTab {
+pub fn attachMuxPreparedTab(self: *Window, conn_in: mux_client.Conn, name: []const u8, host: ?[]const u8, snapshot_payload: []const u8, identity: mux_client.AttachIdentity, lease: Lease) !PreparedTab {
     return (try attachMuxPreparedMode(self, conn_in, name, host, snapshot_payload, identity, null, null, lease, true)) orelse
         error.TabPlacementFailed;
 }
 
-fn attachMuxPreparedMode(self: *Window, conn_in: @import("../mux/client.zig").Conn, name: []const u8, host: ?[]const u8, snapshot_payload: []const u8, identity: @import("../mux/client.zig").AttachIdentity, takeover: ?*Pane, profile: ?*const @import("../config.zig").Profile, lease: Lease, force_tab: bool) !?PreparedTab {
+fn attachMuxPreparedMode(self: *Window, conn_in: mux_client.Conn, name: []const u8, host: ?[]const u8, snapshot_payload: []const u8, identity: mux_client.AttachIdentity, takeover: ?*Pane, profile: ?*const @import("../config.zig").Profile, lease: Lease, force_tab: bool) !?PreparedTab {
     var conn = conn_in;
 
     // App sessions in window view mode attach TABLESS (their
@@ -1099,20 +1022,26 @@ test "pane registration publishes neither pointer when terminal reserve fails" {
 
 /// Runs a session attach's transport handshake off the main loop and resolves its target IDs again at handback.
 pub const AttachJob = struct {
+    /// Owns every string below.
+    arena: std.heap.ArenaAllocator,
     /// Process-global identity, resolved on the main thread at handback so a
     /// window closed while SSH was connecting never leaves a dangling pointer.
     win_id: u32,
-    host: ?[]u8,
-    session: []u8,
-    origin_id: []u8,
+    host: ?[]const u8,
+    session: []const u8,
+    origin_id: []const u8,
     lease: Lease,
     placement: Placement,
+    /// Start the session first: a restart ended the one of that name.
+    fresh: ?FreshShell = null,
     /// Idle connection to the daemon taken at submit time; a fresh dial
     /// follows when it is absent or has died between polls.
     reuse: ?mux_client.Conn = null,
     conn: ?mux_client.Conn = null,
     snapshot: ?mux_client.Conn.OwnedFrame = null,
     identity: mux_client.AttachIdentity = .{},
+    /// The pane `finish` made; null for an app that shows only its windows.
+    pane_id: ?u32 = null,
     /// Why the handshake failed, copied out WHILE the connection is still
     /// alive: `threadMain` deinits it before the `g_idle_add` handback, so
     /// by the time `on_ready` runs there is no `conn.lastErr()` left to ask.
@@ -1121,8 +1050,8 @@ pub const AttachJob = struct {
     on_ready: *const fn (ctx: ?*anyopaque, job: *AttachJob) void,
     ctx: ?*anyopaque,
 
-    const mux_client = @import("../mux/client.zig");
     const mux_cli = @import("../ipc/mux_cli.zig");
+    const gpa = std.heap.c_allocator;
 
     pub const Placement = union(enum) {
         policy,
@@ -1131,52 +1060,27 @@ pub const AttachJob = struct {
         takeover: u32,
     };
 
-    /// Spawn the job. Returns false (nothing scheduled, `on_ready`
-    /// never called) when the worker could not be created.
-    pub fn start(
-        win: *Window,
+    pub const Request = struct {
         host: ?[]const u8,
         session: []const u8,
-        origin_id: []const u8,
-        lease: Lease,
-        placement: Placement,
-        reuse: ?mux_client.Conn,
+        origin_id: []const u8 = "",
+        lease: Lease = .default,
+        placement: Placement = .policy,
+        fresh: ?FreshShell = null,
+        /// Taken over once the job runs.
+        reuse: ?mux_client.Conn = null,
+    };
+
+    /// Spawn the job. Returns false (nothing scheduled, `on_ready`
+    /// never called, `reuse` still the caller's) when the worker could
+    /// not be created.
+    pub fn start(
+        win: *Window,
+        req: Request,
         on_ready: *const fn (ctx: ?*anyopaque, job: *AttachJob) void,
         ctx: ?*anyopaque,
     ) bool {
-        const allocator = std.heap.c_allocator;
-        const job = allocator.create(AttachJob) catch return false;
-        const session_owned = allocator.dupe(u8, session) catch {
-            allocator.destroy(job);
-            return false;
-        };
-        const origin_owned = allocator.dupe(u8, origin_id) catch {
-            allocator.free(session_owned);
-            allocator.destroy(job);
-            return false;
-        };
-        job.* = .{
-            .win_id = win.id,
-            .host = null,
-            .session = session_owned,
-            .origin_id = origin_owned,
-            .lease = lease,
-            .placement = placement,
-            .reuse = reuse,
-            .on_ready = on_ready,
-            .ctx = ctx,
-        };
-        // A failed start leaves `reuse` with the CALLER, which deinits it
-        // on the false return. Clearing it first is what keeps
-        // `job.destroy()` from closing the same fd and freeing the same
-        // buffers a second time: `Conn.deinit` nulls only this copy's fd.
-        if (host) |h| {
-            job.host = allocator.dupe(u8, h) catch {
-                job.reuse = null;
-                job.destroy();
-                return false;
-            };
-        }
+        const job = create(win, req, on_ready, ctx) catch return false;
         const thread = std.Thread.spawn(.{}, threadMain, .{job}) catch {
             job.reuse = null;
             job.destroy();
@@ -1186,18 +1090,48 @@ pub const AttachJob = struct {
         return true;
     }
 
+    fn create(win: *Window, req: Request, on_ready: *const fn (ctx: ?*anyopaque, job: *AttachJob) void, ctx: ?*anyopaque) error{OutOfMemory}!*AttachJob {
+        const job = try gpa.create(AttachJob);
+        errdefer gpa.destroy(job);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const host = if (req.host) |h| try a.dupe(u8, h) else null;
+        const session = try a.dupe(u8, req.session);
+        const origin_id = try a.dupe(u8, req.origin_id);
+        const fresh = if (req.fresh) |f| try f.clone(a) else null;
+        job.* = .{
+            .arena = arena,
+            .win_id = win.id,
+            .host = host,
+            .session = session,
+            .origin_id = origin_id,
+            .lease = req.lease,
+            .placement = req.placement,
+            .fresh = fresh,
+            .reuse = req.reuse,
+            .on_ready = on_ready,
+            .ctx = ctx,
+        };
+        return job;
+    }
+
     fn destroy(self: *AttachJob) void {
-        const allocator = std.heap.c_allocator;
         if (self.reuse) |*conn| conn.deinit();
         if (self.conn) |*conn| conn.deinit();
-        if (self.snapshot) |snapshot| snapshot.deinit(allocator);
-        if (self.host) |host| allocator.free(host);
-        allocator.free(self.session);
-        allocator.free(self.origin_id);
-        allocator.destroy(self);
+        if (self.snapshot) |snapshot| snapshot.deinit(gpa);
+        self.arena.deinit();
+        gpa.destroy(self);
     }
 
     fn attachOn(self: *AttachJob, conn: *mux_client.Conn) bool {
+        if (self.fresh) |*fresh| {
+            fresh.spawnOn(conn, self.host != null) catch |err| {
+                // Somebody was first: it runs, and that is what was asked.
+                if (std.mem.indexOf(u8, conn.lastErr(), "already exists") == null) return self.noteFailure(conn, err);
+            };
+            self.fresh = null;
+        }
         conn.sendAttach(self.session, (mux_client.AttachOptions{
             .kind = "gui",
             .origin_id = self.origin_id,
@@ -1294,55 +1228,26 @@ pub const AttachJob = struct {
     /// `on_ready` only). Consumes the connection either way.
     pub fn finish(self: *AttachJob) bool {
         if (!self.ready()) return false;
-        const snapshot = self.snapshot.?;
-        switch (self.placement) {
-            .policy => {
-                const win = self.targetWindow() orelse return false;
-                const conn = self.conn.?;
-                self.conn = null;
-                attachMuxPrepared(
-                    win,
-                    conn,
-                    self.session,
-                    if (self.host) |host| host else null,
-                    snapshot.payload,
-                    self.identity,
-                    null,
-                    null,
-                    self.lease,
-                ) catch return false;
-            },
-            .tab => {
-                const win = self.targetWindow() orelse return false;
-                const conn = self.conn.?;
-                self.conn = null;
-                _ = attachMuxPreparedTab(
-                    win,
-                    conn,
-                    self.session,
-                    if (self.host) |host| host else null,
-                    snapshot.payload,
-                    self.identity,
-                    self.lease,
-                ) catch return false;
-            },
-            .takeover => |pane_id| {
-                const ref = Window.windowForPane(application(), pane_id) orelse return false;
-                const conn = self.conn.?;
-                self.conn = null;
-                attachMuxPrepared(
-                    ref.win,
-                    conn,
-                    self.session,
-                    if (self.host) |host| host else null,
-                    snapshot.payload,
-                    self.identity,
-                    ref.pane,
-                    null,
-                    self.lease,
-                ) catch return false;
-            },
-        }
+        const takeover: ?Window.PaneRef = switch (self.placement) {
+            .takeover => |pane_id| Window.windowForPane(application(), pane_id) orelse return false,
+            .policy, .tab => null,
+        };
+        const win = if (takeover) |ref| ref.win else self.targetWindow() orelse return false;
+        const conn = self.conn.?;
+        self.conn = null;
+        const made = attachMuxPreparedMode(
+            win,
+            conn,
+            self.session,
+            self.host,
+            self.snapshot.?.payload,
+            self.identity,
+            if (takeover) |ref| ref.pane else null,
+            null,
+            self.lease,
+            self.placement == .tab,
+        ) catch return false;
+        if (made) |tab| self.pane_id = tab.pane.id;
         return true;
     }
 

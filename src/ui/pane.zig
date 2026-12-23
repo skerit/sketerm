@@ -782,7 +782,7 @@ pub const Pane = struct {
         if (self.menu_link_uri) |uri| self.allocator.free(uri);
         if (self.titlebar_text) |t| self.allocator.free(t);
         if (self.face_title) |t| self.allocator.free(t);
-        self.setUnrestoredMux("", "");
+        self.setUnrestoredMux("", "", "");
         self.freeSpawnArgv();
         self.allocator.destroy(self);
     }
@@ -1260,20 +1260,25 @@ pub const Pane = struct {
         self.spawn_argv = out;
     }
 
-    pub const UnrestoredMux = struct { session: []u8, host: []u8 };
+    pub const UnrestoredMux = struct { session: []u8, host: []u8, cwd: []u8 };
 
     /// Remember (or with an empty `session` forget) the saved session a
-    /// restore has yet to bring back into this pane.
-    pub fn setUnrestoredMux(self: *Pane, session: []const u8, host: []const u8) void {
+    /// restore has yet to bring back into this pane, and its folder there.
+    pub fn setUnrestoredMux(self: *Pane, session: []const u8, host: []const u8, cwd: []const u8) void {
         if (self.unrestored_mux) |old| {
             self.allocator.free(old.session);
             self.allocator.free(old.host);
+            self.allocator.free(old.cwd);
             self.unrestored_mux = null;
         }
         if (session.len == 0) return;
         const s = self.allocator.dupe(u8, session) catch return;
         const h = self.allocator.dupe(u8, host) catch return self.allocator.free(s);
-        self.unrestored_mux = .{ .session = s, .host = h };
+        const d = self.allocator.dupe(u8, cwd) catch {
+            self.allocator.free(s);
+            return self.allocator.free(h);
+        };
+        self.unrestored_mux = .{ .session = s, .host = h, .cwd = d };
     }
 
     pub fn widget(self: *Pane) *c.GtkWidget {

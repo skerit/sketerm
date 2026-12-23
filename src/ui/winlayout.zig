@@ -285,7 +285,7 @@ pub fn buildTreeWidget(self: *Window, tree: @import("../layout.zig").Tree, node_
                 .profile = profile,
             });
             pane.setSpawnArgv(argv_buf);
-            pane.setUnrestoredMux(p.mux_session, p.mux_host);
+            pane.setUnrestoredMux(p.mux_session, p.mux_host, p.cwd);
             // Restore extras the base factory doesn't cover: per-pane
             // font-size override + explicit shader preset/clear.
             if (p.font_size != null)
@@ -717,7 +717,7 @@ pub fn paneSpec(self: *Window, arena: std.mem.Allocator, p: *Pane) !layout_mod.P
             // OSC 7 cwd if the shell reported it, else "/". (The shell
             // runs under the mux daemon now — there's no local pid to
             // resolve /proc against; the daemon-side cwd rides `list`.)
-            const cwd: []const u8 = if (p.terminal.cwd) |reported|
+            var cwd: []const u8 = if (p.terminal.cwd) |reported|
                 try arena.dupe(u8, reported)
             else
                 try arena.dupe(u8, "/");
@@ -774,6 +774,8 @@ pub fn paneSpec(self: *Window, arena: std.mem.Allocator, p: *Pane) !layout_mod.P
                 if (p.unrestored_mux) |saved| {
                     mux_session = try arena.dupe(u8, saved.session);
                     mux_host = try arena.dupe(u8, saved.host);
+                    // The folder it was in, not the stand-in's.
+                    if (saved.cwd.len > 0) cwd = try arena.dupe(u8, saved.cwd);
                 }
             }
             // Browser face: persist the internal tab paths so a

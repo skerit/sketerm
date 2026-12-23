@@ -1812,7 +1812,14 @@ pub const Watcher = struct {
                 }
             }
         } else reuse = takeIdle(attach_host);
-        if (!muxtabs.AttachJob.start(self.win, attach_host, session, target.s.origin_id, lease, .tab, reuse, onAttachReady, @ptrCast(self))) {
+        if (!muxtabs.AttachJob.start(self.win, .{
+            .host = attach_host,
+            .session = session,
+            .origin_id = target.s.origin_id,
+            .lease = lease,
+            .placement = .tab,
+            .reuse = reuse,
+        }, onAttachReady, @ptrCast(self))) {
             if (reuse) |*conn| conn.deinit();
             return;
         }
