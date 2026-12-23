@@ -176,11 +176,13 @@ Dead keys are covered end to end (`deadKeyStage`), using
 
 ## Benchmarks and tools
 
-Report-only, never gating:
+Report-only, except that `bench-editor` fails when opening a long note, a key
+in it or a page of it costs many times what it should:
 
 ```bash
 zig build bench-parser        # parser microbenchmark
-zig build bench-editor        # rope / document, large files
+zig build bench-editor        # 95 long notes (colours, layout, memory), then rope / document on huge files
+zig build bench-editor -- --notes [FILE...]   # the notes alone, or these files instead
 zig build bench-cell-upload   # cell upload, GL isolated from GTK
 zig build replay -- cap.bin [cols rows]   # PTY bytes -> Screen dump
 ```

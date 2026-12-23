@@ -580,17 +580,18 @@ pub fn build(b: *std.Build) void {
     const bench_step = b.step("bench-parser", "Parser microbenchmark");
     bench_step.dependOn(&bench_run.step);
 
-    // Editor text-core benchmark — `zig build bench-editor [-- --quick]`.
-    // Core dependency set only: the rope/document/unicode core is GTK-free
-    // and must stay that way, so this target links what `sketerm-mux` does.
+    // Editor benchmark — `zig build bench-editor [-- --quick | --notes FILE...]`.
+    // The text core plus colours and line layout, which need Tree-sitter and
+    // the font libraries; nothing here opens a window or a GL context.
     const bench_ed_mod = b.createModule(.{
         .root_source_file = b.path("src/bench_editor.zig"),
         .target = target,
         .optimize = Optimize.ReleaseFast,
         .link_libc = true,
     });
-    configureCoreDeps(b, bench_ed_mod, core_cbindings_mod);
-    bench_ed_mod.addImport("build_options", noglib_opts_mod);
+    configureSysDeps(b, bench_ed_mod, cbindings_mod);
+    bench_ed_mod.addImport("build_options", glib_opts_mod);
+    addTreeSitter(b, bench_ed_mod, tree_sitter);
     addVideo(b, bench_ed_mod); // runtime-loaded video codec shims (no-op without -Dvideo)
     const bench_ed = b.addExecutable(.{
         .name = "sketerm-bench-editor",
@@ -599,7 +600,7 @@ pub fn build(b: *std.Build) void {
     });
     const bench_ed_run = b.addRunArtifact(bench_ed);
     compat.passthruArgs(bench_ed_run);
-    const bench_ed_step = b.step("bench-editor", "Editor rope/document large-file benchmark");
+    const bench_ed_step = b.step("bench-editor", "Editor benchmark: rope and document on huge files, colours and layout on 95 long notes");
     bench_ed_step.dependOn(&bench_ed_run.step);
 
     // Image preview transport benchmark — `zig build bench-preview -- <image>...`.

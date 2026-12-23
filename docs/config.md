@@ -770,7 +770,7 @@ editor *font* is per-profile.
 | `editor_smart_backspace` | bool | `true` | Backspace in a line's leading spaces retreats one tab stop. |
 | `editor_line_numbers` | bool | `true` | |
 | `editor_highlight_current_line` | bool | `true` | |
-| `editor_syntax` | bool | `true` | Tree-sitter highlighting. |
+| `editor_syntax` | bool | `true` | Syntax colours, and the folds and outline that go with them. |
 | `editor_bracket_match` | bool | `true` | |
 | `editor_folding` | bool | `true` | |
 | `editor_fold_indent_fallback` | bool | `true` | Folds for files with no syntax tree: bracket pairs (strings and comments skipped) for brace languages, indentation otherwise. Off means such files have no folds. |
