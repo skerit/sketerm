@@ -20,13 +20,13 @@ const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
 const model = @import("../editor_app.zig");
 const paths = @import("../filebrowser/paths.zig");
-const Config = @import("../config.zig").Config;
+const input = @import("input.zig");
 const editorview = @import("editorview.zig");
 const EditorView = editorview.EditorView;
 const ETab = editorview.ETab;
 const confirm = @import("confirm.zig");
-const classicmenu = @import("browser/classicmenu.zig");
-const appmenu = @import("appmenu.zig");
+const editormenu = @import("editormenu.zig");
+const OwnSettings = @import("ownsettings.zig").OwnSettings;
 
 const EDITOR_QDATA = "sketerm-editor-window";
 
@@ -39,9 +39,9 @@ const POLL_TICKS: u32 = 200;
 pub const EditorWindow = struct {
     allocator: std.mem.Allocator,
     window: *c.GtkWidget,
-    /// The editor face reads its settings through this; the address
-    /// must stay stable, which it does (we are heap-allocated).
-    config: Config,
+    /// The editor face reads `settings.config` through a pointer; the
+    /// address stays (we are heap-allocated).
+    settings: OwnSettings,
     view: *EditorView,
 
     /// `--line N[:col]`: applied to the first document once its async
@@ -75,7 +75,6 @@ pub const EditorWindow = struct {
         allocator: std.mem.Allocator,
         app: ?*c.GtkApplication,
         req: model.Request,
-        config_path: ?[]const u8,
     ) !*EditorWindow {
         const self = try allocator.create(EditorWindow);
         errdefer allocator.destroy(self);
@@ -85,12 +84,16 @@ pub const EditorWindow = struct {
         self.* = .{
             .allocator = allocator,
             .window = window,
-            .config = Config.loadWithOverride(allocator, config_path),
+            .settings = OwnSettings.load(allocator, window, .{
+                .ctx = @ptrCast(self),
+                .changed = &onSettingsChanged,
+                .say = &onSettingsSay,
+            }),
             .view = undefined,
         };
-        errdefer self.config.deinit();
+        errdefer self.settings.deinit();
 
-        self.view = try EditorView.attachStandalone(allocator, &self.config);
+        self.view = try EditorView.attachStandalone(allocator, &self.settings.config);
         self.view.on_changed = &onViewChanged;
         self.view.changed_ctx = @ptrCast(self);
 
@@ -193,29 +196,28 @@ pub const EditorWindow = struct {
         _ = c.g_signal_connect_data(save_as_button, "clicked", @ptrCast(&onSaveAs), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
     }
 
-    /// The document verbs that have no header button of their own,
-    /// plus the suite's shared Help tail.
     fn onBurgerClicked(btn: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(EditorWindow, user);
         if (self.destroyed) return;
-        const anchor: *c.GtkWidget = @ptrCast(@alignCast(btn));
-        const root = classicmenu.Root.create(self.allocator) orelse return;
-        const m = root.top();
-        const has_doc = self.view.active != null;
-        m.itemIcon("Find…", .{ .name = "edit-find-symbolic" }, &onFind, @ptrCast(self));
-        m.itemIcon("Find and Replace…", .{ .name = "edit-find-replace-symbolic" }, &onReplace, @ptrCast(self));
-        m.itemIconEnabled("Toggle Soft Wrap", .{ .name = "format-justify-left-symbolic" }, has_doc, &onWrap, @ptrCast(self));
-        const doc = m.section();
-        // Only a SAVED document has a path to show or reveal.
-        const has_path = if (self.view.active) |t| t.spec != null else false;
-        doc.itemIconEnabled("Show in Sketerm Files", .{ .name = "folder-open-symbolic" }, has_path, &onReveal, @ptrCast(self));
-        doc.itemIconEnabled("Close Document", .{ .name = "window-close-symbolic" }, has_doc, &onCloseDocument, @ptrCast(self));
-        appmenu.appendHelp(m, self.allocator, @ptrCast(@alignCast(self.window)), .editor);
-        _ = root.popup(
-            anchor,
-            @floatFromInt(@divTrunc(c.gtk_widget_get_width(anchor), 2)),
-            @floatFromInt(c.gtk_widget_get_height(anchor)),
-        );
+        editormenu.showMain(self.view, @ptrCast(@alignCast(btn)), @ptrCast(@alignCast(self.window)), .{
+            .bindings = self.settings.bindings.items,
+            .open = &onPreferences,
+            .ctx = user,
+        });
+    }
+
+    fn onPreferences(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+        cast.userData(EditorWindow, user).settings.openPrefs(.editor);
+    }
+
+    fn onSettingsChanged(ctx: *anyopaque) void {
+        const self: *EditorWindow = @ptrCast(@alignCast(ctx));
+        self.view.syncConfig();
+    }
+
+    fn onSettingsSay(ctx: *anyopaque, text: [:0]const u8) void {
+        const self: *EditorWindow = @ptrCast(@alignCast(ctx));
+        self.view.setStatusText(text.ptr);
     }
 
     // ---- title -------------------------------------------------------
@@ -391,6 +393,7 @@ pub const EditorWindow = struct {
         if (self.destroyed) return;
         self.destroyed = true;
         self.view.on_changed = null;
+        self.settings.close();
         // The window's widgets are being finalized: the view's area
         // signals go with them and its unrealize has run, so record the
         // sever now rather than at the qdata finalize below.
@@ -415,7 +418,7 @@ pub const EditorWindow = struct {
     fn finalizeEditorWindow(user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(EditorWindow, user);
         self.view.deinit();
-        self.config.deinit();
+        self.settings.deinit();
         self.allocator.destroy(self);
     }
 
@@ -440,33 +443,6 @@ pub const EditorWindow = struct {
         if (self.view.active) |tab| self.view.saveTabAs(tab);
     }
 
-    fn onFind(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-        @import("editorfind.zig").open(cast.userData(EditorWindow, user).view, false);
-    }
-
-    fn onReplace(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-        @import("editorfind.zig").open(cast.userData(EditorWindow, user).view, true);
-    }
-
-    fn onWrap(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-        const self = cast.userData(EditorWindow, user);
-        if (self.view.active) |tab| self.view.toggleWrap(tab);
-    }
-
-    fn onCloseDocument(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-        const self = cast.userData(EditorWindow, user);
-        if (self.view.active) |tab| self.view.requestCloseTab(tab);
-    }
-
-    /// Cross-identity handoff, the Viewer's "Show in Sketerm Files"
-    /// precedent: spawn the sibling binary rather than invent IPC.
-    fn onReveal(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-        const self = cast.userData(EditorWindow, user);
-        const tab = self.view.active orelse return;
-        const spec = tab.spec orelse return;
-        _ = @import("siblingapp.zig").showInFiles(spec);
-    }
-
     // ---- keys --------------------------------------------------------
 
     fn onKey(
@@ -477,12 +453,17 @@ pub const EditorWindow = struct {
         user: ?*anyopaque,
     ) callconv(.c) c.gboolean {
         const self = cast.userData(EditorWindow, user);
-        const ctrl = (state & c.GDK_CONTROL_MASK) != 0;
-        const shift = (state & c.GDK_SHIFT_MASK) != 0;
-        if (!ctrl or shift) return 0;
+        const mods = state & input.SIGNIFICANT_MODS;
+        const lower = c.gdk_keyval_to_lower(keyval);
         // Only chords the editor face does NOT claim: everything else
         // must reach the document (this controller is in CAPTURE).
-        switch (c.gdk_keyval_to_lower(keyval)) {
+        if (self.view.matchEdBinding(keyval, lower, mods) != null) return 0;
+        if (self.settings.action(keyval, state) == .prefs_open) {
+            self.settings.openPrefs(.editor);
+            return 1;
+        }
+        if (mods != c.GDK_CONTROL_MASK) return 0;
+        switch (lower) {
             c.GDK_KEY_n => {
                 _ = self.view.newTab(null);
                 return 1;

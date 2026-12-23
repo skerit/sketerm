@@ -590,6 +590,7 @@ comptime {
     _ = @import("ui/assistants.zig");
     _ = @import("ui/palette.zig");
     _ = @import("ui/prefs.zig");
+    _ = @import("ui/ownsettings.zig");
     _ = @import("ui/panel/canary.zig");
     _ = @import("ui/panel/doc.zig");
     _ = @import("ui/panel/assets.zig");

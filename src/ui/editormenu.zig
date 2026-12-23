@@ -1,7 +1,10 @@
-//! Right-click context menu for the editor canvas — the same custom
-//! GtkPopover idiom as `ui/menu.zig` (GtkPopoverMenu cannot render
-//! per-item icons, so rows are built by hand; every heap signal
-//! context carries its allocator and a matching destroy-notify).
+//! The editor's menus: the main menu, the right-click menu of the
+//! canvas, and those of the gutter, the status line and the tab strip.
+//!
+//! The canvas menu is the same custom GtkPopover idiom as `ui/menu.zig`
+//! (GtkPopoverMenu cannot render per-item icons, so rows are built by
+//! hand; every heap signal context carries its allocator and a matching
+//! destroy-notify). The others are a `classicmenu`, built per popup.
 //!
 //! Every row that is a verb of the editor is an `editor/commands.zig`
 //! command dispatched through `EditorView.runCommand`, the same path as
@@ -19,6 +22,8 @@ const editorview = @import("editorview.zig");
 const EditorView = editorview.EditorView;
 const ETab = editorview.ETab;
 const classicmenu = @import("browser/classicmenu.zig");
+const appmenu = @import("appmenu.zig");
+const input = @import("input.zig");
 const tabhost = @import("tabhost.zig");
 const clipboard = @import("clipboard.zig");
 const siblingapp = @import("siblingapp.zig");
@@ -390,6 +395,59 @@ pub fn showGutterMenu(view: *EditorView, line: usize, x: f64, y: f64) void {
     _ = root.popupVia(@ptrCast(view.area), view.root_box, x, y);
 }
 
+// ---- the main menu -------------------------------------------------
+
+/// The menu under the burger button, the same for an editor in a
+/// terminal window and in a window of its own: what has no button there,
+/// then Preferences and Help.
+pub fn showMain(view: *EditorView, anchor: *c.GtkWidget, parent: *c.GtkWindow, prefs: appmenu.Prefs) void {
+    const root = classicmenu.Root.create(view.allocator) orelse return;
+    const m = root.top();
+    const doc = view.active;
+    commandRow(m, view, .find, .{ .label = "Find\u{2026}", .icon = .{ .name = "edit-find-symbolic" }, .enabled = doc != null });
+    commandRow(m, view, .replace, .{ .label = "Find and Replace\u{2026}", .icon = .{ .name = "edit-find-replace-symbolic" }, .enabled = doc != null });
+    commandRow(m, view, .toggle_wrap, .{ .label = "Soft Wrap", .checked = if (doc) |tab| tab.wrap else false, .enabled = doc != null });
+
+    const file = m.section();
+    if (doc) |tab| if (TabCtx.make(root, view, tab)) |cx| {
+        // Where `onReveal` shows it.
+        const label = if (view.ownerWindow() == null) "Show in Sketerm Files" else "Reveal in File Browser";
+        file.itemIconEnabled(label, .{ .name = "folder-open-symbolic" }, tab.spec != null, &onReveal, @ptrCast(cx));
+    };
+    commandRow(file, view, .close_tab, .{ .label = "Close Document", .icon = .{ .name = "window-close-symbolic" }, .enabled = doc != null });
+
+    appmenu.appendTail(m.section(), view.allocator, parent, .editor, prefs);
+    _ = appmenu.popupUnder(root, anchor);
+}
+
+/// A row that runs `action`, with the key in force for it.
+fn commandRow(m: classicmenu.Menu, view: *EditorView, action: ecmd.Command, spec: classicmenu.Menu.Row) void {
+    const ctx = CommandCtx.make(m.root, view, action) orelse return;
+    const key = if (view.keys.chordOf(action)) |chord| input.accelLabel(view.allocator, chord.keyval, chord.mods) else null;
+    defer if (key) |k| view.allocator.free(k);
+    var full = spec;
+    full.key = if (key) |k| k.ptr else null;
+    m.row(full, &onCommandRow, @ptrCast(ctx));
+}
+
+const CommandCtx = struct {
+    allocator: std.mem.Allocator,
+    view: *EditorView,
+    action: ecmd.Command,
+
+    fn make(root: *classicmenu.Root, view: *EditorView, action: ecmd.Command) ?*CommandCtx {
+        const ctx = view.allocator.create(CommandCtx) catch return null;
+        ctx.* = .{ .allocator = view.allocator, .view = view, .action = action };
+        root.own(cast.destroyCtx(CommandCtx), @ptrCast(ctx));
+        return ctx;
+    }
+};
+
+fn onCommandRow(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(CommandCtx, user);
+    ctx.view.menuAction(ctx.action);
+}
+
 // ---- the status line ----------------------------------------------
 //
 // The one-line summary under the canvas. Its menu offers exactly what
@@ -401,24 +459,6 @@ pub fn showGutterMenu(view: *EditorView, line: usize, x: f64, y: f64) void {
 // re-encoding path to put behind a line-ending row — a menu that
 // exists to not be empty is worse than no menu.
 
-const StatusCtx = struct {
-    allocator: std.mem.Allocator,
-    view: *EditorView,
-    action: ecmd.Command,
-
-    fn make(root: *classicmenu.Root, view: *EditorView, action: ecmd.Command) ?*StatusCtx {
-        const ctx = view.allocator.create(StatusCtx) catch return null;
-        ctx.* = .{ .allocator = view.allocator, .view = view, .action = action };
-        root.own(cast.destroyCtx(StatusCtx), @ptrCast(ctx));
-        return ctx;
-    }
-};
-
-fn onStatusRow(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const ctx = cast.userData(StatusCtx, user);
-    ctx.view.menuAction(ctx.action);
-}
-
 fn statusRow(
     m: classicmenu.Menu,
     root: *classicmenu.Root,
@@ -428,8 +468,8 @@ fn statusRow(
     enabled: bool,
     action: ecmd.Command,
 ) void {
-    const ctx = StatusCtx.make(root, view, action) orelse return;
-    m.itemIconEnabled(label, .{ .name = icon }, enabled, &onStatusRow, @ptrCast(ctx));
+    const ctx = CommandCtx.make(root, view, action) orelse return;
+    m.itemIconEnabled(label, .{ .name = icon }, enabled, &onCommandRow, @ptrCast(ctx));
 }
 
 /// Right-click on the status label. Nothing pops when there is no
@@ -439,8 +479,8 @@ pub fn showStatusMenu(view: *EditorView, x: f64, y: f64) void {
     const root = classicmenu.Root.create(view.allocator) orelse return;
     const m = root.top();
 
-    if (StatusCtx.make(root, view, .toggle_wrap)) |cx| {
-        m.check("Soft Wrap", st.wrap, &onStatusRow, @ptrCast(cx));
+    if (CommandCtx.make(root, view, .toggle_wrap)) |cx| {
+        m.check("Soft Wrap", st.wrap, &onCommandRow, @ptrCast(cx));
     }
     statusRow(m, root, view, "Go to Line\u{2026}", "go-jump-symbolic", true, .goto_line);
 

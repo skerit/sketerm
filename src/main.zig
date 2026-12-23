@@ -1141,7 +1141,7 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
                 return;
             }
         }
-        _ = EditorWindow.open(g_app.allocator, app, req, g_app.config_path) catch |err|
+        _ = EditorWindow.open(g_app.allocator, app, req) catch |err|
             std.debug.print("sketerm: editor window failed: {s}\n", .{@errorName(err)});
         return;
     }

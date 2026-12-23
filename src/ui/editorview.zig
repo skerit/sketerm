@@ -974,6 +974,7 @@ pub const EditorView = struct {
         if (!self.git_gutter) {
             for (self.tabs.items) |t| t.git.clear();
         } else if (self.active) |t| editorproj.refreshGit(self, t);
+        self.updateStatus();
         self.queueRender();
     }
 
@@ -2009,8 +2010,9 @@ pub const EditorView = struct {
     fn buildUi(self: *EditorView) void {
         const vbox = facehost.newRootBox();
 
-        // Toolbar: open/save/save-as on the left, the way back to the
-        // shell on the right. Flat icon buttons, browser-toolbar style.
+        // Toolbar: open/save/save-as on the left; on the right a second
+        // editor, the way back to the shell, and the main menu END-MOST.
+        // Flat icon buttons, browser-toolbar style.
         const bar = toolbtn.newBar();
         toolbtn.installCss(bar);
         _ = self.barButton(bar, "document-open-symbolic", "Open", "Open a file (Ctrl+O)", &onOpenClicked);
@@ -2021,6 +2023,7 @@ pub const EditorView = struct {
         c.gtk_box_append(@ptrCast(bar), spacer);
         _ = self.barButton(bar, "view-dual-symbolic", "Split", "Split into a second editor pane", &onSplitClicked);
         self.back_button = self.barButton(bar, "sketerm-terminal-symbolic", "Shell", "Show this pane's shell", &onTerminalClicked);
+        _ = self.barButton(bar, "open-menu-symbolic", "Menu", "Main Menu", &onMenuClicked);
         c.gtk_box_append(@ptrCast(vbox), bar);
         self.toolbar_box = bar;
 
@@ -3815,6 +3818,20 @@ pub const EditorView = struct {
         const self = cast.userData(EditorView, user);
         const pane = self.pane orelse return;
         pane.setEditorVisible(false);
+    }
+
+    fn onMenuClicked(btn: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
+        const self = cast.userData(EditorView, user);
+        const win = self.ownerWindow() orelse return;
+        editormenu.showMain(self, @ptrCast(@alignCast(btn)), @ptrCast(@alignCast(win.app_window)), .{
+            .bindings = win.bindings.items,
+            .open = &onPreferences,
+            .ctx = user,
+        });
+    }
+
+    fn onPreferences(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+        if (cast.userData(EditorView, user).ownerWindow()) |win| win.openPrefsAt(.editor);
     }
 
     // ---- editing entry points ----------------------------------------
