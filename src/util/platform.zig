@@ -1004,18 +1004,18 @@ test "briefOf, childrenOf and argvStartOfPid describe a child, and briefOf that 
         _ = c.kill(pid, c.SIGKILL);
         _ = c.waitpid(pid, null, 0);
     };
-    // Until the exec it still carries this test's name.
+    // Until the exec it still carries this test's name, and its new arguments come after its new name.
+    var argv_buf: [64]u8 = undefined;
     var tries: u32 = 0;
     const brief = while (tries < 500) : (tries += 1) {
         const b = briefOf(pid) orelse return error.TestUnexpectedResult;
-        if (std.mem.eql(u8, b.name(), "sleep")) break b;
+        if (std.mem.eql(u8, b.name(), "sleep") and argvStartOfPid(pid, &argv_buf) != null) break b;
         _ = c.usleep(10_000);
     } else return error.ChildNeverNamed;
     try t.expectEqual(c.getpgrp(), brief.pgrp);
     try t.expect(!brief.ended);
     try t.expect(brief.started >= (briefOf(c.getpid()) orelse return error.TestUnexpectedResult).started);
 
-    var argv_buf: [64]u8 = undefined;
     try t.expectEqualStrings("sleep\x0030\x00", argvStartOfPid(pid, &argv_buf) orelse return error.TestUnexpectedResult);
     try t.expectEqualStrings("slee", argvStartOfPid(pid, argv_buf[0..4]) orelse return error.TestUnexpectedResult);
 
