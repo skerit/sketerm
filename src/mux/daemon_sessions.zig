@@ -644,12 +644,14 @@ test "spawn preparation normalizes requests and detects live-worker name collisi
     collision_worker.name = broker_current[0..];
     collision_worker.origin_name = broker_origin[0..];
     collision_worker.dead = false;
+    collision_worker.adopting = false;
     var dead_current = "dead-taken".*;
     var dead_origin = "dead-spawned-as".*;
     var dead_worker: Worker = undefined;
     dead_worker.name = dead_current[0..];
     dead_worker.origin_name = dead_origin[0..];
     dead_worker.dead = true;
+    dead_worker.adopting = false;
     var worker_items = [_]*Worker{ &collision_worker, &dead_worker };
     broker.workers = .initBuffer(&worker_items);
     broker.workers.items.len = worker_items.len;
