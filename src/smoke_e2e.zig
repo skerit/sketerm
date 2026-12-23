@@ -12068,8 +12068,8 @@ fn inlineRenameLifetimeStage(
     if (!closeRenameFiles(app, window_child))
         return "window close did not synchronously dispose the pending inline rename";
 
-    // Closing the browser's own GtkNotebook page frees its BTab while
-    // the BrowserView remains alive.
+    // Closing one of two folder tabs frees its BTab while the
+    // BrowserView remains alive; a folder on its own has no tab.
     const tab_dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}/rename-tab", .{rt}, 0) catch
         return "inline rename tab directory path is too long";
     _ = c.mkdir(tab_dir.ptr, 0o700);
@@ -12079,17 +12079,14 @@ fn inlineRenameLifetimeStage(
     const tab_child = launchRenameFiles(app, tab_dir, "tab", "tab", wl) orelse
         return "the inline rename tab child never mapped";
     _ = app.waitVisualSettle(tab_child.win, 400, 15_000, 0.002, null);
+    app.pressKey(tab_child.win, "ctrl+t") catch return "could not open a second folder";
+    const tab = tab_child.files.control(.folder_tab, 10_000) orelse return "a second folder brought no row of tabs";
     if (!armInlineRename(app, tab_child.win, "t", "abandoned", 0.58, true))
         return "could not arm inline rename before browser-tab close";
-    const tab_win = app.winById(tab_child.win) orelse return "the inline rename tab window vanished";
-    app.click(
-        tab_child.win,
-        @as(f64, @floatFromInt(tab_win.w)) * 0.29,
-        @as(f64, @floatFromInt(tab_win.h)) * 0.258,
-        2,
-    ) catch return "could not middle-click the browser tab";
-    pumpFor(app, 800);
+    app.click(tab_child.win, tab.x, tab.y, 2) catch return "could not middle-click the browser tab";
+    const one_left = tab_child.files.controlGone(.folder_tab, 10_000);
     if (app.winById(tab_child.win) == null) return "browser-tab close killed the files window";
+    if (!one_left) return "a middle click on the folder tab did not close it";
     if (!closeRenameFiles(app, tab_child))
         return "browser-tab close did not synchronously dispose the pending inline rename";
 
