@@ -9,6 +9,8 @@
 //! closing the FIRST window leaves the others open, the remote-control
 //! socket included. The last folder of the last window ends the process.
 //!
+//! A panel that ends behind the folder leaves the folder alone.
+//!
 //! State is read back with the `browser-rows` verification command.
 //! Screenshots land in zig-out/smoke-files-*.png. Everything created here
 //! is destroyed by exact pid / session name.
@@ -114,10 +116,19 @@ fn ask(app: *appdrive.App, comptime T: type, request: []const u8) ?std.json.Pars
     return null;
 }
 
-fn folders(app: *appdrive.App, pane: u32) ?Folders {
+fn Listing(comptime T: type) type {
+    return struct { ok: bool = false, listing: T = .{} };
+}
+
+/// What the window says about the folder `pane` shows.
+fn listing(app: *appdrive.App, comptime T: type, pane: u32) ?std.json.Parsed(Listing(T)) {
     var buf: [96]u8 = undefined;
     const request = std.fmt.bufPrint(&buf, "{{\"cmd\":\"browser-rows\",\"pane\":{d}}}\n", .{pane}) catch return null;
-    const parsed = ask(app, struct { ok: bool = false, listing: Folders = .{} }, request) orelse return null;
+    return ask(app, Listing(T), request);
+}
+
+fn folders(app: *appdrive.App, pane: u32) ?Folders {
+    const parsed = listing(app, Folders, pane) orelse return null;
     defer parsed.deinit();
     return parsed.value.listing;
 }
@@ -143,7 +154,7 @@ fn reaches(app: *appdrive.App, pane: u32, what: []const u8, want: Folders) bool 
 
 const Tabs = struct {
     ok: bool = false,
-    tabs: []const struct { id: u32 = 0, window: u32 = 0, panes: []const struct { id: u32 = 0 } = &.{} } = &.{},
+    tabs: []const struct { id: u32 = 0, window: u32 = 0, title: []const u8 = "", panes: []const struct { id: u32 = 0 } = &.{} } = &.{},
 };
 
 fn tabs(app: *appdrive.App) ?std.json.Parsed(Tabs) {
@@ -245,6 +256,53 @@ fn terminalBeside(app: *appdrive.App, win: u32, pane: u32) ?[]const u8 {
     const one = tabsReach(app, 1) orelse return "Close Tab did not close the terminal";
     one.deinit();
     if (!reaches(app, pane, "terminal closed", .{ .folders = 1 })) return "the window's tab row outlived its second tab";
+    return null;
+}
+
+/// A panel that ends while the folder is in front of it leaves the
+/// folder as it was: its place in the pane, its name on the tab, the keys.
+fn panelBehind(app: *appdrive.App, win: u32, pane: u32) ?[]const u8 {
+    const height = listHeight(app, pane, true) orelse return "the folder's list";
+    const before = tabs(app) orelse return "the tab list";
+    defer before.deinit();
+
+    var buf: [256]u8 = undefined;
+    const show = std.fmt.bufPrint(&buf,
+        \\{{"cmd":"panel-show","name":"behind","target":"pane","pane":{d},"document":"{{\"root\":\"t\",\"components\":{{\"t\":{{\"type\":\"text\",\"text\":\"A panel\"}}}}}}"}}
+    ++ "\n", .{pane}) catch return "the request for a panel";
+    const panel = ask(app, struct { ok: bool = false, panel_id: u32 = 0 }, show) orelse return "the panel was refused";
+    defer panel.deinit();
+    if (listHeight(app, pane, false) == null) return "the panel did not cover the folder";
+    if (!action(app, "toggle_browser_face")) return "the toggle_browser_face action was refused";
+    if (listHeight(app, pane, true) == null) return "the folder did not come back over the panel";
+
+    const close = std.fmt.bufPrint(&buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d},\"pane\":{d}}}\n", .{ panel.value.panel_id, pane }) catch return "the request to close the panel";
+    const closed = ask(app, struct { ok: bool = false }, close) orelse return "the panel did not close";
+    closed.deinit();
+    pumpFor(app, 1000);
+    savePng(app, win, "panel-closed");
+    const left = listHeight(app, pane, true) orelse return "the folder went with the panel behind it";
+    if (left != height) return "the shell came out beside the folder";
+    const after = tabs(app) orelse return "the tab list";
+    defer after.deinit();
+    if (!std.mem.eql(u8, before.value.tabs[0].title, after.value.tabs[0].title)) return "the tab lost the folder's name";
+    app.pressKey(win, "ctrl+t") catch return "typing Ctrl+T";
+    if (!reaches(app, pane, "panel closed, Ctrl+T", .{ .folders = 2, .folder = 1, .folder_row = true })) return "the folder no longer takes keys";
+    app.pressKey(win, "ctrl+w") catch return "typing Ctrl+W";
+    if (!reaches(app, pane, "panel closed, Ctrl+W", .{ .folders = 1 })) return "Ctrl+W did not close the folder tab";
+    return null;
+}
+
+/// Wait until the folder's rows are on screen, or until none is.
+/// @return the height of their list, null when that never came.
+fn listHeight(app: *appdrive.App, pane: u32, on_screen: bool) ?f64 {
+    const t0 = clock.nowMs();
+    while (clock.nowMs() - t0 < STEP_MS) {
+        pumpFor(app, 150);
+        const parsed = listing(app, struct { page: f64 = 0, rows: []const struct {} = &.{} }, pane) orelse continue;
+        defer parsed.deinit();
+        if ((parsed.value.listing.rows.len > 0) == on_screen) return parsed.value.listing.page;
+    }
     return null;
 }
 
@@ -418,6 +476,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     if (folderTabs(app, win, pane)) |why| return fail("folder tabs: {s}", .{why});
     if (terminalBeside(app, win, pane)) |why| return fail("a terminal beside: {s}", .{why});
+    if (panelBehind(app, win, pane)) |why| return fail("a panel behind the folder: {s}", .{why});
     if (firstWindowCloses(app, win, pane)) |why| return fail("two windows: {s}", .{why});
 
     say("PASS: a tab is a folder, and every window closes on its own", .{});

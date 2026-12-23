@@ -990,6 +990,19 @@ pub const Pane = struct {
         self.focusFace();
     }
 
+    /// End a face its `detach` took off the pane. One behind another
+    /// leaves that as it is; one in front uncovers the terminal, and the
+    /// keyboard that was in it goes there: left to itself GTK looks for
+    /// the next button that takes a focus, and the shell gets no keys.
+    fn dropFace(self: *Pane, old: paneface.Slot) void {
+        if (!self.widgets_dead and self.faces.raised() != null)
+            return old.teardown(false, self.wrapper_box, null);
+        const had_keyboard = !self.widgets_dead and !self.severing_faces and old.hasFocus();
+        self.clearFaceTitle();
+        old.teardown(self.widgets_dead, self.wrapper_box, self.offload_widget);
+        if (had_keyboard) self.focusFace();
+    }
+
     /// Whether the pane's shell is one the user knows of. A file browser,
     /// a web page and an editor each come with a shell underneath: until
     /// it has been brought up once, closing the pane loses nothing with it.
@@ -1018,11 +1031,10 @@ pub const Pane = struct {
         const old = self.faces.browser.take();
         // No browser face left to return to.
         self.editor_prev_face = .terminal;
-        self.clearFaceTitle();
         // Unparenting synchronously emits sorter and selection signals that
         // still use BrowserView. Free it, and remove its mux watch, only
         // after that GTK destruction chain has completed (Slot.teardown).
-        old.teardown(self.widgets_dead, self.wrapper_box, self.offload_widget);
+        self.dropFace(old);
         // No face left to go back to.
         if (!self.widgets_dead) setBrowserBanner(self, false);
     }
@@ -1111,8 +1123,7 @@ pub const Pane = struct {
     pub fn detachEditor(self: *Pane) void {
         const old = self.faces.editor.take();
         self.editor_prev_face = .terminal;
-        self.clearFaceTitle();
-        old.teardown(self.widgets_dead, self.wrapper_box, self.offload_widget);
+        self.dropFace(old);
     }
 
     /// Attach a panel face (src/ui/panel/view.zig): the widget joins
@@ -1182,8 +1193,7 @@ pub const Pane = struct {
     /// detachEditor. Reached from `severFaces`, never from a call site.
     pub fn detachPanel(self: *Pane) void {
         const old = self.faces.panel.take();
-        self.clearFaceTitle();
-        old.teardown(self.widgets_dead, self.wrapper_box, self.offload_widget);
+        self.dropFace(old);
     }
 
     /// Attach a web face (src/ui/webface.zig): the widget joins the
@@ -1241,8 +1251,7 @@ pub const Pane = struct {
     /// detachPanel. Reached from `severFaces`, never from a call site.
     pub fn detachWeb(self: *Pane) void {
         const old = self.faces.web.take();
-        self.clearFaceTitle();
-        old.teardown(self.widgets_dead, self.wrapper_box, self.offload_widget);
+        self.dropFace(old);
     }
 
     fn onWrapperDestroy(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {

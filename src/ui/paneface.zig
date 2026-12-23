@@ -68,6 +68,14 @@ pub const Slot = struct {
         }
     }
 
+    /// Whether the keyboard is somewhere in the face.
+    pub fn hasFocus(self: *const Slot) bool {
+        const w = self.widget orelse return false;
+        const root = c.gtk_widget_get_root(w) orelse return false;
+        const focus = c.gtk_root_get_focus(root) orelse return false;
+        return focus == w or c.gtk_widget_is_ancestor(focus, w) != 0;
+    }
+
     /// Adopt `face` into the pane's wrapper box. The caller has
     /// detached any previous occupant of this slot.
     pub fn install(
@@ -136,13 +144,17 @@ pub const Faces = struct {
         };
     }
 
-    /// The raised face; null while the terminal shows.
-    pub fn raised(self: *Faces) ?*Slot {
+    /// Which face is raised; null while the terminal shows.
+    pub fn front(self: *Faces) ?Kind {
         for ([_]Kind{ .browser, .editor, .panel, .web }) |kind| {
-            const s = self.slot(kind);
-            if (s.visible()) return s;
+            if (self.slot(kind).visible()) return kind;
         }
         return null;
+    }
+
+    /// The raised face; null while the terminal shows.
+    pub fn raised(self: *Faces) ?*Slot {
+        return self.slot(self.front() orelse return null);
     }
 
     pub fn hideAllBut(self: *const Faces, keep: Kind) void {
