@@ -1,13 +1,12 @@
-//! The tail every hamburger menu in the suite ends with: Keyboard
+//! How every main menu in the suite ends: Preferences, then Keyboard
 //! Shortcuts and About.
 //!
-//! Five surfaces grow a primary menu (terminal window, file manager,
-//! web face, standalone editor, standalone viewer) and each used to
-//! answer "what version is this?" differently or not at all. The two
-//! informational surfaces live here once, and `appendHelp` puts them
-//! at the bottom of any `classicmenu` in two lines.
+//! Six surfaces have a main menu (the terminal window, the file
+//! manager, a web page, an editor in a terminal window, and the
+//! editor's and the viewer's own windows). What it ends with, and the
+//! two windows Help opens, live here once.
 //!
-//! Both surfaces are separate transient NON-MODAL toplevels, never
+//! Both windows are separate transient NON-MODAL toplevels, never
 //! attached `AdwDialog` sheets — the same rule the file browser's
 //! Preferences and About already follow (`src/ui/browser/CLAUDE.md`).
 //! That is why this builds an `AdwAboutWindow` and not the newer
@@ -20,6 +19,7 @@ const cast = @import("../util/cast.zig");
 const classicmenu = @import("browser/classicmenu.zig");
 const cssutil = @import("cssutil.zig");
 const input = @import("input.zig");
+const menu = @import("menu.zig");
 const version = @import("../version.zig");
 const build_options = @import("build_options");
 const Config = @import("../config.zig").Config;
@@ -213,6 +213,41 @@ pub fn appendHelp(
     var zbuf: [64:0]u8 = undefined;
     const about = std.fmt.bufPrintSentinel(&zbuf, "About {s}", .{identity.appName()}, 0) catch "About";
     help.itemIcon(about.ptr, .{ .name = "help-about-symbolic" }, &onAbout, @ptrCast(ctx));
+}
+/// Open a main menu below the button it belongs to.
+pub fn popupUnder(root: *classicmenu.Root, button: *c.GtkWidget) *c.GtkWidget {
+    return root.popup(
+        button,
+        @floatFromInt(@divTrunc(c.gtk_widget_get_width(button), 2)),
+        @floatFromInt(c.gtk_widget_get_height(button)),
+    );
+}
+
+/// What "Preferences…" needs from the window its menu is on.
+pub const Prefs = struct {
+    /// The keys in force there; the row shows the one for Preferences.
+    bindings: []const input.Binding,
+    open: classicmenu.Handler,
+    ctx: ?*anyopaque,
+};
+
+/// End a main menu: "Preferences…" as the last row of the section `m` is
+/// at, then Help.
+pub fn appendTail(
+    m: classicmenu.Menu,
+    allocator: std.mem.Allocator,
+    parent: ?*c.GtkWindow,
+    identity: Identity,
+    prefs: Prefs,
+) void {
+    const key = input.actionKey(allocator, prefs.bindings, .prefs_open);
+    defer if (key) |k| allocator.free(k);
+    m.row(.{
+        .label = menu.labelFor(.prefs_open),
+        .icon = .{ .name = menu.iconFor(.prefs_open) },
+        .key = if (key) |k| k.ptr else null,
+    }, prefs.open, prefs.ctx);
+    appendHelp(m, allocator, parent, identity);
 }
 
 test "appmenu: every identity names an app and an icon" {

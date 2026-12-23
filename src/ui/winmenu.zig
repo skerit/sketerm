@@ -48,6 +48,10 @@ fn row(m: classicmenu.Menu, win: *Window, comptime action: Action, enabled: bool
     );
 }
 
+fn onPreferences(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    winmod.dispatchAction(cast.userData(Window, user), .prefs_open);
+}
+
 /// Build and pop the window menu under `anchor`.
 pub fn show(win: *Window, anchor: *c.GtkWidget) void {
     const root = classicmenu.Root.create(win.allocator) orelse return;
@@ -104,18 +108,14 @@ pub fn show(win: *Window, anchor: *c.GtkWidget) void {
     row(session, win, .mux_kill, durable);
 
     const tail = m.section();
-    row(tail, win, .prefs_open, true);
-    // Sits with the shared Help section appended right below it: the
-    // tour is discoverability, not a terminal verb.
     row(tail, win, .welcome_open, true);
+    appmenu.appendTail(tail, win.allocator, @ptrCast(@alignCast(win.app_window)), .terminal, .{
+        .bindings = win.bindings.items,
+        .open = &onPreferences,
+        .ctx = @ptrCast(win),
+    });
 
-    appmenu.appendHelp(m, win.allocator, @ptrCast(@alignCast(win.app_window)), .terminal);
-
-    _ = root.popup(
-        anchor,
-        @floatFromInt(@divTrunc(c.gtk_widget_get_width(anchor), 2)),
-        @floatFromInt(c.gtk_widget_get_height(anchor)),
-    );
+    _ = appmenu.popupUnder(root, anchor);
 }
 
 /// The button itself is the anchor, so nothing has to remember it.
