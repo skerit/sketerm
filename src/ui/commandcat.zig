@@ -349,6 +349,7 @@ pub fn build(gpa: std.mem.Allocator, ctx: Context, out: *std.ArrayList(Row)) err
             .editor => {
                 for (editor_first) |cmd| try out.append(gpa, editorRow(cmd));
                 for (std.enums.values(ecmd.Command)) |cmd| {
+                    if (ecmd.needsOwnWindow(cmd)) continue;
                     if (std.mem.indexOfScalar(ecmd.Command, &editor_first, cmd) == null) try out.append(gpa, editorRow(cmd));
                 }
             },
@@ -439,7 +440,7 @@ fn loses(row: Row) bool {
             .trash, .delete, .close_tab, .close_pane, .close_window => true,
             else => false,
         },
-        .editor => row.editor_cmd == .close_tab,
+        .editor => row.editor_cmd == .close_tab or row.editor_cmd == .close_half,
         .domain => false,
     };
 }
@@ -716,9 +717,13 @@ test "a pane is offered what it shows, and nothing about the rest" {
     try t.expectEqual(Kind.editor, editor.find("Copy").?.kind);
     try t.expect(editor.has("Indent Using Tabs") and editor.has("Increase Font Size"));
     try t.expect(!editor.has("Copy Mode") and !editor.has("Copy Screen"));
+    // A pane has no halves to go to.
+    try t.expect(!editor.has("Go to Other Half"));
     var editor_rows: usize = 0;
     for (editor.rows.items) |row| editor_rows += @intFromBool(row.kind == .editor);
-    try t.expectEqual(ecmd.COMMAND_COUNT, editor_rows);
+    var own: usize = 0;
+    for (std.enums.values(ecmd.Command)) |cmd| own += @intFromBool(ecmd.needsOwnWindow(cmd));
+    try t.expectEqual(ecmd.COMMAND_COUNT, editor_rows + own);
 }
 
 test "over a file browser its own commands stand in for the window's" {

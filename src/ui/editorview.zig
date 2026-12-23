@@ -127,6 +127,7 @@ const ediff = @import("../editor/diff.zig");
 const theme_mod = @import("../editor/theme.zig");
 const tabhost_mod = @import("tabhost.zig");
 const editortabs = @import("editortabs.zig");
+const tabstrip = @import("tabstrip.zig");
 const TabHost = tabhost_mod.TabHost;
 const pane_mod = @import("pane.zig");
 const Pane = pane_mod.Pane;
@@ -946,8 +947,14 @@ pub const EditorView = struct {
     changed_ctx: ?*anyopaque = null,
     /// The other halves of this window, from whoever owns the split.
     peers: ?*const Peers = null,
+    /// The other half of the window has the keyboard, so no caret shows here.
+    behind: bool = false,
     /// Ctrl+Tab in progress.
     walk: editortabs.Walk = .{},
+    /// The canvas of this editor got the keyboard.
+    on_focus: ?*const fn (ctx: *anyopaque, view: *EditorView) void = null,
+    /// Runs a command about the halves of the window; null in a pane, which has none.
+    on_half: ?*const fn (ctx: *anyopaque, view: *EditorView, cmd: ecmd.Command) void = null,
     /// The host's hook for a moved viewport, which `on_changed` does not see.
     on_scrolled: ?*const fn (ctx: *anyopaque) void = null,
 
@@ -1918,6 +1925,13 @@ pub const EditorView = struct {
         if (self.lsp) |m| m.unparentPopups();
     }
 
+    /// This half of a window goes and the window stays: nothing of its widgets calls here any more. The caller then
+    /// takes `root_box` out of the window and calls `deinit`.
+    pub fn retire(self: *EditorView) void {
+        prepareDestroyCb(@ptrCast(self), false);
+        self.stopNoteExpiry();
+    }
+
     /// The standalone window is being destroyed. Its widgets are gone but for the canvas, when anybody still
     /// holds it: the input method does, and so does GTK while it handles the key that closed the window, and then
     /// lets go of it after this view was freed.
@@ -2187,6 +2201,7 @@ pub const EditorView = struct {
         self.tabhost.on_chosen = &hostChosenCb;
         self.tabhost.on_list = &editortabs.onList;
         self.tabhost.name_of = &editortabs.nameOf;
+        self.tabhost.on_dropped = &hostDroppedCb;
         self.tabhost.tab_menu = editormenu.tabMenuSpec();
         const nb = self.tabhost.widget();
         c.gtk_widget_set_vexpand(nb, 0);
@@ -2225,6 +2240,10 @@ pub const EditorView = struct {
         _ = c.g_signal_connect_data(drop, "drop", @ptrCast(&onFileDrop), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(area_widget, @ptrCast(drop));
 
+        const tab_drop = c.gtk_drop_target_new(tabstrip.dragType(), c.GDK_ACTION_MOVE);
+        _ = c.g_signal_connect_data(tab_drop, "drop", @ptrCast(&onTabDrop), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        c.gtk_widget_add_controller(area_widget, @ptrCast(tab_drop));
+
         const overlay = c.gtk_overlay_new();
         c.gtk_widget_set_hexpand(overlay, 1);
         c.gtk_widget_set_vexpand(overlay, 1);
@@ -2255,6 +2274,8 @@ pub const EditorView = struct {
         const hsb = c.gtk_scrollbar_new(c.GTK_ORIENTATION_HORIZONTAL, self.hadj);
         self.vscroll = vsb.?;
         self.hscroll = hsb.?;
+        // Until a line is known to be too long (`applyScrollbars`).
+        c.gtk_widget_set_visible(self.hscroll, 0);
         c.gtk_grid_attach(@ptrCast(grid), vsb, 1, 0, 1, 1);
         c.gtk_grid_attach(@ptrCast(grid), hsb, 0, 1, 1, 1);
         _ = c.g_signal_connect_data(self.vadj, "value-changed", @ptrCast(&onVAdjChanged), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
@@ -2467,15 +2488,22 @@ pub const EditorView = struct {
 
     /// Open (or focus) `spec`; `cursor` restores after the load.
     pub fn openSpec(self: *EditorView, spec: []const u8, cursor: ?usize) void {
-        if (self.openSpecRestored(spec, cursor, null, "")) |tab| self.showTab(tab);
+        if (self.openTabOf(spec)) |tab| return self.goTo(tab);
+        const before = self.active;
+        const tab = self.openSpecRestored(spec, cursor, null, "") orelse return;
+        self.showTab(tab);
+        self.dropBlank(before);
     }
 
     /// Open many files with the last one in front, as one `openSpec` after
     /// another would; the others are not read until they are shown.
     pub fn openSpecs(self: *EditorView, specs: []const []const u8) void {
         var last: ?*ETab = null;
-        for (specs) |spec| last = self.openSpecRestored(spec, null, null, "") orelse last;
-        if (last) |tab| self.showTab(tab);
+        const before = self.active;
+        for (specs) |spec| last = self.openTabOf(spec) orelse self.openSpecRestored(spec, null, null, "") orelse last;
+        const tab = last orelse return;
+        self.goTo(tab);
+        if (tab.view == self) self.dropBlank(before);
     }
 
     /// The tab of `spec`, added UNLOADED (see `ETab.unloaded`) when there is
@@ -2686,7 +2714,160 @@ pub const EditorView = struct {
             self.allocator.free(entry.spec);
             self.allocator.free(entry.project);
         }
-        if (self.openSpecRestored(entry.spec, entry.cursor, entry.top_line, entry.project)) |tab| self.showTab(tab);
+        if (self.openTabOf(entry.spec) orelse self.openSpecRestored(entry.spec, entry.cursor, entry.top_line, entry.project)) |tab| self.goTo(tab);
+    }
+
+    // ---- two halves ---------------------------------------------------
+    //
+    // A document is open in ONE half: opening it from the other goes there.
+
+    /// The tab of `spec` in this window, in whichever half.
+    pub fn openTabOf(self: *EditorView, spec: []const u8) ?*ETab {
+        if (self.tabForSpec(spec)) |t| return t;
+        var views: [8]*EditorView = undefined;
+        for (views[0..self.siblings(&views)]) |v| {
+            if (v.tabForSpec(spec)) |t| return t;
+        }
+        return null;
+    }
+
+    /// Show `tab`; when it is in the other half the keyboard goes there.
+    pub fn goTo(self: *EditorView, tab: *ETab) void {
+        tab.view.showTab(tab);
+        if (tab.view != self) _ = c.gtk_widget_grab_focus(@ptrCast(tab.view.area));
+    }
+
+    /// The empty note a window or a half starts with makes room for the first document opened from it.
+    fn dropBlank(self: *EditorView, tab_or_null: ?*ETab) void {
+        const tab = tab_or_null orelse return;
+        if (tab.spec != null or tab.isDirty() or tab.doc.rope.len() > 0 or tab == self.active) return;
+        self.closeTabForce(tab);
+    }
+
+    /// Take `tab` off this editor as it is, for `takeIn` of another one. False while a save is under way, whose
+    /// answer would find nobody. Shows no other tab in its place (`showLast`).
+    pub fn letGo(self: *EditorView, tab: *ETab) bool {
+        if (tab.saving_state != null) return false;
+        if (tab.io_gen != 0) {
+            tab.io_gen = 0;
+            if (tab.keep_active) {
+                // A reload of a text that is there: the next look at the disk asks again.
+                tab.loading = false;
+                tab.keep_active = false;
+            } else {
+                // The other editor starts the load anew when it shows the tab.
+                tab.unloaded = true;
+            }
+        }
+        self.failDeferredEdits(tab.id, "the document moved to the other half");
+        if (self.lsp) |m| m.detachTab(tab);
+        for (self.tabs.items, 0..) |t, i| if (t == tab) {
+            _ = self.tabs.orderedRemove(i);
+            break;
+        };
+        // Everything below names this editor: its font, its accessible canvas, its projects.
+        self.dropHighlighter(tab);
+        tab.doc.clearObservers();
+        tab.clearMatches();
+        var root_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
+        if (tab.project) |p| if (tab.restored_project == null) {
+            tab.restored_project = self.allocator.dupe(u8, p.rootSpec(&root_buf)) catch null;
+        };
+        self.projects.release(tab.project);
+        tab.project = null;
+        tab.proj_gen = 0;
+        tab.git_gen = 0;
+        tab.git.refreshing = false;
+        if (self.active == tab) self.active = null;
+        self.tabhost.removePage(tab.page);
+        self.updateStatus();
+        self.queueRender();
+        return true;
+    }
+
+    /// With nothing in front, the document used last comes there.
+    pub fn showLast(self: *EditorView) void {
+        if (self.active == null) if (editortabs.lastUsed(self, null)) |t| self.showTab(t);
+    }
+
+    /// Put a tab another editor let go of at `index` of this row. Its text, undo steps, carets and unsaved state
+    /// are untouched. Shows nothing. On failure the tab is closed, its unsaved text kept in the journal.
+    pub fn takeIn(self: *EditorView, tab: *ETab, index: usize) bool {
+        tab.view = self;
+        const page = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0).?;
+        const added = blk: {
+            self.tabs.ensureUnusedCapacity(self.allocator, 1) catch break :blk null;
+            break :blk self.tabhost.addPage(page, tab.title());
+        };
+        const handle = added orelse {
+            self.closing_keeps = true;
+            defer self.closing_keeps = false;
+            tab.destroy();
+            return false;
+        };
+        tab.page = page;
+        tab.handle = handle;
+        editortabs.addTip(handle);
+        handle.setDirty(tab.isDirty());
+        self.tabs.appendAssumeCapacity(tab);
+        if (self.tabhost.strip) |*strip| strip.move(page, index);
+
+        tab.layout.deinit();
+        tab.layout = Layout.init(self.allocator, &self.book);
+        tab.layout.tab_cols = tab.language.indent.tab_width;
+        tab.layout.wrap_words = self.wrap_words;
+        tab.layout.theme = self.theme;
+        tab.rows_lines = 0;
+        tab.max_width = 0;
+        tab.folds_valid = false;
+        tab.fm_valid = false;
+        tab.br_valid = false;
+        tab.outline_rev = 0;
+        self.installDocObservers(tab);
+        if (!tab.unloaded) {
+            self.applyWrapWidth(tab);
+            self.ensureHighlighter(tab);
+            self.attachLsp(tab);
+        }
+        editorjournal.onMoved(tab);
+        return true;
+    }
+
+    /// A tab of another row was dropped on this one.
+    fn hostDroppedCb(ctx: ?*anyopaque, from: *TabHost, page: *c.GtkWidget, index: usize) void {
+        const self = cast.userData(EditorView, ctx);
+        self.takeDropped(from, page, index);
+    }
+
+    fn takeDropped(self: *EditorView, from: *TabHost, page: *c.GtkWidget, index: usize) void {
+        const other = cast.userData(EditorView, from.ctx);
+        const tab = other.findTabByPage(page) orelse return;
+        if (!moveTab(other, tab, self, index)) return;
+        _ = c.gtk_widget_grab_focus(@ptrCast(self.area));
+    }
+
+    /// Move a document between two editors of this program and show it there.
+    pub fn moveTab(from: *EditorView, tab: *ETab, to: *EditorView, index: usize) bool {
+        if (!from.letGo(tab)) {
+            from.setStatusText("This document is being saved. Try again in a moment.");
+            return false;
+        }
+        from.showLast();
+        if (!to.takeIn(tab, index)) return false;
+        to.showTab(tab);
+        // A pane without documents goes back to what it showed before.
+        if (from.tabs.items.len == 0) if (from.pane) |p| p.setEditorVisible(false);
+        return true;
+    }
+
+    /// A tab dropped on the text itself goes behind the one in front.
+    fn onTabDrop(_: *c.GtkDropTarget, _: [*c]const c.GValue, _: f64, _: f64, user: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = cast.userData(EditorView, user);
+        const d = tabstrip.takeDragged() orelse return 0;
+        if (d.host == &self.tabhost) return 0;
+        const at = if (self.active) |t| (self.tabhost.pageIndex(t.page) orelse 0) + 1 else 0;
+        self.takeDropped(d.host, d.page, at);
+        return 1;
     }
 
     pub fn closeTabForce(self: *EditorView, tab: *ETab) void {
@@ -2899,8 +3080,14 @@ pub const EditorView = struct {
             if (t.loading) t.want_pos = place else self.applyWantPos(t, place);
             return;
         }
+        if (self.openTabOf(spec)) |t| {
+            self.goTo(t);
+            return t.view.openSpecAt(spec, place);
+        }
+        const before = self.active;
         const tab = self.newTab(spec) orelse return;
         tab.want_pos = place;
+        self.dropBlank(before);
     }
 
     /// Put the caret at `place`.
@@ -3173,7 +3360,7 @@ pub const EditorView = struct {
             .show_line_numbers = self.line_numbers,
             .show_fold_column = self.folding,
             .highlight_current_line = self.highlight_current_line,
-            .caret_on = self.caret_on or self.typing_hold,
+            .caret_on = !self.behind and (self.caret_on or self.typing_hold),
         };
         var frame = editor_pass.Frame{
             .layout = &tab.layout,
@@ -3768,6 +3955,7 @@ pub const EditorView = struct {
         // activation: GTK drops widget focus while the window is not
         // active).
         self.checkDisk();
+        if (self.on_focus) |cb| cb(self.changed_ctx orelse undefined, self);
         if (self.active) |tab| if (!self.walk.on()) {
             tab.last_used = nextUse();
         };
@@ -4342,7 +4530,7 @@ pub const EditorView = struct {
             // overlaid with `editor_keybind.*`, resolved in syncConfig.
             if (self.keys.match(keyval, c.gdk_keyval_to_lower(keyval), mods)) |cmd| {
                 // In a terminal window Ctrl+Tab stays the window's own.
-                if (self.pane == null or !ecmd.isWindowKey(cmd)) {
+                if (self.pane == null or !(ecmd.isWindowKey(cmd) or ecmd.needsOwnWindow(cmd))) {
                     self.runCommand(tab, cmd);
                     return 1;
                 }
@@ -4677,6 +4865,12 @@ pub const EditorView = struct {
             .save_all => self.saveAll(),
             .open_file => self.openPicker(),
             .close_tab => self.requestCloseTab(tab),
+            .split_right, .split_down, .move_to_other_half, .other_half, .close_half => {
+                if (self.on_half) |cb| return cb(self.changed_ctx orelse return, self, cmd);
+                if (cmd == .split_right) if (self.pane) |p| if (p.input_ctx) |ictx| {
+                    _ = input.runAction(ictx, .new_editor_split);
+                };
+            },
             .last_used_tab, .last_used_tab_back, .next_tab, .prev_tab, .move_tab_left, .move_tab_right, .list_tabs, .reopen_tab => _ = editortabs.run(self, cmd),
             .fold => self.foldAtCaret(tab),
             .unfold => self.unfoldAtCaret(tab),

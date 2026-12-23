@@ -414,12 +414,26 @@ pub fn showMain(view: *EditorView, anchor: *c.GtkWidget, parent: *c.GtkWindow, p
         const label = if (view.ownerWindow() == null) "Show in Sketerm Files" else "Reveal in File Browser";
         file.itemIconEnabled(label, .{ .name = "folder-open-symbolic" }, tab.spec != null, &onReveal, @ptrCast(cx));
     };
-    commandRow(file, view, .list_tabs, .{ .label = "All Open Documents\u{2026}", .icon = .{ .name = "view-list-symbolic" }, .enabled = view.tabs.items.len > 1 });
+    commandRow(file, view, .list_tabs, .{ .label = "All Open Documents\u{2026}", .icon = .{ .name = "view-list-symbolic" }, .enabled = isSplit(view) or view.tabs.items.len > 1 });
     commandRow(file, view, .reopen_tab, .{ .label = "Reopen Closed Document", .icon = .{ .name = "document-open-recent-symbolic" }, .enabled = view.closed_docs.items.len > 0 });
     commandRow(file, view, .close_tab, .{ .label = "Close Document", .icon = .{ .name = "window-close-symbolic" }, .enabled = doc != null });
 
+    if (view.on_half != null) {
+        const halves = m.section();
+        const split = isSplit(view);
+        commandRow(halves, view, .split_right, .{ .label = "Split Side by Side", .icon = .{ .name = "view-dual-symbolic" } });
+        commandRow(halves, view, .split_down, .{ .label = "Split One Above the Other" });
+        commandRow(halves, view, .move_to_other_half, .{ .label = "Open in Other Half", .enabled = split or view.tabs.items.len > 1 });
+        commandRow(halves, view, .close_half, .{ .label = "Close This Half", .enabled = split });
+    }
+
     appmenu.appendTail(m.section(), view.allocator, parent, .editor, prefs);
     _ = appmenu.popupUnder(root, anchor);
+}
+
+fn isSplit(view: *EditorView) bool {
+    var views: [2]*EditorView = undefined;
+    return view.siblings(&views) > 1;
 }
 
 /// A row that runs `action`, with the key in force for it.
@@ -592,6 +606,10 @@ fn menuExtra(ctx: ?*anyopaque, page: *c.GtkWidget, root: *classicmenu.Root, m: c
             &onCopyRelativePath,
             @ptrCast(cx),
         );
+        if (view.on_half != null) {
+            const any = isSplit(view) or view.tabs.items.len > 1;
+            m.section().itemIconEnabled("Open in Other Half", .{ .name = "view-dual-symbolic" }, any, &onOtherHalf, @ptrCast(cx));
+        }
         p.itemIconEnabled("Reveal in File Browser", .{ .name = "folder-open-symbolic" }, saved, &onReveal, @ptrCast(cx));
     }
 
@@ -632,6 +650,12 @@ fn menuModified(ctx: ?*anyopaque, page: *c.GtkWidget) bool {
     const view = cast.userData(EditorView, ctx);
     const tab = tabForPage(view, page) orelse return false;
     return tab.isDirty();
+}
+
+fn onOtherHalf(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const r = TabCtx.resolve(user) orelse return;
+    r.view.showTab(r.tab);
+    r.view.menuAction(.move_to_other_half);
 }
 
 fn onSave(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {

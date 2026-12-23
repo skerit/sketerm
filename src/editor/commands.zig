@@ -91,6 +91,12 @@ pub const Command = enum {
     move_tab_left,
     move_tab_right,
     list_tabs,
+    // The halves of the editor's own window.
+    split_right,
+    split_down,
+    move_to_other_half,
+    other_half,
+    close_half,
     // View.
     fold,
     unfold,
@@ -251,6 +257,11 @@ pub fn info(cmd: Command) Info {
         .move_tab_left => .{ .label = "Move Document Left", .describe = "Move this document's tab one place to the left.", .accels = &.{"<Control><Shift>Page_Up"} },
         .move_tab_right => .{ .label = "Move Document Right", .describe = "Move this document's tab one place to the right.", .accels = &.{"<Control><Shift>Page_Down"} },
         .list_tabs => .{ .label = "All Open Documents\u{2026}", .describe = "List every open document, the last used first, and go to one by typing.", .accels = &.{"<Control><Alt>o"} },
+        .split_right => .{ .label = "Split Side by Side", .describe = "Show two documents beside each other, each half with its own row of tabs.", .accels = &.{"<Control>backslash"} },
+        .split_down => .{ .label = "Split One Above the Other", .describe = "Show two documents one above the other, each half with its own row of tabs.", .accels = &.{ "<Control><Shift>backslash", "<Control><Shift>bar" } },
+        .move_to_other_half => .{ .label = "Open in Other Half", .describe = "Move this document to the other half, splitting the window when it is whole.", .accels = &.{ "<Control><Alt>Right", "<Control><Alt>Left" } },
+        .other_half => .{ .label = "Go to Other Half", .describe = "Put the keyboard in the other half.", .accels = &.{"F6"} },
+        .close_half => .{ .label = "Close This Half", .describe = "Back to one row of tabs; the documents of this half move to the other.", .accels = &.{"<Control><Shift>r"} },
         .fold => .{
             .label = "Fold Region",
             .describe = "Fold the region headed by the caret's line, or the innermost one around it.",
@@ -323,6 +334,14 @@ pub fn info(cmd: Command) Info {
 pub fn isWindowKey(cmd: Command) bool {
     return switch (cmd) {
         .last_used_tab, .last_used_tab_back, .reopen_tab => true,
+        else => false,
+    };
+}
+
+/// Commands that need the editor's own window: a pane of a terminal window has no halves.
+pub fn needsOwnWindow(cmd: Command) bool {
+    return switch (cmd) {
+        .split_down, .move_to_other_half, .other_half, .close_half => true,
         else => false,
     };
 }

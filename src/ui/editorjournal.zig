@@ -259,6 +259,15 @@ pub fn isStored(tab: *ETab) bool {
     return !slot.in_flight and !slot.handle.shouldWrite(tab.doc.state());
 }
 
+/// The tab is in another editor now, which may say something else in its records.
+pub fn onMoved(tab: *ETab) void {
+    if (tab.journal) |slot| {
+        slot.handle.written_state = null;
+        slot.outdated = slot.in_flight;
+    }
+    if (tab.isDirty()) arm(tab.view);
+}
+
 /// Every record is written again: what they say beside the text (`Header.kept`) changed.
 pub fn rewriteAll(view: *EditorView) void {
     for (view.tabs.items) |t| {

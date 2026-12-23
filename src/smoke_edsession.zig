@@ -1,8 +1,9 @@
 //! smoke-edsession: the editor's own window (`sketerm editor`) comes back as it was left, on the REAL GUI and
 //! sketerm's own compositor (CLAUDE.md "Headless GUI testing"; never X).
 //!
-//! Thirty files, a note that was never saved and a change to a file that was not saved either. The window closes
-//! without a question, and the next start has all of it: after a close, after SIGTERM and after SIGKILL. A file
+//! Thirty files, a note that was never saved and a change to a file that was not saved either, in one row of tabs
+//! and then in two halves. The window closes without a question, and the next start has all of it: after a close,
+//! after SIGTERM and after SIGKILL. A file
 //! that went away keeps its tab, one that changed on disk keeps both texts, and a second program beside the first
 //! neither takes the session nor loses what is typed into it.
 //!
@@ -208,6 +209,16 @@ fn titleHas(win: u32, want: []const u8) !void {
     return wrong("the title is \"{s}\", not \"{s}\"", .{ if (w) |x| x.title orelse "" else "(no window)", want });
 }
 
+/// The document in front has nothing unsaved.
+fn cleanTitle(win: u32) bool {
+    const t0 = clock.nowMs();
+    while (clock.nowMs() - t0 < 5000) {
+        if (drive.?.winById(win)) |w| if (w.title) |t| if (!std.mem.startsWith(u8, t, "*")) return true;
+        pumpFor(50);
+    }
+    return false;
+}
+
 // ── the session file ──────────────────────────────────────────────
 
 const Saved = std.json.Parsed(session.State);
@@ -315,6 +326,62 @@ fn fill() !struct { win: u32, state: Saved } {
     return .{ .win = win, .state = state };
 }
 
+/// Three documents go to the other half, one above the other, and back; two stay there. The note ends in front of
+/// the first half and the change of note 30 in the second. Their unsaved text and undo steps go along.
+fn split(win: u32) !Saved {
+    try press(win, "ctrl+Page_Up");
+    try titleHas(win, "note-30.md");
+    try press(win, "ctrl+alt+Right");
+    try titleHas(win, "note-30.md");
+    try press(win, "F6");
+    try titleHas(win, "*Untitled");
+    try press(win, "ctrl+Page_Up");
+    try titleHas(win, "note-29.md");
+    try typed(win, "x");
+    try titleHas(win, "*note-29.md");
+    try press(win, "ctrl+alt+Right");
+    pumpFor(500);
+    shot("halves");
+    const two = try saved("two halves", {}, struct {
+        fn ok(_: void, s: session.State) bool {
+            return s.halves.len == 2 and s.halves[1].files.len == 2 and s.focused == 1 and s.halves[1].active == 1;
+        }
+    }.ok);
+    two.deinit();
+    // What was typed before the move is undone after it.
+    try press(win, "ctrl+z");
+    try titleHas(win, "note-29.md - ");
+    if (!cleanTitle(win)) return wrong("the text typed before the move is not undone after it", .{});
+    try press(win, "ctrl+Page_Up");
+    try titleHas(win, "*note-30.md");
+    try press(win, "F6");
+    try titleHas(win, "*Untitled");
+    const state = try saved("both halves as they are left", {}, struct {
+        fn ok(_: void, s: session.State) bool {
+            if (s.halves.len != 2 or s.focused != 0) return false;
+            const changed = s.halves[1].files;
+            return changed.len == 2 and s.halves[1].active == 0 and kept(changed[0].text, CHANGE) and s.halves[0].files.len == FILES - 1;
+        }
+    }.ok);
+    say("two halves, with their tabs and their undo steps", .{});
+    return state;
+}
+
+/// Closing the half brings its tabs back behind the others.
+fn fold(win: u32) !void {
+    try press(win, "F6");
+    try titleHas(win, "note-30.md");
+    try press(win, "ctrl+shift+r");
+    try titleHas(win, "*Untitled");
+    const s = try saved("one half", {}, struct {
+        fn ok(_: void, s: session.State) bool {
+            return s.halves.len == 1 and s.halves[0].files.len == FILES + 1 and std.mem.endsWith(u8, s.halves[0].files[FILES].spec, "note-29.md");
+        }
+    }.ok);
+    s.deinit();
+    say("closing a half keeps its documents", .{});
+}
+
 /// End the editor each way and start it without files: nothing differs, and nothing was asked.
 fn comesBack(first: u32, want: session.State) !u32 {
     var win = first;
@@ -393,7 +460,7 @@ fn filesMoved(first: u32, want: session.State) !u32 {
 }
 
 /// A second program: it starts empty, keeps what is typed, and the first gets it at its next start.
-fn twoPrograms(first: u32, want: session.State) !void {
+fn twoPrograms(first: u32) !void {
     const before = inode();
     const other = try start(1, &.{});
     try titleHas(other, "Untitled");
@@ -407,7 +474,7 @@ fn twoPrograms(first: u32, want: session.State) !void {
     const now = try savedAgain(again);
     defer now.deinit();
     const files = now.value.halves[0].files;
-    if (files.len != want.halves[0].files.len + 1) return wrong("{d} tabs after two programs, not {d}", .{ files.len, want.halves[0].files.len + 1 });
+    if (files.len != FILES + 2) return wrong("{d} tabs after two programs, not {d}", .{ files.len, FILES + 2 });
     if (!kept(files[files.len - 1].text, "typed beside it")) return wrong("the text of the second program is lost", .{});
     say("text of a second program comes along", .{});
     try end(0, win, .close);
@@ -418,8 +485,12 @@ fn run() !void {
     defer f.state.deinit();
     var win = try comesBack(f.win, f.state.value);
     try alongTheRow(win);
-    win = try filesMoved(win, f.state.value);
-    try twoPrograms(win, f.state.value);
+    const halves = try split(win);
+    defer halves.deinit();
+    win = try comesBack(win, halves.value);
+    win = try filesMoved(win, halves.value);
+    try fold(win);
+    try twoPrograms(win);
 }
 
 // ── the rig ───────────────────────────────────────────────────────

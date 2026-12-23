@@ -10,6 +10,11 @@ except plain movement, Tab/Enter/Backspace/Delete and Escape. Every command buil
 step -- across any number of carets -- and undo restores the pre-command
 selection.
 
+The window of its own (`sketerm editor`) can have two halves
+(`src/ui/editorsplit.zig`). A document is open in one of them: opening
+it from the other goes there. It is closed as a session and comes back
+as one (`editor_restore_session`, `src/ui/editorsession.zig`).
+
 ## Commands and default bindings
 
 Bindings are configurable as `editor_keybind.<command> = <accel>`
@@ -59,6 +64,10 @@ key. Defaults follow VS Code / Sublime muscle memory where one exists.
 | `next_tab` / `prev_tab` | Ctrl+PageDown / Ctrl+PageUp | Along the row, round at the ends |
 | `move_tab_left` / `move_tab_right` | Ctrl+Shift+PageUp / Ctrl+Shift+PageDown | Or drag the tab |
 | `list_tabs` | Ctrl+Alt+O | Every open document, last used first, narrowed by typing; also the button at the end of the row |
+| `split_right` / `split_down` | Ctrl+\ / Ctrl+Shift+\ | Two halves, each with its own row of tabs, side by side or one above the other. Also the button in the header bar; the divider can be dragged |
+| `move_to_other_half` | Ctrl+Alt+Right, Ctrl+Alt+Left | Splits the window when it is whole. A tab can also be dragged to the other row or onto the other text |
+| `other_half` | F6 | The keyboard goes to the other half; its row of tabs is the bright one |
+| `close_half` | Ctrl+Shift+R | Its documents move to the other half |
 | `fold` / `unfold` | Ctrl+Shift+[ / Ctrl+Shift+] | |
 | `fold_all` / `unfold_all` | Ctrl+Alt+[ / Ctrl+Alt+] | |
 | `toggle_wrap` | Alt+Z | |

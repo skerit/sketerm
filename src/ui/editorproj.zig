@@ -926,7 +926,7 @@ fn applyReplace(view: *EditorView) void {
     for (r.files.items, 0..) |f, fi| {
         if (f.hit_count == 0) continue;
         const spec = r.fileSpec(@intCast(fi));
-        const tab = view.tabForSpec(spec) orelse blk: {
+        const tab = view.openTabOf(spec) orelse blk: {
             view.openSpec(spec, null);
             break :blk view.tabForSpec(spec) orelse {
                 failed += 1;
@@ -934,14 +934,14 @@ fn applyReplace(view: *EditorView) void {
             };
         };
         if (tab.loading) {
-            view.deferEdit(tab, .project_replace, payload.written()) catch {
+            tab.view.deferEdit(tab, .project_replace, payload.written()) catch {
                 failed += 1;
                 continue;
             };
             opening += 1;
             continue;
         }
-        const n = replaceInDoc(view, tab, r.needle, r.replacement, r.opts) orelse {
+        const n = replaceInDoc(tab.view, tab, r.needle, r.replacement, r.opts) orelse {
             failed += 1;
             continue;
         };

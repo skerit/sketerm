@@ -1,4 +1,5 @@
 //! Sketerm Editor's standalone window: an AdwApplicationWindow hosting
+//! one or two halves (editorsplit.zig), each
 //! a PANELESS `EditorView` (EditorView.attachStandalone), the same way
 //! ui/picker.zig hosts a paneless BrowserView. Composition, not a
 //! second editor — every document, every keybinding and all the IO is
@@ -31,6 +32,7 @@ const editormenu = @import("editormenu.zig");
 const OwnSettings = @import("ownsettings.zig").OwnSettings;
 const session = @import("../editor/session.zig");
 const editorsession = @import("editorsession.zig");
+const editorsplit = @import("editorsplit.zig");
 const editorjournal = @import("editorjournal.zig");
 const editortabs = @import("editortabs.zig");
 
@@ -48,6 +50,8 @@ pub const EditorWindow = struct {
     /// The editor face reads `settings.config` through a pointer; the
     /// address stays (we are heap-allocated).
     settings: OwnSettings,
+    split: editorsplit.Split = undefined,
+    /// The half with the keyboard.
     view: *EditorView,
     keeper: editorsession.Keeper = undefined,
     /// Asked for as a window of its own (`--new-window`): it never takes the session.
@@ -72,11 +76,9 @@ pub const EditorWindow = struct {
     /// window is on its way out.
     closing: bool = false,
     destroyed: bool = false,
-    /// Queued "reopen an empty document" idle (0 = none); removed at
-    /// destroy so it can never run against a freed window.
-    replace_source: c_uint = 0,
-
     title_buf: [512:0]u8 = undefined,
+    /// Down while there are two halves.
+    split_button: *c.GtkWidget = undefined,
 
     /// Open the standalone editor on `req`'s documents. `req` is
     /// borrowed: every spec is copied into the view's own tabs.
@@ -104,10 +106,13 @@ pub const EditorWindow = struct {
         errdefer self.settings.deinit();
         self.keeper = .{ .win = self };
 
-        self.view = try EditorView.attachStandalone(allocator, &self.settings.config);
-        self.view.on_changed = &onViewChanged;
-        self.view.changed_ctx = @ptrCast(self);
-        self.view.on_scrolled = &onViewScrolled;
+        try self.split.init(allocator, &self.settings.config, .{
+            .ctx = @ptrCast(self),
+            .changed = &onViewChanged,
+            .scrolled = &onViewScrolled,
+            .front = &onFront,
+        });
+        self.view = self.split.current();
 
         c.gtk_window_set_title(@ptrCast(window), model.APP_NAME);
         c.gtk_window_set_default_size(@ptrCast(window), 1000, 740);
@@ -194,10 +199,15 @@ pub const EditorWindow = struct {
         c.gtk_widget_set_tooltip_text(menu_button, "Main Menu");
         _ = c.g_signal_connect_data(menu_button, "clicked", @ptrCast(&onBurgerClicked), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.adw_header_bar_pack_end(@ptrCast(header), menu_button);
+        const split_button = c.gtk_toggle_button_new().?;
+        c.gtk_button_set_icon_name(@ptrCast(split_button), "view-dual-symbolic");
+        c.gtk_widget_set_tooltip_text(split_button, "Two Halves (Ctrl+\\)");
+        c.adw_header_bar_pack_end(@ptrCast(header), split_button);
+        self.split_button = split_button;
+        _ = c.g_signal_connect_data(split_button, "clicked", @ptrCast(&onSplit), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
 
         c.adw_toolbar_view_add_top_bar(@ptrCast(toolbar), header);
-        c.gtk_widget_set_vexpand(self.view.root_box, 1);
-        c.adw_toolbar_view_set_content(@ptrCast(toolbar), self.view.root_box);
+        c.adw_toolbar_view_set_content(@ptrCast(toolbar), self.split.paned);
         c.adw_application_window_set_content(@ptrCast(self.window), toolbar);
 
         _ = c.g_signal_connect_data(new_button, "clicked", @ptrCast(&onNewDocument), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
@@ -222,7 +232,7 @@ pub const EditorWindow = struct {
 
     fn onSettingsChanged(ctx: *anyopaque) void {
         const self: *EditorWindow = @ptrCast(@alignCast(ctx));
-        self.view.syncConfig();
+        for (self.split.views()) |v| v.syncConfig();
         self.keeper.sync(self.settings.config.editor_restore_session);
     }
 
@@ -239,19 +249,12 @@ pub const EditorWindow = struct {
         const self: *EditorWindow = @ptrCast(@alignCast(ctx));
         self.syncTitle();
         self.keeper.arm();
-        // A standalone window with no documents is a dead end (there is
-        // no shell underneath to fall back to, the way a pane has), so
-        // closing the last one starts a fresh buffer instead.
-        //
-        // Deferred to an idle, NEVER called inline: this hook fires
-        // from the middle of tab bookkeeping (adding a page selects it,
-        // and that switch-page lands here while the tab list is still
-        // empty), so creating a tab from here directly recurses without
-        // bound. The idle runs once the operation has finished, when
-        // "no documents" is a real state rather than a half-built one.
-        if (self.closing or self.destroyed or self.replace_source != 0) return;
-        if (self.view.tabs.items.len != 0) return;
-        self.replace_source = c.g_idle_add(@ptrCast(&replaceTabIdle), @ptrCast(self));
+        // A window without documents is a dead end (there is no shell
+        // underneath to fall back to, the way a pane has), and an empty
+        // half is no half. Settled in an idle, NEVER inline: this hook
+        // fires from the middle of tab bookkeeping.
+        if (self.closing or self.destroyed) return;
+        for (self.split.views()) |v| if (v.tabs.items.len == 0) self.split.settleSoon();
     }
 
     fn onViewScrolled(ctx: *anyopaque) void {
@@ -259,12 +262,21 @@ pub const EditorWindow = struct {
         self.keeper.arm();
     }
 
-    fn replaceTabIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
+    /// The keyboard went to the other half, or there is one more or less.
+    fn onFront(ctx: *anyopaque) void {
+        const self: *EditorWindow = @ptrCast(@alignCast(ctx));
+        self.view = self.split.current();
+        c.gtk_toggle_button_set_active(@ptrCast(self.split_button), @intFromBool(self.split.n > 1));
+        self.syncTitle();
+        self.keeper.arm();
+    }
+
+    fn onSplit(button: *c.GtkToggleButton, user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(EditorWindow, user);
-        self.replace_source = 0;
-        if (self.closing or self.destroyed) return 0;
-        if (self.view.tabs.items.len == 0) _ = self.view.newTab(null);
-        return 0;
+        const want = c.gtk_toggle_button_get_active(button) != 0;
+        if (want != (self.split.n > 1)) self.split.run(self.view, if (want) .split_right else .close_half);
+        // What is true, should that not have worked; folding ends in an idle.
+        if (want) c.gtk_toggle_button_set_active(button, @intFromBool(self.split.n > 1));
     }
 
     fn syncTitle(self: *EditorWindow) void {
@@ -307,9 +319,9 @@ pub const EditorWindow = struct {
         };
         // The tab may have been closed while the load was in flight.
         var live = false;
-        for (self.view.tabs.items) |t| {
+        for (self.split.views()) |v| for (v.tabs.items) |t| {
             if (t == want) live = true;
-        }
+        };
         self.goto_ticks += 1;
         if (!live or self.goto_ticks > POLL_TICKS) {
             self.goto_timer = 0;
@@ -318,7 +330,7 @@ pub const EditorWindow = struct {
             return 0;
         }
         if (want.loading) return 1;
-        self.view.gotoLineCol(want, pos.line, pos.col);
+        want.view.gotoLineCol(want, pos.line, pos.col);
         self.goto_timer = 0;
         self.goto_pos = null;
         self.goto_tab = null;
@@ -329,19 +341,33 @@ pub const EditorWindow = struct {
 
     /// What the session writes about the documents of this window.
     pub fn halvesState(self: *EditorWindow, arena: std.mem.Allocator) !session.State {
-        const halves = try arena.alloc(@import("../editor/model.zig").PaneState, 1);
-        halves[0] = try editorsession.halfState(self.view, arena);
-        return .{ .halves = halves };
+        const halves = try arena.alloc(@import("../editor/model.zig").PaneState, self.split.n);
+        for (halves, self.split.views()) |*half, v| half.* = try editorsession.halfState(v, arena);
+        return .{
+            .halves = halves,
+            .stacked = self.split.stacked(),
+            // Whole percents: the divider lands on a pixel, not on the same share again.
+            .share = @round(self.split.share() * 100) / 100,
+            .focused = self.split.front,
+        };
     }
 
     /// Open what `halvesState` wrote. The number of documents that are back.
     pub fn openHalves(self: *EditorWindow, state: session.State) usize {
         var opened: std.ArrayList(editorsession.Used) = .empty;
         defer opened.deinit(self.allocator);
-        for (state.halves) |half| editorsession.openHalf(self.view, half, &opened);
+        for (state.halves, 0..) |half, i| {
+            if (half.files.len == 0) continue;
+            // A window has two halves at most; what a later sketerm splits further comes together in the second.
+            const view = if (i == 0) self.split.halves[0] else self.split.ensure() orelse self.split.halves[0];
+            editorsession.openHalf(view, half, &opened);
+        }
+        self.split.setStacked(state.stacked);
+        self.split.setShare(state.share);
         editorsession.Used.stamp(opened.items);
+        self.split.setFront(@intCast(@min(state.focused, 1)));
+        for (self.split.views()) |v| v.probeNow();
         if (self.view.active) |tab| tab.last_used = editorview.nextUse();
-        self.view.probeNow();
         return opened.items.len;
     }
 
@@ -355,11 +381,12 @@ pub const EditorWindow = struct {
             self.waitToClose();
             return 1;
         }
-        const left = if (keeps) editorsession.storeAll(self.view) else self.view.dirtyCount();
+        var left: usize = 0;
+        for (self.split.views()) |v| left += if (keeps) editorsession.storeAll(v) else v.dirtyCount();
         const list_kept = if (self.keeper.saveNow()) |_| true else |_| false;
         if (left == 0 and (list_kept or !keeps)) {
             self.force_close = true;
-            self.view.closing_keeps = keeps;
+            for (self.split.views()) |v| v.closing_keeps = keeps;
             return 0;
         }
 
@@ -394,9 +421,9 @@ pub const EditorWindow = struct {
     /// Ctrl+S and then a close: the file is written before the window goes.
     fn savesUnderWay(self: *EditorWindow) bool {
         if (self.close_ticks > POLL_TICKS) return false;
-        for (self.view.tabs.items) |t| {
+        for (self.split.views()) |v| for (v.tabs.items) |t| {
             if (t.saving_state != null) return true;
-        }
+        };
         return false;
     }
 
@@ -416,16 +443,16 @@ pub const EditorWindow = struct {
         if (std.mem.eql(u8, resp, "discard")) {
             self.force_close = true;
             self.closing = true;
-            self.view.closing_keeps = keeps;
+            for (self.split.views()) |v| v.closing_keeps = keeps;
             c.gtk_window_destroy(@ptrCast(window));
         } else if (std.mem.eql(u8, resp, "save")) {
             self.closing = true;
-            for (self.view.tabs.items) |t| {
+            for (self.split.views()) |v| for (v.tabs.items) |t| {
                 if (!t.isDirty() or (keeps and editorjournal.isStored(t))) continue;
                 // Without a session the tab goes once it is saved; with one it is still open next time.
                 t.close_after_save = !keeps;
-                self.view.saveTab(t);
-            }
+                v.saveTab(t);
+            };
             self.waitToClose();
         }
     }
@@ -436,7 +463,9 @@ pub const EditorWindow = struct {
         const self = cast.userData(EditorWindow, user);
         self.close_ticks += 1;
         const keeps = self.view.keeps_text;
-        const waiting = if (self.view.keeps_text) self.savesUnderWay() else self.view.dirtyCount() != 0;
+        const waiting = if (keeps) self.savesUnderWay() else for (self.split.views()) |v| {
+            if (v.dirtyCount() != 0) break true;
+        } else false;
         if (waiting and self.close_ticks <= POLL_TICKS) return 1;
         self.close_timer = 0;
         self.closing = false;
@@ -456,10 +485,8 @@ pub const EditorWindow = struct {
         self.destroyed = true;
         // First: the session is read off tabs and a window that are still there.
         self.keeper.windowGone();
-        self.view.on_changed = null;
-        self.view.on_scrolled = null;
         self.settings.close();
-        self.view.windowGone();
+        self.split.windowGone();
         if (self.goto_timer != 0) {
             _ = c.g_source_remove(self.goto_timer);
             self.goto_timer = 0;
@@ -468,17 +495,13 @@ pub const EditorWindow = struct {
             _ = c.g_source_remove(self.close_timer);
             self.close_timer = 0;
         }
-        if (self.replace_source != 0) {
-            _ = c.g_source_remove(self.replace_source);
-            self.replace_source = 0;
-        }
         // The struct teardown itself is the qdata notify at finalize,
         // once this destroy has fully unwound.
     }
 
     fn finalizeEditorWindow(user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(EditorWindow, user);
-        self.view.deinit();
+        self.split.deinit();
         self.keeper.deinit();
         self.settings.deinit();
         self.allocator.destroy(self);

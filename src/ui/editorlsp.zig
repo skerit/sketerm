@@ -2096,13 +2096,14 @@ pub const Manager = struct {
         // The file may already be open under a differently-spelled spec
         // (`local:/x` vs `/x`) or attached to another connection —
         // tabForSpec normalizes, tabForUri does not.
-        if (self.view.tabForSpec(spec)) |tab| {
+        if (self.view.openTabOf(spec)) |tab| {
             defer self.alloc.free(spec);
             if (tab.loading) {
                 self.deferTextEdits(tab, spec, edits, cn.sess.caps.encoding, out);
                 return;
             }
-            if (self.applyTextEdits(tab, edits, cn.sess.caps.encoding)) out.touched += 1 else out.skipped += 1;
+            const m = tab.view.lsp orelse self;
+            if (m.applyTextEdits(tab, edits, cn.sess.caps.encoding)) out.touched += 1 else out.skipped += 1;
             return;
         }
         defer self.alloc.free(spec);
@@ -2142,7 +2143,7 @@ pub const Manager = struct {
             out.skipped += 1;
             return;
         };
-        self.view.deferEdit(tab, .lsp_text_edits, payload.items) catch {
+        tab.view.deferEdit(tab, .lsp_text_edits, payload.items) catch {
             out.skipped += 1;
             return;
         };
