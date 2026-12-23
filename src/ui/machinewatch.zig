@@ -174,6 +174,18 @@ pub fn refresh() void {
     tick(w);
 }
 
+/// Somebody asks without looking (the control command): what is older than
+/// `LOOK_MS` is asked for again, for the next time. No computer is dialled
+/// for it that would not be anyway.
+pub fn hurry() void {
+    const w = watch orelse return;
+    const now = clock.nowMs();
+    for (w.hosts.items) |h| if (now - h.heard_ms >= LOOK_MS) {
+        h.next_ms = 0;
+    };
+    tick(w);
+}
+
 /// Everything there is to show, all of it in the arena.
 pub fn build(arena: std.mem.Allocator) error{OutOfMemory}![]const view.Machine {
     const w = watch orelse return &.{};
