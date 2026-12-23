@@ -1358,6 +1358,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         teardown();
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_E2E_PROJECT_ONLY") != null) {
+        if (projectStages(allocator, drive, sock_path, rt, &wl_z)) |why| return failMsg(why);
+        teardown();
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_E2E_EDITOR_ATLAS_ONLY") != null) {
         const app = drive orelse return fail("focused editor atlas smoke has no display driver");
         const opened = roundtrip(allocator, sock_path, "{\"cmd\":\"new-editor-tab\"}\n") orelse
@@ -1869,16 +1874,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             say("editor ops: rebound command, find-bar Replace All, Go to Line, folds, project Replace");
         }
 
-        // 6c-2. The project layer, on a REAL git repository: root
-        // discovery, the change gutter, project-wide search and the
-        // outline panel.
-        if (projectStage(allocator, drive, sock_path, rt)) |why| return failMsg(why);
-        say("project layer: git gutter painted, project search navigated, outline listed symbols");
-
-        // 6c-3. The same layer on a REMOTE document, and the session
-        // the layout just recorded, restored by a second GUI.
-        if (remoteProjectStage(allocator, drive, sock_path, rt)) |why| return failMsg(why);
-        if (restoreStage(allocator, drive, rt, &wl_z)) |why| return failMsg(why);
+        // 6c-2. The project layer, local, remote and restored.
+        if (projectStages(allocator, drive, sock_path, rt, &wl_z)) |why| return failMsg(why);
 
         const creq = std.fmt.bufPrint(&treq_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{epane}) catch return fail("fmt");
         const cresp = roundtrip(allocator, sock_path, creq) orelse return fail("editor close roundtrip");
@@ -2174,66 +2171,6 @@ fn dumpLeftStrip(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32) 
     }
 }
 
-/// Chrome-coloured pixels in the 200px strip the outline panel claims.
-/// The editor canvas there is the dark theme background, so a jump in
-/// this count IS the panel.
-/// The right-hand CANVAS band, copied out for a before/after compare.
-/// Deliberately not a "count the light pixels" heuristic: that assumed a
-/// LIGHT outline panel against a dark canvas, and under the dark theme
-/// this rig actually runs the panel is dark too — it opened correctly
-/// and the assertion still failed (0 -> 278 px against a +20000 bar).
-/// What "the panel took a column" really means is that the band STOPPED
-/// LOOKING LIKE THE CANVAS, which a diff states without knowing either
-/// theme's colours. The window chrome above and the project panel below
-/// are excluded because they change for their own reasons.
-const Band = struct {
-    px: []u8,
-    w: u32,
-    h: u32,
-    fn deinit(self: Band, allocator: std.mem.Allocator) void {
-        allocator.free(self.px);
-    }
-};
-
-fn captureRightBand(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32) ?Band {
-    const shot = app.snapshotRgba(win_id, null) catch return null;
-    defer allocator.free(shot.px);
-    if (shot.w < 260 or shot.h < 500) return null;
-    const x0 = shot.w - 240;
-    const x1 = shot.w - 30;
-    const y0: u32 = 220;
-    const y1: u32 = shot.h - 230;
-    if (y1 <= y0) return null;
-    const bw = x1 - x0;
-    const bh = y1 - y0;
-    const out = allocator.alloc(u8, @as(usize, bw) * bh * 4) catch return null;
-    var y: u32 = 0;
-    while (y < bh) : (y += 1) {
-        const src = ((y0 + y) * shot.w + x0) * 4;
-        const dst = @as(usize, y) * bw * 4;
-        if (src + bw * 4 > shot.px.len) {
-            allocator.free(out);
-            return null;
-        }
-        @memcpy(out[dst..][0 .. bw * 4], shot.px[src..][0 .. bw * 4]);
-    }
-    return .{ .px = out, .w = bw, .h = bh };
-}
-
-/// Pixels of `b` that differ from `a` beyond a small tolerance.
-fn bandChanged(a: Band, b: Band) usize {
-    if (a.w != b.w or a.h != b.h or a.px.len != b.px.len) return 0;
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i + 3 < a.px.len) : (i += 4) {
-        const dr = @abs(@as(i32, a.px[i]) - @as(i32, b.px[i]));
-        const dg = @abs(@as(i32, a.px[i + 1]) - @as(i32, b.px[i + 1]));
-        const db = @abs(@as(i32, a.px[i + 2]) - @as(i32, b.px[i + 2]));
-        if (dr + dg + db > 24) n += 1;
-    }
-    return n;
-}
-
 fn nearColor8(px: [3]u8, want: [4]f32) bool {
     inline for (0..3) |i| {
         const w: i32 = @intFromFloat(want[i] * 255.0 + 0.5);
@@ -2241,6 +2178,36 @@ fn nearColor8(px: [3]u8, want: [4]f32) bool {
         if (@abs(got - w) > 12) return false;
     }
     return true;
+}
+
+/// Toggle the outline panel with its chord, and wait until the column of
+/// the canvas that it takes or gives back is painted anew: more than a
+/// third of it, which a caret or a scrollbar cannot reach.
+fn toggleOutline(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32) bool {
+    const size = app.windowSize(win_id) orelse return false;
+    if (size.w < 260 or size.h < 500) return false;
+    // The window's chrome above it and the project panel below it change
+    // for their own reasons.
+    const column: appdrive.App.Region = .{ .x = @intCast(size.w - 240), .y = 220, .w = 210, .h = @intCast(size.h - 450) };
+    var before = app.frameRef(win_id, true) orelse return false;
+    defer before.deinit(allocator);
+    app.pressKey(null, "ctrl+shift+o") catch return false;
+    return app.waitChangeSince(win_id, &before, 15_000, 33, column);
+}
+
+/// The project layer on a local document, on one another host serves, and
+/// in the session the layout then recorded, restored by a second GUI.
+fn projectStages(
+    allocator: std.mem.Allocator,
+    maybe_app: ?*appdrive.App,
+    sock_path: [:0]const u8,
+    rt: []const u8,
+    wl: [*:0]const u8,
+) ?[]const u8 {
+    if (projectStage(allocator, maybe_app, sock_path, rt)) |why| return why;
+    say("project layer: git gutter painted, project search navigated, outline listed symbols");
+    if (remoteProjectStage(allocator, maybe_app, sock_path, rt)) |why| return why;
+    return restoreStage(allocator, maybe_app, rt, wl);
 }
 
 /// The project layer end to end against a REAL repository.
@@ -2402,18 +2369,16 @@ fn projectStage(
         const wh: f64 = @floatFromInt(mainWin(app).h);
         const ww: f64 = @floatFromInt(mainWin(app).w);
         // The results list fills the panel below its two toolbars; the
-        // first hit row is the second row from its top.
+        // first hit row is the second row from its top. One click: the
+        // second of a double click can arrive after the `focus` below
+        // and take the keyboard back to the list.
         var opened = false;
         var row: u32 = 0;
         while (row < 6 and !opened) : (row += 1) {
             const y = wh - 100 + @as(f64, @floatFromInt(row)) * 22;
             if (y >= wh - 4) break;
-            app.clickEx(win_id, ww * 0.3, y, 1, 60, 2) catch continue;
-            _ = app.waitIdle(300, 4_000);
-            const greq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"get-text\",\"pane\":{d}}}\n", .{ppane}) catch return "fmt";
-            const gresp = roundtrip(allocator, sock_path, greq) orelse continue;
-            defer allocator.free(gresp);
-            if (std.mem.indexOf(u8, gresp, "NEEDLETOKEN") != null) opened = true;
+            app.clickEx(win_id, ww * 0.3, y, 1, 60, 1) catch continue;
+            opened = waitPaneText(allocator, sock_path, ppane, "NEEDLETOKEN", 5_000);
         }
         if (!opened) return "activating a project-search hit did not open the file it named";
     }
@@ -2421,45 +2386,20 @@ fn projectStage(
     // ── the outline panel ─────────────────────────────────────────
     if (maybe_app) |app| {
         const win_id = mainWin(app).id;
-        const band_before = captureRightBand(allocator, app, win_id) orelse
-            return "could not sample the editor canvas band";
-        defer band_before.deinit(allocator);
         // Focus is in the search panel after activating a hit; the
         // outline chord belongs to the editor canvas.
         const freq2 = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{ppane}) catch return "fmt";
         const fresp2 = roundtrip(allocator, sock_path, freq2) orelse return "outline focus roundtrip";
         allocator.free(fresp2);
         _ = app.waitIdle(300, 4_000);
-        var ref = app.frameRef(win_id, true) orelse return "no baseline frame for the outline";
-        defer ref.deinit(allocator);
-        app.pressKey(null, "ctrl+shift+o") catch return "injecting ctrl+shift+o failed";
-        if (!app.waitChangeSince(win_id, &ref, 15_000, 0.01, null))
-            return "ctrl+shift+o did not open the outline panel";
+        const opened = toggleOutline(allocator, app, win_id);
         _ = app.waitVisualSettle(win_id, 400, 8_000, 0.002, null);
         if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
             defer allocator.free(shot.png);
             writePng("zig-out/smoke-e2e-outline.png", shot.png);
         } else |_| {}
-        // The panel takes a real column out of the canvas: the strip it
-        // occupies must stop being the editor's dark background. The
-        // baseline is not zero (the scrollbar and the window edge live
-        // there), so the assertion is relative.
-        const band_after = captureRightBand(allocator, app, win_id) orelse
-            return "could not sample the editor canvas band after the outline opened";
-        defer band_after.deinit(allocator);
-        const changed = bandChanged(band_before, band_after);
-        const band_total = @as(usize, band_before.w) * band_before.h;
-        _ = c.fprintf(platform.stderr(), "smoke-e2e: outline column changed %zu of %zu px\n", changed, band_total);
-        // A panel that took the column repaints most of the band; a
-        // caret blink or a scrollbar nudge cannot reach a third of it.
-        if (changed * 3 < band_total)
-            return "the outline panel did not take a column from the canvas";
-        // Closing it again must restore the canvas width.
-        var ref2 = app.frameRef(win_id, true) orelse return "no open-outline frame";
-        defer ref2.deinit(allocator);
-        app.pressKey(null, "ctrl+shift+o") catch return "injecting ctrl+shift+o failed";
-        if (!app.waitChangeSince(win_id, &ref2, 15_000, 0.01, null))
-            return "ctrl+shift+o did not close the outline panel";
+        if (!opened) return "the outline panel did not take a column from the canvas";
+        if (!toggleOutline(allocator, app, win_id)) return "closing the outline panel did not give its column back to the canvas";
     }
 
     // ── previewed, then applied, project-wide replace ─────────────
