@@ -451,6 +451,7 @@ pub fn applyListingState(tab: *BTab) format.ListingState {
             const text = std.fmt.bufPrint(&detail, "{s}: {s}", .{ tab.root.path, why }) catch why;
             c.gtk_label_set_text(tab.empty_detail, copyZ(&detail_buf, text));
         } else if (state == .listing) {
+            if (tab.wait_tick == 0) tab.wait_started_ms = clock.nowMs();
             var wait_title: [300]u8 = undefined;
             var wait_detail: [400]u8 = undefined;
             const wait = waitPlaceholder(tab, &wait_title, &wait_detail);
@@ -473,7 +474,6 @@ pub fn applyListingState(tab: *BTab) format.ListingState {
     c.gtk_spinner_set_spinning(@ptrCast(tab.empty_spinner), @intFromBool(waiting));
     if (waiting) {
         if (tab.wait_tick == 0) {
-            tab.wait_started_ms = clock.nowMs();
             tab.wait_tick = c.g_timeout_add(1000, @ptrCast(&onWaitTick), @ptrCast(tab));
         }
     } else if (tab.wait_tick != 0) {
