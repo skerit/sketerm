@@ -1068,6 +1068,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (!have_wl) return fail("focused viewer smoke is GTK/Wayland-only");
         if (viewerCastStage(allocator, app, rt, mux_sock, &wl_z)) |why| return failMsg(why);
         say("viewer: focused image/cast/text/hex/video batch stage passed");
+        if (viewerMenuStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
+        say("image viewer: the canvas menu by mouse and keyboard, the size the header says, Properties, and a window 500 wide");
         teardown();
         return 0;
     }
@@ -1633,7 +1635,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // application identity in the same display session.
         if (have_wl) {
             if (viewerMenuStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-            say("image viewer: right-click and Shift+F10 opened the canvas menu, Escape closed it");
+            say("image viewer: the canvas menu by mouse and keyboard, the size the header says, Properties, and a window 500 wide");
         }
     }
 
@@ -8117,23 +8119,84 @@ fn hasToplevelOtherThan(app: *appdrive.App, known: []const u32) ?u32 {
     return null;
 }
 
+const VIEWER_SAMPLE = struct {
+    const w = 800;
+    const h = 600;
+    const rgb = [3]u8{ 200, 30, 160 };
+};
+
+/// Wait until the picture covers about `want` pixels of the window.
+fn viewerWaitArea(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, want: usize) bool {
+    const deadline = clock.nowMs() + 10_000;
+    var n: usize = 0;
+    while (clock.nowMs() < deadline) {
+        pumpFor(app, 200);
+        n = castCountRgb(allocator, app, win_id, VIEWER_SAMPLE.rgb);
+        if (n > want - want / 20 and n < want + want / 20) return true;
+    }
+    _ = c.fprintf(platform.stderr(), "smoke-e2e: the viewer's picture covers %zu pixels, not about %zu\n", n, want);
+    return false;
+}
+
+/// The size the viewer's header says is the size on screen, below the
+/// picture's own too (it once stayed at 100% whatever the number said),
+/// by the keys of the terminal and by the menu behind the number. Then
+/// Properties, which has the keyboard while it is open, and the window
+/// at a width its header once refused.
+fn viewerSizeChecks(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32) ?[]const u8 {
+    const own = VIEWER_SAMPLE.w * VIEWER_SAMPLE.h;
+    app.pressKey(win_id, "0") catch return "injecting 0 failed";
+    if (!viewerWaitArea(allocator, app, win_id, own)) return "0 did not show the picture at its own size";
+    app.pressKey(win_id, "ctrl+-") catch return "injecting Ctrl+- failed";
+    if (!viewerWaitArea(allocator, app, win_id, own * 100 / 144)) return "Ctrl+- did not show the picture one step smaller";
+
+    app.pressKey(win_id, "f") catch return "injecting f failed";
+    if (waitOcrWordCenter(allocator, app, win_id, "Fit", 15_000)) |button| {
+        app.clickEx(win_id, button.x, button.y, 1, 100, 1) catch return "clicking the viewer's size failed";
+        const menu_id = waitPopup(app, true, 15_000) orelse return "the viewer's size opened no menu";
+        _ = app.waitVisualSettle(menu_id, 300, 5_000, 0.002, null);
+        const menu = app.winById(menu_id) orelse return "the viewer's size menu vanished";
+        // Seven rows and a separator under the third; 50% is the fifth.
+        app.clickEx(menu_id, @as(f64, @floatFromInt(menu.w)) * 0.3, @as(f64, @floatFromInt(menu.h)) * 0.65, 1, 100, 1) catch
+            return "clicking 50% failed";
+        if (!viewerWaitArea(allocator, app, win_id, own / 4)) return "50% did not show the picture at half its size";
+    } else if (@import("util/ocr.zig").available()) {
+        return "the viewer's header has no size button reading Fit";
+    } else say("image viewer: tesseract unavailable; the size menu was not clicked");
+
+    app.resizeWindow(win_id, 500, 600) catch return "resizing the viewer failed";
+    pumpFor(app, 1_000);
+    const narrow = app.winById(win_id) orelse return "the viewer window vanished";
+    // The surface has the window's shadow around it.
+    if (narrow.w > 560) return whyf("the viewer refuses a width of 500 (its surface stays {d} wide)", .{narrow.w});
+
+    app.pressKey(win_id, "alt+Return") catch return "injecting Alt+Enter failed";
+    if (!viewerWaitOcr(allocator, app, win_id, "viewer-sample.png", 15_000)) return "Alt+Enter showed no Properties of the picture";
+    app.pressKey(win_id, "Escape") catch return "injecting Escape failed";
+    pumpFor(app, 1_000);
+    app.pressKey(win_id, "f") catch return "injecting f failed";
+    if (!viewerWaitArea(allocator, app, win_id, 500 * 500 * VIEWER_SAMPLE.h / VIEWER_SAMPLE.w)) return "the picture does not fit a window 500 wide";
+    return null;
+}
+
 /// The standalone image viewer's canvas context menu, in the same
 /// display session. `sketerm view` is its own application identity, so
 /// it is spawned as a second child and killed by exact pid.
 fn viewerMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     _ = app.drainLive(2_000);
     if (app.windows.items.len == 0) return "the display session lost its window";
-    const term_win = mainWin(app).id;
 
-    // An image to open: a PNG of the terminal window itself, which is
-    // guaranteed to exist and to decode.
+    // One flat colour, so that counting its pixels measures the picture.
     const img_path = std.fmt.allocPrintSentinel(allocator, "{s}/viewer-sample.png", .{rt}, 0) catch
         return "allocating the sample image path failed";
     defer allocator.free(img_path);
-    if (app.screenshotPng(term_win, 512, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng(img_path, shot.png);
-    } else |_| return "could not produce a sample image for the viewer";
+    {
+        const px = allocator.alloc(u8, VIEWER_SAMPLE.w * VIEWER_SAMPLE.h * 3) catch return "allocating the sample image failed";
+        defer allocator.free(px);
+        for (0..VIEWER_SAMPLE.w * VIEWER_SAMPLE.h) |i| @memcpy(px[i * 3 ..][0..3], &VIEWER_SAMPLE.rgb);
+        if (c.stbi_write_png(img_path.ptr, VIEWER_SAMPLE.w, VIEWER_SAMPLE.h, 3, px.ptr, VIEWER_SAMPLE.w * 3) == 0)
+            return "could not produce a sample image for the viewer";
+    }
 
     var known: [8]u32 = undefined;
     var n_known: usize = 0;
@@ -8196,6 +8259,11 @@ fn viewerMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const
     app.pressKey(viewer_win, "Escape") catch return "injecting Escape failed";
     if (waitPopup(app, false, 10_000) == null)
         return "the viewer's keyboard-opened menu never closed on Escape";
+
+    if (viewerSizeChecks(allocator, app, viewer_win)) |why| {
+        viewerShot(allocator, app, viewer_win, "size");
+        return why;
+    }
 
     _ = c.kill(viewer_pid, c.SIGKILL);
     var vst: c_int = 0;
