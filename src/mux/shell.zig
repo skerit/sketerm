@@ -88,7 +88,12 @@ pub fn freeArgv(allocator: std.mem.Allocator, argv: []const []const u8) void {
 /// `remote_login_argv`, or what an older client sent for it.
 fn opensRemoteShell(argv: []const []const u8) bool {
     return argv.len == remote_login_argv.len and std.mem.eql(u8, argv[0], remote_login_argv[0]) and
-        std.mem.eql(u8, argv[1], remote_login_argv[1]) and std.mem.indexOf(u8, argv[2], "SKETERM_REMOTE_SHELL") != null;
+        std.mem.eql(u8, argv[1], remote_login_argv[1]) and isLauncher(argv[2]);
+}
+
+/// Whether the command line `text` of an `sh -c`, or its start, is that launcher at work.
+pub fn isLauncher(text: []const u8) bool {
+    return std.mem.indexOf(u8, text, "SKETERM_REMOTE_SHELL") != null;
 }
 
 /// Whether `given` starts the shell `account`: `/usr/bin/bash` is `/bin/bash` where one folder

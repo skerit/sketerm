@@ -9,6 +9,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const platform = @import("../util/platform.zig");
 const strz = @import("../util/strz.zig");
+const shell = @import("shell.zig");
 
 /// The longest name kept, in bytes.
 pub const NAME_MAX: usize = 64;
@@ -76,7 +77,9 @@ fn nameOf(comm: []const u8, argv: []const u8) Named {
     const r = runnerOf(own) orelse return .{ .name = own, .role = .program };
     switch (runs(r, &args)) {
         .terminal => return .{ .name = own, .role = if (r.shell) .shell else .program },
-        .code => if (r.shell) return .{ .name = own, .role = .starter },
+        // sketerm's own launcher is the session's shell about to start, and
+        // for a list that is told in that moment nothing runs in it.
+        .code => if (r.shell) return .{ .name = own, .role = if (shell.isLauncher(argv)) .shell else .starter },
         .file => |path| {
             const script = scriptName(path);
             if (r.shell) return .{ .name = script, .role = .script };
@@ -393,6 +396,7 @@ test "a shell is a shell only while it reads from the terminal" {
     try expectNamed("sh", .shell, "sh", "");
     // A command to run: what matters is what it starts.
     try expectNamed("sh", .starter, "sh", "/bin/sh\x00-c\x00make -j8\x00");
+    try expectNamed("sh", .shell, "sh", shell.remote_login_argv[0] ++ "\x00-c\x00" ++ shell.remote_login_argv[2]);
     try expectNamed("bash", .starter, "bash", "bash\x00-lc\x00claude; bash\x00");
     try expectNamed("fish", .starter, "fish", "fish\x00--command=htop\x00");
     try expectNamed("bash", .starter, "bash", "bash\x00-s\x00stable\x00");
