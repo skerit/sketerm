@@ -24421,3 +24421,17 @@ is `zig fmt`-clean under 0.16.
 - `zig build smoke-machines` drives Computers and Sessions against two pretend computers behind a
   fake ssh. Its first run found that a list told in the first moment of a remote shell counted
   sketerm's own launcher as a program, which dropped the offer to start the old command again.
+
+## 2026-12-23: the editor opens 95 long notes as fast as Kate
+
+- A window with 95 Markdown notes of 100-480 KB froze for more than 38 s of processor time and grew
+  past 3.3 GB. It takes 1.6 s and 219 MB now (Kate: 1.7 s and 145 MB), and nothing while idle.
+- A tab is read when it is first shown (`ETab.unloaded`, `EditorView.wake`): until then it has no
+  text, layout, parse, journal, git job or language server.
+- Markdown is read by hand, line by line (`editor/markdown.zig`), instead of by two Tree-sitter
+  grammars that took 0.8 s and over 50 MB for one 480 KB note; code in fences keeps its own
+  grammar. `docs/editor-commands.md` lists where it departs from the standard on purpose.
+- Other languages parse for at most 3 ms on the main thread, and else on another one over a copy of
+  the text (`syntax.ParseJob`). A key lays out one line, a new window width shapes nothing, and an
+  idle window paints nothing: the caret stops blinking after ten seconds.
+- `zig build bench-editor -- --notes [FILE...]` measures it and fails above its limits.
