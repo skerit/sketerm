@@ -627,6 +627,15 @@ pub fn accelLabel(allocator: std.mem.Allocator, keyval: c_uint, mods: c_uint) ?[
     return gtkLabel(allocator, key, mods);
 }
 
+/// The key that runs `action`, as text. Null when it has none.
+pub fn actionKey(allocator: std.mem.Allocator, bindings: []const Binding, action: Action) ?[:0]u8 {
+    for (bindings) |b| {
+        if (b.action == action) return accelLabel(allocator, b.keyval, b.mods);
+    }
+    // The usual copy key runs an action that copies when it can.
+    return if (action == .copy_selection) actionKey(allocator, bindings, .interrupt_or_copy) else null;
+}
+
 fn gtkLabel(allocator: std.mem.Allocator, key: c_uint, mods: c_uint) ?[:0]u8 {
     const ptr = c.gtk_accelerator_get_label(key, mods) orelse return null;
     defer c.g_free(ptr);

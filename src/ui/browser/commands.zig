@@ -257,10 +257,7 @@ pub fn keyLabel(allocator: std.mem.Allocator, win: ?*Window, cmd: Command) ?[:0]
     }
     const action = windowAction(cmd) orelse return null;
     const w = win orelse return null;
-    for (w.bindings.items) |b| {
-        if (b.action == action) return input.accelLabel(allocator, b.keyval, b.mods);
-    }
-    return null;
+    return input.actionKey(allocator, w.bindings.items, action);
 }
 
 /// `cmd`'s name for a menu or the palette. Undo and Redo say what they

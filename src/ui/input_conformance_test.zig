@@ -31,6 +31,20 @@ test "accelLabel: Ctrl comes first, as every other text writes it" {
     }
 }
 
+test "actionKey: the action's own key, and for Copy the key that copies when it can" {
+    if (comptime builtin.os.tag == .macos) return error.SkipZigTest;
+    const t = std.testing;
+    for ([_]struct { action: input.Action, label: ?[]const u8 }{
+        .{ .action = .new_tab, .label = "Ctrl+Shift+T" },
+        .{ .action = .copy_selection, .label = "Ctrl+Shift+C" },
+        .{ .action = .rename_tab, .label = null },
+    }) |case| {
+        const got = input.actionKey(t.allocator, &input.default_bindings, case.action);
+        defer if (got) |key| t.allocator.free(key);
+        if (case.label) |label| try t.expectEqualStrings(label, got orelse return error.TestUnexpectedResult) else try t.expect(got == null);
+    }
+}
+
 // Sanity: modCode covers all 8 modifier combos with the xterm
 // 1+shift+alt*2+ctrl*4 formula.
 test "modCode all 8 combos" {

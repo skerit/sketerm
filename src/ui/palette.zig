@@ -632,10 +632,7 @@ fn findEdBindingLabel(arena: std.mem.Allocator, window: *Window, cmd: ecmd.Comma
 }
 
 fn findBindingLabel(arena: std.mem.Allocator, window: *Window, action: input.Action) ?[*:0]const u8 {
-    for (window.bindings.items) |b| {
-        if (b.action == action) return (input.accelLabel(arena, b.keyval, b.mods) orelse return null).ptr;
-    }
-    return null;
+    return (input.actionKey(arena, window.bindings.items, action) orelse return null).ptr;
 }
 
 // -- tests --------------------------------------------------------------
