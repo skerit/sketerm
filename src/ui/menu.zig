@@ -305,8 +305,7 @@ const ClickCtx = struct {
     widget: *c.GtkWidget,
     popover: *c.GtkWidget,
     group: *c.GSimpleActionGroup,
-    pre_popup_fn: ?PrePopupFn = null,
-    pre_popup_ctx: ?*anyopaque = null,
+    hooks: Hooks = .{},
     /// Nested submenu popovers; hover management pops down every
     /// sibling when a top-level row is entered. Parented to row
     /// buttons inside the popover.
@@ -336,16 +335,23 @@ pub fn attach(
     sink: Sink,
     sink_ctx: ?*anyopaque,
 ) !void {
-    return attachWithPrePopup(widget, allocator, sink, sink_ctx, null, null);
+    return attachWithPrePopup(widget, allocator, sink, sink_ctx, .{});
 }
+
+/// What the menu's widget has a say in.
+pub const Hooks = struct {
+    /// Asked about a right click only: true when it did something else.
+    instead: ?*const fn (ctx: ?*anyopaque) bool = null,
+    pre_popup: ?PrePopupFn = null,
+    ctx: ?*anyopaque = null,
+};
 
 pub fn attachWithPrePopup(
     widget: *c.GtkWidget,
     allocator: std.mem.Allocator,
     sink: Sink,
     sink_ctx: ?*anyopaque,
-    pre_popup_fn: ?PrePopupFn,
-    pre_popup_ctx: ?*anyopaque,
+    hooks: Hooks,
 ) !void {
     // Action group: one GSimpleAction per bind. Buttons below trigger
     // these by action-name.
@@ -397,8 +403,7 @@ pub fn attachWithPrePopup(
         .widget = widget,
         .popover = popover,
         .group = @ptrCast(group),
-        .pre_popup_fn = pre_popup_fn,
-        .pre_popup_ctx = pre_popup_ctx,
+        .hooks = hooks,
     };
     errdefer allocator.destroy(cctx);
 
@@ -605,8 +610,9 @@ fn onActivate(_: *c.GSimpleAction, _: ?*c.GVariant, user: ?*anyopaque) callconv(
 
 fn onRightClick(g: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(ClickCtx, user);
-    if (ctx.pre_popup_fn) |f| {
-        if (!f(ctx.pre_popup_ctx, ctx.group, x, y)) return;
+    if (ctx.hooks.instead) |f| if (f(ctx.hooks.ctx)) return;
+    if (ctx.hooks.pre_popup) |f| {
+        if (!f(ctx.hooks.ctx, ctx.group, x, y)) return;
     }
     // Claim the event sequence BEFORE popping up. The menu opens on
     // button PRESS; without the claim, the matching RELEASE keeps
@@ -623,8 +629,8 @@ fn onRightClick(g: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaq
 /// only thing it cannot share is the gesture-sequence claim, which
 /// has no meaning without a pointer event.
 fn showAt(ctx: *ClickCtx, x: f64, y: f64) bool {
-    if (ctx.pre_popup_fn) |f| {
-        if (!f(ctx.pre_popup_ctx, ctx.group, x, y)) return false;
+    if (ctx.hooks.pre_popup) |f| {
+        if (!f(ctx.hooks.ctx, ctx.group, x, y)) return false;
     }
     return showAtPrepared(ctx, x, y);
 }

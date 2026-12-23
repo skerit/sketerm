@@ -559,7 +559,11 @@ pub const Pane = struct {
 
         // Right-click context allocations are owned by their GTK closures and
         // may be released after Pane teardown while the widget tree unwinds.
-        try menu.attachWithPrePopup(area_widget, allocator, paneMenuSink, @ptrCast(self), paneMenuPrePopup, @ptrCast(self));
+        try menu.attachWithPrePopup(area_widget, allocator, paneMenuSink, @ptrCast(self), .{
+            .instead = paneRightClick,
+            .pre_popup = paneMenuPrePopup,
+            .ctx = @ptrCast(self),
+        });
 
         // Mouse reporting (DECSET 1006). Click controller covers
         // press / release for any button; emits the SGR sequence
@@ -2439,23 +2443,24 @@ fn paneMenuSink(ctx: ?*anyopaque, action: Action) void {
 /// Called just before the right-click context menu pops up. We
 /// inspect the cell under the click for an OSC 8 link, and toggle
 /// the `term.copy-link` action's enabled state accordingly.
+/// What the right button does when its person chose something else than
+/// the menu; false = the menu it is. The keyboard and the titlebar open
+/// the menu all the same.
+fn paneRightClick(ctx: ?*anyopaque) bool {
+    const self = cast.userData(Pane, ctx);
+    if (self.mouse.right_click_action == .menu) return false;
+    // With mouse_mode on the program had the click already (SGR 1006).
+    if (self.terminal.screen.mouse_mode == 0) switch (self.mouse.right_click_action) {
+        .paste_primary => clipboard.pastePrimaryFromClipboard(@ptrCast(self.surface.area), self.terminal),
+        .paste_clipboard => clipboard.pasteFromClipboard(@ptrCast(self.surface.area), self.terminal),
+        .menu, .none => {},
+    };
+    return true;
+}
+
 fn paneMenuPrePopup(ctx: ?*anyopaque, group: *c.GSimpleActionGroup, x: f64, y: f64) bool {
     const self = cast.userData(Pane, ctx);
     const screen = self.terminal.screen;
-
-    // Right-click rebound away from the menu: run the bound action
-    // instead (only when the running app isn't consuming the mouse;
-    // with mouse_mode on, the click already reached it via SGR 1006).
-    if (self.mouse.right_click_action != .menu) {
-        if (screen.mouse_mode == 0) {
-            switch (self.mouse.right_click_action) {
-                .paste_primary => clipboard.pastePrimaryFromClipboard(@ptrCast(self.surface.area), self.terminal),
-                .paste_clipboard => clipboard.pasteFromClipboard(@ptrCast(self.surface.area), self.terminal),
-                .menu, .none => {},
-            }
-        }
-        return false;
-    }
 
     // Menu rows act on the FOCUSED pane (the window-level sink has no
     // other handle on the pane the click landed in), so take the focus
