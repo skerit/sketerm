@@ -33,6 +33,8 @@ const render_kick = @import("../util/render_kick.zig");
 const input = @import("input.zig");
 const ecmd = @import("../editor/commands.zig");
 const EditorView = @import("editorview.zig").EditorView;
+const WebFace = @import("webface.zig").WebFace;
+const web_commands = @import("webface/commands.zig");
 const BrowserView = @import("browser/view.zig").BrowserView;
 const BTab = @import("browser/types.zig").BTab;
 const file_commands = @import("browser/commands.zig");
@@ -146,7 +148,7 @@ pub fn open(window: *Window) !void {
         if (entry.checked orelse false)
             c.adw_action_row_add_suffix(row, iconload.newImageIcon(window.app_window, "object-select-symbolic", iconload.NORMAL_PX));
         // The key that runs it, if any (no key, no suffix).
-        if (keyText(arena, window, entry)) |text| {
+        if (keyText(arena, window, if (moment.front == .web) pane else null, entry)) |text| {
             const kbd = c.gtk_label_new(text.ptr);
             c.gtk_widget_add_css_class(kbd, "dim-label");
             c.gtk_widget_add_css_class(kbd, "monospace");
@@ -814,10 +816,17 @@ fn freeCtx(user: ?*anyopaque) callconv(.c) void {
 
 // ── Helpers ───────────────────────────────────────────────────────
 
-/// The key that runs `row`, as text.
-fn keyText(arena: std.mem.Allocator, window: *Window, row: commandcat.Row) ?[:0]const u8 {
+/// The key that runs `row`, as text. `page` is the pane whose web page is
+/// in front: a browser has keys of its own for some actions.
+fn keyText(arena: std.mem.Allocator, window: *Window, page: ?*Pane, row: commandcat.Row) ?[:0]const u8 {
     return switch (row.kind) {
-        .action => input.actionKey(arena, window.bindings.items, row.action),
+        .action => {
+            const face = WebFace.fromPane(page orelse return input.actionKey(arena, window.bindings.items, row.action)) orelse
+                return input.actionKey(arena, window.bindings.items, row.action);
+            const text = web_commands.actionKeyLabel(face, row.action) orelse return null;
+            defer face.allocator.free(text);
+            return arena.dupeSentinel(u8, text, 0) catch null;
+        },
         .editor => editorKeyText(arena, window, row.editor_cmd.?),
         .file => file_commands.keyLabel(arena, window, row.file_cmd.?),
         .domain => null,

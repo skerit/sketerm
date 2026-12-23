@@ -337,6 +337,13 @@ pub fn keyLabel(self: *WebFace, cmd: Command) ?[:0]u8 {
     return input.actionKey(self.allocator, table.bindings, windowAction(cmd) orelse return null);
 }
 
+/// The key that does what `action` does while this page is in front, as
+/// the page's own menu shows it. Caller frees.
+pub fn actionKeyLabel(self: *WebFace, action: input.Action) ?[:0]u8 {
+    for (std.enums.values(Command)) |cmd| if (windowAction(cmd) == action) return keyLabel(self, cmd);
+    return input.actionKey(self.allocator, WindowKeys.of(self).bindings, action);
+}
+
 /// `text` with the key of `cmd` behind it, for a button's tooltip.
 pub fn tip(self: *WebFace, buf: []u8, cmd: Command, text: [:0]const u8) [:0]const u8 {
     const key = keyLabel(self, cmd);
