@@ -1,5 +1,5 @@
-//! GTK-free breadcrumb segmentation: a location (host, path) becomes
-//! the ordered clickable segments of the path bar.
+//! GTK-free breadcrumb segmentation: a path becomes the ordered clickable
+//! segments of the path bar, which names the computer in front of them.
 
 const std = @import("std");
 
@@ -7,8 +7,7 @@ const std = @import("std");
 /// caller's inputs (or static literals), so splitting allocates
 /// nothing.
 pub const Segment = struct {
-    /// Display text: the host string for a remote root, "/" for a
-    /// local root, otherwise the path component.
+    /// Display text: "/" for the root, otherwise the path component.
     label: []const u8,
     /// Absolute directory this segment navigates to.
     path: []const u8,
@@ -20,19 +19,13 @@ pub const Segment = struct {
     elided: bool = false,
 };
 
-/// Split `path` into breadcrumb segments, `out[0]` always being the
-/// root (labelled with `host` when the location is remote, so a
-/// remote breadcrumb names its host). A path deeper than `out` keeps
-/// the root plus the DEEPEST segments and marks the first survivor
-/// elided.
+/// Split `path` into breadcrumb segments, `out[0]` always being the root.
+/// A path deeper than `out` keeps the root plus the DEEPEST segments and
+/// marks the first survivor elided.
 /// @return the filled prefix of `out`.
-pub fn split(host: []const u8, path: []const u8, out: []Segment) []Segment {
+pub fn split(path: []const u8, out: []Segment) []Segment {
     if (out.len == 0) return out[0..0];
-    out[0] = .{
-        .label = if (host.len > 0) host else "/",
-        .path = "/",
-        .root = true,
-    };
+    out[0] = .{ .label = "/", .path = "/", .root = true };
     var n: usize = 1;
     if (out.len == 1) return out[0..1];
 
@@ -96,7 +89,7 @@ pub fn dropdownSource(seg: Segment) []const u8 {
 
 test "split names the root and every component" {
     var buf: [8]Segment = undefined;
-    const local = split("", "/home/x", &buf);
+    const local = split("/home/x", &buf);
     try std.testing.expectEqual(@as(usize, 3), local.len);
     try std.testing.expectEqualStrings("/", local[0].label);
     try std.testing.expectEqualStrings("/", local[0].path);
@@ -107,30 +100,21 @@ test "split names the root and every component" {
     try std.testing.expectEqualStrings("/home/x", local[2].path);
 }
 
-test "split labels a remote root with its host" {
-    var buf: [8]Segment = undefined;
-    const remote = split("user@box", "/srv/data", &buf);
-    try std.testing.expectEqualStrings("user@box", remote[0].label);
-    try std.testing.expectEqualStrings("/", remote[0].path);
-    try std.testing.expectEqualStrings("srv", remote[1].label);
-    try std.testing.expectEqualStrings("/srv/data", remote[2].path);
-}
-
 test "split tolerates roots trailing and doubled slashes" {
     var buf: [8]Segment = undefined;
-    try std.testing.expectEqual(@as(usize, 1), split("", "/", &buf).len);
-    try std.testing.expectEqual(@as(usize, 1), split("", "", &buf).len);
-    const trailing = split("", "/a/b/", &buf);
+    try std.testing.expectEqual(@as(usize, 1), split("/", &buf).len);
+    try std.testing.expectEqual(@as(usize, 1), split("", &buf).len);
+    const trailing = split("/a/b/", &buf);
     try std.testing.expectEqual(@as(usize, 3), trailing.len);
     try std.testing.expectEqualStrings("/a/b", trailing[2].path);
-    const doubled = split("", "/a//b", &buf);
+    const doubled = split("/a//b", &buf);
     try std.testing.expectEqual(@as(usize, 3), doubled.len);
     try std.testing.expectEqualStrings("b", doubled[2].label);
 }
 
 test "a path deeper than the buffer keeps the root and the tail" {
     var buf: [3]Segment = undefined;
-    const deep = split("", "/a/b/c/d", &buf);
+    const deep = split("/a/b/c/d", &buf);
     try std.testing.expectEqual(@as(usize, 3), deep.len);
     try std.testing.expectEqualStrings("/", deep[0].label);
     try std.testing.expectEqualStrings("c", deep[1].label);
@@ -140,9 +124,9 @@ test "a path deeper than the buffer keeps the root and the tail" {
     // A one-slot buffer still answers something navigable, and a
     // zero-slot one never writes.
     var one: [1]Segment = undefined;
-    try std.testing.expectEqual(@as(usize, 1), split("", "/a/b", &one).len);
+    try std.testing.expectEqual(@as(usize, 1), split("/a/b", &one).len);
     var none: [0]Segment = undefined;
-    try std.testing.expectEqual(@as(usize, 0), split("", "/a/b", &none).len);
+    try std.testing.expectEqual(@as(usize, 0), split("/a/b", &none).len);
 }
 
 test "shortLabel cuts only over-long names, on a UTF-8 boundary" {
@@ -163,7 +147,7 @@ test "shortLabel cuts only over-long names, on a UTF-8 boundary" {
 
 test "dropdownSource lists siblings, and children at the root" {
     var buf: [8]Segment = undefined;
-    const segs = split("", "/a/b", &buf);
+    const segs = split("/a/b", &buf);
     try std.testing.expectEqualStrings("/", dropdownSource(segs[0]));
     try std.testing.expectEqualStrings("/", dropdownSource(segs[1]));
     try std.testing.expectEqualStrings("/a", dropdownSource(segs[2]));

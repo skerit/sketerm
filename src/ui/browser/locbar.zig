@@ -16,6 +16,7 @@
 const std = @import("std");
 const c = @import("../../c.zig").c;
 const crumbs = @import("../../filebrowser/crumbs.zig");
+const hosts = @import("../../machines/hosts.zig");
 const toolbtn = @import("../toolbtn.zig");
 
 const BTab = @import("types.zig").BTab;
@@ -145,7 +146,7 @@ pub fn installLocationFace(self: *BrowserView, bar: *c.GtkWidget, entry: *c.GtkW
     // The whole holder reads as ONE bordered control (a path bar),
     // not as a row of loose flat buttons; see view.zig installCss.
     c.gtk_widget_add_css_class(holder, "sketerm-fb-path");
-    const host = c.gtk_label_new("This computer");
+    const host = c.gtk_label_new(hosts.HERE);
     c.gtk_label_set_max_width_chars(@ptrCast(host), 18);
     c.gtk_label_set_ellipsize(@ptrCast(host), c.PANGO_ELLIPSIZE_MIDDLE);
     c.gtk_widget_set_margin_start(host, 6);
@@ -246,21 +247,7 @@ fn onHistoryGesture(gesture: *c.GtkGestureClick, _: c_int, _: f64, _: f64, user:
 /// syncPathEntry, so every committed navigation refreshes it.
 pub fn rebuildCrumbs(self: *BrowserView, tab: *BTab) void {
     const box = self.locbar.box orelse return;
-    if (self.locbar.host_label) |label| {
-        var host_z: [512:0]u8 = undefined;
-        // A rerouted mount says so: the files are the host's own, the
-        // path is no longer the mount's.
-        const host = if (tab.bypass) |link|
-            std.fmt.bufPrintSentinel(&host_z, "{s} via sketerm", .{link.host}, 0) catch "via sketerm"
-        else
-            std.fmt.bufPrintSentinel(&host_z, "{s}", .{tab.hc.host orelse "This computer"}, 0) catch "Remote host";
-        c.gtk_label_set_text(@ptrCast(label), host.ptr);
-        if (tab.bypass) |link| {
-            var tip: [1200:0]u8 = undefined;
-            const text = std.fmt.bufPrintSentinel(&tip, "{s}, browsed through its own daemon instead of the mount at {s}", .{ link.host, link.mountpoint }, 0) catch host;
-            c.gtk_widget_set_tooltip_text(label, text.ptr);
-        } else c.gtk_widget_set_tooltip_text(label, host.ptr);
-    }
+    if (self.locbar.host_label) |label| showHost(tab, label);
     // The pending dropdown belongs to buttons that are about to be
     // destroyed.
     self.cancelSiblings();
@@ -280,7 +267,7 @@ pub fn rebuildCrumbs(self: *BrowserView, tab: *BTab) void {
     }
 
     var segs: [MAX_SEGMENTS]crumbs.Segment = undefined;
-    const list = crumbs.split(tab.hc.host orelse "", tab.root.path, &segs);
+    const list = crumbs.split(tab.root.path, &segs);
     for (list) |seg| {
         if (seg.elided) {
             const dots = c.gtk_label_new("...");
@@ -290,6 +277,35 @@ pub fn rebuildCrumbs(self: *BrowserView, tab: *BTab) void {
         }
         appendSegment(self, box, seg, tab);
     }
+}
+
+/// Name the computer in front of the path, in colour when it is another
+/// one. A mount browsed through its own daemon says so: the path is no
+/// longer the mount's.
+fn showHost(tab: *const BTab, label: *c.GtkWidget) void {
+    const spec = tab.hc.host orelse "";
+    var place_buf: [256]u8 = undefined;
+    const place = if (tab.bypass) |link|
+        link.host
+    else if (spec.len > 0)
+        hosts.placeLabel(null, &place_buf, spec)
+    else
+        hosts.HERE;
+
+    var name_buf: [512:0]u8 = undefined;
+    const name = std.fmt.bufPrintSentinel(&name_buf, "{s}{s}", .{ place, if (tab.bypass != null) " via sketerm" else "" }, 0) catch "Another computer";
+    c.gtk_label_set_text(@ptrCast(label), name.ptr);
+
+    var tip_buf: [1200:0]u8 = undefined;
+    const tip = if (tab.bypass) |link|
+        std.fmt.bufPrintSentinel(&tip_buf, "{s}, browsed through its own daemon instead of the mount at {s}", .{ link.host, link.mountpoint }, 0) catch name
+    else
+        std.fmt.bufPrintSentinel(&tip_buf, "{s}", .{if (spec.len > 0) spec else hosts.HERE}, 0) catch name;
+    c.gtk_widget_set_tooltip_text(label, tip.ptr);
+
+    const away = spec.len > 0;
+    c.gtk_widget_add_css_class(label, if (away) "accent" else "dim-label");
+    c.gtk_widget_remove_css_class(label, if (away) "dim-label" else "accent");
 }
 
 fn appendSegment(self: *BrowserView, box: *c.GtkWidget, seg: crumbs.Segment, tab: *BTab) void {
@@ -305,7 +321,6 @@ fn appendSegment(self: *BrowserView, box: *c.GtkWidget, seg: crumbs.Segment, tab
     // browser's stylesheet key off it, and a breadcrumb segment that
     // does not light up under the pointer does not read as clickable.
     toolbtn.flatten(btn.?);
-    if (seg.root and tab.hc.host != null) c.gtk_widget_add_css_class(btn, "accent");
     var tip: [4200:0]u8 = undefined;
     if (std.fmt.bufPrintSentinel(&tip, "{s}", .{seg.path}, 0)) |t| c.gtk_widget_set_tooltip_text(btn, t.ptr) else |_| {}
     if (PathCtx.create(self, seg.path)) |ctx| {

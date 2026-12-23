@@ -23,6 +23,7 @@ const clock = @import("../../util/clock.zig");
 const fsserve = @import("../../mux/fsserve.zig");
 const drivewatch = @import("../drivewatch.zig");
 const drives = @import("../../filebrowser/drives.zig");
+const hosts = @import("../../machines/hosts.zig");
 const toolbtn = @import("../toolbtn.zig");
 const window_mod = @import("../window.zig");
 const HostConn = @import("types.zig").HostConn;
@@ -713,10 +714,9 @@ pub fn sectionCollapsed(self: *BrowserView, name: []const u8) bool {
 /// "user@box" / "udp:box" as a section title: the bare host name,
 /// first letter upcased ("Archdev Places").
 pub fn hostSectionTitle(host: []const u8, buf: []u8) []const u8 {
-    var name = host;
+    var place: [256]u8 = undefined;
+    var name = hosts.placeLabel(null, &place, host);
     if (std.mem.lastIndexOfScalar(u8, name, '@')) |at| name = name[at + 1 ..];
-    if (std.mem.startsWith(u8, name, "udp:")) name = name["udp:".len..];
-    if (std.mem.startsWith(u8, name, "ssh:")) name = name["ssh:".len..];
     if (name.len == 0) name = host;
     const text = std.fmt.bufPrint(buf, "{s} Places", .{name}) catch return "Remote Places";
     if (text.len > 0) text[0] = std.ascii.toUpper(text[0]);
@@ -2372,7 +2372,7 @@ test "hostSectionTitle titleizes the bare host name" {
     try t.expectEqualStrings("Archdev Places", hostSectionTitle("archdev", &buf));
     try t.expectEqualStrings("Box Places", hostSectionTitle("skerit@box", &buf));
     try t.expectEqualStrings("Box Places", hostSectionTitle("udp:box", &buf));
-    try t.expectEqualStrings("Aeor Places", hostSectionTitle("user@aeor", &buf));
+    try t.expectEqualStrings("Aeor Places", hostSectionTitle("ssh:user@aeor", &buf));
 }
 
 test "bookmark dialog target resolves by spec after reorder" {

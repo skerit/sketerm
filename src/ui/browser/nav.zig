@@ -25,6 +25,7 @@ const commands = @import("commands.zig");
 const mountbypass = @import("mountbypass.zig");
 const completionMatches = @import("../../filebrowser/paths.zig").completionMatches;
 const hostEq = @import("../../filebrowser/paths.zig").hostEq;
+const hosts = @import("../../machines/hosts.zig");
 const mountBypass = @import("../../filebrowser/paths.zig").mountBypass;
 const parseSpec = @import("../../filebrowser/paths.zig").parseSpec;
 const cast = @import("../../util/cast.zig");
@@ -574,16 +575,20 @@ pub fn toggleExpand(self: *BrowserView, tab: *BTab, dir_path: []const u8) void {
     self.openDir(tab, d);
 }
 
-pub fn updateTabLabel(self: *BrowserView, tab: *BTab) void {
-    _ = self;
+pub fn updateTabLabel(_: *BrowserView, tab: *BTab) void {
+    var buf: [560]u8 = undefined;
+    var z: [560:0]u8 = undefined;
+    const text = std.fmt.bufPrintSentinel(&z, "{s}", .{folderTitle(tab, &buf)}, 0) catch return;
+    c.gtk_label_set_text(tab.tab_label, text.ptr);
+}
+
+/// The folder's name, after that of its computer when it is another one.
+fn folderTitle(tab: *const BTab, buf: []u8) []const u8 {
     const base = std.fs.path.basename(tab.root.path);
-    var buf: [160:0]u8 = undefined;
     const name = if (base.len == 0) "/" else base;
-    const txt = if (tab.hc.host) |h|
-        std.fmt.bufPrintSentinel(&buf, "{s}: {s}", .{ h, name }, 0) catch return
-    else
-        std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return;
-    c.gtk_label_set_text(tab.tab_label, txt.ptr);
+    var place: [256]u8 = undefined;
+    const host = tab.hc.host orelse return name;
+    return std.fmt.bufPrint(buf, "{s}: {s}", .{ hosts.placeLabel(null, &place, host), name }) catch name;
 }
 
 /// Feed the pane's inner titlebar the current directory's display
@@ -593,14 +598,8 @@ pub fn applyPaneFaceTitle(self: *BrowserView) void {
     const pane = self.pane orelse return;
     if (!pane.browserFaceVisible()) return;
     const tab = self.currentTab() orelse return;
-    const base = std.fs.path.basename(tab.root.path);
-    const name = if (base.len == 0) "/" else base;
-    var buf: [160]u8 = undefined;
-    const txt = if (tab.hc.host) |h|
-        std.fmt.bufPrint(&buf, "{s}: {s}", .{ h, name }) catch name
-    else
-        name;
-    pane.setFaceTitle(txt);
+    var buf: [560]u8 = undefined;
+    pane.setFaceTitle(folderTitle(tab, &buf));
 }
 
 pub fn syncPathEntry(self: *BrowserView, tab: *BTab) void {
