@@ -156,13 +156,11 @@ const a11ydoc = @import("../a11y/docsource.zig");
 const docview = @import("../a11y/docview.zig");
 const clock = @import("../util/clock.zig");
 
-/// Documents up to this size re-parse SYNCHRONOUSLY on every edit —
-/// a full tree-sitter parse of ~100KB is well under a frame, and the
-/// incremental path makes the common keystroke far cheaper still.
-/// Bigger documents debounce (see `scheduleParse`); the GUI is
-/// single-threaded by design, so a timer is the only lever.
-const SYNC_PARSE_LIMIT: usize = 128 * 1024;
-const PARSE_DEBOUNCE_MS: c_uint = 40;
+/// How long a frame may wait for the parse it is to show; most keys need
+/// far less. A longer one goes to another thread (`scheduleParse`).
+const PARSE_BUDGET_NS: u64 = 3 * std.time.ns_per_ms;
+/// The same for a command that cannot do anything without the tree.
+const PARSE_PATIENCE_NS: u64 = 100 * std.time.ns_per_ms;
 
 /// Document tab ids are unique across EVERY editor face of the process:
 /// a language server is shared between faces (editorlsp's registry), and
@@ -310,8 +308,6 @@ pub const ETab = struct {
     /// The document's language, indentation and grammar-less structure
     /// fallbacks (editor/doclang.zig; wired by ui/editorlang.zig).
     language: doclang.DocLang,
-    /// Non-zero while a debounced re-parse is queued.
-    parse_timer: c_uint = 0,
 
     // ---- structure (brackets / folds / expand-selection) -------------
     //
@@ -435,8 +431,8 @@ pub const ETab = struct {
             st.destroy();
             self.lsp = null;
         }
-        // A queued parse timer is fenced (DlgCtx) and resolves to
-        // nothing once this tab's id is gone — no removal needed.
+        // A parse still running elsewhere is told to stop; its answer finds
+        // no tab of this id.
         if (self.hl) |hl| {
             hl.deinit();
             a.destroy(hl);
@@ -1069,35 +1065,57 @@ pub const EditorView = struct {
         self.scheduleParse(tab);
     }
 
-    /// Re-parse now for a small document, or at most once per
-    /// `PARSE_DEBOUNCE_MS` for a big one. Never a worker thread: the
-    /// GUI is single-threaded (CLAUDE.md), and a stale highlighter is
-    /// a supported state — the affected lines simply render
-    /// unhighlighted until the parse lands.
+    /// Bring the colours and the structure of the visible tab up to date:
+    /// at once when a few milliseconds do, else on another thread, which
+    /// gets its own copy of the text. Until that lands the text on screen
+    /// keeps the colours it had.
     pub fn scheduleParse(self: *EditorView, tab: *ETab) void {
         // Nobody sees the colours of a tab that is behind another; `activate`
         // comes back here.
         if (tab != self.active) return;
         const hl = tab.hl orelse return;
-        if (!hl.isStale(&tab.doc)) return;
-        if (tab.doc.rope.len() <= SYNC_PARSE_LIMIT) {
-            hl.parse(&tab.doc) catch {};
+        if (hl.job != null or !hl.isStale(&tab.doc)) return;
+        if (hl.parseFor(&tab.doc, PARSE_BUDGET_NS) catch return) return;
+        const ctx = std.heap.c_allocator.create(ParseCtx) catch return;
+        ctx.at = DlgCtx.create(self, tab) orelse {
+            std.heap.c_allocator.destroy(ctx);
             return;
-        }
-        if (tab.parse_timer != 0) return;
-        const ctx = DlgCtx.create(self, tab) orelse return;
-        tab.parse_timer = c.g_timeout_add(PARSE_DEBOUNCE_MS, @ptrCast(&onParseTimer), @ptrCast(ctx));
+        };
+        ctx.job = hl.startJob(&tab.doc) orelse {
+            ctx.at.destroy();
+            std.heap.c_allocator.destroy(ctx);
+            return;
+        };
+        const thread = std.Thread.spawn(.{}, parseThread, .{ctx}) catch {
+            // Handed back unrun: the tree stays as it was.
+            _ = c.g_idle_add(@ptrCast(&parseIdle), @ptrCast(ctx));
+            return;
+        };
+        thread.detach();
     }
 
-    fn onParseTimer(user: ?*anyopaque) callconv(.c) c.gboolean {
-        const ctx = cast.userData(DlgCtx, user);
-        defer ctx.destroy();
-        if (ctx.resolve()) |r| {
-            r.tab.parse_timer = 0;
-            if (r.tab.hl) |hl| {
-                hl.parse(&r.tab.doc) catch {};
-                r.view.queueRender();
-            }
+    const ParseCtx = struct { at: *DlgCtx, job: *syntax.ParseJob };
+
+    fn parseThread(ctx: *ParseCtx) void {
+        ctx.job.run();
+        _ = c.g_idle_add(@ptrCast(&parseIdle), @ptrCast(ctx));
+    }
+
+    fn parseIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
+        const ctx = cast.userData(ParseCtx, user);
+        defer {
+            ctx.job.destroy();
+            ctx.at.destroy();
+            std.heap.c_allocator.destroy(ctx);
+        }
+        const r = ctx.at.resolve() orelse return 0;
+        const hl = r.tab.hl orelse return 0;
+        const ran = ctx.job.new != null;
+        if (!hl.finish(ctx.job, &r.tab.doc) and ran) r.view.scheduleParse(r.tab);
+        if (r.tab == r.view.active) {
+            r.view.syncFolds(r.tab);
+            editoroutline.refresh(r.view, r.tab, false);
+            r.view.queueRender();
         }
         return 0; // G_SOURCE_REMOVE
     }
@@ -1196,8 +1214,8 @@ pub const EditorView = struct {
     /// Deliberately SKIPPED while a highlighted document's tree lags:
     /// resolving against the indentation fallback there would quietly
     /// replace tree-derived regions with indentation ones. The last
-    /// known regions stand until the re-parse lands, which for anything
-    /// under SYNC_PARSE_LIMIT is the same turn of the main loop.
+    /// known regions stand until the re-parse lands, mostly in the same
+    /// turn of the main loop.
     fn syncFolds(self: *EditorView, tab: *ETab) void {
         if (tab.folds.isEmpty()) return;
         var gen: u64 = 0;
@@ -1405,7 +1423,7 @@ pub const EditorView = struct {
         var regions: []structure.FoldRegion = &.{};
         var owned = false;
         if (tab.hl) |hl| {
-            if (hl.isStale(&tab.doc)) hl.parse(&tab.doc) catch {};
+            if (!(hl.parseFor(&tab.doc, PARSE_PATIENCE_NS) catch false)) return self.setStatusText("Still reading the file.");
             if (hl.foldRegionsIn(self.allocator, &tab.doc, 0, tab.doc.rope.len())) |r| {
                 regions = r;
                 owned = true;
@@ -1501,7 +1519,7 @@ pub const EditorView = struct {
             self.setStatus("No syntax tree for this file.");
             return;
         };
-        if (hl.isStale(&tab.doc)) hl.parse(&tab.doc) catch return;
+        if (!(hl.parseFor(&tab.doc, PARSE_PATIENCE_NS) catch return)) return;
         tab.sel_stack.syncRevision(tab.doc.revision);
         tab.sel_stack.push(&tab.sels) catch return;
         var any = false;

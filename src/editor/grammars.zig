@@ -14,13 +14,12 @@ const std = @import("std");
 const reflect = @import("../util/reflect.zig");
 
 /// One pinned upstream source tree; a repository hosting several
-/// grammars (typescript + tsx, markdown + markdown_inline) is one member.
+/// grammars (typescript + tsx) is one member.
 pub const Upstream = enum {
     zig,
     c,
     cpp,
     json,
-    markdown,
     python,
     rust,
     javascript,
@@ -52,7 +51,6 @@ pub const Upstream = enum {
             .c => .{ .repo = "tree-sitter/tree-sitter-c", .commit = "b780e47fc780ddc8da13afa35a3f4ed5c157823d", .sha256 = "dc3979e40fce678c27273ba8ab93b48b5acd6b91d1dfde6a4451222d366d689f" },
             .cpp => .{ .repo = "tree-sitter/tree-sitter-cpp", .commit = "c009222808634c1014f82438d4883753516a2c24", .sha256 = "6c6efaf024f5c02fee0403e4e2373346eeadc40828587bcfad9351df2f0a7986" },
             .json => .{ .repo = "tree-sitter/tree-sitter-json", .commit = "001c28d7a29832b06b0e831ec77845553c89b56d", .sha256 = "a4e0b901a42b37bde6b6ff1841d3d37f508732138b84c389f6971f8e3b7f7848" },
-            .markdown => .{ .repo = "tree-sitter-grammars/tree-sitter-markdown", .commit = "a0a00f817d02412bd92c54d316f164d827b57b5c", .sha256 = "a712569a59f127fd44a1cb59eecdb05d63fa2ccb4622b7d822bff199bf6fb133" },
             .python => .{ .repo = "tree-sitter/tree-sitter-python", .commit = "26855eabccb19c6abf499fbc5b8dc7cc9ab8bc64", .sha256 = "43e71c4d0cbbd2350e83e0b2da3558eab09b8dc78153a8990508b0c9eec754e6" },
             .rust => .{ .repo = "tree-sitter/tree-sitter-rust", .commit = "77a3747266f4d621d0757825e6b11edcbf991ca5", .sha256 = "dee82ddfd01bfc3a8ed201cc03b56448107d3217a4b3a7a8fc7fa6bc32b2405b" },
             .javascript => .{ .repo = "tree-sitter/tree-sitter-javascript", .commit = "58404d8cf191d69f2674a8fd507bd5776f46cb11", .sha256 = "f3e51e9f7b129f62a817551ae22a878dac5c18d71c456d5ad73e9c82d687f33d" },
@@ -78,8 +76,6 @@ pub const Grammar = enum {
     c,
     cpp,
     json,
-    markdown,
-    markdown_inline,
     python,
     rust,
     javascript,
@@ -100,7 +96,6 @@ pub const Grammar = enum {
 
     pub fn upstream(self: Grammar) Upstream {
         return switch (self) {
-            .markdown_inline => .markdown,
             .tsx => .typescript,
             inline else => |g| @field(Upstream, @tagName(g)),
         };
@@ -113,8 +108,6 @@ pub const Grammar = enum {
     /// tsx and xml scanners include `../../common/scanner.h`.
     pub fn srcDir(self: Grammar) []const u8 {
         return switch (self) {
-            .markdown => "tree-sitter-markdown/src",
-            .markdown_inline => "tree-sitter-markdown-inline/src",
             .typescript => "typescript/src",
             .tsx => "tsx/src",
             .xml => "xml/src",
@@ -126,7 +119,7 @@ pub const Grammar = enum {
     pub fn hasScanner(self: Grammar) bool {
         return switch (self) {
             .zig, .c, .json, .go, .make, .java, .diff => false,
-            .cpp, .markdown, .markdown_inline, .python, .rust, .javascript, .typescript, .tsx, .bash, .html, .css, .toml, .yaml, .lua, .xml, .dockerfile => true,
+            .cpp, .python, .rust, .javascript, .typescript, .tsx, .bash, .html, .css, .toml, .yaml, .lua, .xml, .dockerfile => true,
         };
     }
 
@@ -153,8 +146,6 @@ pub const Query = enum {
     c,
     cpp,
     json,
-    markdown,
-    markdown_inline,
     python,
     rust,
     javascript,
@@ -178,8 +169,6 @@ pub const Query = enum {
 
     pub fn source(self: Query) Source {
         return switch (self) {
-            .markdown => .{ .upstream = .markdown, .path = "tree-sitter-markdown/queries/highlights.scm" },
-            .markdown_inline => .{ .upstream = .markdown, .path = "tree-sitter-markdown-inline/queries/highlights.scm" },
             .javascript_jsx => .{ .upstream = .javascript, .path = "queries/highlights-jsx.scm" },
             .javascript_params => .{ .upstream = .javascript, .path = "queries/highlights-params.scm" },
             .xml => .{ .upstream = .xml, .path = "queries/xml/highlights.scm" },

@@ -39,6 +39,7 @@ comptime {
     _ = @import("editor/gitdiff.zig");
     _ = @import("editor/psearch.zig");
     _ = @import("editor/syntax.zig");
+    _ = @import("editor/markdown.zig");
     _ = @import("editor/outline.zig");
     _ = @import("editor/theme.zig");
     _ = @import("editor/grammars.zig");

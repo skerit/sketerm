@@ -88,7 +88,8 @@ pub const Spec = struct {
     claims: ?Claim = null,
     comments: Comments = .{},
     strings: []const StringRule = &.{},
-    /// Highlight layers, painted in order; empty = no grammar.
+    /// At most one today; empty = no grammar (Markdown has a scanner of its
+    /// own, markdown.zig).
     grammars: []const Grammar = &.{},
     fold: Fold = .brackets,
     tabs: TabPolicy = .none,
@@ -221,10 +222,26 @@ pub const Lang = enum {
         return self.spec().grammars;
     }
 
+    /// Whether the highlighter can colour it.
     pub fn hasGrammar(self: Lang) bool {
-        return self.spec().grammars.len > 0;
+        return self == .markdown or self.spec().grammars.len > 0;
     }
 };
+
+/// The language a fenced code block names after its backticks: an
+/// extension, an LSP id, a display name or one of the usual short names.
+pub fn byFenceName(name: []const u8) ?Lang {
+    const short = [_]struct { []const u8, Lang }{
+        .{ "shell", .shell }, .{ "console", .shell }, .{ "golang", .go },
+    };
+    for (short) |s| if (std.ascii.eqlIgnoreCase(s[0], name)) return s[1];
+    for (std.enums.values(Lang)) |l| {
+        const sp = l.spec();
+        if (std.ascii.eqlIgnoreCase(sp.name, name) or std.ascii.eqlIgnoreCase(sp.lsp_id, name)) return l;
+        for (sp.extensions) |e| if (std.ascii.eqlIgnoreCase(e, name)) return l;
+    }
+    return null;
+}
 
 pub const specs = std.enums.EnumArray(Lang, Spec).init(.{
     .zig = .{
@@ -308,7 +325,6 @@ pub const specs = std.enums.EnumArray(Lang, Spec).init(.{
         .extensions = &.{ "md", "markdown", "mdown", "mkd", "mkdn" },
         .filenames = &.{"README"},
         .comments = MARKUP_COMMENTS,
-        .grammars = &.{ .markdown, .markdown_inline },
         .fold = .indent,
     },
     .python = .{
@@ -1024,8 +1040,16 @@ test "languages: comment tokens and LSP ids come from the rows" {
     try testing.expectEqualStrings("", languageIdOfPath("/etc/passwd"));
 }
 
-test "languages: grammar layers name real grammars and markdown has two" {
-    try testing.expectEqual(@as(usize, 2), Lang.markdown.grammars().len);
+test "languages: a fenced block's name finds its language" {
+    for ([_]struct { []const u8, ?Lang }{
+        .{ "js", .javascript }, .{ "TypeScript", .typescript }, .{ "sh", .shell }, .{ "yml", .yaml },
+        .{ "c++", .cpp },       .{ "shell", .shell },           .{ "text", null },
+    }) |case| try testing.expectEqual(case[1], byFenceName(case[0]));
+}
+
+test "languages: every grammar has a language, and markdown needs none" {
+    try testing.expectEqual(@as(usize, 0), Lang.markdown.grammars().len);
+    try testing.expect(Lang.markdown.hasGrammar());
     try testing.expect(Lang.python.hasGrammar());
     try testing.expect(!Lang.ruby.hasGrammar());
     try testing.expectEqual(Grammar.cpp, Lang.cpp.grammars()[0]);

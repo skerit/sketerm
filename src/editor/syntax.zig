@@ -2,12 +2,12 @@
 //! the vendored Tree-sitter runtime (`vendor/tree-sitter/`) and the
 //! pinned upstream grammars listed in grammars.zig.
 //!
-//! GTK-free and thread-free by construction: the daemon must never link
-//! any of this (build.zig compiles the C only into the GUI/test targets),
-//! and CLAUDE.md forbids a GUI-side worker thread, so the only
-//! concurrency concession is that the CALLER may defer `parse` behind a
-//! GLib idle/timeout (editorview.zig does exactly that above
-//! `SYNC_PARSE_LIMIT`).
+//! GTK-free: the daemon must never link any of this (build.zig compiles
+//! the C only into the GUI/test targets). A frame never waits for a
+//! parse: `parseFor` gives up after a few milliseconds, and the caller
+//! then runs a `ParseJob`, which owns a copy of the text and a parser of
+//! its own, on another thread. Markdown has no tree at all: it is read by
+//! hand (markdown.zig), and only the code in its fences is parsed here.
 //!
 //! ## The three things worth knowing
 //!
@@ -25,12 +25,11 @@
 //! edit is in pre-transaction coordinates, so applying the last one
 //! first keeps the earlier offsets valid.
 //!
-//! **Results are revision-stamped and rejected when stale.** Everything
-//! that hands out kinds checks `revision == doc.revision` and returns
-//! `error.Stale` otherwise — the highlighter can legitimately lag the
-//! document (debounced re-parse), and painting last revision's spans
-//! onto this revision's bytes is exactly the class of bug the layout
-//! cache's revision key already rules out for shaping.
+//! **Structure is revision-stamped and refused when stale; colours are
+//! carried along.** Folds, brackets and nodes return `error.Stale` while
+//! the tree lags the document. The kinds already painted for the window on
+//! screen move with each edit instead, so that a line keeps its colours
+//! from the key to the parse.
 //!
 //! Highlight kinds are a small FIXED palette (`Kind`): grammars use the
 //! nvim-flavoured capture vocabulary (`@keyword.import`,
@@ -51,105 +50,26 @@ const BracketPair = structure.BracketPair;
 const ts = @import("tree_sitter");
 
 const languages = @import("languages.zig");
+const markdown = @import("markdown.zig");
+const clock = @import("../util/clock.zig");
 pub const Grammar = @import("grammars.zig").Grammar;
 
+/// The palette lives in kind.zig, which needs no Tree-sitter.
+const kind_mod = @import("kind.zig");
+pub const Kind = kind_mod.Kind;
+pub const KIND_COUNT = kind_mod.KIND_COUNT;
+pub const KIND_MASK = kind_mod.KIND_MASK;
+pub const MOD_MASK = kind_mod.MOD_MASK;
+pub const MOD_READONLY = kind_mod.MOD_READONLY;
+pub const MOD_DEPRECATED = kind_mod.MOD_DEPRECATED;
+pub const MOD_DEFAULT_LIBRARY = kind_mod.MOD_DEFAULT_LIBRARY;
+pub const baseKind = kind_mod.baseKind;
+pub const modsOf = kind_mod.modsOf;
+pub const withMods = kind_mod.withMods;
+
 // ======================================================================
-// Highlight palette
+// Capture names
 // ======================================================================
-
-/// The fixed set of things a theme can colour. Deliberately small: a
-/// grammar's capture vocabulary is open-ended and per-language, a theme
-/// is neither.
-///
-/// NON-EXHAUSTIVE on purpose: the byte a `Kind` travels in also carries
-/// the semantic-token MODIFIER band (see `MOD_*` below), so a value the
-/// renderer reads back out of a glyph is frequently not one of the named
-/// tags. Adding a named tag is still a compile error in every theme,
-/// because `kindTable` builds from an exhaustive switch over
-/// `std.enums.values(Kind)`.
-pub const Kind = enum(u8) {
-    none = 0,
-    keyword,
-    string,
-    number,
-    comment,
-    function,
-    type,
-    constant,
-    operator,
-    punctuation,
-    variable,
-    attribute,
-    property,
-    namespace,
-    escape,
-    label,
-    heading,
-    link,
-    emphasis,
-    strong,
-    /// Diff lines: added, removed, changed. No other kind is a home for
-    /// them, and a patch read in one colour is unreadable.
-    inserted,
-    deleted,
-    changed,
-    _,
-};
-
-/// `_` is not a field, so this stays the count of NAMED kinds.
-pub const KIND_COUNT: usize = reflect.fields(Kind).len;
-
-// ----------------------------------------------------------------------
-// The semantic-token modifier band
-// ----------------------------------------------------------------------
-//
-// A language server tags every semantic token with a bitset of
-// MODIFIERS (`readonly`, `deprecated`, `defaultLibrary`, …) on top of
-// its type. Those are a property of the SPAN, not of the palette, and
-// the only channel from `editorlsp` through `editor_layout` to
-// `editor_pass` is the one kind byte per document byte. So the byte is
-// split: the low five bits are the `Kind`, the top three are a modifier
-// bitset that `theme.style` folds into the resolved colour and face.
-//
-// Three bits is the budget, and it is a deliberate ceiling rather than
-// an accident — see docs/lsp.md for which LSP modifiers map onto them
-// and which are dropped. Tree-sitter never sets any of these bits: only
-// `editorlsp.rebuildSemanticSpans` does.
-
-/// Bits of a kind byte that hold the `Kind` itself.
-pub const KIND_MASK: u8 = 0x1F;
-/// …and the ones that hold modifiers.
-pub const MOD_MASK: u8 = 0xE0;
-
-/// The symbol cannot be assigned through (LSP `readonly`).
-pub const MOD_READONLY: u8 = 0x20;
-/// The symbol is marked deprecated (LSP `deprecated`).
-pub const MOD_DEPRECATED: u8 = 0x40;
-/// The symbol comes from the language's standard library rather than
-/// from this project (LSP `defaultLibrary`).
-pub const MOD_DEFAULT_LIBRARY: u8 = 0x80;
-
-comptime {
-    // Five bits for the palette. Adding a 32nd kind would silently
-    // collide with MOD_READONLY, which is exactly the kind of failure
-    // that shows up as "some identifiers are randomly struck through".
-    if (KIND_COUNT > KIND_MASK + 1) @compileError("Kind no longer fits the low 5 bits of a kind byte");
-}
-
-/// The palette tag inside a kind byte, with the modifier band stripped.
-pub fn baseKind(k: Kind) Kind {
-    return @enumFromInt(@intFromEnum(k) & KIND_MASK);
-}
-
-/// The modifier bits inside a kind byte (a `MOD_*` bitset).
-pub fn modsOf(k: Kind) u8 {
-    return @intFromEnum(k) & MOD_MASK;
-}
-
-/// `kind` re-tagged with `mods`; bits outside the band are ignored.
-pub fn withMods(k: Kind, mods: u8) Kind {
-    return @enumFromInt((@intFromEnum(k) & KIND_MASK) | (mods & MOD_MASK));
-}
 
 const CaptureMap = struct { name: []const u8, kind: Kind };
 
@@ -293,29 +213,190 @@ pub const Error = error{
     Stale,
 } || std.mem.Allocator.Error;
 
-const Layer = struct {
-    parser: *ts.TSParser,
+/// A grammar with its compiled highlight query, built once per process and
+/// kept: it is read-only, shared by every document, and building one takes
+/// longer than parsing most files. Main thread only.
+const LayerDef = struct {
+    language: *const ts.TSLanguage,
     query: *ts.TSQuery,
-    tree: ?*ts.TSTree = null,
-    /// Kind per capture id, resolved once at load (the query's capture
-    /// list is fixed).
+    /// Kind per capture id (the query's capture list is fixed).
     capture_kinds: []Kind,
     /// Compiled predicates per pattern; empty slice = unconditional.
     preds: [][]Predicate,
-    alloc: std.mem.Allocator,
+
+    var made: std.EnumArray(Grammar, ?*LayerDef) = .initFill(null);
+
+    fn of(g: Grammar) Error!*const LayerDef {
+        if (made.get(g)) |d| return d;
+        // Lives as long as the process, so no caller's allocator owns it.
+        const a = std.heap.c_allocator;
+        const d = try a.create(LayerDef);
+        errdefer a.destroy(d);
+        d.* = try build(a, layerSpec(g));
+        made.set(g, d);
+        return d;
+    }
+
+    fn build(alloc: std.mem.Allocator, spec: LayerSpec) Error!LayerDef {
+        const language = spec.language() orelse return Error.LanguageUnavailable;
+        var err_off: u32 = 0;
+        var err_type: ts.TSQueryError = ts.TSQueryErrorNone;
+        const query = ts.ts_query_new(
+            language,
+            spec.query.ptr,
+            @intCast(spec.query.len),
+            &err_off,
+            &err_type,
+        ) orelse return Error.LanguageUnavailable;
+        errdefer ts.ts_query_delete(query);
+
+        const n_caps = ts.ts_query_capture_count(query);
+        const capture_kinds = try alloc.alloc(Kind, n_caps);
+        errdefer alloc.free(capture_kinds);
+        for (0..n_caps) |ci| {
+            var len: u32 = 0;
+            const name_ptr = ts.ts_query_capture_name_for_id(query, @intCast(ci), &len);
+            const name = if (name_ptr) |p| p[0..len] else "";
+            capture_kinds[ci] = kindForCapture(name) orelse .none;
+        }
+
+        const n_pat = ts.ts_query_pattern_count(query);
+        const preds = try alloc.alloc([]Predicate, n_pat);
+        var pat_built: usize = 0;
+        errdefer {
+            for (preds[0..pat_built]) |p| {
+                for (p) |*pp| pp.deinit(alloc);
+                alloc.free(p);
+            }
+            alloc.free(preds);
+        }
+        for (0..n_pat) |pi| {
+            preds[pi] = try compilePredicates(alloc, query, @intCast(pi));
+            pat_built = pi + 1;
+        }
+
+        return .{
+            .language = language,
+            .query = query,
+            .capture_kinds = capture_kinds,
+            .preds = preds,
+        };
+    }
+
+    fn compilePredicates(
+        alloc: std.mem.Allocator,
+        query: *ts.TSQuery,
+        pattern_index: u32,
+    ) Error![]Predicate {
+        var count: u32 = 0;
+        const steps_ptr = ts.ts_query_predicates_for_pattern(query, pattern_index, &count);
+        var out: std.ArrayList(Predicate) = .empty;
+        errdefer {
+            for (out.items) |*p| p.deinit(alloc);
+            out.deinit(alloc);
+        }
+        if (count == 0 or steps_ptr == null) return out.toOwnedSlice(alloc);
+        const steps = steps_ptr[0..count];
+
+        var i: usize = 0;
+        while (i < steps.len) {
+            // One predicate runs up to the Done sentinel.
+            var j = i;
+            while (j < steps.len and steps[j].type != ts.TSQueryPredicateStepTypeDone) j += 1;
+            const group = steps[i..j];
+            i = j + 1;
+            if (group.len == 0) continue;
+            if (group[0].type != ts.TSQueryPredicateStepTypeString) continue;
+
+            const name = queryString(query, group[0].value_id);
+            const kind = predKindFromName(name);
+            if (kind == .ignored) continue;
+            if (group.len < 2 or group[1].type != ts.TSQueryPredicateStepTypeCapture) continue;
+
+            var args: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (args.items) |a| alloc.free(a);
+                args.deinit(alloc);
+            }
+            for (group[2..]) |st| {
+                const s = if (st.type == ts.TSQueryPredicateStepTypeString)
+                    queryString(query, st.value_id)
+                else
+                    captureName(query, st.value_id);
+                try args.append(alloc, try alloc.dupe(u8, s));
+            }
+
+            var pred = Predicate{
+                .kind = kind,
+                .capture = group[1].value_id,
+                .args = try args.toOwnedSlice(alloc),
+            };
+            errdefer pred.deinit(alloc);
+            if ((kind == .match or kind == .not_match) and pred.args.len > 0) {
+                const arena = try alloc.create(std.heap.ArenaAllocator);
+                arena.* = std.heap.ArenaAllocator.init(alloc);
+                const aa = arena.allocator();
+                const norm = normalizePattern(aa, pred.args[0]) catch {
+                    arena.deinit();
+                    alloc.destroy(arena);
+                    pred.kind = .ignored;
+                    try out.append(alloc, pred);
+                    continue;
+                };
+                if (pattern.compile(aa, norm, false)) |m| {
+                    pred.matcher = m;
+                    pred.arena = arena;
+                } else |_| {
+                    arena.deinit();
+                    alloc.destroy(arena);
+                    pred.kind = .ignored;
+                }
+            }
+            try out.append(alloc, pred);
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
+    fn queryString(query: *ts.TSQuery, id: u32) []const u8 {
+        var len: u32 = 0;
+        const p = ts.ts_query_string_value_for_id(query, id, &len) orelse return "";
+        return p[0..len];
+    }
+
+    fn captureName(query: *ts.TSQuery, id: u32) []const u8 {
+        var len: u32 = 0;
+        const p = ts.ts_query_capture_name_for_id(query, id, &len) orelse return "";
+        return p[0..len];
+    }
+};
+
+const Layer = struct {
+    def: *const LayerDef,
+    parser: *ts.TSParser,
+    tree: ?*ts.TSTree = null,
+
+    fn init(g: Grammar) Error!Layer {
+        const def = try LayerDef.of(g);
+        return .{ .def = def, .parser = try newParser(def.language) };
+    }
 
     fn deinit(self: *Layer) void {
         if (self.tree) |t| ts.ts_tree_delete(t);
-        ts.ts_query_delete(self.query);
         ts.ts_parser_delete(self.parser);
-        self.alloc.free(self.capture_kinds);
-        for (self.preds) |p| {
-            for (p) |*pp| pp.deinit(self.alloc);
-            self.alloc.free(p);
-        }
-        self.alloc.free(self.preds);
+    }
+
+    fn setTree(self: *Layer, tree: *ts.TSTree) void {
+        if (self.tree) |old| ts.ts_tree_delete(old);
+        self.tree = tree;
     }
 };
+
+fn newParser(language: *const ts.TSLanguage) Error!*ts.TSParser {
+    const parser = ts.ts_parser_new() orelse return Error.LanguageUnavailable;
+    errdefer ts.ts_parser_delete(parser);
+    if (!ts.ts_parser_set_language(parser, language)) return Error.LanguageUnavailable;
+    return parser;
+}
 
 // ---- predicates -------------------------------------------------------
 
@@ -485,6 +566,33 @@ pub const TreeNode = struct {
         return ts.ts_node_end_byte(self.raw);
     }
 
+    /// The named children in order. Walk them with this: `namedChild(i)`
+    /// counts from the first one every time.
+    pub const Children = struct {
+        cursor: ts.TSTreeCursor,
+        more: bool,
+
+        pub fn next(self: *Children) ?TreeNode {
+            while (self.more) {
+                const node = ts.ts_tree_cursor_current_node(&self.cursor);
+                self.more = ts.ts_tree_cursor_goto_next_sibling(&self.cursor);
+                if (ts.ts_node_is_named(node)) return .{ .raw = node };
+            }
+            return null;
+        }
+
+        pub fn deinit(self: *Children) void {
+            ts.ts_tree_cursor_delete(&self.cursor);
+        }
+    };
+
+    /// The caller deinits the answer.
+    pub fn children(self: TreeNode) Children {
+        var cursor = ts.ts_tree_cursor_new(self.raw);
+        const more = ts.ts_tree_cursor_goto_first_child(&cursor);
+        return .{ .cursor = cursor, .more = more };
+    }
+
     pub fn namedChildCount(self: TreeNode) u32 {
         return ts.ts_node_named_child_count(self.raw);
     }
@@ -514,12 +622,72 @@ const WINDOW_BYTES: usize = 16 * 1024;
 /// every predicate in the pinned queries constrains an identifier.
 const PRED_TEXT_MAX: usize = 512;
 
+/// The text a tree was made from: the document, or a piece copied out.
+const Text = union(enum) {
+    rope: *const Rope,
+    flat: []const u8,
+
+    fn read(self: Text, s: u32, e: u32, buf: []u8) []const u8 {
+        return switch (self) {
+            .rope => |rope| readText(rope, s, e, buf),
+            .flat => |t| t[s..@min(e, s + buf.len)],
+        };
+    }
+};
+
+/// One parse of one document on another thread, over its own copies of
+/// the text and the old tree. `run` is the only thing the other thread may
+/// call; the thread that made the job hands it to `Highlighter.finish` and
+/// destroys it, also when the highlighter is gone by then.
+pub const ParseJob = struct {
+    language: *const ts.TSLanguage,
+    text: []u8,
+    revision: u64,
+    old: ?*ts.TSTree,
+    new: ?*ts.TSTree = null,
+    /// Nobody wants the answer any more.
+    cancelled: std.atomic.Value(bool) = .init(false),
+
+    const alloc = std.heap.c_allocator;
+
+    pub fn run(self: *ParseJob) void {
+        const parser = newParser(self.language) catch return;
+        defer ts.ts_parser_delete(parser);
+        const input = ts.TSInput{ .payload = self, .read = readFlat, .encoding = ts.TSInputEncodingUTF8, .decode = null };
+        self.new = ts.ts_parser_parse_with_options(parser, self.old, input, .{ .payload = self, .progress_callback = stop });
+    }
+
+    pub fn destroy(self: *ParseJob) void {
+        if (self.old) |t| ts.ts_tree_delete(t);
+        if (self.new) |t| ts.ts_tree_delete(t);
+        alloc.free(self.text);
+        alloc.destroy(self);
+    }
+
+    fn stop(state: [*c]ts.TSParseState) callconv(.c) bool {
+        const self: *ParseJob = @ptrCast(@alignCast(state.*.payload.?));
+        return self.cancelled.load(.monotonic);
+    }
+
+    fn readFlat(payload: ?*anyopaque, at: u32, _: ts.TSPoint, len: [*c]u32) callconv(.c) [*c]const u8 {
+        const self: *ParseJob = @ptrCast(@alignCast(payload.?));
+        if (at >= self.text.len) {
+            len.* = 0;
+            return null;
+        }
+        len.* = @intCast(self.text.len - at);
+        return self.text.ptr + at;
+    }
+};
+
 pub const Highlighter = struct {
     alloc: std.mem.Allocator,
     lang: Lang,
-    layers: []Layer,
+    /// Exactly one of the two: a tree, or Markdown's own line scanner.
+    layer: ?Layer = null,
+    md: ?markdown.Blocks = null,
 
-    /// Document revision the trees were parsed from. Meaningless while
+    /// Document revision the tree was parsed from. Meaningless while
     /// `parsed` is false.
     revision: u64 = 0,
     parsed: bool = false,
@@ -528,192 +696,60 @@ pub const Highlighter = struct {
     /// highlighter had not yet caught up with (editor_layout's per-line
     /// cache does exactly that).
     gen: u64 = 1,
-    /// True when edits landed since the last parse (the debounce flag
-    /// the GUI polls).
+    /// True when edits landed since the last parse.
     dirty: bool = true,
     /// TSInput read callbacks of the last parse — the zero-copy proof.
     reads: usize = 0,
 
-    // Window cache.
+    /// The parse running elsewhere, and the edits its text lacks.
+    job: ?*ParseJob = null,
+    since: std.ArrayList(ts.TSInputEdit) = .empty,
+
+    // Window cache. While the tree lags, `noteEdits` moves these kinds
+    // with the text.
     win_kinds: std.ArrayList(u8) = .empty,
     win_start: usize = 0,
-    win_end: usize = 0,
-    win_gen: u64 = 0,
     win_valid: bool = false,
 
-    /// A language is one or more layers, painted in order (later wins).
-    /// Markdown is two: the block grammar plus the inline grammar run
-    /// over the SAME bytes. `LanguageUnavailable` for a language with no
-    /// grammar at all.
+    /// Colours of the fenced code blocks seen last, by text and language.
+    fences: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
+    fence_bytes: usize = 0,
+
+    /// `LanguageUnavailable` for a language nothing here can colour.
     pub fn init(alloc: std.mem.Allocator, lang: Lang) Error!Highlighter {
+        var out = Highlighter{ .alloc = alloc, .lang = lang };
+        if (lang == .markdown) {
+            out.md = markdown.Blocks.init(alloc);
+            return out;
+        }
         const grammars = lang.grammars();
         if (grammars.len == 0) return Error.LanguageUnavailable;
-        var layers = try alloc.alloc(Layer, grammars.len);
-        var built: usize = 0;
-        errdefer {
-            for (layers[0..built]) |*l| l.deinit();
-            alloc.free(layers);
-        }
-        for (grammars, 0..) |g, i| {
-            layers[i] = try buildLayer(alloc, layerSpec(g));
-            built = i + 1;
-        }
-        return .{ .alloc = alloc, .lang = lang, .layers = layers };
+        out.layer = try Layer.init(grammars[0]);
+        return out;
     }
 
     pub fn deinit(self: *Highlighter) void {
-        for (self.layers) |*l| l.deinit();
-        self.alloc.free(self.layers);
+        self.dropJob();
+        self.since.deinit(self.alloc);
+        if (self.layer) |*l| l.deinit();
+        if (self.md) |*m| m.deinit();
         self.win_kinds.deinit(self.alloc);
-    }
-
-    fn buildLayer(alloc: std.mem.Allocator, spec: LayerSpec) Error!Layer {
-        const language = spec.language() orelse return Error.LanguageUnavailable;
-        const parser = ts.ts_parser_new() orelse return Error.LanguageUnavailable;
-        errdefer ts.ts_parser_delete(parser);
-        if (!ts.ts_parser_set_language(parser, language)) return Error.LanguageUnavailable;
-
-        var err_off: u32 = 0;
-        var err_type: ts.TSQueryError = ts.TSQueryErrorNone;
-        const query = ts.ts_query_new(
-            language,
-            spec.query.ptr,
-            @intCast(spec.query.len),
-            &err_off,
-            &err_type,
-        ) orelse return Error.LanguageUnavailable;
-        errdefer ts.ts_query_delete(query);
-
-        const n_caps = ts.ts_query_capture_count(query);
-        const capture_kinds = try alloc.alloc(Kind, n_caps);
-        errdefer alloc.free(capture_kinds);
-        for (0..n_caps) |ci| {
-            var len: u32 = 0;
-            const name_ptr = ts.ts_query_capture_name_for_id(query, @intCast(ci), &len);
-            const name = if (name_ptr) |p| p[0..len] else "";
-            capture_kinds[ci] = kindForCapture(name) orelse .none;
-        }
-
-        const n_pat = ts.ts_query_pattern_count(query);
-        const preds = try alloc.alloc([]Predicate, n_pat);
-        var pat_built: usize = 0;
-        errdefer {
-            for (preds[0..pat_built]) |p| {
-                for (p) |*pp| pp.deinit(alloc);
-                alloc.free(p);
-            }
-            alloc.free(preds);
-        }
-        for (0..n_pat) |pi| {
-            preds[pi] = try compilePredicates(alloc, query, @intCast(pi));
-            pat_built = pi + 1;
-        }
-
-        return .{
-            .parser = parser,
-            .query = query,
-            .capture_kinds = capture_kinds,
-            .preds = preds,
-            .alloc = alloc,
-        };
-    }
-
-    fn compilePredicates(
-        alloc: std.mem.Allocator,
-        query: *ts.TSQuery,
-        pattern_index: u32,
-    ) Error![]Predicate {
-        var count: u32 = 0;
-        const steps_ptr = ts.ts_query_predicates_for_pattern(query, pattern_index, &count);
-        var out: std.ArrayList(Predicate) = .empty;
-        errdefer {
-            for (out.items) |*p| p.deinit(alloc);
-            out.deinit(alloc);
-        }
-        if (count == 0 or steps_ptr == null) return out.toOwnedSlice(alloc);
-        const steps = steps_ptr[0..count];
-
-        var i: usize = 0;
-        while (i < steps.len) {
-            // One predicate runs up to the Done sentinel.
-            var j = i;
-            while (j < steps.len and steps[j].type != ts.TSQueryPredicateStepTypeDone) j += 1;
-            const group = steps[i..j];
-            i = j + 1;
-            if (group.len == 0) continue;
-            if (group[0].type != ts.TSQueryPredicateStepTypeString) continue;
-
-            const name = queryString(query, group[0].value_id);
-            const kind = predKindFromName(name);
-            if (kind == .ignored) continue;
-            if (group.len < 2 or group[1].type != ts.TSQueryPredicateStepTypeCapture) continue;
-
-            var args: std.ArrayList([]u8) = .empty;
-            errdefer {
-                for (args.items) |a| alloc.free(a);
-                args.deinit(alloc);
-            }
-            for (group[2..]) |st| {
-                const s = if (st.type == ts.TSQueryPredicateStepTypeString)
-                    queryString(query, st.value_id)
-                else
-                    captureName(query, st.value_id);
-                try args.append(alloc, try alloc.dupe(u8, s));
-            }
-
-            var pred = Predicate{
-                .kind = kind,
-                .capture = group[1].value_id,
-                .args = try args.toOwnedSlice(alloc),
-            };
-            errdefer pred.deinit(alloc);
-            if ((kind == .match or kind == .not_match) and pred.args.len > 0) {
-                const arena = try alloc.create(std.heap.ArenaAllocator);
-                arena.* = std.heap.ArenaAllocator.init(alloc);
-                const aa = arena.allocator();
-                const norm = normalizePattern(aa, pred.args[0]) catch {
-                    arena.deinit();
-                    alloc.destroy(arena);
-                    pred.kind = .ignored;
-                    try out.append(alloc, pred);
-                    continue;
-                };
-                if (pattern.compile(aa, norm, false)) |m| {
-                    pred.matcher = m;
-                    pred.arena = arena;
-                } else |_| {
-                    arena.deinit();
-                    alloc.destroy(arena);
-                    pred.kind = .ignored;
-                }
-            }
-            try out.append(alloc, pred);
-        }
-        return out.toOwnedSlice(alloc);
-    }
-
-    fn queryString(query: *ts.TSQuery, id: u32) []const u8 {
-        var len: u32 = 0;
-        const p = ts.ts_query_string_value_for_id(query, id, &len) orelse return "";
-        return p[0..len];
-    }
-
-    fn captureName(query: *ts.TSQuery, id: u32) []const u8 {
-        var len: u32 = 0;
-        const p = ts.ts_query_capture_name_for_id(query, id, &len) orelse return "";
-        return p[0..len];
+        self.clearFences();
+        self.fences.deinit(self.alloc);
     }
 
     // ---- parsing ------------------------------------------------------
 
-    /// Drop every tree — a wholesale document replacement (file reload,
+    /// Drop the tree — a wholesale document replacement (file reload,
     /// language change) has no incremental relationship to the old one.
     pub fn reset(self: *Highlighter) void {
-        for (self.layers) |*l| {
+        self.dropJob();
+        if (self.layer) |*l| {
             if (l.tree) |t| ts.ts_tree_delete(t);
             l.tree = null;
             ts.ts_parser_reset(l.parser);
         }
+        if (self.md) |*m| m.reset();
         self.parsed = false;
         self.dirty = true;
         self.win_valid = false;
@@ -722,6 +758,13 @@ pub const Highlighter = struct {
     const ReadState = struct {
         rope: *const Rope,
         reads: usize = 0,
+        /// `clock.nowNs()` to give up at; 0 = never.
+        until: u64 = 0,
+
+        fn late(state: [*c]ts.TSParseState) callconv(.c) bool {
+            const st: *ReadState = @ptrCast(@alignCast(state.*.payload.?));
+            return st.until != 0 and clock.nowNs() > st.until;
+        }
     };
 
     fn tsRead(
@@ -750,12 +793,17 @@ pub const Highlighter = struct {
     }
 
     /// Replay `edits` (pre-transaction coordinates, sorted) onto the old
-    /// trees. Call BEFORE `doc.applyTransaction` — `doc` must still be
+    /// tree. Call BEFORE `doc.applyTransaction` — `doc` must still be
     /// the pre-edit text.
     pub fn noteEdits(self: *Highlighter, doc: *const Document, edits: []const tr.Edit) void {
         self.dirty = true;
-        self.win_valid = false;
-        if (!self.parsed) return;
+        if (self.md) |*m| {
+            self.win_valid = false;
+            return m.noteEdits(&doc.rope, edits);
+        }
+        self.moveWindow(edits);
+        const layer = &self.layer.?;
+        if (layer.tree == null and self.job == null) return;
         // Back-to-front, exactly like Document.applyEdits: each edit is
         // in pre-transaction coordinates, so applying the LAST one first
         // keeps every earlier offset valid against the tree.
@@ -764,20 +812,45 @@ pub const Highlighter = struct {
             i -= 1;
             const e = edits[i];
             const start_pt = pointAt(&doc.rope, e.offset);
-            const old_end_pt = pointAt(&doc.rope, e.offset + e.deleted_len);
-            const new_end_pt = advancePoint(start_pt, e.inserted);
             const edit = ts.TSInputEdit{
                 .start_byte = @intCast(e.offset),
                 .old_end_byte = @intCast(e.offset + e.deleted_len),
                 .new_end_byte = @intCast(e.offset + e.inserted.len),
                 .start_point = start_pt,
-                .old_end_point = old_end_pt,
-                .new_end_point = new_end_pt,
+                .old_end_point = pointAt(&doc.rope, e.offset + e.deleted_len),
+                .new_end_point = advancePoint(start_pt, e.inserted),
             };
-            for (self.layers) |*l| {
-                if (l.tree) |t| ts.ts_tree_edit(t, &edit);
-            }
+            if (layer.tree) |t| ts.ts_tree_edit(t, &edit);
+            if (self.job != null) self.since.append(self.alloc, edit) catch self.dropJob();
         }
+    }
+
+    /// Edits past this many repaint rather than move the window.
+    const MOVE_EDITS = 64;
+
+    fn moveWindow(self: *Highlighter, edits: []const tr.Edit) void {
+        if (!self.win_valid) return;
+        self.win_valid = false;
+        if (edits.len > MOVE_EDITS) return;
+        const k = &self.win_kinds;
+        var i = edits.len;
+        while (i > 0) {
+            i -= 1;
+            const e = edits[i];
+            const s = e.offset;
+            const d = s + e.deleted_len;
+            if (s > self.win_start + k.items.len) continue;
+            if (d < self.win_start) {
+                self.win_start = self.win_start - e.deleted_len + e.inserted.len;
+                continue;
+            }
+            if (s < self.win_start or d > self.win_start + k.items.len or e.inserted.len > WINDOW_BYTES) return;
+            const at = s - self.win_start;
+            const near: u8 = if (at > 0) k.items[at - 1] else if (at < k.items.len) k.items[at] else 0;
+            k.replaceRange(self.alloc, at, e.deleted_len, &.{}) catch return;
+            @memset(k.addManyAt(self.alloc, at, e.inserted.len) catch return, near);
+        }
+        self.win_valid = true;
     }
 
     /// Wire this highlighter into `doc` so EVERY mutation path — typing,
@@ -793,26 +866,39 @@ pub const Highlighter = struct {
         self.noteEdits(doc, edits);
     }
 
-    /// (Re-)parse `doc`. Incremental when a previous tree survived
-    /// `noteEdits`; a full parse otherwise. Cheap to call when already
-    /// current — it returns immediately.
+    /// (Re-)parse `doc`, however long it takes. Incremental when a previous
+    /// tree survived `noteEdits`; a full parse otherwise. Cheap to call when
+    /// already current — it returns immediately.
     pub fn parse(self: *Highlighter, doc: *const Document) Error!void {
-        if (self.parsed and !self.dirty and self.revision == doc.revision) return;
-        var st = ReadState{ .rope = &doc.rope };
-        const input = ts.TSInput{
-            .payload = &st,
-            .read = tsRead,
-            .encoding = ts.TSInputEncodingUTF8,
-            .decode = null,
-        };
-        for (self.layers) |*l| {
-            const new_tree = ts.ts_parser_parse(l.parser, l.tree, input);
-            if (new_tree) |nt| {
-                if (l.tree) |old| ts.ts_tree_delete(old);
-                l.tree = nt;
-            }
+        _ = try self.parseFor(doc, 0);
+    }
+
+    /// `parse`, given up after `ns` nanoseconds (0 = never). @return false
+    /// when it was: `startJob` is the way on.
+    pub fn parseFor(self: *Highlighter, doc: *const Document, ns: u64) Error!bool {
+        if (!self.isStale(doc)) return true;
+        if (self.md) |*m| {
+            try m.sync(&doc.rope);
+        } else {
+            const layer = &self.layer.?;
+            var st = ReadState{ .rope = &doc.rope, .until = if (ns == 0) 0 else clock.nowNs() + ns };
+            const input = ts.TSInput{ .payload = &st, .read = tsRead, .encoding = ts.TSInputEncodingUTF8, .decode = null };
+            const tree = ts.ts_parser_parse_with_options(layer.parser, layer.tree, input, .{
+                .payload = &st,
+                .progress_callback = ReadState.late,
+            }) orelse {
+                ts.ts_parser_reset(layer.parser);
+                return false;
+            };
+            layer.setTree(tree);
+            self.reads = st.reads;
+            self.dropJob();
         }
-        self.reads = st.reads;
+        self.landed(doc);
+        return true;
+    }
+
+    fn landed(self: *Highlighter, doc: *const Document) void {
         self.revision = doc.revision;
         self.parsed = true;
         self.dirty = false;
@@ -820,7 +906,50 @@ pub const Highlighter = struct {
         self.win_valid = false;
     }
 
-    /// True when the trees do not describe `doc` as it stands.
+    /// A parse of `doc` as it stands for another thread to `run`; null
+    /// while one is out already, or when there is nothing to parse.
+    pub fn startJob(self: *Highlighter, doc: *const Document) ?*ParseJob {
+        const layer = if (self.layer) |*l| l else return null;
+        if (self.job != null or !self.isStale(doc)) return null;
+        const a = ParseJob.alloc;
+        const job = a.create(ParseJob) catch return null;
+        job.* = .{
+            .language = layer.def.language,
+            .text = doc.rope.sliceAlloc(a, 0, doc.rope.len()) catch {
+                a.destroy(job);
+                return null;
+            },
+            .revision = doc.revision,
+            .old = if (layer.tree) |t| ts.ts_tree_copy(t) else null,
+        };
+        self.job = job;
+        self.since.clearRetainingCapacity();
+        return job;
+    }
+
+    /// Take what `job` found. @return true when `doc` is current with it;
+    /// false when edits came in meanwhile (or the job is not ours), and a
+    /// further, now incremental, parse is due.
+    pub fn finish(self: *Highlighter, job: *ParseJob, doc: *const Document) bool {
+        if (self.job != job) return false;
+        self.job = null;
+        defer self.since.clearRetainingCapacity();
+        const tree = job.new orelse return false;
+        job.new = null;
+        for (self.since.items) |*e| ts.ts_tree_edit(tree, e);
+        self.layer.?.setTree(tree);
+        if (self.since.items.len > 0 or job.revision != doc.revision) return false;
+        self.landed(doc);
+        return true;
+    }
+
+    fn dropJob(self: *Highlighter) void {
+        if (self.job) |j| j.cancelled.store(true, .monotonic);
+        self.job = null;
+        self.since.clearRetainingCapacity();
+    }
+
+    /// True when the tree does not describe `doc` as it stands.
     pub fn isStale(self: *const Highlighter, doc: *const Document) bool {
         return !self.parsed or self.dirty or self.revision != doc.revision;
     }
@@ -828,8 +957,9 @@ pub const Highlighter = struct {
     // ---- kinds --------------------------------------------------------
 
     /// Kind byte per document byte of [start, end). `out.len` must be
-    /// `end - start`. `error.Stale` when the highlighter lags `doc` —
-    /// the caller renders unhighlighted rather than mispainted.
+    /// `end - start`. While the tree lags `doc` this answers with the last
+    /// colours, moved along with the edits, or with `error.Stale` where
+    /// there are none; the caller then renders unhighlighted.
     pub fn fillKinds(
         self: *Highlighter,
         doc: *const Document,
@@ -838,28 +968,73 @@ pub const Highlighter = struct {
         out: []u8,
     ) Error!void {
         std.debug.assert(out.len == end - start);
-        if (self.isStale(doc)) return Error.Stale;
-        if (out.len == 0) return;
-        if (!self.win_valid or start < self.win_start or end > self.win_end)
-            try self.rebuildWindow(doc, start, end);
+        const inside = self.win_valid and start >= self.win_start and end <= self.win_start + self.win_kinds.items.len;
+        if (!inside) {
+            if (self.isStale(doc)) return Error.Stale;
+            if (out.len == 0) return;
+            // Coming from below, the next line asked for is above this one.
+            const up = self.win_valid and start < self.win_start;
+            const from = if (up) start -| WINDOW_BYTES / 2 else start;
+            const to = @min(doc.rope.len(), @max(end, from + WINDOW_BYTES));
+            self.win_valid = false;
+            try self.win_kinds.resize(self.alloc, to - from);
+            try self.paint(doc, from, self.win_kinds.items);
+            self.win_start = from;
+            self.win_valid = true;
+        }
         const off = start - self.win_start;
         @memcpy(out, self.win_kinds.items[off .. off + out.len]);
     }
 
-    fn rebuildWindow(self: *Highlighter, doc: *const Document, start: usize, end: usize) Error!void {
-        const n = doc.rope.len();
-        const ws = start;
-        const we = @min(n, @max(end, start + WINDOW_BYTES));
-        self.win_kinds.clearRetainingCapacity();
-        try self.win_kinds.appendNTimes(self.alloc, 0, we - ws);
-        self.win_start = ws;
-        self.win_end = we;
-        self.win_gen = self.gen;
-        self.win_valid = true;
-        for (self.layers) |*l| try self.paintLayer(doc, l, ws, we);
+    /// `fillKinds` for somebody who reads far from the text on screen (a
+    /// minimap): straight into `out`, the window on screen left alone.
+    pub fn paintKinds(self: *Highlighter, doc: *const Document, start: usize, out: []u8) Error!void {
+        if (self.isStale(doc)) return Error.Stale;
+        try self.paint(doc, start, out);
     }
 
-    /// Paint one layer's captures over [ws, we). Painting order is
+    fn paint(self: *Highlighter, doc: *const Document, start: usize, out: []u8) Error!void {
+        if (self.md) |*m| return m.paint(&doc.rope, start, out, .{ .ctx = self, .paint = paintFence });
+        const layer = self.layer.?;
+        @memset(out, 0);
+        const tree = layer.tree orelse return;
+        try paintTree(self.alloc, .{ .rope = &doc.rope }, layer.def, tree, start, out);
+    }
+
+    /// Longest fenced block coloured in its own language, and how much of
+    /// the result is kept.
+    const FENCE_MAX = 32 * 1024;
+    const FENCES_MAX = 256 * 1024;
+
+    fn clearFences(self: *Highlighter) void {
+        var it = self.fences.valueIterator();
+        while (it.next()) |k| self.alloc.free(k.*);
+        self.fences.clearRetainingCapacity();
+        self.fence_bytes = 0;
+    }
+
+    fn paintFence(ctx: *anyopaque, name: []const u8, text: []const u8, kinds: []u8) void {
+        const self: *Highlighter = @ptrCast(@alignCast(ctx));
+        const lang = languages.byFenceName(name) orelse return;
+        if (lang.grammars().len == 0 or text.len > FENCE_MAX) return;
+        const key = std.hash.Wyhash.hash(@intFromEnum(lang), text);
+        if (self.fences.get(key)) |have| if (have.len == kinds.len) return @memcpy(kinds, have);
+
+        const def = LayerDef.of(lang.grammars()[0]) catch return;
+        const parser = newParser(def.language) catch return;
+        defer ts.ts_parser_delete(parser);
+        const tree = ts.ts_parser_parse_string(parser, null, text.ptr, @intCast(text.len)) orelse return;
+        defer ts.ts_tree_delete(tree);
+        @memset(kinds, 0);
+        paintTree(self.alloc, .{ .flat = text }, def, tree, 0, kinds) catch return;
+
+        if (self.fence_bytes + kinds.len > FENCES_MAX) self.clearFences();
+        const keep = self.alloc.dupe(u8, kinds) catch return;
+        self.fences.putNoClobber(self.alloc, key, keep) catch return self.alloc.free(keep);
+        self.fence_bytes += keep.len;
+    }
+
+    /// Paint a tree's captures over [ws, ws + out.len). Painting order is
     /// (start asc, end desc, pattern index asc), so the LAST thing
     /// written — and therefore the winner — is the innermost node, and
     /// among equal ranges the pattern declared LATEST.
@@ -873,19 +1048,20 @@ pub const Highlighter = struct {
     ///
     /// Painting into a flat byte array (rather than merging span lists)
     /// is fine because a window is a few tens of KB.
-    fn paintLayer(
-        self: *Highlighter,
-        doc: *const Document,
-        layer: *Layer,
+    fn paintTree(
+        alloc: std.mem.Allocator,
+        text: Text,
+        def: *const LayerDef,
+        tree: *const ts.TSTree,
         ws: usize,
-        we: usize,
+        out: []u8,
     ) Error!void {
-        const tree = layer.tree orelse return;
+        const we = ws + out.len;
         const cursor = ts.ts_query_cursor_new() orelse return;
         defer ts.ts_query_cursor_delete(cursor);
         _ = ts.ts_query_cursor_set_byte_range(cursor, @intCast(ws), @intCast(we));
         const root = ts.ts_tree_root_node(tree);
-        ts.ts_query_cursor_exec(cursor, layer.query, root);
+        ts.ts_query_cursor_exec(cursor, def.query, root);
 
         const Item = struct {
             start: u32,
@@ -894,22 +1070,22 @@ pub const Highlighter = struct {
             kind: Kind,
         };
         var items: std.ArrayList(Item) = .empty;
-        defer items.deinit(self.alloc);
+        defer items.deinit(alloc);
 
         var m: ts.TSQueryMatch = undefined;
         while (ts.ts_query_cursor_next_match(cursor, &m)) {
             const caps = if (m.capture_count == 0) &[_]ts.TSQueryCapture{} else m.captures[0..m.capture_count];
-            if (!self.predicatesHold(doc, layer, m.pattern_index, caps)) continue;
+            if (!predicatesHold(text, def, m.pattern_index, caps)) continue;
             for (caps) |cap| {
-                const kind = if (cap.index < layer.capture_kinds.len)
-                    layer.capture_kinds[cap.index]
+                const kind = if (cap.index < def.capture_kinds.len)
+                    def.capture_kinds[cap.index]
                 else
                     .none;
                 if (kind == .none) continue;
                 const s = ts.ts_node_start_byte(cap.node);
                 const e = ts.ts_node_end_byte(cap.node);
                 if (e <= s) continue;
-                try items.append(self.alloc, .{
+                try items.append(alloc, .{
                     .start = s,
                     .end = e,
                     .pat = @intCast(m.pattern_index),
@@ -926,24 +1102,22 @@ pub const Highlighter = struct {
             }
         }.lt);
 
-        const buf = self.win_kinds.items;
         for (items.items) |it| {
             const s = @max(@as(usize, it.start), ws);
             const e = @min(@as(usize, it.end), we);
             if (e <= s) continue;
-            @memset(buf[s - ws .. e - ws], @intFromEnum(it.kind));
+            @memset(out[s - ws .. e - ws], @intFromEnum(it.kind));
         }
     }
 
     fn predicatesHold(
-        self: *Highlighter,
-        doc: *const Document,
-        layer: *Layer,
+        source: Text,
+        def: *const LayerDef,
         pattern_index: u32,
         caps: []const ts.TSQueryCapture,
     ) bool {
-        if (pattern_index >= layer.preds.len) return true;
-        const preds = layer.preds[pattern_index];
+        if (pattern_index >= def.preds.len) return true;
+        const preds = def.preds[pattern_index];
         if (preds.len == 0) return true;
         var buf: [PRED_TEXT_MAX]u8 = undefined;
         for (preds) |p| {
@@ -951,7 +1125,7 @@ pub const Highlighter = struct {
             const node = nodeForCapture(caps, p.capture) orelse continue;
             const s = ts.ts_node_start_byte(node);
             const e = ts.ts_node_end_byte(node);
-            const text = readText(&doc.rope, s, e, &buf);
+            const text = source.read(s, e, &buf);
             const ok = switch (p.kind) {
                 .eq => p.args.len > 0 and std.mem.eql(u8, text, p.args[0]),
                 .not_eq => p.args.len > 0 and !std.mem.eql(u8, text, p.args[0]),
@@ -963,7 +1137,6 @@ pub const Highlighter = struct {
             };
             if (!ok) return false;
         }
-        _ = self;
         return true;
     }
 
@@ -1039,13 +1212,10 @@ pub const Highlighter = struct {
     /// multi-second stall; the list is simply truncated.
     pub const WALK_BUDGET: usize = 200_000;
 
-    /// The tree structural queries read: layer 0, the primary grammar.
-    /// Markdown's second (inline) layer describes spans inside a
-    /// paragraph, never blocks or brackets, so it has nothing to add
-    /// here.
+    /// The tree structural queries read; Markdown has none and answers
+    /// each of them from its lines.
     fn primaryTree(self: *const Highlighter) ?*ts.TSTree {
-        if (self.layers.len == 0) return null;
-        return self.layers[0].tree;
+        return (self.layer orelse return null).tree;
     }
 
     /// Root of the primary tree as a walkable cursor, or null when
@@ -1071,6 +1241,7 @@ pub const Highlighter = struct {
     /// scanner when a tree exists, or that correctness would be undone.
     pub fn bracketAt(self: *Highlighter, doc: *const Document, offset: usize) Error!?BracketPair {
         if (self.isStale(doc)) return Error.Stale;
+        if (self.md) |*m| return m.bracketAt(&doc.rope, offset);
         const tree = self.primaryTree() orelse return null;
         const root = ts.ts_tree_root_node(tree);
         if (ts.ts_node_is_null(root)) return null;
@@ -1111,11 +1282,12 @@ pub const Highlighter = struct {
         if (ts.ts_node_is_null(parent)) return null;
 
         const want: u8 = if (kind.opening) structure.CLOSERS[kind.idx] else structure.OPENERS[kind.idx];
-        const n = ts.ts_node_child_count(parent);
         var found: ?usize = null;
-        var i: u32 = 0;
-        while (i < n) : (i += 1) {
-            const child = ts.ts_node_child(parent, i);
+        var cursor = ts.ts_tree_cursor_new(parent);
+        defer ts.ts_tree_cursor_delete(&cursor);
+        var more = ts.ts_tree_cursor_goto_first_child(&cursor);
+        while (more) : (more = ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            const child = ts.ts_tree_cursor_current_node(&cursor);
             const s = ts.ts_node_start_byte(child);
             const e = ts.ts_node_end_byte(child);
             if (e != s + 1) continue;
@@ -1149,6 +1321,7 @@ pub const Highlighter = struct {
         end: usize,
     ) Error!?structure.Range {
         if (self.isStale(doc)) return Error.Stale;
+        if (self.md) |*m| return m.expand(&doc.rope, start, end);
         const tree = self.primaryTree() orelse return null;
         const root = ts.ts_tree_root_node(tree);
         if (ts.ts_node_is_null(root)) return null;
@@ -1176,6 +1349,7 @@ pub const Highlighter = struct {
         line: usize,
     ) Error!?FoldRegion {
         if (self.isStale(doc)) return Error.Stale;
+        if (self.md) |*m| return m.foldAt(&doc.rope, line);
         const tree = self.primaryTree() orelse return null;
         const root = ts.ts_tree_root_node(tree);
         if (ts.ts_node_is_null(root)) return null;
@@ -1205,6 +1379,7 @@ pub const Highlighter = struct {
         offset: usize,
     ) Error!?FoldRegion {
         if (self.isStale(doc)) return Error.Stale;
+        if (self.md) |*m| return m.foldAround(&doc.rope, doc.rope.newlinesBefore(offset));
         const tree = self.primaryTree() orelse return null;
         const root = ts.ts_tree_root_node(tree);
         if (ts.ts_node_is_null(root)) return null;
@@ -1237,11 +1412,21 @@ pub const Highlighter = struct {
         if (self.isStale(doc)) return Error.Stale;
         var out: std.ArrayList(FoldRegion) = .empty;
         errdefer out.deinit(alloc);
+        if (self.md) |*m| {
+            var line = doc.rope.newlinesBefore(from);
+            if (doc.rope.lineToOffset(line) < from) line += 1;
+            while (line < doc.rope.lineCount() and doc.rope.lineToOffset(line) < to) : (line += 1) {
+                if (m.foldAt(&doc.rope, line)) |fold| try out.append(alloc, fold);
+            }
+            return out.toOwnedSlice(alloc);
+        }
         const tree = self.primaryTree() orelse return out.toOwnedSlice(alloc);
         const root = ts.ts_tree_root_node(tree);
         if (!ts.ts_node_is_null(root)) {
             var budget: usize = WALK_BUDGET;
-            try collectFolds(alloc, doc, root, from, to, &out, &budget, 0);
+            var cursor = ts.ts_tree_cursor_new(root);
+            defer ts.ts_tree_cursor_delete(&cursor);
+            try collectFolds(alloc, doc, &cursor, from, to, &out, &budget, 0);
         }
         const kept = structure.normalizeRegions(out.items);
         out.shrinkRetainingCapacity(kept.len);
@@ -1291,10 +1476,12 @@ pub const Highlighter = struct {
     /// this only exists so a pathological input cannot blow the stack.
     const WALK_DEPTH: usize = 256;
 
+    /// By cursor: asking a node for its i-th child counts from the first
+    /// one every time, which a long list turns into minutes.
     fn collectFolds(
         alloc: std.mem.Allocator,
         doc: *const Document,
-        node: ts.TSNode,
+        cursor: *ts.TSTreeCursor,
         from: usize,
         to: usize,
         out: *std.ArrayList(FoldRegion),
@@ -1302,20 +1489,21 @@ pub const Highlighter = struct {
         depth: usize,
     ) Error!void {
         if (depth >= WALK_DEPTH) return;
-        const n = ts.ts_node_child_count(node);
-        var i: u32 = 0;
-        while (i < n) : (i += 1) {
-            if (budget.* == 0) return;
+        if (ts.ts_tree_cursor_goto_first_child_for_byte(cursor, @intCast(from)) < 0) return;
+        while (budget.* > 0) {
             budget.* -= 1;
-            const child = ts.ts_node_child(node, i);
+            const child = ts.ts_tree_cursor_current_node(cursor);
             const s: usize = ts.ts_node_start_byte(child);
-            const e: usize = ts.ts_node_end_byte(child);
-            if (e <= from or s >= to) continue;
-            if (s >= from) {
-                if (foldOf(doc, child)) |r| try out.append(alloc, r);
+            if (s >= to) break;
+            if (ts.ts_node_end_byte(child) > from) {
+                if (s >= from) {
+                    if (foldOf(doc, child)) |r| try out.append(alloc, r);
+                }
+                try collectFolds(alloc, doc, cursor, from, to, out, budget, depth + 1);
             }
-            try collectFolds(alloc, doc, child, from, to, out, budget, depth + 1);
+            if (!ts.ts_tree_cursor_goto_next_sibling(cursor)) break;
         }
+        _ = ts.ts_tree_cursor_goto_parent(cursor);
     }
 };
 
@@ -1631,12 +1819,21 @@ test "syntax: json spans keys, strings and numbers" {
     try testing.expect(spans.len >= 4);
 }
 
-test "syntax: markdown block and inline layers both paint" {
+test "syntax: a fenced block is coloured in the language it names" {
     const a = testing.allocator;
     const src =
         \\# Title
         \\
         \\Some *emphasis* and `code`.
+        \\
+        \\- item
+        \\  ```zig
+        \\  const n = "text";
+        \\  ```
+        \\
+        \\```
+        \\const plain
+        \\```
         \\
     ;
     var doc = try openDoc(src);
@@ -1645,11 +1842,83 @@ test "syntax: markdown block and inline layers both paint" {
     defer hl.deinit();
     try hl.parse(&doc);
     try testing.expectEqual(Kind.heading, try kindOfFirst(&hl, &doc, src, "Title"));
-    // The inline layer paints over the block layer's plain paragraph.
-    // The `*` itself is a delimiter capture; the word inside is the
-    // emphasis run.
     try testing.expectEqual(Kind.emphasis, try kindOfFirst(&hl, &doc, src, "emphasis"));
     try testing.expectEqual(Kind.string, try kindOfFirst(&hl, &doc, src, "code`"));
+    try testing.expectEqual(Kind.keyword, try kindOfFirst(&hl, &doc, src, "const n"));
+    try testing.expectEqual(Kind.string, try kindOfFirst(&hl, &doc, src, "text"));
+    try testing.expectEqual(Kind.string, try kindOfFirst(&hl, &doc, src, "const plain"));
+    try testing.expectEqual(@as(u32, 1), hl.fences.count());
+}
+
+test "syntax: a parse on another thread lands, with the edits made meanwhile" {
+    const a = testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    for (0..4000) |_| try text.appendSlice(a, "pub fn name(arg: u32) void { return other(arg, 12); }\n");
+    var doc = try openDoc(text.items);
+    defer doc.deinit();
+    var hl = try Highlighter.init(a, .zig);
+    defer hl.deinit();
+    hl.attach(&doc);
+
+    // 200 KB do not fit in a tenth of a millisecond.
+    try testing.expect(!try hl.parseFor(&doc, 100 * std.time.ns_per_us));
+    try testing.expect(hl.isStale(&doc));
+    const job = hl.startJob(&doc).?;
+    try testing.expectEqual(@as(?*ParseJob, null), hl.startJob(&doc));
+    var tx = tr.Transaction.init(doc.revision);
+    defer tx.deinit(a);
+    try tx.addInsert(a, 0, "const z = 0;\n");
+    _ = try doc.applyTransaction(&tx);
+    const th = try std.Thread.spawn(.{}, ParseJob.run, .{job});
+    th.join();
+    try testing.expect(!hl.finish(job, &doc));
+    job.destroy();
+    // What is left to do is the edit, not the document.
+    try hl.parse(&doc);
+    try testing.expect(hl.reads < 20);
+    try testing.expectEqual(Kind.keyword, try hl.kindAt(&doc, 0));
+    try testing.expectEqual(Kind.keyword, try hl.kindAt(&doc, 13));
+
+    // One nobody waits for any more is told so, and its answer refused.
+    hl.reset();
+    const late = hl.startJob(&doc).?;
+    hl.reset();
+    try testing.expect(late.cancelled.load(.monotonic));
+    late.run();
+    try testing.expect(!hl.finish(late, &doc));
+    late.destroy();
+}
+
+test "syntax: many big Markdown documents cost little time and memory" {
+    // His notes: 95 of 100 to 480 KB. The grammar this scanner replaced
+    // took 23 MB and 140 ms for one, and its inline half five times that.
+    const a = testing.allocator;
+    const words = "Some **bold** words, `code` and a [link](http://a.b). ";
+    const part = "## Part\n\n" ++ words ++ words ++ words ++ "\n- item one, " ++ words ++ "\n\n```\ncode\n```\n\n";
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    while (text.items.len < 480 * 1024) try text.appendSlice(a, part);
+    var doc = try openDoc(text.items);
+    defer doc.deinit();
+    var hls: [95]Highlighter = undefined;
+    var made: usize = 0;
+    defer for (hls[0..made]) |*h| h.deinit();
+    var screen: [8 * 1024]u8 = undefined;
+    const t0 = clock.nowMs();
+    for (&hls) |*h| {
+        h.* = try Highlighter.init(a, .markdown);
+        made += 1;
+        try h.parse(&doc);
+        try h.fillKinds(&doc, 0, screen.len, &screen);
+        const md = &h.md.?;
+        const bytes = md.lines.capacity * @sizeOf(markdown.Line) + md.buf.capacity + h.win_kinds.capacity;
+        try testing.expect(bytes < 2 * doc.rope.len());
+    }
+    // 45 MB of text, about 0.2 s in a release build.
+    try testing.expect(clock.nowMs() - t0 < 20_000);
+    // Colours are made for the window asked for and no further.
+    try testing.expect(hls[0].win_kinds.items.len <= WINDOW_BYTES + screen.len);
 }
 
 test "syntax: incremental re-parse moves spans and rejects stale reads" {
@@ -1674,10 +1943,17 @@ test "syntax: incremental re-parse moves spans and rejects stale reads" {
     hl.noteEdits(&doc, tx.edits.items);
     _ = try doc.applyTransaction(&tx);
 
-    // Stale until re-parsed — never last revision's spans on this text.
+    // Stale until re-parsed: no structure, and the colours it had move
+    // along with the text; where there were none it refuses.
     try testing.expect(hl.isStale(&doc));
+    try testing.expectError(Error.Stale, hl.bracketAt(&doc, 0));
+    try testing.expectEqual(Kind.keyword, try hl.kindAt(&doc, 26));
+    var far = try openDoc(src);
+    defer far.deinit();
+    var never = try Highlighter.init(a, .zig);
+    defer never.deinit();
     var one: [1]u8 = .{0};
-    try testing.expectError(Error.Stale, hl.fillKinds(&doc, 0, 1, &one));
+    try testing.expectError(Error.Stale, never.fillKinds(&far, 0, 1, &one));
 
     try hl.parse(&doc);
     try testing.expect(hl.gen > gen0);

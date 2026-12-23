@@ -32,6 +32,7 @@ const std = @import("std");
 const Document = @import("document.zig").Document;
 const tr = @import("transaction.zig");
 const syntax = @import("syntax.zig");
+const markdown = @import("markdown.zig");
 const strz = @import("../util/strz.zig");
 
 /// LSP `SymbolKind` folded onto what an outline can usefully show. The
@@ -322,14 +323,6 @@ const json_spec = LangSpec{
     .opaque_bodies = &.{},
 };
 
-const markdown_spec = LangSpec{
-    .symbols = &.{
-        .{ .node = "atx_heading", .kind = .heading },
-        .{ .node = "setext_heading", .kind = .heading },
-    },
-    .opaque_bodies = &.{},
-};
-
 const cpp_spec = LangSpec{
     .symbols = &(c_symbols ++ [_]LangSpec.Entry{
         .{ .node = "class_specifier", .kind = .class },
@@ -465,7 +458,6 @@ fn specFor(g: syntax.Grammar) LangSpec {
         .c => c_spec,
         .cpp => cpp_spec,
         .json => json_spec,
-        .markdown => markdown_spec,
         .python => python_spec,
         .rust => rust_spec,
         .javascript, .typescript, .tsx => js_spec,
@@ -477,7 +469,7 @@ fn specFor(g: syntax.Grammar) LangSpec {
         .css => css_spec,
         .yaml => yaml_spec,
         .toml => toml_spec,
-        .markdown_inline, .html, .xml, .diff, .dockerfile => none_spec,
+        .html, .xml, .diff, .dockerfile => none_spec,
     };
 }
 
@@ -512,6 +504,14 @@ pub fn fromTree(
     doc: *const Document,
     lang: syntax.Lang,
 ) (syntax.Error || std.mem.Allocator.Error)!void {
+    if (hl.md) |*md| {
+        if (hl.isStale(doc)) return syntax.Error.Stale;
+        out.clear();
+        try fromHeadings(out, md, doc);
+        out.source = .tree;
+        out.revision = doc.revision;
+        return;
+    }
     const root = (try hl.rootNode(doc)) orelse return;
     out.clear();
     const grammars = lang.grammars();
@@ -521,6 +521,44 @@ pub fn fromTree(
     try walk(out, doc, root, spec, 0, 0, &buf);
     out.source = .tree;
     out.revision = doc.revision;
+}
+
+/// A Markdown document's headings, each as deep as the ones it is under.
+fn fromHeadings(out: *Outline, md: *const markdown.Blocks, doc: *const Document) std.mem.Allocator.Error!void {
+    var above: [8]u3 = undefined;
+    var depth: usize = 0;
+    var line: usize = 0;
+    while (line < md.lines.items.len) : (line += 1) {
+        const level = md.headingLevel(line) orelse continue;
+        if (out.nodes.items.len >= MAX_NODES) {
+            out.truncated = true;
+            return;
+        }
+        while (depth > 0 and above[depth - 1] >= level) depth -= 1;
+        const first = md.paragraphStart(line);
+        const start = doc.rope.lineToOffset(first);
+        const fold = md.foldAt(&doc.rope, line);
+        const last = if (fold) |f| f.end_line else line;
+        var buf: [MAX_NAME + 16]u8 = undefined;
+        const stop = if (line + 1 < doc.rope.lineCount()) doc.rope.lineToOffset(line + 1) - 1 else doc.rope.len();
+        var w: usize = 0;
+        var it = doc.rope.iterateRange(start, @min(stop, start + buf.len));
+        while (it.next()) |chunk| {
+            @memcpy(buf[w .. w + chunk.len], chunk);
+            w += chunk.len;
+        }
+        const name = std.mem.trim(u8, buf[0..w], "# \t\n");
+        try out.push(.{
+            .kind = .heading,
+            .depth = @intCast(depth),
+            .start = start,
+            .end = if (last + 1 < doc.rope.lineCount()) doc.rope.lineToOffset(last + 1) else doc.rope.len(),
+            .sel = start + (@intFromPtr(name.ptr) - @intFromPtr(&buf)),
+            .name = name,
+        });
+        above[depth] = level;
+        depth += 1;
+    }
 }
 
 fn walk(
@@ -533,14 +571,13 @@ fn walk(
     buf: []u8,
 ) std.mem.Allocator.Error!void {
     if (recursion >= WALK_DEPTH) return;
-    const n = node.namedChildCount();
-    var i: u32 = 0;
-    while (i < n) : (i += 1) {
+    var kids = node.children();
+    defer kids.deinit();
+    while (kids.next()) |child| {
         if (out.nodes.items.len >= MAX_NODES) {
             out.truncated = true;
             return;
         }
-        const child = node.namedChild(i) orelse continue;
         const type_name = child.kind();
         if (containsStr(spec.opaque_bodies, type_name)) continue;
 
@@ -585,10 +622,9 @@ const containsStr = strz.contains;
 
 /// The container declaration a wrapper node initialises, if any.
 fn containerChild(spec: LangSpec, node: syntax.TreeNode) ?syntax.TreeNode {
-    const n = node.namedChildCount();
-    var i: u32 = 0;
-    while (i < n) : (i += 1) {
-        const child = node.namedChild(i) orelse continue;
+    var kids = node.children();
+    defer kids.deinit();
+    while (kids.next()) |child| {
         const k = kindFor(spec, child.kind()) orelse continue;
         if (k == .structure or k == .enumeration) return child;
     }
@@ -905,9 +941,11 @@ test "outline: markdown headings become the outline" {
         \\
     , .markdown, &o);
     defer doc.deinit();
-    try testing.expect(o.nodes.items.len >= 2);
+    try testing.expectEqual(@as(usize, 2), o.nodes.items.len);
     try testing.expectEqual(Kind.heading, o.nodes.items[0].kind);
     try testing.expectEqualStrings("Title", o.name(0));
+    try testing.expectEqualStrings("Section", o.name(1));
+    try testing.expectEqual(@as(u16, 1), o.nodes.items[1].depth);
 }
 
 test "outline: a stale highlighter refuses rather than half-answering" {
