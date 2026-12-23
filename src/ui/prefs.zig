@@ -2052,6 +2052,7 @@ fn editorPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     addSwitchRow(@ptrCast(@alignCast(view_group)), ctx, "Wrap at word boundaries", "Soft wrap breaks between words (UAX #14). Off wraps at any character.", &ctx.cfg.editor_wrap_words, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(view_group)), ctx, "Line numbers", "Show the line-number gutter.", &ctx.cfg.editor_line_numbers, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(view_group)), ctx, "Crash recovery", "Snapshot unsaved editor buffers while you type, and offer them back after a crash. Off writes nothing.", &ctx.cfg.editor_crash_recovery, applyOnly);
+    addSwitchRow(@ptrCast(@alignCast(view_group)), ctx, "Reopen everything", "The editor's own window starts as you left it: files, unsaved text, halves and size. Closing it then asks nothing. Unsaved text needs crash recovery.", &ctx.cfg.editor_restore_session, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(view_group)), ctx, "Highlight current line", "A subtle band behind the caret's row. Hidden while a selection or several carets are active.", &ctx.cfg.editor_highlight_current_line, applyOnly);
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(view_group)));
 

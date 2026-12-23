@@ -221,9 +221,52 @@ fn snapshotOf(slot: *Slot, tab: *ETab) !journal.Snapshot {
         .spec = tab.spec orelse "",
         .remote = if (tab.spec) |s| paths.parseSpec(s).host != null else false,
         .cursor = @intCast(tab.sels.primary().head),
+        .kept = tab.view.keeps_text,
     };
     hdr.setBaseline(tab.disk);
     return slot.handle.snapshot(std.heap.c_allocator, &tab.doc, hdr);
+}
+
+/// The name of the record that holds, or will hold, this dirty tab's text; null when it has none.
+pub fn keyOf(tab: *ETab) ?[]const u8 {
+    if (!tab.view.crash_recovery or tab.journal_off) return null;
+    return (slotOf(tab) catch return null).handle.key;
+}
+
+/// Write the tab's newest text now and wait for it, so that a caller can still ask when that fails.
+pub fn store(tab: *ETab) !void {
+    if (!tab.view.crash_recovery) return error.RecoveryOff;
+    const slot = try slotOf(tab);
+    const deadline = clock.nowMs() + QUIT_WAIT_MS;
+    while (slot.writing.load(.acquire)) {
+        // Its snapshot is at most a tick old, and writing beside it could leave either.
+        if (clock.nowMs() >= deadline) return error.DiskBusy;
+        _ = c.usleep(1000);
+    }
+    if (!isStored(tab)) {
+        var snap = try snapshotOf(slot, tab);
+        defer snap.deinit();
+        try snap.write();
+    }
+    slot.handle.noteWritten(tab.doc.state());
+    // The handback of a write that has ended must not take the older state for the one on disk.
+    slot.outdated = slot.in_flight;
+}
+
+/// Whether the record holds exactly what the tab shows.
+pub fn isStored(tab: *ETab) bool {
+    const slot = tab.journal orelse return false;
+    return !slot.in_flight and !slot.handle.shouldWrite(tab.doc.state());
+}
+
+/// Every record is written again: what they say beside the text (`Header.kept`) changed.
+pub fn rewriteAll(view: *EditorView) void {
+    for (view.tabs.items) |t| {
+        const slot = t.journal orelse continue;
+        slot.handle.written_state = null;
+        slot.outdated = slot.in_flight;
+    }
+    arm(view);
 }
 
 /// A racing edit may already be journaled against the previous path or disk baseline.
@@ -253,9 +296,10 @@ pub fn onClean(view: *EditorView, tab: *ETab) void {
 
 /// The tab is going away (a close, a clean quit, recovery switched off):
 /// the record and the lock go. Closing is exactly the "no crash
-/// happened" case, unless nobody was asked (`keep_unsaved`).
+/// happened" case, unless nobody was asked (`keep_unsaved`) or the
+/// editor's own window keeps its text (`closing_keeps`).
 pub fn release(tab: *ETab) void {
-    if (keep_unsaved and tab.view.crash_recovery and tab.isDirty()) return keep(tab);
+    if ((keep_unsaved or tab.view.closing_keeps) and tab.view.crash_recovery and tab.isDirty()) return keep(tab);
     const slot = tab.journal orelse return;
     tab.journal = null;
     if (slot.in_flight) {
@@ -267,21 +311,13 @@ pub fn release(tab: *ETab) void {
     slot.destroy();
 }
 
-/// Leave the tab's newest text on disk, unlocked, for the next launch to offer. Synchronous: the process is
+/// Leave the tab's newest text on disk, unlocked, for the next launch. Synchronous: the process may be
 /// about to exit and no handback will run.
 fn keep(tab: *ETab) void {
-    const slot = slotOf(tab) catch return;
+    store(tab) catch |err|
+        std.debug.print("sketerm: unsaved text of {s} not kept: {s}\n", .{ tab.title(), @errorName(err) });
+    const slot = tab.journal orelse return;
     tab.journal = null;
-    const deadline = clock.nowMs() + QUIT_WAIT_MS;
-    while (slot.writing.load(.acquire) and clock.nowMs() < deadline) _ = c.usleep(1000);
-    // Still busy after that: its snapshot is at most a tick old, and writing beside it could leave either.
-    if (!slot.writing.load(.acquire)) {
-        if (snapshotOf(slot, tab)) |taken| {
-            var snap = taken;
-            defer snap.deinit();
-            snap.write() catch |err| std.debug.print("sketerm: unsaved text of {s} not kept: {s}\n", .{ tab.title(), @errorName(err) });
-        } else |err| std.debug.print("sketerm: unsaved text of {s} not kept: {s}\n", .{ tab.title(), @errorName(err) });
-    }
     slot.handle.release();
     if (slot.in_flight) slot.kept = true else slot.destroy();
 }
@@ -341,14 +377,51 @@ pub fn offerRecovery(view: *EditorView) void {
     if (recovery_offered or !view.crash_recovery) return;
     recovery_offered = true;
     _ = journal.prune(view.allocator, MAX_AGE_MS) catch {};
-    const entries = journal.list(view.allocator) catch return;
+    // Text of the editor's own window comes back by itself, in that window. Only with its session switched off
+    // is it offered, there, and even then it never counts as offered: that would let it age out.
+    const kept_too = view.pane == null and !view.keeps_text;
+    const entries = listOnly(view.allocator, if (kept_too) .all else .others) catch return;
     if (entries.len == 0) {
         journal.freeEntries(view.allocator, entries);
         return;
     }
-    for (entries) |e| journal.noteOffered(view.allocator, e.key);
+    for (entries) |e| if (!e.header.kept) journal.noteOffered(view.allocator, e.key);
     view.recovery = entries;
     updateBanner(view);
+}
+
+const Which = enum { all, kept, others };
+
+fn listOnly(alloc: std.mem.Allocator, which: Which) ![]journal.Entry {
+    const entries = try journal.list(alloc);
+    if (which == .all) return entries;
+    defer alloc.free(entries);
+    var out: std.ArrayList(journal.Entry) = .empty;
+    errdefer out.deinit(alloc);
+    // Reserved first, so that no entry is lost half way.
+    try out.ensureTotalCapacityPrecise(alloc, entries.len);
+    for (entries) |*e| {
+        if (e.header.kept == (which == .kept)) out.appendAssumeCapacity(e.*) else e.deinit(alloc);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Open every unsaved text of the editor's own windows that no window has, oldest first. Answers the last tab,
+/// null when there was none; the caller shows one.
+pub fn claimKept(view: *EditorView) ?*ETab {
+    if (!view.keeps_text) return null;
+    const entries = listOnly(view.allocator, .kept) catch return null;
+    defer journal.freeEntries(view.allocator, entries);
+    var last: ?*ETab = null;
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        const tab = takeBack(view, entries[i].key) orelse continue;
+        tab.restored = true;
+        last = tab;
+    }
+    if (last != null) view.probeNow();
+    return last;
 }
 
 pub fn dropRecovery(view: *EditorView) void {
@@ -428,15 +501,18 @@ pub fn recoverAll(view: *EditorView) void {
     view.recovery = &.{};
     defer journal.freeEntries(view.allocator, entries);
     var opened: usize = 0;
+    var last: ?*ETab = null;
     for (entries) |e| {
-        if (recoverOne(view, e)) {
+        if (takeBack(view, e.key)) |tab| {
             opened += 1;
+            last = tab;
         }
         // A record we FAILED to open stays on disk: the failure may be a
         // transient one (fd exhaustion, a permission blip) and deleting
         // it would throw the work away for good. `prune` ages genuinely
         // abandoned records out.
     }
+    if (last) |tab| view.showTab(tab);
     updateBanner(view);
     var buf: [80:0]u8 = undefined;
     const msg = std.fmt.bufPrintSentinel(&buf, "Recovered {d} unsaved buffer(s).", .{opened}, 0) catch "Recovered.";
@@ -444,20 +520,20 @@ pub fn recoverAll(view: *EditorView) void {
     // Show whether each file moved on since the crash, rather than
     // writing anything back: the ordinary probe compares the recovered
     // baseline and raises the ordinary banner.
-    view.last_probe_ms = 0;
-    view.checkDisk();
+    view.probeNow();
 }
 
-/// Build one tab from a record: the snapshot's bytes, its caret, its
-/// line-ending style, still DIRTY, and the disk identity it was taken
-/// against as the buffer's baseline.
-fn recoverOne(view: *EditorView, entry: journal.Entry) bool {
-    const slot = std.heap.c_allocator.create(Slot) catch return false;
+/// Build one tab from the record `key`: the snapshot's bytes, its caret,
+/// its line-ending style, still DIRTY, and the disk identity it was taken
+/// against as the buffer's baseline. Shows nothing. Null when another
+/// program has it or it cannot be read; the record then stays as it is.
+pub fn takeBack(view: *EditorView, key: []const u8) ?*ETab {
+    const slot = std.heap.c_allocator.create(Slot) catch return null;
     var adopted = false;
     defer if (!adopted) slot.destroy();
-    slot.* = .{ .handle = journal.reclaim(view.allocator, entry.key) catch return false };
+    slot.* = .{ .handle = journal.reclaim(view.allocator, key) catch return null };
     defer if (!adopted) slot.handle.release();
-    var rec = journal.read(view.allocator, entry.key) catch return false;
+    var rec = journal.read(view.allocator, key) catch return null;
     defer rec.deinit(view.allocator);
 
     // A layout placeholder can be adopted. A live edit, a save or a second
@@ -465,7 +541,7 @@ fn recoverOne(view: *EditorView, entry: journal.Entry) bool {
     const spec = rec.header.spec;
     const existing = if (spec.len > 0) view.tabForSpec(spec) else null;
     const separate = if (existing) |t| needsSeparateBuffer(t.isDirty(), t.loading, t.io_gen) else false;
-    const owned = if (existing == null and spec.len > 0) view.allocator.dupe(u8, spec) catch return false else null;
+    const owned = if (existing == null and spec.len > 0) view.allocator.dupe(u8, spec) catch return null else null;
     defer if (!adopted) if (owned) |s| view.allocator.free(s);
     // The snapshot is in-memory text and the header already carries its
     // style: sniffing it again would classify an LF buffer that holds
@@ -475,15 +551,17 @@ fn recoverOne(view: *EditorView, entry: journal.Entry) bool {
         view.allocator,
         rec.content,
         if (rec.header.crlf) .crlf else .lf,
-    ) catch return false;
+    ) catch return null;
     new_doc.encoding = rec.header.textEncoding();
     new_doc.markUnsaved();
     const target = if (separate) null else existing;
-    const tab = target orelse view.newTab(null) orelse {
+    const tab = target orelse view.addTab(null) orelse {
         new_doc.deinit();
-        return false;
+        return null;
     };
     if (owned) |s| tab.spec = s;
+    tab.unread = false;
+    tab.layout.theme = view.theme;
     if (tab.loading) {
         tab.io_gen = 0;
         tab.loading = false;
@@ -511,9 +589,10 @@ fn recoverOne(view: *EditorView, entry: journal.Entry) bool {
     view.ensureCaretVisible(tab);
     // The existing snapshot is already durable. A detached copy needs
     // a new header so its next recovery also opens as Untitled.
-    if (!separate) slot.handle.noteWritten(tab.doc.state());
+    // Neither does one that still says it belongs to nobody's session.
+    if (!separate and rec.header.kept == view.keeps_text) slot.handle.noteWritten(tab.doc.state());
     arm(view);
-    return true;
+    return tab;
 }
 
 fn onLaterClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -704,4 +783,26 @@ test "editorjournal: a confirmed close and a clean buffer leave no record behind
         release(&fx.tab);
         try QuitFixture.expectOffered("");
     }
+}
+
+test "editorjournal: a closing window keeps its text for itself, and nobody else is offered it" {
+    const a = std.testing.allocator;
+    var fx: QuitFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.view.keeps_text = true;
+    fx.view.closing_keeps = true;
+    try fx.edit(" new");
+    try store(&fx.tab);
+    try std.testing.expect(isStored(&fx.tab));
+    try fx.edit("er");
+    try std.testing.expect(!isStored(&fx.tab));
+    release(&fx.tab);
+    try QuitFixture.expectOffered("old newer");
+    const others = try listOnly(a, .others);
+    defer journal.freeEntries(a, others);
+    try std.testing.expectEqual(@as(usize, 0), others.len);
+    const own = try listOnly(a, .kept);
+    defer journal.freeEntries(a, own);
+    try std.testing.expectEqual(@as(usize, 1), own.len);
 }

@@ -1088,6 +1088,10 @@ pub const Config = struct {
     /// them back (`editor/journal.zig`). Off writes nothing and offers
     /// nothing; records already on disk are left alone.
     editor_crash_recovery: bool = true,
+    /// The editor's own window comes back as it was left, unsaved text
+    /// included (`editor/session.zig`), and closing it asks nothing. The
+    /// text needs `editor_crash_recovery`.
+    editor_restore_session: bool = true,
     /// Master switch for the editor's language-server client
     /// (src/lsp/). Off means no server is ever spawned; every LSP
     /// feature reports "no language server" when asked for explicitly
@@ -2866,6 +2870,7 @@ pub const keys = [_]Key{
     .{ .name = "editor_folding", .codec = .bool },
     .{ .name = "editor_fold_indent_fallback", .codec = .bool },
     .{ .name = "editor_crash_recovery", .codec = .bool },
+    .{ .name = "editor_restore_session", .codec = .bool },
     .{ .name = "editor_lsp", .codec = .bool },
     .{ .name = "editor_lsp_diagnostics", .codec = .bool },
     .{ .name = "editor_lsp_debounce_ms", .codec = .{ .int = .{} } },

@@ -6,9 +6,12 @@
 //!
 //! What the window adds on top of the view: the header bar (the view's
 //! own toolbar is hidden — the buttons live up there instead), the
-//! title (active document + dirty marker), and the close-request veto
-//! for unsaved buffers. The STATUS LINE is the view's own footer; this
-//! file deliberately does not build a second one.
+//! title (active document + dirty marker), and what becomes of the
+//! documents when it closes. With `editor_restore_session` that is the
+//! session (`editorsession.zig`): everything is on disk before the
+//! window goes, and it only asks about what could not be written.
+//! Without it, unsaved text vetoes the close. The STATUS LINE is the
+//! view's own footer; this file deliberately does not build a second one.
 //!
 //! Teardown follows PickerWindow, not ViewerWindow: GtkWindow dispose
 //! destroys children before emitting "destroy", so the view's struct
@@ -27,6 +30,9 @@ const ETab = editorview.ETab;
 const confirm = @import("confirm.zig");
 const editormenu = @import("editormenu.zig");
 const OwnSettings = @import("ownsettings.zig").OwnSettings;
+const session = @import("../editor/session.zig");
+const editorsession = @import("editorsession.zig");
+const editorjournal = @import("editorjournal.zig");
 
 const EDITOR_QDATA = "sketerm-editor-window";
 
@@ -43,6 +49,9 @@ pub const EditorWindow = struct {
     /// address stays (we are heap-allocated).
     settings: OwnSettings,
     view: *EditorView,
+    keeper: editorsession.Keeper = undefined,
+    /// Asked for as a window of its own (`--new-window`): it never takes the session.
+    separate: bool = false,
 
     /// `--line N[:col]`: applied to the first document once its async
     /// load lands. Bounded — a file that never arrives simply leaves
@@ -52,8 +61,8 @@ pub const EditorWindow = struct {
     goto_timer: c_uint = 0,
     goto_ticks: u32 = 0,
 
-    /// "Save All" from the close confirmation: the saves are async, so
-    /// the close waits for them here.
+    /// The close waits here for saves that are under way, and for those
+    /// "Save All" in its confirmation started.
     close_timer: c_uint = 0,
     close_ticks: u32 = 0,
     /// The close confirmation has been answered: the next close-request
@@ -90,12 +99,15 @@ pub const EditorWindow = struct {
                 .say = &onSettingsSay,
             }),
             .view = undefined,
+            .separate = req.new_window,
         };
         errdefer self.settings.deinit();
+        self.keeper = .{ .win = self };
 
         self.view = try EditorView.attachStandalone(allocator, &self.settings.config);
         self.view.on_changed = &onViewChanged;
         self.view.changed_ctx = @ptrCast(self);
+        self.view.on_scrolled = &onViewScrolled;
 
         c.gtk_window_set_title(@ptrCast(window), model.APP_NAME);
         c.gtk_window_set_default_size(@ptrCast(window), 1000, 740);
@@ -119,12 +131,10 @@ pub const EditorWindow = struct {
         _ = c.g_signal_connect_data(keys, "key-pressed", @ptrCast(&onKey), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(window, @ptrCast(keys));
 
-        if (req.specs.len == 0) {
-            _ = self.view.newTab(null);
-        } else {
-            self.view.openSpecs(req.specs);
-            if (req.position) |pos| self.armGoto(pos);
-        }
+        const came_back = self.settings.config.editor_restore_session and !self.separate and self.keeper.restore();
+        self.view.openSpecs(req.specs);
+        if (!came_back and req.specs.len == 0) _ = self.view.newTab(null);
+        if (req.position) |pos| self.armGoto(pos);
 
         self.syncTitle();
         c.gtk_window_present(@ptrCast(window));
@@ -213,6 +223,7 @@ pub const EditorWindow = struct {
     fn onSettingsChanged(ctx: *anyopaque) void {
         const self: *EditorWindow = @ptrCast(@alignCast(ctx));
         self.view.syncConfig();
+        self.keeper.sync(self.settings.config.editor_restore_session);
     }
 
     fn onSettingsSay(ctx: *anyopaque, text: [:0]const u8) void {
@@ -227,6 +238,7 @@ pub const EditorWindow = struct {
     fn onViewChanged(ctx: *anyopaque) void {
         const self: *EditorWindow = @ptrCast(@alignCast(ctx));
         self.syncTitle();
+        self.keeper.arm();
         // A standalone window with no documents is a dead end (there is
         // no shell underneath to fall back to, the way a pane has), so
         // closing the last one starts a fresh buffer instead.
@@ -240,6 +252,11 @@ pub const EditorWindow = struct {
         if (self.closing or self.destroyed or self.replace_source != 0) return;
         if (self.view.tabs.items.len != 0) return;
         self.replace_source = c.g_idle_add(@ptrCast(&replaceTabIdle), @ptrCast(self));
+    }
+
+    fn onViewScrolled(ctx: *anyopaque) void {
+        const self: *EditorWindow = @ptrCast(@alignCast(ctx));
+        self.keeper.arm();
     }
 
     fn replaceTabIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
@@ -311,35 +328,85 @@ pub const EditorWindow = struct {
         return 0;
     }
 
+    // ---- session -----------------------------------------------------
+
+    /// What the session writes about the documents of this window.
+    pub fn halvesState(self: *EditorWindow, arena: std.mem.Allocator) !session.State {
+        const halves = try arena.alloc(@import("../editor/model.zig").PaneState, 1);
+        halves[0] = try editorsession.halfState(self.view, arena);
+        return .{ .halves = halves };
+    }
+
+    /// Open what `halvesState` wrote. The number of documents that are back.
+    pub fn openHalves(self: *EditorWindow, state: session.State) usize {
+        var opened: std.ArrayList(editorsession.Used) = .empty;
+        defer opened.deinit(self.allocator);
+        for (state.halves) |half| editorsession.openHalf(self.view, half, &opened);
+        editorsession.Used.stamp(opened.items);
+        if (self.view.active) |tab| tab.last_used = editorview.nextUse();
+        self.view.probeNow();
+        return opened.items.len;
+    }
+
     // ---- close -------------------------------------------------------
 
     fn onCloseRequest(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) c.gboolean {
         const self = cast.userData(EditorWindow, user);
         if (self.force_close) return 0;
-        const dirty = self.view.dirtyCount();
-        if (dirty == 0) return 0;
+        const keeps = self.view.keeps_text;
+        if (keeps and self.savesUnderWay()) {
+            self.waitToClose();
+            return 1;
+        }
+        const left = if (keeps) editorsession.storeAll(self.view) else self.view.dirtyCount();
+        const list_kept = if (self.keeper.saveNow()) |_| true else |_| false;
+        if (left == 0 and (list_kept or !keeps)) {
+            self.force_close = true;
+            self.view.closing_keeps = keeps;
+            return 0;
+        }
 
         var body: [256:0]u8 = undefined;
-        const text = if (dirty == 1)
+        const text = if (left == 0)
+            std.fmt.bufPrintSentinel(&body, "The list of open documents could not be written to disk.", .{}, 0) catch ""
+        else if (keeps)
+            std.fmt.bufPrintSentinel(&body, "The unsaved text of {d} document{s} could not be kept for the next start.", .{ left, if (left == 1) "" else "s" }, 0) catch "Unsaved changes."
+        else if (left == 1)
             std.fmt.bufPrintSentinel(&body, "One document has unsaved changes.", .{}, 0) catch "Unsaved changes."
         else
-            std.fmt.bufPrintSentinel(&body, "{d} documents have unsaved changes.", .{dirty}, 0) catch "Unsaved changes.";
+            std.fmt.bufPrintSentinel(&body, "{d} documents have unsaved changes.", .{left}, 0) catch "Unsaved changes.";
         // The ref keeps the window (and the qdata resolving back to
         // `self`) alive until the one-shot callback runs.
         _ = c.g_object_ref(@ptrCast(self.window));
+        const all = [_]confirm.Response{
+            .{ .id = "cancel", .label = "Cancel", .is_close = true },
+            .{ .id = "discard", .label = if (left == 0) "Close Anyway" else "Discard", .appearance = .destructive },
+            .{ .id = "save", .label = "Save All", .appearance = .suggested, .is_default = true },
+        };
         if (confirm.present(self.window, .{
-            .heading = "Save changes?",
+            .heading = if (left == 0) "Close the editor?" else "Save changes?",
             .body = text.ptr,
-            .responses = &.{
-                .{ .id = "cancel", .label = "Cancel", .is_close = true },
-                .{ .id = "discard", .label = "Discard", .appearance = .destructive },
-                .{ .id = "save", .label = "Save All", .appearance = .suggested, .is_default = true },
-            },
+            .responses = if (left == 0) all[0..2] else &all,
         }, .{ .allocator = self.allocator, .cb = &onCloseResponse, .ctx = @ptrCast(self.window) }) == null) {
             c.g_object_unref(@ptrCast(self.window));
             return 0;
         }
         return 1;
+    }
+
+    /// Ctrl+S and then a close: the file is written before the window goes.
+    fn savesUnderWay(self: *EditorWindow) bool {
+        if (self.close_ticks > POLL_TICKS) return false;
+        for (self.view.tabs.items) |t| {
+            if (t.saving_state != null) return true;
+        }
+        return false;
+    }
+
+    fn waitToClose(self: *EditorWindow) void {
+        if (self.close_timer != 0) return;
+        self.close_ticks = 0;
+        self.close_timer = c.g_timeout_add(POLL_MS, @ptrCast(&closeTick), @ptrCast(self));
     }
 
     fn onCloseResponse(user: ?*anyopaque, resp: []const u8) void {
@@ -348,51 +415,52 @@ pub const EditorWindow = struct {
         const raw = c.g_object_get_data(@ptrCast(window), EDITOR_QDATA) orelse return;
         const self: *EditorWindow = @ptrCast(@alignCast(raw));
         if (self.destroyed) return;
+        const keeps = self.view.keeps_text;
         if (std.mem.eql(u8, resp, "discard")) {
             self.force_close = true;
             self.closing = true;
+            self.view.closing_keeps = keeps;
             c.gtk_window_destroy(@ptrCast(window));
         } else if (std.mem.eql(u8, resp, "save")) {
             self.closing = true;
             for (self.view.tabs.items) |t| {
-                if (!t.isDirty()) continue;
-                t.close_after_save = true;
+                if (!t.isDirty() or (keeps and editorjournal.isStored(t))) continue;
+                // Without a session the tab goes once it is saved; with one it is still open next time.
+                t.close_after_save = !keeps;
                 self.view.saveTab(t);
             }
-            self.close_ticks = 0;
-            if (self.close_timer == 0)
-                self.close_timer = c.g_timeout_add(POLL_MS, @ptrCast(&closeTick), @ptrCast(self));
+            self.waitToClose();
         }
     }
 
-    /// Saves are async; close once every buffer is clean. A Save As the
-    /// user cancels leaves the window open rather than losing the text.
+    /// Saves are async; close once they are done. A Save As the user
+    /// cancels leaves the window open rather than losing the text.
     fn closeTick(user: ?*anyopaque) callconv(.c) c.gboolean {
         const self = cast.userData(EditorWindow, user);
-        if (self.destroyed) {
-            self.close_timer = 0;
-            return 0;
-        }
         self.close_ticks += 1;
-        if (self.view.dirtyCount() == 0) {
-            self.close_timer = 0;
+        const keeps = self.view.keeps_text;
+        const waiting = if (self.view.keeps_text) self.savesUnderWay() else self.view.dirtyCount() != 0;
+        if (waiting and self.close_ticks <= POLL_TICKS) return 1;
+        self.close_timer = 0;
+        self.closing = false;
+        if (keeps) {
+            // The request looks again at what is unsaved, and keeps it.
+            c.gtk_window_close(@ptrCast(self.window));
+        } else if (!waiting) {
             self.force_close = true;
             c.gtk_window_destroy(@ptrCast(self.window));
-            return 0;
         }
-        if (self.close_ticks > POLL_TICKS) {
-            self.close_timer = 0;
-            self.closing = false;
-            return 0;
-        }
-        return 1;
+        return 0;
     }
 
     fn onWindowDestroy(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(EditorWindow, user);
         if (self.destroyed) return;
         self.destroyed = true;
+        // First: the session is read off tabs and a window that are still there.
+        self.keeper.windowGone();
         self.view.on_changed = null;
+        self.view.on_scrolled = null;
         self.settings.close();
         self.view.windowGone();
         if (self.goto_timer != 0) {
@@ -414,6 +482,7 @@ pub const EditorWindow = struct {
     fn finalizeEditorWindow(user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(EditorWindow, user);
         self.view.deinit();
+        self.keeper.deinit();
         self.settings.deinit();
         self.allocator.destroy(self);
     }

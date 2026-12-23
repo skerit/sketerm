@@ -167,6 +167,26 @@ const PARSE_PATIENCE_NS: u64 = 100 * std.time.ns_per_ms;
 /// its requests are routed back to a tab by id alone.
 var next_doc_tab_id: u64 = 1;
 
+/// One count over every editor of the program, so that "last used" compares tabs of different halves.
+var use_count: u64 = 0;
+
+pub fn nextUse() u64 {
+    use_count += 1;
+    return use_count;
+}
+
+/// What a layout or a session remembers of a document.
+pub fn fileState(tab: *const ETab, arena: std.mem.Allocator) !editor_model.FileState {
+    var root_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
+    const root: []const u8 = if (tab.project) |p| p.rootSpec(&root_buf) else tab.restored_project orelse "";
+    return .{
+        .spec = try arena.dupe(u8, tab.spec orelse ""),
+        .cursor = @intCast(tab.restCaret()),
+        .top_line = @intCast(tab.restTopLine()),
+        .project = try arena.dupe(u8, root),
+    };
+}
+
 /// Refcounted liveness fence shared by IO worker threads, GLib idle
 /// deliveries, clipboard reads and dialog callbacks. The mutex only
 /// matters for the worker threads; everything else runs on the main
@@ -413,6 +433,17 @@ pub const ETab = struct {
     /// Journaling gave up on this buffer (over `journal.MAX_CONTENT`).
     /// Reported once; never retried.
     journal_off: bool = false,
+    /// When this tab was last shown or got the keyboard (`nextUse`).
+    last_used: u64 = 0,
+    /// A session opened it: the tab stays when its file is gone or cannot
+    /// be read, and says so, for the file may be back tomorrow.
+    restored: bool = false,
+    /// Its file could not be read (`load_error`): the empty text is a
+    /// frozen stand-in and must never be saved over it.
+    unread: bool = false,
+    /// Why not, for the banner.
+    load_error: [96]u8 = undefined,
+    load_error_len: usize = 0,
 
     fn destroy(self: *ETab) void {
         const a = self.view.allocator;
@@ -534,6 +565,8 @@ pub const Alert = enum {
     changed,
     /// The file is not on disk any more.
     deleted,
+    /// A restored file could not be read (`ETab.load_error`).
+    unreadable,
 };
 
 pub const DlgCtx = struct {
@@ -680,6 +713,11 @@ pub const EditorView = struct {
     journal_timer: c_uint = 0,
     /// `editor_crash_recovery`, re-read by syncConfig.
     crash_recovery: bool = true,
+    /// This is the editor's own window and it keeps unsaved text by itself
+    /// (`editor_restore_session`): records say so (`journal.Header.kept`).
+    keeps_text: bool = false,
+    /// The window is closing and its unsaved text stays on disk.
+    closing_keeps: bool = false,
 
     /// Monotonic ms of the last disk probe (rate limit) and how many
     /// probe jobs are in flight (never stack them).
@@ -895,6 +933,8 @@ pub const EditorView = struct {
     back_button: ?*c.GtkWidget = null,
     on_changed: ?*const fn (ctx: *anyopaque) void = null,
     changed_ctx: ?*anyopaque = null,
+    /// The host's hook for a moved viewport, which `on_changed` does not see.
+    on_scrolled: ?*const fn (ctx: *anyopaque) void = null,
 
     // ---- attach / teardown ------------------------------------------
 
@@ -964,6 +1004,7 @@ pub const EditorView = struct {
         self.folding = cfg.editor_folding;
         self.fold_indent_fallback = cfg.editor_fold_indent_fallback;
         self.crash_recovery = cfg.editor_crash_recovery;
+        self.setKeepsText(self.pane == null and cfg.editor_crash_recovery and cfg.editor_restore_session);
         self.auto_indent = cfg.editor_auto_indent;
         self.auto_close = cfg.editor_auto_close_pairs;
         self.smart_backspace = cfg.editor_smart_backspace;
@@ -1020,6 +1061,12 @@ pub const EditorView = struct {
         } else if (self.active) |t| editorproj.refreshGit(self, t);
         self.updateStatus();
         self.queueRender();
+    }
+
+    fn setKeepsText(self: *EditorView, on: bool) void {
+        if (self.keeps_text == on) return;
+        self.keeps_text = on;
+        editorjournal.rewriteAll(self);
     }
 
     /// Project the theme onto the pass's chrome colours. The per-glyph
@@ -2330,7 +2377,7 @@ pub const EditorView = struct {
 
     /// A tab in the strip and nothing more: ninety of them cost as much as
     /// their labels. The caller shows one tab afterwards.
-    fn addTab(self: *EditorView, spec: ?[]const u8) ?*ETab {
+    pub fn addTab(self: *EditorView, spec: ?[]const u8) ?*ETab {
         const tab = self.allocator.create(ETab) catch return null;
         const page = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
         tab.* = .{
@@ -2432,6 +2479,19 @@ pub const EditorView = struct {
         return tab;
     }
 
+    /// `openSpecRestored` for a session: the tab, which keeps its place whatever becomes of the file.
+    pub fn openRestored(self: *EditorView, spec: []const u8, cursor: usize, top_line: usize, project_root: []const u8) ?*ETab {
+        const tab = self.openSpecRestored(spec, cursor, if (top_line > 0) top_line else null, project_root) orelse return null;
+        tab.restored = true;
+        return tab;
+    }
+
+    /// Look at the files on disk now, whenever that was last done.
+    pub fn probeNow(self: *EditorView) void {
+        self.last_probe_ms = 0;
+        self.checkDisk();
+    }
+
     fn hostCloseCb(ctx: ?*anyopaque, page: *c.GtkWidget) void {
         const self = cast.userData(EditorView, ctx);
         const tab = self.findTabByPage(page) orelse return;
@@ -2483,6 +2543,7 @@ pub const EditorView = struct {
         editorio.updateBanner(self);
         self.applyPaneFaceTitle();
         if (self.active) |tab| {
+            tab.last_used = nextUse();
             editorproj.onTabActivated(self, tab);
             editoroutline.refresh(self, tab, true);
         }
@@ -3494,6 +3555,7 @@ pub const EditorView = struct {
         if ((c.gtk_widget_get_visible(self.hscroll) != 0) != geom.want_h)
             c.gtk_widget_set_visible(self.hscroll, if (geom.want_h) 1 else 0);
         self.sb_applied = geom;
+        if (self.on_scrolled) |cb| cb(self.changed_ctx orelse undefined);
         return 0;
     }
 
@@ -3667,6 +3729,7 @@ pub const EditorView = struct {
         // activation: GTK drops widget focus while the window is not
         // active).
         self.checkDisk();
+        if (self.active) |tab| tab.last_used = nextUse();
         self.noteActivity();
         self.queueRender();
     }
@@ -5020,19 +5083,9 @@ pub const EditorView = struct {
         var active_idx: u64 = 0;
         var i: u64 = 0;
         for (self.tabs.items) |t| {
-            const spec = t.spec orelse continue;
+            if (t.spec == null) continue;
             if (t == self.active) active_idx = i;
-            var root_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
-            const root: []const u8 = if (t.project) |p|
-                p.rootSpec(&root_buf)
-            else
-                t.restored_project orelse "";
-            try files.append(arena, .{
-                .spec = try arena.dupe(u8, spec),
-                .cursor = @intCast(t.restCaret()),
-                .top_line = @intCast(t.restTopLine()),
-                .project = try arena.dupe(u8, root),
-            });
+            try files.append(arena, try fileState(t, arena));
             i += 1;
         }
         return .{ .files = files.items, .active = active_idx };

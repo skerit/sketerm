@@ -559,6 +559,7 @@ fn startLoadEx(view: *EditorView, tab: *ETab, keep_position: bool) void {
         a.destroy(job);
         return;
     };
+    tab.unread = false;
     view.fence.ref();
     beginLoad(view, tab, keep_position);
     job.* = .{
@@ -580,8 +581,8 @@ fn startLoadEx(view: *EditorView, tab: *ETab, keep_position: bool) void {
 }
 
 pub fn saveTab(view: *EditorView, tab: *ETab) void {
-    if (tab.loading) {
-        view.setStatusText("Still loading \u{2014} try again in a moment.");
+    if (tab.loading or tab.unread) {
+        view.setStatusText(if (tab.unread) "This file was not read, so it cannot be saved." else "Still loading \u{2014} try again in a moment.");
         return;
     }
     if (tab.io_gen != 0) {
@@ -601,7 +602,7 @@ pub fn saveTab(view: *EditorView, tab: *ETab) void {
 }
 
 pub fn startSaveAs(view: *EditorView, tab: *ETab, destination: []const u8) void {
-    if (tab.io_gen != 0 or tab.loading) {
+    if (tab.io_gen != 0 or tab.loading or tab.unread) {
         view.setStatusText("Wait for the current load or save to finish.");
         return;
     }
@@ -621,7 +622,7 @@ fn cancelSave(tab: *ETab) void {
 }
 
 fn startSave(view: *EditorView, tab: *ETab, expected_mtime: ?i64) void {
-    if (tab.io_gen != 0 or tab.loading) return;
+    if (tab.io_gen != 0 or tab.loading or tab.unread) return;
     defer if (tab.io_gen == 0) cancelSave(tab);
     const spec = tab.save_as_spec orelse tab.spec orelse return;
     const a = std.heap.c_allocator;
@@ -711,6 +712,7 @@ fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
     const load_tab_id = tab.id; // the closing paths free `tab`
     defer if (undelivered) view.failDeferredEdits(load_tab_id, "the file could not be loaded");
     if (reloadFailure(job, tab.doc.revision)) |detail| return reloadFailed(view, tab, detail);
+    if (tab.restored and !job.keep_position and (job.binary or !job.ok or job.not_found)) return restoredMissing(view, tab, job);
     if (job.binary) {
         errorDialog(view, "Cannot edit binary file", job.errText());
         view.closeTabForce(tab);
@@ -784,18 +786,12 @@ fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
     // told the content changed wholesale; a first-time load is where the
     // server is attached.
     if (view.lsp) |m| m.onDocumentReplaced(tab) else view.attachLsp(tab);
+    var top_line: ?usize = null;
     if (tab.want_pos) |p| {
         tab.want_pos = null;
-        tab.want_top_line = null;
         view.applyWantPos(tab, p);
-    } else if (tab.want_top_line) |top| {
-        // Restored scroll: a LINE, so it survives a different pane width
-        // and wrap setting. Applied only when nothing else claimed the
-        // viewport.
-        tab.want_top_line = null;
-        const lines = tab.doc.rope.lineCount();
-        tab.anchor = .{ .line = @min(top, lines -| 1), .row = 0, .offset = 0 };
-    }
+    } else top_line = tab.want_top_line;
+    tab.want_top_line = null;
     tab.keep_active = false;
     // The document is new: its project may be too, and the gutter marks
     // anchored into the old byte space are gone.
@@ -806,7 +802,35 @@ fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
     editorproj.refreshGit(view, tab);
     editoroutline.refresh(view, tab, true);
     view.refresh(tab);
+    if (top_line) |top| {
+        // Restored scroll: a LINE, so it survives a different pane width
+        // and wrap setting. Applied only when nothing else claimed the
+        // viewport, and after `refresh`, which moves it to the caret.
+        const lines = tab.doc.rope.lineCount();
+        tab.anchor = .{ .line = @min(top, lines -| 1), .row = 0, .offset = 0 };
+    }
     noteEncoding(view, tab);
+}
+
+/// A session's file that is not there, or that nobody can read now: its tab stays and says so. A dialog per file
+/// would meet the user at every start, and a closed tab would be forgotten while a disk or a computer is away.
+fn restoredMissing(view: *EditorView, tab: *ETab, job: *const IoJob) void {
+    tab.keep_active = false;
+    if (job.not_found) {
+        // Known to be absent, so the probe loads it when it is back.
+        tab.disk = .{ .known = true, .present = false };
+        tab.seen = tab.disk;
+        tab.doc.frozen = false;
+        tab.alert = .deleted;
+    } else {
+        tab.unread = true;
+        tab.alert = .unreadable;
+        tab.load_error_len = @min(job.err_len, tab.load_error.len);
+        @memcpy(tab.load_error[0..tab.load_error_len], job.err_buf[0..tab.load_error_len]);
+    }
+    tab.alert_from_save = false;
+    updateBanner(view);
+    view.updateStatus();
 }
 
 /// Say so when a file is not UTF-8: nothing else in the editor shows it,
@@ -1026,7 +1050,7 @@ pub fn checkDisk(view: *EditorView) void {
     defer hosts.deinit(a);
     for (view.tabs.items) |t| {
         const spec = t.spec orelse continue;
-        if (t.io_gen != 0 or t.loading) continue;
+        if (t.io_gen != 0 or t.loading or t.unread) continue;
         const host = paths.parseSpec(spec).host orelse "";
         var seen = false;
         for (hosts.items) |h| {
@@ -1045,7 +1069,7 @@ fn probeHost(view: *EditorView, host: []const u8) void {
     defer items.deinit(a);
     for (view.tabs.items) |t| {
         const spec = t.spec orelse continue;
-        if (t.io_gen != 0 or t.loading) continue;
+        if (t.io_gen != 0 or t.loading or t.unread) continue;
         const loc = paths.parseSpec(spec);
         if (!std.mem.eql(u8, loc.host orelse "", host)) continue;
         const path = a.dupe(u8, loc.path) catch continue;
@@ -1172,6 +1196,8 @@ fn reloadKeepingPosition(view: *EditorView, tab: *ETab) void {
         view.setStatusText("Wait for the current load or save to finish.");
         return;
     }
+    // Nothing was read yet, so there is no text to compare with and no place but the wanted one.
+    if (tab.unread or tab.want_cursor != null) return startLoad(view, tab);
     tab.keep_active = true;
     startLoadEx(view, tab, true);
 }
@@ -1234,7 +1260,7 @@ pub fn clearAlert(view: *EditorView, tab: *ETab) void {
 }
 
 /// The banner's sentence for one document's alert.
-pub fn bannerText(buf: *[320:0]u8, alert: ev.Alert, from_save: bool, title: []const u8) [:0]const u8 {
+pub fn bannerText(buf: *[320:0]u8, alert: ev.Alert, from_save: bool, title: []const u8, why: []const u8) [:0]const u8 {
     return switch (alert) {
         .none => "",
         .changed => if (from_save)
@@ -1242,6 +1268,7 @@ pub fn bannerText(buf: *[320:0]u8, alert: ev.Alert, from_save: bool, title: []co
         else
             std.fmt.bufPrintSentinel(buf, "\"{s}\" changed on disk.", .{title}, 0) catch "The file changed on disk.",
         .deleted => std.fmt.bufPrintSentinel(buf, "\"{s}\" no longer exists on disk.", .{title}, 0) catch "The file no longer exists on disk.",
+        .unreadable => std.fmt.bufPrintSentinel(buf, "\"{s}\" could not be read: {s}", .{ title, why }, 0) catch "The file could not be read.",
     };
 }
 
@@ -1257,9 +1284,11 @@ pub fn updateBanner(view: *EditorView) void {
         return;
     }
     var buf: [320:0]u8 = undefined;
-    const text = bannerText(&buf, tab.alert, tab.alert_from_save, tab.title());
+    const text = bannerText(&buf, tab.alert, tab.alert_from_save, tab.title(), tab.load_error[0..tab.load_error_len]);
     c.gtk_label_set_text(view.banner_label, text.ptr);
-    c.gtk_widget_set_visible(view.banner_reload, if (tab.alert == .changed) 1 else 0);
+    c.gtk_widget_set_visible(view.banner_reload, @intFromBool(tab.alert != .deleted));
+    c.gtk_button_set_label(@ptrCast(view.banner_reload), if (tab.alert == .unreadable) "Try Again" else "Reload");
+    c.gtk_widget_set_visible(view.banner_save, @intFromBool(tab.alert != .unreadable));
     c.gtk_button_set_label(
         @ptrCast(view.banner_save),
         if (tab.alert == .deleted) "Save" else "Save Anyway",
@@ -1653,10 +1682,11 @@ test "editorio: the external-change policy" {
 
 test "editorio: banner sentences name the document" {
     var buf: [320:0]u8 = undefined;
-    try testing.expectEqualStrings("\"a.zig\" changed on disk.", bannerText(&buf, .changed, false, "a.zig"));
+    try testing.expectEqualStrings("\"a.zig\" changed on disk.", bannerText(&buf, .changed, false, "a.zig", ""));
     try testing.expectEqualStrings(
         "Save refused: \"a.zig\" changed on disk since you opened it.",
-        bannerText(&buf, .changed, true, "a.zig"),
+        bannerText(&buf, .changed, true, "a.zig", ""),
     );
-    try testing.expectEqualStrings("\"a.zig\" no longer exists on disk.", bannerText(&buf, .deleted, false, "a.zig"));
+    try testing.expectEqualStrings("\"a.zig\" no longer exists on disk.", bannerText(&buf, .deleted, false, "a.zig", ""));
+    try testing.expectEqualStrings("\"a.zig\" could not be read: no answer", bannerText(&buf, .unreadable, false, "a.zig", "no answer"));
 }

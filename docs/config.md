@@ -776,6 +776,7 @@ editor *font* is per-profile.
 | `editor_fold_indent_fallback` | bool | `true` | Folds for files with no syntax tree: bracket pairs (strings and comments skipped) for brace languages, indentation otherwise. Off means such files have no folds. |
 | `editor_theme` | string | `dark` | `dark` or `light`; anything unknown falls back to `dark`. |
 | `editor_crash_recovery` | bool | `true` | Snapshot unsaved buffers to `$XDG_STATE_HOME/sketerm/editor-recovery.d`. |
+| `editor_restore_session` | bool | `true` | The editor's own window (`sketerm editor`) starts as it was left: files, unsaved text, halves, tabs, places and size. Closing it asks nothing. Kept in `$XDG_STATE_HOME/sketerm/editor-session.json`; unsaved text needs `editor_crash_recovery`. |
 | `editor_git_gutter` | bool | `true` | Per-line change markers against HEAD, computed on the file's own host. |
 | `editor_outline` | bool | `false` | Open the symbol outline with every editor face; Ctrl+Shift+O still opens it per face. |
 | `editor_project_markers` | string | unset | Comma-separated marker filenames identifying a project root. Empty = the built-in list. |
