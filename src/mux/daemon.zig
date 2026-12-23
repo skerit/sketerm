@@ -3466,6 +3466,10 @@ pub const Daemon = struct {
     tombstones: tombstones.Ring = .{},
     /// Broker: registered peers and their mailboxes (`daemon_peers.zig`).
     peers: daemon_peers.State = .{},
+    /// Broker: what it knows of its computer between two `.list` replies,
+    /// and the wall ms it started.
+    machine: @import("machinefacts.zig").Sampler = .{},
+    started_ms: i64 = 0,
     /// Broker only: forked session workers, by session name.
     workers: std.ArrayList(*Worker) = .empty,
     /// Worker only: an attached client's rename forwarded to the broker (the
@@ -3624,6 +3628,7 @@ pub const Daemon = struct {
             .sock_path = absolute_path,
             .sock_id = bound.id,
             .fs_job_dir = job_dir,
+            .started_ms = wallMs(),
         };
         path_owned = false;
         // No eager ensureDir: journal saves create the directory on

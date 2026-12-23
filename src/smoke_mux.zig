@@ -2244,6 +2244,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const w = conn.recvExpect(&.{.welcome}) catch fail("welcome");
     w.deinit(allocator);
 
+    // The computer and each session's program, command and title in LIST.
+    @import("smoke_facts.zig").run(allocator, sock_path);
+
     @import("smoke_spawn_limits.zig").runRejected(allocator, sock_path);
     @import("smoke_spawn_limits.zig").runAcceptedMaximum(allocator, sock_path);
     std.debug.print("smoke-mux: spawn dimension limits ok\n", .{});

@@ -6,5 +6,6 @@
 comptime {
     _ = @import("util/platform.zig");
     _ = @import("mux/foreground.zig");
+    _ = @import("mux/machinefacts.zig");
     _ = @import("ipc/agentsline.zig");
 }

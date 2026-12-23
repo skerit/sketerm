@@ -502,6 +502,60 @@ frame cannot kill the session by accident and why a plain-ssh client never relie
 view-only attachment may query but never signal (`drivesTerminal`). MCP `term_interrupt` is the
 consumer; an adopted older worker leaves it unanswered, so the client bounds its wait.
 
+## The computer and its sessions in the `.list` reply (capability `machine_facts`)
+
+A window over many computers polls `.list` on one kept connection per computer, every few
+seconds. The broker answers on the thread that serves everything else, so a fact that could wait
+for a disk, a server or another process is not asked for; it stays null, and null reads "the
+system does not say", never 0. The schemas are `wire.Machine`, `wire.SessionInfo` and
+`wire.SessionAssistant` (re-exported by `mux_cli`), every member with a default, so a reply from
+either side of a version step parses.
+
+**`machine`** (`src/mux/machinefacts.zig`, kept between replies in `Daemon.machine`):
+`hostname`, `os`, `boot_ms`, `daemon_ms`, `cores`, `load_x100` (1, 5 and 15 minutes, times 100),
+`cpu_pct`, `mem_total`/`mem_available`, `swap_total`/`swap_free`, `disk_total`/`disk_free` (bytes).
+- `boot_ms` identifies a run of the computer: equal means it did not restart. Asked anew it would
+  move whenever the wall clock is set, so it is computed once and kept in `<socket>.boot` beside
+  the kernel's boot id and the start of process 1; a broker that takes over reads it there. A
+  container has the host's kernel, so process 1 is also what tells when a container started.
+- `cpu_pct` is the busy share between the last two samples, at least 1 s apart and shared by
+  everyone who asks; null until there are two.
+- The disk is the one the user's home is on, looked at every 10 s. `statvfs` on a dead network
+  mount hangs for minutes, and so does any lookup inside it, so the path is followed one part
+  at a time and each part is checked against the mount table (`util/mounts.zig`) BEFORE it is
+  touched; anything but a `LOCAL_FS` leaves the numbers null. A file system missing from that list
+  is a line to add, not a reason to turn the list around.
+- macOS answers through sysctl, `getloadavg` and `host_statistics`; none of it has been read on
+  real hardware yet.
+
+**Per session**: `program`, `argv`, `started_ms`, `user_title`, `assistant`.
+- `program` is what has the terminal, "" while the session's own shell waits for a command, and
+  for an app session. `src/mux/foreground.zig` is the one home of the name, also for
+  `{{ PROGRAM }}` and `fg_signal`: the terminal knows a process group, and its leader is often
+  only a starter. A script goes by its file, `node cli.js` by its package, `sudo` and `sh -c` by
+  what they run, and a shell script that a program took the terminal over from (raw mode) by that
+  program, which is how a `claude` behind a wrapper reads `claude`. The worker looks at every
+  tick, at most twice a second, and pushes a change in `'M'`. A quiet worker's tick is 5 s, so a
+  change nothing printed announces shows that late; one that a typed command causes shows after
+  half a second, because a worker is not quiet until it looked `SETTLE_MS` after the last output
+  (a shell prints the end of the line first and starts the command after). A command line is read
+  twice per process and never again: the read waits for the process's memory map, which a
+  program stuck on a dead mount holds.
+- `argv` (`shell.listedArgv`) is what the session was spawned with, without the wrapper around
+  an agent, and empty for the account's own shell in each way a client asks for that: no argv,
+  the shell's path, the ssh launcher. It is cut at 4 KiB, the last member then ending in an
+  ellipsis: the `'D'` record it travels in must fit the receive buffer of every broker that can
+  adopt the worker, and those of old builds do not grow. It and `started_ms` ride `'Y'` and `'D'`,
+  once each, not `'M'`.
+- `assistant` is the peer `daemon_peers.remap` found in the session's process tree (`Told`), so
+  any address counts, but only this host's. `app` is what its server registered (`claude-code`,
+  not `claude`), `state` a `vocab.PeerState`. A session whose server stopped keeps its assistant
+  while its hooks report (`no_mcp`), with the state they gave last; `Told.last` remembers which
+  peer that was.
+- An older worker sends none of these after it is adopted: the defaults. A `.list` on an
+  ATTACHED connection is answered by the session's worker, which knows its own session only:
+  `machine` and `assistant` are null there.
+
 ## Peers (`src/mux/peermail.zig` store + wire bodies, `daemon_peers.zig` wiring, capability `peers`)
 
 Frames 38-41/46/101-104 (46 = `peer_hook_presence`: a hook whose own server is gone reports to

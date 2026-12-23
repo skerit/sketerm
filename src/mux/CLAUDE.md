@@ -118,6 +118,7 @@ put new detail there rather than here.
 - A daemon whose socket path was removed binds it again (`src/mux/relisten.zig`, docs/lifecycle.md "Runtime-dir removal")
 - Tombstones (`src/mux/tombstones.zig`, capability `tombstones`)
 - Foreground signals (`fg_signal`/`fg_signal_reply`, 37/100, capability `fg_signal`)
+- The computer and its sessions in the `.list` reply (capability `machine_facts`)
 - Peers (`src/mux/peermail.zig` store + wire bodies, `daemon_peers.zig` wiring, capability `peers`)
 - Session identity and durable-job namespace compatibility
 - Panel routing is one compatible presenter per session attachment, no binding

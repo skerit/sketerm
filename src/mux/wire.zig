@@ -1719,6 +1719,35 @@ pub const AudioInfo = struct {
     running: bool = false,
 };
 
+/// The daemon's computer in the `.list` reply (`mux/machinefacts.zig`,
+/// capability `machine_facts`). Null = the system does not say.
+pub const Machine = struct {
+    hostname: []const u8 = "",
+    /// The system's readable name ("Arch Linux", "macOS 15.2"), "" = unknown.
+    os: []const u8 = "",
+    /// Wall ms the computer (or the container) started: one number until it
+    /// starts again, also from another daemon on the same socket.
+    boot_ms: ?i64 = null,
+    /// Wall ms the answering broker started.
+    daemon_ms: ?i64 = null,
+    /// Logical processors.
+    cores: ?u32 = null,
+    /// The load averages of 1, 5 and 15 minutes, times 100.
+    load_x100: ?[3]u32 = null,
+    /// The share of all processors that was busy between the last two
+    /// samples, 0..100; null until there are two.
+    cpu_pct: ?u8 = null,
+    /// Bytes, as all below.
+    mem_total: ?u64 = null,
+    mem_available: ?u64 = null,
+    swap_total: ?u64 = null,
+    swap_free: ?u64 = null,
+    /// Of the file system that holds the user's home; null for one on a
+    /// network. `disk_free` is what the user may still write.
+    disk_total: ?u64 = null,
+    disk_free: ?u64 = null,
+};
+
 /// The coding assistant that runs in a session, as it registered with the
 /// session's daemon (`mux/peermail.zig`).
 pub const SessionAssistant = struct {

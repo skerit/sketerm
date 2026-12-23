@@ -1005,9 +1005,9 @@ pub fn brokerList(self: *Daemon, cl: *Client) void {
 
 /// The `.list` answer (a welcome-shaped frame) for both roles: the
 /// sessions plus `assistants`, this host's live MCP servers as its registry
-/// publishes them (capability `assistants`). The registry is best effort:
-/// an unreadable one costs the assistants, never the reply the client is
-/// blocked on.
+/// publishes them (capability `assistants`), and from a broker `machine`
+/// (capability `machine_facts`). The registry is best effort: an unreadable
+/// one costs the assistants, never the reply the client is blocked on.
 pub fn queueListReply(self: *Daemon, cl: *Client, infos: []const SessionInfo) void {
     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
     defer arena_state.deinit();
@@ -1017,12 +1017,13 @@ pub fn queueListReply(self: *Daemon, cl: *Client, infos: []const SessionInfo) vo
         const anchor = sockpath.defaultSocketPath(arena) catch break :blk &.{};
         break :blk mcp_registry.reports(arena, entries, anchor) catch &.{};
     };
+    const machine: ?wire.Machine = if (self.isWorker()) null else self.machine.read(arena, self.sock_path, self.started_ms);
     var vnames: [wlvcodec.CodecList.cap][]const u8 = undefined;
     // Read per list: the engine outlives brokers and may be a predecessor's.
     const engine = @import("../web/webpresence.zig").sessionlessEngine(arena, self.sock_path);
     const engine_label: []const u8 = if (engine) |*m| std.mem.sliceTo(&m.label, 0) else "";
     const engine_domain: []const u8 = if (engine) |*m| std.mem.sliceTo(&m.domain, 0) else "";
-    cl.queueJson(.welcome, .{ .proto = cl.proto, .daemon_pid = c.getpid(), .server_proto = wire.PROTO_VERSION, .min_proto = wire.MIN_SERVER_PROTO, .negotiation = @as(u8, 1), .version = version.string, .audio_opus = opuscodec.available(), .video = wlvcodec.canEncode(.h264), .video_codecs = wlvcodec.encodableHere().names(&vnames), .sessions = infos, .assistants = assistants, .engine = engine != null, .engine_label = engine_label, .engine_domain = engine_domain });
+    cl.queueJson(.welcome, .{ .proto = cl.proto, .daemon_pid = c.getpid(), .server_proto = wire.PROTO_VERSION, .min_proto = wire.MIN_SERVER_PROTO, .negotiation = @as(u8, 1), .version = version.string, .audio_opus = opuscodec.available(), .video = wlvcodec.canEncode(.h264), .video_codecs = wlvcodec.encodableHere().names(&vnames), .machine = machine, .sessions = infos, .assistants = assistants, .engine = engine != null, .engine_label = engine_label, .engine_domain = engine_domain });
 }
 
 test "broker list answers an allocation failure instead of dropping the reply" {

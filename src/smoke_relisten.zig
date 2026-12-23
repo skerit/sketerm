@@ -24,6 +24,7 @@ const clock = @import("util/clock.zig");
 const muxrig = @import("smoke/muxrig.zig");
 const client_mod = @import("mux/client.zig");
 const relisten = @import("mux/relisten.zig");
+const Daemon = @import("mux/daemon.zig").Daemon;
 const procinv = @import("procinv.zig");
 const Pool = @import("grid/style_pool.zig").Pool;
 
@@ -236,11 +237,12 @@ pub fn run(allocator: std.mem.Allocator) void {
     expectOneDaemon(allocator, rt, original, "prompted reconnect");
     expectSingleStart(log_path, "prompted reconnect");
     // The session's worker binds its adoption listener again too, so a
-    // later broker restart can still adopt it.
+    // later broker restart can still adopt it. A quiet one looks on its
+    // next tick, a whole one away if it has just had one.
     {
         var dir_buf: [160:0]u8 = undefined;
         const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}.w", .{sock}, 0) catch unreachable;
-        const deadline = clock.nowMs() + 5_000;
+        const deadline = clock.nowMs() + Daemon.QUIET_TICK_MS + 2_000;
         while (true) {
             var entries: usize = 0;
             if (c.opendir(dir.ptr)) |d| {

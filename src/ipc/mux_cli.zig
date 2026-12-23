@@ -150,6 +150,60 @@ test "session metadata prefers explicit viewers and falls back for old daemons" 
     try t.expectEqual(@as(u32, 1), current.viewerCount());
 }
 
+test "an older daemon's list reads as nothing known, a current one's in full, a later one's as far as it is known" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+
+    const old = try std.json.parseFromSliceLeaky(Welcome, arena, "{\"proto\":6,\"sessions\":[{\"name\":\"a\",\"cwd\":\"/srv\"}]}", opts);
+    try t.expect(old.machine == null);
+    const s = old.sessions[0];
+    try t.expectEqualStrings("", s.program);
+    try t.expectEqual(@as(usize, 0), s.argv.len);
+    try t.expectEqual(@as(i64, 0), s.started_ms);
+    try t.expectEqualStrings("", s.user_title);
+    try t.expect(s.assistant == null);
+
+    // What this daemon writes comes back as it was, null for the unknown.
+    const sent = .{
+        .proto = @as(u32, 6),
+        .machine = Machine{ .hostname = "box", .os = "Arch Linux", .boot_ms = 1_790_000_000_123, .cores = 16, .load_x100 = .{ 150, 90, 5 }, .mem_total = 1 << 35, .swap_free = 0 },
+        .sessions = [_]mux_wire.SessionInfo{.{
+            .name = "a",
+            .rows = 24,
+            .cols = 80,
+            .clients = 0,
+            .exited = false,
+            .program = "claude",
+            .argv = &.{ "claude", "--resume" },
+            .started_ms = 1_790_000_111_000,
+            .user_title = "TCG @ box",
+            .assistant = .{ .app = "claude-code", .state = "waiting_user", .context_pct = 41 },
+        }},
+    };
+    const json = try std.json.Stringify.valueAlloc(arena, sent, .{});
+    try t.expect(std.mem.indexOf(u8, json, "\"load_x100\":[150,90,5]") != null);
+    try t.expect(std.mem.indexOf(u8, json, "\"cpu_pct\":null") != null);
+    const now = try std.json.parseFromSliceLeaky(Welcome, arena, json, opts);
+    try t.expectEqualDeep(sent.machine, now.machine.?);
+    try t.expectEqualStrings("claude", now.sessions[0].program);
+    try t.expectEqualStrings("--resume", now.sessions[0].argv[1]);
+    try t.expectEqualStrings("TCG @ box", now.sessions[0].user_title);
+    const it = now.sessions[0].assistant.?;
+    try t.expectEqualStrings("waiting_user", it.state);
+    try t.expectEqual(@as(?u8, 41), it.context_pct);
+    try t.expectEqualStrings("", it.model);
+
+    const later = try std.json.parseFromSliceLeaky(Welcome, arena,
+        \\{"machine":{"hostname":"h","gpu_pct":3},"sessions":[{"name":"a","assistant":{"state":"dreaming","mood":1}}]}
+    , opts);
+    try t.expectEqualStrings("h", later.machine.?.hostname);
+    try t.expectEqual(@as(?u32, null), later.machine.?.cores);
+    try t.expectEqualStrings("dreaming", later.sessions[0].assistant.?.state);
+}
+
 /// Human-readable activity for the `idle_ms` a session reports. Recent output
 /// reads as "active"; otherwise a coarse age ("idle 5m", "idle 2h13m").
 fn fmtIdle(buf: []u8, idle_ms: i64) [:0]const u8 {
@@ -175,9 +229,13 @@ test "fmtIdle: thresholds and coarse buckets" {
     try std.testing.expectEqualStrings("idle 3d4h", fmtIdle(&buf, (3 * 86400 + 4 * 3600) * 1000));
 }
 
+pub const Machine = mux_wire.Machine;
+
 pub const Welcome = struct {
     proto: u32 = 0,
     sessions: []SessionInfo = &.{},
+    /// The daemon's computer; null from an older daemon.
+    machine: ?Machine = null,
     /// This host's live MCP servers (capability `assistants`); absent from
     /// an older daemon, which reads as none.
     assistants: []const mcp_registry.Report = &.{},

@@ -569,7 +569,8 @@ pub const ProcessBrief = struct {
     ended: bool,
     /// In a wait not even a signal ends, for a disk or a server.
     stuck: bool,
-    /// When it started, in a unit of the system's own: only to compare two of them.
+    /// When it started: on Linux in clock ticks since the kernel booted, on macOS in
+    /// microseconds of wall time.
     started: u64,
 
     /// What the system calls it: Linux cuts it at 15 bytes, and a program may change it.
@@ -1432,6 +1433,50 @@ test "environOfPid fails closed rather than truncating" {
     var buf: [4096]u8 = undefined;
     try std.testing.expect(environOfPid(-1, &buf) == null);
     try std.testing.expect(environOfPid(0, &buf) == null);
+}
+
+/// A file system's size and room, counted in blocks of `frsize` bytes.
+pub const Statvfs = struct { bsize: u64, frsize: u64, blocks: u64, bfree: u64, bavail: u64, files: u64, ffree: u64, namemax: u64 };
+
+/// musl's `struct statvfs` carries an anonymous bitfield that translate-c
+/// turns opaque, so on those targets the (verified, 64-bit LE) layout is
+/// declared by hand rather than serving made-up numbers as `bavail = 0`.
+const MuslStatvfs = extern struct {
+    f_bsize: c_ulong,
+    f_frsize: c_ulong,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_favail: u64,
+    f_fsid: c_ulong,
+    f_flag: c_ulong,
+    f_namemax: c_ulong,
+    f_type: c_uint,
+    __reserved: [5]c_int,
+};
+
+/// Null when `path` cannot be reached. Waits as long as the file system's server does.
+pub fn statvfs(path: [*:0]const u8) ?Statvfs {
+    if (comptime @typeInfo(c.struct_statvfs) == .@"opaque") {
+        comptime {
+            if (@sizeOf(c_ulong) != 8 or @import("builtin").cpu.arch.endian() != .little)
+                @compileError("hand-declared musl statvfs layout is only verified for 64-bit little-endian targets");
+            std.debug.assert(@sizeOf(MuslStatvfs) == 112);
+            std.debug.assert(@offsetOf(MuslStatvfs, "f_bavail") == 32);
+            std.debug.assert(@offsetOf(MuslStatvfs, "f_namemax") == 80);
+        }
+        const S = struct {
+            extern "c" fn statvfs(path: [*:0]const u8, buf: *MuslStatvfs) c_int;
+        };
+        var st: MuslStatvfs = undefined;
+        if (S.statvfs(path, &st) != 0) return null;
+        return .{ .bsize = st.f_bsize, .frsize = st.f_frsize, .blocks = st.f_blocks, .bfree = st.f_bfree, .bavail = st.f_bavail, .files = st.f_files, .ffree = st.f_ffree, .namemax = st.f_namemax };
+    }
+    var st: c.struct_statvfs = undefined;
+    if (c.statvfs(path, &st) != 0) return null;
+    return .{ .bsize = st.f_bsize, .frsize = st.f_frsize, .blocks = st.f_blocks, .bfree = st.f_bfree, .bavail = st.f_bavail, .files = st.f_files, .ffree = st.f_ffree, .namemax = st.f_namemax };
 }
 
 /// A stat result's modification time in seconds since the epoch.

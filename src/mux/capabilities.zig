@@ -211,6 +211,12 @@ pub const Flag = enum {
     /// kind `fsjob.NO_GENERATOR_KIND`. Absent = unknown: ask the host,
     /// and its failure is not machine-readable, so nothing falls back.
     preview_tools,
+    /// The `.list` reply carries `machine` (`wire.Machine`) and per session
+    /// `program`, `argv`, `started_ms`, `user_title` and `assistant`. A
+    /// session's worker, which answers an attached client, knows neither
+    /// `machine` nor `assistant`. Absent = an older daemon: none of it is
+    /// known, and the empty values say nothing.
+    machine_facts,
 };
 
 /// One bool per flag, keyed by wire name; the parsed form on the
