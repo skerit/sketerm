@@ -946,20 +946,28 @@ pub fn brokerAttach(self: *Daemon, cl: *Client, payload: []const u8) void {
     cl.dead = true;
 }
 
-/// Broker side of list: answer from each worker's pushed metadata cache.
-/// The broker holds no Screen, so every field here came over a worker 'M'
-/// push; idle_ms is computed against the broker's own (shared) clock.
+/// Broker side of list. A dropped reply is a hang on the far side: the
+/// client is blocked in recvExpect(.welcome), and `.err` is an answer there.
 pub fn brokerList(self: *Daemon, cl: *Client) void {
-    var infos: std.ArrayList(SessionInfo) = .empty;
-    defer infos.deinit(self.allocator);
     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
     defer arena_state.deinit();
+    const json = hostListJson(self, arena_state.allocator(), cl.proto) catch
+        return cl.queueErr("list failed: out of memory");
+    cl.queueFrame(.welcome, json);
+}
+
+/// Broker: the list of the whole computer, from each worker's pushed
+/// metadata cache. The broker holds no Screen, so every field here came over
+/// a worker 'M' push; idle_ms is computed against the broker's own (shared)
+/// clock.
+pub fn hostListJson(self: *Daemon, arena: std.mem.Allocator, proto: u32) error{OutOfMemory}![]const u8 {
+    var infos: std.ArrayList(SessionInfo) = .empty;
     // Best effort: a list without them beats no list.
-    const assistants = daemon_peers.sessionAssistants(self, arena_state.allocator()) catch &.{};
+    const assistants = daemon_peers.sessionAssistants(self, arena) catch &.{};
     const now = nowMs();
     for (self.workers.items, 0..) |w, i| {
         if (w.dead or w.adopting) continue;
-        infos.append(self.allocator, .{
+        try infos.append(arena, .{
             .name = w.name,
             .origin_name = w.origin_name,
             .origin_id = &w.origin_id,
@@ -995,14 +1003,9 @@ pub fn brokerList(self: *Daemon, cl: *Client) void {
             .viewers = w.viewers,
             .controller = if (w.controller) |p| p else "",
             .worker_build = if (w.build) |b| b else build_options.commit,
-            // A dropped reply is a hang on the far side: the client is
-            // blocked in recvExpect(.welcome). `.err` is an answer there.
-        }) catch {
-            cl.queueErr("list failed: out of memory");
-            return;
-        };
+        });
     }
-    queueListReply(self, cl, infos.items);
+    return listJson(self, arena, proto, infos.items);
 }
 
 /// The `.list` answer (a welcome-shaped frame) for both roles: the
@@ -1010,10 +1013,7 @@ pub fn brokerList(self: *Daemon, cl: *Client) void {
 /// publishes them (capability `assistants`), and from a broker `machine`
 /// (capability `machine_facts`). The registry is best effort: an unreadable
 /// one costs the assistants, never the reply the client is blocked on.
-pub fn queueListReply(self: *Daemon, cl: *Client, infos: []const SessionInfo) void {
-    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+pub fn listJson(self: *Daemon, arena: std.mem.Allocator, proto: u32, infos: []const SessionInfo) error{OutOfMemory}![]const u8 {
     const assistants: []const mcp_registry.Report = blk: {
         const entries = mcp_registry.list(arena, false) catch break :blk &.{};
         const anchor = sockpath.defaultSocketPath(arena) catch break :blk &.{};
@@ -1025,7 +1025,9 @@ pub fn queueListReply(self: *Daemon, cl: *Client, infos: []const SessionInfo) vo
     const engine = @import("../web/webpresence.zig").sessionlessEngine(arena, self.sock_path);
     const engine_label: []const u8 = if (engine) |*m| std.mem.sliceTo(&m.label, 0) else "";
     const engine_domain: []const u8 = if (engine) |*m| std.mem.sliceTo(&m.domain, 0) else "";
-    cl.queueJson(.welcome, .{ .proto = cl.proto, .daemon_pid = c.getpid(), .server_proto = wire.PROTO_VERSION, .min_proto = wire.MIN_SERVER_PROTO, .negotiation = @as(u8, 1), .version = version.string, .audio_opus = opuscodec.available(), .video = wlvcodec.canEncode(.h264), .video_codecs = wlvcodec.encodableHere().names(&vnames), .machine = machine, .sessions = infos, .assistants = assistants, .engine = engine != null, .engine_label = engine_label, .engine_domain = engine_domain });
+    const json = try std.json.Stringify.valueAlloc(arena, .{ .proto = proto, .daemon_pid = c.getpid(), .server_proto = wire.PROTO_VERSION, .min_proto = wire.MIN_SERVER_PROTO, .negotiation = @as(u8, 1), .version = version.string, .audio_opus = opuscodec.available(), .video = wlvcodec.canEncode(.h264), .video_codecs = wlvcodec.encodableHere().names(&vnames), .machine = machine, .sessions = infos, .assistants = assistants, .engine = engine != null, .engine_label = engine_label, .engine_domain = engine_domain }, .{});
+    // Only a broker's reply has a scope; a worker's must not even have a null one.
+    return if (self.isWorker()) json else std.mem.concat(arena, u8, &.{ "{\"scope\":\"" ++ wire.HOST_SCOPE ++ "\",", json[1..] });
 }
 
 test "broker list answers an allocation failure instead of dropping the reply" {

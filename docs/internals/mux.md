@@ -552,9 +552,21 @@ either side of a version step parses.
   not `claude`), `state` a `vocab.PeerState`. A session whose server stopped keeps its assistant
   while its hooks report (`no_mcp`), with the state they gave last; `Told.last` remembers which
   peer that was.
-- An older worker sends none of these after it is adopted: the defaults. A `.list` on an
-  ATTACHED connection is answered by the session's worker, which knows its own session only:
-  `machine` and `assistant` are null there.
+- An older worker sends none of these after it is adopted: the defaults.
+
+**On an attached connection** (`src/mux/daemon_hostlist.zig`, capability `host_list`) a plain
+`.list` is answered by the session's worker, which knows its own session only: `machine` and
+`assistant` are null there. With the payload `{"scope":"host"}` the worker asks its broker (control
+`'L'`: request id, the client's protocol), and passes on the very reply a client of the broker
+would get, so a GUI needs no second connection, often a second ssh login, to see the computer it is
+already on. That reply says `"scope":"host"`, as every reply of a broker does, and only that member
+proves it: an older worker ignores the payload, and one without a broker, or without an answer
+within `WAIT_MS` (3 s), lists its own session with no `scope`. The answer comes back as `'l'`
+datagrams of at most `CHUNK` bytes (id, number, count): a list outgrows one datagram, and 0 chunks
+means the broker has none, as for a list over `REPLY_MAX` (4 MiB). The broker sends without
+waiting and keeps the rest in `Worker.list_answer` for the next ticks, 10 ms apart, until the
+worker's patience is over anyway. A worker asks one question at a time, those who ask meanwhile
+share its answer, and they are remembered by `Client.id`, since a client may be gone by then.
 
 ## Peers (`src/mux/peermail.zig` store + wire bodies, `daemon_peers.zig` wiring, capability `peers`)
 

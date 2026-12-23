@@ -242,8 +242,9 @@ pub const Welcome = struct {
     proto: u32 = 0,
     daemon_pid: i32 = 0,
     sessions: []SessionInfo = &.{},
-    /// "host": every session of the computer; "" = an older daemon, which
-    /// lists only the session a connection is attached to.
+    /// `mux_wire.HOST_SCOPE` when every session of the daemon is listed; ""
+    /// from an attached session's worker, which lists its own, and from an
+    /// older daemon.
     scope: []const u8 = "",
     /// The daemon's computer; null from an older daemon.
     machine: ?Machine = null,

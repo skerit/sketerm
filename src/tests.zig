@@ -471,6 +471,7 @@ comptime {
     _ = @import("mux/daemon_udp.zig");
     _ = @import("mux/foreground.zig");
     _ = @import("mux/machinefacts.zig");
+    _ = @import("mux/daemon_hostlist.zig");
     _ = @import("mux/daemon_web.zig");
     _ = @import("mux/daemon_webengine.zig");
     _ = @import("mux/daemon_sessions.zig");

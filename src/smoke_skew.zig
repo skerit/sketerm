@@ -13,11 +13,13 @@
 //!     the marker and echo typed input; the doctor probe
 //!     (`attachprobe.probeAt`) must say `attached`; `.shutdown` must end
 //!     the adopted session.
+//!     Asked for the whole computer's list, the old worker gives its own.
 //!   reverse: the roles swapped. This build's broker and worker hand over
 //!     (`quit_idle` + `handover` sent directly: both carry the dev build
 //!     id, so `upgradeStaleIdle` correctly sees nothing stale), the OLD
 //!     broker adopts this build's worker, and the same attach, probe and
-//!     shutdown checks run through it.
+//!     shutdown checks run through it. The old broker leaves the worker's
+//!     question for the whole computer unanswered; its own list follows.
 //!
 //! Not exercised, with a printed SKIP: an OLD CLIENT attaching. The old
 //! GUI needs its commit's GTK build, and an old sketerm-mux has no
@@ -40,6 +42,7 @@ const nowMs = @import("util/clock.zig").nowMs;
 const muxrig = @import("smoke/muxrig.zig");
 const client_mod = @import("mux/client.zig");
 const mux_cli = @import("ipc/mux_cli.zig");
+const wire = @import("mux/wire.zig");
 const attachprobe = @import("mux/attachprobe.zig");
 const Pool = @import("grid/style_pool.zig").Pool;
 
@@ -182,6 +185,26 @@ fn listed(allocator: std.mem.Allocator, sock: []const u8) Listed {
         @memcpy(out.origin_id[0..out.origin_len], s.origin_id[0..out.origin_len]);
     }
     return out;
+}
+
+/// Ask for the whole computer on a connection attached to `SESSION`
+/// (`wire.HOST_SCOPE`): whether that is what came. Either way the session
+/// itself is listed.
+fn hostListed(allocator: std.mem.Allocator, sock: []const u8) bool {
+    var conn = connect(allocator, sock);
+    defer conn.deinit();
+    conn.sendAttach(SESSION, .{ .kind = "cli", .read_only = true }) catch |err| fail("host list attach: {s}", .{@errorName(err)});
+    (conn.recvExpectFor(&.{.snapshot}, STEP_MS) catch |err| fail("host list snapshot: {s}", .{conn.attachFailure(err)})).deinit(allocator);
+    conn.sendJson(.list, wire.ListReq{ .scope = wire.HOST_SCOPE }) catch |err| fail("host list send: {s}", .{@errorName(err)});
+    const f = conn.recvExpectFor(&.{.welcome}, STEP_MS) catch |err| fail("host list never answered: {s}", .{conn.attachFailure(err)});
+    defer f.deinit(allocator);
+    const got = std.json.parseFromSlice(mux_cli.Welcome, allocator, f.payload, .{ .ignore_unknown_fields = true }) catch fail("host list parse: {s}", .{f.payload});
+    defer got.deinit();
+    const found = for (got.value.sessions) |s| {
+        if (std.mem.eql(u8, s.name, SESSION)) break true;
+    } else false;
+    if (!found) fail("the session is missing from the list it was asked for", .{});
+    return std.mem.eql(u8, got.value.scope, wire.HOST_SCOPE);
 }
 
 fn alive(pid: i32) bool {
@@ -350,6 +373,8 @@ fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     if (!l.machine or l.argc != 0 or l.started_ms != 0) fail("this build's broker invents facts for an old worker, or tells none of its computer", .{});
     step("{s} forward: GUI attach to the adopted old worker", .{short});
     guiAttach(allocator, w.sock(), marker, 2, false);
+    step("{s} forward: an old worker lists itself when asked for the computer", .{short});
+    if (hostListed(allocator, w.sock())) fail("an old worker answered for the whole computer", .{});
     step("{s} forward: doctor attach probe", .{short});
     doctorProbe(allocator, w.sock(), l);
     step("{s} forward: shutdown ends the adopted session", .{short});
@@ -367,6 +392,7 @@ fn reverse(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     const head_pid = muxrig.execBroker(RIG, head_bin, w.sock());
     const before = spawnShell(allocator, w.sock(), marker);
     if (!before.machine or before.argc != 3 or before.started_ms == 0) fail("this build does not list what its session was started with", .{});
+    if (!hostListed(allocator, w.sock())) fail("this build's worker does not list the whole computer", .{});
     step("{s} reverse: this build's broker hands over", .{short});
     handoverReply(allocator, w.sock());
     waitExit(head_pid, STEP_MS, "handover");
@@ -377,6 +403,8 @@ fn reverse(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     const l = adopted(allocator, w.sock(), old_pid, before);
     step("{s} reverse: GUI attach through the old broker", .{short});
     guiAttach(allocator, w.sock(), marker, 3, false);
+    step("{s} reverse: this build's worker lists itself, its old broker does not answer", .{short});
+    if (hostListed(allocator, w.sock())) fail("an old broker answered for the whole computer", .{});
     step("{s} reverse: doctor attach probe", .{short});
     doctorProbe(allocator, w.sock(), l);
     std.debug.print(RIG ++ ": SKIP [{s} reverse]: an old client attaching (no old client binary is built; see the rig header)\n", .{short});

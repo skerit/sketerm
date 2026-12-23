@@ -56,7 +56,11 @@ const Stage = struct {
 };
 
 fn listOn(allocator: std.mem.Allocator, conn: *muxclient.Conn) std.json.Parsed(mux_cli.Welcome) {
-    conn.sendFrame(.list, "") catch fail("list send");
+    return listScoped(allocator, conn, "");
+}
+
+fn listScoped(allocator: std.mem.Allocator, conn: *muxclient.Conn, payload: []const u8) std.json.Parsed(mux_cli.Welcome) {
+    conn.sendFrame(.list, payload) catch fail("list send");
     const f = conn.recvExpectFor(&.{.welcome}, 10_000) catch fail("list reply");
     defer f.deinit(allocator);
     return std.json.parseFromSlice(mux_cli.Welcome, allocator, f.payload, .{
@@ -100,6 +104,7 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
     var first = stage.list();
     defer first.deinit();
     const m = first.value.machine orelse fail("a broker's list says nothing of its computer");
+    if (!std.mem.eql(u8, first.value.scope, "host")) fail("a broker's list has no scope");
     checkMachine(m);
     _ = c.usleep(1_100_000);
     {
@@ -142,10 +147,18 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
         (typist.recvExpectFor(&.{.snapshot}, 10_000) catch fail("typist snapshot")).deinit(allocator);
         stage.awaitProgram("facts-type", "", LAG_MS, "a shell at its prompt");
         typist.sendFrame(.input, "sleep 3; tail -f /dev/null\n") catch fail("typist input");
-        // The session's worker answers an attached client: it does not know the computer.
+        // The session's worker answers an attached client, and does not know the computer.
         var own = listOn(allocator, &typist);
         defer own.deinit();
-        if (own.value.machine != null) fail("a worker claims to know the computer");
+        if (own.value.machine != null or own.value.scope.len != 0) fail("a worker claims to know the computer");
+        if (session(own.value, "facts-cmd") != null) fail("a worker lists another worker's session");
+        // Asked for the whole computer it gets that from the broker, on this same connection.
+        if (!typist.caps.host_list) fail("the daemon does not advertise host_list");
+        var all = listScoped(allocator, &typist, "{\"scope\":\"host\"}");
+        defer all.deinit();
+        if (!std.mem.eql(u8, all.value.scope, "host") or all.value.machine == null) fail("an attached client is not given the whole computer");
+        if (session(all.value, "facts-cmd") == null or session(all.value, "facts-type") == null) fail("the whole computer lacks a session");
+        if (all.value.machine.?.boot_ms.? != m.boot_ms.?) fail("the computer reads differently over an attached connection");
         const it = session(own.value, "facts-type") orelse fail("a worker does not list its session");
         if (it.argv.len != 2 or it.started_ms < before) fail("a worker does not know what its session was started with");
     }
@@ -160,5 +173,5 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
         stage.awaitProgram("facts-type", "", LAG_MS, "the prompt again");
     }
     for ([_][]const u8{ "facts-cmd", "facts-shell", "facts-app", "facts-type" }) |name| stage.kill(name);
-    std.debug.print("smoke-mux: facts: programs, commands, titles and times of sessions ok\n", .{});
+    std.debug.print("smoke-mux: facts: programs, commands, titles and times of sessions, and all of it while attached ok\n", .{});
 }

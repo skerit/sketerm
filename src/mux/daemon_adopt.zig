@@ -162,6 +162,7 @@ pub fn workerOrphaned(self: *Daemon) void {
             if (cl.id == pending.requester_id and !cl.dead) cl.queueErr("session rename lost: the broker restarted");
         }
     }
+    @import("daemon_hostlist.zig").giveUp(self);
     log.info("worker pid={d}: broker gone; session kept, waiting for adoption", .{c.getpid()});
 }
 

@@ -24,6 +24,7 @@ const cwdOfPid = dmod.cwdOfPid;
 const daemon_adopt = @import("daemon_adopt.zig");
 const lifetime = @import("../util/lifetime.zig");
 const daemon_peers = @import("daemon_peers.zig");
+const daemon_hostlist = @import("daemon_hostlist.zig");
 const reflect = @import("../util/reflect.zig");
 
 // ── broker ↔ worker control channel (process isolation) ─────────
@@ -44,10 +45,12 @@ const reflect = @import("../util/reflect.zig");
 // 'T' why the session ends (`tombstones.End`, sent before the session
 // goes), 'P' an attached client's `peer_subject` (`peermail.SubjectReq`),
 // 'W' what the session's peer runs besides its main turn, read off its
-// screen (`peermail.WorkReport`, `peerwork.zig`).
+// screen (`peermail.WorkReport`, `peerwork.zig`). 'L' asks the broker for
+// its list of the whole computer and 'l' brings it (`daemon_hostlist.zig`).
 
-/// Longest control datagram a worker reads ('S' carries a subject).
-const WORKER_CONTROL_BUF: usize = 1024;
+/// Longest control datagram a worker reads. An older worker reads 1024
+/// bytes, so only an answer to its own question may be longer.
+const WORKER_CONTROL_BUF: usize = daemon_hostlist.DATAGRAM_MAX;
 
 /// Graceful worker stop, shared by the broker's 'K' and control EOF: close
 /// panel scopes, tell live clients it is intentional, and leave the loop.
@@ -91,6 +94,10 @@ pub fn workerOnControl(self: *Daemon) void {
         'S' => {
             if (passed >= 0) _ = c.close(passed);
             daemon_peers.workerApplyPeer(self, buf[1..@intCast(n)]);
+        },
+        'l' => {
+            if (passed >= 0) _ = c.close(passed);
+            daemon_hostlist.receive(self, buf[0..@intCast(n)]);
         },
         else => if (passed >= 0) {
             _ = c.close(passed);
@@ -618,6 +625,7 @@ pub fn brokerOnWorkerControl(self: *Daemon, w: *Worker) void {
         'D' => daemon_adopt.brokerOnAdoptRecord(self, w, buf[1..@intCast(n)]),
         'P' => daemon_peers.workerSubject(self, w, buf[1..@intCast(n)]),
         'W' => daemon_peers.workerWork(self, w, buf[1..@intCast(n)]),
+        'L' => daemon_hostlist.answer(self, w, buf[0..@intCast(n)]),
         else => {},
     }
 }

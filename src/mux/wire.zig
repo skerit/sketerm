@@ -1719,6 +1719,17 @@ pub const AudioInfo = struct {
     running: bool = false,
 };
 
+/// `.list` request. An empty payload, which is all it had once, names no scope.
+pub const ListReq = struct {
+    /// `HOST_SCOPE` asks a connection attached to one session for the whole
+    /// computer (capability `host_list`).
+    scope: []const u8 = "",
+};
+
+/// `ListReq.scope`, and the `scope` member of a reply that lists every
+/// session of the daemon. A reply without one is a worker's, of its own.
+pub const HOST_SCOPE = "host";
+
 /// The daemon's computer in the `.list` reply (`mux/machinefacts.zig`,
 /// capability `machine_facts`). Null = the system does not say.
 pub const Machine = struct {

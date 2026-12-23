@@ -2488,8 +2488,11 @@ pub const Terminal = struct {
         });
     }
 
-    /// Ask this session's daemon for its `.list` reply over the session's
-    /// own connection, so a poller of the pane's host never dials it.
+    /// Ask this session's daemon for the `.list` reply of the whole
+    /// computer over the session's own connection, so a poller of the
+    /// pane's host never dials it. It is one of the whole computer only when
+    /// it says `"scope":"host"`: an older daemon, or a worker that cannot
+    /// reach its broker, lists this one session, without `machine`.
     /// The reply is read with `hostList`; at most one is in flight, and an
     /// unanswered one is given up after `HOST_LIST_TIMEOUT_MS`.
     /// @return false when nothing was sent (no live link, or one in flight).
@@ -2498,7 +2501,7 @@ pub const Terminal = struct {
         if (!remote.isLive()) return false;
         const now = clock.nowMs();
         if (remote.host_list_sent_ms != 0 and now - remote.host_list_sent_ms < HOST_LIST_TIMEOUT_MS) return false;
-        remote.conn.sendFrame(.list, "") catch {
+        remote.conn.sendJson(.list, mux_wire.ListReq{ .scope = mux_wire.HOST_SCOPE }) catch {
             self.transportLost("list request write failed");
             return false;
         };
@@ -4433,7 +4436,9 @@ test "a host list rides the session connection, one at a time, and keeps only a 
     try testing.expect(term.hostList(0) == null);
 
     try testing.expect(term.requestHostList());
-    (try peer.recvExpectFor(&.{.list}, 1_000)).deinit(allocator);
+    const asked = try peer.recvExpectFor(&.{.list}, 1_000);
+    try testing.expectEqualStrings("{\"scope\":\"host\"}", asked.payload);
+    asked.deinit(allocator);
     try testing.expect(!term.requestHostList());
     term.handleRemoteFrame(.{ .ftype = .welcome, .payload = "{\"assistants\":[]}" });
     const reply = term.hostList(0) orelse return error.NoReply;

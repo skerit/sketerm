@@ -325,7 +325,7 @@ pub fn handleFrame(self: *Daemon, cl: *Client, frame: wire.Frame) void {
             // fresh snapshot (event streams assume fixed grids).
             self.broadcastSnapshot(s);
         },
-        .list => self.handleList(cl),
+        .list => self.handleList(cl, frame.payload),
         .kill => self.handleKill(cl, frame.payload),
         .rename => self.handleRename(cl, frame.payload),
         .shutdown => {

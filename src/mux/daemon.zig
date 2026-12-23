@@ -36,6 +36,7 @@ const kitty_image = @import("../parser/kitty_image.zig");
 const logring = @import("logring.zig");
 pub const tombstones = @import("tombstones.zig");
 const daemon_peers = @import("daemon_peers.zig");
+const daemon_hostlist = @import("daemon_hostlist.zig");
 const fsserve = @import("fsserve.zig");
 const fsjournal = @import("fsjournal.zig");
 const fs_boundary = @import("fs_boundary.zig");
@@ -533,6 +534,8 @@ pub const Worker = struct {
     /// record; the defaults for an adopted worker that sent none.
     argv: []const []const u8 = &.{},
     started_ms: i64 = 0,
+    /// The list of the whole computer it asked for, while it is being sent.
+    list_answer: ?daemon_hostlist.Answer = null,
     /// Owned; the session's `peerTitle` as its last metadata push said.
     user_title: ?[]u8 = null,
     /// Owned session environment paths, learned from the 'Y' ready
@@ -573,6 +576,7 @@ pub const Worker = struct {
 
     pub fn deinit(self: *Worker) void {
         if (self.control_fd >= 0) _ = c.close(self.control_fd);
+        daemon_hostlist.drop(self);
         self.allocator.free(self.name);
         self.allocator.free(self.origin_name);
         if (self.title) |t| self.allocator.free(t);
@@ -3475,6 +3479,10 @@ pub const Daemon = struct {
     /// Worker only: an attached client's rename forwarded to the broker (the
     /// routing authority), awaiting its result.
     worker_rename_request: ?WorkerRenameRequest = null,
+    /// Worker: the list of the whole computer asked of the broker, and the
+    /// id of the latest such question.
+    host_list: ?daemon_hostlist.Asked = null,
+    host_list_id: u32 = 0,
     /// Worker: the end report a full control channel refused; sent when the
     /// run loop is over, with no session left to keep waiting.
     unsent_end: ?tombstones.End = null,
@@ -3694,6 +3702,7 @@ pub const Daemon = struct {
         }
         self.web_engines.deinit(self.allocator);
         daemon_peers.deinit(self);
+        daemon_hostlist.deinit(self);
         for (self.clients.items) |cl| cl.deinit();
         self.clients.deinit(self.allocator);
         for (self.sessions.items) |s| s.deinit();
@@ -3873,6 +3882,8 @@ pub const Daemon = struct {
         poll_timeout = self.castTick(poll_timeout);
         // Forwarded apps: the frame callbacks held for the 60 Hz pace.
         poll_timeout = self.framesTick(poll_timeout);
+        // The whole computer's list, on its way between broker and worker.
+        poll_timeout = daemon_hostlist.tick(self, tick_now, poll_timeout);
         // Listing work pending: don't sleep on poll. The pump makes
         // bounded progress per tick, so this converges rather than
         // spins; usually POLLOUT re-wakes the loop anyway, but the
@@ -5308,7 +5319,6 @@ pub const Daemon = struct {
     pub const spawnCastSessionWithOrigin = daemon_cast.spawnCastSessionWithOrigin;
 
     pub const isWorker = daemon_sessions.isWorker;
-    pub const queueListReply = daemon_sessions.queueListReply;
     pub const handleSpawn = daemon_sessions.handleSpawn;
     pub const spawnSession = daemon_sessions.spawnSession;
     pub const spawnSessionWithOrigin = daemon_sessions.spawnSessionWithOrigin;
@@ -6359,8 +6369,15 @@ pub const Daemon = struct {
         }
     }
 
-    pub fn handleList(self: *Daemon, cl: *Client) void {
+    /// `.list`. A broker lists the whole computer whatever it is asked.
+    pub fn handleList(self: *Daemon, cl: *Client, payload: []const u8) void {
         if (!self.isWorker()) return self.brokerList(cl);
+        if (daemon_hostlist.asksForHost(self.allocator, payload)) return daemon_hostlist.ask(self, cl);
+        self.listOwn(cl);
+    }
+
+    /// Worker: the list of its own session.
+    pub fn listOwn(self: *Daemon, cl: *Client) void {
         var infos: std.ArrayList(SessionInfo) = .empty;
         defer infos.deinit(self.allocator);
         // Per-session cwd strings, owned for the life of this call (the
@@ -6454,7 +6471,11 @@ pub const Daemon = struct {
                 return;
             };
         }
-        self.queueListReply(cl, infos.items);
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const json = daemon_sessions.listJson(self, arena_state.allocator(), cl.proto, infos.items) catch
+            return cl.queueErr("list failed: out of memory");
+        cl.queueFrame(.welcome, json);
     }
 
     const ForwardReq = struct { port: u16 };
@@ -8464,7 +8485,7 @@ test "list answers every allocation failure instead of dropping the welcome" {
         cl.wbuf.clearRetainingCapacity();
         var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = fail_index });
         harness.daemon.allocator = failing.allocator();
-        harness.daemon.handleList(cl);
+        harness.daemon.handleList(cl, "");
         harness.daemon.allocator = t.allocator;
         const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
         try t.expect(reply.frame.ftype == .welcome or reply.frame.ftype == .err);
@@ -8472,7 +8493,7 @@ test "list answers every allocation failure instead of dropping the welcome" {
     }
 
     cl.wbuf.clearRetainingCapacity();
-    harness.daemon.handleList(cl);
+    harness.daemon.handleList(cl, "");
     const ok = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
     try t.expectEqual(wire.FrameType.welcome, ok.frame.ftype);
     try t.expect(std.mem.indexOf(u8, ok.frame.payload, "event-ingest-test") != null);

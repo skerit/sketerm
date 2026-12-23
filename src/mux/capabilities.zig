@@ -217,6 +217,14 @@ pub const Flag = enum {
     /// `machine` nor `assistant`. Absent = an older daemon: none of it is
     /// known, and the empty values say nothing.
     machine_facts,
+    /// `.list` with `{"scope":"host"}` (`wire.ListReq`) lists the whole
+    /// computer on a connection attached to one session too, and the reply
+    /// says `"scope":"host"`. That member is the proof, not this flag: a
+    /// worker without a broker, one that gets no answer in time, and one
+    /// adopted from an older build list their own session without it.
+    /// Absent = the payload is ignored: only an unattached connection gets
+    /// the whole computer.
+    host_list,
 };
 
 /// One bool per flag, keyed by wire name; the parsed form on the
