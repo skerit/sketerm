@@ -598,6 +598,16 @@ fn waitPopupFor(app: *appdrive.App, base: usize, budget_ms: i64) bool {
     return false;
 }
 
+/// Wait for the popups to be `base` or fewer. @return after how many ms.
+fn waitPopupsGone(app: *appdrive.App, base: usize, budget_ms: i64) ?i64 {
+    const t0 = clock.nowMs();
+    while (popupCount(app) > base) {
+        if (clock.nowMs() - t0 > budget_ms) return null;
+        pumpFor(app, 50);
+    }
+    return clock.nowMs() - t0;
+}
+
 /// Keep the pointer still for `budget_ms` of real time and report whether
 /// a popup stayed up throughout (the count never fell back to `base`).
 fn popupHeldFor(app: *appdrive.App, base: usize, budget_ms: i64) bool {
@@ -1368,7 +1378,11 @@ fn runLeg(allocator: std.mem.Allocator, remote: bool) u8 {
     savePopupPng(app, shot("signature-param2.png"));
     say("PASS signature help followed the active parameter", .{});
     app.pressKey(win_id, "Escape") catch {};
-    pumpFor(app, 400);
+    // Until it is really gone: a popup still counted here would hide the
+    // one the next step waits for.
+    const closed_after = waitPopupsGone(app, popups_before_sig, 10_000) orelse
+        return fail("Escape did not close signature help", .{});
+    say("signature help closed {d} ms after Escape", .{closed_after});
 
     // ── 4c. code actions (Ctrl+.) ─────────────────────────────────
     //
@@ -1423,14 +1437,19 @@ fn runLeg(allocator: std.mem.Allocator, remote: bool) u8 {
             savePng(app, win_id, shot("code-action-stuck.png"));
             return fail("the code-action list stayed open after applying", .{});
         }
-        pumpFor(app, 500);
-        const after_a = app.snapshotRgba(win_id, null) catch return fail("snapshot", .{});
-        defer allocator.free(after_a.px);
+        // The list goes before the edit is painted, on a busy machine by
+        // more than half a second.
         var moved: usize = 0;
-        const na = @min(before_a.px.len, after_a.px.len);
-        var ia: usize = 0;
-        while (ia < na) : (ia += 4) {
-            if (before_a.px[ia] != after_a.px[ia]) moved += 1;
+        spent = 0;
+        while (moved == 0 and spent < 8_000) : (spent += 500) {
+            pumpFor(app, 500);
+            const after_a = app.snapshotRgba(win_id, null) catch return fail("snapshot", .{});
+            defer allocator.free(after_a.px);
+            const na = @min(before_a.px.len, after_a.px.len);
+            var ia: usize = 0;
+            while (ia < na) : (ia += 4) {
+                if (before_a.px[ia] != after_a.px[ia]) moved += 1;
+            }
         }
         if (moved == 0) return fail("applying a code action changed nothing on screen", .{});
         savePng(app, win_id, shot("code-action-applied.png"));
