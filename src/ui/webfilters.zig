@@ -51,6 +51,7 @@ pub fn openManager(win: *Window) void {
         .status = c.gtk_label_new(""),
     };
     c.gtk_window_set_title(@ptrCast(window), "Filter Lists");
+    managerwin.closeOnEscape(window);
     c.gtk_window_set_default_size(@ptrCast(window), 620, 420);
     c.gtk_window_set_transient_for(@ptrCast(window), @ptrCast(win.app_window));
 

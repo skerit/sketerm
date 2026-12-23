@@ -91,6 +91,7 @@ pub fn openManager(win: *Window) void {
     };
 
     c.gtk_window_set_title(@ptrCast(window), "Containers");
+    managerwin.closeOnEscape(window);
     c.gtk_window_set_default_size(@ptrCast(window), 640, 460);
     c.gtk_window_set_transient_for(@ptrCast(window), @ptrCast(win.app_window));
 

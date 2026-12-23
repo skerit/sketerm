@@ -23,3 +23,13 @@ pub fn paddedRow(top: c_int, bottom: c_int) *c.GtkWidget {
     c.gtk_widget_set_margin_bottom(row, bottom);
     return row;
 }
+
+/// Escape closes `window`. Not for one that holds text nobody saved yet.
+pub fn closeOnEscape(window: *c.GtkWidget) void {
+    const keys = c.gtk_shortcut_controller_new();
+    c.gtk_shortcut_controller_add_shortcut(@ptrCast(keys), c.gtk_shortcut_new(
+        c.gtk_keyval_trigger_new(c.GDK_KEY_Escape, 0),
+        c.gtk_named_action_new("window.close"),
+    ));
+    c.gtk_widget_add_controller(window, @ptrCast(keys));
+}
