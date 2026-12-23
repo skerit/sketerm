@@ -22,7 +22,6 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
 const model = @import("../editor_app.zig");
-const paths = @import("../filebrowser/paths.zig");
 const input = @import("input.zig");
 const editorview = @import("editorview.zig");
 const EditorView = editorview.EditorView;
@@ -33,6 +32,7 @@ const OwnSettings = @import("ownsettings.zig").OwnSettings;
 const session = @import("../editor/session.zig");
 const editorsession = @import("editorsession.zig");
 const editorjournal = @import("editorjournal.zig");
+const editortabs = @import("editortabs.zig");
 
 const EDITOR_QDATA = "sketerm-editor-window";
 
@@ -273,10 +273,7 @@ pub const EditorWindow = struct {
             c.gtk_window_set_title(@ptrCast(self.window), model.APP_NAME);
             return;
         };
-        const name: []const u8 = if (tab.spec) |s| blk: {
-            const base = std.fs.path.basename(paths.parseSpec(s).path);
-            break :blk if (base.len == 0) s else base;
-        } else "Untitled";
+        const name = tab.title();
         const mark: []const u8 = if (tab.isDirty()) "*" else "";
         const title = std.fmt.bufPrintSentinel(
             &self.title_buf,
@@ -535,7 +532,10 @@ pub const EditorWindow = struct {
         const lower = c.gdk_keyval_to_lower(keyval);
         // Only chords the editor face does NOT claim: everything else
         // must reach the document (this controller is in CAPTURE).
-        if (self.view.matchEdBinding(keyval, lower, mods) != null) return 0;
+        if (self.view.matchEdBinding(keyval, lower, mods)) |cmd| {
+            // The row of tabs answers wherever the keyboard is.
+            return @intFromBool(editortabs.run(self.view, cmd));
+        }
         if (self.settings.action(keyval, state) == .prefs_open) {
             self.settings.openPrefs(.editor);
             return 1;

@@ -414,6 +414,8 @@ pub fn showMain(view: *EditorView, anchor: *c.GtkWidget, parent: *c.GtkWindow, p
         const label = if (view.ownerWindow() == null) "Show in Sketerm Files" else "Reveal in File Browser";
         file.itemIconEnabled(label, .{ .name = "folder-open-symbolic" }, tab.spec != null, &onReveal, @ptrCast(cx));
     };
+    commandRow(file, view, .list_tabs, .{ .label = "All Open Documents\u{2026}", .icon = .{ .name = "view-list-symbolic" }, .enabled = view.tabs.items.len > 1 });
+    commandRow(file, view, .reopen_tab, .{ .label = "Reopen Closed Document", .icon = .{ .name = "document-open-recent-symbolic" }, .enabled = view.closed_docs.items.len > 0 });
     commandRow(file, view, .close_tab, .{ .label = "Close Document", .icon = .{ .name = "window-close-symbolic" }, .enabled = doc != null });
 
     appmenu.appendTail(m.section(), view.allocator, parent, .editor, prefs);

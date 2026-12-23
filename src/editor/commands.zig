@@ -82,6 +82,15 @@ pub const Command = enum {
     save_all,
     open_file,
     close_tab,
+    reopen_tab,
+    // From document to document.
+    last_used_tab,
+    last_used_tab_back,
+    next_tab,
+    prev_tab,
+    move_tab_left,
+    move_tab_right,
+    list_tabs,
     // View.
     fold,
     unfold,
@@ -234,6 +243,14 @@ pub fn info(cmd: Command) Info {
         .save_all => .{ .label = "Save All", .describe = "Save every modified document that has a file.", .accels = &.{"<Control><Alt>s"} },
         .open_file => .{ .label = "Open File\u{2026}", .describe = "Open files in new document tabs.", .accels = &.{"<Control>o"} },
         .close_tab => .{ .label = "Close Document", .describe = "Close the document tab, asking first when it has unsaved changes.", .accels = &.{"<Control>w"} },
+        .reopen_tab => .{ .label = "Reopen Closed Document", .describe = "Open the document that was closed last, where it was.", .accels = &.{"<Control><Shift>t"} },
+        .last_used_tab => .{ .label = "Last Used Document", .describe = "Go back to the document used before this one; hold Ctrl and press again to go further.", .accels = &.{"<Control>Tab"} },
+        .last_used_tab_back => .{ .label = "Last Used Document, Backwards", .describe = "Walk the documents in the order they were used, from the oldest.", .accels = &.{ "<Control><Shift>ISO_Left_Tab", "<Control><Shift>Tab" } },
+        .next_tab => .{ .label = "Next Document", .describe = "Show the next document of the row.", .accels = &.{"<Control>Page_Down"} },
+        .prev_tab => .{ .label = "Previous Document", .describe = "Show the previous document of the row.", .accels = &.{"<Control>Page_Up"} },
+        .move_tab_left => .{ .label = "Move Document Left", .describe = "Move this document's tab one place to the left.", .accels = &.{"<Control><Shift>Page_Up"} },
+        .move_tab_right => .{ .label = "Move Document Right", .describe = "Move this document's tab one place to the right.", .accels = &.{"<Control><Shift>Page_Down"} },
+        .list_tabs => .{ .label = "All Open Documents\u{2026}", .describe = "List every open document, the last used first, and go to one by typing.", .accels = &.{"<Control><Alt>o"} },
         .fold => .{
             .label = "Fold Region",
             .describe = "Fold the region headed by the caret's line, or the innermost one around it.",
@@ -299,6 +316,14 @@ pub fn info(cmd: Command) Info {
         .indent_width_4 => .{ .label = "Indent Width: 4", .describe = "Use an indent (and tab) width of 4 columns in this tab.", .accels = &.{} },
         .indent_width_8 => .{ .label = "Indent Width: 8", .describe = "Use an indent (and tab) width of 8 columns in this tab.", .accels = &.{} },
         .indent_auto => .{ .label = "Indent Automatically (Detect / .editorconfig)", .describe = "Drop this tab's indentation override and use .editorconfig, the file's content, then the defaults.", .accels = &.{} },
+    };
+}
+
+/// Keys that belong to the window's own tabs where the editor sits in a terminal window.
+pub fn isWindowKey(cmd: Command) bool {
+    return switch (cmd) {
+        .last_used_tab, .last_used_tab_back, .reopen_tab => true,
+        else => false,
     };
 }
 

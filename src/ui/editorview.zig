@@ -126,6 +126,7 @@ const tr = @import("../editor/transaction.zig");
 const ediff = @import("../editor/diff.zig");
 const theme_mod = @import("../editor/theme.zig");
 const tabhost_mod = @import("tabhost.zig");
+const editortabs = @import("editortabs.zig");
 const TabHost = tabhost_mod.TabHost;
 const pane_mod = @import("pane.zig");
 const Pane = pane_mod.Pane;
@@ -433,6 +434,8 @@ pub const ETab = struct {
     /// Journaling gave up on this buffer (over `journal.MAX_CONTENT`).
     /// Reported once; never retried.
     journal_off: bool = false,
+    /// The name of a document without a file.
+    note: editortabs.NoteName = .{},
     /// When this tab was last shown or got the keyboard (`nextUse`).
     last_used: u64 = 0,
     /// A session opened it: the tab stays when its file is gone or cannot
@@ -550,7 +553,7 @@ pub const ETab = struct {
     }
 
     pub fn title(self: *const ETab) []const u8 {
-        const s = self.spec orelse return "Untitled";
+        const s = self.spec orelse return self.note.text();
         const loc = paths.parseSpec(s);
         const base = std.fs.path.basename(loc.path);
         return if (base.len == 0) s else base;
@@ -614,6 +617,14 @@ const ClosedDoc = struct {
     cursor: usize,
     top_line: usize,
     project: []u8,
+};
+
+/// How a window with two halves shows them to each half. `list` answers every editor of the window, `open_beside`
+/// opens a file in the other half, making it when there is none.
+pub const Peers = struct {
+    ctx: *anyopaque,
+    list: *const fn (ctx: *anyopaque, out: []*EditorView) usize,
+    open_beside: *const fn (ctx: *anyopaque, from: *EditorView, spec: []const u8, place: ?Place) void,
 };
 
 pub const EditorView = struct {
@@ -933,6 +944,10 @@ pub const EditorView = struct {
     back_button: ?*c.GtkWidget = null,
     on_changed: ?*const fn (ctx: *anyopaque) void = null,
     changed_ctx: ?*anyopaque = null,
+    /// The other halves of this window, from whoever owns the split.
+    peers: ?*const Peers = null,
+    /// Ctrl+Tab in progress.
+    walk: editortabs.Walk = .{},
     /// The host's hook for a moved viewport, which `on_changed` does not see.
     on_scrolled: ?*const fn (ctx: *anyopaque) void = null,
 
@@ -2088,6 +2103,8 @@ pub const EditorView = struct {
             self.allocator.free(cd.project);
         }
         self.closed_docs.deinit(self.allocator);
+        self.walk.deinit(self.allocator);
+        self.tabhost.deinit();
         self.deferred.deinit(self.allocator);
         // After the tabs: each one releases its project reference.
         self.projects.deinit();
@@ -2160,16 +2177,19 @@ pub const EditorView = struct {
 
         // Document tabs: the shared strip mechanics, pages are empty
         // placeholders (one GLArea below renders the active tab).
-        self.tabhost = TabHost.init(self.allocator);
+        self.tabhost = TabHost.initStrip(self.allocator);
         self.tabhost.ctx = @ptrCast(self);
         self.tabhost.on_close = &hostCloseCb;
         self.tabhost.on_new = &hostNewCb;
         self.tabhost.on_strip_menu = &hostStripMenuCb;
         self.tabhost.on_reordered = &hostReorderedCb;
+        self.tabhost.on_switch = &hostSwitchCb;
+        self.tabhost.on_chosen = &hostChosenCb;
+        self.tabhost.on_list = &editortabs.onList;
+        self.tabhost.name_of = &editortabs.nameOf;
         self.tabhost.tab_menu = editormenu.tabMenuSpec();
         const nb = self.tabhost.widget();
         c.gtk_widget_set_vexpand(nb, 0);
-        _ = c.g_signal_connect_data(nb, "switch-page", @ptrCast(&onSwitchPage), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_box_append(@ptrCast(vbox), nb);
         self.tabhost.installStripGestures();
 
@@ -2413,6 +2433,7 @@ pub const EditorView = struct {
             return null;
         };
         tab.handle = handle;
+        editortabs.addTip(handle);
         self.tabs.append(self.allocator, tab) catch {
             self.tabhost.removePage(page.?);
             tab.destroy();
@@ -2517,8 +2538,22 @@ pub const EditorView = struct {
         facehost.reorderTabs(*ETab, self.allocator, &self.tabs, page, new_index);
     }
 
-    fn onSwitchPage(_: *c.GtkNotebook, page: *c.GtkWidget, _: c.guint, user: ?*anyopaque) callconv(.c) void {
-        const self = cast.userData(EditorView, user);
+    /// A click on a tab, also on the one in front: the keyboard goes to the text.
+    fn hostChosenCb(ctx: ?*anyopaque, _: *c.GtkWidget) void {
+        const self = cast.userData(EditorView, ctx);
+        editortabs.endWalk(self);
+        _ = c.gtk_widget_grab_focus(@ptrCast(self.area));
+    }
+
+    /// This editor and the other halves of its window.
+    pub fn siblings(self: *EditorView, out: []*EditorView) usize {
+        if (self.peers) |p| return p.list(p.ctx, out);
+        out[0] = self;
+        return 1;
+    }
+
+    fn hostSwitchCb(ctx: ?*anyopaque, page: *c.GtkWidget) void {
+        const self = cast.userData(EditorView, ctx);
         if (self.widgets_dead) return;
         self.activate(self.findTabByPage(page));
     }
@@ -2543,7 +2578,7 @@ pub const EditorView = struct {
         editorio.updateBanner(self);
         self.applyPaneFaceTitle();
         if (self.active) |tab| {
-            tab.last_used = nextUse();
+            if (!self.walk.on()) tab.last_used = nextUse();
             editorproj.onTabActivated(self, tab);
             editoroutline.refresh(self, tab, true);
         }
@@ -2670,7 +2705,11 @@ pub const EditorView = struct {
                 break;
             }
         }
-        if (self.active == tab) self.active = null;
+        if (self.active == tab) {
+            self.active = null;
+            // Back to where the user came from, before the row loses this one.
+            if (!self.widgets_dead) if (editortabs.lastUsed(self, tab)) |t| self.showTab(t);
+        }
         if (!self.widgets_dead) self.tabhost.removePage(tab.page);
         tab.destroy();
         if (!self.widgets_dead) {
@@ -3729,7 +3768,9 @@ pub const EditorView = struct {
         // activation: GTK drops widget focus while the window is not
         // active).
         self.checkDisk();
-        if (self.active) |tab| tab.last_used = nextUse();
+        if (self.active) |tab| if (!self.walk.on()) {
+            tab.last_used = nextUse();
+        };
         self.noteActivity();
         self.queueRender();
     }
@@ -3795,6 +3836,7 @@ pub const EditorView = struct {
 
     pub fn refresh(self: *EditorView, tab: *ETab) void {
         if (self.widgets_dead) return;
+        if (tab.spec == null) tab.note.follow(tab);
         tab.handle.setTitle(tab.title());
         tab.handle.setDirty(tab.isDirty());
         if (tab == self.active) self.applyPaneFaceTitle();
@@ -4299,8 +4341,11 @@ pub const EditorView = struct {
             // Every chord is a command (editor/commands.zig): defaults
             // overlaid with `editor_keybind.*`, resolved in syncConfig.
             if (self.keys.match(keyval, c.gdk_keyval_to_lower(keyval), mods)) |cmd| {
-                self.runCommand(tab, cmd);
-                return 1;
+                // In a terminal window Ctrl+Tab stays the window's own.
+                if (self.pane == null or !ecmd.isWindowKey(cmd)) {
+                    self.runCommand(tab, cmd);
+                    return 1;
+                }
             }
             if (!alt and self.handleEditKey(tab, keyval, ctrl, shift)) return 1;
         }
@@ -4632,6 +4677,7 @@ pub const EditorView = struct {
             .save_all => self.saveAll(),
             .open_file => self.openPicker(),
             .close_tab => self.requestCloseTab(tab),
+            .last_used_tab, .last_used_tab_back, .next_tab, .prev_tab, .move_tab_left, .move_tab_right, .list_tabs, .reopen_tab => _ = editortabs.run(self, cmd),
             .fold => self.foldAtCaret(tab),
             .unfold => self.unfoldAtCaret(tab),
             .fold_all => self.foldAll(tab),

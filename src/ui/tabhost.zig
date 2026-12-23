@@ -17,11 +17,16 @@
 //! closed-tab rings) layered on the returned TabLabel's `box`. The
 //! host struct's address must be stable for the lifetime of the
 //! notebook widgets (gesture callbacks hold it raw).
+//!
+//! A host with a hundred tabs has a row of its own in place of the
+//! notebook (`initStrip`, tabstrip.zig); everything above is the same.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
 const classicmenu = @import("browser/classicmenu.zig");
 const cast = @import("../util/cast.zig");
+const tabnames = @import("../editor/tabnames.zig");
+const tabstrip = @import("tabstrip.zig");
 
 /// Per-page label handle. Heap-allocated by addPage and freed
 /// automatically when the label box is destroyed (qdata notify), so
@@ -36,14 +41,36 @@ pub const TabLabel = struct {
     /// gestures/targets belong here.
     box: *c.GtkWidget,
     label: *c.GtkLabel,
-    title: [160]u8 = undefined,
+    title: [256]u8 = undefined,
     title_len: usize = 0,
+    /// What the row had room for (`tabstrip`); the title without one.
+    cut: [256]u8 = undefined,
+    cut_len: usize = 0,
     dirty: bool = false,
 
     /// Set the shown title (kept for the dirty-marker re-render).
     pub fn setTitle(self: *TabLabel, title: []const u8) void {
-        self.title_len = @min(title.len, self.title.len);
-        @memcpy(self.title[0..self.title_len], title[0..self.title_len]);
+        const text = tabnames.clip(title, self.title.len);
+        if (self.title_len > 0 and std.mem.eql(u8, text, self.fullTitle())) return;
+        @memcpy(self.title[0..text.len], text);
+        self.title_len = text.len;
+        if (self.host.strip) |*strip| {
+            strip.changed();
+            if (self.cut_len > 0) return;
+        }
+        self.showCut(text);
+    }
+
+    pub fn fullTitle(self: *const TabLabel) []const u8 {
+        return self.title[0..self.title_len];
+    }
+
+    /// Show `text` for the title.
+    pub fn showCut(self: *TabLabel, text: []const u8) void {
+        const kept = tabnames.clip(text, self.cut.len);
+        if (self.cut_len > 0 and std.mem.eql(u8, kept, self.cut[0..self.cut_len])) return;
+        @memcpy(self.cut[0..kept.len], kept);
+        self.cut_len = kept.len;
         self.render();
     }
 
@@ -52,11 +79,12 @@ pub const TabLabel = struct {
         if (self.dirty == dirty) return;
         self.dirty = dirty;
         self.render();
+        if (self.host.strip) |*strip| strip.changed();
     }
 
     fn render(self: *TabLabel) void {
-        var buf: [170:0]u8 = undefined;
-        const t = self.title[0..self.title_len];
+        var buf: [270:0]u8 = undefined;
+        const t = self.cut[0..self.cut_len];
         const txt = if (self.dirty)
             std.fmt.bufPrintSentinel(&buf, "\u{2022} {s}", .{t}, 0) catch return
         else
@@ -70,7 +98,13 @@ pub const TabLabel = struct {
     /// label's text, which the file browser sets directly.
     fn nameTab(self: *TabLabel) void {
         const tab = c.gtk_widget_get_parent(self.box) orelse return;
-        c.gtk_accessible_update_property(@ptrCast(tab), c.GTK_ACCESSIBLE_PROPERTY_LABEL, c.gtk_label_get_text(self.label), @as(c_int, -1));
+        var buf: [270:0]u8 = undefined;
+        // The whole name, however little of it the row shows.
+        const name = if (self.host.strip != null)
+            (std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ self.fullTitle(), if (self.dirty) ", unsaved" else "" }, 0) catch return).ptr
+        else
+            c.gtk_label_get_text(self.label);
+        c.gtk_accessible_update_property(@ptrCast(tab), c.GTK_ACCESSIBLE_PROPERTY_LABEL, name, @as(c_int, -1));
     }
 };
 
@@ -109,7 +143,9 @@ const TabMenuCtx = struct {
 
 pub const TabHost = struct {
     allocator: std.mem.Allocator,
+    /// Undefined when there is a `strip`.
     notebook: *c.GtkNotebook,
+    strip: ?tabstrip.Strip = null,
     /// Touchpad smooth-scroll accumulator: each ~1.0 of delta moves
     /// exactly one tab (same rule as the terminal tab bar).
     scroll_accum: f64 = 0,
@@ -127,6 +163,16 @@ pub const TabHost = struct {
     /// every "model index == page index" assumption (persistence
     /// order, active-tab index) silently breaks after a drag.
     on_reordered: ?*const fn (ctx: ?*anyopaque, page: *c.GtkWidget, new_index: usize) void = null,
+    // Only a `strip` asks these. A notebook has "switch-page" for the first.
+    on_switch: ?*const fn (ctx: ?*anyopaque, page: *c.GtkWidget) void = null,
+    /// The user clicked this tab, chosen before or not.
+    on_chosen: ?*const fn (ctx: ?*anyopaque, page: *c.GtkWidget) void = null,
+    /// The button at the end of the row: show all tabs, below `anchor`.
+    on_list: ?*const fn (ctx: ?*anyopaque, anchor: *c.GtkWidget) void = null,
+    /// A tab of another row was dropped before the tab at `index`.
+    on_dropped: ?*const fn (ctx: ?*anyopaque, from: *TabHost, page: *c.GtkWidget, index: usize) void = null,
+    /// A tab's name and folder, borrowed until the next call; without it the title.
+    name_of: ?*const fn (ctx: ?*anyopaque, page: *c.GtkWidget) tabnames.Name = null,
     /// Per-tab context menu. Null = no per-tab menu at all (the
     /// right-click and the Menu key then do nothing).
     tab_menu: ?TabMenu = null,
@@ -150,6 +196,15 @@ pub const TabHost = struct {
         return .{ .allocator = allocator, .notebook = @ptrCast(@alignCast(notebook)) };
     }
 
+    /// A row that scrolls in place of the notebook; the pages are never shown (tabstrip.zig).
+    pub fn initStrip(allocator: std.mem.Allocator) TabHost {
+        return .{ .allocator = allocator, .notebook = undefined, .strip = tabstrip.Strip.init() };
+    }
+
+    pub fn deinit(self: *TabHost) void {
+        if (self.strip) |*strip| strip.deinit(self.allocator);
+    }
+
     fn onLabelText(_: *c.GObject, _: *c.GParamSpec, user: ?*anyopaque) callconv(.c) void {
         cast.userData(TabLabel, user).nameTab();
     }
@@ -164,7 +219,14 @@ pub const TabHost = struct {
     }
 
     pub fn widget(self: *TabHost) *c.GtkWidget {
+        if (self.strip) |strip| return strip.root;
         return @ptrCast(@alignCast(self.notebook));
+    }
+
+    /// What `page`'s tab shows: its label and close button.
+    fn labelOf(self: *TabHost, page: *c.GtkWidget) ?*c.GtkWidget {
+        if (self.strip) |strip| return strip.items.items[strip.indexOf(page) orelse return null].handle.box;
+        return c.gtk_notebook_get_tab_label(self.notebook, page);
     }
 
     /// Append `content` as a page with the shared label recipe:
@@ -178,8 +240,11 @@ pub const TabHost = struct {
         // minimum width, so without width_chars the notebook collapses
         // every tab to "...". width_chars is the floor it always gets,
         // max_width_chars the ceiling before it ellipsizes.
-        c.gtk_label_set_width_chars(@ptrCast(label), 14);
-        c.gtk_label_set_max_width_chars(@ptrCast(label), 24);
+        // A strip cuts the names itself and gives each what it takes.
+        if (self.strip == null) {
+            c.gtk_label_set_width_chars(@ptrCast(label), 14);
+            c.gtk_label_set_max_width_chars(@ptrCast(label), 24);
+        }
         const label_box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 4);
         c.gtk_box_append(@ptrCast(label_box), label);
         const close_btn = c.gtk_button_new_from_icon_name("window-close-symbolic");
@@ -210,18 +275,25 @@ pub const TabHost = struct {
         _ = c.g_signal_connect_data(label, "notify::label", @ptrCast(&onLabelText), @ptrCast(handle), null, c.G_CONNECT_DEFAULT);
         _ = c.g_signal_connect_data(close_btn, "clicked", @ptrCast(&onCloseClicked), @ptrCast(handle), null, c.G_CONNECT_DEFAULT);
 
+        // The whole tab answers in a strip; a notebook's is out of reach.
+        // On failure the label box, and the handle with it, goes with the tab.
+        const whole = if (self.strip) |*strip| strip.add(handle) catch return null else label_box.?;
+
         const mclick = c.gtk_gesture_click_new();
         c.gtk_gesture_single_set_button(@ptrCast(mclick), c.GDK_BUTTON_MIDDLE);
         _ = c.g_signal_connect_data(mclick, "pressed", @ptrCast(&onMiddleClick), @ptrCast(handle), null, c.G_CONNECT_DEFAULT);
-        c.gtk_widget_add_controller(label_box, @ptrCast(mclick));
+        c.gtk_widget_add_controller(whole, @ptrCast(mclick));
 
         // Scroll on a tab label switches tabs, like the main terminal
         // tab bar. CAPTURE so the notebook's own strip panning never
         // eats the event first.
-        const scr = c.gtk_event_controller_scroll_new(c.GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
-        c.gtk_event_controller_set_propagation_phase(@ptrCast(scr), c.GTK_PHASE_CAPTURE);
-        _ = c.g_signal_connect_data(scr, "scroll", @ptrCast(&onStripScroll), @ptrCast(handle), null, c.G_CONNECT_DEFAULT);
-        c.gtk_widget_add_controller(label_box, @ptrCast(scr));
+        // A strip scrolls the row instead.
+        if (self.strip == null) {
+            const scr = c.gtk_event_controller_scroll_new(c.GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+            c.gtk_event_controller_set_propagation_phase(@ptrCast(scr), c.GTK_PHASE_CAPTURE);
+            _ = c.g_signal_connect_data(scr, "scroll", @ptrCast(&onStripScroll), @ptrCast(handle), null, c.G_CONNECT_DEFAULT);
+            c.gtk_widget_add_controller(label_box, @ptrCast(scr));
+        }
 
         // Per-tab context menu (shared rows + the consumer's own).
         // Installed unconditionally: `tab_menu` is read at popup time,
@@ -229,8 +301,12 @@ pub const TabHost = struct {
         const rclick = c.gtk_gesture_click_new();
         c.gtk_gesture_single_set_button(@ptrCast(rclick), 3);
         _ = c.g_signal_connect_data(rclick, "pressed", @ptrCast(&onTabRightClick), @ptrCast(handle), null, c.G_CONNECT_DEFAULT);
-        c.gtk_widget_add_controller(label_box, @ptrCast(rclick));
+        c.gtk_widget_add_controller(whole, @ptrCast(rclick));
 
+        if (self.strip != null) {
+            handle.nameTab();
+            return handle;
+        }
         // GTK 4.24 retains an extra reference to a custom label passed
         // to append_page, even after removal. The setter parents it once.
         _ = c.gtk_notebook_append_page(self.notebook, content, null);
@@ -242,23 +318,27 @@ pub const TabHost = struct {
 
     /// Remove a page (its handle is freed with the label widgets).
     pub fn removePage(self: *TabHost, page: *c.GtkWidget) void {
+        if (self.strip) |*strip| return strip.remove(page);
         const idx = c.gtk_notebook_page_num(self.notebook, page);
         if (idx >= 0) c.gtk_notebook_remove_page(self.notebook, idx);
     }
 
     pub fn setCurrentPage(self: *TabHost, page: *c.GtkWidget) void {
+        if (self.strip) |*strip| return strip.select(page);
         const idx = c.gtk_notebook_page_num(self.notebook, page);
         if (idx >= 0) c.gtk_notebook_set_current_page(self.notebook, idx);
     }
 
     /// The widget of the current page, if any.
     pub fn currentPage(self: *TabHost) ?*c.GtkWidget {
+        if (self.strip) |strip| return strip.current;
         const idx = c.gtk_notebook_get_current_page(self.notebook);
         if (idx < 0) return null;
         return c.gtk_notebook_get_nth_page(self.notebook, idx);
     }
 
     pub fn pageCount(self: *TabHost) usize {
+        if (self.strip) |strip| return strip.items.items.len;
         const n = c.gtk_notebook_get_n_pages(self.notebook);
         return if (n > 0) @intCast(n) else 0;
     }
@@ -266,10 +346,12 @@ pub const TabHost = struct {
     /// Page at `idx`, or null past the end.
     pub fn pageAt(self: *TabHost, idx: usize) ?*c.GtkWidget {
         if (idx >= self.pageCount()) return null;
+        if (self.strip) |strip| return strip.items.items[idx].page;
         return c.gtk_notebook_get_nth_page(self.notebook, @intCast(idx));
     }
 
-    fn pageIndex(self: *TabHost, page: *c.GtkWidget) ?usize {
+    pub fn pageIndex(self: *TabHost, page: *c.GtkWidget) ?usize {
+        if (self.strip) |strip| return strip.indexOf(page);
         const idx = c.gtk_notebook_page_num(self.notebook, page);
         return if (idx < 0) null else @intCast(idx);
     }
@@ -280,7 +362,7 @@ pub const TabHost = struct {
     /// set and the host struct sits at its stable address.
     pub fn installStripGestures(self: *TabHost) void {
         const nb: *c.GtkWidget = self.widget();
-        _ = c.g_signal_connect_data(nb, "page-reordered", @ptrCast(&onPageReordered), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        if (self.strip) |*strip| strip.bind(self) else _ = c.g_signal_connect_data(nb, "page-reordered", @ptrCast(&onPageReordered), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         const rclick = c.gtk_gesture_click_new();
         c.gtk_gesture_single_set_button(@ptrCast(rclick), 3);
         _ = c.g_signal_connect_data(rclick, "pressed", @ptrCast(&onStripRightClick), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
@@ -317,7 +399,7 @@ pub const TabHost = struct {
         const focus = c.gtk_root_get_focus(@ptrCast(root)) orelse return null;
         var i: usize = 0;
         while (self.pageAt(i)) |page| : (i += 1) {
-            const label = c.gtk_notebook_get_tab_label(self.notebook, page) orelse continue;
+            const label = self.labelOf(page) orelse continue;
             if (label == focus) return page;
             // The focused widget is the notebook's tab gizmo, i.e. an
             // ANCESTOR of our label box; a theme could equally focus
@@ -342,7 +424,7 @@ pub const TabHost = struct {
             (keyval == c.GDK_KEY_F10 and (state & c.GDK_SHIFT_MASK) != 0);
         if (!wanted) return 0;
         const page = self.focusedStripPage() orelse return 0;
-        const label = c.gtk_notebook_get_tab_label(self.notebook, page) orelse return 0;
+        const label = self.labelOf(page) orelse return 0;
         // Anchor under the label's bottom-left corner, the same place a
         // right-click near the label's start would put it.
         const x: f64 = @floatFromInt(@divTrunc(c.gtk_widget_get_width(label), 2));
@@ -454,7 +536,8 @@ pub const TabHost = struct {
         // popover the frame it maps (ui/menu.zig documents the race).
         _ = c.gtk_gesture_set_state(@ptrCast(gesture), c.GTK_EVENT_SEQUENCE_CLAIMED);
         host.tab_press_time = c.gtk_event_controller_get_current_event_time(@ptrCast(gesture));
-        _ = host.showTabMenu(handle.page, handle.box, x, y);
+        const on = c.gtk_event_controller_get_widget(@ptrCast(gesture)) orelse handle.box;
+        _ = host.showTabMenu(handle.page, on, x, y);
     }
 
     fn onMenuClose(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
@@ -499,8 +582,8 @@ pub const TabHost = struct {
         const nb: *c.GtkWidget = self.widget();
         // The strip's height comes from any tab label's bounds;
         // without a page there is no strip at all.
-        const page = c.gtk_notebook_get_nth_page(self.notebook, 0) orelse return false;
-        const label = c.gtk_notebook_get_tab_label(self.notebook, page) orelse return false;
+        const page = self.pageAt(0) orelse return false;
+        const label = self.labelOf(page) orelse return false;
         var bounds: c.graphene_rect_t = undefined;
         if (c.gtk_widget_compute_bounds(label, nb, &bounds) == 0) return false;
         if (y > bounds.origin.y + bounds.size.height + 6) return false;

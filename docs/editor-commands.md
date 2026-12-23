@@ -54,6 +54,11 @@ key. Defaults follow VS Code / Sublime muscle memory where one exists.
 | `project_search` / `project_replace` | Ctrl+Shift+F / Ctrl+Shift+H | Ctrl+Shift+H again (with a needle typed) moves to the replacement; see docs/project.md for preview, apply and the undo policy |
 | `save` / `save_as` / `save_all` | Ctrl+S / Ctrl+Shift+S / Ctrl+Alt+S | |
 | `open_file` / `close_tab` | Ctrl+O / Ctrl+W | Close asks first when the document is dirty |
+| `reopen_tab` | Ctrl+Shift+T | The last ten closed files, each where it was. In a terminal window the key stays the window's |
+| `last_used_tab` / `last_used_tab_back` | Ctrl+Tab / Ctrl+Shift+Tab | Back to the document used before; with Ctrl held each press goes one further. In a terminal window the keys stay the window's |
+| `next_tab` / `prev_tab` | Ctrl+PageDown / Ctrl+PageUp | Along the row, round at the ends |
+| `move_tab_left` / `move_tab_right` | Ctrl+Shift+PageUp / Ctrl+Shift+PageDown | Or drag the tab |
+| `list_tabs` | Ctrl+Alt+O | Every open document, last used first, narrowed by typing; also the button at the end of the row |
 | `fold` / `unfold` | Ctrl+Shift+[ / Ctrl+Shift+] | |
 | `fold_all` / `unfold_all` | Ctrl+Alt+[ / Ctrl+Alt+] | |
 | `toggle_wrap` | Alt+Z | |
