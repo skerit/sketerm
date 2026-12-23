@@ -39,6 +39,8 @@ const FedcmFixture = @import("smoke/fedcm_fixture.zig").FedcmFixture;
 const editorlang_stage = @import("smoke/editorlang.zig");
 const editorops_stage = @import("smoke/editorops.zig");
 const rigwin = @import("smoke/rigwin.zig");
+const filespane = @import("smoke/filespane.zig");
+const FilesPane = filespane.FilesPane;
 const muxclient = @import("mux/client.zig");
 const muxwire = @import("mux/wire.zig");
 const panel_assets = @import("ui/panel/assets.zig");
@@ -5125,7 +5127,7 @@ fn webActionGuiStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0
 }
 
 const ToolbarColor = enum { blue, orange, green };
-const Point = struct { x: f64, y: f64 };
+const Point = filespane.Point;
 
 fn findToolbarColor(app: *appdrive.App, win_id: u32, color: ToolbarColor) ?Point {
     return findToolbarColorRange(app, win_id, color, false);
@@ -8923,20 +8925,14 @@ fn filesReuseStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]c
         if (p != 0) _ = closePaneGone(allocator, sock, p);
     };
     var dials_after_first: usize = 0;
-    for ([_][:0]const u8{ dir, sub }, [_][]const u8{ "firstentry", "secondentry" }, 0..) |path, word, i| {
+    for ([_][:0]const u8{ dir, sub }, [_][]const u8{ "firstentry.txt", "secondentry.txt" }, 0..) |path, name, i| {
         var req_buf: [700]u8 = undefined;
         const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"new-browser-tab\",\"data\":\"localhost:{s}\"}}\n", .{path}) catch
             return "files reuse: request";
         const resp = roundtrip(allocator, sock, req) orelse return "files reuse: new-browser-tab failed";
         defer allocator.free(resp);
         panes[i] = parseNumAfter(resp, "\"pane\":") orelse return "files reuse: new-browser-tab named no pane";
-        var seen = false;
-        const deadline = clock.nowMs() + 40_000;
-        while (!seen and clock.nowMs() < deadline) {
-            seen = (ocrCountScaled(allocator, app, mainWin(app).id, word, 2) orelse 0) > 0;
-            if (!seen) pumpFor(app, 500);
-        }
-        if (!seen) {
+        if (FilesPane.init(allocator, app, mainWin(app).id, panes[i], sock).row(name, 40_000) == null) {
             viewerShot(allocator, app, mainWin(app).id, "files-reuse-listing");
             return "files reuse: the remote listing never rendered";
         }
@@ -9323,7 +9319,7 @@ fn pdfFallbackStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [:0]co
     const child = launchRenameFiles(app, spec, "pdffb", "", wl) orelse
         return "pdf fallback: the Files window never appeared";
     defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
-    if (!viewerWaitOcr(allocator, app, child.win, "smallpaper", 40_000))
+    if (child.files.row("smallpaper.pdf", 40_000) == null)
         return "pdf fallback: the remote listing never rendered";
     {
         const launched = app.windowGeometry(child.win) orelse return "pdf fallback: the window has no size";
@@ -9352,7 +9348,7 @@ fn pdfFallbackStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [:0]co
         defer allocator.free(shot.px);
         break :blk pixelBox(shot, .{ 0, 0, 255 }).n;
     };
-    const small_row = ocrRowCenter(allocator, app, child.win, "smallpaper", 10_000) orelse return "pdf fallback: smallpaper row not found";
+    const small_row = child.files.row("smallpaper.pdf", 10_000) orelse return "pdf fallback: smallpaper row not found";
     app.clickEx(child.win, small_row.x, small_row.y, 1, 60, 1) catch return "pdf fallback: selecting smallpaper failed";
     const Grew = struct {
         fn done(before: usize, box: PixelBox) bool {
@@ -9363,7 +9359,7 @@ fn pdfFallbackStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [:0]co
         viewerShot(allocator, app, child.win, "pdf-fallback-pane-small");
         return "pdf fallback: the preview pane did not show the small PDF rendered on this computer";
     }
-    const big_row = ocrRowCenter(allocator, app, child.win, "hugepaper", 10_000) orelse return "pdf fallback: hugepaper row not found";
+    const big_row = child.files.row("hugepaper.pdf", 10_000) orelse return "pdf fallback: hugepaper row not found";
     app.clickEx(child.win, big_row.x, big_row.y, 1, 60, 1) catch return "pdf fallback: selecting hugepaper failed";
     if (!viewerWaitOcr(allocator, app, child.win, "2 MiB limit", 20_000)) {
         viewerShot(allocator, app, child.win, "pdf-fallback-pane-big");
@@ -9753,6 +9749,8 @@ fn waitWindowGone(app: *appdrive.App, win_id: u32, timeout_ms: i64) bool {
 const RenameFilesChild = struct {
     pid: c.pid_t,
     win: u32,
+    /// Its file browser: what that shows, and where.
+    files: FilesPane,
 };
 
 fn launchRenameFiles(
@@ -9788,6 +9786,8 @@ fn launchRenameFiles(
         _ = c.setenv("GDK_BACKEND", "wayland", 1);
         _ = unsetEnv("DISPLAY");
         _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+        // The questions `FilesPane` asks are answered only under this.
+        _ = c.setenv("SKETERM_VERIFY_TREE", "1", 1);
         _ = c.setenv("SKETERM_WEB_FRAMES", "cpu", 1);
         _ = c.setenv("GTK_A11Y", "none", 1);
         // A rig must never meet the first-run tour: it covers the
@@ -9799,10 +9799,12 @@ fn launchRenameFiles(
     }
     renamefiles_pid = pid;
 
+    var sock_buf: [108]u8 = undefined;
+    const sock = std.fmt.bufPrint(&sock_buf, "{s}/sketerm/files-{d}.sock", .{ g_rt, pid }) catch return null;
     const deadline = clock.nowMs() + 25_000;
     while (clock.nowMs() < deadline) {
         if (hasToplevelOtherThan(app, known[0..n_known])) |win|
-            return .{ .pid = pid, .win = win };
+            return .{ .pid = pid, .win = win, .files = FilesPane.init(g_alloc, app, win, 1, sock) };
     }
     return null;
 }
@@ -10173,7 +10175,7 @@ fn filesMountBypassStage(
         const child = launchRenameFiles(app, dir, case.tag, "", wl) orelse
             return "files bypass: the Files window never appeared";
         defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
-        if (!viewerWaitOcr(allocator, app, child.win, "BYPASSROW", 40_000)) {
+        if (child.files.row("BYPASSROW", 40_000) == null) {
             viewerShot(allocator, app, child.win, "files-bypass-listing");
             return "files bypass: the mount's listing never rendered";
         }
@@ -10193,7 +10195,7 @@ fn filesMountBypassStage(
                 _ = c.fprintf(platform.stderr(), "smoke-e2e: files bypass: case %.*s was rerouted\n", @as(c_int, @intCast(case.tag.len)), case.tag.ptr);
                 return "files bypass: a mismatched or unreachable mount was rerouted anyway";
             }
-            if (!viewerWaitOcr(allocator, app, child.win, "BYPASSROW", 10_000))
+            if (child.files.row("BYPASSROW", 10_000) == null)
                 return "files bypass: the mount's listing went away";
         }
         if (!closeRenameFiles(app, child)) return "files bypass: the Files window did not close cleanly";
@@ -10236,7 +10238,7 @@ fn filesReconnectStage(
         return "files reconnect: the remote Files window never appeared";
     defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
 
-    if (!viewerWaitOcr(allocator, app, child.win, "ALPHAROW", 40_000)) {
+    if (child.files.row("ALPHAROW.txt", 40_000) == null) {
         viewerShot(allocator, app, child.win, "files-reconnect-start");
         return "files reconnect: the remote listing never rendered";
     }
@@ -10286,7 +10288,7 @@ fn filesReconnectStage(
         if (fd < 0) return "files reconnect: delta create";
         _ = c.close(fd);
     }
-    if (!viewerWaitOcr(allocator, app, child.win, "DELTAROW", 30_000))
+    if (child.files.row("DELTAROW.txt", 30_000) == null)
         return "files reconnect: a file created after the reconnect never appeared (the re-subscription is not live)";
 
     if (!closeRenameFiles(app, child)) return "files reconnect: the Files window did not close cleanly";
@@ -10433,7 +10435,7 @@ fn filesMutationSelectStage(
     const child = launchRenameFiles(app, dir, "selmut", "", wl) orelse
         return "files select: the Files window never appeared";
     defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
-    if (!viewerWaitOcr(allocator, app, child.win, "AAAROW", 40_000))
+    if (child.files.row("AAAROW.txt", 40_000) == null)
         return "files select: the listing never rendered";
     _ = app.waitVisualSettle(child.win, 400, 10_000, 0.002, null);
 
@@ -10544,7 +10546,7 @@ fn filesMutationSelectStage(
         const spec = std.fmt.bufPrintSentinel(&spec_buf, "localhost:{s}", .{rdir}, 0) catch return "files select: remote spec";
         const rchild = launchRenameFiles(app, spec, "selclip", "", wl) orelse
             return "files select: the remote Files window never appeared";
-        if (!viewerWaitOcr(allocator, app, rchild.win, "CLIPROW", 40_000)) {
+        if (rchild.files.row("CLIPROW.txt", 40_000) == null) {
             viewerShot(allocator, app, rchild.win, "files-select-remote");
             return "files select: the remote listing never rendered";
         }
@@ -10694,124 +10696,42 @@ fn filesMutationSelectStage(
     return null;
 }
 
-/// The file manager's rows start below this: the location bar and the
-/// filter row are above it, the column headers just under it.
-const LISTING_TOP = 165;
-
-/// Centre of the listing ROW word `needle`, in window coordinates.
-/// Row names are set in the list's small font, which tesseract reads
-/// at native scale only sometimes; like viewerWaitOcr this retries the
-/// frame upscaled and maps the box back. 3x as well as 2x: the upscale
-/// is nearest-neighbour, and at 2x tesseract reads a row starting "ZA"
-/// as "zaBROW.D" and misses "ZAAROW.txt" entirely (the FILES_SELECTION
-/// "filtered listing shows no ZAAROW row" red, with the row on screen).
-fn ocrRowCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, needle: []const u8, timeout_ms: i64) ?Point {
-    const ocr = @import("util/ocr.zig");
-    const png_util = @import("util/png.zig");
-    if (!ocr.available()) return null;
-    const deadline = clock.nowMs() + timeout_ms;
-    while (clock.nowMs() < deadline) {
-        _ = app.drainLive(2_000);
-        const shot = app.snapshotRgba(win_id, null) catch {
-            pumpFor(app, 300);
-            continue;
-        };
-        defer allocator.free(shot.px);
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        for ([_]u32{ 1, 2, 3 }) |scale| {
-            const px = if (scale == 1)
-                shot.px
-            else
-                png_util.upscaleRgba(arena.allocator(), shot.px, shot.w, shot.h, scale) catch continue;
-            for ([_]i32{ 11, 6 }) |psm| {
-                const res = ocr.recognize(arena.allocator(), px, shot.w * scale, shot.h * scale, .{ .psm = psm }) catch continue;
-                for (res.words) |w| {
-                    if (std.mem.indexOf(u8, w.text, needle) == null) continue;
-                    const s = @as(f64, @floatFromInt(scale));
-                    const x = (@as(f64, @floatFromInt(w.x)) + @as(f64, @floatFromInt(w.w)) / 2) / s;
-                    const y = (@as(f64, @floatFromInt(w.y)) + @as(f64, @floatFromInt(w.h)) / 2) / s;
-                    // Rows only: the places sidebar's Recent entries end
-                    // in the same folder names ("…g/DEEPER"), and the
-                    // Copy status repeats the path below the listing.
-                    if (x < 215 or x > 700 or y < LISTING_TOP or y >= @as(f64, @floatFromInt(shot.h)) - 40) {
-                        _ = c.fprintf(platform.stderr(), "smoke-e2e: ocrRowCenter: %.*s at (%.0f,%.0f) is outside the listing band\n", @as(c_int, @intCast(w.text.len)), w.text.ptr, x, y);
-                        continue;
-                    }
-                    return .{ .x = x, .y = y };
-                }
-            }
-        }
-        if (ocrRowStrip(allocator, shot, needle)) |row| return row;
-        pumpFor(app, 300);
-    }
-    // Keep the exact frame OCR was given (the failure screenshot is a
-    // later, rescaled capture and can disagree with it).
-    if (app.snapshotRgba(win_id, null)) |shot| {
-        defer allocator.free(shot.px);
-        if (png_util.encodeRgba(allocator, shot.px, shot.w, shot.h)) |bytes| {
-            defer allocator.free(bytes);
-            writePng("/tmp/sketerm-e2e-ocrrow-frame.png", bytes);
-            _ = c.fprintf(platform.stderr(), "smoke-e2e: ocrRowCenter: no %.*s; frame %ux%u kept at /tmp/sketerm-e2e-ocrrow-frame.png\n", @as(c_int, @intCast(needle.len)), needle.ptr, shot.w, shot.h);
-        } else |_| {}
-    } else |_| {}
-    return null;
-}
-
-/// The same search in strips one row high. In a whole window tesseract can
-/// miss a row that is plainly there, and a still frame reads the same way
-/// however often it is tried; a single line it reads right.
-fn ocrRowStrip(allocator: std.mem.Allocator, shot: appdrive.App.RgbaShot, needle: []const u8) ?Point {
-    const ocr = @import("util/ocr.zig");
-    const LEFT = 215;
-    const ROW = 28;
-    const width: u32 = @min(shot.w, 700) -| LEFT;
-    if (width == 0) return null;
-    const strip = allocator.alloc(u8, @as(usize, width) * ROW * 4) catch return null;
-    defer allocator.free(strip);
-    // Where the rows start is not known: a quarter row further each time.
-    var top: usize = LISTING_TOP;
-    while (top + ROW + 40 <= shot.h) : (top += ROW / 4) {
-        for (0..ROW) |y| {
-            const from = ((top + y) * shot.w + LEFT) * 4;
-            @memcpy(strip[y * width * 4 ..][0 .. width * 4], shot.px[from..][0 .. width * 4]);
-        }
-        var res = ocr.recognize(allocator, strip, width, ROW, .{ .psm = 7 }) catch return null;
-        defer res.deinit(allocator);
-        for (res.words) |w| if (std.mem.indexOf(u8, w.text, needle) != null) return .{
-            .x = LEFT + @as(f64, @floatFromInt(w.x)) + @as(f64, @floatFromInt(w.w)) / 2,
-            .y = @as(f64, @floatFromInt(top)) + @as(f64, @floatFromInt(w.y)) + @as(f64, @floatFromInt(w.h)) / 2,
-        };
-    }
-    return null;
+/// The picture from the row at `first` down to the one at `last`, beside
+/// the start of their names: where a highlight shows.
+fn rowBand(first: Point, last: Point) appdrive.App.Region {
+    return .{
+        .x = @intFromFloat(first.x),
+        .y = @as(u32, @intFromFloat(first.y)) -| 6,
+        .w = 300,
+        .h = @as(u32, @intFromFloat(last.y - first.y)) + 12,
+    };
 }
 
 // Wait for the row highlight before delivering a key to the listing.
-fn selectFilesRow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, row: Point) bool {
-    var before = app.frameRef(win, true) orelse return false;
+fn selectFilesRow(allocator: std.mem.Allocator, app: *appdrive.App, child: *const RenameFilesChild, name: []const u8) bool {
+    const row = child.files.row(name, 10_000) orelse return false;
+    var before = app.frameRef(child.win, true) orelse return false;
     defer before.deinit(allocator);
-    const band = appdrive.App.Region{ .x = 220, .y = @as(u32, @intFromFloat(row.y)) -| 6, .w = 400, .h = 12 };
-    app.clickEx(win, row.x, row.y, 1, 60, 1) catch return false;
-    return app.waitChangeSince(win, &before, 8_000, 50, band);
+    app.clickEx(child.win, row.x, row.y, 1, 60, 1) catch return false;
+    return app.waitChangeSince(child.win, &before, 8_000, 50, rowBand(row, row));
 }
 
-fn copyFilesRow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, row: Point, name: []const u8) bool {
-    if (!selectFilesRow(allocator, app, win, row)) return false;
-    app.pressKey(win, "ctrl+c") catch return false;
-    const size = app.windowSize(win) orelse return false;
+fn copyFilesRow(allocator: std.mem.Allocator, app: *appdrive.App, child: *const RenameFilesChild, name: []const u8) bool {
+    if (!selectFilesRow(allocator, app, child, name)) return false;
+    app.pressKey(child.win, "ctrl+c") catch return false;
+    const size = app.windowSize(child.win) orelse return false;
     const status = appdrive.App.Region{ .x = 0, .y = @intCast(@max(0, size.h - 44)), .w = @intCast(size.w), .h = 32 };
-    return waitFilesInfo(allocator, app, win, status, "copied", name);
+    return waitFilesInfo(allocator, app, child.win, status, "copied", name);
 }
 
-fn openFilesRow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, row: Point) bool {
+/// Open the folder called `name` with a double click.
+fn openFilesRow(app: *appdrive.App, child: *const RenameFilesChild, name: []const u8) bool {
+    const row = child.files.row(name, 10_000) orelse return false;
     // Queue both clicks before pumping: clickEx(count=2) pumps between
     // them, so processing an OCR backlog can exceed GTK's double-click time.
     _ = app.drainLive(2_000);
-    var before = app.frameRef(win, true) orelse return false;
-    defer before.deinit(allocator);
-    for (0..2) |_| app.clickEx(win, row.x, row.y, 1, 0, 1) catch return false;
-    const listing = appdrive.App.Region{ .x = 220, .y = LISTING_TOP + 20, .w = 400, .h = 110 };
-    return app.waitChangeSince(win, &before, 15_000, 10, listing);
+    for (0..2) |_| app.clickEx(child.win, row.x, row.y, 1, 0, 1) catch return false;
+    return child.files.folderIs(name, 15_000);
 }
 
 /// The file manager's own verbs, each through the entry a user
@@ -10860,7 +10780,7 @@ fn filesFeaturesStage(
     const child = launchRenameFiles(app, dir, "ffeat", "", wl) orelse
         return "files features: the Files window never appeared";
     defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
-    if (!viewerWaitOcr(allocator, app, child.win, "AAONE", 40_000))
+    if (child.files.row("AAONE.txt", 40_000) == null)
         return "files features: the listing never rendered";
     _ = app.waitVisualSettle(child.win, 400, 10_000, 0.002, null);
     const win = app.winById(child.win) orelse return "files features: window vanished";
@@ -10869,13 +10789,14 @@ fn filesFeaturesStage(
 
     // -- 1. Batch Rename: F2 over the selection, previewed --
     app.focusWindow(child.win) catch return "files features: activating Files failed";
+    const top_row = child.files.row("AAONE.txt", 10_000) orelse return "files features: AAONE row not found";
+    const end_row = child.files.row("ZKEEP.txt", 10_000) orelse return "files features: ZKEEP row not found";
     var before_all = app.frameRef(child.win, true) orelse return "files features: missing listing before Select All";
     defer before_all.deinit(allocator);
     app.pressKey(child.win, "ctrl+a") catch return "files features: ctrl+a failed";
     // F2 chooses between inline and batch rename from the selection.
     // Require the three-row highlight before sending it over the seat.
-    const rows = appdrive.App.Region{ .x = 220, .y = 232, .w = 400, .h = 80 };
-    if (!app.waitChangeSince(child.win, &before_all, 10_000, 85, rows)) return "files features: Select All did not highlight all three rows";
+    if (!app.waitChangeSince(child.win, &before_all, 10_000, 85, rowBand(top_row, end_row))) return "files features: Select All did not highlight all three rows";
     app.pressKey(child.win, "F2") catch return "files features: F2 failed";
     const pop = waitPopup(app, true, 10_000) orelse {
         viewerShot(allocator, app, child.win, "files-feat-nobatch");
@@ -10920,7 +10841,7 @@ fn filesFeaturesStage(
     pumpRenameFor(app, 1_000);
 
     // -- 3. a user action: conditions pick the rows, tokens fill in --
-    const row = ocrRowCenter(allocator, app, child.win, "AAONE", 10_000) orelse return "files features: AAONE row not found";
+    const row = child.files.row("AAONE.txt", 10_000) orelse return "files features: AAONE row not found";
     app.clickEx(child.win, row.x, row.y, 1, 60, 1) catch return "files features: selecting AAONE failed";
     pumpRenameFor(app, 400);
     app.clickEx(child.win, row.x, row.y, 3, 60, 1) catch return "files features: right-click failed";
@@ -10953,16 +10874,14 @@ fn filesFeaturesStage(
         pumpRenameFor(app, 500);
         app.typeText(null, "#urgent") catch return "files features: typing the tag query failed";
         app.pressKey(null, "Enter") catch return "files features: running the tag query failed";
-        // The results tab lists the tagged row (read up to 3x, like
-        // every small row) and none of the folder's other rows.
-        if (ocrRowCenter(allocator, app, child.win, "AATWO", 20_000) == null) {
+        // The results tab lists the tagged row and none of the folder's
+        // other rows.
+        if (!child.files.rowGone("ZKEEP.txt", 20_000) or child.files.row("AATWO.txt", 20_000) == null) {
             viewerShot(allocator, app, child.win, "files-feat-tag");
             return "files features: #urgent opened no tag results tab";
         }
         pumpRenameFor(app, 1_000);
-        if ((ocrCountScaled(allocator, app, child.win, "ZKEEP", 2) orelse 0) != 0 or
-            (ocrCountScaled(allocator, app, child.win, "AAONE", 2) orelse 0) != 0)
-        {
+        if (!child.files.rowGone("ZKEEP.txt", 0) or !child.files.rowGone("AAONE.txt", 0)) {
             viewerShot(allocator, app, child.win, "files-feat-tag-extra");
             return "files features: the #urgent results listed an untagged file";
         }
@@ -11106,10 +11025,10 @@ fn filesRemoteTrashStage(
     const child = launchRenameFiles(app, spec, "rtrash", "", wl) orelse
         return "files remote trash: the remote Files window never appeared";
     defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
-    if (!viewerWaitOcr(allocator, app, child.win, "RTRASHME", 40_000)) return "files remote trash: the remote listing never rendered";
+    if (child.files.row("RTRASHME.txt", 40_000) == null) return "files remote trash: the remote listing never rendered";
     _ = app.waitVisualSettle(child.win, 400, 10_000, 0.002, null);
 
-    const row = ocrRowCenter(allocator, app, child.win, "RTRASHME", 10_000) orelse return "files remote trash: row not found";
+    const row = child.files.row("RTRASHME.txt", 10_000) orelse return "files remote trash: row not found";
     app.clickEx(child.win, row.x, row.y, 1, 60, 1) catch return "files remote trash: selecting failed";
     pumpRenameFor(app, 400);
     app.pressKey(child.win, "Delete") catch return "files remote trash: Delete failed";
@@ -11129,9 +11048,7 @@ fn filesRemoteTrashStage(
         viewerShot(allocator, app, menu, "files-rtrash-go");
         return "files remote trash: the Go menu has no Trash";
     }
-    if (!viewerWaitOcr(allocator, app, child.win, "RTRASHME", 20_000) or
-        (ocrCountScaled(allocator, app, child.win, "ZSTAYS", 2) orelse 0) != 0)
-    {
+    if (child.files.row("RTRASHME.txt", 20_000) == null or !child.files.rowGone("ZSTAYS.txt", 0)) {
         viewerShot(allocator, app, child.win, "files-rtrash-list");
         return "files remote trash: Go > Trash on the remote tab did not list the remote trash";
     }
@@ -11183,7 +11100,7 @@ fn filesTransfersStage(
     const child = launchRenameFiles(app, src, "ftx", "", wl) orelse
         return "files transfers: the Files window never appeared";
     defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
-    if (!viewerWaitOcr(allocator, app, child.win, "PAYLOAD", 40_000)) return "files transfers: the listing never rendered";
+    if (child.files.row("PAYLOAD.txt", 40_000) == null) return "files transfers: the listing never rendered";
     _ = app.waitVisualSettle(child.win, 400, 10_000, 0.002, null);
     const win = app.winById(child.win) orelse return "files transfers: window vanished";
     const w = @as(f64, @floatFromInt(win.w));
@@ -11199,7 +11116,7 @@ fn filesTransfersStage(
     app.typeText(null, dst) catch return "files transfers: typing the folder failed";
     pumpRenameFor(app, 200);
     app.pressKey(null, "Enter") catch return "files transfers: navigating failed";
-    if (!viewerWaitOcr(allocator, app, child.win, "DSTF", 20_000)) return "files transfers: the destination never rendered";
+    if (!child.files.folderIs("DSTF", 20_000)) return "files transfers: the destination never rendered";
     pumpRenameFor(app, 1_000);
     app.clickEx(child.win, w * 0.58, h * 0.8, 1, 60, 1) catch return "files transfers: focusing the listing failed";
     pumpRenameFor(app, 300);
@@ -11383,17 +11300,15 @@ fn filesCompareSyncStage(
     const child = launchRenameFiles(app, top, "fcmp", "", wl) orelse
         return "files compare: the Files window never appeared";
     defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
-    if (!viewerWaitOcr(allocator, app, child.win, "SRCDIR", 40_000)) return "files compare: the listing never rendered";
+    if (child.files.row("SRCDIR", 40_000) == null) return "files compare: the listing never rendered";
     _ = app.waitVisualSettle(child.win, 400, 10_000, 0.002, null);
     const win = app.winById(child.win) orelse return "files compare: window vanished";
     const w = @as(f64, @floatFromInt(win.w));
     const h = @as(f64, @floatFromInt(win.h));
 
     // Copy the source folder, open the target.
-    const src_row = ocrRowCenter(allocator, app, child.win, "SRCDIR", 10_000) orelse return "files compare: SRCDIR row not found";
-    if (!copyFilesRow(allocator, app, child.win, src_row, "SRCDIR")) return "files compare: Copy did not report SRCDIR";
-    const dst_row = ocrRowCenter(allocator, app, child.win, "TGTDIR", 10_000) orelse return "files compare: TGTDIR row not found";
-    if (!openFilesRow(allocator, app, child.win, dst_row) or !viewerWaitOcr(allocator, app, child.win, "EXTRA", 20_000)) {
+    if (!copyFilesRow(allocator, app, &child, "SRCDIR")) return "files compare: Copy did not report SRCDIR";
+    if (!openFilesRow(app, &child, "TGTDIR") or child.files.row("EXTRA.txt", 20_000) == null) {
         viewerShot(allocator, app, child.win, "files-compare-target");
         return "files compare: the target folder never rendered";
     }
@@ -11512,7 +11427,7 @@ fn filesBrowserBugsStage(
     const child = launchRenameFiles(app, dir, "fbug", "", wl) orelse
         return "files bugs: the Files window never appeared";
     defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
-    if (!viewerWaitOcr(allocator, app, child.win, "AAAROW", 40_000))
+    if (child.files.row("AAAROW.txt", 40_000) == null)
         return "files bugs: the listing never rendered";
     _ = app.waitVisualSettle(child.win, 400, 10_000, 0.002, null);
     // Step 5 opens the Information panel beside the listing: at the
@@ -11579,13 +11494,12 @@ fn filesBrowserBugsStage(
     }
     say("files bugs: Ctrl+V in the source folder duplicated the entry");
     pumpRenameFor(app, 1_200);
-    const deeper_row = ocrRowCenter(allocator, app, child.win, "DEEPER", 10_000) orelse {
+    if (!selectFilesRow(allocator, app, &child, "DEEPER")) {
         viewerShot(allocator, app, child.win, "files-bugs-norow");
-        return "files bugs: DEEPER row not found";
-    };
-    if (!selectFilesRow(allocator, app, child.win, deeper_row)) return "files bugs: selecting DEEPER did not repaint its row";
+        return "files bugs: selecting DEEPER did not repaint its row";
+    }
     app.pressKey(child.win, "Enter") catch return "files bugs: opening DEEPER failed";
-    if (!waitOcrCountIn(allocator, app, child.win, "DRAGME", 0, 0, 15_000)) {
+    if (!child.files.folderIs("DEEPER", 15_000)) {
         viewerShot(allocator, app, child.win, "files-bugs-parent");
         return "files bugs: the parent listing remained after opening DEEPER";
     }
@@ -11632,7 +11546,7 @@ fn filesBrowserBugsStage(
     app.typeText(null, dir) catch return "files bugs: typing the folder failed";
     pumpRenameFor(app, 200);
     app.pressKey(null, "Enter") catch return "files bugs: navigating failed";
-    if (!viewerWaitOcr(allocator, app, child.win, "DRAGME", 20_000))
+    if (child.files.row("DRAGME.txt", 20_000) == null)
         return "files bugs: the parent folder never rendered";
     pumpRenameFor(app, 800);
     // "dr", not "d": directories sort first, so a lone "d" lands on
@@ -11667,7 +11581,7 @@ fn filesBrowserBugsStage(
         viewerShot(allocator, app, child.win, "files-bugs-infotoggle");
         return "files bugs: Information did not show DRAGME.txt and its 5 B size";
     }
-    const aaa_row = ocrRowCenter(allocator, app, child.win, "AAAROW", 10_000) orelse return "files bugs: AAAROW row not found";
+    const aaa_row = child.files.row("AAAROW.txt", 10_000) orelse return "files bugs: AAAROW row not found";
     app.clickEx(child.win, aaa_row.x, aaa_row.y, 1, 60, 1) catch return "files bugs: selecting AAAROW failed";
     // Either AAAROW row has the same four-byte contents.
     if (!waitFilesInfo(allocator, app, child.win, info, "AAAROW", "4B")) {
@@ -11675,7 +11589,7 @@ fn filesBrowserBugsStage(
         return "files bugs: the information panel did not show the selected entry";
     }
     app.pressKey(child.win, "alt+Up") catch return "files bugs: alt+Up failed";
-    if (!viewerWaitOcr(allocator, app, child.win, "fbug", 20_000)) return "files bugs: the parent never rendered";
+    if (!child.files.folderIs(std.fs.path.basename(rt), 20_000)) return "files bugs: the parent never rendered";
     if (!waitFilesInfo(allocator, app, child.win, info, "Folder", "Items") or
         !waitOcrCountIn(allocator, app, child.win, "AAAROW", 0, 0, 15_000))
     {
@@ -11683,7 +11597,7 @@ fn filesBrowserBugsStage(
         return "files bugs: Information did not replace AAAROW with folder metadata";
     }
     app.pressKey(child.win, "alt+Left") catch return "files bugs: alt+Left failed";
-    if (!viewerWaitOcr(allocator, app, child.win, "DRAGME", 20_000)) return "files bugs: back never rendered";
+    if (child.files.row("DRAGME.txt", 20_000) == null) return "files bugs: back never rendered";
     pumpRenameFor(app, 1_000);
     // A stale pre-click frame must not count as a successful close.
     const open = app.snapshotRgba(child.win, info) catch return "files bugs: missing open Information frame";
@@ -11707,8 +11621,8 @@ fn filesBrowserBugsStage(
     // -- 6. a row dragged onto a folder row moves into it --
     var moved_buf: [600:0]u8 = undefined;
     const moved = std.fmt.bufPrintSentinel(&moved_buf, "{s}/DEEPER/DRAGME.txt", .{dir}, 0) catch return "files bugs: path";
-    const from = ocrRowCenter(allocator, app, child.win, "DRAGME", 10_000) orelse return "files bugs: DRAGME row not found";
-    const onto = ocrRowCenter(allocator, app, child.win, "DEEPER", 10_000) orelse return "files bugs: DEEPER row not found";
+    const from = child.files.row("DRAGME.txt", 10_000) orelse return "files bugs: DRAGME row not found";
+    const onto = child.files.row("DEEPER", 10_000) orelse return "files bugs: DEEPER row not found";
     // Let GTK process the pointer crossing before starting its timed
     // drag gesture. A backlogged press can lose to rubber-band selection.
     _ = app.moveMouse(child.win, from.x, from.y) catch return "files bugs: positioning over DRAGME failed";
@@ -11799,7 +11713,7 @@ fn filesSelectionBugsStage(
     const child = launchRenameFiles(app, dir, "fsel", "", wl) orelse
         return "files selection: the Files window never appeared";
     defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
-    if (!viewerWaitOcr(allocator, app, child.win, "KEEPME", 40_000))
+    if (child.files.row("KEEPME.txt", 40_000) == null)
         return "files selection: the listing never rendered";
     _ = app.waitVisualSettle(child.win, 400, 10_000, 0.002, null);
 
@@ -11810,13 +11724,12 @@ fn filesSelectionBugsStage(
     app.pressKey(child.win, "ctrl+i") catch return "files selection: ctrl+i failed";
     pumpRenameFor(app, 500);
     app.typeText(null, "ZA") catch return "files selection: typing the filter failed";
-    // KEEPME leaving the listing is the filter having applied: ZAAROW
-    // already reads before it does, at the row it is about to leave.
-    if (!waitOcrCountIn(allocator, app, child.win, "KEEPME", 0, 0, 15_000)) {
+    // KEEPME leaving the listing is the filter having applied.
+    if (!child.files.rowGone("KEEPME.txt", 15_000)) {
         viewerShot(allocator, app, child.win, "files-sel-nofilter");
         return "files selection: the ZA filter never narrowed the listing";
     }
-    const zaa_row = ocrRowCenter(allocator, app, child.win, "ZAAROW", 10_000) orelse {
+    const zaa_row = child.files.row("ZAAROW.txt", 10_000) orelse {
         viewerShot(allocator, app, child.win, "files-sel-nofilter");
         return "files selection: the filtered listing shows no ZAAROW row";
     };
@@ -11847,8 +11760,7 @@ fn filesSelectionBugsStage(
     // before sending the toggle rather than relying on a recycled row.
     app.clickEx(child.win, 300, 178, 1, 60, 1) catch return "files selection: focusing the ZA filter failed";
     app.pressKey(child.win, "ctrl+i") catch return "files selection: clearing the filter failed";
-    // Require KEEPME in the listing, not just anywhere in the window.
-    const keep_row = ocrRowCenter(allocator, app, child.win, "KEEPME", 25_000) orelse {
+    const keep_row = child.files.row("KEEPME.txt", 25_000) orelse {
         viewerShot(allocator, app, child.win, "files-sel-unfiltered");
         return "files selection: KEEPME did not return to the unfiltered listing";
     };
@@ -11859,13 +11771,11 @@ fn filesSelectionBugsStage(
     app.pressKey(child.win, "ctrl+i") catch return "files selection: ctrl+i failed";
     pumpRenameFor(app, 500);
     app.typeText(null, "KEEPME") catch return "files selection: typing the second filter failed";
-    // TARGET, not DEEPER: the sidebar's Recent list can name DEEPER
-    // from an earlier stage, and a file never sits there.
-    if (!waitOcrCountIn(allocator, app, child.win, "TARGET", 0, 0, 15_000)) {
+    if (!child.files.rowGone("TARGET.txt", 15_000)) {
         viewerShot(allocator, app, child.win, "files-sel-nokeep");
         return "files selection: the KEEPME filter never narrowed the listing";
     }
-    const keep_only = ocrRowCenter(allocator, app, child.win, "KEEPME", 10_000) orelse {
+    const keep_only = child.files.row("KEEPME.txt", 10_000) orelse {
         viewerShot(allocator, app, child.win, "files-sel-nokeep");
         return "files selection: the narrowed listing shows no KEEPME row";
     };
@@ -11897,28 +11807,15 @@ fn filesSelectionBugsStage(
     app.pressKey(child.win, "ctrl+i") catch return "files selection: clearing the filter failed";
     // TARGET coming back is the bar having closed: a Ctrl+I that lands
     // outside the face leaves the KEEPME filter, and the listing empty.
-    if (!waitOcrCountIn(allocator, app, child.win, "TARGET", 1, std.math.maxInt(usize), 40_000)) {
+    if (child.files.row("TARGET.txt", 40_000) == null) {
         viewerShot(allocator, app, child.win, "files-sel-filterstuck");
         return "files selection: Ctrl+I after the menu's Move to Trash did not clear the filter";
     }
-    // One OCR pass over this listing costs seconds, so a mid-repaint
-    // frame can eat a short budget whole: settle first, then allow
-    // several frames' worth of attempts.
     _ = app.waitVisualSettle(child.win, 500, 10_000, 0.002, null);
-    // The link row sits between the two rows tesseract does read
-    // (directories first, then AAAROW, then TARGET.txt). Its own label
-    // is one tesseract reliably misses at this size, and a row's y is
-    // an interpolation the layout guarantees -- rows are evenly
-    // spaced -- rather than another OCR attempt.
-    const deep_row = ocrRowCenter(allocator, app, child.win, "DEEPER", 40_000) orelse {
+    const link_row = child.files.row("AAAROW", 40_000) orelse {
         viewerShot(allocator, app, child.win, "files-sel-nolink");
-        return "files selection: DEEPER row not found";
+        return "files selection: AAAROW row not found";
     };
-    const targ_row = ocrRowCenter(allocator, app, child.win, "TARGET", 40_000) orelse {
-        viewerShot(allocator, app, child.win, "files-sel-nolink");
-        return "files selection: TARGET row not found";
-    };
-    const link_row: Point = .{ .x = deep_row.x, .y = (deep_row.y + targ_row.y) / 2 };
     // Every toplevel that exists BEFORE Properties opens, the
     // harness's own GUI included: "some other window" resolves to it
     // otherwise, and the stage reads a terminal for a dialog.
@@ -11965,20 +11862,8 @@ fn filesSelectionBugsStage(
     // and the copy job the GUI then submitted came back as a FAILED
     // transfer row saying "dst is inside src". The same guard covers
     // the drop path.
-    const nested_row = ocrRowCenter(allocator, app, child.win, "DEEPER", 40_000) orelse {
-        viewerShot(allocator, app, child.win, "files-sel-nonested");
-        return "files selection: DEEPER row not found";
-    };
-    // Copy repeats the highlighted name in the footer; keep the row coordinates.
-    if (!copyFilesRow(allocator, app, child.win, nested_row, "DEEPER")) return "files selection: Copy did not report DEEPER";
-    if (!openFilesRow(allocator, app, child.win, nested_row)) {
-        viewerShot(allocator, app, child.win, "files-sel-no-navigation");
-        return "files selection: double-click did not repaint the listing";
-    }
-    // Recent may already list DEEPER. Require its child in the listing.
-    if (ocrRowCenter(allocator, app, child.win, "INSIDE", 15_000) == null or
-        !waitOcrCountIn(allocator, app, child.win, "TARGET", 0, 0, 15_000))
-    {
+    if (!copyFilesRow(allocator, app, &child, "DEEPER")) return "files selection: Copy did not report DEEPER";
+    if (!openFilesRow(app, &child, "DEEPER") or child.files.row("INSIDE.txt", 15_000) == null) {
         viewerShot(allocator, app, child.win, "files-sel-nodeeper");
         return "files selection: double-clicking DEEPER did not open it";
     }
@@ -12027,7 +11912,8 @@ fn filesHtmlOpenCheck(
     const spec = std.fmt.bufPrintSentinel(&spec_buf, "{s}{s}", .{ if (remote) "localhost:" else "", hdir }, 0) catch return "files select: html spec";
     const hchild = launchRenameFiles(app, spec, if (remote) "selhtmlr" else "selhtml", "", wl) orelse
         return if (remote) "files select: the remote html Files window never appeared" else "files select: the html Files window never appeared";
-    if (!viewerWaitOcr(allocator, app, hchild.win, row_name, 40_000))
+    const page = std.fs.path.basename(html);
+    if (hchild.files.row(page, 40_000) == null)
         return if (remote) "files select: the remote html listing never rendered" else "files select: the html listing never rendered";
     _ = app.waitVisualSettle(hchild.win, 400, 10_000, 0.002, null);
     // The control socket is found BEFORE the browser starts: a remote
@@ -12040,7 +11926,7 @@ fn filesHtmlOpenCheck(
         pumpFor(app, 100);
     } else return "files select: the html Files window's control socket never appeared";
     if (openPopup(app) != null) return "files select: a popup was already open before the row menu";
-    const row = ocrRowCenter(allocator, app, hchild.win, row_name, 8_000) orelse
+    const row = hchild.files.row(page, 8_000) orelse
         return "files select: the html row could not be located";
     app.clickEx(hchild.win, row.x, row.y, 3, 100, 1) catch return "files select: right-clicking the html row failed";
     const row_menu = waitPopup(app, true, 15_000) orelse

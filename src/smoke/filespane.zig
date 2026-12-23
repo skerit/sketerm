@@ -1,0 +1,228 @@
+//! A file browser pane under test, as its own window describes it.
+//!
+//! The `browser-rows` verification command says where every row and
+//! control is, so a stage clicks the thing it means wherever the layout
+//! has put it, and a row's name is read off the picture inside its own
+//! box: out of a whole window tesseract misses rows that are plainly
+//! there, and a still picture reads the same way every time.
+
+const std = @import("std");
+const appdrive = @import("../ipc/appdrive.zig");
+const clock = @import("../util/clock.zig");
+const ocr = @import("../util/ocr.zig");
+const png = @import("../util/png.zig");
+const ctlsock = @import("ctlsock.zig");
+
+pub const Point = struct { x: f64, y: f64 };
+
+/// The controls around the rows, by their names in the report.
+pub const Control = enum { info, transfers, filter, folder_tab };
+
+/// In the window surface's coordinates, spelled the way GTK spells one.
+const Box = struct {
+    origin: Point,
+    size: struct { width: f64, height: f64 },
+
+    fn region(self: Box) ?appdrive.App.Region {
+        if (self.origin.x < 0 or self.origin.y < 0 or self.size.width < 1 or self.size.height < 1) return null;
+        return .{
+            .x = @intFromFloat(self.origin.x),
+            .y = @intFromFloat(self.origin.y),
+            .w = @intFromFloat(self.size.width),
+            .h = @intFromFloat(self.size.height),
+        };
+    }
+};
+
+const Row = struct {
+    path: []const u8,
+    /// Where a click on the row's name lands.
+    label_x: f64,
+    y: f64,
+    /// Null while the name has no place yet.
+    name: ?Box = null,
+};
+
+const Listing = struct {
+    path: []const u8 = "",
+    rows: []const Row = &.{},
+    controls: struct {
+        info: ?Point = null,
+        transfers: ?Point = null,
+        filter: ?Point = null,
+        folder_tab: ?Point = null,
+    } = .{},
+
+    fn find(self: Listing, name: []const u8) ?Row {
+        for (self.rows) |r| if (std.mem.eql(u8, std.fs.path.basename(r.path), name)) return r;
+        return null;
+    }
+};
+
+const Rows = struct { ok: bool = false, listing: Listing = .{} };
+const Said = struct { ok: bool = false, places: struct { status: []const u8 = "", toast: []const u8 = "" } = .{} };
+
+pub const FilesPane = struct {
+    allocator: std.mem.Allocator,
+    app: *appdrive.App,
+    win: u32,
+    pane: u32,
+    /// Remote-control socket of the window's process, which answers these
+    /// questions only under SKETERM_VERIFY_TREE.
+    sock: [108:0]u8 = @splat(0),
+
+    pub fn init(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, pane: u32, sock_path: []const u8) FilesPane {
+        var self: FilesPane = .{ .allocator = allocator, .app = app, .win = win, .pane = pane };
+        const n = @min(sock_path.len, self.sock.len);
+        @memcpy(self.sock[0..n], sock_path[0..n]);
+        return self;
+    }
+
+    /// Wait until the row called `name` is on screen and reads so there.
+    /// @return where to click it. Null at the deadline, and what was
+    /// there instead is on stderr.
+    pub fn row(self: *const FilesPane, name: []const u8, timeout_ms: i64) ?Point {
+        const stem = std.fs.path.stem(name);
+        const deadline = clock.nowMs() + timeout_ms;
+        while (true) {
+            if (self.report()) |rep| {
+                defer rep.deinit();
+                if (rep.value.listing.find(name)) |r| {
+                    var text: [256]u8 = undefined;
+                    // Without tesseract the window's word is all there is.
+                    if (!ocr.available() or ocr.shows(self.read(r, stem, &text), stem)) return .{ .x = r.label_x, .y = r.y };
+                }
+            }
+            if (clock.nowMs() >= deadline) break;
+            self.pump(200);
+        }
+        self.explain(name);
+        return null;
+    }
+
+    /// Wait until no row on screen is called `name`.
+    pub fn rowGone(self: *const FilesPane, name: []const u8, timeout_ms: i64) bool {
+        return self.reaches(name, timeout_ms, struct {
+            fn done(listing: Listing, wanted: []const u8) bool {
+                return listing.find(wanted) == null;
+            }
+        }.done);
+    }
+
+    /// Wait until the pane shows a folder called `name`.
+    pub fn folderIs(self: *const FilesPane, name: []const u8, timeout_ms: i64) bool {
+        return self.reaches(name, timeout_ms, struct {
+            fn done(listing: Listing, wanted: []const u8) bool {
+                return std.mem.eql(u8, std.fs.path.basename(listing.path), wanted);
+            }
+        }.done);
+    }
+
+    /// Wait until `which` is on screen and at rest. @return its centre.
+    pub fn control(self: *const FilesPane, comptime which: Control, timeout_ms: i64) ?Point {
+        const deadline = clock.nowMs() + timeout_ms;
+        var last: ?Point = null;
+        while (true) {
+            const now: ?Point = if (self.report()) |rep| at: {
+                defer rep.deinit();
+                break :at @field(rep.value.listing.controls, @tagName(which));
+            } else null;
+            if (now) |n| if (last) |l| if (n.x == l.x and n.y == l.y) return n;
+            last = now;
+            if (clock.nowMs() >= deadline) break;
+            self.pump(150);
+        }
+        std.debug.print("smoke: the file browser shows no {s} control\n", .{@tagName(which)});
+        return null;
+    }
+
+    /// Wait until `which` is not on screen any more.
+    pub fn controlGone(self: *const FilesPane, comptime which: Control, timeout_ms: i64) bool {
+        return self.reaches("", timeout_ms, struct {
+            fn done(listing: Listing, _: []const u8) bool {
+                return @field(listing.controls, @tagName(which)) == null;
+            }
+        }.done);
+    }
+
+    /// Wait until the status line or a toast says `text`. Either may be
+    /// gone again before a picture of it is read.
+    pub fn says(self: *const FilesPane, text: []const u8, timeout_ms: i64) bool {
+        const deadline = clock.nowMs() + timeout_ms;
+        while (true) {
+            if (self.ask(Said, "browser-places")) |rep| {
+                defer rep.deinit();
+                const said = rep.value.places;
+                if (std.mem.indexOf(u8, said.status, text) != null or std.mem.indexOf(u8, said.toast, text) != null) return true;
+            }
+            if (clock.nowMs() >= deadline) return false;
+            self.pump(100);
+        }
+    }
+
+    fn reaches(self: *const FilesPane, wanted: []const u8, timeout_ms: i64, comptime done: fn (Listing, []const u8) bool) bool {
+        const deadline = clock.nowMs() + timeout_ms;
+        while (true) {
+            if (self.report()) |rep| {
+                defer rep.deinit();
+                if (done(rep.value.listing, wanted)) return true;
+            }
+            if (clock.nowMs() >= deadline) return false;
+            self.pump(200);
+        }
+    }
+
+    fn report(self: *const FilesPane) ?std.json.Parsed(Rows) {
+        return self.ask(Rows, "browser-rows");
+    }
+
+    /// The window's answer to `command`; null when it gives none.
+    fn ask(self: *const FilesPane, comptime T: type, comptime command: []const u8) ?std.json.Parsed(T) {
+        var buf: [96]u8 = undefined;
+        const request = std.fmt.bufPrint(&buf, "{{\"cmd\":\"" ++ command ++ "\",\"pane\":{d}}}\n", .{self.pane}) catch return null;
+        const reply = ctlsock.roundtrip(self.allocator, self.app, std.mem.sliceTo(&self.sock, 0), request) orelse return null;
+        defer self.allocator.free(reply);
+        const parsed = std.json.parseFromSlice(T, self.allocator, reply, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+        if (parsed.value.ok) return parsed;
+        parsed.deinit();
+        return null;
+    }
+
+    /// What the picture has in the row's name box: a reading that shows
+    /// `want` if any size gives one.
+    fn read(self: *const FilesPane, r: Row, want: []const u8, out: *[256]u8) []const u8 {
+        const region = (r.name orelse return "").region() orelse return "";
+        _ = self.app.drainLive(2_000);
+        const shot = self.app.snapshotRgba(self.win, region) catch return "";
+        defer self.allocator.free(shot.px);
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var text: []const u8 = "";
+        for ([_]u32{ 1, 2, 3 }) |scale| {
+            const px = if (scale == 1) shot.px else png.upscaleRgba(a, shot.px, shot.w, shot.h, scale) catch continue;
+            text = (ocr.recognize(a, px, shot.w * scale, shot.h * scale, .{ .psm = 7 }) catch continue).text;
+            if (ocr.shows(text, want)) break;
+        }
+        const n = @min(text.len, out.len);
+        @memcpy(out[0..n], text[0..n]);
+        return out[0..n];
+    }
+
+    fn explain(self: *const FilesPane, name: []const u8) void {
+        const rep = self.report() orelse return std.debug.print("smoke: no row \"{s}\": the window does not describe its file browser\n", .{name});
+        defer rep.deinit();
+        const listing = rep.value.listing;
+        std.debug.print("smoke: no row reads \"{s}\" in {s}, {d} rows on screen\n", .{ name, listing.path, listing.rows.len });
+        for (listing.rows) |r| {
+            var text: [256]u8 = undefined;
+            const own = std.fs.path.basename(r.path);
+            std.debug.print("smoke:   {s} at {d:.0},{d:.0} reads \"{s}\"\n", .{ own, r.label_x, r.y, self.read(r, std.fs.path.stem(own), &text) });
+        }
+    }
+
+    fn pump(self: *const FilesPane, ms: i64) void {
+        const until = clock.nowMs() + ms;
+        while (clock.nowMs() < until) _ = self.app.pumpOnce(20);
+    }
+};
