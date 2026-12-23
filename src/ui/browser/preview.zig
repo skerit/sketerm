@@ -2865,7 +2865,7 @@ fn paintPreview(self: *BrowserView, item: *const CacheItem) void {
     const n = @min(body.len, z.len - 1);
     @memcpy(z[0..n], body[0..n]);
     z[n] = 0;
-    self.preview_image.setTexture(item.texture);
+    self.preview_image.setTexture(self.allocator, item.texture);
     setStageHeight(self, item.texture);
     showPanelPic(self, item.texture != null);
     // A hex dump's columns only survive unwrapped (and scroll

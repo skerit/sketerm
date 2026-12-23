@@ -31,6 +31,7 @@ const dirWithin = @import("../../filebrowser/paths.zig").dirWithin;
 const uniqueName = @import("../../filebrowser/paths.zig").uniqueName;
 const urlUnescape = @import("../../filebrowser/paths.zig").urlUnescape;
 const cast = @import("../../util/cast.zig");
+const gpa = @import("../../util/gpa.zig");
 const batchrename = @import("../../filebrowser/batchrename.zig");
 const shellverb = @import("../../filebrowser/shellverb.zig");
 const errorPhrase = @import("../../filebrowser/format.zig").errorPhrase;
@@ -229,8 +230,12 @@ const FileClipboardOwner = struct {
 
 var file_clipboard_owner: FileClipboardOwner = .{};
 
-/// Drop our references after GTK shutdown without replacing the desktop clipboard.
+/// Drop our references after GTK shutdown without replacing the desktop
+/// clipboard, except in a build that reports what is left at exit.
 pub fn shutdownClipboard() void {
+    if (gpa.checked) if (file_clipboard_owner.clip) |clip| {
+        _ = c.gdk_clipboard_set_content(clip, null);
+    };
     file_clipboard_owner.release();
     clipboard.resetShared();
     fileExport.shutdown();

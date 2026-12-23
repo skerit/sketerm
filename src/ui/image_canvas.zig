@@ -317,7 +317,6 @@ pub const Session = struct {
 
     canvases: std.ArrayList(*Canvas) = .empty,
     frames: std.ArrayList(AnimationFrame) = .empty,
-    allocator: ?std.mem.Allocator = null,
     frame_index: usize = 0,
     timer: c.guint = 0,
     next_deadline_us: i64 = 0,
@@ -331,7 +330,6 @@ pub const Session = struct {
     playback_ctx: ?*anyopaque = null,
 
     pub fn attach(self: *Session, allocator: std.mem.Allocator, canvas: *Canvas) !void {
-        self.allocator = allocator;
         for (self.canvases.items) |existing| if (existing == canvas) return;
         try self.canvases.append(allocator, canvas);
         canvas.setTexture(self.currentTexture());
@@ -346,11 +344,11 @@ pub const Session = struct {
         }
     }
 
-    pub fn setTexture(self: *Session, texture: ?*c.GdkTexture) void {
+    pub fn setTexture(self: *Session, allocator: std.mem.Allocator, texture: ?*c.GdkTexture) void {
         self.clearFrames();
         const tex = texture orelse return;
         _ = c.g_object_ref(@ptrCast(tex));
-        self.frames.append(self.allocator orelse std.heap.c_allocator, .{ .texture = tex, .delay_ms = 0 }) catch {
+        self.frames.append(allocator, .{ .texture = tex, .delay_ms = 0 }) catch {
             c.g_object_unref(@ptrCast(tex));
             return;
         };
@@ -358,7 +356,6 @@ pub const Session = struct {
     }
 
     pub fn setDecoded(self: *Session, allocator: std.mem.Allocator, image: *const decoder.Decoded) !void {
-        self.allocator = allocator;
         self.clearFrames();
         errdefer self.clearFrames();
         try self.frames.ensureTotalCapacity(allocator, image.frames.len);
@@ -478,6 +475,7 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session, allocator: std.mem.Allocator) void {
         self.releaseFrames(false);
+        self.frames.deinit(allocator);
         self.canvases.deinit(allocator);
     }
 
@@ -691,4 +689,16 @@ test "temporary rotation maps pixels clockwise without changing source" {
     rotateRgba(&source, &around, 2, 1, 2);
     try std.testing.expectEqualSlices(u8, &(blue ++ red), &around);
     try std.testing.expectEqualSlices(u8, &(red ++ blue), &source);
+}
+
+test "a session frees all it held" {
+    const pixel = [4]u8{ 1, 2, 3, 4 };
+    const bytes = c.g_bytes_new(&pixel, pixel.len) orelse return error.OutOfMemory;
+    defer c.g_bytes_unref(bytes);
+    const texture: *c.GdkTexture = @ptrCast(@alignCast(c.gdk_memory_texture_new(1, 1, c.GDK_MEMORY_R8G8B8A8, bytes, 4)));
+    defer c.g_object_unref(@ptrCast(texture));
+    var session: Session = .{};
+    session.setTexture(std.testing.allocator, texture);
+    try std.testing.expectEqual(texture, session.currentTexture().?);
+    session.deinit(std.testing.allocator);
 }
