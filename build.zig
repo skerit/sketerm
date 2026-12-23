@@ -832,6 +832,19 @@ pub fn build(b: *std.Build) void {
     const smoke_files_step = b.step("smoke-files", "The file manager's folder tabs and windows open and close as an application's do (headless, no X)");
     smoke_files_step.dependOn(&smoke_files_run.step);
 
+    // Editor session smoke — `zig build smoke-edsession`. The editor's own
+    // window ends in every way and comes back whole (src/smoke_edsession.zig).
+    const smoke_edsession_mod = dev.module(b, target, "src/smoke_edsession.zig");
+    configureSysDeps(b, smoke_edsession_mod, cbindings_mod);
+    smoke_edsession_mod.addImport("build_options", dev.glib_opts);
+    addVideo(b, smoke_edsession_mod);
+    const smoke_edsession = dev.executable(b, "sketerm-smoke-edsession", smoke_edsession_mod);
+    const smoke_edsession_run = b.addRunArtifact(smoke_edsession);
+    dev_bins.drive(smoke_edsession_run, &.{ dev_bins.gui, dev_bins.mux });
+    smoke_edsession_run.setCwd(b.path("."));
+    const smoke_edsession_step = b.step("smoke-edsession", "The editor's own window comes back as it was left, unsaved text included (headless, no X)");
+    smoke_edsession_step.dependOn(&smoke_edsession_run.step);
+
     // Drag-out smoke — `zig build smoke-dragout`. File-browser entries
     // dragged onto a foreign-style receiver arrive as file:// URIs,
     // remote ones fetched into the staging cache on request, while
