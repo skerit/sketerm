@@ -10815,12 +10815,11 @@ fn filesFeaturesStage(
         return "files features: Batch Rename did not rename both AA entries";
     }
     if (c.access(keep.ptr, c.F_OK) != 0) return "files features: Batch Rename touched an entry the pattern does not match";
-    // Both the status line and the four-second toast are at the bottom.
-    // Whole-window OCR can spend the entire toast lifetime on a stale frame.
-    const feedback = appdrive.App.Region{ .x = 0, .y = @as(u32, @intFromFloat(h)) -| 140, .w = @intFromFloat(w), .h = 140 };
-    if (!waitFilesInfo(allocator, app, child.win, feedback, "batchrename", "2renamed")) {
+    // A toast of four seconds says the count: the renames' own listing
+    // changes repaint the status line before that.
+    if (!child.files.says("batch rename: 2 renamed", 15_000)) {
         viewerShot(allocator, app, child.win, "files-feat-count");
-        return "files features: the status line did not report the real count";
+        return "files features: the real count was not reported";
     }
     say("files features: F2 batch-renamed the two matching rows, previewed and counted");
 
