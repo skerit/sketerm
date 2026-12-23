@@ -234,6 +234,10 @@ pub const Session = struct {
     kitty_drop_warned: bool = false,
     /// Which program has the terminal (`Daemon.sampleForeground`).
     fg: Foreground = .{},
+    /// Owned; the command it was spawned with, as `shell.listedArgv` puts it.
+    argv: []const []const u8 = &.{},
+    /// Wall ms it was created; 0 = unknown.
+    started_ms: i64 = 0,
     exited: bool = false,
     exit_status: i32 = 0,
     /// A terminal viewer has attached at least once.
@@ -350,6 +354,7 @@ pub const Session = struct {
     pub fn deinit(self: *Session) void {
         if (self.fixed_title) |t| self.allocator.free(t);
         if (self.user_title) |t| self.allocator.free(t);
+        shell_util.freeArgv(self.allocator, self.argv);
         if (self.xwayland) |*xwl| xwl.deinit();
         self.log.deinit();
         self.event_buf.deinit(self.allocator);
@@ -524,6 +529,10 @@ pub const Worker = struct {
     cwd: ?[]u8 = null,
     /// Owned; `Session.listProgram` as the last metadata push said.
     program: ?[]u8 = null,
+    /// `Session.argv` (owned) and `Session.started_ms`, from the 'Y' or 'D'
+    /// record; the defaults for an adopted worker that sent none.
+    argv: []const []const u8 = &.{},
+    started_ms: i64 = 0,
     /// Owned; the session's `peerTitle` as its last metadata push said.
     user_title: ?[]u8 = null,
     /// Owned session environment paths, learned from the 'Y' ready
@@ -569,6 +578,7 @@ pub const Worker = struct {
         if (self.title) |t| self.allocator.free(t);
         if (self.cwd) |cw| self.allocator.free(cw);
         if (self.program) |p| self.allocator.free(p);
+        shell_util.freeArgv(self.allocator, self.argv);
         if (self.user_title) |t| self.allocator.free(t);
         if (self.spawn_err) |e| self.allocator.free(e);
         if (self.wl_display) |p| self.allocator.free(p);
@@ -625,6 +635,14 @@ pub const Worker = struct {
         const fresh = self.allocator.dupe(u8, val) catch return;
         if (slot.*) |old| self.allocator.free(old);
         slot.* = fresh;
+    }
+
+    /// Take over the command and start time a worker's record names.
+    pub fn setOrigin(self: *Worker, argv: []const []const u8, started_ms: i64) void {
+        const fresh = shell_util.clipArgv(self.allocator, argv) catch return;
+        shell_util.freeArgv(self.allocator, self.argv);
+        self.argv = fresh;
+        self.started_ms = started_ms;
     }
 
     fn freeAudioInfos(self: *Worker, infos: []pulse.AudioInfo) void {
@@ -699,6 +717,8 @@ pub const WorkerReady = struct {
     /// Repeated from the worker so a broker never acknowledges a mismatched
     /// fork-time identity.
     origin_id: []const u8 = "",
+    argv: []const []const u8 = &.{},
+    started_ms: i64 = 0,
 };
 
 /// Worker->broker 'D' adoption record (JSON), the answer to a new
@@ -736,6 +756,8 @@ pub const WorkerAdopt = struct {
     /// Every negotiated maximum this worker serves; null = an older
     /// record, read through `WorkerLimits.reported`.
     limits: ?@import("daemon_control.zig").WorkerLimits = null,
+    argv: []const []const u8 = &.{},
+    started_ms: i64 = 0,
 };
 
 /// Worker→broker metadata push payload (JSON over the 'M' control datagram).
@@ -6403,6 +6425,8 @@ pub const Daemon = struct {
                 .idle_ms = now - s.last_activity_ms,
                 .cwd = cwd,
                 .program = s.listProgram(),
+                .argv = s.argv,
+                .started_ms = s.started_ms,
                 .pid = s.childPid(),
                 .audio = self.sessionAudioRunning(s, null),
                 .audio_streams = audio_streams,

@@ -1746,6 +1746,11 @@ pub const SessionInfo = struct {
     /// it (`mux/foreground.zig`); "" while the session's own shell waits for
     /// a command, for an app session, and when unknown.
     program: []const u8 = "",
+    /// The command it was spawned with; empty for the account's own login
+    /// shell. One that ends in an ellipsis was cut (`shell.listedArgv`).
+    argv: []const []const u8 = &.{},
+    /// Wall ms it was created; 0 = unknown.
+    started_ms: i64 = 0,
     /// The session child's pid ON THE DAEMON'S HOST (0 = unknown). For a
     /// string-command spawn this is the wrapping `/bin/sh`, not the app.
     pid: i32 = 0,

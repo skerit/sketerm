@@ -230,6 +230,8 @@ fn sendAdoptRecord(self: *Daemon) bool {
         .output_height = s.output_height,
         .snapshot_max = daemon_control.WorkerLimits.this_build.snapshot_version,
         .limits = daemon_control.WorkerLimits.this_build,
+        .argv = s.argv,
+        .started_ms = s.started_ms,
     };
     var aw: std.Io.Writer.Allocating = .init(self.allocator);
     defer aw.deinit();
@@ -418,6 +420,7 @@ pub fn brokerOnAdoptRecord(self: *Daemon, w: *Worker, payload: []const u8) void 
     w.output_width = rec.output_width;
     w.output_height = rec.output_height;
     w.setOwned(&w.build, rec.build);
+    w.setOrigin(rec.argv, rec.started_ms);
     w.limits = daemon_control.WorkerLimits.reported(rec.limits, rec.snapshot_max);
     w.adopting = false;
     w.ready = true;
@@ -541,6 +544,38 @@ test "a broker adopts an orphaned worker over a fresh control channel" {
     daemon_control.workerOnControl(&worker);
     try t.expect(worker.running);
     try t.expectEqual(@as(c_int, -1), worker.control_fd);
+}
+
+test "what a session was started with, and when, survives a change of broker" {
+    const a = t.allocator;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, daemon_control.WORKER_META_BUF));
+    const worker = try daemon_control.initWorker(a, pair[1], "", "");
+    defer worker.deinit();
+    const s = try worker.spawnSession(.{ .name = "build", .argv = &.{ "/bin/sh", "-c", "read x" }, .local = true });
+    try worker.sessions.append(a, s);
+    try t.expect(s.started_ms > 0);
+
+    var empty: [0]u8 = .{};
+    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
+    defer broker.workers.deinit(a);
+    const w = try newAdoptingWorker(&broker, &s.origin_id, pair[0]);
+    defer w.deinit();
+    try broker.workers.append(a, w);
+    try t.expect(sendAdoptRecord(worker));
+    daemon_control.brokerOnWorkerControl(&broker, w);
+    try t.expect(w.ready);
+    try t.expectEqual(s.started_ms, w.started_ms);
+    try t.expectEqual(@as(usize, 3), w.argv.len);
+    try t.expectEqualStrings("read x", w.argv[2]);
+
+    // A worker built before them sends neither.
+    w.adopting = true;
+    var buf: [160]u8 = undefined;
+    brokerOnAdoptRecord(&broker, w, try std.fmt.bufPrint(&buf, "{{\"wpid\":4242,\"name\":\"build\",\"origin_id\":\"{s}\"}}", .{&s.origin_id}));
+    try t.expect(!w.dead and !w.adopting);
+    try t.expectEqual(@as(usize, 0), w.argv.len);
+    try t.expectEqual(@as(i64, 0), w.started_ms);
 }
 
 test "a handover refuses while a worker could not be adopted" {

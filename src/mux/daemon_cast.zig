@@ -333,6 +333,7 @@ pub fn spawnCastSessionWithOrigin(self: *Daemon, req: SpawnReq, origin_id: dmod.
         .ttl_ms = @as(i64, req.ttl_secs) * 1000,
         .no_viewer_since_ms = nowMs(),
         .last_activity_ms = nowMs(),
+        .started_ms = @import("../util/clock.zig").wallMs(),
         .log = logring.LogRing.init(allocator),
     };
     cp_owned = null; // session deinit owns it now

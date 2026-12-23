@@ -117,6 +117,11 @@ pub const SessionInfo = struct {
     /// Which program has the terminal ("claude", "nvim"); "" while its own
     /// shell waits for a command, or from an older daemon.
     program: []const u8 = "",
+    /// What it was started with; empty for the login shell, or from an older
+    /// daemon. One that ends in an ellipsis was cut and cannot be run again.
+    argv: []const []const u8 = &.{},
+    /// Wall ms it was created; 0 = not known.
+    started_ms: i64 = 0,
     /// An uncorked audio stream is playing right now (false from an
     /// older daemon) — how "what is making that sound?" gets answered.
     audio: bool = false,

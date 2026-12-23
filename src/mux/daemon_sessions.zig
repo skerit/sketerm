@@ -24,6 +24,7 @@ const wlcomp = @import("../wlhost/compositor.zig");
 const logring = @import("logring.zig");
 const WsSource = @import("../winstream/source.zig").Source;
 const nowMs = @import("../util/clock.zig").nowMs;
+const wallMs = @import("../util/clock.zig").wallMs;
 const shell_util = @import("shell.zig");
 const wssource = @import("../winstream/source.zig");
 const pathZ = @import("../util/pathz.zig").pathZ;
@@ -966,6 +967,8 @@ pub fn brokerList(self: *Daemon, cl: *Client) void {
             .idle_ms = if (w.last_activity_ms == 0) 0 else now - w.last_activity_ms,
             .cwd = if (w.cwd) |cw| cw else "",
             .program = if (w.program) |p| p else "",
+            .argv = w.argv,
+            .started_ms = w.started_ms,
             .pid = w.child_pid,
             .audio = w.audio,
             .audio_streams = w.audio_streams,
@@ -1786,6 +1789,9 @@ pub fn spawnSessionWithOrigin(self: *Daemon, req_in: SpawnReq, origin_id: Sessio
     // scheme) are left for the attached mirror to reply to.
     screen.defer_gui_queries = true;
 
+    // A display's child is our own keeper, no command of its user's.
+    const argv: []const []const u8 = if (req.display) &.{} else try shell_util.listedArgv(allocator, req.argv, shell_util.accountLoginShell);
+    errdefer shell_util.freeArgv(allocator, argv);
     const s = try allocator.create(Session);
     errdefer allocator.destroy(s);
     const session_name = try allocator.dupe(u8, req.name);
@@ -1817,6 +1823,8 @@ pub fn spawnSessionWithOrigin(self: *Daemon, req_in: SpawnReq, origin_id: Sessio
             break :blk wlcomp.us_keymap;
         },
         .last_activity_ms = nowMs(),
+        .argv = argv,
+        .started_ms = wallMs(),
         .log = logring.LogRing.init(allocator),
     };
     if (hub) |h| {

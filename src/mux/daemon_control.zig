@@ -651,10 +651,32 @@ pub fn applyWorkerReady(self: *Daemon, w: *Worker, payload: []const u8) bool {
         w.output_width = parsed.value.output_width;
         w.output_height = parsed.value.output_height;
         w.adoptable = parsed.value.adopt;
+        w.setOrigin(parsed.value.argv, parsed.value.started_ms);
         return true;
     }
     w.child_pid = std.fmt.parseInt(i32, payload, 10) catch 0;
     return true;
+}
+
+test "a ready worker says what it was started with; an older one's record leaves that unknown" {
+    const t = std.testing;
+    const a = t.allocator;
+    var empty: [0]u8 = .{};
+    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
+    const origin = "0123456789abcdef0123456789abcdef";
+    const w = try a.create(Worker);
+    w.* = .{ .allocator = a, .name = try a.dupe(u8, "n"), .origin_name = try a.dupe(u8, "n"), .origin_id = origin.*, .pid = 1, .control_fd = -1 };
+    defer w.deinit();
+    try t.expect(applyWorkerReady(&broker, w,
+        \\{"pid":7,"argv":["nvim","a b"],"started_ms":1790000000123,"later":{"a":1}}
+    ));
+    try t.expectEqual(@as(i64, 1790000000123), w.started_ms);
+    try t.expectEqual(@as(usize, 2), w.argv.len);
+    try t.expectEqualStrings("a b", w.argv[1]);
+    try t.expect(applyWorkerReady(&broker, w, "{\"pid\":8}"));
+    try t.expectEqual(@as(i32, 8), w.child_pid);
+    try t.expectEqual(@as(usize, 0), w.argv.len);
+    try t.expectEqual(@as(i64, 0), w.started_ms);
 }
 
 /// Resolve a worker's deferred spawn reply. `ok` = session up (`.ok`),
@@ -971,6 +993,8 @@ fn runWorkerInner(
             .output_height = s.output_height,
             .adopt = self.adopt_fd >= 0,
             .origin_id = &s.origin_id,
+            .argv = s.argv,
+            .started_ms = s.started_ms,
         }, .{}, &yaw.writer)) |_| {
             _ = controlSend(control_fd, yaw.written(), -1);
         } else |_| _ = controlSend(control_fd, "Y", -1);
