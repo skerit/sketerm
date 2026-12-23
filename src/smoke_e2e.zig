@@ -8183,7 +8183,8 @@ fn viewerSizeChecks(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u3
     if (narrow.w > 560) return whyf("the viewer refuses a width of 500 (its surface stays {d} wide)", .{narrow.w});
 
     app.pressKey(win_id, "alt+Return") catch return "injecting Alt+Enter failed";
-    if (!viewerWaitOcr(allocator, app, win_id, "viewer-sample.png", 15_000)) return "Alt+Enter showed no Properties of the picture";
+    // Not the file's name: the header has that without the dialog.
+    if (!viewerWaitOcr(allocator, app, win_id, "depth", 15_000)) return "Alt+Enter showed no Properties of the picture";
     app.pressKey(win_id, "Escape") catch return "injecting Escape failed";
     pumpFor(app, 1_000);
     app.pressKey(win_id, "f") catch return "injecting f failed";
