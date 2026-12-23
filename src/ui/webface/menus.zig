@@ -54,7 +54,7 @@ pub fn onContextMenu(self: *WebFace, ev: proto.EvContextMenu) void {
     // never what a right-click inside the inspector means. An
     // observed page under control is the assistant's page driven
     // by this user, and those verbs mean exactly that.
-    if (self.attached and !self.observed) return;
+    if (self.borrowed() and !self.observed) return;
     const root = classicmenu.Root.create(self.allocator) orelse return;
     const ctx = self.allocator.create(MenuCtx) catch {
         root.destroy();

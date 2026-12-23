@@ -442,7 +442,7 @@ pub const Omnibox = struct {
         const arena = self.render_arena.allocator();
         var faces = webface.ownFaces();
         while (faces.next()) |f| {
-            if (f == self.face or f.attached or f.widgets_dead) continue;
+            if (f == self.face or f.borrowed() or f.widgets_dead) continue;
             // A private tab is offered only to private tabs and never
             // shows up in an ordinary tab's suggestions.
             if (f.isPrivate() != self.face.isPrivate()) continue;

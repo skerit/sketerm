@@ -2078,14 +2078,14 @@ pub const Window = struct {
     /// hand tears the page down exactly like closing any tab does
     /// (`ViewDestroy` from the face's deinit), and the tab tree model,
     /// drag-out and every other window rule keep applying.
-    pub fn openWebPopupWindow(self: *Window, view: u32, on: *@import("webface.zig").Client, w: u16, h: u16) !*Window {
+    pub fn openWebPopupWindow(self: *Window, view: u32, opener: *@import("webface.zig").WebFace, w: u16, h: u16) !*Window {
         const win = self.spawnSecondaryWindowHidden() orelse return error.WindowSpawnFailed;
         win.popup_window = true;
         c.gtk_window_set_transient_for(@ptrCast(win.app_window), @ptrCast(self.app_window));
         win.refreshTabRow();
         c.gtk_widget_set_visible(win.new_tab_btn, 0);
         if (win.tab_sidebar) |sb| c.gtk_widget_set_visible(sb.root, 0);
-        win.newWebTabForView(view, on, null, .window) catch |err| {
+        win.newWebTabForView(view, opener, .window) catch |err| {
             win.destroyToplevel();
             return err;
         };

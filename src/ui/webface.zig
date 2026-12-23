@@ -1452,14 +1452,23 @@ pub const WebFace = struct {
     /// address bar stays, because the user must be able to read the
     /// origin of a page that is about to ask for their password, and
     /// the face is marked engine-owned so `window.close()` retires it.
-    pub fn attachPopupView(allocator: std.mem.Allocator, pane: *Pane, view: u32, on: *Client, how: PopupPresentation) !*WebFace {
-        return attachOpts(allocator, pane, .{
+    pub fn attachPopupView(allocator: std.mem.Allocator, pane: *Pane, view: u32, opener: *WebFace, how: PopupPresentation) !*WebFace {
+        var opts = popupOpts(view, opener);
+        opts.address_readonly = how == .window;
+        return attachOpts(allocator, pane, opts);
+    }
+
+    /// The engine opened `view` in its opener's identity and on its route,
+    /// and the face must know: a private page's popup is private.
+    fn popupOpts(view: u32, opener: *WebFace) Opts {
+        return .{
             .existing_view = view,
-            .on_client = on,
+            .on_client = opener.cl,
+            .container = if (opener.observed) 0 else opener.container,
+            .route = opener.ownRoute(),
             .keep_address_bar = true,
             .popup_owned = true,
-            .address_readonly = how == .window,
-        });
+        };
     }
 
     const Opts = struct {
@@ -1588,14 +1597,10 @@ pub const WebFace = struct {
         view: u32,
         opener: *WebFace,
     ) !*WebFace {
-        return attachOpts(allocator, g.pane, .{
-            .existing_view = view,
-            .on_client = opener.cl,
-            .as_page = true,
-            .opener = opener,
-            .keep_address_bar = true,
-            .popup_owned = true,
-        });
+        var opts = popupOpts(view, opener);
+        opts.as_page = true;
+        opts.opener = opener;
+        return attachOpts(allocator, g.pane, opts);
     }
 
     /// Retire this face COMPLETELY, for a view the ENGINE closed
@@ -1637,6 +1642,8 @@ pub const WebFace = struct {
         self.pane = pane;
         self.container = opts.container;
         self.asleep = opts.asleep;
+        // Known before the page takes the keyboard (`focusFace`).
+        self.attached = opts.existing_view != 0;
         if (opts.url) |u| self.pending_url = allocator.dupe(u8, u) catch null;
 
         self.buildUi();
@@ -1677,10 +1684,10 @@ pub const WebFace = struct {
             ictx.face_copy = webCopySink;
         }
 
-        // Suggestion dropdown under the address bar. An attached view
-        // hides the whole nav bar, so it gets none; a face without one
-        // still navigates exactly as before.
-        if (opts.existing_view == 0)
+        // Suggestion dropdown under the address bar. An inspector hides
+        // the whole nav bar, so it gets none; a face without one still
+        // navigates exactly as before.
+        if (opts.existing_view == 0 or opts.popup_owned)
             self.omni = omnibox.Omnibox.create(allocator, self, self.entry) catch null;
 
         // The tab's route: its container's default, else `web_route`,
@@ -1711,7 +1718,6 @@ pub const WebFace = struct {
             // The view already exists on the CURRENT connection: adopt
             // it, live, without a create. Its first `view_resize`
             // arrives from the sensor's allocation like any other.
-            self.attached = true;
             self.view = opts.existing_view;
             if (opts.watch) |w| {
                 self.observed = true;
@@ -1824,7 +1830,7 @@ pub const WebFace = struct {
     /// inspector or an assistant's page, whose view is somebody else's, and
     /// not a private one.
     pub fn isKept(self: *const WebFace) bool {
-        return !self.attached and !self.isPrivate();
+        return !self.borrowed() and !self.isPrivate();
     }
 
     /// Phase one of the face teardown: sever everything that could
@@ -2833,7 +2839,7 @@ pub const WebFace = struct {
     /// else's view); an invalid spec is refused rather than downgraded.
     pub fn setRoute(self: *WebFace, spec: webroute.Spec) RouteError!void {
         if (!spec.valid()) return error.InvalidRoute;
-        if (self.attached) return error.AttachedView;
+        if (self.borrowed()) return error.AttachedView;
         const want = clientForRoute(self.allocator, spec) orelse return error.RouteUnavailable;
         const same_client = want == self.cl;
         if (!self.storeRoute(spec)) return error.InvalidRoute;
@@ -2859,6 +2865,7 @@ pub const WebFace = struct {
         if (self.actions) |a| a.helperGone();
         old.unregister(self);
         self.view_live = false;
+        self.keepPopup();
         self.view = g_next_view;
         g_next_view += 1;
         self.sent_w = 0;
@@ -2921,6 +2928,7 @@ pub const WebFace = struct {
         // An attached view belonged to the OLD helper process; its id
         // means nothing to this one and there is nothing to re-create,
         // since only the source page can ask for an inspector.
+        self.keepPopup();
         if (self.attached) {
             self.onAttachedLost();
             return;
@@ -2944,11 +2952,28 @@ pub const WebFace = struct {
         self.devtools_pending = false;
         self.dropMap();
         if (self.actions) |a| a.helperGone();
+        self.keepPopup();
         if (self.attached) {
             self.onAttachedLost();
             return;
         }
         self.setStatus(reason, retryable);
+    }
+
+    /// Whether this view belongs to another page: an inspector, or an
+    /// assistant's page. A tab the engine opened for a link is a tab of its
+    /// own, with everything a tab can do.
+    pub fn borrowed(self: *const WebFace) bool {
+        return self.attached and !self.popup_owned;
+    }
+
+    /// The view the engine opened is gone, and the page that opened it no
+    /// longer knows this one: from here on it is a tab like any other, which
+    /// makes its own view and which no script closes.
+    fn keepPopup(self: *WebFace) void {
+        if (!self.popup_owned) return;
+        self.attached = false;
+        self.popup_owned = false;
     }
 
     /// Why this page's own helper is gone, null while it runs or starts.
@@ -3407,7 +3432,7 @@ pub const WebFace = struct {
         // the requested size, the way every browser presents a login
         // popup. A featureless open is a tab, as it always was.
         if (ev.chromeless != 0) {
-            _ = win.openWebPopupWindow(ev.popup_view, self.cl, ev.w, ev.h) catch {
+            _ = win.openWebPopupWindow(ev.popup_view, self, ev.w, ev.h) catch {
                 self.cl.post(proto.ViewDestroy{ .view = ev.popup_view });
             };
             return;
@@ -3420,7 +3445,7 @@ pub const WebFace = struct {
                 return;
             }
         }
-        win.newWebTabForView(ev.popup_view, self.cl, self.ownerPage(), .tab) catch {
+        win.newWebTabForView(ev.popup_view, self, .tab) catch {
             self.cl.post(proto.ViewDestroy{ .view = ev.popup_view });
         };
     }
@@ -3566,7 +3591,7 @@ pub const WebFace = struct {
 
     /// Tab page hosting this face's pane — the OPENER page for tabs
     /// this face spawns (tree-style tab nesting).
-    fn ownerPage(self: *WebFace) ?*c.AdwTabPage {
+    pub fn ownerPage(self: *WebFace) ?*c.AdwTabPage {
         const pane = self.pane orelse return null;
         const win = self.ownerWindow() orelse return null;
         return @import("window.zig").tabPageForPane(win, pane);
@@ -4470,6 +4495,22 @@ fn closeTestLink(cl: *Client, peer: c_int) void {
     _ = c.close(cl.fd);
     _ = c.close(peer);
     cl.out.deinit();
+}
+
+test "a tab the engine opened can do what a tab can, an inspector cannot" {
+    const t = std.testing;
+    var popup: WebFace = .{ .allocator = t.allocator, .cl = &g_client, .widgets_dead = true, .attached = true, .popup_owned = true, .view_live = true };
+    var inspector: WebFace = .{ .allocator = t.allocator, .cl = &g_client, .widgets_dead = true, .attached = true, .view_live = true };
+    try t.expect(popup.isKept() and !inspector.isKept());
+    try t.expect(wf_cmds.canAct(&popup, .web_route_menu) and !wf_cmds.canAct(&inspector, .web_route_menu));
+    // In a private tab's identity it is as private.
+    popup.container = EPHEMERAL_CONTAINER_BASE;
+    try t.expect(popup.isPrivate() and !popup.isKept());
+    // Its helper went away: a tab of its own, which no script closes.
+    popup.keepPopup();
+    try t.expect(!popup.attached and !popup.popup_owned);
+    inspector.keepPopup();
+    try t.expect(inspector.attached);
 }
 
 test "a page popup's file choosers are watched, an inspector's are not" {

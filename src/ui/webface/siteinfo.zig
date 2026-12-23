@@ -180,7 +180,7 @@ pub fn refreshSiteInfo(self: *WebFace, open: bool) void {
     info.refresh(.{
         .origin = origin,
         .route = self.routeSpec(),
-        .route_movable = !self.attached,
+        .route_movable = !self.borrowed(),
         .tls = self.tlsState(),
         .blocking = self.net_enabled,
         .blocked = self.net_blocked,
@@ -232,7 +232,7 @@ pub fn updateSiteButton(self: *WebFace) void {
     const short = std.fmt.bufPrintSentinel(&sz, "{s}", .{route.shortLabel(&sbuf)}, 0) catch "Route";
     c.gtk_label_set_text(@ptrCast(self.route_text), short.ptr);
     var rtip: [webroute.MAX_TEXT + 128]u8 = undefined;
-    const rt = if (self.attached)
+    const rt = if (self.borrowed())
         std.fmt.bufPrintSentinel(&rtip, "Route: this view presents another page's browser and cannot change route.", .{}, 0) catch "Route"
     else if (desc.len != 0)
         std.fmt.bufPrintSentinel(&rtip, "Route: this tab browses {s}. Click to change it.", .{desc}, 0) catch "Route"
@@ -261,7 +261,7 @@ pub fn nextSiteReq(self: *WebFace) u32 {
 /// the page it presents (an observer's cookie frames are refused by
 /// the helper and would never be answered).
 pub fn siteDataUsable(self: *const WebFace) bool {
-    return self.view_live and !self.attached and self.cl.has(.sitedata);
+    return self.view_live and !self.borrowed() and self.cl.has(.sitedata);
 }
 
 /// Ask the helper what this site has stored. Silently does nothing

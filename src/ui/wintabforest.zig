@@ -446,18 +446,19 @@ pub fn newWebTabObserving(self: *Window, watch: *@import("webwatch.zig").Watch, 
 pub fn newWebTabForView(
     self: *Window,
     view: u32,
-    on: *@import("webface.zig").Client,
-    opener: ?*c.AdwTabPage,
-    how: @import("webface.zig").WebFace.PopupPresentation,
+    opener: *WebFace,
+    how: WebFace.PopupPresentation,
 ) !void {
-    self.forest_pending_parent = opener;
+    // A popup window has no other tab to nest it under.
+    self.forest_pending_parent = if (how == .tab) opener.ownerPage() else null;
     defer self.forest_pending_parent = null;
     const before = self.panes.items.len;
     try self.newShellTab("Web");
     if (self.panes.items.len <= before) return error.TabSpawnFailed;
     const pane = self.panes.items[self.panes.items.len - 1];
-    _ = @import("webface.zig").WebFace.attachPopupView(self.allocator, pane, view, on, how) catch |err| {
+    const face = WebFace.attachPopupView(self.allocator, pane, view, opener, how) catch |err| {
         logActionError("popup attach", err);
         return err;
     };
+    @import("winfaces.zig").accentTab(self, pane, face.container);
 }

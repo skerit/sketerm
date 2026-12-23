@@ -22,7 +22,7 @@ const freeToastPath = host_mod.freeToastPath;
 /// inspector cannot inspect itself, and a REMOTE page's inspector
 /// would open in a window on the remote host, where nobody sees it.
 pub fn devToolsRefusal(self: *const WebFace) ?[]const u8 {
-    if (self.attached or !self.view_live) return "";
+    if (self.borrowed() or !self.view_live) return "";
     if (!self.cl.has(.devtools)) return "This browser helper is too old for DevTools.";
     if (self.cl.isRemote()) return "DevTools is not available for a page running on another host: the engine would open it in a window there.";
     return null;
@@ -93,7 +93,7 @@ pub fn canPrintPdf(self: *const WebFace) bool {
 
 pub fn printRefusal(self: *const WebFace) ?[]const u8 {
     if (!self.view_live) return "This page is not loaded.";
-    if (self.attached) return "This view presents another page and cannot be printed from here.";
+    if (self.borrowed()) return "This view presents another page and cannot be printed from here.";
     if (!self.cl.has(.print_pdf)) return "This browser helper is too old to print to PDF.";
     if (self.cl.isRemote() and !self.cl.has(.print_pdf_staging))
         return "The browser helper on the remote host is too old to send a PDF to this computer (no print-pdf-staging capability).";

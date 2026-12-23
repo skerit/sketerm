@@ -98,7 +98,7 @@ fn failJob(self: *WebFace, why: []const u8) void {
 /// hand it the opener's watch is told here.
 pub fn syncUploadWatch(self: *WebFace) void {
     const cl = self.cl;
-    if (self.upload_watched or (self.attached and !self.popup_owned) or !self.view_live or !cl.hello_done or !cl.has(.upload)) return;
+    if (self.upload_watched or self.borrowed() or !self.view_live or !cl.hello_done or !cl.has(.upload)) return;
     cl.post(proto.UploadWatch{ .view = self.view, .enabled = 1 });
     self.upload_watched = true;
 }

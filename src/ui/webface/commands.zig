@@ -101,9 +101,9 @@ pub fn canAct(self: *const WebFace, action: input.Action) bool {
         .web_print_pdf => self.canPrintPdf(),
         .web_fill_password => self.view_live and self.url != null,
         // An inspector and an assistant's page cannot move.
-        .web_route_menu => !self.attached,
-        .web_route_direct => !self.attached and route != .direct,
-        .web_route_tor => !self.attached and route != .tor,
+        .web_route_menu => !self.borrowed(),
+        .web_route_direct => !self.borrowed() and route != .direct,
+        .web_route_tor => !self.borrowed() and route != .tor,
         else => true,
     };
 }
@@ -141,7 +141,7 @@ fn offered(self: *WebFace, cmd: Command) bool {
 /// that go to what they show.
 fn takesKeys(self: *WebFace, cmd: Command) bool {
     return switch (cmd) {
-        .address, .back, .forward, .reload, .reload_no_cache, .bookmark => !self.attached or self.popup_owned,
+        .address, .back, .forward, .reload, .reload_no_cache, .bookmark => !self.borrowed(),
         else => true,
     };
 }

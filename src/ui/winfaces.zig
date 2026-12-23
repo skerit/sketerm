@@ -141,9 +141,13 @@ pub fn newWebTabIn(self: *Window, url: ?[]const u8, container: u32, route: ?@imp
         logActionError("new_web_tab attach", err);
         return err;
     };
-    if (webface.containerColor(container)) |rgb| {
-        if (tabPageForPane(self, pane)) |page| self.setTabColor(page, rgb);
-    }
+    accentTab(self, pane, container);
+}
+
+/// Colour the tab of `pane` as its container.
+pub fn accentTab(self: *Window, pane: *Pane, container: u32) void {
+    const rgb = @import("webface.zig").containerColor(container) orelse return;
+    if (tabPageForPane(self, pane)) |page| self.setTabColor(page, rgb);
 }
 
 /// Open a web tab in a fresh throwaway incognito container.

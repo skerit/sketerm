@@ -20,10 +20,11 @@ const ctlsock = @import("ctlsock.zig");
 const rigwin = @import("rigwin.zig");
 
 /// Says in its title which document it is and how wide it is, in CSS
-/// pixels: zooming in makes that fewer. Its lower half is a link.
+/// pixels: zooming in makes that fewer. Its lower half is two links, the right one for a new tab.
 pub const PAGE = "<html><head><title>-</title></head><body style=\"margin:0;background:#20c020\"><script>" ++
     "function say(){document.title='keys '+location.pathname+' w'+innerWidth+'.'}addEventListener('resize',say);say()" ++
-    "</script><a href=\"/link\" style=\"position:fixed;left:0;right:0;bottom:0;height:50%\"></a></body></html>";
+    "</script><style>a{position:fixed;bottom:0;width:50%;height:50%}</style><a href=\"/link\" style=\"left:0\"></a>" ++
+    "<a href=\"/blank\" target=_blank style=\"right:0\"></a></body></html>";
 
 const WAIT_MS = 20_000;
 const FAIL_SHOT = "zig-out/smoke-e2e-webkeys.png";
@@ -173,16 +174,28 @@ const Rig = struct {
     /// Middle-click the link of the page at `path`, and wait for it to
     /// open behind that page as the last of `n`.
     fn openBehind(self: *Rig, n: usize, path: []const u8) ?Row {
-        const win = self.app.winById(self.win) orelse return null;
-        const x: f64 = @floatFromInt(@divTrunc(win.w, 2));
-        const y: f64 = @floatFromInt(@divTrunc(win.h * 4, 5));
-        self.app.clickEx(self.win, x, y, 2, 100, 1) catch return null;
+        self.click(40, 2);
         _ = self.wait(n, path, 0) orelse return null;
         const deadline = clock.nowMs() + WAIT_MS;
         while (clock.nowMs() < deadline) : (self.pump(150)) {
             for (self.rows()) |row| if (row.at("/link")) return row;
         }
         return null;
+    }
+
+    /// Click the page's link for a new tab, and wait for it in front.
+    fn openInFront(self: *Rig, n: usize) ?Row {
+        self.click(85, 1);
+        return self.wait(n, "/blank", 0);
+    }
+
+    /// Click low in the page, at `percent` of the window's width; the tree
+    /// sidebar has less than 40 of them.
+    fn click(self: *Rig, percent: i32, button: u32) void {
+        const win = self.app.winById(self.win) orelse return;
+        const x: f64 = @floatFromInt(@divTrunc(win.w * percent, 100));
+        const y: f64 = @floatFromInt(@divTrunc(win.h * 4, 5));
+        self.app.clickEx(self.win, x, y, button, 100, 1) catch |err| std.debug.print("smoke-e2e web keys: a click: {s}\n", .{@errorName(err)});
     }
 
     /// Type an address where the keyboard is, and go there.
@@ -252,6 +265,9 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     if (!secret.private) return "the link of an incognito tab opened outside it";
     _ = rig.after("ctrl+Tab", 4, "/link") orelse return "Ctrl+Tab did not go to the incognito link's tab";
     _ = rig.after("ctrl+w", 3, "/secret") orelse return "Ctrl+W did not close the incognito link's tab";
+    const blank_link = rig.openInFront(4) orelse return "a link for a new tab did not open one in front, with the keyboard";
+    if (!blank_link.private) return "the new tab a link of an incognito tab opened is outside it";
+    _ = rig.after("ctrl+w", 3, "/secret") orelse return "Ctrl+W did not close the new tab of the incognito link";
     _ = rig.after("ctrl+Tab", 3, "/two") orelse return "Ctrl+Tab did not go round from the last tab to the first page";
     _ = rig.after("ctrl+shift+Tab", 3, "/secret") orelse return "Ctrl+Shift+Tab did not go back to the last tab";
     _ = rig.after("ctrl+w", 2, "/two") orelse return "Ctrl+W did not close the incognito tab";

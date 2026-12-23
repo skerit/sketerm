@@ -72,7 +72,7 @@ pub const AxJob = struct {
 /// stream. Safe against an old helper: an unknown `a11y_enable`
 /// frame is skipped by the reader, so nothing ever answers.
 pub fn ensureA11y(self: *WebFace) void {
-    if (self.attached or self.widgets_dead) return;
+    if (self.borrowed() or self.widgets_dead) return;
     // A forced-off override needs no probe and no worker at all.
     if (a11ydetect.override()) |o| {
         if (!o.enabled()) return;
