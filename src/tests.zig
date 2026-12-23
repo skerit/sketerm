@@ -398,6 +398,7 @@ comptime {
     _ = @import("mux/jobs/search.zig");
     _ = @import("mux/jobs/trash.zig");
     _ = @import("mux/jobs/tree.zig");
+    _ = @import("mux/jobs/treefiles.zig");
     _ = @import("mux/crosscopy.zig");
     _ = @import("mux/mediameta.zig");
     _ = @import("mux/mediameta_test.zig");
@@ -564,6 +565,7 @@ comptime {
     _ = @import("editor/project.zig");
     _ = @import("editor/gitdiff.zig");
     _ = @import("editor/psearch.zig");
+    _ = @import("editor/quickopen.zig");
     _ = @import("editor/syntax.zig");
     _ = @import("editor/markdown.zig");
     _ = @import("editor/outline.zig");

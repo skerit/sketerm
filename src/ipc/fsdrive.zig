@@ -1556,6 +1556,14 @@ pub const Fs = struct {
         return self.startJob("git_diff", .{ .path = path });
     }
 
+    /// The files somebody works on below `root` (`mux/jobs/treefiles.zig`):
+    /// "files" events whose `text` holds paths below it, one per line.
+    /// `done` says whether the list was cut (`truncated`). A daemon from
+    /// before this verb answers "unknown fs job op".
+    pub fn startTreeFiles(self: *Fs, root: []const u8) Error!u64 {
+        return self.startJob("tree_files", .{ .path = root });
+    }
+
     /// Everything a gutter needs about one file. `repo == false` means
     /// UNKNOWN (no repository, or no git on that host) — not "clean".
     pub const GitDiffResult = struct {

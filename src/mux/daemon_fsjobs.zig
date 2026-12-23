@@ -321,7 +321,7 @@ fn restartFsJobFromJournal(self: *Daemon, cl: *Client, existing: *FsJob, r: FsOp
 /// with the requesting client. They report a view's decoration, not
 /// a mutation worth recovering.
 pub fn ephemeralOp(op: FsJob.Op) bool {
-    return FsJob.producesAsset(op) or op == .dir_size or op == .media_meta or op == .git_status or op == .diff or op == .git_diff or op == .disk_usage;
+    return FsJob.producesAsset(op) or op == .dir_size or op == .media_meta or op == .git_status or op == .diff or op == .git_diff or op == .disk_usage or op == .tree_files;
 }
 
 /// Recursive-permission arguments; -1 keeps the current owner or
@@ -1594,7 +1594,8 @@ pub fn fsJobLine(self: *Daemon, job: *FsJob, line: []const u8) void {
     }
     if (std.mem.eql(u8, e.ev, "match") or std.mem.eql(u8, e.ev, "unmatch") or
         std.mem.eql(u8, e.ev, "resync") or std.mem.eql(u8, e.ev, "ready") or
-        std.mem.eql(u8, e.ev, "reject") or std.mem.eql(u8, e.ev, "line"))
+        std.mem.eql(u8, e.ev, "reject") or std.mem.eql(u8, e.ev, "line") or
+        std.mem.eql(u8, e.ev, "files"))
     {
         // Streaming query events: forwarded verbatim toward the
         // owner (never stored -- the stream IS the result). `ready`
@@ -1602,7 +1603,8 @@ pub fn fsJobLine(self: *Daemon, job: *FsJob, line: []const u8) void {
         // its bounds is newly hit; `reject` is one output line a
         // panelize command produced that was not a usable path;
         // `line` is one diff line (the diff viewer's whole payload —
-        // swallowing it here left the verb silently empty).
+        // swallowing it here left the verb silently empty); `files`
+        // is a batch of names from tree_files.
         if (std.mem.eql(u8, e.ev, "match")) job.matches += 1;
         if (job.owner) |owner| {
             if (!owner.dead) owner.queueJson(.fs_job, .{

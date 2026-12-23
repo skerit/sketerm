@@ -4537,6 +4537,22 @@ fn copyInto(dst: []u8, len: *usize, src: []const u8) void {
     @memcpy(dst[0..len.*], src[0..len.*]);
 }
 
+/// Run `tree_files` on `root` and compare the names it sends.
+fn expectNames(fs: *fsdrive.Fs, root: []const u8, want: []const u8) void {
+    const job = fs.startTreeFiles(root) catch failErr("tree_files refused", fs.lastErr());
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    while (true) {
+        var e = (fs.waitJobEvent(job, 20_000) catch null) orelse fail("tree_files never ended");
+        defer e.deinit();
+        if (std.mem.eql(u8, e.ev, "files")) w.writeAll(e.text) catch fail("tree_files sent too many names");
+        if (!e.terminal()) continue;
+        if (!std.mem.eql(u8, e.ev, "done")) failErr("tree_files failed", e.message);
+        break;
+    }
+    if (!std.mem.eql(u8, w.buffered(), want)) failErr("tree_files names", w.buffered());
+}
+
 fn collectStream(fs: *fsdrive.Fs, job: u64, want_name: []const u8, timeout_ms: i64) StreamOutcome {
     var out = StreamOutcome{ .outcome = .{} };
     var waited: i64 = 0;
@@ -4847,6 +4863,33 @@ fn jobVerbStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime ta
             if (have_git and lr.repo) fail("git_diff called a plain directory a repository");
             if (lr.runs.len != 0) fail("git_diff produced runs outside a repository");
         }
+    }
+
+    // ── tree_files (the editor's quick file picker) ───────────
+    {
+        const root = std.fmt.bufPrint(&pb[0], "{s}/names", .{dir}) catch unreachable;
+        const sub = std.fmt.bufPrint(&pb[1], "{s}/src", .{root}) catch unreachable;
+        const skipped = std.fmt.bufPrint(&pb[2], "{s}/node_modules", .{root}) catch unreachable;
+        const ignored = std.fmt.bufPrint(&pb[3], "{s}/build", .{root}) catch unreachable;
+        for ([_][]const u8{ root, sub, skipped, ignored }) |d| mkdirAt(d);
+        touch(root, "b.txt", "b");
+        touch(root, "A name.txt", "a");
+        touch(sub, "main.txt", "m");
+        touch(sub, "gone.txt", "g");
+        touch(skipped, "x.js", "x");
+        touch(ignored, "out.txt", "o");
+        expectNames(&fs, root, "A name.txt\nb.txt\nbuild/out.txt\nsrc/gone.txt\nsrc/main.txt\n");
+        if (haveTool("git")) {
+            touch(root, ".gitignore", "build\n");
+            runIn(root, "git init -q . && git add -A && rm src/gone.txt");
+            touch(sub, "new.txt", "n");
+            expectNames(&fs, root, ".gitignore\nA name.txt\nb.txt\nnode_modules/x.js\nsrc/main.txt\nsrc/new.txt\n");
+            // What git ignores as a whole is still somebody's folder.
+            expectNames(&fs, ignored, "out.txt\n");
+        }
+        const file = std.fmt.bufPrint(&pb[4], "{s}/b.txt", .{root}) catch unreachable;
+        const job = fs.startTreeFiles(file) catch failErr("tree_files refused", fs.lastErr());
+        if (collectStream(&fs, job, "", 20_000).outcome.is("done")) fail("tree_files listed a file");
     }
 
     // ── diff ──────────────────────────────────────────────────

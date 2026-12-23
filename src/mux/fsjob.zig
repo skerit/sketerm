@@ -34,6 +34,7 @@ const preview = @import("jobs/preview.zig");
 const search = @import("jobs/search.zig");
 const trash = @import("jobs/trash.zig");
 const tree = @import("jobs/tree.zig");
+const treefiles = @import("jobs/treefiles.zig");
 
 const nowMs = @import("../util/clock.zig").nowMs;
 
@@ -77,6 +78,8 @@ pub const Op = enum {
     /// from each entry's tags xattr -- so tags set by another client or
     /// carried over by a copy are found too, not just indexed ones.
     tag_find,
+    /// The names of the files below a folder that somebody works on.
+    tree_files,
 };
 
 /// The staged partial a copy writes beside its destination, and the
@@ -523,6 +526,7 @@ pub fn serve(allocator: std.mem.Allocator) u8 {
         .media_meta => media.runMediaMeta(&job),
         .git_status => git.runGitStatus(&job),
         .git_diff => git.runGitDiff(&job),
+        .tree_files => treefiles.run(&job),
         .diff => filetools.runDiff(&job),
         .split => filetools.runSplit(&job),
         .combine => filetools.runCombine(&job),
