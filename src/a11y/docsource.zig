@@ -84,6 +84,14 @@ pub const DocSource = struct {
     pub fn source(self: *DocSource) atspi.Source {
         return .{ .ctx = @ptrCast(self), .vtable = &vtable };
     }
+
+    /// The owner is going away while the canvas may live on (GTK keeps a widget whose event is being handled).
+    pub fn sever(self: *DocSource) void {
+        const area = self.area orelse return;
+        self.area = null;
+        atspi.sever(area);
+        _ = c.g_signal_handlers_disconnect_matched(@ptrCast(area), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, @ptrCast(self));
+    }
 };
 
 /// Create an editor canvas: a SketermEditArea (role TEXT_BOX, editable,

@@ -1856,6 +1856,22 @@ pub const EditorView = struct {
         if (self.lsp) |m| m.unparentPopups();
     }
 
+    /// The standalone window is being destroyed. Its widgets are gone but for the canvas, when anybody still
+    /// holds it: the input method does, and so does GTK while it handles the key that closed the window, and then
+    /// lets go of it after this view was freed.
+    pub fn windowGone(self: *EditorView) void {
+        const area_alive = !self.widgets_dead;
+        self.sever(!area_alive);
+        self.widgets_dead = true;
+        self.stopBlink();
+        self.stopScrollbarSync();
+        editorjournal.stopTimer(self);
+        editorfind.stopTimer(self);
+        self.stopNoteExpiry();
+        if (area_alive) if (self.lsp) |m| m.unparentPopups();
+        self.detachIm();
+    }
+
     /// The GLArea can die without detachEditor running (whole-window
     /// teardown). Nothing here has to beat the widget's finalize any
     /// more — ImHost owns a reference to its client widget, so a
@@ -1955,6 +1971,7 @@ pub const EditorView = struct {
             self.callbacks_severed = true;
             return;
         }
+        self.a11y_src.sever();
         const area_widget: *c.GtkWidget = @ptrCast(self.area);
         const disconnected = c.g_signal_handlers_disconnect_matched(
             @ptrCast(self.area),

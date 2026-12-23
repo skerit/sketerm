@@ -394,11 +394,7 @@ pub const EditorWindow = struct {
         self.destroyed = true;
         self.view.on_changed = null;
         self.settings.close();
-        // The window's widgets are being finalized: the view's area
-        // signals go with them and its unrealize has run, so record the
-        // sever now rather than at the qdata finalize below.
-        self.view.sever(true);
-        self.view.widgets_dead = true;
+        self.view.windowGone();
         if (self.goto_timer != 0) {
             _ = c.g_source_remove(self.goto_timer);
             self.goto_timer = 0;
