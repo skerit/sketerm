@@ -11,9 +11,9 @@
 //! The rules are CommonMark's with tables and strikethrough, and
 //! deliberately not its corners: a line that is only a custom tag
 //! (`<handoff>`) does not swallow the Markdown after it, a fence in a
-//! list survives lines indented less than the list, and one `-` or `=`
-//! below a paragraph is not a heading yet, or every list would flash as
-//! one while it is typed.
+//! list survives lines indented less than the list, a rule right below a
+//! long paragraph is a rule, and one `-` or `=` below any paragraph is
+//! not a heading yet, or every list would flash as one while it is typed.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -63,7 +63,8 @@ const Block = enum(u8) { none, para, fence, html, meta, table_head, table };
 /// What the lines above leave open.
 pub const State = extern struct {
     block: Block = .none,
-    /// Fence: its character and length. HTML: how the block ends.
+    /// Fence: its character and length. HTML: how the block ends, in `b`.
+    /// Paragraph: `a` is 1 once it is too long to be a heading's text.
     a: u8 = 0,
     b: u8 = 0,
     /// Open containers, outermost first: a quote, or the columns a list
@@ -174,6 +175,9 @@ fn runLen(t: []const u8, ch: u8) usize {
     while (n < t.len and t[n] == ch) n += 1;
     return n;
 }
+
+/// A line longer than this is no heading, whatever is drawn below it.
+const TITLE_MAX = 120;
 
 /// How an HTML block ends, `State.b`.
 const HtmlEnd = enum(u8) { raw = 1, comment, pi, decl, cdata, block, custom };
@@ -327,7 +331,7 @@ fn scanLine(before: State, t: []const u8, next: ?[]const u8, first: bool) Info {
                 }
             },
             '=', '-', '_', '*', '+' => |ch| {
-                if ((ch == '=' or ch == '-') and para) {
+                if ((ch == '=' or ch == '-') and para and before.a == 0) {
                     const n = runLen(rest, ch);
                     if (n >= 2 and isBlank(rest[n..])) {
                         info.class.level = if (ch == '=') 1 else 2;
@@ -385,7 +389,11 @@ fn scanLine(before: State, t: []const u8, next: ?[]const u8, first: bool) Info {
     }
     info.class.cont = para;
     // An empty list item holds no paragraph yet.
-    if (info.content < t.len) st.block = .para;
+    if (info.content < t.len) {
+        st.block = .para;
+        st.a = if (para) before.a else 0;
+        if (t.len - info.content > TITLE_MAX) st.a = 1;
+    }
     return info.as(.text, st);
 }
 
@@ -1444,6 +1452,8 @@ test "markdown: what each line is" {
     try expectTags("| a | b |\n|---|:-:|\n| 1 | 2 |\n\nx | y", &.{ .table_head, .table_delim, .table_row, .blank, .text });
     try expectTags("---\ntitle: x\n---\nbody", &.{ .meta, .meta, .meta, .text });
     try expectTags("---\n\nbody", &.{ .rule, .blank, .text });
+    // A rule that closes a long paragraph makes no heading of it.
+    try expectTags(&@as([140:'\n']u8, @splat('w')) ++ "\n---\nx", &.{ .text, .rule, .text });
     // Not a heading while the first item of a list is being typed.
     try expectTags("text\n-\n- a", &.{ .text, .text, .text });
     // A paragraph in a list, code in it by indentation, and the list's end.

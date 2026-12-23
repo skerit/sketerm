@@ -128,12 +128,22 @@ version suffixes accepted), then a first-line signature (`<?xml`,
 `diff --git`). Nothing matched is plain text.
 
 With a Tree-sitter grammar (highlighting, tree brackets, tree folds, the
-tree-based outline): Zig, C, C++ (and CUDA), JSON/JSONC, Markdown,
-Python, Rust, JavaScript/JSX, TypeScript, TSX, Shell (bash/sh/zsh),
+tree-based outline): Zig, C, C++ (and CUDA), JSON/JSONC, Python, Rust, JavaScript/JSX, TypeScript, TSX, Shell (bash/sh/zsh),
 Go, HTML, CSS, TOML, YAML, Lua, Makefile, Java, Diff/patch, XML (and
 SVG, plists, MSBuild files) and Dockerfile. `src/editor/grammars.zig`
 pins each grammar's upstream commit and archive checksum; the build
 downloads them on first use (`vendor/tree-sitter/PROVENANCE.txt`).
+
+Markdown has a reader of its own (`src/editor/markdown.zig`): headings,
+bold, italic, code, lists and tasks, tables, quotes, links, front matter,
+HTML and custom tags, and the code in fenced blocks in the language the
+fence names. It folds headings, fences, lists, quotes, tables, HTML and
+`<tag>` ... `</tag>` pairs that stand on lines of their own. It leaves
+CommonMark in four places, on purpose: a line that is only a custom tag
+does not stop the Markdown below it, `---` right under a line of more than
+120 characters is a rule and not a heading, a single `-` or `=` under a
+paragraph is not a heading yet, and a fence in a list is not ended by a
+line indented too little.
 
 Without a grammar (comment toggling, string-aware brackets, bracket or
 indentation folds, the LSP `languageId`): Objective-C/C++, SCSS, Less,
