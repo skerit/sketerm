@@ -24284,3 +24284,107 @@ is `zig fmt`-clean under 0.16.
   (`ocr.Options.back`), which is what failed smoke-e2e's Batch Rename.
 - Packaging: the minimums are what the code calls: GTK 4.16, libadwaita 1.5, GLib 2.80. The
   installer accepted older ones and the build then failed instead of falling back to the daemon.
+
+## 2026-12-23: a tab in the file manager is a folder, and its commands are one list
+
+- `sketerm files` had two rows of tabs: its folders, and the window's own row, whose "+" opened a
+  second browser. "+", Ctrl+Shift+T, Ctrl+Tab and Alt+1..9 are about the folders now. Their row
+  shows from the second one on, the window's row only while a terminal is open beside them.
+- `src/filebrowser/commands.zig` is the one list the menu bar, the context menus, the key handler,
+  the palette and Keyboard Shortcuts read; a row that cannot act is greyed out. New keys: Ctrl+T,
+  Ctrl+W, Ctrl+N, Ctrl+Shift+N, Ctrl+H, Ctrl+R, Alt+Home, Alt+Return, F9 and Ctrl+1 to Ctrl+4.
+  `zig build smoke-files` drives the file manager.
+- Closing the first window of the file manager or the browser ended the others with it. Another
+  window takes over its role now, and closing the last folder or page closes the window instead of
+  leaving a shell nobody asked for.
+- The keyboard goes to what the pane shows (`Pane.focusFace`). Switching tabs, splitting and closing
+  aimed at the terminal, also under a file browser or a page: a hidden widget takes no focus, so no
+  key did anything until a click.
+- Browser in a container: Chromium keeps its shared memory in /dev/shm, which Docker gives 64 MB,
+  and a page of large pictures needs up to 595. The helper sees a small one and uses the temporary
+  directory. It reaches containers with the next headless release; until then `--shm-size=1g`.
+- Key labels start with Ctrl everywhere (Ctrl+Shift+T), where GTK writes Shift first.
+- The location bar names another computer once, in colour, and starts the path at "/"; the name used
+  to be the path's first segment too, cut off when the path scrolled. The bar, the tabs, the title
+  and the sidebar leave out how it is reached (`hosts.placeLabel`).
+
+## 2026-12-23: the command palette starts with what you are looking at
+
+- Ctrl+Shift+P lists the commands for what the pane shows: its terminal, a file browser, a web
+  page, an editor or a panel. In `src/ui/commandcat.zig` every row says what has to be in front and
+  in which application (`sketerm`, `sketerm files`, `sketerm web`) it exists. A command with
+  nothing to act on is left out (`Pane.canAct`, which also greys the pane's menu). The list has
+  headings, with the four commands used last on top; typing ranks the whole list, as before.
+  What ends or throws away something is not remembered (`commandcat.used`), or Ctrl+Shift+P and
+  Enter would close one more tab. No match says "Nothing matches".
+- A file browser adds its own commands, its bookmarks and, in `sketerm files`, its folder tabs.
+  "folder" found only web bookmarks there.
+- The palette's key also works from the terminal's search bar, the address bar and a panel: the
+  window answers it when nothing else did (`palette.addKey`). The address bar offers the same
+  commands, and its list grows with its rows: a popover on an entry keeps its first size without
+  `gtk_popover_present`.
+- GTK 4.24 crash: a text field that is gone before the compositor answered GTK's first request for
+  a text input stays the current one, and the next keyboard enter reads freed memory. "tab" and
+  Enter typed right after Ctrl+Shift+P ended 13 of 20 fresh file managers. `ImHost` makes GTK ask
+  at the first attach; 0 of 20 ended since.
+- A face that ends (`Pane.dropFace`) leaves the one in front alone, or gives the keyboard to the
+  terminal it uncovers. Closing a panel behind a file browser put the shell above it. Pickers and
+  Set Pane Title hang on the pane now, not on its terminal, which a file browser or a page hides.
+- `smoke-files` types into the palette without waiting for it to show, over a panel too, checks
+  where the keyboard ends up, and closes a window from the palette in it. `smoke-e2e` opens and
+  closes tabs the same way.
+
+## 2026-12-23: Computers and Sessions
+
+- **Computers and Sessions** (`docs/computers.md`, Ctrl+Shift+Y): one window with every computer
+  sketerm works with, its load, memory and disk, and the sessions on it by the names their person
+  knows, what waits for them first. It remembers them (`~/.local/state/sketerm/machines.json`), so
+  what a restart ended can be started again: a shell of the same name in the same folder, with an
+  assistant's command typed and not run. It takes the place of the Session Overview.
+  `sketerm mux list --all [--json]` prints the same.
+  - `src/machines/` is the GTK-free model, `ui/machinewatch.zig` asks and remembers,
+    `ui/machineswin.zig` shows, `ui/sessionopen.zig` opens. Computers are asked only while the
+    window is open, or every `computer_check_minutes` (default 0), because each time is a login.
+  - Not on master yet, but in `docs/computers.md` already: the daemon telling the line that was
+    typed and the assistant's conversation, and listing the whole computer over the connection of
+    an open session, which saves that login (branch `wip/facts`). Until then Start Again types
+    `claude --continue` for an assistant and nothing for another program.
+  - What ended stays offered for 60 days after a restart and 7 days after its window closed.
+    Closing a tab takes its session off the list; closing a window does not, since a logout
+    closes every window first.
+- Daemon: the list reply tells per session the program in front, the user's title, what it was
+  started with and since when, and its assistant; and for the computer the load, memory, disk,
+  system and start time (`docs/internals/mux.md`).
+- A session made anew under its old name starts in the folder it had, on other computers too
+  (`muxtabs.FreshShell`); a layout used to bring it back in the home folder.
+- Menus: an item that closes the window its menu is in crashed the program a moment later: GTK
+  leaves a popover on a parent that is gone (`classicmenu.onParentGone`).
+- With a GTK theme in place of libadwaita's stylesheet, the classes accent, success, warning and
+  error had no colour (`adwstyle.zig`).
+- Git badges: `git status` and `git diff` take `.git/index.lock` to refresh the index, and a badge
+  job is killed when its folder changes meanwhile, so the file browser could leave a lock that
+  stopped the user's next commit. Both run without it now (`GIT_OPTIONAL_LOCKS=0`; a diff only
+  listens to `diff.autoRefreshIndex=false`), and so does a git in the status line that
+  `sketerm mcp statusline` runs. smoke-fs watches the index file's inode.
+- `mux-portable` did not build since the container fix: `util/userns.zig` reached outside its
+  module for the C bindings.
+- The Welcome Tour says what closing a window really ends, and has a page about this window.
+- A result of the editor's project search opens at its match. It landed one line low and one column
+  far, and further off after a letter of more than one byte (`editorview.Place` says what a column
+  counts).
+
+## 2026-12-23: the file manager's end-to-end checks ask the window where things are
+
+- `sketerm files` with one open folder shows no row of tabs, so everything sits about 37 px higher,
+  and stages with fixed heights clicked beside their target or read the wrong rows. `browser-rows`
+  now also reports the folder shown, the box of each row's name, the tiles of the icon view and the
+  place of the Information and transfers buttons, the filter entry and a folder tab
+  (`colview.Controls`). `smoke/filespane.zig` is the one helper on top of it: it finds a row or a
+  control, and reads the name off the picture inside the name's own box.
+- Inline rename opens a second folder before it closes one by its tab. The batch rename's count is
+  asked for (`browser-places`): it is a toast of four seconds, which one slow OCR pass outlives.
+- smoke-atspi asks the pane which folder is left after Close Other Tabs: the last one has no tab.
+  smoke-tree waits until the rows have followed the scroll offset.
+- `SKETERM_SMOKE_E2E_PROJECT_ONLY` runs the editor's project stages alone. On a busy machine the
+  second half of a double click took the keyboard back from the editor, and a marker sent over the
+  socket overtook the F7 sent over the seat. One click, and both keys on the seat.
