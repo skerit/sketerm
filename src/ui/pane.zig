@@ -619,6 +619,56 @@ pub const Pane = struct {
         if (ictx.shortcut_sink) |f| f(ictx.shortcut_ctx, action);
     }
 
+    /// Whether `action` has something to act on in this pane now. The
+    /// pane's menu greys out the rows that have not and the palette
+    /// leaves them out; what asks nothing of a pane always has.
+    pub fn canAct(self: *Pane, action: Action) bool {
+        const screen = self.terminal.screen;
+        const remote = self.terminal.remote;
+        const front = self.faces.raised();
+        return switch (action) {
+            // hasContent, not isActive: a bare left click leaves an
+            // active selection with nothing in it.
+            .copy_selection => if (self.webFaceVisible()) self.pageCanAct(action) else screen.selection.hasContent(),
+            .paste_clipboard => !self.webFaceVisible() or self.pageCanAct(action),
+            .search_open => front == null or front.?.search != null,
+            .font_inc, .font_dec => front == null or front.?.zoom != null,
+            .font_reset => if (self.webFaceVisible()) self.pageCanAct(action) else front == null or front.?.zoom != null,
+            .copy_command_output, .select_command_output => screen.lastCommandOutputAvailable(),
+            .clear_scrollback => screen.scrollbackCount() > 0,
+            .scrollback_top, .scrollback_page_up => screen.clampedViewOffset() < screen.viewableScrollback(),
+            .scrollback_bottom, .scrollback_page_down => screen.clampedViewOffset() > 0,
+            .prompt_prev, .prompt_next => screen.prompt_marks_len > 0,
+            // A session that ends with its pane has nothing to detach.
+            .mux_detach, .mux_rename, .mux_kill => if (remote) |r| !r.ephemeral else false,
+            .upload_file, .download_file => if (remote) |r| r.host != null else false,
+            .set_peer_subject => self.terminal.sessionPeer() != null,
+            .record_session => !self.terminal.recording,
+            .record_session_stop => self.terminal.recording,
+            .toggle_browser_face => self.hasBrowserFace(),
+            .toggle_editor_face => self.hasEditorFace(),
+            .toggle_web_face => self.hasWebFace(),
+            .toggle_panel_face => self.hasPanelFace(),
+            .web_hints,
+            .web_reader,
+            .web_devtools,
+            .web_print_pdf,
+            .web_fill_password,
+            .web_site_info,
+            .web_route_menu,
+            .web_route_direct,
+            .web_route_tor,
+            => self.pageCanAct(action),
+            else => true,
+        };
+    }
+
+    /// `canAct` for the pane's web page; false when it has none.
+    fn pageCanAct(self: *Pane, action: Action) bool {
+        const page = @import("webface.zig").WebFace.fromPane(self) orelse return false;
+        return page.canAct(action);
+    }
+
     /// Wired into input.zig's `context_menu`: the Menu key / Shift+F10
     /// path. Pops the SAME popover a right-click does, anchored at the
     /// caret, and runs the same pre-popup hook — so link rows, session
@@ -2369,47 +2419,9 @@ fn paneMenuPrePopup(ctx: ?*anyopaque, group: *c.GSimpleActionGroup, x: f64, y: f
     // row against A.
     _ = c.gtk_widget_grab_focus(@ptrCast(self.surface.area));
 
-    // "Copy" and "Select Command Output" / "Copy Command Output" grey
-    // out rather than silently doing nothing. Copy reads the SAME
-    // selection model the mouse drives (word / line / rectangular all
-    // set `selection.mode`), so there is no second notion of "what is
-    // selected" here.
-    // hasContent, not isActive: a bare left click leaves an active
-    // but empty selection, which would keep Copy sensitive and
-    // copying nothing.
-    menu.setEnabled(group, .copy_selection, screen.selection.hasContent());
-    const output_avail = screen.lastCommandOutputAvailable();
-    menu.setEnabled(group, .copy_command_output, output_avail);
-    menu.setEnabled(group, .select_command_output, output_avail);
-    // Nothing in the ring → nothing to clear, and Select All would
-    // produce the same selection as selecting the screen.
-    menu.setEnabled(group, .clear_scrollback, screen.scrollbackCount() > 0);
-
-    // The Session submenu splits into two independent conditions:
-    //   - detach / rename / kill make sense on any DURABLE session
-    //     (one that survives the pane closing). A plain local shell
-    //     tab is GUI-owned and ephemeral, so they are meaningless.
-    //   - upload / download only make sense when the PTY lives on
-    //     ANOTHER machine (SSH / UDP host); file transfer to a local
-    //     session is pointless.
-    // menu.zig hides each group's rows (and the submenu shell) when
-    // its representative action is left disabled.
-    const is_durable = if (self.terminal.remote) |r| !r.ephemeral else false;
-    const is_host_remote = if (self.terminal.remote) |r| r.host != null else false;
-    for ([_]Action{ .mux_detach, .mux_rename, .mux_kill }) |a| menu.setEnabled(group, a, is_durable);
-    // "Set Subject…" needs a peer running in this session.
-    menu.setEnabled(group, .set_peer_subject, self.terminal.sessionPeer() != null);
-    for ([_]Action{ .upload_file, .download_file }) |a| menu.setEnabled(group, a, is_host_remote);
-
-    // Recording rows: exactly one of the start/stop pair shows,
-    // tracking the session's asciicast recording state.
-    menu.setEnabled(group, .record_session, !self.terminal.recording);
-    menu.setEnabled(group, .record_session_stop, self.terminal.recording);
-
-    // "Return to Browser": only while the pane carries a web face the
-    // user has swapped away — the browser toolbar with every other way
-    // back is invisible in exactly that state.
-    menu.setEnabled(group, .toggle_web_face, self.hasWebFace() and !self.webFaceVisible());
+    // menu.zig hides the rows of a session group, and its submenu, when
+    // the action that stands for the group is left disabled.
+    for (std.enums.values(Action)) |a| menu.setEnabled(group, a, self.canAct(a));
 
     // Free any URI captured from a previous popup.
     if (self.menu_link_uri) |old| {

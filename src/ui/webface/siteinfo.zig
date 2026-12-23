@@ -102,7 +102,7 @@ pub fn appendRouteRows(self: *WebFace, root: *classicmenu.Root, menu: classicmen
             const z = std.fmt.bufPrintSentinel(&lbuf, "{s}...", .{choice.label()}, 0) catch break :blk choice.label();
             break :blk z.ptr;
         } else choice.label();
-        menu.checkEnabled(label, choice == current, !self.attached, &onRouteRow, rc);
+        menu.checkEnabled(label, choice == current, self.canAct(.web_route_menu), &onRouteRow, rc);
     }
 }
 

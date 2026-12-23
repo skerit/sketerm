@@ -3,6 +3,7 @@
 //! taking `*WebFace`, re-exported from `WebFace` by name.
 
 const std = @import("std");
+const Action = @import("../action.zig").Action;
 const appmenu = @import("../appmenu.zig");
 const c = @import("../../c.zig").c;
 const cast = @import("../../util/cast.zig");
@@ -177,26 +178,34 @@ pub fn freeContainerRowCtx(user: ?*anyopaque) callconv(.c) void {
     ctx.allocator.destroy(ctx);
 }
 
+/// Whether `action` has something to act on in this page now: the
+/// page's menus and the pane that shows it both ask here.
+pub fn canAct(self: *const WebFace, action: Action) bool {
+    const route = webroute.Choice.fromKind(self.routeSpec().kind);
+    return switch (action) {
+        .copy_selection, .paste_clipboard => self.view_live and self.cl.has(.clipboard),
+        .font_reset => self.zoom_x100 != 0,
+        .web_hints => self.view_live,
+        .web_reader => self.view_live or self.reader_active,
+        .web_devtools => self.devToolsRefusal() == null,
+        .web_print_pdf => self.canPrintPdf(),
+        .web_fill_password => self.view_live and self.url != null,
+        // An inspector and an assistant's page cannot move.
+        .web_route_menu => !self.attached,
+        .web_route_direct => !self.attached and route != .direct,
+        .web_route_tor => !self.attached and route != .tor,
+        else => true,
+    };
+}
+
 /// The tools section both menus share, judged against the tab's OWN
 /// helper. A helper too old for a verb greys the row out rather than
 /// hiding it: what a browser pane CAN do stays visible.
 pub fn appendToolRows(self: *WebFace, m: classicmenu.Menu, ctx: *MenuCtx) void {
     const tools = m.section();
-    tools.itemIconEnabled("Print to PDF…", .{ .name = "document-print-symbolic" }, self.canPrintPdf(), &onMenuPrintPdf, ctx);
-    tools.itemIconEnabled(
-        "Open DevTools",
-        .{ .name = "applications-engineering-symbolic" },
-        self.devToolsRefusal() == null,
-        &onMenuDevTools,
-        ctx,
-    );
-    tools.itemIconEnabled(
-        "Fill Password…",
-        .{ .name = "dialog-password-symbolic" },
-        self.view_live and ctx.page != null,
-        &onMenuFillPassword,
-        ctx,
-    );
+    tools.itemIconEnabled("Print to PDF…", .{ .name = "document-print-symbolic" }, self.canAct(.web_print_pdf), &onMenuPrintPdf, ctx);
+    tools.itemIconEnabled("Open DevTools", .{ .name = "applications-engineering-symbolic" }, self.canAct(.web_devtools), &onMenuDevTools, ctx);
+    tools.itemIconEnabled("Fill Password…", .{ .name = "dialog-password-symbolic" }, self.canAct(.web_fill_password), &onMenuFillPassword, ctx);
 }
 
 /// The container rows both menus share: a new tab in a container,
@@ -513,7 +522,7 @@ pub fn showBurgerMenu(self: *WebFace, anchor: *c.GtkWidget) void {
     view.itemIcon("Find in Page…", .{ .name = "edit-find-symbolic" }, &onMenuFind, ctx);
     view.itemIcon("Zoom In", .{ .name = "zoom-in-symbolic" }, &onMenuZoomIn, ctx);
     view.itemIcon("Zoom Out", .{ .name = "zoom-out-symbolic" }, &onMenuZoomOut, ctx);
-    view.itemIconEnabled("Reset Zoom", .{ .name = "zoom-original-symbolic" }, self.zoom_x100 != 0, &onMenuZoomReset, ctx);
+    view.itemIconEnabled("Reset Zoom", .{ .name = "zoom-original-symbolic" }, self.canAct(.font_reset), &onMenuZoomReset, ctx);
     view.check("Reader View", self.reader_active, &onMenuReader, ctx);
 
     const page = m.section();

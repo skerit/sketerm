@@ -3550,6 +3550,7 @@ pub const WebFace = struct {
     pub const MenuCtx = wf_page.MenuCtx;
     pub const freeMenuCtx = wf_page.freeMenuCtx;
     pub const onContextMenu = wf_page.onContextMenu;
+    pub const canAct = wf_page.canAct;
     pub const appendToolRows = wf_page.appendToolRows;
     pub const appendContainerRows = wf_page.appendContainerRows;
     pub const copyText = wf_page.copyText;

@@ -305,6 +305,7 @@ pub fn faceChord(self: *WebFace, keyval: c.guint, state: c.GdkModifierType) bool
 pub const MenuCtx = wf_menus.MenuCtx;
 pub const freeMenuCtx = wf_menus.freeMenuCtx;
 pub const onContextMenu = wf_menus.onContextMenu;
+pub const canAct = wf_menus.canAct;
 pub const appendToolRows = wf_menus.appendToolRows;
 pub const appendContainerRows = wf_menus.appendContainerRows;
 pub const copyText = wf_menus.copyText;
