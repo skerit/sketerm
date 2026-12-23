@@ -557,42 +557,89 @@ pub fn cwdOfPid(pid: c.pid_t, buf: []u8) ?[]const u8 {
 /// hardware here to verify.
 extern fn proc_name(pid: c_int, buffer: ?*anyopaque, buffersize: u32) c_int;
 
-/// Name of the FOREGROUND process on a pty — what the user is actually
-/// looking at (`nvim`), not the shell that spawned it. Feeds the
-/// `{{ PROGRAM }}` title placeholder.
-///
-/// `tcgetpgrp` on the MASTER fd gives the foreground process group the
-/// terminal is currently steering; its pgid doubles as the group
-/// leader's pid. Null when there is no foreground group (child gone,
-/// fd not a tty) or the name cannot be read.
-///
-/// NOT VERIFIED on macOS hardware — the Linux path is what the daemon
-/// exercises today; the libproc call is the documented equivalent.
-pub fn foregroundProgram(master_fd: c_int, buf: []u8) ?[]const u8 {
-    if (master_fd < 0) return null;
-    const pgrp = c.tcgetpgrp(master_fd);
-    if (pgrp <= 0) return null;
+/// macOS: the pids whose parent is `ppid`; the number written.
+extern fn proc_listchildpids(ppid: c.pid_t, buffer: ?*anyopaque, buffersize: c_int) c_int;
 
-    if (is_macos) {
-        var name_buf: [256]u8 = undefined;
-        const n = proc_name(@intCast(pgrp), &name_buf, name_buf.len);
-        if (n <= 0) return null;
-        const len = @min(@as(usize, @intCast(n)), buf.len);
-        @memcpy(buf[0..len], name_buf[0..len]);
-        return buf[0..len];
+/// A process as the system's process table lists it.
+pub const ProcessBrief = struct {
+    name_buf: [64]u8 = undefined,
+    name_len: u8 = 0,
+    pgrp: c.pid_t,
+    /// It ended and waits to be reaped.
+    ended: bool,
+    /// In a wait not even a signal ends, for a disk or a server.
+    stuck: bool,
+    /// When it started, in a unit of the system's own: only to compare two of them.
+    started: u64,
+
+    /// What the system calls it: Linux cuts it at 15 bytes, and a program may change it.
+    pub fn name(self: *const ProcessBrief) []const u8 {
+        return self.name_buf[0..self.name_len];
     }
 
-    var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/comm", .{pgrp}, 0) catch return null;
-    const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
-    if (fd < 0) return null;
-    defer _ = c.close(fd);
-    const n = c.read(fd, buf.ptr, buf.len);
-    if (n <= 0) return null;
-    var len: usize = @intCast(n);
-    // /proc/<pid>/comm is newline-terminated.
-    while (len > 0 and (buf[len - 1] == '\n' or buf[len - 1] == 0)) len -= 1;
-    return buf[0..len];
+    fn setName(self: *ProcessBrief, text: []const u8) void {
+        const n = @min(text.len, self.name_buf.len);
+        @memcpy(self.name_buf[0..n], text[0..n]);
+        self.name_len = @intCast(n);
+    }
+};
+
+/// What the process table says of `pid`; null when it is gone or hidden from us.
+/// Never waits: unlike a command line, it is not read out of the process's own memory.
+pub fn briefOf(pid: c.pid_t) ?ProcessBrief {
+    if (pid <= 0) return null;
+    if (is_macos) {
+        const info = kinfoOf(pid) orelse return null;
+        const at = info.kp_proc.p_un.__p_starttime;
+        var out = ProcessBrief{
+            .pgrp = info.kp_eproc.e_pgid,
+            .ended = info.kp_proc.p_stat == c.SZOMB,
+            .stuck = false,
+            .started = @intCast(@as(i64, at.tv_sec) * 1_000_000 + @as(i64, at.tv_usec)),
+        };
+        var raw: [256]u8 = undefined;
+        const n = proc_name(pid, &raw, raw.len);
+        if (n > 0) out.setName(raw[0..@min(@as(usize, @intCast(n)), raw.len)]);
+        return out;
+    }
+    var buf: [2048]u8 = undefined;
+    const fields = parseProcStat(readProcBlock(pid, "stat", &buf) orelse return null) orelse return null;
+    var out = ProcessBrief{
+        .pgrp = fields.pgrp,
+        .ended = fields.state == 'Z' or fields.state == 'X',
+        .stuck = fields.state == 'D',
+        .started = fields.start_ticks,
+    };
+    out.setName(fields.comm);
+    return out;
+}
+
+/// The processes `pid` started that are still its children, into `buf`, in no promised order.
+/// Linux: those of its main thread, and none from a kernel without CONFIG_PROC_CHILDREN.
+pub fn childrenOf(pid: c.pid_t, buf: []c.pid_t) []c.pid_t {
+    if (pid <= 0 or buf.len == 0) return buf[0..0];
+    if (is_macos) {
+        const n = proc_listchildpids(pid, buf.ptr, @intCast(buf.len * @sizeOf(c.pid_t)));
+        return if (n <= 0) buf[0..0] else buf[0..@min(@as(usize, @intCast(n)), buf.len)];
+    }
+    var path_buf: [64:0]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/task/{d}/children", .{ pid, pid }, 0) catch return buf[0..0];
+    var text: [4096]u8 = undefined;
+    return parsePids(readFileStart(path, &text) orelse return buf[0..0], text.len, buf);
+}
+
+/// The pids of a /proc `children` file read into a buffer of `room` bytes; one the buffer cut
+/// off is no pid.
+fn parsePids(text: []const u8, room: usize, buf: []c.pid_t) []c.pid_t {
+    const whole = if (text.len < room) text else text[0 .. std.mem.lastIndexOfScalar(u8, text, ' ') orelse 0];
+    var used: usize = 0;
+    var it = std.mem.tokenizeAny(u8, whole, " \n");
+    while (it.next()) |token| {
+        if (used == buf.len) break;
+        buf[used] = std.fmt.parseInt(c.pid_t, token, 10) catch break;
+        used += 1;
+    }
+    return buf[0..used];
 }
 
 /// macOS: every pid on the system, in one libproc call.
@@ -674,32 +721,40 @@ pub fn listPids(buf: []c.pid_t) []c.pid_t {
 pub fn environOfPid(pid: c.pid_t, buf: []u8) ?[]u8 {
     if (pid <= 0 or buf.len == 0) return null;
     if (is_macos) {
-        const CTL_KERN: c_int = 1;
-        const KERN_PROCARGS2: c_int = 49;
-        var mib = [3]c_int{ CTL_KERN, KERN_PROCARGS2, pid };
-        var len: usize = buf.len;
-        if (sysctl(&mib, mib.len, buf.ptr, &len, null, 0) != 0) return null;
-        if (len <= @sizeOf(c_int)) return null;
-
-        var argc: c_int = undefined;
-        @memcpy(std.mem.asBytes(&argc), buf[0..@sizeOf(c_int)]);
-        if (argc < 0) return null;
-
-        var at: usize = @sizeOf(c_int);
-        // The exec path, then the NUL padding that aligns what follows.
-        while (at < len and buf[at] != 0) at += 1;
-        while (at < len and buf[at] == 0) at += 1;
-        // argc argv strings, each NUL-terminated.
-        var left: c_int = argc;
-        while (left > 0 and at < len) : (left -= 1) {
-            while (at < len and buf[at] != 0) at += 1;
-            at += 1;
-        }
-        if (left > 0 or at >= len) return null;
-        return buf[at..len];
+        const args = procArgs2(pid, buf) orelse return null;
+        return if (args.environ.len == 0) null else args.environ;
     }
 
     return readProcBlock(pid, "environ", buf);
+}
+
+/// macOS: a process's KERN_PROCARGS2 block, taken apart as `environOfPid` describes it.
+fn procArgs2(pid: c.pid_t, buf: []u8) ?struct { argv: []u8, environ: []u8 } {
+    const CTL_KERN: c_int = 1;
+    const KERN_PROCARGS2: c_int = 49;
+    var mib = [3]c_int{ CTL_KERN, KERN_PROCARGS2, pid };
+    var len: usize = buf.len;
+    if (sysctl(&mib, mib.len, buf.ptr, &len, null, 0) != 0) return null;
+    if (len <= @sizeOf(c_int)) return null;
+
+    var argc: c_int = undefined;
+    @memcpy(std.mem.asBytes(&argc), buf[0..@sizeOf(c_int)]);
+    if (argc < 0) return null;
+
+    var at: usize = @sizeOf(c_int);
+    // The exec path, then the NUL padding that aligns what follows.
+    while (at < len and buf[at] != 0) at += 1;
+    while (at < len and buf[at] == 0) at += 1;
+    const first = at;
+    // argc argv strings, each NUL-terminated.
+    var left: c_int = argc;
+    while (left > 0 and at < len) : (left -= 1) {
+        while (at < len and buf[at] != 0) at += 1;
+        at += 1;
+    }
+    if (left > 0) return null;
+    const end = @min(at, len);
+    return .{ .argv = buf[first..end], .environ = buf[end..len] };
 }
 
 /// Value of `key` in an environment block shaped like `environOfPid`'s answer.
@@ -731,6 +786,15 @@ fn readProcBlock(pid: c.pid_t, name: []const u8, buf: []u8) ?[]u8 {
 /// A whole small file into `buf`; null when unreadable, empty, or larger than `buf`.
 /// A partial block is never returned: a substring search would misread it as a miss.
 fn readFileBlock(path: [*:0]const u8, buf: []u8) ?[]u8 {
+    return readFile(path, buf, .whole);
+}
+
+/// The start of a file, as much as fits `buf`; null when unreadable or empty.
+pub fn readFileStart(path: [*:0]const u8, buf: []u8) ?[]u8 {
+    return readFile(path, buf, .start);
+}
+
+fn readFile(path: [*:0]const u8, buf: []u8, want: enum { whole, start }) ?[]u8 {
     if (buf.len == 0) return null;
     const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC);
     if (fd < 0) return null;
@@ -742,7 +806,7 @@ fn readFileBlock(path: [*:0]const u8, buf: []u8) ?[]u8 {
         used += @intCast(n);
     }
     if (used == 0) return null;
-    if (used == buf.len) {
+    if (want == .whole and used == buf.len) {
         var probe: [1]u8 = undefined;
         if (c.read(fd, &probe, 1) > 0) return null;
     }
@@ -763,6 +827,25 @@ pub fn argvOfPid(pid: c.pid_t, buf: []u8) ?[]u8 {
     if (!can_inspect_processes or pid <= 0) return null;
     const block = readProcBlock(pid, "cmdline", buf) orelse return null;
     return if (block[block.len - 1] == 0) block[0 .. block.len - 1] else block;
+}
+
+/// The start of a live process's command line, NUL-separated, as much as fits `buf`; null when
+/// it cannot be read.
+///
+/// Reading it waits for the lock on the process's memory map, which a program holds for as long
+/// as it maps a file of a network mount whose server is gone: ask once, never on a timer.
+pub fn argvStartOfPid(pid: c.pid_t, buf: []u8) ?[]const u8 {
+    if (pid <= 0) return null;
+    if (is_macos) {
+        var block: [64 * 1024]u8 = undefined;
+        const argv = (procArgs2(pid, &block) orelse return null).argv;
+        const n = @min(argv.len, buf.len);
+        @memcpy(buf[0..n], argv[0..n]);
+        return buf[0..n];
+    }
+    var path_buf: [64:0]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/cmdline", .{pid}, 0) catch return null;
+    return readFileStart(path, buf);
 }
 
 /// Executable path of a live process, possibly ending in `deleted_exe_suffix`; null when it
@@ -805,37 +888,44 @@ pub fn infoOfPid(pid: c.pid_t) ?ProcessInfo {
 /// The parent of a live process; null when it is gone or cannot be read.
 pub fn parentOf(pid: c.pid_t) ?c.pid_t {
     if (pid <= 0) return null;
-    if (is_macos) {
-        var mib = [4]c_int{ c.CTL_KERN, c.KERN_PROC, c.KERN_PROC_PID, pid };
-        var info: c.struct_kinfo_proc = undefined;
-        var len: usize = @sizeOf(c.struct_kinfo_proc);
-        if (sysctl(&mib, mib.len, &info, &len, null, 0) != 0) return null;
-        // A pid that does not exist answers 0 bytes, not an error.
-        if (len < @sizeOf(c.struct_kinfo_proc)) return null;
-        return info.kp_eproc.e_ppid;
-    }
+    if (is_macos) return (kinfoOf(pid) orelse return null).kp_eproc.e_ppid;
     var stat_buf: [2048]u8 = undefined;
     const fields = parseProcStat(readProcBlock(pid, "stat", &stat_buf) orelse return null) orelse return null;
     return fields.ppid;
 }
 
-const ProcStatFields = struct { ppid: c.pid_t, start_ticks: u64 };
+/// macOS: the process table's record of `pid`; null when there is none.
+fn kinfoOf(pid: c.pid_t) ?c.struct_kinfo_proc {
+    var mib = [4]c_int{ c.CTL_KERN, c.KERN_PROC, c.KERN_PROC_PID, pid };
+    var info: c.struct_kinfo_proc = undefined;
+    var len: usize = @sizeOf(c.struct_kinfo_proc);
+    if (sysctl(&mib, mib.len, &info, &len, null, 0) != 0) return null;
+    // A pid that does not exist answers 0 bytes, not an error.
+    return if (len < @sizeOf(c.struct_kinfo_proc)) null else info;
+}
 
-/// Parent pid (field 4) and start time in clock ticks (field 22) of a /proc/<pid>/stat line.
-/// The comm field may itself hold spaces and parentheses, so fields are counted from the
-/// LAST ')'.
+const ProcStatFields = struct { comm: []const u8, state: u8, ppid: c.pid_t, pgrp: c.pid_t, start_ticks: u64 };
+
+/// The name (field 2), state (3), parent (4), process group (5) and start time in clock ticks
+/// (22) of a /proc/<pid>/stat line. The name may itself hold spaces and parentheses, so fields
+/// are counted from the LAST ')'.
 fn parseProcStat(text: []const u8) ?ProcStatFields {
+    const open = std.mem.indexOfScalar(u8, text, '(') orelse return null;
     const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
+    if (close < open) return null;
+    var out = ProcStatFields{ .comm = text[open + 1 .. close], .state = 0, .ppid = 0, .pgrp = 0, .start_ticks = 0 };
     var it = std.mem.tokenizeAny(u8, text[close + 1 ..], " \n");
     var field: usize = 3;
-    var ppid: ?c.pid_t = null;
-    while (it.next()) |token| : (field += 1) {
-        if (field == 4) ppid = std.fmt.parseInt(c.pid_t, token, 10) catch return null;
-        if (field == 22) return .{
-            .ppid = ppid orelse return null,
-            .start_ticks = std.fmt.parseInt(u64, token, 10) catch return null,
-        };
-    }
+    while (it.next()) |token| : (field += 1) switch (field) {
+        3 => out.state = token[0],
+        4 => out.ppid = std.fmt.parseInt(c.pid_t, token, 10) catch return null,
+        5 => out.pgrp = std.fmt.parseInt(c.pid_t, token, 10) catch return null,
+        22 => {
+            out.start_ticks = std.fmt.parseInt(u64, token, 10) catch return null;
+            return out;
+        },
+        else => {},
+    };
     return null;
 }
 
@@ -857,19 +947,82 @@ fn parseUptimeMs(text: []const u8) ?i64 {
 }
 
 test "parseProcStat counts fields from the last parenthesis" {
-    const line = "4242 (sk (odd) name) S 17 4242 4242 0 -1 4194560 1234 0 0 0 5 3 0 0 20 0 1 0 987654 12345678 900\n";
+    const line = "4242 (sk (odd) name) S 17 4240 4242 0 -1 4194560 1234 0 0 0 5 3 0 0 20 0 1 0 987654 12345678 900\n";
     const fields = parseProcStat(line) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("sk (odd) name", fields.comm);
+    try std.testing.expectEqual(@as(u8, 'S'), fields.state);
     try std.testing.expectEqual(@as(c.pid_t, 17), fields.ppid);
+    try std.testing.expectEqual(@as(c.pid_t, 4240), fields.pgrp);
     try std.testing.expectEqual(@as(u64, 987654), fields.start_ticks);
     try std.testing.expect(parseProcStat("4242 (short) S 17\n") == null);
     try std.testing.expect(parseProcStat("no parenthesis") == null);
+    try std.testing.expect(parseProcStat("4242 )( S 17") == null);
+    try std.testing.expect(parseProcStat("4242 (sleep) S x 1 1 0 -1 0 0 0 0 0 5 3 0 0 20 0 1 0 9 1 1\n") == null);
 }
 
 test "parseProcStat takes the parent after a comm holding ') ' and spaces" {
     // A process may name itself anything, including a fake field run.
     const line = "77 (node) S 1 2 3) R 4242 77 77 0 -1 4194560 1 0 0 0 5 3 0 0 20 0 1 0 555 12345678 900\n";
     const fields = parseProcStat(line) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("node) S 1 2 3", fields.comm);
+    try std.testing.expectEqual(@as(u8, 'R'), fields.state);
     try std.testing.expectEqual(@as(c.pid_t, 4242), fields.ppid);
+}
+
+test "parsePids reads a children file and drops a number the buffer cut in two" {
+    var buf: [4]c.pid_t = undefined;
+    try std.testing.expectEqualSlices(c.pid_t, &.{ 32803, 32804 }, parsePids("32803 32804 ", 64, &buf));
+    try std.testing.expectEqualSlices(c.pid_t, &.{32803}, parsePids("32803 3280", 10, &buf));
+    try std.testing.expectEqualSlices(c.pid_t, &.{}, parsePids("32803", 5, &buf));
+    try std.testing.expectEqualSlices(c.pid_t, &.{ 1, 2, 3, 4 }, parsePids("1 2 3 4 5 6", 64, &buf));
+    try std.testing.expectEqualSlices(c.pid_t, &.{1}, parsePids("1 junk 3", 64, &buf));
+}
+
+test "briefOf, childrenOf and argvStartOfPid describe a child, and briefOf that it ended" {
+    const t = std.testing;
+    const pid = c.fork();
+    try t.expect(pid >= 0);
+    if (pid == 0) {
+        _ = c.execl("/bin/sleep", "sleep", "30", @as([*c]const u8, null));
+        c._exit(127);
+    }
+    var reaped = false;
+    defer if (!reaped) {
+        _ = c.kill(pid, c.SIGKILL);
+        _ = c.waitpid(pid, null, 0);
+    };
+    // Until the exec it still carries this test's name.
+    var tries: u32 = 0;
+    const brief = while (tries < 500) : (tries += 1) {
+        const b = briefOf(pid) orelse return error.TestUnexpectedResult;
+        if (std.mem.eql(u8, b.name(), "sleep")) break b;
+        _ = c.usleep(10_000);
+    } else return error.ChildNeverNamed;
+    try t.expectEqual(c.getpgrp(), brief.pgrp);
+    try t.expect(!brief.ended);
+    try t.expect(brief.started >= (briefOf(c.getpid()) orelse return error.TestUnexpectedResult).started);
+
+    var argv_buf: [64]u8 = undefined;
+    try t.expectEqualStrings("sleep\x0030\x00", argvStartOfPid(pid, &argv_buf) orelse return error.TestUnexpectedResult);
+    try t.expectEqualStrings("slee", argvStartOfPid(pid, argv_buf[0..4]) orelse return error.TestUnexpectedResult);
+
+    var kids_buf: [64]c.pid_t = undefined;
+    const kids = childrenOf(c.getpid(), &kids_buf);
+    // A Linux kernel may be built without the children file.
+    if (kids.len > 0 or c.access("/proc/self/task", c.F_OK) != 0)
+        try t.expect(std.mem.indexOfScalar(c.pid_t, kids, pid) != null);
+
+    try t.expectEqual(@as(c_int, 0), c.kill(pid, c.SIGKILL));
+    tries = 0;
+    while (!(briefOf(pid) orelse return error.TestUnexpectedResult).ended) : (tries += 1) {
+        if (tries == 500) return error.ChildNeverEnded;
+        _ = c.usleep(10_000);
+    }
+    try t.expectEqual(pid, c.waitpid(pid, null, 0));
+    reaped = true;
+    try t.expect(briefOf(pid) == null);
+    try t.expect(briefOf(0) == null);
+    try t.expect(argvStartOfPid(-1, &argv_buf) == null);
 }
 
 test "parentOf answers this process's parent and nothing for a bad pid" {
@@ -1227,38 +1380,6 @@ test "Wakeup signal/read round-trip" {
     try std.testing.expect(pfd[0].revents & c.POLLIN != 0);
 }
 
-test "foregroundProgram reads the real foreground process on a pty" {
-    if (!is_linux) return error.SkipZigTest;
-
-    // forkpty does the setsid + TIOCSCTTY dance, so the child's process
-    // group really is the pty's foreground group — which is exactly
-    // what tcgetpgrp must report.
-    var master: c_int = undefined;
-    const pid = c.forkpty(&master, null, null, null);
-    try std.testing.expect(pid >= 0);
-    if (pid == 0) {
-        _ = c.execl("/bin/sleep", "sleep", "5", @as([*c]const u8, null));
-        c._exit(127);
-    }
-    defer {
-        _ = c.kill(pid, c.SIGKILL);
-        var status: c_int = 0;
-        _ = c.waitpid(pid, &status, 0);
-        _ = c.close(master);
-    }
-
-    // Poll: the name only becomes "sleep" once the child has exec'd.
-    var buf: [32]u8 = undefined;
-    var tries: u32 = 0;
-    while (tries < 200) : (tries += 1) {
-        if (foregroundProgram(master, &buf)) |name| {
-            if (std.mem.eql(u8, name, "sleep")) return;
-        }
-        _ = c.usleep(10_000);
-    }
-    return error.ForegroundProgramNeverResolved;
-}
-
 test "listPids finds this process among the live pids" {
     var buf: [8192]c.pid_t = undefined;
     const pids = listPids(&buf);
@@ -1311,19 +1432,6 @@ test "environOfPid fails closed rather than truncating" {
     var buf: [4096]u8 = undefined;
     try std.testing.expect(environOfPid(-1, &buf) == null);
     try std.testing.expect(environOfPid(0, &buf) == null);
-}
-
-test "foregroundProgram returns null for a non-tty fd" {
-    var buf: [32]u8 = undefined;
-    try std.testing.expect(foregroundProgram(-1, &buf) == null);
-    // A pipe read end is a valid fd but has no foreground process group.
-    var fds: [2]c_int = undefined;
-    try std.testing.expect(c.pipe(&fds) == 0);
-    defer {
-        _ = c.close(fds[0]);
-        _ = c.close(fds[1]);
-    }
-    try std.testing.expect(foregroundProgram(fds[0], &buf) == null);
 }
 
 /// A stat result's modification time in seconds since the epoch.

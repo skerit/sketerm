@@ -587,19 +587,11 @@ pub fn brokerOnWorkerControl(self: *Daemon, w: *Worker) void {
             w.viewers = m.viewers;
             w.audio = m.audio;
             w.setAudioInfos(m.audio_streams);
-            if (self.allocator.dupe(u8, m.title)) |t| {
-                if (w.title) |old| self.allocator.free(old);
-                w.title = t;
-            } else |_| {}
-            if (self.allocator.dupe(u8, m.cwd)) |cw| {
-                if (w.cwd) |old| self.allocator.free(old);
-                w.cwd = cw;
-            } else |_| {}
-            // A cleared title clears (setOwned would keep the old one).
-            if (self.allocator.dupe(u8, m.user_title)) |ut| {
-                if (w.user_title) |old| self.allocator.free(old);
-                w.user_title = ut;
-            } else |_| {}
+            // These can become empty again.
+            w.replaceOwned(&w.title, m.title);
+            w.replaceOwned(&w.cwd, m.cwd);
+            w.replaceOwned(&w.program, m.program);
+            w.replaceOwned(&w.user_title, m.user_title);
             // A dropped lease must clear the cached label, so this
             // one assigns even for "" (unlike setOwned's keep-old).
             if (self.allocator.dupe(u8, m.controller)) |ctrl| {
@@ -718,6 +710,8 @@ pub fn maybePushMeta(self: *Daemon) void {
     const viewers = self.viewerCount(s);
     const user_title = s.peerTitle();
     const th = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, title), user_title);
+    const program = s.listProgram();
+    const ph = std.hash.Wyhash.hash(0, program);
     var ctrl_buf: [32]u8 = undefined;
     const controller = self.controllerLabel(s, &ctrl_buf);
     const ch = std.hash.Wyhash.hash(0, controller);
@@ -740,6 +734,7 @@ pub fn maybePushMeta(self: *Daemon) void {
         s.screen.rows != self.wpush.rows or
         s.screen.cols != self.wpush.cols or
         th != self.wpush.title_hash or
+        ph != self.wpush.program_hash or
         ch != self.wpush.controller_hash or
         audio != self.wpush.audio or
         audio_hash != self.wpush.audio_hash;
@@ -764,6 +759,7 @@ pub fn maybePushMeta(self: *Daemon) void {
         // refused outright once it passes the socket buffer).
         .title = title[0..@min(title.len, 256)],
         .cwd = cwd[0..@min(cwd.len, 1024)],
+        .program = program,
         .user_title = user_title[0..@min(user_title.len, 256)],
         .display = s.display,
         .xwayland = s.xwayland != null,
@@ -799,6 +795,7 @@ pub fn maybePushMeta(self: *Daemon) void {
         .rows = s.screen.rows,
         .cols = s.screen.cols,
         .title_hash = th,
+        .program_hash = ph,
         .controller_hash = ch,
         .activity = s.last_activity_ms,
         .audio = audio,
@@ -999,6 +996,58 @@ fn testWorkerRetired(d: *Daemon) bool {
     return !d.running;
 }
 
+/// Tick `d` and give its pushes to `record` until that says `program`.
+fn testProgramArrives(d: *Daemon, broker: *Daemon, record: *Worker, program: []const u8) !void {
+    const deadline = nowMs() + 10_000;
+    while (nowMs() < deadline) {
+        try d.tick(20);
+        var pfd = c.struct_pollfd{ .fd = record.control_fd, .events = c.POLLIN, .revents = 0 };
+        while (c.poll(&pfd, 1, 0) > 0) brokerOnWorkerControl(broker, record);
+        if (record.program) |p| if (std.mem.eql(u8, p, program)) return;
+    }
+    std.debug.print("the broker heard '{s}', wanted '{s}'\n", .{ record.program orelse "(nothing)", program });
+    return error.ProgramNeverArrived;
+}
+
+test "the program in front reaches the broker, and is gone once the shell waits again" {
+    const t = std.testing;
+    const a = t.allocator;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, WORKER_META_BUF));
+    var empty: [0]u8 = .{};
+    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
+    const worker = try initWorker(a, pair[1], "", "");
+    defer worker.deinit();
+    const s = try worker.spawnSession(.{ .name = "front", .argv = &.{ "/bin/sh", "-i" }, .local = true, .rows = 24, .cols = 80 });
+    try worker.sessions.append(a, s);
+    const record = try a.create(Worker);
+    record.* = .{
+        .allocator = a,
+        .name = try a.dupe(u8, "front"),
+        .origin_name = try a.dupe(u8, "front"),
+        .origin_id = s.origin_id,
+        .pid = 1,
+        .control_fd = pair[0],
+    };
+    defer record.deinit();
+
+    try testProgramArrives(worker, &broker, record, "");
+    s.writeToChild("sleep 30\n");
+    try testProgramArrives(worker, &broker, record, "sleep");
+    s.writeToChild("\x03");
+    try testProgramArrives(worker, &broker, record, "");
+
+    // An app session's terminal is its log, and an ended session has none.
+    s.fg.at_prompt = false;
+    try t.expectEqualStrings("sh", s.listProgram());
+    s.app = true;
+    try t.expectEqualStrings("", s.listProgram());
+    s.app = false;
+    s.exited = true;
+    try t.expectEqualStrings("", s.listProgram());
+    s.exited = false;
+}
+
 test "a worker rests long only while nothing it does by the clock is pending" {
     const t = std.testing;
     const a = t.allocator;
@@ -1012,6 +1061,9 @@ test "a worker rests long only while nothing it does by the clock is pending" {
     // The broker has not heard of the session yet.
     try t.expectEqual(Daemon.TICK_MS, worker.restMs());
     try worker.tick(0);
+    // Its terminal was looked at before what was printed last could show.
+    try t.expectEqual(Daemon.TICK_MS, worker.restMs());
+    s.fg.looked_ms = s.last_activity_ms + 1000;
     try t.expectEqual(Daemon.QUIET_TICK_MS, worker.restMs());
 
     // Output the throttled push still owes the broker.

@@ -1742,6 +1742,10 @@ pub const SessionInfo = struct {
     /// if unavailable. Lets `list` show it and gives layout-save a cwd source
     /// for daemon-backed panes (which have no local pid).
     cwd: []const u8 = "",
+    /// The program that has the terminal, by the name its user would call
+    /// it (`mux/foreground.zig`); "" while the session's own shell waits for
+    /// a command, for an app session, and when unknown.
+    program: []const u8 = "",
     /// The session child's pid ON THE DAEMON'S HOST (0 = unknown). For a
     /// string-command spawn this is the wrapping `/bin/sh`, not the app.
     pid: i32 = 0,

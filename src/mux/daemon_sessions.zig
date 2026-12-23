@@ -965,6 +965,7 @@ pub fn brokerList(self: *Daemon, cl: *Client) void {
             // rather than a bogus multi-decade idle.
             .idle_ms = if (w.last_activity_ms == 0) 0 else now - w.last_activity_ms,
             .cwd = if (w.cwd) |cw| cw else "",
+            .program = if (w.program) |p| p else "",
             .pid = w.child_pid,
             .audio = w.audio,
             .audio_streams = w.audio_streams,

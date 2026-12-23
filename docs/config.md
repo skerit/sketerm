@@ -531,7 +531,7 @@ The set is closed:
 | Placeholder | Resolves to |
 | --- | --- |
 | `title` | The OSC 0/2 title, exactly as the application set it. |
-| `program` | Foreground process on the pane's pty (`nvim`, `ssh`, `bash`). Sampled by the daemon off the back of terminal output, so it needs no shell integration. |
+| `program` | The program in front on the pane's terminal, by the name you would call it (`nvim`, `ssh`, `deploy.sh`, `claude` also when it runs under node), or the shell at its prompt. The daemon finds it, so it needs no shell integration. |
 | `absolute_path` | Working directory (OSC 7, or the daemon's `/proc` lookup). |
 | `relative_path` | The same path with `$HOME` folded to `~`. |
 | `columns`, `lines` | Current grid size. |

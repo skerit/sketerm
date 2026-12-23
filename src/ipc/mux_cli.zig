@@ -114,6 +114,9 @@ pub const SessionInfo = struct {
     idle_ms: i64 = 0,
     /// Child cwd (daemon-resolved). Empty from an older daemon.
     cwd: []const u8 = "",
+    /// Which program has the terminal ("claude", "nvim"); "" while its own
+    /// shell waits for a command, or from an older daemon.
+    program: []const u8 = "",
     /// An uncorked audio stream is playing right now (false from an
     /// older daemon) — how "what is making that sound?" gets answered.
     audio: bool = false,

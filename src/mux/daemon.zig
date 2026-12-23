@@ -56,6 +56,7 @@ const shell_util = @import("shell.zig");
 const platform = @import("../util/platform.zig");
 const lifetime = @import("../util/lifetime.zig");
 const relisten = @import("relisten.zig");
+const Foreground = @import("foreground.zig").Foreground;
 const Pty = @import("../pty.zig").Pty;
 const Parser = @import("../parser/vt.zig").Parser;
 const Event = @import("../parser/event.zig").Event;
@@ -231,13 +232,8 @@ pub const Session = struct {
     /// Latched by the first kitty image this session dropped, so the
     /// warning explaining a vanished image is logged once per lifetime.
     kitty_drop_warned: bool = false,
-    /// Foreground process name on the pty, for the GUI's
-    /// `{{ PROGRAM }}` title placeholder. Sampled off the back of PTY
-    /// output only (never on a timer), so an idle daemon stays idle;
-    /// pushed to attached clients only when it CHANGES.
-    fg_program: [32]u8 = undefined,
-    fg_program_len: u8 = 0,
-    fg_sampled_ms: i64 = 0,
+    /// Which program has the terminal (`Daemon.sampleForeground`).
+    fg: Foreground = .{},
     exited: bool = false,
     exit_status: i32 = 0,
     /// A terminal viewer has attached at least once.
@@ -343,6 +339,12 @@ pub const Session = struct {
     pub fn peerTitle(self: *const Session) []const u8 {
         if (self.user_title) |t| if (t.len > 0) return t;
         return self.fixed_title orelse "";
+    }
+
+    /// `SessionInfo.program`: nothing for a session whose terminal is only
+    /// the log of an app, or that has ended.
+    pub fn listProgram(self: *const Session) []const u8 {
+        return if (self.app or self.display or self.exited) "" else self.fg.program();
     }
 
     pub fn deinit(self: *Session) void {
@@ -520,6 +522,8 @@ pub const Worker = struct {
     /// Owned copies of the worker's last-pushed title / cwd (null = none yet).
     title: ?[]u8 = null,
     cwd: ?[]u8 = null,
+    /// Owned; `Session.listProgram` as the last metadata push said.
+    program: ?[]u8 = null,
     /// Owned; the session's `peerTitle` as its last metadata push said.
     user_title: ?[]u8 = null,
     /// Owned session environment paths, learned from the 'Y' ready
@@ -564,6 +568,7 @@ pub const Worker = struct {
         self.allocator.free(self.origin_name);
         if (self.title) |t| self.allocator.free(t);
         if (self.cwd) |cw| self.allocator.free(cw);
+        if (self.program) |p| self.allocator.free(p);
         if (self.user_title) |t| self.allocator.free(t);
         if (self.spawn_err) |e| self.allocator.free(e);
         if (self.wl_display) |p| self.allocator.free(p);
@@ -610,6 +615,13 @@ pub const Worker = struct {
     /// stale metadata beats losing the record.
     pub fn setOwned(self: *Worker, slot: *?[]u8, val: []const u8) void {
         if (val.len == 0) return;
+        const fresh = self.allocator.dupe(u8, val) catch return;
+        if (slot.*) |old| self.allocator.free(old);
+        slot.* = fresh;
+    }
+
+    /// `setOwned` for a field that can become empty again ("" is kept as "").
+    pub fn replaceOwned(self: *Worker, slot: *?[]u8, val: []const u8) void {
         const fresh = self.allocator.dupe(u8, val) catch return;
         if (slot.*) |old| self.allocator.free(old);
         slot.* = fresh;
@@ -739,6 +751,8 @@ pub const WorkerMeta = struct {
     child_pid: i32 = 0,
     title: []const u8 = "",
     cwd: []const u8 = "",
+    /// `Session.listProgram`; an older worker sends none.
+    program: []const u8 = "",
     /// `Session.peerTitle`; an older worker sends none.
     user_title: []const u8 = "",
     /// Session identity/environment the broker cannot observe itself
@@ -775,6 +789,7 @@ pub const WorkerPush = struct {
     rows: u16 = 0,
     cols: u16 = 0,
     title_hash: u64 = 0,
+    program_hash: u64 = 0,
     controller_hash: u64 = 0,
     activity: i64 = 0,
     audio: bool = false,
@@ -3719,6 +3734,8 @@ pub const Daemon = struct {
             if (s.exited or s.ttl_ms != 0 or s.display or s.app) return false;
             if (s.castPtr() != null or s.cast_recorder != null) return false;
             if (s.xwayland != null or s.a11y != null or s.winstream != null) return false;
+            // A command shows only after the output that announced it.
+            if (!s.fg.settled(s.last_activity_ms)) return false;
         }
         // `reap` drops a client after this tick's metadata push, so the
         // broker still has to hear about it.
@@ -4197,8 +4214,12 @@ pub const Daemon = struct {
         self.pumpWinstreams();
         self.pumpDownloads();
         self.pumpFsListings();
-        // Worker: tell the broker our latest metadata (throttled).
-        if (self.isWorker()) self.maybePushMeta();
+        // Worker: which program is in front, then our latest metadata for
+        // the broker (both throttled).
+        if (self.isWorker()) {
+            for (self.sessions.items) |s| self.sampleForeground(s);
+            self.maybePushMeta();
+        }
         self.refreshDetachedFsJobs();
         self.reap();
         self.flushPendingBrains();
@@ -6227,17 +6248,10 @@ pub const Daemon = struct {
         cl.resync_attempts = 0;
         cl.resync_retry_at_ms = 0;
         var cwd_buf: [4096]u8 = undefined;
-        // A newly attached client has no facts yet, so sample the
-        // foreground program now rather than making it wait for the
-        // session's next output.
-        var fg_buf: [32]u8 = undefined;
-        const fg = if (s.ptyPtr()) |p|
-            platform.foregroundProgram(p.master_fd, &fg_buf) orelse ""
-        else
-            "";
+        // The program may be a tick old; a change is pushed at its end.
         cl.queueJson(.session_meta, .{
             .cwd = cwdOfPid(s.childPid(), &cwd_buf) orelse "",
-            .program = fg,
+            .program = s.fg.name(),
             .name = s.name,
             .origin_name = s.origin_name,
             .origin_id = &s.origin_id,
@@ -6271,35 +6285,26 @@ pub const Daemon = struct {
             self.queueSnapshot(cl, s);
     }
 
-    /// Minimum gap between two foreground-program samples for one
-    /// session. A busy session produces output continuously, and the
-    /// title only needs to keep up with a human's reading speed.
-    const FG_SAMPLE_INTERVAL_MS: i64 = 500;
+    /// Minimum gap between two looks at one session's terminal: a title
+    /// only needs to keep up with a person's reading speed.
+    const FG_LOOK_EVERY_MS: i64 = 500;
 
-    /// Re-read the pty's foreground process name and, if it moved,
-    /// push it to attached clients.
-    ///
-    /// Called ONLY from the PTY drain, so this costs nothing on an
-    /// idle daemon: no timer, no extra poll wakeup. The rate limit
-    /// keeps a flooding session to two `tcgetpgrp` + `/proc` reads a
-    /// second, and the change check keeps the wire quiet — running
-    /// `ls` in a loop re-reports `bash` once, not once per command.
-    pub fn sampleForeground(self: *Daemon, s: *Session) void {
+    /// `refreshForeground` for the worker's tick. A program that changes
+    /// while nothing is printed shows within `QUIET_TICK_MS`; the one a
+    /// typed command starts shows sooner, because `quietWorker` waits for
+    /// `Foreground.settled` after every output.
+    fn sampleForeground(self: *Daemon, s: *Session) void {
+        if (s.fg.looked_ms != 0 and nowMs() - s.fg.looked_ms < FG_LOOK_EVERY_MS) return;
+        self.refreshForeground(s);
+    }
+
+    /// Look at which program has the terminal of `s` and tell its viewers
+    /// when that changed; the broker hears it with the next metadata push.
+    fn refreshForeground(self: *Daemon, s: *Session) void {
         const pty = s.ptyPtr() orelse return;
-        const now = nowMs();
-        if (now - s.fg_sampled_ms < FG_SAMPLE_INTERVAL_MS) return;
-        s.fg_sampled_ms = now;
-
-        var buf: [32]u8 = undefined;
-        const name = platform.foregroundProgram(pty.master_fd, &buf) orelse "";
-        const len: u8 = @intCast(@min(name.len, s.fg_program.len));
-        if (len == s.fg_program_len and std.mem.eql(u8, s.fg_program[0..len], name[0..len])) return;
-        @memcpy(s.fg_program[0..len], name[0..len]);
-        s.fg_program_len = len;
-
+        if (s.exited or !s.fg.look(pty.master_fd, pty.child_pid, nowMs())) return;
         for (self.clients.items) |cl| {
-            if (!terminalViewer(cl, s)) continue;
-            cl.queueJson(.session_meta, .{ .program = s.fg_program[0..len] });
+            if (terminalViewer(cl, s)) cl.queueJson(.session_meta, .{ .program = s.fg.name() });
         }
     }
 
@@ -6397,6 +6402,7 @@ pub const Daemon = struct {
                 .app = s.app,
                 .idle_ms = now - s.last_activity_ms,
                 .cwd = cwd,
+                .program = s.listProgram(),
                 .pid = s.childPid(),
                 .audio = self.sessionAudioRunning(s, null),
                 .audio_streams = audio_streams,
@@ -7090,14 +7096,14 @@ pub const Daemon = struct {
         };
         defer parsed.deinit();
         var reply = wire.FgSignalReply{ .req = parsed.value.req };
-        var name_buf: [64]u8 = undefined;
-        reply.@"error" = fgSignal(cl, parsed.value.signal, &reply, &name_buf);
+        if (cl.attached) |s| self.refreshForeground(s);
+        reply.@"error" = fgSignal(cl, parsed.value.signal, &reply);
         reply.ok = reply.@"error".len == 0;
         cl.queueJson(.fg_signal_reply, reply);
     }
 
     /// `handleFgSignal`'s work; the failure sentence, or "".
-    fn fgSignal(cl: *Client, signal: []const u8, reply: *wire.FgSignalReply, name_buf: []u8) []const u8 {
+    fn fgSignal(cl: *Client, signal: []const u8, reply: *wire.FgSignalReply) []const u8 {
         const sig = std.meta.stringToEnum(wire.FgSignal, signal) orelse
             return "unknown signal (query, int, quit, term or kill)";
         if (sig != .query and !cl.drivesTerminal())
@@ -7109,7 +7115,7 @@ pub const Daemon = struct {
         const pgrp = c.tcgetpgrp(pty.master_fd);
         if (pgrp <= 0) return "the terminal reports no foreground process group";
         reply.fg_pgrp = pgrp;
-        reply.fg_program = platform.foregroundProgram(pty.master_fd, name_buf) orelse "";
+        reply.fg_program = s.fg.name();
         reply.shell_in_foreground = pgrp == pty.child_pid;
         if (sig == .query or reply.shell_in_foreground) return "";
         const signo: c_int = switch (sig) {
@@ -7372,7 +7378,6 @@ pub const Daemon = struct {
         if (!broadcast) return;
         // Real terminal output this drain → the session is active now.
         s.last_activity_ms = nowMs();
-        if (total_events.watched) self.sampleForeground(s);
         publish: {
             if (total_events.serialization_failed) {
                 for (self.clients.items) |cl| self.requireSnapshot(cl, s);
