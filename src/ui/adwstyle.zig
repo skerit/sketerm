@@ -71,11 +71,13 @@ const CSS: [:0]const u8 =
     \\preferencesgroup > box, preferencesgroup > box .labels { border-spacing: 6px; }
     \\preferencesgroup > box > box.header:not(.single-line) { margin-bottom: 6px; }
     \\preferencesgroup > box > box.single-line { min-height: 34px; }
+    // Title and text share a box of their own since libadwaita 1.10.
     \\statuspage > scrolledwindow > viewport > box { margin: 36px 12px; border-spacing: 36px; }
-    \\statuspage > scrolledwindow > viewport > box > clamp > box { border-spacing: 12px; }
+    \\statuspage > scrolledwindow > viewport > box > clamp > box,
+    \\statuspage > scrolledwindow > viewport > box > clamp > box > box { border-spacing: 12px; }
     \\statuspage > scrolledwindow > viewport > box > clamp > box > .icon { -gtk-icon-size: 96px; opacity: 0.55; }
     \\statuspage > scrolledwindow > viewport > box > clamp > box > .icon:not(:last-child) { margin-bottom: 24px; }
-    \\statuspage > scrolledwindow > viewport > box > clamp > box > .title { font-weight: 800; font-size: 181%; }
+    \\statuspage > scrolledwindow > viewport > box > clamp .title { font-weight: 800; font-size: 181%; }
     // ── a sidebar beside a page ──
     \\.sidebar-pane { background-color: @theme_base_color; }
     \\.sidebar-pane .navigation-sidebar { background: none; }
