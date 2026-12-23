@@ -1772,6 +1772,12 @@ pub const WebFace = struct {
         self.openElsewhere(url, .link_tab);
     }
 
+    /// This page again in a tab of its own.
+    pub fn duplicate(self: *WebFace) void {
+        if (self.borrowed()) return;
+        self.openInNewTab(self.url orelse self.pending_url);
+    }
+
     /// Open `url` beside this page, in its identity and on its route: a
     /// link of a private page, or of one on Tor, stays private and on Tor.
     pub fn openElsewhere(self: *WebFace, url: ?[]const u8, how: proto.Disposition) void {

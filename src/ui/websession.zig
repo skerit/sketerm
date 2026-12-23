@@ -9,6 +9,9 @@
 //! A window the user closes leaves the session, except that the last one
 //! stays, and with it every window closed in the `GRACE_MS` before: a logout
 //! closes the windows one after the other.
+//!
+//! It also remembers what was closed since the start, for Reopen Closed Tab.
+//! That is in memory only, and private pages are not in it either.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
@@ -17,7 +20,9 @@ const clock = @import("../util/clock.zig");
 const profile = @import("../util/profile.zig");
 const readfile = @import("../util/readfile.zig");
 const layout_mod = @import("../layout.zig");
+const web_model = @import("../web/model.zig");
 const webface = @import("webface.zig");
+const webgroup = @import("webgroup.zig");
 const Window = @import("window.zig").Window;
 
 pub const SavedWindow = struct {
@@ -34,7 +39,12 @@ pub const Session = struct {
 
 const SAVE_AFTER_MS: c_uint = 2_000;
 const GRACE_MS: i64 = 5_000;
+const MAX_CLOSED: usize = 25;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Something closed, as the JSON of its `PageState`, `TabSpec` or
+/// `SavedWindow`.
+const Closed = struct { kind: enum { page, tab, window }, json: []u8 };
 
 const State = struct {
     /// `web_restore_tabs`.
@@ -48,6 +58,7 @@ const State = struct {
     /// The session as it was before the first window of a series closed.
     before_close: ?[]u8 = null,
     before_close_ms: i64 = 0,
+    closed: std.ArrayList(Closed) = .empty,
     gpa: std.mem.Allocator = undefined,
 };
 var state: State = .{};
@@ -81,21 +92,23 @@ pub fn start(gpa: std.mem.Allocator, first: *Window) bool {
     defer parsed.deinit();
     webface.setRestoreAsleep(true);
     defer webface.setRestoreAsleep(false);
-    var opened: usize = 0;
+    var opened = false;
     for (parsed.value.windows) |saved| {
-        const win = if (opened == 0) first else first.spawnSecondaryWindowHidden() orelse break;
-        if (saved.width > 0 and saved.height > 0)
-            c.gtk_window_set_default_size(@ptrCast(win.app_window), saved.width, saved.height);
-        if (saved.maximized) c.gtk_window_maximize(@ptrCast(win.app_window));
-        const tabs = win.restoreTabs(saved.layout) catch 0;
-        if (tabs == 0) {
-            if (opened != 0) win.destroyToplevel();
-            continue;
-        }
-        if (opened != 0) c.gtk_window_present(@ptrCast(win.app_window));
-        opened += 1;
+        if (!opened) opened = fill(first, saved) else openWindow(first, saved);
     }
-    return opened != 0;
+    return opened;
+}
+
+fn openWindow(beside: *Window, saved: SavedWindow) void {
+    const win = beside.spawnSecondaryWindowHidden() orelse return;
+    if (fill(win, saved)) c.gtk_window_present(@ptrCast(win.app_window)) else win.destroyToplevel();
+}
+
+fn fill(win: *Window, saved: SavedWindow) bool {
+    if (saved.width > 0 and saved.height > 0)
+        c.gtk_window_set_default_size(@ptrCast(win.app_window), saved.width, saved.height);
+    if (saved.maximized) c.gtk_window_maximize(@ptrCast(win.app_window));
+    return (win.restoreTabs(saved.layout) catch 0) != 0;
 }
 
 /// A tab opened, closed, moved on or came to the front.
@@ -116,7 +129,10 @@ fn onTimer(_: ?*anyopaque) callconv(.c) c.gboolean {
 
 /// `win` closes, and nothing stops it any more.
 pub fn windowClosing(win: *Window) void {
-    if (!state.live or !state.enabled or win.popup_window) return;
+    if (!state.live or win.popup_window) return;
+    const others = othersOpen(win);
+    if (others) windowClosed(win);
+    if (!state.enabled) return;
     const now = clock.nowMs();
     if (state.before_close == null or now - state.before_close_ms > GRACE_MS) {
         dropBeforeClose();
@@ -124,7 +140,7 @@ pub fn windowClosing(win: *Window) void {
         state.before_close_ms = now;
     }
     dropTimer();
-    if (othersOpen(win)) {
+    if (others) {
         state.timer = c.g_timeout_add(@intCast(GRACE_MS), @ptrCast(&onTimer), null);
     } else finish();
 }
@@ -174,23 +190,118 @@ fn snapshot(gpa: std.mem.Allocator) ?[]u8 {
     var out: std.ArrayList(SavedWindow) = .empty;
     for (liveWindows(arena) orelse return null) |win| {
         if (win.destroying or win.popup_window) continue;
-        const layout = win.collectLayout(arena) catch |err| {
+        const saved = windowState(win, arena) catch |err| {
             std.debug.print("sketerm: browser session: a window could not be kept: {s}\n", .{@errorName(err)});
             return null;
         };
-        if (layout.tabs.len == 0) continue;
-        var width: c_int = 0;
-        var height: c_int = 0;
-        c.gtk_window_get_default_size(@ptrCast(win.app_window), &width, &height);
-        out.append(arena, .{
-            .width = width,
-            .height = height,
-            .maximized = c.gtk_window_is_maximized(@ptrCast(win.app_window)) != 0,
-            .layout = layout,
-        }) catch return null;
+        if (saved.layout.tabs.len == 0) continue;
+        out.append(arena, saved) catch return null;
     }
     if (out.items.len == 0) return null;
     return std.json.Stringify.valueAlloc(gpa, Session{ .windows = out.items }, .{}) catch null;
+}
+
+fn windowState(win: *Window, arena: std.mem.Allocator) !SavedWindow {
+    var width: c_int = 0;
+    var height: c_int = 0;
+    c.gtk_window_get_default_size(@ptrCast(win.app_window), &width, &height);
+    return .{
+        .width = width,
+        .height = height,
+        .maximized = c.gtk_window_is_maximized(@ptrCast(win.app_window)) != 0,
+        .layout = try win.collectLayout(arena),
+    };
+}
+
+// ── what was closed ──────────────────────────────────────────────
+
+/// One page of a browser with several (`webgroup.zig`) closes.
+pub fn pageClosed(face: *webface.WebFace) void {
+    if (!state.live or !face.isKept()) return;
+    var arena = std.heap.ArenaAllocator.init(state.gpa);
+    defer arena.deinit();
+    const page = face.pageState(arena.allocator()) catch return;
+    if (page.url.len != 0) remember(.page, page);
+}
+
+/// A tab of `win` closes with everything in it.
+pub fn tabClosed(win: *Window, tab: *c.AdwTabPage) void {
+    if (!state.live or win.popup_window) return;
+    var arena = std.heap.ArenaAllocator.init(state.gpa);
+    defer arena.deinit();
+    const spec = (win.tabSpec(arena.allocator(), tab) catch return) orelse return;
+    if (hasAddress(spec.tree)) remember(.tab, spec);
+}
+
+fn windowClosed(win: *Window) void {
+    var arena = std.heap.ArenaAllocator.init(state.gpa);
+    defer arena.deinit();
+    const saved = windowState(win, arena.allocator()) catch return;
+    for (saved.layout.tabs) |tab| if (hasAddress(tab.tree)) return remember(.window, saved);
+}
+
+/// Whether there is a page to go back to: a blank tab is not worth a key.
+fn hasAddress(tree: layout_mod.Tree) bool {
+    switch (tree) {
+        .pane => |pane| {
+            const web = pane.web orelse return true;
+            for (web.pages) |page| if (page.url.len != 0) return true;
+            return false;
+        },
+        .split => |split| {
+            for (split.children) |child| if (hasAddress(child)) return true;
+            return false;
+        },
+    }
+}
+
+fn remember(kind: @FieldType(Closed, "kind"), value: anytype) void {
+    const json = std.json.Stringify.valueAlloc(state.gpa, value, .{}) catch return;
+    if (state.closed.items.len == MAX_CLOSED) state.gpa.free(state.closed.orderedRemove(0).json);
+    state.closed.append(state.gpa, .{ .kind = kind, .json = json }) catch state.gpa.free(json);
+}
+
+pub fn canReopen() bool {
+    return state.closed.items.len != 0;
+}
+
+/// Bring back what was closed last, a tab in `win`.
+pub fn reopen(win: *Window) void {
+    const last = state.closed.pop() orelse return;
+    defer state.gpa.free(last.json);
+    const err = switch (last.kind) {
+        .page => reopenPage(win, last.json),
+        .tab => reopenTab(win, last.json),
+        .window => reopenWindow(win, last.json),
+    };
+    err catch |e| std.debug.print("sketerm: browser session: cannot reopen: {s}\n", .{@errorName(e)});
+}
+
+const read_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+
+fn reopenPage(win: *Window, json: []const u8) !void {
+    const page = try std.json.parseFromSlice(web_model.PageState, state.gpa, json, read_options);
+    defer page.deinit();
+    if (win.browserPagesInSidebar()) if (win.selectedTabPane()) |pane| if (webgroup.Group.fromPane(pane)) |group| {
+        group.setActive(try webface.WebFace.attachPageSaved(state.gpa, group, page.value, null));
+        return;
+    };
+    try win.newSavedWebTab(page.value);
+}
+
+fn reopenTab(win: *Window, json: []const u8) !void {
+    const tab = try std.json.parseFromSlice(layout_mod.TabSpec, state.gpa, json, read_options);
+    defer tab.deinit();
+    try win.newTabFromSpec(tab.value, false);
+    if (win.selectedTabPane()) |pane| pane.focusFace();
+}
+
+fn reopenWindow(win: *Window, json: []const u8) !void {
+    const saved = try std.json.parseFromSlice(SavedWindow, state.gpa, json, read_options);
+    defer saved.deinit();
+    webface.setRestoreAsleep(true);
+    defer webface.setRestoreAsleep(false);
+    openWindow(win, saved.value);
 }
 
 fn write(bytes: []const u8) void {
@@ -212,7 +323,7 @@ fn save(path: []const u8, bytes: []const u8) !void {
 fn load(gpa: std.mem.Allocator, path: []const u8) !std.json.Parsed(Session) {
     const bytes = (try readfile.sized(gpa, path, MAX_BYTES)) orelse return error.BadFile;
     defer gpa.free(bytes);
-    return std.json.parseFromSlice(Session, gpa, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    return std.json.parseFromSlice(Session, gpa, bytes, read_options);
 }
 
 fn forget(gpa: std.mem.Allocator) void {
@@ -230,12 +341,11 @@ fn filePath(gpa: std.mem.Allocator) ![]u8 {
 
 test "a browser session comes back with its windows, tabs and pages" {
     const t = std.testing;
-    const web = @import("../web/model.zig");
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(t.allocator, ".zig-cache/tmp/{s}/state/web-session.json", .{&tmp.sub_path});
     defer t.allocator.free(path);
-    const pages = [_]web.PageState{
+    const pages = [_]web_model.PageState{
         .{ .url = "https://a.example/", .title = "A", .scroll_y = 40 },
         .{ .url = "https://b.example/", .title = "B", .parent = 0, .route = "tor", .container = 3 },
     };

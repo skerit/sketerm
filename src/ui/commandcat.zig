@@ -256,8 +256,8 @@ pub const curated = [_]Row{
     .{ .group = .tabs, .icon = "window-new-symbolic", .title = "Move Tab to New Window", .desc = "Give this tab a window of its own.", .action = .detach_tab, .in = not_files_app },
     .{ .group = .tabs, .icon = "window-close-symbolic", .title = "Close Tab", .desc = "Close this tab.", .action = .close_tab, .on = not_files },
     .{ .group = .tabs, .icon = "window-close-symbolic", .title = "Close Window Tab", .desc = "Close this window's tab with everything in it.", .action = .close_tab, .on = files_front, .in = not_files_app },
-    // What a browser window closed was a page, and this brings back shells.
     .{ .group = .tabs, .icon = "edit-undo-symbolic", .title = "Restore Closed Tab", .desc = "Bring back the tab you closed last.", .action = .restore_closed_tab, .on = not_files, .in = not_web_app },
+    .{ .group = .tabs, .icon = "edit-undo-symbolic", .title = "Reopen Closed Tab", .desc = "Bring back the page or the window you closed last.", .action = .restore_closed_tab, .on = page_front, .in = web_app },
     .{ .group = .tabs, .icon = "edit-undo-symbolic", .title = "Restore Closed Window Tab", .desc = "Bring back the window tab you closed last.", .action = .restore_closed_tab, .on = files_front, .in = terminal_app },
     .{ .group = .tabs, .icon = "go-next-symbolic", .title = "Next Tab", .desc = "Go to the next tab.", .action = .next_tab },
     .{ .group = .tabs, .icon = "go-previous-symbolic", .title = "Previous Tab", .desc = "Go to the previous tab.", .action = .prev_tab },

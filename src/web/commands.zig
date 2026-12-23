@@ -27,6 +27,7 @@ pub const Command = enum {
     new_incognito_tab,
     new_window,
     close_tab,
+    reopen_tab,
     // The page.
     find,
     zoom_in,
@@ -74,13 +75,14 @@ pub fn info(cmd: Command) Info {
         .new_incognito_tab => .{ .label = "New Incognito Tab", .icon = "view-private-symbolic", .accels = &.{"<Control><Shift>n"} },
         .new_window => .{ .label = "New Window", .icon = "window-new-symbolic", .accels = &.{"<Control>n"} },
         .close_tab => .{ .label = "Close Tab", .icon = "window-close-symbolic", .accels = &.{"<Control>w"} },
+        .reopen_tab => .{ .label = "Reopen Closed Tab", .icon = "edit-undo-symbolic", .accels = &.{"<Control><Shift>t"} },
 
         .find => .{ .label = "Find in Page\u{2026}", .icon = "edit-find-symbolic", .accels = &.{"<Control>f"} },
         .zoom_in => .{ .label = "Zoom In", .icon = "zoom-in-symbolic", .accels = &.{ "<Control>plus", "<Control>equal", "<Control>KP_Add" } },
         .zoom_out => .{ .label = "Zoom Out", .icon = "zoom-out-symbolic", .accels = &.{ "<Control>minus", "<Control>KP_Subtract" } },
         .zoom_reset => .{ .label = "Reset Zoom", .icon = "zoom-original-symbolic", .accels = &.{ "<Control>0", "<Control>KP_0" } },
         .reader => .{ .label = "Reader View", .icon = "sketerm-reader-symbolic" },
-        .print => .{ .label = "Print to PDF\u{2026}", .icon = "document-print-symbolic" },
+        .print => .{ .label = "Print to PDF\u{2026}", .icon = "document-print-symbolic", .accels = &.{"<Control>p"} },
         .copy_address => .{ .label = "Copy Page URL", .icon = "edit-copy-symbolic" },
         .bookmark => .{ .label = "Bookmark This Page", .icon = "sketerm-starred-symbolic", .accels = &.{"<Control>d"} },
         .fill_password => .{ .label = "Fill Password\u{2026}", .icon = "dialog-password-symbolic" },
@@ -88,13 +90,13 @@ pub fn info(cmd: Command) Info {
         .site_style => .{ .label = "Edit Site Style\u{2026}", .icon = "applications-graphics-symbolic" },
 
         .bookmarks => .{ .label = "Bookmarks", .icon = "sketerm-starred-symbolic" },
-        .history => .{ .label = "History", .icon = "document-open-recent-symbolic" },
-        .downloads => .{ .label = "Downloads", .icon = "folder-download-symbolic" },
+        .history => .{ .label = "History", .icon = "document-open-recent-symbolic", .accels = &.{"<Control>h"} },
+        .downloads => .{ .label = "Downloads", .icon = "folder-download-symbolic", .accels = &.{"<Control>j"} },
         .containers => .{ .label = "Containers\u{2026}", .icon = "system-users-symbolic" },
         .extensions => .{ .label = "Extensions\u{2026}", .icon = "application-x-addon-symbolic" },
         .userscripts => .{ .label = "Userscripts\u{2026}", .icon = "text-x-script-symbolic" },
         .filter_lists => .{ .label = "Filter Lists\u{2026}", .icon = "security-high-symbolic" },
-        .devtools => .{ .label = "Open DevTools", .icon = "applications-engineering-symbolic" },
+        .devtools => .{ .label = "Open DevTools", .icon = "applications-engineering-symbolic", .accels = &.{ "F12", "<Control><Shift>i" } },
         .show_shell => .{ .label = "Show Shell", .icon = "sketerm-terminal-symbolic" },
     };
 }
@@ -115,7 +117,8 @@ pub fn accels(cmd: Command, place: Place) []const []const u8 {
 /// Whether `cmd` means anything in such a window.
 pub fn belongs(cmd: Command, place: Place) bool {
     return switch (cmd) {
-        .new_window => place == .browser,
+        // A terminal window reopens its tabs, shells and all, by its own key.
+        .new_window, .reopen_tab => place == .browser,
         // Nobody asked for the shell under a page of `sketerm web`.
         .show_shell => place == .terminal,
         else => true,
@@ -124,7 +127,7 @@ pub fn belongs(cmd: Command, place: Place) bool {
 
 /// What the toolbar has beside the menu, and a tab on itself. None of it
 /// goes away in a narrow window, so the menu does not repeat it.
-pub const ON_BUTTONS = [_]Command{ .address, .back, .forward, .reload, .reader, .bookmark, .close_tab };
+pub const ON_BUTTONS = [_]Command{ .address, .back, .forward, .reload, .reader, .bookmark, .close_tab, .reopen_tab };
 
 /// A run of menu rows.
 pub const Section = struct {

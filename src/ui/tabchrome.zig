@@ -66,18 +66,21 @@ pub fn onTabContextMenu(ctx: ?*anyopaque, page: *c.AdwTabPage, anchor: *c.GtkWid
 
     c.gtk_box_append(@ptrCast(list), c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL));
 
-    addTabMenuVerb(self, popover, list, page, .rename_tab);
+    // What a terminal does in the back is nothing a page does.
+    const pages = Window.webIdentity();
+    if (!pages) addTabMenuVerb(self, popover, list, page, .rename_tab);
     addTabMenuVerb(self, popover, list, page, .duplicate_tab);
     addTabMenuVerb(self, popover, list, page, .color_tab);
     addTabMenuVerb(self, popover, list, page, .toggle_pin_tab);
     if (c.adw_tab_view_get_n_pages(self.tab_view) > 1 and c.adw_tab_page_get_pinned(page) == 0)
         addTabMenuAction(self, popover, list, page, "Move to New Window", "window-new-symbolic", .{ .page = .move_new_window });
 
-    c.gtk_box_append(@ptrCast(list), c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL));
-
-    const s = tab_effects.tabSettings(page);
-    addTabMenuToggle(self, list, page, "Show activity", s.show_activity, .show_activity);
-    addTabMenuToggle(self, list, page, "Warn inactivity", s.warn_inactive, .warn_inactive);
+    if (!pages) {
+        c.gtk_box_append(@ptrCast(list), c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL));
+        const s = tab_effects.tabSettings(page);
+        addTabMenuToggle(self, list, page, "Show activity", s.show_activity, .show_activity);
+        addTabMenuToggle(self, list, page, "Warn inactivity", s.warn_inactive, .warn_inactive);
+    }
 
     // Tree verbs, only where the tab actually heads a subtree.
     if (self.tab_forest.hasChildren(page)) {
@@ -89,6 +92,8 @@ pub fn onTabContextMenu(ctx: ?*anyopaque, page: *c.AdwTabPage, anchor: *c.GtkWid
     }
 
     c.gtk_box_append(@ptrCast(list), c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL));
+    if (pages and @import("websession.zig").canReopen())
+        addTabMenuAction(self, popover, list, page, "Reopen Closed Tab", "edit-undo-symbolic", .{ .verb = .restore_closed_tab });
     addTabMenuAction(self, popover, list, page, "Close Tab", "window-close-symbolic", .{ .page = .close });
 
     // Measured on Adwaita/GTK 4.22: this box's minimum height EQUALS its

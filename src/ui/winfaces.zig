@@ -126,6 +126,16 @@ pub fn newWebTabInContainer(self: *Window, container: u32, url: ?[]const u8) !vo
     try newWebTabIn(self, url, container, null);
 }
 
+/// A page of `websession.zig` in a tab of its own.
+pub fn newSavedWebTab(self: *Window, saved: @import("../web/model.zig").PageState) !void {
+    const before = self.panes.items.len;
+    try self.newShellTab("Web");
+    if (self.panes.items.len <= before) return error.TabSpawnFailed;
+    const pane = self.panes.items[self.panes.items.len - 1];
+    const face = try @import("webface.zig").WebFace.attachSaved(self.allocator, pane, saved);
+    accentTab(self, pane, face.container);
+}
+
 /// Web tab in an identity and, when `route` is given, on that route
 /// (src/web/route.zig) from the first request on. The container's
 /// accent colors the tab.

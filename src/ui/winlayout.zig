@@ -433,6 +433,7 @@ pub const ClosedTabs = struct {
 /// are torn down. Stores title + first-pane cwd + active profile.
 /// Splits aren't preserved — the restore spawns a single shell.
 pub fn captureClosedTab(self: *Window, page: *c.AdwTabPage, root: *c.GtkWidget) void {
+    if (Window.webIdentity()) return @import("websession.zig").tabClosed(self, page);
     const title = c.adw_tab_page_get_title(page);
     var entry: winmod.ClosedTab = .{
         .title = if (title == null) "Tab" else std.mem.span(@as([*:0]const u8, @ptrCast(title))),
@@ -453,6 +454,7 @@ pub const MAX_CLOSED_TABS: usize = 16;
 /// Pop the most-recently-closed tab and respawn it with its
 /// captured title / cwd / profile. No-op when the ring is empty.
 pub fn restoreLastClosed(self: *Window) void {
+    if (Window.webIdentity()) return @import("websession.zig").reopen(self);
     const snapshot = self.closed.ring.pop() orelse return;
     defer snapshot.arena.deinit();
     const entry = snapshot.tab;
@@ -616,39 +618,11 @@ pub fn collectLayout(self: *Window, arena: std.mem.Allocator) !layout_mod.Layout
     const n_pages = c.adw_tab_view_get_n_pages(self.tab_view);
     var i: c_int = 0;
     while (i < n_pages) : (i += 1) {
-        const page = c.adw_tab_view_get_nth_page(self.tab_view, i);
-        const wrapper = c.adw_tab_page_get_child(page);
-        const root = c.gtk_widget_get_first_child(@ptrCast(wrapper));
-        if (root == null) return error.MissingChild;
-
-        const title_cstr = c.adw_tab_page_get_title(page);
-        const title = if (title_cstr != null) std.mem.span(@as([*:0]const u8, @ptrCast(title_cstr))) else "";
-
-        verifyTreeModel(self, page.?, root.?);
-        // Model-based serialization (correct even while zoomed);
-        // widget walk only as fallback for a missing model.
-        // Only a wholly transient tab may be omitted. An error must
-        // abort the snapshot before the atomic replacement.
-        const tree = if (Window.tabTreeOf(page.?)) |t|
-            (try modelTreeToLayout(self, arena, t.root)) orelse continue
-        else
-            (try collectTree(self, arena, root.?)) orelse continue;
+        const page = c.adw_tab_view_get_nth_page(self.tab_view, i).?;
+        const spec = (try tabSpec(self, arena, page)) orelse continue;
         if (page == selected) selected_tab = @intCast(tabs.items.len);
-        try tabs.append(arena, .{
-            .title = try arena.dupe(u8, title),
-            .tree = tree,
-            .pinned = c.adw_tab_page_get_pinned(page) != 0,
-            .color = if (Window.tabColorOf(page.?)) |col| try tabColorHex(arena, col) else null,
-            .title_locked = c.g_object_get_data(@ptrCast(@alignCast(page)), "sketerm-title-locked") != null,
-            .show_activity = tab_effects.tabSettings(page.?).show_activity,
-            .warn_inactive = tab_effects.tabSettings(page.?).warn_inactive,
-            // Tree-style tabs: `tree_parent` is patched in below, once
-            // every kept tab has an index; a parent can sit AFTER its
-            // child in view order, so it cannot be resolved here.
-            .tree_parent = null,
-            .collapsed = self.tab_forest.isCollapsed(page.?),
-        });
-        try kept.append(arena, page.?);
+        try tabs.append(arena, spec);
+        try kept.append(arena, page);
     }
     // Second pass: parent pointers become indices into `tabs` (see
     // Forest.parentIndices for why a view position will not do).
@@ -656,6 +630,36 @@ pub fn collectLayout(self: *Window, arena: std.mem.Allocator) !layout_mod.Layout
     self.tab_forest.parentIndices(kept.items, parents);
     for (parents, 0..) |p, idx| tabs.items[idx].tree_parent = p;
     return .{ .version = 2, .tabs = try tabs.toOwnedSlice(arena), .selected_tab = selected_tab };
+}
+
+/// One tab of a layout; null for a wholly transient one, which is the only
+/// kind that may be left out: an error must abort the snapshot before the
+/// atomic replacement. Its `tree_parent` is the caller's to fill in, once
+/// every kept tab has an index: a parent can sit AFTER its child.
+pub fn tabSpec(self: *Window, arena: std.mem.Allocator, page: *c.AdwTabPage) !?layout_mod.TabSpec {
+    const wrapper = c.adw_tab_page_get_child(page);
+    const root = c.gtk_widget_get_first_child(@ptrCast(wrapper)) orelse return error.MissingChild;
+
+    const title_cstr = c.adw_tab_page_get_title(page);
+    const title = if (title_cstr != null) std.mem.span(@as([*:0]const u8, @ptrCast(title_cstr))) else "";
+
+    verifyTreeModel(self, page, root);
+    // Model-based serialization (correct even while zoomed);
+    // widget walk only as fallback for a missing model.
+    const tree = (if (Window.tabTreeOf(page)) |t|
+        try modelTreeToLayout(self, arena, t.root)
+    else
+        try collectTree(self, arena, root)) orelse return null;
+    return .{
+        .title = try arena.dupe(u8, title),
+        .tree = tree,
+        .pinned = c.adw_tab_page_get_pinned(page) != 0,
+        .color = if (Window.tabColorOf(page)) |col| try tabColorHex(arena, col) else null,
+        .title_locked = c.g_object_get_data(@ptrCast(@alignCast(page)), "sketerm-title-locked") != null,
+        .show_activity = tab_effects.tabSettings(page).show_activity,
+        .warn_inactive = tab_effects.tabSettings(page).warn_inactive,
+        .collapsed = self.tab_forest.isCollapsed(page),
+    };
 }
 
 /// A pane that PRESENTS a view it did not create — today only a
@@ -1007,6 +1011,7 @@ pub fn saveLayoutQuietly(self: *Window) void {
 /// another shell here in this dir as this profile."
 pub fn duplicateCurrentTab(self: *Window) void {
     const pane = self.focusedPane() orelse return;
+    if (pane.webFaceVisible()) if (@import("webface.zig").WebFace.fromPane(pane)) |face| return face.duplicate();
 
     // Detect single-pane vs split-tree by inspecting the tab page's
     // root widget. Single-pane case wins by preserving the profile

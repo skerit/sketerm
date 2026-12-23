@@ -1357,6 +1357,7 @@ pub const Window = struct {
     // ── Layout persistence: split out to ui/winlayout.zig ──
     const winlayout = @import("winlayout.zig");
     pub const newTabFromSpec = winlayout.newTabFromSpec;
+    pub const tabSpec = winlayout.tabSpec;
     pub const restoreLastClosed = winlayout.restoreLastClosed;
     pub const loadLayoutDefault = winlayout.loadLayoutDefault;
     pub const loadLayoutFromPath = winlayout.loadLayoutFromPath;
@@ -1444,6 +1445,7 @@ pub const Window = struct {
     pub const newBrowserTabFromReveal = winfaces.newBrowserTabFromReveal;
     pub const newWebTab = winfaces.newWebTab;
     pub const newWebTabAt = winfaces.newWebTabAt;
+    pub const newSavedWebTab = winfaces.newSavedWebTab;
     pub const newWebTabInContainer = winfaces.newWebTabInContainer;
     pub const newIncognitoWebTab = winfaces.newIncognitoWebTab;
     pub const newTorWebTab = winfaces.newTorWebTab;

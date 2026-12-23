@@ -43,15 +43,10 @@ pub fn openDevTools(self: *WebFace) void {
 pub fn onDevToolsView(self: *WebFace, dev_view: u32, reason: []const u8) void {
     self.devtools_pending = false;
     if (dev_view == 0) {
-        // `windowed` is not a failure: the inspector IS open, the
-        // engine just insisted on giving it a window of its own
-        // (every CEF 151 build does — src/web/cefhost.zig
-        // `adoptBrowser`). Saying "could not open" there would be a
-        // lie about a window the user is looking at.
-        if (std.mem.eql(u8, reason, "windowed")) {
-            self.toast("DevTools opened in its own window (this browser engine cannot render it inside a pane).");
-            return;
-        }
+        // `windowed` is no failure: the engine insisted on giving the
+        // inspector a window of its own (`cefhost.zig` `adoptBrowser`),
+        // which speaks for itself.
+        if (std.mem.eql(u8, reason, "windowed")) return;
         self.toast("The browser engine did not open DevTools for this page.");
         return;
     }

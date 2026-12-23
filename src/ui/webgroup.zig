@@ -295,6 +295,7 @@ pub const Group = struct {
     /// forest promotes the children, matching the window-level tree.
     fn dropPage(self: *Group, face: *WebFace) void {
         const idx = self.indexOf(face) orelse return;
+        @import("websession.zig").pageClosed(face);
         if (self.current == face) self.current = null;
         _ = self.pages.orderedRemove(idx);
         self.forest.remove(face) catch {};

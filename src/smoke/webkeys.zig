@@ -3,15 +3,15 @@
 //!
 //! In a window of `sketerm web`: the reload keys load the page again,
 //! Ctrl+= and Ctrl+0 are the page's zoom, Ctrl+L and F6 reach the address
-//! bar, from where the page's keys work too (Ctrl+Shift+T is one a
-//! GtkText keeps for itself), Ctrl+W closes one page, the main menu has
-//! the keyboard once a click opened it, Ctrl+Tab goes through the pages in
-//! the tree sidebar and on to the window's next tab, and Ctrl+Shift+N and
-//! Ctrl+N open an incognito tab and a window. A middle click on a link
-//! opens it behind the page, and a private page's as a private one. In a
-//! terminal window
-//! Ctrl+Shift+R reloads where it would split a terminal, and Ctrl+W on the
-//! only page leaves no shell nobody asked for.
+//! bar, from where the page's keys work too (Ctrl+Shift+T, which reopens
+//! a closed tab, is one a GtkText keeps for itself), Ctrl+W closes one
+//! page, the main menu has the keyboard once a click opened it, Ctrl+Tab
+//! goes through the pages in the tree sidebar and on to the window's next
+//! tab, and Ctrl+Shift+N and Ctrl+N open an incognito tab and a window. A
+//! middle click on a link opens it behind the page, and a private page's
+//! as a private one. In a terminal window Ctrl+Shift+R reloads where it
+//! would split a terminal, and Ctrl+W on the only page leaves no shell
+//! nobody asked for.
 
 const std = @import("std");
 const appdrive = @import("../ipc/appdrive.zig");
@@ -238,9 +238,10 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
 
     // A new tab opens with the keyboard in its address bar.
     _ = rig.after("ctrl+t", 2, "") orelse return "Ctrl+T opened no tab";
-    _ = rig.after("ctrl+shift+t", 3, "") orelse return "Ctrl+Shift+T in the address bar opened no tab";
-    _ = rig.after("ctrl+w", 2, "") orelse return "Ctrl+W did not close one tab";
-    _ = rig.after("ctrl+w", 1, "/two") orelse return "the second Ctrl+W did not come back to the first tab";
+    _ = rig.after("ctrl+w", 1, "/two") orelse return "Ctrl+W did not close the new tab";
+    rig.press("ctrl+l");
+    _ = rig.after("ctrl+shift+t", 2, "/link") orelse return "Ctrl+Shift+T in the address bar did not reopen the link's tab";
+    _ = rig.after("ctrl+w", 1, "/two") orelse return "Ctrl+W did not close the reopened tab";
 
     // The menu has the keyboard once it is open, on its first row: New Tab.
     if (!rig.openMenu()) return "the browser's main menu did not open";
@@ -253,6 +254,9 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     const blank = rig.after("ctrl+t", 2, "") orelse return "Ctrl+T beside the sidebar opened no page";
     if (blank.pane != two.pane) return "Ctrl+T beside the sidebar opened a window tab instead of a page";
     _ = rig.go(2, port, "/three") orelse return "the page beside the sidebar did not load";
+    _ = rig.after("ctrl+w", 1, "/two") orelse return "Ctrl+W did not close the page beside the sidebar";
+    const three = rig.after("ctrl+shift+t", 2, "/three") orelse return "Ctrl+Shift+T did not reopen the page beside the sidebar";
+    if (three.pane != two.pane) return "the page beside the sidebar came back as a window tab";
     _ = rig.after("ctrl+Tab", 2, "/two") orelse return "Ctrl+Tab on a page did not go to the next page";
     rig.press("F6");
     _ = rig.after("ctrl+Tab", 2, "/three") orelse return "Ctrl+Tab in the address bar did not go to the next page";

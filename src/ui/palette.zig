@@ -304,7 +304,7 @@ fn windowCanAct(window: *Window, pane: ?*Pane, action: input.Action) bool {
             const p = page orelse break :blk false;
             break :blk window.tab_forest.hasChildren(p) and window.tab_forest.isCollapsed(p) == want_folded;
         },
-        .restore_closed_tab => if (folders) |view| view.closed_tabs.closed.items.len > 0 else window.closed.ring.items.len > 0,
+        .restore_closed_tab => if (Window.webIdentity()) @import("websession.zig").canReopen() else if (folders) |view| view.closed_tabs.closed.items.len > 0 else window.closed.ring.items.len > 0,
         .pane_next, .pane_prev, .zoom_pane => blk: {
             const tree = Window.tabTreeOf(page orelse break :blk false) orelse break :blk false;
             break :blk tree.countLeaves() > 1;

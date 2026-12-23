@@ -12,6 +12,7 @@ const classicmenu = @import("../browser/classicmenu.zig");
 const commandcat = @import("../commandcat.zig");
 const input = @import("../input.zig");
 const toolbtn = @import("../toolbtn.zig");
+const websession = @import("../websession.zig");
 const webhistory = @import("../webhistory.zig");
 const webroute = @import("../../web/route.zig");
 const webstore = @import("../webstore.zig");
@@ -45,6 +46,7 @@ pub fn run(self: *WebFace, cmd: Command) void {
         .new_incognito_tab => win.newIncognitoWebTab() catch |err| logActionError("new_incognito_web_tab", err),
         .new_window => _ = win.openWebWindow(&.{}, null) catch |err| return logActionError("open_web_window", err),
         .close_tab => if (self.group()) |g| g.closePage(self, g.closePolicy()),
+        .reopen_tab => websession.reopen(win),
 
         .find => self.openFind(),
         .zoom_in => self.zoomStep(1),
@@ -77,6 +79,7 @@ pub fn available(self: *WebFace, cmd: Command) bool {
         .back => self.can_back,
         .forward => self.can_fwd,
         .copy_address, .bookmark => self.url != null,
+        .reopen_tab => websession.canReopen(),
         // Both are kept for a site, which about:blank is not.
         .allow_popups, .site_style => self.nav_origin != null,
         // The strip shows itself when a download starts; this is how it
@@ -131,7 +134,7 @@ fn offered(self: *WebFace, cmd: Command) bool {
     if (!cmds.belongs(cmd, place())) return false;
     return switch (cmd) {
         // A popup is one page in a window without tabs.
-        .new_tab, .new_incognito_tab, .containers => if (self.ownerWindow()) |win| !win.popup_window else false,
+        .new_tab, .new_incognito_tab, .reopen_tab, .containers => if (self.ownerWindow()) |win| !win.popup_window else false,
         else => true,
     };
 }
@@ -193,6 +196,7 @@ fn windowAction(cmd: Command) ?input.Action {
     return switch (cmd) {
         .new_tab => .new_web_tab,
         .new_incognito_tab => .new_incognito_web_tab,
+        .reopen_tab => .restore_closed_tab,
         .find => .search_open,
         .zoom_in => .font_inc,
         .zoom_out => .font_dec,
@@ -211,10 +215,15 @@ fn windowAction(cmd: Command) ?input.Action {
     };
 }
 
-/// The window action whose default key `cmd` takes over a page: every
-/// browser reloads with Ctrl+Shift+R, and a split has its menu row.
+/// The window action whose default key `cmd` takes over a page: these are
+/// the keys of every browser, and what they lose has its menu row.
 fn shadowed(cmd: Command) ?input.Action {
-    return if (cmd == .reload_no_cache) .split_v else null;
+    return switch (cmd) {
+        .reload_no_cache => .split_v,
+        .reopen_tab => .new_tab,
+        .devtools => .toggle_pin_tab,
+        else => null,
+    };
 }
 
 /// The key table of the window around a page.
@@ -320,6 +329,12 @@ pub fn onTabKey(
     const pane = self.pane orelse return 0;
     const ictx = pane.input_ctx orelse return 0;
     const action = input.matchWithDefaults(ictx.bindings, keyval, state) orelse return 0;
+    if (forKey(place(), keyval, state)) |cmd| {
+        if (cmd == .reopen_tab and offered(self, cmd) and WindowKeys.of(self).claim(cmd, keyval, state) == null) {
+            run(self, cmd);
+            return 1;
+        }
+    }
     return switch (action) {
         .new_tab, .close_tab, .next_tab, .prev_tab => input.runAction(ictx, action),
         else => 0,
