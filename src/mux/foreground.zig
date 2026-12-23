@@ -283,6 +283,13 @@ pub const Foreground = struct {
     }
 };
 
+/// Whether process `pid` is the program called `name`, by the rule for what is in front.
+pub fn runsProgram(pid: c.pid_t, name: []const u8) bool {
+    var fg = Foreground{};
+    const seen = fg.read(pid) orelse return false;
+    return seen.role == .program and std.mem.eql(u8, seen.name(), name);
+}
+
 /// Whether a program reads this terminal key by key, as every full-screen one does, and a shell
 /// while a line is typed at its prompt.
 pub fn rawMode(master_fd: c_int) bool {
@@ -493,6 +500,8 @@ test "a command that is the whole session is in front of itself" {
     defer term.stop();
     try term.expectProgram("sleep", false);
     try t.expectEqualStrings("sleep", term.fg.name());
+    try t.expect(runsProgram(term.child, "sleep"));
+    try t.expect(!runsProgram(term.child, "claude") and !runsProgram(0, "sleep"));
 }
 
 /// Kernels without CONFIG_PROC_CHILDREN name the starter only.

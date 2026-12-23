@@ -2,10 +2,10 @@
 //! `sketerm mcp hook` (a Claude Code hook command) and `sketerm mcp
 //! statusline` (its status line command) find the sketerm MCP servers
 //! their client started (the calling process's ancestry against the
-//! registry, the walk `sketerm mcp agents` does; `--parent PID`
-//! overrides) and post one `agentwait.Presence` line to each one's
-//! waiter socket. The server maps it (`stateFor`) and re-registers as a
-//! peer with it.
+//! registry, the walk `sketerm mcp agents` does, ended at the nearest
+//! Claude Code; `--parent PID` overrides) and post one
+//! `agentwait.Presence` line to each one's waiter socket. The server maps
+//! it (`stateFor`) and re-registers as a peer with it.
 //!
 //! Neither may ever hold up its client: the hook exits 0 whatever
 //! happens and bounds its whole run; it prints nothing on stdout
@@ -32,6 +32,7 @@ const agentwait = @import("agentwait.zig");
 const agentsline = @import("agentsline.zig");
 const sockpath = @import("../mux/sockpath.zig");
 const muxclient = @import("../mux/client.zig");
+const foreground = @import("../mux/foreground.zig");
 const peermail = @import("../mux/peermail.zig");
 const PeerState = vocab.PeerState;
 
@@ -163,13 +164,25 @@ pub fn serverSockets(arena: std.mem.Allocator, entries: []const registry.Entry, 
 }
 
 /// The processes whose servers are this client's, nearest first: this
-/// process's ancestry, or `parent` alone when given.
+/// process's ancestry up to its Claude Code, or `parent` alone when given.
 fn clientChain(buf: *[agentsline.MAX_ANCESTRY]c.pid_t, parent: ?c.pid_t) []const c.pid_t {
     if (parent) |p| {
         buf[0] = p;
         return buf[0..1];
     }
-    return agentsline.ancestry(buf, c.getpid(), platform.parentOf);
+    return upToClient(agentsline.ancestry(buf, c.getpid(), platform.parentOf), isClaude);
+}
+
+/// `chain` up to the first that `isClient`, all of it when none is. Beyond
+/// it may stand another session, from whose shell this one was started
+/// (`claude -p`) without any server of its own.
+fn upToClient(chain: []const c.pid_t, isClient: *const fn (c.pid_t) bool) []const c.pid_t {
+    for (chain, 1..) |pid, n| if (isClient(pid)) return chain[0..n];
+    return chain;
+}
+
+fn isClaude(pid: c.pid_t) bool {
+    return foreground.runsProgram(pid, "claude");
 }
 
 /// The servers this process's client started, found by walking this
@@ -647,6 +660,18 @@ test "servers: the nearest ancestor that started one, all of its servers" {
     try t.expectEqualDeep(@as([]const []const u8, &.{ "/s/b.sock", "/s/c.sock" }), try serverSockets(a, &entries, &.{20}));
     // An ancestry that started none: nothing (another client's server is never taken).
     try t.expectEqual(@as(usize, 0), (try serverSockets(a, &entries, &.{ 41, 1 })).len);
+    // sh (50) -> claude -p (40), which started none -> sh (30) -> claude
+    // (20): what the inner one reports is not said of the outer one.
+    const claudes = struct {
+        fn is(pid: c.pid_t) bool {
+            return pid == 40 or pid == 20;
+        }
+    }.is;
+    try t.expectEqualSlices(c.pid_t, &.{ 50, 40 }, upToClient(&.{ 50, 40, 30, 20, 10 }, claudes));
+    try t.expectEqual(@as(usize, 0), (try serverSockets(a, &entries, upToClient(&.{ 50, 40, 25, 20 }, claudes))).len);
+    try t.expectEqual(@as(usize, 2), (try serverSockets(a, &entries, upToClient(&.{ 50, 20, 10 }, claudes))).len);
+    // Another client's shell (opencode): its whole ancestry, as before.
+    try t.expectEqualSlices(c.pid_t, &.{ 50, 10 }, upToClient(&.{ 50, 10 }, claudes));
 }
 
 test "the printed settings: every subscribed event async but UserPromptSubmit, the status line with its interval" {

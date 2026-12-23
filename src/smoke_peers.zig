@@ -801,6 +801,15 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
     // 23. Stop: idle again.
     expectSilentOk(runInTree(arena, runs, exe, std.fmt.allocPrint(arena, "'{{exe}}' mcp hook < '{s}'", .{stop_in}) catch fail("oom"), "23. hook"), "23. hook");
     _ = awaitState(&bob2, arena, "alice", "idle", "23. alice idle");
+    // 23a. A Claude Code started from her shell that runs no server of its
+    //      own takes a prompt: not hers, so she stays idle. (The hook of a
+    //      prompt waits for a server's answer, so nothing is on its way.)
+    {
+        const inner = std.fmt.allocPrint(arena, "ln -s /bin/sh '{s}/claude'; '{s}/claude' -c \"'{{exe}}' mcp hook < '{s}'; :\"", .{ runs, runs, prompt_in }) catch fail("oom");
+        expectSilentOk(runInTree(arena, runs, exe, inner, "23a. hook"), "23a. hook");
+        _ = c.usleep(200_000);
+        expectStr(listed(&bob2, arena, "alice", "23a.") orelse fail("23a. alice not listed"), "state", "idle", "23a. what a Claude inside alice's shell does");
+    }
     // 24. The status line: the user's command's output byte for byte, and
     //     alice's context use and model in bob2's list; her capabilities
     //     report presence.
