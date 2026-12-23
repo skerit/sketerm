@@ -502,7 +502,9 @@ fn userCommand(arena: std.mem.Allocator, f: ?adapter.Facts, text: []const u8) ?[
 }
 
 /// Run `cmd` under `/bin/sh -c` with `input` on its stdin and `out_fd` as
-/// its stdout (bytes pass straight through), `NESTED_ENV` set.
+/// its stdout (bytes pass straight through), `NESTED_ENV` set. A status
+/// line runs every few seconds and may be killed halfway, so a git in it
+/// takes no lock: a leftover one would stop the user's own commits.
 /// @return its exit status (1 when it cannot run, 128+N for a signal).
 pub fn runUser(cmd: []const u8, input: []const u8, out_fd: c_int) u8 {
     var zbuf: std.ArrayList(u8) = .empty;
@@ -524,6 +526,7 @@ pub fn runUser(cmd: []const u8, input: []const u8, out_fd: c_int) u8 {
         _ = c.close(pipe_fds[0]);
         _ = c.close(pipe_fds[1]);
         _ = c.setenv(NESTED_ENV, "1", 1);
+        _ = c.setenv("GIT_OPTIONAL_LOCKS", "0", 0);
         const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z };
         _ = c.execv("/bin/sh", @ptrCast(&argv));
         c._exit(127);
@@ -739,8 +742,8 @@ test "the user's command gets the same stdin; its stdout passes through byte for
     try t.expectEqual(@as(u8, 3), coloured.status);
     // 3. The nested marker is set, so a forwarder run as its own user
     // command (directly or through a wrapper) stops at once.
-    const marked = try runCaptured(a, "printf '%s' \"$" ++ NESTED_ENV ++ "\"", "");
-    try t.expectEqualStrings("1", marked.out);
+    const marked = try runCaptured(a, "printf '%s %s' \"$" ++ NESTED_ENV ++ "\" \"$GIT_OPTIONAL_LOCKS\"", "");
+    try t.expectEqualStrings("1 0", marked.out);
 }
 
 test "no user command in any settings file: none, so nothing is printed" {

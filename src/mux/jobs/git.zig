@@ -34,6 +34,9 @@ const GIT_STATUS_RECORDS: u64 = 8192;
 /// 50k-file `build/` costs one line, not 50k, so the cost is bounded
 /// by the number of ignore rules that match rather than by the tree
 /// they hide.
+///
+/// Git must take no lock here: a canceled job is killed, and the
+/// `.git/index.lock` of a killed git stops the user's own commits.
 pub fn runGitStatus(job: *const Job) u8 {
     const allocator = job.allocator;
     const spec = job.spec;
@@ -48,7 +51,7 @@ pub fn runGitStatus(job: *const Job) u8 {
     // "this is a repository" answer that survives a git too old for
     // porcelain v2 (its status output would be empty).
     w.print(
-        "' 2>/dev/null && git status --porcelain=v2 --branch --ignored -z 2>/dev/null | head -c {d} && printf '\\x01' && git rev-parse --show-prefix 2>/dev/null && printf '\\x02'",
+        "' 2>/dev/null && GIT_OPTIONAL_LOCKS=0 git status --porcelain=v2 --branch --ignored -z 2>/dev/null | head -c {d} && printf '\\x01' && git rev-parse --show-prefix 2>/dev/null && printf '\\x02'",
         .{GIT_STATUS_BYTES},
     ) catch return job.emitError("path too long");
     cmd[w.buffered().len] = 0;
@@ -195,13 +198,15 @@ pub fn runGitDiff(job: *const Job) u8 {
     // \x01 = inside a repository, \x02 = HEAD resolves, \x03 = the
     // file is tracked. Each is printed only when its probe SUCCEEDED,
     // so a git too old for one of them simply withholds that flag
-    // instead of poisoning the diff that follows.
+    // instead of poisoning the diff that follows. A diff refreshes the
+    // index under a lock whatever GIT_OPTIONAL_LOCKS says, so that is
+    // switched off by name (see `runGitStatus`).
     blk: {
         w.writeAll("cd ") catch break :blk;
         Q.quote(&w, dir) catch break :blk;
         w.writeAll(" 2>/dev/null || exit 0; git rev-parse --git-dir >/dev/null 2>&1 || exit 0; printf '\\001'; git rev-parse --verify HEAD >/dev/null 2>&1 && printf '\\002'; git ls-files --error-unmatch -- ") catch break :blk;
         Q.quote(&w, base) catch break :blk;
-        w.writeAll(" >/dev/null 2>&1 && printf '\\003'; git diff -U0 --no-color --no-ext-diff HEAD -- ") catch break :blk;
+        w.writeAll(" >/dev/null 2>&1 && printf '\\003'; git -c diff.autoRefreshIndex=false diff -U0 --no-color --no-ext-diff HEAD -- ") catch break :blk;
         Q.quote(&w, base) catch break :blk;
         w.print(" 2>/dev/null | head -c {d}", .{GIT_DIFF_BYTES}) catch break :blk;
         cmd[w.buffered().len] = 0;

@@ -4808,6 +4808,20 @@ fn jobVerbStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime ta
             if (!cr.repo or !cr.tracked) fail("git_diff clean-file flags");
             if (cr.runs.len != 0) fail("git_diff found changes in an untouched file");
 
+            // Neither verb takes git's lock, which a canceled job would
+            // leave behind: a file that only looks changed makes git
+            // rewrite the index otherwise.
+            var index_buf: [4096]u8 = undefined;
+            const index = std.fmt.bufPrint(&index_buf, "{s}/.git/index", .{repo}) catch unreachable;
+            runIn(repo, "touch -t 202001010000 src/clean.txt");
+            const index_ino = inodeOf(index);
+            const status_job = fs.startGitStatus(repo) catch failErr("git_status (index) refused", fs.lastErr());
+            if (!collectStream(&fs, status_job, "", 20_000).outcome.is("done")) fail("git_status (index) outcome");
+            if (inodeOf(index) != index_ino) fail("git_status rewrote the repository's index");
+            const again = fs.gitDiff(allocator, clean, 20_000) catch failErr("git_diff (index) failed", fs.lastErr());
+            defer allocator.free(again.runs);
+            if (inodeOf(index) != index_ino) fail("git_diff rewrote the repository's index");
+
             // A repository whose HEAD has no commit: there is nothing
             // to diff against, which the gutter renders as all-added.
             const fresh = std.fmt.bufPrint(&pb[5], "{s}/fresh", .{dir}) catch unreachable;
