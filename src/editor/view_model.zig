@@ -102,13 +102,46 @@ pub fn moveHorizontal(alloc: Allocator, doc: *const Document, sels: *SelectionSe
     sels.normalize();
 }
 
-/// Home/End of the caret's LINE (with no soft wrap the line is the
-/// visual row).
-pub fn moveLineEdge(doc: *const Document, sels: *SelectionSet, to_end: bool, extend: bool) void {
-    for (sels.sels.items) |*s| {
-        const lb = lineBoundsAt(doc, s.head);
-        moveHead(s, if (to_end) lb.end else lb.start, extend);
+/// The screen row a caret is on: its first place and its last, in
+/// document offsets. Without soft wrap that is the line.
+pub const RowSpan = struct {
+    start: usize,
+    end: usize,
+
+    pub fn ofLine(doc: *const Document, offset: usize) RowSpan {
+        const lb = lineBoundsAt(doc, offset);
+        return .{ .start = lb.start, .end = lb.end };
     }
+};
+
+/// Where Home and End go, as in Kate: to the edge of the screen row
+/// first, and from there to the edge of the line. Home on the line's
+/// first row goes to its text, and from there to its very start.
+pub fn edgeTarget(doc: *const Document, head: usize, row: RowSpan, to_end: bool) usize {
+    const lb = lineBoundsAt(doc, head);
+    if (to_end) return if (row.end < lb.end and head < row.end) row.end else lb.end;
+    if (row.start > lb.start and head != row.start) return row.start;
+    const text = firstTextAt(doc, lb);
+    return if (head == text) lb.start else text;
+}
+
+/// The first place in the line that is not a space or a tab; the start of
+/// a line without one.
+fn firstTextAt(doc: *const Document, lb: LineBounds) usize {
+    var it = doc.rope.iterateRange(lb.start, lb.end);
+    var at = lb.start;
+    while (it.next()) |chunk| {
+        for (chunk) |b| {
+            if (b != ' ' and b != '\t') return at;
+            at += 1;
+        }
+    }
+    return lb.start;
+}
+
+/// Home/End with no soft wrap, when the line is the screen row.
+pub fn moveLineEdge(doc: *const Document, sels: *SelectionSet, to_end: bool, extend: bool) void {
+    for (sels.sels.items) |*s| moveHead(s, edgeTarget(doc, s.head, .ofLine(doc, s.head), to_end), extend);
     sels.normalize();
 }
 
@@ -408,6 +441,27 @@ test "view_model word movement and line edges" {
     try testing.expectEqual(@as(usize, 0), sels.primary().head);
     moveDocEdge(&doc, &sels, true, false);
     try testing.expectEqual(@as(usize, 11), sels.primary().head);
+}
+
+test "view_model Home and End go to the screen row, then the line" {
+    var doc = try docOf("  one two three\n   \nx");
+    defer doc.deinit();
+    // Without wrap: the text, then the very start, then the text again.
+    const line = RowSpan.ofLine(&doc, 9);
+    try testing.expectEqual(@as(usize, 2), edgeTarget(&doc, 9, line, false));
+    try testing.expectEqual(@as(usize, 0), edgeTarget(&doc, 2, line, false));
+    try testing.expectEqual(@as(usize, 2), edgeTarget(&doc, 0, line, false));
+    try testing.expectEqual(@as(usize, 15), edgeTarget(&doc, 9, line, true));
+    // A line of white space has no text to go to.
+    try testing.expectEqual(@as(usize, 16), edgeTarget(&doc, 18, .ofLine(&doc, 18), false));
+    // Wrapped before "three": the second row starts at 10, the first one
+    // ends at the space at 9.
+    const first = RowSpan{ .start = 0, .end = 9 };
+    const second = RowSpan{ .start = 10, .end = 15 };
+    try testing.expectEqual(@as(usize, 9), edgeTarget(&doc, 4, first, true));
+    try testing.expectEqual(@as(usize, 15), edgeTarget(&doc, 9, first, true));
+    try testing.expectEqual(@as(usize, 10), edgeTarget(&doc, 13, second, false));
+    try testing.expectEqual(@as(usize, 2), edgeTarget(&doc, 10, second, false));
 }
 
 test "view_model multi-caret insert applies once per caret" {

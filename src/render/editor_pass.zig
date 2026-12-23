@@ -589,6 +589,8 @@ pub const EditorPass = struct {
                     try self.addGlyphRaw(g, gx, y + asc, 0, colors.gutter_fg, KIND_GUTTER_GLYPH);
                     gx += g.advance;
                 }
+                var row: f32 = 1;
+                while (row < n_rows) : (row += 1) try self.addWrapMark(num_w - GUTTER_PAD, y + row * line_h, line_h, colors.gutter_fg);
             }
 
             // Fold chevron. Drawn as geometry rather than a glyph so it
@@ -805,6 +807,25 @@ pub const EditorPass = struct {
                 if (w <= 0) break;
                 try self.addRectRaw(KIND_GUTTER_BG, x0 + t * step, y0 + t * step, w, step, color);
             }
+        }
+    }
+
+    /// The mark of a row that goes on with the line above: a small arrow
+    /// down and to the right, ending at `right`. Drawn, like the chevron,
+    /// because the font may not have one.
+    fn addWrapMark(self: *EditorPass, right: f32, y: f32, line_h: f32, color: [4]f32) !void {
+        if (y + line_h < 0 or line_h < 8) return;
+        const t: f32 = @max(1, @round(line_h / 16));
+        const size = @round(line_h * 0.42);
+        const x0 = @round(right - size);
+        const mid = @round(y + line_h * 0.58);
+        const dim = [4]f32{ color[0], color[1], color[2], color[3] * 0.75 };
+        try self.addRectRaw(KIND_GUTTER_BG, x0, mid - @round(size * 0.55), t, @round(size * 0.55) + t, dim);
+        try self.addRectRaw(KIND_GUTTER_BG, x0 + t, mid, right - x0 - t, t, dim);
+        var i: f32 = 1;
+        while (i * t < size * 0.45) : (i += 1) {
+            try self.addRectRaw(KIND_GUTTER_BG, right - (i + 1) * t, mid - i * t, t, t, dim);
+            try self.addRectRaw(KIND_GUTTER_BG, right - (i + 1) * t, mid + i * t, t, t, dim);
         }
     }
 

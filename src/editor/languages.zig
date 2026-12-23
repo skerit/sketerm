@@ -93,6 +93,9 @@ pub const Spec = struct {
     grammars: []const Grammar = &.{},
     fold: Fold = .brackets,
     tabs: TabPolicy = .none,
+    /// Paragraphs, whose lines are as long as they happen to be: wrapped
+    /// on screen unless the settings say otherwise.
+    prose: bool = false,
 };
 
 // ======================================================================
@@ -222,6 +225,12 @@ pub const Lang = enum {
         return self.spec().grammars;
     }
 
+    /// Whether a document is prose rather than code; one of no known
+    /// language is plain text, which is.
+    pub fn isProse(lang: ?Lang) bool {
+        return if (lang) |l| l.spec().prose else true;
+    }
+
     /// Whether the highlighter can colour it.
     pub fn hasGrammar(self: Lang) bool {
         return self == .markdown or self.spec().grammars.len > 0;
@@ -321,6 +330,7 @@ pub const specs = std.enums.EnumArray(Lang, Spec).init(.{
     },
     .markdown = .{
         .name = "Markdown",
+        .prose = true,
         .lsp_id = "markdown",
         .extensions = &.{ "md", "markdown", "mdown", "mkd", "mkdn" },
         .filenames = &.{"README"},
@@ -734,6 +744,7 @@ pub const specs = std.enums.EnumArray(Lang, Spec).init(.{
     },
     .latex = .{
         .name = "LaTeX",
+        .prose = true,
         .lsp_id = "latex",
         .extensions = &.{ "tex", "sty", "cls", "ltx", "bib" },
         .comments = .{ .line = &.{"%"} },
@@ -747,6 +758,7 @@ pub const specs = std.enums.EnumArray(Lang, Spec).init(.{
     },
     .git_commit = .{
         .name = "Git Commit Message",
+        .prose = true,
         .lsp_id = "git-commit",
         .filenames = &.{ "COMMIT_EDITMSG", "MERGE_MSG", "TAG_EDITMSG", "SQUASH_MSG", "NOTES_EDITMSG", "EDIT_DESCRIPTION" },
         .comments = .{ .line = &.{"#"} },
@@ -1045,6 +1057,11 @@ test "languages: a fenced block's name finds its language" {
         .{ "js", .javascript }, .{ "TypeScript", .typescript }, .{ "sh", .shell }, .{ "yml", .yaml },
         .{ "c++", .cpp },       .{ "shell", .shell },           .{ "text", null },
     }) |case| try testing.expectEqual(case[1], byFenceName(case[0]));
+}
+
+test "languages: notes and plain text are prose, code is not" {
+    try testing.expect(Lang.isProse(null) and Lang.isProse(.markdown));
+    try testing.expect(!Lang.isProse(.zig) and !Lang.isProse(.yaml));
 }
 
 test "languages: every grammar has a language, and markdown needs none" {

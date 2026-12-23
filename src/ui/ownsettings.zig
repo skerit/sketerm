@@ -192,7 +192,7 @@ test "own settings: a change is in use at once, and saved over what others saved
     try t.expectEqual(@as(u32, 1), rig.changes);
 
     var edited = try rig.own.config.clone(t.allocator);
-    edited.editor_soft_wrap = true;
+    edited.editor_soft_wrap = .always;
     rig.own.adopt(edited);
     try t.expectEqual(@as(u32, 2), rig.changes);
     // The window closes before the change was written.
@@ -203,7 +203,7 @@ test "own settings: a change is in use at once, and saved over what others saved
     var saved = try Config.loadFromPath(t.allocator, rig.path);
     defer saved.deinit();
     try t.expectEqual(@as(u16, 3), saved.editor_tab_width);
-    try t.expect(saved.editor_soft_wrap);
+    try t.expectEqual(.always, saved.editor_soft_wrap);
 }
 
 test "own settings: a change that cannot be saved is said, once" {

@@ -841,6 +841,10 @@ pub const FilesView = @import("filebrowser/model.zig").ViewMode;
 /// host only when it does not; the other two force one rung.
 pub const RemoteVideo = enum { auto, direct, transcode };
 
+/// Which documents the editor opens with their long lines wrapped:
+/// `prose` is Markdown, plain text and the like, not code.
+pub const SoftWrap = enum { prose, always, never };
+
 /// One `shader_param.<name>` override. Defined here (not in the
 /// render graph) so the mux side can import config.zig; the shader
 /// passes import it FROM config.
@@ -1058,8 +1062,8 @@ pub const Config = struct {
     editor_tab_width: u16 = 4,
     /// Tab inserts spaces to the next stop. False inserts a real \t.
     editor_insert_spaces: bool = true,
-    /// New editor tabs start with soft wrap on (per-tab from there).
-    editor_soft_wrap: bool = false,
+    /// Which documents start with soft wrap on (per-tab from there).
+    editor_soft_wrap: SoftWrap = .prose,
     /// Soft wrap prefers UAX #14 word/line-break opportunities; false
     /// wraps at any grapheme (denser, useful for logs/minified text).
     /// An unbreakable token wider than the view wraps mid-token either
@@ -2685,6 +2689,15 @@ pub const Codec = union(enum) {
     pub const Enum = struct {
         /// What the serialiser writes: the tag, or the tag with `_` as `-`.
         spelling: enum { tag, hyphen } = .tag,
+        /// The values that `true` and `false` stand for, for a key that
+        /// was a bool once. Read only.
+        was_bool: ?Words = null,
+
+        fn canonical(self: Enum, value: []const u8) []const u8 {
+            const words = self.was_bool orelse return value;
+            const yes = parseBool(value) catch return value;
+            return if (yes) words.yes else words.no;
+        }
     };
 
     pub const Validated = struct {
@@ -2861,7 +2874,7 @@ pub const keys = [_]Key{
     // Text editor.
     .{ .name = "editor_tab_width", .codec = .{ .int = .{ .min = 1, .max = 16 } } },
     .{ .name = "editor_insert_spaces", .codec = .bool },
-    .{ .name = "editor_soft_wrap", .codec = .bool },
+    .{ .name = "editor_soft_wrap", .codec = .{ .enum_ = .{ .was_bool = .{ .yes = "always", .no = "never" } } } },
     .{ .name = "editor_wrap_words", .codec = .bool },
     .{ .name = "editor_line_numbers", .codec = .bool },
     .{ .name = "editor_highlight_current_line", .codec = .bool },
@@ -3159,7 +3172,7 @@ fn parseScalar(comptime codec: Codec, comptime T: type, arena: std.mem.Allocator
         },
         .color, .color_a => try parseColor(value),
         .palette16 => try parsePalette16(value),
-        .enum_ => parseEnum(T, value) orelse return error.BadEnumValue,
+        .enum_ => |spec| parseEnum(T, spec.canonical(value)) orelse return error.BadEnumValue,
         .string => try arena.dupe(u8, value),
         .path => try expandTilde(arena, value),
         .validated => |spec| blk: {
@@ -6313,5 +6326,20 @@ test "config: every table key is documented in docs/config.md" {
             std.debug.print("docs/config.md does not mention `{s}`\n", .{row.name});
             return error.TestUnexpectedResult;
         }
+    }
+}
+
+test "config: editor_soft_wrap still reads the yes and no it once was" {
+    const cases = [_]struct { []const u8, SoftWrap }{
+        .{ "", .prose },
+        .{ "editor_soft_wrap = true\n", .always },
+        .{ "editor_soft_wrap = false\n", .never },
+        .{ "editor_soft_wrap = prose\n", .prose },
+        .{ "editor_soft_wrap = always\n", .always },
+    };
+    for (cases) |case| {
+        var cfg = try Config.loadFromBytes(std.testing.allocator, case[0]);
+        defer cfg.deinit();
+        try std.testing.expectEqual(case[1], cfg.editor_soft_wrap);
     }
 }

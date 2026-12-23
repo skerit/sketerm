@@ -71,7 +71,7 @@ key. Defaults follow VS Code / Sublime muscle memory where one exists.
 | `close_half` | Ctrl+Shift+R | Its documents move to the other half |
 | `fold` / `unfold` | Ctrl+Shift+[ / Ctrl+Shift+] | |
 | `fold_all` / `unfold_all` | Ctrl+Alt+[ / Ctrl+Alt+] | |
-| `toggle_wrap` | Alt+Z | |
+| `toggle_wrap` | Alt+Z | Markdown and plain text open wrapped (`editor_soft_wrap`). Rows after the first have an arrow in the number column and start under the line's own text; Home and End go to the edge of the screen row, then of the line |
 | `toggle_outline` | Ctrl+Shift+O | The symbol outline panel |
 | `next_hunk` / `prev_hunk` | F7 / Shift+F7 | Changes against HEAD |
 | `trigger_completion` | Ctrl+Space | Language-server verbs below report on the status line when no server serves the file |

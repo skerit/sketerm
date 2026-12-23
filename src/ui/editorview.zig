@@ -138,7 +138,8 @@ const fsdrive = @import("../ipc/fsdrive.zig");
 const muxclient = @import("../mux/client.zig");
 const input = @import("input.zig");
 const findbar = @import("findbar.zig");
-const Config = @import("../config.zig").Config;
+const config_mod = @import("../config.zig");
+const Config = config_mod.Config;
 const OwnedFontSettings = @import("editorconfig.zig").OwnedFontSettings;
 const fpicker = @import("../filebrowser/picker.zig");
 const editorlsp = @import("editorlsp.zig");
@@ -290,8 +291,10 @@ pub const ETab = struct {
     /// Widest row seen so far, px — the horizontal scrollbar's range
     /// (grows as the user scrolls, like the vertical estimate).
     max_width: f32 = 0,
-    /// Soft wrap for this tab (seeded from `editor_soft_wrap`).
+    /// Soft wrap for this tab: what `editor_soft_wrap` says for its
+    /// language, until somebody chose (`wrap_chosen`).
     wrap: bool = false,
+    wrap_chosen: bool = false,
     goal_x: ?f32 = null,
     /// Find-bar state, per tab so switching tabs keeps each one's
     /// matches. Matches are owned.
@@ -831,7 +834,7 @@ pub const EditorView = struct {
     /// applyConfigChange frees it under us).
     tab_width: u16 = 4,
     insert_spaces: bool = true,
-    soft_wrap_default: bool = false,
+    soft_wrap: config_mod.SoftWrap = .prose,
     /// Soft wrap prefers UAX #14 break opportunities (config
     /// `editor_wrap_words`); false = anywhere-wrap.
     wrap_words: bool = true,
@@ -1015,7 +1018,7 @@ pub const EditorView = struct {
         const font_changed = self.font.sync(self.allocator, cfg, profile_name) catch return;
         self.tab_width = @max(1, cfg.editor_tab_width);
         self.insert_spaces = cfg.editor_insert_spaces;
-        self.soft_wrap_default = cfg.editor_soft_wrap;
+        self.soft_wrap = cfg.editor_soft_wrap;
         if (self.wrap_words != cfg.editor_wrap_words) {
             self.wrap_words = cfg.editor_wrap_words;
             // Break positions move: every cached layout and row
@@ -1125,6 +1128,7 @@ pub const EditorView = struct {
     /// folds and indentation need it regardless. Null = no highlighting.
     pub fn detectLang(self: *EditorView, tab: *ETab) ?syntax.Lang {
         if (tab.language.detectLanguage(tab.spec, &tab.doc)) editorlang.syncIndent(self, tab);
+        self.syncWrap(tab);
         if (!self.syntax_on) return null;
         return tab.language.grammarLang();
     }
@@ -2442,7 +2446,6 @@ pub const EditorView = struct {
             },
             .layout = Layout.init(self.allocator, &self.book),
             .rows = RowIndex.init(self.allocator),
-            .wrap = self.soft_wrap_default,
             .folds = structure.FoldState.init(self.allocator),
             .sel_stack = structure.SelectionStack.init(self.allocator),
             .git = gitdiff.Marks.init(self.allocator),
@@ -3479,9 +3482,24 @@ pub const EditorView = struct {
         self.queueRender();
     }
 
+    /// Wrap `tab` or not by the setting and its language, unless somebody
+    /// chose for it.
+    fn syncWrap(self: *EditorView, tab: *ETab) void {
+        if (tab.wrap_chosen) return;
+        const want = switch (self.soft_wrap) {
+            .prose => syntax.Lang.isProse(tab.language.lang),
+            .always => true,
+            .never => false,
+        };
+        if (want == tab.wrap) return;
+        tab.wrap = want;
+        self.applyWrapWidth(tab);
+    }
+
     /// Toggle soft wrap for the active tab, keeping the caret in view.
     pub fn toggleWrap(self: *EditorView, tab: *ETab) void {
         tab.wrap = !tab.wrap;
+        tab.wrap_chosen = true;
         if (!tab.wrap) tab.rows_lines = 0;
         self.applyWrapWidth(tab);
         self.ensureCaretVisible(tab);
@@ -4490,8 +4508,8 @@ pub const EditorView = struct {
         self.queueRender();
     }
 
-    /// Home/End at VISUAL-row boundaries when the line is wrapped;
-    /// plain line edges otherwise (identical when wrap is off).
+    /// Home/End at the edges of the screen row, then of the line
+    /// (`vm.edgeTarget`).
     fn moveRowEdge(self: *EditorView, tab: *ETab, to_end: bool, extend: bool) void {
         if (tab.layout.wrap_width == null or self.atlas == null) {
             vm.moveLineEdge(&tab.doc, &tab.sels, to_end, extend);
@@ -4500,10 +4518,8 @@ pub const EditorView = struct {
         for (tab.sels.sels.items) |*s| {
             const cv = self.caretVisual(tab, s.head);
             const ll = tab.layout.line(&tab.doc, cv.line) catch continue;
-            const head = if (ll.rows.len <= 1) blk: {
-                const lb = vm.lineBoundsAt(&tab.doc, s.head);
-                break :blk if (to_end) lb.end else lb.start;
-            } else ll.byte_start + Layout.xToByte(ll, cv.row, if (to_end) 1e9 else -1e9);
+            const span = Layout.rowSpan(ll, cv.row);
+            const head = vm.edgeTarget(&tab.doc, s.head, .{ .start = ll.byte_start + span.start, .end = ll.byte_start + span.end }, to_end);
             s.head = head;
             if (!extend) s.anchor = head;
         }

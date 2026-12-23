@@ -694,6 +694,10 @@ pub const Layout = struct {
         const alloc = self.alloc;
         var rows: std.ArrayList(WrapRow) = .empty;
         errdefer rows.deinit(alloc);
+        // The rows after the first start under the line's own text. Their
+        // x0 is that much left of their first cluster, which moves the
+        // glyphs, the caret and the hit testing at once.
+        const indent = self.wrapIndent(clusters);
         var row_x0: f32 = 0;
         var row_idx: u32 = 0;
         var row_start: usize = 0; // first cluster index of the row
@@ -708,7 +712,7 @@ pub const Layout = struct {
                     }
                     if (brk <= row_start) break;
                     try rows.append(alloc, .{ .x0 = row_x0, .x1 = clusters[brk].x0 });
-                    row_x0 = clusters[brk].x0;
+                    row_x0 = clusters[brk].x0 - indent;
                     row_idx += 1;
                     for (clusters[brk..i]) |*moved| moved.row = row_idx;
                     row_start = brk;
@@ -733,6 +737,20 @@ pub const Layout = struct {
             if (g.hint) width = @max(width, g.x + g.advance - rows.items[g.row].x0);
         }
         return .{ .rows = try rows.toOwnedSlice(alloc), .width = width };
+    }
+
+    /// How far the rows after the first are moved in: the line's leading
+    /// white space, unless that leaves too little room for text (Kate
+    /// stops at the same 80 %). None for a line that starts at the right.
+    fn wrapIndent(self: *const Layout, clusters: []const Cluster) f32 {
+        const ww = self.wrap_width orelse return 0;
+        var at: usize = 0;
+        for (clusters, 0..) |cl, i| {
+            if (cl.byte_start != at) return 0;
+            if (!cl.blank) return if (i == 0 or cl.x0 > ww * 0.8) 0 else cl.x0;
+            at = cl.byte_end;
+        }
+        return 0;
     }
 
     /// True when every byte of the cluster is a space or tab — those
@@ -939,6 +957,18 @@ pub const Layout = struct {
         return .{ .x = 0, .row = 0 };
     }
 
+    /// The first place on a row, and the last one that is shown on it.
+    pub fn rowSpan(ll: *const LaidLine, row: u32) struct { start: usize, end: usize } {
+        var start: ?usize = null;
+        var end: usize = 0;
+        for (ll.clusters) |cl| {
+            if (cl.row != row) continue;
+            start = @min(start orelse cl.byte_start, cl.byte_start);
+            end = @max(end, cl.byte_start);
+        }
+        return .{ .start = start orelse 0, .end = if (row + 1 < ll.rows.len) end else ll.text.len };
+    }
+
     /// Midpoint x of the cluster containing `byte` (round-trip anchor
     /// for xToByte). Null when no cluster contains it.
     pub fn byteToX(ll: *const LaidLine, byte: usize) ?CaretPos {
@@ -952,7 +982,9 @@ pub const Layout = struct {
 
     /// Row-local pixel x -> byte offset (always a grapheme boundary —
     /// clusters are grapheme-merged at build time). x past the row's
-    /// last cluster maps to that cluster's byte_end.
+    /// last cluster maps to that cluster's byte_end on the line's last
+    /// row, and before that cluster on a wrapped one: the place after it
+    /// is the start of the next row, and is shown there.
     pub fn xToByte(ll: *const LaidLine, row: u32, x: f32) usize {
         if (ll.clusters.len == 0) return 0;
         const r = if (row < ll.rows.len) row else @as(u32, @intCast(ll.rows.len - 1));
@@ -972,7 +1004,7 @@ pub const Layout = struct {
             }
         }
         if (row_last) |rl| {
-            if (xa >= rl.x1) return rl.byte_end;
+            if (xa >= rl.x1) return if (r + 1 < ll.rows.len) rl.byte_start else rl.byte_end;
         }
         return best;
     }
@@ -1150,6 +1182,37 @@ fn firstClusterOfRow(ll: *const LaidLine, row: u32) ?Cluster {
         if (cl.row == row) return cl;
     }
     return null;
+}
+
+test "layout: wrapped rows start under the line's own text" {
+    const alloc = testing.allocator;
+    var rig = TestRig.open(alloc) orelse return error.SkipZigTest;
+    defer rig.close(alloc);
+    var doc = try Document.initFromBytes(alloc, "    - one two three four five six seven\n                    deep\n");
+    defer doc.deinit();
+    const ll0 = try rig.layout.line(&doc, 0);
+    const indent = ll0.clusters[4].x0;
+    const total = ll0.width;
+    rig.layout.wrap_width = total / 2;
+    rig.layout.invalidateAll();
+    const ll = try rig.layout.line(&doc, 0);
+    try testing.expect(ll.rows.len > 1);
+    for (0..ll.rows.len) |row| {
+        const span = Layout.rowSpan(ll, @intCast(row));
+        const cp = Layout.caretPos(ll, span.start);
+        try testing.expectEqual(@as(u32, @intCast(row)), cp.row);
+        try testing.expectApproxEqAbs(if (row == 0) 0 else indent, cp.x, 0.01);
+        // The end of a row is a place on that row.
+        if (row + 1 < ll.rows.len) try testing.expectEqual(@as(u32, @intCast(row)), Layout.caretPos(ll, span.end).row);
+        try testing.expectEqual(span.end, Layout.xToByte(ll, @intCast(row), 1e9));
+        try testing.expectEqual(span.start, Layout.xToByte(ll, @intCast(row), -1e9));
+        try testing.expect(ll.rows[row].x1 - ll.rows[row].x0 <= total / 2 + ll.clusters[0].x1);
+    }
+    // White space that fills the width moves nothing in.
+    rig.layout.wrap_width = (try rig.layout.line(&doc, 1)).clusters[20].x0 * 1.1;
+    rig.layout.invalidateAll();
+    const deep = try rig.layout.line(&doc, 1);
+    if (deep.rows.len > 1) try testing.expectApproxEqAbs(@as(f32, 0), Layout.caretPos(deep, Layout.rowSpan(deep, 1).start).x, 0.01);
 }
 
 test "layout: word wrap breaks after spaces, not mid-word" {
