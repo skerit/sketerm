@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const model = @import("../viewer.zig");
+const cmds = @import("../viewer_commands.zig");
 const paths = @import("../filebrowser/paths.zig");
 const decoder = @import("image_decoder.zig");
 const image_canvas = @import("image_canvas.zig");
@@ -13,7 +14,6 @@ const cast = @import("../util/cast.zig");
 const fsdrive = @import("../ipc/fsdrive.zig");
 const muxclient = @import("../mux/client.zig");
 const Config = @import("../config.zig").Config;
-const platform = @import("../util/platform.zig");
 const dirsweep = @import("../util/dirsweep.zig");
 const dragspecs = @import("dragspecs.zig");
 const filedrop = @import("filedrop.zig");
@@ -21,10 +21,12 @@ const castbox = @import("castbox.zig");
 const Terminal = @import("../terminal.zig").Terminal;
 const Playbar = @import("playbar.zig").Playbar;
 const input = @import("input.zig");
-const classicmenu = @import("browser/classicmenu.zig");
 const browser_openwith = @import("browser/openwith.zig");
 const format = @import("../filebrowser/format.zig");
-const appmenu = @import("appmenu.zig");
+const chrome = @import("viewerchrome.zig");
+const confirm = @import("confirm.zig");
+const siblingapp = @import("siblingapp.zig");
+const OwnSettings = @import("ownsettings.zig").OwnSettings;
 const remotestream = @import("remotestream.zig");
 const crashlog = @import("../util/crashlog.zig");
 const imagepolicy = @import("../util/imagepolicy.zig");
@@ -939,12 +941,6 @@ pub const Content = union(enum) {
     video: *c.GtkMediaStream,
 };
 
-/// Number of header controls that only make sense for images and hide
-/// while a cast is showing. The hamburger is deliberately NOT one of
-/// them: its rows either apply to any content or grey themselves out,
-/// and it is the only route to About / Keyboard Shortcuts.
-const IMAGE_CONTROL_COUNT = 9;
-
 pub const ViewerWindow = struct {
     /// Host policy for an embedding shell (the Files Quick Look host in
     /// particular). Standalone invocations pass `.{}`, which changes
@@ -955,8 +951,7 @@ pub const ViewerWindow = struct {
         /// Space CLOSES the window (quick-look semantics) in every
         /// content mode; cast play/pause moves to K.
         close_on_space: bool = false,
-        /// Offer the "Show in Sketerm Files" action (hamburger row and
-        /// context-menu row both follow it).
+        /// Offer "Show in Sketerm Files".
         show_in_files_action: bool = true,
         /// Enter on the current item; receives the host-qualified spec.
         /// `activate_ctx` must OUTLIVE the window — no fence exists,
@@ -977,18 +972,12 @@ pub const ViewerWindow = struct {
     session: image_canvas.Session = .{},
     target: *LoadTarget,
     open_target: *LoadTarget,
+    header: chrome.Header,
     status: *c.GtkLabel,
-    position: *c.GtkLabel,
-    zoom_label: *c.GtkLabel,
+    /// Under a preview, while there is something better to load.
     original_button: *c.GtkWidget,
-    play_button: *c.GtkWidget,
-    /// The metadata block the hamburger shows. TEXT, not a widget: the
-    /// menu is rebuilt per open, so the label cannot outlive a popup
-    /// and the window has to own the words instead.
-    metadata: [512:0]u8,
-    prev_button: *c.GtkWidget,
-    next_button: *c.GtkWidget,
-    fullscreen: bool = false,
+    /// What is known about the file, for Properties.
+    facts: [1400:0]u8 = @splat(0),
     content: Content = .image,
     /// Transport bar under the canvas for animated images; hidden for
     /// stills and in every non-image content mode.
@@ -1014,9 +1003,6 @@ pub const ViewerWindow = struct {
     /// Where the current (transcoded) segment starts in the source; the
     /// bar shows offset + stream timestamp.
     video_offset_ms: u64 = 0,
-    /// Config default for remote video (`files_remote_video`), read
-    /// once per window like the keybindings.
-    remote_video: remotestream.Policy = .auto,
     /// A route the user picked in this window (menu / T) overriding
     /// the config default; sticks across items until the window closes.
     video_forced: ?remotestream.Policy = null,
@@ -1032,20 +1018,13 @@ pub const ViewerWindow = struct {
     /// 200ms position push into the transport bar (0 = none).
     video_tick: c.guint = 0,
     options: Options,
-    /// Header controls hidden while a cast is showing.
-    image_controls: [IMAGE_CONTROL_COUNT]*c.GtkWidget,
     /// Latest recording title (cast header / OSC title / basename).
     cast_title: [512]u8 = undefined,
     cast_title_len: usize = 0,
     pending_mount: ?*MountOpen = null,
     /// Dropped files waiting on their type query (`filedrop.zig`).
     drops: ?*filedrop.Owner,
-    /// Image-canvas context menu. Borrowed: the click gesture on the
-    /// canvas owns it and frees it when the canvas dies.
-    canvas_menu: ?*CanvasMenu = null,
-    /// Active keybinding table (`default_bindings` overlaid with the
-    /// user's `keybind.*` config). Empty = fall back to defaults.
-    bindings: []input.Binding = &.{},
+    settings: OwnSettings,
 
     pub fn open(allocator: std.mem.Allocator, app: ?*c.GtkApplication, batch: model.Batch, options: Options) !*ViewerWindow {
         const self = try allocator.create(ViewerWindow);
@@ -1057,55 +1036,6 @@ pub const ViewerWindow = struct {
         if (options.transient_for) |parent| c.gtk_window_set_transient_for(@ptrCast(window), parent);
 
         const toolbar = c.adw_toolbar_view_new().?;
-        const header = c.adw_header_bar_new().?;
-        const open_button = c.gtk_button_new_from_icon_name("document-open-symbolic").?;
-        c.gtk_widget_set_tooltip_text(open_button, "Open File");
-        const prev_button = c.gtk_button_new_from_icon_name("go-previous-symbolic").?;
-        c.gtk_widget_set_tooltip_text(prev_button, "Previous Image (Left)");
-        const next_button = c.gtk_button_new_from_icon_name("go-next-symbolic").?;
-        c.gtk_widget_set_tooltip_text(next_button, "Next Image (Right)");
-        c.adw_header_bar_pack_start(@ptrCast(header), open_button);
-        c.adw_header_bar_pack_start(@ptrCast(header), prev_button);
-        c.adw_header_bar_pack_start(@ptrCast(header), next_button);
-
-        const zoom_out = c.gtk_button_new_from_icon_name("zoom-out-symbolic").?;
-        const zoom_label = c.gtk_label_new("Fit").?;
-        c.gtk_widget_add_css_class(zoom_label, "numeric");
-        c.gtk_widget_set_size_request(zoom_label, 52, -1);
-        const zoom_in = c.gtk_button_new_from_icon_name("zoom-in-symbolic").?;
-        const fit_button = c.gtk_button_new_from_icon_name("zoom-fit-best-symbolic").?;
-        c.gtk_widget_set_tooltip_text(fit_button, "Fit to Window (F)");
-        const actual_button = c.gtk_button_new_from_icon_name("zoom-original-symbolic").?;
-        c.gtk_widget_set_tooltip_text(actual_button, "Actual Size (0)");
-        const fill_button = c.gtk_button_new_from_icon_name("view-fullscreen-symbolic").?;
-        c.gtk_widget_set_tooltip_text(fill_button, "Fill Window (C)");
-        const rotate_left = c.gtk_button_new_from_icon_name("object-rotate-left-symbolic").?;
-        c.gtk_widget_set_tooltip_text(rotate_left, "Rotate View Left ([)");
-        const rotate_right = c.gtk_button_new_from_icon_name("object-rotate-right-symbolic").?;
-        c.gtk_widget_set_tooltip_text(rotate_right, "Rotate View Right (])");
-        const play_button = c.gtk_button_new_from_icon_name("media-playback-pause-symbolic").?;
-        c.gtk_widget_set_tooltip_text(play_button, "Pause or Resume Animation (Space)");
-        c.gtk_widget_set_sensitive(play_button, 0);
-        const fullscreen_button = c.gtk_button_new_from_icon_name("view-fullscreen-symbolic").?;
-        c.gtk_widget_set_tooltip_text(fullscreen_button, "Fullscreen (F11)");
-        // The hamburger: a flat button whose classic menu is built
-        // fresh per open, like every other hamburger in the suite. It
-        // is packed FIRST at the end so it lands END-MOST.
-        const menu_button = c.gtk_button_new_from_icon_name("open-menu-symbolic").?;
-        c.gtk_widget_set_tooltip_text(menu_button, "Main Menu");
-        c.adw_header_bar_pack_end(@ptrCast(header), menu_button);
-        c.adw_header_bar_pack_end(@ptrCast(header), fullscreen_button);
-        c.adw_header_bar_pack_end(@ptrCast(header), play_button);
-        c.adw_header_bar_pack_end(@ptrCast(header), rotate_right);
-        c.adw_header_bar_pack_end(@ptrCast(header), rotate_left);
-        c.adw_header_bar_pack_end(@ptrCast(header), actual_button);
-        c.adw_header_bar_pack_end(@ptrCast(header), fill_button);
-        c.adw_header_bar_pack_end(@ptrCast(header), fit_button);
-        c.adw_header_bar_pack_end(@ptrCast(header), zoom_in);
-        c.adw_header_bar_pack_end(@ptrCast(header), @ptrCast(@alignCast(zoom_label)));
-        c.adw_header_bar_pack_end(@ptrCast(header), zoom_out);
-        c.adw_toolbar_view_add_top_bar(@ptrCast(toolbar), header);
-
         var canvas = image_canvas.Canvas.init();
         const content = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0).?;
         c.gtk_widget_set_vexpand(canvas.widget(), 1);
@@ -1164,15 +1094,12 @@ pub const ViewerWindow = struct {
         c.gtk_widget_set_margin_end(footer, 12);
         c.gtk_widget_set_margin_top(footer, 6);
         c.gtk_widget_set_margin_bottom(footer, 8);
-        const position = c.gtk_label_new("").?;
-        c.gtk_widget_add_css_class(position, "dim-label");
-        const status = c.gtk_label_new("Open an image to begin").?;
+        const status = c.gtk_label_new("").?;
         c.gtk_label_set_ellipsize(@ptrCast(status), c.PANGO_ELLIPSIZE_MIDDLE);
         c.gtk_label_set_xalign(@ptrCast(status), 0);
         c.gtk_widget_set_hexpand(status, 1);
-        const original = c.gtk_button_new_with_label("View full resolution").?;
+        const original = c.gtk_button_new_with_label(cmds.label(.full_resolution).ptr).?;
         c.gtk_widget_set_visible(original, 0);
-        c.gtk_box_append(@ptrCast(footer), position);
         c.gtk_box_append(@ptrCast(footer), status);
         c.gtk_box_append(@ptrCast(footer), original);
         c.gtk_box_append(@ptrCast(content), footer);
@@ -1188,6 +1115,7 @@ pub const ViewerWindow = struct {
         self.* = .{
             .allocator = allocator,
             .window = window,
+            .settings = OwnSettings.load(allocator, window, .{ .ctx = @ptrCast(self), .say = &onSettingsSay }),
             .batch = batch,
             .index = batch.initial_index,
             .canvas = canvas,
@@ -1195,13 +1123,8 @@ pub const ViewerWindow = struct {
             .open_target = open_target,
             .drops = drops,
             .status = @ptrCast(@alignCast(status)),
-            .position = @ptrCast(@alignCast(position)),
-            .zoom_label = @ptrCast(@alignCast(zoom_label)),
+            .header = undefined,
             .original_button = original,
-            .play_button = play_button,
-            .metadata = undefined,
-            .prev_button = prev_button,
-            .next_button = next_button,
             .anim_bar = anim_bar,
             .cast_slot = cast_slot,
             .text_slot = text_slot,
@@ -1210,13 +1133,10 @@ pub const ViewerWindow = struct {
             .video_picture = video_picture,
             .video_bar = video_bar,
             .options = options,
-            .image_controls = .{
-                zoom_out,    @ptrCast(@alignCast(zoom_label)), zoom_in,     fit_button,
-                fill_button, actual_button,                    rotate_left, rotate_right,
-                play_button,
-            },
         };
-        self.setMetadata("Image metadata appears here after loading");
+        errdefer self.settings.deinit();
+        self.header = chrome.Header.create(self);
+        c.adw_toolbar_view_add_top_bar(@ptrCast(toolbar), self.header.bar);
         self.canvas.enableInput();
         self.canvas.on_zoom = &onCanvasZoom;
         self.canvas.zoom_ctx = @ptrCast(self);
@@ -1233,20 +1153,8 @@ pub const ViewerWindow = struct {
         // at finalize (same contract as castview.zig).
         _ = c.g_signal_connect_data(window, "close-request", @ptrCast(&onWindowCloseRequest), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         _ = c.g_signal_connect_data(window, "destroy", @ptrCast(&onWindowDestroy), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(open_button, "clicked", @ptrCast(&onOpenClicked), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(prev_button, "clicked", @ptrCast(&onPrevious), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(next_button, "clicked", @ptrCast(&onNext), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(zoom_out, "clicked", @ptrCast(&onZoomOut), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(zoom_in, "clicked", @ptrCast(&onZoomIn), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(fit_button, "clicked", @ptrCast(&onFit), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(fill_button, "clicked", @ptrCast(&onFill), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(actual_button, "clicked", @ptrCast(&onActual), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(rotate_left, "clicked", @ptrCast(&onRotateLeft), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(rotate_right, "clicked", @ptrCast(&onRotateRight), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(play_button, "clicked", @ptrCast(&onPlayPause), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(fullscreen_button, "clicked", @ptrCast(&onFullscreen), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        _ = c.g_signal_connect_data(window, "notify::fullscreened", @ptrCast(&onFullscreened), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         _ = c.g_signal_connect_data(original, "clicked", @ptrCast(&onOriginal), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        _ = c.g_signal_connect_data(menu_button, "clicked", @ptrCast(&onBurgerClicked), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         const keys = c.gtk_event_controller_key_new();
         c.gtk_event_controller_set_propagation_phase(@ptrCast(keys), c.GTK_PHASE_CAPTURE);
         _ = c.g_signal_connect_data(keys, "key-pressed", @ptrCast(&onKey), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
@@ -1262,48 +1170,7 @@ pub const ViewerWindow = struct {
         _ = c.g_signal_connect_data(drop, "drop", @ptrCast(&onFileDrop), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(window, @ptrCast(drop));
 
-        // Right-click / Menu key on the image itself. Every row either
-        // forwards to the header button that already implements it or
-        // is one of the hamburger's own verbs, so the menu adds no
-        // second copy of any action and inherits each one's state.
-        const all_menu_items = [_]CanvasMenuItem{
-            .verbs,
-            .separator,
-            .{ .row = .{ .label = "Fit to Window", .icon = "zoom-fit-best-symbolic", .source = fit_button } },
-            .{ .row = .{ .label = "Actual Size", .icon = "zoom-original-symbolic", .source = actual_button } },
-            .{ .row = .{ .label = "Fill Window", .icon = "view-fullscreen-symbolic", .source = fill_button } },
-            .{ .row = .{ .label = "Zoom In", .icon = "zoom-in-symbolic", .source = zoom_in } },
-            .{ .row = .{ .label = "Zoom Out", .icon = "zoom-out-symbolic", .source = zoom_out } },
-            .separator,
-            .{ .row = .{ .label = "Rotate Left", .icon = "object-rotate-left-symbolic", .source = rotate_left } },
-            .{ .row = .{ .label = "Rotate Right", .icon = "object-rotate-right-symbolic", .source = rotate_right } },
-            .{ .row = .{ .label = "Pause / Resume Animation", .icon = "media-playback-pause-symbolic", .source = play_button } },
-            .separator,
-            .{ .row = .{ .label = "Previous Image", .icon = "go-previous-symbolic", .source = prev_button } },
-            .{ .row = .{ .label = "Next Image", .icon = "go-next-symbolic", .source = next_button } },
-            .{ .row = .{ .label = "View Full Resolution", .icon = "zoom-in-symbolic", .source = original } },
-            .{ .row = .{ .label = "Fullscreen", .icon = "view-fullscreen-symbolic", .source = fullscreen_button } },
-        };
-        // A host that suppresses the Files action gets no dead row for
-        // it in either menu; `appendVerbRows` applies that rule once
-        // for both.
-        self.canvas_menu = try attachCanvasMenu(allocator, self, self.canvas.widget(), &all_menu_items);
-
-        // Chorded keys resolve through the user's keybinding table
-        // (Ctrl+= / Ctrl+- / Ctrl+0 by default); loaded once per
-        // window, like the daemon connection loads its own Config.
-        {
-            var config = Config.load(allocator);
-            defer config.deinit();
-            self.remote_video = config.files_remote_video;
-            var list: std.ArrayList(input.Binding) = .empty;
-            input.rebuildBindings(&list, allocator, config.keybinds.items);
-            self.bindings = list.toOwnedSlice(allocator) catch blk: {
-                list.deinit(allocator);
-                break :blk &.{};
-            };
-        }
-
+        chrome.attachContext(self);
         self.showCurrent();
         c.gtk_window_present(@ptrCast(window));
         return self;
@@ -1330,22 +1197,53 @@ pub const ViewerWindow = struct {
         self.target.close();
         self.session.deinit(self.allocator);
         self.batch.deinit();
-        if (self.bindings.len > 0) self.allocator.free(self.bindings);
+        self.settings.deinit();
         self.allocator.destroy(self);
     }
 
-    /// Replace the metadata block the hamburger shows; truncates
-    /// rather than allocating (the buffer is a fixed part of the
-    /// window, and a metadata dump this long is already unreadable).
-    fn setMetadata(self: *ViewerWindow, text: []const u8) void {
-        const n = @min(text.len, self.metadata.len);
-        @memcpy(self.metadata[0..n], text[0..n]);
-        self.metadata[n] = 0;
+    /// What Properties says: `what` the file is, and `more` lines the
+    /// loader found in it.
+    fn setFacts(self: *ViewerWindow, what: []const u8, more: []const u8) void {
+        const gap = if (more.len > 0) "\n" else "";
+        _ = std.fmt.bufPrintSentinel(&self.facts, "{s}{s}{s}", .{ what, gap, more }, 0) catch {
+            self.facts[0] = 0;
+        };
     }
 
-    fn current(self: *ViewerWindow) ?model.Resource {
+    fn onSettingsSay(ctx: *anyopaque, text: [:0]const u8) void {
+        const self: *ViewerWindow = @ptrCast(@alignCast(ctx));
+        c.gtk_label_set_text(self.status, text.ptr);
+    }
+
+    pub fn current(self: *ViewerWindow) ?model.Resource {
         if (self.index >= self.batch.specs.len) return null;
         return model.Resource.parse(self.batch.specs[self.index]);
+    }
+
+    pub fn fileKind(self: *ViewerWindow) cmds.Kind {
+        if (self.current() == null) return .nothing;
+        return switch (self.content) {
+            .image => if (self.session.animated()) .animation else .picture,
+            .text => .text,
+            .cast => .recording,
+            .video => .media,
+        };
+    }
+
+    pub fn recording(self: *ViewerWindow) ?*castbox.CastPlayerBox {
+        return switch (self.content) {
+            .cast => |box| box,
+            else => null,
+        };
+    }
+
+    /// Whether the file has a better version than the one shown.
+    pub fn isPreview(self: *ViewerWindow) bool {
+        return c.gtk_widget_get_visible(self.original_button) != 0;
+    }
+
+    pub fn isFullscreen(self: *ViewerWindow) bool {
+        return c.gtk_window_is_fullscreen(@ptrCast(self.window)) != 0;
     }
 
     fn onWindowCloseRequest(_: *c.GtkWindow, user: ?*anyopaque) callconv(.c) c.gboolean {
@@ -1371,10 +1269,10 @@ pub const ViewerWindow = struct {
         self.video_tick = 0;
         // Opening a dropped file now would touch widgets on their way out.
         filedrop.Owner.sever(&self.drops);
+        self.settings.close();
     }
 
-    /// Show exactly one content surface and the header controls that
-    /// make sense for it (image controls hide for text and casts).
+    /// Show exactly one content surface, and the header for it.
     fn setContentMode(self: *ViewerWindow, mode: Mode) void {
         const image = mode == .image;
         c.gtk_widget_set_visible(self.canvas.widget(), @intFromBool(image));
@@ -1382,8 +1280,8 @@ pub const ViewerWindow = struct {
         c.gtk_widget_set_visible(self.cast_slot, @intFromBool(mode == .cast));
         c.gtk_widget_set_visible(self.text_slot, @intFromBool(mode == .text));
         c.gtk_widget_set_visible(self.video_slot, @intFromBool(mode == .video));
-        for (self.image_controls) |w| c.gtk_widget_set_visible(w, @intFromBool(image));
         if (!image) c.gtk_widget_set_visible(self.original_button, 0);
+        self.header.sync(self);
     }
 
     /// Tear down the outgoing cast controller COMPLETELY: fence the
@@ -1456,12 +1354,12 @@ pub const ViewerWindow = struct {
     /// override or the config default.
     fn remotePolicy(self: *const ViewerWindow, resource: model.Resource) remotestream.Policy {
         if (!paths.isVideoName(resource.name())) return .direct;
-        return self.video_forced orelse self.remote_video;
+        return self.video_forced orelse self.settings.config.files_remote_video;
     }
 
     /// Whether the current item is a remote video, i.e. has a route to
     /// show and to switch.
-    fn videoIsRemote(self: *ViewerWindow) bool {
+    pub fn videoIsRemote(self: *ViewerWindow) bool {
         if (self.content != .video) return false;
         const resource = self.current() orelse return false;
         return resource.host != null and paths.isVideoName(resource.name());
@@ -1475,7 +1373,7 @@ pub const ViewerWindow = struct {
     /// item still shows something.
     fn showVideo(self: *ViewerWindow, resource: model.Resource) void {
         self.target.cancel();
-        self.setMetadata(if (paths.isVideoName(resource.name())) "Video" else "Audio");
+        self.setFacts(if (paths.isVideoName(resource.name())) "Video" else "Sound", "");
         self.video_retried = false;
         var buf: [600:0]u8 = undefined;
         const text = std.fmt.bufPrintSentinel(&buf, "Opening {s}...", .{resource.name()}, 0) catch "Opening...";
@@ -1521,7 +1419,7 @@ pub const ViewerWindow = struct {
 
     /// The remote stream's settled route, null for a local file or
     /// before its first touch decided it.
-    fn videoRoute(self: *ViewerWindow) ?remotestream.Route {
+    pub fn videoRoute(self: *ViewerWindow) ?remotestream.Route {
         if (self.content != .video) return null;
         const vin = self.video_input orelse return null;
         const d = remotestream.decision(vin) orelse return null;
@@ -1534,9 +1432,9 @@ pub const ViewerWindow = struct {
     }
 
     /// Re-open the current remote video on `policy` from where it is,
-    /// for the menu rows and T. A transcode restarts at the offset; a
+    /// for the menu row and T. A transcode restarts at the offset; a
     /// direct stream seeks natively once prepared.
-    fn switchVideoRoute(self: *ViewerWindow, policy: remotestream.Policy) void {
+    pub fn switchVideoRoute(self: *ViewerWindow, policy: remotestream.Policy) void {
         if (!self.videoIsRemote()) return;
         const resource = self.current() orelse return;
         const position = self.videoPositionMs();
@@ -1662,7 +1560,7 @@ pub const ViewerWindow = struct {
     fn showCast(self: *ViewerWindow, resource: model.Resource) void {
         // A still-running image load must not deliver into cast mode.
         self.target.cancel();
-        self.setMetadata("Asciicast terminal recording");
+        self.setFacts("Terminal recording", "");
         c.gtk_label_set_text(self.status, "Loading recording...");
         const box = castbox.CastPlayerBox.create(self.allocator, resource.spec, "sketerm view", .{
             .ctx = @ptrCast(self),
@@ -1692,12 +1590,11 @@ pub const ViewerWindow = struct {
         self.content = .text;
         self.setContentMode(.text);
         setTextViewContent(self, "");
-        self.setMetadata("File contents (bounded head)");
         c.gtk_label_set_text(self.status, "Loading file...");
         if (!self.target.start(resource.spec, .head)) c.gtk_label_set_text(self.status, "Could not start the file loader");
     }
 
-    fn showCurrent(self: *ViewerWindow) void {
+    pub fn showCurrent(self: *ViewerWindow) void {
         crashlog.set("viewer show item {d}/{d}", .{ self.index + 1, self.batch.specs.len });
         defer crashlog.clear();
         self.closeCast();
@@ -1705,26 +1602,16 @@ pub const ViewerWindow = struct {
         self.content = .image;
         self.session.clear();
         self.canvas.fit();
-        c.gtk_widget_set_sensitive(self.play_button, 0);
-        self.setMetadata("Loading image metadata...");
+        self.setFacts("Loading...", "");
         c.gtk_widget_set_visible(self.original_button, 0);
         const resource = self.current() orelse {
             self.setContentMode(.image);
-            c.gtk_label_set_text(self.status, "Open an image to begin");
-            c.gtk_label_set_text(self.position, "");
-            c.gtk_widget_set_sensitive(self.prev_button, 0);
-            c.gtk_widget_set_sensitive(self.next_button, 0);
+            self.setTitle("");
+            c.gtk_label_set_text(self.status, "Open a file to begin");
             self.canvas.setAccessible("Image viewer", "No image open", false);
             return;
         };
-        var title: [512:0]u8 = undefined;
-        const title_z = std.fmt.bufPrintSentinel(&title, "{s} - {s}", .{ resource.name(), model.APP_NAME }, 0) catch model.APP_NAME;
-        c.gtk_window_set_title(@ptrCast(self.window), title_z.ptr);
-        var pos: [64:0]u8 = undefined;
-        const pos_z = std.fmt.bufPrintSentinel(&pos, "{d} of {d}", .{ self.index + 1, self.batch.specs.len }, 0) catch "";
-        c.gtk_label_set_text(self.position, pos_z.ptr);
-        c.gtk_widget_set_sensitive(self.prev_button, @intFromBool(self.index > 0));
-        c.gtk_widget_set_sensitive(self.next_button, @intFromBool(self.index + 1 < self.batch.specs.len));
+        self.setTitle(resource.name());
         // Route by classification BEFORE any image load starts.
         switch (model.contentKind(resource.name())) {
             .cast => return self.showCast(resource),
@@ -1735,7 +1622,16 @@ pub const ViewerWindow = struct {
         self.showPoster(resource);
     }
 
-    fn loadOriginal(self: *ViewerWindow) void {
+    /// The window is called after what it shows; "" is nothing.
+    fn setTitle(self: *ViewerWindow, name: []const u8) void {
+        var buf: [600:0]u8 = undefined;
+        const long = std.fmt.bufPrintSentinel(&buf, "{s} - {s}", .{ name, model.APP_NAME }, 0) catch model.APP_NAME;
+        c.gtk_window_set_title(@ptrCast(self.window), if (name.len > 0) long.ptr else model.APP_NAME);
+        const short = std.fmt.bufPrintSentinel(&buf, "{s}", .{if (name.len > 0) name else model.APP_NAME}, 0) catch model.APP_NAME;
+        self.header.setName(short);
+    }
+
+    pub fn loadOriginal(self: *ViewerWindow) void {
         const resource = self.current() orelse return;
         c.gtk_widget_set_sensitive(self.original_button, 0);
         c.gtk_label_set_text(self.status, "Loading full resolution through the file service...");
@@ -1746,7 +1642,7 @@ pub const ViewerWindow = struct {
         }
     }
 
-    fn move(self: *ViewerWindow, delta: isize) void {
+    pub fn move(self: *ViewerWindow, delta: isize) void {
         if (self.batch.specs.len == 0) return;
         const next = @as(isize, @intCast(self.index)) + delta;
         if (next < 0 or next >= @as(isize, @intCast(self.batch.specs.len))) return;
@@ -1785,22 +1681,134 @@ pub const ViewerWindow = struct {
         self.showCurrent();
     }
 
-    fn rotate(self: *ViewerWindow, delta: i8) void {
+    pub fn togglePlay(self: *ViewerWindow) void {
+        switch (self.content) {
+            .image => self.session.togglePlayback(),
+            .text => {},
+            .cast => |box| box.togglePlay(),
+            .video => |stream| {
+                if (self.isPlaying()) c.gtk_media_stream_pause(stream) else c.gtk_media_stream_play(stream);
+                self.syncVideoBar();
+            },
+        }
+    }
+
+    pub fn isPlaying(self: *ViewerWindow) bool {
+        return switch (self.content) {
+            .image => self.session.isPlaying(),
+            .text => false,
+            .cast => |box| box.isPlaying(),
+            .video => |stream| c.gtk_media_stream_get_playing(stream) != 0,
+        };
+    }
+
+    pub fn restart(self: *ViewerWindow) void {
+        if (self.recording()) |box| box.restart() else self.seekVideoTo(0);
+    }
+
+    pub fn seekBy(self: *ViewerWindow, delta_ms: i64) void {
+        if (self.recording()) |box| box.seekRelative(delta_ms) else self.video_bar.seekRelative(delta_ms);
+    }
+
+    pub fn rotate(self: *ViewerWindow, delta: i8) void {
         self.session.rotate(delta);
         self.updateAccessibleState();
     }
 
-    fn updatePlaybackButton(self: *ViewerWindow) void {
-        const animated = self.session.animated();
-        c.gtk_widget_set_sensitive(self.play_button, @intFromBool(animated));
-        c.gtk_button_set_icon_name(@ptrCast(self.play_button), if (self.session.isPlaying())
-            "media-playback-pause-symbolic"
+    pub fn copyImage(self: *ViewerWindow) void {
+        const texture = self.session.currentTexture() orelse return;
+        const clipboard = c.gtk_widget_get_clipboard(self.window) orelse return;
+        c.gdk_clipboard_set_texture(clipboard, texture);
+        c.gtk_label_set_text(self.status, "Image copied to clipboard");
+    }
+
+    pub fn toggleFullscreen(self: *ViewerWindow) void {
+        if (self.isFullscreen())
+            c.gtk_window_unfullscreen(@ptrCast(self.window))
         else
-            "media-playback-start-symbolic");
-        c.gtk_widget_set_visible(
-            self.anim_bar.widget(),
-            @intFromBool(animated and self.content == .image),
-        );
+            c.gtk_window_fullscreen(@ptrCast(self.window));
+    }
+
+    pub fn openWith(self: *ViewerWindow) void {
+        const resource = self.current() orelse return;
+        if (resource.host) |host| return openWithRemote(self, host, resource.path);
+        showAppChooser(self, resource.path);
+    }
+
+    pub fn showInFiles(self: *ViewerWindow) void {
+        const resource = self.current() orelse return;
+        c.gtk_label_set_text(self.status, if (siblingapp.showInFiles(resource.spec))
+            "Showing the file in Sketerm Files"
+        else
+            "Could not open Sketerm Files");
+    }
+
+    /// Where the file is and what the loader found out about it.
+    pub fn showProperties(self: *ViewerWindow) void {
+        const resource = self.current() orelse return;
+        const raw = std.fmt.allocPrintSentinel(self.allocator, "{s}{s}{s}\n\n{s}", .{
+            resource.host orelse "",
+            if (resource.host != null) ":" else "",
+            resource.path,
+            std.mem.sliceTo(&self.facts, 0),
+        }, 0) catch return;
+        defer self.allocator.free(raw);
+        // A file name is bytes; a label takes only text.
+        const text = c.g_utf8_make_valid(raw.ptr, @intCast(raw.len));
+        const name = c.g_utf8_make_valid(resource.name().ptr, @intCast(resource.name().len));
+        defer c.g_free(name);
+        const lines = c.gtk_label_new(text).?;
+        c.gtk_label_set_xalign(@ptrCast(lines), 0);
+        c.gtk_label_set_wrap(@ptrCast(lines), 1);
+        c.gtk_label_set_wrap_mode(@ptrCast(lines), c.PANGO_WRAP_WORD_CHAR);
+        // For the mouse. With the keyboard on it GTK would select it all.
+        c.gtk_label_set_selectable(@ptrCast(lines), 1);
+        c.gtk_widget_set_focusable(lines, 0);
+        if (confirm.present(self.window, .{
+            .heading = name,
+            .responses = &.{
+                .{ .id = "copy", .label = "Copy" },
+                .{ .id = "close", .label = "Close", .is_default = true, .is_close = true },
+            },
+            .extra_child = lines,
+        }, .{ .allocator = self.allocator, .cb = &onPropertiesClosed, .ctx = @ptrCast(text) }) == null) {
+            _ = c.g_object_ref_sink(@ptrCast(lines));
+            c.g_object_unref(@ptrCast(lines));
+            c.g_free(text);
+        }
+    }
+
+    pub fn openPicker(self: *ViewerWindow) void {
+        // The ref keeps the window (and the qdata that resolves back to
+        // `self`) alive until the one-shot callback runs.
+        _ = c.g_object_ref(@ptrCast(self.window));
+        _ = @import("picker.zig").PickerWindow.open(
+            self.allocator,
+            @ptrCast(@alignCast(self.window)),
+            .{
+                .mode = .open_file,
+                .title = "Open File",
+                .filters = &.{
+                    .{ .label = "Images", .patterns = &.{
+                        "*.png",  "*.jpg",  "*.jpeg", "*.gif",  "*.webp",
+                        "*.jxl",  "*.bmp",  "*.svg",  "*.ico",  "*.tif",
+                        "*.tiff", "*.avif", "*.heic", "*.heif",
+                    } },
+                    .{ .label = "Recordings", .patterns = &.{"*.cast"} },
+                },
+            },
+            &onOpenDone,
+            @ptrCast(self.window),
+        ) catch {
+            c.g_object_unref(@ptrCast(self.window));
+            return;
+        };
+    }
+
+    /// A picture turned out to move, or it started or stopped.
+    fn syncPlayback(self: *ViewerWindow) void {
+        const animated = self.session.animated();
+        c.gtk_widget_set_visible(self.anim_bar.widget(), @intFromBool(animated and self.content == .image));
         if (animated) self.syncAnimBar();
     }
 
@@ -1831,214 +1839,6 @@ pub const ViewerWindow = struct {
         self.canvas.setAccessible(resource.name(), text, false);
     }
 };
-
-/// One image-canvas context-menu entry: either a separator, or a row
-/// that MIRRORS an existing toolbar / hamburger button. Mirroring
-/// rather than re-implementing is deliberate — the row activates the
-/// source button, so the action, its handler and its sensitivity all
-/// stay single-sourced.
-pub const CanvasMenuItem = union(enum) {
-    separator,
-    row: struct {
-        label: [*:0]const u8,
-        icon: [*:0]const u8,
-        source: *c.GtkWidget,
-    },
-    /// Expanded to `VERB_ROWS` at popup time: the verbs that have no
-    /// toolbar button to mirror, listed here so the context menu and
-    /// the hamburger can never disagree about them.
-    verbs,
-};
-
-/// A verb with no header button of its own. These are the rows the
-/// hamburger used to build by hand as a popover of buttons; both menus
-/// now take them from this one table.
-const VerbRow = struct {
-    label: [*:0]const u8,
-    icon: [*:0]const u8,
-    cb: classicmenu.Handler,
-    /// Greyed out unless an image is showing (a cast has no bitmap to
-    /// put on the clipboard).
-    image_only: bool = false,
-    /// Suppressed entirely when the host turned the Files action off.
-    files_action: bool = false,
-};
-
-const VERB_ROWS = [_]VerbRow{
-    .{ .label = "Copy Image", .icon = "edit-copy-symbolic", .cb = @ptrCast(&onCopy), .image_only = true },
-    .{ .label = "Open With…", .icon = "document-open-symbolic", .cb = @ptrCast(&onOpenWith) },
-    .{ .label = "Show in Sketerm Files", .icon = "folder-open-symbolic", .cb = @ptrCast(&onReveal), .files_action = true },
-    .{ .label = "Reload", .icon = "view-refresh-symbolic", .cb = @ptrCast(&onReload) },
-};
-
-fn appendVerbRows(m: classicmenu.Menu, win: *ViewerWindow) void {
-    for (VERB_ROWS) |v| {
-        if (v.files_action and !win.options.show_in_files_action) continue;
-        const usable = !v.image_only or win.content == .image;
-        m.itemIconEnabled(v.label, .{ .name = v.icon }, usable, v.cb, @ptrCast(win));
-    }
-}
-
-fn onBurgerClicked(btn: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    const anchor: *c.GtkWidget = @ptrCast(@alignCast(btn));
-    const root = classicmenu.Root.create(self.allocator) orelse return;
-    const m = root.top();
-    // The metadata block is informational, not a row: a fresh label
-    // per popup, since the menu it lives in dies with the popover.
-    const info = c.gtk_label_new(&self.metadata).?;
-    c.gtk_label_set_xalign(@ptrCast(info), 0);
-    c.gtk_label_set_wrap(@ptrCast(info), 1);
-    c.gtk_label_set_selectable(@ptrCast(info), 1);
-    c.gtk_widget_set_size_request(info, 280, -1);
-    c.gtk_widget_set_margin_start(info, 8);
-    c.gtk_widget_set_margin_end(info, 8);
-    c.gtk_widget_set_margin_top(info, 4);
-    c.gtk_widget_set_margin_bottom(info, 6);
-    c.gtk_widget_add_css_class(info, "dim-label");
-    m.custom(info);
-    appendVerbRows(m.section(), self);
-    if (self.videoIsRemote()) {
-        // The playback route of a remote video, checked per what the
-        // stream settled on; picking one re-opens it in place (T too).
-        const route = self.videoRoute();
-        const rs = m.section();
-        rs.check("Play the original over the link", route != null and route.? == .direct, @as(classicmenu.Handler, &onRouteDirect), @ptrCast(self));
-        rs.check("Transcode on the host", route != null and route.? == .transcode, @as(classicmenu.Handler, &onRouteTranscode), @ptrCast(self));
-    }
-    appmenu.appendHelp(m, self.allocator, @ptrCast(@alignCast(self.window)), .viewer);
-    _ = root.popup(
-        anchor,
-        @floatFromInt(@divTrunc(c.gtk_widget_get_width(anchor), 2)),
-        @floatFromInt(c.gtk_widget_get_height(anchor)),
-    );
-}
-
-/// The mirror list behind the canvas context menu. Owned by the
-/// right-click gesture's GDestroyNotify, which fires when the
-/// controller is removed from the canvas — i.e. when the canvas
-/// widget dies. Each popup builds a fresh classicmenu from it.
-const CanvasMenu = struct {
-    allocator: std.mem.Allocator,
-    /// Dispatch target for `.verbs` rows. Borrowed: the gesture that
-    /// owns this dies with the canvas, i.e. before the window's own
-    /// finalize frees the ViewerWindow.
-    win: *ViewerWindow,
-    host: *c.GtkWidget,
-    items: []CanvasMenuItem,
-};
-
-/// Per-row activation context, owned by the popped-up menu's Root
-/// (`root.own`), so it dies with that popup's popover.
-const CanvasRowCtx = struct {
-    allocator: std.mem.Allocator,
-    host: *c.GtkWidget,
-    source: *c.GtkWidget,
-};
-
-/// Give `host` a right-click (and Menu-key) context menu built from
-/// `items`.
-fn attachCanvasMenu(
-    allocator: std.mem.Allocator,
-    win: *ViewerWindow,
-    host: *c.GtkWidget,
-    items: []const CanvasMenuItem,
-) !*CanvasMenu {
-    const menu = try allocator.create(CanvasMenu);
-    errdefer allocator.destroy(menu);
-    menu.* = .{
-        .allocator = allocator,
-        .win = win,
-        .host = host,
-        .items = try allocator.dupe(CanvasMenuItem, items),
-    };
-    const click = c.gtk_gesture_click_new();
-    c.gtk_gesture_single_set_button(@ptrCast(click), 3);
-    _ = c.g_signal_connect_data(
-        click,
-        "pressed",
-        @ptrCast(&onCanvasRightClick),
-        @ptrCast(menu),
-        @ptrCast(&freeCanvasMenu),
-        c.G_CONNECT_DEFAULT,
-    );
-    c.gtk_widget_add_controller(host, @ptrCast(click));
-    return menu;
-}
-
-/// Build a classicmenu from the mirror list and pop it up at (x, y).
-/// Reading each source button's sensitivity/visibility at popup time
-/// is what keeps the menu honest: "Next Image" greys out on the last
-/// image, "Pause" while no animation is loaded, exactly as the
-/// toolbar does.
-fn showCanvasMenu(menu: *CanvasMenu, x: f64, y: f64) void {
-    const root = classicmenu.Root.create(menu.allocator) orelse return;
-    const top = root.top();
-    for (menu.items) |item| switch (item) {
-        .separator => _ = top.section(),
-        .verbs => appendVerbRows(top, menu.win),
-        .row => |r| {
-            const usable = c.gtk_widget_get_sensitive(r.source) != 0 and
-                c.gtk_widget_get_visible(r.source) != 0;
-            const rctx = menu.allocator.create(CanvasRowCtx) catch continue;
-            rctx.* = .{ .allocator = menu.allocator, .host = menu.host, .source = r.source };
-            root.own(cast.destroyCtx(CanvasRowCtx), @ptrCast(rctx));
-            top.itemIconEnabled(r.label, .{ .name = r.icon }, usable, &onCanvasRowClicked, @ptrCast(rctx));
-        },
-    };
-    const pop = root.popup(menu.host, x, y);
-    // Dismissing without picking anything (Escape, click-away) must
-    // not strand focus in the dead popover. The host widget is the
-    // popover's parent, so it strictly outlives this connection.
-    _ = c.g_signal_connect_data(pop, "closed", @ptrCast(&onCanvasMenuClosed), @ptrCast(menu.host), null, c.G_CONNECT_DEFAULT);
-}
-
-fn onCanvasMenuClosed(pop: *c.GtkPopover, user: ?*anyopaque) callconv(.c) void {
-    const host: *c.GtkWidget = @ptrCast(@alignCast(user.?));
-    const root = c.gtk_widget_get_root(host) orelse return;
-    const focus = c.gtk_root_get_focus(@ptrCast(root));
-    // Only reclaim focus that is still inside the popover — a row
-    // that opened a dialog has already moved it somewhere better.
-    const inside = focus == null or
-        focus == @as(*c.GtkWidget, @ptrCast(pop)) or
-        c.gtk_widget_is_ancestor(focus, @ptrCast(pop)) != 0;
-    if (inside) _ = c.gtk_widget_grab_focus(host);
-}
-
-fn onCanvasRightClick(g: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
-    const menu = cast.userData(CanvasMenu, user);
-    // Claim before popup — an unclaimed RELEASE reads as a click
-    // outside the fresh popover and dismisses it (see menu.zig).
-    _ = c.gtk_gesture_set_state(@ptrCast(@alignCast(g)), c.GTK_EVENT_SEQUENCE_CLAIMED);
-    showCanvasMenu(menu, x, y);
-}
-
-/// Keyboard path: the viewer's window-level key handler routes Menu /
-/// Shift+F10 here. An image has no caret, so the popover is anchored
-/// at the centre of the canvas.
-fn showCanvasMenuCentred(menu: *CanvasMenu) void {
-    const w: f64 = @floatFromInt(c.gtk_widget_get_width(menu.host));
-    const h: f64 = @floatFromInt(c.gtk_widget_get_height(menu.host));
-    showCanvasMenu(menu, w / 2.0, h / 2.0);
-}
-
-/// classicmenu Handler shape: the popover has already popped down.
-/// Focus goes back to the canvas before the action runs, so a
-/// dismissed menu never leaves the keyboard stranded; an action that
-/// opens its own dialog takes focus after.
-fn onCanvasRowClicked(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const rctx: *CanvasRowCtx = @ptrCast(@alignCast(user.?));
-    _ = c.gtk_widget_grab_focus(rctx.host);
-    _ = c.gtk_widget_activate(rctx.source);
-}
-
-fn freeCanvasMenu(user: ?*anyopaque) callconv(.c) void {
-    if (user) |u| {
-        const menu: *CanvasMenu = @ptrCast(@alignCast(u));
-        menu.allocator.free(menu.items);
-        menu.allocator.destroy(menu);
-    }
-}
 
 fn setTextViewContent(self: *ViewerWindow, text: []const u8) void {
     const buffer = c.gtk_text_view_get_buffer(self.text_view);
@@ -2092,7 +1892,6 @@ fn onHeadLoaded(self: *ViewerWindow, result: *LoadResult) void {
         defer std.heap.c_allocator.free(dump);
         setTextViewContent(self, dump);
     }
-    self.setMetadata(if (binary) "Binary file (hex dump of the head)" else "Plain text file");
     var kind_buf: [32]u8 = undefined;
     const kind: []const u8 = if (binary)
         "Binary (hex dump)"
@@ -2113,6 +1912,7 @@ fn onHeadLoaded(self: *ViewerWindow, result: *LoadResult) void {
             format.fmtSize(&total_buf, result.source_bytes),
         }, 0) catch "File loaded";
     c.gtk_label_set_text(self.status, text.ptr);
+    self.setFacts(text, "");
 }
 
 /// A folder's entries or an archive's members, already rendered as
@@ -2125,12 +1925,6 @@ fn onListingLoaded(self: *ViewerWindow, result: *LoadResult, text: []const u8) v
         defer c.g_free(valid);
         setTextViewContent(self, std.mem.span(@as([*:0]const u8, @ptrCast(valid))));
     }
-    const what: []const u8 = switch (result.head_kind) {
-        .directory => "Folder contents",
-        .archive => "Archive members (listed on the file's host)",
-        .bytes => unreachable,
-    };
-    self.setMetadata(what);
     var status_buf: [256:0]u8 = undefined;
     var total_buf: [48:0]u8 = undefined;
     const status = switch (result.head_kind) {
@@ -2142,6 +1936,7 @@ fn onListingLoaded(self: *ViewerWindow, result: *LoadResult, text: []const u8) v
         .bytes => unreachable,
     };
     c.gtk_label_set_text(self.status, status.ptr);
+    self.setFacts(status, "");
 }
 
 fn onLoaded(user: ?*anyopaque, result: *LoadResult) void {
@@ -2176,7 +1971,7 @@ fn onLoaded(user: ?*anyopaque, result: *LoadResult) void {
         return;
     };
     const first = image.first();
-    self.updatePlaybackButton();
+    self.syncPlayback();
     if (result.interim) {
         // The real preview is still crossing the link; it replaces this
         // and decides the metadata, buttons and any original chain.
@@ -2186,10 +1981,6 @@ fn onLoaded(user: ?*anyopaque, result: *LoadResult) void {
         self.updateAccessibleState();
         return;
     }
-    if (result.metadata_len > 0)
-        self.setMetadata(result.metadataText())
-    else
-        self.setMetadata("No embedded image metadata");
     var status: [256:0]u8 = undefined;
     const backend = switch (image.backend) {
         .glycin => "Glycin",
@@ -2205,6 +1996,7 @@ fn onLoaded(user: ?*anyopaque, result: *LoadResult) void {
         if (image.animated()) "  Animated" else "",
     }, 0) catch "Image loaded";
     c.gtk_label_set_text(self.status, text.ptr);
+    self.setFacts(text, result.metadataText());
     const local_kind: LocalPreviewKind = if (result.variant != .preview) .not_local else if (self.current()) |resource|
         localPreviewKind(resource)
     else
@@ -2284,87 +2076,15 @@ fn mayAnimate(name: []const u8) bool {
 
 fn onCanvasZoom(user: ?*anyopaque, zoom: f64, mode: model.Viewport.Mode) void {
     const self = cast.userData(ViewerWindow, user);
-    if (mode == .fit) return c.gtk_label_set_text(self.zoom_label, "Fit");
-    if (mode == .fill) return c.gtk_label_set_text(self.zoom_label, "Fill");
-    var buf: [24:0]u8 = undefined;
-    const text = std.fmt.bufPrintSentinel(&buf, "{d}%", .{@as(u32, @intFromFloat(@round(zoom * 100)))}, 0) catch "";
-    c.gtk_label_set_text(self.zoom_label, text.ptr);
-}
-
-fn onPrevious(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    self.move(-1);
-}
-
-fn onNext(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    self.move(1);
-}
-
-fn onZoomOut(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    self.canvas.zoomBy(1.0 / 1.2);
-}
-
-fn onZoomIn(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    self.canvas.zoomBy(1.2);
-}
-
-fn onFit(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    self.canvas.fit();
-}
-
-fn onFill(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    self.canvas.fill();
-}
-
-fn onActual(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    self.canvas.actual();
+    self.header.setSize(zoom, mode);
 }
 
 fn onOriginal(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    self.loadOriginal();
-}
-
-fn onRotateLeft(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    self.rotate(-1);
-}
-
-fn onRotateRight(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    self.rotate(1);
-}
-
-fn onPlayPause(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    self.session.togglePlayback();
-}
-
-fn toggleVideo(stream: *c.GtkMediaStream) void {
-    if (c.gtk_media_stream_get_playing(stream) != 0) c.gtk_media_stream_pause(stream) else c.gtk_media_stream_play(stream);
+    cast.userData(ViewerWindow, user).loadOriginal();
 }
 
 fn srcVideoToggle(ctx: ?*anyopaque) void {
-    const self = cast.userData(ViewerWindow, ctx);
-    switch (self.content) {
-        .video => |stream| toggleVideo(stream),
-        else => {},
-    }
-    self.syncVideoBar();
-}
-
-fn onRouteDirect(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(ViewerWindow, user).switchVideoRoute(.direct);
-}
-
-fn onRouteTranscode(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(ViewerWindow, user).switchVideoRoute(.transcode);
+    cast.userData(ViewerWindow, ctx).togglePlay();
 }
 
 fn srcVideoRestart(ctx: ?*anyopaque) void {
@@ -2447,6 +2167,7 @@ fn onVideoPrepared(stream: *c.GtkMediaStream, _: ?*c.GParamSpec, user: ?*anyopaq
         self.videoRouteText(&route_buf),
     }, 0) catch "Playing";
     c.gtk_label_set_text(self.status, text.ptr);
+    self.setFacts(if (c.gtk_media_stream_has_video(stream) != 0) "Video" else "Sound", text);
 }
 
 fn onCastTitle(user: ?*anyopaque, name: []const u8) void {
@@ -2454,9 +2175,7 @@ fn onCastTitle(user: ?*anyopaque, name: []const u8) void {
     const n = @min(name.len, self.cast_title.len);
     @memcpy(self.cast_title[0..n], name[0..n]);
     self.cast_title_len = n;
-    var buf: [600:0]u8 = undefined;
-    const t = std.fmt.bufPrintSentinel(&buf, "{s} - {s}", .{ name, model.APP_NAME }, 0) catch model.APP_NAME;
-    c.gtk_window_set_title(@ptrCast(self.window), t.ptr);
+    self.setTitle(name);
 }
 
 /// Status line for casts: recording title + position/duration, where
@@ -2491,12 +2210,12 @@ fn onSessionPlaybackChanged(user: ?*anyopaque, event: image_canvas.Session.Playb
     const self = cast.userData(ViewerWindow, user);
     switch (event) {
         .state => {
-            self.updatePlaybackButton();
+            self.syncPlayback();
             self.updateAccessibleState();
         },
         // Per-frame ticks and seeks only move the transport bar — the
-        // header button and accessible description track state
-        // transitions, not every frame.
+        // accessible description tracks state transitions, not every
+        // frame.
         .position => if (self.session.animated() and self.content == .image) self.syncAnimBar(),
     }
 }
@@ -2530,46 +2249,19 @@ fn onCanvasRotate(user: ?*anyopaque, delta: i8) void {
     self.rotate(delta);
 }
 
-fn copyImage(self: *ViewerWindow) void {
-    const texture = self.session.currentTexture() orelse return;
-    const clipboard = c.gtk_widget_get_clipboard(self.window) orelse return;
-    c.gdk_clipboard_set_texture(clipboard, texture);
-    c.gtk_label_set_text(self.status, "Image copied to clipboard");
+/// `text` is what the dialog showed, from GLib.
+fn onPropertiesClosed(text: ?*anyopaque, response: []const u8) void {
+    defer c.g_free(text);
+    if (!std.mem.eql(u8, response, "copy")) return;
+    const display = c.gdk_display_get_default() orelse return;
+    c.gdk_clipboard_set_text(c.gdk_display_get_clipboard(display), @ptrCast(text));
 }
 
-fn onCopy(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self: *ViewerWindow = @ptrCast(@alignCast(user.?));
-    copyImage(self);
-}
-
-fn onReload(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
+/// The compositor can put a window out of fullscreen by itself.
+fn onFullscreened(window: *c.GtkWidget, _: ?*c.GParamSpec, user: ?*anyopaque) callconv(.c) void {
+    if (c.gtk_widget_in_destruction(window) != 0) return;
     const self = cast.userData(ViewerWindow, user);
-    self.showCurrent();
-}
-
-fn onOpenWith(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    const resource = self.current() orelse return;
-    if (resource.host) |host| return openWithRemote(self, host, resource.path);
-    showAppChooser(self, resource.path);
-}
-
-fn onReveal(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    revealCurrent(self);
-}
-
-fn onFullscreen(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    toggleFullscreen(self);
-}
-
-fn toggleFullscreen(self: *ViewerWindow) void {
-    self.fullscreen = !self.fullscreen;
-    if (self.fullscreen)
-        c.gtk_window_fullscreen(@ptrCast(self.window))
-    else
-        c.gtk_window_unfullscreen(@ptrCast(self.window));
+    self.header.syncFullscreen(self);
 }
 
 /// A dropped file replaces the batch, the same way a pick from the
@@ -2600,34 +2292,6 @@ fn onDroppedFile(ctx: *anyopaque, path: [:0]const u8, _: usize) void {
     self.replaceWithLocal(path);
 }
 
-fn onOpenClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(ViewerWindow, user);
-    // The ref keeps the window (and the qdata that resolves back to
-    // `self`) alive until the one-shot callback runs.
-    _ = c.g_object_ref(@ptrCast(self.window));
-    _ = @import("picker.zig").PickerWindow.open(
-        self.allocator,
-        @ptrCast(@alignCast(self.window)),
-        .{
-            .mode = .open_file,
-            .title = "Open File",
-            .filters = &.{
-                .{ .label = "Images", .patterns = &.{
-                    "*.png",  "*.jpg",  "*.jpeg", "*.gif",  "*.webp",
-                    "*.jxl",  "*.bmp",  "*.svg",  "*.ico",  "*.tif",
-                    "*.tiff", "*.avif", "*.heic", "*.heif",
-                } },
-                .{ .label = "Recordings", .patterns = &.{"*.cast"} },
-            },
-        },
-        &onOpenDone,
-        @ptrCast(self.window),
-    ) catch {
-        c.g_object_unref(@ptrCast(self.window));
-        return;
-    };
-}
-
 fn onOpenDone(user: ?*anyopaque, result: ?@import("../filebrowser/picker.zig").Result) void {
     const window = cast.userData(c.GtkWidget, user);
     defer c.g_object_unref(@ptrCast(window));
@@ -2641,153 +2305,53 @@ fn onOpenDone(user: ?*anyopaque, result: ?@import("../filebrowser/picker.zig").R
     self.replaceWithSpec(res.specs[0]);
 }
 
-/// Do the viewer's own content keys own this modifier state? They are
-/// all BARE keys, and Shift is only ever what produces the keyval
-/// (`<`, `>`, `+` and the uppercase R/K/F/C spellings are each listed
-/// explicitly), so Shift passes; Ctrl/Alt/Super mean the chord belongs
-/// to somebody else. The controller runs in CAPTURE phase on the
-/// window, so claiming those would ALSO swallow the real accelerator.
-fn contentKeysApply(state: c.GdkModifierType) bool {
-    const held = state & input.SIGNIFICANT_MODS;
-    return held & ~@as(c_uint, c.GDK_SHIFT_MASK) == 0;
-}
-
-test "contentKeysApply: bare and Shift-typed keys only" {
-    const t = std.testing;
-    try t.expect(contentKeysApply(0));
-    try t.expect(contentKeysApply(c.GDK_SHIFT_MASK));
-    // Lock and group bits are noise, not modifiers we bind on.
-    try t.expect(contentKeysApply(c.GDK_LOCK_MASK));
-    try t.expect(!contentKeysApply(c.GDK_CONTROL_MASK));
-    try t.expect(!contentKeysApply(c.GDK_ALT_MASK));
-    try t.expect(!contentKeysApply(c.GDK_SUPER_MASK));
-    try t.expect(!contentKeysApply(c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK));
-}
-
+/// In CAPTURE phase on the window: what this takes, no widget sees.
 fn onKey(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, state: c.GdkModifierType, user: ?*anyopaque) callconv(.c) c.gboolean {
     const self = cast.userData(ViewerWindow, user);
-    // Keyboard access to the canvas context menu. Handled here rather
-    // than on the canvas because this controller runs in CAPTURE
-    // phase on the window and would otherwise swallow the keys first.
-    if (keyval == c.GDK_KEY_Menu or
-        (keyval == c.GDK_KEY_F10 and (state & c.GDK_SHIFT_MASK) != 0))
-    {
-        if (self.content != .image) return 0; // the menu mirrors image controls
-        const menu = self.canvas_menu orelse return 0;
-        showCanvasMenuCentred(menu);
-        return 1;
-    }
-    if (!contentKeysApply(state)) return 0;
-    // Host policy before content keys: Enter activates the current
-    // item, and quick-look Space closes in EVERY content mode (the
-    // cast/image Space bindings then never see it — play/pause is K).
-    if (keyval == c.GDK_KEY_Return or keyval == c.GDK_KEY_KP_Enter) {
-        if (self.options.on_activate) |cb| {
-            if (self.current()) |resource| {
-                cb(self.options.activate_ctx, resource.spec);
-                return 1;
-            }
-        }
-    }
-    if (self.options.close_on_space and (keyval == c.GDK_KEY_space or keyval == c.GDK_KEY_KP_Space)) {
-        c.gtk_window_close(@ptrCast(self.window));
-        return 1;
-    }
-    // Cast content: Left/Right stay batch navigation (consistency in
-    // mixed batches — the STANDALONE play window seeks with arrows);
-    // seeking is ,/. (5s) and </> (30s), Space toggles, R restarts;
-    // the box adds the bindings every cast host shares. With ,/. taken by
-    // the seeks (as for video), frame stepping stays on the bar's buttons.
-    switch (self.content) {
-        .cast => |box| {
-            if (box.handleSharedKey(keyval)) return 1;
-            switch (keyval) {
-                c.GDK_KEY_Left => self.move(-1),
-                c.GDK_KEY_Right => self.move(1),
-                c.GDK_KEY_space, c.GDK_KEY_KP_Space => box.togglePlay(),
-                c.GDK_KEY_k, c.GDK_KEY_K => if (self.options.close_on_space) box.togglePlay() else return 0,
-                c.GDK_KEY_comma => box.seekRelative(-5_000),
-                c.GDK_KEY_period => box.seekRelative(5_000),
-                c.GDK_KEY_less => box.seekRelative(-30_000),
-                c.GDK_KEY_greater => box.seekRelative(30_000),
-                c.GDK_KEY_r, c.GDK_KEY_R => box.restart(),
-                c.GDK_KEY_F11 => toggleFullscreen(self),
-                c.GDK_KEY_Escape => if (self.fullscreen) toggleFullscreen(self) else return 0,
-                else => return 0,
-            }
-            return 1;
-        },
-        .video => |stream| {
-            switch (keyval) {
-                c.GDK_KEY_Left => self.move(-1),
-                c.GDK_KEY_Right => self.move(1),
-                c.GDK_KEY_space, c.GDK_KEY_KP_Space => toggleVideo(stream),
-                c.GDK_KEY_k, c.GDK_KEY_K => if (self.options.close_on_space) toggleVideo(stream) else return 0,
-                c.GDK_KEY_comma => self.video_bar.seekRelative(-5_000),
-                c.GDK_KEY_period => self.video_bar.seekRelative(5_000),
-                c.GDK_KEY_less => self.video_bar.seekRelative(-30_000),
-                c.GDK_KEY_greater => self.video_bar.seekRelative(30_000),
-                c.GDK_KEY_r, c.GDK_KEY_R => self.seekVideoTo(0),
-                c.GDK_KEY_t, c.GDK_KEY_T => if (self.videoIsRemote())
-                    self.switchVideoRoute(if ((self.videoRoute() orelse .direct) == .direct) .transcode else .direct)
-                else
-                    return 0,
-                c.GDK_KEY_F11 => toggleFullscreen(self),
-                c.GDK_KEY_Escape => if (self.fullscreen) toggleFullscreen(self) else return 0,
-                else => return 0,
-            }
-            return 1;
-        },
-        .text => {
-            switch (keyval) {
-                c.GDK_KEY_Left => self.move(-1),
-                c.GDK_KEY_Right => self.move(1),
-                c.GDK_KEY_r, c.GDK_KEY_R => self.showCurrent(),
-                c.GDK_KEY_F11 => toggleFullscreen(self),
-                c.GDK_KEY_Escape => if (self.fullscreen) toggleFullscreen(self) else return 0,
-                else => return 0,
-            }
-            return 1;
-        },
-        .image => {},
-    }
-    // Chorded input (image mode) resolves through the user's
-    // keybinding table, the same lowered-then-raw lookup the faces
-    // do: Ctrl+= / Ctrl+- / Ctrl+0 zoom by default (the terminal's
-    // font chords), and the copy chord copies the image. A chord
-    // bound to anything the viewer cannot do falls through to GTK.
-    // Shift alone stays with the bare-key switch (`<`, `>`, `+`).
+    // A dialog in the window has the keyboard.
+    if (c.adw_application_window_get_visible_dialog(@ptrCast(self.window)) != null) return 0;
     const mods = state & input.SIGNIFICANT_MODS;
-    if ((mods & ~@as(c_uint, c.GDK_SHIFT_MASK)) != 0) {
-        const action = input.matchWithDefaults(self.bindings, keyval, mods) orelse return 0;
-        switch (action) {
-            .font_inc => self.canvas.zoomBy(1.2),
-            .font_dec => self.canvas.zoomBy(1.0 / 1.2),
-            .font_reset => self.canvas.actual(),
-            .copy_selection, .interrupt_or_copy => copyImage(self),
-            else => return 0,
-        }
+    if (keyval == c.GDK_KEY_Menu or (keyval == c.GDK_KEY_F10 and mods == c.GDK_SHIFT_MASK)) {
+        if (self.content != .image) return 0; // the menu is the picture's
+        chrome.showContextCentred(self);
         return 1;
     }
-    switch (keyval) {
-        c.GDK_KEY_Left => self.move(-1),
-        c.GDK_KEY_Right => self.move(1),
-        c.GDK_KEY_plus, c.GDK_KEY_equal, c.GDK_KEY_KP_Add => self.canvas.zoomBy(1.2),
-        c.GDK_KEY_minus, c.GDK_KEY_KP_Subtract => self.canvas.zoomBy(1.0 / 1.2),
-        c.GDK_KEY_0, c.GDK_KEY_KP_0 => self.canvas.actual(),
-        c.GDK_KEY_f, c.GDK_KEY_F => self.canvas.fit(),
-        c.GDK_KEY_c, c.GDK_KEY_C => self.canvas.fill(),
-        c.GDK_KEY_bracketleft => self.rotate(-1),
-        c.GDK_KEY_bracketright => self.rotate(1),
-        c.GDK_KEY_space, c.GDK_KEY_KP_Space => if (self.session.animated()) {
-            self.session.togglePlayback();
-        } else return 0,
-        c.GDK_KEY_r, c.GDK_KEY_R => self.showCurrent(),
-        c.GDK_KEY_F11 => toggleFullscreen(self),
-        c.GDK_KEY_Escape => if (self.fullscreen) toggleFullscreen(self) else return 0,
-        else => return 0,
+    const action = self.settings.action(keyval, state);
+    if (action == .prefs_open) {
+        self.settings.openPrefs(.files);
+        return 1;
     }
+    // A plain key is the viewer's, whatever a terminal window does with it.
+    const plain = mods & ~@as(c_uint, c.GDK_SHIFT_MASK) == 0;
+    if (plain and hostKey(self, keyval)) return 1;
+    const bound = if (plain) null else if (action) |a| chrome.forAction(a) else null;
+    const cmd = bound orelse chrome.forKey(self.fileKind(), keyval, state) orelse return 0;
+    if (!chrome.offered(self, cmd)) return 0;
+    chrome.run(self, cmd);
     return 1;
+}
+
+/// The keys that come before any command: what the host of a quick look
+/// wants of Enter and Space, whatever is on show, and the way out of
+/// fullscreen.
+fn hostKey(self: *ViewerWindow, keyval: c_uint) bool {
+    switch (keyval) {
+        c.GDK_KEY_Return, c.GDK_KEY_KP_Enter => {
+            const activate = self.options.on_activate orelse return false;
+            const resource = self.current() orelse return false;
+            activate(self.options.activate_ctx, resource.spec);
+        },
+        c.GDK_KEY_space, c.GDK_KEY_KP_Space => {
+            if (!self.options.close_on_space) return false;
+            c.gtk_window_close(@ptrCast(self.window));
+        },
+        c.GDK_KEY_Escape => {
+            if (!self.isFullscreen()) return false;
+            self.toggleFullscreen();
+        },
+        else => return false,
+    }
+    return true;
 }
 
 fn showAppChooser(self: *ViewerWindow, path: []const u8) void {
@@ -2911,41 +2475,4 @@ fn startOpenCopy(self: *ViewerWindow, host: []const u8, path: []const u8) void {
     c.gtk_label_set_text(self.status, "Mount unavailable; downloading a temporary copy...");
     if (!self.open_target.start(spec, .external_copy))
         c.gtk_label_set_text(self.status, "Could not start the temporary-copy download");
-}
-
-fn revealCurrent(self: *ViewerWindow) void {
-    const resource = self.current() orelse return;
-    const parent = std.fs.path.dirname(resource.path) orelse "/";
-    const parent_spec = paths.formatSpecAlloc(self.allocator, resource.host, parent) catch return;
-    defer self.allocator.free(parent_spec);
-    const reveal_arg = std.fmt.allocPrintSentinel(self.allocator, "--select={s}", .{resource.spec}, 0) catch return;
-    defer self.allocator.free(reveal_arg);
-    var exe_buf: [4096:0]u8 = undefined;
-    const exe = platform.exePathZ(&exe_buf) orelse return;
-    var sibling_buf: [4096:0]u8 = undefined;
-    const sibling: ?[:0]const u8 = blk: {
-        const slash = std.mem.lastIndexOfScalar(u8, exe, '/') orelse break :blk null;
-        const candidate = std.fmt.bufPrintSentinel(&sibling_buf, "{s}/sketerm-files", .{exe[0..slash]}, 0) catch break :blk null;
-        if (c.access(candidate.ptr, c.X_OK) != 0) break :blk null;
-        break :blk candidate;
-    };
-    const parent_z = self.allocator.dupeSentinel(u8, parent_spec, 0) catch return;
-    defer self.allocator.free(parent_z);
-    var argv: [6]?[*:0]u8 = @splat(null);
-    var at: usize = 0;
-    argv[at] = @constCast(if (sibling) |bin| bin.ptr else exe.ptr);
-    at += 1;
-    if (sibling == null) {
-        argv[at] = @constCast(@as([*:0]const u8, "files"));
-        at += 1;
-    }
-    argv[at] = parent_z.ptr;
-    at += 1;
-    argv[at] = reveal_arg.ptr;
-    at += 1;
-    var gerr: [*c]c.GError = null;
-    if (c.g_spawn_async(null, @ptrCast(&argv), null, @intCast(c.G_SPAWN_DEFAULT), null, null, null, &gerr) == 0) {
-        if (gerr != null) c.g_error_free(gerr);
-        c.gtk_label_set_text(self.status, "Could not open Sketerm Files");
-    } else c.gtk_label_set_text(self.status, "Showing image in Sketerm Files");
 }

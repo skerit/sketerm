@@ -19,8 +19,9 @@ const winconfig = @import("winconfig.zig");
 pub const Host = struct {
     ctx: *anyopaque,
     /// `config` and `bindings` are new ones. Slices of the old config are
-    /// freed as soon as this returns.
-    changed: *const fn (ctx: *anyopaque) void,
+    /// freed as soon as this returns. Null for a window that keeps none
+    /// and reads a setting when it needs it.
+    changed: ?*const fn (ctx: *anyopaque) void = null,
     /// Show `text`: a change was not saved, and Preferences is closed.
     say: *const fn (ctx: *anyopaque, text: [:0]const u8) void,
 };
@@ -88,7 +89,7 @@ pub const OwnSettings = struct {
         defer old.deinit();
         self.config = fresh;
         input.rebuildBindings(&self.bindings, self.allocator, self.config.keybinds.items);
-        self.host.changed(self.host.ctx);
+        if (self.host.changed) |changed| changed(self.host.ctx);
     }
 
     fn onApply(ptr: *anyopaque, edited: *const Config) void {

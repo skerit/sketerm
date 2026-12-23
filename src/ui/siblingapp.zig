@@ -1,12 +1,11 @@
 //! Cross-identity handoff: launch one of sketerm's sibling application
 //! identities as its own process.
 //!
-//! This is the Viewer's `revealCurrent` mechanism generalized. Spawning
-//! the sibling BINARY (falling back to `<exe> <subcommand>` when the
-//! alias is not installed next to us) is deliberate and not replaceable
-//! by IPC: each identity is a separate GApplication, so there is no
-//! running instance of the target to talk to, and argv[0] is what gives
-//! the new window its own app id, taskbar group and icon.
+//! Spawning the sibling BINARY (falling back to `<exe> <subcommand>`
+//! when the alias is not installed next to us) is deliberate and not
+//! replaceable by IPC: each identity is a separate GApplication, so there
+//! is no running instance of the target to talk to, and argv[0] is what
+//! gives the new window its own app id, taskbar group and icon.
 
 const std = @import("std");
 const c = @import("../c.zig").c;

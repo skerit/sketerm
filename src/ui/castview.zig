@@ -108,7 +108,6 @@ pub const CastView = struct {
     ) callconv(.c) c.gboolean {
         const self = cast.userData(CastView, user);
         if (!contentKeysApply(state)) return 0;
-        if (self.box.handleSharedKey(keyval)) return 1;
         const shift = (state & c.GDK_SHIFT_MASK) != 0;
         const step: i64 = if (shift) 30_000 else 5_000;
         switch (keyval) {
@@ -118,6 +117,7 @@ pub const CastView = struct {
             c.GDK_KEY_comma => self.box.stepFrame(false),
             c.GDK_KEY_period => self.box.stepFrame(true),
             c.GDK_KEY_r, c.GDK_KEY_R => self.box.restart(),
+            c.GDK_KEY_s, c.GDK_KEY_S => self.box.playbar.toggleSkipSilence(),
             c.GDK_KEY_q, c.GDK_KEY_Escape => c.gtk_window_close(@ptrCast(self.window)),
             else => return 0,
         }

@@ -197,6 +197,7 @@ comptime {
     _ = @import("render/blend.zig");
     _ = @import("layout.zig");
     _ = @import("viewer.zig");
+    _ = @import("viewer_commands.zig");
     _ = @import("editor_app.zig");
     _ = @import("web_app.zig");
     _ = @import("shader_preset.zig");
@@ -230,6 +231,7 @@ comptime {
     _ = @import("ui/cssutil.zig");
     _ = @import("ui/playbar.zig");
     _ = @import("ui/viewer.zig");
+    _ = @import("ui/viewerchrome.zig");
     _ = @import("ui/remotestream.zig");
     _ = @import("ui/castview.zig");
     _ = @import("ui/secrets.zig");

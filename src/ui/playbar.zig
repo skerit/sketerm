@@ -258,6 +258,11 @@ pub const Playbar = struct {
         c.gtk_toggle_button_set_active(@ptrCast(t), @intFromBool(c.gtk_toggle_button_get_active(@ptrCast(t)) == 0));
     }
 
+    pub fn skipsSilence(self: *const Playbar) bool {
+        const t = self.skip_toggle orelse return false;
+        return c.gtk_toggle_button_get_active(@ptrCast(t)) != 0;
+    }
+
     /// Number of markers currently held (the caller's cheap "did the
     /// set change" probe, matching the old count-based redraw policy).
     pub fn markerCount(self: *const Playbar) usize {

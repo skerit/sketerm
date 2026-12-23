@@ -379,6 +379,13 @@ pub const CastPlayerBox = struct {
         self.expected_us = c.g_get_monotonic_time();
     }
 
+    pub fn isPlaying(self: *CastPlayerBox) bool {
+        return switch (self.playKind()) {
+            .playing, .seeking => true,
+            .paused, .finished => false,
+        };
+    }
+
     pub fn togglePlay(self: *CastPlayerBox) void {
         switch (self.playKind()) {
             .playing, .seeking => {
@@ -410,19 +417,6 @@ pub const CastPlayerBox = struct {
     /// One frame (screen-changing event) forward or back.
     pub fn stepFrame(self: *CastPlayerBox, forward: bool) void {
         self.terminal.sendPlayControl(if (forward) .step_forward else .step_back);
-    }
-
-    /// Key bindings every cast host shares: S toggles skip silence.
-    /// Frame-step keys are per host, like the seek keys. Hosts call this
-    /// before their own bindings and stop when it returns true.
-    pub fn handleSharedKey(self: *CastPlayerBox, keyval: c.guint) bool {
-        switch (keyval) {
-            // Through the toggle, so the button shows the new state and
-            // its handler sends the one command.
-            c.GDK_KEY_s, c.GDK_KEY_S => self.playbar.toggleSkipSilence(),
-            else => return false,
-        }
-        return true;
     }
 
     // ── playbar source vtable ────────────────────────────────────
