@@ -3064,8 +3064,8 @@ pub const WebFace = struct {
         const pane = self.pane orelse return;
         if (!pane.webFaceVisible()) return;
         if (!self.isActivePage()) return;
-        const title = self.title orelse return;
-        pane.setFaceTitle(title);
+        var buf: [512]u8 = undefined;
+        pane.setFaceTitle(self.windowTitle(&buf));
     }
 
     /// The pane's tab wears the page title while a web face is on it.
@@ -3075,16 +3075,17 @@ pub const WebFace = struct {
         const pane = self.pane orelse return;
         const win = self.ownerWindow() orelse return;
         const page = @import("window.zig").tabPageForPane(win, pane) orelse return;
-        // The same name the page wears in the strip and the tree
-        // sidebar, so one page is not called two different things —
-        // notably a blank page, which reports "about:blank" as its
-        // title and reads as "New Tab" everywhere else.
-        // A routed tab is badged (`[Tor] Example`) so the strip and the
-        // tree sidebar say where its traffic leaves without the pane
-        // being looked at.
-        var bbuf: [512]u8 = undefined;
-        const title = self.routeSpec().badgedTitle(&bbuf, webgroup.Group.pageTitle(self));
-        @import("termsinks.zig").setTabPageTitleFromUtf8(self.allocator, page, title);
+        var buf: [512]u8 = undefined;
+        @import("termsinks.zig").setTabPageTitleFromUtf8(self.allocator, page, self.windowTitle(&buf));
+    }
+
+    /// The name the page wears in the strip and the tree sidebar, so one
+    /// page is not called two different things: a blank one reports
+    /// "about:blank" as its title and is a "New Tab". A routed one is
+    /// badged (`[Tor] Example`), to say where its traffic leaves without
+    /// the pane being looked at.
+    fn windowTitle(self: *WebFace, buf: []u8) []const u8 {
+        return self.routeSpec().badgedTitle(buf, webgroup.Group.pageTitle(self));
     }
 
     pub fn onNavState(self: *WebFace, ev: proto.EvNavState) void {
