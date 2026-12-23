@@ -145,6 +145,8 @@ pub const Playbar = struct {
         var skip_toggle: ?*c.GtkWidget = null;
         if (options.skip_silence_toggle) {
             const toggle = c.gtk_toggle_button_new_with_label("Skip silence").?;
+            // The one part that can give way in a narrow window.
+            c.gtk_button_set_can_shrink(@ptrCast(toggle), 1);
             c.gtk_widget_set_tooltip_text(toggle, "Cut long pauses short (S)");
             c.gtk_box_append(@ptrCast(bar), toggle);
             _ = c.g_signal_connect_data(toggle, "toggled", @ptrCast(&onSkipToggled), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
