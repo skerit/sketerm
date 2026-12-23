@@ -15,9 +15,12 @@ src/editor/gitdiff.zig    unified-diff -> anchored gutter marks   GTK-free
 src/editor/outline.zig    symbol list, LSP or tree-sitter fed     GTK-free
 src/ui/editorproj.zig     the daemon jobs + the search panel      GTK
 src/ui/editoroutline.zig  the outline panel                       GTK
+src/editor/quickopen.zig  Quick Open: the list and the matching   GTK-free
+src/ui/editorquick.zig    Quick Open: the dialog and its listing  GTK
+src/mux/jobs/treefiles.zig  the `tree_files` job                  daemon
 ```
 
-The four GTK-free modules are in BOTH test roots.
+The GTK-free modules are in BOTH test roots.
 
 ---
 
@@ -286,6 +289,34 @@ persists paths, carets and scroll only, exactly as before.
 
 ---
 
+## 6. Quick Open
+
+`Ctrl+P` (and Kate's `Ctrl+Alt+O`) lists every open document, last used
+first, then the files of the project. The document in front is on top
+and the one before it is chosen, so `Ctrl+P`, `Enter` goes back and
+forth. A document with no project lists the files of its own folder and
+the folders below it; one with no file lends the folder of the document
+used before it, and is itself listed by its first line of text.
+
+What is typed is matched word by word, each word in the name or else in
+the path: the whole name, its start, a word in it, a part of it, its
+letters in order, then the same in the path (`quickopen.scoreRow`). An
+open document wins from a file that matches equally well and never from
+one that matches better. `name:120` and `name:120:7` go to a place.
+
+The names come from the daemon job **`tree_files`** on the file's own
+computer, in batches of many names per event. In a git work tree they
+are what `git ls-files` says is tracked or new, less what is deleted;
+elsewhere the folder is walked without dot folders and the ones in
+`quickopen.SKIP_DIRS`. When the document in front is not among them
+(its folder is ignored) the files beside it are added. The view keeps
+the last listing, so the dialog opens full and is brought up to date
+behind; the very first one shows as it comes, and an `Enter` within half
+a second waits for it. A daemon from before `tree_files` is asked with
+`find`.
+
+---
+
 ## Config
 
 All app-level, next to `editor_lsp` and for the same reason: a project
@@ -303,6 +334,7 @@ to be open under. All four are on the Editor page of Preferences.
 
 | chord | action |
 |---|---|
+| `Ctrl+P`, `Ctrl+Alt+O` | quick open |
 | `Ctrl+Shift+F` | find in project |
 | `Ctrl+Shift+H` | find and replace in project |
 | `Ctrl+Shift+O` | toggle the outline panel |

@@ -81,6 +81,7 @@ pub const Command = enum {
     save_as,
     save_all,
     open_file,
+    quick_open,
     close_tab,
     reopen_tab,
     // From document to document.
@@ -248,6 +249,11 @@ pub fn info(cmd: Command) Info {
         .save_as => .{ .label = "Save As\u{2026}", .describe = "Save the document under a new name.", .accels = &.{"<Control><Shift>s"} },
         .save_all => .{ .label = "Save All", .describe = "Save every modified document that has a file.", .accels = &.{"<Control><Alt>s"} },
         .open_file => .{ .label = "Open File\u{2026}", .describe = "Open files in new document tabs.", .accels = &.{"<Control>o"} },
+        .quick_open => .{
+            .label = "Quick Open\u{2026}",
+            .describe = "Go to an open document or a file of the project by typing part of its name.",
+            .accels = &.{ "<Control>p", "<Control><Alt>o" },
+        },
         .close_tab => .{ .label = "Close Document", .describe = "Close the document tab, asking first when it has unsaved changes.", .accels = &.{"<Control>w"} },
         .reopen_tab => .{ .label = "Reopen Closed Document", .describe = "Open the document that was closed last, where it was.", .accels = &.{"<Control><Shift>t"} },
         .last_used_tab => .{ .label = "Last Used Document", .describe = "Go back to the document used before this one; hold Ctrl and press again to go further.", .accels = &.{"<Control>Tab"} },
@@ -256,7 +262,7 @@ pub fn info(cmd: Command) Info {
         .prev_tab => .{ .label = "Previous Document", .describe = "Show the previous document of the row.", .accels = &.{"<Control>Page_Up"} },
         .move_tab_left => .{ .label = "Move Document Left", .describe = "Move this document's tab one place to the left.", .accels = &.{"<Control><Shift>Page_Up"} },
         .move_tab_right => .{ .label = "Move Document Right", .describe = "Move this document's tab one place to the right.", .accels = &.{"<Control><Shift>Page_Down"} },
-        .list_tabs => .{ .label = "All Open Documents\u{2026}", .describe = "List every open document, the last used first, and go to one by typing.", .accels = &.{"<Control><Alt>o"} },
+        .list_tabs => .{ .label = "All Open Documents\u{2026}", .describe = "List every open document, the last used first, and go to one by typing.", .accels = &.{} },
         .split_right => .{ .label = "Split Side by Side", .describe = "Show two documents beside each other, each half with its own row of tabs.", .accels = &.{"<Control>backslash"} },
         .split_down => .{ .label = "Split One Above the Other", .describe = "Show two documents one above the other, each half with its own row of tabs.", .accels = &.{ "<Control><Shift>backslash", "<Control><Shift>bar" } },
         .move_to_other_half => .{ .label = "Open in Other Half", .describe = "Move this document to the other half, splitting the window when it is whole.", .accels = &.{ "<Control><Alt>Right", "<Control><Alt>Left" } },

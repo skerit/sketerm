@@ -28,6 +28,13 @@ pub const Spec = struct {
     header: ?[*:0]const u8 = null,
 };
 
+/// The dialog around a list of the caller's own kind.
+pub const Frame = struct {
+    dialog: *c.AdwDialog,
+    root: *c.GtkWidget,
+    search: ?*c.GtkWidget,
+};
+
 /// The widgets a caller has to keep hold of. `root` is the column the
 /// list sits in, exposed so a picker can append its own chrome (a
 /// status row, a button bar) BELOW the list.
@@ -41,6 +48,23 @@ pub const ListDialog = struct {
 /// Build the dialog and its column; the caller connects its handlers,
 /// fills the list and presents.
 pub fn build(spec: Spec) ListDialog {
+    const listbox = c.gtk_list_box_new();
+    c.gtk_list_box_set_selection_mode(@ptrCast(@alignCast(listbox)), c.GTK_SELECTION_BROWSE);
+    c.gtk_widget_add_css_class(listbox, "boxed-list");
+    if (spec.no_match) |text| {
+        const none = c.gtk_label_new(text);
+        c.gtk_widget_add_css_class(none, "dim-label");
+        c.gtk_widget_set_margin_top(none, 18);
+        c.gtk_widget_set_margin_bottom(none, 18);
+        c.gtk_list_box_set_placeholder(@ptrCast(@alignCast(listbox)), none);
+    }
+    const f = frame(spec, listbox.?);
+    return .{ .dialog = f.dialog, .root = f.root, .search = f.search, .listbox = listbox.? };
+}
+
+/// The same dialog around `list`, for a picker with too many rows to
+/// have a widget for each. `no_match` is the caller's to show.
+pub fn frame(spec: Spec, list: *c.GtkWidget) Frame {
     // AdwDialog: handles modality, Escape, centring on the parent.
     const dialog = c.adw_dialog_new();
     c.adw_dialog_set_title(dialog, spec.title);
@@ -74,24 +98,28 @@ pub fn build(spec: Spec) ListDialog {
     const scrolled = c.gtk_scrolled_window_new();
     c.gtk_widget_set_vexpand(scrolled, 1);
     c.gtk_scrolled_window_set_policy(@ptrCast(@alignCast(scrolled)), c.GTK_POLICY_NEVER, c.GTK_POLICY_AUTOMATIC);
-
-    const listbox = c.gtk_list_box_new();
-    c.gtk_list_box_set_selection_mode(@ptrCast(@alignCast(listbox)), c.GTK_SELECTION_BROWSE);
-    c.gtk_widget_add_css_class(listbox, "boxed-list");
-    if (spec.no_match) |text| {
-        const none = c.gtk_label_new(text);
-        c.gtk_widget_add_css_class(none, "dim-label");
-        c.gtk_widget_set_margin_top(none, 18);
-        c.gtk_widget_set_margin_bottom(none, 18);
-        c.gtk_list_box_set_placeholder(@ptrCast(@alignCast(listbox)), none);
-    }
-    c.gtk_scrolled_window_set_child(@ptrCast(@alignCast(scrolled)), listbox);
+    c.gtk_scrolled_window_set_child(@ptrCast(@alignCast(scrolled)), list);
     c.gtk_box_append(@ptrCast(root), scrolled);
 
     return .{
         .dialog = @ptrCast(@alignCast(dialog)),
         .root = root.?,
         .search = search,
-        .listbox = listbox.?,
     };
+}
+
+/// Put a letter in `entry` by hand while its dialog is not on screen
+/// yet: GTK gives a text field no keys before it is mapped, and Enter
+/// would then run a row for only half of what was typed.
+pub fn typeEarly(entry: *c.GtkWidget, keyval: c_uint, state: c.GdkModifierType) bool {
+    if (c.gtk_widget_get_mapped(entry) != 0) return false;
+    if (state & (c.GDK_CONTROL_MASK | c.GDK_ALT_MASK | c.GDK_SUPER_MASK | c.GDK_META_MASK) != 0) return false;
+    const letter = c.gdk_keyval_to_unicode(keyval);
+    if (letter < ' ' or letter == 0x7f) return false;
+    var utf8: [4]u8 = undefined;
+    const len = std.unicode.utf8Encode(@intCast(letter), &utf8) catch return false;
+    var at: c_int = -1;
+    c.gtk_editable_insert_text(@ptrCast(entry), &utf8, len, &at);
+    c.gtk_editable_set_position(@ptrCast(entry), -1);
+    return true;
 }

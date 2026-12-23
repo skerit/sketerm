@@ -213,6 +213,7 @@ fn projIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
         tab.restored_project = null;
     }
     view.updateStatus();
+    if (tab == view.active) @import("editorquick.zig").onProject(view);
     if (view.git_gutter) refreshGit(view, tab);
     return 0;
 }

@@ -325,7 +325,7 @@ pub const curated = [_]Row{
 /// The editor commands wanted most, listed before the others; the first
 /// one changes nothing in the text.
 const editor_first = [_]ecmd.Command{
-    .find, .replace, .goto_line, .undo, .redo, .cut, .copy, .paste, .select_all, .save, .save_as, .open_file,
+    .find, .quick_open, .replace, .goto_line, .undo, .redo, .cut, .copy, .paste, .select_all, .save, .save_as, .open_file,
 };
 
 /// Every row for `ctx`, group by group. `out` is cleared first.

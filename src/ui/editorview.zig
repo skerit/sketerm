@@ -152,6 +152,7 @@ const editorfind = @import("editorfind.zig");
 const editorkeys = @import("editorkeys.zig");
 const editorio = @import("editorio.zig");
 const editorjournal = @import("editorjournal.zig");
+const editorquick = @import("editorquick.zig");
 const deferred = @import("../editor/deferred.zig");
 const a11y = @import("../a11y/atspi.zig");
 const a11ydoc = @import("../a11y/docsource.zig");
@@ -168,14 +169,26 @@ const PARSE_PATIENCE_NS: u64 = 100 * std.time.ns_per_ms;
 /// a language server is shared between faces (editorlsp's registry), and
 /// its requests are routed back to a tab by id alone.
 var next_doc_tab_id: u64 = 1;
+/// The last `ETab.last_used` given out, over every view of the process.
+var last_use: u64 = 0;
 
-/// One count over every editor of the program, so that "last used" compares tabs of different halves.
-var use_count: u64 = 0;
-
+/// The next `ETab.last_used`: higher than every one before it.
 pub fn nextUse() u64 {
-    use_count += 1;
-    return use_count;
+    last_use += 1;
+    return last_use;
 }
+
+/// Editor views one window can have.
+pub const MAX_PEERS = 8;
+
+/// What the window around a view can do that the view cannot, set by the
+/// owner of a split. `list` gives every view of the window; `open_beside`
+/// opens a file in the other half, which it makes when there is none.
+pub const Peers = struct {
+    ctx: *anyopaque,
+    list: *const fn (ctx: *anyopaque, out: []*EditorView) usize,
+    open_beside: *const fn (ctx: *anyopaque, from: *EditorView, spec: []const u8, place: ?Place) void,
+};
 
 /// What a layout or a session remembers of a document.
 pub fn fileState(tab: *const ETab, arena: std.mem.Allocator) !editor_model.FileState {
@@ -254,6 +267,8 @@ pub const Place = struct {
 pub const ETab = struct {
     view: *EditorView,
     id: u64,
+    /// When this document was last in front (`nextUse`); higher is later.
+    last_used: u64 = 0,
     /// Empty strip-only notebook page (zero height).
     page: *c.GtkWidget,
     handle: *tabhost_mod.TabLabel,
@@ -437,8 +452,6 @@ pub const ETab = struct {
     journal_off: bool = false,
     /// The name of a document without a file.
     note: editortabs.NoteName = .{},
-    /// When this tab was last shown or got the keyboard (`nextUse`).
-    last_used: u64 = 0,
     /// A session opened it: the tab stays when its file is gone or cannot
     /// be read, and says so, for the file may be back tomorrow.
     restored: bool = false,
@@ -618,14 +631,6 @@ const ClosedDoc = struct {
     cursor: usize,
     top_line: usize,
     project: []u8,
-};
-
-/// How a window with two halves shows them to each half. `list` answers every editor of the window, `open_beside`
-/// opens a file in the other half, making it when there is none.
-pub const Peers = struct {
-    ctx: *anyopaque,
-    list: *const fn (ctx: *anyopaque, out: []*EditorView) usize,
-    open_beside: *const fn (ctx: *anyopaque, from: *EditorView, spec: []const u8, place: ?Place) void,
 };
 
 pub const EditorView = struct {
@@ -958,6 +963,8 @@ pub const EditorView = struct {
     on_half: ?*const fn (ctx: *anyopaque, view: *EditorView, cmd: ecmd.Command) void = null,
     /// The host's hook for a moved viewport, which `on_changed` does not see.
     on_scrolled: ?*const fn (ctx: *anyopaque) void = null,
+    /// The quick file picker's last listing (ui/editorquick.zig).
+    quick: editorquick.State = .{},
 
     // ---- attach / teardown ------------------------------------------
 
@@ -2124,6 +2131,7 @@ pub const EditorView = struct {
         // After the tabs: each one releases its project reference.
         self.projects.deinit();
         self.results.deinit();
+        self.quick.deinit();
         if (self.project_markers) |m| self.allocator.free(m);
         if (self.atlas) |a| {
             // Reaching here with GL still live means no unrealize and
@@ -3952,6 +3960,7 @@ pub const EditorView = struct {
         if (self.im) |im| im.focusIn();
         self.suppressTabViewEdgeKeys(true);
         self.focused = true;
+        if (self.active) |tab| tab.last_used = nextUse();
         // Coming back to the editor is exactly when a stale buffer
         // starts to matter (this also covers the toplevel regaining
         // activation: GTK drops widget focus while the window is not
@@ -4880,6 +4889,7 @@ pub const EditorView = struct {
             .unfold_all => self.unfoldAll(tab),
             .toggle_wrap => self.toggleWrap(tab),
             .toggle_outline => editoroutline.toggle(self),
+            .quick_open => editorquick.open(self),
             .next_hunk => editorproj.stepHunk(self, true),
             .prev_hunk => editorproj.stepHunk(self, false),
             .trigger_completion,

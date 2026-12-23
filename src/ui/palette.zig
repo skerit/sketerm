@@ -223,7 +223,7 @@ pub fn open(window: *Window) !void {
     // construction races with AdwDialog's own focus handling.
     _ = c.gtk_widget_grab_focus(search);
     // The dialog shows its content two frames from now. Realized, the
-    // entry's key controller gets what is typed until then (`typeEarly`);
+    // entry's key controller gets what is typed until then (`listdialog.typeEarly`);
     // and focused as an entry when it shows, it does not select that text
     // for the next letter to replace.
     c.gtk_widget_realize(search);
@@ -743,25 +743,8 @@ fn onKeyPressed(
             close(ctx);
             return 1;
         },
-        else => return @intFromBool(typeEarly(ctx, keyval, state)),
+        else => return @intFromBool(listdialog.typeEarly(ctx.search_entry, keyval, state)),
     }
-}
-
-/// Put a letter in the entry by hand while the dialog is not on screen
-/// yet: GTK gives a text field no keys before it is mapped, and Enter
-/// would then run a row for only half of what was typed.
-fn typeEarly(ctx: *Ctx, keyval: c_uint, state: c.GdkModifierType) bool {
-    if (c.gtk_widget_get_mapped(ctx.search_entry) != 0) return false;
-    if (state & (c.GDK_CONTROL_MASK | c.GDK_ALT_MASK | c.GDK_SUPER_MASK | c.GDK_META_MASK) != 0) return false;
-    const letter = c.gdk_keyval_to_unicode(keyval);
-    if (letter < ' ' or letter == 0x7f) return false;
-    var utf8: [4]u8 = undefined;
-    const len = std.unicode.utf8Encode(@intCast(letter), &utf8) catch return false;
-    const entry: *c.GtkEditable = @ptrCast(ctx.search_entry);
-    var at: c_int = -1;
-    c.gtk_editable_insert_text(entry, &utf8, len, &at);
-    c.gtk_editable_set_position(entry, -1);
-    return true;
 }
 
 fn moveSelection(ctx: *Ctx, delta: i32) void {

@@ -404,6 +404,7 @@ pub fn showMain(view: *EditorView, anchor: *c.GtkWidget, parent: *c.GtkWindow, p
     const root = classicmenu.Root.create(view.allocator) orelse return;
     const m = root.top();
     const doc = view.active;
+    commandRow(m, view, .quick_open, .{ .label = "Quick Open\u{2026}", .icon = .{ .name = "system-search-symbolic" } });
     commandRow(m, view, .find, .{ .label = "Find\u{2026}", .icon = .{ .name = "edit-find-symbolic" }, .enabled = doc != null });
     commandRow(m, view, .replace, .{ .label = "Find and Replace\u{2026}", .icon = .{ .name = "edit-find-replace-symbolic" }, .enabled = doc != null });
     commandRow(m, view, .toggle_wrap, .{ .label = "Soft Wrap", .checked = if (doc) |tab| tab.wrap else false, .enabled = doc != null });

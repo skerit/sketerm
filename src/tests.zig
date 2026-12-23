@@ -242,6 +242,7 @@ comptime {
     _ = @import("ui/sessionopen.zig");
     _ = @import("ui/editorlsp.zig");
     _ = @import("ui/editorproj.zig");
+    _ = @import("ui/editorquick.zig");
     _ = @import("ui/editoroutline.zig");
     _ = @import("ui/editorfind.zig");
     _ = @import("ui/editorkeys.zig");
