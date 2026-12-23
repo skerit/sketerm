@@ -310,14 +310,32 @@ pub fn paneDirtyCount(pane: *Pane) usize {
     return ev.dirtyCount();
 }
 
-pub const CloseToll = struct { windows: usize = 0, panes: usize = 0, dirty: usize = 0 };
+/// The window that takes the primary's place when this one closes. In
+/// the file manager and the browser every window is like the next, so
+/// closing the first one must not take the others along. Null in a
+/// terminal, where the primary's tabs are the saved layout, and when no
+/// other window is left.
+pub fn heirOf(self: *Window) ?*Window {
+    if (!Window.filesIdentity() and !Window.webIdentity()) return null;
+    const app: ?*c.GtkApplication = @ptrCast(@alignCast(c.g_application_get_default()));
+    const wins = Window.liveWindows(self.allocator, app) catch return null;
+    defer self.allocator.free(wins);
+    for (wins) |w| {
+        if (w != self and !w.destroying and !w.popup_window) return w;
+    }
+    return null;
+}
 
-/// What closing this window ends. Closing the primary quits the
-/// application, so its toll counts every other window too.
+/// `shells` counts the ones the user knows of (`Pane.shellKnown`):
+/// closing two folders side by side asked about "2 shells".
+pub const CloseToll = struct { windows: usize = 0, shells: usize = 0, dirty: usize = 0 };
+
+/// What closing this window ends. Closing a primary without an heir
+/// quits the application, so its toll counts every other window too.
 pub fn closeToll(self: *Window) CloseToll {
     var toll: CloseToll = .{};
     addToll(&toll, self);
-    if (!self.is_primary) return toll;
+    if (!self.is_primary or self.heirOf() != null) return toll;
     const app: ?*c.GtkApplication = @ptrCast(@alignCast(c.g_application_get_default()));
     const wins = Window.liveWindows(self.allocator, app) catch return toll;
     defer self.allocator.free(wins);
@@ -330,8 +348,10 @@ pub fn closeToll(self: *Window) CloseToll {
 
 fn addToll(toll: *CloseToll, win: *Window) void {
     toll.windows += 1;
-    toll.panes += win.panes.items.len;
-    for (win.panes.items) |p| toll.dirty += paneDirtyCount(p);
+    for (win.panes.items) |p| {
+        toll.shells += @intFromBool(p.shellKnown());
+        toll.dirty += paneDirtyCount(p);
+    }
 }
 
 /// Put a browser face on `pane` itself (`sketerm files --here`):

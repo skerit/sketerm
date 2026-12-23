@@ -402,10 +402,11 @@ pub const Window = struct {
     /// Custom post-process shader source (one file read shared by
     /// every pane). `src` is window-allocator-owned.
     shader_source: shader_pass_mod.Source = .{},
-    /// The first window of the process: owns the IPC socket, quake
-    /// toggle, and layout persistence. Secondary windows (tab
-    /// drag-out, a repeat launch) close when their last tab leaves;
-    /// closing the primary quits the app.
+    /// Owns the IPC socket, and in a terminal the quake toggle and the
+    /// saved layout. The first window of the process; `primary` is it.
+    /// The others (tab drag-out, a repeat launch) close when their last
+    /// tab leaves. Closing the primary quits a terminal; in the file
+    /// manager and the browser another window takes over (`heirOf`).
     is_primary: bool = false,
     /// A web POPUP window (`openWebPopupWindow`): a secondary window
     /// presenting one engine-opened page, transient for its opener,
@@ -504,6 +505,9 @@ pub const Window = struct {
     /// per config generation (`winconfig.rebuildSymbolSpecs`). Panes
     /// borrow this slice, so nothing else may reallocate it.
     symbol_specs: std.ArrayList(@import("../render/atlas.zig").Atlas.SymbolMapSpec) = .empty,
+
+    /// The window with `is_primary`, for the application's own signals.
+    pub var primary: ?*Window = null;
 
     pub fn init(allocator: std.mem.Allocator, app: ?*c.GtkApplication) !*Window {
         return initWithConfig(allocator, app, null, true);
@@ -1438,6 +1442,7 @@ pub const Window = struct {
     pub const paneDirtyCount = winfaces.paneDirtyCount;
     pub const openBrowserHere = winfaces.openBrowserHere;
     pub const newBrowserSplit = winfaces.newBrowserSplit;
+    pub const heirOf = winfaces.heirOf;
     pub const transferService = winfaces.transferService;
     pub const installBrowserHooks = winfaces.installBrowserHooks;
 
@@ -3909,13 +3914,12 @@ fn onWindowRealized(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
     self.refreshOpaqueRegion();
 }
 
-/// Count panes whose widget tree lives inside `root`. Used by the
-/// confirm-on-close gate to decide whether the user is about to lose
-/// more than one shell.
-fn countPanesInTree(self: *Window, root: *c.GtkWidget) usize {
+/// Count the shells inside `root` that closing it would end, as
+/// `closeToll` counts them. Used by the confirm-on-close gate.
+fn countShellsInTree(self: *Window, root: *c.GtkWidget) usize {
     var n: usize = 0;
     for (self.panes.items) |p| {
-        if (widgetIsAncestor(root, p.widget())) n += 1;
+        if (p.shellKnown() and widgetIsAncestor(root, p.widget())) n += 1;
     }
     return n;
 }
@@ -4072,8 +4076,8 @@ fn onClosePage(view: *c.AdwTabView, page: *c.AdwTabPage, user: ?*anyopaque) call
     // The "multiple" policy only asks when the tab holds more than one
     // pane; "always" asks for a single shell too, so the text differs.
     const child = c.adw_tab_page_get_child(page);
-    const npanes: usize = if (child != null) countPanesInTree(self, @ptrCast(child)) else 0;
-    if (self.config.confirm_close == .multiple and npanes <= 1) {
+    const nshells: usize = if (child != null) countShellsInTree(self, @ptrCast(child)) else 0;
+    if (nshells == 0 or (self.config.confirm_close == .multiple and nshells == 1)) {
         acceptTabClose(self, view, page);
         return 1;
     }
@@ -4087,7 +4091,7 @@ fn onClosePage(view: *c.AdwTabView, page: *c.AdwTabPage, user: ?*anyopaque) call
 
     if (confirm.present(self.app_window, .{
         .heading = "Close tab?",
-        .body = if (npanes > 1)
+        .body = if (nshells > 1)
             "This tab has split panes. Closing it will end every shell inside."
         else
             "Closing this tab ends the shell inside.",
@@ -4169,16 +4173,16 @@ fn deferWindowClose(self: *Window) bool {
     }
 
     if (self.config.confirm_close == .never) return false;
-    const npanes = toll.panes;
-    if (self.config.confirm_close == .multiple and npanes <= 1) return false;
+    const nshells = toll.shells;
+    if (nshells == 0 or (self.config.confirm_close == .multiple and nshells == 1)) return false;
 
     const body_buf = std.fmt.allocPrintSentinel(
         self.allocator,
         "There {s} {d} {s} open. {s} ends every shell.",
         .{
-            if (npanes == 1) @as([]const u8, "is") else @as([]const u8, "are"),
-            npanes,
-            if (npanes == 1) @as([]const u8, "shell") else @as([]const u8, "shells"),
+            if (nshells == 1) @as([]const u8, "is") else @as([]const u8, "are"),
+            nshells,
+            if (nshells == 1) @as([]const u8, "shell") else @as([]const u8, "shells"),
             effect,
         },
         0,
@@ -4328,15 +4332,16 @@ fn afterPageDetached(self: *Window) c.gboolean {
     if (windowEnding(self)) return 0;
     if (c.g_type_check_instance_is_a(@ptrCast(@alignCast(self.tab_view)), c.adw_tab_view_get_type()) == 0) return 0;
     if (c.adw_tab_view_get_n_pages(self.tab_view) == 0) {
-        if (self.is_primary) {
+        if (self.is_primary and !files_identity and !web_identity) {
             // Keep the primary alive with a fresh shell (it owns the
             // IPC socket / quake toggle / layout persistence).
             self.newShellTab(null) catch |err| {
                 std.debug.print("sketerm: replacement tab spawn failed: {s}\n", .{@errorName(err)});
             };
         } else {
-            // A secondary window with no tabs left has no reason to
-            // exist — its last tab was closed or dragged elsewhere.
+            // A window with no tabs left has no reason to exist — its
+            // last tab was closed or dragged elsewhere. A shell would be
+            // no replacement for a folder or a web page.
             self.destroyToplevel();
             return 0;
         }
@@ -4427,11 +4432,11 @@ fn reserveNativeDragDestination(source: *Window, destination: *Window) !void {
     try destination.reserveAdoptionCapacity(source.panes.items.len);
 }
 
-/// GTK destroy of the toplevel. Primary: quit the whole app (it owns
-/// the IPC socket and layout persistence; orphaned secondaries would
-/// be half-functional). Secondary: free the Zig-side Window once the
-/// destroy chain has unwound — its pages already tore down via the
-/// unmapped path in onPageDetached.
+/// GTK destroy of the toplevel. A primary without an heir: quit the
+/// whole app (it owns the IPC socket and layout persistence; orphaned
+/// secondaries would be half-functional). Any other: free the Zig-side
+/// Window once the destroy chain has unwound — its pages already tore
+/// down via the unmapped path in onPageDetached.
 fn onWindowDestroyed(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Window, user);
     if (!self.destroying) {
@@ -4444,11 +4449,22 @@ fn onWindowDestroyed(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
         if (c.getenv("SKETERM_VERIFY_WINDOW_TEARDOWN") != null) c.abort();
         self.beginDestroy();
     }
-    if (self.is_primary) {
+    if (self.is_primary) if (self.heirOf()) |heir| {
+        self.is_primary = false;
+        heir.is_primary = true;
+        Window.primary = heir;
+        if (self.ipc) |server| {
+            server.dispatch_ctx = @ptrCast(heir);
+            heir.ipc = server;
+            heir.ipc_path = self.ipc_path;
+            self.ipc = null;
+            self.ipc_path = null;
+        }
+    } else {
         const app = c.g_application_get_default();
         if (app != null) c.g_application_quit(@ptrCast(@alignCast(app)));
         return;
-    }
+    };
     // A theme flip before the idle must not walk destroyed pane widgets.
     self.detachGlobalSignals();
     self.next_retired = retired_windows;

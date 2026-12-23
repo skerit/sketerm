@@ -88,6 +88,8 @@ pub const TerminalSurface = struct {
     /// StylePool and (in live_terminal mode) requests resizes on it.
     terminal: *Terminal,
     atlas: ?*Atlas = null,
+    /// It has drawn a frame, so somebody may have seen the shell.
+    painted: bool = false,
     grid_pass: GridPass,
     cell_pass: CellPass,
     /// Cell-border protocol strokes, both layers (`render/border_pass.zig`).
@@ -1413,6 +1415,7 @@ fn fixedViewport(self: *TerminalSurface, phys_w: c_int, phys_h: c_int) ?FixedVie
 fn onRender(area: *c.GtkGLArea, _: *c.GdkGLContext, user: ?*anyopaque) callconv(.c) c.gboolean {
     const self = cast.userData(TerminalSurface, user);
     const atlas = self.atlas orelse return @intFromBool(false);
+    self.painted = true;
     const profile = @import("../util/profile.zig");
     const t_total = if (profile.enabled) profile.nanoTimestamp() else 0;
 

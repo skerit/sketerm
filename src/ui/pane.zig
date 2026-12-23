@@ -945,6 +945,13 @@ pub const Pane = struct {
         self.focusFace();
     }
 
+    /// Whether the pane's shell is one the user knows of. A file browser,
+    /// a web page and an editor each come with a shell underneath: until
+    /// it has been brought up once, closing the pane loses nothing with it.
+    pub fn shellKnown(self: *Pane) bool {
+        return self.surface.painted or self.faces.raised() == null;
+    }
+
     /// True while the browser face is the one showing.
     pub fn browserFaceVisible(self: *Pane) bool {
         return self.faces.browser.visible();

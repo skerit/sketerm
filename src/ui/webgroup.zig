@@ -238,8 +238,7 @@ pub const Group = struct {
     }
 
     /// Close one page. The last page closing takes the whole face down
-    /// (the pane returns to whatever was underneath), which is what
-    /// closing the only page of a browser has always done.
+    /// (`detachAll`).
     pub fn closePage(self: *Group, face: *WebFace, policy: tabforest.ClosePolicy) void {
         if (self.tearing_down) return;
         if (self.indexOf(face) == null) return;
@@ -271,9 +270,9 @@ pub const Group = struct {
         self.notifyWindow();
     }
 
-    /// Take the whole web face off the pane: the pane goes back to
-    /// whatever was underneath, which is what closing the only page of
-    /// a browser has always done.
+    /// The last page is gone. In a terminal window the pane goes back to
+    /// whatever was underneath; in the browser's own windows that is a
+    /// shell nobody asked for, so the pane goes too.
     ///
     /// `detachWeb` FREES this group (it runs the face contract's
     /// deinit), so the window is resolved first and nothing touches
@@ -282,6 +281,7 @@ pub const Group = struct {
     fn detachAll(self: *Group) void {
         const win = self.ownerWindow();
         const pane = self.pane;
+        if (win) |w| if (@import("window.zig").Window.webIdentity()) return w.closePane(pane);
         pane.detachWeb();
         if (win) |w| w.sidebarRefresh();
     }

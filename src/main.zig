@@ -33,11 +33,6 @@ const App = struct {
     const Mode = enum { terminal, files, viewer, editor, web };
 
     allocator: std.mem.Allocator,
-    /// The PRIMARY window of this process: it owns the control socket,
-    /// the quake toggle and layout persistence, and it lives as long as
-    /// the process. Every other window is secondary and reachable
-    /// through `Window.liveWindows`, never through this field.
-    primary: ?*Window = null,
     restore: bool = false,
     layout_path: ?[]const u8 = null,
     no_save: bool = false,
@@ -918,7 +913,7 @@ fn onSignalReloadConfig(_: ?*anyopaque) callconv(.c) c.gboolean {
     // g_unix_signal_add dispatches on the main thread; safe to
     // reach into Window from here. Every window has its own Config, so
     // every window reloads; a secondary window used to keep the old one.
-    const primary = g_app.primary orelse return 1;
+    const primary = Window.primary orelse return 1;
     const app = c.gtk_window_get_application(@ptrCast(primary.app_window));
     if (Window.liveWindows(g_app.allocator, app)) |wins| {
         defer g_app.allocator.free(wins);
@@ -1088,7 +1083,7 @@ fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _:
         // Activate the toggle action if a window already exists; if
         // we are the primary and no window yet, fall through to
         // activate so the first --toggle launches and shows.
-        const has_window = c.g_application_get_is_registered(app) != 0 and g_app.primary != null;
+        const has_window = c.g_application_get_is_registered(app) != 0 and Window.primary != null;
         if (has_window) {
             c.g_action_group_activate_action(@ptrCast(app), "toggle", null);
             return 0;
@@ -1104,7 +1099,7 @@ fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _:
 fn onToggleAction(_: *c.GSimpleAction, _: ?*c.GVariant, _: ?*anyopaque) callconv(.c) void {
     // Quake mode is a property of the PRIMARY window (it owns the
     // socket and the toggle action); secondary windows are ordinary.
-    const win = g_app.primary orelse return;
+    const win = Window.primary orelse return;
     win.toggleQuake();
 }
 
@@ -1180,7 +1175,7 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
     // a second is_primary window would quit the whole app when closed
     // and would take over "the primary". (This used to build a second
     // primary and overwrite g_app.window with it.)
-    if (g_app.primary) |primary| {
+    if (Window.primary) |primary| {
         if (g_app.mode == .files) {
             const spec = takeFilesPath();
             defer if (spec) |s| g_app.allocator.free(s);
@@ -1220,7 +1215,7 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
     window.save_on_close = !g_app.no_save and g_app.mode != .files and g_app.mode != .web;
     window.debug_images = g_app.debug_images;
     window.hold_override = g_app.hold;
-    g_app.primary = window;
+    Window.primary = window;
 
     var loaded = false;
     if (g_app.mode == .files or g_app.mode == .web) {
@@ -1361,7 +1356,7 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
     // here.
     if (Window.liveWindows(g_app.allocator, gtk_app)) |wins| {
         defer g_app.allocator.free(wins);
-        var closed_primary = g_app.primary;
+        var closed_primary = Window.primary;
         for (wins) |w| {
             if (w == closed_primary) closed_primary = null;
             shutdownWindow(w);
@@ -1370,13 +1365,13 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
         journal.keep_unsaved = false;
         if (closed_primary) |w| w.deinit();
     } else |_| {
-        if (g_app.primary) |w| {
+        if (Window.primary) |w| {
             journal.keep_unsaved = !w.destroying;
             if (w.destroying) w.deinit() else shutdownWindow(w);
             journal.keep_unsaved = false;
         }
     }
-    g_app.primary = null;
+    Window.primary = null;
     Window.flushTeardowns();
     @import("ui/webstore.zig").shutdown();
     // After the windows: a FUSE mount can still be serving a file an
