@@ -2308,23 +2308,17 @@ fn projectStage(
 
         // Hunk navigation. Where the caret LANDS is not observable over
         // IPC, so park it at the end of the document, press F7, and type
-        // a marker: the text says exactly where the caret was.
+        // a marker: the text says exactly where the caret was. It is typed
+        // on the seat too: over the socket it can arrive before F7.
         {
             const ereq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-keys\",\"pane\":{d},\"data\":\"ctrl+end\"}}\n", .{ppane}) catch return "fmt";
             const eresp2 = roundtrip(allocator, sock_path, ereq) orelse return "ctrl+end roundtrip";
             allocator.free(eresp2);
-            _ = app.waitIdle(200, 3_000);
             app.pressKey(null, "F7") catch return "injecting F7 failed";
-            _ = app.waitIdle(300, 5_000);
-            const mreq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"HUNKMARK\"}}\n", .{ppane}) catch return "fmt";
-            const mresp = roundtrip(allocator, sock_path, mreq) orelse return "hunk marker roundtrip";
-            allocator.free(mresp);
-            const greq2 = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"get-text\",\"pane\":{d}}}\n", .{ppane}) catch return "fmt";
-            const gresp2 = roundtrip(allocator, sock_path, greq2) orelse return "hunk get-text roundtrip";
-            defer allocator.free(gresp2);
+            app.typeText(null, "HUNKMARK") catch return "typing the hunk marker failed";
             // The only change against HEAD is on line 1, so F7 must have
             // put the caret at its start.
-            if (std.mem.indexOf(u8, gresp2, "HUNKMARK// touched") == null)
+            if (!waitPaneText(allocator, sock_path, ppane, "HUNKMARK// touched", 10_000))
                 return "F7 did not move the caret to the change hunk";
             // Undo the marker so the search stage sees the file it expects.
             const ureq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-keys\",\"pane\":{d},\"data\":\"ctrl+z\"}}\n", .{ppane}) catch return "fmt";
@@ -2425,10 +2419,12 @@ fn projectStage(
 
         // Ctrl+Enter applies, into BUFFERS only (docs/project.md "Replace:
         // preview, then apply"): the open tab changes, the disk does not
-        // until the user saves.
-        app.pressKey(null, "ctrl+return") catch return "injecting ctrl+return failed";
-        if (!waitPaneText(allocator, sock_path, ppane, "REPLACEDTOKEN", 20_000))
-            return "the applied project-wide replace never reached the open buffer";
+        // until the user saves. Refused while the preview is not ready.
+        const applied = for (0..4) |_| {
+            app.pressKey(null, "ctrl+return") catch return "injecting ctrl+return failed";
+            if (waitPaneText(allocator, sock_path, ppane, "REPLACEDTOKEN", 5_000)) break true;
+        } else false;
+        if (!applied) return "the applied project-wide replace never reached the open buffer";
         if (fileContains(other_path, "REPLACEDTOKEN"))
             return "the applied replace wrote to disk behind the user's back";
         _ = app.waitVisualSettle(win_id, 600, 15_000, 0.002, null);
