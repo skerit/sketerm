@@ -227,6 +227,27 @@ pub fn open(window: *Window) !void {
     c.adw_dialog_set_focus(dialog, search);
 }
 
+/// Have the palette's key open it from wherever the keyboard is in
+/// `window`: a toolbar, a search bar and a panel answer no window keys.
+pub fn addKey(window: *Window) void {
+    const keys = c.gtk_event_controller_key_new();
+    _ = c.g_signal_connect_data(keys, "key-pressed", @ptrCast(&onWindowKey), @ptrCast(window), null, c.G_CONNECT_DEFAULT);
+    c.gtk_widget_add_controller(window.app_window, @ptrCast(keys));
+}
+
+/// Whatever has the keyboard was asked first and did not use the key. A
+/// dialog and an open menu keep it all the same.
+fn onWindowKey(_: *c.GtkEventController, keyval: c_uint, _: c_uint, state: c.GdkModifierType, user: ?*anyopaque) callconv(.c) c.gboolean {
+    const window = cast.userData(Window, user);
+    if (input.matchWithDefaults(window.bindings.items, keyval, state) != .command_palette) return 0;
+    if (c.adw_application_window_get_visible_dialog(@ptrCast(window.app_window)) != null) return 0;
+    if (c.gtk_window_get_focus(@ptrCast(window.app_window))) |focus| {
+        if (@intFromPtr(c.gtk_widget_get_native(focus)) != @intFromPtr(window.app_window)) return 0;
+    }
+    window_mod.dispatchAction(window, .command_palette);
+    return 1;
+}
+
 // ── what the palette is about ─────────────────────────────────────
 
 /// What `pane` shows and can swap to, and what has something to act on

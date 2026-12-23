@@ -851,6 +851,7 @@ pub const Window = struct {
         const search_keys = c.gtk_event_controller_key_new();
         _ = c.g_signal_connect_data(search_keys, "key-pressed", @ptrCast(&modes_mod.onSearchKeyPressed), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(search_entry, @ptrCast(search_keys));
+        palette_mod.addKey(self);
 
         // When a tab is removed (close button, Ctrl+Shift+W, etc),
         // tear down the Pane + Terminal Zig-side state. AdwTabView

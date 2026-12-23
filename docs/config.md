@@ -709,16 +709,17 @@ macOS): the `close_tab` chord plus Alt, for the smaller unit.
 `open_link` / `copy_link` act on the link the pane's context menu was
 last raised on.
 
-The command palette (`Ctrl+Shift+P`) lists the actions that mean
-something where you are: for what the pane shows (its terminal, a file
-browser, a web page, an editor or a panel), and for the application
-whose window it is. One that has nothing to act on, like Copy without a
-selection, is left out. With nothing typed the list has headings: the
-four commands you used last, then those of what you are looking at, then
-tabs, panes, sessions, the web, layouts and sketerm itself. A file
-browser adds its own commands and its bookmarks, an editor its own
-commands. The open tabs come last; in `sketerm files` those are the open
-folders. Type part of a name to rank the whole list, best match first.
+The command palette (`Ctrl+Shift+P`, also from a search or address bar)
+lists the actions that mean something where you are: for what the pane
+shows (its terminal, a file browser, a web page, an editor or a panel),
+and for the application whose window it is. One that has nothing to act
+on, like Copy without a selection, is left out. With nothing typed the
+list has headings: the four commands you used last, then those of what
+you are looking at, then tabs, panes, sessions, the web, layouts and
+sketerm itself. A file browser adds its own commands and its bookmarks,
+an editor its own commands. The open tabs come last; in `sketerm files`
+those are the open folders. Type part of a name to rank the whole list,
+best match first.
 
 The tree-style-tab actions use platform-specific defaults:
 
