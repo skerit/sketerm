@@ -2,7 +2,7 @@
 //! at some path: a small `/dev/shm`, a mounted share. Linux only, and for a forked child: there is no way back.
 
 const std = @import("std");
-const c = @import("../c.zig").c;
+const c = @import("cbindings");
 const linux = std.os.linux;
 
 /// Leave the machine's mounts behind. False where the kernel does not allow an unprivileged user namespace.
