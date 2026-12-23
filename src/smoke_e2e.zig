@@ -9331,11 +9331,9 @@ fn pdfFallbackStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [:0]co
         }
         _ = app.waitVisualSettle(child.win, 400, 10_000, 0.002, null);
     }
-    const win = app.winById(child.win) orelse return "pdf fallback: window vanished";
-    const w = @as(f64, @floatFromInt(win.w));
-    // The toolbar's Information toggle (as filesBrowserBugsStage finds
-    // it); with nothing selected the panel summarizes the folder.
-    app.clickEx(child.win, w - 37 - 120, 138, 1, 80, 1) catch return "pdf fallback: info toggle click failed";
+    // With nothing selected the Information panel summarizes the folder.
+    const info = child.files.control(.info, 10_000) orelse return "pdf fallback: the toolbar has no Information toggle";
+    app.clickEx(child.win, info.x, info.y, 1, 80, 1) catch return "pdf fallback: info toggle click failed";
     if (!viewerWaitOcr(allocator, app, child.win, "Directory", 15_000)) {
         viewerShot(allocator, app, child.win, "pdf-fallback-infotoggle");
         return "pdf fallback: the Information toggle opened no panel";
@@ -11468,13 +11466,13 @@ fn filesBrowserBugsStage(
         return "files bugs: Delete did not trash the type-ahead row";
     }
     // The operation summary lives in the transfers ring's tooltip.
-    if (!transferSummary(allocator, app, child.win, "Trashed 1 item"))
+    if (!transferSummary(allocator, app, &child, "Trashed 1 item"))
         return "files bugs: the transfers tooltip did not report the trash as a trash";
     say("files bugs: the tooltip read \"Trashed 1 item\" for a trash");
     // Undo brings it back; the two finished jobs are different kinds.
     app.pressKey(child.win, "ctrl+z") catch return "files bugs: ctrl+z failed";
     if (!waitPathState(aaa, true, 15_000, app)) return "files bugs: undo did not restore the trashed file";
-    if (!transferSummary(allocator, app, child.win, "2 operations finished"))
+    if (!transferSummary(allocator, app, &child, "2 operations finished"))
         return "files bugs: trash + restore did not read as two finished operations";
     pumpRenameFor(app, 1_200);
 
@@ -11570,13 +11568,15 @@ fn filesBrowserBugsStage(
     pumpRenameFor(app, 1_200);
 
     // -- 5. the information panel follows a navigation --
-    // At the widened fixture size this area below the preview icon holds
-    // the title and metadata. Closed, it is blank below the four rows.
-    const info: appdrive.App.Region = .{ .x = @as(u32, @intFromFloat(w)) - 300, .y = 390, .w = 300, .h = 210 };
+    // At the widened fixture size this part of the panel, below the
+    // preview icon, holds the title and metadata. Closed, it is blank
+    // below the four rows.
+    const toggle = child.files.control(.info, 10_000) orelse return "files bugs: the toolbar has no Information toggle";
+    const info: appdrive.App.Region = .{ .x = @as(u32, @intFromFloat(w)) - 300, .y = @as(u32, @intFromFloat(toggle.y)) + 250, .w = 300, .h = 210 };
     _ = app.drainLive(2_000);
     const closed = app.snapshotRgba(child.win, info) catch return "files bugs: missing closed panel baseline";
     defer allocator.free(closed.px);
-    app.clickEx(child.win, w - 188, 138, 1, 80, 1) catch return "files bugs: info toggle click failed";
+    app.clickEx(child.win, toggle.x, toggle.y, 1, 80, 1) catch return "files bugs: info toggle click failed";
     if (!waitFilesInfo(allocator, app, child.win, info, "DRAGME.txt", "5B")) {
         viewerShot(allocator, app, child.win, "files-bugs-infotoggle");
         return "files bugs: Information did not show DRAGME.txt and its 5 B size";
@@ -11603,7 +11603,7 @@ fn filesBrowserBugsStage(
     const open = app.snapshotRgba(child.win, info) catch return "files bugs: missing open Information frame";
     defer allocator.free(open.px);
     if (wsChangedPixels(closed.px, open.px) == 0) return "files bugs: Information vanished before the close click";
-    app.clickEx(child.win, w - 188, 138, 1, 80, 1) catch return "files bugs: closing Information failed";
+    app.clickEx(child.win, toggle.x, toggle.y, 1, 80, 1) catch return "files bugs: closing Information failed";
     const close_deadline = clock.nowMs() + 10_000;
     while (true) {
         pumpRenameFor(app, 200);
@@ -11758,7 +11758,8 @@ fn filesSelectionBugsStage(
     // Move to Trash acts on whatever the mirror still holds.
     // Both selected rows were removed. Give the filter entry focus
     // before sending the toggle rather than relying on a recycled row.
-    app.clickEx(child.win, 300, 178, 1, 60, 1) catch return "files selection: focusing the ZA filter failed";
+    const filter = child.files.control(.filter, 10_000) orelse return "files selection: the ZA filter has no entry";
+    app.clickEx(child.win, filter.x, filter.y, 1, 60, 1) catch return "files selection: focusing the ZA filter failed";
     app.pressKey(child.win, "ctrl+i") catch return "files selection: clearing the filter failed";
     const keep_row = child.files.row("KEEPME.txt", 25_000) orelse {
         viewerShot(allocator, app, child.win, "files-sel-unfiltered");
@@ -20828,10 +20829,12 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
     return null;
 }
 
-fn transferSummary(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, text: []const u8) bool {
+/// Whether the transfers button's tooltip says `text`.
+fn transferSummary(allocator: std.mem.Allocator, app: *appdrive.App, child: *const RenameFilesChild, text: []const u8) bool {
+    const win = child.win;
     _ = app.waitVisualSettle(win, 400, 5_000, 0.002, null);
-    const geo = app.windowGeometry(win) orelse return false;
-    _ = app.moveMouse(win, @as(f64, @floatFromInt(geo.w)) - 74, 137) catch return false;
+    const button = child.files.control(.transfers, 5_000) orelse return false;
+    _ = app.moveMouse(win, button.x, button.y) catch return false;
     const tip = waitPopup(app, true, 5_000) orelse {
         viewerShot(allocator, app, win, "files-bugs-no-tooltip");
         return false;
