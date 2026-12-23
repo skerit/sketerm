@@ -192,6 +192,9 @@ pub const Root = struct {
 
         c.g_object_set_data_full(@ptrCast(pop), "sketerm-classicmenu", @ptrCast(self), @ptrCast(&destroyCb));
         c.gtk_widget_set_parent(pop, parent);
+        // An item may close the window its menu is in, before the idle
+        // below has run; GTK leaves a popover on a parent that is gone.
+        _ = c.g_signal_connect_object(parent, "destroy", @ptrCast(&onParentGone), pop, c.G_CONNECT_DEFAULT);
         // Deferred unparent: `closed` can precede the activation that
         // still reads this Root, so tearing down inline would be a
         // use-after-free on every item click.
@@ -280,11 +283,24 @@ fn onClosed(pop: *c.GtkPopover, _: ?*anyopaque) callconv(.c) void {
 
 fn unparentIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     const pop = cast.userData(c.GtkWidget, user);
-    // Submenu popovers are parented to rows INSIDE this popover; they
-    // must come off before their parents are disposed.
     if (c.g_object_get_data(@ptrCast(@alignCast(pop)), "sketerm-classicmenu")) |data| {
         const root: *Root = @ptrCast(@alignCast(data));
         if (!root.activated) handBackFocus(root, pop);
+    }
+    detach(pop);
+    c.g_object_unref(@as(?*anyopaque, @ptrCast(pop)));
+    return 0;
+}
+
+fn onParentGone(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
+    detach(cast.userData(c.GtkWidget, user));
+}
+
+/// Take a menu off the widget it is on. Its submenus are parented to rows
+/// INSIDE it and must come off before their parents are disposed.
+fn detach(pop: *c.GtkWidget) void {
+    if (c.g_object_get_data(@ptrCast(@alignCast(pop)), "sketerm-classicmenu")) |data| {
+        const root: *Root = @ptrCast(@alignCast(data));
         for (root.subpops.items) |sp| {
             c.gtk_popover_popdown(@ptrCast(sp));
             if (c.gtk_widget_get_parent(sp) != null) c.gtk_widget_unparent(sp);
@@ -292,8 +308,6 @@ fn unparentIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
         root.subpops.clearRetainingCapacity();
     }
     if (c.gtk_widget_get_parent(pop) != null) c.gtk_widget_unparent(pop);
-    c.g_object_unref(@as(?*anyopaque, @ptrCast(pop)));
-    return 0;
 }
 
 /// Hiding a menu that holds the keyboard leaves the window's focus on a
@@ -586,4 +600,45 @@ test "only short fitting menus suppress vertical scrollbar negotiation" {
     try t.expect(!needsVerticalScroll(30, 700));
     try t.expect(needsVerticalScroll(120, 700));
     try t.expect(needsVerticalScroll(80, 60));
+}
+
+test "an item may close the window its menu is in" {
+    const opt_in = c.getenv("SKETERM_TEST_POPOVER_LIFETIME") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(opt_in), "1")) return error.SkipZigTest;
+    const t = std.testing;
+    const clock = @import("../../util/clock.zig");
+    const Probe = struct {
+        var freed: usize = 0;
+
+        fn close(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+            c.gtk_window_destroy(@ptrCast(@alignCast(user.?)));
+        }
+
+        fn free(_: ?*anyopaque) callconv(.c) void {
+            freed += 1;
+        }
+    };
+    try t.expect(c.gtk_init_check() != 0);
+    const window = c.gtk_window_new().?;
+    const host = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0).?;
+    c.gtk_window_set_child(@ptrCast(window), host);
+    c.gtk_window_present(@ptrCast(window));
+
+    const root = Root.create(t.allocator).?;
+    root.own(&Probe.free, null);
+    const top = root.top();
+    top.item("Close Window", &Probe.close, window);
+    top.submenu("More").item("Close Window", &Probe.close, window);
+    const item = c.gtk_widget_get_first_child(root.box).?;
+    const pop = root.popup(host, 5, 5);
+    const deadline = clock.nowMs() + 3000;
+    while (c.gtk_widget_get_mapped(pop) == 0 and clock.nowMs() < deadline) {
+        _ = c.g_main_context_iteration(null, 0);
+        _ = c.usleep(1000);
+    }
+    try t.expect(c.gtk_widget_get_mapped(pop) != 0);
+    c.g_signal_emit_by_name(item, "clicked");
+    while (c.g_main_context_iteration(null, 0) != 0) {}
+    // The menu itself is gone, not only out of sight.
+    try t.expectEqual(@as(usize, 1), Probe.freed);
 }
