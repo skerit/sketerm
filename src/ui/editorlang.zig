@@ -130,6 +130,10 @@ pub const Info = struct {
     pair_close: ?usize = null,
     /// The status line as painted.
     status: []const u8 = "",
+    /// The view's documents, and how many of them were read so far: one
+    /// nobody looked at must not be.
+    documents: usize = 0,
+    documents_read: usize = 0,
 };
 
 /// The active tab's language facts; `data` is an optional byte offset
@@ -151,6 +155,8 @@ pub fn inspect(view: *EditorView, data: ?[]const u8) ?Info {
         .comment_open = if (tokens) |t| t.open else "",
         .comment_close = if (tokens) |t| t.close else "",
     };
+    info.documents = view.tabs.items.len;
+    for (view.tabs.items) |t| info.documents_read += @intFromBool(!t.unloaded);
     if (!view.widgets_dead) {
         if (c.gtk_label_get_text(view.status_label)) |txt| info.status = std.mem.span(txt);
     }

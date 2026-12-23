@@ -59,9 +59,9 @@
 //!
 //! ## Structure (brackets / folding / expand-selection)
 //!
-//! All three read the tree-sitter trees the highlighting already
-//! keeps — see editor/syntax.zig for the queries and
-//! editor/structure.zig for the fold-anchoring rationale. Behaviour
+//! All three ask the highlighter: the tree-sitter tree it keeps, or the
+//! lines of Markdown's own reader — see editor/syntax.zig for the queries
+//! and editor/structure.zig for the fold-anchoring rationale. Behaviour
 //! that is a DECISION rather than a consequence:
 //! - Bracket matching asks the tree first and takes its "no pair"
 //!   answer as final; that is what keeps a bracket inside a string or
@@ -78,9 +78,9 @@
 //!   find match, goto-line) unfolds instead. Up/Down never need that:
 //!   `stepVisualRow` steps over folds.
 //! - Fold regions are re-derived from the tree after every parse and
-//!   NOT while it lags, so a fold keeps its last known lines for the
-//!   length of the debounce rather than snapping to the indentation
-//!   fallback for one frame.
+//!   NOT while it lags, so a fold keeps its last known lines until the
+//!   parse lands rather than snapping to the indentation fallback for one
+//!   frame.
 //! - Shrink-selection replays a recorded stack, it never re-derives a
 //!   smaller node: with several carets those are different sets. Any
 //!   non-structural caret move or edit drops the stack.
@@ -291,6 +291,8 @@ pub const ETab = struct {
     /// true and `doc` is frozen all the while, so every path that waits
     /// for a load already leaves the tab alone.
     unloaded: bool = false,
+    /// `EditorView.shown` when this tab last came to the front.
+    shown_at: u64 = 0,
     /// Generation for in-flight IO; 0 = idle.
     io_gen: u64 = 0,
     /// Invalidates probes even when a load or save finished before they returned.
@@ -705,6 +707,8 @@ pub const EditorView = struct {
     // callback on a GtkGLArea leaks on Wayland (same reason Pane uses
     // blink_timer).
     blink_timer: c_uint = 0,
+    /// Counts the times a tab came to the front.
+    shown: u64 = 0,
     /// Blinks to go before the caret stays lit, see `BLINKS`.
     blinks_left: u32 = 0,
     /// The canvas has the keyboard, and its window is the one in front.
@@ -2445,8 +2449,15 @@ pub const EditorView = struct {
     /// `tab` is the one in front now: load it if nobody saw it before, and
     /// catch up on what was put off while it was behind another.
     fn activate(self: *EditorView, tab_or_null: ?*ETab) void {
+        if (self.active) |old| if (old != tab_or_null) {
+            // Shaping a screen again is quicker than anybody can switch.
+            old.layout.invalidateAll();
+        };
         self.active = tab_or_null;
         if (tab_or_null) |tab| {
+            self.shown += 1;
+            tab.shown_at = self.shown;
+            self.restTrees();
             self.wake(tab);
             // The view may have been resized meanwhile.
             self.applyWrapWidth(tab);
@@ -2461,6 +2472,23 @@ pub const EditorView = struct {
         self.updateStatus();
         self.queueRender();
         self.checkDisk();
+    }
+
+    /// Syntax trees kept for tabs one switches between; one takes about
+    /// fifty times the room of its text.
+    const KEEP_TREES = 6;
+
+    /// Let the tree of the tab seen longest ago go once there are many.
+    fn restTrees(self: *EditorView) void {
+        var n: usize = 0;
+        var oldest: ?*ETab = null;
+        for (self.tabs.items) |t| {
+            const hl = t.hl orelse continue;
+            if (!hl.hasTree()) continue;
+            n += 1;
+            if (oldest == null or t.shown_at < oldest.?.shown_at) oldest = t;
+        }
+        if (n > KEEP_TREES) oldest.?.hl.?.rest();
     }
 
     /// Close with the dirty confirmation.
@@ -4494,8 +4522,11 @@ pub const EditorView = struct {
                 self.afterMove(tab);
             },
             .select_all => {
+                // Without a jump to the end, where the caret is now.
                 vm.selectAll(&tab.doc, &tab.sels);
-                self.refresh(tab);
+                tab.goal_x = null;
+                self.updateStatus();
+                self.queueRender();
             },
             .expand_selection => self.expandSelection(tab),
             .shrink_selection => self.shrinkSelection(tab),

@@ -5410,6 +5410,17 @@ fn restoreStage(
     }
 
     {
+        // Of the restored documents only the one in front was read.
+        var req_buf: [128]u8 = undefined;
+        const lreq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"editor-lang\",\"pane\":{d}}}\n", .{pane}) catch return "fmt";
+        const info = roundtrip(allocator, sock, lreq) orelse return "the restored editor did not answer editor-lang";
+        defer allocator.free(info);
+        const docs = parseNumAfter(info, "\"documents\":") orelse return "editor-lang names no documents";
+        const read = parseNumAfter(info, "\"documents_read\":") orelse return "editor-lang does not say how many were read";
+        if (docs < 2) return "the restored editor has no second document to leave alone";
+        if (read != 1) return "restoring the editor read documents nobody looked at";
+    }
+    {
         // Bring the restored EDITOR tab forward, so the screenshot
         // shows what was restored rather than the first terminal tab.
         var req_buf: [128]u8 = undefined;

@@ -755,6 +755,21 @@ pub const Highlighter = struct {
         self.win_valid = false;
     }
 
+    pub fn hasTree(self: *const Highlighter) bool {
+        return self.primaryTree() != null;
+    }
+
+    /// Let the tree go and keep the colours last asked for: for a document
+    /// nobody looks at. The next parse is a full one.
+    pub fn rest(self: *Highlighter) void {
+        self.dropJob();
+        const layer = if (self.layer) |*l| l else return;
+        if (layer.tree) |t| ts.ts_tree_delete(t);
+        layer.tree = null;
+        self.parsed = false;
+        self.dirty = true;
+    }
+
     const ReadState = struct {
         rope: *const Rope,
         reads: usize = 0,
@@ -1848,6 +1863,22 @@ test "syntax: a fenced block is coloured in the language it names" {
     try testing.expectEqual(Kind.string, try kindOfFirst(&hl, &doc, src, "text"));
     try testing.expectEqual(Kind.string, try kindOfFirst(&hl, &doc, src, "const plain"));
     try testing.expectEqual(@as(u32, 1), hl.fences.count());
+}
+
+test "syntax: a document at rest has no tree and still its colours" {
+    const a = testing.allocator;
+    var doc = try openDoc("const a = 1;\nvar b = 2;\n");
+    defer doc.deinit();
+    var hl = try Highlighter.init(a, .zig);
+    defer hl.deinit();
+    hl.attach(&doc);
+    try hl.parse(&doc);
+    try testing.expectEqual(Kind.keyword, try hl.kindAt(&doc, 0));
+    hl.rest();
+    try testing.expect(!hl.hasTree() and hl.isStale(&doc));
+    try testing.expectEqual(Kind.keyword, try hl.kindAt(&doc, 13));
+    try hl.parse(&doc);
+    try testing.expect((try hl.bracketAt(&doc, 0)) == null);
 }
 
 test "syntax: a parse on another thread lands, with the edits made meanwhile" {
