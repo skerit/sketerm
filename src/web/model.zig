@@ -15,6 +15,8 @@ pub const PageState = struct {
     /// Address shown at save time, "" for a blank tab (the page then
     /// restores with an empty, focused address bar).
     url: []const u8 = "",
+    /// What the tab is called until the page loads again.
+    title: []const u8 = "",
     /// Page zoom as a CEF zoom LEVEL x100 (log scale, 0 = unzoomed,
     /// one Ctrl+= step = 100), matching WebFace.zoom_x100 — NOT a
     /// percentage. Range the face enforces is -700..800.
@@ -36,6 +38,9 @@ pub const PageState = struct {
     /// nothing and the page restores in the default jar — the safe
     /// direction, since the alternative is a stranger's identity.
     container: u32 = 0,
+    /// The route the user gave this tab (web/route.zig text), "" for none
+    /// of its own. A tab on Tor must not come back outside it.
+    route: []const u8 = "",
 };
 
 pub const PaneState = struct {

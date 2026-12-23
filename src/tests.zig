@@ -272,6 +272,7 @@ comptime {
     _ = @import("ui/webext.zig");
     _ = @import("ui/webremote.zig");
     _ = @import("ui/webreader.zig");
+    _ = @import("ui/websession.zig");
     _ = @import("ui/webstore.zig");
     _ = @import("ui/websiteinfo.zig");
     _ = @import("ui/webhistory.zig");

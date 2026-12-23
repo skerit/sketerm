@@ -490,6 +490,14 @@ pub fn defaultRoute() webroute.Spec {
 // Automatic tab discard
 // ---------------------------------------------------------------------
 
+/// Saved pages wait to be shown before they load (`WebFace.asleep`), set
+/// while the browser's last session opens.
+var g_restore_asleep: bool = false;
+
+pub fn setRestoreAsleep(on: bool) void {
+    g_restore_asleep = on;
+}
+
 /// `web_discard_minutes`: how long a face may stay off screen before
 /// its page is discarded outright (0 = never). App-level and
 /// module-level for the same reason as the frame cap — every face reads
@@ -1023,6 +1031,9 @@ pub const WebFace = struct {
     /// The user (or an MCP caller) chose this tab's route; the
     /// container's default no longer applies to it.
     route_explicit: bool = false,
+    /// A page of the last session that nobody looked at yet: it has an
+    /// address and a title, and no view until it is shown or driven.
+    asleep: bool = false,
     /// The ALWAYS-visible route button beside the padlock ("Direct",
     /// "Tor", "via box"), whose click opens the one-click route menu
     /// (`showRouteMenu`). It is never hidden: a route indicator that
@@ -1476,6 +1487,8 @@ pub const WebFace = struct {
         address_readonly: bool = false,
         /// The existing view is an OBSERVED page of `watch`.
         watch: ?*anyopaque = null,
+        /// See `WebFace.asleep`.
+        asleep: bool = false,
         /// Route the FIRST view is created on, outranking the
         /// container's default. Marks the route explicit, like
         /// `setRoute` does.
@@ -1514,10 +1527,16 @@ pub const WebFace = struct {
         url: ?[]const u8,
         opener: ?*WebFace,
     ) !*WebFace {
-        // A per-site rule outranks the opener's container: following a
-        // link to a site assigned elsewhere lands in the assigned
-        // identity, not the one the link happened to be clicked in.
-        return attachPageIn(allocator, g, url, opener, containerForUrl(url, inheritedContainer(g, opener)));
+        return attachOpts(allocator, g.pane, .{
+            .url = url,
+            .as_page = true,
+            .opener = opener,
+            // A per-site rule outranks the opener's container: following a
+            // link to a site assigned elsewhere lands in the assigned
+            // identity, not the one the link happened to be clicked in.
+            .container = containerForUrl(url, inheritedContainer(g, opener)),
+            .route = if (opener) |op| op.ownRoute() else null,
+        });
     }
 
     /// A new page inherits the container of the page it was opened
@@ -1529,23 +1548,36 @@ pub const WebFace = struct {
         return cur.container;
     }
 
-    /// Page whose container is GIVEN rather than inherited — the
-    /// restore path, which must reproduce what was saved instead of
-    /// copying whichever page happens to be active.
-    pub fn attachPageIn(
-        allocator: std.mem.Allocator,
-        g: *webgroup.Group,
-        url: ?[]const u8,
-        opener: ?*WebFace,
-        container: u32,
-    ) !*WebFace {
-        return attachOpts(allocator, g.pane, .{
-            .url = url,
-            .as_page = true,
-            .opener = opener,
-            .container = container,
-            .route = if (opener) |op| op.ownRoute() else null,
-        });
+    /// A saved page on a fresh pane: in the container and on the route it
+    /// had, not in those of whatever is open now.
+    pub fn attachSaved(allocator: std.mem.Allocator, pane: *Pane, ps: web_model.PageState) !*WebFace {
+        return attachSavedOpts(allocator, pane, ps, .{});
+    }
+
+    /// `attachSaved` as a further page of `g`, nested under `parent`.
+    pub fn attachPageSaved(allocator: std.mem.Allocator, g: *webgroup.Group, ps: web_model.PageState, parent: ?*WebFace) !*WebFace {
+        return attachSavedOpts(allocator, g.pane, ps, .{ .as_page = true, .opener = parent });
+    }
+
+    fn attachSavedOpts(allocator: std.mem.Allocator, pane: *Pane, ps: web_model.PageState, base: Opts) !*WebFace {
+        var opts = base;
+        opts.container = ps.container;
+        opts.asleep = g_restore_asleep;
+        if (ps.route.len > 0) opts.route = webroute.Spec.parse(ps.route, torEndpoint());
+        // What was on Tor does not load without it: the tab stays blank.
+        const routed = ps.route.len == 0 or opts.route != null;
+        if (ps.url.len > 0 and routed) opts.url = ps.url;
+        const self = try attachOpts(allocator, pane, opts);
+        if (!routed) self.setStatus("This tab's route could not be started, so its address was not loaded. Pick a route from the toolbar's route button.", false);
+        self.setZoomLevel(std.math.clamp(@as(i32, ps.zoom_level_x100), zoom_min_x100, zoom_max_x100));
+        // Held until the page finishes loading (see `onLoad`).
+        if (ps.scroll_x != 0 or ps.scroll_y != 0) self.pending_scroll = .{ .x = ps.scroll_x, .y = ps.scroll_y };
+        if (ps.title.len > 0 and self.title == null) {
+            self.title = allocator.dupe(u8, ps.title) catch null;
+            self.applyPaneFaceTitle();
+            if (self.group()) |g| g.noteTitle(self);
+        }
+        return self;
     }
 
     /// A page in `g` PRESENTING an existing helper-side view: the
@@ -1604,6 +1636,7 @@ pub const WebFace = struct {
         self.* = .{ .allocator = allocator };
         self.pane = pane;
         self.container = opts.container;
+        self.asleep = opts.asleep;
         if (opts.url) |u| self.pending_url = allocator.dupe(u8, u) catch null;
 
         self.buildUi();
@@ -1767,19 +1800,31 @@ pub const WebFace = struct {
     /// attach-time one so a pane saved before the helper answered still
     /// restores its page.
     ///
-    pub fn paneState(self: *WebFace, arena: std.mem.Allocator) !web_model.PaneState {
-        const addr: []const u8 = self.url orelse self.pending_url orelse "";
+    pub fn pageState(self: *const WebFace, arena: std.mem.Allocator) !web_model.PageState {
+        const at: []const u8 = self.url orelse self.pending_url orelse "";
+        // A blank page is one with its address bar to fill in.
+        const blank = std.mem.eql(u8, at, "about:blank");
+        const addr: []const u8 = if (blank) "" else at;
+        const scroll = self.pending_scroll;
+        var route_buf: [webroute.MAX_TEXT]u8 = undefined;
+        const route: []const u8 = if (self.ownRoute()) |r| r.format(&route_buf) orelse return error.RouteTooLong else "";
         return .{
             .url = try arena.dupe(u8, addr),
+            .title = try arena.dupe(u8, if (blank) "" else self.title orelse ""),
             .zoom_level_x100 = @intCast(std.math.clamp(self.zoom_x100, zoom_min_x100, zoom_max_x100)),
+            // Where a page goes that has not loaded yet is where it was.
+            .scroll_x = if (scroll) |s| s.x else self.scroll_x,
+            .scroll_y = if (scroll) |s| s.y else self.scroll_y,
+            .container = self.container,
+            .route = try arena.dupe(u8, route),
         };
     }
 
-    /// Re-apply a persisted zoom on restore. Setting the field before
-    /// the view is live is enough: the connect path re-posts a nonzero
-    /// zoom_x100, the same way a helper restart re-applies it.
-    pub fn applyRestoredZoom(self: *WebFace, zoom_level_x100: i16) void {
-        self.setZoomLevel(std.math.clamp(@as(i32, zoom_level_x100), zoom_min_x100, zoom_max_x100));
+    /// Whether a layout or the browser's session names this page: not an
+    /// inspector or an assistant's page, whose view is somebody else's, and
+    /// not a private one.
+    pub fn isKept(self: *const WebFace) bool {
+        return !self.attached and !self.isPrivate();
     }
 
     /// Phase one of the face teardown: sever everything that could
@@ -2120,6 +2165,7 @@ pub const WebFace = struct {
             // recreates the browser and the buffer it announces lands
             // on a face that is no longer dimmed.
             self.noteRevived();
+            self.wake();
             if (self.view_live) self.cl.post(proto.ViewShow{ .view = self.view });
             self.startLatProbe();
             return;
@@ -2128,6 +2174,13 @@ pub const WebFace = struct {
         self.cancelHints();
         self.stopLatProbe();
         self.armDiscardTimer();
+    }
+
+    /// Load a page of the last session after all.
+    pub fn wake(self: *WebFace) void {
+        if (!self.asleep) return;
+        self.asleep = false;
+        self.ensureView();
     }
 
     // ---- tab discard --------------------------------------------------
@@ -2930,7 +2983,7 @@ pub const WebFace = struct {
         const cl = self.cl;
         // An attached view is created by whoever asked for it (the
         // inspector's source page), never here.
-        if (self.attached) return;
+        if (self.attached or self.asleep) return;
         if (cl.state != .ready or self.view_live) return;
         // A container's request context must reach the helper BEFORE a
         // view names it: an unknown context id resolves to the shared
@@ -3222,13 +3275,6 @@ pub const WebFace = struct {
                     self.cl.post(proto.ScrollTo{ .view = self.view, .x = want.x, .y = want.y });
             }
         }
-    }
-
-    /// Re-apply a persisted scroll on restore. Held until the page
-    /// finishes loading (see `onLoad`).
-    pub fn applyRestoredScroll(self: *WebFace, x: i32, y: i32) void {
-        if (x == 0 and y == 0) return;
-        self.pending_scroll = .{ .x = x, .y = y };
     }
 
     pub fn onLoadError(self: *WebFace, ev: proto.EvLoadError) void {
@@ -3549,6 +3595,7 @@ pub const WebFace = struct {
         }
         cl.ensure(self.allocator);
         if (!self.view_live) {
+            self.asleep = false;
             self.ensureView();
             return;
         }

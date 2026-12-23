@@ -823,6 +823,7 @@ pub fn applyWebConfig(cfg: *const Config) void {
     webface.setRouteDefaults(cfg.web_route, cfg.mux_tor_socks_endpoint);
     webface.setDiscardMinutes(cfg.web_discard_minutes);
     webface.setDownloadAsk(cfg.web_download_ask);
+    @import("websession.zig").setEnabled(cfg.web_restore_tabs);
     webface.setPopupPolicy(switch (cfg.web_popup_policy) {
         .block_gestureless => .block_gestureless,
         .allow => .allow,

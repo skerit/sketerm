@@ -1245,7 +1245,9 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         // The web tabs ARE the window's content: no stray shell tab.
         var req = takeWebRequest();
         defer req.deinit();
-        window.openWebTabs(req.urls, req.route) catch |err| {
+        const websession = @import("ui/websession.zig");
+        const restored = !g_app.no_save and websession.start(g_app.allocator, window);
+        if (!restored or req.urls.len > 0) window.openWebTabs(req.urls, req.route) catch |err| {
             std.debug.print("sketerm: web tab failed: {s}\n", .{@errorName(err)});
             return;
         };
@@ -1358,6 +1360,7 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
     // several would just leave the last one standing. Multi-window
     // layout persistence needs a format change and is not attempted
     // here.
+    @import("ui/websession.zig").finish();
     if (Window.liveWindows(g_app.allocator, gtk_app)) |wins| {
         defer g_app.allocator.free(wins);
         var closed_primary = Window.primary;

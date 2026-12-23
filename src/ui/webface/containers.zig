@@ -412,6 +412,7 @@ pub fn syncActionPresentation(cl: *Client) void {
 
 pub fn flushTabs(_: ?*anyopaque) callconv(.c) c.gboolean {
     g_tabs_dirty = false;
+    @import("../websession.zig").touch();
     syncActionPresentation(&host_mod.g_client);
     for (host_mod.g_aux_clients.items) |cl| syncActionPresentation(cl);
     publishTabs(&host_mod.g_client);

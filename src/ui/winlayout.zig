@@ -380,10 +380,7 @@ fn finishPaneRestore(self: *Window, pane: *Pane, p: layout_mod.PaneSpec, node_ou
         // A browser can hold several pages; page 0 is attached
         // the ordinary way and the group rebuilds the rest with
         // their nesting.
-        const first = firstWebPage(wstate);
-        if (webface.WebFace.attachIn(self.allocator, pane, first.url, first.container, null)) |wf| {
-            wf.applyRestoredZoom(first.zoom_level_x100);
-            if (first.scroll) |s| wf.applyRestoredScroll(s.x, s.y);
+        if (webface.WebFace.attachSaved(self.allocator, pane, firstWebPage(wstate))) |_| {
             if (@import("webgroup.zig").Group.fromPane(pane)) |g|
                 g.restorePages(wstate);
         } else |err| {
@@ -534,7 +531,7 @@ pub fn loadLayoutFromPath(self: *Window, path: []const u8) !bool {
 /// tabs exist so a parent index can point anywhere in the batch;
 /// indexes are batch-relative, which also keeps `--layout` appends
 /// (load into a window that already has tabs) correct.
-fn restoreTabsWithTree(self: *Window, layout: layout_mod.Layout) !usize {
+pub fn restoreTabsWithTree(self: *Window, layout: layout_mod.Layout) !usize {
     const specs = layout.tabs;
     const pages = try self.allocator.alloc(?*c.AdwTabPage, specs.len);
     defer self.allocator.free(pages);
@@ -668,14 +665,15 @@ pub fn collectLayout(self: *Window, arena: std.mem.Allocator) !layout_mod.Layout
 /// come back as a blank web pane. The inspector's own page is already
 /// serialized by the pane that owns it, and a next-launch helper knows
 /// nothing about the old view id, so the honest snapshot omits the
-/// pane entirely and lets its split collapse onto the sibling.
+/// pane entirely and lets its split collapse onto the sibling. A pane
+/// with nothing but private pages goes the same way: no file names them.
 fn isTransientFace(p: *Pane) bool {
     const group = @import("webgroup.zig").Group.fromPane(p) orelse return false;
-    return onlyInspectors(group.pages.items);
+    return nothingKept(group.pages.items);
 }
 
-fn onlyInspectors(pages: anytype) bool {
-    for (pages) |page| if (!page.face.attached) return false;
+fn nothingKept(pages: anytype) bool {
+    for (pages) |page| if (page.face.isKept()) return false;
     return pages.len != 0;
 }
 
@@ -796,8 +794,7 @@ pub fn paneSpec(self: *Window, arena: std.mem.Allocator, p: *Pane) !layout_mod.P
             };
             // Editor face: open file specs + cursors (dirty buffers
             // are not persisted).
-            // Web face: address + zoom (no scroll offset — the helper
-            // protocol reports none).
+            // Web face: every page it holds.
             const web_state = blk: {
                 const g = @import("webgroup.zig").Group.fromPane(p) orelse break :blk null;
                 const st = try g.paneState(arena);
@@ -1298,41 +1295,13 @@ pub fn tabColorHex(arena: std.mem.Allocator, col: [3]u8) ![]u8 {
     return std.fmt.allocPrint(arena, "#{x:0>2}{x:0>2}{x:0>2}", .{ col[0], col[1], col[2] });
 }
 
-/// What page 0 of a saved web face restores as.
-pub const FirstWebPage = struct {
-    /// Null for a blank page, which comes back with its address bar
-    /// focused.
-    url: ?[]const u8,
-    /// The saved identity container. A plain attach would put the page
-    /// in the default jar, so a "Work" tab came back looking right
-    /// (the tab colour is restored separately) while browsing as nobody.
-    container: u32,
-    zoom_level_x100: i16,
-    /// Null for a layout written before pages existed, which saved no
-    /// scroll position.
-    scroll: ?struct { x: i32, y: i32 },
-};
-
 /// Page 0, not the active page: the group rebuilds the others with
 /// their nesting and re-selects the active one. A layout from before
 /// pages existed has an empty list and falls back to its single
 /// address.
-pub fn firstWebPage(w: web_model.PaneState) FirstWebPage {
-    if (w.pages.len > 0) {
-        const p = w.pages[0];
-        return .{
-            .url = if (p.url.len > 0) p.url else null,
-            .container = p.container,
-            .zoom_level_x100 = p.zoom_level_x100,
-            .scroll = .{ .x = p.scroll_x, .y = p.scroll_y },
-        };
-    }
-    return .{
-        .url = if (w.url.len > 0) w.url else null,
-        .container = w.container,
-        .zoom_level_x100 = w.zoom_level_x100,
-        .scroll = null,
-    };
+pub fn firstWebPage(w: web_model.PaneState) web_model.PageState {
+    if (w.pages.len > 0) return w.pages[0];
+    return .{ .url = w.url, .container = w.container, .zoom_level_x100 = w.zoom_level_x100 };
 }
 
 // -- tests --------------------------------------------------------------
@@ -1399,19 +1368,18 @@ test "a web face restores page 0 of its pages, or the single address of an old f
     // `url`/`container` at the top describe the ACTIVE page (page 1
     // here); restore still starts from page 0.
     const multi = firstWebPage(.{ .url = "https://b.example", .container = 2, .pages = &pages, .active_page = 1 });
-    try testing.expectEqual(@as(?[]const u8, null), multi.url);
+    try testing.expectEqualStrings("", multi.url);
     try testing.expectEqual(@as(u32, 7), multi.container);
     try testing.expectEqual(@as(i16, -100), multi.zoom_level_x100);
-    try testing.expectEqual(@as(i32, 4), multi.scroll.?.x);
-    try testing.expectEqual(@as(i32, 90), multi.scroll.?.y);
+    try testing.expectEqual(@as(i32, 4), multi.scroll_x);
+    try testing.expectEqual(@as(i32, 90), multi.scroll_y);
 
     const old = firstWebPage(.{ .url = "https://a.example", .zoom_level_x100 = 200, .container = 3 });
-    try testing.expectEqualStrings("https://a.example", old.url.?);
+    try testing.expectEqualStrings("https://a.example", old.url);
     try testing.expectEqual(@as(u32, 3), old.container);
     try testing.expectEqual(@as(i16, 200), old.zoom_level_x100);
-    try testing.expect(old.scroll == null);
-
-    try testing.expect(firstWebPage(.{}).url == null);
+    try testing.expectEqual(@as(i32, 0), old.scroll_y);
+    try testing.expectEqualStrings("", firstWebPage(.{}).url);
 }
 
 test "closed-tab storage plateaus after eviction and restores newest first" {
@@ -1614,10 +1582,15 @@ test "a hand-edited layout file with a one-child split is refused" {
 }
 
 test "an inspector cannot suppress the regular pages in its group" {
-    const Page = struct { face: struct { attached: bool } };
-    const pages = [_]Page{ .{ .face = .{ .attached = true } }, .{ .face = .{ .attached = false } } };
-    try testing.expect(onlyInspectors(pages[0..1]));
-    try testing.expect(!onlyInspectors(pages[0..]));
+    const Face = struct {
+        kept: bool,
+        fn isKept(self: @This()) bool {
+            return self.kept;
+        }
+    };
+    const pages = [_]struct { face: Face }{ .{ .face = .{ .kept = false } }, .{ .face = .{ .kept = true } } };
+    try testing.expect(nothingKept(pages[0..1]));
+    try testing.expect(!nothingKept(pages[0..]));
 }
 
 test "failed restores leave holes in saved selection and count only opened tabs" {

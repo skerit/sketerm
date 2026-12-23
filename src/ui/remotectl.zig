@@ -1465,7 +1465,7 @@ fn webCmd(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList(u8), all
                     try views.append(arena, .{
                         .pane = p.id,
                         .view = face.view,
-                        .url = if (face.url) |u| try arena.dupe(u8, u) else "",
+                        .url = try arena.dupe(u8, face.url orelse (if (face.asleep) face.pending_url else null) orelse ""),
                         .title = if (face.title) |t| try arena.dupe(u8, t) else "",
                         .loading = face.loading,
                         .can_back = face.can_back,
@@ -1591,6 +1591,7 @@ fn webCmd(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList(u8), all
         return ipc_protocol.writeErr(out, allocator, .not_found, "no web view on that pane (web_tabs lists them; web_open makes one)");
     if (face.observed)
         return ipc_protocol.writeErr(out, allocator, .unsupported, "that pane is a Watch viewer of another browser's tab, not a page of this GUI's browser; its owner drives it (web_tabs lists this browser's own tabs)");
+    face.wake();
 
     if (eql(u8, req.cmd, "web-navigate")) {
         if (req.data) |url| {

@@ -1352,6 +1352,9 @@ pub const Config = struct {
     /// auto-accept into ~/Downloads under the page's suggested name
     /// (uniquified on collision). App-level, like the popup policy.
     web_download_ask: bool = true,
+    /// Whether `sketerm web` opens the windows and tabs it had when it
+    /// ended (ui/websession.zig). False also forgets them.
+    web_restore_tabs: bool = true,
     /// What a browser pane does with a popup the page asks for. The
     /// helper never opens one itself, so this is the GUI's whole
     /// policy. `block-gestureless` (the default) opens the popups a
@@ -2847,6 +2850,7 @@ pub const keys = [_]Key{
     .{ .name = "browser_max_fps", .codec = .{ .int = .{ .min = 5, .max = 1000, .zero_ok = true } } },
     .{ .name = "web_discard_minutes", .codec = .{ .int = .{} } },
     .{ .name = "web_download_ask", .codec = .bool },
+    .{ .name = "web_restore_tabs", .codec = .bool },
     .{ .name = "web_popup_policy", .codec = .{ .enum_ = .{ .spelling = .hyphen } } },
     .{ .name = "web_search_engine", .codec = .{ .validated = .{ .check = checkWebSearchEngine, .sample = "https://example.test/search?q={q}" } } },
     .{ .name = "web_route", .codec = .{ .validated = .{ .check = checkWebRoute, .sample = "tor" } } },

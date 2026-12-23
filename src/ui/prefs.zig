@@ -1846,6 +1846,7 @@ fn browserPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     const pages_group = c.adw_preferences_group_new();
     c.adw_preferences_group_set_title(@ptrCast(@alignCast(pages_group)), "Pages");
     c.adw_preferences_group_set_description(@ptrCast(@alignCast(pages_group)), "Extensions, userscripts and filter lists have windows of their own: the menu of a web page, Tools.");
+    addSwitchRow(@ptrCast(@alignCast(pages_group)), ctx, "Open the last tabs again", "The windows and tabs that were open when Sketerm Web closed. Private tabs are never kept.", &ctx.cfg.web_restore_tabs, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(pages_group)), ctx, "Ask where to save downloads", "Off saves straight into Downloads under the page's own name.", &ctx.cfg.web_download_ask, applyOnly);
     addPopupPolicyRow(@ptrCast(@alignCast(pages_group)), ctx);
     addSpinRowU32(

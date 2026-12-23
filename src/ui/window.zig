@@ -1361,6 +1361,7 @@ pub const Window = struct {
     pub const loadLayoutDefault = winlayout.loadLayoutDefault;
     pub const loadLayoutFromPath = winlayout.loadLayoutFromPath;
     pub const collectLayout = winlayout.collectLayout;
+    pub const restoreTabs = winlayout.restoreTabsWithTree;
     pub const saveLayoutAs = winlayout.saveLayoutAs;
     pub const loadLayoutAs = winlayout.loadLayoutAs;
     pub const saveLayoutQuietly = winlayout.saveLayoutQuietly;
@@ -2053,7 +2054,7 @@ pub const Window = struct {
     /// `spawnSecondaryWindow` without the present, for a caller that
     /// must shape the window (size, transient parent, chrome) before
     /// the compositor sees it.
-    fn spawnSecondaryWindowHidden(self: *Window) ?*Window {
+    pub fn spawnSecondaryWindowHidden(self: *Window) ?*Window {
         const app = c.gtk_window_get_application(@ptrCast(self.app_window));
         const cfg = self.config.clone(self.allocator) catch null;
         const win = Window.initWithConfig(self.allocator, @ptrCast(app), cfg, false) catch |err| {
@@ -4158,6 +4159,7 @@ fn onWindowCloseRequest(_: *c.GtkWindow, user: ?*anyopaque) callconv(.c) c.gbool
 
     if (deferWindowClose(self)) return 1;
     @import("machinewatch.zig").windowClosing(self);
+    @import("websession.zig").windowClosing(self);
     saveAcceptedClose(self);
     self.beginDestroy();
     return 0;

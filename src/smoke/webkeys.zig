@@ -103,6 +103,15 @@ const Rig = struct {
         }
     }
 
+    /// Wait until `n` pages are open, wherever the keyboard is.
+    fn count(self: *Rig, n: usize) bool {
+        const deadline = clock.nowMs() + WAIT_MS;
+        while (self.rows().len != n) : (self.pump(200)) {
+            if (clock.nowMs() >= deadline) return false;
+        }
+        return true;
+    }
+
     fn after(self: *Rig, key: []const u8, n: usize, path: []const u8) ?Row {
         self.press(key);
         return self.wait(n, path, 0);
@@ -248,11 +257,49 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     _ = rig.after("ctrl+w", 2, "/two") orelse return "Ctrl+W did not close the incognito tab";
 
     rig.press("ctrl+n");
+    if (!rig.count(3)) return "Ctrl+N opened no window with a page in it";
+    return null;
+}
+
+/// Fill a browser that shows /one: a tab /link nobody looked at, a private
+/// tab, and a second window.
+pub fn fillSession(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock: [:0]const u8, port: u16) ?[]const u8 {
+    var rig: Rig = .{ .arena = .init(allocator), .app = app, .sock = sock, .win = win };
+    defer rig.arena.deinit();
+    _ = rig.wait(1, "/one", 1) orelse return "the page of the browser window never had the keyboard";
+    _ = rig.openBehind(2, "/one") orelse return "a middle click on a link did not open it behind the page";
+    _ = rig.after("ctrl+shift+n", 3, "") orelse return "Ctrl+Shift+N opened no incognito tab";
+    _ = rig.go(3, port, "/secret") orelse return "the incognito tab did not load its page";
+    _ = rig.after("ctrl+Tab", 3, "/one") orelse return "Ctrl+Tab did not go round to the first page";
+    rig.press("ctrl+n");
+    if (!rig.count(4)) return "Ctrl+N opened no window with a page in it";
+    return null;
+}
+
+/// What `fillSession` made is there after a new start.
+pub fn sessionReturned(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8) ?[]const u8 {
+    var rig: Rig = .{ .arena = .init(allocator), .app = app, .sock = sock, .win = 0 };
+    defer rig.arena.deinit();
+    if (!rig.count(3)) return "the last session did not come back with its three tabs";
+    // The window with pages in it has the front page's name.
     const deadline = clock.nowMs() + WAIT_MS;
-    while (rig.rows().len != 3) {
-        if (clock.nowMs() >= deadline) return "Ctrl+N opened no window with a page in it";
-        rig.pump(200);
+    while (rig.win == 0) : (rig.pump(200)) {
+        for (app.windows.items) |w| if (!w.popup) if (w.title) |title| {
+            if (std.mem.indexOf(u8, title, "keys /one") != null) rig.win = w.id;
+        };
+        if (clock.nowMs() >= deadline) return "no window shows the page that was in front";
     }
+    var asleep = false;
+    for (rig.rows()) |row| {
+        if (row.private or std.mem.endsWith(u8, row.url, "/secret")) return "the private tab came back";
+        // Its title is the one it had: nothing loaded it.
+        if (row.at("/link")) asleep = row.load_seq == 0;
+    }
+    if (!asleep) return "the tab behind the front page is not there with its name, or loaded before anybody looked";
+    app.focusWindow(rig.win) catch return "the window of the last session could not be activated";
+    _ = rig.wait(3, "/one", 1) orelse return "the front page did not load again";
+    rig.press("ctrl+Tab");
+    _ = rig.wait(3, "/link", 1) orelse return "the tab behind it did not load when it was looked at";
     return null;
 }
 

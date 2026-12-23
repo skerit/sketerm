@@ -1154,6 +1154,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         teardown();
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_E2E_WEB_SESSION_ONLY") != null) {
+        const app = drive orelse return fail("focused web session smoke has no display driver");
+        if (!have_wl) return fail("focused web session smoke is GTK/Wayland-only");
+        if (!have_web_action) return fail("focused web session smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
+        if (webSessionStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
+        say(WEB_SESSION_SAY);
+        teardown();
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_E2E_FILES_RECONNECT_ONLY") != null) {
         const app = drive orelse return fail("focused files-reconnect smoke has no display driver");
         if (!have_wl) return fail("focused files-reconnect smoke is GTK/Wayland-only");
@@ -1927,6 +1936,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             say("two GUIs: a second sketerm window browsed the same profile while the first held a page");
             if (webKeysStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
             say(WEB_KEYS_SAY);
+            if (webSessionStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
+            say(WEB_SESSION_SAY);
         } else {
             say("SKIP two-GUI browser and web keys stages (sketerm-webengine is not built; run `zig build web` first)");
         }
@@ -9960,6 +9971,8 @@ const WebGui = struct {
     win: u32 = 0,
     sock_buf: [512:0]u8 = undefined,
     sock: [:0]const u8 = "",
+    /// Start with the windows and tabs the last one left behind.
+    keep_session: bool = false,
 };
 
 /// Start `sketerm web url` on the first GUI's profile and wait for its
@@ -9970,7 +9983,7 @@ fn spawnWebGui(
     rt: []const u8,
     sock_path: [:0]const u8,
     wl: [*:0]const u8,
-    url: [:0]const u8,
+    url: ?[:0]const u8,
     gui: *WebGui,
 ) ?[]const u8 {
     _ = app.drainLive(2_000);
@@ -9981,6 +9994,7 @@ fn spawnWebGui(
         known[n_known] = w.id;
         n_known += 1;
     }
+    if (!gui.keep_session) dropWebSession();
     const pid = c.fork();
     if (pid < 0) return "forking the browser window failed";
     if (pid == 0) {
@@ -9993,7 +10007,7 @@ fn spawnWebGui(
         _ = c.setenv("SKETERM_WEB_FRAMES", "cpu", 1);
         _ = c.setenv("GTK_A11Y", "none", 1);
         _ = c.setenv("SKETERM_WELCOME", "0", 1);
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "web", url.ptr, null };
+        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "web", if (url) |u| u.ptr else null, null };
         _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
         c._exit(127);
     }
@@ -10010,11 +10024,77 @@ fn spawnWebGui(
     return null;
 }
 
+fn dropWebSession() void {
+    const dir = c.getenv("XDG_STATE_HOME") orelse return;
+    var buf: [512:0]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&buf, "{s}/sketerm/web-session.json", .{std.mem.span(dir)}, 0) catch return;
+    _ = c.unlink(path.ptr);
+}
+
+/// The browser remembers its windows and tabs: closed one window after the
+/// other, as a logout does it, it opens again as it was, less its private
+/// tab, and a tab loads when it is first looked at.
+fn webSessionStage(
+    allocator: std.mem.Allocator,
+    app: *appdrive.App,
+    rt: []const u8,
+    sock_path: [:0]const u8,
+    wl: [*:0]const u8,
+) ?[]const u8 {
+    var doc = HttpDoc{ .body = webkeys_stage.PAGE };
+    if (!doc.start()) return "the web-session document server did not start";
+    defer doc.stop();
+    var url_buf: [128:0]u8 = undefined;
+    const url = std.fmt.bufPrintSentinel(&url_buf, "http://127.0.0.1:{d}/one", .{doc.lis.port}, 0) catch return "web-session url";
+    {
+        var gui: WebGui = .{};
+        defer stopWebGui();
+        if (spawnWebGui(allocator, app, rt, sock_path, wl, url, &gui)) |why| return why;
+        app.focusWindow(gui.win) catch return "the browser window could not be activated";
+        if (webkeys_stage.fillSession(allocator, app, gui.win, gui.sock, doc.lis.port)) |why| return why;
+        if (!closeBrowserWindows(app)) return "the browser did not end with its last window";
+    }
+    var gui: WebGui = .{ .keep_session = true };
+    defer stopWebGui();
+    if (spawnWebGui(allocator, app, rt, sock_path, wl, null, &gui)) |why| return why;
+    return webkeys_stage.sessionReturned(allocator, app, gui.sock);
+}
+
+/// Ask both browser windows in turn to close, and wait for the process.
+fn closeBrowserWindows(app: *appdrive.App) bool {
+    var ids: [2]u32 = undefined;
+    const shown_by = clock.nowMs() + 15_000;
+    while (true) : (pumpFor(app, 200)) {
+        var n: usize = 0;
+        for (app.windows.items) |w| {
+            const title = w.title orelse continue;
+            if (w.popup or n == ids.len or std.mem.indexOf(u8, title, "Sketerm Web") == null) continue;
+            ids[n] = w.id;
+            n += 1;
+        }
+        if (n == ids.len) break;
+        if (clock.nowMs() >= shown_by) return false;
+    }
+    for (ids) |id| {
+        app.closeWindow(id) catch return false;
+        pumpFor(app, 300);
+    }
+    const deadline = clock.nowMs() + 15_000;
+    while (clock.nowMs() < deadline) : (pumpFor(app, 100)) {
+        var status: c_int = 0;
+        if (c.waitpid(web2_pid, &status, c.WNOHANG) != web2_pid) continue;
+        web2_pid = -1;
+        return true;
+    }
+    return false;
+}
+
 fn stopWebGui() void {
     if (web2_pid > 0) reap(web2_pid, c.SIGTERM, 5000);
     web2_pid = -1;
 }
 
+const WEB_SESSION_SAY = "web session: two browser windows closed one after the other came back with their tabs, without the private one, and a tab loaded when it was looked at";
 const WEB_KEYS_SAY = "web keys: reload, zoom, address, back, tabs, pages, windows and close worked from the page and the address bar, in `sketerm web` and in a terminal window";
 
 /// The browser's keys (`smoke/webkeys.zig`): in a window of its own, and
