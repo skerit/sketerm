@@ -126,13 +126,31 @@ fn geometry(app: *appdrive.App, gui_sock: [:0]const u8, pane: u32) ?Split {
 /// Null when the divider sits where `want` (a fraction of the content
 /// space) puts it; otherwise why not.
 fn checkSplit(app: *appdrive.App, gui_sock: [:0]const u8, pane: u32, want: f32, label: []const u8) ?[]const u8 {
-    const g = geometry(app, gui_sock, pane) orelse return "no split geometry";
+    const g = restingGeometry(app, gui_sock, pane, null) orelse return "no split geometry";
     const avail = g.start + g.end;
     const expect: i32 = @intFromFloat(@round(want * @as(f32, @floatFromInt(avail))));
     say("{s}: start {d} | end {d} (position {d}, fraction {d:.4}; want start {d})", .{ label, g.start, g.end, g.position, g.ratio, expect });
     if (@abs(g.ratio - want) > 0.002) return "the split's fraction moved";
     if (@abs(g.start - expect) > TOLERANCE) return "the divider is off the split's fraction";
     return null;
+}
+
+/// The split's geometry a second after it last changed, waiting up to 10 s
+/// for the divider to get left of `below`: a busy computer lays the last
+/// motions of a drag out long after they were sent.
+fn restingGeometry(app: *appdrive.App, gui_sock: [:0]const u8, pane: u32, below: ?i32) ?Split {
+    const t0 = clock.nowMs();
+    var last = geometry(app, gui_sock, pane) orelse return null;
+    var since = t0;
+    while (clock.nowMs() - t0 < 10_000) {
+        pumpFor(app, 200);
+        const now = geometry(app, gui_sock, pane) orelse return null;
+        if (now.start != last.start or now.end != last.end) since = clock.nowMs();
+        last = now;
+        const there = if (below) |limit| now.start <= limit else true;
+        if (there and clock.nowMs() - since >= 1000) break;
+    }
+    return last;
 }
 
 /// An interactive-style resize: `step`-px configures down to `low` and back
@@ -411,8 +429,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     {
         const g = geometry(app, gui_sock, 1) orelse return fail("no split geometry before the drag", .{});
         app.drag(win_id, g.handle_x, g.handle_y, g.handle_x - 300, g.handle_y, 1) catch return fail("dragging the divider", .{});
-        pumpFor(app, 1000);
-        const after = geometry(app, gui_sock, 1) orelse return fail("no split geometry after the drag", .{});
+        const after = restingGeometry(app, gui_sock, 1, g.start - 200) orelse return fail("no split geometry after the drag", .{});
         say("drag from ({d:.0},{d:.0}): start {d} -> {d}, fraction {d:.4}", .{ g.handle_x, g.handle_y, g.start, after.start, after.ratio });
         if (after.start > g.start - 200) {
             savePng(app, win_id, "3-FAIL");
@@ -428,7 +445,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const now = geometry(app, gui_sock, 1).?;
         const shift: f64 = @floatFromInt(@divFloor(now.end - now.start, 2));
         app.drag(win_id, now.handle_x, now.handle_y, now.handle_x + shift, now.handle_y, 1) catch return fail("dragging the divider back", .{});
-        pumpFor(app, 1000);
+        _ = restingGeometry(app, gui_sock, 1, null);
     }
     savePng(app, win_id, "3-dragged");
     const even = (geometry(app, gui_sock, 1) orelse return fail("no split geometry", .{})).ratio;
