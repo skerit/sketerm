@@ -9668,6 +9668,19 @@ fn viewerCastStage(
             viewerShot(allocator, app, vwin, "video-back-hexproof");
             return "navigating back from the video did not restore the hex dump";
         }
+        // Past the video before it has opened (`ui/mediaretire.zig`): that
+        // killed the viewer within a few steps.
+        for (0..12) |_| {
+            app.pressKey(vwin, "Right") catch return "injecting Right failed";
+            app.pressKey(vwin, "Left") catch return "injecting Left failed";
+        }
+        pumpFor(app, 1_500);
+        if (viewerDied()) |why| return why;
+        if (!viewerWaitOcr(allocator, app, vwin, "HEXPROOF", 25_000)) {
+            if (viewerDied()) |why| return why;
+            viewerShot(allocator, app, vwin, "video-fast-hexproof");
+            return "stepping quickly past the video did not end at the hex dump";
+        }
     }
 
     // Left -> text again (the backwards direction into text).

@@ -27,6 +27,7 @@ const chrome = @import("viewerchrome.zig");
 const confirm = @import("confirm.zig");
 const siblingapp = @import("siblingapp.zig");
 const OwnSettings = @import("ownsettings.zig").OwnSettings;
+const mediaretire = @import("mediaretire.zig");
 const remotestream = @import("remotestream.zig");
 const crashlog = @import("../util/crashlog.zig");
 const imagepolicy = @import("../util/imagepolicy.zig");
@@ -1330,22 +1331,13 @@ pub const ViewerWindow = struct {
         self.content = .image;
     }
 
-    /// Disconnect, stop and finalize one media stream and its input.
-    /// Called after the picture has released its paintable reference,
-    /// while our own stream reference is still held.
-    /// `gtk_media_file_clear` retires the backend's pipeline through the
-    /// documented API while the object is still fully referenced; without
-    /// it the last unref finalizes a live GStreamer pipeline (GTK 4.22
-    /// drives one through GstPlay and GL) from inside whatever callback
-    /// navigated away, which is where the 2026-08-29 smoke-e2e SIGSEGV
-    /// landed. Every stream here is a GtkMediaFile, from either
-    /// constructor.
+    /// Hand one media stream and its input over to be ended. Called after
+    /// the picture has released its paintable reference, while our own
+    /// stream reference is still held. Every stream here is a GtkMediaFile,
+    /// from either constructor.
     fn retireStream(self: *ViewerWindow, stream: *c.GtkMediaStream) void {
         _ = c.g_signal_handlers_disconnect_matched(@ptrCast(stream), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, @ptrCast(self));
-        c.gtk_media_stream_pause(stream);
-        c.gtk_media_file_clear(@ptrCast(stream));
-        c.g_object_unref(@ptrCast(stream));
-        if (self.video_input) |vin| c.g_object_unref(@ptrCast(vin));
+        mediaretire.retire(self.allocator, stream, self.video_input);
         self.video_input = null;
     }
 
