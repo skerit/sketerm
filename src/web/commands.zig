@@ -1,9 +1,11 @@
 //! The browser's commands: every verb of a web page's pane that has a
-//! key or a place in its menu, with its name, icon and keys.
+//! key or a place in its menu, with its name, icon and keys, and the
+//! menu made of them.
 //!
-//! One list feeds the key handler, the toolbar's tooltips and the
-//! Keyboard Shortcuts window, so a command has one name and one key
-//! wherever it appears. `ui/webface/commands.zig` runs them.
+//! One list feeds the key handler, the menus, the toolbar's tooltips
+//! and the Keyboard Shortcuts window, so a command has one name and one
+//! key wherever it appears. `ui/webface/commands.zig` runs them and
+//! says which can act right now.
 //!
 //! What needs something clicked (a link, a picture, a selection) stays
 //! in the page's own context menu.
@@ -93,7 +95,7 @@ pub fn info(cmd: Command) Info {
         .userscripts => .{ .label = "Userscripts\u{2026}", .icon = "text-x-script-symbolic" },
         .filter_lists => .{ .label = "Filter Lists\u{2026}", .icon = "security-high-symbolic" },
         .devtools => .{ .label = "Open DevTools", .icon = "applications-engineering-symbolic" },
-        .show_shell => .{ .label = "Show This Pane's Shell", .icon = "sketerm-terminal-symbolic" },
+        .show_shell => .{ .label = "Show Shell", .icon = "sketerm-terminal-symbolic" },
     };
 }
 
@@ -120,6 +122,57 @@ pub fn belongs(cmd: Command, place: Place) bool {
     };
 }
 
+/// What the toolbar has beside the menu, and a tab on itself. None of it
+/// goes away in a narrow window, so the menu does not repeat it.
+pub const ON_BUTTONS = [_]Command{ .address, .back, .forward, .reload, .reader, .bookmark, .close_tab };
+
+/// A run of menu rows.
+pub const Section = struct {
+    rows: []const Command,
+    /// The rows are a submenu of this name.
+    submenu: ?[:0]const u8 = null,
+    icon: [:0]const u8 = "",
+    /// No separator before it.
+    joined: bool = false,
+    /// What it has for each of the user's containers.
+    each_container: enum { none, new_tab, always_open } = .none,
+};
+
+/// The main menu, down to Preferences.
+pub const MENU = [_]Section{
+    .{ .rows = &.{ .new_tab, .new_incognito_tab, .new_window } },
+    .{
+        .joined = true,
+        .submenu = "New Tab in Container",
+        .icon = "system-users-symbolic",
+        .rows = &.{.containers},
+        .each_container = .new_tab,
+    },
+    .{ .rows = &.{ .bookmarks, .history, .downloads } },
+    .{ .rows = &.{.find} },
+    .{
+        .joined = true,
+        .submenu = "Zoom",
+        .icon = "zoom-in-symbolic",
+        .rows = &.{ .zoom_in, .zoom_out, .zoom_reset },
+    },
+    .{ .joined = true, .rows = &.{.print} },
+    .{
+        .joined = true,
+        .submenu = "This Site",
+        .icon = "web-browser-symbolic",
+        .rows = &.{ .copy_address, .fill_password, .site_style, .allow_popups },
+        .each_container = .always_open,
+    },
+    .{
+        .joined = true,
+        .submenu = "Tools",
+        .icon = "applications-utilities-symbolic",
+        .rows = &.{ .extensions, .userscripts, .filter_lists, .reload_no_cache, .devtools },
+    },
+    .{ .rows = &.{.show_shell} },
+};
+
 // ── tests ────────────────────────────────────────────────────────
 
 const t = std.testing;
@@ -139,6 +192,34 @@ test "web commands: no key belongs to two of them" {
             try t.expect(!std.ascii.eqlIgnoreCase(ka, kb));
         };
     };
+}
+
+test "web commands: every one is in the menu or on a button, once" {
+    var seen: [COMMAND_COUNT]u8 = @splat(0);
+    for (ON_BUTTONS) |cmd| seen[@intFromEnum(cmd)] += 1;
+    for (MENU) |section| {
+        try t.expect((section.submenu == null) == (section.icon.len == 0));
+        for (section.rows) |cmd| seen[@intFromEnum(cmd)] += 1;
+    }
+    for (seen, 0..) |n, i| {
+        errdefer std.debug.print("{s}: {d} times\n", .{ @tagName(@as(Command, @enumFromInt(i))), n });
+        try t.expectEqual(@as(u8, 1), n);
+    }
+}
+
+test "web commands: the menu's top level stays short" {
+    for ([_]Place{ .browser, .terminal }) |place| {
+        var rows: usize = 0;
+        for (MENU) |section| {
+            if (section.submenu != null) {
+                rows += 1;
+            } else for (section.rows) |cmd| {
+                rows += @intFromBool(belongs(cmd, place));
+            }
+        }
+        // Preferences and Help come after these.
+        try t.expect(rows <= 12);
+    }
 }
 
 test "web commands: a terminal window keeps the keys for a window and a private tab" {

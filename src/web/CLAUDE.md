@@ -44,6 +44,20 @@ they were. Add a new method next to its feature, then alias it in
 `test-web` root); `dist/test-test-roots.sh` classifies `web/cefhost/*`
 as CEF-only.
 
+## A verb of a page is a command
+
+`commands.zig` here is the GTK-free list: every command's name, icon and
+keys, and the main menu made of them. `ui/webface/commands.zig` runs one
+and says whether it can act. The main menu, the page's context menu, the
+key handlers, the toolbar's tooltips and the Keyboard Shortcuts window
+all read that list: add a verb there, never a row or a key of its own.
+Tests check that every command is in the menu or on a button, that no two
+share a key, and that the menu's top level stays short.
+
+The window's key table goes first (`WindowKeys.claim`): a key the user
+gave to a window action is that action's over a page too. The one default
+that gives way is in `shadowed`.
+
 ## Startup order is not negotiable
 
 `main.zig` does these in this exact order, and each step exists because
@@ -564,8 +578,9 @@ H.264/AAC) while the distro build enables them.
   The feature is inert until `filter_list` is configured, so an
   unconfigured user runs none of it. The user edits the list in the
   Filter Lists manager (`src/ui/webfilters.zig`, verb
-  `web_filter_lists`: window menu > Browser, pane menu, page menu,
-  palette), which applies the change like Preferences and writes
+  `web_filter_lists`: window menu > Browser, a page's main menu >
+  Tools and its context menu, pane menu, palette), which applies the
+  change like Preferences and writes
   config.conf; `filtersub.withAdded/withRemoved` refuse invalid and
   duplicate urls. smoke-e2e `WEB_MANAGERS` drives it from the palette.
 - **User content (0xC0 block, capability "userscripts")** is REPLACE-ALL:

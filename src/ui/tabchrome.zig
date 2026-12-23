@@ -199,6 +199,27 @@ pub fn iconTexture64(px: *const [64 * 64 * 4]u8) ?*c.GdkTexture {
     return c.gdk_memory_texture_new(64, 64, c.GDK_MEMORY_R8G8B8A8, bytes, 64 * 4);
 }
 
+/// A filled disc of `rgb`, for an icon of 16 pixels: drawn 4x too large
+/// with a soft rim, because a raw circle of that size renders visibly
+/// jagged. Caller unrefs.
+pub fn colorDisc(rgb: [3]u8) ?*c.GdkTexture {
+    const S = 64;
+    const ctr = (@as(f32, S) - 1.0) / 2.0;
+    var px: [S * S * 4]u8 = undefined;
+    for (0..S) |yy| {
+        for (0..S) |xx| {
+            const dx = @as(f32, @floatFromInt(xx)) - ctr;
+            const dy = @as(f32, @floatFromInt(yy)) - ctr;
+            const r = @sqrt(dx * dx + dy * dy);
+            const cov = std.math.clamp(28.0 - r + 0.5, 0.0, 1.0);
+            const o = (yy * S + xx) * 4;
+            px[o..][0..3].* = rgb;
+            px[o + 3] = @intFromFloat(255.0 * cov);
+        }
+    }
+    return iconTexture64(&px);
+}
+
 /// Set or clear a tab's colour: a round swatch as the
 /// page icon, plus the packed value on the GObject so layout
 /// save and `cli list` can read it back. Marker bit 1<<24
@@ -206,25 +227,7 @@ pub fn iconTexture64(px: *const [64 * 64 * 4]u8) ?*c.GdkTexture {
 pub fn setTabColor(self: *Window, page: *c.AdwTabPage, rgb: ?[3]u8) void {
     _ = self;
     if (rgb) |col| {
-        // 4× supersampled disc with a soft rim, like the progress
-        // ring — a raw 16px circle renders visibly jagged.
-        const S = 64;
-        const ctr = (@as(f32, S) - 1.0) / 2.0;
-        var px: [S * S * 4]u8 = undefined;
-        for (0..S) |yy| {
-            for (0..S) |xx| {
-                const dx = @as(f32, @floatFromInt(xx)) - ctr;
-                const dy = @as(f32, @floatFromInt(yy)) - ctr;
-                const r = @sqrt(dx * dx + dy * dy);
-                const cov = std.math.clamp(28.0 - r + 0.5, 0.0, 1.0);
-                const o = (yy * S + xx) * 4;
-                px[o + 0] = col[0];
-                px[o + 1] = col[1];
-                px[o + 2] = col[2];
-                px[o + 3] = @intFromFloat(255.0 * cov);
-            }
-        }
-        const tex = iconTexture64(&px) orelse return;
+        const tex = colorDisc(col) orelse return;
         c.adw_tab_page_set_icon(page, @ptrCast(@alignCast(tex)));
         c.g_object_unref(tex);
         const packed_val: usize = (1 << 24) |

@@ -1,42 +1,37 @@
 //! The face's menus: the page context menu (with the clipboard verbs it
-//! offers) and the toolbar hamburger. Split out of `webface.zig`; the `WebFace` methods are free functions
-//! taking `*WebFace`, re-exported from `WebFace` by name.
+//! offers) and the toolbar's main menu. Split out of `webface.zig`; the
+//! `WebFace` methods are free functions taking `*WebFace`, re-exported
+//! from `WebFace` by name. The rows that act on the page as a whole are
+//! commands (`commands.zig`).
 
 const std = @import("std");
-const Action = @import("../action.zig").Action;
 const appmenu = @import("../appmenu.zig");
 const c = @import("../../c.zig").c;
 const cast = @import("../../util/cast.zig");
 const classicmenu = @import("../browser/classicmenu.zig");
 const clipboard = @import("../clipboard.zig");
+const cmds = @import("../../web/commands.zig");
+const commands = @import("commands.zig");
 const proto = @import("../../web/protocol.zig");
 const suggest = @import("../../util/suggest.zig");
-const webhistory = @import("../webhistory.zig");
-const webroute = @import("../../web/route.zig");
-const webstore = @import("../webstore.zig");
-const webuserscripts = @import("../webuserscripts.zig");
+const tabchrome = @import("../tabchrome.zig");
 const host_mod = @import("../webface.zig");
 const PasteCtx = host_mod.PasteCtx;
 const WebFace = host_mod.WebFace;
+const containerForHost = host_mod.containerForHost;
 const containers = host_mod.containers;
 const hostOfUrl = host_mod.hostOfUrl;
-const onMenuReader = WebFace.onMenuReader;
-const onMenuTorTab = WebFace.onMenuTorTab;
 const onWebPasteRead = host_mod.onWebPasteRead;
 const searchTemplate = host_mod.searchTemplate;
 const setSiteContainer = host_mod.setSiteContainer;
 
 // ---- context menu ----------------------------------------------
 
-/// Per-popup state for the context menu's rows; owned by the menu
-/// Root (freed when the popover dies), never by the rows.
+/// What a menu's rows act on; owned by the menu Root (freed when the
+/// popover dies), never by the rows.
 pub const MenuCtx = struct {
     allocator: std.mem.Allocator,
     face: *WebFace,
-    /// The root the rows live in, so custom (non-classicmenu)
-    /// widgets can pop the menu down before acting.
-    root: ?*classicmenu.Root = null,
-    page: ?[]u8 = null,
     link: ?[]u8 = null,
     image: ?[]u8 = null,
     sel: ?[]u8 = null,
@@ -44,7 +39,6 @@ pub const MenuCtx = struct {
 
 pub fn freeMenuCtx(user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
-    if (ctx.page) |p| ctx.allocator.free(p);
     if (ctx.link) |l| ctx.allocator.free(l);
     if (ctx.image) |i| ctx.allocator.free(i);
     if (ctx.sel) |s| ctx.allocator.free(s);
@@ -66,8 +60,7 @@ pub fn onContextMenu(self: *WebFace, ev: proto.EvContextMenu) void {
         root.destroy();
         return;
     };
-    ctx.* = .{ .allocator = self.allocator, .face = self, .root = root };
-    if (self.url) |u| ctx.page = self.allocator.dupe(u8, u) catch null;
+    ctx.* = .{ .allocator = self.allocator, .face = self };
     if (ev.flags & proto.ctx_flag_link != 0 and ev.link_url.len != 0)
         ctx.link = self.allocator.dupe(u8, ev.link_url) catch null;
     if (ev.flags & proto.ctx_flag_image != 0 and ev.src_url.len != 0)
@@ -82,7 +75,7 @@ pub fn onContextMenu(self: *WebFace, ev: proto.EvContextMenu) void {
         // Plain page: Firefox's icon-only navigation strip up top.
         // A targeted menu (link / image / selection) instead LEADS
         // with what was clicked, exactly like Firefox.
-        m.custom(self.buildNavStrip(ctx));
+        m.custom(buildNavStrip(self, root));
     }
     if (ctx.link != null) {
         const links = m.section();
@@ -114,165 +107,103 @@ pub fn onContextMenu(self: *WebFace, ev: proto.EvContextMenu) void {
         )) |l| l.ptr else |_| "Search the Web for Selection";
         seln.itemIcon(label, .{ .name = "edit-find-symbolic" }, &onMenuSearchSelection, ctx);
     }
-    const page = m.section();
-    page.check("Reader View", self.reader_active, &onMenuReader, ctx);
-    page.itemIconEnabled("Copy Page URL", .none, ctx.page != null, &onMenuCopyUrl, ctx);
-    page.checkEnabled(
-        "Bookmark This Page",
-        self.bookmark_id != 0,
-        ctx.page != null,
-        &onMenuBookmark,
-        ctx,
-    );
-    // Per-site popup override. Only offered once the page has an
-    // origin to attach it to (about:blank has none).
-    page.checkEnabled(
-        "Allow Popups on This Site",
-        self.site_popup == .allow,
-        self.nav_origin != null,
-        &onMenuAllowPopups,
-        ctx,
-    );
-
-    const store_section = m.section();
-    store_section.itemIcon("History", .{ .name = "document-open-recent-symbolic" }, &onMenuHistory, ctx);
-    store_section.itemIcon("Bookmarks", .{ .name = "sketerm-starred-symbolic" }, &onMenuBookmarks, ctx);
-    store_section.itemIcon("Userscripts…", .{ .name = "application-x-addon-symbolic" }, &onMenuUserscripts, ctx);
-    store_section.itemIcon("Filter Lists…", .{ .name = "security-high-symbolic" }, &onMenuFilterLists, ctx);
-    // A style needs a site to be scoped to; about:blank has none.
-    store_section.itemIconEnabled(
-        "Edit Site Style…",
-        .{ .name = "applications-graphics-symbolic" },
-        self.nav_origin != null,
-        &onMenuSiteStyle,
-        ctx,
-    );
-    self.appendToolRows(m, ctx);
-
-    // Container / identity actions.
-    const tabs = m.section();
-    tabs.itemIcon("New Incognito Web Tab", .{ .name = "view-private-symbolic" }, &onMenuIncognito, ctx);
-    const cl = self.cl;
-    tabs.itemIconEnabled(
-        if (cl.isRemote()) "Extensions (local browsers only)" else "Extensions...",
-        .{ .name = "application-x-addon-symbolic" },
-        cl.has(.webext) and !cl.isRemote(),
-        &onMenuExtensions,
-        ctx,
-    );
-    self.appendContainerRows(root, tabs, ctx);
+    for (CONTEXT) |section| {
+        _ = m.section();
+        for (section) |cmd| commands.addRow(m, self, cmd);
+    }
+    if (hasContainers()) addContainerTabs(self, m.submenuIcon("New Tab in Container", CONTAINER_ICON));
+    commands.addRow(m, self, .containers);
+    if (keptContainers(self)) addAlwaysOpen(self, m.submenuIcon("Always Open This Site In", CONTAINER_ICON), .bare);
 
     const x: f64 = @floatFromInt(ev.x + @as(i32, self.snap_dx));
     const y: f64 = @floatFromInt(ev.y + @as(i32, self.snap_dy));
     _ = root.popup(self.view_area, x, y);
 }
 
-pub const ContainerRowCtx = struct {
+/// What the page's own menu has after what was clicked.
+const CONTEXT = [_][]const cmds.Command{
+    &.{ .reader, .copy_address, .bookmark, .allow_popups },
+    &.{ .history, .bookmarks, .userscripts, .filter_lists, .site_style },
+    &.{ .print, .devtools, .fill_password },
+    &.{ .new_incognito_tab, .extensions },
+};
+
+// ---- containers --------------------------------------------------
+
+const CONTAINER_ICON: classicmenu.Icon = .{ .name = "system-users-symbolic" };
+
+const ContainerRowCtx = struct {
     allocator: std.mem.Allocator,
     face: *WebFace,
     container: u32,
+
+    fn make(m: classicmenu.Menu, face: *WebFace, container: u32) ?*ContainerRowCtx {
+        const ctx = face.allocator.create(ContainerRowCtx) catch return null;
+        ctx.* = .{ .allocator = face.allocator, .face = face, .container = container };
+        m.root.own(cast.destroyCtx(ContainerRowCtx), @ptrCast(ctx));
+        return ctx;
+    }
 };
 
-pub fn freeContainerRowCtx(user: ?*anyopaque) callconv(.c) void {
+fn hasContainers() bool {
+    return containers().len > 0;
+}
+
+/// Whether there is a container this page's site can be tied to.
+fn keptContainers(self: *WebFace) bool {
+    if (siteHost(self) == null) return false;
+    for (containers()) |*ctn| if (!ctn.ephemeral) return true;
+    return false;
+}
+
+fn siteHost(self: *WebFace) ?[]const u8 {
+    return hostOfUrl(self.url orelse return null);
+}
+
+/// A new tab in each container, which its colour tells apart like the
+/// tabs themselves. An incognito tab is one too: its row opens another
+/// tab with the same cookies.
+fn addContainerTabs(self: *WebFace, m: classicmenu.Menu) void {
+    for (containers()) |*ctn| {
+        const ctx = ContainerRowCtx.make(m, self, ctn.id) orelse continue;
+        var buf: [128]u8 = undefined;
+        const disc = if (ctn.ephemeral) null else tabchrome.colorDisc(ctn.color);
+        defer if (disc) |d| c.g_object_unref(d);
+        const icon: classicmenu.Icon = if (disc) |d| .{ .gicon = @ptrCast(@alignCast(d)) } else .{ .name = "view-private-symbolic" };
+        m.itemIcon(classicmenu.escapeLabel(ctn.name, &buf), icon, &onOpenInContainer, @ptrCast(ctx));
+    }
+}
+
+fn onOpenInContainer(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(ContainerRowCtx, user);
-    ctx.allocator.destroy(ctx);
+    const win = ctx.face.ownerWindow() orelse return;
+    win.newWebTabInContainer(ctx.container, null) catch |err| @import("../window.zig").logActionError("open_in_container", err);
 }
 
-/// Whether `action` has something to act on in this page now: the
-/// page's menus and the pane that shows it both ask here.
-pub fn canAct(self: *const WebFace, action: Action) bool {
-    const route = webroute.Choice.fromKind(self.routeSpec().kind);
-    return switch (action) {
-        .copy_selection, .paste_clipboard => self.view_live and self.cl.has(.clipboard),
-        .font_reset => self.zoom_x100 != 0,
-        .web_hints => self.view_live,
-        .web_reader => self.view_live or self.reader_active,
-        .web_devtools => self.devToolsRefusal() == null,
-        .web_print_pdf => self.canPrintPdf(),
-        .web_fill_password => self.view_live and self.url != null,
-        // An inspector and an assistant's page cannot move.
-        .web_route_menu => !self.attached,
-        .web_route_direct => !self.attached and route != .direct,
-        .web_route_tor => !self.attached and route != .tor,
-        else => true,
-    };
-}
-
-/// The tools section both menus share, judged against the tab's OWN
-/// helper. A helper too old for a verb greys the row out rather than
-/// hiding it: what a browser pane CAN do stays visible.
-pub fn appendToolRows(self: *WebFace, m: classicmenu.Menu, ctx: *MenuCtx) void {
-    const tools = m.section();
-    tools.itemIconEnabled("Print to PDF…", .{ .name = "document-print-symbolic" }, self.canAct(.web_print_pdf), &onMenuPrintPdf, ctx);
-    tools.itemIconEnabled("Open DevTools", .{ .name = "applications-engineering-symbolic" }, self.canAct(.web_devtools), &onMenuDevTools, ctx);
-    tools.itemIconEnabled("Fill Password…", .{ .name = "dialog-password-symbolic" }, self.canAct(.web_fill_password), &onMenuFillPassword, ctx);
-}
-
-/// The container rows both menus share: a new tab in a container,
-/// the manager, and "always open this site in X" for the page in
-/// front of the user. The site rule is keyed on the HOST, re-derived
-/// at click time from the face's current address, so no row owns a
-/// string.
-pub fn appendContainerRows(self: *WebFace, root: *classicmenu.Root, tabs: classicmenu.Menu, ctx: *MenuCtx) void {
-    if (containers().len != 0) {
-        const cont = tabs.submenu("New Tab in Container");
-        for (containers()) |*ctn| {
-            const rc = self.allocator.create(ContainerRowCtx) catch continue;
-            rc.* = .{ .allocator = self.allocator, .face = self, .container = ctn.id };
-            root.own(freeContainerRowCtx, rc);
-            var lbuf: [128]u8 = undefined;
-            cont.item(classicmenu.escapeLabel(ctn.name, &lbuf), &onMenuOpenInContainer, rc);
-        }
-    }
-    tabs.itemIcon("Containers…", .{ .name = "system-users-symbolic" }, &onMenuContainers, ctx);
-    if (self.url == null or containers().len == 0) return;
-    const asg = tabs.submenu("Always Open This Site In");
-    if (self.allocator.create(ContainerRowCtx) catch null) |rc| {
-        rc.* = .{ .allocator = self.allocator, .face = self, .container = 0 };
-        root.own(freeContainerRowCtx, rc);
-        asg.item("No container", &onMenuAssignSite, rc);
-    }
+/// A row for each container this page's site can always open in, with a
+/// mark on the one it has. The rule is about the HOST, and about tabs
+/// opened from now on (`containerForUrl`).
+fn addAlwaysOpen(self: *WebFace, m: classicmenu.Menu, names: enum { bare, in_a_sentence }) void {
+    const assigned = containerForHost(siteHost(self) orelse return);
     for (containers()) |*ctn| {
         if (ctn.ephemeral) continue;
-        const rc = self.allocator.create(ContainerRowCtx) catch continue;
-        rc.* = .{ .allocator = self.allocator, .face = self, .container = ctn.id };
-        root.own(freeContainerRowCtx, rc);
-        var abuf: [128]u8 = undefined;
-        asg.item(classicmenu.escapeLabel(ctn.name, &abuf), &onMenuAssignSite, rc);
+        const ctx = ContainerRowCtx.make(m, self, ctn.id) orelse continue;
+        var name_buf: [128]u8 = undefined;
+        const name = classicmenu.escapeLabel(ctn.name, &name_buf);
+        var buf: [160]u8 = undefined;
+        const text = if (names == .bare) name else (std.fmt.bufPrintSentinel(&buf, "Always Open in {s}", .{std.mem.span(name)}, 0) catch continue).ptr;
+        m.check(text, ctn.id == assigned, &onAlwaysOpen, @ptrCast(ctx));
     }
 }
 
-pub fn onMenuIncognito(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const win = cast.userData(MenuCtx, user).face.ownerWindow() orelse return;
-    win.newIncognitoWebTab() catch |err| @import("../window.zig").logActionError("new_incognito_web_tab", err);
+/// Choosing the container the site has already takes the rule away.
+fn onAlwaysOpen(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(ContainerRowCtx, user);
+    const host = siteHost(ctx.face) orelse return;
+    setSiteContainer(ctx.face.allocator, host, if (containerForHost(host) == ctx.container) 0 else ctx.container);
 }
 
-pub fn onMenuContainers(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const win = cast.userData(MenuCtx, user).face.ownerWindow() orelse return;
-    @import("../webcontainers.zig").openManager(win);
-}
-
-/// Bind (or with container 0, unbind) this page's HOST to a
-/// container. Existing tabs are left where they are; the rule
-/// governs what opens next — see `containerForUrl`.
-pub fn onMenuAssignSite(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const rc = cast.userData(ContainerRowCtx, user);
-    const u = rc.face.url orelse return;
-    const host = hostOfUrl(u) orelse return;
-    setSiteContainer(rc.face.allocator, host, rc.container);
-}
-
-pub fn onMenuExtensions(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const face = cast.userData(MenuCtx, user).face;
-    const win = face.ownerWindow() orelse return;
-    @import("../window.zig").dispatchAction(win, .web_extensions);
-}
-
-pub fn onMenuOpenInContainer(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const rc = cast.userData(ContainerRowCtx, user);
-    const win = rc.face.ownerWindow() orelse return;
-    win.newWebTabInContainer(rc.container, null) catch |err| @import("../window.zig").logActionError("open_in_container", err);
-}
+// ---- clipboard ---------------------------------------------------
 
 pub fn copyText(self: *WebFace, text: []const u8) void {
     if (self.widgets_dead) return;
@@ -325,71 +256,58 @@ pub fn copyToClipboard(self: *WebFace, cut: bool) bool {
 /// Firefox's icon-only Back / Forward / Reload strip: the plain
 /// page menu's first row. Custom widget (classicmenu rows are
 /// label rows), so its buttons pop the menu down themselves.
-pub fn buildNavStrip(self: *WebFace, ctx: *MenuCtx) *c.GtkWidget {
-    const row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0);
+fn buildNavStrip(self: *WebFace, root: *classicmenu.Root) *c.GtkWidget {
+    const row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0).?;
     c.gtk_box_set_homogeneous(@ptrCast(row), 1);
     c.gtk_widget_set_margin_top(row, 2);
     c.gtk_widget_set_margin_bottom(row, 2);
-    const specs = [_]struct {
-        icon: [*:0]const u8,
-        tip: [*:0]const u8,
-        enabled: bool,
-        cb: *const fn (?*c.GtkButton, ?*anyopaque) callconv(.c) void,
-    }{
-        .{ .icon = "go-previous-symbolic", .tip = "Back", .enabled = self.can_back, .cb = &onNavStripBack },
-        .{ .icon = "go-next-symbolic", .tip = "Forward", .enabled = self.can_fwd, .cb = &onNavStripForward },
-        .{ .icon = "view-refresh-symbolic", .tip = "Reload", .enabled = true, .cb = &onNavStripReload },
-    };
-    for (specs) |s| {
-        const btn = c.gtk_button_new_from_icon_name(s.icon);
+    for ([_]cmds.Command{ .back, .forward, .reload }) |cmd| {
+        const ctx = self.allocator.create(NavCtx) catch continue;
+        ctx.* = .{ .allocator = self.allocator, .face = self, .root = root, .cmd = cmd };
+        root.own(cast.destroyCtx(NavCtx), @ptrCast(ctx));
+        const btn = c.gtk_button_new_from_icon_name(cmds.info(cmd).icon.ptr);
         c.gtk_button_set_has_frame(@ptrCast(btn), 0);
         c.gtk_widget_add_css_class(btn, "flat");
         c.gtk_widget_set_hexpand(btn, 1);
-        c.gtk_widget_set_tooltip_text(btn, s.tip);
-        c.gtk_widget_set_sensitive(btn, @intFromBool(s.enabled));
-        _ = c.g_signal_connect_data(btn, "clicked", @ptrCast(s.cb), @ptrCast(ctx), null, c.G_CONNECT_DEFAULT);
+        var buf: [96]u8 = undefined;
+        c.gtk_widget_set_tooltip_text(btn, commands.tip(self, &buf, cmd, cmds.label(cmd)).ptr);
+        c.gtk_widget_set_sensitive(btn, @intFromBool(commands.available(self, cmd)));
+        _ = c.g_signal_connect_data(btn, "clicked", @ptrCast(&onNavStrip), @ptrCast(ctx), null, c.G_CONNECT_DEFAULT);
         c.gtk_box_append(@ptrCast(row), btn);
     }
-    return row.?;
+    return row;
 }
 
-pub fn navStripFire(user: ?*anyopaque, action: proto.NavAct) void {
-    const ctx = cast.userData(MenuCtx, user);
+const NavCtx = struct {
+    allocator: std.mem.Allocator,
+    face: *WebFace,
+    root: *classicmenu.Root,
+    cmd: cmds.Command,
+};
+
+fn onNavStrip(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(NavCtx, user);
     // Close first, like every classicmenu row does.
-    if (ctx.root) |r| {
-        if (r.pop) |pop| c.gtk_popover_popdown(@ptrCast(pop));
-    }
-    ctx.face.navAction(action);
+    if (ctx.root.pop) |pop| c.gtk_popover_popdown(@ptrCast(pop));
+    commands.run(ctx.face, ctx.cmd);
 }
 
-pub fn onNavStripBack(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    navStripFire(user, .back);
-}
-
-pub fn onNavStripForward(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    navStripFire(user, .forward);
-}
-
-pub fn onNavStripReload(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    navStripFire(user, .reload);
-}
-
-pub fn onMenuOpenImage(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+fn onMenuOpenImage(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     if (ctx.image) |u| ctx.face.openInNewTab(u);
 }
 
-pub fn onMenuCopyImage(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+fn onMenuCopyImage(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     if (ctx.image) |u| ctx.face.copyText(u);
 }
 
-pub fn onMenuCopySelection(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+fn onMenuCopySelection(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     if (ctx.sel) |s| ctx.face.copyText(s);
 }
 
-pub fn onMenuSearchSelection(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+fn onMenuSearchSelection(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     const sel = ctx.sel orelse return;
     var buf: [2048]u8 = undefined;
@@ -397,238 +315,58 @@ pub fn onMenuSearchSelection(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) voi
     ctx.face.openInNewTab(url);
 }
 
-pub fn onMenuBack(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.navAction(.back);
-}
-
-pub fn onMenuForward(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.navAction(.forward);
-}
-
-pub fn onMenuReload(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.navAction(.reload);
-}
-
-pub fn onMenuCopyUrl(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const ctx = cast.userData(MenuCtx, user);
-    if (ctx.page) |p| ctx.face.copyText(p);
-}
-
-pub fn onMenuCopyLink(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+fn onMenuCopyLink(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     if (ctx.link) |l| ctx.face.copyText(l);
 }
 
-pub fn onMenuOpenLink(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+fn onMenuOpenLink(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     const link = ctx.link orelse return;
     ctx.face.openInNewTab(link);
 }
 
-pub fn onMenuBookmark(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.toggleBookmark();
-}
-
-/// Store (or clear) this origin's popup override and apply it at
-/// once, so the next popup from the page obeys without a reload.
-pub fn onMenuAllowPopups(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const face = cast.userData(MenuCtx, user).face;
-    if (face.nav_origin == null) return;
-    face.site_popup = if (face.site_popup == .allow) .inherit else .allow;
-    face.pushPopupPolicy();
-    if (face.storeOrigin()) |origin|
-        webstore.siteSetPopup(face.allocator, origin, if (face.site_popup == .allow) "allow" else "");
-}
-
-pub fn onMenuHistory(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const face = cast.userData(MenuCtx, user).face;
-    const win = face.ownerWindow() orelse return;
-    webhistory.openHistory(win, face.pane);
-}
-
-pub fn onMenuBookmarks(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const face = cast.userData(MenuCtx, user).face;
-    const win = face.ownerWindow() orelse return;
-    webhistory.openBookmarks(win, face.pane);
-}
-
-pub fn onMenuUserscripts(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const face = cast.userData(MenuCtx, user).face;
-    const win = face.ownerWindow() orelse return;
-    @import("../window.zig").dispatchAction(win, .web_userscripts);
-}
-
-pub fn onMenuFilterLists(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const face = cast.userData(MenuCtx, user).face;
-    const win = face.ownerWindow() orelse return;
-    @import("../window.zig").dispatchAction(win, .web_filter_lists);
-}
-
-pub fn onMenuSiteStyle(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const face = cast.userData(MenuCtx, user).face;
-    const win = face.ownerWindow() orelse return;
-    const origin = face.nav_origin orelse return;
-    // The style is keyed by HOST: strip the origin's scheme and
-    // any port, so http/https share one style per site.
-    var host = origin;
-    if (std.mem.indexOf(u8, host, "://")) |i| host = host[i + 3 ..];
-    if (std.mem.lastIndexOfScalar(u8, host, ':')) |ci| host = host[0..ci];
-    if (host.len == 0) return;
-    webuserscripts.openSiteStyle(win, host);
-}
-
-pub fn onMenuDevTools(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.openDevTools();
-}
-
-pub fn onMenuPrintPdf(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.printToPdf();
-}
-
-pub fn onMenuFillPassword(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.fillPassword();
-}
-
-// ---- toolbar hamburger -------------------------------------------
+// ---- main menu ---------------------------------------------------
 
 pub fn onBurger(btn: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(WebFace, user).showBurgerMenu(btn);
+    showBurgerMenu(cast.userData(WebFace, user), btn);
 }
 
-/// The toolbar's primary menu: every verb this face already has,
-/// gathered in one place.
-///
-/// It shares the page context menu's handlers (and its `MenuCtx`)
-/// rather than repeating them — the difference between the two
-/// menus is which rows they list, never what a row does. Link rows
-/// are absent here: a toolbar click has no hit test behind it.
+/// The toolbar's main menu: the browser's commands as `cmds.MENU` groups
+/// them, and the end every main menu has.
 pub fn showBurgerMenu(self: *WebFace, anchor: *c.GtkWidget) void {
-    if (self.widgets_dead) return;
+    const win = self.ownerWindow() orelse return;
     const root = classicmenu.Root.create(self.allocator) orelse return;
-    const ctx = self.allocator.create(MenuCtx) catch {
-        root.destroy();
-        return;
-    };
-    ctx.* = .{ .allocator = self.allocator, .face = self };
-    if (self.url) |u| ctx.page = self.allocator.dupe(u8, u) catch null;
-    root.own(freeMenuCtx, ctx);
-
+    root.focus_home = .{ .cb = &focusPage, .ctx = @ptrCast(self) };
     const m = root.top();
-    m.itemIconEnabled("Back", .{ .name = "go-previous-symbolic" }, self.can_back, &onMenuBack, ctx);
-    m.itemIconEnabled("Forward", .{ .name = "go-next-symbolic" }, self.can_fwd, &onMenuForward, ctx);
-    m.itemIcon("Reload", .{ .name = "view-refresh-symbolic" }, &onMenuReload, ctx);
+    for (cmds.MENU) |section| addSection(self, if (section.joined) m else m.section(), section);
+    // In a terminal window the last section has the shell's row already.
+    appmenu.appendTail(m, self.allocator, @ptrCast(@alignCast(win.app_window)), .web, .{
+        .bindings = win.bindings.items,
+        .open = &onPreferences,
+        .ctx = @ptrCast(self),
+    });
+    _ = appmenu.popupUnder(root, anchor);
+}
 
-    const view = m.section();
-    view.itemIcon("Find in Page…", .{ .name = "edit-find-symbolic" }, &onMenuFind, ctx);
-    view.itemIcon("Zoom In", .{ .name = "zoom-in-symbolic" }, &onMenuZoomIn, ctx);
-    view.itemIcon("Zoom Out", .{ .name = "zoom-out-symbolic" }, &onMenuZoomOut, ctx);
-    view.itemIconEnabled("Reset Zoom", .{ .name = "zoom-original-symbolic" }, self.canAct(.font_reset), &onMenuZoomReset, ctx);
-    view.check("Reader View", self.reader_active, &onMenuReader, ctx);
-
-    const page = m.section();
-    page.itemIconEnabled("Copy Page URL", .none, ctx.page != null, &onMenuCopyUrl, ctx);
-    page.checkEnabled("Bookmark This Page", self.bookmark_id != 0, ctx.page != null, &onMenuBookmark, ctx);
-    page.checkEnabled(
-        "Allow Popups on This Site",
-        self.site_popup == .allow,
-        self.nav_origin != null,
-        &onMenuAllowPopups,
-        ctx,
-    );
-
-    const store_section = m.section();
-    store_section.itemIcon("History", .{ .name = "document-open-recent-symbolic" }, &onMenuHistory, ctx);
-    store_section.itemIcon("Bookmarks", .{ .name = "sketerm-starred-symbolic" }, &onMenuBookmarks, ctx);
-    // The strip shows itself when a download starts; this row is
-    // how it comes BACK after being dismissed, so it is dead
-    // weight while this face has downloaded nothing.
-    store_section.checkEnabled(
-        "Downloads",
-        self.downloads.items.len != 0 and c.gtk_widget_get_visible(self.dl_strip) != 0,
-        self.downloads.items.len != 0,
-        &onMenuDownloads,
-        ctx,
-    );
-
-    self.appendToolRows(m, ctx);
-
-    const tabs = m.section();
-    tabs.itemIcon("New Incognito Web Tab", .{ .name = "view-private-symbolic" }, &onMenuIncognito, ctx);
-    tabs.itemIcon("New Tor Web Tab", .{ .name = webroute.Choice.tor.icon() }, &onMenuTorTab, ctx);
-    // The current tab's route, as a submenu of the same rows the
-    // toolbar's route button offers.
-    {
-        const current = webroute.Choice.fromKind(self.routeSpec().kind);
-        var rbuf: [64]u8 = undefined;
-        var sbuf: [webroute.HOST_LABEL_MAX + 8]u8 = undefined;
-        const rlabel = std.fmt.bufPrintSentinel(&rbuf, "Route: {s}", .{self.routeSpec().shortLabel(&sbuf)}, 0) catch "Route";
-        const rm = tabs.submenuIcon(rlabel.ptr, .{ .name = self.routeSpec().kind.icon() });
-        self.appendRouteRows(root, rm, current);
+fn addSection(self: *WebFace, m: classicmenu.Menu, section: cmds.Section) void {
+    const tabs = section.each_container == .new_tab;
+    // Without any container that submenu would have one row.
+    const name = if (tabs and !hasContainers()) null else section.submenu;
+    const into = if (name) |n| m.submenuIcon(n.ptr, .{ .name = section.icon.ptr }) else m;
+    if (tabs and hasContainers()) {
+        addContainerTabs(self, into);
+        _ = into.section();
     }
-    self.appendContainerRows(root, tabs, ctx);
-    var shell_buf: [96]u8 = undefined;
-    tabs.itemIconEnabled(
-        self.shellRowLabel(&shell_buf),
-        .{ .name = "sketerm-terminal-symbolic" },
-        self.pane != null,
-        &onMenuShell,
-        ctx,
-    );
-
-    appmenu.appendHelp(
-        m,
-        self.allocator,
-        if (self.ownerWindow()) |w| @ptrCast(@alignCast(w.app_window)) else null,
-        .web,
-    );
-
-    _ = root.popup(
-        anchor,
-        @floatFromInt(@divTrunc(c.gtk_widget_get_width(anchor), 2)),
-        @floatFromInt(c.gtk_widget_get_height(anchor)),
-    );
+    for (section.rows) |cmd| commands.addRow(into, self, cmd);
+    if (section.each_container == .always_open and keptContainers(self)) addAlwaysOpen(self, into.section(), .in_a_sentence);
 }
 
-pub fn onMenuFind(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.openFind();
+fn focusPage(ctx: ?*anyopaque) void {
+    cast.userData(WebFace, ctx).focusFace();
 }
 
-pub fn onMenuZoomIn(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.zoomStep(1);
-}
-
-pub fn onMenuZoomOut(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.zoomStep(-1);
-}
-
-pub fn onMenuZoomReset(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.zoomReset();
-}
-
-pub fn onMenuDownloads(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    const face = cast.userData(MenuCtx, user).face;
-    if (face.widgets_dead) return;
-    const on = c.gtk_widget_get_visible(face.dl_strip) != 0;
-    c.gtk_widget_set_visible(face.dl_strip, if (on) 0 else 1);
-}
-
-pub fn onMenuShell(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.showShell();
-}
-
-/// The menu row's text for "show the shell", carrying the chord the
-/// pane's binding table has for `toggle_web_face` when one is bound
-/// (there is no default), so the row teaches the shortcut.
-pub fn shellRowLabel(self: *WebFace, buf: []u8) [*:0]const u8 {
-    const base = "Show This Pane's Shell";
-    const pane = self.pane orelse return base;
-    const ictx = pane.input_ctx orelse return base;
-    for (ictx.bindings) |b| {
-        if (b.action != .toggle_web_face or b.keyval == 0) continue;
-        const raw = c.gtk_accelerator_get_label(b.keyval, b.mods) orelse return base;
-        defer c.g_free(raw);
-        const label = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
-        return (std.fmt.bufPrintSentinel(buf, "{s} ({s})", .{ base, label }, 0) catch return base).ptr;
-    }
-    return base;
+fn onPreferences(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const win = cast.userData(WebFace, user).ownerWindow() orelse return;
+    win.openPrefsAt(.browser);
 }

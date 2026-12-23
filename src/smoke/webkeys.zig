@@ -4,11 +4,12 @@
 //! In a window of `sketerm web`: the reload keys load the page again,
 //! Ctrl+= and Ctrl+0 are the page's zoom, Ctrl+L and F6 reach the address
 //! bar, from where the page's keys work too (Ctrl+Shift+T is one a
-//! GtkText keeps for itself), Ctrl+W closes one page, Ctrl+Tab goes
-//! through the pages in the tree sidebar and on to the window's next tab,
-//! and Ctrl+Shift+N and Ctrl+N open an incognito tab and a window. In a
-//! terminal window Ctrl+Shift+R reloads where it would split a terminal,
-//! and Ctrl+W on the only page leaves no shell nobody asked for.
+//! GtkText keeps for itself), Ctrl+W closes one page, the main menu has
+//! the keyboard once a click opened it, Ctrl+Tab goes through the pages in
+//! the tree sidebar and on to the window's next tab, and Ctrl+Shift+N and
+//! Ctrl+N open an incognito tab and a window. In a terminal window
+//! Ctrl+Shift+R reloads where it would split a terminal, and Ctrl+W on the
+//! only page leaves no shell nobody asked for.
 
 const std = @import("std");
 const appdrive = @import("../ipc/appdrive.zig");
@@ -111,6 +112,52 @@ const Rig = struct {
         return self.wait(n, path, before.load_seq + 1) != null;
     }
 
+    /// Click the last button of the page's toolbar, and wait for the menu
+    /// below it.
+    fn openMenu(self: *Rig) bool {
+        // The page answers before its window has painted it.
+        const painted = clock.nowMs() + WAIT_MS;
+        const at = while (true) {
+            if (self.menuButton()) |at| break at;
+            if (clock.nowMs() >= painted) {
+                std.debug.print("smoke-e2e web keys: no green page below a toolbar\n", .{});
+                rigwin.savePng(self.app, self.win, FAIL_SHOT);
+                return false;
+            }
+            self.pump(150);
+        };
+        self.app.clickEx(self.win, at[0], at[1], 1, 100, 1) catch |err| {
+            std.debug.print("smoke-e2e web keys: the click on the menu button: {s}\n", .{@errorName(err)});
+            return false;
+        };
+        const deadline = clock.nowMs() + WAIT_MS;
+        while (clock.nowMs() < deadline) {
+            self.pump(150);
+            // A tooltip is a popup too, and never this tall.
+            for (self.app.windows.items) |popup| if (popup.popup and popup.frames > 0 and popup.h > 200) return true;
+        }
+        std.debug.print("smoke-e2e web keys: no menu after a click at {d:.0},{d:.0}\n", .{ at[0], at[1] });
+        rigwin.savePng(self.app, self.win, FAIL_SHOT);
+        return false;
+    }
+
+    /// The toolbar ends where the page's green begins.
+    fn menuButton(self: *Rig) ?[2]f64 {
+        const win = self.app.winById(self.win) orelse return null;
+        const w: usize = @intCast(@max(win.w, 0));
+        const h: usize = @intCast(@max(win.h, 0));
+        const shadow: usize = @intCast(@max(@divTrunc(win.w - win.geo_w, 2), 0));
+        for (0..h) |y| {
+            const at = (y * w + w / 2) * 4;
+            if (at + 4 > win.pixels.items.len) return null;
+            const px = win.pixels.items[at..][0..3];
+            if (px[1] <= px[0] +| 70 or px[1] <= px[2] +| 70) continue;
+            if (y < 20 or w < shadow + 22) return null;
+            return .{ @floatFromInt(w - shadow - 22), @floatFromInt(y - 20) };
+        }
+        return null;
+    }
+
     /// Type an address where the keyboard is, and go there.
     fn go(self: *Rig, n: usize, port: u16, path: []const u8) ?Row {
         var buf: [64]u8 = undefined;
@@ -148,7 +195,12 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     _ = rig.after("ctrl+t", 2, "") orelse return "Ctrl+T opened no tab";
     _ = rig.after("ctrl+shift+t", 3, "") orelse return "Ctrl+Shift+T in the address bar opened no tab";
     _ = rig.after("ctrl+w", 2, "") orelse return "Ctrl+W did not close one tab";
-    const two = rig.after("ctrl+w", 1, "/two") orelse return "the second Ctrl+W did not come back to the first tab";
+    _ = rig.after("ctrl+w", 1, "/two") orelse return "the second Ctrl+W did not come back to the first tab";
+
+    // The menu has the keyboard once it is open, on its first row: New Tab.
+    if (!rig.openMenu()) return "the browser's main menu did not open";
+    _ = rig.after("Enter", 2, "") orelse return "Enter in the browser's main menu did not open a tab";
+    const two = rig.after("ctrl+w", 1, "/two") orelse return "Ctrl+W did not close the tab of the main menu";
 
     // With the tree sidebar, a tab is a page of the one browser.
     rig.press(sidebar_key);

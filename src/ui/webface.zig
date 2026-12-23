@@ -30,8 +30,9 @@
 //!   `siteinfo.zig`, `a11y.zig`, `observed.zig`, `store.zig` (history,
 //!   site settings, bookmarks), `prompts.zig` (TLS interstitial and
 //!   permission banner), `pageview.zig` (find bar, reader, zoom),
-//!   `menus.zig` (context menu, hamburger), `password.zig`, `print.zig`
-//!   (DevTools + print to PDF), `downloads.zig`.
+//!   `commands.zig` (what the commands of `web/commands.zig` do, and the
+//!   keys), `menus.zig` (context menu, main menu), `password.zig`,
+//!   `print.zig` (DevTools + print to PDF), `downloads.zig`.
 //!
 //! A new method goes in the module of its feature; alias it in `WebFace`
 //! when anything outside that module calls it. Modules with tests are
@@ -1955,8 +1956,6 @@ pub const WebFace = struct {
     pub const showSiteInfo = wf_auto.showSiteInfo;
     pub const onRouteButton = wf_auto.onRouteButton;
     pub const showRouteMenu = wf_auto.showRouteMenu;
-    pub const appendRouteRows = wf_auto.appendRouteRows;
-    pub const onMenuTorTab = wf_auto.onMenuTorTab;
     pub const chooseRoute = wf_auto.chooseRoute;
     pub const routeToast = wf_auto.routeToast;
     pub const refreshSiteInfo = wf_auto.refreshSiteInfo;
@@ -3568,7 +3567,6 @@ pub const WebFace = struct {
     pub const syncReaderButton = wf_page.syncReaderButton;
     pub const toast = wf_page.toast;
     pub const onReaderToggled = wf_page.onReaderToggled;
-    pub const onMenuReader = wf_page.onMenuReader;
     pub const zoom_min_x100 = wf_page.zoom_min_x100;
     pub const zoom_max_x100 = wf_page.zoom_max_x100;
     pub const zoomStep = wf_page.zoomStep;
@@ -3579,16 +3577,12 @@ pub const WebFace = struct {
     pub const MenuCtx = wf_page.MenuCtx;
     pub const freeMenuCtx = wf_page.freeMenuCtx;
     pub const onContextMenu = wf_page.onContextMenu;
-    pub const canAct = wf_page.canAct;
-    pub const appendToolRows = wf_page.appendToolRows;
-    pub const appendContainerRows = wf_page.appendContainerRows;
+    pub const canAct = wf_cmds.canAct;
     pub const copyText = wf_page.copyText;
     pub const pasteFromClipboard = wf_page.pasteFromClipboard;
     pub const copyToClipboard = wf_page.copyToClipboard;
-    pub const buildNavStrip = wf_page.buildNavStrip;
     pub const onBurger = wf_page.onBurger;
     pub const showBurgerMenu = wf_page.showBurgerMenu;
-    pub const shellRowLabel = wf_page.shellRowLabel;
     pub const fillPassword = wf_pw.fillPassword;
     pub const fillFrom = wf_pw.fillFrom;
     pub const typeIntoPage = wf_pw.typeIntoPage;

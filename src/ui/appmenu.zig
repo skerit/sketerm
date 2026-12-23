@@ -302,10 +302,14 @@ pub fn appendHelp(
     help.itemIcon(about.ptr, .{ .name = "help-about-symbolic" }, &onAbout, @ptrCast(ctx));
 }
 
-/// Open a main menu below the button it belongs to.
+/// Open a menu below the button it belongs to. A button that refuses the
+/// keyboard refuses it for all that hangs from it (`can-focus`), so its
+/// menu hangs from the bar instead: the arrow keys work in it there.
 pub fn popupUnder(root: *classicmenu.Root, button: *c.GtkWidget) *c.GtkWidget {
-    return root.popup(
+    const host = if (c.gtk_widget_get_can_focus(button) == 0) c.gtk_widget_get_parent(button) else null;
+    return root.popupVia(
         button,
+        host orelse button,
         @floatFromInt(@divTrunc(c.gtk_widget_get_width(button), 2)),
         @floatFromInt(c.gtk_widget_get_height(button)),
     );

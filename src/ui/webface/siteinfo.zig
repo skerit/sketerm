@@ -4,6 +4,7 @@
 //! taking `*WebFace`, re-exported from `WebFace` by name.
 
 const std = @import("std");
+const appmenu = @import("../appmenu.zig");
 const c = @import("../../c.zig").c;
 const cast = @import("../../util/cast.zig");
 const classicmenu = @import("../browser/classicmenu.zig");
@@ -71,7 +72,7 @@ pub fn showRouteMenu(self: *WebFace, anchor: *c.GtkWidget) void {
     const root = classicmenu.Root.create(self.allocator) orelse return;
     const current = webroute.Choice.fromKind(self.routeSpec().kind);
     const m = root.top();
-    self.appendRouteRows(root, m, current);
+    appendRouteRows(self, root, m, current);
     const more = m.section();
     const ctx = self.allocator.create(MenuCtx) catch {
         root.destroy();
@@ -79,27 +80,23 @@ pub fn showRouteMenu(self: *WebFace, anchor: *c.GtkWidget) void {
     };
     ctx.* = .{ .allocator = self.allocator, .face = self };
     root.own(freeMenuCtx, ctx);
-    more.itemIcon("New Tor Web Tab", .{ .name = webroute.Choice.tor.icon() }, &onMenuTorTab, ctx);
-    more.itemIcon("Route Settings...", .{ .name = "channel-secure-symbolic" }, &onMenuSiteInfo, ctx);
-    _ = root.popup(
-        anchor,
-        @floatFromInt(@divTrunc(c.gtk_widget_get_width(anchor), 2)),
-        @floatFromInt(c.gtk_widget_get_height(anchor)),
-    );
+    more.itemIcon("New Tor Tab", .{ .name = webroute.Choice.tor.icon() }, &onMenuTorTab, ctx);
+    more.itemIcon("Route Settings\u{2026}", .{ .name = "channel-secure-symbolic" }, &onMenuSiteInfo, ctx);
+    _ = appmenu.popupUnder(root, anchor);
 }
 
 /// One checked row per `webroute.Choice` into `menu`, the current
 /// one ticked; the host-bound choices get an ellipsis because they
 /// open the site popover for a host rather than applying at once.
 /// Rows are disabled on an attached view, which cannot move.
-pub fn appendRouteRows(self: *WebFace, root: *classicmenu.Root, menu: classicmenu.Menu, current: ?webroute.Choice) void {
+fn appendRouteRows(self: *WebFace, root: *classicmenu.Root, menu: classicmenu.Menu, current: ?webroute.Choice) void {
     for (webroute.Choice.all) |choice| {
         const rc = self.allocator.create(RouteRowCtx) catch continue;
         rc.* = .{ .allocator = self.allocator, .face = self, .choice = choice };
         root.own(freeRouteRowCtx, rc);
         var lbuf: [64]u8 = undefined;
         const label: [*:0]const u8 = if (choice.needsHost()) blk: {
-            const z = std.fmt.bufPrintSentinel(&lbuf, "{s}...", .{choice.label()}, 0) catch break :blk choice.label();
+            const z = std.fmt.bufPrintSentinel(&lbuf, "{s}\u{2026}", .{choice.label()}, 0) catch break :blk choice.label();
             break :blk z.ptr;
         } else choice.label();
         menu.checkEnabled(label, choice == current, self.canAct(.web_route_menu), &onRouteRow, rc);
@@ -115,7 +112,7 @@ pub fn onMenuSiteInfo(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     cast.userData(MenuCtx, user).face.showSiteInfo();
 }
 
-pub fn onMenuTorTab(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+fn onMenuTorTab(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const win = cast.userData(MenuCtx, user).face.ownerWindow() orelse return;
     win.newTorWebTab() catch |err| @import("../window.zig").logActionError("new_tor_web_tab", err);
 }

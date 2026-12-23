@@ -1,14 +1,19 @@
-//! What the browser's commands (`web/commands.zig`) do on a page, and
-//! which keys run them. The key handlers, the menus and the toolbar all
-//! come here, so a command behaves the same from each.
+//! What the browser's commands (`web/commands.zig`) do on a page, which
+//! can act right now, and which keys run them. The key handlers, the
+//! menus and the toolbar all come here, so a command behaves the same
+//! from each.
 
 const std = @import("std");
 const c = @import("../../c.zig").c;
+const cast = @import("../../util/cast.zig");
 const cmds = @import("../../web/commands.zig");
 const KeybindEntry = @import("../../config.zig").KeybindEntry;
+const classicmenu = @import("../browser/classicmenu.zig");
+const commandcat = @import("../commandcat.zig");
 const input = @import("../input.zig");
 const toolbtn = @import("../toolbtn.zig");
 const webhistory = @import("../webhistory.zig");
+const webroute = @import("../../web/route.zig");
 const webstore = @import("../webstore.zig");
 const webuserscripts = @import("../webuserscripts.zig");
 const urlhost = @import("../../web/urlhost.zig");
@@ -65,16 +70,78 @@ pub fn run(self: *WebFace, cmd: Command) void {
     }
 }
 
-/// Whether `cmd` is for this page at all; the keys of the others are the
-/// page's own.
+/// Whether `cmd` has something to act on; without it, its row is greyed
+/// out: what a browser CAN do stays in sight.
+pub fn available(self: *WebFace, cmd: Command) bool {
+    return switch (cmd) {
+        .back => self.can_back,
+        .forward => self.can_fwd,
+        .copy_address, .bookmark => self.url != null,
+        // Both are kept for a site, which about:blank is not.
+        .allow_popups, .site_style => self.nav_origin != null,
+        // The strip shows itself when a download starts; this is how it
+        // comes back.
+        .downloads => self.downloads.items.len != 0,
+        .extensions => self.cl.has(.webext) and !self.cl.isRemote(),
+        .show_shell => self.pane != null,
+        else => if (windowAction(cmd)) |action| canAct(self, action) else true,
+    };
+}
+
+/// Whether `action` has something to act on in this page now. The menu of
+/// the pane around it and the palette ask here too.
+pub fn canAct(self: *const WebFace, action: input.Action) bool {
+    const route = webroute.Choice.fromKind(self.routeSpec().kind);
+    return switch (action) {
+        .copy_selection, .paste_clipboard => self.view_live and self.cl.has(.clipboard),
+        .font_reset => self.zoom_x100 != 0,
+        .web_hints => self.view_live,
+        .web_reader => self.view_live or self.reader_active,
+        .web_devtools => self.devToolsRefusal() == null,
+        .web_print_pdf => self.canPrintPdf(),
+        .web_fill_password => self.view_live and self.url != null,
+        // An inspector and an assistant's page cannot move.
+        .web_route_menu => !self.attached,
+        .web_route_direct => !self.attached and route != .direct,
+        .web_route_tor => !self.attached and route != .tor,
+        else => true,
+    };
+}
+
+/// Whether what `cmd` turns on is on; null for one that turns on nothing.
+pub fn checked(self: *WebFace, cmd: Command) ?bool {
+    return switch (cmd) {
+        .reader => self.reader_active,
+        .bookmark => self.bookmark_id != 0,
+        .allow_popups => self.site_popup == .allow,
+        // A mark while the strip shows; the row that finds it has its icon.
+        .downloads => if (c.gtk_widget_get_visible(self.dl_strip) != 0) true else null,
+        else => null,
+    };
+}
+
+fn label(self: *WebFace, cmd: Command) [:0]const u8 {
+    if (cmd == .extensions and self.cl.isRemote()) return "Extensions (local browsers only)";
+    return cmds.label(cmd);
+}
+
+/// Whether `cmd` is for this page's window at all. A menu leaves the
+/// others out.
 fn offered(self: *WebFace, cmd: Command) bool {
     if (!cmds.belongs(cmd, place())) return false;
     return switch (cmd) {
-        // An inspector and a page this window only watches have no
-        // address bar: they show somebody else's page.
-        .address, .back, .forward, .reload, .reload_no_cache, .bookmark => !self.attached or self.popup_owned,
         // A popup is one page in a window without tabs.
-        .new_tab, .new_incognito_tab => if (self.ownerWindow()) |win| !win.popup_window else false,
+        .new_tab, .new_incognito_tab, .containers => if (self.ownerWindow()) |win| !win.popup_window else false,
+        else => true,
+    };
+}
+
+/// Whether the keys of an offered command are the browser's. An inspector
+/// and a page this window only watches have no address bar: the keys for
+/// that go to what they show.
+fn takesKeys(self: *WebFace, cmd: Command) bool {
+    return switch (cmd) {
+        .address, .back, .forward, .reload, .reload_no_cache, .bookmark => !self.attached or self.popup_owned,
         else => true,
     };
 }
@@ -181,7 +248,10 @@ pub const WindowKeys = struct {
 /// @return null for a key that is not ours. Else the page may have been
 ///         closed and freed: touch nothing of `self`.
 pub fn pressed(self: *WebFace, keyval: c_uint, state: c.GdkModifierType) ?c.gboolean {
-    const cmd: ?Command = if (forKey(place(), keyval, state)) |found| (if (offered(self, found)) found else null) else null;
+    const cmd: ?Command = if (forKey(place(), keyval, state)) |found|
+        (if (offered(self, found) and takesKeys(self, found)) found else null)
+    else
+        null;
     if (WindowKeys.of(self).claim(cmd, keyval, state)) |action| {
         if (inFocusedText(self, action)) return 1;
         if (self.pane) |pane| if (pane.input_ctx) |ictx| return input.runAction(ictx, action);
@@ -282,6 +352,32 @@ pub fn syncTips(self: *WebFace) void {
     c.gtk_widget_set_tooltip_text(self.back_btn, tip(self, &buf, .back, "Back").ptr);
     c.gtk_widget_set_tooltip_text(self.fwd_btn, tip(self, &buf, .forward, "Forward").ptr);
     c.gtk_widget_set_tooltip_text(self.reload_btn, if (self.loading) "Stop" else tip(self, &buf, .reload, "Reload").ptr);
+}
+
+// ── menu rows ────────────────────────────────────────────────────
+
+const RowCtx = struct { allocator: std.mem.Allocator, face: *WebFace, cmd: Command };
+
+fn onRow(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(RowCtx, user);
+    run(ctx.face, ctx.cmd);
+}
+
+/// A row for `cmd`: name, icon or check mark, and key.
+pub fn addRow(m: classicmenu.Menu, self: *WebFace, cmd: Command) void {
+    if (!offered(self, cmd)) return;
+    const ctx = self.allocator.create(RowCtx) catch return;
+    ctx.* = .{ .allocator = self.allocator, .face = self, .cmd = cmd };
+    m.root.own(cast.destroyCtx(RowCtx), @ptrCast(ctx));
+    const key = keyLabel(self, cmd);
+    defer if (key) |k| self.allocator.free(k);
+    m.row(.{
+        .label = label(self, cmd).ptr,
+        .icon = .{ .name = cmds.info(cmd).icon.ptr },
+        .key = if (key) |k| k.ptr else null,
+        .checked = checked(self, cmd),
+        .enabled = available(self, cmd),
+    }, &onRow, @ptrCast(ctx));
 }
 
 // ── what the longer ones do ──────────────────────────────────────
@@ -391,4 +487,19 @@ test "web keys: one the user gave to the window is the window's" {
     // A key of no command is the window's, or the page's.
     try t.expectEqual(input.Action.close_tab, window.claim(null, c.GDK_KEY_W, ctrl | c.GDK_SHIFT_MASK).?);
     try t.expect(window.claim(null, c.GDK_KEY_a, ctrl) == null);
+}
+
+test "web commands: the palette calls them what the menu calls them" {
+    var rows: usize = 0;
+    for (0..cmds.COMMAND_COUNT) |i| {
+        const cmd: Command = @enumFromInt(i);
+        const action = windowAction(cmd) orelse continue;
+        for (commandcat.curated) |row| {
+            if (row.kind != .action or row.action != action or !row.on.eql(.initOne(.web))) continue;
+            try t.expectEqualStrings(cmds.label(cmd), row.title);
+            try t.expectEqualStrings(cmds.info(cmd).icon, row.icon);
+            rows += 1;
+        }
+    }
+    try t.expect(rows >= 9);
 }

@@ -1845,7 +1845,7 @@ fn browserPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
 
     const pages_group = c.adw_preferences_group_new();
     c.adw_preferences_group_set_title(@ptrCast(@alignCast(pages_group)), "Pages");
-    c.adw_preferences_group_set_description(@ptrCast(@alignCast(pages_group)), "Extensions, user scripts and filter lists have their own windows: main menu, Browser.");
+    c.adw_preferences_group_set_description(@ptrCast(@alignCast(pages_group)), "Extensions, userscripts and filter lists have windows of their own: the menu of a web page, Tools.");
     addSwitchRow(@ptrCast(@alignCast(pages_group)), ctx, "Ask where to save downloads", "Off saves straight into Downloads under the page's own name.", &ctx.cfg.web_download_ask, applyOnly);
     addPopupPolicyRow(@ptrCast(@alignCast(pages_group)), ctx);
     addSpinRowU32(

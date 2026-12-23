@@ -456,9 +456,8 @@ tabs opened in it; and a single tab's route is changed from the
 **route button** in the browser toolbar, right of the padlock, which
 always reads the current route ("Direct", "Tor", "via host", "on
 host") and opens a one-click menu of the four choices (the host-bound
-two open the site popover for the host). The same rows are under the
-toolbar's burger menu ("Route: ..."), the palette has `New Tor Web Tab`
-and, over a web page, `Route Through Tor`, `Route Directly` and
+two open the site popover for the host). The palette has `New Tor Web
+Tab` and, over a web page, `Route Through Tor`, `Route Directly` and
 `Route…`, a routed tab's title is badged (`[Tor] Example`), and
 `sketerm web --route tor <url>` opens tabs born on a route so the
 address is never loaded directly first. Because stock Chromium
@@ -667,6 +666,11 @@ shader_param.phosphor = #ffb333
 missing entry keeps the default binding. Unknown action names and
 unparseable accelerators warn on load and are skipped; an accelerator
 that shadows another binding warns too.
+
+On a web page the keys every browser has work as well (Ctrl+L, Ctrl+R,
+Alt+Left, Ctrl+T, ...; Keyboard Shortcuts in the main menu lists them). A
+key set here wins from them. One default does not: Ctrl+Shift+R, which
+splits a terminal, reloads a page without its cache.
 
 Action names (stable across versions; the one list is the `Action`
 enum in `src/ui/action.zig`, and a unit test fails when this block

@@ -237,10 +237,6 @@ pub fn onReaderToggled(btn: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
         self.exitReader();
 }
 
-pub fn onMenuReader(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(MenuCtx, user).face.toggleReader();
-}
-
 // ---- zoom -------------------------------------------------------
 
 /// Zoom bounds in level x100: 1.2^-7 (~28%) to 1.2^8 (~430%),
@@ -296,13 +292,8 @@ pub fn clipboardKey(self: *WebFace, keyval: c.guint, state: c.GdkModifierType) b
 pub const MenuCtx = wf_menus.MenuCtx;
 pub const freeMenuCtx = wf_menus.freeMenuCtx;
 pub const onContextMenu = wf_menus.onContextMenu;
-pub const canAct = wf_menus.canAct;
-pub const appendToolRows = wf_menus.appendToolRows;
-pub const appendContainerRows = wf_menus.appendContainerRows;
 pub const copyText = wf_menus.copyText;
 pub const pasteFromClipboard = wf_menus.pasteFromClipboard;
 pub const copyToClipboard = wf_menus.copyToClipboard;
-pub const buildNavStrip = wf_menus.buildNavStrip;
 pub const onBurger = wf_menus.onBurger;
 pub const showBurgerMenu = wf_menus.showBurgerMenu;
-pub const shellRowLabel = wf_menus.shellRowLabel;
