@@ -398,9 +398,14 @@ fn openMenu(btn: *c.GtkButton, ctx: *BarCtx) ?*c.GtkWidget {
         .help => appmenu.appendHelp(m, ctx.allocator, @ptrCast(@alignCast(win.app_window)), .files),
         else => {},
     }
-    // Anchor under the button, classic menubar drop.
+    // Under the button, classic menubar drop, but hanging from the bar: a
+    // button that refuses the keyboard refuses it for all that hangs from it.
     const w: *c.GtkWidget = @ptrCast(@alignCast(btn));
-    return root.popupStyled(w, 0, @floatFromInt(c.gtk_widget_get_height(w)), "sketerm-cm-menubar");
+    const bar = c.gtk_widget_get_parent(w) orelse w;
+    var from = c.graphene_point_t{ .x = 0, .y = @floatFromInt(c.gtk_widget_get_height(w)) };
+    var at = from;
+    if (c.gtk_widget_compute_point(w, bar, &from, &at) == 0) return root.popupStyled(w, from.x, from.y, "sketerm-cm-menubar");
+    return root.popupStyled(bar, at.x, at.y, "sketerm-cm-menubar");
 }
 
 /// Every row of the bar. The pane is looked up again: it can close
