@@ -1096,7 +1096,12 @@ pub const ViewerWindow = struct {
         c.gtk_widget_set_margin_top(footer, 6);
         c.gtk_widget_set_margin_bottom(footer, 8);
         const status = c.gtk_label_new("").?;
-        c.gtk_label_set_ellipsize(@ptrCast(status), c.PANGO_ELLIPSIZE_MIDDLE);
+        // An error says what is wrong at its end: it wraps, and only what
+        // is longer than three lines is cut.
+        c.gtk_label_set_wrap(@ptrCast(status), 1);
+        c.gtk_label_set_wrap_mode(@ptrCast(status), c.PANGO_WRAP_WORD_CHAR);
+        c.gtk_label_set_lines(@ptrCast(status), 3);
+        c.gtk_label_set_ellipsize(@ptrCast(status), c.PANGO_ELLIPSIZE_END);
         c.gtk_label_set_xalign(@ptrCast(status), 0);
         c.gtk_widget_set_hexpand(status, 1);
         const original = c.gtk_button_new_with_label(cmds.label(.full_resolution).ptr).?;
