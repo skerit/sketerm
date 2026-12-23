@@ -557,8 +557,14 @@ pub const EditorPass = struct {
 
             // Find-bar match highlights (same per-cluster rule as
             // selections, so they are correct across RTL and wraps).
-            for (frame.matches, 0..) |m, mi| {
-                if (m.end <= ll.byte_start or m.start > ll.byte_end) continue;
+            // Sorted: a common letter has tens of thousands of them.
+            const first = std.sort.partitionPoint(search.Match, frame.matches, ll.byte_start, struct {
+                fn above(top: usize, m: search.Match) bool {
+                    return m.end <= top;
+                }
+            }.above);
+            for (frame.matches[first..], first..) |m, mi| {
+                if (m.start > ll.byte_end) break;
                 const col = if (frame.current_match != null and frame.current_match.? == mi)
                     colors.match_current
                 else
@@ -609,6 +615,7 @@ pub const EditorPass = struct {
             var strike: ?StrikeRun = null;
             for (ll.glyphs) |pg| {
                 const row_y = y + @as(f32, @floatFromInt(pg.row)) * line_h;
+                if (row_y + line_h < 0 or row_y > view.height_px) continue;
                 const gx = text_x0 + pg.x - ll.rows[pg.row].x0;
                 var fg = colors.text;
                 var struck = false;

@@ -461,14 +461,39 @@ pub const ETab = struct {
     /// `applyEdits`, undo and redo carry them all too. Fold anchors, the
     /// git gutter's marks and the symbol outline's ranges share this one
     /// observer slot rather than each claiming another.
-    fn observeEdits(ctx: *anyopaque, _: *const Document, edits: []const tr.Edit) void {
+    fn observeEdits(ctx: *anyopaque, doc: *const Document, edits: []const tr.Edit) void {
         const self: *ETab = @ptrCast(@alignCast(ctx));
+        self.moveLines(doc, edits);
         if (!self.folds.isEmpty()) self.folds.mapThrough(edits);
         self.git.mapThrough(edits);
         self.outline.mapThrough(edits);
         self.folds_valid = false;
         self.fm_valid = false;
         self.br_valid = false;
+    }
+
+    /// Keep what is known per line (its glyphs, its rows) under the number
+    /// the line has after `edits`. Edits in many places start over.
+    fn moveLines(self: *ETab, doc: *const Document, edits: []const tr.Edit) void {
+        const known = self.rows_lines == doc.rope.lineCount();
+        if (edits.len > 32) {
+            self.rows_lines = 0;
+            return;
+        }
+        var i = edits.len;
+        while (i > 0) {
+            i -= 1;
+            const e = edits[i];
+            const line = doc.rope.newlinesBefore(e.offset);
+            const gone = doc.rope.newlinesBefore(e.offset + e.deleted_len) - line;
+            const come = std.mem.count(u8, e.inserted, "\n");
+            self.layout.moveLines(line, gone, come);
+            if (!known) continue;
+            self.rows.splice(line, gone, come);
+            // A long paste is better guessed anew with everything else.
+            self.rows_lines = if (come > 64) 0 else self.rows_lines - gone + come;
+            if (come > 64) return;
+        }
     }
 
     pub fn clearMatches(self: *ETab) void {
@@ -680,6 +705,10 @@ pub const EditorView = struct {
     // callback on a GtkGLArea leaks on Wayland (same reason Pane uses
     // blink_timer).
     blink_timer: c_uint = 0,
+    /// Blinks to go before the caret stays lit, see `BLINKS`.
+    blinks_left: u32 = 0,
+    /// The canvas has the keyboard, and its window is the one in front.
+    focused: bool = false,
     caret_on: bool = true,
     /// Suppresses the blink for one interval after each keystroke, so
     /// the caret stays solid while typing.
@@ -893,7 +922,6 @@ pub const EditorView = struct {
         // The face is in the widget tree now, so ownerWindow() (and
         // therefore the config) resolves.
         self.syncConfig();
-        self.startBlink();
         if (spec) |s| self.openSpec(s, null) else _ = self.newTab(null);
         editorjournal.offerRecovery(self);
         return self;
@@ -1259,7 +1287,9 @@ pub const EditorView = struct {
         const from = li;
         var rows_left: isize = @intCast(self.viewportRows() + 1);
         while (li + 1 < n and rows_left > 0) {
-            rows_left -= @max(1, @as(isize, tab.rows.rowsOf(li)));
+            // Measured, as they are about to be drawn: a line guessed too
+            // tall would leave the last ones without their fold arrows.
+            rows_left -= @max(1, @as(isize, self.rowsOfLine(tab, li)));
             const next = tab.folds.nextVisible(li + 1);
             if (next >= n) break;
             li = next;
@@ -1749,7 +1779,6 @@ pub const EditorView = struct {
         // "show this pane's shell" means nothing with no pane.
         if (self.toolbar_box) |bar| c.gtk_widget_set_visible(bar, 0);
         self.syncConfig();
-        self.startBlink();
         editorjournal.offerRecovery(self);
         return self;
     }
@@ -2972,6 +3001,7 @@ pub const EditorView = struct {
         defer if (linear_on) self.linear_target.finish(pw, ph);
         const atlas = self.atlas orelse return 1;
         const tab = self.active orelse return 1;
+        tab.layout.frame();
         self.syncFolds(tab);
         self.ensureRows(tab);
         self.clampAnchor(tab, @floatFromInt(ph));
@@ -3090,10 +3120,20 @@ pub const EditorView = struct {
         else
             tab.layout.wrap_width == null;
         if (same) return;
-        tab.layout.wrap_width = want;
-        tab.layout.invalidateAll();
+        // The rows are cut anew: stay with the words at the top, not with
+        // the number of their row.
+        const top: ?usize = if (self.atlas == null or tab.anchor.row == 0) null else blk: {
+            const ll = tab.layout.line(&tab.doc, @min(tab.anchor.line, tab.doc.rope.lineCount() - 1)) catch break :blk null;
+            break :blk Layout.xToByte(ll, tab.anchor.row, 0);
+        };
+        tab.layout.setWrapWidth(want);
         tab.rows_lines = 0;
         if (tab.wrap) tab.scroll_x = 0;
+        if (top) |byte| {
+            if (tab.layout.line(&tab.doc, tab.anchor.line)) |ll| {
+                tab.anchor.row = Layout.caretPos(ll, byte).row;
+            } else |_| {}
+        }
         self.queueRender();
     }
 
@@ -3109,28 +3149,42 @@ pub const EditorView = struct {
 
     // ---- anchored scrolling -------------------------------------------
 
+    /// Documents above this size start with one row per line instead of a
+    /// guess from their length, which has to read them.
+    const GUESS_ROWS_MAX: usize = 32 * 1024 * 1024;
+
     /// Rebuild the row estimate when the document or the wrap width
-    /// moved under it. Cheap: O(n) memset, and nothing at all with
-    /// wrap off.
+    /// moved under it. O(n), and nothing at all with wrap off; an edit goes
+    /// through `ETab.moveLines` instead.
     fn ensureRows(self: *EditorView, tab: *ETab) void {
-        _ = self;
         const n = tab.doc.rope.lineCount();
         const ww = tab.layout.wrap_width orelse 0;
         // Folds need the index even with wrap off: a hidden line weighs
         // zero rows, which is how the scrollbar and every row<->anchor
         // conversion stay fold-correct (render/editor_viewport.zig).
         const want_enabled = tab.layout.wrap_width != null or !tab.folds.isEmpty();
-        if (tab.rows_lines == n and tab.rows.enabled == want_enabled and
-            tab.rows_folds == tab.folds_epoch and
-            @abs(tab.rows_wrap_width - ww) < 0.5) return;
-        tab.rows.reset(want_enabled, n);
-        tab.rows_lines = n;
-        tab.rows_wrap_width = ww;
-        tab.rows_folds = tab.folds_epoch;
-        for (tab.folds.hidden.items) |sp| {
-            var l = sp.start_line;
-            while (l <= sp.end_line and l < n) : (l += 1) tab.rows.setHidden(l, true);
+        const fits = tab.rows_lines == n and tab.rows.enabled == want_enabled and
+            @abs(tab.rows_wrap_width - ww) < 0.5;
+        if (fits and tab.rows_folds == tab.folds_epoch) return;
+        if (!fits) {
+            tab.rows.reset(want_enabled, n);
+            tab.rows_lines = n;
+            tab.rows_wrap_width = ww;
+            if (ww > 0 and tab.doc.rope.len() <= GUESS_ROWS_MAX) {
+                if (tab.layout.pxPerByte() orelse self.digitWidth()) |px| {
+                    // Wrapping at words leaves half a word free on a row.
+                    tab.rows.estimate(&tab.doc.rope, @max(8, ww / @max(px, 0.5) - 3));
+                }
+            }
         }
+        tab.rows_folds = tab.folds_epoch;
+        if (!fits or tab.rows.hidden_lines > 0 or !tab.folds.isEmpty()) tab.rows.hide(tab.folds.hidden.items);
+    }
+
+    fn digitWidth(self: *EditorView) ?f32 {
+        const atlas = self.atlas orelse return null;
+        const g = atlas.lookupOrLoad('0', false, false) catch return null;
+        return g.advance;
     }
 
     /// Wrapped rows of `line`, laying it out only when wrap is on.
@@ -3204,17 +3258,22 @@ pub const EditorView = struct {
             return;
         }
         if (tab.anchor.line >= n_lines) tab.anchor = .{ .line = n_lines - 1, .row = 0 };
+        // The rows below are measured, not guessed, so only look when few
+        // enough lines are left to be laid out.
         const line_h = self.lineHeight();
         const vis: usize = if (line_h > 0 and view_h > 0)
             @max(1, @as(usize, @intFromFloat(@floor(view_h / line_h))))
         else
             1;
-        const total = tab.rows.totalRows(n_lines);
-        const max_row = total -| @max(1, vis - 1);
-        const cur = viewport_mod.anchorRow(&tab.rows, tab.anchor);
-        if (cur > max_row) {
-            tab.anchor = tab.rows.anchorAtRow(n_lines, max_row);
-            tab.anchor.offset = 0;
+        const last = tab.folds.prevVisible(n_lines - 1);
+        var left = vis;
+        var at = tab.anchor.line;
+        while (at < last and left > 0) : (left -= 1) at = tab.folds.nextVisible(at + 1);
+        if (at >= last) {
+            const end = VisualPos{ .line = last, .row = self.rowsOfLine(tab, last) - 1 };
+            const lowest = self.stepVisualRow(tab, end, -@as(isize, @intCast(@max(1, vis -| 1) - 1))) orelse VisualPos{ .line = 0, .row = 0 };
+            if (lowest.before(.{ .line = tab.anchor.line, .row = tab.anchor.row }))
+                tab.anchor = .{ .line = lowest.line, .row = lowest.row };
         }
         const max_x = @max(0.0, tab.max_width - @max(50.0, self.viewportWidthPx() - self.pass.text_origin_x));
         tab.scroll_x = std.math.clamp(tab.scroll_x, 0, if (tab.wrap) 0 else max_x);
@@ -3289,15 +3348,16 @@ pub const EditorView = struct {
         if (view_h <= 0) return;
         self.ensureRows(tab);
         const cv = self.caretVisual(tab, tab.sels.primary().head);
-        const caret_row = tab.rows.rowsBefore(cv.line) + cv.row;
-        const anchor_row = viewport_mod.anchorRow(&tab.rows, tab.anchor);
-        const vis = self.viewportRows();
-        if (caret_row < anchor_row or (caret_row == anchor_row and tab.anchor.offset > 0)) {
-            self.setAnchorRow(tab, caret_row);
-            tab.anchor.offset = 0;
-        } else if (caret_row >= anchor_row + vis) {
-            self.setAnchorRow(tab, caret_row + 1 - vis);
-            tab.anchor.offset = 0;
+        // Counted in rows really laid out: a guess that is off by a few
+        // leaves the caret below the edge.
+        const caret = VisualPos{ .line = cv.line, .row = cv.row };
+        const top = VisualPos{ .line = tab.anchor.line, .row = tab.anchor.row };
+        if (caret.before(top) or (std.meta.eql(caret, top) and tab.anchor.offset > 0)) {
+            tab.anchor = .{ .line = caret.line, .row = caret.row };
+        } else {
+            const up: isize = @intCast(self.viewportRows() - 1);
+            const lowest = self.stepVisualRow(tab, caret, -up) orelse VisualPos{ .line = 0, .row = 0 };
+            if (top.before(lowest)) tab.anchor = .{ .line = lowest.line, .row = lowest.row };
         }
         // Horizontal (wrap off only — wrapped text never overflows).
         if (!tab.wrap) {
@@ -3422,10 +3482,16 @@ pub const EditorView = struct {
 
     // ---- caret blink ---------------------------------------------------
 
+    /// The caret blinks this often after the last thing the user did and
+    /// then stays lit, as in GTK's own text fields: a window left alone
+    /// repaints nothing.
+    const BLINKS: u32 = 18;
+
     /// g_timeout, NOT a frame-clock tick: a tick callback on a
     /// GtkGLArea leaks under Wayland (TerminalSurface.blink_timer, same reason).
     fn startBlink(self: *EditorView) void {
-        if (self.blink_timer != 0) return;
+        self.blinks_left = BLINKS;
+        if (self.blink_timer != 0 or !self.focused) return;
         self.blink_timer = c.g_timeout_add(530, @ptrCast(&onBlinkTimer), @ptrCast(self));
     }
 
@@ -3448,6 +3514,12 @@ pub const EditorView = struct {
             self.caret_on = true;
         } else {
             self.caret_on = !self.caret_on;
+            self.blinks_left -|= 1;
+            if (self.blinks_left == 0 and self.caret_on) {
+                self.blink_timer = 0;
+                self.queueRender();
+                return 0;
+            }
         }
         self.queueRender();
         return 1;
@@ -3457,6 +3529,7 @@ pub const EditorView = struct {
     fn noteActivity(self: *EditorView) void {
         self.typing_hold = true;
         self.caret_on = true;
+        self.startBlink();
     }
 
     // ---- IME preedit ----------------------------------------------------
@@ -3543,6 +3616,7 @@ pub const EditorView = struct {
         const self = cast.userData(EditorView, user);
         if (self.im) |im| im.focusIn();
         self.suppressTabViewEdgeKeys(true);
+        self.focused = true;
         // Coming back to the editor is exactly when a stale buffer
         // starts to matter (this also covers the toplevel regaining
         // activation: GTK drops widget focus while the window is not
@@ -3557,6 +3631,8 @@ pub const EditorView = struct {
         if (self.im) |im| im.focusOut();
         self.suppressTabViewEdgeKeys(false);
         self.clearPreedit();
+        self.focused = false;
+        self.stopBlink();
         self.caret_on = true;
         self.queueRender();
     }
@@ -3991,7 +4067,14 @@ pub const EditorView = struct {
         view.insertText(tab, pasted);
     }
 
-    const VisualPos = struct { line: usize, row: u32 };
+    const VisualPos = struct {
+        line: usize,
+        row: u32,
+
+        fn before(a: VisualPos, b: VisualPos) bool {
+            return a.line < b.line or (a.line == b.line and a.row < b.row);
+        }
+    };
 
     /// Step `delta` VISUAL rows from (line, row), crossing line
     /// boundaries. Null = fell off an end of the document.

@@ -32,12 +32,12 @@
 //! with the bold FACE, not a synthesized smear), and every
 //! `PlacedGlyph` carries its kind so editor_pass can colour it.
 //!
-//! The per-line cache therefore keys on the highlighter's `gen` as well
-//! as the document revision: a debounced re-parse lands at the SAME
-//! revision the lines were laid out at, and without that key the
-//! viewport would keep painting the pre-parse colours.
-//! A stale highlighter is not an error here — the line simply lays out
-//! unhighlighted and re-lays out when the parse catches up.
+//! The per-line cache is therefore CHECKED again whenever the document's
+//! revision or the highlighter's `gen` moved, but a line is only laid out
+//! again when its own text or kinds came out different: after a key that is
+//! one line of the screen, not all of them.
+//! A stale highlighter is not an error here — the line lays out with the
+//! colours it had, or none, and is checked again when the parse lands.
 //!
 //! ## Language-server decorations
 //!
@@ -91,6 +91,9 @@ pub const PlacedGlyph = struct {
     advance: f32,
     /// Soft-wrap row index (0 when not wrapping).
     row: u32,
+    /// Index of its cluster in `LaidLine.clusters`; a hint has that of the
+    /// one it is drawn before, which may be one past the last.
+    cluster: u32 = 0,
     /// `@intFromEnum(syntax.Kind)` of the glyph's cluster; 0 (`.none`)
     /// when the line is unhighlighted.
     kind: u8 = 0,
@@ -124,6 +127,10 @@ pub const Cluster = struct {
     x0: f32,
     x1: f32,
     row: u32,
+    /// A row may start here (UAX #14); known only while words wrap.
+    may_break: bool = false,
+    /// Nothing but blanks, which hang past the wrap column.
+    blank: bool = false,
 };
 
 /// One soft-wrap visual row: [x0, x1) in unwrapped coordinates.
@@ -149,12 +156,25 @@ pub const LaidLine = struct {
     n_notdef: usize,
     revision: u64,
     atlas_gens: [atlas_mod.PAGE_COUNT]u32,
+    /// Hash of the kinds and hints baked in; 0 = none.
+    look: u64 = 0,
+    /// The wrap width `rows` were cut for (`Layout.wrap_gen`).
+    wrap_gen: u64 = 0,
+    /// The frame that last asked for this line.
+    used: u64 = 0,
+    /// The highlighter generation this line was last checked against.
+    checked_gen: u64 = 0,
     /// Highlighter generation the kinds came from (0 = unhighlighted).
     hl_gen: u64 = 0,
     /// Semantic-token / inlay-hint generations baked into this line
     /// (0 = none applied).
     sem_gen: u64 = 0,
     hints_gen: u64 = 0,
+
+    fn bytes(self: *const LaidLine) usize {
+        return @sizeOf(LaidLine) + self.text.len + self.glyphs.len * @sizeOf(PlacedGlyph) +
+            self.clusters.len * @sizeOf(Cluster) + self.rows.len * @sizeOf(WrapRow);
+    }
 
     fn free(self: *LaidLine, alloc: std.mem.Allocator) void {
         alloc.free(self.text);
@@ -193,6 +213,20 @@ pub const Layout = struct {
     hints: []const InlayHint = &.{},
     hints_gen: u64 = 0,
     cache: std.AutoHashMap(usize, *LaidLine),
+    /// What the cache holds, and the frames since it was made (`frame`).
+    cached_bytes: usize = 0,
+    tick: u64 = 0,
+    /// Bumped by every change from one wrap width to another.
+    wrap_gen: u64 = 0,
+    /// Lines shaped so far, and pixels and bytes in them.
+    built: usize = 0,
+    built_px: f64 = 0,
+    built_bytes: usize = 0,
+    text_buf: std.ArrayList(u8) = .empty,
+    kind_buf: std.ArrayList(u8) = .empty,
+
+    /// Lines nobody looks at are dropped above this.
+    const CACHE_BYTES = 4 * 1024 * 1024;
 
     pub fn init(alloc: std.mem.Allocator, book: *FontBook) Layout {
         return .{
@@ -205,6 +239,8 @@ pub const Layout = struct {
     pub fn deinit(self: *Layout) void {
         self.invalidateAll();
         self.cache.deinit();
+        self.text_buf.deinit(self.alloc);
+        self.kind_buf.deinit(self.alloc);
     }
 
     /// Drop every cached line — call after changing wrap_width/tab_cols.
@@ -212,6 +248,58 @@ pub const Layout = struct {
         var it = self.cache.iterator();
         while (it.next()) |e| e.value_ptr.*.free(self.alloc);
         self.cache.clearRetainingCapacity();
+        self.cached_bytes = 0;
+    }
+
+    /// Wrap at another width. The glyphs stay as they are and only the rows
+    /// are cut again, line by line as they are asked for, so that dragging
+    /// a window's edge does not shape its text anew.
+    pub fn setWrapWidth(self: *Layout, width: ?f32) void {
+        if ((width == null) != (self.wrap_width == null)) self.invalidateAll();
+        self.wrap_width = width;
+        self.wrap_gen += 1;
+    }
+
+    /// Call once per frame, before the first `line` of it: lets go of lines
+    /// that were not asked for lately once there are many.
+    pub fn frame(self: *Layout) void {
+        self.tick += 1;
+        if (self.cached_bytes <= CACHE_BYTES) return;
+        var it = self.cache.iterator();
+        while (it.next()) |e| {
+            const ll = e.value_ptr.*;
+            if (ll.used + 2 >= self.tick) continue;
+            self.cached_bytes -= ll.bytes();
+            ll.free(self.alloc);
+            // The iterator survives removing the entry it stands on.
+            self.cache.removeByPtr(e.key_ptr);
+        }
+    }
+
+    /// An edit replaced the `gone` line breaks after `at` by `come` others:
+    /// keep the lines below it under their new numbers. Forgetting to call
+    /// this costs time and nothing else, the text is compared anyway.
+    pub fn moveLines(self: *Layout, at: usize, gone: usize, come: usize) void {
+        if (gone == come or self.cache.count() == 0) return;
+        var kept = std.AutoHashMap(usize, *LaidLine).init(self.alloc);
+        kept.ensureTotalCapacity(self.cache.count()) catch return self.invalidateAll();
+        var it = self.cache.iterator();
+        while (it.next()) |e| {
+            const idx = e.key_ptr.*;
+            const ll = e.value_ptr.*;
+            if (idx > at and idx <= at + gone) {
+                self.cached_bytes -= ll.bytes();
+                ll.free(self.alloc);
+            } else kept.putAssumeCapacity(if (idx > at) idx - gone + come else idx, ll);
+        }
+        self.cache.deinit();
+        self.cache = kept;
+    }
+
+    /// Mean width of a byte of text, from the lines shaped so far.
+    pub fn pxPerByte(self: *const Layout) ?f32 {
+        if (self.built_bytes < 400) return null;
+        return @floatCast(self.built_px / @as(f64, @floatFromInt(self.built_bytes)));
     }
 
     pub fn lineHeight(self: *const Layout) f32 {
@@ -229,16 +317,8 @@ pub const Layout = struct {
     }
 
     /// Lay out (or fetch cached) line `idx`. The returned pointer stays
-    /// valid until this line is re-laid-out or the Layout is deinit-ed.
-    /// Highlighter generation usable for `doc` right now — 0 when there
-    /// is no highlighter or it has not caught up (revision-stamped
-    /// results are rejected rather than painted onto moved bytes).
-    fn liveHlGen(self: *Layout, doc: *const Document) u64 {
-        const hl = self.hl orelse return 0;
-        if (hl.isStale(doc)) return 0;
-        return hl.gen;
-    }
-
+    /// valid until this line is re-laid-out, `frame` or `moveLines` is
+    /// called, or the Layout is deinit-ed.
     pub fn line(self: *Layout, doc: *const Document, idx: usize) !*const LaidLine {
         // Top-level pass entry: no shape result is borrowed yet (a
         // LaidLine copies glyphs, it never keeps an atlas slice), so
@@ -246,50 +326,43 @@ pub const Layout = struct {
         // displaced.
         self.book.atlas.releaseRetiredShapes();
         const gens = self.atlasGens();
-        const hl_gen = self.liveHlGen(doc);
+        const hl_gen = if (self.hl) |hl| hl.gen else 0;
         const sem_gen = if (self.sem.len > 0) self.sem_gen else 0;
         const hints_gen = if (self.hints.len > 0) self.hints_gen else 0;
-        if (self.cache.get(idx)) |cached| {
-            if (cached.revision == doc.revision and
-                cached.hl_gen == hl_gen and
-                cached.sem_gen == sem_gen and
-                cached.hints_gen == hints_gen and
-                std.mem.eql(u32, &cached.atlas_gens, &gens))
-                return cached;
-            cached.free(self.alloc);
-            _ = self.cache.remove(idx);
+        const had = self.cache.get(idx);
+        if (had) |ll| {
+            if (ll.revision == doc.revision and
+                ll.checked_gen == hl_gen and
+                ll.sem_gen == sem_gen and
+                ll.hints_gen == hints_gen and
+                std.mem.eql(u32, &ll.atlas_gens, &gens))
+                return self.fitted(ll);
         }
         const start = doc.rope.lineToOffset(idx);
         const end = if (idx + 1 < doc.rope.lineCount())
             doc.rope.lineToOffset(idx + 1) - 1
         else
             doc.rope.len();
-        const text = try doc.rope.sliceAlloc(self.alloc, start, end);
-        errdefer self.alloc.free(text);
+        const text_buf = &self.text_buf;
+        text_buf.clearRetainingCapacity();
+        try text_buf.ensureTotalCapacity(self.alloc, end - start);
+        var it = doc.rope.iterateRange(start, end);
+        while (it.next()) |chunk| text_buf.appendSliceAssumeCapacity(chunk);
 
         // One highlight kind per line byte. A highlighter that errors
         // (stale, or a window it cannot serve) degrades to plain text
         // rather than failing the frame. Semantic tokens then overwrite
         // the bytes they cover — see the module header for why that is
         // the precedence and not the reverse.
-        var kinds: ?[]u8 = null;
-        defer if (kinds) |k| self.alloc.free(k);
+        try self.kind_buf.resize(self.alloc, end - start);
+        const buf = self.kind_buf.items;
         var used_hl = false;
-        if (text.len > 0 and (hl_gen != 0 or sem_gen != 0)) {
-            const buf = try self.alloc.alloc(u8, text.len);
-            @memset(buf, 0);
-            var any = false;
-            if (hl_gen != 0) {
-                if (self.hl.?.fillKinds(doc, start, end, buf)) |_| {
-                    used_hl = true;
-                    any = true;
-                } else |_| {
-                    @memset(buf, 0);
-                }
-            }
-            if (sem_gen != 0 and self.overlaySemantic(buf, start, end)) any = true;
-            if (any) kinds = buf else self.alloc.free(buf);
+        if (self.hl) |hl| {
+            if (hl.fillKinds(doc, start, end, buf)) |_| used_hl = true else |_| {}
         }
+        if (!used_hl) @memset(buf, 0);
+        const any = (sem_gen != 0 and self.overlaySemantic(buf, start, end)) or used_hl;
+        const kinds: ?[]const u8 = if (any) buf else null;
 
         // Hints for this line, rebased to line-relative offsets. The
         // range is inclusive of `end` so a hint sitting at the line's
@@ -308,7 +381,29 @@ pub const Layout = struct {
             }
         }
 
+        const look = lookOf(kinds, line_hints.items);
+        if (had) |ll| {
+            if (ll.look == look and std.mem.eql(u32, &ll.atlas_gens, &gens) and std.mem.eql(u8, ll.text, text_buf.items)) {
+                ll.line_index = idx;
+                ll.byte_start = start;
+                ll.byte_end = end;
+                ll.revision = doc.revision;
+                ll.checked_gen = hl_gen;
+                ll.hl_gen = if (used_hl) hl_gen else 0;
+                ll.sem_gen = sem_gen;
+                ll.hints_gen = hints_gen;
+                return self.fitted(ll);
+            }
+        }
+
+        const text = try self.alloc.dupe(u8, text_buf.items);
+        errdefer self.alloc.free(text);
         const built = try self.buildLine(text, kinds, line_hints.items);
+        errdefer {
+            self.alloc.free(built.glyphs);
+            self.alloc.free(built.clusters);
+            self.alloc.free(built.rows);
+        }
         const ll = try self.alloc.create(LaidLine);
         errdefer self.alloc.destroy(ll);
         ll.* = .{
@@ -324,12 +419,51 @@ pub const Layout = struct {
             .n_notdef = built.n_notdef,
             .revision = doc.revision,
             .atlas_gens = gens,
+            .look = look,
+            .wrap_gen = self.wrap_gen,
+            .used = self.tick,
+            .checked_gen = hl_gen,
             .hl_gen = if (used_hl) hl_gen else 0,
             .sem_gen = sem_gen,
             .hints_gen = hints_gen,
         };
         try self.cache.put(idx, ll);
+        if (had) |old| {
+            self.cached_bytes -= old.bytes();
+            old.free(self.alloc);
+        }
+        self.cached_bytes += ll.bytes();
+        self.built += 1;
+        self.built_bytes += text.len;
+        if (ll.clusters.len > 0) self.built_px += ll.clusters[ll.clusters.len - 1].x1;
         return ll;
+    }
+
+    /// `ll` as the present wrap width wants it.
+    fn fitted(self: *Layout, ll: *LaidLine) !*const LaidLine {
+        ll.used = self.tick;
+        if (ll.wrap_gen != self.wrap_gen) {
+            const cut = try self.wrapRows(ll.clusters, ll.glyphs);
+            self.cached_bytes -= ll.rows.len * @sizeOf(WrapRow);
+            self.alloc.free(ll.rows);
+            ll.rows = cut.rows;
+            ll.width = cut.width;
+            ll.wrap_gen = self.wrap_gen;
+            self.cached_bytes += ll.rows.len * @sizeOf(WrapRow);
+        }
+        return ll;
+    }
+
+    fn lookOf(kinds: ?[]const u8, hints: []const LineHint) u64 {
+        const plain = if (kinds) |k| std.mem.allEqual(u8, k, 0) else true;
+        if (plain and hints.len == 0) return 0;
+        var h = std.hash.Wyhash.init(1);
+        if (!plain) h.update(kinds.?);
+        for (hints) |hint| {
+            h.update(std.mem.asBytes(&hint.byte));
+            h.update(hint.text);
+        }
+        return h.final();
     }
 
     /// Overwrite `kinds` (line-relative, one byte per document byte)
@@ -525,82 +659,80 @@ pub const Layout = struct {
             }
         }
 
-        // Soft wrap: greedy walk in visual order. With `wrap_words` on,
-        // prefer the last UAX #14 break opportunity seen on the row and
-        // fall back to a cluster boundary only when a single unbreakable
-        // token exceeds the width. Whitespace clusters never trigger a
-        // wrap — trailing spaces hang past the wrap column.
-        var rows: std.ArrayList(WrapRow) = .empty;
-        errdefer rows.deinit(alloc);
-        {
-            var row_x0: f32 = 0;
-            var row_idx: u32 = 0;
-            var row_start: usize = 0; // first cluster index of the row
-            var last_opp: ?usize = null; // break opportunity within this row
-            for (merged.items, 0..) |*cl, i| {
-                if (self.wrap_width) |ww| {
-                    if (self.wrap_words and i > row_start and
-                        breakAllowedBefore(text, merged.items, i))
-                        last_opp = i;
-                    const is_ws = clusterIsWhitespace(text, cl.*);
-                    while (!is_ws and cl.x1 - row_x0 > ww and cl.x0 > row_x0) {
-                        var brk = i;
-                        if (last_opp) |o| {
-                            if (o > row_start) brk = o;
-                        }
-                        if (brk <= row_start) break;
-                        try rows.append(alloc, .{ .x0 = row_x0, .x1 = merged.items[brk].x0 });
-                        row_x0 = merged.items[brk].x0;
-                        row_idx += 1;
-                        for (merged.items[brk..i]) |*moved| moved.row = row_idx;
-                        row_start = brk;
-                        // Re-derive the opportunity set for the clusters
-                        // now on the fresh row (the still-overflowing
-                        // token may contain one, e.g. after a hyphen).
-                        last_opp = null;
-                        if (self.wrap_words) {
-                            var j = brk + 1;
-                            while (j <= i) : (j += 1) {
-                                if (breakAllowedBefore(text, merged.items, j)) last_opp = j;
-                            }
-                        }
-                    }
-                }
-                cl.row = row_idx;
-            }
-            const last_x1 = if (merged.items.len > 0) merged.items[merged.items.len - 1].x1 else 0;
-            try rows.append(alloc, .{ .x0 = row_x0, .x1 = last_x1 });
+        for (merged.items, 0..) |*cl, i| {
+            cl.blank = clusterIsWhitespace(text, cl.*);
+            cl.may_break = i > 0 and self.wrap_width != null and self.wrap_words and
+                breakAllowedBefore(text, merged.items, i);
         }
-        var width: f32 = 0;
-        for (rows.items) |r| width = @max(width, r.x1 - r.x0);
-
-        // Glyph rows: PlacedGlyph.row held the pre-merge cluster index.
-        // A HINT glyph carries the index of the cluster it was drawn
-        // BEFORE, which for a trailing hint is one past the end — hence
-        // the clamp, and the empty-line case where there is no cluster
-        // to inherit a row from at all.
-        for (glyphs.items) |*g| {
-            if (merged.items.len == 0 or remap.len == 0) {
-                g.row = 0;
-                continue;
-            }
-            g.row = merged.items[remap[@min(g.row, @as(u32, @intCast(remap.len - 1)))]].row;
-        }
-        // Hints add pen advance without a cluster, so the row spans
-        // computed above can under-report the line's real extent.
-        for (glyphs.items) |g| {
-            if (!g.hint) continue;
-            width = @max(width, g.x + g.advance - rows.items[g.row].x0);
-        }
+        // PlacedGlyph.row held the pre-merge cluster index. A HINT glyph
+        // carries the index of the cluster it was drawn BEFORE, which for a
+        // trailing hint is one past the end, hence the clamp.
+        for (glyphs.items) |*g|
+            g.cluster = if (remap.len == 0) 0 else remap[@min(g.row, @as(u32, @intCast(remap.len - 1)))];
+        const cut = try self.wrapRows(merged.items, glyphs.items);
+        errdefer alloc.free(cut.rows);
 
         return .{
             .glyphs = try glyphs.toOwnedSlice(alloc),
             .clusters = try merged.toOwnedSlice(alloc),
-            .rows = try rows.toOwnedSlice(alloc),
-            .width = width,
+            .rows = cut.rows,
+            .width = cut.width,
             .n_runs = n_runs,
             .n_notdef = n_notdef,
         };
+    }
+
+    const Cut = struct { rows: []WrapRow, width: f32 };
+
+    /// Soft wrap: greedy walk in visual order, writing each cluster's and
+    /// glyph's row. With `wrap_words` on, prefer the last UAX #14 break
+    /// opportunity seen on the row and fall back to a cluster boundary only
+    /// when a single unbreakable token exceeds the width. Whitespace
+    /// clusters never trigger a wrap — trailing spaces hang past the wrap
+    /// column. Caller frees the rows.
+    fn wrapRows(self: *Layout, clusters: []Cluster, glyphs: []PlacedGlyph) !Cut {
+        const alloc = self.alloc;
+        var rows: std.ArrayList(WrapRow) = .empty;
+        errdefer rows.deinit(alloc);
+        var row_x0: f32 = 0;
+        var row_idx: u32 = 0;
+        var row_start: usize = 0; // first cluster index of the row
+        var last_opp: ?usize = null; // break opportunity within this row
+        for (clusters, 0..) |*cl, i| {
+            if (self.wrap_width) |ww| {
+                if (i > row_start and cl.may_break) last_opp = i;
+                while (!cl.blank and cl.x1 - row_x0 > ww and cl.x0 > row_x0) {
+                    var brk = i;
+                    if (last_opp) |o| {
+                        if (o > row_start) brk = o;
+                    }
+                    if (brk <= row_start) break;
+                    try rows.append(alloc, .{ .x0 = row_x0, .x1 = clusters[brk].x0 });
+                    row_x0 = clusters[brk].x0;
+                    row_idx += 1;
+                    for (clusters[brk..i]) |*moved| moved.row = row_idx;
+                    row_start = brk;
+                    // Re-derive the opportunity set for the clusters
+                    // now on the fresh row (the still-overflowing
+                    // token may contain one, e.g. after a hyphen).
+                    last_opp = null;
+                    for (clusters[brk + 1 .. @max(brk + 1, i + 1)], brk + 1..) |next, j| {
+                        if (next.may_break) last_opp = j;
+                    }
+                }
+            }
+            cl.row = row_idx;
+        }
+        try rows.append(alloc, .{ .x0 = row_x0, .x1 = if (clusters.len > 0) clusters[clusters.len - 1].x1 else 0 });
+        var width: f32 = 0;
+        for (rows.items) |r| width = @max(width, r.x1 - r.x0);
+        for (glyphs) |*g| {
+            g.row = if (clusters.len == 0) 0 else clusters[g.cluster].row;
+            // Hints add pen advance without a cluster, so the row spans
+            // computed above can under-report the line's real extent.
+            if (g.hint) width = @max(width, g.x + g.advance - rows.items[g.row].x0);
+        }
+        return .{ .rows = try rows.toOwnedSlice(alloc), .width = width };
     }
 
     /// True when every byte of the cluster is a space or tab — those
@@ -1221,8 +1353,8 @@ test "layout: highlighted glyphs carry kinds and re-lay out on parse" {
     try testing.expectEqual(@as(u64, 0), plain.hl_gen);
     for (plain.glyphs) |g| try testing.expectEqual(@as(u8, 0), g.kind);
 
-    // The parse lands at the SAME revision — only the hl_gen key can
-    // invalidate the cached line.
+    // The parse lands at the SAME revision — only its generation can say
+    // that the cached line has to be looked at again.
     try hl.parse(&doc);
     const lit = try rig.layout.line(&doc, 0);
     try testing.expect(lit.hl_gen != 0);
@@ -1411,4 +1543,91 @@ test "layout: empty line yields one empty row and caret at 0" {
     const cp = Layout.caretPos(ll, 0);
     try testing.expectEqual(@as(f32, 0), cp.x);
     try testing.expectEqual(@as(u32, 0), cp.row);
+}
+
+test "layout: an edit lays out the lines it changed and keeps the rest" {
+    const a = testing.allocator;
+    const rig = TestRig.open(a) orelse return error.SkipZigTest;
+    defer rig.close(a);
+
+    var doc = try Document.initFromBytes(a, "# one\n\n**two** words\nthree\nfour\n");
+    defer doc.deinit();
+    var hl = try syntax.Highlighter.init(a, .markdown);
+    defer hl.deinit();
+    hl.attach(&doc);
+    try hl.parse(&doc);
+    rig.layout.hl = &hl;
+    for (0..5) |i| _ = try rig.layout.line(&doc, i);
+    try testing.expectEqual(@as(usize, 5), rig.layout.built);
+
+    // A letter in "three": one line is shaped, the ones below it only get
+    // their new place.
+    const at = doc.rope.lineToOffset(3);
+    try editAt(&doc, at, 0, "x");
+    try hl.parse(&doc);
+    for (0..5) |i| _ = try rig.layout.line(&doc, i);
+    try testing.expectEqual(@as(usize, 6), rig.layout.built);
+    try testing.expectEqual(doc.rope.lineToOffset(4), (try rig.layout.line(&doc, 4)).byte_start);
+
+    // A line break above them: they keep their glyphs under a new number.
+    rig.layout.moveLines(1, 0, 1);
+    try editAt(&doc, doc.rope.lineToOffset(1), 0, "\n");
+    try hl.parse(&doc);
+    for (0..6) |i| _ = try rig.layout.line(&doc, i);
+    try testing.expectEqual(@as(usize, 7), rig.layout.built);
+    try testing.expectEqualStrings("four", (try rig.layout.line(&doc, 5)).text);
+
+    // Colours alone are a reason too: the words turn into code.
+    try editAt(&doc, 0, 0, "```\n");
+    rig.layout.moveLines(0, 0, 1);
+    try hl.parse(&doc);
+    const ll = try rig.layout.line(&doc, 4);
+    try testing.expectEqualStrings("**two** words", ll.text);
+    for (ll.glyphs) |g| try testing.expectEqual(@intFromEnum(syntax.Kind.string), g.kind);
+}
+
+fn editAt(doc: *Document, at: usize, gone: usize, text: []const u8) !void {
+    var tx = @import("../editor/transaction.zig").Transaction.init(doc.revision);
+    defer tx.deinit(testing.allocator);
+    try tx.addReplace(testing.allocator, at, gone, text);
+    _ = try doc.applyTransaction(&tx);
+}
+
+test "layout: another wrap width cuts new rows without shaping" {
+    const a = testing.allocator;
+    const rig = TestRig.open(a) orelse return error.SkipZigTest;
+    defer rig.close(a);
+    var doc = try Document.initFromBytes(a, "some words that take several rows once the window is narrow enough");
+    defer doc.deinit();
+    rig.layout.setWrapWidth(300);
+    _ = try rig.layout.line(&doc, 0);
+    for ([_]f32{ 200, 90, 400 }) |w| {
+        rig.layout.setWrapWidth(w);
+        const kept = try rig.layout.line(&doc, 0);
+        var fresh = Layout.init(a, &rig.book);
+        defer fresh.deinit();
+        fresh.setWrapWidth(w);
+        const want = try fresh.line(&doc, 0);
+        try testing.expectEqualSlices(WrapRow, want.rows, kept.rows);
+        try testing.expectEqual(want.width, kept.width);
+        for (want.glyphs, kept.glyphs) |x, y| try testing.expectEqual(x.row, y.row);
+    }
+    try testing.expectEqual(@as(usize, 1), rig.layout.built);
+}
+
+test "layout: lines out of sight are let go once there are many" {
+    const a = testing.allocator;
+    const rig = TestRig.open(a) orelse return error.SkipZigTest;
+    defer rig.close(a);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    for (0..400) |_| try text.appendSlice(a, &@as([401:'\n']u8, @splat('m')) ++ "\n");
+    var doc = try Document.initFromBytes(a, text.items);
+    defer doc.deinit();
+    for (0..400) |i| {
+        rig.layout.frame();
+        _ = try rig.layout.line(&doc, i);
+        try testing.expect(rig.layout.cached_bytes < 2 * Layout.CACHE_BYTES);
+    }
+    try testing.expect(rig.layout.cache.count() < 200);
 }

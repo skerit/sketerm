@@ -19,8 +19,8 @@
 //!
 //! A scrollbar still needs a document height, which soft wrap makes
 //! unknowable without a full layout. `RowIndex` keeps a per-line
-//! wrapped-row count, ESTIMATED at 1 row for lines never laid out and
-//! REFINED (`note`) as the renderer touches them, in a Fenwick tree so
+//! wrapped-row count, ESTIMATED from the line's length (`estimate`) and
+//! REFINED (`note`) as the renderer touches it, in a Fenwick tree so
 //! `rowsBefore` (anchor -> scrollbar value) and `anchorAtRow`
 //! (scrollbar value -> anchor) are both O(log n).
 //!
@@ -54,6 +54,7 @@
 //! caller).
 
 const std = @import("std");
+const Rope = @import("../editor/rope.zig").Rope;
 
 /// First visible position: logical line, wrapped row within that line,
 /// and pixels of that row scrolled above the viewport top.
@@ -147,6 +148,94 @@ pub const RowIndex = struct {
             if (j <= n_lines) self.bit[j] += self.bit[i];
         }
         self.total = n_lines;
+    }
+
+    /// Replace the counts by what each line's length promises, `per_row`
+    /// bytes to a row.
+    pub fn estimate(self: *RowIndex, rope: *const Rope, per_row: f32) void {
+        if (!self.enabled or per_row < 1) return;
+        var line: usize = 0;
+        var len: usize = 0;
+        var it = rope.iterateRange(0, rope.len());
+        while (it.next()) |chunk| {
+            var from: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, chunk, from, '\n')) |e| : (from = e + 1) {
+                self.expect(line, len + e - from, per_row);
+                line += 1;
+                len = 0;
+            }
+            len += chunk.len - from;
+        }
+        self.expect(line, len, per_row);
+        self.rebuild();
+    }
+
+    fn expect(self: *RowIndex, line: usize, len: usize, per_row: f32) void {
+        if (line >= self.counts.len) return;
+        self.counts[line] = @max(1, @as(u32, @intFromFloat(@ceil(@as(f32, @floatFromInt(len)) / per_row))));
+    }
+
+    /// The lines [start, end] of `spans` are the folded ones, and no other.
+    pub fn hide(self: *RowIndex, spans: anytype) void {
+        if (!self.enabled) return;
+        @memset(self.hidden, false);
+        for (spans) |sp| {
+            if (sp.start_line >= self.hidden.len) continue;
+            @memset(self.hidden[sp.start_line..@min(sp.end_line + 1, self.hidden.len)], true);
+        }
+        self.rebuild();
+    }
+
+    /// An edit replaced the `gone` line breaks after `line` by `come`
+    /// others; every other line keeps its count.
+    pub fn splice(self: *RowIndex, line: usize, gone: usize, come: usize) void {
+        if (gone == come) return;
+        if (!self.enabled) {
+            self.total = self.total - gone + come;
+            return;
+        }
+        const n = self.counts.len - gone + come;
+        self.trySplice(line + 1, gone, come, n) catch {
+            self.free();
+            self.enabled = false;
+            self.total = n;
+        };
+    }
+
+    fn trySplice(self: *RowIndex, at: usize, gone: usize, come: usize, n: usize) !void {
+        const counts = try self.alloc.alloc(u32, n);
+        errdefer self.alloc.free(counts);
+        const hidden = try self.alloc.alloc(bool, n);
+        errdefer self.alloc.free(hidden);
+        const bit = try self.alloc.alloc(u32, n + 1);
+        @memcpy(counts[0..at], self.counts[0..at]);
+        @memcpy(hidden[0..at], self.hidden[0..at]);
+        @memset(counts[at..][0..come], 1);
+        @memset(hidden[at..][0..come], false);
+        @memcpy(counts[at + come ..], self.counts[at + gone ..]);
+        @memcpy(hidden[at + come ..], self.hidden[at + gone ..]);
+        self.free();
+        self.counts = counts;
+        self.hidden = hidden;
+        self.bit = bit;
+        self.rebuild();
+    }
+
+    /// Everything that is summed up from `counts` and `hidden`.
+    fn rebuild(self: *RowIndex) void {
+        self.total = 0;
+        self.known = 0;
+        self.hidden_lines = 0;
+        @memset(self.bit, 0);
+        for (self.counts, self.hidden, 1..) |rows, hidden, i| {
+            if (rows != 1) self.known += 1;
+            if (hidden) self.hidden_lines += 1 else {
+                self.bit[i] += rows;
+                self.total += rows;
+            }
+            const j = i + (i & (~i +% 1));
+            if (j < self.bit.len) self.bit[j] += self.bit[i];
+        }
     }
 
     fn add(self: *RowIndex, line: usize, delta: i64) void {
@@ -359,4 +448,28 @@ test "viewport: anchorAtRow round-trips across a large refined index" {
     // Past the end clamps to the last row of the last line.
     const last = idx.anchorAtRow(n, idx.totalRows(n) + 50);
     try testing.expectEqual(@as(usize, n - 1), last.line);
+}
+
+test "viewport: rows are guessed from the length, and kept across an edit" {
+    var rope = try Rope.initFromBytes(testing.allocator, "short\n" ++ &@as([95:0]u8, @splat('x')) ++ "\n\nend");
+    defer rope.deinit();
+    var idx = RowIndex.init(testing.allocator);
+    defer idx.deinit();
+    idx.reset(true, 4);
+    idx.estimate(&rope, 10);
+    try testing.expectEqual(@as(u32, 10), idx.rowsOf(1));
+    try testing.expectEqual(@as(usize, 13), idx.totalRows(4));
+
+    // Two breaks after line 0, then line 3 and the one after it joined.
+    idx.splice(0, 0, 2);
+    try testing.expectEqual(@as(usize, 15), idx.totalRows(6));
+    try testing.expectEqual(@as(u32, 10), idx.rowsOf(3));
+    try testing.expectEqual(@as(usize, 13), idx.rowsBefore(4));
+    idx.splice(3, 1, 0);
+    try testing.expectEqual(@as(usize, 14), idx.totalRows(5));
+
+    idx.hide(&[_]struct { start_line: usize, end_line: usize }{.{ .start_line = 3, .end_line = 3 }});
+    try testing.expectEqual(@as(usize, 4), idx.totalRows(5));
+    idx.hide(&[_]struct { start_line: usize, end_line: usize }{});
+    try testing.expectEqual(@as(usize, 14), idx.totalRows(5));
 }
