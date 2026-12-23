@@ -1068,6 +1068,8 @@ pub const Config = struct {
     editor_insert_spaces: bool = true,
     /// Which documents start with soft wrap on (per-tab from there).
     editor_soft_wrap: SoftWrap = .prose,
+    /// The folders on the way to the document, above the text.
+    editor_path_bar: bool = true,
     /// The whole document in miniature, in the scroll bar's place.
     editor_minimap: EditorMinimap = .window,
     /// Soft wrap prefers UAX #14 word/line-break opportunities; false
@@ -2881,6 +2883,7 @@ pub const keys = [_]Key{
     .{ .name = "editor_tab_width", .codec = .{ .int = .{ .min = 1, .max = 16 } } },
     .{ .name = "editor_insert_spaces", .codec = .bool },
     .{ .name = "editor_soft_wrap", .codec = .{ .enum_ = .{ .was_bool = .{ .yes = "always", .no = "never" } } } },
+    .{ .name = "editor_path_bar", .codec = .bool },
     .{ .name = "editor_minimap", .codec = .{ .enum_ = .{} } },
     .{ .name = "editor_wrap_words", .codec = .bool },
     .{ .name = "editor_line_numbers", .codec = .bool },

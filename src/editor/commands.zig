@@ -106,6 +106,7 @@ pub const Command = enum {
     toggle_wrap,
     toggle_outline,
     toggle_minimap,
+    toggle_path_bar,
     next_hunk,
     prev_hunk,
     // Language server.
@@ -130,6 +131,13 @@ pub const Command = enum {
     indent_width_4,
     indent_width_8,
     indent_auto,
+    // The document's language, and how it is written to disk.
+    set_language,
+    encoding_utf8,
+    encoding_utf16le,
+    encoding_utf16be,
+    line_ends_lf,
+    line_ends_crlf,
 };
 
 pub const COMMAND_COUNT: usize = reflect.fields(Command).len;
@@ -296,6 +304,7 @@ pub fn info(cmd: Command) Info {
             .accels = &.{"<Control><Shift>o"},
         },
         .toggle_minimap => .{ .label = "Toggle Minimap", .describe = "Show the whole document in miniature beside the text, or the scroll bar.", .accels = &.{} },
+        .toggle_path_bar => .{ .label = "Toggle Path Bar", .describe = "Show or hide the folders on the way to the document, above the text.", .accels = &.{} },
         .next_hunk => .{ .label = "Next Change", .describe = "Jump to the next change against HEAD.", .accels = &.{"F7"} },
         .prev_hunk => .{ .label = "Previous Change", .describe = "Jump to the previous change against HEAD.", .accels = &.{"<Shift>F7"} },
         .trigger_completion => .{ .label = "Trigger Completion", .describe = "Ask the language server for completions at the caret.", .accels = &.{"<Control>space"} },
@@ -334,6 +343,12 @@ pub fn info(cmd: Command) Info {
         .indent_width_2 => .{ .label = "Indent Width: 2", .describe = "Use an indent (and tab) width of 2 columns in this tab.", .accels = &.{} },
         .indent_width_4 => .{ .label = "Indent Width: 4", .describe = "Use an indent (and tab) width of 4 columns in this tab.", .accels = &.{} },
         .indent_width_8 => .{ .label = "Indent Width: 8", .describe = "Use an indent (and tab) width of 8 columns in this tab.", .accels = &.{} },
+        .set_language => .{ .label = "Set Language\u{2026}", .describe = "Say which language this document is in, for its colours and its language server.", .accels = &.{} },
+        .encoding_utf8 => .{ .label = "Encoding: UTF-8", .describe = "Write this document as UTF-8 when it is saved.", .accels = &.{} },
+        .encoding_utf16le => .{ .label = "Encoding: UTF-16, Little-Endian", .describe = "Write this document as UTF-16, the Windows way, when it is saved.", .accels = &.{} },
+        .encoding_utf16be => .{ .label = "Encoding: UTF-16, Big-Endian", .describe = "Write this document as big-endian UTF-16 when it is saved.", .accels = &.{} },
+        .line_ends_lf => .{ .label = "Line Ends: LF", .describe = "End lines as Linux and macOS do when this document is saved.", .accels = &.{} },
+        .line_ends_crlf => .{ .label = "Line Ends: CRLF", .describe = "End lines as Windows does when this document is saved.", .accels = &.{} },
         .indent_auto => .{ .label = "Indent Automatically (Detect / .editorconfig)", .describe = "Drop this tab's indentation override and use .editorconfig, the file's content, then the defaults.", .accels = &.{} },
     };
 }

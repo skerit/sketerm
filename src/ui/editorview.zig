@@ -155,6 +155,8 @@ const editorio = @import("editorio.zig");
 const editorjournal = @import("editorjournal.zig");
 const editorquick = @import("editorquick.zig");
 const editorminimap = @import("editorminimap.zig");
+const editorstatus = @import("editorstatus.zig");
+const editorpath = @import("editorpath.zig");
 const minimap = @import("../editor/minimap.zig");
 const deferred = @import("../editor/deferred.zig");
 const a11y = @import("../a11y/atspi.zig");
@@ -975,6 +977,12 @@ pub const EditorView = struct {
     /// The quick file picker's last listing (ui/editorquick.zig).
     quick: editorquick.State = .{},
     mini: editorminimap.State = .{},
+    status: editorstatus.State = .{},
+    /// Everything the status line says, as one text: what `editor-lang`
+    /// answers with, and what a screen reader reads.
+    status_text: [900:0]u8 = undefined,
+    status_text_len: usize = 0,
+    path: editorpath.State = .{},
 
     // ---- attach / teardown ------------------------------------------
 
@@ -1055,6 +1063,7 @@ pub const EditorView = struct {
             .linear_corrected => .linear_corrected,
         };
         self.git_gutter = cfg.editor_git_gutter;
+        if (!self.path.chosen) editorpath.setOn(self, cfg.editor_path_bar);
         if (!self.mini.chosen) editorminimap.setOn(self, switch (cfg.editor_minimap) {
             .window => self.pane == null,
             .always => true,
@@ -1188,6 +1197,14 @@ pub const EditorView = struct {
         tab.layout.theme = self.theme;
         tab.layout.invalidateAll();
         self.scheduleParse(tab);
+    }
+
+    /// Somebody said what language `tab` is in.
+    pub fn languageChanged(self: *EditorView, tab: *ETab) void {
+        self.ensureHighlighter(tab);
+        if (self.lsp) |m| m.detachTab(tab);
+        self.attachLsp(tab);
+        self.refresh(tab);
     }
 
     /// Bring the colours and the structure of the visible tab up to date:
@@ -2151,6 +2168,7 @@ pub const EditorView = struct {
         self.projects.deinit();
         self.results.deinit();
         self.quick.deinit();
+        self.path.deinit();
         if (self.project_markers) |m| self.allocator.free(m);
         if (self.atlas) |a| {
             // Reaching here with GL still live means no unrealize and
@@ -2286,6 +2304,7 @@ pub const EditorView = struct {
         editorjournal.buildBanner(self);
         // Above the change banner: it is about work that predates this
         // session, so it reads first.
+        c.gtk_box_append(@ptrCast(vbox), editorpath.build(self));
         c.gtk_box_append(@ptrCast(vbox), self.recover_box);
         c.gtk_box_append(@ptrCast(vbox), self.banner_box);
 
@@ -2338,20 +2357,7 @@ pub const EditorView = struct {
         c.gtk_box_append(@ptrCast(vbox), vp);
 
         // Status line.
-        const status = c.gtk_label_new("");
-        c.gtk_label_set_xalign(@ptrCast(status), 0);
-        // A label that cannot ellipsize asks for its whole text as its
-        // MINIMUM width, so a long message (an LSP server's version
-        // complaint) widened the whole window to fit it.
-        c.gtk_label_set_ellipsize(@ptrCast(status), c.PANGO_ELLIPSIZE_END);
-        c.gtk_widget_add_css_class(status, "dim-label");
-        c.gtk_widget_set_margin_start(status, 6);
-        c.gtk_widget_set_margin_bottom(status, 2);
-        c.gtk_box_append(@ptrCast(vbox), status);
-        self.status_label = @ptrCast(@alignCast(status));
-        // Right-click on the status line: the verbs behind what it
-        // reports (wrap, position, changes, diagnostics).
-        editormenu.attachStatusMenu(self, status.?);
+        c.gtk_box_append(@ptrCast(vbox), editorstatus.build(self));
 
         // Keyboard: IM context first (dead keys / compose), our chord
         // handler for what the IM leaves, pane bindings as fallback.
@@ -4133,10 +4139,13 @@ pub const EditorView = struct {
         // place a standalone host has to watch to keep its window title
         // honest.
         if (self.on_changed) |cb| cb(self.changed_ctx orelse undefined);
+        editorpath.update(self);
         const note = self.statusNote() orelse "";
-        const tab = self.active orelse return self.paintStatus("", note);
+        const shown = if (self.active) |t| (if (t.loading) null else t) else null;
+        editorstatus.update(self, shown);
+        const tab = self.active orelse return self.paintStatus("", "", note);
         var buf: [520:0]u8 = undefined;
-        if (tab.loading) return self.paintStatus("Loading…", note);
+        if (tab.loading) return self.paintStatus("Loading…", "Loading…", note);
         const lc = tab.doc.rope.offsetToLineCol(tab.sels.primary().head);
         const carets = tab.sels.count();
         const wrap_note: []const u8 = if (tab.wrap) "  —  Wrap" else "";
@@ -4155,21 +4164,24 @@ pub const EditorView = struct {
             std.fmt.bufPrint(&buf, "Ln {d}, Col {d}  —  {d} carets{s}{s}{s}{s}", .{ lc.line + 1, lc.col + 1, carets, lang_note, wrap_note, lsp_note, proj_note }) catch return
         else
             std.fmt.bufPrint(&buf, "Ln {d}, Col {d}{s}{s}{s}{s}", .{ lc.line + 1, lc.col + 1, lang_note, wrap_note, lsp_note, proj_note }) catch return;
-        self.paintStatus(txt, note);
+        var going_buf: [640]u8 = undefined;
+        const going = std.fmt.bufPrint(&going_buf, "{s}{s}", .{ lsp_note, proj_note }) catch "";
+        self.paintStatus(txt, std.mem.trimStart(u8, going, " \u{2014}"), note);
     }
 
-    /// The composed status line: what the document IS (position, wrap,
-    /// diagnostics, project) plus whatever transient message is still
-    /// live, in that order. The message goes LAST so the standing
-    /// facts never move around under the eye when one arrives.
-    fn paintStatus(self: *EditorView, base: []const u8, note: []const u8) void {
-        var out: [900:0]u8 = undefined;
-        const txt = blk: {
-            if (note.len == 0) break :blk std.fmt.bufPrintSentinel(&out, "{s}", .{base}, 0) catch return;
-            if (base.len == 0) break :blk std.fmt.bufPrintSentinel(&out, "{s}", .{note}, 0) catch return;
-            break :blk std.fmt.bufPrintSentinel(&out, "{s}  —  {s}", .{ base, note }, 0) catch return;
-        };
-        c.gtk_label_set_text(self.status_label, txt.ptr);
+    /// `all` is the whole line as text; the buttons say most of it, and
+    /// the label shows `going` and the message that is still live. The
+    /// message comes first: it is what was just asked for.
+    fn paintStatus(self: *EditorView, all: []const u8, going: []const u8, note: []const u8) void {
+        const sep: []const u8 = if (all.len > 0 and note.len > 0) "  —  " else "";
+        const text = std.fmt.bufPrintSentinel(&self.status_text, "{s}{s}{s}", .{ all, sep, note }, 0) catch "";
+        self.status_text_len = text.len;
+        var out: [1000:0]u8 = undefined;
+        const between: []const u8 = if (going.len > 0 and note.len > 0) "  —  " else "";
+        const shown = std.fmt.bufPrintSentinel(&out, "{s}{s}{s}", .{ note, between, going }, 0) catch return;
+        c.gtk_label_set_text(self.status_label, shown.ptr);
+        // After the text, which a label gives as its name by itself.
+        a11y.setLabel(@ptrCast(@alignCast(self.status_label)), text.ptr);
     }
 
     /// Post a NUL-terminated message (the in-module spelling; the
@@ -4937,6 +4949,8 @@ pub const EditorView = struct {
             .toggle_wrap => self.toggleWrap(tab),
             .toggle_outline => editoroutline.toggle(self),
             .toggle_minimap => editorminimap.toggle(self),
+            .toggle_path_bar => editorpath.toggle(self),
+            .set_language, .encoding_utf8, .encoding_utf16le, .encoding_utf16be, .line_ends_lf, .line_ends_crlf => editorstatus.run(self, tab, cmd),
             .quick_open => editorquick.open(self),
             .next_hunk => editorproj.stepHunk(self, true),
             .prev_hunk => editorproj.stepHunk(self, false),

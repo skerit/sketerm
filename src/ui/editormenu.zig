@@ -410,6 +410,7 @@ pub fn showMain(view: *EditorView, anchor: *c.GtkWidget, parent: *c.GtkWindow, p
     commandRow(m, view, .toggle_wrap, .{ .label = "Soft Wrap", .checked = if (doc) |tab| tab.wrap else false, .enabled = doc != null });
 
     commandRow(m, view, .toggle_minimap, .{ .label = "Minimap", .checked = view.mini.on });
+    commandRow(m, view, .toggle_path_bar, .{ .label = "Path Bar", .checked = view.path.on });
 
     const file = m.section();
     if (doc) |tab| if (TabCtx.make(root, view, tab)) |cx| {
@@ -440,7 +441,7 @@ fn isSplit(view: *EditorView) bool {
 }
 
 /// A row that runs `action`, with the key in force for it.
-fn commandRow(m: classicmenu.Menu, view: *EditorView, action: ecmd.Command, spec: classicmenu.Menu.Row) void {
+pub fn commandRow(m: classicmenu.Menu, view: *EditorView, action: ecmd.Command, spec: classicmenu.Menu.Row) void {
     const ctx = CommandCtx.make(m.root, view, action) orelse return;
     const key = if (view.keys.chordOf(action)) |chord| input.accelLabel(view.allocator, chord.keyval, chord.mods) else null;
     defer if (key) |k| view.allocator.free(k);

@@ -57,7 +57,7 @@ tabs need, deduplicated by `(host, root)` and refcounted per tab.
 * Each TAB has at most one project, so there is never a question of
   which root a document belongs to.
 * Anything that needs a single root (project search, the git gutter,
-  the status label) uses the **active tab's** project, so the answer
+  the status line) uses the **active tab's** project, so the answer
   follows the document the user is looking at.
 * The same root on two hosts is two projects.
 

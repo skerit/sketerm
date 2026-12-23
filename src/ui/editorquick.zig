@@ -192,10 +192,7 @@ fn build(view: *EditorView, parent: *c.GtkWidget) !void {
     ctx.selection = c.gtk_single_selection_new(@ptrCast(ctx.strings)).?;
     const factory = c.gtk_signal_list_item_factory_new();
     ctx.view = c.gtk_list_view_new(@ptrCast(ctx.selection), factory).?;
-    c.gtk_widget_add_css_class(ctx.view, "navigation-sidebar");
-    c.gtk_widget_add_css_class(ctx.view, "sketerm-quick-open");
-    // The class above has rows for a finger; this list is for reading.
-    cssutil.install("quickopen", ctx.view, ".sketerm-quick-open > row { min-height: 0; padding: 3px 8px; }");
+    makeDense(ctx.view);
     c.gtk_widget_set_focusable(ctx.view, 0);
     _ = c.g_signal_connect_data(factory, "setup", @ptrCast(&onSetup), @ptrCast(ctx), null, c.G_CONNECT_DEFAULT);
     _ = c.g_signal_connect_data(factory, "bind", @ptrCast(&onBind), @ptrCast(ctx), null, c.G_CONNECT_DEFAULT);
@@ -241,6 +238,13 @@ fn build(view: *EditorView, parent: *c.GtkWidget) !void {
     c.adw_dialog_set_focus(f.dialog, ctx.entry);
 
     if (root.len > 0) startListing(view, root);
+}
+
+/// Rows for reading: `navigation-sidebar` alone has them for a finger.
+pub fn makeDense(list: *c.GtkWidget) void {
+    c.gtk_widget_add_css_class(list, "navigation-sidebar");
+    c.gtk_widget_add_css_class(list, "sketerm-quick-open");
+    cssutil.install("quickopen", list, ".sketerm-quick-open > row { min-height: 0; padding: 3px 8px; }");
 }
 
 /// The project of the document in front became known while the dialog

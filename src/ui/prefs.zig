@@ -2049,6 +2049,7 @@ fn editorPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     const view_group = c.adw_preferences_group_new();
     c.adw_preferences_group_set_title(@ptrCast(@alignCast(view_group)), "View");
     addEnumRow(@ptrCast(@alignCast(view_group)), ctx, "Wrap long lines", "How a document opens. Alt+Z changes it for one.", "editor_soft_wrap", &soft_wrap_labels);
+    addSwitchRow(@ptrCast(@alignCast(view_group)), ctx, "Path bar", "The folders on the way to the document, above the text. A click on one lists what is beside it.", &ctx.cfg.editor_path_bar, applyOnly);
     addEnumRow(@ptrCast(@alignCast(view_group)), ctx, "Minimap", "The whole document in miniature, in the scroll bar's place.", "editor_minimap", &minimap_labels);
     addSwitchRow(@ptrCast(@alignCast(view_group)), ctx, "Wrap at word boundaries", "Soft wrap breaks between words (UAX #14). Off wraps at any character.", &ctx.cfg.editor_wrap_words, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(view_group)), ctx, "Line numbers", "Show the line-number gutter.", &ctx.cfg.editor_line_numbers, applyOnly);

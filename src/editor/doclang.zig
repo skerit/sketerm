@@ -25,6 +25,8 @@ pub const DocLang = struct {
     alloc: Allocator,
     /// Null = plain text.
     lang: ?Lang = null,
+    /// What somebody said the language is, whatever the file looks like.
+    chosen: union(enum) { auto, lang: ?Lang } = .auto,
     ec: editorconfig.Props = .{},
     detected: ?indentation.Detected = null,
     override: indentation.Override = .{},
@@ -52,7 +54,10 @@ pub const DocLang = struct {
     /// @return true when it changed.
     pub fn detectLanguage(self: *DocLang, path: ?[]const u8, doc: *const Document) bool {
         var buf: [languages.HEAD_PROBE]u8 = undefined;
-        const want = languages.detect(path, headOf(doc, &buf));
+        const want = switch (self.chosen) {
+            .auto => languages.detect(path, headOf(doc, &buf)),
+            .lang => |l| l,
+        };
         if (want == self.lang) return false;
         self.lang = want;
         self.folds.invalidate();

@@ -157,9 +157,7 @@ pub fn inspect(view: *EditorView, data: ?[]const u8) ?Info {
     };
     info.documents = view.tabs.items.len;
     for (view.tabs.items) |t| info.documents_read += @intFromBool(!t.unloaded);
-    if (!view.widgets_dead) {
-        if (c.gtk_label_get_text(view.status_label)) |txt| info.status = std.mem.span(txt);
-    }
+    info.status = view.status_text[0..view.status_text_len];
     const off_text = data orelse return info;
     const offset = std.fmt.parseInt(usize, std.mem.trim(u8, off_text, " "), 10) catch return info;
     if (offset >= tab.doc.rope.len()) return info;

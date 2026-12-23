@@ -764,6 +764,7 @@ editor *font* is per-profile.
 | `editor_tab_width` | int | `4` | 1..16. The fallback indent and tab width: a per-tab override, a language that requires tabs, `.editorconfig` and the file's own indentation all come first (docs/editor-commands.md, "Indentation"). |
 | `editor_insert_spaces` | bool | `true` | False inserts a real tab. The fallback style, under the same precedence. |
 | `editor_soft_wrap` | enum | `prose` | Which documents open with their long lines wrapped: `prose` (Markdown, plain text, LaTeX and commit messages, not code), `always` or `never`; Alt+Z changes it for one. `true` and `false` from before still mean `always` and `never`. |
+| `editor_path_bar` | bool | `true` | The folders on the way to the document, above the text; a click on one lists what is beside it. "Toggle Path Bar" changes it for one editor. |
 | `editor_minimap` | enum | `window` | The whole document in miniature, in the scroll bar's place: `window` (in the editor's own window, not in a pane), `always` or `never`. "Toggle Minimap" changes it for one editor. |
 | `editor_wrap_words` | bool | `true` | Soft wrap prefers UAX #14 word/line-break opportunities; `false` wraps at any grapheme (denser, useful for logs and minified text). A token wider than the view wraps mid-token either way. |
 | `editor_auto_indent` | bool | `true` | Enter deepens the indent after an opening bracket and drops a pending closer onto its own line. `false` copies the previous line's leading whitespace only. |
