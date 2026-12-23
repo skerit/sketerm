@@ -15,6 +15,8 @@ const Terminal = @import("../terminal.zig").Terminal;
 const tabforest_mod = @import("tabforest.zig");
 const tabsidebar_mod = @import("tabsidebar.zig");
 const webgroup = @import("webgroup.zig");
+const WebFace = @import("webface.zig").WebFace;
+const input = @import("input.zig");
 const logActionError = winmod.logActionError;
 const showToast = winmod.showToast;
 const tabPageForPane = winmod.tabPageForPane;
@@ -184,11 +186,15 @@ pub fn browserPagesInSidebar(self: *Window) bool {
 }
 
 /// The pane the selected tab is focused on — which face the sidebar
-/// and the new-tab action are talking about. `last_focused` is
-/// validated the way tabchrome does it: a closed pane's address can
-/// be reused, so the pointer must still be a live pane of THIS tab.
+/// and the new-tab action are talking about.
 pub fn selectedTabPane(self: *Window) ?*Pane {
-    const page = c.adw_tab_view_get_selected_page(self.tab_view) orelse return null;
+    return tabPane(self, c.adw_tab_view_get_selected_page(self.tab_view) orelse return null);
+}
+
+/// The pane `page` is focused on. `last_focused` is validated the way
+/// tabchrome does it: a closed pane's address can be reused, so the
+/// pointer must still be a live pane of THIS tab.
+fn tabPane(self: *Window, page: *c.AdwTabPage) ?*Pane {
     const child = c.adw_tab_page_get_child(page) orelse return null;
     if (Window.tabTreeOf(page)) |t| {
         if (t.last_focused) |lf| {
@@ -209,7 +215,12 @@ pub fn selectedTabPane(self: *Window) ?*Pane {
 pub fn sidebarGroup(self: *Window) ?*webgroup.Group {
     if (self.destroying) return null;
     if (!self.browserPagesInSidebar()) return null;
-    const pane = self.selectedTabPane() orelse return null;
+    return browserIn(self, c.adw_tab_view_get_selected_page(self.tab_view) orelse return null);
+}
+
+/// The browser `tab` is showing, if that is what it shows.
+fn browserIn(self: *Window, tab: *c.AdwTabPage) ?*webgroup.Group {
+    const pane = tabPane(self, tab) orelse return null;
     if (!pane.webFaceVisible()) return null;
     return webgroup.Group.fromPane(pane);
 }
@@ -308,6 +319,86 @@ pub fn tabTreeStep(self: *Window, forward: bool) void {
     const page = c.adw_tab_view_get_selected_page(self.tab_view) orelse return;
     const next = (self.tab_forest.stepVisible(self.allocator, page, forward) catch return) orelse return;
     c.adw_tab_view_set_selected_page(self.tab_view, next);
+}
+
+/// Where the tab keys stop: at a tab of the window, and there at each
+/// page of the browser it shows.
+const TabStop = struct { tab: *c.AdwTabPage, page: ?*WebFace = null };
+
+/// The next, the previous and the N-th tab where a tab can be a page of
+/// a browser: the keys go through its pages, and from the last one on to
+/// the window's next tab. That is so in the browser's own windows, and in
+/// a terminal window whose only tab is a browser.
+/// @return false when the window should handle `action` itself.
+pub fn pageTabAction(self: *Window, action: input.Action) bool {
+    switch (action) {
+        .next_tab, .prev_tab => {},
+        .goto_tab_1, .goto_tab_2, .goto_tab_3, .goto_tab_4, .goto_tab_5, .goto_tab_6, .goto_tab_7, .goto_tab_8, .goto_tab_9 => {},
+        else => return false,
+    }
+    const tabs: usize = @intCast(c.adw_tab_view_get_n_pages(self.tab_view));
+    if (tabs > 1 and !Window.webIdentity()) return false;
+    var stops: std.ArrayList(TabStop) = .empty;
+    defer stops.deinit(self.allocator);
+    const now = tabStops(self, &stops) catch return false;
+    const n = stops.items.len;
+    // No browser has several pages, and the window's own way will do.
+    if (n <= tabs) return false;
+    const to: usize = switch (action) {
+        .next_tab => (now + 1) % n,
+        .prev_tab => (now + n - 1) % n,
+        else => @intFromEnum(action) - @intFromEnum(input.Action.goto_tab_1),
+    };
+    if (to >= n) return true;
+    const stop = stops.items[to];
+    c.adw_tab_view_set_selected_page(self.tab_view, stop.tab);
+    if (stop.page) |face| if (face.group()) |g| g.setActive(face);
+    return true;
+}
+
+/// Every stop, in the order the user sees them.
+/// @return which one is on screen.
+fn tabStops(self: *Window, out: *std.ArrayList(TabStop)) !usize {
+    const selected = c.adw_tab_view_get_selected_page(self.tab_view);
+    var pages: std.ArrayList(*WebFace) = .empty;
+    defer pages.deinit(self.allocator);
+    var now: usize = 0;
+    var i: c_int = 0;
+    while (i < c.adw_tab_view_get_n_pages(self.tab_view)) : (i += 1) {
+        const tab = c.adw_tab_view_get_nth_page(self.tab_view, i) orelse continue;
+        if (tab == selected) now = out.items.len;
+        const g = browserIn(self, tab) orelse {
+            try out.append(self.allocator, .{ .tab = tab });
+            continue;
+        };
+        pages.clearRetainingCapacity();
+        // The sidebar's tree leaves out what is collapsed; the strip in
+        // the pane is a flat row.
+        if (self.browserPagesInSidebar())
+            try g.forest.flattenVisible(self.allocator, &pages)
+        else for (g.pages.items) |p| try pages.append(self.allocator, p.face);
+        for (pages.items) |face| {
+            if (tab == selected and face == g.active()) now = out.items.len;
+            try out.append(self.allocator, .{ .tab = tab, .page = face });
+        }
+    }
+    return now;
+}
+
+/// The tab keys in the browser's windows, on the window in CAPTURE
+/// phase: AdwTabView takes them on their way down, and knows of the
+/// window's own tabs only.
+pub fn onTabKey(
+    _: *c.GtkEventControllerKey,
+    keyval: c_uint,
+    _: c_uint,
+    state: c.GdkModifierType,
+    user: ?*anyopaque,
+) callconv(.c) c.gboolean {
+    const self = cast.userData(Window, user);
+    if (self.destroying) return 0;
+    const action = input.matchWithDefaults(self.bindings.items, keyval, state) orelse return 0;
+    return @intFromBool(pageTabAction(self, action));
 }
 
 /// Web tab nested under `opener` in the tab tree (a page popup or

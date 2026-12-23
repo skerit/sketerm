@@ -92,6 +92,7 @@ comptime {
     _ = @import("web/stream.zig");
     _ = @import("web/streamsrv.zig");
     _ = @import("web/route.zig");
+    _ = @import("web/commands.zig");
     _ = @import("web/cefargs.zig");
     _ = @import("web/webkeys.zig");
     _ = @import("web/ozone.zig");
@@ -259,6 +260,7 @@ comptime {
     // here by name. Proven with a deliberately failing canary.
     _ = @import("ui/webface.zig");
     _ = @import("ui/webface/containers.zig");
+    _ = @import("ui/webface/commands.zig");
     _ = @import("ui/webface/cookiesync.zig");
     _ = @import("ui/webface/screen.zig");
     _ = @import("ui/webface/dropdata.zig");

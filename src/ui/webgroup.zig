@@ -272,9 +272,8 @@ pub const Group = struct {
         self.notifyWindow();
     }
 
-    /// The last page is gone. In a terminal window the pane goes back to
-    /// whatever was underneath; in the browser's own windows that is a
-    /// shell nobody asked for, so the pane goes too.
+    /// The last page is gone. A shell under it that the user knows of
+    /// comes back into view; one he never saw goes with the pane.
     ///
     /// `detachWeb` FREES this group (it runs the face contract's
     /// deinit), so the window is resolved first and nothing touches
@@ -283,7 +282,11 @@ pub const Group = struct {
     fn detachAll(self: *Group) void {
         const win = self.ownerWindow();
         const pane = self.pane;
-        if (win) |w| if (@import("window.zig").Window.webIdentity()) return w.closePane(pane);
+        if (win) |w| {
+            // The page of a popup is its whole window.
+            if (w.popup_window) return w.closePaneUnprompted(pane);
+            if (@import("window.zig").Window.webIdentity() or !pane.shellKnown()) return w.closePane(pane);
+        }
         pane.detachWeb();
         if (win) |w| w.sidebarRefresh();
     }

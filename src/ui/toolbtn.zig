@@ -13,6 +13,7 @@
 //! not ship the name at all falls back to a text label), so the worst
 //! case is a labelled button rather than an invisible one.
 
+const std = @import("std");
 const c = @import("../c.zig").c;
 const iconload = @import("iconload.zig");
 const cssutil = @import("cssutil.zig");
@@ -63,6 +64,11 @@ pub fn setIcon(btn: *c.GtkWidget, anchor: *c.GtkWidget, icon: [*:0]const u8, tex
 pub fn iconOrText(anchor: *c.GtkWidget, icon: [*:0]const u8, text: [*:0]const u8) *c.GtkWidget {
     if (iconAvailable(icon)) return iconload.newImageIcon(anchor, icon, ICON_PX);
     return c.gtk_label_new(text).?;
+}
+
+/// A tooltip that ends with the key that does the same, if there is one.
+pub fn tipWithKey(buf: []u8, text: [:0]const u8, key: ?[:0]const u8) [:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s} ({s})", .{ text, key orelse return text }, 0) catch text;
 }
 
 /// A framed icon button, wired but NOT appended and NOT flattened --

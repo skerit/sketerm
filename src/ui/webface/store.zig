@@ -9,6 +9,7 @@ const cast = @import("../../util/cast.zig");
 const proto = @import("../../web/protocol.zig");
 const toolbtn = @import("../toolbtn.zig");
 const webstore = @import("../webstore.zig");
+const commands = @import("commands.zig");
 const host_mod = @import("../webface.zig");
 const WebFace = host_mod.WebFace;
 
@@ -194,14 +195,15 @@ pub fn updateStar(self: *WebFace) void {
     if (self.widgets_dead) return;
     const on = self.bookmark_id != 0;
     const icon: [*:0]const u8 = if (on) "sketerm-starred-symbolic" else "sketerm-non-starred-symbolic";
-    const tip: [*:0]const u8 = if (on) "Remove this page from bookmarks" else "Bookmark this page";
+    var buf: [96]u8 = undefined;
+    const tip = commands.tip(self, &buf, .bookmark, if (on) "Remove this page from bookmarks" else "Bookmark this page");
     if (self.star_btn) |btn| {
         toolbtn.setIcon(btn, self.bar, icon, if (on) "Bookmarked" else "Bookmark");
-        c.gtk_widget_set_tooltip_text(btn, tip);
+        c.gtk_widget_set_tooltip_text(btn, tip.ptr);
         return;
     }
     c.gtk_entry_set_icon_from_icon_name(@ptrCast(self.entry), c.GTK_ENTRY_ICON_SECONDARY, icon);
-    c.gtk_entry_set_icon_tooltip_text(@ptrCast(self.entry), c.GTK_ENTRY_ICON_SECONDARY, tip);
+    c.gtk_entry_set_icon_tooltip_text(@ptrCast(self.entry), c.GTK_ENTRY_ICON_SECONDARY, tip.ptr);
 }
 
 pub fn onEntryIconPress(_: *c.GtkEntry, pos: c.GtkEntryIconPosition, user: ?*anyopaque) callconv(.c) void {

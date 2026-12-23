@@ -26,6 +26,7 @@ const Config = @import("../config.zig").Config;
 const file_commands = @import("../filebrowser/commands.zig");
 const editor_commands = @import("../editor/commands.zig");
 const viewer_commands = @import("../viewer_commands.zig");
+const web_commands = @import("../web/commands.zig");
 const editorkeys = @import("editorkeys.zig");
 const EditorWindow = @import("editorwin.zig").EditorWindow;
 
@@ -120,8 +121,9 @@ pub fn showShortcuts(allocator: std.mem.Allocator, parent: ?*c.GtkWindow, identi
     // The editor and the viewer have windows of their own, without panes.
     const panes = if (parent) |p| @import("remotectl.zig").windowFromGtk(p) != null else true;
     switch (identity) {
-        .terminal, .web => {},
+        .terminal => {},
         .files => addFileKeys(box, allocator),
+        .web => addWebKeys(box, allocator, &config, list.items),
         .editor => addEditorKeys(box, allocator, &config),
         .viewer => addViewerKeys(box, allocator),
     }
@@ -129,6 +131,7 @@ pub fn showShortcuts(allocator: std.mem.Allocator, parent: ?*c.GtkWindow, identi
         // The heading also says why a key listed twice does the first thing.
         addHeading(box, switch (identity) {
             .files => "Everywhere, unless the file browser uses the key",
+            .web => "Everywhere, unless the web page uses the key",
             .editor => "Everywhere, unless the editor uses the key",
             else => "Everywhere",
         });
@@ -140,6 +143,7 @@ pub fn showShortcuts(allocator: std.mem.Allocator, parent: ?*c.GtkWindow, identi
     }
     if (identity == .terminal) {
         addFileKeys(box, allocator);
+        addWebKeys(box, allocator, &config, list.items);
         addEditorKeys(box, allocator, &config);
     }
 
@@ -157,6 +161,32 @@ fn addFileKeys(box: *c.GtkWidget, allocator: std.mem.Allocator) void {
         const key = @import("browser/commands.zig").keyLabel(allocator, null, cmd) orelse continue;
         defer allocator.free(key);
         addKey(box, key, file_commands.label(cmd));
+    }
+}
+
+/// Several of these have two well-known keys, so a row names each one
+/// that works here.
+fn addWebKeys(box: *c.GtkWidget, allocator: std.mem.Allocator, config: *const Config, bindings: []const input.Binding) void {
+    const commands = @import("webface/commands.zig");
+    const window: commands.WindowKeys = .{ .bindings = bindings, .configured = config.keybinds.items };
+    addHeading(box, "On a web page");
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    for (0..web_commands.COMMAND_COUNT) |i| {
+        const cmd: web_commands.Command = @enumFromInt(i);
+        text.clearRetainingCapacity();
+        for (web_commands.accels(cmd, commands.place())) |accel| {
+            // The one on the number pad goes without saying.
+            if (std.mem.indexOf(u8, accel, "KP_") != null) continue;
+            const key = input.parseAccel(accel) orelse continue;
+            if (!window.works(cmd, key.keyval, key.mods)) continue;
+            const label = input.accelLabel(allocator, key.keyval, key.mods) orelse continue;
+            defer allocator.free(label);
+            text.print(allocator, "{s}{s}", .{ if (text.items.len == 0) "" else ", ", label }) catch return;
+        }
+        if (text.items.len == 0) continue;
+        text.append(allocator, 0) catch return;
+        addKey(box, text.items[0 .. text.items.len - 1 :0], web_commands.label(cmd));
     }
 }
 
@@ -212,7 +242,7 @@ fn addKey(box: *c.GtkWidget, key: [:0]const u8, does: [:0]const u8) void {
     const row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 12).?;
     const accel = c.gtk_label_new(key.ptr).?;
     c.gtk_label_set_xalign(@ptrCast(accel), 1);
-    c.gtk_widget_set_size_request(accel, 190, -1);
+    c.gtk_widget_set_size_request(accel, 240, -1);
     c.gtk_widget_add_css_class(accel, "sketerm-shortcut-accel");
     c.gtk_box_append(@ptrCast(row), accel);
     const desc = c.gtk_label_new(does.ptr).?;
@@ -271,6 +301,7 @@ pub fn appendHelp(
     const about = std.fmt.bufPrintSentinel(&zbuf, "About {s}", .{identity.appName()}, 0) catch "About";
     help.itemIcon(about.ptr, .{ .name = "help-about-symbolic" }, &onAbout, @ptrCast(ctx));
 }
+
 /// Open a main menu below the button it belongs to.
 pub fn popupUnder(root: *classicmenu.Root, button: *c.GtkWidget) *c.GtkWidget {
     return root.popup(

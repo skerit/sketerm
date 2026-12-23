@@ -209,9 +209,8 @@ fn iconButton(icon_name: [*:0]const u8, text: [*:0]const u8) *c.GtkWidget {
 fn setTip(win: *ViewerWindow, btn: *c.GtkWidget, cmd: Command, text: [:0]const u8) void {
     const key = keyLabel(win.allocator, cmd, win.options.close_on_space);
     defer if (key) |k| win.allocator.free(k);
-    var buf: [96:0]u8 = undefined;
-    const tip = if (key) |k| std.fmt.bufPrintSentinel(&buf, "{s} ({s})", .{ text, k }, 0) catch text else text;
-    c.gtk_widget_set_tooltip_text(btn, tip.ptr);
+    var buf: [96]u8 = undefined;
+    c.gtk_widget_set_tooltip_text(btn, toolbtn.tipWithKey(&buf, text, key).ptr);
 }
 
 /// The header bar. It shows only what the file on show can do (`sync`).

@@ -1,10 +1,11 @@
-//! Page-view tools: the find bar, reader mode and zoom. Split out of `webface.zig`; the `WebFace` methods are free functions
-//! taking `*WebFace`, re-exported from `WebFace` by name.
+//! Page-view tools: the find bar, reader mode, zoom and the page's
+//! clipboard keys. Split out of `webface.zig`; the `WebFace` methods are
+//! free functions taking `*WebFace`, re-exported from `WebFace` by name.
 
 const std = @import("std");
 const c = @import("../../c.zig").c;
 const cast = @import("../../util/cast.zig");
-const input = @import("../input.zig");
+const commands = @import("commands.zig");
 const proto = @import("../../web/protocol.zig");
 const reader_model = @import("../../web/reader.zig");
 const webreader = @import("../webreader.zig");
@@ -19,6 +20,8 @@ pub fn openFind(self: *WebFace) void {
     if (self.widgets_dead) return;
     c.gtk_widget_set_visible(self.find_bar, 1);
     _ = c.gtk_widget_grab_focus(self.find_entry);
+    // What is typed next replaces the last search.
+    c.gtk_editable_select_region(@ptrCast(self.find_entry), 0, -1);
 }
 
 pub fn closeFind(self: *WebFace) void {
@@ -212,21 +215,17 @@ pub fn readerLinkCb(ctx: ?*anyopaque, url: []const u8) void {
     self.navigate(url);
 }
 
-/// Keys the reader did not want. Escape leaves; everything else
-/// gets the pane/window bindings, so a focused reader is no more of
-/// a keyboard trap than a focused page.
+/// Keys the reader did not want. Escape leaves; everything else goes
+/// where the page's keys go, so a focused reader is no more of a
+/// keyboard trap than a focused page.
 pub fn readerKeyCb(ctx: ?*anyopaque, keyval: c.guint, state: c.GdkModifierType) bool {
     const self = cast.userData(WebFace, ctx);
     if (keyval == c.GDK_KEY_Escape) {
         self.exitReader();
         return true;
     }
-    if (self.pane) |pane| {
-        if (pane.input_ctx) |ictx| {
-            if (input.fallbackToPaneBindings(ictx, keyval, state)) |handled| return handled != 0;
-        }
-    }
-    return false;
+    const handled = commands.pressed(self, keyval, state) orelse return false;
+    return handled != 0;
 }
 
 pub fn onReaderToggled(btn: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
@@ -275,31 +274,23 @@ pub fn setZoomLevel(self: *WebFace, level_x100: i32) void {
     self.cl.post(proto.SetZoom{ .view = self.view, .level_x100 = level_x100 });
 }
 
-/// Face-local chords, tried after the window bindings and before
-/// the page: Ctrl+F (find), Ctrl+=/-/0 (zoom), Ctrl+V/C/X.
+/// Ctrl+V, C and X on the page.
 ///
-/// A page never sees these — the same trade every browser makes.
-/// The clipboard three MUST be claimed rather than forwarded: the
-/// engine's own clipboard is empty here, so letting Ctrl+V reach
-/// the page runs a real Paste of nothing, which REPLACES the
-/// selection — select-all then paste would wipe the field. They
-/// fall through when the helper is too old to answer, so an
-/// unsupported helper degrades to the old behaviour instead of
-/// silently eating the chord.
-pub fn faceChord(self: *WebFace, keyval: c.guint, state: c.GdkModifierType) bool {
+/// These MUST be claimed rather than forwarded: the engine's own
+/// clipboard is empty here, so letting Ctrl+V reach the page runs a real
+/// Paste of nothing, which REPLACES the selection -- select-all then
+/// paste would wipe the field. They fall through when the helper is too
+/// old to answer, so an unsupported helper degrades to the old behaviour
+/// instead of silently eating the key.
+pub fn clipboardKey(self: *WebFace, keyval: c.guint, state: c.GdkModifierType) bool {
     const s: c_int = @intCast(state);
     if (s & c.GDK_CONTROL_MASK == 0 or s & c.GDK_ALT_MASK != 0) return false;
-    switch (c.gdk_keyval_to_lower(keyval)) {
-        c.GDK_KEY_f => self.openFind(),
-        c.GDK_KEY_equal, c.GDK_KEY_plus, c.GDK_KEY_KP_Add => self.zoomStep(1),
-        c.GDK_KEY_minus, c.GDK_KEY_KP_Subtract => self.zoomStep(-1),
-        c.GDK_KEY_0, c.GDK_KEY_KP_0 => self.zoomReset(),
-        c.GDK_KEY_v => return self.pasteFromClipboard(),
-        c.GDK_KEY_c => return self.copyToClipboard(false),
-        c.GDK_KEY_x => return self.copyToClipboard(true),
-        else => return false,
-    }
-    return true;
+    return switch (c.gdk_keyval_to_lower(keyval)) {
+        c.GDK_KEY_v => self.pasteFromClipboard(),
+        c.GDK_KEY_c => self.copyToClipboard(false),
+        c.GDK_KEY_x => self.copyToClipboard(true),
+        else => false,
+    };
 }
 
 pub const MenuCtx = wf_menus.MenuCtx;

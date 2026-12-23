@@ -230,6 +230,7 @@ const wf_screen = @import("webface/screen.zig");
 const wf_store = @import("webface/store.zig");
 const wf_prompts = @import("webface/prompts.zig");
 const wf_fedcm = @import("webface/fedcm.zig");
+const wf_cmds = @import("webface/commands.zig");
 const wf_menus = @import("webface/menus.zig");
 const wf_dl = @import("webface/downloads.zig");
 const wf_client = @import("webface/client.zig");
@@ -1105,7 +1106,7 @@ pub const WebFace = struct {
     /// Non-modal permission banner between the toolbar and the page.
     perm_bar: *c.GtkWidget = undefined,
     perm_label: *c.GtkWidget = undefined,
-    /// Find-in-page bar (Ctrl+F): hidden until opened. Built by hand --
+    /// Find-in-page bar: hidden until opened. Built by hand --
     /// this tree has no shared findbar helper yet.
     find_bar: *c.GtkWidget = undefined,
     find_entry: *c.GtkWidget = undefined,
@@ -2482,7 +2483,7 @@ pub const WebFace = struct {
         // Same construction, same reason: choosing an account is the page's own business, not the window's.
         wf_fedcm.build(self);
 
-        // Find-in-page bar (Ctrl+F), hidden until opened. Same toolbar
+        // Find-in-page bar, hidden until opened. Same toolbar
         // styling as the address bar above it.
         self.find_bar = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 4);
         c.gtk_widget_add_css_class(self.find_bar, "toolbar");
@@ -2604,6 +2605,16 @@ pub const WebFace = struct {
         c.gtk_widget_add_css_class(self.dl_strip, "sketerm-web-dlstrip");
         c.gtk_widget_set_visible(self.dl_strip, 0);
         c.gtk_box_append(@ptrCast(self.root_box), self.dl_strip);
+
+        const bar_keys = c.gtk_event_controller_key_new();
+        _ = c.g_signal_connect_data(@ptrCast(bar_keys), "key-pressed", @ptrCast(&wf_cmds.onBarKey), self, null, 0);
+        c.gtk_widget_add_controller(self.root_box, @ptrCast(bar_keys));
+        self.track(bar_keys);
+        const tab_keys = c.gtk_event_controller_key_new();
+        c.gtk_event_controller_set_propagation_phase(@ptrCast(tab_keys), c.GTK_PHASE_CAPTURE);
+        _ = c.g_signal_connect_data(@ptrCast(tab_keys), "key-pressed", @ptrCast(&wf_cmds.onTabKey), self, null, 0);
+        c.gtk_widget_add_controller(self.root_box, @ptrCast(tab_keys));
+        self.track(tab_keys);
     }
 
     /// The certificate interstitial: a full-face panel, opaque and
@@ -3089,7 +3100,7 @@ pub const WebFace = struct {
             @ptrCast(self.reload_btn),
             if (self.loading) "process-stop-symbolic" else "view-refresh-symbolic",
         );
-        c.gtk_widget_set_tooltip_text(self.reload_btn, if (self.loading) "Stop" else "Reload");
+        wf_cmds.syncTips(self);
         self.setUrl(ev.url);
     }
 
@@ -3103,6 +3114,7 @@ pub const WebFace = struct {
         // pending page itself arriving, even when it is the page a moved
         // tab already showed (`setRoute`).
         const unchanged = if (self.url) |u| std.mem.eql(u8, u, url) else false;
+        const typing = !self.widgets_dead and focusWithin(self.entry) and !self.barUntouched();
         if (self.pending_url) |p| {
             if (!unchanged or std.mem.eql(u8, p, url)) {
                 self.allocator.free(p);
@@ -3124,6 +3136,20 @@ pub const WebFace = struct {
         }
         if (self.widgets_dead) return;
         self.updateSiteButton();
+        // Never fight the user's typing.
+        if (!typing) self.showAddress();
+    }
+
+    /// Whether the bar says what `showAddress` put there, or nothing.
+    fn barUntouched(self: *WebFace) bool {
+        const text = c.gtk_editable_get_text(@ptrCast(self.entry)) orelse return true;
+        const said = std.mem.span(@as([*:0]const u8, @ptrCast(text)));
+        return said.len == 0 or std.mem.eql(u8, said, self.url orelse "");
+    }
+
+    /// Put the page's address in the bar, over whatever was typed there.
+    pub fn showAddress(self: *WebFace) void {
+        const url = self.url orelse self.pending_url orelse "";
         // A blank page has no address to show: browsers leave the bar
         // empty there, and writing "about:blank" into the bar of a tab
         // that opens focused would land the user's typing in front of
@@ -3131,9 +3157,12 @@ pub const WebFace = struct {
         const shown: []const u8 = if (std.mem.eql(u8, url, "about:blank")) "" else url;
         const z = self.allocator.dupeSentinel(u8, shown, 0) catch return;
         defer self.allocator.free(z);
-        // Never fight the user's typing: only rewrite an unfocused bar.
-        if (!focusWithin(self.entry))
-            c.gtk_editable_set_text(@ptrCast(self.entry), z.ptr);
+        // The suggestions are for what the user types.
+        if (self.omni) |o| _ = c.g_signal_handlers_block_matched(@ptrCast(self.entry), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, @ptrCast(o));
+        c.gtk_editable_set_text(@ptrCast(self.entry), z.ptr);
+        if (self.omni) |o| _ = c.g_signal_handlers_unblock_matched(@ptrCast(self.entry), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, @ptrCast(o));
+        // Selected, as Ctrl+L leaves it: typing replaces it.
+        if (focusWithin(self.entry)) c.gtk_editable_select_region(@ptrCast(self.entry), 0, -1);
     }
 
     pub const noteNavigation = wf_store.noteNavigation;
@@ -3546,7 +3575,7 @@ pub const WebFace = struct {
     pub const zoomReset = wf_page.zoomReset;
     pub const userZoomFactor = wf_page.userZoomFactor;
     pub const setZoomLevel = wf_page.setZoomLevel;
-    pub const faceChord = wf_page.faceChord;
+    pub const clipboardKey = wf_page.clipboardKey;
     pub const MenuCtx = wf_page.MenuCtx;
     pub const freeMenuCtx = wf_page.freeMenuCtx;
     pub const onContextMenu = wf_page.onContextMenu;
@@ -3604,16 +3633,16 @@ pub const WebFace = struct {
     // ---- widget callbacks ------------------------------------------
 
     fn onBack(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
-        cast.userData(WebFace, user).navAction(.back);
+        wf_cmds.run(cast.userData(WebFace, user), .back);
     }
 
     fn onForward(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
-        cast.userData(WebFace, user).navAction(.forward);
+        wf_cmds.run(cast.userData(WebFace, user), .forward);
     }
 
     fn onReload(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(WebFace, user);
-        self.navAction(if (self.loading) .stop else .reload);
+        if (self.loading) self.navAction(.stop) else wf_cmds.run(self, .reload);
     }
 
     /// Flip the pane to its shell; `toggle_web_face` brings the page
@@ -3636,10 +3665,13 @@ pub const WebFace = struct {
         }
     }
 
-    /// The crashed / helper-lost overlay's Reload: restart the helper
-    /// when it is gone, else just reload the page.
     fn onRetry(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
-        const self = cast.userData(WebFace, user);
+        cast.userData(WebFace, user).reload();
+    }
+
+    /// Load the page again, after a crash too: that brings back the
+    /// helper or the view that is gone.
+    pub fn reload(self: *WebFace) void {
         const cl = self.cl;
         if (cl.state == .unavailable) {
             cl.restart();
@@ -3892,9 +3924,10 @@ pub const WebFace = struct {
             return 1;
         }
 
-        /// Window-level chords win over the page (editor-face template):
-        /// a browser that swallows every keystroke also swallows
-        /// Ctrl+Shift+W and Alt+1..9, which is how a pane becomes a trap.
+        /// The window's keys and the browser's own come before the page
+        /// (editor-face template): a browser that swallows every
+        /// keystroke also swallows Ctrl+Shift+W and Alt+1..9, which is
+        /// how a pane becomes a trap.
         pub fn key(
             user: ?*anyopaque,
             kind: proto.KeyKind,
@@ -3914,12 +3947,8 @@ pub const WebFace = struct {
             // by typing, and neither the page nor the chord table may
             // see a key until Escape or an activation ends the mode.
             if (self.hints_active) return self.hintsKey(keyval, state);
-            if (self.pane) |pane| {
-                if (pane.input_ctx) |ictx| {
-                    if (input.fallbackToPaneBindings(ictx, keyval, state)) |handled| return handled;
-                }
-            }
-            if (self.faceChord(keyval, state)) return 1;
+            if (wf_cmds.pressed(self, keyval, state)) |handled| return handled;
+            if (self.clipboardKey(keyval, state)) return 1;
             return self.sendKey(.down, keyval, keycode, state);
         }
 

@@ -577,7 +577,7 @@ pub const Window = struct {
         // "+" button in the header bar to create a new tab even when
         // there are no panes left to right-click on.
         const new_tab_btn = c.gtk_button_new_from_icon_name("list-add-symbolic");
-        c.gtk_widget_set_tooltip_text(new_tab_btn, if (files_identity) "New Tab (Ctrl+T)" else "New Tab (Ctrl+Shift+T)");
+        c.gtk_widget_set_tooltip_text(new_tab_btn, if (files_identity or web_identity) "New Tab (Ctrl+T)" else "New Tab (Ctrl+Shift+T)");
         c.gtk_actionable_set_action_name(@ptrCast(new_tab_btn), "win.new-tab");
         c.adw_header_bar_pack_start(@ptrCast(header_bar), new_tab_btn);
 
@@ -788,6 +788,13 @@ pub const Window = struct {
         // Honor the configured GTK theme (libadwaita otherwise ignores
         // it) so the user's tab styling applies to our real `tab` nodes.
         tabbar_mod.loadTheme(self.tabbar, self.config.gtk_theme);
+
+        if (web_identity) {
+            const tab_keys = c.gtk_event_controller_key_new();
+            c.gtk_event_controller_set_propagation_phase(tab_keys, c.GTK_PHASE_CAPTURE);
+            _ = c.g_signal_connect_data(tab_keys, "key-pressed", @ptrCast(&wintabforest.onTabKey), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+            c.gtk_widget_add_controller(app_window, tab_keys);
+        }
 
         self.refreshTabRow();
         if (files_identity) _ = c.g_signal_connect_data(tab_view_w, "notify::n-pages", @ptrCast(&onPageCount), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
@@ -3580,6 +3587,7 @@ pub const Window = struct {
     pub const newTabInBrowser = wintabforest.newTabInBrowser;
     pub const collapseCurrentTab = wintabforest.collapseCurrentTab;
     pub const tabTreeStep = wintabforest.tabTreeStep;
+    pub const pageTabAction = wintabforest.pageTabAction;
     pub const newWebTabFrom = wintabforest.newWebTabFrom;
     pub const newWebTabObserving = wintabforest.newWebTabObserving;
     pub const newWebTabForView = wintabforest.newWebTabForView;
@@ -3587,7 +3595,7 @@ pub const Window = struct {
 
 fn onShortcut(ctx: ?*anyopaque, action: @import("input.zig").Action) void {
     const self = cast.userData(Window, ctx);
-    if (self.folderTabAction(action)) return;
+    if (self.folderTabAction(action) or self.pageTabAction(action)) return;
     switch (action) {
         // A browser owning the sidebar takes "new tab" for itself.
         .new_tab => self.newTabCommand() catch |err| logActionError("new_tab", err),
