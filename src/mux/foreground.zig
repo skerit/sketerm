@@ -167,6 +167,17 @@ const Seen = struct {
     }
 };
 
+/// Who has a session's terminal, for judging what is printed on it (`shellcommand.zig`).
+pub const Front = union(enum) {
+    /// The session's own shell, one that reads its commands from the terminal.
+    shell,
+    /// What the own shell started, by the process group it gave that job; the same one while a
+    /// shell inside the job runs jobs of its own. The session's first process when that is no
+    /// shell.
+    job: c.pid_t,
+    unknown,
+};
+
 /// What stands in front on one session's terminal, as last looked at.
 pub const Foreground = struct {
     name_buf: [NAME_MAX]u8 = undefined,
@@ -205,6 +216,16 @@ pub const Foreground = struct {
         self.name_buf = found.name_buf;
         self.name_len = found.name_len;
         return true;
+    }
+
+    /// Who has the terminal behind `master_fd` right now, in a session that began with `child`.
+    pub fn front(self: *Foreground, master_fd: c_int, child: c.pid_t) Front {
+        if (master_fd < 0) return .unknown;
+        const pgrp = c.tcgetpgrp(master_fd);
+        if (pgrp <= 0) return .unknown;
+        if (pgrp != child) return .{ .job = jobOf(child, pgrp) };
+        const own = self.read(child) orelse return .unknown;
+        return if (own.role == .shell) .shell else .{ .job = child };
     }
 
     /// The process that names what is in front, into `found` (left empty when unknown).
@@ -262,11 +283,29 @@ pub const Foreground = struct {
     }
 };
 
-/// Whether a program reads this terminal key by key, as every full-screen one does.
-fn rawMode(master_fd: c_int) bool {
+/// Whether a program reads this terminal key by key, as every full-screen one does, and a shell
+/// while a line is typed at its prompt.
+pub fn rawMode(master_fd: c_int) bool {
     var tio: c.struct_termios = undefined;
     if (c.tcgetattr(master_fd, &tio) != 0) return false;
     return tio.c_lflag & @as(@TypeOf(tio.c_lflag), @intCast(c.ICANON)) == 0;
+}
+
+/// The group of the job of `child` that group `pgrp` belongs to; `pgrp` itself when the way up
+/// to `child` is not known.
+fn jobOf(child: c.pid_t, pgrp: c.pid_t) c.pid_t {
+    var pid = pgrp;
+    for (0..32) |_| {
+        const b = platform.briefOf(pid) orelse {
+            if (pid != pgrp) break;
+            pid = livingMember(child, pgrp) orelse break;
+            continue;
+        };
+        if (b.parent == child) return b.pgrp;
+        if (b.parent <= 1) break;
+        pid = b.parent;
+    }
+    return pgrp;
 }
 
 /// The child `pid` started last: a shell waits for the command it runs in front, so that one is
@@ -426,6 +465,10 @@ const TestTerminal = struct {
         _ = c.waitpid(self.child, null, 0);
     }
 
+    fn front(self: *TestTerminal) Front {
+        return self.fg.front(self.master, self.child);
+    }
+
     fn say(self: *TestTerminal, line: []const u8) !void {
         try t.expectEqual(@as(isize, @intCast(line.len)), c.write(self.master, line.ptr, line.len));
     }
@@ -488,6 +531,39 @@ test "a shell that replaces itself is no shell at its prompt any more, also unde
     try term.expectProgram("", true);
     try term.say("exec sh -c 'sleep 30; :'\n");
     try term.expectProgram("sleep", false);
+}
+
+test "a job is the one the session's own shell started, whatever runs inside it" {
+    if (!platform.is_linux or !childrenKnown()) return error.SkipZigTest;
+    var term = try TestTerminal.start(&.{ "/bin/sh", "-i" });
+    defer term.stop();
+    try term.expectProgram("", true);
+    try t.expectEqual(Front.shell, term.front());
+    // A shell in the shell gives its own jobs groups of their own.
+    try term.say("sh -i\n");
+    try term.expectProgram("sh", false);
+    const inside = term.front();
+    try t.expect(inside == .job and inside.job != term.child);
+    try term.say("sleep 30\n");
+    try term.expectProgram("sleep", false);
+    try t.expect(c.tcgetpgrp(term.master) != inside.job);
+    try t.expectEqual(inside, term.front());
+    try term.say("\x03");
+    try term.expectProgram("sh", false);
+    try term.say("exit\n");
+    try term.expectProgram("", true);
+    try t.expectEqual(Front.shell, term.front());
+    // The leader of this job ends at once.
+    try term.say("true | sleep 30\n");
+    try term.expectProgram("sleep", false);
+    try t.expectEqual(Front{ .job = c.tcgetpgrp(term.master) }, term.front());
+    try term.say("\x03");
+    try term.expectProgram("", true);
+    // The shell became the program.
+    try term.say("exec sleep 30\n");
+    try term.expectProgram("sleep", false);
+    try t.expectEqual(Front{ .job = term.child }, term.front());
+    try t.expectEqual(Front.unknown, term.fg.front(-1, term.child));
 }
 
 test "a script goes by its own name until a program takes the terminal over" {

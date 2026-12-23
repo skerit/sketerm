@@ -39,7 +39,9 @@ chpwd_functions+=(_sketerm_emit_cwd)
 # command begins. Map:
 #   A = prompt start          → emit at precmd
 #   D = prev command done     → emit at precmd (with $? rc)
-#   C = command start         → emit at preexec
+#   C = command start         → emit at preexec, with the line as it
+#       was typed ($1; empty while the history is off), so that sketerm
+#       can offer it again after a restart
 # B (end of input) is harder to get exactly right in zsh without
 # a custom prompt; we omit it and apps that probe for B fall back.
 
@@ -50,7 +52,11 @@ _sketerm_emit_133a() {
 }
 
 _sketerm_emit_133c() {
-    printf '\033]133;C\033\\'
+    if [[ -n "$1" ]]; then
+        printf '\033]133;C;cmdline=%q\033\\' "$1"
+    else
+        printf '\033]133;C\033\\'
+    fi
 }
 
 typeset -ag precmd_functions preexec_functions

@@ -45,8 +45,9 @@ ending a session yourself, takes it off the list. To keep the shell and drop
 the offer, choose "Forget What Ran Here" in its menu.
 
 sketerm knows the typed command when the shell tells it: fish 4 does by
-itself, zsh and older fish through sketerm's shell integration. Where it does
-not know it, Start Again only brings back the shell in its folder.
+itself, zsh, bash and older fish through sketerm's shell integration. bash
+tells only what goes into its history. Where it does not know it, Start Again
+only brings back the shell in its folder.
 
 ## Which computers
 

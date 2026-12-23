@@ -598,6 +598,7 @@ pub fn brokerOnWorkerControl(self: *Daemon, w: *Worker) void {
             w.replaceOwned(&w.title, m.title);
             w.replaceOwned(&w.cwd, m.cwd);
             w.replaceOwned(&w.program, m.program);
+            w.replaceOwned(&w.command, m.command);
             w.replaceOwned(&w.user_title, m.user_title);
             // A dropped lease must clear the cached label, so this
             // one assigns even for "" (unlike setOwned's keep-old).
@@ -742,6 +743,8 @@ pub fn maybePushMeta(self: *Daemon) void {
     const th = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, title), user_title);
     const program = s.listProgram();
     const ph = std.hash.Wyhash.hash(0, program);
+    const command = s.listCommand();
+    const command_hash = std.hash.Wyhash.hash(0, command);
     var ctrl_buf: [32]u8 = undefined;
     const controller = self.controllerLabel(s, &ctrl_buf);
     const ch = std.hash.Wyhash.hash(0, controller);
@@ -765,6 +768,7 @@ pub fn maybePushMeta(self: *Daemon) void {
         s.screen.cols != self.wpush.cols or
         th != self.wpush.title_hash or
         ph != self.wpush.program_hash or
+        command_hash != self.wpush.command_hash or
         ch != self.wpush.controller_hash or
         audio != self.wpush.audio or
         audio_hash != self.wpush.audio_hash;
@@ -790,6 +794,7 @@ pub fn maybePushMeta(self: *Daemon) void {
         .title = title[0..@min(title.len, 256)],
         .cwd = cwd[0..@min(cwd.len, 1024)],
         .program = program,
+        .command = command,
         .user_title = user_title[0..@min(user_title.len, 256)],
         .display = s.display,
         .xwayland = s.xwayland != null,
@@ -826,6 +831,7 @@ pub fn maybePushMeta(self: *Daemon) void {
         .cols = s.screen.cols,
         .title_hash = th,
         .program_hash = ph,
+        .command_hash = command_hash,
         .controller_hash = ch,
         .activity = s.last_activity_ms,
         .audio = audio,
@@ -1028,20 +1034,25 @@ fn testWorkerRetired(d: *Daemon) bool {
     return !d.running;
 }
 
-/// Tick `d` and give its pushes to `record` until that says `program`.
-fn testProgramArrives(d: *Daemon, broker: *Daemon, record: *Worker, program: []const u8) !void {
+fn testMarkedPrompt(d: *Daemon) bool {
+    return d.sessions.items.len > 0 and d.sessions.items[0].command.at_prompt;
+}
+
+/// Tick `d` and give its pushes to `record` until that says `program` and `command`.
+fn testRunArrives(d: *Daemon, broker: *Daemon, record: *Worker, program: []const u8, command: []const u8) !void {
     const deadline = nowMs() + 10_000;
     while (nowMs() < deadline) {
         try d.tick(20);
         var pfd = c.struct_pollfd{ .fd = record.control_fd, .events = c.POLLIN, .revents = 0 };
         while (c.poll(&pfd, 1, 0) > 0) brokerOnWorkerControl(broker, record);
-        if (record.program) |p| if (std.mem.eql(u8, p, program)) return;
+        const p = record.program orelse continue;
+        if (std.mem.eql(u8, p, program) and std.mem.eql(u8, record.command orelse "", command)) return;
     }
-    std.debug.print("the broker heard '{s}', wanted '{s}'\n", .{ record.program orelse "(nothing)", program });
-    return error.ProgramNeverArrived;
+    std.debug.print("the broker heard '{s}' and '{s}', wanted '{s}' and '{s}'\n", .{ record.program orelse "(nothing)", record.command orelse "", program, command });
+    return error.RunNeverArrived;
 }
 
-test "the program in front reaches the broker, and is gone once the shell waits again" {
+test "the program in front and the line typed for it reach the broker, and are gone once the shell waits again" {
     const t = std.testing;
     const a = t.allocator;
     var pair: [2]c_int = undefined;
@@ -1050,7 +1061,8 @@ test "the program in front reaches the broker, and is gone once the shell waits 
     var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
     const worker = try initWorker(a, pair[1], "", "");
     defer worker.deinit();
-    const s = try worker.spawnSession(.{ .name = "front", .argv = &.{ "/bin/sh", "-i" }, .local = true, .rows = 24, .cols = 80 });
+    // A plain sh that marks its prompt, and lines that mark themselves.
+    const s = try worker.spawnSession(.{ .name = "front", .argv = &.{ "/bin/sh", "-i" }, .env = &.{"PS1=\x1b]133;A\x07$ "}, .local = true, .rows = 24, .cols = 80 });
     try worker.sessions.append(a, s);
     const record = try a.create(Worker);
     record.* = .{
@@ -1063,21 +1075,24 @@ test "the program in front reaches the broker, and is gone once the shell waits 
     };
     defer record.deinit();
 
-    try testProgramArrives(worker, &broker, record, "");
-    s.writeToChild("sleep 30\n");
-    try testProgramArrives(worker, &broker, record, "sleep");
-    s.writeToChild("\x03");
-    try testProgramArrives(worker, &broker, record, "");
-
+    try testRunArrives(worker, &broker, record, "", "");
+    try t.expect(try testTickUntil(worker, 10_000, testMarkedPrompt));
+    s.typeToChild("printf '\\033]133;C;cmdline_url=sleep%%2030\\007'; sleep 30\n");
+    try testRunArrives(worker, &broker, record, "sleep", "sleep 30");
     // An app session's terminal is its log, and an ended session has none.
-    s.fg.at_prompt = false;
-    try t.expectEqualStrings("sh", s.listProgram());
     s.app = true;
     try t.expectEqualStrings("", s.listProgram());
+    try t.expectEqualStrings("", s.listCommand());
     s.app = false;
     s.exited = true;
     try t.expectEqualStrings("", s.listProgram());
+    try t.expectEqualStrings("", s.listCommand());
     s.exited = false;
+    s.typeToChild("\x03");
+    try testRunArrives(worker, &broker, record, "", "");
+    // One that says nothing of itself.
+    s.typeToChild("printf '\\033]133;C\\007'; sleep 31\n");
+    try testRunArrives(worker, &broker, record, "sleep", "");
 }
 
 test "a worker rests long only while nothing it does by the clock is pending" {

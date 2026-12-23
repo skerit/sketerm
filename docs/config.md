@@ -356,7 +356,7 @@ that framebuffer and costs nothing extra.
 | `smart_copy` | bool | `true` | With no selection, Ctrl+Shift+C forwards Ctrl+C instead of doing nothing. |
 | `scroll_on_output` | bool | `false` | Snap to the bottom on any output, not just on keystroke. |
 | `exit_action` | enum | `close` | `close`, `restart`, `hold` (keep the pane with an exit-status banner). |
-| `shell_integration` | bool/enum | `true` | Accepts `auto` (= true) and `off` (= false) as well as the bool forms. Injects the OSC 7/133 scripts into zsh/fish/bash at spawn. |
+| `shell_integration` | bool/enum | `true` | Accepts `auto` (= true) and `off` (= false) as well as the bool forms. Injects the OSC 7/133 scripts into zsh/fish/bash at spawn; they also tell sketerm the command line that runs. |
 | `notify_command_secs` | int | `15` | Desktop-notify when a command in a non-visible pane finishes after at least this many seconds. `0` = off. Needs OSC 133. |
 | `track_tab_activity` | bool | `true` | Per-tab activity indicator, computed in the event drain so it works for unfocused tabs. |
 | `inactive_warn_secs` | int | `60` | Silence before a tab's inactivity warning fires. The toggle itself is per-tab (right-click a tab); this is the shared threshold. |

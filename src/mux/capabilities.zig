@@ -212,10 +212,10 @@ pub const Flag = enum {
     /// and its failure is not machine-readable, so nothing falls back.
     preview_tools,
     /// The `.list` reply carries `machine` (`wire.Machine`) and per session
-    /// `program`, `argv`, `started_ms`, `user_title` and `assistant`. A
-    /// session's worker, which answers an attached client, knows neither
-    /// `machine` nor `assistant`. Absent = an older daemon: none of it is
-    /// known, and the empty values say nothing.
+    /// `program`, `command`, `argv`, `started_ms`, `user_title` and
+    /// `assistant`. A session's worker, which answers an attached client,
+    /// knows neither `machine` nor `assistant`. Absent = an older daemon:
+    /// none of it is known, and the empty values say nothing.
     machine_facts,
     /// `.list` with `{"scope":"host"}` (`wire.ListReq`) lists the whole
     /// computer on a connection attached to one session too, and the reply

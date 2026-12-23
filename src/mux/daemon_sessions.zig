@@ -982,6 +982,7 @@ pub fn hostListJson(self: *Daemon, arena: std.mem.Allocator, proto: u32) error{O
             .idle_ms = if (w.last_activity_ms == 0) 0 else now - w.last_activity_ms,
             .cwd = if (w.cwd) |cw| cw else "",
             .program = if (w.program) |p| p else "",
+            .command = if (w.command) |cmd| cmd else "",
             .argv = w.argv,
             .started_ms = w.started_ms,
             .user_title = if (w.user_title) |t| t else "",

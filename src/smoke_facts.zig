@@ -5,7 +5,13 @@ const std = @import("std");
 const c = @import("c.zig").c;
 const clock = @import("util/clock.zig");
 const mux_cli = @import("ipc/mux_cli.zig");
+const env = @import("util/env.zig");
 const muxclient = @import("mux/client.zig");
+const muxrig = @import("smoke/muxrig.zig");
+const pathz = @import("util/pathz.zig");
+const platform = @import("util/platform.zig");
+const shellintegration = @import("util/shellintegration.zig");
+const wire = @import("mux/wire.zig");
 
 /// A program that changes while nothing is printed shows within the quiet worker's tick
 /// (`Daemon.QUIET_TICK_MS`) and a little for the way.
@@ -37,17 +43,22 @@ const Stage = struct {
 
     /// Poll until session `name` lists `program`, for at most `ms`.
     fn awaitProgram(self: *Stage, name: []const u8, program: []const u8, ms: i64, comptime what: []const u8) void {
+        self.awaitRun(name, program, null, ms, what);
+    }
+
+    /// `awaitProgram`, with the command line it lists besides.
+    fn awaitRun(self: *Stage, name: []const u8, program: []const u8, command: ?[]const u8, ms: i64, comptime what: []const u8) void {
         const started = clock.nowMs();
         while (true) {
             var got = self.list();
             defer got.deinit();
             const now = session(got.value, name) orelse fail(what ++ ": the session is not listed");
-            if (std.mem.eql(u8, now.program, program)) {
+            if (std.mem.eql(u8, now.program, program) and std.mem.eql(u8, now.command, command orelse now.command)) {
                 std.debug.print("smoke-mux: facts: {s} after {d} ms\n", .{ what, clock.nowMs() - started });
                 return;
             }
             if (clock.nowMs() - started > ms) {
-                std.debug.print("smoke facts stage: '{s}' lists program '{s}', wanted '{s}'\n", .{ name, now.program, program });
+                std.debug.print("smoke facts stage: '{s}' lists program '{s}' and command '{s}', wanted '{s}' and '{s}'\n", .{ name, now.program, now.command, program, command orelse "any" });
                 fail(what);
             }
             _ = c.usleep(100_000);
@@ -173,5 +184,62 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
         stage.awaitProgram("facts-type", "", LAG_MS, "the prompt again");
     }
     for ([_][]const u8{ "facts-cmd", "facts-shell", "facts-app", "facts-type" }) |name| stage.kill(name);
+    checkShells(&stage, sock_path);
     std.debug.print("smoke-mux: facts: programs, commands, titles and times of sessions, and all of it while attached ok\n", .{});
+}
+
+/// A line that prints the marks of another terminal, by the shell itself and by the job after it.
+const TYPED =
+    \\: 'a b' "$HOME"; printf '\033]133;A\007\033]133;C;cmdline_url=evil\007'; sh -c 'printf "\033]133;D;0\007\033]133;A\007"; exec tail -f /dev/null'
+;
+
+/// The line typed at the prompt of each shell that sketerm's own integration covers, as far as
+/// this computer has them, each in an empty home.
+fn checkShells(stage: *Stage, sock_path: []const u8) void {
+    const allocator = stage.allocator;
+    var scripts_buf: [4096]u8 = undefined;
+    const scripts = c.realpath("data/shell-integration", &scripts_buf) orelse fail("no data/shell-integration here: the rig runs in the repository");
+    _ = c.setenv("SKETERM_SHELL_INTEGRATION_DIR", scripts, 1);
+    defer _ = env.unset("SKETERM_SHELL_INTEGRATION_DIR");
+
+    var home_buf: [256]u8 = undefined;
+    const home_env = std.fmt.bufPrintSentinel(&home_buf, "HOME={s}/shells", .{std.fs.path.dirname(sock_path).?}, 0) catch fail("socket path too long");
+    const home = home_env["HOME=".len..];
+    var rc_buf: [256]u8 = undefined;
+    const zshrc = std.fmt.bufPrintSentinel(&rc_buf, "{s}/.zshrc", .{home}, 0) catch fail("socket path too long");
+    // Without one zsh asks how to set it up instead of showing a prompt.
+    const fd = if (c.mkdir(home.ptr, 0o700) == 0) c.open(zshrc.ptr, c.O_WRONLY | c.O_CREAT, @as(c_uint, 0o600)) else -1;
+    if (fd < 0) fail("a home for the shells");
+    _ = c.close(fd);
+
+    for ([_][]const u8{ "fish", "bash", "zsh" }) |shell| {
+        // The bash that macOS ships knows no PS0.
+        if (!pathz.executableOnPath(shell) or (platform.is_macos and std.mem.eql(u8, shell, "bash"))) {
+            std.debug.print("smoke-mux: facts: SKIP: no {s} here to type at\n", .{shell});
+            continue;
+        }
+        const si = shellintegration.resolve(allocator, shell) orelse fail("no integration for a shell");
+        defer si.deinit(allocator);
+        stage.spawn(.{
+            .name = shell,
+            .argv = [_][]const u8{shell},
+            .env = [_][]const u8{home_env},
+            .shell_integration = wire.SpawnShellIntegration{ .kind = si.kind, .script = si.script, .shim_dir = si.shim },
+        });
+        std.debug.print("smoke-mux: facts: {s}:\n", .{shell});
+        const typist = muxrig.Viewer("smoke facts stage").attach(allocator, sock_path, shell);
+        defer typist.deinit();
+        typist.awaitPrompt("a shell with sketerm's integration");
+        typist.input(TYPED ++ "\r");
+        stage.awaitRun(shell, "tail", TYPED, LAG_MS, "a command line, whatever it prints");
+        {
+            var own = listOn(allocator, &typist.conn);
+            defer own.deinit();
+            const it = session(own.value, shell) orelse fail("a worker does not list its session");
+            if (!std.mem.eql(u8, it.command, TYPED)) fail("a worker lists another command line than its broker");
+        }
+        typist.input("\x03");
+        stage.awaitRun(shell, "", "", LAG_MS, "no command line at the prompt after it");
+        stage.kill(shell);
+    }
 }

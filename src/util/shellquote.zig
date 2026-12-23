@@ -52,6 +52,78 @@ pub fn appendQuotedBody(list: *std.ArrayList(u8), allocator: std.mem.Allocator, 
     }
 }
 
+/// The text that `word`, as `printf %q` of bash or zsh writes it, stands for; null when it is no
+/// such word (a bare space or `;` is never written) or `out` is too small.
+pub fn unquote(out: []u8, word: []const u8) ?[]const u8 {
+    var w = std.Io.Writer.fixed(out);
+    unquoteTo(&w, word) catch return null;
+    return w.buffered();
+}
+
+const UnquoteError = std.Io.Writer.Error || error{Malformed};
+
+fn unquoteTo(w: *std.Io.Writer, word: []const u8) UnquoteError!void {
+    var i: usize = 0;
+    while (i < word.len) {
+        const b = word[i];
+        i += 1;
+        switch (b) {
+            '\\' => {
+                if (i == word.len) return error.Malformed;
+                try w.writeByte(word[i]);
+                i += 1;
+            },
+            '\'' => {
+                const end = std.mem.indexOfScalarPos(u8, word, i, '\'') orelse return error.Malformed;
+                try w.writeAll(word[i..end]);
+                i = end + 1;
+            },
+            '$' => i = try ansiCTo(w, word, i),
+            0...' ', '"', '`', ';', '|', '&', '<', '>', '(', ')' => return error.Malformed,
+            else => try w.writeByte(b),
+        }
+    }
+}
+
+/// The `'...'` of a `$'...'` that starts at `start`.
+/// @return the index behind it.
+fn ansiCTo(w: *std.Io.Writer, word: []const u8, start: usize) UnquoteError!usize {
+    if (start == word.len or word[start] != '\'') return error.Malformed;
+    var i = start + 1;
+    while (i < word.len) {
+        const b = word[i];
+        i += 1;
+        if (b == '\'') return i;
+        if (b != '\\') {
+            try w.writeByte(b);
+            continue;
+        }
+        if (i == word.len) break;
+        const letter = word[i];
+        i += 1;
+        try w.writeByte(switch (letter) {
+            'a' => 0x07,
+            'b' => 0x08,
+            't' => '\t',
+            'n' => '\n',
+            'v' => 0x0b,
+            'f' => 0x0c,
+            'r' => '\r',
+            'e', 'E' => 0x1b,
+            '\\', '\'', '"', '?' => letter,
+            '0'...'7' => blk: {
+                var end = i;
+                while (end < word.len and end < i + 2 and word[end] >= '0' and word[end] <= '7') end += 1;
+                const digits = word[i - 1 .. end];
+                i = end;
+                break :blk std.fmt.parseInt(u8, digits, 8) catch return error.Malformed;
+            },
+            else => return error.Malformed,
+        });
+    }
+    return error.Malformed;
+}
+
 test "appendQuoted: bare when safe, quoted + escaped otherwise" {
     const a = std.testing.allocator;
     var out: std.ArrayList(u8) = .empty;
@@ -88,4 +160,29 @@ test "appendAlwaysQuoted makes any path one shell word" {
     // Unlike appendQuoted, a safe-bare word is still quoted.
     try appendAlwaysQuoted(&out, a, "/safe/path.txt");
     try t.expectEqualStrings("'/safe/path.txt'", out.items);
+}
+
+test "unquote reads what printf %q of bash and zsh writes" {
+    const t = std.testing;
+    var buf: [64]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "echo\\ \\'a\\ b\\'\\ \\|\\ cat", "echo 'a b' | cat" },
+        .{ "a\\;b\\ \\\"c\\\"\\ \\\\d\\ \\$x\\ \\`y\\`\\ !z\\ ~q\\ \\{a,b\\}\\ \\[x\\]\\*\\ \\#h", "a;b \"c\" \\d $x `y` !z ~q {a,b} [x]* #h" },
+        .{ "$'for i in 1 2\\ndo echo $i\\ndone'", "for i in 1 2\ndo echo $i\ndone" },
+        .{ "for\\ i\\ in\\ 1\\ 2$'\\n'do\\ echo\\ \\$i$'\\n'done", "for i in 1 2\ndo echo $i\ndone" },
+        .{ "caf\u{e9}\\ \u{2713}", "caf\u{e9} \u{2713}" },
+        .{ "$'caf\\303\\251 \\342\\234\\223'", "caf\u{e9} \u{2713}" },
+        .{ "a$'\\001'b$'\\t'c$'\\033'd$'\\177'", "a\x01b\tc\x1bd\x7f" },
+        .{ "$'a\\Eb\\\\\\'\\0011'", "a\x1bb\\'\x011" },
+        .{ "it\\'s", "it's" },
+        .{ "''", "" },
+        .{ "", "" },
+    }) |case| try t.expectEqualStrings(case[1], unquote(&buf, case[0]) orelse return error.Refused);
+    // Not written by it: a text nobody quoted, or half a word.
+    for ([_][]const u8{ "ls -l", "a;b", "echo \"x\"", "$HOME", "a\\", "'a", "$'a", "$'a\\", "$'\\q'", "$'\\777'" }) |word| {
+        try t.expectEqual(null, unquote(&buf, word));
+    }
+    // Never a part of the text.
+    try t.expectEqual(null, unquote(buf[0..3], "make"));
+    try t.expectEqual(null, unquote(buf[0..3], "'make'"));
 }

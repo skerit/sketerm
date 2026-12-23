@@ -2,14 +2,17 @@
 //! survive their broker, and the next broker adopts them.
 //!
 //! Against its own broker on its own socket it spawns a shell and a
-//! `cat`, puts state in the shell (a variable), keeps one client attached
-//! throughout, and then replaces the broker twice:
+//! second one that runs a line it marked, puts state in the first (a
+//! variable), keeps one client attached throughout, and then replaces
+//! the broker twice:
 //!   1. a graceful upgrade: `quit_idle` + `handover` retires the broker
 //!      while it holds both sessions, and a fresh broker adopts them;
 //!   2. a crash: the broker is SIGKILLed and a fresh one adopts them.
 //! After each, the still-attached client keeps working, a NEW client
 //! reattaches through the new broker, and the shell expands the variable
 //! set before the first restart (so it is the same shell, not a respawn).
+//! The new broker also lists what the old one did of both sessions, the
+//! line that still runs in the second included.
 //! Then the backstops: an adopted worker obeys kill, an explicit
 //! `.shutdown` still ends every session, and an orphan whose broker was
 //! SIGKILLed under a harness that then exits is reaped by the lifetime
@@ -20,10 +23,10 @@
 const std = @import("std");
 const c = @import("c.zig").c;
 const lifetime = @import("util/lifetime.zig");
+const nowMs = @import("util/clock.zig").nowMs;
 const muxrig = @import("smoke/muxrig.zig");
 const client_mod = @import("mux/client.zig");
 const daemon_mod = @import("mux/daemon.zig");
-const Pool = @import("grid/style_pool.zig").Pool;
 
 const RIG = "smoke-handover";
 
@@ -37,63 +40,24 @@ fn connect(allocator: std.mem.Allocator, sock: []const u8) client_mod.Conn {
     return client_mod.Conn.probe(allocator, conn) catch fail("probe");
 }
 
-/// An attached client with a screen mirror.
-const Viewer = struct {
-    allocator: std.mem.Allocator,
-    conn: client_mod.Conn,
-    mirror: muxrig.Mirror,
-
-    fn attach(allocator: std.mem.Allocator, sock: []const u8, name: []const u8) *Viewer {
-        const v = allocator.create(Viewer) catch fail("oom");
-        v.* = .{
-            .allocator = allocator,
-            .conn = connect(allocator, sock),
-            .mirror = .{ .allocator = allocator, .pool = allocator.create(Pool) catch fail("oom") },
-        };
-        v.mirror.pool.* = Pool.init(allocator) catch fail("pool");
-        v.conn.sendJson(.attach, .{ .name = name }) catch fail("attach send");
-        const snap = v.conn.recvExpectFor(&.{.snapshot}, 10_000) catch fail("attach snapshot");
-        defer snap.deinit(allocator);
-        v.mirror.applySnapshot(snap.payload) catch fail("snapshot apply");
-        return v;
-    }
-
-    fn deinit(v: *Viewer) void {
-        v.conn.deinit();
-        if (v.mirror.screen) |s| s.deinit();
-        v.mirror.pool.deinit();
-        v.allocator.destroy(v.mirror.pool);
-        v.allocator.destroy(v);
-    }
-
-    /// Type `line` and wait until `want` shows on the screen.
-    fn expect(v: *Viewer, line: []const u8, want: []const u8, comptime what: []const u8) void {
-        v.conn.sendFrame(.input, line) catch fail(what ++ ": input");
-        const deadline = @import("util/clock.zig").nowMs() + 10_000;
-        while (@import("util/clock.zig").nowMs() < deadline) {
-            const f = v.conn.recvExpectFor(&.{ .events, .snapshot }, 10_000) catch fail(what ++ ": stream read");
-            defer f.deinit(v.allocator);
-            if (f.ftype == .snapshot)
-                v.mirror.applySnapshot(f.payload) catch fail(what ++ ": snapshot")
-            else
-                v.mirror.applyEvents(f.payload) catch fail(what ++ ": events");
-            const txt = v.mirror.text() catch fail(what ++ ": text");
-            defer v.allocator.free(txt);
-            if (std.mem.indexOf(u8, txt, want) != null) return;
-        }
-        fail(what ++ ": expected text never appeared");
-    }
-};
+const Viewer = muxrig.Viewer(RIG);
 
 const Listing = struct {
     daemon_pid: c.pid_t = 0,
     machine: struct { boot_ms: i64 = 0 } = .{},
-    sessions: []struct { name: []const u8 = "", pid: i32 = 0, argv: []const []const u8 = &.{}, started_ms: i64 = 0 } = &.{},
+    sessions: []struct { name: []const u8 = "", pid: i32 = 0, argv: []const []const u8 = &.{}, started_ms: i64 = 0, command: []const u8 = "" } = &.{},
 };
 
 /// What a broker lists of two sessions: their child pids (0 = not listed),
-/// and of the first when it was started and how many words its command has.
-const Found = struct { a: i32 = 0, b: i32 = 0, daemon: c.pid_t, boot_ms: i64, started_ms: i64 = 0, argc: usize = 0 };
+/// of the first when it was started and how many words its command has,
+/// and of the second whether `SECOND_LINE` runs.
+const Found = struct { a: i32 = 0, b: i32 = 0, daemon: c.pid_t, boot_ms: i64, started_ms: i64 = 0, argc: usize = 0, b_runs: bool = false };
+
+/// The line typed in the second session, a plain `sh` that is made to mark its prompt and that
+/// line as one with shell integration does.
+const SECOND_LINE = "cat -u";
+const SECOND_PS1 = "PS1=\x1b]133;A\x07$ ";
+const SECOND_TYPED = "printf '\\033]133;C;cmdline_url=cat%%20-u\\007'; " ++ SECOND_LINE ++ "\n";
 
 fn listed(allocator: std.mem.Allocator, sock: []const u8, a: []const u8, b: []const u8) Found {
     var conn = connect(allocator, sock);
@@ -110,9 +74,23 @@ fn listed(allocator: std.mem.Allocator, sock: []const u8, a: []const u8, b: []co
             out.started_ms = s.started_ms;
             out.argc = s.argv.len;
         }
-        if (std.mem.eql(u8, s.name, b)) out.b = s.pid;
+        if (std.mem.eql(u8, s.name, b)) {
+            out.b = s.pid;
+            out.b_runs = std.mem.eql(u8, s.command, SECOND_LINE);
+        }
     }
     return out;
+}
+
+/// `listed` once the second session's line is in it, which a worker tells its broker by itself.
+fn listedRunning(allocator: std.mem.Allocator, sock: []const u8, comptime what: []const u8) Found {
+    const deadline = nowMs() + 5_000;
+    while (true) {
+        const l = listed(allocator, sock, "keep", "second");
+        if (l.b_runs) return l;
+        if (nowMs() > deadline) fail(what ++ ": the line that runs in the second session is not listed");
+        _ = c.usleep(20_000);
+    }
 }
 
 fn alive(pid: i32) bool {
@@ -122,10 +100,10 @@ fn alive(pid: i32) bool {
 /// A fresh broker must list both sessions as `before` had them: the SAME
 /// child pids, command and start, on a computer that did not restart.
 fn expectAdopted(allocator: std.mem.Allocator, sock: []const u8, broker: c.pid_t, before: Found, comptime what: []const u8) void {
-    const l = listed(allocator, sock, "keep", "second");
+    const l = listedRunning(allocator, sock, what);
     if (l.daemon != broker) fail(what ++ ": list not answered by the new broker");
-    if (l.a != before.a) fail(what ++ ": the shell session was not adopted (or is a different process)");
-    if (l.b != before.b) fail(what ++ ": the cat session was not adopted");
+    if (l.a != before.a) fail(what ++ ": the first session was not adopted (or is a different process)");
+    if (l.b != before.b) fail(what ++ ": the second session was not adopted");
     if (l.argc != before.argc or l.started_ms != before.started_ms) fail(what ++ ": what the session was started with, or when, was lost");
     if (l.boot_ms != before.boot_ms) fail(what ++ ": the computer reads as restarted");
 }
@@ -146,15 +124,26 @@ pub fn run(allocator: std.mem.Allocator) void {
             .cols = @as(u16, 100),
         }) catch fail("spawn shell");
         (conn.recvExpectFor(&.{.ok}, 10_000) catch fail("spawn shell ok")).deinit(allocator);
-        muxrig.spawnCat(RIG, allocator, &conn, "second");
+        conn.sendJson(.spawn, .{
+            .name = "second",
+            .argv = [_][]const u8{ "sh", "-i" },
+            .env = [_][]const u8{SECOND_PS1},
+            .rows = @as(u16, 24),
+            .cols = @as(u16, 80),
+        }) catch fail("spawn second shell");
+        (conn.recvExpectFor(&.{.ok}, 10_000) catch fail("spawn second shell ok")).deinit(allocator);
+        const v = Viewer.attach(allocator, sock, "second");
+        defer v.deinit();
+        v.awaitPrompt("second shell");
+        v.input(SECOND_TYPED);
     }
     const holder = Viewer.attach(allocator, sock, "keep");
     defer holder.deinit();
     holder.expect("HVX=HV-STATE-91; echo ${HVX}Z\n", "HV-STATE-91Z", "shell state");
-    const before = listed(allocator, sock, "keep", "second");
+    const before = listedRunning(allocator, sock, "before any restart");
     const shell_pid = before.a;
-    const cat_pid = before.b;
-    if (!alive(shell_pid) or !alive(cat_pid)) fail("session child pids not listed");
+    const second_pid = before.b;
+    if (!alive(shell_pid) or !alive(second_pid)) fail("session child pids not listed");
     if (before.argc != 2 or before.started_ms == 0 or before.boot_ms == 0) fail("command, start or boot time not listed");
 
     // ── 1. graceful upgrade: hand over, then a new broker adopts ──
@@ -170,7 +159,7 @@ pub fn run(allocator: std.mem.Allocator) void {
         }
     }
     muxrig.waitBroker(RIG, a_pid, 10_000);
-    if (!alive(shell_pid) or !alive(cat_pid)) fail("handover: a session died with its broker");
+    if (!alive(shell_pid) or !alive(second_pid)) fail("handover: a session died with its broker");
     holder.expect("echo ${HVX}Y\n", "HV-STATE-91Y", "handover: attached client while no broker runs");
     const b_pid = muxrig.forkBroker(RIG, sock);
     expectAdopted(allocator, sock, b_pid, before, "handover");
@@ -186,7 +175,7 @@ pub fn run(allocator: std.mem.Allocator) void {
     _ = c.kill(b_pid, c.SIGKILL);
     var st: c_int = 0;
     _ = c.waitpid(b_pid, &st, 0);
-    if (!alive(shell_pid) or !alive(cat_pid)) fail("sigkill: a session died with its broker");
+    if (!alive(shell_pid) or !alive(second_pid)) fail("sigkill: a session died with its broker");
     holder.expect("echo ${HVX}V\n", "HV-STATE-91V", "sigkill: attached client while no broker runs");
     const c_pid = muxrig.forkBroker(RIG, sock);
     expectAdopted(allocator, sock, c_pid, before, "sigkill");
@@ -206,8 +195,8 @@ pub fn run(allocator: std.mem.Allocator) void {
         (conn.recvExpectFor(&.{.ok}, 5_000) catch fail("kill ok")).deinit(allocator);
     }
     var waited: usize = 0;
-    while (waited < 250 and (alive(cat_pid) or listed(allocator, sock, "keep", "second").b != 0)) : (waited += 1) _ = c.usleep(20_000);
-    if (alive(cat_pid)) fail("kill: adopted worker's session survived kill");
+    while (waited < 250 and (alive(second_pid) or listed(allocator, sock, "keep", "second").b != 0)) : (waited += 1) _ = c.usleep(20_000);
+    if (alive(second_pid)) fail("kill: adopted worker's session survived kill");
     if (listed(allocator, sock, "keep", "second").b != 0) fail("kill: adopted worker still listed");
     {
         var conn = client_mod.Conn.connect(allocator, sock) catch fail("shutdown connect");

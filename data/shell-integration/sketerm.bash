@@ -47,11 +47,36 @@ _sketerm_emit_cwd() {
 # INSIDE the (possibly distro-provided) PROMPT_COMMAND, emitting a
 # spurious C at the next-prompt row — the zone then swallowed the
 # prompt and command echo. Older bash: prompt marks only, no zones.
+#
+# C carries the line that was typed, so that sketerm can offer it again
+# after a restart. bash hands that to no hook, but its history has it
+# by the time PS0 is expanded. PS1 notes the number the next line gets
+# there (`\!`): when the last entry has another one, HISTCONTROL or
+# HISTIGNORE kept the line out, and C says nothing of it.
+
+_sketerm_emit_133c() {
+    local entry number
+    entry="$(HISTTIMEFORMAT= builtin history 1)"
+    entry="${entry#"${entry%%[0-9]*}"}"
+    number="${entry%%[!0-9]*}"
+    if [[ -o history && -n "$number" && "$number" == "${_sketerm_histno:-}" ]]; then
+        # The number is followed by a mark for an edited entry and a space.
+        printf '\033]133;C;cmdline=%q\033\\' "${entry:${#number}+2}"
+    else
+        printf '\033]133;C\033\\'
+    fi
+}
 
 if [[ -z "${SKETERM_OSC133_INSTALLED:-}" && "$PS1" != *$'\001\033]133;A\033\\\002'* ]]; then
     PS1=$'\001\033]133;A\033\\\002'"$PS1"$'\001\033]133;B\033\\\002'
     if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
-        PS0=$'\033]133;C\033\\'"${PS0:-}"
+        if shopt -q promptvars; then
+            # Expands to nothing.
+            PS1='${_SKETERM_INTEGRATED:$((_sketerm_histno=\!)):0}'"$PS1"
+            PS0='$(_sketerm_emit_133c)'"${PS0:-}"
+        else
+            PS0=$'\033]133;C\033\\'"${PS0:-}"
+        fi
     fi
     SKETERM_OSC133_INSTALLED=1
 fi

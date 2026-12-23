@@ -45,8 +45,9 @@ if not string match -rq '^[4-9]' -- $FISH_VERSION
         printf '\e]133;D;%d\a\e]133;A\a' $rc
     end
 
+    # With the command line, as fish 4 writes it.
     function _sketerm_emit_133c --on-event fish_preexec
-        printf '\e]133;C\a'
+        printf '\e]133;C;cmdline_url=%s\a' (string escape --style=url -- "$argv[1]")
     end
 end
 

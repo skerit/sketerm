@@ -20,6 +20,7 @@ const c = @import("../c.zig").c;
 const platform = @import("../util/platform.zig");
 const lifetime = @import("../util/lifetime.zig");
 const pathz = @import("../util/pathz.zig");
+const nowMs = @import("../util/clock.zig").nowMs;
 const daemon_mod = @import("../mux/daemon.zig");
 const client_mod = @import("../mux/client.zig");
 const selfexec = @import("../mux/selfexec.zig");
@@ -291,6 +292,77 @@ pub const Mirror = struct {
         return (self.screen orelse return error.NoScreen).extractScreen(self.allocator);
     }
 };
+
+/// An attached client that follows its session's screen.
+pub fn Viewer(comptime rig: []const u8) type {
+    return struct {
+        const Self = @This();
+        const WAIT_MS: i64 = 10_000;
+
+        allocator: std.mem.Allocator,
+        conn: client_mod.Conn,
+        mirror: Mirror,
+
+        pub fn attach(allocator: std.mem.Allocator, sock: []const u8, name: []const u8) *Self {
+            const v = allocator.create(Self) catch fail(rig, "oom");
+            v.* = .{
+                .allocator = allocator,
+                .conn = client_mod.Conn.connectProbed(allocator, sock) catch fail(rig, "viewer connect"),
+                .mirror = .{ .allocator = allocator, .pool = allocator.create(Pool) catch fail(rig, "oom") },
+            };
+            v.mirror.pool.* = Pool.init(allocator) catch fail(rig, "pool");
+            v.conn.sendJson(.attach, .{ .name = name }) catch fail(rig, "attach send");
+            const snap = v.conn.recvExpectFor(&.{.snapshot}, WAIT_MS) catch fail(rig, "attach snapshot");
+            defer snap.deinit(allocator);
+            v.mirror.applySnapshot(snap.payload) catch fail(rig, "snapshot apply");
+            return v;
+        }
+
+        pub fn deinit(v: *Self) void {
+            v.conn.deinit();
+            if (v.mirror.screen) |s| s.deinit();
+            v.mirror.pool.deinit();
+            v.allocator.destroy(v.mirror.pool);
+            v.allocator.destroy(v);
+        }
+
+        pub fn input(v: *Self, bytes: []const u8) void {
+            v.conn.sendFrame(.input, bytes) catch fail(rig, "input");
+        }
+
+        /// Type `line` and wait until `want` shows on the screen.
+        pub fn expect(v: *Self, line: []const u8, want: []const u8, comptime what: []const u8) void {
+            v.input(line);
+            const deadline = nowMs() + WAIT_MS;
+            while (nowMs() < deadline) {
+                v.follow(what);
+                const txt = v.mirror.text() catch fail(rig, what ++ ": text");
+                defer v.allocator.free(txt);
+                if (std.mem.indexOf(u8, txt, want) != null) return;
+            }
+            fail(rig, what ++ ": expected text never appeared");
+        }
+
+        /// Wait until the session's shell has marked its prompt (OSC 133 ; A).
+        pub fn awaitPrompt(v: *Self, comptime what: []const u8) void {
+            const deadline = nowMs() + WAIT_MS;
+            while (v.mirror.screen.?.prompt_marks_len == 0) {
+                if (nowMs() > deadline) fail(rig, what ++ ": the shell marked no prompt");
+                v.follow(what);
+            }
+        }
+
+        /// Take in the next change of the screen.
+        fn follow(v: *Self, comptime what: []const u8) void {
+            const f = v.conn.recvExpectFor(&.{ .events, .snapshot }, WAIT_MS) catch fail(rig, what ++ ": stream read");
+            defer f.deinit(v.allocator);
+            if (f.ftype == .snapshot)
+                v.mirror.applySnapshot(f.payload) catch fail(rig, what ++ ": snapshot")
+            else
+                v.mirror.applyEvents(f.payload) catch fail(rig, what ++ ": events");
+        }
+    };
+}
 
 /// Spawn a `cat` session called `name` on a welcomed connection.
 pub fn spawnCat(comptime rig: []const u8, allocator: std.mem.Allocator, conn: *client_mod.Conn, name: []const u8) void {

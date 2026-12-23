@@ -168,6 +168,7 @@ test "an older daemon's list reads as nothing known, a current one's in full, a 
     try t.expect(old.machine == null);
     const s = old.sessions[0];
     try t.expectEqualStrings("", s.program);
+    try t.expectEqualStrings("", s.command);
     try t.expectEqual(@as(usize, 0), s.argv.len);
     try t.expectEqual(@as(i64, 0), s.started_ms);
     try t.expectEqualStrings("", s.user_title);
@@ -184,6 +185,7 @@ test "an older daemon's list reads as nothing known, a current one's in full, a 
             .clients = 0,
             .exited = false,
             .program = "claude",
+            .command = "cc shop \"a b\"\n\ttwo",
             .argv = &.{ "claude", "--resume" },
             .started_ms = 1_790_000_111_000,
             .user_title = "TCG @ box",
@@ -196,6 +198,7 @@ test "an older daemon's list reads as nothing known, a current one's in full, a 
     const now = try std.json.parseFromSliceLeaky(Welcome, arena, json, opts);
     try t.expectEqualDeep(sent.machine, now.machine.?);
     try t.expectEqualStrings("claude", now.sessions[0].program);
+    try t.expectEqualStrings("cc shop \"a b\"\n\ttwo", now.sessions[0].command);
     try t.expectEqualStrings("--resume", now.sessions[0].argv[1]);
     try t.expectEqualStrings("TCG @ box", now.sessions[0].user_title);
     const it = now.sessions[0].assistant.?;

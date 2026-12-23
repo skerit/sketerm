@@ -528,7 +528,7 @@ either side of a version step parses.
 - macOS answers through sysctl, `getloadavg` and `host_statistics`; none of it has been read on
   real hardware yet.
 
-**Per session**: `program`, `argv`, `started_ms`, `user_title`, `assistant`.
+**Per session**: `program`, `command`, `argv`, `started_ms`, `user_title`, `assistant`.
 - `program` is what has the terminal, "" while the session's own shell waits for a command, and
   for an app session. `src/mux/foreground.zig` is the one home of the name, also for
   `{{ PROGRAM }}` and `fg_signal`: the terminal knows a process group, and its leader is often
@@ -541,6 +541,30 @@ either side of a version step parses.
   (a shell prints the end of the line first and starts the command after). A command line is read
   twice per process and never again: the read waits for the process's memory map, which a
   program stuck on a dead mount holds.
+- `command` is the line typed at the prompt of the session's own shell that still runs, to be
+  typed again after a restart. That makes a wrong line worse than none: "" is "nothing runs" and
+  "not known for sure" alike, and a line over 1 KiB, with a control character other than a tab or
+  a newline, or that is no UTF-8 is not known (never cut). Shells tell it with the mark for a
+  command that starts: `OSC 133;C;cmdline_url=<percent-encoded>` (fish 4 by itself, and sketerm's
+  script for older ones), `OSC 133;C;cmdline=<%q>` (kitty's form; sketerm's scripts for zsh and
+  bash) and `OSC 633;E;<escaped>` before `633;C` (VS Code's). bash hands the line to no hook, so
+  the script reads its last history entry, and says nothing when that is not this line
+  (`HISTCONTROL`, `HISTIGNORE`, `set +o history`).
+- **A mark does not say who printed it.** A shell inside the shell, the far side of ssh and a log
+  on screen print the same ones, and Claude Code prints `133;A`, `C` and `D` at each turn, so "from
+  C until the next D or A" would lose the line of every session that matters. The terminal knows
+  who is in front (`Foreground.front`: the own shell, or which of its jobs), so
+  `src/mux/shellcommand.zig` only collects marks while output is parsed, and judges them together
+  once nothing is left to read (`Daemon.judgeCommand`, in the drain and at each look at the
+  program). Marks read with the same job in front change nothing; the line ends when the shell is
+  back in front and marks its prompt. A reset or the alternate screen does not end it, which is
+  why the tracker is the session's and no part of `Screen`, a snapshot or an event.
+- Where the marks allow two readings `command` is "" until the next prompt: a line typed ahead
+  whose prompt and start were read at once, or a shell that lost its marks (`exec bash --norc`; a
+  prompt that was replaced), told by its line editor having the terminal while a line "runs".
+  A shell that marks nothing never has one, whatever its programs print. `fg` is listed as the
+  line of the job it brings back. The test `World` in that file plays shells, jobs and readings at
+  random against these rules; change them only with it.
 - `argv` (`shell.listedArgv`) is what the session was spawned with, without the wrapper around
   an agent, and empty for the account's own shell in each way a client asks for that: no argv,
   the shell's path, the ssh launcher. It is cut at 4 KiB, the last member then ending in an
@@ -552,7 +576,8 @@ either side of a version step parses.
   not `claude`), `state` a `vocab.PeerState`. A session whose server stopped keeps its assistant
   while its hooks report (`no_mcp`), with the state they gave last; `Told.last` remembers which
   peer that was.
-- An older worker sends none of these after it is adopted: the defaults.
+- An older worker sends none of these after it is adopted: the defaults. `command` lives in the
+  worker and rides `'M'`, so it outlives its broker.
 
 **On an attached connection** (`src/mux/daemon_hostlist.zig`, capability `host_list`) a plain
 `.list` is answered by the session's worker, which knows its own session only: `machine` and

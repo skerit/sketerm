@@ -149,10 +149,14 @@ const Listed = struct {
     origin_len: usize = 0,
     daemon: c.pid_t = 0,
     /// The reply tells of the computer, and of the session what it was
-    /// started with and when (`capabilities.machine_facts`).
+    /// started with, when, and which command line runs in it
+    /// (`capabilities.machine_facts`).
     machine: bool = false,
     argc: usize = 0,
     started_ms: i64 = 0,
+    command: bool = false,
+    /// The broker took the worker's metadata, which alone names the folder.
+    told: bool = false,
 };
 
 /// The listing of `SESSION` (pid 0 when it is not listed) and the answering daemon's pid.
@@ -177,6 +181,8 @@ fn listed(allocator: std.mem.Allocator, sock: []const u8) Listed {
     for (client.value.sessions) |s| if (std.mem.eql(u8, s.name, SESSION)) {
         out.argc = s.argv.len;
         out.started_ms = s.started_ms;
+        out.command = s.command.len > 0;
+        out.told = s.cwd.len > 0;
     };
     for (parsed.value.sessions) |s| {
         if (!std.mem.eql(u8, s.name, SESSION)) continue;
@@ -330,6 +336,15 @@ fn adopted(allocator: std.mem.Allocator, sock: []const u8, broker: c.pid_t, befo
     }
 }
 
+/// The broker reads the metadata of a worker of the other build, whichever members it has.
+fn awaitMeta(allocator: std.mem.Allocator, sock: []const u8) void {
+    const deadline = nowMs() + STEP_MS;
+    while (!listed(allocator, sock).told) {
+        if (nowMs() > deadline) fail("the broker never took the metadata of the worker it adopted", .{});
+        _ = c.usleep(50_000);
+    }
+}
+
 fn shutdown(allocator: std.mem.Allocator, sock: []const u8, broker: c.pid_t, child: i32) void {
     {
         var conn = client_mod.Conn.connect(allocator, sock) catch |err| fail("shutdown connect: {s}", .{@errorName(err)});
@@ -370,7 +385,8 @@ fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     step("{s} forward: this build's broker adopts the old worker", .{short});
     const head_pid = muxrig.execBroker(RIG, head_bin, w.sock());
     const l = adopted(allocator, w.sock(), head_pid, before);
-    if (!l.machine or l.argc != 0 or l.started_ms != 0) fail("this build's broker invents facts for an old worker, or tells none of its computer", .{});
+    if (!l.machine or l.argc != 0 or l.started_ms != 0 or l.command) fail("this build's broker invents facts for an old worker, or tells none of its computer", .{});
+    awaitMeta(allocator, w.sock());
     step("{s} forward: GUI attach to the adopted old worker", .{short});
     guiAttach(allocator, w.sock(), marker, 2, false);
     step("{s} forward: an old worker lists itself when asked for the computer", .{short});
@@ -401,6 +417,7 @@ fn reverse(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     step("{s} reverse: the old broker adopts this build's worker", .{short});
     const old_pid = muxrig.execBroker(RIG, old_bin, w.sock());
     const l = adopted(allocator, w.sock(), old_pid, before);
+    awaitMeta(allocator, w.sock());
     step("{s} reverse: GUI attach through the old broker", .{short});
     guiAttach(allocator, w.sock(), marker, 3, false);
     step("{s} reverse: this build's worker lists itself, its old broker does not answer", .{short});

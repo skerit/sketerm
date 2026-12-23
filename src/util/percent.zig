@@ -66,7 +66,7 @@ pub fn decodeInto(out: []u8, s: []const u8) []u8 {
 }
 
 /// The byte a well-formed `%XX` at the start of `s` stands for.
-fn escapedByte(s: []const u8) ?u8 {
+pub fn escapedByte(s: []const u8) ?u8 {
     if (s.len < 3 or s[0] != '%') return null;
     const hi = std.fmt.charToDigit(s[1], 16) catch return null;
     const lo = std.fmt.charToDigit(s[2], 16) catch return null;

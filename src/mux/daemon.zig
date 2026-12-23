@@ -58,6 +58,8 @@ const platform = @import("../util/platform.zig");
 const lifetime = @import("../util/lifetime.zig");
 const relisten = @import("relisten.zig");
 const Foreground = @import("foreground.zig").Foreground;
+const rawMode = @import("foreground.zig").rawMode;
+const ShellCommand = @import("shellcommand.zig").ShellCommand;
 const Pty = @import("../pty.zig").Pty;
 const Parser = @import("../parser/vt.zig").Parser;
 const Event = @import("../parser/event.zig").Event;
@@ -235,6 +237,8 @@ pub const Session = struct {
     kitty_drop_warned: bool = false,
     /// Which program has the terminal (`Daemon.sampleForeground`).
     fg: Foreground = .{},
+    /// The command line its shell runs (`Daemon.judgeCommand`).
+    command: ShellCommand = .{},
     /// Owned; the command it was spawned with, as `shell.listedArgv` puts it.
     argv: []const []const u8 = &.{},
     /// Wall ms it was created; 0 = unknown.
@@ -349,7 +353,17 @@ pub const Session = struct {
     /// `SessionInfo.program`: nothing for a session whose terminal is only
     /// the log of an app, or that has ended.
     pub fn listProgram(self: *const Session) []const u8 {
-        return if (self.app or self.display or self.exited) "" else self.fg.program();
+        return if (self.hasPrompt() and !self.exited) self.fg.program() else "";
+    }
+
+    /// `SessionInfo.command`.
+    pub fn listCommand(self: *const Session) []const u8 {
+        return if (self.hasPrompt() and !self.exited) self.command.text() else "";
+    }
+
+    /// Whether the terminal is there to be typed at, not the log of an app or a recording.
+    pub fn hasPrompt(self: *const Session) bool {
+        return self.source == .pty and !self.app and !self.display;
     }
 
     pub fn deinit(self: *Session) void {
@@ -423,6 +437,15 @@ pub const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx.?));
         self.parser.vt52_mode = !ansi;
         if (ansi) self.parser.vt52_y_state = 0;
+    }
+
+    /// Input from a client: keys, a paste, a mouse report.
+    pub fn typeToChild(self: *Session, bytes: []const u8) void {
+        // What a key of the prompt put in front may be gone, and this is for
+        // the shell again.
+        if (self.command.at_prompt and self.command.job != 0) _ = Daemon.judgeCommand(self);
+        self.command.input(bytes);
+        self.writeToChild(bytes);
     }
 
     /// Deliver or queue input, logging the first refusal of each drop episode.
@@ -528,8 +551,10 @@ pub const Worker = struct {
     /// Owned copies of the worker's last-pushed title / cwd (null = none yet).
     title: ?[]u8 = null,
     cwd: ?[]u8 = null,
-    /// Owned; `Session.listProgram` as the last metadata push said.
+    /// Owned; `Session.listProgram` and `Session.listCommand` as the last
+    /// metadata push said.
     program: ?[]u8 = null,
+    command: ?[]u8 = null,
     /// `Session.argv` (owned) and `Session.started_ms`, from the 'Y' or 'D'
     /// record; the defaults for an adopted worker that sent none.
     argv: []const []const u8 = &.{},
@@ -582,6 +607,7 @@ pub const Worker = struct {
         if (self.title) |t| self.allocator.free(t);
         if (self.cwd) |cw| self.allocator.free(cw);
         if (self.program) |p| self.allocator.free(p);
+        if (self.command) |cmd| self.allocator.free(cmd);
         shell_util.freeArgv(self.allocator, self.argv);
         if (self.user_title) |t| self.allocator.free(t);
         if (self.spawn_err) |e| self.allocator.free(e);
@@ -777,8 +803,10 @@ pub const WorkerMeta = struct {
     child_pid: i32 = 0,
     title: []const u8 = "",
     cwd: []const u8 = "",
-    /// `Session.listProgram`; an older worker sends none.
+    /// `Session.listProgram` and `Session.listCommand`; an older worker
+    /// sends none.
     program: []const u8 = "",
+    command: []const u8 = "",
     /// `Session.peerTitle`; an older worker sends none.
     user_title: []const u8 = "",
     /// Session identity/environment the broker cannot observe itself
@@ -816,6 +844,7 @@ pub const WorkerPush = struct {
     cols: u16 = 0,
     title_hash: u64 = 0,
     program_hash: u64 = 0,
+    command_hash: u64 = 0,
     controller_hash: u64 = 0,
     activity: i64 = 0,
     audio: bool = false,
@@ -6339,7 +6368,10 @@ pub const Daemon = struct {
     /// when that changed; the broker hears it with the next metadata push.
     fn refreshForeground(self: *Daemon, s: *Session) void {
         const pty = s.ptyPtr() orelse return;
-        if (s.exited or !s.fg.look(pty.master_fd, pty.child_pid, nowMs())) return;
+        if (s.exited) return;
+        const changed = s.fg.look(pty.master_fd, pty.child_pid, nowMs());
+        if (s.hasPrompt()) _ = judgeCommand(s);
+        if (!changed) return;
         for (self.clients.items) |cl| {
             if (terminalViewer(cl, s)) cl.queueJson(.session_meta, .{ .program = s.fg.name() });
         }
@@ -6447,6 +6479,7 @@ pub const Daemon = struct {
                 .idle_ms = now - s.last_activity_ms,
                 .cwd = cwd,
                 .program = s.listProgram(),
+                .command = s.listCommand(),
                 .argv = s.argv,
                 .started_ms = s.started_ms,
                 .user_title = s.peerTitle(),
@@ -7369,6 +7402,7 @@ pub const Daemon = struct {
             .untrusted = s.isCast(),
             .session_name = s.name,
             .kitty_drop_warned = &s.kitty_drop_warned,
+            .command = if (s.hasPrompt()) &s.command else null,
             .watched = self.viewerCount(s) > 0,
         };
     }
@@ -7411,9 +7445,28 @@ pub const Daemon = struct {
             const n: usize = @intCast(n_raw);
             if (s.cast_recorder) |*rec| rec.output(nowMs(), chunk[0..n]);
             ingestBytes(s, &total_events, chunk[0..n]);
-            if (n < chunk.len) break;
+            // A command mark is judged once nothing more waits to be read.
+            if (n < chunk.len and (!s.command.unjudged() or judgeCommand(s))) break;
         }
         self.ingestFinish(s, &total_events, true);
+    }
+
+    /// Tell the tracker of the running command who has the terminal, unless
+    /// output still waits, which may hold the mark that explains it.
+    /// @return whether it was told.
+    fn judgeCommand(s: *Session) bool {
+        const pty = s.ptyPtr() orelse return true;
+        const front = s.fg.front(pty.master_fd, pty.child_pid);
+        var pfd = c.struct_pollfd{ .fd = pty.master_fd, .events = c.POLLIN, .revents = 0 };
+        if (c.poll(&pfd, 1, 0) != 0) return false;
+        if (s.command.unjudged()) {
+            s.command.judge(front);
+        } else {
+            // Just after its output a shell may not have left its line editor yet.
+            const editing = front == .shell and s.fg.settled(s.last_activity_ms) and rawMode(pty.master_fd);
+            s.command.look(front, editing);
+        }
+        return true;
     }
 
     /// Finish an ingestion batch: broadcast the collected events and
@@ -8001,6 +8054,9 @@ pub const EventCollector = struct {
     /// The session's once-per-lifetime "a kitty image was dropped"
     /// warning latch; null = never warn (test collectors).
     kitty_drop_warned: ?*bool = null,
+    /// The session's tracker of its shell's command marks; null = its
+    /// output is no shell's.
+    command: ?*ShellCommand = null,
     /// OSC 5522 markers seen this drain; drainSession pushes them to
     /// attached clients and frees the labels.
     markers: std.ArrayList(Marker) = .empty,
@@ -8038,6 +8094,7 @@ pub const EventCollector = struct {
         // evict real lines or flood viewers with encode work.
         if (ev == .osc) {
             const bytes = ev.osc.bytes;
+            if (self.command) |cmd| cmd.read(bytes);
             if (std.mem.eql(u8, bytes, "5522") or std.mem.startsWith(u8, bytes, "5522;")) {
                 if (self.ring) |r| {
                     if (r.admitMarker(self.wall_ms)) {

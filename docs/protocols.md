@@ -170,14 +170,14 @@ htop and btop need the report subset for accurate rendering.
 | 99     | Kitty desktop notifications               | ✓ (chunked title/body, buttons + activation reports, themed-icon names + image payloads, urgency, occasion filter, close/withdraw, `p=?` capability reply; NOT supported: close events `c=`, `p=alive`, sounds, timeouts — GNotification gives no closure feedback) |
 | 104    | Reset color palette (bare / index list)   | ✓ |
 | 110/111/112 | Reset fg/bg/cursor (incl. bare form) | ✓ |
-| 133    | Shell integration (FinalTerm prompt marks)| ✓ (A-marks navigate via Ctrl+Shift+Up/Down; C/D bound the command-output zone behind "Copy Command Output" / `copy_command_output`) |
+| 133    | Shell integration (FinalTerm prompt marks)| ✓ (A-marks navigate via Ctrl+Shift+Up/Down; C/D bound the command-output zone behind "Copy Command Output" / `copy_command_output`; the command line in `C;cmdline_url=` or `C;cmdline=` is listed as the session's `command` while it runs) |
 | 9      | iTerm2 desktop notification               | ✓ |
 | 9;4    | ConEmu progress (tab ring + taskbar)      | ✓ |
 | 9;9    | ConEmu/Cmder cwd report (quotes stripped) | ✓ |
 | 17, 19 | Selection bg / fg color, query + set      | ✓ |
 | 21     | Kitty unified color query/set protocol    | ✓ |
 | 117, 119 | Reset selection bg / fg                 | ✓ |
-| 633    | VS Code shell integration (superset of 133) | ✓ |
+| 633    | VS Code shell integration (superset of 133) | ✓ (`E` tells the command line, as `cmdline=` does in 133) |
 | 777    | Desktop notifications (notify variant)    | ✓ |
 | 22     | Set X11 / GTK mouse-cursor shape          | ✓ |
 | 50     | Font query (set is no-op)                 | ✓ |

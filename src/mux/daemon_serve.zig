@@ -295,7 +295,7 @@ pub fn handleFrame(self: *Daemon, cl: *Client, frame: wire.Frame) void {
                 return;
             };
             // Cast playback has no child to type at: dropped inside.
-            s.writeToChild(frame.payload);
+            s.typeToChild(frame.payload);
         },
         .resize => {
             // Last resize wins among the clients that drive the session;

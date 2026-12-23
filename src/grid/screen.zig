@@ -3589,8 +3589,8 @@ pub const Screen = struct {
             'A' => self.recordPromptMark(),
             'C' => self.cmdOutputStart(),
             'D' => self.cmdOutputEnd(if (rest.len > 2 and rest[1] == ';') rest[2..] else ""),
-            // `E ; <command-line> [; <nonce>]` — informational; we have
-            // no command-history surface yet, so accept and drop.
+            // `E ; <command-line> [; <nonce>]`: the daemon reads it
+            // (`mux/shellcommand.zig`), the grid has no use for it.
             'E' => {},
             // `P ; key=value [; key=value …]` — properties. Only Cwd is
             // actionable today.

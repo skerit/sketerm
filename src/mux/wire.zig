@@ -1806,6 +1806,10 @@ pub const SessionInfo = struct {
     /// it (`mux/foreground.zig`); "" while the session's own shell waits for
     /// a command, for an app session, and when unknown.
     program: []const u8 = "",
+    /// The command line typed at the prompt of the session's own shell that
+    /// still runs (`mux/shellcommand.zig`), to be typed again after a
+    /// restart; "" = none, or not known for sure.
+    command: []const u8 = "",
     /// The command it was spawned with; empty for the account's own login
     /// shell. One that ends in an ellipsis was cut (`shell.listedArgv`).
     argv: []const []const u8 = &.{},
