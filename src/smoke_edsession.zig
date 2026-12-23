@@ -334,6 +334,44 @@ fn comesBack(first: u32, want: session.State) !u32 {
     return win;
 }
 
+/// The row of tabs by keyboard. It starts and ends at the note, and the order of use survived the restarts.
+fn alongTheRow(win: u32) !void {
+    for ([_][2][]const u8{
+        .{ "ctrl+Tab", "note-30.md" },
+        .{ "ctrl+Tab", "*Untitled (" ++ NOTE ++ ")" },
+        .{ "ctrl+Page_Up", "note-30.md" },
+        .{ "ctrl+Page_Up", "note-29.md" },
+        .{ "ctrl+Page_Down", "note-30.md" },
+        // Round the end of the row.
+        .{ "ctrl+Page_Down", "*Untitled" },
+        .{ "ctrl+Page_Down", "note-01.md" },
+        .{ "ctrl+Page_Up", "*Untitled" },
+    }) |step| {
+        try press(win, step[0]);
+        try titleHas(win, step[1]);
+    }
+    // The list: type, Enter, and back.
+    const app = drive.?;
+    try press(win, "ctrl+alt+o");
+    const t0 = clock.nowMs();
+    const popup = while (clock.nowMs() - t0 < STEP_MS) {
+        pumpFor(100);
+        const id = for (app.windows.items) |w| {
+            if (w.popup and w.w > 0) break w.id;
+        } else continue;
+        break id;
+    } else return wrong("no list of documents", .{});
+    pumpFor(500);
+    try typed(popup, "note-12");
+    pumpFor(300);
+    shot("list");
+    try press(popup, "Return");
+    try titleHas(win, "note-12.md");
+    try press(win, "ctrl+Tab");
+    try titleHas(win, "*Untitled");
+    say("the row and the list go where they say", .{});
+}
+
 /// A file that is gone keeps its tab. One that changed under an unsaved change keeps both texts.
 fn filesMoved(first: u32, want: session.State) !u32 {
     try end(0, first, .close);
@@ -379,6 +417,7 @@ fn run() !void {
     const f = try fill();
     defer f.state.deinit();
     var win = try comesBack(f.win, f.state.value);
+    try alongTheRow(win);
     win = try filesMoved(win, f.state.value);
     try twoPrograms(win, f.state.value);
 }
