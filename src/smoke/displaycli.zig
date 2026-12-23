@@ -25,6 +25,8 @@ pub const Capture = struct {
     /// Null when the pipe could not be made; the caller then reports the
     /// failure as an empty capture rather than running uncaptured.
     pub fn begin() ?Capture {
+        // What was printed before belongs to the real stdout.
+        _ = c.fflush(platform.stdout());
         var pfds: [2]c_int = undefined;
         if (c.pipe(&pfds) != 0) return null;
         const saved = c.dup(1);

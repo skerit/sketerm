@@ -102,3 +102,5 @@ it current without a window.
 
 The first three are free of GTK. What a daemon reports is described in
 `docs/internals/mux.md`, "The computer and its sessions in the `.list` reply".
+`zig build smoke-machines` drives the window against two pretend computers
+behind a fake ssh.

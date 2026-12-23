@@ -805,6 +805,19 @@ pub fn build(b: *std.Build) void {
     const smoke_tree_step = b.step("smoke-tree", "Expanding/collapsing file-view tree rows keeps the scroll offset and the keyboard cursor (headless, no X)");
     smoke_tree_step.dependOn(&smoke_tree_run.step);
 
+    // "Computers and Sessions" smoke — `zig build smoke-machines`. Two
+    // pretend computers behind a fake ssh (src/smoke_machines.zig).
+    const smoke_machines_mod = dev.module(b, target, "src/smoke_machines.zig");
+    configureSysDeps(b, smoke_machines_mod, cbindings_mod);
+    smoke_machines_mod.addImport("build_options", dev.glib_opts);
+    addVideo(b, smoke_machines_mod);
+    const smoke_machines = dev.executable(b, "sketerm-smoke-machines", smoke_machines_mod);
+    const smoke_machines_run = b.addRunArtifact(smoke_machines);
+    dev_bins.drive(smoke_machines_run, &.{ dev_bins.gui, dev_bins.mux });
+    smoke_machines_run.setCwd(b.path("."));
+    const smoke_machines_step = b.step("smoke-machines", "The sessions of other computers are listed, open, and come back after a restart (headless, fake ssh)");
+    smoke_machines_step.dependOn(&smoke_machines_run.step);
+
     // File manager smoke — `zig build smoke-files`. Folder tabs, the last
     // tab and the first window of `sketerm files` (src/smoke_files.zig).
     const smoke_files_mod = dev.module(b, target, "src/smoke_files.zig");
