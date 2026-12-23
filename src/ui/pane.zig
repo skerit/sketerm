@@ -235,6 +235,8 @@ pub const Pane = struct {
     /// only on a raise, and cleared by detachBrowser/detachEditor so a
     /// dead face can never be resurrected.
     editor_prev_face: PrevFace = .terminal,
+    /// The face the panel displaced when it was raised, as above.
+    panel_prev_face: ?paneface.Kind = null,
     /// True only while the pane-wide teardown choke point is detaching faces.
     /// Panelhost uses it to distinguish viewer loss from an explicit close.
     severing_faces: bool = false,
@@ -1159,7 +1161,16 @@ pub const Pane = struct {
     /// (terminal, browser or editor — showing the panel hides them all).
     pub fn setPanelVisible(self: *Pane, show: bool) void {
         const pw = self.faces.panel.widget orelse return;
+        if (show) {
+            // A panel just attached reads as visible already, so the
+            // others are asked first.
+            const covered: ?paneface.Kind = for ([_]paneface.Kind{ .browser, .editor, .web }) |kind| {
+                if (self.faces.slot(kind).visible()) break kind;
+            } else null;
+            if (covered != null or c.gtk_widget_get_visible(pw) == 0) self.panel_prev_face = covered;
+        }
         c.gtk_widget_set_visible(pw, if (show) @as(c_int, 1) else 0);
+        if (!show and self.uncover(self.panel_prev_face, true)) return;
         // The panel face carries no title of its own; drop any other
         // face's leftover so the OSC title shows underneath.
         self.clearFaceTitle();
@@ -1171,6 +1182,27 @@ pub const Pane = struct {
             if (self.offload_widget) |ow| c.gtk_widget_set_visible(ow, 1);
             _ = c.gtk_widget_grab_focus(@ptrCast(self.surface.area));
         }
+    }
+
+    /// Raise `kind`, the face something above it covered. `keyboard` gives
+    /// it the keyboard too; without it that stays where it is, which may be
+    /// another pane. @return false when that face is gone.
+    fn uncover(self: *Pane, kind: ?paneface.Kind, keyboard: bool) bool {
+        const face = kind orelse return false;
+        if (!self.faces.slot(face).present()) return false;
+        const root = c.gtk_widget_get_root(self.widget());
+        const elsewhere = if (keyboard or root == null) null else c.gtk_root_get_focus(root);
+        const editor_prev = self.editor_prev_face;
+        switch (face) {
+            .browser => self.setBrowserVisible(true),
+            .editor => self.setEditorVisible(true),
+            .web => self.setWebVisible(true),
+            .panel => self.setPanelVisible(true),
+        }
+        // Coming back is no raise: the editor still came from where it did.
+        self.editor_prev_face = editor_prev;
+        if (elsewhere) |w| c.gtk_root_set_focus(root, w);
+        return true;
     }
 
     pub fn hasPanelFace(self: *Pane) bool {
@@ -1193,6 +1225,9 @@ pub const Pane = struct {
     /// detachEditor. Reached from `severFaces`, never from a call site.
     pub fn detachPanel(self: *Pane) void {
         const old = self.faces.panel.take();
+        const covered = self.panel_prev_face;
+        self.panel_prev_face = null;
+        if (!self.widgets_dead and !self.severing_faces and old.visible()) _ = self.uncover(covered, old.hasFocus());
         self.dropFace(old);
     }
 

@@ -324,6 +324,41 @@ fn lists(app: *appdrive.App, pane: u32, what: []const u8, want: usize) bool {
     return false;
 }
 
+/// Put a panel over what `pane` shows; its number.
+fn showPanel(app: *appdrive.App, pane: u32) ?u32 {
+    var buf: [256]u8 = undefined;
+    const show = std.fmt.bufPrint(&buf,
+        \\{{"cmd":"panel-show","name":"behind","target":"pane","pane":{d},"document":"{{\"root\":\"t\",\"components\":{{\"t\":{{\"type\":\"text\",\"text\":\"A panel\"}}}}}}"}}
+    ++ "\n", .{pane}) catch return null;
+    const panel = ask(app, struct { ok: bool = false, panel_id: u32 = 0 }, show) orelse return null;
+    defer panel.deinit();
+    return panel.value.panel_id;
+}
+
+fn closePanel(app: *appdrive.App, pane: u32, panel: u32) bool {
+    var buf: [128]u8 = undefined;
+    const close = std.fmt.bufPrint(&buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d},\"pane\":{d}}}\n", .{ panel, pane }) catch return false;
+    const closed = ask(app, struct { ok: bool = false }, close) orelse return false;
+    closed.deinit();
+    return true;
+}
+
+/// A panel that ends in front of the folder uncovers the folder, not the
+/// shell below both.
+fn panelInFront(app: *appdrive.App, win: u32, pane: u32) ?[]const u8 {
+    const height = listHeight(app, pane, true) orelse return "the folder's list";
+    const panel = showPanel(app, pane) orelse return "the panel was refused";
+    if (listHeight(app, pane, false) == null) return "the panel did not cover the folder";
+    if (!closePanel(app, pane, panel)) return "the panel did not close";
+    const back = listHeight(app, pane, true) orelse return "the folder did not come back";
+    if (back != height) return "the shell came out beside the folder";
+    app.pressKey(win, "ctrl+t") catch return "typing Ctrl+T";
+    if (!reaches(app, pane, "panel ended, Ctrl+T", .{ .folders = 2, .folder = 1, .folder_row = true })) return "the folder takes no keys";
+    app.pressKey(win, "ctrl+w") catch return "typing Ctrl+W";
+    if (!reaches(app, pane, "panel ended, Ctrl+W", .{ .folders = 1 })) return "Ctrl+W did not close the folder tab";
+    return null;
+}
+
 /// A panel that ends while the folder is in front of it leaves the
 /// folder as it was: its place in the pane, its name on the tab, the keys.
 fn panelBehind(app: *appdrive.App, win: u32, pane: u32) ?[]const u8 {
@@ -331,20 +366,13 @@ fn panelBehind(app: *appdrive.App, win: u32, pane: u32) ?[]const u8 {
     const before = tabs(app) orelse return "the tab list";
     defer before.deinit();
 
-    var buf: [256]u8 = undefined;
-    const show = std.fmt.bufPrint(&buf,
-        \\{{"cmd":"panel-show","name":"behind","target":"pane","pane":{d},"document":"{{\"root\":\"t\",\"components\":{{\"t\":{{\"type\":\"text\",\"text\":\"A panel\"}}}}}}"}}
-    ++ "\n", .{pane}) catch return "the request for a panel";
-    const panel = ask(app, struct { ok: bool = false, panel_id: u32 = 0 }, show) orelse return "the panel was refused";
-    defer panel.deinit();
+    const panel = showPanel(app, pane) orelse return "the panel was refused";
     if (listHeight(app, pane, false) == null) return "the panel did not cover the folder";
     // A panel has no keys of its own: the window answers the palette's.
     if (!paletteRun(app, win, "show file browser")) return "typing into the palette";
     if (listHeight(app, pane, true) == null) return "the folder did not come back over the panel";
 
-    const close = std.fmt.bufPrint(&buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d},\"pane\":{d}}}\n", .{ panel.value.panel_id, pane }) catch return "the request to close the panel";
-    const closed = ask(app, struct { ok: bool = false }, close) orelse return "the panel did not close";
-    closed.deinit();
+    if (!closePanel(app, pane, panel)) return "the panel did not close";
     pumpFor(app, 1000);
     savePng(app, win, "panel-closed");
     const left = listHeight(app, pane, true) orelse return "the folder went with the panel behind it";
@@ -544,6 +572,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (terminalBeside(app, win, pane)) |why| return fail("a terminal beside: {s}", .{why});
     if (paletteCommands(app, win, pane)) |why| return fail("the palette: {s}", .{why});
     if (panelBehind(app, win, pane)) |why| return fail("a panel behind the folder: {s}", .{why});
+    if (panelInFront(app, win, pane)) |why| return fail("a panel in front of the folder: {s}", .{why});
     if (firstWindowCloses(app, win, pane)) |why| return fail("two windows: {s}", .{why});
 
     say("PASS: a tab is a folder, and every window closes on its own", .{});
