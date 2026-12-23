@@ -123,6 +123,19 @@ fn kept(key: []const u8, needle: []const u8) bool {
 
 // ── the program ───────────────────────────────────────────────────
 
+/// In a forked child: a client of the test display, as the program the process `program` is.
+fn asClient(program: c.pid_t) void {
+    var id_buf: [64]u8 = undefined;
+    const app_id = std.fmt.bufPrintSentinel(&id_buf, "dev.sker.sketerm.edsession.p{d}", .{program}, 0) catch c._exit(127);
+    _ = c.setenv("SKETERM_APP_ID", app_id.ptr, 1);
+    _ = c.setenv("WAYLAND_DISPLAY", &g_wl, 1);
+    _ = c.setenv("GDK_BACKEND", "wayland", 1);
+    _ = unsetEnv("DISPLAY");
+    _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+    _ = c.setenv("GTK_A11Y", "none", 1);
+    _ = c.setenv("SKETERM_VERIFY_EDITOR_TEARDOWN", "1", 1);
+}
+
 /// Start `sketerm editor` with `files` as slot `slot` (two slots are two programs: each has its own app id) and
 /// wait for its window.
 fn start(slot: usize, files: []const [:0]const u8) !u32 {
@@ -137,15 +150,7 @@ fn start(slot: usize, files: []const [:0]const u8) !u32 {
     if (pid < 0) return wrong("fork", .{});
     if (pid == 0) {
         platform.dieWithParent();
-        var id_buf: [64]u8 = undefined;
-        const app_id = std.fmt.bufPrintSentinel(&id_buf, "dev.sker.sketerm.edsession.p{d}", .{c.getpid()}, 0) catch c._exit(127);
-        _ = c.setenv("SKETERM_APP_ID", app_id.ptr, 1);
-        _ = c.setenv("WAYLAND_DISPLAY", &g_wl, 1);
-        _ = c.setenv("GDK_BACKEND", "wayland", 1);
-        _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        _ = c.setenv("GTK_A11Y", "none", 1);
-        _ = c.setenv("SKETERM_VERIFY_EDITOR_TEARDOWN", "1", 1);
+        asClient(c.getpid());
         _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
         c._exit(127);
     }
@@ -459,8 +464,58 @@ fn filesMoved(first: u32, want: session.State) !u32 {
     return win;
 }
 
+/// A second window of the SAME program (one bus name, so the launch lands in the first): its tabs are not the
+/// session's, and what is typed there goes to the first window when it closes.
+fn windowBeside(first: u32) !void {
+    if (c.getenv("DBUS_SESSION_BUS_ADDRESS") == null) return say("no session bus: a second window of one program is not checked", .{});
+    const app = drive.?;
+    const pid = c.fork();
+    if (pid < 0) return wrong("fork", .{});
+    if (pid == 0) {
+        platform.dieWithParent();
+        asClient(children[0]);
+        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "editor", "--new-window", null };
+        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
+        c._exit(127);
+    }
+    var status: c_int = -1;
+    const t0 = clock.nowMs();
+    while (c.waitpid(pid, &status, c.WNOHANG) != pid) {
+        pumpFor(50);
+        if (clock.nowMs() - t0 < STEP_MS) continue;
+        _ = c.kill(pid, c.SIGKILL);
+        _ = c.waitpid(pid, &status, 0);
+        return wrong("the launch did not land in the running program", .{});
+    }
+    const beside = while (clock.nowMs() - t0 < STEP_MS) {
+        pumpFor(100);
+        const id = for (app.windows.items) |w| {
+            if (!w.popup and w.id != first and w.w > 0 and w.title != null) break w.id;
+        } else continue;
+        break id;
+    } else return wrong("no second window", .{});
+    app.focusWindow(beside) catch {};
+    try titleHas(beside, "Untitled");
+    try typed(beside, "typed in the window beside");
+    try press(beside, "ctrl+q");
+    try titleHas(first, "*Untitled (typed in the window beside)");
+    const s = try saved("the text of the window beside", {}, struct {
+        fn ok(_: void, s: session.State) bool {
+            const files = s.halves[0].files;
+            return files.len == FILES + 2 and kept(files[files.len - 1].text, "typed in the window beside");
+        }
+    }.ok);
+    s.deinit();
+    say("text of a second window goes to the first", .{});
+}
+
 /// A second program: it starts empty, keeps what is typed, and the first gets it at its next start.
 fn twoPrograms(first: u32) !void {
+    const had = blk: {
+        const s = session.load(g_alloc) catch null orelse return wrong("no session", .{});
+        defer s.deinit();
+        break :blk s.value.halves[0].files.len;
+    };
     const before = inode();
     const other = try start(1, &.{});
     try titleHas(other, "Untitled");
@@ -474,10 +529,25 @@ fn twoPrograms(first: u32) !void {
     const now = try savedAgain(again);
     defer now.deinit();
     const files = now.value.halves[0].files;
-    if (files.len != FILES + 2) return wrong("{d} tabs after two programs, not {d}", .{ files.len, FILES + 2 });
+    if (files.len != had + 1) return wrong("{d} tabs after two programs, not {d}", .{ files.len, had + 1 });
     if (!kept(files[files.len - 1].text, "typed beside it")) return wrong("the text of the second program is lost", .{});
     say("text of a second program comes along", .{});
     try end(0, win, .close);
+
+    var buf: [256]u8 = undefined;
+    const extra = std.fmt.bufPrintSentinel(&buf, "{s}/extra.md", .{g_notes}, 0) catch return wrong("path", .{});
+    try put(extra, "opened by name\n");
+    const last = try start(0, &.{extra});
+    try titleHas(last, "extra.md");
+    const all = try saved("the session and the file that was named", had, struct {
+        fn ok(n: usize, s: session.State) bool {
+            const f = s.halves[0].files;
+            return f.len == n + 2 and s.halves[0].active == n + 1 and std.mem.endsWith(u8, f[n + 1].spec, "/extra.md");
+        }
+    }.ok);
+    all.deinit();
+    say("a start with a file has the session too", .{});
+    try end(0, last, .close);
 }
 
 fn run() !void {
@@ -490,6 +560,7 @@ fn run() !void {
     win = try comesBack(win, halves.value);
     win = try filesMoved(win, halves.value);
     try fold(win);
+    try windowBeside(win);
     try twoPrograms(win);
 }
 
