@@ -3340,9 +3340,10 @@ what it runs besides its turn is read off the screen ("Work", below).
 
 - `sketerm mcp hook` is the hook command: it reads the hook's JSON on
   stdin, finds the sketerm MCP server its Claude Code started (walking its
-  own ancestry against the registry, as `sketerm mcp agents` does;
-  `--parent PID` names the starter) and posts one presence line to that
-  server's waiter socket. `SessionStart` and `Stop` mean `idle`,
+  own ancestry against the registry, as `sketerm mcp agents` does, but no
+  further up than that Claude Code; `--parent PID` names the starter) and
+  posts one presence line to that server's waiter socket. `SessionStart`
+  and `Stop` mean `idle`,
   `UserPromptSubmit` `working`, `SessionEnd` `gone`, a `Notification` of
   type `permission_prompt`, `idle_prompt` or `elicitation_*` `waiting_user`
   (other types change nothing but are kept as `last_notification`); other
@@ -3362,6 +3363,13 @@ what it runs besides its turn is read off the screen ("Work", below).
   passes your previous one with `--user-command`. A forwarder that finds itself as its
   own user command (the `SKETERM_STATUSLINE_FORWARDED` marker) stops there,
   and with no user command it prints nothing.
+- Both also post the conversation's id (`session_id`). The daemon's `.list`
+  gives it as the session's `assistant.conversation`, to resume that
+  conversation after a restart; `peer_list` does not have it. The newest
+  report counts, and `SessionEnd` reports none: it names the conversation
+  that is over, and after `/clear` it may come after the next one's
+  `SessionStart`. A `claude -p` from a session's shell without a sketerm
+  server of its own reports nothing at all for that session.
 - `sketerm mcp setup [--config-dir DIR] [--dry-run]` installs all of it, and
   is safe to run again: it adds only what is missing, one line per change
   ("already set up" when nothing was). It merges into `DIR/settings.json`,

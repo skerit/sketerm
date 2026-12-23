@@ -556,6 +556,21 @@ pub fn names(comptime E: type) []const []const u8 {
     return &list;
 }
 
+/// Whether `id` can name an assistant's conversation to resume. It travels on the app's argv, on
+/// a command line that is typed again and in an API path: plain id characters, and no option.
+pub fn validConversationId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 128 or id[0] == '-') return false;
+    for (id) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return false;
+    return true;
+}
+
+test "a conversation id is a plain word, never an option or anything a shell reads" {
+    const t = std.testing;
+    const longest = @as([128]u8, @splat('a'));
+    for ([_][]const u8{ "0f3a9c2e-7b1d-4e5f-8a6b-1c2d3e4f5a6b", "ses_7f3aKQ", "x", &longest }) |id| try t.expect(validConversationId(id));
+    for ([_][]const u8{ "", "-r", "--continue", "a b", "a;b", "$(id)", "a/b", "a.b", "a\n", "\u{e9}", &longest ++ "a" }) |id| try t.expect(!validConversationId(id));
+}
+
 test "event kinds: always-on and coalescing facts" {
     const t = std.testing;
     var always: usize = 0;

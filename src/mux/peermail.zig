@@ -222,6 +222,10 @@ pub const RegisterReq = struct {
     facts: ?std.json.Value = null,
     /// The model the session reports (its statusline), empty = unknown.
     model: []const u8 = "",
+    /// What the session's conversation is resumed by; null = not reported
+    /// to this server yet, which leaves what is known of the same client.
+    /// One that is no `vocab.validConversationId` makes it unknown.
+    conversation: ?[]const u8 = null,
     /// The latest notification type its hooks reported, empty = none.
     last_notification: []const u8 = "",
     /// What the session works on, set by its user (`sketerm peer
@@ -342,6 +346,8 @@ pub const Present = struct {
     subject: []const u8,
     note: []const u8 = "",
     model: []const u8 = "",
+    /// "" = not known.
+    conversation: []const u8 = "",
     context_pct: ?u8 = null,
 };
 
@@ -581,6 +587,8 @@ pub const HookPresence = struct {
     ancestry: []const i32 = &.{},
     /// The state the hook event means; null = no change (a status line).
     state: ?PeerState = null,
+    /// `RegisterReq.conversation`; null = the event does not say.
+    conversation: ?[]const u8 = null,
 };
 
 /// The peer running in a session's process tree, as the session's worker
@@ -781,6 +789,10 @@ const Box = struct {
     /// What its session last said it was doing, through its last server or
     /// a hook since; only for an address without a live server.
     last_state: PeerState = .unknown,
+    /// Owned; what the conversation of `client_pid` was last resumed by,
+    /// through its last server or a hook since, "" = not known. Not
+    /// persisted: a restart ends the client too.
+    last_conversation: []u8 = &.{},
     /// What its live session runs besides its main turn (`setWork`).
     work: PeerWork = .{},
     /// Owned; what its own assistant says it is doing (`setNote`), "" =
@@ -899,6 +911,8 @@ const Peer = struct {
     /// Owned; "" = none (`RegisterReq.facts` re-serialized).
     facts_json: []const u8,
     model: []const u8,
+    /// Owned; "" = not known (`RegisterReq.conversation`).
+    conversation: []u8 = &.{},
     last_notification: []const u8,
     last_seen_ms: i64,
     /// It reads slow mail (`RegisterReq.slow_mail`).
@@ -1381,12 +1395,16 @@ pub const Store = struct {
         errdefer self.allocator.free(p.app);
         p.cwd = try self.allocator.dupe(u8, req.cwd);
         errdefer self.allocator.free(p.cwd);
+        errdefer self.allocator.free(p.conversation);
         try self.setPresence(p, req);
         errdefer {
             self.allocator.free(p.facts_json);
             self.allocator.free(p.model);
             self.allocator.free(p.last_notification);
         }
+        // A new server of the same client, which no hook reported to yet.
+        if (req.conversation == null and req.client_pid > 1 and req.client_pid == box.client_pid)
+            std.mem.swap([]u8, &p.conversation, &box.last_conversation);
         try self.peers.append(self.allocator, p);
         self.presence_dirty = true;
         self.roster_gen +%= 1;
@@ -1420,6 +1438,7 @@ pub const Store = struct {
         box.last_seen_ms = now;
         box.client_pid = p.client_pid;
         box.last_state = p.state;
+        std.mem.swap([]u8, &box.last_conversation, &p.conversation);
         box.work = .{};
         self.clearNote(box);
         if (box.durable) return self.writeMeta(box);
@@ -1863,6 +1882,7 @@ pub const Store = struct {
                 .subject = if (box) |b| b.subject else "",
                 .note = if (box) |b| freshNote(b.note, b.note_ms, now) else "",
                 .model = p.model,
+                .conversation = p.conversation,
                 .context_pct = p.context_pct,
             });
         }
@@ -1875,6 +1895,7 @@ pub const Store = struct {
                 .state = if (b.last_state == .gone) .unknown else b.last_state,
                 .alias = b.alias,
                 .subject = b.subject,
+                .conversation = b.last_conversation,
             });
         }
         return out.items;
@@ -1955,19 +1976,22 @@ pub const Store = struct {
 
     /// A session's hook or status line reported with no live server of its
     /// own (`HookPresence`): the durable address whose last server's client
-    /// is the nearest process of `ancestry` reads `no_mcp` from now on, until
+    /// is the nearest process of the ancestry reads `no_mcp` from now on, until
     /// `HOOK_FRESH_MS` without another report, a server registers it again,
-    /// or `state` says the session ended (`gone`).
+    /// or the state says the session ended (`gone`).
     /// @return the address it named, null when none matched.
-    pub fn hookPresence(self: *Store, ancestry: []const i32, state: ?PeerState, now: i64) ?[]const u8 {
-        for (ancestry) |pid| {
+    pub fn hookPresence(self: *Store, req: HookPresence, now: i64) ?[]const u8 {
+        for (req.ancestry) |pid| {
             if (pid <= 1) continue;
             for (self.boxes.items) |b| {
                 if (b.client_pid != pid or !b.durable or b.isRoute() or self.livePeer(b.address) != null) continue;
                 const was = b.noMcp(now);
-                const ended = if (state) |s| s == .gone else false;
+                const ended = if (req.state) |s| s == .gone else false;
                 b.hook_ms = if (ended) 0 else now;
-                if (state) |s| b.last_state = s;
+                if (req.state) |s| b.last_state = s;
+                // What follows an end in its place has said nothing yet.
+                const id: ?[]const u8 = if (ended) "" else req.conversation;
+                if (id) |v| self.putConversation(&b.last_conversation, v) catch {};
                 if (was != b.noMcp(now)) self.presence_dirty = true;
                 return b.address;
             }
@@ -3346,6 +3370,7 @@ pub const Store = struct {
     /// Replace `p`'s presence facts with `req`'s; a facts document that is
     /// not an object or is too large is dropped, never refused.
     fn setPresence(self: *Store, p: *Peer, req: RegisterReq) error{OutOfMemory}!void {
+        if (req.conversation) |id| try self.putConversation(&p.conversation, id);
         const facts: []u8 = if (req.facts) |f| blk: {
             if (f != .object) break :blk try self.allocator.alloc(u8, 0);
             const text = try std.json.Stringify.valueAlloc(self.allocator, f, .{});
@@ -3367,6 +3392,14 @@ pub const Store = struct {
         p.last_notification = note;
         p.context_tokens = peerwake.contextOf(req.facts);
         p.context_pct = contextPercent(req.facts);
+    }
+
+    /// Keep `id` in `slot`: "" when no conversation can be resumed by it, or out of memory.
+    fn putConversation(self: *Store, slot: *[]u8, id: []const u8) error{OutOfMemory}!void {
+        if (std.mem.eql(u8, slot.*, id)) return;
+        self.allocator.free(slot.*);
+        slot.* = &.{};
+        if (vocab.validConversationId(id)) slot.* = try self.allocator.dupe(u8, id);
     }
 
     fn ensureBox(self: *Store, address: []const u8, durable: bool) error{OutOfMemory}!*Box {
@@ -3446,6 +3479,7 @@ pub const Store = struct {
         self.allocator.free(p.cwd);
         self.allocator.free(p.facts_json);
         self.allocator.free(p.model);
+        self.allocator.free(p.conversation);
         self.allocator.free(p.last_notification);
         self.allocator.free(p.alias_refused);
         self.allocator.destroy(p);
@@ -3457,6 +3491,7 @@ pub const Store = struct {
         self.allocator.free(b.address);
         self.allocator.free(b.subject);
         self.allocator.free(b.note);
+        self.allocator.free(b.last_conversation);
         self.allocator.free(b.alias);
         self.allocator.destroy(b);
     }
@@ -5620,8 +5655,8 @@ test "a session whose server is gone but whose hooks still report reads no_mcp, 
     try t.expect(!(listedAt(s, a, "Zenit", 200) orelse return error.TestUnexpectedResult).no_mcp);
     // 2. A process under another client matches nothing; one under its
     // client (the nearest ancestor that started its server) names it.
-    try t.expect(s.hookPresence(&.{ 999, 1 }, .working, 300) == null);
-    try t.expectEqualStrings("Zenit", s.hookPresence(&.{ 5000, 4242, 1 }, .working, 300) orelse return error.TestUnexpectedResult);
+    try t.expect(s.hookPresence(.{ .ancestry = &.{ 999, 1 }, .state = .working }, 300) == null);
+    try t.expectEqualStrings("Zenit", s.hookPresence(.{ .ancestry = &.{ 5000, 4242, 1 }, .state = .working }, 300) orelse return error.TestUnexpectedResult);
     const p = listedAt(s, a, "Zenit", 400) orelse return error.TestUnexpectedResult;
     try t.expect(p.no_mcp and !p.live);
     try t.expectEqual(PeerState.gone, p.state);
@@ -5643,15 +5678,15 @@ test "a session whose server is gone but whose hooks still report reads no_mcp, 
     try t.expect(!(listed(&net.mem, a, "hub/Zenit") orelse return error.TestUnexpectedResult).no_mcp);
     try t.expect(!(try s.send(2, .{ .to = "Zenit", .text = "y" }, late, &idb)).to_no_mcp);
     // 6. Its SessionEnd hook ends it at once.
-    _ = s.hookPresence(&.{4242}, .working, late + 10);
-    _ = s.hookPresence(&.{4242}, .gone, late + 20);
+    _ = s.hookPresence(.{ .ancestry = &.{4242}, .state = .working }, late + 10);
+    _ = s.hookPresence(.{ .ancestry = &.{4242}, .state = .gone }, late + 20);
     try t.expect(!(listedAt(s, a, "Zenit", late + 30) orelse return error.TestUnexpectedResult).no_mcp);
     // 7. A server back at the address is simply live; hooks go to it.
-    _ = s.hookPresence(&.{4242}, null, late + 40);
+    _ = s.hookPresence(.{ .ancestry = &.{4242} }, late + 40);
     try s.register(3, zenit, late + 50);
     const back = listedAt(s, a, "Zenit", late + 60) orelse return error.TestUnexpectedResult;
     try t.expect(back.live and !back.no_mcp);
-    try t.expect(s.hookPresence(&.{4242}, .working, late + 70) == null);
+    try t.expect(s.hookPresence(.{ .ancestry = &.{4242}, .state = .working }, late + 70) == null);
 }
 
 test "the assistants present are the live ones, and those whose session outlives its server with what it last said" {
@@ -5683,7 +5718,7 @@ test "the assistants present are the live ones, and those whose session outlives
     // 2. Its server stops: gone, until a hook says that the session runs.
     s.deregister(1, 100);
     try t.expectEqual(@as(usize, 0), (try s.present(a, 110)).len);
-    _ = s.hookPresence(&.{4242}, null, 120);
+    _ = s.hookPresence(.{ .ancestry = &.{4242} }, 120);
     got = try s.present(a, 130);
     try t.expectEqual(@as(usize, 1), got.len);
     try t.expect(!got[0].live);
@@ -5692,13 +5727,13 @@ test "the assistants present are the live ones, and those whose session outlives
     try t.expectEqualStrings("", got[0].note);
     try t.expectEqual(@as(?u8, null), got[0].context_pct);
     // 3. The hooks' later word counts, and their silence.
-    _ = s.hookPresence(&.{4242}, .waiting_user, 140);
+    _ = s.hookPresence(.{ .ancestry = &.{4242}, .state = .waiting_user }, 140);
     try t.expectEqual(PeerState.waiting_user, (try s.present(a, 150))[0].state);
     try t.expectEqual(@as(usize, 0), (try s.present(a, 140 + HOOK_FRESH_MS + 1)).len);
     // 4. The session ended; the next one in its place has not said anything.
-    _ = s.hookPresence(&.{4242}, .gone, 160);
+    _ = s.hookPresence(.{ .ancestry = &.{4242}, .state = .gone }, 160);
     try t.expectEqual(@as(usize, 0), (try s.present(a, 170)).len);
-    _ = s.hookPresence(&.{4242}, null, 180);
+    _ = s.hookPresence(.{ .ancestry = &.{4242} }, 180);
     try t.expectEqual(PeerState.unknown, (try s.present(a, 190))[0].state);
     // 5. Back, its server is the only voice again.
     zenit.state = .idle;
@@ -5706,6 +5741,62 @@ test "the assistants present are the live ones, and those whose session outlives
     got = try s.present(a, 210);
     try t.expectEqual(@as(usize, 1), got.len);
     try t.expect(got[0].live and got[0].state == .idle);
+}
+
+test "a conversation is resumed by what its client reported last, to its servers and past them" {
+    var rec = Rec.init();
+    defer rec.deinit();
+    var s = try Store.init(t.allocator, .{ .emit = rec.emit() });
+    defer s.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const expectId = struct {
+        fn call(st: *const Store, a: std.mem.Allocator, want: []const u8, now: i64) !void {
+            const got = try st.present(a, now);
+            try t.expectEqual(@as(usize, 1), got.len);
+            try t.expectEqualStrings(want, got[0].conversation);
+        }
+    }.call;
+    const a = arena.allocator();
+    var zenit = regSlow("p-3fa9c2e1");
+    zenit.client_pid = 4242;
+    try s.register(1, zenit, 0);
+    try expectId(&s, a, "", 5);
+    // 1. Its server says it again with every change, or that it has not heard.
+    for ([_]struct { report: ?[]const u8, want: []const u8 }{
+        .{ .report = "0f3a-1", .want = "0f3a-1" },
+        .{ .report = null, .want = "0f3a-1" },
+        .{ .report = "7b2c-2", .want = "7b2c-2" },
+        // Whatever goes on now, it is not the one before.
+        .{ .report = "--model", .want = "" },
+        .{ .report = "7b2c-2", .want = "7b2c-2" },
+    }) |r| {
+        zenit.conversation = r.report;
+        try s.register(1, zenit, 10);
+        try expectId(&s, a, r.want, 10);
+    }
+    // 2. The server stops, the hooks go on.
+    s.deregister(1, 20);
+    _ = s.hookPresence(.{ .ancestry = &.{4242} }, 30);
+    try expectId(&s, a, "7b2c-2", 30);
+    _ = s.hookPresence(.{ .ancestry = &.{4242}, .conversation = "9d4e-3" }, 40);
+    try expectId(&s, a, "9d4e-3", 40);
+    // 3. The same client starts its server again, which has heard nothing yet.
+    zenit.conversation = null;
+    try s.register(2, zenit, 50);
+    try expectId(&s, a, "9d4e-3", 50);
+    // 4. Another client at this address has a conversation of its own.
+    s.deregister(2, 60);
+    zenit.client_pid = 4300;
+    try s.register(3, zenit, 70);
+    try expectId(&s, a, "", 70);
+    // 5. The end of one is not the start of the next.
+    zenit.conversation = "c0de-4";
+    try s.register(3, zenit, 80);
+    s.deregister(3, 90);
+    _ = s.hookPresence(.{ .ancestry = &.{4300}, .state = .gone }, 100);
+    _ = s.hookPresence(.{ .ancestry = &.{4300} }, 110);
+    try expectId(&s, a, "", 110);
 }
 
 test "a context percentage is a whole number from 0 to 100, or unknown" {

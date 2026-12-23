@@ -36,8 +36,10 @@ bring back the ones you want, or all of them.
 What a restart ended stays on the list as "ended 2 hours ago" with a button
 **Start Again**. That opens a shell in the same folder, under the same name,
 and types the command you had typed there, without running it: press Enter, or
-change it first. For Claude Code and opencode the command names the very
-conversation that was open, so two sessions in one folder do not get mixed up.
+change it first. For Claude Code the command names the very conversation that
+was open, so two sessions in one folder do not get mixed up; its hooks tell
+sketerm which one (`sketerm mcp setup`). Without them, and for opencode, the
+command takes the last conversation in that folder.
 When a saved layout brought the tab back already, the command is typed there.
 
 This also works for what ended because you closed its window. Closing a tab, or

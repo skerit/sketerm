@@ -389,6 +389,9 @@ pub const Link = struct {
     /// notification type.
     facts_json: []u8 = &.{},
     model: []u8 = &.{},
+    /// Owned; what the conversation is resumed by, "" = by nothing usable;
+    /// null until something reported it.
+    conversation: ?[]u8 = null,
     last_notification: []u8 = &.{},
     /// Owned; a subject the user set (`applyPresence`) that the broker has
     /// not been sent yet. The broker keeps it from then on, so a later
@@ -509,7 +512,7 @@ pub fn shutdown() void {
     closeConn();
     const a = link.allocator;
     a.free(link.name.address);
-    for ([_]?[]u8{ link.explicit, link.env_name, link.origin_id, link.user_alias }) |o| if (o) |s| a.free(s);
+    for ([_]?[]u8{ link.explicit, link.env_name, link.origin_id, link.user_alias, link.conversation }) |o| if (o) |s| a.free(s);
     a.free(link.alias);
     a.free(link.alias_refused);
     a.free(link.app);
@@ -571,6 +574,7 @@ fn register() void {
         .state = link.state,
         .facts = factsValue(arena_state.allocator()),
         .model = link.model,
+        .conversation = link.conversation,
         .last_notification = link.last_notification,
         .subject = if (sends_subject) link.pending_subject else null,
         // This server holds quiet items for the next turn (`takeSlowText`).
@@ -625,6 +629,11 @@ pub fn applyPresence(p: agentwait.Presence) void {
     if (mcp_hook.stateFor(p)) |st| link.state = st;
     if (mcp_hook.notificationOf(p)) |n| replaceOwned(&link.last_notification, n);
     if (p.model) |m| replaceOwned(&link.model, m);
+    if (p.conversation) |id| {
+        const owned = link.allocator.dupe(u8, if (vocab.validConversationId(id)) id else "") catch return;
+        if (link.conversation) |old| link.allocator.free(old);
+        link.conversation = owned;
+    }
     if (p.subject) |s| if (peermail.checkSubject(s)) {
         const owned = link.allocator.dupe(u8, s) catch return;
         if (link.pending_subject) |old| link.allocator.free(old);
@@ -1542,6 +1551,36 @@ test "the address is reported only once the broker's registration reply named it
     take(.{ .registered = reply });
     try t.expectEqualStrings("anon-k3f9", capability().address);
     try t.expect(!capability().durable);
+}
+
+test "what a conversation is resumed by goes out with the next registration, as it was reported last" {
+    const wire = @import("../mux/wire.zig");
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), @import("../util/platform.zig").socketpairCloexec(&pair));
+    var broker = muxclient.Conn{ .allocator = t.allocator, .fd = pair[1], .proto = wire.PROTO_VERSION };
+    defer broker.deinit();
+    const conn = try t.allocator.create(muxclient.Conn);
+    conn.* = .{ .allocator = t.allocator, .fd = pair[0], .proto = wire.PROTO_VERSION, .caps = .{ .peers = true } };
+    const saved = link;
+    defer link = saved;
+    link = .{ .allocator = t.allocator, .configured = true, .status = .up, .conn = conn, .peer = peerclient.Peer.init(conn) };
+    defer if (link.conversation) |id| t.allocator.free(id);
+    defer closeConn();
+    for ([_]struct { post: agentwait.Presence, want: ?[]const u8 }{
+        .{ .post = .{ .event = "SessionStart" }, .want = null },
+        .{ .post = .{ .event = agentwait.STATUSLINE_EVENT, .conversation = "0f3a-1" }, .want = "0f3a-1" },
+        // The start and the end that a /clear reports, the late one last.
+        .{ .post = .{ .event = "SessionStart", .conversation = "7b2c-2" }, .want = "7b2c-2" },
+        .{ .post = .{ .event = "SessionEnd" }, .want = "7b2c-2" },
+        .{ .post = .{ .event = "Stop", .conversation = "$(reboot)" }, .want = "" },
+    }) |cs| {
+        applyPresence(cs.post);
+        const f = try broker.recvExpectFor(&.{.peer_register}, 2_000);
+        defer f.deinit(t.allocator);
+        const got = try std.json.parseFromSlice(peermail.RegisterReq, t.allocator, f.payload, .{ .ignore_unknown_fields = true });
+        defer got.deinit();
+        if (cs.want) |w| try t.expectEqualStrings(w, got.value.conversation orelse return error.TestUnexpectedResult) else try t.expect(got.value.conversation == null);
+    }
 }
 
 test "a session nothing is pushed into: it registers as polling, is told once how to fix it, and its next turn takes every message" {

@@ -189,7 +189,7 @@ test "an older daemon's list reads as nothing known, a current one's in full, a 
             .argv = &.{ "claude", "--resume" },
             .started_ms = 1_790_000_111_000,
             .user_title = "TCG @ box",
-            .assistant = .{ .app = "claude-code", .state = "waiting_user", .context_pct = 41 },
+            .assistant = .{ .app = "claude-code", .state = "waiting_user", .conversation = "0f3a-1", .context_pct = 41 },
         }},
     };
     const json = try std.json.Stringify.valueAlloc(arena, sent, .{});
@@ -204,6 +204,7 @@ test "an older daemon's list reads as nothing known, a current one's in full, a 
     const it = now.sessions[0].assistant.?;
     try t.expectEqualStrings("waiting_user", it.state);
     try t.expectEqual(@as(?u8, 41), it.context_pct);
+    try t.expectEqualStrings("0f3a-1", it.conversation);
     try t.expectEqualStrings("", it.model);
 
     const later = try std.json.parseFromSliceLeaky(Welcome, arena,

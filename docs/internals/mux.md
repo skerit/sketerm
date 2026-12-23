@@ -576,6 +576,15 @@ either side of a version step parses.
   not `claude`), `state` a `vocab.PeerState`. A session whose server stopped keeps its assistant
   while its hooks report (`no_mcp`), with the state they gave last; `Told.last` remembers which
   peer that was.
+- `assistant.conversation` is what its conversation is resumed by (`claude --resume <id>`): eight
+  sessions in one folder have one "last" conversation. It is the `session_id` that Claude Code
+  gives its hooks and its status line, by the road of the other presence facts
+  (`agentwait.Presence`, `mcp_peer.applyPresence`, `peermail.RegisterReq`; without a server
+  `HookPresence`), null at each step meaning "not said". The newest report counts, `SessionEnd`
+  excepted: it names the conversation that is over. A new server of the same client keeps what is
+  known, another client starts unknown. Only a `vocab.validConversationId` is taken, since it ends
+  up on a command line. opencode's is not known: its plugin sees the session of a tool call, which
+  may be a subagent's.
 - An older worker sends none of these after it is adopted: the defaults. `command` lives in the
   worker and rides `'M'`, so it outlives its broker.
 

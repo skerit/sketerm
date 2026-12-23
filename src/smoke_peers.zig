@@ -446,6 +446,19 @@ fn awaitNoAssistant(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []con
     }
 }
 
+fn awaitConversation(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []const u8, id: []const u8, comptime what: []const u8) void {
+    const deadline = nowMs() + 10_000;
+    while (true) {
+        const got = if (listedSession(conn, arena, name, what).assistant) |a| a.conversation else "";
+        if (std.mem.eql(u8, got, id)) return;
+        if (nowMs() > deadline) {
+            std.debug.print("smoke peers stage: the list says '{s}', wanted '{s}'\n", .{ got, id });
+            fail(what);
+        }
+        _ = c.usleep(50_000);
+    }
+}
+
 /// The pid of a session's first process.
 fn sessionPid(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []const u8) i32 {
     conn.sendFrame(.list, "") catch fail("list send");
@@ -1132,16 +1145,36 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         if (!std.mem.eql(u8, it.app, agentpush.CLAUDE_CODE_CLIENT)) fail("46. the app is not the one that registered");
         if (!std.mem.eql(u8, s.user_title, "TCG @ box") or !std.mem.eql(u8, it.subject, "TCG @ box")) fail("46. the title is not the session's and its assistant's subject");
         if (!std.mem.eql(u8, it.alias, "tcg-box") or it.context_pct != null) fail("46. the alias, or a context nobody reported");
+        // 46a. What its conversation is resumed by, as its hooks and status
+        //      line report it: the newest one, also when the hook of a
+        //      /clear that ends the old one comes last.
+        const client = sessionPid(&conn, arena, "claude-work");
+        if (it.conversation.len != 0) fail("46a. a conversation nobody reported");
+        const reports = [_]struct { sub: []const u8, doc: []const u8, want: []const u8 }{
+            .{ .sub = "hook", .doc = "{\"session_id\":\"0f3a9c2e-1\",\"hook_event_name\":\"SessionStart\",\"source\":\"startup\"}", .want = "0f3a9c2e-1" },
+            .{ .sub = "hook", .doc = "{\"session_id\":\"7b1d4e5f-2\",\"hook_event_name\":\"SessionStart\",\"source\":\"clear\"}", .want = "7b1d4e5f-2" },
+            .{ .sub = "hook", .doc = "{\"session_id\":\"0f3a9c2e-1\",\"hook_event_name\":\"SessionEnd\",\"reason\":\"clear\"}", .want = "7b1d4e5f-2" },
+            .{ .sub = "statusline --user-command true", .doc = facts.CLAUDE_SAMPLE, .want = "2cc7542d-2d74-4600-a80e-92a035b6305a" },
+        };
+        for (reports, 0..) |r, i| {
+            const doc = inputFile(arena, runs, std.fmt.allocPrint(arena, "conversation-{d}.json", .{i}) catch fail("oom"), r.doc);
+            const cmd = std.fmt.allocPrint(arena, "'{{exe}}' mcp {s} --parent {d} < '{s}'", .{ r.sub, client, doc }) catch fail("oom");
+            expectSilentOk(runInTree(arena, runs, exe, cmd, "46a. report"), "46a. report");
+            // The end is known by the state it brings.
+            if (i == 2) _ = awaitAssistant(&conn, arena, "claude-work", "gone", "46a. the end of the old conversation");
+            awaitConversation(&conn, arena, "claude-work", r.want, "46a. the conversation it was last in");
+        }
         // 47. Its server dies (its exact pid) while its client runs: the
         //     client's hook keeps the assistant listed, with what it does.
         const row = listed(&obs, arena, it.alias, "47.") orelse fail("47. the peer is not listed");
+        if (row.get("conversation") != null) fail("47. peer_list names the conversation");
         if (c.kill(@intCast((row.get("pid") orelse fail("47. no pid")).integer), c.SIGKILL) != 0) fail("47. kill the server");
-        const client = sessionPid(&conn, arena, "claude-work");
         const hook = std.fmt.allocPrint(arena, "'{{exe}}' mcp hook --parent {d} < '{s}'", .{ client, prompt_in }) catch fail("oom");
         awaitNoAssistant(&conn, arena, "claude-work", "47. a server that is gone and no hook yet");
         expectSilentOk(runInTree(arena, runs, exe, hook, "47. hook"), "47. hook");
         const alone = awaitAssistant(&conn, arena, "claude-work", "working", "47. the assistant without its server").assistant.?;
         if (!std.mem.eql(u8, alone.app, agentpush.CLAUDE_CODE_CLIENT) or !std.mem.eql(u8, alone.subject, "TCG @ box")) fail("47. the assistant lost its name or its subject with its server");
+        if (!std.mem.eql(u8, alone.conversation, "s")) fail("47. the conversation the hook named is not listed");
         conn.sendJson(.kill, .{ .name = "claude-work" }) catch fail("45. kill send");
         (conn.recvExpectFor(&.{.ok}, 10_000) catch fail("45. kill ok")).deinit(allocator);
         obs.closeStdinWait();

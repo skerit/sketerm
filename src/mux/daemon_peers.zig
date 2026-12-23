@@ -238,7 +238,7 @@ pub fn handleHookPresence(d: *Daemon, cl: *Client, payload: []const u8) void {
     var parsed = std.json.parseFromSlice(peermail.HookPresence, d.allocator, payload, .{ .ignore_unknown_fields = true }) catch
         return cl.queueErrFor("bad peer_hook_presence request", "peer_hook_presence");
     defer parsed.deinit();
-    _ = s.hookPresence(parsed.value.ancestry, parsed.value.state, clock.wallMs());
+    _ = s.hookPresence(parsed.value, clock.wallMs());
 }
 
 /// `peer_hub_hello`: a hub's link announces itself. Accepted only on a
@@ -616,6 +616,7 @@ pub fn sessionAssistants(d: *Daemon, arena: std.mem.Allocator) error{OutOfMemory
             .subject = p.subject,
             .note = p.note,
             .model = p.model,
+            .conversation = p.conversation,
             .context_pct = p.context_pct,
         };
     }
@@ -965,7 +966,7 @@ test "a session lists the assistant in its process tree, also once only its serv
 
     // 2. A server under the pane's shell, at an address of its own choice.
     const facts = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"context_used_percent\":61}", .{});
-    var req = peermail.RegisterReq{ .address = "n-0a1b2c3d", .durable = true, .app = "claude-code", .pid = c.getpid(), .client_pid = 4242, .state = .working, .model = "Opus", .facts = facts };
+    var req = peermail.RegisterReq{ .address = "n-0a1b2c3d", .durable = true, .app = "claude-code", .pid = c.getpid(), .client_pid = 4242, .state = .working, .model = "Opus", .conversation = "0f3a-1", .facts = facts };
     try s.register(7, req, clock.wallMs());
     try s.setSubject("n-0a1b2c3d", "TCG");
     try s.setNote("n-0a1b2c3d", "reading", clock.wallMs());
@@ -978,6 +979,7 @@ test "a session lists the assistant in its process tree, also once only its serv
     try t.expectEqualStrings("TCG", live.subject);
     try t.expectEqualStrings("reading", live.note);
     try t.expectEqualStrings("Opus", live.model);
+    try t.expectEqualStrings("0f3a-1", live.conversation);
     try t.expectEqual(@as(?u8, 61), live.context_pct);
 
     // A mail program at the same place is no assistant.
@@ -993,12 +995,13 @@ test "a session lists the assistant in its process tree, also once only its serv
     s.deregister(7, clock.wallMs());
     remap(&broker, s);
     try t.expect((try sessionAssistants(&broker, arena))[0] == null);
-    _ = s.hookPresence(&.{4242}, .waiting_user, clock.wallMs());
+    _ = s.hookPresence(.{ .ancestry = &.{4242}, .state = .waiting_user, .conversation = "7b2c-2" }, clock.wallMs());
     const alone = (try sessionAssistants(&broker, arena))[0].?;
     try t.expectEqualStrings("claude-code", alone.app);
     try t.expectEqualStrings("waiting_user", alone.state);
     try t.expectEqualStrings("TCG", alone.subject);
     try t.expectEqualStrings("", alone.note);
+    try t.expectEqualStrings("7b2c-2", alone.conversation);
     try t.expectEqual(@as(?u8, null), alone.context_pct);
 
     // 4. The same address lives in the other session now: it left this one.
@@ -1009,7 +1012,7 @@ test "a session lists the assistant in its process tree, also once only its serv
 
     // 5. Its session ended for good.
     s.deregister(8, clock.wallMs());
-    _ = s.hookPresence(&.{4242}, .gone, clock.wallMs());
+    _ = s.hookPresence(.{ .ancestry = &.{4242}, .state = .gone }, clock.wallMs());
     remap(&broker, s);
     got = try sessionAssistants(&broker, arena);
     try t.expect(got[0] == null and got[1] == null);

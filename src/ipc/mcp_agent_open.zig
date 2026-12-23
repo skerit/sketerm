@@ -331,14 +331,6 @@ fn nameHolder(arena: std.mem.Allocator, key: []const u8) !?NameHolder {
     return .{ .id = d.id, .gone = d.gone_ms > 0, .relaunchable = d.gone_ms > 0 and descRelaunchable(d) };
 }
 
-/// A conversation id travels on the app's argv and in an API path, so only
-/// plain id characters are accepted.
-fn validConversationId(id: []const u8) bool {
-    if (id.len == 0 or id.len > 128) return false;
-    for (id) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return false;
-    return true;
-}
-
 /// agent_open's `args` (strings) and `env` (string values), checked by
 /// `launch.checkExtra`.
 fn extraOpts(arena: std.mem.Allocator, args: std.json.Value, loaded: *const adapter.Loaded, why: *Fail) !launch.Extra {
@@ -475,8 +467,8 @@ fn openOpts(arena: std.mem.Allocator, args: std.json.Value, loaded: *const adapt
     }
     const resume_id = argStr(args, "resume");
     if (resume_id) |r| {
-        if (!validConversationId(r)) {
-            why.* = .{ .code = .invalid_args, .msg = "resume must be a conversation id: 1-128 letters, digits, '-' or '_'" };
+        if (!vocab.validConversationId(r)) {
+            why.* = .{ .code = .invalid_args, .msg = "resume must be a conversation id: 1-128 letters, digits, '-' or '_', and no option" };
             return error.Refused;
         }
         const resumable = switch (loaded.spec.source) {

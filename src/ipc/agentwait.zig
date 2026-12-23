@@ -177,6 +177,9 @@ pub const Presence = struct {
     /// Known facts as `facts.toJson` writes them (`data/agents/facts.json` names).
     facts: ?std.json.Value = null,
     model: ?[]const u8 = null,
+    /// What the session's conversation is resumed by
+    /// (`vocab.validConversationId`); null = the post does not say.
+    conversation: ?[]const u8 = null,
     /// The user-set subject (`sketerm peer subject`): "" clears it, null
     /// leaves it. A subject is a presence fact like the others, so it
     /// rides this line rather than a line kind of its own: one parse, one

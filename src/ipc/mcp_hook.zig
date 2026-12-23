@@ -232,7 +232,7 @@ pub fn postToDaemon(arena: std.mem.Allocator, parent: ?c.pid_t, p: agentwait.Pre
     const chain = clientChain(&buf, parent);
     const ancestry = arena.alloc(i32, chain.len) catch return false;
     for (chain, ancestry) |pid, *o| o.* = @intCast(pid);
-    conn.sendJson(.peer_hook_presence, peermail.HookPresence{ .ancestry = ancestry, .state = stateFor(p) }) catch return false;
+    conn.sendJson(.peer_hook_presence, peermail.HookPresence{ .ancestry = ancestry, .state = stateFor(p), .conversation = p.conversation }) catch return false;
     return true;
 }
 
@@ -241,11 +241,18 @@ pub fn hookPresence(arena: std.mem.Allocator, text: []const u8) ?agentwait.Prese
     const doc = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return null;
     if (doc != .object) return null;
     const ev = strAt(doc, &.{"hook_event_name"}) orelse return null;
-    return .{ .event = ev, .notification = strAt(doc, &.{"notification_type"}) };
+    // An end names the conversation that is over. After /clear or /resume the
+    // next one starts at the same moment, and which hook is first is chance.
+    const over = std.mem.eql(u8, ev, @tagName(HookEvent.SessionEnd));
+    return .{
+        .event = ev,
+        .notification = strAt(doc, &.{"notification_type"}),
+        .conversation = if (over) null else strAt(doc, &.{"session_id"}),
+    };
 }
 
 /// The status line's post for its stdin document: the adapter's facts
-/// (`facts.map`) and the model; null when it is not JSON.
+/// (`facts.map`), the model and the conversation; null when it is not JSON.
 pub fn statusPresence(arena: std.mem.Allocator, map: facts.Map, text: []const u8) ?agentwait.Presence {
     const doc = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return null;
     if (doc != .object) return null;
@@ -255,6 +262,7 @@ pub fn statusPresence(arena: std.mem.Allocator, map: facts.Map, text: []const u8
         .event = agentwait.STATUSLINE_EVENT,
         .facts = facts.toJson(arena, v, values) catch return null,
         .model = strAt(doc, &.{ "model", "display_name" }) orelse strAt(doc, &.{ "model", "id" }),
+        .conversation = strAt(doc, &.{"session_id"}),
     };
 }
 
@@ -590,13 +598,20 @@ test "hook mapping: every subscribed event and every notification type" {
     try t.expect(notificationOf(P{ .event = "Stop", .notification = "auth_success" }) == null);
 }
 
-test "the hook reads its event from a real hook document, nothing from others" {
+test "the hook reads its event and its conversation from a real hook document, nothing from others" {
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const p = hookPresence(a, "{\"session_id\":\"s\",\"transcript_path\":\"/t\",\"cwd\":\"/w\",\"hook_event_name\":\"Notification\",\"message\":\"Claude needs your permission to use Bash\",\"notification_type\":\"permission_prompt\"}").?;
     try t.expectEqualStrings("Notification", p.event);
     try t.expectEqual(@as(?PeerState, .waiting_user), stateFor(p));
+    try t.expectEqualStrings("s", p.conversation.?);
+    // What /clear reports, in either order: the new one, never the one that is over.
+    const end = hookPresence(a, "{\"session_id\":\"0f3a-1\",\"cwd\":\"/w\",\"hook_event_name\":\"SessionEnd\",\"reason\":\"clear\"}").?;
+    try t.expect(end.conversation == null);
+    try t.expectEqual(@as(?PeerState, .gone), stateFor(end));
+    const start = hookPresence(a, "{\"session_id\":\"7b2c-2\",\"cwd\":\"/w\",\"hook_event_name\":\"SessionStart\",\"source\":\"clear\"}").?;
+    try t.expectEqualStrings("7b2c-2", start.conversation.?);
     // The wire line round-trips and reads as presence, not a subscription.
     const line = try agentwait.encodePresence(a, p);
     try t.expect(std.mem.endsWith(u8, line, "\n") and std.mem.count(u8, line, "\n") == 1);
@@ -617,6 +632,7 @@ test "the status line maps a real Claude Code document through the claude adapte
     const p = statusPresence(a, map, facts.CLAUDE_SAMPLE).?;
     try t.expectEqualStrings(agentwait.STATUSLINE_EVENT, p.event);
     try t.expectEqualStrings("Haiku 4.5", p.model.?);
+    try t.expectEqualStrings("2cc7542d-2d74-4600-a80e-92a035b6305a", p.conversation.?);
     try t.expectEqual(@as(?PeerState, null), stateFor(p));
     // Only vocabulary names, the values the document carries.
     const obj = p.facts.?.object;
