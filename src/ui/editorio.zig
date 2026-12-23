@@ -404,6 +404,17 @@ const IoJob = struct {
         @memcpy(self.err_buf[0..self.err_len], text[0..self.err_len]);
     }
 
+    /// Why nothing could be asked at all, in words.
+    fn setConnErr(self: *IoJob, host: ?[]const u8, err: anyerror) void {
+        var buf: [96]u8 = undefined;
+        const who = host orelse "the session daemon";
+        self.setErr(switch (err) {
+            error.HostUnreachable => std.fmt.bufPrint(&buf, "{s} does not answer", .{who}) catch "the computer does not answer",
+            error.Timeout => std.fmt.bufPrint(&buf, "{s} took too long to answer", .{who}) catch "no answer in time",
+            else => @errorName(err),
+        });
+    }
+
     fn errText(self: *const IoJob) []const u8 {
         return self.err_buf[0..self.err_len];
     }
@@ -519,14 +530,14 @@ const IoJob = struct {
 fn ioThread(job: *IoJob) void {
     const host = paths.parseSpec(job.spec).host;
     switch (job.kind) {
-        .load => withFs(host, job, IoJob.load) catch |err| job.setErr(@errorName(err)),
+        .load => withFs(host, job, IoJob.load) catch |err| job.setConnErr(host, err),
         .save => {
             // Never retried: see the module header.
             if (pool.acquire(host)) |lease_val| {
                 var lease = lease_val;
                 job.save(&lease.conn);
                 pool.release(host, &lease);
-            } else |err| job.setErr(@errorName(err));
+            } else |err| job.setConnErr(host, err);
         },
     }
     _ = c.g_idle_add(@ptrCast(&ioIdle), @ptrCast(job));
@@ -1248,6 +1259,7 @@ pub fn buildBanner(view: *EditorView) void {
     c.gtk_widget_set_tooltip_text(dismiss, "Dismiss");
     _ = c.g_signal_connect_data(dismiss, "clicked", @ptrCast(&onBannerDismiss), @ptrCast(view), null, c.G_CONNECT_DEFAULT);
     c.gtk_box_append(@ptrCast(row), dismiss);
+    view.banner_dismiss = dismiss.?;
 
     view.banner_box = row.?;
 }
@@ -1288,7 +1300,11 @@ pub fn updateBanner(view: *EditorView) void {
     c.gtk_label_set_text(view.banner_label, text.ptr);
     c.gtk_widget_set_visible(view.banner_reload, @intFromBool(tab.alert != .deleted));
     c.gtk_button_set_label(@ptrCast(view.banner_reload), if (tab.alert == .unreadable) "Try Again" else "Reload");
-    c.gtk_widget_set_visible(view.banner_save, @intFromBool(tab.alert != .unreadable));
+    // A file that was gone before it was ever read has nothing to save, and dismissing this banner would leave
+    // what looks like an empty document.
+    const has_text = !tab.unread and (tab.alert == .changed or tab.doc.rope.len() > 0);
+    c.gtk_widget_set_visible(view.banner_save, @intFromBool(has_text));
+    c.gtk_widget_set_visible(view.banner_dismiss, @intFromBool(tab.alert != .unreadable));
     c.gtk_button_set_label(
         @ptrCast(view.banner_save),
         if (tab.alert == .deleted) "Save" else "Save Anyway",

@@ -710,6 +710,7 @@ pub const EditorView = struct {
     banner_label: *c.GtkLabel = undefined,
     banner_reload: *c.GtkWidget = undefined,
     banner_save: *c.GtkWidget = undefined,
+    banner_dismiss: *c.GtkWidget = undefined,
 
     // Crash-recovery offer: the SAME inline vocabulary as the
     // external-change banner, deliberately not a modal — it appears
