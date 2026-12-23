@@ -173,6 +173,24 @@ pub const Callbacks = struct {
 /// host has two per window (floating + embedded); everyone else has 1.
 const MAX_CTRLS = 4;
 
+var text_input_set_up = false;
+
+/// Have GTK ask the compositor for its text input now, once per process.
+/// It asks when the first text field gets the keyboard, and lets go of a
+/// field only after the answer: one that is gone by then (a dialog closed
+/// at once by keys that were waiting) stays the current one, and the next
+/// keyboard enter reads freed memory (`global->current` in GTK 4.24's
+/// gtkimcontextwayland.c). A terminal's own context never asks.
+fn setUpTextInput(widget: *c.GtkWidget) void {
+    if (text_input_set_up) return;
+    text_input_set_up = true;
+    const im = c.gtk_im_multicontext_new() orelse return;
+    defer c.g_object_unref(@as(?*anyopaque, @ptrCast(im)));
+    c.gtk_im_context_set_client_widget(im, widget);
+    c.gtk_im_context_reset(im);
+    c.gtk_im_context_set_client_widget(im, null);
+}
+
 pub const ImHost = struct {
     allocator: std.mem.Allocator,
     im: ?*c.GtkIMContext = null,
@@ -237,6 +255,7 @@ pub const ImHost = struct {
         if (widget) |w| {
             _ = c.g_object_ref(@as(?*anyopaque, @ptrCast(w)));
             c.gtk_im_context_set_client_widget(im, w);
+            setUpTextInput(w);
         }
 
         // All three preedit signals, deliberately: connecting only
