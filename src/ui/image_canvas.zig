@@ -9,6 +9,11 @@ const cast = @import("../util/cast.zig");
 
 pub const Canvas = struct {
     root: *c.GtkWidget,
+    /// Holds the picture at the size of `sizer`, an empty box: a
+    /// GtkPicture itself never asks for less than the image's own size,
+    /// so it could not be shown smaller.
+    sheet: *c.GtkWidget,
+    sizer: *c.GtkWidget,
     picture: *c.GtkWidget,
     scroller: *c.GtkScrolledWindow,
     viewport: Viewport = .{},
@@ -37,11 +42,13 @@ pub const Canvas = struct {
         c.gtk_picture_set_content_fit(@ptrCast(picture), c.GTK_CONTENT_FIT_CONTAIN);
         c.gtk_picture_set_can_shrink(@ptrCast(picture), 1);
         c.gtk_widget_add_css_class(picture, "sketerm-image-picture");
-        c.gtk_widget_set_hexpand(picture, 1);
-        c.gtk_widget_set_vexpand(picture, 1);
-        c.gtk_scrolled_window_set_child(@ptrCast(scroll), picture);
+        const sizer = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0).?;
+        const sheet = c.gtk_overlay_new().?;
+        c.gtk_overlay_set_child(@ptrCast(sheet), sizer);
+        c.gtk_overlay_add_overlay(@ptrCast(sheet), picture);
+        c.gtk_scrolled_window_set_child(@ptrCast(scroll), sheet);
         installCss(scroll);
-        return .{ .root = scroll, .picture = picture, .scroller = @ptrCast(@alignCast(scroll)) };
+        return .{ .root = scroll, .sheet = sheet, .sizer = sizer, .picture = picture, .scroller = @ptrCast(@alignCast(scroll)) };
     }
 
     /// Install controllers after the Canvas has reached its stable address.
@@ -118,6 +125,21 @@ pub const Canvas = struct {
         self.zoomAt(factor, hx, vy);
     }
 
+    /// Show the image at `scale` times its own size.
+    pub fn zoomTo(self: *Canvas, scale: f64) void {
+        self.zoomBy(scale / self.effectiveScale());
+    }
+
+    /// How large the image is shown, whatever chose the size.
+    fn effectiveScale(self: *Canvas) f64 {
+        return self.viewport.effectiveScale(
+            c.gtk_adjustment_get_page_size(c.gtk_scrolled_window_get_hadjustment(self.scroller)),
+            c.gtk_adjustment_get_page_size(c.gtk_scrolled_window_get_vadjustment(self.scroller)),
+            @floatFromInt(self.image_width),
+            @floatFromInt(self.image_height),
+        );
+    }
+
     pub fn zoomAt(self: *Canvas, factor: f64, anchor_x: f64, anchor_y: f64) void {
         const hadj = c.gtk_scrolled_window_get_hadjustment(self.scroller);
         const vadj = c.gtk_scrolled_window_get_vadjustment(self.scroller);
@@ -125,41 +147,34 @@ pub const Canvas = struct {
         const page_h = c.gtk_adjustment_get_page_size(vadj);
         const hx = std.math.clamp(anchor_x, 0, @max(page_w, 0));
         const vy = std.math.clamp(anchor_y, 0, @max(page_h, 0));
-        const old = self.viewport.effectiveScale(
-            page_w,
-            page_h,
-            @floatFromInt(self.image_width),
-            @floatFromInt(self.image_height),
-        );
+        const old = self.effectiveScale();
         const old_h = c.gtk_adjustment_get_value(hadj);
         const old_v = c.gtk_adjustment_get_value(vadj);
         self.viewport.setManual(old * factor);
         self.applyViewport();
+        // The scroller learns the new size at its next layout, and until
+        // then would cut the new position off at the old one.
+        c.gtk_adjustment_set_upper(hadj, @max(page_w, @as(f64, @floatFromInt(self.image_width)) * self.viewport.zoom));
+        c.gtk_adjustment_set_upper(vadj, @max(page_h, @as(f64, @floatFromInt(self.image_height)) * self.viewport.zoom));
         c.gtk_adjustment_set_value(hadj, Viewport.anchoredScroll(old_h, hx, old, self.viewport.zoom));
         c.gtk_adjustment_set_value(vadj, Viewport.anchoredScroll(old_v, vy, old, self.viewport.zoom));
         self.notifyZoom();
     }
 
     fn applyViewport(self: *Canvas) void {
-        if (self.viewport.mode == .fit or self.viewport.mode == .fill or self.image_width == 0 or self.image_height == 0) {
-            c.gtk_picture_set_content_fit(@ptrCast(self.picture), if (self.viewport.mode == .fill) c.GTK_CONTENT_FIT_COVER else c.GTK_CONTENT_FIT_CONTAIN);
-            c.gtk_widget_set_size_request(self.picture, -1, -1);
-            c.gtk_widget_set_hexpand(self.picture, 1);
-            c.gtk_widget_set_vexpand(self.picture, 1);
-            c.gtk_widget_set_halign(self.picture, c.GTK_ALIGN_FILL);
-            c.gtk_widget_set_valign(self.picture, c.GTK_ALIGN_FILL);
-            c.gtk_picture_set_can_shrink(@ptrCast(self.picture), 1);
-            return;
+        const mode = self.viewport.mode;
+        const sized = mode != .fit and mode != .fill and self.image_width != 0 and self.image_height != 0;
+        c.gtk_picture_set_content_fit(@ptrCast(self.picture), if (mode == .fill) c.GTK_CONTENT_FIT_COVER else c.GTK_CONTENT_FIT_CONTAIN);
+        var width: c_int = -1;
+        var height: c_int = -1;
+        if (sized) {
+            width = @intFromFloat(@max(1, @as(f64, @floatFromInt(self.image_width)) * self.viewport.zoom));
+            height = @intFromFloat(@max(1, @as(f64, @floatFromInt(self.image_height)) * self.viewport.zoom));
         }
-        c.gtk_picture_set_content_fit(@ptrCast(self.picture), c.GTK_CONTENT_FIT_CONTAIN);
-        const width: c_int = @intFromFloat(@max(1, @as(f64, @floatFromInt(self.image_width)) * self.viewport.zoom));
-        const height: c_int = @intFromFloat(@max(1, @as(f64, @floatFromInt(self.image_height)) * self.viewport.zoom));
-        c.gtk_widget_set_hexpand(self.picture, 0);
-        c.gtk_widget_set_vexpand(self.picture, 0);
-        c.gtk_widget_set_halign(self.picture, c.GTK_ALIGN_CENTER);
-        c.gtk_widget_set_valign(self.picture, c.GTK_ALIGN_CENTER);
-        c.gtk_picture_set_can_shrink(@ptrCast(self.picture), 0);
-        c.gtk_widget_set_size_request(self.picture, width, height);
+        c.gtk_widget_set_size_request(self.sizer, width, height);
+        const place: c.GtkAlign = if (sized) c.GTK_ALIGN_CENTER else c.GTK_ALIGN_FILL;
+        c.gtk_widget_set_halign(self.sheet, place);
+        c.gtk_widget_set_valign(self.sheet, place);
     }
 
     fn notifyZoom(self: *Canvas) void {
@@ -188,14 +203,7 @@ pub const Canvas = struct {
             .actual => "actual size",
             .manual => "manual zoom",
         };
-        const hadj = c.gtk_scrolled_window_get_hadjustment(self.scroller);
-        const vadj = c.gtk_scrolled_window_get_vadjustment(self.scroller);
-        const effective = self.viewport.effectiveScale(
-            c.gtk_adjustment_get_page_size(hadj),
-            c.gtk_adjustment_get_page_size(vadj),
-            @floatFromInt(self.image_width),
-            @floatFromInt(self.image_height),
-        );
+        const effective = self.effectiveScale();
         const text = if (semantic.len > 0)
             std.fmt.bufPrintSentinel(&buf, "{s}; {d} by {d} pixels; {s}; {d}%", .{
                 semantic,
