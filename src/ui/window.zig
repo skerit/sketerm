@@ -1454,6 +1454,7 @@ pub const Window = struct {
     pub const newTorWebTab = winfaces.newTorWebTab;
     pub const openWebTabs = winfaces.openWebTabs;
     pub const openWebWindow = winfaces.openWebWindow;
+    pub const openWebLinks = winfaces.openWebLinks;
     pub const newWebSplit = winfaces.newWebSplit;
     pub const newWebSplitOn = winfaces.newWebSplitOn;
     pub const discardBackgroundWebTabs = winfaces.discardBackgroundWebTabs;

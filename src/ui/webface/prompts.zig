@@ -218,9 +218,16 @@ pub fn clearPermPrompts(self: *WebFace) void {
 }
 
 pub fn onPermAllow(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(WebFace, user).answerPermission(true);
+    answered(cast.userData(WebFace, user), true);
 }
 
 pub fn onPermBlock(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
-    cast.userData(WebFace, user).answerPermission(false);
+    answered(cast.userData(WebFace, user), false);
+}
+
+/// The page goes on where it was, and some of what it asked for needs it to
+/// have the keyboard.
+fn answered(self: *WebFace, allow: bool) void {
+    self.answerPermission(allow);
+    if (self.perm_queue.items.len == 0) self.focusFace();
 }

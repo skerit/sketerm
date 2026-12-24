@@ -1187,8 +1187,8 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         } else if (g_app.mode == .web) {
             var req = takeWebRequest();
             defer req.deinit();
-            _ = primary.openWebWindow(req.urls, req.route) catch |err|
-                std.debug.print("sketerm: web window failed: {s}\n", .{@errorName(err)});
+            const opened = if (req.urls.len != 0) primary.openWebLinks(req.urls, req.route) else if (primary.openWebWindow(&.{}, req.route)) |_| {} else |err| err;
+            opened catch |err| std.debug.print("sketerm: the browser could not open it: {s}\n", .{@errorName(err)});
         } else {
             _ = primary.openShellWindow() catch |err|
                 std.debug.print("sketerm: window failed: {s}\n", .{@errorName(err)});

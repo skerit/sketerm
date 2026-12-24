@@ -205,8 +205,19 @@ pub fn openWebTabs(self: *Window, urls: []const []u8, route: ?[]const u8) !void 
     }
 }
 
-/// A repeat launch of the browser identity (`sketerm web` again):
-/// another web window, the way a browser behaves.
+/// The addresses another program hands to the running browser: pages of the
+/// window used last, which comes forward.
+pub fn openWebLinks(self: *Window, urls: []const []u8, route: ?[]const u8) !void {
+    const win = @import("remotectl.zig").activeOrSelf(self);
+    const pane = if (route == null and win.browserPagesInSidebar()) win.selectedTabPane() else null;
+    if (if (pane) |p| @import("webgroup.zig").Group.fromPane(p) else null) |group| {
+        for (urls) |url| group.setActive(try group.newPage(url, null));
+    } else try win.openWebTabs(urls, route);
+    c.gtk_window_present(@ptrCast(win.app_window));
+}
+
+/// `sketerm web` again, with no address: another window, the way a browser
+/// behaves.
 pub fn openWebWindow(self: *Window, urls: []const []u8, route: ?[]const u8) !*Window {
     const win = self.spawnSecondaryWindow() orelse return error.WindowSpawnFailed;
     try win.openWebTabs(urls, route);
