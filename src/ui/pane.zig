@@ -381,14 +381,20 @@ pub const Pane = struct {
         // Lease/roster chip: who is driving this session, and the way
         // back to the controller lease from a view-only attach.
         const tb_chip = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 4);
-        c.gtk_widget_add_css_class(tb_chip, "sketerm-titlebar-chip");
         c.gtk_widget_set_visible(tb_chip, 0);
         const tb_chip_label = c.gtk_label_new("");
         // Assistant-supplied names must not widen a split pane or push
         // its Take control button out of reach.
         c.gtk_label_set_ellipsize(@ptrCast(tb_chip_label), c.PANGO_ELLIPSIZE_END);
         c.gtk_label_set_max_width_chars(@ptrCast(tb_chip_label), 32);
-        c.gtk_box_append(@ptrCast(tb_chip), tb_chip_label);
+        const tb_chip_btn = c.gtk_button_new();
+        c.gtk_button_set_child(@ptrCast(tb_chip_btn), tb_chip_label);
+        c.gtk_widget_add_css_class(tb_chip_btn, "opaque");
+        c.gtk_widget_add_css_class(tb_chip_btn, "sketerm-titlebar-chip");
+        c.gtk_widget_set_valign(tb_chip_btn, c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_can_focus(tb_chip_btn, 0);
+        _ = c.g_signal_connect_data(tb_chip_btn, "clicked", @ptrCast(&onChipClicked), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        c.gtk_box_append(@ptrCast(tb_chip), tb_chip_btn);
         const tb_take = c.gtk_button_new_with_label("Take control");
         c.gtk_widget_add_css_class(tb_take, "flat");
         c.gtk_widget_add_css_class(tb_take, "sketerm-titlebar-btn");
@@ -397,12 +403,6 @@ pub const Pane = struct {
         _ = c.g_signal_connect_data(tb_take, "clicked", @ptrCast(&onTakeControlClicked), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_box_append(@ptrCast(tb_chip), tb_take);
         c.gtk_widget_set_tooltip_text(tb_chip, "Click to see what the assistant is doing");
-        // The chip itself is the way to the assistant surface; the Take
-        // control button inside it keeps its own click.
-        const chip_click = c.gtk_gesture_click_new();
-        c.gtk_gesture_single_set_button(@ptrCast(chip_click), 1);
-        _ = c.g_signal_connect_data(chip_click, "released", @ptrCast(&onChipClicked), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
-        c.gtk_widget_add_controller(tb_chip, @ptrCast(chip_click));
         c.gtk_box_append(@ptrCast(tb_box), tb_chip);
 
         // Click on the titlebar to focus the underlying GLArea so
@@ -2242,12 +2242,10 @@ fn updateControlChip(self: *Pane) bool {
 }
 
 /// Titlebar lease chip clicked: hand the pane to the window's assistant
-/// surface. The gesture claims the release so the titlebar's own
-/// focus click does not also fire.
-fn onChipClicked(gesture: ?*c.GtkGestureClick, _: c_int, _: f64, _: f64, user: ?*anyopaque) callconv(.c) void {
+/// surface.
+fn onChipClicked(_: ?*c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Pane, user);
     if (self.widgets_dead) return;
-    if (gesture) |g| _ = c.gtk_gesture_set_state(@ptrCast(g), c.GTK_EVENT_SEQUENCE_CLAIMED);
     if (self.sinks.on_chip) |f| f(self.sinks.ctx, self);
 }
 

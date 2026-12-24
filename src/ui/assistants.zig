@@ -898,7 +898,7 @@ pub const Watcher = struct {
         };
         const chip_label = c.gtk_label_new("").?;
         c.gtk_button_set_child(@ptrCast(chip), chip_label);
-        c.gtk_widget_add_css_class(chip, "flat");
+        c.gtk_widget_add_css_class(chip, "opaque");
         c.gtk_widget_add_css_class(chip, "sketerm-assistant-chip");
         c.gtk_widget_set_valign(chip, c.GTK_ALIGN_CENTER);
         c.gtk_widget_set_can_focus(chip, 0);

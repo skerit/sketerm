@@ -1307,33 +1307,32 @@ pub fn refreshTitlebarCss(self: *Window) void {
         \\    padding: 0px 5px;
         \\    margin: 0px 1px;
         \\    font-size: 11px;
+        \\    color: inherit;
         \\}}
         \\/* Lease/roster chip: "AI attached" / "View only — X controls".
         \\   Same accent family as the driven border and AI badge. */
         \\.sketerm-titlebar-chip {{
-        \\    background-color: rgba(255, 120, 40, 0.92);
+        \\    background-color: rgb(255, 120, 40);
         \\    color: white;
         \\    font-weight: bold;
         \\    font-size: 10px;
-        \\    padding: 0px 6px;
-        \\    border-radius: 7px;
-        \\    margin: 1px 2px;
+        \\    padding: 1px 6px 0px;
+        \\    margin: 0px 2px;
+        \\    min-height: 14px;
         \\}}
         \\
         \\/* Ambient assistant chip at the end of the tab bar: same
-        \\   accent family, clickable (it opens the watch popover). */
+        \\   accent family, clickable (it opens the watch popover).
+        \\   A button of the class `opaque`: the theme adds light and edge. */
         \\.sketerm-assistant-chip {{
-        \\    background-image: none;
-        \\    background-color: rgba(255, 120, 40, 0.92);
+        \\    background-color: rgb(255, 120, 40);
         \\    color: white;
         \\    font-weight: bold;
         \\    font-size: 11px;
         \\    padding: 0px 8px;
-        \\    border-radius: 8px;
         \\    margin: 2px 6px;
         \\    min-height: 18px;
         \\}}
-        \\.sketerm-assistant-chip:hover {{ background-image: none; background-color: rgba(255, 140, 70, 1.0); }}
         \\
         \\/* Assistant-is-driving indicator: accent border on the
         \\   pane whose session has a headless MCP client attached,

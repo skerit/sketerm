@@ -391,6 +391,8 @@ pub const TabBar = struct {
     view: *c.AdwTabView,
     /// Root widget added to the toolbar (a horizontal scroller).
     root: *c.GtkWidget,
+    /// Holds the scroller and what `appendEnd` puts after it.
+    strip: *c.GtkWidget,
     /// The hbox holding one tab per page.
     box: *c.GtkWidget,
     tabs: std.ArrayList(*Tab) = .empty,
@@ -504,16 +506,20 @@ pub const TabBar = struct {
 
         // Mirror AdwTabBar's node tree exactly so libadwaita's stylesheet
         // (and the user's overrides) style us identically:
-        //   tabbar > .box(scroller) > tabbox > tabboxchild > tab
+        //   tabbar > .box > scroller > tabbox > tabboxchild > tab
         const box = newNode(tabbox_gtype); // css "tabbox"
         const scroller = c.gtk_scrolled_window_new() orelse return error.GtkFail;
         c.gtk_scrolled_window_set_policy(@ptrCast(scroller), c.GTK_POLICY_EXTERNAL, c.GTK_POLICY_NEVER);
         c.gtk_scrolled_window_set_child(@ptrCast(scroller), box);
-        c.gtk_widget_add_css_class(scroller, "box");
         c.gtk_widget_set_hexpand(scroller, 1);
+        // The theme paints the strip on `.box`, which also holds what stands after the tabs.
+        const strip = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0).?;
+        c.gtk_widget_add_css_class(strip, "box");
+        c.gtk_widget_set_hexpand(strip, 1);
+        c.gtk_box_append(@ptrCast(strip), scroller);
 
         const tabbar = newNode(tabbar_gtype); // css "tabbar"
-        c.gtk_box_append(@ptrCast(tabbar), scroller);
+        c.gtk_box_append(@ptrCast(tabbar), strip);
 
         installCss(tabbar);
 
@@ -521,6 +527,7 @@ pub const TabBar = struct {
             .allocator = allocator,
             .view = view,
             .root = tabbar,
+            .strip = strip,
             .box = @ptrCast(box),
             .verify_teardown = c.getenv("SKETERM_VERIFY_TABBAR_TEARDOWN") != null,
         };
@@ -800,6 +807,8 @@ pub const TabBar = struct {
         // its children (icon, title, close) are positioned by the ported
         // AdwTab layout in tabSizeAllocate, not by a box/overlay.
         const tab_box = newNode(tab_gtype);
+        // GTK clips what we paint to the padding box, with the round corners that the theme gives it.
+        c.gtk_widget_set_overflow(tab_box, c.GTK_OVERFLOW_HIDDEN);
         c.gtk_widget_set_hexpand(tab_box, @intFromBool(!pinned));
         c.gtk_box_append(@ptrCast(child), tab_box);
 
@@ -899,7 +908,7 @@ pub const TabBar = struct {
     /// (the scroller expands, so it sits flush right). The strip stays
     /// agnostic about what it is; the caller owns its lifetime rules.
     pub fn appendEnd(self: *TabBar, widget: *c.GtkWidget) void {
-        c.gtk_box_append(@ptrCast(self.root), widget);
+        c.gtk_box_append(@ptrCast(self.strip), widget);
     }
 
     pub fn sever(self: *TabBar) void {

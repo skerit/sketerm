@@ -4154,6 +4154,9 @@ fn colorBox(app: *appdrive.App, win_id: u32, comptime pred: fn (r: i32, g: i32, 
     return null;
 }
 
+/// How far "Take control" lies to the right of the chip.
+const TAKE_BUTTON_PX = 40;
+
 /// The pane titlebar's accent lease chip: the first accent run below the
 /// tab bar's own chip (or below `CHIP_BAND_PX` when that chip is absent).
 fn paneChipBox(app: *appdrive.App, win_id: u32) ?ChipBox {
@@ -4254,17 +4257,17 @@ fn watchedTerminalIsReadOnly(
         if (std.mem.indexOf(u8, text, tag) != null) return "the Watch pane echoed text that must never have been sent";
     }
 
-    // Take control from the pane's lease chip (its right end is the button).
+    // Take control from the pane's lease chip (the button is beside it).
     const take = waitPaneChip(app, win_id, 10_000) orelse
         return whyf("the Watch pane showed no lease chip with Take control (see {s})", .{std.mem.span(shot)});
-    app.clickEx(win_id, take.x + take.w - 12, take.y + take.h / 2, 1, 100, 1) catch return "clicking Take control failed";
+    app.clickEx(win_id, take.x + take.w + TAKE_BUTTON_PX, take.y + take.h / 2, 1, 100, 1) catch return "clicking Take control failed";
     var waited: u32 = 0;
     var narrowed = false;
     while (waited < 8_000 and !narrowed) : (waited += 200) {
         pumpFor(app, 200);
         if (paneChipBox(app, win_id)) |now| narrowed = now.w + 20 < take.w else narrowed = true;
     }
-    if (!narrowed) return "Take control did not end the Watch pane's view-only state (the chip kept its button)";
+    if (!narrowed) return "Take control did not end the Watch pane's view-only state (the chip kept its text)";
     focusPane(allocator, sock_path, pane);
     pumpFor(app, 500);
     const ctl = std.fmt.bufPrint(&typed_buf, "{s}ctl\n", .{tag}) catch return "fmt";
@@ -4522,7 +4525,7 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
 
     // Take control from the pane's own lease chip: the accent-coloured
     // chip in the pane titlebar, BELOW the tab bar's own assistant chip;
-    // its right end is the button (OCR cannot read its 11px label).
+    // the button is beside it (OCR cannot read its 11px label).
     const take = waitPaneChip(app, win_id, 10_000) orelse {
         if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
             defer allocator.free(shot.png);
@@ -4534,8 +4537,8 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
         defer allocator.free(shot.png);
         writePng("zig-out/smoke-e2e-webwatch-viewonly.png", shot.png);
     } else |_| {}
-    app.clickEx(win_id, take.x + take.w - 12, take.y + take.h / 2, 1, 100, 1) catch return "clicking Take control failed";
-    // Control granted: the chip loses its button (the box narrows).
+    app.clickEx(win_id, take.x + take.w + TAKE_BUTTON_PX, take.y + take.h / 2, 1, 100, 1) catch return "clicking Take control failed";
+    // Control granted: the chip has a shorter text (the box narrows).
     var chip_waited: u32 = 0;
     var narrowed = false;
     while (chip_waited < 8_000 and !narrowed) : (chip_waited += 200) {
@@ -4547,7 +4550,7 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
             defer allocator.free(shot.png);
             writePng("zig-out/smoke-e2e-webwatch-notaken.png", shot.png);
         } else |_| {}
-        return whyf("clicking Take control at {d},{d} (chip {d},{d} {d}x{d}) did not flip the pane's lease chip (see zig-out/smoke-e2e-webwatch-notaken.png)", .{ take.x + take.w - 12, take.y + take.h / 2, take.x, take.y, take.w, take.h });
+        return whyf("clicking Take control at {d},{d} (chip {d},{d} {d}x{d}) did not flip the pane's lease chip (see zig-out/smoke-e2e-webwatch-notaken.png)", .{ take.x + take.w + TAKE_BUTTON_PX, take.y + take.h / 2, take.x, take.y, take.w, take.h });
     }
     _ = app.waitIdle(300, 5_000);
     // Watch on an existing controlled viewer must actually give up control.
@@ -20741,7 +20744,7 @@ fn assistantRemoteWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App
         shotTo(allocator, app, win_id, "zig-out/smoke-e2e-rwatch-notake.png");
         return "the remote watch pane offered no Take control (see zig-out/smoke-e2e-rwatch-notake.png)";
     };
-    app.clickEx(win_id, take.x + take.w - 12, take.y + take.h / 2, 1, 100, 1) catch return "clicking Take control failed";
+    app.clickEx(win_id, take.x + take.w + TAKE_BUTTON_PX, take.y + take.h / 2, 1, 100, 1) catch return "clicking Take control failed";
     {
         var waited: u32 = 0;
         var narrowed = false;

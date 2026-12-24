@@ -279,15 +279,33 @@ fn appendAurora(snapshot: ?*c.GtkSnapshot, texture: *c.GdkTexture, w: f32, y: f3
     c.gtk_snapshot_pop(snapshot);
 }
 
+/// Where an effect paints: all that is inside of the border, in the coordinates of the widget's content.
+/// The size of a widget leaves out its CSS padding, so x and y are negative as soon as a theme has any.
+fn paintArea(widget: *c.GtkWidget) ?c.graphene_rect_t {
+    var area: c.graphene_rect_t = undefined;
+    if (c.gtk_widget_compute_bounds(widget, widget, &area) == 0) return null;
+    var border: c.GtkBorder = undefined;
+    c.gtk_style_context_get_border(c.gtk_widget_get_style_context(widget), &border);
+    area.origin.x += @floatFromInt(border.left);
+    area.origin.y += @floatFromInt(border.top);
+    area.size.width -= @floatFromInt(border.left + border.right);
+    area.size.height -= @floatFromInt(border.top + border.bottom);
+    if (area.size.width <= 0 or area.size.height <= 0) return null;
+    return area;
+}
+
 /// The same flowing wash and bottom border, without per-tab raster uploads.
 fn auroraDraw(renderer: *Renderer, _: *c.AdwTabPage, widget: *c.GtkWidget, snapshot: ?*c.GtkSnapshot, act: Activation) void {
-    const w: f32 = @floatFromInt(c.gtk_widget_get_width(widget));
-    const h: f32 = @floatFromInt(c.gtk_widget_get_height(widget));
-    if (w <= 0 or h <= 0) return;
+    const area = paintArea(widget) orelse return;
+    const w = area.size.width;
+    const h = area.size.height;
     const clock = c.gtk_widget_get_frame_clock(widget) orelse return;
     if (!renderer.prepare(c.gdk_frame_clock_get_frame_time(clock))) return;
+    c.gtk_snapshot_save(snapshot);
+    c.gtk_snapshot_translate(snapshot, &area.origin);
     appendAurora(snapshot, renderer.wash.?, w, 0, h, 5, act.intensity);
     appendAurora(snapshot, renderer.border.?, w, h - 3, 3, 1, act.intensity);
+    c.gtk_snapshot_restore(snapshot);
 }
 
 const aurora_effect = Effect{
@@ -418,8 +436,9 @@ pub fn warnDeadline(page: *c.AdwTabPage, threshold_us: i64) ?i64 {
 }
 
 fn warnDraw(_: *Renderer, _: *c.AdwTabPage, widget: *c.GtkWidget, snapshot: ?*c.GtkSnapshot, act: Activation) void {
-    const w: f64 = @floatFromInt(c.gtk_widget_get_width(@ptrCast(widget)));
-    const h: f64 = @floatFromInt(c.gtk_widget_get_height(@ptrCast(widget)));
+    const area = paintArea(widget) orelse return;
+    const w: f64 = area.size.width;
+    const h: f64 = area.size.height;
 
     // Pulse 0.55..1.0 so even at the trough the warning stays readable.
     const t_us: f64 = @floatFromInt(c.g_get_monotonic_time());
@@ -428,6 +447,8 @@ fn warnDraw(_: *Renderer, _: *c.AdwTabPage, widget: *c.GtkWidget, snapshot: ?*c.
     const strength = act.intensity * pulse;
 
     // Red wash: faint at the top, denser toward the bottom border.
+    c.gtk_snapshot_save(snapshot);
+    c.gtk_snapshot_translate(snapshot, &area.origin);
     var rect: c.graphene_rect_t = undefined;
     _ = c.graphene_rect_init(&rect, 0, 0, @floatCast(w), @floatCast(h));
     const stops = [_]c.GskColorStop{
@@ -443,8 +464,9 @@ fn warnDraw(_: *Renderer, _: *c.AdwTabPage, widget: *c.GtkWidget, snapshot: ?*c.
     _ = c.graphene_rect_init(&rect, 0, @floatCast(h - 3), @floatCast(w), 3);
     const border: c.GdkRGBA = .{ .red = 0.92, .green = 0.10, .blue = 0.10, .alpha = @floatCast(@min(1.0, 0.85 * strength)) };
     c.gtk_snapshot_append_color(snapshot, &border, &rect);
+    c.gtk_snapshot_restore(snapshot);
 
-    drawWarnIcon(widget, snapshot, h, strength);
+    drawWarnIcon(widget, snapshot, @floatFromInt(c.gtk_widget_get_height(widget)), strength);
 }
 
 /// Snapshot the cached `dialog-warning-symbolic` paintable, recoloured amber

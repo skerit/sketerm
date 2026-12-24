@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const c = @import("../c.zig").c;
+const profile = @import("../util/profile.zig");
 
 /// The theme libadwaita selects on the display's settings when it loads
 /// its own stylesheet over it.
@@ -116,6 +117,33 @@ pub fn install() void {
     // GTK adds the theme itself at SETTINGS, not at THEME.
     add(display, COLORS, c.GTK_STYLE_PROVIDER_PRIORITY_FALLBACK);
     add(display, CSS, c.GTK_STYLE_PROVIDER_PRIORITY_SETTINGS + 1);
+    const forced = profile.getenv("GTK_THEME") orelse "";
+    const own = if (name) |n| std.mem.span(n) else "";
+    if (!knowsOpaque(if (forced.len > 0) forced[0 .. std.mem.indexOfScalar(u8, forced, ':') orelse forced.len] else own))
+        add(display, OPAQUE, c.GTK_STYLE_PROVIDER_PRIORITY_SETTINGS + 1);
+}
+
+/// `button.opaque` keeps the colour of the program. A theme that has not heard of it paints its key over that.
+const OPAQUE: [:0]const u8 =
+    \\button.opaque { background-image: none; }
+    \\button.opaque:hover { filter: brightness(1.1); }
+    \\button.opaque:active { filter: brightness(0.85); }
+;
+
+fn knowsOpaque(theme: []const u8) bool {
+    if (theme.len == 0) return false;
+    const home = profile.getenv("HOME") orelse "";
+    const bases = [_][2][]const u8{ .{ home, "/.themes" }, .{ home, "/.local/share/themes" }, .{ "", "/usr/local/share/themes" }, .{ "", "/usr/share/themes" } };
+    var path_buf: [1024]u8 = undefined;
+    for (bases) |base| {
+        const path = std.fmt.bufPrintSentinel(&path_buf, "{s}{s}/{s}/gtk-4.0/gtk.css", .{ base[0], base[1], theme }, 0) catch continue;
+        var text: [*c]u8 = null;
+        var len: usize = 0;
+        if (c.g_file_get_contents(path.ptr, &text, &len, null) == 0) continue;
+        defer c.g_free(text);
+        return std.mem.indexOf(u8, text[0..len], "button.opaque") != null;
+    }
+    return false;
 }
 
 fn add(display: *c.GdkDisplay, css: [:0]const u8, priority: c_uint) void {
