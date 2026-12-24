@@ -36,6 +36,14 @@ pub const State = struct {
     focused: u64 = 0,
 };
 
+/// Whether a half beside `nth` has the document `f` too: both show one text then.
+pub fn inOtherHalf(halves: []const model.PaneState, nth: usize, f: model.FileState) bool {
+    for (halves, 0..) |half, i| if (i != nth) for (half.files) |g| {
+        if (if (f.text.len > 0) std.mem.eql(u8, f.text, g.text) else f.spec.len > 0 and std.mem.eql(u8, f.spec, g.spec)) return true;
+    };
+    return false;
+}
+
 pub const Error = error{
     /// Written by a newer sketerm: neither read nor replaced.
     Newer,
@@ -183,6 +191,15 @@ const Scratch = struct {
         try write(path, bytes);
     }
 };
+
+test "editor session: a document both halves have is one document" {
+    const halves = [_]model.PaneState{
+        .{ .files = &.{ .{ .spec = "/a" }, .{ .text = "k1" }, .{ .spec = "/b", .text = "k2" }, .{ .spec = "/c" } } },
+        .{ .files = &.{ .{ .spec = "/a", .cursor = 4 }, .{ .text = "k1" }, .{ .spec = "/b", .text = "k2" }, .{ .text = "k3" } } },
+    };
+    for (halves[0].files, [_]bool{ true, true, true, false }) |f, want| try std.testing.expectEqual(want, inOtherHalf(&halves, 0, f));
+    for (halves[1].files, [_]bool{ true, true, true, false }) |f, want| try std.testing.expectEqual(want, inOtherHalf(&halves, 1, f));
+}
 
 test "editor session: two halves round trip, readable by the owner only" {
     const a = testing.allocator;

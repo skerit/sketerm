@@ -234,6 +234,16 @@ pub fn keyOf(tab: *ETab) ?[]const u8 {
     return (slotOf(tab) catch return null).handle.key;
 }
 
+/// The tab of `view`'s window whose text is kept in the record `key`.
+pub fn tabOfRecord(view: *EditorView, key: []const u8) ?*ETab {
+    var views: [ev.MAX_PEERS]*EditorView = undefined;
+    for (views[0..view.siblings(&views)]) |v| for (v.tabs.items) |t| {
+        const slot = t.file.journal orelse continue;
+        if (std.mem.eql(u8, slot.handle.key, key)) return t;
+    };
+    return null;
+}
+
 /// Write the tab's newest text now and wait for it, so that a caller can still ask when that fails.
 pub fn store(tab: *ETab) !void {
     if (!tab.view.crash_recovery) return error.RecoveryOff;

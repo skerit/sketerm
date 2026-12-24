@@ -250,11 +250,12 @@ pub fn halfState(view: *EditorView, arena: std.mem.Allocator) !model.PaneState {
     return .{ .files = files.items, .active = active };
 }
 
-/// Open the documents of one half in `view`. Every tab is added to `opened` with the order it was last used in.
-pub fn openHalf(view: *EditorView, half: model.PaneState, opened: *std.ArrayList(Used)) void {
+/// Open the documents of half `nth` in `view`. Every tab is added to `opened` with the order it was last used in.
+pub fn openHalf(view: *EditorView, halves: []const model.PaneState, nth: usize, opened: *std.ArrayList(Used)) void {
+    const half = halves[nth];
     var current: ?*ETab = null;
     for (half.files, 0..) |f, i| {
-        const tab = openFile(view, f) orelse continue;
+        const tab = openFile(view, f, session.inOtherHalf(halves, nth, f)) orelse continue;
         opened.append(view.allocator, .{ .tab = tab, .used = f.used }) catch {};
         if (i == half.active) current = tab;
     }
@@ -262,11 +263,17 @@ pub fn openHalf(view: *EditorView, half: model.PaneState, opened: *std.ArrayList
     view.showTab(tab);
 }
 
-fn openFile(view: *EditorView, f: model.FileState) ?*ETab {
+/// `twice`: the other half shows it as well.
+fn openFile(view: *EditorView, f: model.FileState, twice: bool) ?*ETab {
+    const top: ?usize = if (f.top_line > 0) @intCast(f.top_line) else null;
     if (f.text.len > 0) {
+        // The other half has its text already.
+        if (twice) if (editorjournal.tabOfRecord(view, f.text)) |tab| return view.openView(tab.file, @intCast(f.cursor), top);
         if (editorjournal.takeBack(view, f.text)) |tab| {
             tab.file.restored = true;
             tab.anchor = .{ .line = @min(@as(usize, @intCast(f.top_line)), tab.doc.rope.lineCount() -| 1) };
+            // The record has one caret, and it may be the other half's.
+            if (twice) tab.sels.sels.items[0] = .caret(charStart(tab, @intCast(f.cursor)));
             return tab;
         }
         // Not written before the crash, or its file could not be read.
@@ -274,6 +281,17 @@ fn openFile(view: *EditorView, f: model.FileState) ?*ETab {
     }
     if (f.spec.len == 0) return null;
     return view.openRestored(f.spec, @intCast(f.cursor), @intCast(f.top_line), f.project);
+}
+
+/// `at`, or the start of the character it is in: the text may be newer than the session.
+fn charStart(tab: *const ETab, at: usize) usize {
+    var out = @min(at, tab.doc.rope.len());
+    while (out > 0 and out < tab.doc.rope.len()) : (out -= 1) {
+        var it = tab.doc.rope.iterateRange(out, out + 1);
+        const byte = it.next() orelse break;
+        if (byte[0] & 0xC0 != 0x80) break;
+    }
+    return out;
 }
 
 pub const Used = struct {

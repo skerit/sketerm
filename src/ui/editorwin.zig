@@ -364,7 +364,7 @@ pub const EditorWindow = struct {
             if (half.files.len == 0) continue;
             // A window has two halves at most; what a later sketerm splits further comes together in the second.
             const view = if (i == 0) self.split.halves[0] else self.split.ensure() orelse self.split.halves[0];
-            editorsession.openHalf(view, half, &opened);
+            editorsession.openHalf(view, state.halves, i, &opened);
         }
         self.split.setStacked(state.stacked);
         self.split.setShare(state.share);
