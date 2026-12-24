@@ -74,7 +74,6 @@ const wallMs = @import("../util/clock.zig").wallMs;
 /// (never as a client-vs-daemon timestamp diff) so a remote client whose
 /// clock differs still sees the right age.
 const nowMs = @import("../util/clock.zig").nowMs;
-const publicdial = @import("../util/publicdial.zig");
 const Backoff = @import("../util/backoff.zig").Backoff;
 
 /// The working directory of a session's child via `/proc/<pid>/cwd`. The
@@ -3530,6 +3529,8 @@ pub const Daemon = struct {
     /// unlinks the broker's socket); the udp-ticket listener uses it to
     /// aim its bridge back at this daemon instance. null in the broker.
     broker_sock: ?[]u8 = null,
+    /// Connects the streams that clients ask for (`stream_open`).
+    streams: @import("daemon_stream.zig").Dialer = .{},
     /// One EGL display/context owner per process. EGL displays are commonly
     /// shared handles, so terminating a per-channel importer could invalidate
     /// every other live app channel.
@@ -3711,6 +3712,7 @@ pub const Daemon = struct {
         self.lsp_reaps.deinit(self.allocator);
         for (self.channels.items) |ch| ch.deinit();
         self.channels.deinit(self.allocator);
+        self.streams.deinit(self.allocator);
         if (self.dmabuf_importer) |*importer| importer.deinit();
         self.dmabuf_capabilities.deinit(self.allocator);
         if (self.web_store) |*ws| ws.deinit();
@@ -3795,6 +3797,7 @@ pub const Daemon = struct {
             "channels",   "uploads",   "downloads",    "fs_views",    "fs_listings", "fs_jobs",
             "debug_jobs", "lsp_reaps", "panel_routes", "web_engines",
         }) |list| if (@field(self, list).items.len != 0) return false;
+        if (self.streams.running()) return false;
         if (self.peers.session_peer != null or self.unsent_end != null or self.drain_deadline_ms != 0) return false;
         for (self.sessions.items) |s| {
             if (s.exited or s.ttl_ms != 0 or s.display or s.app) return false;
@@ -3943,6 +3946,8 @@ pub const Daemon = struct {
         // (relisten.zig; -1 when unarmed → ignored by poll).
         const relisten_idx = fds.items.len;
         try fds.append(self.allocator, .{ .fd = self.relisten_keeper.pollFd(), .events = c.POLLIN, .revents = 0 });
+        const streams_idx = fds.items.len;
+        try fds.append(self.allocator, .{ .fd = self.streams.fd, .events = c.POLLIN, .revents = 0 });
         const client_base = fds.items.len;
         const n_clients_built = self.clients.items.len;
         for (self.clients.items) |cl| {
@@ -4119,6 +4124,10 @@ pub const Daemon = struct {
         }
         if (self.fs_watch.fd >= 0 and fds.items[fs_idx].revents & c.POLLIN != 0)
             self.fsWatchReadable();
+        // Before the clients below, whose next request may start another
+        // dialer on the same descriptor number.
+        if (fds.items[streams_idx].revents != 0) self.streams.answered(self);
+        self.streams.rest(tick_now);
 
         // Snapshot counts: acceptClient/handleSpawn/attach run inside
         // the loops below and APPEND to these lists. Entries appended
@@ -6636,155 +6645,6 @@ pub const Daemon = struct {
         refusal = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
         try t.expectEqual(wire.FrameType.err, refusal.frame.ftype);
         try t.expectEqual(@as(usize, 1), d.channels.items.len);
-    }
-
-    test "a public stream never connects to this host or a private network" {
-        const t = std.testing;
-        const lfd = platform.socketCloexec(c.AF_INET, c.SOCK_STREAM, 0);
-        try t.expect(lfd >= 0);
-        defer _ = c.close(lfd);
-        var sa = std.mem.zeroes(c.struct_sockaddr_in);
-        sa.sin_family = c.AF_INET;
-        sa.sin_addr.s_addr = std.mem.nativeToBig(u32, c.INADDR_LOOPBACK);
-        var len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
-        try t.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), len));
-        try t.expectEqual(@as(c_int, 0), c.listen(lfd, 4));
-        try t.expectEqual(@as(c_int, 0), c.getsockname(lfd, @ptrCast(&sa), &len));
-        const port = std.mem.bigToNative(u16, sa.sin_port);
-
-        const a = t.allocator;
-        var empty: [0]u8 = .{};
-        var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-        defer {
-            for (d.channels.items) |ch| ch.deinit();
-            d.channels.deinit(a);
-        }
-        var cl = Client{ .allocator = a, .fd = -1 };
-        defer cl.rbuf.deinit(a);
-        defer cl.wbuf.deinit(a);
-        defer cl.audio_wbuf.deinit(a);
-        var req_buf: [96]u8 = undefined;
-        for ([_][]const u8{ "127.0.0.1", "localhost" }) |host| {
-            cl.wbuf.clearRetainingCapacity();
-            d.handleStream(&cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":7,\"host\":\"{s}\",\"port\":{d},\"public\":true}}", .{ host, port }));
-            const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-            try t.expectEqual(wire.FrameType.stream_reply, reply.frame.ftype);
-            try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"why\":\"" ++ wire.STREAM_NOT_PUBLIC ++ "\"") != null);
-            try t.expectEqual(@as(usize, 0), d.channels.items.len);
-        }
-        var pfd = c.struct_pollfd{ .fd = lfd, .events = c.POLLIN, .revents = 0 };
-        try t.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 50));
-        // The same request without `public` goes through, as before.
-        d.handleStream(&cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":8,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
-        try t.expectEqual(@as(usize, 1), d.channels.items.len);
-        try t.expect(c.poll(&pfd, 1, 2_000) > 0);
-    }
-
-    const StreamReq = struct { req: u32 = 0, host: []const u8 = "", port: u16 = 0, public: bool = false };
-
-    /// Open a TCP stream to an ARBITRARY host:port FROM this daemon's
-    /// host, resolving the hostname HERE (remote DNS). This is the
-    /// egress primitive behind per-container "browse via server X": a
-    /// local SOCKS5 bridge relays each connection through here, so the
-    /// browser's traffic leaves from — and its names resolve at — the
-    /// remote host the user picked.
-    ///
-    /// getaddrinfo is BLOCKING and runs on the poll loop, so a slow DNS
-    /// server briefly stalls this daemon's other sessions; acceptable
-    /// for a v1 egress path (the alternative is an async resolver, a far
-    /// larger lift). The connect itself is nonblocking — a refused peer
-    /// surfaces as POLLERR -> chan_close, exactly like `forward_open`.
-    pub fn handleStream(self: *Daemon, cl: *Client, payload: []const u8) void {
-        var parsed = std.json.parseFromSlice(StreamReq, self.allocator, payload, .{
-            .ignore_unknown_fields = true,
-        }) catch {
-            cl.queueJson(.stream_reply, .{ .req = @as(u32, 0), .ok = false, .@"error" = "bad stream request" });
-            return;
-        };
-        defer parsed.deinit();
-        const req = parsed.value;
-        if (req.host.len == 0 or req.host.len > 255 or req.port == 0) {
-            cl.queueJson(.stream_reply, .{ .req = req.req, .ok = false, .@"error" = "bad host/port" });
-            return;
-        }
-
-        // Resolve on THIS host (remote DNS). NUL-terminate the borrowed
-        // host slice for getaddrinfo.
-        var hostz: [256]u8 = undefined;
-        @memcpy(hostz[0..req.host.len], req.host);
-        hostz[req.host.len] = 0;
-        var portz: [8]u8 = undefined;
-        const ports = std.fmt.bufPrintSentinel(&portz, "{d}", .{req.port}, 0) catch {
-            cl.queueJson(.stream_reply, .{ .req = req.req, .ok = false, .@"error" = "bad port" });
-            return;
-        };
-        var hints = std.mem.zeroes(c.struct_addrinfo);
-        hints.ai_family = c.AF_UNSPEC;
-        hints.ai_socktype = c.SOCK_STREAM;
-        var res: ?*c.struct_addrinfo = null;
-        if (c.getaddrinfo(&hostz, ports.ptr, &hints, &res) != 0 or res == null) {
-            cl.queueJson(.stream_reply, .{ .req = req.req, .ok = false, .@"error" = "name resolution failed" });
-            return;
-        }
-        defer c.freeaddrinfo(res);
-
-        // Try each resolved address until a nonblocking connect starts. A
-        // public stream skips what is not public: the socket goes to the
-        // very address judged here, so nothing is looked up twice.
-        var own = if (req.public) publicdial.Own.read() else publicdial.Own{};
-        defer own.deinit();
-        var judged_out = false;
-        var tried = false;
-        var fd: c_int = -1;
-        var ai: ?*c.struct_addrinfo = res;
-        while (ai) |a| : (ai = a.ai_next) {
-            if (req.public and !own.allows(@ptrCast(@alignCast(a.ai_addr)))) {
-                judged_out = true;
-                continue;
-            }
-            tried = true;
-            const s = @import("../util/platform.zig").socketCloexec(a.ai_family, a.ai_socktype, a.ai_protocol);
-            if (s < 0) continue;
-            const fl = c.fcntl(s, c.F_GETFL);
-            _ = c.fcntl(s, c.F_SETFL, fl | c.O_NONBLOCK);
-            const r = c.connect(s, a.ai_addr, a.ai_addrlen);
-            if (r == 0 or std.posix.errno(r) == .INPROGRESS) {
-                fd = s;
-                break;
-            }
-            _ = c.close(s);
-        }
-        if (fd < 0 and judged_out and !tried) {
-            cl.queueJson(.stream_reply, .{ .req = req.req, .ok = false, .why = wire.STREAM_NOT_PUBLIC, .@"error" = "the name has no public address" });
-            return;
-        }
-        if (fd < 0) {
-            cl.queueJson(.stream_reply, .{ .req = req.req, .ok = false, .@"error" = "connect failed" });
-            return;
-        }
-
-        const ch = self.allocator.create(Channel) catch {
-            _ = c.close(fd);
-            cl.queueJson(.stream_reply, .{ .req = req.req, .ok = false, .@"error" = "out of memory" });
-            return;
-        };
-        ch.* = .{
-            .allocator = self.allocator,
-            .id = self.next_chan_id,
-            .fd = fd,
-            .session = null,
-            .client = cl,
-            .tcp = true,
-        };
-        self.next_chan_id += 1;
-        self.channels.append(self.allocator, ch) catch {
-            ch.deinit();
-            cl.queueJson(.stream_reply, .{ .req = req.req, .ok = false, .@"error" = "out of memory" });
-            return;
-        };
-        var ob: [5]u8 = undefined;
-        cl.queueFrame(.chan_open, wire.encodeChanOpen(&ob, ch.id, .tcp_forward));
-        cl.queueJson(.stream_reply, .{ .req = req.req, .ok = true, .chan = ch.id });
     }
 
     pub const LspOpenSrv = struct {

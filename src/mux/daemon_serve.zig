@@ -33,6 +33,7 @@ const daemon_apps = @import("daemon_apps.zig");
 const daemon_browse = @import("daemon_browse.zig");
 const daemon_control = @import("daemon_control.zig");
 const daemon_fsops = @import("daemon_fsops.zig");
+const daemon_stream = @import("daemon_stream.zig");
 const daemon_transfer = @import("daemon_transfer.zig");
 const daemon_udp = @import("daemon_udp.zig");
 const daemon_web = @import("daemon_web.zig");
@@ -354,7 +355,7 @@ pub fn handleFrame(self: *Daemon, cl: *Client, frame: wire.Frame) void {
         .search => self.handleSearch(cl, frame.payload),
         .log_get => self.handleLogGet(cl, frame.payload),
         .forward_open => self.handleForward(cl, frame.payload),
-        .stream_open => self.handleStream(cl, frame.payload),
+        .stream_open => daemon_stream.handleStream(self, cl, frame.payload),
         // NOT attach-scoped (like fs_op): served by whichever process
         // owns the client connection — the broker, in broker mode.
         .lsp_open => self.handleLspOpen(cl, frame.payload),

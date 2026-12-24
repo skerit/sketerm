@@ -88,6 +88,16 @@ queued (`relayPaused`), so a slow link backs up into the helper's own socket and
 coalescing, not into the daemon's wbuf; a hangup seen while paused parks the fd (`peer_hup`)
 until the drain reads the tail.
 
+## Streams to any host (`stream_open`, `src/mux/daemon_stream.zig`)
+
+A browser route `via:<host>` opens one stream per connection of every page. `getaddrinfo` blocks,
+and the names are a page's, so the lookups run in a dialer process: forked for the first stream,
+a thread per stream, gone after 30 s without one. It sends each connected socket back over the
+control pair (`SCM_RIGHTS`). The reply is therefore sent once the connection stands or has failed,
+not when it was started. A thread in the daemon itself is no way out: session workers are forks
+that never exec, and would inherit whatever lock it held. `closeInheritedBrokerFds` runs in the
+dialer too, or it would keep the daemon's sockets open.
+
 ## Debugger access is a daemon privilege (`app_debug`)
 
 Linux Yama (`ptrace_scope=1`, the distro default) lets only an ANCESTOR trace a process, and a

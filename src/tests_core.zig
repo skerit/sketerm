@@ -274,6 +274,7 @@ comptime {
     _ = @import("mux/shellcommand.zig");
     _ = @import("mux/machinefacts.zig");
     _ = @import("mux/daemon_hostlist.zig");
+    _ = @import("mux/daemon_stream.zig");
     _ = @import("mux/daemon_web.zig");
     _ = @import("mux/daemon_webengine.zig");
     _ = @import("mux/daemon_sessions.zig");

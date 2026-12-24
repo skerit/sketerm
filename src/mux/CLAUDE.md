@@ -104,6 +104,7 @@ put new detail there rather than here.
 
 - Transports, all speaking the same protocol
 - Browser helper bridges
+- Streams to any host (`stream_open`, `src/mux/daemon_stream.zig`)
 - Debugger access is a daemon privilege (`app_debug`)
 - Wayland app forwarding (proto v2)
 - Forwarded apps draw at 60 per second
