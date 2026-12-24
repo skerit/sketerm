@@ -538,6 +538,13 @@ H.264/AAC) while the distro build enables them.
   never can be, so page content is untrusted input to every consumer.
   `SKETERM_WEB_TEST_HOOKS` arms semantic.js's `data-sketerm-delay-*`
   latency hooks for the smoke rig (it was a page-readable window flag).
+- **A command to a page is answered or refused, never dropped.** A document
+  sandboxed without `allow-scripts` runs none of ours: the renderer asks the
+  engine (`mayRunScripts`) and refuses with `sketerm.blocked`, the browser
+  half answers every request `SemResult.refusal` (capability
+  `scripts-blocked`), and the state is that document's alone
+  (`semnav.State`). A CSP `script-src` is no such case. Detail in "A
+  document that may run no scripts".
 - **A tree query must describe the CURRENT document** (capability
   `query-live`). A navigation does not clear the shadow tree, and a
   query answered from it whenever `has_tree` held, so `web_query` after
@@ -647,6 +654,7 @@ put new detail there rather than here.
 - ERR_NETWORK_CHANGED: retried once, reported as a retry (capability "load-retry")
 - Response-body capture (0x8B-0x8F, capability "capture")
 - Eval result size: the cut must be visible
+- A document that may run no scripts (capability "scripts-blocked")
 - Pushed per-view stream (0xF8 block, capabilities "web-stream" + "stream-audio")
 - Recorded-motion replay (0xE8 block, capability "motion-replay")
 - The client's share of a windowless page (capabilities "fullscreen", "desktop-scheme", "hover-text", "key-unused", "site-icon")

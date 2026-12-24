@@ -139,6 +139,11 @@ pub const SemCmd = struct {
     pub const Kind = enum(c_int) { json = 0, expr = 1 };
 };
 
+/// Process-message name of a REFUSED command (render -> browser): the
+/// frame's document may run no scripts. Its one integer argument is the
+/// command's navigation generation.
+const sem_blocked_msg = "sketerm.blocked";
+
 // The event-flag values keymap.zig hardcodes to stay CEF-free.
 comptime {
     std.debug.assert(keymap.flag_shift == cef.EVENTFLAG_SHIFT_DOWN);
@@ -223,6 +228,10 @@ pub const max_expand: u32 = 60_000;
 /// for one (`webdrive`, the `web_*` MCP tools) would sit out its whole
 /// timeout on what is really a one-line explanation.
 pub const discarded_msg = "view discarded: its browser was destroyed to free memory. Show or navigate the view to bring the page back.";
+
+/// What a semantic request is answered with when the document may run no
+/// scripts (`SemResult.refusal`, for a client that shows only the text).
+pub const scripts_blocked_msg = "this page may run no scripts (its document is sandboxed without allow-scripts), so it cannot be read or driven through one";
 
 /// Ceiling on the engine's own scheduler (and, on the accelerated
 /// path, the minimum capture period of the frame-sink video capturer —
@@ -1052,6 +1061,8 @@ pub const Host = struct {
     /// generic `post` wrapper turns only semantic replies into
     /// `sem_result` while this is non-zero.
     active_sem_request: u32 = 0,
+    /// Set while a semantic reply that `post` sends is a refusal.
+    sem_refusal: proto.SemRefusal = .none,
     /// The view waiting for a browser CEF creates on its own schedule:
     /// `show_dev_tools` returns void and the inspector browser appears
     /// in a later `on_after_created`, so unlike `pending` this cannot
@@ -4312,6 +4323,7 @@ pub const Host = struct {
                     .request = self.active_sem_request,
                     .kind = @intFromEnum(T.tag),
                     .payload = .{ .s = payload.items },
+                    .refusal = self.sem_refusal,
                 }, null) catch {};
                 return;
             }
@@ -7526,6 +7538,18 @@ pub fn jsonStr(w: *std.Io.Writer, s: []const u8) !void {
     try std.json.Stringify.encodeJsonString(s, .{}, w);
 }
 
+/// The command generation of a `sketerm.blocked` process message, or null
+/// when it is another one.
+fn blockedGeneration(message: [*c]cef.cef_process_message_t) ?u32 {
+    const msg: *cef.cef_process_message_t = message orelse return null;
+    if (!messageNamed(msg, sem_blocked_msg)) return null;
+    const gal = msg.get_argument_list orelse return null;
+    const args: *cef.cef_list_value_t = gal(msg) orelse return null;
+    defer release(&args.base);
+    const gi = args.get_int orelse return null;
+    return @bitCast(gi(args, 0));
+}
+
 /// The single JSON string argument of a `sketerm.sem` process message,
 /// or null when the message is not ours. Caller frees with `free`.
 fn semPayload(message: [*c]cef.cef_process_message_t) ?Utf8 {
@@ -8006,9 +8030,14 @@ fn onProcessMessage(
     defer releaseArg(message);
     const host = g_host orelse return 0;
     const v = viewOf(browser) orelse return 0;
+    const main = isMainFrame(frame);
+    if (blockedGeneration(message)) |generation| {
+        // A frame inside the page is not what a semantic request is about.
+        if (main) host_sem.onScriptsBlocked(host, v, generation);
+        return 1;
+    }
     var payload = semPayload(message) orelse return 0;
     defer payload.free();
-    const main = isMainFrame(frame);
     // A SUBFRAME may speak the `ext-*` sub-protocol — that is how a
     // content script in an ad iframe calls `browser.*` at all — but not
     // the semantic one: only the main frame's walk maps onto a view's
@@ -9381,17 +9410,18 @@ fn sameContext(a: *cef.cef_v8_context_t, b: *cef.cef_v8_context_t) bool {
 /// this renderer. It is the ONLY reference to the handler anywhere:
 /// page script cannot reach it, so commands come from the browser
 /// process and nowhere else. Each entry holds one reference to both
-/// values, dropped when the context is released.
+/// values, dropped when the context is released. No handler: the document
+/// of that context may run no scripts, and its commands are refused.
 const SemHandlers = struct {
-    const Entry = struct { ctx: *cef.cef_v8_context_t, handler: *cef.cef_v8_value_t };
+    const Entry = struct { ctx: *cef.cef_v8_context_t, handler: ?*cef.cef_v8_value_t };
     var list: std.ArrayList(Entry) = .empty;
 
     /// Takes over the caller's reference to `handler`.
-    fn add(ctx: *cef.cef_v8_context_t, handler: *cef.cef_v8_value_t) void {
+    fn add(ctx: *cef.cef_v8_context_t, handler: ?*cef.cef_v8_value_t) void {
         addRef(&ctx.base);
         list.append(std.heap.c_allocator, .{ .ctx = ctx, .handler = handler }) catch {
             release(&ctx.base);
-            release(&handler.base);
+            if (handler) |h| release(&h.base);
         };
     }
 
@@ -9403,15 +9433,15 @@ const SemHandlers = struct {
     }
 
     /// Borrowed; valid until `drop` for the same context.
-    fn find(ctx: *cef.cef_v8_context_t) ?*cef.cef_v8_value_t {
+    fn find(ctx: *cef.cef_v8_context_t) ?Entry {
         const i = indexOf(ctx) orelse return null;
-        return list.items[i].handler;
+        return list.items[i];
     }
 
     fn drop(ctx: *cef.cef_v8_context_t) void {
         const i = indexOf(ctx) orelse return;
         const e = list.swapRemove(i);
-        release(&e.handler.base);
+        if (e.handler) |h| release(&h.base);
         release(&e.ctx.base);
     }
 };
@@ -9453,8 +9483,34 @@ fn onContextCreated(
     if (untrusted.enabled and cef.sk_web_untrusted_nondumpable() == 0) c._exit(1);
     if (RenderKnobs.semantic_off) return;
     const ctx: *cef.cef_v8_context_t = context orelse return;
-    const handler = injectSemantic(ctx) orelse return;
+    const post = postFunction() orelse return;
+    if (!mayRunScripts(ctx, post)) {
+        release(&post.base);
+        return SemHandlers.add(ctx, null);
+    }
+    const handler = injectSemantic(ctx, post) orelse return;
     SemHandlers.add(ctx, handler);
+}
+
+/// Whether the engine lets a script run in the document of `ctx`. A sandbox
+/// without `allow-scripts` forbids it (a header, an iframe's attribute, or
+/// what a popup inherits); a CSP `script-src` does not, for ours is none of
+/// the page's. The engine is asked by a call of the native `post` with
+/// nothing to post: it makes no call at all where scripts are blocked. Each
+/// context made for such a document writes "Blocked script execution" lines
+/// to the page's console, and there is no quiet way to ask.
+fn mayRunScripts(ctx: *cef.cef_v8_context_t, post: *cef.cef_v8_value_t) bool {
+    const rv = callIn(ctx, post, &.{}) orelse return false;
+    release(&rv.base);
+    return true;
+}
+
+/// The native reply function, with a reference held.
+fn postFunction() ?*cef.cef_v8_value_t {
+    var name = std.mem.zeroes(cef.cef_string_t);
+    setStr("post", &name);
+    defer cef.cef_string_utf16_clear(&name);
+    return cef.cef_v8_value_create_function(&name, &v8_handler);
 }
 
 fn onContextReleased(
@@ -9469,19 +9525,14 @@ fn onContextReleased(
     SemHandlers.drop(context orelse return);
 }
 
-/// Evaluate semantic.js and call it; the command handler it returns,
-/// with a reference held, or null.
-fn injectSemantic(ctx: *cef.cef_v8_context_t) ?*cef.cef_v8_value_t {
-    var src = std.mem.zeroes(cef.cef_string_t);
-    setStr(semantic_js, &src);
-    defer cef.cef_string_utf16_clear(&src);
-    const factory = evalIn(ctx, &src) orelse return null;
+/// Evaluate semantic.js and call it with `post`, whose reference it takes;
+/// the command handler it returns, with a reference held, or null.
+fn injectSemantic(ctx: *cef.cef_v8_context_t, post: *cef.cef_v8_value_t) ?*cef.cef_v8_value_t {
+    const factory = semanticFactory(ctx) orelse {
+        release(&post.base);
+        return null;
+    };
     defer release(&factory.base);
-    if (!isFunction(factory)) return null;
-    var name = std.mem.zeroes(cef.cef_string_t);
-    setStr("post", &name);
-    defer cef.cef_string_utf16_clear(&name);
-    const post: *cef.cef_v8_value_t = cef.cef_v8_value_create_function(&name, &v8_handler) orelse return null;
     const hooks: *cef.cef_v8_value_t = cef.cef_v8_value_create_bool(@intFromBool(RenderKnobs.test_hooks)) orelse {
         release(&post.base);
         return null;
@@ -9489,6 +9540,17 @@ fn injectSemantic(ctx: *cef.cef_v8_context_t) ?*cef.cef_v8_value_t {
     const handler = callIn(ctx, factory, &.{ post, hooks }) orelse return null;
     if (isFunction(handler)) return handler;
     release(&handler.base);
+    return null;
+}
+
+/// The function expression semantic.js is, with a reference held.
+fn semanticFactory(ctx: *cef.cef_v8_context_t) ?*cef.cef_v8_value_t {
+    var src = std.mem.zeroes(cef.cef_string_t);
+    setStr(semantic_js, &src);
+    defer cef.cef_string_utf16_clear(&src);
+    const factory = evalIn(ctx, &src) orelse return null;
+    if (isFunction(factory)) return factory;
+    release(&factory.base);
     return null;
 }
 
@@ -9540,7 +9602,8 @@ fn callIn(ctx: *cef.cef_v8_context_t, func: *cef.cef_v8_value_t, argv: []const *
 /// (`get_v8_context` creates it, which runs `onContextCreated`), the
 /// same moment `execute_java_script` used to make. A frame with no
 /// handler (instrumentation off, or the script failed) drops the
-/// command, as the old `window[slot]&&` guard did.
+/// command, as the old `window[slot]&&` guard did. A document that may run
+/// no scripts refuses it with `sem_blocked_msg`.
 fn onRenderMessage(
     _: [*c]cef.cef_render_process_handler_t,
     browser: [*c]cef.cef_browser_t,
@@ -9568,7 +9631,15 @@ fn onRenderMessage(
     const gctx = f.get_v8_context orelse return 1;
     const ctx: *cef.cef_v8_context_t = gctx(f) orelse return 1;
     defer release(&ctx.base);
-    const handler = SemHandlers.find(ctx) orelse return 1;
+    const found = SemHandlers.find(ctx) orelse return 1;
+    const handler = found.handler orelse {
+        // Generation 0 is a command nobody waits for (an extension's).
+        if (gen != 0) if (newMessage(sem_blocked_msg, 1)) |refusal| {
+            if (refusal.args.set_int) |si| _ = si(refusal.args, 0, @bitCast(gen));
+            refusal.send(f, cef.PID_BROWSER);
+        };
+        return 1;
+    };
     const enter = ctx.enter orelse return 1;
     const exit = ctx.exit orelse return 1;
     if (enter(ctx) == 0) return 1;

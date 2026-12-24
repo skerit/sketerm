@@ -563,6 +563,10 @@ pub const CAP_KEY_UNUSED = "key-unused";
 /// `site_icon_req` is answered with the picture of the icon a page named
 /// (`ev_favicon`), as pixels.
 pub const CAP_SITE_ICON = "site-icon";
+/// A semantic request for a document that may run no scripts (sandboxed
+/// without `allow-scripts`) is refused at once, and `SemResult.refusal`
+/// says so. An older helper answers it only at its own deadline.
+pub const CAP_SCRIPTS_BLOCKED = "scripts-blocked";
 pub const MAX_VIEW_FPS: u16 = 240;
 pub const DEFAULT_HEADLESS_FPS: u16 = 60;
 
@@ -661,6 +665,7 @@ pub const Cap = enum {
     key_unused,
     site_icon,
     policy_any_host,
+    scripts_blocked,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -3451,10 +3456,45 @@ pub const SemRequest = struct {
 /// result payload.
 pub const SemResult = struct {
     pub const tag: Tag = .sem_result;
+    pub const optional_from = "refusal";
     request: u32,
     kind: u8,
     payload: Text,
+    /// Optional trailing reason the page was never asked (capability
+    /// `scripts-blocked`); the payload is then a sentence of ours, never
+    /// text of the page.
+    refusal: SemRefusal = .none,
+
+    pub fn encodeTo(self: SemResult, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        try putU32(gpa, out, self.request);
+        try putU8(gpa, out, self.kind);
+        try putText(gpa, out, self.payload);
+        if (self.refusal != .none) try putU8(gpa, out, @intFromEnum(self.refusal));
+    }
 };
+
+/// Why the page was not asked (`SemResult.refusal`).
+pub const SemRefusal = enum(u8) {
+    none = 0,
+    /// The main document may run no scripts, so ours cannot answer either.
+    scripts_blocked = 1,
+    _,
+};
+
+test "a refusal trails a semantic result and an ordinary one keeps its bytes" {
+    const gpa = std.testing.allocator;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    try encodePayload(gpa, &bytes, SemResult{ .request = 7, .kind = 1, .payload = .{ .s = "x" } });
+    try std.testing.expectEqual(@as(usize, 4 + 1 + 4 + 1), bytes.items.len);
+    try std.testing.expectEqual(SemRefusal.none, (try decode(SemResult, bytes.items)).refusal);
+    bytes.clearRetainingCapacity();
+    try encodePayload(gpa, &bytes, SemResult{ .request = 7, .kind = 1, .payload = .{ .s = "x" }, .refusal = .scripts_blocked });
+    const refused = try decode(SemResult, bytes.items);
+    try std.testing.expectEqual(SemRefusal.scripts_blocked, refused.refusal);
+    try std.testing.expectEqualStrings("x", refused.payload.s);
+    try std.testing.expectEqualStrings("scripts-blocked", Cap.scripts_blocked.name());
+}
 
 /// Encode `value` into `payload` and wrap it as a correlated
 /// `sem_request`; the returned frame borrows `payload`'s bytes.

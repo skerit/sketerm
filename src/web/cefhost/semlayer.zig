@@ -17,6 +17,7 @@ const Host = host_mod.Host;
 const Pending = host_mod.Pending;
 const View = host_mod.View;
 const discarded_msg = host_mod.discarded_msg;
+const scripts_blocked_msg = host_mod.scripts_blocked_msg;
 const jsonStr = host_mod.jsonStr;
 const max_expand = host_mod.max_expand;
 const release = host_mod.release;
@@ -32,8 +33,10 @@ const withHostArgs = host_mod.withHostArgs;
 
 /// Hand one JSON command to the view's main frame's semantic.js
 /// handler, over the `sketerm.cmd` process message (see "SEMANTIC
-/// LAYER PROCESS FLOW" in cefhost.zig).
+/// LAYER PROCESS FLOW" in cefhost.zig). A document known to run no scripts
+/// is not asked again: what waits for its answer is refused instead.
 pub fn sendScript(self: *Host, v: *View, json: []const u8) void {
+    if (v.sem_nav.scriptsBlocked()) return refuseScripts(self, v);
     const b = v.browser orelse return;
     const gf = b.get_main_frame orelse return;
     const frame: *cef.cef_frame_t = gf(b) orelse return;
@@ -205,6 +208,32 @@ pub fn failPending(self: *Host, v: *View, p: Pending, msg: []const u8) void {
     }
 }
 
+/// The renderer's word that the main document may run no scripts, for a
+/// command of `generation` (see `onRenderMessage`).
+pub fn onScriptsBlocked(self: *Host, v: *View, generation: u32) void {
+    if (v.sem_nav.blockScripts(generation) and !v.sem_nav.loading) refuseScripts(self, v);
+}
+
+/// Refuse every request the current document owes an answer. One that
+/// waits for the next document (`rearm`) goes to that one.
+fn refuseScripts(self: *Host, v: *View) void {
+    var i: usize = 0;
+    while (i < v.pending.items.len) {
+        if (v.pending.items[i].rearm) {
+            i += 1;
+            continue;
+        }
+        refuseScript(self, v, v.pending.orderedRemove(i));
+    }
+}
+
+/// Answer `p`, queued or not, as a request no script can serve.
+fn refuseScript(self: *Host, v: *View, p: Pending) void {
+    self.sem_refusal = .scripts_blocked;
+    defer self.sem_refusal = .none;
+    self.failPending(v, p, scripts_blocked_msg);
+}
+
 /// Navigation invalidates every command sent to the old V8 context.
 /// Reads and snapshots are safe to reissue against the new page;
 /// actions are not and are answered explicitly instead of hanging.
@@ -323,6 +352,59 @@ test "semantic navigation reissues reads with fresh ids and rejects guarded acti
     const new_read = v.pending.items[0].req;
     try std.testing.expect(host.takePending(v, old_read) == null);
     try std.testing.expect(host.takePending(v, new_read) != null);
+    while (v.pending.pop()) |p| host.freePending(p);
+}
+
+test "a document that may run no scripts refuses what waits for it, and only that" {
+    const gpa = std.testing.allocator;
+    var out = proto.Outbox.init(gpa);
+    defer out.deinit();
+    var host = Host.init(gpa, &out);
+    defer host.webext.deinit();
+    const v = try gpa.create(View);
+    defer gpa.destroy(v);
+    v.* = .{
+        .id = 7,
+        .w = 1,
+        .h = 1,
+        .scale_x1000 = 1000,
+        .pw = 1,
+        .ph = 1,
+        .sem = semantic.View.init(gpa),
+    };
+    defer v.sem.deinit();
+    defer v.pending.deinit(gpa);
+    try host.views.append(gpa, v);
+    defer host.views.deinit(gpa);
+
+    const Seen = struct {
+        fn refused(o: *proto.Outbox) !u32 {
+            var reader = proto.Reader.init(o.front().?.bytes);
+            var n: u32 = 0;
+            while (try reader.next()) |frame| {
+                const result = try proto.decode(proto.SemResult, frame.payload);
+                try std.testing.expectEqual(proto.SemRefusal.scripts_blocked, result.refusal);
+                n += 1;
+            }
+            return n;
+        }
+    };
+    _ = try host.pushPending(v, .{ .req = nextReq(v), .kind = .read, .client_request = 1 });
+    _ = try host.pushPending(v, .{ .req = nextReq(v), .kind = .snapshot, .client_request = 2, .rearm = true });
+    // An answer about the document before says nothing.
+    onScriptsBlocked(&host, v, v.sem_nav.generation -% 1);
+    try std.testing.expectEqual(@as(usize, 2), v.pending.items.len);
+    onScriptsBlocked(&host, v, v.sem_nav.generation);
+    try std.testing.expectEqual(@as(usize, 1), v.pending.items.len);
+    try std.testing.expectEqual(@as(u32, 1), try Seen.refused(&out));
+    // That document is not asked again, and nothing stays queued for it.
+    host.active_sem_request = 3;
+    try host.semQuery(.{ .view = 7, .kind = @intFromEnum(proto.SemQuery.find_text), .arg = "x" });
+    host.active_sem_request = 0;
+    try std.testing.expectEqual(@as(usize, 1), v.pending.items.len);
+    // The next one is.
+    host.semanticNavigationStarted(v);
+    try std.testing.expect(!v.sem_nav.scriptsBlocked());
     while (v.pending.pop()) |p| host.freePending(p);
 }
 
@@ -466,6 +548,7 @@ pub fn semAct(self: *Host, req: proto.SemAction) !void {
         self.post(proto.SemActResult{ .view = v.id, .id = req.id, .ok = 0, .msg = "semantic action unavailable while the page is navigating (web_navigate action:stop clears a stuck one)" });
         return;
     }
+    if (v.sem_nav.scriptsBlocked()) return refuseScript(self, v, .{ .req = 0, .kind = .act, .sid = req.id, .client_request = self.active_sem_request });
     const eid = v.sem.eidFor(req.id);
     if (eid == 0) {
         self.post(proto.SemActResult{ .view = v.id, .id = req.id, .ok = 0, .msg = v.sem.unknownReason(req.id) });
@@ -583,6 +666,7 @@ pub fn semExpand(self: *Host, req: proto.SemExpand) !void {
         self.post(proto.SemExpandResult{ .view = v.id, .id = req.id, .off = req.off, .text = "semantic expansion unavailable while the page is navigating (web_navigate action:stop clears a stuck one)" });
         return;
     }
+    if (v.sem_nav.scriptsBlocked()) return refuseScript(self, v, .{ .req = 0, .kind = .expand, .sid = req.id, .off = req.off, .client_request = self.active_sem_request });
     const eid = v.sem.eidFor(req.id);
     if (eid == 0) {
         self.post(proto.SemExpandResult{ .view = v.id, .id = req.id, .off = req.off, .text = "" });
@@ -826,6 +910,11 @@ pub fn semReadIds(self: *Host, req: proto.SemReadIds) !void {
 /// this, a client that snapshots right after navigating times out.
 pub fn semRearm(self: *Host, v: *View) void {
     v.sem_nav.rearmed();
+    if (v.sem_nav.scriptsBlocked()) {
+        // This is the document they waited for.
+        for (v.pending.items) |*p| p.rearm = false;
+        return refuseScripts(self, v);
+    }
     v.sem_observing = v.sem_want_observer;
     if (v.sem_observing) self.sendScript(v, "{\"op\":\"observe\",\"on\":true}");
     var buf: [112]u8 = undefined;

@@ -944,6 +944,39 @@ but a page owns its own DOM and can label a "Confirm payment" button
 "Cancel". No server can adjudicate that, which is why `web_act` reports
 what it clicked instead of refusing on content grounds.
 
+### A page that may run no scripts
+
+A document sandboxed without `allow-scripts` (by its
+`Content-Security-Policy: sandbox` header, or by inheriting it as a popup)
+runs no script, sketerm's own included, and most tools ask the page through
+one. Each of them answers at once with the error code `scripts_blocked`
+(not retryable: the same page answers the same), so a caller can tell such
+a page from a busy one: `web_eval`, `web_snapshot`, `web_read`,
+`web_query`, `web_act`, `web_expand`, `web_inspect`, `web_scroll` with
+`to`, and `web_wait` for a selector, text or idle.
+
+- `web_open` SUCCEEDS: the page is loaded. Without its tree it carries
+  `snapshot_error` and `snapshot_error_code: "scripts_blocked"`;
+  `web_navigate` with a snapshot does the same.
+- `web_screenshot`, `web_input`, `web_key`, `web_scroll` with `dx`/`dy`,
+  `web_print_pdf`, `web_network` and `web_wait` for load, title or
+  network_idle work as on any page. A `capture` that recorded the document
+  also gives `web_read mode:"raw"` its source.
+- `web_fetch` reports such a url as `failed`, with the same sentence.
+- Asking puts a few "Blocked script execution" lines in the page's console,
+  the same the page's own scripts leave there.
+
+Only the document itself counts. A page with such a document in an iframe
+is an ordinary page, and so is one whose policy is `script-src 'none'`
+without a sandbox: its own scripts are off, and `web_eval` (one expression
+at a time there) and the rest work. The next document of the tab is asked
+anew.
+
+`capabilities.web_scripts_blocked` says whether the running helper answers
+this way (browser-helper capability `scripts-blocked`; null before a
+headless helper starts and with a GUI browser). With an older one such a
+call ends in `timeout`.
+
 ### Printing a page: `web_print_pdf`
 
 `web_print_pdf {pane, path}` has a headless view's own browser render

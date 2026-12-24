@@ -243,6 +243,7 @@ const Sem = struct {
     motion: u8 = 0,
     duration_ms: u32 = 0,
     total: ?u32 = null,
+    refusal: proto.SemRefusal = .none,
 };
 
 /// This engine's motion pack and what the current helper made of it
@@ -1338,6 +1339,8 @@ pub const Engine = struct {
     perfs: std.ArrayList(Perf) = .empty,
     next_perf_req: u32 = 1,
     next_sem_request: u32 = 1,
+    /// The refusal of the semantic reply being dispatched.
+    sem_refusal: proto.SemRefusal = .none,
     next_stream_request: u32 = 1,
     /// Stamps every `frame_repaint`; never 0, which means "none".
     next_repaint_token: u32 = 1,
@@ -4671,6 +4674,7 @@ pub const Engine = struct {
             vv.inbox[t.ki] = null;
             defer self.gpa.free(sem.text);
             self.finishWait(t.view, t.ki, t.request, false);
+            if (sem.refusal == .scripts_blocked) return error.ScriptsBlocked;
             return .{
                 .ok = sem.ok,
                 .text = try arena.dupe(u8, sem.text),
@@ -4912,7 +4916,7 @@ pub const Engine = struct {
         const ki = @intFromEnum(kind);
         const owned = self.gpa.dupe(u8, text) catch return false;
         if (v.inbox[ki]) |old| self.gpa.free(old.text);
-        v.inbox[ki] = .{ .ok = ok, .text = owned, .doc_gen = doc_gen, .rev = rev, .snap_kind = snap_kind };
+        v.inbox[ki] = .{ .ok = ok, .text = owned, .doc_gen = doc_gen, .rev = rev, .snap_kind = snap_kind, .refusal = self.sem_refusal };
         return true;
     }
 
@@ -5198,6 +5202,8 @@ pub const Engine = struct {
             },
             .sem_result => {
                 const result = proto.decode(proto.SemResult, frame.payload) catch return;
+                self.sem_refusal = result.refusal;
+                defer self.sem_refusal = .none;
                 self.dispatchSemantic(proto.semResultUnwrap(result), result.request);
             },
             .sem_snapshot, .sem_act_result, .sem_expand_result, .sem_query_result, .sem_read_result, .sem_read_ids_result, .sem_eval_result => self.dispatchSemantic(frame, 0),

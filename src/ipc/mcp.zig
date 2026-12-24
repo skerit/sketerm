@@ -1640,11 +1640,15 @@ pub const ErrCode = enum {
     /// acted on whichever tab another caller touched last. The details
     /// list the open tabs to choose from.
     target_required,
+    /// The page's document may run no scripts (sandboxed without
+    /// allow-scripts), so nothing that asks the page can answer. Another
+    /// try is the same: the page itself has to change.
+    scripts_blocked,
 
     pub fn retryable(self: ErrCode) bool {
         return switch (self) {
             .timeout, .unavailable, .io_failed, .host_unreachable => true,
-            .invalid_args, .not_found, .refused, .conflict, .unknown_tool, .failed, .not_delivered, .target_required => false,
+            .invalid_args, .not_found, .refused, .conflict, .unknown_tool, .failed, .not_delivered, .target_required, .scripts_blocked => false,
         };
     }
 };

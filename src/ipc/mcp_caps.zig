@@ -390,6 +390,7 @@ pub fn capabilitiesTool(arena: std.mem.Allocator, backend: Backend) ![]const u8 
         // do, so an old helper's refusal is explicable in advance.
         const rd = @import("mcp_web.zig").readCapability();
         try res.fact("web_read", rd);
+        try res.fact("web_scripts_blocked", @import("mcp_web.zig").scriptsBlockedCapability());
         if (rd.page_read) |p| if (!p) try res.text("web_read: the running helper predates page reading, so selector, include_chrome, links and resources answer unavailable");
         // Downloading through a view: the only path that carries the
         // page's own session, so a consumer must be able to preflight

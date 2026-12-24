@@ -7,6 +7,23 @@ pub const State = struct {
     loading: bool = false,
     waiting_load_start: bool = false,
     stop_requested: bool = false,
+    /// The generation whose document turned out to run no scripts.
+    blocked_in: u32 = 0,
+
+    /// The renderer refused a command of `generation`: its document may run
+    /// no scripts. False when that says nothing about the current one: an
+    /// older command, or one the document before may have got.
+    pub fn blockScripts(self: *State, generation: u32) bool {
+        if (generation != self.generation or self.waiting_load_start) return false;
+        self.blocked_in = generation;
+        return true;
+    }
+
+    /// Known until the next document starts: a script-less page cannot
+    /// become another one.
+    pub fn scriptsBlocked(self: *const State) bool {
+        return self.blocked_in == self.generation;
+    }
 
     pub fn start(self: *State, expect_load_start: bool) void {
         self.generation +%= 1;
@@ -77,6 +94,22 @@ test "a browser idle with no load-end is a stuck semantic load, unless a start i
     try std.testing.expect(!state.stuckLoading());
     try std.testing.expect(state.takeExpectedLoadStart());
     try std.testing.expect(state.stuckLoading());
+}
+
+test "blocked scripts are a fact about one document" {
+    var state = State{};
+    try std.testing.expect(!state.scriptsBlocked());
+    state.start(true);
+    // The document before may have answered a command of this generation.
+    try std.testing.expect(!state.blockScripts(state.generation));
+    try std.testing.expect(state.takeExpectedLoadStart());
+    try std.testing.expect(!state.blockScripts(state.generation - 1));
+    try std.testing.expect(!state.scriptsBlocked());
+    try std.testing.expect(state.blockScripts(state.generation));
+    state.rearmed();
+    try std.testing.expect(state.scriptsBlocked());
+    state.start(false);
+    try std.testing.expect(!state.scriptsBlocked());
 }
 
 test "stop and rearm clear every loading edge" {

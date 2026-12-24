@@ -560,9 +560,9 @@ fn readBody(job: *Job, it: *Item, e: *webdrive.Engine, kind: webfetch.Kind, nav:
     else
         try readerText(e, ar, it);
     const body = switch (got) {
-        .err => |why| {
+        .err => |f| {
             it.row.status = .failed;
-            it.row.@"error" = why;
+            it.row.@"error" = f.text;
             return;
         },
         .ok => |b| b,
@@ -607,7 +607,7 @@ fn readBody(job: *Job, it: *Item, e: *webdrive.Engine, kind: webfetch.Kind, nav:
 fn readerText(e: *webdrive.Engine, ar: std.mem.Allocator, it: *Item) !web.Source {
     const budget = @max(it.deadline - clock.nowMs(), 3000);
     return switch (try web.readerOp(.{ .headless = e }, ar, it.tab.view, budget)) {
-        .err => |f| .{ .err = f.text },
+        .err => |f| .{ .err = f },
         .legacy => |md| .{ .ok = .{ .text = md, .source = .reader } },
         .rich => |parsed| blk: {
             defer parsed.deinit();

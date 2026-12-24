@@ -130,6 +130,8 @@ pub const Client = struct {
     /// this user's jars into the assistant's. Every "on hello_ack"
     /// hook below is gated on it.
     observer: bool = false,
+    /// The refusal of the semantic reply being dispatched.
+    sem_refusal: proto.SemRefusal = .none,
     /// Local helper socket to connect to (observer, non-remote).
     obs_local: [108]u8 = undefined,
     obs_local_len: usize = 0,
@@ -1268,6 +1270,8 @@ pub const Client = struct {
             },
             .sem_result => {
                 const result = proto.decode(proto.SemResult, frame.payload) catch return;
+                self.sem_refusal = result.refusal;
+                defer self.sem_refusal = .none;
                 self.dispatchSemantic(proto.semResultUnwrap(result), result.request);
             },
             .sem_snapshot, .sem_act_result, .sem_expand_result, .sem_query_result, .sem_read_result, .sem_read_ids_result, .sem_eval_result => self.dispatchSemantic(frame, 0),

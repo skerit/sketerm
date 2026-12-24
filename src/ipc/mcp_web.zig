@@ -252,6 +252,17 @@ pub fn logUrlMaxCapability() ?u32 {
     return null;
 }
 
+/// What `capabilities` reports as `web_scripts_blocked`: whether a page that
+/// may run no scripts is answered at once with the error code of that name;
+/// an older helper leaves such a call to its timeout. Null as above.
+pub fn scriptsBlockedCapability() ?bool {
+    if (guiDrivesWeb()) return null;
+    for (g_engines.items) |re| {
+        if (re.engine.state == .ready) return re.engine.has(.scripts_blocked);
+    }
+    return null;
+}
+
 /// What `capabilities` reports as `web_read`: its modes and caps, and
 /// whether the running helper reads pages (`page-read`) and keeps tree
 /// queries current itself (`query-live`); null while no headless helper
@@ -1590,7 +1601,7 @@ fn readTool(drv: Driver, arena: std.mem.Allocator, view: View, args: std.json.Va
             }
         } else {
             switch (try sourceOf(drv, arena, view.pane, false, drv.now() + budget)) {
-                .err => |why| return mcp.errRes(arena, .failed, why),
+                .err => |f| return failRes(arena, f),
                 .ok => |b| {
                     out.body = b.text;
                     out.body_source = b.source;
@@ -1640,7 +1651,7 @@ pub const Source = union(enum) {
         /// The page serializer cut the DOM text at its own budget.
         truncated: bool = false,
     },
-    err: []const u8,
+    err: Fail,
 };
 
 /// The current document's source: the response body as received when
@@ -1674,10 +1685,11 @@ pub fn sourceOf(drv: Driver, arena: std.mem.Allocator, view: u32, plain: bool, d
         .timeout_ms = 5000,
         .max_chars = @intCast(webread.MAX_MAX_CHARS * 4),
     }, 8000)) {
-        .err => |f| return .{ .err = f.text },
+        .err => |f| return .{ .err = f },
         .done => |r| {
-            if (r.timed_out or !r.ok) return .{ .err = "the page did not hand over its source" };
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, r.payload, .{}) catch return .{ .err = "the page's source came back malformed" };
+            const malformed: Source = .{ .err = fail(.failed, "the page's source came back malformed") };
+            if (r.timed_out or !r.ok) return .{ .err = fail(.failed, "the page did not hand over its source") };
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, r.payload, .{}) catch return malformed;
             const val = if (parsed == .object) parsed.object.get("value") orelse parsed else parsed;
             if (val == .string) return .{ .ok = .{ .text = val.string, .source = .dom } };
             // A string past the page serializer's budget arrives as its
@@ -1686,7 +1698,7 @@ pub fn sourceOf(drv: Driver, arena: std.mem.Allocator, view: u32, plain: bool, d
                 if (val.object.get("text")) |txt| if (txt == .string)
                     return .{ .ok = .{ .text = txt.string, .source = .dom, .truncated = true } };
             };
-            return .{ .err = "the page's source came back malformed" };
+            return malformed;
         },
     }
 }
@@ -2176,6 +2188,10 @@ pub fn navSettled(v: View, base_seq: u32, wanted_blank: bool) bool {
     return !isBlankDoc(v.url);
 }
 
+/// The page's document may run no scripts, and every tool that asks the
+/// page needs one of ours in it.
+const SCRIPTS_BLOCKED = fail(.scripts_blocked, "this page may run no scripts: its document is sandboxed without allow-scripts, so it cannot be read, searched, evaluated or acted on by element. web_screenshot, web_input, web_key and web_scroll with dx/dy still work on it");
+
 /// THE webdrive-error vocabulary: every helper failure the headless
 /// backend can raise, with its sentence and its typed code.
 pub fn headlessFail(arena: std.mem.Allocator, e: *webdrive.Engine, err: anyerror) !Fail {
@@ -2183,6 +2199,7 @@ pub fn headlessFail(arena: std.mem.Allocator, e: *webdrive.Engine, err: anyerror
         error.Unavailable => try diagnosticFail(arena, e, .unavailable, if (e.reason.len > 0) e.reason else "the browser helper is not available"),
         error.NoView => fail(.not_found, "no web view with that id (web_tabs lists them; web_open makes one)"),
         error.NoSemantic => fail(.unavailable, "the browser helper does not advertise the semantic capability"),
+        error.ScriptsBlocked => SCRIPTS_BLOCKED,
         error.NoIntercept => fail(.unavailable, "the browser helper does not advertise the network-intercept capability"),
         error.LegacySemanticReplyPending => fail(.conflict, "an older browser helper still owes the previous timed-out semantic reply; wait for it or restart the helper before retrying this operation kind"),
         error.NoFrame => fail(.unavailable, "the view has not painted a frame yet (a page must load first; try web_wait for:\"load\")"),
@@ -2380,6 +2397,7 @@ pub const OpFlight = struct {
                 const done = r.value.object.get("done");
                 if (done != null and done.? == .bool and done.?.bool) {
                     const obj = r.value.object;
+                    if (obj.get("scripts_blocked")) |v| if (v == .bool and v.bool) return .{ .err = SCRIPTS_BLOCKED };
                     return .{ .done = .{
                         .ok = if (obj.get("result_ok")) |v| (v == .bool and v.bool) else false,
                         .payload = if (obj.get("payload")) |v| (if (v == .string) v.string else "") else "",
@@ -3112,6 +3130,8 @@ const NavPost = struct {
     /// Nothing showed that the navigation got to the view: what the reply
     /// describes is the page from before it.
     unseen: bool = false,
+    /// Why the page gave no tree, for a caller that branches on it.
+    snapshot_code: ?mcp.ErrCode = null,
 };
 
 pub const NavOutcome = union(enum) {
@@ -3286,6 +3306,16 @@ fn navFacts(res: *mcp.Res, arena: std.mem.Allocator, post: NavPost) !void {
     }
 }
 
+/// Why a page that did open came without its tree.
+fn snapshotError(res: *mcp.Res, text: []const u8, code: ?mcp.ErrCode) !void {
+    try res.fact("snapshot_error", text);
+    try res.textf("snapshot_error: {s}", .{text});
+    if (code) |k| {
+        try res.fact("snapshot_error_code", @tagName(k));
+        try res.textf("snapshot_error_code: {s}", .{@tagName(k)});
+    }
+}
+
 fn openResult(
     arena: std.mem.Allocator,
     mode: Mode,
@@ -3359,10 +3389,7 @@ fn openResult(
         else
             "'where' does not open a viewer for an assistant-owned tab, and this one offers no handoff viewer");
     }
-    if (snap_err) |e| {
-        try res.fact("snapshot_error", e);
-        try res.textf("snapshot_error: {s}", .{e});
-    }
+    if (snap_err) |e| try snapshotError(&res, e, post.snapshot_code);
     if (snap) |s| {
         try res.fact("document", s.document);
         try res.fact("revision", s.revision);
@@ -3534,10 +3561,7 @@ fn navigateResult(
         })
     else if (v.loading) if (post.nav) |n| if (n == .nav and n.nav.outcome == .pending)
         try res.text("the page had not come when the timeout ended, so url, title and page can still be the ones from before the navigation; web_wait for:\"load\" waits for the rest");
-    if (snap_err) |e| {
-        try res.fact("snapshot_error", e);
-        try res.textf("snapshot_error: {s}", .{e});
-    }
+    if (snap_err) |e| try snapshotError(&res, e, post.snapshot_code);
     if (snap) |s| {
         try res.fact("kind", snap_kind);
         try res.fact("document", s.document);
@@ -5973,9 +5997,9 @@ const OpenRun = struct {
                 };
                 self.flight = null;
                 switch (answer) {
-                    .err => |e| return try self.result(drv, arena, self.settled, null, e.text),
+                    .err => |e| return try self.unsnapped(drv, arena, e),
                     .done => |r| {
-                        if (r.timed_out) return try self.result(drv, arena, self.settled, null, "the page did not answer a first snapshot in time (it may still be loading; call web_snapshot)");
+                        if (r.timed_out) return try self.unsnapped(drv, arena, fail(.timeout, "the page did not answer a first snapshot in time (it may still be loading; call web_snapshot)"));
                         // `document` is the engine's per-document counter:
                         // 1 means the view has only ever held THIS page. A
                         // higher number on a fresh view means a document
@@ -6104,7 +6128,7 @@ const OpenRun = struct {
             .mode = "full",
             .detail = 1,
         }, @max(self.deadline - drv.now(), 2000))) {
-            .err => |e| return try self.result(drv, arena, self.settled, null, e.text),
+            .err => |e| return try self.unsnapped(drv, arena, e),
             .flight => |f| {
                 self.flight = f;
                 self.phase = .snapshot;
@@ -6112,6 +6136,12 @@ const OpenRun = struct {
                 return null;
             },
         }
+    }
+
+    /// The page is open, only its first snapshot is not to be had.
+    fn unsnapped(self: *OpenRun, drv: Driver, arena: std.mem.Allocator, e: Fail) ![]const u8 {
+        self.post.snapshot_code = e.code;
+        return self.result(drv, arena, self.settled, null, e.text);
     }
 
     fn result(self: *OpenRun, drv: Driver, arena: std.mem.Allocator, settled: bool, snap: ?Snap, snap_err: ?[]const u8) ![]const u8 {
@@ -6214,14 +6244,20 @@ const NavigateRun = struct {
                 };
                 self.flight = null;
                 switch (answer) {
-                    .err => |e| return try navigateResult(arena, drv.mode(), self.settled, null, "", e.text, self.post),
+                    .err => |e| return try self.unsnapped(drv, arena, e),
                     .done => |r| {
-                        if (r.timed_out) return try navigateResult(arena, drv.mode(), self.settled, null, "", "the page did not answer the requested snapshot in time (call web_snapshot)", self.post);
+                        if (r.timed_out) return try self.unsnapped(drv, arena, fail(.timeout, "the page did not answer the requested snapshot in time (call web_snapshot)"));
                         return try navigateResult(arena, drv.mode(), self.settled, .{ .document = r.doc_gen, .revision = r.rev, .tree = r.payload }, r.snapshot_kind, null, self.post);
                     },
                 }
             },
         }
+    }
+
+    /// The navigation stands, only the snapshot asked for with it failed.
+    fn unsnapped(self: *NavigateRun, drv: Driver, arena: std.mem.Allocator, e: Fail) ![]const u8 {
+        self.post.snapshot_code = e.code;
+        return navigateResult(arena, drv.mode(), self.settled, null, "", e.text, self.post);
     }
 
     fn lookAgain(self: *NavigateRun, drv: Driver) ?[]const u8 {
@@ -6335,7 +6371,7 @@ const NavigateRun = struct {
             .mode = if (eql(u8, snap_want, "full")) "full" else "auto",
             .detail = 1,
         }, 5000)) {
-            .err => |e| return try navigateResult(arena, drv.mode(), self.settled, null, "", e.text, self.post),
+            .err => |e| return try self.unsnapped(drv, arena, e),
             .flight => |f| {
                 self.flight = f;
                 self.phase = .snapshot;
@@ -10144,6 +10180,23 @@ const GuiCase = struct {
         try t.expectEqual(@as(usize, 0), failures);
     }
 };
+
+test "a page that may run no scripts has an error of its own, from a GUI's helper too" {
+    var arena_state = testArena();
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const shown = "{\"ok\":true,\"views\":[{\"pane\":7,\"view\":7,\"url\":\"https://copy.test/\",\"load_seq\":1}]}";
+    const token = "{\"ok\":true,\"token\":1}";
+    const blocked = "{\"ok\":true,\"done\":true,\"result_ok\":false,\"payload\":\"{}\",\"scripts_blocked\":true}";
+    const answers: []const []const u8 = &.{ shown, token, blocked };
+    try GuiCase.checkAll(&.{
+        .{ .tool = "web_eval", .args = "{\"pane\":7,\"code\":\"document.title\"}", .responses = answers, .code = "scripts_blocked", .says = "may run no scripts" },
+        .{ .tool = "web_snapshot", .args = "{\"pane\":7}", .responses = answers, .code = "scripts_blocked", .says = "may run no scripts" },
+        .{ .tool = "web_wait", .args = "{\"pane\":7,\"for\":\"selector\",\"arg\":\"h1\"}", .responses = answers, .code = "scripts_blocked", .says = "may run no scripts" },
+    }, arena);
+    // Asking again gets the same answer.
+    try std.testing.expect(!mcp.ErrCode.scripts_blocked.retryable());
+}
 
 test "a GUI page that is gone, or a window that stops answering, ends the call that waits on it" {
     var arena_state = testArena();

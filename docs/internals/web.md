@@ -2247,6 +2247,44 @@ whose JSON exceeds `proto.MAX_EVAL_JSON` is answered as an error naming
 its size rather than dropped by `post`'s `catch {}` — a dropped reply
 costs the caller its entire 120s deadline and explains nothing.
 
+## A document that may run no scripts (capability "scripts-blocked")
+
+A document sandboxed without `allow-scripts` runs no script of ours either.
+Until 2026-12-24 every semantic request to one was dropped in the renderer
+without a word, and the client waited out its deadline: 10 s for an eval,
+20 s for the opening snapshot. What happens there, read in the sources of
+CEF 151 and 158 (`libcef/renderer/blink_glue.cc`, `v8_impl.cc`) and matched
+by the number of console lines each command leaves:
+
+- `get_v8_context` works and makes the context, so `onContextCreated` runs.
+- `ctx.eval` runs the code (CEF asks with `kExecuteScriptWhenScriptsDisabled`),
+  but `execute_function_with_context` calls nothing and returns null without
+  an exception: `CallV8Function` wants `LocalDOMWindow::CanExecuteScripts`.
+  So semantic.js was evaluated and its factory never called.
+- Every question of that kind, and every `cef_v8_context_t` made for such a
+  document, logs "Blocked script execution in ..." to the page's console.
+  There is no quiet way to ask, so the helper asks once per document.
+
+`mayRunScripts` is that question: a call of the native `post` with nothing
+to post. It is the engine's own state, so a header, an iframe attribute and
+what a popup inherits are all covered, and a CSP `script-src` is not taken
+for a sandbox. A context that may not is kept in `SemHandlers` without a
+handler, and semantic.js is not evaluated in it. A command for it is refused
+with the process message `sketerm.blocked`, which names the command's
+navigation generation; the browser half (`semnav.State.blockScripts`)
+believes it for that generation only, answers everything pending with
+`SemResult.refusal`, and sends that document no further command. A command
+with generation 0 (an extension's) is dropped as before.
+
+The refusal is a trailing field of the `sem_result` envelope and no text to
+be recognised: replies of the older kinds carry page text in the same field
+as our sentences. A client without request ids gets the sentence only.
+
+smoke-web stage 22n (`SKETERM_SMOKE_WEB_SCRIPTLESS_ONLY`) and smoke-mcp's
+stage wn (`SKETERM_SMOKE_MCP_WEBSCRIPTLESS_ONLY`) prove it with the header
+of the first report, share `src/smoke/scriptless.zig`, and fail when a
+renderer dies.
+
 ## Pushed per-view stream (0xF8 block, capabilities "web-stream" + "stream-audio")
 
 `stream_open{view, req, audio}` answers `ev_stream_open{view, req, path,

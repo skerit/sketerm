@@ -56,6 +56,8 @@ pub const AutoResult = struct {
     ok: bool,
     text: []u8,
     meta: AutoMeta = .{},
+    /// Why the helper never asked the page.
+    refusal: proto.SemRefusal = .none,
 };
 
 /// Completed results a face keeps before dropping the oldest. A caller
@@ -161,6 +163,7 @@ pub fn completeOp(self: *WebFace, kind: AutoKind, request: u32, ok: bool, text: 
         .ok = ok,
         .text = owned,
         .meta = meta,
+        .refusal = self.cl.sem_refusal,
     }) catch self.allocator.free(owned);
 }
 

@@ -202,6 +202,7 @@ const unconditional_caps = [_]proto.Cap{
     .hover_text,
     .key_unused,
     .site_icon,
+    .scripts_blocked,
 };
 
 /// Test-only negotiation seam: an environment switch that withholds one
