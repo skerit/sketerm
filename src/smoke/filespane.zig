@@ -47,6 +47,7 @@ const Listing = struct {
     path: []const u8 = "",
     rows: []const Row = &.{},
     selected: []const []const u8 = &.{},
+    frame: i64 = 0,
     controls: struct {
         info: ?Point = null,
         transfers: ?Point = null,
@@ -85,14 +86,23 @@ pub const FilesPane = struct {
     pub fn row(self: *const FilesPane, name: []const u8, timeout_ms: i64) ?Point {
         const stem = std.fs.path.stem(name);
         const deadline = clock.nowMs() + timeout_ms;
+        // A row that just moved is reported where it was, and the picture
+        // agrees, until the listing is laid out again: its place counts once
+        // the window has drawn a frame and the row still stands there.
+        var before: ?struct { at: Point, frame: i64 } = null;
         while (true) {
             if (self.report()) |rep| {
                 defer rep.deinit();
                 if (rep.value.listing.find(name)) |r| {
-                    var text: [256]u8 = undefined;
-                    // Without tesseract the window's word is all there is.
-                    if (!ocr.available() or ocr.shows(self.read(r, stem, &text), stem)) return .{ .x = r.label_x, .y = r.y };
-                }
+                    const at: Point = .{ .x = r.label_x, .y = r.y };
+                    const frame = rep.value.listing.frame;
+                    if (before) |b| if (frame > b.frame and std.meta.eql(b.at, at)) {
+                        var text: [256]u8 = undefined;
+                        // Without tesseract the window's word is all there is.
+                        if (!ocr.available() or ocr.shows(self.read(r, stem, &text), stem)) return at;
+                    };
+                    before = .{ .at = at, .frame = frame };
+                } else before = null;
             }
             if (clock.nowMs() >= deadline) break;
             self.pump(200);

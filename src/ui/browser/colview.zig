@@ -1035,6 +1035,9 @@ pub const RowsReport = struct {
     upper: f64,
     page: f64,
     n_items: c.guint,
+    /// Frames the window has drawn. Each report asks for one more, so the
+    /// places in a later report with a higher count were laid out after this one.
+    frame: i64 = 0,
     /// Position of the row holding keyboard focus, -1 when none does.
     focus: i64,
     focus_path: []const u8,
@@ -1080,6 +1083,10 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
         .selected = tab.selected.items,
         .rows = out[0..0],
     };
+    if (c.gtk_widget_get_frame_clock(tab.scroller)) |clock| {
+        rep.frame = c.gdk_frame_clock_get_frame_counter(clock);
+        c.gdk_frame_clock_request_phase(clock, c.GDK_FRAME_CLOCK_PHASE_LAYOUT);
+    }
     rep.folders = tab.view.tabs.items.len;
     rep.folder = std.mem.indexOfScalar(*BTab, tab.view.tabs.items, tab) orelse 0;
     rep.folder_row = c.gtk_notebook_get_show_tabs(tab.view.notebook) != 0;
