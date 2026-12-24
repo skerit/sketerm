@@ -7826,7 +7826,7 @@ fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:
     if (!closeGuiPaneAndWait(allocator, sock, split_pane)) return "offload split close failed";
     if (expectOffload(allocator, app, 1, 1)) |why| return why;
 
-    const text_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"printf '%s%s\\\\n' OFFLOAD OK\\n\"}}\n", .{panes[1]}) catch return "offload text format";
+    const text_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"printf '\\\\033[2J\\\\033[H%s%s\\\\n' OFFLOAD OK\\n\"}}\n", .{panes[1]}) catch return "offload text format";
     const text_reply = roundtrip(allocator, sock, text_req) orelse return "offload text send failed";
     defer allocator.free(text_reply);
     if (!waitPaneText(allocator, sock, panes[1], "OFFLOADOK", 10_000)) return "offload survivor did not execute fresh input";
@@ -8772,7 +8772,10 @@ fn waitOcrWordCenter(
     const png_util = @import("util/png.zig");
     if (!ocr.available()) return null;
     const deadline = clock.nowMs() + timeout_ms;
-    while (clock.nowMs() < deadline) {
+    // A window full of text can take the whole budget to read once, and that picture is from before
+    // the change that is waited for.
+    var looks: u32 = 0;
+    while (looks < 2 or clock.nowMs() < deadline) : (looks += 1) {
         // The live head, as `viewerWaitOcr` does: past the harness's
         // backlog cap frames arrive by resync only, and OCR of the last
         // replica frame kept reading a popover still fading in.
