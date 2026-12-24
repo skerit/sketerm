@@ -2664,10 +2664,12 @@ pub const Engine = struct {
         if (wants_untrusted) {
             if (policy.?.allow_schemes & ~netpolicy.default_schemes != 0) return error.UntrustedRestrictions;
             if (spec != .ephemeral or !self.route_kind.untrustedServable()) return error.UntrustedRestrictions;
-            if (@import("builtin").os.tag != .linux) return error.UntrustedUnsupported;
             // Mode is fixed at engine creation; an ordinary engine is never
             // flipped, whatever state it is in.
             if (!self.untrusted) return error.UntrustedModeConflict;
+            // Last: a return above the mode check drops its error from the
+            // inferred set off Linux, and `mcp_web`'s switch stops compiling.
+            if (@import("builtin").os.tag != .linux) return error.UntrustedUnsupported;
         } else if (self.untrusted) return error.UntrustedRestrictions;
         if (!self.ensure()) return error.Unavailable;
         errdefer if (self.untrusted and self.views.items.len == 0) self.stopUntrusted();

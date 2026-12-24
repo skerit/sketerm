@@ -206,7 +206,8 @@ fn sweepStale(root: []const u8) void {
         var st: c.struct_stat = undefined;
         // lstat: a planted symlink is never a tree of ours.
         if (c.lstat(path.ptr, &st) != 0 or st.st_uid != c.geteuid() or (st.st_mode & 0o170000) != 0o040000) continue;
-        if (now - @as(i64, @intCast(st.st_mtim.tv_sec)) < STALE_SECS) continue;
+        const mtime = if (@hasField(c.struct_stat, "st_mtim")) st.st_mtim.tv_sec else st.st_mtimespec.tv_sec;
+        if (now - @as(i64, @intCast(mtime)) < STALE_SECS) continue;
         pathz.removeTree(path);
     }
 }
