@@ -4322,7 +4322,10 @@ fn runLifecycleStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8
     policy.max_requests = 500;
     cl.send(policy);
     const allowed = cl.evalWaitView(popup, "fetch(location.href).then(r=>r.status)", true, 15_000);
-    if (std.mem.indexOf(u8, allowed, "\"value\":200") == null) fail("lifecycle: replacing opener policy damaged popup policy");
+    if (std.mem.indexOf(u8, allowed, "\"value\":200") == null) {
+        std.debug.print("smoke-web: the popup's fetch answered '{s}'\n", .{allowed});
+        fail("lifecycle: replacing opener policy damaged popup policy");
+    }
     const blocked = cl.evalWaitView(popup, "fetch('http://forbidden.invalid/').then(()=> 'bad',()=> 'blocked')", true, 15_000);
     if (std.mem.indexOf(u8, blocked, "blocked") == null) fail("lifecycle: popup lost inherited host restrictions");
     var narrowed = policy;
