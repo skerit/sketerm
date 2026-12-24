@@ -13,6 +13,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const dbus = @import("dbus.zig");
 const dbusconn = @import("dbusconn.zig");
+const env = @import("../util/env.zig");
 const pathz = @import("../util/pathz.zig");
 
 const nowMs = @import("../util/clock.zig").nowMs;
@@ -97,6 +98,11 @@ pub const Hub = struct {
                 _ = c.dup2(devnull, 2);
             }
             _ = c.setenv("XDG_RUNTIME_DIR", rt_dir.ptr, 1);
+            // What the bus starts has no display. Named KDE, the desktop
+            // portal tries KDE's part of it, which aborts, over and over:
+            // 8 s and ten core dumps for the first app that asks a portal
+            // for anything, 0.4 s without the name.
+            _ = env.unset("XDG_CURRENT_DESKTOP");
             var abuf: [4096]u8 = undefined;
             const a = std.fmt.bufPrintSentinel(&abuf, "--address=unix:path={s}", .{bus_path}, 0) catch c.abort();
             const argv = [_:null]?[*:0]const u8{
