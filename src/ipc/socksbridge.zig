@@ -8,13 +8,13 @@
 //!
 //! GTK-free: it owns a `mux/client.Conn` and a plain poll loop, so it
 //! runs on a detached worker thread and touches no GTK/Screen state. The
-//! SOCKS5 protocol driver (`Socks`) is a pure state machine over
-//! `socks5.zig`, unit-tested headless; the poll loop is exercised by the
-//! smoke-web egress stage.
+//! SOCKS5 protocol driver is `socks5.Socks`, unit-tested headless; the
+//! poll loop is exercised by the smoke-web egress stage.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
 const socks5 = @import("socks5.zig");
+const Socks = socks5.Socks;
 const wire = @import("../mux/wire.zig");
 const client = @import("../mux/client.zig");
 const channel_pump = @import("../mux/channel_pump.zig");
@@ -22,112 +22,6 @@ const clock = @import("../util/clock.zig");
 const platform = @import("../util/platform.zig");
 const FdCancel = @import("../util/fdcancel.zig").FdCancel;
 const webroute = @import("../web/route.zig");
-
-// ---------------------------------------------------------------------
-// SOCKS5 protocol driver (pure, unit-tested)
-// ---------------------------------------------------------------------
-
-/// What a `feed` produced. `reply` (borrowing the driver's own buffer)
-/// is written to the client; `connect_host`/`connect_port`, when set,
-/// mean the request parsed and the transport must open the tunnel;
-/// `close` closes the client after the reply.
-pub const Action = struct {
-    reply: []const u8 = &.{},
-    connect_host: ?[]const u8 = null,
-    connect_port: u16 = 0,
-    close: bool = false,
-};
-
-const Phase = enum { greeting, request, tunnel };
-
-/// One SOCKS5 conversation up to the point the byte tunnel takes over.
-pub const Socks = struct {
-    phase: Phase = .greeting,
-    acc: [1024]u8 = undefined,
-    acc_len: usize = 0,
-    reply_buf: [16]u8 = undefined,
-    host_buf: [256]u8 = undefined,
-
-    fn dropAcc(self: *Socks, n: usize) void {
-        std.mem.copyForwards(u8, self.acc[0 .. self.acc_len - n], self.acc[n..self.acc_len]);
-        self.acc_len -= n;
-    }
-
-    /// Feed client bytes received before the tunnel exists. Returns the
-    /// action the transport must take. Handles greeting and request in a
-    /// single call when the client pipelines them.
-    pub fn feed(self: *Socks, data: []const u8) Action {
-        if (self.acc_len + data.len > self.acc.len) return .{ .close = true };
-        @memcpy(self.acc[self.acc_len..][0..data.len], data);
-        self.acc_len += data.len;
-
-        var reply_len: usize = 0;
-
-        if (self.phase == .greeting) {
-            const g = (parseGreetingSafe(self.acc[0..self.acc_len]) catch return .{ .close = true }) orelse
-                return .{};
-            self.dropAcc(g.consumed);
-            if (!g.offers_no_auth) {
-                @memcpy(self.reply_buf[0..2], &socks5.methodReply(false));
-                return .{ .reply = self.reply_buf[0..2], .close = true };
-            }
-            @memcpy(self.reply_buf[0..2], &socks5.methodReply(true));
-            reply_len = 2;
-            self.phase = .request;
-        }
-
-        if (self.phase == .request) {
-            const r = parseRequestSafe(self.acc[0..self.acc_len]) catch |e| {
-                const rep: socks5.Rep = switch (e) {
-                    error.UnsupportedAtyp => .atyp_not_supported,
-                    else => .general_failure,
-                };
-                @memcpy(self.reply_buf[reply_len..][0..10], &socks5.connectReply(rep));
-                return .{ .reply = self.reply_buf[0 .. reply_len + 10], .close = true };
-            } orelse return .{ .reply = self.reply_buf[0..reply_len] };
-            self.dropAcc(r.consumed);
-            if (r.cmd != .connect) {
-                @memcpy(self.reply_buf[reply_len..][0..10], &socks5.connectReply(.cmd_not_supported));
-                return .{ .reply = self.reply_buf[0 .. reply_len + 10], .close = true };
-            }
-            const host = socks5.formatHost(r.addr, &self.host_buf);
-            self.phase = .tunnel;
-            return .{
-                .reply = self.reply_buf[0..reply_len],
-                .connect_host = host,
-                .connect_port = r.port,
-            };
-        }
-
-        return .{ .reply = self.reply_buf[0..reply_len] };
-    }
-
-    /// The tunnel opened: the CONNECT success reply to send the client.
-    pub fn openedReply(self: *Socks) []const u8 {
-        @memcpy(self.reply_buf[0..10], &socks5.connectReply(.ok));
-        return self.reply_buf[0..10];
-    }
-
-    /// The tunnel could not open: the failure reply to send the client.
-    pub fn failedReply(self: *Socks) []const u8 {
-        @memcpy(self.reply_buf[0..10], &socks5.connectReply(.host_unreachable));
-        return self.reply_buf[0..10];
-    }
-
-    /// Client bytes that arrived accumulated before the tunnel opened
-    /// (rare for CONNECT, but a pipelining client is legal) — flushed
-    /// into the tunnel once it is ready.
-    pub fn pretunnelBytes(self: *const Socks) []const u8 {
-        return self.acc[0..self.acc_len];
-    }
-};
-
-fn parseGreetingSafe(buf: []const u8) !?socks5.Greeting {
-    return socks5.parseGreeting(buf);
-}
-fn parseRequestSafe(buf: []const u8) !?socks5.Request {
-    return socks5.parseRequest(buf);
-}
 
 // ---------------------------------------------------------------------
 // Transport: poll loop over a mux Conn
@@ -165,6 +59,9 @@ pub const Bridge = struct {
     stop: ?platform.Wakeup = null,
     /// Bound loopback port (host order), valid after `listen`.
     port: u16 = 0,
+    /// The far daemon may connect to public addresses only
+    /// (`stream_open` `public`); set before `run`.
+    public: bool = false,
     next_req: u32 = 1,
     sessions: [MAX_SESSIONS]Session = @splat(.{}),
 
@@ -402,17 +299,19 @@ pub const Bridge = struct {
             // The wire contract forbids probing an old daemon with an
             // unknown frame. Keep the listener fail-closed and answer the
             // browser in SOCKS terms instead of leaving CONNECT pending.
-            if (!conn.caps.stream_open) {
-                self.queueSession(s, s.socks.failedReply(), true);
+            // A daemon that does not know `public` would ignore it and
+            // connect anywhere, so a public bridge asks only one that does.
+            if (!conn.caps.stream_open or (self.public and !conn.caps.stream_open_public)) {
+                self.queueSession(s, s.socks.failedReply(.host_unreachable), true);
                 return;
             }
             s.req_id = self.next_req;
             self.next_req += 1;
-            conn.queueJson(.stream_open, .{
-                .req = s.req_id,
-                .host = host,
-                .port = act.connect_port,
-            }) catch {
+            const queued = if (self.public)
+                conn.queueJson(.stream_open, .{ .req = s.req_id, .host = host, .port = act.connect_port, .public = true })
+            else
+                conn.queueJson(.stream_open, .{ .req = s.req_id, .host = host, .port = act.connect_port });
+            queued catch {
                 self.closeSession(s, false);
                 return;
             };
@@ -420,7 +319,7 @@ pub const Bridge = struct {
         }
     }
 
-    const StreamReply = struct { req: u32 = 0, ok: bool = false, chan: u32 = 0 };
+    const StreamReply = struct { req: u32 = 0, ok: bool = false, chan: u32 = 0, why: []const u8 = "" };
 
     /// Frames from the daemon: `stream_reply`, `chan_data`, `chan_close`.
     fn pumpConn(self: *Bridge) bool {
@@ -445,7 +344,7 @@ pub const Bridge = struct {
     fn failPending(self: *Bridge) void {
         for (&self.sessions) |*s| {
             if (s.active() and !s.tunneled and s.req_id != 0)
-                self.queueSession(s, s.socks.failedReply(), true);
+                self.queueSession(s, s.socks.failedReply(.host_unreachable), true);
         }
     }
 
@@ -469,7 +368,9 @@ pub const Bridge = struct {
                     const pre = s.socks.pretunnelBytes();
                     if (pre.len != 0) self.sendChanData(s, pre);
                 } else {
-                    self.queueSession(s, s.socks.failedReply(), true);
+                    self.queueSession(s, s.socks.failedReply(
+                        if (std.mem.eql(u8, r.why, wire.STREAM_NOT_PUBLIC)) .not_allowed else .host_unreachable,
+                    ), true);
                 }
             },
             .chan_data => {
@@ -529,9 +430,21 @@ pub const Egress = struct {
     /// holder hands out is this copy.
     bound_port: u16 = 0,
 
+    /// What the worker learned of the far daemon.
+    reached: std.atomic.Value(Reached) = .init(.connecting),
+
     /// How the worker reaches the egress host's daemon. Mirrors the mux
     /// host-string convention: null = local autostart socket.
     connectFn: *const fn (allocator: std.mem.Allocator, host: ?[]const u8) ?client.Conn,
+
+    pub const Reached = enum(u8) {
+        connecting,
+        unreachable_host,
+        /// It serves `stream_open` without `public`.
+        unchecked,
+        /// It serves `stream_open` `public`.
+        checks,
+    };
 
     /// Bind the loopback listener and return a heap-owned egress whose
     /// `port` is already known. `host` is copied. Call `spawn` to start
@@ -582,6 +495,7 @@ pub const Egress = struct {
         if (self.connectFn(self.allocator, h)) |conn| {
             self.conn = conn;
             self.conn_ok = true;
+            self.reached.store(if (conn.caps.stream_open and conn.caps.stream_open_public) .checks else .unchecked, .release);
             if (!self.conn.caps.stream_open) {
                 _ = c.fprintf(
                     platform.stderr(),
@@ -597,6 +511,18 @@ pub const Egress = struct {
             return;
         }
         // A connect failure leaves nothing to serve.
+        self.reached.store(.unreachable_host, .release);
+    }
+
+    /// Wait until the far daemon is known, at most `timeout_ms`: a caller
+    /// that needs addresses checked must know BEFORE it opens a page.
+    pub fn awaitReached(self: *const Egress, timeout_ms: i64) Reached {
+        const deadline = clock.nowMs() + timeout_ms;
+        while (true) {
+            const got = self.reached.load(.acquire);
+            if (got != .connecting or clock.nowMs() >= deadline) return got;
+            _ = c.usleep(20_000);
+        }
     }
 
     /// Stop serving and drop the owner's reference. Call once; the
@@ -632,12 +558,14 @@ pub const Egress = struct {
 /// host itself). A `via:` route binds its loopback SOCKS5 -> mux bridge
 /// into `egress` on first use and keeps it across helper restarts, so the
 /// port is known before the helper's argv is built; a bridge that cannot
-/// bind is an error, never a direct helper under a routed name. The one
+/// bind is an error, never a direct helper under a routed name. With
+/// `public` its daemon connects to public addresses only. The one
 /// home for this decision, shared by the GUI's and the headless engine's
 /// instance spawns.
 pub fn routeProxy(
     gpa: std.mem.Allocator,
     spec: webroute.Spec,
+    public: bool,
     egress: *?*Egress,
     connectFn: *const fn (allocator: std.mem.Allocator, host: ?[]const u8) ?client.Conn,
     buf: []u8,
@@ -646,8 +574,14 @@ pub fn routeProxy(
         .direct, .remote_browser => return null,
         .tor, .proxy => return spec.proxyUrl(buf) orelse error.BridgeFailed,
         .mux => {
+            // A bridge whose daemon left never serves again.
+            if (egress.*) |old| if (!old.isServing()) {
+                old.close();
+                egress.* = null;
+            };
             if (egress.* == null) {
                 const eg = Egress.create(gpa, spec.host, connectFn) orelse return error.BridgeFailed;
+                eg.bridge.public = public;
                 if (!eg.spawn()) {
                     eg.close();
                     return error.BridgeFailed;
@@ -675,18 +609,18 @@ test "routeProxy: tor names its endpoint, direct and on: want no proxy, and noth
     };
     var egress: ?*Egress = null;
     var buf: [80]u8 = undefined;
-    const tor = try routeProxy(std.testing.allocator, .{ .kind = .tor, .endpoint = "127.0.0.1:9050" }, &egress, Never.connect, &buf);
+    const tor = try routeProxy(std.testing.allocator, .{ .kind = .tor, .endpoint = "127.0.0.1:9050" }, false, &egress, Never.connect, &buf);
     try std.testing.expectEqualStrings("socks5://127.0.0.1:9050", tor.?);
-    try std.testing.expect((try routeProxy(std.testing.allocator, .{}, &egress, Never.connect, &buf)) == null);
-    try std.testing.expect((try routeProxy(std.testing.allocator, .{ .kind = .remote_browser, .host = "box" }, &egress, Never.connect, &buf)) == null);
+    try std.testing.expect((try routeProxy(std.testing.allocator, .{}, false, &egress, Never.connect, &buf)) == null);
+    try std.testing.expect((try routeProxy(std.testing.allocator, .{ .kind = .remote_browser, .host = "box" }, false, &egress, Never.connect, &buf)) == null);
     try std.testing.expect(egress == null);
     // A caller's proxy is named up front too, in Chromium's spelling.
-    const prx = try routeProxy(std.testing.allocator, .{ .kind = .proxy, .endpoint = "socks5h://127.0.0.1:1080" }, &egress, Never.connect, &buf);
+    const prx = try routeProxy(std.testing.allocator, .{ .kind = .proxy, .endpoint = "socks5h://127.0.0.1:1080" }, false, &egress, Never.connect, &buf);
     try std.testing.expectEqualStrings("socks5://127.0.0.1:1080", prx.?);
     try std.testing.expect(egress == null);
     // A tor url that cannot be formatted is an error, never "no proxy".
     var tiny: [4]u8 = undefined;
-    try std.testing.expectError(error.BridgeFailed, routeProxy(std.testing.allocator, .{ .kind = .tor, .endpoint = "127.0.0.1:9050" }, &egress, Never.connect, &tiny));
+    try std.testing.expectError(error.BridgeFailed, routeProxy(std.testing.allocator, .{ .kind = .tor, .endpoint = "127.0.0.1:9050" }, false, &egress, Never.connect, &tiny));
 }
 
 test "driver: greeting then domain CONNECT" {
@@ -1088,6 +1022,43 @@ test "transport: old daemon capability fails SOCKS CONNECT without stream_open" 
 
     var pfd = c.struct_pollfd{ .fd = mux.daemon.fd, .events = c.POLLIN, .revents = 0 };
     try t.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 50));
+}
+
+test "transport: a public bridge asks only a daemon that can judge, and passes its refusal on" {
+    const t = std.testing;
+    const request = [_]u8{ 5, 1, 0, 5, 1, 0, 3, 9 } ++ "box.local".* ++ [_]u8{ 0, 80 };
+    for ([_]bool{ false, true }) |judges| {
+        var mux = try TestMuxPair.init(if (judges)
+            "{\"proto\":6,\"negotiation\":1,\"stream_open\":true,\"stream_open_public\":true}"
+        else
+            "{\"proto\":6,\"negotiation\":1,\"stream_open\":true}");
+        defer mux.deinit();
+        var bridge = Bridge.init(t.allocator);
+        defer bridge.deinit();
+        bridge.public = true;
+        try bridge.listen(0);
+        bridge.setConn(&mux.conn);
+        const runner = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
+        defer {
+            bridge.requestStop();
+            runner.join();
+        }
+        const local = try testConnectBridge(bridge.port);
+        defer _ = c.close(local);
+        try testWriteAll(local, &request);
+        if (judges) {
+            const open = try mux.daemon.recvExpectFor(&.{.stream_open}, 1_000);
+            defer open.deinit(t.allocator);
+            try t.expect(std.mem.indexOf(u8, open.payload, "\"public\":true") != null);
+            try mux.daemon.sendFrame(.stream_reply, "{\"req\":1,\"ok\":false,\"why\":\"" ++ wire.STREAM_NOT_PUBLIC ++ "\"}");
+        }
+        var got: [12]u8 = undefined;
+        try testReadExactFor(local, &got, 1_000);
+        try t.expectEqualSlices(u8, &socks5.connectReply(if (judges) .not_allowed else .host_unreachable), got[2..]);
+        // The older daemon was never asked: it would have connected.
+        var pfd = c.struct_pollfd{ .fd = mux.daemon.fd, .events = c.POLLIN, .revents = 0 };
+        try t.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 50));
+    }
 }
 
 test "transport: generic daemon error fails the pending SOCKS CONNECT" {

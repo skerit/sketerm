@@ -124,6 +124,7 @@ const unconditional_caps = [_]proto.Cap{
     .net_policy,
     .net_policy_ack,
     .navigation_guard,
+    .public_subresources,
     .capture,
     .tls,
     .permissions,
@@ -199,6 +200,8 @@ fn withheld(cap: proto.Cap) bool {
         .net_policy_ack => "SKETERM_WEB_DISABLE_NET_POLICY_ACK",
         .capture => "SKETERM_WEB_DISABLE_CAPTURE",
         .untrusted_web => "SKETERM_WEB_DISABLE_UNTRUSTED",
+        .public_subresources => "SKETERM_WEB_DISABLE_PUBLIC_SUBRESOURCES",
+        .public_egress => "SKETERM_WEB_DISABLE_PUBLIC_EGRESS",
         .web_emulation => "SKETERM_WEB_DISABLE_EMULATION",
         // Scrollbar hiding rides on the emulation frame.
         .hide_scrollbars => if (withheld(.web_emulation)) return true else "SKETERM_WEB_DISABLE_HIDE_SCROLLBARS",
@@ -1058,6 +1061,7 @@ pub const Server = struct {
                     if (!withheld(cap)) caps.add(cap);
                 }
                 if (cefhost.untrusted.enabled and !withheld(.untrusted_web)) caps.add(.untrusted_web);
+                if (cefhost.public_proxy != null and !withheld(.public_egress)) caps.add(.public_egress);
                 if (cefhost.isAccelerated()) caps.add(.frames_dmabuf);
                 if (cefhost.webgl == .software) caps.add(.software_webgl);
                 if (cefhost.webgl == .hardware) caps.add(.webgl_gpu);

@@ -151,6 +151,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <ifaddrs.h>  /* publicdial: the addresses this machine has */
 
 #include <glib-unix.h>
 #include <regex.h>

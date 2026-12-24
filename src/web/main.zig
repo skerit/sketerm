@@ -35,9 +35,12 @@ const untrusted = @import("cefhost/untrusted.zig");
 const cef = @import("cef");
 const untrusted_env = @import("untrusted_env.zig");
 const webroute = @import("route.zig");
+const publicproxy = @import("publicproxy.zig");
 
 const USAGE =
     \\sketerm-web --socket PATH [--cache-dir PATH] [--proxy URL [--proxy-decides-addresses]]
+    \\           [--public-only]  (reach public addresses only; --proxy must then
+    \\            be a socks5 url that refuses the others)
     \\           [--linger-ms N]
     \\           [--stream-dir PATH]  (pushed-stream sockets; default: beside
     \\            --socket, or a private dir under $XDG_RUNTIME_DIR)
@@ -144,6 +147,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var proxy_buf: [webroute.MAX_PROXY_URL]u8 = undefined;
     var instance_proxy: []const u8 = "";
     var proxy_decides_addresses = false;
+    var public_only = false;
     var frames_inline = false;
     var linger_ms: i64 = 0;
     var i: usize = 1;
@@ -196,6 +200,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             // literal private-address test, decides what a page reaches
             // (`webroute.Kind.proxyDecidesAddresses`).
             proxy_decides_addresses = true;
+        } else if (std.mem.eql(u8, a, "--public-only")) {
+            public_only = true;
         } else if (std.mem.eql(u8, a, "--linger-ms") and i + 1 < argv.len) {
             // Broker-owned lifecycle: survive the LAST client's exit
             // and keep listening this long for the next one, then run
@@ -216,6 +222,24 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // The broker is created before CEF can spawn a thread or subprocess.
     // Every browser descendant inherits the irreversible socket restriction.
     if (proxy_decides_addresses and instance_proxy.len == 0) return 2;
+    if (public_only and (restricted or proxy_decides_addresses)) return 2;
+    if (public_only and !subprocess) {
+        // Bound before Chromium's command line is built, which names its
+        // port; served before Chromium can open a connection.
+        const S = struct {
+            var proxy: publicproxy.Proxy = .{};
+        };
+        S.proxy.listen(instance_proxy) catch |e| {
+            std.debug.print("sketerm-web: the public-address proxy could not start: {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        S.proxy.start() catch |e| {
+            std.debug.print("sketerm-web: the public-address proxy could not start: {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        cefhost.public_proxy = &S.proxy;
+        instance_proxy = S.proxy.url();
+    }
     if (restricted) {
         if (!subprocess) {
             const dir = cache_dir orelse return 2;

@@ -96,6 +96,7 @@ int removexattr(const char *path, const char *name, int options);
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <ifaddrs.h>  /* publicdial: the addresses this machine has */
 #include <pwd.h>
 #include <grp.h>
 #include <regex.h>

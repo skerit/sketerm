@@ -62,6 +62,7 @@ const host_motion = @import("cefhost/motion.zig");
 const host_dragdrop = @import("cefhost/dragdrop.zig");
 const streamsrv = @import("streamsrv.zig");
 pub const untrusted = @import("cefhost/untrusted.zig");
+const publicproxy = @import("publicproxy.zig");
 const emulation = @import("cefhost/emulation.zig");
 const devtools_session = @import("cefhost/devtools_session.zig");
 const host_perf = @import("cefhost/perf.zig");
@@ -1009,6 +1010,10 @@ pub const Sub = struct {
         self.enc = null;
     }
 };
+
+/// The proxy every connection of a `--public-only` helper goes through; null in any other. Set by `main` before
+/// CEF starts and never changed; `Host.instance_proxy` is its url.
+pub var public_proxy: ?*publicproxy.Proxy = null;
 
 pub const Host = struct {
     gpa: std.mem.Allocator,
@@ -9271,11 +9276,22 @@ fn onLoadError(
         _ = host.loadUrl(v, url.slice());
         return;
     }
+    // Behind our own proxy the engine only knows that the proxy said no.
+    var said: i32 = @intCast(code);
+    var why_buf: [96]u8 = undefined;
+    var why: []const u8 = msg.slice();
+    if (host_icpt.egressFailure(url.slice(), said, 0)) |verdict| if (verdict == .not_public) {
+        said = cef.ERR_BLOCKED_BY_CLIENT;
+        why = std.fmt.bufPrint(&why_buf, "navigation refused by network policy: {s}", .{proto.reasonName(.resolved_private_address)}) catch why;
+    } else {
+        said = verdict.netError();
+        why = netErrorName(&why_buf, said);
+    };
     host.post(proto.EvLoadError{
         .view = v.id,
-        .code = @intCast(code),
+        .code = said,
         .url = url.slice(),
-        .msg = msg.slice(),
+        .msg = why,
     });
     host.post(proto.EvLoad{
         .view = v.id,

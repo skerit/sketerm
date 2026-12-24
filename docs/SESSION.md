@@ -24465,3 +24465,21 @@ is `zig fmt`-clean under 0.16.
   words.
 - Spell check, off as it was in the Kate this is modelled on (`editor_spell_check`): enchant,
   loaded when it is first used, asked once per word and only for the words on screen.
+
+## 2026-12-24: whole pages from any public host, and nothing from a private one
+
+- `web_open policy:{"public_subresources":true}` lets a page's files come from any public host while
+  every connection is checked where it really goes. For a program that saves pages people type in, on
+  a machine inside their network: a list of hosts cannot be written beforehand, and without a list
+  nothing kept a page out of that network. `docs/mcp.md` ("Files from any public host") has the
+  option, `web_policy`'s `address_check` says who checked, `capabilities` has
+  `web_public_subresources` and `web_address_checked_routes`.
+- The check is a SOCKS5 proxy inside the browser helper (`web/publicproxy.zig`, `--public-only`),
+  not another callback. CEF asks its request handler about names, and not at all about WebSockets
+  or a service worker's requests; a proxy gets every lane, still unresolved, and connects to the
+  very address it judged. On `via:` the far daemon does that on its own host (`stream_open`
+  `public`, capability `stream_open_public`), and an older one refuses the open.
+- Found on the way: an ordinary policy does not see WebSockets, whatever its host lists or
+  `block_types` say. Documented, not changed.
+- `zig build smoke-web-public` runs it against three machines in network namespaces, with their own
+  name server, real public and private addresses, and a sniffer that says what left.

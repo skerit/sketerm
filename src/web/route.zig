@@ -77,6 +77,17 @@ pub const Kind = enum {
         return self == .proxy;
     }
 
+    /// Whether the page's names are resolved by sketerm (here, or in the
+    /// daemon the traffic leaves from), so that `public_subresources` can
+    /// check the address behind each. Tor and a caller's proxy resolve
+    /// them themselves and never say to what.
+    pub fn addressesCheckable(self: Kind) bool {
+        return switch (self) {
+            .direct, .mux => true,
+            .tor, .proxy, .remote_browser => false,
+        };
+    }
+
     /// Whether a restricted (untrusted) helper can realize this kind.
     /// Its HTTP broker, not Chromium, makes every connection, and it
     /// dials exactly one SOCKS5/HTTP proxy or none: direct, Tor's

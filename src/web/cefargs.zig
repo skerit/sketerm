@@ -76,6 +76,7 @@ pub fn withDefaults(argv: []const [*:0]const u8, features: [2][:0]u8, buf: *[64]
 const guarded_switches = [_]struct { name: []const u8, takes_value: bool }{
     .{ .name = "--proxy", .takes_value = true },
     .{ .name = "--proxy-decides-addresses", .takes_value = false },
+    .{ .name = "--public-only", .takes_value = false },
     .{ .name = "--untrusted", .takes_value = false },
     .{ .name = "--untrusted-root", .takes_value = true },
     .{ .name = "--untrusted-lifetime-fd", .takes_value = true },

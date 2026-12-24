@@ -66,7 +66,7 @@ pub fn bridgeFor(host: []const u8, connectFn: ConnectFn) BridgeError!Bridged {
 
     var egress: ?*socksbridge.Egress = null;
     var buf: [64]u8 = undefined;
-    _ = socksbridge.routeProxy(gpa, .{ .kind = .mux, .host = host }, &egress, connectFn, &buf) catch
+    _ = socksbridge.routeProxy(gpa, .{ .kind = .mux, .host = host }, false, &egress, connectFn, &buf) catch
         return error.BridgeFailed;
     const made = egress orelse return error.BridgeFailed;
     const owned = gpa.dupe(u8, host) catch {

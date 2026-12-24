@@ -68,6 +68,9 @@ pub fn negotiateProtocol(peer_min: u32, peer_max: u32) u32 {
     return if (selected >= @max(peer_min, MIN_SERVER_PROTO)) selected else 0;
 }
 
+/// `stream_reply.why` of a `public` stream refused for where it would have gone.
+pub const STREAM_NOT_PUBLIC = "not_public";
+
 /// Frame types. Append-only.
 pub const FrameType = enum(u8) {
     // client → daemon
@@ -238,6 +241,11 @@ pub const FrameType = enum(u8) {
     /// behind per-container "browse via server X". Unlike `forward_open`
     /// (loopback-only, port-only) this reaches any host the daemon can.
     /// Only sent to daemons whose welcome advertises `stream_open:true`.
+    ///
+    /// `public:true` (only to `stream_open_public:true`) lets the daemon
+    /// connect to public addresses and nothing else (`util/publicdial.zig`,
+    /// judged on its host); a name with none is refused with `why`
+    /// `STREAM_NOT_PUBLIC`.
     stream_open = 33,
     /// Spawn a `sketerm-webengine` browser helper ON the daemon's host
     /// and bridge its protocol socket as a byte channel — the remote

@@ -328,6 +328,13 @@ H.264/AAC) while the distro build enables them.
   keeps smoke-web 26s (nothing direct from process start) and 26p (a saved
   profile on a route) green; what they cannot see is in "Cookies and site
   data".
+- **`public_subresources` is checked where the connection is made, in
+  `publicproxy.zig`, and nowhere else.** The gate sees names, and neither
+  WebSockets nor service workers. So a `--public-only` helper has no way out
+  but its own proxy, and a new lane needs no check of its own as long as it
+  goes through Chromium. Never open a socket for page content beside it, and
+  never let a client report a check that nobody made (`address_check`).
+  `zig build smoke-web-public` proves it with real addresses.
 - **The helper loop never sleeps for the engine.** One loop serves every
   client and view. What has to wait for an engine callback is parked and
   resumed when it comes (`Conn.parked` for a saved profile that is still

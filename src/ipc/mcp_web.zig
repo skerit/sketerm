@@ -710,10 +710,11 @@ pub fn observeActive() bool {
 
 /// The direct route's ORDINARY helper socket, once its helper serves. The
 /// untrusted engine is skipped: its socket lives in a private root that
-/// is deleted with it and it serves no observers.
+/// is deleted with it and it serves no observers. So is the one for
+/// `public_subresources`, a second helper beside it.
 pub fn helperSocket(buf: []u8) ?[]const u8 {
     for (g_engines.items) |re| {
-        if (!re.engine.untrusted and re.engine.routeSpec().isDirect()) return re.engine.helperSocketPath(buf);
+        if (re.engine.mode() == .ordinary and re.engine.routeSpec().isDirect()) return re.engine.helperSocketPath(buf);
     }
     return null;
 }
@@ -859,6 +860,28 @@ fn untrustedSupported() bool {
     return @import("../web/findbin.zig").find(&bin_buf) != null;
 }
 
+/// Whether `policy.public_subresources` can be asked for here: headless,
+/// with a helper to start. Each open still requires what its route needs
+/// (`webdrive.Engine.openViewFull`) and opens nothing without it.
+pub fn publicSubresourcesSupported() bool {
+    if (guiDrivesWeb() or g_headless_alloc == null) return false;
+    var bin_buf: [4096:0]u8 = undefined;
+    return @import("../web/findbin.zig").find(&bin_buf) != null;
+}
+
+/// The routes on which such a view has every address checked by sketerm.
+pub fn addressCheckedRouteWords() []const []const u8 {
+    return if (publicSubresourcesSupported()) &ADDRESS_CHECKED_ROUTE_WORDS else &.{};
+}
+
+const ADDRESS_CHECKED_ROUTE_WORDS = blk: {
+    var words: []const []const u8 = &.{};
+    for (std.enums.values(webroute.Kind)) |k| if (k.addressesCheckable()) {
+        words = words ++ [_][]const u8{k.word()};
+    };
+    break :blk words[0..words.len].*;
+};
+
 pub fn untrustedMode() bool {
     const e = currentEngine() orelse return false;
     return e.untrusted;
@@ -967,15 +990,15 @@ pub fn engineCapability() struct { broker_lane: bool, owner: webdrive.Owner } {
     return .{ .broker_lane = e.brokerLaneAvailable(), .owner = e.owner };
 }
 
-/// `currentEngine` restricted to ordinary engines: the dedicated untrusted
-/// engine never answers for the instance's engine lifecycle.
+/// `currentEngine` restricted to ordinary engines: a dedicated engine
+/// (untrusted, public-only) never answers for the instance's engine lifecycle.
 fn currentOrdinaryEngine() ?*webdrive.Engine {
     if (g_current_engine < g_engines.items.len) {
         const e = &g_engines.items[g_current_engine].engine;
-        if (!e.untrusted and e.tabCount() > 0) return e;
+        if (e.mode() == .ordinary and e.tabCount() > 0) return e;
     }
     for (g_engines.items) |re| {
-        if (!re.engine.untrusted and re.engine.tabCount() > 0) return &re.engine;
+        if (re.engine.mode() == .ordinary and re.engine.tabCount() > 0) return &re.engine;
     }
     return null;
 }
@@ -1033,16 +1056,17 @@ pub fn watchdogMuxFds(out: []c_int) []const c_int {
 /// route's slug, which is also what names the engine's socket and its
 /// store root, so "same route" means "same instance" everywhere.
 fn headlessEngineFor(spec: webroute.Spec) ?*webdrive.Engine {
-    return headlessEngineForMode(spec, false);
+    return headlessEngineForMode(spec, .ordinary);
 }
 
-fn headlessEngineForMode(spec: webroute.Spec, untrusted: bool) ?*webdrive.Engine {
+fn headlessEngineForMode(spec: webroute.Spec, mode: webdrive.Engine.Mode) ?*webdrive.Engine {
     if (!spec.valid()) return null;
-    if (untrusted and !spec.kind.untrustedServable()) return null;
+    if (mode == .untrusted and !spec.kind.untrustedServable()) return null;
+    if (mode == .public_only and !spec.kind.addressesCheckable()) return null;
     var slug_buf: [64]u8 = undefined;
     const slug = spec.slug(&slug_buf) orelse return null;
     for (g_engines.items) |re| {
-        if (re.engine.untrusted == untrusted and std.mem.eql(u8, re.key(), slug)) return &re.engine;
+        if (re.engine.mode() == mode and std.mem.eql(u8, re.key(), slug)) return &re.engine;
     }
     const alloc = g_headless_alloc orelse return null;
     const dir = g_headless_dir orelse return null;
@@ -1053,7 +1077,8 @@ fn headlessEngineForMode(spec: webroute.Spec, untrusted: bool) ?*webdrive.Engine
             return null;
         },
     };
-    re.engine.untrusted = untrusted;
+    re.engine.untrusted = mode == .untrusted;
+    re.engine.public_only = mode == .public_only;
     re.engine.default_max_fps = g_default_max_fps;
     re.engine.webgl_policy = g_webgl_policy;
     re.engine.screen = g_web_screen;
@@ -2467,16 +2492,17 @@ fn torEndpoint(arena: std.mem.Allocator) []const u8 {
 /// Resolve route TEXT to the headless engine that serves it.
 const RouteEngineOutcome = union(enum) { engine: *webdrive.Engine, err: Fail };
 
-fn headlessRouteEngine(arena: std.mem.Allocator, text: []const u8, untrusted: bool) RouteEngineOutcome {
+fn headlessRouteEngine(arena: std.mem.Allocator, text: []const u8, policy: ?*const webdrive.NetPolicy) RouteEngineOutcome {
     const probe = webroute.Spec.parse(text, "0.0.0.0:1") orelse
         return .{ .err = fail(.invalid_args, webroute.Spec.proxyRefusal(text) orelse "'route' is not a route: use " ++ webroute.GRAMMAR) };
     if (headlessRouteRefusal(probe.kind)) |why|
         return .{ .err = fail(.unavailable, why) };
-    if (untrusted and !probe.kind.untrustedServable())
+    const mode = webdrive.Engine.Mode.of(policy, probe.kind);
+    if (mode == .untrusted and !probe.kind.untrustedServable())
         return .{ .err = fail(.refused, UNTRUSTED_ROUTE_REFUSAL) };
     const spec = webroute.Spec.parse(text, torEndpoint(arena)) orelse
         return .{ .err = fail(.unavailable, "this machine has no usable Tor SOCKS5 endpoint (config 'mux_tor_socks_endpoint'), so a tor route cannot be built. Nothing was opened - a tor tab must never fall back to the direct path.") };
-    const e = headlessEngineForMode(spec, untrusted) orelse
+    const e = headlessEngineForMode(spec, mode) orelse
         return .{ .err = fail(.unavailable, "the headless browser backend could not start an engine for that route") };
     return .{ .engine = e };
 }
@@ -2530,6 +2556,8 @@ fn routeExitTool(arena: std.mem.Allocator, args: std.json.Value) ![]const u8 {
 /// proxy or none (`webroute.Kind.untrustedServable`).
 const UNTRUSTED_ROUTE_REFUSAL = "untrusted browsing serves the direct, tor and proxy:<url> routes only (via:<host> and on:<host> are refused, never browsed direct); nothing was opened";
 
+const PUBLIC_REFUSAL = "policy.public_subresources needs ephemeral:true, and cannot be combined with a profile, untrusted, allow_private_addresses or navigation_guard; nothing was opened";
+
 fn openView(drv: Driver, arena: std.mem.Allocator, url: ?[]const u8, where: []const u8, w: u16, h: u16, spec: webdrive.ProfileSpec, policy: ?*const webdrive.NetPolicy, cap: ?*const webdrive.CaptureFilter, route: ?[]const u8) !OpenOutcome {
     return openViewConfigured(drv, arena, url, where, w, h, spec, policy, cap, route, .{}, null, null);
 }
@@ -2566,16 +2594,20 @@ fn openViewConfigured(drv: Driver, arena: std.mem.Allocator, url: ?[]const u8, w
             const untrusted = if (policy) |p| p.untrusted else false;
             if (untrusted and (@import("builtin").os.tag != .linux or spec != .ephemeral))
                 return .{ .err = fail(.refused, "untrusted browsing requires Linux, ephemeral:true and no profile; nothing was opened") };
+            if (policy) |p| if (p.public_subresources and (spec != .ephemeral or p.untrusted or p.allow_private or p.navigation_guard != null))
+                return .{ .err = fail(.refused, PUBLIC_REFUSAL) };
+            const mode = webdrive.Engine.Mode.of(policy, .direct);
             if (route != null and !isDirectRoute(route.?)) {
                 // An untrusted open on a route gets that route's OWN
-                // dedicated untrusted instance, never an ordinary one.
-                switch (headlessRouteEngine(arena, route.?, untrusted)) {
+                // dedicated untrusted instance, never an ordinary one; a
+                // view that needs its addresses checked likewise.
+                switch (headlessRouteEngine(arena, route.?, policy)) {
                     .err => |f| return .{ .err = f },
                     .engine => |routed| e = routed,
                 }
-            } else if (untrusted) {
-                e = headlessEngineForMode(.{}, true) orelse return .{ .err = fail(.unavailable, "could not allocate a dedicated untrusted browser engine") };
-            } else if (e.untrusted or route != null) {
+            } else if (mode != .ordinary) {
+                e = headlessEngineForMode(.{}, mode) orelse return .{ .err = fail(.unavailable, "could not allocate a dedicated browser engine for this policy") };
+            } else if (e.mode() != .ordinary or route != null) {
                 e = headlessEngine() orelse return .{ .err = fail(.unavailable, "could not allocate an ordinary browser engine") };
             }
             if (browser_name) |n| switch (e.labelConflict(n, spec)) {
@@ -2600,6 +2632,8 @@ fn openViewConfigured(drv: Driver, arena: std.mem.Allocator, url: ?[]const u8, w
                     error.UntrustedRestrictions => fail(.refused, "untrusted opens require policy.untrusted:true, ephemeral:true, a direct, tor or proxy:<url> route and HTTP/HTTPS only; nothing was opened"),
                     error.UntrustedModeConflict => fail(.conflict, "a running ordinary helper cannot switch to untrusted mode; use a new dedicated engine"),
                     error.UntrustedUnsupported => fail(.unavailable, "the helper did not advertise untrusted-web; nothing was opened"),
+                    error.PublicRestrictions, error.PublicModeConflict => fail(.refused, PUBLIC_REFUSAL),
+                    error.PublicUnsupported => fail(.unavailable, "this browser helper cannot check the address of every connection (it does not advertise public-subresources, and public-egress on a direct or via:<host> route), so policy.public_subresources cannot be enforced. Nothing was opened: there is deliberately no weaker fallback."),
                     error.EmulationUnsupported => fail(.unavailable, "the helper did not advertise web-emulation; nothing was opened"),
                     error.ScrollbarsUnsupported => fail(.unavailable, "the helper did not advertise hide-scrollbars, so its pages would paint scrollbars; nothing was opened"),
                     error.PerfUnsupported => fail(.unavailable, "the helper did not advertise web-perf, so cpu_throttle cannot be applied; nothing was opened"),
@@ -6911,7 +6945,7 @@ fn parsePolicy(arena: std.mem.Allocator, args: std.json.Value) !PolicyParse {
     const o = pv.object;
     var keys = o.iterator();
     while (keys.next()) |entry| {
-        const known = [_][]const u8{ "navigation_guard", "untrusted", "allow_hosts", "allow_subresource_hosts", "block_types", "allow_schemes", "allow_private_addresses", "block_ads", "max_requests", "max_bytes", "max_navigations", "deadline_ms" };
+        const known = [_][]const u8{ "navigation_guard", "untrusted", "public_subresources", "allow_hosts", "allow_subresource_hosts", "block_types", "allow_schemes", "allow_private_addresses", "block_ads", "max_requests", "max_bytes", "max_navigations", "deadline_ms" };
         var found = false;
         for (known) |key| if (std.mem.eql(u8, entry.key_ptr.*, key)) {
             found = true;
@@ -6931,6 +6965,10 @@ fn parsePolicy(arena: std.mem.Allocator, args: std.json.Value) !PolicyParse {
     if (o.get("untrusted")) |b| {
         if (b != .bool) return .{ .err = fail(.invalid_args, "policy.untrusted must be a boolean") };
         p.untrusted = b.bool;
+    }
+    if (o.get("public_subresources")) |b| {
+        if (b != .bool) return .{ .err = fail(.invalid_args, "policy.public_subresources must be a boolean") };
+        p.public_subresources = b.bool;
     }
     switch (try parseHostList(arena, o, "allow_hosts")) {
         .ok => |hosts| p.allow_top = hosts,
@@ -7036,7 +7074,7 @@ fn policyJson(arena: std.mem.Allocator, p: *const webdrive.NetPolicy) ![]const u
             first = false;
         }
     }
-    try w.print("],\"allow_private_addresses\":{},\"untrusted\":{}", .{ p.allow_private, p.untrusted });
+    try w.print("],\"allow_private_addresses\":{},\"untrusted\":{},\"public_subresources\":{}", .{ p.allow_private, p.untrusted, p.public_subresources });
     if (p.block_ads) |on| try w.print(",\"block_ads\":{}", .{on});
     try w.print(",\"max_requests\":{d},\"max_bytes\":{d},\"max_navigations\":{d},\"deadline_ms\":{d}}}", .{
         p.max_requests, p.max_bytes, p.max_navigations, p.deadline_ms,
@@ -7050,6 +7088,7 @@ fn policyText(arena: std.mem.Allocator, p: *const webdrive.NetPolicy) ![]const u
     const w = &aw.writer;
     try w.writeAll("policy:");
     if (p.allow_top.len > 0) try w.print(" hosts {s};", .{try joinNames(arena, p.allow_top)});
+    if (p.public_subresources) try w.writeAll(" files from any public host;");
     if (p.allow_sub.len > 0) try w.print(" subresource hosts {s};", .{try joinNames(arena, p.allow_sub)});
     if (p.block_types != 0) {
         try w.writeAll(" blocks");
@@ -7126,11 +7165,45 @@ fn policyTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, listi
         error.PolicyRefused => return failRes(arena, fail(.refused, "the helper reports this view's policy as refused or inactive; the view stays fail-closed and unchanged")),
         else => return failRes(arena, try headlessFail(arena, e_view, err)),
     };
-    return policyViewResult(arena, listed, fresh);
+    return policyViewResult(arena, listed, fresh, .{ .on = e_view.public_only, .totals = e_view.public_egress });
+}
+
+/// Whether the browser a view runs in checks where every connection goes,
+/// and what it counted (`webdrive.Engine.public_egress`).
+const AddressCheck = struct { on: bool = false, totals: ?web_proto.EvPublicEgress = null };
+
+/// `address_check`: who, if anybody, judges the address behind a name. On a
+/// route whose proxy resolves names nobody here can, and this says so.
+fn addressCheckFact(res: *mcp.Res, route: []const u8, check: AddressCheck) !void {
+    const kind = if (webroute.Spec.parse(route, "0.0.0.0:1")) |s| s.kind else .direct;
+    const resolver = switch (kind) {
+        .direct => "this_host",
+        .mux => "via_host",
+        .tor => "tor",
+        .proxy => "proxy",
+        .remote_browser => "remote_host",
+    };
+    try res.fact("address_check", .{
+        .checked = check.on,
+        .names_resolved_by = @as([]const u8, resolver),
+        .checked_by = @as([]const u8, if (check.on) resolver else "nobody"),
+        .connections = if (check.totals) |t| t.connections else null,
+        .refused = if (check.totals) |t| t.refused else null,
+    });
+    if (!check.on) {
+        try res.textf("addresses are NOT checked: on this route {s} resolves every name and never says to which address; only hosts written as a private address are refused here", .{
+            if (kind == .tor) "Tor" else "the proxy",
+        });
+        return;
+    }
+    try res.textf("every connection of this browser is checked on {s}, service workers, WebSockets and redirects included: private addresses and that machine's own are refused", .{
+        if (kind == .mux) "the via host" else "this machine",
+    });
+    if (check.totals) |t| try res.textf("this browser made {d} connections, {d} refused for their address (all its tabs)", .{ t.connections, t.refused });
 }
 
 /// Pure builder over the freshened engine view (unit-testable).
-fn policyViewResult(arena: std.mem.Allocator, listed: View, fresh: *const webdrive.View) ![]const u8 {
+fn policyViewResult(arena: std.mem.Allocator, listed: View, fresh: *const webdrive.View, check: AddressCheck) ![]const u8 {
     var res = mcp.Res.init(arena);
     var v = listed;
     v.policy_exhausted = if (fresh.pol_exhausted != 0)
@@ -7145,6 +7218,7 @@ fn policyViewResult(arena: std.mem.Allocator, listed: View, fresh: *const webdri
         try res.raw("policy", try policyJson(arena, p));
         try res.text(try policyText(arena, p));
     }
+    if (check.on or (if (fresh.pol) |p| p.public_subresources else false)) try addressCheckFact(&res, listed.route, check);
     if (listed.untrusted) try res.text("untrusted view: no internet sockets, workers, websockets, webrtc, extensions, permissions, downloads, popups or uploads; GET/HEAD and same-origin POST only; cross-origin requests lose cookies and Referer");
     // A routed restricted helper's broker dials the route's proxy and
     // nothing else; the proxy resolves every host (`web_untrusted.c`).
@@ -7273,6 +7347,7 @@ fn policySetTool(drv: Driver, arena: std.mem.Allocator, args: std.json.Value, li
             return mcp.errRes(arena, .invalid_args, "'profile' must be a usable profile name (1-64 of a-z, 0-9, '_', '-')");
         const full = parsed.effective();
         if (full.untrusted or e.untrusted) return mcp.errRes(arena, .refused, "untrusted policies cannot be registered for named profiles; use a direct ephemeral web_open");
+        if (full.public_subresources) return mcp.errRes(arena, .refused, "policy.public_subresources serves throwaway identities only, so no profile can have it as its default; pass it to an ephemeral web_open");
         try e.setProfilePolicy(name, &full);
         var res = mcp.Res.init(arena);
         try res.fact("profile", name);
@@ -11910,6 +11985,8 @@ test "the headless backend keeps one engine per route, keyed by its slug" {
     try t.expectEqualStrings("tor", parsed.object.get("structuredContent").?.object.get("route").?.string);
 }
 
+const TEST_UNTRUSTED = webdrive.NetPolicy{ .untrusted = true };
+
 test "a headless tor or via: route resolves to its own engine, on: does not resolve at all" {
     var arena_state = testArena();
     defer arena_state.deinit();
@@ -11923,7 +12000,7 @@ test "a headless tor or via: route resolves to its own engine, on: does not reso
         g_headless_dir = null;
     }
 
-    switch (headlessRouteEngine(arena, "tor", false)) {
+    switch (headlessRouteEngine(arena, "tor", null)) {
         .err => |f| {
             // The one legitimate refusal: this machine configures no
             // usable SOCKS5 endpoint. It must still say so rather than
@@ -11942,18 +12019,18 @@ test "a headless tor or via: route resolves to its own engine, on: does not reso
     // via: is a local helper instance of its own whose proxy is the
     // SOCKS5 bridge to that host; resolving it binds nothing yet (the
     // bridge comes up with the helper, at the first call that needs it).
-    const via = headlessRouteEngine(arena, "via:box", false).engine;
+    const via = headlessRouteEngine(arena, "via:box", null).engine;
     try t.expectEqual(webroute.Kind.mux, via.routeSpec().kind);
     try t.expect(via != headlessEngine().?);
     try t.expect(via.egress == null);
     var vbuf: [64]u8 = undefined;
     try t.expectEqualStrings("via:box", via.routeText(&vbuf));
-    try t.expect(headlessRouteEngine(arena, "via:box", false).engine == via);
+    try t.expect(headlessRouteEngine(arena, "via:box", null).engine == via);
 
     // The one kind the headless engine cannot realize: refused with the
     // sentence that names the backend fact, and nothing minted for it.
     const before = g_engines.items.len;
-    const out = headlessRouteEngine(arena, "on:box", false);
+    const out = headlessRouteEngine(arena, "on:box", null);
     try t.expectEqual(mcp.ErrCode.unavailable, out.err.code);
     try t.expect(std.mem.indexOf(u8, out.err.text, "web_backend") != null);
     try t.expectEqual(before, g_engines.items.len);
@@ -11976,37 +12053,37 @@ test "a headless proxy: route is one engine per url, untrusted ones their own, n
 
     // A proxy url is a whole helper instance, keyed by the url: two
     // opens on the same proxy share it, another url gets its own.
-    const http = headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", false).engine;
+    const http = headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", null).engine;
     try t.expectEqual(webroute.Kind.proxy, http.routeSpec().kind);
     try t.expect(http != headlessEngine().?);
     try t.expect(!http.untrusted);
     var buf: [webroute.MAX_TEXT]u8 = undefined;
     try t.expectEqualStrings("proxy:http://127.0.0.1:8080", http.routeText(&buf));
-    try t.expect(headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", false).engine == http);
-    const socks = headlessRouteEngine(arena, "proxy:socks5h://127.0.0.1:8080", false).engine;
+    try t.expect(headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", null).engine == http);
+    const socks = headlessRouteEngine(arena, "proxy:socks5h://127.0.0.1:8080", null).engine;
     try t.expect(socks != http);
 
     // Untrusted: the same route, its own dedicated restricted instance,
     // and again shared by every untrusted open on that url.
-    const restricted = headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", true).engine;
+    const restricted = headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", &TEST_UNTRUSTED).engine;
     try t.expect(restricted.untrusted and restricted != http);
     try t.expectEqual(webroute.Kind.proxy, restricted.routeSpec().kind);
-    try t.expect(headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", true).engine == restricted);
+    try t.expect(headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", &TEST_UNTRUSTED).engine == restricted);
 
     // Refusals open nothing and mint no engine: a local-DNS socks5, a
     // url outside the grammar, and the kinds untrusted mode cannot serve.
     const before = g_engines.items.len;
-    const local_dns = headlessRouteEngine(arena, "proxy:socks5://127.0.0.1:1080", false);
+    const local_dns = headlessRouteEngine(arena, "proxy:socks5://127.0.0.1:1080", null);
     try t.expectEqual(mcp.ErrCode.invalid_args, local_dns.err.code);
     try t.expect(std.mem.indexOf(u8, local_dns.err.text, "socks5h") != null);
-    try t.expectEqual(mcp.ErrCode.invalid_args, headlessRouteEngine(arena, "proxy:http://u@127.0.0.1:1", false).err.code);
-    try t.expectEqual(mcp.ErrCode.invalid_args, headlessRouteEngine(arena, "proxy:http://127.0.0.1:1/x", true).err.code);
-    const via = headlessRouteEngine(arena, "via:box", true);
+    try t.expectEqual(mcp.ErrCode.invalid_args, headlessRouteEngine(arena, "proxy:http://u@127.0.0.1:1", null).err.code);
+    try t.expectEqual(mcp.ErrCode.invalid_args, headlessRouteEngine(arena, "proxy:http://127.0.0.1:1/x", &TEST_UNTRUSTED).err.code);
+    const via = headlessRouteEngine(arena, "via:box", &TEST_UNTRUSTED);
     try t.expectEqual(mcp.ErrCode.refused, via.err.code);
     try t.expect(std.mem.indexOf(u8, via.err.text, "proxy:<url>") != null);
     try t.expectEqual(before, g_engines.items.len);
-    try t.expect(headlessEngineForMode(.{ .kind = .mux, .host = "box" }, true) == null);
-    try t.expect(headlessEngineForMode(.{ .kind = .proxy, .endpoint = "socks5://127.0.0.1:1" }, false) == null);
+    try t.expect(headlessEngineForMode(.{ .kind = .mux, .host = "box" }, .untrusted) == null);
+    try t.expect(headlessEngineForMode(.{ .kind = .proxy, .endpoint = "socks5://127.0.0.1:1" }, .ordinary) == null);
 }
 
 /// Scripted web_gui side effects for the fail-closed test: no GUI
@@ -12630,7 +12707,7 @@ test "web_policy reports the live accounting against its declared schema" {
     fresh.pol_exhausted = @intFromEnum(web_proto.NetReason.request_cap);
     fresh.pol_denied[@intFromEnum(web_proto.NetReason.sub_host)] = 5;
 
-    const out = try policyViewResult(arena, EXAMPLE, &fresh);
+    const out = try policyViewResult(arena, EXAMPLE, &fresh, .{});
     const parsed = try mcp.expectToolResultShape(arena, "web_policy", out);
     const sc = parsed.object.get("structuredContent").?.object;
     try t.expect(sc.get("policy_active").?.bool);
@@ -12642,6 +12719,58 @@ test "web_policy reports the live accounting against its declared schema" {
     const pol = sc.get("policy").?.object;
     try t.expectEqualStrings("example.com", pol.get("allow_hosts").?.array.items[0].string);
     try t.expect(!sc.get("durable").?.bool);
+    try t.expect(sc.get("address_check") == null);
+}
+
+test "web_policy says who checks addresses and never claims a check nobody made" {
+    var arena_state = testArena();
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const t = std.testing;
+
+    var fresh = webdrive.View{ .id = 12, .w = 800, .h = 600 };
+    fresh.pol = .{ .allow_top = &.{"example.com"}, .public_subresources = true };
+    fresh.pol_active = true;
+    fresh.pol_denied[@intFromEnum(web_proto.NetReason.resolved_private_address)] = 3;
+    const totals = web_proto.EvPublicEgress{ .view = 12, .connections = 40, .refused = 4 };
+    const cases = [_]struct { route: []const u8, check: AddressCheck, by: []const u8, resolver: []const u8 }{
+        .{ .route = "direct", .check = .{ .on = true, .totals = totals }, .by = "this_host", .resolver = "this_host" },
+        .{ .route = "via:box", .check = .{ .on = true, .totals = totals }, .by = "via_host", .resolver = "via_host" },
+        .{ .route = "tor", .check = .{}, .by = "nobody", .resolver = "tor" },
+        .{ .route = "proxy:http://127.0.0.1:3128", .check = .{}, .by = "nobody", .resolver = "proxy" },
+    };
+    for (cases) |case| {
+        var listed = EXAMPLE;
+        listed.route = case.route;
+        const parsed = try mcp.expectToolResultShape(arena, "web_policy", try policyViewResult(arena, listed, &fresh, case.check));
+        const sc = parsed.object.get("structuredContent").?.object;
+        try t.expect(sc.get("policy").?.object.get("public_subresources").?.bool);
+        try t.expectEqual(@as(i64, 3), sc.get("denied").?.object.get("resolved_private_address").?.integer);
+        const got = sc.get("address_check").?.object;
+        try t.expectEqual(case.check.on, got.get("checked").?.bool);
+        try t.expectEqualStrings(case.by, got.get("checked_by").?.string);
+        try t.expectEqualStrings(case.resolver, got.get("names_resolved_by").?.string);
+        if (case.check.on) {
+            try t.expectEqual(@as(i64, 40), got.get("connections").?.integer);
+            try t.expectEqual(@as(i64, 4), got.get("refused").?.integer);
+        } else try t.expect(got.get("refused").? == .null);
+        const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
+        try t.expectEqual(!case.check.on, std.mem.indexOf(u8, text, "NOT checked") != null);
+    }
+}
+
+test "public_subresources parses, echoes and refuses what it cannot be" {
+    var arena_state = testArena();
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const t = std.testing;
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"policy\":{\"public_subresources\":true}}", .{});
+    const patch = (try parsePolicy(arena, args)).policy;
+    try t.expect(patch.public_subresources.?);
+    try t.expect(std.mem.indexOf(u8, try policyJson(arena, &patch.effective()), "\"public_subresources\":true") != null);
+    try t.expect(std.mem.indexOf(u8, try policyText(arena, &patch.effective()), "any public host") != null);
+    const bad = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"policy\":{\"public_subresources\":\"yes\"}}", .{});
+    try t.expectEqual(mcp.ErrCode.invalid_args, (try parsePolicy(arena, bad)).err.code);
 }
 
 test "GUI mode refuses a policy outright: the tabs are the user's" {
@@ -12793,12 +12922,12 @@ test "ordinary and untrusted engine addresses remain stable across route table g
         g_headless_instance = saved_instance;
         g_headless_mux_sock = saved_mux;
     }
-    const ordinary = headlessEngineForMode(.{}, false).?;
-    const untrusted = headlessEngineForMode(.{}, true).?;
+    const ordinary = headlessEngineForMode(.{}, .ordinary).?;
+    const untrusted = headlessEngineForMode(.{}, .untrusted).?;
     try std.testing.expect(ordinary != untrusted);
     _ = headlessEngineFor(.{ .kind = .tor, .endpoint = "127.0.0.1:9050" }).?;
-    try std.testing.expectEqual(ordinary, headlessEngineForMode(.{}, false).?);
-    try std.testing.expectEqual(untrusted, headlessEngineForMode(.{}, true).?);
+    try std.testing.expectEqual(ordinary, headlessEngineForMode(.{}, .ordinary).?);
+    try std.testing.expectEqual(untrusted, headlessEngineForMode(.{}, .untrusted).?);
     try std.testing.expect(!untrusted.brokerLaneAvailable());
     try std.testing.expect(untrusted.profileStorePath() == null);
 }
@@ -12827,11 +12956,11 @@ test "web_untrusted is a build fact, and lifecycle facts never come from the unt
     try std.testing.expectEqual(@as(?bool, linux), restrictedCapability(.untrusted_web));
     // The untrusted engine sits FIRST in the table, where a fallback to
     // `g_engines[0]` would read it.
-    const untrusted = headlessEngineForMode(.{}, true).?;
+    const untrusted = headlessEngineForMode(.{}, .untrusted).?;
     untrusted.owner = .self_spawned;
     untrusted.state = .ready;
     untrusted.private_dir = try gpa.dupe(u8, "/run/user/0/sketerm/u/0000000000000000");
-    const ordinary = headlessEngineForMode(.{}, false).?;
+    const ordinary = headlessEngineForMode(.{}, .ordinary).?;
     ordinary.state = .ready;
     try std.testing.expectEqual(@as(?bool, linux), restrictedCapability(.untrusted_web));
     var buf: [256]u8 = undefined;

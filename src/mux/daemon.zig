@@ -74,6 +74,7 @@ const wallMs = @import("../util/clock.zig").wallMs;
 /// (never as a client-vs-daemon timestamp diff) so a remote client whose
 /// clock differs still sees the right age.
 const nowMs = @import("../util/clock.zig").nowMs;
+const publicdial = @import("../util/publicdial.zig");
 const Backoff = @import("../util/backoff.zig").Backoff;
 
 /// The working directory of a session's child via `/proc/<pid>/cwd`. The
@@ -6637,7 +6638,49 @@ pub const Daemon = struct {
         try t.expectEqual(@as(usize, 1), d.channels.items.len);
     }
 
-    const StreamReq = struct { req: u32 = 0, host: []const u8 = "", port: u16 = 0 };
+    test "a public stream never connects to this host or a private network" {
+        const t = std.testing;
+        const lfd = platform.socketCloexec(c.AF_INET, c.SOCK_STREAM, 0);
+        try t.expect(lfd >= 0);
+        defer _ = c.close(lfd);
+        var sa = std.mem.zeroes(c.struct_sockaddr_in);
+        sa.sin_family = c.AF_INET;
+        sa.sin_addr.s_addr = std.mem.nativeToBig(u32, c.INADDR_LOOPBACK);
+        var len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+        try t.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), len));
+        try t.expectEqual(@as(c_int, 0), c.listen(lfd, 4));
+        try t.expectEqual(@as(c_int, 0), c.getsockname(lfd, @ptrCast(&sa), &len));
+        const port = std.mem.bigToNative(u16, sa.sin_port);
+
+        const a = t.allocator;
+        var empty: [0]u8 = .{};
+        var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
+        defer {
+            for (d.channels.items) |ch| ch.deinit();
+            d.channels.deinit(a);
+        }
+        var cl = Client{ .allocator = a, .fd = -1 };
+        defer cl.rbuf.deinit(a);
+        defer cl.wbuf.deinit(a);
+        defer cl.audio_wbuf.deinit(a);
+        var req_buf: [96]u8 = undefined;
+        for ([_][]const u8{ "127.0.0.1", "localhost" }) |host| {
+            cl.wbuf.clearRetainingCapacity();
+            d.handleStream(&cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":7,\"host\":\"{s}\",\"port\":{d},\"public\":true}}", .{ host, port }));
+            const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(wire.FrameType.stream_reply, reply.frame.ftype);
+            try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"why\":\"" ++ wire.STREAM_NOT_PUBLIC ++ "\"") != null);
+            try t.expectEqual(@as(usize, 0), d.channels.items.len);
+        }
+        var pfd = c.struct_pollfd{ .fd = lfd, .events = c.POLLIN, .revents = 0 };
+        try t.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 50));
+        // The same request without `public` goes through, as before.
+        d.handleStream(&cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":8,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
+        try t.expectEqual(@as(usize, 1), d.channels.items.len);
+        try t.expect(c.poll(&pfd, 1, 2_000) > 0);
+    }
+
+    const StreamReq = struct { req: u32 = 0, host: []const u8 = "", port: u16 = 0, public: bool = false };
 
     /// Open a TCP stream to an ARBITRARY host:port FROM this daemon's
     /// host, resolving the hostname HERE (remote DNS). This is the
@@ -6685,10 +6728,21 @@ pub const Daemon = struct {
         }
         defer c.freeaddrinfo(res);
 
-        // Try each resolved address until a nonblocking connect starts.
+        // Try each resolved address until a nonblocking connect starts. A
+        // public stream skips what is not public: the socket goes to the
+        // very address judged here, so nothing is looked up twice.
+        var own = if (req.public) publicdial.Own.read() else publicdial.Own{};
+        defer own.deinit();
+        var judged_out = false;
+        var tried = false;
         var fd: c_int = -1;
         var ai: ?*c.struct_addrinfo = res;
         while (ai) |a| : (ai = a.ai_next) {
+            if (req.public and !own.allows(@ptrCast(@alignCast(a.ai_addr)))) {
+                judged_out = true;
+                continue;
+            }
+            tried = true;
             const s = @import("../util/platform.zig").socketCloexec(a.ai_family, a.ai_socktype, a.ai_protocol);
             if (s < 0) continue;
             const fl = c.fcntl(s, c.F_GETFL);
@@ -6699,6 +6753,10 @@ pub const Daemon = struct {
                 break;
             }
             _ = c.close(s);
+        }
+        if (fd < 0 and judged_out and !tried) {
+            cl.queueJson(.stream_reply, .{ .req = req.req, .ok = false, .why = wire.STREAM_NOT_PUBLIC, .@"error" = "the name has no public address" });
+            return;
         }
         if (fd < 0) {
             cl.queueJson(.stream_reply, .{ .req = req.req, .ok = false, .@"error" = "connect failed" });

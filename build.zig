@@ -1636,6 +1636,10 @@ fn addCef(
         b.step("smoke-web-untrusted", "Run the full restricted-browser Python suite against fresh helper/MCP artifacts (Linux)")
     else
         null;
+    const smoke_public_step = if (target.result.os.tag == .linux)
+        b.step("smoke-web-public", "Check policy.public_subresources end to end against public and private addresses in network namespaces (Linux)")
+    else
+        null;
     if (target.result.os.tag == .linux) {
         const rig = b.addSystemCommand(&.{"python3"});
         rig.addFileArg(b.path("dist/test-web-untrusted.py"));
@@ -1724,6 +1728,7 @@ fn addCef(
         bench_wreq_step.dependOn(&missing.step);
         if (native_untrusted_step) |step| step.dependOn(&missing.step);
         if (smoke_untrusted_step) |step| step.dependOn(&missing.step);
+        if (smoke_public_step) |step| step.dependOn(&missing.step);
         return;
     }
 
@@ -1923,6 +1928,16 @@ fn addCef(
         acks.has_side_effects = true;
         acks.step.dependOn(&smoke.step);
         step.dependOn(&acks.step);
+    }
+
+    if (smoke_public_step) |step| {
+        const smoke = b.addSystemCommand(&.{ "python3", "-B" });
+        smoke.addFileArg(b.path("dist/test-web-public.py"));
+        dev_bins.drive(smoke, &.{ dev_bins.mcp, dev_bins.mux });
+        smoke.addArg("--helper");
+        smoke.addArtifactArg(web_exe);
+        smoke.has_side_effects = true;
+        step.dependOn(&smoke.step);
     }
 
     // macOS: the bare executable in `zig-out/bin/` CANNOT RUN. Chromium

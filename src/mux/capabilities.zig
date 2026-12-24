@@ -65,6 +65,11 @@ pub const Flag = enum {
     /// generic `.err` cannot be matched to one of several pending
     /// CONNECTs.
     stream_open,
+    /// `stream_open` honors `public`: the daemon connects to public
+    /// addresses only and says `why` it refused. An older daemon ignores
+    /// the field and connects anywhere, so a client that needs the check
+    /// refuses instead of asking.
+    stream_open_public,
     /// The daemon answers `web_helper_open`: it spawns a browser
     /// helper on ITS host and bridges its socket as a byte channel.
     /// Absent = remote browsing on that host gets a described "daemon

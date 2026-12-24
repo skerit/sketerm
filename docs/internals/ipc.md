@@ -1062,8 +1062,18 @@ applies; it is in-memory BY DESIGN (`durable:false`) — persisting it in `profi
 let the store's corrupt-rebuild path silently loosen a profile. `block_ads` is sugar over the
 existing per-view `intercept_set` shield switch. Documented limitations (measured, in
 `docs/internals/web.md`): slot-less traffic (service workers, the favicon fetcher's browserless
-probe) is unpoliced, private-address refusal is literal-only, and `max_bytes` stops the NEXT
-request after the crossing response completes.
+probe) and WebSockets are unpoliced, private-address refusal is literal-only, and `max_bytes`
+stops the NEXT request after the crossing response completes.
+
+`public_subresources` (files from any public host) selects a helper of its own by
+`Engine.Mode.of(policy, route)`, keyed beside the route's slug: `public_only` on `direct` and
+`via:`, where sketerm resolves the names and can check every address, `ordinary` on `tor` and
+`proxy:`, where nobody here can and `web_policy`'s `address_check` says `checked:false`. An
+ordinary view never opens in a public-only engine nor the other way round
+(`error.PublicModeConflict`). On `via:` the open WAITS for the bridge to reach the far daemon
+(`Egress.awaitReached`): a daemon without `stream_open_public` would ignore the field and
+connect anywhere, so the open is refused before a helper starts, and the bridge refuses each
+CONNECT again on its own.
 
 ## MCP response-body capture (headless only)
 

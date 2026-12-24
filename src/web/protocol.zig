@@ -106,6 +106,12 @@ pub const CAP_NET_POLICY_ACK = "net-policy-ack";
 /// Exact HTTPS navigation/iframe rules, loopback refusal and background-network
 /// blocking carried by the optional NetPolicySet.navigation_guard tail.
 pub const CAP_NAVIGATION_GUARD = "navigation-guard";
+/// The helper knows `NetPolicySet.flag_public_sub`: a page's own files may come from any public host.
+pub const CAP_PUBLIC_SUBRESOURCES = "public-subresources";
+/// THIS helper checks the address of every connection it makes (`--public-only`, `web/publicproxy.zig`), and
+/// answers `net_policy_req` with `ev_public_egress` too. Without it a public view opens only on a route whose
+/// proxy resolves the names, and no client may say that addresses are checked.
+pub const CAP_PUBLIC_EGRESS = "public-egress";
 /// `intercept_log` and `net_log` carry a trailing `NetDetail` block: per
 /// entry the response content type and status text, the net error a load
 /// ended with, whether the hop ended in a server redirect, and the seq of
@@ -632,6 +638,8 @@ pub const Cap = enum {
     view_flags,
     navigation_guard,
     motion_replay,
+    public_subresources,
+    public_egress,
     view_screen,
     motion_drift,
     view_screen_early,
@@ -932,6 +940,8 @@ pub const Tag = enum(u8) {
     /// A request this helper withholds (an untrusted helper's dropped
     /// capabilities); always answered, never silently ignored.
     ev_request_refused = 0x94,
+    /// Capability "public-egress" (see CAP_PUBLIC_EGRESS).
+    ev_public_egress = 0x95,
     sem_eval = 0xA0,
     sem_eval_result = 0xA1,
     devtools_show = 0xA2,
@@ -3669,7 +3679,10 @@ pub fn netErrorName(buf: []u8, code: i32) []const u8 {
         -102 => "CONNECTION_REFUSED",
         -105 => "NAME_NOT_RESOLVED",
         -106 => "INTERNET_DISCONNECTED",
+        -109 => "ADDRESS_UNREACHABLE",
         -118 => "CONNECTION_TIMED_OUT",
+        -120 => "SOCKS_CONNECTION_FAILED",
+        -121 => "SOCKS_CONNECTION_HOST_UNREACHABLE",
         -200 => "CERT_COMMON_NAME_INVALID",
         -201 => "CERT_DATE_INVALID",
         -202 => "CERT_AUTHORITY_INVALID",
@@ -3900,6 +3913,11 @@ pub const NetPolicySet = struct {
     pub const tag: Tag = .net_policy_set;
     pub const flag_allow_private: u32 = 1;
     pub const flag_untrusted: u32 = 2;
+    /// A page's own files may come from any public host; the top-level page still follows `allow_top`.
+    /// Refused unless this helper checks addresses (CAP_PUBLIC_EGRESS) or `flag_proxy_resolves` is set.
+    pub const flag_public_sub: u32 = 4;
+    /// The client knows that this helper's proxy resolves every name, so nobody here can check an address.
+    pub const flag_proxy_resolves: u32 = 8;
 
     view: u32,
     serial: u32,
@@ -4030,6 +4048,17 @@ pub const EvNetPolicy = struct {
         }
         return out;
     }
+};
+
+/// What a `--public-only` helper's own proxy let through and refused, over ALL its views and every lane, those
+/// no view can be named for included (service workers, WebSockets). Sent right before the `ev_net_policy` that
+/// answers a `net_policy_req`; `view` is that request's.
+pub const EvPublicEgress = struct {
+    pub const tag: Tag = .ev_public_egress;
+    view: u32,
+    connections: u32,
+    /// Refused because the address was not public.
+    refused: u32,
 };
 
 /// Pull reason-carrying log entries, exactly like `intercept_log_req`.

@@ -289,6 +289,8 @@ pub fn capabilitiesTool(arena: std.mem.Allocator, backend: Backend) ![]const u8 
     try res.fact("web_emulation", @import("mcp_web.zig").restrictedCapability(.web_emulation));
     try res.fact("web_screenshot_repaint", @import("mcp_web.zig").restrictedCapability(.frame_repaint));
     try res.fact("web_hide_scrollbars", @import("mcp_web.zig").adapterCapability(.hide_scrollbars));
+    try res.fact("web_public_subresources", @import("mcp_web.zig").publicSubresourcesSupported());
+    try res.fact("web_address_checked_routes", @import("mcp_web.zig").addressCheckedRouteWords());
     try res.fact("web_untrusted_mode", @import("mcp_web.zig").untrustedMode());
     try res.fact("web_review", .{ .inspection = true, .checkpoints = true, .evidence_export = true, .requires_helper_capability = "review", .gui_console = false });
     try res.fact("web_diagnostics", .{ .direct_capture = true, .broker_capture = "requires engine_open diagnostics capability", .gui_capture = false, .retention = "last attempt per route until next attempt or MCP shutdown" });
@@ -463,6 +465,7 @@ pub fn capabilitiesTool(arena: std.mem.Allocator, backend: Backend) ![]const u8 
         try res.fact("web_upload", @import("mcp_web.zig").uploadCapability());
         try verdicts.add(arena, if (gui_web) "input/frames (headless only)" else "input/frames", web_ok and !gui_web);
         try verdicts.add(arena, "untrusted views", @import("mcp_web.zig").restrictedCapability(.untrusted_web));
+        try verdicts.add(arena, "public subresources", @import("mcp_web.zig").publicSubresourcesSupported());
         try verdicts.add(arena, "policy acks", @import("mcp_web.zig").restrictedCapability(.net_policy_ack));
         try verdicts.add(arena, "navigation guard", @import("mcp_web.zig").restrictedCapability(.navigation_guard));
         try verdicts.add(arena, "emulation", @import("mcp_web.zig").restrictedCapability(.web_emulation));

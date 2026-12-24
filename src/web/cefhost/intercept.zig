@@ -15,6 +15,7 @@ const filter = @import("../filter.zig");
 const filtersub = @import("../filtersub.zig");
 const netpolicy = @import("../netpolicy.zig");
 const urlhost = @import("../urlhost.zig");
+const publicproxy = @import("../publicproxy.zig");
 const capture = @import("../capture.zig");
 const nowMs = @import("../../util/clock.zig").nowMs;
 const pathz = @import("../../util/pathz.zig");
@@ -246,7 +247,7 @@ pub fn netPolicySet(self: *Host, req: proto.NetPolicySet) void {
     g_int.acquire();
     const failed = s.pc.exhausted == .policy_refused;
     g_int.release();
-    if (!validPolicySet(req) or failed) {
+    if (!validPolicySet(req) or !canServePublic(self, req.flags) or failed) {
         rejectPolicy(self, s, req.serial);
         return;
     }
@@ -528,13 +529,26 @@ test "destroy before browser creation releases installed and rejected policy slo
     }
 }
 
+/// "Any public host" is served only where the addresses have a judge: this
+/// helper's own proxy, or one the client says resolves every name itself.
+fn canServePublic(self: *const Host, flags: u32) bool {
+    if (flags & proto.NetPolicySet.flag_public_sub == 0) return true;
+    if (flags & proto.NetPolicySet.flag_proxy_resolves == 0) return host_mod.public_proxy != null;
+    return host_mod.public_proxy == null and self.instance_proxy.len != 0;
+}
+
 fn validPolicySet(req: proto.NetPolicySet) bool {
     const schemes: u16 = (1 << reflect.fields(netpolicy.Scheme).len) - 1;
     const types: u16 = filter.RType.all_mask;
-    if (req.flags & ~(proto.NetPolicySet.flag_allow_private | proto.NetPolicySet.flag_untrusted) != 0 or
+    const P = proto.NetPolicySet;
+    if (req.flags & ~(P.flag_allow_private | P.flag_untrusted | P.flag_public_sub | P.flag_proxy_resolves) != 0 or
         req.allow_schemes & ~schemes != 0 or req.block_types & ~types != 0 or
         req.allow_top.len > netpolicy.MAX_HOSTS or req.allow_sub.len > netpolicy.MAX_HOSTS) return false;
-    if (req.flags & proto.NetPolicySet.flag_untrusted != 0 and req.allow_schemes & ~netpolicy.default_schemes != 0) return false;
+    if (req.flags & P.flag_untrusted != 0 and req.allow_schemes & ~netpolicy.default_schemes != 0) return false;
+    // Each of these would take back or replace what "any public host" says.
+    if (req.flags & P.flag_public_sub != 0 and
+        (req.flags & (P.flag_untrusted | P.flag_allow_private) != 0 or req.navigation_guard.len != 0)) return false;
+    if (req.flags & P.flag_proxy_resolves != 0 and req.flags & P.flag_public_sub == 0) return false;
     for ([_][]const []const u8{ req.allow_top, req.allow_sub }) |hosts| {
         for (hosts) |host| if (!netpolicy.validHostEntry(host)) return false;
     }
@@ -663,6 +677,10 @@ test "untrusted broker limits mirrored for the MCP server match the header" {
 }
 
 pub fn netPolicyStatus(self: *Host, req: proto.NetPolicyReq) void {
+    if (host_mod.public_proxy) |p| {
+        const totals = p.ledger.totals();
+        self.post(proto.EvPublicEgress{ .view = req.view, .connections = totals.connections, .refused = totals.not_public });
+    }
     var ev = netPolicyFrame(req.view);
     if (req.serial != 0) ev.serial = req.serial;
     self.post(ev);
@@ -2028,7 +2046,8 @@ pub fn popupPolicySnapshot(gpa: std.mem.Allocator, view: u32) !PopupPolicy {
         .view = view,
         .serial = p.serial,
         .flags = (if (p.allow_private) proto.NetPolicySet.flag_allow_private else @as(u32, 0)) |
-            (if (p.untrusted) proto.NetPolicySet.flag_untrusted else @as(u32, 0)),
+            (if (p.untrusted) proto.NetPolicySet.flag_untrusted else @as(u32, 0)) |
+            (if (p.public_sub) proto.NetPolicySet.flag_public_sub else @as(u32, 0)),
         .block_types = p.block_types,
         .allow_schemes = p.allow_schemes,
         .max_requests = p.max_requests,
@@ -3107,11 +3126,31 @@ pub fn onResourceLoadComplete(
         e.done = true;
         e.setResponse(status, mime, stext);
         e.err = err;
+        if (egressFailure(e.url[0..e.url_len], err, e.start_ms)) |why| {
+            if (why == .not_public) {
+                // As a refusal of the gate reads: a reason and no error.
+                e.blocked = true;
+                e.err = 0;
+                e.reason = @intFromEnum(proto.NetReason.resolved_private_address);
+                s.blocked +%= 1;
+                netpolicy.count(&s.pc, .resolved_private_address);
+            } else e.err = why.netError();
+        }
         e.size = @intCast(std.math.clamp(received, 0, std.math.maxInt(u32)));
         e.dur_ms = @intCast(std.math.clamp(now - e.start_ms, 0, std.math.maxInt(u32)));
         s.dirty = true;
         return;
     }
+}
+
+/// Why this helper's own proxy opened no connection for `url` since `since_ms`, when a load of it ended with the
+/// net error `code`; null when the proxy is not to blame. Any thread, `g_int` held or not: the ledger has a lock
+/// of its own and takes no other.
+pub fn egressFailure(url: []const u8, code: i32, since_ms: i64) ?publicproxy.Verdict {
+    if (code != cef.ERR_SOCKS_CONNECTION_FAILED and code != cef.ERR_SOCKS_CONNECTION_HOST_UNREACHABLE) return null;
+    const p = host_mod.public_proxy orelse return null;
+    const port = urlhost.portOf(url) orelse return null;
+    return p.ledger.failure(filter.hostOf(url), port, since_ms);
 }
 
 /// IO THREAD. Tell the view's capture, if any, that `req_id` finished.

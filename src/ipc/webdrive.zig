@@ -129,6 +129,10 @@ const SPAWN_LOCK_WAIT_MS: i64 = 30_000;
 /// CEF usually takes a few hundred ms.
 const GRACEFUL_EXIT_MS: u32 = 4_000;
 
+/// How long an open that needs the via host to check addresses waits to
+/// hear whether it can.
+const VIA_REACH_MS: i64 = 15_000;
+
 /// After the graceful window, how long an untrusted cleanup owner gets to
 /// SIGKILL its descendants and delete the private root once its lifetime
 /// fence closes and it is sent SIGTERM; past it the owner itself is
@@ -742,6 +746,9 @@ pub const ProfileError = error{
 pub const NetPolicy = struct {
     navigation_guard: ?[]const u8 = null,
     untrusted: bool = false,
+    /// Files of the page from any public host (`Engine.public_only` checks
+    /// the addresses, where they can be).
+    public_subresources: bool = false,
     allow_top: []const []const u8 = &.{},
     allow_sub: []const []const u8 = &.{},
     block_types: u16 = 0,
@@ -773,6 +780,7 @@ pub const NetPolicy = struct {
 pub const NetPolicyPatch = struct {
     navigation_guard: ?[]const u8 = null,
     untrusted: ?bool = null,
+    public_subresources: ?bool = null,
     allow_top: ?[]const []const u8 = null,
     allow_sub: ?[]const []const u8 = null,
     block_types: ?u16 = null,
@@ -1228,6 +1236,12 @@ pub const Engine = struct {
     /// Fixed when the engine is created: an engine never switches modes,
     /// so an ordinary helper can never be reused for untrusted content.
     untrusted: bool = false,
+    /// The helper reaches public addresses only (`--public-only`), checked
+    /// per connection; fixed at creation like `untrusted`. Only on a route
+    /// that can check (`webroute.Kind.addressesCheckable`).
+    public_only: bool = false,
+    /// `ev_public_egress`, over every view of this helper.
+    public_egress: ?proto.EvPublicEgress = null,
     /// This launch's private root, `<runtime>/sketerm/untrusted/<random>`;
     /// fresh per launch, so a leftover root never blocks the next one.
     private_dir: ?[]u8 = null,
@@ -1395,6 +1409,24 @@ pub const Engine = struct {
         return self.diagnostic.report();
     }
 
+    /// What a helper was started to serve. Views of two modes never share one.
+    pub const Mode = enum {
+        ordinary,
+        untrusted,
+        public_only,
+
+        /// The mode a view with `policy` needs on a route of `kind`.
+        pub fn of(policy: ?*const NetPolicy, kind: webroute.Kind) Mode {
+            const p = policy orelse return .ordinary;
+            if (p.untrusted) return .untrusted;
+            return if (p.public_subresources and kind.addressesCheckable()) .public_only else .ordinary;
+        }
+    };
+
+    pub fn mode(self: *const Engine) Mode {
+        return if (self.untrusted) .untrusted else if (self.public_only) .public_only else .ordinary;
+    }
+
     /// `route` selects the instance this engine IS; an invalid spec is
     /// refused rather than downgraded, because a route whose proxy is
     /// missing configures no proxy at all (see `webroute.Spec.valid`).
@@ -1453,11 +1485,13 @@ pub const Engine = struct {
             const dir = self.private_dir orelse return null;
             return std.fmt.bufPrintSentinel(buf, "{s}/web{s}", .{ dir, ext }, 0) catch null;
         }
+        // No slug holds a dot, so this names no other route's instance.
+        const public = if (self.public_only) ".public" else "";
         if (self.route_kind == .direct)
-            return std.fmt.bufPrintSentinel(buf, "{s}/web{s}", .{ self.dir, ext }, 0) catch null;
+            return std.fmt.bufPrintSentinel(buf, "{s}/web{s}{s}", .{ self.dir, public, ext }, 0) catch null;
         var slug_buf: [64]u8 = undefined;
         const slug = self.routeSpec().slug(&slug_buf) orelse return null;
-        return std.fmt.bufPrintSentinel(buf, "{s}/web-{s}{s}", .{ self.dir, slug, ext }, 0) catch null;
+        return std.fmt.bufPrintSentinel(buf, "{s}/web-{s}{s}{s}", .{ self.dir, slug, public, ext }, 0) catch null;
     }
 
     /// Kill and reap the helper; safe to call from a signal-driven
@@ -1551,8 +1585,7 @@ pub const Engine = struct {
         if (self.route_refused) |r| self.gpa.free(r);
         self.route_refused = null;
         // After the helper: it was the bridge's only client.
-        if (self.egress) |eg| eg.close();
-        self.egress = null;
+        self.dropEgress();
         var pit = self.profile_policy.iterator();
         while (pit.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
@@ -1616,6 +1649,10 @@ pub const Engine = struct {
         }
         if (self.store_tried) return;
         self.store_tried = true;
+        if (self.public_only) {
+            self.setStoreReason("a browser for policy.public_subresources serves only throwaway identities and has no durable profile store", false);
+            return;
+        }
         // A ROUTED engine keeps a store of its own, keyed by the route's
         // slug: the root IS its `--cache-dir`, and no other CEF process
         // may share that. The broker's store is the instance's DIRECT
@@ -1987,6 +2024,7 @@ pub const Engine = struct {
         // id and lands in the SAME jar; ephemeral ones are simply gone.
         self.clearContexts();
         self.caps = .empty;
+        self.public_egress = null;
         self.motion.state = .none;
         // A download in flight died with the helper. Failing it here is
         // what turns a lost helper into an ANSWER for whoever is
@@ -2062,7 +2100,7 @@ pub const Engine = struct {
         // A routed engine never takes this lane: the broker's engine is
         // the instance's DIRECT one (its own socket, no `--proxy`), so
         // adopting it for a route would browse direct under a route.
-        if (self.remote != null and self.route_kind == .direct and brokerEngineWanted()) {
+        if (self.remote != null and self.route_kind == .direct and !self.public_only and brokerEngineWanted()) {
             if (self.brokerEngine(sock)) return true;
             // A diagnostic-capable broker accepted ownership of the launch.
             // Preserve its failure, and never race a second CEF process on its
@@ -2291,7 +2329,7 @@ pub const Engine = struct {
     /// not set). Answers `capabilities` before any view exists; once an
     /// engine is up, `owner` is the fact.
     pub fn brokerLaneAvailable(self: *Engine) bool {
-        if (self.untrusted) return false;
+        if (self.untrusted or self.public_only) return false;
         if (self.route_kind != .direct) return false;
         if (!brokerEngineWanted()) return false;
         self.openStore();
@@ -2313,13 +2351,25 @@ pub const Engine = struct {
         // SOCKS5 -> mux bridge here, so its port is in the argv.
         var proxy_z: [512:0]u8 = undefined;
         var proxy_buf: [512]u8 = undefined;
-        const proxy_url = socksbridge.routeProxy(self.gpa, self.routeSpec(), &self.egress, mux_cli.muxConnect, &proxy_buf) catch
+        const proxy_url = socksbridge.routeProxy(self.gpa, self.routeSpec(), self.public_only, &self.egress, mux_cli.muxConnect, &proxy_buf) catch
             return self.failStart("could not start this route's egress bridge (the via host's daemon is unreachable, or the loopback listener would not bind); nothing was opened directly instead");
         const proxy: ?[*:0]const u8 = if (proxy_url) |url|
             (std.fmt.bufPrintSentinel(&proxy_z, "{s}", .{url}, 0) catch
                 return self.failStart("the route's proxy url is too long")).ptr
         else
             null;
+        if (self.public_only and self.route_kind == .mux) switch (self.egress.?.awaitReached(VIA_REACH_MS)) {
+            .checks => {},
+            // The bridge goes, so the next open asks the host again.
+            .unchecked => {
+                self.dropEgress();
+                return self.failStart("the via host's sketerm-mux is too old to check addresses for policy.public_subresources (its welcome lacks stream_open_public); nothing was opened unchecked instead");
+            },
+            .connecting, .unreachable_host => {
+                self.dropEgress();
+                return self.failStart("the via host's sketerm-mux could not be reached, so nobody could check addresses for policy.public_subresources; nothing was opened");
+            },
+        };
 
         self.diagnostic.deinit();
         self.diagnostic = diagnostic.Capture.init() catch
@@ -2380,7 +2430,7 @@ pub const Engine = struct {
             return self.failStart("could not prepare the browser helper's environment");
         };
         defer child_env.deinit();
-        var argv: [14:null]?[*:0]const u8 = @splat(null);
+        var argv: [15:null]?[*:0]const u8 = @splat(null);
         var argc: usize = 0;
         for ([_][*:0]const u8{ bin, "--socket", sock_z, "--cache-dir", cache_z, cefargs.no_extensions }) |arg| {
             argv[argc] = arg;
@@ -2400,6 +2450,10 @@ pub const Engine = struct {
                 argv[argc] = "--proxy-decides-addresses";
                 argc += 1;
             }
+        }
+        if (self.public_only) {
+            argv[argc] = "--public-only";
+            argc += 1;
         }
         const pid = c.fork();
         if (pid == 0) {
@@ -2500,6 +2554,11 @@ pub const Engine = struct {
     /// its LAST client (Phase 1's contract).
     fn adopt(self: *Engine, fd: c_int, owner: Owner) bool {
         return self.handshake(fd, owner);
+    }
+
+    fn dropEgress(self: *Engine) void {
+        if (self.egress) |eg| eg.close();
+        self.egress = null;
     }
 
     fn failStart(self: *Engine, reason: []const u8) bool {
@@ -2669,9 +2728,19 @@ pub const Engine = struct {
             // flipped, whatever state it is in.
             if (!self.untrusted) return error.UntrustedModeConflict;
         } else if (self.untrusted) return error.UntrustedRestrictions;
+        const wants_public = if (policy) |p| p.public_subresources else false;
+        if (wants_public) {
+            const p = policy.?;
+            if (spec != .ephemeral or p.untrusted or p.allow_private or p.navigation_guard != null or self.route_kind == .remote_browser)
+                return error.PublicRestrictions;
+        }
+        // Checked where it can be checked, and never opened unchecked there.
+        if (self.public_only != (wants_public and self.route_kind.addressesCheckable())) return error.PublicModeConflict;
         if (!self.ensure()) return error.Unavailable;
         errdefer if (self.untrusted and self.views.items.len == 0) self.stopUntrusted();
         if (wants_untrusted and !self.has(.untrusted_web)) return error.UntrustedUnsupported;
+        if (wants_public and (!self.has(.public_subresources) or !self.has(.net_policy_ack))) return error.PublicUnsupported;
+        if (self.public_only and !self.has(.public_egress)) return error.PublicUnsupported;
         if (emulation.hide_scrollbars and !self.has(.hide_scrollbars)) return error.ScrollbarsUnsupported;
         if (emulation.present() and !self.has(.web_emulation)) return error.EmulationUnsupported;
         if (emulation.cpu_throttle != null and !self.has(.web_perf)) return error.PerfUnsupported;
@@ -2760,7 +2829,7 @@ pub const Engine = struct {
             const serial = self.mintPolicySerial();
             v.pol_serial = serial;
             v.pol_wait_serial = if (self.has(.net_policy_ack)) serial else 0;
-            self.send(policyFrame(new_id, serial, p)) catch return error.Unavailable;
+            self.send(self.policyFrame(new_id, serial, p)) catch return error.Unavailable;
             if (self.has(.net_policy_ack)) {
                 const ev = try self.awaitPolicyReply(new_id, serial, SEND_TIMEOUT_MS);
                 if (ev.active != 1) return error.PolicyRefused;
@@ -2869,6 +2938,7 @@ pub const Engine = struct {
                 if (inherited.view != ev.popup_view or inherited.serial == 0) return error.InvalidPopupPolicy;
                 v.pol = try dupePolicy(self.gpa, .{
                     .untrusted = inherited.flags & proto.NetPolicySet.flag_untrusted != 0,
+                    .public_subresources = inherited.flags & proto.NetPolicySet.flag_public_sub != 0,
                     .allow_top = inherited.allow_top,
                     .allow_sub = inherited.allow_sub,
                     .allow_private = inherited.flags & proto.NetPolicySet.flag_allow_private != 0,
@@ -2980,12 +3050,16 @@ pub const Engine = struct {
         };
     }
 
-    fn policyFrame(view_id: u32, serial: u32, p: *const NetPolicy) proto.NetPolicySet {
+    fn policyFrame(self: *const Engine, view_id: u32, serial: u32, p: *const NetPolicy) proto.NetPolicySet {
+        const F = proto.NetPolicySet;
+        const none: u32 = 0;
         return .{
             .view = view_id,
             .serial = serial,
-            .flags = (if (p.allow_private) proto.NetPolicySet.flag_allow_private else @as(u32, 0)) |
-                (if (p.untrusted) proto.NetPolicySet.flag_untrusted else @as(u32, 0)),
+            .flags = (if (p.allow_private) F.flag_allow_private else none) |
+                (if (p.untrusted) F.flag_untrusted else none) |
+                (if (p.public_subresources) F.flag_public_sub else none) |
+                (if (p.public_subresources and !self.public_only) F.flag_proxy_resolves else none),
             .block_types = p.block_types,
             .allow_schemes = p.allow_schemes,
             .max_requests = p.max_requests,
@@ -3229,6 +3303,7 @@ pub const Engine = struct {
     /// store's corrupt-rebuild path silently loosen a profile.
     pub fn setProfilePolicy(self: *Engine, name: []const u8, p: *const NetPolicy) !void {
         if (p.untrusted or self.untrusted) return error.UntrustedRestrictions;
+        if (p.public_subresources) return error.PublicRestrictions;
         const owned = try dupePolicy(self.gpa, p.*);
         errdefer {
             var tmp = owned;
@@ -3302,7 +3377,23 @@ pub const Engine = struct {
             if (want & ~old.allow_schemes != 0) report.ign("allow_schemes");
         }
         try self.tightenHosts(old.allow_top, incoming.allow_top, &next.allow_top, &report, "allow_hosts", next.allow_schemes);
-        try self.tightenHosts(old.allow_sub, incoming.allow_sub, &next.allow_sub, &report, "allow_subresource_hosts", next.allow_schemes);
+        if (old.public_subresources) {
+            // Any list is narrower than every public host.
+            if (incoming.allow_sub) |want| {
+                freeHostList(self.gpa, next.allow_sub);
+                next.allow_sub = &.{};
+                next.allow_sub = try dupeHostList(self.gpa, want);
+                report.tight("allow_subresource_hosts");
+            }
+        } else try self.tightenHosts(old.allow_sub, incoming.allow_sub, &next.allow_sub, &report, "allow_subresource_hosts", next.allow_schemes);
+        if (incoming.public_subresources) |want| {
+            if (old.public_subresources and !want) {
+                next.public_subresources = false;
+                report.tight("public_subresources");
+            } else if (!old.public_subresources and want) {
+                report.ign("public_subresources");
+            }
+        }
         if (incoming.allow_private) |want| {
             if (old.allow_private and !want) {
                 next.allow_private = false;
@@ -3332,7 +3423,7 @@ pub const Engine = struct {
         v.pol_reply = null;
         v.pol_wait_serial = serial;
         errdefer self.closeView(view_id);
-        self.send(policyFrame(view_id, serial, &next)) catch return error.Unavailable;
+        self.send(self.policyFrame(view_id, serial, &next)) catch return error.Unavailable;
         const ev = try self.awaitPolicyReply(view_id, serial, SEND_TIMEOUT_MS);
         if (ev.active != 1) return error.PolicyRefused;
         if (incoming.block_ads == true)
@@ -5138,6 +5229,7 @@ pub const Engine = struct {
                 if (v.cap_body) |old| self.gpa.free(old);
                 v.cap_body = copy;
             },
+            .ev_public_egress => self.public_egress = proto.decode(proto.EvPublicEgress, frame.payload) catch return,
             .ev_net_policy => {
                 const ev = proto.decode(proto.EvNetPolicy, frame.payload) catch return;
                 const v = self.findView(ev.view) orelse return;
@@ -5592,7 +5684,7 @@ const Pair = struct {
         var helper = PolicyPeer{ .peer = self.peer, .serial = self.eng.next_policy_serial };
         const thread = try std.Thread.spawn(.{}, PolicyPeer.run, .{&helper});
         defer thread.join();
-        return self.eng.openViewIn("https://site.example/", 800, 600, if (pol.untrusted) .ephemeral else .default, pol);
+        return self.eng.openViewIn("https://site.example/", 800, 600, if (pol.untrusted or pol.public_subresources) .ephemeral else .default, pol);
     }
 };
 
@@ -6331,7 +6423,7 @@ test "popup policy adoption uses its snapshot across opener replacement and supp
     const inherited_serial = opener.pol_serial;
     var snapshot: std.ArrayList(u8) = .empty;
     defer snapshot.deinit(t.allocator);
-    try proto.encodePayload(t.allocator, &snapshot, Engine.policyFrame(popup_id, inherited_serial, &opener.pol.?));
+    try proto.encodePayload(t.allocator, &snapshot, pair.eng.policyFrame(popup_id, inherited_serial, &opener.pol.?));
     // The helper already cloned this policy, but its announcement is
     // still in transit when the opener's replacement is acknowledged.
     freePolicy(t.allocator, &opener.pol.?);
@@ -7446,7 +7538,9 @@ test "NetPolicyPatch.effective carries every said field, checked field by field"
     // Every value differs from NetPolicy's default, so a field that
     // effective() failed to copy would read back as the default.
     const full = NetPolicyPatch{
+        .navigation_guard = "{}",
         .untrusted = true,
+        .public_subresources = true,
         .allow_top = &.{"a.example"},
         .allow_sub = &.{"b.example"},
         .block_types = netpolicy.typeBit("image").?,
@@ -7668,6 +7762,85 @@ test "view_screen goes to a view-screen helper after the create, before the show
     bytes = pair.drain(&buf);
     try t.expectEqualSlices(proto.Tag, &.{ .view_screen, .view_create_url, .view_show }, tagsOf(bytes, &tags));
     try t.expectEqual(early.id, frameOf(proto.ViewScreen, bytes).?.view);
+}
+
+test "files from any public host open only where the addresses are checked, or said not to be" {
+    const t = std.testing;
+    var pair = try Pair.init(t.allocator);
+    defer pair.deinit();
+    pair.eng.caps.insert(.net_policy);
+    pair.eng.caps.insert(.net_policy_ack);
+    const policy = NetPolicy{ .public_subresources = true, .allow_top = &.{"site.example"} };
+    var buf: [16384]u8 = undefined;
+
+    // What it cannot be combined with, before the engine is even asked.
+    try t.expectError(error.PublicRestrictions, pair.eng.openViewIn("https://site.example/", 800, 600, .default, &policy));
+    var both = policy;
+    both.allow_private = true;
+    try t.expectError(error.PublicRestrictions, pair.eng.openViewIn("https://site.example/", 800, 600, .ephemeral, &both));
+    both = policy;
+    both.navigation_guard = "{}";
+    try t.expectError(error.PublicRestrictions, pair.eng.openViewIn("https://site.example/", 800, 600, .ephemeral, &both));
+    try t.expectError(error.PublicRestrictions, pair.eng.setProfilePolicy("work", &policy));
+
+    // An ordinary direct browser never serves it, and the checking one
+    // serves nothing else.
+    try t.expectEqual(Engine.Mode.public_only, Engine.Mode.of(&policy, .direct));
+    try t.expectEqual(Engine.Mode.public_only, Engine.Mode.of(&policy, .mux));
+    try t.expectEqual(Engine.Mode.ordinary, Engine.Mode.of(&policy, .tor));
+    try t.expectEqual(Engine.Mode.ordinary, Engine.Mode.of(&policy, .proxy));
+    try t.expectError(error.PublicModeConflict, pair.eng.openViewIn("https://site.example/", 800, 600, .ephemeral, &policy));
+    pair.eng.public_only = true;
+    try t.expectError(error.PublicModeConflict, pair.eng.openView("https://site.example/", 800, 600));
+
+    // A helper too old to check: nothing is opened, whatever half it has.
+    try t.expectError(error.PublicUnsupported, pair.eng.openViewIn("https://site.example/", 800, 600, .ephemeral, &policy));
+    pair.eng.caps.insert(.public_subresources);
+    try t.expectError(error.PublicUnsupported, pair.eng.openViewIn("https://site.example/", 800, 600, .ephemeral, &policy));
+    try t.expectEqual(@as(usize, 0), pair.drain(&buf).len);
+    try t.expectEqual(@as(usize, 0), pair.eng.views.items.len);
+
+    pair.eng.caps.insert(.public_egress);
+    const v = try pair.openPolicyAck(&policy);
+    try t.expectEqual(proto.NetPolicySet.flag_public_sub, pair.eng.policyFrame(v.id, 1, &v.pol.?).flags);
+    _ = pair.drain(&buf);
+
+    // On a route whose proxy resolves the names the helper is told so.
+    pair.eng.public_only = false;
+    try t.expectEqual(
+        proto.NetPolicySet.flag_public_sub | proto.NetPolicySet.flag_proxy_resolves,
+        pair.eng.policyFrame(v.id, 1, &v.pol.?).flags,
+    );
+    pair.eng.public_only = true;
+
+    // Given up for a list, then never taken back.
+    try pair.policyAck(v);
+    const off = try pair.eng.tightenViewPolicy(v.id, &.{ .public_subresources = false, .allow_sub = &.{"cdn.example"} });
+    try t.expectEqual(@as(usize, 2), off.n_tightened);
+    try t.expectEqual(@as(usize, 0), off.n_ignored);
+    try t.expect(!v.pol.?.public_subresources);
+    try t.expectEqualStrings("cdn.example", v.pol.?.allow_sub[0]);
+    _ = pair.drain(&buf);
+    const on = try pair.eng.tightenViewPolicy(v.id, &.{ .public_subresources = true });
+    try t.expectEqual(@as(usize, 0), on.n_tightened);
+    try t.expectEqualStrings("public_subresources", on.ignored[0]);
+
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(t.allocator);
+    try proto.encodePayload(t.allocator, &payload, proto.EvPublicEgress{ .view = v.id, .connections = 9, .refused = 2 });
+    pair.eng.dispatch(.{ .tag = .ev_public_egress, .payload = payload.items });
+    try t.expectEqual(@as(u32, 2), pair.eng.public_egress.?.refused);
+}
+
+test "a public-only browser has a socket and a cache of its own" {
+    const t = std.testing;
+    var eng = try Engine.init(t.allocator, "/tmp/x", null, null, .{});
+    defer eng.deinit();
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings("/tmp/x/web.sock", eng.routePathZ(&buf, ".sock").?);
+    eng.public_only = true;
+    try t.expectEqualStrings("/tmp/x/web.public.sock", eng.routePathZ(&buf, ".sock").?);
+    try t.expectEqualStrings("/tmp/x/web.public-cache", eng.routePathZ(&buf, "-cache").?);
 }
 
 test "untrusted opens never switch an ordinary helper or loosen a live policy" {

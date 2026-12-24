@@ -1639,6 +1639,36 @@ Facts that bound the design, each measured:
   connect-time one in `vendor/web_untrusted.c` range for range (a table
   test pins it); the C one is what untrusted mode enforces, on the actual
   socket address, plus this host's own interface addresses.
+- **`public_subresources` is enforced by a proxy, not by the gate**
+  (`publicproxy.zig`, helper argument `--public-only`). The gate says what
+  a page may ask for; it never sees an address, a service worker's request
+  or a WebSocket (measured: `on_before_resource_load` is not called for
+  `ws:`, nor for `data:`/`blob:` except as an iframe's document). So the
+  helper binds a loopback SOCKS5 listener before CEF starts and hands
+  itself to Chromium as the route's proxy, through the same
+  `appendRoute`/`routeMismatch` path as any other: what is measured there
+  about lanes holds here. Per connection it resolves, judges and connects
+  (`util/publicdial.zig`); with `--proxy`, which must be `socks5`, it
+  passes the name on instead, and the `via:` bridge asks its daemon for a
+  `public` stream.
+  - *Why in this process:* it knows what it refused before Chromium learns
+    that anything failed. Chromium reports every proxied failure as
+    `ERR_SOCKS_CONNECTION_FAILED`; `Ledger` turns that into
+    `resolved_private_address`, or into the net error a direct connection
+    would have had (`egressFailure`, used by the log and `onLoadError`).
+  - *Why a helper of its own:* the proxy belongs to the process (see "A
+    route is realized as a whole helper instance"), so ordinary views and
+    ones that need the check cannot share it (`Engine.Mode`,
+    `web.public.sock`).
+  - `NetPolicySet.flag_public_sub` is refused by a helper that is not
+    `--public-only`, unless the client sets `flag_proxy_resolves`, which
+    only a routed helper accepts: a client that mixes up its engines gets a
+    refusal, never an unchecked page.
+  - End to end: `dist/test-web-public.py` (`zig build smoke-web-public`),
+    three network namespaces with their own name server and a sniffer on
+    each LAN. Chromium's own Local Network Access check is off there: it
+    refuses some of the same requests on a direct connection, which would
+    make the control prove nothing.
 - The policy install is `net_policy_set` BEFORE the `view_create*`
   naming the view; the slot is found-or-created so the pre-create frame
   sticks — the same fix `intercept_set` needed for a pre-create shield

@@ -11,6 +11,7 @@
 const std = @import("std");
 const filter = @import("filter.zig");
 const proto = @import("protocol.zig");
+const publicaddr = @import("../util/publicaddr.zig");
 const urlhost = @import("urlhost.zig");
 
 /// Hosts an allow-list can carry. The MCP layer refuses more, loudly;
@@ -117,6 +118,10 @@ pub const Policy = struct {
     /// EXTRA hosts subresources may use; the effective subresource list
     /// is always the union with `allow_top`.
     allow_sub: []const []const u8 = &.{},
+    /// Everything but the top-level page may come from any public host.
+    /// WRITTEN private hosts are refused here on every route; what a name
+    /// resolves to is `publicproxy.zig`'s to judge.
+    public_sub: bool = false,
     /// `filter.RType`-indexed bits of resource classes to refuse.
     block_types: u16 = 0,
     allow_schemes: u16 = default_schemes,
@@ -147,6 +152,7 @@ pub const Policy = struct {
             .allow_schemes = req.allow_schemes,
             .allow_private = req.flags & proto.NetPolicySet.flag_allow_private != 0,
             .untrusted = req.flags & proto.NetPolicySet.flag_untrusted != 0,
+            .public_sub = req.flags & proto.NetPolicySet.flag_public_sub != 0,
             .max_requests = req.max_requests,
             .max_bytes = req.max_bytes,
             .max_navigations = req.max_navigations,
@@ -238,7 +244,10 @@ pub fn decide(p: *const Policy, c: *const Counters, r: Req, now_ms: i64) proto.N
     if (std.mem.eql(u8, r.scheme, "about")) return .none;
     const scheme = std.meta.stringToEnum(Scheme, r.scheme) orelse return .scheme;
     if (p.untrusted and scheme != .http and scheme != .https) return .untrusted_transport;
-    if (p.allow_schemes & scheme.bit() == 0) return .scheme;
+    // Inside a page `data:` and `blob:` documents come from nowhere but
+    // the page, so "files from any public host" leaves them alone.
+    const own = p.public_sub and !r.is_top and (scheme == .data or scheme == .blob);
+    if (!own and p.allow_schemes & scheme.bit() == 0) return .scheme;
     if (p.navigation_guard) |guard| {
         const reason = guard.decide(r.url, r.rtype);
         if (reason != .none) return reason;
@@ -249,8 +258,8 @@ pub fn decide(p: *const Policy, c: *const Counters, r: Req, now_ms: i64) proto.N
     // Hostless schemes (data:, about:, blob:) are judged by scheme
     // alone: there is no authority to test.
     if (r.host.len > 0) {
-        if (!p.allow_private and !p.proxy_decides_addresses and isPrivateHostLiteral(r.host)) return .private_address;
-        const listed = hostAllowed(p, r);
+        if (!p.allow_private and (p.public_sub or !p.proxy_decides_addresses) and isPrivateHostLiteral(r.host)) return .private_address;
+        const listed = (p.public_sub and !r.is_top) or hostAllowed(p, r);
         if (!listed) return if (r.is_redirect_hop) .redirect_host else if (r.is_top) .top_host else .sub_host;
     }
 
@@ -321,6 +330,7 @@ pub fn subsetOf(next: *const Policy, old: *const Policy) bool {
     }
     if (next.untrusted != old.untrusted or
         (next.allow_private and !old.allow_private) or
+        (next.public_sub and !old.public_sub) or
         next.allow_schemes & ~old.allow_schemes != 0 or
         old.block_types & ~next.block_types != 0) return false;
     inline for (.{ "max_requests", "max_bytes", "max_navigations", "deadline_ms" }) |field| {
@@ -336,7 +346,10 @@ pub fn subsetOf(next: *const Policy, old: *const Policy) bool {
         };
         if (!covered) return false;
     }
-    for (next.allow_sub) |entry| {
+    // From any public host to a list is narrower, unless the list names a
+    // private one; `decide` still refuses that unless `allow_private` is on,
+    // which cannot come back.
+    if (!old.public_sub) for (next.allow_sub) |entry| {
         var covered = false;
         for ([_][]const []const u8{ old.allow_top, old.allow_sub }) |list| {
             for (list) |base| if (entrySubset(entry, base, old.untrusted, next.allow_schemes)) {
@@ -345,7 +358,7 @@ pub fn subsetOf(next: *const Policy, old: *const Policy) bool {
             };
         }
         if (!covered) return false;
-    }
+    };
     return true;
 }
 
@@ -380,81 +393,11 @@ pub fn schemeOf(url: []const u8) []const u8 {
     return url[0..colon];
 }
 
-/// An address literal, family-tagged. IPv4 must be canonical dotted quad
-/// (a leading zero is octal to a URL parser, so it is refused, not read
-/// as decimal); IPv6 may be bracketed, in any case or compression.
-pub const Ip = union(enum) {
-    v4: [4]u8,
-    v6: [16]u8,
-
-    pub fn eql(a: Ip, b: Ip) bool {
-        return switch (a) {
-            .v4 => |x| b == .v4 and std.mem.eql(u8, &x, &b.v4),
-            .v6 => |x| b == .v6 and std.mem.eql(u8, &x, &b.v6),
-        };
-    }
-};
-
-pub fn ipLiteral(host: []const u8) ?Ip {
-    var h = host;
-    if (h.len >= 2 and h[0] == '[' and h[h.len - 1] == ']') h = h[1 .. h.len - 1];
-    if (std.mem.indexOfScalar(u8, h, ':') != null) return .{ .v6 = parseV6(h) orelse return null };
-    const a = std.Io.net.Ip4Address.parse(h, 0) catch return null;
-    return .{ .v4 = a.bytes };
-}
-
-/// RFC 4291 text (one `::`, an optional dotted IPv4 tail, no zone). Not
-/// `std.Io.net.Ip6Address.parse`: it refuses `::ffff:7f00:1`, the very
-/// form Chromium canonicalizes IPv4-mapped hosts to.
-fn parseV6(text: []const u8) ?[16]u8 {
-    var groups: [8]u16 = @splat(0);
-    var n: usize = 0;
-    var gap: ?usize = null;
-    var rest = text;
-    if (std.mem.startsWith(u8, rest, "::")) {
-        gap = 0;
-        rest = rest[2..];
-    } else if (rest.len != 0 and rest[0] == ':') return null;
-    while (rest.len != 0) {
-        const end = std.mem.indexOfScalar(u8, rest, ':') orelse rest.len;
-        const part = rest[0..end];
-        if (std.mem.indexOfScalar(u8, part, '.') != null) {
-            // A dotted IPv4 tail fills the last two groups and ends the text.
-            if (end != rest.len or n > 6) return null;
-            const v4 = std.Io.net.Ip4Address.parse(part, 0) catch return null;
-            groups[n] = @as(u16, v4.bytes[0]) << 8 | v4.bytes[1];
-            groups[n + 1] = @as(u16, v4.bytes[2]) << 8 | v4.bytes[3];
-            n += 2;
-            rest = "";
-            break;
-        }
-        if (part.len == 0 or part.len > 4 or n == 8) return null;
-        groups[n] = std.fmt.parseInt(u16, part, 16) catch return null;
-        n += 1;
-        rest = rest[end..];
-        if (rest.len == 0) break;
-        if (std.mem.startsWith(u8, rest, "::")) {
-            if (gap != null) return null;
-            gap = n;
-            rest = rest[2..];
-        } else {
-            rest = rest[1..];
-            if (rest.len == 0) return null;
-        }
-    }
-    if (gap) |at| {
-        if (n == 8) return null;
-        const tail = n - at;
-        var i: usize = 0;
-        while (i < tail) : (i += 1) {
-            groups[7 - i] = groups[n - 1 - i];
-            groups[n - 1 - i] = 0;
-        }
-    } else if (n != 8) return null;
-    var out: [16]u8 = undefined;
-    for (groups, 0..) |g, i| std.mem.writeInt(u16, out[i * 2 ..][0..2], g, .big);
-    return out;
-}
+/// Address literals and the ranges that count as public live in `util/publicaddr.zig`: the gate judges what a
+/// host is WRITTEN as, `util/publicdial.zig` what a connection really goes to, both by the same table.
+pub const ipLiteral = publicaddr.ipLiteral;
+pub const publicV4 = publicaddr.publicV4;
+pub const publicV6 = publicaddr.publicV6;
 
 /// A host the gate must treat as non-public WITHOUT resolving it: a
 /// reserved name, or an address literal outside ordinary public unicast.
@@ -482,33 +425,6 @@ pub fn isPrivateHostLiteral(host: []const u8) bool {
     if (std.mem.indexOfScalar(u8, h, ':') != null) return true;
     if (std.mem.lastIndexOfScalar(u8, h, '.')) |dot| h = h[dot + 1 ..];
     return numericLabel(h);
-}
-
-/// The broker's `sk_public_v4`: everything IANA reserves as special-purpose,
-/// multicast or reserved is not public.
-pub fn publicV4(b: [4]u8) bool {
-    if (b[0] == 0 or b[0] == 10 or b[0] == 127 or b[0] >= 224) return false;
-    if (b[0] == 100 and (b[1] & 0xc0) == 64) return false;
-    if (b[0] == 169 and b[1] == 254) return false;
-    if (b[0] == 172 and (b[1] & 0xf0) == 16) return false;
-    if (b[0] == 192 and (b[1] == 168 or (b[1] == 0 and (b[2] == 0 or b[2] == 2)) or (b[1] == 88 and b[2] == 99))) return false;
-    if (b[0] == 198 and (b[1] == 18 or b[1] == 19 or (b[1] == 51 and b[2] == 100))) return false;
-    if (b[0] == 203 and b[1] == 0 and b[2] == 113) return false;
-    return true;
-}
-
-/// The broker's IPv6 half: an IPv4-mapped address is judged as its IPv4;
-/// otherwise only 2000::/3 global unicast, minus 2001::/23 (Teredo and the
-/// other protocol assignments), 2001:db8::/32, 2002::/16 (6to4) and 3fff::/20.
-pub fn publicV6(b: [16]u8) bool {
-    const mapped = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
-    if (std.mem.eql(u8, b[0..12], &mapped)) return publicV4(b[12..16].*);
-    if ((b[0] & 0xe0) != 0x20) return false;
-    if (b[0] == 0x20 and b[1] == 0x01 and b[2] < 2) return false;
-    if (b[0] == 0x20 and b[1] == 0x01 and b[2] == 0x0d and b[3] == 0xb8) return false;
-    if (b[0] == 0x20 and b[1] == 0x02) return false;
-    if (b[0] == 0x3f and b[1] == 0xff and (b[2] & 0xf0) == 0) return false;
-    return true;
 }
 
 /// A label a URL parser reads as a number (decimal, or 0x-prefixed hex).
@@ -669,6 +585,51 @@ test "subresource list is a union with the top list; empty means top only" {
     try testing.expectEqual(proto.NetReason.top_host, decide(p, &c, .{ .host = "cdn.example", .scheme = "https", .rtype = .document, .is_top = true }, 0));
     // A denied redirect hop names the redirect, not the list.
     try testing.expectEqual(proto.NetReason.redirect_host, decide(p, &c, .{ .host = "evil.example", .scheme = "https", .rtype = .document, .is_top = true, .is_redirect_hop = true }, 0));
+}
+
+test "any public host serves a page's own files and never the page itself" {
+    const t = testing;
+    var set = baseSet();
+    set.flags = proto.NetPolicySet.flag_public_sub;
+    set.block_types = typeBit("media").?;
+    const p = try testPolicy(t.allocator, set);
+    defer p.deinit(t.allocator);
+    const c = Counters{};
+    const ask = struct {
+        fn of(pol: *const Policy, cnt: *const Counters, host: []const u8, rtype: filter.RType, hop: bool) proto.NetReason {
+            return decide(pol, cnt, .{ .host = host, .scheme = "https", .rtype = rtype, .is_top = rtype == .document, .is_redirect_hop = hop }, 0);
+        }
+    }.of;
+    for ([_]filter.RType{ .script, .stylesheet, .image, .font, .xhr, .subdocument, .other }) |rtype| {
+        try t.expectEqual(proto.NetReason.none, ask(p, &c, "cdn.elsewhere.example", rtype, false));
+        try t.expectEqual(proto.NetReason.none, ask(p, &c, "cdn.elsewhere.example", rtype, true));
+        for ([_][]const u8{ "localhost", "10.0.0.1", "[::1]", "printer.local", "[::ffff:192.168.1.1]", "0x7f.1" }) |host|
+            try t.expectEqual(proto.NetReason.private_address, ask(p, &c, host, rtype, false));
+    }
+    for ([_][]const u8{ "data", "blob" }) |scheme| {
+        try t.expectEqual(proto.NetReason.none, decide(p, &c, .{ .host = "", .scheme = scheme, .rtype = .subdocument, .is_top = false }, 0));
+        try t.expectEqual(proto.NetReason.scheme, decide(p, &c, .{ .host = "", .scheme = scheme, .rtype = .document, .is_top = true }, 0));
+    }
+    try t.expectEqual(proto.NetReason.scheme, decide(p, &c, .{ .host = "", .scheme = "file", .rtype = .image, .is_top = false }, 0));
+    // The other limits stand, and the page itself follows the list.
+    try t.expectEqual(proto.NetReason.resource_type, ask(p, &c, "cdn.elsewhere.example", .media, false));
+    try t.expectEqual(proto.NetReason.top_host, ask(p, &c, "cdn.elsewhere.example", .document, false));
+    try t.expectEqual(proto.NetReason.redirect_host, ask(p, &c, "cdn.elsewhere.example", .document, true));
+    try t.expectEqual(proto.NetReason.none, ask(p, &c, "site.example", .document, false));
+    // A proxy that resolves names does not make a written address public.
+    p.proxy_decides_addresses = true;
+    try t.expectEqual(proto.NetReason.private_address, ask(p, &c, "10.0.0.1", .image, false));
+
+    // It can be given up on a live view, for any list, and never taken.
+    set.flags = 0;
+    set.allow_sub = &.{"cdn.elsewhere.example"};
+    const listed = try testPolicy(t.allocator, set);
+    defer listed.deinit(t.allocator);
+    try t.expect(subsetOf(listed, p));
+    try t.expect(!subsetOf(p, listed));
+    const copy = try p.clone(t.allocator);
+    defer copy.deinit(t.allocator);
+    try t.expect(copy.public_sub and subsetOf(copy, p));
 }
 
 test "type mask refuses the named classes and never a document by accident" {

@@ -145,6 +145,101 @@ pub fn formatHost(addr: Addr, buf: []u8) []const u8 {
     };
 }
 
+/// What a `feed` produced. `reply` (borrowing the driver's own buffer)
+/// is written to the client; `connect_host`/`connect_port`, when set,
+/// mean the request parsed and the transport must open the tunnel;
+/// `close` closes the client after the reply.
+pub const Action = struct {
+    reply: []const u8 = &.{},
+    connect_host: ?[]const u8 = null,
+    connect_port: u16 = 0,
+    close: bool = false,
+};
+
+const Phase = enum { greeting, request, tunnel };
+
+/// One SOCKS5 conversation up to the point the byte tunnel takes over.
+pub const Socks = struct {
+    phase: Phase = .greeting,
+    acc: [1024]u8 = undefined,
+    acc_len: usize = 0,
+    reply_buf: [16]u8 = undefined,
+    host_buf: [256]u8 = undefined,
+
+    fn dropAcc(self: *Socks, n: usize) void {
+        std.mem.copyForwards(u8, self.acc[0 .. self.acc_len - n], self.acc[n..self.acc_len]);
+        self.acc_len -= n;
+    }
+
+    /// Feed client bytes received before the tunnel exists. Returns the
+    /// action the transport must take. Handles greeting and request in a
+    /// single call when the client pipelines them.
+    pub fn feed(self: *Socks, data: []const u8) Action {
+        if (self.acc_len + data.len > self.acc.len) return .{ .close = true };
+        @memcpy(self.acc[self.acc_len..][0..data.len], data);
+        self.acc_len += data.len;
+
+        var reply_len: usize = 0;
+
+        if (self.phase == .greeting) {
+            const g = (parseGreeting(self.acc[0..self.acc_len]) catch return .{ .close = true }) orelse
+                return .{};
+            self.dropAcc(g.consumed);
+            if (!g.offers_no_auth) {
+                @memcpy(self.reply_buf[0..2], &methodReply(false));
+                return .{ .reply = self.reply_buf[0..2], .close = true };
+            }
+            @memcpy(self.reply_buf[0..2], &methodReply(true));
+            reply_len = 2;
+            self.phase = .request;
+        }
+
+        if (self.phase == .request) {
+            const r = parseRequest(self.acc[0..self.acc_len]) catch |e| {
+                const rep: Rep = switch (e) {
+                    error.UnsupportedAtyp => .atyp_not_supported,
+                    else => .general_failure,
+                };
+                @memcpy(self.reply_buf[reply_len..][0..10], &connectReply(rep));
+                return .{ .reply = self.reply_buf[0 .. reply_len + 10], .close = true };
+            } orelse return .{ .reply = self.reply_buf[0..reply_len] };
+            self.dropAcc(r.consumed);
+            if (r.cmd != .connect) {
+                @memcpy(self.reply_buf[reply_len..][0..10], &connectReply(.cmd_not_supported));
+                return .{ .reply = self.reply_buf[0 .. reply_len + 10], .close = true };
+            }
+            const host = formatHost(r.addr, &self.host_buf);
+            self.phase = .tunnel;
+            return .{
+                .reply = self.reply_buf[0..reply_len],
+                .connect_host = host,
+                .connect_port = r.port,
+            };
+        }
+
+        return .{ .reply = self.reply_buf[0..reply_len] };
+    }
+
+    /// The tunnel opened: the CONNECT success reply to send the client.
+    pub fn openedReply(self: *Socks) []const u8 {
+        @memcpy(self.reply_buf[0..10], &connectReply(.ok));
+        return self.reply_buf[0..10];
+    }
+
+    /// The tunnel could not open: the failure reply to send the client.
+    pub fn failedReply(self: *Socks, why: Rep) []const u8 {
+        @memcpy(self.reply_buf[0..10], &connectReply(why));
+        return self.reply_buf[0..10];
+    }
+
+    /// Client bytes that arrived accumulated before the tunnel opened
+    /// (rare for CONNECT, but a pipelining client is legal) — flushed
+    /// into the tunnel once it is ready.
+    pub fn pretunnelBytes(self: *const Socks) []const u8 {
+        return self.acc[0..self.acc_len];
+    }
+};
+
 // ---------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------

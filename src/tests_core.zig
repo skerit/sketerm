@@ -183,6 +183,9 @@ comptime {
     // Enforced network policy: std-only decision half of the web
     // helper's request gate, shared with the GUI-side client.
     _ = @import("web/netpolicy.zig");
+    _ = @import("web/publicproxy.zig");
+    _ = @import("util/publicaddr.zig");
+    _ = @import("util/publicdial.zig");
     _ = @import("web/untrusted_env.zig");
     // Response-body capture: the filter and the bounded store the
     // helper's IO thread records into.

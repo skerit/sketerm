@@ -1503,7 +1503,8 @@ capability). Headless only; with a GUI it is `unavailable`, and
   `allow_schemes` (default http+https; `file` must be explicit),
   `allow_private_addresses` (default false), and the budgets
   `max_requests`, `max_bytes`, `max_navigations`, `deadline_ms`, plus
-  `untrusted` (default false; the restricted mode below). Unknown keys
+  `public_subresources` (default false; "Files from any public host"
+  below) and `untrusted` (default false; the restricted mode below). Unknown keys
   are errors. A host list holds at most 64 entries and a `*` entry is refused. Entries can carry
   a port (`example.com:8443`, `[2001:db8::1]:443`). Explicit ports are
   enforced in every mode. Bare entries allow all ports ordinarily, but
@@ -1560,9 +1561,71 @@ capability). Headless only; with a GUI it is `unavailable`, and
   `redirect_host`); main-frame hops count toward `max_navigations`.
 - **Ordinary-mode limits.** Traffic with no browser behind it (service workers, the
   favicon fetcher's browserless probe) is not policed; a per-context
-  resource handler would close that lane. Private-address refusal is
+  resource handler would close that lane. WebSockets are not either: the
+  engine never asks about one, so neither the host lists nor
+  `block_types: ["websocket"]` stop it. Private-address refusal is
   literal-only: a hostname that resolves to a private address is not
-  caught.
+  caught. `public_subresources` closes the address half of all of these.
+
+### Files from any public host
+
+`web_open policy:{"public_subresources":true} ephemeral:true` is for loading
+a whole page whose files come from hosts nobody can list beforehand (a CDN,
+fonts, an API), on a machine whose own network must stay out of reach.
+
+- **What it allows.** Scripts, styles, images, fonts, media, fetch/XHR and
+  iframes from ANY public host. The top-level document still follows
+  `allow_hosts`, redirects included. `allow_subresource_hosts` is not
+  needed. `data:` and `blob:` documents inside the page are allowed too.
+  Budgets, `block_types`, `block_ads` and `allow_schemes` work as before.
+  The built-in filter list is on by default: pass `block_ads:false` for a
+  complete copy of a page.
+- **What it checks.** Every connection the view's browser makes, at the
+  moment it is made: the page itself, its files, redirects, WebSockets,
+  service workers, preconnect, and what the browser asks for itself. The
+  name is looked up for that connection, every address it has is judged,
+  and the connection goes to exactly one that passed, so a name that
+  changes between two lookups gains nothing. Refused are private,
+  loopback, link-local, multicast, documentation and the other special
+  ranges (the untrusted broker's list), every address of the machine
+  itself, its public ones included, and every IPv6 address in the same
+  subnet as one of its own. Of a name with public and private addresses
+  only the public ones are used.
+- **How.** The view gets a browser process of its own
+  (`sketerm-webengine --public-only`), whose only way out is a small proxy
+  inside that process. Chromium hands it host names, never addresses, and
+  no lane goes around it: WebRTC has no UDP and no candidates there, and
+  QUIC and WebTransport do not work through a proxy.
+- **Routes** (`capabilities.web_address_checked_routes`). On `direct` this
+  machine checks. On `via:<host>` that host's daemon resolves the name and
+  checks, against ITS networks and addresses; a daemon too old to do so
+  refuses the open. On `tor` and `proxy:<url>` the proxy resolves the names
+  and never says to what, so NOBODY here can check; only hosts written as a
+  private address are refused. `on:` is refused, as for every headless view.
+- **`web_policy`** carries `address_check`: `checked`, `checked_by`
+  (`this_host`, `via_host` or `nobody`), `names_resolved_by`, and
+  `connections` and `refused` for the whole browser process, so what no tab
+  can be named for (service workers, WebSockets) is counted as well. A
+  tab's own refusals are in `denied`: `resolved_private_address` for a name
+  that led to a refused address, `private_address` for a host written as
+  one, `redirect_host` and `top_host` for a page outside `allow_hosts`.
+  `web_network` marks the request `blocked` with the same reason, and a
+  refused page is a `load_error` saying it.
+- **Fail closed.** `capabilities.web_public_subresources` says whether the
+  option exists here. It needs `ephemeral:true`, and is refused with a
+  profile, `untrusted`, `allow_private_addresses` or `navigation_guard`,
+  and as a profile's default. A helper that does not advertise the check
+  (`public-subresources`, `public-egress`) refuses the open: `unavailable`,
+  and nothing was loaded.
+- **Only tighter.** `web_policy_set` can turn it off on a live view, with an
+  `allow_subresource_hosts` list to go on with; turning it on is refused.
+  The view stays in the browser that checks.
+- **Limits.** Service workers and WebSockets have their addresses checked,
+  but `block_types`, `allow_schemes` and the budgets do not see them. A
+  public address that a router turns back into the network (its own, with a
+  port forwarded) looks public from here and is allowed. All traffic runs
+  through one proxy, for which Chromium keeps at most 32 connections open
+  at once (and 32 WebSockets), over all views of that browser.
 
 ### Application-owned navigation guards
 
