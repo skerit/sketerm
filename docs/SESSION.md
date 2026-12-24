@@ -24481,5 +24481,9 @@ is `zig fmt`-clean under 0.16.
   `public`, capability `stream_open_public`), and an older one refuses the open.
 - Found on the way: an ordinary policy does not see WebSockets, whatever its host lists or
   `block_types` say. Documented, not changed.
+- A `via:` route comes back when its host's daemon does. The bridge's port is on the browser's
+  command line, and the bridge ended with the first connection to the host, so a daemon that
+  restarted left every later page on that route without an answer until sketerm's own server was
+  restarted. It now keeps its port and dials again when a page needs it (`Egress.redial`).
 - `zig build smoke-web-public` runs it against three machines in network namespaces, with their own
   name server, real public and private addresses, and a sniffer that says what left.

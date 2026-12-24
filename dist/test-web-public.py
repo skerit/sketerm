@@ -650,6 +650,28 @@ await new Promise(r=>setTimeout(r,6000));pc.close();other.close();return {seen,t
         self.assertEqual(self.load(pane, "image", "http://lan.test/x.png"), "ok")
 
 
+    def test_22_via_outlives_the_far_daemon(self):
+        if OPTIONS.far_mux:
+            self.skipTest("the older daemon serves no such view")
+        pane, _ = self.open(route="via:far")
+        far = ("XDG_RUNTIME_DIR=%s/far" % self.root).encode()
+        ended = 0
+        for process in Path("/proc").iterdir():
+            try:
+                if process.name.isdigit() and (process / "comm").read_text().strip() == "sketerm-mux" and \
+                        far in (process / "environ").read_bytes().split(b"\0"):
+                    os.kill(int(process.name), signal.SIGTERM)
+                    ended += 1
+            except OSError:
+                pass
+        self.assertGreater(ended, 0)
+        time.sleep(1)
+        # The browser of this route is still the one that was started for the daemon that ended. Its `ssh` starts
+        # another one, here at home, and that one checks as well.
+        self.assertEqual(self.load(pane, "image", "http://img.cdn.test/x.png?again"), "ok")
+        self.assertEqual(self.load(pane, "image", "http://lan.test/x.png?again"), "failed")
+        self.assert_nothing_private()
+
 class SocksProxy:
     """A caller's own proxy that connects anywhere, on the home machine's loopback."""
 

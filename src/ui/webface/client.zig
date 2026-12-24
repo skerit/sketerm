@@ -231,7 +231,7 @@ pub const Client = struct {
         var proxy_z: [webroute.MAX_PROXY_URL:0]u8 = undefined;
         const proxy: ?[:0]const u8 = blk: {
             var pbuf: [webroute.MAX_PROXY_URL]u8 = undefined;
-            const url = (socksbridge.routeProxy(self.gpa, self.routeSpec(), false, &self.egress, mux_cli.muxConnect, &pbuf) catch {
+            const url = (socksbridge.routeProxy(self.gpa, self.routeSpec(), .{ .redial = true }, &self.egress, mux_cli.muxConnect, &pbuf) catch {
                 self.fail("Could not start the egress bridge for this route (the mux host is unreachable or the loopback listener would not bind).");
                 return;
             }) orelse break :blk null;

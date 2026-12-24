@@ -2351,7 +2351,7 @@ pub const Engine = struct {
         // SOCKS5 -> mux bridge here, so its port is in the argv.
         var proxy_z: [512:0]u8 = undefined;
         var proxy_buf: [512]u8 = undefined;
-        const proxy_url = socksbridge.routeProxy(self.gpa, self.routeSpec(), self.public_only, &self.egress, mux_cli.muxConnect, &proxy_buf) catch
+        const proxy_url = socksbridge.routeProxy(self.gpa, self.routeSpec(), .{ .public = self.public_only, .redial = true }, &self.egress, mux_cli.muxConnect, &proxy_buf) catch
             return self.failStart("could not start this route's egress bridge (the via host's daemon is unreachable, or the loopback listener would not bind); nothing was opened directly instead");
         const proxy: ?[*:0]const u8 = if (proxy_url) |url|
             (std.fmt.bufPrintSentinel(&proxy_z, "{s}", .{url}, 0) catch

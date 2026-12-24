@@ -62,6 +62,9 @@ pub const Bridge = struct {
     /// The far daemon may connect to public addresses only
     /// (`stream_open` `public`); set before `run`.
     public: bool = false,
+    /// The listener outlives `run`, for the next connection to the host
+    /// (`Egress.redial`); set before `run`.
+    keep_listening: bool = false,
     next_req: u32 = 1,
     sessions: [MAX_SESSIONS]Session = @splat(.{}),
 
@@ -122,10 +125,33 @@ pub const Bridge = struct {
         }
     }
 
-    fn closeServing(self: *Bridge) void {
-        for (&self.sessions) |*s| {
-            self.closeSession(s, false);
+    fn closeSessions(self: *Bridge) void {
+        for (&self.sessions) |*s| self.closeSession(s, false);
+    }
+
+    /// Wait for a client while no host is connected; false once stopped.
+    fn awaitClient(self: *Bridge) bool {
+        const stop = self.stop orelse return false;
+        while (true) {
+            var fds = [2]c.struct_pollfd{
+                .{ .fd = stop.read_fd, .events = c.POLLIN, .revents = 0 },
+                .{ .fd = self.listen_fd, .events = c.POLLIN, .revents = 0 },
+            };
+            const r = c.poll(&fds, 2, -1);
+            if (r < 0 and std.posix.errno(r) == .INTR) continue;
+            if (r < 0 or fds[0].revents != 0) return false;
+            if (fds[1].revents & c.POLLIN != 0) return true;
+            if (channel_pump.badPoll(fds[1].revents)) return false;
         }
+    }
+
+    /// Hang up on every client that waits for a host that did not answer.
+    fn refuseWaiting(self: *Bridge) void {
+        while (channel_pump.accept(self.listen_fd) catch null) |fd| _ = c.close(fd);
+    }
+
+    fn closeServing(self: *Bridge) void {
+        self.closeSessions();
         if (self.listen_fd >= 0) {
             _ = c.close(self.listen_fd);
             self.listen_fd = -1;
@@ -224,7 +250,7 @@ pub const Bridge = struct {
     pub fn run(self: *Bridge) void {
         const conn = self.conn orelse return;
         const stop = self.stop orelse return;
-        defer self.closeServing();
+        defer if (self.keep_listening) self.closeSessions() else self.closeServing();
         var pump = channel_pump.Pump.init(self.allocator, conn);
         pump.prepare() catch return;
         while (true) {
@@ -422,14 +448,19 @@ pub const Egress = struct {
     /// last one frees; see `close` for why this is not a join.
     refs: std.atomic.Value(u32) = .init(1),
     /// False once the worker stopped serving: its connect failed or the
-    /// mux connection dropped. A dead egress never serves again, so a
-    /// holder that hands its port out replaces it instead.
+    /// mux connection dropped, and it does not `redial`. A dead egress never
+    /// serves again, so a holder that hands its port out replaces it instead.
     serving: std.atomic.Value(bool) = .init(true),
     /// The loopback port `create` bound. The worker zeroes `bridge.port`
     /// when it stops, possibly before the caller reads it, so the port a
     /// holder hands out is this copy.
     bound_port: u16 = 0,
 
+    /// Whoever got the port cannot be told another (it is on a helper's
+    /// command line), so when the far daemon ends, the next connection
+    /// dials it again. Without it a daemon that restarted left the route
+    /// dead for as long as the helper lived. Set before `spawn`.
+    redial: bool = false,
     /// What the worker learned of the far daemon.
     reached: std.atomic.Value(Reached) = .init(.connecting),
 
@@ -491,6 +522,29 @@ pub const Egress = struct {
         defer self.release();
         defer self.bridge.closeServing();
         defer self.serving.store(false, .release);
+        self.bridge.keep_listening = self.redial;
+        self.serveOnce();
+        while (self.redial and !self.cancel.isStopped()) {
+            self.hangUp();
+            // One that ends right after every start is not dialed in a loop.
+            _ = c.usleep(REDIAL_PAUSE_US);
+            if (!self.bridge.awaitClient()) return;
+            self.serveOnce();
+            if (!self.conn_ok) self.bridge.refuseWaiting();
+        }
+    }
+
+    const REDIAL_PAUSE_US = 200_000;
+
+    fn hangUp(self: *Egress) void {
+        self.cancel.release();
+        self.bridge.conn = null;
+        if (self.conn_ok) self.conn.deinit();
+        self.conn_ok = false;
+    }
+
+    /// Connect to the host and serve until that connection ends.
+    fn serveOnce(self: *Egress) void {
         const h: ?[]const u8 = if (self.host_len == 0) null else self.host[0..self.host_len];
         if (self.connectFn(self.allocator, h)) |conn| {
             self.conn = conn;
@@ -510,7 +564,7 @@ pub const Egress = struct {
             self.bridge.run();
             return;
         }
-        // A connect failure leaves nothing to serve.
+        // Nothing to serve with.
         self.reached.store(.unreachable_host, .release);
     }
 
@@ -559,13 +613,14 @@ pub const Egress = struct {
 /// into `egress` on first use and keeps it across helper restarts, so the
 /// port is known before the helper's argv is built; a bridge that cannot
 /// bind is an error, never a direct helper under a routed name. With
-/// `public` its daemon connects to public addresses only. The one
+/// `public` its daemon connects to public addresses only; with `redial`
+/// the bridge outlives that daemon (`Egress.redial`). The one
 /// home for this decision, shared by the GUI's and the headless engine's
 /// instance spawns.
 pub fn routeProxy(
     gpa: std.mem.Allocator,
     spec: webroute.Spec,
-    public: bool,
+    how: struct { public: bool = false, redial: bool = false },
     egress: *?*Egress,
     connectFn: *const fn (allocator: std.mem.Allocator, host: ?[]const u8) ?client.Conn,
     buf: []u8,
@@ -574,14 +629,15 @@ pub fn routeProxy(
         .direct, .remote_browser => return null,
         .tor, .proxy => return spec.proxyUrl(buf) orelse error.BridgeFailed,
         .mux => {
-            // A bridge whose daemon left never serves again.
+            // One that stopped never serves again.
             if (egress.*) |old| if (!old.isServing()) {
                 old.close();
                 egress.* = null;
             };
             if (egress.* == null) {
                 const eg = Egress.create(gpa, spec.host, connectFn) orelse return error.BridgeFailed;
-                eg.bridge.public = public;
+                eg.bridge.public = how.public;
+                eg.redial = how.redial;
                 if (!eg.spawn()) {
                     eg.close();
                     return error.BridgeFailed;
@@ -609,18 +665,18 @@ test "routeProxy: tor names its endpoint, direct and on: want no proxy, and noth
     };
     var egress: ?*Egress = null;
     var buf: [80]u8 = undefined;
-    const tor = try routeProxy(std.testing.allocator, .{ .kind = .tor, .endpoint = "127.0.0.1:9050" }, false, &egress, Never.connect, &buf);
+    const tor = try routeProxy(std.testing.allocator, .{ .kind = .tor, .endpoint = "127.0.0.1:9050" }, .{}, &egress, Never.connect, &buf);
     try std.testing.expectEqualStrings("socks5://127.0.0.1:9050", tor.?);
-    try std.testing.expect((try routeProxy(std.testing.allocator, .{}, false, &egress, Never.connect, &buf)) == null);
-    try std.testing.expect((try routeProxy(std.testing.allocator, .{ .kind = .remote_browser, .host = "box" }, false, &egress, Never.connect, &buf)) == null);
+    try std.testing.expect((try routeProxy(std.testing.allocator, .{}, .{}, &egress, Never.connect, &buf)) == null);
+    try std.testing.expect((try routeProxy(std.testing.allocator, .{ .kind = .remote_browser, .host = "box" }, .{}, &egress, Never.connect, &buf)) == null);
     try std.testing.expect(egress == null);
     // A caller's proxy is named up front too, in Chromium's spelling.
-    const prx = try routeProxy(std.testing.allocator, .{ .kind = .proxy, .endpoint = "socks5h://127.0.0.1:1080" }, false, &egress, Never.connect, &buf);
+    const prx = try routeProxy(std.testing.allocator, .{ .kind = .proxy, .endpoint = "socks5h://127.0.0.1:1080" }, .{}, &egress, Never.connect, &buf);
     try std.testing.expectEqualStrings("socks5://127.0.0.1:1080", prx.?);
     try std.testing.expect(egress == null);
     // A tor url that cannot be formatted is an error, never "no proxy".
     var tiny: [4]u8 = undefined;
-    try std.testing.expectError(error.BridgeFailed, routeProxy(std.testing.allocator, .{ .kind = .tor, .endpoint = "127.0.0.1:9050" }, false, &egress, Never.connect, &tiny));
+    try std.testing.expectError(error.BridgeFailed, routeProxy(std.testing.allocator, .{ .kind = .tor, .endpoint = "127.0.0.1:9050" }, .{}, &egress, Never.connect, &tiny));
 }
 
 test "driver: greeting then domain CONNECT" {
@@ -1368,4 +1424,60 @@ test "closing an egress parked in its connect does not wait for the connect" {
     const start = clock.nowMs();
     egress.close();
     try t.expect(clock.nowMs() - start < 300);
+}
+
+/// Hands out the near ends of two socketpairs, one per dial.
+const TestRedialer = struct {
+    var fds: [2]c_int = .{ -1, -1 };
+    var dials: std.atomic.Value(u32) = .init(0);
+
+    fn connect(allocator: std.mem.Allocator, _: ?[]const u8) ?client.Conn {
+        const n = dials.fetchAdd(1, .acq_rel);
+        // The host is down for the second one.
+        if (n == 1 or n > 2) return null;
+        return .{ .allocator = allocator, .fd = fds[n / 2], .caps = .{ .stream_open = true } };
+    }
+};
+
+test "a bridge that redials keeps its port and reaches a daemon that came back" {
+    const t = std.testing;
+    var first: [2]c_int = undefined;
+    var second: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&first));
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&second));
+    defer _ = c.close(second[1]);
+    TestRedialer.fds = .{ first[0], second[0] };
+    TestRedialer.dials.store(0, .release);
+    const egress = Egress.create(t.allocator, "test", TestRedialer.connect) orelse return error.TestUnexpectedResult;
+    egress.redial = true;
+    const thread = try testSpawnJoinable(egress);
+    var closed = false;
+    defer thread.join();
+    defer if (!closed) egress.close();
+    const port = egress.port();
+    const deadline = clock.nowMs() + 5_000;
+    while (egress.cancel.fd.load(.acquire) < 0 and clock.nowMs() < deadline) _ = c.usleep(1_000);
+
+    // The daemon ends. Nobody dials it before somebody needs it.
+    _ = c.close(first[1]);
+    while (egress.cancel.fd.load(.acquire) >= 0 and clock.nowMs() < deadline) _ = c.usleep(1_000);
+    try t.expect(egress.isServing());
+    try t.expectEqual(@as(u32, 1), TestRedialer.dials.load(.acquire));
+
+    // Still down: the client is hung up on, not left waiting.
+    const early = try testConnectBridge(port);
+    defer _ = c.close(early);
+    try testExpectEofFor(early, 5_000);
+    try t.expectEqual(@as(u32, 2), TestRedialer.dials.load(.acquire));
+
+    // Back again: the same port, and the client that waits is served.
+    const late = try testConnectBridge(port);
+    defer _ = c.close(late);
+    try testWriteAll(late, &.{ 5, 1, 0 });
+    var greeting: [2]u8 = undefined;
+    try testReadExactFor(late, &greeting, 5_000);
+    try t.expectEqualSlices(u8, &socks5.methodReply(true), &greeting);
+    try t.expectEqual(@as(u32, 3), TestRedialer.dials.load(.acquire));
+    egress.close();
+    closed = true;
 }
