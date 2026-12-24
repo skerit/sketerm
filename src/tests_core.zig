@@ -182,6 +182,7 @@ comptime {
     _ = @import("ipc/xkblayout.zig");
     // Enforced network policy: std-only decision half of the web
     // helper's request gate, shared with the GUI-side client.
+    _ = @import("web/netlog.zig");
     _ = @import("web/netpolicy.zig");
     _ = @import("web/publicproxy.zig");
     _ = @import("util/publicaddr.zig");

@@ -17,6 +17,7 @@ const netpolicy = @import("../netpolicy.zig");
 const urlhost = @import("../urlhost.zig");
 const publicproxy = @import("../publicproxy.zig");
 const capture = @import("../capture.zig");
+const netlog = @import("../netlog.zig");
 const nowMs = @import("../../util/clock.zig").nowMs;
 const pathz = @import("../../util/pathz.zig");
 const proto = @import("../protocol.zig");
@@ -132,95 +133,28 @@ pub fn statusFrame(self: *Host, view_id: u32) proto.InterceptStatus {
     return out;
 }
 
-/// One view's log ring copied out under the lock: entries with seq >
-/// `since`, the NEWEST `max` of them, oldest first, each with its
-/// `net-log-detail` and the string storage both borrow (a ring entry's
-/// own storage is free to change the moment the lock drops). Shared by
-/// `intercept_log` and `net_log`, which differ only in the frame. About
-/// 1 MiB with whole urls, so it lives on the heap (`LogSnap.create`).
-const LogSnap = struct {
-    rows: [NLOG]proto.NetEntry2 = undefined,
-    details: [NLOG]proto.NetDetail = undefined,
-    url: [NLOG][LOG_URL_MAX]u8 = undefined,
-    method: [NLOG][8]u8 = undefined,
-    mime: [NLOG][LOG_MIME_MAX]u8 = undefined,
-    stext: [NLOG][LOG_STEXT_MAX]u8 = undefined,
-    n: usize = 0,
-    next_seq: u32 = 0,
-
-    fn create(gpa: std.mem.Allocator) ?*LogSnap {
-        const snap = gpa.create(LogSnap) catch return null;
-        snap.n = 0;
-        snap.next_seq = 0;
-        return snap;
+/// One view's log copied out, taken under the lock and read after it. Shared
+/// by `intercept_log` and `net_log`, which differ only in the frame.
+fn takeLog(snap: *netlog.Snapshot, view: u32, since: u32, max: u16) void {
+    snap.reset(since);
+    {
+        g_int.acquire();
+        defer g_int.release();
+        const s = g_int.slotByView(view) orelse return;
+        snap.next_seq = s.next_seq;
+        if (s.ring) |ring| snap.take(ring, since, max);
     }
-
-    fn put(self: *LogSnap, i: usize, e: *const LogEntry) void {
-        fillEntry(&self.rows[i].entry, &self.url[i], &self.method[i], e);
-        self.rows[i].reason = e.reason;
-        @memcpy(self.mime[i][0..e.mime_len], e.mime[0..e.mime_len]);
-        @memcpy(self.stext[i][0..e.stext_len], e.stext[0..e.stext_len]);
-        self.details[i] = .{
-            .flags = (if (e.redirect) proto.NetDetail.REDIRECT else 0) | (if (e.url_cut) proto.NetDetail.URL_TRUNCATED else 0),
-            .err = e.err,
-            .prev_seq = e.prev_seq,
-            .mime = self.mime[i][0..e.mime_len],
-            .status_text = self.stext[i][0..e.stext_len],
-        };
-    }
-
-    fn take(self: *LogSnap, view: u32, since: u32, max: u16) void {
-        self.n = 0;
-        self.next_seq = since;
-        const cap: usize = @min(@as(usize, if (max == 0) NLOG else max), NLOG);
-        {
-            g_int.acquire();
-            defer g_int.release();
-            for (&g_int.slots) |*s| {
-                if (!s.used or s.view_id != view) continue;
-                self.next_seq = s.next_seq;
-                const ring = s.ring orelse break;
-                for (ring) |*e| {
-                    if (e.seq == 0 or e.seq <= since) continue;
-                    if (self.n >= cap) {
-                        // Keep the NEWEST `cap`: replace the oldest held
-                        // if this one is newer.
-                        var oldest: usize = 0;
-                        for (self.rows[0..self.n], 0..) |se, i| {
-                            if (se.entry.seq < self.rows[oldest].entry.seq) oldest = i;
-                        }
-                        if (e.seq <= self.rows[oldest].entry.seq) continue;
-                        self.put(oldest, e);
-                        continue;
-                    }
-                    self.put(self.n, e);
-                    self.n += 1;
-                }
-                break;
-            }
-        }
-        // Ascending by seq (insertion sort; n <= NLOG). Rows and details
-        // move together; their strings stay in the per-index storage,
-        // which the slices already point into.
-        var i: usize = 1;
-        while (i < self.n) : (i += 1) {
-            var j = i;
-            while (j > 0 and self.rows[j - 1].entry.seq > self.rows[j].entry.seq) : (j -= 1) {
-                std.mem.swap(proto.NetEntry2, &self.rows[j], &self.rows[j - 1]);
-                std.mem.swap(proto.NetDetail, &self.details[j], &self.details[j - 1]);
-            }
-        }
-    }
-};
+    snap.sort();
+}
 
 /// Answer a log pull (`intercept_log`, the frame the GUI face reads).
 /// Out of memory answers an empty page at the asked cursor, never none.
 pub fn interceptLog(self: *Host, req: proto.InterceptLogReq) void {
-    const snap = LogSnap.create(self.gpa) orelse
+    const snap = netlog.Snapshot.create(self.gpa) orelse
         return self.post(proto.InterceptLog{ .view = req.view, .next_seq = req.since, .entries = &.{}, .details = &.{} });
     defer self.gpa.destroy(snap);
-    snap.take(req.view, req.since, req.max);
-    var entries: [NLOG]proto.NetEntry = undefined;
+    takeLog(snap, req.view, req.since, req.max);
+    var entries: [netlog.NLOG]proto.NetEntry = undefined;
     for (snap.rows[0..snap.n], 0..) |r, i| entries[i] = r.entry;
     self.post(proto.InterceptLog{ .view = req.view, .next_seq = snap.next_seq, .entries = entries[0..snap.n], .details = snap.details[0..snap.n] });
 }
@@ -624,7 +558,7 @@ fn noteUntrustedDenial(s: *ISlot, req_id: u64, reason: proto.NetReason, unsent: 
     s.pol_dirty = true;
     if (!unsent) return;
     const ring = s.ring orelse return;
-    const e = openEntry(ring, req_id) orelse return;
+    const e = ring.openEntry(req_id) orelse return;
     e.blocked = true;
     // A blocked entry is final; CEF's completion must not overwrite it.
     e.done = true;
@@ -635,20 +569,19 @@ fn noteUntrustedDenial(s: *ISlot, req_id: u64, reason: proto.NetReason, unsent: 
 
 test "an untrusted refusal before the broker blocks its log entry; one after it only counts" {
     const gpa = std.testing.allocator;
-    const ring = try gpa.create([NLOG]LogEntry);
+    const ring = netlog.Ring.create(gpa).?;
     defer gpa.destroy(ring);
-    ring.* = @splat(.{});
     var s = ISlot{ .used = true, .ring = ring };
     logRequest(&s, 5, 0, .xhr, .none, "POST", "http://h/a");
     logRequest(&s, 6, 0, .xhr, .none, "POST", "http://h/b");
     noteUntrustedDenial(&s, 5, .untrusted_http, true);
-    const refused = &ring[0];
+    const refused = &ring.rows[0];
     try std.testing.expect(refused.blocked and refused.done);
     try std.testing.expectEqual(@intFromEnum(proto.NetReason.untrusted_http), refused.reason);
-    try std.testing.expect(openEntry(ring, 5) == null);
+    try std.testing.expect(ring.openEntry(5) == null);
     try std.testing.expectEqual(@as(u32, 1), s.blocked);
     noteUntrustedDenial(&s, 6, .untrusted_timeout, false);
-    try std.testing.expect(!ring[1].blocked and !ring[1].done and ring[1].reason == 0);
+    try std.testing.expect(!ring.rows[1].blocked and !ring.rows[1].done and ring.rows[1].reason == 0);
     try std.testing.expectEqual(@as(u32, 1), s.blocked);
     // An unknown id still counts against the policy.
     noteUntrustedDenial(&s, 99, .untrusted_http, true);
@@ -814,7 +747,7 @@ pub fn navigationRefused(self: *Host, view: u32, nav: Navigation, reason: proto.
         const slot = g_int.slotByView(view) orelse return false;
         slot.client_nav = nav.by == .client;
         if (nav.url.len > 0) {
-            const hop: ?*LogEntry = if (nav.is_redirect) if (slot.ring) |ring| openRedirect(ring) else null else null;
+            const hop: ?*LogEntry = if (nav.is_redirect) if (slot.ring) |ring| ring.openRedirect() else null else null;
             slot.total +%= 1;
             slot.blocked +%= 1;
             slot.dirty = true;
@@ -937,10 +870,10 @@ test "navigation preflight leaves subframes and unrelated views outside the main
 /// Answer a reason-carrying log pull; the `intercept_log` shape
 /// with the policy verdict per entry.
 pub fn netLog(self: *Host, req: proto.NetLogReq) void {
-    const snap = LogSnap.create(self.gpa) orelse
+    const snap = netlog.Snapshot.create(self.gpa) orelse
         return self.post(proto.NetLog{ .view = req.view, .next_seq = req.since, .entries = &.{}, .details = &.{} });
     defer self.gpa.destroy(snap);
-    snap.take(req.view, req.since, req.max);
+    takeLog(snap, req.view, req.since, req.max);
     self.post(proto.NetLog{ .view = req.view, .next_seq = snap.next_seq, .entries = snap.rows[0..snap.n], .details = snap.details[0..snap.n] });
 }
 
@@ -1000,8 +933,8 @@ pub fn flushNetPolicy(self: *Host) void {
                 s.pol_dirty = true;
                 // `stop_load` ends a document still on its way like any
                 // abort; the client is waiting for it.
-                if (s.client_nav) if (s.ring) |ring| if (openDocument(ring)) |e|
-                    recordNavigationRefusal(s, e.url[0..e.url_len], .deadline);
+                if (s.client_nav) if (s.ring) |ring| if (ring.openDocument()) |e|
+                    recordNavigationRefusal(s, e.url, .deadline);
                 stops[nstops] = s.view_id;
                 nstops += 1;
             }
@@ -1710,126 +1643,16 @@ pub const seed_filter_list =
     \\
 ;
 
-/// Log-ring depth per view. With whole urls an entry is ~8.5 KB, so a
-/// view's ring is ~1.1 MB, allocated only while the view lives: at the
-/// `MAX_ISLOTS` (32) cap ~35 MB, against a renderer process per view
-/// that costs tens of MB on its own.
-pub const NLOG = proto.NET_LOG_ENTRIES;
-
-/// Main-document rows per view kept out of the ring's overwrite order.
-pub const DOC_PINS = 8;
-
 /// Concurrent views the registry can track. A view past the cap still
 /// gets verdicts (global engine + global enable), just no log/badge —
 /// and can hold no POLICY, which is why the client refuses a policied
 /// open past it (the constant is wire-adjacent and lives in protocol).
 pub const MAX_ISLOTS = proto.MAX_POLICY_VIEWS;
 
-/// Longest URL kept in a log entry: the gate's own read bound and the
-/// untrusted broker's cap, so every url a request could be refused on
-/// is logged whole (OAuth/SAML and tracking redirects run to several
-/// KB). A longer one keeps its head and is flagged `url_cut`, reported
-/// as `url_truncated`; the VERDICT always sees the full url.
-pub const LOG_URL_MAX = proto.LOG_URL_MAX;
-/// Longest content type / status text a log entry keeps (`net-log-detail`).
-pub const LOG_MIME_MAX = 64;
-pub const LOG_STEXT_MAX = 48;
-
-pub const LogEntry = struct {
-    seq: u32 = 0,
-    req_id: u64 = 0,
-    start_ms: i64 = 0,
-    dur_ms: u32 = 0,
-    status: u16 = 0,
-    size: u32 = 0,
-    rtype: u8 = 0,
-    blocked: bool = false,
-    done: bool = false,
-    /// `proto.NetReason` byte; nonzero only on blocked entries.
-    reason: u8 = 0,
-    /// This hop ended in a server redirect (`done` with the redirect's
-    /// status); `continued` once the next hop's entry names it.
-    redirect: bool = false,
-    continued: bool = false,
-    /// Net error the load ended with; 0 = none.
-    err: i32 = 0,
-    /// Seq of the hop this one continues; 0 = the request's first.
-    prev_seq: u32 = 0,
-    method_len: u8 = 0,
-    method: [8]u8 = @splat(0),
-    url_len: u16 = 0,
-    /// The url was longer than `LOG_URL_MAX`; `url` holds its head.
-    url_cut: bool = false,
-    url: [LOG_URL_MAX]u8 = undefined,
-    mime_len: u8 = 0,
-    mime: [LOG_MIME_MAX]u8 = @splat(0),
-    stext_len: u8 = 0,
-    stext: [LOG_STEXT_MAX]u8 = @splat(0),
-
-    fn setResponse(e: *LogEntry, status: u16, mime: []const u8, stext: []const u8) void {
-        if (status != 0) e.status = status;
-        if (mime.len > 0) {
-            e.mime_len = @intCast(@min(mime.len, LOG_MIME_MAX));
-            @memcpy(e.mime[0..e.mime_len], mime[0..e.mime_len]);
-        }
-        if (stext.len > 0) {
-            e.stext_len = @intCast(@min(stext.len, LOG_STEXT_MAX));
-            @memcpy(e.stext[0..e.stext_len], stext[0..e.stext_len]);
-        }
-    }
-};
-
-/// Under the lock. The entry a request with `req_id` is currently on:
-/// its newest entry while that is still open, or ended in a redirect no
-/// later hop has taken up yet. CEF keeps the request identifier across a
-/// server redirect chain (measured on CEF 151), so a re-entry of
-/// `on_before_resource_load` that finds one IS the redirected re-issue.
-fn hopOf(ring: *[NLOG]LogEntry, req_id: u64) ?*LogEntry {
-    var best: ?*LogEntry = null;
-    for (ring) |*e| {
-        if (e.seq == 0 or e.req_id != req_id) continue;
-        if (best == null or e.seq > best.?.seq) best = e;
-    }
-    const e = best orelse return null;
-    if (e.blocked) return null;
-    if (!e.done or (e.redirect and !e.continued)) return e;
-    return null;
-}
-
-/// Under the lock. The newest still-open entry of `req_id`, the one a
-/// response or completion belongs to (a redirect chain leaves several
-/// entries with the same id; the OLDEST is long finished).
-fn openEntry(ring: *[NLOG]LogEntry, req_id: u64) ?*LogEntry {
-    var best: ?*LogEntry = null;
-    for (ring) |*e| {
-        if (e.seq == 0 or e.req_id != req_id or e.done) continue;
-        if (best == null or e.seq > best.?.seq) best = e;
-    }
-    return best;
-}
-
-/// Under the lock. The view's newest main document, while its request is
-/// still open.
-fn openDocument(ring: *[NLOG]LogEntry) ?*LogEntry {
-    const e = newestDocument(ring) orelse return null;
-    return if (e.done) null else e;
-}
-
-/// Under the lock. The view's newest main document, when it ended in a
-/// server redirect whose target has no row yet.
-fn openRedirect(ring: *[NLOG]LogEntry) ?*LogEntry {
-    const e = newestDocument(ring) orelse return null;
-    return if (e.redirect and !e.continued) e else null;
-}
-
-fn newestDocument(ring: *[NLOG]LogEntry) ?*LogEntry {
-    var best: ?*LogEntry = null;
-    for (ring) |*e| {
-        if (e.seq == 0 or e.rtype != @intFromEnum(filter.RType.document)) continue;
-        if (best == null or e.seq > best.?.seq) best = e;
-    }
-    return best;
-}
+pub const LogEntry = netlog.LogEntry;
+const LOG_URL_MAX = netlog.LOG_URL_MAX;
+const LOG_MIME_MAX = netlog.LOG_MIME_MAX;
+const LOG_STEXT_MAX = netlog.LOG_STEXT_MAX;
 
 pub const ISlot = struct {
     /// The main document refused last, as `recordNavigationRefusal` keeps
@@ -1855,14 +1678,7 @@ pub const ISlot = struct {
     /// an ad-heavy page cannot stream a frame per request.
     dirty: bool = false,
     next_seq: u32 = 1,
-    widx: usize = 0,
-    ring: ?*[NLOG]LogEntry = null,
-    /// Seqs of the newest main-document rows, which the ring never
-    /// overwrites (`logRequest`): a navigation's own row must outlive the
-    /// hundreds of subresources a busy page loads after it, or a client
-    /// reading what the navigation produced finds nothing.
-    docs: [DOC_PINS]u32 = @splat(0),
-    docs_w: usize = 0,
+    ring: ?*netlog.Ring = null,
     /// Enforced policy, or null (the common case: one branch on the hot
     /// path and nothing else). Swapped whole by the MAIN thread under
     /// the lock, freed outside it, like the filter engine.
@@ -1977,8 +1793,7 @@ pub var g_int: Intercept = .{};
 /// a load racing `create_browser_sync`'s return is still attributed).
 pub fn interceptRegister(gpa: std.mem.Allocator, view_id: u32, cef_id: c_int) void {
     if (cef_id == 0) return;
-    const ring = gpa.create([NLOG]LogEntry) catch null;
-    if (ring) |r| r.* = @splat(.{});
+    const ring = netlog.Ring.create(gpa);
     var keep = false;
     defer if (!keep) if (ring) |r| gpa.destroy(r);
     g_int.acquire();
@@ -2016,8 +1831,7 @@ pub fn interceptSlotFor(gpa: std.mem.Allocator, view_id: u32) ?*ISlot {
             if (s.used and s.view_id == view_id) return s;
         }
     }
-    const ring = gpa.create([NLOG]LogEntry) catch return null;
-    ring.* = @splat(.{});
+    const ring = netlog.Ring.create(gpa) orelse return null;
     var keep = false;
     defer if (!keep) gpa.destroy(ring);
     g_int.acquire();
@@ -2147,7 +1961,7 @@ pub fn refuseRedirects(gpa: std.mem.Allocator, view_id: u32) bool {
 }
 
 pub fn interceptUnregister(gpa: std.mem.Allocator, view_id: u32) void {
-    var ring: ?*[NLOG]LogEntry = null;
+    var ring: ?*netlog.Ring = null;
     var pol: ?*netpolicy.Policy = null;
     var cap: ?*capture.Store = null;
     {
@@ -2288,7 +2102,7 @@ pub fn interceptDeinit(gpa: std.mem.Allocator) void {
     webrequestDeinit();
     var old: ?*filter.Engine = null;
     var pols: [MAX_ISLOTS]?*netpolicy.Policy = @splat(null);
-    var rings: [MAX_ISLOTS]?*[NLOG]LogEntry = @splat(null);
+    var rings: [MAX_ISLOTS]?*netlog.Ring = @splat(null);
     var caps: [MAX_ISLOTS]?*capture.Store = @splat(null);
     {
         g_int.acquire();
@@ -2428,7 +2242,7 @@ pub fn rekey(view: u32, from: u64, to: u64) void {
         defer g_int.release();
         const s = g_int.slotByView(view) orelse return;
         if (s.cap) |cs| cap = cs.retain();
-        if (s.ring) |ring| if (hopOf(ring, from)) |hop| {
+        if (s.ring) |ring| if (ring.hopOf(from)) |hop| {
             hop.req_id = to;
         };
     }
@@ -2478,7 +2292,7 @@ fn logRequest(s: *ISlot, req_id: u64, now: i64, rtype: filter.RType, reason: pro
     // normally ended at `on_resource_redirect`; one that did not (a
     // webRequest redirect re-issues the request without it) ends here.
     var prev_seq: u32 = 0;
-    if (hopOf(ring, req_id)) |hop| {
+    if (ring.hopOf(req_id)) |hop| {
         prev_seq = hop.seq;
         hop.continued = true;
         if (!hop.done) {
@@ -2487,39 +2301,18 @@ fn logRequest(s: *ISlot, req_id: u64, now: i64, rtype: filter.RType, reason: pro
             hop.dur_ms = @intCast(std.math.clamp(now - hop.start_ms, 0, std.math.maxInt(u32)));
         }
     }
-    // Step over pinned document rows; DOC_PINS < NLOG, so a free slot
-    // always exists within one lap.
-    var laps: usize = 0;
-    while (laps < NLOG and pinned(s, &ring[s.widx])) : (laps += 1) s.widx = (s.widx + 1) % NLOG;
-    const e = &ring[s.widx];
-    s.widx = (s.widx + 1) % NLOG;
-    if (rtype == .document) {
-        s.docs[s.docs_w] = s.next_seq;
-        s.docs_w = (s.docs_w + 1) % DOC_PINS;
-    }
-    e.* = .{
-        .seq = s.next_seq,
-        .req_id = req_id,
-        .start_ms = now,
-        .rtype = @intFromEnum(rtype),
-        .blocked = blocked,
-        // A blocked entry never completes; it is final now.
-        .done = blocked,
-        .reason = @intFromEnum(reason),
-        .prev_seq = prev_seq,
-    };
+    const e = ring.add(s.next_seq, rtype, url);
+    e.req_id = req_id;
+    e.start_ms = now;
+    e.blocked = blocked;
+    // A blocked entry never completes; it is final now.
+    e.done = blocked;
+    e.reason = @intFromEnum(reason);
+    e.prev_seq = prev_seq;
     s.next_seq +%= 1;
     if (s.next_seq == 0) s.next_seq = 1;
     e.method_len = @intCast(@min(method.len, e.method.len));
     @memcpy(e.method[0..e.method_len], method[0..e.method_len]);
-    e.url_len = @intCast(@min(url.len, e.url.len));
-    @memcpy(e.url[0..e.url_len], url[0..e.url_len]);
-    e.url_cut = url.len > e.url.len;
-}
-
-fn pinned(s: *const ISlot, e: *const LogEntry) bool {
-    if (e.seq == 0 or e.rtype != @intFromEnum(filter.RType.document)) return false;
-    return std.mem.indexOfScalar(u32, &s.docs, e.seq) != null;
 }
 
 /// IO THREAD. Refuse a request before the filter/policy step: counted, latched if a budget, and logged with its reason.
@@ -2752,7 +2545,7 @@ fn gate(
         // A view that must not follow redirects refuses the re-issued
         // main-frame hop; the 3xx before it is already logged.
         if (!verdict) if (slot) |s| if (s.no_redirect and rtype == .document) {
-            if (s.ring) |ring| if (hopOf(ring, req_id) != null) {
+            if (s.ring) |ring| if (ring.hopOf(req_id) != null) {
                 pol_reason = .redirect_refused;
                 verdict = true;
             };
@@ -2762,7 +2555,7 @@ fn gate(
                 if (s.pol) |pol| {
                     const is_top = rtype == .document;
                     // A redirected re-issue (`hopOf`).
-                    const is_hop = if (s.ring) |ring| hopOf(ring, req_id) != null else false;
+                    const is_hop = if (s.ring) |ring| ring.hopOf(req_id) != null else false;
                     // An authority whose port does not parse cannot be
                     // matched against a port-carrying entry: refused, named.
                     const port: ?u16 = if (host.len == 0) 0 else urlhost.portOf(url);
@@ -2929,15 +2722,7 @@ fn noteResponse(browser: ?*cef.cef_browser_t, req: *cef.cef_request_t, resp: *ce
     defer g_int.release();
     const s = g_int.slotByCef(cef_id) orelse return;
     const ring = s.ring orelse return;
-    const e = if (redirect == null) openEntry(ring, req_id) orelse return else blk: {
-        var best: ?*LogEntry = null;
-        for (ring) |*x| {
-            if (x.seq == 0 or x.req_id != req_id or x.blocked) continue;
-            if (!std.mem.eql(u8, x.url[0..x.url_len], url[0..@min(url.len, x.url_len)])) continue;
-            if (best == null or x.seq > best.?.seq) best = x;
-        }
-        break :blk best orelse return;
-    };
+    const e = (if (redirect == null) ring.openEntry(req_id) else ring.hopFor(req_id, url)) orelse return;
     e.setResponse(status, mime, stext);
     if (redirect) |now| {
         e.redirect = true;
@@ -3142,11 +2927,11 @@ pub fn onResourceLoadComplete(
             s.pol_dirty = true;
         }
         const ring = s.ring orelse return;
-        const e = openEntry(ring, req_id) orelse return;
+        const e = ring.openEntry(req_id) orelse return;
         e.done = true;
         e.setResponse(status, mime, stext);
         e.err = err;
-        if (egressFailure(e.url[0..e.url_len], err, e.start_ms)) |why| {
+        if (egressFailure(e.url, err, e.start_ms)) |why| {
             if (why == .not_public) {
                 // As a refusal of the gate reads: a reason and no error.
                 e.blocked = true;
@@ -3190,81 +2975,37 @@ pub fn captureOf(cef_id: c_int) ?*capture.Store {
     return cs.retain();
 }
 
-/// Copy a ring `LogEntry` into a `proto.NetEntry`, with its strings
-/// staged into caller-owned buffers (the entry's own storage is
-/// released the moment the lock drops). Called under the lock.
-pub fn fillEntry(out: *proto.NetEntry, url_buf: *[LOG_URL_MAX]u8, method_buf: *[8]u8, e: *const LogEntry) void {
-    @memcpy(url_buf[0..e.url_len], e.url[0..e.url_len]);
-    @memcpy(method_buf[0..e.method_len], e.method[0..e.method_len]);
-    out.* = .{
-        .seq = e.seq,
-        .blocked = if (e.blocked) 1 else 0,
-        .rtype = e.rtype,
-        .done = if (e.done) 1 else 0,
-        .status = e.status,
-        .dur_ms = e.dur_ms,
-        .size = e.size,
-        .method = method_buf[0..e.method_len],
-        .url = url_buf[0..e.url_len],
-    };
-}
-
 test "a redirect re-issue links to the hop it continues, and document rows outlive busy pages" {
     const gpa = std.testing.allocator;
-    const ring = try gpa.create([NLOG]LogEntry);
+    const ring = netlog.Ring.create(gpa).?;
     defer gpa.destroy(ring);
-    ring.* = @splat(.{});
     var s = ISlot{ .used = true, .ring = ring };
     logRequest(&s, 77, 0, .document, .none, "GET", "http://h/r1");
     // The engine ends the first hop as a redirect, then re-issues.
-    const first = openEntry(ring, 77).?;
+    const first = ring.openEntry(77).?;
     first.setResponse(301, "text/html", "Moved Permanently");
     first.done = true;
     first.redirect = true;
-    try std.testing.expect(hopOf(ring, 77) == first);
+    try std.testing.expect(ring.hopOf(77) == first);
     logRequest(&s, 77, 1, .document, .none, "GET", "http://h/r2");
     // A hop without its own redirect callback still ends as one.
     logRequest(&s, 77, 2, .document, .none, "GET", "http://h/final");
-    const last = openEntry(ring, 77).?;
-    try std.testing.expectEqualStrings("http://h/final", last.url[0..last.url_len]);
+    const last = ring.openEntry(77).?;
+    try std.testing.expectEqualStrings("http://h/final", last.url);
     try std.testing.expectEqual(@as(u32, 2), last.prev_seq);
-    try std.testing.expectEqual(@as(u32, 1), ring[1].prev_seq);
-    try std.testing.expect(ring[1].redirect and ring[1].done and ring[1].continued);
+    try std.testing.expectEqual(@as(u32, 1), ring.rows[1].prev_seq);
+    try std.testing.expect(ring.rows[1].redirect and ring.rows[1].done and ring.rows[1].continued);
     try std.testing.expect(first.continued);
 
     // Hundreds of subresources later every document row is still there.
     var i: u64 = 0;
-    while (i < 3 * NLOG) : (i += 1) logRequest(&s, 1000 + i, 3, .image, .none, "GET", "http://h/i.png");
+    while (i < 3 * netlog.NLOG) : (i += 1) logRequest(&s, 1000 + i, 3, .image, .none, "GET", "http://h/i.png");
     var docs: usize = 0;
-    for (ring) |*e| {
+    for (&ring.rows) |*e| {
         if (e.seq != 0 and e.rtype == @intFromEnum(filter.RType.document)) docs += 1;
     }
     try std.testing.expectEqual(@as(usize, 3), docs);
     // A finished request is no hop: a new request with an old id starts afresh.
     last.done = true;
-    try std.testing.expect(hopOf(ring, 77) == null);
-}
-
-test "a long url is logged whole up to LOG_URL_MAX, and a longer one is flagged, not silently cut" {
-    const gpa = std.testing.allocator;
-    const ring = try gpa.create([NLOG]LogEntry);
-    defer gpa.destroy(ring);
-    ring.* = @splat(.{});
-    var s = ISlot{ .used = true, .ring = ring };
-    const long = "http://h/?q=" ++ &@as([3000]u8, @splat('a'));
-    const huge = "http://h/?q=" ++ &@as([LOG_URL_MAX]u8, @splat('b'));
-    logRequest(&s, 1, 0, .document, .none, "GET", long);
-    logRequest(&s, 2, 0, .document, .none, "GET", huge);
-    try std.testing.expectEqualStrings(long, ring[0].url[0..ring[0].url_len]);
-    try std.testing.expect(!ring[0].url_cut);
-    try std.testing.expectEqual(@as(u16, LOG_URL_MAX), ring[1].url_len);
-    try std.testing.expect(ring[1].url_cut);
-    const snap = LogSnap.create(gpa).?;
-    defer gpa.destroy(snap);
-    snap.n = 0;
-    snap.put(0, &ring[0]);
-    snap.put(1, &ring[1]);
-    try std.testing.expectEqual(@as(usize, long.len), snap.rows[0].entry.url.len);
-    try std.testing.expect(snap.details[0].flags & proto.NetDetail.URL_TRUNCATED == 0);
-    try std.testing.expect(snap.details[1].flags & proto.NetDetail.URL_TRUNCATED != 0);
+    try std.testing.expect(ring.hopOf(77) == null);
 }

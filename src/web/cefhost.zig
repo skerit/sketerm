@@ -6203,8 +6203,8 @@ test "a main document the helper refuses is answered to the client that asked fo
 
         // The request log names the refusal, and the hop it ended.
         const ring = slot.ring.?;
-        const last = &ring[slot.widx - 1];
-        try std.testing.expectEqualStrings(case.hops[case.hops.len - 1], last.url[0..last.url_len]);
+        const last = &ring.rows[ring.next - 1];
+        try std.testing.expectEqualStrings(case.hops[case.hops.len - 1], last.url);
         try std.testing.expect(last.blocked and last.done);
         try std.testing.expectEqual(@intFromEnum(case.reason), last.reason);
         try std.testing.expectEqual(@as(u32, if (case.hops.len > 1) last.seq - 1 else 0), last.prev_seq);
@@ -6267,12 +6267,12 @@ test "a document fetched ahead of time is judged as one, and says nothing about 
 
         // The log has every hop, linked, with the reason, as a resource.
         var rows: usize = 0;
-        for (slot.ring.?) |*row| {
+        for (&slot.ring.?.rows) |*row| {
             if (row.seq < first_row or row.rtype == @intFromEnum(filter.RType.image)) continue;
             rows += 1;
             const hop = row.seq - first_row;
             const last = hop + 1 == case.hops.len;
-            try std.testing.expectEqualStrings(case.hops[hop], row.url[0..row.url_len]);
+            try std.testing.expectEqualStrings(case.hops[hop], row.url);
             try std.testing.expectEqual(@intFromEnum(filter.RType.other), row.rtype);
             try std.testing.expectEqual(@as(u32, if (hop > 0) row.seq - 1 else 0), row.prev_seq);
             try std.testing.expectEqual(last and refused, row.blocked);

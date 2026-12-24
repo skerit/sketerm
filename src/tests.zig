@@ -117,6 +117,7 @@ comptime {
     _ = @import("motion/recorder.zig");
     _ = @import("motion/cli.zig");
     _ = @import("motion/reading.zig");
+    _ = @import("web/netlog.zig");
     _ = @import("web/netpolicy.zig");
     _ = @import("web/publicproxy.zig");
     _ = @import("util/publicaddr.zig");

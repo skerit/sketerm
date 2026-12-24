@@ -130,7 +130,7 @@ pub const LOG_URL_MAX = UNTRUSTED_URL_CAP;
 pub const LEGACY_LOG_URL_MAX = 256;
 /// Entries one view's request log ring holds (the helper's `NLOG`): a
 /// pull with this `max` returns every entry above its cursor.
-pub const NET_LOG_ENTRIES = 128;
+pub const NET_LOG_ENTRIES = 512;
 /// The helper captures response BODIES per view (0x8B block): a
 /// `capture_set` installs a filter (hosts, url substring/regex,
 /// resource types, methods, mime prefixes) and byte caps, and matching
