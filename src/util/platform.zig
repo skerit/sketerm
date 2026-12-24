@@ -441,11 +441,10 @@ const dl_prefixes = [_][]const u8{
     "/opt/local/lib/", // MacPorts
 };
 
-/// Whether this process has the library called `name` loaded already.
-pub fn isLoaded(name: [*:0]const u8) bool {
-    const h = dlopen(name, @bitCast(std.c.RTLD{ .LAZY = true, .NOLOAD = true })) orelse return false;
-    _ = std.c.dlclose(h);
-    return true;
+/// The library called `name` when this process has it loaded already, null
+/// otherwise. The handle keeps it loaded; nothing is loaded here.
+pub fn ifLoaded(name: [*:0]const u8) ?*anyopaque {
+    return dlopen(name, @bitCast(std.c.RTLD{ .LAZY = true, .NOLOAD = true }));
 }
 
 /// dlopen the first of `names` that resolves, trying the prefixes a

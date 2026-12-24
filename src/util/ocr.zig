@@ -6,10 +6,10 @@
 //!
 //! Gotcha: one TessBaseAPI is cached per process and re-inited only
 //! when the language changes — Init3 reloads traineddata (~100 ms),
-//! recognition itself is the cheap part, on ONE thread (`loadApi`).
+//! recognition itself is the cheap part, on ONE thread (`OneThread`).
 
 const std = @import("std");
-const env = @import("env.zig");
+const c = @import("cbindings");
 const platform = @import("platform.zig");
 
 pub const Error = error{ Unavailable, InitFailed, RecognizeFailed, OutOfMemory };
@@ -184,8 +184,6 @@ extern fn atexit(callback: ?*const fn () callconv(.c) void) c_int;
 const RTLD_LAZY: c_int = 0x1;
 var load_attempted = false;
 var loaded_api: ?Api = null;
-/// OpenMP was there before tesseract, so its own limit stands (`loadApi`).
-var openmp_was_loaded = false;
 
 /// Live TessBaseAPI handle + the language it was inited for.
 var tess: ?*anyopaque = null;
@@ -205,7 +203,38 @@ fn sym(comptime T: type, handle: *anyopaque, name: [*:0]const u8) ?T {
     return @ptrCast(@alignCast(dlsym(handle, name) orelse return null));
 }
 
-const OPENMP = "libgomp.so.1";
+const OPENMP = [_][*:0]const u8{ "libgomp.so.1", "libomp.so.5", "libomp.so", "libomp.dylib" };
+const SetLevels = *const fn (c_int) callconv(.c) void;
+const GetLevels = *const fn () callconv(.c) c_int;
+
+/// Keeps the calling thread's OpenMP regions on that thread while it is open.
+/// Tesseract asks for four threads, which wait for each other by spinning: on
+/// a free machine they gain nothing (0.53 s for a window either way), on a
+/// busy one a window took up to two minutes. `OMP_THREAD_LIMIT` does not do,
+/// OpenMP reads it when it is loaded, and the video decoder (libavcodec,
+/// through libsoxr) may have brought it in before tesseract.
+const OneThread = struct {
+    set: ?SetLevels = null,
+    before: c_int = 0,
+
+    fn begin() OneThread {
+        for (OPENMP) |name| {
+            const h = platform.ifLoaded(name) orelse continue;
+            // Tesseract holds the library itself, so this is not the last handle.
+            defer _ = dlclose(h);
+            const set = sym(SetLevels, h, "omp_set_max_active_levels") orelse continue;
+            const get = sym(GetLevels, h, "omp_get_max_active_levels") orelse continue;
+            const before = get();
+            set(0);
+            return .{ .set = set, .before = before };
+        }
+        return .{};
+    }
+
+    fn end(self: OneThread) void {
+        if (self.set) |set| set(self.before);
+    }
+};
 
 fn loadApi() ?Api {
     const names = [_][*:0]const u8{
@@ -215,15 +244,6 @@ fn loadApi() ?Api {
         "libtesseract.5.dylib",
         "libtesseract.dylib",
     };
-    // Tesseract asks OpenMP for four threads, which wait for each other by
-    // spinning. On a free machine they gain nothing (0.53 s for a window
-    // either way); on a busy one a word took 4 to 14 s instead of 0.35. The
-    // limit is read when OpenMP is loaded, here, and only from the
-    // environment, where it may not stay: programs started later inherit it.
-    openmp_was_loaded = platform.isLoaded(OPENMP);
-    var limit: env.Saved = .{};
-    if (env.get("OMP_THREAD_LIMIT") == null) limit.override("OMP_THREAD_LIMIT", "1") catch {};
-    defer limit.restore();
     const handle: ?*anyopaque = platform.dlopenAny(&names);
     const h = handle orelse return null;
     const api = Api{
@@ -285,15 +305,6 @@ fn ensureInit(api: *const Api, lang: []const u8) Error!*anyopaque {
     return t;
 }
 
-test "loading tesseract keeps OpenMP to one thread and leaves the environment as it was" {
-    if (!available()) return error.SkipZigTest;
-    if (openmp_was_loaded or env.get("OMP_THREAD_LIMIT") != null) return error.SkipZigTest;
-    const h = platform.dlopenAny(&.{OPENMP}) orelse return error.SkipZigTest;
-    defer _ = dlclose(h);
-    const threadLimit = sym(*const fn () callconv(.c) c_int, h, "omp_get_thread_limit") orelse return error.SkipZigTest;
-    try std.testing.expectEqual(@as(c_int, 1), threadLimit());
-}
-
 /// One row of tesseract's TSV output (level 5 = word).
 /// Columns: level page block par line word left top width height conf text.
 pub const TsvWord = struct {
@@ -352,6 +363,8 @@ pub fn recognize(
     // the data.
     const gray = try toGray(allocator, rgba, w, h, opts.back);
     defer allocator.free(gray);
+    const alone = OneThread.begin();
+    defer alone.end();
     api.set_image(t, gray.ptr, @intCast(w), @intCast(h), 1, @intCast(w));
     api.set_resolution(t, opts.ppi);
 
@@ -435,41 +448,71 @@ test "parseTsv extracts level-5 word rows and skips the rest" {
     try std.testing.expect(Ctx.words[1].conf > 91.0);
 }
 
-test "recognize reads synthetic rendered text (skips without tesseract)" {
+/// Recognize a 200x60 white image with "HI" drawn as fat black strokes.
+fn recognizeHi(a: std.mem.Allocator) !Result {
     if (!available()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    // 200x60 white image with "HI" drawn as fat black strokes.
     const W = 200;
     const H = 60;
     const img = try a.alloc(u8, W * H * 4);
     defer a.free(img);
     @memset(img, 255);
-    const bar = struct {
-        fn f(px: []u8, x0: usize, y0: usize, w_: usize, h_: usize) void {
-            var y = y0;
-            while (y < y0 + h_) : (y += 1) {
-                var x = x0;
-                while (x < x0 + w_) : (x += 1) {
-                    const o = (y * W + x) * 4;
-                    px[o] = 0;
-                    px[o + 1] = 0;
-                    px[o + 2] = 0;
-                }
-            }
-        }
-    }.f;
     // H: two verticals + crossbar; I: one vertical.
-    bar(img, 40, 10, 8, 40);
-    bar(img, 70, 10, 8, 40);
-    bar(img, 40, 26, 38, 8);
-    bar(img, 100, 10, 8, 40);
-    var res = recognize(a, img, W, H, .{ .psm = 7 }) catch |err| switch (err) {
-        Error.InitFailed => return error.SkipZigTest, // no traineddata
-        else => return err,
+    const bars = [_][4]usize{ .{ 40, 10, 8, 40 }, .{ 70, 10, 8, 40 }, .{ 40, 26, 38, 8 }, .{ 100, 10, 8, 40 } };
+    for (bars) |b| {
+        for (b[1]..b[1] + b[3]) |y| {
+            for (b[0]..b[0] + b[2]) |x| @memset(img[(y * W + x) * 4 ..][0..3], 0);
+        }
+    }
+    return recognize(a, img, W, H, .{ .psm = 7 }) catch |err| switch (err) {
+        Error.InitFailed => error.SkipZigTest, // no traineddata
+        else => err,
     };
+}
+
+test "recognize reads synthetic rendered text (skips without tesseract)" {
+    const a = std.testing.allocator;
+    var res = try recognizeHi(a);
     defer res.deinit(a);
     // Blocky strokes OCR loosely; just require an H to have been seen.
     try std.testing.expect(std.mem.indexOfScalar(u8, res.text, 'H') != null);
+}
+
+test "a recognition starts no threads, whoever loaded OpenMP first" {
+    if (platform.is_macos or !available()) return error.SkipZigTest;
+    const h = platform.ifLoaded(OPENMP[0]) orelse return error.SkipZigTest;
+    defer _ = dlclose(h);
+    const Fresh = struct {
+        result: anyerror!void = {},
+        started: usize = 0,
+
+        fn run(self: *@This()) void {
+            const before = threadCount();
+            var res = recognizeHi(std.testing.allocator) catch |err| {
+                self.result = err;
+                return;
+            };
+            res.deinit(std.testing.allocator);
+            self.started = threadCount() -| before;
+        }
+    };
+    // OpenMP keeps its helpers per thread that asked: on this one an earlier
+    // recognition could have started them already.
+    var fresh: Fresh = .{};
+    const thread = try std.Thread.spawn(.{}, Fresh.run, .{&fresh});
+    thread.join();
+    try fresh.result;
+    try std.testing.expectEqual(@as(usize, 0), fresh.started);
+    // The limit is gone again: it was that call's, not the process's.
+    const levels = sym(GetLevels, h, "omp_get_max_active_levels") orelse return error.SkipZigTest;
+    try std.testing.expect(levels() > 0);
+}
+
+fn threadCount() usize {
+    const d = c.opendir("/proc/self/task") orelse return 0;
+    defer _ = c.closedir(d);
+    var n: usize = 0;
+    while (c.readdir(d) != null) n += 1;
+    return n;
 }
 
 test "shows ignores the spacing OCR gets wrong, nothing else" {
