@@ -24556,3 +24556,17 @@ is `zig fmt`-clean under 0.16.
   the tabs stands on their strip: `.box` holds both, as in libadwaita's own tab bar.
 - The rigs asked the file manager where a row is before a filter was laid out, clicked where it
   had been, and called the click lost. A place counts after a drawn frame now.
+
+## 2026-12-24: a page's languages and time zone
+
+- `web_open languages:["nl-BE","nl","en"] timezone:"Europe/Brussels" ephemeral:true` gives a page
+  its reader's languages and zone on a server in English and UTC. Header, `navigator`, `Intl` and
+  `Date` agree in the page, frames of other sites and every worker (capability `web_page_locale`).
+- An engine has one of each per process, so these pages get a browser of their own
+  (`sketerm-webengine --languages --timezone`, `web/pagelocale.zig`), shared by equal ones, at most
+  eight at a time, gone with the last tab.
+- Chromium replaces the language list of every in-memory identity, so a throwaway page with two
+  languages or more lives in a folder deleted 5 s after it closes; an untrusted page takes one.
+- `Intl` follows `LANGUAGE`, and only as far as a word file of that name exists: the helper links
+  the nearest one under the exact tag, reads back what the engine took, and serves nothing if it
+  differs.
