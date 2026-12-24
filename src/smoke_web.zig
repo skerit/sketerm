@@ -10608,18 +10608,32 @@ fn runClientShareStage(cl: *Client) void {
     // Then the match is on screen: in a box that scrolls, and far below.
     cl.navigate("data:text/html,<title>find</title><style>p{margin:0}</style><p id=m1>otter<div style='height:100px;overflow:auto'>" ++
         "<p style='height:900px'>box<p id=m2>Otter<p style='height:900px'></div><p style='height:3000px'>otherwise<p id=m3>last otter<p style='height:900px'>");
-    // The last step is two quick ones.
-    for ([_]struct { u8, i32, usize }{ .{ 0, 0, 1 }, .{ 1, 1, 1 }, .{ 1, 2, 1 }, .{ 1, 3, 1 }, .{ 1, 2, 2 } }) |step| {
+    const across = "data:text/html,<title>across</title><style>p{margin:0}</style><p id=m1><b>ot</b>ter<p style='height:3000px'>other<p id=m2>Otter<p style='height:3000px'><p id=m3><i>o</i>tter<p style='height:900px'>";
+    // The last step is two quick ones, past the end. Then a page whose
+    // matches are not each in one piece of text, and one that cannot count
+    // them itself, for a field has one more: their place has to do.
+    const steps = [_]struct { u8, i32, usize }{ .{ 0, 0, 1 }, .{ 1, 1, 1 }, .{ 1, 2, 1 }, .{ 1, 3, 1 }, .{ 1, 2, 2 } };
+    for (0..3 * steps.len) |n| {
+        var step = steps[n % steps.len];
+        const matches: i32 = if (n < 2 * steps.len) 3 else 4;
+        if (matches == 4 and step[2] == 2) step[1] = 1;
+        if (n != 0 and step[0] == 0) {
+            cl.send(proto.FindStop{ .view = view_id, .clear_selection = 1 });
+            cl.navigate(if (n == steps.len) across else across ++ "<input value=otter>");
+        }
         const found = cl.found_seq;
         for (0..step[2]) |_| cl.send(proto.Find{ .view = view_id, .forward = 1, .match_case = 0, .find_next = step[0], .text = "otter" });
         const by = nowMs() + 10_000;
-        while (cl.found.active != step[1] or cl.found.count != 3 or cl.found_seq == found) {
-            if (nowMs() > by) fail("stage 22s: find did not count its matches and step through them");
+        while (cl.found.active != step[1] or cl.found.count != matches or cl.found_seq == found) {
+            if (nowMs() > by) {
+                std.debug.print("smoke-web: find page {d}: at {d} of {d}, not {d} of {d}\n", .{ n / steps.len, cl.found.active, cl.found.count, step[1], matches });
+                fail("stage 22s: find did not count its matches and step through them");
+            }
             cl.pump(50);
         }
         if (step[1] == 0) continue;
         var js_buf: [160]u8 = undefined;
-        const js = std.fmt.bufPrint(&js_buf, "(r=>String(document.elementFromPoint(r.x+9,r.y+9)==m{d}))(m{d}.getBoundingClientRect())", .{ step[1], step[1] }) catch unreachable;
+        const js = std.fmt.bufPrint(&js_buf, "(r=>String(m{d}.contains(document.elementFromPoint(r.x+9,r.y+9))))(m{d}.getBoundingClientRect())", .{ step[1], step[1] }) catch unreachable;
         while (std.mem.indexOf(u8, cl.evalWait(js, false, 5_000), "true") == null) {
             if (nowMs() > by) fail("stage 22s: the page did not go to the match of a search");
             cl.pump(50);

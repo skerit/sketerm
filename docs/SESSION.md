@@ -24517,7 +24517,8 @@ is `zig fmt`-clean under 0.16.
   WEB_SESSION and WEB_LOGIN.
 - A tab shows the icon of its site (`web/cefhost/siteicon.zig`): the page's own renderer fetches
   and draws it, the window gets pixels. Find in page counts while typing and goes to the match,
-  which the engine does not do for a windowless page (`web/find.js`).
+  which the engine does for a windowless page only at times (`web/find.js`). On the tab in front a
+  long title stops before the close button instead of running under it (`ui/tabbar.zig`).
 - An open page that does nothing costs 0.2 % of a core, not 1.4 %: the helper waits for the
   engine's own descriptors instead of looking every 5 ms (`web/enginewake.zig`).
 - A login is on disk before the helper ends (`Server.saveCookies`); it was left to CEF's shutdown,

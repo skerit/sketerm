@@ -2470,11 +2470,14 @@ client. smoke-web stage 22s drives them, `WEB_KEYS` of smoke-e2e the GUI.
   `web/commands.zig`) go to the page first, and act when they come back.
 - **Going to the match of a search** (`cefhost/find.zig`, `find.js`).
   MEASURED on CEF 158: the engine marks and counts the matches and moves the
-  active one, whose rectangle comes with the result, but a windowless page
-  never scrolls to it, focused or not, drawing or not. The helper runs a
-  script that does, also inside a box that scrolls; not inside a frame that
-  scrolls. A new search is at no match until it is stepped (`active` 0), so
-  the GUI takes the first step itself.
+  active one, whose rectangle comes with the result. On a busy machine a
+  windowless page then stays where it is; on a calm one the engine scrolls
+  it, a moment after that rectangle was told, so the rectangle may be old.
+  The helper runs a script that goes to the match by its number in the
+  page's text, and by its place only when the counts differ (a field). It
+  scrolls a box in the page too, but not inside a frame that scrolls. A new
+  search is at no match until it is stepped (`active` 0), so the GUI takes
+  the first step itself.
 - **Site icons** (`ev_favicon` 0x43, `site_icon_req` 0x1D, `ev_site_icon`
   0x4F): the helper says that a page has one, and fetches it only when it is
   asked to, with the engine's `download_image`: in the page's renderer, over

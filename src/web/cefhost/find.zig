@@ -1,9 +1,10 @@
 //! Find in page (capability "find"). The engine marks the matches and counts
 //! them; that the page scrolls to the one it is at is ours (`find.js`).
 //!
-//! MEASURED on CEF 158, also with the page focused and with a page that keeps
-//! drawing: the active match moves, its rectangle comes with the result, and
-//! a windowless page stays where it is.
+//! MEASURED on CEF 158 with a windowless page: on a busy machine the page
+//! stays where it is, on a calm one the engine scrolls it, a moment AFTER it
+//! has told the match's rectangle. So the rectangle may be old, and `find.js`
+//! goes by the number of the match first.
 
 const std = @import("std");
 const cef = @import("cef");
@@ -67,19 +68,21 @@ pub fn findStop(self: *Host, req: proto.FindStop) void {
 
 pub fn onResult(self: *Host, v: *View, count: c_int, active: c_int, rect: cef.cef_rect_t, final: bool) void {
     self.post(proto.EvFindResult{ .view = v.id, .count = count, .active = active, .final = @intFromBool(final) });
-    if (final and v.finding.asked and active > 0 and rect.height > 0) scrollTo(self, v, rect) catch {};
+    if (final and v.finding.asked and active > 0 and rect.height > 0) scrollTo(self, v, rect, active, count) catch {};
 }
 
 /// `rect` is in the view's coordinates. The page can see the text it is given,
 /// which is its own: there is a match.
-fn scrollTo(self: *Host, v: *View, rect: cef.cef_rect_t) !void {
+fn scrollTo(self: *Host, v: *View, rect: cef.cef_rect_t, active: c_int, count: c_int) !void {
     const size = host_mod.viewPoint(v, v.w, v.h);
     if (size.x <= 0 or size.y <= 0) return;
-    const code = try std.fmt.allocPrint(self.gpa, "{s}({d},{d},{f})", .{
+    const code = try std.fmt.allocPrint(self.gpa, "{s}({d},{d},{f},{d},{d})", .{
         @embedFile("../find.js"),
         (@as(f64, @floatFromInt(rect.x)) + @as(f64, @floatFromInt(rect.width)) / 2) / @as(f64, @floatFromInt(size.x)),
         (@as(f64, @floatFromInt(rect.y)) + @as(f64, @floatFromInt(rect.height)) / 2) / @as(f64, @floatFromInt(size.y)),
         std.json.fmt(v.finding.text, .{}),
+        active,
+        count,
     });
     defer self.gpa.free(code);
     const browser = v.browser orelse return;
