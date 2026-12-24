@@ -41,7 +41,9 @@ const idle_timeout_ms: c_int = 50;
 /// for the clock are the engine's delayed tasks and our own deadlines, which
 /// are counted in seconds.
 const quiet_timeout_ms: c_int = 100;
-const quiet_after_ms: i64 = 100;
+/// Long enough for what an event sets off in the engine to show at its
+/// descriptors, and no longer: a blinking caret starts it twice a second.
+const quiet_after_ms: i64 = 30;
 
 /// Poll timeout while a blocking-webRequest decision is outstanding.
 /// The reply travels renderer -> browser process and is only delivered

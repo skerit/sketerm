@@ -42,7 +42,7 @@ is on (`WebFace.syncMaxFps`, re-read on realize and `enter-monitor`).
 **The helper's loop sleeps when nothing happens (`enginewake.zig`).** It
 used to turn the engine every 5 ms for as long as a page was open, which
 was all of the browser's idle processor use. It still does while anything
-goes on; 100 ms after the last thing it waits, at most 100 ms, for the
+goes on; 30 ms after the last thing it waits, at most 100 ms, for the
 clients AND for the descriptors of the engine's own pump, a source of
 GLib's default main context. `external_message_pump` would tell the times
 of delayed tasks as well, but it cuts nested runs into slices

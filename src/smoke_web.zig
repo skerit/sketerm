@@ -11085,6 +11085,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // ── Stage 4: keyboard text entry ──────────────────────────────
     cl.navigate(input_page);
     cl.send(proto.InputFocus{ .view = view_id, .focused = 1 });
+    // `autofocus` acts some time after the load, and a key before it is lost.
+    const focus_by = nowMs() + 10_000;
+    while (std.mem.indexOf(u8, cl.evalWait("document.activeElement.tagName", false, 5_000), "INPUT") == null) {
+        if (nowMs() > focus_by) fail("stage 4 typing: the field never had the focus");
+        _ = cl.drive(20, 0);
+    }
     cl.typeKey(0x68, "h");
     cl.typeKey(0x69, "i");
     if (!cl.waitTitle("typed:hi", 15_000)) {
