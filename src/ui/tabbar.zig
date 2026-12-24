@@ -227,11 +227,12 @@ fn tabSizeAllocate(widget: [*c]c.GtkWidget, width: c_int, height: c_int, baselin
     const icon_w = measureChildWidth(t.icon, height);
     const title_w = measureChildWidth(t.label, height);
 
-    // No indicator button and title_inverted is false, so neither the
-    // close button nor anything else reserves space: the close button is
-    // placed at the end and the title may extend under it. The agents
-    // badge may not: while it shows, the group keeps clear of the close
-    // button so a hovered tab cannot cover its count.
+    // The close button is placed at the end. On the selected tab it always
+    // shows, so the title stops before it; on another one it only shows
+    // under the pointer, and a long title may extend under it (it gets a
+    // background then, `installCss`). The agents badge never may: a hovered
+    // tab would cover its count.
+    const selected = c.gtk_widget_get_state_flags(widget) & c.GTK_STATE_FLAG_SELECTED != 0;
     const badge_shown = c.gtk_widget_get_visible(@ptrCast(t.agents.box)) != 0;
     const badge_w = if (badge_shown) measureChildWidth(t.agents.box, height) else 0;
     var end_w: c_int = 0;
@@ -239,11 +240,11 @@ fn tabSizeAllocate(widget: [*c]c.GtkWidget, width: c_int, height: c_int, baselin
         if (c.gtk_widget_get_visible(@ptrCast(cb)) != 0) {
             const close_w = measureChildWidth(cb, height);
             allocateChild(cb, width - close_w, close_w, height, baseline);
-            if (badge_shown) end_w = close_w;
+            if (badge_shown or selected) end_w = close_w;
         }
     }
 
-    const group = centerGroup(width - end_w, icon_w + title_w + badge_w);
+    const group = centerGroup(width, end_w, icon_w + title_w + badge_w);
     var center_x = group.x;
     var center_width = group.width;
 
@@ -266,18 +267,11 @@ fn tabSizeAllocate(widget: [*c]c.GtkWidget, width: c_int, height: c_int, baselin
 const Span = struct { x: c_int, width: c_int };
 
 /// Where the icon+title group of `content` px sits in a tab `width` px
-/// wide: centred across the full width, never wider than it and never
-/// spilling past the reserved edges (both zero-width here).
-fn centerGroup(width: c_int, content: c_int) Span {
-    const start_width: c_int = 0;
-    const end_width: c_int = 0;
-    var center_width = @min(width - start_width - end_width, content);
-    if (center_width < 0) center_width = 0;
-    const hi = width - center_width - end_width;
-    var center_x = @divTrunc(width - center_width, 2);
-    if (center_x < start_width) center_x = start_width;
-    if (center_x > hi) center_x = hi;
-    return .{ .x = center_x, .width = center_width };
+/// wide: centred across the full width, but never reaching into the `end`
+/// px at its end.
+fn centerGroup(width: c_int, end: c_int, content: c_int) Span {
+    const w = std.math.clamp(content, 0, @max(width - end, 0));
+    return .{ .x = @max(@min(@divTrunc(width - w, 2), width - end - w), 0), .width = w };
 }
 
 /// Tab `snapshot`: draw the active effects BEHIND, then the tab's children
@@ -641,6 +635,8 @@ pub const TabBar = struct {
                     c.gtk_widget_remove_css_class(s, "hidden");
                 }
             }
+            // Its close button claims room of its own or gives it back.
+            c.gtk_widget_queue_allocate(t.tab_box);
             c.gtk_widget_queue_draw(t.tab_box);
         }
         // A newly unselected page may still be glowing even if output has
@@ -1014,6 +1010,9 @@ fn installCss(any_widget: *c.GtkWidget) void {
         \\  transition: opacity 150ms ease-in-out;
         \\}
         \\tab:hover .tab-close-button, tab:selected .tab-close-button { opacity: 1; }
+        \\tab:hover:not(:selected) .tab-close-button:not(:hover) {
+        \\  background-color: var(--headerbar-bg-color, @headerbar_bg_color);
+        \\}
         \\/* Lifted tab during a reorder: opaque so it hides tabs underneath
         \\   (libadwaita's `dnd tab` representation). */
         \\tab.dragging {
@@ -1439,12 +1438,17 @@ fn wakeDelayMs(deadline_us: i64, now_us: i64) c.guint {
 
 const testing = std.testing;
 
-test "the icon and title group is centred, never wider than the tab" {
-    try testing.expectEqual(Span{ .x = 29, .width = 60 }, centerGroup(118, 60));
-    try testing.expectEqual(Span{ .x = 0, .width = 118 }, centerGroup(118, 400));
+test "the icon and title group is centred, and stays clear of the close button" {
+    try testing.expectEqual(Span{ .x = 29, .width = 60 }, centerGroup(118, 0, 60));
+    try testing.expectEqual(Span{ .x = 0, .width = 118 }, centerGroup(118, 0, 400));
     // An odd leftover rounds toward the start.
-    try testing.expectEqual(Span{ .x = 2, .width = 5 }, centerGroup(10, 5));
-    try testing.expectEqual(Span{ .x = 0, .width = 0 }, centerGroup(0, 30));
+    try testing.expectEqual(Span{ .x = 2, .width = 5 }, centerGroup(10, 0, 5));
+    try testing.expectEqual(Span{ .x = 0, .width = 0 }, centerGroup(0, 0, 30));
+    // Centred as if there were no button, until it would reach it.
+    try testing.expectEqual(Span{ .x = 29, .width = 60 }, centerGroup(118, 24, 60));
+    try testing.expectEqual(Span{ .x = 4, .width = 90 }, centerGroup(118, 24, 90));
+    try testing.expectEqual(Span{ .x = 0, .width = 94 }, centerGroup(118, 24, 400));
+    try testing.expectEqual(Span{ .x = 0, .width = 0 }, centerGroup(10, 24, 30));
 }
 
 test "the separators on both sides of the selected tab are hidden" {
