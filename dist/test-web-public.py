@@ -110,7 +110,8 @@ class Server:
             lines = data.split(b"\r\n\r\n")[0].decode("latin1").split("\r\n")
             method, target, _ = lines[0].split(" ")
             headers = {k.lower(): v.strip() for k, v in (line.split(":", 1) for line in lines[1:])}
-            self.note(kind="request", at=at, peer=peer, host=headers.get("host", ""), path=target, method=method)
+            self.note(kind="request", at=at, peer=peer, host=headers.get("host", ""), path=target, method=method,
+                      language=headers.get("accept-language"))
             if "sec-websocket-key" in headers:
                 key = hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode())
                 s.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -718,6 +719,28 @@ const done=await Promise.all(all);return [done.length,done.filter(x=>x).length];
             self.assertEqual(self.hits(False) + self.hits(True), [])
         finally:
             mcp.close()
+
+    def test_18_with_languages_and_a_time_zone(self):
+        wanted = dict(languages=["nl-BE", "nl", "en"], timezone="Asia/Tokyo")
+        for route in ("direct", "via:far"):
+            with self.subTest(route=route):
+                facts = self.mcp.tool("web_open", url="http://app.test/", snapshot="none", ephemeral=True, route=route,
+                                      policy=dict(public_subresources=True, block_ads=False), timeout_ms=30000, **wanted)
+                pane = facts["view"]
+                self.assertEqual(facts["page_locale"], wanted)
+                self.assertEqual(self.mcp.evaluate(pane, "return [navigator.languages.join(),"
+                                                         "Intl.DateTimeFormat().resolvedOptions().locale,"
+                                                         "Intl.DateTimeFormat().resolvedOptions().timeZone].join(' ')"),
+                                 "nl-BE,nl,en nl-BE Asia/Tokyo")
+                self.assertEqual(self.load(pane, "fetch", "http://api.test/data.json"), "ok")
+                self.assertEqual({h["language"] for h in self.hits(False) if h["kind"] == "request"},
+                                 {"nl-BE,nl;q=0.9,en;q=0.8"})
+                # Its addresses are checked like those of any other such view.
+                self.assertEqual(self.load(pane, "image", "http://lan.test/x.png"), "failed")
+                check = self.policy(pane)["address_check"]
+                self.assertEqual((check["checked"], check["refused"]), (True, 1))
+                self.mcp.tool("web_close", pane=pane)
+        self.assert_nothing_private()
 
     def test_20_via_checks_on_the_far_machine(self):
         if OPTIONS.far_mux:

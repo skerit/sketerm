@@ -603,6 +603,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         webScrollbarStage(allocator, exe, rt);
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_MCP_WEBLOCALE_ONLY") != null) {
+        var bin_buf: [4096:0]u8 = undefined;
+        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine missing for the page locale stage");
+        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
+        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
+        webLocaleStage(allocator, exe, rt);
+        return 0;
+    }
     // The headful audit alone, in the product's default MCP lane.
     if (c.getenv("SKETERM_SMOKE_MCP_HEADFUL_ONLY") != null) {
         var bin_buf: [4096:0]u8 = undefined;
@@ -4620,6 +4628,243 @@ fn webScrollbarStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []con
     say("smoke-mcp: hide_scrollbars lays a tall 640x360 page out at clientWidth 640 (and keeps it across a navigation), a plain view loses the scrollbar width, and a helper without hide-scrollbars refuses");
 }
 
+/// Pages that report what each kind of script sees of the language and the time zone, over loopback HTTP. The page
+/// comes from 127.0.0.1 and its frame from localhost, which are two sites.
+const LocaleHttp = struct {
+    lis: tcpserver.Listener = .{ .backlog = 32, .poll_ms = 100 },
+
+    const seen =
+        \\const seen = async () => {
+        \\  const f = Intl.DateTimeFormat().resolvedOptions(), at = m => new Date(2026, m, 15).getTimezoneOffset();
+        \\  return [navigator.language, navigator.languages, f.locale, Intl.NumberFormat().resolvedOptions().locale,
+        \\    f.timeZone, at(0), at(6), await (await fetch('/header', {cache: 'no-store'})).text()].join('|');
+        \\};
+        \\
+    ;
+    const page =
+        \\<!doctype html><title>locale</title><script src="/seen.js"></script><script>
+        \\const heard = (target, start) => new Promise((yes, no) => {
+        \\  target.addEventListener('message', e => yes(e.data)); start(); setTimeout(() => no('no answer'), 15000);
+        \\});
+        \\const all = async () => {
+        \\  const out = {document: header, page: await seen()};
+        \\  [out.frame_document, out.frame] = await heard(window, () => {
+        \\    const f = document.createElement('iframe');
+        \\    f.src = 'http://localhost:' + location.port + '/frame'; document.body.append(f);
+        \\  });
+        \\  const w = new Worker('/worker.js');
+        \\  out.worker = await heard(w, () => w.postMessage(1));
+        \\  const s = new SharedWorker('/worker.js').port;
+        \\  out.shared_worker = await heard(s, () => { s.start(); s.postMessage(1); });
+        \\  await navigator.serviceWorker.register('/worker.js');
+        \\  const active = (await navigator.serviceWorker.ready).active, pipe = new MessageChannel();
+        \\  out.service_worker = await heard(pipe.port1, () => { pipe.port1.start(); active.postMessage(1, [pipe.port2]); });
+        \\  return Object.entries(out).map(([k, v]) => k + '=' + v).join('\n');
+        \\};
+        \\</script><body>
+    ;
+    const worker = seen ++
+        \\oninstall = () => self.skipWaiting?.();
+        \\onconnect = e => { e.ports[0].onmessage = async () => e.ports[0].postMessage(await seen()); };
+        \\onmessage = async e => (e.ports[0] ?? self).postMessage(await seen());
+    ;
+
+    fn onConn(_: ?*anyopaque, afd: c_int) bool {
+        var buf: [8192]u8 = undefined;
+        const raw = tcpserver.readRequest(afd, &buf, 3000);
+        const path_start = (std.mem.indexOfScalar(u8, raw, ' ') orelse return false) + 1;
+        const path = raw[path_start .. std.mem.indexOfScalarPos(u8, raw, path_start, ' ') orelse return false];
+        const name = "accept-language:";
+        const header = if (std.ascii.findIgnoreCase(raw, name)) |at|
+            std.mem.trim(u8, raw[at + name.len .. std.mem.indexOfPos(u8, raw, at, "\r\n") orelse raw.len], " ")
+        else
+            "none";
+        var out: [4096]u8 = undefined;
+        if (std.mem.eql(u8, path, "/header")) {
+            tcpserver.respondOk(afd, "text/plain", header, "");
+        } else if (std.mem.eql(u8, path, "/seen.js")) {
+            tcpserver.respondOk(afd, "text/javascript", seen, "");
+        } else if (std.mem.eql(u8, path, "/worker.js")) {
+            tcpserver.respondOk(afd, "text/javascript", worker, "");
+        } else if (std.mem.eql(u8, path, "/frame")) {
+            const said = "<script src=/seen.js></script><script>seen().then(s => parent.postMessage(['{s}', s], '*'))</script>";
+            tcpserver.respondOk(afd, "text/html", std.fmt.bufPrint(&out, said, .{header}) catch return false, "");
+        } else if (std.mem.startsWith(u8, path, "/page")) {
+            tcpserver.respondOk(afd, "text/html", std.fmt.bufPrint(&out, "{s}<script>const header = '{s}'</script>", .{ page, header }) catch return false, "");
+        } else tcpserver.respondOk(afd, "text/plain", "", "");
+        return false;
+    }
+};
+
+fn localeEval(m: *Mcp, arena: std.mem.Allocator, view: i64, comptime code: []const u8, comptime what: []const u8) []const u8 {
+    m.sendTool("web_eval", std.fmt.allocPrint(arena, "{{\"pane\":{d},\"code\":\"" ++ code ++ "\",\"strict\":true,\"timeout_ms\":60000}}", .{view}) catch fail("oom"));
+    return capSc(arena, m.recvLine(70_000), what, false).get("value").?.object.get("value").?.string;
+}
+
+/// Every kind of script of tab `view` sees `want`, and its documents were asked for with the header `want` ends in.
+fn expectLocale(m: *Mcp, arena: std.mem.Allocator, view: i64, want: []const u8, comptime what: []const u8) void {
+    const got = localeEval(m, arena, view, "all()", what);
+    const header = want[std.mem.lastIndexOfScalar(u8, want, '|').? + 1 ..];
+    var places: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, got, '\n');
+    while (it.next()) |line| : (places += 1) {
+        const at = std.mem.indexOfScalar(u8, line, '=') orelse fail(what ++ ": a line without a place");
+        const expected = if (std.mem.endsWith(u8, line[0..at], "document")) header else want;
+        if (std.mem.eql(u8, line[at + 1 ..], expected)) continue;
+        std.debug.print("smoke-mcp: {s}: wanted {s}, saw\n{s}\n", .{ what, expected, got });
+        fail("a page's language and time zone do not agree: " ++ what);
+    }
+    if (places != 7) fail(what ++ ": not every place answered");
+}
+
+/// What this stage's browsers with a language or a zone have on disk, named after the server's process: a socket each,
+/// and a folder per throwaway identity that sees several languages.
+fn localeFiles(rt: []const u8) struct { sockets: usize = 0, identities: usize = 0 } {
+    var path: [4096]u8 = undefined;
+    const top = std.fmt.bufPrintSentinel(&path, "{s}/sketerm", .{rt}, 0) catch return .{};
+    var sockets: usize = 0;
+    var identities: usize = 0;
+    const outer = c.opendir(top.ptr) orelse return .{};
+    defer _ = c.closedir(outer);
+    while (c.readdir(outer)) |ent| {
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
+        if (!std.mem.startsWith(u8, name, "mcp-")) continue;
+        var sub: [4096]u8 = undefined;
+        const inner = c.opendir((std.fmt.bufPrintSentinel(&sub, "{s}/{s}", .{ top, name }, 0) catch continue).ptr) orelse continue;
+        defer _ = c.closedir(inner);
+        while (c.readdir(inner)) |file| {
+            const base = std.mem.span(@as([*:0]const u8, @ptrCast(&file.*.d_name)));
+            if (!std.mem.startsWith(u8, base, "web.p")) continue;
+            if (std.mem.endsWith(u8, base, ".sock")) sockets += 1;
+            var cache: [4096]u8 = undefined;
+            const kept = c.opendir((std.fmt.bufPrintSentinel(&cache, "{s}/{s}/{s}", .{ top, name, base }, 0) catch continue).ptr) orelse continue;
+            defer _ = c.closedir(kept);
+            while (c.readdir(kept)) |entry|
+                identities += @intFromBool(std.mem.startsWith(u8, std.mem.span(@as([*:0]const u8, @ptrCast(&entry.*.d_name))), "throwaway-"));
+        }
+    }
+    return .{ .sockets = sockets, .identities = identities };
+}
+
+fn localeSockets(rt: []const u8) usize {
+    return localeFiles(rt).sockets;
+}
+
+/// `web_open languages` and `timezone`: the header, the page, a frame of another site and the three kinds of worker
+/// say the same, a page that asks for nothing beside it sees what it always saw, and what cannot be kept is refused.
+fn webLocaleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    removeSmokeConfig(rt);
+    // The machine's own, so that the control means the same everywhere.
+    var tz: @import("util/env.zig").Saved = .{};
+    var language: @import("util/env.zig").Saved = .{};
+    tz.override("TZ", "Etc/UTC") catch fail("setenv");
+    defer tz.restore();
+    language.override("LANGUAGE", "en_US") catch fail("setenv");
+    defer language.restore();
+    var http = LocaleHttp{};
+    if (!http.lis.start(&http, &LocaleHttp.onConn)) fail("page locale stage: listen");
+    defer http.lis.deinit();
+    const open = struct {
+        fn args(a: std.mem.Allocator, port: u16, more: []const u8) []const u8 {
+            return std.fmt.allocPrint(a, "{{\"url\":\"http://127.0.0.1:{d}/page\",\"snapshot\":\"none\"{s}}}", .{ port, more }) catch fail("oom");
+        }
+        fn view(sc: std.json.ObjectMap) i64 {
+            return sc.get("view").?.integer;
+        }
+    };
+    const belgian = ",\"ephemeral\":true,\"languages\":[\"nl-BE\",\"nl\",\"en\"],\"timezone\":\"Europe/Brussels\"";
+    const own = "en-US|en-US,en|en-US|en-US|UTC|0|0|en-US,en;q=0.9";
+    {
+        var m = Mcp.spawn(allocator, exe, &.{});
+        defer m.closeStdinWait();
+        m.initialize();
+        if (!capSc(arena, m.callTool("capabilities", "{}"), "page locale preflight", false).get("web_page_locale").?.bool)
+            fail("web_page_locale was not offered before the engine started");
+        m.sendTool("web_open", open.args(arena, http.lis.port, belgian));
+        const sc = capSc(arena, m.recvLine(60_000), "page locale open", false);
+        const said = sc.get("page_locale") orelse fail("the open did not say what is in force");
+        if (!std.mem.eql(u8, said.object.get("timezone").?.string, "Europe/Brussels") or said.object.get("languages").?.array.items.len != 3)
+            fail("the open said another language or zone than asked");
+        expectLocale(&m, arena, open.view(sc), "nl-BE|nl-BE,nl,en|nl-BE|nl-BE|Europe/Brussels|-60|-120|nl-BE,nl;q=0.9,en;q=0.8", "a Belgian page");
+
+        // Beside it, one that asks for nothing.
+        m.sendTool("web_open", open.args(arena, http.lis.port, ""));
+        const plain = capSc(arena, m.recvLine(60_000), "plain open beside it", false);
+        if (plain.get("page_locale") != null) fail("a plain open reported a language or a zone");
+        expectLocale(&m, arena, open.view(plain), own, "a page that asked for nothing");
+
+        // The same again shares its browser; a zone alone keeps the language.
+        m.sendTool("web_open", open.args(arena, http.lis.port, belgian));
+        const again = capSc(arena, m.recvLine(60_000), "a second Belgian page", false);
+        if (localeSockets(rt) != 1) fail("two pages with one language and zone did not share a browser");
+        if (!std.mem.eql(u8, localeEval(&m, arena, open.view(sc), "(document.cookie = 'who=first', document.cookie)", "a cookie"), "who=first"))
+            fail("a page with a language has no cookies");
+        if (localeEval(&m, arena, open.view(again), "document.cookie", "the other page's cookies").len != 0)
+            fail("two throwaway identities with one language share their cookies");
+        if (localeFiles(rt).identities != 2) fail("two identities with several languages do not have a folder each");
+        m.sendTool("web_open", open.args(arena, http.lis.port, ",\"ephemeral\":true,\"timezone\":\"America/New_York\""));
+        const york = capSc(arena, m.recvLine(60_000), "a zone alone", false);
+        expectLocale(&m, arena, open.view(york), "en-US|en-US,en|en-US|en-US|America/New_York|300|240|en-US,en;q=0.9", "a zone alone");
+        if (localeSockets(rt) != 2) fail("another zone did not get a browser of its own");
+
+        // Each browser ends with its last page, and the next page starts it again.
+        for ([_]std.json.ObjectMap{ sc, york }) |gone|
+            _ = capSc(arena, m.callTool("web_close", std.fmt.allocPrint(arena, "{{\"pane\":{d}}}", .{open.view(gone)}) catch fail("oom")), "close", false);
+        if (localeSockets(rt) != 1) fail("a browser outlived its last page, or went before it");
+        const swept = nowMs() + 20_000;
+        while (localeFiles(rt).identities != 1) {
+            if (nowMs() > swept) fail("a closed page left its identity's folder");
+            _ = c.usleep(200_000);
+        }
+        const started = nowMs();
+        _ = capSc(arena, m.callTool("web_close", std.fmt.allocPrint(arena, "{{\"pane\":{d}}}", .{open.view(again)}) catch fail("oom")), "last close", false);
+        std.debug.print("smoke-mcp: closing the last page of such a browser took {d} ms\n", .{nowMs() - started});
+        if (localeSockets(rt) != 0) fail("a browser outlived its last page");
+        m.sendTool("web_open", open.args(arena, http.lis.port, ",\"ephemeral\":true,\"languages\":[\"is-IS\"]"));
+        const iceland = capSc(arena, m.recvLine(60_000), "a language without word files", false);
+        expectLocale(&m, arena, open.view(iceland), "is-IS|is-IS|is-IS|is-IS|UTC|0|0|is-IS,is;q=0.9", "a language the engine has no words in");
+
+        // Refused, with nothing opened.
+        const before = capSc(arena, m.callTool("web_tabs", "{}"), "tabs", false).get("count").?.integer;
+        for ([_][2][]const u8{
+            .{ ",\"languages\":[\"nl-BE\"]", "ephemeral:true" },
+            .{ ",\"profile\":\"work\",\"timezone\":\"Europe/Brussels\"", "ephemeral:true" },
+            .{ ",\"ephemeral\":true,\"languages\":[\"dutch\"]", "not a language tag" },
+            .{ ",\"ephemeral\":true,\"timezone\":\"Europe/Brussel\"", "not a time zone" },
+            // The engine knows it as `nl`, which only the engine can say.
+            .{ ",\"ephemeral\":true,\"languages\":[\"nld\"]", "does not know the language 'nld' by that name" },
+        }) |bad| {
+            m.sendTool("web_open", open.args(arena, http.lis.port, bad[0]));
+            const line = m.recvLine(60_000);
+            _ = capSc(arena, line, "a refused language or zone", true);
+            if (std.mem.indexOf(u8, line, bad[1]) == null) {
+                say(line);
+                fail("a language or zone was refused with another sentence");
+            }
+        }
+        if (capSc(arena, m.callTool("web_tabs", "{}"), "tabs", false).get("count").?.integer != before) fail("a refused open left a tab");
+    }
+    for ([_][2][*:0]const u8{ .{ "SKETERM_WEB_DISABLE_PAGE_LOCALE", "page-locale" }, .{ "SKETERM_WEB_FAIL_LANGUAGE", "would contradict the Accept-Language header" } }) |fault| {
+        _ = c.setenv(fault[0], "1", 1);
+        defer _ = unsetEnv(fault[0]);
+        var m = Mcp.spawn(allocator, exe, &.{});
+        defer m.closeStdinWait();
+        m.initialize();
+        m.sendTool("web_open", open.args(arena, http.lis.port, belgian));
+        const line = m.recvLine(60_000);
+        _ = capSc(arena, line, "a helper that cannot", true);
+        if (std.mem.indexOf(u8, line, std.mem.span(fault[1])) == null) {
+            say(line);
+            fail("a helper that cannot give a page its language did not say so");
+        }
+        if (localeSockets(rt) != 0) fail("a helper that cannot was kept running");
+    }
+    say("smoke-mcp: web_open languages and timezone: the header, page, frame of another site, worker, shared worker and service worker agree, a plain page beside it is unchanged, browsers are shared and end with their last page, and what cannot be kept is refused");
+}
+
 /// Recorded-motion replay through MCP: `capabilities.web_motion*`
 /// before and after `sketerm motion install`, `web_act motion:"replay"`
 /// reporting `motion:"replayed"` with a duration, the configured
@@ -6052,6 +6297,7 @@ fn webStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) vo
     if (@import("builtin").os.tag == .linux) webglPolicyStage(allocator, exe, rt);
     webScreenStage(allocator, exe, rt);
     webScrollbarStage(allocator, exe, rt);
+    if (@import("builtin").os.tag == .linux) webLocaleStage(allocator, exe, rt);
 
     // ── named profiles against REAL CEF ─────────────────────────────
     //

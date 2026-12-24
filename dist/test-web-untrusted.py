@@ -42,6 +42,7 @@ FOCUS_GATES = {
         "test_29_proxy_serves_loopback_and_refuses_private", "test_30_trusted_view_on_proxy_route",
         "test_31_tor_route_untrusted"),
     "SKETERM_SMOKE_WEB_UNTRUSTED_PRINT_ONLY": ("test_32_print_pdf",),
+    "SKETERM_SMOKE_WEB_UNTRUSTED_LOCALE_ONLY": ("test_33_page_languages_and_time_zone",),
 }
 
 
@@ -2343,6 +2344,32 @@ section:last-child{break-after:auto}
                     self.assertEqual(list(self.root.glob(".deck-untrusted.pdf.*.part")), [])
                 self.assertEqual(staging(Path("/tmp")), system_before, "A print staged into the shared /tmp")
                 self.mcp.tool("web_close", pane=pane)
+
+    def test_33_page_languages_and_time_zone(self):
+        # Its identity is in memory, where Chromium replaces a list of languages by its own.
+        refused = self.mcp.raw_tool("web_open", url="about:blank", ephemeral=True, languages=["nl-BE", "nl"],
+                                    policy=dict(untrusted=True, allow_hosts=["127.0.0.1"]))
+        self.assertTrue(refused.get("isError"), refused)
+        self.assertIn("one language only", refused["content"][0]["text"])
+        wanted = dict(languages=["nl-BE"], timezone="Asia/Tokyo")
+        for route in ("direct", "proxy"):
+            with self.subTest(route=route):
+                extra = {}
+                if route == "proxy":
+                    extra["route"] = self.proxy("http").route()
+                pane = self.open(untrusted=True, **extra, **wanted)
+                self.assertEqual(self.mcp.tool("web_policy", pane=pane)["page_locale"], wanted)
+                self.assertEqual(self.mcp.evaluate(pane, "return [navigator.language, navigator.languages.join(),"
+                                                         "Intl.DateTimeFormat().resolvedOptions().locale,"
+                                                         "Intl.DateTimeFormat().resolvedOptions().timeZone,"
+                                                         "new Date(2026, 0, 1).getTimezoneOffset()].join(' ');"),
+                                 "nl-BE nl-BE nl-BE Asia/Tokyo -540")
+                self.assertTrue(self.fetch(pane, self.p1.url(self.path("asked-" + route)))["ok"])
+                for path in ("/page/" + self.token, self.path("asked-" + route)):
+                    headers = {k.lower(): v for k, v in self.p1.matching(path)[-1]["headers"].items()}
+                    self.assertEqual(headers["accept-language"], "nl-BE,nl;q=0.9")
+                self.mcp.tool("web_close", pane=pane)
+                self.assertEqual(list(self.root.glob("r/sketerm/untrusted/*")), [])
 
 
 class PacketContext(PacketFixture):
