@@ -1028,6 +1028,55 @@ pub const Sub = struct {
 /// CEF starts and never changed; `Host.instance_proxy` is its url.
 pub var public_proxy: ?*publicproxy.Proxy = null;
 
+/// The languages this helper's pages were promised (`--languages`), and what the engine made of the first.
+pub const PageLanguage = struct {
+    /// Chromium reads its language from the environment on Linux only.
+    pub const supported = builtin.target.os.tag == .linux;
+
+    /// `pagelocale.Locale.languages()`; empty: the engine's own. Set by `main` before CEF starts, like the rest.
+    list: []const u8 = "",
+    first: []const u8 = "",
+    /// Holds the word files `pagelocale.linkWords` made.
+    words_dir: []const u8 = "",
+    /// The other language the engine was seen to take. Written once, on whichever thread starts that child.
+    other_buf: [32]u8 = undefined,
+    other_len: std.atomic.Value(u8) = .init(0),
+    other_claimed: std.atomic.Value(bool) = .init(false),
+
+    /// Whether a throwaway identity has to be an ordinary profile in a folder that goes with it. In an in-memory
+    /// (incognito) one Chromium replaces every list of two languages or more by the first and its own, `nl-BE,nl,en`
+    /// by `nl-BE,en-US,en` (`GetIncognitoLanguageList`), so that pages cannot tell people apart by it.
+    fn needsFiles(self: *const PageLanguage) bool {
+        return std.mem.indexOfScalar(u8, self.list, ',') != null;
+    }
+
+    /// Every child is told the language the engine took, `Intl`'s one, and the first child (the network service)
+    /// starts before any client is served.
+    fn onChildLaunch(_: [*c]cef.cef_browser_process_handler_t, command_line: [*c]cef.cef_command_line_t) callconv(.c) void {
+        defer releaseArg(command_line);
+        const get = command_line.*.get_switch_value orelse return;
+        var key = std.mem.zeroes(cef.cef_string_t);
+        defer cef.cef_string_utf16_clear(&key);
+        setStr("lang", &key);
+        const self = &page_language;
+        var buf: [32]u8 = undefined;
+        const took = userfreeInto(get(command_line, &key), &buf);
+        if (took.len == 0 or std.mem.eql(u8, took, self.first)) return;
+        if (self.other_claimed.swap(true, .acq_rel)) return;
+        @memcpy(self.other_buf[0..took.len], took);
+        self.other_len.store(@intCast(took.len), .release);
+    }
+
+    fn other(self: *const PageLanguage) ?[]const u8 {
+        const len = self.other_len.load(.acquire);
+        return if (len == 0) null else self.other_buf[0..len];
+    }
+};
+pub var page_language: PageLanguage = .{};
+
+/// The engine closes a profile's files in its own time after its last browser.
+const THROWAWAY_CLOSE_MS = 5_000;
+
 pub const Host = struct {
     gpa: std.mem.Allocator,
     out: *proto.Outbox,
@@ -1052,6 +1101,8 @@ pub const Host = struct {
     subs: std.ArrayList(Sub) = .empty,
     observers: std.ArrayList(u32) = .empty,
     views: std.ArrayList(*View) = .empty,
+    /// Destroyed throwaway identities whose folders are still there, oldest first.
+    throwaways: std.ArrayList(struct { id: u32, due_ms: i64 }) = .empty,
     /// Per-connection motion packs (capability "motion-replay").
     motion_packs: std.ArrayList(*host_motion.ConnPack) = .empty,
     /// The view a create_browser_sync call is currently building, for
@@ -1201,7 +1252,8 @@ pub const Host = struct {
     /// - `contextCreateWith`, on an untrusted helper whose context
     ///   restrictions did not take effect;
     /// - `intercept.zig`, on any helper, when a network policy fits
-    ///   neither its table nor the list of refused views.
+    ///   neither its table nor the list of refused views;
+    /// - `refuseOtherLanguage`, on a helper started with `--languages`.
     /// From then on no context, browser, background page or fetch is
     /// created, every new view is refused with this sentence, and every
     /// client is told at its handshake (`ev_route_refused`). A view that
@@ -1456,6 +1508,7 @@ pub const Host = struct {
             self.presenter = null;
         }
         self.views.deinit(self.gpa);
+        self.throwaways.deinit(self.gpa);
         for (self.subs.items) |*s| s.deinit(self.gpa);
         self.subs.deinit(self.gpa);
         self.observers.deinit(self.gpa);
@@ -1574,6 +1627,7 @@ pub const Host = struct {
     /// so a second view (or a destroyed view's successor) can never
     /// inherit another hostile page's jar.
     pub fn requireContext(self: *Host, v: *const View) SpawnRefusal!void {
+        self.refuseOtherLanguage();
         if (self.route_refusal.len != 0) return error.RouteRefused;
         if (untrusted.enabled) {
             if (!host_icpt.untrustedPolicyPresent(v.id) or v.context == 0) return error.RouteRefused;
@@ -1626,6 +1680,10 @@ pub const Host = struct {
         if (req.ephemeral == 0 and self.profile_dir.len != 0) {
             const dir_key = sanitizeContextName(req.name, self.ownerCtxId(req.id), &name_buf);
             const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.profile_dir, dir_key }) catch return;
+            setStr(path, &settings.cache_path);
+        } else if (page_language.needsFiles()) {
+            const path = self.throwawayDir(req.id, &path_buf) orelse return;
+            pathz.removeTree(path);
             setStr(path, &settings.cache_path);
         }
         defer cef.cef_string_utf16_clear(&settings.cache_path);
@@ -1691,12 +1749,29 @@ pub const Host = struct {
         for (self.contexts.items, 0..) |ctx, i| {
             if (ctx.id != id) continue;
             release(&ctx.rc.base.base);
+            if (ctx.ephemeral and page_language.needsFiles())
+                self.throwaways.append(self.gpa, .{ .id = id, .due_ms = nowMs() + THROWAWAY_CLOSE_MS }) catch {};
             _ = self.contexts.swapRemove(i);
             // Its jar died with it: keeping shadow entries would make
             // the next reconcile of a REUSED id emit deletions for
             // cookies nothing ever had.
             self.cookieSyncForgetContext(id);
             return;
+        }
+    }
+
+    /// A throwaway identity's folder (`PageLanguage.needsFiles`), a child of the root like every profile's.
+    fn throwawayDir(self: *const Host, id: u32, buf: []u8) ?[]const u8 {
+        return std.fmt.bufPrint(buf, "{s}/throwaway-{d}", .{ self.profile_dir, id }) catch null;
+    }
+
+    /// Delete the folders of throwaway identities that are gone. What one still writes afterwards goes with the
+    /// browser's whole folder.
+    pub fn sweepThrowaways(self: *Host, now_ms: i64) void {
+        while (self.throwaways.items.len != 0 and self.throwaways.items[0].due_ms <= now_ms) {
+            const gone = self.throwaways.orderedRemove(0);
+            var buf: [1024]u8 = undefined;
+            if (self.throwawayDir(gone.id, &buf)) |dir| pathz.removeTree(dir);
         }
     }
 
@@ -1711,6 +1786,19 @@ pub const Host = struct {
             defer if (global) |g| release(&g.base.base);
             if (routeMismatch(browser, if (global) |g| &g.base else null, self.instance_proxy)) |why| self.refuseRoute(why);
         }
+    }
+
+    /// Stop serving (`route_refusal`) when the engine took another language than `PageLanguage.first`: its pages'
+    /// scripts would contradict the header they were asked for with.
+    pub fn refuseOtherLanguage(self: *Host) void {
+        if (self.route_refusal.len != 0) return;
+        const other = page_language.other() orelse return;
+        self.route_refusal = std.fmt.bufPrint(
+            &self.route_refusal_buf,
+            "this browser serves nothing, because its engine does not know the language '{s}' by that name (it took '{s}') and scripts would contradict the Accept-Language header",
+            .{ page_language.first, other },
+        ) catch "this browser serves nothing, because the engine took another language than its pages were to have";
+        std.debug.print("sketerm-web: {s}\n", .{self.route_refusal});
     }
 
     /// Stop serving: see `route_refusal`. Idempotent; the first reason
@@ -9824,6 +9912,7 @@ pub fn apiHash() bool {
 pub fn executeProcess(argc: c_int, argv: [*c][*c]u8) ?u8 {
     bp_handler = std.mem.zeroes(cef.cef_browser_process_handler_t);
     bp_handler.base = staticBase(cef.cef_browser_process_handler_t);
+    if (page_language.first.len != 0) bp_handler.on_before_child_process_launch = PageLanguage.onChildLaunch;
     v8_handler = std.mem.zeroes(cef.cef_v8_handler_t);
     v8_handler.base = staticBase(cef.cef_v8_handler_t);
     v8_handler.execute = onSemPost;
@@ -9891,6 +9980,10 @@ pub fn initialize(argc: c_int, argv: [*c][*c]u8, cache_dir: []const u8, log_file
     };
     setStr(cache_dir, &settings.root_cache_path);
     setStr(log_file, &settings.log_file);
+    setStr(page_language.list, &settings.accept_language_list);
+    setStr(page_language.words_dir, &settings.locales_dir_path);
+    defer cef.cef_string_utf16_clear(&settings.accept_language_list);
+    defer cef.cef_string_utf16_clear(&settings.locales_dir_path);
     defer cef.cef_string_utf16_clear(&settings.root_cache_path);
     defer cef.cef_string_utf16_clear(&settings.log_file);
 

@@ -75,11 +75,13 @@ pub fn withDefaults(argv: []const [*:0]const u8, features: [2][:0]u8, buf: *[64]
     return buf[0 .. n + 2];
 }
 
-/// The helper's own switches that decide where it connects or how it is confined.
+/// The helper's own switches that decide where it connects, how it is confined or what its pages are told.
 const guarded_switches = [_]struct { name: []const u8, takes_value: bool }{
     .{ .name = "--proxy", .takes_value = true },
     .{ .name = "--proxy-decides-addresses", .takes_value = false },
     .{ .name = "--public-only", .takes_value = false },
+    .{ .name = "--languages", .takes_value = true },
+    .{ .name = "--timezone", .takes_value = true },
     .{ .name = "--untrusted", .takes_value = false },
     .{ .name = "--untrusted-root", .takes_value = true },
     .{ .name = "--untrusted-lifetime-fd", .takes_value = true },

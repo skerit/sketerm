@@ -219,6 +219,7 @@ fn withheld(cap: proto.Cap) bool {
         .public_subresources => "SKETERM_WEB_DISABLE_PUBLIC_SUBRESOURCES",
         .policy_any_host => "SKETERM_WEB_DISABLE_POLICY_ANY_HOST",
         .public_egress => "SKETERM_WEB_DISABLE_PUBLIC_EGRESS",
+        .page_locale => "SKETERM_WEB_DISABLE_PAGE_LOCALE",
         .web_emulation => "SKETERM_WEB_DISABLE_EMULATION",
         // Scrollbar hiding rides on the emulation frame.
         .hide_scrollbars => if (withheld(.web_emulation)) return true else "SKETERM_WEB_DISABLE_HIDE_SCROLLBARS",
@@ -800,6 +801,7 @@ pub const Server = struct {
         // and run the periodic jar reconcile. A no-op — one branch —
         // while no connection has subscribed.
         self.host.cookieSyncPump(clock.nowMs());
+        self.host.sweepThrowaways(clock.nowMs());
         // Recorded-motion replays: emit every step that is due.
         self.host.motionPump();
         // CEF callbacks queue outbound frames, so pump BEFORE flushing.
@@ -1106,6 +1108,7 @@ pub const Server = struct {
                 }
                 if (cefhost.untrusted.enabled and !withheld(.untrusted_web)) caps.add(.untrusted_web);
                 if (cefhost.public_proxy != null and !withheld(.public_egress)) caps.add(.public_egress);
+                if (cefhost.PageLanguage.supported and !withheld(.page_locale)) caps.add(.page_locale);
                 if (cefhost.isAccelerated()) caps.add(.frames_dmabuf);
                 if (cefhost.webgl == .software) caps.add(.software_webgl);
                 if (cefhost.webgl == .hardware) caps.add(.webgl_gpu);
@@ -1121,6 +1124,7 @@ pub const Server = struct {
                     .caps = caps.slice(),
                 }, null);
                 cn.greeted = true;
+                self.host.refuseOtherLanguage();
                 if (self.host.route_refusal.len != 0)
                     try cn.out.post(proto.EvRouteRefused{ .reason = self.host.route_refusal }, null);
             },

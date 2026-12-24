@@ -337,6 +337,9 @@ H.264/AAC) while the distro build enables them.
   goes through Chromium. Never open a socket for page content beside it, and
   never let a client report a check that nobody made (`address_check`).
   `zig build smoke-web-public` proves it with real addresses.
+- **A page's language and time zone belong to the whole PROCESS too**
+  (`--languages`, `--timezone`, `pagelocale.zig`). Never set either for one
+  view: header, page, foreign frames and workers would disagree.
 - **The helper loop never sleeps for the engine.** One loop serves every
   client and view. What has to wait for an engine callback is parked and
   resumed when it comes (`Conn.parked` for a saved profile that is still
@@ -643,6 +646,7 @@ put new detail there rather than here.
 - The headful audit: "looks headful" is a gate (smoke-mcp)
 - Chromium's own extensions are off for assistants (found 2026-12-22)
 - Shared memory in a container (found 2026-12-22)
+- The languages and time zone of a page (capability "page-locale", measured 2026-12-24)
 - Real geometry for GUI views (`view_screen`, capability "view-screen")
 - Keyboard layout map and EyeDropper (investigated 2026-10-12, unchanged)
 - Cookies and site data: what the engine will and will not do

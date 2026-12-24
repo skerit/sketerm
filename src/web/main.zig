@@ -36,11 +36,14 @@ const cef = @import("cef");
 const untrusted_env = @import("untrusted_env.zig");
 const webroute = @import("route.zig");
 const publicproxy = @import("publicproxy.zig");
+const pagelocale = @import("pagelocale.zig");
 
 const USAGE =
     \\sketerm-web --socket PATH [--cache-dir PATH] [--proxy URL [--proxy-decides-addresses]]
     \\           [--public-only]  (reach public addresses only; --proxy must then
     \\            be a socks5 url that refuses the others)
+    \\           [--languages TAG,TAG...] [--timezone NAME]  (what the pages, their
+    \\            workers and the Accept-Language header say; Linux)
     \\           [--linger-ms N]
     \\           [--stream-dir PATH]  (pushed-stream sockets; default: beside
     \\            --socket, or a private dir under $XDG_RUNTIME_DIR)
@@ -148,6 +151,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var instance_proxy: []const u8 = "";
     var proxy_decides_addresses = false;
     var public_only = false;
+    // Outlives CEF, whose settings and callbacks read it.
+    const Asked = struct {
+        var locale: pagelocale.Locale = .{};
+    };
     var frames_inline = false;
     var linger_ms: i64 = 0;
     var i: usize = 1;
@@ -202,6 +209,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             proxy_decides_addresses = true;
         } else if (std.mem.eql(u8, a, "--public-only")) {
             public_only = true;
+        } else if (std.mem.eql(u8, a, "--languages") and i + 1 < argv.len) {
+            i += 1;
+            Asked.locale.addList(std.mem.span(argv[i])) catch |e| {
+                std.debug.print("sketerm-web: --languages: {s}\n", .{@errorName(e)});
+                return 2;
+            };
+        } else if (std.mem.eql(u8, a, "--timezone") and i + 1 < argv.len) {
+            i += 1;
+            Asked.locale.timezone = pagelocale.zone(std.mem.span(argv[i])) orelse {
+                std.debug.print("sketerm-web: --timezone names no time zone of the IANA database\n", .{});
+                return 2;
+            };
         } else if (std.mem.eql(u8, a, "--linger-ms") and i + 1 < argv.len) {
             // Broker-owned lifecycle: survive the LAST client's exit
             // and keep listening this long for the next one, then run
@@ -239,6 +258,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         };
         cefhost.public_proxy = &S.proxy;
         instance_proxy = S.proxy.url();
+    }
+    if (Asked.locale.present()) {
+        const dir = cache_dir orelse return 2;
+        takeLocale(&Asked.locale, dir) catch |e| {
+            std.debug.print("sketerm-web: the pages' languages and time zone could not be prepared: {s}\n", .{@errorName(e)});
+            return 1;
+        };
     }
     if (restricted) {
         if (!subprocess) {
@@ -349,6 +375,34 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         };
     }
     c._exit(exit_code);
+}
+
+/// Give this process, and so every child of it, the languages and the time zone its pages are to have. Before CEF,
+/// which reads both once: the zone from TZ, the language from LANGUAGE.
+fn takeLocale(locale: *const pagelocale.Locale, cache: []const u8) !void {
+    if (!cefhost.PageLanguage.supported) return error.LinuxOnly;
+    // An untrusted identity is in memory, where Chromium keeps no list (`PageLanguage.needsFiles`).
+    if (untrusted.enabled and locale.several()) return error.UntrustedTakesOneLanguage;
+    var z: [64:0]u8 = undefined;
+    if (locale.timezone.len != 0) {
+        const name = try std.fmt.bufPrintSentinel(&z, "{s}", .{locale.timezone}, 0);
+        if (c.setenv("TZ", name.ptr, 1) != 0) return error.Environment;
+    }
+    if (locale.languages().len == 0) return;
+    const first = try std.fmt.bufPrintSentinel(&z, "{s}", .{locale.first()}, 0);
+    if (c.setenv("LANGUAGE", first.ptr, 1) != 0) return error.Environment;
+    const Words = struct {
+        var buf: [4096]u8 = undefined;
+    };
+    const words = try std.fmt.bufPrint(&Words.buf, "{s}/words", .{cache});
+    pathz.removeTree(words);
+    try pathz.makeDirs(words, 0o700);
+    // Smoke seam: without its word files the engine takes another language, and has to be caught at it.
+    const wanted = if (c.getenv("SKETERM_WEB_FAIL_LANGUAGE") != null) "en-US" else locale.first();
+    try pagelocale.linkWords(build_options.cef_release_dir ++ "/locales", words, wanted);
+    cefhost.page_language.list = locale.languages();
+    cefhost.page_language.first = locale.first();
+    cefhost.page_language.words_dir = words;
 }
 
 /// Re-exec this binary with LD_PRELOAD pointing at the CEF library the

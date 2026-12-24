@@ -114,6 +114,9 @@ pub const CAP_PUBLIC_SUBRESOURCES = "public-subresources";
 /// answers `net_policy_req` with `ev_public_egress` too. Without it a public view opens only on a route whose
 /// proxy resolves the names, and no client may say that addresses are checked.
 pub const CAP_PUBLIC_EGRESS = "public-egress";
+/// The helper takes `--languages` and `--timezone` (`web/pagelocale.zig`) and serves nothing when the engine made
+/// something else of the languages. A client that needs either opens nothing on a helper without this.
+pub const CAP_PAGE_LOCALE = "page-locale";
 /// `intercept_log` and `net_log` carry a trailing `NetDetail` block: per
 /// entry the response content type and status text, the net error a load
 /// ended with, whether the hop ended in a server redirect, and the seq of
@@ -666,6 +669,7 @@ pub const Cap = enum {
     site_icon,
     policy_any_host,
     scripts_blocked,
+    page_locale,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {

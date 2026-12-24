@@ -1153,6 +1153,43 @@ the temporary directory has more room. It says so once on stderr. `--shm-size=1g
 with a 64 MB one (`SKETERM_SMOKE_WEB_SHM_ONLY=1` runs it alone); against a build without the
 switch it fails.
 
+## The languages and time zone of a page (capability "page-locale", measured 2026-12-24)
+
+A helper started with `--languages nl-BE,nl,en` and `--timezone Europe/Brussels`
+(`main.takeLocale`, `web/pagelocale.zig`) gives them to every page. All on CEF 158, Linux, each
+measured in the page, a frame of another site, a dedicated, a shared and a service worker, which
+never disagreed: these are properties of the process tree.
+
+- **The time zone is `TZ`**, set before the zygotes fork. ICU has its own zone database, so a
+  machine without `/usr/share/zoneinfo` is fine, and with a name it does not know it goes on in
+  UTC, as `Etc/Unknown`: hence the list in `timezones.txt`. Every name in it was accepted by `Intl`
+  and every name `Intl.supportedValuesOf` gives is in it. `Intl` answers some by an older name
+  (`Asia/Kolkata` is `Asia/Calcutta`), 148 of 597.
+- **Header and `navigator` are `CefSettings.accept_language_list`**, which every request context
+  takes over.
+- **A throwaway identity with two languages or more is an ordinary profile in a folder**
+  (`PageLanguage.needsFiles`, `<cache>/throwaway-<id>`), not an in-memory one. Chromium replaces the
+  list of every off-the-record profile (`language::GetIncognitoLanguageList`, no switch, no
+  preference): `nl-BE,nl,en` became `nl-BE,en-US,en` and `nl,nl-BE` `nl-NL,nl,en-US,en`; one
+  language alone stays. The folder is deleted 5 s after the identity is destroyed
+  (`sweepThrowaways`) and with the browser's whole folder at its end. An untrusted identity has to
+  be in memory (`untrusted.configureContext` sets it up before it opens), so it takes one language.
+- **`Intl` is the engine's own language**, and on Linux that is neither `--lang` nor
+  `CefSettings.locale` but `LANGUAGE`, and only as far as `locales/<tag>.pak` exists: with
+  `LANGUAGE=nl-BE` it became `nl`, whose dates read 1-1-1970 where a Belgian's read 1/1/1970. So
+  the helper gets a words folder of its own (`locales_dir_path`) with links to the nearest language
+  under exactly the name asked for. Any well-formed tag works that way, also one Chromium has no
+  words for (`is-IS`), except a code ICU renames (`nld`, `iw`, `en-UK`): it looks for the file under
+  the new name, finds none and falls back to `en-US`.
+- **What the engine took is read back** from the `--lang` it gives each child
+  (`PageLanguage.onChildLaunch`). The first one, the network service, starts inside
+  `cef_initialize`, before a client is served. Another language than asked for refuses everything
+  (`route_refusal`), so an engine that changes these rules cannot open a page that contradicts
+  itself. `SKETERM_WEB_FAIL_LANGUAGE=1` makes it happen.
+- DevTools' `Emulation.setLocaleOverride` and `setTimezoneOverride` were not used: they hold for one
+  target and its renderer, a frame of another site and each worker is another target, and the first
+  script can run before the override lands.
+
 ## Real geometry for GUI views (`view_screen`, capability "view-screen")
 
 A windowless browser knows no screen: CEF asks the client for the view
