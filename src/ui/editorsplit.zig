@@ -28,6 +28,9 @@ pub const Split = struct {
     front: usize = 0,
     /// Share of the room to give the first half once the window has a size.
     want_share: ?f64 = null,
+    /// What it has.
+    last_share: f64 = 0.5,
+    on_top: bool = false,
     settle_source: c_uint = 0,
     peers: ev.Peers = undefined,
 
@@ -84,13 +87,16 @@ pub const Split = struct {
         return if (self.halves[0] == of) self.halves[1] else self.halves[0];
     }
 
+    // The session is written once more when the window's widgets are gone,
+    // so what it asks here is remembered, not read from the divider.
     pub fn stacked(self: *const Split) bool {
-        return c.gtk_orientable_get_orientation(@ptrCast(self.paned)) == c.GTK_ORIENTATION_VERTICAL;
+        return self.on_top;
     }
 
     pub fn setStacked(self: *Split, on: bool) void {
         if (self.stacked() == on) return;
         const keep = self.share();
+        self.on_top = on;
         c.gtk_orientable_set_orientation(@ptrCast(self.paned), if (on) c.GTK_ORIENTATION_VERTICAL else c.GTK_ORIENTATION_HORIZONTAL);
         self.setShare(keep);
     }
@@ -100,11 +106,14 @@ pub const Split = struct {
     }
 
     pub fn share(self: *const Split) f64 {
-        if (self.want_share) |s| return s;
+        return self.want_share orelse self.last_share;
+    }
+
+    fn noteShare(self: *Split) void {
         const all = self.room();
-        if (all <= 1 or self.n < 2) return 0.5;
+        if (all <= 1 or self.n < 2 or self.want_share != null) return;
         const first: f64 = @floatFromInt(c.gtk_paned_get_position(@ptrCast(self.paned)));
-        return std.math.clamp(first / all, 0, 1);
+        self.last_share = std.math.clamp(first / all, 0, 1);
     }
 
     pub fn setShare(self: *Split, to: f64) void {
@@ -123,11 +132,15 @@ pub const Split = struct {
     fn onRoom(_: *c.GObject, _: *c.GParamSpec, user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(Split, user);
         self.applyShare();
+        // Too small to be shared: the next layout is asked again.
+        if (self.room() <= 1) return;
         self.want_share = null;
+        self.noteShare();
     }
 
     fn onDivider(_: *c.GObject, _: *c.GParamSpec, user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(Split, user);
+        self.noteShare();
         self.host.scrolled(self.host.ctx);
     }
 

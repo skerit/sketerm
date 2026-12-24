@@ -406,6 +406,17 @@ fn comesBack(first: u32, want: session.State) !u32 {
     return win;
 }
 
+/// The list of open documents has no key of its own; as config and as `press` spells it.
+const LIST_KEY = [2][]const u8{ "<Control><Alt>j", "ctrl+alt+j" };
+
+fn configure(rt: [:0]const u8) !void {
+    var buf: [192]u8 = undefined;
+    _ = c.mkdir((try std.fmt.bufPrintSentinel(&buf, "{s}/sketerm", .{rt}, 0)).ptr, 0o700);
+    const f = c.fopen((try std.fmt.bufPrintSentinel(&buf, "{s}/sketerm/config.conf", .{rt}, 0)).ptr, "w") orelse return wrong("no config file", .{});
+    defer _ = c.fclose(f);
+    _ = c.fprintf(f, "editor_keybind.list_tabs = %s\n", LIST_KEY[0].ptr);
+}
+
 /// The row of tabs by keyboard. It starts and ends at the note, and the order of use survived the restarts.
 fn alongTheRow(win: u32) !void {
     for ([_][2][]const u8{
@@ -424,7 +435,7 @@ fn alongTheRow(win: u32) !void {
     }
     // The list: type, Enter, and back.
     const app = drive.?;
-    try press(win, "ctrl+alt+o");
+    try press(win, LIST_KEY[1]);
     const t0 = clock.nowMs();
     const popup = while (clock.nowMs() - t0 < STEP_MS) {
         pumpFor(100);
@@ -620,6 +631,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     for ([_][*:0]const u8{ "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME" }) |name| _ = c.setenv(name, rt.ptr, 1);
     for ([_][*:0]const u8{ "SKETERM_SOCKET", "SKETERM_MUX_SOCKET", "SKETERM_SESSION", "SKETERM_PANE_ID", "SKETERM_SESSION_ORIGIN_ID" }) |name| _ = unsetEnv(name);
     defer pathz.removeTree(rt);
+    configure(rt) catch return 1;
     // Isolated XDG_CONFIG_HOME races pango/fontconfig unless warmed.
     _ = c.system("fc-cache >/dev/null 2>&1");
     var notes_buf: [160]u8 = undefined;
