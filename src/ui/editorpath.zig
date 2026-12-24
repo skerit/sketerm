@@ -80,15 +80,23 @@ pub fn build(view: *EditorView) *c.GtkWidget {
     c.gtk_scrolled_window_set_child(@ptrCast(@alignCast(clip)), row);
     // Too long a path shows its end.
     const adj = c.gtk_scrolled_window_get_hadjustment(@ptrCast(@alignCast(clip)));
-    _ = c.g_signal_connect_data(adj, "changed", @ptrCast(&toEnd), null, null, c.G_CONNECT_DEFAULT);
+    _ = c.g_signal_connect_data(adj, "changed", @ptrCast(&onWidth), clip, null, c.G_CONNECT_DEFAULT);
     c.gtk_widget_set_visible(clip, 0);
     view.path.bar = clip;
     view.path.row = row;
     return clip;
 }
 
-fn toEnd(adj: *c.GtkAdjustment, _: ?*anyopaque) callconv(.c) void {
+/// "changed" comes at the end of the layout, where a new place is lost: a
+/// path that became too long would show its beginning until the next one.
+fn onWidth(_: *c.GtkAdjustment, clip: ?*anyopaque) callconv(.c) void {
+    _ = c.gtk_widget_add_tick_callback(@ptrCast(@alignCast(clip)), @ptrCast(&toEnd), null, null);
+}
+
+fn toEnd(clip: *c.GtkWidget, _: ?*c.GdkFrameClock, _: ?*anyopaque) callconv(.c) c.gboolean {
+    const adj = c.gtk_scrolled_window_get_hadjustment(@ptrCast(@alignCast(clip)));
     c.gtk_adjustment_set_value(adj, c.gtk_adjustment_get_upper(adj));
+    return c.G_SOURCE_REMOVE;
 }
 
 pub fn setOn(view: *EditorView, on: bool) void {
