@@ -317,6 +317,11 @@ fn openFor(window: *Window, pane: ?*Pane, target: panelhost.Target) void {
     c.gtk_widget_set_sensitive(listbox, 0);
 
     c.adw_dialog_set_child(dialog, root);
+    // Escape reaches the dialog only from inside it, and until the rows are
+    // there (or when reading them failed) nothing else in it takes the
+    // keyboard.
+    c.gtk_widget_set_focusable(root, 1);
+    c.adw_dialog_set_focus(dialog, root);
     _ = c.g_signal_connect_data(
         dialog,
         "closed",
