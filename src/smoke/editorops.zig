@@ -172,11 +172,12 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         const pane = ctx.open(goto) orelse return "new-editor-tab for goto.txt failed";
         _ = ctx.waitInfo(pane, 0) orelse return "goto.txt never finished loading";
         if (!ctx.focus(pane)) return "could not focus goto.txt";
-        if (key(app, "ctrl+g")) |e| return e;
-        _ = app.waitIdle(300, 3_000);
-        if (typed(app, "3")) |e| return e;
-        if (key(app, "return")) |e| return e;
-        if (typed(app, "X")) |e| return e;
+        // All of it before the dialog can be on screen, as fast fingers do on
+        // a busy machine: the dialog library drops such keys (`keyhold`).
+        app.pressKey(null, "ctrl+g") catch return "injecting ctrl+g failed";
+        app.typeText(null, "3") catch return "typing the line failed";
+        app.pressKey(null, "return") catch return "injecting Enter failed";
+        app.typeText(null, "X") catch return "typing after the jump failed";
         if (waitText(&ctx, pane, "l1\nl2\nXl3\nl4\n", "Ctrl+G 3 did not put the caret on line 3")) |e| return e;
     }
 

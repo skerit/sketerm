@@ -20,6 +20,7 @@ const Entry = @import("types.zig").Entry;
 const WireApp = @import("types.zig").WireApp;
 const buildHostExecCmd = @import("../../filebrowser/desktop.zig").buildHostExecCmd;
 const iconload = @import("../iconload.zig");
+const keyhold = @import("../keyhold.zig");
 const open = @import("open.zig");
 const render = @import("render.zig");
 const render_kick = @import("../../util/render_kick.zig");
@@ -174,6 +175,7 @@ pub fn present(opts: Options) ?*c.AdwDialog {
         _ = c.g_signal_connect_data(dialog, "closed", @ptrCast(&render_kick.onDialogClosed), @ptrCast(root), null, c.G_CONNECT_DEFAULT);
     c.adw_dialog_present(dialog, opts.parent);
     render_kick.dialogPresented(ctx.kick_root);
+    keyhold.untilFocused(ctx.allocator, dialog);
     requestHostApps(ctx);
     return dialog;
 }

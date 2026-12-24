@@ -7,6 +7,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
+const keyhold = @import("keyhold.zig");
 const listdialog = @import("listdialog.zig");
 const mux_cli = @import("../ipc/mux_cli.zig");
 const window_mod = @import("window.zig");
@@ -74,7 +75,8 @@ pub fn open(window: *Window) !void {
 
     c.adw_dialog_set_child(dialog, root);
     c.adw_dialog_present(dialog, window.app_window);
-    _ = c.gtk_widget_grab_focus(search);
+    c.adw_dialog_set_focus(dialog, search);
+    keyhold.untilFocused(ctx.allocator, dialog);
 }
 
 fn clearList(ctx: *Ctx) void {

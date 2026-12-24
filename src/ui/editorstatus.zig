@@ -17,6 +17,7 @@ const syntax = @import("../editor/syntax.zig");
 const appmenu = @import("appmenu.zig");
 const classicmenu = @import("browser/classicmenu.zig");
 const cssutil = @import("cssutil.zig");
+const keyhold = @import("keyhold.zig");
 const listdialog = @import("listdialog.zig");
 const editormenu = @import("editormenu.zig");
 const ev = @import("editorview.zig");
@@ -294,6 +295,7 @@ fn chooseLanguage(view: *EditorView) void {
     c.adw_dialog_present(ld.dialog, parent);
     render_kick.dialogPresented(parent);
     c.adw_dialog_set_focus(ld.dialog, pick.entry);
+    keyhold.untilFocused(pick.allocator, ld.dialog);
 }
 
 fn freePick(user: ?*anyopaque) callconv(.c) void {
@@ -339,7 +341,7 @@ fn selectRow(pick: *Pick, at: ?usize) void {
     c.gtk_editable_set_position(@ptrCast(pick.entry), -1);
 }
 
-fn onLanguageKey(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, state: c.GdkModifierType, user: ?*anyopaque) callconv(.c) c.gboolean {
+fn onLanguageKey(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, _: c.GdkModifierType, user: ?*anyopaque) callconv(.c) c.gboolean {
     const pick = cast.userData(Pick, user);
     const selected = c.gtk_list_box_get_selected_row(pick.list);
     switch (keyval) {
@@ -355,7 +357,7 @@ fn onLanguageKey(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, state: 
                 break;
             }
         },
-        else => return @intFromBool(listdialog.typeEarly(pick.entry, keyval, state)),
+        else => return 0,
     }
     return 1;
 }

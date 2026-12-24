@@ -679,6 +679,8 @@ fn promptEdit(ctx: *RowCtx, field: @FieldType(EditCtx, "field")) void {
         if (field == .title) "Bookmark name" else "Folder (empty = top level)",
     );
 
+    c.gtk_entry_set_activates_default(@ptrCast(entry), 1);
+
     const edit = self.allocator.create(EditCtx) catch return;
     edit.* = .{
         .allocator = self.allocator,

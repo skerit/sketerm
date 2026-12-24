@@ -26,6 +26,7 @@ const cast = @import("../util/cast.zig");
 const pathz = @import("../util/pathz.zig");
 const profile_util = @import("../util/profile.zig");
 const paths = @import("../filebrowser/paths.zig");
+const keyhold = @import("keyhold.zig");
 const listdialog = @import("listdialog.zig");
 const suggest = @import("../util/suggest.zig");
 const commandcat = @import("commandcat.zig");
@@ -219,15 +220,8 @@ pub fn open(window: *Window) !void {
     _ = c.g_signal_connect_data(dialog, "closed", @ptrCast(&onClosed), @ptrFromInt(ctx.pane), null, c.G_CONNECT_DEFAULT);
     c.adw_dialog_present(dialog, @ptrCast(window.app_window));
     render_kick.dialogPresented(window.app_window);
-    // Defer focus-grab to after the dialog is shown — grabbing during
-    // construction races with AdwDialog's own focus handling.
-    _ = c.gtk_widget_grab_focus(search);
-    // The dialog shows its content two frames from now. Realized, the
-    // entry's key controller gets what is typed until then (`listdialog.typeEarly`);
-    // and focused as an entry when it shows, it does not select that text
-    // for the next letter to replace.
-    c.gtk_widget_realize(search);
     c.adw_dialog_set_focus(dialog, search);
+    keyhold.untilFocused(ctx.allocator, dialog);
 }
 
 /// Have the palette's key open it from wherever the keyboard is in
@@ -719,7 +713,7 @@ fn onKeyPressed(
     _: *c.GtkEventControllerKey,
     keyval: c_uint,
     _: c_uint,
-    state: c.GdkModifierType,
+    _: c.GdkModifierType,
     user: ?*anyopaque,
 ) callconv(.c) c.gboolean {
     const ctx = cast.userData(Ctx, user);
@@ -743,7 +737,7 @@ fn onKeyPressed(
             close(ctx);
             return 1;
         },
-        else => return @intFromBool(listdialog.typeEarly(ctx.search_entry, keyval, state)),
+        else => return 0,
     }
 }
 

@@ -3260,6 +3260,7 @@ pub const EditorView = struct {
         defer self.allocator.free(z);
         c.gtk_editable_set_text(@ptrCast(entry), z.ptr);
         c.gtk_editable_select_region(@ptrCast(entry), 0, -1);
+        c.gtk_entry_set_activates_default(@ptrCast(entry), 1);
         // The entry lives on the dialog, so it is alive for as long as
         // the response callback can fire.
         self.rename_entry = entry;
@@ -3270,6 +3271,7 @@ pub const EditorView = struct {
                 .{ .id = "rename", .label = "Rename", .appearance = .suggested, .is_default = true },
             },
             .extra_child = entry,
+            .focus = entry,
         }, .{ .allocator = self.allocator, .cb = &onRenameResponse, .ctx = @ptrCast(ctx) }) == null) {
             self.rename_entry = null;
             // Nothing adopted the floating entry.

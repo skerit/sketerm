@@ -20,6 +20,7 @@ const quickopen = @import("../editor/quickopen.zig");
 const paths = @import("../filebrowser/paths.zig");
 const fsdrive = @import("../ipc/fsdrive.zig");
 const servers = @import("../lsp/servers.zig");
+const keyhold = @import("keyhold.zig");
 const listdialog = @import("listdialog.zig");
 const cssutil = @import("cssutil.zig");
 const iconload = @import("iconload.zig");
@@ -234,10 +235,8 @@ fn build(view: *EditorView, parent: *c.GtkWidget) !void {
     _ = c.g_signal_connect_data(f.dialog, "closed", @ptrCast(&render_kick.onDialogClosed), @ptrCast(parent), null, c.G_CONNECT_DEFAULT);
     c.adw_dialog_present(f.dialog, parent);
     render_kick.dialogPresented(parent);
-    _ = c.gtk_widget_grab_focus(ctx.entry);
-    // See the palette: what is typed before the dialog shows gets here.
-    c.gtk_widget_realize(ctx.entry);
     c.adw_dialog_set_focus(f.dialog, ctx.entry);
+    keyhold.untilFocused(ctx.allocator, f.dialog);
 
     if (root.len > 0) startListing(view, root);
 }
@@ -464,7 +463,7 @@ fn onKey(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, state: c.GdkMod
         else => {
             // The key that opened it, pressed again, takes the next row.
             const again = if (ctx.editor()) |view| view.matchEdBinding(keyval, c.gdk_keyval_to_lower(keyval), state & input.SIGNIFICANT_MODS) else null;
-            if (again != .quick_open) return @intFromBool(listdialog.typeEarly(ctx.entry, keyval, state));
+            if (again != .quick_open) return 0;
             move(ctx, 1);
         },
     }

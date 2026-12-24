@@ -12,7 +12,6 @@
 //! builder that connected "closed" itself would be a second owner of
 //! one allocation.
 
-const std = @import("std");
 const c = @import("../c.zig").c;
 
 pub const Spec = struct {
@@ -106,20 +105,4 @@ pub fn frame(spec: Spec, list: *c.GtkWidget) Frame {
         .root = root.?,
         .search = search,
     };
-}
-
-/// Put a letter in `entry` by hand while its dialog is not on screen
-/// yet: GTK gives a text field no keys before it is mapped, and Enter
-/// would then run a row for only half of what was typed.
-pub fn typeEarly(entry: *c.GtkWidget, keyval: c_uint, state: c.GdkModifierType) bool {
-    if (c.gtk_widget_get_mapped(entry) != 0) return false;
-    if (state & (c.GDK_CONTROL_MASK | c.GDK_ALT_MASK | c.GDK_SUPER_MASK | c.GDK_META_MASK) != 0) return false;
-    const letter = c.gdk_keyval_to_unicode(keyval);
-    if (letter < ' ' or letter == 0x7f) return false;
-    var utf8: [4]u8 = undefined;
-    const len = std.unicode.utf8Encode(@intCast(letter), &utf8) catch return false;
-    var at: c_int = -1;
-    c.gtk_editable_insert_text(@ptrCast(entry), &utf8, len, &at);
-    c.gtk_editable_set_position(@ptrCast(entry), -1);
-    return true;
 }

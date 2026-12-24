@@ -24545,6 +24545,12 @@ is `zig fmt`-clean under 0.16.
   Tesseract starts four threads that wait for each other by spinning. Each reading has one thread
   now (`ocr.OneThread`) and needs 0.35 s. `OMP_THREAD_LIMIT` was not enough: the video decoder can
   load OpenMP before tesseract, and one picture then took up to two minutes.
+- What is typed right after Ctrl+G (and Open With, the language picker, the search over all
+  sessions, a bookmark's new name) gets into the dialog (`keyhold.zig`). AdwDialog takes the
+  keyboard at once and gives it to its field two frames later, and the keys in between were lost:
+  60 of 60 quick "Ctrl+G, 3, Enter" on a busy machine. The palette and Ctrl+P use the same hold now.
+- Rename Symbol has the keyboard in its field, not on its button, and Enter renames. Enter also
+  saves in Rename Bookmark and Move Bookmark to Folder.
 
 ## 2026-12-24: tabs in themes with padding
 

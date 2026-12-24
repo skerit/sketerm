@@ -1467,6 +1467,35 @@ fn runLeg(allocator: std.mem.Allocator, remote: bool) u8 {
     savePng(app, win_id, shot("definition.png"));
     say("PASS go-to-definition ran -> zig-out/smoke-lsp-gui{s}-definition.png", .{g_leg});
 
+    // ── 6. rename (F2) ────────────────────────────────────────────
+    //
+    // The new name and Enter at once: the prompt used to put the keyboard
+    // on its button, and what is typed before a dialog shows was lost.
+    // The first diagnostic stands on a name of the document's own.
+    app.pressKey(win_id, "ctrl+Home") catch {};
+    app.pressKey(win_id, "F8") catch {};
+    pumpFor(app, 1_000);
+    app.pressKey(win_id, "F2") catch {};
+    app.typeText(win_id, "renamedByKeys") catch {};
+    app.pressKey(win_id, "Return") catch {};
+    var renamed = false;
+    const rename_deadline = clock.nowMs() + 30_000;
+    while (!renamed and clock.nowMs() < rename_deadline) {
+        pumpFor(app, 1_000);
+        app.pressKey(win_id, "ctrl+s") catch {};
+        pumpFor(app, 1_000);
+        const content = readFile(allocator, doc_path.ptr) orelse continue;
+        defer allocator.free(content);
+        // Typed into the text itself it would touch the old name.
+        const at = std.mem.indexOf(u8, content, "renamedByKeys") orelse continue;
+        const end = at + "renamedByKeys".len;
+        renamed = (at == 0 or !std.ascii.isAlphanumeric(content[at - 1])) and
+            (end == content.len or !std.ascii.isAlphanumeric(content[end]));
+    }
+    savePng(app, win_id, shot("rename.png"));
+    if (!renamed) return fail("F2, a name and Enter did not rename the symbol (see zig-out/smoke-lsp-gui{s}-rename.png)", .{g_leg});
+    say("PASS F2, a name and Enter renamed the symbol", .{});
+
     say("PASS ({s} server)", .{if (plan.real_server) "real" else "stub"});
     teardown();
     return 0;

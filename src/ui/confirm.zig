@@ -13,6 +13,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const render_kick = @import("../util/render_kick.zig");
+const keyhold = @import("keyhold.zig");
 
 pub const Appearance = enum { default, suggested, destructive };
 
@@ -38,7 +39,8 @@ pub const Options = struct {
     /// Packed under the body (an entry, ...).
     extra_child: ?*c.GtkWidget = null,
     /// AdwAlertDialog focuses no extra child by itself, so a prompt
-    /// that wants typing to land must name the widget here.
+    /// that wants typing to land must name the widget here. What is typed
+    /// before the dialog shows gets there too (`keyhold`).
     focus: ?*c.GtkWidget = null,
     /// Toplevel whose GtkGraphicsOffload'd GL panes would otherwise
     /// composite over the dialog; see util/render_kick.zig.
@@ -109,6 +111,7 @@ pub fn present(
         c.adw_dialog_present(@ptrCast(dialog), parent);
     }
     if (opts.kick_root) |root| render_kick.dialogPresented(root);
+    if (opts.focus != null) if (action) |a| keyhold.untilFocused(a.allocator, @ptrCast(dialog));
     return dialog;
 }
 
