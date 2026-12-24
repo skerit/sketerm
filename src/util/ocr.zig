@@ -6,9 +6,10 @@
 //!
 //! Gotcha: one TessBaseAPI is cached per process and re-inited only
 //! when the language changes — Init3 reloads traineddata (~100 ms),
-//! recognition itself is the cheap part.
+//! recognition itself is the cheap part, on ONE thread (`loadApi`).
 
 const std = @import("std");
+const env = @import("env.zig");
 
 pub const Error = error{ Unavailable, InitFailed, RecognizeFailed, OutOfMemory };
 
@@ -209,6 +210,14 @@ fn loadApi() ?Api {
         "libtesseract.5.dylib",
         "libtesseract.dylib",
     };
+    // Tesseract asks OpenMP for four threads, which wait for each other by
+    // spinning. On a free machine they gain nothing (0.53 s for a window
+    // either way); on a busy one a word took 4 to 14 s instead of 0.35. The
+    // limit is read when OpenMP is loaded, here, and only from the
+    // environment, where it may not stay: programs started later inherit it.
+    var limit: env.Saved = .{};
+    if (env.get("OMP_THREAD_LIMIT") == null) limit.override("OMP_THREAD_LIMIT", "1") catch {};
+    defer limit.restore();
     const handle: ?*anyopaque = @import("platform.zig").dlopenAny(&names);
     const h = handle orelse return null;
     const api = Api{
@@ -268,6 +277,15 @@ fn ensureInit(api: *const Api, lang: []const u8) Error!*anyopaque {
     tess = t;
     if (!cleanup_registered and atexit(cleanup) == 0) cleanup_registered = true;
     return t;
+}
+
+test "loading tesseract keeps OpenMP to one thread and leaves the environment as it was" {
+    if (!available()) return error.SkipZigTest;
+    if (env.get("OMP_THREAD_LIMIT") != null) return error.SkipZigTest;
+    const h = @import("platform.zig").dlopenAny(&[_][*:0]const u8{"libgomp.so.1"}) orelse return error.SkipZigTest;
+    defer _ = dlclose(h);
+    const threadLimit = sym(*const fn () callconv(.c) c_int, h, "omp_get_thread_limit") orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(c_int, 1), threadLimit());
 }
 
 /// One row of tesseract's TSV output (level 5 = word).
