@@ -33,6 +33,7 @@ comptime {
     _ = @import("editor/session.zig");
     _ = @import("editor/tabnames.zig");
     _ = @import("editor/view_model.zig");
+    _ = @import("editor/viewfollow.zig");
     _ = @import("editor/commands.zig");
     _ = @import("editor/search.zig");
     _ = @import("editor/regex.zig");

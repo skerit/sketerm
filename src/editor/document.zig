@@ -49,6 +49,8 @@ const OwnedEdit = struct {
 pub const SelSnapshot = struct {
     sels: []const Selection,
     primary: usize = 0,
+    /// The live set this was taken from: whoever edits moves it himself (`Document.by`).
+    by: ?*const sel_mod.SelectionSet = null,
 };
 
 const HistEntry = struct {
@@ -221,6 +223,9 @@ pub const Document = struct {
     /// Borrowed views of `consumed`'s edits, in the coordinates the
     /// undo/redo was applied in.
     consumed_view: std.ArrayList(tr.Edit) = .empty,
+    /// While observers run: the selections the change is made from. Their owner maps them once the change is
+    /// through, an observer maps those of every other view of this document. Null when nobody said.
+    by: ?*const sel_mod.SelectionSet = null,
 
     pub fn initEmpty(alloc: Allocator) Document {
         return .{
@@ -487,6 +492,8 @@ pub const Document = struct {
         const typing_cp = self.typingCandidate(tx);
         if (typing_cp == null) self.typing = null;
 
+        self.by = if (before) |b| b.by else null;
+        defer self.by = null;
         var inverse = try self.applyEdits(tx.edits.items);
         errdefer freeEntryList(self.alloc, &inverse);
 
@@ -540,7 +547,14 @@ pub const Document = struct {
     /// The returned `Change` borrows document-owned memory that the
     /// next mutation frees.
     pub fn undo(self: *Document) Error!Change {
+        return self.undoBy(null);
+    }
+
+    /// `undo` asked for by the view with the selections `by`.
+    pub fn undoBy(self: *Document, by: ?*const sel_mod.SelectionSet) Error!Change {
         if (self.undo_stack.items.len == 0) return Error.NothingToUndo;
+        self.by = by;
+        defer self.by = null;
         self.typing = null;
         self.dropConsumed();
         var entry = self.undo_stack.pop().?;
@@ -562,7 +576,13 @@ pub const Document = struct {
     }
 
     pub fn redo(self: *Document) Error!Change {
+        return self.redoBy(null);
+    }
+
+    pub fn redoBy(self: *Document, by: ?*const sel_mod.SelectionSet) Error!Change {
         if (self.redo_stack.items.len == 0) return Error.NothingToUndo;
+        self.by = by;
+        defer self.by = null;
         self.typing = null;
         self.dropConsumed();
         var entry = self.redo_stack.pop().?;

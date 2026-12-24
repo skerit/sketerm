@@ -314,7 +314,7 @@ pub fn reloadFromBytes(
     defer tx.deinit(alloc);
     for (edits) |e| try tx.addEdit(alloc, e);
     const snap: ?doc_mod.SelSnapshot = if (sels) |set|
-        .{ .sels = set.sels.items, .primary = set.primary_index }
+        .{ .sels = set.sels.items, .primary = set.primary_index, .by = set }
     else
         null;
     _ = try doc.applyTransactionSel(&tx, snap);

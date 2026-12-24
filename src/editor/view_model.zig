@@ -206,7 +206,7 @@ fn replaceSelections(alloc: Allocator, doc: *Document, sels: *SelectionSet, text
 /// Borrowed view of the current selection for the undo history (the
 /// document copies what it keeps).
 pub fn snapshotOf(sels: *const SelectionSet) @import("document.zig").SelSnapshot {
-    return .{ .sels = sels.sels.items, .primary = sels.primary_index };
+    return .{ .sels = sels.sels.items, .primary = sels.primary_index, .by = sels };
 }
 
 /// Insert `text` at every selection (replacing ranges). Multi-caret
@@ -307,12 +307,12 @@ fn deleteDirectional(alloc: Allocator, doc: *Document, sels: *SelectionSet, word
 /// user had before they typed), else the live selections are MAPPED
 /// through the inverse edits — never blind-clamped.
 pub fn undo(alloc: Allocator, doc: *Document, sels: *SelectionSet) !void {
-    const change = try doc.undo();
+    const change = try doc.undoBy(sels);
     try applyChange(alloc, doc, sels, change);
 }
 
 pub fn redo(alloc: Allocator, doc: *Document, sels: *SelectionSet) !void {
-    const change = try doc.redo();
+    const change = try doc.redoBy(sels);
     try applyChange(alloc, doc, sels, change);
 }
 
