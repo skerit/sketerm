@@ -24525,3 +24525,7 @@ is `zig fmt`-clean under 0.16.
   which once lost a named profile's cookie in smoke-mcp.
 - Found by the crash records the rigs left: a headless app's private bus started KDE's desktop
   portal without a display, ten aborts and 8 s per app (`mux/a11yhub.zig`).
+- Reading a word off a window took 4 to 14 s on a busy machine, for assistants and rigs alike:
+  Tesseract starts four threads that wait for each other by spinning. It gets one thread now
+  (`util/ocr.zig` sets `OMP_THREAD_LIMIT` only while the library loads, or every program started
+  later would inherit it) and needs 0.35 s.

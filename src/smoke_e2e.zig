@@ -5959,7 +5959,12 @@ fn routeHostTypingStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: 
         return "the route menu shows no \"Via server...\" row";
     app.clickEx(menu, via_row.x, via_row.y, 1, 100, 1) catch return "clicking the Via server row failed";
     _ = app.waitIdle(300, 5_000);
-    const pop = waitPopup(app, true, 10_000) orelse return "the Via server row opened no popover";
+    // The menu is still there while it closes, so the popover is the popup
+    // that is not the menu.
+    var opened: ?u32 = null;
+    const open_deadline = clock.nowMs() + 15_000;
+    while (opened == null and clock.nowMs() < open_deadline) opened = newestPopupExcept(app, menu);
+    const pop = opened orelse return "the Via server row opened no popover";
     if (!viewerWaitOcr(allocator, app, pop, "Permissions", 20_000)) return "the Via server row did not open the site popover";
     app.typeText(pop, "typeprobe") catch return "typing into the host entry failed";
     _ = app.waitIdle(300, 5_000);
@@ -8668,6 +8673,8 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
     // head before every capture, and OCR a frame only once.
     var last_frame: u64 = 0;
     var popup = false;
+    var last: [400]u8 = undefined;
+    var last_len: usize = 0;
     while (clock.nowMs() < deadline) {
         _ = app.drainLive(2_000);
         if (app.winById(win_id)) |w| {
@@ -8708,14 +8715,12 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
             }
         };
         if (found) return true;
-        const res = .{ .text = recognized };
-        // Failure forensics: a round that ends past the deadline is the
-        // last, and keeps what was actually on screen, so "the OCR never
-        // saw X" can be told apart from "the window showed something
-        // else". A round can take seconds, so no margin predicts it.
+        last_len = @min(recognized.len, last.len);
+        @memcpy(last[0..last_len], recognized[0..last_len]);
+        // A round that ends past the deadline is the last, and keeps what
+        // was actually on screen. A round can take seconds, so no margin
+        // predicts it.
         if (clock.nowMs() >= deadline) {
-            const n = @min(res.text.len, 400);
-            _ = c.fprintf(platform.stderr(), "smoke-e2e: OCR timed out on '%.*s'; recognized: [%.*s]\n", @as(c_int, @intCast(needle.len)), needle.ptr, @as(c_int, @intCast(n)), res.text.ptr);
             // Dump the EXACT buffer handed to tesseract. Comparing it
             // against the screenshot PNG is what separates "our pixels
             // are wrong" from "tesseract cannot read this frame".
@@ -8728,6 +8733,9 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
             } else |_| {}
         }
     }
+    // "The OCR never saw X", "the window showed something else" and "the
+    // window was gone" are three different faults.
+    _ = c.fprintf(platform.stderr(), "smoke-e2e: OCR timed out on '%.*s' (%s); recognized: [%.*s]\n", @as(c_int, @intCast(needle.len)), needle.ptr, @as([*:0]const u8, if (app.winById(win_id) == null) "the window is gone" else "the window is open"), @as(c_int, @intCast(last_len)), &last);
     return false;
 }
 
@@ -10925,21 +10933,23 @@ fn rowBand(first: Point, last: Point) appdrive.App.Region {
     };
 }
 
-// Wait for the row highlight before delivering a key to the listing.
+/// Click the row and wait until the listing has it selected: the highlight
+/// under the pointer changes the picture as well.
 fn selectFilesRow(allocator: std.mem.Allocator, app: *appdrive.App, child: *const RenameFilesChild, name: []const u8) bool {
     const row = child.files.row(name, 10_000) orelse return false;
-    var before = app.frameRef(child.win, true) orelse return false;
-    defer before.deinit(allocator);
     app.clickEx(child.win, row.x, row.y, 1, 60, 1) catch return false;
-    return app.waitChangeSince(child.win, &before, 8_000, 50, rowBand(row, row));
+    if (child.files.selectedIs(name, 8_000)) return true;
+    viewerShot(allocator, app, child.win, "files-noselect");
+    return false;
 }
 
 fn copyFilesRow(allocator: std.mem.Allocator, app: *appdrive.App, child: *const RenameFilesChild, name: []const u8) bool {
     if (!selectFilesRow(allocator, app, child, name)) return false;
     app.pressKey(child.win, "ctrl+c") catch return false;
-    const size = app.windowSize(child.win) orelse return false;
-    const status = appdrive.App.Region{ .x = 0, .y = @intCast(@max(0, size.h - 44)), .w = @intCast(size.w), .h = 32 };
-    return waitFilesInfo(allocator, app, child.win, status, "copied", name);
+    var buf: [128]u8 = undefined;
+    if (child.files.says(std.fmt.bufPrint(&buf, "/{s}", .{name}) catch return false, 15_000)) return true;
+    viewerShot(allocator, app, child.win, "files-nocopy");
+    return false;
 }
 
 /// Open the folder called `name` with a double click.
@@ -11467,26 +11477,13 @@ fn executeSyncByKeyboard(app: *appdrive.App, cw: u32) bool {
 
 const Confirm = struct { win: u32, at: Point };
 
-/// Where a confirmation raised from `parent` shows up: inside it (an
-/// Adw window hosts its dialogs), or as a toplevel of its own (a plain
-/// GtkWindow parent gets a floating dialog window). @return the window
-/// holding the words `first second` and their centre.
-fn findConfirm(allocator: std.mem.Allocator, app: *appdrive.App, parent: u32, known: []const u32, first: []const u8, second: []const u8, timeout_ms: i64) ?Confirm {
-    const deadline = clock.nowMs() + timeout_ms;
-    while (clock.nowMs() < deadline) {
-        if (hasToplevelOtherThan(app, known)) |d| {
-            if (ocrPairCenter(allocator, app, d, first, second, 1_500)) |pt| return .{ .win = d, .at = pt };
-        }
-        if (ocrPairCenter(allocator, app, parent, first, second, 1_000)) |pt| return .{ .win = parent, .at = pt };
-    }
-    return null;
-}
-
 /// Mark the target-only rows for the trash, press Execute Sync, and wait for
-/// the confirmation of it. On a loaded machine a key can come before the
-/// button has the focus; pressed again it changes nothing.
+/// the confirmation, which a plain GtkWindow gets as a window of its own. On a
+/// loaded machine a key can come before the button has the focus, so Execute
+/// may be pressed again, but never with a new window open: the keys would go
+/// to the confirmation and press its button.
 fn executeMirror(allocator: std.mem.Allocator, app: *appdrive.App, cw: u32, known: []const u32) ?Confirm {
-    for (0..3) |_| {
+    const dialog = opened: for (0..3) |_| {
         if (!clickOcrWordScaled(allocator, app, cw, "Mirror:", 1, 8_000)) {
             say("files compare: the Mirror button was not found, trying again");
             continue;
@@ -11499,11 +11496,18 @@ fn executeMirror(allocator: std.mem.Allocator, app: *appdrive.App, cw: u32, know
             say("files compare: a key was refused, trying again");
             continue;
         }
-        if (findConfirm(allocator, app, cw, known, "Trash", "and", 15_000)) |at| return at;
+        const pressed = clock.nowMs();
+        if (waitNewToplevel(app, known, 20_000)) |d| {
+            _ = c.fprintf(platform.stderr(), "smoke-e2e: files compare: the confirmation came after %lld ms\n", @as(c_longlong, clock.nowMs() - pressed));
+            break :opened d;
+        }
         say("files compare: no confirmation after Execute Sync, trying again");
         viewerShot(allocator, app, cw, "files-cmp-noconfirm");
-        if (hasToplevelOtherThan(app, known)) |d| viewerShot(allocator, app, d, "files-cmp-dialog");
-    }
+    } else return null;
+    _ = app.waitVisualSettle(dialog, 300, 5_000, 0.002, null);
+    if (ocrPairCenter(allocator, app, dialog, "Trash", "and", 30_000)) |at| return .{ .win = dialog, .at = at };
+    say("files compare: the confirmation is open but its button was not read");
+    viewerShot(allocator, app, dialog, "files-cmp-dialog");
     return null;
 }
 

@@ -46,6 +46,7 @@ const Row = struct {
 const Listing = struct {
     path: []const u8 = "",
     rows: []const Row = &.{},
+    selected: []const []const u8 = &.{},
     controls: struct {
         info: ?Point = null,
         transfers: ?Point = null,
@@ -107,6 +108,21 @@ pub const FilesPane = struct {
                 return listing.find(wanted) == null;
             }
         }.done);
+    }
+
+    /// Wait until the row called `name`, and no other, is selected. False
+    /// also says on stderr what was selected instead.
+    pub fn selectedIs(self: *const FilesPane, name: []const u8, timeout_ms: i64) bool {
+        if (self.reaches(name, timeout_ms, struct {
+            fn done(listing: Listing, wanted: []const u8) bool {
+                return listing.selected.len == 1 and std.mem.eql(u8, std.fs.path.basename(listing.selected[0]), wanted);
+            }
+        }.done)) return true;
+        const rep = self.report() orelse return false;
+        defer rep.deinit();
+        std.debug.print("smoke: \"{s}\" is not the selection, but these {d}:\n", .{ name, rep.value.listing.selected.len });
+        for (rep.value.listing.selected) |path| std.debug.print("smoke:   {s}\n", .{path});
+        return false;
     }
 
     /// Wait until the pane shows a folder called `name`.
