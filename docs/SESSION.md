@@ -24515,6 +24515,11 @@ is `zig fmt`-clean under 0.16.
   for.
 - The menu of a page has Save As, Cut, Paste and Inspect. New rig stages: smoke-web 22s, smoke-e2e
   WEB_SESSION and WEB_LOGIN.
+- A tab shows the icon of its site (`web/cefhost/siteicon.zig`): the page's own renderer fetches
+  and draws it, the window gets pixels. Find in page counts while typing and goes to the match,
+  which the engine does not do for a windowless page (`web/find.js`).
+- An open page that does nothing costs 0.2 % of a core, not 1.4 %: the helper waits for the
+  engine's own descriptors instead of looking every 5 ms (`web/enginewake.zig`).
 - A login is on disk before the helper ends (`Server.saveCookies`); it was left to CEF's shutdown,
   which once lost a named profile's cookie in smoke-mcp.
 - Found by the crash records the rigs left: a headless app's private bus started KDE's desktop
