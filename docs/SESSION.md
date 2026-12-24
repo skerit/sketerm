@@ -24499,3 +24499,23 @@ is `zig fmt`-clean under 0.16.
   `mux/daemon_stream.zig` does that in a process of its own, for every `stream_open`.
 - `zig build smoke-web-public` runs it against three machines in network namespaces, with their own
   name server, real public and private addresses, and a sniffer that says what left.
+
+## 2026-12-24: a browser for every day
+
+- `sketerm web` opens again with its windows and tabs (`ui/websession.zig`, `web_restore_tabs`),
+  reopens what was closed (Ctrl+Shift+T), and opens a middle-clicked link behind the page, as
+  private as the page it came from. Links from other programs become tabs of the open window.
+- Pages follow the dark desktop (`--force-dark-mode`; `--blink-settings` is lost under headless
+  ozone). Videos and F11 get the whole screen. A page has the first use of Ctrl+F, P, H, J and D.
+- The address bar completes sites that were visited twice or bookmarked (`util/autofill.zig`), and
+  Preferences imports Firefox's bookmarks and history (`web/firefox.zig`, SQLite loaded at run
+  time, on a copy of the file).
+- Alt+Shift+U fills in a login from KeePassXC over its browser socket (`web/keepassxc.zig`): a
+  script finds the fields, the password goes in as key presses, and only on the site it was asked
+  for.
+- The menu of a page has Save As, Cut, Paste and Inspect. New rig stages: smoke-web 22s, smoke-e2e
+  WEB_SESSION and WEB_LOGIN.
+- A login is on disk before the helper ends (`Server.saveCookies`); it was left to CEF's shutdown,
+  which once lost a named profile's cookie in smoke-mcp.
+- Found by the crash records the rigs left: a headless app's private bus started KDE's desktop
+  portal without a display, ten aborts and 8 s per app (`mux/a11yhub.zig`).
