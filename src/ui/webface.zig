@@ -3750,6 +3750,7 @@ pub const WebFace = struct {
     pub const devToolsRefusal = wf_print.devToolsRefusal;
     pub const openDevTools = wf_print.openDevTools;
     pub const onDevToolsView = wf_print.onDevToolsView;
+    pub const inspect = wf_print.inspect;
     pub const canPrintPdf = wf_print.canPrintPdf;
     pub const printRefusal = wf_print.printRefusal;
     pub const printToPdf = wf_print.printToPdf;

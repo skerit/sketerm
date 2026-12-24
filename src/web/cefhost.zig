@@ -2721,13 +2721,20 @@ pub const Host = struct {
             self.post(proto.EvDevToolsView{ .view = req.view, .devtools = 0, .reason = "no such view" });
             return;
         };
+        var point = cef.cef_point_t{ .x = 0, .y = 0 };
+        const inspect = req.x != 0 or req.y != 0;
+        if (inspect) {
+            const pt = viewPoint(src, req.x, req.y);
+            point = .{ .x = pt.x, .y = pt.y };
+        }
+        const at: [*c]const cef.cef_point_t = if (inspect) &point else null;
         // Already open: the client gets the id it has, not a second
         // inspector for the same page — or, for the engine-window
         // fallback, the same "no view, it is a window" answer.
         if (src.devtools_view != 0) {
             if (self.find(src.devtools_view)) |dev| {
                 if (dev.windowed) {
-                    focusDevTools(src);
+                    focusDevTools(src, at);
                     self.post(proto.EvDevToolsView{ .view = req.view, .devtools = 0, .reason = "windowed" });
                 } else {
                     self.post(proto.EvDevToolsView{ .view = req.view, .devtools = src.devtools_view, .reason = "" });
@@ -2752,7 +2759,7 @@ pub const Host = struct {
         // let the call through so the focus still happens.
         const has = if (host.has_dev_tools) |f| f(host) != 0 else false;
         if (has) {
-            show(host, null, null, null, null);
+            show(host, null, null, null, at);
             self.post(proto.EvDevToolsView{ .view = req.view, .devtools = 0, .reason = "windowed" });
             return;
         }
@@ -2762,15 +2769,9 @@ pub const Host = struct {
 
         var winfo = windowlessInfo();
         var bsettings = windowlessSettings(v);
-        var point = cef.cef_point_t{ .x = 0, .y = 0 };
-        const inspect = req.x != 0 or req.y != 0;
-        if (inspect) {
-            const pt = viewPoint(src, req.x, req.y);
-            point = .{ .x = pt.x, .y = pt.y };
-        }
         self.adopting = v;
         self.adopting_ms = nowMs();
-        show(host, &winfo, &client, &bsettings, if (inspect) &point else null);
+        show(host, &winfo, &client, &bsettings, at);
     }
 
     /// Finish an inspector view once CEF hands over its browser, and
@@ -2816,8 +2817,8 @@ pub const Host = struct {
             });
             return;
         }
-        applyZoom(v);
         if (desktop_dark != started_dark) applyDesktopScheme(v);
+        applyZoom(v);
         // THE ID GOES OUT FIRST, before the view's `frame_buffer`.
         // A client learns which view an inspector is from this frame
         // alone, and one that has not seen it yet has nowhere to put
@@ -7210,10 +7211,10 @@ pub fn windowlessSettings(v: *View) cef.cef_browser_settings_t {
 /// Re-show (i.e. focus) an inspector the engine already has open for
 /// `src`. CEF documents `show_dev_tools` on an open inspector as a
 /// focus request that ignores every other argument.
-fn focusDevTools(src: *View) void {
+fn focusDevTools(src: *View, at: [*c]const cef.cef_point_t) void {
     const host = browserHost(src) orelse return;
     defer release(&host.base);
-    if (host.show_dev_tools) |show| show(host, null, null, null, null);
+    if (host.show_dev_tools) |show| show(host, null, null, null, at);
 }
 
 /// Whether the view's browser really renders off-screen. An engine can

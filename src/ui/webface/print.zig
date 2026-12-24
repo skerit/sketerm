@@ -29,13 +29,18 @@ pub fn devToolsRefusal(self: *const WebFace) ?[]const u8 {
 }
 
 pub fn openDevTools(self: *WebFace) void {
+    self.inspect(0, 0);
+}
+
+/// Open DevTools on what is at a point of the page; 0, 0 is nothing.
+pub fn inspect(self: *WebFace, x: i32, y: i32) void {
     if (self.devToolsRefusal()) |why| {
         if (why.len != 0) self.toast(why);
         return;
     }
     if (self.devtools_pending) return;
     self.devtools_pending = true;
-    self.cl.post(proto.DevToolsShow{ .view = self.view, .x = 0, .y = 0 });
+    self.cl.post(proto.DevToolsShow{ .view = self.view, .x = x, .y = y });
 }
 
 /// The helper's answer: split this pane and give the new one a face

@@ -783,7 +783,8 @@ pub fn onDownloadProgress(self: *WebFace, ev: proto.EvDownloadProgress) void {
     // id 0 = the helper refused a `download_start` outright: there
     // is no transfer to update, only a request to answer.
     if (ev.id == 0) {
-        if (ev.req == 0) return;
+        // Save Link As.
+        if (ev.req == 0) return self.toast("This address could not be saved: the site did not send a file for it.");
         for (self.downloads.items) |d| {
             if (d.retry_req == ev.req) {
                 d.retry_req = 0;

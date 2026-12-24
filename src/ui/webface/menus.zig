@@ -35,6 +35,9 @@ pub const MenuCtx = struct {
     link: ?[]u8 = null,
     image: ?[]u8 = null,
     sel: ?[]u8 = null,
+    /// Where the click was, in the page.
+    x: i32 = 0,
+    y: i32 = 0,
 };
 
 pub fn freeMenuCtx(user: ?*anyopaque) callconv(.c) void {
@@ -60,7 +63,7 @@ pub fn onContextMenu(self: *WebFace, ev: proto.EvContextMenu) void {
         root.destroy();
         return;
     };
-    ctx.* = .{ .allocator = self.allocator, .face = self };
+    ctx.* = .{ .allocator = self.allocator, .face = self, .x = ev.x, .y = ev.y };
     if (ev.flags & proto.ctx_flag_link != 0 and ev.link_url.len != 0)
         ctx.link = self.allocator.dupe(u8, ev.link_url) catch null;
     if (ev.flags & proto.ctx_flag_image != 0 and ev.src_url.len != 0)
@@ -70,7 +73,9 @@ pub fn onContextMenu(self: *WebFace, ev: proto.EvContextMenu) void {
     root.own(freeMenuCtx, ctx);
 
     const m = root.top();
-    const targeted = ctx.link != null or ctx.image != null or ctx.sel != null;
+    const field = ev.flags & proto.ctx_flag_editable != 0;
+    const targeted = ctx.link != null or ctx.image != null or ctx.sel != null or field;
+    const can_save = canSave(self);
     if (!targeted) {
         // Plain page: Firefox's icon-only navigation strip up top.
         // A targeted menu (link / image / selection) instead LEADS
@@ -80,16 +85,28 @@ pub fn onContextMenu(self: *WebFace, ev: proto.EvContextMenu) void {
     if (ctx.link != null) {
         const links = m.section();
         links.itemIcon("Open Link in New Tab", .{ .name = "tab-new-symbolic" }, &onMenuOpenLink, ctx);
+        if (@import("../window.zig").Window.webIdentity()) links.itemIcon("Open Link in New Window", .{ .name = "window-new-symbolic" }, &onMenuOpenLinkWindow, ctx);
+        if (hasContainers()) addContainerTabs(self, links.submenuIcon("Open Link in Container", CONTAINER_ICON), ctx.link);
+        links.itemIconEnabled("Save Link As\u{2026}", .{ .name = "document-save-symbolic" }, can_save, &onMenuSaveLink, ctx);
         links.itemIcon("Copy Link URL", .{ .name = "edit-copy-symbolic" }, &onMenuCopyLink, ctx);
     }
     if (ctx.image != null) {
         const imgs = m.section();
         imgs.itemIcon("Open Image in New Tab", .{ .name = "image-x-generic-symbolic" }, &onMenuOpenImage, ctx);
+        imgs.itemIconEnabled("Save Image As\u{2026}", .{ .name = "document-save-symbolic" }, can_save, &onMenuSaveImage, ctx);
         imgs.itemIcon("Copy Image URL", .{ .name = "edit-copy-symbolic" }, &onMenuCopyImage, ctx);
+    }
+    if (field) {
+        const edit = m.section();
+        const can = self.cl.has(.clipboard);
+        edit.itemIconEnabled("Cut", .{ .name = "edit-cut-symbolic" }, can and ctx.sel != null, &onMenuCut, ctx);
+        edit.itemIconEnabled("Copy", .{ .name = "edit-copy-symbolic" }, ctx.sel != null, &onMenuCopySelection, ctx);
+        edit.itemIconEnabled("Paste", .{ .name = "edit-paste-symbolic" }, can, &onMenuPaste, ctx);
+        commands.addRow(edit, self, .fill_password);
     }
     if (ctx.sel) |sel| {
         const seln = m.section();
-        seln.itemIcon("Copy", .{ .name = "edit-copy-symbolic" }, &onMenuCopySelection, ctx);
+        if (!field) seln.itemIcon("Copy", .{ .name = "edit-copy-symbolic" }, &onMenuCopySelection, ctx);
         // `Search the Web for "…"`, quoting a short prefix of the
         // selection the way Firefox does.
         var lbuf: [96]u8 = undefined;
@@ -107,24 +124,29 @@ pub fn onContextMenu(self: *WebFace, ev: proto.EvContextMenu) void {
         )) |l| l.ptr else |_| "Search the Web for Selection";
         seln.itemIcon(label, .{ .name = "edit-find-symbolic" }, &onMenuSearchSelection, ctx);
     }
-    for (CONTEXT) |section| {
-        _ = m.section();
-        for (section) |cmd| commands.addRow(m, self, cmd);
+    // What the page as a whole has is a click beside it away, and in the
+    // main menu.
+    if (!targeted) {
+        for (CONTEXT) |section| {
+            _ = m.section();
+            for (section) |cmd| commands.addRow(m, self, cmd);
+        }
+        if (hasContainers()) addContainerTabs(self, m.submenuIcon("New Tab in Container", CONTAINER_ICON), null);
+        commands.addRow(m, self, .containers);
+        if (keptContainers(self)) addAlwaysOpen(self, m.submenuIcon("Always Open This Site In", CONTAINER_ICON), .bare);
     }
-    if (hasContainers()) addContainerTabs(self, m.submenuIcon("New Tab in Container", CONTAINER_ICON));
-    commands.addRow(m, self, .containers);
-    if (keptContainers(self)) addAlwaysOpen(self, m.submenuIcon("Always Open This Site In", CONTAINER_ICON), .bare);
+    m.section().itemIconEnabled("Inspect", .{ .name = cmds.info(.devtools).icon.ptr }, self.devToolsRefusal() == null, &onMenuInspect, ctx);
 
     const x: f64 = @floatFromInt(ev.x + @as(i32, self.snap_dx));
     const y: f64 = @floatFromInt(ev.y + @as(i32, self.snap_dy));
     _ = root.popup(self.view_area, x, y);
 }
 
-/// What the page's own menu has after what was clicked.
+/// What the page's own menu has.
 const CONTEXT = [_][]const cmds.Command{
     &.{ .reader, .copy_address, .bookmark, .allow_popups },
     &.{ .history, .bookmarks, .userscripts, .filter_lists, .site_style },
-    &.{ .print, .devtools, .fill_password },
+    &.{ .print, .fill_password },
     &.{ .new_incognito_tab, .extensions },
 };
 
@@ -136,6 +158,8 @@ const ContainerRowCtx = struct {
     allocator: std.mem.Allocator,
     face: *WebFace,
     container: u32,
+    /// What to open there, borrowed from the menu; null = nothing yet.
+    url: ?[]const u8 = null,
 
     fn make(m: classicmenu.Menu, face: *WebFace, container: u32) ?*ContainerRowCtx {
         const ctx = face.allocator.create(ContainerRowCtx) catch return null;
@@ -163,9 +187,10 @@ fn siteHost(self: *WebFace) ?[]const u8 {
 /// A new tab in each container, which its colour tells apart like the
 /// tabs themselves. An incognito tab is one too: its row opens another
 /// tab with the same cookies.
-fn addContainerTabs(self: *WebFace, m: classicmenu.Menu) void {
+fn addContainerTabs(self: *WebFace, m: classicmenu.Menu, url: ?[]const u8) void {
     for (containers()) |*ctn| {
         const ctx = ContainerRowCtx.make(m, self, ctn.id) orelse continue;
+        ctx.url = url;
         var buf: [128]u8 = undefined;
         const disc = if (ctn.ephemeral) null else tabchrome.colorDisc(ctn.color);
         defer if (disc) |d| c.g_object_unref(d);
@@ -177,7 +202,7 @@ fn addContainerTabs(self: *WebFace, m: classicmenu.Menu) void {
 fn onOpenInContainer(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(ContainerRowCtx, user);
     const win = ctx.face.ownerWindow() orelse return;
-    win.newWebTabInContainer(ctx.container, null) catch |err| @import("../window.zig").logActionError("open_in_container", err);
+    win.newWebTabInContainer(ctx.container, ctx.url) catch |err| @import("../window.zig").logActionError("open_in_container", err);
 }
 
 /// A row for each container this page's site can always open in, with a
@@ -208,6 +233,16 @@ fn onAlwaysOpen(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
 pub fn copyText(self: *WebFace, text: []const u8) void {
     if (self.widgets_dead) return;
     clipboard.copyText(self.allocator, self.root_box, text);
+}
+
+/// Whether the page's helper can fetch an address into a file here.
+fn canSave(self: *const WebFace) bool {
+    return self.view_live and !self.cl.observer and self.cl.has(.downloads) and self.cl.has(.download_start);
+}
+
+/// Download `url` like a link the page itself offers for it.
+fn save(self: *WebFace, url: []const u8) void {
+    if (canSave(self)) self.cl.post(proto.DownloadStart{ .view = self.view, .req = 0, .url = url });
 }
 
 /// Read the system clipboard and push the TEXT to the helper.
@@ -302,9 +337,28 @@ fn onMenuCopyImage(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     if (ctx.image) |u| ctx.face.copyText(u);
 }
 
+fn onMenuSaveImage(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(MenuCtx, user);
+    if (ctx.image) |u| save(ctx.face, u);
+}
+
+/// `ctx.sel` is the start of a long selection.
 fn onMenuCopySelection(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
-    if (ctx.sel) |s| ctx.face.copyText(s);
+    if (!ctx.face.copyToClipboard(false)) if (ctx.sel) |s| ctx.face.copyText(s);
+}
+
+fn onMenuCut(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    _ = cast.userData(MenuCtx, user).face.copyToClipboard(true);
+}
+
+fn onMenuPaste(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    _ = cast.userData(MenuCtx, user).face.pasteFromClipboard();
+}
+
+fn onMenuInspect(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(MenuCtx, user);
+    ctx.face.inspect(ctx.x, ctx.y);
 }
 
 fn onMenuSearchSelection(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
@@ -324,6 +378,16 @@ fn onMenuOpenLink(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(MenuCtx, user);
     const link = ctx.link orelse return;
     ctx.face.openElsewhere(link, .link_background);
+}
+
+fn onMenuOpenLinkWindow(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(MenuCtx, user);
+    if (ctx.link) |link| ctx.face.openElsewhere(link, .link_window);
+}
+
+fn onMenuSaveLink(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const ctx = cast.userData(MenuCtx, user);
+    if (ctx.link) |link| save(ctx.face, link);
 }
 
 // ---- main menu ---------------------------------------------------
@@ -355,7 +419,7 @@ fn addSection(self: *WebFace, m: classicmenu.Menu, section: cmds.Section) void {
     const name = if (tabs and !hasContainers()) null else section.submenu;
     const into = if (name) |n| m.submenuIcon(n.ptr, .{ .name = section.icon.ptr }) else m;
     if (tabs and hasContainers()) {
-        addContainerTabs(self, into);
+        addContainerTabs(self, into, null);
         _ = into.section();
     }
     for (section.rows) |cmd| commands.addRow(into, self, cmd);
