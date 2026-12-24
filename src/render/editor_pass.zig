@@ -277,6 +277,8 @@ pub const Frame = struct {
     /// squiggle is a per-cluster range rect like any other, and giving
     /// it its own pass would double the atlas/clip bookkeeping.
     diagnostics: []const lsp_diag.Diagnostic = &.{},
+    /// Words on screen that no dictionary knows, sorted.
+    misspelled: []const structure.Range = &.{},
     /// Per-line VCS change marks for the WHOLE document, sorted by
     /// anchor (editor/gitdiff.zig keeps them that way). Painted inside
     /// the existing gutter for the same reason the diagnostic stripe is:
@@ -654,6 +656,12 @@ pub const EditorPass = struct {
             for (frame.brackets) |br| {
                 if (br.end <= ll.byte_start or br.start > ll.byte_end) continue;
                 try self.addRangeRects(ll, br.start, br.end, text_x0, y, line_h, colors.bracket);
+            }
+
+            for (frame.misspelled) |w| {
+                if (w.start > ll.byte_end) break;
+                if (w.end <= ll.byte_start) continue;
+                try self.addRangeSquiggles(ll, w.start, w.end, text_x0, y, line_h, colors.diagColor(.err));
             }
 
             // Diagnostics: a squiggle per overlapped cluster, and one

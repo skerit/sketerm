@@ -24435,3 +24435,33 @@ is `zig fmt`-clean under 0.16.
   the text (`syntax.ParseJob`). A key lays out one line, a new window width shapes nothing, and an
   idle window paints nothing: the caret stops blinking after ten seconds.
 - `zig build bench-editor -- --notes [FILE...]` measures it and fails above its limits.
+
+## 2026-12-24: an editor to use instead of Kate
+
+- The editor's own window comes back as it was left. What is open is a small file of names and
+  places (`editor-session.json`); unsaved text stays in the crash journal, in records marked as the
+  window's own, which no pane offers or prunes. Everything is on disk before the window goes, so
+  closing asks only about what could not be written. One window owns the session, by flock.
+- The row of tabs is no GtkNotebook any more (`ui/tabstrip.zig`, behind the same `TabHost`): it
+  scrolls with the wheel, cuts names only when it is full and so that they stay different, and ends
+  in a list of everything open. The window can have two halves (`ui/editorsplit.zig`), each a whole
+  `EditorView`; a tab moves between them with its undo steps. `smoke-edsession` ends the editor by
+  a close, SIGTERM and SIGKILL and compares what returns. It found that the shape of the halves was
+  read from widgets that were gone when the session is written the last time.
+- Ctrl+P opens a file by part of its name: open documents first, last used on top, then the
+  project's files, which the daemon job `tree_files` lists on the file's own computer (git says
+  which, or a walk without the folders that tools fill). Markdown and plain text open wrapped
+  (`editor_soft_wrap = prose`), with an arrow and the line's own indentation on every further row,
+  and Home and End go by the row on screen.
+- A minimap takes the scroll bar's place in the editor's own window: one texture, made from lines
+  that are read once. The status line is made of buttons, its column counts characters, and a path
+  bar lists what is beside every folder on the way to the document.
+- Writing Markdown (`editor/mdwrite.zig`): Enter goes on with a list or a quotation and the numbers
+  below follow, Tab and Shift+Tab move an item, Ctrl+B and Ctrl+I mark words. A command can belong
+  to Markdown only (`commands.isMarkdownOnly`), so Ctrl+I still asks a language server elsewhere.
+- Links are followed in any document, with Ctrl and a click, Alt+Enter or the menu
+  (`editor/links.zig`): web addresses, headings, and files with a line behind them, also a path
+  that just stands in the text. `editor_pass` draws a line below links and one through struck
+  words.
+- Spell check, off as it was in the Kate this is modelled on (`editor_spell_check`): enchant,
+  loaded when it is first used, asked once per word and only for the words on screen.

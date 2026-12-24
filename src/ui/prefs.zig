@@ -2045,6 +2045,8 @@ fn editorPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     addSwitchRow(@ptrCast(@alignCast(typing_group)), ctx, "Auto-close brackets and quotes", "Typing ( [ { \" ' ` inserts the closing half; typing the closer when it is next just moves past it, and Backspace between an empty pair deletes both. Never fires where the grammar says string or comment.", &ctx.cfg.editor_auto_close_pairs, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(typing_group)), ctx, "Smart backspace", "Backspace in a line's leading spaces retreats one tab stop instead of one space.", &ctx.cfg.editor_smart_backspace, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(typing_group)), ctx, "Continue lists in Markdown", "Enter starts the next item with the next number, on an empty item it ends the list, and Tab at the start of an item moves it one level in.", &ctx.cfg.editor_continue_lists, applyOnly);
+    addSwitchRow(@ptrCast(@alignCast(typing_group)), ctx, "Check spelling", "Marks words that no dictionary knows, in Markdown and plain text. A right click on one offers better words.", &ctx.cfg.editor_spell_check, applyOnly);
+    addEntryRowString(@ptrCast(@alignCast(typing_group)), ctx, "Spelling languages, such as en_US, nl", "", &ctx.cfg.editor_spell_languages, applyOnly);
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(typing_group)));
 
     const view_group = c.adw_preferences_group_new();

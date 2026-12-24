@@ -573,6 +573,8 @@ comptime {
     _ = @import("editor/markdown.zig");
     _ = @import("editor/mdwrite.zig");
     _ = @import("editor/links.zig");
+    _ = @import("editor/prosewords.zig");
+    _ = @import("util/spelling.zig");
     _ = @import("editor/outline.zig");
     _ = @import("editor/theme.zig");
     _ = @import("editor/grammars.zig");

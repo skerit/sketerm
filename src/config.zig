@@ -1172,6 +1172,11 @@ pub const Config = struct {
     /// Markdown: Enter goes on with a list or a quotation, Tab moves an
     /// item one level in.
     editor_continue_lists: bool = true,
+    /// Mark words no dictionary knows, in Markdown and plain text.
+    editor_spell_check: bool = false,
+    /// "en_US, nl": a word is right when one of them knows it. Empty is
+    /// the language of the system.
+    editor_spell_languages: []const u8 = "",
     /// Editor-face keybind overrides, parsed from
     /// `editor_keybind.<command> = <accel>` lines. Command names are
     /// `editor/commands.zig`'s `Command` tags; empty accel unbinds.
@@ -2913,6 +2918,8 @@ pub const keys = [_]Key{
     .{ .name = "editor_auto_close_pairs", .codec = .bool },
     .{ .name = "editor_smart_backspace", .codec = .bool },
     .{ .name = "editor_continue_lists", .codec = .bool },
+    .{ .name = "editor_spell_check", .codec = .bool },
+    .{ .name = "editor_spell_languages", .codec = .string },
     // Window.
     .{ .name = "tab_position", .codec = .{ .enum_ = .{} } },
     .{ .name = "close_button_on_tab", .codec = .bool },
@@ -4541,6 +4548,8 @@ test "config: editor_keybind entries and typing toggles round-trip" {
         \\editor_auto_close_pairs = false
         \\editor_smart_backspace = false
         \\editor_continue_lists = false
+        \\editor_spell_check = true
+        \\editor_spell_languages = en_US, nl
         \\
     ;
     var cfg = try Config.loadFromBytes(std.testing.allocator, body);
@@ -4556,7 +4565,7 @@ test "config: editor_keybind entries and typing toggles round-trip" {
     // They live in their own list, not the terminal's.
     try std.testing.expectEqual(@as(usize, 0), cfg.keybinds.items.len);
 
-    var buf: [1024]u8 = undefined;
+    var buf: [2048]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try cfg.serialise(&w);
     var parsed = try Config.loadFromBytes(std.testing.allocator, w.buffered());
@@ -4564,6 +4573,8 @@ test "config: editor_keybind entries and typing toggles round-trip" {
     try std.testing.expectEqual(@as(usize, 2), parsed.editor_keybinds.items.len);
     try std.testing.expectEqualStrings("<Control>k", parsed.editor_keybinds.items[0].accel);
     try std.testing.expect(!parsed.editor_auto_indent);
+    try std.testing.expect(parsed.editor_spell_check);
+    try std.testing.expectEqualStrings("en_US, nl", parsed.editor_spell_languages);
 }
 
 test "config: later keybind for same action overrides earlier" {

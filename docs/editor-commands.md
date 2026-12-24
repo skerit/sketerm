@@ -74,6 +74,7 @@ key. Defaults follow VS Code / Sublime muscle memory where one exists.
 | `fold_all` / `unfold_all` | Ctrl+Alt+[ / Ctrl+Alt+] | |
 | `toggle_wrap` | Alt+Z | Markdown and plain text open wrapped (`editor_soft_wrap`). Rows after the first have an arrow in the number column and start under the line's own text; Home and End go to the edge of the screen row, then of the line |
 | `toggle_path_bar` | | The folders on the way to the document, above the text (`editor_path_bar`) |
+| `toggle_spelling` | | Marks words that no dictionary knows, in Markdown and plain text; see `editor_spell_check` |
 | `set_language`, `encoding_*`, `line_ends_*` | | Behind the buttons of the status line. A language chosen by hand stays until the document is closed; encoding and line ends are how the next save writes it |
 | `toggle_minimap` | | The whole document in miniature, in the scroll bar's place (`editor_minimap`): click or drag to go there. Finds and problems are marked at its right edge, changed lines at its left |
 | `toggle_outline` | Ctrl+Shift+O | The symbol outline panel |
@@ -291,6 +292,17 @@ line, so nothing of this happens in a code block. Each is one undo step.
   `editor_auto_close_pairs`).
 
 `editor_continue_lists = false` leaves Enter and Tab as in any text.
+
+## Spelling
+
+`src/ui/editorspell.zig` marks the words on screen that no dictionary
+knows, in Markdown (never its code) and in plain text. The dictionaries
+are enchant's (`src/util/spelling.zig`, loaded when it is first used),
+so hunspell's, aspell's and the user's own word list. Passed over is what
+is no language: paths, addresses, names with digits, underscores or
+capitals inside, abbreviations in capitals, and the word being typed. A
+right click on a marked word offers better ones, adds it to the user's
+words, or ignores it until the program ends.
 
 ## Links
 

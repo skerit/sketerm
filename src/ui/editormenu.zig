@@ -18,6 +18,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
 const menuchrome = @import("menuchrome.zig");
+const editorspell = @import("editorspell.zig");
 const editorview = @import("editorview.zig");
 const EditorView = editorview.EditorView;
 const ETab = editorview.ETab;
@@ -157,6 +158,8 @@ const ClickCtx = struct {
     popover: *c.GtkWidget,
     group: *c.GSimpleActionGroup,
     subs: [N_SUBMENUS]?*c.GtkWidget = @splat(null),
+    /// What the menu says about the wrong word it is opened on.
+    spelling: *c.GtkWidget,
     /// The widget of each `MENU` entry.
     rows: [MENU.len]?*c.GtkWidget = @splat(null),
 };
@@ -198,10 +201,12 @@ pub fn attach(view: *EditorView, widget: *c.GtkWidget, allocator: std.mem.Alloca
         .view = view,
         .popover = popover,
         .group = @ptrCast(group),
+        .spelling = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0).?,
     };
     errdefer allocator.destroy(cctx);
 
     const list = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
+    c.gtk_box_append(@ptrCast(list), cctx.spelling);
     var n_sub: usize = 0;
     for (MENU, &cctx.rows) |item, *row| {
         switch (item) {
@@ -274,6 +279,7 @@ fn onRightClick(g: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaq
     // Claim before popup: without it the release event dismisses the
     // popover the frame it maps (ui/menu.zig documents the race).
     _ = c.gtk_gesture_set_state(@ptrCast(@alignCast(g)), c.GTK_EVENT_SEQUENCE_CLAIMED);
+    editorspell.fillMenu(ctx.view, ctx.spelling, ctx.popover);
     for (MENU, ctx.rows) |item, row| {
         const when: When = switch (item) {
             .bind => |b| b.when,
@@ -415,6 +421,7 @@ pub fn showMain(view: *EditorView, anchor: *c.GtkWidget, parent: *c.GtkWindow, p
 
     commandRow(m, view, .toggle_minimap, .{ .label = "Minimap", .checked = view.mini.on });
     commandRow(m, view, .toggle_path_bar, .{ .label = "Path Bar", .checked = view.path.on });
+    commandRow(m, view, .toggle_spelling, .{ .label = "Check Spelling", .checked = view.spell.on });
 
     const file = m.section();
     if (doc) |tab| if (TabCtx.make(root, view, tab)) |cx| {

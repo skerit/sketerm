@@ -156,6 +156,7 @@ const editorjournal = @import("editorjournal.zig");
 const editorquick = @import("editorquick.zig");
 const editorminimap = @import("editorminimap.zig");
 const editormarkdown = @import("editormarkdown.zig");
+const editorspell = @import("editorspell.zig");
 const editorstatus = @import("editorstatus.zig");
 const editorpath = @import("editorpath.zig");
 const minimap = @import("../editor/minimap.zig");
@@ -870,6 +871,7 @@ pub const EditorView = struct {
     smart_backspace: bool = true,
     /// `editor_continue_lists`.
     continue_lists: bool = true,
+    spell: editorspell.State = .{},
     /// Resolved editor-command bindings: `editor/commands.zig` defaults
     /// overlaid with `editor_keybind.*` config entries. Rebuilt by
     /// syncConfig; owned.
@@ -1064,6 +1066,7 @@ pub const EditorView = struct {
         self.auto_close = cfg.editor_auto_close_pairs;
         self.smart_backspace = cfg.editor_smart_backspace;
         self.continue_lists = cfg.editor_continue_lists;
+        editorspell.sync(self, cfg);
         self.keys.rebuild(self.allocator, cfg.editor_keybinds.items);
         self.text_blending = switch (cfg.text_blending) {
             .native => .native,
@@ -2192,6 +2195,7 @@ pub const EditorView = struct {
                 .{ self.atlas_textures_created, self.atlas_textures_deleted },
             );
         }
+        editorspell.deinit(self);
         self.keys.deinit(self.allocator);
         self.pass.deinit();
         self.font.deinit(self.allocator);
@@ -3420,6 +3424,7 @@ pub const EditorView = struct {
             .fold_markers = tab.fold_markers.items,
             .brackets = tab.brackets.items,
             .diagnostics = if (self.lsp) |m| m.diagnosticsFor(tab) else &.{},
+            .misspelled = editorspell.marks(self, tab, span.from, span.to),
             .git_marks = if (self.git_gutter) tab.git.list.items else &.{},
             // Only when this tab is actually highlighted: with no
             // highlighter every glyph's kind is `.none`, and paying the
@@ -3859,8 +3864,10 @@ pub const EditorView = struct {
         return 0;
     }
 
-    /// Drop the queued scrollbar update — it carries a raw *EditorView.
+    /// Drop the queued scrollbar update, and the queued look at more
+    /// words: both carry a raw *EditorView.
     fn stopScrollbarSync(self: *EditorView) void {
+        editorspell.stop(self);
         if (self.sb_source != 0) {
             _ = c.g_source_remove(self.sb_source);
             self.sb_source = 0;
@@ -4639,8 +4646,13 @@ pub const EditorView = struct {
     /// A beam over the text, a hand over a link that a click would follow.
     fn showPointer(self: *EditorView, ctrl: bool) void {
         const tab = self.active orelse return;
-        const at = self.offsetAtPointPublic(tab, self.mouse_x, self.mouse_y);
-        const want: Pointer = if (at == null) .arrow else if (ctrl and editormarkdown.hasLink(tab, at.?)) .pointer else .text;
+        const scale: f64 = @floatFromInt(c.gtk_widget_get_scale_factor(@ptrCast(self.area)));
+        const want: Pointer = if (self.atlas == null or self.mouse_x * scale < self.gutterWidthOf(tab))
+            .arrow
+        else if (ctrl and editormarkdown.hasLink(tab, self.hitTest(tab, self.mouse_x, self.mouse_y)))
+            .pointer
+        else
+            .text;
         if (want == self.pointer) return;
         self.pointer = want;
         c.gtk_widget_set_cursor_from_name(@ptrCast(self.area), if (want == .arrow) null else @tagName(want).ptr);
@@ -4985,6 +4997,7 @@ pub const EditorView = struct {
             .toggle_wrap => self.toggleWrap(tab),
             .toggle_outline => editoroutline.toggle(self),
             .toggle_minimap => editorminimap.toggle(self),
+            .toggle_spelling => editorspell.toggle(self),
             .toggle_path_bar => editorpath.toggle(self),
             .set_language, .encoding_utf8, .encoding_utf16le, .encoding_utf16be, .line_ends_lf, .line_ends_crlf => editorstatus.run(self, tab, cmd),
             .quick_open => editorquick.open(self),
@@ -5163,6 +5176,7 @@ pub const EditorView = struct {
         setActionEnabled(group, "sort", has_selection);
         setActionEnabled(group, "toggle-comment", has_comment);
         setActionEnabled(group, "open-link", editormarkdown.hasLink(tab, pos));
+        editorspell.lookAt(self, tab, pos);
         for ([_][*:0]const u8{ "bold", "italic" }) |n| setActionEnabled(group, n, editormarkdown.isMarkdown(tab));
         setActionEnabled(group, "fold", self.folding);
         setActionEnabled(group, "unfold", self.folding);
