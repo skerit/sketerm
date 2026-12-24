@@ -250,7 +250,11 @@ pub fn attach(view: *EditorView, widget: *c.GtkWidget, allocator: std.mem.Alloca
     _ = c.g_signal_connect_data(popover, "closed", @ptrCast(&onPopoverClosed), @ptrCast(cctx), null, c.G_CONNECT_DEFAULT);
     menuchrome.setPopoverList(popover, list);
     menuchrome.attachRightClick(widget, &onRightClick, cctx, menuchrome.destroyMenuCtx(ClickCtx));
+    // Borrowed: the gesture above owns it and goes with the same widget.
+    c.g_object_set_data(@ptrCast(@alignCast(widget)), CTX_KEY, @ptrCast(cctx));
 }
+
+const CTX_KEY = "sketerm-editor-menu";
 
 fn onPopoverClosed(_: *c.GtkPopover, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(ClickCtx, user);
@@ -275,10 +279,26 @@ fn onRightClick(g: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaq
         showGutterMenu(ctx.view, line, x, y);
         return;
     }
-    if (!ctx.view.menuPrePopup(ctx.group, x, y)) return;
+    if (!ctx.view.menuPrePopup(ctx.group, .{ x, y })) return;
     // Claim before popup: without it the release event dismisses the
     // popover the frame it maps (ui/menu.zig documents the race).
     _ = c.gtk_gesture_set_state(@ptrCast(@alignCast(g)), c.GTK_EVENT_SEQUENCE_CLAIMED);
+    show(ctx, .{ .x = @intFromFloat(x), .y = @intFromFloat(y), .width = 1, .height = 1 });
+}
+
+/// The same menu by key, below the caret, or at the edge nearest to one
+/// that is out of sight.
+pub fn showAtCaret(view: *EditorView) void {
+    const widget: *c.GtkWidget = @ptrCast(@alignCast(view.area));
+    const ctx: *ClickCtx = @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(@alignCast(widget)), CTX_KEY) orelse return));
+    if (!view.menuPrePopup(ctx.group, null)) return;
+    var rect = view.caretRectPx() orelse return;
+    rect.x = std.math.clamp(rect.x, 0, @max(c.gtk_widget_get_width(widget) - rect.width, 0));
+    rect.y = std.math.clamp(rect.y, 0, @max(c.gtk_widget_get_height(widget) - rect.height, 0));
+    show(ctx, rect);
+}
+
+fn show(ctx: *ClickCtx, at: c.GdkRectangle) void {
     editorspell.fillMenu(ctx.view, ctx.spelling, ctx.popover);
     for (MENU, ctx.rows) |item, row| {
         const when: When = switch (item) {
@@ -292,13 +312,7 @@ fn onRightClick(g: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaq
         const sub = maybe_sub orelse continue;
         if (c.gtk_widget_get_visible(sub) != 0) c.gtk_popover_popdown(@ptrCast(sub));
     }
-    var rect = c.GdkRectangle{
-        .x = @intFromFloat(x),
-        .y = @intFromFloat(y),
-        .width = 1,
-        .height = 1,
-    };
-    c.gtk_popover_set_pointing_to(@ptrCast(ctx.popover), &rect);
+    c.gtk_popover_set_pointing_to(@ptrCast(ctx.popover), &at);
     c.gtk_popover_popup(@ptrCast(ctx.popover));
 }
 

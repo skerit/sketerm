@@ -366,8 +366,9 @@ single undo restores the buffer as it was typed.
 ## Context menu
 
 Right-click on the editor canvas (`src/ui/editormenu.zig`, the
-`ui/menu.zig` popover idiom). A click outside every selection moves
-the caret there first, like every editor. Contents:
+`ui/menu.zig` popover idiom), or the Menu key or Shift+F10, which open it
+at the caret. A click outside every selection moves the caret there
+first, like every editor. Contents:
 
 * Cut / Copy / Paste / Select All -- Cut and Copy are insensitive with
   no selection.

@@ -4687,6 +4687,10 @@ pub const EditorView = struct {
                 }
             }
             if (!alt and self.handleEditKey(tab, keyval, ctrl, shift)) return 1;
+            if (keyval == c.GDK_KEY_Menu or (keyval == c.GDK_KEY_F10 and mods == c.GDK_SHIFT_MASK)) {
+                editormenu.showAtCaret(self);
+                return 1;
+            }
         }
 
         // Unclaimed chords fall back to the pane's binding table so
@@ -5213,13 +5217,14 @@ pub const EditorView = struct {
 
     /// Per-popup state for the context menu: place the caret when the
     /// click lands outside every selection, then enable/disable rows
-    /// that cannot act. Returning false suppresses the menu.
-    pub fn menuPrePopup(self: *EditorView, group: *c.GSimpleActionGroup, x: f64, y: f64) bool {
+    /// that cannot act. Returning false suppresses the menu. `click` is
+    /// null for a menu asked for by key, which is about the caret.
+    pub fn menuPrePopup(self: *EditorView, group: *c.GSimpleActionGroup, click: ?[2]f64) bool {
         if (self.widgets_dead) return false;
         const tab = self.active orelse return false;
         _ = c.gtk_widget_grab_focus(@ptrCast(self.area));
-        const pos = self.hitTest(tab, x, y);
-        var inside = false;
+        const pos = if (click) |at| self.hitTest(tab, at[0], at[1]) else tab.sels.primary().head;
+        var inside = click == null;
         for (tab.sels.sels.items) |s| {
             if (!s.isCaret() and pos >= s.start() and pos <= s.end()) inside = true;
         }
