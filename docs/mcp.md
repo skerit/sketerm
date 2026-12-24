@@ -685,13 +685,13 @@ and every row that long is flagged as possibly cut.
 (the newest seq that reply covered) and the reply lists exactly the
 entries logged after it, oldest first, none twice and none skipped;
 `more:true` means further entries are already logged (call again), and
-`dropped` counts entries after `since` the 128-row ring overwrote before
+`dropped` counts entries after `since` the 512-row ring overwrote before
 they were read. Without `since` it lists the newest `max`.
 (`capabilities.web_network_cursor_exact`; older servers answered
 `next_seq` = newest + 1, which skipped one entry per page.)
 The helper never overwrites a view's 8 newest main-document rows, so a
 page that loads hundreds of subresources cannot push the navigation's
-own row out of the 128-row log. If the log cannot be read at all,
+own row out of the 512-row log. If the log cannot be read at all,
 `navigation_error` replaces `navigation`.
 
 `wait` (both tools) then waits for one of `web_wait`'s conditions, run by

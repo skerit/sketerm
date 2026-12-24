@@ -9314,6 +9314,7 @@ fn withFates(arena: std.mem.Allocator, outs: []const DlOutcome) ![]DlOutcome {
 
 fn downloadListResult(drv: Driver, arena: std.mem.Allocator, view: View) ![]const u8 {
     var rows: std.ArrayList(DlOutcome) = .empty;
+    var elsewhere: usize = 0;
     switch (drv) {
         .gui => |backend| {
             const r = mcp.ipcParsed(arena, backend, .{
@@ -9339,6 +9340,10 @@ fn downloadListResult(drv: Driver, arena: std.mem.Allocator, view: View) ![]cons
         .headless => |e| {
             e.pumpOnce(0);
             for (e.downloadList()) |d| {
+                if (d.view != view.pane) {
+                    elsewhere += 1;
+                    continue;
+                }
                 try rows.append(arena, .{
                     .url = try arena.dupe(u8, d.url),
                     .path = try arena.dupe(u8, d.path),
@@ -9353,7 +9358,11 @@ fn downloadListResult(drv: Driver, arena: std.mem.Allocator, view: View) ![]cons
     try head(&res, arena, drv.mode(), view);
     try res.fact("downloads", try withFates(arena, rows.items));
     try res.fact("listing", true);
-    try res.textf("{d} download(s) known to this view; pass 'url' or 'urls' to fetch one", .{rows.items.len});
+    try res.textf("{d} download(s) of this view; pass 'url' or 'urls' to fetch one", .{rows.items.len});
+    if (elsewhere > 0) {
+        try res.fact("other_views", elsewhere);
+        try res.textf("{d} more belong to other tabs of this browser, closed ones included", .{elsewhere});
+    }
     if (rows.items.len > 0) try section(&res, "downloads", try downloadRows(arena, rows.items, true));
     return res.finish();
 }

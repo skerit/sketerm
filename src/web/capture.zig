@@ -33,8 +33,9 @@ pub const MAX_BODY_LIMIT: u32 = 256 * 1024 * 1024;
 pub const MAX_TOTAL_LIMIT: u64 = 1024 * 1024 * 1024;
 /// Exchanges one view can hold at once, finished or not.
 pub const MAX_ENTRIES = 4096;
-/// Matching requests that may await their response at once.
-pub const MAX_PENDING = 256;
+/// Matching requests that may await their response at once: as many as can be
+/// recorded, so none is lost before the exchanges themselves run out of room.
+pub const MAX_PENDING = MAX_ENTRIES;
 pub const MAX_METHODS = 16;
 pub const MAX_MIMES = 16;
 pub const MAX_HOSTS = netpolicy.MAX_HOSTS;
@@ -292,6 +293,8 @@ pub const Store = struct {
     filter: Filter,
     state: proto.CaptureState = .active,
     pending: [MAX_PENDING]Pending = @splat(.{}),
+    /// No slot of `pending` from here on is used.
+    pending_end: usize = 0,
     entries: *[MAX_ENTRIES]?*Entry,
     next_uid: u64 = 1,
     next_cursor: u32 = 1,
@@ -342,18 +345,22 @@ pub const Store = struct {
         if (self.state != .active) return;
         var free_slot: ?*Pending = null;
         var stale_slot: ?*Pending = null;
-        for (&self.pending) |*p| {
+        for (self.waiting()) |*p| {
             if (p.used and p.req_id == req_id) {
                 if (matched) {
                     p.seq = seq;
                     p.rtype = @intFromEnum(rtype);
-                } else p.* = .{};
+                } else self.unwait(p);
                 return;
             }
             if (!p.used and free_slot == null) free_slot = p;
             if (p.used and now_ms - p.at_ms > PENDING_STALE_MS and stale_slot == null) stale_slot = p;
         }
         if (!matched) return;
+        if (free_slot == null and self.pending_end < MAX_PENDING) {
+            free_slot = &self.pending[self.pending_end];
+            self.pending_end += 1;
+        }
         const slot = free_slot orelse stale_slot orelse {
             self.dropped[@intFromEnum(proto.CaptureDrop.pending_full)] +|= 1;
             return;
@@ -371,10 +378,10 @@ pub const Store = struct {
         {
             self.lock.lock();
             defer self.lock.unlock();
-            for (&self.pending) |*p| {
+            for (self.waiting()) |*p| {
                 if (!p.used or p.req_id != req_id) continue;
                 pend = p.*;
-                p.* = .{};
+                self.unwait(p);
                 break;
             }
             if (!pend.used or self.state != .active) return null;
@@ -462,9 +469,27 @@ pub const Store = struct {
     pub fn forget(self: *Store, req_id: u64) void {
         self.lock.lock();
         defer self.lock.unlock();
-        for (&self.pending) |*p| {
-            if (p.used and p.req_id == req_id) p.* = .{};
+        self.forgetLocked(req_id);
+    }
+
+    fn forgetLocked(self: *Store, req_id: u64) void {
+        for (self.waiting()) |*p| {
+            if (p.used and p.req_id == req_id) return self.unwait(p);
         }
+    }
+
+    fn waiting(self: *Store) []Pending {
+        return self.pending[0..self.pending_end];
+    }
+
+    fn unwait(self: *Store, p: *Pending) void {
+        p.* = .{};
+        while (self.pending_end > 0 and !self.pending[self.pending_end - 1].used) self.pending_end -= 1;
+    }
+
+    fn unwaitAll(self: *Store) void {
+        for (self.waiting()) |*p| p.* = .{};
+        self.pending_end = 0;
     }
 
     fn dropNoMem(self: *Store) ?u64 {
@@ -535,9 +560,7 @@ pub const Store = struct {
     pub fn finish(self: *Store, req_id: u64, ok: bool, err: i32, status: u16, now_ms: i64) void {
         self.lock.lock();
         defer self.lock.unlock();
-        for (&self.pending) |*p| {
-            if (p.used and p.req_id == req_id) p.* = .{};
-        }
+        self.forgetLocked(req_id);
         for (self.entries) |slot| {
             const e = slot orelse continue;
             if (e.req_id != req_id or e.load_done) continue;
@@ -761,9 +784,7 @@ pub const Store = struct {
                 n += 1;
                 slot.* = null;
             }
-            if (upto == 0) {
-                for (&self.pending) |*p| p.* = .{};
-            }
+            if (upto == 0) self.unwaitAll();
         }
         for (victims[0..n]) |e| e.free(self.gpa);
         return n;
@@ -775,7 +796,7 @@ pub const Store = struct {
         self.lock.lock();
         defer self.lock.unlock();
         self.state = .disabled;
-        for (&self.pending) |*p| p.* = .{};
+        self.unwaitAll();
     }
 };
 
@@ -1105,6 +1126,14 @@ test "store: a full pending table drops and counts, never evicts a live request"
     // A stale one (abandoned by the engine) may be reused.
     s.admitRequest(10000, 10000, json_meta.url, "api.example", .xhr, "GET", PENDING_STALE_MS + 1);
     try testing.expect(s.beginResponse(10000, json_meta, 0, 0) != null);
+    // Answered in any order, the table is as short as its last one still waiting.
+    for (2..MAX_PENDING + 1) |id| if (id != 300) s.forget(id);
+    try testing.expectEqual(@as(usize, 300), s.pending_end);
+    s.admitRequest(20000, 20000, json_meta.url, "api.example", .xhr, "GET", 0);
+    try testing.expectEqual(@as(usize, 300), s.pending_end);
+    s.finish(300, true, 0, 200, 0);
+    s.finish(20000, true, 0, 200, 0);
+    try testing.expectEqual(@as(usize, 0), s.pending_end);
 }
 
 test "store: clear drops in-flight bodies too, and later chunks for them are not kept" {
