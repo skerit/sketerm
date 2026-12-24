@@ -389,7 +389,12 @@ pub const Bridge = struct {
                 };
                 defer parsed.deinit();
                 const r = parsed.value;
-                const s = self.byReq(r.req) orelse return;
+                const s = self.byReq(r.req) orelse {
+                    // Whoever asked has left; the far end holds the
+                    // connection until somebody closes it.
+                    if (r.ok and r.chan != 0) self.closeChannel(r.chan);
+                    return;
+                };
                 if (r.ok and r.chan != 0) {
                     s.local.chan = r.chan;
                     s.tunneled = true;
@@ -420,6 +425,11 @@ pub const Bridge = struct {
             // correlate by req via stream_reply.
             else => {},
         }
+    }
+
+    fn closeChannel(self: *Bridge, chan: u32) void {
+        var pump = self.channelPump() orelse return;
+        pump.queueClose(chan) catch {};
     }
 
     /// Relay tunnel bytes, or close the session.
@@ -1324,6 +1334,10 @@ test "transport: a stream_reply with no req cannot hijack a session mid-handshak
 
     var pfd = c.struct_pollfd{ .fd = local, .events = c.POLLIN, .revents = 0 };
     try t.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 200));
+    // Nobody waits for that connection, so the daemon is told to end it.
+    const close = try mux.daemon.recvExpectFor(&.{.chan_close}, 1_000);
+    defer close.deinit(t.allocator);
+    try t.expectEqual(@as(?u32, 9), wire.decodeChanId(close.payload));
 }
 
 test "transport: a tunnel write that cannot be queued closes the session" {
