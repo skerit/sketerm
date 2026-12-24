@@ -122,6 +122,10 @@ const HistRec = struct {
     del: []const u8 = "",
 };
 
+/// What an import hands over.
+pub const ImportedPage = struct { url: []const u8 = "", title: []const u8 = "", visits: u32 = 0, last_ms: i64 = 0 };
+pub const ImportedBookmark = struct { url: []const u8 = "", title: []const u8 = "", folder: []const u8 = "" };
+
 pub const HistEntry = struct {
     title: []u8,
     visits: u32,
@@ -379,7 +383,11 @@ pub const WebStore = struct {
         });
     }
 
-    fn appendLog(self: *WebStore, rec: anytype) !void {
+    fn appendLog(self: *WebStore, rec: HistRec) !void {
+        return self.appendLogs(&.{rec});
+    }
+
+    fn appendLogs(self: *WebStore, recs: []const HistRec) !void {
         if (!ensureDir(self.dir)) return error.CreateFailed;
         var pb: [4096]u8 = undefined;
         const path = try self.filePath(&pb, "history.jsonl");
@@ -387,8 +395,10 @@ pub const WebStore = struct {
         const p = pathz.pathZ(&z, path) catch return error.BadPath;
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         defer aw.deinit();
-        std.json.Stringify.value(rec, .{}, &aw.writer) catch return error.WriteFailed;
-        aw.writer.writeByte('\n') catch return error.WriteFailed;
+        for (recs) |rec| {
+            std.json.Stringify.value(rec, .{}, &aw.writer) catch return error.WriteFailed;
+            aw.writer.writeByte('\n') catch return error.WriteFailed;
+        }
         const line = aw.writer.buffered();
         // This is an append-only journal, not a whole-file state snapshot.
         // Closing checks delivery to the kernel; syncing every navigation
@@ -397,7 +407,7 @@ pub const WebStore = struct {
         const wrote = c.fwrite(line.ptr, 1, line.len, fp) == line.len;
         const closed = c.fclose(fp) == 0;
         if (!wrote or !closed) return error.WriteFailed;
-        self.log_lines += 1;
+        self.log_lines += recs.len;
     }
 
     /// Record one committed navigation. Empty title keeps any known one.
@@ -406,6 +416,30 @@ pub const WebStore = struct {
         try self.indexVisit(url, title, now_ms, 1);
         try self.appendLog(HistRec{ .url = url, .title = strz.clipUtf8(title, MAX_TITLE), .t = now_ms });
         self.maybeCompact();
+    }
+
+    /// The pages of another browser. One that is known has the larger number
+    /// of visits afterwards, so that a second import adds nothing.
+    /// @return how many were new.
+    pub fn importPages(self: *WebStore, pages: []const ImportedPage) !usize {
+        const recs = try self.allocator.alloc(HistRec, pages.len);
+        defer self.allocator.free(recs);
+        var n: usize = 0;
+        var new: usize = 0;
+        for (pages) |page| {
+            if (page.url.len == 0 or page.url.len > MAX_URL or page.visits == 0) continue;
+            const known = self.history.get(page.url);
+            const more = page.visits -| if (known) |e| e.visits else 0;
+            if (known) |e| if (more == 0 and page.last_ms <= e.last_ms) continue;
+            const title = if (known) |e| if (e.title.len != 0) "" else page.title else page.title;
+            try self.indexVisit(page.url, title, page.last_ms, more);
+            recs[n] = .{ .url = page.url, .title = strz.clipUtf8(title, MAX_TITLE), .t = page.last_ms, .n = more };
+            n += 1;
+            if (known == null) new += 1;
+        }
+        if (n != 0) try self.appendLogs(recs[0..n]);
+        self.maybeCompact();
+        return new;
     }
 
     /// Attach a late-arriving title to an already-recorded visit
@@ -644,6 +678,12 @@ pub const WebStore = struct {
     /// Append a bookmark; returns its id.
     pub fn bookmarkAdd(self: *WebStore, url: []const u8, title: []const u8, folder: []const u8) !u64 {
         if (url.len == 0 or url.len > MAX_URL) return error.BadUrl;
+        const id = try self.appendBookmark(url, title, folder);
+        try self.saveBookmarks();
+        return id;
+    }
+
+    fn appendBookmark(self: *WebStore, url: []const u8, title: []const u8, folder: []const u8) !u64 {
         const u = try self.allocator.dupe(u8, url);
         errdefer self.allocator.free(u);
         const t = try self.allocator.dupe(u8, strz.clipUtf8(title, MAX_TITLE));
@@ -653,8 +693,24 @@ pub const WebStore = struct {
         const id = self.next_bookmark_id;
         self.next_bookmark_id += 1;
         try self.bookmarks.append(self.allocator, .{ .id = id, .url = u, .title = t, .folder = f });
-        try self.saveBookmarks();
         return id;
+    }
+
+    /// The bookmarks of another browser, less those the same folder has.
+    /// @return how many were new.
+    pub fn importBookmarks(self: *WebStore, marks: []const ImportedBookmark) !usize {
+        const before = self.bookmarks.items.len;
+        errdefer while (self.bookmarks.items.len > before) self.freeBookmark(self.bookmarks.pop().?);
+        for (marks) |mark| {
+            if (mark.url.len == 0 or mark.url.len > MAX_URL) continue;
+            const have = for (self.bookmarks.items) |b| {
+                if (std.mem.eql(u8, b.url, mark.url) and std.mem.eql(u8, b.folder, mark.folder)) break true;
+            } else false;
+            if (!have) _ = try self.appendBookmark(mark.url, mark.title, mark.folder);
+        }
+        const new = self.bookmarks.items.len - before;
+        if (new != 0) try self.saveBookmarks();
+        return new;
     }
 
     pub fn bookmarkRemove(self: *WebStore, id: u64) !bool {
@@ -1437,6 +1493,41 @@ test "webstore: history visits round-trip across a reload" {
     const ex = store.history.get("https://example.com/a").?;
     try t.expectEqual(@as(u32, 1), ex.visits);
     try t.expectEqualStrings("Example Alpha", ex.title);
+}
+
+test "webstore: an import adds what is new, and a second one nothing" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("webstore") orelse return error.SkipZigTest;
+    defer td.remove();
+    const pages = [_]ImportedPage{
+        .{ .url = "https://otter.example/", .title = "Otters", .visits = 12, .last_ms = 5000 },
+        .{ .url = "https://seen.example/", .title = "Other", .visits = 3, .last_ms = 100 },
+        .{ .url = "" },
+    };
+    const marks = [_]ImportedBookmark{
+        .{ .url = "https://otter.example/", .title = "Otters", .folder = "Work / Clients" },
+        .{ .url = "https://otter.example/", .title = "Otters" },
+    };
+    {
+        var store = try WebStore.init(t.allocator, td.path());
+        defer store.deinit();
+        try store.addVisit("https://seen.example/", "Seen", 9000);
+        _ = try store.bookmarkAdd("https://otter.example/", "Mine", "");
+        try t.expectEqual(@as(usize, 1), try store.importPages(&pages));
+        try t.expectEqual(@as(usize, 1), try store.importBookmarks(&marks));
+        try t.expectEqual(@as(usize, 0), try store.importPages(&pages));
+        try t.expectEqual(@as(usize, 0), try store.importBookmarks(&marks));
+    }
+    var store = try WebStore.init(t.allocator, td.path());
+    defer store.deinit();
+    try t.expectEqual(@as(usize, 2), store.history.count());
+    try t.expectEqual(@as(u32, 12), store.history.get("https://otter.example/").?.visits);
+    const seen = store.history.get("https://seen.example/").?;
+    try t.expectEqualStrings("Seen", seen.title);
+    try t.expectEqual(@as(u32, 3), seen.visits);
+    try t.expectEqual(@as(i64, 9000), seen.last_ms);
+    try t.expectEqual(@as(usize, 2), store.bookmarks.items.len);
+    try t.expectEqualStrings("Mine", store.bookmarks.items[0].title);
 }
 
 test "webstore: query ranks prefix and frecency, bounds results" {

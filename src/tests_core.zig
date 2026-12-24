@@ -189,6 +189,7 @@ comptime {
     _ = @import("web/capture.zig");
     _ = @import("web/route.zig");
     _ = @import("web/commands.zig");
+    _ = @import("web/firefox.zig");
     // ui/panel data layer: under ui/ by home. canary/doc/events are GTK-free by
     // contract; assets.zig is GTK-free by BUILD GATE — its gdk-pixbuf work sits
     // behind `comptime build_options.glib`, and the test that needs it returns

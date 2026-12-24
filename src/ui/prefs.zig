@@ -1860,6 +1860,12 @@ fn browserPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
         applyOnly,
     );
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(pages_group)));
+
+    const import_group = c.adw_preferences_group_new();
+    c.adw_preferences_group_set_title(@ptrCast(@alignCast(import_group)), "Import from Firefox");
+    c.adw_preferences_group_set_description(@ptrCast(@alignCast(import_group)), "Adds its bookmarks and the pages you visited to those kept here. Nothing in Firefox changes, and passwords stay where they are.");
+    @import("webimport.zig").addRows(@ptrCast(@alignCast(import_group)), ctx.allocator);
+    c.adw_preferences_page_add(page, @ptrCast(@alignCast(import_group)));
 }
 
 const SearchEngine = struct { name: [*:0]const u8, template: []const u8 };

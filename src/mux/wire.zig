@@ -210,7 +210,8 @@ pub const FrameType = enum(u8) {
     /// host you attach to). JSON { req, op, ... } where op selects the
     /// verb (history_add/history_title/history_query/history_delete/
     /// history_clear/bookmark_add/bookmark_remove/bookmark_update/
-    /// bookmark_list/site_get/site_set) — extending the store is a new
+    /// bookmark_list/history_import/bookmark_import/site_get/site_set)
+    /// — extending the store is a new
     /// op string, not a new frame type (the fs_op shape). NOT
     /// attach-scoped: served by whichever process owns the client
     /// connection. Answered by `web_reply` echoing `req`. Only sent to

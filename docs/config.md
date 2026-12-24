@@ -451,7 +451,8 @@ web_search_engine = https://www.startpage.com/sp/search?query={q}
 
 The bar fills in the rest of an address you have been to twice or keep as
 a bookmark ("git" becomes "github.com/"); type on, or press Backspace, to
-be rid of it.
+be rid of it. Preferences > Browser > Import from Firefox copies its
+bookmarks and visited pages, so that it knows them from the start.
 
 Each browser tab takes a **network route**: `direct`, `tor`, a mux/SSH
 host it egresses through (`via:<host>`), or a host the whole browser

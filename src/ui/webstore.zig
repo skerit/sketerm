@@ -345,6 +345,16 @@ pub fn bookmarkAdd(gpa: std.mem.Allocator, url: []const u8, title: []const u8, f
     _ = send(gpa, .{ .req = nextReq(), .op = "bookmark_add", .url = url, .title = title, .folder = folder });
 }
 
+/// Pages and bookmarks of another browser. Reply `{ok, new}` via `cb`; an
+/// older daemon answers with an error. False = degraded, cb never fires.
+pub fn historyImport(gpa: std.mem.Allocator, pages: anytype, ctx: ?*anyopaque, cb: Callback) bool {
+    return sendTracked(gpa, ctx, cb, .{ .req = nextReq(), .op = "history_import", .pages = pages });
+}
+
+pub fn bookmarkImport(gpa: std.mem.Allocator, bookmarks: anytype, ctx: ?*anyopaque, cb: Callback) bool {
+    return sendTracked(gpa, ctx, cb, .{ .req = nextReq(), .op = "bookmark_import", .bookmarks = bookmarks });
+}
+
 pub fn bookmarkRemove(gpa: std.mem.Allocator, id: u64) void {
     _ = send(gpa, .{ .req = nextReq(), .op = "bookmark_remove", .id = id });
 }

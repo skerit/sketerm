@@ -74,6 +74,9 @@ pub const WebOpReq = struct {
     jar: []const u8 = "",
     /// Container accent as 0xRRGGBB; absent leaves it alone.
     color: ?u32 = null,
+    /// history_import and bookmark_import.
+    pages: []const webstore.ImportedPage = &.{},
+    bookmarks: []const webstore.ImportedBookmark = &.{},
     /// Container default route in `web/route.zig`'s text grammar;
     /// absent leaves it alone, "" clears it to direct.
     route: ?[]const u8 = null,
@@ -168,6 +171,12 @@ pub fn handleWebOp(self: *Daemon, cl: *Client, payload: []const u8) void {
     } else if (std.mem.eql(u8, r.op, "history_delete")) {
         const removed = store.deleteUrl(r.url) catch return webReplyErr(cl, r.req, "history write failed");
         cl.queueJson(.web_reply, .{ .req = r.req, .ok = true, .removed = removed });
+    } else if (std.mem.eql(u8, r.op, "history_import")) {
+        const new = store.importPages(r.pages) catch return webReplyErr(cl, r.req, "history write failed");
+        cl.queueJson(.web_reply, .{ .req = r.req, .ok = true, .new = new });
+    } else if (std.mem.eql(u8, r.op, "bookmark_import")) {
+        const new = store.importBookmarks(r.bookmarks) catch return webReplyErr(cl, r.req, "bookmark write failed");
+        cl.queueJson(.web_reply, .{ .req = r.req, .ok = true, .new = new });
     } else if (std.mem.eql(u8, r.op, "history_clear")) {
         store.clearHistory() catch return webReplyErr(cl, r.req, "history write failed");
         cl.queueJson(.web_reply, .{ .req = r.req, .ok = true });

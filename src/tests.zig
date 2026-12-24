@@ -94,6 +94,7 @@ comptime {
     _ = @import("web/streamsrv.zig");
     _ = @import("web/route.zig");
     _ = @import("web/commands.zig");
+    _ = @import("web/firefox.zig");
     _ = @import("web/cefargs.zig");
     _ = @import("web/webkeys.zig");
     _ = @import("web/ozone.zig");
