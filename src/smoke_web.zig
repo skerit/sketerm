@@ -10514,6 +10514,19 @@ fn runMotionStage(cl: *Client, gpa: std.mem.Allocator) void {
     _ = cl.drive(500, 0);
 }
 
+/// How often the main thread of `pid` went to sleep so far.
+fn sleeps(pid: c.pid_t) u64 {
+    var path: [64:0]u8 = undefined;
+    const fp = c.fopen((std.fmt.bufPrintSentinel(&path, "/proc/{d}/status", .{pid}, 0) catch return 0).ptr, "rb") orelse return 0;
+    defer _ = c.fclose(fp);
+    var buf: [4096]u8 = undefined;
+    const text = buf[0..c.fread(&buf, 1, buf.len, fp)];
+    const key = "\nvoluntary_ctxt_switches:";
+    const at = std.mem.indexOf(u8, text, key) orelse return 0;
+    const line = std.mem.sliceTo(text[at + key.len ..], '\n');
+    return std.fmt.parseInt(u64, std.mem.trim(u8, line, " \t"), 10) catch 0;
+}
+
 /// Stage 22s: what a windowless engine leaves to its client. Hover text, the
 /// keys a page has no use for, full screen, and a link the user sends away.
 fn runClientShareStage(cl: *Client) void {
@@ -12253,8 +12266,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (quiet.requests < 200) fail("stage 20 idle: the rig did not actually send the old client's requests");
         if (quiet.paints != 0) fail("stage 20 idle: a static page painted while nothing changed");
         if (cl.fd < 0) fail("stage 20 idle: an old client's frame_request cost it the connection");
+        // Left alone, the helper's own loop sleeps until the engine or a
+        // client has something for it, instead of looking 200 times a second.
+        if (builtin.os.tag == .linux) {
+            _ = cl.drive(500, 0);
+            const before = sleeps(g_pid);
+            const rest = cl.drive(3000, 0);
+            const turns = sleeps(g_pid) - before;
+            std.debug.print("smoke-web: MEASURED still page left alone: the helper woke {d} times in {d} ms\n", .{ turns, rest.ms });
+            if (before == 0 or turns > 150) fail("stage 20 idle: the helper keeps waking for a page that does nothing");
+        }
     }
-    pass("stage 20 idle page (zero paints, an old client's frame_requests ignored)");
+    pass("stage 20 idle page (zero paints, an old client's frame_requests ignored, the helper asleep)");
 
     // ── Stage 21: no client, page still alive — and boundable ──────
     //

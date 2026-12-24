@@ -28,13 +28,20 @@ const c = @import("cbindings");
 const proto = @import("protocol.zig");
 const cefhost = @import("cefhost.zig");
 const clock = @import("../util/clock.zig");
+const enginewake = @import("enginewake.zig");
 const streamsrv = @import("streamsrv.zig");
 
-/// Poll timeout while at least one view exists — CEF wants to be
+/// Poll timeout while something is going on — CEF wants to be
 /// pumped at roughly frame rate. With no view there is nothing to
 /// render and the loop idles instead.
 const busy_timeout_ms: c_int = 5;
 const idle_timeout_ms: c_int = 50;
+/// Poll timeout once nothing came for `quiet_after_ms`, from a client or
+/// from the engine, whose descriptors are waited for as well. What is left
+/// for the clock are the engine's delayed tasks and our own deadlines, which
+/// are counted in seconds.
+const quiet_timeout_ms: c_int = 100;
+const quiet_after_ms: i64 = 100;
 
 /// Poll timeout while a blocking-webRequest decision is outstanding.
 /// The reply travels renderer -> browser process and is only delivered
@@ -388,6 +395,8 @@ pub const Server = struct {
     /// the exit-with-last-client shape; a preset-fd engine (no
     /// listener) cannot linger regardless.
     linger_ms: i64 = 0,
+    /// Monotonic ms of the last turn that had something to do.
+    active_ms: i64 = 0,
     /// Monotonic ms of the last periodic jar flush (see step()).
     last_flush_ms: i64 = 0,
     started_ms: i64 = 0,
@@ -681,7 +690,7 @@ pub const Server = struct {
         // loading, and the decision can only be dispatched from this
         // thread — the wake byte ends the poll the instant a hold
         // appears), then one per connection.
-        var pfds: [3 + max_conns + streamsrv.MAX_STREAMS]c.struct_pollfd = undefined;
+        var pfds: [3 + max_conns + streamsrv.MAX_STREAMS + enginewake.MAX]c.struct_pollfd = undefined;
         var n_pfds: usize = 0;
         const listen_idx: ?usize = if (self.listen_fd >= 0) blk: {
             pfds[n_pfds] = .{ .fd = self.listen_fd, .events = c.POLLIN, .revents = 0 };
@@ -723,14 +732,19 @@ pub const Server = struct {
             // Already holding something: the answer arrives through
             // CEF's message loop, which only turns when we pump.
             (if (wreq_spin) 0 else wreq_timeout_ms)
-        else if (self.host.viewCount() > 0 or self.awaitsProfile())
+        else if (self.awaitsProfile())
             busy_timeout_ms
-        else
-            idle_timeout_ms;
+        else blk: {
+            // A stream paces its own frames.
+            const quiet = self.host.streams.items.len == 0 and clock.nowMs() - self.active_ms >= quiet_after_ms;
+            const engine = if (quiet) enginewake.pollFds(pfds[n_pfds..][0..enginewake.MAX]) else 0;
+            n_pfds += engine;
+            if (engine != 0) break :blk quiet_timeout_ms;
+            break :blk if (self.host.viewCount() > 0) busy_timeout_ms else idle_timeout_ms;
+        };
         // A motion replay's next step may be due sooner than the turn
         // would otherwise end: its timing is the whole point.
-        const motion_wait: c_int = if (self.host.motionWaitMs()) |ms| @intCast(@min(ms, idle_timeout_ms)) else idle_timeout_ms;
-        const turn_timeout: c_int = if (timeout == 0) 0 else @min(timeout, motion_wait);
+        const turn_timeout: c_int = if (self.host.motionWaitMs()) |ms| @intCast(@min(ms, timeout)) else timeout;
         const n = c.poll(&pfds, @intCast(n_pfds), turn_timeout);
         const poll_errno = errno();
         if (n < 0 and poll_errno != c.EINTR) {
@@ -741,6 +755,7 @@ pub const Server = struct {
             return;
         }
         if (n > 0) {
+            self.active_ms = clock.nowMs();
             for (self.conns.items, 0..) |cn, i| {
                 const pfd = pfds[conn_base + i];
                 if (pfd.revents & (c.POLLERR | c.POLLNVAL) != 0) {
@@ -813,6 +828,7 @@ pub const Server = struct {
         }
         for (self.conns.items) |cn| {
             if (cn.dead) continue;
+            if (!cn.out.empty()) self.active_ms = flush_now;
             if (!self.flushConn(cn)) {
                 connNote("flush failed", cn.id);
                 cn.dead = true;

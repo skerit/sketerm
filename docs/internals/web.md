@@ -39,6 +39,16 @@ hidden view is stopped outright by `view_hide`. The GUI installs no
 frame-clock tick for a page at all; the cap follows the output the view
 is on (`WebFace.syncMaxFps`, re-read on realize and `enter-monitor`).
 
+**The helper's loop sleeps when nothing happens (`enginewake.zig`).** It
+used to turn the engine every 5 ms for as long as a page was open, which
+was all of the browser's idle processor use. It still does while anything
+goes on; 100 ms after the last thing it waits, at most 100 ms, for the
+clients AND for the descriptors of the engine's own pump, a source of
+GLib's default main context. `external_message_pump` would tell the times
+of delayed tasks as well, but it cuts nested runs into slices
+(`docs/cef-macos.md`), so it stays off. smoke-web stage 20 counts the
+wake-ups.
+
 **A still page is photographed through a repaint FENCE, never a wait
 (`frame_repaint` 0x35 / `ev_frame_repainted` 0x36, capability
 `frame-repaint`, `cefhost/repaint.zig`).** Because a static page paints
