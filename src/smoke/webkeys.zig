@@ -53,13 +53,14 @@ const Row = struct {
     }
 };
 
-const Rig = struct {
+/// One GUI under test, driven by keys and read through `web-list`.
+pub const Rig = struct {
     arena: std.heap.ArenaAllocator,
     app: *appdrive.App,
     sock: [:0]const u8,
     win: u32,
 
-    fn rows(self: *Rig) []const Row {
+    pub fn rows(self: *Rig) []const Row {
         const a = self.arena.allocator();
         const reply = ctlsock.roundtrip(a, self.app, self.sock, "{\"cmd\":\"web-list\"}\n") orelse return &.{};
         const List = struct { views: []const Row = &.{} };
@@ -79,19 +80,19 @@ const Rig = struct {
         return ids.items;
     }
 
-    fn pump(self: *Rig, ms: i64) void {
+    pub fn pump(self: *Rig, ms: i64) void {
         const until = clock.nowMs() + ms;
         while (clock.nowMs() < until) _ = self.app.pumpOnce(50);
     }
 
-    fn press(self: *Rig, key: []const u8) void {
+    pub fn press(self: *Rig, key: []const u8) void {
         self.app.pressKey(self.win, key) catch |err| std.debug.print("smoke-e2e web keys: {s}: {s}\n", .{ key, @errorName(err) });
         self.pump(150);
     }
 
     /// Wait until `n` pages are open and the keyboard is in the one at
     /// `path` ("" = a blank one), loaded more often than `loads` times.
-    fn wait(self: *Rig, n: usize, path: []const u8, loads: u32) ?Row {
+    pub fn wait(self: *Rig, n: usize, path: []const u8, loads: u32) ?Row {
         const deadline = clock.nowMs() + WAIT_MS;
         while (true) {
             const all = self.rows();
@@ -230,7 +231,7 @@ const Rig = struct {
         self.clickAt(percent, 80, button);
     }
 
-    fn clickAt(self: *Rig, across: i32, down: i32, button: u32) void {
+    pub fn clickAt(self: *Rig, across: i32, down: i32, button: u32) void {
         const win = self.app.winById(self.win) orelse return;
         const x: f64 = @floatFromInt(@divTrunc(win.w * across, 100));
         const y: f64 = @floatFromInt(@divTrunc(win.h * down, 100));
@@ -350,7 +351,6 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     _ = rig.after("ctrl+shift+Tab", 3, "/secret") orelse return "Ctrl+Shift+Tab did not go back to the last tab";
     _ = rig.after("ctrl+w", 2, "/two") orelse return "Ctrl+W did not close the incognito tab";
 
-    rig.press("ctrl+n");
     // The start of a name goes where its site is, once it was gone to twice.
     for ([_][]const u8{ "/one", "/two" }) |path| {
         var buf: [64]u8 = undefined;
@@ -363,6 +363,7 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     const filled = rig.typed(2, "rigk", "/") orelse return "the start of a known address did not go there";
     if (!std.mem.startsWith(u8, filled.url, "http://rigkeys.localhost:")) return "the start of a known address went elsewhere";
 
+    rig.press("ctrl+n");
     if (!rig.count(3)) return "Ctrl+N opened no window with a page in it";
     return null;
 }

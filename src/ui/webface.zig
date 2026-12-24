@@ -1316,6 +1316,8 @@ pub const WebFace = struct {
     auto_ops: std.ArrayList(AutoOp) = .empty,
     auto_results: std.ArrayList(AutoResult) = .empty,
     auto_next: u32 = 1,
+    /// The login on its way into the page (`webface/password.zig`).
+    fill: ?wf_pw.Fill = null,
     /// A timed-out legacy operation's next uncorrelated reply is stale
     /// and must be consumed before the kind is reusable.
     auto_legacy_quarantine: quarantine.LegacyQuarantine(std.enums.values(AutoKind).len) = .{},
@@ -2094,11 +2096,12 @@ pub const WebFace = struct {
 
     pub fn onEvalResult(self: *WebFace, ev: proto.SemEvalResult, request: u32) void {
         if (!self.acceptsOp(.eval, request)) return;
+        self.completeOp(.eval, request, ev.ok != 0, ev.json.s, .{});
+        if (wf_pw.onScript(self)) return;
         if (self.allocator.dupe(u8, ev.json.s)) |owned| {
             if (self.last_eval) |old| self.allocator.free(old);
             self.last_eval = owned;
         } else |_| {}
-        self.completeOp(.eval, request, ev.ok != 0, ev.json.s, .{});
     }
 
     pub const dropMap = wf_frames.dropMap;
@@ -3744,13 +3747,11 @@ pub const WebFace = struct {
     pub const onBurger = wf_page.onBurger;
     pub const showBurgerMenu = wf_page.showBurgerMenu;
     pub const fillPassword = wf_pw.fillPassword;
-    pub const fillFrom = wf_pw.fillFrom;
-    pub const typeIntoPage = wf_pw.typeIntoPage;
-    pub const tapKeyval = wf_pw.tapKeyval;
+    pub const dropFill = wf_pw.dropFill;
     pub const devToolsRefusal = wf_print.devToolsRefusal;
     pub const openDevTools = wf_print.openDevTools;
-    pub const onDevToolsView = wf_print.onDevToolsView;
     pub const inspect = wf_print.inspect;
+    pub const onDevToolsView = wf_print.onDevToolsView;
     pub const canPrintPdf = wf_print.canPrintPdf;
     pub const printRefusal = wf_print.printRefusal;
     pub const printToPdf = wf_print.printToPdf;

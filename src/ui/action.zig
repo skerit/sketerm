@@ -203,10 +203,9 @@ pub const Action = enum {
     /// Save the focused web pane's page as a PDF, through a save
     /// dialog; the browser helper writes the file.
     web_print_pdf,
-    /// Offer the Secret Service logins saved for the focused web
-    /// pane's host and type the picked one into the page as
-    /// username-Tab-password (src/ui/secrets.zig). Fill only: nothing
-    /// is ever saved to the keyring, and nothing fills on its own.
+    /// Type the login that KeePassXC or the keyring has for the focused
+    /// web page into its form (src/ui/webface/password.zig). Fill only:
+    /// nothing is ever saved, and nothing fills on its own.
     web_fill_password,
     /// Open the focused web pane's site-info popover
     /// (src/ui/websiteinfo.zig): this site's identity, the decisions it

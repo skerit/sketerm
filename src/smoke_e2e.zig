@@ -39,6 +39,7 @@ const FedcmFixture = @import("smoke/fedcm_fixture.zig").FedcmFixture;
 const editorlang_stage = @import("smoke/editorlang.zig");
 const editorops_stage = @import("smoke/editorops.zig");
 const webkeys_stage = @import("smoke/webkeys.zig");
+const weblogin_stage = @import("smoke/weblogin.zig");
 const rigwin = @import("smoke/rigwin.zig");
 const filespane = @import("smoke/filespane.zig");
 const FilesPane = filespane.FilesPane;
@@ -1165,6 +1166,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         teardown();
         return 0;
     }
+    if (c.getenv("SKETERM_SMOKE_E2E_WEB_LOGIN_ONLY") != null) {
+        const app = drive orelse return fail("focused web login smoke has no display driver");
+        if (!have_wl) return fail("focused web login smoke is GTK/Wayland-only");
+        if (!have_web_action) return fail("focused web login smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
+        if (webLoginStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
+        say(WEB_LOGIN_SAY);
+        teardown();
+        return 0;
+    }
     if (c.getenv("SKETERM_SMOKE_E2E_FILES_RECONNECT_ONLY") != null) {
         const app = drive orelse return fail("focused files-reconnect smoke has no display driver");
         if (!have_wl) return fail("focused files-reconnect smoke is GTK/Wayland-only");
@@ -1940,6 +1950,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             say(WEB_KEYS_SAY);
             if (webSessionStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
             say(WEB_SESSION_SAY);
+            if (webLoginStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
+            say(WEB_LOGIN_SAY);
         } else {
             say("SKIP two-GUI browser and web keys stages (sketerm-webengine is not built; run `zig build web` first)");
         }
@@ -10063,6 +10075,27 @@ fn webSessionStage(
     return webkeys_stage.sessionReturned(allocator, app, gui.sock);
 }
 
+/// The login of a KeePassXC goes into the form of a page
+/// (`smoke/weblogin.zig`).
+fn webLoginStage(
+    allocator: std.mem.Allocator,
+    app: *appdrive.App,
+    rt: []const u8,
+    sock_path: [:0]const u8,
+    wl: [*:0]const u8,
+) ?[]const u8 {
+    var doc = HttpDoc{ .body = weblogin_stage.PAGE };
+    if (!doc.start()) return "the web-login document server did not start";
+    defer doc.stop();
+    var url_buf: [128:0]u8 = undefined;
+    const url = std.fmt.bufPrintSentinel(&url_buf, "http://127.0.0.1:{d}/one", .{doc.lis.port}, 0) catch return "web-login url";
+    var gui: WebGui = .{};
+    defer stopWebGui();
+    if (spawnWebGui(allocator, app, rt, sock_path, wl, url, &gui)) |why| return why;
+    app.focusWindow(gui.win) catch return "the browser window could not be activated";
+    return weblogin_stage.run(allocator, app, gui.win, gui.sock, rt);
+}
+
 /// Ask both browser windows in turn to close, and wait for the process.
 fn closeBrowserWindows(app: *appdrive.App) bool {
     var ids: [2]u32 = undefined;
@@ -10098,6 +10131,7 @@ fn stopWebGui() void {
 }
 
 const WEB_SESSION_SAY = "web session: two browser windows closed one after the other came back with their tabs, without the private one, and a tab loaded when it was looked at";
+const WEB_LOGIN_SAY = "web login: Alt+Shift+U typed the login a KeePassXC had into the form of the page, and the one picked from its menu when there were two; Cut and Paste in the menu of a field did so";
 const WEB_KEYS_SAY = "web keys: reload, zoom, address, back, tabs, pages, windows and close worked from the page and the address bar, in `sketerm web` and in a terminal window";
 
 /// The browser's keys (`smoke/webkeys.zig`): in a window of its own, and

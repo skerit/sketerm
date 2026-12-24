@@ -1,5 +1,5 @@
 //! Read-only Secret Service (`org.freedesktop.secrets`) lookup, for the
-//! browser face's "Fill Password…" row.
+//! browser face's "Fill Password" when no KeePassXC runs.
 //!
 //! Plain GDBus against the freedesktop Secret Service API rather than
 //! libsecret: GIO is already linked into the GUI, libsecret would be a

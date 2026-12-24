@@ -2420,3 +2420,19 @@ client. smoke-web stage 22s drives them, `WEB_KEYS` of smoke-e2e the GUI.
   `on_open_url_from_tab`. A client that set `PopupPolicySet.links` gets
   `Disposition.link_background/link_tab/link_window`; for others the page
   follows the link, as before.
+
+## Filling in a login
+
+`ui/webface/password.zig`. `login.js` finds the fields and moves the cursor;
+the password goes in as key presses, so no script, log or eval result ever
+has it. Nothing is typed when the page is no longer the site the login was
+asked for: the script names its origin, and the address the browser process
+reported last has to agree, because a page can replace `eval`. Keys are
+slower than an eval: before it moves on to the password, the script waits
+until the name has arrived in its field.
+
+A running KeePassXC is asked over its own socket (`web/keepassxc.zig`, the
+protocol of its browser extension: one NaCl box per message; checked against
+KeePassXC 2.8.0), else the Secret Service. **A test must never dial the
+socket below the real `$XDG_RUNTIME_DIR`**: it is the owner's own KeePassXC.
+`WEB_LOGIN` of smoke-e2e has a fake one in the rig's runtime folder.

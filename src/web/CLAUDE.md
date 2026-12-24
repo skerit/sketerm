@@ -641,3 +641,4 @@ put new detail there rather than here.
 - Pushed per-view stream (0xF8 block, capabilities "web-stream" + "stream-audio")
 - Recorded-motion replay (0xE8 block, capability "motion-replay")
 - The client's share of a windowless page (capabilities "fullscreen", "desktop-scheme", "hover-text", "key-unused")
+- Filling in a login

@@ -69,11 +69,13 @@ pub fn autoClear(self: *WebFace) void {
     for (self.auto_results.items) |r| self.allocator.free(r.text);
     self.auto_results.clearRetainingCapacity();
     self.auto_ops.clearRetainingCapacity();
+    self.dropFill();
     if (self.last_eval) |e| self.allocator.free(e);
     self.last_eval = null;
 }
 
 pub fn abandonAutoOps(self: *WebFace, connection_reset: bool) void {
+    self.dropFill();
     if (connection_reset) {
         self.auto_legacy_quarantine.reset();
     } else {

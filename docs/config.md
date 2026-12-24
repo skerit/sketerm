@@ -454,6 +454,14 @@ a bookmark ("git" becomes "github.com/"); type on, or press Backspace, to
 be rid of it. Preferences > Browser > Import from Firefox copies its
 bookmarks and visited pages, so that it knows them from the start.
 
+**Fill Password** (`Alt+Shift+U`, or the page's menu) types the login that
+a running KeePassXC has for the site into its form. In KeePassXC, turn on
+Settings > Browser Integration; it asks once for a name for this browser,
+and you can take that back in its database settings. sketerm keeps the
+name and its key in `$XDG_STATE_HOME/sketerm/keepassxc.json`, readable by
+you alone, and never a password. When no KeePassXC runs, the keyring of the
+desktop is asked instead.
+
 Each browser tab takes a **network route**: `direct`, `tor`, a mux/SSH
 host it egresses through (`via:<host>`), or a host the whole browser
 process runs on (`on:<host>`). `web_route` sets the default for new

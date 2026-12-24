@@ -189,6 +189,7 @@ comptime {
     _ = @import("web/capture.zig");
     _ = @import("web/route.zig");
     _ = @import("web/commands.zig");
+    _ = @import("web/keepassxc.zig");
     _ = @import("web/firefox.zig");
     // ui/panel data layer: under ui/ by home. canary/doc/events are GTK-free by
     // contract; assets.zig is GTK-free by BUILD GATE — its gdk-pixbuf work sits
@@ -456,9 +457,9 @@ comptime {
     _ = @import("ipc/peeraddr.zig");
     _ = @import("util/headers.zig");
     _ = @import("util/percent.zig");
+    _ = @import("util/autofill.zig");
     _ = @import("util/suggest.zig");
     _ = @import("util/platform.zig");
-    _ = @import("util/autofill.zig");
     _ = @import("util/lifetime.zig");
     _ = @import("util/png.zig");
     _ = @import("util/shellintegration.zig");

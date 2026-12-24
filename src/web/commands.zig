@@ -91,7 +91,7 @@ pub fn info(cmd: Command) Info {
         .print => .{ .label = "Print to PDF\u{2026}", .icon = "document-print-symbolic", .accels = &.{"<Control>p"}, .page_first = true },
         .copy_address => .{ .label = "Copy Page URL", .icon = "edit-copy-symbolic" },
         .bookmark => .{ .label = "Bookmark This Page", .icon = "sketerm-starred-symbolic", .accels = &.{"<Control>d"}, .page_first = true },
-        .fill_password => .{ .label = "Fill Password\u{2026}", .icon = "dialog-password-symbolic" },
+        .fill_password => .{ .label = "Fill Password", .icon = "dialog-password-symbolic", .accels = &.{"<Alt><Shift>u"} },
         .allow_popups => .{ .label = "Allow Popups on This Site", .icon = "window-new-symbolic" },
         .site_style => .{ .label = "Edit Site Style\u{2026}", .icon = "applications-graphics-symbolic" },
 
