@@ -12784,7 +12784,8 @@ test "parsePolicy fails closed on unknown names and invalid host authorities" {
     const t = std.testing;
 
     const cases = [_]struct { json: []const u8, needle: []const u8 }{
-        .{ .json = "{\"policy\":{\"allow_hosts\":[\"*\"]}}", .needle = "wildcard" },
+        .{ .json = "{\"policy\":{\"allow_hosts\":[\"*.site.example\"]}}", .needle = "host entry" },
+        .{ .json = "{\"policy\":{\"allow_hosts\":[\"*\",\"site.example\"]}}", .needle = "stands alone" },
         .{ .json = "{\"policy\":{\"allow_hosts\":[\"site.example:0\"]}}", .needle = "host entry" },
         .{ .json = "{\"policy\":{\"allow_hosts\":[\"https://site.example\"]}}", .needle = "host entry" },
         .{ .json = "{\"policy\":{\"block_types\":[\"imgae\"]}}", .needle = "not a resource class" },

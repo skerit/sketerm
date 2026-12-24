@@ -8246,7 +8246,7 @@ fn webPolicyFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []co
         if (std.mem.indexOf(u8, tabs, "\"count\":0") == null)
             fail("a refused policy still minted a view (the fail-closed regression)");
         // A malformed policy is a caller error, before any helper talk.
-        const bad = m.callTool("web_open", "{\"url\":\"https://smoke.invalid/\",\"policy\":{\"allow_hosts\":[\"*\"]}}");
+        const bad = m.callTool("web_open", "{\"url\":\"https://smoke.invalid/\",\"policy\":{\"allow_hosts\":[\"*.smoke.invalid\"]}}");
         if (std.mem.indexOf(u8, bad, "\"code\":\"invalid_args\"") == null)
             fail("web_open accepted a wildcard host entry");
         m.closeStdinWait();
