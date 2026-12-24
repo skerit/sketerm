@@ -24465,14 +24465,20 @@ is `zig fmt`-clean under 0.16.
   words.
 - Spell check, off as it was in the Kate this is modelled on (`editor_spell_check`): enchant,
   loaded when it is first used, asked once per word and only for the words on screen.
+- One document can stand in both halves, as in Kate: one text, one undo history and one saved or
+  unsaved state, and in each half its own caret, selection, place, folds and wrapping. What exists
+  once of a document lives in `OpenFile` (`ui/editorfile.zig`), which ends with its last view;
+  loads, saves and parses find it by its id. `editor/viewfollow.zig` carries the other view's
+  carets through an edit. The session names the document in each half, and the highlighter keeps
+  the colours of two places, or one view would take them from the other at every key.
 
 ## 2026-12-24: whole pages from any public host, and nothing from a private one
 
-- `web_open policy:{"public_subresources":true}` lets a page's files come from any public host while
-  every connection is checked where it really goes. For a program that saves pages people type in, on
-  a machine inside their network: a list of hosts cannot be written beforehand, and without a list
-  nothing kept a page out of that network. `docs/mcp.md` ("Files from any public host") has the
-  option, `web_policy`'s `address_check` says who checked, `capabilities` has
+- `web_open policy:{"public_subresources":true}` lets a page's files come from any public host
+  while every connection is checked where it really goes. For a program that saves pages people type
+  in, on a machine inside their network: a list of hosts cannot be written beforehand, and without
+  a list nothing kept a page out of that network. `docs/mcp.md` ("Files from any public host") has
+  the option, `web_policy`'s `address_check` says who checked, `capabilities` has
   `web_public_subresources` and `web_address_checked_routes`.
 - The check is a SOCKS5 proxy inside the browser helper (`web/publicproxy.zig`, `--public-only`),
   not another callback. CEF asks its request handler about names, and not at all about WebSockets
