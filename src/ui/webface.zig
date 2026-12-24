@@ -1134,6 +1134,10 @@ pub const WebFace = struct {
     find_bar: *c.GtkWidget = undefined,
     find_entry: *c.GtkWidget = undefined,
     find_count: *c.GtkWidget = undefined,
+    /// The text searched for last, hashed; 0 for none.
+    find_sent: u64 = 0,
+    /// The first match of a new search has still to be gone to.
+    find_first: bool = false,
 
     /// Mirrored AX tree + its AT-SPI projection (see the accessibility
     /// section below). Both heap-allocated and owned; null until the
@@ -3849,7 +3853,9 @@ pub const WebFace = struct {
     }
 
     fn onFindChanged(_: *c.GtkSearchEntry, user: ?*anyopaque) callconv(.c) void {
-        cast.userData(WebFace, user).findStart();
+        const self = cast.userData(WebFace, user);
+        // Enter was faster (`findStep`).
+        if (self.find_sent != std.hash.Wyhash.hash(1, self.findQuery())) self.findStart();
     }
 
     fn onFindActivate(_: *c.GtkSearchEntry, user: ?*anyopaque) callconv(.c) void {

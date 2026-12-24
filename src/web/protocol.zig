@@ -2287,7 +2287,7 @@ pub const EvCrashed = struct {
 //    "context-menu") --------------------------------------------------
 
 /// Find-in-page. `find_next = 0` starts a NEW search for `text`
-/// (highlighting every match and selecting the first); `find_next = 1`
+/// (highlighting every match; CEF 158 goes to none of them); `find_next = 1`
 /// steps through the current search's matches in `forward` direction.
 pub const Find = struct {
     pub const tag: Tag = .find;

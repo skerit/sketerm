@@ -28,6 +28,7 @@ pub fn closeFind(self: *WebFace) void {
     if (self.widgets_dead) return;
     c.gtk_widget_set_visible(self.find_bar, 0);
     c.gtk_label_set_text(@ptrCast(self.find_count), "");
+    self.find_sent = 0;
     if (self.view_live)
         self.cl.post(proto.FindStop{ .view = self.view, .clear_selection = 1 });
     _ = c.gtk_widget_grab_focus(self.view_area);
@@ -44,6 +45,10 @@ pub fn findQuery(self: *WebFace) []const u8 {
 pub fn findStart(self: *WebFace) void {
     if (self.widgets_dead or !self.view_live) return;
     const q = self.findQuery();
+    // Left selected, the match of "ot" would be stepped over by "otter".
+    if (self.find_sent != 0 and q.len != 0) self.cl.post(proto.FindStop{ .view = self.view, .clear_selection = 1 });
+    self.find_sent = if (q.len != 0) std.hash.Wyhash.hash(1, q) else 0;
+    self.find_first = true;
     if (q.len == 0) {
         c.gtk_label_set_text(@ptrCast(self.find_count), "");
         self.cl.post(proto.FindStop{ .view = self.view, .clear_selection = 1 });
@@ -58,11 +63,13 @@ pub fn findStart(self: *WebFace) void {
     });
 }
 
-/// Step through the current search's matches.
+/// Step through the current search's matches. Enter comes before the search
+/// for a text just typed has begun: it begins then, at its first match.
 pub fn findStep(self: *WebFace, forward: bool) void {
     if (self.widgets_dead or !self.view_live) return;
     const q = self.findQuery();
     if (q.len == 0) return;
+    if (std.hash.Wyhash.hash(1, q) != self.find_sent) return self.findStart();
     self.cl.post(proto.Find{
         .view = self.view,
         .forward = if (forward) 1 else 0,
@@ -76,8 +83,27 @@ pub fn onFindResult(self: *WebFace, ev: proto.EvFindResult) void {
     if (self.widgets_dead) return;
     if (c.gtk_widget_get_visible(self.find_bar) == 0) return;
     var buf: [64]u8 = undefined;
-    const z = std.fmt.bufPrintSentinel(&buf, "{d}/{d}", .{ ev.active, ev.count }, 0) catch return;
-    c.gtk_label_set_text(@ptrCast(self.find_count), z.ptr);
+    c.gtk_label_set_text(@ptrCast(self.find_count), findLabel(&buf, ev).ptr);
+    // The engine marks the matches of a new search and goes to none of them.
+    if (!self.find_first or ev.final == 0) return;
+    self.find_first = false;
+    if (ev.count > 0 and ev.active <= 0) self.findStep(true);
+}
+
+fn findLabel(buf: []u8, ev: proto.EvFindResult) [:0]const u8 {
+    if (ev.count <= 0) return if (ev.final != 0) "No matches" else "";
+    if (ev.active > 0) return std.fmt.bufPrintSentinel(buf, "{d} of {d}", .{ ev.active, ev.count }, 0) catch "";
+    return std.fmt.bufPrintSentinel(buf, "{d} match{s}", .{ ev.count, if (ev.count == 1) "" else "es" }, 0) catch "";
+}
+
+test "the find bar says how many matches there are, then which one it is at" {
+    const t = std.testing;
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("", findLabel(&buf, .{ .view = 1, .count = 0, .active = 0, .final = 0 }));
+    try t.expectEqualStrings("No matches", findLabel(&buf, .{ .view = 1, .count = 0, .active = 0, .final = 1 }));
+    try t.expectEqualStrings("1 match", findLabel(&buf, .{ .view = 1, .count = 1, .active = 0, .final = 0 }));
+    try t.expectEqualStrings("4 matches", findLabel(&buf, .{ .view = 1, .count = 4, .active = 0, .final = 1 }));
+    try t.expectEqualStrings("2 of 4", findLabel(&buf, .{ .view = 1, .count = 4, .active = 2, .final = 1 }));
 }
 
 // ---- reader mode -------------------------------------------------

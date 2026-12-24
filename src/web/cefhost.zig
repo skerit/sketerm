@@ -67,6 +67,7 @@ const emulation = @import("cefhost/emulation.zig");
 const devtools_session = @import("cefhost/devtools_session.zig");
 const host_perf = @import("cefhost/perf.zig");
 const host_repaint = @import("cefhost/repaint.zig");
+const host_find = @import("cefhost/find.zig");
 const SpinLock = @import("../util/spinlock.zig").SpinLock;
 const builtin = @import("builtin");
 const cef = @import("cef");
@@ -617,6 +618,7 @@ pub const View = struct {
     /// has no clipboard or selection getter, only the
     /// `on_text_selection_changed` push.
     sel_text: []u8 = &.{},
+    finding: host_find.State = .{},
 
     /// A popup the ENGINE opened for `opener_view`, keeping the
     /// `window.opener` relationship the client could never recreate by
@@ -3081,6 +3083,7 @@ pub const Host = struct {
         if (v.url.len != 0) self.gpa.free(v.url);
         if (v.title.len != 0) self.gpa.free(v.title);
         if (v.sel_text.len != 0) self.gpa.free(v.sel_text);
+        v.finding.deinit(self.gpa);
         v.cursor.deinit(self.gpa);
         v.pending.deinit(self.gpa);
         for (v.exec_at_start.items) |js| self.gpa.free(js);
@@ -3704,37 +3707,8 @@ pub const Host = struct {
 
     /// Find-in-page (capability "find"): straight onto the engine's own
     /// find API; results come back through `onFindResult`.
-    pub fn findInPage(self: *Host, req: proto.Find) void {
-        const v = self.find(req.view) orelse return;
-        // No page, no matches — and a silent no-op would leave a client
-        // waiting for a result frame that can never come.
-        if (v.discarded) {
-            self.post(proto.EvFindResult{ .view = v.id, .count = 0, .active = 0, .final = 1 });
-            return;
-        }
-        var text = std.mem.zeroes(cef.cef_string_t);
-        setStr(req.text, &text);
-        defer cef.cef_string_utf16_clear(&text);
-        withHostArgs(v, struct {
-            fn f(host: *cef.cef_browser_host_t, t: *const cef.cef_string_t, fw: c_int, mc: c_int, next: c_int) void {
-                if (host.find) |ff| ff(host, t, fw, mc, next);
-            }
-        }.f, .{
-            &text,
-            @as(c_int, if (req.forward != 0) 1 else 0),
-            @as(c_int, if (req.match_case != 0) 1 else 0),
-            @as(c_int, if (req.find_next != 0) 1 else 0),
-        });
-    }
-
-    pub fn findStop(self: *Host, req: proto.FindStop) void {
-        const v = self.find(req.view) orelse return;
-        withHostArgs(v, struct {
-            fn f(host: *cef.cef_browser_host_t, clear: c_int) void {
-                if (host.stop_finding) |sf| sf(host, clear);
-            }
-        }.f, .{@as(c_int, if (req.clear_selection != 0) 1 else 0)});
-    }
+    pub const findInPage = host_find.findInPage;
+    pub const findStop = host_find.findStop;
 
     /// `set_zoom` (capability "zoom"): remember the user level and push
     /// the combined zoom (see `applyZoom` for why the DPR rides along).
@@ -8249,19 +8223,15 @@ fn onFindResult(
     browser: [*c]cef.cef_browser_t,
     _: c_int,
     count: c_int,
-    _: [*c]const cef.cef_rect_t,
+    rect: [*c]const cef.cef_rect_t,
     active_match_ordinal: c_int,
     final_update: c_int,
 ) callconv(.c) void {
     defer releaseArg(browser);
     const host = g_host orelse return;
     const v = viewOf(browser) orelse return;
-    host.post(proto.EvFindResult{
-        .view = v.id,
-        .count = count,
-        .active = active_match_ordinal,
-        .final = if (final_update != 0) 1 else 0,
-    });
+    const at: cef.cef_rect_t = if (rect) |r| r.* else std.mem.zeroes(cef.cef_rect_t);
+    host_find.onResult(host, v, count, active_match_ordinal, at, final_update != 0);
 }
 
 /// The context menu is the CLIENT's: report the hit test (position,
@@ -9101,6 +9071,7 @@ fn onLoadStart(
     // else below is per-DOCUMENT and stays main-frame-only.
     if (main) {
         v.exec_nav_pending = false;
+        v.finding.asked = false;
         host.flushExecAtStart(v, f);
         host_perf.onMainLoadStart(host, v);
         host_fedcm.onMainLoadStart(host, v);

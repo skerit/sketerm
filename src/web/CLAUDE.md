@@ -31,6 +31,7 @@ semantic bridge and the process bootstrap. Feature code moved out
 | `cefhost/cookies.zig` | sitedata + cookie-sync (`CookieJob` and friends) |
 | `cefhost/downloads.zig` | downloads (Host half + download handler) |
 | `cefhost/security.zig` | held cert and permission decisions |
+| `cefhost/find.zig` | find in page; `find.js` scrolls to the match |
 | `cefhost/usercontent.zig` | userscripts/userstyles injection, GM_* calls |
 | `cefhost/observe.zig` | presenter + observer subscriptions |
 | `cefhost/a11y.zig` | AX tree/location decoding |

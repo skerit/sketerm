@@ -1530,6 +1530,8 @@ const Client = struct {
     hover: [3]struct { buf: [256]u8 = undefined, len: usize = 0 } = @splat(.{}),
     unused_key: u32 = 0,
     unused_seq: u32 = 0,
+    found: proto.EvFindResult = .{ .view = 0, .count = 0, .active = 0, .final = 0 },
+    found_seq: u32 = 0,
     full_on: u8 = 0xff,
     full_seq: u32 = 0,
     popup_url: [1024]u8 = @splat(0),
@@ -2546,6 +2548,10 @@ const Client = struct {
                 const h = &self.hover[p.kind];
                 h.len = @min(p.text.len, h.buf.len);
                 @memcpy(h.buf[0..h.len], p.text[0..h.len]);
+            },
+            .ev_find_result => {
+                self.found = proto.decode(proto.EvFindResult, frame.payload) catch fail("ev_find_result decode");
+                self.found_seq += self.found.final;
             },
             .ev_key_unused => {
                 const p = proto.decode(proto.EvKeyUnused, frame.payload) catch fail("ev_key_unused decode");
@@ -10581,7 +10587,30 @@ fn runClientShareStage(cl: *Client) void {
     if (cl.popup_disposition != @intFromEnum(proto.Disposition.link_background) or cl.popup_gesture != 1) fail("stage 22s: the middle click came as something else");
     if (std.mem.indexOf(u8, cl.evalWait("document.title", false, 5_000), "share") == null) fail("stage 22s: the page followed the link as well");
     cl.send(proto.PopupPolicySet{ .view = view_id, .mode = proto.popup_mode_block });
-    pass("stage 22s client's share (link and tooltip text, keys the page left alone, full screen and back, the desktop's colours, a middle click)");
+
+    // A search counts first, and is at a match only once it was stepped to.
+    // Then the match is on screen: in a box that scrolls, and far below.
+    cl.navigate("data:text/html,<title>find</title><style>p{margin:0}</style><p id=m1>otter<div style='height:100px;overflow:auto'>" ++
+        "<p style='height:900px'>box<p id=m2>Otter<p style='height:900px'></div><p style='height:3000px'>otherwise<p id=m3>last otter<p style='height:900px'>");
+    // The last step is two quick ones.
+    for ([_]struct { u8, i32, usize }{ .{ 0, 0, 1 }, .{ 1, 1, 1 }, .{ 1, 2, 1 }, .{ 1, 3, 1 }, .{ 1, 2, 2 } }) |step| {
+        const found = cl.found_seq;
+        for (0..step[2]) |_| cl.send(proto.Find{ .view = view_id, .forward = 1, .match_case = 0, .find_next = step[0], .text = "otter" });
+        const by = nowMs() + 10_000;
+        while (cl.found.active != step[1] or cl.found.count != 3 or cl.found_seq == found) {
+            if (nowMs() > by) fail("stage 22s: find did not count its matches and step through them");
+            cl.pump(50);
+        }
+        if (step[1] == 0) continue;
+        var js_buf: [160]u8 = undefined;
+        const js = std.fmt.bufPrint(&js_buf, "(r=>String(document.elementFromPoint(r.x+9,r.y+9)==m{d}))(m{d}.getBoundingClientRect())", .{ step[1], step[1] }) catch unreachable;
+        while (std.mem.indexOf(u8, cl.evalWait(js, false, 5_000), "true") == null) {
+            if (nowMs() > by) fail("stage 22s: the page did not go to the match of a search");
+            cl.pump(50);
+        }
+    }
+    cl.send(proto.FindStop{ .view = view_id, .clear_selection = 1 });
+    pass("stage 22s client's share (link and tooltip text, keys the page left alone, full screen and back, the desktop's colours, a middle click, find)");
 }
 
 /// Stage 22r: the repaint fence (`frame_repaint`, capability "frame-repaint").

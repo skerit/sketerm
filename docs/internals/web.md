@@ -2468,6 +2468,13 @@ client. smoke-web stage 22s drives them, `WEB_KEYS` of smoke-e2e the GUI.
 - **Keys the page left alone** (`InputKey.ask`, `ev_key_unused` 0x4E): find,
   history, downloads, print and bookmark (`page_first` in
   `web/commands.zig`) go to the page first, and act when they come back.
+- **Going to the match of a search** (`cefhost/find.zig`, `find.js`).
+  MEASURED on CEF 158: the engine marks and counts the matches and moves the
+  active one, whose rectangle comes with the result, but a windowless page
+  never scrolls to it, focused or not, drawing or not. The helper runs a
+  script that does, also inside a box that scrolls; not inside a frame that
+  scrolls. A new search is at no match until it is stepped (`active` 0), so
+  the GUI takes the first step itself.
 - **Links the user sends elsewhere**: a middle or Ctrl click arrives in
   `on_open_url_from_tab`. A client that set `PopupPolicySet.links` gets
   `Disposition.link_background/link_tab/link_window`; for others the page
