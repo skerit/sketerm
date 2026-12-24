@@ -11457,17 +11457,35 @@ fn executeSyncByKeyboard(app: *appdrive.App, cw: u32) bool {
     return true;
 }
 
+const Confirm = struct { win: u32, at: Point };
+
 /// Where a confirmation raised from `parent` shows up: inside it (an
 /// Adw window hosts its dialogs), or as a toplevel of its own (a plain
 /// GtkWindow parent gets a floating dialog window). @return the window
 /// holding the words `first second` and their centre.
-fn findConfirm(allocator: std.mem.Allocator, app: *appdrive.App, parent: u32, known: []const u32, first: []const u8, second: []const u8, timeout_ms: i64) ?struct { win: u32, at: Point } {
+fn findConfirm(allocator: std.mem.Allocator, app: *appdrive.App, parent: u32, known: []const u32, first: []const u8, second: []const u8, timeout_ms: i64) ?Confirm {
     const deadline = clock.nowMs() + timeout_ms;
     while (clock.nowMs() < deadline) {
         if (hasToplevelOtherThan(app, known)) |d| {
             if (ocrPairCenter(allocator, app, d, first, second, 1_500)) |pt| return .{ .win = d, .at = pt };
         }
         if (ocrPairCenter(allocator, app, parent, first, second, 1_000)) |pt| return .{ .win = parent, .at = pt };
+    }
+    return null;
+}
+
+/// Mark the target-only rows for the trash, press Execute Sync, and wait for
+/// the confirmation of it. On a loaded machine a key can come before the
+/// button has the focus; pressed again it changes nothing.
+fn executeMirror(allocator: std.mem.Allocator, app: *appdrive.App, cw: u32, known: []const u32) ?Confirm {
+    for (0..3) |_| {
+        if (!clickOcrWordScaled(allocator, app, cw, "Mirror:", 1, 8_000)) continue;
+        pumpRenameFor(app, 600);
+        // By keyboard: its white-on-blue label does not OCR, and a bare
+        // "Execute" matches the info line ("..., then Execute."). The click
+        // left the focus on Mirror; Close and Execute Sync follow it.
+        if (!executeSyncByKeyboard(app, cw)) continue;
+        if (findConfirm(allocator, app, cw, known, "Trash", "and", 15_000)) |at| return at;
     }
     return null;
 }
@@ -11562,20 +11580,13 @@ fn filesCompareSyncStage(
     _ = app.waitVisualSettle(cw, 400, 8_000, 0.002, null);
 
     // Mark target-only rows for the trash, Execute, then CANCEL.
-    if (!clickOcrWordScaled(allocator, app, cw, "Mirror:", 1, 8_000)) return "files compare: no Mirror button";
-    pumpRenameFor(app, 600);
     // Every toplevel now up, the compare window included: the
     // confirmation may come as a window of its own.
     if (n_known < known.len) {
         known[n_known] = cw;
         n_known += 1;
     }
-    // Execute Sync by keyboard: its white-on-blue label does not OCR,
-    // and a bare "Execute" matches the info line ("..., then
-    // Execute."). The Mirror click left focus on Mirror; Close and
-    // Execute Sync follow it in the button row.
-    if (!executeSyncByKeyboard(app, cw)) return "files compare: could not reach Execute Sync";
-    const first_confirm = findConfirm(allocator, app, cw, known[0..n_known], "Trash", "and", 15_000) orelse {
+    const first_confirm = executeMirror(allocator, app, cw, known[0..n_known]) orelse {
         viewerShot(allocator, app, cw, "files-cmp-noconfirm");
         return "files compare: Execute with a mirror deletion asked for no confirmation";
     };
@@ -11587,10 +11598,7 @@ fn filesCompareSyncStage(
     say("files compare: cancelling the listed deletion left the target untouched");
 
     // Execute again, confirm: the target-only file goes to the TRASH.
-    if (!clickOcrWordScaled(allocator, app, cw, "Mirror:", 1, 8_000)) return "files compare: no Mirror button (second time)";
-    pumpRenameFor(app, 600);
-    if (!executeSyncByKeyboard(app, cw)) return "files compare: could not reach Execute Sync (second time)";
-    const confirm2 = findConfirm(allocator, app, cw, known[0..n_known], "Trash", "and", 15_000) orelse
+    const confirm2 = executeMirror(allocator, app, cw, known[0..n_known]) orelse
         return "files compare: the second Execute asked for no confirmation";
     app.clickEx(confirm2.win, confirm2.at.x, confirm2.at.y, 1, 60, 1) catch return "files compare: confirming failed";
     if (!waitPathState(extra, false, 20_000, app)) return "files compare: the confirmed mirror deletion never happened";
