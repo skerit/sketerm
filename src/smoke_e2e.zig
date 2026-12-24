@@ -20442,7 +20442,9 @@ fn windowHeight(app: *appdrive.App, id: u32) i32 {
 }
 
 /// The OCR word `action` on the same row as the first word containing
-/// `row` (nearest vertically), from one recognition pass.
+/// `row` (nearest vertically), from one recognition pass. A still picture
+/// reads the same way every time, so each round tries every size and mode:
+/// a doubled "claude-1vc7" read as "claude-1vc?".
 fn waitOcrRowAction(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, row: []const u8, action: []const u8, timeout_ms: i64) ?OcrPoint {
     const ocr = @import("util/ocr.zig");
     const png_util = @import("util/png.zig");
@@ -20455,33 +20457,37 @@ fn waitOcrRowAction(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u3
         defer allocator.free(shot.px);
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        const scale: u32 = 2;
-        const px = png_util.upscaleRgba(arena.allocator(), shot.px, shot.w, shot.h, scale) catch continue;
-        const result = ocr.recognize(arena.allocator(), px, shot.w * scale, shot.h * scale, .{ .psm = 11 }) catch continue;
-        var row_y: ?f64 = null;
-        for (result.words) |w| {
-            if (!ocrContains(w.text, row)) continue;
-            row_y = @as(f64, @floatFromInt(w.y * 2 + w.h)) / (2 * scale);
-            break;
-        }
-        const ry = row_y orelse continue;
-        var best: ?OcrPoint = null;
-        var best_d: f64 = 1e9;
-        for (result.words) |w| {
-            if (!ocrContains(w.text, action)) continue;
-            const p: OcrPoint = .{
-                .x = @as(f64, @floatFromInt(w.x * 2 + w.w)) / (2 * scale),
-                .y = @as(f64, @floatFromInt(w.y * 2 + w.h)) / (2 * scale),
-            };
-            const d = @abs(p.y - ry);
-            if (d < best_d) {
-                best_d = d;
-                best = p;
+        for ([_]u32{ 2, 1 }) |scale| {
+            const px = if (scale == 1) shot.px else png_util.upscaleRgba(arena.allocator(), shot.px, shot.w, shot.h, scale) catch continue;
+            for ([_]i32{ 11, 6 }) |psm| {
+                const result = ocr.recognize(arena.allocator(), px, shot.w * scale, shot.h * scale, .{ .psm = psm }) catch continue;
+                if (rowAction(result.words, row, action, @floatFromInt(scale))) |at| return at;
             }
         }
-        if (best) |p| if (best_d < 20) return p;
     }
     return null;
+}
+
+fn rowAction(words: []const @import("util/ocr.zig").Word, row: []const u8, action: []const u8, scale: f64) ?OcrPoint {
+    const Centre = struct {
+        fn of(w: @import("util/ocr.zig").Word, by: f64) OcrPoint {
+            return .{
+                .x = @as(f64, @floatFromInt(w.x * 2 + w.w)) / (2 * by),
+                .y = @as(f64, @floatFromInt(w.y * 2 + w.h)) / (2 * by),
+            };
+        }
+    };
+    const ry = for (words) |w| {
+        if (ocrContains(w.text, row)) break Centre.of(w, scale).y;
+    } else return null;
+    var best: ?OcrPoint = null;
+    for (words) |w| {
+        if (!ocrContains(w.text, action)) continue;
+        const p = Centre.of(w, scale);
+        if (@abs(p.y - ry) >= 20) continue;
+        if (best == null or @abs(p.y - ry) < @abs(best.?.y - ry)) best = p;
+    }
+    return best;
 }
 
 /// Save a window's screenshot as evidence.
