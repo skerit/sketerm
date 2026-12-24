@@ -7830,9 +7830,14 @@ fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:
     const text_reply = roundtrip(allocator, sock, text_req) orelse return "offload text send failed";
     defer allocator.free(text_reply);
     if (!waitPaneText(allocator, sock, panes[1], "OFFLOADOK", 10_000)) return "offload survivor did not execute fresh input";
+    const before = mainWin(app).frames;
     if (waitOcrWordCenter(allocator, app, mainWin(app).id, "OFFLOADOK", 10_000) == null) {
         shotTo(allocator, app, mainWin(app).id, "zig-out/smoke-e2e-offload-survivor.png");
-        return "offload survivor text was not visible in rendered pixels (see zig-out/smoke-e2e-offload-survivor.png)";
+        const read = mainWin(app).frames;
+        // Late pictures and a window that stopped painting look the same in the one above.
+        pumpFor(app, 10_000);
+        const late = waitOcrWordCenter(allocator, app, mainWin(app).id, "OFFLOADOK", 10_000) != null;
+        return whyf("offload survivor text was not visible in rendered pixels: {d} frames while reading, {d} after, then {s} (see zig-out/smoke-e2e-offload-survivor.png)", .{ read - before, mainWin(app).frames - read, if (late) "it showed" else "it still did not show" });
     }
     say("offload remained enabled across renewal, tab/face switches, reload, Preferences restore and splits; fresh terminal text rendered");
     return null;
