@@ -42,7 +42,7 @@
 
 - **`didOpen` must carry the document's real content.** A tab is
   attached to a server before its async load lands, so
-  `Manager.openDocument` returns early while `ETab.loading` is set and
+  `Manager.openDocument` returns early while `OpenFile.loading` is set and
   the load opens it. Do not "simplify" that away: it is how the
   zero-byte-didOpen-plus-full-didChange bug came back once already.
 

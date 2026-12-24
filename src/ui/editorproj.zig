@@ -150,7 +150,7 @@ const ProjJob = struct {
 /// call: a tab with no spec, or one whose resolution is already in
 /// flight, returns immediately.
 pub fn resolveProject(view: *EditorView, tab: *ETab) void {
-    const spec = tab.spec orelse return;
+    const spec = tab.file.spec orelse return;
     if (tab.proj_gen != 0) return;
     const job = wa.create(ProjJob) catch return;
     const spec_copy = wa.dupe(u8, spec) catch {
@@ -199,14 +199,14 @@ fn projIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     // The resolution ran against a HOST; re-acquire through the view's
     // set so the (host, root) dedupe and the refcount are the main
     // thread's business only.
-    const loc = paths.parseSpec(tab.spec orelse return 0);
+    const loc = paths.parseSpec(tab.file.spec orelse return 0);
     var fixed = FixedRoot{
         .root = job.root_buf[0..job.root_len],
         .marker = job.marker_buf[0..job.marker_len],
         .host = loc.host orelse "",
     };
     view.projects.release(tab.project);
-    tab.project = view.projects.acquire(tab.spec.?, FixedRoot.exists, &fixed);
+    tab.project = view.projects.acquire(tab.file.spec.?, FixedRoot.exists, &fixed);
     // The layout's recorded root has served its purpose.
     if (tab.restored_project) |rp| {
         view.allocator.free(rp);
@@ -280,7 +280,7 @@ const GitJob = struct {
 pub fn refreshGit(view: *EditorView, tab: *ETab) void {
     if (!view.git_gutter) return;
     if (tab.git_gen != 0) return;
-    const spec = tab.spec orelse return;
+    const spec = tab.file.spec orelse return;
     const proj = tab.project orelse return;
     if (!proj.isVcs()) return;
     const job = wa.create(GitJob) catch return;
@@ -330,13 +330,13 @@ fn gitIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     if (!job.repo) return 0;
     if (!job.tracked or job.initial) {
         // Nothing committed to compare against: every line is new.
-        const marks = gitdiff.allAdded(view.allocator, &tab.doc) catch return 0;
+        const marks = gitdiff.allAdded(view.allocator, tab.doc) catch return 0;
         defer view.allocator.free(marks);
-        tab.git.setFromLines(&tab.doc, marks) catch return 0;
+        tab.git.setFromLines(tab.doc, marks) catch return 0;
     } else {
         const marks = gitdiff.linesFromRuns(view.allocator, job.runs) catch return 0;
         defer view.allocator.free(marks);
-        tab.git.setFromLines(&tab.doc, marks) catch return 0;
+        tab.git.setFromLines(tab.doc, marks) catch return 0;
     }
     view.queueRender();
     view.updateStatus();
@@ -356,13 +356,13 @@ pub fn stepHunk(view: *EditorView, forward: bool) void {
         return;
     }
     const at = tab.sels.primary().head;
-    const target = tab.git.nextHunk(&tab.doc, at, forward) orelse return;
+    const target = tab.git.nextHunk(tab.doc, at, forward) orelse return;
     const lc = tab.doc.rope.offsetToLineCol(target);
     view.gotoLineCol(tab, lc.line + 1, 1);
     var buf: [96:0]u8 = undefined;
     const msg = std.fmt.bufPrintSentinel(&buf, "Hunk {d} of {d}.", .{
         hunkIndexOf(tab, target) + 1,
-        tab.git.hunkCount(&tab.doc),
+        tab.git.hunkCount(tab.doc),
     }, 0) catch "Hunk.";
     view.setStatusText(msg.ptr);
 }
@@ -695,7 +695,7 @@ pub fn openSearch(view: *EditorView, replace: bool) void {
     c.gtk_widget_set_visible(view.search_panel, 1);
     c.gtk_widget_set_visible(view.search_replace_row, if (replace) 1 else 0);
     if (view.activeTab()) |tab| {
-        if (tab.project == null and tab.spec != null and tab.proj_gen == 0)
+        if (tab.project == null and tab.file.spec != null and tab.proj_gen == 0)
             resolveProject(view, tab);
     }
     updateSearchStatus(view);
@@ -934,7 +934,7 @@ fn applyReplace(view: *EditorView) void {
                 continue;
             };
         };
-        if (tab.loading) {
+        if (tab.file.loading) {
             tab.view.deferEdit(tab, .project_replace, payload.written()) catch {
                 failed += 1;
                 continue;
@@ -1006,7 +1006,7 @@ fn replaceInDoc(
     template: []const u8,
     opts: psearch.Options,
 ) ?usize {
-    const applied = search.replaceAllIn(view.allocator, &tab.doc, &tab.sels, needle, template, opts) catch return null;
+    const applied = search.replaceAllIn(view.allocator, tab.doc, &tab.sels, needle, template, opts) catch return null;
     if (applied > 0) view.afterExternalEdit(tab);
     return applied;
 }
@@ -1018,7 +1018,7 @@ fn replaceInDoc(
 /// The active tab changed (or its content was replaced): refresh
 /// everything project-scoped for it.
 pub fn onTabActivated(view: *EditorView, tab: *ETab) void {
-    if (tab.project == null and tab.spec != null and tab.proj_gen == 0) resolveProject(view, tab);
+    if (tab.project == null and tab.file.spec != null and tab.proj_gen == 0) resolveProject(view, tab);
     if (view.git_gutter and tab.project != null) refreshGit(view, tab);
     if (view.search_open) updateSearchStatus(view);
 }
@@ -1037,7 +1037,7 @@ pub fn statusFragment(view: *EditorView, tab: *ETab, buf: []u8) []const u8 {
     }
     return std.fmt.bufPrint(buf, "  {s}  {d} hunk(s)", .{
         proj.label(),
-        tab.git.hunkCount(&tab.doc),
+        tab.git.hunkCount(tab.doc),
     }) catch "";
 }
 

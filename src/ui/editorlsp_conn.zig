@@ -19,7 +19,9 @@
 //!
 //! ## One document, one owner
 //!
-//! LSP lets a client open a URI once. The same file open in two faces is
+//! LSP lets a client open a URI once. A document two halves of one window
+//! show is one buffer and opened once (`editorlsp.Talk`). The same file open
+//! in two windows or panes is
 //! two buffers, so the first tab to open it owns the server's view of it;
 //! a second copy is PASSIVE (no didOpen, no diagnostics) until the owner
 //! closes, at which point it is promoted and opened with its own text.
@@ -479,7 +481,7 @@ pub const Registry = struct {
                 else => return,
             };
             for (self.managers.items) |m| {
-                if (m.tabForUri(cn, uri)) |tab| m.handleDiagnostics(cn, tab, params);
+                if (m.tabForUri(cn, uri)) |tab| return m.handleDiagnostics(cn, tab, params);
             }
             return;
         }
@@ -715,8 +717,8 @@ pub const Registry = struct {
         for (self.managers.items) |m| {
             for (m.view.tabs.items) |t| {
                 const st = t.lsp orelse continue;
-                if (st.conn != cn or !st.passive or !std.mem.eql(u8, st.sync.uri, uri)) continue;
-                st.passive = false;
+                if (st.conn != cn or !st.talk.passive or !std.mem.eql(u8, st.sync.uri, uri)) continue;
+                st.talk.passive = false;
                 m.openDocument(t, st);
                 return;
             }

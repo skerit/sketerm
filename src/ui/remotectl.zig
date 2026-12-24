@@ -982,7 +982,7 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
             return ipc_protocol.writeErr(out, allocator, .unsupported, "pane has no editor face");
         var specs: std.ArrayList(?[]const u8) = .empty;
         defer specs.deinit(allocator);
-        for (view.tabs.items) |t| try specs.append(allocator, t.spec);
+        for (view.tabs.items) |t| try specs.append(allocator, t.file.spec);
         try ipc_protocol.writeOk(out, allocator, "tabs", specs.items);
     } else if (eql(u8, req.cmd, "focus")) {
         if (req.pane != null or req.session != null) {

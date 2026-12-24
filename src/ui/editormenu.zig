@@ -427,7 +427,7 @@ pub fn showMain(view: *EditorView, anchor: *c.GtkWidget, parent: *c.GtkWindow, p
     if (doc) |tab| if (TabCtx.make(root, view, tab)) |cx| {
         // Where `onReveal` shows it.
         const label = if (view.ownerWindow() == null) "Show in Sketerm Files" else "Reveal in File Browser";
-        file.itemIconEnabled(label, .{ .name = "folder-open-symbolic" }, tab.spec != null, &onReveal, @ptrCast(cx));
+        file.itemIconEnabled(label, .{ .name = "folder-open-symbolic" }, tab.file.spec != null, &onReveal, @ptrCast(cx));
     };
     commandRow(file, view, .list_tabs, .{ .label = "All Open Documents\u{2026}", .icon = .{ .name = "view-list-symbolic" }, .enabled = isSplit(view) or view.tabs.items.len > 1 });
     commandRow(file, view, .reopen_tab, .{ .label = "Reopen Closed Document", .icon = .{ .name = "document-open-recent-symbolic" }, .enabled = view.closed_docs.items.len > 0 });
@@ -438,7 +438,8 @@ pub fn showMain(view: *EditorView, anchor: *c.GtkWidget, parent: *c.GtkWindow, p
         const split = isSplit(view);
         commandRow(halves, view, .split_right, .{ .label = "Split Side by Side", .icon = .{ .name = "view-dual-symbolic" } });
         commandRow(halves, view, .split_down, .{ .label = "Split One Above the Other" });
-        commandRow(halves, view, .move_to_other_half, .{ .label = "Open in Other Half", .enabled = split or view.tabs.items.len > 1 });
+        commandRow(halves, view, .move_to_other_half, .{ .label = "Move to Other Half", .enabled = split or view.tabs.items.len > 1 });
+        commandRow(halves, view, .show_in_both_halves, .{ .label = "Show in Both Halves", .enabled = if (doc) |tab| !tab.file.isShared() else false });
         commandRow(halves, view, .close_half, .{ .label = "Close This Half", .enabled = split });
     }
 
@@ -603,12 +604,12 @@ fn tabForPage(view: *EditorView, page: *c.GtkWidget) ?*ETab {
 fn menuExtra(ctx: ?*anyopaque, page: *c.GtkWidget, root: *classicmenu.Root, m: classicmenu.Menu) void {
     const view = cast.userData(EditorView, ctx);
     const tab = tabForPage(view, page) orelse return;
-    const saved = tab.spec != null;
+    const saved = tab.file.spec != null;
 
     if (TabCtx.make(root, view, tab)) |cx| {
-        m.itemIconEnabled("Save", .{ .name = "document-save-symbolic" }, tab.isDirty() and !tab.loading, &onSave, @ptrCast(cx));
+        m.itemIconEnabled("Save", .{ .name = "document-save-symbolic" }, tab.isDirty() and !tab.file.loading, &onSave, @ptrCast(cx));
         m.itemIcon("Save As…", .{ .name = "document-save-as-symbolic" }, &onSaveAs, @ptrCast(cx));
-        m.itemIconEnabled("Revert", .{ .name = "document-revert-symbolic" }, saved and !tab.loading, &onRevert, @ptrCast(cx));
+        m.itemIconEnabled("Revert", .{ .name = "document-revert-symbolic" }, saved and !tab.file.loading, &onRevert, @ptrCast(cx));
 
         const p = m.section();
         p.itemIconEnabled("Copy Full Path", .{ .name = "edit-copy-symbolic" }, saved, &onCopyFullPath, @ptrCast(cx));
@@ -623,7 +624,9 @@ fn menuExtra(ctx: ?*anyopaque, page: *c.GtkWidget, root: *classicmenu.Root, m: c
         );
         if (view.on_half != null) {
             const any = isSplit(view) or view.tabs.items.len > 1;
-            m.section().itemIconEnabled("Open in Other Half", .{ .name = "view-dual-symbolic" }, any, &onOtherHalf, @ptrCast(cx));
+            const halves = m.section();
+            halves.itemIconEnabled("Move to Other Half", .{ .name = "view-dual-symbolic" }, any, &onOtherHalf, @ptrCast(cx));
+            halves.itemIconEnabled("Show in Both Halves", .none, !tab.file.isShared(), &onBothHalves, @ptrCast(cx));
         }
         p.itemIconEnabled("Reveal in File Browser", .{ .name = "folder-open-symbolic" }, saved, &onReveal, @ptrCast(cx));
     }
@@ -651,14 +654,14 @@ fn onReopenClosed(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
 fn menuNewWindow(ctx: ?*anyopaque, page: *c.GtkWidget) void {
     const view = cast.userData(EditorView, ctx);
     const tab = tabForPage(view, page) orelse return;
-    const spec = tab.spec orelse return;
+    const spec = tab.file.spec orelse return;
     _ = siblingapp.openInEditor(spec, null, .{ .new_window = true });
 }
 
 fn menuCanNewWindow(ctx: ?*anyopaque, page: *c.GtkWidget) bool {
     const view = cast.userData(EditorView, ctx);
     const tab = tabForPage(view, page) orelse return false;
-    return tab.spec != null;
+    return tab.file.spec != null;
 }
 
 fn menuModified(ctx: ?*anyopaque, page: *c.GtkWidget) bool {
@@ -671,6 +674,12 @@ fn onOtherHalf(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const r = TabCtx.resolve(user) orelse return;
     r.view.showTab(r.tab);
     r.view.menuAction(.move_to_other_half);
+}
+
+fn onBothHalves(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const r = TabCtx.resolve(user) orelse return;
+    r.view.showTab(r.tab);
+    r.view.menuAction(.show_in_both_halves);
 }
 
 fn onSave(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
@@ -690,7 +699,7 @@ fn onRevert(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
 
 fn onCopyFullPath(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const r = TabCtx.resolve(user) orelse return;
-    const spec = r.tab.spec orelse return;
+    const spec = r.tab.file.spec orelse return;
     var buf: [4096:0]u8 = undefined;
     // The PATH, not the host-qualified spec: what you paste into a
     // shell or another editor.
@@ -702,7 +711,7 @@ fn onCopyFullPath(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
 
 fn onCopyRelativePath(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const r = TabCtx.resolve(user) orelse return;
-    const spec = r.tab.spec orelse return;
+    const spec = r.tab.file.spec orelse return;
     const project = r.tab.project orelse return;
     const path = paths.parseSpec(spec).path;
     const rel = relativeTo(project.root, path) orelse return;
@@ -734,7 +743,7 @@ fn relativeTo(root: []const u8, path: []const u8) ?[]const u8 {
 /// own "Reveal" button does.
 fn onReveal(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const r = TabCtx.resolve(user) orelse return;
-    const spec = r.tab.spec orelse return;
+    const spec = r.tab.file.spec orelse return;
     if (r.view.ownerWindow()) |win| {
         win.newBrowserTabFromReveal(r.view.pane, spec, spec) catch |err| @import("window.zig").logActionError("reveal_in_files", err);
         return;

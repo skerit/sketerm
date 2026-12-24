@@ -106,7 +106,7 @@ pub fn toggle(view: *EditorView) void {
 pub fn update(view: *EditorView) void {
     const s = &view.path;
     const row = s.row orelse return;
-    const spec: []const u8 = if (view.active) |t| t.spec orelse "" else "";
+    const spec: []const u8 = if (view.active) |t| t.file.spec orelse "" else "";
     c.gtk_widget_set_visible(s.bar.?, @intFromBool(s.on and spec.len > 0));
     if (!s.on or std.mem.eql(u8, spec, s.shown)) return;
     const copy = wa.dupe(u8, spec) catch return;

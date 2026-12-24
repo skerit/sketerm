@@ -16,12 +16,12 @@ const EditorView = ev.EditorView;
 const ETab = ev.ETab;
 
 pub fn isMarkdown(tab: *const ETab) bool {
-    return if (tab.hl) |hl| hl.md != null else false;
+    return if (tab.file.hl) |hl| hl.md != null else false;
 }
 
 /// The lines of a Markdown document, up to date with its text.
 fn blocks(tab: *ETab) ?*markdown.Blocks {
-    const hl = tab.hl orelse return null;
+    const hl = tab.file.hl orelse return null;
     const md = if (hl.md) |*m| m else return null;
     md.sync(&tab.doc.rope) catch return null;
     return md;
@@ -34,7 +34,7 @@ pub fn enter(view: *EditorView, tab: *ETab, shift: bool) bool {
     if (!view.continue_lists) return false;
     const md = blocks(tab) orelse return false;
     const how: mdwrite.Enter = if (shift) .line else .item;
-    if (!(mdwrite.newline(view.allocator, &tab.doc, &tab.sels, md, how) catch false)) return false;
+    if (!(mdwrite.newline(view.allocator, tab.doc, &tab.sels, md, how) catch false)) return false;
     view.afterExternalEdit(tab);
     return true;
 }
@@ -43,7 +43,7 @@ pub fn enter(view: *EditorView, tab: *ETab, shift: bool) bool {
 pub fn nest(view: *EditorView, tab: *ETab, deeper: bool) bool {
     if (!view.continue_lists) return false;
     const md = blocks(tab) orelse return false;
-    if (!(mdwrite.nest(view.allocator, &tab.doc, &tab.sels, md, deeper) catch false)) return false;
+    if (!(mdwrite.nest(view.allocator, tab.doc, &tab.sels, md, deeper) catch false)) return false;
     view.afterExternalEdit(tab);
     return true;
 }
@@ -51,7 +51,7 @@ pub fn nest(view: *EditorView, tab: *ETab, deeper: bool) bool {
 pub fn toggleMark(view: *EditorView, tab: *ETab, kind: Kind) void {
     const md = blocks(tab) orelse return view.setStatusText("Bold and italic are for Markdown documents.");
     const before = tab.doc.revision;
-    if (!(mdwrite.toggleMark(view.allocator, &tab.doc, &tab.sels, md, kind) catch false))
+    if (!(mdwrite.toggleMark(view.allocator, tab.doc, &tab.sels, md, kind) catch false))
         return view.setStatusText("There are no words to mark here.");
     // Stepping out of marked words changes nothing in the text.
     if (tab.doc.revision == before) view.afterExternalMove(tab) else view.afterExternalEdit(tab);
@@ -69,7 +69,7 @@ const Address = struct {
 const MAX_LINE = 64 * 1024;
 
 fn addressAt(a: std.mem.Allocator, tab: *ETab, offset: usize) ?Address {
-    const lb = vm.lineBoundsAt(&tab.doc, offset);
+    const lb = vm.lineBoundsAt(tab.doc, offset);
     if (lb.end - lb.start > MAX_LINE) return null;
     if (blocks(tab)) |md| {
         if (md.linkAt(&tab.doc.rope, offset) catch null) |l| {
@@ -116,9 +116,9 @@ pub fn openLink(view: *EditorView, tab: *ETab, offset: usize) bool {
 }
 
 fn openFile(view: *EditorView, tab: *ETab, a: std.mem.Allocator, file: links.File) void {
-    const loc: paths.Loc = if (tab.spec) |s| paths.parseSpec(s) else .{ .host = null, .current_host = true, .path = "" };
+    const loc: paths.Loc = if (tab.file.spec) |s| paths.parseSpec(s) else .{ .host = null, .current_host = true, .path = "" };
     const relative = file.path[0] != '/' and !std.mem.startsWith(u8, file.path, "~/");
-    if (relative and tab.spec == null)
+    if (relative and tab.file.spec == null)
         return view.setStatusText("This link starts from the document's folder: save the document first.");
     const home: ?[]const u8 = if (loc.host == null) (if (c.getenv("HOME")) |h| std.mem.span(h) else null) else null;
     const path = links.resolve(a, std.fs.path.dirname(loc.path) orelse "/", home, file.path) catch |err| switch (err) {

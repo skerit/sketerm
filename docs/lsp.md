@@ -178,7 +178,7 @@ smoke rig runs its whole end-to-end stage twice, once per encoding.
 same moment the tab is attached to a server. A tab is created (and
 attached) the instant the user asks for a file; its bytes arrive on the
 async load. `Manager.openDocument` therefore returns early while
-`ETab.loading` is set and the load's own `onDocumentReplaced` opens the
+`OpenFile.loading` is set and the load's own `onDocumentReplaced` opens the
 document — with the "new file" branch, which has no document replace to
 ride on, calling `ensureOpen` instead.
 
@@ -206,7 +206,7 @@ asks for it (`textDocumentSync.change == 2`), full text otherwise,
 `didSave` after a successful save, `didClose` when the tab closes.
 
 The incremental ranges are captured in a **pre-edit document observer**
-(`Document.observers` slot 2 — see the array's doc comment). They have to
+(one of `Document.observers` — see the array's doc comment). They have to
 be: a range is in the coordinates the server still holds, and once the
 rope has been mutated those positions are gone. This is the same reason
 the Tree-sitter highlighter has slot 0.
@@ -641,7 +641,8 @@ the last tab out, in whichever face, shuts it down (`shutdown`, then
 `exit`, then SIGKILL after 1.5 s). The same file open in two faces is two
 buffers, but LSP lets a client open a URI once: the first owns the
 server's view and the second is passive (no diagnostics, features say so)
-until the first closes.
+until the first closes. A document both halves of an editor window show is one
+buffer: opened once, served in both, and closed with the last of the two.
 
 `settings` is a raw JSON object, server-specific like `init_options`:
 what `workspace/configuration` is answered from and what

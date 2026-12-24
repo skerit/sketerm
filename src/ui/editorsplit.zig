@@ -1,6 +1,6 @@
 //! The halves of the editor's own window: one editor, or two side by side or one above the other, each a whole
-//! `EditorView` with its own row of tabs. A document is open in one half at a time; it moves between them with
-//! its undo steps and unsaved text (`EditorView.moveTab`).
+//! `EditorView` with its own row of tabs. A document moves between them with its undo steps and unsaved text
+//! (`EditorView.moveTab`), or both show it (`EditorView.showBeside`): one text, and each half its own place in it.
 //!
 //! A half without documents is no half: closing or moving the last one folds the window back into one. Folding
 //! always keeps the first view and brings the other's tabs over, so no canvas changes its place in the window.
@@ -167,16 +167,26 @@ pub const Split = struct {
         return made;
     }
 
-    /// Two halves in this direction. A new one shows what was used before the document in front, which stays.
+    /// Two halves in this direction. A new one shows what was used before the document in front, which stays; with
+    /// one document it shows that one too.
     fn split(self: *Split, on_top: bool) void {
         const from = self.current();
         const whole = self.n < 2;
         const to = self.ensure() orelse return;
         self.setStacked(on_top);
         if (!whole) return;
-        const last = editortabs.lastUsed(from, from.active);
-        if (last == null or !EditorView.moveTab(from, last.?, to, 0)) _ = to.newTab(null);
+        const moved = if (editortabs.lastUsed(from, from.active)) |last| EditorView.moveTab(from, last, to, 0) else false;
+        // The only document is shown twice rather than beside an empty note.
+        const both = if (moved) null else if (from.active) |tab| to.showBeside(tab) else null;
+        if (!moved and both == null) _ = to.newTab(null);
         _ = c.gtk_widget_grab_focus(@ptrCast(to.area));
+    }
+
+    /// The document of `from` in both halves, with the keyboard in the other one.
+    fn showInBoth(self: *Split, from: *EditorView) void {
+        const tab = from.active orelse return;
+        const to = self.ensure() orelse return;
+        if (to.showBeside(tab) != null) _ = c.gtk_widget_grab_focus(@ptrCast(to.area));
     }
 
     fn moveOver(self: *Split, from: *EditorView) void {
@@ -189,7 +199,8 @@ pub const Split = struct {
         if (EditorView.moveTab(from, tab, to, at)) _ = c.gtk_widget_grab_focus(@ptrCast(to.area));
     }
 
-    /// Back to one row of tabs, in the order the halves had, with `keep`'s document in front.
+    /// Back to one row of tabs, in the order the halves had, with `keep`'s document in front. Of a document both
+    /// halves show, the view in `keep` stays, at the place the first half had it.
     pub fn fold(self: *Split, keep: *EditorView) void {
         if (self.n < 2) return;
         const front_tab = keep.active orelse (self.other(keep) orelse return).active;
@@ -197,12 +208,16 @@ pub const Split = struct {
         const to = self.halves[0];
         while (from.tabs.items.len > 0) {
             const tab = from.tabs.items[0];
-            if (!from.letGo(tab)) {
-                from.showLast();
-                from.setStatusText("A document of this half is being saved. Try again in a moment.");
-                return;
+            var at = to.tabs.items.len;
+            if (tab.file.tabIn(to)) |twin| {
+                if (keep == to) {
+                    from.close(tab, false);
+                    continue;
+                }
+                at = to.tabhost.pageIndex(twin.page) orelse at;
             }
-            _ = to.takeIn(tab, to.tabs.items.len);
+            from.letGo(tab);
+            _ = to.takeIn(tab, at);
         }
         if (front_tab) |t| to.showTab(t);
         self.front = 0;
@@ -268,6 +283,7 @@ pub const Split = struct {
             .split_right => self.split(false),
             .split_down => self.split(true),
             .move_to_other_half => self.moveOver(from),
+            .show_in_both_halves => self.showInBoth(from),
             .other_half => if (self.other(from)) |to| {
                 _ = c.gtk_widget_grab_focus(@ptrCast(to.area));
             } else from.setStatusText("The window has one half. Ctrl+\\ splits it."),
@@ -302,8 +318,9 @@ pub const Split = struct {
 
     fn peerOpenBeside(ctx: *anyopaque, from: *EditorView, spec: []const u8, place: ?ev.Place) void {
         const self: *Split = @ptrCast(@alignCast(ctx));
-        // Where it is open already is where it is shown.
-        const to = if (from.openTabOf(spec)) |t| t.view else self.other(from) orelse self.ensure() orelse return;
+        const to = self.other(from) orelse self.ensure() orelse return;
+        // Open in this half: the other one shows it too.
+        if (from.tabForSpec(spec)) |tab| _ = to.showBeside(tab);
         if (place) |p| to.openSpecAt(spec, p) else to.openSpec(spec, null);
         _ = c.gtk_widget_grab_focus(@ptrCast(to.area));
     }

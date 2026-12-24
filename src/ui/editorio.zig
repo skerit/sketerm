@@ -4,8 +4,9 @@
 //!
 //! Every daemon call here BLOCKS, so it runs on a detached worker that
 //! touches no GTK or document state and hands back through `g_idle_add`
-//! fenced by `EditorView.Fence` (CLAUDE.md's threading rule). The GUI
-//! never touches the disk itself.
+//! (CLAUDE.md's threading rule): a load or a save by the id of its
+//! document (`OpenFile`), which outlives the half that asked, a probe
+//! fenced by `EditorView.Fence`. The GUI never touches the disk itself.
 //!
 //! ## One connection per host, reused
 //!
@@ -40,6 +41,8 @@ const clock = @import("../util/clock.zig");
 const ev = @import("editorview.zig");
 const EditorView = ev.EditorView;
 const ETab = ev.ETab;
+const openfile = @import("editorfile.zig");
+const OpenFile = openfile.OpenFile;
 const Fence = ev.Fence;
 const doc_mod = @import("../editor/document.zig");
 const Document = doc_mod.Document;
@@ -364,8 +367,9 @@ fn readAllInto(fs: *fsdrive.Fs, path: []const u8, out: *std.ArrayList(u8), cap: 
 /// One daemon-backed read or atomic write, run on a detached thread.
 /// Owned allocations via c_allocator; delivered with g_idle_add.
 const IoJob = struct {
-    fence: *Fence,
-    /// Matches ETab.io_gen; a mismatch at delivery = orphaned.
+    /// `OpenFile.id`.
+    file: u64,
+    /// Matches OpenFile.io_gen; a mismatch at delivery = orphaned.
     gen: u64,
     kind: enum { load, save },
     spec: []u8,
@@ -425,7 +429,6 @@ const IoJob = struct {
         if (self.save_bytes.len > 0) a.free(self.save_bytes);
         if (self.lsp_text) |text| a.free(text);
         if (self.bytes.len > 0) a.free(self.bytes);
-        self.fence.unref();
         a.destroy(self);
     }
 
@@ -545,17 +548,21 @@ fn ioThread(job: *IoJob) void {
 
 fn ioIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     const job = cast.userData(IoJob, user);
-    if (job.fence.viewIfAlive()) |view| onIoDone(view, job);
+    if (openfile.find(job.file)) |file| onIoDone(file, job);
     job.destroy();
     return 0;
 }
 
-fn beginLoad(view: *EditorView, tab: *ETab, keep_position: bool) void {
+fn beginLoad(file: *OpenFile, keep_position: bool) void {
     // A first load replaces the document, so typing into it would be lost; a reload notices edits and stands down.
-    tab.doc.frozen = !keep_position;
-    tab.io_gen = view.next_io_gen;
-    view.next_io_gen += 1;
-    tab.loading = true;
+    file.doc.frozen = !keep_position;
+    beginIo(file);
+    file.loading = true;
+}
+
+fn beginIo(file: *OpenFile) void {
+    file.io_gen = file.next_io_gen;
+    file.next_io_gen += 1;
 }
 
 pub fn startLoad(view: *EditorView, tab: *ETab) void {
@@ -563,19 +570,18 @@ pub fn startLoad(view: *EditorView, tab: *ETab) void {
 }
 
 fn startLoadEx(view: *EditorView, tab: *ETab, keep_position: bool) void {
-    const spec = tab.spec orelse return;
+    const spec = tab.file.spec orelse return;
     const a = std.heap.c_allocator;
     const job = a.create(IoJob) catch return;
     const owned = a.dupe(u8, spec) catch {
         a.destroy(job);
         return;
     };
-    tab.unread = false;
-    view.fence.ref();
-    beginLoad(view, tab, keep_position);
+    tab.file.unread = false;
+    beginLoad(tab.file, keep_position);
     job.* = .{
-        .fence = view.fence,
-        .gen = tab.io_gen,
+        .file = tab.file.id,
+        .gen = tab.file.io_gen,
         .kind = .load,
         .spec = owned,
         .keep_position = keep_position,
@@ -592,15 +598,15 @@ fn startLoadEx(view: *EditorView, tab: *ETab, keep_position: bool) void {
 }
 
 pub fn saveTab(view: *EditorView, tab: *ETab) void {
-    if (tab.loading or tab.unread) {
-        view.setStatusText(if (tab.unread) "This file was not read, so it cannot be saved." else "Still loading \u{2014} try again in a moment.");
+    if (tab.file.loading or tab.file.unread) {
+        view.setStatusText(if (tab.file.unread) "This file was not read, so it cannot be saved." else "Still loading \u{2014} try again in a moment.");
         return;
     }
-    if (tab.io_gen != 0) {
+    if (tab.file.io_gen != 0) {
         view.setStatusText("A save is already in flight.");
         return;
     }
-    if (tab.spec == null) {
+    if (tab.file.spec == null) {
         view.saveTabAs(tab);
         return;
     }
@@ -608,16 +614,16 @@ pub fn saveTab(view: *EditorView, tab: *ETab) void {
     // The guarded save IS the before-save disk check: the daemon compares
     // the baseline against the destination inside the install, which no
     // client-side poll can do race-free.
-    const guard: ?i64 = if (tab.disk.present and tab.disk.mtime_ns != 0) tab.disk.mtime_ns else null;
+    const guard: ?i64 = if (tab.file.disk.present and tab.file.disk.mtime_ns != 0) tab.file.disk.mtime_ns else null;
     startSave(view, tab, guard);
 }
 
 pub fn startSaveAs(view: *EditorView, tab: *ETab, destination: []const u8) void {
-    if (tab.io_gen != 0 or tab.loading or tab.unread) {
+    if (tab.file.io_gen != 0 or tab.file.loading or tab.file.unread) {
         view.setStatusText("Wait for the current load or save to finish.");
         return;
     }
-    tab.save_as_spec = view.allocator.dupe(u8, destination) catch {
+    tab.file.save_as_spec = tab.file.alloc.dupe(u8, destination) catch {
         tab.close_after_save = false;
         view.setStatusText("Save failed: out of memory.");
         return;
@@ -625,17 +631,17 @@ pub fn startSaveAs(view: *EditorView, tab: *ETab, destination: []const u8) void 
     startSave(view, tab, null);
 }
 
-fn cancelSave(tab: *ETab) void {
-    if (tab.save_as_spec) |s| tab.view.allocator.free(s);
-    tab.save_as_spec = null;
-    tab.saving_state = null;
-    tab.close_after_save = false;
+fn cancelSave(file: *OpenFile) void {
+    if (file.save_as_spec) |s| file.alloc.free(s);
+    file.save_as_spec = null;
+    file.saving_state = null;
+    for (file.tabs()) |t| t.close_after_save = false;
 }
 
 fn startSave(view: *EditorView, tab: *ETab, expected_mtime: ?i64) void {
-    if (tab.io_gen != 0 or tab.loading or tab.unread) return;
-    defer if (tab.io_gen == 0) cancelSave(tab);
-    const spec = tab.save_as_spec orelse tab.spec orelse return;
+    if (tab.file.io_gen != 0 or tab.file.loading or tab.file.unread) return;
+    defer if (tab.file.io_gen == 0) cancelSave(tab.file);
+    const spec = tab.file.save_as_spec orelse tab.file.spec orelse return;
     const a = std.heap.c_allocator;
     const bytes = tab.doc.materializeFile(a) catch |err| {
         if (err == error.InvalidUtf8) errorDialog(view, "Save failed", "the buffer holds bytes that are not UTF-8, which " ++
@@ -653,12 +659,10 @@ fn startSave(view: *EditorView, tab: *ETab, expected_mtime: ?i64) void {
         view.setStatusText("Save failed: out of memory.");
         return;
     };
-    view.fence.ref();
-    tab.io_gen = view.next_io_gen;
-    view.next_io_gen += 1;
+    beginIo(tab.file);
     job.* = .{
-        .fence = view.fence,
-        .gen = tab.io_gen,
+        .file = tab.file.id,
+        .gen = tab.file.io_gen,
         .kind = .save,
         .spec = owned,
         .save_bytes = bytes,
@@ -667,10 +671,10 @@ fn startSave(view: *EditorView, tab: *ETab, expected_mtime: ?i64) void {
         .state = tab.doc.state(),
     };
     job.lsp_text = @import("editorlsp.zig").saveSnapshot(tab, a);
-    tab.saving_state = job.state;
+    tab.file.saving_state = job.state;
     view.setStatusText("Saving\u{2026}");
     const thread = std.Thread.spawn(.{}, ioThread, .{job}) catch {
-        tab.io_gen = 0;
+        tab.file.io_gen = 0;
         job.destroy();
         view.setStatusText("Save failed: could not start the writer.");
         return;
@@ -678,10 +682,12 @@ fn startSave(view: *EditorView, tab: *ETab, expected_mtime: ?i64) void {
     thread.detach();
 }
 
-fn onIoDone(view: *EditorView, job: *IoJob) void {
-    const tab = view.findTabByGen(job.gen) orelse return;
-    tab.io_gen = 0;
-    tab.disk_epoch += 1;
+fn onIoDone(file: *OpenFile, job: *IoJob) void {
+    if (file.io_gen != job.gen) return;
+    file.io_gen = 0;
+    file.disk_epoch += 1;
+    const tab = file.front();
+    const view = tab.view;
     switch (job.kind) {
         .load => onLoadDone(view, tab, job),
         .save => onSaveDone(view, tab, job),
@@ -699,149 +705,129 @@ fn reloadFailure(job: *const IoJob, revision: u64) ?[]const u8 {
 /// The buffer stays as it was. Inline, never a modal: this runs because the canvas got the focus, and closing a
 /// dialog gives it back, so one would return for as long as the file cannot be loaded.
 fn reloadFailed(view: *EditorView, tab: *ETab, detail: []const u8) void {
-    tab.keep_active = false;
-    if (reload.needsAttention(reload.compare(tab.disk, tab.seen))) {
+    tab.file.keep_active = false;
+    if (reload.needsAttention(reload.compare(tab.file.disk, tab.file.seen))) {
         // Not again for this state of the file; the Reload button still retries.
-        tab.dismissed = tab.seen;
-        tab.alert = .changed;
-        tab.alert_from_save = false;
-        updateBanner(view);
+        tab.file.dismissed = tab.file.seen;
+        tab.file.alert = .changed;
+        tab.file.alert_from_save = false;
+        showAlert(tab.file);
     }
     var buf: [256]u8 = undefined;
     view.postStatus(std.fmt.bufPrint(&buf, "Reload of {s} failed: {s}", .{ tab.title(), detail }) catch "Reload failed.");
 }
 
 fn onLoadDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
-    tab.loading = false;
+    tab.file.loading = false;
     // A cross-file edit (rename, code action, project replace) parks its
     // hunk for a LOADING tab and the outcome line already told the user
     // it applied. So every exit below must either deliver it or say it
     // was lost — enforced here rather than remembered at four return
     // statements. The delivering paths clear `undelivered`; the
-    // tab-closing ones report through their own close.
+    // tab-closing ones (`closeAll`) report through their own close.
+    const file = tab.file;
     var undelivered = true;
-    const load_tab_id = tab.id; // the closing paths free `tab`
-    defer if (undelivered) view.failDeferredEdits(load_tab_id, "the file could not be loaded");
+    defer if (undelivered) for (file.tabs()) |t| t.view.failDeferredEdits(t.id, "the file could not be loaded");
     if (reloadFailure(job, tab.doc.revision)) |detail| return reloadFailed(view, tab, detail);
-    if (tab.restored and !job.keep_position and (job.binary or !job.ok or job.not_found)) return restoredMissing(view, tab, job);
+    if (tab.file.restored and !job.keep_position and (job.binary or !job.ok or job.not_found)) return restoredMissing(tab, job);
     if (job.binary) {
         errorDialog(view, "Cannot edit binary file", job.errText());
-        view.closeTabForce(tab);
-        return;
+        undelivered = false;
+        return closeAll(file);
     }
     if (!job.ok) {
         errorDialog(view, "Could not open file", job.errText());
-        view.closeTabForce(tab);
-        return;
+        undelivered = false;
+        return closeAll(file);
     }
     if (job.not_found) {
         // New file: keep the empty document and record NO baseline, so
         // the disk probe stays silent about a file we never read.
-        tab.disk = .{};
+        tab.file.disk = .{};
         tab.doc.frozen = false;
-        tab.keep_active = false;
-        tab.want_cursor = null;
-        tab.want_top_line = null;
-        clearAlert(view, tab);
+        tab.file.keep_active = false;
+        for (file.tabs()) |t| {
+            t.want_cursor = null;
+            t.want_top_line = null;
+        }
+        clearAlert(tab);
         undelivered = false;
-        view.deliverDeferredEdits(tab, job.gen);
-        // No document-replace rides on this branch, so the (empty, but
-        // now FINAL) buffer has to be opened on the server from here —
-        // `openDocument` defers while `loading` is set, which it no
-        // longer is.
-        if (view.lsp) |m| m.ensureOpen(tab) else view.attachLsp(tab);
-        editorlang.onLoaded(view, tab, job.ec);
+        for (file.tabs()) |t| {
+            if (t.asleep) continue;
+            t.view.deliverDeferredEdits(t, job.gen);
+            // No document-replace rides on this branch, so the (empty, but
+            // now FINAL) buffer has to be opened on the server from here —
+            // `openDocument` defers while `loading` is set, which it no
+            // longer is.
+            if (t.view.lsp) |m| m.ensureOpen(t) else t.view.attachLsp(t);
+        }
+        editorlang.onLoaded(tab, job.ec);
         view.setStatusText("New file.");
-        view.refresh(tab);
+        for (file.tabs()) |t| if (!t.asleep) t.view.refresh(t);
         return;
     }
-    if (job.keep_position and tab.keep_active) {
+    if (job.keep_position and tab.file.keep_active) {
         finishReloadInPlace(view, tab, job);
-        editorlang.onLoaded(view, tab, job.ec);
+        editorlang.onLoaded(tab, job.ec);
         // The document object SURVIVES a reload-in-place, so no replace
         // hook runs and this is the only place the queued edits can be
         // delivered. True even when the diff failed: the buffer is then
         // the text the server described, so the edits still fit.
         undelivered = false;
-        view.deliverDeferredEdits(tab, job.gen);
+        for (file.tabs()) |t| t.view.deliverDeferredEdits(t, job.gen);
         return;
     }
-    var new_doc = Document.initFromBytes(view.allocator, job.bytes) catch {
+    var new_doc = Document.initFromBytes(file.alloc, job.bytes) catch {
         errorDialog(view, "Could not open file", "OutOfMemory");
-        view.closeTabForce(tab);
-        return;
+        undelivered = false;
+        return closeAll(file);
     };
     new_doc.encoding = job.encoding;
     view.replaceDocument(tab, new_doc);
-    editorlang.onLoaded(view, tab, job.ec);
-    tab.layout.invalidateAll();
-    tab.rows_lines = 0;
-    tab.anchor = .{};
-    tab.scroll_x = 0;
-    tab.max_width = 0;
-    view.applyWrapWidth(tab);
-    tab.disk = job.disk;
-    tab.seen = job.disk;
-    clearAlert(view, tab);
-    {
-        const caret = @min(tab.want_cursor orelse 0, tab.doc.rope.len());
-        tab.want_cursor = null;
-        tab.sels.keepPrimaryOnly();
-        tab.sels.sels.items[0] = Selection.caret(caret);
-    }
+    editorlang.onLoaded(tab, job.ec);
+    file.disk = job.disk;
+    file.seen = job.disk;
+    file.keep_active = false;
+    clearAlert(tab);
+    // A tab nobody saw yet does all this when it is shown (`EditorView.wake`).
+    for (file.tabs()) |t| if (!t.asleep) t.view.textIsThere(t);
     // Deferred edits first, so the server is told about the final text
     // in one didChange rather than two.
     undelivered = false;
-    view.deliverDeferredEdits(tab, job.gen);
+    for (file.tabs()) |t| if (!t.asleep) t.view.deliverDeferredEdits(t, job.gen);
     // The observer the swap dropped has to be re-installed and the server
     // told the content changed wholesale; a first-time load is where the
     // server is attached.
-    if (view.lsp) |m| m.onDocumentReplaced(tab) else view.attachLsp(tab);
-    var top_line: ?usize = null;
-    if (tab.want_pos) |p| {
-        tab.want_pos = null;
-        view.applyWantPos(tab, p);
-    } else top_line = tab.want_top_line;
-    tab.want_top_line = null;
-    tab.keep_active = false;
-    // The document is new: its project may be too, and the gutter marks
-    // anchored into the old byte space are gone.
-    tab.git.clear();
-    tab.outline.clear();
-    tab.outline_rev = 0;
-    editorproj.resolveProject(view, tab);
-    editorproj.refreshGit(view, tab);
-    editoroutline.refresh(view, tab, true);
-    view.refresh(tab);
-    if (top_line) |top| {
-        // Restored scroll: a LINE, so it survives a different pane width
-        // and wrap setting. Applied only when nothing else claimed the
-        // viewport, and after `refresh`, which moves it to the caret.
-        const lines = tab.doc.rope.lineCount();
-        tab.anchor = .{ .line = @min(top, lines -| 1), .row = 0, .offset = 0 };
-    }
+    view.serveNewText(tab);
+    for (file.tabs()) |t| if (!t.asleep) t.view.settleIn(t);
     noteEncoding(view, tab);
+}
+
+/// The document cannot be shown at all: every half drops it.
+fn closeAll(file: *OpenFile) void {
+    while (file.twin(file.views[0])) |t| t.view.closeTabForce(t);
+    file.views[0].view.closeTabForce(file.views[0]);
 }
 
 /// A session's file that is not there, or that nobody can read now: its tab stays and says so. A dialog per file
 /// would meet the user at every start, and a closed tab would be forgotten while a disk or a computer is away.
-fn restoredMissing(view: *EditorView, tab: *ETab, job: *const IoJob) void {
-    tab.keep_active = false;
+fn restoredMissing(tab: *ETab, job: *const IoJob) void {
+    tab.file.keep_active = false;
     if (job.not_found) {
         // Known to be absent, so the probe loads it when it is back.
-        tab.disk = .{ .known = true, .present = false };
-        tab.seen = tab.disk;
+        tab.file.disk = .{ .known = true, .present = false };
+        tab.file.seen = tab.file.disk;
         tab.doc.frozen = false;
-        tab.alert = .deleted;
+        tab.file.alert = .deleted;
     } else {
-        tab.unread = true;
-        tab.alert = .unreadable;
-        tab.load_error_len = @min(job.err_len, tab.load_error.len);
-        @memcpy(tab.load_error[0..tab.load_error_len], job.err_buf[0..tab.load_error_len]);
+        tab.file.unread = true;
+        tab.file.alert = .unreadable;
+        tab.file.load_error_len = @min(job.err_len, tab.file.load_error.len);
+        @memcpy(tab.file.load_error[0..tab.file.load_error_len], job.err_buf[0..tab.file.load_error_len]);
     }
-    tab.alert_from_save = false;
-    updateBanner(view);
-    view.updateStatus();
+    tab.file.alert_from_save = false;
+    showAlert(tab.file);
+    for (tab.file.tabs()) |t| t.view.updateStatus();
 }
 
 /// Say so when a file is not UTF-8: nothing else in the editor shows it,
@@ -858,7 +844,7 @@ fn noteEncoding(view: *EditorView, tab: *ETab) void {
 }
 
 fn onSaveDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
-    tab.saving_state = null;
+    tab.file.saving_state = null;
     if (job.conflict or !job.ok) {
         if (job.install_uncertain) {
             // Neither the old saved state nor the attempted one is a
@@ -866,19 +852,19 @@ fn onSaveDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
             tab.doc.markStateSaved(Document.NEVER_SAVED, Document.NEVER_SAVED);
             editorjournal.arm(view);
         }
-        cancelSave(tab);
+        cancelSave(tab.file);
         editorjournal.onClean(view, tab);
-        view.refresh(tab);
+        refreshAll(tab);
     }
     if (job.conflict) {
         // NOT a modal: the same inline banner the probe raises, so a
         // refused save and an observed change can never produce two
         // competing prompts.
-        tab.seen = job.disk;
-        tab.dismissed = null;
-        tab.alert = .changed;
-        tab.alert_from_save = true;
-        updateBanner(view);
+        tab.file.seen = job.disk;
+        tab.file.dismissed = null;
+        tab.file.alert = .changed;
+        tab.file.alert_from_save = true;
+        showAlert(tab.file);
         view.setStatusText("Save refused: the file changed on disk.");
         return;
     }
@@ -889,40 +875,45 @@ fn onSaveDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
         view.updateStatus();
         return;
     }
-    if (tab.save_as_spec) |destination| {
-        if (view.lsp) |m| m.detachTab(tab);
-        if (tab.spec) |old| view.allocator.free(old);
-        tab.spec = destination;
-        tab.save_as_spec = null;
+    if (tab.file.save_as_spec) |destination| {
+        if (tab.file.spec) |old| tab.file.alloc.free(old);
+        tab.file.spec = destination;
+        tab.file.save_as_spec = null;
         view.ensureHighlighter(tab);
-        view.attachLsp(tab);
-        // Answers for the old path can no longer describe this tab.
-        tab.proj_gen = 0;
-        tab.git_gen = 0;
-        tab.git.refreshing = false;
-        tab.git.clear();
-        view.projects.release(tab.project);
-        tab.project = null;
-        editorproj.resolveProject(view, tab);
+        view.reattachLsp(tab);
+        // Answers for the old path can no longer describe this document.
+        for (tab.file.tabs()) |t| {
+            t.proj_gen = 0;
+            t.git_gen = 0;
+            t.git.refreshing = false;
+            t.git.clear();
+            t.view.projects.release(t.project);
+            t.project = null;
+            if (!t.asleep) editorproj.resolveProject(t.view, t);
+        }
     }
-    tab.disk = job.disk;
-    tab.seen = job.disk;
-    clearAlert(view, tab);
+    tab.file.disk = job.disk;
+    tab.file.seen = job.disk;
+    clearAlert(tab);
     // The history position the write snapshotted is what is on disk,
     // even when the user kept typing while it was in flight.
     tab.doc.markStateSaved(job.state, job.revision);
     editorjournal.onSaved(view, tab);
     if (view.lsp) |m| m.onSaved(tab, job.lsp_text);
-    editorproj.refreshGit(view, tab);
-    if (tab.close_after_save) {
-        tab.close_after_save = false;
-        if (!tab.isDirty()) {
-            view.closeTabForce(tab);
-            return;
-        }
-    }
-    view.refresh(tab);
+    for (tab.file.tabs()) |t| editorproj.refreshGit(t.view, t);
+    refreshAll(tab);
     view.setStatusText("Saved.");
+    const closes = for (tab.file.tabs()) |t| {
+        if (t.close_after_save) break t;
+    } else return;
+    closes.close_after_save = false;
+    if (!closes.isDirty()) closes.view.closeTabForce(closes);
+}
+
+/// The document changed without an edit (saved, reloaded): every view of it shows so.
+fn refreshAll(tab: *ETab) void {
+    tab.view.refresh(tab);
+    tab.file.tellOthers(tab);
 }
 
 /// A reload that KEEPS the document: the arriving bytes are diffed onto
@@ -932,31 +923,28 @@ fn onSaveDone(view: *EditorView, tab: *ETab, job: *IoJob) void {
 /// ordinary edits, and carets/selections map through instead of
 /// clamping.
 fn finishReloadInPlace(view: *EditorView, tab: *ETab, job: *IoJob) void {
-    tab.keep_active = false;
-    const changed = ediff.reloadFromBytes(view.allocator, &tab.doc, job.bytes, &tab.sels) catch {
+    tab.file.keep_active = false;
+    const changed = ediff.reloadFromBytes(tab.file.alloc, tab.doc, job.bytes, &tab.sels) catch {
         // Out of memory mid-diff: the transaction applied atomically or
         // not at all, so the buffer is intact — just stale.
         view.setStatusText("Reload failed: out of memory.");
         return;
     };
     // The disk baseline moved even if its text already matched the buffer.
-    if (tab.lsp) |st| st.clearPendingSave();
+    if (tab.lsp) |st| st.talk.clearPendingSave();
     tab.doc.encoding = job.encoding;
-    tab.disk = job.disk;
-    tab.seen = job.disk;
-    clearAlert(view, tab);
+    tab.file.disk = job.disk;
+    tab.file.seen = job.disk;
+    clearAlert(tab);
     editorjournal.onClean(view, tab);
-    if (!changed) {
-        view.refresh(tab);
-        return;
-    }
+    if (!changed) return refreshAll(tab);
     // A changed line count moves the whole row estimate.
-    tab.rows_lines = 0;
+    for (tab.file.tabs()) |t| t.rows_lines = 0;
     // A reload only changes the language via a new shebang. The same
     // language keeps the incrementally-updated tree (the highlighter
     // observer already saw the edits) and just needs the debounced
     // re-parse; a different one swaps grammars.
-    if (!std.meta.eql(view.detectLang(tab), tab.hl_lang)) {
+    if (!std.meta.eql(view.detectLang(tab), tab.file.hl_lang)) {
         view.ensureHighlighter(tab);
     } else {
         view.scheduleParse(tab);
@@ -966,9 +954,9 @@ fn finishReloadInPlace(view: *EditorView, tab: *ETab, job: *IoJob) void {
     // `onEdited` — so nothing would arm the didChange debounce.
     if (view.lsp) |m| m.onEdited(tab);
     view.clampAnchor(tab, view.viewportHeightPx());
-    editorproj.refreshGit(view, tab);
+    for (tab.file.tabs()) |t| editorproj.refreshGit(t.view, t);
     editoroutline.refresh(view, tab, true);
-    view.refresh(tab);
+    refreshAll(tab);
     view.setStatusText("Reloaded: the file changed on disk.");
 }
 
@@ -1000,7 +988,7 @@ const ProbeItem = struct {
     ok: bool = false,
 
     fn current(self: ProbeItem, tab: *const ETab) bool {
-        return tab.io_gen == 0 and !tab.loading and self.disk_epoch == tab.disk_epoch;
+        return tab.file.io_gen == 0 and !tab.file.loading and self.disk_epoch == tab.file.disk_epoch;
     }
 };
 
@@ -1060,8 +1048,8 @@ pub fn checkDisk(view: *EditorView) void {
     var hosts: std.ArrayList([]const u8) = .empty;
     defer hosts.deinit(a);
     for (view.tabs.items) |t| {
-        const spec = t.spec orelse continue;
-        if (t.io_gen != 0 or t.loading or t.unread) continue;
+        const spec = t.file.spec orelse continue;
+        if (t.file.io_gen != 0 or t.file.loading or t.file.unread) continue;
         const host = paths.parseSpec(spec).host orelse "";
         var seen = false;
         for (hosts.items) |h| {
@@ -1079,12 +1067,12 @@ fn probeHost(view: *EditorView, host: []const u8) void {
     var items: std.ArrayList(ProbeItem) = .empty;
     defer items.deinit(a);
     for (view.tabs.items) |t| {
-        const spec = t.spec orelse continue;
-        if (t.io_gen != 0 or t.loading or t.unread) continue;
+        const spec = t.file.spec orelse continue;
+        if (t.file.io_gen != 0 or t.file.loading or t.file.unread) continue;
         const loc = paths.parseSpec(spec);
         if (!std.mem.eql(u8, loc.host orelse "", host)) continue;
         const path = a.dupe(u8, loc.path) catch continue;
-        items.append(a, .{ .tab_id = t.id, .path = path, .disk_epoch = t.disk_epoch }) catch {
+        items.append(a, .{ .tab_id = t.id, .path = path, .disk_epoch = t.file.disk_epoch }) catch {
             a.free(path);
             continue;
         };
@@ -1124,8 +1112,8 @@ fn onProbeDone(view: *EditorView, job: *ProbeJob) void {
         // A load/save started after the probe owns the baseline.
         if (!it.current(tab)) continue;
         applyDiskState(view, tab, it.state);
+        showAlert(tab.file);
     }
-    updateBanner(view);
 }
 
 /// What one probe result means for a document.
@@ -1164,52 +1152,52 @@ pub fn decideDiskAction(
 
 /// The whole external-change state machine for one document.
 fn applyDiskState(view: *EditorView, tab: *ETab, obs: reload.DiskState) void {
-    tab.seen = obs;
-    switch (decideDiskAction(tab.disk, obs, tab.dismissed, tab.isDirty())) {
+    tab.file.seen = obs;
+    switch (decideDiskAction(tab.file.disk, obs, tab.file.dismissed, tab.isDirty())) {
         .ignore => {},
         .clear => {
             // Reverted underneath us: a banner about a change that is no
             // longer there is noise.
-            if (tab.alert != .none) clearAlert(view, tab);
-            tab.dismissed = null;
+            if (tab.file.alert != .none) clearAlert(tab);
+            tab.file.dismissed = null;
         },
         .rebaseline_mode => {
             // Content is identical; only the bits moved. Re-baseline so
             // the next save is not refused for it.
-            tab.disk.mode = obs.mode;
+            tab.file.disk.mode = obs.mode;
             view.setStatusText("Permissions changed on disk.");
         },
         .deleted => {
             // Keep the content; the buffer is simply no longer backed by
             // a file, and Save recreates it (the absent baseline drops
             // the conflict guard).
-            tab.disk = obs;
-            tab.dismissed = null;
-            tab.alert = .deleted;
-            tab.alert_from_save = false;
+            tab.file.disk = obs;
+            tab.file.dismissed = null;
+            tab.file.alert = .deleted;
+            tab.file.alert_from_save = false;
         },
         .reload => {
-            tab.dismissed = null;
+            tab.file.dismissed = null;
             // Clean buffer: reload quietly, keeping the caret and the
             // scroll position. No prompt — that is what good editors do.
             reloadKeepingPosition(view, tab);
         },
         .changed => {
-            tab.dismissed = null;
-            tab.alert = .changed;
-            tab.alert_from_save = false;
+            tab.file.dismissed = null;
+            tab.file.alert = .changed;
+            tab.file.alert_from_save = false;
         },
     }
 }
 
 fn reloadKeepingPosition(view: *EditorView, tab: *ETab) void {
-    if (tab.io_gen != 0 or tab.loading) {
+    if (tab.file.io_gen != 0 or tab.file.loading) {
         view.setStatusText("Wait for the current load or save to finish.");
         return;
     }
     // Nothing was read yet, so there is no text to compare with and no place but the wanted one.
-    if (tab.unread or tab.want_cursor != null) return startLoad(view, tab);
-    tab.keep_active = true;
+    if (tab.file.unread or tab.want_cursor != null) return startLoad(view, tab);
+    tab.file.keep_active = true;
     startLoadEx(view, tab, true);
 }
 
@@ -1264,11 +1252,16 @@ pub fn buildBanner(view: *EditorView) void {
     view.banner_box = row.?;
 }
 
-pub fn clearAlert(view: *EditorView, tab: *ETab) void {
-    tab.alert = .none;
-    tab.alert_from_save = false;
-    tab.dismissed = null;
-    updateBanner(view);
+pub fn clearAlert(tab: *ETab) void {
+    tab.file.alert = .none;
+    tab.file.alert_from_save = false;
+    tab.file.dismissed = null;
+    showAlert(tab.file);
+}
+
+/// The alert of `file` changed: every half that has it in front shows it, or takes its banner away.
+fn showAlert(file: *OpenFile) void {
+    for (file.tabs()) |t| updateBanner(t.view);
 }
 
 /// The banner's sentence for one document's alert.
@@ -1291,23 +1284,23 @@ pub fn updateBanner(view: *EditorView) void {
         c.gtk_widget_set_visible(view.banner_box, 0);
         return;
     };
-    if (tab.alert == .none) {
+    if (tab.file.alert == .none) {
         c.gtk_widget_set_visible(view.banner_box, 0);
         return;
     }
     var buf: [320:0]u8 = undefined;
-    const text = bannerText(&buf, tab.alert, tab.alert_from_save, tab.title(), tab.load_error[0..tab.load_error_len]);
+    const text = bannerText(&buf, tab.file.alert, tab.file.alert_from_save, tab.title(), tab.file.load_error[0..tab.file.load_error_len]);
     c.gtk_label_set_text(view.banner_label, text.ptr);
-    c.gtk_widget_set_visible(view.banner_reload, @intFromBool(tab.alert != .deleted));
-    c.gtk_button_set_label(@ptrCast(view.banner_reload), if (tab.alert == .unreadable) "Try Again" else "Reload");
+    c.gtk_widget_set_visible(view.banner_reload, @intFromBool(tab.file.alert != .deleted));
+    c.gtk_button_set_label(@ptrCast(view.banner_reload), if (tab.file.alert == .unreadable) "Try Again" else "Reload");
     // A file that was gone before it was ever read has nothing to save, and dismissing this banner would leave
     // what looks like an empty document.
-    const has_text = !tab.unread and (tab.alert == .changed or tab.doc.rope.len() > 0);
+    const has_text = !tab.file.unread and (tab.file.alert == .changed or tab.doc.rope.len() > 0);
     c.gtk_widget_set_visible(view.banner_save, @intFromBool(has_text));
-    c.gtk_widget_set_visible(view.banner_dismiss, @intFromBool(tab.alert != .unreadable));
+    c.gtk_widget_set_visible(view.banner_dismiss, @intFromBool(tab.file.alert != .unreadable));
     c.gtk_button_set_label(
         @ptrCast(view.banner_save),
-        if (tab.alert == .deleted) "Save" else "Save Anyway",
+        if (tab.file.alert == .deleted) "Save" else "Save Anyway",
     );
     c.gtk_widget_set_visible(view.banner_box, 1);
 }
@@ -1326,15 +1319,15 @@ pub fn revertTab(view: *EditorView, tab: *ETab) void {
         confirmReloadDirty(view, tab);
         return;
     }
-    clearAlert(view, tab);
+    clearAlert(tab);
     reloadKeepingPosition(view, tab);
 }
 
 fn onBannerSave(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const view = cast.userData(EditorView, user);
     const tab = view.active orelse return;
-    if (tab.io_gen != 0 or tab.loading) return;
-    clearAlert(view, tab);
+    if (tab.file.io_gen != 0 or tab.file.loading) return;
+    clearAlert(tab);
     // Deliberate overwrite (or re-create): no conflict guard.
     startSave(view, tab, null);
 }
@@ -1345,10 +1338,10 @@ fn onBannerDismiss(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     // Stay quiet for THIS on-disk state only: a further change raises the
     // banner again, and the save baseline is untouched, so Ctrl+S is still
     // refused.
-    tab.dismissed = tab.seen;
-    tab.alert = .none;
-    tab.alert_from_save = false;
-    updateBanner(view);
+    tab.file.dismissed = tab.file.seen;
+    tab.file.alert = .none;
+    tab.file.alert_from_save = false;
+    showAlert(tab.file);
 }
 
 fn confirmReloadDirty(view: *EditorView, tab: *ETab) void {
@@ -1368,7 +1361,7 @@ fn onReloadDirtyResponse(user: ?*anyopaque, resp: []const u8) void {
     defer ctx.destroy();
     const r = ctx.resolve() orelse return;
     if (std.mem.eql(u8, resp, "reload")) {
-        clearAlert(r.view, r.tab);
+        clearAlert(r.tab);
         reloadKeepingPosition(r.view, r.tab);
     }
 }
@@ -1382,29 +1375,28 @@ const testing = std.testing;
 test "editorio: undo during Save As remains protected and failure preserves the original target" {
     const a = testing.allocator;
     var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
-    var tab: ETab = undefined;
-    tab.view = &view;
-    tab.spec = try a.dupe(u8, "/original");
-    defer a.free(tab.spec.?);
-    tab.doc = try Document.initFromBytes(a, "old");
-    defer tab.doc.deinit();
+    var held: openfile.TestDoc = undefined;
+    try held.init(&view, "old");
+    defer held.deinit();
+    const tab = &held.tab;
+    tab.file.spec = try a.dupe(u8, "/original");
+    defer a.free(tab.file.spec.?);
     var tx = @import("../editor/transaction.zig").Transaction.init(tab.doc.revision);
     defer tx.deinit(a);
     try tx.addInsert(a, 3, "!");
     _ = try tab.doc.applyTransaction(&tx);
-    tab.saving_state = tab.doc.state();
+    tab.file.saving_state = tab.doc.state();
     tab.close_after_save = true;
-    tab.save_as_spec = try a.dupe(u8, "/new");
+    tab.file.save_as_spec = try a.dupe(u8, "/new");
     _ = try tab.doc.undo();
     try testing.expect(tab.isDirty());
-    tab.journal = null;
-    tab.disk = .{ .known = true, .present = true, .mtime_ns = 42 };
-    var job: IoJob = .{ .gen = 1, .fence = undefined, .kind = .save, .spec = &.{}, .conflict = true };
-    onSaveDone(&view, &tab, &job);
-    try testing.expectEqual(@as(i64, 42), tab.disk.mtime_ns);
+    tab.file.disk = .{ .known = true, .present = true, .mtime_ns = 42 };
+    var job: IoJob = .{ .gen = 1, .file = 0, .kind = .save, .spec = &.{}, .conflict = true };
+    onSaveDone(&view, tab, &job);
+    try testing.expectEqual(@as(i64, 42), tab.file.disk.mtime_ns);
     try testing.expect(!tab.isDirty() and !tab.close_after_save);
-    try testing.expectEqualStrings("/original", tab.spec.?);
-    try testing.expect(tab.save_as_spec == null);
+    try testing.expectEqualStrings("/original", tab.file.spec.?);
+    try testing.expect(tab.file.save_as_spec == null);
     _ = try tab.doc.redo();
     try testing.expect(tab.isDirty());
 }
@@ -1414,23 +1406,20 @@ test "editorio: lost install reply after undo keeps recovery and rejects automat
     var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
     defer editorjournal.stopTimer(&view);
     defer view.tabs.deinit(a);
-    var tab: ETab = undefined;
-    tab.view = &view;
-    tab.doc = try Document.initFromBytes(a, "old");
-    defer tab.doc.deinit();
-    tab.io_gen = 7;
-    tab.disk_epoch = 0;
-    tab.save_as_spec = null;
+    var held: openfile.TestDoc = undefined;
+    try held.init(&view, "old");
+    defer held.deinit();
+    const tab = &held.tab;
+    tab.file.io_gen = 7;
     tab.close_after_save = true;
-    tab.disk = .{ .known = true, .present = true, .mtime_ns = 42 };
-    tab.dismissed = null;
-    try view.tabs.append(a, &tab);
+    tab.file.disk = .{ .known = true, .present = true, .mtime_ns = 42 };
+    try view.tabs.append(a, tab);
     var tx = @import("../editor/transaction.zig").Transaction.init(tab.doc.revision);
     defer tx.deinit(a);
     try tx.addInsert(a, 3, "!");
     _ = try tab.doc.applyTransaction(&tx);
-    tab.saving_state = tab.doc.state();
-    var job: IoJob = .{ .gen = 7, .fence = undefined, .kind = .save, .spec = &.{}, .state = tab.doc.state(), .revision = tab.doc.revision };
+    tab.file.saving_state = tab.doc.state();
+    var job: IoJob = .{ .gen = 7, .file = 0, .kind = .save, .spec = &.{}, .state = tab.doc.state(), .revision = tab.doc.revision };
     job.writeFailed(error.FsOpFailed);
     try testing.expect(!job.install_uncertain);
     job.writeFailed(error.Timeout);
@@ -1438,13 +1427,13 @@ test "editorio: lost install reply after undo keeps recovery and rejects automat
     const rev = tab.doc.revision;
     // A snapshot of the undo is already on its worker when the reply is lost.
     var slot: editorjournal.Slot = .{ .handle = undefined, .in_flight = true };
-    tab.journal = &slot;
-    onIoDone(&view, &job);
-    try testing.expect(tab.isDirty() and !tab.close_after_save and tab.saving_state == null);
+    tab.file.journal = &slot;
+    onIoDone(tab.file, &job);
+    try testing.expect(tab.isDirty() and !tab.close_after_save and tab.file.saving_state == null);
     try testing.expect(!slot.clear_pending and !slot.abandon.load(.acquire) and view.journal_timer != 0);
     try testing.expect(tab.doc.saved_revision != rev and tab.doc.revision == rev);
-    applyDiskState(&view, &tab, .{ .known = true, .present = true, .mtime_ns = 43 });
-    try testing.expect(tab.alert == .changed and tab.io_gen == 0);
+    applyDiskState(&view, tab, .{ .known = true, .present = true, .mtime_ns = 43 });
+    try testing.expect(tab.file.alert == .changed and tab.file.io_gen == 0);
     _ = try tab.doc.redo();
     try testing.expect(tab.isDirty());
     tab.doc.markSaved();
@@ -1454,45 +1443,42 @@ test "editorio: lost install reply after undo keeps recovery and rejects automat
 test "editorio: only a successful reload supersedes pending didSave, even with no text diff" {
     const a = testing.allocator;
     var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
-    var tab: ETab = undefined;
-    tab.id = 1;
-    tab.spec = null;
-    tab.journal = null;
-    tab.saving_state = null;
-    tab.disk = .{};
-    tab.seen = .{};
-    tab.doc = try Document.initFromBytes(a, "external");
-    defer tab.doc.deinit();
-    const st = @import("editorlsp.zig").TabState.create(a, &tab) orelse return error.OutOfMemory;
+    var held: openfile.TestDoc = undefined;
+    try held.init(&view, "external");
+    defer held.deinit();
+    const tab = &held.tab;
+    const st = @import("editorlsp.zig").TabState.create(a, tab) orelse return error.OutOfMemory;
     defer st.destroy();
     tab.lsp = st;
-    st.pending_save = try a.dupe(u8, "previous");
-    var job: IoJob = .{ .gen = 1, .fence = undefined, .kind = .load, .spec = &.{}, .keep_position = true, .revision = tab.doc.revision };
+    st.talk.pending_save = try a.dupe(u8, "previous");
+    var job: IoJob = .{ .gen = 1, .file = 0, .kind = .load, .spec = &.{}, .keep_position = true, .revision = tab.doc.revision };
     job.setErr("ShortRead");
-    onLoadDone(&view, &tab, &job);
-    try testing.expectEqualStrings("previous", st.pending_save.?);
+    onLoadDone(&view, tab, &job);
+    try testing.expectEqualStrings("previous", st.talk.pending_save.?);
     job.ok = true;
     job.bytes = @constCast("external");
-    finishReloadInPlace(&view, &tab, &job);
-    try testing.expect(st.pending_save == null);
+    finishReloadInPlace(&view, tab, &job);
+    try testing.expect(st.talk.pending_save == null);
 }
 
 test "editorio: a late deleted probe cannot drop the mtime guard after a completed save" {
-    var tab: ETab = undefined;
-    tab.loading = false;
-    tab.io_gen = 0;
-    tab.disk_epoch = 1;
+    var view: EditorView = .{ .allocator = testing.allocator, .pass = undefined, .widgets_dead = true };
+    var held: openfile.TestDoc = undefined;
+    try held.init(&view, "");
+    defer held.deinit();
+    const tab = &held.tab;
+    tab.file.disk_epoch = 1;
     const probe = ProbeItem{ .disk_epoch = 1, .tab_id = 1, .path = &.{}, .ok = true };
-    try testing.expect(probe.current(&tab));
-    tab.io_gen = 2;
-    try testing.expect(!probe.current(&tab));
-    tab.io_gen = 0;
-    tab.disk_epoch += 1;
-    try testing.expect(!probe.current(&tab));
+    try testing.expect(probe.current(tab));
+    tab.file.io_gen = 2;
+    try testing.expect(!probe.current(tab));
+    tab.file.io_gen = 0;
+    tab.file.disk_epoch += 1;
+    try testing.expect(!probe.current(tab));
 }
 
 test "editorio: failed or stale reload keeps the live buffer instead of taking the initial-load close path" {
-    var job: IoJob = .{ .gen = 1, .fence = undefined, .kind = .load, .spec = &.{}, .keep_position = true, .revision = 2 };
+    var job: IoJob = .{ .gen = 1, .file = 0, .kind = .load, .spec = &.{}, .keep_position = true, .revision = 2 };
     job.setErr("ShortRead");
     try testing.expectEqualStrings("ShortRead", reloadFailure(&job, 2).?);
     job.ok = true;
@@ -1506,41 +1492,37 @@ test "editorio: failed or stale reload keeps the live buffer instead of taking t
 test "editorio: a reload that cannot land raises the banner once, not a dialog per focus" {
     const a = testing.allocator;
     var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
-    var tab: ETab = undefined;
-    tab.view = &view;
-    tab.id = 1;
-    tab.spec = @constCast("/var/log/big.log");
-    tab.saving_state = null;
-    tab.doc = try Document.initFromBytes(a, "text");
-    defer tab.doc.deinit();
+    var held: openfile.TestDoc = undefined;
+    try held.init(&view, "text");
+    defer held.deinit();
+    const tab = &held.tab;
+    tab.file.spec = @constCast("/var/log/big.log");
     const base: reload.DiskState = .{ .known = true, .present = true, .mtime_ns = 10, .size = 4, .ino = 7 };
     var grown = base;
     grown.mtime_ns = 20;
     grown.size = MAX_FILE_BYTES + 1;
-    tab.disk = base;
-    tab.seen = grown;
-    tab.dismissed = null;
-    tab.alert = .none;
-    beginLoad(&view, &tab, true);
-    tab.keep_active = true;
+    tab.file.disk = base;
+    tab.file.seen = grown;
+    beginLoad(tab.file, true);
+    tab.file.keep_active = true;
     try testing.expect(!tab.doc.frozen);
-    var job: IoJob = .{ .gen = 1, .fence = undefined, .kind = .load, .spec = &.{}, .keep_position = true, .revision = tab.doc.revision };
+    var job: IoJob = .{ .gen = 1, .file = 0, .kind = .load, .spec = &.{}, .keep_position = true, .revision = tab.doc.revision };
     job.setErr("SourceTooLarge");
-    onLoadDone(&view, &tab, &job);
-    try testing.expect(!tab.loading and !tab.keep_active);
-    try testing.expect(tab.alert == .changed);
-    try testing.expectEqual(DiskAction.ignore, decideDiskAction(tab.disk, grown, tab.dismissed, tab.isDirty()));
+    onLoadDone(&view, tab, &job);
+    try testing.expect(!tab.file.loading and !tab.file.keep_active);
+    try testing.expect(tab.file.alert == .changed);
+    try testing.expectEqual(DiskAction.ignore, decideDiskAction(tab.file.disk, grown, tab.file.dismissed, tab.isDirty()));
     // Saving stays refused, and a further change is news again.
-    try testing.expectEqual(base.mtime_ns, tab.disk.mtime_ns);
+    try testing.expectEqual(base.mtime_ns, tab.file.disk.mtime_ns);
     grown.mtime_ns = 30;
-    try testing.expectEqual(DiskAction.reload, decideDiskAction(tab.disk, grown, tab.dismissed, tab.isDirty()));
+    try testing.expectEqual(DiskAction.reload, decideDiskAction(tab.file.disk, grown, tab.file.dismissed, tab.isDirty()));
 
     // A Revert of a file nothing changed has no change to announce.
-    tab.seen = base;
-    tab.alert = .none;
-    tab.dismissed = null;
-    onLoadDone(&view, &tab, &job);
-    try testing.expect(tab.alert == .none and tab.dismissed == null);
+    tab.file.seen = base;
+    tab.file.alert = .none;
+    tab.file.dismissed = null;
+    onLoadDone(&view, tab, &job);
+    try testing.expect(tab.file.alert == .none and tab.file.dismissed == null);
 }
 
 test "editorio: only a missing file opens as a new one" {
@@ -1569,7 +1551,7 @@ test "editorio: only a missing file opens as a new one" {
         .{ .leaf = "secret/below", .new = false, .err = "not a directory" },
     }) |case| {
         const path = try std.fmt.bufPrint(&z[2], "{s}/{s}", .{ td.path(), case.leaf });
-        var job: IoJob = .{ .gen = 1, .fence = undefined, .kind = .load, .spec = path };
+        var job: IoJob = .{ .gen = 1, .file = 0, .kind = .load, .spec = path };
         try job.load(&svc.fs);
         try testing.expectEqual(case.new, job.not_found);
         try testing.expectEqual(case.new, job.ok);
@@ -1585,11 +1567,12 @@ test "editorio: only a missing file opens as a new one" {
 test "editorio: a first load freezes the placeholder it will replace" {
     const a = testing.allocator;
     var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
-    var tab: ETab = undefined;
-    tab.doc = Document.initEmpty(a);
-    defer tab.doc.deinit();
-    beginLoad(&view, &tab, false);
-    try testing.expect(tab.loading and tab.doc.frozen);
+    var held: openfile.TestDoc = undefined;
+    try held.init(&view, "");
+    defer held.deinit();
+    const tab = &held.tab;
+    beginLoad(tab.file, false);
+    try testing.expect(tab.file.loading and tab.doc.frozen);
 }
 
 const FakeConn = struct {

@@ -117,7 +117,7 @@ const Ctx = struct {
 fn folderFor(view: *EditorView, buf: []u8) ?[]const u8 {
     var from: ?*ETab = null;
     for (view.tabs.items) |t| {
-        if (t.spec == null) continue;
+        if (t.file.spec == null) continue;
         if (t == view.active) {
             from = t;
             break;
@@ -126,7 +126,7 @@ fn folderFor(view: *EditorView, buf: []u8) ?[]const u8 {
     }
     const tab = from orelse return null;
     if (tab.project) |p| return p.rootSpec(buf);
-    const loc = paths.parseSpec(tab.spec.?);
+    const loc = paths.parseSpec(tab.file.spec.?);
     if (loc.path.len == 0 or loc.path[0] != '/') return null;
     return paths.formatSpec(buf, loc.host, servers.dirnameOf(loc.path));
 }
@@ -146,12 +146,14 @@ fn collectOpen(view: *EditorView, arena: std.mem.Allocator) ![]const quickopen.O
     var views: [ev.MAX_PEERS]*EditorView = undefined;
     for (viewsOf(view, &views)) |v| {
         for (v.tabs.items) |t| {
+            // Both halves show it: the one it is asked from counts.
+            if (v != view and t.file.tabIn(view) != null) continue;
             // An empty new document has nothing to be found by.
-            if (t.spec == null and !t.unloaded and t.doc.rope.len() == 0 and t != view.active) continue;
+            if (t.file.spec == null and !t.file.unloaded and t.doc.rope.len() == 0 and t != view.active) continue;
             try out.append(arena, .{
                 .id = t.id,
-                .spec = t.spec orelse "",
-                .name = if (t.spec == null) try arena.dupe(u8, t.title()) else "",
+                .spec = t.file.spec orelse "",
+                .name = if (t.file.spec == null) try arena.dupe(u8, t.title()) else "",
                 .last_used = t.last_used,
                 .current = v == view and t == view.active,
                 .modified = t.isDirty(),
@@ -528,12 +530,12 @@ fn act(ctx: *Ctx, at: usize, beside: bool) void {
         var views: [ev.MAX_PEERS]*EditorView = undefined;
         for (viewsOf(view, &views)) |v| {
             const tab = v.findTabById(id) orelse continue;
-            if (beside and tab.spec != null) {
-                if (view.peers) |p| return p.open_beside(p.ctx, view, tab.spec.?, place);
+            if (beside and tab.file.spec != null) {
+                if (view.peers) |p| return p.open_beside(p.ctx, view, tab.file.spec.?, place);
             }
             v.showTab(tab);
             if (place) |p| {
-                if (tab.loading) tab.want_pos = p else v.applyWantPos(tab, p);
+                if (tab.file.loading) tab.want_pos = p else v.applyWantPos(tab, p);
             }
             return v.focusFace();
         }
@@ -695,7 +697,7 @@ fn startListing(view: *EditorView, root: []const u8) void {
 
 fn docBelow(view: *EditorView, root: []const u8) []const u8 {
     const tab = view.active orelse return "";
-    return quickopen.belowRoot(root, tab.spec orelse return "") orelse "";
+    return quickopen.belowRoot(root, tab.file.spec orelse return "") orelse "";
 }
 
 fn listThread(data: ?*anyopaque) callconv(.c) ?*anyopaque {

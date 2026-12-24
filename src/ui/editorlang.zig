@@ -50,37 +50,39 @@ pub fn readEditorconfig(fs: *fsdrive.Fs, path: []const u8) editorconfig.Props {
 
 /// Adopt a freshly loaded (or created) document's `.editorconfig`
 /// properties and content-detected indentation.
-pub fn onLoaded(view: *EditorView, tab: *ETab, props: editorconfig.Props) void {
-    tab.language.loaded(&tab.doc, props);
-    syncIndent(view, tab);
+pub fn onLoaded(tab: *ETab, props: editorconfig.Props) void {
+    tab.file.language.loaded(tab.doc, props);
+    syncIndent(tab);
 }
 
-/// Push the tab's effective tab width into its layout and repaint.
-pub fn syncIndent(view: *EditorView, tab: *ETab) void {
-    const w = tab.language.indent.tab_width;
-    if (tab.layout.tab_cols != w) {
-        tab.layout.tab_cols = w;
-        tab.layout.invalidateAll();
-        // Wrapped-row estimates were made at the old width.
-        tab.rows_lines = 0;
+/// Push the document's effective tab width into the layout of every view of it and repaint.
+pub fn syncIndent(tab: *ETab) void {
+    const w = tab.file.language.indent.tab_width;
+    for (tab.file.tabs()) |t| {
+        if (t.layout.tab_cols != w) {
+            t.layout.tab_cols = w;
+            t.layout.invalidateAll();
+            // Wrapped-row estimates were made at the old width.
+            t.rows_lines = 0;
+        }
+        t.view.updateStatus();
+        t.view.queueRender();
     }
-    view.updateStatus();
-    view.queueRender();
 }
 
 /// Language and indentation for the status line ("Python, Spaces: 4
 /// (detected)"), empty while nothing is loaded.
 pub fn statusFragment(tab: *const ETab, buf: []u8) []const u8 {
     var ibuf: [64]u8 = undefined;
-    const name = if (tab.language.lang) |l| l.displayName() else "Plain Text";
-    return std.fmt.bufPrint(buf, "  —  {s}, {s}", .{ name, tab.language.indent.describe(&ibuf) }) catch "";
+    const name = if (tab.file.language.lang) |l| l.displayName() else "Plain Text";
+    return std.fmt.bufPrint(buf, "  —  {s}, {s}", .{ name, tab.file.language.indent.describe(&ibuf) }) catch "";
 }
 
 /// Toggle-comment tokens for `tab`, or the status message explaining
 /// why there are none.
 pub fn commentTokens(tab: *ETab) union(enum) { tokens: ecmd.CommentTokens, none: [*:0]const u8 } {
-    if (tab.language.commentTokens()) |t| return .{ .tokens = t };
-    return .{ .none = if (tab.language.lang == null)
+    if (tab.file.language.commentTokens()) |t| return .{ .tokens = t };
+    return .{ .none = if (tab.file.language.lang == null)
         "No known language for this file — no comment syntax."
     else
         "This language has no comment syntax." };
@@ -89,21 +91,21 @@ pub fn commentTokens(tab: *ETab) union(enum) { tokens: ecmd.CommentTokens, none:
 /// The per-tab indentation commands.
 pub fn runIndentCommand(view: *EditorView, tab: *ETab, cmd: ecmd.Command) void {
     if (ecmd.indentOverrideOf(cmd)) |delta| {
-        tab.language.applyOverride(delta);
+        tab.file.language.applyOverride(delta);
     } else {
-        tab.language.resetIndent(&tab.doc);
+        tab.file.language.resetIndent(tab.doc);
     }
-    syncIndent(view, tab);
+    syncIndent(tab);
     var buf: [96]u8 = undefined;
     var ibuf: [64]u8 = undefined;
-    const msg = std.fmt.bufPrint(&buf, "Indentation: {s}", .{tab.language.indent.describe(&ibuf)}) catch return;
+    const msg = std.fmt.bufPrint(&buf, "Indentation: {s}", .{tab.file.language.indent.describe(&ibuf)}) catch return;
     view.postStatus(msg);
 }
 
 /// Apply the save-time `.editorconfig` rules as one undo step before a
 /// save snapshots the buffer.
 pub fn beforeSave(view: *EditorView, tab: *ETab) void {
-    const changed = tab.language.applySaveRules(&tab.doc, &tab.sels) catch false;
+    const changed = tab.file.language.applySaveRules(tab.doc, &tab.sels) catch false;
     if (changed) view.afterExternalEdit(tab);
 }
 
@@ -140,14 +142,14 @@ pub const Info = struct {
 /// to report the highlight kind and bracket pair at.
 pub fn inspect(view: *EditorView, data: ?[]const u8) ?Info {
     const tab = view.activeTab() orelse return null;
-    if (tab.loading) return null;
-    const dl = &tab.language;
+    if (tab.file.loading) return null;
+    const dl = &tab.file.language;
     const tokens = dl.commentTokens();
     var info = Info{
         .language = if (dl.lang) |l| l.displayName() else "",
         .lsp_id = dl.lspId(),
         .grammar = dl.grammarLang() != null,
-        .highlighted = if (tab.hl) |hl| !hl.isStale(&tab.doc) else false,
+        .highlighted = if (tab.file.hl) |hl| !hl.isStale(tab.doc) else false,
         .indent_style = @tagName(dl.indent.style),
         .indent_size = dl.indent.size,
         .tab_width = dl.indent.tab_width,
@@ -156,13 +158,13 @@ pub fn inspect(view: *EditorView, data: ?[]const u8) ?Info {
         .comment_close = if (tokens) |t| t.close else "",
     };
     info.documents = view.tabs.items.len;
-    for (view.tabs.items) |t| info.documents_read += @intFromBool(!t.unloaded);
+    for (view.tabs.items) |t| info.documents_read += @intFromBool(!t.file.unloaded);
     info.status = view.status_text[0..view.status_text_len];
     const off_text = data orelse return info;
     const offset = std.fmt.parseInt(usize, std.mem.trim(u8, off_text, " "), 10) catch return info;
     if (offset >= tab.doc.rope.len()) return info;
-    if (tab.hl) |hl| {
-        if (hl.kindAt(&tab.doc, offset)) |k| {
+    if (tab.file.hl) |hl| {
+        if (hl.kindAt(tab.doc, offset)) |k| {
             info.kind_at = kindName(k);
         } else |_| {}
     }

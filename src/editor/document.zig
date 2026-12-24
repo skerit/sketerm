@@ -200,18 +200,18 @@ pub const Document = struct {
     ///
     /// A fixed array rather than a list: the subscriber set is static
     /// and this fires on every keystroke, so an allocation here would
-    /// be a hot-path cost for no flexibility anyone needs. Four slots,
-    /// one per subscriber that genuinely needs PRE-edit coordinates:
+    /// be a hot-path cost for no flexibility anyone needs. One per
+    /// subscriber that genuinely needs PRE-edit coordinates, however many
+    /// views the document has:
     ///
-    ///   0. the incremental syntax highlighter (Tree-sitter's
-    ///      `old_end_point` is unrecoverable after the fact),
-    ///   1. the editor's fold anchors,
-    ///   2. the LSP client, which needs the `didChange` range in the
-    ///      coordinates the server still holds, and carries the
-    ///      diagnostics' anchors through the same edit.
-    ///   3. the accessibility bridge's exact-change capture (the
-    ///      deleted text's character count is unrecoverable after the
-    ///      fact — a11y/docview.zig `ChangeLog`).
+    ///   - the incremental syntax highlighter (Tree-sitter's
+    ///     `old_end_point` is unrecoverable after the fact),
+    ///   - the editor's views (`ui/editorfile.zig`), each with its carets,
+    ///     folds and marks and its accessibility bridge's exact-change
+    ///     capture (a11y/docview.zig `ChangeLog`),
+    ///   - the LSP client, which needs the `didChange` range in the
+    ///     coordinates the server still holds, and carries the
+    ///     diagnostics' anchors through the same edit.
     ///
     /// Growing this is the supported way to add a subscriber; a
     /// fifth one bumps the array, it does not fork the mechanism.

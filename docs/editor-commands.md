@@ -66,8 +66,9 @@ key. Defaults follow VS Code / Sublime muscle memory where one exists.
 | `next_tab` / `prev_tab` | Ctrl+PageDown / Ctrl+PageUp | Along the row, round at the ends |
 | `move_tab_left` / `move_tab_right` | Ctrl+Shift+PageUp / Ctrl+Shift+PageDown | Or drag the tab |
 | `list_tabs` | -- | Every open document, last used first, narrowed by typing; also the button at the end of the row |
-| `split_right` / `split_down` | Ctrl+\ / Ctrl+Shift+\ | Two halves, each with its own row of tabs, side by side or one above the other. Also the button in the header bar; the divider can be dragged |
+| `split_right` / `split_down` | Ctrl+\ / Ctrl+Shift+\ | Two halves, each with its own row of tabs, side by side or one above the other. The new half gets the document used before; the only document of a window is shown in both. Also the button in the header bar; the divider can be dragged |
 | `move_to_other_half` | Ctrl+Alt+Right, Ctrl+Alt+Left | Splits the window when it is whole. A tab can also be dragged to the other row or onto the other text |
+| `show_in_both_halves` | Shift+F6 | The same document in the other half too, splitting the window when it is whole: one text, one undo history, saved or unsaved in both; each half has its own caret, selection, scroll place, folds and wrapping. Closing it in one half asks nothing while the other shows it |
 | `other_half` | F6 | The keyboard goes to the other half; its row of tabs is the bright one |
 | `close_half` | Ctrl+Shift+R | Its documents move to the other half |
 | `fold` / `unfold` | Ctrl+Shift+[ / Ctrl+Shift+] | |

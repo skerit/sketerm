@@ -148,7 +148,7 @@ pub fn recompute(view: *EditorView, tab: *ETab, select: bool) void {
     tab.clearMatches();
     view.find_bad_pattern = false;
     if (needle.len > 0) {
-        tab.matches = search.findAll(view.allocator, &tab.doc, needle, options(view)) catch |e| blk: {
+        tab.matches = search.findAll(view.allocator, tab.doc, needle, options(view)) catch |e| blk: {
             // A pattern the user is still typing is invalid most of the
             // time; that is a label, not an error dialog.
             view.find_bad_pattern = e != error.OutOfMemory;
@@ -172,11 +172,15 @@ const RESCAN_PAUSE_MS: c_uint = 150;
 pub fn onEdited(view: *EditorView, tab: *ETab) void {
     if (tab.doc.rope.len() <= RESCAN_NOW_BYTES) return recompute(view, tab, false);
     stopTimer(view);
-    // The old offsets no longer hold; an empty needle makes a step search at once.
+    forget(view, tab);
+    view.find_timer = c.g_timeout_add(RESCAN_PAUSE_MS, @ptrCast(&onRescan), @ptrCast(view));
+}
+
+/// The old offsets no longer hold; an empty needle makes a step search at once.
+pub fn forget(view: *EditorView, tab: *ETab) void {
     tab.clearMatches();
     if (tab.needle.len > 0) view.allocator.free(tab.needle);
     tab.needle = &.{};
-    view.find_timer = c.g_timeout_add(RESCAN_PAUSE_MS, @ptrCast(&onRescan), @ptrCast(view));
 }
 
 fn onRescan(user: ?*anyopaque) callconv(.c) c.gboolean {
@@ -251,7 +255,7 @@ pub fn replaceCurrent(view: *EditorView) void {
     const m = tab.matches[idx];
     const with = search.replacementAt(
         view.allocator,
-        &tab.doc,
+        tab.doc,
         tab.needle,
         entryText(view.replace_entry),
         options(view),
@@ -264,7 +268,7 @@ pub fn replaceCurrent(view: *EditorView) void {
     defer view.allocator.free(with);
     tab.sels.keepPrimaryOnly();
     tab.sels.sels.items[0] = .{ .anchor = m.start, .head = m.end };
-    vm.insertText(view.allocator, &tab.doc, &tab.sels, with) catch return;
+    vm.insertText(view.allocator, tab.doc, &tab.sels, with) catch return;
     view.afterDocEdit(tab);
     step(view, true);
 }
@@ -276,7 +280,7 @@ pub fn replaceAll(view: *EditorView) void {
     if (tab.matches.len == 0) return;
     const n = search.replaceAllIn(
         view.allocator,
-        &tab.doc,
+        tab.doc,
         &tab.sels,
         tab.needle,
         entryText(view.replace_entry),
@@ -412,22 +416,22 @@ test "editorfind: an edit to a large document drops the matches and waits for a 
     const t = std.testing;
     var view: EditorView = .{ .allocator = t.allocator, .pass = undefined, .widgets_dead = true };
     defer stopTimer(&view);
-    var tab: ETab = undefined;
-    tab.view = &view;
     const text = try t.allocator.alloc(u8, RESCAN_NOW_BYTES + 1);
     defer t.allocator.free(text);
     @memset(text, 'x');
-    tab.doc = try @import("../editor/document.zig").Document.initFromBytes(t.allocator, text);
-    defer tab.doc.deinit();
+    var held: @import("editorfile.zig").TestDoc = undefined;
+    try held.init(&view, text);
+    defer held.deinit();
+    const tab = &held.tab;
     tab.matches = try t.allocator.dupe(search.Match, &.{.{ .start = 0, .end = 1 }});
     tab.current_match = 0;
     tab.needle = try t.allocator.dupe(u8, "x");
-    onEdited(&view, &tab);
+    onEdited(&view, tab);
     // Offsets from before the edit must not be drawn or replaced, and an
     // empty needle is what makes Enter rescan at once.
     try t.expect(tab.matches.len == 0 and tab.current_match == null and tab.needle.len == 0);
     const timer = view.find_timer;
     try t.expect(timer != 0);
-    onEdited(&view, &tab);
+    onEdited(&view, tab);
     try t.expect(view.find_timer != 0 and view.find_timer != timer);
 }

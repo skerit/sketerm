@@ -88,14 +88,14 @@ pub fn update(view: *EditorView, tab_or_null: ?*ETab) void {
     const tab = tab_or_null orelse return;
     var buf: [96]u8 = undefined;
     set(view, .place, placeText(tab, &buf));
-    const indent = tab.language.indent;
+    const indent = tab.file.language.indent;
     set(view, .indent, std.fmt.bufPrint(&buf, "{s}: {d}", .{
         if (indent.style == .spaces) "Spaces" else "Tabs",
         if (indent.style == .spaces) indent.size else indent.tab_width,
     }) catch "");
     set(view, .encoding, tab.doc.encoding.encoding.label());
     set(view, .line_ends, if (tab.doc.line_ending == .crlf) "CRLF" else "LF");
-    set(view, .language, if (tab.language.lang) |l| l.displayName() else "Plain Text");
+    set(view, .language, if (tab.file.language.lang) |l| l.displayName() else "Plain Text");
     set(view, .wrap, if (tab.wrap) "Wrap" else "No Wrap");
 }
 
@@ -131,7 +131,7 @@ fn set(view: *EditorView, part: Part, text: []const u8) void {
     const tab = view.active orelse return;
     const said = switch (part) {
         .place => "Go to a line",
-        .indent => std.fmt.bufPrintSentinel(&tip, "Indentation: {s}", .{tab.language.indent.describe(&ibuf)}, 0) catch "Indentation",
+        .indent => std.fmt.bufPrintSentinel(&tip, "Indentation: {s}", .{tab.file.language.indent.describe(&ibuf)}, 0) catch "Indentation",
         .encoding => "Encoding of the file",
         .line_ends => "Line ends: LF on Linux and macOS, CRLF on Windows",
         .language => "Language of the text",
@@ -153,7 +153,7 @@ fn onClicked(btn: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     }
     const root = classicmenu.Root.create(view.allocator) orelse return;
     const m = root.top();
-    const indent = tab.language.indent;
+    const indent = tab.file.language.indent;
     const width = if (indent.style == .spaces) indent.size else indent.tab_width;
     switch (part) {
         .indent => {
@@ -163,7 +163,7 @@ fn onClicked(btn: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
             choice(w, view, .indent_width_2, "2 Wide", width == 2);
             choice(w, view, .indent_width_4, "4 Wide", width == 4);
             choice(w, view, .indent_width_8, "8 Wide", width == 8);
-            choice(m.section(), view, .indent_auto, "As the File Has It", tab.language.override.isEmpty());
+            choice(m.section(), view, .indent_auto, "As the File Has It", tab.file.language.override.isEmpty());
         },
         .encoding => {
             const now = tab.doc.encoding.encoding;
@@ -210,6 +210,7 @@ pub fn run(view: *EditorView, tab: *ETab, cmd: ecmd.Command) void {
     // That moved the revision, which the colours are kept by.
     view.scheduleParse(tab);
     view.refresh(tab);
+    tab.file.tellOthers(tab);
 }
 
 // ---- the language of a document ----------------------------------------
@@ -259,14 +260,14 @@ fn chooseLanguage(view: *EditorView) void {
     }.lt);
     c.g_object_set_data_full(@ptrCast(@alignCast(ld.dialog)), "sketerm-language", @ptrCast(pick), @ptrCast(&freePick));
 
-    const now: usize = switch (tab.language.chosen) {
+    const now: usize = switch (tab.file.language.chosen) {
         .auto => AUTO,
         .lang => |l| if (l) |lang| 2 + std.mem.indexOfScalar(syntax.Lang, &pick.langs, lang).? else PLAIN,
     };
     for (0..Pick.LANGS + 2) |i| {
         var zbuf: [96:0]u8 = undefined;
-        const text = if (i == AUTO and tab.language.lang != null and now == AUTO)
-            std.fmt.bufPrintSentinel(&zbuf, "{s} ({s})", .{ pick.name(i), tab.language.lang.?.displayName() }, 0) catch continue
+        const text = if (i == AUTO and tab.file.language.lang != null and now == AUTO)
+            std.fmt.bufPrintSentinel(&zbuf, "{s} ({s})", .{ pick.name(i), tab.file.language.lang.?.displayName() }, 0) catch continue
         else
             std.fmt.bufPrintSentinel(&zbuf, "{s}", .{pick.name(i)}, 0) catch continue;
         const row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8);
@@ -367,7 +368,7 @@ fn onLanguage(_: *c.GtkListBox, row: *c.GtkListBoxRow, user: ?*anyopaque) callco
     // `pick` may be gone after this.
     c.adw_dialog_force_close(pick.dialog);
     const t = to orelse return;
-    t.tab.language.chosen = if (i == AUTO) .auto else .{ .lang = lang };
+    t.tab.file.language.chosen = if (i == AUTO) .auto else .{ .lang = lang };
     t.view.languageChanged(t.tab);
     t.view.focusFace();
 }

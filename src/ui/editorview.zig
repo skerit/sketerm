@@ -118,6 +118,7 @@ const filedrop = @import("filedrop.zig");
 const editor_model = @import("../editor/model.zig");
 const syntax = @import("../editor/syntax.zig");
 const structure = @import("../editor/structure.zig");
+const viewfollow = @import("../editor/viewfollow.zig");
 const project_mod = @import("../editor/project.zig");
 const gitdiff = @import("../editor/gitdiff.zig");
 const outline_mod = @import("../editor/outline.zig");
@@ -153,6 +154,8 @@ const editorfind = @import("editorfind.zig");
 const editorkeys = @import("editorkeys.zig");
 const editorio = @import("editorio.zig");
 const editorjournal = @import("editorjournal.zig");
+const openfile = @import("editorfile.zig");
+const OpenFile = openfile.OpenFile;
 const editorquick = @import("editorquick.zig");
 const editorminimap = @import("editorminimap.zig");
 const editormarkdown = @import("editormarkdown.zig");
@@ -202,7 +205,7 @@ pub fn fileState(tab: *const ETab, arena: std.mem.Allocator) !editor_model.FileS
     var root_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
     const root: []const u8 = if (tab.project) |p| p.rootSpec(&root_buf) else tab.restored_project orelse "";
     return .{
-        .spec = try arena.dupe(u8, tab.spec orelse ""),
+        .spec = try arena.dupe(u8, tab.file.spec orelse ""),
         .cursor = @intCast(tab.restCaret()),
         .top_line = @intCast(tab.restTopLine()),
         .project = try arena.dupe(u8, root),
@@ -269,19 +272,26 @@ pub const Place = struct {
     enc: ?lsp_pos.Encoding = null,
 };
 
-/// One open document tab. Models only — the shared GLArea renders
-/// whichever tab is active.
+/// One view of an open document: the tab of one half. What there is once
+/// of the document is in `file`, which another half may show too. Models
+/// only — the shared GLArea renders whichever tab is active.
 pub const ETab = struct {
     view: *EditorView,
     id: u64,
+    file: *OpenFile,
+    /// `file.doc`.
+    doc: *Document,
+    /// Nobody saw this tab yet (`EditorView.wake`).
+    asleep: bool = true,
     /// The lines as the minimap has them; empty while it is not shown.
     mini: minimap.Map = .init(std.heap.c_allocator),
     /// When this document was last in front (`nextUse`); higher is later.
     last_used: u64 = 0,
+    /// The revision this view caught up with after an edit in another one.
+    followed: u64 = 0,
     /// Empty strip-only notebook page (zero height).
     page: *c.GtkWidget,
     handle: *tabhost_mod.TabLabel,
-    doc: Document,
     sels: SelectionSet,
     layout: Layout,
     /// First visible (line, wrapped row, px into that row).
@@ -311,54 +321,12 @@ pub const ETab = struct {
     /// Needle the current `matches` were computed for (owned, so a
     /// document edit can recompute without re-reading the entry).
     needle: []u8 = &.{},
-    /// Host-qualified spec; null = unsaved Untitled buffer.
-    spec: ?[]u8 = null,
-    /// Identity of the file as of the last load/save: the save
-    /// conflict baseline AND the reference every disk probe compares
-    /// against.
-    disk: reload.DiskState = .{},
-    /// The most recent probe result, whatever the verdict.
-    seen: reload.DiskState = .{},
-    /// Probe result the user dismissed the banner for; the banner stays
-    /// down until the file moves on from it.
-    dismissed: ?reload.DiskState = null,
-    /// Which inline banner this tab wants (per tab: switching tabs
-    /// switches the banner).
-    alert: Alert = .none,
-    /// The banner was raised by a REFUSED SAVE rather than by a probe —
-    /// same state, different wording.
-    alert_from_save: bool = false,
-    /// The in-flight load is a history-preserving reload: the arriving
-    /// bytes are DIFFED onto the live document as one transaction
-    /// (editor/diff.zig) instead of replacing it, so carets/scroll map
-    /// through and undo walks back through the reload.
-    keep_active: bool = false,
-    loading: bool = false,
-    /// Never shown yet, so nothing was read, laid out, parsed or asked of
-    /// a server: the file is loaded by `EditorView.wake`. `loading` is
-    /// true and `doc` is frozen all the while, so every path that waits
-    /// for a load already leaves the tab alone.
-    unloaded: bool = false,
     /// `EditorView.shown` when this tab last came to the front.
     shown_at: u64 = 0,
-    /// Generation for in-flight IO; 0 = idle.
-    io_gen: u64 = 0,
-    /// Invalidates probes even when a load or save finished before they returned.
-    disk_epoch: u64 = 0,
-    /// Undoing to the old disk state while a different write is pending still needs protection.
-    saving_state: ?u64 = null,
-    save_as_spec: ?[]u8 = null,
     /// Caret to restore once an async load lands.
     want_cursor: ?usize = null,
+    /// This view closes once the save it asked for is through.
     close_after_save: bool = false,
-    /// Syntax highlighter, null for plain text (unknown language or
-    /// `editor_syntax = false`). Owned.
-    hl: ?*syntax.Highlighter = null,
-    hl_lang: ?syntax.Lang = null,
-    /// The document's language, indentation and grammar-less structure
-    /// fallbacks (editor/doclang.zig; wired by ui/editorlang.zig).
-    language: doclang.DocLang,
-
     // ---- structure (brackets / folds / expand-selection) -------------
     //
     // Every cache below is keyed on `(doc.revision, hl.gen)` — the same
@@ -453,25 +421,26 @@ pub const ETab = struct {
     /// re-derivation lands. Owned; dropped as soon as it does.
     restored_project: ?[]u8 = null,
 
-    /// Crash-recovery slot (ui/editorjournal.zig): opened on the first
-    /// tick that finds this buffer dirty and held, lock included, for the
-    /// tab's lifetime, so no other process offers OUR record while we are
-    /// alive.
-    journal: ?*editorjournal.Slot = null,
-    /// Journaling gave up on this buffer (over `journal.MAX_CONTENT`).
-    /// Reported once; never retried.
-    journal_off: bool = false,
-    /// The name of a document without a file.
-    note: editortabs.NoteName = .{},
-    /// A session opened it: the tab stays when its file is gone or cannot
-    /// be read, and says so, for the file may be back tomorrow.
-    restored: bool = false,
-    /// Its file could not be read (`load_error`): the empty text is a
-    /// frozen stand-in and must never be saved over it.
-    unread: bool = false,
-    /// Why not, for the banner.
-    load_error: [96]u8 = undefined,
-    load_error_len: usize = 0,
+    /// A view of `file` in `view`, still without a page in its row.
+    pub fn init(view: *EditorView, file: *OpenFile) !ETab {
+        const a = view.allocator;
+        defer next_doc_tab_id += 1;
+        return .{
+            .view = view,
+            .id = next_doc_tab_id,
+            .file = file,
+            .doc = &file.doc,
+            .page = undefined,
+            .handle = undefined,
+            .sels = try SelectionSet.initSingle(a, Selection.caret(0)),
+            .layout = Layout.init(a, &view.book),
+            .rows = RowIndex.init(a),
+            .folds = structure.FoldState.init(a),
+            .sel_stack = structure.SelectionStack.init(a),
+            .git = gitdiff.Marks.init(a),
+            .outline = outline_mod.Outline.init(a),
+        };
+    }
 
     fn destroy(self: *ETab) void {
         const a = self.view.allocator;
@@ -481,10 +450,6 @@ pub const ETab = struct {
         self.git.deinit();
         self.outline.deinit();
         if (self.restored_project) |rp| a.free(rp);
-        // Closing a tab (or a clean quit, which destroys every tab) is
-        // exactly the "no crash happened" case: drop the record. A quit
-        // nobody confirmed writes it out instead.
-        editorjournal.release(self);
         // Normally `Manager.detachTab` has already run (closeTabForce);
         // this is the last-resort free for a tab destroyed on an error
         // path before it was ever listed.
@@ -492,15 +457,6 @@ pub const ETab = struct {
             st.destroy();
             self.lsp = null;
         }
-        // A parse still running elsewhere is told to stop; its answer finds
-        // no tab of this id.
-        if (self.hl) |hl| {
-            hl.deinit();
-            a.destroy(hl);
-            self.hl = null;
-        }
-        self.doc.clearObservers();
-        self.language.deinit();
         self.folds.deinit();
         self.fold_markers.deinit(a);
         self.brackets.deinit(a);
@@ -508,23 +464,32 @@ pub const ETab = struct {
         self.layout.hl = null;
         self.layout.deinit();
         self.rows.deinit();
-        self.sels.deinit(a);
-        self.doc.deinit();
         self.clearMatches();
         if (self.needle.len > 0) a.free(self.needle);
-        if (self.spec) |s| a.free(s);
-        if (self.save_as_spec) |s| a.free(s);
         self.mini.deinit();
+        // Closing the last view of a document (or a clean quit, which
+        // destroys every tab) is exactly the "no crash happened" case: its
+        // record goes with it. A quit nobody confirmed writes it out instead.
+        self.file.leave(self);
+        self.sels.deinit(a);
         a.destroy(self);
     }
 
     /// Everything this tab anchors by POSITION maps through every edit
     /// exactly like selections do — and because the hook is on
-    /// `applyEdits`, undo and redo carry them all too. Fold anchors, the
-    /// git gutter's marks and the symbol outline's ranges share this one
-    /// observer slot rather than each claiming another.
-    fn observeEdits(ctx: *anyopaque, doc: *const Document, edits: []const tr.Edit) void {
-        const self: *ETab = @ptrCast(@alignCast(ctx));
+    /// `applyEdits`, undo and redo carry them all too. An edit made from
+    /// another view of the document also carries the carets and the place
+    /// on screen, which this one moves itself when it types.
+    pub fn observeEdits(self: *ETab, doc: *const Document, edits: []const tr.Edit) void {
+        if (doc.by != &self.sels) {
+            self.anchor.line = viewfollow.line(doc, edits, self.anchor.line);
+            viewfollow.carets(&self.sels, doc, edits);
+            self.sel_stack.clear();
+            self.goal_x = null;
+            // Not shown yet: the place it waits with is a place in this text all the same.
+            if (self.want_cursor) |at| self.want_cursor = tr.mapOffset(edits, @min(at, doc.rope.len()), .other);
+            if (self.want_top_line) |l| self.want_top_line = viewfollow.line(doc, edits, l);
+        }
         self.moveLines(doc, edits);
         self.mini.noteEdits(doc, edits);
         if (!self.folds.isEmpty()) self.folds.mapThrough(edits);
@@ -566,7 +531,12 @@ pub const ETab = struct {
     }
 
     pub fn isDirty(self: *const ETab) bool {
-        return self.doc.isDirty() or (self.saving_state != null and self.saving_state.? != self.doc.state());
+        return self.file.isDirty();
+    }
+
+    /// The one view that counts where every document counts once.
+    pub fn speaks(self: *const ETab) bool {
+        return self.file.views[0] == self;
     }
 
     /// Where the caret is, or will be once the file is loaded.
@@ -580,7 +550,7 @@ pub const ETab = struct {
     }
 
     pub fn title(self: *const ETab) []const u8 {
-        const s = self.spec orelse return self.note.text();
+        const s = self.file.spec orelse return self.file.note.text();
         const loc = paths.parseSpec(s);
         const base = std.fs.path.basename(loc.path);
         return if (base.len == 0) s else base;
@@ -595,7 +565,7 @@ pub const Alert = enum {
     changed,
     /// The file is not on disk any more.
     deleted,
-    /// A restored file could not be read (`ETab.load_error`).
+    /// A restored file could not be read (`OpenFile.load_error`).
     unreadable,
 };
 
@@ -821,7 +791,6 @@ pub const EditorView = struct {
 
     tabs: std.ArrayList(*ETab) = .empty,
     active: ?*ETab = null,
-    next_io_gen: u64 = 1,
     /// Cross-file changes waiting for one of their documents to load
     /// (editor/deferred.zig): applied by `deliverDeferredEdits` when the
     /// bytes land, reported by `failDeferredEdits` when they cannot.
@@ -1096,10 +1065,10 @@ pub const EditorView = struct {
         if (font_changed) self.rebuildAtlas();
 
         for (self.tabs.items) |t| {
-            t.language.setConfig(self.insert_spaces, self.tab_width);
-            t.layout.tab_cols = t.language.indent.tab_width;
+            t.file.language.setConfig(self.insert_spaces, self.tab_width);
+            t.layout.tab_cols = t.file.language.indent.tab_width;
             t.layout.theme = self.theme;
-            if (t.unloaded) continue;
+            if (t.file.unloaded) continue;
             // Language/on-off may have changed with the config; this
             // also re-invalidates the layout cache.
             self.ensureHighlighter(t);
@@ -1159,21 +1128,22 @@ pub const EditorView = struct {
     /// tracked whether or not highlighting is on: comments, brackets,
     /// folds and indentation need it regardless. Null = no highlighting.
     pub fn detectLang(self: *EditorView, tab: *ETab) ?syntax.Lang {
-        if (tab.language.detectLanguage(tab.spec, &tab.doc)) editorlang.syncIndent(self, tab);
-        self.syncWrap(tab);
+        if (tab.file.language.detectLanguage(tab.file.spec, tab.doc)) editorlang.syncIndent(tab);
+        for (tab.file.tabs()) |t| t.view.syncWrap(t);
         if (!self.syntax_on) return null;
-        return tab.language.grammarLang();
+        return tab.file.language.grammarLang();
     }
 
-    fn dropHighlighter(self: *EditorView, tab: *ETab) void {
-        tab.layout.hl = null;
-        if (tab.hl) |hl| {
-            tab.doc.removeObserver(@ptrCast(hl));
+    fn dropHighlighter(tab: *ETab) void {
+        const file = tab.file;
+        for (file.tabs()) |t| t.layout.hl = null;
+        if (file.hl) |hl| {
+            file.doc.removeObserver(@ptrCast(hl));
             hl.deinit();
-            self.allocator.destroy(hl);
+            file.alloc.destroy(hl);
         }
-        tab.hl = null;
-        tab.hl_lang = null;
+        file.hl = null;
+        file.hl_lang = null;
     }
 
     /// Bring `tab`'s highlighter in line with its spec, its content and
@@ -1181,41 +1151,51 @@ pub const EditorView = struct {
     /// document IDENTITY (a load replaces `tab.doc` wholesale, which
     /// drops the observer with it) or the `editor_syntax` setting.
     pub fn ensureHighlighter(self: *EditorView, tab: *ETab) void {
+        const file = tab.file;
         const want = self.detectLang(tab);
         if (want == null) {
-            if (tab.hl != null) {
-                self.dropHighlighter(tab);
-                tab.layout.invalidateAll();
+            if (file.hl != null) {
+                dropHighlighter(tab);
+                for (file.tabs()) |t| t.layout.invalidateAll();
             }
             return;
         }
-        if (tab.hl == null or tab.hl_lang.? != want.?) {
-            self.dropHighlighter(tab);
-            const hl = self.allocator.create(syntax.Highlighter) catch return;
-            hl.* = syntax.Highlighter.init(self.allocator, want.?) catch {
-                self.allocator.destroy(hl);
+        if (file.hl == null or file.hl_lang.? != want.?) {
+            dropHighlighter(tab);
+            const hl = file.alloc.create(syntax.Highlighter) catch return;
+            hl.* = syntax.Highlighter.init(file.alloc, want.?) catch {
+                file.alloc.destroy(hl);
                 return;
             };
-            tab.hl = hl;
-            tab.hl_lang = want;
+            file.hl = hl;
+            file.hl_lang = want;
         } else {
             // Same language, new (or reloaded) text: no incremental
             // relationship to the old tree.
-            tab.hl.?.reset();
+            file.hl.?.reset();
         }
-        tab.hl.?.attach(&tab.doc);
-        tab.layout.hl = tab.hl;
-        tab.layout.theme = self.theme;
-        tab.layout.invalidateAll();
-        self.scheduleParse(tab);
+        file.hl.?.attach(&file.doc);
+        for (file.tabs()) |t| {
+            t.layout.hl = file.hl;
+            t.layout.theme = t.view.theme;
+            t.layout.invalidateAll();
+            t.view.scheduleParse(t);
+        }
     }
 
-    /// Somebody said what language `tab` is in.
+    /// Somebody said what language the document of `tab` is in.
     pub fn languageChanged(self: *EditorView, tab: *ETab) void {
         self.ensureHighlighter(tab);
-        if (self.lsp) |m| m.detachTab(tab);
-        self.attachLsp(tab);
+        self.reattachLsp(tab);
         self.refresh(tab);
+        tab.file.tellOthers(tab);
+    }
+
+    /// The document of `tab` is another one to its language server now: another language, another path.
+    pub fn reattachLsp(self: *EditorView, tab: *ETab) void {
+        _ = self;
+        for (tab.file.tabs()) |t| if (t.view.lsp) |m| m.detachTab(t);
+        for (tab.file.tabs()) |t| if (!t.asleep) t.view.attachLsp(t);
     }
 
     /// Bring the colours and the structure of the visible tab up to date:
@@ -1226,16 +1206,12 @@ pub const EditorView = struct {
         // Nobody sees the colours of a tab that is behind another; `activate`
         // comes back here.
         if (tab != self.active) return;
-        const hl = tab.hl orelse return;
-        if (hl.job != null or !hl.isStale(&tab.doc)) return;
-        if (hl.parseFor(&tab.doc, PARSE_BUDGET_NS) catch return) return;
+        const hl = tab.file.hl orelse return;
+        if (hl.job != null or !hl.isStale(tab.doc)) return;
+        if (hl.parseFor(tab.doc, PARSE_BUDGET_NS) catch return) return;
         const ctx = std.heap.c_allocator.create(ParseCtx) catch return;
-        ctx.at = DlgCtx.create(self, tab) orelse {
-            std.heap.c_allocator.destroy(ctx);
-            return;
-        };
-        ctx.job = hl.startJob(&tab.doc) orelse {
-            ctx.at.destroy();
+        ctx.file = tab.file.id;
+        ctx.job = hl.startJob(tab.doc) orelse {
             std.heap.c_allocator.destroy(ctx);
             return;
         };
@@ -1247,7 +1223,7 @@ pub const EditorView = struct {
         thread.detach();
     }
 
-    const ParseCtx = struct { at: *DlgCtx, job: *syntax.ParseJob };
+    const ParseCtx = struct { file: u64, job: *syntax.ParseJob };
 
     fn parseThread(ctx: *ParseCtx) void {
         ctx.job.run();
@@ -1258,17 +1234,18 @@ pub const EditorView = struct {
         const ctx = cast.userData(ParseCtx, user);
         defer {
             ctx.job.destroy();
-            ctx.at.destroy();
             std.heap.c_allocator.destroy(ctx);
         }
-        const r = ctx.at.resolve() orelse return 0;
-        const hl = r.tab.hl orelse return 0;
+        const file = openfile.find(ctx.file) orelse return 0;
+        const hl = file.hl orelse return 0;
         const ran = ctx.job.new != null;
-        if (!hl.finish(ctx.job, &r.tab.doc) and ran) r.view.scheduleParse(r.tab);
-        if (r.tab == r.view.active) {
-            r.view.syncFolds(r.tab);
-            editoroutline.refresh(r.view, r.tab, false);
-            r.view.queueRender();
+        const current = hl.finish(ctx.job, &file.doc);
+        for (file.tabs()) |t| {
+            if (t != t.view.active) continue;
+            if (!current and ran) t.view.scheduleParse(t);
+            t.view.syncFolds(t);
+            editoroutline.refresh(t.view, t, false);
+            t.view.queueRender();
         }
         return 0; // G_SOURCE_REMOVE
     }
@@ -1305,7 +1282,7 @@ pub const EditorView = struct {
     }
 
     fn hlGen(tab: *ETab) u64 {
-        return if (tab.hl) |h| h.gen else 0;
+        return if (tab.file.hl) |h| h.gen else 0;
     }
 
     /// Gutter width for this tab, with the SAME flags the render pass
@@ -1333,23 +1310,23 @@ pub const EditorView = struct {
     /// The foldable region headed by `line`: from the tree when one is
     /// current, from indentation otherwise.
     fn foldRegionAtLine(self: *EditorView, tab: *ETab, line: usize) ?structure.FoldRegion {
-        if (tab.hl) |hl| {
-            if (!hl.isStale(&tab.doc)) return hl.foldRegionAtLine(&tab.doc, line) catch null;
+        if (tab.file.hl) |hl| {
+            if (!hl.isStale(tab.doc)) return hl.foldRegionAtLine(tab.doc, line) catch null;
             return null;
         }
         if (!self.fold_indent_fallback) return null;
-        return tab.language.foldRegionAtLine(&tab.doc, line);
+        return tab.file.language.foldRegionAtLine(tab.doc, line);
     }
 
     /// The innermost region CONTAINING `offset` whose header is another
     /// line — "fold the block I am inside".
     fn foldRegionEnclosing(self: *EditorView, tab: *ETab, offset: usize) ?structure.FoldRegion {
-        if (tab.hl) |hl| {
-            if (!hl.isStale(&tab.doc)) return hl.foldRegionEnclosing(&tab.doc, offset) catch null;
+        if (tab.file.hl) |hl| {
+            if (!hl.isStale(tab.doc)) return hl.foldRegionEnclosing(tab.doc, offset) catch null;
             return null;
         }
         if (!self.fold_indent_fallback) return null;
-        return tab.language.foldRegionEnclosing(&tab.doc, offset);
+        return tab.file.language.foldRegionEnclosing(tab.doc, offset);
     }
 
     const FoldCtx = struct {
@@ -1372,14 +1349,14 @@ pub const EditorView = struct {
     fn syncFolds(self: *EditorView, tab: *ETab) void {
         if (tab.folds.isEmpty()) return;
         var gen: u64 = 0;
-        if (tab.hl) |hl| {
-            if (hl.isStale(&tab.doc)) return;
+        if (tab.file.hl) |hl| {
+            if (hl.isStale(tab.doc)) return;
             gen = hl.gen;
         }
         if (tab.folds_valid and tab.folds_rev == tab.doc.revision and tab.folds_gen == gen) return;
         const before = self.foldSignature(tab);
         var ctx = FoldCtx{ .view = self, .tab = tab };
-        tab.folds.resolve(&tab.doc, .{ .ctx = &ctx, .at_line = FoldCtx.atLine }) catch {};
+        tab.folds.resolve(tab.doc, .{ .ctx = &ctx, .at_line = FoldCtx.atLine }) catch {};
         tab.folds_rev = tab.doc.revision;
         tab.folds_gen = gen;
         tab.folds_valid = true;
@@ -1448,15 +1425,15 @@ pub const EditorView = struct {
 
         var regions: []structure.FoldRegion = &.{};
         var owned = false;
-        if (tab.hl) |hl| {
-            if (!hl.isStale(&tab.doc)) {
-                if (hl.foldRegionsIn(self.allocator, &tab.doc, b0, b1)) |r| {
+        if (tab.file.hl) |hl| {
+            if (!hl.isStale(tab.doc)) {
+                if (hl.foldRegionsIn(self.allocator, tab.doc, b0, b1)) |r| {
                     regions = r;
                     owned = true;
                 } else |_| {}
             }
         } else if (self.fold_indent_fallback) {
-            if (tab.language.foldRegions(self.allocator, &tab.doc, from, to)) |r| {
+            if (tab.file.language.foldRegions(self.allocator, tab.doc, from, to)) |r| {
                 regions = r;
                 owned = true;
             } else |_| {}
@@ -1498,12 +1475,12 @@ pub const EditorView = struct {
             const lh = tab.doc.rope.offsetToLineCol(s.head).line;
             if (tab.folds.isHidden(lh)) {
                 const header = tab.folds.prevVisible(lh);
-                s.head = vm.lineBoundsAt(&tab.doc, tab.doc.rope.lineToOffset(header)).end;
+                s.head = vm.lineBoundsAt(tab.doc, tab.doc.rope.lineToOffset(header)).end;
             }
             const la = tab.doc.rope.offsetToLineCol(s.anchor).line;
             if (tab.folds.isHidden(la)) {
                 const header = tab.folds.prevVisible(la);
-                s.anchor = vm.lineBoundsAt(&tab.doc, tab.doc.rope.lineToOffset(header)).end;
+                s.anchor = vm.lineBoundsAt(tab.doc, tab.doc.rope.lineToOffset(header)).end;
             }
         }
         tab.sels.normalize();
@@ -1525,7 +1502,7 @@ pub const EditorView = struct {
     }
 
     fn applyFold(self: *EditorView, tab: *ETab, region: structure.FoldRegion) void {
-        const anchor = structure.firstNonBlankOffset(&tab.doc, region.start_line);
+        const anchor = structure.firstNonBlankOffset(tab.doc, region.start_line);
         tab.folds.fold(anchor, region) catch return;
         tab.folds_valid = true;
         tab.folds_rev = tab.doc.revision;
@@ -1577,14 +1554,14 @@ pub const EditorView = struct {
         if (n == 0) return;
         var regions: []structure.FoldRegion = &.{};
         var owned = false;
-        if (tab.hl) |hl| {
-            if (!(hl.parseFor(&tab.doc, PARSE_PATIENCE_NS) catch false)) return self.setStatusText("Still reading the file.");
-            if (hl.foldRegionsIn(self.allocator, &tab.doc, 0, tab.doc.rope.len())) |r| {
+        if (tab.file.hl) |hl| {
+            if (!(hl.parseFor(tab.doc, PARSE_PATIENCE_NS) catch false)) return self.setStatusText("Still reading the file.");
+            if (hl.foldRegionsIn(self.allocator, tab.doc, 0, tab.doc.rope.len())) |r| {
                 regions = r;
                 owned = true;
             } else |_| {}
         } else if (self.fold_indent_fallback) {
-            if (tab.language.foldRegions(self.allocator, &tab.doc, 0, n - 1)) |r| {
+            if (tab.file.language.foldRegions(self.allocator, tab.doc, 0, n - 1)) |r| {
                 regions = r;
                 owned = true;
             } else |_| {}
@@ -1592,7 +1569,7 @@ pub const EditorView = struct {
         defer if (owned) self.allocator.free(regions);
         if (regions.len == 0) return;
         for (regions) |r| {
-            tab.folds.fold(structure.firstNonBlankOffset(&tab.doc, r.start_line), r) catch break;
+            tab.folds.fold(structure.firstNonBlankOffset(tab.doc, r.start_line), r) catch break;
         }
         tab.folds_valid = true;
         tab.folds_rev = tab.doc.revision;
@@ -1616,10 +1593,10 @@ pub const EditorView = struct {
     /// comments instead (editor/lexical.zig).
     pub fn bracketPairAt(self: *EditorView, tab: *ETab, offset: usize) ?structure.BracketPair {
         _ = self;
-        if (tab.hl) |hl| {
-            if (!hl.isStale(&tab.doc)) return hl.bracketAt(&tab.doc, offset) catch null;
+        if (tab.file.hl) |hl| {
+            if (!hl.isStale(tab.doc)) return hl.bracketAt(tab.doc, offset) catch null;
         }
-        return tab.language.matchBracket(&tab.doc, offset);
+        return tab.file.language.matchBracket(tab.doc, offset);
     }
 
     fn ensureBrackets(self: *EditorView, tab: *ETab) void {
@@ -1670,16 +1647,16 @@ pub const EditorView = struct {
     /// node, remembering the previous set so `shrinkSelection` retraces
     /// it exactly.
     pub fn expandSelection(self: *EditorView, tab: *ETab) void {
-        const hl = tab.hl orelse {
+        const hl = tab.file.hl orelse {
             self.setStatus("No syntax tree for this file.");
             return;
         };
-        if (!(hl.parseFor(&tab.doc, PARSE_PATIENCE_NS) catch return)) return;
+        if (!(hl.parseFor(tab.doc, PARSE_PATIENCE_NS) catch return)) return;
         tab.sel_stack.syncRevision(tab.doc.revision);
         tab.sel_stack.push(&tab.sels) catch return;
         var any = false;
         for (tab.sels.sels.items) |*s| {
-            const r = (hl.expandRange(&tab.doc, s.start(), s.end()) catch null) orelse continue;
+            const r = (hl.expandRange(tab.doc, s.start(), s.end()) catch null) orelse continue;
             const reversed = s.anchor > s.head;
             s.anchor = if (reversed) r.end else r.start;
             s.head = if (reversed) r.start else r.end;
@@ -1877,7 +1854,7 @@ pub const EditorView = struct {
             // so load it.
             if (front) |tab| self.showTab(tab);
             if (placeholder) |ph| {
-                if (!ph.isDirty() and ph.spec == null and self.tabs.items.len > 1)
+                if (!ph.isDirty() and ph.file.spec == null and self.tabs.items.len > 1)
                     self.closeTabForce(ph);
             }
         }
@@ -2220,7 +2197,7 @@ pub const EditorView = struct {
     pub fn dirtyCount(self: *EditorView) usize {
         var n: usize = 0;
         for (self.tabs.items) |t| {
-            if (t.isDirty()) n += 1;
+            if (t.isDirty() and t.speaks()) n += 1;
         }
         return n;
     }
@@ -2449,14 +2426,6 @@ pub const EditorView = struct {
         return null;
     }
 
-    pub fn findTabByGen(self: *EditorView, gen: u64) ?*ETab {
-        if (gen == 0) return null;
-        for (self.tabs.items) |t| {
-            if (t.io_gen == gen) return t;
-        }
-        return null;
-    }
-
     /// New tab, shown at once; with a spec, its load starts immediately.
     pub fn newTab(self: *EditorView, spec: ?[]const u8) ?*ETab {
         const tab = self.addTab(spec) orelse return null;
@@ -2467,46 +2436,42 @@ pub const EditorView = struct {
     /// A tab in the strip and nothing more: ninety of them cost as much as
     /// their labels. The caller shows one tab afterwards.
     pub fn addTab(self: *EditorView, spec: ?[]const u8) ?*ETab {
-        const tab = self.allocator.create(ETab) catch return null;
-        const page = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
-        tab.* = .{
-            .view = self,
-            .id = next_doc_tab_id,
-            .page = page.?,
-            .handle = undefined,
-            .doc = Document.initEmpty(self.allocator),
-            .sels = SelectionSet.initSingle(self.allocator, Selection.caret(0)) catch {
-                self.allocator.destroy(tab);
-                return null;
-            },
-            .layout = Layout.init(self.allocator, &self.book),
-            .rows = RowIndex.init(self.allocator),
-            .folds = structure.FoldState.init(self.allocator),
-            .sel_stack = structure.SelectionStack.init(self.allocator),
-            .git = gitdiff.Marks.init(self.allocator),
-            .outline = outline_mod.Outline.init(self.allocator),
-            .language = doclang.DocLang.init(self.allocator),
-            .unloaded = true,
-            .loading = true,
+        const file = OpenFile.create(self.allocator, spec) catch return null;
+        file.language.setConfig(self.insert_spaces, self.tab_width);
+        return self.addViewOf(file);
+    }
+
+    /// Another view of `file`, not shown yet, for a half that has none; null when there is room for no more.
+    pub fn openView(self: *EditorView, file: *OpenFile, cursor: ?usize, top_line: ?usize) ?*ETab {
+        if (file.n == openfile.MAX_VIEWS) return null;
+        const tab = self.addViewOf(file) orelse return null;
+        tab.want_cursor = cursor;
+        tab.want_top_line = top_line;
+        return tab;
+    }
+
+    /// `addTab` for a document that exists: a new one, or one another half shows.
+    fn addViewOf(self: *EditorView, file: *OpenFile) ?*ETab {
+        const tab = self.allocator.create(ETab) catch return file.abandon();
+        tab.* = ETab.init(self, file) catch {
+            self.allocator.destroy(tab);
+            return file.abandon();
         };
-        tab.doc.frozen = true;
-        self.installDocObservers(tab);
-        tab.language.setConfig(self.insert_spaces, self.tab_width);
-        tab.layout.tab_cols = tab.language.indent.tab_width;
+        file.join(tab);
+        tab.layout.tab_cols = file.language.indent.tab_width;
         tab.layout.wrap_words = self.wrap_words;
-        next_doc_tab_id += 1;
-        if (spec) |s| tab.spec = self.allocator.dupe(u8, s) catch null;
-        const handle = self.tabhost.addPage(page.?, tab.title()) orelse {
+        tab.page = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0).?;
+        tab.handle = self.tabhost.addPage(tab.page, tab.title()) orelse {
             tab.destroy();
             return null;
         };
-        tab.handle = handle;
-        editortabs.addTip(handle);
+        editortabs.addTip(tab.handle);
         self.tabs.append(self.allocator, tab) catch {
-            self.tabhost.removePage(page.?);
+            self.tabhost.removePage(tab.page);
             tab.destroy();
             return null;
         };
+        tab.handle.setDirty(tab.isDirty());
         return tab;
     }
 
@@ -2520,17 +2485,71 @@ pub const EditorView = struct {
     /// Start what a tab that was only listed put off: its load, its
     /// language server and its project. Does nothing the second time.
     pub fn wake(self: *EditorView, tab: *ETab) void {
-        if (!tab.unloaded) return;
-        tab.unloaded = false;
-        tab.loading = false;
-        tab.doc.frozen = false;
+        if (!tab.asleep) return;
+        tab.asleep = false;
+        const file = tab.file;
         self.applyWrapWidth(tab);
         tab.layout.theme = self.theme;
-        self.ensureHighlighter(tab);
-        if (tab.spec != null) editorio.startLoad(self, tab);
+        if (file.unloaded) {
+            file.unloaded = false;
+            file.loading = false;
+            file.doc.frozen = false;
+            self.ensureHighlighter(tab);
+            if (file.spec != null) editorio.startLoad(self, tab);
+        } else {
+            tab.layout.hl = file.hl;
+            self.syncWrap(tab);
+        }
         self.attachLsp(tab);
+        // The rest comes with the text.
+        if (file.loading) {
+            editorproj.resolveProject(self, tab);
+            return self.refresh(tab);
+        }
+        self.textIsThere(tab);
+        self.settleIn(tab);
+    }
+
+    /// The text of `tab` is a new one: lay it out from the start, with the caret where it was wanted.
+    pub fn textIsThere(self: *EditorView, tab: *ETab) void {
+        tab.layout.invalidateAll();
+        tab.rows_lines = 0;
+        tab.anchor = .{};
+        tab.scroll_x = 0;
+        tab.max_width = 0;
+        self.applyWrapWidth(tab);
+        const caret = @min(tab.want_cursor orelse 0, tab.doc.rope.len());
+        tab.want_cursor = null;
+        tab.sels.keepPrimaryOnly();
+        tab.sels.sels.items[0] = Selection.caret(caret);
+    }
+
+    /// `textIsThere`, continued once the language server has the text too: the place it was opened for, and all
+    /// that is worked out from the text.
+    pub fn settleIn(self: *EditorView, tab: *ETab) void {
+        var top_line = tab.want_top_line;
+        tab.want_top_line = null;
+        if (tab.want_pos) |p| {
+            tab.want_pos = null;
+            top_line = null;
+            self.applyWantPos(tab, p);
+        }
+        // The document is new: its project may be too, and the gutter marks
+        // anchored into the old byte space are gone.
+        tab.git.clear();
+        tab.outline.clear();
+        tab.outline_rev = 0;
         editorproj.resolveProject(self, tab);
+        editorproj.refreshGit(self, tab);
+        editoroutline.refresh(self, tab, true);
         self.refresh(tab);
+        if (top_line) |top| {
+            // Restored scroll: a LINE, so it survives a different pane width
+            // and wrap setting. Applied only when nothing else claimed the
+            // viewport, and after `refresh`, which moves it to the caret.
+            const lines = tab.doc.rope.lineCount();
+            tab.anchor = .{ .line = @min(top, lines -| 1), .row = 0, .offset = 0 };
+        }
     }
 
     /// Open (or focus) `spec`; `cursor` restores after the load.
@@ -2553,7 +2572,7 @@ pub const EditorView = struct {
         if (tab.view == self) self.dropBlank(before);
     }
 
-    /// The tab of `spec`, added UNLOADED (see `ETab.unloaded`) when there is
+    /// The tab of `spec`, added UNLOADED (see `OpenFile.unloaded`) when there is
     /// none, with the session state a layout restore carries. An ALREADY
     /// OPEN spec is answered, never opened twice, which is what keeps a
     /// crash-recovered buffer (opened first, from `attach`) and the restored
@@ -2567,7 +2586,11 @@ pub const EditorView = struct {
         project_root: []const u8,
     ) ?*ETab {
         if (self.tabForSpec(spec)) |t| return t;
-        const tab = self.addTab(spec) orelse return null;
+        // Open in another half: another view of it, never another copy.
+        const tab = if (self.openTabOf(spec)) |t|
+            self.openView(t.file, cursor, top_line) orelse return null
+        else
+            self.addTab(spec) orelse return null;
         tab.want_cursor = cursor;
         tab.want_top_line = top_line;
         if (project_root.len > 0)
@@ -2578,7 +2601,7 @@ pub const EditorView = struct {
     /// `openSpecRestored` for a session: the tab, which keeps its place whatever becomes of the file.
     pub fn openRestored(self: *EditorView, spec: []const u8, cursor: usize, top_line: usize, project_root: []const u8) ?*ETab {
         const tab = self.openSpecRestored(spec, cursor, if (top_line > 0) top_line else null, project_root) orelse return null;
-        tab.restored = true;
+        tab.file.restored = true;
         return tab;
     }
 
@@ -2672,17 +2695,18 @@ pub const EditorView = struct {
         var n: usize = 0;
         var oldest: ?*ETab = null;
         for (self.tabs.items) |t| {
-            const hl = t.hl orelse continue;
+            const hl = t.file.hl orelse continue;
             if (!hl.hasTree()) continue;
             n += 1;
+            if (t.file.onScreen()) continue;
             if (oldest == null or t.shown_at < oldest.?.shown_at) oldest = t;
         }
-        if (n > KEEP_TREES) oldest.?.hl.?.rest();
+        if (n > KEEP_TREES) if (oldest) |t| t.file.hl.?.rest();
     }
 
-    /// Close with the dirty confirmation.
+    /// Close with the dirty confirmation. Nothing is lost while another half still shows the document.
     pub fn requestCloseTab(self: *EditorView, tab: *ETab) void {
-        if (!tab.isDirty()) {
+        if (!tab.isDirty() or tab.file.isShared()) {
             self.closeTabForce(tab);
             return;
         }
@@ -2721,7 +2745,7 @@ pub const EditorView = struct {
     /// Remember a closing tab in the closed-document ring. Runs while
     /// the tab is still intact; skips Untitled buffers (no spec).
     fn stashClosedDoc(self: *EditorView, tab: *ETab) void {
-        const spec = tab.spec orelse return;
+        const spec = tab.file.spec orelse return;
         const spec_copy = self.allocator.dupe(u8, spec) catch return;
         var root_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
         const root: []const u8 = if (tab.project) |p|
@@ -2767,7 +2791,22 @@ pub const EditorView = struct {
 
     // ---- two halves ---------------------------------------------------
     //
-    // A document is open in ONE half: opening it from the other goes there.
+    // A window opens a document once (`OpenFile`). Opening it again goes to
+    // a view of it that is there; `showBeside` is how another half gets one.
+
+    /// Show the document of `of`, a tab of another half, in this one too, at the same place.
+    pub fn showBeside(self: *EditorView, of: *ETab) ?*ETab {
+        const before = self.active;
+        const tab = of.file.tabIn(self) orelse blk: {
+            const t = self.openView(of.file, of.restCaret(), of.restTopLine()) orelse return null;
+            t.wrap = of.wrap;
+            t.wrap_chosen = of.wrap_chosen;
+            break :blk t;
+        };
+        self.showTab(tab);
+        self.dropBlank(before);
+        return tab;
+    }
 
     /// The tab of `spec` in this window, in whichever half.
     pub fn openTabOf(self: *EditorView, spec: []const u8) ?*ETab {
@@ -2788,34 +2827,23 @@ pub const EditorView = struct {
     /// The empty note a window or a half starts with makes room for the first document opened from it.
     fn dropBlank(self: *EditorView, tab_or_null: ?*ETab) void {
         const tab = tab_or_null orelse return;
-        if (tab.spec != null or tab.isDirty() or tab.doc.rope.len() > 0 or tab == self.active) return;
+        if (tab.file.spec != null or tab.isDirty() or tab.doc.rope.len() > 0 or tab == self.active) return;
         self.closeTabForce(tab);
     }
 
-    /// Take `tab` off this editor as it is, for `takeIn` of another one. False while a save is under way, whose
-    /// answer would find nobody. Shows no other tab in its place (`showLast`).
-    pub fn letGo(self: *EditorView, tab: *ETab) bool {
-        if (tab.saving_state != null) return false;
-        if (tab.io_gen != 0) {
-            tab.io_gen = 0;
-            if (tab.keep_active) {
-                // A reload of a text that is there: the next look at the disk asks again.
-                tab.loading = false;
-                tab.keep_active = false;
-            } else {
-                // The other editor starts the load anew when it shows the tab.
-                tab.unloaded = true;
-            }
-        }
+    /// Take `tab` off this editor as it is, for `takeIn` of another one. A load or a save under way goes on. The
+    /// document leaves this window as a whole: another half loses its view of it. Shows no other tab in its place
+    /// (`showLast`).
+    pub fn letGo(self: *EditorView, tab: *ETab) void {
+        if (tab.file.twin(tab)) |t| t.view.close(t, true);
         self.failDeferredEdits(tab.id, "the document moved to the other half");
         if (self.lsp) |m| m.detachTab(tab);
         for (self.tabs.items, 0..) |t, i| if (t == tab) {
             _ = self.tabs.orderedRemove(i);
             break;
         };
-        // Everything below names this editor: its font, its accessible canvas, its projects.
-        self.dropHighlighter(tab);
-        tab.doc.clearObservers();
+        // Everything below names this editor: its font, its projects.
+        dropHighlighter(tab);
         tab.clearMatches();
         var root_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
         if (tab.project) |p| if (tab.restored_project == null) {
@@ -2830,7 +2858,6 @@ pub const EditorView = struct {
         self.tabhost.removePage(tab.page);
         self.updateStatus();
         self.queueRender();
-        return true;
     }
 
     /// With nothing in front, the document used last comes there.
@@ -2862,7 +2889,8 @@ pub const EditorView = struct {
 
         tab.layout.deinit();
         tab.layout = Layout.init(self.allocator, &self.book);
-        tab.layout.tab_cols = tab.language.indent.tab_width;
+        tab.mini.restart();
+        tab.layout.tab_cols = tab.file.language.indent.tab_width;
         tab.layout.wrap_words = self.wrap_words;
         tab.layout.theme = self.theme;
         tab.rows_lines = 0;
@@ -2871,8 +2899,7 @@ pub const EditorView = struct {
         tab.fm_valid = false;
         tab.br_valid = false;
         tab.outline_rev = 0;
-        self.installDocObservers(tab);
-        if (!tab.unloaded) {
+        if (!tab.asleep) {
             self.applyWrapWidth(tab);
             self.ensureHighlighter(tab);
             self.attachLsp(tab);
@@ -2894,12 +2921,15 @@ pub const EditorView = struct {
         _ = c.gtk_widget_grab_focus(@ptrCast(self.area));
     }
 
-    /// Move a document between two editors of this program and show it there.
+    /// Move a document between two editors of this program and show it there. When it is there already, the view
+    /// of it here goes.
     pub fn moveTab(from: *EditorView, tab: *ETab, to: *EditorView, index: usize) bool {
-        if (!from.letGo(tab)) {
-            from.setStatusText("This document is being saved. Try again in a moment.");
-            return false;
+        if (tab.file.tabIn(to)) |t| {
+            to.showTab(t);
+            from.closeTabForce(tab);
+            return true;
         }
+        from.letGo(tab);
         from.showLast();
         if (!to.takeIn(tab, index)) return false;
         to.showTab(tab);
@@ -2918,10 +2948,15 @@ pub const EditorView = struct {
         return 1;
     }
 
+    /// Close `tab` without a question. The document closes with the last view of it.
     pub fn closeTabForce(self: *EditorView, tab: *ETab) void {
+        self.close(tab, true);
+    }
+
+    /// `show_next`: when it was in front, the one used last before it comes there.
+    pub fn close(self: *EditorView, tab: *ETab, show_next: bool) void {
         // Undo-close needs the spec + caret before anything is freed.
-        self.stashClosedDoc(tab);
-        tab.io_gen = 0; // orphan any in-flight IO
+        if (!tab.file.isShared()) self.stashClosedDoc(tab);
         // Edits parked for a load that will now never land are reported,
         // never silently dropped.
         self.failDeferredEdits(tab.id, "the document closed");
@@ -2937,7 +2972,7 @@ pub const EditorView = struct {
         if (self.active == tab) {
             self.active = null;
             // Back to where the user came from, before the row loses this one.
-            if (!self.widgets_dead) if (editortabs.lastUsed(self, tab)) |t| self.showTab(t);
+            if (!self.widgets_dead and show_next) if (editortabs.lastUsed(self, tab)) |t| self.showTab(t);
         }
         if (!self.widgets_dead) self.tabhost.removePage(tab.page);
         tab.destroy();
@@ -2978,42 +3013,44 @@ pub const EditorView = struct {
         m.attachTab(tab);
     }
 
-    /// The observers every document of a tab carries: the fold/git/outline
-    /// anchors and the accessibility change log. A load or a recovery
-    /// REPLACES the document, which drops them, so both come back here.
-    fn installDocObservers(self: *EditorView, tab: *ETab) void {
-        tab.doc.addObserver(.{ .ctx = tab, .before_apply = ETab.observeEdits });
-        tab.doc.addObserver(self.a11y_src.editObserver());
-        tab.mini.restart();
-    }
-
-    /// Swap in a new Document (a first load, a recovered buffer).
-    /// Everything anchored into the old byte space dies with it; the
-    /// language server is told by the caller, which knows why.
+    /// Swap in a new text (a first load, a recovered buffer), in every
+    /// view of the document. Everything anchored into the old byte space
+    /// dies with it; the language server is told by the caller, which
+    /// knows why.
     pub fn replaceDocument(self: *EditorView, tab: *ETab, new_doc: Document) void {
-        tab.doc.deinit();
-        tab.doc = new_doc;
-        tab.folds.clear();
-        tab.folds_epoch += 1;
-        tab.folds_valid = false;
-        tab.fm_valid = false;
-        tab.br_valid = false;
-        tab.sel_stack.clear();
-        self.installDocObservers(tab);
+        const file = tab.file;
+        file.doc.deinit();
+        file.doc = new_doc;
+        file.observe();
+        for (file.tabs()) |t| {
+            t.folds.clear();
+            t.folds_epoch += 1;
+            t.folds_valid = false;
+            t.fm_valid = false;
+            t.br_valid = false;
+            t.sel_stack.clear();
+            t.mini.restart();
+        }
         // A new text: re-detect the language (a shebang may only be
         // visible now) and re-attach the highlighter's observer.
         self.ensureHighlighter(tab);
+    }
+
+    /// The language server hears that the text of `tab` is another one now, or is looked for.
+    pub fn serveNewText(self: *EditorView, tab: *ETab) void {
+        if (self.lsp) |m| m.onDocumentReplaced(tab) else self.attachLsp(tab);
+        for (tab.file.tabs()) |t| if (!t.asleep and t.lsp == null) t.view.attachLsp(t);
     }
 
     /// Park a cross-file change for `tab`, which must be LOADING: it is
     /// applied when that load lands or reported when it cannot.
     pub fn deferEdit(self: *EditorView, tab: *ETab, kind: deferred.Kind, payload: []const u8) !void {
         self.wake(tab);
-        try self.deferred.push(self.allocator, kind, tab.spec orelse "", payload, tab.id, tab.io_gen);
+        try self.deferred.push(self.allocator, kind, tab.file.spec orelse "", payload, tab.id, tab.file.io_gen);
     }
 
     /// A load settled: apply what was waiting for it. EVERY path that
-    /// clears `ETab.loading` reaches this or `failDeferredEdits`.
+    /// clears `OpenFile.loading` reaches this or `failDeferredEdits`.
     pub fn deliverDeferredEdits(self: *EditorView, tab: *ETab, load_gen: u64) void {
         var taken = self.deferred.take(self.allocator, tab.id, load_gen);
         defer taken.deinit(self.allocator);
@@ -3074,7 +3111,7 @@ pub const EditorView = struct {
     /// tells "rewrite the file" from "edit the buffer".
     pub fn tabForSpec(self: *EditorView, spec: []const u8) ?*ETab {
         for (self.tabs.items) |t| {
-            const ts = t.spec orelse continue;
+            const ts = t.file.spec orelse continue;
             if (specEql(ts, spec)) return t;
         }
         return null;
@@ -3119,14 +3156,14 @@ pub const EditorView = struct {
     /// load lands.
     pub fn openSpecAt(self: *EditorView, spec: []const u8, place: Place) void {
         for (self.tabs.items) |t| {
-            const ts = t.spec orelse continue;
+            const ts = t.file.spec orelse continue;
             // specEql, not an exact compare: `local:/x` and `/x` name
             // one document, and answering a mismatch here would open a
             // SECOND tab for it — two Documents and two DocSyncs issuing
             // didOpen/didChange for one URI, which desyncs the server.
             if (!specEql(ts, spec)) continue;
             self.showTab(t);
-            if (t.loading) t.want_pos = place else self.applyWantPos(t, place);
+            if (t.file.loading) t.want_pos = place else self.applyWantPos(t, place);
             return;
         }
         if (self.openTabOf(spec)) |t| {
@@ -3413,7 +3450,7 @@ pub const EditorView = struct {
         };
         var frame = editor_pass.Frame{
             .layout = &tab.layout,
-            .doc = &tab.doc,
+            .doc = tab.doc,
             .sels = &tab.sels,
             .colors = self.colors,
             .view = view,
@@ -3429,7 +3466,7 @@ pub const EditorView = struct {
             // Only when this tab is actually highlighted: with no
             // highlighter every glyph's kind is `.none`, and paying the
             // theme lookup to arrive back at `colors.text` is noise.
-            .theme = if (tab.hl != null) self.theme else null,
+            .theme = if (tab.file.hl != null) self.theme else null,
         };
         if (self.preeditLine()) |pl| {
             frame.preedit = .{
@@ -3506,14 +3543,14 @@ pub const EditorView = struct {
         // The rows are cut anew: stay with the words at the top, not with
         // the number of their row.
         const top: ?usize = if (self.atlas == null or tab.anchor.row == 0) null else blk: {
-            const ll = tab.layout.line(&tab.doc, @min(tab.anchor.line, tab.doc.rope.lineCount() - 1)) catch break :blk null;
+            const ll = tab.layout.line(tab.doc, @min(tab.anchor.line, tab.doc.rope.lineCount() - 1)) catch break :blk null;
             break :blk Layout.xToByte(ll, tab.anchor.row, 0);
         };
         tab.layout.setWrapWidth(want);
         tab.rows_lines = 0;
         if (tab.wrap) tab.scroll_x = 0;
         if (top) |byte| {
-            if (tab.layout.line(&tab.doc, tab.anchor.line)) |ll| {
+            if (tab.layout.line(tab.doc, tab.anchor.line)) |ll| {
                 tab.anchor.row = Layout.caretPos(ll, byte).row;
             } else |_| {}
         }
@@ -3525,7 +3562,7 @@ pub const EditorView = struct {
     fn syncWrap(self: *EditorView, tab: *ETab) void {
         if (tab.wrap_chosen) return;
         const want = switch (self.soft_wrap) {
-            .prose => syntax.Lang.isProse(tab.language.lang),
+            .prose => syntax.Lang.isProse(tab.file.language.lang),
             .always => true,
             .never => false,
         };
@@ -3588,7 +3625,7 @@ pub const EditorView = struct {
     /// Wrapped rows of `line`, laying it out only when wrap is on.
     fn rowsOfLine(self: *EditorView, tab: *ETab, line: usize) u32 {
         if (tab.layout.wrap_width == null or self.atlas == null) return 1;
-        const ll = tab.layout.line(&tab.doc, line) catch return tab.rows.rowsOf(line);
+        const ll = tab.layout.line(tab.doc, line) catch return tab.rows.rowsOf(line);
         const n: u32 = @intCast(ll.rows.len);
         tab.rows.note(line, n);
         return n;
@@ -3705,7 +3742,7 @@ pub const EditorView = struct {
         const gutter = self.gutterWidthOf(tab);
         const text_x0 = gutter + 8 - tab.scroll_x;
         const hit = self.locateY(tab, y) orelse return 0;
-        const ll = tab.layout.line(&tab.doc, hit.line) catch
+        const ll = tab.layout.line(tab.doc, hit.line) catch
             return tab.doc.rope.lineToOffset(hit.line);
         return ll.byte_start + Layout.xToByte(ll, hit.row, x - text_x0);
     }
@@ -3722,7 +3759,7 @@ pub const EditorView = struct {
         if (li >= n_lines) li = tab.folds.prevVisible(n_lines - 1);
         var top: f32 = -tab.anchor.offset - @as(f32, @floatFromInt(tab.anchor.row)) * line_h;
         while (true) {
-            const ll = tab.layout.line(&tab.doc, li) catch return .{ .line = li, .row = 0 };
+            const ll = tab.layout.line(tab.doc, li) catch return .{ .line = li, .row = 0 };
             const bottom = top + @as(f32, @floatFromInt(ll.rows.len)) * line_h;
             const next = tab.folds.nextVisible(li + 1);
             if (y < bottom or next >= n_lines) {
@@ -3740,9 +3777,9 @@ pub const EditorView = struct {
 
     /// Visual row of the primary caret within its line, plus its x.
     fn caretVisual(self: *EditorView, tab: *ETab, offset: usize) struct { line: usize, row: u32, x: f32 } {
-        const lb = vm.lineBoundsAt(&tab.doc, offset);
+        const lb = vm.lineBoundsAt(tab.doc, offset);
         if (self.atlas != null) {
-            if (tab.layout.line(&tab.doc, lb.line)) |ll| {
+            if (tab.layout.line(tab.doc, lb.line)) |ll| {
                 tab.rows.note(lb.line, @intCast(ll.rows.len));
                 const cp = Layout.caretPos(ll, offset - lb.start);
                 return .{ .line = lb.line, .row = cp.row, .x = cp.x };
@@ -3983,7 +4020,7 @@ pub const EditorView = struct {
         self.preedit_doc = doc;
         doc = undefined;
         self.preedit_layout = Layout.init(self.allocator, &self.book);
-        self.preedit_layout.?.tab_cols = if (self.active) |t| t.language.indent.tab_width else self.tab_width;
+        self.preedit_layout.?.tab_cols = if (self.active) |t| t.file.language.indent.tab_width else self.tab_width;
         var byte: usize = 0;
         var seen: usize = 0;
         while (byte < span.len and seen < cursor_chars) : (seen += 1) {
@@ -4085,6 +4122,36 @@ pub const EditorView = struct {
         editorjournal.arm(self);
         editoroutline.onDocumentChanged(self, tab);
         self.refresh(tab);
+        tab.file.tellOthers(tab);
+    }
+
+    /// Another half changed what `tab` shows too: the text, its name, whether it is saved. The carets and the place
+    /// on screen went along already (`ETab.observeEdits`), and nothing here moves them.
+    pub fn follow(self: *EditorView, tab: *ETab) void {
+        if (self.widgets_dead) return;
+        const front = tab == self.active;
+        if (tab.followed != tab.doc.revision) {
+            tab.followed = tab.doc.revision;
+            self.scheduleParse(tab);
+            self.syncFolds(tab);
+            if (front and self.find_open) editorfind.onEdited(self, tab) else editorfind.forget(self, tab);
+            if (self.lsp) |m| m.onEdited(tab);
+            editorjournal.arm(self);
+        }
+        self.showName(tab);
+        if (!front) return;
+        editoroutline.onDocumentChanged(self, tab);
+        self.clampAnchor(tab, self.viewportHeightPx());
+        editorio.updateBanner(self);
+        self.updateStatus();
+        self.queueRender();
+    }
+
+    fn showName(self: *EditorView, tab: *ETab) void {
+        if (tab.file.spec == null) tab.file.note.follow(tab);
+        tab.handle.setTitle(tab.title());
+        tab.handle.setDirty(tab.isDirty());
+        if (tab == self.active) self.applyPaneFaceTitle();
     }
 
     // ---- shared post-edit refresh ------------------------------------
@@ -4106,10 +4173,7 @@ pub const EditorView = struct {
 
     pub fn refresh(self: *EditorView, tab: *ETab) void {
         if (self.widgets_dead) return;
-        if (tab.spec == null) tab.note.follow(tab);
-        tab.handle.setTitle(tab.title());
-        tab.handle.setDirty(tab.isDirty());
-        if (tab == self.active) self.applyPaneFaceTitle();
+        self.showName(tab);
         self.noteActivity();
         self.ensureCaretVisible(tab);
         self.updateStatus();
@@ -4124,8 +4188,8 @@ pub const EditorView = struct {
         const self: *EditorView = @ptrCast(@alignCast(ctx));
         if (self.widgets_dead) return null;
         const tab = self.active orelse return null;
-        if (tab.loading) return null;
-        return .{ .doc = &tab.doc, .sels = &tab.sels };
+        if (tab.file.loading) return null;
+        return .{ .doc = tab.doc, .sels = &tab.sels };
     }
 
     /// Keep the canvas's accessible label on the active document's file
@@ -4157,11 +4221,11 @@ pub const EditorView = struct {
         if (self.on_changed) |cb| cb(self.changed_ctx orelse undefined);
         editorpath.update(self);
         const note = self.statusNote() orelse "";
-        const shown = if (self.active) |t| (if (t.loading) null else t) else null;
+        const shown = if (self.active) |t| (if (t.file.loading) null else t) else null;
         editorstatus.update(self, shown);
         const tab = self.active orelse return self.paintStatus("", "", note);
         var buf: [520:0]u8 = undefined;
-        if (tab.loading) return self.paintStatus("Loading…", "Loading…", note);
+        if (tab.file.loading) return self.paintStatus("Loading…", "Loading…", note);
         const lc = tab.doc.rope.offsetToLineCol(tab.sels.primary().head);
         const carets = tab.sels.count();
         const wrap_note: []const u8 = if (tab.wrap) "  —  Wrap" else "";
@@ -4291,7 +4355,7 @@ pub const EditorView = struct {
 
     pub fn saveTabAs(self: *EditorView, tab: *ETab) void {
         self.wake(tab);
-        if (tab.io_gen != 0 or tab.loading) {
+        if (tab.file.io_gen != 0 or tab.file.loading) {
             self.setStatus("Wait for the current load or save to finish.");
             return;
         }
@@ -4419,7 +4483,7 @@ pub const EditorView = struct {
     // ---- editing entry points ----------------------------------------
 
     fn insertText(self: *EditorView, tab: *ETab, text: []const u8) void {
-        vm.insertText(self.allocator, &tab.doc, &tab.sels, text) catch return;
+        vm.insertText(self.allocator, tab.doc, &tab.sels, text) catch return;
         tab.goal_x = null;
         self.afterDocEdit(tab);
     }
@@ -4439,7 +4503,7 @@ pub const EditorView = struct {
         // commits go straight through.
         if (self.auto_close and text.len == 1) {
             const gate: ecmd.Gate = .{ .ctx = @ptrCast(tab), .is_code = &gateIsCode, .around = if (editormarkdown.isMarkdown(tab)) "*_" else "" };
-            switch (ecmd.autoClose(self.allocator, &tab.doc, &tab.sels, text[0], gate) catch .not_handled) {
+            switch (ecmd.autoClose(self.allocator, tab.doc, &tab.sels, text[0], gate) catch .not_handled) {
                 .not_handled => {},
                 .typed_over => {
                     tab.goal_x = null;
@@ -4459,7 +4523,7 @@ pub const EditorView = struct {
     }
 
     fn copySelection(self: *EditorView, tab: *ETab) void {
-        const text = vm.selectedText(self.allocator, &tab.doc, &tab.sels) catch return;
+        const text = vm.selectedText(self.allocator, tab.doc, &tab.sels) catch return;
         defer self.allocator.free(text);
         if (text.len == 0) return;
         clipboard.copyText(self.allocator, @ptrCast(self.area), text);
@@ -4472,7 +4536,7 @@ pub const EditorView = struct {
         }
         if (!any) return;
         self.copySelection(tab);
-        vm.insertText(self.allocator, &tab.doc, &tab.sels, "") catch return;
+        vm.insertText(self.allocator, tab.doc, &tab.sels, "") catch return;
         self.afterDocEdit(tab);
     }
 
@@ -4548,7 +4612,7 @@ pub const EditorView = struct {
             var head: usize = undefined;
             if (self.stepVisualRow(tab, .{ .line = cv.line, .row = cv.row }, delta)) |tp| {
                 const tstart = tab.doc.rope.lineToOffset(tp.line);
-                if (tab.layout.line(&tab.doc, tp.line)) |tll| {
+                if (tab.layout.line(tab.doc, tp.line)) |tll| {
                     head = tll.byte_start + Layout.xToByte(tll, tp.row, use_x);
                 } else |_| {
                     head = tstart;
@@ -4571,14 +4635,14 @@ pub const EditorView = struct {
     /// (`vm.edgeTarget`).
     fn moveRowEdge(self: *EditorView, tab: *ETab, to_end: bool, extend: bool) void {
         if (tab.layout.wrap_width == null or self.atlas == null) {
-            vm.moveLineEdge(&tab.doc, &tab.sels, to_end, extend);
+            vm.moveLineEdge(tab.doc, &tab.sels, to_end, extend);
             return;
         }
         for (tab.sels.sels.items) |*s| {
             const cv = self.caretVisual(tab, s.head);
-            const ll = tab.layout.line(&tab.doc, cv.line) catch continue;
+            const ll = tab.layout.line(tab.doc, cv.line) catch continue;
             const span = Layout.rowSpan(ll, cv.row);
-            const head = vm.edgeTarget(&tab.doc, s.head, .{ .start = ll.byte_start + span.start, .end = ll.byte_start + span.end }, to_end);
+            const head = vm.edgeTarget(tab.doc, s.head, .{ .start = ll.byte_start + span.start, .end = ll.byte_start + span.end }, to_end);
             s.head = head;
             if (!extend) s.anchor = head;
         }
@@ -4706,13 +4770,13 @@ pub const EditorView = struct {
         const a = self.allocator;
         switch (keyval) {
             c.GDK_KEY_Left, c.GDK_KEY_KP_Left => {
-                vm.moveHorizontal(a, &tab.doc, &tab.sels, -1, shift, ctrl);
+                vm.moveHorizontal(a, tab.doc, &tab.sels, -1, shift, ctrl);
                 tab.goal_x = null;
                 self.afterMove(tab);
                 return true;
             },
             c.GDK_KEY_Right, c.GDK_KEY_KP_Right => {
-                vm.moveHorizontal(a, &tab.doc, &tab.sels, 1, shift, ctrl);
+                vm.moveHorizontal(a, tab.doc, &tab.sels, 1, shift, ctrl);
                 tab.goal_x = null;
                 self.afterMove(tab);
                 return true;
@@ -4728,13 +4792,13 @@ pub const EditorView = struct {
                 return true;
             },
             c.GDK_KEY_Home, c.GDK_KEY_KP_Home => {
-                if (ctrl) vm.moveDocEdge(&tab.doc, &tab.sels, false, shift) else self.moveRowEdge(tab, false, shift);
+                if (ctrl) vm.moveDocEdge(tab.doc, &tab.sels, false, shift) else self.moveRowEdge(tab, false, shift);
                 tab.goal_x = null;
                 self.afterMove(tab);
                 return true;
             },
             c.GDK_KEY_End, c.GDK_KEY_KP_End => {
-                if (ctrl) vm.moveDocEdge(&tab.doc, &tab.sels, true, shift) else self.moveRowEdge(tab, true, shift);
+                if (ctrl) vm.moveDocEdge(tab.doc, &tab.sels, true, shift) else self.moveRowEdge(tab, true, shift);
                 tab.goal_x = null;
                 self.afterMove(tab);
                 return true;
@@ -4751,26 +4815,26 @@ pub const EditorView = struct {
                 if (!ctrl) {
                     // Pair delete, then indent-stop retreat; both are
                     // one transaction and decline cleanly.
-                    if (self.auto_close and (ecmd.backspacePair(a, &tab.doc, &tab.sels) catch false)) {
+                    if (self.auto_close and (ecmd.backspacePair(a, tab.doc, &tab.sels) catch false)) {
                         tab.goal_x = null;
                         self.afterDocEdit(tab);
                         return true;
                     }
                     if (self.smart_backspace and
-                        (ecmd.smartBackspace(a, &tab.doc, &tab.sels, tab.language.indent.size) catch false))
+                        (ecmd.smartBackspace(a, tab.doc, &tab.sels, tab.file.language.indent.size) catch false))
                     {
                         tab.goal_x = null;
                         self.afterDocEdit(tab);
                         return true;
                     }
                 }
-                vm.deleteBackward(a, &tab.doc, &tab.sels, ctrl) catch {};
+                vm.deleteBackward(a, tab.doc, &tab.sels, ctrl) catch {};
                 tab.goal_x = null;
                 self.afterDocEdit(tab);
                 return true;
             },
             c.GDK_KEY_Delete, c.GDK_KEY_KP_Delete => {
-                vm.deleteForward(a, &tab.doc, &tab.sels, ctrl) catch {};
+                vm.deleteForward(a, tab.doc, &tab.sels, ctrl) catch {};
                 tab.goal_x = null;
                 self.afterDocEdit(tab);
                 return true;
@@ -4778,13 +4842,13 @@ pub const EditorView = struct {
             c.GDK_KEY_Return, c.GDK_KEY_KP_Enter => {
                 if (editormarkdown.enter(self, tab, shift)) return true;
                 if (self.auto_indent) {
-                    ecmd.newlineAutoIndent(a, &tab.doc, &tab.sels, .{
-                        .width = tab.language.indent.size,
-                        .spaces = tab.language.indent.useSpaces(),
+                    ecmd.newlineAutoIndent(a, tab.doc, &tab.sels, .{
+                        .width = tab.file.language.indent.size,
+                        .spaces = tab.file.language.indent.useSpaces(),
                         .auto_indent = true,
                     }) catch {};
                 } else {
-                    vm.insertNewlineIndent(a, &tab.doc, &tab.sels) catch {};
+                    vm.insertNewlineIndent(a, tab.doc, &tab.sels) catch {};
                 }
                 tab.goal_x = null;
                 self.afterDocEdit(tab);
@@ -4795,7 +4859,7 @@ pub const EditorView = struct {
                 const back = shift or keyval == c.GDK_KEY_ISO_Left_Tab;
                 if (editormarkdown.nest(self, tab, !back)) return true;
                 if (back) {
-                    ecmd.dedentLines(a, &tab.doc, &tab.sels, tab.language.indent.size) catch {};
+                    ecmd.dedentLines(a, tab.doc, &tab.sels, tab.file.language.indent.size) catch {};
                     self.afterDocEdit(tab);
                     return true;
                 }
@@ -4807,9 +4871,9 @@ pub const EditorView = struct {
                     if (!s.isCaret()) any_range = true;
                 }
                 if (any_range) {
-                    ecmd.indentLines(a, &tab.doc, &tab.sels, tab.language.indent.size, tab.language.indent.useSpaces()) catch {};
+                    ecmd.indentLines(a, tab.doc, &tab.sels, tab.file.language.indent.size, tab.file.language.indent.useSpaces()) catch {};
                 } else {
-                    vm.insertTabStop(a, &tab.doc, &tab.sels, tab.language.indent.size, tab.language.indent.useSpaces()) catch {};
+                    vm.insertTabStop(a, tab.doc, &tab.sels, tab.file.language.indent.size, tab.file.language.indent.useSpaces()) catch {};
                 }
                 tab.goal_x = null;
                 self.afterDocEdit(tab);
@@ -4861,17 +4925,17 @@ pub const EditorView = struct {
         const a = self.allocator;
         switch (cmd) {
             .duplicate_line_up, .duplicate_line_down => {
-                ecmd.duplicate(a, &tab.doc, &tab.sels, cmd == .duplicate_line_down) catch return;
+                ecmd.duplicate(a, tab.doc, &tab.sels, cmd == .duplicate_line_down) catch return;
                 tab.goal_x = null;
                 self.afterDocEdit(tab);
             },
             .move_line_up, .move_line_down => {
-                ecmd.moveLines(a, &tab.doc, &tab.sels, cmd == .move_line_down) catch return;
+                ecmd.moveLines(a, tab.doc, &tab.sels, cmd == .move_line_down) catch return;
                 tab.goal_x = null;
                 self.afterDocEdit(tab);
             },
             .join_lines => {
-                ecmd.joinLines(a, &tab.doc, &tab.sels) catch return;
+                ecmd.joinLines(a, tab.doc, &tab.sels) catch return;
                 tab.goal_x = null;
                 self.afterDocEdit(tab);
             },
@@ -4884,7 +4948,7 @@ pub const EditorView = struct {
                     self.setStatus("Select the lines to sort.");
                     return;
                 }
-                ecmd.sortLines(a, &tab.doc, &tab.sels) catch return;
+                ecmd.sortLines(a, tab.doc, &tab.sels) catch return;
                 self.afterDocEdit(tab);
             },
             .toggle_comment => {
@@ -4895,20 +4959,20 @@ pub const EditorView = struct {
                         return;
                     },
                 };
-                _ = ecmd.toggleComment(a, &tab.doc, &tab.sels, tokens) catch return;
+                _ = ecmd.toggleComment(a, tab.doc, &tab.sels, tokens) catch return;
                 tab.goal_x = null;
                 self.afterDocEdit(tab);
             },
             .indent => {
-                ecmd.indentLines(a, &tab.doc, &tab.sels, tab.language.indent.size, tab.language.indent.useSpaces()) catch return;
+                ecmd.indentLines(a, tab.doc, &tab.sels, tab.file.language.indent.size, tab.file.language.indent.useSpaces()) catch return;
                 self.afterDocEdit(tab);
             },
             .dedent => {
-                ecmd.dedentLines(a, &tab.doc, &tab.sels, tab.language.indent.size) catch return;
+                ecmd.dedentLines(a, tab.doc, &tab.sels, tab.file.language.indent.size) catch return;
                 self.afterDocEdit(tab);
             },
             .trim_trailing_ws => {
-                ecmd.trimTrailingWhitespace(a, &tab.doc, &tab.sels) catch return;
+                ecmd.trimTrailingWhitespace(a, tab.doc, &tab.sels) catch return;
                 self.afterDocEdit(tab);
             },
             .upper_case, .lower_case, .title_case => {
@@ -4917,7 +4981,7 @@ pub const EditorView = struct {
                     .lower_case => .lower,
                     else => .title,
                 };
-                ecmd.changeCase(a, &tab.doc, &tab.sels, mode) catch return;
+                ecmd.changeCase(a, tab.doc, &tab.sels, mode) catch return;
                 self.afterDocEdit(tab);
             },
             .bold => editormarkdown.toggleMark(self, tab, .strong),
@@ -4925,17 +4989,17 @@ pub const EditorView = struct {
             .open_link => if (!editormarkdown.openLink(self, tab, tab.sels.primary().head)) self.setStatus("There is no link at the caret."),
             .goto_line => self.promptGotoLine(),
             .select_next_occurrence => {
-                const found = ecmd.selectNextOccurrence(a, &tab.doc, &tab.sels) catch false;
+                const found = ecmd.selectNextOccurrence(a, tab.doc, &tab.sels) catch false;
                 self.afterMove(tab);
                 if (!found) self.setStatus("No further occurrence.");
             },
             .skip_occurrence => {
-                const found = ecmd.skipOccurrence(a, &tab.doc, &tab.sels) catch false;
+                const found = ecmd.skipOccurrence(a, tab.doc, &tab.sels) catch false;
                 self.afterMove(tab);
                 if (!found) self.setStatus("No further occurrence.");
             },
             .select_all_occurrences => {
-                const n = ecmd.selectAllOccurrences(a, &tab.doc, &tab.sels) catch 0;
+                const n = ecmd.selectAllOccurrences(a, tab.doc, &tab.sels) catch 0;
                 self.afterMove(tab);
                 if (n > 0) {
                     var buf: [48]u8 = undefined;
@@ -4945,16 +5009,16 @@ pub const EditorView = struct {
                 }
             },
             .add_caret_above, .add_caret_below => {
-                ecmd.addCaretVertical(a, &tab.doc, &tab.sels, cmd == .add_caret_below) catch return;
+                ecmd.addCaretVertical(a, tab.doc, &tab.sels, cmd == .add_caret_below) catch return;
                 self.afterMove(tab);
             },
             .split_selection_lines => {
-                ecmd.splitSelectionIntoLines(a, &tab.doc, &tab.sels) catch return;
+                ecmd.splitSelectionIntoLines(a, tab.doc, &tab.sels) catch return;
                 self.afterMove(tab);
             },
             .select_all => {
                 // Without a jump to the end, where the caret is now.
-                vm.selectAll(&tab.doc, &tab.sels);
+                vm.selectAll(tab.doc, &tab.sels);
                 tab.goal_x = null;
                 self.updateStatus();
                 self.queueRender();
@@ -4967,11 +5031,11 @@ pub const EditorView = struct {
             .cut => self.cutSelection(tab),
             .paste => self.pasteClipboard(),
             .undo => {
-                vm.undo(a, &tab.doc, &tab.sels) catch {};
+                vm.undo(a, tab.doc, &tab.sels) catch {};
                 self.afterDocEdit(tab);
             },
             .redo => {
-                vm.redo(a, &tab.doc, &tab.sels) catch {};
+                vm.redo(a, tab.doc, &tab.sels) catch {};
                 self.afterDocEdit(tab);
             },
             .find => editorfind.open(self, false),
@@ -4983,7 +5047,7 @@ pub const EditorView = struct {
             .save_all => self.saveAll(),
             .open_file => self.openPicker(),
             .close_tab => self.requestCloseTab(tab),
-            .split_right, .split_down, .move_to_other_half, .other_half, .close_half => {
+            .split_right, .split_down, .move_to_other_half, .show_in_both_halves, .other_half, .close_half => {
                 if (self.on_half) |cb| return cb(self.changed_ctx orelse return, self, cmd);
                 if (cmd == .split_right) if (self.pane) |p| if (p.input_ctx) |ictx| {
                     _ = input.runAction(ictx, .new_editor_split);
@@ -5029,7 +5093,7 @@ pub const EditorView = struct {
         var untitled: usize = 0;
         for (self.tabs.items) |t| {
             if (!t.isDirty()) continue;
-            if (t.spec == null) {
+            if (t.file.spec == null) {
                 untitled += 1;
                 continue;
             }
@@ -5049,9 +5113,9 @@ pub const EditorView = struct {
     /// the language's lexical rules answer (plain text gates nothing).
     fn gateIsCode(ctx: ?*anyopaque, offset: usize) bool {
         const tab = cast.userData(ETab, ctx);
-        const hl = tab.hl orelse return tab.language.isCodeAt(&tab.doc, offset);
-        if (hl.isStale(&tab.doc)) return tab.language.isCodeAt(&tab.doc, offset);
-        const kind = hl.kindAt(&tab.doc, offset) catch return true;
+        const hl = tab.file.hl orelse return tab.file.language.isCodeAt(tab.doc, offset);
+        if (hl.isStale(tab.doc)) return tab.file.language.isCodeAt(tab.doc, offset);
+        const kind = hl.kindAt(tab.doc, offset) catch return true;
         return switch (kind) {
             .string, .comment, .escape => false,
             else => true,
@@ -5170,7 +5234,7 @@ pub const EditorView = struct {
             if (!s.isCaret()) has_selection = true;
         }
         const lsp_on = tab.lsp != null and self.lsp != null;
-        const has_comment = tab.language.commentTokens() != null;
+        const has_comment = tab.file.language.commentTokens() != null;
         setActionEnabled(group, "cut", has_selection);
         setActionEnabled(group, "copy", has_selection);
         setActionEnabled(group, "sort", has_selection);
@@ -5216,7 +5280,7 @@ pub const EditorView = struct {
     pub fn gutterLineAt(self: *EditorView, x: f64, y: f64) ?usize {
         if (self.widgets_dead) return null;
         const tab = self.active orelse return null;
-        if (tab.loading) return null;
+        if (tab.file.loading) return null;
         const gw = self.gutterWidthOf(tab);
         if (gw <= 0) return null;
         const scale: f32 = @floatFromInt(c.gtk_widget_get_scale_factor(@ptrCast(self.area)));
@@ -5279,7 +5343,7 @@ pub const EditorView = struct {
             .select_line => {
                 const at = tab.doc.rope.lineToOffset(@min(line, tab.doc.rope.lineCount() -| 1));
                 tab.sels.keepPrimaryOnly();
-                tab.sels.sels.items[0] = vm.lineRangeAt(&tab.doc, at);
+                tab.sels.sels.items[0] = vm.lineRangeAt(tab.doc, at);
                 tab.goal_x = null;
                 self.afterMove(tab);
             },
@@ -5350,12 +5414,12 @@ pub const EditorView = struct {
         }
         self.block_anchor = null;
         if (n_press >= 3) {
-            const sel = vm.lineRangeAt(&tab.doc, pos);
+            const sel = vm.lineRangeAt(tab.doc, pos);
             tab.sels.keepPrimaryOnly();
             tab.sels.sels.items[0] = sel;
             self.drag_anchor = sel.anchor;
         } else if (n_press == 2) {
-            const sel = vm.wordRangeAt(self.allocator, &tab.doc, pos);
+            const sel = vm.wordRangeAt(self.allocator, tab.doc, pos);
             tab.sels.keepPrimaryOnly();
             tab.sels.sels.items[0] = sel;
             self.drag_anchor = sel.anchor;
@@ -5400,7 +5464,7 @@ pub const EditorView = struct {
             const pos = self.hitTest(btab, x, y);
             const lc = btab.doc.rope.offsetToLineCol(pos);
             const col = pos - btab.doc.rope.lineToOffset(lc.line);
-            ecmd.blockSelection(self.allocator, &btab.doc, &btab.sels, ba.line, ba.col, lc.line, col) catch return;
+            ecmd.blockSelection(self.allocator, btab.doc, &btab.sels, ba.line, ba.col, lc.line, col) catch return;
             self.updateStatus();
             self.queueRender();
             return;
@@ -5461,7 +5525,7 @@ pub const EditorView = struct {
         var active_idx: u64 = 0;
         var i: u64 = 0;
         for (self.tabs.items) |t| {
-            if (t.spec == null) continue;
+            if (t.file.spec == null) continue;
             if (t == self.active) active_idx = i;
             try files.append(arena, try fileState(t, arena));
             i += 1;
@@ -5492,16 +5556,16 @@ pub const EditorView = struct {
         var it = std.mem.tokenizeScalar(u8, chords, ' ');
         while (it.next()) |chord| {
             if (std.mem.eql(u8, chord, "enter")) {
-                vm.insertNewlineIndent(self.allocator, &tab.doc, &tab.sels) catch return false;
+                vm.insertNewlineIndent(self.allocator, tab.doc, &tab.sels) catch return false;
                 self.afterDocEdit(tab);
             } else if (std.mem.eql(u8, chord, "tab")) {
-                vm.insertTabStop(self.allocator, &tab.doc, &tab.sels, tab.language.indent.size, tab.language.indent.useSpaces()) catch return false;
+                vm.insertTabStop(self.allocator, tab.doc, &tab.sels, tab.file.language.indent.size, tab.file.language.indent.useSpaces()) catch return false;
                 self.afterDocEdit(tab);
             } else if (std.mem.eql(u8, chord, "backspace")) {
-                vm.deleteBackward(self.allocator, &tab.doc, &tab.sels, false) catch return false;
+                vm.deleteBackward(self.allocator, tab.doc, &tab.sels, false) catch return false;
                 self.afterDocEdit(tab);
             } else if (std.mem.eql(u8, chord, "delete")) {
-                vm.deleteForward(self.allocator, &tab.doc, &tab.sels, false) catch return false;
+                vm.deleteForward(self.allocator, tab.doc, &tab.sels, false) catch return false;
                 self.afterDocEdit(tab);
             } else if (std.mem.eql(u8, chord, "escape")) {
                 vm.collapseToPrimary(&tab.sels);
@@ -5509,18 +5573,18 @@ pub const EditorView = struct {
             } else if (std.mem.eql(u8, chord, "ctrl+s")) {
                 self.saveTab(tab);
             } else if (std.mem.eql(u8, chord, "ctrl+z")) {
-                vm.undo(self.allocator, &tab.doc, &tab.sels) catch {};
+                vm.undo(self.allocator, tab.doc, &tab.sels) catch {};
                 self.afterDocEdit(tab);
             } else if (std.mem.eql(u8, chord, "ctrl+y")) {
-                vm.redo(self.allocator, &tab.doc, &tab.sels) catch {};
+                vm.redo(self.allocator, tab.doc, &tab.sels) catch {};
                 self.afterDocEdit(tab);
             } else if (std.mem.eql(u8, chord, "alt+z")) {
                 self.toggleWrap(tab);
             } else if (std.mem.eql(u8, chord, "ctrl+home")) {
-                vm.moveDocEdge(&tab.doc, &tab.sels, false, false);
+                vm.moveDocEdge(tab.doc, &tab.sels, false, false);
                 self.afterMove(tab);
             } else if (std.mem.eql(u8, chord, "ctrl+end")) {
-                vm.moveDocEdge(&tab.doc, &tab.sels, true, false);
+                vm.moveDocEdge(tab.doc, &tab.sels, true, false);
                 self.afterMove(tab);
             } else {
                 return false;

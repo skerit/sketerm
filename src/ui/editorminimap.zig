@@ -167,7 +167,7 @@ fn keyOf(view: *EditorView, tab: *ETab) Key {
     return .{
         .tab = tab.id,
         .revision = tab.doc.revision,
-        .colours = if (tab.hl) |h| h.gen else 0,
+        .colours = if (tab.file.hl) |h| h.gen else 0,
         .theme = @intFromPtr(view.theme),
         .matches = @intFromPtr(tab.matches.ptr),
         .match_count = tab.matches.len,
@@ -230,7 +230,7 @@ fn onWork(user: ?*anyopaque) callconv(.c) c.gboolean {
     const w = s.widget orelse return 0;
     const tab = view.active orelse return 0;
     // Out of memory: an older picture, and the next change tries again.
-    const more = tab.mini.step(&tab.doc, tab.hl, tab.layout.tab_cols, SLICE_US) catch false;
+    const more = tab.mini.step(tab.doc, tab.file.hl, tab.layout.tab_cols, SLICE_US) catch false;
     if (s.stale or tab.mini.changed) draw(view, tab) catch {};
     c.gtk_widget_queue_draw(w);
     if (more) schedule(view, SLICE_EVERY_MS);
@@ -331,7 +331,7 @@ fn paintMarks(view: *EditorView, tab: *ETab, pixels: []minimap.Pixel) void {
             self.list.clearRetainingCapacity();
         }
     };
-    const put = Put{ .map = &tab.mini, .doc = &tab.doc, .pixels = pixels, .rows = rows, .least = least, .list = &marks };
+    const put = Put{ .map = &tab.mini, .doc = tab.doc, .pixels = pixels, .rows = rows, .least = least, .list = &marks };
 
     if (view.git_gutter) for (tab.git.list.items) |m| put.add(m.anchor, m.anchor, colors.gitColor(m.kind), true);
     const every = tab.matches.len / MAX_MARKS + 1;

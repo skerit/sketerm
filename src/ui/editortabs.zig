@@ -50,7 +50,7 @@ pub const NoteName = struct {
 pub fn nameOf(ctx: ?*anyopaque, page: *c.GtkWidget) tabnames.Name {
     const view = cast.userData(EditorView, ctx);
     for (view.tabs.items) |t| if (t.page == page) {
-        const spec = t.spec orelse return .{ .text = t.title() };
+        const spec = t.file.spec orelse return .{ .text = t.title() };
         return .{ .text = t.title(), .folder = std.fs.path.dirname(paths.parseSpec(spec).path) orelse "" };
     };
     return .{ .text = "" };
@@ -58,7 +58,7 @@ pub fn nameOf(ctx: ?*anyopaque, page: *c.GtkWidget) tabnames.Name {
 
 /// Where a document is, for a tooltip or a list: its folder with the home as ~, and the computer when not this one.
 pub fn placeOf(buf: []u8, tab: *const ETab, whole: bool) []const u8 {
-    const spec = tab.spec orelse return "Not saved to a file";
+    const spec = tab.file.spec orelse return "Not saved to a file";
     const loc = paths.parseSpec(spec);
     const path = if (whole) loc.path else std.fs.path.dirname(loc.path) orelse loc.path;
     var short_buf: [4096]u8 = undefined;
@@ -86,7 +86,7 @@ fn onTip(_: *c.GtkWidget, _: c_int, _: c_int, _: c.gboolean, tip: *c.GtkTooltip,
     var z: [4600:0]u8 = undefined;
     const text = std.fmt.bufPrintSentinel(&z, "{s}{s}", .{
         placeOf(&buf, tab, true),
-        if (tab.spec != null and tab.isDirty()) "\nNot saved yet" else "",
+        if (tab.file.spec != null and tab.isDirty()) "\nNot saved yet" else "",
     }, 0) catch return 0;
     c.gtk_tooltip_set_text(tip, text.ptr);
     return 1;
@@ -316,7 +316,8 @@ const List = struct {
         defer tabs.deinit(a);
         for (views[0..view.siblings(&views)]) |v| tabs.appendSlice(a, v.tabs.items) catch return;
         std.mem.sort(*ETab, tabs.items, {}, usedLater);
-        for (tabs.items) |t| self.addRow(t);
+        // Of a document both halves show, the tab in this one.
+        for (tabs.items) |t| if (t.view == view or t.file.tabIn(view) == null) self.addRow(t);
     }
 
     fn addRow(self: *List, tab: *ETab) void {

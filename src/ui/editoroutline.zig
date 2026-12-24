@@ -108,14 +108,14 @@ pub fn refresh(view: *EditorView, tab: *ETab, force: bool) void {
 /// at the same revision: the server's answer is the better one.
 fn fillFromTree(view: *EditorView, tab: *ETab) void {
     _ = view;
-    const hl = tab.hl orelse {
+    const hl = tab.file.hl orelse {
         if (tab.outline.source != .lsp) tab.outline.clear();
         tab.outline_rev = tab.doc.revision;
         return;
     };
-    const lang = tab.hl_lang orelse return;
+    const lang = tab.file.hl_lang orelse return;
     if (tab.outline.source == .lsp and tab.outline_rev == tab.doc.revision) return;
-    outline_mod.fromTree(&tab.outline, hl, &tab.doc, lang) catch |err| {
+    outline_mod.fromTree(&tab.outline, hl, tab.doc, lang) catch |err| {
         // Stale is normal (a debounced re-parse has not landed): keep
         // what we have rather than blanking the panel for one frame.
         if (err == syntax.Error.Stale) return;
@@ -149,7 +149,7 @@ pub fn fillFromLsp(
     enc: lsp_pos.Encoding,
     reply_revision: u64,
 ) void {
-    lsp_symbols.fromLsp(&tab.outline, &tab.doc, result, enc, reply_revision) catch |err| {
+    lsp_symbols.fromLsp(&tab.outline, tab.doc, result, enc, reply_revision) catch |err| {
         if (err == error.Stale) {
             // The tree answer already on screen stays; the fresh
             // request is the one that will replace it.

@@ -84,7 +84,7 @@ pub const Keeper = struct {
             },
         }
         if (editorjournal.claimKept(self.win.view)) |tab| {
-            if (opened == 0) self.win.view.showTab(tab);
+            if (opened == 0) self.win.view.goTo(tab);
             opened += 1;
         }
         self.arm();
@@ -214,7 +214,7 @@ pub const Keeper = struct {
     fn onOtherClosed(_: ?*anyopaque) callconv(.c) c.gboolean {
         const win = owner orelse return 0;
         const tab = editorjournal.claimKept(win.view) orelse return 0;
-        win.view.showTab(tab);
+        win.view.goTo(tab);
         win.view.setStatusText("Unsaved text of the window that closed is here now.");
         return 0;
     }
@@ -224,7 +224,7 @@ pub const Keeper = struct {
 pub fn storeAll(view: *EditorView) usize {
     var failed: usize = 0;
     for (view.tabs.items) |t| {
-        if (!t.isDirty()) continue;
+        if (!t.isDirty() or !t.speaks()) continue;
         editorjournal.store(t) catch |err| {
             std.debug.print("sketerm: unsaved text of {s} not kept: {s}\n", .{ t.title(), @errorName(err) });
             failed += 1;
@@ -234,13 +234,13 @@ pub fn storeAll(view: *EditorView) usize {
 }
 
 /// What the session remembers of `view`: every document, notes without a file by their text. A note without
-/// text is left out.
+/// text is left out. A document both halves show is in both, by the same name.
 pub fn halfState(view: *EditorView, arena: std.mem.Allocator) !model.PaneState {
     var files: std.ArrayList(model.FileState) = .empty;
     var active: u64 = 0;
     for (view.tabs.items) |t| {
         const key: []const u8 = if (t.isDirty()) editorjournal.keyOf(t) orelse "" else "";
-        if (t.spec == null and key.len == 0) continue;
+        if (t.file.spec == null and key.len == 0) continue;
         if (t == view.active) active = files.items.len;
         var file = try editorview.fileState(t, arena);
         file.text = try arena.dupe(u8, key);
@@ -265,7 +265,7 @@ pub fn openHalf(view: *EditorView, half: model.PaneState, opened: *std.ArrayList
 fn openFile(view: *EditorView, f: model.FileState) ?*ETab {
     if (f.text.len > 0) {
         if (editorjournal.takeBack(view, f.text)) |tab| {
-            tab.restored = true;
+            tab.file.restored = true;
             tab.anchor = .{ .line = @min(@as(usize, @intCast(f.top_line)), tab.doc.rope.lineCount() -| 1) };
             return tab;
         }

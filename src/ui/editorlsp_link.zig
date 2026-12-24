@@ -80,12 +80,12 @@ pub const RemoteLink = struct {
         pub fn dropUnboundSave(self: Pending) void {
             const tab = self.resolve() orelse return;
             const st = tab.lsp orelse return;
-            if (st.conn == null) st.clearPendingSave();
+            if (st.conn == null) st.talk.clearPendingSave();
         }
     };
 
     fn ownsHost(self: *const RemoteLink, tab: *const ETab) bool {
-        const loc = paths.parseSpec(tab.spec orelse return false);
+        const loc = paths.parseSpec(tab.file.spec orelse return false);
         return std.mem.eql(u8, self.host, loc.host orelse return false);
     }
 
@@ -268,9 +268,9 @@ pub const RemoteLink = struct {
     pub fn sendOpen(self: *RemoteLink, conf: *const Config, tab: *ETab) void {
         if (self.state != .up or !self.ownsHost(tab)) return;
         const a = registry.alloc;
-        const spec = tab.spec orelse return;
+        const spec = tab.file.spec orelse return;
         const loc = paths.parseSpec(spec);
-        const lang = tab.language.lspId();
+        const lang = tab.file.language.lspId();
         if (lang.len == 0) return;
         const candidates = conf.lspServerCandidates(lang, a) catch return;
         defer a.free(candidates);
@@ -393,18 +393,14 @@ test "editorlsp link: Save As admits the new open before the old reply and rejec
     defer view.tabs.deinit(a);
     var mgr = Manager{ .view = &view, .alloc = a };
     registry.register(&mgr);
-    var tab: ETab = undefined;
-    tab.id = 12;
-    tab.lsp = null;
-    tab.lsp_epoch = 0;
-    tab.spec = @constCast("box:/old/a.zig");
-    tab.language = .init(a);
-    defer tab.language.deinit();
-    tab.language.lang = .zig;
-    tab.doc = @import("../editor/document.zig").Document.initEmpty(a);
-    defer tab.doc.deinit();
+    var held: @import("editorfile.zig").TestDoc = undefined;
+    try held.init(&view, "");
+    defer held.deinit();
+    const tab = &held.tab;
+    tab.file.spec = @constCast("box:/old/a.zig");
+    tab.file.language.lang = .zig;
     defer if (tab.lsp) |st| st.destroy();
-    try view.tabs.append(a, &tab);
+    try view.tabs.append(a, tab);
     // A dead link suppresses transport writes; the reply dispatcher and
     // binding still run against the actual registry.
     var link = RemoteLink{ .host = @constCast("box"), .state = .dead };
@@ -419,30 +415,29 @@ test "editorlsp link: Save As admits the new open before the old reply and rejec
     };
     defer dest.sess.deinit();
     try registry.conns.append(a, &dest);
-    try t.expectEqual(@as(?u32, 1), link.beginOpen(&tab));
-    mgr.detachTab(&tab);
-    tab.spec = @constCast("box:/new/b.zig");
-    try t.expectEqual(@as(?u32, 2), link.beginOpen(&tab));
-    try t.expect(link.beginOpen(&tab) == null);
+    try t.expectEqual(@as(?u32, 1), link.beginOpen(tab));
+    mgr.detachTab(tab);
+    tab.file.spec = @constCast("box:/new/b.zig");
+    try t.expectEqual(@as(?u32, 2), link.beginOpen(tab));
+    try t.expect(link.beginOpen(tab) == null);
     // The pending open has no TabState yet; the save must still snapshot.
-    tab.save_as_spec = null;
-    const snapshot = editorlsp.saveSnapshot(&tab, a) orelse return error.TestUnexpectedResult;
+    const snapshot = editorlsp.saveSnapshot(tab, a) orelse return error.TestUnexpectedResult;
     defer a.free(snapshot);
-    mgr.onSaved(&tab, snapshot);
-    try t.expect(tab.lsp.?.pending_save != null);
+    mgr.onSaved(tab, snapshot);
+    try t.expect(tab.lsp.?.talk.pending_save != null);
     // Unbound state left by a dropped link counts the same as none at all.
-    tab.lsp.?.clearPendingSave();
-    a.free(editorlsp.saveSnapshot(&tab, a) orelse return error.TestUnexpectedResult);
-    mgr.onSaved(&tab, snapshot);
+    tab.lsp.?.talk.clearPendingSave();
+    a.free(editorlsp.saveSnapshot(tab, a) orelse return error.TestUnexpectedResult);
+    mgr.onSaved(tab, snapshot);
     link.onLspReply("{\"req\":1,\"ok\":true,\"chan\":71,\"name\":\"test\",\"root\":\"/new\"}");
     try t.expect(tab.lsp.?.conn == null);
-    try t.expectEqualStrings(snapshot, tab.lsp.?.pending_save.?);
+    try t.expectEqualStrings(snapshot, tab.lsp.?.talk.pending_save.?);
     link.onLspReply("{\"req\":2,\"ok\":true,\"chan\":72,\"name\":\"test\",\"root\":\"/new\"}");
     try t.expectEqual(&dest, tab.lsp.?.conn.?);
     try t.expectEqualStrings("file:///new/b.zig", tab.lsp.?.sync.uri);
-    try t.expect(!link.hasOpen(&tab));
-    tab.spec = @constCast("elsewhere:/new/b.zig");
-    try t.expect(link.beginOpen(&tab) == null);
+    try t.expect(!link.hasOpen(tab));
+    tab.file.spec = @constCast("elsewhere:/new/b.zig");
+    try t.expect(link.beginOpen(tab) == null);
 }
 
 test "editorlsp link: the redial wait doubles up to its ceiling" {
@@ -488,17 +483,16 @@ test "editorlsp link: a reply whose tab cannot bind retires the unreferenced rem
         defer view.tabs.deinit(t.allocator);
         var mgr = Manager{ .view = &view, .alloc = t.allocator };
         registry.register(&mgr);
-        var tab: ETab = undefined;
-        tab.id = 37;
-        tab.lsp_epoch = 0;
-        tab.spec = @constCast("box:/new.zig");
-        tab.language = .init(t.allocator);
-        defer tab.language.deinit();
-        tab.language.lang = .zig;
-        const st = editorlsp.TabState.create(t.allocator, &tab) orelse return error.OutOfMemory;
+        var held: @import("editorfile.zig").TestDoc = undefined;
+        try held.init(&view, "");
+        defer held.deinit();
+        const tab = &held.tab;
+        tab.file.spec = @constCast("box:/new.zig");
+        tab.file.language.lang = .zig;
+        const st = editorlsp.TabState.create(t.allocator, tab) orelse return error.OutOfMemory;
         defer st.destroy();
         tab.lsp = st;
-        try view.tabs.append(t.allocator, &tab);
+        try view.tabs.append(t.allocator, tab);
         try st.sync.setUri("file:///old.zig");
         var old = Conn{
             .name = @constCast("old"),
@@ -509,12 +503,14 @@ test "editorlsp link: a reply whose tab cannot bind retires the unreferenced rem
         };
         defer old.sess.deinit();
         st.conn = &old;
+        st.talk.conn = &old;
+        st.talk.bound = 1;
         st.sync.open = true;
         // The reply handler and registry lifecycle need no live transport;
         // a dead test link suppresses channel I/O during construction/removal.
         var link = RemoteLink{ .host = @constCast("box"), .state = .dead };
         defer link.pending.deinit(t.allocator);
-        try t.expectEqual(@as(?u32, 1), link.beginOpen(&tab));
+        try t.expectEqual(@as(?u32, 1), link.beginOpen(tab));
         var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
         if (fail_owned_uri) st.sync.alloc = failing.allocator() else mgr.alloc = failing.allocator();
         defer st.sync.alloc = t.allocator;

@@ -132,7 +132,7 @@ pub fn stop(view: *EditorView) void {
 }
 
 fn isProse(tab: *const ETab) bool {
-    return tab.language.lang == null or editormarkdown.isMarkdown(tab);
+    return tab.file.language.lang == null or editormarkdown.isMarkdown(tab);
 }
 
 /// One line and what a dictionary may judge of it; null when it cannot be told yet.
@@ -143,9 +143,9 @@ fn wordsOf(a: std.mem.Allocator, tab: *ETab, line: usize) ?struct { at: usize, w
     if (end == start or end - start > MAX_LINE) return null;
     const text = rope.sliceAlloc(a, start, end) catch return null;
     var kinds: ?[]u8 = null;
-    if (tab.hl) |hl| {
+    if (tab.file.hl) |hl| {
         const k = a.alloc(u8, text.len) catch return null;
-        hl.fillKinds(&tab.doc, start, end, k) catch return null;
+        hl.fillKindsFor(tab.layout.seat, tab.doc, start, end, k) catch return null;
         kinds = k;
     }
     return .{ .at = start, .words = .{ .text = text, .kinds = kinds } };
@@ -275,7 +275,7 @@ fn onChoice(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
         .word => |better| {
             tab.sels.keepPrimaryOnly();
             tab.sels.sels.items[0] = .{ .anchor = range.start, .head = range.end };
-            vm.insertText(view.allocator, &tab.doc, &tab.sels, better) catch return;
+            vm.insertText(view.allocator, tab.doc, &tab.sels, better) catch return;
             view.afterExternalEdit(tab);
         },
     }
