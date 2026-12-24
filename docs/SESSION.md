@@ -24529,3 +24529,14 @@ is `zig fmt`-clean under 0.16.
   Tesseract starts four threads that wait for each other by spinning. It gets one thread now
   (`util/ocr.zig` sets `OMP_THREAD_LIMIT` only while the library loads, or every program started
   later would inherit it) and needs 0.35 s.
+
+## 2026-12-24: tabs in themes with padding
+
+- What a busy or a silent tab paints reaches the border of the tab (`tab_effects.paintArea`); it
+  stopped at the theme's padding. The tab clips it, so it follows round corners.
+- The orange chips ("AI: 1 idle", "View only") are buttons of the class `opaque`, as in
+  libadwaita: the colour is ours, light and edge are the theme's. A theme without that class gets
+  three rules (`adwstyle.zig`), also when the desktop changes its theme meanwhile. The chip after
+  the tabs stands on their strip: `.box` holds both, as in libadwaita's own tab bar.
+- The rigs asked the file manager where a row is before a filter was laid out, clicked where it
+  had been, and called the click lost. A place counts after a drawn frame now.

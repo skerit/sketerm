@@ -14,7 +14,8 @@
 
 const std = @import("std");
 const c = @import("../c.zig").c;
-const profile = @import("../util/profile.zig");
+const env = @import("../util/env.zig");
+const pathz = @import("../util/pathz.zig");
 
 /// The theme libadwaita selects on the display's settings when it loads
 /// its own stylesheet over it.
@@ -109,30 +110,57 @@ pub fn install() void {
     if (installed) return;
     const display = c.gdk_display_get_default() orelse return;
     const settings = c.gtk_settings_get_for_display(display) orelse return;
-    var name: ?[*:0]u8 = null;
-    c.g_object_get(@as(?*anyopaque, @ptrCast(settings)), "gtk-theme-name", &name, @as(?*anyopaque, null));
-    defer if (name) |n| c.g_free(n);
-    if (!missing(if (name) |n| std.mem.span(n) else "")) return;
+    var buf: [256]u8 = undefined;
+    if (!missing(themeName(settings, &buf))) return;
     installed = true;
     // GTK adds the theme itself at SETTINGS, not at THEME.
-    add(display, COLORS, c.GTK_STYLE_PROVIDER_PRIORITY_FALLBACK);
-    add(display, CSS, c.GTK_STYLE_PROVIDER_PRIORITY_SETTINGS + 1);
-    const forced = profile.getenv("GTK_THEME") orelse "";
-    const own = if (name) |n| std.mem.span(n) else "";
-    if (!knowsOpaque(if (forced.len > 0) forced[0 .. std.mem.indexOfScalar(u8, forced, ':') orelse forced.len] else own))
-        add(display, OPAQUE, c.GTK_STYLE_PROVIDER_PRIORITY_SETTINGS + 1);
+    _ = add(display, COLORS, c.GTK_STYLE_PROVIDER_PRIORITY_FALLBACK);
+    _ = add(display, CSS, c.GTK_STYLE_PROVIDER_PRIORITY_SETTINGS + 1);
+    onTheme(settings, null, null);
+    _ = c.g_signal_connect_data(settings, "notify::gtk-theme-name", @ptrCast(&onTheme), null, null, c.G_CONNECT_DEFAULT);
 }
 
-/// `button.opaque` keeps the colour of the program. A theme that has not heard of it paints its key over that.
+/// `OPAQUE` on the display, while its theme needs it.
+var opaque_rules: ?*c.GtkCssProvider = null;
+
+/// A desktop changes its theme while the program runs.
+fn onTheme(settings: ?*c.GtkSettings, _: ?*c.GParamSpec, _: ?*anyopaque) callconv(.c) void {
+    const display = c.gdk_display_get_default() orelse return;
+    var buf: [256]u8 = undefined;
+    // GTK_THEME wins over the setting, and may carry a variant.
+    const forced = env.get("GTK_THEME") orelse "";
+    const theme = if (forced.len > 0) std.mem.sliceTo(forced, ':') else themeName(settings orelse return, &buf);
+    const needed = !knowsOpaque(theme);
+    if (needed == (opaque_rules != null)) return;
+    if (opaque_rules) |rules| {
+        c.gtk_style_context_remove_provider_for_display(display, @ptrCast(@alignCast(rules)));
+        opaque_rules = null;
+    } else opaque_rules = add(display, OPAQUE, c.GTK_STYLE_PROVIDER_PRIORITY_SETTINGS + 1);
+}
+
+fn themeName(settings: *c.GtkSettings, buf: *[256]u8) []const u8 {
+    var name: ?[*:0]u8 = null;
+    c.g_object_get(@as(?*anyopaque, @ptrCast(settings)), "gtk-theme-name", &name, @as(?*anyopaque, null));
+    const own = name orelse return "";
+    defer c.g_free(own);
+    const text = std.mem.span(own);
+    if (text.len > buf.len) return "";
+    @memcpy(buf[0..text.len], text);
+    return buf[0..text.len];
+}
+
+/// `button.opaque` keeps the colour of the program, as in libadwaita. A theme
+/// that has not heard of it paints its own button over that colour.
 const OPAQUE: [:0]const u8 =
     \\button.opaque { background-image: none; }
     \\button.opaque:hover { filter: brightness(1.1); }
     \\button.opaque:active { filter: brightness(0.85); }
 ;
 
+/// Whether the installed theme called `theme` has a rule for such a button.
 fn knowsOpaque(theme: []const u8) bool {
     if (theme.len == 0) return false;
-    const home = profile.getenv("HOME") orelse "";
+    const home = env.get("HOME") orelse "";
     const bases = [_][2][]const u8{ .{ home, "/.themes" }, .{ home, "/.local/share/themes" }, .{ "", "/usr/local/share/themes" }, .{ "", "/usr/share/themes" } };
     var path_buf: [1024]u8 = undefined;
     for (bases) |base| {
@@ -146,11 +174,13 @@ fn knowsOpaque(theme: []const u8) bool {
     return false;
 }
 
-fn add(display: *c.GdkDisplay, css: [:0]const u8, priority: c_uint) void {
-    const provider = c.gtk_css_provider_new();
+/// @return the provider, which the display keeps alive.
+fn add(display: *c.GdkDisplay, css: [:0]const u8, priority: c_uint) ?*c.GtkCssProvider {
+    const provider = c.gtk_css_provider_new() orelse return null;
     defer c.g_object_unref(provider);
     c.gtk_css_provider_load_from_string(provider, css.ptr);
     c.gtk_style_context_add_provider_for_display(display, @ptrCast(@alignCast(provider)), priority);
+    return provider;
 }
 
 fn missing(theme: []const u8) bool {
@@ -171,4 +201,21 @@ test "every rule is closed, so none swallows the next" {
         try std.testing.expect(depth == 0 or depth == 1);
     }
     try std.testing.expectEqual(@as(i32, 0), depth);
+}
+
+test "a theme's own opaque button is found by the name of the theme" {
+    var tmpl = "/tmp/sk-opaque-XXXXXX".*;
+    const home = c.mkdtemp(&tmpl) orelse return error.SkipZigTest;
+    defer pathz.removeTree(std.mem.span(home));
+    var path: [128]u8 = undefined;
+    for ([_][2][]const u8{ .{ "Knows", "button.opaque { background-image: none; }" }, .{ "Older", "button { color: red; }" } }) |theme| {
+        const file = try std.fmt.bufPrintSentinel(&path, "{s}/.themes/{s}/gtk-4.0/gtk.css", .{ home, theme[0] }, 0);
+        try pathz.makeParentDirs(file);
+        try std.testing.expect(c.g_file_set_contents(file.ptr, theme[1].ptr, @intCast(theme[1].len), null) != 0);
+    }
+    var saved: env.Saved = .{};
+    try saved.override("HOME", home);
+    defer saved.restore();
+    try std.testing.expect(knowsOpaque("Knows"));
+    try std.testing.expect(!knowsOpaque("Older") and !knowsOpaque("Not installed") and !knowsOpaque(""));
 }
