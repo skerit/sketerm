@@ -1695,6 +1695,62 @@ fonts, an API), on a machine whose own network must stay out of reach.
   no policy: it always runs in the ordinary browser, unchecked, so do not
   give it an address a stranger typed.
 
+### A page's languages and time zone
+
+`web_open languages:["nl-BE","nl","en"] timezone:"Europe/Brussels" ephemeral:true`
+gives a page the languages and the time zone of a reader there, on a server
+that is itself in English and UTC. Either can be given alone.
+
+- **What agrees.** The `Accept-Language` header of every request
+  (`nl-BE,nl;q=0.9,en;q=0.8`), `navigator.language` (the first) and
+  `navigator.languages`, the locale of `Intl` and of `toLocaleString` (the
+  first), `Intl`'s time zone and the local time of `Date`: in the page, in
+  frames of other sites, and in dedicated, shared and service workers. The
+  engine's own words in a page (a file button, a form's complaint) follow
+  as far as it has them, English otherwise.
+- **How.** An engine has one language and one time zone, taken when its
+  process starts. So these pages get a browser process of their own
+  (`sketerm-webengine --languages ... --timezone ...`). Pages with the same
+  languages, time zone, route, and kind of policy (ordinary, `untrusted`,
+  `public_subresources`) share one within a server. It stops with its last
+  tab, and the next such page starts it again, which costs what the first
+  `web_open` of any browser costs.
+- **`languages`.** One to 8 tags, the most wanted first: `language`,
+  `language-REGION` or `language-Script-REGION` (`nl`, `nl-BE`,
+  `zh-Hant-TW`, `es-419`), in any letter case. Variants and extensions are
+  refused, and so are a tag given twice and codes that were replaced (`iw`,
+  `UK`), with the right one named. A code the engine knows by another name
+  (`nld` for `nl`) is refused once its browser has started. The list is sent
+  as it is given: put `nl` after `nl-BE` yourself when a site may know only
+  the one.
+- **`timezone`.** A name of the IANA database. Chromium calls some zones by
+  an older name, so a page asked to be in `Europe/Kyiv` or `Asia/Kolkata`
+  reads `Europe/Kiev` or `Asia/Calcutta`; the hours are the same.
+- **Identity.** Only `ephemeral:true`. The shared identity and named
+  profiles keep their cookies in one browser that already runs in its own
+  language, so with either the open is refused (`refused`), and nothing is
+  loaded. A page that is given two languages or more keeps its cookies and
+  its cache in a folder of its own inside the browser's (in the runtime
+  directory), because Chromium replaces the list of an in-memory identity by
+  one of its own; no other tab can use it, and it is deleted some seconds
+  after the tab closes. With one language it is in memory as always.
+- **Routes and policies.** `direct`, `tor`, `via:<host>` and `proxy:<url>`,
+  with any `policy`. `on:<host>` is refused, as for every headless view. An
+  untrusted page has no workers, so there only the page and its frames count,
+  and it takes one language: `["nl-BE"]` sends `nl-BE,nl;q=0.9`.
+- **Limits.** At most 8 such browsers run at one time, over all routes; one
+  more is refused (`conflict`) until one of them loses its last tab. Headless
+  on Linux only. A language says nothing about where the traffic comes from:
+  a site that looks at the address needs a `route` there as well.
+  `web_fetch` takes neither option.
+- **What is in force.** Every reply about such a tab carries `page_locale`
+  with `languages` and `timezone` (null for the one not asked for), and
+  `web_tabs` has it per tab.
+- **Fail closed.** `capabilities.web_page_locale` says whether the options
+  exist here. A helper that does not advertise `page-locale` opens nothing
+  (`unavailable`), and one whose engine took another language than it was
+  told serves nothing and says so.
+
 ### Application-owned navigation guards
 
 `web_open policy.navigation_guard` is an immutable, native navigation authority

@@ -2687,6 +2687,17 @@ const WEB_ROUTE_PROXY_CAP =
 /// Tools whose writer echoes the tab (`mcp_web.tabEcho`) without opening
 /// with `WEB_RESULT_HEAD`, plus web_fetch (its tabs' identity): each
 /// declares `persistence` too.
+const TAB_BUDGET_PROP = "\"policy_exhausted\":{";
+const PAGE_LOCALE_PROP =
+    \\"page_locale":{"type":"object","description":"What this tab's browser was started with for its pages (web_open languages, timezone); absent when it has the machine's own","properties":{"languages":{"type":["array","null"],"items":{"type":"string"}},"timezone":{"type":["string","null"]}}}
+;
+const WEB_PAGE_LOCALE_CAP =
+    \\"web_page_locale":{"type":"boolean","description":"web_open languages and timezone are understood here: headless on Linux, with a browser helper to start. An open still fails closed when that helper turns out to be too old. Absent in sketerm builds without the options"}
+;
+const PAGE_LOCALE_INPUT =
+    \\"languages":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"},"description":"Headless only, needs ephemeral:true. The languages the page sees, the most wanted first, as BCP 47 tags: [\"nl-BE\",\"nl\",\"en\"]. The Accept-Language header, navigator.language and navigator.languages say them, Intl uses the first; frames and workers agree. Omit for the browser's own"},"timezone":{"type":"string","description":"Headless only, needs ephemeral:true. The time zone the page sees, by its IANA name: Europe/Brussels. Omit for the machine's own"}
+;
+
 const PERSISTENCE_TOOLS = [_][]const u8{ "web_close", "web_policy", "web_policy_set", "web_inspect", "web_checkpoint", "web_fetch" };
 
 pub const TOOLS = blk: {
@@ -2695,6 +2706,11 @@ pub const TOOLS = blk: {
     for (&tools) |*tool| {
         if (std.mem.eql(u8, tool.name, "capabilities")) tool.output_schema = schemaProperties(tool.output_schema.?, WEB_PERSISTENCE_CAP ++ "," ++ WEB_ROUTE_PROXY_CAP ++ ",\"web_navigation_guard\":{\"type\":[\"boolean\",\"null\"],\"description\":\"Verified native exact-host navigation and iframe rules; null before helper startup\"},");
         if (std.mem.eql(u8, tool.name, "capabilities")) tool.output_schema = schemaProperties(tool.output_schema.?, PEERS_CAP ++ ",");
+        if (std.mem.eql(u8, tool.name, "capabilities")) tool.output_schema = schemaProperties(tool.output_schema.?, WEB_PAGE_LOCALE_CAP ++ ",");
+        // Every result with a tab's budgets describes the tab, `mcp_web.head` or a row of `web_tabs`.
+        if (tool.output_schema) |schema| if (std.mem.indexOf(u8, schema, TAB_BUDGET_PROP) != null) {
+            tool.output_schema = schemaReplace(schema, TAB_BUDGET_PROP, PAGE_LOCALE_PROP ++ "," ++ TAB_BUDGET_PROP);
+        };
         for (PERSISTENCE_TOOLS) |n| {
             if (std.mem.eql(u8, tool.name, n)) tool.output_schema = schemaProperties(tool.output_schema.?, PERSISTENCE_PROP ++ ",");
         }
@@ -2702,6 +2718,7 @@ pub const TOOLS = blk: {
             tool.input_schema = schemaProperties(tool.input_schema,
                 \\"color_scheme":{"type":"string","enum":["light","dark"],"description":"Headless only; applied before the first document, requires web-emulation"},"reduced_motion":{"type":"string","enum":["reduce","no-preference"]},"device_scale_factor":{"type":"number","minimum":0.5,"maximum":4},"hide_scrollbars":{"type":"boolean","description":"Headless only; no painted scrollbars, the page lays out over the full viewport width (engine-level, applied before the first document), requires hide-scrollbars"},"cpu_throttle":{"type":"number","minimum":1,"maximum":20,"description":"Headless CPU slowdown (1 = off), requires web-perf; applied right after the first navigation starts and kept across navigations"},
             );
+            tool.input_schema = schemaProperties(tool.input_schema, PAGE_LOCALE_INPUT ++ ",");
             tool.input_schema = schemaInsert(tool.input_schema, "\"policy\":{", "\"additionalProperties\":false,");
             tool.input_schema = schemaReplace(tool.input_schema, "\"properties\":{\"allow_hosts\":", "\"properties\":{\"untrusted\":{\"type\":\"boolean\",\"description\":\"Linux-only restricted loader; requires ephemeral:true and route direct, tor or proxy:<url>\"},\"allow_hosts\":");
             tool.input_schema = schemaReplace(tool.input_schema, "\"allow_hosts\":{", "\"navigation_guard\":{\"type\":\"object\",\"description\":\"Immutable native navigation authority: hosts and frames arrays of {host,subdomains?,path?}. Navigations require HTTPS without userinfo/nondefault ports. Frame rules never permit a top-level destination. Loopback/private literals and browserless networking are refused; ordinary CDN resources remain available. Requires navigation-guard and net-policy-ack.\"},\"allow_hosts\":{");

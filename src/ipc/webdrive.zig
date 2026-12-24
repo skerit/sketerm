@@ -73,6 +73,7 @@ const std = @import("std");
 const repeat = @import("../util/repeat.zig").repeat;
 const reflect = @import("../util/reflect.zig");
 const cefargs = @import("../web/cefargs.zig");
+const pagelocale = @import("../web/pagelocale.zig");
 const diagnostic = @import("../web/diagnostic.zig");
 const c = @import("../c.zig").c;
 const platform = @import("../util/platform.zig");
@@ -1242,6 +1243,11 @@ pub const Engine = struct {
     /// per connection; fixed at creation like `untrusted`. Only on a route
     /// that can check (`webroute.Kind.addressesCheckable`).
     public_only: bool = false,
+    /// What every page of this helper sees (`--languages`, `--timezone`); like `public_only` a helper has it for life.
+    /// `retune` changes it between two helpers.
+    locale: pagelocale.Locale = .{},
+    /// Tells this process's engines with a `locale` apart in their file names.
+    own_serial: u32 = 0,
     /// `ev_public_egress`, over every view of this helper.
     public_egress: ?proto.EvPublicEgress = null,
     /// This launch's private root, `<runtime>/sketerm/untrusted/<random>`;
@@ -1431,6 +1437,31 @@ pub const Engine = struct {
         return if (self.untrusted) .untrusted else if (self.public_only) .public_only else .ordinary;
     }
 
+    /// Started for one kind of view alone: it never opens an ordinary one and is not the browser this server
+    /// reports as its own.
+    pub fn dedicated(self: *const Engine) bool {
+        return self.mode() != .ordinary or self.locale.present();
+    }
+
+    /// Whether its helper serves this process alone, so that its files carry this process's name (`routePathZ`) and
+    /// go with it.
+    fn private(self: *const Engine) bool {
+        return self.locale.present() or (self.public_only and self.route_kind == .mux);
+    }
+
+    /// Whether a browser with languages or a zone of its own runs here, or tabs wait for one.
+    pub fn localeBusy(self: *const Engine) bool {
+        return self.locale.present() and (self.state == .ready or self.pid > 0 or self.views.items.len != 0);
+    }
+
+    /// Give an engine whose browser has ended other languages and another zone, so that asking for many in turn
+    /// keeps no engine for each.
+    pub fn retune(self: *Engine, locale: pagelocale.Locale) void {
+        std.debug.assert(!self.localeBusy());
+        self.locale = locale;
+        self.state = .idle;
+    }
+
     /// `route` selects the instance this engine IS; an invalid spec is
     /// refused rather than downgraded, because a route whose proxy is
     /// missing configures no proxy at all (see `webroute.Spec.valid`).
@@ -1490,8 +1521,12 @@ pub const Engine = struct {
             return std.fmt.bufPrintSentinel(buf, "{s}/web{s}", .{ dir, ext }, 0) catch null;
         }
         // No slug holds a dot, so this names no other route's instance.
-        var own_buf: [16]u8 = undefined;
-        const public = if (!self.public_only) "" else if (self.route_kind != .mux) ".public" else std.fmt.bufPrint(&own_buf, ".p{d}", .{c.getpid()}) catch unreachable;
+        var own_buf: [32]u8 = undefined;
+        const public = if (self.locale.present())
+            std.fmt.bufPrint(&own_buf, ".p{d}-{d}", .{ c.getpid(), self.own_serial }) catch unreachable
+        else if (self.private())
+            std.fmt.bufPrint(&own_buf, ".p{d}", .{c.getpid()}) catch unreachable
+        else if (self.public_only) ".public" else "";
         if (self.route_kind == .direct)
             return std.fmt.bufPrintSentinel(buf, "{s}/web{s}{s}", .{ self.dir, public, ext }, 0) catch null;
         var slug_buf: [64]u8 = undefined;
@@ -1499,14 +1534,45 @@ pub const Engine = struct {
         return std.fmt.bufPrintSentinel(buf, "{s}/web-{s}{s}{s}", .{ self.dir, slug, public, ext }, 0) catch null;
     }
 
-    /// A `via:` helper that checks addresses serves this process alone, so
-    /// its files are named after it (`routePathZ`) and go with it. It dials
-    /// THIS process's bridge: another server that shared it would keep it
-    /// alive after the bridge, dialing a port anybody may have taken by then.
+    /// Remove what a `private` helper leaves. A `via:` helper that checks
+    /// addresses is one because it dials THIS process's bridge: another
+    /// server that shared it would keep it alive after the bridge, dialing a
+    /// port anybody may have taken by then.
     fn removeOwnFiles(self: *const Engine) void {
         var buf: [4096:0]u8 = undefined;
         if (self.routePathZ(&buf, "-cache")) |dir| pathz.removeTree(dir);
-        if (self.routePathZ(&buf, ".lock")) |lock| _ = c.unlink(lock.ptr);
+        for ([_][]const u8{ ".lock", ".sock" }) |ext| {
+            if (self.routePathZ(&buf, ext)) |file| _ = c.unlink(file.ptr);
+        }
+    }
+
+    /// Remove what `private` helpers of servers that were killed left in
+    /// this instance's directory: pages' cookies can be in it.
+    fn removeOrphans(self: *const Engine) void {
+        var buf: [4096:0]u8 = undefined;
+        const top = std.fmt.bufPrintSentinel(&buf, "{s}", .{self.dir}, 0) catch return;
+        const dir = c.opendir(top.ptr) orelse return;
+        defer _ = c.closedir(dir);
+        while (c.readdir(dir)) |ent| {
+            const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
+            const owner = privateOwner(name) orelse continue;
+            const alive = c.kill(owner, 0);
+            if (alive == 0 or std.posix.errno(alive) != .SRCH) continue;
+            var path: [4096]u8 = undefined;
+            pathz.removeTree(std.fmt.bufPrint(&path, "{s}/{s}", .{ self.dir, name }) catch continue);
+        }
+    }
+
+    /// The process a file of a `private` helper is named after (`routePathZ`), null for any other file.
+    fn privateOwner(name: []const u8) ?c.pid_t {
+        if (!std.mem.startsWith(u8, name, "web")) return null;
+        const at = std.mem.indexOf(u8, name, ".p") orelse return null;
+        const digits = name[at + 2 ..];
+        const len = for (digits, 0..) |ch, i| {
+            if (!std.ascii.isDigit(ch)) break i;
+        } else digits.len;
+        const pid = std.fmt.parseInt(c.pid_t, digits[0..len], 10) catch return null;
+        return if (pid > 0) pid else null;
     }
 
     /// Kill and reap the helper; safe to call from a signal-driven
@@ -1533,40 +1599,7 @@ pub const Engine = struct {
             }
             self.pid = -1;
         }
-        if (self.pid > 0 and !self.untrusted) {
-            var status: c_int = 0;
-            // Let the helper exit ON ITS OWN first. The closed socket is
-            // its exit signal, and the clean path it then runs (close
-            // every browser, `cef_shutdown`) is what FLUSHES a profile's
-            // cookies to disk. Signalling here instead cost every named
-            // profile the session that had just been written into it —
-            // the jar was durable and always came back empty. (With a
-            // LOCAL flock this wait is also the release-order guard: the
-            // flock must not free while CEF still holds the root, or the
-            // next client opens a colliding, silently-empty store.)
-            var tries: u32 = 0;
-            var reaped = false;
-            while (tries < GRACEFUL_EXIT_MS / 20) : (tries += 1) {
-                if (c.waitpid(self.pid, &status, c.WNOHANG) == self.pid) {
-                    reaped = true;
-                    break;
-                }
-                _ = c.usleep(20_000);
-            }
-            if (!reaped) {
-                _ = c.kill(self.pid, c.SIGTERM);
-                tries = 0;
-                while (tries < 40) : (tries += 1) {
-                    if (c.waitpid(self.pid, &status, c.WNOHANG) == self.pid) break;
-                    _ = c.usleep(50_000);
-                }
-                if (tries >= 40) {
-                    _ = c.kill(self.pid, c.SIGKILL);
-                    _ = c.waitpid(self.pid, &status, 0);
-                }
-            }
-            self.pid = -1;
-        }
+        if (!self.untrusted) self.reapHelper();
         self.removePresence();
         // After the helper: its Wayland connection must be gone before
         // the session's socket goes away under it. EXCEPT under the
@@ -1601,7 +1634,7 @@ pub const Engine = struct {
         self.route_refused = null;
         // After the helper: it was the bridge's only client.
         self.dropEgress();
-        if (self.public_only and self.route_kind == .mux) self.removeOwnFiles();
+        if (self.private()) self.removeOwnFiles();
         var pit = self.profile_policy.iterator();
         while (pit.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
@@ -1636,6 +1669,43 @@ pub const Engine = struct {
         self.owner = .none;
     }
 
+    /// End the helper this process started, whose connection is closed already.
+    fn reapHelper(self: *Engine) void {
+        if (self.pid <= 0) return;
+        var status: c_int = 0;
+        // Let the helper exit ON ITS OWN first. The closed socket is
+        // its exit signal, and the clean path it then runs (close
+        // every browser, `cef_shutdown`) is what FLUSHES a profile's
+        // cookies to disk. Signalling here instead cost every named
+        // profile the session that had just been written into it —
+        // the jar was durable and always came back empty. (With a
+        // LOCAL flock this wait is also the release-order guard: the
+        // flock must not free while CEF still holds the root, or the
+        // next client opens a colliding, silently-empty store.)
+        var tries: u32 = 0;
+        var reaped = false;
+        while (tries < GRACEFUL_EXIT_MS / 20) : (tries += 1) {
+            if (c.waitpid(self.pid, &status, c.WNOHANG) == self.pid) {
+                reaped = true;
+                break;
+            }
+            _ = c.usleep(20_000);
+        }
+        if (!reaped) {
+            _ = c.kill(self.pid, c.SIGTERM);
+            tries = 0;
+            while (tries < 40) : (tries += 1) {
+                if (c.waitpid(self.pid, &status, c.WNOHANG) == self.pid) break;
+                _ = c.usleep(50_000);
+            }
+            if (tries >= 40) {
+                _ = c.kill(self.pid, c.SIGKILL);
+                _ = c.waitpid(self.pid, &status, 0);
+            }
+        }
+        self.pid = -1;
+    }
+
     fn clearContexts(self: *Engine) void {
         for (self.live.items) |ctx| {
             if (ctx.name.len > 0) self.gpa.free(ctx.name);
@@ -1667,6 +1737,10 @@ pub const Engine = struct {
         self.store_tried = true;
         if (self.public_only) {
             self.setStoreReason("a browser for policy.public_subresources serves only throwaway identities and has no durable profile store", false);
+            return;
+        }
+        if (self.locale.present()) {
+            self.setStoreReason("a browser with languages or a time zone of its own serves only throwaway identities and has no durable profile store", false);
             return;
         }
         // A ROUTED engine keeps a store of its own, keyed by the route's
@@ -2031,7 +2105,10 @@ pub const Engine = struct {
         self.dropConnection();
         if (self.pid > 0 and !self.untrusted) {
             var status: c_int = 0;
-            if (c.waitpid(self.pid, &status, c.WNOHANG) == self.pid) self.diagnostic.exited(status);
+            if (c.waitpid(self.pid, &status, c.WNOHANG) == self.pid)
+                self.diagnostic.exited(status)
+            else if (self.private())
+                self.reapHelper();
             self.pid = -1;
         }
         self.clearViews();
@@ -2049,6 +2126,7 @@ pub const Engine = struct {
         self.failPrints(LOST_MSG);
         self.failPerfs(LOST_MSG);
         self.removePresence();
+        if (self.private()) self.removeOwnFiles();
         self.state = .unavailable;
         self.owner = .none;
         self.reason = LOST_MSG;
@@ -2116,7 +2194,7 @@ pub const Engine = struct {
         // A routed engine never takes this lane: the broker's engine is
         // the instance's DIRECT one (its own socket, no `--proxy`), so
         // adopting it for a route would browse direct under a route.
-        if (self.remote != null and self.route_kind == .direct and !self.public_only and brokerEngineWanted()) {
+        if (self.remote != null and self.route_kind == .direct and !self.dedicated() and brokerEngineWanted()) {
             if (self.brokerEngine(sock)) return true;
             // A diagnostic-capable broker accepted ownership of the launch.
             // Preserve its failure, and never race a second CEF process on its
@@ -2147,6 +2225,7 @@ pub const Engine = struct {
             return self.failStart("helper cache path too long");
         }
 
+        if (self.private()) self.removeOrphans();
         // Watchable session first (best effort); the helper is then
         // started as that session's Wayland client.
         self.ensureSession();
@@ -2345,7 +2424,7 @@ pub const Engine = struct {
     /// not set). Answers `capabilities` before any view exists; once an
     /// engine is up, `owner` is the fact.
     pub fn brokerLaneAvailable(self: *Engine) bool {
-        if (self.untrusted or self.public_only) return false;
+        if (self.dedicated()) return false;
         if (self.route_kind != .direct) return false;
         if (!brokerEngineWanted()) return false;
         self.openStore();
@@ -2446,7 +2525,7 @@ pub const Engine = struct {
             return self.failStart("could not prepare the browser helper's environment");
         };
         defer child_env.deinit();
-        var argv: [15:null]?[*:0]const u8 = @splat(null);
+        var argv: [19:null]?[*:0]const u8 = @splat(null);
         var argc: usize = 0;
         for ([_][*:0]const u8{ bin, "--socket", sock_z, "--cache-dir", cache_z, cefargs.no_extensions }) |arg| {
             argv[argc] = arg;
@@ -2470,6 +2549,15 @@ pub const Engine = struct {
         if (self.public_only) {
             argv[argc] = "--public-only";
             argc += 1;
+        }
+        var languages_z: [pagelocale.MAX_LIST:0]u8 = undefined;
+        var timezone_z: [64:0]u8 = undefined;
+        inline for (.{ .{ "--languages", self.locale.languages(), &languages_z }, .{ "--timezone", self.locale.timezone, &timezone_z } }) |a| {
+            if (a[1].len != 0) {
+                argv[argc] = a[0];
+                argv[argc + 1] = (std.fmt.bufPrintSentinel(a[2], "{s}", .{a[1]}, 0) catch unreachable).ptr;
+                argc += 2;
+            }
         }
         const pid = c.fork();
         if (pid == 0) {
@@ -2752,8 +2840,10 @@ pub const Engine = struct {
         }
         // Checked where it can be checked, and never opened unchecked there.
         if (self.public_only != (wants_public and self.route_kind.addressesCheckable())) return error.PublicModeConflict;
+        if (self.locale.present() and spec != .ephemeral) return error.LocaleRestrictions;
         if (!self.ensure()) return error.Unavailable;
-        errdefer if (self.untrusted and self.views.items.len == 0) self.stopUntrusted();
+        errdefer if (self.untrusted and self.views.items.len == 0) self.stopUntrusted() else self.stopUnusedLocale();
+        if (self.locale.present() and !self.has(.page_locale)) return error.LocaleUnsupported;
         if (wants_untrusted and !self.has(.untrusted_web)) return error.UntrustedUnsupported;
         if (wants_public and (!self.has(.public_subresources) or !self.has(.net_policy_ack))) return error.PublicUnsupported;
         if (self.public_only and !self.has(.public_egress)) return error.PublicUnsupported;
@@ -3130,8 +3220,31 @@ pub const Engine = struct {
                 self.stopUntrusted();
                 self.state = .idle;
             }
+            self.stopUnusedLocale();
             return;
         }
+    }
+
+    /// End a browser started for its languages and zone once nothing uses it: no page is open, no file is coming in.
+    /// One is started per combination asked for, so they must not pile up. The next page that wants it starts it
+    /// again.
+    pub fn stopUnusedLocale(self: *Engine) void {
+        if (!self.locale.present() or self.untrusted or self.views.items.len != 0) return;
+        for (self.downloads.items) |d| if (!d.done and !d.failed) return;
+        if (self.pid <= 0 and self.fd < 0) return;
+        const was_ready = self.state == .ready;
+        self.dropConnection();
+        self.reapHelper();
+        self.removePresence();
+        self.teardownSession(true);
+        self.clearContexts();
+        self.dropEgress();
+        self.removeOwnFiles();
+        self.caps = .empty;
+        self.public_egress = null;
+        self.motion.state = .none;
+        self.owner = .none;
+        if (was_ready) self.state = .idle;
     }
 
     // ---- profiles ----------------------------------------------------
@@ -7921,6 +8034,74 @@ test "a public-only browser has a socket and a cache of its own" {
         try t.expectEqual(@as(c_int, 0), c.mkdir(via.routePathZ(&cache, "-cache").?.ptr, 0o700));
     }
     try t.expect(c.access(&cache, c.F_OK) != 0);
+}
+
+test "a browser with languages of its own opens throwaway pages only and ends with the last one" {
+    const t = std.testing;
+    var pair = try Pair.init(t.allocator);
+    defer pair.deinit();
+    const url = "https://site.example/";
+    var buf: [128]u8 = undefined;
+    try t.expect(!pair.eng.dedicated());
+    var locale = pagelocale.Locale{ .timezone = pagelocale.zone("Europe/Brussels").? };
+    try locale.addList("nl-BE,nl");
+    pair.eng.locale = locale;
+    pair.eng.own_serial = 3;
+    try t.expect(pair.eng.dedicated());
+    var name_buf: [48]u8 = undefined;
+    try t.expect(std.mem.endsWith(u8, pair.eng.routePathZ(&buf, ".sock").?, try std.fmt.bufPrint(&name_buf, "/web.p{d}-3.sock", .{c.getpid()})));
+
+    try t.expectError(error.LocaleRestrictions, pair.eng.openView(url, 800, 600));
+    try t.expectError(error.LocaleRestrictions, pair.eng.openViewIn(url, 800, 600, .{ .named = "work" }, null));
+    // A helper too old to know the switches opens nothing, and is not kept.
+    pair.handshake(true, true);
+    try t.expect(pair.eng.localeBusy());
+    try t.expectError(error.LocaleUnsupported, pair.eng.openViewIn(url, 800, 600, .ephemeral, null));
+    try t.expect(!pair.eng.localeBusy());
+    try t.expectEqual(State.idle, pair.eng.state);
+
+    pair.reconnect();
+    pair.handshake(true, true);
+    pair.eng.caps.insert(.page_locale);
+    const first = try pair.eng.openViewIn(url, 800, 600, .ephemeral, null);
+    const second = try pair.eng.openViewIn(url, 800, 600, .ephemeral, null);
+    pair.eng.closeView(first.id);
+    try t.expect(pair.eng.localeBusy());
+    // A file that is still coming in keeps it, until the file is there.
+    try pair.eng.downloads.append(t.allocator, .{ .req = 1, .view = second.id, .url = try t.allocator.dupe(u8, url) });
+    pair.eng.closeView(second.id);
+    try t.expect(pair.eng.localeBusy());
+    pair.eng.downloads.items[0].done = true;
+    pair.eng.stopUnusedLocale();
+    try t.expect(!pair.eng.localeBusy());
+    try t.expectEqual(@as(c_int, -1), pair.eng.fd);
+
+    pair.eng.retune(.{ .timezone = pagelocale.zone("Asia/Tokyo").? });
+    try t.expectEqualStrings("", pair.eng.locale.languages());
+}
+
+test "what a killed server's own browsers left is removed, and nothing else" {
+    const t = std.testing;
+    for ([_]struct { []const u8, ?c.pid_t }{
+        .{ "web.p123-1-cache", 123 },       .{ "web-via-box-00ff.p77.lock", 77 }, .{ "web.p5-12.json", 5 },
+        .{ "web.sock", null },              .{ "web.public-cache", null },        .{ "web.p-1.sock", null },
+        .{ "web.p99999999999.sock", null }, .{ "mux.p12.sock", null },            .{ "web.p0.sock", null },
+    }) |want| try t.expectEqual(want[1], Engine.privateOwner(want[0]));
+
+    const td = pathz.TempDir.make("orphans") orelse return error.SkipZigTest;
+    defer td.remove();
+    var eng = try Engine.init(t.allocator, td.path(), null, null, .{});
+    defer eng.deinit();
+    var buf: [128]u8 = undefined;
+    // Past the largest pid there can be.
+    const gone = "web.p1000000000-1-cache";
+    var own_buf: [48]u8 = undefined;
+    const own = try std.fmt.bufPrint(&own_buf, "web.p{d}-1-cache", .{c.getpid()});
+    const Left = struct { []const u8, bool };
+    const files = [_]Left{ .{ gone, false }, .{ own, true }, .{ "web-cache", true } };
+    for (files) |f| try pathz.makeDirs(try std.fmt.bufPrint(&buf, "{s}/{s}/throwaway-1", .{ td.path(), f[0] }), 0o700);
+    eng.removeOrphans();
+    for (files) |f| try t.expectEqual(f[1], pathz.isDir(try std.fmt.bufPrint(&buf, "{s}/{s}", .{ td.path(), f[0] })));
 }
 
 test "untrusted opens never switch an ordinary helper or loosen a live policy" {

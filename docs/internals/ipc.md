@@ -1077,6 +1077,17 @@ CONNECT again on its own. Such a `via:` helper is never shared between servers: 
 this process's pid (`Engine.routePathZ`), because it dials this process's bridge and would go on
 dialing that port after another program had taken it.
 
+`web_open languages` and `timezone` also select a helper of their own, by value
+(`pagelocale.Locale`, `Engine.locale`), beside route and mode, with which they combine freely.
+`Engine.dedicated` covers these and the policy modes: such an engine never serves an ordinary open,
+never answers for "the" browser of this server, and never takes the broker lane. It has no profile
+store, so only `ephemeral:true` opens in it. Its files carry this process's pid and a serial
+(`Engine.private`): two servers never share one, and they go with it. It ends when its last view
+closes and no download runs (`Engine.stopUnusedLocale`, from `closeView`, a failed open and
+`idleSweep`), because clients can ask for any number of combinations; at most
+`MAX_LOCALE_BROWSERS` run at once. The `Engine` struct stays, since suspended calls hold pointers to
+it, and the next combination on that route takes it over (`Engine.retune`).
+
 ## MCP response-body capture (headless only)
 
 `web_open`'s `capture` object (`parseCapture` in mcp_web.zig: fail closed on every unknown name,

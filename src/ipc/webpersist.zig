@@ -76,6 +76,8 @@ pub const Facts = struct {
     /// The persisted context id of a named profile (half its jar path).
     context: u32 = 0,
     root: Root,
+    /// A throwaway identity that lies in files after all (`pagelocale.Locale.several`).
+    ephemeral_files: bool = false,
     /// The helper advertised flush-store; null = no helper to ask.
     flush_on_request: ?bool = null,
 };
@@ -98,13 +100,14 @@ pub const Persistence = struct {
 
 pub const GUI_REASON = "this tab lives in the user's own browser, in one of its identity containers; the GUI does not report which container or whether it persists, so this server cannot say";
 pub const EPHEMERAL_REASON = "a throwaway in-memory identity: nothing is written to disk and it is destroyed with its last view";
+pub const EPHEMERAL_FILES_REASON = "a throwaway identity: what it keeps lies in the browser's own folder, no other tab can use it, and it is deleted soon after its last view closes (a page that sees several languages cannot be kept in memory)";
 pub const PRIVATE_REASON = "untrusted browsing keeps everything in a private root that is deleted when the browser engine stops";
 
 /// The persistence of one identity on one engine.
 pub fn derive(arena: std.mem.Allocator, f: Facts) !Persistence {
     switch (f.identity) {
         .gui => return .{ .identity = .gui, .durable = null, .reason = GUI_REASON },
-        .ephemeral => return .{ .identity = .ephemeral, .durable = false, .flushed = .never, .reason = EPHEMERAL_REASON },
+        .ephemeral => return .{ .identity = .ephemeral, .durable = false, .flushed = .never, .reason = if (f.ephemeral_files) EPHEMERAL_FILES_REASON else EPHEMERAL_REASON },
         .default, .named => {},
     }
     const profile: ?[]const u8 = if (f.identity == .named) f.profile else null;
@@ -195,6 +198,9 @@ test "named, ephemeral, gui, private and unknown identities" {
     try t.expectEqual(true, named.durable.?);
 
     const eph = try derive(a, .{ .identity = .ephemeral, .root = .{ .durable = "/s/anon" } });
+    const filed = try derive(a, .{ .identity = .ephemeral, .ephemeral_files = true, .root = .{ .durable = "/s/anon" } });
+    try std.testing.expectEqualStrings(EPHEMERAL_FILES_REASON, filed.reason.?);
+    try std.testing.expectEqual(@as(?bool, false), filed.durable);
     try t.expectEqual(false, eph.durable.?);
     try t.expectEqual(Flush.never, eph.flushed.?);
     try t.expect(eph.store == null);

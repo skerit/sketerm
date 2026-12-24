@@ -63,6 +63,7 @@ const reader_model = @import("../web/reader.zig");
 const webkeys = @import("../web/webkeys.zig");
 const semantic = @import("../web/semantic.zig");
 const webroute = @import("../web/route.zig");
+const pagelocale = @import("../web/pagelocale.zig");
 const routeexit = @import("routeexit.zig");
 const clock = @import("../util/clock.zig");
 const png_codec = @import("../util/png.zig");
@@ -348,6 +349,11 @@ pub fn concurrentCalls() bool {
 /// the start of every web call, so a due tab is gone before anything
 /// can address it. Never touches a GUI tab.
 pub fn idleSweep(now: i64) void {
+    // One of these outlived its last tab when a file was still coming in.
+    for (g_engines.items) |re| if (re.engine.localeBusy() and re.engine.views.items.len == 0) {
+        re.engine.pumpOnce(0);
+        re.engine.stopUnusedLocale();
+    };
     if (g_idle_close_ms <= 0 or guiDrivesWeb()) return;
     for (g_engines.items) |re| {
         const e = &re.engine;
@@ -721,11 +727,11 @@ pub fn observeActive() bool {
 
 /// The direct route's ORDINARY helper socket, once its helper serves. The
 /// untrusted engine is skipped: its socket lives in a private root that
-/// is deleted with it and it serves no observers. So is the one for
-/// `public_subresources`, a second helper beside it.
+/// is deleted with it and it serves no observers. So are the other
+/// dedicated ones (`Engine.dedicated`), further helpers beside it.
 pub fn helperSocket(buf: []u8) ?[]const u8 {
     for (g_engines.items) |re| {
-        if (re.engine.mode() == .ordinary and re.engine.routeSpec().isDirect()) return re.engine.helperSocketPath(buf);
+        if (!re.engine.dedicated() and re.engine.routeSpec().isDirect()) return re.engine.helperSocketPath(buf);
     }
     return null;
 }
@@ -880,6 +886,13 @@ pub fn publicSubresourcesSupported() bool {
     return @import("../web/findbin.zig").find(&bin_buf) != null;
 }
 
+/// Whether `web_open languages` and `timezone` can be asked for here: headless on Linux, with a helper to start,
+/// unless the running one is too old. Each open still requires the helper it starts to advertise `page-locale`.
+pub fn pageLocaleSupported() bool {
+    if (comptime @import("builtin").os.tag != .linux) return false;
+    return publicSubresourcesSupported() and adapterCapability(.page_locale);
+}
+
 /// The routes on which such a view has every address checked by sketerm.
 pub fn addressCheckedRouteWords() []const []const u8 {
     return if (publicSubresourcesSupported()) &ADDRESS_CHECKED_ROUTE_WORDS else &.{};
@@ -1002,14 +1015,14 @@ pub fn engineCapability() struct { broker_lane: bool, owner: webdrive.Owner } {
 }
 
 /// `currentEngine` restricted to ordinary engines: a dedicated engine
-/// (untrusted, public-only) never answers for the instance's engine lifecycle.
+/// (untrusted, public-only, one with a language) never answers for the instance's engine lifecycle.
 fn currentOrdinaryEngine() ?*webdrive.Engine {
     if (g_current_engine < g_engines.items.len) {
         const e = &g_engines.items[g_current_engine].engine;
-        if (e.mode() == .ordinary and e.tabCount() > 0) return e;
+        if (!e.dedicated() and e.tabCount() > 0) return e;
     }
     for (g_engines.items) |re| {
-        if (re.engine.mode() == .ordinary and re.engine.tabCount() > 0) return &re.engine;
+        if (!re.engine.dedicated() and re.engine.tabCount() > 0) return &re.engine;
     }
     return null;
 }
@@ -1067,17 +1080,36 @@ pub fn watchdogMuxFds(out: []c_int) []const c_int {
 /// route's slug, which is also what names the engine's socket and its
 /// store root, so "same route" means "same instance" everywhere.
 fn headlessEngineFor(spec: webroute.Spec) ?*webdrive.Engine {
-    return headlessEngineForMode(spec, .ordinary);
+    return headlessEngineForMode(spec, .ordinary, &.{});
 }
 
-fn headlessEngineForMode(spec: webroute.Spec, mode: webdrive.Engine.Mode) ?*webdrive.Engine {
+/// Browsers started for the languages and time zone of their pages that run at one time, over all routes. Each is a
+/// whole Chromium.
+const MAX_LOCALE_BROWSERS = 8;
+
+fn localeBrowsers() usize {
+    var n: usize = 0;
+    for (g_engines.items) |re| n += @intFromBool(re.engine.localeBusy());
+    return n;
+}
+
+/// `locale`: what its pages see; an engine whose browser with other languages has ended is taken over for it.
+fn headlessEngineForMode(spec: webroute.Spec, mode: webdrive.Engine.Mode, locale: *const pagelocale.Locale) ?*webdrive.Engine {
     if (!spec.valid()) return null;
     if (mode == .untrusted and !spec.kind.untrustedServable()) return null;
     if (mode == .public_only and !spec.kind.addressesCheckable()) return null;
     var slug_buf: [64]u8 = undefined;
     const slug = spec.slug(&slug_buf) orelse return null;
+    var ended: ?*webdrive.Engine = null;
     for (g_engines.items) |re| {
-        if (re.engine.mode() == mode and std.mem.eql(u8, re.key(), slug)) return &re.engine;
+        const e = &re.engine;
+        if (e.mode() != mode or !std.mem.eql(u8, re.key(), slug)) continue;
+        if (e.locale.eql(locale)) return e;
+        if (locale.present() and e.locale.present() and !e.localeBusy()) ended = e;
+    }
+    if (ended) |e| {
+        e.retune(locale.*);
+        return e;
     }
     const alloc = g_headless_alloc orelse return null;
     const dir = g_headless_dir orelse return null;
@@ -1090,6 +1122,8 @@ fn headlessEngineForMode(spec: webroute.Spec, mode: webdrive.Engine.Mode) ?*webd
     };
     re.engine.untrusted = mode == .untrusted;
     re.engine.public_only = mode == .public_only;
+    re.engine.locale = locale.*;
+    re.engine.own_serial = @intCast(g_engines.items.len);
     re.engine.default_max_fps = g_default_max_fps;
     re.engine.webgl_policy = g_webgl_policy;
     re.engine.screen = g_web_screen;
@@ -1196,6 +1230,9 @@ pub const View = struct {
     policy_active: bool = false,
     untrusted: bool = false,
     emulation: webdrive.Emulation = .{},
+    /// The languages and time zone its browser was started with; not
+    /// `present` when it has the machine's.
+    locale: pagelocale.Locale = .{},
     max_fps: ?u16 = null,
     /// Recorded idle drift runs on this view (set by web_open, which is
     /// where it is turned on).
@@ -1250,6 +1287,7 @@ pub const View = struct {
             .profile = self.profile,
             .context = self.context,
             .root = self.data_root,
+            .ephemeral_files = self.locale.several(),
             .flush_on_request = self.flush_on_request,
         });
     }
@@ -1961,6 +1999,7 @@ pub fn viewRecord(arena: std.mem.Allocator, e: *webdrive.Engine, v: *const webdr
         .policy_active = v.pol_active,
         .untrusted = e.untrusted and e.has(.untrusted_web),
         .emulation = v.emulation,
+        .locale = e.locale,
         .max_fps = v.max_fps,
         .policy_serial = v.pol_serial,
         .policy_install_failed = v.pol_install_failed,
@@ -2510,7 +2549,7 @@ fn torEndpoint(arena: std.mem.Allocator) []const u8 {
 /// Resolve route TEXT to the headless engine that serves it.
 const RouteEngineOutcome = union(enum) { engine: *webdrive.Engine, err: Fail };
 
-fn headlessRouteEngine(arena: std.mem.Allocator, text: []const u8, policy: ?*const webdrive.NetPolicy) RouteEngineOutcome {
+fn headlessRouteEngine(arena: std.mem.Allocator, text: []const u8, policy: ?*const webdrive.NetPolicy, locale: *const pagelocale.Locale) RouteEngineOutcome {
     const probe = webroute.Spec.parse(text, "0.0.0.0:1") orelse
         return .{ .err = fail(.invalid_args, webroute.Spec.proxyRefusal(text) orelse "'route' is not a route: use " ++ webroute.GRAMMAR) };
     if (headlessRouteRefusal(probe.kind)) |why|
@@ -2520,7 +2559,7 @@ fn headlessRouteEngine(arena: std.mem.Allocator, text: []const u8, policy: ?*con
         return .{ .err = fail(.refused, UNTRUSTED_ROUTE_REFUSAL) };
     const spec = webroute.Spec.parse(text, torEndpoint(arena)) orelse
         return .{ .err = fail(.unavailable, "this machine has no usable Tor SOCKS5 endpoint (config 'mux_tor_socks_endpoint'), so a tor route cannot be built. Nothing was opened - a tor tab must never fall back to the direct path.") };
-    const e = headlessEngineForMode(spec, mode) orelse
+    const e = headlessEngineForMode(spec, mode, locale) orelse
         return .{ .err = fail(.unavailable, "the headless browser backend could not start an engine for that route") };
     return .{ .engine = e };
 }
@@ -2576,15 +2615,18 @@ const UNTRUSTED_ROUTE_REFUSAL = "untrusted browsing serves the direct, tor and p
 
 const PUBLIC_REFUSAL = "policy.public_subresources needs ephemeral:true, and cannot be combined with a profile, untrusted, allow_private_addresses or navigation_guard; nothing was opened";
 
+const LOCALE_REFUSAL = "languages and timezone need ephemeral:true and no profile: a browser has one language and one time zone for all its pages, so these pages get a browser of their own, and that one cannot use the cookies the running browser keeps; nothing was opened";
+
 fn openView(drv: Driver, arena: std.mem.Allocator, url: ?[]const u8, where: []const u8, w: u16, h: u16, spec: webdrive.ProfileSpec, policy: ?*const webdrive.NetPolicy, cap: ?*const webdrive.CaptureFilter, route: ?[]const u8) !OpenOutcome {
-    return openViewConfigured(drv, arena, url, where, w, h, spec, policy, cap, route, .{}, null, null);
+    return openViewConfigured(drv, arena, url, where, w, h, spec, policy, cap, route, .{}, null, null, &.{});
 }
 
 /// `browser_name`: the `name` the call gives the (headless) browser.
 /// Checked against the live browser BEFORE anything opens: a name or
 /// identity that differs from the one the browser's tabs run under is
 /// refused, never applied (several callers share one browser).
-fn openViewConfigured(drv: Driver, arena: std.mem.Allocator, url: ?[]const u8, where: []const u8, w: u16, h: u16, spec: webdrive.ProfileSpec, policy: ?*const webdrive.NetPolicy, cap: ?*const webdrive.CaptureFilter, route: ?[]const u8, emulation: webdrive.Emulation, max_fps: ?u16, browser_name: ?[]const u8) !OpenOutcome {
+fn openViewConfigured(drv: Driver, arena: std.mem.Allocator, url: ?[]const u8, where: []const u8, w: u16, h: u16, spec: webdrive.ProfileSpec, policy: ?*const webdrive.NetPolicy, cap: ?*const webdrive.CaptureFilter, route: ?[]const u8, emulation: webdrive.Emulation, max_fps: ?u16, browser_name: ?[]const u8, locale: *const pagelocale.Locale) !OpenOutcome {
+    if (drv == .gui and locale.present()) return .{ .err = fail(.unavailable, "languages and timezone are headless only: the GUI's browser has the user's own; nothing was opened") };
     if (drv == .gui and max_fps != null) return .{ .err = fail(.unavailable, "max_fps is headless only; GUI monitor-driven pacing is unchanged") };
     if (drv == .gui and emulation.present()) return .{ .err = fail(.unavailable, "web emulation is headless only; nothing was opened") };
     if (drv == .gui and emulation.cpu_throttle != null) return .{ .err = fail(.unavailable, "cpu_throttle is headless only; nothing was opened") };
@@ -2614,20 +2656,25 @@ fn openViewConfigured(drv: Driver, arena: std.mem.Allocator, url: ?[]const u8, w
                 return .{ .err = fail(.refused, "untrusted browsing requires Linux, ephemeral:true and no profile; nothing was opened") };
             if (policy) |p| if (p.public_subresources and (spec != .ephemeral or p.untrusted or p.allow_private or p.navigation_guard != null))
                 return .{ .err = fail(.refused, PUBLIC_REFUSAL) };
+            if (locale.present() and spec != .ephemeral) return .{ .err = fail(.refused, LOCALE_REFUSAL) };
+            if (untrusted and locale.several())
+                return .{ .err = fail(.refused, "an untrusted page can see one language only: its identity is kept in memory, where Chromium replaces a list by its own. Give the one that matters most, like languages:[\"nl-BE\"] (the header then says nl too); nothing was opened") };
             const mode = webdrive.Engine.Mode.of(policy, .direct);
             if (route != null and !isDirectRoute(route.?)) {
                 // An untrusted open on a route gets that route's OWN
                 // dedicated untrusted instance, never an ordinary one; a
                 // view that needs its addresses checked likewise.
-                switch (headlessRouteEngine(arena, route.?, policy)) {
+                switch (headlessRouteEngine(arena, route.?, policy, locale)) {
                     .err => |f| return .{ .err = f },
                     .engine => |routed| e = routed,
                 }
-            } else if (mode != .ordinary) {
-                e = headlessEngineForMode(.{}, mode) orelse return .{ .err = fail(.unavailable, "could not allocate a dedicated browser engine for this policy") };
-            } else if (e.mode() != .ordinary or route != null) {
+            } else if (mode != .ordinary or locale.present()) {
+                e = headlessEngineForMode(.{}, mode, locale) orelse return .{ .err = fail(.unavailable, "could not allocate a dedicated browser engine for this page") };
+            } else if (e.dedicated() or route != null) {
                 e = headlessEngine() orelse return .{ .err = fail(.unavailable, "could not allocate an ordinary browser engine") };
             }
+            if (e.locale.present() and !e.localeBusy() and localeBrowsers() >= MAX_LOCALE_BROWSERS)
+                return .{ .err = fail(.conflict, std.fmt.comptimePrint("{d} browsers with languages or a time zone of their own are running, which is the most at one time; one stops when its last tab closes (web_tabs lists them, web_close). A page with the same languages, timezone, route and kind of policy as an open one shares its browser. Nothing was opened", .{MAX_LOCALE_BROWSERS})) };
             if (browser_name) |n| switch (e.labelConflict(n, spec)) {
                 .none => {},
                 .rename => |current| return .{ .err = fail(.conflict, try std.fmt.allocPrint(
@@ -2652,6 +2699,8 @@ fn openViewConfigured(drv: Driver, arena: std.mem.Allocator, url: ?[]const u8, w
                     error.UntrustedUnsupported => fail(.unavailable, "the helper did not advertise untrusted-web; nothing was opened"),
                     error.PublicRestrictions, error.PublicModeConflict => fail(.refused, PUBLIC_REFUSAL),
                     error.PublicUnsupported => fail(.unavailable, "this browser helper cannot check the address of every connection (it does not advertise public-subresources, and public-egress on a direct or via:<host> route), so policy.public_subresources cannot be enforced. Nothing was opened: there is deliberately no weaker fallback."),
+                    error.LocaleRestrictions => fail(.refused, LOCALE_REFUSAL),
+                    error.LocaleUnsupported => fail(.unavailable, "this browser helper cannot give pages languages or a time zone of their own (it does not advertise page-locale); nothing was opened"),
                     error.EmulationUnsupported => fail(.unavailable, "the helper did not advertise web-emulation; nothing was opened"),
                     error.ScrollbarsUnsupported => fail(.unavailable, "the helper did not advertise hide-scrollbars, so its pages would paint scrollbars; nothing was opened"),
                     error.PerfUnsupported => fail(.unavailable, "the helper did not advertise web-perf, so cpu_throttle cannot be applied; nothing was opened"),
@@ -2841,6 +2890,26 @@ pub fn tabEcho(res: *mcp.Res, mode: Mode, v: View) !void {
     try res.fact("persistence", try v.persistence(res.arena, mode));
 }
 
+/// The `page_locale` fact: null for what the open did not ask for.
+const LocaleFact = struct {
+    languages: ?[]const []const u8,
+    timezone: ?[]const u8,
+
+    fn of(arena: std.mem.Allocator, l: *const pagelocale.Locale) !LocaleFact {
+        return .{
+            .languages = if (l.languages().len == 0) null else try l.languageList(arena),
+            .timezone = if (l.timezone.len == 0) null else l.timezone,
+        };
+    }
+};
+
+/// "nl-BE,nl,en in Europe/Brussels", "" for the machine's own.
+fn localeWords(arena: std.mem.Allocator, l: *const pagelocale.Locale) ![]const u8 {
+    if (!l.present()) return "";
+    const both = l.languages().len != 0 and l.timezone.len != 0;
+    return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ l.languages(), if (both) " in " else "", l.timezone });
+}
+
 /// Structured facts + the one-line text header every web result opens
 /// with: `view 12: "Example Domain" - https://example.com`.
 pub fn head(res: *mcp.Res, arena: std.mem.Allocator, mode: Mode, v: View) !void {
@@ -2852,6 +2921,7 @@ pub fn head(res: *mcp.Res, arena: std.mem.Allocator, mode: Mode, v: View) !void 
     // that asked for a route must be able to see, from any reply, that
     // the tab it is acting on still takes it.
     try res.fact("route", routeOf(v));
+    if (v.locale.present()) try res.fact("page_locale", try LocaleFact.of(arena, &v.locale));
     // A caller must never be handed a policied page with no signal that
     // its budgets latched — read-only tools keep answering, loudly.
     if (v.policy_exhausted.len > 0) {
@@ -3011,6 +3081,10 @@ fn tabsResult(arena: std.mem.Allocator, mode: Mode, vs: Views) ![]const u8 {
             try w.writeAll(",\"profile\":");
             try std.json.Stringify.value(v.profile, .{}, w);
             try w.print(",\"profile_kind\":\"{s}\",\"context\":{d}", .{ @tagName(v.identity), v.context });
+            if (v.locale.present()) {
+                try w.writeAll(",\"page_locale\":");
+                try std.json.Stringify.value(try LocaleFact.of(arena, &v.locale), .{}, w);
+            }
             if (v.policy_active) try w.print(",\"policy_active\":true,\"policy_exhausted\":{}", .{v.policy_exhausted.len > 0});
             if (v.capture_active) try w.writeAll(",\"capture_active\":true");
         }
@@ -3028,7 +3102,8 @@ fn tabsResult(arena: std.mem.Allocator, mode: Mode, vs: Views) ![]const u8 {
     for (vs.views) |v| {
         const title = try clip(arena, v.title, TITLE_MAX);
         const url = try clip(arena, v.url, URL_MAX);
-        try res.textf("{s} {s} {d}{s}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const locale = try localeWords(arena, &v.locale);
+        try res.textf("{s} {s} {d}{s}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (!target_required and v.focused) "*" else " ",
             handleKey(mode),
             v.pane,
@@ -3044,6 +3119,9 @@ fn tabsResult(arena: std.mem.Allocator, mode: Mode, vs: Views) ![]const u8 {
             if (v.profile.len > 0) " [profile " else if (v.identity == .ephemeral) " [ephemeral identity]" else "",
             if (v.profile.len > 0) v.profile else "",
             if (v.profile.len > 0) "]" else "",
+            if (locale.len > 0) " [" else "",
+            locale,
+            if (locale.len > 0) "]" else "",
             try idleMark(arena, v),
             try persistMark(arena, mode, v),
         });
@@ -3353,6 +3431,7 @@ fn openResult(
         if (v.max_fps) |fps| try res.fact("max_fps", fps);
         try res.fact("idle_drift", v.idle_drift);
         if (v.idle_drift) try res.text("idle drift: between actions the pointer replays a recorded idle wander from the motion pack, inside the viewport, never during an action");
+        if (v.locale.present()) try res.textf("page language and time zone: {s}, for its workers, frames and Accept-Language header too; this browser serves only such pages and stops with the last one", .{try localeWords(arena, &v.locale)});
         if (v.emulation.color_scheme) |value| try res.fact("color_scheme", @tagName(value));
         if (v.emulation.reduced_motion) |value| try res.fact("reduced_motion", if (value == .reduce) "reduce" else "no-preference");
         if (v.emulation.device_scale_factor != null) try res.fact("device_scale_factor", @as(f64, @floatFromInt(v.emulation.scale())) / 1000);
@@ -5146,6 +5225,10 @@ fn webBody(
             .err => |f| return failRes(arena, f),
             .value => |v| v,
         };
+        const locale = switch (try parseLocale(arena, args)) {
+            .err => |f| return failRes(arena, f),
+            .value => |v| v,
+        };
         const url = mcp.argStr(args, "url");
         const browser_name = mcp.argStr(args, "name");
         const where = mcp.argStr(args, "where") orelse "tab";
@@ -5239,7 +5322,7 @@ fn webBody(
             .on => |on| on,
         };
         const nav_started = clock.nowMs();
-        const new_handle: u32 = switch (try openViewConfigured(drv, arena, url, where, vw, vh, spec, if (policy) |*p| p else null, if (cap) |*f| f else null, route, emulation, max_fps, browser_name)) {
+        const new_handle: u32 = switch (try openViewConfigured(drv, arena, url, where, vw, vh, spec, if (policy) |*p| p else null, if (cap) |*f| f else null, route, emulation, max_fps, browser_name, &locale)) {
             .err => |e| return failRes(arena, e),
             .opened => |p| p,
         };
@@ -6933,6 +7016,33 @@ const GUI_POLICY_REFUSAL =
 
 const PolicyParse = union(enum) { none, policy: webdrive.NetPolicyPatch, err: Fail };
 
+const LocaleParse = union(enum) { value: pagelocale.Locale, err: Fail };
+
+/// `languages` and `timezone` of `web_open`.
+fn parseLocale(arena: std.mem.Allocator, args: std.json.Value) !LocaleParse {
+    var out = pagelocale.Locale{};
+    if (mcp.argValue(args, "languages")) |v| if (v != .null) {
+        const shape = std.fmt.comptimePrint("languages must be a list of 1 to {d} language tags, the most wanted first, like [\"nl-BE\",\"nl\",\"en\"]", .{pagelocale.MAX_LANGUAGES});
+        if (v != .array or v.array.items.len == 0) return .{ .err = fail(.invalid_args, shape) };
+        for (v.array.items) |item| {
+            if (item != .string) return .{ .err = fail(.invalid_args, shape) };
+            const said = try clip(arena, item.string, 40);
+            out.addLanguage(item.string) catch |e| return .{ .err = fail(.invalid_args, switch (e) {
+                error.TooManyTags => shape,
+                error.RepeatedTag => try std.fmt.allocPrint(arena, "languages names '{s}' twice", .{said}),
+                error.RenamedTag => try std.fmt.allocPrint(arena, "'{s}' in languages is an old or wrong code: write '{s}' instead", .{ said, pagelocale.newName(item.string).? }),
+                error.MalformedTag => try std.fmt.allocPrint(arena, "'{s}' in languages is not a language tag: write language, language-REGION or language-Script-REGION, like nl, nl-BE or zh-Hant-TW", .{said}),
+            }) };
+        }
+    };
+    if (mcp.argValue(args, "timezone")) |v| if (v != .null) {
+        if (v != .string) return .{ .err = fail(.invalid_args, "timezone must be the name of a time zone, like Europe/Brussels") };
+        out.timezone = pagelocale.zone(v.string) orelse
+            return .{ .err = fail(.invalid_args, try std.fmt.allocPrint(arena, "'{s}' is not a time zone of the IANA database: give one by its name, like Europe/Brussels", .{try clip(arena, v.string, 40)})) };
+    };
+    return .{ .value = out };
+}
+
 const EmulationParse = union(enum) { value: webdrive.Emulation, err: Fail };
 
 fn parseEmulation(arena: std.mem.Allocator, args: std.json.Value) !EmulationParse {
@@ -7264,6 +7374,7 @@ fn policyViewResult(arena: std.mem.Allocator, listed: View, fresh: *const webdri
         try res.text(try policyText(arena, p));
     }
     if (check.on or (if (fresh.pol) |p| p.public_subresources else false)) try addressCheckFact(&res, listed.route, check);
+    if (listed.locale.present()) try res.textf("page language and time zone: {s}", .{try localeWords(arena, &listed.locale)});
     if (listed.untrusted) try res.text("untrusted view: no internet sockets, workers, websockets, webrtc, extensions, permissions, downloads, popups or uploads; GET/HEAD and same-origin POST only; cross-origin requests lose cookies and Referer");
     // A routed restricted helper's broker dials the route's proxy and
     // nothing else; the proxy resolves every host (`web_untrusted.c`).
@@ -12071,7 +12182,7 @@ test "a headless tor or via: route resolves to its own engine, on: does not reso
         g_headless_dir = null;
     }
 
-    switch (headlessRouteEngine(arena, "tor", null)) {
+    switch (headlessRouteEngine(arena, "tor", null, &.{})) {
         .err => |f| {
             // The one legitimate refusal: this machine configures no
             // usable SOCKS5 endpoint. It must still say so rather than
@@ -12090,18 +12201,18 @@ test "a headless tor or via: route resolves to its own engine, on: does not reso
     // via: is a local helper instance of its own whose proxy is the
     // SOCKS5 bridge to that host; resolving it binds nothing yet (the
     // bridge comes up with the helper, at the first call that needs it).
-    const via = headlessRouteEngine(arena, "via:box", null).engine;
+    const via = headlessRouteEngine(arena, "via:box", null, &.{}).engine;
     try t.expectEqual(webroute.Kind.mux, via.routeSpec().kind);
     try t.expect(via != headlessEngine().?);
     try t.expect(via.egress == null);
     var vbuf: [64]u8 = undefined;
     try t.expectEqualStrings("via:box", via.routeText(&vbuf));
-    try t.expect(headlessRouteEngine(arena, "via:box", null).engine == via);
+    try t.expect(headlessRouteEngine(arena, "via:box", null, &.{}).engine == via);
 
     // The one kind the headless engine cannot realize: refused with the
     // sentence that names the backend fact, and nothing minted for it.
     const before = g_engines.items.len;
-    const out = headlessRouteEngine(arena, "on:box", null);
+    const out = headlessRouteEngine(arena, "on:box", null, &.{});
     try t.expectEqual(mcp.ErrCode.unavailable, out.err.code);
     try t.expect(std.mem.indexOf(u8, out.err.text, "web_backend") != null);
     try t.expectEqual(before, g_engines.items.len);
@@ -12124,37 +12235,37 @@ test "a headless proxy: route is one engine per url, untrusted ones their own, n
 
     // A proxy url is a whole helper instance, keyed by the url: two
     // opens on the same proxy share it, another url gets its own.
-    const http = headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", null).engine;
+    const http = headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", null, &.{}).engine;
     try t.expectEqual(webroute.Kind.proxy, http.routeSpec().kind);
     try t.expect(http != headlessEngine().?);
     try t.expect(!http.untrusted);
     var buf: [webroute.MAX_TEXT]u8 = undefined;
     try t.expectEqualStrings("proxy:http://127.0.0.1:8080", http.routeText(&buf));
-    try t.expect(headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", null).engine == http);
-    const socks = headlessRouteEngine(arena, "proxy:socks5h://127.0.0.1:8080", null).engine;
+    try t.expect(headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", null, &.{}).engine == http);
+    const socks = headlessRouteEngine(arena, "proxy:socks5h://127.0.0.1:8080", null, &.{}).engine;
     try t.expect(socks != http);
 
     // Untrusted: the same route, its own dedicated restricted instance,
     // and again shared by every untrusted open on that url.
-    const restricted = headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", &TEST_UNTRUSTED).engine;
+    const restricted = headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", &TEST_UNTRUSTED, &.{}).engine;
     try t.expect(restricted.untrusted and restricted != http);
     try t.expectEqual(webroute.Kind.proxy, restricted.routeSpec().kind);
-    try t.expect(headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", &TEST_UNTRUSTED).engine == restricted);
+    try t.expect(headlessRouteEngine(arena, "proxy:http://127.0.0.1:8080", &TEST_UNTRUSTED, &.{}).engine == restricted);
 
     // Refusals open nothing and mint no engine: a local-DNS socks5, a
     // url outside the grammar, and the kinds untrusted mode cannot serve.
     const before = g_engines.items.len;
-    const local_dns = headlessRouteEngine(arena, "proxy:socks5://127.0.0.1:1080", null);
+    const local_dns = headlessRouteEngine(arena, "proxy:socks5://127.0.0.1:1080", null, &.{});
     try t.expectEqual(mcp.ErrCode.invalid_args, local_dns.err.code);
     try t.expect(std.mem.indexOf(u8, local_dns.err.text, "socks5h") != null);
-    try t.expectEqual(mcp.ErrCode.invalid_args, headlessRouteEngine(arena, "proxy:http://u@127.0.0.1:1", null).err.code);
-    try t.expectEqual(mcp.ErrCode.invalid_args, headlessRouteEngine(arena, "proxy:http://127.0.0.1:1/x", &TEST_UNTRUSTED).err.code);
-    const via = headlessRouteEngine(arena, "via:box", &TEST_UNTRUSTED);
+    try t.expectEqual(mcp.ErrCode.invalid_args, headlessRouteEngine(arena, "proxy:http://u@127.0.0.1:1", null, &.{}).err.code);
+    try t.expectEqual(mcp.ErrCode.invalid_args, headlessRouteEngine(arena, "proxy:http://127.0.0.1:1/x", &TEST_UNTRUSTED, &.{}).err.code);
+    const via = headlessRouteEngine(arena, "via:box", &TEST_UNTRUSTED, &.{});
     try t.expectEqual(mcp.ErrCode.refused, via.err.code);
     try t.expect(std.mem.indexOf(u8, via.err.text, "proxy:<url>") != null);
     try t.expectEqual(before, g_engines.items.len);
-    try t.expect(headlessEngineForMode(.{ .kind = .mux, .host = "box" }, .untrusted) == null);
-    try t.expect(headlessEngineForMode(.{ .kind = .proxy, .endpoint = "socks5://127.0.0.1:1" }, .ordinary) == null);
+    try t.expect(headlessEngineForMode(.{ .kind = .mux, .host = "box" }, .untrusted, &.{}) == null);
+    try t.expect(headlessEngineForMode(.{ .kind = .proxy, .endpoint = "socks5://127.0.0.1:1" }, .ordinary, &.{}) == null);
 }
 
 /// Scripted web_gui side effects for the fail-closed test: no GUI
@@ -13000,12 +13111,12 @@ test "ordinary and untrusted engine addresses remain stable across route table g
         g_headless_instance = saved_instance;
         g_headless_mux_sock = saved_mux;
     }
-    const ordinary = headlessEngineForMode(.{}, .ordinary).?;
-    const untrusted = headlessEngineForMode(.{}, .untrusted).?;
+    const ordinary = headlessEngineForMode(.{}, .ordinary, &.{}).?;
+    const untrusted = headlessEngineForMode(.{}, .untrusted, &.{}).?;
     try std.testing.expect(ordinary != untrusted);
     _ = headlessEngineFor(.{ .kind = .tor, .endpoint = "127.0.0.1:9050" }).?;
-    try std.testing.expectEqual(ordinary, headlessEngineForMode(.{}, .ordinary).?);
-    try std.testing.expectEqual(untrusted, headlessEngineForMode(.{}, .untrusted).?);
+    try std.testing.expectEqual(ordinary, headlessEngineForMode(.{}, .ordinary, &.{}).?);
+    try std.testing.expectEqual(untrusted, headlessEngineForMode(.{}, .untrusted, &.{}).?);
     try std.testing.expect(!untrusted.brokerLaneAvailable());
     try std.testing.expect(untrusted.profileStorePath() == null);
 }
@@ -13034,11 +13145,11 @@ test "web_untrusted is a build fact, and lifecycle facts never come from the unt
     try std.testing.expectEqual(@as(?bool, linux), restrictedCapability(.untrusted_web));
     // The untrusted engine sits FIRST in the table, where a fallback to
     // `g_engines[0]` would read it.
-    const untrusted = headlessEngineForMode(.{}, .untrusted).?;
+    const untrusted = headlessEngineForMode(.{}, .untrusted, &.{}).?;
     untrusted.owner = .self_spawned;
     untrusted.state = .ready;
     untrusted.private_dir = try gpa.dupe(u8, "/run/user/0/sketerm/u/0000000000000000");
-    const ordinary = headlessEngineForMode(.{}, .ordinary).?;
+    const ordinary = headlessEngineForMode(.{}, .ordinary, &.{}).?;
     ordinary.state = .ready;
     try std.testing.expectEqual(@as(?bool, linux), restrictedCapability(.untrusted_web));
     var buf: [256]u8 = undefined;
@@ -13051,6 +13162,114 @@ test "web_untrusted is a build fact, and lifecycle facts never come from the unt
     try std.testing.expectEqual(@as(?bool, false), restrictedCapability(.untrusted_web));
     untrusted.state = .idle;
     ordinary.state = .idle;
+}
+
+test "web_open languages and timezone parse strictly, and the reply says what is in force" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parse = struct {
+        fn f(a: std.mem.Allocator, json: []const u8) !LocaleParse {
+            return parseLocale(a, try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}));
+        }
+    }.f;
+    try t.expect(!(try parse(arena, "{}")).value.present());
+    try t.expect(!(try parse(arena, "{\"languages\":null,\"timezone\":null}")).value.present());
+    const l = (try parse(arena, "{\"languages\":[\"nl-be\",\"nl\",\"en\"],\"timezone\":\"europe/brussels\"}")).value;
+    try t.expectEqualStrings("nl-BE,nl,en in Europe/Brussels", try localeWords(arena, &l));
+    const Bad = struct { []const u8, []const u8 };
+    for ([_]Bad{
+        .{ "{\"languages\":[]}", "a list of 1 to 8" },
+        .{ "{\"languages\":\"nl\"}", "a list of 1 to 8" },
+        .{ "{\"languages\":[1]}", "a list of 1 to 8" },
+        .{ "{\"languages\":[\"aa\",\"ab\",\"ae\",\"af\",\"ak\",\"am\",\"an\",\"ar\",\"as\"]}", "a list of 1 to 8" },
+        .{ "{\"languages\":[\"nl_BE\"]}", "'nl_BE' in languages is not a language tag" },
+        .{ "{\"languages\":[\"nl\",\"NL\"]}", "names 'NL' twice" },
+        .{ "{\"languages\":[\"en-UK\"]}", "write 'GB' instead" },
+        .{ "{\"timezone\":\"Europe/Brussel\"}", "'Europe/Brussel' is not a time zone" },
+        .{ "{\"timezone\":\"\"}", "'' is not a time zone" },
+        .{ "{\"timezone\":2}", "timezone must be the name" },
+    }) |bad| {
+        const f = (try parse(arena, bad[0])).err;
+        try t.expectEqual(mcp.ErrCode.invalid_args, f.code);
+        try t.expect(std.mem.indexOf(u8, f.text, bad[1]) != null);
+    }
+
+    const out = try openResult(arena, .headless, .{ .pane = 1, .identity = .ephemeral, .locale = l }, true, false, null, null, null, "none", null, 1, .{});
+    const fact = (try mcp.expectToolResultShape(arena, "web_open", out)).object.get("structuredContent").?.object.get("page_locale").?.object;
+    try t.expectEqualStrings("nl-BE", fact.get("languages").?.array.items[0].string);
+    try t.expectEqual(@as(usize, 3), fact.get("languages").?.array.items.len);
+    try t.expectEqualStrings("Europe/Brussels", fact.get("timezone").?.string);
+    const zone_only = (try parse(arena, "{\"timezone\":\"Asia/Tokyo\"}")).value;
+    const tabs = try tabsResult(arena, .headless, .{ .views = &.{ .{ .pane = 1, .locale = zone_only }, .{ .pane = 2 } }, .helper = "ready" });
+    const rows = (try mcp.expectToolResultShape(arena, "web_tabs", tabs)).object.get("structuredContent").?.object.get("views").?.array.items;
+    try t.expect(rows[0].object.get("page_locale").?.object.get("languages").? == .null);
+    try t.expect(rows[1].object.get("page_locale") == null);
+    try t.expect(std.mem.indexOf(u8, try resultText(arena, tabs), " [Asia/Tokyo]") != null);
+}
+
+test "pages with one language and zone share a browser, others get their own, and only so many" {
+    const saved_alloc = g_headless_alloc;
+    const saved_dir = g_headless_dir;
+    const saved_instance = g_headless_instance;
+    const saved_mux = g_headless_mux_sock;
+    if (g_engines.items.len != 0 or guiDrivesWeb()) return error.SkipZigTest;
+    const t = std.testing;
+    configureHeadless(t.allocator, "/tmp/sketerm-locale-table-test", null, null, null, false);
+    defer {
+        shutdownHeadless();
+        g_headless_alloc = saved_alloc;
+        g_headless_dir = saved_dir;
+        g_headless_instance = saved_instance;
+        g_headless_mux_sock = saved_mux;
+    }
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const plain = headlessEngine().?;
+    var brussels = pagelocale.Locale{ .timezone = pagelocale.zone("Europe/Brussels").? };
+    try brussels.addLanguage("nl-BE");
+    const belgian = headlessEngineForMode(.{}, .ordinary, &brussels).?;
+    try t.expect(belgian != plain);
+    try t.expect(headlessEngineForMode(.{}, .ordinary, &brussels).? == belgian);
+    try t.expect(headlessEngine().? == plain);
+    try t.expect(headlessEngineForMode(.{}, .public_only, &brussels).? != belgian);
+    try t.expect(headlessRouteEngine(arena, "proxy:http://127.0.0.1:1", null, &brussels).engine != belgian);
+
+    // Nothing runs in it, so the next languages take it over; not while something does.
+    var tokyo = pagelocale.Locale{ .timezone = pagelocale.zone("Asia/Tokyo").? };
+    try t.expect(headlessEngineForMode(.{}, .ordinary, &tokyo).? == belgian);
+    belgian.state = .ready;
+    defer belgian.state = .idle;
+    try t.expect(headlessEngineForMode(.{}, .ordinary, &brussels).? != belgian);
+
+    // It is not the browser this server speaks of, and an open that asks for nothing never lands in it.
+    try t.expect(currentOrdinaryEngine() == null);
+    const ask = struct {
+        fn f(a: std.mem.Allocator, e: *webdrive.Engine, spec: webdrive.ProfileSpec, l: *const pagelocale.Locale) !Fail {
+            return (try openViewConfigured(.{ .headless = e }, a, "https://a.example/", "tab", 800, 600, spec, null, null, null, .{}, null, null, l)).err;
+        }
+    }.f;
+    for ([_]webdrive.ProfileSpec{ .default, .{ .named = "work" } }) |spec| {
+        const refused = try ask(arena, plain, spec, &brussels);
+        try t.expectEqual(mcp.ErrCode.refused, refused.code);
+        try t.expect(std.mem.indexOf(u8, refused.text, "ephemeral:true") != null);
+    }
+    var busy: [MAX_LOCALE_BROWSERS]*webdrive.Engine = undefined;
+    busy[0] = belgian;
+    for (busy[1..], 1..) |*slot, i| {
+        var l = pagelocale.Locale{};
+        try l.addLanguage(&.{ 'x', 'a' + @as(u8, @intCast(i)) });
+        slot.* = headlessEngineForMode(.{}, .ordinary, &l).?;
+        slot.*.state = .ready;
+    }
+    defer for (busy) |e| {
+        e.state = .idle;
+    };
+    const many = try ask(arena, plain, .ephemeral, &brussels);
+    try t.expectEqual(mcp.ErrCode.conflict, many.code);
+    try t.expect(std.mem.indexOf(u8, many.text, "8 browsers") != null);
 }
 
 /// The text block of a tool result, for text-mode assertions.
