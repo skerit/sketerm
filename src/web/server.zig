@@ -76,6 +76,10 @@ const drain_deadline_ms: i64 = 5_000;
 /// log lands within ~15s; this halves the worst-case loss window of an
 /// uncleanly-killed long-lived engine to ~20s of tail.
 const flush_interval_ms: i64 = proto.FLUSH_INTERVAL_MS;
+/// How long an exit waits for the jars (`saveCookies`), and how old the
+/// engine must be to be asked for them.
+const exit_flush_ms: i64 = 1_500;
+const flush_not_before_ms: i64 = 2_000;
 
 /// Concurrent connections the poll array carries. A connect past this
 /// is accepted and immediately closed — fail-closed, like every other
@@ -386,6 +390,7 @@ pub const Server = struct {
     linger_ms: i64 = 0,
     /// Monotonic ms of the last periodic jar flush (see step()).
     last_flush_ms: i64 = 0,
+    started_ms: i64 = 0,
     /// `--stream-dir`: where pushed-stream sockets go. Unset, they go
     /// beside `--socket`, or for a `--socket-fd` helper into a private
     /// directory minted at run (`minted_dir`) and removed at deinit.
@@ -479,6 +484,7 @@ pub const Server = struct {
         // client flush_req has no such window in practice — a client
         // exists to send one only after pages loaded.
         self.last_flush_ms = clock.nowMs();
+        self.started_ms = self.last_flush_ms;
         self.host = cefhost.Host.init(self.gpa, &self.out);
         self.host.profile_dir = self.profile_dir;
         self.host.instance_proxy = self.instance_proxy;
@@ -555,6 +561,22 @@ pub const Server = struct {
         while ((cefhost.openBrowsers() > 0 or cefhost.filterSubBusy(&self.host)) and clock.nowMs() < deadline) {
             cefhost.pump();
             self.host.watchdog(clock.nowMs());
+            _ = c.usleep(2_000);
+        }
+        self.saveCookies();
+    }
+
+    /// Write every jar and wait for it. `cef_shutdown` is supposed to, but a
+    /// named profile's was once found without the cookie set three seconds
+    /// before the exit (1 in 21 runs, on a busy machine).
+    fn saveCookies(self: *Server) void {
+        // As `last_flush_ms` in `run`: a jar that is still being opened
+        // crashes the engine, and in that time nobody logged in anywhere.
+        if (clock.nowMs() - self.started_ms < flush_not_before_ms) return;
+        self.host.flushProfileStores(0, 0);
+        const deadline = clock.nowMs() + exit_flush_ms;
+        while (self.host.pending_flushes.items.len > 0 and clock.nowMs() < deadline) {
+            cefhost.pump();
             _ = c.usleep(2_000);
         }
     }
