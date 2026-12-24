@@ -24507,6 +24507,14 @@ is `zig fmt`-clean under 0.16.
 - The request log of a tab keeps 512 requests instead of 128 (`web/netlog.zig`), in less memory:
   every row had 8 KB for its address. A capture lost requests past 256 waiting at once; now it has
   room for as many as it can record. `web_download` without an address lists its own tab only.
+- A page that may run no scripts says so. A document sandboxed without `allow-scripts` (a site of
+  saved copies sends such a header) runs none of ours either, and the renderer dropped every
+  command for it without a word: `web_open` took 20 s, `web_eval` ended in a timeout. The renderer
+  asks the engine now, and each tool that needs a script answers `scripts_blocked` at once
+  (capability `scripts-blocked`, fact `web_scripts_blocked`); `web_open` succeeds and names the
+  reason in `snapshot_error_code`. Stages: smoke-web 22n, smoke-mcp wn.
+- Found on the way, not worked around: CEF 151 kills the renderer of a `data:` page with an
+  `<iframe srcdoc>`, CEF 158 does not.
 
 ## 2026-12-24: a browser for every day
 
