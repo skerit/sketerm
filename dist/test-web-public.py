@@ -117,6 +117,8 @@ class Server:
                           b"Sec-WebSocket-Accept: " + base64.b64encode(key.digest()) + b"\r\n\r\n\x81\x05hello")
                 s.recv(64)
                 return
+            if target.startswith("/held"):
+                time.sleep(1.5)
             status, kind, body, extra = self.answer(urlsplit(target), headers)
             s.sendall(("HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n"
                        "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n%s\r\n"
@@ -149,7 +151,7 @@ e.source.postMessage(out)};self.onactivate=e=>e.waitUntil(clients.claim())""", "
             return ok, "font/ttf", self.font, ""
         if url.path.endswith(".wav"):
             return ok, "audio/wav", wav(), ""
-        if url.path == "/data.json":
+        if url.path in ("/data.json", "/held.json"):
             return ok, "application/json", b'{"far":true}', ""
         return ok, "text/html", b"<title>Plain page</title>", ""
 
@@ -617,6 +619,20 @@ await new Promise(r=>setTimeout(r,6000));pc.close();other.close();return {seen,t
                 finally:
                     mcp.close()
 
+    def crowd(self, route):
+        """A page that wants more connections at once than any proxy on the way has room for by the old counts."""
+        pane, _ = self.open(route=route)
+        origins = ["http://%s:%d" % (name, port) for name in sorted(PUBLIC) for port in (80, 443)
+                   if name not in ("rebind.test", "mixed.test")]
+        got = self.mcp.evaluate(pane, """
+const all=[];for(const o of %s)for(let i=0;i<12;i++)all.push(fetch(o+'/held.json?'+i,{cache:'no-store',priority:'high'})
+  .then(r=>r.json()).then(j=>j.far===true,()=>false));
+const done=await Promise.all(all);return [done.length,done.filter(x=>x).length];""" % json.dumps(origins))
+        self.assertEqual(got, [240, 240])
+
+    def test_13_a_page_with_very_many_connections(self):
+        self.crowd("direct")
+
     def test_20_via_checks_on_the_far_machine(self):
         if OPTIONS.far_mux:
             got = self.mcp.raw_tool("web_open", url="http://app.test/", snapshot="none", ephemeral=True, route="via:far",
@@ -653,6 +669,7 @@ await new Promise(r=>setTimeout(r,6000));pc.close();other.close();return {seen,t
     def test_22_via_outlives_the_far_daemon(self):
         if OPTIONS.far_mux:
             self.skipTest("the older daemon serves no such view")
+        self.crowd("via:far")
         pane, _ = self.open(route="via:far")
         far = ("XDG_RUNTIME_DIR=%s/far" % self.root).encode()
         ended = 0

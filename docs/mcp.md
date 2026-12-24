@@ -1623,9 +1623,7 @@ fonts, an API), on a machine whose own network must stay out of reach.
 - **Limits.** Service workers and WebSockets have their addresses checked,
   but `block_types`, `allow_schemes` and the budgets do not see them. A
   public address that a router turns back into the network (its own, with a
-  port forwarded) looks public from here and is allowed. All traffic runs
-  through one proxy, for which Chromium keeps at most 32 connections open
-  at once (and 32 WebSockets), over all views of that browser.
+  port forwarded) looks public from here and is allowed.
 
 ### Application-owned navigation guards
 

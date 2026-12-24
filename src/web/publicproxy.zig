@@ -30,9 +30,9 @@ const SpinLock = @import("../util/spinlock.zig").SpinLock;
 const socks5 = @import("../ipc/socks5.zig");
 const webroute = @import("route.zig");
 
-/// Connections at once. Chromium opens 32 per proxy and as many again for
-/// WebSockets; past this one is refused, never queued for ever.
-const MAX_CONNS = 256;
+/// Connections at once; the next waits until one ends. One page was seen
+/// to hold 177 through a proxy, and every view of the helper adds its own.
+const MAX_CONNS = 1024;
 const CONNECT_MS = 30_000;
 /// The far daemon connects without waiting, so its answer is quick unless
 /// its name server is not.
@@ -74,7 +74,7 @@ pub const Proxy = struct {
         sa.sin_addr.s_addr = std.mem.nativeToBig(u32, c.INADDR_LOOPBACK);
         var len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
         if (c.bind(fd, @ptrCast(&sa), len) != 0) return error.BindFailed;
-        if (c.listen(fd, 64) != 0) return error.ListenFailed;
+        if (c.listen(fd, 512) != 0) return error.ListenFailed;
         if (c.getsockname(fd, @ptrCast(&sa), &len) != 0) return error.GetsocknameFailed;
         self.lfd = fd;
         self.port = std.mem.bigToNative(u16, sa.sin_port);
@@ -94,6 +94,7 @@ pub const Proxy = struct {
 
     fn acceptLoop(self: *Proxy) void {
         while (true) {
+            while (self.live.load(.acquire) >= MAX_CONNS) _ = c.usleep(10_000);
             const fd = c.accept(self.lfd, null, null);
             if (fd < 0) {
                 switch (std.posix.errno(fd)) {
@@ -107,11 +108,7 @@ pub const Proxy = struct {
                 }
             }
             _ = c.fcntl(fd, c.F_SETFD, c.FD_CLOEXEC);
-            if (self.live.fetchAdd(1, .acq_rel) >= MAX_CONNS) {
-                _ = self.live.fetchSub(1, .acq_rel);
-                _ = c.close(fd);
-                continue;
-            }
+            _ = self.live.fetchAdd(1, .acq_rel);
             const t = std.Thread.spawn(.{ .stack_size = STACK }, serve, .{ self, fd }) catch {
                 _ = self.live.fetchSub(1, .acq_rel);
                 _ = c.close(fd);

@@ -27,10 +27,14 @@ const webroute = @import("../web/route.zig");
 // Transport: poll loop over a mux Conn
 // ---------------------------------------------------------------------
 
-const MAX_SESSIONS = 64;
+/// Connections one bridge carries at once; the next waits in the listener's
+/// queue until one ends. It was 64, from the days Chromium opened 32 per
+/// proxy: now one page was seen to hold 177, and what found no slot was hung
+/// up on, so files of the page went missing.
+const MAX_SESSIONS = 256;
 /// Per-session client-bound backlog. A stalled browser connection is
 /// closed rather than allowing the bridge's detached worker to grow
-/// without bound (64 sessions therefore retain at most 64 MiB queued).
+/// without bound.
 const MAX_SESSION_OUT = 1 << 20;
 
 const Session = struct {
@@ -102,7 +106,7 @@ pub const Bridge = struct {
         sa.sin_port = std.mem.nativeToBig(u16, want_port);
         sa.sin_addr.s_addr = std.mem.nativeToBig(u32, c.INADDR_LOOPBACK);
         if (c.bind(lfd, @ptrCast(&sa), @sizeOf(c.struct_sockaddr_in)) != 0) return error.BindFailed;
-        if (c.listen(lfd, 16) != 0) return error.ListenFailed;
+        if (c.listen(lfd, 512) != 0) return error.ListenFailed;
         // Read back the actual port when auto-picked.
         var got = std.mem.zeroes(c.struct_sockaddr_in);
         var glen: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
@@ -262,7 +266,7 @@ pub const Bridge = struct {
                 .events = pump.muxEvents(true),
                 .revents = 0,
             };
-            fds[1] = .{ .fd = self.listen_fd, .events = if (mux_blocked) 0 else c.POLLIN, .revents = 0 };
+            fds[1] = .{ .fd = self.listen_fd, .events = if (mux_blocked or self.freeSlot() == null) 0 else c.POLLIN, .revents = 0 };
             fds[2] = .{ .fd = stop.read_fd, .events = c.POLLIN, .revents = 0 };
             for (&self.sessions, 0..) |*s, i| {
                 fds[3 + i] = .{
