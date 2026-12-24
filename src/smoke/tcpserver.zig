@@ -157,7 +157,7 @@ pub fn respondOk(afd: c_int, ctype: []const u8, body: []const u8, extra: []const
 /// already has the bytes for (favicon probes especially), and the
 /// SIGPIPE that follows would kill the whole rig, not this one request.
 pub fn respond(afd: c_int, status: []const u8, ctype: []const u8, body: []const u8, extra: []const u8) void {
-    var head: [512]u8 = undefined;
+    var head: [1024]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &head,
         "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-store\r\n{s}Connection: close\r\n\r\n",

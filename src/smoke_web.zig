@@ -58,6 +58,7 @@ const unsetEnv = @import("util/env.zig").unset;
 const smoke_tls = @import("smoke_tls.zig");
 const smoke_pdf = @import("smoke/pdf.zig");
 const tcpserver = @import("smoke/tcpserver.zig");
+const scriptless = @import("smoke/scriptless.zig");
 const FedcmFixture = @import("smoke/fedcm_fixture.zig").FedcmFixture;
 const unixsock = @import("smoke/unixsock.zig");
 const userns = @import("util/userns.zig");
@@ -1640,6 +1641,7 @@ const Client = struct {
     rich_text: [256]u8 = @splat(0),
     rich_text_len: usize = 0,
     sem_result_request: u32 = 0,
+    sem_result_refusal: proto.SemRefusal = .none,
 
     query_out: [16 * 1024]u8 = @splat(0),
     query_len: usize = 0,
@@ -1870,6 +1872,20 @@ const Client = struct {
             .kind = @intFromEnum(@TypeOf(value).tag),
             .payload = .{ .s = payload.items },
         });
+    }
+
+    /// Milliseconds until the helper refused `value` for want of scripts.
+    fn refusedIn(self: *Client, value: anytype) i64 {
+        const request: u32 = 8_800;
+        self.sem_result_request = 0;
+        self.sendSemantic(request, value);
+        const start = nowMs();
+        while (self.sem_result_request != request) {
+            if (nowMs() - start > 2_000) fail("a page that may run no scripts left " ++ @typeName(@TypeOf(value)) ++ " unanswered");
+            self.pump(5);
+        }
+        if (self.sem_result_refusal != .scripts_blocked) fail("a page that may run no scripts answered " ++ @typeName(@TypeOf(value)) ++ " without its reason");
+        return nowMs() - start;
     }
 
     /// Wait for helper output. The engine paces itself, so nothing has
@@ -2591,6 +2607,7 @@ const Client = struct {
             .sem_result => {
                 const result = proto.decode(proto.SemResult, frame.payload) catch fail("sem_result decode");
                 self.sem_result_request = result.request;
+                self.sem_result_refusal = result.refusal;
                 self.handle(.{ .tag = @enumFromInt(result.kind), .payload = result.payload.s });
             },
             .sem_snapshot => {
@@ -10666,6 +10683,77 @@ fn runClientShareStage(cl: *Client) void {
     pass("stage 22s client's share (link and tooltip text, keys the page left alone, full screen and back, the desktop's colours, a middle click, find, site icons)");
 }
 
+/// Stage 22n: a page that may run no scripts (sandboxed without
+/// allow-scripts) refuses every semantic request at once and by name, and
+/// takes no renderer down. The same view then shows ordinary pages, one with
+/// such documents in frames, and one whose own scripts alone are off.
+fn runScriptlessStage(cl: *Client) void {
+    var srv = scriptless.Server{};
+    if (!srv.start()) fail("stage 22n: loopback HTTP server would not start");
+    defer srv.deinit();
+    var url_buf: [64]u8 = undefined;
+    cl.crashed = false;
+
+    var worst: i64 = 0;
+    for (0..2) |round| {
+        cl.navigate(srv.url(&url_buf, "/copy"));
+        // The first one of a page asks the renderer, the rest are known.
+        worst = @max(worst, cl.refusedIn(proto.SemEval{ .view = view_id, .flags = 0, .timeout_ms = 5000, .code = .{ .s = "document.title" } }));
+        worst = @max(worst, cl.refusedIn(proto.SemSnapshotReq{ .view = view_id, .mode = @intFromEnum(proto.SnapMode.full), .detail = 1, .scope = 0 }));
+        worst = @max(worst, cl.refusedIn(proto.SemRead{ .view = view_id }));
+        worst = @max(worst, cl.refusedIn(proto.SemReadIds{ .view = view_id }));
+        worst = @max(worst, cl.refusedIn(proto.SemQueryReq{ .view = view_id, .kind = @intFromEnum(proto.SemQuery.find_text), .arg = "Copied" }));
+        worst = @max(worst, cl.refusedIn(proto.SemQueryReq{ .view = view_id, .kind = @intFromEnum(proto.SemQuery.page), .arg = "{\"what\":\"links\"}" }));
+        worst = @max(worst, cl.refusedIn(proto.SemAction{ .view = view_id, .id = 1, .action = @intFromEnum(proto.SemAct.click), .arg = "" }));
+        worst = @max(worst, cl.refusedIn(proto.SemExpand{ .view = view_id, .id = 1, .off = 0, .len = 100 }));
+        // A client without request ids reads why.
+        if (std.mem.indexOf(u8, cl.evalWait("document.title", false, 2_000), "may run no scripts") == null)
+            fail("stage 22n: a refusal without a request id does not say why");
+        if (!cl.waitCenterColor(.{ 255, 0, 0 }, 10_000)) fail("stage 22n: the page itself was not painted");
+
+        // The state belongs to that document alone.
+        for ([_][2][]const u8{ .{ "/plain", "Plain" }, .{ "/csp", "Csp" }, .{ "/allowed", "Allowed" }, .{ "/framed", "Framed" } }) |page| {
+            cl.navigate(srv.url(&url_buf, page[0]));
+            if (std.mem.indexOf(u8, cl.evalWait("document.title", false, 10_000), page[1]) == null) {
+                say(page[0]);
+                fail("stage 22n: an ordinary page after it does not evaluate");
+            }
+            const snaps = cl.sem_seq;
+            cl.send(proto.SemSnapshotReq{ .view = view_id, .mode = @intFromEnum(proto.SnapMode.full), .detail = 1, .scope = 0 });
+            if (!cl.waitSeq(&cl.sem_seq, snaps, 10_000) or std.mem.indexOf(u8, cl.sem_last[0..cl.sem_last_len], page[1]) == null)
+                fail("stage 22n: an ordinary page after it gives no tree");
+        }
+        if (round == 0) continue;
+        // Back over /allowed, /csp and /plain to the page itself, from the
+        // engine's cache or not, and on to a blank one.
+        for (0..4) |_| {
+            const load = cl.load_seq;
+            cl.send(proto.NavAction{ .view = view_id, .action = @intFromEnum(proto.NavAct.back) });
+            if (!cl.waitSeq(&cl.load_seq, load, 10_000)) fail("stage 22n: going back did not load");
+        }
+        worst = @max(worst, cl.refusedIn(proto.SemRead{ .view = view_id }));
+        cl.navigate("about:blank");
+        if (std.mem.indexOf(u8, cl.evalWait("String(6*7)", false, 10_000), "42") == null) fail("stage 22n: a blank page after it does not evaluate");
+    }
+    // Requests on their way while the page changes under them.
+    for (0..10) |i| {
+        cl.send(proto.Navigate{ .view = view_id, .url = srv.url(&url_buf, if (i % 2 == 0) "/copy" else "/framed") });
+        cl.sendSemantic(9_000 + @as(u32, @intCast(i)), proto.SemRead{ .view = view_id });
+        _ = cl.drive(if (i % 3 == 0) 5 else 60, 0);
+    }
+    cl.navigate(srv.url(&url_buf, "/plain"));
+    // The load that ended may still be one of those.
+    const until = nowMs() + 10_000;
+    while (std.mem.indexOf(u8, cl.evalWait("document.title", false, 10_000), "Plain") == null) {
+        if (nowMs() > until) fail("stage 22n: the view did not survive quick navigation");
+        _ = cl.drive(50, 0);
+    }
+    if (cl.crashed) fail("stage 22n: a renderer died");
+    if (!cl.acks(.scripts_blocked)) fail("stage 22n: hello_ack lacks the scripts-blocked capability");
+    std.debug.print("smoke-web: MEASURED refusal of a script-less page: worst {d} ms\n", .{worst});
+    pass("stage 22n script-less page (every request refused at once, ordinary pages before, after and around it work, no renderer died)");
+}
+
 /// Stage 22r: the repaint fence (`frame_repaint`, capability "frame-repaint").
 ///
 /// A still page paints nothing (stage 20), so a client photographing one
@@ -10964,6 +11052,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         reapHelperTimeout(pid, "share-only teardown", 15_000);
         cleanup();
         say("smoke-web: PASS (client's share only)");
+        return 0;
+    }
+    if (c.getenv("SKETERM_SMOKE_WEB_SCRIPTLESS_ONLY") != null) {
+        runScriptlessStage(&cl);
+        cl.send(proto.ViewDestroy{ .view = view_id });
+        cl.deinit();
+        reapHelperTimeout(pid, "scriptless-only teardown", 15_000);
+        cleanup();
+        say("smoke-web: PASS (script-less page only)");
         return 0;
     }
     if (c.getenv("SKETERM_SMOKE_WEB_MOTION_ONLY") != null) {
@@ -12422,6 +12519,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     runRepaintStage(&cl);
     runClientShareStage(&cl);
+    runScriptlessStage(&cl);
 
     // ── Stage 22b: a view created AT a url mints ONE document ──────
     //

@@ -13,6 +13,7 @@ const bindir = @import("smoke/bindir.zig");
 const c = @import("c.zig").c;
 const unsetEnv = @import("util/env.zig").unset;
 const tcpserver = @import("smoke/tcpserver.zig");
+const scriptless = @import("smoke/scriptless.zig");
 const pathz = @import("util/pathz.zig");
 const lifetime = @import("util/lifetime.zig");
 const muxclient = @import("mux/client.zig");
@@ -793,6 +794,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
         webReadStage(allocator, exe, rt);
         say("smoke-mcp: focused web reading ok");
+        return 0;
+    }
+    if (c.getenv("SKETERM_SMOKE_MCP_WEBSCRIPTLESS_ONLY") != null) {
+        var bin_buf: [4096:0]u8 = undefined;
+        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the script-less stage");
+        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
+        defer _ = unsetEnv("SKETERM_WEB_BIN");
+        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
+        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
+        webScriptlessStage(allocator, exe);
+        say("smoke-mcp: focused script-less page ok");
         return 0;
     }
     if (c.getenv("SKETERM_SMOKE_MCP_WEBPERSIST_ONLY") != null) {
@@ -9837,6 +9849,97 @@ fn globalsPrint(arena: std.mem.Allocator, m: *Mcp, comptime what: []const u8) []
     return arena.dupe(u8, v.string) catch fail("oom");
 }
 
+fn evalTitle(arena: std.mem.Allocator, m: *Mcp) []const u8 {
+    const r = capSc(arena, m.callToolTimeout("web_eval", "{\"code\":\"document.title\"}", 30_000), "wn: eval of an ordinary page", false);
+    return scStr(r.get("value").?.object, "value", "wn: eval of an ordinary page");
+}
+
+/// Stage wn: a page that may run no scripts, over the tools. It opens and is
+/// photographed, says why it has no tree, and every tool that needs a script
+/// in it refuses at once with `scripts_blocked`, never a timeout. The same
+/// tab, and an ordinary page with such documents in frames, work as before.
+fn webScriptlessStage(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var srv = scriptless.Server{};
+    if (!srv.start()) fail("wn: could not bind the loopback fixture");
+    defer srv.deinit();
+    var args: [512]u8 = undefined;
+    var url_buf: [64]u8 = undefined;
+
+    var m = Mcp.spawn(allocator, exe, &.{});
+    m.initialize();
+    if (capSc(arena, m.callTool("capabilities", "{}"), "wn: capabilities", false).get("web_scripts_blocked").? != .null)
+        fail("wn: web_scripts_blocked is claimed before any helper runs");
+    m.sendTool("web_open", std.fmt.bufPrint(&args, "{{\"url\":\"{s}\",\"width\":800,\"height\":600,\"profile\":\"copies\",\"policy\":{{\"allow_private_addresses\":true}},\"label\":\"wn\"}}", .{srv.url(&url_buf, "/copy")}) catch unreachable);
+    const opened = capSc(arena, m.recvLine(60_000), "wn: open", false);
+    if (!opened.get("settled").?.bool) fail("wn: the page did not settle");
+    expectFact(opened, "title", "Copy", "wn: the page did not open");
+    expectFact(opened, "snapshot_error_code", "scripts_blocked", "wn: the open does not say why it has no tree");
+    expectContains(scStr(opened, "snapshot_error", "wn: open"), "may run no scripts", "wn: the open does not say why it has no tree");
+    if (!capSc(arena, m.callTool("capabilities", "{}"), "wn: capabilities after start", false).get("web_scripts_blocked").?.bool)
+        fail("wn: the built helper does not report scripts-blocked");
+
+    var worst: i64 = 0;
+    inline for (.{
+        .{ "web_eval", "{\"code\":\"document.title\"}" },
+        .{ "web_eval", "{\"code\":\"1\",\"await\":true}" },
+        .{ "web_snapshot", "{}" },
+        .{ "web_read", "{}" },
+        .{ "web_read", "{\"mode\":\"raw\"}" },
+        .{ "web_read", "{\"mode\":\"links\"}" },
+        .{ "web_query", "{\"kind\":\"find_text\",\"arg\":\"Copied\"}" },
+        .{ "web_act", "{\"name\":\"Copied link\"}" },
+        .{ "web_act", "{\"id\":1}" },
+        .{ "web_expand", "{\"id\":1}" },
+        .{ "web_wait", "{\"for\":\"selector\",\"arg\":\"h1\",\"timeout_ms\":20000}" },
+        .{ "web_wait", "{\"for\":\"text\",\"arg\":\"Copied\",\"timeout_ms\":20000}" },
+        .{ "web_wait", "{\"for\":\"idle\",\"timeout_ms\":20000}" },
+        .{ "web_scroll", "{\"to\":\"bottom\"}" },
+        .{ "web_inspect", "{}" },
+    }) |call| {
+        const start = nowMs();
+        const e = capSc(arena, m.callToolTimeout(call[0], call[1], 30_000), "wn: " ++ call[0] ++ call[1], true).get("error").?.object;
+        const took = nowMs() - start;
+        expectFact(e, "code", "scripts_blocked", "wn: " ++ call[0] ++ call[1] ++ " has another code");
+        if (e.get("retryable").?.bool) fail("wn: a page that may run no scripts is called retryable");
+        if (took > 2_000) fail("wn: " ++ call[0] ++ call[1] ++ " was not refused at once");
+        worst = @max(worst, took);
+    }
+
+    // What needs no script goes on.
+    expectContains(m.callToolTimeout("web_screenshot", "{}", 30_000), "\"image\"", "wn: no picture of the page");
+    _ = capSc(arena, m.callToolTimeout("web_scroll", "{\"dy\":100}", 30_000), "wn: wheel", false);
+    _ = capSc(arena, m.callToolTimeout("web_key", "{\"keys\":\"Tab\"}", 30_000), "wn: key", false);
+
+    // The same tab: an ordinary page, back, and forward again.
+    m.sendTool("web_navigate", std.fmt.bufPrint(&args, "{{\"url\":\"{s}\",\"snapshot\":\"full\"}}", .{srv.url(&url_buf, "/plain")}) catch unreachable);
+    expectContains(scStr(capSc(arena, m.recvLine(40_000), "wn: to an ordinary page", false), "snapshot", "wn: ordinary snapshot"), "Plain heading", "wn: the ordinary page gives no tree");
+    if (!std.mem.eql(u8, evalTitle(arena, &m), "Plain")) fail("wn: eval does not work again");
+    const back = capSc(arena, m.callToolTimeout("web_navigate", "{\"action\":\"back\",\"snapshot\":\"full\"}", 40_000), "wn: back", false);
+    expectFact(back, "snapshot_error_code", "scripts_blocked", "wn: going back does not say why it has no tree");
+    _ = capSc(arena, m.callToolTimeout("web_navigate", "{\"action\":\"forward\"}", 40_000), "wn: forward", false);
+    if (!std.mem.eql(u8, evalTitle(arena, &m), "Plain")) fail("wn: eval does not work after forward");
+
+    // Such documents in the frames of an ordinary page, and a page whose
+    // own scripts alone are off. Each in the one tab there is.
+    for ([_][2][]const u8{ .{ "/framed", "Framed" }, .{ "/csp", "Csp" }, .{ "/allowed", "Allowed" } }) |page| {
+        _ = capSc(arena, m.callTool("web_close", "{\"label\":\"wn\"}"), "wn: close", false);
+        m.sendTool("web_open", std.fmt.bufPrint(&args, "{{\"url\":\"{s}\",\"label\":\"wn\"}}", .{srv.url(&url_buf, page[0])}) catch unreachable);
+        const r = capSc(arena, m.recvLine(40_000), "wn: open an ordinary page", false);
+        expectContains(scStr(r, "snapshot", "wn: open an ordinary page"), page[1], "wn: an ordinary page came without its tree");
+        if (!std.mem.eql(u8, evalTitle(arena, &m), page[1])) fail("wn: an ordinary page does not evaluate");
+    }
+    const tabs = m.callTool("web_tabs", "{}");
+    if (std.mem.indexOf(u8, tabs, "crash") != null) {
+        say(tabs);
+        fail("wn: a renderer died");
+    }
+    std.debug.print("smoke-mcp: MEASURED refusal of a script-less page: worst {d} ms\n", .{worst});
+    m.closeStdinWait();
+}
+
 /// Stage wr: the reading tools against the real helper. find_text on a
 /// page never snapshotted (fresh, after a navigation, after a late
 /// render, and through the client-side walk an older helper needs);
@@ -10313,6 +10416,8 @@ fn webOnly(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) u
     say("smoke-mcp: focused stdin hangup ok");
     webReadStage(allocator, exe, rt);
     say("smoke-mcp: focused web reading ok");
+    webScriptlessStage(allocator, exe);
+    say("smoke-mcp: focused script-less page ok");
     webPersistStage(allocator, exe, rt);
     say("smoke-mcp: focused web persistence facts ok");
     killDaemonsUnderRt(rt, allocator);
