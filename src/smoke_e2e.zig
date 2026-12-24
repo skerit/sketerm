@@ -11479,13 +11479,22 @@ fn findConfirm(allocator: std.mem.Allocator, app: *appdrive.App, parent: u32, kn
 /// button has the focus; pressed again it changes nothing.
 fn executeMirror(allocator: std.mem.Allocator, app: *appdrive.App, cw: u32, known: []const u32) ?Confirm {
     for (0..3) |_| {
-        if (!clickOcrWordScaled(allocator, app, cw, "Mirror:", 1, 8_000)) continue;
+        if (!clickOcrWordScaled(allocator, app, cw, "Mirror:", 1, 8_000)) {
+            say("files compare: the Mirror button was not found, trying again");
+            continue;
+        }
         pumpRenameFor(app, 600);
         // By keyboard: its white-on-blue label does not OCR, and a bare
         // "Execute" matches the info line ("..., then Execute."). The click
         // left the focus on Mirror; Close and Execute Sync follow it.
-        if (!executeSyncByKeyboard(app, cw)) continue;
+        if (!executeSyncByKeyboard(app, cw)) {
+            say("files compare: a key was refused, trying again");
+            continue;
+        }
         if (findConfirm(allocator, app, cw, known, "Trash", "and", 15_000)) |at| return at;
+        say("files compare: no confirmation after Execute Sync, trying again");
+        viewerShot(allocator, app, cw, "files-cmp-noconfirm");
+        if (hasToplevelOtherThan(app, known)) |d| viewerShot(allocator, app, d, "files-cmp-dialog");
     }
     return null;
 }
@@ -11586,10 +11595,8 @@ fn filesCompareSyncStage(
         known[n_known] = cw;
         n_known += 1;
     }
-    const first_confirm = executeMirror(allocator, app, cw, known[0..n_known]) orelse {
-        viewerShot(allocator, app, cw, "files-cmp-noconfirm");
+    const first_confirm = executeMirror(allocator, app, cw, known[0..n_known]) orelse
         return "files compare: Execute with a mirror deletion asked for no confirmation";
-    };
     if (c.access(extra.ptr, c.F_OK) != 0) return "files compare: the deletion ran before its confirmation";
     app.pressKey(first_confirm.win, "Escape") catch return "files compare: Escape failed";
     pumpRenameFor(app, 2_000);
