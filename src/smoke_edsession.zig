@@ -3,7 +3,7 @@
 //!
 //! Thirty files, a note that was never saved and a change to a file that was not saved either, in one row of tabs
 //! and then in two halves. The window closes without a question, and the next start has all of it: after a close,
-//! after SIGTERM and after SIGKILL. A file
+//! after SIGTERM and after SIGKILL. One note is in both halves at once for a while. A file
 //! that went away keeps its tab, one that changed on disk keeps both texts, and a second program beside the first
 //! neither takes the session nor loses what is typed into it.
 //!
@@ -388,7 +388,7 @@ fn fold(win: u32) !void {
 }
 
 /// End the editor each way and start it without files: nothing differs, and nothing was asked.
-fn comesBack(first: u32, want: session.State) !u32 {
+fn comesBack(first: u32, want: session.State, front: []const u8) !u32 {
     var win = first;
     for ([_]Ending{ .close, .term, .kill }) |how| {
         try end(0, win, how);
@@ -397,7 +397,7 @@ fn comesBack(first: u32, want: session.State) !u32 {
         const now = try savedAgain(before);
         defer now.deinit();
         try same(want, now.value, @tagName(how));
-        try titleHas(win, "*Untitled");
+        try titleHas(win, front);
         say("back after {s}", .{@tagName(how)});
     }
     shot("back");
@@ -472,6 +472,97 @@ fn filesMoved(first: u32, want: session.State) !u32 {
     if (!kept(find(now.value, "note-30.md").?.text, CHANGE)) return wrong("the unsaved change is lost", .{});
     if (!holds(changed, "another program")) return wrong("the file on disk was overwritten", .{});
     say("a missing file keeps its tab, a changed one both texts", .{});
+    return win;
+}
+
+/// The one word typed at the start of a note both halves show.
+const HEAD = "typed_in_the_other_half";
+
+/// One note in both halves: what is typed in one is there in the other, each has its own caret, one undo takes it
+/// back from either, and closing one of the two asks nothing and loses nothing.
+fn inBoth(first: u32) !u32 {
+    var win = first;
+    try press(win, "ctrl+Page_Up");
+    if (!cleanTitle(win)) return wrong("the note beside the unsaved one is unsaved too", .{});
+    try press(win, "ctrl+Home");
+    try press(win, "Down");
+    try press(win, "Down");
+    const One = struct {
+        fn front(half: model.PaneState) model.FileState {
+            return half.files[@intCast(half.active)];
+        }
+
+        fn alone(_: void, s: session.State) bool {
+            return s.halves.len == 1 and front(s.halves[0]).cursor > 0 and front(s.halves[0]).text.len == 0 and front(s.halves[0]).spec.len > 0;
+        }
+
+        /// The caret of the half that was there first, that of the new one, and whether the word is in the text.
+        const Want = struct { spec: []const u8, first: u64, second: u64, word: bool };
+
+        fn twice(w: Want, s: session.State) bool {
+            if (s.halves.len != 2 or s.halves[1].files.len != 1) return false;
+            const a = front(s.halves[0]);
+            const b = front(s.halves[1]);
+            if (!std.mem.eql(u8, a.spec, w.spec) or !std.mem.eql(u8, b.spec, w.spec) or !std.mem.eql(u8, a.text, b.text)) return false;
+            return a.cursor == w.first and b.cursor == w.second and (a.text.len > 0) == w.word and (!w.word or kept(a.text, HEAD));
+        }
+    };
+    const was = try saved("a clean note in front", {}, One.alone);
+    defer was.deinit();
+    const note = One.front(was.value.halves[0]);
+    const name = std.fs.path.basename(note.spec);
+    const at = note.cursor;
+
+    try press(win, "shift+F6");
+    try titleHas(win, name);
+    (try saved("the note in both halves, at the same place", One.Want{ .spec = note.spec, .first = at, .second = at, .word = false }, One.twice)).deinit();
+    try press(win, "ctrl+Home");
+    try typed(win, HEAD);
+    try titleHas(win, "*");
+    (try saved("the caret of the first half behind the word", One.Want{ .spec = note.spec, .first = at + HEAD.len, .second = HEAD.len, .word = true }, One.twice)).deinit();
+    shot("both");
+
+    // Read in the half nobody typed in.
+    try press(win, "F6");
+    try titleHas(win, "*");
+    try press(win, "ctrl+a");
+    try press(win, "ctrl+c");
+    const asked = clock.nowMs();
+    while (drive.?.clip_offer == null and clock.nowMs() - asked < STEP_MS) pumpFor(50);
+    const text = drive.?.getClipboard(5000) catch |err| return wrong("nothing was copied in the other half ({s})", .{@errorName(err)});
+    defer g_alloc.free(text);
+    if (!std.mem.startsWith(u8, text, HEAD ++ "# Note")) return wrong("the other half has \"{s}\"", .{text[0..@min(text.len, 60)]});
+
+    // Taken back there too, and done again.
+    try press(win, "ctrl+z");
+    if (!cleanTitle(win)) return wrong("one undo does not take back what the other half typed", .{});
+    try press(win, "ctrl+y");
+    try titleHas(win, "*");
+    try press(win, "ctrl+Home");
+    try press(win, "Down");
+    const line2 = std.mem.indexOfScalar(u8, text, '\n').? + 1;
+    const state = try saved("two carets in one unsaved text", One.Want{ .spec = note.spec, .first = line2, .second = 0, .word = true }, One.twice);
+    defer state.deinit();
+    win = try comesBack(win, state.value, name);
+
+    // The first view goes: no question, and the text is still open and unsaved in the other.
+    try press(win, "ctrl+w");
+    (try saved("the note in the second half alone", note.spec, struct {
+        fn ok(spec: []const u8, s: session.State) bool {
+            if (s.halves.len != 2 or s.halves[0].files.len != FILES or s.halves[1].files.len != 1) return false;
+            const b = s.halves[1].files[0];
+            return std.mem.eql(u8, b.spec, spec) and kept(b.text, HEAD);
+        }
+    }.ok)).deinit();
+    try press(win, "F6");
+    try titleHas(win, "*");
+    try press(win, "ctrl+shift+r");
+    (try saved("one half again", {}, struct {
+        fn ok(_: void, s: session.State) bool {
+            return s.halves.len == 1 and s.halves[0].files.len == FILES + 1 and kept(s.halves[0].files[FILES].text, HEAD);
+        }
+    }.ok)).deinit();
+    say("one note in both halves: one text, two carets", .{});
     return win;
 }
 
@@ -564,13 +655,14 @@ fn twoPrograms(first: u32) !void {
 fn run() !void {
     const f = try fill();
     defer f.state.deinit();
-    var win = try comesBack(f.win, f.state.value);
+    var win = try comesBack(f.win, f.state.value, "*Untitled");
     try alongTheRow(win);
     const halves = try split(win);
     defer halves.deinit();
-    win = try comesBack(win, halves.value);
+    win = try comesBack(win, halves.value, "*Untitled");
     win = try filesMoved(win, halves.value);
     try fold(win);
+    win = try inBoth(win);
     try windowBeside(win);
     try twoPrograms(win);
 }
