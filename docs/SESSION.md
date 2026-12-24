@@ -24499,6 +24499,14 @@ is `zig fmt`-clean under 0.16.
   `mux/daemon_stream.zig` does that in a process of its own, for every `stream_open`.
 - `zig build smoke-web-public` runs it against three machines in network namespaces, with their own
   name server, real public and private addresses, and a sniffer that says what left.
+- A policy's host lists take `*` alone: any host (`netpolicy.ANY_HOST`, helper capability
+  `policy-any-host`, fact `web_policy_any_host`). The same program needed it for pages that lead
+  elsewhere themselves, and sends its traffic through a proxy that judges every host. It never
+  covers a host written as a private address, and beside `public_subresources` it means any public
+  host for the page too.
+- The request log of a tab keeps 512 requests instead of 128 (`web/netlog.zig`), in less memory:
+  every row had 8 KB for its address. A capture lost requests past 256 waiting at once; now it has
+  room for as many as it can record. `web_download` without an address lists its own tab only.
 
 ## 2026-12-24: a browser for every day
 
