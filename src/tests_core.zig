@@ -457,6 +457,7 @@ comptime {
     _ = @import("util/percent.zig");
     _ = @import("util/suggest.zig");
     _ = @import("util/platform.zig");
+    _ = @import("util/autofill.zig");
     _ = @import("util/lifetime.zig");
     _ = @import("util/png.zig");
     _ = @import("util/shellintegration.zig");

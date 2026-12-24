@@ -241,8 +241,12 @@ const Rig = struct {
     fn go(self: *Rig, n: usize, port: u16, path: []const u8) ?Row {
         var buf: [64]u8 = undefined;
         const url = std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}{s}", .{ port, path }) catch return null;
-        self.app.typeText(self.win, url) catch return null;
-        self.pump(200);
+        return self.typed(n, url, path);
+    }
+
+    fn typed(self: *Rig, n: usize, address: []const u8, path: []const u8) ?Row {
+        self.app.typeText(self.win, address) catch return null;
+        self.pump(400);
         return self.after("Enter", n, path);
     }
 };
@@ -347,6 +351,18 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     _ = rig.after("ctrl+w", 2, "/two") orelse return "Ctrl+W did not close the incognito tab";
 
     rig.press("ctrl+n");
+    // The start of a name goes where its site is, once it was gone to twice.
+    for ([_][]const u8{ "/one", "/two" }) |path| {
+        var buf: [64]u8 = undefined;
+        const address = std.fmt.bufPrint(&buf, "rigkeys.localhost:{d}{s}", .{ port, path }) catch return "web-keys address";
+        rig.press("ctrl+l");
+        const row = rig.typed(2, address, path) orelse return "a named address did not load";
+        if (std.mem.indexOf(u8, row.url, "rigkeys") == null) return "a named address went to another page";
+    }
+    rig.press("ctrl+l");
+    const filled = rig.typed(2, "rigk", "/") orelse return "the start of a known address did not go there";
+    if (!std.mem.startsWith(u8, filled.url, "http://rigkeys.localhost:")) return "the start of a known address went elsewhere";
+
     if (!rig.count(3)) return "Ctrl+N opened no window with a page in it";
     return null;
 }

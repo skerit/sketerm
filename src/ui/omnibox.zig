@@ -28,6 +28,7 @@
 
 const std = @import("std");
 const c = @import("../c.zig").c;
+const autofill = @import("../util/autofill.zig");
 const cast = @import("../util/cast.zig");
 const suggest = @import("../util/suggest.zig");
 const commandcat = @import("commandcat.zig");
@@ -41,6 +42,8 @@ const WebFace = webface.WebFace;
 const DEBOUNCE_MS: c_uint = 120;
 const MAX_ROWS: usize = 10;
 const HISTORY_MAX: u32 = 8;
+/// Pages the bar completes from, those gone to most.
+const PAGES_MAX: u32 = 200;
 
 pub const Omnibox = struct {
     allocator: std.mem.Allocator,
@@ -72,11 +75,28 @@ pub const Omnibox = struct {
     /// Rows currently shown, parallel to the listbox children.
     shown: std.ArrayList(suggest.Candidate) = .empty,
 
+    /// What the user typed: the bar may show more (`filled`).
+    typed_buf: [suggest.query_max]u8 = undefined,
+    typed_len: usize = 0,
+    /// The rest of an address the bar wrote after it, selected, so that the
+    /// next key takes its place.
+    filled: ?struct { text: []const u8, url: []const u8 } = null,
+    fill_arena: std.heap.ArenaAllocator,
+    /// The user's last change added to the text, so the bar may as well.
+    may_fill: bool = false,
+    fill_id: c.guint = 0,
+    /// Pages of the history to complete from, asked for once per visit to
+    /// the bar.
+    pages_arena: std.heap.ArenaAllocator,
+    pages: []const autofill.Page = &.{},
+    pages_asked: bool = false,
+
     debounce_id: c.guint = 0,
     /// Distinct webstore-callback anchors: cancelling one class of
     /// pending reply must not drop the other.
     hist_anchor: u8 = 0,
     bm_anchor: u8 = 0,
+    pages_anchor: u8 = 0,
     /// Model generation the outstanding history request answers.
     hist_gen: u64 = 0,
     severed: bool = false,
@@ -93,6 +113,8 @@ pub const Omnibox = struct {
             .hist_arena = std.heap.ArenaAllocator.init(allocator),
             .bm_arena = std.heap.ArenaAllocator.init(allocator),
             .cat_arena = std.heap.ArenaAllocator.init(allocator),
+            .fill_arena = std.heap.ArenaAllocator.init(allocator),
+            .pages_arena = std.heap.ArenaAllocator.init(allocator),
         };
         errdefer allocator.destroy(self);
 
@@ -173,6 +195,9 @@ pub const Omnibox = struct {
             _ = c.g_source_remove(self.debounce_id);
             self.debounce_id = 0;
         }
+        if (self.fill_id != 0) _ = c.g_source_remove(self.fill_id);
+        self.fill_id = 0;
+        webstore.cancelFor(@ptrCast(&self.pages_anchor));
         webstore.cancelFor(@ptrCast(&self.hist_anchor));
         webstore.cancelFor(@ptrCast(&self.bm_anchor));
         if (!widgets_dead) {
@@ -205,6 +230,8 @@ pub const Omnibox = struct {
         self.hist_arena.deinit();
         self.bm_arena.deinit();
         self.cat_arena.deinit();
+        self.fill_arena.deinit();
+        self.pages_arena.deinit();
         self.allocator.destroy(self);
     }
 
@@ -220,6 +247,7 @@ pub const Omnibox = struct {
         // its inner GtkText, so `has_focus` on the entry never fires
         // and the dropdown would never open.)
         if (!webface.focusWithin(self.entry)) return;
+        self.noteTyped();
         if (self.debounce_id != 0) _ = c.g_source_remove(self.debounce_id);
         self.debounce_id = c.g_timeout_add(DEBOUNCE_MS, &onDebounce, self);
     }
@@ -228,8 +256,7 @@ pub const Omnibox = struct {
         const self = cast.userData(Omnibox, user);
         self.debounce_id = 0;
         if (self.severed) return 0;
-        const text_c = c.gtk_editable_get_text(@ptrCast(self.entry));
-        const text = if (text_c != null) std.mem.span(@as([*:0]const u8, @ptrCast(text_c))) else "";
+        const text = self.typed_buf[0..self.typed_len];
         if (text.len == 0) {
             self.model.setQuery("");
             self.hide();
@@ -243,6 +270,59 @@ pub const Omnibox = struct {
         self.loadCommands();
         self.model.setQuery(text);
         return 0; // one-shot
+    }
+
+    fn barText(self: *Omnibox) []const u8 {
+        const text = c.gtk_editable_get_text(@ptrCast(self.entry)) orelse return "";
+        return std.mem.span(@as([*:0]const u8, @ptrCast(text)));
+    }
+
+    /// The text of the bar changed. A deletion at its end leaves less than
+    /// was typed, and must not be filled up again.
+    fn noteTyped(self: *Omnibox) void {
+        const text = self.barText();
+        // Our own change, or the same text again.
+        if (self.filled) |f| if (std.mem.eql(u8, text, f.text)) return;
+        self.filled = null;
+        const before = self.typed_buf[0..self.typed_len];
+        self.may_fill = !std.mem.startsWith(u8, before, text) and text.len <= self.typed_buf.len;
+        self.typed_len = @min(text.len, self.typed_buf.len);
+        std.mem.copyForwards(u8, self.typed_buf[0..self.typed_len], text[0..self.typed_len]);
+        if (!self.pages_asked)
+            self.pages_asked = webstore.historyQuery(self.allocator, "", PAGES_MAX, @ptrCast(&self.pages_anchor), &onPagesReply);
+        // The entry puts its cursor after the typed key once this returns.
+        // Before the next key, which would find the rest unselected.
+        if (self.may_fill and self.fill_id == 0)
+            self.fill_id = c.g_idle_add_full(c.G_PRIORITY_HIGH, @ptrCast(&onFill), self, null);
+    }
+
+    fn onFill(user: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = cast.userData(Omnibox, user);
+        self.fill_id = 0;
+        if (!self.severed) self.fillIn();
+        return 0;
+    }
+
+    /// Write the rest of the address after what was typed.
+    fn fillIn(self: *Omnibox) void {
+        const typed = self.typed_buf[0..self.typed_len];
+        if (!self.may_fill or self.filled != null or !webface.focusWithin(self.entry) or !std.mem.eql(u8, typed, self.barText())) return;
+        const bar: *c.GtkEditable = @ptrCast(self.entry);
+        const chars = c.g_utf8_strlen(typed.ptr, @intCast(typed.len));
+        if (c.gtk_editable_get_position(bar) != chars or c.gtk_editable_get_selection_bounds(bar, null, null) != 0) return;
+        _ = self.fill_arena.reset(.retain_capacity);
+        const arena = self.fill_arena.allocator();
+        const pages = arena.alloc(autofill.Page, self.pages.len + self.bookmarks.items.len) catch return;
+        @memcpy(pages[0..self.pages.len], self.pages);
+        for (pages[self.pages.len..], self.bookmarks.items) |*page, bm| page.* = .{ .url = bm.url, .visits = autofill.ENOUGH, .score = 1 };
+        const fill = autofill.complete(typed, pages) orelse return;
+        self.filled = .{
+            .text = std.mem.concat(arena, u8, &.{ typed, fill.rest }) catch return,
+            .url = arena.dupe(u8, fill.url) catch return,
+        };
+        var at: c_int = @intCast(chars);
+        c.gtk_editable_insert_text(bar, fill.rest.ptr, @intCast(fill.rest.len), &at);
+        c.gtk_editable_select_region(bar, @intCast(chars), -1);
     }
 
     /// Read again which commands can act here. The rows on screen point
@@ -282,10 +362,15 @@ pub const Omnibox = struct {
                 return 1;
             },
             c.GDK_KEY_Return, c.GDK_KEY_KP_Enter => {
-                if (!shown) return 0;
-                const row = c.gtk_list_box_get_selected_row(@ptrCast(self.listbox));
-                if (row == null) return 0; // fall through: navigate the typed text
-                self.activateRow(row.?);
+                if (shown) if (c.gtk_list_box_get_selected_row(@ptrCast(self.listbox))) |row| {
+                    self.activateRow(row);
+                    return 1;
+                };
+                // Without one, the entry's own Enter goes to its text.
+                const f = self.filled orelse return 0;
+                if (!std.mem.eql(u8, self.barText(), f.text)) return 0;
+                self.hide();
+                self.navigateTo(f.url);
                 return 1;
             },
             c.GDK_KEY_Escape => {
@@ -301,6 +386,9 @@ pub const Omnibox = struct {
         const self = cast.userData(Omnibox, user);
         if (self.severed) return;
         self.hide();
+        self.filled = null;
+        self.typed_len = 0;
+        self.pages_asked = false;
     }
 
     fn onRowActivated(_: *c.GtkListBox, row: *c.GtkListBoxRow, user: ?*anyopaque) callconv(.c) void {
@@ -376,6 +464,21 @@ pub const Omnibox = struct {
         self.model.remerge();
     }
 
+    fn onPagesReply(ctx: ?*anyopaque, ok: bool, payload: []const u8) void {
+        const self: *Omnibox = @alignCast(@fieldParentPtr("pages_anchor", @as(*u8, @ptrCast(ctx.?))));
+        if (self.severed or !ok) return;
+        _ = self.pages_arena.reset(.retain_capacity);
+        self.pages = &.{};
+        const arena = self.pages_arena.allocator();
+        const hits = webstore.parseHits(arena, arena.dupe(u8, payload) catch return);
+        const pages = arena.alloc(autofill.Page, hits.len) catch return;
+        for (pages, hits) |*page, hit| page.* = .{ .url = hit.url, .visits = hit.visits, .score = hit.score };
+        self.pages = pages;
+        self.fillIn();
+        // The dropdown was ranked without it.
+        if (self.filled != null and self.model.query().len != 0) self.model.remerge();
+    }
+
     /// Bookmarks are fetched once and filtered locally, so unlike
     /// history this reply answers no particular query and needs no
     /// generation check.
@@ -414,6 +517,14 @@ pub const Omnibox = struct {
         if (q.len == 0) return;
         const arena = self.render_arena.allocator();
         const class = suggest.classify(q);
+        // What Enter does comes first.
+        if (self.filled) |f| out.append(gpa, .{
+            .title = arena.dupe(u8, f.url) catch return,
+            .detail = "Open address",
+            .kind = .url,
+            .score = 1.1,
+            .key = arena.dupe(u8, f.url) catch return,
+        }) catch {};
         if (class != .search) {
             var buf: [2048]u8 = undefined;
             if (suggest.normalizeUrl(&buf, q, webface.searchTemplate())) |url| {

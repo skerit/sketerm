@@ -15,6 +15,7 @@ comptime {
     _ = @import("util/utf8.zig");
     _ = @import("util/textenc.zig");
     _ = @import("util/percent.zig");
+    _ = @import("util/autofill.zig");
     _ = @import("util/suggest.zig");
     _ = @import("util/pattern.zig");
     _ = @import("util/tokenbucket.zig");
