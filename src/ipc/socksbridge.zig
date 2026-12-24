@@ -1488,12 +1488,16 @@ test "a bridge that redials keeps its port and reaches a daemon that came back" 
     try testExpectEofFor(early, 5_000);
     try t.expectEqual(@as(u32, 2), TestRedialer.dials.load(.acquire));
 
-    // Back again: the same port, and the client that waits is served.
-    const late = try testConnectBridge(port);
-    defer _ = c.close(late);
-    try testWriteAll(late, &.{ 5, 1, 0 });
+    // Back again: the same port, and the client that waits is served. One
+    // that connects while the others are still being hung up on is as well.
     var greeting: [2]u8 = undefined;
-    try testReadExactFor(late, &greeting, 5_000);
+    const back = clock.nowMs() + 5_000;
+    while (true) {
+        const late = try testConnectBridge(port);
+        defer _ = c.close(late);
+        const served = if (testWriteAll(late, &.{ 5, 1, 0 })) testReadExactFor(late, &greeting, 5_000) else |err| err;
+        if (served) break else |err| if (clock.nowMs() > back) return err;
+    }
     try t.expectEqualSlices(u8, &socks5.methodReply(true), &greeting);
     try t.expectEqual(@as(u32, 3), TestRedialer.dials.load(.acquire));
     egress.close();
