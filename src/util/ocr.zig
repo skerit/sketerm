@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const env = @import("env.zig");
+const platform = @import("platform.zig");
 
 pub const Error = error{ Unavailable, InitFailed, RecognizeFailed, OutOfMemory };
 
@@ -183,6 +184,8 @@ extern fn atexit(callback: ?*const fn () callconv(.c) void) c_int;
 const RTLD_LAZY: c_int = 0x1;
 var load_attempted = false;
 var loaded_api: ?Api = null;
+/// OpenMP was there before tesseract, so its own limit stands (`loadApi`).
+var openmp_was_loaded = false;
 
 /// Live TessBaseAPI handle + the language it was inited for.
 var tess: ?*anyopaque = null;
@@ -202,6 +205,8 @@ fn sym(comptime T: type, handle: *anyopaque, name: [*:0]const u8) ?T {
     return @ptrCast(@alignCast(dlsym(handle, name) orelse return null));
 }
 
+const OPENMP = "libgomp.so.1";
+
 fn loadApi() ?Api {
     const names = [_][*:0]const u8{
         "libtesseract.so.5",
@@ -215,10 +220,11 @@ fn loadApi() ?Api {
     // either way); on a busy one a word took 4 to 14 s instead of 0.35. The
     // limit is read when OpenMP is loaded, here, and only from the
     // environment, where it may not stay: programs started later inherit it.
+    openmp_was_loaded = platform.isLoaded(OPENMP);
     var limit: env.Saved = .{};
     if (env.get("OMP_THREAD_LIMIT") == null) limit.override("OMP_THREAD_LIMIT", "1") catch {};
     defer limit.restore();
-    const handle: ?*anyopaque = @import("platform.zig").dlopenAny(&names);
+    const handle: ?*anyopaque = platform.dlopenAny(&names);
     const h = handle orelse return null;
     const api = Api{
         .create = sym(Create, h, "TessBaseAPICreate") orelse return bail(h),
@@ -281,8 +287,8 @@ fn ensureInit(api: *const Api, lang: []const u8) Error!*anyopaque {
 
 test "loading tesseract keeps OpenMP to one thread and leaves the environment as it was" {
     if (!available()) return error.SkipZigTest;
-    if (env.get("OMP_THREAD_LIMIT") != null) return error.SkipZigTest;
-    const h = @import("platform.zig").dlopenAny(&[_][*:0]const u8{"libgomp.so.1"}) orelse return error.SkipZigTest;
+    if (openmp_was_loaded or env.get("OMP_THREAD_LIMIT") != null) return error.SkipZigTest;
+    const h = platform.dlopenAny(&.{OPENMP}) orelse return error.SkipZigTest;
     defer _ = dlclose(h);
     const threadLimit = sym(*const fn () callconv(.c) c_int, h, "omp_get_thread_limit") orelse return error.SkipZigTest;
     try std.testing.expectEqual(@as(c_int, 1), threadLimit());

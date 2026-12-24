@@ -441,6 +441,13 @@ const dl_prefixes = [_][]const u8{
     "/opt/local/lib/", // MacPorts
 };
 
+/// Whether this process has the library called `name` loaded already.
+pub fn isLoaded(name: [*:0]const u8) bool {
+    const h = dlopen(name, @bitCast(std.c.RTLD{ .LAZY = true, .NOLOAD = true })) orelse return false;
+    _ = std.c.dlclose(h);
+    return true;
+}
+
 /// dlopen the first of `names` that resolves, trying the prefixes a
 /// package manager may have installed it under.
 ///
