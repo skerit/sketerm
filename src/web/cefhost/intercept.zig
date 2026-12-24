@@ -696,8 +696,12 @@ pub fn navigationGuardReason(view: u32, url: []const u8, main: bool) proto.NetRe
     for (&g_int.slots) |*slot| {
         if (!slot.used or slot.view_id != view) continue;
         const policy = slot.pol orelse return .none;
-        const guard = policy.navigation_guard orelse return .none;
-        const reason = guard.decide(url, if (main) .document else .subdocument);
+        const reason = if (policy.navigation_guard) |guard|
+            guard.decide(url, if (main) .document else .subdocument)
+        else if (main and noPage(policy, url))
+            proto.NetReason.scheme
+        else
+            return .none;
         if (reason != .none) {
             netpolicy.deny(&slot.pc, reason);
             slot.pol_dirty = true;
@@ -705,6 +709,23 @@ pub fn navigationGuardReason(view: u32, url: []const u8, main: bool) proto.NetRe
         return reason;
     }
     return .none;
+}
+
+/// The browser's own pages come from no request the gate sees, and
+/// `chrome://inspect` looks for debuggers on this machine's ports.
+fn noPage(policy: *const netpolicy.Policy, url: []const u8) bool {
+    return policy.public_sub and !netpolicy.topScheme(policy, url);
+}
+
+/// Whether a new view may not even be made with `url` as its first
+/// document: the engine opens `chrome://inspect` without asking anybody.
+pub fn noFirstPage(view: u32, url: []const u8) bool {
+    g_int.acquire();
+    defer g_int.release();
+    for (&g_int.slots) |*slot| {
+        if (slot.used and slot.view_id == view) return noPage(slot.pol orelse return false, url);
+    }
+    return false;
 }
 
 pub fn guardedView(view: u32) bool {

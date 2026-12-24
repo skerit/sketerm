@@ -1664,6 +1664,18 @@ Facts that bound the design, each measured:
     `--public-only`, unless the client sets `flag_proxy_resolves`, which
     only a routed helper accepts: a client that mixes up its engines gets a
     refusal, never an unchecked page.
+  - *What does not take the proxy.* Looking for Cast and DIAL devices is
+    multicast from the browser process, then direct connections to what
+    answers; `video.remote.watchAvailability()` on any page starts it
+    (measured on 158: UDP to 239.255.255.250:1900 and 224.0.0.251:5353).
+    `cefargs.local_discovery` disables it here. `chrome://inspect` probes
+    this machine's debugger ports and never reaches the resource gate, so
+    `navigationGuardReason` refuses every page of a scheme the policy does
+    not allow. A CEF upgrade can bring another such lane: the sniffer in
+    `test_08` is what notices.
+  - *A page may be hostile.* A tunnel ends at most `LINGER_MS` after the
+    browser's side of it, and a connection still being made ends with it:
+    a server that never closes would otherwise hold its slot for ever.
   - End to end: `dist/test-web-public.py` (`zig build smoke-web-public`),
     three network namespaces with their own name server and a sniffer on
     each LAN. Chromium's own Local Network Access check is off there: it

@@ -9,7 +9,7 @@
 //!
 //! Refused: everything outside ordinary public unicast (`publicaddr.zig`),
 //! every address assigned to this machine, and every IPv6 address in the
-//! same subnet as one of its own. The last is stricter than the untrusted
+//! same /64 as one of its own. The last is stricter than the untrusted
 //! broker's test (`vendor/web_untrusted.c`): machines at home have public
 //! IPv6 addresses too, so the ranges alone would let a page reach them.
 
@@ -21,6 +21,10 @@ const publicaddr = @import("publicaddr.zig");
 
 /// The addresses assigned to this machine, read once per connection:
 /// interfaces come and go. Without the list nothing is public.
+/// Outside every special range, yet only an Azure machine's own host answers
+/// there, with what is meant for that machine alone. Other clouds use 169.254.
+const azure_host = publicaddr.Ip{ .v4 = .{ 168, 63, 129, 16 } };
+
 pub const Own = struct {
     list: ?*c.struct_ifaddrs = null,
 
@@ -39,7 +43,7 @@ pub const Own = struct {
     pub fn allows(self: *const Own, sa: *const c.struct_sockaddr) bool {
         const first = self.list orelse return false;
         const ip = ipOf(sa) orelse return false;
-        if (!publicaddr.isPublic(ip)) return false;
+        if (!publicaddr.isPublic(ip) or ip.eql(azure_host)) return false;
         var it: ?*c.struct_ifaddrs = first;
         while (it) |i| : (it = i.ifa_next) {
             const own_sa: *const c.struct_sockaddr = @ptrCast(@alignCast(i.ifa_addr orelse continue));
@@ -50,11 +54,12 @@ pub const Own = struct {
     }
 };
 
-/// Whether `ip` is `own`, or an IPv6 neighbour of it.
+/// Whether `ip` is `own`, or an IPv6 neighbour of it. DHCPv6 hands out a
+/// /128 while the whole /64 is on the same wire, so no longer prefix counts.
 fn owned(ip: publicaddr.Ip, own: publicaddr.Ip, prefix: ?u8) bool {
     if (ip.eql(own)) return true;
     if (ip != .v6 or own != .v6 or !publicaddr.isPublic(own)) return false;
-    return publicaddr.sameV6Net(ip.v6, own.v6, prefix orelse return false);
+    return publicaddr.sameV6Net(ip.v6, own.v6, @min(prefix orelse return false, 64));
 }
 
 /// The prefix length of an IPv6 netmask; null for none, or for one too
@@ -105,16 +110,22 @@ const MAX_TRIES = 8;
 const HEAD_START_MS = 250;
 
 /// Resolve `host`, drop what is not public and connect to one of the rest.
-/// Blocks for the lookup and at most `timeout_ms` for the connection.
-pub fn dial(host: []const u8, port: u16, timeout_ms: i64) Dialed {
-    return dialJudged(host, port, timeout_ms, Own.allows);
+/// Blocks for the lookup and at most `timeout_ms` for the connection, less
+/// when whoever holds the other end of `asker` (-1 for nobody) hangs up.
+pub fn dial(host: []const u8, port: u16, timeout_ms: i64, asker: c_int) Dialed {
+    return dialJudged(host, port, timeout_ms, asker, Own.allows);
+}
+
+/// `dial` without judging: any address the name has will do.
+pub fn dialAny(host: []const u8, port: u16, timeout_ms: i64) Dialed {
+    return dialJudged(host, port, timeout_ms, -1, null);
 }
 
 const Judge = *const fn (*const Own, *const c.struct_sockaddr) bool;
 
-/// `dial` with the test for an address passed in: a test has only this
-/// machine's own addresses to connect to.
-fn dialJudged(host: []const u8, port: u16, timeout_ms: i64, judge: Judge) Dialed {
+/// The test for an address is passed in: a test has only this machine's
+/// own addresses to connect to.
+fn dialJudged(host: []const u8, port: u16, timeout_ms: i64, asker: c_int, judge: ?Judge) Dialed {
     if (host.len == 0 or host.len > 255 or port == 0) return .{ .failed = .unresolved };
     var hostz: [256]u8 = undefined;
     @memcpy(hostz[0..host.len], host);
@@ -124,11 +135,11 @@ fn dialJudged(host: []const u8, port: u16, timeout_ms: i64, judge: Judge) Dialed
     var hints = std.mem.zeroes(c.struct_addrinfo);
     hints.ai_family = c.AF_UNSPEC;
     hints.ai_socktype = c.SOCK_STREAM;
-    hints.ai_flags = c.AI_ADDRCONFIG;
+    if (judge != null) hints.ai_flags = c.AI_ADDRCONFIG;
     var res: ?*c.struct_addrinfo = null;
     if (c.getaddrinfo(&hostz, ports.ptr, &hints, &res) != 0 or res == null) return .{ .failed = .unresolved };
     defer c.freeaddrinfo(res);
-    var own = Own.read();
+    var own = if (judge != null) Own.read() else Own{};
     defer own.deinit();
 
     var tries: [MAX_TRIES]*c.struct_addrinfo = undefined;
@@ -137,17 +148,21 @@ fn dialJudged(host: []const u8, port: u16, timeout_ms: i64, judge: Judge) Dialed
     while (ai) |a| : (ai = a.ai_next) {
         if (n == tries.len) break;
         const sa: *const c.struct_sockaddr = @ptrCast(@alignCast(a.ai_addr orelse continue));
-        if (!judge(&own, sa)) continue;
+        if (judge) |allows| if (!allows(&own, sa)) continue;
         tries[n] = a;
         n += 1;
     }
     if (n == 0) return .{ .failed = .not_public };
-    return race(tries[0..n], timeout_ms);
+    return race(tries[0..n], timeout_ms, asker);
 }
 
+/// Linux only tells a peer's half-close apart when asked; elsewhere the
+/// hang-up that poll always reports has to do.
+pub const hung_up: c_short = if (platform.is_linux) 0x2000 else 0;
+
 /// The first of `tries` to connect; the others are closed.
-fn race(tries: []const *c.struct_addrinfo, timeout_ms: i64) Dialed {
-    var fds: [MAX_TRIES]c.struct_pollfd = undefined;
+fn race(tries: []const *c.struct_addrinfo, timeout_ms: i64, asker: c_int) Dialed {
+    var fds: [MAX_TRIES + 1]c.struct_pollfd = undefined;
     var open: usize = 0;
     var next: usize = 0;
     var why: Failure = .unreachable_host;
@@ -170,7 +185,10 @@ fn race(tries: []const *c.struct_addrinfo, timeout_ms: i64) Dialed {
         }
         if (open == 0) return .{ .failed = why };
         const until = if (next < tries.len) @min(deadline, start_next) else deadline;
-        if (c.poll(&fds, @intCast(open), @intCast(@max(until - now, 1))) <= 0) continue;
+        // Last, so that the `defer` above never closes it.
+        fds[open] = .{ .fd = asker, .events = hung_up, .revents = 0 };
+        if (c.poll(&fds, @intCast(open + 1), @intCast(@max(until - now, 1))) <= 0) continue;
+        if (fds[open].revents != 0) return .{ .failed = .unreachable_host };
         var i: usize = 0;
         while (i < open) {
             if (fds[i].revents == 0) {
@@ -214,12 +232,12 @@ fn begin(a: *c.struct_addrinfo) ?c_int {
 test "publicdial: a name or a literal of this machine is refused before any connection" {
     const t = std.testing;
     for ([_][]const u8{ "127.0.0.1", "::1", "localhost", "0.0.0.0", "10.0.0.1", "169.254.169.254", "::ffff:127.0.0.1" }) |host| {
-        const got = dial(host, 9, 1_000);
+        const got = dial(host, 9, 1_000, -1);
         // An address family this machine lacks is "unresolved"; both refuse.
         try t.expect(got == .failed and (got.failed == .not_public or got.failed == .unresolved));
     }
-    try t.expectEqual(Failure.unresolved, dial("", 80, 10).failed);
-    try t.expectEqual(Failure.unresolved, dial("127.0.0.1", 0, 10).failed);
+    try t.expectEqual(Failure.unresolved, dial("", 80, 10, -1).failed);
+    try t.expectEqual(Failure.unresolved, dial("127.0.0.1", 0, 10, -1).failed);
 }
 
 test "publicdial: this machine's addresses and its IPv6 neighbours are its own" {
@@ -234,6 +252,8 @@ test "publicdial: this machine's addresses and its IPv6 neighbours are its own" 
     try t.expect(!owned(lit("5.6.7.9"), lit("5.6.7.8"), null));
     try t.expect(owned(lit("2a02:1:2:3::5"), lit("2a02:1:2:3::1"), 64));
     try t.expect(!owned(lit("2a02:1:2:4::5"), lit("2a02:1:2:3::1"), 64));
+    try t.expect(owned(lit("2a02:1:2:3::5"), lit("2a02:1:2:3::1"), 128));
+    try t.expect(!owned(lit("2a02:1:2:4::5"), lit("2a02:1:2:3::1"), 128));
     try t.expect(!owned(lit("2a02:1:2:3::5"), lit("2a02:1:2:3::1"), null));
     try t.expect(!owned(lit("fe80::5"), lit("fe80::1"), 64));
 
@@ -276,10 +296,45 @@ test "publicdial: connects to a judged address and names a refusal" {
     try t.expectEqual(@as(c_int, 0), c.listen(lfd, 1));
     try t.expectEqual(@as(c_int, 0), c.getsockname(lfd, @ptrCast(&sa), &len));
     const port = std.mem.bigToNative(u16, sa.sin_port);
-    const got = dialJudged("127.0.0.1", port, 2_000, any);
+    const got = dialJudged("127.0.0.1", port, 2_000, -1, any);
     try t.expect(got == .fd);
     try t.expectEqual(@as(c_int, 0), c.fcntl(got.fd, c.F_GETFL) & c.O_NONBLOCK);
     _ = c.close(got.fd);
     _ = c.close(lfd);
-    try t.expectEqual(Failure.refused, dialJudged("127.0.0.1", port, 2_000, any).failed);
+    const plain = dialAny("127.0.0.1", port, 2_000);
+    try t.expectEqual(Failure.refused, plain.failed);
+    try t.expectEqual(Failure.refused, dialJudged("127.0.0.1", port, 2_000, -1, any).failed);
+}
+
+test "publicdial: gives up when whoever asked has hung up" {
+    const t = std.testing;
+    // A listener whose queue is full drops every further SYN, so a
+    // connection to it stays pending.
+    const lfd = platform.socketCloexec(c.AF_INET, c.SOCK_STREAM, 0);
+    try t.expect(lfd >= 0);
+    defer _ = c.close(lfd);
+    var sa = std.mem.zeroes(c.struct_sockaddr_in);
+    sa.sin_family = c.AF_INET;
+    sa.sin_addr.s_addr = std.mem.nativeToBig(u32, c.INADDR_LOOPBACK);
+    var len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+    try t.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), len));
+    try t.expectEqual(@as(c_int, 0), c.listen(lfd, 0));
+    try t.expectEqual(@as(c_int, 0), c.getsockname(lfd, @ptrCast(&sa), &len));
+    const port = std.mem.bigToNative(u16, sa.sin_port);
+    var filler: [4]c_int = @splat(-1);
+    defer for (filler) |fd| {
+        if (fd >= 0) _ = c.close(fd);
+    };
+    for (&filler) |*fd| switch (dialAny("127.0.0.1", port, 200)) {
+        .fd => |got| fd.* = got,
+        .failed => {},
+    };
+    if (std.mem.indexOfScalar(c_int, &filler, -1) == null) return error.SkipZigTest;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer _ = c.close(pair[0]);
+    _ = c.close(pair[1]);
+    const before = clock.nowMs();
+    try t.expect(dialJudged("127.0.0.1", port, 20_000, pair[0], null) == .failed);
+    try t.expect(clock.nowMs() - before < 5_000);
 }

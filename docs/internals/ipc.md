@@ -1073,7 +1073,9 @@ ordinary view never opens in a public-only engine nor the other way round
 (`error.PublicModeConflict`). On `via:` the open WAITS for the bridge to reach the far daemon
 (`Egress.awaitReached`): a daemon without `stream_open_public` would ignore the field and
 connect anywhere, so the open is refused before a helper starts, and the bridge refuses each
-CONNECT again on its own.
+CONNECT again on its own. Such a `via:` helper is never shared between servers: its files carry
+this process's pid (`Engine.routePathZ`), because it dials this process's bridge and would go on
+dialing that port after another program had taken it.
 
 ## MCP response-body capture (headless only)
 

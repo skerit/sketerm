@@ -14,6 +14,9 @@ pub const FeatureSwitch = struct {
     }
 };
 pub const disable_features: FeatureSwitch = .{ .prefix = "--disable-features=", .own = "ImmersiveReadAnything" };
+/// Looking for televisions and speakers to play on: Chromium asks the whole local network by multicast and then talks
+/// to what answers, around any proxy, when a page asks whether there are any (`video.remote`, `PresentationRequest`).
+pub const local_discovery = "MediaRouter,DialMediaRouteProvider,CastMediaRouteProvider";
 /// `<link rel=prerender>` makes Chromium load the link in a hidden page of its own. That page is no view: its
 /// requests carry no browser, so a view's policy, filter and request log never see them, and in the default
 /// profile not even `intercept.gate` does. Chromium starts it whatever `net.network_prediction_options` says

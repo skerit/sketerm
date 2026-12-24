@@ -347,8 +347,14 @@ pub fn subsetOf(next: *const Policy, old: *const Policy) bool {
         if (!covered) return false;
     }
     // From any public host to a list is narrower, unless the list names a
-    // private one; `decide` still refuses that unless `allow_private` is on,
-    // which cannot come back.
+    // private one. `decide` refuses that where this side connects; a proxy
+    // that decides about addresses itself would be asked for it.
+    if (old.public_sub and !next.public_sub and old.proxy_decides_addresses and !next.allow_private) {
+        for ([_][]const []const u8{ next.allow_top, next.allow_sub }) |list| for (list) |entry| {
+            const at = urlhost.authorityOf(entry) orelse return false;
+            if (isPrivateHostLiteral(at.host)) return false;
+        };
+    }
     if (!old.public_sub) for (next.allow_sub) |entry| {
         var covered = false;
         for ([_][]const []const u8{ old.allow_top, old.allow_sub }) |list| {
@@ -385,6 +391,16 @@ pub fn deny(c: *Counters, reason: proto.NetReason) void {
         },
         else => {},
     }
+}
+
+/// Whether a page may be opened at a url of this scheme at all.
+pub fn topScheme(p: *const Policy, url: []const u8) bool {
+    var buf: [16]u8 = undefined;
+    const text = schemeOf(url);
+    if (text.len > buf.len) return false;
+    const scheme = std.ascii.lowerString(&buf, text);
+    if (std.mem.eql(u8, scheme, "about")) return true;
+    return p.allow_schemes & (std.meta.stringToEnum(Scheme, scheme) orelse return false).bit() != 0;
 }
 
 /// The scheme part of a folded url, "" when it has none.
@@ -611,6 +627,9 @@ test "any public host serves a page's own files and never the page itself" {
         try t.expectEqual(proto.NetReason.scheme, decide(p, &c, .{ .host = "", .scheme = scheme, .rtype = .document, .is_top = true }, 0));
     }
     try t.expectEqual(proto.NetReason.scheme, decide(p, &c, .{ .host = "", .scheme = "file", .rtype = .image, .is_top = false }, 0));
+    for ([_][]const u8{ "https://site.example/", "HTTP://site.example/", "about:blank" }) |url| try t.expect(topScheme(p, url));
+    for ([_][]const u8{ "chrome://inspect/", "file:///etc/hosts", "view-source:http://site.example/", "javascript:1", "data:text/html,x", "", "nonsense" }) |url|
+        try t.expect(!topScheme(p, url));
     // The other limits stand, and the page itself follows the list.
     try t.expectEqual(proto.NetReason.resource_type, ask(p, &c, "cdn.elsewhere.example", .media, false));
     try t.expectEqual(proto.NetReason.top_host, ask(p, &c, "cdn.elsewhere.example", .document, false));
@@ -627,6 +646,14 @@ test "any public host serves a page's own files and never the page itself" {
     defer listed.deinit(t.allocator);
     try t.expect(subsetOf(listed, p));
     try t.expect(!subsetOf(p, listed));
+    // Without the option such a proxy would be asked for a private host.
+    set.allow_sub = &.{"10.0.0.1"};
+    const inward = try testPolicy(t.allocator, set);
+    defer inward.deinit(t.allocator);
+    try t.expect(!subsetOf(inward, p));
+    p.proxy_decides_addresses = false;
+    try t.expect(subsetOf(inward, p));
+    try t.expectEqual(proto.NetReason.private_address, ask(inward, &c, "10.0.0.1", .image, false));
     const copy = try p.clone(t.allocator);
     defer copy.deinit(t.allocator);
     try t.expect(copy.public_sub and subsetOf(copy, p));

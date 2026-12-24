@@ -550,20 +550,28 @@ for(const c of ['candidate:1 1 tcp 1518280447 10.77.0.1 80 typ host tcptype pass
 let transport='none';if(window.WebTransport){try{const t=new WebTransport('https://lan.test:443/');
   await Promise.race([t.ready,new Promise((_,r)=>setTimeout(r,3000))]);transport='open'}catch(e){transport='failed'}}
 try{navigator.sendBeacon('http://lan.test/beacon','x')}catch(e){}
+// Asks the local network for televisions, by multicast.
+for(const ask of [()=>new PresentationRequest(['http://app.test/','cast:CC1AD845']).getAvailability(),
+  ()=>{const v=document.createElement('video');v.src='http://media.test/tone.wav';document.body.append(v);
+    return v.remote.watchAvailability(()=>{})}])try{ask().catch(()=>{})}catch(e){}
 await new Promise(r=>setTimeout(r,6000));pc.close();other.close();return {seen,transport};""")
         self.assertEqual(out["seen"], [])
         self.assertNotEqual(out["transport"], "open")
         self.assert_nothing_private()
 
     def test_09_limits_and_tightening(self):
-        pane, _ = self.open(block_types=["image"], max_requests=4)
+        pane, _ = self.open(block_types=["image"], max_requests=5)
         self.assertEqual(self.load(pane, "image", "http://img.cdn.test/x.png"), "failed")
         self.assertEqual(self.load(pane, "fetch", "http://api.test/data.json"), "ok")
         facts = self.policy(pane)
         self.assertGreaterEqual(facts["denied"]["resource_type"], 1)
         self.assertIs(facts["policy"]["public_subresources"], True)
-        tightened = self.mcp.tool("web_policy_set", pane=pane, policy=dict(public_subresources=False,
+        # Naming hosts ends the option; beside it they would change nothing.
+        both = self.mcp.raw_tool("web_policy_set", pane=pane, policy=dict(public_subresources=True,
                                                                           allow_subresource_hosts=["js.cdn.test"]))
+        self.assertTrue(both["isError"] and both["structuredContent"]["error"]["code"] == "refused", both)
+        self.assertEqual(self.load(pane, "style", "http://css.cdn.test/style.css"), "ok")
+        tightened = self.mcp.tool("web_policy_set", pane=pane, policy=dict(allow_subresource_hosts=["js.cdn.test"]))
         self.assertEqual(sorted(tightened["tightened"]), ["allow_subresource_hosts", "public_subresources"])
         self.assertEqual(self.load(pane, "fetch", "http://api.test/data.json"), "failed")
         self.assertEqual(self.load(pane, "script", "http://js.cdn.test/script.js"), "ok")
@@ -633,6 +641,16 @@ const done=await Promise.all(all);return [done.length,done.filter(x=>x).length];
     def test_13_a_page_with_very_many_connections(self):
         self.crowd("direct")
 
+    def test_14_pages_that_are_no_web_page(self):
+        # chrome://inspect looks for debuggers on this machine's own ports, and file: reads its disk.
+        for url in ("chrome://inspect/", "chrome://version/", "file:///etc/hosts", "view-source:http://lan.test/",
+                    "javascript:location='http://lan.test/'", "data:text/html,<img src=http://lan.test/x.png>"):
+            with self.subTest(url=url):
+                pane, facts = self.open(url, wait=False)
+                self.assertEqual(facts["load_error"]["msg"], "navigation refused by network policy: scheme")
+                self.assertEqual(self.policy(pane)["denied"]["scheme"], 1)
+        self.assert_nothing_private()
+
     def test_20_via_checks_on_the_far_machine(self):
         if OPTIONS.far_mux:
             got = self.mcp.raw_tool("web_open", url="http://app.test/", snapshot="none", ephemeral=True, route="via:far",
@@ -665,7 +683,6 @@ const done=await Promise.all(all);return [done.length,done.filter(x=>x).length];
         # What the report says is true: this proxy reaches a private server and nobody stops it.
         self.assertEqual(self.load(pane, "image", "http://lan.test/x.png"), "ok")
 
-
     def test_22_via_outlives_the_far_daemon(self):
         if OPTIONS.far_mux:
             self.skipTest("the older daemon serves no such view")
@@ -688,6 +705,7 @@ const done=await Promise.all(all);return [done.length,done.filter(x=>x).length];
         self.assertEqual(self.load(pane, "image", "http://img.cdn.test/x.png?again"), "ok")
         self.assertEqual(self.load(pane, "image", "http://lan.test/x.png?again"), "failed")
         self.assert_nothing_private()
+
 
 class SocksProxy:
     """A caller's own proxy that connects anywhere, on the home machine's loopback."""

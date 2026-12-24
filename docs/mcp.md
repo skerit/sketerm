@@ -1588,14 +1588,20 @@ fonts, an API), on a machine whose own network must stay out of reach.
   changes between two lookups gains nothing. Refused are private,
   loopback, link-local, multicast, documentation and the other special
   ranges (the untrusted broker's list), every address of the machine
-  itself, its public ones included, and every IPv6 address in the same
-  subnet as one of its own. Of a name with public and private addresses
-  only the public ones are used.
+  itself, its public ones included, every IPv6 address in the same /64 as
+  one of its own, and Azure's 168.63.129.16, which only a machine in Azure
+  can reach. Of a name with public and private addresses only the public
+  ones are used.
 - **How.** The view gets a browser process of its own
   (`sketerm-webengine --public-only`), whose only way out is a small proxy
-  inside that process. Chromium hands it host names, never addresses, and
-  no lane goes around it: WebRTC has no UDP and no candidates there, and
-  QUIC and WebTransport do not work through a proxy.
+  inside that process. Chromium hands it host names, never addresses. What
+  would go around it is off: WebRTC has no UDP and no candidates, QUIC and
+  WebTransport do not work through a proxy, and the search for televisions
+  and speakers to play on, which asks the local network by multicast when a
+  page wants to know (`video.remote`, `PresentationRequest`), is disabled.
+- **The page.** Only `http` and `https`, or what `allow_schemes` names:
+  `chrome://`, `file:`, `view-source:` and `javascript:` are refused
+  (`scheme`).
 - **Routes** (`capabilities.web_address_checked_routes`). On `direct` this
   machine checks. On `via:<host>` that host's daemon resolves the name and
   checks, against ITS networks and addresses; a daemon too old to do so
@@ -1617,13 +1623,16 @@ fonts, an API), on a machine whose own network must stay out of reach.
   and as a profile's default. A helper that does not advertise the check
   (`public-subresources`, `public-egress`) refuses the open: `unavailable`,
   and nothing was loaded.
-- **Only tighter.** `web_policy_set` can turn it off on a live view, with an
-  `allow_subresource_hosts` list to go on with; turning it on is refused.
-  The view stays in the browser that checks.
+- **Only tighter.** `web_policy_set` can turn it off on a live view, and an
+  `allow_subresource_hosts` list given there turns it off by itself, for
+  files from that list only; turning it on is refused. The view stays in the
+  browser that checks.
 - **Limits.** Service workers and WebSockets have their addresses checked,
   but `block_types`, `allow_schemes` and the budgets do not see them. A
   public address that a router turns back into the network (its own, with a
-  port forwarded) looks public from here and is allowed.
+  port forwarded) looks public from here and is allowed. `web_fetch` takes
+  no policy: it always runs in the ordinary browser, unchecked, so do not
+  give it an address a stranger typed.
 
 ### Application-owned navigation guards
 

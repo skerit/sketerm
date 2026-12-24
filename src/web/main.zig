@@ -278,7 +278,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // are silently ignored (a browser process that keeps its GPU
     // process paints EMPTY frames in windowless mode).
     const features = [2][:0]u8{
-        featureSwitch(argv, cefargs.disable_features, if (restricted) untrusted.chromium_features else "") orelse return 1,
+        featureSwitch(argv, cefargs.disable_features, if (restricted) untrusted.chromium_features else if (public_only) cefargs.local_discovery else "") orelse return 1,
         featureSwitch(argv, cefargs.enable_features, "") orelse return 1,
     };
 

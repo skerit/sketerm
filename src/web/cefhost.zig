@@ -2000,7 +2000,8 @@ pub const Host = struct {
         // A refusal by the engine is a DESCRIBED failure, never a cut
         // connection. It is not retried: the one passing refusal ever
         // seen was that of a profile still opening (`profileOpening`).
-        self.spawnBrowserWith(v, initial_url, ops) catch |err| switch (err) {
+        const refused = initial_url.len > 0 and host_icpt.noFirstPage(v.id, initial_url);
+        self.spawnBrowserWith(v, if (refused) "" else initial_url, ops) catch |err| switch (err) {
             error.BrowserCreateFailed => {
                 std.debug.print("sketerm-web: browser create failed for view {d} (context {d})\n", .{ v.id, v.context });
                 return self.failView(v.id, "the engine could not create a browser");
@@ -2008,6 +2009,7 @@ pub const Host = struct {
             error.EmulationRefused => return self.failView(v.id, "could not register or submit media emulation before initial navigation"),
             else => return err,
         };
+        if (refused) _ = self.refuseNavigation(v, .{ .url = initial_url, .by = .client });
         self.observeViewPresent(v);
     }
 

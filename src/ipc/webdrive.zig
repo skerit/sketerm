@@ -1486,12 +1486,23 @@ pub const Engine = struct {
             return std.fmt.bufPrintSentinel(buf, "{s}/web{s}", .{ dir, ext }, 0) catch null;
         }
         // No slug holds a dot, so this names no other route's instance.
-        const public = if (self.public_only) ".public" else "";
+        var own_buf: [16]u8 = undefined;
+        const public = if (!self.public_only) "" else if (self.route_kind != .mux) ".public" else std.fmt.bufPrint(&own_buf, ".p{d}", .{c.getpid()}) catch unreachable;
         if (self.route_kind == .direct)
             return std.fmt.bufPrintSentinel(buf, "{s}/web{s}{s}", .{ self.dir, public, ext }, 0) catch null;
         var slug_buf: [64]u8 = undefined;
         const slug = self.routeSpec().slug(&slug_buf) orelse return null;
         return std.fmt.bufPrintSentinel(buf, "{s}/web-{s}{s}{s}", .{ self.dir, slug, public, ext }, 0) catch null;
+    }
+
+    /// A `via:` helper that checks addresses serves this process alone, so
+    /// its files are named after it (`routePathZ`) and go with it. It dials
+    /// THIS process's bridge: another server that shared it would keep it
+    /// alive after the bridge, dialing a port anybody may have taken by then.
+    fn removeOwnFiles(self: *const Engine) void {
+        var buf: [4096:0]u8 = undefined;
+        if (self.routePathZ(&buf, "-cache")) |dir| pathz.removeTree(dir);
+        if (self.routePathZ(&buf, ".lock")) |lock| _ = c.unlink(lock.ptr);
     }
 
     /// Kill and reap the helper; safe to call from a signal-driven
@@ -1586,6 +1597,7 @@ pub const Engine = struct {
         self.route_refused = null;
         // After the helper: it was the bridge's only client.
         self.dropEgress();
+        if (self.public_only and self.route_kind == .mux) self.removeOwnFiles();
         var pit = self.profile_policy.iterator();
         while (pit.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
@@ -3378,21 +3390,24 @@ pub const Engine = struct {
         }
         try self.tightenHosts(old.allow_top, incoming.allow_top, &next.allow_top, &report, "allow_hosts", next.allow_schemes);
         if (old.public_subresources) {
-            // Any list is narrower than every public host.
+            // Any list is narrower than every public host, so naming one ends
+            // the option: beside it a list would change nothing.
+            const stays = incoming.public_subresources orelse (incoming.allow_sub == null);
             if (incoming.allow_sub) |want| {
-                freeHostList(self.gpa, next.allow_sub);
-                next.allow_sub = &.{};
-                next.allow_sub = try dupeHostList(self.gpa, want);
-                report.tight("allow_subresource_hosts");
+                if (stays) report.ign("allow_subresource_hosts") else {
+                    freeHostList(self.gpa, next.allow_sub);
+                    next.allow_sub = &.{};
+                    next.allow_sub = try dupeHostList(self.gpa, want);
+                    report.tight("allow_subresource_hosts");
+                }
             }
-        } else try self.tightenHosts(old.allow_sub, incoming.allow_sub, &next.allow_sub, &report, "allow_subresource_hosts", next.allow_schemes);
-        if (incoming.public_subresources) |want| {
-            if (old.public_subresources and !want) {
+            if (!stays) {
                 next.public_subresources = false;
                 report.tight("public_subresources");
-            } else if (!old.public_subresources and want) {
-                report.ign("public_subresources");
             }
+        } else {
+            try self.tightenHosts(old.allow_sub, incoming.allow_sub, &next.allow_sub, &report, "allow_subresource_hosts", next.allow_schemes);
+            if (incoming.public_subresources orelse false) report.ign("public_subresources");
         }
         if (incoming.allow_private) |want| {
             if (old.allow_private and !want) {
@@ -7815,7 +7830,10 @@ test "files from any public host open only where the addresses are checked, or s
 
     // Given up for a list, then never taken back.
     try pair.policyAck(v);
-    const off = try pair.eng.tightenViewPolicy(v.id, &.{ .public_subresources = false, .allow_sub = &.{"cdn.example"} });
+    const beside = try pair.eng.tightenViewPolicy(v.id, &.{ .public_subresources = true, .allow_sub = &.{"cdn.example"} });
+    try t.expectEqual(@as(usize, 0), beside.n_tightened);
+    try t.expectEqualStrings("allow_subresource_hosts", beside.ignored[0]);
+    const off = try pair.eng.tightenViewPolicy(v.id, &.{ .allow_sub = &.{"cdn.example"} });
     try t.expectEqual(@as(usize, 2), off.n_tightened);
     try t.expectEqual(@as(usize, 0), off.n_ignored);
     try t.expect(!v.pol.?.public_subresources);
@@ -7841,6 +7859,26 @@ test "a public-only browser has a socket and a cache of its own" {
     eng.public_only = true;
     try t.expectEqualStrings("/tmp/x/web.public.sock", eng.routePathZ(&buf, ".sock").?);
     try t.expectEqualStrings("/tmp/x/web.public-cache", eng.routePathZ(&buf, "-cache").?);
+
+    // On a `via:` route it is this server's own, and leaves nothing behind.
+    var top_buf: [64]u8 = undefined;
+    const top = try std.fmt.bufPrintSentinel(&top_buf, "/tmp/sk-own-{d}", .{c.getpid()}, 0);
+    try t.expectEqual(@as(c_int, 0), c.mkdir(top.ptr, 0o700));
+    defer pathz.removeTree(top);
+    var cache: [128:0]u8 = undefined;
+    {
+        var via = try Engine.init(t.allocator, top, null, null, .{ .kind = .mux, .host = "box" });
+        defer via.deinit();
+        const shared = try t.allocator.dupe(u8, via.routePathZ(&buf, ".sock").?);
+        defer t.allocator.free(shared);
+        via.public_only = true;
+        const own = via.routePathZ(&buf, ".sock").?;
+        try t.expect(!std.mem.eql(u8, shared, own));
+        var pid_buf: [24]u8 = undefined;
+        try t.expect(std.mem.endsWith(u8, own, try std.fmt.bufPrint(&pid_buf, ".p{d}.sock", .{c.getpid()})));
+        try t.expectEqual(@as(c_int, 0), c.mkdir(via.routePathZ(&cache, "-cache").?.ptr, 0o700));
+    }
+    try t.expect(c.access(&cache, c.F_OK) != 0);
 }
 
 test "untrusted opens never switch an ordinary helper or loosen a live policy" {

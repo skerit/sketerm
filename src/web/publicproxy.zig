@@ -38,6 +38,10 @@ const CONNECT_MS = 30_000;
 /// its name server is not.
 const UPSTREAM_REPLY_MS = 60_000;
 const HANDSHAKE_MS = 30_000;
+/// How long a tunnel outlives the browser's end of it, for what is still on
+/// its way out. A server that never closes would otherwise keep the slot, and
+/// a page that gives up on enough of them would leave none for anybody.
+const LINGER_MS = 2_000;
 /// The C library's resolver runs on it.
 const STACK = 1 << 20;
 
@@ -52,7 +56,7 @@ pub const Proxy = struct {
     up_port: u16 = 0,
     live: std.atomic.Value(u32) = .init(0),
     ledger: Ledger = .{},
-    dial: *const fn (host: []const u8, port: u16, timeout_ms: i64) publicdial.Dialed = publicdial.dial,
+    dial: *const fn (host: []const u8, port: u16, timeout_ms: i64, asker: c_int) publicdial.Dialed = publicdial.dial,
 
     /// Bind the loopback listener, so that its port can go on Chromium's
     /// command line. `upstream` is a `--proxy` value, "" for none.
@@ -129,7 +133,7 @@ pub const Proxy = struct {
         var up: c_int = -1;
         var verdict: Verdict = .connected;
         if (self.up_host_len == 0) {
-            switch (self.dial(host, act.connect_port, CONNECT_MS)) {
+            switch (self.dial(host, act.connect_port, CONNECT_MS, fd)) {
                 .fd => |got| up = got,
                 .failed => |why| verdict = switch (why) {
                     .not_public => .not_public,
@@ -139,7 +143,7 @@ pub const Proxy = struct {
                     .unreachable_host => .unreachable_host,
                 },
             }
-        } else if (self.throughUpstream(host, act.connect_port)) |got| {
+        } else if (self.throughUpstream(host, act.connect_port, fd)) |got| {
             up = got;
         } else |err| verdict = switch (err) {
             error.NotPublic => .not_public,
@@ -163,8 +167,9 @@ pub const Proxy = struct {
         relay(fd, up);
     }
 
-    /// A tunnel to `host` through the upstream proxy, which judges it.
-    fn throughUpstream(self: *Proxy, host: []const u8, port: u16) error{ NotPublic, Unreachable }!c_int {
+    /// A tunnel to `host` through the upstream proxy, which judges it; given
+    /// up when the browser at `asker` hangs up.
+    fn throughUpstream(self: *Proxy, host: []const u8, port: u16, asker: c_int) error{ NotPublic, Unreachable }!c_int {
         // A private address needs no second opinion, and the far end is
         // not asked to spell one out.
         if (publicaddr.ipLiteral(host)) |ip| if (!publicaddr.isPublic(ip)) return error.NotPublic;
@@ -174,24 +179,24 @@ pub const Proxy = struct {
         noSigpipe(fd);
         if (!sendAll(fd, &.{ 5, 1, 0 })) return error.Unreachable;
         var buf: [262]u8 = undefined;
-        if (!recvAll(fd, buf[0..2], HANDSHAKE_MS) or buf[0] != 5 or buf[1] != 0) return error.Unreachable;
+        if (!recvAll(fd, buf[0..2], HANDSHAKE_MS, asker) or buf[0] != 5 or buf[1] != 0) return error.Unreachable;
         buf[0..5].* = .{ 5, 1, 0, 3, @intCast(host.len) };
         @memcpy(buf[5..][0..host.len], host);
         std.mem.writeInt(u16, buf[5 + host.len ..][0..2], port, .big);
         if (!sendAll(fd, buf[0 .. 7 + host.len])) return error.Unreachable;
-        if (!recvAll(fd, buf[0..4], UPSTREAM_REPLY_MS) or buf[0] != 5) return error.Unreachable;
+        if (!recvAll(fd, buf[0..4], UPSTREAM_REPLY_MS, asker) or buf[0] != 5) return error.Unreachable;
         if (buf[1] == @intFromEnum(socks5.Rep.not_allowed)) return error.NotPublic;
         if (buf[1] != @intFromEnum(socks5.Rep.ok)) return error.Unreachable;
         const rest: usize = switch (buf[3]) {
             1 => 4,
             4 => 16,
             3 => blk: {
-                if (!recvAll(fd, buf[4..5], HANDSHAKE_MS)) return error.Unreachable;
+                if (!recvAll(fd, buf[4..5], HANDSHAKE_MS, asker)) return error.Unreachable;
                 break :blk buf[4];
             },
             else => return error.Unreachable,
         };
-        if (!recvAll(fd, buf[0 .. rest + 2], HANDSHAKE_MS)) return error.Unreachable;
+        if (!recvAll(fd, buf[0 .. rest + 2], HANDSHAKE_MS, asker)) return error.Unreachable;
         return fd;
     }
 };
@@ -223,7 +228,9 @@ pub const Verdict = enum(u8) {
 /// page asked for. Written by the connection threads.
 pub const Ledger = struct {
     lock: SpinLock = .{},
-    rows: [64]Row = @splat(.{}),
+    /// Enough for every connection at once: a failure pushed out before
+    /// Chromium reports it would go without its reason.
+    rows: [MAX_CONNS]Row = @splat(.{}),
     next: usize = 0,
     connections: u32 = 0,
     not_public: u32 = 0,
@@ -274,7 +281,7 @@ pub const Ledger = struct {
 fn greet(fd: c_int, socks: *socks5.Socks) ?socks5.Action {
     var buf: [512]u8 = undefined;
     while (true) {
-        const n = recvSome(fd, &buf, HANDSHAKE_MS);
+        const n = recvSome(fd, &buf, HANDSHAKE_MS, -1);
         if (n == 0) return null;
         const act = socks.feed(buf[0..n]);
         if (act.reply.len != 0 and !sendAll(fd, act.reply)) return null;
@@ -283,11 +290,12 @@ fn greet(fd: c_int, socks: *socks5.Socks) ?socks5.Action {
     }
 }
 
-/// Copy both ways until both sides have ended. A side that ends its half
-/// ends that half at the other, so a request can close before its answer.
+/// Copy both ways until both sides have ended, or `LINGER_MS` after the
+/// `browser` has. A side that ends its half ends that half at the other, so
+/// a request can close before its answer.
 /// Each way has its own buffer and waits on nothing but itself: with one,
 /// a server that answers before it has read the request would block both.
-fn relay(a: c_int, b: c_int) void {
+fn relay(browser: c_int, server: c_int) void {
     const Way = struct {
         from: c_int,
         to: c_int,
@@ -299,6 +307,10 @@ fn relay(a: c_int, b: c_int) void {
         fn wants(self: *const @This(), fd: c_int) c_short {
             if (self.len != 0) return if (fd == self.to) c.POLLOUT else 0;
             return if (fd == self.from and !self.ended) c.POLLIN else 0;
+        }
+
+        fn done(self: *const @This()) bool {
+            return self.ended and self.len == 0;
         }
 
         /// False when the tunnel is broken.
@@ -329,39 +341,52 @@ fn relay(a: c_int, b: c_int) void {
             };
         }
     };
-    var ways = [2]Way{ .{ .from = a, .to = b }, .{ .from = b, .to = a } };
-    for ([_]c_int{ a, b }) |fd| {
+    const sides = [2]c_int{ browser, server };
+    var ways = [2]Way{ .{ .from = browser, .to = server }, .{ .from = server, .to = browser } };
+    for (sides) |fd| {
         const flags = c.fcntl(fd, c.F_GETFL);
         if (c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0) return;
     }
+    var leave_by: ?i64 = null;
     while (true) {
         var fds: [2]c.struct_pollfd = undefined;
-        for ([_]c_int{ a, b }, &fds) |fd, *p| {
+        for (sides, &fds) |fd, *p| {
             const events = ways[0].wants(fd) | ways[1].wants(fd);
-            // One nothing is wanted of is left out: its hang-up would wake every poll.
-            p.* = .{ .fd = if (events == 0) -1 else fd, .events = events, .revents = 0 };
+            // One nothing is wanted of is left out: its hang-up would wake
+            // every poll. The browser's first one is waited for, also while
+            // the server reads nothing and so nothing more is read here.
+            const watched = fd == browser and leave_by == null;
+            p.* = .{ .fd = if (events == 0 and !watched) -1 else fd, .events = events | (if (watched) publicdial.hung_up else 0), .revents = 0 };
         }
-        if (fds[0].fd < 0 and fds[1].fd < 0) return;
-        const r = c.poll(&fds, 2, -1);
+        if (ways[0].done() and ways[1].done()) return;
+        const wait: c_int = if (leave_by) |at| @intCast(std.math.clamp(at - clock.nowMs(), 0, LINGER_MS)) else -1;
+        const r = c.poll(&fds, 2, wait);
         if (r < 0 and std.posix.errno(r) == .INTR) continue;
-        if (r < 0) return;
+        if (r <= 0) return;
+        if (leave_by == null and fds[0].revents & (publicdial.hung_up | c.POLLHUP | c.POLLERR) != 0) leave_by = clock.nowMs() + LINGER_MS;
         for (&ways) |*w| if (!w.step()) return;
+        if (leave_by == null and ways[0].ended) leave_by = clock.nowMs() + LINGER_MS;
     }
 }
 
 const send_flags: c_int = if (@hasDecl(c, "MSG_NOSIGNAL")) c.MSG_NOSIGNAL else 0;
 
-fn recvSome(fd: c_int, buf: []u8, timeout_ms: c_int) usize {
-    var p = c.struct_pollfd{ .fd = fd, .events = c.POLLIN, .revents = 0 };
-    if (c.poll(&p, 1, timeout_ms) <= 0) return 0;
+/// The bytes that came, 0 for none: the peer ended, the time ran out, or
+/// whoever the answer is for (`asker`, -1 for nobody) hung up.
+fn recvSome(fd: c_int, buf: []u8, timeout_ms: c_int, asker: c_int) usize {
+    var p = [2]c.struct_pollfd{
+        .{ .fd = fd, .events = c.POLLIN, .revents = 0 },
+        .{ .fd = asker, .events = publicdial.hung_up, .revents = 0 },
+    };
+    if (c.poll(&p, 2, timeout_ms) <= 0 or p[0].revents == 0) return 0;
     const n = c.recv(fd, buf.ptr, buf.len, 0);
     return if (n > 0) @intCast(n) else 0;
 }
 
-fn recvAll(fd: c_int, buf: []u8, timeout_ms: c_int) bool {
+fn recvAll(fd: c_int, buf: []u8, timeout_ms: c_int, asker: c_int) bool {
     var got: usize = 0;
     while (got < buf.len) {
-        const n = recvSome(fd, buf[got..], timeout_ms);
+        const n = recvSome(fd, buf[got..], timeout_ms, asker);
         if (n == 0) return false;
         got += n;
     }
@@ -430,9 +455,9 @@ fn testAsk(p: *const Proxy, host: []const u8, port: u16) !struct { fd: c_int, re
     std.mem.writeInt(u16, req[5 + host.len ..][0..2], port, .big);
     if (!sendAll(fd, &.{ 5, 1, 0 })) return error.SendFailed;
     var got: [10]u8 = undefined;
-    if (!recvAll(fd, got[0..2], 5_000)) return error.NoGreeting;
+    if (!recvAll(fd, got[0..2], 5_000, -1)) return error.NoGreeting;
     if (!sendAll(fd, req[0 .. 7 + host.len])) return error.SendFailed;
-    if (!recvAll(fd, &got, 5_000)) return error.NoReply;
+    if (!recvAll(fd, &got, 5_000, -1)) return error.NoReply;
     return .{ .fd = fd, .rep = got[1] };
 }
 
@@ -461,7 +486,7 @@ const TestNet = struct {
     var port: u16 = 0;
     var lookups: std.atomic.Value(u32) = .init(0);
 
-    fn dial(host: []const u8, _: u16, _: i64) publicdial.Dialed {
+    fn dial(host: []const u8, _: u16, _: i64, _: c_int) publicdial.Dialed {
         if (std.mem.eql(u8, host, "rebind.test") and lookups.fetchAdd(1, .acq_rel) > 0) return .{ .failed = .not_public };
         if (std.mem.eql(u8, host, "gone.test")) return .{ .failed = .unresolved };
         return .{ .fd = connectTo("127.0.0.1", port) orelse return .{ .failed = .refused } };
@@ -474,7 +499,7 @@ const TestNet = struct {
             if (fd < 0) return;
             var buf: [256]u8 = undefined;
             while (true) {
-                const n = recvSome(fd, &buf, 5_000);
+                const n = recvSome(fd, &buf, 5_000, -1);
                 if (n == 0 or !sendAll(fd, buf[0..n])) break;
             }
             _ = c.close(fd);
@@ -504,9 +529,9 @@ test "publicproxy: every connection is judged anew, here and through an upstream
     // The end of the request must not cut the answer.
     _ = c.shutdown(first.fd, c.SHUT_WR);
     var got: [5]u8 = undefined;
-    try t.expect(recvAll(first.fd, &got, 5_000));
+    try t.expect(recvAll(first.fd, &got, 5_000, -1));
     try t.expectEqualStrings("hello", &got);
-    try t.expectEqual(@as(usize, 0), recvSome(first.fd, &got, 5_000));
+    try t.expectEqual(@as(usize, 0), recvSome(first.fd, &got, 5_000, -1));
     _ = c.close(first.fd);
     const second = try testAsk(near, "rebind.test", 80);
     _ = c.close(second.fd);
@@ -533,6 +558,45 @@ test "publicproxy: every connection is judged anew, here and through an upstream
     _ = c.close(literal.fd);
     try t.expectEqual(@intFromEnum(socks5.Rep.not_allowed), literal.rep);
     try t.expectEqual(@as(u32, 2), far.ledger.totals().not_public);
+}
+
+test "publicproxy: a tunnel ends with the browser, whatever the server does" {
+    const t = std.testing;
+    // The server never closes; the second one does not even read.
+    for ([_]bool{ true, false }) |reads| {
+        var left: [2]c_int = undefined;
+        var right: [2]c_int = undefined;
+        try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &left));
+        try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &right));
+        defer for ([_]c_int{ left[1], right[0], right[1] }) |fd| {
+            _ = c.close(fd);
+        };
+        const Run = struct {
+            fn relayed(browser: c_int, server: c_int, ended: *std.atomic.Value(bool)) void {
+                relay(browser, server);
+                ended.store(true, .release);
+            }
+        };
+        var ended: std.atomic.Value(bool) = .init(false);
+        const thread = try std.Thread.spawn(.{}, Run.relayed, .{ left[1], right[0], &ended });
+        const flags = c.fcntl(left[0], c.F_GETFL);
+        _ = c.fcntl(left[0], c.F_SETFL, flags | c.O_NONBLOCK);
+        const lots: [64 * 1024]u8 = @splat('x');
+        if (reads) {
+            try t.expect(sendAll(left[0], "ask"));
+            var got: [3]u8 = undefined;
+            try t.expect(recvAll(right[1], &got, 5_000, -1));
+        } else for (0..200) |_| {
+            _ = c.send(left[0], &lots, lots.len, send_flags);
+            _ = c.usleep(1_000);
+        }
+        try t.expect(!ended.load(.acquire));
+        _ = c.close(left[0]);
+        const before = clock.nowMs();
+        while (!ended.load(.acquire) and clock.nowMs() - before < LINGER_MS + 5_000) _ = c.usleep(10_000);
+        try t.expect(ended.load(.acquire));
+        thread.join();
+    }
 }
 
 test "publicproxy: an upstream that cannot say why it refused is no upstream" {
