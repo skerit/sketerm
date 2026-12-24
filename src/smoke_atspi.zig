@@ -1185,20 +1185,19 @@ fn tabMenuStage(allocator: std.mem.Allocator, rt: []const u8, sock_path: [:0]con
     if (!clip_ok) return "Copy Full Path did not put the document's path on the clipboard";
     say("editor tab menu: real popup surface, rows sensitive per document state, Copy Full Path really copied");
 
-    // ── the keyboard path opens the SAME menu ───────────────────
-    // Clicking a tab leaves focus on the notebook's tab gizmo, which
-    // is where Menu / Shift+F10 is answered.
+    // ── a click on a tab leaves the keyboard in the text ────────
+    // The row takes no focus from the mouse, so what is typed after
+    // choosing a document goes into it and Shift+F10 is not the row's.
     app.clickEx(rigwin.mainWin(app).id, first.x, first.y, 1, 60, 1) catch return "clicking the tab failed";
     _ = app.waitIdle(200, 2_000);
-    app.pressKey(null, "shift+F10") catch return "injecting Shift+F10 failed";
-    if (waitTabPopup(app, true, 10_000) == null)
-        return "Shift+F10 on the tab strip opened no tab menu";
-    if (findMenuRow(allocator, "Close Other Tabs", 8_000)) |n| {
-        allocator.free(n.id);
-    } else return "the keyboard-opened tab menu has no rows";
-    app.pressKey(null, "Escape") catch return "injecting Escape failed";
-    if (waitTabPopup(app, false, 8_000) == null) return "the keyboard-opened tab menu never closed on Escape";
-    say("editor tab menu: Shift+F10 on the tab strip opened the same menu, Escape closed it");
+    tries = 0;
+    while (tries < 20) : (tries += 1) {
+        const text = findNamedNode(allocator, names[0], ROLE_TEXT_BOX, 1_000) orelse continue;
+        defer allocator.free(text.id);
+        if (text.states_lo & a11ynode.STATE_FOCUSED_BIT != 0) break;
+        _ = c.usleep(250_000);
+    } else return "clicking a tab did not show its document with the keyboard in the text";
+    say("editor tab row: a click shows the document and leaves the keyboard in its text");
 
     // ── Close Other Tabs really closes the others ───────────────
     if (rightClickAt(first.x, first.y, 10_000) == null)
