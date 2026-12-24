@@ -4444,8 +4444,11 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     if (openPopup(app) != null) return "a popup surface was already open before the chip was clicked";
     app.click(win_id, chip.x + chip.w / 2, chip.y + chip.h / 2, 1) catch return "clicking the assistant chip failed";
     const pop_id = waitPopup(app, true, 10_000) orelse return "the assistant chip opened no popover surface";
-    if (waitOcrWordCenter(allocator, app, pop_id, "Login", 10_000) == null)
+    if (waitOcrWordCenter(allocator, app, pop_id, "Login", 10_000) == null) {
+        viewerShot(allocator, app, pop_id, "badge-name");
+        viewerShot(allocator, app, win_id, "badge-name-window");
         return "the AI badge did not show the assistant's browser name";
+    }
     // The subtitle sits under the browser name, dim and small: read as
     // its own line (see waitOcrLineBelow), never by whole-popover OCR.
     if (!waitOcrLineBelow(allocator, app, pop_id, "Login", "Local page", 10_000))
@@ -8664,10 +8667,6 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
     // daemon log showing a 13s pause across the key. Drain to the live
     // head before every capture, and OCR a frame only once.
     var last_frame: u64 = 0;
-    // A popup is small enough for its transparent edge to decide what is
-    // read, and a still one reads the same way every time: when the usual
-    // white behind it shows nothing, try its own average colour.
-    const backs = [_]ocr.Back{ .white, .average };
     var popup = false;
     while (clock.nowMs() < deadline) {
         _ = app.drainLive(2_000);
@@ -8694,7 +8693,7 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
         // it is better on the viewer's paragraphs, then sparse.
         var found = false;
         var recognized: []const u8 = "";
-        outer: for (backs[0..if (popup) 2 else 1]) |back| for ([_]u32{ 1, 2 }) |scale| {
+        outer: for (ocr_backs[0..if (popup) 2 else 1]) |back| for ([_]u32{ 1, 2 }) |scale| {
             const px = if (scale == 1)
                 shot.px
             else
@@ -8742,6 +8741,11 @@ fn ocrWordCore(text: []const u8) []const u8 {
     return std.mem.trim(u8, text, "|[](){}'\"`.,:;_~!");
 }
 
+/// A popup or a dialog is small enough for its transparent edge to decide
+/// what is read, and a still one reads the same way every time: when the
+/// usual white behind it shows nothing, try its own average colour.
+const ocr_backs = [_]@import("util/ocr.zig").Back{ .white, .average };
+
 fn waitOcrWordCenter(
     allocator: std.mem.Allocator,
     app: *appdrive.App,
@@ -8765,13 +8769,15 @@ fn waitOcrWordCenter(
         defer arena.deinit();
         const scale: u32 = 2;
         const px = png_util.upscaleRgba(arena.allocator(), shot.px, shot.w, shot.h, scale) catch continue;
-        const result = ocr.recognize(arena.allocator(), px, shot.w * scale, shot.h * scale, .{ .psm = 11 }) catch continue;
-        for (result.words) |found| {
-            if (!std.ascii.eqlIgnoreCase(ocrWordCore(found.text), word)) continue;
-            return .{
-                .x = @as(f64, @floatFromInt(found.x * 2 + found.w)) / (2 * scale),
-                .y = @as(f64, @floatFromInt(found.y * 2 + found.h)) / (2 * scale),
-            };
+        for (ocr_backs) |back| {
+            const result = ocr.recognize(arena.allocator(), px, shot.w * scale, shot.h * scale, .{ .psm = 11, .back = back }) catch continue;
+            for (result.words) |found| {
+                if (!std.ascii.eqlIgnoreCase(ocrWordCore(found.text), word)) continue;
+                return .{
+                    .x = @as(f64, @floatFromInt(found.x * 2 + found.w)) / (2 * scale),
+                    .y = @as(f64, @floatFromInt(found.y * 2 + found.h)) / (2 * scale),
+                };
+            }
         }
     }
     return null;
@@ -8804,27 +8810,29 @@ fn waitOcrLineBelow(
         const a = arena.allocator();
         const scale: u32 = 2;
         const big = png_util.upscaleRgba(a, shot.px, shot.w, shot.h, scale) catch continue;
-        const words = (ocr.recognize(a, big, shot.w * scale, shot.h * scale, .{ .psm = 11 }) catch continue).words;
-        for (words) |found| {
-            if (!std.ascii.eqlIgnoreCase(ocrWordCore(found.text), anchor)) continue;
-            // The anchor's box in surface pixels; the line below starts at
-            // its left edge and is about as tall as the anchor's own line.
-            const ax = found.x / scale;
-            const line_h = @max(found.h / scale, 8);
-            const y0 = (found.y + found.h) / scale;
-            if (ax >= shot.w or y0 >= shot.h) continue;
-            const cw = shot.w - ax;
-            const ch = @min(line_h * 3 / 2 + 4, shot.h - y0);
-            const crop = a.alloc(u8, @as(usize, cw) * ch * 4) catch continue;
-            var row: u32 = 0;
-            while (row < ch) : (row += 1) {
-                const src = (@as(usize, y0 + row) * shot.w + ax) * 4;
-                @memcpy(crop[@as(usize, row) * cw * 4 ..][0 .. @as(usize, cw) * 4], shot.px[src..][0 .. @as(usize, cw) * 4]);
+        for (ocr_backs) |back| {
+            const words = (ocr.recognize(a, big, shot.w * scale, shot.h * scale, .{ .psm = 11, .back = back }) catch continue).words;
+            for (words) |found| {
+                if (!std.ascii.eqlIgnoreCase(ocrWordCore(found.text), anchor)) continue;
+                // The anchor's box in surface pixels; the line below starts at
+                // its left edge and is about as tall as the anchor's own line.
+                const ax = found.x / scale;
+                const line_h = @max(found.h / scale, 8);
+                const y0 = (found.y + found.h) / scale;
+                if (ax >= shot.w or y0 >= shot.h) continue;
+                const cw = shot.w - ax;
+                const ch = @min(line_h * 3 / 2 + 4, shot.h - y0);
+                const crop = a.alloc(u8, @as(usize, cw) * ch * 4) catch continue;
+                var row: u32 = 0;
+                while (row < ch) : (row += 1) {
+                    const src = (@as(usize, y0 + row) * shot.w + ax) * 4;
+                    @memcpy(crop[@as(usize, row) * cw * 4 ..][0 .. @as(usize, cw) * 4], shot.px[src..][0 .. @as(usize, cw) * 4]);
+                }
+                const line_scale: u32 = 3;
+                const line = png_util.upscaleRgba(a, crop, cw, ch, line_scale) catch continue;
+                const res = ocr.recognize(a, line, cw * line_scale, ch * line_scale, .{ .psm = 7 }) catch continue;
+                if (ocr.shows(res.text, want)) return true;
             }
-            const line_scale: u32 = 3;
-            const line = png_util.upscaleRgba(a, crop, cw, ch, line_scale) catch continue;
-            const res = ocr.recognize(a, line, cw * line_scale, ch * line_scale, .{ .psm = 7 }) catch continue;
-            if (ocr.shows(res.text, want)) return true;
         }
     }
     return false;
@@ -11188,8 +11196,8 @@ fn ocrPairCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
                 shot.px
             else
                 @import("util/png.zig").upscaleRgba(arena.allocator(), shot.px, shot.w, shot.h, scale) catch continue;
-            for ([_]i32{ 11, 6 }) |psm| {
-                const res = ocr.recognize(arena.allocator(), px, shot.w * scale, shot.h * scale, .{ .psm = psm }) catch continue;
+            for (ocr_backs) |back| for ([_]i32{ 11, 6 }) |psm| {
+                const res = ocr.recognize(arena.allocator(), px, shot.w * scale, shot.h * scale, .{ .psm = psm, .back = back }) catch continue;
                 for (res.words, 0..) |w, i| {
                     if (i + 1 >= res.words.len) break;
                     if (!std.mem.eql(u8, w.text, first) or !std.mem.eql(u8, res.words[i + 1].text, second)) continue;
@@ -11199,7 +11207,7 @@ fn ocrPairCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
                         .y = (@as(f64, @floatFromInt(w.y)) + @as(f64, @floatFromInt(w.h)) / 2) / s,
                     };
                 }
-            }
+            };
         }
         pumpFor(app, 300);
     }
