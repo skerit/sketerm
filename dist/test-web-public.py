@@ -429,6 +429,7 @@ const p=done(e,kind==='media'?'oncanplaythrough':'onload');if(kind==='media')e.p
         caps = self.mcp.tool("capabilities")
         self.assertIs(caps["web_public_subresources"], True)
         self.assertEqual(sorted(caps["web_address_checked_routes"]), ["direct", "via"])
+        self.assertIs(caps["web_policy_any_host"], True)
 
     def whole(self, route):
         pane, _ = self.open("http://app.test/whole.html", route)
@@ -650,6 +651,73 @@ const done=await Promise.all(all);return [done.length,done.filter(x=>x).length];
                 self.assertEqual(facts["load_error"]["msg"], "navigation refused by network policy: scheme")
                 self.assertEqual(self.policy(pane)["denied"]["scheme"], 1)
         self.assert_nothing_private()
+
+    def any_host(self, **case):
+        """A page that leads elsewhere, opened with '*' in place of a list."""
+        away = "http://app.test/redirect?to=" + quote("http://frame.test/", safe="")
+        facts = self.mcp.tool("web_open", url=away, snapshot="none", timeout_ms=30000, **case)
+        self.addCleanup(lambda: self.mcp.raw_tool("web_close", pane=facts["view"]))
+        return facts["view"], facts
+
+    def test_15_any_host(self):
+        proxy = SocksProxy()
+        for route in ("direct", "proxy:socks5h://127.0.0.1:%d" % proxy.port):
+            with self.subTest(route=route):
+                pane, facts = self.any_host(route=route, policy=dict(allow_hosts=["*"], block_ads=False))
+                self.assertIsNone(facts.get("load_error"), facts)
+                self.assertEqual(self.mcp.evaluate(pane, "return location.host"), "frame.test")
+                for kind, name in (("image", "img.cdn.test"), ("fetch", "api.test"), ("iframe", "deep.test")):
+                    self.assertEqual(self.load(pane, kind, "http://%s%s" % (name, self.PATHS[kind])), "ok")
+                # Written as a private address it is refused; a name that leads to one is not caught here.
+                self.assertEqual(self.load(pane, "fetch", "http://10.77.0.1/x.png"), "failed")
+                self.assertEqual(self.load(pane, "image", "http://lan.test/x.png"), "ok")
+                facts = self.policy(pane)
+                self.assertEqual(facts["denied"]["private_address"], 1)
+                self.assertEqual(facts["policy"]["allow_hosts"], ["*"])
+                self.assertNotIn("address_check", facts)
+
+        # For files only, the page stays where it was opened.
+        _, facts = self.any_host(policy=dict(allow_subresource_hosts=["*"]))
+        self.assertIn("redirect_host", facts["load_error"]["msg"])
+
+        # A list can take its place on a live view, and it does not come back.
+        pane, _ = self.any_host(policy=dict(allow_hosts=["*"], block_ads=False))
+        self.assertEqual(self.mcp.tool("web_policy_set", pane=pane, policy=dict(allow_hosts=["frame.test"]))["tightened"],
+                         ["allow_hosts"])
+        self.assertEqual(self.load(pane, "image", "http://img.cdn.test/x.png"), "failed")
+        back = self.mcp.raw_tool("web_policy_set", pane=pane, policy=dict(allow_hosts=["*"]))
+        self.assertTrue(back["isError"] and back["structuredContent"]["error"]["code"] == "refused", back)
+
+        for policy in (dict(allow_hosts=["*", "app.test"]), dict(allow_hosts=["*.test"]),
+                       dict(allow_hosts=["*"], untrusted=True)):
+            got = self.mcp.raw_tool("web_open", url="http://app.test/", ephemeral=True, policy=policy)
+            self.assertEqual(got["structuredContent"]["error"]["code"], "invalid_args", got)
+
+    def test_16_any_public_host_for_the_page_too(self):
+        any_public = dict(public_subresources=True, allow_hosts=["*"], block_ads=False)
+        pane, facts = self.any_host(ephemeral=True, policy=any_public)
+        self.assertIsNone(facts.get("load_error"), facts)
+        self.assertEqual(self.mcp.evaluate(pane, "return location.host"), "frame.test")
+        self.assertEqual(self.load(pane, "image", "http://img.cdn.test/x.png"), "ok")
+        self.assertEqual(self.load(pane, "image", "http://lan.test/x.png"), "failed")
+        lan = "http://app.test/redirect?to=" + quote("http://lan.test/", safe="")
+        for url in ("http://lan.test/", lan):
+            _, facts = self.open(url, wait=False, allow_hosts=["*"])
+            self.assertIn("resolved_private_address", facts["load_error"]["msg"])
+        # As wide as before and unchecked is no way to tighten.
+        got = self.mcp.raw_tool("web_policy_set", pane=pane, policy=dict(allow_subresource_hosts=["*"]))
+        self.assertTrue(got["isError"] and got["structuredContent"]["error"]["code"] == "refused", got)
+        self.assertIs(self.policy(pane)["policy"]["public_subresources"], True)
+        self.assert_nothing_private()
+
+    def test_17_a_helper_that_does_not_know_any_host(self):
+        mcp = self.start("older", SKETERM_WEB_DISABLE_POLICY_ANY_HOST="1")
+        try:
+            got = mcp.raw_tool("web_open", url="http://app.test/", policy=dict(allow_hosts=["*"]), timeout_ms=30000)
+            self.assertEqual(got["structuredContent"]["error"]["code"], "unavailable", got)
+            self.assertEqual(self.hits(False) + self.hits(True), [])
+        finally:
+            mcp.close()
 
     def test_20_via_checks_on_the_far_machine(self):
         if OPTIONS.far_mux:

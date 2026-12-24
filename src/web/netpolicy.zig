@@ -113,7 +113,8 @@ test "navigation guard separates exact hosts, iframe paths and resource requests
 pub const Policy = struct {
     arena_state: std.heap.ArenaAllocator,
     serial: u32,
-    /// Empty means no hosted top-level requests, never allow-all.
+    /// Empty means no hosted top-level requests, never allow-all; `ANY_HOST`
+    /// alone in a list is every host.
     allow_top: []const []const u8 = &.{},
     /// EXTRA hosts subresources may use; the effective subresource list
     /// is always the union with `allow_top`.
@@ -182,6 +183,10 @@ pub const Policy = struct {
         p.allow_top = try dupeHosts(arena, self.allow_top);
         p.allow_sub = try dupeHosts(arena, self.allow_sub);
         return p;
+    }
+
+    pub fn scope(self: *const Policy) Scope {
+        return .{ .untrusted = self.untrusted, .allow_private = self.allow_private };
     }
 
     pub fn deinit(self: *Policy, gpa: std.mem.Allocator) void {
@@ -258,9 +263,14 @@ pub fn decide(p: *const Policy, c: *const Counters, r: Req, now_ms: i64) proto.N
     // Hostless schemes (data:, about:, blob:) are judged by scheme
     // alone: there is no authority to test.
     if (r.host.len > 0) {
-        if (!p.allow_private and (p.public_sub or !p.proxy_decides_addresses) and isPrivateHostLiteral(r.host)) return .private_address;
+        const private = !p.allow_private and isPrivateHostLiteral(r.host);
+        if (private and (p.public_sub or !p.proxy_decides_addresses)) return .private_address;
         const listed = (p.public_sub and !r.is_top) or hostAllowed(p, r);
-        if (!listed) return if (r.is_redirect_hop) .redirect_host else if (r.is_top) .top_host else .sub_host;
+        if (!listed) {
+            // `ANY_HOST` names no private host, also where a proxy decides.
+            if (private and (anyHost(p.allow_top) or (!r.is_top and anyHost(p.allow_sub)))) return .private_address;
+            return if (r.is_redirect_hop) .redirect_host else if (r.is_top) .top_host else .sub_host;
+        }
     }
 
     if (p.block_types & r.rtype.bit() != 0) return .resource_type;
@@ -269,21 +279,46 @@ pub fn decide(p: *const Policy, c: *const Counters, r: Req, now_ms: i64) proto.N
 }
 
 fn hostAllowed(p: *const Policy, r: Req) bool {
+    const scope = p.scope();
     for (p.allow_top) |base| {
-        if (entryAllows(base, r.host, r.port, r.scheme, p.untrusted)) return true;
+        if (entryAllows(base, r.host, r.port, r.scheme, scope)) return true;
     }
     if (!r.is_top) {
         for (p.allow_sub) |base| {
-            if (entryAllows(base, r.host, r.port, r.scheme, p.untrusted)) return true;
+            if (entryAllows(base, r.host, r.port, r.scheme, scope)) return true;
         }
     }
     return false;
 }
 
+/// The one entry that names every host, and then stands alone in its list. It
+/// covers a host WRITTEN as a private address only with `allow_private`.
+pub const ANY_HOST = "*";
+
+pub fn anyHost(hosts: []const []const u8) bool {
+    return hosts.len == 1 and std.mem.eql(u8, hosts[0], ANY_HOST);
+}
+
+/// Whether a list is one a policy may carry: usable entries, or `ANY_HOST`
+/// alone, which the untrusted mode never takes.
+pub fn validHostList(hosts: []const []const u8, untrusted: bool) bool {
+    if (hosts.len > MAX_HOSTS) return false;
+    if (anyHost(hosts)) return !untrusted;
+    for (hosts) |host| if (!validHostEntry(host)) return false;
+    return true;
+}
+
+/// What a policy's flags make of a host entry.
+pub const Scope = struct {
+    untrusted: bool = false,
+    allow_private: bool = false,
+};
+
 /// An IP-literal entry names exactly that address (compared as bytes, so
 /// spelling and case do not matter); a hostname entry also covers its
 /// subdomains and never an address.
-fn hostMatches(host: []const u8, base: []const u8) bool {
+fn hostMatches(host: []const u8, base: []const u8, scope: Scope) bool {
+    if (std.mem.eql(u8, base, ANY_HOST)) return scope.allow_private or !isPrivateHostLiteral(host);
     if (ipLiteral(base)) |want| {
         const got = ipLiteral(host) orelse return false;
         return got.eql(want);
@@ -292,21 +327,22 @@ fn hostMatches(host: []const u8, base: []const u8) bool {
     return filter.hostWithin(host, base);
 }
 
-pub fn entryAllows(entry: []const u8, host: []const u8, port: u16, scheme: []const u8, untrusted: bool) bool {
+pub fn entryAllows(entry: []const u8, host: []const u8, port: u16, scheme: []const u8, scope: Scope) bool {
     const base = urlhost.authorityOf(entry) orelse return false;
     const target = urlhost.authorityOf(host) orelse return false;
-    if (!hostMatches(target.host, base.host)) return false;
+    if (!hostMatches(target.host, base.host, scope)) return false;
     const effective = if (port != 0) port else urlhost.defaultPort(scheme);
     if (base.port != 0) return effective == base.port;
-    return !untrusted or (effective != 0 and effective == urlhost.defaultPort(scheme));
+    return !scope.untrusted or (effective != 0 and effective == urlhost.defaultPort(scheme));
 }
 
-pub fn entrySubset(narrow: []const u8, wide: []const u8, untrusted: bool, schemes: u16) bool {
+/// `scope` is that of the policy `wide` belongs to.
+pub fn entrySubset(narrow: []const u8, wide: []const u8, scope: Scope, schemes: u16) bool {
     const n = urlhost.authorityOf(narrow) orelse return false;
     const w = urlhost.authorityOf(wide) orelse return false;
-    if (!hostMatches(n.host, w.host)) return false;
+    if (!hostMatches(n.host, w.host, scope)) return false;
     if (w.port != 0) return n.port == w.port;
-    if (!untrusted or n.port == 0) return true;
+    if (!scope.untrusted or n.port == 0) return true;
     // An explicit port spans schemes; a bare untrusted entry does not.
     for ([_]Scheme{ .http, .https }) |scheme| {
         if (schemes & scheme.bit() != 0 and n.port != urlhost.defaultPort(@tagName(scheme))) return false;
@@ -340,15 +376,17 @@ pub fn subsetOf(next: *const Policy, old: *const Policy) bool {
     }
     for (next.allow_top) |entry| {
         var covered = false;
-        for (old.allow_top) |base| if (entrySubset(entry, base, old.untrusted, next.allow_schemes)) {
+        for (old.allow_top) |base| if (entrySubset(entry, base, old.scope(), next.allow_schemes)) {
             covered = true;
             break;
         };
         if (!covered) return false;
     }
     // From any public host to a list is narrower, unless the list names a
-    // private one. `decide` refuses that where this side connects; a proxy
-    // that decides about addresses itself would be asked for it.
+    // private one, or every host again without the check. `decide` refuses a
+    // private one where this side connects; a proxy that decides about
+    // addresses itself would be asked for it.
+    if (old.public_sub and !next.public_sub and anyHost(next.allow_sub)) return false;
     if (old.public_sub and !next.public_sub and old.proxy_decides_addresses and !next.allow_private) {
         for ([_][]const []const u8{ next.allow_top, next.allow_sub }) |list| for (list) |entry| {
             const at = urlhost.authorityOf(entry) orelse return false;
@@ -358,7 +396,7 @@ pub fn subsetOf(next: *const Policy, old: *const Policy) bool {
     if (!old.public_sub) for (next.allow_sub) |entry| {
         var covered = false;
         for ([_][]const []const u8{ old.allow_top, old.allow_sub }) |list| {
-            for (list) |base| if (entrySubset(entry, base, old.untrusted, next.allow_schemes)) {
+            for (list) |base| if (entrySubset(entry, base, old.scope(), next.allow_schemes)) {
                 covered = true;
                 break;
             };
@@ -659,6 +697,68 @@ test "any public host serves a page's own files and never the page itself" {
     try t.expect(copy.public_sub and subsetOf(copy, p));
 }
 
+test "any host is one word that stands alone and never names a private address" {
+    const t = testing;
+    try t.expect(validHostList(&.{ANY_HOST}, false) and !validHostList(&.{ANY_HOST}, true));
+    try t.expect(!validHostList(&.{ ANY_HOST, "site.example" }, false) and !validHostList(&.{"*.example"}, false));
+
+    var set = baseSet();
+    set.allow_sub = &.{ANY_HOST};
+    const files = try testPolicy(t.allocator, set);
+    defer files.deinit(t.allocator);
+    set.allow_top = &.{ANY_HOST};
+    set.allow_sub = &.{};
+    const all = try testPolicy(t.allocator, set);
+    defer all.deinit(t.allocator);
+    const c = Counters{};
+    const image = Req{ .host = "cdn.elsewhere.example", .scheme = "https", .port = 8443, .rtype = .image, .is_top = false };
+    const page = Req{ .host = "www.elsewhere.example", .scheme = "https", .rtype = .document, .is_top = true, .is_redirect_hop = true };
+    try t.expectEqual(proto.NetReason.none, decide(files, &c, image, 0));
+    try t.expectEqual(proto.NetReason.redirect_host, decide(files, &c, page, 0));
+    try t.expectEqual(proto.NetReason.none, decide(all, &c, image, 0));
+    try t.expectEqual(proto.NetReason.none, decide(all, &c, page, 0));
+    // A public address is a host like any other, a private one is not, and a
+    // proxy that decides about addresses is not asked for it either.
+    for ([_]bool{ false, true }) |proxy| {
+        for ([_]*Policy{ files, all }) |p| {
+            p.proxy_decides_addresses = proxy;
+            for ([_]bool{ false, true }) |is_top| {
+                const want: proto.NetReason = if (is_top and p == files) .top_host else .none;
+                try t.expectEqual(want, decide(p, &c, .{ .host = "8.8.8.8", .scheme = "https", .rtype = .other, .is_top = is_top }, 0));
+                for ([_][]const u8{ "10.0.0.1", "[::1]", "localhost", "printer.local", "0x7f.1" }) |host| {
+                    // A page off its own list on such a proxy is refused for that.
+                    const no: proto.NetReason = if (is_top and proxy and p == files) .top_host else .private_address;
+                    try t.expectEqual(no, decide(p, &c, .{ .host = host, .scheme = "http", .rtype = .other, .is_top = is_top }, 0));
+                }
+            }
+            p.proxy_decides_addresses = false;
+        }
+    }
+    try t.expectEqual(proto.NetReason.scheme, decide(all, &c, .{ .host = "", .scheme = "chrome", .rtype = .document, .is_top = true }, 0));
+
+    // A list can take its place on a live view, and it cannot come back.
+    const listed = try testPolicy(t.allocator, baseSet());
+    defer listed.deinit(t.allocator);
+    try t.expect(subsetOf(listed, all) and subsetOf(files, all) and subsetOf(listed, files) and subsetOf(all, all));
+    try t.expect(!subsetOf(all, listed) and !subsetOf(files, listed) and !subsetOf(all, files));
+    set.allow_top = &.{"10.0.0.1"};
+    const inward = try testPolicy(t.allocator, set);
+    defer inward.deinit(t.allocator);
+    try t.expect(!subsetOf(inward, all));
+    all.allow_private = true;
+    try t.expect(subsetOf(inward, all));
+    try t.expectEqual(proto.NetReason.none, decide(all, &c, .{ .host = "10.0.0.1", .scheme = "http", .rtype = .document, .is_top = true }, 0));
+
+    // Beside "any public host" it frees the page too, and does not replace it.
+    set.allow_top = &.{ANY_HOST};
+    set.flags = proto.NetPolicySet.flag_public_sub;
+    const public = try testPolicy(t.allocator, set);
+    defer public.deinit(t.allocator);
+    try t.expectEqual(proto.NetReason.none, decide(public, &c, page, 0));
+    try t.expectEqual(proto.NetReason.private_address, decide(public, &c, .{ .host = "10.0.0.1", .scheme = "http", .rtype = .document, .is_top = true }, 0));
+    try t.expect(!subsetOf(files, public));
+}
+
 test "type mask refuses the named classes and never a document by accident" {
     var set = baseSet();
     set.block_types = typeBit("image").? | typeBit("media").? | typeBit("font").?;
@@ -721,15 +821,15 @@ test "literal classifier matches the broker's connect-time ranges" {
 }
 
 test "IP literal entries match exactly; hostname entries never match addresses" {
-    try testing.expect(entryAllows("1.2.3.4", "1.2.3.4", 0, "https", false));
-    try testing.expect(!entryAllows("1.2.3.4", "5.1.2.3.4", 0, "https", false));
-    try testing.expect(entryAllows("[2001:0DB8::1]", "2001:db8::1", 0, "https", false));
-    try testing.expect(entryAllows("[2001:db8:0:0::1]:8443", "[2001:db8::1]", 8443, "https", false));
-    try testing.expect(!entryAllows("[2001:db8::1]", "2001:db8::2", 0, "https", false));
-    try testing.expect(!entryAllows("1.2.3.4", "[::ffff:1.2.3.4]", 0, "https", false));
-    try testing.expect(!entryAllows("example", "1.2.3.4", 0, "https", false));
-    try testing.expect(entrySubset("[2001:db8::1]", "[2001:DB8:0::1]", false, default_schemes));
-    try testing.expect(!entrySubset("1.2.3.4", "2.3.4", false, default_schemes));
+    try testing.expect(entryAllows("1.2.3.4", "1.2.3.4", 0, "https", .{}));
+    try testing.expect(!entryAllows("1.2.3.4", "5.1.2.3.4", 0, "https", .{}));
+    try testing.expect(entryAllows("[2001:0DB8::1]", "2001:db8::1", 0, "https", .{}));
+    try testing.expect(entryAllows("[2001:db8:0:0::1]:8443", "[2001:db8::1]", 8443, "https", .{}));
+    try testing.expect(!entryAllows("[2001:db8::1]", "2001:db8::2", 0, "https", .{}));
+    try testing.expect(!entryAllows("1.2.3.4", "[::ffff:1.2.3.4]", 0, "https", .{}));
+    try testing.expect(!entryAllows("example", "1.2.3.4", 0, "https", .{}));
+    try testing.expect(entrySubset("[2001:db8::1]", "[2001:DB8:0::1]", .{}, default_schemes));
+    try testing.expect(!entrySubset("1.2.3.4", "2.3.4", .{}, default_schemes));
     for ([_][]const u8{ "0.1", "2.3.4", "4", "1.2.3", "a.0x1f", "a..b", "-a.example", "a-.example", "example.", "1.2.3.04", "[::1", "::1:8080x" }) |entry|
         try testing.expect(!validHostEntry(entry));
     for ([_][]const u8{ "1.2.3.4", "1.2.3.4:80", "2001:db8::1", "[2001:DB8::1]:443", "a1.example", "x-y.example", "localhost" }) |entry|
@@ -945,13 +1045,13 @@ test "policy ports constrain ordinary and untrusted requests without widening de
     r.host = "2606:4700::1";
     r.port = 443;
     try testing.expectEqual(proto.NetReason.none, decide(p, &counters, r, 0));
-    try testing.expect(entryAllows("site.example", "site.example", 8443, "https", false));
-    try testing.expect(!entryAllows("site.example", "site.example", 8443, "https", true));
-    try testing.expect(entryAllows("site.example", "site.example", 0, "https", true));
-    try testing.expect(!entrySubset("sub.site.example:443", "site.example", true, default_schemes));
-    try testing.expect(entrySubset("sub.site.example:443", "site.example", true, Scheme.https.bit()));
-    try testing.expect(!entrySubset("site.example:8443", "site.example", true, default_schemes));
-    try testing.expect(!entrySubset("site.example", "site.example:443", false, default_schemes));
+    try testing.expect(entryAllows("site.example", "site.example", 8443, "https", .{}));
+    try testing.expect(!entryAllows("site.example", "site.example", 8443, "https", .{ .untrusted = true }));
+    try testing.expect(entryAllows("site.example", "site.example", 0, "https", .{ .untrusted = true }));
+    try testing.expect(!entrySubset("sub.site.example:443", "site.example", .{ .untrusted = true }, default_schemes));
+    try testing.expect(entrySubset("sub.site.example:443", "site.example", .{ .untrusted = true }, Scheme.https.bit()));
+    try testing.expect(!entrySubset("site.example:8443", "site.example", .{ .untrusted = true }, default_schemes));
+    try testing.expect(!entrySubset("site.example", "site.example:443", .{}, default_schemes));
     p.untrusted = true;
     p.allow_private = true;
     p.allow_top = &.{"127.0.0.1:443"};
@@ -964,17 +1064,17 @@ test "policy ports constrain ordinary and untrusted requests without widening de
 }
 
 test "host subset never admits a new scheme and port combination" {
-    const entries = [_][]const u8{ "site.example", "site.example:80", "site.example:443", "sub.site.example", "sub.site.example:443", "site.example:8443" };
-    for ([_]bool{ false, true }) |untrusted| {
+    const entries = [_][]const u8{ ANY_HOST, "site.example", "site.example:80", "site.example:443", "sub.site.example", "sub.site.example:443", "site.example:8443", "10.0.0.1" };
+    for ([_]Scope{ .{}, .{ .untrusted = true }, .{ .allow_private = true } }) |scope| {
         for ([_]u16{ Scheme.http.bit(), Scheme.https.bit(), default_schemes }) |schemes| {
             for (entries) |wide| for (entries) |narrow| {
-                if (!entrySubset(narrow, wide, untrusted, schemes)) continue;
-                for ([_][]const u8{ "site.example", "sub.site.example", "deep.sub.site.example" }) |host| {
+                if (!entrySubset(narrow, wide, scope, schemes)) continue;
+                for ([_][]const u8{ "site.example", "sub.site.example", "deep.sub.site.example", "else.example", "10.0.0.1" }) |host| {
                     for ([_]Scheme{ .http, .https }) |scheme| {
                         if (schemes & scheme.bit() == 0) continue;
                         for ([_]u16{ 0, 80, 443, 8443 }) |port| {
-                            if (entryAllows(narrow, host, port, @tagName(scheme), untrusted))
-                                try testing.expect(entryAllows(wide, host, port, @tagName(scheme), untrusted));
+                            if (entryAllows(narrow, host, port, @tagName(scheme), scope))
+                                try testing.expect(entryAllows(wide, host, port, @tagName(scheme), scope));
                         }
                     }
                 }

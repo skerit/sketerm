@@ -106,6 +106,8 @@ pub const CAP_NET_POLICY_ACK = "net-policy-ack";
 /// Exact HTTPS navigation/iframe rules, loopback refusal and background-network
 /// blocking carried by the optional NetPolicySet.navigation_guard tail.
 pub const CAP_NAVIGATION_GUARD = "navigation-guard";
+/// `NetPolicySet`'s host lists may be `*` alone: any host (`netpolicy.ANY_HOST`). An older helper refuses such a policy.
+pub const CAP_POLICY_ANY_HOST = "policy-any-host";
 /// The helper knows `NetPolicySet.flag_public_sub`: a page's own files may come from any public host.
 pub const CAP_PUBLIC_SUBRESOURCES = "public-subresources";
 /// THIS helper checks the address of every connection it makes (`--public-only`, `web/publicproxy.zig`), and
@@ -658,6 +660,7 @@ pub const Cap = enum {
     hover_text,
     key_unused,
     site_icon,
+    policy_any_host,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {

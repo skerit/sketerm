@@ -843,6 +843,7 @@ pub const NetPolicyError = error{
     PolicyRefused,
     PolicyAckTimeout,
     PolicyTooManyViews,
+    AnyHostUnsupported,
     NoPolicy,
 };
 
@@ -2768,6 +2769,7 @@ pub const Engine = struct {
             if (!self.has(.net_policy)) return error.PolicyUnsupported;
             if (policy.?.navigation_guard != null and (!self.has(.navigation_guard) or !self.has(.net_policy_ack))) return error.PolicyUnsupported;
             if (wants_untrusted and !self.has(.net_policy_ack)) return error.PolicyAckUnsupported;
+            if ((netpolicy.anyHost(policy.?.allow_top) or netpolicy.anyHost(policy.?.allow_sub)) and !self.has(.policy_any_host)) return error.AnyHostUnsupported;
             // The helper can hold this many policies; past it a policied
             // view would silently run unpoliced, so refuse instead.
             if (self.views.items.len >= proto.MAX_POLICY_VIEWS) return error.PolicyTooManyViews;
@@ -3388,13 +3390,16 @@ pub const Engine = struct {
             }
             if (want & ~old.allow_schemes != 0) report.ign("allow_schemes");
         }
-        try self.tightenHosts(old.allow_top, incoming.allow_top, &next.allow_top, &report, "allow_hosts", next.allow_schemes);
+        const scope: netpolicy.Scope = .{ .untrusted = self.untrusted, .allow_private = old.allow_private };
+        try self.tightenHosts(old.allow_top, incoming.allow_top, &next.allow_top, &report, "allow_hosts", scope, next.allow_schemes);
         if (old.public_subresources) {
             // Any list is narrower than every public host, so naming one ends
-            // the option: beside it a list would change nothing.
-            const stays = incoming.public_subresources orelse (incoming.allow_sub == null);
+            // the option: beside it a list would change nothing. `*` is no
+            // list: it is as wide, and unchecked.
+            const wide = if (incoming.allow_sub) |want| netpolicy.anyHost(want) else true;
+            const stays = incoming.public_subresources orelse wide;
             if (incoming.allow_sub) |want| {
-                if (stays) report.ign("allow_subresource_hosts") else {
+                if (stays or wide) report.ign("allow_subresource_hosts") else {
                     freeHostList(self.gpa, next.allow_sub);
                     next.allow_sub = &.{};
                     next.allow_sub = try dupeHostList(self.gpa, want);
@@ -3406,7 +3411,7 @@ pub const Engine = struct {
                 report.tight("public_subresources");
             }
         } else {
-            try self.tightenHosts(old.allow_sub, incoming.allow_sub, &next.allow_sub, &report, "allow_subresource_hosts", next.allow_schemes);
+            try self.tightenHosts(old.allow_sub, incoming.allow_sub, &next.allow_sub, &report, "allow_subresource_hosts", scope, next.allow_schemes);
             if (incoming.public_subresources orelse false) report.ign("public_subresources");
         }
         if (incoming.allow_private) |want| {
@@ -3454,19 +3459,19 @@ pub const Engine = struct {
     /// An omitted host list is untouched; a present one INTERSECTS (an
     /// explicit empty list narrows to no hosts), and any host it names
     /// beyond the old list is a loosening named under `name`.
-    fn tightenHosts(self: *Engine, old: []const []const u8, incoming: ?[]const []const u8, out: *[]const []const u8, report: *TightenReport, name: []const u8, schemes: u16) !void {
+    fn tightenHosts(self: *Engine, old: []const []const u8, incoming: ?[]const []const u8, out: *[]const []const u8, report: *TightenReport, name: []const u8, scope: netpolicy.Scope, schemes: u16) !void {
         const want = incoming orelse return;
         var extra = false;
         for (want) |h| {
             var covered = false;
-            for (old) |base| if (netpolicy.entrySubset(h, base, self.untrusted, schemes)) {
+            for (old) |base| if (netpolicy.entrySubset(h, base, scope, schemes)) {
                 covered = true;
                 break;
             };
             if (!covered) extra = true;
         }
         if (extra) report.ign(name);
-        const kept = try intersectHosts(self.gpa, old, want, self.untrusted, schemes);
+        const kept = try intersectHosts(self.gpa, old, want, scope, schemes);
         var changed = kept.len != old.len;
         if (!changed) for (old, kept) |a, b| {
             if (!std.mem.eql(u8, a, b)) changed = true;
@@ -3495,7 +3500,7 @@ pub const Engine = struct {
     const hostListed = strz.contains;
 
     /// Intersect host scopes and ports without widening either list.
-    fn intersectHosts(gpa: std.mem.Allocator, old: []const []const u8, incoming: []const []const u8, untrusted: bool, schemes: u16) ![]const []const u8 {
+    fn intersectHosts(gpa: std.mem.Allocator, old: []const []const u8, incoming: []const []const u8, scope: netpolicy.Scope, schemes: u16) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         errdefer {
             for (out.items) |h| gpa.free(h);
@@ -3503,7 +3508,7 @@ pub const Engine = struct {
         }
         for (old) |h| {
             for (incoming) |want| {
-                const kept = if (netpolicy.entrySubset(h, want, untrusted, schemes)) h else if (netpolicy.entrySubset(want, h, untrusted, schemes)) want else continue;
+                const kept = if (netpolicy.entrySubset(h, want, scope, schemes)) h else if (netpolicy.entrySubset(want, h, scope, schemes)) want else continue;
                 if (hostListed(out.items, kept)) continue;
                 const owned = try gpa.dupe(u8, kept);
                 out.append(gpa, owned) catch |err| {
@@ -7828,6 +7833,11 @@ test "files from any public host open only where the addresses are checked, or s
     );
     pair.eng.public_only = true;
 
+    // `*` is as wide and unchecked, so it is no list to give it up for.
+    const any = try pair.eng.tightenViewPolicy(v.id, &.{ .allow_sub = &.{"*"} });
+    try t.expectEqual(@as(usize, 0), any.n_tightened);
+    try t.expectEqualStrings("allow_subresource_hosts", any.ignored[0]);
+
     // Given up for a list, then never taken back.
     try pair.policyAck(v);
     const beside = try pair.eng.tightenViewPolicy(v.id, &.{ .public_subresources = true, .allow_sub = &.{"cdn.example"} });
@@ -7848,6 +7858,32 @@ test "files from any public host open only where the addresses are checked, or s
     try proto.encodePayload(t.allocator, &payload, proto.EvPublicEgress{ .view = v.id, .connections = 9, .refused = 2 });
     pair.eng.dispatch(.{ .tag = .ev_public_egress, .payload = payload.items });
     try t.expectEqual(@as(u32, 2), pair.eng.public_egress.?.refused);
+}
+
+test "any host opens only in a helper that knows it, and a list may take its place" {
+    const t = std.testing;
+    var pair = try Pair.init(t.allocator);
+    defer pair.deinit();
+    pair.eng.caps.insert(.net_policy);
+    const policy = NetPolicy{ .allow_top = &.{"*"} };
+    var buf: [16384]u8 = undefined;
+    try t.expectError(error.AnyHostUnsupported, pair.eng.openViewIn("https://site.example/", 800, 600, .default, &policy));
+    try t.expectEqual(@as(usize, 0), pair.drain(&buf).len);
+    pair.eng.caps.insert(.policy_any_host);
+    const v = try pair.openPolicyAck(&policy);
+    _ = pair.drain(&buf);
+
+    // A host written as a private address was never let in, so naming one is no narrowing.
+    try pair.policyAck(v);
+    const some = try pair.eng.tightenViewPolicy(v.id, &.{ .allow_top = &.{ "site.example", "10.0.0.1" } });
+    try t.expectEqualStrings("allow_hosts", some.tightened[0]);
+    try t.expectEqualStrings("allow_hosts", some.ignored[0]);
+    try t.expectEqual(@as(usize, 1), v.pol.?.allow_top.len);
+    try t.expectEqualStrings("site.example", v.pol.?.allow_top[0]);
+    _ = pair.drain(&buf);
+    const back = try pair.eng.tightenViewPolicy(v.id, &.{ .allow_top = &.{"*"} });
+    try t.expectEqual(@as(usize, 0), back.n_tightened);
+    try t.expectEqualStrings("allow_hosts", back.ignored[0]);
 }
 
 test "a public-only browser has a socket and a cache of its own" {

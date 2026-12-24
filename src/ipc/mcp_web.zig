@@ -2646,6 +2646,7 @@ fn openViewConfigured(drv: Driver, arena: std.mem.Allocator, url: ?[]const u8, w
                         .{e.reason},
                     )),
                     error.PolicyUnsupported => fail(.unavailable, "this browser helper does not advertise the net-policy capability, so the requested policy cannot be ENFORCED. Nothing was opened: there is deliberately no unpoliced fallback."),
+                    error.AnyHostUnsupported => fail(.unavailable, "this browser helper does not know '*' in a policy's host lists (it does not advertise policy-any-host); nothing was opened"),
                     error.PolicyAckUnsupported, error.PolicyRefused, error.PolicyAckTimeout => try headlessFail(arena, e, err),
                     error.PolicyTooManyViews => fail(.conflict, try std.fmt.allocPrint(
                         arena,
@@ -6978,6 +6979,10 @@ fn parsePolicy(arena: std.mem.Allocator, args: std.json.Value) !PolicyParse {
         .ok => |hosts| p.allow_sub = hosts,
         .err => |e| return .{ .err = e },
     }
+    if (p.untrusted orelse false) for ([_]?[]const []const u8{ p.allow_top, p.allow_sub }) |list| {
+        if (netpolicy.anyHost(list orelse continue))
+            return .{ .err = fail(.invalid_args, "policy.untrusted names every host it lets in, so '*' is refused in its host lists; nothing was applied") };
+    };
     if (o.get("block_types")) |bt| {
         if (bt != .array) return .{ .err = fail(.invalid_args, "policy.block_types must be an array of resource-class names") };
         var mask: u16 = 0;
@@ -7030,6 +7035,10 @@ fn parseHostList(arena: std.mem.Allocator, o: std.json.ObjectMap, key: []const u
     const hv = o.get(key) orelse return .{ .ok = null };
     if (hv != .array) return .{ .err = fail(.invalid_args, try std.fmt.allocPrint(arena, "policy.{s} must be an array of host names", .{key})) };
     const items = hv.array.items;
+    for (items) |item| if (item == .string and std.mem.eql(u8, item.string, netpolicy.ANY_HOST)) {
+        if (items.len == 1) return .{ .ok = &.{netpolicy.ANY_HOST} };
+        return .{ .err = fail(.invalid_args, try std.fmt.allocPrint(arena, "policy.{s}: '*' already means any host, so it stands alone in the list", .{key})) };
+    };
     if (items.len > netpolicy.MAX_HOSTS)
         return .{ .err = fail(.invalid_args, try std.fmt.allocPrint(arena, "policy.{s} lists {d} hosts; the cap is {d} (never silently truncated)", .{ key, items.len, netpolicy.MAX_HOSTS })) };
     const hosts = try arena.alloc([]const u8, items.len);
@@ -7038,7 +7047,7 @@ fn parseHostList(arena: std.mem.Allocator, o: std.json.ObjectMap, key: []const u
             return .{ .err = fail(.invalid_args, try std.fmt.allocPrint(arena, "policy.{s} entries must be strings", .{key})) };
         const folded = try std.ascii.allocLowerString(arena, item.string);
         if (!netpolicy.validHostEntry(folded))
-            return .{ .err = fail(.invalid_args, try std.fmt.allocPrint(arena, "'{s}' is not a usable host entry: use a host or host:port (bracket IPv6 with a port), no wildcard, scheme or path", .{item.string})) };
+            return .{ .err = fail(.invalid_args, try std.fmt.allocPrint(arena, "'{s}' is not a usable host entry: use a host or host:port (bracket IPv6 with a port), no scheme or path, or '*' alone for any host", .{item.string})) };
         hosts[i] = folded;
     }
     return .{ .ok = hosts };
@@ -7087,9 +7096,9 @@ fn policyText(arena: std.mem.Allocator, p: *const webdrive.NetPolicy) ![]const u
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     try w.writeAll("policy:");
-    if (p.allow_top.len > 0) try w.print(" hosts {s};", .{try joinNames(arena, p.allow_top)});
+    if (netpolicy.anyHost(p.allow_top)) try w.writeAll(" any host;") else if (p.allow_top.len > 0) try w.print(" hosts {s};", .{try joinNames(arena, p.allow_top)});
     if (p.public_subresources) try w.writeAll(" files from any public host;");
-    if (p.allow_sub.len > 0) try w.print(" subresource hosts {s};", .{try joinNames(arena, p.allow_sub)});
+    if (netpolicy.anyHost(p.allow_sub)) try w.writeAll(" files from any host;") else if (p.allow_sub.len > 0) try w.print(" subresource hosts {s};", .{try joinNames(arena, p.allow_sub)});
     if (p.block_types != 0) {
         try w.writeAll(" blocks");
         inline for (reflect.fields(filter.RType)) |f| {
@@ -12880,6 +12889,13 @@ test "policy parser rejects unknown keys and preserves untrusted patch presence"
     try std.testing.expect(absent.policy.untrusted == null);
     try std.testing.expect(!absent.policy.effective().untrusted);
     for ([_][]const u8{ "{\"policy\":{\"untrusted\":1}}", "{\"policy\":{\"untrused\":true}}", "{\"policy\":{\"allow_hosts\":[\"site.example:0\"]}}" }) |text|
+        try std.testing.expect((try parsePolicy(arena, try jsonArgs(arena, text))) == .err);
+
+    const any = try parsePolicy(arena, try jsonArgs(arena, "{\"policy\":{\"allow_hosts\":[\"*\"],\"allow_subresource_hosts\":[\"*\"]}}"));
+    try std.testing.expect(netpolicy.anyHost(any.policy.allow_top.?) and netpolicy.anyHost(any.policy.allow_sub.?));
+    const whole = any.policy.effective();
+    try std.testing.expectEqualStrings("policy: any host; files from any host; schemes http https", try policyText(arena, &whole));
+    for ([_][]const u8{ "{\"policy\":{\"allow_hosts\":[\"*\",\"a.example\"]}}", "{\"policy\":{\"allow_hosts\":[\"*.example\"]}}", "{\"policy\":{\"untrusted\":true,\"allow_subresource_hosts\":[\"*\"]}}" }) |text|
         try std.testing.expect((try parsePolicy(arena, try jsonArgs(arena, text))) == .err);
 }
 

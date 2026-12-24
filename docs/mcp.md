@@ -1505,7 +1505,8 @@ capability). Headless only; with a GUI it is `unavailable`, and
   `max_requests`, `max_bytes`, `max_navigations`, `deadline_ms`, plus
   `public_subresources` (default false; "Files from any public host"
   below) and `untrusted` (default false; the restricted mode below). Unknown keys
-  are errors. A host list holds at most 64 entries and a `*` entry is refused. Entries can carry
+  are errors. A host list holds at most 64 entries, or `*` alone ("Any host"
+  below). Entries can carry
   a port (`example.com:8443`, `[2001:db8::1]:443`). Explicit ports are
   enforced in every mode. Bare entries allow all ports ordinarily, but
   only the scheme's default port in untrusted mode. An IP-literal entry
@@ -1567,6 +1568,32 @@ capability). Headless only; with a GUI it is `unavailable`, and
   literal-only: a hostname that resolves to a private address is not
   caught. `public_subresources` closes the address half of all of these.
 
+### Any host
+
+`*` alone in `allow_hosts` or `allow_subresource_hosts` means any host
+(`capabilities.web_policy_any_host`), for a page whose files, or whose own
+address, lead to hosts nobody can list beforehand.
+
+- In `allow_hosts` the page may be anywhere and lead anywhere, its redirects
+  and its files included. In `allow_subresource_hosts` only the files may;
+  the page still follows `allow_hosts`. Beside another entry `*` is
+  `invalid_args`, and so is `*.example.com`: a host name already covers its
+  subdomains.
+- A host WRITTEN as a private address (`10.0.0.1`, `localhost`,
+  `printer.local`) stays refused (`private_address`) unless
+  `allow_private_addresses` is on, on a `proxy:<url>` route as well.
+- **What a name leads to is not looked at.** On `direct` and `via:<host>` a
+  name that resolves to a private address gets through, as with every ordinary
+  policy. For pages a stranger chose, add `public_subresources` (below), which
+  with `allow_hosts:["*"]` lets the page itself be on any PUBLIC host, or use a
+  `proxy:<url>` route whose proxy looks up and judges every host itself.
+- Budgets, `block_types`, `block_ads` and `allow_schemes` work as before, and
+  the browser's own pages (`chrome://`) are refused (`scheme`). `untrusted`
+  refuses `*`.
+- On a live view a list can take its place; `*` cannot come back, and it does
+  not replace `public_subresources`. A helper without `policy-any-host`
+  refuses the open: `unavailable`, and nothing was loaded.
+
 ### Files from any public host
 
 `web_open policy:{"public_subresources":true} ephemeral:true` is for loading
@@ -1575,7 +1602,8 @@ fonts, an API), on a machine whose own network must stay out of reach.
 
 - **What it allows.** Scripts, styles, images, fonts, media, fetch/XHR and
   iframes from ANY public host. The top-level document still follows
-  `allow_hosts`, redirects included. `allow_subresource_hosts` is not
+  `allow_hosts`, redirects included; `allow_hosts:["*"]` lets it be on any
+  public host too. `allow_subresource_hosts` is not
   needed. `data:` and `blob:` documents inside the page are allowed too.
   Budgets, `block_types`, `block_ads` and `allow_schemes` work as before.
   The built-in filter list is on by default: pass `block_ads:false` for a

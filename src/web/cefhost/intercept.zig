@@ -542,15 +542,14 @@ fn validPolicySet(req: proto.NetPolicySet) bool {
     const types: u16 = filter.RType.all_mask;
     const P = proto.NetPolicySet;
     if (req.flags & ~(P.flag_allow_private | P.flag_untrusted | P.flag_public_sub | P.flag_proxy_resolves) != 0 or
-        req.allow_schemes & ~schemes != 0 or req.block_types & ~types != 0 or
-        req.allow_top.len > netpolicy.MAX_HOSTS or req.allow_sub.len > netpolicy.MAX_HOSTS) return false;
+        req.allow_schemes & ~schemes != 0 or req.block_types & ~types != 0) return false;
     if (req.flags & P.flag_untrusted != 0 and req.allow_schemes & ~netpolicy.default_schemes != 0) return false;
     // Each of these would take back or replace what "any public host" says.
     if (req.flags & P.flag_public_sub != 0 and
         (req.flags & (P.flag_untrusted | P.flag_allow_private) != 0 or req.navigation_guard.len != 0)) return false;
     if (req.flags & P.flag_proxy_resolves != 0 and req.flags & P.flag_public_sub == 0) return false;
     for ([_][]const []const u8{ req.allow_top, req.allow_sub }) |hosts| {
-        for (hosts) |host| if (!netpolicy.validHostEntry(host)) return false;
+        if (!netpolicy.validHostList(hosts, req.flags & P.flag_untrusted != 0)) return false;
     }
     return true;
 }
@@ -714,7 +713,7 @@ pub fn navigationGuardReason(view: u32, url: []const u8, main: bool) proto.NetRe
 /// The browser's own pages come from no request the gate sees, and
 /// `chrome://inspect` looks for debuggers on this machine's ports.
 fn noPage(policy: *const netpolicy.Policy, url: []const u8) bool {
-    return policy.public_sub and !netpolicy.topScheme(policy, url);
+    return (policy.public_sub or netpolicy.anyHost(policy.allow_top)) and !netpolicy.topScheme(policy, url);
 }
 
 /// Whether a new view may not even be made with `url` as its first

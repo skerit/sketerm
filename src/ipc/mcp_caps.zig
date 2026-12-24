@@ -290,6 +290,7 @@ pub fn capabilitiesTool(arena: std.mem.Allocator, backend: Backend) ![]const u8 
     try res.fact("web_screenshot_repaint", @import("mcp_web.zig").restrictedCapability(.frame_repaint));
     try res.fact("web_hide_scrollbars", @import("mcp_web.zig").adapterCapability(.hide_scrollbars));
     try res.fact("web_public_subresources", @import("mcp_web.zig").publicSubresourcesSupported());
+    try res.fact("web_policy_any_host", @import("mcp_web.zig").publicSubresourcesSupported());
     try res.fact("web_address_checked_routes", @import("mcp_web.zig").addressCheckedRouteWords());
     try res.fact("web_untrusted_mode", @import("mcp_web.zig").untrustedMode());
     try res.fact("web_review", .{ .inspection = true, .checkpoints = true, .evidence_export = true, .requires_helper_capability = "review", .gui_console = false });

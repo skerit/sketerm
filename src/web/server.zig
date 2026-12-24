@@ -138,6 +138,7 @@ const unconditional_caps = [_]proto.Cap{
     .net_policy_ack,
     .navigation_guard,
     .public_subresources,
+    .policy_any_host,
     .capture,
     .tls,
     .permissions,
@@ -215,6 +216,7 @@ fn withheld(cap: proto.Cap) bool {
         .capture => "SKETERM_WEB_DISABLE_CAPTURE",
         .untrusted_web => "SKETERM_WEB_DISABLE_UNTRUSTED",
         .public_subresources => "SKETERM_WEB_DISABLE_PUBLIC_SUBRESOURCES",
+        .policy_any_host => "SKETERM_WEB_DISABLE_POLICY_ANY_HOST",
         .public_egress => "SKETERM_WEB_DISABLE_PUBLIC_EGRESS",
         .web_emulation => "SKETERM_WEB_DISABLE_EMULATION",
         // Scrollbar hiding rides on the emulation frame.
