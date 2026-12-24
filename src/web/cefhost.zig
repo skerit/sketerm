@@ -7464,8 +7464,9 @@ pub fn withHostArgs(v: *View, comptime f: anytype, args: anytype) void {
 }
 
 fn exitFullscreen(host: *cef.cef_browser_host_t) void {
-    // The view gets its old size back.
-    if (host.exit_fullscreen) |f| f(host, 1);
+    // "Will not be resized": told otherwise, the page stays on full screen
+    // until a resize comes, and none does when the window has the screen.
+    if (host.exit_fullscreen) |f| f(host, 0);
 }
 
 pub fn sendMove(host: *cef.cef_browser_host_t, ev: *const cef.cef_mouse_event_t, leave: c_int) void {
