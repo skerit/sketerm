@@ -4157,6 +4157,21 @@ fn colorBox(app: *appdrive.App, win_id: u32, comptime pred: fn (r: i32, g: i32, 
 /// How far "Take control" lies to the right of the chip.
 const TAKE_BUTTON_PX = 40;
 
+/// Click "Take control" beside `chip` and wait until it is granted: the
+/// button goes, and the chip with it or to the right edge in its place. The
+/// width says nothing, both texts hold the assistant's name.
+fn takeControl(app: *appdrive.App, win_id: u32, chip: ChipBox) bool {
+    const right = chip.x + chip.w;
+    app.clickEx(win_id, right + TAKE_BUTTON_PX, chip.y + chip.h / 2, 1, 100, 1) catch return false;
+    const deadline = clock.nowMs() + 10_000;
+    while (clock.nowMs() < deadline) {
+        pumpFor(app, 200);
+        const now = paneChipBox(app, win_id) orelse return true;
+        if (now.x + now.w > right + TAKE_BUTTON_PX / 2) return true;
+    }
+    return false;
+}
+
 /// The pane titlebar's accent lease chip: the first accent run below the
 /// tab bar's own chip (or below `CHIP_BAND_PX` when that chip is absent).
 fn paneChipBox(app: *appdrive.App, win_id: u32) ?ChipBox {
@@ -4260,21 +4275,14 @@ fn watchedTerminalIsReadOnly(
     // Take control from the pane's lease chip (the button is beside it).
     const take = waitPaneChip(app, win_id, 10_000) orelse
         return whyf("the Watch pane showed no lease chip with Take control (see {s})", .{std.mem.span(shot)});
-    app.clickEx(win_id, take.x + take.w + TAKE_BUTTON_PX, take.y + take.h / 2, 1, 100, 1) catch return "clicking Take control failed";
-    var waited: u32 = 0;
-    var narrowed = false;
-    while (waited < 8_000 and !narrowed) : (waited += 200) {
-        pumpFor(app, 200);
-        if (paneChipBox(app, win_id)) |now| narrowed = now.w + 20 < take.w else narrowed = true;
-    }
-    if (!narrowed) return "Take control did not end the Watch pane's view-only state (the chip kept its text)";
+    if (!takeControl(app, win_id, take)) return "Take control did not end the Watch pane's view-only state (its button stayed)";
     focusPane(allocator, sock_path, pane);
     pumpFor(app, 500);
     const ctl = std.fmt.bufPrint(&typed_buf, "{s}ctl\n", .{tag}) catch return "fmt";
     app.typeText(null, ctl) catch return "typing after Take control failed";
     var want_buf: [96]u8 = undefined;
     const want = std.fmt.bufPrint(&want_buf, "{s}{s}ctl", .{ who, tag }) catch return "fmt";
-    waited = 0;
+    var waited: u32 = 0;
     while (waited < 15_000 and logLineSince(allocator, log_path, from, want, &line_buf) == null) : (waited += 250) pumpFor(app, 250);
     const got = logLineSince(allocator, log_path, from, want, &line_buf) orelse
         return whyf("text typed after Take control never reached {s}", .{who});
@@ -4537,15 +4545,7 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
         defer allocator.free(shot.png);
         writePng("zig-out/smoke-e2e-webwatch-viewonly.png", shot.png);
     } else |_| {}
-    app.clickEx(win_id, take.x + take.w + TAKE_BUTTON_PX, take.y + take.h / 2, 1, 100, 1) catch return "clicking Take control failed";
-    // Control granted: the chip has a shorter text (the box narrows).
-    var chip_waited: u32 = 0;
-    var narrowed = false;
-    while (chip_waited < 8_000 and !narrowed) : (chip_waited += 200) {
-        pumpFor(app, 200);
-        if (paneChipBox(app, win_id)) |now| narrowed = now.w + 20 < take.w else narrowed = true;
-    }
-    if (!narrowed) {
+    if (!takeControl(app, win_id, take)) {
         if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
             defer allocator.free(shot.png);
             writePng("zig-out/smoke-e2e-webwatch-notaken.png", shot.png);
@@ -4566,8 +4566,7 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     app.click(win_id, red.x + red.w / 2, red.y + red.h / 2, 1) catch return "clicking after Watch failed";
     if (waitColorBox(app, win_id, isLime, 2_500) != null) return "Watch retained the previous control lease";
     const retake = waitPaneChip(app, win_id, 5_000) orelse return "Watch did not restore the Take control chip";
-    app.clickEx(win_id, retake.x + retake.w - 12, retake.y + retake.h / 2, 1, 100, 1) catch return "retaking control failed";
-    pumpFor(app, 500);
+    if (!takeControl(app, win_id, retake)) return "retaking control failed";
     // OFF-CENTRE on purpose: the frame is letterboxed at the assistant's
     // size, and a mapping that is merely centred right (the bug: the
     // picture allocated larger than the fit and CONTAIN re-centring the
@@ -20744,16 +20743,7 @@ fn assistantRemoteWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App
         shotTo(allocator, app, win_id, "zig-out/smoke-e2e-rwatch-notake.png");
         return "the remote watch pane offered no Take control (see zig-out/smoke-e2e-rwatch-notake.png)";
     };
-    app.clickEx(win_id, take.x + take.w + TAKE_BUTTON_PX, take.y + take.h / 2, 1, 100, 1) catch return "clicking Take control failed";
-    {
-        var waited: u32 = 0;
-        var narrowed = false;
-        while (waited < 10_000 and !narrowed) : (waited += 200) {
-            pumpFor(app, 200);
-            if (paneChipBox(app, win_id)) |now| narrowed = now.w + 20 < take.w else narrowed = true;
-        }
-        if (!narrowed) return "Take control did not flip the remote watch's lease chip";
-    }
+    if (!takeControl(app, win_id, take)) return "Take control did not flip the remote watch's lease chip";
     var lime: ?ChipBox = null;
     {
         var waited: u32 = 0;
