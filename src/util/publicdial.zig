@@ -19,12 +19,12 @@ const clock = @import("clock.zig");
 const platform = @import("platform.zig");
 const publicaddr = @import("publicaddr.zig");
 
-/// The addresses assigned to this machine, read once per connection:
-/// interfaces come and go. Without the list nothing is public.
 /// Outside every special range, yet only an Azure machine's own host answers
 /// there, with what is meant for that machine alone. Other clouds use 169.254.
 const azure_host = publicaddr.Ip{ .v4 = .{ 168, 63, 129, 16 } };
 
+/// The addresses assigned to this machine, read once per connection:
+/// interfaces come and go. Without the list nothing is public.
 pub const Own = struct {
     list: ?*c.struct_ifaddrs = null,
 
