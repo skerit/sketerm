@@ -2277,6 +2277,22 @@ pub const App = struct {
         return self.clickEx(win_id, x, y, button, 0, 1);
     }
 
+    /// `click` with the modifiers of a chord held: "ctrl+a" is Ctrl.
+    pub fn clickHolding(self: *App, win_id: u32, x: f64, y: f64, button: u32, chord: []const u8) Error!void {
+        const mods = (evkeys.parseChord(chord) orelse return Error.BadKey).mods;
+        const chan = (try self.resolveKbd(win_id)).chan;
+        const a = self.allocator;
+        var units: std.ArrayList(u8) = .empty;
+        defer units.deinit(a);
+        wlpipe.appendSeatMods(&units, a, mods.bits(), 0, 0, 0) catch return Error.OutOfMemory;
+        try self.sendIntents(chan, units.items);
+        const clicked = self.click(win_id, x, y, button);
+        units.clearRetainingCapacity();
+        wlpipe.appendSeatMods(&units, a, 0, 0, 0, 0) catch return Error.OutOfMemory;
+        try self.sendIntents(chan, units.items);
+        return clicked;
+    }
+
     /// Click with a held button and/or repeated presses.
     /// @param hold_ms spans press→release: an app polling per-tick edge
     ///        counts can see an instantaneous press+release collapsed

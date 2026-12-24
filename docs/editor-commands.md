@@ -41,6 +41,7 @@ key. Defaults follow VS Code / Sublime muscle memory where one exists.
 | `upper_case` | Ctrl+Alt+U | Selection, or the word at each caret |
 | `lower_case` | Ctrl+Alt+L | |
 | `title_case` | Ctrl+Alt+I | |
+| `bold` / `italic` | Ctrl+B / Ctrl+I | Markdown only, see "Writing Markdown"; elsewhere the keys mean what they mean there |
 | `goto_line` | Ctrl+G | Dialog; accepts `line` or `line:column` (1-based) |
 | `select_next_occurrence` | Ctrl+D | Caret grows to its word first; then adds the next literal match, wrapping |
 | `skip_occurrence` | Ctrl+Alt+D | Drops the newest occurrence and takes the next match (VS Code's Ctrl+K Ctrl+D is a chord sequence, which the binding table does not model) |
@@ -77,9 +78,10 @@ key. Defaults follow VS Code / Sublime muscle memory where one exists.
 | `toggle_minimap` | | The whole document in miniature, in the scroll bar's place (`editor_minimap`): click or drag to go there. Finds and problems are marked at its right edge, changed lines at its left |
 | `toggle_outline` | Ctrl+Shift+O | The symbol outline panel |
 | `next_hunk` / `prev_hunk` | F7 / Shift+F7 | Changes against HEAD |
+| `open_link` | Alt+Enter | The link or the file path at the caret; also Ctrl and a click on it. See "Links" |
 | `trigger_completion` | Ctrl+Space | Language-server verbs below report on the status line when no server serves the file |
 | `signature_help` | Ctrl+Shift+Space | |
-| `show_hover` | Ctrl+I | |
+| `show_hover` | Ctrl+I | Not in Markdown, where the key is `italic` |
 | `code_actions` | Ctrl+. | |
 | `format_document` | Ctrl+Shift+I | Selection only when there is one |
 | `rename_symbol` | F2 | |
@@ -261,8 +263,46 @@ the Preferences -> Editor page ("Typing" group):
   unit). Mixed carets share one transaction: qualifying carets retreat
   a stop, the rest delete one grapheme.
 
+* `editor_continue_lists` -- Enter and Tab in Markdown lists, see
+  "Writing Markdown".
+
 Indent/dedent, Tab, auto-indent's unit and the LSP formatting options
 all use the tab's EFFECTIVE indentation (next section).
+
+## Writing Markdown
+
+`src/editor/mdwrite.zig`, on top of what `markdown.zig` knows of each
+line, so nothing of this happens in a code block. Each is one undo step.
+
+* Enter in a list item starts the next one, with its bullet, an empty
+  task box where there was one, or the next number; in a quotation, the
+  next quoted line. The numbers below move along as far as they counted
+  on (`1. 2. 5.` keeps its 5, and `1. 1. 1.` stays that way). On an
+  item without words the list ends, or goes on one level up.
+* Shift+Enter starts a further line of the same item.
+* Tab with the caret at the start of an item puts it below the item
+  before it, Shift+Tab anywhere in it beside the one it is in. Its own
+  lines go along, and the numbers of both levels are right again.
+* Ctrl+B and Ctrl+I put `**` or `*` around the selected words, item by
+  item and paragraph by paragraph, or around the word at the caret, and
+  take them away when all of it is marked. Without a word the caret
+  ends up between two marks; at the end of marked words it steps out.
+* `*` or `_` typed over a selection goes around it (with
+  `editor_auto_close_pairs`).
+
+`editor_continue_lists = false` leaves Enter and Tab as in any text.
+
+## Links
+
+Ctrl and a click, `open_link` and the context menu follow a link, in any
+document (`src/editor/links.zig`, `src/ui/editormarkdown.zig`): a web or
+mail address goes to the desktop's program, a path opens here, and a
+folder or a file that is not text with the desktop's program for it. A
+path is absolute or below `~/`, with `:line` or `:line:column` behind it
+or without; in a Markdown link it may also start from the document's
+folder, and `#some-words` is a heading of the same document. A click
+beside a link still adds a caret. With Ctrl held the pointer is a hand
+over what a click would follow.
 
 ## Indentation
 

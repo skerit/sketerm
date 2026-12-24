@@ -29,7 +29,8 @@ pub const Table = struct {
     /// elements carry `.name` and `.accel`). An override replaces EVERY
     /// default chord of its command, an empty accel unbinds it, and
     /// overrides are listed FIRST so one that reuses another command's
-    /// default chord wins it.
+    /// default chord wins it. Commands for Markdown come before the others,
+    /// whose key they may share.
     pub fn rebuild(self: *Table, alloc: std.mem.Allocator, overrides: anytype) void {
         self.items.clearRetainingCapacity();
         for (overrides, 0..) |kb, idx| {
@@ -42,11 +43,11 @@ pub const Table = struct {
             if (kb.accel.len == 0) continue;
             self.add(alloc, cmd, kb.accel);
         }
-        for (0..ecmd.COMMAND_COUNT) |i| {
+        for ([_]bool{ true, false }) |markdown| for (0..ecmd.COMMAND_COUNT) |i| {
             const cmd: ecmd.Command = @enumFromInt(i);
-            if (lastOverride(overrides, cmd) != null) continue;
+            if (ecmd.isMarkdownOnly(cmd) != markdown or lastOverride(overrides, cmd) != null) continue;
             for (ecmd.defaultAccels(cmd)) |accel| self.add(alloc, cmd, accel);
-        }
+        };
     }
 
     /// Index of the last override naming `cmd`.
@@ -72,14 +73,13 @@ pub const Table = struct {
 
     /// The command bound to a key event, trying the lowercased keyval
     /// first (GTK reports uppercase keysyms under Shift; the table is
-    /// lowercase). `mods` is already masked to `SIGNIFICANT_MODS`.
-    pub fn match(self: *const Table, keyval: c_uint, lower: c_uint, mods: c_uint) ?ecmd.Command {
-        for (self.items.items) |b| {
-            if (b.keyval == lower and b.mods == mods) return b.cmd;
-        }
-        for (self.items.items) |b| {
-            if (b.keyval == keyval and b.mods == mods) return b.cmd;
-        }
+    /// lowercase). `mods` is already masked to `SIGNIFICANT_MODS`;
+    /// `markdown` says what the document in front is.
+    pub fn match(self: *const Table, keyval: c_uint, lower: c_uint, mods: c_uint, markdown: bool) ?ecmd.Command {
+        for ([_]c_uint{ lower, keyval }) |key| for (self.items.items) |b| {
+            if (b.keyval != key or b.mods != mods) continue;
+            if (markdown or !ecmd.isMarkdownOnly(b.cmd)) return b.cmd;
+        };
         return null;
     }
 
@@ -109,7 +109,7 @@ test "editorkeys: every default chord parses and no two commands share one" {
     try testing.expectEqual(expected, t.items.items.len);
     for (t.items.items, 0..) |a, i| {
         for (t.items.items[i + 1 ..]) |b| {
-            if (a.keyval == b.keyval and a.mods == b.mods) {
+            if (a.keyval == b.keyval and a.mods == b.mods and ecmd.isMarkdownOnly(a.cmd) == ecmd.isMarkdownOnly(b.cmd)) {
                 std.debug.print("{s} and {s} share a default chord\n", .{ ecmd.name(a.cmd), ecmd.name(b.cmd) });
                 return error.DefaultChordCollision;
             }
@@ -127,12 +127,12 @@ test "editorkeys: an override moves a command and wins a shared chord" {
         .{ .name = "sort_lines", .accel = "" },
     };
     t.rebuild(testing.allocator, @as([]const Override, &overrides));
-    try testing.expectEqual(ecmd.Command.goto_definition, t.match(c.GDK_KEY_b, c.GDK_KEY_b, c.GDK_CONTROL_MASK).?);
+    try testing.expectEqual(ecmd.Command.goto_definition, t.match(c.GDK_KEY_b, c.GDK_KEY_b, c.GDK_CONTROL_MASK, true).?);
     // F12 no longer means anything.
-    try testing.expect(t.match(c.GDK_KEY_F12, c.GDK_KEY_F12, 0) == null);
-    try testing.expectEqual(ecmd.Command.toggle_comment, t.match(c.GDK_KEY_i, c.GDK_KEY_i, c.GDK_CONTROL_MASK).?);
+    try testing.expect(t.match(c.GDK_KEY_F12, c.GDK_KEY_F12, 0, false) == null);
+    try testing.expectEqual(ecmd.Command.toggle_comment, t.match(c.GDK_KEY_i, c.GDK_KEY_i, c.GDK_CONTROL_MASK, true).?);
     // Unbound: F9 falls through.
-    try testing.expect(t.match(c.GDK_KEY_F9, c.GDK_KEY_F9, 0) == null);
+    try testing.expect(t.match(c.GDK_KEY_F9, c.GDK_KEY_F9, 0, false) == null);
     try testing.expect(t.chordOf(.sort_lines) == null);
 }
 
@@ -141,7 +141,11 @@ test "editorkeys: a shifted keysym matches its lowercase binding" {
     defer t.deinit(testing.allocator);
     t.rebuild(testing.allocator, @as([]const Override, &.{}));
     // Ctrl+Shift+Z arrives as an uppercase Z.
-    try testing.expectEqual(ecmd.Command.redo, t.match(c.GDK_KEY_Z, c.GDK_KEY_z, c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK).?);
+    try testing.expectEqual(ecmd.Command.redo, t.match(c.GDK_KEY_Z, c.GDK_KEY_z, c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK, false).?);
     // Ctrl+Shift+[ arrives as braceleft on a US layout.
-    try testing.expectEqual(ecmd.Command.fold, t.match(c.GDK_KEY_braceleft, c.GDK_KEY_braceleft, c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK).?);
+    try testing.expectEqual(ecmd.Command.fold, t.match(c.GDK_KEY_braceleft, c.GDK_KEY_braceleft, c.GDK_CONTROL_MASK | c.GDK_SHIFT_MASK, false).?);
+    // A Markdown key is another command's key elsewhere, or nobody's.
+    try testing.expectEqual(ecmd.Command.italic, t.match(c.GDK_KEY_i, c.GDK_KEY_i, c.GDK_CONTROL_MASK, true).?);
+    try testing.expectEqual(ecmd.Command.show_hover, t.match(c.GDK_KEY_i, c.GDK_KEY_i, c.GDK_CONTROL_MASK, false).?);
+    try testing.expect(t.match(c.GDK_KEY_b, c.GDK_KEY_b, c.GDK_CONTROL_MASK, false) == null);
 }

@@ -18,11 +18,11 @@ pub const Style = struct {
     rgba: [4]f32,
     bold: bool = false,
     italic: bool = false,
-    /// Draw a line THROUGH the glyphs. Only a modifier ever sets it, and
-    /// only `editor_pass` reads it — it is a decoration, not a face, so
-    /// it deliberately does NOT split an itemization run the way
-    /// bold/italic do.
+    /// Lines through and below the glyphs. Only `editor_pass` reads them:
+    /// decorations, not faces, so they deliberately do NOT split an
+    /// itemization run the way bold/italic do.
     strike: bool = false,
+    underline: bool = false,
 };
 
 /// What a theme may say about ONE semantic-token modifier, applied on
@@ -147,7 +147,7 @@ fn darkStyle(k: Kind) Style {
         .escape => .{ .rgba = rgb(0xE0C25A) },
         .label => .{ .rgba = rgb(0xE0C25A) },
         .heading => .{ .rgba = rgb(0x77B7E0), .bold = true },
-        .link => .{ .rgba = rgb(0x6BC2B4) },
+        .link => .{ .rgba = rgb(0x6BC2B4), .underline = true },
         .emphasis => .{ .rgba = rgb(0xE6E8E3), .italic = true },
         .strong => .{ .rgba = rgb(0xE6E8E3), .bold = true },
         .inserted => .{ .rgba = rgb(0x9BC46B) },
@@ -156,6 +156,8 @@ fn darkStyle(k: Kind) Style {
         .quote => .{ .rgba = rgb(0xA9BCCF) },
         .marker => .{ .rgba = rgb(0xE08A54) },
         .tag => .{ .rgba = rgb(0xD7A2E8) },
+        .struck => .{ .rgba = rgb(0x9AA096), .strike = true },
+        .strong_emphasis => .{ .rgba = rgb(0xE6E8E3), .bold = true, .italic = true },
         // Only ever called from kindTable, over the NAMED kinds. The
         // `_` prong is the price of the modifier band living in the same
         // byte; adding a named kind is still a compile error here.
@@ -182,7 +184,7 @@ fn lightStyle(k: Kind) Style {
         .escape => .{ .rgba = rgb(0x8A6A00) },
         .label => .{ .rgba = rgb(0x8A6A00) },
         .heading => .{ .rgba = rgb(0x1F5FA5), .bold = true },
-        .link => .{ .rgba = rgb(0x0F6F63) },
+        .link => .{ .rgba = rgb(0x0F6F63), .underline = true },
         .emphasis => .{ .rgba = rgb(0x2B2F33), .italic = true },
         .strong => .{ .rgba = rgb(0x2B2F33), .bold = true },
         .inserted => .{ .rgba = rgb(0x3F7A22) },
@@ -191,6 +193,8 @@ fn lightStyle(k: Kind) Style {
         .quote => .{ .rgba = rgb(0x4C6176) },
         .marker => .{ .rgba = rgb(0xA5411A) },
         .tag => .{ .rgba = rgb(0x7A3FA5) },
+        .struck => .{ .rgba = rgb(0x6A7078), .strike = true },
+        .strong_emphasis => .{ .rgba = rgb(0x2B2F33), .bold = true, .italic = true },
         _ => unreachable,
     };
 }
@@ -318,8 +322,8 @@ test "theme: every kind has an opaque colour and a sane face" {
         for (std.enums.values(Kind)) |k| {
             const s = t.style(k);
             try testing.expectEqual(@as(f32, 1.0), s.rgba[3]);
-            // Bold AND italic at once is never tasteful; nothing uses it.
-            try testing.expect(!(s.bold and s.italic));
+            // Bold AND italic at once only where the text itself asks for it.
+            try testing.expectEqual(k == .strong_emphasis, s.bold and s.italic);
         }
         // Comments italic, keywords bold — the documented house style.
         try testing.expect(t.style(.comment).italic);

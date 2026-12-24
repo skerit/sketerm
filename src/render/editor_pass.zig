@@ -398,25 +398,31 @@ pub const EditorPass = struct {
         try self.addRectRaw(kind, cx, y, cw, h, color);
     }
 
-    /// One run of consecutive struck-through glyphs on one visual row.
-    const StrikeRun = struct { row_y: f32, x0: f32, x1: f32, color: [4]f32 };
+    /// The line through or below glyphs that follow each other on one
+    /// visual row, drawn as ONE bar so that it has no seams. KIND_DECOR:
+    /// it lands ON TOP of the glyphs whatever order they come in.
+    const LineRun = struct {
+        /// Below the row's top.
+        at: f32,
+        thickness: f32,
+        open: ?struct { row_y: f32, x0: f32, x1: f32, color: [4]f32 } = null,
 
-    /// The bar for a strike run: KIND_DECOR, so it lands ON TOP of the
-    /// glyphs whatever order they were appended in, at roughly a third
-    /// of the ascent above the baseline (x-height) and never thinner
-    /// than one pixel.
-    fn addStrike(self: *EditorPass, run: StrikeRun, asc: f32, line_h: f32) !void {
-        if (run.x1 <= run.x0) return;
-        const thickness = @max(1.0, @round(line_h / 16.0));
-        try self.addRect(
-            KIND_DECOR,
-            run.x0,
-            run.row_y + asc - @round(asc * 0.30),
-            run.x1 - run.x0,
-            thickness,
-            run.color,
-        );
-    }
+        /// `on`: the glyph at [x0, x1) has the line.
+        fn glyph(self: *LineRun, pass: *EditorPass, on: bool, row_y: f32, x0: f32, x1: f32, color: [4]f32) !void {
+            if (on) if (self.open) |*run| if (run.row_y == row_y and x0 <= run.x1 + 1.0) {
+                run.x1 = @max(run.x1, x1);
+                return;
+            };
+            try self.end(pass);
+            if (on) self.open = .{ .row_y = row_y, .x0 = x0, .x1 = x1, .color = color };
+        }
+
+        fn end(self: *LineRun, pass: *EditorPass) !void {
+            const run = self.open orelse return;
+            self.open = null;
+            if (run.x1 > run.x0) try pass.addRect(KIND_DECOR, run.x0, run.row_y + self.at, run.x1 - run.x0, self.thickness, run.color);
+        }
+    };
 
     fn addGlyph(self: *EditorPass, g: atlas_mod.Glyph, x: f32, baseline_y: f32, y_off: f32, color: [4]f32) !void {
         // Wholly under the gutter: drop it. A glyph straddling the edge
@@ -609,41 +615,28 @@ pub const EditorPass = struct {
                 try self.addRangeRects(ll, sel.start(), sel.end(), text_x0, y, line_h, colors.selection);
             }
 
-            // Glyphs. A semantic-token modifier can ask for a strike
-            // through the run it covers (deprecated); those glyphs are
-            // collected into contiguous runs here and drawn as ONE
-            // KIND_DECOR bar per run afterwards, so the line is unbroken
-            // rather than one quad per glyph with seams between them.
-            var strike: ?StrikeRun = null;
+            // Glyphs, with the lines a kind or a modifier has: through
+            // them at a third of the ascent, or right below the baseline.
+            const line_w = @max(1.0, @round(line_h / 16.0));
+            var strike = LineRun{ .at = asc - @round(asc * 0.30), .thickness = line_w };
+            var under = LineRun{ .at = asc + line_w + 1, .thickness = line_w };
             for (ll.glyphs) |pg| {
                 const row_y = y + @as(f32, @floatFromInt(pg.row)) * line_h;
                 if (row_y + line_h < 0 or row_y > view.height_px) continue;
                 const gx = text_x0 + pg.x - ll.rows[pg.row].x0;
                 var fg = colors.text;
                 var struck = false;
+                var underlined = false;
                 if (pg.hint) {
                     fg = colors.inlay;
                 } else if (frame.theme) |th| {
                     const st = th.style(@enumFromInt(pg.kind));
                     fg = st.rgba;
                     struck = st.strike;
+                    underlined = st.underline;
                 }
-                if (struck) {
-                    const x1 = gx + pg.glyph.advance;
-                    if (strike) |*run| {
-                        if (run.row_y == row_y and gx <= run.x1 + 1.0) {
-                            run.x1 = @max(run.x1, x1);
-                        } else {
-                            try self.addStrike(run.*, asc, line_h);
-                            strike = .{ .row_y = row_y, .x0 = gx, .x1 = x1, .color = fg };
-                        }
-                    } else {
-                        strike = .{ .row_y = row_y, .x0 = gx, .x1 = x1, .color = fg };
-                    }
-                } else if (strike) |run| {
-                    try self.addStrike(run, asc, line_h);
-                    strike = null;
-                }
+                try strike.glyph(self, struck, row_y, gx, gx + pg.glyph.advance, fg);
+                try under.glyph(self, underlined, row_y, gx, gx + pg.glyph.advance, fg);
                 try self.addGlyph(
                     pg.glyph,
                     gx,
@@ -652,7 +645,8 @@ pub const EditorPass = struct {
                     fg,
                 );
             }
-            if (strike) |run| try self.addStrike(run, asc, line_h);
+            try strike.end(self);
+            try under.end(self);
 
             // Bracket-pair boxes. KIND_BG, so they paint UNDER the
             // glyphs whatever order they are appended in and the

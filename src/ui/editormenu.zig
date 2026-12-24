@@ -36,15 +36,31 @@ const ActionSlot = struct {
     action: ecmd.Command,
 };
 
+/// What a row needs to be there at all; a separator goes with its rows.
+/// The name is that of the action which `menuPrePopup` enables for it.
+const When = enum {
+    always,
+    link,
+    markdown,
+    lsp,
+
+    fn action(self: When) ?[*:0]const u8 {
+        return switch (self) {
+            .always => null,
+            .link => "open-link",
+            .markdown => "bold",
+            .lsp => "goto-def",
+        };
+    }
+};
+
 const Bind = struct {
     name: [*:0]const u8,
     label: [*:0]const u8,
     detailed: [*:0]const u8,
     icon: [*:0]const u8,
     action: ecmd.Command,
-    /// Row only makes sense with a language server attached to the
-    /// active document; hidden (with its leading separator) otherwise.
-    lsp_only: bool = false,
+    when: When = .always,
 };
 
 const Submenu = struct {
@@ -56,15 +72,19 @@ const Submenu = struct {
 const Item = union(enum) {
     bind: Bind,
     submenu: Submenu,
-    separator,
+    separator: When,
 };
 
 const MENU = [_]Item{
+    .{ .bind = .{ .name = "open-link", .label = "Open Link", .detailed = "edmenu.open-link", .icon = "insert-link-symbolic", .action = .open_link, .when = .link } },
+    .{ .separator = .link },
     .{ .bind = .{ .name = "cut", .label = "Cut", .detailed = "edmenu.cut", .icon = "edit-cut-symbolic", .action = .cut } },
     .{ .bind = .{ .name = "copy", .label = "Copy", .detailed = "edmenu.copy", .icon = "edit-copy-symbolic", .action = .copy } },
     .{ .bind = .{ .name = "paste", .label = "Paste", .detailed = "edmenu.paste", .icon = "edit-paste-symbolic", .action = .paste } },
     .{ .bind = .{ .name = "select-all", .label = "Select All", .detailed = "edmenu.select-all", .icon = "edit-select-all-symbolic", .action = .select_all } },
-    .separator,
+    .{ .separator = .always },
+    .{ .bind = .{ .name = "bold", .label = "Bold", .detailed = "edmenu.bold", .icon = "format-text-bold-symbolic", .action = .bold, .when = .markdown } },
+    .{ .bind = .{ .name = "italic", .label = "Italic", .detailed = "edmenu.italic", .icon = "format-text-italic-symbolic", .action = .italic, .when = .markdown } },
     .{ .bind = .{ .name = "toggle-comment", .label = "Toggle Line Comment", .detailed = "edmenu.toggle-comment", .icon = "format-indent-more-symbolic", .action = .toggle_comment } },
     .{ .submenu = .{ .label = "Line", .icon = "view-list-symbolic", .items = &.{
         .{ .name = "duplicate", .label = "Duplicate Down", .detailed = "edmenu.duplicate", .icon = "edit-copy-symbolic", .action = .duplicate_line_down },
@@ -81,20 +101,20 @@ const MENU = [_]Item{
         .{ .name = "case-lower", .label = "lowercase", .detailed = "edmenu.case-lower", .icon = "format-text-rich-symbolic", .action = .lower_case },
         .{ .name = "case-title", .label = "Title Case", .detailed = "edmenu.case-title", .icon = "format-text-rich-symbolic", .action = .title_case },
     } } },
-    .separator,
-    .{ .bind = .{ .name = "goto-def", .label = "Go to Definition", .detailed = "edmenu.goto-def", .icon = "go-jump-symbolic", .action = .goto_definition, .lsp_only = true } },
-    .{ .bind = .{ .name = "references", .label = "Find References", .detailed = "edmenu.references", .icon = "edit-find-symbolic", .action = .find_references, .lsp_only = true } },
-    .{ .bind = .{ .name = "rename", .label = "Rename Symbol…", .detailed = "edmenu.rename", .icon = "document-edit-symbolic", .action = .rename_symbol, .lsp_only = true } },
-    .{ .bind = .{ .name = "format", .label = "Format Document", .detailed = "edmenu.format", .icon = "format-justify-left-symbolic", .action = .format_document, .lsp_only = true } },
-    .{ .bind = .{ .name = "code-actions", .label = "Code Actions…", .detailed = "edmenu.code-actions", .icon = "dialog-information-symbolic", .action = .code_actions, .lsp_only = true } },
-    .separator,
+    .{ .separator = .lsp },
+    .{ .bind = .{ .name = "goto-def", .label = "Go to Definition", .detailed = "edmenu.goto-def", .icon = "go-jump-symbolic", .action = .goto_definition, .when = .lsp } },
+    .{ .bind = .{ .name = "references", .label = "Find References", .detailed = "edmenu.references", .icon = "edit-find-symbolic", .action = .find_references, .when = .lsp } },
+    .{ .bind = .{ .name = "rename", .label = "Rename Symbol…", .detailed = "edmenu.rename", .icon = "document-edit-symbolic", .action = .rename_symbol, .when = .lsp } },
+    .{ .bind = .{ .name = "format", .label = "Format Document", .detailed = "edmenu.format", .icon = "format-justify-left-symbolic", .action = .format_document, .when = .lsp } },
+    .{ .bind = .{ .name = "code-actions", .label = "Code Actions…", .detailed = "edmenu.code-actions", .icon = "dialog-information-symbolic", .action = .code_actions, .when = .lsp } },
+    .{ .separator = .always },
     .{ .submenu = .{ .label = "Folding", .icon = "view-restore-symbolic", .items = &.{
         .{ .name = "fold", .label = "Fold Region", .detailed = "edmenu.fold", .icon = "list-remove-symbolic", .action = .fold },
         .{ .name = "unfold", .label = "Unfold Region", .detailed = "edmenu.unfold", .icon = "list-add-symbolic", .action = .unfold },
         .{ .name = "fold-all", .label = "Fold All", .detailed = "edmenu.fold-all", .icon = "view-restore-symbolic", .action = .fold_all },
         .{ .name = "unfold-all", .label = "Unfold All", .detailed = "edmenu.unfold-all", .icon = "view-fullscreen-symbolic", .action = .unfold_all },
     } } },
-    .separator,
+    .{ .separator = .always },
     .{ .bind = .{ .name = "find", .label = "Find…", .detailed = "edmenu.find", .icon = "edit-find-symbolic", .action = .find } },
     .{ .bind = .{ .name = "replace", .label = "Replace…", .detailed = "edmenu.replace", .icon = "edit-find-replace-symbolic", .action = .replace } },
     .{ .bind = .{ .name = "goto-line", .label = "Go to Line…", .detailed = "edmenu.goto-line", .icon = "go-jump-symbolic", .action = .goto_line } },
@@ -131,22 +151,14 @@ const N_SUBMENUS = blk: {
     break :blk n;
 };
 
-/// LSP rows plus the separator that leads into them.
-const N_LSP_WIDGETS = blk: {
-    var n: usize = 0;
-    for (MENU) |it| {
-        if (it == .bind and it.bind.lsp_only) n += 1;
-    }
-    break :blk n + 1;
-};
-
 const ClickCtx = struct {
     allocator: std.mem.Allocator,
     view: *EditorView,
     popover: *c.GtkWidget,
     group: *c.GSimpleActionGroup,
     subs: [N_SUBMENUS]?*c.GtkWidget = @splat(null),
-    lsp_widgets: [N_LSP_WIDGETS]?*c.GtkWidget = @splat(null),
+    /// The widget of each `MENU` entry.
+    rows: [MENU.len]?*c.GtkWidget = @splat(null),
 };
 
 /// Hover behaviour for this menu's rows; see `ui/menuchrome.zig`.
@@ -191,34 +203,20 @@ pub fn attach(view: *EditorView, widget: *c.GtkWidget, allocator: std.mem.Alloca
 
     const list = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
     var n_sub: usize = 0;
-    var n_lsp: usize = 0;
-    var prev_sep: ?*c.GtkWidget = null;
-    var lsp_sep_taken = false;
-    for (MENU) |item| {
+    for (MENU, &cctx.rows) |item, *row| {
         switch (item) {
             .separator => {
                 const sep = c.gtk_separator_new(c.GTK_ORIENTATION_HORIZONTAL);
                 c.gtk_box_append(@ptrCast(list), sep);
-                prev_sep = sep;
+                row.* = sep;
             },
             .bind => |b| {
                 const btn = menuchrome.makeRow(b.icon, b.label, false);
                 c.gtk_actionable_set_action_name(@ptrCast(btn), b.detailed);
                 _ = c.g_signal_connect_data(btn, "clicked", @ptrCast(&menuchrome.onItemClicked), @ptrCast(popover), null, c.G_CONNECT_DEFAULT);
                 c.gtk_box_append(@ptrCast(list), btn);
-                if (b.lsp_only) {
-                    if (!lsp_sep_taken) {
-                        if (prev_sep) |sep| {
-                            cctx.lsp_widgets[n_lsp] = sep;
-                            n_lsp += 1;
-                        }
-                        lsp_sep_taken = true;
-                    }
-                    cctx.lsp_widgets[n_lsp] = btn;
-                    n_lsp += 1;
-                }
+                row.* = btn;
                 try Hover.attach(allocator, btn, cctx, null);
-                if (!b.lsp_only) prev_sep = null;
             },
             .submenu => |s| {
                 const btn = menuchrome.makeRow(s.icon, s.label, true);
@@ -241,7 +239,6 @@ pub fn attach(view: *EditorView, widget: *c.GtkWidget, allocator: std.mem.Alloca
                 cctx.subs[n_sub] = sub_pop;
                 n_sub += 1;
                 try Hover.attach(allocator, btn, cctx, sub_pop);
-                prev_sep = null;
             },
         }
     }
@@ -277,7 +274,14 @@ fn onRightClick(g: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyopaq
     // Claim before popup: without it the release event dismisses the
     // popover the frame it maps (ui/menu.zig documents the race).
     _ = c.gtk_gesture_set_state(@ptrCast(@alignCast(g)), c.GTK_EVENT_SEQUENCE_CLAIMED);
-    menuchrome.setGroupVisible(ctx.group, "goto-def", &ctx.lsp_widgets);
+    for (MENU, ctx.rows) |item, row| {
+        const when: When = switch (item) {
+            .bind => |b| b.when,
+            .submenu => .always,
+            .separator => |w| w,
+        };
+        if (when.action()) |name| menuchrome.setGroupVisible(ctx.group, name, &.{row});
+    }
     for (ctx.subs) |maybe_sub| {
         const sub = maybe_sub orelse continue;
         if (c.gtk_widget_get_visible(sub) != 0) c.gtk_popover_popdown(@ptrCast(sub));

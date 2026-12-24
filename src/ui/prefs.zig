@@ -2044,6 +2044,7 @@ fn editorPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     addSwitchRow(@ptrCast(@alignCast(typing_group)), ctx, "Auto indent", "Enter copies the line's indentation and goes one level deeper after an opening bracket; a pending closer drops onto its own line.", &ctx.cfg.editor_auto_indent, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(typing_group)), ctx, "Auto-close brackets and quotes", "Typing ( [ { \" ' ` inserts the closing half; typing the closer when it is next just moves past it, and Backspace between an empty pair deletes both. Never fires where the grammar says string or comment.", &ctx.cfg.editor_auto_close_pairs, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(typing_group)), ctx, "Smart backspace", "Backspace in a line's leading spaces retreats one tab stop instead of one space.", &ctx.cfg.editor_smart_backspace, applyOnly);
+    addSwitchRow(@ptrCast(@alignCast(typing_group)), ctx, "Continue lists in Markdown", "Enter starts the next item with the next number, on an empty item it ends the list, and Tab at the start of an item moves it one level in.", &ctx.cfg.editor_continue_lists, applyOnly);
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(typing_group)));
 
     const view_group = c.adw_preferences_group_new();
@@ -2792,7 +2793,9 @@ fn keybindHolder(ctx: *Ctx, which: KeybindRow, key: Chord) ?KeybindRow {
             if (a != own and keybindHas(ctx, .{ .act = a }, key)) return .{ .act = a };
         },
         .ed => |own| for (std.enums.values(ecmd.Command)) |cmd| {
-            if (cmd != own and keybindHas(ctx, .{ .ed = cmd }, key)) return .{ .ed = cmd };
+            // A Markdown key and another command's may be the same.
+            if (cmd == own or ecmd.isMarkdownOnly(cmd) != ecmd.isMarkdownOnly(own)) continue;
+            if (keybindHas(ctx, .{ .ed = cmd }, key)) return .{ .ed = cmd };
         },
     }
     return null;

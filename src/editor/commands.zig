@@ -52,6 +52,8 @@ pub const Command = enum {
     upper_case,
     lower_case,
     title_case,
+    bold,
+    italic,
     // Carets and selections.
     goto_line,
     select_next_occurrence,
@@ -109,6 +111,7 @@ pub const Command = enum {
     toggle_path_bar,
     next_hunk,
     prev_hunk,
+    open_link,
     // Language server.
     trigger_completion,
     signature_help,
@@ -193,6 +196,8 @@ pub fn info(cmd: Command) Info {
         .upper_case => .{ .label = "UPPERCASE", .describe = "Uppercase the selection (or the word at each caret).", .accels = &.{"<Control><Alt>u"} },
         .lower_case => .{ .label = "lowercase", .describe = "Lowercase the selection (or the word at each caret).", .accels = &.{"<Control><Alt>l"} },
         .title_case => .{ .label = "Title Case", .describe = "Title-case the selection (or the word at each caret).", .accels = &.{"<Control><Alt>i"} },
+        .bold => .{ .label = "Bold (Markdown)", .describe = "Put ** around the selection or the word, or take it away.", .accels = &.{"<Control>b"} },
+        .italic => .{ .label = "Italic (Markdown)", .describe = "Put * around the selection or the word, or take it away.", .accels = &.{"<Control>i"} },
         .goto_line => .{ .label = "Go to Line\u{2026}", .describe = "Jump to a 1-based line (and optional column).", .accels = &.{"<Control>g"} },
         .select_next_occurrence => .{
             .label = "Select Next Occurrence",
@@ -307,6 +312,7 @@ pub fn info(cmd: Command) Info {
         .toggle_path_bar => .{ .label = "Toggle Path Bar", .describe = "Show or hide the folders on the way to the document, above the text.", .accels = &.{} },
         .next_hunk => .{ .label = "Next Change", .describe = "Jump to the next change against HEAD.", .accels = &.{"F7"} },
         .prev_hunk => .{ .label = "Previous Change", .describe = "Jump to the previous change against HEAD.", .accels = &.{"<Shift>F7"} },
+        .open_link => .{ .label = "Open Link", .describe = "Open the link or the file path at the caret, as Ctrl and a click do.", .accels = &.{"<Alt>Return"} },
         .trigger_completion => .{ .label = "Trigger Completion", .describe = "Ask the language server for completions at the caret.", .accels = &.{"<Control>space"} },
         .signature_help => .{ .label = "Signature Help", .describe = "Show the parameter list of the call around the caret.", .accels = &.{"<Control><Shift>space"} },
         .show_hover => .{
@@ -361,6 +367,12 @@ pub fn isWindowKey(cmd: Command) bool {
     };
 }
 
+/// Commands for Markdown only: over another document their keys mean what
+/// they mean there, so such a key may be another command's as well.
+pub fn isMarkdownOnly(cmd: Command) bool {
+    return cmd == .bold or cmd == .italic;
+}
+
 /// Commands that need the editor's own window: a pane of a terminal window has no halves.
 pub fn needsOwnWindow(cmd: Command) bool {
     return switch (cmd) {
@@ -403,6 +415,7 @@ test "commands: no two default accelerators are spelled the same" {
     for (0..COMMAND_COUNT) |i| {
         for (info(@enumFromInt(i)).accels) |a| {
             for (0..COMMAND_COUNT) |j| {
+                if (isMarkdownOnly(@enumFromInt(i)) != isMarkdownOnly(@enumFromInt(j))) continue;
                 for (info(@enumFromInt(j)).accels) |b| {
                     if (i == j and a.ptr == b.ptr) continue;
                     try testing.expect(!std.ascii.eqlIgnoreCase(a, b));
@@ -1146,6 +1159,9 @@ pub fn blockSelection(alloc: Allocator, doc: *Document, sels: *SelectionSet, anc
 pub const Gate = struct {
     ctx: ?*anyopaque = null,
     is_code: ?*const fn (ctx: ?*anyopaque, offset: usize) bool = null,
+    /// Characters that go around a selection and are typed as they are
+    /// otherwise (Markdown's `*`).
+    around: []const u8 = "",
 
     pub fn codeAt(self: Gate, offset: usize) bool {
         const f = self.is_code orelse return true;
@@ -1300,7 +1316,7 @@ pub fn autoClose(alloc: Allocator, doc: *Document, sels: *SelectionSet, ch: u8, 
         if (isCloser(ch)) return .not_handled;
     }
 
-    const close = closingOf(ch) orelse return .not_handled;
+    const close = closingOf(ch) orelse if (std.mem.indexOfScalar(u8, gate.around, ch) != null) ch else return .not_handled;
 
     // Surround: every selection is a non-empty range.
     var all_ranges = true;
@@ -1333,7 +1349,7 @@ pub fn autoClose(alloc: Allocator, doc: *Document, sels: *SelectionSet, ch: u8, 
         sels.normalize();
         return .surrounded;
     }
-    if (!all_carets) return .not_handled;
+    if (!all_carets or closingOf(ch) == null) return .not_handled;
 
     // Pair insertion at carets: only when every caret is in a spot
     // where the pair cannot fight the user.
@@ -1470,15 +1486,6 @@ test "commands registry round trip" {
         try testing.expectEqual(cmd, fromName(name(cmd)).?);
         try testing.expect(label(cmd).len > 0);
         try testing.expect(describe(cmd).len > 0);
-        // An empty default is a palette-only command; a chord, when
-        // there is one, belongs to exactly one command.
-        const accel = defaultAccel(cmd);
-        if (accel.len > 0) {
-            for (0..COMMAND_COUNT) |j| {
-                const other: Command = @enumFromInt(j);
-                if (other != cmd) try testing.expect(!std.mem.eql(u8, accel, defaultAccel(other)));
-            }
-        }
     }
     try testing.expect(fromName("no_such_command") == null);
     // Every indentation command either overrides or clears.

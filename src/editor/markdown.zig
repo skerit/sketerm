@@ -895,8 +895,124 @@ pub const Blocks = struct {
         }
         try job.flush(.none);
     }
+
+    // ---- the words at a place -----------------------------------------
+
+    /// Read the paragraph, heading or table cell around `offset` into `inl`.
+    /// @return false in code and wherever else no words are.
+    fn readAround(self: *Blocks, rope: *const Rope, offset: usize) Allocator.Error!bool {
+        const here = rope.newlinesBefore(offset);
+        const lines = self.lines.items;
+        var i = here;
+        switch (lines[here].class.tag) {
+            .text => i = self.paragraphStart(here),
+            .heading, .table_head, .table_row => {},
+            else => return false,
+        }
+        var at = rope.lineToOffset(i);
+        var rd = Reader.init(self.alloc, rope, at, &self.buf);
+        self.inl.clear();
+        while (true) {
+            const p = try rd.pair();
+            const info = scanLine(lines[i].before, p.line, p.next, i == 0);
+            const text = p.line[@min(info.content, p.line.len)..];
+            const start = at + info.content;
+            if (info.class.tag == .table_head or info.class.tag == .table_row) {
+                const cell = cellAround(text, @min(offset -| start, text.len));
+                try self.inl.add(self.alloc, start + cell[0], text[cell[0]..cell[1]]);
+                break;
+            }
+            try self.inl.add(self.alloc, start, text);
+            at += p.line.len + 1;
+            i += 1;
+            if (i >= lines.len or !lines[i].class.cont or lines[i].class.tag != .text) break;
+            rd.advance();
+        }
+        try self.inl.run(self.alloc, .none);
+        return true;
+    }
+
+    /// The narrowest run of `kind` that holds all of [from, to).
+    pub fn markedAround(self: *Blocks, rope: *const Rope, from: usize, to: usize, kind: Kind) Allocator.Error!?Marked {
+        if (!try self.readAround(rope, from)) return null;
+        var best: ?Marked = null;
+        for (self.inl.spans.items) |sp| {
+            const m = self.inl.marked(sp);
+            if (sp.kind != kind or m.from > from or m.to < to) continue;
+            if (best == null or m.to - m.from < best.?.to - best.?.from) best = m;
+        }
+        return best;
+    }
+
+    /// Add every run of `kind` inside [from, to), one paragraph, to `out`.
+    pub fn markedWithin(self: *Blocks, alloc: Allocator, rope: *const Rope, from: usize, to: usize, kind: Kind, out: *std.ArrayList(Marked)) Allocator.Error!void {
+        if (!try self.readAround(rope, from)) return;
+        const n = markLen(kind);
+        for (self.inl.spans.items) |sp| {
+            const m = self.inl.marked(sp);
+            if (sp.kind == kind and m.from >= from + n and m.to + n <= to) try out.append(alloc, m);
+        }
+    }
+
+    pub fn linkAt(self: *Blocks, rope: *const Rope, offset: usize) Allocator.Error!?Link {
+        if (!try self.readAround(rope, offset)) return null;
+        for (self.inl.links.items) |l| {
+            const from = self.inl.docOf(l.from);
+            const to = self.inl.docOf(l.to);
+            if (offset >= from and offset < to)
+                return .{ .from = from, .to = to, .target = self.inl.text.items[l.target[0]..l.target[1]], .named = l.named };
+        }
+        return null;
+    }
+
+    /// The address a `[name]: address` line gives `name`; caller owns it.
+    pub fn addressOf(self: *Blocks, alloc: Allocator, rope: *const Rope, name: []const u8) Allocator.Error!?[]u8 {
+        var rd = Reader.init(self.alloc, rope, 0, &self.buf);
+        for (self.lines.items) |l| {
+            const p = try rd.pair();
+            defer rd.advance();
+            const t = std.mem.trimStart(u8, p.line, " \t>");
+            if (l.class.tag != .text or t.len < 4 or t[0] != '[') continue;
+            const close = std.mem.indexOf(u8, t, "]:") orelse continue;
+            if (!std.ascii.eqlIgnoreCase(t[1..close], name)) continue;
+            const a = addressIn(t[close + 2 ..]);
+            return try alloc.dupe(u8, t[close + 2 ..][a[0]..a[1]]);
+        }
+        return null;
+    }
+
+    /// The heading a `#some-words` link means.
+    pub fn headingOf(self: *Blocks, rope: *const Rope, anchor: []const u8) Allocator.Error!?usize {
+        var rd = Reader.init(self.alloc, rope, 0, &self.buf);
+        var slug: [256]u8 = undefined;
+        for (0..self.lines.items.len) |i| {
+            const p = try rd.pair();
+            defer rd.advance();
+            if (self.headingLevel(i) == null) continue;
+            const title = std.mem.trim(u8, p.line, " \t\r#>");
+            if (std.ascii.eqlIgnoreCase(slugOf(title, &slug), anchor)) return i;
+        }
+        return null;
+    }
 };
 
+/// What marks a run of words, by its colour: 2 stars, 1 star.
+pub fn markLen(kind: Kind) usize {
+    return if (kind == .emphasis) 1 else 2;
+}
+
+/// Words between two marks, in the document; the marks are right outside.
+pub const Marked = struct { from: usize, to: usize };
+
+pub const Link = struct {
+    /// All of it, address included.
+    from: usize,
+    to: usize,
+    /// Valid until the next call into the `Blocks` it came from.
+    target: []const u8,
+    /// `target` names a `[name]: address` line.
+    named: bool,
+};
 const Paint = struct {
     blocks: *Blocks,
     origin: usize,
@@ -1050,10 +1166,12 @@ const Inline = struct {
     /// The `[` that still wait for a `]`.
     opens: std.ArrayList(usize) = .empty,
     spans: std.ArrayList(Span) = .empty,
+    links: std.ArrayList(Ref) = .empty,
 
     const Seg = struct { doc: usize, at: usize, len: usize };
     const Delim = struct { ch: u8, start: usize, end: usize, len: usize, open: bool, close: bool, live: bool = true };
     const Span = struct { start: usize, end: usize, kind: Kind };
+    const Ref = struct { from: usize, to: usize, target: [2]usize, named: bool = false };
 
     /// Set on a kind that no span around it may repaint.
     const HARD: u8 = 0x80;
@@ -1065,6 +1183,7 @@ const Inline = struct {
         self.delims.deinit(a);
         self.opens.deinit(a);
         self.spans.deinit(a);
+        self.links.deinit(a);
     }
 
     fn clear(self: *Inline) void {
@@ -1078,6 +1197,20 @@ const Inline = struct {
         try self.text.appendSlice(a, t);
     }
 
+    /// Where in the document byte `at` of the text came from.
+    fn docOf(self: *const Inline, at: usize) usize {
+        var i = self.segs.items.len;
+        while (i > 1 and self.segs.items[i - 1].at > at) i -= 1;
+        const sg = self.segs.items[i - 1];
+        return sg.doc + (at - sg.at);
+    }
+
+    fn marked(self: *const Inline, sp: Span) Marked {
+        // Of the words' end the last byte is what is looked up: one past
+        // it may be another line.
+        return .{ .from = self.docOf(sp.start), .to = self.docOf(sp.end -| 1) + 1 };
+    }
+
     fn put(self: *Inline, s: usize, e: usize, kind: Kind) void {
         @memset(self.kinds.items[s..e], @intFromEnum(kind) | HARD);
     }
@@ -1088,6 +1221,7 @@ const Inline = struct {
         self.delims.clearRetainingCapacity();
         self.opens.clearRetainingCapacity();
         self.spans.clearRetainingCapacity();
+        self.links.clearRetainingCapacity();
     }
 
     fn finish(self: *Inline) void {
@@ -1131,7 +1265,7 @@ const Inline = struct {
                         i += n;
                     }
                 },
-                '<' => i = self.tag(i) orelse self.address(i) orelse i + 1,
+                '<' => i = self.tag(i) orelse try self.address(a, i) orelse i + 1,
                 '&' => {
                     var e = i + 1;
                     while (e < t.len and e - i < 32 and (std.ascii.isAlphanumeric(t[e]) or t[e] == '#')) e += 1;
@@ -1150,7 +1284,7 @@ const Inline = struct {
                     i += 1;
                 },
                 ']' => i = try self.link(a, i),
-                'h' => i = self.bareUrl(i) orelse i + 1,
+                'h' => i = try self.bareUrl(a, i) orelse i + 1,
                 else => i += 1,
             }
         }
@@ -1162,9 +1296,13 @@ const Inline = struct {
         }.lt);
         for (self.spans.items) |sp| {
             // A heading is bold in its own colour already.
-            if (base == .heading and sp.kind != .link and sp.kind != .comment) continue;
+            if (base == .heading and sp.kind != .link and sp.kind != .struck) continue;
+            // Spans go from the outer to the inner ones.
+            const other: Kind = if (sp.kind == .strong) .emphasis else .strong;
+            const both = sp.kind == .strong or sp.kind == .emphasis;
             for (self.kinds.items[sp.start..sp.end]) |*k| {
-                if (k.* & HARD == 0) k.* = @intFromEnum(sp.kind);
+                if (k.* & HARD != 0) continue;
+                k.* = @intFromEnum(if (both and (k.* == @intFromEnum(other) or k.* == @intFromEnum(Kind.strong_emphasis))) .strong_emphasis else sp.kind);
             }
         }
         self.finish();
@@ -1217,7 +1355,7 @@ const Inline = struct {
     }
 
     /// `<https://...>` and `<name@host>`.
-    fn address(self: *Inline, at: usize) ?usize {
+    fn address(self: *Inline, a: Allocator, at: usize) Allocator.Error!?usize {
         const t = self.text.items[at..];
         const e = std.mem.indexOfAnyPos(u8, t, 1, " \t\n<>") orelse return null;
         if (t[e] != '>' or std.mem.indexOfAny(u8, t[1..e], ":@") == null) return null;
@@ -1225,10 +1363,11 @@ const Inline = struct {
         self.put(at, at + 1, .punctuation);
         self.put(at + 1, at + e, .link);
         self.put(at + e, at + e + 1, .punctuation);
+        try self.links.append(a, .{ .from = at, .to = at + e + 1, .target = .{ at + 1, at + e } });
         return at + e + 1;
     }
 
-    fn bareUrl(self: *Inline, at: usize) ?usize {
+    fn bareUrl(self: *Inline, a: Allocator, at: usize) Allocator.Error!?usize {
         const t = self.text.items;
         if (at > 0 and std.ascii.isAlphanumeric(t[at - 1])) return null;
         const rest = t[at..];
@@ -1241,6 +1380,7 @@ const Inline = struct {
         };
         if (e == head) return null;
         self.put(at, at + e, .link);
+        try self.links.append(a, .{ .from = at, .to = at + e, .target = .{ at, at + e } });
         return at + e;
     }
 
@@ -1265,6 +1405,15 @@ const Inline = struct {
             self.put(at + 1, at + 2, .punctuation);
             self.put(at + 2, if (closed) end - 1 else end, .link);
             if (closed) self.put(end - 1, end, .punctuation);
+        }
+        if (end > at + 1) {
+            const s = at + 2;
+            const inner = t[s..if (next == ':') end else end - 1];
+            const named = next == '[';
+            const part = if (named) [2]usize{ 0, inner.len } else addressIn(inner);
+            // `[words][]` is named by its words.
+            const target = if (named and inner.len == 0) [2]usize{ open + 1, at } else [2]usize{ s + part[0], s + part[1] };
+            try self.links.append(a, .{ .from = from, .to = end, .target = target, .named = named });
         }
         try self.spans.append(a, .{ .start = open + 1, .end = at, .kind = .link });
         return end;
@@ -1347,7 +1496,7 @@ const Inline = struct {
                 try self.spans.append(a, .{
                     .start = o.end,
                     .end = c.start,
-                    .kind = if (c.ch == '~') .comment else if (use == 2) .strong else .emphasis,
+                    .kind = if (c.ch == '~') .struck else if (use == 2) .strong else .emphasis,
                 });
                 self.put(o.end - use, o.end, .punctuation);
                 self.put(c.start, c.start + use, .punctuation);
@@ -1362,6 +1511,42 @@ const Inline = struct {
         }
     }
 };
+
+/// The address in what stands between a link's brackets: without the
+/// `<` `>` around it and the title after it.
+fn addressIn(t: []const u8) [2]usize {
+    const from = std.mem.indexOfNone(u8, t, " \t\r\n") orelse return .{ 0, 0 };
+    if (t[from] == '<') if (std.mem.indexOfScalarPos(u8, t, from, '>')) |e| return .{ from + 1, e };
+    return .{ from, std.mem.indexOfAnyPos(u8, t, from, " \t\r\n") orelse t.len };
+}
+
+/// The bytes of the table cell around byte `at` of a row.
+fn cellAround(t: []const u8, at: usize) [2]usize {
+    var from: usize = 0;
+    var i: usize = 0;
+    while (i < t.len) : (i += 1) switch (t[i]) {
+        '\\' => i += 1,
+        '|' => {
+            if (i >= at) return .{ from, i };
+            from = i + 1;
+        },
+        else => {},
+    };
+    return .{ @min(from, t.len), t.len };
+}
+
+/// What GitHub makes of a heading for links to it: lower case, a dash for
+/// each space, no punctuation.
+fn slugOf(title: []const u8, out: []u8) []const u8 {
+    var n: usize = 0;
+    for (title) |b| {
+        if (n == out.len) break;
+        if (isPunct(b) and b != '-' and b != '_') continue;
+        out[n] = if (b == ' ') '-' else std.ascii.toLower(b);
+        n += 1;
+    }
+    return out[0..n];
+}
 
 fn isSpace(b: u8) bool {
     return b == ' ' or b == '\t' or b == '\n' or b == '\r';
@@ -1498,7 +1683,7 @@ test "markdown: colours of a note" {
         .{ "-", .marker },          .{ "item one", .none },          .{ "1.", .marker },
         .{ "[x]", .marker },        .{ "said ", .quote },            .{ "loud", .strong },
         .{ "h1", .strong },         .{ "|----|", .marker },          .{ "c1", .none },
-        .{ "c2", .comment },        .{ "zig", .label },              .{ "const a = 1;", .string },
+        .{ "c2", .struck },         .{ "zig", .label },              .{ "const a = 1;", .string },
         .{ "note", .tag },          .{ "kind", .attribute },         .{ "\"a\"", .string },
     });
 }
@@ -1509,7 +1694,10 @@ test "markdown: words marked across two lines, and marks that are none" {
         .{ "[box] and a ` b", .none },
     });
     try expectPaint("> quoted", &.{ .{ ">", .marker }, .{ "quoted", .quote } });
-    try expectPaint("***both*** and `` a`b `` and \\*no\\*", &.{ .{ "a`b", .string }, .{ "no", .none }, .{ "\\*", .escape } });
+    try expectPaint("***both*** and **one *two* three**", &.{
+        .{ "both", .strong_emphasis }, .{ "one ", .strong }, .{ "two", .strong_emphasis }, .{ " three", .strong },
+    });
+    try expectPaint("`` a`b `` and \\*no\\*", &.{ .{ "a`b", .string }, .{ "no", .none }, .{ "\\*", .escape } });
 }
 
 test "markdown: any window of a document has the colours of the whole" {
@@ -1578,4 +1766,50 @@ test "markdown: a key in a long note reads a line or two" {
     try testing.expect(d.md.scanned <= 3);
     try d.edit(at, 0, "\n");
     try testing.expect(d.md.scanned <= 4);
+}
+
+test "markdown: the words and the links at a place" {
+    const text =
+        \\See **bold *and slanted* words** here,
+        \\and [a file](docs/a b.md "T") or [this one][ref].
+        \\
+        \\| [c](x.md) | **d** |
+        \\|---|---|
+        \\| <https://e.f> | http://g.h/i. |
+        \\
+        \\```
+        \\[no](link) **no**
+        \\```
+        \\## The `Second` Part, now
+        \\[Ref]: <some where.md> "Title"
+    ;
+    var d = try TestDoc.init(text);
+    defer d.deinit();
+    const at = struct {
+        fn of(needle: []const u8) usize {
+            return std.mem.indexOf(u8, text, needle).?;
+        }
+    }.of;
+    const bold = (try d.md.markedAround(&d.rope, at("slanted"), at("slanted") + 3, .strong)).?;
+    try testing.expectEqualStrings("bold *and slanted* words", text[bold.from..bold.to]);
+    const slanted = (try d.md.markedAround(&d.rope, at("slanted"), at("slanted"), .emphasis)).?;
+    try testing.expectEqualStrings("and slanted", text[slanted.from..slanted.to]);
+    try testing.expectEqual(null, try d.md.markedAround(&d.rope, at("here"), at("here"), .strong));
+    try testing.expectEqualStrings("d", text[(try d.md.markedAround(&d.rope, at("d**"), at("d**"), .strong)).?.from..][0..1]);
+
+    const Case = struct { []const u8, ?[]const u8 };
+    for ([_]Case{
+        .{ "file]", "docs/a" }, .{ "b.md", "docs/a" }, .{ "this one", "ref" },    .{ "here,", null },
+        .{ "c]", "x.md" },      .{ "d**", null },      .{ "e.f", "https://e.f" }, .{ "g.h", "http://g.h/i" },
+        .{ "no](", null },
+    }) |c| {
+        const l = try d.md.linkAt(&d.rope, at(c[0]));
+        try testing.expectEqual(c[1] == null, l == null);
+        if (c[1]) |want| try testing.expectEqualStrings(want, l.?.target);
+    }
+    const address = (try d.md.addressOf(testing.allocator, &d.rope, "ref")).?;
+    defer testing.allocator.free(address);
+    try testing.expectEqualStrings("some where.md", address);
+    try testing.expectEqual(@as(?usize, 10), try d.md.headingOf(&d.rope, "the-second-part-now"));
+    try testing.expectEqual(null, try d.md.headingOf(&d.rope, "third"));
 }

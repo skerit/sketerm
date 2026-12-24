@@ -1169,6 +1169,9 @@ pub const Config = struct {
     editor_auto_close_pairs: bool = true,
     /// Backspace in a line's leading spaces retreats one tab stop.
     editor_smart_backspace: bool = true,
+    /// Markdown: Enter goes on with a list or a quotation, Tab moves an
+    /// item one level in.
+    editor_continue_lists: bool = true,
     /// Editor-face keybind overrides, parsed from
     /// `editor_keybind.<command> = <accel>` lines. Command names are
     /// `editor/commands.zig`'s `Command` tags; empty accel unbinds.
@@ -2909,6 +2912,7 @@ pub const keys = [_]Key{
     .{ .name = "editor_auto_indent", .codec = .bool },
     .{ .name = "editor_auto_close_pairs", .codec = .bool },
     .{ .name = "editor_smart_backspace", .codec = .bool },
+    .{ .name = "editor_continue_lists", .codec = .bool },
     // Window.
     .{ .name = "tab_position", .codec = .{ .enum_ = .{} } },
     .{ .name = "close_button_on_tab", .codec = .bool },
@@ -4536,6 +4540,7 @@ test "config: editor_keybind entries and typing toggles round-trip" {
         \\editor_auto_indent = false
         \\editor_auto_close_pairs = false
         \\editor_smart_backspace = false
+        \\editor_continue_lists = false
         \\
     ;
     var cfg = try Config.loadFromBytes(std.testing.allocator, body);
@@ -4547,6 +4552,7 @@ test "config: editor_keybind entries and typing toggles round-trip" {
     try std.testing.expect(!cfg.editor_auto_indent);
     try std.testing.expect(!cfg.editor_auto_close_pairs);
     try std.testing.expect(!cfg.editor_smart_backspace);
+    try std.testing.expect(!cfg.editor_continue_lists);
     // They live in their own list, not the terminal's.
     try std.testing.expectEqual(@as(usize, 0), cfg.keybinds.items.len);
 

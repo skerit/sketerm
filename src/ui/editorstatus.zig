@@ -99,6 +99,12 @@ pub fn update(view: *EditorView, tab_or_null: ?*ETab) void {
     set(view, .wrap, if (tab.wrap) "Wrap" else "No Wrap");
 }
 
+/// The caret's column on `line`, its own, in characters from 1.
+pub fn columnOf(tab: *const ETab, line: usize) usize {
+    const rope = &tab.doc.rope;
+    return rope.charsBefore(tab.sels.primary().head) - rope.charsBefore(rope.lineToOffset(line)) + 1;
+}
+
 fn placeText(tab: *ETab, buf: []u8) []const u8 {
     const lc = tab.doc.rope.offsetToLineCol(tab.sels.primary().head);
     var picked: usize = 0;
@@ -106,7 +112,7 @@ fn placeText(tab: *ETab, buf: []u8) []const u8 {
         if (!s.isCaret()) picked += tab.doc.rope.charsBefore(s.end()) - tab.doc.rope.charsBefore(s.start());
     }
     var w = std.Io.Writer.fixed(buf);
-    w.print("Ln {d}, Col {d}", .{ lc.line + 1, lc.col + 1 }) catch {};
+    w.print("Ln {d}, Col {d}", .{ lc.line + 1, columnOf(tab, lc.line) }) catch {};
     if (picked > 0) w.print(" ({d} selected)", .{picked}) catch {};
     if (tab.sels.count() > 1) w.print(", {d} carets", .{tab.sels.count()}) catch {};
     return w.buffered();

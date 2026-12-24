@@ -770,6 +770,7 @@ editor *font* is per-profile.
 | `editor_auto_indent` | bool | `true` | Enter deepens the indent after an opening bracket and drops a pending closer onto its own line. `false` copies the previous line's leading whitespace only. |
 | `editor_auto_close_pairs` | bool | `true` | Typing an opening bracket or quote inserts its closer; typing the closer when it is next moves past it, Backspace between an empty pair deletes both, and wrapping a selection surrounds it. |
 | `editor_smart_backspace` | bool | `true` | Backspace in a line's leading spaces retreats one tab stop. |
+| `editor_continue_lists` | bool | `true` | Markdown: Enter starts the next list item or quoted line, Tab at the start of an item moves it one level in. |
 | `editor_line_numbers` | bool | `true` | |
 | `editor_highlight_current_line` | bool | `true` | |
 | `editor_syntax` | bool | `true` | Syntax colours, and the folds and outline that go with them. |

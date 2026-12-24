@@ -45,6 +45,9 @@ pub const Kind = enum(u8) {
     quote,
     marker,
     tag,
+    /// Markdown: `~~words~~`, and words both strong and slanted.
+    struck,
+    strong_emphasis,
     _,
 };
 

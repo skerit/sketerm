@@ -10,12 +10,15 @@
 //! over by Down; and a project Replace (Ctrl+Shift+H, preview, Ctrl+Enter)
 //! edits BUFFERS, open and unopened files alike, writing nothing to disk
 //! until Save All. Ctrl+P opens the file whose name was typed in part, at
-//! the line typed after it, and Ctrl+P, Enter goes back.
+//! the line typed after it, and Ctrl+P, Enter goes back. In Markdown Enter
+//! and Tab write a list, Ctrl+B marks what is typed, and Ctrl with a click
+//! follows a link.
 
 const std = @import("std");
 const c = @import("../c.zig").c;
 const appdrive = @import("../ipc/appdrive.zig");
 const el = @import("editorlang.zig");
+const rigwin = @import("rigwin.zig");
 
 /// What this stage adds to config.conf for its rebound command.
 const CONFIG_LINE = "editor_keybind.join_lines = <Control><Alt>j\n";
@@ -251,6 +254,39 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         app.pressKey(null, "ctrl+p") catch return "injecting a key failed";
         app.pressKey(null, "enter") catch return "injecting a key failed";
         if (waitText(&ctx, pane, "first\n", "Ctrl+P and Enter did not go back to the document before")) |e| return e;
+    }
+
+    // ---- writing Markdown, and following a link
+    {
+        const list = std.fmt.allocPrint(a, "{s}/list.md", .{dir}) catch return "fmt";
+        const linked = std.fmt.allocPrint(a, "{s}/linked.md", .{dir}) catch return "fmt";
+        const target = std.fmt.allocPrint(a, "{s}/target.md", .{dir}) catch return "fmt";
+        // Wherever the middle of the window falls, the link is there.
+        const link = "[" ++ @as([4000]u8, @splat('w')) ++ "](target.md#L2)\n";
+        if (!el.writeFile(list, "1. a\n2. b\n") or !el.writeFile(linked, link) or !el.writeFile(target, "one\ntwo\n"))
+            return "could not write the Markdown fixtures";
+        const pane = ctx.open(list) orelse return "new-editor-tab for list.md failed";
+        if (waitText(&ctx, pane, "1. a\n2. b\n", "list.md did not load")) |e| return e;
+        if (!ctx.focus(pane)) return "could not focus list.md";
+        if (key(app, "end")) |e| return e;
+        if (key(app, "return")) |e| return e;
+        if (typed(app, "x")) |e| return e;
+        if (key(app, "return")) |e| return e;
+        if (key(app, "tab")) |e| return e;
+        if (key(app, "ctrl+b")) |e| return e;
+        if (typed(app, "in")) |e| return e;
+        if (key(app, "ctrl+b")) |e| return e;
+        if (typed(app, " it")) |e| return e;
+        if (waitText(&ctx, pane, "1. a\n2. x\n   1. **in** it\n3. b\n", "Enter, Tab and Ctrl+B did not write the list")) |e| return e;
+
+        const from = ctx.open(linked) orelse return "new-editor-tab for linked.md failed";
+        if (waitText(&ctx, from, link, "linked.md did not load")) |e| return e;
+        if (!ctx.focus(from)) return "could not focus linked.md";
+        const win = rigwin.mainWindow(app) orelse return "the window is gone";
+        app.clickHolding(win.id, @floatFromInt(@divTrunc(win.w, 2)), @floatFromInt(@divTrunc(win.h, 2)), 1, "ctrl+a") catch return "clicking failed";
+        if (waitText(&ctx, from, "one\ntwo\n", "Ctrl and a click did not follow the link")) |e| return e;
+        if (typed(app, "X")) |e| return e;
+        if (waitText(&ctx, from, "one\nXtwo\n", "the line in the link was not gone to")) |e| return e;
     }
     return null;
 }

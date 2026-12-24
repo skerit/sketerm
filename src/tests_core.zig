@@ -44,6 +44,8 @@ comptime {
     _ = @import("editor/quickopen.zig");
     _ = @import("editor/syntax.zig");
     _ = @import("editor/markdown.zig");
+    _ = @import("editor/mdwrite.zig");
+    _ = @import("editor/links.zig");
     _ = @import("editor/outline.zig");
     _ = @import("editor/theme.zig");
     _ = @import("editor/grammars.zig");

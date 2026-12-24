@@ -155,6 +155,7 @@ const editorio = @import("editorio.zig");
 const editorjournal = @import("editorjournal.zig");
 const editorquick = @import("editorquick.zig");
 const editorminimap = @import("editorminimap.zig");
+const editormarkdown = @import("editormarkdown.zig");
 const editorstatus = @import("editorstatus.zig");
 const editorpath = @import("editorpath.zig");
 const minimap = @import("../editor/minimap.zig");
@@ -867,6 +868,8 @@ pub const EditorView = struct {
     auto_indent: bool = true,
     auto_close: bool = true,
     smart_backspace: bool = true,
+    /// `editor_continue_lists`.
+    continue_lists: bool = true,
     /// Resolved editor-command bindings: `editor/commands.zig` defaults
     /// overlaid with `editor_keybind.*` config entries. Rebuilt by
     /// syncConfig; owned.
@@ -874,6 +877,10 @@ pub const EditorView = struct {
     /// Corner of an in-progress Shift+Alt block selection, in
     /// (line, byte column). Null when no block drag is active.
     block_anchor: ?struct { line: usize, col: usize } = null,
+    /// Where the mouse was last, and what its pointer shows there.
+    mouse_x: f64 = 0,
+    mouse_y: f64 = 0,
+    pointer: Pointer = .arrow,
     /// The go-to-line dialog's entry while it is up (same lifetime
     /// contract as `rename_entry`).
     goto_entry: ?*c.GtkWidget = null,
@@ -1056,6 +1063,7 @@ pub const EditorView = struct {
         self.auto_indent = cfg.editor_auto_indent;
         self.auto_close = cfg.editor_auto_close_pairs;
         self.smart_backspace = cfg.editor_smart_backspace;
+        self.continue_lists = cfg.editor_continue_lists;
         self.keys.rebuild(self.allocator, cfg.editor_keybinds.items);
         self.text_blending = switch (cfg.text_blending) {
             .native => .native,
@@ -2381,6 +2389,7 @@ pub const EditorView = struct {
             },
         ) catch null;
         _ = c.g_signal_connect_data(keys, "key-pressed", @ptrCast(&onKeyPressed), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        _ = c.g_signal_connect_data(keys, "key-released", @ptrCast(&onKeyReleased), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(area_widget, @ptrCast(keys));
 
         // GtkEventControllerKey does NOT drive focus_in/out on the IM
@@ -4161,9 +4170,9 @@ pub const EditorView = struct {
         var lang_buf: [96]u8 = undefined;
         const lang_note = editorlang.statusFragment(tab, &lang_buf);
         const txt = if (carets > 1)
-            std.fmt.bufPrint(&buf, "Ln {d}, Col {d}  —  {d} carets{s}{s}{s}{s}", .{ lc.line + 1, lc.col + 1, carets, lang_note, wrap_note, lsp_note, proj_note }) catch return
+            std.fmt.bufPrint(&buf, "Ln {d}, Col {d}  —  {d} carets{s}{s}{s}{s}", .{ lc.line + 1, editorstatus.columnOf(tab, lc.line), carets, lang_note, wrap_note, lsp_note, proj_note }) catch return
         else
-            std.fmt.bufPrint(&buf, "Ln {d}, Col {d}{s}{s}{s}{s}", .{ lc.line + 1, lc.col + 1, lang_note, wrap_note, lsp_note, proj_note }) catch return;
+            std.fmt.bufPrint(&buf, "Ln {d}, Col {d}{s}{s}{s}{s}", .{ lc.line + 1, editorstatus.columnOf(tab, lc.line), lang_note, wrap_note, lsp_note, proj_note }) catch return;
         var going_buf: [640]u8 = undefined;
         const going = std.fmt.bufPrint(&going_buf, "{s}{s}", .{ lsp_note, proj_note }) catch "";
         self.paintStatus(txt, std.mem.trimStart(u8, going, " \u{2014}"), note);
@@ -4422,7 +4431,7 @@ pub const EditorView = struct {
         // the IM commit path — paste, IPC inserts and multi-byte
         // commits go straight through.
         if (self.auto_close and text.len == 1) {
-            const gate: ecmd.Gate = .{ .ctx = @ptrCast(tab), .is_code = &gateIsCode };
+            const gate: ecmd.Gate = .{ .ctx = @ptrCast(tab), .is_code = &gateIsCode, .around = if (editormarkdown.isMarkdown(tab)) "*_" else "" };
             switch (ecmd.autoClose(self.allocator, &tab.doc, &tab.sels, text[0], gate) catch .not_handled) {
                 .not_handled => {},
                 .typed_over => {
@@ -4589,6 +4598,7 @@ pub const EditorView = struct {
         const ctrl = (mods & c.GDK_CONTROL_MASK) != 0;
         const shift = (mods & c.GDK_SHIFT_MASK) != 0;
         const alt = (mods & c.GDK_ALT_MASK) != 0;
+        if (isCtrlKey(keyval)) self.showPointer(true);
 
         // An open LSP popup owns the navigation keys first: Up/Down
         // move its selection, Enter/Tab accept, Escape dismisses.
@@ -4598,7 +4608,7 @@ pub const EditorView = struct {
         if (self.active) |tab| {
             // Every chord is a command (editor/commands.zig): defaults
             // overlaid with `editor_keybind.*`, resolved in syncConfig.
-            if (self.keys.match(keyval, c.gdk_keyval_to_lower(keyval), mods)) |cmd| {
+            if (self.matchEdBinding(keyval, c.gdk_keyval_to_lower(keyval), mods)) |cmd| {
                 // In a terminal window Ctrl+Tab stays the window's own.
                 if (self.pane == null or !(ecmd.isWindowKey(cmd) or ecmd.needsOwnWindow(cmd))) {
                     self.runCommand(tab, cmd);
@@ -4614,6 +4624,26 @@ pub const EditorView = struct {
         const ictx = pane.input_ctx orelse return 0;
         if (input.fallbackToPaneBindings(ictx, keyval, state)) |handled| return handled;
         return 0;
+    }
+
+    fn onKeyReleased(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, _: c.GdkModifierType, user: ?*anyopaque) callconv(.c) void {
+        if (isCtrlKey(keyval)) cast.userData(EditorView, user).showPointer(false);
+    }
+
+    fn isCtrlKey(keyval: c_uint) bool {
+        return keyval == c.GDK_KEY_Control_L or keyval == c.GDK_KEY_Control_R;
+    }
+
+    const Pointer = enum { arrow, text, pointer };
+
+    /// A beam over the text, a hand over a link that a click would follow.
+    fn showPointer(self: *EditorView, ctrl: bool) void {
+        const tab = self.active orelse return;
+        const at = self.offsetAtPointPublic(tab, self.mouse_x, self.mouse_y);
+        const want: Pointer = if (at == null) .arrow else if (ctrl and editormarkdown.hasLink(tab, at.?)) .pointer else .text;
+        if (want == self.pointer) return;
+        self.pointer = want;
+        c.gtk_widget_set_cursor_from_name(@ptrCast(self.area), if (want == .arrow) null else @tagName(want).ptr);
     }
 
     /// The language-server commands. A command whose feature has no
@@ -4734,6 +4764,7 @@ pub const EditorView = struct {
                 return true;
             },
             c.GDK_KEY_Return, c.GDK_KEY_KP_Enter => {
+                if (editormarkdown.enter(self, tab, shift)) return true;
                 if (self.auto_indent) {
                     ecmd.newlineAutoIndent(a, &tab.doc, &tab.sels, .{
                         .width = tab.language.indent.size,
@@ -4749,7 +4780,9 @@ pub const EditorView = struct {
             },
             c.GDK_KEY_Tab, c.GDK_KEY_ISO_Left_Tab => {
                 if (ctrl) return false;
-                if (shift or keyval == c.GDK_KEY_ISO_Left_Tab) {
+                const back = shift or keyval == c.GDK_KEY_ISO_Left_Tab;
+                if (editormarkdown.nest(self, tab, !back)) return true;
+                if (back) {
                     ecmd.dedentLines(a, &tab.doc, &tab.sels, tab.language.indent.size) catch {};
                     self.afterDocEdit(tab);
                     return true;
@@ -4807,7 +4840,7 @@ pub const EditorView = struct {
     /// The command a key event is bound to, if any (the find bar asks
     /// too, so its chords follow the same table).
     pub fn matchEdBinding(self: *EditorView, keyval: c_uint, lower: c_uint, mods: c_uint) ?ecmd.Command {
-        return self.keys.match(keyval, lower, mods);
+        return self.keys.match(keyval, lower, mods, if (self.active) |tab| editormarkdown.isMarkdown(tab) else false);
     }
 
     /// Dispatch one editor command (keybinding, palette or context
@@ -4875,6 +4908,9 @@ pub const EditorView = struct {
                 ecmd.changeCase(a, &tab.doc, &tab.sels, mode) catch return;
                 self.afterDocEdit(tab);
             },
+            .bold => editormarkdown.toggleMark(self, tab, .strong),
+            .italic => editormarkdown.toggleMark(self, tab, .emphasis),
+            .open_link => if (!editormarkdown.openLink(self, tab, tab.sels.primary().head)) self.setStatus("There is no link at the caret."),
             .goto_line => self.promptGotoLine(),
             .select_next_occurrence => {
                 const found = ecmd.selectNextOccurrence(a, &tab.doc, &tab.sels) catch false;
@@ -5062,7 +5098,11 @@ pub const EditorView = struct {
             col = std.fmt.parseInt(usize, trimmed[colon + 1 ..], 10) catch 1;
         }
         const line = std.fmt.parseInt(usize, line_part, 10) catch return;
-        view.gotoLineCol(tab, @max(1, line), @max(1, col));
+        // Typed as the status line counts: in characters.
+        const rope = &tab.doc.rope;
+        const start = rope.lineToOffset(@min(line -| 1, rope.lineCount() - 1));
+        const at = rope.charToOffset(rope.charsBefore(start) +| (col -| 1));
+        view.gotoLineCol(tab, @max(1, line), at - start + 1);
         _ = c.gtk_widget_grab_focus(@ptrCast(view.area));
     }
 
@@ -5122,6 +5162,8 @@ pub const EditorView = struct {
         setActionEnabled(group, "copy", has_selection);
         setActionEnabled(group, "sort", has_selection);
         setActionEnabled(group, "toggle-comment", has_comment);
+        setActionEnabled(group, "open-link", editormarkdown.hasLink(tab, pos));
+        for ([_][*:0]const u8{ "bold", "italic" }) |n| setActionEnabled(group, n, editormarkdown.isMarkdown(tab));
         setActionEnabled(group, "fold", self.folding);
         setActionEnabled(group, "unfold", self.folding);
         setActionEnabled(group, "fold-all", self.folding);
@@ -5304,6 +5346,11 @@ pub const EditorView = struct {
             tab.sels.sels.items[0] = sel;
             self.drag_anchor = sel.anchor;
         } else if (ctrl) {
+            // On a link it is followed; anywhere else it is a further caret.
+            if (!shift and !alt and editormarkdown.openLink(self, tab, pos)) {
+                self.drag_anchor = null;
+                return;
+            }
             tab.sels.add(self.allocator, Selection.caret(pos)) catch {};
             self.drag_anchor = null;
         } else if (shift) {
@@ -5326,8 +5373,11 @@ pub const EditorView = struct {
         self.block_anchor = null;
     }
 
-    fn onMotion(_: *c.GtkEventControllerMotion, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
+    fn onMotion(ctl: *c.GtkEventControllerMotion, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(EditorView, user);
+        self.mouse_x = x;
+        self.mouse_y = y;
+        self.showPointer((c.gtk_event_controller_get_current_event_state(@ptrCast(ctl)) & c.GDK_CONTROL_MASK) != 0);
         // Dwell hover: this only RESTARTS a timer, it never issues a
         // request (editorlsp.onPointerMoved).
         if (self.lsp) |m| m.onPointerMoved(x, y);
