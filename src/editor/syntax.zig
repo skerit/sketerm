@@ -680,6 +680,45 @@ pub const ParseJob = struct {
     }
 };
 
+/// Kinds of the text around one view's screen. While the tree lags,
+/// `noteEdits` moves them with the text.
+const Window = struct {
+    kinds: std.ArrayList(u8) = .empty,
+    start: usize = 0,
+    valid: bool = false,
+
+    fn move(self: *Window, alloc: std.mem.Allocator, edits: []const tr.Edit) void {
+        if (!self.valid) return;
+        self.valid = false;
+        if (edits.len > MOVE_EDITS) return;
+        const k = &self.kinds;
+        var i = edits.len;
+        while (i > 0) {
+            i -= 1;
+            const e = edits[i];
+            const s = e.offset;
+            const d = s + e.deleted_len;
+            if (s > self.start + k.items.len) continue;
+            if (d < self.start) {
+                self.start = self.start - e.deleted_len + e.inserted.len;
+                continue;
+            }
+            if (s < self.start or d > self.start + k.items.len or e.inserted.len > WINDOW_BYTES) return;
+            const at = s - self.start;
+            const near: u8 = if (at > 0) k.items[at - 1] else if (at < k.items.len) k.items[at] else 0;
+            k.replaceRange(alloc, at, e.deleted_len, &.{}) catch return;
+            @memset(k.addManyAt(alloc, at, e.inserted.len) catch return, near);
+        }
+        self.valid = true;
+    }
+};
+
+/// Edits past this many repaint rather than move a window.
+const MOVE_EDITS = 64;
+
+/// Views of one document that keep a window each.
+pub const SEATS = 2;
+
 pub const Highlighter = struct {
     alloc: std.mem.Allocator,
     lang: Lang,
@@ -705,11 +744,8 @@ pub const Highlighter = struct {
     job: ?*ParseJob = null,
     since: std.ArrayList(ts.TSInputEdit) = .empty,
 
-    // Window cache. While the tree lags, `noteEdits` moves these kinds
-    // with the text.
-    win_kinds: std.ArrayList(u8) = .empty,
-    win_start: usize = 0,
-    win_valid: bool = false,
+    /// The kinds each view of the document asked for last (`fillKindsFor`).
+    windows: [SEATS]Window = @splat(.{}),
 
     /// Colours of the fenced code blocks seen last, by text and language.
     fences: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
@@ -733,7 +769,7 @@ pub const Highlighter = struct {
         self.since.deinit(self.alloc);
         if (self.layer) |*l| l.deinit();
         if (self.md) |*m| m.deinit();
-        self.win_kinds.deinit(self.alloc);
+        for (&self.windows) |*w| w.kinds.deinit(self.alloc);
         self.clearFences();
         self.fences.deinit(self.alloc);
     }
@@ -752,7 +788,7 @@ pub const Highlighter = struct {
         if (self.md) |*m| m.reset();
         self.parsed = false;
         self.dirty = true;
-        self.win_valid = false;
+        self.dropWindows();
     }
 
     pub fn hasTree(self: *const Highlighter) bool {
@@ -813,10 +849,10 @@ pub const Highlighter = struct {
     pub fn noteEdits(self: *Highlighter, doc: *const Document, edits: []const tr.Edit) void {
         self.dirty = true;
         if (self.md) |*m| {
-            self.win_valid = false;
+            self.dropWindows();
             return m.noteEdits(&doc.rope, edits);
         }
-        self.moveWindow(edits);
+        for (&self.windows) |*w| w.move(self.alloc, edits);
         const layer = &self.layer.?;
         if (layer.tree == null and self.job == null) return;
         // Back-to-front, exactly like Document.applyEdits: each edit is
@@ -840,32 +876,8 @@ pub const Highlighter = struct {
         }
     }
 
-    /// Edits past this many repaint rather than move the window.
-    const MOVE_EDITS = 64;
-
-    fn moveWindow(self: *Highlighter, edits: []const tr.Edit) void {
-        if (!self.win_valid) return;
-        self.win_valid = false;
-        if (edits.len > MOVE_EDITS) return;
-        const k = &self.win_kinds;
-        var i = edits.len;
-        while (i > 0) {
-            i -= 1;
-            const e = edits[i];
-            const s = e.offset;
-            const d = s + e.deleted_len;
-            if (s > self.win_start + k.items.len) continue;
-            if (d < self.win_start) {
-                self.win_start = self.win_start - e.deleted_len + e.inserted.len;
-                continue;
-            }
-            if (s < self.win_start or d > self.win_start + k.items.len or e.inserted.len > WINDOW_BYTES) return;
-            const at = s - self.win_start;
-            const near: u8 = if (at > 0) k.items[at - 1] else if (at < k.items.len) k.items[at] else 0;
-            k.replaceRange(self.alloc, at, e.deleted_len, &.{}) catch return;
-            @memset(k.addManyAt(self.alloc, at, e.inserted.len) catch return, near);
-        }
-        self.win_valid = true;
+    fn dropWindows(self: *Highlighter) void {
+        for (&self.windows) |*w| w.valid = false;
     }
 
     /// Wire this highlighter into `doc` so EVERY mutation path — typing,
@@ -918,7 +930,7 @@ pub const Highlighter = struct {
         self.parsed = true;
         self.dirty = false;
         self.gen += 1;
-        self.win_valid = false;
+        self.dropWindows();
     }
 
     /// A parse of `doc` as it stands for another thread to `run`; null
@@ -982,23 +994,37 @@ pub const Highlighter = struct {
         end: usize,
         out: []u8,
     ) Error!void {
+        return self.fillKindsFor(0, doc, start, end, out);
+    }
+
+    /// `fillKinds` for one of several views of the document, which look at
+    /// different places of it.
+    pub fn fillKindsFor(
+        self: *Highlighter,
+        seat: usize,
+        doc: *const Document,
+        start: usize,
+        end: usize,
+        out: []u8,
+    ) Error!void {
         std.debug.assert(out.len == end - start);
-        const inside = self.win_valid and start >= self.win_start and end <= self.win_start + self.win_kinds.items.len;
+        const win = &self.windows[seat];
+        const inside = win.valid and start >= win.start and end <= win.start + win.kinds.items.len;
         if (!inside) {
             if (self.isStale(doc)) return Error.Stale;
             if (out.len == 0) return;
             // Coming from below, the next line asked for is above this one.
-            const up = self.win_valid and start < self.win_start;
+            const up = win.valid and start < win.start;
             const from = if (up) start -| WINDOW_BYTES / 2 else start;
             const to = @min(doc.rope.len(), @max(end, from + WINDOW_BYTES));
-            self.win_valid = false;
-            try self.win_kinds.resize(self.alloc, to - from);
-            try self.paint(doc, from, self.win_kinds.items);
-            self.win_start = from;
-            self.win_valid = true;
+            win.valid = false;
+            try win.kinds.resize(self.alloc, to - from);
+            try self.paint(doc, from, win.kinds.items);
+            win.start = from;
+            win.valid = true;
         }
-        const off = start - self.win_start;
-        @memcpy(out, self.win_kinds.items[off .. off + out.len]);
+        const off = start - win.start;
+        @memcpy(out, win.kinds.items[off .. off + out.len]);
     }
 
     /// `fillKinds` for somebody who reads far from the text on screen (a
@@ -1943,13 +1969,13 @@ test "syntax: many big Markdown documents cost little time and memory" {
         try h.parse(&doc);
         try h.fillKinds(&doc, 0, screen.len, &screen);
         const md = &h.md.?;
-        const bytes = md.lines.capacity * @sizeOf(markdown.Line) + md.buf.capacity + h.win_kinds.capacity;
+        const bytes = md.lines.capacity * @sizeOf(markdown.Line) + md.buf.capacity + h.windows[0].kinds.capacity;
         try testing.expect(bytes < 2 * doc.rope.len());
     }
     // 45 MB of text, about 0.2 s in a release build.
     try testing.expect(clock.nowMs() - t0 < 20_000);
     // Colours are made for the window asked for and no further.
-    try testing.expect(hls[0].win_kinds.items.len <= WINDOW_BYTES + screen.len);
+    try testing.expect(hls[0].windows[0].kinds.items.len <= WINDOW_BYTES + screen.len);
 }
 
 test "syntax: incremental re-parse moves spans and rejects stale reads" {
@@ -2342,4 +2368,35 @@ test "syntax: reset drops the incremental relationship" {
     try testing.expect(hl.isStale(&doc));
     try hl.parse(&doc);
     try testing.expectEqual(Kind.keyword, try hl.kindAt(&doc, 0));
+}
+
+test "syntax: two views far apart each keep their colours while the tree lags" {
+    const a = testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    for (0..2000) |_| try text.appendSlice(a, "const some_name = 1;\n");
+    var doc = try openDoc(text.items);
+    defer doc.deinit();
+    var h = try Highlighter.init(a, .zig);
+    defer h.deinit();
+    h.attach(&doc);
+    try h.parse(&doc);
+
+    const far = doc.rope.lineToOffset(1500);
+    var buf: [5]u8 = undefined;
+    const keyword: [5]u8 = @splat(@intFromEnum(Kind.keyword));
+    try h.fillKindsFor(0, &doc, 0, 5, &buf);
+    try testing.expectEqualSlices(u8, &keyword, &buf);
+    try h.fillKindsFor(1, &doc, far, far + 5, &buf);
+    try testing.expectEqualSlices(u8, &keyword, &buf);
+
+    var tx = tr.Transaction.init(doc.revision);
+    defer tx.deinit(a);
+    try tx.addInsert(a, 21, "xyz ");
+    _ = try doc.applyTransaction(&tx);
+    try testing.expect(h.isStale(&doc));
+    try h.fillKindsFor(0, &doc, 0, 5, &buf);
+    try testing.expectEqualSlices(u8, &keyword, &buf);
+    try h.fillKindsFor(1, &doc, far + 4, far + 9, &buf);
+    try testing.expectEqualSlices(u8, &keyword, &buf);
 }

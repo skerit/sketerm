@@ -201,6 +201,8 @@ pub const Layout = struct {
     /// by the caller and allowed to lag the document — a stale one is
     /// simply not consulted.
     hl: ?*syntax.Highlighter = null,
+    /// Which of the document's views this is, for the colours `hl` keeps.
+    seat: usize = 0,
     /// Colour + face source for highlight kinds.
     theme: *const theme_mod.Theme = &theme_mod.dark,
     /// Language-server semantic token spans for the WHOLE document,
@@ -358,7 +360,7 @@ pub const Layout = struct {
         const buf = self.kind_buf.items;
         var used_hl = false;
         if (self.hl) |hl| {
-            if (hl.fillKinds(doc, start, end, buf)) |_| used_hl = true else |_| {}
+            if (hl.fillKindsFor(self.seat, doc, start, end, buf)) |_| used_hl = true else |_| {}
         }
         if (!used_hl) @memset(buf, 0);
         const any = (sem_gen != 0 and self.overlaySemantic(buf, start, end)) or used_hl;
