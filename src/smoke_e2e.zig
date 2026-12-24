@@ -8740,8 +8740,10 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
             } else |_| {}
         }
     }
-    // "The OCR never saw X", "the window showed something else" and "the
-    // window was gone" are three different faults.
+    // "The OCR never saw X", "the window showed something else", "no new
+    // picture came" and "the window was gone" are different faults.
+    if (app.winById(win_id)) |w|
+        std.debug.print("smoke-e2e: diag picture {d}, committed {d} ms ago, the last one read was {d}; behind={}, lagging={}\n", .{ w.frames, clock.nowMs() - w.last_commit_ms, last_frame, app.behind, app.lagging });
     _ = c.fprintf(platform.stderr(), "smoke-e2e: OCR timed out on '%.*s' (%s); recognized: [%.*s]\n", @as(c_int, @intCast(needle.len)), needle.ptr, @as([*:0]const u8, if (app.winById(win_id) == null) "the window is gone" else "the window is open"), @as(c_int, @intCast(last_len)), &last);
     return false;
 }
@@ -8892,6 +8894,27 @@ fn procDiag(pid: c.pid_t, label: [*:0]const u8) void {
         }
         _ = c.fprintf(platform.stderr(), "smoke-e2e: diag %s pid %d stat=[%.*s] wchan=[%.*s] load=[%.*s]\n", label, pid, @as(c_int, @intCast(n)), &buf, @as(c_int, @intCast(wn)), &wbuf, @as(c_int, @intCast(ln)), &lbuf);
         if (i == 0) _ = c.usleep(2_000_000);
+    }
+}
+
+/// What every thread of `pid` waits for: a reader that waits for the daemon
+/// and a window that no longer paints look the same on a picture.
+fn threadsDiag(pid: c.pid_t) void {
+    var path: [96:0]u8 = undefined;
+    const tasks = std.fmt.bufPrintSentinel(&path, "/proc/{d}/task", .{pid}, 0) catch return;
+    const dir = c.opendir(tasks.ptr) orelse return;
+    defer _ = c.closedir(dir);
+    while (c.readdir(dir)) |ent| {
+        const tid = std.fmt.parseInt(c.pid_t, std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name))), 10) catch continue;
+        var text: [2][64]u8 = undefined;
+        var len: [2]usize = .{ 0, 0 };
+        for ([_][]const u8{ "comm", "wchan" }, 0..) |name, i| {
+            const file = std.fmt.bufPrintSentinel(&path, "/proc/{d}/task/{d}/{s}", .{ pid, tid, name }, 0) catch continue;
+            const f = c.fopen(file.ptr, "rb") orelse continue;
+            defer _ = c.fclose(f);
+            len[i] = c.fread(&text[i], 1, text[i].len, f);
+        }
+        std.debug.print("smoke-e2e: diag thread {d} {s} waits in {s}\n", .{ tid, std.mem.trim(u8, text[0][0..len[0]], "\n"), text[1][0..len[1]] });
     }
 }
 
@@ -10876,8 +10899,14 @@ fn filesMutationSelectStage(
         const deadline = clock.nowMs() + 25_000;
         while (clock.nowMs() < deadline and first == null) first = hasToplevelOtherThan(app, known);
         const w1 = first orelse return "files select: the editor window never appeared";
-        if (!viewerWaitOcr(allocator, app, w1, "REUSEONE", 30_000))
-            return "files select: the first document never rendered";
+        if (!viewerWaitOcr(allocator, app, w1, "REUSEONE", 30_000)) {
+            // Seen once, in a whole run on a busy machine: 30 s of "Loading…".
+            threadsDiag(ed_pid);
+            windowsDiag(app);
+            keepMuxLog(rt);
+            const late = viewerWaitOcr(allocator, app, w1, "REUSEONE", 30_000);
+            return whyf("files select: the first document did not render in 30 s, {s}", .{if (late) "and did later" else "nor in 60"});
+        }
         _ = app.drainLive(2_000);
         var known2_buf: [32]u32 = undefined;
         const known2 = known2_buf[0..knownToplevels(app, &known2_buf)];
