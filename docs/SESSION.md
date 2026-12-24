@@ -24491,5 +24491,11 @@ is `zig fmt`-clean under 0.16.
   command line, and the bridge ended with the first connection to the host, so a daemon that
   restarted left every later page on that route without an answer until sketerm's own server was
   restarted. It now keeps its port and dials again when a page needs it (`Egress.redial`).
+- A second pair of eyes on it found what the first tests had not: a page that asks for televisions
+  to play on makes Chromium search the local network by multicast, around any proxy
+  (`cefargs.local_discovery` turns it off); `chrome://inspect` reaches no gate; a server that never
+  closes kept a slot of the proxy for good; and a `via:` helper adopted by another server outlived
+  its bridge. The far daemon looked names up on its poll loop, so one page could hold it up:
+  `mux/daemon_stream.zig` does that in a process of its own, for every `stream_open`.
 - `zig build smoke-web-public` runs it against three machines in network namespaces, with their own
   name server, real public and private addresses, and a sniffer that says what left.
