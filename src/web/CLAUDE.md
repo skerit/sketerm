@@ -32,6 +32,7 @@ semantic bridge and the process bootstrap. Feature code moved out
 | `cefhost/downloads.zig` | downloads (Host half + download handler) |
 | `cefhost/security.zig` | held cert and permission decisions |
 | `cefhost/find.zig` | find in page; `find.js` scrolls to the match |
+| `cefhost/siteicon.zig` | the icon of a page's site, as pixels |
 | `cefhost/usercontent.zig` | userscripts/userstyles injection, GM_* calls |
 | `cefhost/observe.zig` | presenter + observer subscriptions |
 | `cefhost/a11y.zig` | AX tree/location decoding |
@@ -648,5 +649,5 @@ put new detail there rather than here.
 - Eval result size: the cut must be visible
 - Pushed per-view stream (0xF8 block, capabilities "web-stream" + "stream-audio")
 - Recorded-motion replay (0xE8 block, capability "motion-replay")
-- The client's share of a windowless page (capabilities "fullscreen", "desktop-scheme", "hover-text", "key-unused")
+- The client's share of a windowless page (capabilities "fullscreen", "desktop-scheme", "hover-text", "key-unused", "site-icon")
 - Filling in a login

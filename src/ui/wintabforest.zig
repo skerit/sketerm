@@ -269,6 +269,14 @@ pub fn sidebarNoteWebTitle(self: *Window, face: *@import("webface.zig").WebFace)
     sb.noteWebTitle(face);
 }
 
+pub fn sidebarNoteWebIcon(self: *Window, face: *@import("webface.zig").WebFace) void {
+    if (self.destroying) return;
+    const sb = self.tab_sidebar orelse return;
+    // A hidden one is built anew when it is shown.
+    if (c.gtk_widget_get_visible(sb.root) == 0) return;
+    sb.noteIcon(.{ .page = face });
+}
+
 /// Every browser in this window re-decides whether to draw its own
 /// tab strip (it does when the sidebar is not listing it).
 fn refreshWebGroupChrome(self: *Window) void {

@@ -231,17 +231,70 @@ pub fn colorDisc(rgb: [3]u8) ?*c.GdkTexture {
 /// distinguishes "black" from "unset".
 pub fn setTabColor(self: *Window, page: *c.AdwTabPage, rgb: ?[3]u8) void {
     _ = self;
-    if (rgb) |col| {
-        const tex = colorDisc(col) orelse return;
-        c.adw_tab_page_set_icon(page, @ptrCast(@alignCast(tex)));
-        c.g_object_unref(tex);
-        const packed_val: usize = (1 << 24) |
-            (@as(usize, col[0]) << 16) | (@as(usize, col[1]) << 8) | col[2];
-        c.g_object_set_data(@ptrCast(@alignCast(page)), "sketerm-tab-color", @ptrFromInt(packed_val));
-    } else {
-        c.adw_tab_page_set_icon(page, null);
-        c.g_object_set_data(@ptrCast(@alignCast(page)), "sketerm-tab-color", null);
-    }
+    const packed_val: usize = if (rgb) |col| (1 << 24) |
+        (@as(usize, col[0]) << 16) | (@as(usize, col[1]) << 8) | col[2] else 0;
+    c.g_object_set_data(@ptrCast(@alignCast(page)), "sketerm-tab-color", @ptrFromInt(packed_val));
+    showTabIcon(page);
+}
+
+/// The icon of what the tab's pane shows, a page's site; null for none.
+pub fn setTabFaceIcon(page: *c.AdwTabPage, icon: ?*c.GdkTexture) void {
+    const old = c.g_object_get_data(@ptrCast(@alignCast(page)), "sketerm-tab-face-icon");
+    if (old == @as(?*anyopaque, @ptrCast(icon))) return;
+    if (icon) |t| _ = c.g_object_ref(t);
+    c.g_object_set_data_full(@ptrCast(@alignCast(page)), "sketerm-tab-face-icon", icon, if (icon != null) &c.g_object_unref else null);
+    showTabIcon(page);
+}
+
+/// A tab has one icon: its colour, what it shows, or that with the colour in
+/// its corner.
+fn showTabIcon(page: *c.AdwTabPage) void {
+    const face: ?*c.GdkTexture = @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(@alignCast(page)), "sketerm-tab-face-icon")));
+    const rgb = tabColorOf(page) orelse return c.adw_tab_page_set_icon(page, @ptrCast(@alignCast(face)));
+    const tex = (if (face) |f| colorBadged(f, rgb) else colorDisc(rgb)) orelse return;
+    defer c.g_object_unref(tex);
+    c.adw_tab_page_set_icon(page, @ptrCast(@alignCast(tex)));
+}
+
+/// `icon` with a disc of `rgb` in its corner. Caller unrefs.
+fn colorBadged(icon: *c.GdkTexture, rgb: [3]u8) ?*c.GdkTexture {
+    const S = 64;
+    const w: usize = @intCast(c.gdk_texture_get_width(icon));
+    const h: usize = @intCast(c.gdk_texture_get_height(icon));
+    if (w == 0 or h == 0 or w > S or h > S) return null;
+    // Premultiplied BGRA, as cairo has it on a little-endian machine.
+    var src: [S * S * 4]u8 align(4) = undefined;
+    c.gdk_texture_download(icon, &src, w * 4);
+    var px: [S * S * 4]u8 = undefined;
+    badge(&px, S, src[0 .. w * h * 4], w, h, rgb);
+    const bytes = c.g_bytes_new(&px, px.len);
+    defer c.g_bytes_unref(bytes);
+    return c.gdk_memory_texture_new(S, S, c.GDK_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, S * 4);
+}
+
+fn badge(px: []u8, size: usize, src: []const u8, w: usize, h: usize, rgb: [3]u8) void {
+    const s: f32 = @floatFromInt(size);
+    const r = s * 0.22;
+    for (0..size) |y| for (0..size) |x| {
+        const from = src[(y * h / size * w + x * w / size) * 4 ..][0..4];
+        const dist = std.math.hypot(@as(f32, @floatFromInt(x)) + 0.5 - (s - r), @as(f32, @floatFromInt(y)) + 0.5 - (s - r));
+        const disc = std.math.clamp(r - dist + 0.5, 0, 1);
+        // A gap around the disc, whatever the icon's own colour.
+        const kept = 1 - std.math.clamp(r * 1.3 - dist + 0.5, 0, 1);
+        for (px[(y * size + x) * 4 ..][0..4], from, [4]u8{ rgb[2], rgb[1], rgb[0], 255 }) |*out, a, b|
+            out.* = @intFromFloat(@round(@as(f32, @floatFromInt(a)) * kept + @as(f32, @floatFromInt(b)) * disc));
+    };
+}
+
+test "a coloured tab keeps its icon, with the colour in the corner" {
+    const t = std.testing;
+    const src = [4]u8{ 10, 20, 30, 255 };
+    var px: [64 * 64 * 4]u8 = undefined;
+    badge(&px, 64, &src, 1, 1, .{ 200, 100, 50 });
+    try t.expectEqualSlices(u8, &src, px[0..4]);
+    try t.expectEqualSlices(u8, &.{ 50, 100, 200, 255 }, px[(50 * 64 + 50) * 4 ..][0..4]);
+    // Between the two there is nothing.
+    try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, px[(50 * 64 + 34) * 4 ..][0..4]);
 }
 
 /// Tab progress ring (OSC 9;4), drawn into the page's INDICATOR

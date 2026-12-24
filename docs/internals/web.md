@@ -2446,7 +2446,7 @@ only the trainer records; live use never is.
   never sends a pack), and drift is set at `web_open` only (no tool turns
   it on or off for a tab that is already open; the wire frame can).
 
-## The client's share of a windowless page (capabilities "fullscreen", "desktop-scheme", "hover-text", "key-unused")
+## The client's share of a windowless page (capabilities "fullscreen", "desktop-scheme", "hover-text", "key-unused", "site-icon")
 
 A browser with a window does these itself; an OSR engine only tells its
 client. smoke-web stage 22s drives them, `WEB_KEYS` of smoke-e2e the GUI.
@@ -2475,6 +2475,15 @@ client. smoke-web stage 22s drives them, `WEB_KEYS` of smoke-e2e the GUI.
   script that does, also inside a box that scrolls; not inside a frame that
   scrolls. A new search is at no match until it is stepped (`active` 0), so
   the GUI takes the first step itself.
+- **Site icons** (`ev_favicon` 0x43, `site_icon_req` 0x1D, `ev_site_icon`
+  0x4F): the helper says that a page has one, and fetches it only when it is
+  asked to, with the engine's `download_image`: in the page's renderer, over
+  its route and identity, without cookies. The client gets at most 64 by 64
+  raw pixels and checks that (`EvSiteIcon.valid`), so a picture a site chose
+  is decoded nowhere but in that site's own process. The GUI keeps them in
+  memory (`ui/webface/siteicon.zig`), asks once a second at most, and draws a
+  tab's colour or container into the corner. Chromium keeps a `Favicons`
+  database of its own in a profile on disk; a private page leaves nothing.
 - **Links the user sends elsewhere**: a middle or Ctrl click arrives in
   `on_open_url_from_tab`. A client that set `PopupPolicySet.links` gets
   `Disposition.link_background/link_tab/link_window`; for others the page

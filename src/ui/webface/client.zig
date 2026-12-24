@@ -1127,6 +1127,14 @@ pub const Client = struct {
                 const ev = proto.decode(proto.EvTitle, frame.payload) catch return;
                 if (self.findFace(ev.view)) |face| face.onTitle(ev.title);
             },
+            .ev_favicon => {
+                const ev = proto.decode(proto.EvFavicon, frame.payload) catch return;
+                if (self.findFace(ev.view)) |face| face.onSiteIconNamed();
+            },
+            .ev_site_icon => {
+                const ev = proto.decode(proto.EvSiteIcon, frame.payload) catch return;
+                if (self.findFace(ev.view)) |face| face.onSiteIcon(ev);
+            },
             .ev_observe_view => {
                 const ev = proto.decode(proto.EvObserveView, frame.payload) catch return;
                 if (self.observer) webwatch.onObserveView(self, ev);

@@ -677,7 +677,9 @@ pub const Omnibox = struct {
             c.gtk_widget_set_margin_end(row_box, 8);
             c.gtk_widget_set_margin_top(row_box, 4);
             c.gtk_widget_set_margin_bottom(row_box, 4);
-            c.gtk_box_append(@ptrCast(row_box), iconload.newImageIcon(row_box, kindIcon(cand.kind), iconload.NORMAL_PX));
+            const site = if (cand.kind != .open_tab) null else if (webface.faceByView(@intCast(cand.payload))) |f| f.icon.texture else null;
+            const icon = if (site) |t| c.gtk_image_new_from_paintable(@ptrCast(t)) else iconload.newImageIcon(row_box, kindIcon(cand.kind), iconload.NORMAL_PX);
+            c.gtk_box_append(@ptrCast(row_box), icon);
 
             const title = c.gtk_label_new(null);
             setLabel(title, cand.title, arena);

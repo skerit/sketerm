@@ -1532,6 +1532,12 @@ const Client = struct {
     unused_seq: u32 = 0,
     found: proto.EvFindResult = .{ .view = 0, .count = 0, .active = 0, .final = 0 },
     found_seq: u32 = 0,
+    favicon_seq: u32 = 0,
+    icon_seq: u32 = 0,
+    icon_w: u16 = 0,
+    icon_h: u16 = 0,
+    /// Its middle, BGRA.
+    icon_mid: [4]u8 = @splat(0),
     full_on: u8 = 0xff,
     full_seq: u32 = 0,
     popup_url: [1024]u8 = @splat(0),
@@ -2552,6 +2558,16 @@ const Client = struct {
             .ev_find_result => {
                 self.found = proto.decode(proto.EvFindResult, frame.payload) catch fail("ev_find_result decode");
                 self.found_seq += self.found.final;
+            },
+            .ev_favicon => self.favicon_seq += 1,
+            .ev_site_icon => {
+                const p = proto.decode(proto.EvSiteIcon, frame.payload) catch fail("ev_site_icon decode");
+                if (p.w != 0 and !p.valid()) fail("ev_site_icon does not hold what it says");
+                self.icon_seq += 1;
+                self.icon_w = p.w;
+                self.icon_h = p.h;
+                const mid = (@as(usize, p.h / 2) * p.w + p.w / 2) * 4;
+                self.icon_mid = if (p.w != 0) p.pixels[mid..][0..4].* else @splat(0);
             },
             .ev_key_unused => {
                 const p = proto.decode(proto.EvKeyUnused, frame.payload) catch fail("ev_key_unused decode");
@@ -10536,7 +10552,7 @@ fn sleeps(pid: c.pid_t) u64 {
 /// Stage 22s: what a windowless engine leaves to its client. Hover text, the
 /// keys a page has no use for, full screen, and a link the user sends away.
 fn runClientShareStage(cl: *Client) void {
-    for ([_]proto.Cap{ .hover_text, .key_unused, .fullscreen, .desktop_scheme }) |cap|
+    for ([_]proto.Cap{ .hover_text, .key_unused, .fullscreen, .desktop_scheme, .site_icon }) |cap|
         if (!cl.acks(cap)) fail("stage 22s: hello_ack lacks a capability of the client's share");
     cl.navigate("data:text/html,<title>share</title><style>*{position:absolute;margin:0}</style>" ++
         "<a href='https://link.example/there' style='left:0;top:0;width:200px;height:100px'>link</a>" ++
@@ -10610,7 +10626,30 @@ fn runClientShareStage(cl: *Client) void {
         }
     }
     cl.send(proto.FindStop{ .view = view_id, .clear_selection = 1 });
-    pass("stage 22s client's share (link and tooltip text, keys the page left alone, full screen and back, the desktop's colours, a middle click, find)");
+
+    // The first icon of a page is no picture, the second one is large and
+    // comes small. A page with none to be had is answered too.
+    const no_picture = "<link rel=icon href='data:text/plain,no'>";
+    const large = "<link rel=icon href='data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%223000%22 height=%223000%22>" ++
+        "<rect width=%223000%22 height=%223000%22 fill=%22red%22/></svg>'>";
+    for ([_]struct { []const u8, u16, [4]u8 }{
+        .{ "data:text/html,<title>icon</title>" ++ no_picture ++ large, 32, .{ 0, 0, 255, 255 } },
+        .{ "data:text/html,<title>48</title><link rel=icon href='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAQUlEQVR42u3PMQ0AAAgDsEnHObPAS9KjAppM9jUBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBgasCYEx3xPRmCmkAAAAASUVORK5CYII='>", 48, .{ 0, 128, 0, 255 } },
+        .{ "data:text/html,<title>16</title><link rel=icon href='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGElEQVR42mNgYPj/nzI8asCoAaMGDBMDADKm/hANtY/hAAAAAElFTkSuQmCC'>", 16, .{ 255, 0, 0, 255 } },
+        .{ "data:text/html,<title>none</title>" ++ no_picture, 0, @splat(0) },
+    }) |page| {
+        const named = cl.favicon_seq;
+        cl.navigate(page[0]);
+        if (!cl.waitSeq(&cl.favicon_seq, named, 10_000)) fail("stage 22s: a page's icon was not reported");
+        const icons = cl.icon_seq;
+        cl.send(proto.SiteIconReq{ .view = view_id });
+        if (!cl.waitSeq(&cl.icon_seq, icons, 10_000)) fail("stage 22s: a request for a page's icon was not answered");
+        if (cl.icon_w != page[1] or cl.icon_h != page[1] or !std.mem.eql(u8, &cl.icon_mid, &page[2])) {
+            std.debug.print("smoke-web: icon {d}x{d} {any}\n", .{ cl.icon_w, cl.icon_h, cl.icon_mid });
+            fail("stage 22s: a page's icon came as something else");
+        }
+    }
+    pass("stage 22s client's share (link and tooltip text, keys the page left alone, full screen and back, the desktop's colours, a middle click, find, site icons)");
 }
 
 /// Stage 22r: the repaint fence (`frame_repaint`, capability "frame-repaint").

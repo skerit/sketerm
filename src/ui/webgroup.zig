@@ -329,6 +329,14 @@ pub const Group = struct {
         if (self.ownerWindow()) |win| win.sidebarNoteWebTitle(face);
     }
 
+    /// A page's site icon came or went.
+    pub fn noteIcon(self: *Group, face: *WebFace) void {
+        if (self.widgets_dead) return;
+        const idx = self.indexOf(face) orelse return;
+        if (self.pages.items[idx].label) |lbl| lbl.setIcon(face.icon.texture);
+        if (self.ownerWindow()) |win| win.sidebarNoteWebIcon(face);
+    }
+
     /// Snapshot every page for layout persistence, with the nesting
     /// expressed as parent INDICES into the same array (a pointer means
     /// nothing to the next process). Pages that present a view they did

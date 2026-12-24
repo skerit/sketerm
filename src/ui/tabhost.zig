@@ -47,6 +47,21 @@ pub const TabLabel = struct {
     cut: [256]u8 = undefined,
     cut_len: usize = 0,
     dirty: bool = false,
+    /// Before the title; none until one was set.
+    icon: ?*c.GtkWidget = null,
+
+    /// Show `texture` before the title, or nothing.
+    pub fn setIcon(self: *TabLabel, texture: ?*c.GdkTexture) void {
+        const image = self.icon orelse blk: {
+            if (texture == null) return;
+            const made = c.gtk_image_new().?;
+            c.gtk_box_prepend(@ptrCast(self.box), made);
+            self.icon = made;
+            break :blk made;
+        };
+        c.gtk_image_set_from_paintable(@ptrCast(image), @ptrCast(texture));
+        c.gtk_widget_set_visible(image, @intFromBool(texture != null));
+    }
 
     /// Set the shown title (kept for the dirty-marker re-render).
     pub fn setTitle(self: *TabLabel, title: []const u8) void {

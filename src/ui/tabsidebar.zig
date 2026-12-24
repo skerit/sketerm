@@ -254,6 +254,7 @@ pub const Sidebar = struct {
         item: Item,
         row: *c.GtkWidget,
         label: *c.GtkWidget,
+        icon: *c.GtkWidget,
         /// A window tab's sub-agent badge; null on a browser page row.
         agents: ?agentbadge.Badge = null,
     };
@@ -464,23 +465,13 @@ pub const Sidebar = struct {
         c.gtk_box_append(@ptrCast(box), expander);
 
         // The favicon slot, like TST's: every row leads with an icon.
-        // A window tab wears its AdwTabPage icon when one is set (a
-        // remote app's own icon, a progress state); the fallbacks are
-        // the terminal glyph and TST's default-favicon globe.
-        const icon: ?*c.GtkWidget = switch (item) {
-            .tab => |page| blk: {
-                if (c.adw_tab_page_get_icon(page)) |gi|
-                    break :blk c.gtk_image_new_from_gicon(gi);
-                break :blk c.gtk_image_new_from_icon_name("sketerm-terminal-symbolic");
-            },
-            .page => c.gtk_image_new_from_icon_name("web-browser-symbolic"),
-        };
-        if (icon) |ic| {
-            c.gtk_image_set_pixel_size(@ptrCast(ic), 16);
-            c.gtk_widget_set_valign(ic, c.GTK_ALIGN_CENTER);
-            c.gtk_widget_add_css_class(ic, "sketerm-tst-icon");
-            c.gtk_box_append(@ptrCast(box), ic);
-        }
+        const icon = c.gtk_image_new().?;
+        setIcon(icon, item);
+        c.gtk_image_set_pixel_size(@ptrCast(icon), 16);
+        c.gtk_widget_set_valign(icon, c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_margin_end(icon, 3);
+        c.gtk_widget_add_css_class(icon, "sketerm-tst-icon");
+        c.gtk_box_append(@ptrCast(box), icon);
 
         // Container dot. A page's identity has to be visible where the
         // pages are listed — the window tab's accent says nothing about
@@ -542,6 +533,7 @@ pub const Sidebar = struct {
             .item = item,
             .row = row,
             .label = label,
+            .icon = icon,
             .agents = agents,
         };
         self.retain();
@@ -601,7 +593,27 @@ pub const Sidebar = struct {
             return;
         };
         self.retain();
+        // Borrows the context the next one owns.
+        _ = c.g_signal_connect_data(@ptrCast(page), "notify::icon", @ptrCast(&onIcon), @ptrCast(ctx), null, c.G_CONNECT_DEFAULT);
         _ = c.g_signal_connect_data(@ptrCast(page), "notify::title", @ptrCast(&onTitle), @ptrCast(ctx), @ptrCast(&freeTitleCtx), c.G_CONNECT_DEFAULT);
+    }
+
+    /// A window tab wears its AdwTabPage icon (its colour, the site of its
+    /// page), else the terminal glyph; a page its site's, else TST's globe.
+    fn setIcon(image: *c.GtkWidget, item: Item) void {
+        const icon: ?*c.GIcon = switch (item) {
+            .tab => |page| c.adw_tab_page_get_icon(page),
+            .page => |face| @ptrCast(@alignCast(face.icon.texture)),
+        };
+        if (icon) |gi| return c.gtk_image_set_from_gicon(@ptrCast(image), gi);
+        c.gtk_image_set_from_icon_name(@ptrCast(image), switch (item) {
+            .tab => "sketerm-terminal-symbolic",
+            .page => "web-browser-symbolic",
+        });
+    }
+
+    pub fn noteIcon(self: *Sidebar, item: Item) void {
+        for (self.rows.items) |r| if (r.active and r.item.eql(item)) return setIcon(r.icon, item);
     }
 
     fn setLabel(r: *Row) void {
@@ -773,6 +785,11 @@ pub const Sidebar = struct {
             return;
         }
         self.refreshSelection();
+    }
+
+    fn onIcon(page: *c.AdwTabPage, _: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+        const self = cast.userData(TitleCtx, user).sidebar;
+        if (self.win != null) self.noteIcon(.{ .tab = page });
     }
 
     fn onTitle(page: *c.AdwTabPage, _: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {

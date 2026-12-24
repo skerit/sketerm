@@ -198,6 +198,7 @@ const unconditional_caps = [_]proto.Cap{
     .desktop_scheme,
     .hover_text,
     .key_unused,
+    .site_icon,
 };
 
 /// Test-only negotiation seam: an environment switch that withholds one
@@ -1136,6 +1137,7 @@ pub const Server = struct {
             .fedcm_decision => self.host.fedcmDecision(try self.dec(cn, proto.FedcmDecision, frame.payload)),
             .navigate => self.host.navigate(try self.dec(cn, proto.Navigate, frame.payload)),
             .nav_action => self.host.navAction(try self.dec(cn, proto.NavAction, frame.payload)),
+            .site_icon_req => self.host.siteIcon(try self.dec(cn, proto.SiteIconReq, frame.payload)),
             .find => self.host.findInPage(try self.dec(cn, proto.Find, frame.payload)),
             .find_stop => self.host.findStop(try self.dec(cn, proto.FindStop, frame.payload)),
             .set_zoom => self.host.setZoom(try self.dec(cn, proto.SetZoom, frame.payload)),

@@ -558,6 +558,9 @@ pub const CAP_HOVER_TEXT = "hover-text";
 /// page made nothing of it, so that a page's own Ctrl+F goes before the
 /// browser's.
 pub const CAP_KEY_UNUSED = "key-unused";
+/// `site_icon_req` is answered with the picture of the icon a page named
+/// (`ev_favicon`), as pixels.
+pub const CAP_SITE_ICON = "site-icon";
 pub const MAX_VIEW_FPS: u16 = 240;
 pub const DEFAULT_HEADLESS_FPS: u16 = 60;
 
@@ -654,6 +657,7 @@ pub const Cap = enum {
     desktop_scheme,
     hover_text,
     key_unused,
+    site_icon,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -848,9 +852,11 @@ pub const Tag = enum(u8) {
     input_drag = 0x28,
     fullscreen_exit = 0x1B,
     desktop_scheme = 0x1C,
+    site_icon_req = 0x1D,
     ev_fullscreen = 0x4C,
     ev_hover_text = 0x4D,
     ev_key_unused = 0x4E,
+    ev_site_icon = 0x4F,
     ev_clipboard_text = 0x27,
     frame_buffer = 0x30,
     frame_damage = 0x31,
@@ -2098,11 +2104,37 @@ pub const EvTitle = struct {
     title: []const u8,
 };
 
+/// A document named its icon, or a script changed it.
 pub const EvFavicon = struct {
     pub const tag: Tag = .ev_favicon;
     view: u32,
     url: []const u8,
 };
+
+/// Fetch that icon, as the page would. Answered by one `ev_site_icon`, or by
+/// none when the page names another one or goes before it is there.
+pub const SiteIconReq = struct {
+    pub const tag: Tag = .site_icon_req;
+    view: u32,
+};
+
+/// The icon as premultiplied BGRA rows without a gap, or nothing (0 by 0)
+/// when there is none to be had.
+pub const EvSiteIcon = struct {
+    pub const tag: Tag = .ev_site_icon;
+    view: u32,
+    w: u16,
+    h: u16,
+    pixels: []const u8,
+
+    /// The size and the rows agree, and it is no larger than was agreed on.
+    pub fn valid(self: EvSiteIcon) bool {
+        if (self.w == 0 or self.h == 0 or self.w > SITE_ICON_PX or self.h > SITE_ICON_PX) return false;
+        return self.pixels.len == @as(usize, self.w) * self.h * 4;
+    }
+};
+/// No larger one is sent, or taken.
+pub const SITE_ICON_PX = 64;
 
 pub const EvNavState = struct {
     pub const tag: Tag = .ev_nav_state;
@@ -6335,6 +6367,13 @@ test "round-trip: scalar and string frames" {
     try roundTrip(DesktopScheme, .{ .dark = 1 });
     try roundTrip(EvHoverText, .{ .view = 7, .kind = hover_link, .text = "https://x/ê" });
     try roundTrip(EvKeyUnused, .{ .view = 7, .keyval = 'f', .mods = mod_ctrl });
+    try roundTrip(SiteIconReq, .{ .view = 7 });
+    try roundTrip(EvSiteIcon, .{ .view = 7, .w = 1, .h = 2, .pixels = "abcdefgh" });
+    try std.testing.expect((EvSiteIcon{ .view = 7, .w = 1, .h = 2, .pixels = "abcdefgh" }).valid());
+    try std.testing.expect(!(EvSiteIcon{ .view = 7, .w = 2, .h = 2, .pixels = "abcdefgh" }).valid());
+    try std.testing.expect(!(EvSiteIcon{ .view = 7, .w = 0, .h = 0, .pixels = "" }).valid());
+    const wide: [(SITE_ICON_PX + 1) * 4]u8 = @splat(0);
+    try std.testing.expect(!(EvSiteIcon{ .view = 7, .w = SITE_ICON_PX + 1, .h = 1, .pixels = &wide }).valid());
     try roundTrip(InputKey, .{ .view = 7, .kind = 0, .keyval = 'f', .keycode = 41, .mods = mod_ctrl, .text = "", .ask = 1 });
     try roundTrip(EvPagePopup, .{
         .owner_view = 7,

@@ -68,6 +68,7 @@ const devtools_session = @import("cefhost/devtools_session.zig");
 const host_perf = @import("cefhost/perf.zig");
 const host_repaint = @import("cefhost/repaint.zig");
 const host_find = @import("cefhost/find.zig");
+const host_icon = @import("cefhost/siteicon.zig");
 const SpinLock = @import("../util/spinlock.zig").SpinLock;
 const builtin = @import("builtin");
 const cef = @import("cef");
@@ -619,6 +620,7 @@ pub const View = struct {
     /// `on_text_selection_changed` push.
     sel_text: []u8 = &.{},
     finding: host_find.State = .{},
+    icon: host_icon.State = .{},
 
     /// A popup the ENGINE opened for `opener_view`, keeping the
     /// `window.opener` relationship the client could never recreate by
@@ -3084,6 +3086,7 @@ pub const Host = struct {
         if (v.title.len != 0) self.gpa.free(v.title);
         if (v.sel_text.len != 0) self.gpa.free(v.sel_text);
         v.finding.deinit(self.gpa);
+        v.icon.deinit(self.gpa);
         v.cursor.deinit(self.gpa);
         v.pending.deinit(self.gpa);
         for (v.exec_at_start.items) |js| self.gpa.free(js);
@@ -3709,6 +3712,7 @@ pub const Host = struct {
     /// find API; results come back through `onFindResult`.
     pub const findInPage = host_find.findInPage;
     pub const findStop = host_find.findStop;
+    pub const siteIcon = host_icon.request;
 
     /// `set_zoom` (capability "zoom"): remember the user level and push
     /// the combined zoom (see `applyZoom` for why the DPR rides along).
@@ -8616,13 +8620,7 @@ fn onFaviconChange(
     const host = g_host orelse return;
     const v = viewOf(browser) orelse return;
     if (v.webext_bg) return;
-    if (cef.cef_string_list_size(icon_urls) == 0) return;
-    var first = std.mem.zeroes(cef.cef_string_t);
-    defer cef.cef_string_utf16_clear(&first);
-    if (cef.cef_string_list_value(icon_urls, 0, &first) != 1) return;
-    var s = Utf8.init(&first);
-    defer s.free();
-    host.post(proto.EvFavicon{ .view = v.id, .url = s.slice() });
+    host_icon.named(host, v, icon_urls);
 }
 
 fn onConsoleMessage(
@@ -9072,6 +9070,7 @@ fn onLoadStart(
     if (main) {
         v.exec_nav_pending = false;
         v.finding.asked = false;
+        v.icon.deinit(host.gpa);
         host.flushExecAtStart(v, f);
         host_perf.onMainLoadStart(host, v);
         host_fedcm.onMainLoadStart(host, v);

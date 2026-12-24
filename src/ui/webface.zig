@@ -221,6 +221,7 @@ const wf_print = @import("webface/print.zig");
 const wf_upload = @import("webface/upload.zig");
 const wf_pw = @import("webface/password.zig");
 const wf_page = @import("webface/pageview.zig");
+const wf_icon = @import("webface/siteicon.zig");
 const wf_auto = @import("webface/automation.zig");
 const wf_site = @import("webface/siteinfo.zig");
 const wf_hints = @import("webface/hints.zig");
@@ -1138,6 +1139,7 @@ pub const WebFace = struct {
     find_sent: u64 = 0,
     /// The first match of a new search has still to be gone to.
     find_first: bool = false,
+    icon: wf_icon.State = .{},
 
     /// Mirrored AX tree + its AT-SPI projection (see the accessibility
     /// section below). Both heap-allocated and owned; null until the
@@ -1888,6 +1890,7 @@ pub const WebFace = struct {
         self.stopLatProbe();
         self.stopDiscardTimer();
         self.stopDlTimer();
+        self.icon.sever();
         self.dropUploadJob();
         // The a11y bus watch carries this face as user-data too.
         self.axTeardown();
@@ -1985,6 +1988,7 @@ pub const WebFace = struct {
         }
         self.stopDiscardTimer();
         self.stopDlTimer();
+        self.icon.deinit();
         self.dropUploadJob();
         // The helper cancels this view's engine-side downloads when the
         // ViewDestroy above lands; a handed-off upload is the durable
@@ -3166,6 +3170,8 @@ pub const WebFace = struct {
     pub const onUploadStaged = wf_upload.onUploadStaged;
     pub const dropUploadJob = wf_upload.dropUploadJob;
     pub const onDamage = wf_frames.onDamage;
+    pub const onSiteIconNamed = wf_icon.onNamed;
+    pub const onSiteIcon = wf_icon.onPicture;
     pub fn onTitle(self: *WebFace, title: []const u8) void {
         if (self.title) |t| self.allocator.free(t);
         self.title = self.allocator.dupe(u8, title) catch null;
@@ -3200,15 +3206,17 @@ pub const WebFace = struct {
         return cur == self;
     }
 
-    /// The pane's inner titlebar wears the page title too, but only
+    /// The pane's inner titlebar wears the page title too, and its tab the
+    /// icon, but only
     /// while THIS face is the one showing -- a background face must
     /// not overwrite the visible face's title.
-    fn applyPaneFaceTitle(self: *WebFace) void {
+    pub fn applyPaneFaceTitle(self: *WebFace) void {
         const pane = self.pane orelse return;
         if (!pane.webFaceVisible()) return;
         if (!self.isActivePage()) return;
         var buf: [512]u8 = undefined;
         pane.setFaceTitle(self.windowTitle(&buf));
+        pane.setFaceIcon(self.icon.texture);
     }
 
     /// The pane's tab wears the page title while a web face is on it.
@@ -3333,6 +3341,7 @@ pub const WebFace = struct {
             self.cancelHints();
             self.invalidateReaderGuards();
             self.crashed = false;
+            wf_icon.onDocument(self, ev.url);
             self.clearStatus();
             // A navigation the page started itself (a link the reader
             // did not send, a redirect, a form) also invalidates the

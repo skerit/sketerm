@@ -17,6 +17,7 @@ const Window = winmod.Window;
 const tabPageForPane = winmod.tabPageForPane;
 const showToast = winmod.showToast;
 const tab_effects = @import("tab_effects.zig");
+const tabchrome = @import("tabchrome.zig");
 const remotectl = @import("remotectl.zig");
 const titlefmt = @import("../util/titlefmt.zig");
 const strz = @import("../util/strz.zig");
@@ -445,6 +446,8 @@ pub fn onTermTitleChanged(ctx: ?*anyopaque, pane: *Pane, _: []const u8) void {
     // `screen.last_title`, which the Screen has already stored by the
     // time this fires, so both paths agree on one source.
     titleFactChanged(self, pane, .title);
+    if (self.destroying) return;
+    if (tabPageForPane(self, pane)) |page| tabchrome.setTabFaceIcon(page, pane.shownFaceIcon());
 }
 
 /// Wired from `Pane.sinks.on_program`.

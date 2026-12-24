@@ -222,6 +222,7 @@ comptime {
     _ = @import("ui/tree.zig");
     _ = @import("ui/splitratio.zig");
     _ = @import("ui/tabbar.zig");
+    _ = @import("ui/tabchrome.zig");
     _ = @import("ui/tabsidebar.zig");
     _ = @import("ui/tabforest.zig");
     _ = @import("ui/debounce.zig");

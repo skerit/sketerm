@@ -3591,6 +3591,7 @@ pub const Window = struct {
     pub const sidebarRefresh = wintabforest.sidebarRefresh;
     pub const sidebarRefreshSelection = wintabforest.sidebarRefreshSelection;
     pub const sidebarNoteWebTitle = wintabforest.sidebarNoteWebTitle;
+    pub const sidebarNoteWebIcon = wintabforest.sidebarNoteWebIcon;
     pub const newTabInBrowser = wintabforest.newTabInBrowser;
     pub const collapseCurrentTab = wintabforest.collapseCurrentTab;
     pub const tabTreeStep = wintabforest.tabTreeStep;

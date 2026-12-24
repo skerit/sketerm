@@ -272,6 +272,8 @@ pub const Pane = struct {
     /// a face covers the terminal; the OSC/manual title returns when
     /// the terminal face shows again. Owned; freed in deinit.
     face_title: ?[]u8 = null,
+    /// What its tab shows beside it; ours to unref.
+    face_icon: ?*c.GdkTexture = null,
 
     /// The saved session this pane is the local stand-in for, until a
     /// reattach replaces the pane. A layout save writes it back, or a
@@ -833,6 +835,7 @@ pub const Pane = struct {
         if (self.menu_link_uri) |uri| self.allocator.free(uri);
         if (self.titlebar_text) |t| self.allocator.free(t);
         if (self.face_title) |t| self.allocator.free(t);
+        self.dropFaceIcon();
         self.setUnrestoredMux("", "", "");
         self.freeSpawnArgv();
         self.allocator.destroy(self);
@@ -1518,11 +1521,25 @@ pub const Pane = struct {
         self.notifyTitleFact();
     }
 
-    /// Drop the face-provided title; the OSC/manual title returns.
+    /// The icon that goes with the face title: of the site a page is at.
+    pub fn setFaceIcon(self: *Pane, icon: ?*c.GdkTexture) void {
+        if (self.face_icon == icon) return;
+        self.dropFaceIcon();
+        if (icon) |t| self.face_icon = @ptrCast(c.g_object_ref(t));
+        self.notifyTitleFact();
+    }
+
+    fn dropFaceIcon(self: *Pane) void {
+        if (self.face_icon) |old| c.g_object_unref(old);
+        self.face_icon = null;
+    }
+
+    /// Drop the face-provided title and icon; the OSC/manual title returns.
     pub fn clearFaceTitle(self: *Pane) void {
-        const old = self.face_title orelse return;
-        self.allocator.free(old);
+        if (self.face_title == null and self.face_icon == null) return;
+        if (self.face_title) |old| self.allocator.free(old);
         self.face_title = null;
+        self.dropFaceIcon();
         self.refreshTitlebarLabel();
         self.notifyTitleFact();
     }
@@ -1536,6 +1553,10 @@ pub const Pane = struct {
         if (self.title_locked) return null;
         const ft = self.face_title orelse return null;
         return if (self.faceCoversTerminal()) ft else null;
+    }
+
+    pub fn shownFaceIcon(self: *Pane) ?*c.GdkTexture {
+        return if (self.faceCoversTerminal()) self.face_icon else null;
     }
 
     /// The `{{ TITLE }}` fact moved (face raised, lowered or retitled):
