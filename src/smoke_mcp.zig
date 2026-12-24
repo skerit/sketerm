@@ -5657,6 +5657,12 @@ fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const 
     const conflict = capSc(arena, m.callTool("web_stream", "{}"), "second stream conflict", true);
     if (!std.mem.eql(u8, conflict.get("error").?.object.get("code").?.string, "conflict")) fail("second stream was not refused as conflict");
 
+    // The screenshot above made the engine redraw the whole page. With WebGL
+    // the repaint check took that frame; without, it is still on its way.
+    while (rig.next(300)) |tag| if (tag == .frame_end) {
+        _ = rig.damage.takeBounds();
+        rig.ack();
+    };
     const baseline = allocator.dupe(u8, rig.pixels) catch fail("stream baseline");
     defer allocator.free(baseline);
     streamPaint(&m, "#ff0000");

@@ -12453,13 +12453,19 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (cl.fd < 0) fail("stage 20 idle: an old client's frame_request cost it the connection");
         // Left alone, the helper's own loop sleeps until the engine or a
         // client has something for it, instead of looking 200 times a second.
+        // It looks that often for a moment after each thing the engine does,
+        // and a busy machine spreads those out: one quiet stretch of three
+        // is enough, a loop that never sleeps has none.
         if (builtin.os.tag == .linux) {
             _ = cl.drive(500, 0);
-            const before = sleeps(g_pid);
-            const rest = cl.drive(3000, 0);
-            const turns = sleeps(g_pid) - before;
-            std.debug.print("smoke-web: MEASURED still page left alone: the helper woke {d} times in {d} ms\n", .{ turns, rest.ms });
-            if (before == 0 or turns > 150) fail("stage 20 idle: the helper keeps waking for a page that does nothing");
+            const slept = for (0..3) |_| {
+                const before = sleeps(g_pid);
+                const rest = cl.drive(3000, 0);
+                const turns = sleeps(g_pid) - before;
+                std.debug.print("smoke-web: MEASURED still page left alone: the helper woke {d} times in {d} ms\n", .{ turns, rest.ms });
+                if (before != 0 and turns <= 150) break true;
+            } else false;
+            if (!slept) fail("stage 20 idle: the helper keeps waking for a page that does nothing");
         }
     }
     pass("stage 20 idle page (zero paints, an old client's frame_requests ignored, the helper asleep)");
