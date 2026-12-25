@@ -24641,3 +24641,30 @@ is `zig fmt`-clean under 0.16.
   from `web_input` alike. It read 0 on every move between a down and its up, so what is carried by
   pointer events (sliders, maps, sortable lists) let go at the first move. The buttons travel as
   `mod_button_*` in the modifiers. Found by an assistant that could try no drag.
+
+## 2026-12-25: closing windows, leaks, and tests that do not wait
+
+- A dying window stops its timers with its widgets. The one-second timer that acknowledges a tab ran
+  until `Window.deinit`, but the tab view is destroyed before that: closing a window about a second
+  after opening or switching a tab could call into a dead view. The config watcher, remote control,
+  toasts and app sessions had the same gap. All end in, or ask, `Window.beginDestroy` now.
+- Nothing new opens in a window that is going away: a panel an assistant asks for is refused at
+  once, and a second start of sketerm in the moment of quitting is told to start again.
+- An incognito tab's identity goes with its last page. Its cookies and cache stayed in the engine
+  until the browser ended, one to four MB per closed tab.
+- Load Unpacked and Load Extension File in Browser Extensions ended the browser: each row was its
+  own activatable widget. WEB_MANAGERS clicks both now (`src/smoke/extrows.zig`).
+- Asking for a page right after one that failed answers for the right page. The engine's error page
+  has an end of its own, up to a second later, and that settled the next `web_navigate` as "pending"
+  on the old page. The helper no longer tells that end, and a failed load no longer moves the view's
+  address there and back.
+- `app_drag` lets go when the target has answered. It waited eight seconds on every drag inside an
+  app, because the answer comes on an object a viewer does not know.
+- The window rig takes 390 s instead of 583, and the unit tests 89 s instead of 119. Nearly all of
+  it was waiting for nothing: waits a blinking caret kept alive, windows ten parts never used,
+  shaders compiled again by each part. `zig build test check-core` is enough before landing.
+- smoke-e2e asks its windows to end instead of killing them, so a leak or a crash at the end shows,
+  and a GLib critical is fatal in every program it starts.
+- First coverage numbers of `src/ui` and `src/render`: 16.5% of the lines by the unit tests, 59%
+  with the window rig, 66% with the small window rigs and smoke-mcp. The largest holes are copies
+  between computers, large pastes, windows of forwarded apps, and the Open With and shader dialogs.
