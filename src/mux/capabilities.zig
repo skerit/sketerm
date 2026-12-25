@@ -203,6 +203,15 @@ pub const Flag = enum {
     /// with the new `self`, then the address's mail. Absent = such a server
     /// keeps its anon address until it reconnects.
     peer_name_handover,
+    /// The broker never throws a message away while its session can still
+    /// get it. When its time (`peer_mail_ttl_hours`) is up, a live session
+    /// that can be pushed to is woken with it: it is pushed again without
+    /// `quiet` (under a new id to a client that did not register
+    /// `wakes_held`). With nobody to wake, its sender hears `expired` with
+    /// `kept`, and it stays `peermail.LATE_KEEP_MS` longer as slow mail.
+    /// Absent = it is dropped, its sender hears `expired`, and its
+    /// recipient reads the id under `expired_while_away`.
+    peer_late_mail,
     /// Preview jobs honor `bound` (the longest side the client will
     /// show, `imagepolicy.jobBound`) and the `jpeg` transport codec,
     /// rendering an image preview straight from the source at that size

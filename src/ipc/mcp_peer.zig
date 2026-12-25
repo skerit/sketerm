@@ -11,10 +11,11 @@
 //! the next registration answer, before the mail the broker redelivers.
 //! The text is `agentpush.composePeer`'s, whichever route carries it.
 //!
-//! Slow mail (`quiet` items, judged by the daemon's `peerwake`) never
-//! takes a push route: it waits for the session's next turn, whose
-//! `UserPromptSubmit` hook takes it (`slowText`, through the waiter
-//! socket) as context of that turn, or for `peer_read`.
+//! Slow mail (`quiet` items, judged by the daemon's `peerwake`) causes no
+//! push: it waits for the session's next turn, whose `UserPromptSubmit`
+//! hook takes it (`slowText`, through the waiter socket) as context of
+//! that turn, for `peer_read`, or for a push that something else causes.
+//! The daemon ends the wait: it sends a held message again as a wake.
 
 const std = @import("std");
 const reflect = @import("../util/reflect.zig");
@@ -153,13 +154,31 @@ pub const Held = struct {
         };
     }
 
-    /// Slow mail: never pushed, handed with the next turn or by `peer_read`.
+    /// Slow mail: no reason for a push. A notice about mail that is gone
+    /// never is one: it says less than a wake costs.
     pub fn quiet(self: *const Held) bool {
         return switch (self.item) {
             .message => |m| m.quiet,
             .event => |e| e.quiet,
-            .expired_away => false,
+            .expired_away => true,
         };
+    }
+
+    /// The item as it reads now: held mail is as old as it is when it is
+    /// handed, not when it arrived.
+    fn shown(self: *const Held) PeerItem {
+        var item = self.item;
+        if (item == .message and item.message.sent_ms > 0) item.message.age_ms = @max(item.message.age_ms, clock.wallMs() - item.message.sent_ms);
+        return item;
+    }
+
+    /// Take the daemon's newer copy of this item; out of memory keeps the old one.
+    fn renew(self: *Held, gpa: std.mem.Allocator, item: PeerItem) void {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        const copy = dupeItem(arena.allocator(), item) catch return arena.deinit();
+        self.arena.deinit();
+        self.arena = arena;
+        self.item = copy;
     }
 };
 
@@ -231,13 +250,17 @@ pub const Mailbox = struct {
         self.history.deinit(self.allocator);
     }
 
-    /// Take one received item; a known id is not taken again.
+    /// Take one received item; a known id is not taken again, but one that
+    /// waits as slow mail stops being that when the daemon says so.
     pub fn add(self: *Mailbox, item: PeerItem) !Added {
         self.trim();
         const k = std.meta.activeTag(item);
         const item_id = idOf(item);
         const to = eventTo(item);
-        for (self.pending.items) |h| if (h.matches(k, item_id, to)) return .pending_already;
+        for (self.pending.items) |h| if (h.matches(k, item_id, to)) {
+            if (k == .message and h.quiet() and !item.message.quiet) h.renew(self.allocator, item);
+            return .pending_already;
+        };
         for (self.history.items) |h| if (h.matches(k, item_id, to)) return .handed_already;
         const h = try Held.create(self.allocator, self.next_seq, item);
         errdefer h.destroy(self.allocator);
@@ -246,7 +269,19 @@ pub const Mailbox = struct {
         return .added;
     }
 
-    /// The oldest pending item a push route may take (slow mail never).
+    /// The message `id` waits here, or was handed: a daemon that says it
+    /// expired unread is wrong. One that waits stops being slow mail, since
+    /// that daemon keeps it no longer.
+    fn holds(self: *Mailbox, id: []const u8) bool {
+        for (self.pending.items) |h| if (h.matches(.message, id, "")) {
+            h.item.message.quiet = false;
+            return true;
+        };
+        for (self.history.items) |h| if (h.matches(.message, id, "")) return true;
+        return false;
+    }
+
+    /// The oldest pending item worth a push (slow mail never is).
     pub fn firstWakeable(self: *const Mailbox) ?usize {
         for (self.pending.items, 0..) |h, i| if (!h.quiet()) return i;
         return null;
@@ -579,6 +614,7 @@ fn register() void {
         .subject = if (sends_subject) link.pending_subject else null,
         // This server holds quiet items for the next turn (`takeSlowText`).
         .slow_mail = true,
+        .wakes_held = true,
         .alias = ask,
         .alias_explicit = link.alias_explicit and ask != null,
         .armed = arm,
@@ -812,6 +848,7 @@ fn take(push: peerclient.Push) void {
 /// Take one item the broker sent; one handed already (its ack was lost)
 /// is acked again instead of shown twice.
 fn receive(m: *Mailbox, item: PeerItem) void {
+    if (item == .expired_away and m.holds(item.expired_away.id)) return ack(&.{item.expired_away.id});
     const added = m.add(item) catch return;
     if (added == .handed_already) ack(&.{idOf(item)});
 }
@@ -854,9 +891,9 @@ fn sendUnsent() void {
     link.acks_unsent.clearRetainingCapacity();
 }
 
-/// Hand every wakeable pending item to the channel or the followers as ONE
-/// push once due (`Mailbox.pushDueIn`), and ack what it took; slow mail
-/// stays pending.
+/// Once a pending item is due a push (`Mailbox.pushDueIn`), hand ALL of them
+/// to the channel or the followers as ONE, and ack what it took: slow mail
+/// goes along, since that turn starts anyway.
 fn flush(now: i64) void {
     const m = if (link.mailbox) |*mm| mm else return;
     if (!mcp_agent_waiter.looseRouteReady()) return;
@@ -864,14 +901,14 @@ fn flush(now: i64) void {
     var arena_state = std.heap.ArenaAllocator.init(link.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var items: std.ArrayList(PeerItem) = .empty;
-    var seqs: std.ArrayList(u64) = .empty;
-    for (m.pending.items) |h| if (!h.quiet()) {
-        items.append(arena, h.item) catch return;
-        seqs.append(arena, h.seq) catch return;
-    };
-    const hand = m.prepareHand(arena, seqs.items) catch return;
-    const p = agentpush.composePeers(arena, items.items) catch return;
+    const items = arena.alloc(PeerItem, m.pending.items.len) catch return;
+    const seqs = arena.alloc(u64, items.len) catch return;
+    for (m.pending.items, items, seqs) |h, *item, *seq| {
+        item.* = h.shown();
+        seq.* = h.seq;
+    }
+    const hand = m.prepareHand(arena, seqs) catch return;
+    const p = agentpush.composePeers(arena, items) catch return;
     if (!mcp_agent_waiter.pushLoose(arena, p)) return;
     m.commitHand(hand);
     ack(hand.ids);
@@ -900,7 +937,7 @@ pub fn slowText(arena: std.mem.Allocator) ?Slow {
     aw.writer.writeAll(SLOW_HEADER) catch return null;
     const seqs = arena.alloc(u64, got.len) catch return null;
     for (got, seqs) |h, *s| {
-        const p = agentpush.composePeer(arena, h.item) catch return null;
+        const p = agentpush.composePeer(arena, h.shown()) catch return null;
         aw.writer.print("\n\n{s}", .{p.content}) catch return null;
         s.* = h.seq;
     }
@@ -1128,9 +1165,10 @@ fn peerRead(arena: std.mem.Allocator, args: std.json.Value) ![]const u8 {
     if (why) |w| try res.textf("peers unavailable now ({s}): {s}", .{ @tagName(w), w.describe() });
     for (got, items) |g, *o| {
         const h = g.held;
-        const pushed = try agentpush.composePeer(arena, h.item);
+        const item = h.shown();
+        const pushed = try agentpush.composePeer(arena, item);
         o.* = .{ .seq = h.seq, .kind = @tagName(h.kind()), .id = try arena.dupe(u8, h.id()), .content = pushed.content, .earlier = if (g.earlier) true else null, .slow = if (h.quiet()) true else null };
-        switch (h.item) {
+        switch (item) {
             .message => |msg| {
                 o.from = try arena.dupe(u8, msg.from.address);
                 o.from_alias = if (msg.from.alias.len > 0) try arena.dupe(u8, msg.from.alias) else null;
@@ -1215,6 +1253,9 @@ pub const CapFact = struct {
     /// When the server holding the address this one asked for leaves, the
     /// daemon moves this one onto it (welcome `peer_name_handover`).
     handover: bool,
+    /// Slow mail nobody read in its time wakes this session with its text,
+    /// or is kept for its next life (welcome `peer_late_mail`).
+    late_mail: bool,
 };
 
 /// `capabilities.peers`.
@@ -1240,6 +1281,7 @@ pub fn capability() CapFact {
         .pushed = armed() orelse false,
         .dedup = if (link.peer) |*p| link.status == .up and p.conn.caps.peer_send_dedup else false,
         .handover = if (link.peer) |*p| link.status == .up and p.conn.caps.peer_name_handover else false,
+        .late_mail = if (link.peer) |*p| link.status == .up and p.conn.caps.peer_late_mail else false,
     };
 }
 
@@ -1394,7 +1436,88 @@ test "a held item owns every string: nothing aliases the push it was taken from"
     try t.expectEqualStrings("Ss", x.from);
 }
 
-test "slow mail is never pushed; the next turn's hook or peer_read hands it, once, whichever comes first" {
+/// A channel that keeps what is pushed into it.
+const FakeChannel = struct {
+    var got: std.ArrayList([]u8) = .empty;
+    saved: @TypeOf(.{ mcp_agent.state.push, mcp_agent.state.push_live, mcp_agent.state.push_sink }),
+
+    fn open() FakeChannel {
+        const self: FakeChannel = .{ .saved = .{ mcp_agent.state.push, mcp_agent.state.push_live, mcp_agent.state.push_sink } };
+        mcp_agent.state.push = .channel;
+        mcp_agent.state.push_live = true;
+        mcp_agent.state.push_sink = keep;
+        return self;
+    }
+
+    fn keep(line: []const u8) void {
+        got.append(t.allocator, t.allocator.dupe(u8, line) catch return) catch {};
+    }
+
+    fn close(self: FakeChannel) void {
+        mcp_agent.state.push, mcp_agent.state.push_live, mcp_agent.state.push_sink = self.saved;
+        for (got.items) |line| t.allocator.free(line);
+        got.clearAndFree(t.allocator);
+    }
+};
+
+test "late mail: a held message that comes again as a wake is pushed at once, with its text and age, and what waits goes along" {
+    const saved = link;
+    defer link = saved;
+    link = .{ .allocator = t.allocator, .configured = true, .status = .down, .mailbox = Mailbox.init(t.allocator) };
+    defer shutdown();
+    const channel = FakeChannel.open();
+    defer channel.close();
+    const m = &link.mailbox.?;
+    const sent = clock.wallMs() - 6 * 3_600_000;
+    // 1. Two held messages: no push, however long they wait.
+    receive(m, .{ .message = .{ .id = "m-1", .from = .{ .address = "zenit" }, .text = "the build is green", .sent_ms = sent, .quiet = true } });
+    receive(m, .{ .message = .{ .id = "m-2", .from = .{ .address = "zenit" }, .text = "second", .sent_ms = sent + 1, .quiet = true } });
+    const later = clock.nowMs() + 6 * 3_600_000;
+    try t.expectEqual(@as(?i64, null), m.pushDueIn(later, false));
+    flush(later);
+    try t.expectEqual(@as(usize, 0), FakeChannel.got.items.len);
+    // 2. The daemon says the first one's time is up: one push with both texts.
+    receive(m, .{ .message = .{ .id = "m-1", .from = .{ .address = "zenit" }, .text = "the build is green", .sent_ms = sent } });
+    flush(later);
+    try t.expectEqual(@as(usize, 1), FakeChannel.got.items.len);
+    for ([_][]const u8{ "the build is green", "second", "sent 6 h ago" }) |want| try t.expect(std.mem.indexOf(u8, FakeChannel.got.items[0], want) != null);
+    // 3. Both are handed: nothing is left for the hook or peer_read, and a
+    // redelivery is only acked again.
+    try t.expectEqual(@as(usize, 0), m.pending.items.len);
+    try t.expectEqual(@as(usize, 2), link.acks_unsent.items.len);
+    receive(m, .{ .message = .{ .id = "m-2", .text = "second" } });
+    try t.expectEqual(@as(usize, 0), m.pending.items.len);
+    try t.expectEqual(@as(usize, 3), link.acks_unsent.items.len);
+}
+
+test "late mail: an older daemon's word that a held message expired wakes the session with the message, never with the notice" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const saved = link;
+    defer link = saved;
+    link = .{ .allocator = t.allocator, .configured = true, .status = .down, .mailbox = Mailbox.init(t.allocator) };
+    defer shutdown();
+    const channel = FakeChannel.open();
+    defer channel.close();
+    const m = &link.mailbox.?;
+    const now = clock.nowMs() + PUSH_DELAY_MS;
+    receive(m, .{ .message = .{ .id = "m-1", .from = .{ .address = "zenit" }, .text = "the build is green", .quiet = true } });
+    receive(m, .{ .expired_away = .{ .id = "m-1", .from = "zenit", .sent_ms = 1, .expired_ms = 2 } });
+    flush(now);
+    try t.expectEqual(@as(usize, 1), FakeChannel.got.items.len);
+    try t.expect(std.mem.indexOf(u8, FakeChannel.got.items[0], "the build is green") != null);
+    try t.expect(std.mem.indexOf(u8, FakeChannel.got.items[0], "expired") == null);
+    // Handed already (its ack was lost): the notice is wrong, nothing is said.
+    receive(m, .{ .expired_away = .{ .id = "m-1", .from = "zenit", .sent_ms = 1, .expired_ms = 2 } });
+    // One this server never had: true, and told with the next turn.
+    receive(m, .{ .expired_away = .{ .id = "m-2", .from = "zenit", .sent_ms = 1, .expired_ms = 2 } });
+    flush(now);
+    try t.expectEqual(@as(usize, 1), FakeChannel.got.items.len);
+    const turn = slowText(arena_state.allocator()) orelse return error.TestUnexpectedResult;
+    try t.expect(std.mem.indexOf(u8, turn.text, "m-2") != null and std.mem.indexOf(u8, turn.text, "m-1") == null);
+}
+
+test "slow mail causes no push; the next turn's hook or peer_read hands it, once, whichever comes first" {
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();

@@ -1,9 +1,10 @@
 //! The wake rules of peer messaging: whether a message may WAKE its
 //! recipient (be pushed so the session starts a turn) or becomes slow
-//! mail, handed to the session with its next turn. The one home of the
-//! thresholds; `peermail.Store` asks `judge` for every message to a live
-//! recipient of this host, so the rule is applied where the recipient's
-//! presence is known, also for mail a federation link relayed here.
+//! mail, handed to the session with its next turn, or as a wake once its
+//! time is up (`peermail.Store.dueOf`). The one home of the thresholds;
+//! `peermail.Store` asks `judge` for every message to a live recipient of
+//! this host, so the rule is applied where the recipient's presence is
+//! known, also for mail a federation link relayed here.
 //!
 //! No necrocast: waking a session whose prompt cache has expired makes it
 //! re-read its whole context. A recipient is dormant when it has been

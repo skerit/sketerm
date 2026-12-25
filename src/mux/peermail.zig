@@ -5,9 +5,10 @@
 //! is the thin wiring onto client connections.
 //!
 //! Every message enters its recipient's mailbox and leaves it only by
-//! `ack` (or expiry). It is pushed at most once per connection
-//! (`delivered_to`), so a server that reconnects gets everything it has
-//! not acked again, under the same ids. A durable address's mailbox is
+//! `ack`, or `LATE_KEEP_MS` after its time was up. It is pushed at most once
+//! per connection (`delivered_to`), so a server that reconnects gets
+//! everything it has not acked again, under the same ids. `dueOf` is the one
+//! rule for a message whose time (`ttl_ms`) is up. A durable address's mailbox is
 //! one `<dir>/<address>.jsonl` (append per item, rewritten on removal);
 //! a non-durable one lives as long as its connection.
 //!
@@ -63,8 +64,14 @@ pub const PEER_TEXT_MAX: usize = 64 * 1024;
 pub const PEER_MAIL_MAX: usize = 256;
 /// A mailbox holding this many text bytes refuses more (`mailbox_full`).
 pub const PEER_MAIL_MAX_BYTES: usize = 1024 * 1024;
-/// Expired ids remembered per recipient (`expired_while_away`).
+/// Dropped ids remembered per recipient (`expired_while_away`).
 pub const EXPIRED_RING: usize = 64;
+/// How long a message nobody read in its time is still kept for its
+/// session's next life, and a notice for its owner's (wall ms).
+pub const LATE_KEEP_MS: i64 = 7 * 24 * 3_600_000;
+/// A message whose time was up went out as a wake: not acked this long
+/// after (wall ms; never longer than the TTL), its sender is told.
+pub const WAKE_GRACE_MS: i64 = 10 * 60_000;
 /// How long a gone durable mailbox holding nothing is kept when mail never
 /// expires (`ttl_ms` 0); otherwise it is kept for the mail TTL.
 pub const GONE_KEEP_MS: i64 = 6 * 3_600_000;
@@ -239,6 +246,10 @@ pub const RegisterReq = struct {
     /// without it gets every message as a wake and older words
     /// (`PeerOutcome.compat`).
     slow_mail: bool = false,
+    /// A held message that comes again without `quiet` wakes the session
+    /// (its time is up). A client without it ignores an id it holds, so
+    /// it is given such a message under a new id.
+    wakes_held: bool = false,
     /// The alias this client asks for (its slug is taken; welcome
     /// `peer_alias`): null = none asked, keep what the address holds. A
     /// live holder suffixes it, unless `alias_explicit` (the user's own
@@ -261,7 +272,7 @@ pub const ListReq = struct {
     req: u32 = 0,
 };
 
-/// One id that expired in this address's mailbox before it was read.
+/// One message dropped from this address's mailbox before it was read.
 pub const Expired = struct {
     id: []const u8,
     from: []const u8,
@@ -283,6 +294,8 @@ pub const SelfInfo = struct {
     /// 0 = mail never expires (or expires in under an hour: see `ttl_ms`).
     ttl_hours: u32 = 0,
     ttl_ms: i64 = 0,
+    /// Only to a client with `RegisterReq.wakes_held`: an older one wakes
+    /// its session for each of these.
     expired_while_away: []const Expired = &.{},
     /// The address's alias, empty = none.
     alias: []const u8 = "",
@@ -488,6 +501,10 @@ pub const Event = struct {
     queued_ms: i64 = 0,
     /// Slow mail, as `Deliver.quiet`: the owner is dormant.
     quiet: bool = false,
+    /// `expired`: nobody read it in its time, but it is kept
+    /// (`LATE_KEEP_MS`) and still handed to its recipient's next turn.
+    /// Absent = it is gone.
+    kept: bool = false,
 };
 
 /// `peer_hub_hello` body.
@@ -650,6 +667,8 @@ pub const Relay = struct {
     to_no_mcp: bool = false,
     /// `event`: how long the message waited (already a duration).
     queued_ms: i64 = 0,
+    /// `event`: `Event.kept`.
+    kept: bool = false,
     /// `stored`: whether `id` named a message or an event.
     of: Item.Kind = .message,
     peers: []const PeerInfo = &.{},
@@ -743,6 +762,21 @@ pub const Item = struct {
     to_alias: []const u8 = "",
     /// A message: slow mail (`Deliver.quiet`), decided when it was routed.
     quiet: bool = false,
+    /// A message: wall ms its time was up and it went out as a wake; 0 = not yet.
+    woken_ms: i64 = 0,
+    /// A message: wall ms its sender was told that nobody read it in its
+    /// time (`Event.kept`); 0 = not told. It is slow mail from then on.
+    expired_ms: i64 = 0,
+    /// A message: the id its sender knows, when it went to its server again
+    /// under another (`Store.wakeWith`); "" = `id`.
+    sent_id: []const u8 = "",
+    /// An event: `Event.kept`.
+    kept: bool = false,
+
+    /// The id the message's sender knows it by.
+    fn sentId(self: *const Item) []const u8 {
+        return if (self.sent_id.len > 0) self.sent_id else self.id;
+    }
 
     pub const Kind = enum { message, event };
 };
@@ -917,6 +951,8 @@ const Peer = struct {
     last_seen_ms: i64,
     /// It reads slow mail (`RegisterReq.slow_mail`).
     slow_mail: bool,
+    /// `RegisterReq.wakes_held`.
+    wakes_held: bool,
     /// Wall ms of its last activity (`peerwake.Recipient.active_ms`).
     active_ms: i64,
     /// Its reported context size (`peerwake.contextOf`).
@@ -930,6 +966,11 @@ const Peer = struct {
     armed: ?bool = null,
     /// `RegisterReq.client_pid`.
     client_pid: i32 = 0,
+
+    /// A push can wake its session; one that polls takes its mail with its next turn.
+    fn pushable(self: *const Peer) bool {
+        return self.armed != false;
+    }
 };
 
 /// An address that yielded to its alias's new holder (`yieldBox`): mail
@@ -1382,6 +1423,7 @@ pub const Store = struct {
             .state = req.state,
             .last_seen_ms = now,
             .slow_mail = req.slow_mail,
+            .wakes_held = req.wakes_held,
             // A new server: its client started now, as far as we know.
             .active_ms = now,
             .context_tokens = null,
@@ -1446,8 +1488,9 @@ pub const Store = struct {
         defer self.freeBox(box);
         self.goneAdd(p.address);
         for (box.items.items) |s| switch (s.item.kind) {
-            .message => self.notifySender(&s.item, .{
-                .id = s.item.id,
+            // A sender already told is not told twice.
+            .message => if (s.item.expired_ms == 0) self.notifySender(&s.item, .{
+                .id = s.item.sentId(),
                 .outcome = .expired,
                 .reason = .not_durable_gone,
                 .to = p.address,
@@ -1652,6 +1695,7 @@ pub const Store = struct {
             if (self.liveClaimant(addr.name)) return refused(.name_taken_ambiguous);
             break :blk b;
         };
+        self.makeRoom(box, msg.text.len, now);
         if (full(box, msg.text.len)) return refused(.mailbox_full);
 
         // A recipient that cannot hold slow mail is woken, as before.
@@ -1734,7 +1778,7 @@ pub const Store = struct {
         var i: usize = 0;
         while (i < box.items.items.len) {
             const s = box.items.items[i];
-            if (contains(acked, s.item.id)) {
+            if (contains(acked, s.item.id) or contains(acked, s.item.sentId())) {
                 _ = box.items.orderedRemove(i);
                 freeStored(self.allocator, s);
                 removed += 1;
@@ -1744,44 +1788,116 @@ pub const Store = struct {
         return removed + box.dropExpired(acked);
     }
 
-    /// Expire every item older than the TTL: a message becomes an
-    /// `expired` event to its sender (queued in the sender's own mailbox
-    /// when the sender is offline, relayed when the sender is remote) and a
-    /// tombstone for its recipient (none for a route's outbound mail); an
-    /// expired event is dropped with a warning.
+    /// Act on every item whose time is up (`dueOf`). No message goes without
+    /// its text having been handed over or its sender told.
     pub fn sweep(self: *Store, now: i64) void {
         self.pruneGone(now);
         if (self.ttl_ms <= 0) return;
         var bi: usize = 0;
         while (bi < self.boxes.items.len) : (bi += 1) {
             const box = self.boxes.items[bi];
+            const live: ?*Peer = if (box.isRoute()) null else self.livePeer(box.address);
             var changed = false;
             var i: usize = 0;
             while (i < box.items.items.len) {
                 const s = box.items.items[i];
-                if (now - s.item.sent_ms < self.ttl_ms) {
-                    i += 1;
-                    continue;
-                }
-                _ = box.items.orderedRemove(i);
-                changed = true;
-                switch (s.item.kind) {
-                    .message => {
-                        const route_box = box.isRoute();
-                        if (!route_box) box.addExpired(&s.item, now);
-                        self.notifySender(&s.item, .{
-                            .id = s.item.id,
-                            .outcome = .expired,
-                            .to = if (route_box) s.item.to else box.address,
-                            .queued_ms = now - s.item.sent_ms,
-                        }, now);
+                const due = self.dueOf(box, &s.item, live, now);
+                switch (due) {
+                    .wait => {},
+                    .wake => self.wakeWith(live.?, s, now),
+                    .tell => {
+                        s.item.expired_ms = now;
+                        s.item.quiet = true;
+                        self.tellUnread(box, &s.item, true, now);
                     },
-                    .event => self.warnf("peer event {s} for {s} expired unread, dropped", .{ s.item.id, box.address }),
+                    .drop => {
+                        _ = box.items.orderedRemove(i);
+                        defer freeStored(self.allocator, s);
+                        if (s.item.kind == .event) {
+                            self.warnf("peer event {s} for {s} expired unread, dropped", .{ s.item.id, box.address });
+                        } else if (box.isRoute()) {
+                            self.tellUnread(box, &s.item, false, now);
+                        } else box.addExpired(&s.item, now);
+                    },
                 }
-                freeStored(self.allocator, s);
+                changed = changed or due != .wait;
+                if (due != .drop) i += 1;
             }
             if (changed) self.compact(box);
         }
+    }
+
+    const Due = enum {
+        wait,
+        /// Its session runs and can be woken: hand it over now, as a wake.
+        wake,
+        /// Nobody can read it now: tell its sender, keep it as slow mail.
+        tell,
+        drop,
+    };
+
+    /// What `it`'s age asks for; `live` = the server of its mailbox. A message
+    /// kept past its time wakes a session only once that has been silent for
+    /// a whole TTL: one that just came back gets it with its first turn.
+    fn dueOf(self: *const Store, box: *const Box, it: *const Item, live: ?*const Peer, now: i64) Due {
+        const waited = now - it.sent_ms;
+        if (it.kind == .event) return if (waited >= @max(self.ttl_ms, LATE_KEEP_MS)) .drop else .wait;
+        if (box.isRoute()) return if (waited >= self.ttl_ms) .drop else .wait;
+        const p: ?*const Peer = if (live) |l| (if (l.pushable()) l else null) else null;
+        if (it.expired_ms > 0) {
+            if (now - it.expired_ms >= LATE_KEEP_MS) return .drop;
+            const l = p orelse return .wait;
+            return if (it.quiet and now - @max(it.expired_ms, l.active_ms) >= self.ttl_ms) .wake else .wait;
+        }
+        if (waited < self.ttl_ms) return .wait;
+        if (p == null) return .tell;
+        if (it.woken_ms == 0) return .wake;
+        return if (now - it.woken_ms >= @min(self.ttl_ms, WAKE_GRACE_MS)) .tell else .wait;
+    }
+
+    /// Push `s` to its live recipient `p` as a wake, although it may hold it.
+    fn wakeWith(self: *Store, p: *const Peer, s: *Stored, now: i64) void {
+        s.item.woken_ms = now;
+        // An older server takes no id twice, and would hold it on as slow mail.
+        if (s.item.quiet and s.delivered_to == p.conn and !p.wakes_held) {
+            var idb: [ID_LEN]u8 = undefined;
+            const again = if (mintId(&idb)) |id| s.arena.allocator().dupe(u8, id) catch null else |_| null;
+            if (again) |id| {
+                s.item.sent_id = s.item.sentId();
+                s.item.id = id;
+            }
+        }
+        s.item.quiet = false;
+        if (self.push(p.conn, s, now)) s.delivered_to = p.conn;
+    }
+
+    /// Tell `msg`'s sender that nobody read it in its time; `kept` = `Event.kept`.
+    fn tellUnread(self: *Store, box: *const Box, msg: *const Item, kept: bool, now: i64) void {
+        self.notifySender(msg, .{
+            .id = msg.sentId(),
+            .outcome = .expired,
+            .to = if (box.isRoute()) msg.to else box.address,
+            .queued_ms = now - msg.sent_ms,
+            .kept = kept,
+        }, now);
+    }
+
+    /// Mail kept past its time makes way for a message of `text_len`, oldest first.
+    fn makeRoom(self: *Store, box: *Box, text_len: usize, now: i64) void {
+        var i: usize = 0;
+        var changed = false;
+        while (i < box.items.items.len and full(box, text_len)) {
+            const s = box.items.items[i];
+            if (s.item.expired_ms == 0) {
+                i += 1;
+                continue;
+            }
+            _ = box.items.orderedRemove(i);
+            box.addExpired(&s.item, now);
+            freeStored(self.allocator, s);
+            changed = true;
+        }
+        if (changed) self.compact(box);
     }
 
     /// Forget every durable mailbox that holds nothing and whose server has
@@ -1905,7 +2021,7 @@ pub const Store = struct {
     pub fn selfInfo(self: *Store, arena: std.mem.Allocator, conn: u32) error{OutOfMemory}!?SelfInfo {
         const p = self.peerOf(conn) orelse return null;
         var expired: std.ArrayList(Expired) = .empty;
-        if (self.boxOf(p.address)) |b| {
+        if (p.wakes_held) if (self.boxOf(p.address)) |b| {
             for (0..b.expired_len) |k| {
                 const e = &b.expired[(b.expired_head + k) % EXPIRED_RING];
                 try expired.append(arena, .{
@@ -1916,7 +2032,7 @@ pub const Store = struct {
                     .expired_ms = e.expired_ms,
                 });
             }
-        }
+        };
         return .{
             .address = p.address,
             .durable = p.durable,
@@ -2225,13 +2341,13 @@ pub const Store = struct {
             switch (s.item.kind) {
                 .message => {
                     var idb: [ID_LEN]u8 = undefined;
-                    const res = self.route(.{ .id = s.item.id, .from = s.item.from, .to = to, .sent_ms = s.item.sent_ms, .text = s.item.text, .reply_to = s.item.reply_to, .quiet = s.item.quiet }, .none, now, &idb) catch |e| {
+                    const res = self.route(.{ .id = s.item.sentId(), .from = s.item.from, .to = to, .sent_ms = s.item.sent_ms, .text = s.item.text, .reply_to = s.item.reply_to, .quiet = s.item.quiet }, .none, now, &idb) catch |e| {
                         self.warnf("peermail: {s} lost forwarding from {s}: {s}", .{ s.item.id, old.address, @errorName(e) });
                         continue;
                     };
-                    if (res.outcome == .refused) self.notifySender(&s.item, .{ .id = s.item.id, .outcome = .refused, .reason = res.reason, .to = to, .to_alias = old.alias, .queued_ms = now - s.item.sent_ms }, now);
+                    if (res.outcome == .refused) self.notifySender(&s.item, .{ .id = s.item.sentId(), .outcome = .refused, .reason = res.reason, .to = to, .to_alias = old.alias, .queued_ms = now - s.item.sent_ms }, now);
                 },
-                .event => self.deliverEvent(to, .{ .id = s.item.id, .outcome = s.item.outcome, .reason = s.item.reason, .to = s.item.to, .to_alias = s.item.to_alias, .queued_ms = s.item.queued_ms }, now),
+                .event => self.deliverEvent(to, .{ .id = s.item.id, .outcome = s.item.outcome, .reason = s.item.reason, .to = s.item.to, .to_alias = s.item.to_alias, .queued_ms = s.item.queued_ms, .kept = s.item.kept }, now),
             }
         }
         self.dropBox(old);
@@ -2699,7 +2815,7 @@ pub const Store = struct {
         const owner = self.inAddr(&ob, r, rl.owner);
         const local = if (peeraddr.Address.parse(owner)) |o| (if (o.host) |h| self.isSelfHost(h) else true) else |_| false;
         if (self.hub or local) {
-            self.deliverEvent(owner, .{ .id = rl.id, .outcome = rl.outcome, .reason = rl.reason, .to = to, .to_alias = rl.to_alias, .queued_ms = rl.queued_ms }, now);
+            self.deliverEvent(owner, .{ .id = rl.id, .outcome = rl.outcome, .reason = rl.reason, .to = to, .to_alias = rl.to_alias, .queued_ms = rl.queued_ms, .kept = rl.kept }, now);
         } else self.warnf("peer event {s} for {s}, not a peer here, dropped", .{ rl.id, owner });
         self.answerStored(r, rl.id, .event, to, .{ .outcome = .delivered });
     }
@@ -2793,6 +2909,7 @@ pub const Store = struct {
                 .reason = it.reason,
                 .queued_ms = it.queued_ms,
                 .to_alias = it.to_alias,
+                .kept = it.kept,
             },
         };
         if (!self.emit.call(r.conn, .{ .relay = rl })) return false;
@@ -3237,6 +3354,7 @@ pub const Store = struct {
                     .to = it.to,
                     .to_alias = it.to_alias,
                     .queued_ms = it.queued_ms,
+                    .kept = it.kept,
                     // Events never count against the loop cap, but a dormant
                     // owner is not woken by one either.
                     .quiet = self.dormantConn(conn, now),
@@ -3297,6 +3415,7 @@ pub const Store = struct {
             .outcome = ev.outcome,
             .reason = ev.reason,
             .queued_ms = ev.queued_ms,
+            .kept = ev.kept,
         }) catch return self.warnf("peer event {s} dropped: out of memory", .{ev.id});
         self.appendItem(box, s) catch {
             freeStored(self.allocator, s);
@@ -3329,6 +3448,7 @@ pub const Store = struct {
         it.reply_to = if (item.reply_to) |r| try a.dupe(u8, r) else null;
         it.owner = try a.dupe(u8, item.owner);
         it.to_alias = try a.dupe(u8, item.to_alias);
+        it.sent_id = try a.dupe(u8, item.sent_id);
         s.item = it;
         return s;
     }
@@ -3361,6 +3481,7 @@ pub const Store = struct {
         if (peerwake.working(p.state) or peerwake.working(req.state)) p.active_ms = now;
         p.state = req.state;
         p.slow_mail = req.slow_mail;
+        p.wakes_held = req.wakes_held;
         p.armed = req.armed;
         p.client_pid = req.client_pid;
         p.last_seen_ms = now;
@@ -3637,6 +3758,7 @@ const Rec = struct {
         results: []const RecipientResult = &.{},
         to_polls: bool = false,
         to_alias: []const u8 = "",
+        kept: bool = false,
     };
 
     fn init() Rec {
@@ -3657,7 +3779,7 @@ const Rec = struct {
         for (self.dead.items) |d| if (d == conn) return false;
         const g: Got = switch (out) {
             .deliver => |d| .{ .conn = conn, .kind = .deliver, .id = a.dupe(u8, d.id) catch "", .to = a.dupe(u8, d.to) catch "", .queued = d.queued, .age_ms = d.age_ms, .text = a.dupe(u8, d.text) catch "", .from = a.dupe(u8, d.from.address) catch "", .sender_state = d.sender_state, .sender_subject = a.dupe(u8, d.sender_subject) catch "", .sender_note = a.dupe(u8, d.sender_note) catch "", .quiet = d.quiet, .from_alias = a.dupe(u8, d.from.alias) catch "" },
-            .event => |e| .{ .conn = conn, .kind = .event, .id = a.dupe(u8, e.id) catch "", .outcome = e.outcome, .reason = e.reason, .to = a.dupe(u8, e.to) catch "", .queued_ms = e.queued_ms, .quiet = e.quiet, .to_alias = a.dupe(u8, e.to_alias) catch "" },
+            .event => |e| .{ .conn = conn, .kind = .event, .id = a.dupe(u8, e.id) catch "", .outcome = e.outcome, .reason = e.reason, .to = a.dupe(u8, e.to) catch "", .queued_ms = e.queued_ms, .quiet = e.quiet, .to_alias = a.dupe(u8, e.to_alias) catch "", .kept = e.kept },
             .reply => |r| .{ .conn = conn, .kind = .reply, .id = a.dupe(u8, r.id) catch "", .outcome = r.outcome, .reason = r.reason, .to_state = r.to_state, .to_polls = r.to_polls, .req = r.req, .results = dupeResults(a, r.results) },
             .relay => |r| .{ .conn = conn, .kind = .relay, .id = a.dupe(u8, r.id) catch "", .relay = r.kind, .outcome = r.outcome, .reason = r.reason },
             .warn => |w| .{ .conn = conn, .kind = .warn, .text = a.dupe(u8, w) catch "" },
@@ -4001,7 +4123,7 @@ test "a minted anon address survives its connection's re-registrations; an addre
     try t.expectEqual(@as(?RefuseReason, .unknown_address), (try sendText(&s, 1, "anon-never-minted", "x", 50, &idb)).reason);
 }
 
-test "TTL expiry: the recipient keeps a tombstone, an offline sender finds the event on its return" {
+test "TTL expiry with nobody there: the message waits for its recipient's next life, the event for its sender's" {
     var rec = Rec.init();
     defer rec.deinit();
     var s = try Store.init(t.allocator, .{ .ttl_ms = 1000, .emit = rec.emit() });
@@ -4032,17 +4154,20 @@ test "TTL expiry: the recipient keeps a tombstone, an offline sender finds the e
     try t.expectEqualStrings(id, ev.id);
     try t.expectEqualStrings("Qq", ev.to);
     try t.expectEqual(@as(?RefuseReason, null), ev.reason);
-    // 4. Qq comes back: nothing to deliver, the expired id is in its self view.
-    try s.register(4, reg("Qq", true), 1300);
+    try t.expect(ev.kept);
+    // 4. Qq comes back: the message itself, as slow mail, and no notice.
+    try s.register(4, regSlow("Qq"), 1300);
     s.flush(4, 1300);
-    try t.expectEqual(@as(usize, 0), rec.count(4, .deliver));
-    const me = (try s.selfInfo(arena.allocator(), 4)).?;
-    try t.expectEqual(@as(usize, 1), me.expired_while_away.len);
-    try t.expectEqualStrings(id, me.expired_while_away[0].id);
-    try t.expectEqualStrings("Zenit", me.expired_while_away[0].from);
-    // 5. An unacked event expires in turn and is dropped with a warning.
+    const late = rec.last();
+    try t.expectEqualStrings("late", late.text);
+    try t.expect(late.quiet);
+    try t.expectEqual(@as(usize, 0), (try s.selfInfo(arena.allocator(), 4)).?.expired_while_away.len);
+    try t.expectEqual(@as(usize, 1), s.ack(4, &.{id}));
+    // 5. The event was never acked: it outlives the TTL too, then goes with a warning.
     s.deregister(3, 1300);
-    s.sweep(1100 + 1000);
+    s.sweep(1100 + LATE_KEEP_MS - 1);
+    try t.expectEqual(@as(usize, 0), rec.count(0, .warn));
+    s.sweep(1100 + LATE_KEEP_MS);
     try t.expectEqual(std.meta.Tag(Out).warn, rec.last().kind);
     // 6. TTL 0 never expires.
     var s0 = try Store.init(t.allocator, .{ .emit = rec.emit() });
@@ -4058,7 +4183,7 @@ test "TTL expiry: the recipient keeps a tombstone, an offline sender finds the e
     try t.expectEqual(before + 1, rec.count(3, .deliver));
 }
 
-test "an expiry tombstone its recipient's server acked is not handed to the next server of that address" {
+test "a message kept a week and never read leaves a tombstone, which its recipient's server acks once" {
     var rec = Rec.init();
     defer rec.deinit();
     var s = try Store.init(t.allocator, .{ .ttl_ms = 1000, .emit = rec.emit() });
@@ -4073,8 +4198,19 @@ test "an expiry tombstone its recipient's server acked is not handed to the next
     const first = try a.dupe(u8, (try sendText(&s, 1, "Qq", "one", 100, &idb)).id);
     const second = try a.dupe(u8, (try sendText(&s, 1, "Qq", "two", 200, &idb)).id);
     s.sweep(1200);
-    // 1. Qq's server comes back: both tombstones ride its registration answer.
-    try s.register(3, reg("Qq", true), 1300);
+    try t.expectEqual(@as(usize, 2), rec.count(1, .event));
+    const W = LATE_KEEP_MS;
+    s.sweep(1200 + W);
+    // Its sender was told once, when nobody had read it in its time.
+    try t.expectEqual(@as(usize, 2), rec.count(1, .event));
+    // 1. Qq's server comes back: both tombstones ride its registration
+    // answer, but not that of an older one, which would wake for them.
+    try s.register(3, reg("Qq", true), 1300 + W);
+    try t.expectEqual(@as(usize, 0), (try s.selfInfo(a, 3)).?.expired_while_away.len);
+    s.deregister(3, 1300 + W);
+    var qq = regSlow("Qq");
+    qq.wakes_held = true;
+    try s.register(3, qq, 1300 + W);
     try t.expectEqual(@as(usize, 2), (try s.selfInfo(a, 3)).?.expired_while_away.len);
     // 2. It hands the first notice and acks it; the second stays, in order.
     try t.expectEqual(@as(usize, 1), s.ack(3, &.{first}));
@@ -4082,13 +4218,288 @@ test "an expiry tombstone its recipient's server acked is not handed to the next
     try t.expectEqual(@as(usize, 1), left.len);
     try t.expectEqualStrings(second, left[0].id);
     // 3. A restarted server (a new connection) is not told the acked one again.
-    s.deregister(3, 1400);
-    try s.register(4, reg("Qq", true), 1500);
+    s.deregister(3, 1400 + W);
+    try s.register(4, qq, 1500 + W);
     const now_left = (try s.selfInfo(a, 4)).?.expired_while_away;
     try t.expectEqual(@as(usize, 1), now_left.len);
     try t.expectEqualStrings(second, now_left[0].id);
     try t.expectEqual(@as(usize, 1), s.ack(4, &.{second}));
     try t.expectEqual(@as(usize, 0), (try s.selfInfo(a, 4)).?.expired_while_away.len);
+}
+
+/// A context the wake rules count as large.
+const LARGE = "{\"context_used_tokens\":600000}";
+
+/// The mail `conn` was handed under `id`, newest first; null = never.
+fn handed(rec: *const Rec, conn: u32, text: []const u8) ?Rec.Got {
+    var i = rec.got.items.len;
+    while (i > 0) {
+        i -= 1;
+        const g = rec.got.items[i];
+        if (g.conn == conn and g.kind == .deliver and std.mem.eql(u8, g.text, text)) return g;
+    }
+    return null;
+}
+
+test "late mail: a message a dormant session never read wakes it when its time is up, with its text; nobody is told it expired" {
+    var rec = Rec.init();
+    defer rec.deinit();
+    const H: i64 = 3_600_000;
+    var s = try Store.init(t.allocator, .{ .ttl_ms = 6 * H, .emit = rec.emit() });
+    defer s.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try s.register(1, regSlow("hohenheim"), 0);
+    var various = regSlow("various");
+    various.wakes_held = true;
+    various.facts = try std.json.parseFromSliceLeaky(std.json.Value, a, LARGE, .{});
+    try s.register(2, various, 0);
+    var idb: [ID_LEN]u8 = undefined;
+    // 1. Silent for two hours: held, and the status line's re-registrations change nothing.
+    const sent = 2 * H;
+    const r = try sendText(&s, 1, "various", "the build is green", sent, &idb);
+    try t.expectEqual(@as(?RefuseReason, .dormant), r.reason);
+    s.sweep(sent + 6 * H - 1);
+    try s.register(2, various, sent + 6 * H - 1);
+    s.flush(2, sent + 6 * H - 1);
+    try t.expectEqual(@as(usize, 1), rec.count(2, .deliver));
+    // 2. Its time is up: the same message, now as a wake.
+    s.sweep(sent + 6 * H);
+    try t.expectEqual(@as(usize, 2), rec.count(2, .deliver));
+    const woke = rec.last();
+    try t.expectEqualStrings("the build is green", woke.text);
+    try t.expectEqualStrings(r.id, woke.id);
+    try t.expect(!woke.quiet);
+    try t.expectEqual(6 * H, woke.age_ms);
+    try t.expectEqual(@as(usize, 0), (try s.selfInfo(a, 2)).?.expired_while_away.len);
+    // 3. Once: the server hands it, and that is the end of it.
+    s.sweep(sent + 6 * H + 1000);
+    try t.expectEqual(@as(usize, 2), rec.count(2, .deliver));
+    try t.expectEqual(@as(usize, 1), s.ack(2, &.{r.id}));
+    s.sweep(sent + 13 * H);
+    try t.expectEqual(@as(usize, 0), rec.count(1, .event));
+}
+
+test "late mail: quiet mail from another host wakes the idle session it waited for when its time is up" {
+    var net: Net = undefined;
+    try net.init(null);
+    defer net.deinit();
+    var kozze = regSlow("kozze");
+    try net.mem.register(1, kozze, 0);
+    kozze.address = "various";
+    kozze.wakes_held = true;
+    try net.hub.register(1, kozze, 0);
+    try net.connect(0);
+    try net.pump(0);
+    var idb: [ID_LEN]u8 = undefined;
+    // 1. Its turn ended, then the message came: held as its sender asked.
+    _ = try net.mem.send(1, .{ .req = 1, .to = "hub/various", .text = "for later", .quiet = true }, 100, &idb);
+    try net.pump(100);
+    try t.expectEqual(PeerOutcome.queued_slow, (lastOf(&net.mem_rec, 1, .reply) orelse return error.TestUnexpectedResult).outcome);
+    try t.expect((handed(&net.hub_rec, 1, "for later") orelse return error.TestUnexpectedResult).quiet);
+    // 2. A whole TTL without a turn: it wakes, and the sender hears of no expiry.
+    net.hub.sweep(100 + 10_000);
+    try net.pump(100 + 10_000);
+    try t.expect(!(handed(&net.hub_rec, 1, "for later") orelse return error.TestUnexpectedResult).quiet);
+    try t.expectEqual(@as(usize, 0), net.mem_rec.count(1, .event));
+}
+
+/// A client of today: it takes slow mail, and a held message again as a wake.
+fn regHeld(address: []const u8) RegisterReq {
+    var r = regSlow(address);
+    r.wakes_held = true;
+    return r;
+}
+
+test "late mail: of two held messages the one that was read is over; a restarted server gets the other, and is woken by it" {
+    var rec = Rec.init();
+    defer rec.deinit();
+    var s = try Store.init(t.allocator, .{ .ttl_ms = 1000, .emit = rec.emit() });
+    defer s.deinit();
+    try s.register(1, regSlow("zenit"), 0);
+    try s.register(2, regHeld("qq"), 0);
+    var idb: [ID_LEN]u8 = undefined;
+    _ = try s.send(1, .{ .to = "qq", .text = "read", .quiet = true }, 100, &idb);
+    try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}));
+    _ = try s.send(1, .{ .to = "qq", .text = "held", .quiet = true }, 200, &idb);
+    // 1. Its server starts again: the held one is there, and still slow mail.
+    s.deregister(2, 300);
+    try s.register(3, regHeld("qq"), 400);
+    s.flush(3, 400);
+    try t.expect(handed(&rec, 3, "read") == null);
+    try t.expect((handed(&rec, 3, "held") orelse return error.TestUnexpectedResult).quiet);
+    // 2. Its time runs on from when it was sent.
+    s.sweep(1199);
+    try t.expect((handed(&rec, 3, "held") orelse return error.TestUnexpectedResult).quiet);
+    s.sweep(1200);
+    try t.expect(!(handed(&rec, 3, "held") orelse return error.TestUnexpectedResult).quiet);
+    try t.expectEqual(@as(usize, 2), rec.count(3, .deliver));
+    try t.expectEqual(@as(usize, 0), rec.count(1, .event));
+}
+
+test "late mail: what the loop cap held, and a list's quiet copies, wake each recipient at the end of their time" {
+    var rec = Rec.init();
+    defer rec.deinit();
+    const TTL: i64 = 3_600_000;
+    var s = try Store.init(t.allocator, .{ .ttl_ms = TTL, .emit = rec.emit() });
+    defer s.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    try s.register(1, regSlow("carol"), 0);
+    try s.register(2, regHeld("dave"), 0);
+    try s.register(3, regHeld("erin"), 0);
+    var idb: [ID_LEN]u8 = undefined;
+    var pb: [16]u8 = undefined;
+    for (0..peerwake.LOOP_WAKES_MAX) |i| {
+        _ = try sendText(&s, 1, "dave", try std.fmt.bufPrint(&pb, "ping {d}", .{i}), 1000, &idb);
+        try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}));
+    }
+    try t.expectEqual(@as(?RefuseReason, .loop_limited), (try sendText(&s, 1, "dave", "one too many", 2000, &idb)).reason);
+    const m = try s.sendMany(arena.allocator(), 1, .{ .to_list = &.{ "dave", "erin" }, .text = "all", .quiet = true }, 2000, &idb);
+    for (m.results) |r| try t.expectEqual(PeerOutcome.queued_slow, r.outcome);
+    // Erin reads hers, dave neither: only he is woken.
+    try t.expectEqual(@as(usize, 1), s.ack(3, &.{m.id}));
+    s.sweep(2000 + TTL);
+    for ([_][]const u8{ "one too many", "all" }) |text| try t.expect(!(handed(&rec, 2, text) orelse return error.TestUnexpectedResult).quiet);
+    try t.expectEqual(@as(usize, 1), rec.count(3, .deliver));
+    try t.expectEqual(@as(usize, 0), rec.count(1, .event));
+}
+
+test "late mail: with nobody there the sender hears it once, and the text waits a week, through a daemon restart" {
+    var td = pathz.TempDir.make("peermail-late") orelse return error.SkipZigTest;
+    defer td.remove();
+    var rec = Rec.init();
+    defer rec.deinit();
+    var idb: [ID_LEN]u8 = undefined;
+    const DAY: i64 = 24 * 3_600_000;
+    const TTL: i64 = DAY / 4;
+    {
+        var s = try Store.init(t.allocator, .{ .dir = td.path(), .ttl_ms = TTL, .emit = rec.emit() });
+        defer s.deinit();
+        s.load(0);
+        try s.register(1, regSlow("zenit"), 0);
+        try s.register(2, regHeld("qq"), 0);
+        s.deregister(2, 0);
+        try t.expectEqual(PeerOutcome.queued, (try sendText(&s, 1, "qq", "the disk is full", 0, &idb)).outcome);
+        s.sweep(TTL);
+        s.sweep(TTL + 1000);
+        try t.expectEqual(@as(usize, 1), rec.count(1, .event));
+        const ev = lastOf(&rec, 1, .event) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(PeerOutcome.expired, ev.outcome);
+        try t.expectEqualStrings(&idb, ev.id);
+        try t.expect(ev.kept);
+        try t.expectEqual(@as(usize, 1), s.ack(1, &.{ev.id}));
+    }
+    var s = try Store.init(t.allocator, .{ .dir = td.path(), .ttl_ms = TTL, .emit = rec.emit() });
+    defer s.deinit();
+    s.load(2 * DAY);
+    s.sweep(2 * DAY);
+    try s.register(3, regSlow("zenit"), 2 * DAY);
+    s.flush(3, 2 * DAY);
+    // 1. qq comes back two days later: the text, for its first turn, not as a wake.
+    try s.register(4, regHeld("qq"), 2 * DAY);
+    s.flush(4, 2 * DAY);
+    s.sweep(2 * DAY + TTL - 1);
+    try t.expectEqual(@as(usize, 1), rec.count(4, .deliver));
+    try t.expect((handed(&rec, 4, "the disk is full") orelse return error.TestUnexpectedResult).quiet);
+    // 2. A whole TTL and no turn: then it wakes, once.
+    s.sweep(2 * DAY + TTL);
+    s.sweep(2 * DAY + 2 * TTL);
+    try t.expectEqual(@as(usize, 2), rec.count(4, .deliver));
+    try t.expect(!(handed(&rec, 4, "the disk is full") orelse return error.TestUnexpectedResult).quiet);
+    try t.expectEqual(@as(usize, 1), s.ack(4, &.{&idb}));
+    // 3. Zenit's next server heard nothing of all this.
+    try t.expectEqual(@as(usize, 0), rec.count(3, .event));
+}
+
+test "late mail: a session nothing is pushed into keeps its mail, and its sender hears that it is unread" {
+    var rec = Rec.init();
+    defer rec.deinit();
+    var s = try Store.init(t.allocator, .{ .ttl_ms = 1000, .emit = rec.emit() });
+    defer s.deinit();
+    try s.register(1, regSlow("zenit"), 0);
+    var qq = regHeld("qq");
+    qq.armed = false;
+    try s.register(2, qq, 0);
+    var idb: [ID_LEN]u8 = undefined;
+    try t.expect((try sendText(&s, 1, "qq", "later", 0, &idb)).to_polls);
+    s.sweep(1000);
+    try t.expect((lastOf(&rec, 1, .event) orelse return error.TestUnexpectedResult).kept);
+    s.sweep(5000);
+    try t.expectEqual(@as(usize, 1), rec.count(1, .event));
+    // Its next turn, whenever it comes, hands what its server holds.
+    try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}));
+}
+
+test "late mail: an older server is woken by the message under a new id; its sender knows it by the first" {
+    var rec = Rec.init();
+    defer rec.deinit();
+    var s = try Store.init(t.allocator, .{ .ttl_ms = 1000, .emit = rec.emit() });
+    defer s.deinit();
+    try s.register(1, regSlow("zenit"), 0);
+    try s.register(2, regSlow("qq"), 0);
+    var idb: [ID_LEN]u8 = undefined;
+    for ([_][]const u8{ "one", "two", "three" }) |text| {
+        _ = try s.send(1, .{ .to = "qq", .text = text, .quiet = true }, 0, &idb);
+        s.sweep(1000);
+        const woke = handed(&rec, 2, text) orelse return error.TestUnexpectedResult;
+        try t.expect(!woke.quiet);
+        try t.expect(!std.mem.eql(u8, &idb, woke.id));
+        // It is over once either copy is handed: this server holds both.
+        if (std.mem.eql(u8, text, "one")) try t.expectEqual(@as(usize, 1), s.ack(2, &.{woke.id}));
+        if (std.mem.eql(u8, text, "two")) try t.expectEqual(@as(usize, 1), s.ack(2, &.{&idb}));
+    }
+    // Neither: a server that does not take its mail. The sender hears of it.
+    s.sweep(1999);
+    try t.expectEqual(@as(usize, 0), rec.count(1, .event));
+    s.sweep(2000);
+    const ev = lastOf(&rec, 1, .event) orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings(&idb, ev.id);
+    try t.expect(ev.kept);
+}
+
+test "late mail: a full mailbox drops what is past its time first" {
+    var rec = Rec.init();
+    defer rec.deinit();
+    var s = try Store.init(t.allocator, .{ .ttl_ms = 1000, .emit = rec.emit() });
+    defer s.deinit();
+    try s.register(1, regSlow("zenit"), 0);
+    try s.register(2, regHeld("qq"), 0);
+    s.deregister(2, 0);
+    var idb: [ID_LEN]u8 = undefined;
+    var pb: [16]u8 = undefined;
+    for (0..PEER_MAIL_MAX) |i| _ = try sendText(&s, 1, "qq", try std.fmt.bufPrint(&pb, "mail {d}", .{i}), 0, &idb);
+    try t.expectEqual(@as(?RefuseReason, .mailbox_full), (try sendText(&s, 1, "qq", "new", 999, &idb)).reason);
+    s.sweep(1000);
+    try t.expectEqual(PeerOutcome.queued, (try sendText(&s, 1, "qq", "new", 1000, &idb)).outcome);
+    try s.register(3, regHeld("qq"), 1001);
+    s.flush(3, 1001);
+    try t.expectEqual(@as(usize, PEER_MAIL_MAX), rec.count(3, .deliver));
+    try t.expect(handed(&rec, 3, "mail 0") == null);
+    try t.expect(handed(&rec, 3, "new") != null);
+}
+
+test "a mailbox file of 0.2.6 is read as it was written: held mail wakes, waiting mail waits" {
+    var td = pathz.TempDir.make("peermail-old") orelse return error.SkipZigTest;
+    defer td.remove();
+    var pbuf: [4096]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&pbuf, "{s}/qq" ++ FILE_EXT, .{td.path()}, 0);
+    try atomicwrite.writeFileExact(path,
+        \\{"kind":"message","id":"m-aaaaaaaa","from":{"address":"zenit","host":"h","cwd":"/w","app":"claude-code","pid":42,"alias":"zenit"},"to":"qq","sent_ms":1000,"text":"held","queued":false,"outcome":"expired","queued_ms":0,"owner":"","to_alias":"","quiet":true}
+        \\{"kind":"message","id":"m-bbbbbbbb","from":{"address":"zenit","host":"h","cwd":"/w","app":"claude-code","pid":42,"alias":"zenit"},"to":"qq","sent_ms":1500,"text":"fresh","queued":true,"outcome":"expired","queued_ms":0,"owner":"","to_alias":"","quiet":true}
+        \\
+    , 0o600);
+    var rec = Rec.init();
+    defer rec.deinit();
+    var s = try Store.init(t.allocator, .{ .dir = td.path(), .ttl_ms = 1000, .emit = rec.emit() });
+    defer s.deinit();
+    s.load(1900);
+    try s.register(1, regHeld("qq"), 1900);
+    s.flush(1, 1900);
+    s.sweep(2000);
+    try t.expect(!(handed(&rec, 1, "held") orelse return error.TestUnexpectedResult).quiet);
+    try t.expect((handed(&rec, 1, "fresh") orelse return error.TestUnexpectedResult).quiet);
 }
 
 test "an ack reaches the mailbox its items were pushed from: a claimant under an anon address is pushed none of the owner's" {
@@ -4156,14 +4567,10 @@ test "gone mailboxes holding nothing are forgotten: after the TTL, a week with a
         try t.expect(!try listsAddress(&s, "Empty", 1100));
         try t.expect(try listsAddress(&s, "Live", 1100));
         try t.expect(try listsAddress(&s, "Titled", 1100));
-        // 3. The waiting message holds Mail; its expiry tombstone holds it one TTL more.
-        try t.expect(try listsAddress(&s, "Mail", 1100));
+        // 3. The waiting message holds Mail, also past its own time.
         s.sweep(1150);
-        try t.expect(try listsAddress(&s, "Mail", 1150));
-        s.sweep(2149);
-        try t.expect(try listsAddress(&s, "Mail", 2149));
         s.sweep(2150);
-        try t.expect(!try listsAddress(&s, "Mail", 2150));
+        try t.expect(try listsAddress(&s, "Mail", 2150));
         // 4. A subject keeps its mailbox for a week.
         s.sweep(100 + GONE_SUBJECT_KEEP_MS - 1);
         try t.expect(try listsAddress(&s, "Titled", 100 + GONE_SUBJECT_KEEP_MS - 1));
@@ -4187,9 +4594,14 @@ test "gone mailboxes holding nothing are forgotten: after the TTL, a week with a
     s.sweep(11_000);
     try t.expect(!try listsAddress(&s, "Empty", 11_000));
     try t.expect(try listsAddress(&s, "Titled", 11_000));
-    try t.expect(!try listsAddress(&s, "Mail", 11_000));
-    s.sweep(10_000 + GONE_SUBJECT_KEEP_MS);
-    try t.expect(!try listsAddress(&s, "Titled", 10_000 + GONE_SUBJECT_KEEP_MS));
+    try t.expect(try listsAddress(&s, "Mail", 11_000));
+    const week = 10_000 + GONE_SUBJECT_KEEP_MS;
+    s.sweep(week);
+    try t.expect(!try listsAddress(&s, "Titled", week));
+    // 7. After its week the message goes; its tombstone holds Mail one TTL more.
+    try t.expect(try listsAddress(&s, "Mail", week));
+    s.sweep(week + 1000);
+    try t.expect(!try listsAddress(&s, "Mail", week + 1000));
 }
 
 test "durable mailboxes survive a restart: append, compaction on ack, unreadable lines skipped" {
@@ -5521,6 +5933,7 @@ test "federation: far refusals and expiry come back to the sender" {
     const ex = lastOf(&net.hub_rec, 1, .event) orelse return error.TestUnexpectedResult;
     try t.expectEqual(PeerOutcome.expired, ex.outcome);
     try t.expectEqualStrings("box/mike", ex.to);
+    try t.expect(ex.kept);
     // 4. The hub's outbound mail expires too while the link is down.
     net.cut(20_000);
     _ = try net.hub.send(1, .{ .to = "box/alice", .text = "never" }, 20_000, &idb);
@@ -5528,6 +5941,8 @@ test "federation: far refusals and expiry come back to the sender" {
     const ex2 = lastOf(&net.hub_rec, 1, .event) orelse return error.TestUnexpectedResult;
     try t.expectEqual(PeerOutcome.expired, ex2.outcome);
     try t.expectEqualStrings("box/alice", ex2.to);
+    // It never reached the other host, which would keep it: it is gone.
+    try t.expect(!ex2.kept);
 }
 
 test "federation: trust gate, unknown and unsupported hosts" {
@@ -5898,8 +6313,10 @@ test "what became of a message, and mail that expired while away, name the alias
     const ev = lastOf(&rec, 3, .event) orelse return error.TestUnexpectedResult;
     try t.expectEqualStrings("p-9c04e2d7", ev.to);
     try t.expectEqualStrings("qq", ev.to_alias);
-    // 2. qq's next server learns it expired, from zenit.
-    try s.register(4, qq, 1300);
+    // 2. Never read for a week: qq's next server learns so, from zenit.
+    s.sweep(1100 + LATE_KEEP_MS);
+    qq.wakes_held = true;
+    try s.register(4, qq, 1100 + LATE_KEEP_MS);
     const me = (try s.selfInfo(arena.allocator(), 4)).?;
     try t.expectEqualStrings("p-3fa9c2e1", me.expired_while_away[0].from);
     try t.expectEqualStrings("zenit", me.expired_while_away[0].from_alias);

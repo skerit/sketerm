@@ -974,8 +974,8 @@ pub const Config = struct {
     /// agent_open refuses a host with less memory available than this (MB).
     /// 0 = no cap.
     mcp_agent_min_free_mb: u32 = 0,
-    /// Hours a peer message waits in a mailbox for its recipient before
-    /// it expires and its sender is told. 0 = never.
+    /// Hours a peer message waits in a mailbox for its recipient's next
+    /// turn, before it wakes it or its sender is told. 0 = no end.
     peer_mail_ttl_hours: u32 = 6,
     /// This host's daemon is the peer hub: it dials every `[domain.<name>]`
     /// with `peers = true` and relays peer presence and mail between them.

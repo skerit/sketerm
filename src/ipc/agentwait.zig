@@ -132,7 +132,8 @@ pub const Meta = struct {
     record: ?[]const u8 = null,
     job: ?[]const u8 = null,
     conversation: ?[]const u8 = null,
-    /// When the deciding event happened (`eventAt`); a peer message's send time.
+    /// When the deciding event happened (`eventAt`): a peer message's send
+    /// time, the time an expired one was dropped.
     at: ?[]const u8 = null,
     /// Peer: the sender's address and registration facts.
     from: ?[]const u8 = null,

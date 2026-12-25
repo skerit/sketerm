@@ -198,7 +198,7 @@ pub const PeerItem = union(enum) {
     message: peermail.Deliver,
     /// What became of a message this session sent.
     event: peermail.Event,
-    /// A message for this address that expired before any server of it read it.
+    /// A message for this address that is gone: nobody read it while it was kept.
     expired_away: peermail.Expired,
 };
 
@@ -259,6 +259,10 @@ pub fn composePeer(arena: std.mem.Allocator, item: PeerItem) !Push {
                 try w.print("was refused there: {s}.", .{if (e.reason) |r| r.describe() else "no reason given"});
             } else if (e.reason) |r| {
                 try w.print("ended unread: {s}.", .{r.describe()});
+            } else if (e.outcome == .expired and e.kept) {
+                try w.writeAll("was not read within ");
+                try writeAge(w, e.queued_ms);
+                try w.writeAll("; it is kept, and handed over with that session's next turn.");
             } else if (e.outcome == .expired) {
                 try w.writeAll("expired unread after ");
                 try writeAge(w, e.queued_ms);
@@ -338,7 +342,8 @@ fn peerMeta(arena: std.mem.Allocator, item: PeerItem) !agentwait.Meta {
             .from = x.from,
             .from_alias = nonEmpty(x.from_alias),
             .message = x.id,
-            .at = try wallAt(arena, x.sent_ms),
+            // The send time stood here, and a session took it for the expiry.
+            .at = try wallAt(arena, x.expired_ms),
         },
     };
 }
@@ -588,11 +593,14 @@ test "what became of a sent message, and mail that expired while away, read as o
     const exp = try composePeer(a, .{ .event = .{ .id = "m-5", .to = "Qq", .queued_ms = 6 * 3600_000 } });
     try t.expectEqualStrings("Your peer message m-5 to Qq expired unread after 6 h.", exp.content);
     try t.expectEqualStrings("peer_expired", exp.meta.kind);
+    const kept = try composePeer(a, .{ .event = .{ .id = "m-5", .to = "Qq", .queued_ms = 6 * 3600_000, .kept = true } });
+    try t.expectEqualStrings("Your peer message m-5 to Qq was not read within 6 h; it is kept, and handed over with that session's next turn.", kept.content);
     const gone = try composePeer(a, .{ .event = .{ .id = "m-6", .to = "anon-x1y2", .reason = .not_durable_gone } });
     try t.expectEqualStrings("Your peer message m-6 to anon-x1y2 ended unread: that peer's address was not durable and its server is gone.", gone.content);
     const away = try composePeer(a, .{ .expired_away = .{ .id = "m-7", .from = "Zenit", .sent_ms = 1_000, .expired_ms = 1_000 + 7 * 3600_000 } });
     try t.expectEqualStrings("Peer message m-7 from Zenit expired unread while you were away (7 h after it was sent).", away.content);
     try t.expectEqualStrings("peer_expired_away", away.meta.kind);
+    try t.expectEqualStrings((try wallAt(a, 1_000 + 7 * 3600_000)).?, away.meta.at.?);
     // A far broker's refusal of mail queued for a federated host.
     const far = try composePeer(a, .{ .event = .{ .id = "m-8", .outcome = .refused, .to = "box/Nobody", .reason = .unknown_address } });
     try t.expectEqualStrings("Your peer message m-8 to box/Nobody was refused there: no peer of that address is known on that host.", far.content);

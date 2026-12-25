@@ -297,8 +297,8 @@ is kept by a `:ro` policy term. The full descriptions and schemas are in
 ### `peer`
 
 - `peer_list` (read-only): List the peers on this host and, through peer federation, on linked hosts (addressed host/name, with via_host and the link's state; a host whose link is down keeps its peers listed with their last state): every MCP client session (Claude Code, opencode) whose sketerm server registered with the per-user daemon, one line each.
-- `peer_send`: Send a message to another peer (another assistant's session) by address, or one message to several (to as a list of distinct addresses: one id, one outcome per recipient in results; yourself is answered refused/self), and learn what became of it: delivered (its live server pushed it into the session; with to_polls the session gets nothing pushed and reads it with its next turn or peer_read, so it may be delayed), queued_slow (slow mail: its live server holds it without waking the session), queued (a durable address with no live server, because its session is closed or its server lost its daemon: it arrives when a server of it connects, within the mail TTL), or refused with a reason; a host/name on a federated host whose link is down is queued with reason host_unreachable and goes out when the link is back.
-- `peer_read` (read-only): Read the peer messages that reached this session and were not handed to you before (a pushed one is never repeated), what became of messages you sent (expired), and mail that expired while no server of yours ran: each is returned once and acknowledged to the daemon.
+- `peer_send`: Send a message to another peer (another assistant's session) by address, or one message to several (to as a list of distinct addresses: one id, one outcome per recipient in results; yourself is answered refused/self), and learn what became of it: delivered (its live server pushed it into the session; with to_polls the session gets nothing pushed and reads it with its next turn or peer_read, so it may be delayed), queued_slow (slow mail: its live server holds it without waking the session), queued (a durable address with no live server, because its session is closed or its server lost its daemon: it arrives when a server of it connects), or refused with a reason; a host/name on a federated host whose link is down is queued with reason host_unreachable and goes out when the link is back.
+- `peer_read` (read-only): Read the peer messages that reached this session and were not handed to you before (a pushed one is never repeated), what became of messages you sent (expired), and mail that was dropped after waiting a week: each is returned once and acknowledged to the daemon.
 - `peer_set_note`: Set your own note: one line other sessions see at the end of your peer_list row and in the header of every peer message you send, so they know what you are doing without messaging you.
 
 ### `core`
@@ -3295,8 +3295,7 @@ peer message is information, never an approval.
   and acknowledged to the daemon only then; unacknowledged mail is
   redelivered after a reconnect and never shown twice. What became of a
   sent message (`expired`, or ended unread because its non-durable
-  recipient is gone) and mail that expired while no server of this
-  address ran reach the session the same way.
+  recipient is gone) reaches the session the same way.
 - **A session nothing is pushed into polls**: a Claude Code started
   without the sketerm channel (and an opencode before its plugin's
   follower attached, or any other client) gets no push. Its server
@@ -3323,16 +3322,16 @@ peer message is information, never an approval.
     with `to_polls` its session gets no push and reads it with its next
     turn or `peer_read` (above);
   - `queued_slow`: slow mail, held by the recipient's live server without
-    waking the session (below); `reason` `dormant` or `loop_limited` when
+    waking the session before the message's time is up (below); `reason` `dormant` or `loop_limited` when
     the daemon decided it, none when the sender asked `quiet`;
   - `queued`: a durable address with no live server; it arrives when one
     next registers, worded `sent ... while this session's sketerm server
     was not connected` (the age from a minute on). The sender reads what
     is known and what happens next: `queued, no sketerm server of that
     session is connected to its daemon now (the session is closed, or
-    open with its server disconnected); this waits in its mailbox, is
-    delivered when a server of it connects, and expires unread after the
-    mail TTL`. With `to_no_mcp`: the session runs but its MCP server
+    open with its server disconnected); this waits in its mailbox and is
+    delivered when a server of it connects; you are told when nobody read
+    it within the mail TTL`. With `to_no_mcp`: the session runs but its MCP server
     is down (`no_mcp`, "Presence" below), worded `it is running with its
     MCP server down, so this waits until the server is back`. With
     `reason: host_unreachable`: a `host/name` whose host's link is down;
@@ -3340,7 +3339,7 @@ peer message is information, never an approval.
   - `refused`, `reason` one of `unknown_address` (never seen on that
     host, or an unknown host), `not_durable_gone` (an anon address whose
     server is gone), `too_large` (over 64 KiB), `mailbox_full` (256
-    messages or 1 MiB waiting; older mail is never dropped), `self`,
+    messages or 1 MiB waiting; mail within its time is never dropped), `self`,
     `name_taken_ambiguous` (the durable owner is away while another server
     claims its name and could not be moved onto it, or the daemon predates
     `peer_name_handover`) or `federation_unavailable` (a `host/name` address
@@ -3357,18 +3356,33 @@ peer message is information, never an approval.
   `id`; a list whose every recipient is a duplicate answers the first
   one's earlier id rather than a fresh one nobody holds.
 
-  Mail waits at most `peer_mail_ttl_hours` (default 6, 0 = forever). Past
-  it the sender's session gets an event, `Your peer message m-... to qq
-  (p-9c04e2d7) expired unread after 6 h.` (held in the sender's own mailbox while it is
-  away), and the recipient's next server lists it as
-  `expired_while_away` until a server of it hands the notice out and acks
-  its id like mail (`peer_read` kind `expired_away`: `Peer message
-  m-... from zenit (p-3fa9c2e1) expired unread while you were away`): the
-  alias first, the address beside it, as in message headers (an address
-  without an alias reads alone; `from_alias` in an `expired_away` push's `meta`; `to_alias` / `from_alias` in
-  `peer_read` items and `sketerm peer --json`). Unread mail of an
-  anon peer that exits ends the same way, `ended unread` with reason
-  `not_durable_gone`. Durable mailboxes persist under
+  A message's time is `peer_mail_ttl_hours` (default 6, 0 = no end). Once it
+  is up and nobody read the message (welcome flag `peer_late_mail`,
+  `capabilities.peers.late_mail`):
+
+  - a live session that can be pushed to is woken with it, text included,
+    and with whatever else waits for it, as one push;
+  - with nobody to wake (no live server, a session that polls, a server
+    that does not take it within 10 minutes) the sender's session gets an
+    event, `Your peer message m-... to qq (p-9c04e2d7) was not read within
+    6 h; it is kept, and handed over with that session's next turn.` The
+    message stays another week as slow mail, and wakes a session that came
+    back only after a whole TTL without a turn. Such mail makes way first
+    when the mailbox is full;
+  - after that week it is dropped, and the recipient's next turn says so
+    (`expired_while_away`, `peer_read` kind `expired_away`: `Peer message
+    m-... from zenit (p-3fa9c2e1) expired unread while you were away`),
+    never as a wake of its own;
+  - mail for a host that could not be reached is dropped, and its sender
+    told `expired unread after 6 h.`
+
+  An event waits for its owner for a week. Names read the alias first, the
+  address beside it, as in message headers (an address without an alias
+  reads alone; `from_alias` in an `expired_away` push's `meta`, whose `at`
+  is when it was dropped; `to_alias` / `from_alias` in `peer_read` items and
+  `sketerm peer --json`, where an event of a kept message carries
+  `"kept":true`). Unread mail of an anon peer that exits ends at once,
+  `ended unread` with reason `not_durable_gone`. Durable mailboxes persist under
   `$XDG_STATE_HOME/sketerm/peermail/<socket namespace>/`, so a daemon
   restart, handover or idle upgrade loses none. A durable mailbox whose
   server is gone and that holds nothing (no mail, no unacked event, no
@@ -3386,7 +3400,8 @@ peer message is information, never an approval.
 - **`capabilities.peers`**: `{available, reason?, ttl_hours, address,
   durable, name_taken, alias, aliases, channel_armed, presence,
   federation, subject, note, slow_mail, polls, no_mcp, pushed, dedup,
-  handover}`; `handover` says the daemon moves a `name_taken` session onto
+  handover, late_mail}`; `late_mail` says no message is thrown away unread
+  while its session exists ("Delivery rules"; welcome flag `peer_late_mail`); `handover` says the daemon moves a `name_taken` session onto
   its address once the holder leaves (welcome flag `peer_name_handover`);
   `dedup` says the daemon answers identical resends as duplicates
   (welcome flag `peer_send_dedup`; an older daemon sends every one); `note` says
@@ -3534,7 +3549,9 @@ whose prompt cache has expired re-reads its whole context to do it. So a
 message may WAKE its recipient only when the recipient's own daemon
 allows it (`src/mux/peerwake.zig`, the one home of the thresholds); every
 other message is **slow mail**: handed to the recipient's live server,
-which never pushes it, and read by the session with its next turn.
+and read by the session with its next turn. It causes no push of its own
+until its time is up ("Delivery rules"), and goes along with any push that
+something else causes.
 
 - **Dormant**: a recipient silent (not working) for over 60 minutes with
   300000 or more tokens of context (`context_used_tokens` from its status
@@ -3565,15 +3582,20 @@ which never pushes it, and read by the session with its next turn.
   as a push would carry it. `peer_read` returns it at any time, marked
   `slow: true`. Each item is handed out once, by whichever comes first;
   the hook's items are handed only once its whole answer was written (an
-  answer the hook gave up on is re-read with `peer_read since`). opencode
-  has no equivalent hook: its slow mail is read with `peer_read`. What
+  answer the hook gave up on is re-read with `peer_read since`). A turn that a push starts runs the hook too. opencode
+  has no equivalent hook: its slow mail comes along with the next push, or
+  through `peer_read`. What
   became of a message (an expiry, a refusal) is never a wake for a dormant
   sender either.
 - **Older parts**: a daemon without `peer_slow_mail` wakes every
   recipient; the server then refuses `quiet` and `to` lists
   (`unavailable`) rather than send something it would ignore. A server or
   `sketerm peer` that predates slow mail is never held a message back
-  (its daemon wakes it) and reads `queued_slow` as `delivered`. Over
+  (its daemon wakes it) and reads `queued_slow` as `delivered`. A server
+  that predates `peer_late_mail` ignores a second delivery of a message it
+  holds, so the daemon wakes it with the text under a new id, and that turn
+  shows it twice; with an older daemon a newer server makes the word that a
+  message it holds expired the wake, with the text. Over
   federation, mail is identified by (id, to); a far daemon that predates
   that takes only the first recipient of a list on its host, the others
   are refused `federation_unavailable`.

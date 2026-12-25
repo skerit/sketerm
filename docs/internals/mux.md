@@ -624,7 +624,12 @@ keyed by `Client.id` and ended in reap phase 2; every message sits in its recipi
 until `peer_ack`, pushed at most once per connection, so a reconnect redelivers under the same
 ids. Durable mailboxes persist as
 `$XDG_STATE_HOME/sketerm/peermail/<socketNamespace>/<address>.jsonl`; TTL is
-`peer_mail_ttl_hours` (`SKETERM_MUX_PEER_TTL_MS` in rigs), swept from reap. Clients go through
+`peer_mail_ttl_hours` (`SKETERM_MUX_PEER_TTL_MS` in rigs), swept from reap. **A message past its
+TTL is not thrown away** (`Store.dueOf`, capability `peer_late_mail`; until December 2026 it was,
+and the notice of that cost the same wake as the message): its live session is pushed it again
+without `quiet`, or its sender hears `expired` with `kept` and it stays `LATE_KEEP_MS` as slow
+mail. The recipient's daemon decides; the version of the session's server only decides how the
+wake reaches it (`RegisterReq.wakes_held`). Clients go through
 `peerclient.Peer`, which keeps pushes that arrive while it awaits a reply. **Federation**
 (`peerlink.zig`, capability `peer_federation`, frames 42/43/105): only a `peer_hub` broker
 dials, from a forked dialer child that hands the welcomed fd back (a blocking `connectRemote`

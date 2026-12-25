@@ -158,12 +158,13 @@ pub const PeerOutcome = enum {
     queued,
     /// Not accepted; `RefuseReason` says why.
     refused,
-    /// Its time-to-live passed while it waited (expiry IS the bounce).
+    /// Nobody read it in its time (expiry IS the bounce); its recipient may
+    /// still get it (`peermail.Event.kept`).
     expired,
     /// Slow mail: handed to the recipient's live server, which does NOT
-    /// wake the session with it; the session gets it with its next turn
-    /// (or `peer_read`). The sender asked `quiet`, or the reason says why
-    /// (`dormant`, `loop_limited`).
+    /// wake the session with it before its time is up; the session gets it
+    /// with its next turn (or `peer_read`). The sender asked `quiet`, or
+    /// the reason says why (`dormant`, `loop_limited`).
     queued_slow,
 
     /// What a client that predates `queued_slow` reads instead: such a
@@ -206,7 +207,7 @@ pub const RefuseReason = enum {
             .federation_unavailable => "host/name addresses need federation, which this daemon (or that host's) does not offer",
             .name_taken_ambiguous => "that name's owner is offline while another live server claims it",
             .host_unreachable => "the link to that host is down; the message waits on this side until it is back",
-            .dormant => "that session has been silent for a long time with a large context; it is not woken, and reads this when its user next talks to it",
+            .dormant => "that session has been silent for a long time with a large context; it reads this with its next turn, and is woken with it only when the message's time is up",
             .loop_limited => "you already woke that session the maximum number of times recently; it reads this with its next turn",
         };
     }

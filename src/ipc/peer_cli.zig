@@ -396,7 +396,7 @@ const DUPLICATE_NOTE = std.fmt.comptimePrint(" (duplicate: an identical send to 
 /// What `queued` for an address without a live server adds: the daemon
 /// cannot tell a closed session from an open one whose server lost its
 /// link, so the line names what it knows and what happens next.
-const QUEUED_GONE_NOTE = ", no sketerm server of that session is connected to its daemon now (the session is closed, or open with its server disconnected); this waits in its mailbox, is delivered when a server of it connects, and expires unread after the mail TTL";
+const QUEUED_GONE_NOTE = ", no sketerm server of that session is connected to its daemon now (the session is closed, or open with its server disconnected); this waits in its mailbox and is delivered when a server of it connects; you are told when nobody read it within the mail TTL";
 
 // ── what a received item prints as ──────────────────────────────
 
@@ -428,6 +428,8 @@ const EventLine = struct {
     /// The recipient's alias; absent when it has none.
     to_alias: ?[]const u8 = null,
     queued_ms: i64,
+    /// `peermail.Event.kept`; absent = false.
+    kept: ?bool = null,
 };
 
 const ExpiredLine = struct {
@@ -477,7 +479,7 @@ pub fn itemText(arena: std.mem.Allocator, item: agentpush.PeerItem, json: bool) 
             .reply_to = m.reply_to,
             .slow = if (m.quiet) true else null,
         }),
-        .event => |e| jsonLine(arena, EventLine{ .id = e.id, .outcome = @tagName(e.outcome), .reason = if (e.reason) |r| @tagName(r) else null, .to = e.to, .to_alias = nonEmpty(e.to_alias), .queued_ms = e.queued_ms }),
+        .event => |e| jsonLine(arena, EventLine{ .id = e.id, .outcome = @tagName(e.outcome), .reason = if (e.reason) |r| @tagName(r) else null, .to = e.to, .to_alias = nonEmpty(e.to_alias), .queued_ms = e.queued_ms, .kept = if (e.kept) true else null }),
         .expired_away => |x| jsonLine(arena, ExpiredLine{ .id = x.id, .from = x.from, .from_alias = nonEmpty(x.from_alias), .sent_ms = x.sent_ms, .expired_ms = x.expired_ms }),
     };
 }
@@ -984,7 +986,7 @@ pub const Link = struct {
         var nb: [peeraddr.NAMED_NAME_LEN]u8 = undefined;
         const name = o.name.?;
         const named: ?[]const u8 = if (self.peer.aliases()) peeraddr.namedAddress(&nb, name) else null;
-        self.peer.register(.{ .address = named orelse name, .durable = true, .app = o.app, .cwd = cwd, .pid = @intCast(c.getpid()), .slow_mail = true, .alias = if (named != null) name else null }) catch return error.Unreachable;
+        self.peer.register(.{ .address = named orelse name, .durable = true, .app = o.app, .cwd = cwd, .pid = @intCast(c.getpid()), .slow_mail = true, .wakes_held = true, .alias = if (named != null) name else null }) catch return error.Unreachable;
         const deadline = clock.nowMs() + REPLY_MS;
         while (clock.nowMs() < deadline) {
             const push = (self.peer.nextPush(arena, deadline - clock.nowMs()) catch return error.Unreachable) orelse break;
