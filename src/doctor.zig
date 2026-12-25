@@ -18,6 +18,8 @@ const vcodec = @import("wlhost/vcodec.zig");
 const procinv = @import("procinv.zig");
 const relisten = @import("mux/relisten.zig");
 const attachprobe = @import("mux/attachprobe.zig");
+const crashlog = @import("util/crashlog.zig");
+const clock = @import("util/clock.zig");
 
 /// Daemon `list` reply; pre-doctor daemons omit version/caps fields
 /// and show up as version "" (reported as "pre-0.1.0 or stale").
@@ -139,6 +141,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) u8 {
                     "running sketerm process of this user (daemons, session workers,\n" ++
                     "helpers), warning about a daemon its own socket no longer reaches\n" ++
                     "and about a session a brief view-only attach cannot reach.\n" ++
+                    "Also names the crashes of the last week (not a warning).\n" ++
                     "With a host ([domain.<name>], user@box or udp:box): probes the\n" ++
                     "remote sketerm-mux for the same skew.\n\nExit: 0 healthy, 1 warnings.\n",
                 platform.stdout(),
@@ -166,6 +169,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) u8 {
     warns += checkMcp(allocator, palette);
     warns += checkGui(allocator, palette);
     warns += checkProcesses(allocator, palette);
+    showCrashes(allocator, palette);
     warns += checkTerminfo(allocator, palette);
 
     if (host) |h_raw| {
@@ -698,6 +702,54 @@ fn checkProcesses(allocator: std.mem.Allocator, palette: Palette) u32 {
     return warns;
 }
 
+const CRASH_DAYS = 7;
+
+/// The crashes of the last week, on this computer. A fact and no warning: nothing is wrong now because of one.
+fn showCrashes(allocator: std.mem.Allocator, palette: Palette) void {
+    var buf: [4096:0]u8 = undefined;
+    const path = crashlog.defaultPath(&buf) orelse return;
+    buf[path.len] = 0;
+    const text = tailOf(allocator, buf[0..path.len :0], 1 << 20) catch return;
+    defer allocator.free(text);
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    writeCrashes(&aw.writer, palette, path, text, @divTrunc(clock.wallMs(), 1000)) catch return;
+    const out = aw.written();
+    printLabel(palette, "crashes");
+    _ = c.fwrite(out.ptr, 1, out.len, platform.stdout());
+}
+
+/// The end of a file, at most `max` bytes. Empty when there is none.
+fn tailOf(allocator: std.mem.Allocator, path: [:0]const u8, max: usize) ![]u8 {
+    const f = c.fopen(path.ptr, "rb") orelse return allocator.alloc(u8, 0);
+    defer _ = c.fclose(f);
+    _ = c.fseek(f, 0, c.SEEK_END);
+    const size: usize = @intCast(@max(0, c.ftell(f)));
+    const want = @min(size, max);
+    _ = c.fseek(f, @intCast(size - want), c.SEEK_SET);
+    const text = try allocator.alloc(u8, want);
+    errdefer allocator.free(text);
+    return allocator.realloc(text, c.fread(text.ptr, 1, want, f));
+}
+
+fn writeCrashes(writer: *std.Io.Writer, palette: Palette, path: []const u8, text: []const u8, now_s: i64) !void {
+    var last: [3]crashlog.Seen = undefined;
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const seen = crashlog.parseRecord(line) orelse continue;
+        if (now_s - seen.at_s > CRASH_DAYS * 24 * 60 * 60) continue;
+        last[count % last.len] = seen;
+        count += 1;
+    }
+    if (count == 0) return writer.print("none in the last {d} days\n", .{CRASH_DAYS});
+    try writer.print("{s}{d} in the last {d} days{s}, newest first; {s}\n", .{ zspan(palette.note), count, CRASH_DAYS, zspan(palette.reset), path });
+    for (0..@min(count, last.len)) |back| {
+        const seen = last[(count - 1 - back) % last.len];
+        try writer.print("          {s} {s}  {s}: {s}\n", .{ seen.when[0..10], seen.when[11..16], seen.who, seen.what });
+    }
+}
+
 /// Look for the compiled sketerm-256color terminfo entry in the
 /// usual databases. Missing is only a warning when TERM references
 /// it (the default child TERM is xterm-256color).
@@ -853,6 +905,32 @@ test "doctor process rows nest by depth and name what a daemon serves" {
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, unattachable.written(), "unreachable"));
     try std.testing.expectEqual(@as(u32, 2), probeWarns(&broker, stuck));
     try std.testing.expectEqual(@as(u32, 0), probeWarns(&worker, stuck));
+}
+
+test "doctor names the crashes of the last week, newest first, and no trace lines or undated records" {
+    const now = 1_798_229_643; // 2026-12-25T21:14:03+01:00
+    const text =
+        "sketerm: FATAL SIGSEGV (signal 11 code 1) at 0x50 pid 7 after 3396ms while: (idle: no operation in flight)\n" ++
+        "2026-12-18T21:14:02+01:00 [1] sketerm: FATAL SIGBUS (signal 7 code 2) at 0x1\n" ++
+        "2026-12-20T08:00:00+01:00 [2] sketerm: FATAL SIGABRT (signal 6 code -6) from itself\n" ++
+        "  #0 /usr/lib/libc.so.6+0x9a11c\n" ++
+        "2026-12-23T08:00:00+01:00 [3] sketerm-mux broker: FATAL SIGSEGV (signal 11 code 1) at 0x40\n" ++
+        "2026-12-24T08:00:00+01:00 [4] sketerm-mux file job 3 (copy): FATAL SIGSEGV (signal 11 code 1) at 0x40\n" ++
+        "2026-12-25T20:30:00+01:00 [5] sketerm-mux session 'Chess': FATAL SIGSEGV (signal 11 code 1) at 0x50\n" ++
+        "  #0 /usr/bin/sketerm-mux+0x2b128a4\n";
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try writeCrashes(&aw.writer, Palette.init(false), "/s/crash.log", text, now);
+    try std.testing.expectEqualStrings(
+        \\4 in the last 7 days, newest first; /s/crash.log
+        \\          2026-12-25 20:30  sketerm-mux session 'Chess': SIGSEGV (signal 11 code 1) at 0x50
+        \\          2026-12-24 08:00  sketerm-mux file job 3 (copy): SIGSEGV (signal 11 code 1) at 0x40
+        \\          2026-12-23 08:00  sketerm-mux broker: SIGSEGV (signal 11 code 1) at 0x40
+        \\
+    , aw.written());
+    aw.clearRetainingCapacity();
+    try writeCrashes(&aw.writer, Palette.init(false), "/s/crash.log", "", now);
+    try std.testing.expectEqualStrings("none in the last 7 days\n", aw.written());
 }
 
 test "doctor ages read at a glance" {
