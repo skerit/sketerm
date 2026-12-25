@@ -809,7 +809,8 @@ fn addActionRow(group: ?*anyopaque, title: [*:0]const u8, subtitle: [*:0]const u
     const row = c.adw_action_row_new();
     c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), title);
     c.adw_action_row_set_subtitle(@ptrCast(@alignCast(row)), subtitle);
-    c.adw_action_row_set_activatable_widget(@ptrCast(@alignCast(row)), row);
+    // Not as its own activatable widget: activating that activates the row.
+    c.gtk_list_box_row_set_activatable(@ptrCast(@alignCast(row)), 1);
     _ = c.g_signal_connect_data(row, "activated", @ptrCast(cb), null, null, c.G_CONNECT_DEFAULT);
     c.gtk_widget_add_css_class(row, "activatable");
     c.adw_preferences_group_add(@ptrCast(@alignCast(group)), @ptrCast(@alignCast(row)));
