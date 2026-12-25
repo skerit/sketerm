@@ -92,6 +92,7 @@ const Intent = struct {
     submitted_mtime_ns: i64 = 0,
     base_size: u64 = 0,
     base_mtime_ns: i64 = 0,
+    told_changed: bool = false,
     sent_size: u64 = 0,
     sent_mtime_ns: i64 = 0,
     /// User-held: never submitted, and SIGSTOPped daemon-side while
@@ -166,6 +167,7 @@ const Intent = struct {
                 .submitted_mtime_ns = self.submitted_mtime_ns,
                 .base_size = self.base_size,
                 .base_mtime_ns = self.base_mtime_ns,
+                .told_changed = self.told_changed,
                 .sent_size = self.sent_size,
                 .sent_mtime_ns = self.sent_mtime_ns,
                 .paused = self.paused,
@@ -839,6 +841,7 @@ pub const Service = struct {
             .submitted_mtime_ns = value.submitted_mtime_ns,
             .base_size = value.base_size,
             .base_mtime_ns = value.base_mtime_ns,
+            .told_changed = value.told_changed,
             .sent_size = value.sent_size,
             .sent_mtime_ns = value.sent_mtime_ns,
             .paused = value.paused,
@@ -1317,6 +1320,7 @@ pub const Service = struct {
                 self.setState(it, .failed);
                 const name = std.fs.path.basename(it.dst_path);
                 if (it.base_mtime_ns != 0 and std.mem.eql(u8, kind, "conflict")) {
+                    it.told_changed = true;
                     self.replaceMessage(it, "changed there since you opened it; both versions are kept, and Retry replaces that one with yours");
                     self.notify("not synced back: {s} was changed on {s} meanwhile", .{ name, it.dst_host });
                 } else {
@@ -3010,7 +3014,7 @@ pub const Service = struct {
     /// The user's Retry, which also says that a file changed meanwhile may go.
     pub fn retryMediated(self: *Service, token: []const u8) void {
         const it = self.intentByToken(token) orelse return;
-        if (it.state == .failed) it.base_mtime_ns = 0;
+        if (it.state == .failed and it.told_changed) it.base_mtime_ns = 0;
         self.retryFailed(it);
     }
 
@@ -3026,6 +3030,7 @@ pub const Service = struct {
         it.retired = false;
         unclaimIntent(it);
         it.job = 0;
+        it.told_changed = false;
         it.cancel_requested = false;
         if (!self.writeIntentOk(it)) return;
         if (it.mediated) self.handToDriver(it) else self.pump();
@@ -3917,15 +3922,21 @@ test "a sync-back replaces only the version it was edited from, until the user s
     try t.expectEqual(store.State.failed, it.state);
     try t.expect(heard.said("not synced back: notes was changed on box"));
 
-    // Saving again asks again under the same condition; Retry drops it.
+    // Saving again asks again under the same condition, and so does Retry
+    // after a failure of another kind. Told of the change, Retry drops it.
     it.ack_job = 0;
     try save(cache, "edited once more");
     w.dirty_generation += 1;
     service.resendFailed(w);
-    try t.expect(it.state == .queued and it.base_mtime_ns == opened);
-    service.setState(it, .failed);
-    service.retryMediated(it.token);
-    try t.expect(it.state == .queued and it.base_mtime_ns == 0);
+    for ([_][]const u8{ "permanent", "conflict" }, [_]i64{ opened, 0 }) |kind, base| {
+        try t.expect(it.state == .queued and it.base_mtime_ns == opened);
+        it.job = 5;
+        it.state = .running;
+        service.complete(it, false, false, "disk full", kind);
+        it.ack_job = 0;
+        service.retryMediated(it.token);
+        try t.expect(it.state == .queued and it.base_mtime_ns == base);
+    }
 
     // Turned down: this version is not sent again, a later one is.
     service.setState(it, .failed);
