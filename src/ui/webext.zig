@@ -654,6 +654,20 @@ const Manager = struct {
     window: *c.GtkWidget,
     group: *c.AdwPreferencesGroup,
     parent: ?*c.GtkWindow,
+    /// What `rebuildList` put into `group` and takes out again:
+    /// AdwPreferencesGroup has no "clear". It ends with the window, or the
+    /// next window's group at the same address would be asked to drop them.
+    rows: std.ArrayList(*c.GtkWidget) = .empty,
+
+    fn addRow(self: *Manager, row: *c.GtkWidget) void {
+        c.adw_preferences_group_add(self.group, row);
+        self.rows.append(self.gpa, row) catch {};
+    }
+
+    fn clearRows(self: *Manager) void {
+        for (self.rows.items) |row| c.adw_preferences_group_remove(self.group, row);
+        self.rows.clearRetainingCapacity();
+    }
 };
 
 var g_manager: ?*Manager = null;
@@ -696,6 +710,7 @@ pub fn openManager(gpa: std.mem.Allocator, parent_window: *c.GtkWindow) void {
 fn onManagerDestroy(_: ?*c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
     const m = cast.userData(Manager, user);
     if (g_manager == m) g_manager = null;
+    m.rows.deinit(m.gpa);
     m.gpa.destroy(m);
 }
 
@@ -720,21 +735,12 @@ fn managerLabels(e: *const Ext, title_buf: *[160:0]u8, subtitle_buf: *[256:0]u8)
 /// Rebuild the installed-list group from the registry. A row per
 /// extension: name/version + a switch and a Remove button.
 fn rebuildList(m: *Manager) void {
-    // Clear existing rows.
-    while (c.gtk_widget_get_first_child(@ptrCast(@alignCast(m.group)))) |_| {
-        // AdwPreferencesGroup wraps its rows; remove via its list box is
-        // awkward, so rebuild by removing rows we added (tracked below).
-        break;
-    }
-    // Simpler: remove every child row we track on the group via a
-    // GtkListBox lookup is fragile across Adw versions; instead we drop
-    // and recreate the whole group's rows by clearing tracked rows.
-    clearGroupRows(m.group);
+    m.clearRows();
 
     if (g_exts.items.len == 0) {
         const row = c.adw_action_row_new();
         c.adw_preferences_row_set_title(@ptrCast(@alignCast(row)), "No extensions installed");
-        c.adw_preferences_group_add(m.group, @ptrCast(@alignCast(row)));
+        m.addRow(row);
         return;
     }
 
@@ -766,27 +772,7 @@ fn rebuildList(m: *Manager) void {
             c.adw_action_row_add_suffix(@ptrCast(@alignCast(row)), btn);
         }
 
-        c.adw_preferences_group_add(m.group, @ptrCast(@alignCast(row)));
-        trackRow(m.group, @ptrCast(@alignCast(row)));
-    }
-}
-
-// A tiny per-group list of the rows we added, so a rebuild can remove
-// exactly them (AdwPreferencesGroup has no "clear").
-var g_rows: std.ArrayList(struct { group: *c.AdwPreferencesGroup, row: *c.GtkWidget }) = .empty;
-
-fn trackRow(group: *c.AdwPreferencesGroup, row: *c.GtkWidget) void {
-    const gpa = g_gpa orelse return;
-    g_rows.append(gpa, .{ .group = group, .row = row }) catch {};
-}
-
-fn clearGroupRows(group: *c.AdwPreferencesGroup) void {
-    var i: usize = 0;
-    while (i < g_rows.items.len) {
-        if (g_rows.items[i].group == group) {
-            c.adw_preferences_group_remove(group, @ptrCast(@alignCast(g_rows.items[i].row)));
-            _ = g_rows.orderedRemove(i);
-        } else i += 1;
+        m.addRow(row);
     }
 }
 
