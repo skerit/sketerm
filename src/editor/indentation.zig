@@ -126,68 +126,58 @@ fn clampWidth(w: u16) u16 {
 pub const DETECT_BYTES: usize = 256 * 1024;
 pub const DETECT_LINES: usize = 4000;
 
+/// What the first bytes of an indented line say, and no more is read of it.
+const PEEK = 12;
+
 /// Guess the indentation a document already uses: tabs vs spaces by
 /// counting indented lines, and the space step from the changes in
 /// indentation between consecutive lines (the step 1 is ignored: it is
 /// almost always a C block comment's ` * ` continuation). Null when the
 /// content has no indented lines at all.
-pub fn detect(rope: *const Rope) ?Detected {
-    var tab_lines: usize = 0;
-    var space_lines: usize = 0;
-    var steps = @as([17]usize, @splat(0));
-    var prev_spaces: usize = 0;
-
+///
+/// In `prose` two things say nothing about the writer: the text of a
+/// numbered item, which has to start below its first word (three columns
+/// in under `1. `), and a fenced block, which is somebody's code. A note
+/// where only the code is indented is taken at the code's word.
+pub fn detect(rope: *const Rope, prose: bool) ?Detected {
+    var seen = Seen{ .prose = prose };
     var it = rope.iterateRange(0, @min(rope.len(), DETECT_BYTES));
-    var at_line_start = true;
+    var head: [PEEK]u8 = undefined;
+    var n: usize = 0;
+    var tabs = false;
     var leading: usize = 0;
-    var first: u8 = 0;
-    var lines: usize = 0;
     var mixed = false;
+    var lines: usize = 0;
     outer: while (it.next()) |chunk| {
         for (chunk) |b| {
-            if (at_line_start) {
-                switch (b) {
-                    ' ', '\t' => {
-                        if (leading == 0) first = b else if (b != first) mixed = true;
-                        leading += 1;
-                        continue;
-                    },
-                    '\r' => continue,
-                    '\n' => {
-                        // Blank line: carries nothing.
-                        leading = 0;
-                        mixed = false;
-                        lines += 1;
-                        if (lines >= DETECT_LINES) break :outer;
-                        continue;
-                    },
-                    else => {
-                        at_line_start = false;
-                        if (leading == 0) {
-                            prev_spaces = 0;
-                        } else if (first == '\t') {
-                            tab_lines += 1;
-                        } else if (!mixed and b != '*') {
-                            space_lines += 1;
-                            const d = if (leading > prev_spaces) leading - prev_spaces else prev_spaces - leading;
-                            if (d > 1 and d < steps.len) steps[d] += 1;
-                            prev_spaces = leading;
-                        }
-                    },
-                }
-            }
             if (b == '\n') {
-                at_line_start = true;
+                if (n > 0) seen.line(leading, tabs, mixed, head[0..n]);
+                n = 0;
                 leading = 0;
                 mixed = false;
                 lines += 1;
                 if (lines >= DETECT_LINES) break :outer;
+            } else if (n == PEEK) {
+                continue;
+            } else if (n == 0 and (b == ' ' or b == '\t')) {
+                if (leading == 0) tabs = b == '\t' else if ((b == '\t') != tabs) mixed = true;
+                leading += 1;
+            } else if (n > 0 or b != '\r') {
+                head[n] = b;
+                n += 1;
             }
         }
     }
-    if (tab_lines == 0 and space_lines == 0) return null;
-    if (tab_lines > space_lines) return .{ .style = .tabs };
-    // Preference on ties: the common widths first.
+    if (n > 0) seen.line(leading, tabs, mixed, head[0..n]);
+    if (seen.tab_lines == 0 and seen.space_lines == 0) return null;
+    if (seen.tab_lines > seen.space_lines) return .{ .style = .tabs };
+    return .{ .style = .spaces, .size = commonStep(&seen.steps) orelse commonStep(&seen.code_steps) };
+}
+
+const Steps = [17]usize;
+
+fn commonStep(steps: *const Steps) ?u16 {
+    // Ties go to the conventional widths.
     const order = [_]u16{ 4, 2, 8, 3, 6, 5, 7 };
     var best: ?u16 = null;
     var best_n: usize = 0;
@@ -197,8 +187,72 @@ pub fn detect(rope: *const Rope) ?Detected {
             best_n = steps[w];
         }
     }
-    return .{ .style = .spaces, .size = best };
+    return best;
 }
+
+/// The lines read so far.
+const Seen = struct {
+    prose: bool,
+    tab_lines: usize = 0,
+    space_lines: usize = 0,
+    steps: Steps = @splat(0),
+    /// Of the lines in fenced blocks.
+    code_steps: Steps = @splat(0),
+    prev: usize = 0,
+    /// The fence's character while inside one.
+    fence: ?u8 = null,
+    /// The numbered and other items the line is in, outermost first.
+    items: [16]Marker = undefined,
+    depth: usize = 0,
+
+    const Marker = struct {
+        col: usize,
+        /// Where a numbered item's text starts; null for a bullet, whose
+        /// text a writer may put anywhere.
+        text: ?usize,
+    };
+
+    /// A line with something on it: how it is indented and what comes then.
+    fn line(self: *Seen, leading: usize, tabs: bool, mixed: bool, head: []const u8) void {
+        const fenced = self.fence != null;
+        if (self.prose and head.len >= 3 and (head[0] == '`' or head[0] == '~') and head[1] == head[0] and head[2] == head[0]) {
+            if (self.fence == null) self.fence = head[0] else if (self.fence == head[0]) self.fence = null;
+            self.prev = leading;
+            return;
+        }
+        const forced = self.prose and !fenced and !tabs and self.below(leading, head);
+        if (leading == 0) {
+            self.prev = 0;
+        } else if (tabs) {
+            self.tab_lines += 1;
+        } else if (!mixed and (self.prose or head[0] != '*')) {
+            self.space_lines += 1;
+            const d = if (leading > self.prev) leading - self.prev else self.prev - leading;
+            if (d > 1 and d < self.steps.len and !forced) (if (fenced) &self.code_steps else &self.steps)[d] += 1;
+            self.prev = leading;
+        }
+    }
+
+    /// Whether a line that starts at `leading` stands where the numbered
+    /// item it belongs to put it; notes the item that the line is itself.
+    fn below(self: *Seen, leading: usize, head: []const u8) bool {
+        while (self.depth > 0 and self.items[self.depth - 1].col >= leading) self.depth -= 1;
+        const forced = self.depth > 0 and self.items[self.depth - 1].text == leading;
+        var digits: usize = 0;
+        while (digits < head.len and std.ascii.isDigit(head[digits])) digits += 1;
+        const is_item = if (digits == 0) switch (head[0]) {
+            '-', '*', '+' => true,
+            else => false,
+        } else digits < head.len and (head[digits] == '.' or head[digits] == ')');
+        const mark = @max(1, digits + @intFromBool(digits > 0));
+        if (!is_item or mark >= head.len or head[mark] != ' ' or self.depth == self.items.len) return forced;
+        var text = mark;
+        while (text < head.len and head[text] == ' ') text += 1;
+        self.items[self.depth] = .{ .col = leading, .text = if (digits > 0) leading + text else null };
+        self.depth += 1;
+        return forced;
+    }
+};
 
 // ======================================================================
 // Tests
@@ -208,9 +262,13 @@ const testing = std.testing;
 const Document = @import("document.zig").Document;
 
 fn detectText(text: []const u8) !?Detected {
+    return detectIn(text, false);
+}
+
+fn detectIn(text: []const u8, prose: bool) !?Detected {
     var doc = try Document.initFromBytes(testing.allocator, text);
     defer doc.deinit();
-    return detect(&doc.rope);
+    return detect(&doc.rope, prose);
 }
 
 test "indentation: detection picks tabs vs the space step" {
@@ -242,6 +300,39 @@ test "indentation: detection picks tabs vs the space step" {
     // Majority wins in a mixed file.
     const mostly_tabs = (try detectText("a\n\tb\n\tc\n\td\n    e\n")).?;
     try testing.expectEqual(Style.tabs, mostly_tabs.style);
+}
+
+test "indentation: what numbers put below them is not the writer's step" {
+    const note =
+        \\# A note
+        \\1. one
+        \\   - below the number
+        \\   - again
+        \\     - two further
+        \\2. two
+        \\   text of it
+        \\10. ten
+        \\    - below a wider number
+        \\
+        \\- a bullet
+        \\  - in it
+        \\```
+        \\        code
+        \\            deep
+        \\```
+        \\
+    ;
+    try testing.expectEqual(@as(?u16, 2), (try detectIn(note, true)).?.size);
+    // To a program's text a number is a number.
+    try testing.expectEqual(@as(?u16, 3), (try detectIn("1. a\n   b\n2. a\n   b\n  c\n", false)).?.size);
+    // Four under a bullet is a choice, and `*` is a bullet here.
+    try testing.expectEqual(@as(?u16, 4), (try detectIn("* a\n    * b\n        * c\n", true)).?.size);
+    // Only numbered lists: spaces, and nothing to tell how many.
+    const numbers = (try detectIn("1. a\n   - b\n2. a\n   - b\n", true)).?;
+    try testing.expectEqual(Style.spaces, numbers.style);
+    try testing.expectEqual(@as(?u16, null), numbers.size);
+    // Only its code is indented.
+    try testing.expectEqual(@as(?u16, 2), (try detectIn("text\n```js\nif (a) {\n  b();\n}\n```\n", true)).?.size);
 }
 
 test "indentation: precedence, property by property" {

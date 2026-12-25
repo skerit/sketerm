@@ -59,7 +59,9 @@ pub const DocLang = struct {
             .lang => |l| l,
         };
         if (want == self.lang) return false;
+        const was_prose = Lang.isProse(self.lang);
         self.lang = want;
+        if (self.detected != null and Lang.isProse(want) != was_prose) self.detected = indentation.detect(&doc.rope, !was_prose);
         self.folds.invalidate();
         self.resolveIndent();
         return true;
@@ -95,7 +97,7 @@ pub const DocLang = struct {
     /// the indentation its content already uses.
     pub fn loaded(self: *DocLang, doc: *Document, props: editorconfig.Props) void {
         self.ec = props;
-        self.detected = indentation.detect(&doc.rope);
+        self.detected = indentation.detect(&doc.rope, Lang.isProse(self.lang));
         if (props.end_of_line) |eol| switch (eol) {
             .lf => doc.line_ending = .lf,
             .crlf => doc.line_ending = .crlf,
@@ -123,7 +125,7 @@ pub const DocLang = struct {
     /// Drop the override and read the content again.
     pub fn resetIndent(self: *DocLang, doc: *const Document) void {
         self.override = .{};
-        self.detected = indentation.detect(&doc.rope);
+        self.detected = indentation.detect(&doc.rope, Lang.isProse(self.lang));
         self.resolveIndent();
     }
 
