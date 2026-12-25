@@ -1199,6 +1199,14 @@ pub fn build(b: *std.Build) void {
     core_test_step.dependOn(&env_removal.step);
     core_test_step.dependOn(&zig16_builtins.step);
     core_test_step.dependOn(&skew.step);
+    // `test` runs every one of these tests itself; what it cannot show is that
+    // they build and link without GTK.
+    const check_core_step = b.step("check-core", "Build the GTK-free unit tests without running them (`test` runs the same ones)");
+    check_core_step.dependOn(&test_roots.step);
+    check_core_step.dependOn(&lint_errdefer.step);
+    check_core_step.dependOn(&env_removal.step);
+    check_core_step.dependOn(&zig16_builtins.step);
+    check_core_step.dependOn(&coretests.step);
     const run_coretests = b.addRunArtifact(coretests);
     unitTestDaemon(run_coretests, dev_bins);
     core_test_step.dependOn(&run_coretests.step);
