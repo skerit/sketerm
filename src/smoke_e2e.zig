@@ -2413,7 +2413,7 @@ fn projectStage(
         _ = app.waitIdle(200, 4_000);
         // Enter previews: nothing may be written yet.
         app.pressKey(null, "return") catch return "injecting return failed";
-        _ = app.waitVisualSettle(win_id, 600, 15_000, 0.002, null);
+        stillButCaret(app, win_id);
         if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
             defer allocator.free(shot.png);
             writePng("zig-out/smoke-e2e-replace-preview.png", shot.png);
@@ -2433,7 +2433,7 @@ fn projectStage(
         if (!applied) return "the applied project-wide replace never reached the open buffer";
         if (fileContains(other_path, "REPLACEDTOKEN"))
             return "the applied replace wrote to disk behind the user's back";
-        _ = app.waitVisualSettle(win_id, 600, 15_000, 0.002, null);
+        stillButCaret(app, win_id);
         if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
             defer allocator.free(shot.png);
             writePng("zig-out/smoke-e2e-replace-applied.png", shot.png);
@@ -3327,7 +3327,7 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     // the unlink, or it recreates config.conf behind the next stage.
     // (`onSidebarPosition` ignores a hidden sidebar, so the hide cannot
     // schedule a fresh one.)
-    _ = app.waitIdle(700, 6_000);
+    pumpFor(app, 700);
     // Put the config directory back the way the later config stages
     // expect it (step 1 of configReloadStage is the CREATE path).
     if (!had_config) {
@@ -5279,7 +5279,7 @@ fn remoteProjectStage(
         if (!selected) return "focus did not take: the remote editor tab never became the selected tab";
         // Flush any frame committed before the tab switch, so the scan
         // cannot count the local tab's final frame.
-        _ = app.waitVisualSettle(win_id, 600, 10_000, 0.003, null);
+        stillButCaret(app, win_id);
     }
 
     // The gutter is the whole layer in one assertion: it needs the
@@ -5422,7 +5422,7 @@ fn restoreStage(
     if (app.windows.items.len > 0) {
         // The restored instance owns the newest toplevel.
         const win_id = app.windows.items[app.windows.items.len - 1].id;
-        _ = app.waitVisualSettle(win_id, 600, 10_000, 0.003, null);
+        stillButCaret(app, win_id);
         if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
             defer allocator.free(shot.png);
             writePng("zig-out/smoke-e2e-restored-session.png", shot.png);
@@ -6222,12 +6222,14 @@ fn webClosePageStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0
     app.pressKey(null, tree_toggle_key) catch return "injecting toggle_tab_sidebar failed";
     if (!waitSidebarVisible(app, win_id, true, 6_000)) return "the sidebar did not open over the browser";
     if (roundtrip(allocator, sock, "{\"cmd\":\"action\",\"data\":\"new_tab\"}\n")) |r| allocator.free(r) else return "new_tab roundtrip failed";
-    _ = app.waitIdle(400, 8_000);
-    const pages = blk: {
+    var pages: usize = 0;
+    const pages_by = clock.nowMs() + patience.wait(8_000);
+    while (pages != 2 and clock.nowMs() < pages_by) {
+        pumpFor(app, 200);
         const wl = roundtrip(allocator, sock, "{\"cmd\":\"web-list\"}\n") orelse return "web-list failed after the in-browser new tab";
         defer allocator.free(wl);
-        break :blk webViewsOnPane(wl, pane);
-    };
+        pages = webViewsOnPane(wl, pane);
+    }
     // The sidebar is per-window state the later stages expect hidden.
     if (roundtrip(allocator, sock, "{\"cmd\":\"focus\",\"pane\":1}\n")) |r| allocator.free(r);
     _ = app.waitIdle(200, 4_000);
@@ -7611,6 +7613,12 @@ fn pumpFor(app: *appdrive.App, ms: u32) void {
         if (left <= 0) return;
         _ = app.pumpOnce(@intCast(@min(left, 200)));
     }
+}
+
+/// Until a window is still but for a caret in it. One that blinks every half
+/// second never lets a stricter wait end before its limit.
+fn stillButCaret(app: *appdrive.App, win_id: u32) void {
+    _ = app.waitVisualSettle(win_id, 400, 10_000, 0.1, null);
 }
 
 /// `App.waitChangeSince` with this rig's patience.
@@ -13829,7 +13837,7 @@ const PanelSwap = struct {
     /// What the input before this one still paints (a slider's thumb on its
     /// way) must not pass for the new document, hence the rest first.
     fn begin(app: *appdrive.App, win_id: u32) ?PanelSwap {
-        _ = app.waitVisualSettle(win_id, 800, 10_000, 0.002, null);
+        _ = app.waitVisualSettle(win_id, 800, 10_000, 0.02, null); // a caret is less
         return .{ .before = app.frameRef(win_id, true) orelse return null, .at_ms = clock.nowMs() };
     }
 
@@ -13849,7 +13857,7 @@ fn typeSettled(app: *appdrive.App, win_id: u32, text: []const u8) bool {
     defer before.deinit(app.allocator);
     app.typeText(win_id, text) catch return false;
     if (!changedSince(app, win_id, &before, 15_000, 0.02, null)) return false;
-    _ = app.waitVisualSettle(win_id, 1_000, 15_000, 0.002, null);
+    _ = app.waitVisualSettle(win_id, 1_000, 15_000, 0.02, null); // a caret is less
     return true;
 }
 
@@ -14115,7 +14123,7 @@ fn panelStage(
     const reshown = roundtrip(allocator, sock_path, reshow_req) orelse return "panel-show(full replacement) roundtrip";
     defer allocator.free(reshown);
     if (!mcpHas(reshown, "\"ok\":true")) return "panel-show(full replacement) not ok";
-    _ = app.waitVisualSettle(win_id, 400, 10_000, 0.002, null);
+    _ = app.waitVisualSettle(win_id, 400, 10_000, 0.02, null); // a caret is less
     app.typeText(win_id, "-kept") catch return "typing after the full replacement failed";
     app.pressKey(win_id, "Return") catch return "submitting the full-replacement draft failed";
     if (!waitPanelTextEvent(allocator, app, sock_path, panel_id, "query", "submit", "patched-full-kept"))
@@ -19390,7 +19398,7 @@ fn wsFindBar(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock_pa
     defer ref.deinit(allocator);
     if (!wsAction(allocator, sock_path, "search_open", null)) return "find: search_open action";
     if (!changedSince(app, win, &ref, 8_000, 0.002, null)) return "find: the find bar did not open";
-    _ = app.waitVisualSettle(win, 300, 5_000, 0.002, null);
+    stillButCaret(app, win);
     app.typeText(win, "ZWfind42") catch return "find: typing the query failed";
     app.pressKey(win, "return") catch {};
     var scrolled = false;
@@ -19452,10 +19460,13 @@ fn wsCrossSearch(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
         wsShot(allocator, app, win, "xsearch-entry");
         return "xsearch: the search entry never appeared";
     }
-    _ = app.waitVisualSettle(win, 300, 5_000, 0.002, null);
+    stillButCaret(app, win);
     app.typeText(win, "ZWxs77") catch return "xsearch: typing the query failed";
+    var asked = app.frameRef(win, true) orelse return "xsearch: no frame before the search";
+    defer asked.deinit(allocator);
     app.pressKey(win, "return") catch return "xsearch: running the search failed";
-    _ = app.waitVisualSettle(win, 400, 8_000, 0.002, null);
+    if (!changedSince(app, win, &asked, 8_000, 0.1, null)) return "xsearch: no result was listed";
+    stillButCaret(app, win);
     // The hit list follows the entry: Tab moves to its first row.
     app.pressKey(win, "tab") catch return "xsearch: moving to the first result failed";
     _ = app.waitIdle(200, 2_000);
@@ -19673,14 +19684,14 @@ fn wsBorderReload(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, so
     defer _ = wsClosePane(allocator, sock_path, extra);
     if (!wsFocus(allocator, sock_path, extra)) return "border: focus the new tab";
     if (!wsSendText(allocator, sock_path, extra, "clear\\n")) return "border: clear";
-    _ = app.waitVisualSettle(win, 600, 8_000, 0.001, null);
+    stillButCaret(app, win);
     const before = wsBorderSample(allocator, app, win) orelse {
         wsShot(allocator, app, win, "border-before");
         return "border: no focus border found above the fresh tab's grid";
     };
     if (!wsAction(allocator, sock_path, "reload_config", null)) return "border: reload_config failed";
     _ = c.usleep(500_000);
-    _ = app.waitVisualSettle(win, 600, 8_000, 0.001, null);
+    stillButCaret(app, win);
     const after = wsBorderSample(allocator, app, win) orelse {
         wsShot(allocator, app, win, "border-after");
         return "border: the focus border vanished after a config reload";

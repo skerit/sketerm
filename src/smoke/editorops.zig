@@ -214,7 +214,7 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         // The preview is a daemon search job; give it wall time.
         pumpWall(app, 3_000);
         if (key(app, "ctrl+return")) |e| return e; // apply
-        _ = app.waitIdle(500, 5_000);
+        _ = app.waitIdle(300, 5_000); // less than half a blink
         // Nothing reached the disk: the change is in buffers.
         if (waitDisk(&ctx, pa, "NEEDLE one\n", "project replace wrote the open file behind the user's back")) |e| return e;
         if (waitDisk(&ctx, pb, "NEEDLE two\n", "project replace wrote the unopened file behind the user's back")) |e| return e;
