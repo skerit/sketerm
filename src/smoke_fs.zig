@@ -21,6 +21,7 @@ const imagecodec = @import("util/imagecodec.zig");
 const pathz = @import("util/pathz.zig");
 const reload = @import("editor/reload.zig");
 const thumbs_mod = @import("filebrowser/thumbs.zig");
+const OnlyIf = @import("filebrowser/transfer.zig").OnlyIf;
 const clock = @import("util/clock.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -3595,6 +3596,50 @@ fn crossStage(
         const got = fileSha(dst) orelse fail("cross: collision destination hash");
         const expected = fileSha(src) orelse fail("cross: collision source hash");
         if (!std.mem.eql(u8, &got, &expected)) fail("cross: collision damaged destination");
+        if (!std.mem.eql(u8, res.kindText(), "exists") or !std.mem.eql(u8, retry_res.kindText(), "exists"))
+            failErr("cross: a taken name was not named as the cause", retry_res.messageText());
+    }
+
+    // Opened from another computer, edited here, sent back: it replaces the
+    // version it was made from, not one that somebody wrote meanwhile.
+    {
+        var dir_name: [256]u8 = undefined;
+        var paths: [2][256]u8 = undefined;
+        const there = std.fmt.bufPrint(&dir_name, "{s}/syncback", .{src_dir}) catch unreachable;
+        mkdirAt(there);
+        const theirs = std.fmt.bufPrint(&paths[0], "{s}/notes.txt", .{there}) catch unreachable;
+        const ours = std.fmt.bufPrint(&paths[1], "{s}/notes.txt", .{dst_dir}) catch unreachable;
+        touch(there, "notes.txt", "as opened");
+        const Send = struct {
+            fn run(f: *fsdrive.Fs, from: [2][]const u8, to: [2][]const u8, token: []const u8, policy: []const u8) JobOutcome {
+                const job = f.startCrossCopy(from[0], from[1], to[0], to[1], .{
+                    .resumable = true,
+                    .client_token = token,
+                    .transfer_token = token[0..5],
+                    .conflict = policy,
+                }) catch failErr("cross: start sync-back", f.lastErr());
+                return collectJob(f, job, 120_000);
+            }
+        };
+        const box = "ssh:127.0.0.1";
+        if (!Send.run(&fs, .{ box, theirs }, .{ "", ours }, "open1", "").is("done")) fail("cross: open for editing");
+        var policy_buf: [OnlyIf.max_len]u8 = undefined;
+        const opened = (OnlyIf{ .size = fileSize(ours), .mtime_ms = @divFloor(mtimeNsOf(ours), std.time.ns_per_ms) }).format(&policy_buf);
+        touch(dst_dir, "notes.txt", "edited here");
+        const first = Send.run(&fs, .{ "", ours }, .{ box, theirs }, "back1", opened);
+        if (!first.is("done")) failErr("cross: an untouched file was not synced back", first.messageText());
+        expectText(theirs, "edited here", "cross: sync-back content");
+        touch(there, "notes.txt", "written there");
+        touch(dst_dir, "notes.txt", "edited here again");
+        const refused = Send.run(&fs, .{ "", ours }, .{ box, theirs }, "back2-a", opened);
+        if (!refused.is("error") or !std.mem.eql(u8, refused.kindText(), "conflict"))
+            failErr("cross: a sync-back over a changed file was not refused as a conflict", refused.messageText());
+        expectText(theirs, "written there", "cross: sync-back overwrote a change made there");
+        expectOnly(&fs, there, "notes.txt");
+        // The user's Retry is the same transfer without the condition.
+        const agreed = Send.run(&fs, .{ "", ours }, .{ box, theirs }, "back2-b", "");
+        if (!agreed.is("done")) failErr("cross: agreed sync-back failed", agreed.messageText());
+        expectText(theirs, "edited here again", "cross: agreed sync-back content");
     }
 
     // Root links keep link identity across hosts, including a link

@@ -69,6 +69,13 @@ pub const Intent = struct {
     cancel_requested: bool = false,
     submitted_size: u64 = 0,
     submitted_mtime_ns: i64 = 0,
+    /// Sync-back: the remote version the edits started from, the only one it
+    /// may replace. No time = replace whatever is there.
+    base_size: u64 = 0,
+    base_mtime_ns: i64 = 0,
+    /// Sync-back: what the attempt before this one sent.
+    sent_size: u64 = 0,
+    sent_mtime_ns: i64 = 0,
     /// User-held transfer. A plain defaulted field, not a new State
     /// value: an older build parses the ledger with unknown fields
     /// ignored, so a paused entry still loads there.
@@ -123,6 +130,9 @@ pub const Watch = struct {
     synced_generation: u64 = 0,
     synced_size: u64 = 0,
     synced_mtime_ns: i64 = 0,
+    /// Local version whose sync-back the user turned down.
+    skipped_size: u64 = 0,
+    skipped_mtime_ns: i64 = 0,
 };
 
 pub const BatchItem = struct {

@@ -43,7 +43,8 @@ const Subscriber = struct { ctx: *anyopaque, callback: NotifyFn };
 /// How often orphaned records (an owner that crashed) are looked for.
 const SWEEP_MS: c.guint = 15_000;
 pub const AUTO_RETRIES: u8 = 3;
-pub const RETRY_DELAY_MS: c.guint = 5_000;
+/// Before each automatic attempt. A `var` for the tests, which shorten it.
+pub var retry_delay_ms: c.guint = 5_000;
 
 pub fn retryableFailureKind(kind: []const u8) bool {
     return std.mem.eql(u8, kind, "transport") or std.mem.eql(u8, kind, "unreachable");
@@ -89,6 +90,10 @@ const Intent = struct {
     cancel_requested: bool = false,
     submitted_size: u64 = 0,
     submitted_mtime_ns: i64 = 0,
+    base_size: u64 = 0,
+    base_mtime_ns: i64 = 0,
+    sent_size: u64 = 0,
+    sent_mtime_ns: i64 = 0,
     /// User-held: never submitted, and SIGSTOPped daemon-side while
     /// running. Persisted, so a pause survives a GUI restart.
     paused: bool = false,
@@ -159,6 +164,10 @@ const Intent = struct {
                 .cancel_requested = self.cancel_requested,
                 .submitted_size = self.submitted_size,
                 .submitted_mtime_ns = self.submitted_mtime_ns,
+                .base_size = self.base_size,
+                .base_mtime_ns = self.base_mtime_ns,
+                .sent_size = self.sent_size,
+                .sent_mtime_ns = self.sent_mtime_ns,
                 .paused = self.paused,
                 .ack_job = self.ack_job,
                 .retired = self.retired,
@@ -223,6 +232,8 @@ const Watch = struct {
     synced_generation: u64,
     synced_size: u64,
     synced_mtime_ns: i64,
+    skipped_size: u64 = 0,
+    skipped_mtime_ns: i64 = 0,
     monitor: ?*c.GFileMonitor = null,
 
     fn record(self: *const Watch) store.Record {
@@ -237,6 +248,8 @@ const Watch = struct {
                 .synced_generation = self.synced_generation,
                 .synced_size = self.synced_size,
                 .synced_mtime_ns = self.synced_mtime_ns,
+                .skipped_size = self.skipped_size,
+                .skipped_mtime_ns = self.skipped_mtime_ns,
             },
         };
     }
@@ -820,10 +833,14 @@ pub const Service = struct {
             // Monotonic timestamps cannot survive a restart. Give a
             // recovered retry a fresh full delay rather than running it
             // immediately or persisting a wall-clock deadline.
-            .retry_due_ms = if (value.state == .waiting_retry) nowMs() + RETRY_DELAY_MS else 0,
+            .retry_due_ms = if (value.state == .waiting_retry) nowMs() + retry_delay_ms else 0,
             .cancel_requested = value.cancel_requested,
             .submitted_size = value.submitted_size,
             .submitted_mtime_ns = value.submitted_mtime_ns,
+            .base_size = value.base_size,
+            .base_mtime_ns = value.base_mtime_ns,
+            .sent_size = value.sent_size,
+            .sent_mtime_ns = value.sent_mtime_ns,
             .paused = value.paused,
             .ack_job = value.ack_job,
             .ack_durable = value.ack_job != 0,
@@ -868,6 +885,8 @@ pub const Service = struct {
             .synced_generation = value.synced_generation,
             .synced_size = value.synced_size,
             .synced_mtime_ns = value.synced_mtime_ns,
+            .skipped_size = value.skipped_size,
+            .skipped_mtime_ns = value.skipped_mtime_ns,
         };
         return w;
     }
@@ -974,10 +993,15 @@ pub const Service = struct {
 
     fn connect(self: *Service) void {
         if (self.conn != null or self.shutting_down) return;
-        var conn = muxclient.Conn.connectLocalNewest(self.allocator) catch {
+        const conn = muxclient.Conn.connectLocalNewest(self.allocator) catch {
             self.scheduleRetry();
             return;
         };
+        self.attach(conn);
+    }
+
+    fn attach(self: *Service, link: muxclient.Conn) void {
+        var conn = link;
         conn.setNonBlocking();
         self.conn = conn;
         self.daemon_retry.reset();
@@ -1055,7 +1079,7 @@ pub const Service = struct {
         // to create new work and cannot be bounded by the work retry budget.
         const retry = it.cancel_requested or unresolved or automaticRetryAllowed(it.attempts, true);
         self.setState(it, if (retry) .waiting_retry else .failed);
-        it.retry_due_ms = if (retry) nowMs() + RETRY_DELAY_MS else 0;
+        it.retry_due_ms = if (retry) nowMs() + retry_delay_ms else 0;
         self.replaceMessage(it, "daemon connection lost during transfer");
         if (!retry)
             self.notify("transfer failed: {s}", .{std.fs.path.basename(it.dst_path)});
@@ -1167,11 +1191,11 @@ pub const Service = struct {
                     if (!self.sendJobControl(p.intent.job, "job_pause")) self.disconnect_after_drain = true;
                 }
                 if (p.intent.state == .done)
-                    self.complete(p.intent, true, false, rep.message, false)
+                    self.complete(p.intent, true, false, rep.message, "")
                 else if (p.intent.state == .failed or p.intent.state == .canceled) {
                     const canceled = p.intent.state == .canceled;
                     if (canceled) p.intent.cancel_requested = true;
-                    self.complete(p.intent, false, canceled, rep.message, retryableFailureKind(rep.kind));
+                    self.complete(p.intent, false, canceled, rep.message, rep.kind);
                 }
             }
             self.persist();
@@ -1194,13 +1218,15 @@ pub const Service = struct {
         defer arena.deinit();
         const ev = rawname.readOwned(Event, arena.allocator(), payload) catch return;
         for (self.intents.items) |it| {
-            if (it.job != ev.job or it.retired) continue;
+            // A settled transfer keeps its job number for the acknowledgment,
+            // and a daemon with a fresh journal counts from one again.
+            if (it.job != ev.job or it.retired or !transfer.active(it.state)) continue;
             if (std.mem.eql(u8, ev.ev, "done")) {
-                self.complete(it, true, false, "", false);
+                self.complete(it, true, false, "", "");
             } else if (std.mem.eql(u8, ev.ev, "error") or std.mem.eql(u8, ev.ev, "canceled")) {
                 const canceled = std.mem.eql(u8, ev.ev, "canceled");
                 if (canceled) it.cancel_requested = true;
-                self.complete(it, false, canceled, ev.message, std.mem.eql(u8, ev.ev, "error") and retryableFailureKind(ev.kind));
+                self.complete(it, false, canceled, ev.message, if (canceled) "" else ev.kind);
             } else if (std.mem.eql(u8, ev.ev, "paused") or std.mem.eql(u8, ev.ev, "resumed")) {
                 // The daemon is the authority on whether the helper is
                 // stopped; a pause from another client shows up here.
@@ -1243,7 +1269,7 @@ pub const Service = struct {
         it.ack_job = 0;
         it.ack_durable = false;
         self.setState(it, .waiting_retry);
-        it.retry_due_ms = nowMs() + RETRY_DELAY_MS;
+        it.retry_due_ms = nowMs() + retry_delay_ms;
         it.submission_uncertain = false;
         unclaimIntent(it);
         it.cancel_requested = true;
@@ -1258,7 +1284,7 @@ pub const Service = struct {
         return true;
     }
 
-    fn complete(self: *Service, it: *Intent, ok: bool, canceled: bool, message: []const u8, retryable: bool) void {
+    fn complete(self: *Service, it: *Intent, ok: bool, canceled: bool, message: []const u8, kind: []const u8) void {
         const terminal_job = it.job;
         it.submission_uncertain = false;
         if (!ok) {
@@ -1283,12 +1309,22 @@ pub const Service = struct {
                 self.pump();
                 return;
             }
-            if (!retryable) {
+            // "The source changed": the user saved again, and that is to go too.
+            const saved_since = !std.mem.eql(u8, kind, "conflict") and self.savedSince(it);
+            if (!retryableFailureKind(kind) and !saved_since) {
                 it.ack_job = terminal_job;
                 it.ack_durable = false;
                 self.setState(it, .failed);
-                self.replaceMessage(it, message);
-                self.notify("transfer failed: {s}", .{std.fs.path.basename(it.dst_path)});
+                const name = std.fs.path.basename(it.dst_path);
+                if (it.base_mtime_ns != 0 and std.mem.eql(u8, kind, "conflict")) {
+                    self.replaceMessage(it, "changed there since you opened it; both versions are kept, and Retry replaces that one with yours");
+                    self.notify("not synced back: {s} was changed on {s} meanwhile", .{ name, it.dst_host });
+                } else {
+                    self.replaceMessage(it, message);
+                    // Whoever asked not to replace anything picks another name.
+                    if (!it.no_replace or !std.mem.eql(u8, kind, "exists"))
+                        self.notify("transfer failed: {s}", .{name});
+                }
                 if (!self.writeIntentOk(it)) return;
                 self.pumpAcksNow();
                 self.pump();
@@ -1333,7 +1369,7 @@ pub const Service = struct {
             self.setState(it, .waiting_retry);
             it.ack_job = terminal_job;
             it.ack_durable = false;
-            it.retry_due_ms = nowMs() + RETRY_DELAY_MS;
+            it.retry_due_ms = nowMs() + retry_delay_ms;
             self.replaceMessage(it, message);
             if (!self.writeIntentOk(it)) {
                 // Same rule as above: the identity fields roll back, but
@@ -1348,7 +1384,7 @@ pub const Service = struct {
                 return;
             }
             self.allocator.free(previous_token);
-            self.notify("transfer deferred: {s}", .{std.fs.path.basename(it.dst_path)});
+            if (!saved_since) self.notify("transfer deferred: {s}", .{std.fs.path.basename(it.dst_path)});
             self.armTransferRetry();
             self.pump();
             return;
@@ -1381,9 +1417,14 @@ pub const Service = struct {
                         w.synced_size = fp.size;
                         w.synced_mtime_ns = fp.mtime_ns;
                     } else {
-                        // The file changed after this upload snapshot.
-                        // Ensure a follow-up generation even when the
-                        // monitor coalesced or missed the intermediate event.
+                        // The file changed after this upload snapshot, which
+                        // is what the other computer has now. Ensure a
+                        // follow-up generation even when the monitor
+                        // coalesced or missed the intermediate event.
+                        if (it.submitted_mtime_ns != 0) {
+                            w.synced_size = it.submitted_size;
+                            w.synced_mtime_ns = it.submitted_mtime_ns;
+                        }
                         w.dirty_generation = @max(w.dirty_generation, it.submitted_generation + 1);
                     }
                 }
@@ -1586,6 +1627,10 @@ pub const Service = struct {
         }
         const it = self.createIntent(kind, src_host, src_path, dst_host, dst_path, app_id, watch_token, generation) catch return;
         it.origin = origin;
+        if (kind == .upload) if (self.watchByToken(watch_token)) |w| {
+            it.base_size = w.synced_size;
+            it.base_mtime_ns = w.synced_mtime_ns;
+        };
         self.intents.append(self.allocator, it) catch {
             _ = it.handle.destroyRecord();
             it.destroy(self.allocator);
@@ -1719,6 +1764,9 @@ pub const Service = struct {
         self.next_req +%= 1;
         if (self.next_req == 0) self.next_req = 1;
         if (conn.caps.durable_copy_v2) it.record_version = store.VERSION;
+        if (it.kind == .upload and it.job == 0 and !it.submission_uncertain) {
+            if (self.watchByToken(it.watch_token)) |w| noteSnapshot(it, w);
+        }
         self.pending.append(self.allocator, .{ .req = req, .intent = it }) catch {
             self.setState(it, .failed);
             it.submission_uncertain = false;
@@ -1736,11 +1784,18 @@ pub const Service = struct {
             it.submission_uncertain = false;
             return true;
         }
+        var policy_buf: [transfer.OnlyIf.max_len]u8 = undefined;
         sendFs(self.allocator, conn, .{
             .req = req,
             .op = "cross_copy",
             .path = it.src_path,
             .to = it.dst_path,
+            .conflict = if (it.base_mtime_ns == 0) "" else (transfer.OnlyIf{
+                .size = it.base_size,
+                .mtime_ms = @divFloor(it.base_mtime_ns, std.time.ns_per_ms),
+                .sent_size = it.sent_size,
+                .sent_mtime_ms = @divFloor(it.sent_mtime_ns, std.time.ns_per_ms),
+            }).format(&policy_buf),
             .src_host = it.src_host,
             .dst_host = it.dst_host,
             .@"resume" = true,
@@ -1994,6 +2049,7 @@ pub const Service = struct {
             std.debug.print("sketerm: transfer {s}: illegal phase change {s} -> {s}\n", .{ it.token, @tagName(it.state), @tagName(to) });
         }
         it.state = to;
+        if (to == .canceled and it.kind == .upload) if (self.watchByToken(it.watch_token)) |w| self.skipSyncBack(w);
     }
 
     /// Record a claim by `driver` (null when the holder is not a
@@ -2931,7 +2987,7 @@ pub const Service = struct {
         // resolution, not permission to create another work attempt.
         const retry = it.submission_uncertain or automaticRetryAllowed(it.attempts, true);
         self.setState(it, if (retry) .waiting_retry else .failed);
-        it.retry_due_ms = if (retry) nowMs() + RETRY_DELAY_MS else 0;
+        it.retry_due_ms = if (retry) nowMs() + retry_delay_ms else 0;
         if (!retry) unclaimIntent(it);
         if (!self.writeIntentOk(it)) {
             if (retry) unclaimIntent(it);
@@ -2951,8 +3007,14 @@ pub const Service = struct {
         self.writeIntent(it);
     }
 
+    /// The user's Retry, which also says that a file changed meanwhile may go.
     pub fn retryMediated(self: *Service, token: []const u8) void {
         const it = self.intentByToken(token) orelse return;
+        if (it.state == .failed) it.base_mtime_ns = 0;
+        self.retryFailed(it);
+    }
+
+    fn retryFailed(self: *Service, it: *Intent) void {
         if (it.record_version < store.VERSION or it.state != .failed or it.ack_job != 0) return;
         const fresh = self.newToken() catch return;
         self.allocator.free(it.client_token);
@@ -3035,7 +3097,7 @@ pub const Service = struct {
         it.submission_uncertain = false;
         if (count_attempt) it.attempts +|= 1;
         self.setState(it, .waiting_retry);
-        it.retry_due_ms = nowMs() + RETRY_DELAY_MS;
+        it.retry_due_ms = nowMs() + retry_delay_ms;
         if (!self.writeIntentOk(it)) {
             unclaimIntent(it);
             return false;
@@ -3070,7 +3132,7 @@ pub const Service = struct {
         if (unresolved) it.record_version = store.VERSION;
         const retry = it.cancel_requested or unresolved or automaticRetryAllowed(it.attempts, true);
         self.setState(it, if (retry) .waiting_retry else .failed);
-        it.retry_due_ms = if (retry) nowMs() + RETRY_DELAY_MS else 0;
+        it.retry_due_ms = if (retry) nowMs() + retry_delay_ms else 0;
         it.submission_uncertain = unresolved;
         // Connection teardown destroys every live view-side attempt,
         // including one that is waiting only to re-assert cancellation.
@@ -3156,11 +3218,26 @@ pub const Service = struct {
     }
 
     fn detectOfflineEdit(self: *Service, w: *Watch) void {
-        const fp = fingerprint(w.cache_path) orelse return;
-        if (fp.size != w.synced_size or fp.mtime_ns != w.synced_mtime_ns) {
-            w.dirty_generation += 1;
-            self.writeWatch(w);
+        if (!edited(w)) return;
+        w.dirty_generation += 1;
+        self.writeWatch(w);
+    }
+
+    /// Whether the local copy holds something the user may still want sent.
+    fn edited(w: *const Watch) bool {
+        const fp = fingerprint(w.cache_path) orelse return false;
+        if (fp.size == w.skipped_size and fp.mtime_ns == w.skipped_mtime_ns) return false;
+        return fp.size != w.synced_size or fp.mtime_ns != w.synced_mtime_ns;
+    }
+
+    /// The user called this sync-back off: only a later save starts another.
+    fn skipSyncBack(self: *Service, w: *Watch) void {
+        w.synced_generation = w.dirty_generation;
+        if (fingerprint(w.cache_path)) |fp| {
+            w.skipped_size = fp.size;
+            w.skipped_mtime_ns = fp.mtime_ns;
         }
+        self.writeWatch(w);
     }
 
     fn armWatch(self: *Service, w: *Watch) void {
@@ -3178,12 +3255,40 @@ pub const Service = struct {
     fn onWatchChanged(_: *c.GFileMonitor, _: ?*c.GFile, _: ?*c.GFile, event: c.GFileMonitorEvent, user: ?*anyopaque) callconv(.c) void {
         if (event != c.G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT and event != c.G_FILE_MONITOR_EVENT_CREATED and event != c.G_FILE_MONITOR_EVENT_MOVED_IN) return;
         const w = cast.userData(Watch, user);
-        const fp = fingerprint(w.cache_path) orelse return;
-        if (fp.size == w.synced_size and fp.mtime_ns == w.synced_mtime_ns) return;
+        if (!edited(w)) return;
         w.dirty_generation += 1;
         w.service.writeWatch(w);
+        w.service.resendFailed(w);
         w.service.queueDirtyWatches();
         w.service.pump();
+    }
+
+    /// Saving again tries again: a failed sync-back would hold up every later
+    /// one until somebody pressed Retry. A changed file stays a conflict.
+    fn resendFailed(self: *Service, w: *Watch) void {
+        for (self.intents.items) |it| {
+            if (it.kind != .upload or it.retired or it.state != .failed or !std.mem.eql(u8, it.watch_token, w.token)) continue;
+            noteSnapshot(it, w);
+            return self.retryFailed(it);
+        }
+    }
+
+    /// A new attempt sends the file as it is now, not as it was when queued.
+    fn noteSnapshot(it: *Intent, w: *const Watch) void {
+        const fp = fingerprint(w.cache_path) orelse return;
+        it.submitted_generation = w.dirty_generation;
+        if (fp.size == it.submitted_size and fp.mtime_ns == it.submitted_mtime_ns) return;
+        it.sent_size = it.submitted_size;
+        it.sent_mtime_ns = it.submitted_mtime_ns;
+        it.submitted_size = fp.size;
+        it.submitted_mtime_ns = fp.mtime_ns;
+    }
+
+    fn savedSince(self: *Service, it: *const Intent) bool {
+        if (it.kind != .upload) return false;
+        const w = self.watchByToken(it.watch_token) orelse return false;
+        const fp = fingerprint(w.cache_path) orelse return false;
+        return fp.size != it.submitted_size or fp.mtime_ns != it.submitted_mtime_ns;
     }
 
     fn queueDirtyWatches(self: *Service) void {
@@ -3560,7 +3665,7 @@ test "recovered retry waits and repeated transport loss spends one bounded attem
     }
     try t.expectEqual(store.State.waiting_retry, it.state);
     try t.expectEqual(@as(u8, 2), it.attempts);
-    try t.expect(it.retry_due_ms >= before + RETRY_DELAY_MS);
+    try t.expect(it.retry_due_ms >= before + retry_delay_ms);
 
     it.state = .running;
     it.retry_due_ms = 0;
@@ -3622,7 +3727,7 @@ test "direct transport loss waits and exhausts the same retry budget" {
         service.recordDirectTransportLoss(it);
         try t.expectEqual(failure, it.attempts);
         try t.expectEqual(store.State.waiting_retry, it.state);
-        try t.expect(it.retry_due_ms >= before + RETRY_DELAY_MS);
+        try t.expect(it.retry_due_ms >= before + retry_delay_ms);
         it.state = .running;
     }
     service.recordDirectTransportLoss(it);
@@ -3637,6 +3742,104 @@ test "direct transport loss waits and exhausts the same retry budget" {
     try t.expectEqual(AUTO_RETRIES + 1, it.attempts);
     try t.expectEqual(store.State.waiting_retry, it.state);
     try t.expect(it.retry_due_ms > 0);
+}
+
+test "a sync-back replaces only the version it was edited from, until the user says otherwise" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("xfer-syncback") orelse return error.SkipZigTest;
+    defer td.remove();
+    var saved_state: EnvSave = .{};
+    try saved_state.override("XDG_STATE_HOME", td.pathZ());
+    defer saved_state.restore();
+    const Heard = struct {
+        last: [256]u8 = undefined,
+        len: usize = 0,
+        fn note(ctx: *anyopaque, msg: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.len = msg.len;
+            @memcpy(self.last[0..msg.len], msg);
+        }
+        fn said(self: *@This(), text: []const u8) bool {
+            defer self.len = 0;
+            return if (text.len == 0) self.len == 0 else std.mem.indexOf(u8, self.last[0..self.len], text) != null;
+        }
+    };
+    var heard = Heard{};
+    var service = Service{ .allocator = t.allocator, .shutting_down = true };
+    defer {
+        for (service.intents.items) |it| {
+            it.handle.release();
+            it.destroy(t.allocator);
+        }
+        service.intents.deinit(t.allocator);
+        for (service.watches.items) |w| {
+            w.handle.release();
+            w.destroy(t.allocator);
+        }
+        service.watches.deinit(t.allocator);
+        service.subscribers.deinit(t.allocator);
+    }
+    try service.subscribers.append(t.allocator, .{ .ctx = @ptrCast(&heard), .callback = &Heard.note });
+
+    // Opened from box, edited here.
+    var path_buf: [256:0]u8 = undefined;
+    const cache = try std.fmt.bufPrintSentinel(&path_buf, "{s}/notes", .{td.path()}, 0);
+    const save = struct {
+        fn f(path: [:0]const u8, text: []const u8) !void {
+            const fp = c.fopen(path.ptr, "wb") orelse return error.CreateFailed;
+            defer _ = c.fclose(fp);
+            if (c.fwrite(text.ptr, 1, text.len, fp) != text.len) return error.WriteFailed;
+        }
+    }.f;
+    try save(cache, "as opened");
+    const w = service.ensureWatch("watch", "box", "/srv/notes", cache) orelse return error.NoWatch;
+    service.captureFingerprint(w);
+    const opened = w.synced_mtime_ns;
+    try save(cache, "edited here");
+    service.detectOfflineEdit(w);
+    service.queueDirtyWatches();
+    const it = service.intents.items[0];
+    try t.expect(it.base_size == "as opened".len and it.base_mtime_ns == opened);
+
+    // An older transfer that failed had the same job number.
+    const spent = try service.dupIntent((try store.open(t.allocator, .intent, "spent")).?, .{ .token = "spent", .state = .failed, .job = 5, .dst = .{ .host = "box", .path = "/srv/other" } });
+    try service.intents.insert(t.allocator, 0, spent);
+    it.job = 5;
+    it.state = .running;
+    service.onJob("{\"job\":5,\"ev\":\"error\",\"kind\":\"conflict\",\"message\":\"notes was changed\"}");
+    try t.expectEqual(store.State.failed, spent.state);
+    try t.expectEqual(store.State.failed, it.state);
+    try t.expect(heard.said("not synced back: notes was changed on box"));
+
+    // Saving again asks again under the same condition; Retry drops it.
+    it.ack_job = 0;
+    try save(cache, "edited once more");
+    w.dirty_generation += 1;
+    service.resendFailed(w);
+    try t.expect(it.state == .queued and it.base_mtime_ns == opened);
+    service.setState(it, .failed);
+    service.retryMediated(it.token);
+    try t.expect(it.state == .queued and it.base_mtime_ns == 0);
+
+    // Turned down: this version is not sent again, a later one is.
+    service.setState(it, .failed);
+    try t.expect(service.dismissMediated(it.token));
+    service.detectOfflineEdit(w);
+    service.queueDirtyWatches();
+    try t.expectEqual(@as(usize, 1), service.intents.items.len);
+    try save(cache, "a later save than that");
+    service.detectOfflineEdit(w);
+    service.queueDirtyWatches();
+    try t.expectEqual(@as(usize, 2), service.intents.items.len);
+
+    // A taken name is the sender's to report: it asks for another one.
+    for ([_][]const u8{ "exists", "permanent" }, [_][]const u8{ "", "transfer failed: other" }) |kind, notice| {
+        spent.state = .running;
+        spent.no_replace = true;
+        _ = heard.said("");
+        service.complete(spent, false, false, "destination exists: other", kind);
+        try t.expect(heard.said(notice));
+    }
 }
 
 test "unresolved cancellation retains both recovery ledgers" {
@@ -3665,7 +3868,7 @@ test "unresolved cancellation retains both recovery ledgers" {
         it.destroy(t.allocator);
     }
 
-    service.complete(it, false, false, "source identity could not be proven", false);
+    service.complete(it, false, false, "source identity could not be proven", "permanent");
     try t.expectEqual(store.State.waiting_retry, it.state);
     try t.expect(it.retry_due_ms > 0);
     try t.expect(!it.retired);

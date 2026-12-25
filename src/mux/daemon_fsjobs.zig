@@ -265,7 +265,8 @@ fn stagedCopyFor(self: *Daemon, src: []const u8, dst: []const u8) u64 {
 /// its id — and therefore its staged partials, destination stage,
 /// quarantine and durable move phase. The new attempt's client_token
 /// replaces the spent one, and so does a same-host copy's policy. A
-/// cross-host transfer keeps the policy its phases were journaled under.
+/// cross-host transfer keeps what its phases were journaled under; whether
+/// it may replace a changed file (`transfer.OnlyIf`) is the caller's again.
 /// Returns null when the journal is gone or the respawn fails; the caller
 /// then replays the terminal state.
 fn restartFsJobFromJournal(self: *Daemon, cl: *Client, existing: *FsJob, r: FsOpReq) ?*FsJob {
@@ -287,7 +288,7 @@ fn restartFsJobFromJournal(self: *Daemon, cl: *Client, existing: *FsJob, r: FsOp
         .transfer_token = rec.transfer_token,
         .resumable = true,
         .copy = .{
-            .conflict = if (op == .copy) r.conflict else rec.conflict,
+            .conflict = r.conflict,
             .dir_mode = if (op == .copy) r.dir_mode else "",
             .no_replace = if (op == .copy) r.no_replace else rec.no_replace,
         },

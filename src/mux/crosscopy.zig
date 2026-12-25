@@ -40,6 +40,7 @@ const delayForTest = @import("jobs/common.zig").delayForTest;
 const Backoff = @import("../util/backoff.zig").Backoff;
 const nowMs = @import("../util/clock.zig").nowMs;
 const strz = @import("../util/strz.zig");
+const OnlyIf = @import("../filebrowser/transfer.zig").OnlyIf;
 
 fn connectHostFs(allocator: std.mem.Allocator, host: []const u8) !fsdrive.Fs {
     const conn = if (host.len == 0)
@@ -127,6 +128,10 @@ const CrossCopy = struct {
     /// Reconnects spent so far, across every file in the job.
     reconnects: u32 = 0,
     retryable_transport: bool = false,
+    /// What the failure is to a client that is no transport one (`failKind`).
+    fail_kind: []const u8 = "permanent",
+    /// Replace the destination file only while it is this version.
+    only_if: ?OnlyIf = null,
     /// Set while a reconnect is being reported, so the notice reaches
     /// the panel on the next progress line.
     notice_buf: [160]u8 = undefined,
@@ -272,6 +277,14 @@ const CrossCopy = struct {
         }
     }
 
+    /// `fail` with a cause a client can act on: "exists" (a no-replace
+    /// destination is taken) or "conflict" (`transfer.OnlyIf`).
+    fn failKind(self: *CrossCopy, kind: []const u8, comptime fmt: []const u8, args: anytype) void {
+        if (self.fail_len > 0) return;
+        self.fail_kind = kind;
+        self.fail(fmt, args);
+    }
+
     fn failedReason(self: *const CrossCopy) []const u8 {
         if (self.fail_len == 0) return "cross-host copy failed";
         return self.fail_buf[0..self.fail_len];
@@ -296,7 +309,7 @@ const CrossCopy = struct {
                 return emitError(self.failedReason());
             return emitErrorKind(if (self.retryable_transport) "transport" else "permanent", w.buffered());
         }
-        return emitErrorKind(if (self.retryable_transport) "transport" else "permanent", self.failedReason());
+        return emitErrorKind(if (self.retryable_transport) "transport" else self.fail_kind, self.failedReason());
     }
 
     /// Emit a progress line carrying a human note. The daemon keeps the
@@ -435,6 +448,7 @@ const CrossCopy = struct {
 
     fn copyFile(self: *CrossCopy, src_path: []const u8, dst_path: []const u8, size: u64, allow_resume: bool, no_replace: bool) bool {
         self.progress.setFile(src_path);
+        if (!self.mayReplace(src_path, dst_path)) return false;
         if (allow_resume and !no_replace) {
             var arena_final = std.heap.ArenaAllocator.init(self.allocator);
             defer arena_final.deinit();
@@ -505,6 +519,10 @@ const CrossCopy = struct {
             self.fail("{s}: checksum mismatch after transfer", .{tailOf(dst_path)});
             return false;
         }
+        if (!self.mayReplace(src_path, dst_path)) {
+            self.dst.deletePath(part) catch {};
+            return false;
+        }
         // Verification precedes replacement: a corrupt transfer can
         // never destroy the destination that existed before this job.
         if (!self.renameDstClaimed(part, dst_path, no_replace, &dh, size)) {
@@ -530,6 +548,32 @@ const CrossCopy = struct {
             return false;
         }
         return true;
+    }
+
+    /// Whether the file at `dst_path` is still the version this copy was made
+    /// from. A missing one, or one that already holds the source's bytes, is
+    /// nobody's loss.
+    fn mayReplace(self: *CrossCopy, src_path: []const u8, dst_path: []const u8) bool {
+        const base = self.only_if orelse return true;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const before = self.fail_len;
+        const e = self.statProbe(.dst, arena.allocator(), dst_path) orelse {
+            if (self.retryable_transport) return false;
+            if (isNoEnt(self.dst)) return true;
+            self.fail("cannot inspect {s} on {s}", .{ tailOf(dst_path), self.hostLabel(.dst) });
+            return false;
+        };
+        if (std.mem.eql(u8, e.kind, "file")) {
+            if (base.allows(e.size, e.mtime_ms)) return true;
+            const sh = self.hashCached(.src, src_path);
+            const dh = self.hashCached(.dst, dst_path);
+            if (self.retryable_transport) return false;
+            self.fail_len = before;
+            if (sh != null and dh != null and std.mem.eql(u8, &sh.?, &dh.?)) return true;
+        }
+        self.failKind("conflict", "{s} was changed on {s} meanwhile; nothing was overwritten", .{ tailOf(dst_path), self.hostLabel(.dst) });
+        return false;
     }
 
     const Chunk = struct {
@@ -1373,6 +1417,8 @@ const CrossCopy = struct {
     fn installRenameOnce(self: *CrossCopy, stage: []const u8, dst_root: []const u8) InstallRename {
         self.dst.renameNoReplace(stage, dst_root) catch |err| {
             if (isTransportError(err)) return .transport;
+            if (std.mem.indexOf(u8, self.dst.lastErr(), "EXIST") != null)
+                self.failKind("exists", "destination exists: {s}", .{tailOf(dst_root)});
             self.failOp(.dst, "install", dst_root, err);
             return .failed;
         };
@@ -1395,7 +1441,7 @@ const CrossCopy = struct {
                     return false;
                 }
                 if (final != null) {
-                    self.fail("destination appeared before staged directory install: {s}", .{tailOf(dst_root)});
+                    self.failKind("exists", "destination exists: {s}", .{tailOf(dst_root)});
                     return false;
                 }
                 switch (self.installRename(spec, stage, dst_root)) {
@@ -1911,6 +1957,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         .dst_host = spec.dst_host,
         .no_replace = spec.no_replace,
         .move = spec.delete_src,
+        .only_if = OnlyIf.parse(spec.conflict),
         .progress = .{
             // Seed the journaled counters ONLY when the byte copy is
             // being skipped (resume_phase > 0: cleanup-phase recovery).
@@ -2082,7 +2129,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
                 cc.verifyDestination(&manifest, active_src, spec.dst, root);
             cc.fail_len = before;
             if (!claimed) {
-                cc.fail("destination exists: {s}", .{tailOf(spec.dst)});
+                cc.failKind("exists", "destination exists: {s}", .{tailOf(spec.dst)});
                 return cc.emitFailure();
             }
             already_installed = true;

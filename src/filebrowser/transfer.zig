@@ -46,6 +46,66 @@ pub fn legal(from: State, to: State) bool {
     };
 }
 
+/// The version of an existing file that a copy may replace; anything newer was
+/// written by somebody else. Travels as the copy's `conflict` policy, which an
+/// older daemon ignores.
+pub const OnlyIf = struct {
+    size: u64,
+    mtime_ms: i64,
+    /// What an earlier attempt sent and may have left there. No time = none.
+    sent_size: u64 = 0,
+    sent_mtime_ms: i64 = 0,
+
+    const prefix = "only_if:";
+    pub const max_len = prefix.len + 4 * 21;
+
+    pub fn format(self: OnlyIf, buf: *[max_len]u8) []const u8 {
+        return std.fmt.bufPrint(buf, prefix ++ "{d}:{d}:{d}:{d}", .{ self.size, self.mtime_ms, self.sent_size, self.sent_mtime_ms }) catch unreachable;
+    }
+
+    pub fn parse(policy: []const u8) ?OnlyIf {
+        if (!std.mem.startsWith(u8, policy, prefix)) return null;
+        var it = std.mem.splitScalar(u8, policy[prefix.len..], ':');
+        var parts: [4]i64 = undefined;
+        for (&parts) |*part| part.* = std.fmt.parseInt(i64, it.next() orelse return null, 10) catch return null;
+        return .{
+            .size = std.math.cast(u64, parts[0]) orelse return null,
+            .mtime_ms = parts[1],
+            .sent_size = std.math.cast(u64, parts[2]) orelse return null,
+            .sent_mtime_ms = parts[3],
+        };
+    }
+
+    pub fn allows(self: OnlyIf, size: u64, mtime_ms: i64) bool {
+        if (size == self.size and sameTime(self.mtime_ms, mtime_ms)) return true;
+        return self.sent_mtime_ms != 0 and size == self.sent_size and sameTime(self.sent_mtime_ms, mtime_ms);
+    }
+
+    /// A filesystem that keeps whole seconds (or two) rounds what we set.
+    fn sameTime(ours: i64, theirs: i64) bool {
+        return theirs == ours or (@mod(theirs, 1000) == 0 and @abs(theirs - ours) <= 2000);
+    }
+};
+
+test "a copy replaces only the version it names" {
+    const t = std.testing;
+    var buf: [OnlyIf.max_len]u8 = undefined;
+    var base = OnlyIf{ .size = 12, .mtime_ms = 1_798_195_115_620 };
+    try t.expectEqual(base, OnlyIf.parse(base.format(&buf)).?);
+    try t.expectEqual(@as(?OnlyIf, null), OnlyIf.parse("overwrite"));
+    try t.expect(base.allows(12, base.mtime_ms));
+    try t.expect(base.allows(12, 1_798_195_116_000) and base.allows(12, 1_798_195_114_000));
+    try t.expect(!base.allows(12, base.mtime_ms + 1));
+    try t.expect(!base.allows(13, base.mtime_ms) and !base.allows(12, 1_798_195_118_000));
+    try t.expect(!base.allows(0, 0));
+    // An earlier attempt may have got through before it was given up.
+    base.sent_size = 13;
+    base.sent_mtime_ms = base.mtime_ms + 5;
+    try t.expectEqual(base, OnlyIf.parse(base.format(&buf)).?);
+    try t.expect(base.allows(13, base.mtime_ms + 5) and base.allows(12, base.mtime_ms));
+    try t.expect(!base.allows(13, base.mtime_ms) and !base.allows(12, base.mtime_ms + 5));
+}
+
 /// What a record says about its own liveness, independent of any
 /// view's working set.
 pub const Liveness = struct {

@@ -641,10 +641,6 @@ pub fn dropSupersededRetryRows(self: *BrowserView, fresh: *JobRow) void {
 /// restart the failed job itself (same id, same stage), even though
 /// the per-attempt client_token rotates.
 const COPY_AUTO_RETRIES = file_transfers.AUTO_RETRIES;
-/// Delay before an automatic resume: the daemon-side job already spent
-/// its own reconnect budget, so a host that answers again needs a
-/// moment, not another immediate hammering.
-const COPY_RETRY_DELAY_MS = file_transfers.RETRY_DELAY_MS;
 
 fn requiresDurableCoordinator(move: bool, no_replace: bool) bool {
     return move or no_replace;
@@ -694,7 +690,7 @@ pub fn armRetryTimer(self: *BrowserView) void {
         else if (ack.hc.state == .ready)
             now
         else
-            now + COPY_RETRY_DELAY_MS;
+            now + file_transfers.retry_delay_ms;
         due = earliest(due, candidate);
     }
     if (due) |deadline| {
@@ -972,7 +968,7 @@ fn queueUserCopyAck(self: *BrowserView, token_in: []const u8, job: u64, host: []
         .job = job,
         .token = token,
         .hc = hc,
-        .retry_due_ms = if (hc.state == .ready) 0 else nowMs() + COPY_RETRY_DELAY_MS,
+        .retry_due_ms = if (hc.state == .ready) 0 else nowMs() + file_transfers.retry_delay_ms,
     }) catch {
         self.allocator.free(token);
         return false;
@@ -984,14 +980,14 @@ fn queueUserCopyAck(self: *BrowserView, token_in: []const u8, job: u64, host: []
 pub fn pumpCopyAcks(self: *BrowserView) void {
     for (self.copy_acks.items) |*ack| {
         if (ack.hc.state == .dead) {
-            if (ack.retry_due_ms == 0) ack.retry_due_ms = nowMs() + COPY_RETRY_DELAY_MS;
+            if (ack.retry_due_ms == 0) ack.retry_due_ms = nowMs() + file_transfers.retry_delay_ms;
             continue;
         }
         if (ack.req != 0 or ack.hc.state != .ready or ack.retry_due_ms > nowMs()) continue;
         ack.req = self.nextReq();
         if (self.sendOpResult(ack.hc, .{ .req = ack.req, .op = "job_ack", .job = ack.job }) != .ok) {
             ack.req = 0;
-            ack.retry_due_ms = nowMs() + COPY_RETRY_DELAY_MS;
+            ack.retry_due_ms = nowMs() + file_transfers.retry_delay_ms;
         }
     }
     armRetryTimer(self);

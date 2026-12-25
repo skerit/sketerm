@@ -1894,6 +1894,8 @@ pub const Fs = struct {
         /// Cap the initial dial attempts per side (0 = full budget).
         dial_tries: u32 = 0,
         transfer_token: []const u8 = "",
+        /// A `filebrowser/transfer.zig` `OnlyIf`, or nothing.
+        conflict: []const u8 = "",
     };
 
     /// Start a cross-host copy job on this daemon as the coordinator.
@@ -1918,6 +1920,7 @@ pub const Fs = struct {
             .delete_src = opts.delete_src,
             .no_replace = opts.no_replace,
             .dial_tries = opts.dial_tries,
+            .conflict = opts.conflict,
         });
     }
 
