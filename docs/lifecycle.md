@@ -97,7 +97,8 @@ next broker on the same socket adopts the running workers
   the `'K'` stop byte, so its workers see control EOF and wait for the
   replacement. Only a client whose build is NEWER is heard
   (`src/mux/upgrade.zig`), so windows of an older build that are still
-  open after an install cannot take the new daemon down.
+  open after an install cannot take the new daemon down. A person's
+  `sketerm mux handover` says `by_hand` and is heard whatever its age.
   `Conn.upgradeStaleIdle` sends it whenever the daemon is older and
   advertises the flag, so the GUI's startup upgrade and the browser's
   remote connect now replace a stale daemon that is busy with

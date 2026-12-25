@@ -43,6 +43,131 @@ fn versionOrder(a: []const u8, b: []const u8) std.math.Order {
     return av.order(bv);
 }
 
+/// How a daemon's build stands to this program's.
+pub const Standing = enum {
+    same,
+    /// Older than this program, which asks it to make room.
+    older,
+    /// Newer: it stays unless a person says otherwise (`HANDOVER_COMMAND`).
+    newer,
+    /// Another build of the same version, and one of the two has no commit time (a dev or tarball build).
+    other,
+};
+
+/// What puts the daemon of this program in the place of another, whichever is newer.
+pub const HANDOVER_COMMAND = "sketerm mux handover";
+
+/// `id` is the name the daemon gives its build.
+pub fn standing(daemon: Build, id: []const u8) Standing {
+    return standingOf(.mine, build_options.commit, daemon, id);
+}
+
+fn standingOf(mine: Build, mine_id: []const u8, daemon: Build, id: []const u8) Standing {
+    if (mine.newerThan(daemon)) return .older;
+    if (daemon.newerThan(mine)) return .newer;
+    return if (std.mem.eql(u8, mine_id, id)) .same else .other;
+}
+
+/// What a daemon said to the request to make room.
+pub const Answer = struct {
+    kind: enum {
+        /// Nobody asked, or it could not be told.
+        none,
+        gone,
+        /// It holds something that would be lost; `why` says what.
+        held,
+        /// It keeps its place for another reason (`why`).
+        refused,
+    } = .none,
+    /// Sessions the next daemon takes over.
+    sessions: usize = 0,
+    why_buf: [320]u8 = undefined,
+    why_len: usize = 0,
+
+    /// In words that a person knows, for the middle of a sentence.
+    pub fn why(self: *const Answer) []const u8 {
+        return self.why_buf[0..self.why_len];
+    }
+
+    /// `raw` is the refusal as daemons of any build word it, `jobs` the operations of its listed jobs that run.
+    pub fn refuse(self: *Answer, raw: []const u8, jobs: []const []const u8) void {
+        var w = std.Io.Writer.fixed(&self.why_buf);
+        const held = std.mem.startsWith(u8, raw, BUSY);
+        self.kind = if (held) .held else .refused;
+        (if (held) sayHeld(&w, raw[BUSY.len..], jobs) else w.writeAll(raw)) catch {};
+        self.why_len = w.end;
+    }
+};
+
+const BUSY = "busy: ";
+
+/// Whether a refusal counts running jobs, whose kinds are worth asking for.
+pub fn namesJobs(raw: []const u8) bool {
+    const at = std.mem.indexOf(u8, raw, " running job(s)") orelse return false;
+    return !std.mem.endsWith(u8, raw[0..at], " 0");
+}
+
+/// `held` is "1 running job(s), 0 transfer(s), ..." or a sentence about one session.
+fn sayHeld(w: *std.Io.Writer, held: []const u8, jobs: []const []const u8) !void {
+    if (std.mem.startsWith(u8, held, "session '")) {
+        const rest = held["session '".len..];
+        const end = std.mem.indexOf(u8, rest, "' ") orelse return w.writeAll(held);
+        try w.print("the session \u{201C}{s}\u{201D}, which ", .{rest[0..end]});
+        return w.writeAll(if (std.mem.endsWith(u8, rest, "still starting")) "is just starting" else "is too old to be taken over and has to end first");
+    }
+    var said = false;
+    var parts = std.mem.splitSequence(u8, held, ", ");
+    while (parts.next()) |part| {
+        const space = std.mem.indexOfScalar(u8, part, ' ') orelse continue;
+        const n = std.fmt.parseInt(usize, part[0..space], 10) catch continue;
+        if (n == 0) continue;
+        if (said) try w.writeAll(" and ");
+        said = true;
+        const what = part[space + 1 ..];
+        const s: []const u8 = if (n == 1) "" else "s";
+        if (std.mem.eql(u8, what, "session(s)")) {
+            try w.print("{d} session{s} that it is too old to hand over", .{ n, s });
+        } else if (std.mem.eql(u8, what, "running job(s)")) {
+            try sayJobs(w, n, jobs);
+        } else if (std.mem.eql(u8, what, "transfer(s)")) {
+            try w.print("{d} upload{s} or download{s}", .{ n, s, s });
+        } else if (std.mem.eql(u8, what, "debugger job(s)")) {
+            try w.writeAll("a debugger");
+        } else if (std.mem.eql(u8, what, "open channel(s)")) {
+            try w.print("{d} open connection{s} (a language server of the editor, a forwarded port or a browser)", .{ n, s });
+        } else try w.writeAll(part);
+    }
+    if (!said) try w.writeAll(held);
+}
+
+/// The kinds of the listed jobs, each once; a job that is not listed belongs to a view (sizes, previews, a search).
+fn sayJobs(w: *std.Io.Writer, n: usize, jobs: []const []const u8) !void {
+    const Kind = struct { ops: []const u8, words: []const u8 };
+    const kinds = [_]Kind{
+        .{ .ops = " copy cross_copy ", .words = "a copy" },
+        .{ .ops = " find grep live_find tag_find panelize ", .words = "an open search" },
+        .{ .ops = " delete_tree secure_delete trash trash_restore ", .words = "a deletion" },
+        .{ .ops = " extract archive_create archive_list archive_extract ", .words = "an archive" },
+    };
+    var known: usize = 0;
+    var said = false;
+    for (kinds) |kind| {
+        var hit = false;
+        for (jobs) |op| {
+            const at = std.mem.indexOf(u8, kind.ops, op) orelse continue;
+            if (op.len == 0 or kind.ops[at - 1] != ' ' or kind.ops[at + op.len] != ' ') continue;
+            known += 1;
+            hit = true;
+        }
+        if (!hit) continue;
+        if (said) try w.writeAll(" and ");
+        said = true;
+        try w.writeAll(kind.words);
+    }
+    if (known >= n) return;
+    try w.writeAll(if (said) " and other work on files" else "work for a file manager (counting, a preview or a search)");
+}
+
 /// How often this process lets one build at one place retire. The replacement is normally the
 /// binary next to ours, so once is enough; at home an older window may be faster and start its
 /// own old daemon again, hence `HOME`. On another computer the same build coming back means that
@@ -119,6 +244,40 @@ test "only a build that is known to be newer replaces another" {
     // A request that says nothing, and one with a version nobody can read.
     try t.expect(!(Build{}).newerThan(dev));
     try t.expect(!(Build{ .version = "newest" }).newerThan(release));
+}
+
+test "a daemon stands to this program as same, older, newer or not to be told" {
+    const t = std.testing;
+    const mine: Build = .{ .version = "0.2.6", .time = 200 };
+    try t.expectEqual(Standing.same, standingOf(mine, "v1", mine, "v1"));
+    try t.expectEqual(Standing.older, standingOf(mine, "v1", .{ .version = "0.2.6", .time = 100 }, "v0"));
+    try t.expectEqual(Standing.older, standingOf(mine, "v1", .{ .version = "0.2.6" }, "v0"));
+    try t.expectEqual(Standing.newer, standingOf(mine, "v1", .{ .version = "0.2.6", .time = 300 }, "v2"));
+    try t.expectEqual(Standing.other, standingOf(mine, "v1", .{ .version = "0.2.6", .time = 0 }, "dev"));
+    try t.expectEqual(Standing.same, standingOf(.{ .version = "0.2.6", .time = 0 }, "dev", .{ .version = "0.2.6", .time = 0 }, "dev"));
+}
+
+test "what holds a daemon is said in plain words, from the text of any build" {
+    const t = std.testing;
+    for ([_]struct { raw: []const u8, jobs: []const []const u8 = &.{}, want: []const u8, held: bool = true }{
+        .{
+            .raw = "busy: 1 running job(s), 0 transfer(s), 0 debugger job(s), 1 open channel(s)",
+            .jobs = &.{"live_find"},
+            .want = "an open search and 1 open connection (a language server of the editor, a forwarded port or a browser)",
+        },
+        .{ .raw = "busy: 1 running job(s), 0 transfer(s), 0 debugger job(s), 0 open channel(s)", .jobs = &.{}, .want = "work for a file manager (counting, a preview or a search)" },
+        .{ .raw = "busy: 3 running job(s), 2 transfer(s), 0 debugger job(s), 0 open channel(s)", .jobs = &.{ "copy", "trash" }, .want = "a copy and a deletion and other work on files and 2 uploads or downloads" },
+        .{ .raw = "busy: 2 session(s), 0 running job(s), 0 transfer(s), 0 debugger job(s), 0 open channel(s)", .want = "2 sessions that it is too old to hand over" },
+        .{ .raw = "busy: session 'work' is still starting", .want = "the session \u{201C}work\u{201D}, which is just starting" },
+        .{ .raw = "busy: session 'a b' cannot be handed over (its worker predates adoption)", .want = "the session \u{201C}a b\u{201D}, which is too old to be taken over and has to end first" },
+        .{ .raw = "busy", .want = "busy", .held = false },
+        .{ .raw = "busy: something new", .want = "something new" },
+    }) |case| {
+        var answer: Answer = .{};
+        answer.refuse(case.raw, case.jobs);
+        try t.expectEqualStrings(case.want, answer.why());
+        try t.expect((answer.kind == .held) == case.held);
+    }
 }
 
 test "one build at one place is asked to retire a bounded number of times" {

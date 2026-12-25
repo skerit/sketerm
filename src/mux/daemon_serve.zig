@@ -502,24 +502,25 @@ fn busyReason(self: *Daemon, buf: []u8) ?[]const u8 {
 /// broker adopts them (daemon_adopt.zig). Old daemons ignore the field
 /// and keep refusing a busy retire, which is the safe answer.
 /// Only a client of a newer build is heard: one of 0.2.6 or before asks at
-/// every connect and says nothing about itself.
+/// every connect and says nothing about itself. `by_hand` is a person who
+/// wants the daemon of an older program back.
 pub fn handleQuitIdle(self: *Daemon, cl: *Client, payload: []const u8) void {
     if (self.isWorker()) {
         cl.queueJson(.ok, .{ .ok = false, .@"error" = "a session worker never retires on request; ask the broker" });
         return;
     }
     var buf: [192]u8 = undefined;
-    const Req = struct { handover: bool = false, version: []const u8 = "", build_time: ?i64 = null, build_count: i64 = 0 };
+    const Req = struct { handover: bool = false, version: []const u8 = "", build_time: ?i64 = null, build_count: i64 = 0, by_hand: bool = false };
     var handover = false;
     var newer = false;
     if (std.json.parseFromSlice(Req, self.allocator, payload, .{ .ignore_unknown_fields = true })) |parsed| {
         defer parsed.deinit();
         handover = parsed.value.handover;
-        newer = (upgrade.Build{ .version = parsed.value.version, .time = parsed.value.build_time, .count = parsed.value.build_count }).newerThan(.mine);
+        newer = (upgrade.Build{ .version = parsed.value.version, .time = parsed.value.build_time, .count = parsed.value.build_count }).newerThan(.mine) or parsed.value.by_hand;
     } else |_| {}
     if (!newer) {
         log.info("stays: asked to retire by a client that is not a newer build", .{});
-        cl.queueJson(.ok, .{ .ok = false, .@"error" = "not asked by a newer build" });
+        cl.queueJson(.ok, .{ .ok = false, .@"error" = "not asked by a newer build; `" ++ upgrade.HANDOVER_COMMAND ++ "` replaces it anyway" });
         return;
     }
     if (handover) {
@@ -575,6 +576,12 @@ test "quit_idle retires an idle daemon in one step and refuses a busy one" {
         try testdaemon.expectAnswer(requester, .ok, "\"ok\":false");
         try t.expectEqual(@as(usize, 0), bystander.wbuf.items.len);
     }
+    // Except when a person says so.
+    handleQuitIdle(d, requester, "{\"version\":\"0.0.1\",\"by_hand\":true}");
+    try t.expect(!d.running);
+    try testdaemon.expectAnswer(requester, .ok, "\"ok\":true");
+    _ = try testdaemon.answer(bystander, .gone);
+    d.running = true;
     handleQuitIdle(d, requester, TEST_NEWER);
     try t.expect(!d.running);
     try testdaemon.expectAnswer(requester, .ok, "\"ok\":true");

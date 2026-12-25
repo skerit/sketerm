@@ -88,6 +88,11 @@ const MUX_HELP =
     \\      127.0.0.1:<remote> on the daemon's host over the mux
     \\      connection (SSH/UDP transports included); runs until killed
     \\
+    \\  handover                           put the daemon of this sketerm in
+    \\      place of the one that runs, also of a newer one; the sessions go
+    \\      over and run on. Says what it did, or what is in the way.
+    \\      Windows do this by themselves after an upgrade.
+    \\
     \\Headless GUI apps (no screen needed): `sketerm run <command...>`
     \\runs a command against a private Wayland display and exits with
     \\its status (the Xvfb/xvfb-run replacement); `sketerm-mux display
@@ -265,7 +270,7 @@ pub const Welcome = struct {
 };
 
 fn isSubcommand(s2: []const u8) bool {
-    const known = [_][]const u8{ "list", "attach", "attach-all", "watch-web", "new", "kill", "rename", "spawn", "send", "get-text", "search", "forward" };
+    const known = [_][]const u8{ "list", "attach", "attach-all", "watch-web", "new", "kill", "rename", "spawn", "send", "get-text", "search", "forward", "handover" };
     for (known) |k| {
         if (std.mem.eql(u8, s2, k)) return true;
     }
@@ -465,6 +470,7 @@ pub fn run(allocator: std.mem.Allocator, args_in: []const []const u8) u8 {
     if (std.mem.eql(u8, cmd, "forward") and args.len >= 2) {
         return muxForward(allocator, host, args[1]);
     }
+    if (std.mem.eql(u8, cmd, "handover")) return @import("handover_cli.zig").run(allocator, host);
     _ = c.fputs(MUX_HELP, platform.stdout());
     return 2;
 }

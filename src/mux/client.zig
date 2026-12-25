@@ -863,6 +863,10 @@ pub const Conn = struct {
         return .{ .version = self.serverVersion(), .time = self.server_build_time, .count = self.server_build_count };
     }
 
+    pub fn standing(self: *const Conn) upgrade.Standing {
+        return upgrade.standing(self.serverOrder(), self.serverBuild());
+    }
+
     /// Ask a STALE and IDLE daemon to shut down so the caller's
     /// reconnect autostarts the freshly deployed binary. True = the
     /// daemon agreed and this connection is spent; reconnect. Any
@@ -877,13 +881,33 @@ pub const Conn = struct {
     /// instead: it retires even while holding sessions, whose workers
     /// keep running and are adopted by the replacement broker.
     pub fn upgradeStaleIdle(self: *Conn, allocator: std.mem.Allocator, place: ?[]const u8) bool {
-        if (!self.buildStale() or !upgrade.budget.left(place, self.serverBuild())) return false;
-        if (!self.askRetire(allocator)) return false;
+        var answer: upgrade.Answer = .{};
+        return self.askToMakeRoom(allocator, place, &answer);
+    }
+
+    /// `upgradeStaleIdle` that says in `answer` what stands in the way; it
+    /// stays `.none` when there was nothing to ask.
+    pub fn askToMakeRoom(self: *Conn, allocator: std.mem.Allocator, place: ?[]const u8, answer: *upgrade.Answer) bool {
+        if (!self.buildStale()) return false;
+        if (!upgrade.budget.left(place, self.serverBuild())) {
+            answer.refuse("an older window starts it again each time", &.{});
+            return false;
+        }
+        if (!self.askRetire(allocator, false, answer)) return false;
         upgrade.budget.spend(place, self.serverBuild());
         return true;
     }
 
-    fn askRetire(self: *Conn, allocator: std.mem.Allocator) bool {
+    /// `askToMakeRoom` for a person who said so: the daemon goes whatever
+    /// its age (`upgrade.HANDOVER_COMMAND`), unless it would lose something.
+    pub fn handOver(self: *Conn, allocator: std.mem.Allocator, answer: *upgrade.Answer) bool {
+        return self.askRetire(allocator, true, answer);
+    }
+
+    fn askRetire(self: *Conn, allocator: std.mem.Allocator, by_hand: bool, answer: *upgrade.Answer) bool {
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         if (self.caps.quit_idle) {
             const mine: upgrade.Build = .mine;
             self.sendJson(.quit_idle, .{
@@ -891,15 +915,17 @@ pub const Conn = struct {
                 .version = mine.version,
                 .build_time = mine.time,
                 .build_count = mine.count,
+                .by_hand = by_hand,
             }) catch return false;
             const f = self.recvExpectFor(&.{.ok}, 5_000) catch return false;
             defer f.deinit(allocator);
-            const Reply = struct { ok: bool = false };
-            const parsed = std.json.parseFromSlice(Reply, allocator, f.payload, .{
+            const Reply = struct { ok: bool = false, @"error": []const u8 = "", sessions: usize = 0 };
+            const reply = std.json.parseFromSliceLeaky(Reply, arena, f.payload, .{
                 .ignore_unknown_fields = true,
             }) catch return false;
-            defer parsed.deinit();
-            return parsed.value.ok;
+            answer.sessions = reply.sessions;
+            if (reply.ok) answer.kind = .gone else answer.refuse(reply.@"error", if (upgrade.namesJobs(reply.@"error")) self.runningJobs(arena) orelse &.{} else &.{});
+            return reply.ok;
         }
         // Sessions? `.list` answers with a welcome-shaped frame
         // carrying `sessions` (the mux CLI's own list path).
@@ -910,36 +936,46 @@ pub const Conn = struct {
             const Probe = struct { sessions: []const struct {
                 name: []const u8 = "",
             } = &.{} };
-            const parsed = std.json.parseFromSlice(Probe, allocator, f.payload, .{
+            const parsed = std.json.parseFromSliceLeaky(Probe, arena, f.payload, .{
                 .ignore_unknown_fields = true,
             }) catch return false;
-            defer parsed.deinit();
-            if (parsed.value.sessions.len != 0) return false;
-        }
-        // Live jobs? job_list is req-matched on fs_reply.
-        const req: u32 = 0x5f757067; // arbitrary fixed nonce ("_upg")
-        self.sendJson(.fs_op, .{ .req = req, .op = "job_list" }) catch return false;
-        {
-            const f = self.recvExpectFor(&.{.fs_reply}, 5_000) catch return false;
-            defer f.deinit(allocator);
-            const Probe = struct { req: u32 = 0, ok: bool = false, jobs: []const struct {
-                state: []const u8 = "",
-            } = &.{} };
-            const parsed = std.json.parseFromSlice(Probe, allocator, f.payload, .{
-                .ignore_unknown_fields = true,
-            }) catch return false;
-            defer parsed.deinit();
-            if (parsed.value.req != req or !parsed.value.ok) return false;
-            for (parsed.value.jobs) |j| {
-                if (std.mem.eql(u8, j.state, "running") or std.mem.eql(u8, j.state, "paused"))
-                    return false;
+            if (parsed.sessions.len != 0) {
+                answer.refuse(std.fmt.allocPrint(arena, "busy: {d} session(s)", .{parsed.sessions.len}) catch return false, &.{});
+                return false;
             }
+        }
+        const jobs = self.runningJobs(arena) orelse return false;
+        if (jobs.len > 0) {
+            answer.refuse(std.fmt.allocPrint(arena, "busy: {d} running job(s)", .{jobs.len}) catch return false, jobs);
+            return false;
         }
         // Idle and stale: the long-standing shutdown verb, so even a
         // daemon from before this mechanism can be replaced.
         self.sendJson(.shutdown, .{}) catch return false;
         if (self.recvExpectFor(&.{.ok}, 5_000)) |f| f.deinit(allocator) else |_| {}
+        answer.kind = .gone;
         return true;
+    }
+
+    /// The operations of the daemon's listed jobs that run or are paused;
+    /// null when it did not say.
+    fn runningJobs(self: *Conn, arena: std.mem.Allocator) ?[]const []const u8 {
+        // job_list is req-matched on fs_reply.
+        const req: u32 = 0x5f757067; // arbitrary fixed nonce ("_upg")
+        self.sendJson(.fs_op, .{ .req = req, .op = "job_list" }) catch return null;
+        const f = self.recvExpectFor(&.{.fs_reply}, 5_000) catch return null;
+        defer f.deinit(self.allocator);
+        const Probe = struct { req: u32 = 0, ok: bool = false, jobs: []const struct {
+            state: []const u8 = "",
+            op: []const u8 = "",
+        } = &.{} };
+        const parsed = std.json.parseFromSliceLeaky(Probe, arena, f.payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+        if (parsed.req != req or !parsed.ok) return null;
+        var ops: std.ArrayList([]const u8) = .empty;
+        for (parsed.jobs) |j| {
+            if (std.mem.eql(u8, j.state, "running") or std.mem.eql(u8, j.state, "paused")) ops.append(arena, j.op) catch return null;
+        }
+        return ops.items;
     }
 
     pub fn deinit(self: *Conn) void {
