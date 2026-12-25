@@ -23,7 +23,8 @@ const prelude =
     \\job() {
     \\  printf '{"op":"%s","src":"%s","dst":"%s","job_id":1,"journal_dir":"%s"%s}\n' \
     \\    "$1" "$PWD/$2" "$PWD/$3" "$PWD/jobs" "${4:+,$4}" | "$mux" --job | sed -n \
-    \\    -e 's/.*"ev":"error".*"message":"\([^"]*\)".*/error: \1/p' -e 's/.*"ev":"\(done\|canceled\)".*/\1/p'
+    \\    -e 's/.*"ev":"error".*"message":"\([^"]*\)".*/error: \1/p;t' \
+    \\    -e 's/.*"ev":"done".*"text":"\([^"][^"]*\)".*/done, but \1/p;t' -e 's/.*"ev":"\(done\|canceled\)".*/\1/p'
     \\}
     \\# held VARIABLE JOB...: run a job up to where the variable holds it; `rm hold` lets it go on.
     \\held() {
@@ -34,7 +35,8 @@ const prelude =
     \\
 ;
 
-/// Run `script` and compare what it prints.
+/// Run `script` and compare what it prints; "skip" says that something it
+/// needs is not on this computer.
 fn expect(script: []const u8, want: []const u8) !void {
     const mux = selfexec.binOverride() orelse return error.SkipZigTest;
     if (!platform.is_linux or c.system(unshare ++ "true 2>/dev/null") != 0) return error.SkipZigTest;
@@ -54,6 +56,7 @@ fn expect(script: []const u8, want: []const u8) !void {
     var got: [8192]u8 = undefined;
     const n = c.fread(&got, 1, got.len, pipe);
     _ = c.pclose(pipe);
+    if (std.mem.eql(u8, got[0..n], "skip\n")) return error.SkipZigTest;
     try t.expectEqualStrings(want, got[0..n]);
 }
 
@@ -186,6 +189,34 @@ test "a copy whose source disk went away keeps what arrived and goes on when it 
         \\two
         \\done
         \\tree
+        \\
+    );
+}
+
+test "a folder moved into another one leaves the rights there and takes hard links and attributes along" {
+    try expect(
+        \\command -v setfattr >/dev/null || { echo skip; exit; }
+        \\mkdir -p tree/both tree/new disk plain; mount -t tmpfs none disk; mount -t ramfs none plain
+        \\mkdir -p disk/tree/both; chmod 700 disk/tree/both; chmod 750 tree/new
+        \\echo text > tree/a; ln tree/a tree/both/b; ln tree/a tree/new/c; echo two > two
+        \\setfattr -n user.note -v kept tree/a 2>/dev/null || { echo skip; exit; }
+        \\setfattr -n user.note -v kept tree/new; setfattr -n user.note -v lost two
+        \\job cross_copy tree disk/tree '"delete_src":true,"resume":true'
+        \\cat disk/tree/a disk/tree/both/b disk/tree/new/c; stat -c '%a %n' disk/tree/both disk/tree/new
+        \\for at in a new new/c; do getfattr --only-values -n user.note disk/tree/$at; done; echo
+        \\job cross_copy two plain/two '"delete_src":true'
+        \\ls -A | grep -E 'tree|two|sketerm' || cat plain/two
+        \\
+    ,
+        \\done
+        \\text
+        \\text
+        \\text
+        \\700 disk/tree/both
+        \\750 disk/tree/new
+        \\keptkeptkept
+        \\done, but user.note of two was not kept
+        \\two
         \\
     );
 }

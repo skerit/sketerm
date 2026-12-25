@@ -134,6 +134,8 @@ const CrossCopy = struct {
     unproven: bool = false,
     /// Replace the destination file only while it is this version.
     only_if: ?OnlyIf = null,
+    /// Whether the last `mkdirDst` made the folder.
+    made: bool = false,
     /// Set while a reconnect is being reported, so the notice reaches
     /// the panel on the next progress line.
     notice_buf: [160]u8 = undefined,
@@ -481,7 +483,7 @@ const CrossCopy = struct {
                             self.fail("progress overflow while copying {s}", .{tailOf(dst_path)});
                             return false;
                         }
-                        return true;
+                        return self.carryAttrs(src_path, dst_path);
                     }
                     self.fail_len = before;
                 }
@@ -540,6 +542,7 @@ const CrossCopy = struct {
             self.dst.deletePath(part) catch {};
             return false;
         }
+        if (!self.carryAttrs(src_path, part)) return false;
         // Verification precedes replacement: a corrupt transfer can
         // never destroy the destination that existed before this job.
         if (!self.renameDstClaimed(part, dst_path, no_replace, &dh, size)) {
@@ -805,7 +808,53 @@ const CrossCopy = struct {
         }
     }
 
+    /// Make sure of a folder at the destination. One that this makes gets the
+    /// source's permissions and attributes; one that was there keeps its own.
+    /// Null when it failed, else whether it was made.
+    fn folderDst(self: *CrossCopy, src_path: []const u8, path: []const u8, mode: u32) ?bool {
+        if (!self.mkdirDst(path)) return null;
+        if (!self.made) return false;
+        // At once, since a later attempt no longer knows whose folder it is.
+        self.dst.chmod(path, mode | 0o700) catch {};
+        return if (self.carryAttrs(src_path, path)) true else null;
+    }
+
+    /// A move takes the `user.` attributes of its source along (tags, where a
+    /// download came from): nothing else keeps them. What the destination
+    /// cannot hold is told when the move is done.
+    fn carryAttrs(self: *CrossCopy, src_path: []const u8, dst_path: []const u8) bool {
+        if (!self.move) return true;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const attrs = while (true) {
+            break self.src.attrList(arena.allocator(), src_path) catch |err| {
+                if (!isTransportError(err)) break &.{};
+                if (!self.reconnect(.src)) return false;
+                continue;
+            };
+        };
+        for (attrs) |attr| while (true) {
+            const text = !std.mem.eql(u8, attr.value, "(binary)");
+            const kept: (fsdrive.Error || error{NotText})!void = if (!text)
+                error.NotText
+            else if (std.mem.eql(u8, attr.name, @import("fsserve.zig").TAGS_XATTR))
+                self.dst.tagSet(dst_path, attr.value)
+            else
+                self.dst.attrSet(dst_path, attr.name, attr.value);
+            kept catch |err| {
+                if (err == fsdrive.Error.Timeout or err == fsdrive.Error.NotConnected) {
+                    if (!self.reconnect(.dst)) return false;
+                    continue;
+                }
+                self.progress.lose("{s} of {s} was not kept", .{ attr.name, std.fs.path.basename(src_path) });
+            };
+            break;
+        };
+        return true;
+    }
+
     fn mkdirDst(self: *CrossCopy, path: []const u8) bool {
+        self.made = false;
         while (true) {
             self.dst.mkdir(path) catch |err| {
                 if (err == fsdrive.Error.FsOpFailed and
@@ -824,6 +873,7 @@ const CrossCopy = struct {
                 if (!self.recoverOrFail(.dst, "mkdir", path, err)) return false;
                 continue;
             };
+            self.made = true;
             return true;
         }
     }
@@ -918,6 +968,17 @@ const CrossCopy = struct {
                 self.ino != e.ino or self.mtime_ns != e.mtime_ns or
                 (self.rel.len != 0 and self.ctime_ns != e.ctime_ns))
                 return false;
+            return self.sameContent(e);
+        }
+
+        /// `matches` without the time of the last change to the entry itself,
+        /// which the deletion of another name of the same file moves too.
+        fn matchesTwin(self: *const ManifestItem, e: fsdrive.Entry) bool {
+            return self.kind == manifestKind(e.kind) and self.mode == e.mode and self.dev == e.dev and
+                self.ino == e.ino and self.mtime_ns == e.mtime_ns and self.sameContent(e);
+        }
+
+        fn sameContent(self: *const ManifestItem, e: fsdrive.Entry) bool {
             if (self.kind == .file and self.size != e.size) return false;
             if (self.kind == .link)
                 return std.mem.eql(u8, self.target, e.target orelse "");
@@ -1063,14 +1124,20 @@ const CrossCopy = struct {
         return true;
     }
 
-    fn copyManifest(self: *CrossCopy, manifest: *const Manifest, src_root: []const u8, dst_root: []const u8, root: fsdrive.Entry, allow_resume: bool, claim_root: bool) bool {
+    fn copyManifest(self: *CrossCopy, manifest: *const Manifest, src_root: []const u8, dst_root: []const u8, root: fsdrive.Entry, allow_resume: bool, claim_root: bool, private: bool) bool {
+        var ours = std.DynamicBitSetUnmanaged.initFull(self.allocator, manifest.items.items.len) catch {
+            self.fail("cannot list the folders of {s}", .{tailOf(src_root)});
+            return false;
+        };
+        defer ours.deinit(self.allocator);
+        var root_ours = true;
         if (claim_root) {
             self.dst.mkdir(dst_root) catch |err| {
                 self.fail("create destination {s}: {s}", .{ tailOf(dst_root), if (err == fsdrive.Error.FsOpFailed) self.dst.lastErr() else @errorName(err) });
                 return false;
             };
-        } else if (!self.mkdirDst(dst_root)) return false;
-        for (manifest.items.items) |*item| {
+        } else root_ours = self.folderDst(src_root, dst_root, root.mode) orelse return false;
+        for (manifest.items.items, 0..) |*item, at| {
             var sbuf: [4096]u8 = undefined;
             var dbuf: [4096]u8 = undefined;
             const sp = treePath(&sbuf, src_root, item.rel) orelse {
@@ -1089,7 +1156,7 @@ const CrossCopy = struct {
                 return false;
             }
             switch (item.kind) {
-                .dir => if (!self.mkdirDst(dp)) return false,
+                .dir => if (!(self.folderDst(sp, dp, item.mode) orelse return false)) ours.unset(at),
                 .file => {
                     if (!self.copyFile(sp, dp, item.size, allow_resume, false)) return false;
                     _ = stat_arena.reset(.retain_capacity);
@@ -1110,12 +1177,13 @@ const CrossCopy = struct {
         while (i > 0) {
             i -= 1;
             const item = &manifest.items.items[i];
-            if (item.kind != .dir) continue;
+            if (item.kind != .dir or !(private or ours.isSet(i))) continue;
             var dbuf: [4096]u8 = undefined;
             const dp = treePath(&dbuf, dst_root, item.rel) orelse continue;
             self.dst.chmod(dp, item.mode) catch {};
             self.dst.utimens(dp, item.atime_ms, item.mtime_ms) catch {};
         }
+        if (!private and !root_ours) return true;
         self.dst.chmod(dst_root, root.mode) catch {};
         self.dst.utimens(dst_root, root.atime_ms, root.mtime_ms) catch {};
         return true;
@@ -1630,10 +1698,12 @@ const CrossCopy = struct {
             self.fail("cannot prove source before deletion: {s}", .{tailOf(src_path)});
             return false;
         };
-        if (!item.matches(current)) {
+        // The content is compared below, whatever changed the entry.
+        if (!item.matchesTwin(current)) {
             self.fail("source changed after it was copied; left in place: {s}", .{tailOf(src_path)});
             return false;
         }
+        const changed_ns = current.ctime_ns;
         if (item.kind == .file) {
             const sh = self.hashCached(.src, src_path) orelse return false;
             const dh = self.hashCached(.dst, dst_path) orelse return false;
@@ -1658,7 +1728,7 @@ const CrossCopy = struct {
             self.fail("cannot re-check source before deletion: {s}", .{tailOf(src_path)});
             return false;
         };
-        if (!item.matches(final_source)) {
+        if (!item.matchesTwin(final_source) or final_source.ctime_ns != changed_ns) {
             self.fail("source changed after it was copied; left in place: {s}", .{tailOf(src_path)});
             return false;
         }
@@ -2289,7 +2359,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             };
             if (!cc.copyLink(target, copy_dst, spec.no_replace and !staged_root)) break :blk false;
             break :blk cc.progress.entryDone();
-        } else cc.copyManifest(&manifest, active_src, copy_dst, root, spec.@"resume", spec.no_replace and !staged_root);
+        } else cc.copyManifest(&manifest, active_src, copy_dst, root, spec.@"resume", spec.no_replace and !staged_root, staged_root);
         if (!copied) return cc.emitFailure();
         if (std.mem.eql(u8, root.kind, "dir")) {
             if (!cc.validateManifest(&manifest, active_src, root)) return cc.emitFailure();

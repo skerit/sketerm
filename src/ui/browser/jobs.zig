@@ -1921,7 +1921,11 @@ pub fn onJobEvent(self: *BrowserView, hc: *HostConn, payload: []const u8) void {
         if (!acknowledgeUserCopy(self, row, true))
             self.setStatus("copy completed, but its durable acknowledgment could not be saved");
         refreshJobFreeSpace(self, row);
-        self.setStatusFmt("done: {s}", .{row.label});
+        // A copy that succeeded may still have left something behind.
+        if (row.op.countsBytes() and e.text.len > 0) {
+            row.setMessage(e.text);
+            self.setStatusFmt("done: {s}, but {s}", .{ row.label, e.text });
+        } else self.setStatusFmt("done: {s}", .{row.label});
         if (row.select_dst) selectJobDestination(self, row);
         if (row.undo_op) |u| {
             row.undo_op = null;

@@ -197,6 +197,9 @@ pub const JobRow = struct {
     message: []const u8 = "",
 };
 
+/// One attribute of an `attr_list` reply.
+pub const WireAttr = struct { name: []const u8 = "", value: []const u8 = "" };
+
 /// Superset JSON shape of every fs_reply; absent fields keep their
 /// defaults, unknown (future) fields are ignored.
 /// One host-side application (the `apps` op).
@@ -239,6 +242,9 @@ pub const Reply = struct {
     /// out of watch capacity (kqueue descriptors, inotify slots). The
     /// rows are real; nothing will update them.
     watch_limit: bool = false,
+    /// `attr_list`: the entry's `user.` attributes; "(binary)" stands for a
+    /// value that is no text, or too long to be sent.
+    attrs: []WireAttr = &.{},
     /// `stat` answers with ONE entry rather than a listing.
     entry: ?Entry = null,
     size: u64 = 0,
@@ -939,6 +945,13 @@ pub const Fs = struct {
         const req = self.nextReq();
         try self.sendOp("list", req, .{ .path = path, .attrs = attrs });
         return self.collectListing(req);
+    }
+
+    /// Every `user.` attribute of one entry; the rows live in `arena`.
+    pub fn attrList(self: *Fs, arena: std.mem.Allocator, path: []const u8) Error![]WireAttr {
+        const req = self.nextReq();
+        try self.sendOp("attr_list", req, .{ .path = path });
+        return (try self.awaitReply(arena, req, OP_TIMEOUT_MS)).attrs;
     }
 
     /// Set (or remove, with an empty value) one extended attribute.

@@ -399,6 +399,26 @@ pub const Progress = struct {
     /// stream at high frequency, and a 4 KiB path on every one of them
     /// would cost more than the transfer it describes.
     file_dirty: bool = false,
+    /// What did not come along although the job succeeds: how much, and the
+    /// first of it in words.
+    lost: u32 = 0,
+    lost_buf: [240]u8 = undefined,
+    lost_len: usize = 0,
+
+    pub fn lose(self: *Progress, comptime fmt: []const u8, args: anytype) void {
+        self.lost +|= 1;
+        if (self.lost > 1) return;
+        var raw: [240]u8 = undefined;
+        var w = std.Io.Writer.fixed(&raw);
+        w.print(fmt, args) catch {};
+        self.lost_len = strz.displayText(&self.lost_buf, w.buffered()).len;
+    }
+
+    fn lostText(self: *const Progress, buf: []u8) []const u8 {
+        const first = self.lost_buf[0..self.lost_len];
+        if (self.lost < 2) return first;
+        return std.fmt.bufPrint(buf, "{s}, and {d} more like it", .{ first, self.lost - 1 }) catch first;
+    }
 
     pub fn setFile(self: *Progress, path: []const u8) void {
         var shown: [CURRENT_FILE_MAX]u8 = undefined;
@@ -724,6 +744,7 @@ pub fn persistCrossPhase(spec: Spec, phase: []const u8, progress: *const Progres
 /// Terminal event of a copy job. Its shape is shared by the file and
 /// the tree path so the two can never drift.
 pub fn emitCopyDone(progress: *const Progress) void {
+    var lost: [300]u8 = undefined;
     emit(.{
         .ev = "done",
         .done = progress.done,
@@ -731,6 +752,7 @@ pub fn emitCopyDone(progress: *const Progress) void {
         .resumed_from = progress.resumed,
         .files_done = progress.entries_done,
         .files_total = progress.entries_total,
+        .text = progress.lostText(&lost),
     });
 }
 
