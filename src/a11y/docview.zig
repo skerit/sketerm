@@ -417,52 +417,40 @@ test "docview: caret and multi-selection reporting" {
     try testing.expectEqual(@as(usize, 0), none.len);
 }
 
-test "docview: ChangeLog reports exact char ranges after an edit" {
-    var doc = try Document.initFromBytes(testing.allocator, "abc\ndef\nghi\n");
-    defer doc.deinit();
-    var log = ChangeLog{};
-    doc.addObserver(.{ .ctx = &log, .before_apply = testObserve });
-
-    // Replace "def" (multibyte-aware: insert é once too).
-    const tx_mod = @import("../editor/transaction.zig");
-    var tx = tx_mod.Transaction.init(doc.revision);
-    defer tx.deinit(testing.allocator);
-    try tx.addReplace(testing.allocator, 4, 3, "\u{e9}X");
-    _ = try doc.applyTransaction(&tx);
-
-    var buf: [8]CharChange = undefined;
-    const changes = (log.take(&doc, &buf)).?;
-    try testing.expectEqual(@as(usize, 1), changes.len);
-    try testing.expectEqual(@as(u32, 4), changes[0].start);
-    try testing.expectEqual(@as(u32, 3), changes[0].removed);
-    try testing.expectEqual(@as(u32, 2), changes[0].inserted); // é + X
-    // Consumed: a second take has nothing.
-    try testing.expectEqual(@as(?[]CharChange, null), log.take(&doc, &buf));
+fn testObserve(ctx: *anyopaque, doc: *const Document, edits: []const tr_mod.Edit) void {
+    const log: *ChangeLog = @ptrCast(@alignCast(ctx));
+    log.observe(doc, edits);
 }
 
-test "docview: ChangeLog multi-edit transaction uses post-edit offsets" {
-    var doc = try Document.initFromBytes(testing.allocator, "0123456789");
-    defer doc.deinit();
-    var log = ChangeLog{};
-    doc.addObserver(.{ .ctx = &log, .before_apply = testObserve });
-
-    const tx_mod = @import("../editor/transaction.zig");
-    var tx = tx_mod.Transaction.init(doc.revision);
+/// All of `edits` in one transaction.
+fn change(doc: *Document, edits: []const tr_mod.Edit) !void {
+    var tx = tr_mod.Transaction.init(doc.revision);
     defer tx.deinit(testing.allocator);
-    try tx.addInsert(testing.allocator, 2, "AA"); // +2
-    try tx.addDelete(testing.allocator, 5, 3); // "567" gone
-    _ = try doc.applyTransaction(&tx); // "01AA234\n89"? -> "01AA23489"
+    for (edits) |edit| try tx.addReplace(testing.allocator, edit.offset, edit.deleted_len, edit.inserted);
+    _ = try doc.applyTransaction(&tx);
+}
 
-    var buf: [8]CharChange = undefined;
-    const changes = (log.take(&doc, &buf)).?;
-    try testing.expectEqual(@as(usize, 2), changes.len);
-    try testing.expectEqual(@as(u32, 2), changes[0].start);
-    try testing.expectEqual(@as(u32, 0), changes[0].removed);
-    try testing.expectEqual(@as(u32, 2), changes[0].inserted);
-    // Second edit's start rides the +2 delta of the first.
-    try testing.expectEqual(@as(u32, 7), changes[1].start);
-    try testing.expectEqual(@as(u32, 3), changes[1].removed);
-    try testing.expectEqual(@as(u32, 0), changes[1].inserted);
+test "docview: ChangeLog reports exact character ranges of one transaction, once" {
+    const cases = [_]struct { []const u8, []const tr_mod.Edit, []const CharChange }{
+        .{ "abc\ndef\nghi\n", &.{.{ .offset = 4, .deleted_len = 3, .inserted = "\u{e9}X" }}, &.{.{ .start = 4, .removed = 3, .inserted = 2 }} },
+        // The start of the second is counted after the first.
+        .{
+            "0123456789",
+            &.{ .{ .offset = 2, .deleted_len = 0, .inserted = "AA" }, .{ .offset = 5, .deleted_len = 3, .inserted = "" } },
+            &.{ .{ .start = 2, .removed = 0, .inserted = 2 }, .{ .start = 7, .removed = 3, .inserted = 0 } },
+        },
+    };
+    for (cases) |case| {
+        const text, const edits, const want = case;
+        var doc = try Document.initFromBytes(testing.allocator, text);
+        defer doc.deinit();
+        var log = ChangeLog{};
+        doc.addObserver(.{ .ctx = &log, .before_apply = testObserve });
+        try change(&doc, edits);
+        var buf: [8]CharChange = undefined;
+        try testing.expectEqualSlices(CharChange, want, log.take(&doc, &buf).?);
+        try testing.expectEqual(null, log.take(&doc, &buf));
+    }
 }
 
 test "docview: ChangeLog goes stale on a second transaction, never lies" {
@@ -471,29 +459,12 @@ test "docview: ChangeLog goes stale on a second transaction, never lies" {
     var log = ChangeLog{};
     doc.addObserver(.{ .ctx = &log, .before_apply = testObserve });
 
-    const tx_mod = @import("../editor/transaction.zig");
-    var i: usize = 0;
-    while (i < 2) : (i += 1) {
-        var tx = tx_mod.Transaction.init(doc.revision);
-        defer tx.deinit(testing.allocator);
-        try tx.addInsert(testing.allocator, 0, "x");
-        _ = try doc.applyTransaction(&tx);
-    }
+    for (0..2) |_| try change(&doc, &.{.{ .offset = 0, .deleted_len = 0, .inserted = "x" }});
     var buf: [8]CharChange = undefined;
-    try testing.expectEqual(@as(?[]CharChange, null), log.take(&doc, &buf));
+    try testing.expectEqual(null, log.take(&doc, &buf));
     // The stale flag clears with the take: the next lone edit is exact.
-    var tx = tx_mod.Transaction.init(doc.revision);
-    defer tx.deinit(testing.allocator);
-    try tx.addDelete(testing.allocator, 0, 2);
-    _ = try doc.applyTransaction(&tx);
-    const changes = (log.take(&doc, &buf)).?;
-    try testing.expectEqual(@as(u32, 0), changes[0].start);
-    try testing.expectEqual(@as(u32, 2), changes[0].removed);
-}
-
-fn testObserve(ctx: *anyopaque, doc: *const Document, edits: []const tr_mod.Edit) void {
-    const log: *ChangeLog = @ptrCast(@alignCast(ctx));
-    log.observe(doc, edits);
+    try change(&doc, &.{.{ .offset = 0, .deleted_len = 2, .inserted = "" }});
+    try testing.expectEqualSlices(CharChange, &.{.{ .start = 0, .removed = 2, .inserted = 0 }}, log.take(&doc, &buf).?);
 }
 
 test "docview: the diff region is stable while typing on a line" {

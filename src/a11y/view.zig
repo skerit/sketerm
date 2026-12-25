@@ -453,18 +453,11 @@ pub fn diffChars(old: []const u8, new: []const u8) ?Change {
 
 // ── tests ────────────────────────────────────────────────────────────
 
-const Pool = @import("../grid/style_pool.zig").Pool;
+const Harness = @import("../parser/test_harness.zig").Harness;
 
-fn feed(screen: *Screen, s: []const u8) void {
-    for (s) |ch| switch (ch) {
-        '\r', '\n' => screen.apply(.{ .execute = ch }),
-        else => screen.apply(.{ .print = ch }),
-    };
-}
-
-test "diffChars reads nothing past text that was appended to or cut short" {
-    // Heap copies of the exact size, so a read past the end is out of bounds.
+test "diffChars: the characters between what two texts have in common" {
     const t = std.testing;
+    try t.expectEqual(null, diffChars("abc", "abc"));
     const Case = struct { old: []const u8, new: []const u8, want: Change };
     for ([_]Case{
         .{ .old = "ab", .new = "abc", .want = .{ .del_start = 2, .del_end = 2, .ins_start = 2, .ins_end = 3 } },
@@ -472,7 +465,11 @@ test "diffChars reads nothing past text that was appended to or cut short" {
         .{ .old = "", .new = "é", .want = .{ .del_start = 0, .del_end = 0, .ins_start = 0, .ins_end = 1 } },
         .{ .old = "xé", .new = "xéé", .want = .{ .del_start = 2, .del_end = 2, .ins_start = 2, .ins_end = 3 } },
         .{ .old = "é", .new = "è", .want = .{ .del_start = 0, .del_end = 1, .ins_start = 0, .ins_end = 1 } },
+        .{ .old = "$ ab", .new = "$ abc", .want = .{ .del_start = 4, .del_end = 4, .ins_start = 4, .ins_end = 5 } },
+        .{ .old = "aéb", .new = "aèb", .want = .{ .del_start = 1, .del_end = 2, .ins_start = 1, .ins_end = 2 } },
+        .{ .old = "abcd", .new = "ad", .want = .{ .del_start = 1, .del_end = 3, .ins_start = 1, .ins_end = 1 } },
     }) |case| {
+        // Heap copies of the exact size, so a read past the end is out of bounds.
         const old = try t.allocator.dupe(u8, case.old);
         defer t.allocator.free(old);
         const new = try t.allocator.dupe(u8, case.new);
@@ -483,15 +480,11 @@ test "diffChars reads nothing past text that was appended to or cut short" {
 
 test "snapshot: text, caret, and line/word ranges" {
     const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 10, 3);
-    defer screen.deinit();
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    h.feed("hi there\r\nab"); // cursor parked after "ab" on row 1
 
-    feed(screen, "hi there\r\n");
-    feed(screen, "ab"); // cursor parked after "ab" on row 1
-
-    var snap = try build(screen, testing.allocator);
+    var snap = try build(h.screen, testing.allocator);
     defer snap.deinit();
 
     // Three rows -> three line starts; trailing blanks trimmed.
@@ -512,11 +505,9 @@ test "snapshot: text, caret, and line/word ranges" {
 
 test "snapshot: empty screen is well-formed" {
     const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 5, 2);
-    defer screen.deinit();
-    var snap = try build(screen, testing.allocator);
+    const h = try Harness.open(5, 2);
+    defer h.close();
+    var snap = try build(h.screen, testing.allocator);
     defer snap.deinit();
     try testing.expectEqual(@as(u32, 0), snap.caret);
     // Two blank rows -> a single newline between them, nothing else.
@@ -524,113 +515,38 @@ test "snapshot: empty screen is well-formed" {
     try testing.expectEqual(@as(u32, @intCast(snap.text.len)), snap.char_to_byte[snap.n_chars]);
 }
 
-test "snapshot: normal selection maps to a char range" {
-    const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 10, 3);
-    defer screen.deinit();
-
-    feed(screen, "hi there\r\n");
-    feed(screen, "ab");
-
-    // Select "there" on row 0: cols [3, 8) (end col exclusive).
-    screen.selection.start(0, 3, .normal);
-    screen.selection.extend(0, 8);
-
-    var snap = try build(screen, testing.allocator);
-    defer snap.deinit();
-    try testing.expectEqualStrings("there", snap.byteRange(snap.sel_start.?, snap.sel_end.?));
-
-    // Multi-row: from row 0 col 3 through row 1 col 1 — spans the newline.
-    screen.selection.start(0, 3, .normal);
-    screen.selection.extend(1, 1);
-    var snap2 = try build(screen, testing.allocator);
-    defer snap2.deinit();
-    try testing.expectEqualStrings("there\na", snap2.byteRange(snap2.sel_start.?, snap2.sel_end.?));
-}
-
-test "snapshot: line selection spans whole rows incl. newline" {
-    const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 10, 3);
-    defer screen.deinit();
-    feed(screen, "one\r\n");
-    feed(screen, "two");
-    screen.selection.start(0, 0, .line_select);
-    screen.selection.extend(0, 0);
-    var snap = try build(screen, testing.allocator);
-    defer snap.deinit();
-    try testing.expectEqualStrings("one\n", snap.byteRange(snap.sel_start.?, snap.sel_end.?));
-}
-
-test "snapshot: rectangular and scrollback-only selections stay null" {
-    const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 10, 3);
-    defer screen.deinit();
-    feed(screen, "hi there");
-
-    screen.selection.start(0, 1, .rectangular);
-    screen.selection.extend(1, 3);
-    var snap = try build(screen, testing.allocator);
-    defer snap.deinit();
-    try testing.expect(snap.sel_start == null);
-
-    // Fully in scrollback (negative rows): nothing visible to select.
-    screen.selection.start(-5, 0, .normal);
-    screen.selection.extend(-2, 4);
-    var snap2 = try build(screen, testing.allocator);
-    defer snap2.deinit();
-    try testing.expect(snap2.sel_start == null);
-
-    // Straddling scrollback into row 0 clamps to text start.
-    screen.selection.start(-2, 4, .normal);
-    screen.selection.extend(0, 2);
-    var snap3 = try build(screen, testing.allocator);
-    defer snap3.deinit();
-    try testing.expectEqual(@as(u32, 0), snap3.sel_start.?);
-    try testing.expectEqualStrings("hi", snap3.byteRange(snap3.sel_start.?, snap3.sel_end.?));
-}
-
-test "diffChars: prefix/suffix hull in codepoints" {
-    const testing = std.testing;
-    try testing.expect(diffChars("abc", "abc") == null);
-
-    // Pure insert at the end (typing).
-    const ins = diffChars("$ ab", "$ abc").?;
-    try testing.expectEqual(@as(u32, 4), ins.del_start);
-    try testing.expectEqual(@as(u32, 4), ins.del_end);
-    try testing.expectEqual(@as(u32, 5), ins.ins_end);
-
-    // Replacement in the middle, multibyte-safe: "é" is 1 char.
-    const rep = diffChars("a\xc3\xa9b", "a\xc3\xa8b").?; // aéb -> aèb
-    try testing.expectEqual(@as(u32, 1), rep.del_start);
-    try testing.expectEqual(@as(u32, 2), rep.del_end);
-    try testing.expectEqual(@as(u32, 2), rep.ins_end);
-
-    // Delete-only.
-    const del = diffChars("abcd", "ad").?;
-    try testing.expectEqual(@as(u32, 1), del.del_start);
-    try testing.expectEqual(@as(u32, 3), del.del_end);
-    try testing.expectEqual(@as(u32, 1), del.ins_end);
+test "snapshot: which text is selected" {
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    h.feed("hi there\r\nab");
+    // From a cell { row, column } to before another; rows below 0 are scrollback.
+    const cases = [_]struct { @import("../grid/selection.zig").Mode, [2]i32, [2]i32, ?[]const u8 }{
+        .{ .normal, .{ 0, 3 }, .{ 0, 8 }, "there" },
+        .{ .normal, .{ 0, 3 }, .{ 1, 1 }, "there\na" },
+        .{ .normal, .{ -2, 4 }, .{ 0, 2 }, "hi" },
+        .{ .normal, .{ -5, 0 }, .{ -2, 4 }, null },
+        .{ .line_select, .{ 0, 0 }, .{ 0, 0 }, "hi there\n" },
+        .{ .rectangular, .{ 0, 1 }, .{ 1, 3 }, null },
+    };
+    for (cases) |case| {
+        const mode, const from, const to, const want = case;
+        h.screen.selection.start(from[0], from[1], mode);
+        h.screen.selection.extend(to[0], to[1]);
+        var snap = try build(h.screen, std.testing.allocator);
+        defer snap.deinit();
+        const got: ?[]const u8 = if (snap.sel_start) |start| snap.byteRange(start, snap.sel_end.?) else null;
+        try std.testing.expectEqualDeep(want, got);
+    }
 }
 
 test "snapshot: UTF-16 offsets count astral chars as surrogate pairs" {
     const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 6, 1);
-    defer screen.deinit();
-
+    const h = try Harness.open(6, 1);
+    defer h.close();
     // "a😀b": BMP 'a' = 1 unit, U+1F600 = 2 units (surrogate pair), 'b' = 1.
-    screen.apply(.{ .print = 'a' });
-    screen.apply(.{ .print = 0x1F600 });
-    screen.apply(.{ .print = 'b' });
+    h.feed("a\u{1F600}b");
 
-    var snap = try build(screen, testing.allocator);
+    var snap = try build(h.screen, testing.allocator);
     defer snap.deinit();
 
     // 3 codepoints; char_to_utf16 maps each char's UTF-16 start offset.
@@ -641,55 +557,33 @@ test "snapshot: UTF-16 offsets count astral chars as surrogate pairs" {
     try testing.expectEqual(@as(u32, 4), snap.utf16At(3)); // total UTF-16 length
 }
 
-const VtParser = @import("../parser/vt.zig").Parser;
-const VtEvent = @import("../parser/event.zig").Event;
-
-/// Run real escape sequences (SGR included) through the parser.
-fn feedVt(screen: *Screen, bytes: []const u8) void {
-    const Ctx = struct {
-        screen: *Screen,
-        fn emit(user: ?*anyopaque, ev: VtEvent) void {
-            const self: *@This() = @ptrCast(@alignCast(user.?));
-            var mut = ev;
-            self.screen.apply(ev);
-            mut.deinit(std.testing.allocator);
-        }
-    };
-    var parser = VtParser.init(std.testing.allocator);
-    defer parser.deinit();
-    var ctx: Ctx = .{ .screen = screen };
-    parser.advance(bytes, Ctx.emit, @ptrCast(&ctx));
-}
-
 test "text attributes: runs follow the SGR style and stop at the row" {
     const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 20, 2);
-    defer screen.deinit();
-    feedVt(screen, "ab\x1b[1;31mRED\x1b[0m cd\r\n\x1b[4:3mcurl\x1b[0m");
-    var snap = try build(screen, testing.allocator);
+    const h = try Harness.open(20, 2);
+    defer h.close();
+    h.feed("ab\x1b[1;31mRED\x1b[0m cd\r\n\x1b[4:3mcurl\x1b[0m");
+    var snap = try build(h.screen, testing.allocator);
     defer snap.deinit();
     try testing.expectEqualStrings("abRED cd\ncurl", snap.text);
 
-    const plain = attrRun(&snap, screen, 0).?;
+    const plain = attrRun(&snap, h.screen, 0).?;
     try testing.expectEqual(@as(u32, 0), plain.start);
     try testing.expectEqual(@as(u32, 2), plain.end);
     try testing.expect(!plain.attrs.bold);
 
-    const red = attrRun(&snap, screen, 3).?;
+    const red = attrRun(&snap, h.screen, 3).?;
     try testing.expectEqual(@as(u32, 2), red.start);
     try testing.expectEqual(@as(u32, 5), red.end);
     try testing.expect(red.attrs.bold);
-    try testing.expectEqualSlices(u8, &screen.palette[1], &red.attrs.fg);
+    try testing.expectEqualSlices(u8, &h.screen.palette[1], &red.attrs.fg);
 
     // The newline is a default-looking run of its own.
-    const nl = attrRun(&snap, screen, 8).?;
+    const nl = attrRun(&snap, h.screen, 8).?;
     try testing.expectEqual(@as(u32, 8), nl.start);
     try testing.expectEqual(@as(u32, 9), nl.end);
 
     // A curly underline reads as the error underline, on its own row.
-    const curl = attrRun(&snap, screen, 10).?;
+    const curl = attrRun(&snap, h.screen, 10).?;
     try testing.expectEqual(@as(u32, 9), curl.start);
     try testing.expectEqual(@as(u32, 13), curl.end);
     try testing.expectEqual(TextAttrs.Underline.@"error", curl.attrs.underline);
@@ -700,33 +594,29 @@ test "text attributes: runs follow the SGR style and stop at the row" {
     try testing.expectEqualStrings("weight", pairs[0].name);
     try testing.expectEqualStrings("700", pairs[0].value);
     var want_fg: [16]u8 = undefined;
-    const fg_text = try std.fmt.bufPrint(&want_fg, "{d},{d},{d}", .{ screen.palette[1][0], screen.palette[1][1], screen.palette[1][2] });
+    const fg_text = try std.fmt.bufPrint(&want_fg, "{d},{d},{d}", .{ h.screen.palette[1][0], h.screen.palette[1][1], h.screen.palette[1][2] });
     try testing.expectEqualStrings(fg_text, pairs[4].value);
 }
 
 test "reverse video swaps a cell's resolved colours" {
     const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 10, 1);
-    defer screen.deinit();
-    feedVt(screen, "\x1b[7mX");
-    var snap = try build(screen, testing.allocator);
+    const h = try Harness.open(10, 1);
+    defer h.close();
+    h.feed("\x1b[7mX");
+    var snap = try build(h.screen, testing.allocator);
     defer snap.deinit();
-    const run = attrRun(&snap, screen, 0).?;
-    const plain = defaultAttrs(screen);
+    const run = attrRun(&snap, h.screen, 0).?;
+    const plain = defaultAttrs(h.screen);
     try testing.expectEqualSlices(u8, &plain.bg, &run.attrs.fg);
     try testing.expectEqualSlices(u8, &plain.fg, &run.attrs.bg);
 }
 
 test "cell rects: one row's span, wide chars, and multi-row ranges" {
     const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 12, 3);
-    defer screen.deinit();
-    feedVt(screen, "ab\xe4\xb8\xadcd\r\nxyz");
-    var snap = try build(screen, testing.allocator);
+    const h = try Harness.open(12, 3);
+    defer h.close();
+    h.feed("ab\xe4\xb8\xadcd\r\nxyz");
+    var snap = try build(h.screen, testing.allocator);
     defer snap.deinit();
     try testing.expectEqualStrings("ab\xe4\xb8\xadcd\nxyz\n", snap.text);
     // "中" is char 2 at col 2 and covers two cells; "c" sits at col 4.

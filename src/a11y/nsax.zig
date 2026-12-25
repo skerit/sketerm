@@ -328,81 +328,27 @@ export fn sketerm_nsax_range_cells(
 // against the neutral snapshot. The ObjC shim is verified by `zig build
 // test` linking it on macOS; these run everywhere.
 
-const Screen = @import("../grid/screen.zig").Screen;
-const Pool = @import("../grid/style_pool.zig").Pool;
+const Harness = @import("../parser/test_harness.zig").Harness;
 
-fn feed(screen: *Screen, s: []const u8) void {
-    for (s) |ch| switch (ch) {
-        '\r', '\n' => screen.apply(.{ .execute = ch }),
-        else => screen.apply(.{ .print = ch }),
-    };
-}
-
-test "charForUtf16 is the inverse of utf16At across an astral char" {
+test "a UTF-16 offset names the character it falls in" {
     const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 6, 1);
-    defer screen.deinit();
-
-    // "a😀b": UTF-16 layout is a=0, emoji=1..2 (surrogate pair), b=3.
-    screen.apply(.{ .print = 'a' });
-    screen.apply(.{ .print = 0x1F600 });
-    screen.apply(.{ .print = 'b' });
-
-    var s = try view.build(screen, testing.allocator);
+    const h = try Harness.open(6, 1);
+    defer h.close();
+    h.feed("a\u{1F600}b");
+    var s = try view.build(h.screen, testing.allocator);
     defer s.deinit();
-
-    // Every char's UTF-16 start round-trips back to that char.
-    var ci: u32 = 0;
-    while (ci <= s.n_chars) : (ci += 1) {
-        try testing.expectEqual(ci, charForUtf16(&s, s.utf16At(ci)));
-    }
-    // An offset landing on the trailing surrogate of the emoji (2)
-    // resolves to the emoji char (index 1), not 'b'.
-    try testing.expectEqual(@as(u32, 1), charForUtf16(&s, 2));
-    // Past-the-end clamps to the end-of-text sentinel.
-    try testing.expectEqual(s.n_chars, charForUtf16(&s, 9999));
-}
-
-test "string_for_range slices by UTF-16 offsets, not codepoints" {
-    const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 6, 1);
-    defer screen.deinit();
-
-    screen.apply(.{ .print = 'a' });
-    screen.apply(.{ .print = 0x1F600 });
-    screen.apply(.{ .print = 'b' });
-
-    var s = try view.build(screen, testing.allocator);
-    defer s.deinit();
-
-    // UTF-16 [1,3) is exactly the emoji's surrogate pair → its UTF-8.
-    const c0 = charForUtf16(&s, 1);
-    const c1 = charForUtf16(&s, 3);
-    try testing.expectEqualStrings("\u{1F600}", s.byteRange(c0, c1));
-    // UTF-16 [3,4) is 'b' (would be the wrong char under codepoint math).
-    try testing.expectEqualStrings("b", s.byteRange(charForUtf16(&s, 3), charForUtf16(&s, 4)));
+    // The emoji is two units, 1 and 2; past the end is the end.
+    for ([_]u32{ 0, 1, 1, 2, 3, 3 }, 0..) |char, offset| try testing.expectEqual(char, charForUtf16(&s, @intCast(offset)));
+    try testing.expectEqualStrings("\u{1F600}", s.byteRange(1, 2));
 }
 
 test "line/range mapping over a multi-row screen in UTF-16" {
     const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 10, 3);
-    defer screen.deinit();
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    h.feed("hi\r\nx\u{1F600}\r\nz");
 
-    // `feed` walks bytes, so it can't carry a multibyte codepoint —
-    // apply the emoji as one print, like view.zig's astral test.
-    feed(screen, "hi\r\n");
-    screen.apply(.{ .print = 'x' });
-    screen.apply(.{ .print = 0x1F600 }); // row 1 has an astral char
-    feed(screen, "\r\n");
-    screen.apply(.{ .print = 'z' });
-
-    var s = try view.build(screen, testing.allocator);
+    var s = try view.build(h.screen, testing.allocator);
     defer s.deinit();
 
     // Char layout: row0 "hi"(0,1) \n(2); row1 "x"(3) emoji(4) \n(5);
@@ -425,39 +371,29 @@ test "line/range mapping over a multi-row screen in UTF-16" {
 
 test "the selected range is the selection in UTF-16, else the caret" {
     const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 8, 2);
-    defer screen.deinit();
+    const h = try Harness.open(8, 2);
+    defer h.close();
     // "a😀bc": the emoji is two UTF-16 units, so offsets after it shift.
-    screen.apply(.{ .print = 'a' });
-    screen.apply(.{ .print = 0x1F600 });
-    screen.apply(.{ .print = 'b' });
-    screen.apply(.{ .print = 'c' });
+    h.feed("a\u{1F600}bc");
     {
-        var s = try view.build(screen, testing.allocator);
+        var s = try view.build(h.screen, testing.allocator);
         defer s.deinit();
         try testing.expectEqual(Utf16Range{ .loc = 5, .len = 0 }, selectedUtf16(&s));
     }
     // Select "😀b": cells [1, 4) (the emoji is wide).
-    screen.selection.start(0, 1, .normal);
-    screen.selection.extend(0, 4);
-    var s = try view.build(screen, testing.allocator);
+    h.screen.selection.start(0, 1, .normal);
+    h.screen.selection.extend(0, 4);
+    var s = try view.build(h.screen, testing.allocator);
     defer s.deinit();
     try testing.expectEqual(Utf16Range{ .loc = 1, .len = 3 }, selectedUtf16(&s));
 }
 
 test "a range frame covers the cells its UTF-16 range spans" {
     const testing = std.testing;
-    var pool = try Pool.init(testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(testing.allocator, &pool, 10, 3);
-    defer screen.deinit();
-    screen.apply(.{ .print = 'a' });
-    screen.apply(.{ .print = 0x1F600 });
-    screen.apply(.{ .print = 'b' });
-    feed(screen, "\r\nxy");
-    var s = try view.build(screen, testing.allocator);
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    h.feed("a\u{1F600}b\r\nxy");
+    var s = try view.build(h.screen, testing.allocator);
     defer s.deinit();
     // UTF-16: a=0, emoji=1..2, b=3, newline=4, x=5, y=6.
     try testing.expectEqual(view.CellRect{ .col = 1, .row = 0, .cols = 2, .rows = 1 }, rangeCells(&s, 1, 2, 10));
