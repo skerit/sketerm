@@ -28,6 +28,8 @@ const store = @import("../filebrowser/transfers.zig");
 const transfer = @import("../filebrowser/transfer.zig");
 const xferqueue = @import("../filebrowser/xferqueue.zig");
 const open = @import("browser/open.zig");
+const editorio = @import("editorio.zig");
+const fsdrive = @import("../ipc/fsdrive.zig");
 const pathz = @import("../util/pathz.zig");
 const cast = @import("../util/cast.zig");
 const nowMs = @import("../util/clock.zig").nowMs;
@@ -143,6 +145,22 @@ const Intent = struct {
     /// started the transfer, so a split view does not show every
     /// download twice; ownership/recovery ignore it.
     origin: ?*anyopaque = null,
+    /// `Look`: whether this window has to see for itself that the file an edit
+    /// goes back to is unchanged, and where the links to it lead.
+    look: enum { none, asked, allowed } = .none,
+    landing: []u8 = &.{},
+
+    /// The remote version this may replace, as the daemon is told it.
+    fn onlyIf(self: *const Intent) ?transfer.OnlyIf {
+        if (self.kind != .upload or self.watch_token.len == 0) return null;
+        if (self.base_mtime_ns == 0) return .{};
+        return .{
+            .size = self.base_size,
+            .mtime_ms = @divFloor(self.base_mtime_ns, std.time.ns_per_ms),
+            .sent_size = self.sent_size,
+            .sent_mtime_ms = @divFloor(self.sent_mtime_ns, std.time.ns_per_ms),
+        };
+    }
 
     fn record(self: *const Intent) store.Record {
         return .{
@@ -191,9 +209,75 @@ const Intent = struct {
     }
 
     fn destroy(self: *Intent, a: std.mem.Allocator) void {
-        inline for (.{ self.token, self.client_token, self.src_host, self.src_path, self.dst_host, self.dst_path, self.app_id, self.watch_token, self.message, self.coordinator_host, self.ack_host, self.batch_token }) |s|
+        inline for (.{ self.token, self.client_token, self.src_host, self.src_path, self.dst_host, self.dst_path, self.app_id, self.watch_token, self.message, self.coordinator_host, self.ack_host, self.batch_token, self.landing }) |s|
             a.free(s);
         a.destroy(self);
+    }
+};
+
+/// The remote file an edit goes back to, looked at by this window. A daemon
+/// without `copy_only_if` replaces whatever is there without a word, so the
+/// copy only starts when that is still the version the edit was made from. What
+/// happens there while the copy runs is not seen, and the user is told so.
+const Look = struct {
+    /// Main thread only; null once the service is gone.
+    service: ?*Service,
+    token: []u8,
+    host: []u8,
+    path: []u8,
+    seen: Seen = .unseen,
+
+    const gpa = std.heap.c_allocator;
+    const Seen = union(enum) { unseen, gone, other, file: struct { size: u64, mtime_ms: i64 } };
+
+    fn start(service: *Service, it: *const Intent) !void {
+        const self = try gpa.create(Look);
+        errdefer gpa.destroy(self);
+        const token = try gpa.dupe(u8, it.token);
+        errdefer gpa.free(token);
+        const host = try gpa.dupe(u8, it.dst_host);
+        errdefer gpa.free(host);
+        const path = try gpa.dupe(u8, it.dst_path);
+        errdefer gpa.free(path);
+        self.* = .{ .service = service, .token = token, .host = host, .path = path };
+        try service.looks.append(service.allocator, self);
+        errdefer _ = service.looks.pop();
+        (try std.Thread.spawn(.{}, run, .{self})).detach();
+    }
+
+    fn run(self: *Look) void {
+        editorio.withFs(if (self.host.len == 0) null else self.host, self, see) catch {
+            self.seen = .unseen;
+        };
+        _ = c.g_idle_add(@ptrCast(&done), @ptrCast(self));
+    }
+
+    fn see(self: *Look, fs: *fsdrive.Fs) !void {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var buf: [4096]u8 = undefined;
+        const at = try fs.followLinks(arena.allocator(), &buf, self.path);
+        const real = try gpa.dupe(u8, at.path);
+        gpa.free(self.path);
+        self.path = real;
+        const e = at.entry orelse {
+            if (std.mem.indexOf(u8, fs.lastErr(), "NOENT") == null) return error.CannotLook;
+            self.seen = .gone;
+            return;
+        };
+        self.seen = if (std.mem.eql(u8, e.kind, "file")) .{ .file = .{ .size = e.size, .mtime_ms = e.mtime_ms } } else .other;
+    }
+
+    fn done(user: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = cast.userData(Look, user);
+        defer {
+            inline for (.{ self.token, self.host, self.path }) |s| gpa.free(s);
+            gpa.destroy(self);
+        }
+        const service = self.service orelse return 0;
+        if (std.mem.indexOfScalar(*Look, service.looks.items, self)) |i| _ = service.looks.swapRemove(i);
+        service.looked(self);
+        return 0;
     }
 };
 
@@ -432,6 +516,8 @@ pub const Service = struct {
     pending: std.ArrayList(Pending) = .empty,
     subscribers: std.ArrayList(Subscriber) = .empty,
     drivers: std.ArrayList(Driver) = .empty,
+    looks: std.ArrayList(*Look) = .empty,
+    told_old_daemon: bool = false,
     shutting_down: bool = false,
     refs: usize = 1,
     daemon_retry: Backoff = DAEMON_RETRY,
@@ -488,6 +574,8 @@ pub const Service = struct {
         self.pending.deinit(self.allocator);
         self.subscribers.deinit(self.allocator);
         self.drivers.deinit(self.allocator);
+        for (self.looks.items) |look| look.service = null;
+        self.looks.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -1692,7 +1780,7 @@ pub const Service = struct {
                     legacy_work = true;
                     continue;
                 }
-                if (it.job != 0) continue;
+                if (it.job != 0 or self.mustLook(conn, it)) continue;
                 it.record_version = store.VERSION;
                 it.mediated = true;
                 unclaimIntent(it);
@@ -1732,6 +1820,7 @@ pub const Service = struct {
             }
             if (it.retired or it.mediated or it.paused or it.ack_job != 0) continue;
             if (!current_durable_copy and it.record_version >= store.VERSION) continue;
+            if (self.mustLook(conn, it)) continue;
             const state: ?xferqueue.State = switch (it.state) {
                 .submitting, .running => .running,
                 // A canceled queued record can only get here after a
@@ -1761,6 +1850,38 @@ pub const Service = struct {
         try conn.sendJson(.fs_op, try rawname.bytesIn(arena.allocator(), args));
     }
 
+    /// Whether `it` has to wait for a `Look`, which this starts.
+    fn mustLook(self: *Service, conn: *const muxclient.Conn, it: *Intent) bool {
+        if (conn.caps.copy_only_if or it.job != 0 or it.submission_uncertain or it.state != .queued or it.cancel_requested) return false;
+        if (it.look != .none or it.onlyIf() == null) return it.look == .asked;
+        if (self.watchByToken(it.watch_token)) |w| noteSnapshot(it, w);
+        Look.start(self, it) catch return true;
+        it.look = .asked;
+        return true;
+    }
+
+    fn looked(self: *Service, look: *const Look) void {
+        const it = self.intentByToken(look.token) orelse return;
+        if (it.look != .asked) return;
+        it.look = .none;
+        const base = it.onlyIf();
+        if (it.state != .queued or it.cancel_requested or base == null) return self.pump();
+        switch (look.seen) {
+            .unseen => return self.complete(it, false, false, "cannot see whether the file there is unchanged", "transport"),
+            .gone => {},
+            .other => return self.complete(it, false, false, "not a file any more", "conflict"),
+            .file => |f| if (!base.?.allows(f.size, f.mtime_ms)) return self.complete(it, false, false, "changed", "conflict"),
+        }
+        self.allocator.free(it.landing);
+        it.landing = self.allocator.dupe(u8, look.path) catch &.{};
+        it.look = .allowed;
+        if (!self.told_old_daemon) {
+            self.told_old_daemon = true;
+            self.notify("the sketerm daemon here is older than this window: a change made on {s} while an edit is on its way back is overwritten", .{it.dst_host});
+        }
+        self.pump();
+    }
+
     /// @return false when the connection died mid-submit (the caller
     /// must stop touching `conn`).
     fn submit(self: *Service, conn: *muxclient.Conn, it: *Intent) bool {
@@ -1788,18 +1909,16 @@ pub const Service = struct {
             it.submission_uncertain = false;
             return true;
         }
+        // One look answers for one attempt.
+        const landing = if (it.look == .allowed and it.landing.len != 0) it.landing else it.dst_path;
+        it.look = .none;
         var policy_buf: [transfer.OnlyIf.max_len]u8 = undefined;
         sendFs(self.allocator, conn, .{
             .req = req,
             .op = "cross_copy",
             .path = it.src_path,
-            .to = it.dst_path,
-            .conflict = if (it.base_mtime_ns == 0) "" else (transfer.OnlyIf{
-                .size = it.base_size,
-                .mtime_ms = @divFloor(it.base_mtime_ns, std.time.ns_per_ms),
-                .sent_size = it.sent_size,
-                .sent_mtime_ms = @divFloor(it.sent_mtime_ns, std.time.ns_per_ms),
-            }).format(&policy_buf),
+            .to = landing,
+            .conflict = if (!conn.caps.copy_only_if) "" else if (it.onlyIf()) |base| base.format(&policy_buf) else "",
             .src_host = it.src_host,
             .dst_host = it.dst_host,
             .@"resume" = true,
@@ -3791,7 +3910,9 @@ test "an edit goes back to its computer, one saved meanwhile too, and stops at a
     var bufs: [3][256]u8 = undefined;
     const there = rig.path(&bufs[0], "far/src/notes");
     const here = rig.path(&bufs[1], "near/dst/notes");
-    // As the download that opened it leaves them: one text, one time.
+    // As the download that opened it leaves them: one text, one time. There
+    // it is a link, which has to stay one.
+    try t.expect(c.symlink("real", there.ptr) == 0);
     try rig.write("far/src/notes", "as opened");
     try rig.write("near/dst/notes", "as opened");
     const then = [2]c.struct_timespec{ .{ .tv_sec = 1_700_000_000, .tv_nsec = 0 }, .{ .tv_sec = 1_700_000_000, .tv_nsec = 0 } };
@@ -3838,6 +3959,12 @@ test "an edit goes back to its computer, one saved meanwhile too, and stops at a
         fn third(r: *Rig) bool {
             return r.holds("far/src/notes", "third edit") and r.service.intents.items.len == 0;
         }
+        fn fourth(r: *Rig) bool {
+            return r.holds("far/src/notes", "fourth edit") and r.service.intents.items.len == 0;
+        }
+        fn fifth(r: *Rig) bool {
+            return r.holds("far/src/notes", "fifth edit") and r.service.intents.items.len == 0;
+        }
     };
     const events = Wait{ .rig = &rig, .listen = true };
     try rig.write("near/dst/notes", "first edit");
@@ -3853,6 +3980,19 @@ test "an edit goes back to its computer, one saved meanwhile too, and stops at a
     try t.expect(rig.holds("far/src/notes", "written there"));
     service.retryMediated(service.intents.items[0].token);
     try events.until("the third edit to arrive after all", &Wait.third);
+
+    // A daemon from before that check gets nothing to overwrite either.
+    service.conn.?.caps.copy_only_if = false;
+    try rig.write("near/dst/notes", "fourth edit");
+    try events.until("the fourth edit to arrive", &Wait.fourth);
+    try rig.write("far/src/notes", "written there again");
+    try rig.write("near/dst/notes", "fifth edit");
+    try events.until("the fifth edit to be refused", &Wait.refused);
+    try t.expect(rig.holds("far/src/notes", "written there again"));
+    service.retryMediated(service.intents.items[0].token);
+    try events.until("the fifth edit to arrive after all", &Wait.fifth);
+    var st: c.struct_stat = undefined;
+    try t.expect(c.lstat(there.ptr, &st) == 0 and st.st_mode & c.S_IFMT == c.S_IFLNK and rig.holds("far/src/real", "fifth edit"));
 }
 
 test "a sync-back replaces only the version it was edited from, until the user says otherwise" {

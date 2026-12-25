@@ -448,8 +448,17 @@ const CrossCopy = struct {
         }
     }
 
-    fn copyFile(self: *CrossCopy, src_path: []const u8, dst_path: []const u8, size: u64, allow_resume: bool, no_replace: bool) bool {
+    fn copyFile(self: *CrossCopy, src_path: []const u8, wanted: []const u8, size: u64, allow_resume: bool, no_replace: bool) bool {
         self.progress.setFile(src_path);
+        var arena_links = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_links.deinit();
+        var real_buf: [4096]u8 = undefined;
+        const dst_path = if (self.only_if == null) wanted else while (true) {
+            break (self.dst.followLinks(arena_links.allocator(), &real_buf, wanted) catch |err| {
+                if (!self.recoverOrFail(.dst, "follow", wanted, err)) return false;
+                continue;
+            }).path;
+        };
         if (!self.mayReplace(src_path, dst_path)) return false;
         if (allow_resume and !no_replace) {
             var arena_final = std.heap.ArenaAllocator.init(self.allocator);
@@ -558,6 +567,7 @@ const CrossCopy = struct {
     /// nobody's loss.
     fn mayReplace(self: *CrossCopy, src_path: []const u8, dst_path: []const u8) bool {
         const base = self.only_if orelse return true;
+        if (base.mtime_ms == 0) return true;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const before = self.fail_len;

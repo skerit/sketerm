@@ -1008,11 +1008,11 @@ pub const Fs = struct {
     }
 
     /// Where a path leads once its symlinks are followed, and what is there (null: nothing that can be stat'ed).
-    const Followed = struct { path: []const u8, entry: ?Entry };
+    pub const Followed = struct { path: []const u8, entry: ?Entry };
 
     /// Follow the links in `path`'s last component, one lstat per hop, so it works against any daemon.
     /// The result borrows `buf` and `arena`.
-    fn followLinks(self: *Fs, arena: std.mem.Allocator, buf: *[4096]u8, path: []const u8) Error!Followed {
+    pub fn followLinks(self: *Fs, arena: std.mem.Allocator, buf: *[4096]u8, path: []const u8) Error!Followed {
         if (path.len == 0) return Error.BadRequest;
         var cur = std.fmt.bufPrint(buf, "{s}", .{path}) catch return Error.BadRequest;
         for (0..pathz.MAX_LINK_HOPS + 1) |_| {

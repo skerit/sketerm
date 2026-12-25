@@ -46,12 +46,14 @@ pub fn legal(from: State, to: State) bool {
     };
 }
 
-/// The version of an existing file that a copy may replace; anything newer was
-/// written by somebody else. Travels as the copy's `conflict` policy, which an
-/// older daemon ignores.
+/// An edit that goes back to where its file came from: the version of that file
+/// it may replace, since anything newer was written by somebody else, and
+/// through a link to it rather than instead of the link. No time = any version.
+/// Travels as the copy's `conflict` policy, which a daemon without
+/// `copy_only_if` ignores.
 pub const OnlyIf = struct {
-    size: u64,
-    mtime_ms: i64,
+    size: u64 = 0,
+    mtime_ms: i64 = 0,
     /// What an earlier attempt sent and may have left there. No time = none.
     sent_size: u64 = 0,
     sent_mtime_ms: i64 = 0,
@@ -77,6 +79,7 @@ pub const OnlyIf = struct {
     }
 
     pub fn allows(self: OnlyIf, size: u64, mtime_ms: i64) bool {
+        if (self.mtime_ms == 0) return true;
         if (size == self.size and sameTime(self.mtime_ms, mtime_ms)) return true;
         return self.sent_mtime_ms != 0 and size == self.sent_size and sameTime(self.sent_mtime_ms, mtime_ms);
     }
@@ -98,6 +101,7 @@ test "a copy replaces only the version it names" {
     try t.expect(!base.allows(12, base.mtime_ms + 1));
     try t.expect(!base.allows(13, base.mtime_ms) and !base.allows(12, 1_798_195_118_000));
     try t.expect(!base.allows(0, 0));
+    try t.expect((OnlyIf{}).allows(13, 5));
     // An earlier attempt may have got through before it was given up.
     base.sent_size = 13;
     base.sent_mtime_ms = base.mtime_ms + 5;

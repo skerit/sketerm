@@ -247,6 +247,11 @@ pub const Flag = enum {
     /// what the daemon makes is 0644 or 0755 less its own umask, and a
     /// client that needs it private changes it before it writes.
     fs_create_mode,
+    /// `cross_copy` honors `conflict` `only_if:...` (`transfer.OnlyIf`): an
+    /// edit sent back replaces only the version it was made from, through a
+    /// link to it. Absent = the daemon ignores it and replaces whatever is
+    /// there, so a client compares size and time itself before it asks.
+    copy_only_if,
 };
 
 /// One bool per flag, keyed by wire name; the parsed form on the
