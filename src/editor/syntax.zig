@@ -1463,7 +1463,7 @@ pub const Highlighter = struct {
         }
         const tree = self.primaryTree() orelse return out.toOwnedSlice(alloc);
         const root = ts.ts_tree_root_node(tree);
-        if (!ts.ts_node_is_null(root)) {
+        if (!ts.ts_node_is_null(root) and ts.ts_node_end_point(root).row > 0) {
             var budget: usize = WALK_BUDGET;
             var cursor = ts.ts_tree_cursor_new(root);
             defer ts.ts_tree_cursor_delete(&cursor);
@@ -1536,7 +1536,8 @@ pub const Highlighter = struct {
             const child = ts.ts_tree_cursor_current_node(cursor);
             const s: usize = ts.ts_node_start_byte(child);
             if (s >= to) break;
-            if (ts.ts_node_end_byte(child) > from) {
+            // What is on one line hides none, and holds nothing that does.
+            if (ts.ts_node_end_byte(child) > from and ts.ts_node_end_point(child).row > ts.ts_node_start_point(child).row) {
                 if (s >= from) {
                     if (foldOf(doc, child)) |r| try out.append(alloc, r);
                 }

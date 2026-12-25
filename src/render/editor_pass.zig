@@ -41,6 +41,7 @@ const Atlas = atlas_mod.Atlas;
 const layout_mod = @import("editor_layout.zig");
 const Layout = layout_mod.Layout;
 const LaidLine = layout_mod.LaidLine;
+const Span = layout_mod.Span;
 const viewport_mod = @import("editor_viewport.zig");
 const Anchor = viewport_mod.Anchor;
 const RowIndex = viewport_mod.RowIndex;
@@ -214,6 +215,9 @@ pub const FoldMarker = struct {
     folded: bool,
 };
 
+/// Space between gutter and text.
+pub const MARGIN_X: f32 = 8;
+
 pub const View = struct {
     width_px: f32,
     height_px: f32,
@@ -222,8 +226,7 @@ pub const View = struct {
     /// Horizontal scroll offset in px (wrap-off only; the gutter never
     /// scrolls).
     scroll_x: f32 = 0,
-    /// Horizontal padding between gutter and text.
-    margin_x: f32 = 8,
+    margin_x: f32 = MARGIN_X,
     /// Draw the line-number gutter.
     show_line_numbers: bool = true,
     /// Reserve the fold column. A VIEW flag, not "does this viewport
@@ -309,6 +312,8 @@ pub const EditorPass = struct {
     default_bg: [4]f32 = .{ 0.09, 0.09, 0.12, 1.0 },
 
     instances: std.ArrayList(Instance) = .empty,
+    /// The clusters on screen of the line that is being drawn.
+    spans: std.ArrayList(Span) = .empty,
     allocator: std.mem.Allocator,
 
     /// Lines `Layout.line` was called for during the last buildFrame —
@@ -330,6 +335,7 @@ pub const EditorPass = struct {
 
     pub fn deinit(self: *EditorPass) void {
         self.instances.deinit(self.allocator);
+        self.spans.deinit(self.allocator);
     }
 
     /// Drop GL object ids without deleting them — the context they
@@ -546,6 +552,11 @@ pub const EditorPass = struct {
             defer y = line_bottom;
             if (line_bottom < 0) continue;
             self.max_row_width = @max(self.max_row_width, ll.width);
+            // The rows on screen, and of those that run past its sides
+            // what is between them: a line can be a megabyte long.
+            const row_lo: usize = if (y + line_h < 0) @intFromFloat(@floor(-(y + line_h) / line_h)) else 0;
+            const row_hi = @min(ll.rows.len, row_lo + @as(usize, @intFromFloat(@ceil(view.height_px / line_h))) + 3);
+            const seen = try self.spansOnScreen(ll, row_lo, row_hi, gutter_w - text_x0, view.width_px - text_x0);
 
             // Current-line band, full viewport width behind everything.
             if (band_head) |head| {
@@ -566,13 +577,13 @@ pub const EditorPass = struct {
             // Find-bar match highlights (same per-cluster rule as
             // selections, so they are correct across RTL and wraps).
             // Sorted: a common letter has tens of thousands of them.
-            const first = std.sort.partitionPoint(search.Match, frame.matches, ll.byte_start, struct {
+            const first = std.sort.partitionPoint(search.Match, frame.matches, seen.start, struct {
                 fn above(top: usize, m: search.Match) bool {
                     return m.end <= top;
                 }
             }.above);
             for (frame.matches[first..], first..) |m, mi| {
-                if (m.start > ll.byte_end) break;
+                if (m.start > seen.end) break;
                 const col = if (frame.current_match != null and frame.current_match.? == mi)
                     colors.match_current
                 else
@@ -597,8 +608,7 @@ pub const EditorPass = struct {
                     try self.addGlyphRaw(g, gx, y + asc, 0, colors.gutter_fg, KIND_GUTTER_GLYPH);
                     gx += g.advance;
                 }
-                var row: f32 = 1;
-                while (row < n_rows) : (row += 1) try self.addWrapMark(num_w - GUTTER_PAD, y + row * line_h, line_h, colors.gutter_fg);
+                for (@max(1, row_lo)..@max(1, row_hi)) |row| try self.addWrapMark(num_w - GUTTER_PAD, y + @as(f32, @floatFromInt(row)) * line_h, line_h, colors.gutter_fg);
             }
 
             // Fold chevron. Drawn as geometry rather than a glyph so it
@@ -622,10 +632,10 @@ pub const EditorPass = struct {
             const line_w = @max(1.0, @round(line_h / 16.0));
             var strike = LineRun{ .at = asc - @round(asc * 0.30), .thickness = line_w };
             var under = LineRun{ .at = asc + line_w + 1, .thickness = line_w };
-            for (ll.glyphs) |pg| {
-                const row_y = y + @as(f32, @floatFromInt(pg.row)) * line_h;
+            for (self.spans.items) |sp| for ((try layout.shown(doc, ll, sp.part)).glyphsOf(sp.from, sp.to)) |pg| {
+                const row_y = y + @as(f32, @floatFromInt(sp.row)) * line_h;
                 if (row_y + line_h < 0 or row_y > view.height_px) continue;
-                const gx = text_x0 + pg.x - ll.rows[pg.row].x0;
+                const gx: f32 = @floatCast(text_x0 + sp.dx + pg.x);
                 var fg = colors.text;
                 var struck = false;
                 var underlined = false;
@@ -646,7 +656,7 @@ pub const EditorPass = struct {
                     pg.y_offset,
                     fg,
                 );
-            }
+            };
             try strike.end(self);
             try under.end(self);
 
@@ -732,7 +742,7 @@ pub const EditorPass = struct {
                     const last_row: f32 = @floatFromInt(ll.rows.len - 1);
                     try self.addFoldBadge(
                         atlas,
-                        text_x0 + (last.x1 - last.x0) + 6,
+                        @floatCast(text_x0 + (last.x1 - last.x0) + 6),
                         y + last_row * line_h,
                         line_h,
                         asc,
@@ -764,6 +774,29 @@ pub const EditorPass = struct {
                 }
             }
         }
+    }
+
+    /// Ink may reach this far out of its cluster.
+    const OVERHANG: f32 = 64;
+
+    /// Fill `spans` with what `ll` has on rows [from, to) between `left` and
+    /// `right` of the text's start. @return the document bytes it covers; the
+    /// whole line where that is not known.
+    fn spansOnScreen(self: *EditorPass, ll: *const LaidLine, from: usize, to: usize, left: f32, right: f32) !struct { start: usize, end: usize } {
+        self.spans.clearRetainingCapacity();
+        var start = ll.byte_end;
+        var end = ll.byte_start;
+        var it = ll.spans(from, to);
+        while (it.next()) |whole| {
+            const sp = ll.clip(whole, left - OVERHANG, right + OVERHANG);
+            const p = &ll.parts[sp.part];
+            if (sp.to == sp.from and p.clusters.len > 0) continue;
+            try self.spans.append(self.allocator, sp);
+            if (sp.to == sp.from) continue;
+            start = @min(start, ll.byte_start + p.byte + p.clusters[sp.from].byte_start);
+            end = @max(end, ll.byte_start + p.byte + p.clusters[sp.to - 1].byte_end);
+        }
+        return if (ll.long) .{ .start = start, .end = end } else .{ .start = ll.byte_start, .end = ll.byte_end };
     }
 
     /// First visible line at or after `line` (identity with no folds).
@@ -908,16 +941,14 @@ pub const EditorPass = struct {
         const ls = if (s > ll.byte_start) s - ll.byte_start else 0;
         const le = if (e < ll.byte_end) e - ll.byte_start else ll.text.len;
         var drew = false;
-        for (ll.clusters) |cl| {
-            if (cl.byte_start >= le or cl.byte_end <= ls) continue;
-            const row_y = y + @as(f32, @floatFromInt(cl.row)) * line_h;
-            try self.addSquiggle(
-                text_x0 + cl.x0 - ll.rows[cl.row].x0,
-                row_y + line_h - 1,
-                cl.x1 - cl.x0,
-                color,
-            );
-            drew = true;
+        for (self.spans.items) |sp| {
+            const p = &ll.parts[sp.part];
+            for (p.clusters[sp.from..sp.to]) |cl| {
+                if (p.byte + cl.byte_start >= le or p.byte + cl.byte_end <= ls) continue;
+                const row_y = y + @as(f32, @floatFromInt(sp.row)) * line_h;
+                try self.addSquiggle(@floatCast(text_x0 + sp.dx + cl.x0), row_y + line_h - 1, cl.x1 - cl.x0, color);
+                drew = true;
+            }
         }
         // A diagnostic pointing past the last character of a line (a
         // missing token) covers no cluster; mark the line's end anyway.
@@ -925,7 +956,7 @@ pub const EditorPass = struct {
             const last = ll.rows[ll.rows.len - 1];
             const last_row: f32 = @floatFromInt(ll.rows.len - 1);
             try self.addSquiggle(
-                text_x0 + (last.x1 - last.x0),
+                @floatCast(text_x0 + (last.x1 - last.x0)),
                 y + last_row * line_h + line_h - 1,
                 SQUIGGLE_PERIOD * 2,
                 color,
@@ -947,17 +978,14 @@ pub const EditorPass = struct {
         if (e <= ll.byte_start or s >= ll.byte_end + 1) return;
         const ls = if (s > ll.byte_start) s - ll.byte_start else 0;
         const le = if (e < ll.byte_end) e - ll.byte_start else ll.text.len;
-        for (ll.clusters) |cl| {
-            if (cl.byte_start >= le or cl.byte_end <= ls) continue;
-            const row_y = y + @as(f32, @floatFromInt(cl.row)) * line_h;
-            try self.addRect(
-                KIND_BG,
-                text_x0 + cl.x0 - ll.rows[cl.row].x0,
-                row_y,
-                cl.x1 - cl.x0,
-                line_h,
-                color,
-            );
+        for (self.spans.items) |sp| {
+            const p = &ll.parts[sp.part];
+            if (p.byte >= le or p.byte + p.len <= ls) continue;
+            for (p.clusters[sp.from..sp.to]) |cl| {
+                if (p.byte + cl.byte_start >= le or p.byte + cl.byte_end <= ls) continue;
+                const row_y = y + @as(f32, @floatFromInt(sp.row)) * line_h;
+                try self.addRect(KIND_BG, @floatCast(text_x0 + sp.dx + cl.x0), row_y, cl.x1 - cl.x0, line_h, color);
+            }
         }
     }
 
@@ -976,7 +1004,7 @@ pub const EditorPass = struct {
         const pl = pe.line;
         const w = @max(pl.width, 1.0);
         try self.addRect(KIND_PREEDIT_BG, x0, row_y, w, line_h, colors.preedit_bg);
-        for (pl.glyphs) |pg| {
+        for (pl.parts[0].glyphs) |pg| {
             // A composition never soft-wraps: it renders as one run.
             if (x0 + pg.x + @as(f32, @floatFromInt(pg.glyph.w)) <= self.clip_x0) continue;
             try self.addGlyphRaw(

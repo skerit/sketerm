@@ -14,8 +14,11 @@
 //! what a release build needs and far below what a whole-document parse on
 //! every key took.
 //!
+//! Between the two: one line of 1 MB, minified JSON and plain letters, wrapped
+//! and not, with a letter typed in its middle and the frame built again.
+//!
 //! `--quick` skips the 100MB workloads; `--notes [FILE...]` runs the notes
-//! alone, on real files when some are named.
+//! alone, on real files when some are named; `--line` runs the long line alone.
 
 const std = @import("std");
 const rope_mod = @import("editor/rope.zig");
@@ -433,15 +436,139 @@ fn runNotes(alloc: std.mem.Allocator, texts: []const []const u8) !bool {
     return ok;
 }
 
+// ---- one long line ----------------------------------------------------
+
+const pass_mod = @import("render/editor_pass.zig");
+const EditorPass = pass_mod.EditorPass;
+const SelectionSet = @import("editor/selection.zig").SelectionSet;
+const Lang = @import("editor/syntax.zig").Lang;
+
+/// What a program writes for another program: `total` bytes without a line break.
+fn genJson(alloc: std.mem.Allocator, total: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, "{\"items\":[");
+    var i: usize = 0;
+    var buf: [256]u8 = undefined;
+    while (out.items.len < total) : (i += 1) {
+        try out.appendSlice(alloc, try std.fmt.bufPrint(&buf, "{s}{{\"id\":{d},\"name\":\"item number {d}\",\"on\":{s},\"tags\":[\"a\",\"b{d}\"],\"at\":{{\"x\":{d}.5,\"y\":null}}}}", .{
+            if (i > 0) "," else "", i, i * 7, if (i % 3 == 0) "true" else "false", i % 10, i * 3,
+        }));
+    }
+    try out.appendSlice(alloc, "]}");
+    return out.toOwnedSlice(alloc);
+}
+
+fn runLine(alloc: std.mem.Allocator, name: []const u8, bytes: []const u8, lang: ?Lang, wrapped: bool) !void {
+    const path = atlas_mod.resolveFamilyPath(alloc, "monospace") orelse return;
+    defer alloc.free(path);
+    const atlas = try Atlas.init(alloc, path.ptr, 16);
+    defer atlas.deinit();
+    var book = FontBook.init(atlas);
+    var doc = try Document.initFromBytes(alloc, bytes);
+    defer doc.deinit();
+    var hl: ?Highlighter = if (lang) |l| try Highlighter.init(alloc, l) else null;
+    defer if (hl) |*h| h.deinit();
+    if (hl) |*h| h.attach(&doc);
+    var layout = Layout.init(alloc, &book);
+    defer layout.deinit();
+    if (hl) |*h| layout.hl = h;
+    if (wrapped) layout.setWrapWidth(WIDTH_PX);
+    var pass = EditorPass.init(alloc);
+    defer pass.deinit();
+    var rows = RowIndex.init(alloc);
+    defer rows.deinit();
+    rows.reset(true, doc.rope.lineCount());
+    var sels = try SelectionSet.initSingle(alloc, .caret(doc.rope.len() / 2));
+    defer sels.deinit(alloc);
+
+    std.debug.print("\n--- one line of {d} KB, {s}, {s} ---\n", .{ bytes.len / 1024, name, if (wrapped) "wrapped" else "not wrapped" });
+    var buf: [96]u8 = undefined;
+    const Step = struct { parse: i128 = 0, folds: i128 = 0, line: i128 = 0, frame: i128 = 0 };
+    const show = struct {
+        fn show(l: *Layout, d: *Document, h: ?*Highlighter, p: *EditorPass, r: *RowIndex, s: *SelectionSet, step: *Step) !void {
+            var t = nowNs();
+            if (h) |x| try x.parse(d);
+            step.parse += nowNs() - t;
+            t = nowNs();
+            // The fold marks of the lines in view, which is all of the file.
+            if (h) |x| d.rope.alloc.free(try x.foldRegionsIn(d.rope.alloc, d, 0, d.rope.len()));
+            step.folds += nowNs() - t;
+            t = nowNs();
+            l.frame();
+            const ll = try l.line(d, 0);
+            const at = Layout.caretPos(ll, s.primary().head);
+            step.line += nowNs() - t;
+            t = nowNs();
+            try p.buildFrame(.{
+                .layout = l,
+                .doc = d,
+                .sels = s,
+                .rows = r,
+                .theme = l.theme,
+                .view = .{
+                    .width_px = WIDTH_PX,
+                    .height_px = ROWS * l.lineHeight(),
+                    .anchor = .{ .row = at.row -| ROWS / 2 },
+                    .scroll_x = @max(0, at.x - WIDTH_PX / 2),
+                },
+            });
+            step.frame += nowNs() - t;
+        }
+    }.show;
+    var first: Step = .{};
+    var t0 = nowNs();
+    try show(&layout, &doc, if (hl) |*h| h else null, &pass, &rows, &sels, &first);
+    row("the first frame", nowNs() - t0, std.fmt.bufPrint(&buf, "parse {d:.1}, layout {d:.1}, frame {d:.1}, {d} quads", .{ ms(first.parse), ms(first.line), ms(first.frame), pass.instances.items.len }) catch "");
+    var worst: i128 = 0;
+    var steps: Step = .{};
+    const keys = 20;
+    t0 = nowNs();
+    for (0..keys) |_| {
+        const a = nowNs();
+        const at = sels.primary().head;
+        var tx = tr.Transaction.init(doc.revision);
+        defer tx.deinit(alloc);
+        try tx.addInsert(alloc, at, "x");
+        _ = try doc.applyTransaction(&tx);
+        sels.sels.items[0] = .caret(at + 1);
+        try show(&layout, &doc, if (hl) |*h| h else null, &pass, &rows, &sels, &steps);
+        worst = @max(worst, nowNs() - a);
+    }
+    row("a letter in the middle, the frame again", @divTrunc(nowNs() - t0, keys), std.fmt.bufPrint(&buf, "slowest {d:.1}; parse {d:.2}, folds {d:.2}, layout {d:.2}, frame {d:.2}", .{ ms(worst), ms(steps.parse) / keys, ms(steps.folds) / keys, ms(steps.line) / keys, ms(steps.frame) / keys }) catch "");
+    steps = .{};
+    t0 = nowNs();
+    for (0..keys) |_| {
+        sels.sels.items[0] = .caret(sels.primary().head + 1);
+        try show(&layout, &doc, if (hl) |*h| h else null, &pass, &rows, &sels, &steps);
+    }
+    row("a step to the right", @divTrunc(nowNs() - t0, keys), "");
+    std.debug.print("  memory of the layout                   {d:>10.1} MB\n", .{@as(f64, @floatFromInt(layout.cached_bytes)) / 1048576.0});
+}
+
+fn runLines(alloc: std.mem.Allocator) !void {
+    const json = try genJson(alloc, 1024 * 1024);
+    defer alloc.free(json);
+    const letters = try genOneLine(alloc, 1024 * 1024);
+    defer alloc.free(letters);
+    for ([_]bool{ false, true }) |wrapped| {
+        try runLine(alloc, "minified JSON", json, .json, wrapped);
+        try runLine(alloc, "letters", letters, null, wrapped);
+    }
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const alloc = std.heap.c_allocator;
     var quick = false;
     var notes_only = false;
+    var line_only = false;
     var texts: std.ArrayList([]const u8) = .empty;
     for (init.args.vector[1..]) |raw| {
         const arg = std.mem.span(raw);
-        if (std.mem.eql(u8, arg, "--quick")) quick = true else if (std.mem.eql(u8, arg, "--notes")) notes_only = true else try texts.append(alloc, try readFile(alloc, raw));
+        if (std.mem.eql(u8, arg, "--quick")) quick = true else if (std.mem.eql(u8, arg, "--notes")) notes_only = true else if (std.mem.eql(u8, arg, "--line")) line_only = true else try texts.append(alloc, try readFile(alloc, raw));
     }
+    if (!notes_only) try runLines(alloc);
+    if (line_only) return;
     if (texts.items.len == 0) {
         // 95 notes, a few very long and most around 200 KB.
         for (0..95) |i| try texts.append(alloc, try genNote(alloc, 100 * 1024 + (94 - i) * (94 - i) * 380 / 9, i));

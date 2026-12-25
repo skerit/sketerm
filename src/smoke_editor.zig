@@ -80,7 +80,7 @@ fn checkRtlLine(
     const ll = try layout.line(doc, line_idx);
     std.debug.print(
         "smoke-editor: {s} line runs={d} notdef={d} clusters={d}\n",
-        .{ name, ll.n_runs, ll.n_notdef, ll.clusters.len },
+        .{ name, ll.n_runs, ll.n_notdef, ll.parts[0].clusters.len },
     );
     if (ll.n_runs < 2) {
         std.debug.print("smoke-editor: FAIL — mixed-script {s} line itemized as one run\n", .{name});
@@ -101,9 +101,9 @@ fn checkRtlLine(
     // renders LEFT of an earlier byte.
     const span_start = std.mem.indexOf(u8, ll.text, marker).?;
     var saw_reversal = false;
-    for (ll.clusters) |a_cl| {
+    for (ll.parts[0].clusters) |a_cl| {
         if (a_cl.byte_start < span_start) continue;
-        for (ll.clusters) |b_cl| {
+        for (ll.parts[0].clusters) |b_cl| {
             if (b_cl.byte_start > a_cl.byte_start and b_cl.x0 < a_cl.x0) saw_reversal = true;
         }
     }
@@ -392,7 +392,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         var li: usize = 0;
         while (li < n_lines) : (li += 1) {
             const ll = try layout.line(&doc, li);
-            total_glyphs += ll.glyphs.len;
+            total_glyphs += ll.parts[0].glyphs.len;
             total_runs += ll.n_runs;
         }
     }
@@ -443,7 +443,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         var li: usize = 0;
         while (li < n_lines) : (li += 1) {
             const ll = try layout.line(&doc, li);
-            for (ll.clusters) |cl| {
+            for (ll.parts[0].clusters) |cl| {
                 if (cl.x1 - cl.x0 < 0.01) continue;
                 if (!unicode.isGraphemeBoundary(ll.text, cl.byte_start)) {
                     failed += 1;
@@ -475,14 +475,14 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     {
         const before = try layout.line(&doc, 2);
         const w_before = before.width;
-        const n_before = before.clusters.len;
+        const n_before = before.parts[0].clusters.len;
         var tx = tr.Transaction.init(doc.revision);
         defer tx.deinit(allocator);
         const line2 = doc.rope.lineToOffset(2);
         try tx.addInsert(allocator, line2, "EDITED >>> ");
         _ = try doc.applyTransaction(&tx);
         const after = try layout.line(&doc, 2);
-        if (after.width <= w_before or after.clusters.len <= n_before) {
+        if (after.width <= w_before or after.parts[0].clusters.len <= n_before) {
             std.debug.print("smoke-editor: FAIL — relayout after edit did not pick up new text\n", .{});
             return 4;
         }
@@ -492,7 +492,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         }
         std.debug.print(
             "smoke-editor: PASS edit-relayout (clusters {d} -> {d}, width {d:.1} -> {d:.1})\n",
-            .{ n_before, after.clusters.len, w_before, after.width },
+            .{ n_before, after.parts[0].clusters.len, w_before, after.width },
         );
     }
 
@@ -529,9 +529,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         }
         var r: u32 = 1;
         while (r < prose.rows.len) : (r += 1) {
-            const first = for (prose.clusters) |cl| {
-                if (cl.row == r) break cl;
-            } else unreachable;
+            const first = prose.clusterAt(prose.rows[r].start);
             if (first.byte_start == 0 or prose.text[first.byte_start - 1] != ' ') {
                 std.debug.print("smoke-editor: FAIL — wrapped row {d} starts mid-word (byte {d})\n", .{ r, first.byte_start });
                 return 5;
@@ -539,7 +537,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         }
 
         const cjk = try wl.line(&wdoc, 1);
-        const cjk_w = cjk.clusters[0].x1 - cjk.clusters[0].x0;
+        const cjk_w = cjk.parts[0].clusters[0].x1 - cjk.parts[0].clusters[0].x0;
         if (cjk_w > 0.5) {
             // A CJK-capable font is present: the spaceless line must
             // wrap between ideographs and fill its rows.
@@ -548,9 +546,10 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
                 return 5;
             }
             var row0: usize = 0;
-            for (cjk.clusters) |cl| {
-                if (cl.row == 0) row0 += 1;
-                if (cl.x1 - cjk.rows[cl.row].x0 > 200.0 + 0.01) {
+            for (cjk.parts[0].clusters, 0..) |cl, i| {
+                const row = cjk.rowOf(.{ .cluster = @intCast(i) });
+                if (row == 0) row0 += 1;
+                if (cl.x1 - cjk.rows[row].x0 > 200.0 + 0.01) {
                     std.debug.print("smoke-editor: FAIL — CJK cluster overflows its wrap row\n", .{});
                     return 5;
                 }
@@ -563,7 +562,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
 
         // Trailing spaces hang: the text fits one row even though the
         // spaces run past the wrap column.
-        wl.wrap_width = (try wl.line(&wdoc, 2)).clusters[7].x1 + 2.0; // just past "trailing"
+        wl.wrap_width = (try wl.line(&wdoc, 2)).parts[0].clusters[7].x1 + 2.0; // just past "trailing"
         wl.invalidateAll();
         const hang = try wl.line(&wdoc, 2);
         if (hang.rows.len != 1) {
