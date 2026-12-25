@@ -9,6 +9,7 @@ const fsjob = @import("../fsjob.zig");
 const Job = fsjob.Job;
 const Progress = fsjob.Progress;
 const mounts = @import("../../util/mounts.zig");
+const stages = @import("copy_stage.zig");
 const common = @import("common.zig");
 const statOf = common.statOf;
 
@@ -99,15 +100,19 @@ pub const OtherDisk = struct {
 /// job helper down mid-delete. No progress in a pass is a failure.
 ///
 /// Never crosses onto another device: `OtherDisk` refuses such a tree before
-/// anything is deleted, this stops at one mounted since.
+/// anything is deleted, this stops at one mounted since. An unfinished copy
+/// goes with the write-protected folders in it, which stop the deletion of a
+/// folder of the user's.
 pub fn deleteTreeDir(dir_path: []const u8, progress: *Progress) bool {
     var st: c.struct_stat = undefined;
-    return statOf(dir_path, &st, false) and deleteWithin(st.st_dev, dir_path, progress);
+    const ours = std.mem.startsWith(u8, std.fs.path.basename(dir_path), stages.prefix);
+    return statOf(dir_path, &st, false) and deleteWithin(st.st_dev, ours, dir_path, progress);
 }
 
-fn deleteWithin(dev: c.dev_t, dir_path: []const u8, progress: *Progress) bool {
+fn deleteWithin(dev: c.dev_t, ours: bool, dir_path: []const u8, progress: *Progress) bool {
     var z: [4096]u8 = undefined;
     const dz = pathz.pathZ(&z, dir_path) catch return false;
+    if (ours) _ = c.chmod(dz, 0o700);
     while (true) {
         const dir = c.opendir(dz) orelse {
             const why = std.c._errno().*;
@@ -150,7 +155,7 @@ fn deleteWithin(dev: c.dev_t, dir_path: []const u8, progress: *Progress) bool {
                     std.c._errno().* = @intFromEnum(std.posix.E.XDEV);
                     return false;
                 }
-                if (!deleteWithin(dev, full, progress)) return false;
+                if (!deleteWithin(dev, ours, full, progress)) return false;
             } else {
                 progress.setFile(full);
                 if (c.unlink(fz) != 0) return false;

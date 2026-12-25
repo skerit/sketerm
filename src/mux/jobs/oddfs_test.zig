@@ -244,3 +244,37 @@ test "a folder moved into another one leaves the rights there and takes hard lin
         \\
     );
 }
+
+test "what a copy cannot take along is named, and two names never become one file" {
+    try expect(
+        \\mkdir -p tree/sub flat disk; mount -t tmpfs none disk
+        \\{ mount -t tmpfs -o casefold none flat && mkdir flat/any && chattr +F flat/any; } 2>/dev/null || { echo skip; exit; }
+        \\echo one > tree/sub/README; echo two > tree/sub/readme
+        \\for op in copy cross_copy; do
+        \\  job $op tree flat/any/$op '"resume":true' | grep -cE 'error: .*(are the same name|has the name of another)'
+        \\done
+        \\mkfifo tree/pipe; ln tree/sub/readme twin
+        \\setfattr -n user.note -v kept tree/sub/README; touch -d @1700000000 tree/sub/README tree/sub
+        \\job copy tree disk/tree; stat -c '%Y %n' disk/tree/sub disk/tree/sub/README
+        \\getfattr --only-values -n user.note disk/tree/sub/README; echo
+        \\job cross_copy twin tree/sub/readme '"delete_src":true' | sed 's/.*: //'; ls twin
+        \\mkdir -p two/a two/b on/a on/b small; mount -t tmpfs none on/a; mount -t tmpfs none on/b
+        \\echo one > two/a/file; echo two > two/b/file; for op in copy cross_copy; do job $op two on '"resume":true'; done
+        \\mount -t tmpfs -o size=64k none small; head -c 200000 /dev/zero > tree/sub/big
+        \\job copy tree small/tree | sed "s,$PWD/,,"
+        \\
+    ,
+        \\1
+        \\1
+        \\done, but pipe is not a file and was left out
+        \\1700000000 disk/tree/sub
+        \\1700000000 disk/tree/sub/README
+        \\kept
+        \\both names are one file already
+        \\twin
+        \\done
+        \\done
+        \\error: write dst tree/sub/big: NOSPC
+        \\
+    );
+}

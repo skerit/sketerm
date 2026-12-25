@@ -93,6 +93,8 @@ const CopyOpts = struct {
     replace: bool = false,
     verify: bool = false,
     no_replace: bool = false,
+    /// The top-level folder was made for this copy, empty.
+    private: bool = false,
 
     fn fromSpec(spec: Spec) CopyOpts {
         return .{
@@ -212,6 +214,39 @@ fn seedPrefix(sfd: c_int, dst: []const u8, source: *const c.struct_stat, dfd: c_
     return if (std.mem.eql(u8, &hash.finalResult(), &expected)) len else 0;
 }
 
+fn timesOf(st: *const c.struct_stat) [2]c.struct_timespec {
+    return if (@hasField(c.struct_stat, "st_mtim")) .{ st.st_atim, st.st_mtim } else .{ st.st_atimespec, st.st_mtimespec };
+}
+
+/// Take the `user.` attributes along (tags, where a download came from); what
+/// the destination cannot hold is told when the job is done.
+fn copyAttrs(from: [*:0]const u8, to: [*:0]const u8, progress: *Progress) void {
+    var names: [16 * 1024]u8 = undefined;
+    const n = platform.llistxattr(from, &names);
+    if (n <= 0) return;
+    var it = std.mem.splitScalar(u8, names[0..@intCast(n)], 0);
+    while (it.next()) |name| {
+        if (!std.mem.startsWith(u8, name, "user.") or std.mem.eql(u8, name, stages.marker)) continue;
+        const name_z: [*:0]const u8 = @ptrCast(name.ptr); // the list ends every name with 0
+        var value: [64 * 1024]u8 = undefined;
+        const len = platform.lgetxattr(from, name_z, &value);
+        if (len >= 0 and platform.lsetxattr(to, name_z, value[0..@intCast(len)])) continue;
+        progress.lose("{s} of {s} was not kept", .{ name, std.fs.path.basename(std.mem.span(from)) });
+    }
+}
+
+/// Give a folder that this job made the rights, attributes and times of its
+/// source, once everything is in it.
+fn finishFolder(src: []const u8, dst: []const u8, st: *const c.struct_stat, progress: *Progress) void {
+    var from: [4096]u8 = undefined;
+    var to: [4096]u8 = undefined;
+    const sp = pathz.pathZ(&from, src) catch return;
+    const dp = pathz.pathZ(&to, dst) catch return;
+    copyAttrs(sp, dp, progress);
+    _ = c.utimensat(c.AT_FDCWD, dp, &timesOf(st), c.AT_SYMLINK_NOFOLLOW);
+    _ = c.chmod(dp, st.st_mode & 0o7777);
+}
+
 /// Install an exclusively created sibling after checking its identity and size.
 fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.struct_stat, allow_resume: bool, verify: bool, no_replace: bool, progress: *Progress) CopyResult {
     const src_size: u64 = if (src_st.st_size > 0) @intCast(src_st.st_size) else 0;
@@ -287,6 +322,7 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
     }
 
     const before = progress.done;
+    copyAttrs(sp, part, progress);
     while (true) {
         const n = c.read(sfd, &buf, buf.len);
         if (n < 0 and std.posix.errno(n) == .INTR) continue;
@@ -317,6 +353,10 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
     if (c.lstat(part, &named) != 0 or !sameFile(&named, &pst) or !safeStage(&named, &source))
         return .{ .err = "copy stage changed during copy" };
     if (named.st_size != src_st.st_size) return .{ .err = "copy size mismatch" };
+    // The time belongs to the text that was read, not to one saved meanwhile.
+    var read: c.struct_stat = undefined;
+    if (c.fstat(sfd, &read) == 0 and fsserve.mtimeNs(&read) == fsserve.mtimeNs(&source))
+        _ = c.futimens(dfd, &timesOf(&source));
     if (c.fchmod(dfd, src_st.st_mode & 0o7777) != 0) return .{ .errno = "set copy mode" };
     const result = installStage(part, dst, no_replace, if (mark) &pst else null);
     installed = result == .ok;
@@ -358,8 +398,8 @@ fn copyWholeTree(job: *const Job, dst: []const u8, opts: CopyOpts, before: Stamp
     const spec = job.spec;
     switch (copyTreeDir(job.allocator, spec.src, dst, opts, progress, true)) {
         .ok => {},
-        .err => |m| return job.emitError(m),
-        .errno => |what| return job.emitErrno(what),
+        .err => |m| return failedAt(job, progress, "", m),
+        .errno => |what| return failedAt(job, progress, what, fsserve.errnoName(@as(c_int, -1))),
     }
     if (progress.done != progress.total or progress.entries_done != progress.entries_total)
         return job.emitError("source tree changed while it was copied; progress manifest drifted");
@@ -371,6 +411,13 @@ fn copyWholeTree(job: *const Job, dst: []const u8, opts: CopyOpts, before: Stamp
         !std.mem.eql(u8, &before, &after))
         return job.emitError("source tree changed while it was copied; source fingerprint drifted");
     return null;
+}
+
+/// A folder copy stopped: name the entry it was at.
+fn failedAt(job: *const Job, progress: *const Progress, what: []const u8, why: []const u8) u8 {
+    var buf: [1200]u8 = undefined;
+    const at = progress.file[0..progress.file_len];
+    return job.emitError(std.fmt.bufPrint(&buf, "{s}{s}{s}: {s}", .{ what, if (what.len == 0) "" else " ", at, why }) catch why);
 }
 
 /// Put a copy of the source where `old` stands. The new folder is built beside
@@ -406,9 +453,7 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
         return job.emitError("cannot journal copy stage");
     };
     // Private folder, so entries need no receipts and meet no collisions.
-    if (copyWholeTree(job, stage, .{ .verify = spec.verify }, before, progress)) |failed| return giveUp(journal, stage, failed);
-    const denied = 0o700 & ~src.st_mode;
-    if (denied != 0) _ = c.chmod(stage, @intCast(owned.st_mode & 0o7777 & ~denied));
+    if (copyWholeTree(job, stage, .{ .verify = spec.verify, .private = true }, before, progress)) |failed| return giveUp(journal, stage, failed);
 
     var aside_buf: [4096]u8 = undefined;
     var replaced = stage;
@@ -570,14 +615,20 @@ fn uniqueInDir(dir: []const u8, base: []const u8, is_dir: bool, buf: []u8) ?[]co
     return uniqueName(base, is_dir, buf, OnDisk{ .dir = dir });
 }
 
+fn numbersOf(st: *const c.struct_stat) [2]u64 {
+    return .{ @intCast(st.st_dev), @intCast(st.st_ino) };
+}
+
 fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []const u8, opts: CopyOpts, progress: *Progress, root: bool) CopyResult {
     var src_st: c.struct_stat = undefined;
+    var made = false;
     if (!statOf(src_dir, &src_st, true)) return .{ .errno = "stat dir" };
     {
         var z: [4096]u8 = undefined;
         const dp = pathz.pathZ(&z, dst_dir) catch return .{ .err = "path too long" };
-        const rc = c.mkdir(dp, src_st.st_mode & 0o7777);
+        const rc = c.mkdir(dp, src_st.st_mode & 0o7777 | 0o700);
         if (rc == 0) {
+            made = true;
             if (!fsyncParent(dst_dir)) return .{ .errno = "fsync directory parent" };
         } else if (std.posix.errno(@as(c_int, -1)) == .EXIST) {
             if (root and opts.no_replace) return .{ .err = "destination exists" };
@@ -591,6 +642,9 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
     const entries = fsserve.listWhole(arena_state.allocator(), src_dir) catch
         return .{ .err = "cannot list source dir completely" };
 
+    // What this folder got so far. A disk that ignores case gives two names one
+    // place, and the second would silently replace the first.
+    var placed: std.AutoHashMapUnmanaged([2]u64, []const u8) = .empty;
     for (entries) |e| {
         var sbuf: [4096]u8 = undefined;
         var sw = std.Io.Writer.fixed(&sbuf);
@@ -600,6 +654,14 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
         var dw = std.Io.Writer.fixed(&dbuf);
         dw.print("{s}/{s}", .{ dst_dir, e.name }) catch return .{ .err = "path too long" };
         var dpath = dw.buffered();
+        progress.setFile(spath);
+        var there: c.struct_stat = undefined;
+        if (opts.conflict != .keep_both and statOf(dpath, &there, false) and
+            (there.st_nlink == 1 or (there.st_mode & c.S_IFMT) == c.S_IFDIR))
+        {
+            if (placed.get(numbersOf(&there))) |other|
+                return .{ .err = progress.reason("{s} and {s} are the same name on that disk, nothing more was copied", .{ other, e.name }) };
+        }
 
         // Per-entry collision policy. Directories are exempt: merging
         // recurses into them, which is what makes merge a merge.
@@ -634,7 +696,6 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
                 else => |r| return r,
             }
         } else if (std.mem.eql(u8, e.kind, "file")) {
-            progress.setFile(spath);
             if (opts.allow_resume) {
                 var dst_st: c.struct_stat = undefined;
                 if (statOf(dpath, &dst_st, false) and (dst_st.st_mode & c.S_IFMT) == c.S_IFREG and
@@ -647,6 +708,7 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
                             return .{ .err = "copy progress overflow" };
                         if (!progress.add(e.size) or !progress.entryDone())
                             return .{ .err = "copy progress overflow" };
+                        placed.put(arena_state.allocator(), numbersOf(&dst_st), e.name) catch return .{ .err = "out of memory" };
                         continue;
                     }
                 }
@@ -659,9 +721,15 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
                 .ok => if (!progress.entryDone()) return .{ .err = "file-count overflow" },
                 else => |r| return r,
             }
+        } else {
+            // Nothing in a pipe, a socket or a device can be copied.
+            progress.lose("{s} is not a file and was left out", .{e.name});
+            continue;
         }
-        // "other" (sockets, fifos): skipped by design.
+        if (statOf(dpath, &there, false))
+            placed.put(arena_state.allocator(), numbersOf(&there), e.name) catch return .{ .err = "out of memory" };
     }
+    if (made or (root and opts.private)) finishFolder(src_dir, dst_dir, &src_st, progress);
     return .ok;
 }
 
@@ -1178,6 +1246,15 @@ test "a Replace keeps the old folder until the new one is complete" {
     @memset(big, 'n');
     for ([_][]const u8{ "jobs", "new", "old", "old/new" }) |name| try rig.dir(name);
     try rig.put("new/a", "fits");
+    // A folder comes before the files, so this one is there when they fail.
+    var locked_buf: [2][256]u8 = undefined;
+    try rig.dir("new/locked");
+    try rig.put("new/locked/a", "fits");
+    const locked = [_][:0]const u8{ rig.at(&locked_buf[0], "new/locked"), rig.at(&locked_buf[1], "old/locked") };
+    try t.expect(c.chmod(locked[0], 0o500) == 0);
+    defer for (locked) |path| {
+        _ = c.chmod(path, 0o700);
+    };
     try rig.put("new/big", big);
     try rig.put("old/mine", "kept");
     try rig.put("old/new/inner", "inner");

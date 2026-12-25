@@ -136,6 +136,9 @@ const CrossCopy = struct {
     only_if: ?OnlyIf = null,
     /// Whether the last `mkdirDst` made the folder.
     made: bool = false,
+    /// The files put in place so far. A disk that ignores case gives two names
+    /// one place, and the second would silently replace the first.
+    placed: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
     /// Set while a reconnect is being reported, so the notice reaches
     /// the panel on the next progress line.
     notice_buf: [160]u8 = undefined,
@@ -173,6 +176,7 @@ const CrossCopy = struct {
 
     fn deinitCaches(self: *CrossCopy) void {
         self.hash_seen.deinit(self.allocator);
+        self.placed.deinit(self.allocator);
     }
 
     fn canceled(self: *CrossCopy) bool {
@@ -466,6 +470,10 @@ const CrossCopy = struct {
             var arena_final = std.heap.ArenaAllocator.init(self.allocator);
             defer arena_final.deinit();
             if (self.statProbe(.dst, arena_final.allocator(), dst_path)) |e| {
+                if (e.nlink == 1 and self.placed.contains(.{ e.dev, e.ino })) {
+                    self.fail("{s} has the name of another file that was just copied: that disk does not tell upper from lower case", .{std.fs.path.basename(src_path)});
+                    return false;
+                }
                 if (std.mem.eql(u8, e.kind, "file") and e.size == size) {
                     // A destination that already matches is the whole
                     // point of resume; a digest that cannot be taken
@@ -483,6 +491,7 @@ const CrossCopy = struct {
                             self.fail("progress overflow while copying {s}", .{tailOf(dst_path)});
                             return false;
                         }
+                        if (e.nlink == 1) self.placed.put(self.allocator, .{ e.dev, e.ino }, {}) catch {};
                         return self.carryAttrs(src_path, dst_path);
                     }
                     self.fail_len = before;
@@ -557,6 +566,7 @@ const CrossCopy = struct {
         if (self.statProbe(.dst, arena_meta.allocator(), dst_path)) |e| {
             if (std.mem.eql(u8, e.kind, "file") and e.size == size)
                 self.hashRemember(.dst, e, &dh);
+            self.placed.put(self.allocator, .{ e.dev, e.ino }, {}) catch {};
         }
         if (!self.progress.entryDone()) {
             self.fail("file-count overflow while copying {s}", .{tailOf(dst_path)});

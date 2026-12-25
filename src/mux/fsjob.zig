@@ -404,6 +404,12 @@ pub const Progress = struct {
     lost: u32 = 0,
     lost_buf: [240]u8 = undefined,
     lost_len: usize = 0,
+    reason_buf: [600]u8 = undefined,
+
+    /// Words for a failure that have to outlive the one who finds them.
+    pub fn reason(self: *Progress, comptime fmt: []const u8, args: anytype) []const u8 {
+        return std.fmt.bufPrint(&self.reason_buf, fmt, args) catch fmt;
+    }
 
     pub fn lose(self: *Progress, comptime fmt: []const u8, args: anytype) void {
         self.lost +|= 1;

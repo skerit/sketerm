@@ -6,7 +6,9 @@ const platform = @import("../../util/platform.zig");
 const atomicwrite = @import("../../util/atomicwrite.zig");
 const fsjournal = @import("../fsjournal.zig");
 const Trashed = @import("trash.zig").Trashed;
-const marker = "user.sketerm.copy-owner";
+pub const marker = "user.sketerm.copy-owner";
+/// How the hidden names of unfinished copies begin.
+pub const prefix = ".sketerm-copy-";
 const tree_receipt = "tree";
 const max_record = 32 * 1024;
 
@@ -311,7 +313,7 @@ pub const Owned = struct { path: [:0]const u8, st: c.struct_stat };
 
 fn sibling(dst: []const u8, nonce: []const u8, buf: []u8) ![:0]const u8 {
     const parent = std.fs.path.dirname(dst) orelse ".";
-    return std.fmt.bufPrintSentinel(buf, "{s}/.sketerm-copy-{s}", .{ if (std.mem.eql(u8, parent, "/")) "" else parent, nonce }, 0);
+    return std.fmt.bufPrintSentinel(buf, "{s}/" ++ prefix ++ "{s}", .{ if (std.mem.eql(u8, parent, "/")) "" else parent, nonce }, 0);
 }
 
 /// Where a Replace keeps the old folder on a filesystem that cannot swap names.

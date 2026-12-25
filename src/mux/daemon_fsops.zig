@@ -333,6 +333,20 @@ test "fs_reply errors classify transient link failures as transport" {
     try std.testing.expectEqualStrings("permanent", fsErrKind("file PIPELINE.md is missing"));
 }
 
+/// Whether two paths are two names of one file, rather than one name that is
+/// spelled in two ways on a disk that ignores case.
+fn twoNamesOfOneFile(from_z: [*:0]const u8, to_z: [*:0]const u8) bool {
+    var a: c.struct_stat = undefined;
+    var b: c.struct_stat = undefined;
+    if (c.lstat(from_z, &a) != 0 or c.lstat(to_z, &b) != 0) return false;
+    if (a.st_dev != b.st_dev or a.st_ino != b.st_ino or a.st_nlink < 2 or a.st_mode & c.S_IFMT == c.S_IFDIR) return false;
+    const path = std.fs.path;
+    const from = std.mem.span(from_z);
+    const to = std.mem.span(to_z);
+    return !std.mem.eql(u8, path.dirname(from) orelse "", path.dirname(to) orelse "") or
+        !std.ascii.eqlIgnoreCase(path.basename(from), path.basename(to));
+}
+
 /// fsync the directory a just-committed mutation changed, so it
 /// survives a crash.
 ///
@@ -482,6 +496,8 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
                 .failed => |err| return fsReplyErr(cl, r.req, @tagName(err)),
             }
         } else {
+            // rename(2) does nothing then, and says that it worked.
+            if (twoNamesOfOneFile(from, to)) return fsReplyErr(cl, r.req, "both names are one file already");
             const rc = c.rename(from, to);
             if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
         }
