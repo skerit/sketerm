@@ -16,6 +16,7 @@ const prelude =
     \\set -eu
     \\cd "$1"; mux=$2; export SKETERM_MUX_BIN=$2
     \\export HOME=$1 XDG_RUNTIME_DIR=$1/run XDG_STATE_HOME=$1/run XDG_CONFIG_HOME=$1/run XDG_CACHE_HOME=$1/run XDG_DATA_HOME=$1/data
+    \\export LC_ALL=C
     \\unset DBUS_SESSION_BUS_ADDRESS SKETERM_MUX_SOCKET SKETERM_MOUNT_TABLE
     \\mkdir -m 700 run data
     \\# job OP FROM TO [MORE JSON]: run one job to its end and say how it went.
@@ -116,6 +117,41 @@ test "a folder that holds another disk is not deleted, replaced or moved elsewhe
         \\own
         \\done
         \\gone
+        \\
+    );
+}
+
+/// `box` is another computer, whose folder of that name is also mounted here, at `mnt`.
+const mounted_box =
+    \\sftp=$(ls /usr/lib/ssh/sftp-server /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server 2>/dev/null | head -1)
+    \\[ -n "$sftp" ] && command -v sshfs >/dev/null || { echo skip; exit; }
+    \\mkdir -m 700 box mnt away
+    \\printf '#!/bin/sh\nexec %s\n' "$sftp" > sftp
+    \\printf '#!/bin/sh\n[ "$1" != -G ] || { echo hostname box; exit; }\nXDG_RUNTIME_DIR=%s XDG_STATE_HOME=%s exec %s --proxy\n' "$PWD/away" "$PWD/away" "$mux" > ssh
+    \\chmod +x sftp ssh; export SKETERM_SSH=$PWD/ssh
+    \\sshfs box:$PWD/box mnt -o ssh_command=$PWD/sftp 2>/dev/null || { echo skip; exit; }
+    \\
+;
+
+test "a move onto itself through a network mount moves and deletes nothing" {
+    try expect(mounted_box ++
+        \\move='"src_host":"ssh:box","delete_src":true,"resume":true'
+        \\mkdir -p box/tree/sub mnt2/tree; echo one > box/file; echo two > box/tree/sub/file
+        \\sshfs box:$PWD/box/tree mnt2/tree -o ssh_command=$PWD/sftp
+        \\seen() { find box -exec touch -d @1700000000 {} +; cat $(find mnt mnt2 -type f) > seen || :; ls -lR mnt mnt2 > seen || :; } 2>/dev/null
+        \\seen; job cross_copy box/file mnt/file "$move"
+        \\seen; job cross_copy box/tree mnt/tree "$move"
+        \\seen; job cross_copy box/tree mnt2/tree "$move"
+        \\job cross_copy box/tree mnt/other "$move,\"no_replace\":true"
+        \\find box -type f | sort
+        \\
+    ,
+        \\error: nothing was moved: file is the source itself, reached another way
+        \\error: nothing was moved: tree is the source itself, reached another way
+        \\error: nothing was moved: tree may be the source itself, reached another way
+        \\done
+        \\box/file
+        \\box/other/sub/file
         \\
     );
 }

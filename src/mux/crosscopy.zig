@@ -1311,6 +1311,39 @@ const CrossCopy = struct {
         }
     }
 
+    /// Whether something is at `path`; null when that cannot be told.
+    fn present(self: *CrossCopy, side: Side, path: []const u8) ?bool {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        if (self.statProbe(side, arena.allocator(), path) != null) return true;
+        return if (isNoEnt(self.fsOf(side))) false else null;
+    }
+
+    /// Whether the destination is the source itself, reached another way: over a
+    /// network mount or under another host name. Deleting the source deletes the
+    /// copy then. Such a mount answers from memory about whatever it saw before,
+    /// so only names it never saw can tell: the one the source has now, beside
+    /// the destination, and a new one inside a destination that is the root of
+    /// its disk, with nothing of that disk beside it. Null when it cannot be told.
+    fn isSource(self: *CrossCopy, src_path: []const u8, quarantine: []const u8, dst_path: []const u8) ?bool {
+        const hidden = std.fs.path.basename(quarantine);
+        const parent = std.fs.path.dirname(dst_path) orelse return null;
+        var buf: [4096]u8 = undefined;
+        // Under another name in the same folder it is a second file.
+        if (std.ascii.eqlIgnoreCase(std.fs.path.basename(dst_path), std.fs.path.basename(src_path)) and
+            (self.present(.dst, treePath(&buf, parent, hidden) orelse return null) orelse return null)) return true;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const root = self.statProbe(.dst, arena.allocator(), dst_path) orelse return null;
+        const above = self.statProbe(.dst, arena.allocator(), parent) orelse return null;
+        if (root.dev == above.dev or !std.mem.eql(u8, root.kind, "dir")) return false;
+        const mark = treePath(&buf, dst_path, hidden) orelse return null;
+        self.dst.mkdir(mark) catch return null;
+        defer self.dst.rmdir(mark) catch {};
+        var there: [4096]u8 = undefined;
+        return self.present(.src, treePath(&there, quarantine, hidden) orelse return null);
+    }
+
     fn deleteOwnedDestinationPath(self: *CrossCopy, path: []const u8) bool {
         while (true) {
             self.dst.deletePath(path) catch |err| {
@@ -2294,6 +2327,15 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         }
         active_src = durable.quarantine;
         captured = true;
+    }
+    if (resume_phase < fsjournal.phaseRank("quarantined")) {
+        const same = cc.isSource(spec.src, durable.quarantine, spec.dst);
+        if (same orelse true) {
+            cc.unproven = true;
+            if (!cc.retryable_transport and cc.restoreQuarantine(spec.src, durable.quarantine))
+                cc.fail("nothing was moved: {s} {s} the source itself, reached another way", .{ std.fs.path.basename(spec.dst), if (same == null) "may be" else "is" });
+            return cc.emitFailure();
+        }
     }
     // Test hook: hold the captured quarantine observable (journal still
     // "copied") so a rig can land a durable cancel deterministically
