@@ -12,6 +12,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
+const cssutil = @import("cssutil.zig");
 const tabnames = @import("../editor/tabnames.zig");
 const tabhost = @import("tabhost.zig");
 const TabHost = tabhost.TabHost;
@@ -45,8 +46,10 @@ const Item = struct {
 
 pub const Strip = struct {
     host: *TabHost = undefined,
-    /// The whole row, with the button at its end.
+    /// The whole row, with the button at its end, under `veil`.
     root: *c.GtkWidget,
+    /// Drawn over a row that is behind (`setBehind`).
+    veil: *c.GtkWidget,
     /// The part that scrolls (`SketermTabRow`).
     row: *c.GtkWidget,
     more: *c.GtkWidget,
@@ -75,11 +78,19 @@ pub const Strip = struct {
     dead: bool = false,
 
     pub fn init() Strip {
-        const root = node(c.gtk_box_get_type(), "notebook", c.GTK_ACCESSIBLE_ROLE_GROUP);
+        const root = c.gtk_overlay_new().?;
+        const book = node(c.gtk_box_get_type(), "notebook", c.GTK_ACCESSIBLE_ROLE_GROUP);
+        c.gtk_overlay_set_child(@ptrCast(root), book);
+        const veil = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0).?;
+        c.gtk_widget_add_css_class(veil, "sketerm-tabveil");
+        cssutil.install("tabveil", veil, ".sketerm-tabveil { background-color: alpha(@theme_bg_color, 0.4); }");
+        c.gtk_widget_set_can_target(veil, 0);
+        c.gtk_widget_set_visible(veil, 0);
+        c.gtk_overlay_add_overlay(@ptrCast(root), veil);
         const header = node(c.gtk_box_get_type(), "header", c.GTK_ACCESSIBLE_ROLE_GROUP);
         c.gtk_widget_add_css_class(header, "top");
         c.gtk_widget_set_hexpand(header, 1);
-        c.gtk_box_append(@ptrCast(root), header);
+        c.gtk_box_append(@ptrCast(book), header);
         const row = node(rowType(), "tabs", c.GTK_ACCESSIBLE_ROLE_TAB_LIST);
         c.gtk_widget_set_hexpand(row, 1);
         c.gtk_widget_set_overflow(row, c.GTK_OVERFLOW_HIDDEN);
@@ -99,7 +110,7 @@ pub const Strip = struct {
         c.gtk_widget_set_tooltip_text(more, "All Open Documents");
         c.g_object_set_data(@ptrCast(@alignCast(more)), "sketerm-tablabel", @ptrCast(more));
         c.gtk_box_append(@ptrCast(header), more);
-        return .{ .root = root, .row = row, .more = more, .count = @ptrCast(@alignCast(count)) };
+        return .{ .root = root, .veil = veil, .row = row, .more = more, .count = @ptrCast(@alignCast(count)) };
     }
 
     /// Connect everything that needs the address: the host and this strip in it stay where they are now.
@@ -140,6 +151,12 @@ pub const Strip = struct {
         self.fit_source = 0;
         if (self.tick != 0 and !self.dead) c.gtk_widget_remove_tick_callback(self.row, self.tick);
         self.tick = 0;
+    }
+
+    /// Paint the row subdued. Not by its opacity: that draws all of it aside first, for which GTK compiles a
+    /// shader when it happens for the first time, a third of a second without a graphics card.
+    pub fn setBehind(self: *Strip, on: bool) void {
+        c.gtk_widget_set_visible(self.veil, @intFromBool(on));
     }
 
     // ---- pages -------------------------------------------------------

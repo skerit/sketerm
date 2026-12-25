@@ -148,7 +148,7 @@ pub const Split = struct {
     fn noteFront(self: *Split) void {
         for (self.views(), 0..) |v, i| {
             v.behind = i != self.front;
-            c.gtk_widget_set_opacity(v.tabhost.widget(), if (v.behind) 0.6 else 1);
+            if (v.tabhost.strip) |*strip| strip.setBehind(v.behind);
             v.queueRender();
         }
         self.host.front(self.host.ctx);
