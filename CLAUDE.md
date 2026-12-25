@@ -75,7 +75,7 @@ Tests are discovered via `src/tests.zig`, which `_ = @import(...)`s every module
 
 GUI system-package resolution is attached to reachable compile/TranslateC steps, never performed eagerly while constructing the graph (the two configure-time fribidi probes and the `-Dvideo` header auto-detection, which build_options needs before the graph exists, are the deliberate exceptions). `dist/test-mux-build.sh` injects a pkg-config that rejects every GUI package and runs real `mux`/`mux-portable` builds; keep it passing when changing build dependencies.
 
-There's no `--test-filter` wired through `build.zig`; to run a single test, either invoke `zig test src/path/to/file.zig` directly with the same `linkSystemLibrary` flags, or add a temporary `b.option(...)` filter to the `tests` step.
+`-Dtest-filter=TEXT` builds only the unit tests with TEXT in their name, `FILE.test.NAME` with dots for slashes: `zig build test -Dtest-filter=grid.screen` for one file, in seconds instead of minutes (the old-daemon check of `test-skew` is left out then).
 
 ### The `glib` build option
 

@@ -1081,8 +1081,10 @@ pub fn build(b: *std.Build) void {
     tests_mod.addAnonymousImport("docs_config_md", .{ .root_source_file = b.path("docs/config.md") });
     tests_mod.addAnonymousImport("docs_mcp_md", .{ .root_source_file = b.path("docs/mcp.md") });
     addMcpToolsJson(b, tests_mod);
+    const test_filter = b.option([]const []const u8, "test-filter", "Build only the unit tests with this in their name, FILE.test.NAME: grid.screen for one file (may repeat)") orelse &.{};
     const tests = b.addTest(.{
         .root_module = tests_mod,
+        .filters = test_filter,
         .use_llvm = dev.use_llvm,
         .use_lld = dev.use_lld,
     });
@@ -1145,7 +1147,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&lint_errdefer.step);
     test_step.dependOn(&env_removal.step);
     test_step.dependOn(&zig16_builtins.step);
-    test_step.dependOn(&skew.step);
+    if (test_filter.len == 0) test_step.dependOn(&skew.step);
     test_step.dependOn(&run_tests.step);
 
     const atomicwrite_tests_mod = b.createModule(.{
@@ -1190,6 +1192,7 @@ pub fn build(b: *std.Build) void {
     addMcpToolsJson(b, coretests_mod);
     const coretests = b.addTest(.{
         .root_module = coretests_mod,
+        .filters = test_filter,
         .use_llvm = dev.use_llvm,
         .use_lld = dev.use_lld,
     });
@@ -1198,7 +1201,7 @@ pub fn build(b: *std.Build) void {
     core_test_step.dependOn(&lint_errdefer.step);
     core_test_step.dependOn(&env_removal.step);
     core_test_step.dependOn(&zig16_builtins.step);
-    core_test_step.dependOn(&skew.step);
+    if (test_filter.len == 0) core_test_step.dependOn(&skew.step);
     // `test` runs every one of these tests itself; what it cannot show is that
     // they build and link without GTK.
     const check_core_step = b.step("check-core", "Build the GTK-free unit tests without running them (`test` runs the same ones)");
