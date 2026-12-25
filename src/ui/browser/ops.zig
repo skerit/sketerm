@@ -1676,10 +1676,13 @@ fn trashPaths(self: *BrowserView, hc: *HostConn, targets: []const []u8) void {
 
 /// Pending permanent-delete confirmation: paths are owned copies —
 /// the selection and the listing can change while the dialog is up.
-const DeleteReq = struct {
+pub const DeleteReq = struct {
     allocator: std.mem.Allocator,
     view: *BrowserView,
     tab: *BTab,
+    /// Whose files the dialog asks about: the tab can fall back to another
+    /// computer while it is open, and the same paths may exist there.
+    host: ?[]u8,
     paths: [][]u8,
     dirs: []bool,
     /// Overwrite-then-unlink instead of a plain delete (files only).
@@ -1689,6 +1692,7 @@ const DeleteReq = struct {
         for (self.paths) |p| self.allocator.free(p);
         self.allocator.free(self.paths);
         self.allocator.free(self.dirs);
+        if (self.host) |h| self.allocator.free(h);
         self.allocator.destroy(self);
     }
 };
@@ -1749,11 +1753,14 @@ pub fn confirmDeletePathsMode(self: *BrowserView, tab: *BTab, targets: []const [
     };
     const a = self.allocator;
     const req = a.create(DeleteReq) catch return;
+    const host = if (tab.hc.host) |h| (a.dupe(u8, h) catch return a.destroy(req)) else null;
     const paths = a.alloc([]u8, targets.len) catch {
+        if (host) |h| a.free(h);
         a.destroy(req);
         return;
     };
     const dirs = a.alloc(bool, targets.len) catch {
+        if (host) |h| a.free(h);
         a.free(paths);
         a.destroy(req);
         return;
@@ -1767,6 +1774,7 @@ pub fn confirmDeletePathsMode(self: *BrowserView, tab: *BTab, targets: []const [
             for (paths[0..i]) |owned| a.free(owned);
             a.free(paths);
             a.free(dirs);
+            if (host) |h| a.free(h);
             a.destroy(req);
             return;
         };
@@ -1783,6 +1791,7 @@ pub fn confirmDeletePathsMode(self: *BrowserView, tab: *BTab, targets: []const [
         .allocator = a,
         .view = self,
         .tab = tab,
+        .host = host,
         .paths = paths,
         .dirs = dirs,
         .secure = secure,
@@ -1835,6 +1844,12 @@ fn onDeleteChosen(user: ?*anyopaque, resp: []const u8) void {
     if (!std.mem.eql(u8, resp, "delete")) return;
     const self = req.view;
     if (self.widgets_dead) return;
+    deleteConfirmed(self, req);
+}
+
+pub fn deleteConfirmed(self: *BrowserView, req: *const DeleteReq) void {
+    if (!self.tabAlive(req.tab) or !hostEq(req.tab.hc.host, req.host))
+        return @import("conn.zig").tell(self, "nothing was deleted: the tab shows another computer now");
     if (req.paths.len > 1) self.setStatusFmt("deleting {d} items", .{req.paths.len});
     opbatch.begin(self, .deleted);
     defer opbatch.end(self);
