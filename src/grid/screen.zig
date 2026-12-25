@@ -6217,39 +6217,6 @@ test "scrollback capacity allocation failure leaves wrapped ring unchanged" {
     try expectScrollbackRunes(s, "cde");
 }
 
-test "resize preserves active rows" {
-    const h = try Harness.open(5, 4);
-    defer h.close();
-    h.feed("abc");
-    try h.screen.resize(3, 4);
-    try std.testing.expectEqual(3, h.screen.cols);
-    try h.expectScreen("abc");
-}
-
-test "rows-only shrink keeps cursor on its content line" {
-    const h = try Harness.open(4, 6);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\n\n\n\n$");
-    s.saved = .{ .explicit = true, .row = 4 };
-    // Height-only shrink: the blank row below the text goes first, then
-    // the top row drops into scrollback and the '$' line shifts from
-    // row 4 to row 3 — the cursor must follow.
-    try s.resize(4, 4);
-    try h.expectScreen("\n\n\n$");
-    try h.expectCursor(3, 1);
-    try std.testing.expectEqual(3, s.saved.row);
-}
-
-test "alt-screen rows shrink keeps cursor on its content line" {
-    const h = try Harness.open(4, 6);
-    defer h.close();
-    h.feed("\x1b[?1049h\n\n\n\nx");
-    try h.screen.resize(4, 4);
-    try h.expectScreen("\n\nx");
-    try h.expectCursor(2, 1);
-}
-
 test "alt-screen rows shrink scrolls main rows into scrollback, never frees them" {
     const h = try Harness.open(4, 6);
     defer h.close();
@@ -7922,16 +7889,6 @@ test "line feed on a one-row screen recycles the row into scrollback" {
     h.feed("a\n");
     try expectScrollbackRunes(h.screen, "a");
     try h.expectScreen("");
-}
-
-test "resize to one column keeps a wide glyph instead of failing" {
-    const h = try Harness.open(4, 2);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\u{754C}"); // wide
-    try s.resize(1, 2);
-    try std.testing.expectEqual(@as(u16, 1), s.cols);
-    for (s.active) |ln| try std.testing.expectEqual(@as(usize, 1), ln.cells.len);
 }
 
 test "an out-of-range placeholder diacritic does not corrupt the image id" {

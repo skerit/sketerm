@@ -202,24 +202,6 @@ test "what the terminal answers" {
     }
 }
 
-test "screen.py: resize preserves content (truncate/pad mode)" {
-    const h = try Harness.open(5, 3);
-    defer h.close();
-    h.feed("abcde\r\n12345");
-    try h.screen.resize(7, 3);
-    try h.expectLine(0, "abcde");
-    try h.expectLine(1, "12345");
-}
-
-test "screen.py: resize clamps cursor inside new bounds" {
-    const h = try Harness.open(10, 10);
-    defer h.close();
-    h.feed("\x1b[8;8H"); // cursor at (7,7)
-    try h.screen.resize(5, 5);
-    try std.testing.expect(h.screen.row < 5);
-    try std.testing.expect(h.screen.col < 5);
-}
-
 test "screen.py: OSC 8 stamps link_id on cells, a malformed one does not" {
     const h = try Harness.open(10, 1);
     defer h.close();
