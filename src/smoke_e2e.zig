@@ -20409,6 +20409,18 @@ fn a11yDump(allocator: std.mem.Allocator, app: *appdrive.App) ?[]u8 {
     return hub.treeJson(allocator);
 }
 
+/// Whether a button whose accessible name starts with `name` comes up.
+fn waitNamedButton(allocator: std.mem.Allocator, app: *appdrive.App, name: []const u8, budget_ms: u32) bool {
+    const deadline = clock.nowMs() + patience.wait(budget_ms);
+    while (clock.nowMs() < deadline) : (pumpFor(app, 250)) {
+        const json = a11yDump(allocator, app) orelse continue;
+        defer allocator.free(json);
+        var hits: [1]a11ynode.Hit = undefined;
+        if (a11ynode.scan(json, name, .prefix, a11ynode.ROLE_PUSH_BUTTON, &hits) != 0) return true;
+    }
+    return false;
+}
+
 /// Press the sensitive button whose accessible name starts with
 /// `name`, through AT-SPI's default action; `shot` saves the popover
 /// `pop` first as evidence. @return why not, or null.
@@ -21097,10 +21109,12 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         // Tall enough that every available row is on screen for OCR.
         app.resizeWindow(ov, 900, 1400) catch {};
         _ = app.waitVisualSettle(ov, 400, 5_000, 0.1, null);
-        for ([_][]const u8{ agent_a, agent_b, "hostb" }) |word| {
-            if (waitOcrRowAction(allocator, app, ov, word, word, 20_000) == null) {
+        // By accessible name: no picture reading gets a random "claude-rqkq" right.
+        for ([_][]const u8{ agent_a, agent_b }, [_][]const u8{ "hosta", "hostb" }) |agent, host| {
+            const button = std.fmt.allocPrint(arena, "Watch {s} (", .{agent}) catch return "oom";
+            if (!waitNamedButton(allocator, app, button, 20_000) or waitOcrRowAction(allocator, app, ov, host, host, 20_000) == null) {
                 shotTo(allocator, app, ov, "zig-out/smoke-e2e-remote-overview.png");
-                return whyf("Computers and Sessions does not show {s} (see zig-out/smoke-e2e-remote-overview.png)", .{word});
+                return whyf("Computers and Sessions does not show {s} on {s} (see zig-out/smoke-e2e-remote-overview.png)", .{ agent, host });
             }
         }
         shotTo(allocator, app, ov, "zig-out/smoke-e2e-remote-overview.png");
