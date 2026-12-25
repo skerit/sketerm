@@ -8,7 +8,6 @@ const std = @import("std");
 const testing = std.testing;
 const rpc = @import("rpc.zig");
 const session = @import("session.zig");
-const pos = @import("position.zig");
 const Session = session.Session;
 const docsync = @import("docsync.zig");
 
@@ -126,12 +125,6 @@ fn freeSent(alloc: std.mem.Allocator, list: *std.ArrayList(Sent)) void {
     list.deinit(alloc);
 }
 
-fn feedJson(s: *Session, alloc: std.mem.Allocator, body: []const u8) !void {
-    const framed = try rpc.frame(alloc, body);
-    defer alloc.free(framed);
-    s.feed(framed);
-}
-
 const FULL_CAPS =
     \\{"positionEncoding":"utf-16","capabilities":{
     \\"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},
@@ -147,41 +140,42 @@ const FULL_CAPS =
     \\"semanticTokensProvider":{"legend":{"tokenTypes":["namespace","type","function"],"tokenModifiers":["static"]},"full":{"delta":true},"range":true}}}
 ;
 
-/// Bring a session all the way to `.ready` with the full capability set.
-fn readySession(alloc: std.mem.Allocator, s: *Session) !void {
-    s.start("file:///proj", 1234, "", "");
-    var sent: std.ArrayList(Sent) = .empty;
-    defer freeSent(alloc, &sent);
-    try drain(alloc, s, &sent);
-    try testing.expectEqualStrings("initialize", sent.items[0].method());
-    const id = sent.items[0].id().?;
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(alloc);
-    try body.print(alloc, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}", .{ id, FULL_CAPS });
-    try feedJson(s, alloc, body.items);
-}
-
-/// Recorder + Session + the decode buffer every test here needs.
-///
-/// The handler holds a pointer to `rec`, so this is initialised IN PLACE
-/// (`var fx: Fixture = undefined; fx.init();`) and never copied.
+/// A session with a recorder behind it and the messages it sent.
 const Fixture = struct {
-    alloc: std.mem.Allocator,
+    alloc: std.mem.Allocator = testing.allocator,
     rec: Recorder,
     s: Session,
-    sent: std.ArrayList(Sent),
+    sent: std.ArrayList(Sent) = .empty,
 
-    fn init(self: *Fixture) void {
-        self.alloc = testing.allocator;
-        self.rec = .{ .alloc = self.alloc };
+    fn open() !*Fixture {
+        const self = try testing.allocator.create(Fixture);
+        self.* = .{ .rec = .{ .alloc = testing.allocator }, .s = undefined };
         self.s = Session.init(self.alloc, self.rec.handler());
-        self.sent = .empty;
+        return self;
     }
 
-    fn deinit(self: *Fixture) void {
+    /// Answered `initialize` with `result`; "initialized" is still to be drained.
+    fn answered(result: []const u8) !*Fixture {
+        const self = try open();
+        errdefer self.close();
+        self.s.start("", 1, "", "");
+        _ = try self.drainSent();
+        try self.answer(1, result);
+        return self;
+    }
+
+    /// Ready, with every capability and nothing left to send.
+    fn ready() !*Fixture {
+        const self = try answered(FULL_CAPS);
+        self.s.out.clearRetainingCapacity();
+        return self;
+    }
+
+    fn close(self: *Fixture) void {
         freeSent(self.alloc, &self.sent);
         self.s.deinit();
         self.rec.deinit();
+        testing.allocator.destroy(self);
     }
 
     /// Decode and CONSUME everything queued for the server.
@@ -195,29 +189,22 @@ const Fixture = struct {
         return &self.sent;
     }
 
-    /// Handshake all the way to `.ready` with the full capability set.
-    fn ready(self: *Fixture) !void {
-        try readySession(self.alloc, &self.s);
-    }
-
-    /// Start and discard the `initialize` frame, leaving the caller to
-    /// answer it with the capability set the test is about.
-    fn boot(self: *Fixture) !void {
-        self.s.start("", 1, "", "");
-        _ = try self.drainSent();
-    }
-
     fn feed(self: *Fixture, body: []const u8) !void {
-        try feedJson(&self.s, self.alloc, body);
+        const framed = try rpc.frame(self.alloc, body);
+        defer self.alloc.free(framed);
+        self.s.feed(framed);
+    }
+
+    fn answer(self: *Fixture, id: i64, result: []const u8) !void {
+        const body = try std.fmt.allocPrint(self.alloc, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}", .{ id, result });
+        defer self.alloc.free(body);
+        try self.feed(body);
     }
 };
 
 test "session: initialize handshake reaches ready and sends initialized" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-
-    try fx.ready();
+    const fx = try Fixture.answered(FULL_CAPS);
+    defer fx.close();
     try testing.expectEqual(session.State.ready, fx.s.state);
     const sent = try fx.drainSent();
     try testing.expectEqualStrings("initialized", sent.items[0].method());
@@ -229,9 +216,8 @@ test "session: a non-positive client pid initializes with processId null" {
     // The remote transport passes 0: our pid means nothing on the
     // server's host, and servers that watch processId (clangd) exit
     // when the advertised pid does not exist there.
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
+    const fx = try Fixture.open();
+    defer fx.close();
     fx.s.start("file:///proj", 0, "", "");
     const sent = try fx.drainSent();
     try testing.expectEqualStrings("initialize", sent.items[0].method());
@@ -239,126 +225,103 @@ test "session: a non-positive client pid initializes with processId null" {
     try testing.expect(pid_field == .null);
 }
 
-test "session: capabilities are absorbed exactly" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
-
-    try testing.expectEqual(pos.Encoding.utf16, fx.s.caps.encoding);
-    try testing.expectEqual(session.SyncKind.incremental, fx.s.caps.sync);
-    try testing.expect(fx.s.caps.open_close);
-    try testing.expect(fx.s.caps.save_notify);
-    try testing.expect(!fx.s.caps.save_include_text);
-    try testing.expect(fx.s.caps.completion and fx.s.caps.completion_resolve);
-    try testing.expect(fx.s.caps.isTrigger('.') and fx.s.caps.isTrigger(':'));
-    try testing.expect(!fx.s.caps.isTrigger('x'));
-    try testing.expect(fx.s.caps.hover and fx.s.caps.definition and fx.s.caps.declaration);
-    try testing.expect(fx.s.caps.type_definition and fx.s.caps.references);
-    try testing.expect(fx.s.caps.document_symbol and fx.s.caps.workspace_symbol);
-    try testing.expect(fx.s.caps.rename and fx.s.caps.formatting and fx.s.caps.range_formatting);
-    try testing.expect(fx.s.caps.signature_help);
-    try testing.expect(fx.s.caps.isSignatureTrigger('(') and fx.s.caps.isSignatureTrigger('<'));
-    try testing.expect(!fx.s.caps.isSignatureTrigger(','));
-    try testing.expect(fx.s.caps.isSignatureRetrigger(','));
-    try testing.expect(fx.s.caps.code_action and fx.s.caps.code_action_resolve);
-    try testing.expect(fx.s.caps.inlay_hint);
-    try testing.expect(fx.s.caps.semantic_tokens and fx.s.caps.semantic_tokens_delta);
-    try testing.expectEqualStrings("type", fx.s.caps.token_types.name(1));
-    try testing.expectEqualStrings("", fx.s.caps.token_types.name(7));
-}
-
-test "session: a semanticTokens provider offering only range is still a provider" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.boot();
-    try fx.feed(
-        \\{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"semanticTokensProvider":{"legend":{"tokenTypes":["type"],"tokenModifiers":["readonly"]},"range":true}}}}
-    );
-    try testing.expect(!fx.s.caps.semantic_tokens);
-    try testing.expect(!fx.s.caps.semantic_tokens_delta);
-    try testing.expect(fx.s.caps.semantic_tokens_range);
-    // The legend must survive: a range-only provider's tokens are
-    // decoded through exactly the same table.
-    try testing.expectEqual(@as(usize, 1), fx.s.caps.token_types.types.items.len);
-    try testing.expectEqualStrings("readonly", fx.s.caps.token_types.modName(0));
-}
-
-test "session: an options-object range provider counts, a false one does not" {
-    for ([_][]const u8{
-        \\{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"semanticTokensProvider":{"legend":{"tokenTypes":["type"]},"range":{}}}}}
-        ,
-        \\{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"semanticTokensProvider":{"legend":{"tokenTypes":["type"]},"range":false}}}}
-        ,
-    }, 0..) |msg, i| {
-        var fx: Fixture = undefined;
-        fx.init();
-        defer fx.deinit();
-        try fx.boot();
-        try fx.feed(msg);
-        try testing.expectEqual(i == 0, fx.s.caps.semantic_tokens_range);
+/// Encoding and kind of sync, every capability that is on, then the trigger characters and the token legend.
+fn printCaps(out: *std.Io.Writer, caps: *const session.Caps) !void {
+    try out.print("{t} {t}", .{ caps.encoding, caps.sync });
+    inline for (@import("../util/reflect.zig").fields(session.Caps)) |field| {
+        if (field.type == bool and @field(caps, field.name)) try out.writeAll(" " ++ field.name);
     }
+    for ([_]struct { []const u8, *const fn (*const session.Caps, u8) bool }{
+        .{ " complete:", session.Caps.isTrigger },
+        .{ " sign:", session.Caps.isSignatureTrigger },
+        .{ " sign again:", session.Caps.isSignatureRetrigger },
+    }) |set| {
+        const name, const has = set;
+        var first = true;
+        for (0..128) |ch| if (has(caps, @intCast(ch))) {
+            if (first) try out.writeAll(name);
+            first = false;
+            try out.writeByte(@intCast(ch));
+        };
+    }
+    for (caps.token_types.types.items, 0..) |_, i| try out.print(" type:{s}", .{caps.token_types.name(@intCast(i))});
+    for (caps.token_types.modifiers.items, 0..) |_, i| try out.print(" modifier:{s}", .{caps.token_types.modName(@intCast(i))});
 }
 
-test "session: inlayHintProvider.resolveProvider is picked up" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.boot();
-    try fx.feed(
-        \\{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"inlayHintProvider":{"resolveProvider":true}}}}
-    );
-    try testing.expect(fx.s.caps.inlay_hint);
-    try testing.expect(fx.s.caps.inlay_hint_resolve);
-}
-
-test "session: a bare-true inlayHintProvider offers no resolve" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.boot();
-    try fx.feed(
-        \\{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"inlayHintProvider":true}}}
-    );
-    try testing.expect(fx.s.caps.inlay_hint);
-    try testing.expect(!fx.s.caps.inlay_hint_resolve);
+test "session: what a server offers is what is on" {
+    const cases = [_][2][]const u8{
+        .{
+            FULL_CAPS,
+            "utf16 incremental open_close save_notify completion completion_resolve hover definition declaration type_definition" ++
+                " references document_symbol workspace_symbol rename formatting range_formatting signature_help code_action" ++
+                " code_action_resolve inlay_hint semantic_tokens semantic_tokens_delta semantic_tokens_range" ++
+                " complete:.: sign:(< sign again:, type:namespace type:type type:function modifier:static",
+        },
+        .{
+            \\{"capabilities":{}}
+            ,
+            "utf16 none",
+        },
+        .{
+            \\{"positionEncoding":"utf-8","capabilities":{}}
+            ,
+            "utf8 none",
+        },
+        .{
+            \\{"capabilities":{"textDocumentSync":1}}
+            ,
+            "utf16 full open_close",
+        },
+        .{
+            \\{"capabilities":{"inlayHintProvider":true}}
+            ,
+            "utf16 none inlay_hint",
+        },
+        .{
+            \\{"capabilities":{"inlayHintProvider":{"resolveProvider":true}}}
+            ,
+            "utf16 none inlay_hint inlay_hint_resolve",
+        },
+        // Tokens of a range only: still a provider, and its legend is needed.
+        .{
+            \\{"capabilities":{"semanticTokensProvider":{"legend":{"tokenTypes":["type"],"tokenModifiers":["readonly"]},"range":true}}}
+            ,
+            "utf16 none semantic_tokens_range type:type modifier:readonly",
+        },
+        .{
+            \\{"capabilities":{"semanticTokensProvider":{"legend":{"tokenTypes":["type"]},"range":{}}}}
+            ,
+            "utf16 none semantic_tokens_range type:type",
+        },
+        .{
+            \\{"capabilities":{"semanticTokensProvider":{"legend":{"tokenTypes":["type"]},"range":false}}}
+            ,
+            "utf16 none",
+        },
+    };
+    for (cases) |case| {
+        const fx = try Fixture.answered(case[0]);
+        defer fx.close();
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try printCaps(&out.writer, &fx.s.caps);
+        try testing.expectEqualStrings(case[1], out.written());
+    }
 }
 
 test "session: the client advertises what these features actually need" {
     // A capability we send but do not implement is a lie a server acts
     // on; one we implement but do not send is a feature that silently
     // never arrives.
-    try testing.expect(std.mem.indexOf(u8, session.CLIENT_CAPS, "\"range\":true") != null);
-    try testing.expect(std.mem.indexOf(u8, session.CLIENT_CAPS, "\"tooltip\"") != null);
-    try testing.expect(std.mem.indexOf(u8, session.CLIENT_CAPS, "\"readonly\"") != null);
-    try testing.expect(std.mem.indexOf(u8, session.CLIENT_CAPS, "\"deprecated\"") != null);
-    try testing.expect(std.mem.indexOf(u8, session.CLIENT_CAPS, "\"defaultLibrary\"") != null);
-    try testing.expect(std.mem.indexOf(u8, session.CLIENT_CAPS, "\"versionSupport\":true") != null);
-}
-
-test "session: the new capabilities default to off" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.boot();
-    try fx.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}");
-    try testing.expect(!fx.s.caps.signature_help);
-    try testing.expect(!fx.s.caps.code_action);
-    try testing.expect(!fx.s.caps.inlay_hint);
-    try testing.expect(!fx.s.caps.inlay_hint_resolve);
-    try testing.expect(!fx.s.caps.semantic_tokens);
-    try testing.expect(!fx.s.caps.semantic_tokens_range);
-    try testing.expectEqual(@as(usize, 0), fx.s.caps.signature_triggers.len);
+    for ([_][]const u8{ "\"range\":true", "\"tooltip\"", "\"readonly\"", "\"deprecated\"", "\"defaultLibrary\"", "\"versionSupport\":true", "\"utf-8\"" }) |part| {
+        errdefer std.debug.print("not advertised: {s}\n", .{part});
+        try testing.expect(std.mem.indexOf(u8, session.CLIENT_CAPS, part) != null);
+    }
 }
 
 test "session: workspace/applyEdit is answered with the handler's verdict" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
-    _ = try fx.drainSent(); // "initialized"
-
+    const fx = try Fixture.ready();
+    defer fx.close();
     // A command-carrying code action ends here: the SERVER asks US to
     // write. It is a request, so it must be answered or the server
     // blocks forever.
@@ -375,42 +338,20 @@ test "session: workspace/applyEdit is answered with the handler's verdict" {
     try testing.expect(std.mem.indexOf(u8, fx.rec.applied.items[0], "file:///a.zig") != null);
 }
 
-test "session: an empty capability set disables every feature" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.boot();
-    try fx.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}");
+test "session: a server that never asked for documents gets none" {
+    const fx = try Fixture.answered("{\"capabilities\":{}}");
+    defer fx.close();
     try testing.expectEqual(session.State.ready, fx.s.state);
-    try testing.expect(!fx.s.caps.completion);
-    try testing.expect(!fx.s.caps.open_close);
-    try testing.expectEqual(session.SyncKind.none, fx.s.caps.sync);
-    // Sync is off, so didOpen/didChange emit NOTHING rather than
-    // desynchronising a server that never asked for documents.
     try fx.s.didOpen("file:///a.zig", "zig", 1, "x");
     try fx.s.didChange("file:///a.zig", 2, &.{}, "y");
     const after = try fx.drainSent();
     try testing.expectEqual(@as(usize, 1), after.items.len); // just "initialized"
 }
 
-test "session: positionEncoding utf-8 is honoured when offered" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.boot();
-    try fx.feed(
-        \\{"jsonrpc":"2.0","id":1,"result":{"positionEncoding":"utf-8","capabilities":{}}}
-    );
-    try testing.expectEqual(pos.Encoding.utf8, fx.s.caps.encoding);
-    // And the client advertised that it can speak it.
-    try testing.expect(std.mem.indexOf(u8, session.CLIENT_CAPS, "\"utf-8\"") != null);
-}
-
 test "session: initialize failure kills the session instead of hanging" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.boot();
+    const fx = try Fixture.open();
+    defer fx.close();
+    fx.s.start("", 1, "", "");
     try fx.feed(
         \\{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"boom"}}
     );
@@ -419,12 +360,8 @@ test "session: initialize failure kills the session instead of hanging" {
 }
 
 test "session: incremental didChange carries ranges in array order" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
-    fx.s.out.clearRetainingCapacity();
-
+    const fx = try Fixture.ready();
+    defer fx.close();
     const changes = [_]session.ContentChange{
         .{ .range = .{ .start = .{ .line = 3, .character = 2 }, .end = .{ .line = 3, .character = 5 } }, .text = "AB" },
         .{ .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 0 } }, .text = "\n" },
@@ -443,13 +380,10 @@ test "session: incremental didChange carries ranges in array order" {
 }
 
 test "session: a full-sync server gets the whole document, never the ranges" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.boot();
-    try fx.feed(
-        \\{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"textDocumentSync":1}}}
+    const fx = try Fixture.answered(
+        \\{"capabilities":{"textDocumentSync":1}}
     );
+    defer fx.close();
     try testing.expectEqual(session.SyncKind.full, fx.s.caps.sync);
     try testing.expect(fx.s.caps.open_close);
     fx.s.out.clearRetainingCapacity();
@@ -465,11 +399,8 @@ test "session: a full-sync server gets the whole document, never the ranges" {
 }
 
 test "session: didOpen escapes control characters and multibyte text survives" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
-    fx.s.out.clearRetainingCapacity();
+    const fx = try Fixture.ready();
+    defer fx.close();
     try fx.s.didOpen("file:///a.zig", "zig", 1, "a\t\"b\"\n\u{1F600}\x01");
     const sent = try fx.drainSent();
     const td = sent.items[0].params().object.get("textDocument").?.object;
@@ -481,9 +412,8 @@ test "session: document notifications preserve queued messages on every allocati
     inline for (.{ true, false }) |opening| {
         try testing.checkAllAllocationFailures(@import("../util/testalloc.zig").no_resize, struct {
             fn run(allocator: std.mem.Allocator) !void {
-                var fx: Fixture = undefined;
-                fx.init();
-                defer fx.deinit();
+                const fx = try Fixture.open();
+                defer fx.close();
                 fx.s.state = .ready;
                 fx.s.caps = .{ .open_close = true, .sync = .full };
                 try fx.s.out.appendSlice(testing.allocator, "previous frame");
@@ -504,9 +434,8 @@ test "session: document notifications preserve queued messages on every allocati
 }
 
 test "session: failed didOpen remains unopened and can retry with the real document" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
+    const fx = try Fixture.open();
+    defer fx.close();
     fx.s.state = .ready;
     fx.s.caps = .{ .open_close = true, .sync = .incremental };
     var ds = docsync.DocSync.init(testing.allocator);
@@ -533,9 +462,8 @@ test "session: failed didOpen remains unopened and can retry with the real docum
 test "session: failed incremental didChange retains the old version and retries in full" {
     const Document = @import("../editor/document.zig").Document;
     const Transaction = @import("../editor/transaction.zig").Transaction;
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
+    const fx = try Fixture.open();
+    defer fx.close();
     fx.s.state = .ready;
     fx.s.caps = .{ .open_close = true, .sync = .incremental };
     var doc = try Document.initFromBytes(testing.allocator, "abc");
@@ -576,9 +504,8 @@ test "session: failed incremental didChange retains the old version and retries 
 }
 
 test "session: replacement send failure retains full sync and the replacement revision" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
+    const fx = try Fixture.open();
+    defer fx.close();
     fx.s.state = .ready;
     fx.s.caps = .{ .open_close = true, .sync = .incremental };
     var ds = docsync.DocSync.init(testing.allocator);
@@ -605,12 +532,8 @@ test "session: replacement send failure retains full sync and the replacement re
 }
 
 test "session: a stale response still carries the revision it was built for" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
-    fx.s.out.clearRetainingCapacity();
-
+    const fx = try Fixture.ready();
+    defer fx.close();
     const req = fx.s.sendRequest(.hover, "textDocument/hover", "{}", .{
         .id = 0,
         .kind = .hover,
@@ -618,10 +541,7 @@ test "session: a stale response still carries the revision it was built for" {
         .revision = 11,
     }).?;
     _ = try fx.drainSent();
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(fx.alloc);
-    try body.print(fx.alloc, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":1}}}}", .{req.id});
-    try fx.feed(body.items);
+    try fx.answer(req.id, "{\"ok\":1}");
     try testing.expectEqual(@as(usize, 1), fx.rec.responses.items.len);
     try testing.expectEqual(@as(u64, 11), fx.rec.responses.items[0].req.revision);
     try testing.expectEqual(@as(u64, 42), fx.rec.responses.items[0].req.tab_id);
@@ -629,12 +549,8 @@ test "session: a stale response still carries the revision it was built for" {
 }
 
 test "session: cancelling suppresses the answer and sends $/cancelRequest" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
-    fx.s.out.clearRetainingCapacity();
-
+    const fx = try Fixture.ready();
+    defer fx.close();
     const a = fx.s.sendRequest(.completion, "textDocument/completion", "{}", .{ .id = 0, .kind = .completion, .tab_id = 1, .revision = 1 }).?;
     try testing.expect(fx.s.hasPending(.completion, 1));
     fx.s.cancelKind(.completion, 1);
@@ -651,19 +567,14 @@ test "session: cancelling suppresses the answer and sends $/cancelRequest" {
     try testing.expect(saw_cancel);
 
     // The late answer is consumed and dropped, not forwarded.
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(fx.alloc);
-    try body.print(fx.alloc, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":[]}}", .{a.id});
-    try fx.feed(body.items);
+    try fx.answer(a.id, "[]");
     try testing.expectEqual(@as(usize, 0), fx.rec.responses.items.len);
     try testing.expectEqual(@as(usize, 0), fx.s.pending.items.len);
 }
 
 test "session: forgetTab drops that tab's requests only" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
+    const fx = try Fixture.ready();
+    defer fx.close();
     _ = fx.s.sendRequest(.hover, "textDocument/hover", "{}", .{ .id = 0, .kind = .hover, .tab_id = 1 });
     _ = fx.s.sendRequest(.hover, "textDocument/hover", "{}", .{ .id = 0, .kind = .hover, .tab_id = 2 });
     fx.s.forgetTab(1);
@@ -672,12 +583,8 @@ test "session: forgetTab drops that tab's requests only" {
 }
 
 test "session: server-to-client requests are always answered" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
-    fx.s.out.clearRetainingCapacity();
-
+    const fx = try Fixture.ready();
+    defer fx.close();
     try fx.feed(
         \\{"jsonrpc":"2.0","id":88,"method":"window/workDoneProgress/create","params":{"token":"t"}}
     );
@@ -700,9 +607,8 @@ test "session: server-to-client requests are always answered" {
 }
 
 test "session: workspace/configuration answers from the configured settings" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
+    const fx = try Fixture.open();
+    defer fx.close();
     fx.s.start(
         "file:///proj",
         1,
@@ -737,9 +643,8 @@ test "session: workspace/configuration answers from the configured settings" {
 }
 
 test "session: settings that are not a JSON object are never sent" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
+    const fx = try Fixture.open();
+    defer fx.close();
     fx.s.start("file:///proj", 1, "", "not json");
     _ = try fx.drainSent();
     try fx.feed(
@@ -755,11 +660,8 @@ test "session: settings that are not a JSON object are never sent" {
 }
 
 test "session: progress is folded and message requests are answered" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
-    fx.s.out.clearRetainingCapacity();
+    const fx = try Fixture.ready();
+    defer fx.close();
     try fx.feed(
         \\{"jsonrpc":"2.0","method":"$/progress","params":{"token":"i","value":{"kind":"begin","title":"Indexing","percentage":10}}}
     );
@@ -784,12 +686,8 @@ test "session: a string request id is echoed back verbatim" {
     // and matches the answer by that exact id. Dropping or rewriting
     // it leaves zls waiting forever — it then returns null for every
     // completion request.
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
-    fx.s.out.clearRetainingCapacity();
-
+    const fx = try Fixture.ready();
+    defer fx.close();
     try fx.feed(
         \\{"jsonrpc":"2.0","id":"i_haz_configuration","method":"workspace/configuration","params":{"items":[{"section":"zls"}]}}
     );
@@ -801,10 +699,8 @@ test "session: a string request id is echoed back verbatim" {
 }
 
 test "session: notifications reach the handler" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
+    const fx = try Fixture.ready();
+    defer fx.close();
     try fx.feed(
         \\{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///a.zig","diagnostics":[]}}
     );
@@ -813,38 +709,28 @@ test "session: notifications reach the handler" {
 }
 
 test "session: shutdown is followed by exit and the dead state" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
-    fx.s.out.clearRetainingCapacity();
+    const fx = try Fixture.ready();
+    defer fx.close();
     fx.s.stop();
     const sent = try fx.drainSent();
     try testing.expectEqualStrings("shutdown", sent.items[0].method());
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(fx.alloc);
-    try body.print(fx.alloc, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":null}}", .{sent.items[0].id().?});
-    try fx.feed(body.items);
+    try fx.answer(sent.items[0].id().?, "null");
     try testing.expectEqual(session.State.dead, fx.s.state);
     const after = try fx.drainSent();
     try testing.expectEqualStrings("exit", after.items[0].method());
 }
 
 test "session: lost framing kills the session rather than desynchronising" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
+    const fx = try Fixture.ready();
+    defer fx.close();
     fx.s.feed("garbage without a header\r\n\r\nmore");
     try testing.expectEqual(session.State.dead, fx.s.state);
     try testing.expect(std.mem.indexOf(u8, fx.s.errText(), "framing") != null);
 }
 
 test "session: an unparsable message is skipped, framing is kept" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
+    const fx = try Fixture.ready();
+    defer fx.close();
     try fx.feed("{not json");
     try testing.expectEqual(session.State.ready, fx.s.state);
     try fx.feed(
@@ -854,10 +740,8 @@ test "session: an unparsable message is skipped, framing is kept" {
 }
 
 test "session: requests are refused once the session is dead" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
+    const fx = try Fixture.ready();
+    defer fx.close();
     fx.s.markDead();
     try testing.expect(fx.s.sendRequest(.hover, "textDocument/hover", "{}", .{ .id = 0, .kind = .hover }) == null);
 }
@@ -867,10 +751,8 @@ test "session: a dead server leaves no request in flight" {
     // instead of keeping a pending flag, so a server that dies with one
     // outstanding must not look like it is still thinking — that is
     // what once left a tab never asking for symbols again.
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
+    const fx = try Fixture.ready();
+    defer fx.close();
     _ = fx.s.sendRequest(.document_symbol, "textDocument/documentSymbol", "{}", .{
         .id = 0,
         .kind = .document_symbol,
@@ -883,10 +765,8 @@ test "session: a dead server leaves no request in flight" {
 }
 
 test "session: a closing tab leaves no request in flight" {
-    var fx: Fixture = undefined;
-    fx.init();
-    defer fx.deinit();
-    try fx.ready();
+    const fx = try Fixture.ready();
+    defer fx.close();
     _ = fx.s.sendRequest(.document_symbol, "textDocument/documentSymbol", "{}", .{
         .id = 0,
         .kind = .document_symbol,

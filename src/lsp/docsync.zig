@@ -378,32 +378,68 @@ pub const DocSync = struct {
 
 const testing = std.testing;
 
-fn noteSentDoc(ds: *DocSync, version: i64, doc: *const Document) !void {
-    const text = try doc.textAlloc(testing.allocator);
-    defer testing.allocator.free(text);
-    ds.noteSent(version, doc.revision, text);
-}
+/// A document, and what the server knows of it: at first `text`, as version `version`.
+const Synced = struct {
+    doc: Document,
+    ds: DocSync,
+
+    fn init(text: []const u8, version: i64) !Synced {
+        var self: Synced = .{ .doc = try Document.initFromBytes(testing.allocator, text), .ds = DocSync.init(testing.allocator) };
+        errdefer self.deinit();
+        self.ds.open = true;
+        try self.sent(version);
+        return self;
+    }
+
+    fn deinit(self: *Synced) void {
+        self.ds.deinit();
+        self.doc.deinit();
+    }
+
+    fn sent(self: *Synced, version: i64) !void {
+        const text = try self.doc.textAlloc(testing.allocator);
+        defer testing.allocator.free(text);
+        self.ds.noteSent(version, self.doc.revision, text);
+    }
+
+    /// Puts `text` in front of the document, not yet sent; an empty one is a transaction without an edit.
+    fn insert(self: *Synced, text: []const u8, enc: pos.Encoding) !void {
+        var tx = tr.Transaction.init(self.doc.revision);
+        defer tx.deinit(testing.allocator);
+        if (text.len > 0) try tx.addInsert(testing.allocator, 0, text);
+        self.ds.noteEdits(&self.doc, tx.edits.items, enc);
+        _ = try self.doc.applyTransaction(&tx);
+    }
+
+    /// Diagnostics of `version` about three characters at `line`:`character` belong to the three bytes at `offset` now.
+    fn expectMapped(self: *Synced, version: ?i64, line: u32, character: u32, enc: pos.Encoding, offset: usize) !void {
+        const mapper = self.ds.diagnosticMapper(&self.doc, version) orelse return error.TestExpectedMapper;
+        const at = mapper.rangeToOffsets(.{
+            .start = .{ .line = line, .character = character },
+            .end = .{ .line = line, .character = character + 3 },
+        }, enc);
+        try testing.expectEqual(offset, at.start);
+        try testing.expectEqual(offset + 3, at.end);
+        try testing.expectEqual(self.doc.revision, mapper.revision);
+    }
+};
 
 test "docsync: a transaction's edits queue in descending offset order" {
-    var doc = try Document.initFromBytes(testing.allocator, "0123456789");
-    defer doc.deinit();
-    var ds = DocSync.init(testing.allocator);
-    defer ds.deinit();
-    ds.open = true;
-    try noteSentDoc(&ds, 1, &doc);
+    var s = try Synced.init("0123456789", 1);
+    defer s.deinit();
     const edits = [_]tr.Edit{
         .{ .offset = 1, .deleted_len = 2, .inserted = "AB" },
         .{ .offset = 6, .deleted_len = 0, .inserted = "X" },
     };
-    ds.noteEdits(&doc, &edits, .utf16);
-    try testing.expectEqual(@as(usize, 2), ds.queue.items.len);
+    s.ds.noteEdits(&s.doc, &edits, .utf16);
+    try testing.expectEqual(@as(usize, 2), s.ds.queue.items.len);
     // Descending: the offset-6 edit is queued FIRST so applying them in
     // order never invalidates the second range.
-    try testing.expectEqual(@as(u32, 6), ds.queue.items[0].range.start.character);
-    try testing.expectEqualStrings("X", ds.queue.items[0].text);
-    try testing.expectEqual(@as(u32, 1), ds.queue.items[1].range.start.character);
-    try testing.expectEqual(@as(u32, 3), ds.queue.items[1].range.end.character);
-    try testing.expectEqualStrings("AB", ds.queue.items[1].text);
+    try testing.expectEqual(@as(u32, 6), s.ds.queue.items[0].range.start.character);
+    try testing.expectEqualStrings("X", s.ds.queue.items[0].text);
+    try testing.expectEqual(@as(u32, 1), s.ds.queue.items[1].range.start.character);
+    try testing.expectEqual(@as(u32, 3), s.ds.queue.items[1].range.end.character);
+    try testing.expectEqualStrings("AB", s.ds.queue.items[1].text);
 }
 
 test "docsync: nothing is captured for a document the server has not opened" {
@@ -417,147 +453,59 @@ test "docsync: nothing is captured for a document the server has not opened" {
 }
 
 test "docsync: ranges use the negotiated encoding" {
-    var doc = try Document.initFromBytes(testing.allocator, "\u{1F600}xy");
-    defer doc.deinit();
-    var ds = DocSync.init(testing.allocator);
-    defer ds.deinit();
-    ds.open = true;
-    try noteSentDoc(&ds, 1, &doc);
+    var s = try Synced.init("\u{1F600}xy", 1);
+    defer s.deinit();
     const edits = [_]tr.Edit{.{ .offset = 4, .deleted_len = 1, .inserted = "" }};
-    ds.noteEdits(&doc, &edits, .utf16);
-    try testing.expectEqual(@as(u32, 2), ds.queue.items[0].range.start.character);
-    try noteSentDoc(&ds, 1, &doc);
-    ds.noteEdits(&doc, &edits, .utf8);
-    try testing.expectEqual(@as(u32, 4), ds.queue.items[0].range.start.character);
+    s.ds.noteEdits(&s.doc, &edits, .utf16);
+    try testing.expectEqual(@as(u32, 2), s.ds.queue.items[0].range.start.character);
+    try s.sent(1);
+    s.ds.noteEdits(&s.doc, &edits, .utf8);
+    try testing.expectEqual(@as(u32, 4), s.ds.queue.items[0].range.start.character);
 }
 
-test "docsync: workspace edit rejects a mismatched numeric version" {
-    var doc = try Document.initFromBytes(testing.allocator, "abc");
-    defer doc.deinit();
-    var ds = DocSync.init(testing.allocator);
-    defer ds.deinit();
-    ds.open = true;
-    try noteSentDoc(&ds, 7, &doc);
-
-    try testing.expect(!ds.acceptsEditVersion(6, doc.revision));
-    try testing.expect(!ds.acceptsEditVersion(8, doc.revision));
-}
-
-test "docsync: unchanged synchronized document accepts its numeric version" {
-    var doc = try Document.initFromBytes(testing.allocator, "abc");
-    defer doc.deinit();
-    var ds = DocSync.init(testing.allocator);
-    defer ds.deinit();
-    ds.open = true;
-    try noteSentDoc(&ds, 7, &doc);
-
-    try testing.expect(ds.acceptsEditVersion(7, doc.revision));
-
-    var tx = tr.Transaction.init(doc.revision);
-    defer tx.deinit(testing.allocator);
-    try tx.addInsert(testing.allocator, 0, "x");
-    ds.noteEdits(&doc, tx.edits.items, .utf16);
-    _ = try doc.applyTransaction(&tx);
-    try testing.expect(!ds.acceptsEditVersion(7, doc.revision));
+test "docsync: a numeric workspace edit is accepted only for the version the document still is" {
+    var s = try Synced.init("abc", 7);
+    defer s.deinit();
+    for ([_]i64{ 6, 7, 8 }) |version| try testing.expectEqual(version == 7, s.ds.acceptsEditVersion(version, s.doc.revision));
+    try s.insert("x", .utf16);
+    try testing.expect(!s.ds.acceptsEditVersion(7, s.doc.revision));
 }
 
 test "docsync: diagnostics during unsent edits map from the sent rope" {
     for ([_]pos.Encoding{ .utf8, .utf16 }) |enc| {
-        var doc = try Document.initFromBytes(testing.allocator, "\u{1F600} BAD");
-        defer doc.deinit();
-        var ds = DocSync.init(testing.allocator);
-        defer ds.deinit();
-        ds.open = true;
-        try noteSentDoc(&ds, 1, &doc);
-
-        var tx = tr.Transaction.init(doc.revision);
-        defer tx.deinit(testing.allocator);
-        try tx.addInsert(testing.allocator, 0, "x");
-        ds.noteEdits(&doc, tx.edits.items, enc);
-        _ = try doc.applyTransaction(&tx);
-
-        const start: u32 = if (enc == .utf8) 5 else 3;
-        const mapper = ds.diagnosticMapper(&doc, 1) orelse return error.TestExpectedMapper;
-        const offsets = mapper.rangeToOffsets(.{
-            .start = .{ .line = 0, .character = start },
-            .end = .{ .line = 0, .character = start + 3 },
-        }, enc);
-        try testing.expectEqual(@as(usize, 6), offsets.start);
-        try testing.expectEqual(@as(usize, 9), offsets.end);
-        try testing.expectEqual(doc.revision, mapper.revision);
+        var s = try Synced.init("\u{1F600} BAD", 1);
+        defer s.deinit();
+        try s.insert("x", enc);
+        try s.expectMapped(1, 0, if (enc == .utf8) 5 else 3, enc, 6);
     }
 }
 
 test "docsync: in-order diagnostic versions use their sent revision" {
-    var doc = try Document.initFromBytes(testing.allocator, "A\nBAD\n");
-    defer doc.deinit();
-    var ds = DocSync.init(testing.allocator);
-    defer ds.deinit();
-    ds.open = true;
-    try noteSentDoc(&ds, 1, &doc);
+    var s = try Synced.init("A\nBAD\n", 1);
+    defer s.deinit();
+    try s.insert("x\n", .utf16);
+    try s.insert("y\n", .utf16);
+    try s.expectMapped(1, 1, 0, .utf16, 6);
 
-    var tx = tr.Transaction.init(doc.revision);
-    defer tx.deinit(testing.allocator);
-    try tx.addInsert(testing.allocator, 0, "x\n");
-    ds.noteEdits(&doc, tx.edits.items, .utf16);
-    _ = try doc.applyTransaction(&tx);
-
-    var tx2 = tr.Transaction.init(doc.revision);
-    defer tx2.deinit(testing.allocator);
-    try tx2.addInsert(testing.allocator, 0, "y\n");
-    ds.noteEdits(&doc, tx2.edits.items, .utf16);
-    _ = try doc.applyTransaction(&tx2);
-
-    const pending = ds.diagnosticMapper(&doc, 1) orelse return error.TestExpectedMapper;
-    const pending_offsets = pending.rangeToOffsets(.{
-        .start = .{ .line = 1, .character = 0 },
-        .end = .{ .line = 1, .character = 3 },
-    }, .utf16);
-    try testing.expectEqual(@as(usize, 6), pending_offsets.start);
-
-    try noteSentDoc(&ds, 2, &doc);
-    const current = ds.diagnosticMapper(&doc, 2) orelse return error.TestExpectedMapper;
-    const current_offsets = current.rangeToOffsets(.{
-        .start = .{ .line = 3, .character = 0 },
-        .end = .{ .line = 3, .character = 3 },
-    }, .utf16);
-    try testing.expectEqual(@as(usize, 6), current_offsets.start);
+    try s.sent(2);
+    try s.expectMapped(2, 3, 0, .utf16, 6);
 }
 
 test "docsync: v1 diagnostics arriving after v2 are stale" {
-    var doc = try Document.initFromBytes(testing.allocator, "BAD");
-    defer doc.deinit();
-    var ds = DocSync.init(testing.allocator);
-    defer ds.deinit();
-    ds.open = true;
-    try noteSentDoc(&ds, 1, &doc);
-    try noteSentDoc(&ds, 2, &doc);
+    var s = try Synced.init("BAD", 1);
+    defer s.deinit();
+    try s.sent(2);
 
-    try testing.expect(ds.diagnosticMapper(&doc, 1) == null);
-    try testing.expect(ds.diagnosticMapper(&doc, 2) != null);
-    try testing.expect(ds.diagnosticMapper(&doc, 3) == null);
+    try testing.expect(s.ds.diagnosticMapper(&s.doc, 1) == null);
+    try testing.expect(s.ds.diagnosticMapper(&s.doc, 2) != null);
+    try testing.expect(s.ds.diagnosticMapper(&s.doc, 3) == null);
 }
 
 test "docsync: unversioned diagnostics map conservatively through unsent edits" {
-    var doc = try Document.initFromBytes(testing.allocator, "A\nBAD");
-    defer doc.deinit();
-    var ds = DocSync.init(testing.allocator);
-    defer ds.deinit();
-    ds.open = true;
-    try noteSentDoc(&ds, 1, &doc);
-
-    var tx = tr.Transaction.init(doc.revision);
-    defer tx.deinit(testing.allocator);
-    try tx.addInsert(testing.allocator, 0, "x\n");
-    ds.noteEdits(&doc, tx.edits.items, .utf16);
-    _ = try doc.applyTransaction(&tx);
-
-    const mapper = ds.diagnosticMapper(&doc, null) orelse return error.TestExpectedMapper;
-    const offsets = mapper.rangeToOffsets(.{
-        .start = .{ .line = 1, .character = 0 },
-        .end = .{ .line = 1, .character = 3 },
-    }, .utf16);
-    try testing.expectEqual(@as(usize, 4), offsets.start);
+    var s = try Synced.init("A\nBAD", 1);
+    defer s.deinit();
+    try s.insert("x\n", .utf16);
+    try s.expectMapped(null, 1, 0, .utf16, 4);
 }
 
 test "docsync: an empty transaction still advances the synchronized revision" {
@@ -565,51 +513,27 @@ test "docsync: an empty transaction still advances the synchronized revision" {
     // so skipping a zero-edit transaction left `revision` lagging the
     // document forever: every publication mapper then answered null and
     // every diagnostic was dropped for the rest of the session.
-    var doc = try Document.initFromBytes(testing.allocator, "A\nBAD");
-    defer doc.deinit();
-    var ds = DocSync.init(testing.allocator);
-    defer ds.deinit();
-    ds.open = true;
-    try noteSentDoc(&ds, 1, &doc);
-
-    var tx = tr.Transaction.init(doc.revision);
-    defer tx.deinit(testing.allocator);
-    ds.noteEdits(&doc, tx.edits.items, .utf16);
-    _ = try doc.applyTransaction(&tx);
-
-    try testing.expectEqual(doc.revision, ds.revision);
-    const mapper = ds.diagnosticMapper(&doc, 1) orelse return error.TestExpectedMapper;
-    const offsets = mapper.rangeToOffsets(.{
-        .start = .{ .line = 1, .character = 0 },
-        .end = .{ .line = 1, .character = 3 },
-    }, .utf16);
-    try testing.expectEqual(@as(usize, 2), offsets.start);
-    try testing.expectEqual(@as(usize, 5), offsets.end);
+    var s = try Synced.init("A\nBAD", 1);
+    defer s.deinit();
+    try s.insert("", .utf16);
+    try testing.expectEqual(s.doc.revision, s.ds.revision);
+    try s.expectMapped(1, 1, 0, .utf16, 2);
 }
 
 test "docsync: a replaced document drops its queue and its anchor map together" {
     // The map describes the document that just died; replaying it onto
     // the shadow rope decodes every diagnostic at the wrong offset.
-    var doc = try Document.initFromBytes(testing.allocator, "A\nBAD");
-    defer doc.deinit();
-    var ds = DocSync.init(testing.allocator);
-    defer ds.deinit();
-    ds.open = true;
-    try noteSentDoc(&ds, 1, &doc);
+    var s = try Synced.init("A\nBAD", 1);
+    defer s.deinit();
+    try s.insert("x\n", .utf16);
+    try testing.expect(s.ds.diagnosticMapper(&s.doc, null) != null);
 
-    var tx = tr.Transaction.init(doc.revision);
-    defer tx.deinit(testing.allocator);
-    try tx.addInsert(testing.allocator, 0, "x\n");
-    ds.noteEdits(&doc, tx.edits.items, .utf16);
-    _ = try doc.applyTransaction(&tx);
-    try testing.expect(ds.diagnosticMapper(&doc, null) != null);
-
-    ds.resetForNewDocument(doc.revision);
-    try testing.expect(!ds.queueHasItems());
+    s.ds.resetForNewDocument(s.doc.revision);
+    try testing.expect(!s.ds.queueHasItems());
     // No stale replay survives, and the next flush resyncs in full.
-    try testing.expect(ds.diagnosticMapper(&doc, null) == null);
-    try testing.expect(ds.needs_full);
-    try testing.expect(ds.hasPendingChanges());
+    try testing.expect(s.ds.diagnosticMapper(&s.doc, null) == null);
+    try testing.expect(s.ds.needs_full);
+    try testing.expect(s.ds.hasPendingChanges());
 }
 
 test "docsync: a failed URI replacement preserves its owned URI" {

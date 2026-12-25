@@ -298,159 +298,127 @@ fn appendLabel(alloc: Allocator, out: *std.ArrayList(u8), v: std.json.Value) All
 
 const testing = std.testing;
 
-test "inlay: a string label lands on the right byte offset" {
-    var rope = try Rope.initFromBytes(testing.allocator, "let x = f();\nlet y = g();\n");
+/// The hints a server sent for lines `from` to `to` of `text`.
+fn absorbed(text: []const u8, json: []const u8, enc: pos.Encoding, from: u32, to: u32) !Set {
+    var rope = try Rope.initFromBytes(testing.allocator, text);
     defer rope.deinit();
-    var p = try std.json.parseFromSlice(
-        std.json.Value,
-        testing.allocator,
-        \\[{"position":{"line":1,"character":5},"label":": i32","kind":1}]
-    ,
-        .{},
-    );
-    defer p.deinit();
+    const answer = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer answer.deinit();
     var set = Set.init(testing.allocator);
-    defer set.deinit();
-    try set.absorb(p.value, &rope, .utf16, 3, 0, 40);
-    try testing.expectEqual(@as(usize, 1), set.items.items.len);
-    try testing.expectEqual(@as(usize, 18), set.items.items[0].offset);
-    try testing.expectEqualStrings(": i32", set.items.items[0].text);
-    try testing.expectEqual(Kind.type_hint, set.items.items[0].kind);
-    try testing.expectEqual(@as(u64, 3), set.revision);
-    try testing.expect(set.generation != 0);
+    errdefer set.deinit();
+    // The second answer replaces the first.
+    for (0..2) |_| try set.absorb(answer.value, &rope, enc, 3, from, to);
+    try testing.expectEqual(2, set.generation);
+    try testing.expectEqual(3, set.revision);
+    return set;
 }
 
-test "inlay: label parts flatten and padding becomes real spaces" {
-    var rope = try Rope.initFromBytes(testing.allocator, "f(1)\n");
-    defer rope.deinit();
-    var p = try std.json.parseFromSlice(
-        std.json.Value,
-        testing.allocator,
-        \\[{"position":{"line":0,"character":2},
-        \\  "label":[{"value":"count"},{"value":":"}],
-        \\  "paddingRight":true,"kind":2}]
-    ,
-        .{},
-    );
-    defer p.deinit();
-    var set = Set.init(testing.allocator);
-    defer set.deinit();
-    try set.absorb(p.value, &rope, .utf16, 1, 0, 1);
-    try testing.expectEqualStrings("count: ", set.items.items[0].text);
-    try testing.expectEqual(Kind.parameter, set.items.items[0].kind);
-}
-
-test "inlay: an emoji line maps through the position encoding" {
-    // The emoji is 4 bytes and TWO utf-16 units; character 3 is the 'x'
-    // right after it, i.e. byte 5.
-    var rope = try Rope.initFromBytes(testing.allocator, "a\u{1F600}x = 1\n");
-    defer rope.deinit();
-    var p = try std.json.parseFromSlice(
-        std.json.Value,
-        testing.allocator,
-        "[{\"position\":{\"line\":0,\"character\":3},\"label\":\"h\"}]",
-        .{},
-    );
-    defer p.deinit();
-    var set = Set.init(testing.allocator);
-    defer set.deinit();
-    try set.absorb(p.value, &rope, .utf16, 1, 0, 1);
-    try testing.expectEqual(@as(usize, 5), set.items.items[0].offset);
-    // In utf-8 the same character index means byte 3.
-    try set.absorb(p.value, &rope, .utf8, 1, 0, 1);
-    try testing.expectEqual(@as(usize, 3), set.items.items[0].offset);
-}
-
-test "inlay: an empty label is dropped and the set stays sorted" {
-    var rope = try Rope.initFromBytes(testing.allocator, "abcdefghij\n");
-    defer rope.deinit();
-    var p = try std.json.parseFromSlice(
-        std.json.Value,
-        testing.allocator,
-        \\[{"position":{"line":0,"character":8},"label":"z"},
-        \\ {"position":{"line":0,"character":2},"label":""},
-        \\ {"position":{"line":0,"character":4},"label":"a"}]
-    ,
-        .{},
-    );
-    defer p.deinit();
-    var set = Set.init(testing.allocator);
-    defer set.deinit();
-    try set.absorb(p.value, &rope, .utf16, 1, 0, 1);
-    try testing.expectEqual(@as(usize, 2), set.items.items.len);
-    try testing.expectEqual(@as(usize, 4), set.items.items[0].offset);
-    try testing.expectEqual(@as(usize, 8), set.items.items[1].offset);
+test "inlay: where each hint stands, its kind, text and tooltip" {
+    const cases = [_]struct { text: []const u8, enc: pos.Encoding = .utf16, json: []const u8, want: []const u8 }{
+        .{
+            .text = "let x = f();\nlet y = g();\n",
+            .json =
+            \\[{"position":{"line":1,"character":5},"label":": i32","kind":1}]
+            ,
+            .want = "18 type_hint ': i32'",
+        },
+        // The parts of a label in a row; padding is real spaces.
+        .{
+            .text = "f(1)\n",
+            .json =
+            \\[{"position":{"line":0,"character":2},"label":[{"value":"count"},{"value":":"}],"paddingRight":true,"kind":2}]
+            ,
+            .want = "2 parameter 'count: '",
+        },
+        .{
+            .text = "f(1)\n",
+            .json =
+            \\[{"position":{"line":0,"character":2},"label":"n","paddingLeft":true}]
+            ,
+            .want = "2 other ' n'",
+        },
+        // An emoji is two UTF-16 units and four bytes.
+        .{
+            .text = "a\u{1F600}x = 1\n",
+            .json =
+            \\[{"position":{"line":0,"character":3},"label":"h"}]
+            ,
+            .want = "5 other 'h'",
+        },
+        .{
+            .text = "a\u{1F600}x = 1\n",
+            .enc = .utf8,
+            .json =
+            \\[{"position":{"line":0,"character":3},"label":"h"}]
+            ,
+            .want = "3 other 'h'",
+        },
+        // Sorted, and without the empty one.
+        .{
+            .text = "abcdefghij\n",
+            .json =
+            \\[{"position":{"line":0,"character":8},"label":"z"},
+            \\ {"position":{"line":0,"character":2},"label":""},
+            \\ {"position":{"line":0,"character":4},"label":"a"}]
+            ,
+            .want = "4 other 'a', 8 other 'z'",
+        },
+        .{
+            .text = "f(1)\n",
+            .json =
+            \\[{"position":{"line":0,"character":2},"label":"n","tooltip":{"kind":"plaintext","value":"the inferred type"}}]
+            ,
+            .want = "2 other 'n' tip 'the inferred type'",
+        },
+        // The tooltips of the parts, when the hint itself has none.
+        .{
+            .text = "f(1)\n",
+            .json =
+            \\[{"position":{"line":0,"character":2},"label":[{"value":"a","tooltip":"first"},{"value":"b","tooltip":"second"},{"value":"c"}]}]
+            ,
+            .want = "2 other 'abc' tip 'first\nsecond'",
+        },
+        .{ .text = "x\n", .json = "null", .want = "" },
+    };
+    for (cases) |case| {
+        var set = try absorbed(case.text, case.json, case.enc, 0, 1);
+        defer set.deinit();
+        try testing.expect(set.valid);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        for (set.items.items, 0..) |hint, i| {
+            if (i > 0) try out.writer.writeAll(", ");
+            try out.writer.print("{d} {t} '{s}'", .{ hint.offset, hint.kind, hint.text });
+            if (hint.tooltip.len > 0) try out.writer.print(" tip '{s}'", .{hint.tooltip});
+        }
+        try testing.expectEqualStrings(case.want, out.written());
+    }
 }
 
 test "inlay: covers only claims the requested line window" {
-    var rope = try Rope.initFromBytes(testing.allocator, "x\n");
-    defer rope.deinit();
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "[]", .{});
-    defer p.deinit();
-    var set = Set.init(testing.allocator);
+    try testing.expect(!Set.init(testing.allocator).covers(0, 1));
+    var set = try absorbed("x\n", "[]", .utf16, 10, 60);
     defer set.deinit();
-    try testing.expect(!set.covers(0, 1));
-    try set.absorb(p.value, &rope, .utf16, 1, 10, 60);
     try testing.expect(set.covers(20, 30));
     try testing.expect(!set.covers(5, 30));
     try testing.expect(!set.covers(20, 90));
 }
 
-test "inlay: a hint keeps its raw JSON and any tooltip it arrived with" {
-    var rope = try Rope.initFromBytes(testing.allocator, "let x = f();\n");
-    defer rope.deinit();
-    var p = try std.json.parseFromSlice(
-        std.json.Value,
-        testing.allocator,
-        \\[{"position":{"line":0,"character":5},"label":": i32",
-        \\  "tooltip":{"kind":"plaintext","value":"the inferred type"},"data":{"id":7}}]
-    ,
-        .{},
-    );
-    defer p.deinit();
-    var set = Set.init(testing.allocator);
+test "inlay: a hint keeps its raw JSON" {
+    // That is what inlayHint/resolve has to hand back, and the private
+    // `data` field is the reason a reconstruction will not do.
+    const json =
+        \\{"position":{"line":0,"character":5},"label":": i32","data":{"id":7}}
+    ;
+    var set = try absorbed("let x = f();\n", "[" ++ json ++ "]", .utf16, 0, 1);
     defer set.deinit();
-    try set.absorb(p.value, &rope, .utf16, 1, 0, 1);
-    try testing.expectEqualStrings("the inferred type", set.items.items[0].tooltip);
-    // The raw JSON is what inlayHint/resolve has to hand back, and the
-    // private `data` field is the reason a reconstruction will not do.
-    try testing.expect(std.mem.indexOf(u8, set.items.items[0].raw, "\"data\"") != null);
-    try testing.expect(std.mem.indexOf(u8, set.items.items[0].raw, "7") != null);
+    try testing.expectEqualStrings(json, set.items.items[0].raw);
     try testing.expect(!set.items.items[0].resolve_asked);
 }
 
-test "inlay: part tooltips are joined when the hint itself has none" {
-    var rope = try Rope.initFromBytes(testing.allocator, "f(1)\n");
-    defer rope.deinit();
-    var p = try std.json.parseFromSlice(
-        std.json.Value,
-        testing.allocator,
-        \\[{"position":{"line":0,"character":2},
-        \\  "label":[{"value":"a","tooltip":"first"},{"value":"b","tooltip":"second"},{"value":"c"}]}]
-    ,
-        .{},
-    );
-    defer p.deinit();
-    var set = Set.init(testing.allocator);
-    defer set.deinit();
-    try set.absorb(p.value, &rope, .utf16, 1, 0, 1);
-    try testing.expectEqualStrings("abc", set.items.items[0].text);
-    try testing.expectEqualStrings("first\nsecond", set.items.items[0].tooltip);
-}
-
 test "inlay: absorbResolved fills a tooltip in, and only a tooltip" {
-    var rope = try Rope.initFromBytes(testing.allocator, "abcdefghij\n");
-    defer rope.deinit();
-    var p = try std.json.parseFromSlice(
-        std.json.Value,
-        testing.allocator,
-        "[{\"position\":{\"line\":0,\"character\":4},\"label\":\"h\"}]",
-        .{},
-    );
-    defer p.deinit();
-    var set = Set.init(testing.allocator);
+    var set = try absorbed("abcdefghij\n", "[{\"position\":{\"line\":0,\"character\":4},\"label\":\"h\"}]", .utf16, 0, 1);
     defer set.deinit();
-    try set.absorb(p.value, &rope, .utf16, 1, 0, 1);
     try testing.expectEqual(@as(usize, 0), set.items.items[0].tooltip.len);
     try testing.expectEqual(@as(?usize, 0), set.indexAtOffset(4));
     try testing.expectEqual(@as(?usize, null), set.indexAtOffset(5));
@@ -477,16 +445,4 @@ test "inlay: absorbResolved fills a tooltip in, and only a tooltip" {
     try testing.expect(!set.absorbResolved(99, r.value));
     try testing.expect(set.absorbResolved(0, r.value));
     try testing.expectEqualStrings("resolved!", set.items.items[0].tooltip);
-}
-
-test "inlay: a non-array payload leaves an empty but valid set" {
-    var rope = try Rope.initFromBytes(testing.allocator, "x\n");
-    defer rope.deinit();
-    var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, "null", .{});
-    defer p.deinit();
-    var set = Set.init(testing.allocator);
-    defer set.deinit();
-    try set.absorb(p.value, &rope, .utf16, 1, 0, 1);
-    try testing.expect(set.valid);
-    try testing.expectEqual(@as(usize, 0), set.items.items.len);
 }

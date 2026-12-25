@@ -197,29 +197,23 @@ fn ropeOf(text: []const u8) !Rope {
     return Rope.initFromBytes(testing.allocator, text);
 }
 
-test "lsp position: ascii round trip" {
-    var rope = try ropeOf("hello\nworld\n");
-    defer rope.deinit();
-    for ([_]Encoding{ .utf8, .utf16, .utf32 }) |enc| {
-        const p = offsetToPosition(&rope, 8, enc);
-        try testing.expectEqual(@as(u32, 1), p.line);
-        try testing.expectEqual(@as(u32, 2), p.character);
-        try testing.expectEqual(@as(usize, 8), positionToOffset(&rope, p, enc));
+test "lsp position: an offset and its character in each encoding" {
+    // Text, a byte offset, its line, its character in UTF-8, UTF-16 and UTF-32.
+    const cases = [_]struct { []const u8, usize, u32, [3]u32 }{
+        .{ "hello\nworld\n", 8, 1, .{ 2, 2, 2 } },
+        .{ "a\u{1F600}b\n", 5, 0, .{ 5, 3, 2 } },
+        .{ "\u{e9}\u{4e16}z\n", 5, 0, .{ 5, 2, 2 } },
+    };
+    for (cases) |case| {
+        const text, const offset, const line, const characters = case;
+        var rope = try ropeOf(text);
+        defer rope.deinit();
+        for ([_]Encoding{ .utf8, .utf16, .utf32 }, characters) |enc, character| {
+            const at: Position = .{ .line = line, .character = character };
+            try testing.expectEqual(at, offsetToPosition(&rope, offset, enc));
+            try testing.expectEqual(offset, positionToOffset(&rope, at, enc));
+        }
     }
-}
-
-test "lsp position: astral plane counts two utf-16 units" {
-    // U+1F600 GRINNING FACE: 4 UTF-8 bytes, 2 UTF-16 units, 1 UTF-32.
-    var rope = try ropeOf("a\u{1F600}b\n");
-    defer rope.deinit();
-    // Offset 5 = just after 'a' (1) + emoji (4).
-    try testing.expectEqual(@as(u32, 3), offsetToPosition(&rope, 5, .utf16).character);
-    try testing.expectEqual(@as(u32, 5), offsetToPosition(&rope, 5, .utf8).character);
-    try testing.expectEqual(@as(u32, 2), offsetToPosition(&rope, 5, .utf32).character);
-
-    try testing.expectEqual(@as(usize, 5), positionToOffset(&rope, .{ .line = 0, .character = 3 }, .utf16));
-    try testing.expectEqual(@as(usize, 5), positionToOffset(&rope, .{ .line = 0, .character = 5 }, .utf8));
-    try testing.expectEqual(@as(usize, 5), positionToOffset(&rope, .{ .line = 0, .character = 2 }, .utf32));
 }
 
 test "lsp position: character inside a surrogate pair resolves to the codepoint start" {
@@ -231,15 +225,6 @@ test "lsp position: character inside a surrogate pair resolves to the codepoint 
     try testing.expectEqual(@as(usize, 4), positionToOffset(&rope, .{ .line = 0, .character = 2 }, .utf16));
 }
 
-test "lsp position: bmp multibyte" {
-    // é (2 bytes, 1 utf-16 unit), 世 (3 bytes, 1 utf-16 unit).
-    var rope = try ropeOf("\u{e9}\u{4e16}z\n");
-    defer rope.deinit();
-    try testing.expectEqual(@as(u32, 2), offsetToPosition(&rope, 5, .utf16).character);
-    try testing.expectEqual(@as(usize, 5), positionToOffset(&rope, .{ .line = 0, .character = 2 }, .utf16));
-    try testing.expectEqual(@as(u32, 5), offsetToPosition(&rope, 5, .utf8).character);
-}
-
 test "lsp position: character past the line end clamps to the newline" {
     var rope = try ropeOf("ab\ncdef\n");
     defer rope.deinit();
@@ -249,28 +234,23 @@ test "lsp position: character past the line end clamps to the newline" {
     try testing.expectEqual(rope.len(), positionToOffset(&rope, .{ .line = 900, .character = 0 }, .utf16));
 }
 
-test "lsp position: every offset round-trips in every encoding" {
-    var rope = try ropeOf(
-        "plain\n" ++
-            "caf\u{e9} \u{4e16}\u{754c} \u{1F600}\u{1F1E7}\u{1F1EA}\n" ++
-            "\ttabs and \u{301}combining\n" ++
-            "last",
-    );
+/// Every character boundary of `text` is the offset of its own position.
+fn expectRoundTrips(text: []const u8) !void {
+    var rope = try ropeOf(text);
     defer rope.deinit();
     for ([_]Encoding{ .utf8, .utf16, .utf32 }) |enc| {
-        var off: usize = 0;
-        while (off <= rope.len()) {
-            // Only codepoint boundaries are meaningful positions.
-            const bytes = try rope.sliceAlloc(testing.allocator, off, @min(off + 1, rope.len()));
-            defer testing.allocator.free(bytes);
-            const is_boundary = bytes.len == 0 or (bytes[0] & 0xC0) != 0x80;
-            if (is_boundary) {
-                const p = offsetToPosition(&rope, off, enc);
-                try testing.expectEqual(off, positionToOffset(&rope, p, enc));
-            }
-            off += 1;
+        for (0..text.len + 1) |offset| {
+            if (offset < text.len and text[offset] & 0xC0 == 0x80) continue;
+            try testing.expectEqual(offset, positionToOffset(&rope, offsetToPosition(&rope, offset, enc), enc));
         }
     }
+}
+
+test "lsp position: every offset round-trips in every encoding" {
+    try expectRoundTrips("plain\n" ++
+        "caf\u{e9} \u{4e16}\u{754c} \u{1F600}\u{1F1E7}\u{1F1EA}\n" ++
+        "\ttabs and \u{301}combining\n" ++
+        "last");
 }
 
 test "lsp position: a codepoint straddling a rope leaf boundary round-trips" {
@@ -310,30 +290,13 @@ test "lsp position: random utf-8 round-trips at every codepoint boundary" {
     const a = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5e7e12);
     const rnd = prng.random();
-    const alphabet = [_][]const u8{
-        "a", "\n", " ", "\u{e9}", "\u{4e16}", "\u{1F600}", "\t", "z",
-    };
-    var round: usize = 0;
-    while (round < 40) : (round += 1) {
+    const alphabet = [_][]const u8{ "a", "\n", " ", "\u{e9}", "\u{4e16}", "\u{1F600}", "\t", "z" };
+    for (0..40) |_| {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
         // Long enough to force multiple leaves on most rounds.
-        const n = rnd.intRangeAtMost(usize, 0, 1500);
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            try buf.appendSlice(a, alphabet[rnd.uintLessThan(usize, alphabet.len)]);
-        }
-        var rope = try Rope.initFromBytes(a, buf.items);
-        defer rope.deinit();
-
-        for ([_]Encoding{ .utf8, .utf16, .utf32 }) |enc| {
-            var off: usize = 0;
-            while (off <= buf.items.len) : (off += 1) {
-                if (off < buf.items.len and buf.items[off] & 0xC0 == 0x80) continue;
-                const p = offsetToPosition(&rope, off, enc);
-                try testing.expectEqual(off, positionToOffset(&rope, p, enc));
-            }
-        }
+        for (0..rnd.intRangeAtMost(usize, 0, 1500)) |_| try buf.appendSlice(a, alphabet[rnd.uintLessThan(usize, alphabet.len)]);
+        try expectRoundTrips(buf.items);
     }
 }
 
