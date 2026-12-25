@@ -204,8 +204,8 @@ pub const Action = enum {
     /// dialog; the browser helper writes the file.
     web_print_pdf,
     /// Type the login that KeePassXC or the keyring has for the focused
-    /// web page into its form (src/ui/webface/password.zig). Fill only:
-    /// nothing is ever saved, and nothing fills on its own.
+    /// web page into its form, or the one-time code
+    /// (src/ui/webface/password.zig). Nothing fills on its own.
     web_fill_password,
     /// Open the focused web pane's site-info popover
     /// (src/ui/websiteinfo.zig): this site's identity, the decisions it

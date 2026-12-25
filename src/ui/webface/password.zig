@@ -3,9 +3,8 @@
 //! methods are free functions taking `*WebFace`, re-exported from `WebFace` by
 //! name.
 //!
-//! FILL ONLY, deliberately: sketerm never offers to save a password, writes
-//! none, and fills nothing on its own. The passwords are read when the user
-//! asks for them.
+//! Nothing is filled in on its own: the passwords are read when the user asks
+//! for them. Saving one is `savelogin.zig`'s.
 //!
 //! The page's own script (`login.js`) says which field is which and puts the
 //! cursor there. The password goes in as key presses, never as a script, so
@@ -18,6 +17,7 @@ const cast = @import("../../util/cast.zig");
 const classicmenu = @import("../browser/classicmenu.zig");
 const keepassclient = @import("../keepassclient.zig");
 const keepassxc = @import("../../web/keepassxc.zig");
+const savelogin = @import("savelogin.zig");
 const secrets = @import("../secrets.zig");
 const webstore = @import("../../mux/webstore.zig");
 const host_mod = @import("../webface.zig");
@@ -29,8 +29,14 @@ pub const Fill = struct {
     script: u32,
     /// The site it is for.
     origin: []u8,
+    /// Emptied once it is typed.
     login: []u8,
     password: []u8,
+    /// What KeePassXC calls the login if it has one-time codes for it, else "".
+    uuid: []u8,
+    /// The code, once it was asked for.
+    code: []u8 = &.{},
+    typed: enum { nothing, login, password } = .nothing,
 };
 
 /// The logins offered in one menu, owned by its Root. Those of the keyring
@@ -45,7 +51,7 @@ const Offer = struct {
     },
     rows: []Row = &.{},
 
-    const Login = struct { login: []u8, password: []u8 };
+    const Login = struct { login: []u8, password: []u8, uuid: []u8 };
     /// One row's user-data, borrowed from its Offer.
     const Row = struct { offer: *Offer, index: usize };
 
@@ -89,14 +95,22 @@ fn copyLogins(gpa: std.mem.Allocator, from: []const keepassxc.Login) ![]Offer.Lo
     for (out, from) |*to, l| {
         const name = try gpa.dupe(u8, l.login);
         errdefer gpa.free(name);
-        to.* = .{ .login = name, .password = try gpa.dupe(u8, l.password) };
+        const password = try gpa.dupe(u8, l.password);
+        errdefer secrets.zeroFree(gpa, password);
+        to.* = .{ .login = name, .password = password, .uuid = try gpa.dupe(u8, codeOf(l)) };
         n += 1;
     }
     return out;
 }
 
+/// The login to ask a one-time code by, "" when it has none.
+fn codeOf(l: keepassxc.Login) []const u8 {
+    return if (l.totp.len != 0) l.uuid else "";
+}
+
 fn freeLogin(gpa: std.mem.Allocator, l: Offer.Login) void {
     gpa.free(l.login);
+    gpa.free(l.uuid);
     secrets.zeroFree(gpa, l.password);
 }
 
@@ -112,7 +126,7 @@ pub fn fillPassword(self: *WebFace) void {
     if (secrets.hostOf(url).len == 0) return self.toast("This page has no address to match a saved login against.");
     // Its user keeps his passwords there: the keyring is not asked as well,
     // which could ask him to open a wallet he does not use.
-    if (keepassclient.ask(self.allocator, self.view, url, &onKeepassxc)) return;
+    if (keepassclient.ask(self.allocator, self.view, url, .logins, &onKeepassxc)) return;
     fillFromKeyring(self, url);
 }
 
@@ -124,10 +138,10 @@ fn onKeepassxc(view: u32, url: []const u8, answer: keepassclient.Answer) void {
         .locked => return self.toast("KeePassXC is locked. The login is filled in when you unlock it."),
         .none => return noLogin(self, url),
         .refused => return self.toast("KeePassXC gives this browser no logins until you name it."),
-        .failed => return self.toast("KeePassXC did not answer."),
         .logins => |l| l,
+        else => return self.toast("KeePassXC did not answer."),
     };
-    if (logins.len == 1) return typeLogin(self, url, logins[0].login, logins[0].password);
+    if (logins.len == 1) return typeLogin(self, url, logins[0].login, logins[0].password, codeOf(logins[0]));
     const own = copyLogins(self.allocator, logins) catch return;
     const offer = Offer.create(self.allocator, view, url, .{ .keepassxc = own }, own.len) catch return freeLogins(self.allocator, own);
     popupOffer(self, offer);
@@ -184,7 +198,7 @@ fn onPick(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
     const offer = row.offer;
     const self = host_mod.findFaceGlobal(offer.view) orelse return;
     switch (offer.from) {
-        .keepassxc => |logins| typeLogin(self, offer.url, logins[row.index].login, logins[row.index].password),
+        .keepassxc => |logins| typeLogin(self, offer.url, logins[row.index].login, logins[row.index].password, logins[row.index].uuid),
         .keyring => |m| fillFrom(self, offer.url, m.items[row.index]),
     }
 }
@@ -203,12 +217,12 @@ fn fillFrom(self: *WebFace, url: []const u8, m: secrets.Match) void {
         return;
     };
     defer secrets.zeroFree(self.allocator, secret);
-    typeLogin(self, url, m.username, secret);
+    typeLogin(self, url, m.username, secret, "");
 }
 
 /// Type a login into the form of the page, which must still be the site of
-/// `url`.
-fn typeLogin(self: *WebFace, url: []const u8, login: []const u8, password: []const u8) void {
+/// `url`. `uuid` is as in `Fill`.
+fn typeLogin(self: *WebFace, url: []const u8, login: []const u8, password: []const u8, uuid: []const u8) void {
     if (self.widgets_dead or !self.view_live) return;
     self.dropFill();
     if (!typeable(login) or !typeable(password)) return self.toast("That entry's password is not text that can be typed.");
@@ -216,10 +230,11 @@ fn typeLogin(self: *WebFace, url: []const u8, login: []const u8, password: []con
     const origin = webstore.originOf(&buf, url) orelse return;
     // The menu, or the address bar, had the keyboard.
     _ = c.gtk_widget_grab_focus(self.view_area);
-    startFill(self, origin, login, password) catch self.toast("Could not look for the login form of this page. Try again.");
+    savelogin.noteKnown(origin, password);
+    startFill(self, origin, login, password, uuid) catch self.toast("Could not look for the login form of this page. Try again.");
 }
 
-fn startFill(self: *WebFace, origin: []const u8, login: []const u8, password: []const u8) !void {
+fn startFill(self: *WebFace, origin: []const u8, login: []const u8, password: []const u8, uuid: []const u8) !void {
     const gpa = self.allocator;
     const own_origin = try gpa.dupe(u8, origin);
     errdefer gpa.free(own_origin);
@@ -227,8 +242,10 @@ fn startFill(self: *WebFace, origin: []const u8, login: []const u8, password: []
     errdefer gpa.free(own_login);
     const own_password = try gpa.dupe(u8, password);
     errdefer secrets.zeroFree(gpa, own_password);
+    const own_uuid = try gpa.dupe(u8, uuid);
+    errdefer gpa.free(own_uuid);
     const script = try findField(self, if (login.len != 0) "user" else "password", "");
-    self.fill = .{ .script = script, .origin = own_origin, .login = own_login, .password = own_password };
+    self.fill = .{ .script = script, .origin = own_origin, .login = own_login, .password = own_password, .uuid = own_uuid };
 }
 
 pub fn dropFill(self: *WebFace) void {
@@ -236,11 +253,14 @@ pub fn dropFill(self: *WebFace) void {
     self.fill = null;
     self.allocator.free(fill.origin);
     self.allocator.free(fill.login);
+    self.allocator.free(fill.uuid);
+    self.allocator.free(fill.code);
     secrets.zeroFree(self.allocator, fill.password);
 }
 
 /// Run `login.js`; `onScript` has its answer.
-fn findField(self: *WebFace, step: []const u8, typed: []const u8) !u32 {
+/// @param typed  the name, or the length of the password.
+fn findField(self: *WebFace, step: []const u8, typed: anytype) !u32 {
     const gpa = self.allocator;
     const args = try std.json.Stringify.valueAlloc(gpa, .{ step, typed }, .{});
     defer gpa.free(args);
@@ -275,6 +295,7 @@ pub fn onScript(self: *WebFace) bool {
 const Found = enum {
     user,
     password,
+    code,
     nothing,
     /// A frame of another site.
     frame,
@@ -285,7 +306,7 @@ const Found = enum {
         const space = std.mem.lastIndexOfScalar(u8, answer, ' ') orelse return .nothing;
         if (!std.mem.eql(u8, answer[0..space], origin)) return .elsewhere;
         const what = answer[space + 1 ..];
-        return for ([_]Found{ .user, .password, .frame }) |f| {
+        return for ([_]Found{ .user, .password, .code, .frame }) |f| {
             if (std.mem.eql(u8, what, @tagName(f))) break f;
         } else .nothing;
     }
@@ -293,23 +314,55 @@ const Found = enum {
 
 fn fillField(self: *WebFace, found: Found) void {
     const fill = if (self.fill) |*f| f else return;
-    // Emptied once it is typed. A site that asks for the name first has no
-    // field for the password yet, which is no fault.
-    const named = fill.login.len == 0;
     switch (found) {
-        .user => if (!named) {
+        .user => if (fill.login.len != 0) {
             typeIntoPage(self, fill.login);
+            fill.typed = .login;
             fill.script = findField(self, "password", fill.login) catch return self.dropFill();
             self.allocator.free(fill.login);
             fill.login = &.{};
             return;
         },
-        .password => typeIntoPage(self, fill.password),
-        .nothing => if (!named) self.toast("There is no login form on this page."),
+        .password => {
+            typeIntoPage(self, fill.password);
+            fill.typed = .password;
+            if (fill.uuid.len != 0) {
+                fill.script = findField(self, "code", std.unicode.calcUtf16LeLen(fill.password) catch 0) catch return self.dropFill();
+                return;
+            }
+        },
+        .code => if (fill.code.len != 0) {
+            typeIntoPage(self, fill.code);
+        } else if (fill.uuid.len == 0) {
+            self.toast("This login has no one-time code in KeePassXC.");
+        } else if (keepassclient.ask(self.allocator, self.view, self.url orelse "", .{ .code = fill.uuid }, &onCode)) {
+            return;
+        } else self.toast("KeePassXC did not answer."),
+        // A site that asks for the name first has no field for the password
+        // yet, and one for the code comes with the next page.
+        .nothing => if (fill.typed == .nothing) self.toast("There is no login form on this page."),
         .frame => self.toast("The login form belongs to another site, shown inside this page. Type the login yourself."),
         .elsewhere => self.toast("This page is not the site the login was for, so nothing was typed."),
     }
     self.dropFill();
+}
+
+/// The code of the login on its way into the page. The page may have moved on
+/// meanwhile, so it is asked for its field again.
+fn onCode(view: u32, _: []const u8, answer: keepassclient.Answer) void {
+    const self = host_mod.findFaceGlobal(view) orelse return;
+    const fill = if (self.fill) |*f| f else return;
+    switch (answer) {
+        .naming, .locked => return,
+        .code => |code| if (typeable(code)) {
+            fill.code = self.allocator.dupe(u8, code) catch return self.dropFill();
+            fill.script = findField(self, "code", "") catch return self.dropFill();
+            return;
+        },
+        else => {},
+    }
+    self.dropFill();
+    self.toast("KeePassXC gave no one-time code.");
 }
 
 /// Key presses can hold it: a line break would send the form.
@@ -335,6 +388,7 @@ fn tapKeyval(self: *WebFace, keyval: c.guint) void {
 test "a login is typed only into the site it is for" {
     const t = std.testing;
     try t.expectEqual(Found.user, Found.parse("https://a.example user", "https://a.example"));
+    try t.expectEqual(Found.code, Found.parse("https://a.example code", "https://a.example"));
     try t.expectEqual(Found.nothing, Found.parse("https://a.example ", "https://a.example"));
     try t.expectEqual(Found.elsewhere, Found.parse("https://b.example password", "https://a.example"));
     try t.expectEqual(Found.nothing, Found.parse("https://a.example elsewhere", "https://a.example"));

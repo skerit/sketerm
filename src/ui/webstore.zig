@@ -531,6 +531,10 @@ fn packRgb(rgb: [3]u8) u32 {
 
 // ── permission bitmask <-> store key ────────────────────────────
 
+/// "Never offer to save a login of this site", kept like a refused permission.
+/// Ours alone: the engine never asks for it and it is never sent.
+pub const perm_save_login: u32 = 1 << 30;
+
 /// The store keys permissions by NAME, the engine by bitmask, and a
 /// prompt may carry several bits at once (camera+microphone is the
 /// common one). The key is therefore the '+'-joined names in bit
@@ -538,6 +542,7 @@ fn packRgb(rgb: [3]u8) u32 {
 /// is on the exact bit set, so an approximate key would answer the
 /// wrong prompt.
 const perm_names = [_]struct { bit: u32, name: []const u8 }{
+    .{ .bit = perm_save_login, .name = "save_login" },
     .{ .bit = proto.perm_geolocation, .name = "geolocation" },
     .{ .bit = proto.perm_notifications, .name = "notifications" },
     .{ .bit = proto.perm_camera, .name = "camera" },

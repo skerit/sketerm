@@ -2583,6 +2583,43 @@ KeePassXC 2.8.0), else the Secret Service. **A test must never dial the
 socket below the real `$XDG_RUNTIME_DIR`**: it is the owner's own KeePassXC.
 `WEB_LOGIN` of smoke-e2e has a fake one in the rig's runtime folder.
 
+A one-time code is asked when the page's field for it has been found, by the
+`uuid` of the login (`get-totp`), never taken from the answer with the
+logins: that one can be a menu and half a minute old.
+
+## Offering to save a login (capability "login-watch")
+
+`login_watch` 0x5E, per view and off unless asked for, makes the helper say
+which login somebody typed into the page and sent: `ev_login_used` 0x5F with
+origin, name and password. It goes to the view's owner alone, and an
+untrusted helper has neither.
+
+`loginwatch.js` hears it in an isolated world of the main frame
+(`Page.createIsolatedWorld`) and says it through a binding made for that
+world alone (`Runtime.addBinding` with `executionContextName`), so the page
+sees neither, and `Runtime.enable` is not needed. It is put there at the
+first key of a document (`cefhost/loginwatch.zig`): a page nobody types into
+has no script. `Runtime.bindingCalled` goes to one sink and never to a trace.
+
+A login is said twice. At Enter, a click on a button or `submit` the helper
+gets it and keeps it: afterwards is too late, because a login that leads to
+another site changes the renderer, and the session with it. The client hears
+it when the page goes on, which is another main document within 30 seconds or
+a password field that is gone. So a login that the page refuses in place is
+not offered; one that is refused with a new page is. An address the user
+opens himself drops it.
+
+The site comes from the browser process and has to match what the script
+says. Not seen: a form in a frame, and a popup that closes itself after the
+login.
+
+The GUI (`webface/savelogin.zig`) asks its user first and KeePassXC after
+Save, because `get-logins` can bring up KeePassXC's window. An entry of the
+same name gets the new password (`set-login` with its `uuid`; KeePassXC 2.8.0
+answers it with `"entries": 0`, not the `null` of its protocol text); an empty list
+means its user kept the entries from us, and then nothing is saved, or there
+would be two. Tests: smoke-web `LOGIN`, smoke-e2e `WEB_LOGIN`.
+
 ## A page that hangs (capability "page-hung")
 
 `on_render_process_unresponsive` never comes here (measured on CEF 158, 60 s

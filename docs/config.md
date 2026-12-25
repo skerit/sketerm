@@ -387,6 +387,7 @@ that framebuffer and costs nothing extra.
 | `web_popup_policy` | enum | `block-gestureless` | What a browser pane does with a popup a page asks for: `block-gestureless`, `allow`, `block-all`. Anything else is a parse error. |
 | `web_download_ask` | bool | `true` | Whether a browser pane's download raises a save dialog. `false` auto-accepts into `~/Downloads` under the page's suggested name (uniquified on collision). The save dialog can also pick a `host:` location: the file downloads locally first, then hands off to that host's daemon as an ordinary transfer. |
 | `web_restore_tabs` | bool | `true` | Whether `sketerm web` opens the windows and tabs it had when it ended, each page when you first look at it. They are kept in `$XDG_STATE_HOME/sketerm/web-session.json`, without private (incognito) tabs; `false` also deletes that file. Web pages in a terminal window belong to its layout instead (`--restore`). |
+| `web_offer_save_login` | bool | `true` | Whether a login you typed into a web page is offered to a running KeePassXC. |
 | `web_search_engine` | string | `https://duckduckgo.com/?q={q}` | Search-engine URL template for address-bar input that is not a URL. `{q}` is replaced by the percent-encoded query. Must be an http(s) URL containing `{q}`; anything else is a parse error. |
 | `web_route` | string | `direct` | Default network route for new browser tabs whose container has no route of its own: `direct`, `tor`, `via:<host>` (egress: traffic leaves from that mux/SSH host, DNS resolves there), `on:<host>` (the browser process runs on that host), or `proxy:socks5h://<host>:<port>` / `proxy:http://<host>:<port>` (every request through your own forward proxy, which resolves every host; no bypass list, no credentials, no path; `socks5://` is refused). `tor` dials `mux_tor_socks_endpoint`. A route is realized as a separate browser process, so identity is re-shared by cookie sync between the routes whose browser runs on this machine (`direct`, `tor`, `via:`); an `on:<host>` browser keeps its own cookie jar on that host, and cookie values never cross to it. A route whose proxy the browser engine refuses serves nothing at all (the tab says why) rather than browse outside it, and `tor`/`via:` also keep WebRTC off non-proxied UDP. Validated at load; a per-tab override is the route button beside the address bar (or the palette's `web_route_*` actions). Anything else is a parse error. |
 
@@ -460,7 +461,18 @@ Settings > Browser Integration; it asks once for a name for this browser,
 and you can take that back in its database settings. sketerm keeps the
 name and its key in `$XDG_STATE_HOME/sketerm/keepassxc.json`, readable by
 you alone, and never a password. When no KeePassXC runs, the keyring of the
-desktop is asked instead.
+desktop is asked instead. If the login has a one-time code (TOTP) in
+KeePassXC, the same key types it where the page asks for one, also on the
+page after the password.
+
+After you typed a login into a page yourself, a strip above the page offers
+to save it in a running KeePassXC: **Save**, **Not Now** (until sketerm ends)
+or **Never Here** (undone in Site Information). You can correct the name
+first. If KeePassXC has another password for that name, it asks you in its
+own window before it changes it. Nothing is offered in private tabs or for a
+login that KeePassXC filled in, and `web_offer_save_login = false` turns it
+off. Until you answer, for at most five minutes, the password is in memory
+only.
 
 Each browser tab takes a **network route**: `direct`, `tor`, a mux/SSH
 host it egresses through (`via:<host>`), or a host the whole browser

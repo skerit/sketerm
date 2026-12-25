@@ -574,6 +574,9 @@ pub const CAP_SCRIPTS_BLOCKED = "scripts-blocked";
 /// and when it does again (`ev_page_hung`); `page_hung_answer` ends its
 /// script or waits on. With an older helper only closing the view helps.
 pub const CAP_PAGE_HUNG = "page-hung";
+/// After `login_watch` the helper says which login somebody typed into a page
+/// and sent (`ev_login_used`), for a client that offers to save it.
+pub const CAP_LOGIN_WATCH = "login-watch";
 pub const MAX_VIEW_FPS: u16 = 240;
 pub const DEFAULT_HEADLESS_FPS: u16 = 60;
 
@@ -675,6 +678,7 @@ pub const Cap = enum {
     scripts_blocked,
     page_locale,
     page_hung,
+    login_watch,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -910,6 +914,8 @@ pub const Tag = enum(u8) {
     // Capability "page-hung" (see CAP_PAGE_HUNG), a held decision too.
     ev_page_hung = 0x5C,
     page_hung_answer = 0x5D,
+    login_watch = 0x5E,
+    ev_login_used = 0x5F,
     sem_snapshot_req = 0x60,
     sem_snapshot = 0x61,
     sem_act = 0x62,
@@ -1135,6 +1141,7 @@ test "observerAllows: read-only observers pace and pause, control drives, geomet
     // An account choice is the owner's alone, like a certificate decision.
     try std.testing.expect(!observerAllows(.fedcm_decision, true));
     try std.testing.expect(!observerAllows(.page_hung_answer, true));
+    try std.testing.expect(!observerAllows(.login_watch, true));
 }
 
 /// `nav_action` action byte.
@@ -2341,6 +2348,25 @@ pub const EvPageHung = struct {
     view: u32,
     /// 0 = the page answers again; whatever was asked is moot.
     hung: u8,
+};
+
+/// Per view, and it outlives a navigation. Off unless asked for.
+pub const LoginWatch = struct {
+    pub const tag: Tag = .login_watch;
+    view: u32,
+    on: u8,
+};
+
+/// Holds a password: a client keeps it only as long as it asks its user, and
+/// no log may have it.
+pub const EvLoginUsed = struct {
+    pub const tag: Tag = .ev_login_used;
+    view: u32,
+    /// The site it was typed into, as the browser process knows it.
+    origin: []const u8,
+    /// Empty when the page has no field that looks like the name.
+    login: []const u8,
+    password: []const u8,
 };
 
 pub const PageHungAnswer = struct {
@@ -4925,7 +4951,7 @@ pub const EvRequestRefused = struct {
 /// Capabilities an untrusted helper leaves out of `hello_ack`; `untrustedWithheld` refuses their frames.
 pub fn untrustedWithholdsCap(cap: Cap) bool {
     return switch (cap) {
-        .devtools, .clipboard, .popup_open, .downloads, .download_start, .download_staging, .download_errors, .upload, .upload_staging, .userscripts, .userscripts_gm, .webext, .webext_tabs, .webext_action, .webext_events, .webext_transaction, .filter_subscribe, .cookie_sync, .observe, .observe_notify, .drag_drop, .fedcm => true,
+        .devtools, .clipboard, .popup_open, .downloads, .download_start, .download_staging, .download_errors, .upload, .upload_staging, .userscripts, .userscripts_gm, .webext, .webext_tabs, .webext_action, .webext_events, .webext_transaction, .filter_subscribe, .cookie_sync, .observe, .observe_notify, .drag_drop, .fedcm, .login_watch => true,
         else => false,
     };
 }
@@ -4970,6 +4996,7 @@ pub fn untrustedWithheld(tag: Tag) bool {
         .observe_subscribe,
         .observe_control,
         .fedcm_decision,
+        .login_watch,
         => true,
         else => false,
     };
@@ -6481,6 +6508,8 @@ test "round-trip: scalar and string frames" {
     try roundTrip(EvCrashed, .{ .view = 7 });
     try roundTrip(EvPageHung, .{ .view = 7, .hung = 1 });
     try roundTrip(PageHungAnswer, .{ .view = 7, .stop = 1 });
+    try roundTrip(LoginWatch, .{ .view = 7, .on = 1 });
+    try roundTrip(EvLoginUsed, .{ .view = 7, .origin = "https://a.example", .login = "jo", .password = "p" });
     try roundTrip(Find, .{ .view = 7, .forward = 1, .match_case = 0, .find_next = 0, .text = "needle" });
     try roundTrip(FindStop, .{ .view = 7, .clear_selection = 1 });
     try roundTrip(SetZoom, .{ .view = 7, .level_x100 = -300 });
@@ -8077,6 +8106,7 @@ test "an untrusted helper refuses the request frames of every capability it with
         .{ .cap = .drag_drop, .tags = &.{.input_drag} },
         // Federated sign-in needs the provider's popup, which this helper never opens.
         .{ .cap = .fedcm, .tags = &.{.fedcm_decision} },
+        .{ .cap = .login_watch, .tags = &.{.login_watch} },
     };
     for (families) |f| {
         try std.testing.expect(untrustedWithholdsCap(f.cap));

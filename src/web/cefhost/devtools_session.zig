@@ -73,6 +73,9 @@ pub const Session = struct {
     chooser: ?EventSink = null,
     /// Receives the `FedCm.*` events alone (`fedcm.zig`), apart from `events` for the same reason.
     fedcm: ?EventSink = null,
+    /// Receives `Runtime.bindingCalled` alone (`loginwatch.zig`). It can hold a
+    /// password, so no other sink gets it.
+    login: ?EventSink = null,
     /// Events received, for diagnostics.
     event_count: u32 = 0,
 
@@ -272,6 +275,11 @@ pub const Session = struct {
         // The agent outlives a renderer crash; what was pending there is never answered.
         if (std.mem.eql(u8, name.slice(), "Inspector.targetCrashed")) {
             for (self.requests.items) |*r| if (r.state == .pending) self.fail(r, "the page's renderer crashed");
+        }
+        if (std.mem.eql(u8, name.slice(), "Runtime.bindingCalled")) {
+            const body: []const u8 = if (params) |p| @as([*]const u8, @ptrCast(p))[0..size] else "";
+            if (self.login) |hook| hook.on_event(hook.ctx, name.slice(), body);
+            return;
         }
         if (self.chooser) |hook| if (std.mem.eql(u8, name.slice(), "Page.fileChooserOpened")) {
             const body: []const u8 = if (params) |p| @as([*]const u8, @ptrCast(p))[0..size] else "";

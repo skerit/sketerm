@@ -1507,6 +1507,10 @@ const Client = struct {
     /// The last `ev_page_hung`, and how many said so.
     page_hung: bool = false,
     n_hung: u32 = 0,
+    /// The last `ev_login_used` as "ORIGIN LOGIN PASSWORD", and how many came.
+    login_used: [256]u8 = @splat(0),
+    login_used_len: usize = 0,
+    n_logins: u32 = 0,
     /// View id the last `ev_title` named — under multi-client this must
     /// arrive in the CLIENT's namespace, so the stage asserts on it.
     title_view: u32 = 0,
@@ -2537,6 +2541,12 @@ const Client = struct {
                 self.page_hung = h.hung != 0;
                 if (h.hung != 0) self.n_hung += 1;
             },
+            .ev_login_used => {
+                const l = proto.decode(proto.EvLoginUsed, frame.payload) catch fail("ev_login_used decode");
+                const text = std.fmt.bufPrint(&self.login_used, "{s} {s} {s}", .{ l.origin, l.login, l.password }) catch fail("ev_login_used is too long");
+                self.login_used_len = text.len;
+                self.n_logins += 1;
+            },
             .ev_title => {
                 const t = proto.decode(proto.EvTitle, frame.payload) catch fail("ev_title decode");
                 if (self.pp_view != 0 and t.view == self.pp_view) {
@@ -3081,6 +3091,10 @@ const Client = struct {
     fn typeKey(self: *Client, keysym: u32, text: []const u8) void {
         self.send(proto.InputKey{ .view = view_id, .kind = @intFromEnum(proto.KeyKind.down), .keyval = keysym, .keycode = 0, .mods = 0, .text = text });
         self.send(proto.InputKey{ .view = view_id, .kind = @intFromEnum(proto.KeyKind.up), .keyval = keysym, .keycode = 0, .mods = 0, .text = "" });
+    }
+
+    fn typeAscii(self: *Client, text: []const u8) void {
+        for (text, 0..) |ch, i| self.typeKey(ch, text[i .. i + 1]);
     }
 
     fn resetSem(self: *Client) void {
@@ -8391,6 +8405,90 @@ fn runHungStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) voi
     pass("stage hu hung page (reported, back by itself, Wait asks again, Stop ends the script and then the page, the view lives on)");
 }
 
+/// A login form. Its title says whether the page can see what listens to it,
+/// and the lengths of what is typed. With `#here` the page takes the login
+/// itself: "right" removes the form, anything else leaves it.
+const login_page =
+    "<title>lw</title><body style='margin:0'><form id=f><input id=m name=mail type=email autofocus>" ++
+    "<input id=p type=password><button>In</button></form><script>" ++
+    "const say=()=>document.title=['lw',typeof sketermLogin,location.search.length>1?'in':'out',m.value.length,p.value.length].join(':');" ++
+    "f.oninput=say;f.onsubmit=e=>{if(location.hash!='#here')return;e.preventDefault();" ++
+    "if(p.value=='right'){f.remove();document.title='lw:gone'}else{p.value='';document.title='lw:wrong'}};say()</script>";
+
+fn runLoginStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    var http = HttpProbe{ .body = login_page };
+    if (!http.start()) fail("stage lw: HTTP fixture did not start");
+    defer http.shutdown();
+    var sock_buf: [96]u8 = undefined;
+    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/login.sock", .{dir}, 0) catch fail("login sock path");
+    var cache_buf: [96]u8 = undefined;
+    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/login-cache", .{dir}, 0) catch fail("login cache path");
+    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
+    g_pid = pid;
+    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-login" });
+    const acked_by = nowMs() + 15_000;
+    while (cl.ack_proto == 0 and nowMs() < acked_by) cl.pump(100);
+    if (!cl.acks(.login_watch)) fail("stage lw: hello_ack lacks the login-watch capability");
+    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
+
+    var n: u32 = 0;
+    const Try = struct { hash: []const u8, password: []const u8, ends: []const u8, told: bool };
+    const Round = struct {
+        fn run(client: *Client, round: u32, port: u16, t: Try) void {
+            var url_buf: [96]u8 = undefined;
+            const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/{d}{s}", .{ port, round, t.hash }) catch fail("login url");
+            client.send(proto.Navigate{ .view = view_id, .url = url });
+            if (!client.waitTitle("lw:undefined:out:0:0", 30_000)) fail("stage lw: the login page never loaded");
+            _ = client.drive(300, 0);
+            client.send(proto.InputFocus{ .view = view_id, .focused = 1 });
+            client.clickAt(view_id, 40, 10);
+            client.typeAscii("jo@a.example");
+            if (!client.waitTitle("lw:undefined:out:12:0", 30_000)) {
+                std.debug.print("smoke-web: the title is '{s}'\n", .{client.titleSlice()});
+                fail("stage lw: the name did not arrive, or the page sees who listens");
+            }
+            // The first key put the script on its way; nobody types a password this soon after.
+            _ = client.drive(500, 0);
+            client.typeKey(0xff09, "");
+            client.typeAscii(t.password);
+            var want_buf: [48]u8 = undefined;
+            const want = std.fmt.bufPrint(&want_buf, "lw:undefined:out:12:{d}", .{t.password.len}) catch fail("login title");
+            if (!client.waitTitle(want, 30_000)) fail("stage lw: the password did not arrive");
+            client.typeKey(0xff0d, "");
+            if (!client.waitTitle(t.ends, 30_000)) fail("stage lw: Enter did not send the form");
+            const before = client.n_logins;
+            const by = nowMs() + @as(i64, if (t.told) 15_000 else 3_000);
+            while (client.n_logins == before and nowMs() < by) client.pump(100);
+            if ((client.n_logins != before) == t.told) return;
+            std.debug.print("smoke-web: round {d} ({s} {s}): {d} logins told\n", .{ round, t.hash, t.password, client.n_logins - before });
+            fail("stage lw: a login was told that must not be, or kept that must be told");
+        }
+    }.run;
+    // Nobody asked for it yet.
+    Round(&cl, 0, http.lis.port, .{ .hash = "", .password = "one", .ends = "lw:undefined:in", .told = false });
+    cl.send(proto.LoginWatch{ .view = view_id, .on = 1 });
+    for ([_]Try{
+        .{ .hash = "", .password = "two", .ends = "lw:undefined:in", .told = true },
+        .{ .hash = "#here", .password = "wrong", .ends = "lw:wrong", .told = false },
+        .{ .hash = "#here", .password = "right", .ends = "lw:gone", .told = true },
+    }) |t| {
+        n += 1;
+        Round(&cl, n, http.lis.port, t);
+        if (!t.told) continue;
+        var want_buf: [128]u8 = undefined;
+        const want = std.fmt.bufPrint(&want_buf, "http://127.0.0.1:{d} jo@a.example {s}", .{ http.lis.port, t.password }) catch fail("login text");
+        if (!std.mem.eql(u8, cl.login_used[0..cl.login_used_len], want)) {
+            std.debug.print("smoke-web: got '{s}'\n", .{cl.login_used[0..cl.login_used_len]});
+            fail("stage lw: another login than the one typed was told");
+        }
+    }
+    cl.send(proto.ViewDestroy{ .view = view_id });
+    cl.deinit();
+    reapHelper(pid, "stage lw");
+    pass("stage lw typed logins (only when asked for, told once the page went on, kept when it refuses, unseen by the page)");
+}
+
 fn runGlobalsStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     var http = HttpProbe{ .body = globals_page };
     if (!http.start()) fail("stage gl: HTTP fixture did not start");
@@ -10912,6 +11010,7 @@ const OWN_HELPER = [_]struct { name: [:0]const u8, stages: []const *const fn (st
     .{ .name = "OBSERVE", .stages = &.{ runMultiClientStage, runObserveStage } },
     .{ .name = "GLOBALS", .stages = &.{runGlobalsStage} },
     .{ .name = "HUNG", .stages = &.{runHungStage} },
+    .{ .name = "LOGIN", .stages = &.{runLoginStage} },
     .{ .name = "DT", .stages = &.{runDevtoolsTimingStage} },
     .{ .name = "FEDCM", .stages = &.{runFedcmStage} },
     .{ .name = "ENCODED", .stages = &.{runEncodedStage} },
@@ -10925,7 +11024,7 @@ const SUITE = rigparts.Suite{
     .rig = "smoke-web",
     .env = "SKETERM_SMOKE_WEB",
     .mark = "smoke-web: FAIL ",
-    .parts = &.{ "BASE", "HUNG", "WEBEXT", "UBO", "LIFECYCLE", "COOKIE_SYNC", "FL", "OBSERVE", "CAPTURE", "FEDCM", "ENCODED", "DT", "GLOBALS", "SHM", "ROUTE" },
+    .parts = &.{ "BASE", "HUNG", "LOGIN", "WEBEXT", "UBO", "LIFECYCLE", "COOKIE_SYNC", "FL", "OBSERVE", "CAPTURE", "FEDCM", "ENCODED", "DT", "GLOBALS", "SHM", "ROUTE" },
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {

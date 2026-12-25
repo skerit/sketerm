@@ -233,6 +233,7 @@ const wf_store = @import("webface/store.zig");
 const wf_prompts = @import("webface/prompts.zig");
 const wf_fedcm = @import("webface/fedcm.zig");
 const wf_hung = @import("webface/hung.zig");
+const wf_save = @import("webface/savelogin.zig");
 const wf_cmds = @import("webface/commands.zig");
 const wf_menus = @import("webface/menus.zig");
 const wf_dl = @import("webface/downloads.zig");
@@ -612,7 +613,16 @@ pub fn setPopupPolicy(policy: PopupPolicy) void {
     g_popup_policy = policy;
     // The helper cannot ask at decision time, so every live face
     // restates its own effective policy.
-    for (g_client.faces.items) |f| f.pushPopupPolicy();
+    var it = ownFaces();
+    while (it.next()) |f| f.pushPopupPolicy();
+}
+
+/// `web_offer_save_login` from the config.
+pub fn setOfferSaveLogin(on: bool) void {
+    if (wf_save.enabled == on) return;
+    wf_save.enabled = on;
+    var it = ownFaces();
+    while (it.next()) |f| f.pushLoginWatch();
 }
 
 /// `web_download_ask` from the config: true = a save dialog per
@@ -1162,7 +1172,7 @@ pub const WebFace = struct {
     /// freed face. Count the `track` calls in `buildUi`,
     /// `buildCertOverlay`, `buildFindBar` and `wireInput` before
     /// shrinking it.
-    signal_objs: [48]?*c.GObject = @splat(null),
+    signal_objs: [96]?*c.GObject = @splat(null),
     signal_count: usize = 0,
 
     /// Refcounted read-only mapping of the helper's frame memfd. Each
@@ -1297,6 +1307,8 @@ pub const WebFace = struct {
     fedcm: wf_fedcm.State = .{},
     /// The strip over a page that hangs (`webface/hung.zig`).
     hung: wf_hung.State = .{},
+    /// The strip that offers to save a login (`webface/savelogin.zig`).
+    save: wf_save.State = .{},
     /// Decisions this face remembers for the rest of its life, keyed on
     /// (origin, permission bits). In-process only — persistence belongs
     /// to whatever `SiteSettingSink` is set.
@@ -2020,6 +2032,7 @@ pub const WebFace = struct {
         for (self.perm_queue.items) |p| self.allocator.free(p.origin);
         self.perm_queue.deinit(self.allocator);
         self.deinitFedcm();
+        self.dropSave();
         for (self.site_settings.items) |s| self.allocator.free(s.origin);
         self.site_settings.deinit(self.allocator);
         if (self.nav_origin) |o| self.allocator.free(o);
@@ -2455,7 +2468,10 @@ pub const WebFace = struct {
     // ---- UI ---------------------------------------------------------
 
     pub fn track(self: *WebFace, obj: anytype) void {
-        if (self.signal_count >= self.signal_objs.len) return;
+        if (self.signal_count >= self.signal_objs.len) {
+            std.debug.print("sketerm: a browser tab has more widgets than it can disconnect\n", .{});
+            return;
+        }
         self.signal_objs[self.signal_count] = @ptrCast(@alignCast(obj));
         self.signal_count += 1;
     }
@@ -2605,6 +2621,7 @@ pub const WebFace = struct {
         // Same construction, same reason: choosing an account is the page's own business, not the window's.
         wf_fedcm.build(self);
         wf_hung.build(self);
+        wf_save.build(self);
 
         // Find-in-page bar, hidden until opened. Same toolbar
         // styling as the address bar above it.
@@ -3134,6 +3151,7 @@ pub const WebFace = struct {
         // And it knows no popup policy. It must, BEFORE the first page
         // can call window.open: the decision is synchronous helper-side.
         self.pushPopupPolicy();
+        self.pushLoginWatch();
         // A fresh helper knows no user zoom either.
         if (self.zoom_x100 != 0)
             cl.post(proto.SetZoom{ .view = self.view, .level_x100 = self.zoom_x100 });
@@ -3429,6 +3447,9 @@ pub const WebFace = struct {
     pub const deinitFedcm = wf_fedcm.deinitFedcm;
     pub const onPageHung = wf_hung.onPageHung;
     pub const clearHung = wf_hung.clearHung;
+    pub const pushLoginWatch = wf_save.pushLoginWatch;
+    pub const onLoginUsed = wf_save.onLoginUsed;
+    pub const dropSave = wf_save.dropSave;
     /// What the pointer is over: a link says where it goes in the corner of
     /// the page, a tooltip shows as one.
     pub fn onHoverText(self: *WebFace, kind: u8, text: []const u8) void {

@@ -24609,3 +24609,15 @@ is `zig fmt`-clean under 0.16.
   and has Reload (capability `page-hung`; `cefhost/hung.zig`, `webface/hung.zig`).
 - The engine's own monitor for this never speaks: Chromium ignores a hang while a DevTools session
   is attached, and every page in a window has one for federated sign-in.
+
+## 2026-12-25: logins go to KeePassXC, and one-time codes come from it
+
+- A login typed into a page by hand is offered to a running KeePassXC in a strip above the page:
+  Save, Not Now, Never Here (`webface/savelogin.zig`, capability `login-watch`,
+  `web_offer_save_login`). A script in a world the page cannot see says what was sent
+  (`web/loginwatch.js`), and it is offered only when the page goes on.
+- Alt+Shift+U also types the one-time code (TOTP) KeePassXC has, where a page asks for one.
+- Without `Runtime.enable` the engine makes a `Runtime.addBinding` only in the worlds that exist
+  already, whatever name it is given for later ones: world first, then binding, then script.
+- Tried with a real KeePassXC 2.8.0 in a home of its own, which showed that it answers a saved
+  login with `"entries": 0` where its protocol text has `null`.

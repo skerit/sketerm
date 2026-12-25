@@ -204,7 +204,7 @@ pub const curated = [_]Row{
     .{ .group = .front, .icon = "zoom-out-symbolic", .title = "Zoom Out", .desc = "Show this page smaller.", .action = .font_dec, .on = page_front },
     .{ .group = .front, .icon = "zoom-original-symbolic", .title = "Reset Zoom", .desc = "Show this page at its normal size.", .action = .font_reset, .on = page_front },
     .{ .group = .front, .icon = "document-print-symbolic", .title = "Print to PDF…", .desc = "Save this page as a PDF file.", .action = .web_print_pdf, .on = page_front },
-    .{ .group = .front, .icon = "dialog-password-symbolic", .title = "Fill Password", .desc = "Type the login that KeePassXC or your keyring has for this site into its form.", .action = .web_fill_password, .on = page_front },
+    .{ .group = .front, .icon = "dialog-password-symbolic", .title = "Fill Password", .desc = "Type the login or the one-time code that KeePassXC or your keyring has for this site.", .action = .web_fill_password, .on = page_front },
     .{ .group = .front, .icon = "channel-secure-symbolic", .title = "Site Information", .desc = "See what this site may do and what it has stored, and undo it.", .action = .web_site_info, .on = page_front },
     .{ .group = .front, .icon = "sketerm-route-via-symbolic", .title = "Route…", .desc = "Choose how this tab reaches the internet: directly, through Tor or through one of your servers.", .action = .web_route_menu, .on = page_front },
     .{ .group = .front, .icon = "sketerm-route-tor-symbolic", .title = "Route Through Tor", .desc = "Load this page again through Tor, and keep this tab on it.", .action = .web_route_tor, .on = page_front },

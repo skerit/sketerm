@@ -48,6 +48,7 @@ const host_obs = @import("cefhost/observe.zig");
 const host_us = @import("cefhost/usercontent.zig");
 const host_sec = @import("cefhost/security.zig");
 const host_hung = @import("cefhost/hung.zig");
+const host_login = @import("cefhost/loginwatch.zig");
 const host_dl = @import("cefhost/downloads.zig");
 const host_upload = @import("cefhost/upload.zig");
 const host_fedcm = @import("cefhost/fedcm.zig");
@@ -547,6 +548,7 @@ pub const View = struct {
     /// The reference is owned and released when it is resolved.
     cert_cb: ?*cef.cef_callback_t = null,
     hung: host_hung.State = .{},
+    login: host_login.State = .{},
     /// Permission prompts held for this view (see `PendingPerm`).
     perms: [max_pending_perms]PendingPerm = @splat(.{}),
     /// Files a client armed for this view's next file chooser.
@@ -3126,6 +3128,7 @@ pub const Host = struct {
         // proceed.
         resolveCert(v, false);
         host_hung.reset(self, v);
+        v.login.clear(self.gpa);
         for (&v.perms) |*p| resolvePerm(p, false);
         self.dropDownloadsOf(v.id);
         if (close and !browser_closed) {
@@ -3384,6 +3387,7 @@ pub const Host = struct {
         host_upload.pump(self);
         host_fedcm.pump(self, now_ms);
         host_hung.pump(self, now_ms);
+        host_login.pump(self, now_ms);
         filterSubPump(self, now_ms);
         filterSubTick(self, now_ms);
         // A scroll that STOPPED left its resting position behind the
@@ -3676,6 +3680,7 @@ pub const Host = struct {
 
     pub fn navigate(self: *Host, req: proto.Navigate) void {
         const v = self.find(req.view) orelse return;
+        host_login.leave(self, v);
         if (!v.discarded and !self.restoreDiscardedBuffer(v, &system_browser_spawn_ops)) return;
         if (v.devtools) |session| if (v.media_ack) |*m| m.refresh(session);
         const waiting_media = if (v.media_ack) |observer| !observer.acknowledged else false;
@@ -3758,6 +3763,7 @@ pub const Host = struct {
     /// Back/forward/reload may revive a discarded view without its history; stop never revives.
     pub fn navAction(self: *Host, req: proto.NavAction) void {
         var v = self.find(req.view) orelse return;
+        host_login.leave(self, v);
         if (v.initial_url != null) {
             if (req.action != @intFromEnum(proto.NavAct.stop)) return;
             if (!v.initial_live) return self.failView(v.id, "initial media emulation navigation canceled");
@@ -3850,6 +3856,7 @@ pub const Host = struct {
     pub const certDecision = host_sec.certDecision;
     pub const permissionDecision = host_sec.permissionDecision;
     pub const pageHungAnswer = host_hung.pageHungAnswer;
+    pub const loginWatch = host_login.loginWatch;
     // -- input ---------------------------------------------------------
 
     pub fn pointer(self: *Host, req: proto.InputPointer) void {
@@ -3929,6 +3936,7 @@ pub const Host = struct {
         const mapped = keymap.map(req.keyval);
         self.motionDriftYield(v);
         v.hung.touched = true;
+        host_login.typing(v);
         var ev = std.mem.zeroes(cef.cef_key_event_t);
         ev.size = @sizeOf(cef.cef_key_event_t);
         ev.modifiers = keymap.eventFlags(req.mods);
@@ -4050,6 +4058,7 @@ pub const Host = struct {
     pub fn ime(self: *Host, req: proto.InputIme) void {
         const v = self.findWake(req.view) orelse return;
         self.motionDriftYield(v);
+        host_login.typing(v);
         var text = std.mem.zeroes(cef.cef_string_t);
         setStr(req.text, &text);
         defer cef.cef_string_utf16_clear(&text);
@@ -4119,6 +4128,7 @@ pub const Host = struct {
     pub fn paste(self: *Host, req: proto.InputPaste) void {
         const v = self.findWake(req.view) orelse return;
         self.motionDriftYield(v);
+        host_login.typing(v);
         typeText(v, req.text.s);
     }
 
@@ -9200,6 +9210,7 @@ fn onLoadStart(
         host_perf.onMainLoadStart(host, v);
         host_fedcm.onMainLoadStart(host, v);
         host_hung.reset(host, v);
+        host_login.onMainLoadStart(v);
     }
     host.injectMatchingExtensions(v, f, .document_start);
     // CEF reports a document only once it COMMITS, so the two events

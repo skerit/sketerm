@@ -10105,7 +10105,7 @@ fn webLoginStage(
     defer stopWebGui();
     if (spawnWebGui(allocator, app, rt, sock_path, wl, url, &gui)) |why| return why;
     app.focusWindow(gui.win) catch return "the browser window could not be activated";
-    return weblogin_stage.run(allocator, app, gui.win, gui.sock, rt);
+    return weblogin_stage.run(allocator, app, gui.win, gui.sock, rt, doc.lis.port, waitOcrWordCenter);
 }
 
 /// Ask both browser windows in turn to close, and wait for the process.

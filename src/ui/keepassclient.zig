@@ -27,6 +27,11 @@ pub const Answer = union(enum) {
     failed,
     /// Borrowed for the call.
     logins: []const keepassxc.Login,
+    /// The one-time code, borrowed too.
+    code: []const u8,
+    saved,
+    already,
+    not_saved,
 };
 
 pub const Reply = *const fn (view: u32, url: []const u8, answer: Answer) void;
@@ -80,6 +85,10 @@ const Question = struct {
             .named => |known| save(self.gpa, known) catch |err|
                 std.debug.print("sketerm: the name KeePassXC knows this browser by is not kept: {s}\n", .{@errorName(err)}),
             .logins => |logins| return .{ .logins = logins },
+            .code => |code| return .{ .code = code },
+            .saved => return .saved,
+            .already => return .already,
+            .not_saved => return .not_saved,
             .none => return .none,
             .refused => return .refused,
             .broken => return .failed,
@@ -91,30 +100,40 @@ const Question = struct {
 
 var asked: ?*Question = null;
 
-/// Ask KeePassXC for the logins of a page. The same question again is the one
-/// already open: KeePassXC shows one window at a time, and a second question
-/// behind it is never answered.
+/// Ask KeePassXC something about a page. The logins asked for again are the
+/// question already open: KeePassXC shows one window at a time, and a second
+/// question behind it is never answered.
 /// @return false when none is running, or its browser integration is off.
-pub fn ask(gpa: std.mem.Allocator, view: u32, url: []const u8, reply: Reply) bool {
-    if (asked) |q| if (q.view == view and std.mem.eql(u8, q.session.url, url)) return true;
-    const fd = for (keepassxc.SOCKETS) |name| {
-        if (dial(name)) |fd| break fd;
-    } else return false;
+pub fn ask(gpa: std.mem.Allocator, view: u32, url: []const u8, want: keepassxc.Want, reply: Reply) bool {
+    if (asked) |q| if (want == .logins and q.session.want == .logins and q.view == view and std.mem.eql(u8, q.session.url, url)) return true;
+    const fd = connect() orelse return false;
     const known = load(gpa) catch null;
     defer if (known) |k| k.deinit();
-    start(gpa, fd, view, url, if (known) |k| k.value else null, reply) catch return false;
+    start(gpa, fd, view, url, want, if (known) |k| k.value else null, reply) catch return false;
     return true;
 }
 
+/// Whether one is there to ask.
+pub fn running() bool {
+    _ = c.close(connect() orelse return false);
+    return true;
+}
+
+fn connect() ?c_int {
+    return for (keepassxc.SOCKETS) |name| {
+        if (dial(name)) |fd| break fd;
+    } else null;
+}
+
 /// Takes `fd`, also when it fails.
-fn start(gpa: std.mem.Allocator, fd: c_int, view: u32, url: []const u8, known: ?keepassxc.Association, reply: Reply) !void {
+fn start(gpa: std.mem.Allocator, fd: c_int, view: u32, url: []const u8, want: keepassxc.Want, known: ?keepassxc.Association, reply: Reply) !void {
     errdefer _ = c.close(fd);
     var seed: keepassxc.Seed = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&seed));
     if (c.getentropy(&seed, @sizeOf(keepassxc.Seed)) != 0) return error.NoEntropy;
     const self = try gpa.create(Question);
     errdefer gpa.destroy(self);
-    self.* = .{ .gpa = gpa, .fd = fd, .session = try .init(gpa, url, known, seed), .view = view, .reply = reply };
+    self.* = .{ .gpa = gpa, .fd = fd, .session = try .init(gpa, url, want, known, seed), .view = view, .reply = reply };
     errdefer self.session.deinit();
     try self.send();
     cancel();
@@ -228,7 +247,7 @@ test "keepassclient: a login comes over the socket, and an end without one is to
         try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
         var host: keepassxc.FakeHost = .{ .arena = .init(t.allocator) };
         defer host.arena.deinit();
-        try start(t.allocator, pair[0], 7, "https://example.org/", .{ .id = "laptop", .key = "abc" }, &testReply);
+        try start(t.allocator, pair[0], 7, "https://example.org/", .logins, .{ .id = "laptop", .key = "abc" }, &testReply);
         try testTurn(&host, pair[1], null);
         try testTurn(&host, pair[1], "{\"success\":\"true\",\"id\":\"laptop\"}");
         if (answers) try testTurn(&host, pair[1], "{\"success\":\"true\",\"entries\":[{\"login\":\"jo\",\"password\":\"p\"}]}");

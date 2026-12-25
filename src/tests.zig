@@ -98,6 +98,7 @@ comptime {
     _ = @import("web/firefox.zig");
     _ = @import("ui/keepassclient.zig");
     _ = @import("ui/webface/password.zig");
+    _ = @import("ui/webface/savelogin.zig");
     _ = @import("ui/webface/pageview.zig");
     _ = @import("web/cefargs.zig");
     _ = @import("web/webkeys.zig");

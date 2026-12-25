@@ -7,9 +7,9 @@
 //! it answers with nothing. Which logins fit an address, and whether to ask
 //! before it hands one out, is its decision and its user's setting.
 //!
-//! A `Session` is one question, "the logins for this address", as a state
-//! machine without a socket: bytes in, bytes out, events. GTK-free. The GUI
-//! half is `ui/keepassclient.zig`.
+//! A `Session` is one question (`Want`) as a state machine without a socket:
+//! bytes in, bytes out, events. GTK-free. The GUI half is
+//! `ui/keepassclient.zig`.
 
 const std = @import("std");
 const Box = std.crypto.nacl.Box;
@@ -43,6 +43,20 @@ pub const Login = struct {
     password: []const u8 = "",
     name: []const u8 = "",
     uuid: []const u8 = "",
+    /// The one-time code of the moment; "" for a login that has none. By the
+    /// time it is typed it can be over: ask for `Want.code`.
+    totp: []const u8 = "",
+};
+
+/// The question of a session.
+pub const Want = union(enum) {
+    /// The logins for the address.
+    logins,
+    /// The one-time code of the login with this `Login.uuid`.
+    code: []const u8,
+    /// Keep this login for the address, in place of the password it has for
+    /// that name. KeePassXC asks its user before it changes one.
+    save: struct { login: []const u8, password: []const u8 },
 };
 
 /// Random bytes for one session. The caller's, so that a test can choose.
@@ -63,8 +77,17 @@ pub const Event = union(enum) {
     locked,
     /// Borrowed until the next `next` or `deinit`, which wipe them.
     logins: []const Login,
-    /// There is no login for the address, or none its user wants to give.
+    /// There is no login for the address, or none its user wants to give; or
+    /// no one-time code.
     none,
+    /// Borrowed like the logins.
+    code: []const u8,
+    saved,
+    /// It had the login already, as it is.
+    already,
+    /// It did not take the login, or its user did not let us see the ones it
+    /// has for the address, and a second one of the same name helps nobody.
+    not_saved,
     /// He did not name it.
     refused,
     /// An answer we cannot read, or one that is not KeePassXC's.
@@ -86,11 +109,15 @@ const Action = enum {
     @"test-associate",
     associate,
     @"get-logins",
+    @"get-totp",
+    @"set-login",
 };
 
 pub const Session = struct {
     gpa: std.mem.Allocator,
     url: []u8,
+    /// Its text is this session's own.
+    want: Want,
     secret: [KEY_LEN]u8,
     public: [KEY_LEN]u8,
     id_key: [KEY_LEN]u8,
@@ -110,10 +137,15 @@ pub const Session = struct {
     entries: []const Login = &.{},
 
     /// @param known  what `Event.named` gave before, or null for a first time.
-    pub fn init(gpa: std.mem.Allocator, url: []const u8, known: ?Association, seed: Seed) !Session {
+    pub fn init(gpa: std.mem.Allocator, url: []const u8, want: Want, known: ?Association, seed: Seed) !Session {
+        const own_want = try copyWant(gpa, want);
+        errdefer freeWant(gpa, own_want);
+        const own_url = try gpa.dupe(u8, url);
+        errdefer gpa.free(own_url);
         var self: Session = .{
             .gpa = gpa,
-            .url = try gpa.dupe(u8, url),
+            .url = own_url,
+            .want = own_want,
             .secret = seed.secret,
             .public = publicOf(seed.secret) orelse return error.BadSeed,
             .id_key = publicOf(seed.id_secret) orelse return error.BadSeed,
@@ -121,22 +153,27 @@ pub const Session = struct {
             .nonce = seed.nonce,
             .answer = .init(gpa),
         };
-        errdefer self.deinit();
+        errdefer self.release();
         if (known) |k| self.known = try copyAssociation(gpa, k);
         try self.sendKeys();
         return self;
     }
 
     pub fn deinit(self: *Session) void {
-        std.crypto.secureZero(u8, &self.secret);
+        self.release();
         self.gpa.free(self.url);
+        freeWant(self.gpa, self.want);
+        self.* = undefined;
+    }
+
+    fn release(self: *Session) void {
+        std.crypto.secureZero(u8, &self.secret);
         if (self.known) |k| k.deinit();
         std.crypto.secureZero(u8, self.in.allocatedSlice());
         self.in.deinit(self.gpa);
         self.out.deinit(self.gpa);
         self.forget();
         self.answer.deinit();
-        self.* = undefined;
     }
 
     /// Wipe the passwords of the last answer.
@@ -248,8 +285,13 @@ pub const Session = struct {
                 self.waiting = true;
                 return .locked;
             },
-            .no_logins, .no_url => return .none,
-            .denied => return if (self.asked == .associate) .refused else .none,
+            .no_logins => {
+                if (self.want != .save or self.asked != .@"get-logins") return .none;
+                try self.askSave("");
+                return null;
+            },
+            .no_url => return .none,
+            .denied => return if (self.asked == .associate) .refused else if (self.want == .save) .not_saved else .none,
             .association_failed => {
                 // Its user removed us from the database, or opened another.
                 const again = self.asked == .@"test-associate";
@@ -257,19 +299,26 @@ pub const Session = struct {
                 self.known = null;
                 return if (again) self.askAgain() else .refused;
             },
-            _ => return if (self.asked == .associate) .refused else .broken,
+            _ => return if (self.asked == .associate) .refused else if (self.asked == .@"set-login") .not_saved else .broken,
         }
     }
 
     const Answer = struct {
         success: []const u8 = "",
         id: []const u8 = "",
-        entries: []const Login = &.{},
+        totp: []const u8 = "",
+        /// "success" or "error" in the answer to `set-login`.
+        @"error": []const u8 = "",
     };
 
     fn answered(self: *Session, a: std.mem.Allocator) !?Event {
-        const got = std.json.parseFromSliceLeaky(Answer, a, self.plain, .{ .ignore_unknown_fields = true }) catch return .broken;
-        self.entries = got.entries;
+        const lax: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        const got = std.json.parseFromSliceLeaky(Answer, a, self.plain, lax) catch return .broken;
+        // Apart, because `set-login` answers with `"entries": 0`.
+        if (self.asked == .@"get-logins") {
+            const Entries = struct { entries: []const Login = &.{} };
+            self.entries = (std.json.parseFromSliceLeaky(Entries, a, self.plain, lax) catch return .broken).entries;
+        }
         if (!std.mem.eql(u8, got.success, "true")) return if (self.asked == .associate) .refused else .broken;
         switch (self.asked) {
             .@"change-public-keys" => return .broken,
@@ -278,18 +327,54 @@ pub const Session = struct {
                 var id: [44]u8 = undefined;
                 const key = b64.Encoder.encode(&id, &self.id_key);
                 self.known = try copyAssociation(self.gpa, .{ .id = got.id, .key = key });
-                try self.askLogins();
+                try self.askWanted();
                 return .{ .named = self.known.?.value };
             },
             .@"test-associate" => {
-                try self.askLogins();
+                try self.askWanted();
                 return null;
             },
-            .@"get-logins" => return if (got.entries.len == 0) .none else .{ .logins = got.entries },
+            .@"get-logins" => {
+                if (self.want == .save) return self.saveBeside(self.entries);
+                return if (self.entries.len == 0) .none else .{ .logins = self.entries };
+            },
+            .@"get-totp" => return if (got.totp.len == 0) .none else .{ .code = got.totp },
+            .@"set-login" => return if (std.mem.eql(u8, got.@"error", "error")) .not_saved else .saved,
         }
     }
 
-    fn askLogins(self: *Session) !void {
+    /// KeePassXC has these for the address already.
+    fn saveBeside(self: *Session, has: []const Login) !?Event {
+        if (has.len == 0) return .not_saved;
+        const new = self.want.save;
+        var same: ?Login = null;
+        for (has) |l| if (std.mem.eql(u8, l.login, new.login)) {
+            if (std.mem.eql(u8, l.password, new.password)) return .already;
+            same = same orelse l;
+        };
+        try self.askSave(if (same) |l| l.uuid else "");
+        return null;
+    }
+
+    /// @param uuid  of the login that gets the new password, "" for a new login.
+    fn askSave(self: *Session, uuid: []const u8) !void {
+        const new = self.want.save;
+        try self.ask(.@"set-login", .{
+            .action = "set-login",
+            .id = self.known.?.value.id,
+            .url = self.url,
+            .submitUrl = self.url,
+            .login = new.login,
+            .password = new.password,
+            .uuid = uuid,
+        });
+    }
+
+    fn askWanted(self: *Session) !void {
+        switch (self.want) {
+            .logins, .save => {},
+            .code => |uuid| return self.ask(.@"get-totp", .{ .action = "get-totp", .uuid = uuid }),
+        }
         const k = self.known.?.value;
         const keys = [_]Association{k};
         try self.ask(.@"get-logins", .{ .action = "get-logins", .url = self.url, .keys = &keys });
@@ -314,7 +399,7 @@ pub const Session = struct {
         increment(&self.nonce);
         increment(&self.nonce);
         const plain = try std.json.Stringify.valueAlloc(self.gpa, question, .{});
-        defer self.gpa.free(plain);
+        defer wipeFree(self.gpa, plain);
         const sealed = try self.gpa.alloc(u8, plain.len + Box.tag_length);
         defer self.gpa.free(sealed);
         try Box.seal(sealed, plain, self.nonce, self.host orelse return error.NoHostKey, self.secret);
@@ -354,6 +439,34 @@ pub const Session = struct {
         return text;
     }
 };
+
+fn copyWant(gpa: std.mem.Allocator, from: Want) !Want {
+    switch (from) {
+        .logins => return .logins,
+        .code => |uuid| return .{ .code = try gpa.dupe(u8, uuid) },
+        .save => |new| {
+            const login = try gpa.dupe(u8, new.login);
+            errdefer gpa.free(login);
+            return .{ .save = .{ .login = login, .password = try gpa.dupe(u8, new.password) } };
+        },
+    }
+}
+
+fn freeWant(gpa: std.mem.Allocator, want: Want) void {
+    switch (want) {
+        .logins => {},
+        .code => |uuid| gpa.free(uuid),
+        .save => |new| {
+            gpa.free(new.login);
+            wipeFree(gpa, new.password);
+        },
+    }
+}
+
+fn wipeFree(gpa: std.mem.Allocator, text: []const u8) void {
+    std.crypto.secureZero(u8, @constCast(text));
+    gpa.free(text);
+}
 
 fn copyAssociation(gpa: std.mem.Allocator, from: Association) !std.json.Parsed(Association) {
     const arena = try gpa.create(std.heap.ArenaAllocator);
@@ -456,9 +569,9 @@ const TestTalk = struct {
     host: FakeHost,
     session: Session,
 
-    fn init(url: []const u8, known: ?Association) !TestTalk {
+    fn init(url: []const u8, want: Want, known: ?Association) !TestTalk {
         const seed: Seed = .{ .secret = @splat(1), .id_secret = @splat(2), .client = @splat(3), .nonce = @splat(0xff) };
-        var self: TestTalk = .{ .host = .{ .arena = .init(t.allocator) }, .session = try .init(t.allocator, url, known, seed) };
+        var self: TestTalk = .{ .host = .{ .arena = .init(t.allocator) }, .session = try .init(t.allocator, url, want, known, seed) };
         errdefer self.deinit();
         _ = try self.hear();
         try t.expectEqualStrings("change-public-keys", self.host.action);
@@ -482,7 +595,7 @@ const TestTalk = struct {
 };
 
 test "keepassxc: a first time asks for a name, then for the logins" {
-    var talk: TestTalk = try .init("https://example.org/login", null);
+    var talk: TestTalk = try .init("https://example.org/login", .logins, null);
     defer talk.deinit();
     const s = &talk.session;
     try t.expect((try s.next()).? == .naming);
@@ -501,7 +614,7 @@ test "keepassxc: a first time asks for a name, then for the logins" {
 }
 
 test "keepassxc: a locked database is asked again once it is open" {
-    var talk: TestTalk = try .init("https://example.org/", .{ .id = "laptop", .key = "abc" });
+    var talk: TestTalk = try .init("https://example.org/", .logins, .{ .id = "laptop", .key = "abc" });
     defer talk.deinit();
     const s = &talk.session;
     try t.expect(try s.next() == null);
@@ -524,7 +637,7 @@ test "keepassxc: a locked database is asked again once it is open" {
 }
 
 test "keepassxc: a browser its user removed asks for a name again" {
-    var talk: TestTalk = try .init("https://example.org/", .{ .id = "old", .key = "abc" });
+    var talk: TestTalk = try .init("https://example.org/", .logins, .{ .id = "old", .key = "abc" });
     defer talk.deinit();
     const s = &talk.session;
     _ = try s.next();
@@ -537,7 +650,7 @@ test "keepassxc: a browser its user removed asks for a name again" {
 }
 
 test "keepassxc: an answer to another question is not believed" {
-    var talk: TestTalk = try .init("https://example.org/", .{ .id = "laptop", .key = "abc" });
+    var talk: TestTalk = try .init("https://example.org/", .logins, .{ .id = "laptop", .key = "abc" });
     defer talk.deinit();
     const s = &talk.session;
     _ = try s.next();
@@ -545,4 +658,74 @@ test "keepassxc: an answer to another question is not believed" {
     increment(&talk.host.nonce);
     try talk.say("{\"success\":\"true\"}");
     try t.expect((try s.next()).? == .broken);
+}
+
+test "keepassxc: a login is saved beside what is there, changed under its own name, or left alone" {
+    const new: Want = .{ .save = .{ .login = "jo", .password = "new" } };
+    const others = "{\"login\":\"kim\",\"password\":\"k\",\"uuid\":\"11\"}";
+    const cases = [_]struct { has: []const u8, uuid: ?[]const u8, says: []const u8 = "success", ends: std.meta.Tag(Event) }{
+        .{ .has = "", .uuid = "", .ends = .saved },
+        .{ .has = others, .uuid = "", .ends = .saved },
+        .{ .has = others ++ ",{\"login\":\"jo\",\"password\":\"old\",\"uuid\":\"22\"}", .uuid = "22", .ends = .saved },
+        // Its user answers "Cancel" in KeePassXC's own window.
+        .{ .has = "{\"login\":\"jo\",\"password\":\"old\",\"uuid\":\"22\"}", .uuid = "22", .says = "error", .ends = .not_saved },
+        .{ .has = "{\"login\":\"jo\",\"password\":\"new\",\"uuid\":\"22\"}", .uuid = null, .ends = .already },
+    };
+    for (cases) |case| {
+        var talk: TestTalk = try .init("https://example.org/", new, .{ .id = "laptop", .key = "abc" });
+        defer talk.deinit();
+        const s = &talk.session;
+        _ = try s.next();
+        _ = try talk.hear();
+        try talk.say("{\"success\":\"true\"}");
+        try t.expect(try s.next() == null);
+        _ = try talk.hear();
+        try t.expectEqualStrings("get-logins", talk.host.action);
+        var buf: [256]u8 = undefined;
+        if (case.has.len == 0) {
+            try s.receive("{\"action\":\"get-logins\",\"errorCode\":15}");
+        } else try talk.say(try std.fmt.bufPrint(&buf, "{{\"success\":\"true\",\"entries\":[{s}]}}", .{case.has}));
+        if (case.uuid) |uuid| {
+            try t.expect(try s.next() == null);
+            const asked = try talk.hear();
+            try t.expectEqualStrings("set-login", talk.host.action);
+            const Asked = struct { login: []const u8, password: []const u8, uuid: []const u8, id: []const u8 };
+            const got = try std.json.parseFromSliceLeaky(Asked, talk.host.arena.allocator(), asked, .{ .ignore_unknown_fields = true });
+            try t.expectEqualStrings("jo new laptop", try std.fmt.bufPrint(&buf, "{s} {s} {s}", .{ got.login, got.password, got.id }));
+            try t.expectEqualStrings(uuid, got.uuid);
+            try talk.say(try std.fmt.bufPrint(&buf, "{{\"success\":\"true\",\"count\":0,\"entries\":0,\"error\":\"{s}\"}}", .{case.says}));
+        }
+        try t.expectEqual(case.ends, std.meta.activeTag((try s.next()).?));
+    }
+}
+
+test "keepassxc: nothing is saved beside logins its user keeps from us" {
+    var talk: TestTalk = try .init("https://example.org/", .{ .save = .{ .login = "jo", .password = "new" } }, .{ .id = "laptop", .key = "abc" });
+    defer talk.deinit();
+    const s = &talk.session;
+    _ = try s.next();
+    _ = try talk.hear();
+    try talk.say("{\"success\":\"true\"}");
+    _ = try s.next();
+    _ = try talk.hear();
+    try talk.say("{\"success\":\"true\",\"entries\":[]}");
+    try t.expect((try s.next()).? == .not_saved);
+}
+
+test "keepassxc: a one-time code is asked by the login it belongs to" {
+    for ([_][]const u8{ "123456", "" }) |code| {
+        var talk: TestTalk = try .init("https://example.org/", .{ .code = "aa11" }, .{ .id = "laptop", .key = "abc" });
+        defer talk.deinit();
+        const s = &talk.session;
+        _ = try s.next();
+        _ = try talk.hear();
+        try talk.say("{\"success\":\"true\"}");
+        _ = try s.next();
+        try t.expect(std.mem.indexOf(u8, try talk.hear(), "\"aa11\"") != null);
+        try t.expectEqualStrings("get-totp", talk.host.action);
+        var buf: [64]u8 = undefined;
+        try talk.say(try std.fmt.bufPrint(&buf, "{{\"success\":\"true\",\"totp\":\"{s}\"}}", .{code}));
+        const event = (try s.next()).?;
+        if (code.len == 0) try t.expect(event == .none) else try t.expectEqualStrings(code, event.code);
+    }
 }

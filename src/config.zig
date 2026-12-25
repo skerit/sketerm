@@ -1355,6 +1355,9 @@ pub const Config = struct {
     /// Whether `sketerm web` opens the windows and tabs it had when it
     /// ended (ui/websession.zig). False also forgets them.
     web_restore_tabs: bool = true,
+    /// Whether a login typed into a web page is offered to a running
+    /// KeePassXC (ui/webface/savelogin.zig).
+    web_offer_save_login: bool = true,
     /// What a browser pane does with a popup the page asks for. The
     /// helper never opens one itself, so this is the GUI's whole
     /// policy. `block-gestureless` (the default) opens the popups a
@@ -2851,6 +2854,7 @@ pub const keys = [_]Key{
     .{ .name = "web_discard_minutes", .codec = .{ .int = .{} } },
     .{ .name = "web_download_ask", .codec = .bool },
     .{ .name = "web_restore_tabs", .codec = .bool },
+    .{ .name = "web_offer_save_login", .codec = .bool },
     .{ .name = "web_popup_policy", .codec = .{ .enum_ = .{ .spelling = .hyphen } } },
     .{ .name = "web_search_engine", .codec = .{ .validated = .{ .check = checkWebSearchEngine, .sample = "https://example.test/search?q={q}" } } },
     .{ .name = "web_route", .codec = .{ .validated = .{ .check = checkWebRoute, .sample = "tor" } } },

@@ -824,6 +824,7 @@ pub fn applyWebConfig(cfg: *const Config) void {
     webface.setDiscardMinutes(cfg.web_discard_minutes);
     webface.setDownloadAsk(cfg.web_download_ask);
     @import("websession.zig").setEnabled(cfg.web_restore_tabs);
+    webface.setOfferSaveLogin(cfg.web_offer_save_login);
     webface.setPopupPolicy(switch (cfg.web_popup_policy) {
         .block_gestureless => .block_gestureless,
         .allow => .allow,
