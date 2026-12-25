@@ -9,6 +9,7 @@ const std = @import("std");
 const cef = @import("cef");
 const clock = @import("../../util/clock.zig");
 const reflect = @import("../../util/reflect.zig");
+const jsonhalves = @import("../../util/jsonhalves.zig");
 const strz = @import("../../util/strz.zig");
 const nowMs = clock.nowMs;
 const proto = @import("../protocol.zig");
@@ -978,7 +979,7 @@ pub fn onScriptMessage(self: *Host, v: *View, json: []const u8) void {
     const Head = struct { op: []const u8 = "", req: u32 = 0, doc: u32 = 0, gen: u32 = 0 };
     const head = std.json.parseFromSlice(Head, self.gpa, json, .{
         .ignore_unknown_fields = true,
-    }) catch return;
+    }) catch |err| return host_mod.logLine("view {d}: the page's script sent {d} bytes that are not JSON ({s})", .{ v.id, json.len, @errorName(err) });
     defer head.deinit();
     const op = head.value.op;
     const rid = head.value.req;
@@ -1018,9 +1019,11 @@ pub fn onScriptMessage(self: *Host, v: *View, json: []const u8) void {
     } else if (std.mem.eql(u8, op, "optrect")) {
         self.onOptionRect(v, &p, json);
     } else if (std.mem.eql(u8, op, "eval")) {
-        const E = struct { ok: u8 = 0, csp: u8 = 0, json: []const u8 = "" };
+        const E = struct { ok: u8 = 0, csp: u8 = 0, json: []u8 = &.{} };
         const e = std.json.parseFromSlice(E, self.gpa, json, .{ .ignore_unknown_fields = true }) catch return;
         defer e.deinit();
+        // JSON inside a string of the message: `semPayload` could not see it.
+        jsonhalves.mend(e.value.json);
         // eval() refused by the page's CSP: re-send the same code
         // spliced into the command script (single-shot), and only
         // answer the client from THAT attempt.

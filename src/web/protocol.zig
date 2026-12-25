@@ -571,6 +571,10 @@ pub const CAP_SITE_ICON = "site-icon";
 /// without `allow-scripts`) is refused at once, and `SemResult.refusal`
 /// says so. An older helper answers it only at its own deadline.
 pub const CAP_SCRIPTS_BLOCKED = "scripts-blocked";
+/// Half of a surrogate pair in a page's strings arrives as U+FFFD. An older
+/// helper drops an answer that holds one, and passes an eval result on as
+/// JSON that no strict parser reads.
+pub const CAP_LONE_SURROGATES = "lone-surrogates";
 /// The helper says when a page has not answered for 10 seconds after input,
 /// and when it does again (`ev_page_hung`); `page_hung_answer` ends its
 /// script or waits on. With an older helper only closing the view helps.
@@ -685,6 +689,7 @@ pub const Cap = enum {
     page_hung,
     login_watch,
     nav_history,
+    lone_surrogates,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {

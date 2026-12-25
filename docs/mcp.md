@@ -944,6 +944,32 @@ but a page owns its own DOM and can label a "Confirm payment" button
 "Cancel". No server can adjudicate that, which is why `web_act` reports
 what it clicked instead of refusing on content grounds.
 
+### Half a character in a page's text
+
+A JavaScript string may hold half of a surrogate pair: a site cut its text
+through the middle of an emoji or a bold letter. UTF-8 and JSON have no way
+to carry such a half, so every web tool gives U+FFFD (`\ufffd`) for it, one per
+half, as a browser does when it sends the text. That holds for `web_eval`
+(inline and `out_file`, in keys as in values), `web_read`, `web_snapshot`,
+`web_query`, `web_inspect`, `web_expand`, `web_console` and titles. Whole
+pairs are never touched, and nothing else about the value changes.
+
+- An exact value: return `JSON.stringify(value)` from the script. The result
+  is then text that spells a half as the six characters `\ud835`.
+- A program that fetches a long string in pieces must not cut between the
+  halves of a pair, or each piece gets a U+FFFD where one character was. Use
+  `out_file`, which needs no pieces, or cut on `Array.from(text)`.
+  `web_expand` never cuts there: a piece may be one unit shorter than `len`
+  (with `len` 1, longer), and the text says where the next one starts.
+- A result of `web_eval` that cannot be read as JSON for any other reason is
+  an error with code `failed`: no value in the reply, and no file.
+
+`capabilities.web_lone_surrogates` says whether the running helper does this
+(browser-helper capability `lone-surrogates`; null before a headless helper
+starts and with a GUI browser). With an older one `web_snapshot`, `web_read`,
+`web_query` and `web_wait for:"idle"` time out on a page that shows such a
+half, and `web_eval` answers `failed` for a value that holds one.
+
 ### A page that may run no scripts
 
 A document sandboxed without `allow-scripts` (by its

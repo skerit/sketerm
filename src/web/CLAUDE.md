@@ -658,6 +658,7 @@ put new detail there rather than here.
 - ERR_NETWORK_CHANGED: retried once, reported as a retry (capability "load-retry")
 - Response-body capture (0x8B-0x8F, capability "capture")
 - Eval result size: the cut must be visible
+- Half of a surrogate pair in a page's strings (capability "lone-surrogates")
 - A document that may run no scripts (capability "scripts-blocked")
 - Pushed per-view stream (0xF8 block, capabilities "web-stream" + "stream-audio")
 - Recorded-motion replay (0xE8 block, capability "motion-replay")

@@ -9,6 +9,7 @@ const c = @import("cbindings");
 const cef = @import("cef");
 const host_mod = @import("../cefhost.zig");
 const clock = @import("../../util/clock.zig");
+const jsonhalves = @import("../../util/jsonhalves.zig");
 
 /// Requests a session tracks at once; more are refused rather than evicting one.
 pub const MAX_REQUESTS = 16;
@@ -238,6 +239,7 @@ pub const Session = struct {
         switch (r.sink) {
             .memory => {
                 r.data = self.gpa.dupe(u8, payload) catch return self.fail(r, "out of memory keeping the DevTools result");
+                jsonhalves.mend(r.data);
                 r.state = .ok;
             },
             .staged => {
@@ -276,22 +278,19 @@ pub const Session = struct {
         if (std.mem.eql(u8, name.slice(), "Inspector.targetCrashed")) {
             for (self.requests.items) |*r| if (r.state == .pending) self.fail(r, "the page's renderer crashed");
         }
+        const raw: []const u8 = if (params) |p| @as([*]const u8, @ptrCast(p))[0..size] else "";
+        const mended = jsonhalves.mended(self.gpa, raw) catch null;
+        defer if (mended) |m| self.gpa.free(m);
+        const body = mended orelse raw;
         if (std.mem.eql(u8, name.slice(), "Runtime.bindingCalled")) {
-            const body: []const u8 = if (params) |p| @as([*]const u8, @ptrCast(p))[0..size] else "";
             if (self.login) |hook| hook.on_event(hook.ctx, name.slice(), body);
             return;
         }
-        if (self.chooser) |hook| if (std.mem.eql(u8, name.slice(), "Page.fileChooserOpened")) {
-            const body: []const u8 = if (params) |p| @as([*]const u8, @ptrCast(p))[0..size] else "";
+        if (self.chooser) |hook| if (std.mem.eql(u8, name.slice(), "Page.fileChooserOpened"))
             hook.on_event(hook.ctx, name.slice(), body);
-        };
-        if (self.fedcm) |hook| if (std.mem.startsWith(u8, name.slice(), "FedCm.")) {
-            const body: []const u8 = if (params) |p| @as([*]const u8, @ptrCast(p))[0..size] else "";
+        if (self.fedcm) |hook| if (std.mem.startsWith(u8, name.slice(), "FedCm."))
             hook.on_event(hook.ctx, name.slice(), body);
-        };
-        const sink = self.events orelse return;
-        const bytes: []const u8 = if (params) |p| @as([*]const u8, @ptrCast(p))[0..size] else "";
-        sink.on_event(sink.ctx, name.slice(), bytes);
+        if (self.events) |sink| sink.on_event(sink.ctx, name.slice(), body);
     }
 
     fn onDetached(arg: [*c]cef.cef_dev_tools_message_observer_t, browser: [*c]cef.cef_browser_t) callconv(.c) void {
@@ -467,11 +466,11 @@ test "session requests match by id, keep payloads, expire and fail on detach" {
     // A result for another id leaves `a` pending; its own result carries the payload.
     s.deliver(b, true, "{}");
     try t.expect(s.outcome(a) == .pending);
-    s.deliver(a, true, "{\"metrics\":[]}");
-    try t.expectEqualStrings("{\"metrics\":[]}", s.outcome(a).ok);
+    s.deliver(a, true, "{\"metrics\":[],\"name\":\"\\ud835\"}");
+    try t.expectEqualStrings("{\"metrics\":[],\"name\":\"\\ufffd\"}", s.outcome(a).ok);
     // A second result for an answered id changes nothing.
     s.deliver(a, false, "{\"message\":\"late\"}");
-    try t.expectEqualStrings("{\"metrics\":[]}", s.outcome(a).ok);
+    try t.expectEqualStrings("{\"metrics\":[],\"name\":\"\\ufffd\"}", s.outcome(a).ok);
     s.forget(a);
     try t.expect(s.outcome(a) == .failed);
     const late = try s.send(&browser, "Profiler.stop", null, 1, .staged, "profile");

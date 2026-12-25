@@ -264,6 +264,17 @@ pub fn scriptsBlockedCapability() ?bool {
     return null;
 }
 
+/// What `capabilities` reports as `web_lone_surrogates`: whether half of a
+/// surrogate pair in a page's strings arrives as U+FFFD; an older helper
+/// drops the answer that holds one. Null as above.
+pub fn loneSurrogatesCapability() ?bool {
+    if (guiDrivesWeb()) return null;
+    for (g_engines.items) |re| {
+        if (re.engine.state == .ready) return re.engine.has(.lone_surrogates);
+    }
+    return null;
+}
+
 /// What `capabilities` reports as `web_read`: its modes and caps, and
 /// whether the running helper reads pages (`page-read`) and keeps tree
 /// queries current itself (`query-live`); null while no headless helper
@@ -4347,23 +4358,30 @@ fn evalResult(
         try res.textf("result TRUNCATED: {d} of {d} chars inline (the result below is a prefix). Page the rest with web_expand id=0, or re-run with max_chars up to {d}, or strict:true to get an error instead of a prefix", .{ inline_limit, payload.len, EVAL_INLINE_MAX });
         try section(&res, "result", cut);
     } else {
-        // Machine data: verbatim JSON where it IS JSON, a plain string
-        // otherwise (an old helper, or a non-JSON placeholder).
-        if (std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{})) |parsed| {
-            try res.raw("value", payload);
-            // The page-side serializer cut strings INSIDE the value: the
-            // markers are in `value`, but a caller reading a field out
-            // of an object would take the placeholder for the data.
-            const cuts = countCutStrings(parsed);
-            try res.fact("cut_strings", cuts);
-            if (cuts != 0) try res.textf("{d} string(s) inside the result were cut by the page serializer and arrive as __kind:string markers carrying text, total_chars and truncated; re-run with a larger max_chars or out_file, or return the value in slices", .{cuts});
-        } else |_| {
-            try res.fact("value_text", payload);
-        }
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch |err| return evalUnreadable(arena, err, payload.len);
+        try res.raw("value", payload);
+        // The page-side serializer cut strings INSIDE the value: the
+        // markers are in `value`, but a caller reading a field out
+        // of an object would take the placeholder for the data.
+        const cuts = countCutStrings(parsed);
+        try res.fact("cut_strings", cuts);
+        if (cuts != 0) try res.textf("{d} string(s) inside the result were cut by the page serializer and arrive as __kind:string markers carrying text, total_chars and truncated; re-run with a larger max_chars or out_file, or return the value in slices", .{cuts});
         try section(&res, "result", payload);
     }
     try res.text(TRUST_LINE);
     return res.finish();
+}
+
+/// A result that is not JSON is an error and never handed on: a caller would
+/// take the envelope around the value for the value. A helper without
+/// `lone-surrogates` sends one for a string that holds half a surrogate pair.
+fn evalUnreadable(arena: std.mem.Allocator, err: anyerror, len: usize) ![]const u8 {
+    if (err == error.OutOfMemory) return err;
+    return mcp.errRes(arena, .failed, try std.fmt.allocPrint(
+        arena,
+        "the script ran, but its result ({d} bytes) is not readable JSON ({s}), so no value is given and no file is written. A browser helper that predates capabilities.web_lone_surrogates answers so when a string holds half of a surrogate pair: return JSON.stringify(value) from the script to get it as text",
+        .{ len, @errorName(err) },
+    ));
 }
 
 /// `web_eval out_file:`: the whole result to disk, and only its
@@ -4383,48 +4401,45 @@ fn evalToFile(
     path: []const u8,
 ) ![]const u8 {
     // The payload is `{"value": X}`; X decides the file's shape.
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, payload, .{}) catch null;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch |err| return evalUnreadable(arena, err, payload.len);
     var format: []const u8 = "json";
     var truncated = false;
     var total_chars: ?i64 = null;
     var bytes: []const u8 = payload;
-    if (parsed) |p| {
-        defer p.deinit();
-        const value = if (p.value == .object) p.value.object.get("value") else null;
-        if (value) |val| {
-            switch (val) {
-                .string => |s| {
-                    format = "text";
-                    bytes = try arena.dupe(u8, s);
-                },
-                .object => |o| {
-                    // The marked page-side cut: write the prefix that
-                    // DID arrive and say how much there was.
-                    const kind = o.get("__kind");
-                    const is_cut_string = kind != null and kind.? == .string and
-                        std.mem.eql(u8, kind.?.string, "string");
-                    if (is_cut_string) {
-                        if (o.get("text")) |t| {
-                            if (t == .string) {
-                                format = "text";
-                                bytes = try arena.dupe(u8, t.string);
-                            }
+    const value = if (parsed == .object) parsed.object.get("value") else null;
+    if (value) |val| {
+        switch (val) {
+            .string => |s| {
+                format = "text";
+                bytes = try arena.dupe(u8, s);
+            },
+            .object => |o| {
+                // The marked page-side cut: write the prefix that
+                // DID arrive and say how much there was.
+                const kind = o.get("__kind");
+                const is_cut_string = kind != null and kind.? == .string and
+                    std.mem.eql(u8, kind.?.string, "string");
+                if (is_cut_string) {
+                    if (o.get("text")) |t| {
+                        if (t == .string) {
+                            format = "text";
+                            bytes = try arena.dupe(u8, t.string);
                         }
-                        truncated = true;
-                        if (o.get("total_chars")) |n| {
-                            if (n == .integer) total_chars = n.integer;
-                        }
-                    } else {
-                        bytes = try stringifyValue(arena, val);
-                        truncated = countCutStrings(val) != 0;
                     }
-                },
-                .array => {
+                    truncated = true;
+                    if (o.get("total_chars")) |n| {
+                        if (n == .integer) total_chars = n.integer;
+                    }
+                } else {
                     bytes = try stringifyValue(arena, val);
                     truncated = countCutStrings(val) != 0;
-                },
-                else => bytes = try stringifyValue(arena, val),
-            }
+                }
+            },
+            .array => {
+                bytes = try stringifyValue(arena, val);
+                truncated = countCutStrings(val) != 0;
+            },
+            else => bytes = try stringifyValue(arena, val),
         }
     }
     atomicwrite.writeFileExact(path, bytes, 0o600) catch |e| return mcp.errRes(
@@ -11334,6 +11349,28 @@ test "web_eval out_file writes the whole result and keeps it out of the reply" {
     const dsc = (try mcp.expectToolResultShape(arena, "web_eval", deep)).object.get("structuredContent").?.object;
     try t.expect(dsc.get("truncated").?.bool);
     try t.expectEqualStrings("json", dsc.get("format").?.string);
+}
+
+test "web_eval: a result that cannot be read is an error, inline and to a file, never the envelope as the value" {
+    var arena_state = testArena();
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const t = std.testing;
+    // What a helper without `lone-surrogates` sends for a string cut through an emoji.
+    const payload = "{\"value\":{\"a\":\"\\ud835.\"}}";
+    const path = try std.fmt.allocPrint(arena, "/tmp/sketerm-evalbad-{d}.txt", .{std.c.getpid()});
+    for ([_][]const u8{
+        try evalResult(arena, .headless, EXAMPLE, payload, EVAL_INLINE_CHARS),
+        try evalToFile(arena, .headless, EXAMPLE, payload, path),
+    }) |out| {
+        const shape = try mcp.expectToolResultShape(arena, "web_eval", out);
+        try t.expect(shape.object.get("isError").?.bool);
+        const err = shape.object.get("structuredContent").?.object.get("error").?.object;
+        try t.expectEqualStrings("failed", err.get("code").?.string);
+        try expectText(err.get("message").?.string, "web_lone_surrogates");
+    }
+    var buf: [8]u8 = undefined;
+    try t.expectEqualStrings("", readBackForTest(path, &buf));
 }
 
 fn readBackForTest(path: []const u8, buf: []u8) []const u8 {

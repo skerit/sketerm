@@ -2290,6 +2290,40 @@ whose JSON exceeds `proto.MAX_EVAL_JSON` is answered as an error naming
 its size rather than dropped by `post`'s `catch {}` — a dropped reply
 costs the caller its entire 120s deadline and explains nothing.
 
+## Half of a surrogate pair in a page's strings (capability "lone-surrogates")
+
+A JavaScript string may hold one half of a surrogate pair: a site cut its
+text through the middle of an emoji, or semantic.js did (it cuts names and
+values by code units). `JSON.stringify` writes such a half as the escape
+`\ud835`, and std.json refuses the WHOLE text for it. Until 2026-12-25 one
+half anywhere in a page therefore lost every answer that held it:
+`onScriptMessage` could not parse the message, dropped it without a word,
+and the client waited out its deadline. `web_snapshot`, `web_read`,
+`web_query` and `web_act` by name ended in `timeout`, `web_wait for:"idle"`
+never held (its probe is a snapshot), and an extension's message or a
+userscript's `GM_setValue` was never answered. An eval result is JSON
+inside a string of that message, so it did arrive, and the client's parser
+refused it instead.
+
+- `util/jsonhalves.zig` `mend` writes `\ufffd` over the escape, in place:
+  the two are equally long. It knows a whole pair and an escaped backslash
+  (`\\ud835` is text ABOUT a half) and leaves both.
+- **`semPayload` is the one door for what the page's script says, and
+  `mend` runs there**, not in semantic.js: the page can replace what a
+  repair in its world would call. JSON that travels as a string inside
+  other JSON needs its own `mend` once it is out; the eval result is the
+  only one today.
+- The DevTools door is `devtools_session.zig` (`deliver`, `onEvent`): the
+  engine escapes a half the same way there. A staged result (a profile)
+  goes to its file as it came.
+- Strings that come through CEF's own conversion to UTF-8 (console lines,
+  titles, urls) already hold U+FFFD.
+- semantic.js cuts with `clip`/`wholeEnd` where a reader puts pieces
+  together or shows them (an expansion, a cut eval string, names, values),
+  so our own cut makes no halves out of a whole pair.
+- A client gets an eval result it cannot parse from an older helper only;
+  `web_eval` answers `failed` for it and never hands the envelope on.
+
 ## A document that may run no scripts (capability "scripts-blocked")
 
 A document sandboxed without `allow-scripts` runs no script of ours either.

@@ -105,6 +105,7 @@ const filtersub = @import("filtersub.zig");
 const netpolicy = @import("netpolicy.zig");
 const webroute = @import("route.zig");
 const pathz = @import("../util/pathz.zig");
+const jsonhalves = @import("../util/jsonhalves.zig");
 const atomicwrite = @import("../util/atomicwrite.zig");
 const userscript = @import("userscript.zig");
 const gmvalues = @import("gmvalues.zig");
@@ -7723,7 +7724,9 @@ fn blockedGeneration(message: [*c]cef.cef_process_message_t) ?u32 {
 }
 
 /// The single JSON string argument of a `sketerm.sem` process message,
-/// or null when the message is not ours. Caller frees with `free`.
+/// or null when the message is not ours. Everything a page's script says
+/// comes in here, so here its halves of surrogate pairs are mended. Caller
+/// frees with `free`.
 fn semPayload(message: [*c]cef.cef_process_message_t) ?Utf8 {
     const msg: *cef.cef_process_message_t = message orelse return null;
     if (!messageNamed(msg, sem_msg)) return null;
@@ -7735,6 +7738,7 @@ fn semPayload(message: [*c]cef.cef_process_message_t) ?Utf8 {
     const sraw = gs(args, 0);
     if (sraw == null) return null;
     const out = Utf8.init(sraw);
+    if (out.s.str != null) jsonhalves.mend(out.s.str[0..out.s.length]);
     cef.cef_string_userfree_utf16_free(sraw);
     return out;
 }
