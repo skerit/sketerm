@@ -224,6 +224,12 @@ pub fn windowById(app: ?*c.GtkApplication, id: u32) ?*Window {
     return null;
 }
 
+/// The file or folder a command names, as windows hold it: the command has
+/// the bytes of the name (JSON carries those that are no text as numbers).
+fn namedFile(allocator: std.mem.Allocator, req: ipc_protocol.Request) !?[]u8 {
+    return try @import("../filebrowser/entry.zig").normalizeArgAlloc(allocator, req.data orelse return null);
+}
+
 /// The window a request that names no pane acts on: the one the user
 /// is actually looking at, else `self` (the socket owner).
 pub fn activeOrSelf(self: *Window) *Window {
@@ -811,7 +817,9 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
         else
             null;
         const target = if (origin) |p| ownerWindow(self, p) else activeOrSelf(self);
-        try target.newBrowserTabFrom(origin orelse target.focusedPane(), req.data);
+        const spec = try namedFile(allocator, req);
+        defer if (spec) |s| allocator.free(s);
+        try target.newBrowserTabFrom(origin orelse target.focusedPane(), spec);
         // Asked for from inside a pane (`sketerm files --tab`): show
         // what was asked for. Scripted use (no address) keeps the
         // non-stealing behaviour of new-tab.
@@ -832,7 +840,9 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
         else
             null;
         const target = if (origin) |p| ownerWindow(self, p) else activeOrSelf(self);
-        try target.newEditorTabAt(req.data);
+        const spec = try namedFile(allocator, req);
+        defer if (spec) |s| allocator.free(s);
+        try target.newEditorTabAt(spec);
         if (origin != null) {
             if (target.last_created_page) |page| c.adw_tab_view_set_selected_page(target.tab_view, page);
             c.gtk_window_present(@ptrCast(target.app_window));
@@ -851,7 +861,9 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
             return ipc_protocol.writeErr(out, allocator, .invalid_request, "editor-here requires a pane (--pane N or a session name)");
         const pane = reqPaneExact(self, req) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "no such pane");
         const win = ownerWindow(self, pane);
-        win.openEditorOn(pane, req.data) catch |err| {
+        const spec = try namedFile(allocator, req);
+        defer if (spec) |s| allocator.free(s);
+        win.openEditorOn(pane, spec) catch |err| {
             var msg_buf: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&msg_buf, "editor attach failed: {s}", .{@errorName(err)}) catch "editor attach failed";
             return ipc_protocol.writeErr(out, allocator, .failed, msg);
@@ -868,7 +880,9 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
             return ipc_protocol.writeErr(out, allocator, .invalid_request, "browser-here requires a pane (--pane N or a session name)");
         const pane = reqPaneExact(self, req) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "no such pane");
         const win = ownerWindow(self, pane);
-        win.openBrowserHere(pane, req.data) catch |err| {
+        const spec = try namedFile(allocator, req);
+        defer if (spec) |s| allocator.free(s);
+        win.openBrowserHere(pane, spec) catch |err| {
             var msg_buf: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&msg_buf, "browser attach failed: {s}", .{@errorName(err)}) catch "browser attach failed";
             return ipc_protocol.writeErr(out, allocator, .failed, msg);

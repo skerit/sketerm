@@ -1625,39 +1625,9 @@ pub const Window = struct {
         ticket_host: ?[]const u8,
         ticket: ?@import("../mux/client.zig").UdpTicket,
     ) bool {
-        var exe_buf: [4096:0]u8 = undefined;
-        const exe = @import("../util/platform.zig").exePathZ(&exe_buf) orelse return false;
-
-        // Prefer the sibling `sketerm-files` binary: taskbars that
-        // match windows by process/cmdline see a distinct executable
-        // instead of `sketerm files`, which they merge with the
-        // terminal's entry. Fall back to the subcommand spelling when
-        // the sibling is absent (dev tree before install).
-        var files_buf: [4096:0]u8 = undefined;
-        const sibling: ?[*:0]const u8 = blk: {
-            const dir_end = std.mem.lastIndexOfScalar(u8, exe, '/') orelse break :blk null;
-            const p = std.fmt.bufPrintSentinel(&files_buf, "{s}/sketerm-files", .{exe[0..dir_end]}, 0) catch break :blk null;
-            if (c.access(p.ptr, c.X_OK) != 0) break :blk null;
-            break :blk p.ptr;
-        };
-
-        var spec_z_buf: [@import("browser.zig").SPEC_BUF_LEN + 1]u8 = undefined;
-        var argv: [4][*c]u8 = @splat(null);
-        var n: usize = 0;
-        if (sibling) |fb| {
-            argv[n] = @constCast(@as([*c]const u8, fb));
-            n += 1;
-        } else {
-            argv[n] = @constCast(@as([*c]const u8, exe.ptr));
-            argv[n + 1] = @constCast(@as([*c]const u8, "files"));
-            n += 2;
-        }
-        if (spec) |s| {
-            if (std.fmt.bufPrintSentinel(&spec_z_buf, "{s}", .{s}, 0)) |z| {
-                argv[n] = @constCast(@as([*c]const u8, z.ptr));
-            } else |_| {}
-        }
-
+        // The `sketerm-files` binary is preferred: taskbars that match
+        // windows by process see a distinct executable instead of
+        // `sketerm files`, which they merge with the terminal's entry.
         // A ticket rides the child's env; envp == null keeps plain
         // inheritance (isolated test rigs keep their XDG dirs / app id).
         var envp: [*c][*c]c.gchar = null;
@@ -1669,22 +1639,8 @@ pub const Window = struct {
         };
         defer if (envp != null) c.g_strfreev(envp);
 
-        var gerr: [*c]c.GError = null;
-        const ok = c.g_spawn_async(
-            null,
-            &argv,
-            envp,
-            @intCast(c.G_SPAWN_DEFAULT),
-            null,
-            null,
-            null,
-            &gerr,
-        );
-        if (ok == 0) {
-            if (gerr != null) c.g_error_free(gerr);
-            return false;
-        }
-        return true;
+        const start = @import("siblingapp.zig").start;
+        return if (spec) |s| start(.files, &.{s}, envp) else start(.files, &.{}, envp);
     }
 
     /// Last-reported cwd of the focused pane (OSC 7), or null if no

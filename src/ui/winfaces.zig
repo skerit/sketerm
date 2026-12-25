@@ -44,7 +44,7 @@ pub fn newBrowserTabFrom(self: *Window, origin: ?*Pane, spec: ?[]const u8) !void
 pub fn newBrowserTabFromReveal(self: *Window, origin: ?*Pane, spec: ?[]const u8, reveal: ?[]const u8) !void {
     var spec_buf: [@import("browser.zig").SPEC_BUF_LEN]u8 = undefined;
     const start_spec: ?[]const u8 = if (spec) |s|
-        files_entry.startLocation(&spec_buf, s)
+        files_entry.parentIfFile(&spec_buf, s)
     else if (origin) |p|
         paneBrowserSpec(p, &spec_buf)
     else
@@ -415,7 +415,7 @@ pub fn openBrowserHere(self: *Window, pane: *Pane, spec: ?[]const u8) !void {
     const browser_mod = @import("browser.zig");
     var spec_buf: [browser_mod.SPEC_BUF_LEN]u8 = undefined;
     const start_spec: ?[]const u8 = if (spec) |s|
-        files_entry.startLocation(&spec_buf, s)
+        files_entry.parentIfFile(&spec_buf, s)
     else
         paneBrowserSpec(pane, &spec_buf);
     if (browser_mod.BrowserView.fromPane(pane)) |bv| {

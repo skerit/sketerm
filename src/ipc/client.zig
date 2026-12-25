@@ -296,9 +296,12 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) u8 {
 /// deliberately one mechanism.
 pub fn editorInPane(allocator: std.mem.Allocator, here: bool, spec: ?[]const u8) u8 {
     const flag: [*:0]const u8 = if (here) "--here" else "--tab";
+    // A command holds the bytes of the name, like an argument.
+    const bytes: ?[]u8 = if (spec) |s| @import("../util/rawname.zig").toBytes(allocator, s) catch return 1 else null;
+    defer if (bytes) |b| allocator.free(b);
     var req: protocol.Request = .{
         .cmd = if (here) "editor-here" else "new-editor-tab",
-        .data = spec,
+        .data = bytes,
     };
     if (c.getenv("SKETERM_SESSION")) |env| req.session = std.mem.span(env);
     if (c.getenv("SKETERM_PANE_ID")) |env| req.pane = std.fmt.parseInt(u32, std.mem.span(env), 10) catch null;

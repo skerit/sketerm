@@ -641,8 +641,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .window => {
                 g_app.mode = .files;
                 Window.setFilesIdentity();
-                if (req.spec) |s| g_app.files_path = allocator.dupe(u8, s) catch null;
-                if (req.reveal) |s| g_app.files_reveal = allocator.dupe(u8, s) catch null;
+                if (req.spec) |s| g_app.files_path = files_entry.normalizeArgAlloc(allocator, s) catch null;
+                if (req.reveal) |s| g_app.files_reveal = files_entry.normalizeArgAlloc(allocator, s) catch null;
             },
         }
     }
@@ -1000,8 +1000,8 @@ fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _:
         const request = files_entry.parse(args);
         if (g_app.files_path) |old| g_app.allocator.free(old);
         if (g_app.files_reveal) |old| g_app.allocator.free(old);
-        g_app.files_path = if (request) |req| if (req.spec) |s| g_app.allocator.dupe(u8, s) catch null else null else null;
-        g_app.files_reveal = if (request) |req| if (req.reveal) |s| g_app.allocator.dupe(u8, s) catch null else null else null;
+        g_app.files_path = if (request) |req| if (req.spec) |s| files_entry.normalizeArgAlloc(g_app.allocator, s) catch null else null else null;
+        g_app.files_reveal = if (request) |req| if (req.reveal) |s| files_entry.normalizeArgAlloc(g_app.allocator, s) catch null else null else null;
     } else if (g_app.mode == .editor) {
         const args = g_app.allocator.alloc([]const u8, @intCast(argc)) catch return 1;
         defer g_app.allocator.free(args);

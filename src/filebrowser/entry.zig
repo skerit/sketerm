@@ -2,6 +2,12 @@
 //! browser opens in, and how a command-line location argument becomes
 //! a browser spec. main.zig owns the GApplication side, window.zig the
 //! widgets.
+//!
+//! It is also the one way in for a file name from outside: an argument, a
+//! command on the control socket and the folder a shell reports hold the bytes
+//! of the file, and `normalizeArgAlloc`, `resolveArgAlloc` and `startSpec` give
+//! the text that windows use (`util/rawname.zig`). What a window already holds
+//! must not come through here again: `ui/siblingapp.zig` is the way out.
 
 const std = @import("std");
 const rawname = @import("../util/rawname.zig");
@@ -95,34 +101,21 @@ fn invokedAsFiles(argv0: []const u8) bool {
 pub fn startSpec(buf: []u8, host: ?[]const u8, cwd: ?[]const u8) ?[]const u8 {
     const p = cwd orelse if (host != null) "/" else return null;
     if (p.len == 0) return if (host != null) paths.formatSpec(buf, host, "/") else null;
-    return paths.formatSpec(buf, host, p);
+    if (rawname.isText(p)) return paths.formatSpec(buf, host, p);
+    var text_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&text_buf);
+    const text = rawname.toText(fixed.allocator(), p) catch return null;
+    // `formatSpec` would hand out `text` itself when it does not fit.
+    const prefix = if (host) |h| h.len else "local".len;
+    if (prefix + 1 + text.len > buf.len) return null;
+    return paths.formatSpec(buf, host, text);
 }
 
-/// Turn a command-line location argument into a spec `paths.parseSpec`
-/// understands. A `file://` URI is percent-decoded (the desktop entry
-/// hands us URIs via %U); a non-empty, non-localhost authority becomes
-/// our own host prefix, since that is the only meaning this program
-/// has for "this path on that machine". Everything else passes through
-/// untouched, so plain paths and `user@box:/path` specs are unaffected.
-/// The result is a slice of `buf` only when decoding was needed.
-pub fn normalizeArg(buf: []u8, arg: []const u8) []const u8 {
-    const scheme = "file://";
-    if (!std.ascii.startsWithIgnoreCase(arg, scheme)) return arg;
-    const rest = arg[scheme.len..];
-    // Authority ends at the first '/', which also starts the path.
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return arg;
-    const authority = rest[0..slash];
-    const raw_path = rest[slash..];
-
-    var decoded: [4096]u8 = undefined;
-    const path = percent.decodeInto(&decoded, raw_path);
-    if (authority.len == 0 or std.ascii.eqlIgnoreCase(authority, "localhost"))
-        return paths.formatSpec(buf, null, path);
-    return paths.formatSpec(buf, authority, path);
-}
-
-/// Allocate the normalized command-line resource without truncating long
-/// URIs. A name that is no text comes back in the form windows use.
+/// Owned spec of a location that came from outside. A `file://` URI is
+/// percent-decoded (the desktop entry hands us URIs via %U); a non-empty,
+/// non-localhost authority becomes our own host prefix, since that is the
+/// only meaning this program has for "this path on that machine".
+/// Everything else passes through.
 pub fn normalizeArgAlloc(allocator: std.mem.Allocator, arg: []const u8) ![]u8 {
     const spec = try rawSpecOf(allocator, arg);
     if (rawname.isText(spec)) return spec;
@@ -171,32 +164,13 @@ pub fn parentIfFile(buf: []u8, spec: []const u8) []const u8 {
     if (loc.host != null) return spec;
     if (loc.path.len == 0 or loc.path[0] != '/') return spec;
     var z: [4096]u8 = undefined;
-    if (loc.path.len >= z.len) return spec;
-    @memcpy(z[0..loc.path.len], loc.path);
-    z[loc.path.len] = 0;
+    const path_z = rawname.bytesZ(&z, loc.path) orelse return spec;
     var st: c.struct_stat = undefined;
-    if (c.stat(@ptrCast(&z), &st) != 0) return spec;
+    if (c.stat(path_z.ptr, &st) != 0) return spec;
     if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) return spec;
     const slash = std.mem.lastIndexOfScalar(u8, loc.path, '/') orelse return spec;
     const parent = if (slash == 0) "/" else loc.path[0..slash];
     return paths.formatSpec(buf, null, parent);
-}
-
-/// The full command-line-argument -> browser-spec pipeline: file:// URI
-/// decode, then file-to-parent. The result is always a slice of `buf`
-/// (both steps may return slices of their own scratch), so `buf` must
-/// outlive it.
-pub fn startLocation(buf: []u8, arg: []const u8) []const u8 {
-    var uri_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
-    var dir_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
-    const normalized = normalizeArg(&uri_buf, arg);
-    const resolved = parentIfFile(&dir_buf, normalized);
-    var text_buf: [4 * paths.SPEC_BUF_LEN]u8 = undefined;
-    var fixed = std.heap.FixedBufferAllocator.init(&text_buf);
-    const text = if (rawname.isText(resolved)) resolved else rawname.toText(fixed.allocator(), resolved) catch return arg;
-    if (text.len > buf.len) return arg;
-    @memcpy(buf[0..text.len], text);
-    return buf[0..text.len];
 }
 
 test "files entry: no files token" {
@@ -335,23 +309,34 @@ test "files entry: startSpec host-qualifies a pane cwd" {
 }
 
 test "files entry: file:// URIs decode to local specs" {
+    const t = std.testing;
+    for ([_][2][]const u8{
+        .{ "file:///tmp", "local:/tmp" },
+        // Percent escapes, including a literal '%'.
+        .{ "file:///tmp/my%20dir", "local:/tmp/my dir" },
+        .{ "file:///tmp/100%25", "local:/tmp/100%" },
+        // A malformed escape is kept verbatim rather than dropped.
+        .{ "file:///tmp/50%zz", "local:/tmp/50%zz" },
+        // localhost authority is still this machine; scheme case is free.
+        .{ "file://localhost/etc", "local:/etc" },
+        .{ "FILE:///etc", "local:/etc" },
+        // Any other authority is a host in our own spec convention.
+        .{ "file://box/srv", "box:/srv" },
+        // Non-URI arguments pass through untouched.
+        .{ "/tmp", "/tmp" },
+        .{ "me@box:/srv", "me@box:/srv" },
+        // No path at all: nothing to decode, leave it to parseSpec.
+        .{ "file://", "file://" },
+        // Bytes that are no text, plain and escaped.
+        .{ "/tmp/caf\xe9", "/tmp/caf\u{FFFD}\u{E0169}" },
+        .{ "file:///tmp/caf%E9", "local:/tmp/caf\u{FFFD}\u{E0169}" },
+    }) |case| {
+        const got = try normalizeArgAlloc(t.allocator, case[0]);
+        defer t.allocator.free(got);
+        try t.expectEqualStrings(case[1], got);
+    }
     var buf: [paths.SPEC_BUF_LEN]u8 = undefined;
-    try std.testing.expectEqualStrings("local:/tmp", normalizeArg(&buf, "file:///tmp"));
-    // Percent escapes, including a literal '%'.
-    try std.testing.expectEqualStrings("local:/tmp/my dir", normalizeArg(&buf, "file:///tmp/my%20dir"));
-    try std.testing.expectEqualStrings("local:/tmp/100%", normalizeArg(&buf, "file:///tmp/100%25"));
-    // A malformed escape is kept verbatim rather than dropped.
-    try std.testing.expectEqualStrings("local:/tmp/50%zz", normalizeArg(&buf, "file:///tmp/50%zz"));
-    // localhost authority is still this machine; scheme case is free.
-    try std.testing.expectEqualStrings("local:/etc", normalizeArg(&buf, "file://localhost/etc"));
-    try std.testing.expectEqualStrings("local:/etc", normalizeArg(&buf, "FILE:///etc"));
-    // Any other authority is a host in our own spec convention.
-    try std.testing.expectEqualStrings("box:/srv", normalizeArg(&buf, "file://box/srv"));
-    // Non-URI arguments pass through untouched.
-    try std.testing.expectEqualStrings("/tmp", normalizeArg(&buf, "/tmp"));
-    try std.testing.expectEqualStrings("me@box:/srv", normalizeArg(&buf, "me@box:/srv"));
-    // No path at all: nothing to decode, leave it to parseSpec.
-    try std.testing.expectEqualStrings("file://", normalizeArg(&buf, "file://"));
+    try t.expectEqualStrings("local:/tmp/caf\u{FFFD}\u{E0169}", startSpec(&buf, null, "/tmp/caf\xe9").?);
 }
 
 test "files entry: a file argument starts in its parent directory" {
@@ -371,16 +356,13 @@ test "files entry: a file argument starts in its parent directory" {
     defer _ = c.unlink(name.ptr);
     try std.testing.expectEqualStrings("local:/tmp", parentIfFile(&buf, name));
 
-    // The whole pipeline: a file:// URI naming a file, with a space.
-    var sp_buf: [128]u8 = undefined;
-    const sp_name = try std.fmt.bufPrintSentinel(&sp_buf, "/tmp/sketerm entry {d}", .{c.getpid()}, 0);
-    const f2 = c.fopen(sp_name.ptr, "wb") orelse return error.SkipZigTest;
+    // A name that is no text, in the form that windows use.
+    var raw_buf: [128]u8 = undefined;
+    const raw_name = try std.fmt.bufPrintSentinel(&raw_buf, "/tmp/sketerm entry \xe9 {d}", .{c.getpid()}, 0);
+    const f2 = c.fopen(raw_name.ptr, "wb") orelse return error.SkipZigTest;
     _ = c.fclose(f2);
-    defer _ = c.unlink(sp_name.ptr);
-    var uri_buf: [160]u8 = undefined;
-    const uri = try std.fmt.bufPrint(&uri_buf, "file:///tmp/sketerm%20entry%20{d}", .{c.getpid()});
-    try std.testing.expectEqualStrings("local:/tmp", startLocation(&buf, uri));
-
-    // A directory through the whole pipeline keeps its own path.
-    try std.testing.expectEqualStrings("local:/tmp", startLocation(&buf, "file:///tmp"));
+    defer _ = c.unlink(raw_name.ptr);
+    const text = try normalizeArgAlloc(std.testing.allocator, raw_name);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("local:/tmp", parentIfFile(&buf, text));
 }

@@ -16,9 +16,9 @@ const hostmount = @import("../hostmount.zig");
 const openwith = @import("../../filebrowser/openwith.zig");
 const openwith_dialog = @import("openwith.zig");
 const paths = @import("../../filebrowser/paths.zig");
-const platform = @import("../../util/platform.zig");
 const dirsweep = @import("../../util/dirsweep.zig");
 const viewer_model = @import("../../viewer.zig");
+const siblingapp = @import("../siblingapp.zig");
 const views = @import("views.zig");
 const cast = @import("../../util/cast.zig");
 /// One remote open waiting for its host's FUSE mount to come up.
@@ -332,15 +332,6 @@ pub fn launchViewer(self: *BrowserView, tab: *BTab, current: []const u8) void {
         };
     }
 
-    var exe_buf: [4096:0]u8 = undefined;
-    const exe = platform.exePathZ(&exe_buf) orelse return;
-    var viewer_buf: [4096:0]u8 = undefined;
-    const sibling: ?[*:0]const u8 = blk: {
-        const slash = std.mem.lastIndexOfScalar(u8, exe, '/') orelse break :blk null;
-        const candidate = std.fmt.bufPrintSentinel(&viewer_buf, "{s}/sketerm-viewer", .{exe[0..slash]}, 0) catch break :blk null;
-        if (c.access(candidate.ptr, c.X_OK) != 0) break :blk null;
-        break :blk candidate.ptr;
-    };
     const manifest = viewer_model.encodeManifest(allocator, specs.items, initial) catch {
         self.setStatus("this sequence is too large to open in Sketerm Viewer");
         return;
@@ -356,25 +347,8 @@ pub fn launchViewer(self: *BrowserView, tab: *BTab, current: []const u8) void {
         _ = c.unlink(manifest_path.ptr);
         return;
     };
-    const argc: usize = if (sibling != null) 2 else 3;
-    const argv = allocator.alloc([*c]u8, argc + 1) catch {
+    if (!siblingapp.start(.viewer, &.{manifest_arg}, null)) {
         _ = c.unlink(manifest_path.ptr);
-        return;
-    };
-    defer allocator.free(argv);
-    argv[0] = @constCast(@as([*c]const u8, if (sibling) |bin| bin else exe.ptr));
-    var arg_at: usize = 1;
-    if (sibling == null) {
-        argv[arg_at] = @constCast(@as([*c]const u8, "view"));
-        arg_at += 1;
-    }
-    argv[arg_at] = @constCast(@as([*c]const u8, manifest_arg.ptr));
-    arg_at += 1;
-    argv[arg_at] = null;
-    var gerr: [*c]c.GError = null;
-    if (c.g_spawn_async(null, argv.ptr, null, @intCast(c.G_SPAWN_DEFAULT), null, null, null, &gerr) == 0) {
-        _ = c.unlink(manifest_path.ptr);
-        if (gerr != null) c.g_error_free(gerr);
         self.setStatus("could not launch Sketerm Viewer");
     } else {
         scheduleViewerManifestCleanup(manifest_path);
@@ -386,36 +360,14 @@ pub fn launchViewer(self: *BrowserView, tab: *BTab, current: []const u8) void {
 /// process, the way the Viewer item spawns one.
 ///
 /// Unlike the Viewer and the Editor, playback has no sibling binary of
-/// its own — it is a subcommand of the TERMINAL identity, so argv[0]
-/// must be `sketerm`. Spawning our own exe blindly would be wrong in a
-/// `sketerm-files` process: that name makes the child parse `play` as a
-/// files spec. The sibling `sketerm` next to us is therefore preferred,
-/// with our own exe as the fallback (a build tree, or a browser pane
-/// living inside a terminal process, where the two are the same file).
+/// its own: it is a subcommand of the TERMINAL identity, so argv[0]
+/// must be `sketerm`. In a `sketerm-files` process our own name makes the
+/// child parse `play` as a files spec.
 ///
 /// `spec` is host-qualified (`local:/path` or `host:/path`), so a
 /// recording on a remote tab plays from that host's daemon.
 pub fn launchCastPlayer(self: *BrowserView, spec: []const u8) void {
-    var exe_buf: [4096:0]u8 = undefined;
-    const exe = platform.exePathZ(&exe_buf) orelse return;
-    var sibling_buf: [4096:0]u8 = undefined;
-    const binary: [*:0]const u8 = blk: {
-        const slash = std.mem.lastIndexOfScalar(u8, exe, '/') orelse break :blk exe.ptr;
-        const candidate = std.fmt.bufPrintSentinel(&sibling_buf, "{s}/sketerm", .{exe[0..slash]}, 0) catch break :blk exe.ptr;
-        if (c.access(candidate.ptr, c.X_OK) != 0) break :blk exe.ptr;
-        break :blk candidate.ptr;
-    };
-    var spec_buf: [paths.SPEC_BUF_LEN:0]u8 = undefined;
-    const spec_z = rawname.bytesZ(&spec_buf, spec) orelse return;
-    var argv: [4]?[*:0]u8 = .{
-        @constCast(binary),
-        @constCast(@as([*:0]const u8, "play")),
-        @constCast(@as([*:0]const u8, spec_z.ptr)),
-        null,
-    };
-    var gerr: [*c]c.GError = null;
-    if (c.g_spawn_async(null, @ptrCast(&argv), null, @intCast(c.G_SPAWN_DEFAULT), null, null, null, &gerr) == 0) {
-        if (gerr != null) c.g_error_free(gerr);
+    if (!siblingapp.start(.terminal, &.{ "play", spec }, null)) {
         self.setStatus("could not launch the Sketerm cast player");
         return;
     }
