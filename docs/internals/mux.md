@@ -468,8 +468,14 @@ other clients and exit) — a session spawned between a client's probe and its r
 never killed (`smoke_quit_idle.zig`, in both rigs, spawns one in exactly that window). A daemon
 WITHOUT the flag gets the old probe sequence (`.list` + `job_list` over long-standing verbs,
 then the ancient unconditional `.shutdown`), kept only for it and racy by construction. Runs at
-GUI startup (`main.upgradeLocalDaemon`, BEFORE the window spawns its own pane session — from
-inside a running GUI the daemon is never idle) and in the browser's remote connect worker. A
+GUI startup (`daemonnotice.atStart`, BEFORE the window spawns its own pane session — from
+inside a running GUI the daemon is never idle) and in the browser's remote connect worker.
+What a daemon answered is an `upgrade.Answer`, which puts the refusal of any build in plain words;
+while something holds an older one, the window says so once and a thread asks again every 15 to
+60 s. A build without a time cannot be ordered (a dev build, a tarball): it is not asked, only
+named. A TERMINAL on another computer never asks: the handover would cut the connection of every
+window that works there. `sketerm mux [host] handover` asks on purpose, with `by_hand`, which
+skips the comparison and nothing else, so it works towards an older build too. A
 daemon advertising `worker_handover` is asked to HAND OVER instead (`quit_idle
 {"handover":true}`): it retires even while holding sessions, whose workers keep running and are
 adopted by the replacement broker (`daemon_adopt.zig`, docs/lifecycle.md "Broker restarts");

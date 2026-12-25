@@ -251,6 +251,7 @@ comptime {
     _ = @import("ui/playbar.zig");
     _ = @import("ui/viewer.zig");
     _ = @import("ui/siblingapp.zig");
+    _ = @import("ui/daemonnotice.zig");
     _ = @import("ui/viewerchrome.zig");
     _ = @import("ui/remotestream.zig");
     _ = @import("ui/castview.zig");

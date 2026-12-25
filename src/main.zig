@@ -378,13 +378,6 @@ const HELP_TEXT =
 
 var g_app: App = undefined;
 
-/// The daemon of an older build is asked to make room before the window
-/// starts its first session, and the wait is for its successor.
-fn upgradeLocalDaemon(allocator: std.mem.Allocator) void {
-    var conn = @import("mux/client.zig").Conn.connectLocalNewest(allocator) catch return;
-    conn.deinit();
-}
-
 pub fn main(init: std.process.Init.Minimal) u8 {
     // Before GTK/GLib run: they unsetenv on their own (an inherited
     // DESKTOP_STARTUP_ID / XDG_ACTIVATION_TOKEN), past env.unset.
@@ -703,13 +696,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
     }
 
-    // A leftover local daemon from before a binary upgrade keeps
-    // serving old code to every client forever. At process start —
-    // before this GUI spawns any session of its own — a stale AND
-    // idle daemon is asked to exit and the fresh binary takes over.
-    // Busy daemons (real sessions = the user's running work) are
-    // never touched; the browser status line reports them instead.
-    upgradeLocalDaemon(allocator);
+    // A local daemon from before an upgrade would serve old code for as
+    // long as its sessions live. Before this GUI starts one of its own it
+    // is asked to hand them over to the daemon of this build; what cannot
+    // be handed over (a running copy, a language server) keeps it, and the
+    // window says so and asks again.
+    @import("ui/daemonnotice.zig").atStart(allocator);
 
     // GApplication parses argv inside the "command-line" signal
     // handler (our `onCommandLine`). With HANDLES_COMMAND_LINE the
@@ -787,6 +779,7 @@ fn makeApp(app_id: [*:0]const u8, flags: c.GApplicationFlags) *c.GApplication {
         null,
         c.G_CONNECT_DEFAULT,
     );
+    _ = c.g_signal_connect_data(app, "activate", @ptrCast(&@import("ui/daemonnotice.zig").onActivate), null, null, c.G_CONNECT_AFTER);
     _ = c.g_signal_connect_data(
         app,
         "shutdown",

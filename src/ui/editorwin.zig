@@ -77,6 +77,8 @@ pub const EditorWindow = struct {
     closing: bool = false,
     destroyed: bool = false,
     title_buf: [512:0]u8 = undefined,
+    /// For what is not about one document.
+    toasts: *c.AdwToastOverlay = undefined,
     /// Down while there are two halves.
     split_button: *c.GtkWidget = undefined,
 
@@ -212,7 +214,9 @@ pub const EditorWindow = struct {
             c.gtk_widget_set_focus_on_click(b, 0);
 
         c.adw_toolbar_view_add_top_bar(@ptrCast(toolbar), header);
-        c.adw_toolbar_view_set_content(@ptrCast(toolbar), self.split.paned);
+        self.toasts = @ptrCast(@alignCast(c.adw_toast_overlay_new()));
+        c.adw_toast_overlay_set_child(self.toasts, self.split.paned);
+        c.adw_toolbar_view_set_content(@ptrCast(toolbar), @ptrCast(@alignCast(self.toasts)));
         c.adw_application_window_set_content(@ptrCast(self.window), toolbar);
 
         _ = c.g_signal_connect_data(new_button, "clicked", @ptrCast(&onNewDocument), @ptrCast(self), null, c.G_CONNECT_DEFAULT);

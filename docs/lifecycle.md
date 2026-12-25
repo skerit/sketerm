@@ -636,12 +636,15 @@ lost connection could otherwise leak fds.
    desktop entry's `StartupWMClass` (see `CLAUDE.md`'s packaging
    section). `SKETERM_APP_ID` overrides the base id so a test instance
    cannot coalesce into the user's running one.
-4. `upgradeLocalDaemon`: a leftover local daemon from before a binary
-   upgrade would keep serving old code forever, so a daemon of an
-   OLDER build that nothing keeps busy (`upgradeStaleIdle`,
-   `src/mux/upgrade.zig`) is asked to exit, and startup then waits, bounded, for a fresh one to
-   answer. A busy daemon is the user's running work and is never
-   touched.
+4. `daemonnotice.atStart`: a leftover local daemon from before a binary
+   upgrade would keep serving old code forever, so a daemon of an OLDER
+   build (`src/mux/upgrade.zig`) is asked to make room, and startup then
+   waits, bounded, for a fresh one to answer. Sessions do not keep it: they go over to the next daemon. A
+   running file job, a transfer, a debugger or an open byte channel (a
+   language server, a forwarded port) does, because it would be lost; the
+   window then says what it is and asks again every 15 to 60 s
+   (`src/ui/daemonnotice.zig`). `sketerm mux handover` asks by hand, also
+   for a program that is OLDER than the daemon.
 5. `adw_application_new(app_id, G_APPLICATION_HANDLES_COMMAND_LINE)`,
    plus the `command-line` / `activate` / `shutdown` handlers, the
    `toggle` action, and the signal sources above.

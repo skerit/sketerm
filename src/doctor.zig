@@ -284,13 +284,20 @@ fn checkDaemon(allocator: std.mem.Allocator, host: ?[]const u8, palette: Palette
     if (server_proto != wire.PROTO_VERSION) {
         _ = c.printf("          %snote: protocol skew uses negotiated profile %u%s\n", palette.note, @as(c_uint, w.proto), palette.reset);
     }
-    if (!std.mem.eql(u8, w.version, version.string)) {
-        _ = c.printf(
-            "          %snote: version skew vs binary %s; running sessions stay on their current daemon%s\n",
-            palette.note,
-            @as([*:0]const u8, version.string),
-            palette.reset,
-        );
+    const standing = conn.standing();
+    if (standing != .same) {
+        const what: []const u8 = switch (standing) {
+            .older => "an older build. Windows of this sketerm ask it to make room, and it does once nothing would be lost",
+            .newer => "a newer build, which stays",
+            .other, .same => "another build of the same version, which stays because nothing says which one is newer",
+        };
+        var line_buf: [640]u8 = undefined;
+        const line = std.fmt.bufPrintSentinel(&line_buf, "build {s}, this sketerm is {s}: {s}. `sketerm mux{s}{s} handover` replaces it now or says what is in the way; the sessions run on", .{
+            conn.serverBuild(), @import("build_options").commit, what, if (host == null) "" else " ", host orelse "",
+        }, 0) catch "another build";
+        const warn = standing == .older and host == null;
+        _ = c.printf("          %s%s: %s%s\n", if (warn) palette.warn else palette.note, @as([*:0]const u8, if (warn) "warning" else "note"), line.ptr, palette.reset);
+        if (warn) warns += 1;
     }
     if (opuscodec.available() != w.audio_opus) {
         _ = c.printf("          %snote: opus mismatch (binary %s, daemon %s) - audio falls back to raw PCM%s\n", palette.note, onOff(opuscodec.available()), onOff(w.audio_opus), palette.reset);
