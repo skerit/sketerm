@@ -930,6 +930,12 @@ fn onSignalReloadConfig(_: ?*anyopaque) callconv(.c) c.gboolean {
 /// (with `is_remote=false`) and for every subsequent invocation
 /// (`is_remote=true`). We parse argv either way.
 fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _: ?*anyopaque) callconv(.c) c_int {
+    // Its last window is gone and the main loop ends with this turn: a
+    // window opened now would hang on the dead one.
+    if (Window.primary) |primary| if (primary.destroying) {
+        c.g_application_command_line_printerr_literal(cmdline, "sketerm: it was just closing, start it again\n");
+        return 1;
+    };
     var argc: c_int = 0;
     const argv_raw = c.g_application_command_line_get_arguments(cmdline, &argc);
     defer c.g_strfreev(argv_raw);

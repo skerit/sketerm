@@ -1170,14 +1170,6 @@ pub const Window = struct {
                     break;
                 }
             }
-            if (origin == null) {
-                for (self.app_sessions.items) |app_session| {
-                    if (app_session.terminal.on_panel_origin_close != null) {
-                        origin = app_session.terminal;
-                        break;
-                    }
-                }
-            }
             const terminal = origin orelse break;
             terminal.closePanelOrigin();
         }
@@ -1251,6 +1243,9 @@ pub const Window = struct {
         @import("webfull.zig").sever(self);
         self.tabbar.sever();
         tabchrome.cancelTabAck(self);
+        // An app without a tab has only this window to show a panel in. This
+        // also ends its watch on the daemon, so nothing more arrives for it.
+        for (self.app_sessions.items) |as| as.terminal.closePanelOrigin();
         if (self.assistants) |watcher| watcher.sever();
         @import("prefs.zig").closeForWindow(@ptrCast(self));
         if (self.tab_sidebar) |sb| sb.sever();
