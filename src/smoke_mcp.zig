@@ -10417,6 +10417,7 @@ fn webReadStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8
     _ = capSc(arena, m.callTool("web_close", "{\"label\":\"wr\"}"), "wr: close captured", false);
     halfStage(arena, &m, port, rt);
     queryNowStage(arena, &m, port);
+    evalWholeStage(arena, &m, rt);
     _ = capSc(arena, m.callTool("web_close", "{\"label\":\"wr\"}"), "wr: close now", false);
     m.closeStdinWait();
 
@@ -10474,7 +10475,10 @@ fn halfStage(arena: std.mem.Allocator, m: *Mcp, port: u16, rt: []const u8) void 
         }
         const f = capSc(arena, m.callTool("web_eval", std.fmt.bufPrint(&args, "{{\"code\":\"{s}\",\"out_file\":\"{s}\"}}", .{ case.code, file }) catch unreachable), "wr: half eval to a file", false);
         expectFact(f, "format", case.format, "wr: half eval's file format");
-        const wrote = readFileAlloc(arena, file) orelse fail("wr: half eval wrote no file");
+        var wrote: []const u8 = readFileAlloc(arena, file) orelse fail("wr: half eval wrote no file");
+        // JSON may spell the character as an escape.
+        if (std.mem.eql(u8, case.format, "json"))
+            wrote = std.json.Stringify.valueAlloc(arena, std.json.parseFromSliceLeaky(std.json.Value, arena, wrote, .{}) catch fail("wr: half eval's file is not JSON"), .{}) catch fail("oom");
         if (!std.mem.eql(u8, wrote, case.want)) {
             say(wrote);
             fail("wr: half a pair in an eval's file");
@@ -10556,6 +10560,58 @@ fn evalNow(arena: std.mem.Allocator, m: *Mcp, comptime code: []const u8, n: usiz
 
 fn formNow(arena: std.mem.Allocator, m: *Mcp) []const u8 {
     return scStr(capSc(arena, m.callToolTimeout("web_query", "{\"kind\":\"form\"}", 30_000), "wr: now form", false), "matches", "wr: now form");
+}
+
+/// What the page's serializer leaves out is counted, and a file and `strict`
+/// get the whole value, up to a size a page cannot push further.
+fn evalWholeStage(arena: std.mem.Allocator, m: *Mcp, rt: []const u8) void {
+    const cap = capSc(arena, m.callTool("capabilities", "{}"), "wr: whole capabilities", false).get("web_eval").?.object;
+    if (!cap.get("whole").?.bool or !cap.get("cuts").?.bool) fail("wr: the built helper does not report eval-whole");
+    const max: usize = @intCast(capInt(cap, "whole_max_bytes"));
+    const file = std.fmt.allocPrint(arena, "{s}/whole.txt", .{rt}) catch unreachable;
+    var args: [1024]u8 = undefined;
+
+    const List = struct { code: []const u8, cut: []const u8, missing: i64, starts: []const u8, ends: []const u8 };
+    for ([_]List{
+        .{ .code = "Array.from({length:300},function(_,i){return i})", .cut = "missing_items", .missing = 100, .starts = "[0,1,2", .ends = ",298,299]" },
+        .{ .code = "Object.fromEntries(Array.from({length:250},function(_,i){return ['k'+i,i]}))", .cut = "missing_keys", .missing = 50, .starts = "{\"k0\":0,", .ends = "\"k249\":249}" },
+        .{ .code = "[[[[[[[[1]]]]]]]]", .cut = "too_deep", .missing = 1, .starts = "[[[[[[[[1]", .ends = "]]]]]]]]" },
+        .{ .code = "JSON.parse('{\\\"__proto__\\\":[[[[[[7]]]]]]}')", .cut = "too_deep", .missing = 1, .starts = "{\"__proto__\":[[[[[[7", .ends = "]]]]]]}" },
+    }) |case| {
+        const inlined = capSc(arena, m.callToolTimeout("web_eval", std.fmt.bufPrint(&args, "{{\"code\":\"{s}\"}}", .{case.code}) catch unreachable, 30_000), "wr: a cut value", false);
+        if (capInt(inlined.get("cuts").?.object, case.cut) != case.missing) {
+            say(case.code);
+            fail("wr: an inline result does not say what it lacks");
+        }
+        const strict = capSc(arena, m.callToolTimeout("web_eval", std.fmt.bufPrint(&args, "{{\"code\":\"{s}\",\"strict\":true}}", .{case.code}) catch unreachable, 30_000), "wr: a strict value", false);
+        if (capInt(strict.get("cuts").?.object, case.cut) != 0) fail("wr: strict:true gave a value with something missing");
+        const wrote = capSc(arena, m.callToolTimeout("web_eval", std.fmt.bufPrint(&args, "{{\"code\":\"{s}\",\"out_file\":\"{s}\"}}", .{ case.code, file }) catch unreachable, 30_000), "wr: a whole value", false);
+        if (wrote.get("truncated").?.bool or capInt(wrote.get("cuts").?.object, case.cut) != 0) fail("wr: a whole file is reported as cut");
+        const text = readFileAlloc(arena, file) orelse fail("wr: no file of a whole value");
+        if (!std.mem.startsWith(u8, text, case.starts) or !std.mem.endsWith(u8, text, case.ends)) {
+            say(text[0..@min(text.len, 400)]);
+            fail("wr: the file is not the whole value");
+        }
+    }
+
+    // Past the size, and a value that would never end: cut, counted, and a
+    // file that is still JSON (or the start of the text).
+    for ([_]struct { code: []const u8, cut: []const u8, json: bool }{
+        .{ .code = "'\u{e9}'.repeat(20000000)", .cut = "missing_chars", .json = false },
+        .{ .code = "Array.from({length:400},function(){return 'y'.repeat(100000)})", .cut = "missing_items", .json = true },
+        .{ .code = "(function(){var a=1;for(var i=0;i<60;i++)a=[a,a];return a})()", .cut = "missing_items", .json = true },
+        .{ .code = "(function(){var a=1;for(var i=0;i<150;i++)a=[a];return a})()", .cut = "too_deep", .json = true },
+    }) |case| {
+        const r = capSc(arena, m.callToolTimeout("web_eval", std.fmt.bufPrint(&args, "{{\"code\":\"{s}\",\"timeout_ms\":110000,\"out_file\":\"{s}\"}}", .{ case.code, file }) catch unreachable, 120_000), "wr: a value past the limits", false);
+        if (!r.get("truncated").?.bool or capInt(r.get("cuts").?.object, case.cut) <= 0) {
+            say(case.code);
+            fail("wr: a file past the limits does not say what it lacks");
+        }
+        const text = readFileAlloc(arena, file) orelse fail("wr: no file of a cut value");
+        if (text.len > max + 4096) fail("wr: a file is larger than capabilities says");
+        if (case.json and !(std.json.validate(arena, text) catch fail("oom"))) fail("wr: the file of a cut value is not JSON");
+        if (!case.json and capInt(r.get("cuts").?.object, case.cut) != 20_000_000 - @as(i64, @intCast(text.len / 2))) fail("wr: the missing characters are miscounted");
+    }
 }
 
 /// find_text after a navigation and after a late render, never having

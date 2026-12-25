@@ -126,6 +126,9 @@ pub const Request = struct {
     /// at 4000 characters and said nothing, so the reply was valid JSON
     /// of the wrong length and no route reached the rest.
     max_chars: ?u32 = null,
+    /// web-request op=eval: a value of any length, `max_chars` then being the
+    /// budget of its whole JSON text in bytes (`web/protocol.zig`'s `eval_flag_whole`).
+    whole: bool = false,
     /// web-download: absolute local path the downloaded bytes go to.
     path: ?[]const u8 = null,
     /// web-download: the request id a status or cancel addresses (the

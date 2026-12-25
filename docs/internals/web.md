@@ -2290,6 +2290,29 @@ whose JSON exceeds `proto.MAX_EVAL_JSON` is answered as an error naming
 its size rather than dropped by `post`'s `catch {}` — a dropped reply
 costs the caller its entire 120s deadline and explains nothing.
 
+The same silence was left for lists, keys and depth until 2026-12-25: 200
+entries and 6 levels, for an `out_file` too, with a marker in the value and
+`truncated:false` beside it. Now (capability `eval-whole`):
+
+- `eval_flag_whole` takes the limits off strings, lists and keys. `max_str`
+  is then the budget of the whole JSON text in bytes, at most
+  `MAX_EVAL_WHOLE` (14 MiB, under the frame's 15), and nesting ends at 100.
+  An older helper ignores the bit and cuts as before.
+- **The byte budget holds for every eval.** `encodeVal` pays from
+  `lim.left` for what it writes, so a list of 200 lists of 200 lists, or an
+  object that names one other twice at every level, ends in a counted cut
+  instead of filling the renderer.
+- Every cut leaves one of four markers, and `evalcuts.zig` counts them in
+  the TEXT (a quote inside a JSON string is escaped, so a marker is never
+  part of one); a test holds its spellings against semantic.js.
+- Nothing parses a whole value to a tree, which is many times its text:
+  `semantic.View.rewriteNodeRefs` (element ids) and `evalToFile` work on
+  the text, which also keeps every number as the page wrote it. At the
+  limit (3 million small objects) the helper's peak grew by 120 MB and the
+  MCP server's by 50, in 6 s.
+- `encodeVal` builds objects without a prototype: a key `__proto__` set
+  the prototype of a plain one and was gone.
+
 ## A query answers for the page as it is (capability "query-current")
 
 `query-live` kept a tree query from answering for the previous DOCUMENT,

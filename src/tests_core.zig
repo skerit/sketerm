@@ -349,6 +349,7 @@ comptime {
     _ = @import("util/numtext.zig");
     _ = @import("util/jsonstr.zig");
     _ = @import("util/jsonhalves.zig");
+    _ = @import("web/evalcuts.zig");
     _ = @import("util/jsonclone.zig");
     _ = @import("web/resource.zig");
     _ = @import("util/spinlock.zig");

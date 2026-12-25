@@ -2266,6 +2266,34 @@
   var EVAL_MAXSTR = 4000;
   var EVAL_MAXITEMS = 200;
   var EVAL_MAXDEPTH = 6;
+  // A whole value is bounded by its JSON text alone, and by a depth every
+  // parser takes. The byte budget holds for every result: a value that names
+  // one object twice at every level would never end.
+  var EVAL_WHOLE_DEPTH = 100;
+  var EVAL_MAXBYTES = 14 * 1024 * 1024;
+
+  function evalLimits(max, whole) {
+    if (whole) return { str: Infinity, items: Infinity, depth: EVAL_WHOLE_DEPTH, left: max > 0 ? max : EVAL_MAXBYTES };
+    return { str: max > 0 ? max : EVAL_MAXSTR, items: EVAL_MAXITEMS, depth: EVAL_MAXDEPTH, left: EVAL_MAXBYTES };
+  }
+
+  // How many units of `s` (at most `max`) the budget pays for as JSON in
+  // UTF-8, which it then has. A lone half costs more than counted here; the
+  // helper refuses a text that comes out too large.
+  function fitting(s, max, lim) {
+    var n = Math.min(s.length, max), left = lim.left - 3, i = 0;
+    for (; i < n; i++) {
+      var c = s.charCodeAt(i);
+      left -= c < 0x20 ? (c > 7 && c < 14 && c !== 11 ? 2 : 6)
+        : c === 0x22 || c === 0x5c ? 2
+        : c < 0x80 ? 1
+        : c < 0x800 || (c >= 0xd800 && c <= 0xdfff) ? 2
+        : 3;
+      if (left < 0) break;
+    }
+    lim.left = left;
+    return i;
+  }
 
   function nodeRef(el) {
     var role = roleOf(el);
@@ -2276,22 +2304,18 @@
     return { __kind: "node", eid: known, role: role, name: clip(String(nameOf(el, role) || ""), 200) };
   }
 
-  function encodeVal(v, depth, seen, max) {
+  // A value that is no container, or undefined for one that is.
+  function encodeLeaf(v, depth, seen, lim) {
     var t = typeof v;
     if (v === undefined) return { __kind: "undefined" };
-    if (v === null) return null;
-    if (t === "boolean") return v;
+    if (v === null || t === "boolean") return v;
     if (t === "number") return isFinite(v) ? v : { __kind: "number", text: String(v) };
-    if (t === "string")
-      return v.length > max
-        ? { __kind: "string", text: clip(v, max), total_chars: v.length, truncated: true }
-        : v;
     if (t === "bigint") return { __kind: "bigint", text: String(v) };
     if (t === "symbol") return { __kind: "symbol", text: String(v) };
     if (t === "function") return { __kind: "function", name: String(v.name || "(anonymous)") };
     if (t !== "object") return { __kind: "unknown", text: String(t) };
     for (var s = 0; s < seen.length; s++) if (seen[s] === v) return { __kind: "cyclic" };
-    if (depth >= EVAL_MAXDEPTH) return { __kind: "truncated", note: "max depth " + EVAL_MAXDEPTH };
+    if (depth >= lim.depth) return { __kind: "truncated", note: "max depth " + lim.depth };
     try {
       if (v.nodeType === 1) return nodeRef(v);
       if (v.nodeType) return { __kind: "node", node_type: v.nodeType, text: clip(String(v.nodeValue || ""), 200) };
@@ -2301,6 +2325,22 @@
       if (v instanceof Date) return { __kind: "date", text: v.toISOString() };
       if (v instanceof RegExp) return { __kind: "regexp", text: String(v) };
     } catch (e) {}
+    return undefined;
+  }
+
+  // Every cut leaves a marker that src/web/evalcuts.zig counts: a string's
+  // `total_chars`, "N more items", "N more keys", "max depth N".
+  function encodeVal(v, depth, seen, lim) {
+    if (typeof v === "string") {
+      var fit = fitting(v, lim.str, lim);
+      return fit < v.length ? { __kind: "string", text: clip(v, fit), total_chars: v.length, truncated: true } : v;
+    }
+    var leaf = encodeLeaf(v, depth, seen, lim);
+    if (leaf !== undefined) {
+      lim.left -= typeof leaf === "object" ? stringify(leaf).length + 1 : String(leaf).length + 1;
+      return leaf;
+    }
+    lim.left -= 3;
     seen.push(v);
     try {
       var arrayish =
@@ -2308,34 +2348,36 @@
         (typeof v.length === "number" && typeof v.item === "function");
       if (arrayish) {
         var arr = [];
-        var n = Math.min(v.length, EVAL_MAXITEMS);
-        for (var i = 0; i < n; i++) {
+        var n = Math.min(v.length, lim.items);
+        for (var i = 0; i < n && lim.left > 0; i++) {
           try {
-            arr.push(encodeVal(v[i], depth + 1, seen, max));
+            arr.push(encodeVal(v[i], depth + 1, seen, lim));
           } catch (e2) {
             arr.push({ __kind: "throwing", text: String(e2) });
           }
         }
-        if (v.length > n) arr.push({ __kind: "truncated", note: v.length - n + " more items" });
+        if (v.length > i) arr.push({ __kind: "truncated", note: v.length - i + " more items" });
         return arr;
       }
-      var obj = {};
+      // No prototype: a key named __proto__ is a key like any other.
+      var obj = Object.create(null);
       var keys;
       try {
         keys = Object.keys(v);
       } catch (e3) {
         keys = [];
       }
-      var kn = Math.min(keys.length, EVAL_MAXITEMS);
-      for (var k = 0; k < kn; k++) {
+      var kn = Math.min(keys.length, lim.items);
+      for (var k = 0; k < kn && lim.left > 0; k++) {
+        if (fitting(keys[k], Infinity, lim) < keys[k].length) break;
         try {
-          obj[keys[k]] = encodeVal(v[keys[k]], depth + 1, seen, max);
+          obj[keys[k]] = encodeVal(v[keys[k]], depth + 1, seen, lim);
         } catch (e4) {
           obj[keys[k]] = { __kind: "throwing", text: String(e4) };
         }
       }
-      if (keys.length > kn) obj.__truncated = keys.length - kn + " more keys";
-      if (kn === 0 && keys.length === 0) {
+      if (keys.length > k) obj.__truncated = keys.length - k + " more keys";
+      if (keys.length === 0) {
         var tag = Object.prototype.toString.call(v);
         if (tag !== "[object Object]") return { __kind: "opaque", text: tag };
       }
@@ -2353,11 +2395,11 @@
     }
   }
 
-  function sendEvalOk(req, v, max) {
+  function sendEvalOk(req, v, lim) {
     changed = true;
     var body;
     try {
-      body = { value: encodeVal(v, 0, [], max > 0 ? max : EVAL_MAXSTR) };
+      body = { value: encodeVal(v, 0, [], lim) };
     } catch (e) {
       body = { value: { __kind: "unserializable", text: String(e) } };
     }
@@ -2389,7 +2431,7 @@
   var evalSeen = {};
   var evalSeenCount = 0;
 
-  function evaluate(req, code, wantAwait, timeout, fn, max) {
+  function evaluate(req, code, wantAwait, timeout, fn, lim) {
     evalSeen[req] = 1;
     if (++evalSeenCount > 256) {
       evalSeen = {};
@@ -2433,7 +2475,7 @@
         return sendEvalErr(req, e, "thrown while evaluating");
       }
     }
-    if (!wantAwait || !v || typeof v.then !== "function") return sendEvalOk(req, v, max);
+    if (!wantAwait || !v || typeof v.then !== "function") return sendEvalOk(req, v, lim);
     var done = false;
     var timer = setTimeout(function () {
       if (done) return;
@@ -2446,7 +2488,7 @@
           if (done) return;
           done = true;
           clearTimeout(timer);
-          sendEvalOk(req, r, max);
+          sendEvalOk(req, r, lim);
         },
         function (e) {
           if (done) return;
@@ -3832,7 +3874,7 @@
         controlState(m.req, m.eid);
         break;
       case "eval":
-        evaluate(m.req, String(m.code || ""), !!m.await, m.timeout || 10000, m.fn, m.maxstr || 0);
+        evaluate(m.req, String(m.code || ""), !!m.await, m.timeout || 10000, m.fn, evalLimits(m.maxstr, m.whole));
         break;
       case "evalprobe":
         // Sent right after a CSP-spliced eval: scripts run in order, so

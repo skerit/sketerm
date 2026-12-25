@@ -584,6 +584,10 @@ pub const CAP_LONE_SURROGATES = "lone-surrogates";
 /// and when it does again (`ev_page_hung`); `page_hung_answer` ends its
 /// script or waits on. With an older helper only closing the view helps.
 pub const CAP_PAGE_HUNG = "page-hung";
+/// `SemEval` takes `eval_flag_whole`: a value of any length, bounded by the
+/// size of its JSON text. An older helper ignores the flag and cuts lists,
+/// keys, depth and strings at the inline limits, each cut with its marker.
+pub const CAP_EVAL_WHOLE = "eval-whole";
 /// After `login_watch` the helper says which login somebody typed into a page
 /// and sent (`ev_login_used`), for a client that offers to save it.
 pub const CAP_LOGIN_WATCH = "login-watch";
@@ -696,6 +700,7 @@ pub const Cap = enum {
     nav_history,
     lone_surrogates,
     query_current,
+    eval_whole,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -862,6 +867,10 @@ pub const MAX_EVAL_JSON: usize = MAX_FRAME - (1 << 20);
 /// Well under `MAX_EVAL_JSON` so a single maximal string still frames
 /// after JSON escaping.
 pub const MAX_EVAL_STR: u32 = 4 * 1024 * 1024;
+
+/// Bytes of JSON text of a whole value (`eval_flag_whole`), the ceiling on its
+/// `max_str`: under `MAX_EVAL_JSON` by what the markers of the last cuts take.
+pub const MAX_EVAL_WHOLE: u32 = 14 * 1024 * 1024;
 
 /// Frame tags, allocated in per-family blocks (see the spec's reserved
 /// ranges). Non-exhaustive because an unknown tag must be a value, not
@@ -3676,6 +3685,14 @@ pub const SemEval = struct {
 
 /// `flags` bit of `SemEval`: await a thenable result.
 pub const eval_flag_await: u8 = 1;
+/// `flags` bit of `SemEval` (capability `eval-whole`): no limit on strings,
+/// lists and keys; `max_str` is then the budget of the whole JSON text in
+/// bytes (0 = `MAX_EVAL_WHOLE`).
+pub const eval_flag_whole: u8 = 2;
+
+pub fn evalFlags(want_await: bool, whole: bool) u8 {
+    return @as(u8, if (want_await) eval_flag_await else 0) | (if (whole) eval_flag_whole else 0);
+}
 
 /// `ok = 0` means the page threw (or the await timed out): `json` is
 /// then `{"error":...,"stack":...}`. Otherwise `json` is the serialized

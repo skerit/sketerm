@@ -888,11 +888,13 @@ of its own. Both halves are fixed and both are rig-proven.
   (`{__kind:"string", text, total_chars, truncated}`), and the MCP layer
   asks for `EVAL_PAGE_CHARS` (256000) so what does not fit inline really
   is behind `web_expand`. Markers can sit at ANY depth of the value, so
-  every reply counts them (`cut_strings`, `countCutStrings`) — a cut
-  field inside an object is otherwise a placeholder the caller reads as
-  the field's data. `out_file:"/abs/path"` writes the whole result
-  to disk (a string value as ITSELF, anything else as JSON) and answers
-  with `path`/`bytes`/`sha256`/`format` — the generic escape for every
+  every reply counts them (`cuts`, `web/evalcuts.zig`; `cut_strings` is
+  its older part) — a cut field inside an object is otherwise a
+  placeholder the caller reads as the field's data. `out_file` and
+  `strict` ask for the whole value (`Op.whole`, `eval_flag_whole`), a
+  window's within half of `ctlclient.MAX_REPLY`. `out_file:"/abs/path"`
+  writes the whole result to disk (a string value as ITSELF, anything
+  else as JSON) and answers with `path`/`bytes`/`sha256`/`format` — the generic escape for every
   bulk-data case. A result too large to FRAME is answered as an error
   naming its size, never dropped (`post` swallows the encode error, and
   a dropped reply costs the caller its whole deadline).

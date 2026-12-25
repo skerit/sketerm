@@ -266,7 +266,7 @@ fn findField(self: *WebFace, step: []const u8, typed: anytype) !u32 {
     defer gpa.free(args);
     const code = try std.fmt.allocPrint(gpa, "({s})(...{s})", .{ @embedFile("login.js"), args });
     defer gpa.free(code);
-    return self.autoEval(code, true, 4000, 0) orelse error.Busy;
+    return self.autoEval(code, true, 4000, 0, false) orelse error.Busy;
 }
 
 /// An eval of this page is done.

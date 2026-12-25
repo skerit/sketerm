@@ -949,6 +949,35 @@ but a page owns its own DOM and can label a "Confirm payment" button
 "Cancel". No server can adjudicate that, which is why `web_act` reports
 what it clicked instead of refusing on content grounds.
 
+### What `web_eval` leaves out of a value
+
+An inline result has small limits: 200 entries of a list or an object, 6
+levels of nesting, 256000 characters a string. What is past them is missing
+from the value, a marker stands in its place, and `cuts` counts it:
+
+| in `cuts` | is | marker in the value |
+|---|---|---|
+| `lists`, `missing_items` | lists that end early, and the items they lack | last item `{"__kind":"truncated","note":"100 more items"}` |
+| `objects`, `missing_keys` | objects that lack keys, and how many | key `"__truncated":"50 more keys"` |
+| `too_deep` | values nested past the limit; what they held is not known | `{"__kind":"truncated","note":"max depth 6"}` |
+| `strings`, `missing_chars` | strings that end early, and the characters they lack | `{"__kind":"string","text":…,"total_chars":…,"truncated":true}` |
+
+A lost entry counts as one, whatever it held. All of them are 0 when the
+value is whole. `truncated` keeps its meaning inline (the result was longer
+than `max_chars`, so `value` is absent), and `cut_strings` is `cuts.strings`.
+
+**`out_file` and `strict: true` give the whole value.** They have none of
+those limits: the value ends only at 14 MiB of JSON text (in a window of
+yours at just under 8) or 100 levels of nesting. A file that lacks anything
+has `truncated: true` and the counts in `cuts`, and is still valid JSON (or,
+for a string, its start). For more than that, write several files. Before
+2026-12-25 a file had the inline limits and said `truncated: false` for all
+but a cut string.
+
+`capabilities.web_eval` names the limits; `whole` is false when the running
+browser helper is older (capability `eval-whole`). It then cuts a file at the
+inline limits, and `truncated` and `cuts` say so all the same.
+
 ### Half a character in a page's text
 
 A JavaScript string may hold half of a surrogate pair: a site cut its text

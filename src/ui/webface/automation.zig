@@ -259,12 +259,12 @@ pub fn onReadIds(self: *WebFace, ev: proto.SemReadIdsResult, request: u32) void 
 }
 
 /// `max_str` is the caller's per-string serialization budget (0 =
-/// the page-side default); see `proto.SemEval`.
-pub fn autoEval(self: *WebFace, code: []const u8, want_await: bool, timeout_ms: u32, max_str: u32) ?u32 {
+/// the page-side default), or that of the whole text; see `proto.SemEval`.
+pub fn autoEval(self: *WebFace, code: []const u8, want_await: bool, timeout_ms: u32, max_str: u32, whole: bool) ?u32 {
     const token = self.autoBegin(.eval, false) orelse return null;
     self.postSemantic(token, proto.SemEval{
         .view = self.view,
-        .flags = if (want_await) proto.eval_flag_await else 0,
+        .flags = proto.evalFlags(want_await, whole),
         .timeout_ms = timeout_ms,
         .code = .{ .s = code },
         .max_str = max_str,

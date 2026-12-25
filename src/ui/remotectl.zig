@@ -1787,7 +1787,7 @@ fn webCmd(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList(u8), all
         if (eql(u8, op, "eval")) {
             const code = req.data orelse
                 return ipc_protocol.writeErr(out, allocator, .invalid_request, "eval needs data=<javascript>");
-            break :blk face.autoEval(code, req.await_promise, req.timeout_ms orelse 10_000, req.max_chars orelse 0);
+            break :blk face.autoEval(code, req.await_promise, req.timeout_ms orelse 10_000, req.max_chars orelse 0, req.whole);
         }
         return ipc_protocol.writeErr(out, allocator, .invalid_request, "unknown web-request op");
     };

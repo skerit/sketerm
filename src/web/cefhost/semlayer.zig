@@ -775,11 +775,11 @@ fn answerQuery(self: *Host, v: *View, p: *const Pending) void {
 }
 
 /// The per-string serialization budget to send the page, clamped.
+/// A whole value's is a budget in bytes, with a ceiling of its own.
 /// 0 stays 0: it means "the serializer's own default", which is
 /// what a client too old to ask for a budget gets.
-pub fn evalMaxStr(asked: u32) u32 {
-    if (asked == 0) return 0;
-    return @min(asked, proto.MAX_EVAL_STR);
+pub fn evalMaxStr(asked: u32, whole: bool) u32 {
+    return @min(asked, if (whole) proto.MAX_EVAL_WHOLE else proto.MAX_EVAL_STR);
 }
 
 /// Evaluate script in the page's main world and answer with the
@@ -806,7 +806,8 @@ pub fn semEval(self: *Host, req: proto.SemEval) !void {
     const code_copy = self.gpa.dupe(u8, req.code.s) catch return;
     const want_await = req.flags & proto.eval_flag_await != 0;
     const timeout: u32 = @min(req.timeout_ms, 120_000);
-    const max_str = evalMaxStr(req.max_str);
+    const whole = req.flags & proto.eval_flag_whole != 0;
+    const max_str = evalMaxStr(req.max_str, whole);
     const rid = self.pushPending(v, .{
         .req = nextReq(v),
         .kind = .eval,
@@ -814,17 +815,19 @@ pub fn semEval(self: *Host, req: proto.SemEval) !void {
         .eval_await = want_await,
         .eval_timeout_ms = timeout,
         .eval_max_str = max_str,
+        .eval_whole = whole,
     }) catch {
         self.gpa.free(code_copy);
         return;
     };
     var cmd: std.Io.Writer.Allocating = .init(self.gpa);
     defer cmd.deinit();
-    cmd.writer.print("{{\"op\":\"eval\",\"req\":{d},\"await\":{s},\"timeout\":{d},\"maxstr\":{d},\"code\":", .{
+    cmd.writer.print("{{\"op\":\"eval\",\"req\":{d},\"await\":{s},\"timeout\":{d},\"maxstr\":{d},\"whole\":{},\"code\":", .{
         rid,
         if (want_await) "true" else "false",
         timeout,
         max_str,
+        whole,
     }) catch return;
     jsonStr(&cmd.writer, req.code.s) catch return;
     cmd.writer.writeByte('}') catch return;
@@ -837,7 +840,7 @@ pub fn semEval(self: *Host, req: proto.SemEval) !void {
 /// single expression by construction; the `evalprobe` sent right
 /// behind it turns a parse failure (the command never arrives) into a
 /// clear answer instead of a 120s timeout.
-pub fn sendEvalSpliced(self: *Host, v: *View, rid: u32, code: []const u8, want_await: bool, timeout: u32, max_str: u32) void {
+pub fn sendEvalSpliced(self: *Host, v: *View, rid: u32, code: []const u8, want_await: bool, timeout: u32, max_str: u32, whole: bool) void {
     const b = v.browser orelse return;
     const gf = b.get_main_frame orelse return;
     const frame: *cef.cef_frame_t = gf(b) orelse return;
@@ -845,8 +848,8 @@ pub fn sendEvalSpliced(self: *Host, v: *View, rid: u32, code: []const u8, want_a
     var script: std.Io.Writer.Allocating = .init(self.gpa);
     defer script.deinit();
     script.writer.print(
-        "{{\"op\":\"eval\",\"req\":{d},\"await\":{s},\"timeout\":{d},\"maxstr\":{d},\"fn\":function(){{return(\n",
-        .{ rid, if (want_await) "true" else "false", timeout, max_str },
+        "{{\"op\":\"eval\",\"req\":{d},\"await\":{s},\"timeout\":{d},\"maxstr\":{d},\"whole\":{},\"fn\":function(){{return(\n",
+        .{ rid, if (want_await) "true" else "false", timeout, max_str, whole },
     ) catch return;
     script.writer.writeAll(code) catch return;
     script.writer.writeAll("\n)}}") catch return;
@@ -1030,11 +1033,11 @@ pub fn onScriptMessage(self: *Host, v: *View, json: []const u8) void {
             const code = again.arg;
             if (self.pushPending(v, again)) |_| {
                 p.arg = &.{}; // the re-queued copy owns the code now
-                self.sendEvalSpliced(v, again.req, code, again.eval_await, again.eval_timeout_ms, again.eval_max_str);
+                self.sendEvalSpliced(v, again.req, code, again.eval_await, again.eval_timeout_ms, again.eval_max_str, again.eval_whole);
                 return;
             } else |_| {}
         }
-        const rewritten = self.rewriteNodeRefs(v, e.value.json) catch null;
+        const rewritten = v.sem.rewriteNodeRefs(self.gpa, e.value.json) catch null;
         defer if (rewritten) |r| self.gpa.free(r);
         const body = rewritten orelse e.value.json;
         // An unframeable reply must not be DROPPED: `post` swallows
@@ -1410,60 +1413,6 @@ pub fn semPickOption(self: *Host, v: *View, sid: u32, guarded: bool, want: []u8,
     jsonStr(&cmd.writer, want) catch return;
     cmd.writer.writeByte('}') catch return;
     self.sendScript(v, cmd.written());
-}
-
-/// Replace the script's `{"__kind":"node","eid":N,...}` markers with
-/// PROTOCOL-facing `{"semantic_id":S,...}`, so an eval result that
-/// returned an element can be fed straight back into `sem_act`. An
-/// element the current tree does not hold answers null.
-pub fn rewriteNodeRefs(self: *Host, v: *View, json: []const u8) !?[]u8 {
-    if (std.mem.indexOf(u8, json, "\"__kind\":\"node\"") == null) return null;
-    const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, json, .{}) catch return null;
-    defer parsed.deinit();
-    var root = parsed.value;
-    try rewriteValue(v, parsed.arena.allocator(), &root);
-    var aw: std.Io.Writer.Allocating = .init(self.gpa);
-    errdefer aw.deinit();
-    try std.json.Stringify.value(root, .{}, &aw.writer);
-    return try aw.toOwnedSlice();
-}
-
-pub fn rewriteValue(v: *View, arena: std.mem.Allocator, node: *std.json.Value) !void {
-    switch (node.*) {
-        .array => |*arr| for (arr.items) |*item| try rewriteValue(v, arena, item),
-        .object => |*obj| {
-            const kind = obj.get("__kind");
-            const eid_v = obj.get("eid");
-            if (kind != null and kind.? == .string and std.mem.eql(u8, kind.?.string, "node") and
-                eid_v != null and eid_v.? == .integer)
-            {
-                const eid: u32 = if (eid_v.?.integer > 0) @intCast(eid_v.?.integer) else 0;
-                const sid = if (eid != 0) v.sem.sidFor(eid) else 0;
-                _ = obj.orderedRemove("__kind");
-                _ = obj.orderedRemove("eid");
-                try obj.put(arena, "semantic_id", if (sid != 0)
-                    std.json.Value{ .integer = @intCast(sid) }
-                else
-                    std.json.Value{ .null = {} });
-                if (sid == 0) try obj.put(
-                    arena,
-                    "note",
-                    .{ .string = "this element is not in the current snapshot; take a web_snapshot to act on it" },
-                );
-                // The row it sits in, so a caller can fall back to
-                // web_act within_text instead of an index when the
-                // page re-renders the element before the act.
-                if (sid != 0) if (v.sem.describeContext(sid)) |cx| {
-                    const ctx = try std.fmt.allocPrint(arena, "{s} \"{s}\"", .{ cx.role, cx.name });
-                    try obj.put(arena, "context", .{ .string = ctx });
-                };
-                return;
-            }
-            var it = obj.iterator();
-            while (it.next()) |entry| try rewriteValue(v, arena, entry.value_ptr);
-        },
-        else => {},
-    }
 }
 
 /// Set-value: a typeable field is TYPED into with real key events;

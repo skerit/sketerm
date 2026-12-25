@@ -441,6 +441,42 @@ pub const View = struct {
         return 0;
     }
 
+    /// Give each element in an eval result (`{"__kind":"node","eid":N,...}`,
+    /// `nodeRef` in semantic.js) the stable id `sem_act` takes, or null for one
+    /// the current tree does not hold; null when there is none. A quote inside
+    /// a JSON string is escaped, so the marker is never part of one, and a
+    /// result of megabytes needs no tree.
+    pub fn rewriteNodeRefs(self: *const View, gpa: std.mem.Allocator, json: []const u8) !?[]u8 {
+        const marker = "{\"__kind\":\"node\",\"eid\":";
+        var at = std.mem.indexOf(u8, json, marker) orelse return null;
+        var out: std.Io.Writer.Allocating = try .initCapacity(gpa, json.len + 256);
+        errdefer out.deinit();
+        const w = &out.writer;
+        var done: usize = 0;
+        while (true) {
+            const digits = at + marker.len;
+            const end = std.mem.indexOfNonePos(u8, json, digits, "0123456789") orelse json.len;
+            const eid = std.fmt.parseInt(u32, json[digits..end], 10) catch 0;
+            const sid = if (eid != 0) self.sidFor(eid) else 0;
+            try w.writeAll(json[done..at]);
+            if (sid != 0) {
+                try w.print("{{\"semantic_id\":{d}", .{sid});
+                // The row it sits in, so a caller can fall back to web_act
+                // within_text instead of an index when the page re-renders
+                // the element before the act.
+                if (self.describeContext(sid)) |cx| {
+                    const context = try std.fmt.allocPrint(gpa, "{s} \"{s}\"", .{ cx.role, cx.name });
+                    defer gpa.free(context);
+                    try w.print(",\"context\":{f}", .{std.json.fmt(context, .{})});
+                }
+            } else try w.writeAll("{\"semantic_id\":null,\"note\":\"this element is not in the current snapshot; take a web_snapshot to act on it\"");
+            done = end;
+            at = std.mem.indexOfPos(u8, json, end, marker) orelse break;
+        }
+        try w.writeAll(json[done..]);
+        return try out.toOwnedSlice();
+    }
+
     pub fn count(self: *const View) usize {
         return self.nodes.items.len;
     }
@@ -2495,6 +2531,24 @@ test "the form query lists every control with its value, states and row" {
     const bad = try v.query(5, "424242");
     defer gpa.free(bad);
     try std.testing.expect(std.mem.indexOf(u8, bad, "unknown id") != null);
+}
+
+test "an element in an eval result gets its stable id, its row and nothing else changed" {
+    const gpa = std.testing.allocator;
+    var v = View.init(gpa);
+    defer v.deinit();
+    const up = try applyConsume(&v, tree(3, "http://x/", &.{
+        .{ .id = 1, .role = "document", .name = "D" },
+        .{ .id = 2, .parent = 1, .role = "row", .name = "PC \"one\"" },
+        .{ .id = 5, .parent = 2, .role = "button", .name = "Edit" },
+    }), .auto);
+    gpa.free(up.text);
+    try std.testing.expect(try v.rewriteNodeRefs(gpa, "{\"value\":[1.50,\"{\\\"__kind\\\":\\\"node\\\",\\\"eid\\\":5}\"]}") == null);
+    const got = (try v.rewriteNodeRefs(gpa, "{\"value\":[1.50,{\"__kind\":\"node\",\"eid\":5,\"role\":\"button\",\"name\":\"Edit\"},{\"__kind\":\"node\",\"eid\":0,\"role\":\"text\",\"name\":\"\"},{\"__kind\":\"node\",\"node_type\":3}]}")).?;
+    defer gpa.free(got);
+    const want = try std.fmt.allocPrint(gpa, "{{\"value\":[1.50,{{\"semantic_id\":{d},\"context\":\"row \\\"PC \\\"one\\\"\\\"\",\"role\":\"button\",\"name\":\"Edit\"}},{{\"semantic_id\":null,\"note\":\"this element is not in the current snapshot; take a web_snapshot to act on it\",\"role\":\"text\",\"name\":\"\"}},{{\"__kind\":\"node\",\"node_type\":3}}]}}", .{v.sidFor(5)});
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, got);
 }
 
 test "the live tree remembers which walk it came from" {

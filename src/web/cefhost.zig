@@ -840,6 +840,8 @@ pub const Pending = struct {
     /// the code for the same reason the two above do — the CSP re-send
     /// must be byte-equivalent, budget included.
     eval_max_str: u32 = 0,
+    /// `proto.eval_flag_whole`: `eval_max_str` is then a budget in bytes.
+    eval_whole: bool = false,
     /// Nonzero: the action asked for motion replay, from this connection's pack.
     motion_conn: u32 = 0,
     /// A commit after replayed typing: the replay's duration, reported
@@ -4290,7 +4292,6 @@ pub const Host = struct {
     pub const semActAfterGuard = host_sem.semActAfterGuard;
     pub const onRect = host_sem.onRect;
     pub const onOptionRect = host_sem.onOptionRect;
-    pub const rewriteNodeRefs = host_sem.rewriteNodeRefs;
     pub const onSetValue = host_sem.onSetValue;
     pub const semCommitTyped = host_sem.semCommitTyped;
     pub const semPickOption = host_sem.semPickOption;
