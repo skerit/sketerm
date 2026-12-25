@@ -13,6 +13,7 @@ const c = @import("../../c.zig").c;
 const colkeys = @import("../../filebrowser/colkeys.zig");
 const colview = @import("colview.zig");
 const mediacols = @import("mediacols.zig");
+const opbatch = @import("opbatch.zig");
 const muxclient = @import("../../mux/client.zig");
 const mux_wire = @import("../../mux/wire.zig");
 const DrainHandle = @import("../../terminal.zig").DrainHandle;
@@ -580,6 +581,7 @@ pub fn hostDied(self: *BrowserView, hc: *HostConn) void {
         retry.destroy(self.allocator);
     }
     @import("ops.zig").abandonRenameRuns(self, hc);
+    opbatch.hostDied(self, hc);
     i = 0;
     while (i < self.pending_history.items.len) {
         const ph = self.pending_history.items[i];
@@ -1272,6 +1274,7 @@ fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{Mutati
     if (rep.req == 0) return false;
     // Retire even when undo, history or a batch consumes the reply below.
     const own_mutation = if (rep.more) hc.pending_mutations.contains(rep.req) else hc.pending_mutations.remove(rep.req);
+    const told = opbatch.reply(self, hc, rep);
 
     if (hc.tag_list_req != 0 and rep.req == hc.tag_list_req) {
         hc.tag_list_req = 0;
@@ -1584,7 +1587,7 @@ fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{Mutati
             if (row.retry != null) self.dropSupersededRetryRows(row);
             self.renderJobs();
         } else {
-            mutationFailed(self, "operation failed", rep.@"error");
+            if (!told) mutationFailed(self, "operation failed", rep.@"error");
             if (pj.kind == .compare_left or pj.kind == .compare_right) {
                 if (self.compare) |cmp| cmp.sideFailed(pj.kind == .compare_left);
             }
@@ -1649,7 +1652,7 @@ fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{Mutati
             pu.op.destroy(self.allocator);
         } else {
             pu.op.destroy(self.allocator);
-            mutationFailed(self, "operation failed", rep.@"error");
+            if (!told) mutationFailed(self, "operation failed", rep.@"error");
         }
         _ = self.pending_undo.orderedRemove(i);
         return false;
@@ -1714,7 +1717,7 @@ fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{Mutati
     }
     // Shared links broadcast every reply, including failures from other
     // views. An unmatched request alone is never evidence of a mutation.
-    if (own_mutation and !rep.ok) return error.MutationFailed;
+    if (own_mutation and !rep.ok and !told) return error.MutationFailed;
     return false;
 }
 
@@ -1753,9 +1756,12 @@ test "broadcast replies report a plain mutation failure only on the originating 
 }
 
 fn mutationFailed(self: *BrowserView, prefix: []const u8, reason: []const u8) void {
-    if (self.widgets_dead) return;
     var buf: [512]u8 = undefined;
-    const msg = std.fmt.bufPrint(&buf, "{s}: {s}", .{ prefix, errorPhrase(reason) }) catch prefix;
+    tell(self, std.fmt.bufPrint(&buf, "{s}: {s}", .{ prefix, errorPhrase(reason) }) catch prefix);
+}
+
+pub fn tell(self: *BrowserView, msg: []const u8) void {
+    if (self.widgets_dead) return;
     self.setStatus(msg);
     // Live listing counts can replace the status in the same socket drain.
     // Toasts have their own lifetime, independent of directory repaints.

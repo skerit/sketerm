@@ -25,6 +25,7 @@ const confirm = @import("../confirm.zig");
 const conflict = @import("conflict.zig");
 const dnd = @import("dnd.zig");
 const oproots = @import("oproots.zig");
+const opbatch = @import("opbatch.zig");
 const hostEq = @import("../../filebrowser/paths.zig").hostEq;
 const menuDone = @import("menu.zig").menuDone;
 const parseSpec = @import("../../filebrowser/paths.zig").parseSpec;
@@ -807,10 +808,12 @@ pub fn beginPaste(
         // Same-host admission has no client-side fsync and completed in
         // one short callback even for hundreds of files. Keep it
         // synchronous so every daemon request exists before return.
+        if (cut) opbatch.begin(self, .moved);
         while (run.next < run.items.items.len) {
             admitPasteItem(self, run, run.items.items[run.next]);
             run.next += 1;
         }
+        if (cut) opbatch.end(self);
         const complete = run.rejected == 0 and (run.admitted > 0 or run.conflicts > 0 or duplicated > 0);
         if (cut and clear_clipboard and complete) self.clipboard().clear();
         finishPasteRun(self, run);
@@ -1205,6 +1208,7 @@ fn pasteOneAdmittedOn(
                 if (undo) |op| op.destroy(self.allocator);
                 return false;
             }
+            opbatch.track(self, dst_hc, req, .moved, src);
             self.deferUndoMode(req, undo, opts.no_replace);
             return true;
         }
@@ -1607,7 +1611,7 @@ fn trashOne(self: *BrowserView, hc: *HostConn, path: []const u8) void {
     pj.* = .{
         .req = req,
         .hc = hc,
-        .label = self.allocator.dupe(u8, "move to trash") catch {
+        .label = std.fmt.allocPrint(self.allocator, "trash {s}", .{std.fs.path.basename(path)}) catch {
             self.allocator.destroy(pj);
             return;
         },
@@ -1618,9 +1622,10 @@ fn trashOne(self: *BrowserView, hc: *HostConn, path: []const u8) void {
         if (pj.undo_trash_orig) |o| self.allocator.free(o);
         self.allocator.free(pj.label);
         self.allocator.destroy(pj);
-        return;
+        return opbatch.refused(self, .trashed, path, "could not be asked");
     }
     self.pending_jobs.appendAssumeCapacity(pj);
+    opbatch.track(self, hc, req, .trashed, path);
 }
 
 pub fn onMenuTrash(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -1660,8 +1665,10 @@ pub fn trashSelection(self: *BrowserView) void {
 }
 
 fn trashPaths(self: *BrowserView, hc: *HostConn, targets: []const []u8) void {
-    for (targets) |p| trashOne(self, hc, p);
     if (targets.len > 1) self.setStatusFmt("moving {d} items to trash", .{targets.len});
+    opbatch.begin(self, .trashed);
+    defer opbatch.end(self);
+    for (targets) |p| trashOne(self, hc, p);
 }
 
 /// Pending permanent-delete confirmation: paths are owned copies —
@@ -1730,8 +1737,10 @@ pub fn confirmDeletePathsMode(self: *BrowserView, tab: *BTab, targets: []const [
     // Secure delete always confirms: it is unrecoverable by design.
     if (!secure) if (self.ownerWindow()) |win| {
         if (!win.config.files_confirm_delete) {
-            for (targets) |path| deleteOne(self, tab, path, pathIsDir(tab, path));
             if (targets.len > 1) self.setStatusFmt("deleting {d} items", .{targets.len});
+            opbatch.begin(self, .deleted);
+            defer opbatch.end(self);
+            for (targets) |path| deleteOne(self, tab, path, pathIsDir(tab, path));
             return;
         }
     };
@@ -1790,22 +1799,30 @@ pub fn confirmDeletePathsMode(self: *BrowserView, tab: *BTab, targets: []const [
 }
 
 fn secureDeleteOne(self: *BrowserView, tab: *BTab, path: []const u8, is_dir: bool) void {
-    if (is_dir) {
-        self.setStatusFmt("skipped folder {s} (secure delete is per-file)", .{std.fs.path.basename(path)});
-        return;
-    }
-    var lbl: [160]u8 = undefined;
+    if (is_dir) return opbatch.refused(self, .deleted, path, "a folder; secure delete takes files only");
+    var lbl: [300]u8 = undefined;
     const label = std.fmt.bufPrint(&lbl, "secure delete {s}", .{std.fs.path.basename(path)}) catch "secure delete";
-    self.startDaemonJob(tab.hc, "secure_delete", path, "", label);
+    deleteJob(self, tab.hc, "secure_delete", path, label);
+}
+
+fn deleteJob(self: *BrowserView, hc: *HostConn, comptime op: []const u8, path: []const u8, label: []const u8) void {
+    const before = self.pending_jobs.items.len;
+    self.startDaemonJob(hc, op, path, "", label);
+    if (self.pending_jobs.items.len == before) return opbatch.refused(self, .deleted, path, "could not be asked");
+    opbatch.track(self, hc, self.pending_jobs.items[before].req, .deleted, path);
 }
 
 fn deleteOne(self: *BrowserView, tab: *BTab, path: []const u8, is_dir: bool) void {
     if (is_dir) {
-        var lbl: [128]u8 = undefined;
+        var lbl: [300]u8 = undefined;
         const label = std.fmt.bufPrint(&lbl, "delete {s}", .{std.fs.path.basename(path)}) catch "delete";
-        self.startDaemonJob(tab.hc, "delete_tree", path, "", label);
+        deleteJob(self, tab.hc, "delete_tree", path, label);
     } else {
-        self.sendOp(tab.hc, .{ .req = self.nextReq(), .op = "delete", .path = path });
+        const req = self.nextReq();
+        if (self.sendOpOk(tab.hc, .{ .req = req, .op = "delete", .path = path }))
+            opbatch.track(self, tab.hc, req, .deleted, path)
+        else
+            opbatch.refused(self, .deleted, path, "could not be asked");
     }
 }
 
@@ -1815,12 +1832,12 @@ fn onDeleteChosen(user: ?*anyopaque, resp: []const u8) void {
     if (!std.mem.eql(u8, resp, "delete")) return;
     const self = req.view;
     if (self.widgets_dead) return;
-    if (req.secure) {
-        for (req.paths, req.dirs) |path, is_dir| secureDeleteOne(self, req.tab, path, is_dir);
-    } else {
-        for (req.paths, req.dirs) |path, is_dir| deleteOne(self, req.tab, path, is_dir);
-    }
     if (req.paths.len > 1) self.setStatusFmt("deleting {d} items", .{req.paths.len});
+    opbatch.begin(self, .deleted);
+    defer opbatch.end(self);
+    for (req.paths, req.dirs) |path, is_dir| {
+        if (req.secure) secureDeleteOne(self, req.tab, path, is_dir) else deleteOne(self, req.tab, path, is_dir);
+    }
 }
 
 pub const NewEntryKind = enum { directory, file };
@@ -1958,7 +1975,7 @@ pub fn noteRenameRunReply(self: *BrowserView, req: u32, ok: bool, err: []const u
             if (ok) {
                 self.queueSelectOnHost(run.hc, run.pairs.items[i][1], run.select_batch);
             } else if (run.first_error == null) {
-                run.first_error = self.allocator.dupe(u8, err) catch null;
+                run.first_error = std.fmt.allocPrint(self.allocator, "{s} ({s})", .{ std.fs.path.basename(run.pairs.items[i][0]), errorPhrase(err) }) catch null;
             }
             if (run.waiting() == 0) {
                 _ = self.rename_runs.orderedRemove(ri);
@@ -2217,6 +2234,7 @@ pub fn commitRename(self: *BrowserView, tab: *BTab, old: []const u8, name: []con
         if (undo) |op| op.destroy(self.allocator);
         return;
     }
+    opbatch.track(self, tab.hc, req, .renamed, old);
     self.deferUndoMode(req, undo, true);
 }
 

@@ -198,6 +198,8 @@ pub const BrowserView = struct {
     redo_stack: std.ArrayList(*UndoOp) = .empty,
     pending_undo: std.ArrayList(PendingUndo) = .empty,
     pending_history: std.ArrayList(PendingHistory) = .empty,
+    /// Which entries of a delete, move or trash were left behind.
+    op_batches: @import("opbatch.zig").State = .{},
     /// Batch renames (and their undo/redo) waiting for replies.
     rename_runs: std.ArrayList(*RenameRun) = .empty,
     next_history_batch: u64 = 1,
@@ -1572,6 +1574,7 @@ pub const BrowserView = struct {
         self.pending_undo.deinit(self.allocator);
         for (self.pending_history.items) |ph| ph.op.destroy(self.allocator);
         self.pending_history.deinit(self.allocator);
+        self.op_batches.deinit(self.allocator);
         for (self.rename_runs.items) |run| run.destroy(self.allocator);
         self.rename_runs.deinit(self.allocator);
         for (self.bookmarks.items) |b| self.allocator.free(b);

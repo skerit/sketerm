@@ -646,7 +646,8 @@ pub fn setStatus(self: *BrowserView, msg: []const u8) void {
 }
 
 pub fn setStatusFmt(self: *BrowserView, comptime fmt: []const u8, args: anytype) void {
-    var buf: [256]u8 = undefined;
+    // Two long names and a path: what does not fit would show the format.
+    var buf: [4096 + 1024]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, fmt, args) catch fmt;
     self.setStatus(msg);
 }

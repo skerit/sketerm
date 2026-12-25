@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("../../c.zig").c;
 const pathz = @import("../../util/pathz.zig");
+const fsserve = @import("../fsserve.zig");
 const disk_usage = @import("../disk_usage.zig");
 const fsjob = @import("../fsjob.zig");
 const Job = fsjob.Job;
@@ -26,7 +27,7 @@ pub fn runDeleteTree(job: *const Job) u8 {
         dirSizeWalk(job, spec.src, &bytes, &entries, false);
         progress.total = entries + 1; // + the root directory itself
         progress.entries_total = progress.total;
-        if (!deleteTreeDir(spec.src, &progress)) return job.emitErrno("delete");
+        if (!deleteTreeDir(spec.src, &progress)) return deleteFailed(job, &progress);
     } else {
         progress.entries_total = 1;
         progress.total = 1;
@@ -48,6 +49,18 @@ pub fn runDeleteTree(job: *const Job) u8 {
     return 0;
 }
 
+/// A tree of thousands failed at one entry: name that one.
+fn deleteFailed(job: *const Job, progress: *const Progress) u8 {
+    const why = fsserve.errnoName(@as(c_int, -1));
+    const at = progress.file[0..progress.file_len];
+    if (at.len == 0 or std.mem.eql(u8, at, job.spec.src)) {
+        var plain: [64]u8 = undefined;
+        return job.emitError(std.fmt.bufPrint(&plain, "delete: {s}", .{why}) catch "delete failed");
+    }
+    var buf: [320]u8 = undefined;
+    return job.emitError(std.fmt.bufPrint(&buf, "delete {s}: {s}", .{ std.fs.path.basename(at), why }) catch "delete failed");
+}
+
 /// Post-order removal. Progress counts ENTRIES (files + dirs), since
 /// byte totals mean nothing for deletion. Stack-recursive over path
 /// depth; the wide-directory retry is a LOOP, because as recursion it
@@ -62,7 +75,12 @@ pub fn deleteTreeDir(dir_path: []const u8, progress: *Progress) bool {
     var z: [4096]u8 = undefined;
     const dz = pathz.pathZ(&z, dir_path) catch return false;
     while (true) {
-        const dir = c.opendir(dz) orelse return false;
+        const dir = c.opendir(dz) orelse {
+            const why = std.c._errno().*;
+            progress.setFile(dir_path);
+            std.c._errno().* = why;
+            return false;
+        };
         // Collect names first: unlink-during-readdir is UB on some libcs.
         var names_buf: [64 * 1024]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&names_buf);
