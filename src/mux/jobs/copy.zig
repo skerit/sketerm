@@ -137,7 +137,7 @@ fn installStage(path: [:0]const u8, dst: []const u8, no_replace: bool, marked: ?
             .failed => return .{ .err = "install destination failed" },
         }
     } else if (c.rename(path, dp) != 0) return .{ .errno = "rename" };
-    if (marked) |owned| stages.unmark(dp, path, owned);
+    if (marked) |owned| stages.unmark(dp, path, .{ .dev = @intCast(owned.st_dev), .ino = @intCast(owned.st_ino) });
     if (!fsyncParent(dst)) return .{ .errno = "fsync destination parent" };
     return .ok;
 }
@@ -401,7 +401,7 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
     if (c.mkdir(stage, @intCast(src.st_mode & 0o7777 | 0o700)) != 0) return job.emitErrno("create copy stage");
     var owned: c.struct_stat = undefined;
     if (!statOf(stage, &owned, false)) return job.emitErrno("stat copy stage");
-    journal.recordTree(spec.dst, stage, &owned, old) catch {
+    journal.recordTree(spec.dst, stage, &owned) catch {
         _ = c.rmdir(stage);
         return job.emitError("cannot journal copy stage");
     };
@@ -413,25 +413,25 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
     var aside_buf: [4096]u8 = undefined;
     var replaced = stage;
     common.delayForTest("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS");
-    if (!unchanged(was, stampOf(job.allocator, spec.dst))) return giveUp(journal, stage, changedMeanwhile(job, "nothing was replaced"));
+    if (!unchanged(was, stampOf(job.allocator, spec.dst))) return giveUp(journal, stage, notReplaced(job, changed, "nothing was replaced"));
     common.delayForTest("SKETERM_FSJOB_PRE_SWAP_DELAY_MS");
     switch (platform.renameExchange(stage, dst)) {
         .ok => if (!unchanged(was, stampOf(job.allocator, stage))) {
-            if (platform.renameExchange(stage, dst) == .ok) return giveUp(journal, stage, changedMeanwhile(job, "nothing was replaced"));
+            if (platform.renameExchange(stage, dst) == .ok) return giveUp(journal, stage, notReplaced(job, changed, "nothing was replaced"));
             // Nobody may delete it now, whatever becomes of this job.
             journal.forgetTree();
-            var kept: Trashed = .{};
-            var name_buf: [200]u8 = undefined;
-            if (kept.put(stage, spec.dst) == null) return changedMeanwhile(job, "what was there is in the trash");
-            return changedMeanwhile(job, std.fmt.bufPrint(&name_buf, "what was there is beside it as {s}", .{std.fs.path.basename(stage)}) catch unreachable);
+            return stranded(job, journal, stage, changed);
         },
         .unsupported => {
             replaced = stages.asideOf(stage, &aside_buf) catch return giveUp(journal, stage, job.emitError("path too long"));
             if (c.rename(dst, replaced) != 0) return giveUp(journal, stage, job.emitErrno("move the old folder aside"));
-            if (c.rename(stage, dst) != 0) {
-                const failed = job.emitErrno("install the new folder");
-                _ = platform.renameNoReplace(replaced, dst);
-                return giveUp(journal, stage, failed);
+            const same = unchanged(was, stampOf(job.allocator, replaced));
+            if (!same or platform.renameNoReplace(stage, dst) != .ok) {
+                const why = if (same) "cannot get its new content" else changed;
+                dropTree(stage);
+                if (platform.renameNoReplace(replaced, dst) != .ok) return stranded(job, journal, replaced, why);
+                journal.forgetTree();
+                return notReplaced(job, why, "nothing was replaced");
             }
         },
         .cross_device, .failed => return giveUp(journal, stage, job.emitError("cannot swap in the new folder; the old one is untouched")),
@@ -454,9 +454,22 @@ fn giveUp(journal: Journal, stage: [:0]const u8, failed: u8) u8 {
     return failed;
 }
 
-fn changedMeanwhile(job: *const Job, outcome: []const u8) u8 {
-    var buf: [400]u8 = undefined;
-    return job.emitErrorKind("conflict", std.fmt.bufPrint(&buf, "{s} was changed during the copy; {s}", .{ std.fs.path.basename(job.spec.dst), outcome }) catch outcome);
+const changed = "was changed during the copy";
+
+fn notReplaced(job: *const Job, why: []const u8, outcome: []const u8) u8 {
+    var buf: [600]u8 = undefined;
+    return job.emitErrorKind("conflict", std.fmt.bufPrint(&buf, "{s} {s}; {s}", .{ std.fs.path.basename(job.spec.dst), why, outcome }) catch outcome);
+}
+
+/// The old folder is under the name `hidden` and cannot get its own back.
+fn stranded(job: *const Job, journal: Journal, hidden: [:0]const u8, why: []const u8) u8 {
+    var item: Trashed = .{};
+    if (item.put(hidden, job.spec.dst) == null) {
+        journal.forgetTree();
+        return notReplaced(job, why, "what was there is in the trash");
+    }
+    var buf: [200]u8 = undefined;
+    return notReplaced(job, why, std.fmt.bufPrint(&buf, "what was there is beside it as {s}", .{std.fs.path.basename(hidden)}) catch unreachable);
 }
 
 fn dropTree(path: [:0]const u8) void {
@@ -469,7 +482,7 @@ fn dropTree(path: [:0]const u8) void {
 /// Delete what a killed Replace of this job left behind.
 fn reclaimTree(journal: Journal) void {
     var buf: [4096]u8 = undefined;
-    dropTree((journal.leftoverTree(&buf) catch return) orelse return);
+    dropTree((journal.settleTree(&buf) catch return) orelse return);
     journal.forgetTree();
 }
 
@@ -500,14 +513,17 @@ const Stamp = [Sha256.digest_length]u8;
 
 fn stampTree(allocator: std.mem.Allocator, path: []const u8, total: *u64, files: *u64) ?Stamp {
     var hash = Sha256.init(.{});
-    if (!sizeTree(allocator, path, path.len, total, files, &hash)) return null;
+    if (!sizeTree(allocator, path, path.len, true, total, files, &hash)) return null;
     return hash.finalResult();
 }
 
+/// The same without the inode numbers inside the folder: a mounted computer
+/// may hand out new ones at any time, and nobody wrote anything then.
 fn stampOf(allocator: std.mem.Allocator, path: []const u8) ?Stamp {
     var total: u64 = 0;
     var files: u64 = 0;
-    return stampTree(allocator, path, &total, &files);
+    var hash = Sha256.init(.{});
+    return if (sizeTree(allocator, path, path.len, false, &total, &files, &hash)) hash.finalResult() else null;
 }
 
 fn unchanged(was: Stamp, is: ?Stamp) bool {
@@ -516,10 +532,10 @@ fn unchanged(was: Stamp, is: ?Stamp) bool {
 
 /// `root` is how much of the paths names the folder itself. That and its own
 /// ctime stay out of the stamp: a rename of the folder changes both.
-fn sizeTree(allocator: std.mem.Allocator, dir_path: []const u8, root: usize, total: *u64, files: *u64, hash: *Sha256) bool {
+fn sizeTree(allocator: std.mem.Allocator, dir_path: []const u8, root: usize, inodes: bool, total: *u64, files: *u64, hash: *Sha256) bool {
     var dir_st: c.struct_stat = undefined;
     if (!statOf(dir_path, &dir_st, false)) return false;
-    stampEntry(hash, dir_path[root..], "dir", 0, @intCast(dir_st.st_mode & 0o7777), fsserve.mtimeNs(&dir_st), if (dir_path.len == root) 0 else fsserve.ctimeNs(&dir_st), @intCast(dir_st.st_dev), @intCast(dir_st.st_ino), "");
+    stampEntry(hash, dir_path[root..], "dir", 0, @intCast(dir_st.st_mode & 0o7777), fsserve.mtimeNs(&dir_st), if (dir_path.len == root) 0 else fsserve.ctimeNs(&dir_st), @intCast(dir_st.st_dev), if (inodes or dir_path.len == root) @intCast(dir_st.st_ino) else 0, "");
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     for (fsserve.listWhole(arena_state.allocator(), dir_path) catch return false) |e| {
@@ -527,9 +543,9 @@ fn sizeTree(allocator: std.mem.Allocator, dir_path: []const u8, root: usize, tot
         var w = std.Io.Writer.fixed(&buf);
         w.print("{s}/{s}", .{ dir_path, e.name }) catch return false;
         const child = w.buffered();
-        stampEntry(hash, child[root..], e.kind, e.size, e.mode, e.mtime_ns, e.ctime_ns, e.dev, e.ino, e.target orelse "");
+        stampEntry(hash, child[root..], e.kind, e.size, e.mode, e.mtime_ns, e.ctime_ns, e.dev, if (inodes) e.ino else 0, e.target orelse "");
         if (std.mem.eql(u8, e.kind, "dir")) {
-            if (!sizeTree(allocator, child, root, total, files, hash)) return false;
+            if (!sizeTree(allocator, child, root, inodes, total, files, hash)) return false;
         } else if (std.mem.eql(u8, e.kind, "file")) {
             total.* = std.math.add(u64, total.*, e.size) catch return false;
             files.* = std.math.add(u64, files.*, 1) catch return false;
@@ -1206,14 +1222,32 @@ test "a Replace keeps the old folder until the new one is complete" {
     const stage = stages.fresh(old, &stage_buf) orelse return error.NoStage;
     try t.expect(c.mkdir(stage, 0o700) == 0);
     var made: c.struct_stat = undefined;
-    var was: c.struct_stat = undefined;
-    try t.expect(statOf(stage, &made, false) and statOf(old, &was, false));
-    try journal.recordTree(old, stage, &made, &was);
+    try t.expect(statOf(stage, &made, false));
+    try journal.recordTree(old, stage, &made);
     var aside_buf: [4096]u8 = undefined;
-    try t.expect(c.rename(old, try stages.asideOf(stage, &aside_buf)) == 0);
+    const aside = try stages.asideOf(stage, &aside_buf);
+    try t.expect(c.rename(old, aside) == 0);
     var left_buf: [4096]u8 = undefined;
-    try t.expectEqualStrings(stage, (try journal.leftoverTree(&left_buf)).?);
+    try t.expectEqualStrings(stage, (try journal.settleTree(&left_buf)).?);
     try t.expect(rig.has("old/a", "fits"));
+
+    // Somebody else has the name by then: the old folder is in the trash.
+    try t.expect(c.rename(old, aside) == 0);
+    try rig.dir("old");
+    try rig.put("old/theirs", "newer");
+    try t.expectEqualStrings(stage, (try journal.settleTree(&left_buf)).?);
+    try t.expect(rig.has("old/theirs", "newer") and rig.has("Trash/files/old.2/a", "fits"));
     reclaimTree(journal);
     try t.expectEqual(@as(usize, 0), try countStages(td.path()));
+
+    // The disk is away, or back with other numbers: the record waits.
+    made.st_dev += 1;
+    try journal.recordTree(rig.at(&bufs[1], "gone"), stage, &made);
+    try t.expectError(error.DiskAway, journal.settleTree(&left_buf));
+    try journal.cleanup();
+    try t.expect(journal.staged());
+    try t.expect(c.mkdir(stage, 0o700) == 0 and c.rename(old, try stages.asideOf(stage, &aside_buf)) == 0);
+    try t.expectEqual(@as(?[:0]const u8, null), try journal.settleTree(&left_buf));
+    try journal.cleanup();
+    try t.expect(rig.has("gone/theirs", "newer") and !journal.staged());
 }

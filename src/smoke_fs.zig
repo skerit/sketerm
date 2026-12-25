@@ -2185,6 +2185,8 @@ fn policyStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime tag
             if (clock.nowMs() - late_start > 40_000) fail("the replaced folder stayed under a hidden name");
             _ = c.usleep(5_000);
         }
+        var kept_buf: [4096]u8 = undefined;
+        expectText(std.fmt.bufPrint(&kept_buf, "{s}/Trash/files/tree/only-here.txt", .{std.mem.span(c.getenv("XDG_DATA_HOME"))}) catch unreachable, "KEEP", "the folder replaced by a killed job is not in the trash");
     }
     resetMergeDest(&fs, dir);
     {
@@ -2194,7 +2196,7 @@ fn policyStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime tag
         if (exists(dst_only)) fail("replace kept a destination-only file");
         expectText(dst_leaf, "LEAF", "replace did not recurse");
         var tb: [4096]u8 = undefined;
-        expectText(std.fmt.bufPrint(&tb, "{s}/Trash/files/tree/only-here.txt", .{std.mem.span(c.getenv("XDG_DATA_HOME"))}) catch unreachable, "KEEP", "the replaced folder is not in the trash");
+        expectText(std.fmt.bufPrint(&tb, "{s}/Trash/files/tree.1/only-here.txt", .{std.mem.span(c.getenv("XDG_DATA_HOME"))}) catch unreachable, "KEEP", "the replaced folder is not in the trash");
     }
 
     // ── delete_tree: pre-counted entries and named files ────────

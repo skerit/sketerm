@@ -734,8 +734,9 @@ fn hasStages(self: *Daemon, job: *const FsJob) bool {
     return job.op == .copy and !job.ephemeral and (CopyJournal{ .dir = self.fs_job_dir, .id = job.id }).staged();
 }
 
-/// A killed Replace leaves a whole folder behind (`Journal.leftoverTree`).
-/// That is too much to delete in the poll loop, so a job of its own does it.
+/// A killed Replace leaves a whole folder behind (`Journal.settleTree`). That
+/// is too much to delete in the poll loop, so a job of its own does it. What
+/// cannot be settled now is tried again by the next daemon.
 pub fn sweepCopyTrees(self: *Daemon) void {
     var i: usize = 0;
     while (i < self.fs_jobs.items.len) : (i += 1) {
@@ -750,8 +751,8 @@ pub fn sweepCopyTrees(self: *Daemon) void {
         defer if (guard) |held| held.release();
         job.sweep_tree = false;
         var buf: [4096]u8 = undefined;
-        const left = journal.leftoverTree(&buf) catch |err| {
-            log.warn("fs job {d}: cannot settle its replaced folder ({s})", .{ job.id, @errorName(err) });
+        const left = journal.settleTree(&buf) catch |err| {
+            log.warn("fs job {d}: the folder it was to replace is still beside {s} ({s})", .{ job.id, job.dst, @errorName(err) });
             continue;
         } orelse {
             journal.dropEmpty();
@@ -773,6 +774,8 @@ pub fn deleteFsJobJournal(self: *Daemon, id: u64) void {
         log.warn("fs job {d}: retaining journal after stage cleanup failure ({s})", .{ id, @errorName(err) });
         return;
     };
+    // The record of a folder that is still to be settled needs its job.
+    if (journal.staged()) return guard.release();
     var path_buf: [4096:0]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/{d}.json", .{ self.fs_job_dir, id }, 0) catch {
         guard.release();

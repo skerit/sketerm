@@ -5,6 +5,7 @@ const c = @import("../../c.zig").c;
 const platform = @import("../../util/platform.zig");
 const atomicwrite = @import("../../util/atomicwrite.zig");
 const fsjournal = @import("../fsjournal.zig");
+const Trashed = @import("trash.zig").Trashed;
 const marker = "user.sketerm.copy-owner";
 const tree_receipt = "tree";
 const max_record = 32 * 1024;
@@ -53,9 +54,9 @@ pub const Journal = struct {
         _ = c.rename(old.directory(&from_buf) catch return, self.directory(&to_buf) catch return);
     }
 
-    /// Name the folder a Replace builds beside `dst`, and what stands there
-    /// now: the two swap names, so either may be found under the stage's.
-    pub fn recordTree(self: Journal, dst: []const u8, stage: [:0]const u8, st: *const c.struct_stat, old: *const c.struct_stat) !void {
+    /// Name the folder a Replace builds beside `dst`. The two swap names once
+    /// it is whole, so the old one may be found under the stage's.
+    pub fn recordTree(self: Journal, dst: []const u8, stage: [:0]const u8, st: *const c.struct_stat) !void {
         if (!self.enabled()) return;
         var buf: [4096]u8 = undefined;
         try self.write(try self.treePath(&buf), .{
@@ -63,7 +64,6 @@ pub const Journal = struct {
             .nonce = stage[stage.len - 32 ..],
             .dev = @intCast(st.st_dev),
             .ino = @intCast(st.st_ino),
-            .old_ino = @intCast(old.st_ino),
         });
     }
 
@@ -72,33 +72,49 @@ pub const Journal = struct {
         if (self.enabled()) removeReceipt(self.treePath(&buf) catch return) catch {};
     }
 
-    /// The folder a killed Replace left beside its destination: the half-built
-    /// new one, or the old one after the swap. Nobody needs either, but it can
-    /// be large, so deleting it is the caller's. An old folder that lost its
-    /// name gets it back here first. Caller holds the job control lock.
-    pub fn leftoverTree(self: Journal, out: []u8) !?[:0]const u8 {
+    /// Settle what a killed Replace left beside its destination: an old folder
+    /// that lost its name gets it back, or goes to the trash once another has
+    /// it. A half-built new one is returned, for the caller to delete since it
+    /// can be large; an old one only where there is no trash and the new one
+    /// stands in its place. The record stays until nothing of this is left,
+    /// also while the disk is away. Caller holds the job control lock.
+    ///
+    /// The names hold 128 random bits, so what has one is from this Replace,
+    /// also when its disk was mounted again and counts its files anew.
+    pub fn settleTree(self: Journal, out: []u8) !?[:0]const u8 {
         if (!self.enabled()) return null;
         var buf: [4096]u8 = undefined;
         const p = try self.treePath(&buf);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const receipt = try readReceipt(p, arena.allocator()) orelse return null;
-        var st: c.struct_stat = undefined;
-        var aside_buf: [4096]u8 = undefined;
-        const aside = try asideOf(try sibling(receipt.dst, receipt.nonce, out), &aside_buf);
-        if (c.lstat(aside, &st) == 0 and st.st_dev == receipt.dev and st.st_ino == receipt.old_ino) {
-            const dst = try arena.allocator().dupeSentinel(u8, receipt.dst, 0);
-            switch (platform.renameNoReplace(aside, dst)) {
-                .ok => {},
-                .exists => return try std.fmt.bufPrintSentinel(out, "{s}", .{aside}, 0),
-                else => return error.RestoreFolder,
-            }
-        }
+        const dst = try arena.allocator().dupeSentinel(u8, receipt.dst, 0);
         const stage = try sibling(receipt.dst, receipt.nonce, out);
-        if (c.lstat(stage, &st) == 0 and st.st_dev == receipt.dev and
-            (st.st_ino == receipt.ino or st.st_ino == receipt.old_ino)) return stage;
+        var aside_buf: [4096]u8 = undefined;
+        const aside = try asideOf(stage, &aside_buf);
+        if (try numbersOf(aside) != null) switch (platform.renameNoReplace(aside, dst)) {
+            .ok => {},
+            .exists => if (!trashed(aside, dst)) {
+                if (!receipt.made(try numbersOf(dst))) return error.OldFolderKept;
+                return try std.fmt.bufPrintSentinel(out, "{s}", .{aside}, 0);
+            },
+            else => return error.OldFolderKept,
+        };
+        if (try numbersOf(stage)) |numbers| {
+            if (receipt.made(numbers)) return stage;
+            if (!trashed(stage, dst)) return if (receipt.made(try numbersOf(dst))) stage else error.OldFolderKept;
+        }
+        if (try numbersOf(dst) == null) {
+            const parent = try numbersOf(try arena.allocator().dupeSentinel(u8, std.fs.path.dirname(dst) orelse ".", 0));
+            if (parent == null or parent.?.dev != receipt.dev) return error.DiskAway;
+        }
         try removeReceipt(p);
         return null;
+    }
+
+    fn trashed(path_now: [:0]const u8, original: []const u8) bool {
+        var item: Trashed = .{};
+        return item.put(path_now, original) == null;
     }
 
     /// Whether what a killed attempt made is at `dst` already. Then it was
@@ -115,11 +131,10 @@ pub const Journal = struct {
             } catch continue;
             const receipt = (readReceipt(p, arena.allocator()) catch continue) orelse continue;
             if (!std.mem.eql(u8, receipt.dst, dst)) continue;
-            var st: c.struct_stat = undefined;
             var stage_buf: [4096]u8 = undefined;
             const z = arena.allocator().dupeSentinel(u8, dst, 0) catch continue;
-            if (c.lstat(z, &st) != 0 or st.st_dev != receipt.dev or st.st_ino != receipt.ino) continue;
-            if (what == .file) unmark(z, sibling(dst, receipt.nonce, &stage_buf) catch continue, &st);
+            if (!receipt.made(numbersOf(z) catch continue)) continue;
+            if (what == .file) unmark(z, sibling(dst, receipt.nonce, &stage_buf) catch continue, .{ .dev = receipt.dev, .ino = receipt.ino });
             return true;
         }
         return false;
@@ -169,8 +184,9 @@ pub const Journal = struct {
         while (c.readdir(dir)) |entry| {
             const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry.*.d_name)));
             if (std.mem.eql(u8, name, tree_receipt)) {
+                // What it names outlives this job, and so does the record then.
                 var tree_buf: [4096]u8 = undefined;
-                _ = try self.leftoverTree(&tree_buf);
+                _ = self.settleTree(&tree_buf) catch null;
                 continue;
             }
             const link = std.mem.eql(u8, name, "link");
@@ -256,14 +272,30 @@ fn readReceipt(p: [:0]const u8, arena: std.mem.Allocator) !?Receipt {
     return receipt;
 }
 
+/// What tells one file or folder from another while its disk stays mounted.
+pub const Numbers = struct { dev: u64, ino: u64 };
+
+/// Null when nothing is there; what cannot be looked at is an error.
+fn numbersOf(p: [*:0]const u8) !?Numbers {
+    var st: c.struct_stat = undefined;
+    const rc = c.lstat(p, &st);
+    if (rc == 0) return .{ .dev = @intCast(st.st_dev), .ino = @intCast(st.st_ino) };
+    return switch (std.posix.errno(rc)) {
+        .NOENT, .NOTDIR => null,
+        else => error.StatStage,
+    };
+}
+
 const Receipt = struct {
     dst: []const u8,
     nonce: []const u8,
     dev: u64,
     ino: u64,
     marked: bool = false,
-    /// Replace: what stood at `dst` when the stage was made.
-    old_ino: u64 = 0,
+
+    fn made(self: Receipt, numbers: ?Numbers) bool {
+        return std.meta.eql(numbers, Numbers{ .dev = self.dev, .ino = self.ino });
+    }
 
     fn owns(self: Receipt, path: [:0]const u8, st: *const c.struct_stat, link: bool) bool {
         const kind: c_uint = if (link) c.S_IFLNK else c.S_IFREG;
@@ -295,10 +327,9 @@ pub fn fresh(dst: []const u8, buf: []u8) ?[:0]const u8 {
 }
 
 /// Keep the ownership marker until rename so SIGKILL never strands a full stage.
-pub fn unmark(dst: [*:0]const u8, stage: [:0]const u8, owned: *const c.struct_stat) void {
-    var st: c.struct_stat = undefined;
+pub fn unmark(dst: [*:0]const u8, stage: [:0]const u8, owned: Numbers) void {
     var value: [32]u8 = undefined;
-    if (c.lstat(dst, &st) == 0 and st.st_dev == owned.st_dev and st.st_ino == owned.st_ino and
+    if (std.meta.eql(numbersOf(dst) catch null, owned) and
         platform.lgetxattr(dst, marker, &value) == value.len and std.mem.eql(u8, &value, stage[stage.len - 32 ..]))
         platform.lremovexattr(dst, marker);
 }
