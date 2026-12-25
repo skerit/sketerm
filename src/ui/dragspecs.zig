@@ -65,15 +65,21 @@ pub const Iter = struct {
 };
 
 /// The plain-text flavor of the same drag (`dragout.appendQuotedSpecs`),
-/// NUL-terminated; what terminal panes and text drops have always got.
-pub fn quotedText(allocator: std.mem.Allocator, value: [*c]const c.GValue) ![:0]u8 {
+/// NUL-terminated; what terminal panes and text drops have always got. With
+/// `to_shell` a name that is no text is written so that a shell gets its bytes.
+pub fn quotedText(allocator: std.mem.Allocator, value: [*c]const c.GValue, to_shell: bool) ![:0]u8 {
     var specs: std.ArrayList([]const u8) = .empty;
     defer specs.deinit(allocator);
     var it = Iter.init(value);
     while (it.next()) |rec| try specs.append(allocator, rec.spec);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try dragout.appendQuotedSpecs(&out, allocator, specs.items);
+    if (to_shell) {
+        for (specs.items, 0..) |spec, i| {
+            if (i > 0) try out.append(allocator, ' ');
+            try @import("../filebrowser/shellverb.zig").appendNames(&out, allocator, &.{spec});
+        }
+    } else try dragout.appendQuotedSpecs(&out, allocator, specs.items);
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 

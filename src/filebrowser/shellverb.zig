@@ -10,7 +10,9 @@
 //! top), which would receive the keys as commands of its own.
 
 const std = @import("std");
+const c = @import("../c.zig").c;
 const shellquote = @import("../util/shellquote.zig");
+const rawname = @import("../util/rawname.zig");
 
 pub const Verdict = enum {
     ok,
@@ -46,12 +48,40 @@ pub fn verdict(live: bool, shell_host: ?[]const u8, tab_host: ?[]const u8, alt_s
 /// the prompt is cleared instead of being prefixed to our command.
 pub const KILL_LINE = "\x15";
 
+/// `names` with a space between them as ONE quoted word: the bytes the files have, whatever text form a window holds.
+/// Bytes that are no text cannot be typed (a terminal line is UTF-8 to the shell's editor), and `$'\xe9'` is not known
+/// to fish, so `printf` writes them: `"$(printf 'caf\351')"` is the same in every shell.
+pub fn appendNames(out: *std.ArrayList(u8), allocator: std.mem.Allocator, names: []const []const u8) !void {
+    const joined = try std.mem.join(allocator, " ", names);
+    defer allocator.free(joined);
+    if (!rawname.isMarked(joined)) return shellquote.appendAlwaysQuoted(out, allocator, joined);
+    const bytes = try rawname.toBytes(allocator, joined);
+    defer allocator.free(bytes);
+    // The substitution drops line ends at its end: another name.
+    if (bytes[bytes.len - 1] == '\n') return error.NoShellForm;
+    try out.appendSlice(allocator, "\"$(printf '");
+    var rest: []const u8 = bytes;
+    while (rest.len > 0) {
+        const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch 0;
+        const text = n > 0 and n <= rest.len and std.unicode.utf8ValidateSlice(rest[0..n]);
+        if (text and rest[0] == '%') {
+            try out.appendSlice(allocator, "%%");
+        } else if (text and rest[0] >= ' ' and rest[0] != '\'' and rest[0] != '\\' and rest[0] != 0x7f) {
+            try out.appendSlice(allocator, rest[0..n]);
+        } else {
+            try out.print(allocator, "\\{o:0>3}", .{rest[0]});
+        }
+        rest = rest[if (text) n else 1..];
+    }
+    try out.appendSlice(allocator, "')\"");
+}
+
 /// `cd '<dir>'`.
 pub fn cdLine(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, KILL_LINE ++ "cd ");
-    try shellquote.appendAlwaysQuoted(&out, allocator, dir);
+    try appendNames(&out, allocator, &.{dir});
     try out.append(allocator, '\n');
     return out.toOwnedSlice(allocator);
 }
@@ -62,13 +92,10 @@ pub fn exportLine(allocator: std.mem.Allocator, paths: []const []const u8) ![]u8
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, KILL_LINE ++ "SK_SEL=");
-    try shellquote.appendAlwaysQuoted(&out, allocator, if (paths.len > 0) paths[0] else "");
-    try out.appendSlice(allocator, "; SK_SEL_ALL='");
-    for (paths, 0..) |p, i| {
-        if (i > 0) try out.append(allocator, ' ');
-        try shellquote.appendQuotedBody(&out, allocator, p);
-    }
-    try out.appendSlice(allocator, "'\n");
+    try appendNames(&out, allocator, if (paths.len > 0) paths[0..1] else &.{});
+    try out.appendSlice(allocator, "; SK_SEL_ALL=");
+    try appendNames(&out, allocator, paths);
+    try out.append(allocator, '\n');
     return out.toOwnedSlice(allocator);
 }
 
@@ -107,4 +134,28 @@ test "typed lines clear the prompt and quote every path" {
     const ed = try editorLine(a, "/t/l.txt", "/t/l.done");
     defer a.free(ed);
     try tst.expectEqualStrings("\x15\"${EDITOR:-vi}\" '/t/l.txt' && touch '/t/l.done'\n", ed);
+}
+
+test "a name that is no text reaches the program as the bytes it has" {
+    const a = tst.allocator;
+    const name = "/d/it's 5%\\ caf\xe9 \u{e9}\n.txt";
+    const text = try rawname.toText(a, name);
+    defer a.free(text);
+    const cd = try cdLine(a, text);
+    defer a.free(cd);
+    try tst.expectEqualStrings("\x15cd \"$(printf '/d/it\\047s 5%%\\134 caf\\351 \u{e9}\\012.txt')\"\n", cd);
+    // What a shell makes of it.
+    const ex = try exportLine(a, &.{ text, "/b" });
+    defer a.free(ex);
+    const script = try std.fmt.allocPrintSentinel(a, "{s}printf %s \"$SK_SEL_ALL\"", .{ex[1..]}, 0);
+    defer a.free(script);
+    const f = c.popen(script.ptr, "r") orelse return error.SkipZigTest;
+    var got: [128]u8 = undefined;
+    const n = c.fread(&got, 1, got.len, f);
+    _ = c.pclose(f);
+    try tst.expectEqualStrings(name ++ " /b", got[0..n]);
+
+    const bad = try rawname.toText(a, "\xe9\n");
+    defer a.free(bad);
+    try tst.expectError(error.NoShellForm, cdLine(a, bad));
 }

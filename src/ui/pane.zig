@@ -2341,7 +2341,7 @@ fn onFileDrop(_: *c.GtkDropTarget, value: [*c]const c.GValue, _: f64, _: f64, us
     // carries; listing the specs type first only keeps GTK from
     // preferring the file list (and fetching remote entries for it).
     if (dragspecs.holds(value)) {
-        const txt = dragspecs.quotedText(self.allocator, value) catch return 0;
+        const txt = dragspecs.quotedText(self.allocator, value, true) catch return 0;
         defer self.allocator.free(txt);
         if (txt.len == 0) return 0;
         clipboard.pasteText(self.terminal, txt);

@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const dragout = @import("dragout.zig");
+const rawname = @import("../util/rawname.zig");
 const parseSpec = @import("paths.zig").parseSpec;
 
 pub const GNOME = "x-special/gnome-copied-files";
@@ -143,13 +144,15 @@ pub fn parseExternal(allocator: std.mem.Allocator, data: []const u8, gnome: bool
                 std.mem.indexOfScalar(u8, "-._~!$&'()*+,;=:@/", byte) == null)
                 return error.InvalidClipboard;
         }
-        const path = try allocator.alloc(u8, decoded_len);
+        const bytes = try allocator.alloc(u8, decoded_len);
+        defer allocator.free(bytes);
+        _ = std.Uri.percentDecodeBackwards(bytes, encoded);
+        if (std.mem.indexOfScalar(u8, bytes, 0) != null or std.mem.startsWith(u8, bytes, "//")) return error.InvalidClipboard;
+        // From here on a name is text, as everywhere in a window.
+        const path = try rawname.toText(allocator, bytes);
         // Ownership transfers only after append; duplicates are freed here.
         var retained = false;
         defer if (!retained) allocator.free(path);
-        _ = std.Uri.percentDecodeBackwards(path, encoded);
-        if (std.mem.indexOfScalar(u8, path, 0) != null or !std.unicode.utf8ValidateSlice(path) or
-            std.mem.startsWith(u8, path, "//")) return error.InvalidClipboard;
         var segments = std.mem.splitScalar(u8, path, '/');
         var has_name = false;
         while (segments.next()) |segment| {
@@ -343,15 +346,14 @@ test "external invalid URI anywhere refuses the whole import" {
         "file:///tmp/truncated%",         "file:///tmp/truncated%2",                 "file:///tmp/bad%GG",
         "file:///tmp/bad%+1",             "file:///tmp/bad%-1",                      "file:///tmp/raw space",
         "file:///tmp/raw\tcontrol",       "file:///tmp/raw\rcontrol",                "file:///tmp/raw\\backslash",
-        "file:///tmp/bad%FF",             "file:///tmp/bad\xff",                     "file:///tmp/overlong%C0%AF",
-        "file:///tmp/surrogate%ED%A0%80", "/tmp/file",                               "relative",
-        "file:relative",                  "file:%2Ftmp/file",                        "file:",
-        "file://localhost",               "file:///",                                "file:/",
-        "file://localhost/",              "file:////",                               "file:///%2F",
-        "file:////remote/share",          "file:///%2Fremote/share",                 "file:///tmp/./file",
-        "file:///tmp/../file",            "file:///tmp/.",                           "file:///tmp/..",
-        "file:///%2e/file",               "file:///tmp/.%2E/file",                   "file:///tmp%2f..%2ffile",
-        "file:///tmp/%2E%2e",             "file:///tmp/%2e%2fmore",
+        "/tmp/file",                      "relative",                                "file:relative",
+        "file:%2Ftmp/file",               "file:",                                   "file://localhost",
+        "file:///",                       "file:/",                                  "file://localhost/",
+        "file:////",                      "file:///%2F",                             "file:////remote/share",
+        "file:///%2Fremote/share",        "file:///tmp/./file",                      "file:///tmp/../file",
+        "file:///tmp/.",                  "file:///tmp/..",                          "file:///%2e/file",
+        "file:///tmp/.%2E/file",          "file:///tmp%2f..%2ffile",                 "file:///tmp/%2E%2e",
+        "file:///tmp/%2e%2fmore",
     };
     for (invalid) |bad| {
         for ([_]bool{ false, true }) |gnome| {
@@ -363,6 +365,21 @@ test "external invalid URI anywhere refuses the whole import" {
         }
     }
     try t.expectError(error.InvalidClipboard, parseExternal(t.allocator, "# nul\x00comment\nfile:///one", false));
+}
+
+test "a name that is no text comes in with the others, each as itself" {
+    const t = std.testing;
+    // The third has the characters of a marked name in it.
+    var board = try parseExternal(t.allocator, "file:///a/caf%E9\r\nfile:///a/plain\r\nfile:///a/caf%EF%BF%BD%F3%A0%85%A9\r\n", false);
+    defer board.deinit();
+    try t.expectEqual(@as(usize, 3), board.items().len);
+    for (board.items(), [_][]const u8{ "/a/caf\xe9", "/a/plain", "/a/caf\u{FFFD}\u{E0169}" }) |path, want| {
+        const bytes = try rawname.toBytes(t.allocator, path);
+        defer t.allocator.free(bytes);
+        try t.expectEqualStrings(want, bytes);
+        try t.expect(std.unicode.utf8ValidateSlice(path));
+    }
+    try t.expect(!std.mem.eql(u8, board.items()[0], board.items()[2]));
 }
 
 test "external payload and record limits are inclusive and precede deduplication" {

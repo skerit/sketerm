@@ -2003,7 +2003,7 @@ pub const AppHost = struct {
         const p = win.mapXY(x, y);
         host.stampNow();
         if (dragspecs.holds(v)) {
-            const txt = dragspecs.quotedText(host.allocator, v) catch return 0;
+            const txt = dragspecs.quotedText(host.allocator, v, false) catch return 0;
             defer host.allocator.free(txt);
             host.hostDropIntent(win.surface, p[0], p[1], "text/plain;charset=utf-8", txt);
             host.flushHost();

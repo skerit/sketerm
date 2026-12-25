@@ -1356,7 +1356,10 @@ pub fn onMenuExportSel(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
         (&[_][]const u8{pp})[0..]
     else
         return menuDone(ctx);
-    const line = shellverb.exportLine(self.allocator, paths) catch return menuDone(ctx);
+    const line = shellverb.exportLine(self.allocator, paths) catch {
+        self.setStatus("a selected name cannot be typed into a shell");
+        return menuDone(ctx);
+    };
     defer self.allocator.free(line);
     if (typeIntoShell(self, tab, line))
         self.setStatusFmt("exported {d} path(s) as $SK_SEL / $SK_SEL_ALL", .{paths.len});
@@ -3543,6 +3546,7 @@ test "external paste reads real GNOME and URI providers and refuses malformed pa
         .{ .mime = clipboard.GNOME, .data = "copy\nfile:///source/one%20file", .status = refusal },
         .{ .mime = clipboard.GNOME, .data = "cut\nfile:///source/one", .status = refusal },
         .{ .mime = clipboard.URI, .data = "# comment\r\nfile:///source/one\r\n", .status = refusal },
+        .{ .mime = clipboard.URI, .data = "file:///source/one\r\nfile:///source/na%EFve.txt\r\n", .status = refusal },
         .{ .mime = clipboard.GNOME, .data = "move\nfile:///source/one", .status = "clipboard must contain valid local file URIs; paste canceled" },
         .{ .mime = clipboard.URI, .data = "file:///source/one\nhttps://example.invalid/two", .status = "clipboard must contain valid local file URIs; paste canceled" },
     }) |case| {
