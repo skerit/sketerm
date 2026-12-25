@@ -974,347 +974,103 @@ fn testZlibBase64(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     return testBase64(allocator, writer.buffered());
 }
 
-test "manager handles single-chunk RGBA transmit_and_place" {
-    var mgr = Manager.init(std.testing.allocator);
-    defer mgr.deinit();
-
-    // Build a 2×2 RGBA payload base64-encoded.
-    var rgba: [16]u8 = undefined;
-    @memset(&rgba, 0xAA);
-    var b64_buf: [32]u8 = undefined;
-    const enc = std.base64.standard.Encoder;
-    const b64 = enc.encode(&b64_buf, &rgba);
-
-    const cmd = kitty.Command{
-        .action = .transmit_and_place,
-        .image_id = 7,
-        .format = 32,
-        .width = 2,
-        .height = 2,
-        .more = 0,
-        .payload = b64,
-    };
-    const out = mgr.ingest(cmd);
-    try std.testing.expectEqual(@as(u32, 7), out.image_id);
-    const stored = mgr.get(7).?;
-    try std.testing.expectEqual(@as(u32, 2), stored.width);
-    try std.testing.expectEqual(@as(u32, 2), stored.height);
-    try std.testing.expectEqual(@as(usize, 16), stored.rgba.len);
+/// One command as a program writes it, `data` in base64 behind the keys
+/// (and deflated first, when they say so with o=z).
+fn send(mgr: *Manager, keys: []const u8, data: []const u8) !Manager.Outcome {
+    const a = std.testing.allocator;
+    const deflate = std.mem.indexOf(u8, keys, "o=z") != null;
+    const payload = if (deflate) try testZlibBase64(a, data) else try testBase64(a, data);
+    defer a.free(payload);
+    var cmd = try kitty.parse(keys);
+    cmd.payload = payload;
+    return mgr.ingest(cmd);
 }
 
-test "manager accumulates multi-chunk PNG" {
-    var mgr = Manager.init(std.testing.allocator);
-    defer mgr.deinit();
-
-    // Tiny 1×1 red PNG (89 50 4E 47 ...). Smallest possible PNG.
-    const tiny_png = [_]u8{
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
-        0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
-        0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
-        0x00, 0x00, 0x03, 0x00, 0x01, 0x5A, 0xD2, 0x18,
-        0xF8, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
-        0x44, 0xAE, 0x42, 0x60, 0x82,
-    };
-    var b64_buf: [256]u8 = undefined;
-    const enc = std.base64.standard.Encoder;
-    const b64 = enc.encode(&b64_buf, &tiny_png);
-    // Split base64 in two roughly even halves.
-    const mid = b64.len / 2;
-
-    const c1 = kitty.Command{
-        .action = .transmit_and_place,
-        .image_id = 9,
-        .format = 100,
-        .more = 1,
-        .payload = b64[0..mid],
-    };
-    const c2 = kitty.Command{
-        .action = .transmit_and_place,
-        .image_id = 9,
-        .more = 0,
-        .payload = b64[mid..],
-    };
-    const out1 = mgr.ingest(c1);
-    try std.testing.expectEqual(@as(@TypeOf(out1.action), .none), out1.action);
-    const out2 = mgr.ingest(c2);
-    try std.testing.expectEqual(@as(u32, 9), out2.image_id);
-    const stored = mgr.get(9) orelse {
-        try std.testing.expect(false);
-        return;
-    };
-    try std.testing.expectEqual(@as(u32, 1), stored.width);
-    try std.testing.expectEqual(@as(u32, 1), stored.height);
-
-    // Compressed PNG is valid when S= declares the exact inflated PNG size.
-    const compressed = try testZlibBase64(std.testing.allocator, &tiny_png);
-    defer std.testing.allocator.free(compressed);
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 10,
-        .format = 100,
-        .compression = 1,
-        .data_size = tiny_png.len,
-        .payload = compressed,
-    });
-    try std.testing.expect(mgr.get(10) != null);
-
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 11,
-        .format = 100,
-        .compression = 1,
-        .data_size = tiny_png.len - 1,
-        .payload = compressed,
-    });
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 12,
-        .format = 100,
-        .compression = 1,
-        .payload = compressed,
-    });
-    try std.testing.expect(mgr.get(11) == null);
-    try std.testing.expect(mgr.get(12) == null);
+test "manager stores an image of the size it was said to have, and nothing else" {
+    // 1x1 red PNG.
+    const png = "\x89PNG\r\n\x1a\n" ++
+        "\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90\x77\x53\xde" ++
+        "\x00\x00\x00\x0cIDAT\x08\xd7\x63\xf8\xcf\xc0\x00\x00\x00\x03\x00\x01\x5a\xd2\x18\xf8" ++
+        "\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+    const bytes: [17]u8 = @splat(0xA5);
+    // 160KB. One axis is past max_dimension; the total is trivial.
+    // GL_MAX_TEXTURE_SIZE is handled at upload, not at decode.
+    const strip: [20000 * 2 * 4]u8 = @splat(0x40);
+    const bomb: [64 * 1024]u8 = @splat(0);
+    for ([_]struct { []const u8, []const u8, ?[2]u32 }{
+        .{ "Gi=7,a=T,f=32,s=2,v=2", bytes[0..16], .{ 2, 2 } },
+        .{ "Gi=7,a=t,f=32,s=2,v=2", bytes[0..15], null },
+        .{ "Gi=7,a=t,f=32,s=2,v=2", bytes[0..17], null },
+        .{ "Gi=7,a=t,f=32,s=2,v=2,o=z", bytes[0..16], .{ 2, 2 } },
+        .{ "Gi=7,a=t,f=32,s=2,v=2,o=z", bytes[0..15], null },
+        .{ "Gi=7,a=t,f=32,s=2,v=2,o=z", bytes[0..17], null },
+        .{ "Gi=7,a=t,f=32,s=1,v=1,o=z", &bomb, null },
+        .{ "Gi=7,a=t,f=32,s=20000,v=2", &strip, .{ 20000, 2 } },
+        .{ "Gi=7,a=t,f=32,s=0,v=1", bytes[0..4], null },
+        .{ "Gi=7,a=t,f=32,s=4294967295,v=4294967295", bytes[0..4], null },
+        // A PNG knows its own size. Deflated, S= must be the exact length
+        // of the file.
+        .{ "Gi=7,a=t,f=100", png, .{ 1, 1 } },
+        .{ "Gi=7,a=t,f=100,o=z,S=69", png, .{ 1, 1 } },
+        .{ "Gi=7,a=t,f=100,o=z,S=68", png, null },
+        .{ "Gi=7,a=t,f=100,o=z", png, null },
+    }) |case| {
+        const keys, const data, const size = case;
+        errdefer std.debug.print("{s}, {d} bytes\n", .{ keys, data.len });
+        var mgr = Manager.init(std.testing.allocator);
+        defer mgr.deinit();
+        try std.testing.expectEqual(7, (try send(&mgr, keys, data)).image_id);
+        const stored = mgr.get(7);
+        try std.testing.expectEqual(size != null, stored != null);
+        if (stored) |image| {
+            try std.testing.expectEqual(size.?, .{ image.width, image.height });
+            try std.testing.expectEqual(image.width * image.height * 4, image.rgba.len);
+        }
+    }
+    try std.testing.expectError(image_size.Error.InvalidDimensions, image_size.byteLen(0, 1, 4));
+    try std.testing.expectError(image_size.Error.TooLarge, image_size.byteLen(std.math.maxInt(u32), std.math.maxInt(u32), 4));
 }
 
 test "manager accepts chunked zlib RGB and RGBA images" {
     var mgr = Manager.init(std.testing.allocator);
     defer mgr.deinit();
-
-    const rgba = [_]u8{
-        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
-        0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0xFF,
-    };
-    const rgba_b64 = try testZlibBase64(std.testing.allocator, &rgba);
+    const rgba = "\x10\x20\x30\x40\x50\x60\x70\x80\x90\xA0\xB0\xC0\xD0\xE0\xF0\xFF";
+    const rgba_b64 = try testZlibBase64(std.testing.allocator, rgba);
     defer std.testing.allocator.free(rgba_b64);
     const mid = rgba_b64.len / 2;
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 20,
-        .format = 32,
-        .width = 2,
-        .height = 2,
-        .compression = 1,
-        .more = 1,
-        .payload = rgba_b64[0..mid],
-    });
+    var first = try kitty.parse("Gi=20,a=t,f=32,s=2,v=2,o=z,m=1");
+    first.payload = rgba_b64[0..mid];
+    _ = mgr.ingest(first);
     _ = mgr.ingest(.{ .image_id = 0, .more = 0, .payload = rgba_b64[mid..] });
-    try std.testing.expectEqualSlices(u8, &rgba, mgr.get(20).?.rgba);
+    try std.testing.expectEqualSlices(u8, rgba, mgr.get(20).?.rgba);
 
-    const rgb = [_]u8{ 0x01, 0x02, 0x03, 0x11, 0x12, 0x13 };
-    const rgb_b64 = try testZlibBase64(std.testing.allocator, &rgb);
-    defer std.testing.allocator.free(rgb_b64);
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 21,
-        .format = 24,
-        .width = 2,
-        .height = 1,
-        .compression = 1,
-        .payload = rgb_b64,
-    });
-    try std.testing.expectEqualSlices(u8, &.{ 0x01, 0x02, 0x03, 0xFF, 0x11, 0x12, 0x13, 0xFF }, mgr.get(21).?.rgba);
-}
-
-test "manager rejects invalid and overflowing raw dimensions" {
-    try std.testing.expectError(image_size.Error.InvalidDimensions, image_size.byteLen(0, 1, 4));
-    try std.testing.expectError(
-        image_size.Error.TooLarge,
-        image_size.byteLen(std.math.maxInt(u32), std.math.maxInt(u32), 4),
-    );
-
-    var mgr = Manager.init(std.testing.allocator);
-    defer mgr.deinit();
-    const payload = "AAAAAA==";
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 30,
-        .format = 32,
-        .width = 0,
-        .height = 1,
-        .payload = payload,
-    });
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 32,
-        .format = 32,
-        .width = std.math.maxInt(u32),
-        .height = std.math.maxInt(u32),
-        .payload = payload,
-    });
-    try std.testing.expect(mgr.get(30) == null);
-    try std.testing.expect(mgr.get(32) == null);
-}
-
-test "manager rejects short and long raw payloads" {
-    var mgr = Manager.init(std.testing.allocator);
-    defer mgr.deinit();
-    const bytes = @as([17]u8, @splat(0xA5));
-    const short = try testBase64(std.testing.allocator, bytes[0..15]);
-    defer std.testing.allocator.free(short);
-    const long = try testBase64(std.testing.allocator, &bytes);
-    defer std.testing.allocator.free(long);
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 40,
-        .format = 32,
-        .width = 2,
-        .height = 2,
-        .payload = short,
-    });
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 41,
-        .format = 32,
-        .width = 2,
-        .height = 2,
-        .payload = long,
-    });
-    try std.testing.expect(mgr.get(40) == null);
-    try std.testing.expect(mgr.get(41) == null);
-}
-
-test "manager rejects short and long zlib inflation" {
-    var mgr = Manager.init(std.testing.allocator);
-    defer mgr.deinit();
-    const bytes = @as([17]u8, @splat(0x5A));
-    const short = try testZlibBase64(std.testing.allocator, bytes[0..15]);
-    defer std.testing.allocator.free(short);
-    const long = try testZlibBase64(std.testing.allocator, &bytes);
-    defer std.testing.allocator.free(long);
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 50,
-        .format = 32,
-        .width = 2,
-        .height = 2,
-        .compression = 1,
-        .payload = short,
-    });
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 51,
-        .format = 32,
-        .width = 2,
-        .height = 2,
-        .compression = 1,
-        .payload = long,
-    });
-    try std.testing.expect(mgr.get(50) == null);
-    try std.testing.expect(mgr.get(51) == null);
-}
-
-test "manager bounds high-ratio zlib inflation to metadata size" {
-    var bomb: [64 * 1024]u8 = undefined;
-    @memset(&bomb, 0);
-    const payload = try testZlibBase64(std.testing.allocator, &bomb);
-    defer std.testing.allocator.free(payload);
-
-    var mgr = Manager.init(std.testing.allocator);
-    defer mgr.deinit();
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 60,
-        .format = 32,
-        .width = 1,
-        .height = 1,
-        .compression = 1,
-        .payload = payload,
-    });
-    try std.testing.expect(mgr.get(60) == null);
+    _ = try send(&mgr, "Gi=21,a=t,f=24,s=2,v=1,o=z", "\x01\x02\x03\x11\x12\x13");
+    try std.testing.expectEqualSlices(u8, "\x01\x02\x03\xFF\x11\x12\x13\xFF", mgr.get(21).?.rgba);
 }
 
 test "the configured budget evicts, it never rejects" {
-    const rgba = @as([16]u8, @splat(0xCC));
-    const payload = try testBase64(std.testing.allocator, &rgba);
-    defer std.testing.allocator.free(payload);
-
+    const rgba: [16]u8 = @splat(0xCC);
     var mgr = Manager.init(std.testing.allocator);
     defer mgr.deinit();
-    mgr.budget_bytes = rgba.len;
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 70,
-        .format = 32,
-        .width = 2,
-        .height = 2,
-        .payload = payload,
-    });
+    // A whole image larger than the budget still stores: `icat` on a big
+    // screenshot with a low image_memory_mb must not render nothing.
+    mgr.budget_bytes = rgba.len - 1;
+    _ = try send(&mgr, "Gi=70,a=t,f=32,s=2,v=2", &rgba);
     try std.testing.expect(mgr.get(70) != null);
 
     // An animation frame that does not fit the budget must still be
     // appended — the budget is answered by evicting OTHER images.
-    _ = mgr.ingest(.{
-        .action = .transmit_frame,
-        .image_id = 70,
-        .format = 32,
-        .width = 2,
-        .height = 2,
-        .payload = payload,
-    });
-    try std.testing.expectEqual(@as(usize, 2), mgr.get(70).?.frames.items.len);
+    mgr.budget_bytes = rgba.len;
+    _ = try send(&mgr, "Gi=70,a=f,f=32,s=2,v=2", &rgba);
+    try std.testing.expectEqual(2, mgr.get(70).?.frames.items.len);
 
-    // A whole image larger than the budget still stores: `icat` on a big
-    // screenshot with a low image_memory_mb must not render nothing.
-    var undersized = Manager.init(std.testing.allocator);
-    defer undersized.deinit();
-    undersized.budget_bytes = rgba.len - 1;
-    _ = undersized.ingest(.{
-        .action = .transmit,
-        .image_id = 71,
-        .format = 32,
-        .width = 2,
-        .height = 2,
-        .payload = payload,
-    });
-    try std.testing.expect(undersized.get(71) != null);
-
-    // ...and the OLDEST is evicted when a second one arrives.
-    var fifo = Manager.init(std.testing.allocator);
-    defer fifo.deinit();
-    fifo.budget_bytes = rgba.len;
-    for ([_]u32{ 80, 81 }) |id| {
-        _ = fifo.ingest(.{
-            .action = .transmit,
-            .image_id = id,
-            .format = 32,
-            .width = 2,
-            .height = 2,
-            .payload = payload,
-        });
-    }
-    try std.testing.expect(fifo.get(80) == null);
-    try std.testing.expect(fifo.get(81) != null);
-    try std.testing.expectEqual(rgba.len, fifo.store_bytes);
-}
-
-test "a wide strip decodes: only total bytes bound an image" {
-    // 20000x2 RGBA = 160KB. One axis is past max_dimension; the total is
-    // trivial. GL_MAX_TEXTURE_SIZE is handled at upload, not at decode.
-    const w: u32 = 20000;
-    const h: u32 = 2;
-    const rgba = try std.testing.allocator.alloc(u8, w * h * 4);
-    defer std.testing.allocator.free(rgba);
-    @memset(rgba, 0x40);
-    const payload = try testBase64(std.testing.allocator, rgba);
-    defer std.testing.allocator.free(payload);
-
-    var mgr = Manager.init(std.testing.allocator);
-    defer mgr.deinit();
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 90,
-        .format = 32,
-        .width = w,
-        .height = h,
-        .payload = payload,
-    });
-    const stored = mgr.get(90) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(w, stored.width);
-    try std.testing.expectEqual(h, stored.height);
+    // ...and the OLDEST is evicted when another one arrives.
+    _ = try send(&mgr, "Gi=80,a=t,f=32,s=2,v=2", &rgba);
+    _ = try send(&mgr, "Gi=81,a=t,f=32,s=2,v=2", &rgba);
+    try std.testing.expect(mgr.get(70) == null);
+    try std.testing.expect(mgr.get(80) == null);
+    try std.testing.expect(mgr.get(81) != null);
+    try std.testing.expectEqual(rgba.len, mgr.store_bytes);
 }
 
 test "manager: a=p before any transmit returns none" {
@@ -1326,206 +1082,68 @@ test "manager: a=p before any transmit returns none" {
     // .none — caller doesn't place when nothing stored.
 }
 
-test "animation: a=f appends a frame" {
-    var mgr = Manager.init(std.testing.allocator);
-    defer mgr.deinit();
+test "animation: a=f appends a frame, blended over the base or in its place" {
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "Gi=11,a=f,f=32,s=1,v=1,z=200", "\x00\xff\x00\xff", "\x00\xff\x00\xff" },
+        // Over the red base, transparent green leaves red; X=1 stores it.
+        .{ "Gi=11,a=f,f=32,s=1,v=1,z=200,X=0,C=1", "\x00\xff\x00\x00", "\xff\x00\x00\xff" }, // C= plays no part
+        .{ "Gi=11,a=f,f=32,s=1,v=1,z=200,X=1", "\x00\xff\x00\x00", "\x00\xff\x00\x00" },
+    }) |case| {
+        const keys, const data, const frame = case;
+        var mgr = Manager.init(std.testing.allocator);
+        defer mgr.deinit();
+        _ = try send(&mgr, "Gi=11,a=t,f=32,s=1,v=1", "\xff\x00\x00\xff");
+        try std.testing.expect((try send(&mgr, keys, data)).animation_changed);
+        const frames = mgr.get(11).?.frames.items;
+        try std.testing.expectEqual(2, frames.len);
+        try std.testing.expectEqual(200, frames[1].delay_ms);
+        try std.testing.expectEqualSlices(u8, frame, frames[1].rgba);
+    }
+}
 
-    // Initial transmit (a=t).
-    var rgba_a: [16]u8 = undefined;
-    @memset(&rgba_a, 0xAA);
-    var b64a: [32]u8 = undefined;
-    const enc = std.base64.standard.Encoder;
-    const bA = enc.encode(&b64a, &rgba_a);
-    const cmd_t = kitty.Command{
-        .action = .transmit,
-        .image_id = 5,
-        .format = 32,
-        .width = 2,
-        .height = 2,
-        .more = 0,
-        .payload = bA,
-    };
-    _ = mgr.ingest(cmd_t);
-
-    // Append a 2nd frame (a=f). z=200 ms delay.
-    var rgba_b: [16]u8 = undefined;
-    @memset(&rgba_b, 0x55);
-    var b64b: [32]u8 = undefined;
-    const bB = enc.encode(&b64b, &rgba_b);
-    const cmd_f = kitty.Command{
-        .action = .transmit_frame,
-        .image_id = 5,
-        .format = 32,
-        .width = 2,
-        .height = 2,
-        .more = 0,
-        .payload = bB,
-        .z = 200,
-    };
-    const frame_outcome = mgr.ingest(cmd_f);
-    try std.testing.expect(frame_outcome.animation_changed);
-
-    const stored = mgr.store.getPtr(5).?;
-    try std.testing.expectEqual(@as(usize, 2), stored.frames.items.len);
-    try std.testing.expectEqual(@as(u32, 200), stored.frames.items[1].delay_ms);
+/// A stored 2x2 image with this many frames of 50 ms.
+fn putAnimation(mgr: *Manager, id: u32, frames: usize) !*StoredImage {
+    const a = std.testing.allocator;
+    var img: StoredImage = .{ .rgba = undefined, .width = 2, .height = 2 };
+    for (0..frames) |_| try img.frames.append(a, .{ .rgba = try a.dupe(u8, "AAAAAAAAAAAAAAAA"), .delay_ms = 50 });
+    img.rgba = img.frames.items[0].rgba;
+    try mgr.store.put(id, img);
+    return mgr.store.getPtr(id).?;
 }
 
 test "animation: advanceAnimations cycles current_frame" {
     var mgr = Manager.init(std.testing.allocator);
     defer mgr.deinit();
-
-    // Build an animation with 3 frames manually.
-    const a0 = try std.testing.allocator.dupe(u8, "AAAAAAAAAAAAAAAA");
-    const a1 = try std.testing.allocator.dupe(u8, "BBBBBBBBBBBBBBBB");
-    const a2 = try std.testing.allocator.dupe(u8, "CCCCCCCCCCCCCCCC");
-    var img: StoredImage = .{ .rgba = a0, .width = 2, .height = 2 };
-    try img.frames.append(std.testing.allocator, .{ .rgba = a0, .delay_ms = 50 });
-    try img.frames.append(std.testing.allocator, .{ .rgba = a1, .delay_ms = 50 });
-    try img.frames.append(std.testing.allocator, .{ .rgba = a2, .delay_ms = 50 });
-    try mgr.store.put(7, img);
-
-    // First call seeds `last_advance_us`.
-    _ = mgr.advanceAnimations(0);
-    // 50 ms = 50_000 us — should advance.
-    const advanced1 = mgr.advanceAnimations(50_000);
-    try std.testing.expect(advanced1);
-    try std.testing.expectEqual(@as(u32, 1), mgr.store.getPtr(7).?.current_frame);
-    // Another 50 ms → frame 2.
-    const advanced2 = mgr.advanceAnimations(100_000);
-    try std.testing.expect(advanced2);
-    try std.testing.expectEqual(@as(u32, 2), mgr.store.getPtr(7).?.current_frame);
-    // Wrap → frame 0.
-    const advanced3 = mgr.advanceAnimations(150_000);
-    try std.testing.expect(advanced3);
-    try std.testing.expectEqual(@as(u32, 0), mgr.store.getPtr(7).?.current_frame);
-}
-
-test "animation: a=f with X=0 alpha-blends transparent over base" {
-    var mgr = Manager.init(std.testing.allocator);
-    defer mgr.deinit();
-
-    // Base frame: solid red 1x1 RGBA.
-    const base = [_]u8{ 0xFF, 0x00, 0x00, 0xFF };
-    var b64a: [8]u8 = undefined;
-    const enc = std.base64.standard.Encoder;
-    const bA = enc.encode(&b64a, &base);
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 11,
-        .format = 32,
-        .width = 1,
-        .height = 1,
-        .more = 0,
-        .payload = bA,
-    });
-
-    // Add frame with full transparency (alpha=0). X=0 (alpha-blend)
-    // should keep base pixel; X=1 (overwrite) would replace.
-    const transparent = [_]u8{ 0x00, 0xFF, 0x00, 0x00 };
-    var b64b: [8]u8 = undefined;
-    const bB = enc.encode(&b64b, &transparent);
-    _ = mgr.ingest(.{
-        .action = .transmit_frame,
-        .image_id = 11,
-        .format = 32,
-        .width = 1,
-        .height = 1,
-        .more = 0,
-        .payload = bB,
-        .cell_x_offset = 0, // X=0 → alpha blend
-        .no_cursor_move = 1, // C= plays no part in frame transmission
-    });
-
-    const stored = mgr.store.getPtr(11).?;
-    try std.testing.expectEqual(@as(usize, 2), stored.frames.items.len);
-    // Frame 1 should be the base (red), since the new frame was fully
-    // transparent and we composed alpha=0 over the base.
-    try std.testing.expectEqual(@as(u8, 0xFF), stored.frames.items[1].rgba[0]);
-    try std.testing.expectEqual(@as(u8, 0x00), stored.frames.items[1].rgba[1]);
-}
-
-test "animation: a=f with X=1 overwrites the base frame" {
-    var mgr = Manager.init(std.testing.allocator);
-    defer mgr.deinit();
-
-    // Base frame: solid red 1x1 RGBA.
-    const base = [_]u8{ 0xFF, 0x00, 0x00, 0xFF };
-    var b64a: [8]u8 = undefined;
-    const enc = std.base64.standard.Encoder;
-    const bA = enc.encode(&b64a, &base);
-    _ = mgr.ingest(.{
-        .action = .transmit,
-        .image_id = 12,
-        .format = 32,
-        .width = 1,
-        .height = 1,
-        .payload = bA,
-    });
-
-    // Fully transparent green frame. X=1 means overwrite, so the
-    // stored frame must be the transparent green, NOT the red base.
-    const transparent = [_]u8{ 0x00, 0xFF, 0x00, 0x00 };
-    var b64b: [8]u8 = undefined;
-    const bB = enc.encode(&b64b, &transparent);
-    _ = mgr.ingest(.{
-        .action = .transmit_frame,
-        .image_id = 12,
-        .format = 32,
-        .width = 1,
-        .height = 1,
-        .payload = bB,
-        .cell_x_offset = 1, // X=1 → overwrite
-    });
-
-    const stored = mgr.store.getPtr(12).?;
-    try std.testing.expectEqual(@as(usize, 2), stored.frames.items.len);
-    try std.testing.expectEqualSlices(u8, &transparent, stored.frames.items[1].rgba);
+    const img = try putAnimation(&mgr, 7, 3);
+    _ = mgr.advanceAnimations(0); // the first call seeds `last_advance_us`
+    for ([_]u32{ 1, 2, 0 }, 1..) |frame, step| {
+        try std.testing.expect(mgr.advanceAnimations(@intCast(step * 50_000)));
+        try std.testing.expectEqual(frame, img.current_frame);
+    }
 }
 
 test "animation: a=a stop pauses playback" {
     var mgr = Manager.init(std.testing.allocator);
     defer mgr.deinit();
-
-    const a0 = try std.testing.allocator.dupe(u8, "AAAAAAAAAAAAAAAA");
-    const a1 = try std.testing.allocator.dupe(u8, "BBBBBBBBBBBBBBBB");
-    var img: StoredImage = .{ .rgba = a0, .width = 2, .height = 2 };
-    try img.frames.append(std.testing.allocator, .{ .rgba = a0, .delay_ms = 50 });
-    try img.frames.append(std.testing.allocator, .{ .rgba = a1, .delay_ms = 50 });
-    try mgr.store.put(8, img);
-
-    // Stop via a=a, c=1.
-    const stop_cmd = kitty.Command{ .action = .animate, .image_id = 8, .cells_wide = 1 };
-    const stop_outcome = mgr.ingest(stop_cmd);
-    try std.testing.expect(stop_outcome.animation_changed);
-    try std.testing.expect(!mgr.store.getPtr(8).?.playing);
-
-    // advanceAnimations does nothing when not playing.
+    const img = try putAnimation(&mgr, 8, 2);
+    try std.testing.expect(mgr.ingest(try kitty.parse("Gi=8,a=a,c=1")).animation_changed);
+    try std.testing.expect(!img.playing);
     _ = mgr.advanceAnimations(0);
     _ = mgr.advanceAnimations(1_000_000);
-    try std.testing.expectEqual(@as(u32, 0), mgr.store.getPtr(8).?.current_frame);
-
-    // Re-run via a=a, c=2.
-    const run_cmd = kitty.Command{ .action = .animate, .image_id = 8, .cells_wide = 2 };
-    const run_outcome = mgr.ingest(run_cmd);
-    try std.testing.expect(run_outcome.animation_changed);
-    try std.testing.expect(mgr.store.getPtr(8).?.playing);
+    try std.testing.expectEqual(0, img.current_frame);
+    // Re-run via c=2.
+    try std.testing.expect(mgr.ingest(try kitty.parse("Gi=8,a=a,c=2")).animation_changed);
+    try std.testing.expect(img.playing);
 }
 
 test "animation: a huge loop count stays positive" {
     var mgr = Manager.init(std.testing.allocator);
     defer mgr.deinit();
-
-    const a0 = try std.testing.allocator.dupe(u8, "AAAAAAAAAAAAAAAA");
-    const a1 = try std.testing.allocator.dupe(u8, "BBBBBBBBBBBBBBBB");
-    var img: StoredImage = .{ .rgba = a0, .width = 2, .height = 2 };
-    try img.frames.append(std.testing.allocator, .{ .rgba = a0, .delay_ms = 50 });
-    try img.frames.append(std.testing.allocator, .{ .rgba = a1, .delay_ms = 50 });
-    try mgr.store.put(9, img);
-
+    const img = try putAnimation(&mgr, 9, 2);
     // r= saturates at u32 max; casting it to the i32 counter made the
     // remaining-loop count negative, so the loop test never fired.
-    _ = mgr.ingest(.{ .action = .animate, .image_id = 9, .cells_high = 3_000_000_000 });
-    try std.testing.expect(mgr.store.getPtr(9).?.loops_remaining > 0);
+    _ = mgr.ingest(try kitty.parse("Gi=9,a=a,r=3000000000"));
+    try std.testing.expect(img.loops_remaining > 0);
 }
 
 test "store budget evicts oldest images and bounds store_bytes" {
@@ -1547,38 +1165,24 @@ test "store budget evicts oldest images and bounds store_bytes" {
 }
 
 test "number and range deletion drain every batch and pending transfer without allocating" {
+    const pixel: kitty.Command = .{ .action = .transmit, .format = 32, .width = 1, .height = 1, .payload = "AAAAAA==" };
     inline for (.{ true, false }) |by_number| {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
         var mgr = Manager.init(failing.allocator());
         defer mgr.deinit();
+        var cmd = pixel;
         for (0..151) |i| {
-            _ = mgr.ingest(.{
-                .action = .transmit,
-                .image_id = @intCast(i),
-                .image_number = if (i == 0) 8 else 7,
-                .format = 32,
-                .width = 1,
-                .height = 1,
-                .payload = "AAAAAA==",
-            });
+            cmd.image_id = @intCast(i);
+            cmd.image_number = if (i == 0) 8 else 7;
+            _ = mgr.ingest(cmd);
         }
-        _ = mgr.ingest(.{
-            .action = .transmit_frame,
-            .image_id = 1,
-            .format = 32,
-            .width = 1,
-            .height = 1,
-            .payload = "AAAAAA==",
-        });
-        _ = mgr.ingest(.{
-            .action = .transmit,
-            .image_id = std.math.maxInt(u32),
-            .image_number = 8,
-            .format = 32,
-            .width = 1,
-            .height = 1,
-            .payload = "AAAAAA==",
-        });
+        cmd.image_id = std.math.maxInt(u32);
+        cmd.image_number = 8;
+        _ = mgr.ingest(cmd);
+        cmd = pixel;
+        cmd.action = .transmit_frame;
+        cmd.image_id = 1;
+        _ = mgr.ingest(cmd);
         // Fill the pending table, including a nonmatching transfer and an
         // in-flight replacement whose stored image has a different number.
         for (0..MAX_ACCUMS) |i| {
@@ -1590,30 +1194,31 @@ test "number and range deletion drain every batch and pending transfer without a
                 .payload = "AAAA",
             });
         }
-        try std.testing.expectEqual(@as(u32, 152), mgr.store.count());
-        try std.testing.expectEqual(@as(u32, MAX_ACCUMS), mgr.accums.count());
-        try std.testing.expectEqual(@as(usize, 153 * 4), mgr.store_bytes);
+        try expectHeld(&mgr, 152, MAX_ACCUMS, 153 * 4);
         failing.fail_index = failing.alloc_index;
         mgr.dropByNumber(0);
         mgr.dropRange(230, 1);
-        try std.testing.expectEqual(@as(u32, 152), mgr.store.count());
-        try std.testing.expectEqual(@as(u32, MAX_ACCUMS), mgr.accums.count());
+        try expectHeld(&mgr, 152, MAX_ACCUMS, 153 * 4);
 
         if (by_number) mgr.dropByNumber(7) else mgr.dropRange(1, 229);
-        try std.testing.expectEqual(@as(u32, if (by_number) 1 else 2), mgr.store.count());
-        try std.testing.expectEqual(@as(usize, if (by_number) 4 else 8), mgr.store_bytes);
+        const left: u32 = if (by_number) 1 else 2;
+        try expectHeld(&mgr, left, left, left * 4);
         try std.testing.expect(mgr.store.contains(std.math.maxInt(u32)));
-        try std.testing.expectEqual(@as(u32, if (by_number) 1 else 2), mgr.accums.count());
         try std.testing.expect(mgr.accums.contains(1000));
-        try std.testing.expectEqual(@as(u32, 0), mgr.active_transmit_id);
+        try std.testing.expectEqual(0, mgr.active_transmit_id);
         // A second deletion is harmless; full-domain bounds include both
         // id zero and the largest representable id without range arithmetic.
         if (by_number) mgr.dropByNumber(7) else mgr.dropRange(1, 229);
         mgr.dropRange(0, std.math.maxInt(u32));
-        try std.testing.expectEqual(@as(u32, 0), mgr.store.count());
-        try std.testing.expectEqual(@as(u32, 0), mgr.accums.count());
-        try std.testing.expectEqual(@as(usize, 0), mgr.store_bytes);
+        try expectHeld(&mgr, 0, 0, 0);
     }
+}
+
+/// How many images are stored, transfers pending and pixel bytes kept.
+fn expectHeld(mgr: *const Manager, images: u32, pending: u32, bytes: usize) !void {
+    try std.testing.expectEqual(images, mgr.store.count());
+    try std.testing.expectEqual(pending, mgr.accums.count());
+    try std.testing.expectEqual(bytes, mgr.store_bytes);
 }
 
 test "a store insert that OOMs frees the decoded pixels" {
@@ -1677,98 +1282,57 @@ test "manager refuses file-medium transmissions unless the screen opts in" {
         unlinkPath(path);
         a.free(path);
     }
-    const path_b64 = try testBase64(a, path);
-    defer a.free(path_b64);
-    const cmd = kitty.Command{
-        .action = .transmit,
-        .image_id = 90,
-        .format = 32,
-        .width = 1,
-        .height = 1,
-        .medium = 't',
-        .payload = path_b64,
-    };
-
     // Default (every GUI Screen): refused, and the file is NOT opened
     // or unlinked -- the APC could only have been aimed at this disk.
     var mgr = Manager.init(a);
     defer mgr.deinit();
-    _ = mgr.ingest(cmd);
+    _ = try send(&mgr, "Gi=90,a=t,f=32,s=1,v=1,t=t", path);
     try std.testing.expect(mgr.get(90) == null);
     try std.testing.expect(testExists(path));
 
     // Opted in (the replay tool): read, stored, and the marked
     // tempfile deleted per the spec.
-    var local = Manager.init(a);
-    defer local.deinit();
-    local.file_media = true;
-    _ = local.ingest(cmd);
-    const stored = local.get(90) orelse return error.NotStored;
-    try std.testing.expectEqual(@as(usize, 4), stored.rgba.len);
+    mgr.file_media = true;
+    _ = try send(&mgr, "Gi=90,a=t,f=32,s=1,v=1,t=t", path);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, mgr.get(90).?.rgba);
     try std.testing.expect(!testExists(path));
 }
 
 test "manager keeps an unmarked t=t file even when opted in" {
-    const a = std.testing.allocator;
     var tmpl = "/tmp/sketerm-grid-plain-XXXXXX".*;
     const fd = c.mkstemp(&tmpl);
     try std.testing.expect(fd >= 0);
-    try std.testing.expectEqual(@as(isize, 4), c.write(fd, "\x01\x02\x03\x04", 4));
-    _ = c.close(fd);
     defer _ = c.unlink(@ptrCast(&tmpl));
-    const path = std.mem.sliceTo(&tmpl, 0);
-    const path_b64 = try testBase64(a, path);
-    defer a.free(path_b64);
+    try std.testing.expectEqual(4, c.write(fd, "\x01\x02\x03\x04", 4));
+    _ = c.close(fd);
 
-    var local = Manager.init(a);
+    var local = Manager.init(std.testing.allocator);
     defer local.deinit();
     local.file_media = true;
-    _ = local.ingest(.{
-        .action = .transmit,
-        .image_id = 91,
-        .format = 32,
-        .width = 1,
-        .height = 1,
-        .medium = 't',
-        .payload = path_b64,
-    });
+    _ = try send(&local, "Gi=91,a=t,f=32,s=1,v=1,t=t", &tmpl);
     try std.testing.expect(local.get(91) != null);
-    try std.testing.expect(testExists(path));
+    try std.testing.expect(testExists(&tmpl));
 }
 
 test "animation: frame bytes are capped at five budgets, oldest frames dropped first" {
-    const a = std.testing.allocator;
-    const enc = std.base64.standard.Encoder;
-    // 2x2 RGBA frames of 16 bytes: `want` frames survive out of 30.
-    const cases = [_]struct { budget: usize, want: usize }{
-        .{ .budget = 32, .want = 10 },
-        // Never below what still animates.
-        .{ .budget = 1, .want = 2 },
-        // 0 = no limit configured.
-        .{ .budget = 0, .want = 30 },
-    };
-    for (cases) |case| {
-        var mgr = Manager.init(a);
+    // 2x2 RGBA frames of 16 bytes: how many of 30 survive a budget.
+    for ([_][2]usize{
+        .{ 32, 10 },
+        .{ 1, 2 }, // never below what still animates
+        .{ 0, 30 }, // 0 = no limit configured
+    }) |case| {
+        const budget, const want = case;
+        var mgr = Manager.init(std.testing.allocator);
         defer mgr.deinit();
-        mgr.budget_bytes = case.budget;
+        mgr.budget_bytes = budget;
         for (0..30) |i| {
             const px: [16]u8 = @splat(@as(u8, @intCast(i)) | 0x80);
-            var b64: [32]u8 = undefined;
-            _ = mgr.ingest(.{
-                .action = if (i == 0) .transmit else .transmit_frame,
-                .image_id = 5,
-                .format = 32,
-                .width = 2,
-                .height = 2,
-                .more = 0,
-                .cell_x_offset = 1,
-                .payload = enc.encode(&b64, &px),
-            });
+            _ = try send(&mgr, if (i == 0) "Gi=5,a=t,f=32,s=2,v=2" else "Gi=5,a=f,f=32,s=2,v=2,X=1", &px);
         }
         const img = mgr.store.getPtr(5).?;
-        try std.testing.expectEqual(case.want, img.frames.items.len);
-        try std.testing.expectEqual(case.want * 16, mgr.store_bytes);
-        try std.testing.expectEqual(@as(u8, 29 | 0x80), img.frames.items[case.want - 1].rgba[0]);
+        try std.testing.expectEqual(want, img.frames.items.len);
+        try std.testing.expectEqual(want * 16, mgr.store_bytes);
+        try std.testing.expectEqual(29 | 0x80, img.frames.items[want - 1].rgba[0]);
         try std.testing.expectEqual(img.frames.items[img.current_frame].rgba.ptr, img.rgba.ptr);
     }
 }

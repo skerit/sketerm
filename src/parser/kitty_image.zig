@@ -244,51 +244,41 @@ fn parseInt(s: []const u8) i32 {
     return @intCast(@min(parseUint(s), std.math.maxInt(i32)));
 }
 
-test "transmit and place RGBA" {
-    // a=T,f=32,s=10,v=20,i=1;<payload>
-    const cmd = try parse("Ga=T,f=32,s=10,v=20,i=1;ABCD");
-    try std.testing.expectEqual(Action.transmit_and_place, cmd.action);
-    try std.testing.expectEqual(@as(u32, 32), cmd.format);
-    try std.testing.expectEqual(@as(u32, 10), cmd.width);
-    try std.testing.expectEqual(@as(u32, 20), cmd.height);
-    try std.testing.expectEqual(@as(u32, 1), cmd.image_id);
-    try std.testing.expectEqualStrings("ABCD", cmd.payload);
-}
-
-test "delete by image id" {
-    const cmd = try parse("Ga=d,i=42");
-    try std.testing.expectEqual(Action.delete, cmd.action);
-    try std.testing.expectEqual(@as(u32, 42), cmd.image_id);
-    try std.testing.expectEqualStrings("", cmd.payload);
-}
-
-test "negative z" {
-    const cmd = try parse("Ga=p,i=1,z=-3");
-    try std.testing.expectEqual(@as(i32, -3), cmd.z);
-}
-
-test "oversized numeric fields saturate instead of overflowing" {
-    const cmd = try parse("Ga=p,i=99999999999999999999,z=3000000000");
-    try std.testing.expectEqual(std.math.maxInt(u32), cmd.image_id);
-    try std.testing.expectEqual(std.math.maxInt(i32), cmd.z);
-    const neg = try parse("Ga=p,z=-99999999999999999999");
-    try std.testing.expectEqual(std.math.minInt(i32), neg.z);
-}
-
-test "compression accepts zlib literals and rejects unknown codecs" {
-    const zlib = try parse("Ga=t,o=z");
-    try std.testing.expectEqual(@as(u32, 1), zlib.compression);
-    const numeric = try parse("Ga=t,o=1");
-    try std.testing.expectEqual(@as(u32, 1), numeric.compression);
-    const unknown = try parse("Ga=t,o=x");
-    try std.testing.expectEqual(std.math.maxInt(u32), unknown.compression);
-}
-
-test "unicode placement flag + grid size" {
-    const cmd = try parse("Ga=T,U=1,i=3,c=4,r=2");
-    try std.testing.expectEqual(@as(u8, 1), cmd.unicode_placement);
-    try std.testing.expectEqual(@as(u32, 4), cmd.cells_wide); // c=
-    try std.testing.expectEqual(@as(u32, 2), cmd.cells_high); // r=
+test "a command's keys and payload" {
+    const max = std.math.maxInt(u32);
+    for ([_]struct { []const u8, Command }{
+        .{ "Gi=12", .{ .image_id = 12 } },
+        .{ "Gi=4294967295,a=q", .{ .image_id = max, .action = .query } },
+        .{ "Ga=T,f=32,s=10,v=20,i=1;ABCD", .{ .action = .transmit_and_place, .format = 32, .width = 10, .height = 20, .image_id = 1, .payload = "ABCD" } },
+        .{ "Ga=T,U=1,i=3,p=8,c=4,r=2", .{ .action = .transmit_and_place, .unicode_placement = 1, .image_id = 3, .placement_id = 8, .cells_wide = 4, .cells_high = 2 } },
+        .{
+            "Ga=T,I=7,S=1024,O=16,X=3,Y=4,P=9,Q=2,H=-1,V=5,N=1;AA",
+            .{ .action = .transmit_and_place, .image_number = 7, .data_size = 1024, .data_offset = 16, .cell_x_offset = 3, .cell_y_offset = 4, .parent_image_id = 9, .parent_placement_id = 2, .parent_dx = -1, .parent_dy = 5, .transient = 1, .payload = "AA" },
+        },
+        .{ "Ga=d", .{ .action = .delete, .delete_what = 'a' } }, // what is visible
+        .{ "Ga=d,d=A", .{ .action = .delete, .delete_what = 'A' } },
+        .{ "Ga=d,d=i,i=42", .{ .action = .delete, .delete_what = 'i', .image_id = 42 } },
+        .{ "Ga=d,d=p,i=5,p=99", .{ .action = .delete, .delete_what = 'p', .image_id = 5, .placement_id = 99 } },
+        .{ "Ga=d,d=z,z=-3", .{ .action = .delete, .delete_what = 'z', .z = -3 } },
+        // Too large a number saturates instead of overflowing.
+        .{ "Ga=p,i=99999999999999999999,z=3000000000", .{ .action = .place, .image_id = max, .z = std.math.maxInt(i32) } },
+        .{ "Ga=p,z=-99999999999999999999", .{ .action = .place, .z = std.math.minInt(i32) } },
+        // zlib by either name; no other codec passes for it.
+        .{ "Ga=t,o=z", .{ .action = .transmit, .compression = 1 } },
+        .{ "Ga=t,o=1", .{ .action = .transmit, .compression = 1 } },
+        .{ "Ga=t,o=x", .{ .action = .transmit, .compression = max } },
+        // Unknown keys and actions are no error (kitty refuses the key).
+        .{ "G1=1", .{} },
+        .{ "Ga=Z,i=7", .{ .image_id = 7 } },
+        // A key without '=' does not swallow the payload: the '=' search
+        // used to run past the ';' into the base64 body, so the whole
+        // transmission was silently dropped. Its padding is no '=' either.
+        .{ "Ga=T,f=100,q;QUJD", .{ .action = .transmit_and_place, .format = 100, .payload = "QUJD" } },
+        .{ "Ga=T,q;QQ==", .{ .action = .transmit_and_place, .payload = "QQ==" } },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqualDeep(case[1], try parse(case[0]));
+    }
 }
 
 test "isFileMedium is the one home for the path-naming media" {
@@ -305,18 +295,6 @@ test "isFileMedium is the one home for the path-naming media" {
     const cmd = try parse("Ga=T,f=100;QUJD");
     try t.expect(!isFileMedium(cmd.medium));
     try t.expect(isFileMedium((try parse("Ga=T,t=s;QUJD")).medium));
-}
-
-test "a control key without '=' does not swallow the payload" {
-    // The '=' search used to run past the ';' into the base64 body, so
-    // the whole transmission was silently dropped.
-    const cmd = try parse("Ga=T,f=100,q;QUJD");
-    try std.testing.expectEqualStrings("QUJD", cmd.payload);
-    try std.testing.expectEqual(Action.transmit_and_place, cmd.action);
-    try std.testing.expectEqual(@as(u32, 100), cmd.format);
-    // Base64 padding is an '=' too, and must not be read as a key.
-    const padded = try parse("Ga=T,q;QQ==");
-    try std.testing.expectEqualStrings("QQ==", padded.payload);
 }
 
 test "tempfileDeletable follows the spec's marker rule" {
