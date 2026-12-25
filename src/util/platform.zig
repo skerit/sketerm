@@ -340,12 +340,15 @@ pub fn unixPeerPid(fd: c_int) ?c.pid_t {
 
 /// The handler slot of `struct sigaction` is a union whose name AND
 /// member spellings differ: glibc calls it `__sigaction_handler` with
-/// `.sa_handler`/`.sa_sigaction`, Darwin calls it `__sigaction_u` with
+/// `.sa_handler`/`.sa_sigaction` (musl: `__sa_handler`, same members),
+/// Darwin calls it `__sigaction_u` with
 /// `.__sa_handler`/`.__sa_sigaction`. These two setters are the only
 /// place either spelling appears — callers just pass the function.
 pub fn setSigHandler(sa: *c.struct_sigaction, handler: *const fn (c_int) callconv(.c) void) void {
     if (is_macos) {
         sa.__sigaction_u = .{ .__sa_handler = handler };
+    } else if (@hasField(c.struct_sigaction, "__sa_handler")) {
+        sa.__sa_handler = .{ .sa_handler = handler };
     } else {
         sa.__sigaction_handler = .{ .sa_handler = handler };
     }
@@ -358,6 +361,8 @@ pub fn setSigAction(
 ) void {
     if (is_macos) {
         sa.__sigaction_u = .{ .__sa_sigaction = handler };
+    } else if (@hasField(c.struct_sigaction, "__sa_handler")) {
+        sa.__sa_handler = .{ .sa_sigaction = handler };
     } else {
         sa.__sigaction_handler = .{ .sa_sigaction = handler };
     }

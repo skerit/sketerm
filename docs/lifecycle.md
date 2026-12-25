@@ -549,7 +549,10 @@ construction (fd opened at install, fixed buffer, one `write`,
 the fatal handler appends to `$XDG_STATE_HOME/sketerm/crash.log`. A GUI
 death is worse than a daemon death - it takes every attached session's
 viewer at once - and a stripped ReleaseFast build leaves no other
-evidence.
+evidence. The instruction that failed and its callers follow the record as
+module and offset, in dev builds too: `addr2line -fe MODULE 0xOFFSET` names
+the function. A stripped program has no names, and an unstripped build of
+the same commit has other addresses: find the same instructions in it.
 
 Daemon (`src/mux_main.zig`): `SIGTERM`/`SIGINT` set the run loop's
 `running = false` for a clean shutdown (socket unlink, child reap);
