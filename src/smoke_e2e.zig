@@ -187,6 +187,10 @@ fn noteCrash(pid: c.pid_t, status: c_int) void {
     }
 }
 
+/// How long a window may take to end when it is asked to. Asked, not
+/// killed: only a window that ends by itself reports what it leaked.
+const WINDOW_END_MS = 9_000;
+
 /// Tear down everything this process created, in dependency order and
 /// by exact pid — never by name. Idempotent: the success path and
 /// every `fail` go through it.
@@ -214,40 +218,38 @@ fn teardown() void {
         tor_stub.stop();
     }
     if (viewer_pid > 0) {
-        _ = c.kill(viewer_pid, c.SIGKILL);
-        var vst: c_int = 0;
-        _ = c.waitpid(viewer_pid, &vst, 0);
+        reap(viewer_pid, c.SIGTERM, WINDOW_END_MS);
         viewer_pid = -1;
     }
     if (restore_pid > 0) {
-        reap(restore_pid, c.SIGKILL, 0);
+        reap(restore_pid, c.SIGTERM, WINDOW_END_MS);
         restore_pid = -1;
     }
     if (cast_pid > 0) {
-        reap(cast_pid, c.SIGKILL, 0);
+        reap(cast_pid, c.SIGTERM, WINDOW_END_MS);
         cast_pid = -1;
     }
     if (vcast_pid > 0) {
-        reap(vcast_pid, c.SIGKILL, 0);
+        reap(vcast_pid, c.SIGTERM, WINDOW_END_MS);
         vcast_pid = -1;
     }
     if (qlfiles_pid > 0) {
-        reap(qlfiles_pid, c.SIGKILL, 0);
+        reap(qlfiles_pid, c.SIGTERM, WINDOW_END_MS);
         qlfiles_pid = -1;
     }
     if (renamefiles_pid > 0) {
-        reap(renamefiles_pid, c.SIGKILL, 0);
+        reap(renamefiles_pid, c.SIGTERM, WINDOW_END_MS);
         renamefiles_pid = -1;
+    }
+    if (child_pid > 0) {
+        reap(child_pid, c.SIGTERM, WINDOW_END_MS);
+        child_pid = 0;
     }
     if (drive) |app| {
         // detach, not kill: the session is destroyed by name below, so
         // a half-torn-down client never decides that for us.
         app.detach();
         drive = null;
-    }
-    if (child_pid > 0) {
-        reap(child_pid, c.SIGKILL, 0);
-        child_pid = 0;
     }
     if (a11y_hub) |*hub| {
         hub.deinit();
@@ -1152,8 +1154,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (c.getenv("SKETERM_SMOKE_E2E_OFFLOAD_ONLY") != null) {
         const app = drive orelse return fail("focused offload smoke needs the isolated Wayland display");
         if (offloadPolicyStage(allocator, app, sock_path)) |why| return failMsg(why);
-        // The general rig SIGKILLs its GUI. This stage must observe normal
-        // surface destruction, not mistake a truncated trace for a leak.
+        // The trace has to hold the surfaces' destruction, so the window
+        // is closed here and not left to `teardown`.
         app.closeWindow(mainWin(app).id) catch return fail("offload final window close failed");
         const exit_deadline = clock.nowMs() + 10_000;
         var exit_status: c_int = 0;
@@ -8373,9 +8375,7 @@ fn viewerMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const
         return why;
     }
 
-    _ = c.kill(viewer_pid, c.SIGKILL);
-    var vst: c_int = 0;
-    _ = c.waitpid(viewer_pid, &vst, 0);
+    reap(viewer_pid, c.SIGTERM, WINDOW_END_MS);
     viewer_pid = -1;
     _ = app.drainLive(2_000);
     return null;
@@ -12612,9 +12612,7 @@ fn quickLookStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const 
         return "the reopened quick-look viewer did not close";
     }
 
-    _ = c.kill(qlfiles_pid, c.SIGKILL);
-    var qst: c_int = 0;
-    _ = c.waitpid(qlfiles_pid, &qst, 0);
+    reap(qlfiles_pid, c.SIGTERM, WINDOW_END_MS);
     qlfiles_pid = -1;
     _ = app.drainLive(2_000);
     return null;
