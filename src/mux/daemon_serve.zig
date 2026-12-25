@@ -140,6 +140,7 @@ const WelcomeBase = struct {
     version: []const u8,
     build: []const u8,
     build_time: i64,
+    build_count: i64,
     audio_opus: bool,
     video: bool,
     video_codecs: []const []const u8,
@@ -270,6 +271,7 @@ pub fn handleFrame(self: *Daemon, cl: *Client, frame: wire.Frame) void {
                 // this daemon when it is idle (Conn.upgradeStaleIdle).
                 .build = build_options.commit,
                 .build_time = build_options.commit_time,
+                .build_count = build_options.commit_count,
                 .audio_opus = opuscodec.available(),
                 // Pre-negotiation meaning ("this daemon encodes H.264"),
                 // kept for old clients; `video_codecs` is the full
@@ -507,13 +509,13 @@ pub fn handleQuitIdle(self: *Daemon, cl: *Client, payload: []const u8) void {
         return;
     }
     var buf: [192]u8 = undefined;
-    const Req = struct { handover: bool = false, version: []const u8 = "", build_time: ?i64 = null };
+    const Req = struct { handover: bool = false, version: []const u8 = "", build_time: ?i64 = null, build_count: i64 = 0 };
     var handover = false;
     var newer = false;
     if (std.json.parseFromSlice(Req, self.allocator, payload, .{ .ignore_unknown_fields = true })) |parsed| {
         defer parsed.deinit();
         handover = parsed.value.handover;
-        newer = (upgrade.Build{ .version = parsed.value.version, .time = parsed.value.build_time }).newerThan(.mine);
+        newer = (upgrade.Build{ .version = parsed.value.version, .time = parsed.value.build_time, .count = parsed.value.build_count }).newerThan(.mine);
     } else |_| {}
     if (!newer) {
         log.info("stays: asked to retire by a client that is not a newer build", .{});

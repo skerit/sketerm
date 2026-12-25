@@ -173,9 +173,9 @@ pub const FrameType = enum(u8) {
     udp_ticket_req = 26,
     /// Ask an IDLE daemon (no sessions, no running jobs or transfers)
     /// to exit so the next connect autostarts the freshly deployed
-    /// binary. JSON { handover?, version?, build_time? }; answered `.ok`
-    /// { ok, error? } — ok:false = busy, or the client did not prove
-    /// with the last two that its build is newer (upgrade.zig; until
+    /// binary. JSON { handover?, version?, build_time?, build_count? };
+    /// answered `.ok` { ok, error? } — ok:false = busy, or the client did
+    /// not prove with the last three that its build is newer (upgrade.zig; until
     /// 0.2.6 no client sent them), and nothing happens. Only sent to
     /// daemons whose welcome advertises `quit_idle:true`; older daemons
     /// never see the frame.

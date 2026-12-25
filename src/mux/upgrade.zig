@@ -15,10 +15,13 @@ const SpinLock = @import("../util/spinlock.zig").SpinLock;
 /// announcement itself.
 pub const Build = struct {
     version: []const u8 = "",
-    /// Unix seconds of the commit.
+    /// The newest commit time in its history, unix seconds: that of the last commit alone may lie behind an earlier
+    /// one from a computer whose clock was ahead.
     time: ?i64 = null,
+    /// How long that history is, for two builds after such a commit.
+    count: i64 = 0,
 
-    pub const mine: Build = .{ .version = build_options.version, .time = build_options.commit_time };
+    pub const mine: Build = .{ .version = build_options.version, .time = build_options.commit_time, .count = build_options.commit_count };
 
     /// False whenever it cannot be told: a daemon that stays is never wrong.
     pub fn newerThan(self: Build, other: Build) bool {
@@ -29,7 +32,8 @@ pub const Build = struct {
         }
         const a = self.time orelse return false;
         const b = other.time orelse return true;
-        return a != 0 and b != 0 and a > b;
+        if (a == 0 or b == 0) return false;
+        return if (a != b) a > b else self.count > other.count;
     }
 };
 
@@ -102,6 +106,10 @@ test "only a build that is known to be newer replaces another" {
     try t.expect(later.newerThan(release));
     try t.expect(!release.newerThan(later));
     try t.expect(!release.newerThan(release));
+    // After a commit from the future only the length of the history grows.
+    const ahead: Build = .{ .version = "0.2.6", .time = 1_900_000_000, .count = 40 };
+    const after: Build = .{ .version = "0.2.6", .time = 1_900_000_000, .count = 42 };
+    try t.expect(after.newerThan(ahead) and !ahead.newerThan(after) and !after.newerThan(after));
     // A build without a time neither replaces nor is replaced within its version.
     try t.expect(dev.newerThan(old));
     try t.expect(!dev.newerThan(release));

@@ -463,8 +463,9 @@ pub const Conn = struct {
     /// The daemon's semver as its welcome announced it ("" = none).
     server_version: [32]u8 = undefined,
     server_version_len: usize = 0,
-    /// The commit time of the daemon's build (`upgrade.Build.time`).
+    /// Where the daemon's build stands (`upgrade.Build.time` and `count`).
     server_build_time: ?i64 = null,
+    server_build_count: i64 = 0,
     /// Independent panel relay capability advertised by the daemon.
     panel_rpc: u8 = 0,
     attach_identity_pending: bool = false,
@@ -764,6 +765,7 @@ pub const Conn = struct {
         self.server_build_len = 0;
         self.server_version_len = 0;
         self.server_build_time = null;
+        self.server_build_count = 0;
         const Probe = struct {
             proto: u32 = 1,
             server_proto: ?u32 = null,
@@ -773,6 +775,7 @@ pub const Conn = struct {
             build: []const u8 = "",
             version: []const u8 = "",
             build_time: ?i64 = null,
+            build_count: i64 = 0,
             pdf_preview: bool = false,
         };
         if (std.json.parseFromSlice(Probe, allocator, payload, .{ .ignore_unknown_fields = true })) |parsed| {
@@ -792,6 +795,7 @@ pub const Conn = struct {
             self.server_version_len = @min(parsed.value.version.len, self.server_version.len);
             @memcpy(self.server_version[0..self.server_version_len], parsed.value.version[0..self.server_version_len]);
             self.server_build_time = parsed.value.build_time;
+            self.server_build_count = parsed.value.build_count;
             self.snapshot_version = if (parsed.value.snapshot > 0)
                 @min(parsed.value.snapshot, @import("snapshot.zig").SNAPSHOT_VERSION)
             else if (self.proto >= 6)
@@ -813,7 +817,12 @@ pub const Conn = struct {
     /// is not enough: see upgrade.zig for what two that replaced each
     /// other did.
     pub fn buildStale(self: *const Conn) bool {
-        return upgrade.Build.mine.newerThan(.{ .version = self.serverVersion(), .time = self.server_build_time });
+        return upgrade.Build.mine.newerThan(self.serverOrder());
+    }
+
+    /// What orders the daemon's build.
+    pub fn serverOrder(self: *const Conn) upgrade.Build {
+        return .{ .version = self.serverVersion(), .time = self.server_build_time, .count = self.server_build_count };
     }
 
     /// Ask a STALE and IDLE daemon to shut down so the caller's
@@ -843,6 +852,7 @@ pub const Conn = struct {
                 .handover = self.caps.worker_handover,
                 .version = mine.version,
                 .build_time = mine.time,
+                .build_count = mine.count,
             }) catch return false;
             const f = self.recvExpectFor(&.{.ok}, 5_000) catch return false;
             defer f.deinit(allocator);

@@ -446,9 +446,11 @@ behind, process a batch and re-tick immediately.
 ## Stale daemons self-upgrade when idle
 
 **Only a NEWER build replaces a daemon** (`src/mux/upgrade.zig`). The welcome announces `build`
-(git describe, a name), `version` and `build_time` (commit time; 0 = not stamped by git: a dev or
-tarball build, ordered by its version alone; absent = older than the announcement). A client asks
-only when `Build.mine` is newer, and puts its own version and time into `quit_idle`; the daemon
+(git describe, a name), `version`, `build_time` (the NEWEST commit time in its history, because one
+commit from a computer whose clock was ahead made every later build look older; 0 = not stamped by
+git: a dev or tarball build, ordered by its version alone; absent = older than the announcement)
+and `build_count` (the length of that history, for builds that share such a time). A client asks
+only when `Build.mine` is newer, and puts its own order into `quit_idle`; the daemon
 refuses whoever does not prove to be newer. Both halves are needed: up to 0.2.6 "another build"
 meant "a stale build", so after an install the old windows and the new ones replaced each other's
 daemon about once a second (`file_transfers` asks at EVERY connect, and each handover made the

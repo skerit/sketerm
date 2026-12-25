@@ -133,13 +133,19 @@ pub fn build(b: *std.Build) void {
     // (no test asserts a real one) unless `-Dstamp=true`.
     const git_commit = runCapture(b, &.{ "git", "-C", compat.rootPath(b), "describe", "--always", "--dirty" }) orelse "unknown";
     const git_date = runCapture(b, &.{ "git", "-C", compat.rootPath(b), "log", "-1", "--format=%cd", "--date=format:%Y-%m-%d %H:%M" }) orelse "unknown";
-    // Orders two builds (src/mux/upgrade.zig); a dirty tree is newer than its commit.
-    const git_time = std.fmt.parseInt(i64, runCapture(b, &.{ "git", "-C", compat.rootPath(b), "log", "-1", "--format=%ct" }) orelse "0", 10) catch 0;
-    const dirty = git_time != 0 and std.mem.endsWith(u8, git_commit, "-dirty");
+    // What orders two builds (src/mux/upgrade.zig). The newest time of the whole history, not that of its last commit:
+    // one commit from a computer whose clock was ahead made every later build look older. The number of commits
+    // decides between builds that share such a time; a dirty tree is newer than its commit.
+    var git_time: i64 = 0;
+    var git_count: i64 = 0;
+    var times = std.mem.tokenizeScalar(u8, runCapture(b, &.{ "git", "-C", compat.rootPath(b), "log", "--format=%ct" }) orelse "", '\n');
+    while (times.next()) |line| : (git_count += 2) git_time = @max(git_time, std.fmt.parseInt(i64, line, 10) catch 0);
+    if (git_time != 0 and std.mem.endsWith(u8, git_commit, "-dirty")) git_count += 1;
     const release_facts: OptionFacts = .{
         .commit = git_commit,
         .commit_date = git_date,
-        .commit_time = git_time + @intFromBool(dirty),
+        .commit_time = git_time,
+        .commit_count = git_count,
         .winstream_sck = native_sck,
         .video = video.enabled,
         .video_av1enc = video.av1enc,
@@ -152,6 +158,7 @@ pub fn build(b: *std.Build) void {
         dev_facts.commit = DEV_STAMP;
         dev_facts.commit_date = DEV_STAMP;
         dev_facts.commit_time = 0;
+        dev_facts.commit_count = 0;
     }
     const release: Profile = .{
         .optimize = optimize,
@@ -373,6 +380,7 @@ pub fn build(b: *std.Build) void {
         .commit = git_commit,
         .commit_date = git_date,
         .commit_time = release_facts.commit_time,
+        .commit_count = release_facts.commit_count,
         .winstream_sck = false,
         .video = false,
         .video_av1enc = false,
@@ -385,6 +393,7 @@ pub fn build(b: *std.Build) void {
     portable_test_facts.commit = dev_facts.commit;
     portable_test_facts.commit_date = dev_facts.commit_date;
     portable_test_facts.commit_time = dev_facts.commit_time;
+    portable_test_facts.commit_count = dev_facts.commit_count;
     // The OS-specific process primitives (`platform.parentOf` and the
     // `sketerm mcp agents` walk over it) compiled for the portable target,
     // like atomicwrite above; nothing the daemon links reaches them.
@@ -1357,8 +1366,10 @@ const DEV_STAMP = "dev";
 const OptionFacts = struct {
     commit: []const u8,
     commit_date: []const u8,
-    /// Unix seconds; 0 when git did not say or the artifact is not stamped.
+    /// The newest commit time in the history, unix seconds; 0 when git did not say or the artifact is not stamped.
     commit_time: i64,
+    /// Twice the number of commits, one more with uncommitted changes.
+    commit_count: i64,
     winstream_sck: bool,
     video: bool,
     video_av1enc: bool,
@@ -1392,6 +1403,7 @@ fn addFactOptions(o: *std.Build.Step.Options, glib: bool, f: OptionFacts) void {
     o.addOption([]const u8, "commit", f.commit);
     o.addOption([]const u8, "commit_date", f.commit_date);
     o.addOption(i64, "commit_time", f.commit_time);
+    o.addOption(i64, "commit_count", f.commit_count);
     o.addOption(bool, "winstream_sck", f.winstream_sck);
     o.addOption(bool, "video", f.video);
     o.addOption(bool, "video_av1enc", f.video_av1enc);
