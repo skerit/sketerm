@@ -24634,3 +24634,10 @@ is `zig fmt`-clean under 0.16.
   paper first, then the engine lays the page out for that paper (`PrintPdf.sheet_w`, `sheet_h`).
   Print to PDF stays, in Tools and the page's own menu. Rigs have the printer that is a file, and
   no other.
+
+## 2026-12-25: a drag holds its button
+
+- A page sees the mouse button held while the pointer moves (`event.buttons`), from the window and
+  from `web_input` alike. It read 0 on every move between a down and its up, so what is carried by
+  pointer events (sliders, maps, sortable lists) let go at the first move. The buttons travel as
+  `mod_button_*` in the modifiers. Found by an assistant that could try no drag.

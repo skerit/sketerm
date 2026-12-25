@@ -161,6 +161,16 @@ pub fn modsOf(ctrl: *c.GtkEventController) u32 {
     return modsFromState(c.gtk_event_controller_get_current_event_state(ctrl));
 }
 
+/// `modsOf` with the mouse buttons that are down, for a pointer event.
+fn pointerModsOf(ctrl: *c.GtkEventController) u32 {
+    const state: c_int = @intCast(c.gtk_event_controller_get_current_event_state(ctrl));
+    var mods = modsOf(ctrl);
+    if (state & c.GDK_BUTTON1_MASK != 0) mods |= proto.mod_button_left;
+    if (state & c.GDK_BUTTON2_MASK != 0) mods |= proto.mod_button_middle;
+    if (state & c.GDK_BUTTON3_MASK != 0) mods |= proto.mod_button_right;
+    return mods;
+}
+
 /// GTK reports wheel notches (1.0 per click); Chromium's unit is 120
 /// per notch.
 pub fn wheelDelta(d: f64) i32 {
@@ -239,23 +249,23 @@ pub fn wireInput(comptime S: type, area: *c.GtkWidget, user: *anyopaque) ?Contro
 fn Trampolines(comptime S: type) type {
     return struct {
         fn onMotion(ctrl: *c.GtkEventControllerMotion, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
-            S.pointer(user, .move, x, y, 0, 0, modsOf(@ptrCast(ctrl)));
+            S.pointer(user, .move, x, y, 0, 0, pointerModsOf(@ptrCast(ctrl)));
         }
 
         fn onPointerLeave(ctrl: *c.GtkEventControllerMotion, user: ?*anyopaque) callconv(.c) void {
             // A leave carries no position; a sink that wants the last
             // one it saw substitutes it.
-            S.pointer(user, .leave, 0, 0, 0, 0, modsOf(@ptrCast(ctrl)));
+            S.pointer(user, .leave, 0, 0, 0, 0, pointerModsOf(@ptrCast(ctrl)));
         }
 
         fn onPressed(g: *c.GtkGestureClick, n: c_int, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
             const button = cefButton(c.gtk_gesture_single_get_current_button(@ptrCast(g)));
-            S.pointer(user, .down, x, y, button, @intCast(@max(n, 1)), modsOf(@ptrCast(g)));
+            S.pointer(user, .down, x, y, button, @intCast(@max(n, 1)), pointerModsOf(@ptrCast(g)));
         }
 
         fn onReleased(g: *c.GtkGestureClick, n: c_int, x: f64, y: f64, user: ?*anyopaque) callconv(.c) void {
             const button = cefButton(c.gtk_gesture_single_get_current_button(@ptrCast(g)));
-            S.pointer(user, .up, x, y, button, @intCast(@max(n, 1)), modsOf(@ptrCast(g)));
+            S.pointer(user, .up, x, y, button, @intCast(@max(n, 1)), pointerModsOf(@ptrCast(g)));
         }
 
         fn onScroll(ctrl: *c.GtkEventControllerScroll, dx: f64, dy: f64, user: ?*anyopaque) callconv(.c) c.gboolean {

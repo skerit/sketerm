@@ -8590,6 +8590,50 @@ fn runPastStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) voi
     pass("stage np kept history (back and forward beyond the engine's own list, a link ends what was ahead, a discarded view keeps it)");
 }
 
+/// Its title is every pointer event heard, with the buttons the page sees.
+const buttons_page = "<title>-</title><body style='margin:0;height:100vh;touch-action:none'><script>let s='';" ++
+    "for(const k of ['down','move','up'])addEventListener('pointer'+k,e=>{s+=k[0]+e.buttons+' ';document.title='ptr '+s});document.title='ptr'</script>";
+
+fn runPointerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    var sock_buf: [96]u8 = undefined;
+    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/pointer.sock", .{dir}, 0) catch fail("pointer sock path");
+    var cache_buf: [96]u8 = undefined;
+    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/pointer-cache", .{dir}, 0) catch fail("pointer cache path");
+    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
+    g_pid = pid;
+    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-pointer" });
+    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
+    cl.send(proto.Navigate{ .view = view_id, .url = "data:text/html," ++ buttons_page });
+    if (!cl.waitTitle("ptr", 30_000)) fail("stage pb: the page never loaded");
+    _ = cl.drive(300, 0);
+    const held = [_]struct { kind: proto.PointerKind, button: u8 = 0, mods: u32 = 0 }{
+        .{ .kind = .move },
+        .{ .kind = .down },
+        .{ .kind = .move, .mods = proto.mod_button_left },
+        .{ .kind = .move, .mods = proto.mod_button_left },
+        .{ .kind = .up, .mods = proto.mod_button_left },
+        .{ .kind = .move },
+        .{ .kind = .down, .button = 1 },
+        .{ .kind = .move, .mods = proto.mod_button_middle },
+        .{ .kind = .up, .button = 1, .mods = proto.mod_button_middle },
+    };
+    for (held, 0..) |h, i| {
+        cl.send(proto.InputPointer{ .view = view_id, .kind = @intFromEnum(h.kind), .x = 100 + @as(i32, @intCast(i)) * 20, .y = 100, .button = h.button, .clicks = 1, .mods = h.mods });
+        // Moves that come close together are one to the page.
+        _ = cl.drive(120, 0);
+    }
+    const want = "ptr m0 d1 m1 m1 u0 m0 d4 m4 u0";
+    if (!cl.waitTitle(want, 10_000)) {
+        std.debug.print("smoke-web: want '{s}', the page heard '{s}'\n", .{ want, cl.titleSlice() });
+        fail("stage pb: a drag does not reach the page with its button held");
+    }
+    cl.send(proto.ViewDestroy{ .view = view_id });
+    cl.deinit();
+    reapHelper(pid, "stage pb");
+    pass("stage pb mouse buttons (a page sees them held through a drag, and gone with the release)");
+}
+
 fn runGlobalsStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     var http = HttpProbe{ .body = globals_page };
     if (!http.start()) fail("stage gl: HTTP fixture did not start");
@@ -11113,6 +11157,7 @@ const OWN_HELPER = [_]struct { name: [:0]const u8, stages: []const *const fn (st
     .{ .name = "HUNG", .stages = &.{runHungStage} },
     .{ .name = "LOGIN", .stages = &.{runLoginStage} },
     .{ .name = "PAST", .stages = &.{runPastStage} },
+    .{ .name = "POINTER", .stages = &.{runPointerStage} },
     .{ .name = "DT", .stages = &.{runDevtoolsTimingStage} },
     .{ .name = "FEDCM", .stages = &.{runFedcmStage} },
     .{ .name = "ENCODED", .stages = &.{runEncodedStage} },
@@ -11126,7 +11171,7 @@ const SUITE = rigparts.Suite{
     .rig = "smoke-web",
     .env = "SKETERM_SMOKE_WEB",
     .mark = "smoke-web: FAIL ",
-    .parts = &.{ "BASE", "HUNG", "LOGIN", "PAST", "WEBEXT", "UBO", "LIFECYCLE", "COOKIE_SYNC", "FL", "OBSERVE", "CAPTURE", "FEDCM", "ENCODED", "DT", "GLOBALS", "SHM", "ROUTE" },
+    .parts = &.{ "BASE", "HUNG", "LOGIN", "PAST", "POINTER", "WEBEXT", "UBO", "LIFECYCLE", "COOKIE_SYNC", "FL", "OBSERVE", "CAPTURE", "FEDCM", "ENCODED", "DT", "GLOBALS", "SHM", "ROUTE" },
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {

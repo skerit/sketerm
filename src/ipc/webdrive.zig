@@ -285,6 +285,8 @@ pub const MotionDone = struct {
 pub const View = struct {
     max_fps: ?u16 = null,
     id: u32,
+    /// Mouse buttons `sendInput` holds in this view, as `mod_button_*`.
+    held: u32 = 0,
     w: u16,
     h: u16,
     emulation: Emulation = .{},
@@ -3904,11 +3906,22 @@ pub const Engine = struct {
     /// once the view has painted. Coordinates are logical viewport pixels.
     pub fn sendInput(self: *Engine, frame: anytype) !void {
         if (!self.ensure()) return error.Unavailable;
-        if (self.findView(frame.view) == null) return error.NoView;
+        const view = self.findView(frame.view) orelse return error.NoView;
         // A bare IME commit inserts nothing in a windowless browser; text rides the clipboard path.
         if (@TypeOf(frame) == proto.InputPaste and !self.has(.clipboard)) return error.NoTextInput;
+        const held = view.held;
         self.awaitFirstPaint(frame.view, 5_000);
-        self.send(frame) catch return error.Unavailable;
+        var out = frame;
+        if (@TypeOf(frame) == proto.InputPointer or @TypeOf(frame) == proto.InputScroll) out.mods |= held;
+        self.send(out) catch return error.Unavailable;
+        if (@TypeOf(frame) != proto.InputPointer) return;
+        const v = self.findView(frame.view) orelse return;
+        const button = proto.buttonMod(frame.button);
+        switch (@as(proto.PointerKind, @enumFromInt(frame.kind))) {
+            .down => v.held |= button,
+            .up => v.held &= ~button,
+            else => {},
+        }
     }
 
     /// One painted frame of a view, as straight RGBA in its PIXEL size
@@ -8391,9 +8404,19 @@ test "coordinate input reaches the wire as the GUI's own frames" {
         const down = try proto.decode(proto.InputPointer, (try reader.next()).?.payload);
         try std.testing.expectEqual(@as(i32, 45), down.y);
         try std.testing.expectEqual(proto.mod_shift, down.mods);
-        try std.testing.expectEqual(@as(i32, 120), (try proto.decode(proto.InputScroll, (try reader.next()).?.payload)).dy);
+        const wheel = try proto.decode(proto.InputScroll, (try reader.next()).?.payload);
+        try std.testing.expectEqual(@as(i32, 120), wheel.dy);
+        try std.testing.expectEqual(proto.mod_button_right, wheel.mods);
         try std.testing.expectEqual(@as(u32, 0xffe1), (try proto.decode(proto.InputKey, (try reader.next()).?.payload)).keyval);
         try std.testing.expect((try reader.next()) == null);
+    }
+    // A move carries the button until it is up again, and the up itself too.
+    for ([_]proto.PointerKind{ .move, .up, .move }) |kind|
+        try pair.eng.sendInput(proto.InputPointer{ .view = view.id, .kind = @intFromEnum(kind), .x = 1, .y = 1, .button = if (kind == .up) 2 else 0, .clicks = 1, .mods = 0 });
+    {
+        var reader = proto.Reader.init(pair.drain(&buf));
+        for ([_]u32{ proto.mod_button_right, proto.mod_button_right, 0 }) |want|
+            try std.testing.expectEqual(want, (try proto.decode(proto.InputPointer, (try reader.next()).?.payload)).mods);
     }
 
     // 2. Text insertion needs the helper's clipboard capability; without it nothing is sent.

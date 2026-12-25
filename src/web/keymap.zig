@@ -321,6 +321,9 @@ pub fn eventFlags(mods: u32) u32 {
     if (mods & 8 != 0) out |= flag_command;
     if (mods & 16 != 0) out |= flag_caps_lock;
     if (mods & 32 != 0) out |= flag_num_lock;
+    if (mods & 64 != 0) out |= flag_left_mouse;
+    if (mods & 128 != 0) out |= flag_middle_mouse;
+    if (mods & 256 != 0) out |= flag_right_mouse;
     return out;
 }
 

@@ -1209,6 +1209,21 @@ pub const mod_alt: u32 = 4;
 pub const mod_super: u32 = 8;
 pub const mod_capslock: u32 = 16;
 pub const mod_numlock: u32 = 32;
+/// Mouse buttons that are down while the pointer moves, on pointer and wheel
+/// frames: without them a page takes a drag for a hover (`event.buttons`). An
+/// older helper ignores the bits.
+pub const mod_button_left: u32 = 64;
+pub const mod_button_middle: u32 = 128;
+pub const mod_button_right: u32 = 256;
+
+/// The bit of an `InputPointer.button`.
+pub fn buttonMod(button: u8) u32 {
+    return switch (button) {
+        1 => mod_button_middle,
+        2 => mod_button_right,
+        else => mod_button_left,
+    };
+}
 
 pub const Rect = struct { x: u16, y: u16, w: u16, h: u16 };
 
