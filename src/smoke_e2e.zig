@@ -820,7 +820,7 @@ const PARTS = [_]Part{
         stage(assistantNamedWebStage, .{ .app, .sock, .rt }, "named assistant browser: the badge listed the broker-owned engine and Watch opened its page"),
     } },
     .{ .name = "EDITOR_LANG", .stages = &.{
-        stage(editorlang_stage.stage, .{ .app, .sock, .rt }, "editor languages: Python/Makefile/TypeScript highlighted, Ctrl+/ wrote each language's comment token, string brackets refused (tree and lexical), Makefile Tab wrote a tab, .editorconfig and the palette override set the indentation"),
+        stage(editorlang_stage.stage, .{ .app, .sock, .rt }, "editor languages: Python highlighted, Ctrl+/ wrote its comment token, a string's bracket refused, .editorconfig and the palette override set the indentation, Tab followed both"),
     } },
     // Its file chooser would open on the user's own screen otherwise.
     .{ .name = "WEB_MANAGERS", .env = &.{.{ "GDK_DEBUG", "no-portals" }}, .stages = &.{

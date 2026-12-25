@@ -1,16 +1,15 @@
-//! smoke-e2e stage: the editor's language coverage, driven through the
-//! entry points a user has. Real files are opened with `new-editor-tab`,
-//! keys go through the real seat (Tab, Ctrl+/), a palette command goes
-//! through the real palette, and the verdicts read back the document
-//! (`get-text`) and the view's own language state (`editor-lang`, the
-//! same functions the renderer and the status line call).
+//! smoke-e2e stage: what the editor knows of a document's language, as its
+//! user meets it. A real file is opened with `new-editor-tab`, keys go
+//! through the real seat (Tab, Ctrl+/), a palette command goes through the
+//! real palette, and the verdicts read back the document (`get-text`) and
+//! the view's own language state (`editor-lang`, the same functions the
+//! renderer and the status line call).
 //!
-//! Covered: Python, a Makefile and TypeScript highlighted by their
-//! grammars; toggle-comment writing each language's own token; bracket
-//! matching refusing a bracket inside a string (tree path) and in a
-//! grammar-less language (lexical path, Ruby); Tab inserting a hard tab
-//! in a Makefile; `.editorconfig` beating the file's content; and the
-//! per-tab indentation override from the command palette.
+//! One Python file goes through all of it: coloured by its grammar, a
+//! bracket in a string no partner, its own comment token, `.editorconfig`
+//! beating the file's content, and the palette beating both. What differs
+//! from language to language is unit-tested (`editor/doclang.zig`,
+//! `syntax.zig`, `lexical.zig`).
 
 const std = @import("std");
 const c = @import("../c.zig").c;
@@ -170,20 +169,9 @@ pub fn mkdir(path: []const u8) void {
     _ = c.mkdir(z.ptr, 0o755);
 }
 
-const PY_SRC =
-    \\def f(a):
-    \\    s = "(( not a bracket"
-    \\    return g(a)
-    \\
-;
-const MAKE_SRC = "all:\n\techo hi\n";
-const TS_SRC =
-    \\interface P { x: number }
-    \\function g(p: P): string { return "[)" + p.x; }
-    \\
-;
-const RB_SRC = "puts(\"(\", foo(1)) # )\n";
-const EC_TEXT =
+/// Indented with tabs, against its .editorconfig.
+const SOURCE = "def f(a):\n\ts = \"(( not a bracket\"\n\treturn g(a)\n";
+const EDITORCONFIG =
     \\root = true
     \\
     \\[*.py]
@@ -191,7 +179,6 @@ const EC_TEXT =
     \\indent_size = 2
     \\
 ;
-const EC_PY_SRC = "def f():\n\treturn 1\n";
 
 fn expectEq(got: []const u8, want: []const u8, comptime what: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, got, want)) return null;
@@ -207,136 +194,59 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
     const a = ctx.a();
 
     const dir = std.fmt.allocPrint(a, "{s}/langs", .{rt}) catch return "fmt";
-    const ec_dir = std.fmt.allocPrint(a, "{s}/langs/ec", .{rt}) catch return "fmt";
     mkdir(dir);
-    mkdir(ec_dir);
-    const py = std.fmt.allocPrint(a, "{s}/tool.py", .{dir}) catch return "fmt";
-    const mk = std.fmt.allocPrint(a, "{s}/Makefile", .{dir}) catch return "fmt";
-    const ts = std.fmt.allocPrint(a, "{s}/app.ts", .{dir}) catch return "fmt";
-    const rb = std.fmt.allocPrint(a, "{s}/notes.rb", .{dir}) catch return "fmt";
-    const ec = std.fmt.allocPrint(a, "{s}/.editorconfig", .{ec_dir}) catch return "fmt";
-    const ec_py = std.fmt.allocPrint(a, "{s}/tabbed.py", .{ec_dir}) catch return "fmt";
-    if (!writeFile(py, PY_SRC) or !writeFile(mk, MAKE_SRC) or !writeFile(ts, TS_SRC) or
-        !writeFile(rb, RB_SRC) or !writeFile(ec, EC_TEXT) or !writeFile(ec_py, EC_PY_SRC))
-        return "could not write the language fixtures";
+    const file = std.fmt.allocPrint(a, "{s}/tool.py", .{dir}) catch return "fmt";
+    const rules = std.fmt.allocPrint(a, "{s}/.editorconfig", .{dir}) catch return "fmt";
+    if (!writeFile(file, SOURCE) or !writeFile(rules, EDITORCONFIG)) return "could not write the language fixtures";
 
-    // ---- Python: grammar colours, tree brackets, `#` comments
-    {
-        const pane = ctx.open(py) orelse return "new-editor-tab for tool.py failed";
-        const i = ctx.waitInfo(pane, 0) orelse return "tool.py never finished loading";
-        if (expectEq(i.language, "Python", "tool.py language")) |e| return e;
-        if (!i.grammar or !i.highlighted) return "tool.py is not highlighted by its grammar";
-        if (expectEq(i.kind_at, "keyword", "tool.py kind of `def`")) |e| return e;
-        if (expectEq(i.comment_open, "#", "Python comment token")) |e| return e;
-        if (std.mem.indexOf(u8, i.status, "Python, Spaces: 4") == null) {
-            std.debug.print("smoke-e2e editor-lang: status '{s}'\n", .{i.status});
-            return "the status line does not show Python's language and indentation";
-        }
-        const in_str = std.mem.indexOf(u8, PY_SRC, "((").?;
-        const s = ctx.info(pane, in_str) orelse return "editor-lang at the string failed";
-        if (expectEq(s.kind_at, "string", "tool.py kind inside the string")) |e| return e;
-        if (s.pair_open) |po| {
-            if (po == in_str) return "tool.py: a bracket inside a string matched (tree path)";
-        }
-        const call = std.mem.indexOf(u8, PY_SRC, "g(a)").? + 1;
-        const p = ctx.info(pane, call) orelse return "editor-lang at g( failed";
-        if (p.pair_open != call or p.pair_close != call + 2) return "tool.py: g(a) did not pair its brackets";
-
-        if (!ctx.focus(pane)) return "could not focus tool.py";
-        app.pressKey(null, "ctrl+/") catch return "injecting Ctrl+/ failed";
-        if (!ctx.waitTextPrefix(pane, "# def f(a):")) return "Ctrl+/ in tool.py did not write a `#` comment";
+    const pane = ctx.open(file) orelse return "new-editor-tab for tool.py failed";
+    const i = ctx.waitInfo(pane, 0) orelse return "tool.py never finished loading";
+    if (expectEq(i.language, "Python", "language")) |e| return e;
+    if (!i.grammar or !i.highlighted) return "tool.py is not highlighted by its grammar";
+    if (expectEq(i.kind_at, "keyword", "kind of `def`")) |e| return e;
+    if (expectEq(i.comment_open, "#", "comment token")) |e| return e;
+    if (expectEq(i.indent_style, "spaces", "indent style")) |e| return e;
+    if (expectEq(i.indent_source, "editorconfig", "indent source")) |e| return e;
+    if (i.indent_size != 2) return "tool.py did not take indent_size = 2 from .editorconfig";
+    if (std.mem.indexOf(u8, i.status, "Python, Spaces: 2 (.editorconfig)") == null) {
+        std.debug.print("smoke-e2e editor-lang: status '{s}'\n", .{i.status});
+        return "the status line does not show the language and the indentation with its source";
     }
 
-    // ---- Makefile: grammar, and Tab writes a hard tab
-    {
-        const pane = ctx.open(mk) orelse return "new-editor-tab for Makefile failed";
-        const i = ctx.waitInfo(pane, 0) orelse return "Makefile never finished loading";
-        if (expectEq(i.language, "Makefile", "Makefile language")) |e| return e;
-        if (!i.grammar or !i.highlighted) return "the Makefile is not highlighted by its grammar";
-        if (expectEq(i.indent_style, "tabs", "Makefile indent style")) |e| return e;
-        if (expectEq(i.indent_source, "language", "Makefile indent source")) |e| return e;
-        if (expectEq(i.comment_open, "#", "Makefile comment token")) |e| return e;
-        if (!ctx.focus(pane)) return "could not focus the Makefile";
-        app.pressKey(null, "tab") catch return "injecting Tab failed";
-        if (!ctx.waitTextPrefix(pane, "\tall:")) return "Tab in a Makefile did not insert a hard tab";
-    }
+    const in_str = std.mem.indexOf(u8, SOURCE, "((").?;
+    const s = ctx.info(pane, in_str) orelse return "editor-lang at the string failed";
+    if (expectEq(s.kind_at, "string", "kind inside the string")) |e| return e;
+    if (s.pair_open == in_str) return "a bracket inside a string matched";
+    const call = std.mem.indexOf(u8, SOURCE, "g(a)").? + 1;
+    const p = ctx.info(pane, call) orelse return "editor-lang at g( failed";
+    if (p.pair_open != call or p.pair_close != call + 2) return "g(a) did not pair its brackets";
 
-    // ---- TypeScript: grammar colours, tree brackets, `//` comments
-    {
-        const pane = ctx.open(ts) orelse return "new-editor-tab for app.ts failed";
-        const i = ctx.waitInfo(pane, 0) orelse return "app.ts never finished loading";
-        if (expectEq(i.language, "TypeScript", "app.ts language")) |e| return e;
-        if (expectEq(i.lsp_id, "typescript", "app.ts LSP languageId")) |e| return e;
-        if (!i.grammar or !i.highlighted) return "app.ts is not highlighted by its grammar";
-        if (expectEq(i.kind_at, "keyword", "app.ts kind of `interface`")) |e| return e;
-        const in_str = std.mem.indexOf(u8, TS_SRC, "[)").?;
-        const s = ctx.info(pane, in_str) orelse return "editor-lang at the TS string failed";
-        if (s.pair_open) |po| {
-            if (po == in_str) return "app.ts: a bracket inside a string matched (tree path)";
-        }
-        const body = std.mem.indexOf(u8, TS_SRC, "{ return").?;
-        const b = ctx.info(pane, body) orelse return "editor-lang at the TS body failed";
-        if (b.pair_open != body or b.pair_close != std.mem.lastIndexOfScalar(u8, TS_SRC, '}').?)
-            return "app.ts: the function body's braces did not pair";
-        if (!ctx.focus(pane)) return "could not focus app.ts";
-        app.pressKey(null, "ctrl+/") catch return "injecting Ctrl+/ failed";
-        if (!ctx.waitTextPrefix(pane, "// interface P")) return "Ctrl+/ in app.ts did not write a `//` comment";
-    }
+    if (!ctx.focus(pane)) return "could not focus tool.py";
+    app.pressKey(null, "ctrl+/") catch return "injecting Ctrl+/ failed";
+    if (!ctx.waitTextPrefix(pane, "# def f(a):")) return "Ctrl+/ did not write a `#` comment";
+    if (tabAtStart(&ctx, pane, "  # def f(a):")) return "Tab under .editorconfig did not insert two spaces";
 
-    // ---- Ruby (no grammar): the lexical rules still skip the string
-    {
-        const pane = ctx.open(rb) orelse return "new-editor-tab for notes.rb failed";
-        const i = ctx.waitInfo(pane, null) orelse return "notes.rb never finished loading";
-        if (expectEq(i.language, "Ruby", "notes.rb language")) |e| return e;
-        if (i.grammar) return "Ruby unexpectedly has a grammar; this stage needs a grammar-less language";
-        if (expectEq(i.comment_open, "#", "Ruby comment token")) |e| return e;
-        const open_paren = std.mem.indexOfScalar(u8, RB_SRC, '(').?;
-        const close_paren = std.mem.indexOf(u8, RB_SRC, ") #").?;
-        const p = ctx.info(pane, open_paren) orelse return "editor-lang at puts( failed";
-        if (p.pair_open != open_paren or p.pair_close != close_paren)
-            return "notes.rb: puts( paired with a bracket inside a string or comment (lexical path)";
-        const in_str = std.mem.indexOf(u8, RB_SRC, "\"(\"").? + 1;
-        const s = ctx.info(pane, in_str) orelse return "editor-lang at the Ruby string failed";
-        if (s.pair_open) |po| {
-            if (po == in_str) return "notes.rb: a bracket inside a string matched (lexical path)";
-        }
-    }
-
-    // ---- .editorconfig beats the content; the palette beats both
-    {
-        const pane = ctx.open(ec_py) orelse return "new-editor-tab for tabbed.py failed";
-        const i = ctx.waitInfo(pane, null) orelse return "tabbed.py never finished loading";
-        if (expectEq(i.indent_style, "spaces", "tabbed.py indent style")) |e| return e;
-        if (expectEq(i.indent_source, "editorconfig", "tabbed.py indent source")) |e| return e;
-        if (i.indent_size != 2) return "tabbed.py did not take indent_size = 2 from .editorconfig";
-        if (std.mem.indexOf(u8, i.status, "Spaces: 2 (.editorconfig)") == null) {
-            std.debug.print("smoke-e2e editor-lang: status '{s}'\n", .{i.status});
-            return "the status line does not credit .editorconfig";
-        }
-        if (!ctx.focus(pane)) return "could not focus tabbed.py";
-        app.pressKey(null, "tab") catch return "injecting Tab failed";
-        if (!ctx.waitTextPrefix(pane, "  def f():")) return "Tab under .editorconfig did not insert two spaces";
-
-        // Palette: "Indent Using Tabs" is a per-tab override.
-        if (paletteRun(&ctx, "Indent Using Tabs")) |why| return why;
-        var waited: u32 = 0;
-        var ok = false;
-        while (waited < patience.wait(10_000)) : (waited += 100) {
-            if (ctx.info(pane, null)) |j| {
-                if (std.mem.eql(u8, j.indent_style, "tabs") and std.mem.eql(u8, j.indent_source, "override")) {
-                    ok = true;
-                    break;
-                }
-            }
-            _ = app.pumpOnce(100);
-        }
-        if (!ok) {
-            const j = ctx.info(pane, null) orelse Info{};
-            std.debug.print("smoke-e2e editor-lang: after the palette: {s} {d} ({s}), status '{s}'\n", .{ j.indent_style, j.indent_size, j.indent_source, j.status });
+    // "Indent Using Tabs" is a per-tab override.
+    if (paletteRun(&ctx, "Indent Using Tabs")) |why| return why;
+    const by = clock.nowMs() + patience.wait(10_000);
+    while (true) {
+        const now = ctx.info(pane, null) orelse Info{};
+        if (std.mem.eql(u8, now.indent_style, "tabs") and std.mem.eql(u8, now.indent_source, "override")) break;
+        if (clock.nowMs() > by) {
+            std.debug.print("smoke-e2e editor-lang: after the palette: {s} {d} ({s}), status '{s}'\n", .{ now.indent_style, now.indent_size, now.indent_source, now.status });
             return "the palette's Indent Using Tabs did not override the tab's indentation";
         }
+        _ = app.pumpOnce(100);
     }
+    if (tabAtStart(&ctx, pane, "\t  # def f(a):")) return "Tab after Indent Using Tabs did not insert a hard tab";
     return null;
+}
+
+/// Tab at the start of the document: true when it does not begin with `want` then.
+fn tabAtStart(ctx: *Ctx, pane: u32, want: []const u8) bool {
+    ctx.app.pressKey(null, "ctrl+home") catch return true;
+    ctx.app.pressKey(null, "tab") catch return true;
+    return !ctx.waitTextPrefix(pane, want);
 }
 
 /// Run one command from the command palette by typing its label.
