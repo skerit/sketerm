@@ -417,41 +417,49 @@ const v3_sample =
     \\
 ;
 
-/// Drive a whole cast through a fresh player in one feed.
-fn playAll(allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(TimedEvent)) !Player {
-    var p = Player.init(allocator);
+const v2 = "{\"version\": 2, \"width\": 80, \"height\": 24}\n";
+const v3 = "{\"version\": 3, \"term\": {\"cols\": 80, \"rows\": 24}}\n";
+
+/// Plays `cast`, fed `step` bytes at a time, and compares its events with
+/// `want`: "100 'text', 250 input, 1500 120x40, 2000 mark 'text', 2000 exit 0".
+/// The player is for a look at the header.
+fn play(cast: []const u8, step: usize, want: []const u8) !Player {
+    var p = Player.init(testing.allocator);
     errdefer p.deinit();
-    try p.feed(text);
-    p.feedEof();
-    while (try p.next()) |ev| {
-        // Slices point at the player's scratch, so copy any we keep.
-        var copy = ev;
-        switch (ev.event) {
-            .output => |s| copy.event = .{ .output = try allocator.dupe(u8, s) },
-            .marker => |s| copy.event = .{ .marker = try allocator.dupe(u8, s) },
-            else => {},
+    var got: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer got.deinit();
+    const w = &got.writer;
+    var pos: usize = 0;
+    while (!p.finished) {
+        if (pos < cast.len) {
+            const to = @min(cast.len, pos + step);
+            try p.feed(cast[pos..to]);
+            pos = to;
+        } else p.feedEof();
+        while (try p.next()) |ev| {
+            if (w.end > 0) try w.writeAll(", ");
+            try w.print("{d} ", .{ev.time_ms});
+            switch (ev.event) {
+                .output => |text| try w.print("'{s}'", .{text}),
+                .input => try w.writeAll("input"),
+                .resize => |size| try w.print("{d}x{d}", .{ size.cols, size.rows }),
+                .marker => |text| try w.print("mark '{s}'", .{text}),
+                .exit => |status| try w.print("exit {d}", .{status}),
+            }
         }
-        try out.append(allocator, copy);
     }
+    try testing.expectEqualStrings(want, got.written());
     return p;
 }
 
-fn freeEvents(allocator: std.mem.Allocator, list: *std.ArrayList(TimedEvent)) void {
-    for (list.items) |ev| switch (ev.event) {
-        .output => |s| allocator.free(s),
-        .marker => |s| allocator.free(s),
-        else => {},
-    };
-    list.deinit(allocator);
+fn expectPlays(cast: []const u8, want: []const u8) !void {
+    var p = try play(cast, cast.len, want);
+    p.deinit();
 }
 
 test "v2: header fields and o/i/r/m events" {
-    const a = testing.allocator;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, v2_sample, &evs);
+    var p = try play(v2_sample, v2_sample.len, "100 'hello\r\n', 250 input, 1500 120x40, 2000 mark 'chapter 1'");
     defer p.deinit();
-
     const h = p.header.?;
     try testing.expectEqual(@as(u8, 2), h.version);
     try testing.expectEqual(@as(u16, 80), h.cols);
@@ -459,205 +467,145 @@ test "v2: header fields and o/i/r/m events" {
     try testing.expectEqual(@as(i64, 1700000000), h.timestamp.?);
     try testing.expectEqualStrings("demo", h.title.?);
     try testing.expect(h.idle_time_limit_ms == null);
-    try testing.expect(p.finished);
-
-    try testing.expectEqual(@as(usize, 4), evs.items.len);
-    try testing.expectEqual(@as(u64, 100), evs.items[0].time_ms);
-    try testing.expectEqualStrings("hello\r\n", evs.items[0].event.output);
-    try testing.expectEqual(@as(u64, 250), evs.items[1].time_ms);
-    try testing.expect(evs.items[1].event == .input);
-    try testing.expectEqual(@as(u64, 1500), evs.items[2].time_ms);
-    try testing.expectEqual(@as(u16, 120), evs.items[2].event.resize.cols);
-    try testing.expectEqual(@as(u16, 40), evs.items[2].event.resize.rows);
-    try testing.expectEqual(@as(u64, 2000), evs.items[3].time_ms);
-    try testing.expectEqualStrings("chapter 1", evs.items[3].event.marker);
 }
 
 test "v3: term object, intervals, comments, blanks, exit" {
-    const a = testing.allocator;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, v3_sample, &evs);
+    var p = try play(v3_sample, v3_sample.len, "500 'a', 750 'b', 1750 80x24, 1750 exit 0");
     defer p.deinit();
-
     const h = p.header.?;
     try testing.expectEqual(@as(u8, 3), h.version);
     try testing.expectEqual(@as(u16, 100), h.cols);
     try testing.expectEqual(@as(u16, 30), h.rows);
     try testing.expectEqualStrings("xterm-256color", h.term_type.?);
-
-    try testing.expectEqual(@as(usize, 4), evs.items.len);
-    try testing.expectEqual(@as(u64, 500), evs.items[0].time_ms);
-    try testing.expectEqualStrings("a", evs.items[0].event.output);
-    try testing.expectEqual(@as(u64, 750), evs.items[1].time_ms);
-    try testing.expectEqualStrings("b", evs.items[1].event.output);
-    try testing.expectEqual(@as(u64, 1750), evs.items[2].time_ms);
-    try testing.expectEqual(@as(u16, 80), evs.items[2].event.resize.cols);
-    try testing.expectEqual(@as(u64, 1750), evs.items[3].time_ms);
-    try testing.expectEqual(@as(i32, 0), evs.items[3].event.exit);
 }
 
-test "v2 theme strings are captured raw" {
-    const a = testing.allocator;
-    const text =
+test "theme strings are captured raw, and live under term in v3" {
+    var p = try play(
         \\{"version": 2, "width": 80, "height": 24, "theme": {"fg": "#d0d0d0", "bg": "#212121", "palette": "#000000:#ff0000"}}
         \\
-    ;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
+    , 1000, "");
     defer p.deinit();
     const th = p.header.?.theme;
     try testing.expectEqualStrings("#d0d0d0", th.fg.?);
     try testing.expectEqualStrings("#212121", th.bg.?);
     try testing.expectEqualStrings("#000000:#ff0000", th.palette.?);
-    try testing.expectEqual(@as(usize, 0), evs.items.len);
-}
 
-test "v3 theme lives under term" {
-    const a = testing.allocator;
-    const text =
+    var p3 = try play(
         \\{"version": 3, "term": {"cols": 80, "rows": 24, "theme": {"fg": "#ffffff"}}}
         \\
-    ;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
-    defer p.deinit();
-    try testing.expectEqualStrings("#ffffff", p.header.?.theme.fg.?);
+    , 1000, "");
+    defer p3.deinit();
+    try testing.expectEqualStrings("#ffffff", p3.header.?.theme.fg.?);
 }
 
-test "idle_time_limit clamps the gap between events (v2)" {
-    const a = testing.allocator;
-    const text =
-        \\{"version": 2, "width": 80, "height": 24, "idle_time_limit": 0.5}
-        \\[1.0, "o", "a"]
-        \\[10.0, "o", "b"]
-        \\[10.2, "o", "c"]
-        \\
-    ;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
-    defer p.deinit();
-    try testing.expectEqual(@as(u64, 500), p.header.?.idle_time_limit_ms.?);
-    try testing.expectEqual(@as(u64, 500), evs.items[0].time_ms); // 1.0s -> capped
-    try testing.expectEqual(@as(u64, 1000), evs.items[1].time_ms); // +9s -> capped
-    try testing.expectEqual(@as(u64, 1200), evs.items[2].time_ms); // +0.2s kept
-}
-
-test "idle_time_limit clamps intervals (v3)" {
-    const a = testing.allocator;
-    const text =
-        \\{"version": 3, "term": {"cols": 80, "rows": 24}, "idle_time_limit": 2}
-        \\[0.5, "o", "a"]
-        \\[30.0, "o", "b"]
-        \\
-    ;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
-    defer p.deinit();
-    try testing.expectEqual(@as(u64, 2000), p.header.?.idle_time_limit_ms.?);
-    try testing.expectEqual(@as(u64, 500), evs.items[0].time_ms);
-    try testing.expectEqual(@as(u64, 2500), evs.items[1].time_ms);
-}
-
-test "non-positive idle_time_limit is ignored" {
-    const a = testing.allocator;
-    const text =
-        \\{"version": 2, "width": 80, "height": 24, "idle_time_limit": 0}
-        \\[3.0, "o", "a"]
-        \\
-    ;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
-    defer p.deinit();
-    try testing.expect(p.header.?.idle_time_limit_ms == null);
-    try testing.expectEqual(@as(u64, 3000), evs.items[0].time_ms);
+test "idle_time_limit clamps every longer gap, and is ignored when it is not positive" {
+    for ([_]struct { []const u8, ?u64, []const u8 }{
+        .{
+            \\{"version": 2, "width": 80, "height": 24, "idle_time_limit": 0.5}
+            \\[1.0, "o", "a"]
+            \\[10.0, "o", "b"]
+            \\[10.2, "o", "c"]
+            \\
+            ,
+            500,
+            "500 'a', 1000 'b', 1200 'c'",
+        },
+        .{
+            \\{"version": 3, "term": {"cols": 80, "rows": 24}, "idle_time_limit": 2}
+            \\[0.5, "o", "a"]
+            \\[30.0, "o", "b"]
+            \\
+            ,
+            2000,
+            "500 'a', 2500 'b'",
+        },
+        .{
+            \\{"version": 2, "width": 80, "height": 24, "idle_time_limit": 0}
+            \\[3.0, "o", "a"]
+            \\
+            ,
+            null,
+            "3000 'a'",
+        },
+    }) |case| {
+        var p = try play(case[0], 1000, case[2]);
+        defer p.deinit();
+        try testing.expectEqual(case[1], p.header.?.idle_time_limit_ms);
+    }
 }
 
 test "byte-at-a-time feeding yields the same events" {
-    const a = testing.allocator;
-    var whole: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &whole);
-    var p1 = try playAll(a, v2_sample, &whole);
-    defer p1.deinit();
-
-    var p2 = Player.init(a);
-    defer p2.deinit();
-    var got: usize = 0;
-    for (v2_sample) |b| {
-        try p2.feed(&[_]u8{b});
-        while (try p2.next()) |ev| {
-            try testing.expect(got < whole.items.len);
-            const want = whole.items[got];
-            try testing.expectEqual(want.time_ms, ev.time_ms);
-            try testing.expectEqual(std.meta.activeTag(want.event), std.meta.activeTag(ev.event));
-            switch (ev.event) {
-                .output => |s| try testing.expectEqualStrings(want.event.output, s),
-                .marker => |s| try testing.expectEqualStrings(want.event.marker, s),
-                else => {},
-            }
-            got += 1;
-        }
-    }
-    p2.feedEof();
-    try testing.expect((try p2.next()) == null);
-    try testing.expectEqual(whole.items.len, got);
-    try testing.expect(p2.finished);
+    var p = try play(v2_sample, 1, "100 'hello\r\n', 250 input, 1500 120x40, 2000 mark 'chapter 1'");
+    p.deinit();
 }
 
 test "final line without a trailing newline still parses" {
-    const a = testing.allocator;
-    const text =
-        "{\"version\": 2, \"width\": 80, \"height\": 24}\n" ++
-        "[0.5, \"o\", \"tail\"]";
-    var p = Player.init(a);
+    var p = Player.init(testing.allocator);
     defer p.deinit();
-    try p.feed(text);
+    try p.feed(v2 ++ "[0.5, \"o\", \"tail\"]");
     // Without EOF the unterminated line must not be parsed yet.
     try testing.expect((try p.next()) == null);
     p.feedEof();
-    const ev = (try p.next()).?;
-    try testing.expectEqualStrings("tail", ev.event.output);
+    try testing.expectEqualStrings("tail", (try p.next()).?.event.output);
     try testing.expect((try p.next()) == null);
     try testing.expect(p.finished);
 }
 
-test "CRLF line endings are tolerated" {
-    const a = testing.allocator;
-    const text = "{\"version\": 2, \"width\": 80, \"height\": 24}\r\n[0.1, \"o\", \"x\"]\r\n";
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
-    defer p.deinit();
-    try testing.expectEqual(@as(usize, 1), evs.items.len);
-    try testing.expectEqualStrings("x", evs.items[0].event.output);
-}
-
-test "unknown event types are skipped silently" {
-    const a = testing.allocator;
-    const text =
-        \\{"version": 2, "width": 80, "height": 24}
+test "CRLF line endings, blank lines before the header and unknown events are tolerated" {
+    try expectPlays("{\"version\": 2, \"width\": 80, \"height\": 24}\r\n[0.1, \"o\", \"x\"]\r\n", "100 'x'");
+    try expectPlays("\n\n" ++ v2 ++ "[0.1, \"o\", \"a\"]\n", "100 'a'");
+    try expectPlays(v2 ++
         \\[0.1, "z", "who knows"]
         \\[0.2, "o", "a"]
         \\
-    ;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
-    defer p.deinit();
-    try testing.expectEqual(@as(usize, 1), evs.items.len);
-    try testing.expectEqual(@as(u64, 200), evs.items[0].time_ms);
+    , "200 'a'");
+}
+
+test "time never runs backwards, and equal times keep their order" {
+    // v2 times are absolute, v3 times count from the event before.
+    try expectPlays(v2 ++
+        \\[1.0, "o", "a"]
+        \\[0.4, "o", "b"]
+        \\[1.5, "o", "c"]
+        \\[-1.0, "o", "d"]
+        \\
+    , "1000 'a', 1000 'b', 1500 'c', 1500 'd'");
+    try expectPlays(v3 ++
+        \\[-1.0, "o", "a"]
+        \\[0.25, "o", "b"]
+        \\
+    , "0 'a', 250 'b'");
+}
+
+test "unicode escapes including a surrogate pair decode" {
+    try expectPlays(v2 ++
+        \\[0.1, "o", "\u00e9 \u001b[1m \ud83d\ude00 \\ \" \t"]
+        \\
+    , "100 '\u{e9} \x1b[1m \u{1f600} \\ \" \t'");
+}
+
+test "empty data strings and a missing data element" {
+    try expectPlays(v2 ++
+        \\[0.1, "o", ""]
+        \\[0.2, "m", ""]
+        \\[0.3, "m"]
+        \\
+    , "100 '', 200 mark '', 300 mark ''");
+}
+
+test "exit status values" {
+    try expectPlays(v3 ++
+        \\[0.1, "x", "130"]
+        \\[0.1, "x", ""]
+        \\
+    , "100 exit 130, 200 exit 0");
 }
 
 test "line longer than max_line is a hard error" {
     const a = testing.allocator;
     var p = Player.init(a);
     defer p.deinit();
-    try p.feed("{\"version\": 2, \"width\": 80, \"height\": 24}\n");
+    try p.feed(v2);
     _ = try p.next();
     const chunk = try a.alloc(u8, 64 * 1024);
     defer a.free(chunk);
@@ -685,241 +633,40 @@ test "an over-long but terminated line is also rejected" {
     try testing.expectError(Error.LineTooLong, p.next());
 }
 
-test "bad header dimensions are rejected" {
-    const a = testing.allocator;
-    inline for (.{
-        "{\"version\": 2, \"width\": 0, \"height\": 24}\n",
-        "{\"version\": 2, \"width\": 80, \"height\": 5000}\n",
-        "{\"version\": 3, \"term\": {\"cols\": 99999, \"rows\": 24}}\n",
-    }) |text| {
-        var p = Player.init(a);
+test "malformed headers and events are rejected without crashing" {
+    for ([_]struct { Error, []const u8 }{
+        .{ Error.BadDimensions, "{\"version\": 2, \"width\": 0, \"height\": 24}\n" },
+        .{ Error.BadDimensions, "{\"version\": 2, \"width\": 80, \"height\": 5000}\n" },
+        .{ Error.BadDimensions, "{\"version\": 3, \"term\": {\"cols\": 99999, \"rows\": 24}}\n" },
+        .{ Error.UnsupportedVersion, "{\"version\": 4, \"width\": 80, \"height\": 24}\n" },
+        .{ Error.BadHeader, "{\"width\": 80, \"height\": 24}\n" },
+        .{ Error.BadHeader, "[1, 2, 3]\n" },
+        .{ Error.BadHeader, "not json at all\n" },
+        .{ Error.BadHeader, "\"just a string\"\n" },
+        .{ Error.BadDimensions, v2 ++ "[0.1, \"r\", \"0x24\"]\n" },
+        .{ Error.BadDimensions, v2 ++ "[0.1, \"r\", \"wide\"]\n" },
+        .{ Error.BadEvent, v2 ++ "[0.1, \"o\"\n" }, // truncated JSON
+        .{ Error.BadEvent, v2 ++ "{\"t\": 1}\n" }, // object, not array
+        .{ Error.BadEvent, v2 ++ "[0.1]\n" }, // too few elements
+        .{ Error.BadEvent, v2 ++ "[\"x\", \"o\", \"a\"]\n" }, // time is not a number
+        .{ Error.BadEvent, v2 ++ "[0.1, 5, \"a\"]\n" }, // type is not a string
+        .{ Error.BadEvent, v2 ++ "[0.1, \"oo\", \"a\"]\n" }, // type is not one letter
+        .{ Error.BadEvent, v2 ++ "[0.1, \"o\", 5]\n" }, // data is not a string
+        .{ Error.BadEvent, v2 ++ "[-0.5, \"o\", \"a\"]\n" }, // starts before the start
+        .{ Error.BadEvent, v2 ++ "[1e300, \"o\", \"a\"]\n" }, // no time that wraps
+        .{ Error.BadEvent, v2 ++ "[1e999, \"o\", \"a\"]\n" },
+        .{ Error.BadEvent, v3 ++ "[0.1, \"x\", \"boom\"]\n" }, // status is not a number
+    }) |case| {
+        errdefer std.debug.print("in: {s}", .{case[1]});
+        var p = Player.init(testing.allocator);
         defer p.deinit();
-        try p.feed(text);
-        try testing.expectError(Error.BadDimensions, p.next());
+        try p.feed(case[1]);
+        try testing.expectError(case[0], p.next());
     }
-}
-
-test "bad resize dimensions are rejected" {
-    const a = testing.allocator;
-    const text =
-        \\{"version": 2, "width": 80, "height": 24}
-        \\[0.1, "r", "0x24"]
-        \\
-    ;
-    var p = Player.init(a);
-    defer p.deinit();
-    try p.feed(text);
-    try testing.expectError(Error.BadDimensions, p.next());
-}
-
-test "malformed resize payload is rejected" {
-    const a = testing.allocator;
-    const text =
-        \\{"version": 2, "width": 80, "height": 24}
-        \\[0.1, "r", "wide"]
-        \\
-    ;
-    var p = Player.init(a);
-    defer p.deinit();
-    try p.feed(text);
-    try testing.expectError(Error.BadDimensions, p.next());
-}
-
-test "version 4 and missing version are rejected" {
-    const a = testing.allocator;
-    {
-        var p = Player.init(a);
-        defer p.deinit();
-        try p.feed("{\"version\": 4, \"width\": 80, \"height\": 24}\n");
-        try testing.expectError(Error.UnsupportedVersion, p.next());
-    }
-    {
-        var p = Player.init(a);
-        defer p.deinit();
-        try p.feed("{\"width\": 80, \"height\": 24}\n");
-        try testing.expectError(Error.BadHeader, p.next());
-    }
-}
-
-test "non-object and non-JSON header lines are rejected" {
-    const a = testing.allocator;
-    inline for (.{ "[1, 2, 3]\n", "not json at all\n", "\"just a string\"\n" }) |text| {
-        var p = Player.init(a);
-        defer p.deinit();
-        try p.feed(text);
-        try testing.expectError(Error.BadHeader, p.next());
-    }
-}
-
-test "malformed event lines are rejected without crashing" {
-    const a = testing.allocator;
-    inline for (.{
-        "[0.1, \"o\"\n", // truncated JSON
-        "{\"t\": 1}\n", // object, not array
-        "[0.1]\n", // too few elements
-        "[\"x\", \"o\", \"a\"]\n", // time is not a number
-        "[0.1, 5, \"a\"]\n", // type is not a string
-        "[0.1, \"oo\", \"a\"]\n", // type is not one letter
-        "[0.1, \"o\", 5]\n", // data is not a string
-    }) |text| {
-        var p = Player.init(a);
-        defer p.deinit();
-        try p.feed("{\"version\": 2, \"width\": 80, \"height\": 24}\n");
-        try p.feed(text);
-        try testing.expectError(Error.BadEvent, p.next());
-    }
-}
-
-test "v2 backwards timestamps clamp to the previous time" {
-    const a = testing.allocator;
-    const text =
-        \\{"version": 2, "width": 80, "height": 24}
-        \\[1.0, "o", "a"]
-        \\[0.4, "o", "b"]
-        \\[1.5, "o", "c"]
-        \\
-    ;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
-    defer p.deinit();
-    try testing.expectEqual(@as(u64, 1000), evs.items[0].time_ms);
-    try testing.expectEqual(@as(u64, 1000), evs.items[1].time_ms);
-    try testing.expectEqual(@as(u64, 1500), evs.items[2].time_ms);
-}
-
-test "a negative first v2 time is rejected, a later one clamps" {
-    const a = testing.allocator;
-    {
-        var p = Player.init(a);
-        defer p.deinit();
-        try p.feed("{\"version\": 2, \"width\": 80, \"height\": 24}\n[-0.5, \"o\", \"a\"]\n");
-        try testing.expectError(Error.BadEvent, p.next());
-    }
-    {
-        var evs: std.ArrayList(TimedEvent) = .empty;
-        defer freeEvents(a, &evs);
-        var p = try playAll(
-            a,
-            "{\"version\": 2, \"width\": 80, \"height\": 24}\n[0.5, \"o\", \"a\"]\n[-1.0, \"o\", \"b\"]\n",
-            &evs,
-        );
-        defer p.deinit();
-        try testing.expectEqual(@as(u64, 500), evs.items[1].time_ms);
-    }
-}
-
-test "a negative v3 interval counts as zero" {
-    const a = testing.allocator;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(
-        a,
-        "{\"version\": 3, \"term\": {\"cols\": 80, \"rows\": 24}}\n[-1.0, \"o\", \"a\"]\n[0.25, \"o\", \"b\"]\n",
-        &evs,
-    );
-    defer p.deinit();
-    try testing.expectEqual(@as(u64, 0), evs.items[0].time_ms);
-    try testing.expectEqual(@as(u64, 250), evs.items[1].time_ms);
-}
-
-test "absurd times are rejected rather than wrapping" {
-    const a = testing.allocator;
-    inline for (.{ "[1e300, \"o\", \"a\"]\n", "[1e999, \"o\", \"a\"]\n" }) |text| {
-        var p = Player.init(a);
-        defer p.deinit();
-        try p.feed("{\"version\": 2, \"width\": 80, \"height\": 24}\n");
-        try p.feed(text);
-        try testing.expectError(Error.BadEvent, p.next());
-    }
-}
-
-test "unicode escapes including a surrogate pair decode" {
-    const a = testing.allocator;
-    const text = "{\"version\": 2, \"width\": 80, \"height\": 24}\n" ++
-        "[0.1, \"o\", \"\\u00e9 \\u001b[1m \\ud83d\\ude00 \\\\ \\\" \\t\"]\n";
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
-    defer p.deinit();
-    try testing.expectEqualStrings("\u{e9} \x1b[1m \u{1f600} \\ \" \t", evs.items[0].event.output);
-}
-
-test "empty data strings and a missing data element" {
-    const a = testing.allocator;
-    const text =
-        \\{"version": 2, "width": 80, "height": 24}
-        \\[0.1, "o", ""]
-        \\[0.2, "m", ""]
-        \\[0.3, "m"]
-        \\
-    ;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
-    defer p.deinit();
-    try testing.expectEqual(@as(usize, 3), evs.items.len);
-    try testing.expectEqualStrings("", evs.items[0].event.output);
-    try testing.expectEqualStrings("", evs.items[1].event.marker);
-    try testing.expectEqualStrings("", evs.items[2].event.marker);
-}
-
-test "equal timestamps keep their order" {
-    const a = testing.allocator;
-    const text =
-        \\{"version": 2, "width": 80, "height": 24}
-        \\[0.5, "o", "one"]
-        \\[0.5, "o", "two"]
-        \\[0.5, "o", "three"]
-        \\
-    ;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
-    defer p.deinit();
-    try testing.expectEqual(@as(usize, 3), evs.items.len);
-    for (evs.items) |ev| try testing.expectEqual(@as(u64, 500), ev.time_ms);
-    try testing.expectEqualStrings("one", evs.items[0].event.output);
-    try testing.expectEqualStrings("two", evs.items[1].event.output);
-    try testing.expectEqualStrings("three", evs.items[2].event.output);
-}
-
-test "exit status values" {
-    const a = testing.allocator;
-    const text =
-        \\{"version": 3, "term": {"cols": 80, "rows": 24}}
-        \\[0.1, "x", "130"]
-        \\[0.1, "x", ""]
-        \\
-    ;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, text, &evs);
-    defer p.deinit();
-    try testing.expectEqual(@as(i32, 130), evs.items[0].event.exit);
-    try testing.expectEqual(@as(i32, 0), evs.items[1].event.exit);
-}
-
-test "a non-numeric exit status is rejected" {
-    const a = testing.allocator;
-    var p = Player.init(a);
-    defer p.deinit();
-    try p.feed("{\"version\": 3, \"term\": {\"cols\": 80, \"rows\": 24}}\n[0.1, \"x\", \"boom\"]\n");
-    try testing.expectError(Error.BadEvent, p.next());
-}
-
-test "leading blank lines before the header are skipped" {
-    const a = testing.allocator;
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, "\n\n{\"version\": 2, \"width\": 80, \"height\": 24}\n[0.1, \"o\", \"a\"]\n", &evs);
-    defer p.deinit();
-    try testing.expectEqual(@as(usize, 1), evs.items.len);
 }
 
 test "empty input finishes without a header" {
-    const a = testing.allocator;
-    var p = Player.init(a);
+    var p = Player.init(testing.allocator);
     defer p.deinit();
     p.feedEof();
     try testing.expect((try p.next()) == null);
@@ -929,17 +676,10 @@ test "empty input finishes without a header" {
 
 test "output data written by cast.zig round-trips" {
     const a = testing.allocator;
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(a);
-    try line.appendSlice(a, "{\"version\": 2, \"width\": 80, \"height\": 24}\n");
+    var cast: std.ArrayList(u8) = .empty;
+    defer cast.deinit(a);
+    try cast.appendSlice(a, v2);
     const payload = "esc:\x1b[31m tab:\t quote:\" back:\\ utf8:\u{e9}\u{1f600}";
-    try @import("cast.zig").appendEvent(a, &line, 1234, 'o', payload);
-
-    var evs: std.ArrayList(TimedEvent) = .empty;
-    defer freeEvents(a, &evs);
-    var p = try playAll(a, line.items, &evs);
-    defer p.deinit();
-    try testing.expectEqual(@as(usize, 1), evs.items.len);
-    try testing.expectEqual(@as(u64, 1234), evs.items[0].time_ms);
-    try testing.expectEqualStrings(payload, evs.items[0].event.output);
+    try @import("cast.zig").appendEvent(a, &cast, 1234, 'o', payload);
+    try expectPlays(cast.items, "1234 '" ++ payload ++ "'");
 }
