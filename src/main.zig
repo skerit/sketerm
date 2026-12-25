@@ -772,6 +772,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     });
 
     const status = secondstart.run(app_id, &makeApp, argc, c_argv);
+    releaseRequests();
     @import("ui/browser/ops.zig").shutdownClipboard();
     @import("ui/webext.zig").resetRegistry();
     @import("ui/webface.zig").releaseAtExit(allocator);
@@ -1335,9 +1336,8 @@ fn takeViewerBatch() viewer.Batch {
     return batch;
 }
 
-fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
-    secondstart.beginClose();
-    secondstart.holdForTest();
+/// What was asked for and never opened: all of it when another program did.
+fn releaseRequests() void {
     if (g_app.viewer_batch) |*batch| batch.deinit();
     g_app.viewer_batch = null;
     freePlaySpecs();
@@ -1345,6 +1345,13 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
     g_app.editor_request = null;
     if (g_app.web_request) |*req| req.deinit();
     g_app.web_request = null;
+    if (takeFilesPath()) |path| g_app.allocator.free(path);
+    if (takeFilesReveal()) |path| g_app.allocator.free(path);
+}
+
+fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
+    secondstart.beginClose();
+    secondstart.holdForTest();
     const gtk_app: ?*c.GtkApplication = @ptrCast(@alignCast(app));
     // While the windows still tell what they show.
     @import("ui/machinewatch.zig").stop();
@@ -1359,10 +1366,6 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
         }
         if (g_app.mode == .editor) return;
     }
-    if (g_app.files_path) |path| g_app.allocator.free(path);
-    g_app.files_path = null;
-    if (g_app.files_reveal) |path| g_app.allocator.free(path);
-    g_app.files_reveal = null;
     if (g_app.mode == .viewer) {
         @import("ui/hostmount.zig").shutdownAll();
         return;
