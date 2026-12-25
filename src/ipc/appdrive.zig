@@ -2508,6 +2508,10 @@ pub const App = struct {
         // guarantee the session sees enough movement to pick and
         // accept the right drop target, wherever the threshold fired.
         const frames_before_jiggle = if (self.winById(dst_win orelse win_id)) |w| w.frames else 0;
+        // Only an answer to these last motions counts: one from the way
+        // here was another target's.
+        self.awaitIntentsApplied(10_000) catch |err| if (err != Error.Timeout) return err;
+        if (self.chans.get(chan)) |ch| ch.comp.drop_answer = null;
         var j: u32 = 0;
         while (j < 4) : (j += 1) {
             const dy: f64 = if (j % 2 == 0) 1.0 else 0.0;
@@ -2532,16 +2536,15 @@ pub const App = struct {
             _ = self.pumpOnce(20);
         }
         if (expect_dnd) {
-            // The replica mirrors the client's own wl_data_device
-            // requests, so this is ground truth, not a heuristic. The
-            // timeout is the fallback for a drop point no target
-            // accepts — the release still goes out, as a real hand's
-            // would.
+            // The client's own answer to the offer, so this is ground
+            // truth, not a heuristic. The timeout is the fallback for a
+            // drop point no target accepts — the release still goes
+            // out, as a real hand's would.
             const dnd_deadline = nowMs() + 8_000;
             while (nowMs() < dnd_deadline and !self.exited) {
                 const w = self.winById(win_id) orelse break;
                 const ch = self.chans.get(w.chan) orelse break;
-                if (ch.comp.drag.active and ch.comp.drag.accepted) break;
+                if (ch.comp.drop_answer orelse false) break;
                 _ = self.pumpOnce(20);
             }
         }

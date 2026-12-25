@@ -108,12 +108,21 @@ test "wl_display.sync answers with done on the callback and retires its id" {
 
 // ── request dispatch ────────────────────────────────────────
 
+/// `wl_data_offer.accept(serial, ?mime)` among the requests a replica skips.
+/// The sizes tell it from the `receive(mime, fd)` of a primary offer.
+fn noteDropAnswer(self: *Compositor, hdr: wire.Header, body: []const u8) void {
+    if (hdr.object < cmod.SERVER_IDS or hdr.opcode != 0 or body.len < 8) return;
+    const mime_len = std.mem.readInt(u32, body[4..8], .little);
+    if (body.len != 8 + ((@as(usize, mime_len) + 3) & ~@as(usize, 3))) return;
+    self.drop_answer = mime_len != 0;
+}
+
 pub fn request(self: *Compositor, hdr: wire.Header, body: []const u8) Error!void {
     const iface = self.objects.get(hdr.object) orelse {
         // Replicas never learn the brain's server-created objects
         // (clipboard data offers): requests on them are skipped,
         // not fatal. The authoritative brain stays strict.
-        if (self.lenient) return;
+        if (self.lenient) return noteDropAnswer(self, hdr, body);
         return Error.Protocol;
     };
     if (hdr.opcode >= iface.requests.len) return Error.Protocol;

@@ -377,6 +377,9 @@ const Drag = struct {
     }
 };
 
+/// Where the ids of the objects this side creates begin (wl protocol).
+pub const SERVER_IDS: u32 = 0xff000000;
+
 /// What we advertise — deliberately low versions: nothing here
 /// obliges events we don't implement.
 pub const globals = [_]Global{
@@ -768,7 +771,7 @@ pub const Compositor = struct {
     /// uses a different opcode and offers go to a different interface.
     data_control_devices: std.ArrayList(u32) = .empty,
     /// Next server-allocated object id (data offers).
-    next_server_id: u32 = 0xff000000,
+    next_server_id: u32 = SERVER_IDS,
     /// Bound input devices (a client may bind several of each).
     pointers: std.ArrayList(u32) = .empty,
     keyboards: std.ArrayList(u32) = .empty,
@@ -847,6 +850,10 @@ pub const Compositor = struct {
     /// brain is authoritative and its server-created object ids are
     /// invisible to replicas. Never set on the brain itself.
     lenient: bool = false,
+    /// Replica only: whether the client last accepted what is dragged over
+    /// it. It answers on one of those invisible objects, so `drag` never
+    /// learns; null until it answers.
+    drop_answer: ?bool = null,
     /// The app's current clipboard / primary selection source (0 =
     /// none, or the host owns it). Replaced or overridden by the host
     /// (offerSelection/offerPrimary), the old source is `cancelled`.
@@ -6317,6 +6324,28 @@ test "primary selection: offer both ways + receive routing" {
     const p = (try pipe.peelUnit(bytes)).?;
     try t.expectEqual(pipe.Tag.primary_data, p.unit.tag);
     try t.expectEqualStrings("hi", p.unit.payload);
+}
+
+test "a replica learns whether a drag is accepted from the answer on an offer it does not know" {
+    var tv = TestView{};
+    var comp = try Compositor.init(t.allocator, tv.view());
+    defer comp.deinit();
+    comp.lenient = true;
+    var buf: [64]u8 = undefined;
+    const offer = SERVER_IDS + 7;
+    for ([_]?[]const u8{ "text/plain", null }) |mime| {
+        var b = wire.Builder.init(&buf, offer, 0); // accept
+        b.putUint(3);
+        b.putString(mime);
+        try req(&comp, try b.finish());
+        try t.expectEqual(@as(?bool, mime != null), comp.drop_answer);
+    }
+    // A paste on a primary offer has the same opcode and is no answer.
+    comp.drop_answer = null;
+    var b = wire.Builder.init(&buf, offer, 0); // receive
+    b.putString("text/plain;charset=utf-8");
+    try req(&comp, try b.finish());
+    try t.expectEqual(@as(?bool, null), comp.drop_answer);
 }
 
 test "text-input v3: enable/commit gates IM, commit_string + done" {
