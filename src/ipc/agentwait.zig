@@ -344,9 +344,13 @@ pub fn askPresence(arena: std.mem.Allocator, socket: []const u8, line: []const u
 }
 
 /// Read lines from `fd` until the end line (or EOF, or `deadline_ms`).
+/// AIDEV-NOTE: a server takes its mail for handed over once the line is
+/// written, so at the deadline the socket is cut first and what came before
+/// that is still read: closing it with the line inside would lose the mail.
 /// @return the end line's non-empty `content`, else null.
 pub fn readEndContent(arena: std.mem.Allocator, fd: c_int, deadline_ms: i64) ?[]const u8 {
     var buf: std.ArrayList(u8) = .empty;
+    var cut = false;
     while (true) {
         if (std.mem.indexOfScalar(u8, buf.items, '\n')) |nl| {
             const m = std.json.parseFromSliceLeaky(Message, arena, buf.items[0..nl], .{ .ignore_unknown_fields = true }) catch return null;
@@ -357,15 +361,20 @@ pub fn readEndContent(arena: std.mem.Allocator, fd: c_int, deadline_ms: i64) ?[]
             const content = m.content orelse return null;
             return if (content.len > 0) content else null;
         }
-        const left = deadline_ms - clock.nowMs();
-        if (left <= 0) return null;
+        const left = @max(0, deadline_ms - clock.nowMs());
         var pfd = c.struct_pollfd{ .fd = fd, .events = c.POLLIN, .revents = 0 };
         const rc = c.poll(&pfd, 1, @intCast(@min(left, 1000)));
         if (rc < 0) {
             if (std.posix.errno(rc) == .INTR) continue;
             return null;
         }
-        if (rc == 0) continue;
+        if (rc == 0) {
+            if (left > 0) continue;
+            if (cut) return null;
+            _ = c.shutdown(fd, c.SHUT_RD);
+            cut = true;
+            continue;
+        }
         var tmp: [16384]u8 = undefined;
         const n = c.read(fd, &tmp, tmp.len);
         if (n == 0) return null;

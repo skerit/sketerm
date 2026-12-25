@@ -3581,8 +3581,9 @@ something else causes.
   turn (slow mail: it did not interrupt you). ...` and then each message
   as a push would carry it. `peer_read` returns it at any time, marked
   `slow: true`. Each item is handed out once, by whichever comes first;
-  the hook's items are handed only once its whole answer was written (an
-  answer the hook gave up on is re-read with `peer_read since`). A turn that a push starts runs the hook too. opencode
+  the hook's items are handed only once its whole answer was written, and
+  a hook that ran out of time still reads an answer written before it cut
+  the connection. A turn that a push starts runs the hook too. opencode
   has no equivalent hook: its slow mail comes along with the next push, or
   through `peer_read`. What
   became of a message (an expiry, a refusal) is never a wake for a dormant
