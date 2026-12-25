@@ -584,7 +584,8 @@ fn onRowRightClick(_: *c.GtkGestureClick, _: c_int, x: f64, y: f64, user: ?*anyo
         edit.item("Move to Folder…", &onMenuFolder, ctx);
         const order = m.section();
         order.itemIconEnabled("Move Up", .{ .name = "go-up-symbolic" }, rowUint(row, KEY_INDEX) > 0, &onMenuUp, ctx);
-        order.itemIcon("Move Down", .{ .name = "go-down-symbolic" }, &onMenuDown, ctx);
+        const below = c.gtk_list_box_get_row_at_index(@ptrCast(self.listbox), @intCast(rowUint(row, KEY_INDEX) + 1));
+        order.itemIconEnabled("Move Down", .{ .name = "go-down-symbolic" }, below != null, &onMenuDown, ctx);
     }
     const del = m.section();
     del.itemIcon(

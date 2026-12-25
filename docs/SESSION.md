@@ -24555,6 +24555,7 @@ is `zig fmt`-clean under 0.16.
   (`crashlog.writeTrace`; not in the musl builds). `addr2line -e` makes lines of them. The one
   crash the full smoke-e2e met had left a core dump without memory: nib's shells leave it out
   (`coredump_filter`), so the rig sets the filter for the window it starts.
+- Move Down is off for the last bookmark.
 
 ## 2026-12-24: tabs in themes with padding
 
