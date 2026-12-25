@@ -24564,6 +24564,9 @@ is `zig fmt`-clean under 0.16.
   (`wlhost/pixcodec.zig`), in code the dev compiler does not optimize. The filters are in
   `pixfilter.zig` now, and dev programs link them from an object LLVM made.
 - 25 of the 4097 core tests took 118 of 187 s. The five longest are smaller.
+- The sound server of a forwarded application wakes for the next piece it has to ask for
+  (`pulse.zig`). Looked at between two requests it slept until the whole buffer was empty, so an
+  AudioContext's clock stood still for up to 500 ms (reported from protoblast's tests).
 
 ## 2026-12-24: tabs in themes with padding
 

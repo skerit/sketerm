@@ -902,12 +902,8 @@ pub const Server = struct {
             if (in_flight == 0 and s.drain_tag == null) continue;
             // Wake at whichever comes first: the drain/underrun point
             // or the next minreq-sized REQUEST becoming due.
-            var target_bytes: u64 = in_flight;
-            const want = s.read_index +| s.tlength;
-            if (s.req_sent >= want) {
-                const until_req = (s.req_sent - want) +| @max(s.minreq, 1);
-                if (until_req < target_bytes) target_bytes = until_req;
-            }
+            const until_req = (s.req_sent +| @max(s.minreq, 1)) -| (s.read_index +| s.tlength);
+            const target_bytes = @min(in_flight, until_req);
             const ms: i64 = @intCast(@max(target_bytes * 1000 / bps, 1));
             const d = now_ms +| ms;
             if (next == null or d < next.?) next = d;
@@ -1906,6 +1902,34 @@ test "self-clock paces read_index and REQUESTs on real time" {
 
     // Fully played, no drain pending → idle, no deadline.
     try t_.expectEqual(@as(?i64, null), try srv.tick(10_001));
+}
+
+test "a look between two REQUESTs wakes for the next one, not when the buffer is empty" {
+    const a = t_.allocator;
+    var srv = Server.init(a);
+    defer srv.deinit();
+    srv.authorized = true;
+    // 192000 B/s; 500 ms buffered, 20 ms minreq.
+    try srv.streams.put(a, 0, .{ .rate = 48000, .tlength = 96000, .minreq = 3840, .req_sent = 96000 });
+    srv.now_ms = 0;
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(a);
+    var desc: [DESC_SIZE]u8 = @splat(0);
+    std.mem.writeInt(u32, desc[0..4], 48000, .big);
+    try frame.appendSlice(a, &desc);
+    try frame.appendNTimes(a, 0, 48000);
+    try srv.feed(frame.items);
+    try srv.feed(frame.items);
+    try t_.expectEqual(@as(u64, 96000), srv.streams.get(0).?.write_index);
+
+    try t_.expectEqual(@as(?i64, 50), try srv.tick(30));
+    try t_.expectEqual(@as(u32, CMD_REQUEST), peelControl(srv.takeOut()).?.command);
+    srv.clearOut();
+    // Half a minreq later nothing is due yet.
+    try t_.expectEqual(@as(?i64, 50), try srv.tick(40));
+    try t_.expectEqual(@as(usize, 0), srv.takeOut().len);
+    _ = try srv.tick(50);
+    try t_.expect(srv.takeOut().len > 0);
 }
 
 test "drain completes on the clock, not instantly" {
