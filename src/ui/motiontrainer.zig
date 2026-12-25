@@ -1231,5 +1231,6 @@ var g_standalone: struct { allocator: std.mem.Allocator, opts: Options } = undef
 
 fn onStandaloneActivate(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
     @import("adwstyle.zig").install();
+    @import("iconguard.zig").install();
     open(g_standalone.allocator, @ptrCast(app), null, g_standalone.opts);
 }

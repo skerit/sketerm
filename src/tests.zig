@@ -254,6 +254,7 @@ comptime {
     _ = @import("ui/castview.zig");
     _ = @import("ui/secrets.zig");
     _ = @import("ui/secondstart.zig");
+    _ = @import("ui/iconguard.zig");
     _ = @import("ui/app_launcher.zig");
     _ = @import("ui/machineswin.zig");
     _ = @import("ui/machinewatch.zig");
