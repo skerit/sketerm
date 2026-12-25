@@ -79,10 +79,10 @@ pub const Item = struct {
         return std.fs.path.basename(self.src);
     }
 
-    /// Both sides live on the same daemon, so the daemon-side copy
-    /// verbs (merge / replace) are available for this item.
-    fn sameHost(self: *const Item) bool {
-        return self.src_hc == self.dst_hc;
+    /// Replacing a whole folder takes a copy on one computer: between two
+    /// there is only a merge, and a move merges too.
+    fn canReplaceFolder(self: *const Item) bool {
+        return self.src_hc == self.dst_hc and !self.cut;
     }
 
     /// Merging needs a directory on BOTH sides. `is_dir` is the live
@@ -500,7 +500,7 @@ fn refreshButtons(self: *BrowserView, item: *Item) void {
     }
     if (item.mergeable()) {
         choiceButton(self, buttons, "Merge (files only in the destination stay)", .merge, false);
-        if (item.sameHost())
+        if (item.canReplaceFolder())
             choiceButton(self, buttons, "Replace (the folder in the destination is deleted)", .replace, true);
     } else {
         choiceButton(self, buttons, "Replace", .overwrite, true);
@@ -617,7 +617,7 @@ fn applyOne(self: *BrowserView, item: *Item, choice_in: Choice) bool {
     // merged: map an apply-to-all decision onto what this item is.
     const choice: Choice = switch (choice_in) {
         .overwrite, .replace => if (item.mergeable())
-            (if (item.sameHost()) Choice.replace else Choice.merge)
+            (if (item.canReplaceFolder()) Choice.replace else Choice.merge)
         else
             Choice.overwrite,
         .merge => if (item.mergeable()) Choice.merge else Choice.overwrite,
@@ -704,10 +704,11 @@ test "verdictText names the newer side and compares sizes" {
 
 test "merge is offered only when BOTH sides are known directories" {
     const t = std.testing;
+    var hc: HostConn = undefined;
     var file = Item{
         .tab = undefined,
-        .dst_hc = undefined,
-        .src_hc = undefined,
+        .dst_hc = &hc,
+        .src_hc = &hc,
         .src = @constCast("/a/x.txt"),
         .dst = @constCast("/b/x.txt"),
         .src_host = null,
@@ -722,6 +723,10 @@ test "merge is offered only when BOTH sides are known directories" {
     dir.is_dir = true;
     dir.src_is_dir = true;
     try t.expect(dir.mergeable());
+    // A move never deletes the folder that is there.
+    try t.expect(dir.canReplaceFolder());
+    dir.cut = true;
+    try t.expect(!dir.canReplaceFolder());
     // Until the source stat lands, a destination directory is still
     // not offered merge: the source might be a plain file.
     dir.src_known = false;

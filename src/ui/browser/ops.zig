@@ -1195,7 +1195,10 @@ fn pasteOneAdmittedOn(
         self.setStatusFmt("operation not queued: {s} lacks safe no-replace support", .{dst_hc.label()});
         return false;
     }
-    if (hostEq(src_host, dst_hc.host)) {
+    // A rename cannot fill a folder that has something in it, so a merging
+    // move is a verified copy whose source goes last, as between two disks.
+    const merging_move = cut and opts.dir_mode.len > 0;
+    if (hostEq(src_host, dst_hc.host) and !merging_move) {
         if (dst_hc.state != .ready) {
             self.setStatusFmt("not connected to {s}", .{dst_hc.label()});
             return false;
