@@ -29,13 +29,7 @@ pub const Error = error{
     RenderFailed,
 };
 
-/// PNG bytes (owned `GBytes`, caller unrefs) of `w` as currently
-/// painted. Null on any failure; `widgetPng` says which.
-pub fn widgetToPng(w: *c.GtkWidget) ?*c.GBytes {
-    return widgetPng(w) catch null;
-}
-
-/// `widgetToPng` with the reason for a failure.
+/// PNG bytes (owned `GBytes`, caller unrefs) of `w` as it is now.
 ///
 /// Every intermediate here is refcounted and this is the only
 /// `gsk_renderer_render_texture` call site in the tree; a dropped
@@ -48,23 +42,33 @@ pub fn widgetPng(w: *c.GtkWidget) Error!*c.GBytes {
     const renderer = c.gtk_native_get_renderer(native) orelse return error.NotInWindow;
     if (c.gtk_widget_get_mapped(w) == 0) return error.NotShown;
 
-    const paintable = c.gtk_widget_paintable_new(w) orelse return error.RenderFailed;
-    defer c.g_object_unref(paintable);
-    const snapshot = c.gtk_snapshot_new();
-    c.gdk_paintable_snapshot(
-        @ptrCast(paintable),
-        @ptrCast(snapshot),
-        @floatFromInt(width),
-        @floatFromInt(height),
-    );
-    const node = c.gtk_snapshot_free_to_node(snapshot) orelse return error.NothingPainted;
-    defer c.gsk_render_node_unref(node);
-
     var bounds = c.graphene_rect_t{
         .origin = .{ .x = 0, .y = 0 },
         .size = .{ .width = @floatFromInt(width), .height = @floatFromInt(height) },
     };
+    const node = lastDrawn(w, width, height) orelse drawNow(w, &bounds) orelse return error.NothingPainted;
+    defer c.gsk_render_node_unref(node);
     const texture = c.gsk_renderer_render_texture(renderer, node, &bounds) orelse return error.RenderFailed;
     defer c.g_object_unref(texture);
     return c.gdk_texture_save_to_png_bytes(texture) orelse error.RenderFailed;
+}
+
+/// What the last frame showed of `w`. Null from a redraw being asked for
+/// until it is done, which a terminal with a busy program is most of the time.
+fn lastDrawn(w: *c.GtkWidget, width: c_int, height: c_int) ?*c.GskRenderNode {
+    const paintable = c.gtk_widget_paintable_new(w) orelse return null;
+    defer c.g_object_unref(paintable);
+    const snapshot = c.gtk_snapshot_new();
+    c.gdk_paintable_snapshot(@ptrCast(paintable), @ptrCast(snapshot), @floatFromInt(width), @floatFromInt(height));
+    return c.gtk_snapshot_free_to_node(snapshot);
+}
+
+/// `w` drawn for this picture, as its parent draws it for a frame. `bounds`
+/// becomes its place in the parent.
+fn drawNow(w: *c.GtkWidget, bounds: *c.graphene_rect_t) ?*c.GskRenderNode {
+    const parent = c.gtk_widget_get_parent(w) orelse return null;
+    if (c.gtk_widget_compute_bounds(w, parent, bounds) == 0) return null;
+    const snapshot = c.gtk_snapshot_new();
+    c.gtk_widget_snapshot_child(parent, w, @ptrCast(snapshot));
+    return c.gtk_snapshot_free_to_node(snapshot);
 }

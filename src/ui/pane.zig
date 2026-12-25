@@ -1388,11 +1388,6 @@ pub const Pane = struct {
     // keep one entry point per operation; Pane itself never reaches
     // into a pass.
 
-    /// Render the pane's current pixels to a PNG (owned GBytes).
-    pub fn screenshotPng(self: *Pane) ?*c.GBytes {
-        return self.surface.screenshotPng();
-    }
-
     pub fn queueRender(self: *Pane) void {
         self.surface.queueRender();
     }

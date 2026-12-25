@@ -1636,15 +1636,15 @@ test "tab indicators keep moving, expire, and pause only when hidden" {
     // Do not equate an unfocused WINDOW with an inactive TAB: this must
     // keep flowing while the user works in a different application.
     const widgetshot = @import("widgetshot.zig");
-    const image_before = widgetshot.widgetToPng(bar.tabs.items[1].tab_box) orelse return error.TestUnexpectedResult;
+    const image_before = try widgetshot.widgetPng(bar.tabs.items[1].tab_box);
     defer c.g_bytes_unref(image_before);
-    const idle_before = widgetshot.widgetToPng(bar.tabs.items[0].tab_box) orelse return error.TestUnexpectedResult;
+    const idle_before = try widgetshot.widgetPng(bar.tabs.items[0].tab_box);
     defer c.g_bytes_unref(idle_before);
     before = c.gdk_frame_clock_get_frame_counter(clock);
     Probe.stream(bar, active, 1200);
-    const image_after = widgetshot.widgetToPng(bar.tabs.items[1].tab_box) orelse return error.TestUnexpectedResult;
+    const image_after = try widgetshot.widgetPng(bar.tabs.items[1].tab_box);
     defer c.g_bytes_unref(image_after);
-    const idle_after = widgetshot.widgetToPng(bar.tabs.items[0].tab_box) orelse return error.TestUnexpectedResult;
+    const idle_after = try widgetshot.widgetPng(bar.tabs.items[0].tab_box);
     defer c.g_bytes_unref(idle_after);
     std.debug.print("tab animation: sustained frames={d}, moving={any}, idle-stable={any}\n", .{ c.gdk_frame_clock_get_frame_counter(clock) - before, c.g_bytes_equal(image_before, image_after) == 0, c.g_bytes_equal(idle_before, idle_after) != 0 });
     try t.expect(c.gdk_frame_clock_get_frame_counter(clock) - before >= 25);

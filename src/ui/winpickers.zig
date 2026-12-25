@@ -12,6 +12,7 @@ const picker = @import("picker.zig");
 const fpicker = @import("../filebrowser/picker.zig");
 const livePaneById = @import("remotectl.zig").livePaneById;
 const savebytes = @import("savebytes.zig");
+const confirm = @import("confirm.zig");
 
 /// Picker cancellation may outlive the pane and its original window.
 const PanePickCtx = struct {
@@ -65,12 +66,38 @@ fn onRecordPicked(user: ?*anyopaque, result: ?fpicker.Result) void {
     ref.pane.terminal.requestRecordStart(path);
 }
 
+/// The picture is of the moment the command was given, so neither the pane
+/// nor its window has to be there when a place for it has been picked.
+const ShotCtx = struct {
+    png: *c.GBytes,
+    pane_id: u32,
+    allocator: std.mem.Allocator,
+
+    fn destroy(self: *ShotCtx) void {
+        c.g_bytes_unref(self.png);
+        self.allocator.destroy(self);
+    }
+};
+
 /// "Screenshot Pane…" — render the focused pane to a PNG the user
 /// picks a destination for.
 pub fn screenshotFocusedPane(self: *Window) void {
     const pane = self.focusedPane() orelse return;
-    const ctx = self.allocator.create(PanePickCtx) catch return;
-    ctx.* = .{ .pane_id = pane.id, .allocator = self.allocator };
+    const png = pane.surface.screenshot() catch |err| {
+        _ = confirm.present(self.app_window, .{
+            .heading = "Could not take the screenshot",
+            .body = switch (err) {
+                error.NoSize, error.NotShown, error.NotInWindow => "The terminal is not on screen.",
+                error.NothingPainted => "The terminal has drawn nothing yet.",
+                error.RenderFailed => "GTK could not render the terminal.",
+            },
+            .responses = &.{.{ .id = "ok", .label = "OK", .is_default = true, .is_close = true }},
+            .kick_root = self.app_window,
+        }, null);
+        return;
+    };
+    const ctx = self.allocator.create(ShotCtx) catch return c.g_bytes_unref(png);
+    ctx.* = .{ .png = png, .pane_id = pane.id, .allocator = self.allocator };
     _ = picker.PickerWindow.open(
         self.allocator,
         @ptrCast(self.app_window),
@@ -83,30 +110,23 @@ pub fn screenshotFocusedPane(self: *Window) void {
         },
         &onScreenshotPicked,
         @ptrCast(ctx),
-    ) catch {
-        self.allocator.destroy(ctx);
-        return;
-    };
+    ) catch ctx.destroy();
 }
 
 fn onScreenshotPicked(user: ?*anyopaque, result: ?fpicker.Result) void {
-    const ctx = cast.userData(PanePickCtx, user);
-    defer ctx.allocator.destroy(ctx);
+    const ctx = cast.userData(ShotCtx, user);
+    defer ctx.destroy();
     const res = result orelse return;
     if (res.specs.len == 0) return;
-
-    // The pane may have closed while the dialog was up.
-    const ref = livePaneById(ctx.pane_id) orelse return;
+    const window: ?*c.GtkWindow = if (livePaneById(ctx.pane_id)) |ref| @ptrCast(ref.win.app_window) else null;
     // The PNG bytes are written by this process — a remote pick has
     // no local file to write to.
     const path = picker.localPathOrRefuse(
-        @ptrCast(ref.win.app_window),
+        window,
         res.specs[0],
         "Sketerm writes the screenshot itself — pick a location on this machine.",
     ) orelse return;
-    const bytes = ref.pane.screenshotPng() orelse return;
-    defer c.g_bytes_unref(bytes);
-    _ = savebytes.save(@ptrCast(ref.win.app_window), path, bytes, c.G_FILE_CREATE_NONE);
+    _ = savebytes.save(window, path, ctx.png, c.G_FILE_CREATE_NONE);
 }
 
 /// "Upload File…" — pick a local file, then stream it to the focused

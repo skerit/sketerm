@@ -24556,6 +24556,10 @@ is `zig fmt`-clean under 0.16.
   crash the full smoke-e2e met had left a core dump without memory: nib's shells leave it out
   (`coredump_filter`), so the rig sets the filter for the window it starts.
 - Move Down is off for the last bookmark.
+- Screenshot Pane saves the picture of the moment the command is given. It was taken when the
+  file name was confirmed, and only if GTK had a finished frame of the terminal: while a program
+  was printing there was none, and nothing was saved or said. `widgetshot` draws the widget
+  itself then, for `sketerm cli screenshot` too, and a failure has a message.
 
 ## 2026-12-24: tabs in themes with padding
 

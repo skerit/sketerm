@@ -588,15 +588,7 @@ pub const TerminalSurface = struct {
         return @floatCast(v * scale);
     }
 
-    /// Render the surface's current pixels to a PNG (owned GBytes),
-    /// capturing the live GL content exactly as shown. Null if
-    /// unrealized or the GSK renderer isn't available (widget not
-    /// mapped yet).
-    pub fn screenshotPng(self: *TerminalSurface) ?*c.GBytes {
-        return widgetshot.widgetToPng(@ptrCast(self.area));
-    }
-
-    /// `screenshotPng` with the reason for a failure.
+    /// The surface's pixels, live GL content included, as a PNG (owned GBytes).
     pub fn screenshot(self: *TerminalSurface) widgetshot.Error!*c.GBytes {
         return widgetshot.widgetPng(@ptrCast(self.area));
     }
