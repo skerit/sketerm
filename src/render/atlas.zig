@@ -24,6 +24,8 @@ const kitty_placeholder = @import("../grid/kitty_placeholder.zig");
 pub const PAGE_SIZE: u32 = 2048;
 /// Number of array-texture layers. RGBA8: 4 × 16 MB = 64 MB GPU budget.
 pub const PAGE_COUNT: u32 = 4;
+/// Rows of the first page that `warmUp` fills before it sends them.
+const WARM_ROWS: u32 = 256;
 /// Together these bounds retain at most 24 MiB of shaped glyphs after release.
 const SHAPE_CACHE_MAX_GLYPHS: usize = 256;
 pub const SHAPE_CACHE_MAX: usize = 4096;
@@ -233,6 +235,8 @@ pub const Atlas = struct {
     /// GL_TEXTURE_2D_ARRAY (0 until realize).
     gl_tex: c_uint = 0,
     realized: bool = false,
+    /// Top of the first page while `warmUp` puts it together.
+    warming: ?[]u8 = null,
 
     /// Page state, one per array layer.
     pages: [PAGE_COUNT]Page = blk: {
@@ -535,6 +539,26 @@ pub const Atlas = struct {
         return null;
     }
 
+    /// Make every page empty. A texture without data holds whatever was in
+    /// that memory (seen with radeonsi), and the texel between two glyphs is
+    /// never written but sampled: bold text reads one to the left of a glyph,
+    /// so `i` and `l` had a faint line beside them. The card clears them
+    /// itself: to send 64 MB of zeros took up to 370 ms, for every pane.
+    fn clearPages(tex: c.GLuint) void {
+        var was: c.GLint = 0;
+        c.glGetIntegerv(c.GL_DRAW_FRAMEBUFFER_BINDING, &was);
+        var target: c.GLuint = 0;
+        c.glGenFramebuffers(1, &target);
+        c.glBindFramebuffer(c.GL_DRAW_FRAMEBUFFER, target);
+        const nothing = [4]c.GLfloat{ 0, 0, 0, 0 };
+        for (0..PAGE_COUNT) |layer| {
+            c.glFramebufferTextureLayer(c.GL_DRAW_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, tex, 0, @intCast(layer));
+            c.glClearBufferfv(c.GL_COLOR, 0, &nothing);
+        }
+        c.glBindFramebuffer(c.GL_DRAW_FRAMEBUFFER, @intCast(was));
+        c.glDeleteFramebuffers(1, &target);
+    }
+
     /// Call with a current GL context. Idempotent.
     pub fn realize(self: *Atlas) void {
         if (self.realized) return;
@@ -556,51 +580,29 @@ pub const Atlas = struct {
             c.GL_UNSIGNED_BYTE,
             null,
         );
-        // Explicitly zero every page. glTexImage3D with a NULL pointer
-        // leaves contents *undefined* per the GL ES 3.0 spec — most
-        // drivers happen to clear, but AMD/radeonsi has been observed
-        // to leave residual data in the inter-glyph padding strips
-        // (`pack_x += w + 1` reserves 1 texel between glyphs but never
-        // writes it). The faux-bold path in cell_pass samples one
-        // texel to the LEFT of each glyph, and at the leftmost column
-        // that lands inside that padding strip — undefined memory there
-        // shows up as a faint vertical line on the left of every bold
-        // narrow glyph (`i`, `l`, `v`). Zero-filling once at realize
-        // costs ~64 MB of TexSubImage3D up front and fixes it.
-        const zero = self.allocator.alloc(u8, PAGE_SIZE * PAGE_SIZE * 4) catch null;
-        defer if (zero) |z| self.allocator.free(z);
-        if (zero) |z| {
-            @memset(z, 0);
-            c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
-            var layer: c_int = 0;
-            while (layer < PAGE_COUNT) : (layer += 1) {
-                c.glTexSubImage3D(
-                    c.GL_TEXTURE_2D_ARRAY,
-                    0,
-                    0,
-                    0,
-                    layer,
-                    @intCast(PAGE_SIZE),
-                    @intCast(PAGE_SIZE),
-                    1,
-                    c.GL_RGBA,
-                    c.GL_UNSIGNED_BYTE,
-                    z.ptr,
-                );
-            }
-        }
+        clearPages(self.gl_tex);
         c.glTexParameteri(c.GL_TEXTURE_2D_ARRAY, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
         c.glTexParameteri(c.GL_TEXTURE_2D_ARRAY, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
         c.glTexParameteri(c.GL_TEXTURE_2D_ARRAY, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
         c.glTexParameteri(c.GL_TEXTURE_2D_ARRAY, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
         self.realized = true;
-        // Pre-warm printable ASCII so the first render doesn't fire
-        // ~95 glyph-rasterise + glTexSubImage3D in one frame. The first
-        // shell prompt in a fresh pane visibly stutters otherwise.
+        self.warmUp();
+    }
+
+    /// Load printable ASCII before the first frame needs it, and send it in
+    /// one piece: every upload takes a buffer from the kernel.
+    fn warmUp(self: *Atlas) void {
+        self.warming = self.allocator.alloc(u8, PAGE_SIZE * WARM_ROWS * 4) catch null;
+        if (self.warming) |strip| @memset(strip, 0);
         var cp: u32 = 0x20;
         while (cp < 0x7F) : (cp += 1) {
             _ = self.lookupOrLoad(cp, false, false) catch continue;
         }
+        const strip = self.warming orelse return;
+        defer self.allocator.free(strip);
+        self.warming = null;
+        const rows = @min(WARM_ROWS, self.pages[0].pack_y + self.pages[0].shelf_h);
+        if (rows > 0) self.upload(0, 0, 0, PAGE_SIZE, rows, strip);
     }
 
     pub fn deinit(self: *Atlas) void {
@@ -2139,23 +2141,7 @@ pub const Atlas = struct {
         const px = page.pack_x;
         const py = page.pack_y;
 
-        if (rgba != null and self.realized) {
-            c.glBindTexture(c.GL_TEXTURE_2D_ARRAY, self.gl_tex);
-            c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
-            c.glTexSubImage3D(
-                c.GL_TEXTURE_2D_ARRAY,
-                0,
-                @intCast(px),
-                @intCast(py),
-                @intCast(page_idx),
-                @intCast(w),
-                @intCast(h),
-                1,
-                c.GL_RGBA,
-                c.GL_UNSIGNED_BYTE,
-                rgba.?.ptr,
-            );
-        }
+        if (rgba) |pixels| if (self.realized) self.upload(page_idx, px, py, w, h, pixels);
 
         const inv_page: f32 = 1.0 / @as(f32, @floatFromInt(PAGE_SIZE));
         const g = Glyph{
@@ -2175,6 +2161,31 @@ pub const Atlas = struct {
         page.pack_x += w + 1;
         page.last_used_frame = self.frame_counter;
         return g;
+    }
+
+    fn upload(self: *Atlas, page: usize, x: u32, y: u32, w: u32, h: u32, rgba: []const u8) void {
+        if (self.warming) |strip| if (page == 0 and y + h <= WARM_ROWS) {
+            for (0..h) |row| {
+                const to = ((y + row) * PAGE_SIZE + x) * 4;
+                @memcpy(strip[to..][0 .. w * 4], rgba[row * w * 4 ..][0 .. w * 4]);
+            }
+            return;
+        };
+        c.glBindTexture(c.GL_TEXTURE_2D_ARRAY, self.gl_tex);
+        c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
+        c.glTexSubImage3D(
+            c.GL_TEXTURE_2D_ARRAY,
+            0,
+            @intCast(x),
+            @intCast(y),
+            @intCast(page),
+            @intCast(w),
+            @intCast(h),
+            1,
+            c.GL_RGBA,
+            c.GL_UNSIGNED_BYTE,
+            rgba.ptr,
+        );
     }
 
     /// Expand an 8-bit FreeType coverage bitmap to RGBA: RGB=255,
