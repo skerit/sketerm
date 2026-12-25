@@ -17,6 +17,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const appdrive = @import("../ipc/appdrive.zig");
+const clock = @import("../util/clock.zig");
 const el = @import("editorlang.zig");
 const patience = @import("patience.zig");
 const rigwin = @import("rigwin.zig");
@@ -85,13 +86,6 @@ fn typed(app: *appdrive.App, text: []const u8) ?[]const u8 {
     app.typeText(null, text) catch return "typing failed";
     _ = app.waitIdle(200, 3_000);
     return null;
-}
-
-/// Pump the session for `ms` of wall time.
-fn pumpWall(app: *appdrive.App, ms: i64) void {
-    const clock = @import("../util/clock.zig");
-    const until = clock.nowMs() + ms;
-    while (clock.nowMs() < until) _ = app.pumpOnce(50);
 }
 
 fn readFile(a: std.mem.Allocator, path: []const u8) ?[]u8 {
@@ -211,10 +205,17 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         if (key(app, "ctrl+shift+h")) |e| return e;
         if (typed(app, "PIN")) |e| return e;
         if (key(app, "return")) |e| return e; // preview
-        // The preview is a daemon search job; give it wall time.
-        pumpWall(app, 3_000);
-        if (key(app, "ctrl+return")) |e| return e; // apply
-        _ = app.waitIdle(300, 5_000); // less than half a blink
+        // The preview is a daemon search job, and until it is there
+        // Ctrl+Enter has nothing to apply. Then b.txt opens in front.
+        const by = clock.nowMs() + patience.wait(10_000);
+        while (true) {
+            const front = ctx.text(pane) orelse "";
+            if (std.mem.startsWith(u8, front, "PIN ")) break;
+            if (clock.nowMs() > by) return "Ctrl+Enter in the project search replaced nothing";
+            if (!std.mem.eql(u8, front, "NEEDLE one\n")) {
+                _ = app.pumpOnce(50);
+            } else if (key(app, "ctrl+return")) |e| return e; // apply
+        }
         // Nothing reached the disk: the change is in buffers.
         if (waitDisk(&ctx, pa, "NEEDLE one\n", "project replace wrote the open file behind the user's back")) |e| return e;
         if (waitDisk(&ctx, pb, "NEEDLE two\n", "project replace wrote the unopened file behind the user's back")) |e| return e;
