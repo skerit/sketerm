@@ -95,21 +95,54 @@ fn onTip(_: *c.GtkWidget, _: c_int, _: c_int, _: c.gboolean, tip: *c.GtkTooltip,
 // ---- from tab to tab -------------------------------------------------
 
 /// Ctrl+Tab held: the order it walks stays as it was until Ctrl is let go, or two steps would only go to and fro.
+///
+/// The end has to be seen at once, or a second Ctrl+Tab right after it goes on to a third document. Three things tell
+/// it: the release of the key (`EditorWindow.onKeyReleased`), in order with the other keys; the state of the keyboard,
+/// which is all that some compositors send, and which may change before the key press before it was even handled; and a
+/// timer that asks, for a release that went to another window.
 pub const Walk = struct {
     order: std.ArrayList(u64) = .empty,
     at: usize = 0,
-    /// Looks whether Ctrl is still down; runs only while a walk is on.
+    /// 0 while no walk is on.
     timer: c_uint = 0,
+    keyboard: ?*c.GdkDevice = null,
+    watch: c_ulong = 0,
 
     pub fn on(self: *const Walk) bool {
         return self.timer != 0;
     }
 
-    pub fn deinit(self: *Walk, allocator: std.mem.Allocator) void {
+    fn start(self: *Walk, view: *EditorView) void {
+        self.timer = c.g_timeout_add(50, @ptrCast(&onWalkTick), @ptrCast(view));
+        const keyboard = theKeyboard() orelse return;
+        self.keyboard = @ptrCast(@alignCast(c.g_object_ref(@ptrCast(keyboard))));
+        self.watch = c.g_signal_connect_data(@ptrCast(keyboard), "notify::modifier-state", @ptrCast(&onModifiers), @ptrCast(view), null, c.G_CONNECT_DEFAULT);
+    }
+
+    fn stop(self: *Walk) void {
         if (self.timer != 0) _ = c.g_source_remove(self.timer);
+        self.timer = 0;
+        if (self.keyboard) |keyboard| {
+            c.g_signal_handler_disconnect(@ptrCast(keyboard), self.watch);
+            c.g_object_unref(@ptrCast(keyboard));
+        }
+        self.keyboard = null;
+    }
+
+    pub fn deinit(self: *Walk, allocator: std.mem.Allocator) void {
+        self.stop();
         self.order.deinit(allocator);
     }
 };
+
+fn theKeyboard() ?*c.GdkDevice {
+    const seat = c.gdk_display_get_default_seat(c.gdk_display_get_default() orelse return null) orelse return null;
+    return c.gdk_seat_get_keyboard(seat);
+}
+
+fn ctrlHeld() bool {
+    return (c.gdk_device_get_modifier_state(theKeyboard() orelse return false) & c.GDK_CONTROL_MASK) != 0;
+}
 
 fn usedLater(_: void, a: *ETab, b: *ETab) bool {
     return a.last_used > b.last_used;
@@ -136,38 +169,33 @@ fn walk(view: *EditorView, back: bool) void {
         if (view.active) |t| w.order.append(a, t.id) catch return;
         for (tabs) |t| if (t != view.active) w.order.append(a, t.id) catch return;
         w.at = 0;
-        w.timer = c.g_timeout_add(50, @ptrCast(&onWalkTick), @ptrCast(view));
+        w.start(view);
     }
     const n = w.order.items.len;
     for (0..n) |_| {
         w.at = if (back) (w.at + n - 1) % n else (w.at + 1) % n;
         // One may have closed meanwhile.
-        if (view.findTabById(w.order.items[w.at])) |t| return view.showTab(t);
+        const t = view.findTabById(w.order.items[w.at]) orelse continue;
+        view.showTab(t);
+        break;
     }
+    if (!ctrlHeld()) endWalk(view);
 }
 
 /// Ctrl was let go, or something else was done: the tab in front is now the one used last.
 pub fn endWalk(view: *EditorView) void {
     if (!view.walk.on()) return;
-    _ = c.g_source_remove(view.walk.timer);
-    view.walk.timer = 0;
+    view.walk.stop();
     if (view.active) |t| t.last_used = ev.nextUse();
 }
 
-/// Asked of the keyboard and not waited for as an event: the release goes elsewhere when the focus moved, and
-/// some compositors only tell the state.
+fn onModifiers(_: *c.GObject, _: *c.GParamSpec, user: ?*anyopaque) callconv(.c) void {
+    if (!ctrlHeld()) endWalk(cast.userData(EditorView, user));
+}
+
 fn onWalkTick(user: ?*anyopaque) callconv(.c) c.gboolean {
-    const view = cast.userData(EditorView, user);
-    const held = blk: {
-        const display = c.gdk_display_get_default() orelse break :blk false;
-        const seat = c.gdk_display_get_default_seat(display) orelse break :blk false;
-        const keyboard = c.gdk_seat_get_keyboard(seat) orelse break :blk false;
-        break :blk (c.gdk_device_get_modifier_state(keyboard) & c.GDK_CONTROL_MASK) != 0;
-    };
-    if (held) return 1;
-    view.walk.timer = 0;
-    if (view.active) |t| t.last_used = ev.nextUse();
-    return 0;
+    if (!ctrlHeld()) endWalk(cast.userData(EditorView, user));
+    return 1;
 }
 
 /// Run `cmd` when it is about the row of tabs. False: it is about a document.

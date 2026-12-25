@@ -280,12 +280,6 @@ fn comesBack(want: session.State, front: []const u8) !void {
 /// The list of open documents has no key of its own; as config and as `press` spells it.
 const LIST_KEY = [2][]const u8{ "<Control><Alt>j", "ctrl+alt+j" };
 
-/// Ctrl+Tab ends when Ctrl is let go, which the editor asks the keyboard every 50 ms and shows nowhere. A second one
-/// before that goes one document further instead of back.
-fn walked() void {
-    rig.pump(300);
-}
-
 /// The row of tabs by keyboard. It starts and ends at the note, and the order of use survived the restarts.
 fn alongTheRow() !void {
     for ([_][2][]const u8{
@@ -301,7 +295,6 @@ fn alongTheRow() !void {
     }) |step| {
         try press(step[0]);
         try titleHas(step[1]);
-        if (std.mem.eql(u8, step[0], "ctrl+Tab")) walked();
     }
     // The list: type, Enter, and back.
     try press(LIST_KEY[1]);
@@ -313,7 +306,6 @@ fn alongTheRow() !void {
     try titleHas("note-12.md");
     try press("ctrl+Tab");
     try titleHas("*Untitled");
-    walked();
     rig.say("the row and the list go where they say", .{});
 }
 

@@ -134,6 +134,7 @@ pub const EditorWindow = struct {
         const keys = c.gtk_event_controller_key_new();
         c.gtk_event_controller_set_propagation_phase(@ptrCast(keys), c.GTK_PHASE_CAPTURE);
         _ = c.g_signal_connect_data(keys, "key-pressed", @ptrCast(&onKey), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        _ = c.g_signal_connect_data(keys, "key-released", @ptrCast(&onKeyReleased), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(window, @ptrCast(keys));
 
         const came_back = self.settings.config.editor_restore_session and !self.separate and self.keeper.restore();
@@ -545,6 +546,10 @@ pub const EditorWindow = struct {
 
     fn closeWindow(self: *EditorWindow) void {
         c.gtk_window_close(@ptrCast(self.window));
+    }
+
+    fn onKeyReleased(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, _: c.GdkModifierType, user: ?*anyopaque) callconv(.c) void {
+        if (EditorView.isCtrlKey(keyval)) editortabs.endWalk(cast.userData(EditorWindow, user).view);
     }
 
     fn onKey(

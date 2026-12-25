@@ -4713,7 +4713,7 @@ pub const EditorView = struct {
         if (isCtrlKey(keyval)) cast.userData(EditorView, user).showPointer(false);
     }
 
-    fn isCtrlKey(keyval: c_uint) bool {
+    pub fn isCtrlKey(keyval: c_uint) bool {
         return keyval == c.GDK_KEY_Control_L or keyval == c.GDK_KEY_Control_R;
     }
 
