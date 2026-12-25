@@ -1455,10 +1455,12 @@ fn onRender(area: *c.GtkGLArea, _: *c.GdkGLContext, user: ?*anyopaque) callconv(
     }
     // The clear writes through the same sRGB encode a fragment does,
     // so the linear modes owe glClearColor linear light. This is the
-    // one colour that never passes through a shader.
+    // one colour that never passes through a shader. It comes from the
+    // screen: grid_pass takes it over later in this frame.
+    const screen = self.terminal.screen;
     const clear = blend_mod.clearColor(
         if (linear_on) blend_mode else .native,
-        self.grid_pass.default_bg,
+        if (screen.reverse_screen) screen.default_fg else screen.default_bg,
     );
     c.glClearColor(clear[0], clear[1], clear[2], clear[3]);
     c.glClear(c.GL_COLOR_BUFFER_BIT);
