@@ -60,57 +60,41 @@ pub fn matchAt(screen: *const Screen, row: i32, col: u16, max_rows: i32) ?Pos {
 
 // ── Tests ─────────────────────────────────────────────────────────
 
-const Pool = @import("style_pool.zig").Pool;
-
-fn writeRow(s: *Screen, row: u16, text: []const u8) void {
-    s.row = row;
-    s.col = 0;
-    for (text) |ch| s.printCp(ch);
-}
+const Harness = @import("../parser/test_harness.zig").Harness;
 
 test "matchAt pairs brackets forwards and backwards on one line" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 4);
-    defer s.deinit();
-    writeRow(s, 0, "a(b[c]d)e");
+    const h = try Harness.open(20, 4);
+    defer h.close();
+    h.feed("a(b[c]d)e");
 
     // The outer pair, from each end.
-    try std.testing.expectEqual(Pos{ .row = 0, .col = 7 }, matchAt(s, 0, 1, 8).?);
-    try std.testing.expectEqual(Pos{ .row = 0, .col = 1 }, matchAt(s, 0, 7, 8).?);
+    try std.testing.expectEqual(Pos{ .row = 0, .col = 7 }, matchAt(h.screen, 0, 1, 8).?);
+    try std.testing.expectEqual(Pos{ .row = 0, .col = 1 }, matchAt(h.screen, 0, 7, 8).?);
     // The inner pair, which the outer scan must not stop on.
-    try std.testing.expectEqual(Pos{ .row = 0, .col = 5 }, matchAt(s, 0, 3, 8).?);
+    try std.testing.expectEqual(Pos{ .row = 0, .col = 5 }, matchAt(h.screen, 0, 3, 8).?);
     // A cell that is not a bracket at all.
-    try std.testing.expectEqual(@as(?Pos, null), matchAt(s, 0, 0, 8));
+    try std.testing.expectEqual(@as(?Pos, null), matchAt(h.screen, 0, 0, 8));
 }
 
 test "matchAt counts nesting across rows" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 4);
-    defer s.deinit();
-    writeRow(s, 0, "fn x() {");
-    writeRow(s, 1, "  if (y) {");
-    writeRow(s, 2, "  }");
-    writeRow(s, 3, "}");
+    const h = try Harness.open(20, 4);
+    defer h.close();
+    h.feed("fn x() {\r\n  if (y) {\r\n  }\r\n}");
 
-    try std.testing.expectEqual(Pos{ .row = 3, .col = 0 }, matchAt(s, 0, 7, 8).?);
-    try std.testing.expectEqual(Pos{ .row = 2, .col = 2 }, matchAt(s, 1, 9, 8).?);
-    try std.testing.expectEqual(Pos{ .row = 0, .col = 7 }, matchAt(s, 3, 0, 8).?);
+    try std.testing.expectEqual(Pos{ .row = 3, .col = 0 }, matchAt(h.screen, 0, 7, 8).?);
+    try std.testing.expectEqual(Pos{ .row = 2, .col = 2 }, matchAt(h.screen, 1, 9, 8).?);
+    try std.testing.expectEqual(Pos{ .row = 0, .col = 7 }, matchAt(h.screen, 3, 0, 8).?);
 }
 
 test "matchAt gives up on an unbalanced bracket and on a long scan" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 4);
-    defer s.deinit();
-    writeRow(s, 0, "(unclosed");
-    try std.testing.expectEqual(@as(?Pos, null), matchAt(s, 0, 0, 8));
+    const h = try Harness.open(20, 4);
+    defer h.close();
+    h.feed("(unclosed");
+    try std.testing.expectEqual(@as(?Pos, null), matchAt(h.screen, 0, 0, 8));
 
-    writeRow(s, 0, "(");
-    writeRow(s, 3, ")");
+    h.feed("\x1b[4;1H)");
     // Enough rows to reach it...
-    try std.testing.expect(matchAt(s, 0, 0, 8) != null);
+    try std.testing.expect(matchAt(h.screen, 0, 0, 8) != null);
     // ...and not enough.
-    try std.testing.expectEqual(@as(?Pos, null), matchAt(s, 0, 0, 1));
+    try std.testing.expectEqual(@as(?Pos, null), matchAt(h.screen, 0, 0, 1));
 }

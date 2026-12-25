@@ -141,72 +141,24 @@ fn cellsFromAscii(allocator: std.mem.Allocator, ascii: []const u8) ![]Cell {
     return cells;
 }
 
-test "scanRow: plain http URL" {
-    const ally = testing.allocator;
-    const cells = try cellsFromAscii(ally, "see http://example.com today");
-    defer ally.free(cells);
-
-    var matches: [4]Match = undefined;
-    const n = scanRow(cells, &matches);
-    try testing.expectEqual(@as(usize, 1), n);
-    try testing.expectEqual(@as(u16, 4), matches[0].col_start);
-    try testing.expectEqual(@as(u16, 22), matches[0].col_end);
-}
-
-test "scanRow: trailing period trimmed" {
-    const ally = testing.allocator;
-    const cells = try cellsFromAscii(ally, "Visit https://x.io.");
-    defer ally.free(cells);
-
-    var matches: [4]Match = undefined;
-    const n = scanRow(cells, &matches);
-    try testing.expectEqual(@as(usize, 1), n);
-    try testing.expectEqual(@as(u16, 6), matches[0].col_start);
-    try testing.expectEqual(@as(u16, 18), matches[0].col_end);
-}
-
-test "scanRow: skips OSC 8 cells" {
-    const ally = testing.allocator;
-    const cells = try cellsFromAscii(ally, "http://a.b/c");
-    defer ally.free(cells);
-    // Mark the whole range as already OSC-8 linked.
-    for (cells) |*ce| ce.flags |= cell_mod.FLAG_HAS_LINK;
-
-    var matches: [4]Match = undefined;
-    const n = scanRow(cells, &matches);
-    try testing.expectEqual(@as(usize, 0), n);
-}
-
-test "scanRow: two matches" {
-    const ally = testing.allocator;
-    const cells = try cellsFromAscii(ally, "http://a.b and https://c.d");
-    defer ally.free(cells);
-
-    var matches: [4]Match = undefined;
-    const n = scanRow(cells, &matches);
-    try testing.expectEqual(@as(usize, 2), n);
-    try testing.expectEqual(@as(u16, 0), matches[0].col_start);
-    try testing.expectEqual(@as(u16, 10), matches[0].col_end);
-    try testing.expectEqual(@as(u16, 15), matches[1].col_start);
-    try testing.expectEqual(@as(u16, 26), matches[1].col_end);
-}
-
-test "scanRow: not a URL" {
-    const ally = testing.allocator;
-    const cells = try cellsFromAscii(ally, "no link here at all");
-    defer ally.free(cells);
-
-    var matches: [4]Match = undefined;
-    const n = scanRow(cells, &matches);
-    try testing.expectEqual(@as(usize, 0), n);
-}
-
-test "scanRow: ftp scheme rejected" {
-    const ally = testing.allocator;
-    const cells = try cellsFromAscii(ally, "ftp://x.y");
-    defer ally.free(cells);
-
-    var matches: [4]Match = undefined;
-    const n = scanRow(cells, &matches);
-    try testing.expectEqual(@as(usize, 0), n);
+test "scanRow: which words are links" {
+    const cases = [_]struct { []const u8, []const []const u8 }{
+        .{ "see http://example.com today", &.{"http://example.com"} },
+        .{ "Visit https://x.io.", &.{"https://x.io"} },
+        .{ "http://a.b and https://c.d", &.{ "http://a.b", "https://c.d" } },
+        .{ "no link here at all", &.{} },
+        .{ "ftp://x.y", &.{} },
+    };
+    for (cases) |case| {
+        const row, const want = case;
+        const cells = try cellsFromAscii(testing.allocator, row);
+        defer testing.allocator.free(cells);
+        var matches: [4]Match = undefined;
+        const n = scanRow(cells, &matches);
+        try testing.expectEqual(want.len, n);
+        for (want, matches[0..n]) |link, match| try testing.expectEqualStrings(link, row[match.col_start..match.col_end]);
+        // Cells an OSC 8 link covers already are left alone.
+        for (cells) |*cell| cell.flags |= cell_mod.FLAG_HAS_LINK;
+        try testing.expectEqual(0, scanRow(cells, &matches));
+    }
 }

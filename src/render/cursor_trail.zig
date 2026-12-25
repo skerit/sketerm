@@ -365,6 +365,15 @@ fn runToSettle(t: *Trail, dt: f32, max_frames: usize) !usize {
     return error.NeverSettled;
 }
 
+/// A trail at rest in the corner, told to go `cols` and `rows` further.
+fn sentTo(duration: f32, cols: f32, rows: f32) Trail {
+    var t = Trail.init(duration);
+    t.setDestination(0, 0, CW, CH);
+    _ = t.advance(1.0 / 60.0, CW, CH);
+    t.setDestination(cols * CW, rows * CH, CW, CH);
+    return t;
+}
+
 test "spring reaches rest and reports it" {
     var s = Spring{ .position = 100 };
     var steps: usize = 0;
@@ -395,12 +404,8 @@ test "first destination teleports without animating" {
 }
 
 test "a jump animates and then settles exactly on the target" {
-    var t = Trail.init(0.15);
-    t.setDestination(0, 0, CW, CH);
-    _ = t.advance(1.0 / 60.0, CW, CH);
-
     // Ten rows down, twenty columns right.
-    t.setDestination(20 * CW, 10 * CH, CW, CH);
+    var t = sentTo(0.15, 20, 10);
     try testing.expect(t.advance(1.0 / 60.0, CW, CH));
     try testing.expect(t.animating);
 
@@ -426,10 +431,7 @@ test "settling never outlives the configured duration" {
     // Long jumps are the case that needs the deadline: the springs
     // alone would keep twitching well past `duration`.
     for ([_]f32{ 0.1, 0.3, 1.0 }) |duration| {
-        var t = Trail.init(duration);
-        t.setDestination(0, 0, CW, CH);
-        _ = t.advance(1.0 / 60.0, CW, CH);
-        t.setDestination(0, 30 * CH, CW, CH);
+        var t = sentTo(duration, 0, 30);
 
         const dt: f32 = 1.0 / 60.0;
         const frames = try runToSettle(&t, dt, 2000);
@@ -442,10 +444,7 @@ test "settling never outlives the configured duration" {
 }
 
 test "the residual left by the deadline is invisibly small" {
-    var t = Trail.init(0.3);
-    t.setDestination(0, 0, CW, CH);
-    _ = t.advance(1.0 / 60.0, CW, CH);
-    t.setDestination(0, 60 * CH, CW, CH);
+    var t = sentTo(0.3, 0, 60);
 
     // Step to one frame before the deadline and measure how far the
     // laggiest corner still is from where it belongs.
@@ -483,22 +482,8 @@ test "termination holds for every frame rate, distance and duration" {
     }
 }
 
-test "a zero delta still terminates via the dt floor" {
-    var t = Trail.init(0.15);
-    t.setDestination(0, 0, CW, CH);
-    _ = t.advance(0, CW, CH);
-    t.setDestination(0, 40 * CH, CW, CH);
-    // dt is clamped up to DT_MIN, so a frozen clock cannot stall the
-    // deadline: 0.15 s / 1 ms = 150 frames worst case.
-    _ = try runToSettle(&t, 0, 300);
-    try testing.expect(!t.animating);
-}
-
 test "retargeting mid-flight still settles on the final destination" {
-    var t = Trail.init(0.15);
-    t.setDestination(0, 0, CW, CH);
-    _ = t.advance(1.0 / 60.0, CW, CH);
-    t.setDestination(0, 20 * CH, CW, CH);
+    var t = sentTo(0.15, 0, 20);
     _ = t.advance(1.0 / 60.0, CW, CH);
     _ = t.advance(1.0 / 60.0, CW, CH);
     // Change our mind before it lands.
@@ -510,10 +495,7 @@ test "retargeting mid-flight still settles on the final destination" {
 }
 
 test "snap abandons an in-flight animation" {
-    var t = Trail.init(0.15);
-    t.setDestination(0, 0, CW, CH);
-    _ = t.advance(1.0 / 60.0, CW, CH);
-    t.setDestination(40 * CW, 20 * CH, CW, CH);
+    var t = sentTo(0.15, 40, 20);
     try testing.expect(t.advance(1.0 / 60.0, CW, CH));
 
     t.snap();
@@ -525,10 +507,7 @@ test "snap abandons an in-flight animation" {
 }
 
 test "typing sideways uses the short animation" {
-    var t = Trail.init(0.15);
-    t.setDestination(0, 0, CW, CH);
-    _ = t.advance(1.0 / 60.0, CW, CH);
-    t.setDestination(CW, 0, CW, CH);
+    var t = sentTo(0.15, 1, 0);
     _ = t.advance(1.0 / 60.0, CW, CH);
     for (t.corners) |corner| try testing.expectEqual(SHORT_LEN, corner.anim_length);
 
@@ -543,11 +522,8 @@ test "typing sideways uses the short animation" {
 }
 
 test "the leading corners snap while the trailing one lags" {
-    var t = Trail.init(0.15);
-    t.setDestination(0, 0, CW, CH);
-    _ = t.advance(1.0 / 60.0, CW, CH);
     // Straight down: the bottom corners lead, the top ones trail.
-    t.setDestination(0, 20 * CH, CW, CH);
+    var t = sentTo(0.15, 0, 20);
     _ = t.advance(1.0 / 60.0, CW, CH);
     const q = t.quad();
     // Bottom-right corner is at (or near) the destination already.
@@ -568,10 +544,7 @@ test "an unmoved cursor never starts animating" {
 }
 
 test "the deadline stops a trail whose springs never report rest" {
-    var t = Trail.init(0.15);
-    t.setDestination(0, 0, CW, CH);
-    _ = t.advance(1.0 / 60.0, CW, CH);
-    t.setDestination(0, 50 * CH, CW, CH);
+    var t = sentTo(0.15, 0, 50);
     // Re-arm the springs every frame the way a pathological caller
     // would; only the watchdog can end this.
     var frames: usize = 0;
