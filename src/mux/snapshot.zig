@@ -3193,7 +3193,7 @@ test "restore normalizes lines whose serialized width diverges from cols" {
     try testing.expectEqual(@as(u32, 0), padded.cells[5].rune);
 }
 
-test "snapshot: glyph glossary round-trips with FIFO stamps" {
+test "snapshot: glyph glossary round-trips with FIFO stamps, as far as the peer's version knows the formats" {
     const a = testing.allocator;
     const gp = @import("../parser/glyph_protocol.zig");
     var h = try Harness.init(a, 10, 3);
@@ -3201,119 +3201,55 @@ test "snapshot: glyph glossary round-trips with FIFO stamps" {
 
     const tri = try gp.triangleBytes(a);
     defer a.free(tri);
-    const p1 = try a.dupe(u8, tri);
-    try h.screen.glyphs.registerAdopt(0xE100, p1, .glyf, 1000, 1);
-    const container = try gp.colrContainerBytes(a, &.{tri}, &.{
+    const colr0 = try gp.colrContainerBytes(a, &.{tri}, &.{
         .{ .glyph = 0, .palette = gp.PALETTE_FOREGROUND },
     }, &.{});
-    defer a.free(container);
-    const p2 = try a.dupe(u8, container);
-    try h.screen.glyphs.registerAdopt(0xF0100, p2, .colrv0, 2048, 2);
+    defer a.free(colr0);
     const solid = gp.V1Node{ .solid = .{ .palette = gp.PALETTE_FOREGROUND } };
-    const v1_container = try gp.colr1ContainerBytes(a, &.{tri}, .{
+    const colr1 = try gp.colr1ContainerBytes(a, &.{tri}, .{
         .glyph = .{ .glyph_id = 0, .child = &solid },
     }, &.{}, null);
-    defer a.free(v1_container);
-    const p3 = try a.dupe(u8, v1_container);
-    try h.screen.glyphs.registerAdopt(0x100100, p3, .colrv1, 1024, 1);
+    defer a.free(colr1);
 
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(a);
-    try serialize(h.screen, &buf, a);
+    const Glyph = struct { cp: u21, payload: []const u8, fmt: gp.Format, upm: u16, width: u8 };
+    // In the order they were registered.
+    const glyphs = [_]Glyph{
+        .{ .cp = 0xE100, .payload = tri, .fmt = .glyf, .upm = 1000, .width = 1 },
+        .{ .cp = 0xF0100, .payload = colr0, .fmt = .colrv0, .upm = 2048, .width = 2 },
+        .{ .cp = 0x100100, .payload = colr1, .fmt = .colrv1, .upm = 1024, .width = 1 },
+    };
+    for (glyphs) |g| try h.screen.glyphs.registerAdopt(g.cp, try a.dupe(u8, g.payload), g.fmt, g.upm, g.width);
 
-    var pool2 = try Pool.init(a);
-    defer pool2.deinit();
-    const back = try restore(a, &pool2, buf.items);
-    defer back.deinit();
+    for ([_]struct { version: u8, carried: usize }{
+        .{ .version = SNAPSHOT_VERSION, .carried = 3 },
+        .{ .version = 6, .carried = 2 }, // v6 peers reject tag 2, colrv1
+        .{ .version = 5, .carried = 1 }, // no format field to ride
+    }) |case| {
+        errdefer std.debug.print("version {d}\n", .{case.version});
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try serializeVersion(h.screen, &buf, a, case.version);
+        var pool2 = try Pool.init(a);
+        defer pool2.deinit();
+        const back = try restore(a, &pool2, buf.items);
+        defer back.deinit();
 
-    try testing.expectEqual(@as(usize, 3), back.glyphs.count());
-    const e3 = back.glyphs.get(0x100100).?;
-    try testing.expectEqual(gp.Format.colrv1, e3.fmt);
-    try testing.expectEqual(@as(u16, 1024), e3.upm);
-    try testing.expectEqualSlices(u8, v1_container, e3.payload);
-    const e1 = back.glyphs.get(0xE100).?;
-    try testing.expectEqualSlices(u8, tri, e1.payload);
-    try testing.expectEqual(@as(u16, 1000), e1.upm);
-    try testing.expectEqual(@as(u8, 1), e1.width);
-    try testing.expectEqual(gp.Format.glyf, e1.fmt);
-    const e2 = back.glyphs.get(0xF0100).?;
-    try testing.expectEqual(@as(u16, 2048), e2.upm);
-    try testing.expectEqual(@as(u8, 2), e2.width);
-    try testing.expectEqual(gp.Format.colrv0, e2.fmt);
-    try testing.expectEqualSlices(u8, container, e2.payload);
-    // FIFO order preserved across the round-trip.
-    try testing.expect(e1.insertion < e2.insertion);
-    // Render keys are freshly minted locally, never zero.
-    try testing.expect(e1.render_key != 0 and e2.render_key != 0);
-    try testing.expect(e1.render_key != e2.render_key);
-}
-
-test "snapshot: a v5 body carries only glyf entries (no format field to ride)" {
-    const a = testing.allocator;
-    const gp = @import("../parser/glyph_protocol.zig");
-    var h = try Harness.init(a, 10, 3);
-    defer h.deinit();
-
-    const tri = try gp.triangleBytes(a);
-    defer a.free(tri);
-    const p1 = try a.dupe(u8, tri);
-    try h.screen.glyphs.registerAdopt(0xE100, p1, .glyf, 1000, 1);
-    const container = try gp.colrContainerBytes(a, &.{tri}, &.{
-        .{ .glyph = 0, .palette = gp.PALETTE_FOREGROUND },
-    }, &.{});
-    defer a.free(container);
-    const p2 = try a.dupe(u8, container);
-    try h.screen.glyphs.registerAdopt(0xF0100, p2, .colrv0, 1000, 1);
-
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(a);
-    try serializeVersion(h.screen, &buf, a, 5);
-
-    var pool2 = try Pool.init(a);
-    defer pool2.deinit();
-    const back = try restore(a, &pool2, buf.items);
-    defer back.deinit();
-    try testing.expectEqual(@as(usize, 1), back.glyphs.count());
-    try testing.expect(back.glyphs.contains(0xE100));
-    try testing.expect(!back.glyphs.contains(0xF0100));
-}
-
-test "snapshot: a v6 body withholds colrv1 entries (v6 peers reject tag 2)" {
-    const a = testing.allocator;
-    const gp = @import("../parser/glyph_protocol.zig");
-    var h = try Harness.init(a, 10, 3);
-    defer h.deinit();
-
-    const tri = try gp.triangleBytes(a);
-    defer a.free(tri);
-    const p1 = try a.dupe(u8, tri);
-    try h.screen.glyphs.registerAdopt(0xE100, p1, .glyf, 1000, 1);
-    const container = try gp.colrContainerBytes(a, &.{tri}, &.{
-        .{ .glyph = 0, .palette = gp.PALETTE_FOREGROUND },
-    }, &.{});
-    defer a.free(container);
-    const p2 = try a.dupe(u8, container);
-    try h.screen.glyphs.registerAdopt(0xF0100, p2, .colrv0, 1000, 1);
-    const solid = gp.V1Node{ .solid = .{ .palette = gp.PALETTE_FOREGROUND } };
-    const v1_container = try gp.colr1ContainerBytes(a, &.{tri}, .{
-        .glyph = .{ .glyph_id = 0, .child = &solid },
-    }, &.{}, null);
-    defer a.free(v1_container);
-    const p3 = try a.dupe(u8, v1_container);
-    try h.screen.glyphs.registerAdopt(0x100100, p3, .colrv1, 1000, 1);
-
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(a);
-    try serializeVersion(h.screen, &buf, a, 6);
-
-    var pool2 = try Pool.init(a);
-    defer pool2.deinit();
-    const back = try restore(a, &pool2, buf.items);
-    defer back.deinit();
-    try testing.expectEqual(@as(usize, 2), back.glyphs.count());
-    try testing.expect(back.glyphs.contains(0xE100));
-    try testing.expect(back.glyphs.contains(0xF0100));
-    try testing.expect(!back.glyphs.contains(0x100100));
+        try testing.expectEqual(case.carried, back.glyphs.count());
+        var last_insertion: u64 = 0;
+        var last_key: u64 = 0;
+        for (glyphs[0..case.carried]) |g| {
+            const e = back.glyphs.get(g.cp).?;
+            try testing.expectEqualSlices(u8, g.payload, e.payload);
+            try testing.expectEqual(g.fmt, e.fmt);
+            try testing.expectEqual(g.upm, e.upm);
+            try testing.expectEqual(g.width, e.width);
+            try testing.expect(e.insertion > last_insertion or g.cp == glyphs[0].cp);
+            last_insertion = e.insertion;
+            // Render keys are freshly minted locally, never zero.
+            try testing.expect(e.render_key != 0 and e.render_key != last_key);
+            last_key = e.render_key;
+        }
+    }
 }
 
 test "snapshot: empty glossary costs 4 bytes; v4 bodies restore empty" {
