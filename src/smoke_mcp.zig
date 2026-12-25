@@ -9559,6 +9559,16 @@ const FetchHttp = struct {
         return best;
     }
 
+    /// When the first slow page under `prefix` began and the last one ended.
+    fn slowSpan(prefix: []const u8) [2]i64 {
+        var span = [2]i64{ std.math.maxInt(i64), 0 };
+        for (slow_log[0..@min(slow_log_n.load(.acquire), slow_log.len)]) |*e| {
+            if (!std.mem.startsWith(u8, &e.path, prefix)) continue;
+            span = .{ @min(span[0], e.start), @max(span[1], e.end) };
+        }
+        return span;
+    }
+
     fn dumpSlowLog() void {
         const n = @min(slow_log_n.load(.acquire), slow_log.len);
         for (slow_log[0..n]) |e| {
@@ -9931,10 +9941,14 @@ fn webFetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u
             fail("wf: a concurrent call did not finish all four urls");
         }
         if (capInt(o, "max_tabs") != 3) fail("wf: a concurrent call does not report the cap");
-        // Both calls got a tab at once: neither waited for the other.
-        var first_wait: i64 = std.math.maxInt(i64);
-        for (fetchResults(o, "wf: concurrent")) |row| first_wait = @min(first_wait, capInt(row.object, "queued_ms"));
-        if (first_wait > 1000) fail("wf: a concurrent call waited for the other one to finish");
+    }
+    // One may find every tab taken and wait for the first that is free, but
+    // not until the other call is done.
+    const of0 = FetchHttp.slowSpan("/slow/m0-");
+    const of1 = FetchHttp.slowSpan("/slow/m1-");
+    if (of0[0] >= of1[1] or of1[0] >= of0[1]) {
+        FetchHttp.dumpSlowLog();
+        fail("wf: a concurrent call waited for the other one to finish");
     }
     const peak = FetchHttp.peak();
     if (peak > 3) {
