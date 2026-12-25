@@ -1293,20 +1293,83 @@ const testing = std.testing;
 
 const b64 = @import("../util/b64.zig").encodeAlloc;
 
-fn parseFmt(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !Result {
-    const body = try std.fmt.allocPrint(allocator, fmt, args);
-    defer allocator.free(body);
-    return parse(allocator, body);
+fn expectParsed(want: []const u8, body: []const u8) !void {
+    const res = parse(testing.allocator, body);
+    defer if (res == .register) testing.allocator.free(res.register.payload);
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(want, switch (res) {
+        .query => |cp| try std.fmt.bufPrint(&buf, "query {X}", .{cp}),
+        .clear => |cp| if (cp) |one| try std.fmt.bufPrint(&buf, "clear {X}", .{one}) else "clear all",
+        .register => |r| try std.fmt.bufPrint(&buf, "{X} {t} upm={d} width={d} reply={t} {x}", .{ r.cp, r.fmt, r.upm, r.width, r.reply, r.payload }),
+        .register_failed => |f| try std.fmt.bufPrint(&buf, "failed {X} {t} reply={t}", .{ f.cp, f.reason, f.reply }),
+        else => @tagName(res),
+    });
 }
 
-fn freeResult(allocator: std.mem.Allocator, res: Result) void {
-    if (res == .register) allocator.free(res.register.payload);
+test "parse: support, query and clear" {
+    const cases = [_][2][]const u8{
+        .{ "", "not_glyph_protocol" },
+        .{ "G,a=T;payload", "not_glyph_protocol" },
+        .{ "25a1;z;cp=0061", "malformed" },
+        .{ "25a1;s", "support" },
+        .{ "25a1;s;future=1;anything=else", "support" },
+        .{ "25a1;q;cp=E0A0", "query E0A0" },
+        .{ "25a1;q;cp=E0A0;future=1", "query E0A0" },
+        .{ "25a1;q;cp=e0a0", "query E0A0" },
+        .{ "25a1;q;cp=61", "query 61" },
+        .{ "25a1;q", "malformed" },
+        .{ "25a1;q;cp=2D,3E", "malformed" },
+        .{ "25a1;q;cp=D800", "malformed" },
+        .{ "25a1;q;cp=110000", "malformed" },
+        .{ "25a1;c", "clear all" },
+        .{ "25a1;c;cp=E0A0", "clear E0A0" },
+        .{ "25a1;c;cp=E0A0,E0A1", "malformed" },
+        .{ "25a1;c;cp=61", "clear_out_of_namespace" },
+        .{ "25a1;c;cp=1F600", "clear_out_of_namespace" },
+    };
+    for (cases) |case| try expectParsed(case[1], case[0]);
 }
 
-test "rejects non-glyph-protocol bodies" {
-    const a = testing.allocator;
-    try testing.expectEqual(Result.not_glyph_protocol, parse(a, "G,a=T;payload"));
-    try testing.expectEqual(Result.not_glyph_protocol, parse(a, ""));
+test "parse: register" {
+    const cases = [_][2][]const u8{
+        .{ "cp=E0A0;AQID", "E0A0 glyf upm=1000 width=1 reply=all 010203" },
+        .{ "cp=E0A0;upm=2048;AQ==", "E0A0 glyf upm=2048 width=1 reply=all 01" },
+        .{ "cp=E0A0;upm=0;AQ==", "malformed" },
+        // Every private use area, and nothing else.
+        .{ "cp=F0000;AQ==", "F0000 glyf upm=1000 width=1 reply=all 01" },
+        .{ "cp=100000;AQ==", "100000 glyf upm=1000 width=1 reply=all 01" },
+        .{ "cp=61;AQ==", "failed 61 out_of_namespace reply=all" },
+        .{ "cp=61;reply=0;AQ==", "failed 61 out_of_namespace reply=none" },
+        .{ "cp=110000;AQ==", "malformed" },
+        .{ "cp=FFFFFF;AQ==", "malformed" },
+        .{ "cp=;AQ==", "malformed" },
+        .{ "upm=1000;AQ==", "malformed" },
+        .{ "cp=E0A0;width=1;AQ==", "E0A0 glyf upm=1000 width=1 reply=all 01" },
+        .{ "cp=E0A0;width=2;AQ==", "E0A0 glyf upm=1000 width=2 reply=all 01" },
+        .{ "cp=E0A0;width=0;AQ==", "malformed" },
+        .{ "cp=E0A0;width=3;AQ==", "malformed" },
+        .{ "cp=E0A0;width=two;AQ==", "malformed" },
+        .{ "cp=E0A0;width=;AQ==", "malformed" },
+        .{ "cp=E0A0;fmt=glyf;AQ==", "E0A0 glyf upm=1000 width=1 reply=all 01" },
+        .{ "cp=E0A0;fmt=colrv0;AQ==", "E0A0 colrv0 upm=1000 width=1 reply=all 01" },
+        .{ "cp=E0A0;fmt=colrv1;AQ==", "E0A0 colrv1 upm=1000 width=1 reply=all 01" },
+        .{ "cp=E0A0;fmt=svg;AQ==", "malformed" },
+        .{ "cp=E0A0;fmt=colrv2;AQ==", "malformed" },
+        .{ "cp=E0A0;fmt=COLRV0;AQ==", "malformed" },
+        .{ "cp=E0A0;fmt=COLRV1;AQ==", "malformed" },
+        // Three reply levels; an unknown one is all.
+        .{ "cp=E0A0;reply=0;AQ==", "E0A0 glyf upm=1000 width=1 reply=none 01" },
+        .{ "cp=E0A0;reply=1;AQ==", "E0A0 glyf upm=1000 width=1 reply=all 01" },
+        .{ "cp=E0A0;reply=2;AQ==", "E0A0 glyf upm=1000 width=1 reply=errors_only 01" },
+        .{ "cp=E0A0;reply=3;AQ==", "E0A0 glyf upm=1000 width=1 reply=all 01" },
+        .{ "cp=E0A0;reply=true;AQ==", "E0A0 glyf upm=1000 width=1 reply=all 01" },
+        .{ "cp=E0A0;reply=01;AQ==", "E0A0 glyf upm=1000 width=1 reply=all 01" },
+        .{ "cp=E0A0;reply=;AQ==", "E0A0 glyf upm=1000 width=1 reply=all 01" },
+        .{ "cp=E0A0;$$$$not_base64", "failed E0A0 malformed_payload reply=all" },
+        .{ "cp=E0A0;", "failed E0A0 malformed_payload reply=all" },
+        .{ "cp=E0A0", "failed E0A0 malformed_payload reply=all" },
+    };
+    inline for (cases) |case| try expectParsed(case[1], "25a1;r;" ++ case[0]);
 }
 
 test "isPua covers all three ranges and excludes text/emoji/noncharacters" {
@@ -1325,203 +1388,16 @@ test "isPua covers all three ranges and excludes text/emoji/noncharacters" {
     try testing.expect(!isPua(0x10FFFF));
 }
 
-test "query: single codepoint, non-PUA allowed, sequences/surrogates rejected" {
-    const a = testing.allocator;
-    try testing.expectEqual(Result{ .query = 0xE0A0 }, parse(a, "25a1;q;cp=E0A0"));
-    try testing.expectEqual(Result{ .query = 0x61 }, parse(a, "25a1;q;cp=61"));
-    try testing.expectEqual(Result.malformed, parse(a, "25a1;q;cp=2D,3E"));
-    try testing.expectEqual(Result.malformed, parse(a, "25a1;q;cp=D800"));
-    try testing.expectEqual(Result.malformed, parse(a, "25a1;q;cp=110000"));
-    try testing.expectEqual(Result.malformed, parse(a, "25a1;q"));
-}
-
-test "register: PUA codepoint with defaults" {
-    const a = testing.allocator;
-    const payload = try b64(a, &.{ 0x01, 0x02, 0x03 });
-    defer a.free(payload);
-    const res = try parseFmt(a, "25a1;r;cp=E0A0;upm=1000;{s}", .{payload});
-    defer freeResult(a, res);
-    try testing.expectEqual(@as(u32, 0xE0A0), res.register.cp);
-    try testing.expectEqualSlices(u8, &.{ 0x01, 0x02, 0x03 }, res.register.payload);
-    try testing.expectEqual(@as(u16, 1000), res.register.upm);
-    try testing.expectEqual(ReplyMode.all, res.register.reply);
-    try testing.expectEqual(@as(u8, 1), res.register.width);
-}
-
-test "register: upm defaults to 1000" {
-    const a = testing.allocator;
-    const payload = try b64(a, &.{0x01});
-    defer a.free(payload);
-    const res = try parseFmt(a, "25a1;r;cp=E0A0;{s}", .{payload});
-    defer freeResult(a, res);
-    try testing.expectEqual(@as(u16, 1000), res.register.upm);
-}
-
-test "register: width defaults narrow, accepts wide, rejects junk" {
-    const a = testing.allocator;
-    const payload = try b64(a, &.{0x01});
-    defer a.free(payload);
-    {
-        const res = try parseFmt(a, "25a1;r;cp=E0A0;upm=1000;width=2;{s}", .{payload});
-        defer freeResult(a, res);
-        try testing.expectEqual(@as(u8, 2), res.register.width);
-    }
-    {
-        const res = try parseFmt(a, "25a1;r;cp=E0A0;upm=1000;width=1;{s}", .{payload});
-        defer freeResult(a, res);
-        try testing.expectEqual(@as(u8, 1), res.register.width);
-    }
-    for ([_][]const u8{ "0", "3", "two", "" }) |bad| {
-        const res = try parseFmt(a, "25a1;r;cp=E0A0;upm=1000;width={s};{s}", .{ bad, payload });
-        defer freeResult(a, res);
-        try testing.expectEqual(Result.malformed, res);
-    }
-}
-
-test "register: each PUA range accepted" {
-    const a = testing.allocator;
-    const payload = try b64(a, "x");
-    defer a.free(payload);
-    for ([_]u32{ 0xE0A0, 0xF0000, 0x100000 }) |cp| {
-        const res = try parseFmt(a, "25a1;r;cp={x};upm=1000;{s}", .{ cp, payload });
-        defer freeResult(a, res);
-        try testing.expectEqual(cp, res.register.cp);
-    }
-}
-
-test "register: non-PUA cp rejected with out_of_namespace, reply propagated" {
-    const a = testing.allocator;
-    const payload = try b64(a, &.{0x01});
-    defer a.free(payload);
-    {
-        const res = try parseFmt(a, "25a1;r;cp=61;upm=1000;{s}", .{payload});
-        try testing.expectEqual(@as(u32, 0x61), res.register_failed.cp);
-        try testing.expectEqual(RegisterError.out_of_namespace, res.register_failed.reason);
-        try testing.expectEqual(ReplyMode.all, res.register_failed.reply);
-    }
-    {
-        const res = try parseFmt(a, "25a1;r;cp=61;reply=0;upm=1000;{s}", .{payload});
-        try testing.expectEqual(ReplyMode.none, res.register_failed.reply);
-    }
-}
-
-test "register: missing cp / empty cp are malformed" {
-    const a = testing.allocator;
-    const payload = try b64(a, &.{0x01});
-    defer a.free(payload);
-    {
-        const res = try parseFmt(a, "25a1;r;upm=1000;{s}", .{payload});
-        try testing.expectEqual(Result.malformed, res);
-    }
-    {
-        const res = try parseFmt(a, "25a1;r;cp=;upm=1000;{s}", .{payload});
-        try testing.expectEqual(Result.malformed, res);
-    }
-}
-
-test "register: unknown fmt dropped; all three supported formats parse" {
-    const a = testing.allocator;
-    const payload = try b64(a, "x");
-    defer a.free(payload);
-    for ([_][]const u8{ "svg", "colrv2", "COLRV0", "COLRV1" }) |fmt| {
-        const res = try parseFmt(a, "25a1;r;cp=E0A0;fmt={s};upm=1000;{s}", .{ fmt, payload });
-        try testing.expectEqual(Result.malformed, res);
-    }
-    {
-        const ok = try parseFmt(a, "25a1;r;cp=E0A0;fmt=glyf;upm=1000;{s}", .{payload});
-        defer freeResult(a, ok);
-        try testing.expect(ok == .register);
-        try testing.expectEqual(Format.glyf, ok.register.fmt);
-    }
-    {
-        const ok = try parseFmt(a, "25a1;r;cp=E0A0;fmt=colrv0;upm=1000;{s}", .{payload});
-        defer freeResult(a, ok);
-        try testing.expect(ok == .register);
-        try testing.expectEqual(Format.colrv0, ok.register.fmt);
-    }
-    {
-        const ok = try parseFmt(a, "25a1;r;cp=E0A0;fmt=colrv1;upm=1000;{s}", .{payload});
-        defer freeResult(a, ok);
-        try testing.expect(ok == .register);
-        try testing.expectEqual(Format.colrv1, ok.register.fmt);
-    }
-    {
-        // Omitted fmt defaults to glyf.
-        const ok = try parseFmt(a, "25a1;r;cp=E0A0;upm=1000;{s}", .{payload});
-        defer freeResult(a, ok);
-        try testing.expectEqual(Format.glyf, ok.register.fmt);
-    }
-}
-
-test "register: bad base64 rejects malformed_payload" {
-    const a = testing.allocator;
-    const res = parse(a, "25a1;r;cp=E0A0;upm=1000;$$$$not_base64");
-    try testing.expectEqual(RegisterError.malformed_payload, res.register_failed.reason);
-}
-
-test "register: oversized payload rejects payload_too_large" {
+test "parse: register of an oversized payload" {
     const a = testing.allocator;
     const big = try a.alloc(u8, MAX_PAYLOAD_BYTES + 1);
     defer a.free(big);
     @memset(big, 0);
     const payload = try b64(a, big);
     defer a.free(payload);
-    const res = try parseFmt(a, "25a1;r;cp=E0A0;upm=1000;{s}", .{payload});
-    try testing.expectEqual(RegisterError.payload_too_large, res.register_failed.reason);
-}
-
-test "register: zero upm is malformed" {
-    const a = testing.allocator;
-    const payload = try b64(a, "x");
-    defer a.free(payload);
-    const res = try parseFmt(a, "25a1;r;cp=E0A0;upm=0;{s}", .{payload});
-    try testing.expectEqual(Result.malformed, res);
-}
-
-test "register: empty payload and missing payload separator reject" {
-    const a = testing.allocator;
-    {
-        const res = parse(a, "25a1;r;cp=E0A0;upm=1000;");
-        try testing.expectEqual(@as(u32, 0xE0A0), res.register_failed.cp);
-        try testing.expectEqual(RegisterError.malformed_payload, res.register_failed.reason);
-    }
-    {
-        // No `;` between control and payload: the last-`;` split leaves
-        // the payload segment holding `cp=E0A0` — not valid base64.
-        const res = parse(a, "25a1;r;cp=E0A0");
-        try testing.expectEqual(RegisterError.malformed_payload, res.register_failed.reason);
-    }
-}
-
-test "register: cp above U+10FFFF is malformed" {
-    const a = testing.allocator;
-    const payload = try b64(a, "x");
-    defer a.free(payload);
-    for ([_][]const u8{ "110000", "FFFFFF" }) |cp| {
-        const res = try parseFmt(a, "25a1;r;cp={s};upm=1000;{s}", .{ cp, payload });
-        try testing.expectEqual(Result.malformed, res);
-    }
-}
-
-test "register: reply levels 0/1/2, unknown values fall back to all" {
-    const a = testing.allocator;
-    const payload = try b64(a, &.{0x01});
-    defer a.free(payload);
-    const cases = [_]struct { raw: []const u8, want: ReplyMode }{
-        .{ .raw = "0", .want = .none },
-        .{ .raw = "1", .want = .all },
-        .{ .raw = "2", .want = .errors_only },
-        .{ .raw = "3", .want = .all },
-        .{ .raw = "true", .want = .all },
-        .{ .raw = "yes", .want = .all },
-        .{ .raw = "01", .want = .all },
-        .{ .raw = "", .want = .all },
-    };
-    for (cases) |case| {
-        const res = try parseFmt(a, "25a1;r;cp=E0A0;reply={s};upm=1000;{s}", .{ case.raw, payload });
-        defer freeResult(a, res);
-        try testing.expectEqual(case.want, res.register.reply);
-    }
+    const body = try std.fmt.allocPrint(a, "25a1;r;cp=E0A0;{s}", .{payload});
+    defer a.free(body);
+    try expectParsed("failed E0A0 payload_too_large reply=all", body);
 }
 
 test "reply mode emit matrix" {
@@ -1531,27 +1407,6 @@ test "reply mode emit matrix" {
     try testing.expect(ReplyMode.errors_only.emitError());
     try testing.expect(!ReplyMode.none.emitSuccess());
     try testing.expect(!ReplyMode.none.emitError());
-}
-
-test "clear: one slot, all, non-PUA, sequence" {
-    const a = testing.allocator;
-    try testing.expectEqual(Result{ .clear = 0xE0A0 }, parse(a, "25a1;c;cp=E0A0"));
-    try testing.expectEqual(Result{ .clear = null }, parse(a, "25a1;c"));
-    try testing.expectEqual(Result.clear_out_of_namespace, parse(a, "25a1;c;cp=61"));
-    try testing.expectEqual(Result.clear_out_of_namespace, parse(a, "25a1;c;cp=1F600"));
-    try testing.expectEqual(Result.malformed, parse(a, "25a1;c;cp=E0A0,E0A1"));
-}
-
-test "support: no params, unknown params ignored" {
-    const a = testing.allocator;
-    try testing.expectEqual(Result.support, parse(a, "25a1;s"));
-    try testing.expectEqual(Result.support, parse(a, "25a1;s;future=1;anything=else"));
-}
-
-test "unknown verb is malformed; unknown params on query ignored" {
-    const a = testing.allocator;
-    try testing.expectEqual(Result.malformed, parse(a, "25a1;z;cp=0061"));
-    try testing.expectEqual(Result{ .query = 0xE0A0 }, parse(a, "25a1;q;cp=E0A0;future=1"));
 }
 
 test "reply formatting matches Rio's wire strings" {
@@ -1574,219 +1429,67 @@ test "reply formatting matches Rio's wire strings" {
 /// Hand-encode a triangle: (500,900) (100,100) (900,100), all
 /// on-curve, full 16-bit deltas (no short/same flags).
 pub fn triangleBytes(allocator: std.mem.Allocator) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    const w = struct {
-        fn i16be(l: *std.ArrayList(u8), a: std.mem.Allocator, v: i16) !void {
-            var tmp: [2]u8 = undefined;
-            std.mem.writeInt(i16, &tmp, v, .big);
-            try l.appendSlice(a, &tmp);
-        }
-        fn u16be(l: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
-            var tmp: [2]u8 = undefined;
-            std.mem.writeInt(u16, &tmp, v, .big);
-            try l.appendSlice(a, &tmp);
-        }
+    const on = FLAG_ON_CURVE;
+    return allocator.dupe(u8, be(&.{ 1, 100, 100, 900, 900, 2, 0 }) ++ [_]u8{ on, on, on } ++ be(&.{ 500, -400, 800, 900, -800, 0 }));
+}
+
+inline fn be(comptime values: []const i16) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        for (values) |v| out = out ++ std.mem.toBytes(std.mem.nativeToBig(i16, v));
+        return out;
+    }
+}
+
+test "glyf: the points of a record, or why it is refused" {
+    const on = FLAG_ON_CURVE;
+    const repeat = FLAG_REPEAT;
+    // Number of contours, box, the last point of each contour, length of the instructions; then flags, x steps, y steps.
+    const one_contour = be(&.{ 1, 0, 0, 0, 0 });
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ be(&.{ 1, 100, 110, 900, 910, 2, 0 }) ++ .{ on, on, on } ++ be(&.{ 500, -400, 800, 900, -800, 0 }), "100,110-900,910 500,900 100,100 900,100;" },
+        .{ one_contour ++ be(&.{ 3, 0 }) ++ .{ on | repeat, 3 } ++ be(&.{ 10, 10, 10, 10, 0, 10, 0, -10 }), "0,0-0,0 10,0 20,10 30,10 40,0;" },
+        .{
+            one_contour ++ be(&.{ 2, 0 }) ++ .{
+                on | FLAG_X_SHORT | FLAG_X_SAME_OR_POS | FLAG_Y_SAME_OR_POS, // x short, positive; y the same
+                on | FLAG_X_SHORT | FLAG_Y_SHORT | FLAG_Y_SAME_OR_POS, // x short, negative; y short, positive
+                on | FLAG_X_SAME_OR_POS, // x the same; y long
+            } ++ .{ 50, 20, 30 } ++ be(&.{-10}),
+            "0,0-0,0 50,0 30,30 30,20;",
+        },
+        // Two points off the curve in a row imply one on it between them: that is the rasteriser's job.
+        .{ one_contour ++ be(&.{ 3, 0 }) ++ .{ on, 0, 0, on } ++ be(&.{ 0, 100, 100, 0, 0, 100, -100, -100 }), "0,0-0,0 0,0 off100,100 off200,0 200,-100;" },
+        .{ be(&.{ 2, 0, 0, 0, 0, 0, 1, 0 }) ++ .{ on, on } ++ be(&.{ 1, 1, 1, 1 }), "0,0-0,0 1,1; 2,2;" },
+        .{ be(&.{ -1, 0, 0, 0, 0 }), "Composite" },
+        .{ one_contour ++ be(&.{ 0, 1 }) ++ .{ 0, on } ++ be(&.{ 0, 0 }), "Hinted" },
+        // The last points have to go up, and a repeated flag has to end at the last point.
+        .{ be(&.{ 2, 0, 0, 0, 0, 1, 1, 0 }) ++ .{ on, on } ++ be(&.{ 1, 1, 1, 1 }), "Malformed" },
+        .{ one_contour ++ be(&.{ 1, 0 }) ++ .{ on | repeat, 5 } ++ be(&.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }), "Malformed" },
     };
-    try w.i16be(&out, allocator, 1); // numberOfContours
-    try w.i16be(&out, allocator, 100); // xMin
-    try w.i16be(&out, allocator, 100); // yMin
-    try w.i16be(&out, allocator, 900); // xMax
-    try w.i16be(&out, allocator, 900); // yMax
-    try w.u16be(&out, allocator, 2); // endPtsOfContours[0]
-    try w.u16be(&out, allocator, 0); // instructionLength
-    try out.appendSlice(allocator, &.{ FLAG_ON_CURVE, FLAG_ON_CURVE, FLAG_ON_CURVE });
-    for ([_]i16{ 500, -400, 800 }) |dx| try w.i16be(&out, allocator, dx);
-    for ([_]i16{ 900, -800, 0 }) |dy| try w.i16be(&out, allocator, dy);
-    return out.toOwnedSlice(allocator);
+    for (cases) |case| {
+        const bytes, const want = case;
+        var buf: [128]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        if (decodeGlyf(testing.allocator, bytes)) |outline_| {
+            var outline = outline_;
+            defer outline.deinit(testing.allocator);
+            try out.print("{d},{d}-{d},{d}", .{ outline.x_min, outline.y_min, outline.x_max, outline.y_max });
+            for (outline.points, 0..) |point, i| {
+                try out.print(" {s}{d},{d}", .{ if (point.on_curve) "" else "off", point.x, point.y });
+                if (std.mem.indexOfScalar(u16, outline.ends, @intCast(i)) != null) try out.writeByte(';');
+            }
+        } else |err| try out.writeAll(@errorName(err));
+        try testing.expectEqualStrings(want, out.buffered());
+    }
 }
 
-test "glyf: decodes triangle" {
+test "glyf: truncation at every byte is malformed" {
     const a = testing.allocator;
     const bytes = try triangleBytes(a);
     defer a.free(bytes);
-    var out = try decodeGlyf(a, bytes);
-    defer out.deinit(a);
-    try testing.expectEqual(@as(usize, 1), out.ends.len);
-    try testing.expectEqual(@as(u16, 2), out.ends[0]);
-    try testing.expectEqual(@as(usize, 3), out.points.len);
-    try testing.expectEqual(Point{ .x = 500, .y = 900, .on_curve = true }, out.points[0]);
-    try testing.expectEqual(Point{ .x = 100, .y = 100, .on_curve = true }, out.points[1]);
-    try testing.expectEqual(Point{ .x = 900, .y = 100, .on_curve = true }, out.points[2]);
-    try testing.expectEqual(@as(i32, 100), out.x_min);
-    try testing.expectEqual(@as(i32, 900), out.y_max);
-}
-
-test "glyf: rejects composite" {
-    const a = testing.allocator;
-    var v: [10]u8 = @splat(0);
-    std.mem.writeInt(i16, v[0..2], -1, .big);
-    try testing.expectError(error.Composite, decodeGlyf(a, &v));
-}
-
-test "glyf: rejects hinting" {
-    const a = testing.allocator;
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(a);
-    var tmp: [2]u8 = undefined;
-    std.mem.writeInt(i16, &tmp, 1, .big);
-    try out.appendSlice(a, &tmp); // numberOfContours
-    try out.appendSlice(a, &@as([8]u8, @splat(0))); // bbox
-    std.mem.writeInt(u16, &tmp, 0, .big);
-    try out.appendSlice(a, &tmp); // endPtsOfContours[0] = 0
-    std.mem.writeInt(u16, &tmp, 1, .big);
-    try out.appendSlice(a, &tmp); // instructionLength = 1
-    try out.append(a, 0x00); // one instruction byte
-    try out.append(a, FLAG_ON_CURVE);
-    std.mem.writeInt(i16, &tmp, 0, .big);
-    try out.appendSlice(a, &tmp);
-    try out.appendSlice(a, &tmp);
-    try testing.expectError(error.Hinted, decodeGlyf(a, out.items));
-}
-
-test "glyf: truncation at every field boundary is malformed" {
-    const a = testing.allocator;
+    for (0..bytes.len) |cut| try testing.expectError(error.Malformed, decodeGlyf(a, bytes[0..cut]));
+    // Nothing at all behind this one, so looking at it anyway crashes.
     try testing.expectError(error.Malformed, decodeGlyf(a, &.{}));
-    const bytes = try triangleBytes(a);
-    defer a.free(bytes);
-    // Every proper prefix of a valid record must fail cleanly (the
-    // record has no trailing padding, so the only accepted length is
-    // the full one).
-    var cut: usize = 0;
-    while (cut < bytes.len) : (cut += 1) {
-        try testing.expectError(error.Malformed, decodeGlyf(a, bytes[0..cut]));
-    }
-}
-
-test "glyf: handles repeat flag" {
-    const a = testing.allocator;
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(a);
-    var tmp: [2]u8 = undefined;
-    std.mem.writeInt(i16, &tmp, 1, .big);
-    try out.appendSlice(a, &tmp);
-    try out.appendSlice(a, &@as([8]u8, @splat(0)));
-    std.mem.writeInt(u16, &tmp, 3, .big);
-    try out.appendSlice(a, &tmp); // endPts
-    std.mem.writeInt(u16, &tmp, 0, .big);
-    try out.appendSlice(a, &tmp); // instr len
-    try out.append(a, FLAG_ON_CURVE | FLAG_REPEAT);
-    try out.append(a, 3); // 4 points total
-    for ([_]i16{ 10, 10, 10, 10 }) |dx| {
-        std.mem.writeInt(i16, &tmp, dx, .big);
-        try out.appendSlice(a, &tmp);
-    }
-    for ([_]i16{ 0, 10, 0, -10 }) |dy| {
-        std.mem.writeInt(i16, &tmp, dy, .big);
-        try out.appendSlice(a, &tmp);
-    }
-    var got = try decodeGlyf(a, out.items);
-    defer got.deinit(a);
-    try testing.expectEqual(@as(usize, 4), got.points.len);
-    try testing.expectEqual(@as(i32, 40), got.points[3].x);
-    try testing.expectEqual(@as(i32, 0), got.points[3].y);
-}
-
-test "glyf: short/same coordinate encodings" {
-    const a = testing.allocator;
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(a);
-    var tmp: [2]u8 = undefined;
-    std.mem.writeInt(i16, &tmp, 1, .big);
-    try out.appendSlice(a, &tmp);
-    try out.appendSlice(a, &@as([8]u8, @splat(0)));
-    std.mem.writeInt(u16, &tmp, 2, .big);
-    try out.appendSlice(a, &tmp);
-    std.mem.writeInt(u16, &tmp, 0, .big);
-    try out.appendSlice(a, &tmp);
-    // p0: x short positive, y same (delta 0)
-    try out.append(a, FLAG_ON_CURVE | FLAG_X_SHORT | FLAG_X_SAME_OR_POS | FLAG_Y_SAME_OR_POS);
-    // p1: x short negative, y short positive
-    try out.append(a, FLAG_ON_CURVE | FLAG_X_SHORT | FLAG_Y_SHORT | FLAG_Y_SAME_OR_POS);
-    // p2: x same, y full i16 negative
-    try out.append(a, FLAG_ON_CURVE | FLAG_X_SAME_OR_POS);
-    try out.append(a, 50); // p0 dx = +50
-    try out.append(a, 20); // p1 dx = -20
-    try out.append(a, 30); // p1 dy = +30
-    std.mem.writeInt(i16, &tmp, -10, .big);
-    try out.appendSlice(a, &tmp); // p2 dy
-    var got = try decodeGlyf(a, out.items);
-    defer got.deinit(a);
-    try testing.expectEqual(@as(i32, 50), got.points[0].x);
-    try testing.expectEqual(@as(i32, 0), got.points[0].y);
-    try testing.expectEqual(@as(i32, 30), got.points[1].x);
-    try testing.expectEqual(@as(i32, 30), got.points[1].y);
-    try testing.expectEqual(@as(i32, 30), got.points[2].x);
-    try testing.expectEqual(@as(i32, 20), got.points[2].y);
-}
-
-test "glyf: implied-midpoint contours keep off-curve flags" {
-    // on, off, off, on — adjacent off-curves imply an on-curve
-    // midpoint. The decoder preserves the raw flags; the implied
-    // point is the rasteriser's job (FreeType handles it natively).
-    const a = testing.allocator;
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(a);
-    var tmp: [2]u8 = undefined;
-    std.mem.writeInt(i16, &tmp, 1, .big);
-    try out.appendSlice(a, &tmp);
-    try out.appendSlice(a, &@as([8]u8, @splat(0)));
-    std.mem.writeInt(u16, &tmp, 3, .big);
-    try out.appendSlice(a, &tmp);
-    std.mem.writeInt(u16, &tmp, 0, .big);
-    try out.appendSlice(a, &tmp);
-    try out.append(a, FLAG_ON_CURVE);
-    try out.append(a, 0);
-    try out.append(a, 0);
-    try out.append(a, FLAG_ON_CURVE);
-    for ([_]i16{ 0, 100, 100, 0 }) |dx| {
-        std.mem.writeInt(i16, &tmp, dx, .big);
-        try out.appendSlice(a, &tmp);
-    }
-    for ([_]i16{ 0, 100, -100, -100 }) |dy| {
-        std.mem.writeInt(i16, &tmp, dy, .big);
-        try out.appendSlice(a, &tmp);
-    }
-    var got = try decodeGlyf(a, out.items);
-    defer got.deinit(a);
-    try testing.expect(got.points[0].on_curve);
-    try testing.expect(!got.points[1].on_curve);
-    try testing.expect(!got.points[2].on_curve);
-    try testing.expect(got.points[3].on_curve);
-}
-
-test "glyf: non-increasing contour ends and repeat overflow are malformed" {
-    const a = testing.allocator;
-    {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(a);
-        var tmp: [2]u8 = undefined;
-        std.mem.writeInt(i16, &tmp, 2, .big);
-        try out.appendSlice(a, &tmp);
-        try out.appendSlice(a, &@as([8]u8, @splat(0)));
-        std.mem.writeInt(u16, &tmp, 3, .big);
-        try out.appendSlice(a, &tmp);
-        std.mem.writeInt(u16, &tmp, 3, .big); // equal — not increasing
-        try out.appendSlice(a, &tmp);
-        std.mem.writeInt(u16, &tmp, 0, .big);
-        try out.appendSlice(a, &tmp);
-        try testing.expectError(error.Malformed, decodeGlyf(a, out.items));
-    }
-    {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(a);
-        var tmp: [2]u8 = undefined;
-        std.mem.writeInt(i16, &tmp, 1, .big);
-        try out.appendSlice(a, &tmp);
-        try out.appendSlice(a, &@as([8]u8, @splat(0)));
-        std.mem.writeInt(u16, &tmp, 1, .big); // 2 points
-        try out.appendSlice(a, &tmp);
-        std.mem.writeInt(u16, &tmp, 0, .big);
-        try out.appendSlice(a, &tmp);
-        try out.append(a, FLAG_ON_CURVE | FLAG_REPEAT);
-        try out.append(a, 5); // repeat past n_points
-        try testing.expectError(error.Malformed, decodeGlyf(a, out.items));
-    }
 }
 
 // ── colrv0 container tests ───────────────────────────────────────
