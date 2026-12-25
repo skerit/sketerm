@@ -689,54 +689,6 @@ fn scanStringBody(bytes: []const u8) usize {
     return i;
 }
 
-test "string bodies come out the same whole, split and byte by byte" {
-    const a = std.testing.allocator;
-    const Log = struct {
-        out: std.ArrayList(u8) = .empty,
-        fn emit(user: ?*anyopaque, ev: Event) void {
-            const self: *@This() = @ptrCast(@alignCast(user.?));
-            var mut = ev;
-            defer mut.deinit(std.testing.allocator);
-            const tag: u8, const body: []const u8 = switch (ev) {
-                .osc => |o| .{ 'O', o.bytes },
-                .apc => |p| .{ 'A', p.bytes },
-                .dcs => |d| .{ 'D', d.body },
-                .print_run => |r| .{ 'P', r.bytes[0..r.len] },
-                .execute => |b| .{ 'X', &.{b} },
-                .parse_error => .{ '!', "" },
-                else => return,
-            };
-            self.out.append(std.testing.allocator, tag) catch unreachable;
-            self.out.appendSlice(std.testing.allocator, body) catch unreachable;
-        }
-    };
-    // Every terminator, at offsets on both sides of a 16-byte chunk;
-    // bodies carry control bytes, DEL and a raw 0x9C.
-    const long = "0123456789abcdef\x01\n\x7f\xe2\x9c\x93tail of a body longer than two chunks";
-    const input = "a\x1b]2;" ++ long ++ "\x07b\x1b_G" ++ long ++ "\x1b\\c\x1bPq" ++ long ++ "\x1b\\d" ++
-        "\x1b]2;0123456789abcde\x18e\x1b_0123456789abcdef\x1af\x1b]\x07g";
-    var whole: Log = .{};
-    defer whole.out.deinit(a);
-    {
-        var p = Parser.init(a);
-        defer p.deinit();
-        p.advance(input, Log.emit, &whole);
-    }
-    try std.testing.expect(std.mem.indexOf(u8, whole.out.items, "O2;" ++ long ++ "Pb") != null);
-    try std.testing.expect(std.mem.indexOf(u8, whole.out.items, "AG" ++ long ++ "Pc") != null);
-    try std.testing.expect(std.mem.indexOf(u8, whole.out.items, "D" ++ long ++ "Pd") != null);
-    try std.testing.expect(std.mem.endsWith(u8, whole.out.items, "X\x18PeX\x1aPfOPg"));
-    for ([_]usize{ 1, 7, 17 }) |step| {
-        var split: Log = .{};
-        defer split.out.deinit(a);
-        var p = Parser.init(a);
-        defer p.deinit();
-        var i: usize = 0;
-        while (i < input.len) : (i += step) p.advance(input[i..@min(i + step, input.len)], Log.emit, &split);
-        try std.testing.expectEqualStrings(whole.out.items, split.out.items);
-    }
-}
-
 test "a string body past the cap is refused, one at the cap is not" {
     const a = std.testing.allocator;
     const Got = struct {
@@ -768,276 +720,147 @@ test "a string body past the cap is refused, one at the cap is not" {
     try std.testing.expectEqual(@as(usize, 1), got.errors);
 }
 
-test "scanPrintable: pure ASCII run" {
-    try std.testing.expectEqual(@as(usize, 32), scanPrintable("Hello, world! The quick brown fo"));
-}
-
-test "scanPrintable: stops at LF" {
-    try std.testing.expectEqual(@as(usize, 5), scanPrintable("Hello\nWorld"));
-}
-
-test "scanPrintable: stops at ESC" {
-    try std.testing.expectEqual(@as(usize, 3), scanPrintable("abc\x1b[1m"));
-}
-
-test "scanPrintable: stops at DEL" {
-    try std.testing.expectEqual(@as(usize, 3), scanPrintable("abc\x7Fdef"));
-}
-
-test "scanPrintable: high bytes are printable" {
-    try std.testing.expectEqual(@as(usize, 5), scanPrintable(&[_]u8{ 0xC3, 0xA9, 0xE4, 0xB8, 0xAD }));
-}
-
-test "scanPrintable: control byte at start" {
-    try std.testing.expectEqual(@as(usize, 0), scanPrintable("\x00abc"));
-}
-
-test "scanPrintable: empty" {
-    try std.testing.expectEqual(@as(usize, 0), scanPrintable(""));
-}
-
-test "scanPrintable: long uniform run" {
-    var buf: [256]u8 = undefined;
-    @memset(&buf, 'x');
-    try std.testing.expectEqual(@as(usize, 256), scanPrintable(&buf));
-}
-
-test "scanPrintable: long run with control near end" {
-    var buf: [256]u8 = undefined;
-    @memset(&buf, 'x');
-    buf[200] = 0x07;
-    try std.testing.expectEqual(@as(usize, 200), scanPrintable(&buf));
+test "scanPrintable: how many bytes are text" {
+    const long: [256]u8 = @splat('x');
+    for ([_]struct { []const u8, usize }{
+        .{ "Hello, world! The quick brown fo", 32 },
+        .{ "Hello\nWorld", 5 },
+        .{ "abc\x1b[1m", 3 },
+        .{ "abc\x7Fdef", 3 },
+        .{ "\u{E9}\u{4E2D}", 5 }, // UTF-8 is
+        .{ "\x00abc", 0 },
+        .{ "", 0 },
+        .{ &long, 256 },
+        .{ long[0..200] ++ "\x07" ++ long[0..55], 200 },
+    }) |case| try std.testing.expectEqual(case[1], scanPrintable(case[0]));
 }
 
 // ── Tests ────────────────────────────────────────────────────────
 
-const TestCollector = struct {
-    events: std.ArrayList(Event) = .empty,
-    allocator: std.mem.Allocator,
+/// What a parser emits, as text: `print(Hi) execute(0d) csi(?1$p) esc(7)
+/// osc(0;title) apc(Gi=1) dcs(1$q body) error(osc_truncated)`. Prints
+/// that follow each other are one, however the bytes were cut.
+const TestLog = struct {
+    out: std.ArrayList(u8) = .empty,
+    printing: bool = false,
 
-    fn deinit(self: *TestCollector) void {
-        for (self.events.items) |*ev| ev.deinit(self.allocator);
-        self.events.deinit(self.allocator);
+    fn deinit(self: *TestLog) void {
+        self.out.deinit(std.testing.allocator);
     }
 
     fn emit(ctx: ?*anyopaque, ev: Event) void {
-        const self: *TestCollector = @ptrCast(@alignCast(ctx.?));
-        self.events.append(self.allocator, ev) catch |err| {
-            std.debug.print("sketerm: TestCollector dropped event on append: {s}\n", .{@errorName(err)});
-        };
+        const self: *TestLog = @ptrCast(@alignCast(ctx.?));
+        var mut = ev;
+        defer mut.deinit(std.testing.allocator);
+        self.write(ev) catch @panic("out of memory");
+    }
+
+    fn write(self: *TestLog, ev: Event) !void {
+        const a = std.testing.allocator;
+        if (ev == .print_run and self.printing) {
+            self.out.items.len -= 1; // the ')' it goes in front of
+        } else {
+            if (self.out.items.len > 0) try self.out.append(a, ' ');
+            try self.out.print(a, "{s}(", .{switch (ev) {
+                .print_run => "print",
+                .esc_final => "esc",
+                .parse_error => "error",
+                else => @tagName(ev),
+            }});
+        }
+        self.printing = ev == .print_run;
+        switch (ev) {
+            .print_run => |run| try self.out.appendSlice(a, run.bytes[0..run.len]),
+            .execute => |b| try self.out.print(a, "{x:0>2}", .{b}),
+            .csi => |csi| {
+                if (csi.private != 0) try self.out.append(a, csi.private);
+                for (csi.params[0..csi.n_params], 0..) |param, i| {
+                    if (i > 0) try self.out.append(a, if (csi.isSub(i)) ':' else ';');
+                    try self.out.print(a, "{d}", .{param});
+                }
+                try self.out.print(a, "{s}{c}", .{ csi.intermediates[0..csi.n_intermediates], csi.final });
+            },
+            .esc_final => |esc| try self.out.print(a, "{s}{c}", .{ esc.intermediates[0..esc.n_intermediates], esc.final }),
+            .osc, .apc => |string| try self.out.appendSlice(a, string.bytes),
+            .dcs => |dcs| {
+                for (dcs.proto.params[0..dcs.proto.n_params], 0..) |param, i| {
+                    try self.out.print(a, "{s}{d}", .{ if (i > 0) ";" else "", param });
+                }
+                try self.out.print(a, "{s}{c} {s}", .{ dcs.proto.intermediates[0..dcs.proto.n_intermediates], dcs.proto.final, dcs.body });
+            },
+            .parse_error => |e| try self.out.appendSlice(a, @tagName(e.kind)),
+            else => unreachable,
+        }
+        try self.out.append(a, ')');
     }
 };
 
-test "ground prints" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("Hi", TestCollector.emit, &col);
-    try std.testing.expectEqual(@as(usize, 1), col.events.items.len);
-    const run = col.events.items[0].print_run;
-    try std.testing.expectEqual(@as(u8, 2), run.len);
-    try std.testing.expectEqual(@as(u8, 'H'), run.bytes[0]);
-    try std.testing.expectEqual(@as(u8, 'i'), run.bytes[1]);
-}
-
-test "execute cr/lf" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\r\n", TestCollector.emit, &col);
-    try std.testing.expectEqual(@as(usize, 2), col.events.items.len);
-    try std.testing.expectEqual(@as(u8, '\r'), col.events.items[0].execute);
-    try std.testing.expectEqual(@as(u8, '\n'), col.events.items[1].execute);
-}
-
-test "csi cup" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b[10;20H", TestCollector.emit, &col);
-    try std.testing.expectEqual(@as(usize, 1), col.events.items.len);
-    const csi = col.events.items[0].csi;
-    try std.testing.expectEqual(@as(u8, 'H'), csi.final);
-    try std.testing.expectEqual(@as(u8, 2), csi.n_params);
-    try std.testing.expectEqual(@as(u32, 10), csi.params[0]);
-    try std.testing.expectEqual(@as(u32, 20), csi.params[1]);
-}
-
-test "csi sgr complex" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b[1;38;2;255;128;0m", TestCollector.emit, &col);
-    try std.testing.expectEqual(@as(usize, 1), col.events.items.len);
-    const csi = col.events.items[0].csi;
-    try std.testing.expectEqual(@as(u8, 'm'), csi.final);
-    try std.testing.expectEqual(@as(u8, 6), csi.n_params);
-    try std.testing.expectEqual(@as(u32, 1), csi.params[0]);
-    try std.testing.expectEqual(@as(u32, 38), csi.params[1]);
-    try std.testing.expectEqual(@as(u32, 2), csi.params[2]);
-    try std.testing.expectEqual(@as(u32, 255), csi.params[3]);
-    try std.testing.expectEqual(@as(u32, 128), csi.params[4]);
-    try std.testing.expectEqual(@as(u32, 0), csi.params[5]);
-}
-
-test "CSI preserves trailing default parameters and subparameters" {
-    const cases = [_]struct { bytes: []const u8, want: []const u16, sub: u16 }{
-        .{ .bytes = "\x1b[31;m", .want = &.{ 31, 0 }, .sub = 0 },
-        .{ .bytes = "\x1b[;m", .want = &.{ 0, 0 }, .sub = 0 },
-        .{ .bytes = "\x1b[4:m", .want = &.{ 4, 0 }, .sub = 2 },
-        .{ .bytes = "\x1b[1;$p", .want = &.{ 1, 0 }, .sub = 0 },
-    };
-    for (cases) |case| {
-        var p = Parser.init(std.testing.allocator);
-        defer p.deinit();
-        var col = TestCollector{ .allocator = std.testing.allocator };
-        defer col.deinit();
-        for (case.bytes) |b| p.advance(&.{b}, TestCollector.emit, &col);
-        try std.testing.expectEqual(@as(usize, 1), col.events.items.len);
-        const csi = col.events.items[0].csi;
-        try std.testing.expectEqualSlices(u16, case.want, csi.params[0..csi.n_params]);
-        try std.testing.expectEqual(case.sub, csi.is_sub_bits);
+test "bytes become the same events whole, split and byte by byte" {
+    // Every terminator, at offsets on both sides of a 16-byte chunk;
+    // bodies carry control bytes, DEL and a raw 0x9C.
+    const long = "0123456789abcdef\x01\n\x7f\xe2\x9c\x93tail of a body longer than two chunks";
+    for ([_][2][]const u8{
+        .{ "Hi\r\n", "print(Hi) execute(0d) execute(0a)" },
+        .{ "\x1b7", "esc(7)" },
+        .{ "\x1b[10;20H", "csi(10;20H)" },
+        .{ "\x1b[1;38;2;255;128;0m", "csi(1;38;2;255;128;0m)" },
+        .{ "\x1b[38:2:255:128:0m", "csi(38:2:255:128:0m)" },
+        .{ "\x1b[?1049h", "csi(?1049h)" },
+        .{ "\x1b[?1$p", "csi(?1$p)" },
+        // An omitted last parameter counts.
+        .{ "\x1b[31;m", "csi(31;0m)" },
+        .{ "\x1b[;m", "csi(0;0m)" },
+        .{ "\x1b[4:m", "csi(4:0m)" },
+        .{ "\x1b[1;$p", "csi(1;0$p)" },
+        // CAN and a new ESC end a sequence unfinished.
+        .{ "\x1b[10;\x18A", "execute(18) print(A)" },
+        .{ "\x1b[12;\x1b[1;1H", "csi(1;1H)" },
+        // No parameters after an intermediate byte, no private marker
+        // after a parameter, and nothing after that revives it.
+        .{ "\x1b[1 2m", "" },
+        .{ "\x1b[1 ;m", "" },
+        .{ "\x1b[1?2$m", "" },
+        // Of the two bytes that end a string the ESC does it; the \ is a
+        // command of its own that nobody knows.
+        .{ "\x1bP1$2qbad\x1b\\", "esc(\\)" },
+        .{ "\x1bP1$;qbad\x1b\\", "esc(\\)" },
+        // DEL within a sequence is ignored.
+        .{ "\x1b[1\x7f;2H\x1bP1\x00;\x7fqbody\x07", "csi(1;2H) dcs(1;0q body)" },
+        .{ "a\x1b]2;" ++ long ++ "\x07b", "print(a) osc(2;" ++ long ++ ") print(b)" },
+        .{ "\x1b]0;sketerm\x1b\\", "osc(0;sketerm) esc(\\)" },
+        .{ "\x1b_G" ++ long ++ "\x1b\\c", "apc(G" ++ long ++ ") esc(\\) print(c)" },
+        .{ "\x1bPq" ++ long ++ "\x1b\\d", "dcs(q " ++ long ++ ") esc(\\) print(d)" },
+        .{ "\x1b]2;0123456789abcde\x18e", "execute(18) print(e)" },
+        .{ "\x1b_0123456789abcdef\x1af", "execute(1a) print(f)" },
+        .{ "\x1b]\x07g", "osc() print(g)" },
+    }) |case| {
+        const input, const events = case;
+        for ([_]usize{ input.len, 1, 7, 17 }) |step| {
+            var log: TestLog = .{};
+            defer log.deinit();
+            var p = Parser.init(std.testing.allocator);
+            defer p.deinit();
+            var i: usize = 0;
+            while (i < input.len) : (i += step) p.advance(input[i..@min(i + step, input.len)], TestLog.emit, &log);
+            try std.testing.expectEqualStrings(events, log.out.items);
+        }
     }
-}
-
-test "CSI and DCS reject parameters after intermediates and ignore DEL" {
-    for ([_][]const u8{ "\x1b[1 2m", "\x1b[1 ;m", "\x1bP1$2qbad\x1b\\", "\x1bP1$;qbad\x1b\\" }) |bytes| {
-        var p = Parser.init(std.testing.allocator);
-        defer p.deinit();
-        var col = TestCollector{ .allocator = std.testing.allocator };
-        defer col.deinit();
-        p.advance(bytes, TestCollector.emit, &col);
-        for (col.events.items) |ev| switch (ev) {
-            .csi, .dcs => return error.TestUnexpectedResult,
-            else => {},
-        };
-    }
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b[1\x7f;2H\x1bP1\x00;\x7fqbody\x07", TestCollector.emit, &col);
-    try std.testing.expectEqual(@as(usize, 2), col.events.items.len);
-    try std.testing.expectEqualSlices(u16, &.{ 1, 2 }, col.events.items[0].csi.params[0..2]);
-    const dcs = col.events.items[1].dcs;
-    try std.testing.expectEqual(@as(u8, 2), dcs.proto.n_params);
-    try std.testing.expectEqualSlices(u16, &.{ 1, 0 }, dcs.proto.params[0..2]);
-    try std.testing.expectEqualStrings("body", dcs.body);
-}
-
-test "csi private decset" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b[?1049h", TestCollector.emit, &col);
-    try std.testing.expectEqual(@as(usize, 1), col.events.items.len);
-    const csi = col.events.items[0].csi;
-    try std.testing.expectEqual(@as(u8, 'h'), csi.final);
-    try std.testing.expectEqual(@as(u8, '?'), csi.private);
-    try std.testing.expectEqual(@as(u32, 1049), csi.params[0]);
-}
-
-test "osc title bel-terminated" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b]0;hello\x07", TestCollector.emit, &col);
-    try std.testing.expectEqual(@as(usize, 1), col.events.items.len);
-    try std.testing.expectEqualStrings("0;hello", col.events.items[0].osc.bytes);
-}
-
-test "esc final decsc" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b7", TestCollector.emit, &col);
-    try std.testing.expectEqual(@as(usize, 1), col.events.items.len);
-    try std.testing.expectEqual(@as(u8, '7'), col.events.items[0].esc_final.final);
-}
-
-test "cancel via can/sub" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b[10;\x18A", TestCollector.emit, &col);
-    // CAN (0x18) should cancel the in-progress CSI; 'A' is then ground print.
-    try std.testing.expect(col.events.items.len >= 2);
-    var saw_print_a = false;
-    for (col.events.items) |ev| switch (ev) {
-        .print_byte => |b| if (b == 'A') {
-            saw_print_a = true;
-        },
-        .print_run => |run| {
-            for (run.bytes[0..run.len]) |b| if (b == 'A') {
-                saw_print_a = true;
-            };
-        },
-        else => {},
-    };
-    try std.testing.expect(saw_print_a);
-}
-
-test "DCS body collected and dispatched on ST" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    // ESC P q ABC ESC \\
-    p.advance("\x1bPq" ++ "ABC" ++ "\x1b\\", TestCollector.emit, &col);
-    var saw_dcs = false;
-    for (col.events.items) |ev| switch (ev) {
-        .dcs => |d| {
-            try std.testing.expectEqual(@as(u8, 'q'), d.proto.final);
-            try std.testing.expectEqualStrings("ABC", d.body);
-            saw_dcs = true;
-        },
-        else => {},
-    };
-    try std.testing.expect(saw_dcs);
-}
-
-test "OSC dispatches on BEL terminator" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b]52;c;SGVsbG8=\x07", TestCollector.emit, &col);
-    var saw_osc = false;
-    for (col.events.items) |ev| switch (ev) {
-        .osc => |o| {
-            try std.testing.expectEqualStrings("52;c;SGVsbG8=", o.bytes);
-            saw_osc = true;
-        },
-        else => {},
-    };
-    try std.testing.expect(saw_osc);
 }
 
 test "incomplete string commands are refused and the next command recovers" {
-    const cases = [_]struct { prefix: []const u8, kind: Event.ParseError.Kind }{
-        .{ .prefix = "\x1b]0;partial", .kind = .osc_truncated },
-        .{ .prefix = "\x1b_Gpartial", .kind = .apc_truncated },
-        .{ .prefix = "\x1bPqpartial", .kind = .dcs_truncated },
-    };
-    for (cases) |case| {
+    for ([_][2][]const u8{
+        .{ "\x1b]0;partial", "error(osc_truncated) osc(0;complete)" },
+        .{ "\x1b_Gpartial", "error(apc_truncated) osc(0;complete)" },
+        .{ "\x1bPqpartial", "error(dcs_truncated) osc(0;complete)" },
+    }) |case| {
         var p = Parser.init(std.testing.allocator);
         defer p.deinit();
-        var col = TestCollector{ .allocator = std.testing.allocator };
-        defer col.deinit();
-        p.advance(case.prefix, TestCollector.emit, &col);
+        var log: TestLog = .{};
+        defer log.deinit();
+        p.advance(case[0], TestLog.emit, &log);
         p.osc_truncated = true;
-        p.advance("\x07\x1b]0;complete\x07", TestCollector.emit, &col);
-        try std.testing.expectEqual(@as(usize, 2), col.events.items.len);
-        try std.testing.expectEqual(case.kind, col.events.items[0].parse_error.kind);
-        try std.testing.expectEqualStrings("0;complete", col.events.items[1].osc.bytes);
+        p.advance("\x07\x1b]0;complete\x07", TestLog.emit, &log);
+        try std.testing.expectEqualStrings(case[1], log.out.items);
     }
 }
 
@@ -1045,199 +868,38 @@ test "string dispatch reports allocation failure without emitting a partial payl
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var p = Parser.init(failing.allocator());
     defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b]0;complete", TestCollector.emit, &col);
+    var log: TestLog = .{};
+    defer log.deinit();
+    p.advance("\x1b]0;complete", TestLog.emit, &log);
     failing.fail_index = failing.alloc_index;
-    p.advance("\x07", TestCollector.emit, &col);
+    p.advance("\x07", TestLog.emit, &log);
     try std.testing.expect(failing.has_induced_failure);
-    try std.testing.expectEqual(@as(usize, 1), col.events.items.len);
-    try std.testing.expectEqual(Event.ParseError.Kind.osc_truncated, col.events.items[0].parse_error.kind);
+    try std.testing.expectEqualStrings("error(osc_truncated)", log.out.items);
     try std.testing.expectEqual(State.ground, p.state);
 }
 
-test "truncated OSC emits a parse_error event" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    // Simulate the overflow having been detected mid-collection.
-    p.osc_truncated = true;
-    try p.osc_buf.append(p.allocator, '0');
-    p.dispatchOsc(TestCollector.emit, &col);
-    var saw_err: ?Event.ParseError.Kind = null;
-    for (col.events.items) |ev| switch (ev) {
-        .parse_error => |pe| saw_err = pe.kind,
-        else => {},
-    };
-    try std.testing.expectEqual(Event.ParseError.Kind.osc_truncated, saw_err.?);
-}
-
-test "OSC dispatches on ESC backslash terminator" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b]0;sketerm\x1b\\", TestCollector.emit, &col);
-    var saw_osc = false;
-    for (col.events.items) |ev| switch (ev) {
-        .osc => |o| {
-            try std.testing.expectEqualStrings("0;sketerm", o.bytes);
-            saw_osc = true;
-        },
-        else => {},
-    };
-    try std.testing.expect(saw_osc);
-}
-
-test "APC kitty graphics dispatched on ESC \\\\" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b_Ga=T,f=32,s=1,v=1,i=1;ABCD\x1b\\", TestCollector.emit, &col);
-    var saw_apc = false;
-    for (col.events.items) |ev| switch (ev) {
-        .apc => |a| {
-            try std.testing.expect(std.mem.startsWith(u8, a.bytes, "Ga="));
-            saw_apc = true;
-        },
-        else => {},
-    };
-    try std.testing.expect(saw_apc);
-}
-
-test "ESC mid-CSI cancels and starts new sequence" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    // CSI partial → ESC → CUP — the partial CSI should be discarded.
-    p.advance("\x1b[12;\x1b[1;1H", TestCollector.emit, &col);
-    var cup_count: u32 = 0;
-    for (col.events.items) |ev| switch (ev) {
-        .csi => |c| if (c.final == 'H') {
-            cup_count += 1;
-        },
-        else => {},
-    };
-    try std.testing.expectEqual(@as(u32, 1), cup_count);
-}
-
-test "colon-separated SGR (38:2:r:g:b)" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    // Modern truecolor with colons: should parse exactly like
-    // semicolon-separated.
-    p.advance("\x1b[38:2:255:128:0m", TestCollector.emit, &col);
-    var found = false;
-    for (col.events.items) |ev| switch (ev) {
-        .csi => |c| if (c.final == 'm' and c.n_params >= 5) {
-            try std.testing.expectEqual(@as(u32, 38), c.params[0]);
-            try std.testing.expectEqual(@as(u32, 2), c.params[1]);
-            try std.testing.expectEqual(@as(u32, 255), c.params[2]);
-            try std.testing.expectEqual(@as(u32, 128), c.params[3]);
-            try std.testing.expectEqual(@as(u32, 0), c.params[4]);
-            found = true;
-        },
-        else => {},
-    };
-    try std.testing.expect(found);
-}
-
-test "DECRQM (CSI ? 1 \\$ p) parses with intermediate" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    p.advance("\x1b[?1$p", TestCollector.emit, &col);
-    var found = false;
-    for (col.events.items) |ev| switch (ev) {
-        .csi => |c| if (c.private == '?' and c.final == 'p' and
-            c.n_intermediates == 1 and c.intermediates[0] == '$')
-        {
-            try std.testing.expectEqual(@as(u32, 1), c.params[0]);
-            found = true;
-        },
-        else => {},
-    };
-    try std.testing.expect(found);
-}
-
-test "CSI ignore remains sticky through parameter and intermediate bytes" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    defer col.deinit();
-    // A private marker after parameters invalidates the sequence. The
-    // following parameter/intermediate bytes must not revive it.
-    p.advance("\x1b[1?2$m", TestCollector.emit, &col);
-    for (col.events.items) |ev| switch (ev) {
-        .csi => return error.TestUnexpectedResult,
-        else => {},
-    };
-}
-
 // VT52 mode: ESC <letter> dispatches as VT52 commands.
-test "VT52 ESC A emits CSI A (cursor up)" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    p.vt52_mode = true;
-
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    p.advance("\x1bA", TestCollector.emit, &col);
-    defer col.deinit();
-    var found = false;
-    for (col.events.items) |ev| switch (ev) {
-        .csi => |c| {
-            if (c.final == 'A') found = true;
-        },
-        else => {},
-    };
-    try std.testing.expect(found);
-}
-
-test "VT52 ESC Y row col emits CUP with row+1, col+1" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    p.vt52_mode = true;
-
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    // row=2, col=3 → bytes 0x22, 0x23
-    p.advance("\x1bY\x22\x23", TestCollector.emit, &col);
-    defer col.deinit();
-    var found = false;
-    for (col.events.items) |ev| switch (ev) {
-        .csi => |c| {
-            if (c.final == 'H' and c.n_params == 2 and c.params[0] == 3 and c.params[1] == 4) found = true;
-        },
-        else => {},
-    };
-    try std.testing.expect(found);
-}
-
-test "VT52 ESC < exits VT52 mode" {
-    var p = Parser.init(std.testing.allocator);
-    defer p.deinit();
-    p.vt52_mode = true;
-    var col = TestCollector{ .allocator = std.testing.allocator };
-    p.advance("\x1b<", TestCollector.emit, &col);
-    defer col.deinit();
-    try std.testing.expectEqual(false, p.vt52_mode);
-}
-
-test "VT52 address cancellation cannot consume the following escape command" {
-    for ([_][]const u8{ "\x1bY\x18\x1b<", "\x1bY!\x1a\x1b<", "\x1bY\x1b<" }) |bytes| {
+test "VT52 mode: ESC and a letter is a command, ESC < leaves it" {
+    for ([_]struct { []const u8, []const u8, bool }{
+        // bytes, events, still in VT52 mode
+        .{ "\x1bA", "csi(A)", true },
+        .{ "\x1bY\x22\x23", "csi(3;4H)", true }, // row 2, column 3, counted from a space
+        .{ "\x1b<", "", false },
+        // An address that is broken off cannot consume the next command.
+        .{ "\x1bY\x18\x1b<", "execute(18)", false },
+        .{ "\x1bY!\x1a\x1b<", "execute(1a)", false },
+        .{ "\x1bY\x1b<", "", false },
+    }) |case| {
+        const bytes, const events, const vt52 = case;
         var p = Parser.init(std.testing.allocator);
         defer p.deinit();
         p.vt52_mode = true;
-        var col = TestCollector{ .allocator = std.testing.allocator };
-        defer col.deinit();
-        p.advance(bytes, TestCollector.emit, &col);
-        try std.testing.expect(!p.vt52_mode);
-        try std.testing.expectEqual(@as(u8, 0), p.vt52_y_state);
+        var log: TestLog = .{};
+        defer log.deinit();
+        p.advance(bytes, TestLog.emit, &log);
+        try std.testing.expectEqualStrings(events, log.out.items);
+        try std.testing.expectEqual(vt52, p.vt52_mode);
+        try std.testing.expectEqual(0, p.vt52_y_state);
         try std.testing.expectEqual(State.ground, p.state);
     }
 }
