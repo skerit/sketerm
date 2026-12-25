@@ -116,8 +116,8 @@ platforms.
 | `zig build smoke-web`      | the CEF browser helper end to end                     |
 | `zig build mux-portable`   | the musl cross-compile check for the daemon's dep graph |
 
-`zig build smoke-web` needs the helper, which is opt-in:
-`zig build fetch-cef` then `zig build web` first.
+`zig build smoke-web` needs CEF, which is opt-in: `zig build fetch-cef`
+first.
 
 ## GUI end-to-end
 
@@ -132,6 +132,26 @@ platforms.
 `smoke-e2e` runs with `SKETERM_VERIFY_TREE=1`, which cross-checks
 the `Window.PaneTree` model against the GTK widget tree after every
 mutation and aborts on divergence.
+
+### Run the part, not the rig
+
+`smoke-e2e`, `smoke-mcp` and `smoke-web` are made of parts, each with a
+daemon, a window and folders of its own; four run side by side, and one
+that fails does not stop the others. Their names are in each rig's
+`SUITE` table.
+
+```bash
+SKETERM_SMOKE_E2E=FILES,EDITOR_OPS zig build smoke-e2e   # names that begin so
+SKETERM_SMOKE_E2E=rest zig build smoke-e2e               # what did not pass last time
+SKETERM_SMOKE_MCP=WEB zig build smoke-mcp                # the same for the other two,
+SKETERM_SMOKE_WEB=LOGIN,PAST zig build smoke-web         # and SKETERM_SMOKE_JOBS=2 for all
+```
+
+The output of a part is `zig-out/<rig>/<PART>.log`, its pictures are in
+`zig-out/`. A part that waits does so through `src/smoke/patience.zig`,
+never with one look after a fixed pause: that fails on a busy machine.
+The rigs build the browser helper they use, so `zig build fetch-cef` is
+all they need for the web parts.
 
 ### Never Xvfb
 
