@@ -15,6 +15,7 @@
 const std = @import("std");
 const repeat = @import("../util/repeat.zig").repeat;
 const reflect = @import("../util/reflect.zig");
+const navhistory = @import("navhistory.zig");
 
 /// Protocol revision carried by `hello`/`hello_ack`.
 pub const PROTO_VERSION: u32 = 1;
@@ -577,6 +578,10 @@ pub const CAP_PAGE_HUNG = "page-hung";
 /// After `login_watch` the helper says which login somebody typed into a page
 /// and sent (`ev_login_used`), for a client that offers to save it.
 pub const CAP_LOGIN_WATCH = "login-watch";
+/// `nav_history_set` gives a view pages to go back and forward to that its
+/// engine never loaded, and asks for `ev_nav_history`, the whole list whenever
+/// it changes. A discarded view keeps its list too.
+pub const CAP_NAV_HISTORY = "nav-history";
 pub const MAX_VIEW_FPS: u16 = 240;
 pub const DEFAULT_HEADLESS_FPS: u16 = 60;
 
@@ -679,6 +684,7 @@ pub const Cap = enum {
     page_locale,
     page_hung,
     login_watch,
+    nav_history,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -862,6 +868,8 @@ pub const Tag = enum(u8) {
     view_discard = 0x17,
     navigate = 0x18,
     nav_action = 0x19,
+    nav_history_set = 0x1E,
+    ev_nav_history = 0x1F,
     view_emulation = 0x1A,
     input_pointer = 0x20,
     input_scroll = 0x21,
@@ -1142,6 +1150,7 @@ test "observerAllows: read-only observers pace and pause, control drives, geomet
     try std.testing.expect(!observerAllows(.fedcm_decision, true));
     try std.testing.expect(!observerAllows(.page_hung_answer, true));
     try std.testing.expect(!observerAllows(.login_watch, true));
+    try std.testing.expect(!observerAllows(.nav_history_set, true));
 }
 
 /// `nav_action` action byte.
@@ -1515,6 +1524,51 @@ pub const Navigate = struct {
     view: u32,
     url: []const u8,
 };
+
+fn putVisits(gpa: std.mem.Allocator, out: *std.ArrayList(u8), visits: []const navhistory.Visit) !void {
+    try putU16(gpa, out, @intCast(visits.len));
+    for (visits) |v| {
+        try putStr(gpa, out, v.url);
+        try putStr(gpa, out, v.title);
+    }
+}
+
+/// @return visits whose text borrows from the payload; the caller frees the slice.
+fn readVisits(cur: *Cur, gpa: std.mem.Allocator) ![]navhistory.Visit {
+    const visits = try gpa.alloc(navhistory.Visit, try cur.readU16());
+    errdefer gpa.free(visits);
+    for (visits) |*v| v.* = .{ .url = try cur.readStr(), .title = try cur.readStr() };
+    return visits;
+}
+
+/// The page of the view is `visits[at]`; the client navigates to it itself.
+pub const NavHistorySet = NavHistory(.nav_history_set);
+
+/// Where the view has been and can go; its page is `visits[at]`.
+pub const EvNavHistory = NavHistory(.ev_nav_history);
+
+fn NavHistory(comptime which: Tag) type {
+    return struct {
+        pub const tag: Tag = which;
+        view: u32,
+        at: u16,
+        visits: []const navhistory.Visit,
+
+        pub fn encodeTo(self: @This(), gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+            try putU32(gpa, out, self.view);
+            try putU16(gpa, out, self.at);
+            try putVisits(gpa, out, self.visits);
+        }
+
+        /// The caller frees `visits`; its text borrows from `payload`.
+        pub fn decodeAlloc(payload: []const u8, gpa: std.mem.Allocator) !@This() {
+            var cur = Cur{ .buf = payload };
+            const view = try cur.readU32();
+            const at = try cur.readU16();
+            return .{ .view = view, .at = at, .visits = try readVisits(&cur, gpa) };
+        }
+    };
+}
 
 pub const NavAction = struct {
     pub const tag: Tag = .nav_action;
@@ -6509,6 +6563,19 @@ test "round-trip: scalar and string frames" {
     try roundTrip(EvPageHung, .{ .view = 7, .hung = 1 });
     try roundTrip(PageHungAnswer, .{ .view = 7, .stop = 1 });
     try roundTrip(LoginWatch, .{ .view = 7, .on = 1 });
+    const visits = [_]navhistory.Visit{ .{ .url = "https://a.example/", .title = "A" }, .{ .url = "https://b.example/" } };
+    inline for (.{ NavHistorySet, EvNavHistory }) |T| {
+        const gpa = std.testing.allocator;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try encodePayload(gpa, &out, T{ .view = 7, .at = 1, .visits = &visits });
+        const got = try T.decodeAlloc(out.items, gpa);
+        defer gpa.free(got.visits);
+        try std.testing.expectEqual(@as(u16, 1), got.at);
+        try std.testing.expectEqualStrings("A", got.visits[0].title);
+        try std.testing.expectEqualStrings("https://b.example/", got.visits[1].url);
+        try std.testing.expectError(error.Truncated, T.decodeAlloc(out.items[0 .. out.items.len - 1], gpa));
+    }
     try roundTrip(EvLoginUsed, .{ .view = 7, .origin = "https://a.example", .login = "jo", .password = "p" });
     try roundTrip(Find, .{ .view = 7, .forward = 1, .match_case = 0, .find_next = 0, .text = "needle" });
     try roundTrip(FindStop, .{ .view = 7, .clear_selection = 1 });

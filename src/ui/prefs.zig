@@ -1854,7 +1854,7 @@ fn browserPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
         @ptrCast(@alignCast(pages_group)),
         ctx,
         "Free hidden pages after (minutes)",
-        "Saves memory. The page loads again when you look at it, without its history. 0 = never.",
+        "Saves memory. The page loads again when you look at it. 0 = never.",
         0,
         1440,
         &ctx.cfg.web_discard_minutes,

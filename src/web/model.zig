@@ -9,6 +9,7 @@
 //! our arithmetic having to agree with the engine's units.
 
 const std = @import("std");
+const navhistory = @import("navhistory.zig");
 
 /// One page of a browser pane. A pane holds several (src/ui/webgroup.zig).
 pub const PageState = struct {
@@ -41,6 +42,10 @@ pub const PageState = struct {
     /// The route the user gave this tab (web/route.zig text), "" for none
     /// of its own. A tab on Tor must not come back outside it.
     route: []const u8 = "",
+    /// Where the tab has been and could go forward to, `history[history_at]`
+    /// being `url`. Empty when that is all there is.
+    history: []const navhistory.Visit = &.{},
+    history_at: u32 = 0,
 };
 
 pub const PaneState = struct {

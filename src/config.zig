@@ -1344,9 +1344,8 @@ pub const Config = struct {
     ///
     /// Not the same lever as hiding: a hidden page already paints
     /// nothing, so this is about the memory a Chromium renderer holds
-    /// while idle, and the price is that the revived page RELOADS and
-    /// its back/forward history is gone. Conservative by default for
-    /// exactly that reason.
+    /// while idle, and the price is that the revived page RELOADS.
+    /// Conservative by default for exactly that reason.
     web_discard_minutes: u32 = 30,
     /// Whether a browser pane's download raises a save dialog. False =
     /// auto-accept into ~/Downloads under the page's suggested name

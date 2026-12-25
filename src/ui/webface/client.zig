@@ -1032,6 +1032,7 @@ pub const Client = struct {
                 // Nor, until now, that their file choosers can be intercepted.
                 for (self.faces.items) |face| face.syncUploadWatch();
                 for (self.faces.items) |face| face.pushLoginWatch();
+                for (self.faces.items) |face| face.pushHistory();
                 // Retry availability was unknown when the disconnect failed these rows.
                 for (self.faces.items) |face| {
                     for (face.downloads.items) |d| if (d.state == .failed) face.updateDlRow(d);
@@ -1252,6 +1253,11 @@ pub const Client = struct {
             .ev_page_hung => {
                 const ev = proto.decode(proto.EvPageHung, frame.payload) catch return;
                 if (self.findFace(ev.view)) |face| face.onPageHung(ev.hung != 0);
+            },
+            .ev_nav_history => {
+                const ev = proto.EvNavHistory.decodeAlloc(frame.payload, self.gpa) catch return;
+                defer self.gpa.free(ev.visits);
+                if (self.findFace(ev.view)) |face| face.onNavHistory(ev);
             },
             .ev_login_used => {
                 const ev = proto.decode(proto.EvLoginUsed, frame.payload) catch return;

@@ -95,6 +95,7 @@ comptime {
     _ = @import("web/route.zig");
     _ = @import("web/commands.zig");
     _ = @import("web/keepassxc.zig");
+    _ = @import("web/navhistory.zig");
     _ = @import("web/firefox.zig");
     _ = @import("ui/keepassclient.zig");
     _ = @import("ui/webface/password.zig");

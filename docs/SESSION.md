@@ -24621,3 +24621,9 @@ is `zig fmt`-clean under 0.16.
   already, whatever name it is given for later ones: world first, then binding, then script.
 - Tried with a real KeePassXC 2.8.0 in a home of its own, which showed that it answers a saved
   login with `"entries": 0` where its protocol text has `null`.
+
+## 2026-12-25: a reopened tab goes back
+
+- Back and Forward work in a tab that was reopened (Ctrl+Shift+T), came back with the last session,
+  or whose page was freed to save memory. The engine cannot be given a history, so the helper keeps
+  one beside it (`cefhost/pasthost.zig`, capability `nav-history`), and the session file has it.

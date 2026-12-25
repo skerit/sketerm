@@ -234,6 +234,8 @@ const wf_prompts = @import("webface/prompts.zig");
 const wf_fedcm = @import("webface/fedcm.zig");
 const wf_hung = @import("webface/hung.zig");
 const wf_save = @import("webface/savelogin.zig");
+const wf_past = @import("webface/past.zig");
+const navhistory = @import("../web/navhistory.zig");
 const wf_cmds = @import("webface/commands.zig");
 const wf_menus = @import("webface/menus.zig");
 const wf_dl = @import("webface/downloads.zig");
@@ -1309,6 +1311,8 @@ pub const WebFace = struct {
     hung: wf_hung.State = .{},
     /// The strip that offers to save a login (`webface/savelogin.zig`).
     save: wf_save.State = .{},
+    /// Where this tab has been (`webface/past.zig`).
+    past: navhistory.Owned = .{},
     /// Decisions this face remembers for the rest of its life, keyed on
     /// (origin, permission bits). In-process only — persistence belongs
     /// to whatever `SiteSettingSink` is set.
@@ -1614,6 +1618,7 @@ pub const WebFace = struct {
         if (ps.url.len > 0 and routed) opts.url = ps.url;
         const self = try attachOpts(allocator, pane, opts);
         if (!routed) self.setStatus("This tab's route could not be started, so its address was not loaded. Pick a route from the toolbar's route button.", false);
+        self.restoreHistory(.{ .visits = ps.history, .at = ps.history_at });
         self.setZoomLevel(std.math.clamp(@as(i32, ps.zoom_level_x100), zoom_min_x100, zoom_max_x100));
         // Held until the page finishes loading (see `onLoad`).
         if (ps.scroll_x != 0 or ps.scroll_y != 0) self.pending_scroll = .{ .x = ps.scroll_x, .y = ps.scroll_y };
@@ -1857,7 +1862,12 @@ pub const WebFace = struct {
         const scroll = self.pending_scroll;
         var route_buf: [webroute.MAX_TEXT]u8 = undefined;
         const route: []const u8 = if (self.ownRoute()) |r| r.format(&route_buf) orelse return error.RouteTooLong else "";
+        const been: navhistory.List = if (self.past.list.visits.len > 1) self.past.list else .{};
+        const history = try arena.dupe(navhistory.Visit, been.visits);
+        for (history) |*v| v.* = .{ .url = try arena.dupe(u8, v.url), .title = try arena.dupe(u8, v.title) };
         return .{
+            .history = history,
+            .history_at = @intCast(been.at),
             .url = try arena.dupe(u8, addr),
             .title = try arena.dupe(u8, if (blank) "" else self.title orelse ""),
             .zoom_level_x100 = @intCast(std.math.clamp(self.zoom_x100, zoom_min_x100, zoom_max_x100)),
@@ -2033,6 +2043,7 @@ pub const WebFace = struct {
         self.perm_queue.deinit(self.allocator);
         self.deinitFedcm();
         self.dropSave();
+        self.past.deinit();
         for (self.site_settings.items) |s| self.allocator.free(s.origin);
         self.site_settings.deinit(self.allocator);
         if (self.nav_origin) |o| self.allocator.free(o);
@@ -3152,6 +3163,7 @@ pub const WebFace = struct {
         // can call window.open: the decision is synchronous helper-side.
         self.pushPopupPolicy();
         self.pushLoginWatch();
+        self.pushHistory();
         // A fresh helper knows no user zoom either.
         if (self.zoom_x100 != 0)
             cl.post(proto.SetZoom{ .view = self.view, .level_x100 = self.zoom_x100 });
@@ -3450,6 +3462,9 @@ pub const WebFace = struct {
     pub const pushLoginWatch = wf_save.pushLoginWatch;
     pub const onLoginUsed = wf_save.onLoginUsed;
     pub const dropSave = wf_save.dropSave;
+    pub const pushHistory = wf_past.pushHistory;
+    pub const onNavHistory = wf_past.onNavHistory;
+    pub const restoreHistory = wf_past.restoreHistory;
     /// What the pointer is over: a link says where it goes in the corner of
     /// the page, a tooltip shows as one.
     pub fn onHoverText(self: *WebFace, kind: u8, text: []const u8) void {

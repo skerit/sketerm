@@ -2620,6 +2620,28 @@ answers it with `"entries": 0`, not the `null` of its protocol text); an empty l
 means its user kept the entries from us, and then nothing is saved, or there
 would be two. Tests: smoke-web `LOGIN`, smoke-e2e `WEB_LOGIN`.
 
+## Back and forward beyond the engine (capability "nav-history")
+
+CEF lists its back and forward entries (`get_navigation_entries`) and takes
+none, so a page that is loaded again has no history: a reopened tab, a page
+that was discarded, one whose helper was restarted. The helper keeps a list
+per view beside the engine's (`navhistory.zig`, `cefhost/pasthost.zig`):
+what lies before the engine's first entry and after its last.
+
+`nav_history_set` 0x1E gives a view its list, `visits[at]` being the page the
+client navigates to itself, and asks for `ev_nav_history` 0x1F, the whole list
+whenever it changes (25 pages back, 10 forward). `can_back` and `can_fwd` of
+`ev_nav_state` count both. Back and Forward use the engine as long as it can.
+Beyond it a kept page is loaded as a new document, and the engine's list is
+emptied then (`Page.resetNavigationHistory`), or the page left behind would be
+in it a second time. A link ends what is ahead, as everywhere. A page that
+came from a form is loaded without it, and where a page was scrolled to is
+not kept.
+
+The GUI keeps the list in the session file with the tab
+(`PageState.history`, `webface/past.zig`); a private tab is in neither.
+Tests: smoke-web `PAST`, smoke-e2e `WEB_KEYS` and `WEB_SESSION`.
+
 ## A page that hangs (capability "page-hung")
 
 `on_render_process_unresponsive` never comes here (measured on CEF 158, 60 s

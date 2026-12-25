@@ -1511,6 +1511,9 @@ const Client = struct {
     login_used: [256]u8 = @splat(0),
     login_used_len: usize = 0,
     n_logins: u32 = 0,
+    /// The last `ev_nav_history`: paths, with a star before the one on show.
+    past: [256]u8 = @splat(0),
+    past_len: usize = 0,
     /// View id the last `ev_title` named — under multi-client this must
     /// arrive in the CLIENT's namespace, so the stage asserts on it.
     title_view: u32 = 0,
@@ -2540,6 +2543,16 @@ const Client = struct {
                 const h = proto.decode(proto.EvPageHung, frame.payload) catch fail("ev_page_hung decode");
                 self.page_hung = h.hung != 0;
                 if (h.hung != 0) self.n_hung += 1;
+            },
+            .ev_nav_history => {
+                const ev = proto.EvNavHistory.decodeAlloc(frame.payload, self.gpa) catch fail("ev_nav_history decode");
+                defer self.gpa.free(ev.visits);
+                var w = std.Io.Writer.fixed(&self.past);
+                for (ev.visits, 0..) |v, i| {
+                    const path = std.mem.lastIndexOfScalar(u8, v.url, '/') orelse 0;
+                    w.print("{s}{s}{s}", .{ if (i == 0) "" else " ", if (i == ev.at) "*" else "", v.url[path..] }) catch fail("ev_nav_history is too long");
+                }
+                self.past_len = w.end;
             },
             .ev_login_used => {
                 const l = proto.decode(proto.EvLoginUsed, frame.payload) catch fail("ev_login_used decode");
@@ -8489,6 +8502,94 @@ fn runLoginStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
     pass("stage lw typed logins (only when asked for, told once the page went on, kept when it refuses, unseen by the page)");
 }
 
+const past_page = "<title>-</title><script>document.title='past:'+location.pathname</script><a href=/new style='position:fixed;inset:0'>x</a>";
+
+/// A view goes back and forward to pages its engine never loaded, and still
+/// does after it was discarded.
+fn runPastStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    var http = HttpProbe{ .body = past_page };
+    if (!http.start()) fail("stage np: HTTP fixture did not start");
+    defer http.shutdown();
+    var sock_buf: [96]u8 = undefined;
+    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/past.sock", .{dir}, 0) catch fail("past sock path");
+    var cache_buf: [96]u8 = undefined;
+    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/past-cache", .{dir}, 0) catch fail("past cache path");
+    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
+    g_pid = pid;
+    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-past" });
+    const acked_by = nowMs() + 15_000;
+    while (cl.ack_proto == 0 and nowMs() < acked_by) cl.pump(100);
+    if (!cl.acks(.nav_history)) fail("stage np: hello_ack lacks the nav-history capability");
+
+    var url_buf: [4][48]u8 = undefined;
+    var urls: [4][]const u8 = undefined;
+    for (&urls, [_][]const u8{ "a", "b", "c", "z" }, 0..) |*u, name, i|
+        u.* = std.fmt.bufPrint(&url_buf[i], "http://127.0.0.1:{d}/{s}", .{ http.lis.port, name }) catch fail("past url");
+
+    const at = struct {
+        fn at(client: *Client, path: []const u8, past: []const u8, back: bool, forward: bool) void {
+            var want_buf: [32]u8 = undefined;
+            const want = std.fmt.bufPrint(&want_buf, "past:{s}", .{path}) catch fail("past title");
+            const deadline = nowMs() + 30_000;
+            while (nowMs() < deadline) {
+                client.pump(50);
+                if (std.mem.eql(u8, client.titleSlice(), want) and std.mem.eql(u8, client.past[0..client.past_len], past) and
+                    (client.nav_back != 0) == back and (client.nav_fwd != 0) == forward) return;
+            }
+            std.debug.print("smoke-web: want {s} in '{s}', have {s} in '{s}' (back {d}, forward {d})\n", .{ want, past, client.titleSlice(), client.past[0..client.past_len], client.nav_back, client.nav_fwd });
+            fail("stage np: the view is not where back or forward should have brought it");
+        }
+    }.at;
+    const go = struct {
+        fn go(client: *Client, act: proto.NavAct) void {
+            client.send(proto.NavAction{ .view = view_id, .action = @intFromEnum(act) });
+        }
+    }.go;
+
+    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
+    cl.send(proto.NavHistorySet{ .view = view_id, .at = 1, .visits = &.{ .{ .url = urls[0] }, .{ .url = urls[1] }, .{ .url = urls[2] } } });
+    cl.send(proto.Navigate{ .view = view_id, .url = urls[1] });
+    at(&cl, "/b", "/a */b /c", true, true);
+    go(&cl, .back);
+    at(&cl, "/a", "*/a /b /c", false, true);
+    go(&cl, .forward);
+    at(&cl, "/b", "/a */b /c", true, true);
+    go(&cl, .forward);
+    at(&cl, "/c", "/a /b */c", true, false);
+    go(&cl, .back);
+    at(&cl, "/b", "/a */b /c", true, true);
+    // A link ends what was ahead, and the engine goes back from it itself.
+    _ = cl.drive(300, 0);
+    cl.clickAt(view_id, 300, 200);
+    at(&cl, "/new", "/a /b */new", true, false);
+    go(&cl, .back);
+    at(&cl, "/b", "/a */b /new", true, true);
+    cl.send(proto.ViewDiscard{ .view = view_id });
+    go(&cl, .back);
+    at(&cl, "/a", "*/a /b /new", false, true);
+    // An address opened in a discarded view, whose page never loads again.
+    cl.send(proto.ViewDiscard{ .view = view_id });
+    cl.send(proto.Navigate{ .view = view_id, .url = urls[3] });
+    at(&cl, "/z", "/a */z", true, false);
+    go(&cl, .back);
+    at(&cl, "/a", "*/a /z", false, true);
+    cl.send(proto.ViewDestroy{ .view = view_id });
+    // The blank page a view starts with is there before its first address: a
+    // busy machine does that to a new tab, and Back went to the blank page.
+    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
+    cl.send(proto.NavHistorySet{ .view = view_id, .at = 0, .visits = &.{} });
+    _ = cl.drive(2_000, 0);
+    cl.send(proto.Navigate{ .view = view_id, .url = urls[2] });
+    at(&cl, "/c", "*/c", false, false);
+    _ = cl.drive(500, 0);
+    if (cl.nav_back != 0) fail("stage np: Back goes to the blank page the view started with");
+    cl.send(proto.ViewDestroy{ .view = view_id });
+    cl.deinit();
+    reapHelper(pid, "stage np");
+    pass("stage np kept history (back and forward beyond the engine's own list, a link ends what was ahead, a discarded view keeps it)");
+}
+
 fn runGlobalsStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     var http = HttpProbe{ .body = globals_page };
     if (!http.start()) fail("stage gl: HTTP fixture did not start");
@@ -11011,6 +11112,7 @@ const OWN_HELPER = [_]struct { name: [:0]const u8, stages: []const *const fn (st
     .{ .name = "GLOBALS", .stages = &.{runGlobalsStage} },
     .{ .name = "HUNG", .stages = &.{runHungStage} },
     .{ .name = "LOGIN", .stages = &.{runLoginStage} },
+    .{ .name = "PAST", .stages = &.{runPastStage} },
     .{ .name = "DT", .stages = &.{runDevtoolsTimingStage} },
     .{ .name = "FEDCM", .stages = &.{runFedcmStage} },
     .{ .name = "ENCODED", .stages = &.{runEncodedStage} },
@@ -11024,7 +11126,7 @@ const SUITE = rigparts.Suite{
     .rig = "smoke-web",
     .env = "SKETERM_SMOKE_WEB",
     .mark = "smoke-web: FAIL ",
-    .parts = &.{ "BASE", "HUNG", "LOGIN", "WEBEXT", "UBO", "LIFECYCLE", "COOKIE_SYNC", "FL", "OBSERVE", "CAPTURE", "FEDCM", "ENCODED", "DT", "GLOBALS", "SHM", "ROUTE" },
+    .parts = &.{ "BASE", "HUNG", "LOGIN", "PAST", "WEBEXT", "UBO", "LIFECYCLE", "COOKIE_SYNC", "FL", "OBSERVE", "CAPTURE", "FEDCM", "ENCODED", "DT", "GLOBALS", "SHM", "ROUTE" },
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {

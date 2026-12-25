@@ -664,4 +664,5 @@ put new detail there rather than here.
 - The client's share of a windowless page (capabilities "fullscreen", "desktop-scheme", "hover-text", "key-unused", "site-icon")
 - Filling in a login
 - Offering to save a login (capability "login-watch")
+- Back and forward beyond the engine (capability "nav-history")
 - A page that hangs (capability "page-hung")

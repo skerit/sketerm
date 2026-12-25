@@ -49,6 +49,7 @@ const host_us = @import("cefhost/usercontent.zig");
 const host_sec = @import("cefhost/security.zig");
 const host_hung = @import("cefhost/hung.zig");
 const host_login = @import("cefhost/loginwatch.zig");
+const host_past = @import("cefhost/pasthost.zig");
 const host_dl = @import("cefhost/downloads.zig");
 const host_upload = @import("cefhost/upload.zig");
 const host_fedcm = @import("cefhost/fedcm.zig");
@@ -499,10 +500,8 @@ pub const View = struct {
     /// `view_discard` destroyed this view's browser; the record (id,
     /// geometry, scale, address, fps cap) is all that is left. Any
     /// frame that must show, navigate or reach the page revives it
-    /// through `findWake`. NAVIGATION HISTORY DOES NOT SURVIVE: the
-    /// revived browser starts a fresh session at `url`, so back and
-    /// forward are empty — the memory is the whole point, and keeping
-    /// the history would mean keeping the browser.
+    /// through `findWake`. The revived browser starts a fresh session at
+    /// `url`; where back and forward go is kept in `past`.
     discarded: bool = false,
     /// A refused discard still made the client release its frame mapping.
     discard_remap: bool = false,
@@ -549,6 +548,7 @@ pub const View = struct {
     cert_cb: ?*cef.cef_callback_t = null,
     hung: host_hung.State = .{},
     login: host_login.State = .{},
+    past: host_past.State = .{},
     /// Permission prompts held for this view (see `PendingPerm`).
     perms: [max_pending_perms]PendingPerm = @splat(.{}),
     /// Files a client armed for this view's next file chooser.
@@ -2726,6 +2726,7 @@ pub const Host = struct {
             self.setUrl(v, url);
             self.clearInitialUrl(v);
         }
+        host_past.keep(self, v);
         self.dropBrowser(v, true);
         v.discarded = true;
         // The engine is gone, so nothing may be asked of it: hidden is
@@ -2739,8 +2740,8 @@ pub const Host = struct {
     /// The client is told nothing: the id, the geometry and the scale
     /// are the ones it already knows, and the only thing it observes is
     /// a fresh `frame_buffer` plus the load of the same url — i.e. a
-    /// reload. The navigation history is NOT restored (see
-    /// `View.discarded`).
+    /// reload. Where it can go back to is kept beside the engine
+    /// (`cefhost/pasthost.zig`).
     fn reviveView(self: *Host, v: *View, ops: *const BrowserSpawnOps) void {
         if (!v.discarded) return;
         // `spawnBrowser` can reach `setUrl` through an address-change
@@ -3187,6 +3188,7 @@ pub const Host = struct {
         self.motionDriftFree(v);
         v.upload.clear(self.gpa);
         v.fedcm.clear(self.gpa);
+        v.past.deinit();
         if (v.url.len != 0) self.gpa.free(v.url);
         if (v.title.len != 0) self.gpa.free(v.title);
         if (v.sel_text.len != 0) self.gpa.free(v.sel_text);
@@ -3705,7 +3707,11 @@ pub const Host = struct {
         // for, which is the two-document trap `view_create_url` exists
         // to avoid.
         self.beginClientNavigation(v);
-        if (v.discarded) return self.reviveAt(v, req.url);
+        if (v.discarded) {
+            host_past.leaveAsleep(self, v);
+            return self.reviveAt(v, req.url);
+        }
+        host_past.elsewhere(v);
         _ = self.loadUrl(v, req.url);
     }
 
@@ -3760,7 +3766,7 @@ pub const Host = struct {
         return !v.initial_submitted or (std.mem.eql(u8, url, "about:blank") and !std.mem.eql(u8, initial, "about:blank"));
     }
 
-    /// Back/forward/reload may revive a discarded view without its history; stop never revives.
+    /// Back/forward/reload may revive a discarded view; stop never revives.
     pub fn navAction(self: *Host, req: proto.NavAction) void {
         var v = self.find(req.view) orelse return;
         host_login.leave(self, v);
@@ -3787,14 +3793,14 @@ pub const Host = struct {
         v = self.findWake(req.view) orelse return;
         const b = v.browser orelse return;
         switch (action) {
-            .back => if (browserInt(b, "can_go_back") != 0) {
+            .back => if (!host_past.going(v) and browserInt(b, "can_go_back") != 0) {
                 self.beginClientNavigation(v);
                 if (b.go_back) |f| f(b);
-            },
-            .forward => if (browserInt(b, "can_go_forward") != 0) {
+            } else self.navToKept(v, true),
+            .forward => if (!host_past.going(v) and browserInt(b, "can_go_forward") != 0) {
                 self.beginClientNavigation(v);
                 if (b.go_forward) |f| f(b);
-            },
+            } else self.navToKept(v, false),
             .reload => {
                 self.beginClientNavigation(v);
                 if (b.reload) |f| f(b);
@@ -3815,6 +3821,14 @@ pub const Host = struct {
             },
             _ => {},
         }
+    }
+
+    fn navToKept(self: *Host, v: *View, back: bool) void {
+        const url = host_past.step(self, v, back) orelse return;
+        if (self.refuseNavigation(v, .{ .url = url, .by = .client })) return host_past.elsewhere(v);
+        self.beginClientNavigation(v);
+        _ = self.loadUrl(v, url);
+        self.postNavState(v);
     }
 
     /// Find-in-page (capability "find"): straight onto the engine's own
@@ -3857,6 +3871,7 @@ pub const Host = struct {
     pub const permissionDecision = host_sec.permissionDecision;
     pub const pageHungAnswer = host_hung.pageHungAnswer;
     pub const loginWatch = host_login.loginWatch;
+    pub const navHistorySet = host_past.navHistorySet;
     // -- input ---------------------------------------------------------
 
     pub fn pointer(self: *Host, req: proto.InputPointer) void {
@@ -4491,10 +4506,10 @@ pub const Host = struct {
         v.title = dup;
     }
 
-    fn postNavState(self: *Host, v: *View) void {
+    pub fn postNavState(self: *Host, v: *View) void {
         const b = v.browser;
-        const can_back: u8 = if (b != null and browserInt(b, "can_go_back") != 0) 1 else 0;
-        const can_fwd: u8 = if (b != null and browserInt(b, "can_go_forward") != 0) 1 else 0;
+        const can_back: u8 = @intFromBool(host_past.canBack(v, b != null and browserInt(b, "can_go_back") != 0));
+        const can_fwd: u8 = @intFromBool(host_past.canForward(v, b != null and browserInt(b, "can_go_forward") != 0));
         const loading: u8 = if (v.initial_url != null or (b != null and browserInt(b, "is_loading") != 0)) 1 else 0;
         v.nav_back = can_back != 0;
         v.nav_fwd = can_fwd != 0;
@@ -8727,6 +8742,7 @@ fn onAddressChange(
     if (v.webext_bg or v.webext_popup) return;
     if (Host.bootstrapLoad(v, s.slice())) return;
     host.setUrl(v, s.slice());
+    host_past.look(host, v, .other);
     host.postNavState(v);
 }
 
@@ -8744,6 +8760,7 @@ fn onTitleChange(
     host.setTitle(v, s.slice());
     host.presentTitle(v, s.slice());
     host.post(proto.EvTitle{ .view = v.id, .title = s.slice() });
+    host_past.look(host, v, .other);
 }
 
 fn onFaviconChange(
@@ -9150,13 +9167,14 @@ fn onLoadingStateChange(
         host.postNavState(v);
         return;
     }
-    v.nav_back = can_back != 0;
-    v.nav_fwd = can_fwd != 0;
+    v.nav_back = host_past.canBack(v, can_back != 0);
+    v.nav_fwd = host_past.canForward(v, can_fwd != 0);
     v.nav_loading = is_loading != 0;
+    if (is_loading == 0) host_past.look(host, v, .other);
     host.post(proto.EvNavState{
         .view = v.id,
-        .can_back = if (can_back != 0) 1 else 0,
-        .can_fwd = if (can_fwd != 0) 1 else 0,
+        .can_back = @intFromBool(v.nav_back),
+        .can_fwd = @intFromBool(v.nav_fwd),
         .loading = if (is_loading != 0) 1 else 0,
         .url = v.url,
     });
@@ -9172,7 +9190,7 @@ fn onLoadStart(
     _: [*c]cef.cef_load_handler_t,
     browser: [*c]cef.cef_browser_t,
     frame: [*c]cef.cef_frame_t,
-    _: cef.cef_transition_type_t,
+    transition: cef.cef_transition_type_t,
 ) callconv(.c) void {
     defer releaseArg(browser);
     defer releaseArg(frame);
@@ -9211,6 +9229,7 @@ fn onLoadStart(
         host_fedcm.onMainLoadStart(host, v);
         host_hung.reset(host, v);
         host_login.onMainLoadStart(v);
+        host_past.look(host, v, if (transition & cef.TT_FORWARD_BACK_FLAG != 0) .history else .new_document);
     }
     host.injectMatchingExtensions(v, f, .document_start);
     // CEF reports a document only once it COMMITS, so the two events

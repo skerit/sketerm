@@ -329,8 +329,14 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     const blank = rig.after("ctrl+t", 2, "") orelse return "Ctrl+T beside the sidebar opened no page";
     if (blank.pane != two.pane) return "Ctrl+T beside the sidebar opened a window tab instead of a page";
     _ = rig.go(2, port, "/three") orelse return "the page beside the sidebar did not load";
+    // A reopened page knows where it was before and after.
+    rig.press("ctrl+l");
+    _ = rig.go(2, port, "/four") orelse return "the next page beside the sidebar did not load";
     _ = rig.after("ctrl+w", 1, "/two") orelse return "Ctrl+W did not close the page beside the sidebar";
-    const three = rig.after("ctrl+shift+t", 2, "/three") orelse return "Ctrl+Shift+T did not reopen the page beside the sidebar";
+    _ = rig.after("ctrl+shift+t", 2, "/four") orelse return "Ctrl+Shift+T did not reopen the page beside the sidebar";
+    _ = rig.after("alt+Left", 2, "/three") orelse return "Alt+Left in a reopened page did not go to the one before it";
+    _ = rig.after("alt+Right", 2, "/four") orelse return "Alt+Right did not go back to the reopened page";
+    const three = rig.after("alt+Left", 2, "/three") orelse return "a second Alt+Left in a reopened page did not go back";
     if (three.pane != two.pane) return "the page beside the sidebar came back as a window tab";
     _ = rig.after("ctrl+Tab", 2, "/two") orelse return "Ctrl+Tab on a page did not go to the next page";
     rig.press("F6");
@@ -374,6 +380,10 @@ pub fn fillSession(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, s
     var rig: Rig = .{ .arena = .init(allocator), .app = app, .sock = sock, .win = win };
     defer rig.arena.deinit();
     _ = rig.wait(1, "/one", 1) orelse return "the page of the browser window never had the keyboard";
+    for ([_][]const u8{ "/zero", "/one" }) |path| {
+        rig.press("ctrl+l");
+        _ = rig.go(1, port, path) orelse return "the page of the browser window went nowhere";
+    }
     _ = rig.openBehind(2, "/one") orelse return "a middle click on a link did not open it behind the page";
     _ = rig.after("ctrl+shift+n", 3, "") orelse return "Ctrl+Shift+N opened no incognito tab";
     _ = rig.go(3, port, "/secret") orelse return "the incognito tab did not load its page";
@@ -405,6 +415,8 @@ pub fn sessionReturned(allocator: std.mem.Allocator, app: *appdrive.App, sock: [
     if (!asleep) return "the tab behind the front page is not there with its name, or loaded before anybody looked";
     app.focusWindow(rig.win) catch return "the window of the last session could not be activated";
     _ = rig.wait(3, "/one", 1) orelse return "the front page did not load again";
+    _ = rig.after("alt+Left", 3, "/zero") orelse return "Alt+Left did not go to the page of before the browser ended";
+    _ = rig.after("alt+Right", 3, "/one") orelse return "Alt+Right did not go forward again after a restart";
     rig.press("ctrl+Tab");
     _ = rig.wait(3, "/link", 1) orelse return "the tab behind it did not load when it was looked at";
     return null;
