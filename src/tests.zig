@@ -619,6 +619,7 @@ comptime {
     _ = @import("lsp/diagnostics.zig");
     _ = @import("lsp/docsync.zig");
     _ = @import("editor/deferred.zig");
+    _ = @import("editor/typeahead.zig");
     _ = @import("lsp/symbols.zig");
     _ = @import("lsp/proc.zig");
     _ = @import("lsp/stderrtail.zig");

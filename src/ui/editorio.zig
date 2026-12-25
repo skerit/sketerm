@@ -689,7 +689,13 @@ fn onIoDone(file: *OpenFile, job: *IoJob) void {
     const tab = file.front();
     const view = tab.view;
     switch (job.kind) {
-        .load => onLoadDone(view, tab, job),
+        .load => {
+            const id = file.id;
+            onLoadDone(view, tab, job);
+            // It closed when there was nothing to show.
+            const f = openfile.find(id) orelse return;
+            for (f.tabs()) |t| t.view.doAhead(t);
+        },
         .save => onSaveDone(view, tab, job),
     }
 }
@@ -1573,6 +1579,37 @@ test "editorio: a first load freezes the placeholder it will replace" {
     const tab = &held.tab;
     beginLoad(tab.file, false);
     try testing.expect(tab.file.loading and tab.doc.frozen);
+}
+
+test "editorio: what is typed while the text is being read goes into it, in order" {
+    const a = testing.allocator;
+    var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
+    var held: openfile.TestDoc = undefined;
+    try held.init(&view, "one\ntwo\n");
+    defer held.deinit();
+    const tab = &held.tab;
+    defer tab.ahead.deinit(a);
+    view.active = tab;
+    beginLoad(tab.file, false);
+    try testing.expect(view.ipcInsertText("new "));
+    view.runCommand(tab, .duplicate_line_down);
+    try testing.expect(view.ipcInsertText("x"));
+    try testing.expectEqual(@as(usize, 3), tab.ahead.acts.items.len);
+    view.doAhead(tab);
+    // Still not there: a file that could not be read takes nothing.
+    try testing.expectEqual(@as(usize, 0), tab.ahead.acts.items.len);
+    try testing.expect(!tab.isDirty());
+
+    try testing.expect(view.ipcInsertText("new "));
+    view.runCommand(tab, .duplicate_line_down);
+    try testing.expect(view.ipcInsertText("x"));
+    tab.file.loading = false;
+    tab.doc.frozen = false;
+    view.doAhead(tab);
+    const text = try tab.doc.materialize(a);
+    defer a.free(text);
+    try testing.expectEqualStrings("new one\nnew xone\ntwo\n", text);
+    editorjournal.stopTimer(&view);
 }
 
 const FakeConn = struct {

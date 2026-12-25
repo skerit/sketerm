@@ -164,6 +164,7 @@ const editorstatus = @import("editorstatus.zig");
 const editorpath = @import("editorpath.zig");
 const minimap = @import("../editor/minimap.zig");
 const deferred = @import("../editor/deferred.zig");
+const typeahead = @import("../editor/typeahead.zig");
 const a11y = @import("../a11y/atspi.zig");
 const a11ydoc = @import("../a11y/docsource.zig");
 const docview = @import("../a11y/docview.zig");
@@ -417,6 +418,8 @@ pub const ETab = struct {
     /// async load lands (the anchor itself is a wrap-dependent quantity
     /// and cannot be persisted).
     want_top_line: ?usize = null,
+    /// What was done to it before its text was there.
+    ahead: typeahead.Queue = .{},
     /// Project root recorded by the layout, shown until the async
     /// re-derivation lands. Owned; dropped as soon as it does.
     restored_project: ?[]u8 = null,
@@ -466,6 +469,7 @@ pub const ETab = struct {
         self.rows.deinit();
         self.clearMatches();
         if (self.needle.len > 0) a.free(self.needle);
+        self.ahead.deinit(a);
         self.mini.deinit();
         // Closing the last view of a document (or a clean quit, which
         // destroys every tab) is exactly the "no crash happened" case: its
@@ -4490,7 +4494,28 @@ pub const EditorView = struct {
 
     // ---- editing entry points ----------------------------------------
 
+    /// Keep `act` for `doAhead` while the text of `tab` is still being read. False: it can be done now.
+    fn hold(self: *EditorView, tab: *ETab, act: typeahead.Act) bool {
+        if (!tab.file.loading or !tab.doc.frozen) return false;
+        tab.ahead.push(self.allocator, act);
+        return true;
+    }
+
+    /// The text of `tab` is there, or never will be: do what was done to it meanwhile.
+    pub fn doAhead(self: *EditorView, tab: *ETab) void {
+        var held = tab.ahead.take();
+        defer held.deinit(self.allocator);
+        if (tab.doc.frozen) return;
+        for (held.acts.items) |act| switch (act) {
+            .key => |k| _ = self.handleEditKey(tab, k.val, k.ctrl, k.shift),
+            .typed => |text| self.typeText(tab, text),
+            .pasted => |text| self.insertText(tab, text),
+            .command => |cmd| self.runCommand(tab, cmd),
+        };
+    }
+
     fn insertText(self: *EditorView, tab: *ETab, text: []const u8) void {
+        if (self.hold(tab, .{ .pasted = text })) return;
         vm.insertText(self.allocator, tab.doc, &tab.sels, text) catch return;
         tab.goal_x = null;
         self.afterDocEdit(tab);
@@ -4506,6 +4531,11 @@ pub const EditorView = struct {
         if (self.lsp) |m| {
             if (m.handleText(text)) return;
         }
+        self.typeText(tab, text);
+    }
+
+    fn typeText(self: *EditorView, tab: *ETab, text: []const u8) void {
+        if (self.hold(tab, .{ .typed = text })) return;
         // Auto-close intercepts single typed brackets/quotes ONLY on
         // the IM commit path — paste, IPC inserts and multi-byte
         // commits go straight through.
@@ -4778,7 +4808,20 @@ pub const EditorView = struct {
     }
 
     /// Movement + structural edit keys. @return true when consumed.
+    /// The keys `handleEditKey` always takes, and that move or edit.
+    fn isEditKey(keyval: c_uint, ctrl: bool) bool {
+        return switch (keyval) {
+            c.GDK_KEY_Left, c.GDK_KEY_KP_Left, c.GDK_KEY_Right, c.GDK_KEY_KP_Right => true,
+            c.GDK_KEY_Home, c.GDK_KEY_KP_Home, c.GDK_KEY_End, c.GDK_KEY_KP_End => true,
+            c.GDK_KEY_Page_Up, c.GDK_KEY_KP_Page_Up, c.GDK_KEY_Page_Down, c.GDK_KEY_KP_Page_Down => true,
+            c.GDK_KEY_BackSpace, c.GDK_KEY_Delete, c.GDK_KEY_KP_Delete, c.GDK_KEY_Return, c.GDK_KEY_KP_Enter => true,
+            c.GDK_KEY_Up, c.GDK_KEY_KP_Up, c.GDK_KEY_Down, c.GDK_KEY_KP_Down, c.GDK_KEY_Tab, c.GDK_KEY_ISO_Left_Tab => !ctrl,
+            else => false,
+        };
+    }
+
     fn handleEditKey(self: *EditorView, tab: *ETab, keyval: c_uint, ctrl: bool, shift: bool) bool {
+        if (isEditKey(keyval, ctrl) and self.hold(tab, .{ .key = .{ .val = keyval, .ctrl = ctrl, .shift = shift } })) return true;
         const a = self.allocator;
         switch (keyval) {
             c.GDK_KEY_Left, c.GDK_KEY_KP_Left => {
@@ -4934,6 +4977,7 @@ pub const EditorView = struct {
     /// Dispatch one editor command (keybinding, palette or context
     /// menu). Every mutation is one transaction = one undo step.
     pub fn runCommand(self: *EditorView, tab: *ETab, cmd: ecmd.Command) void {
+        if (ecmd.waitsForText(cmd) and self.hold(tab, .{ .command = cmd })) return;
         const a = self.allocator;
         switch (cmd) {
             .duplicate_line_up, .duplicate_line_down => {

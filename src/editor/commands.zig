@@ -385,6 +385,30 @@ pub fn needsOwnWindow(cmd: Command) bool {
     };
 }
 
+/// Whether it works on the text, so that it waits for one that is still being read (`typeahead.zig`). The others work
+/// on the window or ask for something first. Paste asks the clipboard, and what comes back waits.
+pub fn waitsForText(cmd: Command) bool {
+    return switch (cmd) {
+        .duplicate_line_up, .duplicate_line_down, .move_line_up, .move_line_down, .join_lines, .sort_lines => true,
+        .toggle_comment, .indent, .dedent, .trim_trailing_ws, .upper_case, .lower_case, .title_case, .bold, .italic => true,
+        .select_next_occurrence, .skip_occurrence, .select_all_occurrences, .add_caret_above, .add_caret_below => true,
+        .split_selection_lines, .select_all, .expand_selection, .shrink_selection => true,
+        .goto_matching_bracket, .select_to_matching_bracket => true,
+        .copy, .cut, .undo, .redo, .save => true,
+        .fold, .unfold, .fold_all, .unfold_all, .next_hunk, .prev_hunk, .open_link, .format_document => true,
+        .goto_line, .paste, .find, .replace, .project_search, .project_replace => false,
+        .save_as, .save_all, .open_file, .quick_open, .close_tab, .reopen_tab => false,
+        .last_used_tab, .last_used_tab_back, .next_tab, .prev_tab, .move_tab_left, .move_tab_right, .list_tabs => false,
+        .split_right, .split_down, .move_to_other_half, .show_in_both_halves, .other_half, .close_half => false,
+        .toggle_wrap, .toggle_outline, .toggle_minimap, .toggle_path_bar, .toggle_spelling => false,
+        .trigger_completion, .signature_help, .show_hover, .code_actions, .rename_symbol => false,
+        .goto_definition, .goto_declaration, .goto_type_definition, .find_references, .workspace_symbols => false,
+        .next_diagnostic, .prev_diagnostic, .diagnostic_related => false,
+        .indent_use_tabs, .indent_use_spaces, .indent_width_2, .indent_width_4, .indent_width_8, .indent_auto => false,
+        .set_language, .encoding_utf8, .encoding_utf16le, .encoding_utf16be, .line_ends_lf, .line_ends_crlf => false,
+    };
+}
+
 pub fn name(cmd: Command) []const u8 {
     return @tagName(cmd);
 }
