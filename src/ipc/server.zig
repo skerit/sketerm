@@ -98,6 +98,10 @@ pub fn start(
     return self;
 }
 
+/// A connection's memory is GLib's to give back: a client that is still there
+/// when the process ends keeps its read pending, and nothing answers it.
+const conn_gpa = std.heap.c_allocator;
+
 /// Per-connection state. Freed when read_line returns null (EOF) or
 /// errors. The connection ref keeps the streams alive between async
 /// reads.
@@ -115,7 +119,7 @@ fn onIncoming(
     user: ?*anyopaque,
 ) callconv(.c) c.gboolean {
     const server: *Server = @ptrCast(@alignCast(user.?));
-    const conn = server.allocator.create(Conn) catch return 0;
+    const conn = conn_gpa.create(Conn) catch return 0;
     _ = c.g_object_ref(connection);
     const in_stream = c.g_io_stream_get_input_stream(@ptrCast(connection));
     const din = c.g_data_input_stream_new(in_stream);
@@ -147,7 +151,7 @@ fn closeConn(conn: *Conn) void {
     c.g_object_unref(conn.din);
     c.g_object_unref(conn.connection);
     if (conn.pending_out) |out| conn.server.allocator.free(out);
-    conn.server.allocator.destroy(conn);
+    conn_gpa.destroy(conn);
 }
 
 fn onWrite(_: ?*c.GObject, res: ?*c.GAsyncResult, user: ?*anyopaque) callconv(.c) void {

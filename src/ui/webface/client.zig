@@ -36,6 +36,10 @@ const tabsChanged = host_mod.tabsChanged;
 // Client — one helper process per GUI process
 // ---------------------------------------------------------------------
 
+/// Of a bridge and what its worker reads: that worker may still run when the
+/// process ends, after the process allocator is gone.
+const worker_gpa = std.heap.c_allocator;
+
 pub const Client = struct {
     pub const State = enum { idle, connecting, ready, unavailable };
 
@@ -234,7 +238,7 @@ pub const Client = struct {
         var proxy_z: [webroute.MAX_PROXY_URL:0]u8 = undefined;
         const proxy: ?[:0]const u8 = blk: {
             var pbuf: [webroute.MAX_PROXY_URL]u8 = undefined;
-            const url = (socksbridge.routeProxy(self.gpa, self.routeSpec(), .{ .redial = true }, &self.egress, mux_cli.muxConnect, &pbuf) catch {
+            const url = (socksbridge.routeProxy(worker_gpa, self.routeSpec(), .{ .redial = true }, &self.egress, mux_cli.muxConnect, &pbuf) catch {
                 self.fail("Could not start the egress bridge for this route (the mux host is unreachable or the loopback listener would not bind).");
                 return;
             }) orelse break :blk null;
@@ -300,7 +304,7 @@ pub const Client = struct {
     /// surfaces as a HUP whose reason `lost()` collects. The inline
     /// frame family is REQUIRED on this path; `hello_ack` enforces it.
     fn ensureRemote(self: *Client) void {
-        const br = webremote.Bridge.create(self.gpa, self.hostSlice()) orelse {
+        const br = webremote.Bridge.create(worker_gpa, self.hostSlice()) orelse {
             self.fail("Could not create the remote browser bridge.");
             return;
         };

@@ -49,6 +49,10 @@ const findFaceGlobal = host_mod.findFaceGlobal;
 pub var g_ax_off_until_ms: i64 = 0;
 pub const ax_reprobe_ms: i64 = 30_000;
 
+/// Of a job, its tree and its projection: the worker may still be connecting
+/// when the process ends, after the process allocator is gone.
+const worker_gpa = std.heap.c_allocator;
+
 pub const AxJob = struct {
     gpa: std.mem.Allocator,
     /// Identity token; dereferenced only after it matches a live
@@ -84,7 +88,7 @@ pub fn ensureA11y(self: *WebFace) void {
         return;
     }
     if (self.ax_connecting) return;
-    const gpa = self.allocator;
+    const gpa = worker_gpa;
     const tree = gpa.create(axtree.Tree) catch return;
     tree.* = axtree.Tree.init(gpa);
     const proj = gpa.create(webproj.Proj) catch {
@@ -226,12 +230,12 @@ pub fn axTeardown(self: *WebFace) void {
     if (self.ax_proj) |p| {
         self.cl.post(proto.A11yEnable{ .view = self.view, .enabled = 0 });
         p.deinit();
-        self.allocator.destroy(p);
+        worker_gpa.destroy(p);
         self.ax_proj = null;
     }
     if (self.ax_tree) |t| {
         t.deinit();
-        self.allocator.destroy(t);
+        worker_gpa.destroy(t);
         self.ax_tree = null;
     }
 }
