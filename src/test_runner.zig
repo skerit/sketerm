@@ -52,24 +52,69 @@ fn wrong(text: []const u8) noreturn {
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 extern "c" fn atexit(function: *const fn () callconv(.c) void) c_int;
+extern "c" fn kill(pid: c_int, sig: c_int) c_int;
+extern "c" fn remove(path: [*:0]const u8) c_int;
+extern "c" fn nftw(path: [*:0]const u8, visit: *const fn ([*:0]const u8, *const anyopaque, c_int, *anyopaque) callconv(.c) c_int, open_max: c_int, flags: c_int) c_int;
 
-var folder = "/tmp/sktest-XXXXXX".*;
-var owner: std.c.pid_t = 0;
+const io = std.Io.Threaded.global_single_threaded.io();
+var folder_buf: [64]u8 = undefined;
+var folder: [:0]u8 = undefined;
+var owner: c_int = 0;
 
 /// The daemons, locks and records of a test must meet neither those of another
 /// share nor the user's: the runtime and state folders are this process's own,
 /// there is no session bus, and the shells a test starts write no history.
 fn ownFolders() void {
-    if (mkdtemp(&folder) == null) std.process.fatal("no test folder in /tmp", .{});
+    sweepCrashed();
     owner = std.c.getpid();
-    _ = setenv("XDG_RUNTIME_DIR", &folder, 1);
-    _ = setenv("XDG_STATE_HOME", &folder, 1);
+    folder = std.fmt.bufPrintSentinel(&folder_buf, "/tmp/sktest-{d}-XXXXXX", .{owner}, 0) catch unreachable;
+    if (mkdtemp(folder.ptr) == null) std.process.fatal("no test folder in /tmp", .{});
+    _ = setenv("XDG_RUNTIME_DIR", folder.ptr, 1);
+    _ = setenv("XDG_STATE_HOME", folder.ptr, 1);
     _ = setenv("DBUS_SESSION_BUS_ADDRESS", "disabled:", 1);
     _ = setenv("HISTFILE", "", 1);
-    _ = atexit(removeFolders);
+    _ = atexit(removeFolder);
 }
 
-fn removeFolders() callconv(.c) void {
+/// The empty folders of test processes that crashed; rmdir takes no other.
+fn sweepCrashed() void {
+    var tmp = std.Io.Dir.openDirAbsolute(io, "/tmp", .{ .iterate = true }) catch return;
+    defer tmp.close(io);
+    var it = tmp.iterate();
+    while (it.next(io) catch null) |entry| {
+        var parts = std.mem.splitScalar(u8, entry.name, '-');
+        if (!std.mem.eql(u8, parts.first(), "sktest")) continue;
+        const pid = std.fmt.parseInt(c_int, parts.next() orelse continue, 10) catch continue;
+        if (pid <= 0 or std.posix.errno(kill(pid, 0)) != .SRCH) continue;
+        tmp.deleteDir(io, entry.name) catch {};
+    }
+}
+
+/// A test may have mounted something below its folder, and here that can be the
+/// user's own disk: nothing is removed then. Should /proc/mounts miss one, the
+/// walk itself stays on the folder's file system.
+fn removeFolder() callconv(.c) void {
     if (std.c.getpid() != owner) return; // a fork that left through exit()
-    std.Io.Dir.cwd().deleteTree(std.Io.Threaded.global_single_threaded.io(), &folder) catch {};
+    if (mountedInside()) return std.debug.print("test runner: something is, or may be, mounted in {s}: left as it is\n", .{folder});
+    const phys = 1;
+    const mount = 2;
+    const depth = if (builtin.os.tag.isDarwin()) 4 else 8;
+    _ = nftw(folder.ptr, removeOne, 16, phys | mount | depth);
+    if (std.posix.errno(std.c.access(folder.ptr, 0)) != .NOENT) std.debug.print("test runner: could not remove all of {s}\n", .{folder});
+}
+
+fn removeOne(path: [*:0]const u8, _: *const anyopaque, _: c_int, _: *anyopaque) callconv(.c) c_int {
+    _ = remove(path);
+    return 0;
+}
+
+/// Also when it cannot be told. Not through std's `readFileAlloc`: a file of
+/// /proc says it holds 0 bytes, and that is what one gets.
+fn mountedInside() bool {
+    if (builtin.os.tag != .linux) return false;
+    const file = std.c.fopen("/proc/mounts", "r") orelse return true;
+    defer _ = std.c.fclose(file);
+    const buf = std.heap.page_allocator.alloc(u8, 4 << 20) catch return true;
+    const mounts = buf[0..std.c.fread(buf.ptr, 1, buf.len, file)];
+    return mounts.len == 0 or mounts.len == buf.len or std.mem.indexOf(u8, mounts, folder["/tmp".len..]) != null;
 }
