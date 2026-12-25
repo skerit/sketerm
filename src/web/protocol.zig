@@ -320,6 +320,11 @@ pub const CAP_REVIEW = "review";
 /// from a tree that never saw it, both as "0 matches"; a client of such a
 /// helper walks first (`SnapMode.peek`).
 pub const CAP_QUERY_LIVE = "query-live";
+/// A tree query asks the page first whether anything changed since the last
+/// walk, and gets a walk if so. Without it a query within 120 ms of a change
+/// answered from before it, and one after a change that is no mutation of
+/// the document (a field's value, a shadow root) never saw it.
+pub const CAP_QUERY_CURRENT = "query-current";
 /// The helper answers `sem_query` kind `page`: JSON options in, one JSON
 /// reply out (`web/pageread.zig`): text of a CSS-selected scope with or
 /// without the page chrome, a subtree's markup, every link with the page
@@ -690,6 +695,7 @@ pub const Cap = enum {
     login_watch,
     nav_history,
     lone_surrogates,
+    query_current,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {

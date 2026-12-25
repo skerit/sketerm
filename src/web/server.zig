@@ -207,6 +207,7 @@ const unconditional_caps = [_]proto.Cap{
     .login_watch,
     .nav_history,
     .lone_surrogates,
+    .query_current,
 };
 
 /// Test-only negotiation seam: an environment switch that withholds one
@@ -237,6 +238,7 @@ fn withheld(cap: proto.Cap) bool {
         .frames_encoded => "SKETERM_WEB_DISABLE_FRAMES_ENCODED",
         .view_flags => "SKETERM_WEB_DISABLE_VIEW_FLAGS",
         .query_live => "SKETERM_WEB_DISABLE_QUERY_LIVE",
+        .query_current => if (withheld(.query_live)) return true else "SKETERM_WEB_DISABLE_QUERY_CURRENT",
         .page_read => "SKETERM_WEB_DISABLE_PAGE_READ",
         .motion_replay => "SKETERM_WEB_DISABLE_MOTION_REPLAY",
         .view_screen => "SKETERM_WEB_DISABLE_VIEW_SCREEN",

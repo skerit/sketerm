@@ -71,6 +71,8 @@ pub const InTree = struct {
     doc: u32 = 0,
     url: []const u8 = "",
     nodes: []const InNode = &.{},
+    /// Which walk of its document this is, for `View.walk`.
+    walk: u32 = 0,
 };
 
 pub const Kind = enum(u8) { full = 0, delta = 1 };
@@ -331,6 +333,9 @@ pub const View = struct {
     doc_token: u32 = 0,
     url: []u8 = &.{},
     has_tree: bool = false,
+    /// `InTree.walk` of the walk last applied: what the page compares with
+    /// its own count, so a walk that got lost is asked for again.
+    walk: u32 = 0,
     /// Engine-local id -> stable id for the CURRENT document, kept for
     /// the document's lifetime rather than only while the node is in
     /// the tree: an element a modal makes inert (aria-hidden) leaves
@@ -499,6 +504,8 @@ pub const View = struct {
         const arena = arena_state.allocator();
 
         const n = in.nodes.len;
+        errdefer self.walk = 0;
+        self.walk = in.walk;
         const new_doc = !self.has_tree or in.doc != self.doc_token;
 
         // Index the walk by engine-local id: parents are referenced by
@@ -2488,6 +2495,18 @@ test "the form query lists every control with its value, states and row" {
     const bad = try v.query(5, "424242");
     defer gpa.free(bad);
     try std.testing.expect(std.mem.indexOf(u8, bad, "unknown id") != null);
+}
+
+test "the live tree remembers which walk it came from" {
+    const gpa = std.testing.allocator;
+    var v = View.init(gpa);
+    defer v.deinit();
+    var walked = tree(3, "http://x/", &.{.{ .id = 1, .role = "document", .name = "D" }});
+    walked.walk = 7;
+    try v.apply(walked);
+    try std.testing.expectEqual(@as(u32, 7), v.walk);
+    v.invalidateDocument();
+    try std.testing.expectEqual(@as(u32, 0), v.walk);
 }
 
 test "unknownReason tells a never-issued id from one the page dropped" {

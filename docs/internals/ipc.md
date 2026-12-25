@@ -671,8 +671,11 @@ older helper answers the unknown kind from its find_text arm and a GUI too old s
 query kind", and `pageReadOp` turns both into `unavailable`, never an empty list. A tree query
 (`SemQuery.readsLiveTree`) used to answer from the PREVIOUS document after a navigation (the
 shadow tree is not cleared by one) as a silent "0 matches": the helper now walks first unless an
-observer keeps the tree current (`semlayer.treeCurrent`, capability `query-live`), and `runOp`
-peeks first for a helper without it and for every GUI.
+observer watches the document (`semlayer.treeCurrent`, capability `query-live`), asks the page
+whether that walk still holds (capability `query-current`, "A query answers for the page as it is"
+in `web.md`), and `runOp` peeks first for a helper without it and for every GUI. `runOpOnce` waits
+on the helper's socket (`Driver.awaitWord`), not for a poll tick: a query on an unchanged page went
+from 41 ms to 6.6 (median of 100, dev build), the question to the page included.
 
 ## `web_fetch` is a DEFERRED tool, and so is every waiting web call on a headless browser (below)
 

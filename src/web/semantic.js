@@ -140,6 +140,14 @@
   var detail = 1;
   var observer = null;
   var quiesce = null;
+  // What tells a query whether the last walk still describes the page: its
+  // number, whether anything happened since, and the state that changes
+  // without an event or a mutation (see `current`).
+  var walks = 0;
+  var changed = true;
+  var walkFocus = null;
+  var walkControls = []; // element, its value, its states, ...
+  var shadowRoots = [];
 
   // Test-only latency hook used by smoke-web to put a navigation
   // deterministically between command receipt and reply production.
@@ -512,6 +520,11 @@
   // -- the walk -------------------------------------------------------
 
   function walkTree(rootEl) {
+    walks++;
+    changed = false;
+    walkFocus = document.activeElement;
+    walkControls = [];
+    shadowRoots = [];
     var out = [];
     byId = new Map();
     rowEls = new WeakSet();
@@ -524,13 +537,15 @@
       var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
       var id = idOf(el);
       byId.set(id, el);
+      var value = valueOf(el), states = statesOf(el);
+      if (LIVE_TAG[el.tagName]) walkControls.push(el, value, states);
       var node = {
         id: id,
         parent: parent,
         role: role,
         name: name,
-        value: valueOf(el),
-        states: statesOf(el),
+        value: value,
+        states: states,
         x: r ? Math.round(r.left) : 0,
         y: r ? Math.round(r.top) : 0,
         w: r ? Math.round(r.width) : 0,
@@ -598,6 +613,8 @@
       if (out.length >= MAX_NODES || depth > 64) return;
       var root = el.shadowRoot;
       if (root && root.children) {
+        shadowRoots.push(root);
+        watch(root);
         for (var s = 0; s < root.children.length; s++) {
           visit(root.children[s], parent, depth + 1);
           if (out.length >= MAX_NODES) return;
@@ -668,13 +685,41 @@
       req: req,
       doc: DOC,
       url: String(location.href),
-      nodes: walkTree(document.documentElement || document.body)
+      nodes: walkTree(document.documentElement || document.body),
+      walk: walks
     });
   }
+
+  // Elements whose value and states script can set without a mutation or an event.
+  var LIVE_TAG = { INPUT: 1, TEXTAREA: 1, SELECT: 1, OPTION: 1 };
+
+  function controlsChanged() {
+    for (var i = 0; i < walkControls.length; i += 3) {
+      var el = walkControls[i];
+      if (valueOf(el) !== walkControls[i + 1] || statesOf(el) !== walkControls[i + 2]) return true;
+    }
+    return false;
+  }
+
+  // The tree a query is answered from. `have` is the number of the last walk
+  // the helper folded; it is asked to use that one when nothing can have
+  // changed since, and gets a walk otherwise.
+  function current(req, have) {
+    if (!observer || changed || have !== walks || document.activeElement !== walkFocus || controlsChanged())
+      return snapshot(req);
+    send({ op: "current", req: req });
+  }
+
+  // What may show or hide a part of the page while its DOM stays as it is:
+  // a popover, a stylesheet that arrives, a transition that ends, :hover.
+  ["click", "keydown", "input", "change", "mouseover", "toggle", "load", "resize", "transitionend", "animationend"].forEach(function (type) {
+    window.addEventListener(type, function () { changed = true; }, { capture: true, passive: true });
+  });
 
   // -- mutation batching ----------------------------------------------
 
   function schedule() {
+    changed = true;
     if (quiesce) clearTimeout(quiesce);
     quiesce = setTimeout(function () {
       quiesce = null;
@@ -690,12 +735,14 @@
     }
     if (observer) return;
     observer = new MutationObserver(schedule);
-    observer.observe(document.documentElement || document.body, {
-      subtree: true,
-      childList: true,
-      characterData: true,
-      attributes: true
-    });
+    changed = true;
+    watch(document.documentElement || document.body);
+    shadowRoots.forEach(watch);
+  }
+
+  // A shadow root is a tree of its own: an observer of the document hears nothing from it.
+  function watch(root) {
+    if (observer) observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
   }
 
   // -- actions --------------------------------------------------------
@@ -2198,6 +2245,7 @@
     if (withIds) {
       reply.doc = DOC;
       reply.nodes = nodes;
+      reply.walk = walks;
       reply.entities = entities;
     }
     send(reply);
@@ -2306,6 +2354,7 @@
   }
 
   function sendEvalOk(req, v, max) {
+    changed = true;
     var body;
     try {
       body = { value: encodeVal(v, 0, [], max > 0 ? max : EVAL_MAXSTR) };
@@ -2316,6 +2365,7 @@
   }
 
   function sendEvalErr(req, e, note) {
+    changed = true;
     var msg = "";
     var stack = "";
     try {
@@ -3737,6 +3787,10 @@
         break;
       case "observe":
         observe(!!m.on);
+        break;
+      case "current":
+        if (typeof m.detail === "number") detail = m.detail;
+        current(m.req, m.walk);
         break;
       case "locate":
         rectReply(m.req, elFor(m.eid));

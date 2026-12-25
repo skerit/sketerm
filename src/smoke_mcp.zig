@@ -10016,6 +10016,16 @@ const ReadHttp = struct {
         \\</script></body></html>
     ;
 
+    /// What a query has to see at once: text, a field whose value is no
+    /// mutation, text in a shadow root, a popover, what a click did.
+    const now =
+        \\<!doctype html><html><head><title>wr-now</title></head><body><main><p id="t">text 0.</p>
+        \\<form><input id="i" aria-label="Field" value="value 0."></form><div id="s"></div>
+        \\<button id="b">Press</button><div id="p" popover>POPPED UP</div></main>
+        \\<script>var n = 0; b.onclick = function () { t.textContent = "pressed " + (++n) + "."; };
+        \\s.attachShadow({ mode: "open" }).innerHTML = "<p>shade 0.</p>";</script></body></html>
+    ;
+
     var g_long: []const u8 = "";
 
     fn start(self: *ReadHttp) bool {
@@ -10038,6 +10048,8 @@ const ReadHttp = struct {
             tcpserver.respondOk(afd, "text/html", late, "");
         } else if (eq(u8, path, "/half")) {
             tcpserver.respondOk(afd, "text/html", half, "");
+        } else if (eq(u8, path, "/now")) {
+            tcpserver.respondOk(afd, "text/html", now, "");
         } else if (eq(u8, path, "/s.js")) {
             tcpserver.respondOk(afd, "application/javascript", "void 0;", "");
         } else if (eq(u8, path, "/frame")) {
@@ -10404,6 +10416,8 @@ fn webReadStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8
     }
     _ = capSc(arena, m.callTool("web_close", "{\"label\":\"wr\"}"), "wr: close captured", false);
     halfStage(arena, &m, port, rt);
+    queryNowStage(arena, &m, port);
+    _ = capSc(arena, m.callTool("web_close", "{\"label\":\"wr\"}"), "wr: close now", false);
     m.closeStdinWait();
 
     // (11) An older helper: page reading refuses explicitly, find_text
@@ -10494,6 +10508,54 @@ fn halfStage(arena: std.mem.Allocator, m: *Mcp, port: u16, rt: []const u8) void 
     _ = capSc(arena, m.callToolTimeout("web_act", "{\"action\":\"click\",\"name\":\"Go\"}", 30_000), "wr: half act", false);
     _ = capSc(arena, m.callToolTimeout("web_wait", "{\"for\":\"title\",\"arg\":\"clicked \u{fffd}\",\"timeout_ms\":15000}", 30_000), "wr: half title", false);
     _ = capSc(arena, m.callTool("web_close", "{\"label\":\"wr\"}"), "wr: half close", false);
+}
+
+/// A query answers for the page as it is when it is asked. It used to answer
+/// from the last walk, 120 ms late after a mutation and never at all for a
+/// field's value or a shadow root, which are none.
+fn queryNowStage(arena: std.mem.Allocator, m: *Mcp, port: u16) void {
+    var args: [512]u8 = undefined;
+    m.sendTool("web_open", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/now\",\"snapshot\":\"none\",\"label\":\"wr\"}}", .{port}) catch unreachable);
+    _ = capSc(arena, m.recvLine(60_000), "wr: open now", false);
+    if (!capSc(arena, m.callTool("capabilities", "{}"), "wr: now capabilities", false).get("web_read").?.object.get("query_current").?.bool)
+        fail("wr: the built helper does not report query-current");
+    if (findTextCount(arena, m, "text 0.", "wr: now start") != 1) fail("wr: the page's first text");
+    if (findTextCount(arena, m, "POPPED UP", "wr: now start") != 0) fail("wr: a closed popover is in the tree");
+    for (1..11) |i| {
+        var want: [32]u8 = undefined;
+        _ = evalNow(arena, m, "t.textContent='text {d}.'", i);
+        if (findTextCount(arena, m, std.fmt.bufPrint(&want, "text {d}.", .{i}) catch unreachable, "wr: now text") != 1) fail("wr: a query after a web_eval answered from before its change");
+        _ = evalNow(arena, m, "s.shadowRoot.firstChild.textContent='shade {d}.'", i);
+        if (findTextCount(arena, m, std.fmt.bufPrint(&want, "shade {d}.", .{i}) catch unreachable, "wr: now shade") != 1) fail("wr: a query never saw a shadow root change");
+        _ = evalNow(arena, m, "i.value='value {d}.'", i);
+        expectContains(formNow(arena, m), std.fmt.bufPrint(&want, "value {d}.", .{i}) catch unreachable, "wr: a query never saw a field's value change");
+    }
+    _ = evalNow(arena, m, "p.showPopover(),{d}", 0);
+    if (findTextCount(arena, m, "POPPED UP", "wr: now popover") != 1) fail("wr: a query did not see a popover open");
+
+    // The page changes a field by itself, with no call of ours in between.
+    _ = evalNow(arena, m, "setTimeout(function(){{i.value='value by the page'}},200),{d}", 0);
+    _ = formNow(arena, m);
+    const give_up = nowMs() + @import("smoke/patience.zig").wait(5_000);
+    while (std.mem.indexOf(u8, formNow(arena, m), "value by the page") == null) if (nowMs() > give_up) fail("wr: a query never saw the page change a field");
+
+    const button = scStr(capSc(arena, m.callToolTimeout("web_query", "{\"kind\":\"find_text\",\"arg\":\"Press\"}", 30_000), "wr: now button", false), "matches", "wr: now button");
+    const open = std.mem.indexOfScalar(u8, button, '[') orelse fail("wr: no button to press");
+    const id = button[open + 1 .. std.mem.indexOfScalarPos(u8, button, open, ']') orelse fail("wr: no button to press")];
+    for (1..11) |i| {
+        var want: [32]u8 = undefined;
+        _ = capSc(arena, m.callToolTimeout("web_act", std.fmt.bufPrint(&args, "{{\"action\":\"click\",\"id\":{s},\"snapshot\":\"none\"}}", .{id}) catch unreachable, 30_000), "wr: now act", false);
+        if (findTextCount(arena, m, std.fmt.bufPrint(&want, "pressed {d}.", .{i}) catch unreachable, "wr: now pressed") != 1) fail("wr: a query after a web_act answered from before the click");
+    }
+}
+
+fn evalNow(arena: std.mem.Allocator, m: *Mcp, comptime code: []const u8, n: usize) std.json.ObjectMap {
+    var args: [256]u8 = undefined;
+    return capSc(arena, m.callToolTimeout("web_eval", std.fmt.bufPrint(&args, "{{\"code\":\"" ++ code ++ "\"}}", .{n}) catch unreachable, 30_000), "wr: now eval", false);
+}
+
+fn formNow(arena: std.mem.Allocator, m: *Mcp) []const u8 {
+    return scStr(capSc(arena, m.callToolTimeout("web_query", "{\"kind\":\"form\"}", 30_000), "wr: now form", false), "matches", "wr: now form");
 }
 
 /// find_text after a navigation and after a late render, never having

@@ -288,16 +288,19 @@ pub fn readCapability() struct {
     link_areas: []const []const u8 = enumNames(pageread.Area),
     page_read: ?bool,
     query_live: ?bool,
+    query_current: ?bool,
 } {
     var page: ?bool = null;
     var live: ?bool = null;
+    var now: ?bool = null;
     if (!guiDrivesWeb()) for (g_engines.items) |re| {
         if (re.engine.state == .ready) {
             page = re.engine.has(.page_read);
             live = re.engine.has(.query_live);
+            now = re.engine.has(.query_current);
         }
     };
-    return .{ .page_read = page, .query_live = live };
+    return .{ .page_read = page, .query_live = live, .query_current = now };
 }
 
 pub fn enumNames(comptime E: type) []const []const u8 {
@@ -1780,12 +1783,21 @@ pub const Driver = union(enum) {
     }
 
     /// The helper keeps a tree query's answer current itself
-    /// (`query-live`); a GUI's helper cannot be asked, so never assumed.
+    /// (`query-current`); a GUI's helper cannot be asked, so never assumed.
     pub fn liveQueries(self: Driver) bool {
         return switch (self) {
             .gui => false,
-            .headless => |e| e.has(.query_live),
+            .headless => |e| e.has(.query_current),
         };
+    }
+
+    /// Wait until the helper says something, at most `POLL_MS`. A window has
+    /// no such thing to wait on and is asked again after that time.
+    fn awaitWord(self: Driver) void {
+        switch (self) {
+            .gui => self.sleep(POLL_MS),
+            .headless => |e| if (!mcp.callerGone()) e.pumpOnce(POLL_MS),
+        }
     }
 
     pub fn now(self: Driver) i64 {
@@ -2274,7 +2286,7 @@ pub fn headlessFail(arena: std.mem.Allocator, e: *webdrive.Engine, err: anyerror
 /// Run one semantic operation to completion under `timeout_ms`.
 ///
 /// A tree query (`SemQuery.readsLiveTree`) on a helper that cannot keep
-/// its tree current for the current document (no `query-live`; a GUI,
+/// its tree current for the current document (no `query-current`; a GUI,
 /// whose helper this server cannot ask) is preceded by a `peek` walk,
 /// which folds the live DOM and consumes nothing: without it a query
 /// after a navigation answered from the previous page as "0 matches".
@@ -2300,7 +2312,7 @@ fn runOpOnce(drv: Driver, arena: std.mem.Allocator, handle: u32, op: Op, budget:
     };
     while (true) {
         if (try flight.poll(arena)) |r| return r;
-        drv.sleep(POLL_MS);
+        drv.awaitWord();
     }
 }
 

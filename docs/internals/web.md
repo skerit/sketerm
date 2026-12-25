@@ -2290,6 +2290,36 @@ whose JSON exceeds `proto.MAX_EVAL_JSON` is answered as an error naming
 its size rather than dropped by `post`'s `catch {}` — a dropped reply
 costs the caller its entire 120s deadline and explains nothing.
 
+## A query answers for the page as it is (capability "query-current")
+
+`query-live` kept a tree query from answering for the previous DOCUMENT,
+and took the tree of a watched document for current. It was not: the
+observer's walk comes 120 ms after a mutation (`QUIESCE_MS`), so all of 30
+queries sent right after a `web_eval` answered from before it, and what is
+no mutation of the document was never seen at all: a field's `value` or
+`checked` set by script, anything in a shadow root (an observer of the
+document hears nothing from one), a popover, a stylesheet that arrives, a
+transition that ends.
+
+- **Every tree query asks the page first**: op `current` with the number of
+  the walk the helper last folded (`semantic.View.walk`). The page answers
+  `current` when nothing can have changed since, and with a walk
+  otherwise, which also covers a walk whose message got lost. One message
+  each way; no time is waited.
+- What can have changed is `changed` in semantic.js: set by the observer,
+  by every eval, and by the events that show or hide parts without a
+  mutation. A field's value and states and the focus have no event when
+  script sets them, so `current` compares them with what the walk saw
+  (`walkControls`, `walkFocus`).
+- A walk watches each shadow root it goes into, and the observer is armed
+  BEFORE the walk it is to keep current (`armObserver`).
+- Left out: a style rule the page inserts from a timer of its own with no
+  DOM change beside it. The next mutation, event or eval brings it in.
+- A page whose script blocks now holds a query up like it holds a
+  snapshot, where the old answer came at once from the tree before.
+- `Driver.liveQueries` reads this capability, so with an older helper the
+  server walks before each query, as it does for a window.
+
 ## Half of a surrogate pair in a page's strings (capability "lone-surrogates")
 
 A JavaScript string may hold one half of a surrogate pair: a site cut its

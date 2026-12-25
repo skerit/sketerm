@@ -931,10 +931,15 @@ with a GUI browser, whose helper this server cannot ask).
 `web_query` answers from the page's live semantic tree, and that tree is
 now always the CURRENT document: a query on a page nothing has walked,
 after a navigation, or after the page rendered more, walks it first and
-keeps it live from then on (browser-helper capability `query-live`). An
-older helper could answer such a query from the PREVIOUS page, as a
-silent "0 matches"; with one (or a GUI) the server walks the page itself
-before each tree query (`query_live: false`). `find_text` matches node
+keeps it live from then on (browser-helper capability `query-live`). A
+query also sees every change made before it was asked, the one a `web_eval`
+or `web_act` just made included: a field's value, text in a shadow root and
+a popover as well as the DOM (`query-current`, fact `query_current`). It
+asks the page and waits for nothing else, so it is held up only by a page
+whose own script blocks. An older helper could answer from the PREVIOUS
+page, as a silent "0 matches", or from up to 120 ms before; with one (or a
+GUI) the server walks the page itself before each tree query
+(`query_current: false`). `find_text` matches node
 names, which are clamped, so a phrase deep inside a long paragraph is
 `web_read mode:"regex"`'s job.
 

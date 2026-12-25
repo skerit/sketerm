@@ -548,14 +548,14 @@ H.264/AAC) while the distro build enables them.
   `scripts-blocked`), and the state is that document's alone
   (`semnav.State`). A CSP `script-src` is no such case. Detail in "A
   document that may run no scripts".
-- **A tree query must describe the CURRENT document** (capability
-  `query-live`). A navigation does not clear the shadow tree, and a
-  query answered from it whenever `has_tree` held, so `web_query` after
-  a `web_navigate` with no snapshot read the PREVIOUS page and a late
-  render was never folded without an observer: both came back as a
-  plain "0 matches". `semlayer.treeCurrent` (a tree, an observer, and
-  the tree's `doc_token` equal to the context's) now gates the answer;
-  anything else solicits one walk and arms the observer.
+- **A tree query answers for the page AS IT IS** (capabilities
+  `query-live`, `query-current`). Each asks the page first, with the
+  number of the last walk folded: it says that walk still holds or sends
+  a new one. Never answer one from the shadow tree alone: a navigation
+  does not clear it, the observer's walk trails a mutation by 120 ms, and
+  a field's value, a shadow root or a popover change without one. What
+  semantic.js takes for a change is in "A query answers for the page as
+  it is".
 - **Page reading is one query kind, `page` (capability `page-read`).**
   `pageRead` in semantic.js answers scoped text (the reader's own
   markdown walk, with `dropChrome` skipping navigation/banner/
@@ -658,6 +658,7 @@ put new detail there rather than here.
 - ERR_NETWORK_CHANGED: retried once, reported as a retry (capability "load-retry")
 - Response-body capture (0x8B-0x8F, capability "capture")
 - Eval result size: the cut must be visible
+- A query answers for the page as it is (capability "query-current")
 - Half of a surrogate pair in a page's strings (capability "lone-surrogates")
 - A document that may run no scripts (capability "scripts-blocked")
 - Pushed per-view stream (0xF8 block, capabilities "web-stream" + "stream-audio")

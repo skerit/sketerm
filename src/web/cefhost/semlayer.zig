@@ -491,11 +491,8 @@ pub fn semSnapshot(self: *Host, req: proto.SemSnapshotReq) !void {
         "{{\"op\":\"snapshot\",\"req\":{d},\"detail\":{d}}}",
         .{ rid, req.detail },
     ) catch return;
+    armObserver(self, v);
     self.sendScript(v, cmd);
-    if (!v.sem_observing) {
-        v.sem_observing = true;
-        self.sendScript(v, "{\"op\":\"observe\",\"on\":true}");
-    }
 }
 
 /// Dispatch one request-id envelope through the existing semantic
@@ -699,20 +696,20 @@ fn postPageError(self: *Host, v: *View, msg: []const u8) void {
     self.post(proto.SemQueryResult{ .view = v.id, .payload = .{ .s = out.written() } });
 }
 
-/// The live tree describes the CURRENT document and an observer keeps
-/// it there. Anything else (no walk yet, a navigation since the last
-/// one, no observer to fold a late render) and a tree query must walk
-/// first, or it answers "0 matches" about a page that is not there.
+/// The live tree describes the CURRENT document and an observer watches it.
+/// Whether the page has changed since the walk is the page's to say (op
+/// `current`); anything else (no walk yet, a navigation since the last one)
+/// needs a walk in any case, or a query answers "0 matches" about a page
+/// that is not there.
 pub fn treeCurrent(v: *const View) bool {
     return v.sem.has_tree and v.sem_observing and v.sem_context_doc != 0 and v.sem.doc_token == v.sem_context_doc;
 }
 
-/// Tree queries are answered from the shadow tree, never by a walk of
-/// their own: a spot-check must not cost a traversal while an observer
-/// keeps the tree live. When none does (`treeCurrent`), the query
-/// solicits ONE walk, answers from it and arms the observer. `visible`
-/// (link hints) always walks, because a scroll moves every box without
-/// a mutation; `review` and `page` read the DOM in the page.
+/// Tree queries are answered from the shadow tree, once the page has said
+/// that nothing changed since the walk it came from (op `current`, one
+/// message each way); otherwise the page walks and the answer comes from
+/// that. `visible` (link hints) always walks, because a scroll moves every
+/// box without a mutation; `review` and `page` read the DOM in the page.
 pub fn semQuery(self: *Host, req: proto.SemQueryReq) !void {
     const v = self.find(req.view) orelse return;
     if (v.discarded) {
@@ -756,30 +753,23 @@ pub fn semQuery(self: *Host, req: proto.SemQueryReq) !void {
         self.sendScript(v, cmd);
         return;
     }
-    if (!treeCurrent(v)) {
-        // No walk of THIS document is being kept live (its first
-        // snapshot was skipped, a navigation replaced the walked one,
-        // or nothing observes it): solicit one walk, answer from it,
-        // and keep the tree live from here on.
-        v.sem_want_observer = true;
-        if (!v.sem_observing) {
-            v.sem_observing = true;
-            self.sendScript(v, "{\"op\":\"observe\",\"on\":true}");
-        }
-        const arg = try self.gpa.dupe(u8, req.arg);
-        errdefer self.gpa.free(arg);
-        const rid = try self.pushPending(v, .{ .req = nextReq(v), .kind = .query, .mode = req.kind, .rearm = v.sem_nav.loading, .arg = arg });
-        if (v.sem_nav.loading) return;
-        var buf: [96]u8 = undefined;
-        const cmd = std.fmt.bufPrint(
-            &buf,
-            "{{\"op\":\"snapshot\",\"req\":{d},\"detail\":{d}}}",
-            .{ rid, v.sem_detail },
-        ) catch return;
-        self.sendScript(v, cmd);
-        return;
-    }
-    const text = v.sem.query(req.kind, req.arg) catch return;
+    v.sem_want_observer = true;
+    armObserver(self, v);
+    const arg = try self.gpa.dupe(u8, req.arg);
+    errdefer self.gpa.free(arg);
+    const rid = try self.pushPending(v, .{ .req = nextReq(v), .kind = .query, .mode = req.kind, .rearm = v.sem_nav.loading, .arg = arg });
+    var buf: [112]u8 = undefined;
+    const cmd = std.fmt.bufPrint(
+        &buf,
+        "{{\"op\":\"current\",\"req\":{d},\"detail\":{d},\"walk\":{d}}}",
+        .{ rid, v.sem_detail, if (treeCurrent(v)) v.sem.walk else 0 },
+    ) catch return;
+    self.sendScript(v, cmd);
+}
+
+/// Answer a tree query from the live tree, which the page just confirmed or walked.
+fn answerQuery(self: *Host, v: *View, p: *const Pending) void {
+    const text = v.sem.query(p.mode, p.arg) catch return;
     defer self.gpa.free(text);
     self.post(proto.SemQueryResult{ .view = v.id, .payload = .{ .s = text } });
 }
@@ -896,11 +886,16 @@ pub fn semReadIds(self: *Host, req: proto.SemReadIds) !void {
     if (v.sem_nav.loading) return;
     var buf: [72]u8 = undefined;
     const cmd = std.fmt.bufPrint(&buf, "{{\"op\":\"read\",\"req\":{d},\"ids\":true}}", .{rid}) catch return;
+    armObserver(self, v);
     self.sendScript(v, cmd);
-    if (!v.sem_observing) {
-        v.sem_observing = true;
-        self.sendScript(v, "{\"op\":\"observe\",\"on\":true}");
-    }
+}
+
+/// Have the page watch its document from here on. Sent BEFORE the walk it is
+/// to keep current, or a change between the two is never told.
+fn armObserver(self: *Host, v: *View) void {
+    if (v.sem_observing) return;
+    v.sem_observing = true;
+    self.sendScript(v, "{\"op\":\"observe\",\"on\":true}");
 }
 
 /// Re-arm a fresh document: a navigation builds a new V8 context,
@@ -1014,7 +1009,9 @@ pub fn onScriptMessage(self: *Host, v: *View, json: []const u8) void {
     self.active_sem_request = p.client_request;
     defer self.active_sem_request = old_request;
 
-    if (std.mem.eql(u8, op, "rect")) {
+    if (std.mem.eql(u8, op, "current")) {
+        if (p.kind == .query) answerQuery(self, v, &p);
+    } else if (std.mem.eql(u8, op, "rect")) {
         self.onRect(v, &p, json);
     } else if (std.mem.eql(u8, op, "optrect")) {
         self.onOptionRect(v, &p, json);
@@ -1169,12 +1166,7 @@ pub fn onTree(self: *Host, v: *View, rid: u32, json: []const u8) void {
         return;
     }
 
-    if (p.kind == .query) {
-        const text = v.sem.query(p.mode, p.arg) catch return;
-        defer self.gpa.free(text);
-        self.post(proto.SemQueryResult{ .view = v.id, .payload = .{ .s = text } });
-        return;
-    }
+    if (p.kind == .query) return answerQuery(self, v, &p);
 
     if (p.kind == .hints) {
         // Link hints: the walk just folded, so the live tree's rects
