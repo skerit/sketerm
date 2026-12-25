@@ -1,36 +1,58 @@
-//! FUSE-mount end-to-end smoke (headless): a real broker forked by the
-//! rig (`muxrig.forkBroker`, before any thread) + fsmount serve thread
-//! + libc file ops through the kernel on the mountpoint.
-//! `zig build smoke-fuse`. SKIPs (exit 0) when fusermount3 or
-//! /dev/fuse is unavailable (containers, CI).
+//! FUSE-mount end-to-end smoke (headless): a real broker, the mount helper
+//! and the programs that use the mount, each a process of its own, forked
+//! by a rig that never starts a thread. `zig build smoke-fuse`. SKIPs
+//! (exit 0) when fusermount3 or /dev/fuse is unavailable (containers, CI).
+//!
+//! After the ordinary file operations come the outages (`fsmount/outage.zig`):
+//! daemons that hand over, are killed, fall silent or stay away under programs
+//! that read and write, and single answers lost at a relay. What the programs
+//! were told is then compared with the files byte by byte.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("c.zig").c;
 const lifetime = @import("util/lifetime.zig");
+const platform = @import("util/platform.zig");
 const muxrig = @import("smoke/muxrig.zig");
+const cutrelay = @import("smoke/cutrelay.zig");
+const patience = @import("smoke/patience.zig");
 const client_mod = @import("mux/client.zig");
-const fsdrive = @import("ipc/fsdrive.zig");
 const fsmount = @import("fsmount.zig");
+const desk = @import("fsmount/desk.zig");
+const outage = @import("fsmount/outage.zig");
 const pathz = @import("util/pathz.zig");
+const nowMs = @import("util/clock.zig").nowMs;
+
+const RIG = "smoke-fuse";
+/// Read-only, past the page cache: every read asks the mount.
+const DIRECT: c_int = @bitCast(std.posix.O{ .DIRECT = true, .CLOEXEC = true });
+const WAIT_MS = patience.wait(10_000);
+
+/// Where the mount is, so that a failed rig takes it down: whoever deletes the folder later must not find files behind it.
+var g_mnt: ?[:0]const u8 = null;
 
 fn fail(comptime msg: []const u8) noreturn {
-    std.debug.print("smoke-fuse: FAIL: " ++ msg ++ "\n", .{});
+    std.debug.print(RIG ++ ": FAIL: " ++ msg ++ " (errno {d})\n", .{platform.currentErrno()});
+    if (g_mnt) |mnt| fsmount.unmount(mnt.ptr);
     std.process.exit(1);
 }
 
-fn serveMain(allocator: std.mem.Allocator, fs: *fsdrive.Fs, root: []const u8, fuse_fd: c_int) void {
-    fsmount.serve(allocator, fs, root, fuse_fd) catch |err| {
-        std.debug.print("smoke-fuse: serve error: {s}\n", .{@errorName(err)});
-    };
+fn stage(comptime name: []const u8) void {
+    std.debug.print(RIG ++ ": stage " ++ name ++ "\n", .{});
 }
 
-fn mkTmp(buf: *[64]u8, comptime tag: []const u8) []const u8 {
-    const tmpl = "/tmp/sketerm-smoke-fuse-" ++ tag ++ "-XXXXXX";
-    @memcpy(buf[0..tmpl.len], tmpl);
-    buf[tmpl.len] = 0;
-    const p = c.mkdtemp(@ptrCast(buf)) orelse fail("mkdtemp");
-    return std.mem.span(@as([*:0]u8, @ptrCast(p)));
+/// A path as C takes it, in one of a few buffers that take turns.
+fn at(dir: []const u8, name: []const u8) [:0]const u8 {
+    const Ring = struct {
+        var bufs: [8][512:0]u8 = undefined;
+        var next: usize = 0;
+    };
+    Ring.next = (Ring.next + 1) % Ring.bufs.len;
+    return std.fmt.bufPrintSentinel(&Ring.bufs[Ring.next], "{s}/{s}", .{ dir, name }, 0) catch fail("path too long");
+}
+
+fn errno() c_int {
+    return platform.currentErrno();
 }
 
 fn writeFile(dir: []const u8, name: []const u8, content: []const u8) void {
@@ -79,66 +101,717 @@ fn haveFuse() bool {
     return c.WIFEXITED(st) and c.WEXITSTATUS(st) == 0;
 }
 
-fn sigNoop(_: c_int) callconv(.c) void {}
+// ── the processes ───────────────────────────────────────────────
 
-pub fn main() u8 {
-    // Teardown races (daemon gone before the last conn writes) must
-    // surface as EPIPE, not kill the smoke. Same idiom as mux_main.
-    _ = c.signal(c.SIGPIPE, &sigNoop);
-    if (!haveFuse()) {
-        std.debug.print("smoke-fuse: SKIP (no fusermount3 / /dev/fuse)\n", .{});
-        return 0;
-    }
-    var gpa_state: std.heap.DebugAllocator(.{ .safety = true }) = .{};
-    defer if (gpa_state.deinit() == .leak) {
-        std.debug.print("smoke-fuse: FAIL — leaked memory\n", .{});
-        std.process.exit(1);
-    };
-    const allocator = gpa_state.allocator();
+const Rig = struct {
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    sock: []const u8,
+    src: []const u8,
+    mnt: [:0]const u8,
+    broker: c.pid_t = -1,
+    helper: c.pid_t = -1,
 
-    // Daemon + source tree.
-    var path_buf: [128]u8 = undefined;
-    const sock = std.fmt.bufPrint(&path_buf, "/tmp/sketerm-smoke-fuse-{d}/mux.sock", .{c.getpid()}) catch unreachable;
-    if (!lifetime.arm()) fail("lifetime fence");
-    const bpid = muxrig.forkBroker("smoke-fuse", sock);
-
-    var sbuf: [64]u8 = undefined;
-    const src = mkTmp(&sbuf, "src");
-    defer pathz.removeTree(src);
-    var mbuf: [64]u8 = undefined;
-    const mnt = mkTmp(&mbuf, "mnt");
-    defer pathz.removeTree(mnt);
-    writeFile(src, "hello.txt", "content over fuse\n");
-    {
-        var z: [4096]u8 = undefined;
-        var pb: [4096]u8 = undefined;
-        const sub = std.fmt.bufPrint(&pb, "{s}/subdir", .{src}) catch unreachable;
-        _ = c.mkdir(pathz.pathZ(&z, sub) catch unreachable, 0o755);
-        writeFile(sub, "nested.txt", "deep\n");
-    }
-    // A file bigger than one FUSE read for the ranged-read path.
-    {
-        var big: [256 * 1024]u8 = undefined;
-        for (&big, 0..) |*b, i| b.* = @truncate(i *% 7 +% 3);
-        writeFile(src, "big.bin", &big);
+    fn startBroker(self: *Rig) void {
+        self.broker = muxrig.forkBroker(RIG, self.sock);
     }
 
-    var conn = client_mod.Conn.connectProbed(allocator, sock) catch fail("connect");
-    _ = &conn;
-    var fs = fsdrive.Fs.initConn(allocator, conn);
-    defer fs.deinit();
+    fn killBroker(self: *Rig) void {
+        _ = c.kill(self.broker, c.SIGKILL);
+        var status: c_int = 0;
+        _ = c.waitpid(self.broker, &status, 0);
+    }
 
-    var mnt_z: [4096:0]u8 = undefined;
-    const mp = std.fmt.bufPrintSentinel(&mnt_z, "{s}", .{mnt}, 0) catch unreachable;
-    const fuse_fd = fsmount.openFuseFd(mp.ptr) catch {
+    /// The upgrade of a running daemon, as a newer client asks for it.
+    fn retireBroker(self: *Rig) void {
+        var conn = client_mod.Conn.connectProbed(self.allocator, self.sock) catch fail("connect for the handover");
+        defer conn.deinit();
+        conn.sendJson(.quit_idle, .{ .handover = true, .version = "999.0.0", .build_time = @as(i64, 1) }) catch fail("ask for the handover");
+        const reply = conn.recvExpectFor(&.{.ok}, WAIT_MS) catch fail("no answer to the handover");
+        defer reply.deinit(self.allocator);
+        if (std.mem.indexOf(u8, reply.payload, "\"ok\":true") == null) fail("the daemon refused to hand over");
+        muxrig.waitBroker(RIG, self.broker, WAIT_MS);
+    }
+
+    fn stopBroker(self: *Rig) void {
+        var conn = client_mod.Conn.connect(self.allocator, self.sock) catch fail("shutdown connect");
+        defer conn.deinit();
+        conn.sendFrame(.shutdown, "") catch fail("shutdown send");
+        muxrig.waitBroker(RIG, self.broker, WAIT_MS);
+    }
+
+    /// Mount over `sock`. @return false when this machine does not let us.
+    fn mount(self: *Rig, sock: []const u8, limits: outage.Limits) bool {
+        self.helper = c.fork();
+        if (self.helper < 0) fail("fork the mount helper");
+        if (self.helper == 0) c._exit(helperMain(sock, self.src, self.mnt, limits));
+        const until = nowMs() + WAIT_MS;
+        while (!isMounted(self.mnt)) {
+            var status: c_int = 0;
+            if (c.waitpid(self.helper, &status, c.WNOHANG) == self.helper) {
+                if (exited(status, NO_MOUNT)) return false;
+                fail("the mount helper ended at once");
+            }
+            if (nowMs() > until) fail("the mount never came up");
+            _ = c.usleep(2_000);
+        }
+        return true;
+    }
+
+    /// The helper ends by itself once the mount is gone.
+    fn unmount(self: *Rig) void {
+        fsmount.unmount(self.mnt.ptr);
+        if (isMounted(self.mnt)) fail("the mount is still there after the unmount");
+        self.awaitHelper(0);
+    }
+
+    fn awaitHelper(self: *Rig, code: u8) void {
+        const status = awaitExit(self.helper, "the mount helper did not end");
+        if (!exited(status, code)) {
+            std.debug.print(RIG ++ ": helper status {x}\n", .{status});
+            fail("the mount helper ended badly (a leak, or an error above)");
+        }
+    }
+
+    fn state(self: *Rig, buf: []u8) []const u8 {
+        const n = platform.lgetxattr(self.mnt.ptr, desk.connection_xattr, buf);
+        if (n <= 0) fail("the mount does not say whether it is connected");
+        return buf[0..@intCast(n)];
+    }
+
+    fn awaitState(self: *Rig, want: []const u8) void {
+        const until = nowMs() + WAIT_MS;
+        var buf: [64]u8 = undefined;
+        while (!std.mem.startsWith(u8, self.state(&buf), want)) {
+            if (nowMs() > until) fail("the mount never came to the expected state");
+            _ = c.usleep(2_000);
+        }
+    }
+};
+
+const NO_MOUNT: u8 = 77;
+const GAVE_UP: u8 = 9;
+
+fn helperMain(sock: []const u8, src: []const u8, mnt: [:0]const u8, limits: outage.Limits) u8 {
+    lifetime.dropWriteEnd();
+    platform.dieWithParent();
+    var gpa: std.heap.DebugAllocator(.{ .safety = true }) = .{};
+    const a = gpa.allocator();
+    var host_buf: [256]u8 = undefined;
+    const dialer: fsmount.Dialer = .{ .host = std.fmt.bufPrint(&host_buf, "sock:{s}", .{sock}) catch return 1 };
+    var conn = dialer.dial(a, false) catch return 1;
+    const fd = fsmount.openFuseFd(mnt.ptr) catch {
         // Sandboxes may deny the mount syscall even with the binary
         // present — that is an environment SKIP, not a code failure.
-        std.debug.print("smoke-fuse: SKIP (fusermount3 present but mount denied)\n", .{});
-        return 0;
+        conn.deinit();
+        return NO_MOUNT;
     };
-    defer _ = c.close(fuse_fd);
-    const sth = std.Thread.spawn(.{}, serveMain, .{ allocator, &fs, src, fuse_fd }) catch fail("serve thread");
+    const end = fsmount.serve(a, conn, fd, .{
+        .dialer = dialer,
+        .root = src,
+        .namespace = src,
+        .point = mnt,
+        .limits = limits,
+    }) catch |err| {
+        std.debug.print(RIG ++ ": the helper ends: {s}\n", .{@errorName(err)});
+        if (err != error.GaveUp) return 1;
+        fsmount.unmount(mnt.ptr);
+        _ = c.close(fd);
+        return if (gpa.deinit() == .leak) 1 else GAVE_UP;
+    };
+    _ = c.close(fd);
+    if (end == .abandoned) return 0;
+    return if (gpa.deinit() == .leak) 1 else 0;
+}
 
+fn exited(status: c_int, code: u8) bool {
+    return c.WIFEXITED(status) and c.WEXITSTATUS(status) == code;
+}
+
+fn awaitExit(pid: c.pid_t, comptime late: []const u8) c_int {
+    const until = nowMs() + WAIT_MS;
+    var status: c_int = 0;
+    while (c.waitpid(pid, &status, c.WNOHANG) != pid) {
+        if (nowMs() > until) fail(late);
+        _ = c.usleep(1_000);
+    }
+    return status;
+}
+
+fn isMounted(point: []const u8) bool {
+    var buf: [64 * 1024]u8 = undefined;
+    const f = c.fopen("/proc/self/mounts", "re") orelse fail("read the mounts");
+    defer _ = c.fclose(f);
+    const n = c.fread(&buf, 1, buf.len, f);
+    var want: [256]u8 = undefined;
+    return std.mem.indexOf(u8, buf[0..n], std.fmt.bufPrint(&want, " {s} ", .{point}) catch unreachable) != null;
+}
+
+// ── the programs ────────────────────────────────────────────────
+
+/// What the programs tell the rig, in memory they share.
+const Board = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    done: [4]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Refused calls, each of which the program made good itself.
+    refused: std.atomic.Value(u32) = .init(0),
+
+    fn tick(self: *Board, who: usize) void {
+        _ = self.done[who].fetchAdd(1, .acq_rel);
+    }
+
+    /// Every program gets something done from now on.
+    fn awaitProgress(self: *Board, programs: usize) void {
+        const until = nowMs() + WAIT_MS;
+        for (self.done[0..programs]) |*count| {
+            const from = count.load(.acquire);
+            while (count.load(.acquire) < from + 5) {
+                if (nowMs() > until) fail("a program does not get on with its work");
+                _ = c.usleep(1_000);
+            }
+        }
+    }
+};
+
+fn program(comptime run: anytype, args: anytype) c.pid_t {
+    const pid = c.fork();
+    if (pid < 0) fail("fork a program");
+    if (pid == 0) {
+        lifetime.dropWriteEnd();
+        platform.dieWithParent();
+        c._exit(@call(.auto, run, args));
+    }
+    return pid;
+}
+
+/// A program's own failure: which step, and what it was told.
+fn trouble(comptime what: []const u8) u8 {
+    std.debug.print(RIG ++ ": a program failed: " ++ what ++ " (errno {d})\n", .{errno()});
+    return 1;
+}
+
+const LINE = 512;
+
+fn lineOf(buf: *[LINE]u8, n: u64) void {
+    @memset(buf, @truncate('a' + n % 26));
+    _ = std.fmt.bufPrint(buf, "{d:0>10} ", .{n}) catch unreachable;
+    buf[LINE - 1] = '\n';
+}
+
+/// Appends numbered lines: one that is missing, doubled or torn shows.
+fn logProgram(mnt: []const u8, board: *Board) u8 {
+    const fd = c.open(at(mnt, "log").ptr, c.O_WRONLY | c.O_CREAT | c.O_APPEND | c.O_CLOEXEC, @as(c_uint, 0o644));
+    if (fd < 0) return trouble("open the log");
+    var n: u64 = 0;
+    while (!board.stop.load(.acquire)) : (n += 1) {
+        var line: [LINE]u8 = undefined;
+        lineOf(&line, n);
+        if (c.write(fd, &line, LINE) != LINE) return trouble("append to the log");
+        if (n % 64 == 63 and c.fsync(fd) != 0) return trouble("fsync the log");
+        board.tick(0);
+    }
+    return if (c.close(fd) == 0) 0 else trouble("close the log");
+}
+
+fn checkLog(r: *Rig, lines: u64) void {
+    const got = readFileAlloc(r.allocator, at(r.src, "log")) orelse fail("read the log");
+    defer r.allocator.free(got);
+    if (got.len != lines * LINE) fail("the log has not as many lines as were written");
+    for (0..lines) |n| {
+        var line: [LINE]u8 = undefined;
+        lineOf(&line, n);
+        if (!std.mem.eql(u8, got[n * LINE ..][0..LINE], &line)) fail("a line of the log is wrong");
+    }
+}
+
+const BLOCK = 128 * 1024;
+const BLOCKS = 16;
+
+fn blockByte(round: u64, i: usize) u8 {
+    return @truncate(round *% 31 +% i *% 7 +% (i >> 8));
+}
+
+/// Overwrites a ring of blocks. One it was refused it writes again, as any program may.
+fn ringProgram(mnt: []const u8, board: *Board) u8 {
+    var fd = c.open(at(mnt, "ring").ptr, c.O_WRONLY | c.O_CREAT | c.O_CLOEXEC, @as(c_uint, 0o644));
+    if (fd < 0) return trouble("open the ring");
+    var block: [BLOCK]u8 = undefined;
+    var round: u64 = 0;
+    while (!board.stop.load(.acquire)) {
+        for (&block, 0..) |*b, i| b.* = blockByte(round, i);
+        if (c.pwrite(fd, &block, BLOCK, @intCast((round % BLOCKS) * BLOCK)) == BLOCK) {
+            round += 1;
+            board.tick(1);
+            continue;
+        }
+        if (errno() != c.EIO) return trouble("write to the ring");
+        _ = board.refused.fetchAdd(1, .monotonic);
+        _ = c.close(fd);
+        fd = c.open(at(mnt, "ring").ptr, c.O_WRONLY | c.O_CLOEXEC);
+        if (fd < 0) return trouble("open the ring again");
+    }
+    return if (c.close(fd) == 0) 0 else trouble("close the ring");
+}
+
+fn checkRing(r: *Rig, rounds: u64) void {
+    const got = readFileAlloc(r.allocator, at(r.src, "ring")) orelse fail("read the ring");
+    defer r.allocator.free(got);
+    if (got.len != @as(u64, @min(rounds, BLOCKS)) * BLOCK) fail("the ring has a wrong length");
+    var round = rounds - @min(rounds, BLOCKS);
+    while (round < rounds) : (round += 1) {
+        for (got[(round % BLOCKS) * BLOCK ..][0..BLOCK], 0..) |b, i| {
+            if (b != blockByte(round, i)) fail("a block of the ring is wrong");
+        }
+    }
+}
+
+/// Reads one file through one descriptor, past the page cache.
+fn readProgram(mnt: []const u8, board: *Board) u8 {
+    const fd = c.open(at(mnt, "in.bin").ptr, DIRECT);
+    if (fd < 0) return trouble("open the input");
+    var block: [BLOCK]u8 align(4096) = undefined;
+    var n: usize = 0;
+    while (!board.stop.load(.acquire)) : (n += 1) {
+        const k = n % BLOCKS;
+        if (c.pread(fd, &block, BLOCK, @intCast(k * BLOCK)) != BLOCK) return trouble("read the input");
+        for (block, 0..) |b, i| if (b != blockByte(k, i)) return trouble("the input is not what was read");
+        board.tick(2);
+    }
+    return if (c.close(fd) == 0) 0 else trouble("close the input");
+}
+
+/// Saves as an editor does: a new file, written, synced and renamed over the old one, which is read back.
+fn saveProgram(mnt: []const u8, board: *Board) u8 {
+    var n: u32 = 0;
+    while (!board.stop.load(.acquire)) : (n += 1) {
+        var name_buf: [32]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "save.{d}", .{n}) catch unreachable;
+        const fd = c.open(at(mnt, name).ptr, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC, @as(c_uint, 0o600));
+        // A lost answer: the name may be ours or another program's, so the next one is taken.
+        if (fd < 0 and errno() == c.EEXIST) continue;
+        if (fd < 0) return trouble("create the new version");
+        var text: [3000]u8 = undefined;
+        for (&text, 0..) |*b, i| b.* = blockByte(n, i);
+        if (c.write(fd, &text, text.len) != text.len) return trouble("write the new version");
+        if (c.fsync(fd) != 0 or c.close(fd) != 0) return trouble("sync the new version");
+        if (c.rename(at(mnt, name).ptr, at(mnt, "saved").ptr) != 0) return trouble("rename the new version");
+        const back = c.open(at(mnt, "saved").ptr, c.O_RDONLY | c.O_CLOEXEC);
+        var got: [3001]u8 = undefined;
+        if (back < 0 or c.read(back, &got, got.len) != text.len) return trouble("read the saved file");
+        _ = c.close(back);
+        if (!std.mem.eql(u8, got[0..text.len], &text)) return trouble("the saved file is not the last version");
+        if (c.mkdir(at(mnt, "folder").ptr, 0o755) != 0 and errno() != c.EEXIST) return trouble("mkdir");
+        if (c.symlink("saved", at(mnt, "folder/link").ptr) != 0) return trouble("symlink");
+        if (c.unlink(at(mnt, "folder/link").ptr) != 0) return trouble("unlink");
+        if (c.rmdir(at(mnt, "folder").ptr) != 0) return trouble("rmdir");
+        board.tick(3);
+    }
+    return 0;
+}
+
+// ── outages under load ──────────────────────────────────────────
+
+/// Four programs work on, and the daemon goes and comes back three times.
+fn underLoad(r: *Rig, comptime how: enum { handover, kill }) void {
+    for ([_][]const u8{ "log", "ring", "saved" }) |name| _ = c.unlink(at(r.src, name).ptr);
+    const board = cutrelay.shared(Board) orelse fail("shared memory");
+    board.* = .{};
+    const programs = [_]c.pid_t{
+        program(logProgram, .{ r.mnt, board }),
+        program(ringProgram, .{ r.mnt, board }),
+        program(readProgram, .{ r.mnt, board }),
+        program(saveProgram, .{ r.mnt, board }),
+    };
+    for (0..3) |_| {
+        board.awaitProgress(programs.len);
+        if (how == .handover) r.retireBroker() else r.killBroker();
+        r.startBroker();
+    }
+    board.awaitProgress(programs.len);
+    board.stop.store(true, .release);
+    for (programs) |pid| {
+        if (!exited(awaitExit(pid, "a program hangs"), 0)) fail("a program was not served well (above)");
+    }
+    checkLog(r, board.done[0].load(.acquire));
+    checkRing(r, board.done[1].load(.acquire));
+    std.debug.print(RIG ++ ":   {d} lines, {d} blocks, {d} reads, {d} saves, {d} refused\n", .{
+        board.done[0].load(.acquire), board.done[1].load(.acquire), board.done[2].load(.acquire), board.done[3].load(.acquire), board.refused.load(.acquire),
+    });
+    if (how == .handover and board.refused.load(.acquire) != 0) fail("a handover refused a write");
+    _ = c.munmap(board, @sizeOf(Board));
+}
+
+// ── one lost answer at a time ───────────────────────────────────
+
+fn expectFile(r: *Rig, name: []const u8, want: []const u8, comptime what: []const u8) void {
+    const got = readFileAlloc(r.allocator, at(r.src, name)) orelse fail(what);
+    defer r.allocator.free(got);
+    if (!std.mem.eql(u8, got, want)) fail(what);
+}
+
+fn exists(dir: []const u8, name: []const u8) bool {
+    var st: c.struct_stat = undefined;
+    return c.lstat(at(dir, name).ptr, &st) == 0;
+}
+
+/// Every kind of change, its answer lost after it was made, and the request lost before.
+fn lostAnswers(r: *Rig, relay: cutrelay.Relay) void {
+    for ([_]cutrelay.Cut{ .lose_answer, .lose_request }) |cut| {
+        const made = cut == .lose_answer;
+        writeFile(r.src, "text", "one two three\n");
+        const fd = c.open(at(r.mnt, "text").ptr, c.O_RDWR | c.O_CLOEXEC);
+        if (fd < 0) fail("open text");
+        var before = relay.cuts();
+        const cutAt = struct {
+            fn go(rl: cutrelay.Relay, how: cutrelay.Cut, op: []const u8, count: *u32) void {
+                if (rl.cuts() != count.*) fail("the relay cut something else");
+                rl.arm(how, op, false);
+                count.* += 1;
+            }
+        }.go;
+
+        cutAt(relay, cut, "write", &before);
+        if (c.pwrite(fd, "TWO", 3, 4) != 3) fail("overwrite with a lost answer");
+        expectFile(r, "text", "one TWO three\n", "overwrite");
+        cutAt(relay, cut, "write", &before);
+        if (c.pwrite(fd, "four\n", 5, 14) != 5) fail("append with a lost answer");
+        expectFile(r, "text", "one TWO three\nfour\n", "append");
+        cutAt(relay, cut, "truncate", &before);
+        if (c.ftruncate(fd, 8) != 0) fail("truncate with a lost answer");
+        expectFile(r, "text", "one TWO ", "truncate");
+        cutAt(relay, cut, "chmod", &before);
+        if (c.fchmod(fd, 0o600) != 0) fail("chmod with a lost answer");
+        // The descriptor went through four outages and is still the file.
+        cutAt(relay, cut, "fsync", &before);
+        if (c.fsync(fd) != 0) fail("fsync with a lost answer");
+        var got: [16]u8 = undefined;
+        if (c.pread(fd, &got, got.len, 0) != 8 or !std.mem.eql(u8, got[0..8], "one TWO ")) fail("the file after five outages");
+
+        cutAt(relay, cut, "rename", &before);
+        if (c.rename(at(r.mnt, "text").ptr, at(r.mnt, "moved").ptr) != 0) fail("rename with a lost answer");
+        if (exists(r.src, "text")) fail("the old name is still there");
+        expectFile(r, "moved", "one TWO ", "rename");
+        // A renamed file stays open under its new name, over one more outage.
+        cutAt(relay, cut, "write", &before);
+        if (c.pwrite(fd, "ONE", 3, 0) != 3) fail("write after the rename");
+        expectFile(r, "moved", "ONE TWO ", "write after the rename");
+        if (c.close(fd) != 0) fail("close after all that");
+        cutAt(relay, cut, "unlink", &before);
+        if (c.unlink(at(r.mnt, "moved").ptr) != 0) fail("unlink with a lost answer");
+        if (exists(r.src, "moved")) fail("the deleted file is still there");
+
+        cutAt(relay, cut, "symlink", &before);
+        if (c.symlink("me@here.12", at(r.mnt, "lock").ptr) != 0) fail("symlink with a lost answer");
+        if (c.unlink(at(r.mnt, "lock").ptr) != 0) fail("unlink the symlink");
+        // Who made a folder or an exclusive file cannot be told afterwards, so it counts as another's.
+        cutAt(relay, cut, "mkdir", &before);
+        const folder = c.mkdir(at(r.mnt, "new").ptr, 0o755);
+        if (if (made) folder == 0 or errno() != c.EEXIST else folder != 0) fail("mkdir with a lost answer");
+        cutAt(relay, cut, "rmdir", &before);
+        if (c.rmdir(at(r.mnt, "new").ptr) != 0 or exists(r.src, "new")) fail("rmdir with a lost answer");
+        cutAt(relay, cut, "write", &before);
+        const alone = c.open(at(r.mnt, "alone").ptr, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC, @as(c_uint, 0o600));
+        if (if (made) alone >= 0 or errno() != c.EEXIST else alone < 0) fail("exclusive create with a lost answer");
+        if (alone >= 0) _ = c.close(alone);
+        cutAt(relay, cut, "write", &before);
+        const plain = c.open(at(r.mnt, "plain").ptr, c.O_WRONLY | c.O_CREAT | c.O_CLOEXEC, @as(c_uint, 0o600));
+        if (plain < 0 or c.write(plain, "x", 1) != 1 or c.close(plain) != 0) fail("create with a lost answer");
+        expectFile(r, "plain", "x", "create");
+        if (relay.cuts() != before) fail("a cut did not happen");
+        for ([_][]const u8{ "alone", "plain" }) |name| if (c.unlink(at(r.mnt, name).ptr) != 0) fail("tidy up");
+    }
+}
+
+fn oneWrite(path: [:0]const u8, flags: c_int, text: []const u8, off: c.off_t) u8 {
+    const fd = c.open(path.ptr, flags | c.O_CLOEXEC, @as(c_uint, 0o600));
+    if (fd < 0) return @intCast(errno());
+    if (c.pwrite(fd, text.ptr, text.len, off) != @as(isize, @intCast(text.len))) return @intCast(errno());
+    return if (c.close(fd) == 0) 0 else @intCast(errno());
+}
+
+fn awaitCut(relay: cutrelay.Relay, before: u32) void {
+    const until = nowMs() + WAIT_MS;
+    while (relay.cuts() == before) {
+        if (nowMs() > until) fail("the request never came to the relay");
+        _ = c.usleep(500);
+    }
+}
+
+/// While the connection is away somebody else changes the files.
+fn meanwhile(r: *Rig, relay: cutrelay.Relay) void {
+    // A write whose answer is lost, on a file that is another one now.
+    writeFile(r.src, "shared", "their old text\n");
+    var before = relay.cuts();
+    relay.arm(.lose_request, "write", true);
+    const writer = program(oneWrite, .{ at(r.mnt, "shared"), c.O_WRONLY, "ours", 0 });
+    awaitCut(relay, before);
+    writeFile(r.src, "shared.new", "their new text\n");
+    if (c.rename(at(r.src, "shared.new").ptr, at(r.src, "shared").ptr) != 0) fail("replace shared");
+    relay.open();
+    if (!exited(awaitExit(writer, "the writer hangs"), c.EIO)) fail("a write to a replaced file was not refused");
+    expectFile(r, "shared", "their new text\n", "the other program's file");
+
+    // Two open files: one is replaced, the other is not.
+    writeFile(r.src, "kept", "kept text\n");
+    const flags = DIRECT;
+    const replaced = c.open(at(r.mnt, "shared").ptr, flags);
+    const kept = c.open(at(r.mnt, "kept").ptr, flags);
+    if (replaced < 0 or kept < 0) fail("open the two files");
+    before = relay.cuts();
+    relay.arm(.lose_request, "statfs", true);
+    const asker = program(oneStatfs, .{r.mnt});
+    awaitCut(relay, before);
+    writeFile(r.src, "shared.new", "their third text\n");
+    if (c.rename(at(r.src, "shared.new").ptr, at(r.src, "shared").ptr) != 0) fail("replace shared again");
+    relay.open();
+    var buf: [64]u8 align(4096) = undefined;
+    if (c.pread(kept, &buf, buf.len, 0) != 10 or !std.mem.eql(u8, buf[0..10], "kept text\n")) fail("the untouched file");
+    if (c.pread(replaced, &buf, buf.len, 0) != -1 or errno() != c.EIO) fail("a replaced file was read through an old descriptor");
+    _ = c.close(kept);
+    _ = c.close(replaced);
+    const again = readFileAlloc(r.allocator, at(r.mnt, "shared")) orelse fail("open the replaced file again");
+    defer r.allocator.free(again);
+    if (!std.mem.eql(u8, again, "their third text\n")) fail("the replaced file, opened again");
+    if (!exited(awaitExit(asker, "statfs hangs"), 0)) fail("statfs over an outage");
+
+    // A new file that another program was faster to write.
+    before = relay.cuts();
+    relay.arm(.lose_request, "write", true);
+    const maker = program(oneWrite, .{ at(r.mnt, "both"), c.O_WRONLY | c.O_CREAT, "ours", 0 });
+    awaitCut(relay, before);
+    writeFile(r.src, "both", "theirs\n");
+    relay.open();
+    if (!exited(awaitExit(maker, "the maker hangs"), c.EIO)) fail("a create over another program's file was not refused");
+    expectFile(r, "both", "theirs\n", "the file of the faster program");
+}
+
+fn oneStatfs(mnt: [:0]const u8) u8 {
+    var st: c.struct_statvfs = undefined;
+    return if (c.statvfs(mnt.ptr, &st) == 0) 0 else @intCast(errno());
+}
+
+// ── a daemon that is away ───────────────────────────────────────
+
+var g_signals: c_int = 0;
+
+fn countSignal(_: c_int) callconv(.c) void {
+    g_signals += 1;
+}
+
+/// Waits in a read; @return 0 when a signal broke it off, the errno of the read otherwise.
+fn waitingRead(path: [:0]const u8, ready: *std.atomic.Value(bool)) u8 {
+    // No SA_RESTART, as a program that wants to stop on Ctrl+C sets it up.
+    var sa = std.mem.zeroes(c.struct_sigaction);
+    platform.setSigHandler(&sa, &countSignal);
+    _ = c.sigaction(c.SIGINT, &sa, null);
+    _ = c.sigaction(c.SIGWINCH, &sa, null);
+    const fd = c.open(path.ptr, DIRECT);
+    if (fd < 0) return 200;
+    ready.store(true, .release);
+    var buf: [4096]u8 align(4096) = undefined;
+    // From memory only as long as the connection is there.
+    while (true) {
+        if (c.pread(fd, &buf, buf.len, 0) >= 0) continue;
+        const err = errno();
+        return if (err == c.EINTR and g_signals > 0) 0 else @intCast(err);
+    }
+}
+
+fn startReader(r: *Rig, ready: *std.atomic.Value(bool)) c.pid_t {
+    ready.store(false, .release);
+    const pid = program(waitingRead, .{ at(r.mnt, "in.bin"), ready });
+    awaitFlag(ready, "a reader never started");
+    return pid;
+}
+
+fn isRunning(pid: c.pid_t) bool {
+    var status: c_int = 0;
+    return c.waitpid(pid, &status, c.WNOHANG) == 0;
+}
+
+/// The process sleeps in the kernel, in the call that waits for the mount.
+fn awaitBlocked(pid: c.pid_t) void {
+    var path_buf: [64:0]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/wchan", .{pid}, 0) catch unreachable;
+    const until = nowMs() + WAIT_MS;
+    while (nowMs() < until) {
+        var buf: [128]u8 = undefined;
+        const where = platform.readFileStart(path, &buf) orelse "";
+        if (std.mem.indexOf(u8, where, "request_wait") != null or std.mem.indexOf(u8, where, "fuse") != null) return;
+        _ = c.usleep(1_000);
+    }
+    fail("a program does not wait for the mount");
+}
+
+fn away(r: *Rig) void {
+    const ready = cutrelay.shared(std.atomic.Value(bool)) orelse fail("shared memory");
+    // Programs wait long here: what ends their wait is a signal or the unmount.
+    if (!r.mount(r.sock, .{ .question_ms = 300, .work_ms = 600_000 })) fail("mount again");
+    var before: c.struct_statvfs = undefined;
+    if (c.statvfs(r.mnt.ptr, &before) != 0) fail("statfs");
+    var readers: [4]c.pid_t = undefined;
+    for (&readers) |*pid| pid.* = startReader(r, ready);
+    r.killBroker();
+    r.awaitState("connecting");
+    for (readers) |pid| awaitBlocked(pid);
+
+    stage("away: the desktop is not kept waiting");
+    const from = nowMs();
+    var after: c.struct_statvfs = undefined;
+    var st: c.struct_stat = undefined;
+    if (c.statvfs(r.mnt.ptr, &after) != 0 or after.f_blocks != before.f_blocks) fail("the free space is not remembered");
+    if (c.stat(r.mnt.ptr, &st) != 0) fail("the mounted folder itself is not remembered");
+    if (nowMs() - from > 1_000) fail("the free space took a second");
+    if (c.stat(at(r.mnt, "nested/other").ptr, &st) != -1 or errno() != c.ETIMEDOUT) fail("a question was not given up");
+
+    stage("away: signals");
+    _ = c.kill(readers[0], c.SIGWINCH);
+    _ = c.kill(readers[1], c.SIGINT);
+    _ = c.kill(readers[2], c.SIGKILL);
+    if (!exited(awaitExit(readers[1], "Ctrl+C does not end a wait"), 0)) fail("a reader was not interrupted");
+    if (!c.WIFSIGNALED(awaitExit(readers[2], "a killed program stays"))) fail("a reader was not killed");
+    if (!isRunning(readers[0])) fail("a harmless signal ended a wait");
+    // The kernel tells of a program's first signal only.
+    _ = c.kill(readers[0], c.SIGINT);
+    if (!exited(awaitExit(readers[0], "Ctrl+C after another signal does not end a wait"), 0)) fail("a reader was not interrupted after another signal");
+
+    stage("away: unmount while a program waits");
+    if (!isRunning(readers[3])) fail("the last reader does not wait");
+    fsmount.unmount(r.mnt.ptr);
+    if (isMounted(r.mnt)) fail("the mount is still there");
+    if (!exited(awaitExit(readers[3], "an unmount leaves a program waiting"), c.ENOTCONN)) fail("the waiting program got another error");
+    r.awaitHelper(0);
+    r.startBroker();
+
+    stage("away: the limit");
+    if (!r.mount(r.sock, .{ .question_ms = 300, .work_ms = 1_500, .handover_ms = 200 })) fail("mount for the limit");
+    const patient = startReader(r, ready);
+    r.killBroker();
+    if (!exited(awaitExit(patient, "the limit does not end a wait"), c.ETIMEDOUT)) fail("a program that waited too long got another error");
+    // Somebody asks, so the helper connects soon although its pauses have grown.
+    r.startBroker();
+    const until = nowMs() + WAIT_MS;
+    while (c.stat(at(r.mnt, "in.bin").ptr, &st) != 0) {
+        if (errno() != c.ETIMEDOUT) fail("another error while it comes back");
+        if (nowMs() > until) fail("the mount does not come back");
+        _ = c.usleep(20_000);
+    }
+    r.awaitState("connected");
+    r.unmount();
+
+    stage("away: the end");
+    if (!r.mount(r.sock, .{ .question_ms = 100, .work_ms = 200, .handover_ms = 100, .give_up_ms = 400 })) fail("mount for the end");
+    r.killBroker();
+    r.awaitHelper(GAVE_UP);
+    if (isMounted(r.mnt)) fail("a mount that gave up is still there");
+    r.startBroker();
+    _ = c.munmap(ready, @sizeOf(std.atomic.Value(bool)));
+}
+
+/// Opens, tells so, and writes when it is told to.
+fn heldWrite(path: [:0]const u8, text: []const u8, off: c.off_t, open: *std.atomic.Value(bool), go: *std.atomic.Value(bool)) u8 {
+    const fd = c.open(path.ptr, c.O_WRONLY | c.O_CLOEXEC);
+    if (fd < 0) return @intCast(errno());
+    open.store(true, .release);
+    while (!go.load(.acquire)) _ = c.usleep(1_000);
+    if (c.pwrite(fd, text.ptr, text.len, off) != @as(isize, @intCast(text.len))) return @intCast(errno());
+    return if (c.close(fd) == 0) 0 else @intCast(errno());
+}
+
+fn awaitFlag(flag: *std.atomic.Value(bool), comptime late: []const u8) void {
+    const until = nowMs() + WAIT_MS;
+    while (!flag.load(.acquire)) {
+        if (nowMs() > until) fail(late);
+        _ = c.usleep(1_000);
+    }
+}
+
+/// What a descriptor of a process is, "socket:[12]" for one.
+fn descriptor(buf: *[64]u8, pid: c.pid_t, name: []const u8) []const u8 {
+    var dir_buf: [64]u8 = undefined;
+    const fds = std.fmt.bufPrint(&dir_buf, "/proc/{d}/fd", .{pid}) catch unreachable;
+    const n = c.readlink(at(fds, name).ptr, buf, buf.len);
+    return if (n > 0) buf[0..@intCast(n)] else "";
+}
+
+/// An ssh or a daemon that the helper starts later must not inherit what the helper opened: a mount whose
+/// /dev/fuse somebody else holds hangs every program for ever once the helper is gone.
+fn noneInherited(r: *Rig) void {
+    for (3..64) |fd| {
+        var name_buf: [8]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "{d}", .{fd}) catch unreachable;
+        var theirs_buf: [64]u8 = undefined;
+        var ours_buf: [64]u8 = undefined;
+        const theirs = descriptor(&theirs_buf, r.helper, name);
+        // The rig forked the helper, so what both have came from the rig.
+        if (theirs.len == 0 or std.mem.eql(u8, theirs, descriptor(&ours_buf, c.getpid(), name))) continue;
+        var info_buf: [512]u8 = undefined;
+        var path_buf: [64:0]u8 = undefined;
+        const info = platform.readFileStart(std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/fdinfo/{d}", .{ r.helper, fd }, 0) catch unreachable, &info_buf) orelse continue;
+        var fields = std.mem.tokenizeAny(u8, info[(std.mem.indexOf(u8, info, "flags:") orelse fail("fdinfo without flags")) + 6 ..], " \t\n");
+        const flags = std.fmt.parseInt(u32, fields.next().?, 8) catch fail("fdinfo flags");
+        if (flags & @as(u32, @intCast(c.O_CLOEXEC)) != 0) continue;
+        std.debug.print(RIG ++ ": descriptor {d} is {s}\n", .{ fd, theirs });
+        fail("the helper hands a descriptor on to what it starts");
+    }
+}
+
+/// The helper holds `count` connections: one it set aside, and the next.
+fn awaitSockets(pid: c.pid_t, count: usize) void {
+    const until = nowMs() + WAIT_MS;
+    while (nowMs() < until) {
+        var found: usize = 0;
+        for (3..64) |fd| {
+            var name_buf: [8]u8 = undefined;
+            var link_buf: [64]u8 = undefined;
+            const link = descriptor(&link_buf, pid, std.fmt.bufPrint(&name_buf, "{d}", .{fd}) catch unreachable);
+            if (std.mem.startsWith(u8, link, "socket:")) found += 1;
+        }
+        if (found >= count) return;
+        _ = c.usleep(10_000);
+    }
+    fail("the helper never set its silent connection aside");
+}
+
+/// The daemon stops for a while without going away: a full disk that spins up, a network that is gone.
+fn silent(r: *Rig) void {
+    stage("silent: a write waits on its own connection");
+    writeFile(r.src, "slow", "0123456789");
+    if (!r.mount(r.sock, .{ .question_ms = 300, .work_ms = 600_000 })) fail("mount for the silence");
+    const flags = cutrelay.shared([2]std.atomic.Value(bool)) orelse fail("shared memory");
+    flags.* = @splat(.init(false));
+    const patient = program(heldWrite, .{ at(r.mnt, "slow"), "ABC", 10, &flags[0], &flags[1] });
+    awaitFlag(&flags[0], "the writer never opened its file");
+    _ = c.kill(r.broker, c.SIGSTOP);
+    flags[1].store(true, .release);
+    r.awaitState("connecting");
+    if (!isRunning(patient)) fail("a write was given up in a silence");
+    _ = c.kill(r.broker, c.SIGCONT);
+    if (!exited(awaitExit(patient, "the write hangs after the silence"), 0)) fail("the write failed after the silence");
+    expectFile(r, "slow", "0123456789ABC", "the write after a silence");
+    r.awaitState("connected");
+    r.unmount();
+
+    stage("silent: a write that comes late does not undo a newer one");
+    if (!r.mount(r.sock, .{ .question_ms = 300, .work_ms = 11_000 })) fail("mount for the late write");
+    const fd = c.open(at(r.mnt, "slow").ptr, c.O_WRONLY | c.O_CLOEXEC);
+    if (fd < 0) fail("open slow");
+    _ = c.kill(r.broker, c.SIGSTOP);
+    if (c.pwrite(fd, "late", 4, 0) != -1 or errno() != c.ETIMEDOUT) fail("a silent write did not time out");
+    _ = c.close(fd);
+    awaitSockets(r.helper, 2);
+    _ = c.kill(r.broker, c.SIGCONT);
+    const until = nowMs() + WAIT_MS;
+    // Refused as long as the old one is under way.
+    while (oneWrite(at(r.mnt, "slow"), c.O_WRONLY, "new!", 0) != 0) {
+        if (nowMs() > until) fail("the file never takes a write again");
+        _ = c.usleep(10_000);
+    }
+    expectFile(r, "slow", "new!456789ABC", "the newer write");
+    r.unmount();
+}
+
+fn basics(allocator: std.mem.Allocator, src: []const u8, mnt: []const u8) void {
     // ── readdir sees the source tree ───────────────────────────
     std.debug.print("smoke-fuse: stage readdir\n", .{});
     {
@@ -299,20 +972,87 @@ pub fn main() u8 {
         defer allocator.free(got);
         if (!std.mem.eql(u8, got, "replaced\n")) fail("replaced content");
     }
+}
 
-    // ── unmount ends the serve loop ────────────────────────────
-    std.debug.print("smoke-fuse: stage unmount\n", .{});
-    fsmount.unmount(mp.ptr);
-    sth.join();
-
-    {
-        var sconn = client_mod.Conn.connect(allocator, sock) catch fail("shutdown connect");
-        defer sconn.deinit();
-        sconn.sendFrame(.shutdown, "") catch fail("shutdown send");
+pub fn main() u8 {
+    // Teardown races (daemon gone before the last conn writes) must
+    // surface as EPIPE, not kill the smoke. Same idiom as mux_main.
+    platform.ignoreSigpipe();
+    if (!haveFuse()) {
+        std.debug.print("smoke-fuse: SKIP (no fusermount3 / /dev/fuse)\n", .{});
+        return 0;
     }
-    muxrig.waitBroker("smoke-fuse", bpid, 10_000);
-    muxrig.tidy("smoke-fuse", std.fs.path.dirname(sock).?);
+    var gpa_state: std.heap.DebugAllocator(.{ .safety = true }) = .{};
+    defer if (gpa_state.deinit() == .leak) {
+        std.debug.print("smoke-fuse: FAIL — leaked memory\n", .{});
+        std.process.exit(1);
+    };
 
+    var dir_buf: [64]u8 = undefined;
+    const dir = std.fmt.bufPrint(&dir_buf, "/tmp/sketerm-smoke-fuse-{d}", .{c.getpid()}) catch unreachable;
+    var bufs: [4][128:0]u8 = undefined;
+    var r: Rig = .{
+        .allocator = gpa_state.allocator(),
+        .dir = dir,
+        .sock = std.fmt.bufPrintSentinel(&bufs[0], "{s}/mux.sock", .{dir}, 0) catch unreachable,
+        .src = std.fmt.bufPrintSentinel(&bufs[1], "{s}/src", .{dir}, 0) catch unreachable,
+        .mnt = std.fmt.bufPrintSentinel(&bufs[2], "{s}/mnt", .{dir}, 0) catch unreachable,
+    };
+    if (c.mkdir(at(dir, "").ptr, 0o700) != 0) fail("make the folder");
+    for ([_][]const u8{ "src", "src/subdir", "mnt" }) |name| if (c.mkdir(at(dir, name).ptr, 0o755) != 0) fail("make a folder");
+    g_mnt = r.mnt;
+    if (!lifetime.arm()) fail("lifetime fence");
+    r.startBroker();
+
+    writeFile(r.src, "hello.txt", "content over fuse\n");
+    writeFile(r.src, "subdir/nested.txt", "deep\n");
+    // A file bigger than one FUSE read for the ranged-read path.
+    {
+        var big: [256 * 1024]u8 = undefined;
+        for (&big, 0..) |*b, i| b.* = @truncate(i *% 7 +% 3);
+        writeFile(r.src, "big.bin", &big);
+    }
+    {
+        const input = r.allocator.alloc(u8, BLOCKS * BLOCK) catch fail("memory");
+        defer r.allocator.free(input);
+        for (input, 0..) |*b, i| b.* = blockByte(i / BLOCK, i % BLOCK);
+        writeFile(r.src, "in.bin", input);
+    }
+
+    if (!r.mount(r.sock, .{})) {
+        std.debug.print("smoke-fuse: SKIP (fusermount3 present but mount denied)\n", .{});
+        r.stopBroker();
+        muxrig.tidy(RIG, dir);
+        return 0;
+    }
+    var state_buf: [64]u8 = undefined;
+    if (!std.mem.eql(u8, r.state(&state_buf), "connected")) fail("the state of a connected mount");
+    noneInherited(&r);
+    basics(r.allocator, r.src, r.mnt);
+
+    stage("handover under load");
+    underLoad(&r, .handover);
+    stage("killed daemon under load");
+    underLoad(&r, .kill);
+    r.unmount();
+
+    stage("lost answers");
+    const front = std.fmt.bufPrintSentinel(&bufs[3], "{s}/relay.sock", .{dir}, 0) catch unreachable;
+    const relay = cutrelay.Relay.start(front, r.sock) catch fail("start the relay");
+    if (!r.mount(front, .{})) fail("mount over the relay");
+    lostAnswers(&r, relay);
+    stage("files changed meanwhile");
+    meanwhile(&r, relay);
+    r.unmount();
+    relay.stop();
+
+    away(&r);
+    silent(&r);
+
+    r.stopBroker();
+    // Never delete through a mount: what is behind it is not ours.
+    if (isMounted(r.mnt)) fail("the mount is still there at the end");
+    muxrig.tidy(RIG, dir);
     std.debug.print("smoke-fuse: OK\n", .{});
     return 0;
 }

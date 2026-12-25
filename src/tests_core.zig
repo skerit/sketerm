@@ -119,6 +119,8 @@ comptime {
     _ = @import("filebrowser/viewmem.zig");
     _ = @import("filebrowser/xferqueue.zig");
     _ = @import("fsmount.zig");
+    _ = @import("fsmount/desk.zig");
+    _ = @import("fsmount/outage.zig");
     _ = @import("grid/bidi.zig");
     _ = @import("grid/cell.zig");
     _ = @import("grid/links.zig");

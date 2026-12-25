@@ -1140,6 +1140,15 @@ pub const Fs = struct {
         _ = try self.awaitReply(scratch.allocator(), req, OP_TIMEOUT_MS);
     }
 
+    /// Wait on for the newest blocking op after it timed out. On a link that only fell silent this
+    /// reply is the one thing that says whether a change was made.
+    pub fn awaitLast(self: *Fs, idle_ms: i64) Error!void {
+        const last = if (self.next_req == 1) std.math.maxInt(u32) else self.next_req - 1;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        _ = try self.awaitReply(scratch.allocator(), last, idle_ms);
+    }
+
     // ── pipelined reads/writes ──────────────────────────────────
     //
     // Replies are matched by req nonce, never arrival order, so a
