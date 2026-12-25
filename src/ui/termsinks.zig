@@ -6,6 +6,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
+const platform = @import("../util/platform.zig");
 const Screen = @import("../grid/screen.zig").Screen;
 const Terminal = @import("../terminal.zig").Terminal;
 const Pane = @import("pane.zig").Pane;
@@ -245,7 +246,7 @@ pub fn onTermCmdStatus(ctx: ?*anyopaque, pane: *Pane, running: bool, exit: i32, 
         c.g_notification_set_body(notif, body_z.ptr);
     } else |_| {}
     if (exit != 0) c.g_notification_set_priority(notif, c.G_NOTIFICATION_PRIORITY_HIGH);
-    c.g_application_send_notification(@ptrCast(app), null, notif);
+    sendNotification(@ptrCast(app), null, notif.?);
 }
 
 /// OSC 7 cwd updated for `pane`. Find its AdwTabPage and rewrite
@@ -484,6 +485,14 @@ pub fn notifyTag(buf: []u8, id: []const u8) ?[*:0]const u8 {
     return z.ptr;
 }
 
+/// Without a session bus GLib has nobody to hand a notification to and logs a
+/// critical error for each one; the mark on the tab has to do then. macOS has
+/// no session bus and shows them by itself.
+fn sendNotification(app: *c.GApplication, id: ?[*:0]const u8, notif: *c.GNotification) void {
+    if (!platform.is_macos and c.g_application_get_dbus_connection(app) == null) return;
+    c.g_application_send_notification(app, id, notif);
+}
+
 pub fn onTermNotification(ctx: ?*anyopaque, pane: *Pane, ev: Screen.NotificationEvent) void {
     const self = cast.userData(Window, ctx);
     const app = c.gtk_window_get_application(@ptrCast(self.app_window));
@@ -588,7 +597,29 @@ pub fn onTermNotification(ctx: ?*anyopaque, pane: *Pane, ev: Screen.Notification
         }
     }
 
-    c.g_application_send_notification(@ptrCast(app), notifyTag(&tag_buf, ev.id), notif);
+    sendNotification(@ptrCast(app), notifyTag(&tag_buf, ev.id), notif.?);
+}
+
+test "a notification without a session bus is dropped, not an error" {
+    if (platform.is_macos) return error.SkipZigTest;
+    const t = std.testing;
+    const Seen = struct {
+        var errors: u32 = 0;
+        fn log(_: [*c]const u8, _: c.GLogLevelFlags, _: [*c]const u8, _: ?*anyopaque) callconv(.c) void {
+            errors += 1;
+        }
+    };
+    const app = c.g_application_new("dev.sker.sketerm.test.nobus", c.G_APPLICATION_NON_UNIQUE).?;
+    defer c.g_object_unref(app);
+    try t.expect(c.g_application_register(app, null, null) != 0);
+    // src/test_runner.zig sees to it.
+    try t.expect(c.g_application_get_dbus_connection(app) == null);
+    const notif = c.g_notification_new("Command finished").?;
+    defer c.g_object_unref(notif);
+    const handler = c.g_log_set_handler("GLib-GIO", c.G_LOG_LEVEL_CRITICAL, Seen.log, null);
+    defer c.g_log_remove_handler("GLib-GIO", handler);
+    sendNotification(app, null, notif);
+    try t.expectEqual(0, Seen.errors);
 }
 
 /// Activation report / focus dispatch for "app.notify-act". Fired by
