@@ -814,11 +814,11 @@ const Dying = struct {
         return deeper(n + 1) + room[n % room.len];
     }
 
-    /// 0 when a program it starts has no signal caught, ignored or blocked that kills.
+    /// 4 when a program it starts has none of the signals of a crash caught, ignored or blocked.
     fn execs() void {
         const argv = [_:null]?[*:0]const u8{
             "sh", "-c",
-            \\while read k v; do case $k in SigBlk:|SigIgn:|SigCgt:) [ $((0x$v & 0x10fc)) = 0 ] || exit 9;; esac; done < /proc/$$/status; exit 4
+            \\while read k v; do case $k in SigBlk:|SigIgn:|SigCgt:) [ $((0x$v & 0x4f8)) = 0 ] || exit 9;; esac; done < /proc/$$/status; exit 4
         };
         _ = c.execv("/bin/sh", @ptrCast(@constCast(&argv)));
     }
