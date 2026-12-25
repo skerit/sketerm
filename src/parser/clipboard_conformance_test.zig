@@ -8,68 +8,20 @@
 const std = @import("std");
 const Harness = @import("test_harness.zig").Harness;
 
-test "OSC 52: small base64 round-trip ('title')" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    try h.feedOsc52("title");
-    try std.testing.expectEqualStrings("title", h.clipboard.items);
+test "OSC 52: text of any length and binary bytes arrive as they were" {
+    for ([_][]const u8{ "title", "light work", "light work!!", "\x00\x01\x02\xFE\xFF" }) |text| {
+        const h = try Harness.open(5, 1);
+        defer h.close();
+        try h.feedOsc52(text);
+        try std.testing.expectEqualStrings(text, h.clipboard.items);
+    }
 }
 
-test "OSC 52: 'light work'" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    try h.feedOsc52("light work");
-    try std.testing.expectEqualStrings("light work", h.clipboard.items);
-}
-
-test "OSC 52: 'light work.' (period forces full padding)" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    try h.feedOsc52("light work.");
-    try std.testing.expectEqualStrings("light work.", h.clipboard.items);
-}
-
-test "OSC 52: roundtrip with binary bytes" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    const raw: []const u8 = &.{ 0x00, 0x01, 0x02, 0xFE, 0xFF };
-    try h.feedOsc52(raw);
-    try std.testing.expectEqualSlices(u8, raw, h.clipboard.items);
-}
-
-test "OSC 52: read query (data='?') is gated, no clipboard set" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    h.feed("\x1b]52;c;?\x07");
-    try std.testing.expectEqual(@as(usize, 0), h.clipboard.items.len);
-}
-
-test "OSC 52: empty data is a no-op" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    h.feed("\x1b]52;c;\x07");
-    try std.testing.expectEqual(@as(usize, 0), h.clipboard.items.len);
-}
-
-test "OSC 52: invalid base64 silently dropped" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    h.feed("\x1b]52;c;@@@@@\x07");
-    try std.testing.expectEqual(@as(usize, 0), h.clipboard.items.len);
-}
-
-test "OSC 52: payload split across two feed() calls assembles" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    // 'hello' = aGVsbG8=
+test "OSC 52: a query, no data and bad base64 set nothing; two reads make one text" {
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    h.feed("\x1b]52;c;?\x07\x1b]52;c;\x07\x1b]52;c;@@@@@\x07");
+    try std.testing.expectEqualStrings("", h.clipboard.items);
     h.feed("\x1b]52;c;aGVs");
     h.feed("bG8=\x07");
     try std.testing.expectEqualStrings("hello", h.clipboard.items);

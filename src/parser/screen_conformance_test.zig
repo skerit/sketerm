@@ -272,14 +272,6 @@ test "xterm: DL at the top row, LF and SU at a full-height region all feed scrol
     try std.testing.expectEqual(@as(usize, 4), h.screen.scrollbackCount());
 }
 
-test "xterm: concealed text is still copied" {
-    const h = try Harness.open(8, 1);
-    defer h.close();
-    h.feed("a\x1b[8mbc\x1b[28md");
-    h.select(0, 0, 0, 4);
-    try h.expectSelection("abcd");
-}
-
 test "visibleLine: scrollback rows first while scrolled back, clamped, never on the alt screen" {
     const h = try Harness.open(4, 2);
     defer h.close();

@@ -6266,21 +6266,6 @@ test "ED 3 resets scrollback_head so eviction order survives a clear" {
     try expectScrollbackRunes(s, "xab");
 }
 
-test "extract selection skips wide-cont" {
-    const h = try Harness.open(6, 1);
-    defer h.close();
-    const s = h.screen;
-    h.feed("a");
-    h.feed("\u{4E2D}"); // '中'
-    h.feed("b");
-    s.selection.start(0, 0, .normal);
-    s.selection.extend(0, 5);
-    const out = try s.extractSelection(std.testing.allocator);
-    defer std.testing.allocator.free(out);
-    // Expect "a中b" with no extra space for the cont cell, then trailing blanks trimmed.
-    try std.testing.expectEqualStrings("a\xe4\xb8\xadb", out);
-}
-
 test "mouse encoding modes are mutually-exclusive last-set" {
     const h = try Harness.open(10, 3);
     defer h.close();
@@ -6321,20 +6306,6 @@ test "OSC 1337 CursorShape and ClearScrollback directives" {
     h.feed("hello\nworld");
     h.screen.onOsc("1337;ClearScrollback");
     try h.expectScreen("");
-}
-
-test "soft-wrap selection joins without newline" {
-    const h = try Harness.open(5, 2);
-    defer h.close();
-    const s = h.screen;
-    h.feed("hellowor");
-    s.selection.start(0, 0, .normal);
-    // Selection end is exclusive — col 4 covers row 1 [w o r].
-    s.selection.extend(1, 4);
-    const out = try s.extractSelection(std.testing.allocator);
-    defer std.testing.allocator.free(out);
-    // Without soft-wrap awareness this would be "hello\nwor".
-    try std.testing.expectEqualStrings("hellowor", out);
 }
 
 // Shared helper for the Glyph Protocol tests: captures respond()d
@@ -7063,26 +7034,6 @@ test "selectLineAt covers row" {
     try std.testing.expectEqual(@as(i32, 20), r.bot_col);
 }
 
-test "rectangular selection extracts column block" {
-    const h = try Harness.open(20, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("foo bar\n");
-    s.col = 0;
-    s.row = 1;
-    h.feed("baz qux\n");
-    s.col = 0;
-    s.row = 2;
-    h.feed("hi  yo");
-
-    // Cols 4..7 across rows 0..2 should yield "bar\nqux\nyo "
-    s.selection.start(0, 4, .rectangular);
-    s.selection.extend(2, 7);
-    const text = try s.extractSelection(std.testing.allocator);
-    defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("bar\nqux\nyo ", text);
-}
-
 test "extractScrollback walks scrollback + active, joins soft-wraps" {
     const h = try Harness.open(5, 2);
     defer h.close();
@@ -7111,49 +7062,6 @@ test "extractScreen captures all visible rows + trims trailing blanks" {
     // Row 0: "hello" + newline. Row 1: "world" + newline. Row 2: blank
     // line still emits a newline so paragraph shape is preserved.
     try std.testing.expectEqualStrings("hello\nworld\n\n", text);
-}
-
-test "extractSelection emits OSC 8 as markdown link" {
-    const h = try Harness.open(30, 1);
-    defer h.close();
-    const s = h.screen;
-
-    // OSC 8 ; ; https://example.com BEL <link text> OSC 8 ; ; BEL
-    s.onOsc("8;;https://example.com");
-    h.feed("link");
-    s.onOsc("8;;");
-    h.feed(" tail");
-
-    s.selection.start(0, 0, .normal);
-    s.selection.extend(0, 9); // "link tail"
-    const text = try s.extractSelection(std.testing.allocator);
-    defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("[link](https://example.com) tail", text);
-}
-
-test "extractSelection angle-escapes a ')' URI whether the link closes mid-run or at the end" {
-    const h = try Harness.open(30, 1);
-    defer h.close();
-    const s = h.screen;
-
-    s.onOsc("8;;https://example.com/a_(b)");
-    h.feed("link");
-    s.onOsc("8;;");
-    h.feed(" tail");
-
-    // Mid-run close: the plain-text tail follows the link.
-    s.selection.start(0, 0, .normal);
-    s.selection.extend(0, 9);
-    const mid = try s.extractSelection(std.testing.allocator);
-    defer std.testing.allocator.free(mid);
-    try std.testing.expectEqualStrings("[link](<https://example.com/a_(b)>) tail", mid);
-
-    // End-of-extraction close: the selection's last cell is linked.
-    s.selection.start(0, 0, .normal);
-    s.selection.extend(0, 4);
-    const end = try s.extractSelection(std.testing.allocator);
-    defer std.testing.allocator.free(end);
-    try std.testing.expectEqualStrings("[link](<https://example.com/a_(b)>)", end);
 }
 
 test "kitty kbd: the flags in force and the depth of the stack" {

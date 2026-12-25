@@ -7,114 +7,44 @@
 const std = @import("std");
 const Harness = @import("../parser/test_harness.zig").Harness;
 
-test "selection_as_text: linear forward selection" {
-    var h = try Harness.init(std.testing.allocator, 5, 3);
-    defer h.deinit();
-    h.arm();
-    h.feed("01234\r\n56789\r\nabcde");
-    h.select(0, 0, 2, 5);
-    try h.expectSelection("01234\n56789\nabcde");
-}
-
-test "selection_as_text: backward selection (start > end) normalizes" {
-    var h = try Harness.init(std.testing.allocator, 5, 3);
-    defer h.deinit();
-    h.arm();
-    h.feed("01234\r\n56789\r\nabcde");
-    h.select(2, 5, 0, 0);
-    try h.expectSelection("01234\n56789\nabcde");
-}
-
-test "selection_as_text: partial first row + partial last row" {
-    var h = try Harness.init(std.testing.allocator, 10, 2);
-    defer h.deinit();
-    h.arm();
-    h.feed("0123456789\r\nabcdefghij");
-    h.select(0, 5, 1, 5);
-    // Cols [5..end] from row 0 = "56789", cols [0..5) from row 1 = "abcde".
-    try h.expectSelection("56789\nabcde");
-}
-
-test "selection_as_text: empty selection returns empty string" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    h.feed("hello");
-    try h.expectSelection("");
-}
-
-test "selection_as_text: spans wrapped (soft-wrap) row, no spurious newline" {
-    var h = try Harness.init(std.testing.allocator, 5, 2);
-    defer h.deinit();
-    h.arm();
-    h.feed("hellowor"); // wraps: row0='hello', row1='wor'
-    h.select(0, 0, 1, 4);
-    try h.expectSelection("hellowor");
-}
-
-test "selection_as_text: skips wide-char continuation cells" {
-    var h = try Harness.init(std.testing.allocator, 6, 1);
-    defer h.deinit();
-    h.arm();
-    // 'a' + '中' (wide, takes 2 cols) + 'b'
-    h.feed("a\xe4\xb8\xadb");
-    h.select(0, 0, 0, 4);
-    try h.expectSelection("a\xe4\xb8\xadb");
-}
-
-test "selection_as_text: trailing blanks trimmed within row" {
-    var h = try Harness.init(std.testing.allocator, 10, 1);
-    defer h.deinit();
-    h.arm();
-    h.feed("abc"); // remaining 7 cells empty
-    h.select(0, 0, 0, 10);
-    try h.expectSelection("abc");
-}
-
-test "selection rect single cell" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    h.feed("hello");
-    h.select(0, 2, 0, 3);
-    try h.expectSelection("l");
-}
-
-test "selection: combining mark stays attached to base" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    // 'a' + U+0301 (combining acute accent)
-    h.feed("a\xcc\x81b");
-    h.select(0, 0, 0, 2);
-    try h.expectSelection("a\xcc\x81b");
-}
-
-test "selection: variation selector + emoji round-trips" {
-    var h = try Harness.init(std.testing.allocator, 5, 1);
-    defer h.deinit();
-    h.arm();
-    // '*' + VS-16 (U+FE0F)
-    h.feed("*\xef\xb8\x8f");
-    h.select(0, 0, 0, 1);
-    try h.expectSelection("*\xef\xb8\x8f");
-}
-
-test "selection: ZWJ sequence preserved (man + ZWJ)" {
-    var h = try Harness.init(std.testing.allocator, 8, 1);
-    defer h.deinit();
-    h.arm();
-    // 👨 (U+1F468, wide) + ZWJ (U+200D — extending, attaches)
-    h.feed("\xf0\x9f\x91\xa8\xe2\x80\x8d");
-    h.select(0, 0, 0, 2);
-    // Cluster contains the man emoji plus the ZWJ as an extension.
-    try h.expectSelection("\xf0\x9f\x91\xa8\xe2\x80\x8d");
+test "what a selection copies" {
+    const lines = "01234\r\n56789\r\nabcde";
+    const link = "\x1b]8;;https://example.com\x07link\x1b]8;;\x07 tail";
+    const odd_link = "\x1b]8;;https://example.com/a_(b)\x07link\x1b]8;;\x07 tail";
+    for ([_]struct { []const u8, @import("selection.zig").Mode, [2]u16, [2]u16, []const u8 }{
+        // from and to are {row, column}, the last column not included
+        .{ lines, .normal, .{ 0, 0 }, .{ 2, 5 }, "01234\n56789\nabcde" },
+        .{ lines, .normal, .{ 2, 5 }, .{ 0, 0 }, "01234\n56789\nabcde" }, // backwards
+        .{ lines, .normal, .{ 0, 3 }, .{ 1, 2 }, "34\n56" },
+        .{ lines, .normal, .{ 0, 2 }, .{ 0, 3 }, "2" },
+        .{ lines, .normal, .{ 0, 0 }, .{ 0, 10 }, "01234" }, // no blanks at the end of a row
+        .{ "foo bar\r\nbaz qux\r\nhi  yo", .rectangular, .{ 0, 4 }, .{ 2, 7 }, "bar\nqux\nyo " },
+        .{ "0123456789ab", .normal, .{ 0, 0 }, .{ 1, 4 }, "0123456789ab" }, // wrapped, not a new line
+        .{ "a中b", .normal, .{ 0, 0 }, .{ 0, 6 }, "a中b" },
+        .{ "a\u{301}b", .normal, .{ 0, 0 }, .{ 0, 2 }, "a\u{301}b" },
+        .{ "*\u{FE0F}", .normal, .{ 0, 0 }, .{ 0, 1 }, "*\u{FE0F}" },
+        .{ "\u{1F468}\u{200D}", .normal, .{ 0, 0 }, .{ 0, 2 }, "\u{1F468}\u{200D}" },
+        .{ "a\x1b[8mbc\x1b[28md", .normal, .{ 0, 0 }, .{ 0, 4 }, "abcd" }, // concealed: xterm copies it as well
+        // OSC 8 as a Markdown link, in <> when the address holds a ')',
+        // whether it closes within the selection or at its end.
+        .{ link, .normal, .{ 0, 0 }, .{ 0, 9 }, "[link](https://example.com) tail" },
+        .{ odd_link, .normal, .{ 0, 0 }, .{ 0, 9 }, "[link](<https://example.com/a_(b)>) tail" },
+        .{ odd_link, .normal, .{ 0, 0 }, .{ 0, 4 }, "[link](<https://example.com/a_(b)>)" },
+    }) |case| {
+        const bytes, const mode, const from, const to, const text = case;
+        const h = try Harness.open(10, 3);
+        defer h.close();
+        h.feed(bytes);
+        try h.expectSelection("");
+        h.screen.selection.start(from[0], from[1], mode);
+        h.screen.selection.extend(to[0], to[1]);
+        try h.expectSelection(text);
+    }
 }
 
 test "selection follows its text into scrollback" {
-    var h = try Harness.init(std.testing.allocator, 5, 3);
-    defer h.deinit();
-    h.arm();
+    const h = try Harness.open(5, 3);
+    defer h.close();
     h.feed("one\r\ntwo\r\nthree");
     h.select(1, 0, 2, 5);
     h.feed("\r\nfour\r\nfive");
@@ -122,9 +52,8 @@ test "selection follows its text into scrollback" {
 }
 
 test "selection evicted from a full ring is dropped, a partly evicted one is cut" {
-    var h = try Harness.init(std.testing.allocator, 5, 2);
-    defer h.deinit();
-    h.arm();
+    const h = try Harness.open(5, 2);
+    defer h.close();
     try h.screen.setScrollbackCapacity(2);
     h.feed("one\r\ntwo");
     h.select(0, 1, 1, 3);
@@ -135,9 +64,8 @@ test "selection evicted from a full ring is dropped, a partly evicted one is cut
 }
 
 test "a scroll region keeps a selection below it and drops one across its edge" {
-    var h = try Harness.init(std.testing.allocator, 5, 4);
-    defer h.deinit();
-    h.arm();
+    const h = try Harness.open(5, 4);
+    defer h.close();
     h.feed("a\r\nb\r\nc\r\nstat\x1b[1;3r\x1b[3;1H");
     h.select(3, 0, 3, 4);
     h.feed("\n");
@@ -148,9 +76,8 @@ test "a scroll region keeps a selection below it and drops one across its edge" 
 }
 
 test "a scrolled-back view stays on its text while output arrives" {
-    var h = try Harness.init(std.testing.allocator, 5, 2);
-    defer h.deinit();
-    h.arm();
+    const h = try Harness.open(5, 2);
+    defer h.close();
     try h.screen.setScrollbackCapacity(4);
     h.feed("1\r\n2\r\n3\r\n4");
     h.screen.view_offset = 1;
@@ -172,9 +99,8 @@ test "a scrolled-back view stays on its text while output arrives" {
 }
 
 test "the copy-mode cursor follows its text and holds the view" {
-    var h = try Harness.init(std.testing.allocator, 5, 2);
-    defer h.deinit();
-    h.arm();
+    const h = try Harness.open(5, 2);
+    defer h.close();
     // Copy mode outranks scroll_on_output: the cursor must stay in view.
     h.screen.scroll_on_output = true;
     try h.screen.setScrollbackCapacity(3);
@@ -193,9 +119,8 @@ test "the copy-mode cursor follows its text and holds the view" {
 }
 
 test "search highlights follow their text" {
-    var h = try Harness.init(std.testing.allocator, 5, 4);
-    defer h.deinit();
-    h.arm();
+    const h = try Harness.open(5, 4);
+    defer h.close();
     h.feed("hit\r\nb\r\nhit\r\nhit\x1b[1;3r\x1b[3;1H");
     const matches = try h.screen.search(std.testing.allocator, "hit");
     defer std.testing.allocator.free(matches);
