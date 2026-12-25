@@ -580,7 +580,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     _ = c.setenv(FAKE_SSH_ENV, "1", 1);
     clearInheritedOrigin();
     g_rt = rt;
-    defer killDaemonsUnderRt(rt, allocator);
+    // A run that passes, or a part of one, leaves nothing in /tmp; a failing
+    // one exits without this and keeps it, see `fail`.
+    defer {
+        killDaemonsUnderRt(rt, allocator);
+        _ = c.usleep(500_000);
+        pathz.removeTree(rt);
+    }
 
     const exe = bindir.path(.sketerm);
     if (c.access(exe, c.X_OK) != 0) fail("the sketerm under test is missing (build first)");
@@ -2441,13 +2447,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // -- scp/port forwards through the real ssh tool paths ------------
     sshToolsStage(allocator, exe, rt);
     say("smoke-mcp: scp_get/scp_put and port_forward_* over a fake ssh ok");
-
-    // Retire the durable daemon we started, then the dir: a passing run
-    // leaves nothing in /tmp (a failing one keeps it, see `fail`).
-    killDaemonsUnderRt(rt, allocator);
-    _ = c.usleep(500_000);
-    g_rt = null;
-    pathz.removeTree(rt);
 
     say("smoke-mcp: PASS");
     return 0;
