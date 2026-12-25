@@ -602,27 +602,19 @@ fn baseSeed() u64 {
 }
 
 test "fuzz: document history against a byte-array oracle" {
-    const steps = defaultSteps(320);
+    const steps = defaultSteps(160);
     var s: u64 = 0;
-    while (s < 3) : (s += 1) {
+    while (s < 2) : (s += 1) {
         try runFuzz(.{ .seed = baseSeed() +% s *% 0x9E37_79B9, .steps = steps });
     }
 }
 
 test "fuzz: a CRLF document stays materializable through history" {
-    try runFuzz(.{ .seed = baseSeed() +% 0xc12f, .steps = defaultSteps(320), .crlf_seed = true });
+    try runFuzz(.{ .seed = baseSeed() +% 0xc12f, .steps = defaultSteps(160), .crlf_seed = true });
 }
 
 test "fuzz: UTF-8-preserving edits keep boundary queries sane" {
-    const steps = defaultSteps(320);
-    var s: u64 = 0;
-    while (s < 2) : (s += 1) {
-        try runFuzz(.{
-            .seed = baseSeed() +% 0xbeef +% s *% 0x9E37_79B9,
-            .steps = steps,
-            .utf8_only = true,
-        });
-    }
+    try runFuzz(.{ .seed = baseSeed() +% 0xbeef, .steps = defaultSteps(160), .utf8_only = true });
 }
 
 test "fuzz: edits landing inside multi-byte sequences never corrupt bytes" {

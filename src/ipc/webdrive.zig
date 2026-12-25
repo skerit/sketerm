@@ -164,6 +164,8 @@ const UNTRUSTED_NAME_BYTES = 8;
 /// Deadline for one bounded send. The helper drains its socket in its
 /// poll loop; a peer that takes longer than this is wedged.
 const SEND_TIMEOUT_MS: i64 = 5_000;
+/// The answer to a page policy. A test that waits for none has it end sooner.
+const POLICY_ACK_MS: i64 = if (@import("builtin").is_test) 1_500 else SEND_TIMEOUT_MS;
 
 /// Mirrors the GUI face's install message; the helper is opt-in.
 pub const MISSING_MSG =
@@ -2938,7 +2940,7 @@ pub const Engine = struct {
             v.pol_wait_serial = if (self.has(.net_policy_ack)) serial else 0;
             self.send(self.policyFrame(new_id, serial, p)) catch return error.Unavailable;
             if (self.has(.net_policy_ack)) {
-                const ev = try self.awaitPolicyReply(new_id, serial, SEND_TIMEOUT_MS);
+                const ev = try self.awaitPolicyReply(new_id, serial, POLICY_ACK_MS);
                 if (ev.active != 1) return error.PolicyRefused;
                 applyPolicyAccounting(v, ev);
             } else v.pol_active = true;
@@ -3560,7 +3562,7 @@ pub const Engine = struct {
         v.pol_wait_serial = serial;
         errdefer self.closeView(view_id);
         self.send(self.policyFrame(view_id, serial, &next)) catch return error.Unavailable;
-        const ev = try self.awaitPolicyReply(view_id, serial, SEND_TIMEOUT_MS);
+        const ev = try self.awaitPolicyReply(view_id, serial, POLICY_ACK_MS);
         if (ev.active != 1) return error.PolicyRefused;
         if (incoming.block_ads == true)
             self.send(proto.InterceptSet{ .view = view_id, .enabled = 1 }) catch return error.Unavailable;

@@ -24563,6 +24563,7 @@ is `zig fmt`-clean under 0.16.
 - Over half of the processor time of smoke-e2e was the PNG filter of window pictures
   (`wlhost/pixcodec.zig`), in code the dev compiler does not optimize. The filters are in
   `pixfilter.zig` now, and dev programs link them from an object LLVM made.
+- 25 of the 4097 core tests took 118 of 187 s. The five longest are smaller.
 
 ## 2026-12-24: tabs in themes with padding
 

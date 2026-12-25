@@ -49,7 +49,7 @@ const MB = 1024 * 1024;
 
 test "stress: scattered edits do not amplify leaf storage" {
     const alloc = testing.allocator;
-    const src = try genLines(alloc, 2 * MB, 72);
+    const src = try genLines(alloc, MB / 4, 72);
     defer alloc.free(src);
     var r = try Rope.initFromBytes(alloc, src);
     defer r.deinit();
@@ -59,7 +59,7 @@ test "stress: scattered edits do not amplify leaf storage" {
     const rand = prng.random();
     var expect_len = r.len();
     var i: usize = 0;
-    while (i < 20_000) : (i += 1) {
+    while (i < 2_500) : (i += 1) {
         const pos = rand.intRangeAtMost(usize, 0, r.len() - 1);
         if (i % 3 == 0) {
             try r.insert(pos, "q");

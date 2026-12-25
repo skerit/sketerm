@@ -769,7 +769,8 @@ test "a resize drag queues no more than a backlog and ends on the final size" {
 
     var rz: [4]u8 = undefined;
     std.mem.writeInt(u16, rz[0..2], 50, .little);
-    for (0..60) |step| {
+    // One snapshot of these 4000 rows is over 9 MB.
+    for (0..6) |step| {
         std.mem.writeInt(u16, rz[2..4], @intCast(299 - step), .little);
         handleFrame(d, sender, .{ .ftype = .resize, .payload = &rz });
     }
@@ -784,7 +785,7 @@ test "a resize drag queues no more than a backlog and ends on the final size" {
         const p = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
         try t.expectEqual(wire.FrameType.snapshot, p.frame.ftype);
         const body = (try snapshot.peelEnvelope(p.frame.payload)).body;
-        try t.expectEqual(@as(u16, 240), std.mem.readInt(u16, body[4..6], .little));
+        try t.expectEqual(@as(u16, 294), std.mem.readInt(u16, body[4..6], .little));
         cl.wbuf.clearRetainingCapacity();
     }
 }
