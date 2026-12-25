@@ -63,6 +63,9 @@ pub const Strip = struct {
     /// Width of the row and of all its tabs, as of the last layout.
     room: f64 = 0,
     content: f64 = 0,
+    /// How high the tabs were. A row that is empty until the next idle (its half goes, or a new note comes) keeps
+    /// that height; without it the row would vanish for a frame, and measure -3 with the theme's negative margins.
+    tall: c_int = 16,
     /// The chosen tab is kept in view, until the user scrolls it away.
     follow: bool = true,
     fit_source: c_uint = 0,
@@ -575,6 +578,12 @@ fn rowMeasure(widget: [*c]c.GtkWidget, orientation: c.GtkOrientation, for_size: 
             want = @max(want, b);
         }
     }
+    if (orientation == c.GTK_ORIENTATION_VERTICAL) if (stripOf(widget)) |s| {
+        if (c.gtk_widget_get_first_child(widget) != null) s.tall = @max(1, want) else {
+            least = s.tall;
+            want = s.tall;
+        }
+    };
     // The row scrolls, so any width will do.
     if (minimum != null) minimum.* = least;
     if (nat != null) nat.* = want;
