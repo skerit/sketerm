@@ -1172,7 +1172,8 @@ pub const KeyKind = enum(u8) { down = 0, up = 1, _ };
 /// `input_ime` kind byte.
 pub const ImeKind = enum(u8) { compose = 0, commit = 1, cancel = 2, _ };
 
-/// `ev_load` state byte.
+/// `ev_load` state byte. `failed` ends a load as `finished` does: the engine's
+/// error page after it has no `finished` of its own.
 pub const LoadState = enum(u8) { started = 0, committed = 1, finished = 2, failed = 3 };
 
 /// `ev_popup_request` disposition byte. The `link_*` ones are a link the

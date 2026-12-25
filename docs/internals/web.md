@@ -2207,6 +2207,12 @@ request was wrong":
   fires `on_load_start` only for a COMMITTED document (an error page is
   `on_load_error` and never starts a load), which is what makes "the
   next start is a new document with its own budget" sound.
+- **An error page does END** (`on_load_end`, up to a second after the
+  error on a busy machine, so behind the client's next navigation, and
+  now and then behind that page's start). It is not told: `cefhost.zig`'s `ErrorPage` drops
+  it, or holds an end that may be either's until nothing loads. Told as
+  `finished` it settled the NEXT `web_navigate` early, as "pending" on
+  the old page: 1 of 6 retries of a refused page that then took a second.
 - **Only the document is healed.** A rejected in-page `fetch` is the
   page's own script failing, and only the caller knows whether running
   it again is safe. Background pages and action popups are not retried

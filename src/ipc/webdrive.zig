@@ -5214,7 +5214,11 @@ pub const Engine = struct {
                         },
                         else => {},
                     }
-                    if (ev.url.len > 0) self.setOwned(&v.url, ev.url);
+                    // A page that failed is not where the view is: the next
+                    // `ev_nav_state` names the page before it, and going back
+                    // to that read as the arrival of the page asked for next.
+                    const failed = ev.state == @intFromEnum(proto.LoadState.failed);
+                    if (ev.url.len > 0 and !(failed and v.url != null)) self.setOwned(&v.url, ev.url);
                 }
             },
             .ev_load_error => {
@@ -6912,6 +6916,27 @@ test "a new navigation is not read as the failure of the one before it" {
     try std.testing.expectEqual(@as(isize, @intCast(own.items.len)), c.write(p.peer, own.items.ptr, own.items.len));
     p.eng.pumpOnce(0);
     try std.testing.expectEqual(@as(i32, -105), v.load_error.?.code);
+}
+
+test "a failed load leaves the view at the page it was on" {
+    const gpa = std.testing.allocator;
+    var p = try Pair.init(gpa);
+    defer p.deinit();
+    const v = try p.eng.openViewIn("https://a.test/", 800, 600, .default, null);
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(gpa);
+    // The first page of all has nowhere to stay: it is named even so.
+    for ([_]struct { state: proto.LoadState, url: []const u8, at: []const u8 }{
+        .{ .state = .failed, .url = "https://refused.test/", .at = "https://refused.test/" },
+        .{ .state = .started, .url = "https://a.test/", .at = "https://a.test/" },
+        .{ .state = .failed, .url = "https://refused.test/", .at = "https://a.test/" },
+    }) |step| {
+        payload.clearRetainingCapacity();
+        try proto.encodePayload(gpa, &payload, proto.EvLoad{ .view = v.id, .state = @intFromEnum(step.state), .url = step.url });
+        p.eng.dispatch(.{ .tag = .ev_load, .payload = payload.items });
+        try std.testing.expectEqualStrings(step.at, v.url.?);
+    }
+    try std.testing.expectEqual(@as(u32, 2), v.load_seq);
 }
 
 test "resetProfile refuses a profile in use and retires its id when free" {

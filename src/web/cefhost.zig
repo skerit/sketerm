@@ -509,6 +509,7 @@ pub const View = struct {
     /// `loadretry.zig`): reset by a client navigation, spent by the
     /// retry, settled by the retried document's commit.
     load_retry: loadretry.State = .idle,
+    error_page: ErrorPage = .none,
     /// USER zoom (`set_zoom`), as the engine's log-scale level x100.
     /// Added on top of the DPR zoom in `applyZoom`, and re-applied on
     /// every load start because Chromium resets zoom per navigation.
@@ -4510,6 +4511,10 @@ pub const Host = struct {
         v.title = dup;
     }
 
+    fn postLoadFinished(self: *Host, v: *const View) void {
+        self.post(proto.EvLoad{ .view = v.id, .state = @intFromEnum(proto.LoadState.finished), .url = v.url });
+    }
+
     pub fn postNavState(self: *Host, v: *View) void {
         const b = v.browser;
         const can_back: u8 = @intFromBool(host_past.canBack(v, b != null and browserInt(b, "can_go_back") != 0));
@@ -5543,6 +5548,48 @@ test "engine-closed inspector frees its target slot and extension popup is retir
             try t.expect(next.id != id);
             try t.expectEqual(next.id, owner.devtools_view);
         }
+    }
+}
+
+test "the end of an error page is not told as the end of the page after it" {
+    const t = std.testing;
+    try t.expect(apiHash());
+    const Step = enum { fail, start, end, idle };
+    const S = proto.LoadState;
+    for ([_]struct { steps: []const Step, told: []const S }{
+        // Its end comes before the next page starts, after it, or never.
+        .{ .steps = &.{ .fail, .end, .idle, .start, .end, .idle }, .told = &.{ .failed, .started, .finished } },
+        .{ .steps = &.{ .fail, .start, .end, .end, .idle }, .told = &.{ .failed, .started, .finished } },
+        .{ .steps = &.{ .fail, .start, .end, .idle }, .told = &.{ .failed, .started, .finished } },
+        .{ .steps = &.{ .fail, .start, .end }, .told = &.{ .failed, .started } },
+        .{ .steps = &.{ .start, .end, .fail, .end, .idle }, .told = &.{ .started, .finished, .failed } },
+    }) |case| {
+        var out = proto.Outbox.init(t.allocator);
+        defer out.deinit();
+        var host = Host.init(t.allocator, &out);
+        defer host.deinit();
+        g_host = &host;
+        defer g_host = null;
+        CallbackArgTest.reset();
+        const v = try host.registerView(ViewConstructionTest.req(96, 0));
+        v.cef_id = CallbackArgTest.cef_id;
+        const b = &CallbackArgTest.browser;
+        const f = &CallbackArgTest.frame;
+        for (case.steps) |step| switch (step) {
+            .fail => onLoadError(null, b, f, cef.ERR_CONNECTION_REFUSED, null, null),
+            .start => onLoadStart(null, b, f, 0),
+            .end => onLoadEnd(null, b, f, 200),
+            .idle => onLoadingStateChange(null, b, 0, 0, 0),
+        };
+        var told: std.ArrayList(S) = .empty;
+        defer told.deinit(t.allocator);
+        while (out.front()) |msg| {
+            var reader = proto.Reader.init(msg.bytes);
+            while (try reader.next()) |frame| if (frame.tag == .ev_load)
+                try told.append(t.allocator, @enumFromInt((try proto.decode(proto.EvLoad, frame.payload)).state));
+            out.advance(msg.bytes.len);
+        }
+        try t.expectEqualSlices(S, case.told, told.items);
     }
 }
 
@@ -9175,6 +9222,7 @@ fn onLoadingStateChange(
     v.nav_fwd = host_past.canForward(v, can_fwd != 0);
     v.nav_loading = is_loading != 0;
     if (is_loading == 0) host_past.look(host, v, .other);
+    if (is_loading == 0 and v.error_page.allEnded()) host.postLoadFinished(v);
     host.post(proto.EvNavState{
         .view = v.id,
         .can_back = @intFromBool(v.nav_back),
@@ -9243,6 +9291,7 @@ fn onLoadStart(
     host.webNavEvent(v, f, "onCommitted", "", "\"transitionType\":\"link\",\"transitionQualifiers\":[]");
     if (!main) return;
     v.load_retry.loadStarted();
+    if (v.error_page != .none) v.error_page = .behind;
     if (!v.sem_nav.takeExpectedLoadStart()) {
         host.semanticNavigationStarted(v);
     }
@@ -9260,6 +9309,32 @@ fn onLoadStart(
     });
     host_icpt.navigationLoadStarted(host, v.id, url.slice().len == 0 or std.mem.eql(u8, url.slice(), "about:blank"));
 }
+
+/// The engine's own page about a load that failed has no start, but an end. By
+/// then the client was told `failed` and may have asked for the next page: it
+/// took this end for that page's, and read it before it was there.
+const ErrorPage = enum {
+    none,
+    /// The load failed; the next end is the error page's.
+    coming,
+    /// Another document started first; the next end is either one's.
+    behind,
+    /// That end came, and is told once it is certain that all have.
+    held,
+
+    /// A main-frame load end. True: it is a page's own.
+    fn pageEnded(self: *ErrorPage) bool {
+        const was = self.*;
+        self.* = if (was == .behind) .held else .none;
+        return was == .none or was == .held;
+    }
+
+    /// Nothing loads any more. True: an end was held back.
+    fn allEnded(self: *ErrorPage) bool {
+        defer self.* = .none;
+        return self.* == .held;
+    }
+};
 
 fn onLoadEnd(
     _: [*c]cef.cef_load_handler_t,
@@ -9295,11 +9370,7 @@ fn onLoadEnd(
     }
     if (!main) return;
     if (v.webext_popup) return;
-    host.post(proto.EvLoad{
-        .view = v.id,
-        .state = @intFromEnum(proto.LoadState.finished),
-        .url = v.url,
-    });
+    if (v.error_page.pageEnded()) host.postLoadFinished(v);
     // The semantic content script is already in: it goes in at context
     // creation, before any page script, so by load end it is only
     // re-armed.
@@ -9390,6 +9461,7 @@ fn onLoadError(
         }
         return;
     }
+    v.error_page = .coming;
     // The local network stack blinked (an interface came or went) and
     // Chromium abandoned the navigation: nothing about the request or
     // the site was wrong, so load it again, once. The client hears the
