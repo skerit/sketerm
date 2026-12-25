@@ -1099,6 +1099,76 @@ test "every 'n' signature names its interface (except registry.bind)" {
     }
 }
 
+// The tests of the compositor send requests by name, so this is where a
+// number that moves shows: a request's number is its place in the list.
+test "requests stand in the order of the protocol's XML" {
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    for (all) |iface| {
+        if (iface.requests.len < 2) continue;
+        try out.writer.print("{s}:", .{iface.name});
+        for (iface.requests) |msg| try out.writer.print(" {s}", .{msg.name});
+        try out.writer.writeByte('\n');
+    }
+    try t.expectEqualStrings(
+        \\wl_display: sync get_registry
+        \\wl_compositor: create_surface create_region release
+        \\wl_subcompositor: destroy get_subsurface
+        \\wl_subsurface: destroy set_position place_above place_below set_sync set_desync
+        \\wl_shm: create_pool release
+        \\wl_shm_pool: create_buffer destroy resize
+        \\wl_surface: destroy attach damage frame set_opaque_region set_input_region commit set_buffer_transform set_buffer_scale damage_buffer offset get_release
+        \\wl_region: destroy add subtract
+        \\wl_seat: get_pointer get_keyboard get_touch release
+        \\wl_pointer: set_cursor release
+        \\xdg_wm_base: destroy create_positioner get_xdg_surface pong
+        \\xdg_positioner: destroy set_size set_anchor_rect set_anchor set_gravity set_constraint_adjustment set_offset set_reactive set_parent_size set_parent_configure
+        \\xdg_surface: destroy get_toplevel get_popup set_window_geometry ack_configure
+        \\xdg_toplevel: destroy set_parent set_title set_app_id show_window_menu move resize set_max_size set_min_size set_maximized unset_maximized set_fullscreen unset_fullscreen set_minimized
+        \\xdg_popup: destroy grab reposition
+        \\wl_data_offer: accept receive destroy finish set_actions
+        \\wl_data_source: offer destroy set_actions
+        \\wl_data_device: start_drag set_selection release
+        \\wl_data_device_manager: create_data_source get_data_device release
+        \\zwlr_data_control_offer_v1: receive destroy
+        \\zwlr_data_control_source_v1: offer destroy
+        \\zwlr_data_control_device_v1: set_selection destroy
+        \\zwlr_data_control_manager_v1: create_data_source get_data_device destroy
+        \\wp_cursor_shape_manager_v1: destroy get_pointer get_tablet_tool_v2
+        \\wp_cursor_shape_device_v1: destroy set_shape
+        \\wp_viewporter: destroy get_viewport
+        \\wp_viewport: destroy set_source set_destination
+        \\wp_fractional_scale_manager_v1: destroy get_fractional_scale
+        \\zxdg_decoration_manager_v1: destroy get_toplevel_decoration
+        \\zxdg_toplevel_decoration_v1: destroy set_mode unset_mode
+        \\zwp_primary_selection_device_manager_v1: create_source get_device destroy
+        \\zwp_primary_selection_device_v1: set_selection destroy
+        \\zwp_primary_selection_source_v1: offer destroy
+        \\zwp_primary_selection_offer_v1: receive destroy
+        \\zwp_relative_pointer_manager_v1: destroy get_relative_pointer
+        \\zwp_pointer_constraints_v1: destroy lock_pointer confine_pointer
+        \\zwp_locked_pointer_v1: destroy set_cursor_position_hint set_region
+        \\zwp_confined_pointer_v1: destroy set_region
+        \\zwp_text_input_manager_v3: destroy get_text_input
+        \\zwp_text_input_v3: destroy enable disable set_surrounding_text set_text_change_cause set_content_type set_cursor_rectangle commit
+        \\xdg_activation_v1: destroy get_activation_token activate
+        \\xdg_activation_token_v1: set_serial set_app_id set_surface commit destroy
+        \\wp_presentation: destroy feedback
+        \\zwp_idle_inhibit_manager_v1: destroy create_inhibitor
+        \\zwp_pointer_gestures_v1: get_swipe_gesture get_pinch_gesture release get_hold_gesture
+        \\zwp_linux_dmabuf_v1: destroy create_params get_default_feedback get_surface_feedback
+        \\zwp_linux_buffer_params_v1: destroy add create create_immed
+        \\zxdg_output_manager_v1: destroy get_xdg_output
+        \\wl_fixes: destroy destroy_registry
+        \\zxdg_exporter_v2: destroy export_toplevel
+        \\zxdg_importer_v2: destroy import_toplevel
+        \\zxdg_imported_v2: destroy set_parent_of
+        \\xdg_wm_dialog_v1: destroy get_xdg_dialog
+        \\xdg_dialog_v1: destroy set_modal unset_modal
+        \\
+    , out.written());
+}
+
 test "newIdArg positions" {
     // create_buffer: n is arg 0
     try t.expectEqual(@as(?usize, 0), newIdArg(&wl_shm_pool.requests[0]));

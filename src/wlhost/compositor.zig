@@ -3915,11 +3915,28 @@ const TestView = struct {
     }
 };
 
-/// Feed one client request as a wl_msg unit.
-fn req(comp: *Compositor, msg: []const u8) !void {
+/// One client request, by the name it has in the interface of `object`:
+/// `send(&comp, 6, "attach", .{ 10, 0, 0 })`. An fd takes no bytes in the
+/// message, so `args` leaves it out.
+fn send(comp: *Compositor, object: u32, request: []const u8, args: anytype) !void {
+    const iface = comp.objects.get(object) orelse return error.NoSuchObject;
+    for (iface.requests, 0..) |message, opcode| {
+        if (std.mem.eql(u8, message.name, request)) return sendOp(comp, object, @intCast(opcode), args);
+    }
+    return error.NoSuchRequest;
+}
+
+/// The same by number, for an object `comp` does not know.
+fn sendOp(comp: *Compositor, object: u32, opcode: u16, args: anytype) !void {
+    var buf: [256]u8 = undefined;
+    var b = wire.Builder.init(&buf, object, opcode);
+    inline for (args) |arg| switch (@typeInfo(@TypeOf(arg))) {
+        .int, .comptime_int => b.putUint(@truncate(@as(u64, @bitCast(@as(i64, arg))))),
+        else => b.putString(arg),
+    };
     var unit: std.ArrayList(u8) = .empty;
     defer unit.deinit(t.allocator);
-    try pipe.appendUnit(&unit, t.allocator, .wl_msg, msg);
+    try pipe.appendUnit(&unit, t.allocator, .wl_msg, try b.finish());
     try comp.feed(unit.items);
 }
 
@@ -3972,10 +3989,7 @@ test "registry dance announces our globals" {
     // Opt-in global; announced here so the count covers the full table.
     comp.advertise_dmabuf = true;
 
-    var buf: [64]u8 = undefined;
-    var b = wire.Builder.init(&buf, 1, 1); // get_registry(2)
-    b.putNewId(2);
-    try req(&comp, try b.finish());
+    try getRegistry(&comp);
 
     var seen: usize = 0;
     var pos: usize = 0;
@@ -3994,9 +4008,7 @@ test "registry dance announces our globals" {
     var tv2 = TestView{};
     var comp2 = try Compositor.init(t.allocator, tv2.view());
     defer comp2.deinit();
-    var b2 = wire.Builder.init(&buf, 1, 1);
-    b2.putNewId(2);
-    try req(&comp2, try b2.finish());
+    try getRegistry(&comp2);
     seen = 0;
     pos = 0;
     const bytes2 = comp2.takeOut();
@@ -4009,12 +4021,7 @@ test "registry dance announces our globals" {
     try t.expectEqual(globals.len - 1, seen);
 
     // An authoritative client cannot guess the stable global name.
-    var guessed = wire.Builder.init(&buf, 2, 0);
-    guessed.putUint(22);
-    guessed.putString("zwp_linux_dmabuf_v1");
-    guessed.putUint(3);
-    guessed.putNewId(3);
-    try req(&comp2, try guessed.finish());
+    try bindGlobal(&comp2, 22, "zwp_linux_dmabuf_v1", 3, 3);
     try t.expect(comp2.dead);
 }
 
@@ -4022,76 +4029,28 @@ test "subsurface: get_subsurface, set_position, destroy" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [128]u8 = undefined;
 
-    { // get_registry(2)
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-    }
-    { // bind wl_compositor(name 1) → id 3
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(1);
-        b.putString("wl_compositor");
-        b.putUint(4);
-        b.putNewId(3);
-        try req(&comp, try b.finish());
-    }
-    { // bind wl_subcompositor(name 11) → id 4
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(11);
-        b.putString("wl_subcompositor");
-        b.putUint(1);
-        b.putNewId(4);
-        try req(&comp, try b.finish());
-    }
-    { // create_surface → parent 5
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(5);
-        try req(&comp, try b.finish());
-    }
-    { // create_surface → child 6
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-    }
-    { // get_subsurface(id 7, surface 6, parent 5)
-        var b = wire.Builder.init(&buf, 4, 1);
-        b.putNewId(7);
-        b.putObject(6);
-        b.putObject(5);
-        try req(&comp, try b.finish());
-    }
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
+    try bindGlobal(&comp, 11, "wl_subcompositor", 1, 4);
+    try send(&comp, 3, "create_surface", .{5});
+    try send(&comp, 3, "create_surface", .{6});
+    try send(&comp, 4, "get_subsurface", .{ 7, 6, 5 });
     try t.expectEqual(@as(usize, 1), tv.subs);
     try t.expectEqual(@as(u32, 5), tv.sub_parent);
 
-    { // wl_subsurface.set_position(40, 60)
-        var b = wire.Builder.init(&buf, 7, 1);
-        b.putInt(40);
-        b.putInt(60);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 7, "set_position", .{ 40, 60 });
     try t.expectEqual(@as(i32, 40), tv.sub_x);
     try t.expectEqual(@as(i32, 60), tv.sub_y);
 
-    { // JBR shadow pattern: child is explicitly placed below parent.
-        var b = wire.Builder.init(&buf, 7, 3);
-        b.putObject(5);
-        try req(&comp, try b.finish());
-    }
+    // JBR shadow pattern: the child is placed below its parent.
+    try send(&comp, 7, "place_below", .{5});
     try t.expect(tv.sub_below);
 
-    { // Moving it back above the parent updates the retained state.
-        var b = wire.Builder.init(&buf, 7, 2);
-        b.putObject(5);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 7, "place_above", .{5});
     try t.expect(!tv.sub_below);
 
-    { // wl_subsurface.destroy
-        var b = wire.Builder.init(&buf, 7, 0);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 7, "destroy", .{});
     try t.expectEqual(@as(usize, 1), tv.subs_gone);
 }
 
@@ -4099,38 +4058,12 @@ test "full client lifecycle: bind, surface, xdg dance, commit, pixels" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [128]u8 = undefined;
 
-    { // get_registry(2)
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-    }
+    try getRegistry(&comp);
     comp.clearOut();
-    { // bind compositor(name 1) → id 3
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(1);
-        b.putString("wl_compositor");
-        b.putUint(4);
-        b.putNewId(3);
-        try req(&comp, try b.finish());
-    }
-    { // bind shm(name 2) → id 4
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(2);
-        b.putString("wl_shm");
-        b.putUint(1);
-        b.putNewId(4);
-        try req(&comp, try b.finish());
-    }
-    { // bind xdg_wm_base(name 5) → id 5
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(5);
-        b.putString("xdg_wm_base");
-        b.putUint(2);
-        b.putNewId(5);
-        try req(&comp, try b.finish());
-    }
+    try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
+    try bindGlobal(&comp, 2, "wl_shm", 1, 4);
+    try bindGlobal(&comp, 5, "xdg_wm_base", 2, 5);
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
     try drainEvents(&comp, &evs);
@@ -4138,36 +4071,16 @@ test "full client lifecycle: bind, surface, xdg dance, commit, pixels" {
     try t.expect(evs.items.len >= 2);
     try t.expectEqual([2]u32{ 4, 0 }, evs.items[0]);
 
-    { // create_surface → 6
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-    }
-    { // get_xdg_surface(7, surface 6)
-        var b = wire.Builder.init(&buf, 5, 2);
-        b.putNewId(7);
-        b.putObject(6);
-        try req(&comp, try b.finish());
-    }
-    { // get_toplevel(8)
-        var b = wire.Builder.init(&buf, 7, 1);
-        b.putNewId(8);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 3, "create_surface", .{6});
+    try send(&comp, 5, "get_xdg_surface", .{ 7, 6 });
+    try send(&comp, 7, "get_toplevel", .{8});
     try t.expectEqual(@as(usize, 1), tv.new_count);
-    { // set_title
-        var b = wire.Builder.init(&buf, 8, 2);
-        b.putString("hello");
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 8, "set_title", .{"hello"});
     try t.expectEqualStrings("hello", tv.title_buf[0..tv.title_len]);
 
     // First commit (no buffer) → toplevel.configure + xdg.configure
     comp.clearOut();
-    { // commit
-        var b = wire.Builder.init(&buf, 6, 6);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 6, "commit", .{});
     evs.clearRetainingCapacity();
     try drainEvents(&comp, &evs);
     try t.expectEqual(@as(usize, 2), evs.items.len);
@@ -4175,12 +4088,7 @@ test "full client lifecycle: bind, surface, xdg dance, commit, pixels" {
     try t.expectEqual([2]u32{ 7, 0 }, evs.items[1]); // xdg configure
 
     // Pool (side-band sized), buffer 2x2, attach, frame cb, commit.
-    { // create_pool(9, fd, 16)
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(9);
-        b.putInt(16);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 4, "create_pool", .{ 9, 16 });
     { // pool bytes via side-band update
         var unit: std.ArrayList(u8) = .empty;
         defer unit.deinit(t.allocator);
@@ -4189,33 +4097,11 @@ test "full client lifecycle: bind, surface, xdg dance, commit, pixels" {
         try pipe.appendPoolUpdate(&unit, t.allocator, 9, 0, &px);
         try comp.feed(unit.items);
     }
-    { // create_buffer(10, 0, 2x2, stride 8, xrgb)
-        var b = wire.Builder.init(&buf, 9, 0);
-        b.putNewId(10);
-        b.putInt(0);
-        b.putInt(2);
-        b.putInt(2);
-        b.putInt(8);
-        b.putUint(1);
-        try req(&comp, try b.finish());
-    }
-    { // attach(10, 0, 0)
-        var b = wire.Builder.init(&buf, 6, 1);
-        b.putObject(10);
-        b.putInt(0);
-        b.putInt(0);
-        try req(&comp, try b.finish());
-    }
-    { // frame(11)
-        var b = wire.Builder.init(&buf, 6, 3);
-        b.putNewId(11);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 9, "create_buffer", .{ 10, 0, 2, 2, 8, 1 });
+    try send(&comp, 6, "attach", .{ 10, 0, 0 });
+    try send(&comp, 6, "frame", .{11});
     comp.clearOut();
-    { // commit
-        var b = wire.Builder.init(&buf, 6, 6);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 6, "commit", .{});
     try t.expectEqual(@as(usize, 1), tv.frames);
     try t.expectEqual(@as(i32, 2), tv.last_w);
     try t.expectEqual(@as(i32, 2), tv.last_h);
@@ -4235,15 +4121,8 @@ test "full client lifecycle: bind, surface, xdg dance, commit, pixels" {
     // released a second time — a double release underflows the
     // client's cairo refcount and aborts the app. Only done +
     // delete_id for the new frame callback should come back.
-    { // frame(12)
-        var b = wire.Builder.init(&buf, 6, 3);
-        b.putNewId(12);
-        try req(&comp, try b.finish());
-    }
-    { // commit (no attach)
-        var b = wire.Builder.init(&buf, 6, 6);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 6, "frame", .{12});
+    try send(&comp, 6, "commit", .{});
     try t.expectEqual(@as(usize, 1), tv.frames); // no new frame pushed
     evs.clearRetainingCapacity();
     try drainEvents(&comp, &evs);
@@ -4252,10 +4131,7 @@ test "full client lifecycle: bind, surface, xdg dance, commit, pixels" {
     try t.expectEqual([2]u32{ 1, 1 }, evs.items[1]); // delete_id(12)
 
     // Toplevel destroy → gone callback.
-    { // xdg_toplevel.destroy
-        var b = wire.Builder.init(&buf, 8, 0);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 8, "destroy", .{});
     try t.expectEqual(@as(usize, 1), tv.gone);
 }
 
@@ -4263,41 +4139,14 @@ test "seat: devices bind, keymap unit emitted, input events flow" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
-    { // get_registry(2)
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-    }
-    { // bind seat(name 3) → id 3
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(3);
-        b.putString("wl_seat");
-        b.putUint(1);
-        b.putNewId(3);
-        try req(&comp, try b.finish());
-    }
-    { // bind compositor → 4, create surface 5
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(1);
-        b.putString("wl_compositor");
-        b.putUint(1);
-        b.putNewId(4);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 4, 0);
-        b2.putNewId(5);
-        try req(&comp, try b2.finish());
-    }
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 3, "wl_seat", 1, 3);
+    try bindGlobal(&comp, 1, "wl_compositor", 1, 4);
+    try send(&comp, 4, "create_surface", .{5});
     comp.clearOut();
-    { // get_pointer(6), get_keyboard(7)
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 3, 1);
-        b2.putNewId(7);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 3, "get_pointer", .{6});
+    try send(&comp, 3, "get_keyboard", .{7});
     // keymap unit with keyboard id 7, format 1, the embedded blob.
     {
         var found = false;
@@ -4350,48 +4199,16 @@ test "JBR binds: seat v5 frame-grouped input, data_device_manager v3" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
-    { // get_registry(2)
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-    }
-    { // bind seat(name 3) at v5 → id 3 — JBR binds 5 unconditionally
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(3);
-        b.putString("wl_seat");
-        b.putUint(5);
-        b.putNewId(3);
-        try req(&comp, try b.finish());
-    }
-    { // bind data_device_manager(name 6) at v3 → id 4
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(6);
-        b.putString("wl_data_device_manager");
-        b.putUint(3);
-        b.putNewId(4);
-        try req(&comp, try b.finish());
-    }
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 3, "wl_seat", 5, 3); // JBR binds 5 unconditionally
+    try bindGlobal(&comp, 6, "wl_data_device_manager", 3, 4);
     try t.expect(!comp.dead);
     try t.expectEqual(@as(u32, 5), comp.seat_version);
 
-    { // bind compositor → 5, create surface 6
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(1);
-        b.putString("wl_compositor");
-        b.putUint(4);
-        b.putNewId(5);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 5, 0);
-        b2.putNewId(6);
-        try req(&comp, try b2.finish());
-    }
-    { // get_pointer(7)
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(7);
-        try req(&comp, try b.finish());
-    }
+    try bindGlobal(&comp, 1, "wl_compositor", 4, 5);
+    try send(&comp, 5, "create_surface", .{6});
+    try send(&comp, 3, "get_pointer", .{7});
     comp.clearOut();
 
     // Every pointer event group must close with frame (opcode 5) —
@@ -4414,10 +4231,8 @@ test "JBR binds: seat v5 frame-grouped input, data_device_manager v3" {
     };
     try t.expectEqualSlices([2]u32, &expect, evs.items);
 
-    { // wl_seat.release (v5 request) must not be a protocol error
-        var b = wire.Builder.init(&buf, 3, 3);
-        try req(&comp, try b.finish());
-    }
+    // release is a v5 request and no protocol error.
+    try send(&comp, 3, "release", .{});
     try t.expect(!comp.dead);
 }
 
@@ -4425,40 +4240,14 @@ test "clipboard: copy offer, fetch, paste offer, receive answer" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [80]u8 = undefined;
 
-    { // registry(2) + bind manager(name 6) → 3
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 2, 0);
-        b1.putUint(6);
-        b1.putString("wl_data_device_manager");
-        b1.putUint(1);
-        b1.putNewId(3);
-        try req(&comp, try b1.finish());
-    }
-    { // create_data_source(4) + offers + get_data_device(5, seat 0)
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(4);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 4, 0);
-        b1.putString("image/png");
-        try req(&comp, try b1.finish());
-        var b2 = wire.Builder.init(&buf, 4, 0);
-        b2.putString("text/plain;charset=utf-8");
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 3, 1);
-        b3.putNewId(5);
-        b3.putObject(0);
-        try req(&comp, try b3.finish());
-    }
-    { // set_selection(source 4) → clipboard_offer with the text mime
-        var b = wire.Builder.init(&buf, 5, 1);
-        b.putObject(4);
-        b.putUint(1);
-        try req(&comp, try b.finish());
-    }
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 6, "wl_data_device_manager", 1, 3);
+    try send(&comp, 3, "create_data_source", .{4});
+    try send(&comp, 4, "offer", .{"image/png"});
+    try send(&comp, 4, "offer", .{"text/plain;charset=utf-8"});
+    try send(&comp, 3, "get_data_device", .{ 5, 0 });
+    try send(&comp, 5, "set_selection", .{ 4, 1 });
     try t.expectEqual(@as(u32, 4), tv.clip_source);
     try t.expectEqualStrings("text/plain;charset=utf-8", tv.clip_mime[0..tv.clip_mime_len]);
 
@@ -4503,11 +4292,7 @@ test "clipboard: copy offer, fetch, paste offer, receive answer" {
     try drainEvents(&comp, &evs);
     try t.expectEqual(@as(usize, 3), evs.items.len);
     try t.expect(!comp.dead);
-    {
-        var b = wire.Builder.init(&buf, 0xff000000, 1); // receive
-        b.putString("text/plain;charset=utf-8");
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 0xff000000, "receive", .{"text/plain;charset=utf-8"});
     try t.expectEqual(@as(usize, 1), tv.clip_reads);
     comp.clearOut();
     try comp.sendClipData("PASTED");
@@ -4522,55 +4307,29 @@ test "clipboard: a replaced or host-overridden app selection is cancelled once" 
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [80]u8 = undefined;
     { // registry(2) + wl_data_device_manager(3), sources 4 and 6, device 5
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 2, 0);
-        b1.putUint(6);
-        b1.putString("wl_data_device_manager");
-        b1.putUint(1);
-        b1.putNewId(3);
-        try req(&comp, try b1.finish());
+        try getRegistry(&comp);
+        try bindGlobal(&comp, 6, "wl_data_device_manager", 1, 3);
         for ([_]u32{ 4, 6 }) |id| {
-            var bs = wire.Builder.init(&buf, 3, 0);
-            bs.putNewId(id);
-            try req(&comp, try bs.finish());
+            try send(&comp, 3, "create_data_source", .{id});
         }
-        var bd = wire.Builder.init(&buf, 3, 1);
-        bd.putNewId(5);
-        bd.putObject(0);
-        try req(&comp, try bd.finish());
+        try send(&comp, 3, "get_data_device", .{ 5, 0 });
     }
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
     // Source 4 takes the selection: nobody is cancelled.
     comp.clearOut();
-    {
-        var b = wire.Builder.init(&buf, 5, 1);
-        b.putObject(4);
-        b.putUint(1);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 5, "set_selection", .{ 4, 1 });
     try drainEvents(&comp, &evs);
     try t.expectEqual(@as(usize, 0), evs.items.len);
     // Source 6 replaces it: 4 hears cancelled.
-    {
-        var b = wire.Builder.init(&buf, 5, 1);
-        b.putObject(6);
-        b.putUint(2);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 5, "set_selection", .{ 6, 2 });
     try drainEvents(&comp, &evs);
     try t.expectEqual(@as(usize, 1), evs.items.len);
     try t.expectEqual([2]u32{ 4, 2 }, evs.items[0]);
     // A destroyed source holds nothing: the host override cancels no one.
     evs.clearRetainingCapacity();
-    {
-        var b = wire.Builder.init(&buf, 6, 1); // wl_data_source.destroy
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 6, "destroy", .{});
     comp.clearOut();
     try comp.offerSelection("text/plain;charset=utf-8");
     try drainEvents(&comp, &evs);
@@ -4582,31 +4341,14 @@ test "clipboard: a replica answers host pastes only on paste_request" {
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
     comp.lenient = true;
-    var buf: [80]u8 = undefined;
-    { // registry(2) + wl_data_device_manager(3) + device 5 + a host offer
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 2, 0);
-        b1.putUint(6);
-        b1.putString("wl_data_device_manager");
-        b1.putUint(1);
-        b1.putNewId(3);
-        try req(&comp, try b1.finish());
-        var bd = wire.Builder.init(&buf, 3, 1);
-        bd.putNewId(5);
-        bd.putObject(0);
-        try req(&comp, try bd.finish());
-    }
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 6, "wl_data_device_manager", 1, 3);
+    try send(&comp, 3, "get_data_device", .{ 5, 0 });
     try comp.offerSelection("text/plain;charset=utf-8");
     comp.clearOut();
     // A daemon that asks: the replayed receive must NOT answer...
     comp.paste_by_request = true;
-    {
-        var b = wire.Builder.init(&buf, 0xff000000, 1); // receive
-        b.putString("text/plain;charset=utf-8");
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 0xff000000, "receive", .{"text/plain;charset=utf-8"});
     try t.expectEqual(@as(usize, 0), tv.clip_reads);
     // ...the daemon's ask does, per kind.
     var unit: std.ArrayList(u8) = .empty;
@@ -4618,11 +4360,7 @@ test "clipboard: a replica answers host pastes only on paste_request" {
     try t.expectEqual(@as(usize, 1), tv.primary_reads);
     // An old daemon never asks, so the replica keeps answering itself.
     comp.paste_by_request = false;
-    {
-        var b = wire.Builder.init(&buf, 0xff000000, 1);
-        b.putString("text/plain;charset=utf-8");
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 0xff000000, "receive", .{"text/plain;charset=utf-8"});
     try t.expectEqual(@as(usize, 2), tv.clip_reads);
 }
 
@@ -4630,32 +4368,13 @@ test "wlr-data-control: surfaceless copy + paste, distinct opcodes" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [80]u8 = undefined;
 
-    { // registry(2) + bind manager(name 12) → 3
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 2, 0);
-        b1.putUint(12);
-        b1.putString("zwlr_data_control_manager_v1");
-        b1.putUint(1);
-        b1.putNewId(3);
-        try req(&comp, try b1.finish());
-    }
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 12, "zwlr_data_control_manager_v1", 1, 3);
     comp.clearOut(); // drop the registry globals; only events below matter
-    { // create_data_source(4) + offer + get_data_device(5, seat 0)
-        var b = wire.Builder.init(&buf, 3, 0); // create_data_source
-        b.putNewId(4);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 4, 0); // source.offer(mime)
-        b1.putString("text/plain;charset=utf-8");
-        try req(&comp, try b1.finish());
-        var b2 = wire.Builder.init(&buf, 3, 1); // get_data_device(id, seat)
-        b2.putNewId(5);
-        b2.putObject(0);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 3, "create_data_source", .{4});
+    try send(&comp, 4, "offer", .{"text/plain;charset=utf-8"});
+    try send(&comp, 3, "get_data_device", .{ 5, 0 });
     // get_data_device must advertise the current selection right away
     // (no focus event drives it for a surfaceless client): data_offer,
     // offer(mime), selection — selection on op 1 (vs wl_data_device 5).
@@ -4668,21 +4387,13 @@ test "wlr-data-control: surfaceless copy + paste, distinct opcodes" {
         try t.expectEqual([2]u32{ 0xff000000, 0 }, evs.items[1]); // offer(mime)
         try t.expectEqual([2]u32{ 5, 1 }, evs.items[2]); // selection (op 1)
     }
-    { // device.set_selection(source 4) — op 0, no serial arg
-        var b = wire.Builder.init(&buf, 5, 0);
-        b.putObject(4);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 5, "set_selection", .{4}); // no serial here
     try t.expectEqual(@as(u32, 4), tv.clip_source);
     try t.expectEqualStrings("text/plain;charset=utf-8", tv.clip_mime[0..tv.clip_mime_len]);
 
     // The other direction: receive on the offer-on-bind object → read.
     comp.clearOut();
-    {
-        var b = wire.Builder.init(&buf, 0xff000000, 0); // offer.receive (op 0)
-        b.putString("text/plain;charset=utf-8");
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 0xff000000, "receive", .{"text/plain;charset=utf-8"});
     try t.expectEqual(@as(usize, 1), tv.clip_reads);
 }
 
@@ -4690,91 +4401,33 @@ test "popup lifecycle: positioner place, configure, frame, grab dismiss" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
     // registry(2), compositor(3), shm(4), wm_base(5); toplevel
     // surface 6 with xdg 7 + toplevel 8, committed once.
-    {
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 2, 0);
-        b1.putUint(1);
-        b1.putString("wl_compositor");
-        b1.putUint(4);
-        b1.putNewId(3);
-        try req(&comp, try b1.finish());
-        var b2 = wire.Builder.init(&buf, 2, 0);
-        b2.putUint(2);
-        b2.putString("wl_shm");
-        b2.putUint(1);
-        b2.putNewId(4);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 2, 0);
-        b3.putUint(5);
-        b3.putString("xdg_wm_base");
-        b3.putUint(2);
-        b3.putNewId(5);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 3, 0);
-        b4.putNewId(6);
-        try req(&comp, try b4.finish());
-        var b5 = wire.Builder.init(&buf, 5, 2);
-        b5.putNewId(7);
-        b5.putObject(6);
-        try req(&comp, try b5.finish());
-        var b6 = wire.Builder.init(&buf, 7, 1);
-        b6.putNewId(8);
-        try req(&comp, try b6.finish());
-        var b7 = wire.Builder.init(&buf, 6, 6); // commit
-        try req(&comp, try b7.finish());
-    }
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
+    try bindGlobal(&comp, 2, "wl_shm", 1, 4);
+    try bindGlobal(&comp, 5, "xdg_wm_base", 2, 5);
+    try send(&comp, 3, "create_surface", .{6});
+    try send(&comp, 5, "get_xdg_surface", .{ 7, 6 });
+    try send(&comp, 7, "get_toplevel", .{8});
+    try send(&comp, 6, "commit", .{});
 
     // Positioner 9: 100x200 menu anchored bottom-left of a rect at
     // (10, 20, 30, 40), gravity bottom-right → lands at (10, 60).
-    {
-        var b = wire.Builder.init(&buf, 5, 1); // create_positioner
-        b.putNewId(9);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 9, 1); // set_size
-        b1.putInt(100);
-        b1.putInt(200);
-        try req(&comp, try b1.finish());
-        var b2 = wire.Builder.init(&buf, 9, 2); // set_anchor_rect
-        b2.putInt(10);
-        b2.putInt(20);
-        b2.putInt(30);
-        b2.putInt(40);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 9, 3); // anchor bottom_left
-        b3.putUint(6);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 9, 4); // gravity bottom_right
-        b4.putUint(8);
-        try req(&comp, try b4.finish());
-    }
+    try send(&comp, 5, "create_positioner", .{9});
+    try send(&comp, 9, "set_size", .{ 100, 200 });
+    try send(&comp, 9, "set_anchor_rect", .{ 10, 20, 30, 40 });
+    try send(&comp, 9, "set_anchor", .{6}); // bottom_left
+    try send(&comp, 9, "set_gravity", .{8}); // bottom_right
 
     // Popup: surface 10, xdg 11, popup 12, grab, commit.
     var popup_seen_at: [2]i32 = .{ -1, -1 };
     _ = &popup_seen_at;
-    {
-        var b = wire.Builder.init(&buf, 3, 0); // create_surface(10)
-        b.putNewId(10);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 5, 2); // get_xdg_surface(11, 10)
-        b1.putNewId(11);
-        b1.putObject(10);
-        try req(&comp, try b1.finish());
-        var b2 = wire.Builder.init(&buf, 11, 2); // get_popup(12, 7, 9)
-        b2.putNewId(12);
-        b2.putObject(7);
-        b2.putObject(9);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 12, 1); // grab(seat=0, serial)
-        b3.putObject(0);
-        b3.putUint(1);
-        try req(&comp, try b3.finish());
-    }
+    try send(&comp, 3, "create_surface", .{10});
+    try send(&comp, 5, "get_xdg_surface", .{ 11, 10 });
+    try send(&comp, 11, "get_popup", .{ 12, 7, 9 });
+    try send(&comp, 12, "grab", .{ 0, 1 });
     try t.expectEqual(@as(usize, 1), tv.popups);
     try t.expectEqual(@as(i32, 10), tv.popup_x);
     try t.expectEqual(@as(i32, 60), tv.popup_y);
@@ -4782,10 +4435,7 @@ test "popup lifecycle: positioner place, configure, frame, grab dismiss" {
 
     // First popup commit → xdg_popup.configure(10,60,100,200).
     comp.clearOut();
-    {
-        var b = wire.Builder.init(&buf, 10, 6);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 10, "commit", .{});
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
     try drainEvents(&comp, &evs);
@@ -4801,10 +4451,7 @@ test "popup lifecycle: positioner place, configure, frame, grab dismiss" {
     try t.expectEqual(@as(u32, 0), comp.grabbed_popup);
 
     // Destroy → popup_gone.
-    {
-        var b = wire.Builder.init(&buf, 12, 0);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 12, "destroy", .{});
     try t.expectEqual(@as(usize, 1), tv.popups_gone);
 }
 
@@ -4812,85 +4459,29 @@ test "set_cursor is not a destructor; cursor surfaces never reach the view" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
-    { // registry(2), seat bind(3), compositor bind(4)
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 2, 0);
-        b2.putUint(3);
-        b2.putString("wl_seat");
-        b2.putUint(1);
-        b2.putNewId(3);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 2, 0);
-        b3.putUint(1);
-        b3.putString("wl_compositor");
-        b3.putUint(1);
-        b3.putNewId(4);
-        try req(&comp, try b3.finish());
-    }
-    { // get_pointer(9)
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(9);
-        try req(&comp, try b.finish());
-    }
-    { // cursor surface (15) + set_cursor — the weston-terminal dance
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(15);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 9, 0); // set_cursor
-        b2.putUint(1);
-        b2.putObject(15);
-        b2.putInt(13);
-        b2.putInt(15);
-        try req(&comp, try b2.finish());
-        // pointer must survive — a second set_cursor still works
-        var b3 = wire.Builder.init(&buf, 9, 0);
-        b3.putUint(2);
-        b3.putObject(0);
-        b3.putInt(0);
-        b3.putInt(0);
-        try req(&comp, try b3.finish());
-    }
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 3, "wl_seat", 1, 3);
+    try bindGlobal(&comp, 1, "wl_compositor", 1, 4);
+    try send(&comp, 3, "get_pointer", .{9});
+    // A cursor surface (15), the weston-terminal dance.
+    try send(&comp, 4, "create_surface", .{15});
+    try send(&comp, 9, "set_cursor", .{ 1, 15, 13, 15 });
+    try send(&comp, 9, "set_cursor", .{ 2, 0, 0, 0 });
     try t.expect(!comp.dead);
     try t.expect(comp.objects.get(9) != null);
 
-    { // commit the cursor surface with a buffer → no view callback
-        var b = wire.Builder.init(&buf, 2, 0); // bind shm(5)
-        b.putUint(2);
-        b.putString("wl_shm");
-        b.putUint(1);
-        b.putNewId(5);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 5, 0); // pool(6, 16)
-        b2.putNewId(6);
-        b2.putInt(16);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 6, 0); // buffer(7) 2x2
-        b3.putNewId(7);
-        b3.putInt(0);
-        b3.putInt(2);
-        b3.putInt(2);
-        b3.putInt(8);
-        b3.putUint(0);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 15, 1); // attach
-        b4.putObject(7);
-        b4.putInt(0);
-        b4.putInt(0);
-        try req(&comp, try b4.finish());
-        var b5 = wire.Builder.init(&buf, 15, 6); // commit
-        try req(&comp, try b5.finish());
-    }
+    // Commit the cursor surface with a buffer: no view callback.
+    try bindGlobal(&comp, 2, "wl_shm", 1, 5);
+    try send(&comp, 5, "create_pool", .{ 6, 16 });
+    try send(&comp, 6, "create_buffer", .{ 7, 0, 2, 2, 8, 0 });
+    try send(&comp, 15, "attach", .{ 7, 0, 0 });
+    try send(&comp, 15, "commit", .{});
     try t.expectEqual(@as(usize, 0), tv.frames);
     try t.expect(!comp.dead);
 
-    { // release destroys the pointer for real
-        var b = wire.Builder.init(&buf, 9, 1);
-        try req(&comp, try b.finish());
-    }
+    // release destroys the pointer for real.
+    try send(&comp, 9, "release", .{});
     try t.expectEqual(@as(?*const protocol.Interface, null), comp.objects.get(9));
 }
 
@@ -4899,59 +4490,20 @@ test "extensions: cursor shape, viewporter, buffer scale" {
     var comp = try Compositor.init(t.allocator, tv.view());
     comp.output_scale = 2;
     defer comp.deinit();
-    var buf: [80]u8 = undefined;
 
-    { // registry(2); bind cursor(7)->3, viewporter(8)->4, compositor(1)->7
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 2, 0);
-        b1.putUint(7);
-        b1.putString("wp_cursor_shape_manager_v1");
-        b1.putUint(1);
-        b1.putNewId(3);
-        try req(&comp, try b1.finish());
-        var b2 = wire.Builder.init(&buf, 2, 0);
-        b2.putUint(8);
-        b2.putString("wp_viewporter");
-        b2.putUint(1);
-        b2.putNewId(4);
-        try req(&comp, try b2.finish());
-        var bc = wire.Builder.init(&buf, 2, 0);
-        bc.putUint(1);
-        bc.putString("wl_compositor");
-        bc.putUint(1);
-        bc.putNewId(7);
-        try req(&comp, try bc.finish());
-    }
-    { // cursor device(6) + set_shape(text=9) -> callback
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putNewId(6);
-        b.putObject(0);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 6, 1);
-        b1.putUint(1);
-        b1.putUint(9);
-        try req(&comp, try b1.finish());
-    }
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 7, "wp_cursor_shape_manager_v1", 1, 3);
+    try bindGlobal(&comp, 8, "wp_viewporter", 1, 4);
+    try bindGlobal(&comp, 1, "wl_compositor", 1, 7);
+    try send(&comp, 3, "get_pointer", .{ 6, 0 });
+    try send(&comp, 6, "set_shape", .{ 1, 9 }); // text
     try t.expectEqual(@as(u32, 9), tv.cursor);
 
-    { // surface(8): viewport inert, set_buffer_scale(2) tracked
-        var bs = wire.Builder.init(&buf, 7, 0); // create_surface(8)
-        bs.putNewId(8);
-        try req(&comp, try bs.finish());
-        var b = wire.Builder.init(&buf, 4, 1); // get_viewport(9, surf 8)
-        b.putNewId(9);
-        b.putObject(8);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 9, 2); // set_destination
-        b1.putInt(800);
-        b1.putInt(600);
-        try req(&comp, try b1.finish());
-        var b2 = wire.Builder.init(&buf, 8, 8); // wl_surface.set_buffer_scale(2)
-        b2.putInt(2);
-        try req(&comp, try b2.finish());
-    }
+    // The viewport is inert, the scale is tracked.
+    try send(&comp, 7, "create_surface", .{8});
+    try send(&comp, 4, "get_viewport", .{ 9, 8 });
+    try send(&comp, 9, "set_destination", .{ 800, 600 });
+    try send(&comp, 8, "set_buffer_scale", .{2});
     try t.expect(!comp.dead);
     try t.expectEqual(@as(i32, 2), comp.surfaces.get(8).?.buffer_scale);
 }
@@ -4960,41 +4512,18 @@ test "input region: staged on set, applied at commit" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
-    var b = wire.Builder.init(&buf, 1, 1); // registry(2)
-    b.putNewId(2);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 2, 0); // compositor(3)
-    b.putUint(1);
-    b.putString("wl_compositor");
-    b.putUint(1);
-    b.putNewId(3);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 3, 0); // surface(4)
-    b.putNewId(4);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 3, 1); // region(5)
-    b.putNewId(5);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 5, 1); // add(10,10,100,100)
-    b.putInt(10);
-    b.putInt(10);
-    b.putInt(100);
-    b.putInt(100);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 4, 5); // set_input_region(5)
-    b.putObject(5);
-    try req(&comp, try b.finish());
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 1, "wl_compositor", 1, 3);
+    try send(&comp, 3, "create_surface", .{4});
+    try send(&comp, 3, "create_region", .{5});
+    try send(&comp, 5, "add", .{ 10, 10, 100, 100 });
+    try send(&comp, 4, "set_input_region", .{5});
     try t.expectEqual(@as(usize, 999), tv.input_rects); // staged, not applied
-    b = wire.Builder.init(&buf, 4, 6); // commit
-    try req(&comp, try b.finish());
+    try send(&comp, 4, "commit", .{});
     try t.expectEqual(@as(usize, 1), tv.input_rects);
     // null region restores whole-surface input
-    b = wire.Builder.init(&buf, 4, 5);
-    b.putObject(0);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 4, 6);
-    try req(&comp, try b.finish());
+    try send(&comp, 4, "set_input_region", .{0});
+    try send(&comp, 4, "commit", .{});
     try t.expectEqual(@as(usize, 999), tv.input_rects);
 }
 
@@ -5002,57 +4531,25 @@ test "xdg-decoration: SSD negotiation reaches the view" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [80]u8 = undefined;
     // registry(2), compositor(3)→surface(4), wm_base(5)→xdg(6)→toplevel(7)
-    var b = wire.Builder.init(&buf, 1, 1);
-    b.putNewId(2);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 2, 0);
-    b.putUint(1);
-    b.putString("wl_compositor");
-    b.putUint(1);
-    b.putNewId(3);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 2, 0);
-    b.putUint(5);
-    b.putString("xdg_wm_base");
-    b.putUint(1);
-    b.putNewId(5);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 3, 0);
-    b.putNewId(4);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 5, 2);
-    b.putNewId(6);
-    b.putObject(4);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 6, 1);
-    b.putNewId(7);
-    try req(&comp, try b.finish());
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 1, "wl_compositor", 1, 3);
+    try bindGlobal(&comp, 5, "xdg_wm_base", 1, 5);
+    try send(&comp, 3, "create_surface", .{4});
+    try send(&comp, 5, "get_xdg_surface", .{ 6, 4 });
+    try send(&comp, 6, "get_toplevel", .{7});
     // bind decoration manager(name 10) → 8; decoration 9 on toplevel 7
-    b = wire.Builder.init(&buf, 2, 0);
-    b.putUint(10);
-    b.putString("zxdg_decoration_manager_v1");
-    b.putUint(1);
-    b.putNewId(8);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 8, 1);
-    b.putNewId(9);
-    b.putObject(7);
-    try req(&comp, try b.finish());
+    try bindGlobal(&comp, 10, "zxdg_decoration_manager_v1", 1, 8);
+    try send(&comp, 8, "get_toplevel_decoration", .{ 9, 7 });
     comp.clearOut();
-    b = wire.Builder.init(&buf, 9, 1); // set_mode(server_side)
-    b.putUint(2);
-    try req(&comp, try b.finish());
+    try send(&comp, 9, "set_mode", .{2}); // server_side
     try t.expectEqual(@as(?bool, true), tv.ssd);
     const p = (try pipe.peelUnit(comp.takeOut())).?;
     const hdr = (try wire.parseHeader(p.unit.payload)).?;
     try t.expectEqual(@as(u32, 9), hdr.object); // configure(mode)
     try t.expectEqual(@as(u32, 2), std.mem.readInt(u32, p.unit.payload[wire.header_size..][0..4], .little));
     // client_side flips it back
-    b = wire.Builder.init(&buf, 9, 1);
-    b.putUint(1);
-    try req(&comp, try b.finish());
+    try send(&comp, 9, "set_mode", .{1});
     try t.expectEqual(@as(?bool, false), tv.ssd);
 }
 
@@ -5060,11 +4557,8 @@ test "protocol violation produces wl_display.error and dead" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
     // bind on a nonexistent registry object
-    var b = wire.Builder.init(&buf, 99, 0);
-    b.putUint(1);
-    try req(&comp, try b.finish());
+    try sendOp(&comp, 99, 0, .{1});
     try t.expect(comp.dead);
     const bytes = comp.takeOut();
     const p = (try pipe.peelUnit(bytes)).?;
@@ -5077,46 +4571,16 @@ test "stale mirror bounds are never trusted" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [128]u8 = undefined;
 
     // Minimal dance up to a buffer whose extent exceeds the pool.
-    var b = wire.Builder.init(&buf, 1, 1);
-    b.putNewId(2);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 2, 0);
-    b.putUint(1);
-    b.putString("wl_compositor");
-    b.putUint(1);
-    b.putNewId(3);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 2, 0);
-    b.putUint(2);
-    b.putString("wl_shm");
-    b.putUint(1);
-    b.putNewId(4);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 3, 0);
-    b.putNewId(6);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 4, 0); // pool 16 bytes
-    b.putNewId(9);
-    b.putInt(16);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 9, 0); // buffer claims 4x4 stride 16
-    b.putNewId(10);
-    b.putInt(0);
-    b.putInt(4);
-    b.putInt(4);
-    b.putInt(16);
-    b.putUint(1);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 6, 1);
-    b.putObject(10);
-    b.putInt(0);
-    b.putInt(0);
-    try req(&comp, try b.finish());
-    b = wire.Builder.init(&buf, 6, 6); // commit
-    try req(&comp, try b.finish());
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 1, "wl_compositor", 1, 3);
+    try bindGlobal(&comp, 2, "wl_shm", 1, 4);
+    try send(&comp, 3, "create_surface", .{6});
+    try send(&comp, 4, "create_pool", .{ 9, 16 }); // 16 bytes
+    try send(&comp, 9, "create_buffer", .{ 10, 0, 4, 4, 16, 1 }); // claims 4x4, stride 16
+    try send(&comp, 6, "attach", .{ 10, 0, 0 });
+    try send(&comp, 6, "commit", .{});
 
     // No crash, no frame callback with garbage.
     try t.expectEqual(@as(usize, 0), tv.frames);
@@ -5127,56 +4591,21 @@ test "state_sync: serialize, restore into replica, windows replay" {
     var tv = TestView{};
     var brain = try Compositor.init(t.allocator, tv.view());
     defer brain.deinit();
-    var buf: [128]u8 = undefined;
 
-    { // get_registry(2)
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&brain, try b.finish());
-    }
+    try getRegistry(&brain);
     inline for (.{
         .{ 1, "wl_compositor", 4, 3 },
         .{ 2, "wl_shm", 1, 4 },
         .{ 5, "xdg_wm_base", 2, 5 },
     }) |bind| {
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(bind[0]);
-        b.putString(bind[1]);
-        b.putUint(bind[2]);
-        b.putNewId(bind[3]);
-        try req(&brain, try b.finish());
+        try bindGlobal(&brain, bind[0], bind[1], bind[2], bind[3]);
     }
-    { // create_surface -> 6
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(6);
-        try req(&brain, try b.finish());
-    }
-    { // get_xdg_surface(7, 6)
-        var b = wire.Builder.init(&buf, 5, 2);
-        b.putNewId(7);
-        b.putObject(6);
-        try req(&brain, try b.finish());
-    }
-    { // get_toplevel(8)
-        var b = wire.Builder.init(&buf, 7, 1);
-        b.putNewId(8);
-        try req(&brain, try b.finish());
-    }
-    { // set_title("hello")
-        var b = wire.Builder.init(&buf, 8, 2);
-        b.putString("hello");
-        try req(&brain, try b.finish());
-    }
-    { // initial commit (xdg dance)
-        var b = wire.Builder.init(&buf, 6, 6);
-        try req(&brain, try b.finish());
-    }
-    { // create_pool(9, fd, 16)
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(9);
-        b.putInt(16);
-        try req(&brain, try b.finish());
-    }
+    try send(&brain, 3, "create_surface", .{6});
+    try send(&brain, 5, "get_xdg_surface", .{ 7, 6 });
+    try send(&brain, 7, "get_toplevel", .{8});
+    try send(&brain, 8, "set_title", .{"hello"});
+    try send(&brain, 6, "commit", .{});
+    try send(&brain, 4, "create_pool", .{ 9, 16 });
     var px: [16]u8 = undefined;
     for (&px, 0..) |*p, i| p.* = @intCast(i + 100);
     { // pool bytes side-band
@@ -5185,25 +4614,9 @@ test "state_sync: serialize, restore into replica, windows replay" {
         try pipe.appendPoolUpdate(&unit, t.allocator, 9, 0, &px);
         try brain.feed(unit.items);
     }
-    { // create_buffer(10, 0, 2x2, stride 8, xrgb)
-        var b = wire.Builder.init(&buf, 9, 0);
-        b.putNewId(10);
-        b.putInt(0);
-        b.putInt(2);
-        b.putInt(2);
-        b.putInt(8);
-        b.putUint(1);
-        try req(&brain, try b.finish());
-    }
-    { // attach + commit
-        var b = wire.Builder.init(&buf, 6, 1);
-        b.putObject(10);
-        b.putInt(0);
-        b.putInt(0);
-        try req(&brain, try b.finish());
-        var b2 = wire.Builder.init(&buf, 6, 6);
-        try req(&brain, try b2.finish());
-    }
+    try send(&brain, 9, "create_buffer", .{ 10, 0, 2, 2, 8, 1 });
+    try send(&brain, 6, "attach", .{ 10, 0, 0 });
+    try send(&brain, 6, "commit", .{});
     try t.expectEqual(@as(usize, 1), tv.frames);
 
     const blob = try brain.serializeState(t.allocator);
@@ -5231,11 +4644,7 @@ test "state_sync: serialize, restore into replica, windows replay" {
 
     // The replica keeps tracking the LIVE stream: a set_title on the
     // restored object id must land (objects map survived the trip).
-    { // set_title("world") on toplevel 8
-        var b = wire.Builder.init(&buf, 8, 2);
-        b.putString("world");
-        try req(&replica, try b.finish());
-    }
+    try send(&replica, 8, "set_title", .{"world"});
     try t.expectEqualStrings("world", tv2.title_buf[0..tv2.title_len]);
 
     // Replica output is DISCARDED by callers; verify discarding is
@@ -5251,37 +4660,18 @@ test "state_sync: role-less surfaces with a buffer never replay as windows" {
     var tv = TestView{};
     var brain = try Compositor.init(t.allocator, tv.view());
     defer brain.deinit();
-    var buf: [128]u8 = undefined;
 
     try getRegistry(&brain);
     try bindGlobal(&brain, 1, "wl_compositor", 4, 3);
     try bindGlobal(&brain, 2, "wl_shm", 1, 4);
     try bindGlobal(&brain, 5, "xdg_wm_base", 2, 5);
-    { // toplevel: surface 6, xdg_surface 7, xdg_toplevel 8, initial commit
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(6);
-        try req(&brain, try b.finish());
-        var b2 = wire.Builder.init(&buf, 5, 2);
-        b2.putNewId(7);
-        b2.putObject(6);
-        try req(&brain, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 7, 1);
-        b3.putNewId(8);
-        try req(&brain, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 6, 6);
-        try req(&brain, try b4.finish());
-    }
-    { // the role-less surface: 11
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(11);
-        try req(&brain, try b.finish());
-    }
-    { // create_pool(9, fd, 32)
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(9);
-        b.putInt(32);
-        try req(&brain, try b.finish());
-    }
+    try send(&brain, 3, "create_surface", .{6});
+    try send(&brain, 5, "get_xdg_surface", .{ 7, 6 });
+    try send(&brain, 7, "get_toplevel", .{8});
+    try send(&brain, 6, "commit", .{});
+    // The role-less surface.
+    try send(&brain, 3, "create_surface", .{11});
+    try send(&brain, 4, "create_pool", .{ 9, 32 });
     var px: [32]u8 = undefined;
     for (&px, 0..) |*p, i| p.* = @intCast(i + 1);
     {
@@ -5292,21 +4682,9 @@ test "state_sync: role-less surfaces with a buffer never replay as windows" {
     }
     // Buffers 10 (toplevel) and 12 (icon): 2x2 xrgb each, stride 8.
     inline for (.{ .{ 10, 0, 6 }, .{ 12, 16, 11 } }) |spec| {
-        var b = wire.Builder.init(&buf, 9, 0);
-        b.putNewId(spec[0]);
-        b.putInt(spec[1]);
-        b.putInt(2);
-        b.putInt(2);
-        b.putInt(8);
-        b.putUint(1);
-        try req(&brain, try b.finish());
-        var b2 = wire.Builder.init(&buf, spec[2], 1); // attach
-        b2.putObject(spec[0]);
-        b2.putInt(0);
-        b2.putInt(0);
-        try req(&brain, try b2.finish());
-        var b3 = wire.Builder.init(&buf, spec[2], 6); // commit
-        try req(&brain, try b3.finish());
+        try send(&brain, 9, "create_buffer", .{ spec[0], spec[1], 2, 2, 8, 1 });
+        try send(&brain, spec[2], "attach", .{ spec[0], 0, 0 });
+        try send(&brain, spec[2], "commit", .{});
     }
     // Live: only the toplevel reached the view.
     try t.expectEqual(@as(usize, 1), tv.frames);
@@ -5333,38 +4711,18 @@ test "applyIntent: configure and request_close reach the app" {
     var tv = TestView{};
     var brain = try Compositor.init(t.allocator, tv.view());
     defer brain.deinit();
-    var buf: [128]u8 = undefined;
 
-    { // registry + binds + surface + toplevel (condensed)
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&brain, try b.finish());
-    }
+    try getRegistry(&brain);
     inline for (.{
         .{ 1, "wl_compositor", 4, 3 },
         .{ 5, "xdg_wm_base", 2, 5 },
     }) |bind| {
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(bind[0]);
-        b.putString(bind[1]);
-        b.putUint(bind[2]);
-        b.putNewId(bind[3]);
-        try req(&brain, try b.finish());
+        try bindGlobal(&brain, bind[0], bind[1], bind[2], bind[3]);
     }
-    {
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(6);
-        try req(&brain, try b.finish());
-        var b2 = wire.Builder.init(&buf, 5, 2);
-        b2.putNewId(7);
-        b2.putObject(6);
-        try req(&brain, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 7, 1);
-        b3.putNewId(8);
-        try req(&brain, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 6, 6); // commit -> configured
-        try req(&brain, try b4.finish());
-    }
+    try send(&brain, 3, "create_surface", .{6});
+    try send(&brain, 5, "get_xdg_surface", .{ 7, 6 });
+    try send(&brain, 7, "get_toplevel", .{8});
+    try send(&brain, 6, "commit", .{});
     brain.clearOut();
 
     { // configure intent: 640x480, activated|maximized
@@ -5403,20 +4761,11 @@ test "applyIntent: configure and request_close reach the app" {
 
 /// registry(2) + one bind, matching the client-side dance.
 fn bindGlobal(comp: *Compositor, name: u32, iface: []const u8, ver: u32, id: u32) !void {
-    var buf: [96]u8 = undefined;
-    var b = wire.Builder.init(&buf, 2, 0);
-    b.putUint(name);
-    b.putString(iface);
-    b.putUint(ver);
-    b.putNewId(id);
-    try req(comp, try b.finish());
+    try send(comp, 2, "bind", .{ name, iface, ver, id });
 }
 
 fn getRegistry(comp: *Compositor) !void {
-    var buf: [16]u8 = undefined;
-    var b = wire.Builder.init(&buf, 1, 1);
-    b.putNewId(2);
-    try req(comp, try b.finish());
+    try send(comp, 1, "get_registry", .{2});
 }
 
 test "Firefox: per-object seat versions gate pointer axis and repeat_info" {
@@ -5430,30 +4779,16 @@ test "Firefox: per-object seat versions gate pointer axis and repeat_info" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 6, 3);
     try bindGlobal(&comp, 3, "wl_seat", 5, 4); // old seat
     try bindGlobal(&comp, 3, "wl_seat", 8, 5); // modern seat
-    { // seat 4 (v5): get_pointer(6) + get_keyboard(7)
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 4, 1);
-        b2.putNewId(7);
-        try req(&comp, try b2.finish());
-    }
-    { // seat 5 (v8): get_pointer(8)
-        var b = wire.Builder.init(&buf, 5, 0);
-        b.putNewId(8);
-        try req(&comp, try b.finish());
-    }
-    { // create_surface(10) so the pointer has a focus target
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(10);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 4, "get_pointer", .{6}); // v5
+    try send(&comp, 4, "get_keyboard", .{7}); // v5
+    try send(&comp, 5, "get_pointer", .{8}); // v8
+    // The pointer needs a focus target.
+    try send(&comp, 3, "create_surface", .{10});
     comp.clearOut();
 
     try comp.pointerEnter(10, 4, 4);
@@ -5474,21 +4809,13 @@ test "Firefox: per-object seat versions gate pointer axis and repeat_info" {
     // A v3 seat's keyboard predates repeat_info (v4) and must not get it.
     try bindGlobal(&comp, 3, "wl_seat", 3, 11);
     comp.clearOut();
-    { // get_keyboard(12) on the v3 seat
-        var b = wire.Builder.init(&buf, 11, 1);
-        b.putNewId(12);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 11, "get_keyboard", .{12}); // on the v3 seat
     evs.clearRetainingCapacity();
     try drainEvents(&comp, &evs);
     for (evs.items) |e| try t.expect(!(e[0] == 12 and e[1] == 5));
     // ...while the v8 seat's keyboard does.
     comp.clearOut();
-    { // get_keyboard(13) on the v8 seat
-        var b = wire.Builder.init(&buf, 5, 1);
-        b.putNewId(13);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 5, "get_keyboard", .{13}); // on the v8 seat
     evs.clearRetainingCapacity();
     try drainEvents(&comp, &evs);
     var saw_repeat = false;
@@ -5498,11 +4825,7 @@ test "Firefox: per-object seat versions gate pointer axis and repeat_info" {
     try t.expect(saw_repeat);
 
     // A v3 pointer gets neither the v5 frame nor any discrete event.
-    { // get_pointer(14) on the v3 seat
-        var b = wire.Builder.init(&buf, 11, 0);
-        b.putNewId(14);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 11, "get_pointer", .{14}); // on the v3 seat
     comp.clearOut();
     try comp.pointerAxis(0, 15.0, 120);
     evs.clearRetainingCapacity();
@@ -5519,7 +4842,6 @@ test "Firefox: content subsurface layers above the CSD root and takes input" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 6, 3);
@@ -5527,39 +4849,17 @@ test "Firefox: content subsurface layers above the CSD root and takes input" {
     try bindGlobal(&comp, 5, "xdg_wm_base", 6, 5);
     try bindGlobal(&comp, 11, "wl_subcompositor", 1, 6);
 
-    { // root surface 7 + xdg toplevel
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(7);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 5, 2); // get_xdg_surface(8, 7)
-        b2.putNewId(8);
-        b2.putObject(7);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 8, 1); // get_toplevel(9)
-        b3.putNewId(9);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 7, 6); // commit → configure
-        try req(&comp, try b4.finish());
-    }
-    { // content surface 10, subsurface of 7 at (10, 5)
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(10);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 6, 1); // get_subsurface(11, 10, 7)
-        b2.putNewId(11);
-        b2.putObject(10);
-        b2.putObject(7);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 11, 1); // set_position(10, 5)
-        b3.putInt(10);
-        b3.putInt(5);
-        try req(&comp, try b3.finish());
-    }
+    // Root surface 7.
+    try send(&comp, 3, "create_surface", .{7});
+    try send(&comp, 5, "get_xdg_surface", .{ 8, 7 });
+    try send(&comp, 8, "get_toplevel", .{9});
+    try send(&comp, 7, "commit", .{});
+    // Content surface 10, a subsurface of 7.
+    try send(&comp, 3, "create_surface", .{10});
+    try send(&comp, 6, "get_subsurface", .{ 11, 10, 7 });
+    try send(&comp, 11, "set_position", .{ 10, 5 });
     { // pool 12 with room for both buffers
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(12);
-        b.putInt(5600);
-        try req(&comp, try b.finish());
+        try send(&comp, 4, "create_pool", .{ 12, 5600 });
         var unit: std.ArrayList(u8) = .empty;
         defer unit.deinit(t.allocator);
         const px = try t.allocator.alloc(u8, 5600);
@@ -5568,40 +4868,12 @@ test "Firefox: content subsurface layers above the CSD root and takes input" {
         try pipe.appendPoolUpdate(&unit, t.allocator, 12, 0, px);
         try comp.feed(unit.items);
     }
-    { // create_buffer(13) root 40x30, create_buffer(14) sub 20x10
-        var b = wire.Builder.init(&buf, 12, 0);
-        b.putNewId(13);
-        b.putInt(0);
-        b.putInt(40);
-        b.putInt(30);
-        b.putInt(160);
-        b.putUint(0); // argb8888
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 12, 0);
-        b2.putNewId(14);
-        b2.putInt(4800);
-        b2.putInt(20);
-        b2.putInt(10);
-        b2.putInt(80);
-        b2.putUint(0);
-        try req(&comp, try b2.finish());
-    }
-    { // attach + commit both surfaces
-        var b = wire.Builder.init(&buf, 7, 1);
-        b.putObject(13);
-        b.putInt(0);
-        b.putInt(0);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 7, 6);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 10, 1);
-        b3.putObject(14);
-        b3.putInt(0);
-        b3.putInt(0);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 10, 6);
-        try req(&comp, try b4.finish());
-    }
+    try send(&comp, 12, "create_buffer", .{ 13, 0, 40, 30, 160, 0 });
+    try send(&comp, 12, "create_buffer", .{ 14, 4800, 20, 10, 80, 0 });
+    try send(&comp, 7, "attach", .{ 13, 0, 0 });
+    try send(&comp, 7, "commit", .{});
+    try send(&comp, 10, "attach", .{ 14, 0, 0 });
+    try send(&comp, 10, "commit", .{});
 
     // Both surfaces reached the view as frames (the subsurface is a
     // repaint of the window, not a separate window).
@@ -5630,27 +4902,12 @@ test "Firefox: content subsurface layers above the CSD root and takes input" {
     try t.expectEqual(@as(f64, 2), outside.x);
 
     // A nested subsurface accumulates offsets and wins the hit.
-    { // surface 15, subsurface(16) of 10 at (2, 1)
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(15);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 6, 1);
-        b2.putNewId(16);
-        b2.putObject(15);
-        b2.putObject(10);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 16, 1); // set_position(2, 1)
-        b3.putInt(2);
-        b3.putInt(1);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 15, 1); // attach the sub buffer
-        b4.putObject(14);
-        b4.putInt(0);
-        b4.putInt(0);
-        try req(&comp, try b4.finish());
-        var b5 = wire.Builder.init(&buf, 15, 6);
-        try req(&comp, try b5.finish());
-    }
+    // Surface 15, a subsurface of 10, with the same buffer.
+    try send(&comp, 3, "create_surface", .{15});
+    try send(&comp, 6, "get_subsurface", .{ 16, 15, 10 });
+    try send(&comp, 16, "set_position", .{ 2, 1 });
+    try send(&comp, 15, "attach", .{ 14, 0, 0 });
+    try send(&comp, 15, "commit", .{});
     layers.clearRetainingCapacity();
     try comp.subtreeLayers(t.allocator, 7, &layers);
     try t.expectEqual(@as(usize, 2), layers.items.len);
@@ -5665,11 +4922,7 @@ test "Firefox: content subsurface layers above the CSD root and takes input" {
     // JBR's pattern: place the content subsurface BELOW the root. It
     // paints first and the root's own buffer covers it, so the hit
     // goes to the root.
-    { // place_below(sibling = parent 7)
-        var b = wire.Builder.init(&buf, 11, 3);
-        b.putObject(7);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 11, "place_below", .{7}); // the sibling is the parent
     layers.clearRetainingCapacity();
     try comp.subtreeLayers(t.allocator, 7, &layers);
     try t.expectEqual(@as(usize, 2), Compositor.belowCount(layers.items));
@@ -5678,16 +4931,10 @@ test "Firefox: content subsurface layers above the CSD root and takes input" {
 
     // A root that rejects the point (CSD shadow: input region excludes
     // it) hands the hit to the below-parent layer under it.
-    { // create_region(17), no rects → set_input_region + commit
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putNewId(17);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 7, 5); // set_input_region(17)
-        b2.putObject(17);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 7, 6);
-        try req(&comp, try b3.finish());
-    }
+    // A region without rects.
+    try send(&comp, 3, "create_region", .{17});
+    try send(&comp, 7, "set_input_region", .{17});
+    try send(&comp, 7, "commit", .{});
     const through = comp.hitTest(t.allocator, 7, 15, 8);
     try t.expectEqual(@as(u32, 15), through.sid);
 }
@@ -5702,7 +4949,6 @@ test "libdecor shadow: add+subtract input region moves pointer focus back to the
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 6, 3);
@@ -5710,79 +4956,27 @@ test "libdecor shadow: add+subtract input region moves pointer focus back to the
     try bindGlobal(&comp, 5, "xdg_wm_base", 6, 5);
     try bindGlobal(&comp, 11, "wl_subcompositor", 1, 6);
     try bindGlobal(&comp, 3, "wl_seat", 5, 20);
-    { // get_pointer(21)
-        var b = wire.Builder.init(&buf, 20, 0);
-        b.putNewId(21);
-        try req(&comp, try b.finish());
-    }
-    { // root surface 7 + xdg toplevel
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(7);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 5, 2);
-        b2.putNewId(8);
-        b2.putObject(7);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 8, 1);
-        b3.putNewId(9);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 7, 6);
-        try req(&comp, try b4.finish());
-    }
-    { // shadow surface 10, subsurface of 7 at (-24, -48), never place_below
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(10);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 6, 1);
-        b2.putNewId(11);
-        b2.putObject(10);
-        b2.putObject(7);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 11, 1);
-        b3.putInt(-24);
-        b3.putInt(-48);
-        try req(&comp, try b3.finish());
-    }
+    try send(&comp, 20, "get_pointer", .{21});
+    // Root surface 7.
+    try send(&comp, 3, "create_surface", .{7});
+    try send(&comp, 5, "get_xdg_surface", .{ 8, 7 });
+    try send(&comp, 8, "get_toplevel", .{9});
+    try send(&comp, 7, "commit", .{});
+    // Shadow surface 10, never placed below.
+    try send(&comp, 3, "create_surface", .{10});
+    try send(&comp, 6, "get_subsurface", .{ 11, 10, 7 });
+    try send(&comp, 11, "set_position", .{ -24, -48 });
     { // pool 12: 640x480 root + 688x552 shadow (4 bytes/px)
         const root_bytes: i32 = 640 * 480 * 4;
         const total: i32 = root_bytes + 688 * 552 * 4;
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(12);
-        b.putInt(total);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 12, 0); // create_buffer(13) root
-        b1.putNewId(13);
-        b1.putInt(0);
-        b1.putInt(640);
-        b1.putInt(480);
-        b1.putInt(640 * 4);
-        b1.putUint(0);
-        try req(&comp, try b1.finish());
-        var b2 = wire.Builder.init(&buf, 12, 0); // create_buffer(14) shadow
-        b2.putNewId(14);
-        b2.putInt(root_bytes);
-        b2.putInt(688);
-        b2.putInt(552);
-        b2.putInt(688 * 4);
-        b2.putUint(0);
-        try req(&comp, try b2.finish());
+        try send(&comp, 4, "create_pool", .{ 12, total });
+        try send(&comp, 12, "create_buffer", .{ 13, 0, 640, 480, 640 * 4, 0 }); // root
+        try send(&comp, 12, "create_buffer", .{ 14, root_bytes, 688, 552, 688 * 4, 0 }); // shadow
     }
-    { // attach + commit both
-        var b = wire.Builder.init(&buf, 7, 1);
-        b.putObject(13);
-        b.putInt(0);
-        b.putInt(0);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 7, 6);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 10, 1);
-        b3.putObject(14);
-        b3.putInt(0);
-        b3.putInt(0);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 10, 6);
-        try req(&comp, try b4.finish());
-    }
+    try send(&comp, 7, "attach", .{ 13, 0, 0 });
+    try send(&comp, 7, "commit", .{});
+    try send(&comp, 10, "attach", .{ 14, 0, 0 });
+    try send(&comp, 10, "commit", .{});
     // Before any input region the shadow (above, whole input) wins the
     // window centre — what the viewer's hit test sends.
     const first = comp.hitTest(t.allocator, 7, 320, 240);
@@ -5793,28 +4987,11 @@ test "libdecor shadow: add+subtract input region moves pointer focus back to the
     try t.expectEqual(@as(u32, 10), comp.pointer_focus);
     comp.clearOut();
 
-    { // region 15: add(0,0,688,552) subtract(24,48,640,480) -> shadow, commit
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putNewId(15);
-        try req(&comp, try b.finish());
-        var b1 = wire.Builder.init(&buf, 15, 1);
-        b1.putInt(0);
-        b1.putInt(0);
-        b1.putInt(688);
-        b1.putInt(552);
-        try req(&comp, try b1.finish());
-        var b2 = wire.Builder.init(&buf, 15, 2);
-        b2.putInt(24);
-        b2.putInt(48);
-        b2.putInt(640);
-        b2.putInt(480);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 10, 5);
-        b3.putObject(15);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 10, 6);
-        try req(&comp, try b4.finish());
-    }
+    try send(&comp, 3, "create_region", .{15});
+    try send(&comp, 15, "add", .{ 0, 0, 688, 552 });
+    try send(&comp, 15, "subtract", .{ 24, 48, 640, 480 });
+    try send(&comp, 10, "set_input_region", .{15});
+    try send(&comp, 10, "commit", .{});
     // The centre now belongs to the app surface, in ITS coordinates,
     // and focus moved there on the commit itself: leave(10), enter(7).
     const after = comp.hitTest(t.allocator, 7, 320, 240);
@@ -5848,13 +5025,8 @@ test "libdecor shadow: add+subtract input region moves pointer focus back to the
     // A held button pins focus: no refocus mid-click.
     try comp.pointerEnter(10, 300, 300);
     try comp.pointerButton(0x110, true);
-    {
-        var b = wire.Builder.init(&buf, 10, 5); // set_input_region(null)
-        b.putObject(0);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 10, 6);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 10, "set_input_region", .{0}); // null
+    try send(&comp, 10, "commit", .{});
     try t.expectEqual(@as(u32, 10), comp.pointer_focus);
     try comp.pointerButton(0x110, false);
 }
@@ -5865,7 +5037,6 @@ test "v6 compositor / v6 wm_base / v4 output obligations" {
     defer comp.deinit();
     comp.output_width = 1234;
     comp.output_height = 777;
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 6, 3);
@@ -5883,30 +5054,16 @@ test "v6 compositor / v6 wm_base / v4 output obligations" {
     };
     try t.expectEqualSlices([2]u32, &out_expect, evs.items);
 
-    { // create_surface → preferred buffer scale + transform
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 3, "create_surface", .{6});
     evs.clearRetainingCapacity();
     try drainEvents(&comp, &evs);
     const surf_expect = [_][2]u32{ .{ 6, 2 }, .{ 6, 3 } };
     try t.expectEqualSlices([2]u32, &surf_expect, evs.items);
 
-    { // xdg dance
-        var b = wire.Builder.init(&buf, 4, 2); // get_xdg_surface(7, 6)
-        b.putNewId(7);
-        b.putObject(6);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 7, 1); // get_toplevel(8)
-        b2.putNewId(8);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 4, "get_xdg_surface", .{ 7, 6 });
+    try send(&comp, 7, "get_toplevel", .{8});
     comp.clearOut();
-    { // first commit → bounds + capabilities + configure
-        var b = wire.Builder.init(&buf, 6, 6);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 6, "commit", .{});
     try expectEventWords(&comp, 8, 2, &.{ 1234, 777 });
     evs.clearRetainingCapacity();
     try drainEvents(&comp, &evs);
@@ -5924,19 +5081,12 @@ test "seat v8: wheel scrolls carry axis_value120" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 3, "wl_seat", 8, 3);
     try bindGlobal(&comp, 1, "wl_compositor", 4, 4);
-    { // surface 5, pointer 6
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(5);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 3, 0);
-        b2.putNewId(6);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 4, "create_surface", .{5});
+    try send(&comp, 3, "get_pointer", .{6});
     try comp.pointerEnter(5, 1, 1);
     comp.clearOut();
 
@@ -5962,7 +5112,6 @@ test "seat v9: every axis event is preceded by axis_relative_direction" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 3, "wl_seat", 9, 3);
@@ -5971,20 +5120,11 @@ test "seat v9: every axis event is preceded by axis_relative_direction" {
     // the viewer gate by itself.
     try t.expect(comp.used_post_v8_request);
     try bindGlobal(&comp, 1, "wl_compositor", 4, 4);
-    { // surface 5, pointer 6 (v9), plus a v8 pointer 7 from a v8 seat
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(5);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 3, 0);
-        b2.putNewId(6);
-        try req(&comp, try b2.finish());
-    }
+    // Pointer 6 (v9), plus a v8 pointer 7 from a v8 seat.
+    try send(&comp, 4, "create_surface", .{5});
+    try send(&comp, 3, "get_pointer", .{6});
     try bindGlobal(&comp, 3, "wl_seat", 8, 8);
-    {
-        var b = wire.Builder.init(&buf, 8, 0);
-        b.putNewId(7);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 8, "get_pointer", .{7});
     try comp.pointerEnter(5, 1, 1);
     comp.clearOut();
 
@@ -6020,7 +5160,6 @@ test "core destructors: release drops the global, not what it made" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&comp);
     // Pre-v9 replica tables cap these binds at 6/1/3, so binding
@@ -6032,27 +5171,13 @@ test "core destructors: release drops the global, not what it made" {
     try bindGlobal(&comp, 2, "wl_shm", 2, 4);
     try bindGlobal(&comp, 6, "wl_data_device_manager", 4, 5);
 
-    { // a surface (3) and a data source (5) that must outlive their factories
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 5, 0);
-        b2.putNewId(7);
-        try req(&comp, try b2.finish());
-    }
+    // A surface and a data source that must outlive their factories.
+    try send(&comp, 3, "create_surface", .{6});
+    try send(&comp, 5, "create_data_source", .{7});
 
-    { // wl_compositor.release
-        var b = wire.Builder.init(&buf, 3, 2);
-        try req(&comp, try b.finish());
-    }
-    { // wl_shm.release
-        var b = wire.Builder.init(&buf, 4, 1);
-        try req(&comp, try b.finish());
-    }
-    { // wl_data_device_manager.release
-        var b = wire.Builder.init(&buf, 5, 2);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 3, "release", .{});
+    try send(&comp, 4, "release", .{});
+    try send(&comp, 5, "release", .{});
     try t.expect(!comp.dead);
     try t.expect(comp.objects.get(3) == null);
     try t.expect(comp.objects.get(4) == null);
@@ -6060,11 +5185,7 @@ test "core destructors: release drops the global, not what it made" {
     // The children are untouched: the surface still exists and the
     // data source still takes offers.
     try t.expect(comp.surfaces.get(6) != null);
-    {
-        var b = wire.Builder.init(&buf, 7, 0); // wl_data_source.offer
-        b.putString("text/plain");
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 7, "offer", .{"text/plain"});
     try t.expect(!comp.dead);
     // Pre-v9 replicas have no such requests in their tables.
     try t.expect(comp.used_post_v8_request);
@@ -6074,17 +5195,13 @@ test "wl_fixes: destroy_registry frees the registry, rejects other objects" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 24, "wl_fixes", 1, 3);
     try bindGlobal(&comp, 1, "wl_compositor", 7, 4);
 
-    { // destroy_registry on the compositor, not a registry: refused
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putObject(4);
-        try req(&comp, try b.finish());
-    }
+    // Not a registry: refused.
+    try send(&comp, 3, "destroy_registry", .{4});
     try t.expect(comp.dead);
 
     var tv2 = TestView{};
@@ -6092,15 +5209,11 @@ test "wl_fixes: destroy_registry frees the registry, rejects other objects" {
     defer comp2.deinit();
     try getRegistry(&comp2);
     try bindGlobal(&comp2, 24, "wl_fixes", 1, 3);
-    { // destroy_registry(2)
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putObject(2);
-        try req(&comp2, try b.finish());
-    }
+    try send(&comp2, 3, "destroy_registry", .{2});
     try t.expect(!comp2.dead);
     try t.expect(comp2.objects.get(2) == null);
     // Binding through the dead registry is now a protocol error.
-    try bindGlobal(&comp2, 1, "wl_compositor", 7, 5);
+    try sendOp(&comp2, 2, 0, .{ 1, "wl_compositor", 7, 5 });
     try t.expect(comp2.dead);
 }
 
@@ -6108,57 +5221,22 @@ test "wl_surface.get_release: done rides the buffer release, no_buffer otherwise
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 7, 3);
     try bindGlobal(&comp, 2, "wl_shm", 2, 4);
     try bindGlobal(&comp, 5, "xdg_wm_base", 2, 5);
-    { // surface 6 + xdg dance + first commit
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 5, 2);
-        b2.putNewId(7);
-        b2.putObject(6);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 7, 1);
-        b3.putNewId(8);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 6, 6);
-        try req(&comp, try b4.finish());
-    }
-    { // pool 9 (2x2 xrgb) + buffer 10
-        // create_pool sig "nhi": the fd occupies no wire bytes.
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(9);
-        b.putInt(16);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 9, 0);
-        b2.putNewId(10);
-        b2.putInt(0);
-        b2.putInt(2);
-        b2.putInt(2);
-        b2.putInt(8);
-        b2.putUint(1);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 3, "create_surface", .{6});
+    try send(&comp, 5, "get_xdg_surface", .{ 7, 6 });
+    try send(&comp, 7, "get_toplevel", .{8});
+    try send(&comp, 6, "commit", .{});
+    try send(&comp, 4, "create_pool", .{ 9, 16 });
+    try send(&comp, 9, "create_buffer", .{ 10, 0, 2, 2, 8, 1 });
 
-    { // attach(10) + get_release(11) + commit
-        var b = wire.Builder.init(&buf, 6, 1);
-        b.putObject(10);
-        b.putInt(0);
-        b.putInt(0);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 6, 11);
-        b2.putNewId(11);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 6, "attach", .{ 10, 0, 0 });
+    try send(&comp, 6, "get_release", .{11});
     comp.clearOut();
-    {
-        var b = wire.Builder.init(&buf, 6, 6);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 6, "commit", .{});
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
     try drainEvents(&comp, &evs);
@@ -6174,13 +5252,9 @@ test "wl_surface.get_release: done rides the buffer release, no_buffer otherwise
     try t.expect(comp.used_post_v8_request);
 
     // A content update with no attached buffer is the no_buffer error.
-    {
-        var b = wire.Builder.init(&buf, 6, 11);
-        b.putNewId(12);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 6, 6); // commit, nothing attached
-        try req(&comp, try b2.finish());
-    }
+    // Nothing attached.
+    try send(&comp, 6, "get_release", .{12});
+    try send(&comp, 6, "commit", .{});
     try t.expect(comp.dead);
 }
 
@@ -6188,32 +5262,16 @@ test "relative pointer + pointer lock: locked suppresses absolute motion" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 3, "wl_seat", 8, 3);
     try bindGlobal(&comp, 1, "wl_compositor", 4, 4);
     try bindGlobal(&comp, 14, "zwp_relative_pointer_manager_v1", 1, 5);
     try bindGlobal(&comp, 15, "zwp_pointer_constraints_v1", 1, 6);
-    { // surface 7, pointer 8, relative pointer 9, lock 10
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(7);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 3, 0);
-        b2.putNewId(8);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 5, 1); // get_relative_pointer
-        b3.putNewId(9);
-        b3.putObject(8);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 6, 1); // lock_pointer
-        b4.putNewId(10);
-        b4.putObject(7);
-        b4.putObject(8);
-        b4.putObject(0); // region: whole surface
-        b4.putUint(2); // persistent
-        try req(&comp, try b4.finish());
-    }
+    try send(&comp, 4, "create_surface", .{7});
+    try send(&comp, 3, "get_pointer", .{8});
+    try send(&comp, 5, "get_relative_pointer", .{ 9, 8 });
+    try send(&comp, 6, "lock_pointer", .{ 10, 7, 8, 0, 2 });
     comp.clearOut();
 
     try comp.pointerEnter(7, 5, 5);
@@ -6251,48 +5309,29 @@ test "relative pointer + pointer lock: locked suppresses absolute motion" {
     // neither keep the cursor hidden nor follow a recycled surface id.
     try comp.pointerEnter(7, 5, 5);
     try t.expect(tv.locked);
-    var destroy = wire.Builder.init(&buf, 7, 0);
-    try req(&comp, try destroy.finish());
+    try send(&comp, 7, "destroy", .{});
     try t.expect(!tv.locked);
-    var create = wire.Builder.init(&buf, 4, 0);
-    create.putNewId(7);
-    try req(&comp, try create.finish());
+    try send(&comp, 4, "create_surface", .{7});
     comp.clearOut();
     try comp.pointerEnter(7, 1, 1);
     try comp.pointerMotion(2, 2);
     evs.clearRetainingCapacity();
     try drainEvents(&comp, &evs);
     try t.expectEqualSlices([2]u32, &.{ .{ 8, 0 }, .{ 8, 5 }, .{ 8, 2 }, .{ 9, 0 }, .{ 8, 5 } }, evs.items);
-    var unlock = wire.Builder.init(&buf, 10, 0);
-    try req(&comp, try unlock.finish());
+    try send(&comp, 10, "destroy", .{});
 }
 
 test "primary selection: offer both ways + receive routing" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 13, "zwp_primary_selection_device_manager_v1", 1, 3);
-    { // source 4 with a text mime, device 5
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(4);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 4, 0);
-        b2.putString("text/plain;charset=utf-8");
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 3, 1);
-        b3.putNewId(5);
-        b3.putObject(0);
-        try req(&comp, try b3.finish());
-    }
-    { // app sets its primary selection → view offer
-        var b = wire.Builder.init(&buf, 5, 0);
-        b.putObject(4);
-        b.putUint(1);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 3, "create_source", .{4});
+    try send(&comp, 4, "offer", .{"text/plain;charset=utf-8"});
+    try send(&comp, 3, "get_device", .{ 5, 0 });
+    try send(&comp, 5, "set_selection", .{ 4, 1 });
     try t.expectEqual(@as(u32, 4), tv.primary_source);
 
     // Host announces ITS primary selection toward the device.
@@ -6310,11 +5349,8 @@ test "primary selection: offer both ways + receive routing" {
     };
     try t.expectEqualSlices([2]u32, &offer_expect, evs.items);
 
-    { // app pastes from it → primary_read (separate fd FIFO)
-        var b = wire.Builder.init(&buf, offer_id, 0); // receive
-        b.putString("text/plain;charset=utf-8");
-        try req(&comp, try b.finish());
-    }
+    // The app pastes from it: primary_read, a separate fd FIFO.
+    try send(&comp, offer_id, "receive", .{"text/plain;charset=utf-8"});
     try t.expectEqual(@as(usize, 1), tv.primary_reads);
 
     // Answer flows as a primary_data unit, not clip_data.
@@ -6331,20 +5367,14 @@ test "a replica learns whether a drag is accepted from the answer on an offer it
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
     comp.lenient = true;
-    var buf: [64]u8 = undefined;
     const offer = SERVER_IDS + 7;
     for ([_]?[]const u8{ "text/plain", null }) |mime| {
-        var b = wire.Builder.init(&buf, offer, 0); // accept
-        b.putUint(3);
-        b.putString(mime);
-        try req(&comp, try b.finish());
+        try sendOp(&comp, offer, 0, .{ 3, mime });
         try t.expectEqual(@as(?bool, mime != null), comp.drop_answer);
     }
     // A paste on a primary offer has the same opcode and is no answer.
     comp.drop_answer = null;
-    var b = wire.Builder.init(&buf, offer, 0); // receive
-    b.putString("text/plain;charset=utf-8");
-    try req(&comp, try b.finish());
+    try sendOp(&comp, offer, 0, .{"text/plain;charset=utf-8"});
     try t.expectEqual(@as(?bool, null), comp.drop_answer);
 }
 
@@ -6352,29 +5382,17 @@ test "text-input v3: enable/commit gates IM, commit_string + done" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 16, "zwp_text_input_manager_v3", 1, 3);
     try bindGlobal(&comp, 1, "wl_compositor", 4, 4);
-    { // surface 5, text input 6
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(5);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 3, 1); // get_text_input
-        b2.putNewId(6);
-        b2.putObject(0);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 4, "create_surface", .{5});
+    try send(&comp, 3, "get_text_input", .{ 6, 0 });
     try comp.keyboardEnter(5);
     comp.clearOut();
 
-    { // enable + commit → active
-        var b = wire.Builder.init(&buf, 6, 1);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 6, 7);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 6, "enable", .{});
+    try send(&comp, 6, "commit", .{});
     try t.expect(tv.text_active);
     try t.expectEqual(@as(usize, 1), tv.text_flips);
 
@@ -6388,12 +5406,8 @@ test "text-input v3: enable/commit gates IM, commit_string + done" {
     };
     try t.expectEqualSlices([2]u32, &ti_expect, evs.items);
 
-    { // disable + commit → inactive
-        var b = wire.Builder.init(&buf, 6, 2);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 6, 7);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 6, "disable", .{});
+    try send(&comp, 6, "commit", .{});
     try t.expect(!tv.text_active);
     try t.expectEqual(@as(usize, 2), tv.text_flips);
 }
@@ -6408,9 +5422,7 @@ test "destroying an accepted offer before release cancels instead of dropping" {
     comp.drag.accepted = true;
     comp.drag.action = 1;
     comp.clearOut();
-    var buf: [8]u8 = undefined;
-    var destroy = wire.Builder.init(&buf, comp.drag.offer, 2);
-    try req(&comp, try destroy.finish());
+    try send(&comp, comp.drag.offer, "destroy", .{});
     try comp.pointerButton(0x110, false);
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
@@ -6422,19 +5434,15 @@ test "destroying a drag origin leaves the live destination before cancelling" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [32]u8 = undefined;
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
     for ([_]u32{ 4, 5 }) |sid| {
-        var create = wire.Builder.init(&buf, 3, 0);
-        create.putNewId(sid);
-        try req(&comp, try create.finish());
+        try send(&comp, 3, "create_surface", .{sid});
     }
     try comp.data_devices.append(t.allocator, 6);
     comp.drag = .{ .active = true, .origin = 4, .focus = 5, .source = 7, .accepted = true, .action = 1 };
     comp.clearOut();
-    var destroy = wire.Builder.init(&buf, 4, 0);
-    try req(&comp, try destroy.finish());
+    try send(&comp, 4, "destroy", .{});
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
     try drainEvents(&comp, &evs);
@@ -6446,45 +5454,22 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 3, "wl_seat", 8, 3);
     try bindGlobal(&comp, 1, "wl_compositor", 4, 4);
     try bindGlobal(&comp, 6, "wl_data_device_manager", 3, 5);
-    { // surface 6, source 7 (uri-list, copy|move), device 8, pointer 9
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 5, 0);
-        b2.putNewId(7);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 7, 0);
-        b3.putString("text/uri-list");
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 7, 2); // set_actions(copy|move)
-        b4.putUint(3);
-        try req(&comp, try b4.finish());
-        var b5 = wire.Builder.init(&buf, 5, 1);
-        b5.putNewId(8);
-        b5.putObject(3);
-        try req(&comp, try b5.finish());
-        var b6 = wire.Builder.init(&buf, 3, 0);
-        b6.putNewId(9);
-        try req(&comp, try b6.finish());
-    }
+    try send(&comp, 4, "create_surface", .{6});
+    try send(&comp, 5, "create_data_source", .{7});
+    try send(&comp, 7, "offer", .{"text/uri-list"});
+    try send(&comp, 7, "set_actions", .{3}); // copy | move
+    try send(&comp, 5, "get_data_device", .{ 8, 3 });
+    try send(&comp, 3, "get_pointer", .{9});
     try comp.pointerEnter(6, 4, 4);
     try comp.pointerButton(0x110, true);
     comp.clearOut();
 
-    { // start_drag(source 7, origin 6, no icon, serial)
-        var b = wire.Builder.init(&buf, 8, 0);
-        b.putObject(7);
-        b.putObject(6);
-        b.putObject(0);
-        b.putUint(99);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 8, "start_drag", .{ 7, 6, 0, 99 });
     try t.expect(comp.drag.active);
     var offer_id = comp.drag.offer;
     try t.expect(offer_id != 0);
@@ -6519,10 +5504,7 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
         .{ .mask = 0, .preferred = 0, .announce = 0 },
         .{ .mask = 1, .preferred = 1, .announce = 1 },
     }) |step| {
-        var b = wire.Builder.init(&buf, offer_id, 4);
-        b.putUint(step.mask);
-        b.putUint(step.preferred);
-        try req(&comp, try b.finish());
+        try send(&comp, offer_id, "set_actions", .{ step.mask, step.preferred });
         if (step.announce) |action| {
             try expectEventWords(&comp, offer_id, 2, &.{action});
             try expectEventWords(&comp, 7, 5, &.{action});
@@ -6540,16 +5522,10 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
     offer_id = comp.drag.offer;
     comp.clearOut();
     { // target negotiates: set_actions + accept
-        var b = wire.Builder.init(&buf, offer_id, 4); // set_actions(copy, copy)
-        b.putUint(1);
-        b.putUint(1);
-        try req(&comp, try b.finish());
+        try send(&comp, offer_id, "set_actions", .{ 1, 1 }); // copy, copy
         try expectEventWords(&comp, offer_id, 2, &.{1});
         try expectEventWords(&comp, 7, 5, &.{1});
-        var b2 = wire.Builder.init(&buf, offer_id, 0); // accept
-        b2.putUint(99);
-        b2.putString("text/uri-list");
-        try req(&comp, try b2.finish());
+        try send(&comp, offer_id, "accept", .{ 99, "text/uri-list" });
     }
     evs.clearRetainingCapacity();
     try drainEvents(&comp, &evs);
@@ -6577,14 +5553,10 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
     try t.expectEqualSlices([2]u32, &drop_expect, evs.items);
 
     // A delayed destroy from the previous enter must not sever this transfer.
-    var retire = wire.Builder.init(&buf, retired_offer, 2);
-    try req(&comp, try retire.finish());
+    try send(&comp, retired_offer, "destroy", .{});
 
-    { // receive routes to the SOURCE via a dnd_send unit
-        var b = wire.Builder.init(&buf, offer_id, 1);
-        b.putString("text/uri-list");
-        try req(&comp, try b.finish());
-    }
+    // receive goes to the SOURCE, as a dnd_send unit.
+    try send(&comp, offer_id, "receive", .{"text/uri-list"});
     {
         const bytes = comp.takeOut();
         var pos: usize = 0;
@@ -6602,10 +5574,7 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
         comp.clearOut();
     }
 
-    { // finish → dnd_finished, drag state cleared
-        var b = wire.Builder.init(&buf, offer_id, 3);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, offer_id, "finish", .{});
     evs.clearRetainingCapacity();
     try drainEvents(&comp, &evs);
     try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 7, 4 }}, evs.items);
@@ -6618,26 +5587,19 @@ test "a paced brain answers frame callbacks at 60 per second, the first one at o
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
     comp.pace_frames = true;
-    var buf: [64]u8 = undefined;
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
     try bindGlobal(&comp, 18, "wp_presentation", 1, 4);
     for ([_]u32{ 5, 6 }) |surface| {
-        var b = wire.Builder.init(&buf, 3, 0); // create_surface
-        b.putNewId(surface);
-        try req(&comp, try b.finish());
+        try send(&comp, 3, "create_surface", .{surface});
     }
     comp.clearOut();
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
     const Frame = struct {
         fn ask(c: *Compositor, surface: u32, cb: u32) !void {
-            var bytes: [64]u8 = undefined;
-            var b = wire.Builder.init(&bytes, surface, 3); // frame
-            b.putNewId(cb);
-            try req(c, try b.finish());
-            var b2 = wire.Builder.init(&bytes, surface, 6); // commit
-            try req(c, try b2.finish());
+            try send(c, surface, "frame", .{cb});
+            try send(c, surface, "commit", .{});
         }
     };
     const answered = [_][2]u32{ .{ 10, 0 }, .{ 1, 1 } }; // done, delete_id
@@ -6652,12 +5614,7 @@ test "a paced brain answers frame callbacks at 60 per second, the first one at o
     // Drawn again 2 ms later: both answers wait for the next frame, and
     // the id is not one a replica or a snapshot would still hold.
     comp.now_ms = 0xffff_fffa;
-    { // feedback(surface 5, id 11)
-        var b = wire.Builder.init(&buf, 4, 1);
-        b.putObject(5);
-        b.putNewId(11);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 4, "feedback", .{ 5, 11 });
     try Frame.ask(&comp, 5, 10);
     try t.expect(comp.objects.get(10) == null);
     evs.clearRetainingCapacity();
@@ -6679,10 +5636,7 @@ test "a paced brain answers frame callbacks at 60 per second, the first one at o
     try t.expectEqual(@as(?u32, 13), try comp.fireDueFrames());
 
     // A surface destroyed in between still frees its callback's id.
-    {
-        var b = wire.Builder.init(&buf, 5, 0); // destroy
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 5, "destroy", .{});
     comp.clearOut();
     comp.now_ms = 24;
     evs.clearRetainingCapacity();
@@ -6696,34 +5650,19 @@ test "xdg-activation, presentation-time, idle-inhibit, gestures" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 17, "xdg_activation_v1", 1, 3);
     try bindGlobal(&comp, 1, "wl_compositor", 4, 4);
-    { // surface 5
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(5);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 4, "create_surface", .{5});
     comp.clearOut();
-    { // token dance: get(6), commit → done
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 6, 3); // commit
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 3, "get_activation_token", .{6});
+    try send(&comp, 6, "commit", .{});
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
     try drainEvents(&comp, &evs);
     try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 6, 0 }}, evs.items);
-    { // activate(token, surface 5) → raise
-        var b = wire.Builder.init(&buf, 3, 2);
-        b.putString("whatever");
-        b.putObject(5);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 3, "activate", .{ "whatever", 5 });
     try t.expectEqual(@as(u32, 5), tv.raised);
 
     // Presentation: clock_id at bind, presented at commit.
@@ -6733,13 +5672,9 @@ test "xdg-activation, presentation-time, idle-inhibit, gestures" {
     try drainEvents(&comp, &evs);
     try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 7, 0 }}, evs.items); // clock_id
     { // feedback(surface 5, id 8) + commit
-        var b = wire.Builder.init(&buf, 7, 1);
-        b.putObject(5);
-        b.putNewId(8);
-        try req(&comp, try b.finish());
+        try send(&comp, 7, "feedback", .{ 5, 8 });
         comp.clearOut();
-        var b2 = wire.Builder.init(&buf, 5, 6); // commit
-        try req(&comp, try b2.finish());
+        try send(&comp, 5, "commit", .{});
     }
     evs.clearRetainingCapacity();
     try drainEvents(&comp, &evs);
@@ -6752,24 +5687,11 @@ test "xdg-activation, presentation-time, idle-inhibit, gestures" {
     // Idle inhibit + gestures: accepted, inert, never fatal.
     try bindGlobal(&comp, 19, "zwp_idle_inhibit_manager_v1", 1, 9);
     try bindGlobal(&comp, 20, "zwp_pointer_gestures_v1", 3, 10);
-    {
-        var b = wire.Builder.init(&buf, 9, 1); // create_inhibitor(11, 5)
-        b.putNewId(11);
-        b.putObject(5);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 11, 0); // inhibitor destroy
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 10, 0); // get_swipe(12, pointer 0)
-        b3.putNewId(12);
-        b3.putObject(0);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 10, 3); // get_hold(13, pointer 0)
-        b4.putNewId(13);
-        b4.putObject(0);
-        try req(&comp, try b4.finish());
-        var b5 = wire.Builder.init(&buf, 12, 0); // swipe destroy
-        try req(&comp, try b5.finish());
-    }
+    try send(&comp, 9, "create_inhibitor", .{ 11, 5 });
+    try send(&comp, 11, "destroy", .{});
+    try send(&comp, 10, "get_swipe_gesture", .{ 12, 0 });
+    try send(&comp, 10, "get_hold_gesture", .{ 13, 0 });
+    try send(&comp, 12, "destroy", .{});
     try t.expect(!comp.dead);
 }
 
@@ -6777,76 +5699,31 @@ test "xdg_popup.reposition: repositioned + configure + view move" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
     try bindGlobal(&comp, 5, "xdg_wm_base", 6, 4);
-    { // parent: surface 5 → xdg 6 → toplevel 7, committed
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(5);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 4, 2);
-        b2.putNewId(6);
-        b2.putObject(5);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 6, 1);
-        b3.putNewId(7);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 5, 6); // commit
-        try req(&comp, try b4.finish());
-    }
-    { // popup: surface 8 → xdg 9, positioner 10 (anchor tl, gravity br)
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(8);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 4, 2);
-        b2.putNewId(9);
-        b2.putObject(8);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 4, 1); // create_positioner
-        b3.putNewId(10);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 10, 1); // set_size(100, 50)
-        b4.putInt(100);
-        b4.putInt(50);
-        try req(&comp, try b4.finish());
-        var b5 = wire.Builder.init(&buf, 10, 2); // set_anchor_rect(10, 20, 1, 1)
-        b5.putInt(10);
-        b5.putInt(20);
-        b5.putInt(1);
-        b5.putInt(1);
-        try req(&comp, try b5.finish());
-        var b6 = wire.Builder.init(&buf, 10, 3); // anchor top-left
-        b6.putUint(5);
-        try req(&comp, try b6.finish());
-        var b7 = wire.Builder.init(&buf, 10, 4); // gravity bottom-right
-        b7.putUint(8);
-        try req(&comp, try b7.finish());
-        var b8 = wire.Builder.init(&buf, 9, 2); // get_popup(11, parent 6, pos 10)
-        b8.putNewId(11);
-        b8.putObject(6);
-        b8.putObject(10);
-        try req(&comp, try b8.finish());
-        var b9 = wire.Builder.init(&buf, 8, 6); // commit → initial configure
-        try req(&comp, try b9.finish());
-    }
+    // The parent.
+    try send(&comp, 3, "create_surface", .{5});
+    try send(&comp, 4, "get_xdg_surface", .{ 6, 5 });
+    try send(&comp, 6, "get_toplevel", .{7});
+    try send(&comp, 5, "commit", .{});
+    // The popup.
+    try send(&comp, 3, "create_surface", .{8});
+    try send(&comp, 4, "get_xdg_surface", .{ 9, 8 });
+    try send(&comp, 4, "create_positioner", .{10});
+    try send(&comp, 10, "set_size", .{ 100, 50 });
+    try send(&comp, 10, "set_anchor_rect", .{ 10, 20, 1, 1 });
+    try send(&comp, 10, "set_anchor", .{5}); // top_left
+    try send(&comp, 10, "set_gravity", .{8}); // bottom_right
+    try send(&comp, 9, "get_popup", .{ 11, 6, 10 });
+    try send(&comp, 8, "commit", .{});
     try t.expectEqual(@as(i32, 10), tv.popup_x);
     try t.expectEqual(@as(i32, 20), tv.popup_y);
     comp.clearOut();
 
-    { // move the anchor, reposition(pos 10, token 77)
-        var b = wire.Builder.init(&buf, 10, 2); // set_anchor_rect(30, 40, 1, 1)
-        b.putInt(30);
-        b.putInt(40);
-        b.putInt(1);
-        b.putInt(1);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 11, 2); // reposition
-        b2.putObject(10);
-        b2.putUint(77);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 10, "set_anchor_rect", .{ 30, 40, 1, 1 });
+    try send(&comp, 11, "reposition", .{ 10, 77 });
     try t.expectEqual(@as(usize, 1), tv.popup_moves);
     try t.expectEqual(@as(i32, 30), tv.popup_x);
     try t.expectEqual(@as(i32, 40), tv.popup_y);
@@ -6865,83 +5742,42 @@ test "destroying a keyboard-focused popup returns focus to its parent" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
     try bindGlobal(&comp, 5, "xdg_wm_base", 6, 4);
-    { // parent: surface 5 -> xdg 6 -> toplevel 7, committed
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(5);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 4, 2);
-        b2.putNewId(6);
-        b2.putObject(5);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 6, 1);
-        b3.putNewId(7);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 5, 6); // commit
-        try req(&comp, try b4.finish());
-    }
-    { // popup: surface 8 -> xdg 9, positioner 10, popup 11 on parent 6
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(8);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 4, 2);
-        b2.putNewId(9);
-        b2.putObject(8);
-        try req(&comp, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 4, 1); // create_positioner
-        b3.putNewId(10);
-        try req(&comp, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 10, 1); // set_size(100, 50)
-        b4.putInt(100);
-        b4.putInt(50);
-        try req(&comp, try b4.finish());
-        var b5 = wire.Builder.init(&buf, 10, 2); // set_anchor_rect(0, 0, 1, 1)
-        b5.putInt(0);
-        b5.putInt(0);
-        b5.putInt(1);
-        b5.putInt(1);
-        try req(&comp, try b5.finish());
-        var b6 = wire.Builder.init(&buf, 9, 2); // get_popup(11, parent 6, pos 10)
-        b6.putNewId(11);
-        b6.putObject(6);
-        b6.putObject(10);
-        try req(&comp, try b6.finish());
-        var b7 = wire.Builder.init(&buf, 8, 6); // commit
-        try req(&comp, try b7.finish());
-    }
+    // The parent.
+    try send(&comp, 3, "create_surface", .{5});
+    try send(&comp, 4, "get_xdg_surface", .{ 6, 5 });
+    try send(&comp, 6, "get_toplevel", .{7});
+    try send(&comp, 5, "commit", .{});
+    // The popup.
+    try send(&comp, 3, "create_surface", .{8});
+    try send(&comp, 4, "get_xdg_surface", .{ 9, 8 });
+    try send(&comp, 4, "create_positioner", .{10});
+    try send(&comp, 10, "set_size", .{ 100, 50 });
+    try send(&comp, 10, "set_anchor_rect", .{ 0, 0, 1, 1 });
+    try send(&comp, 9, "get_popup", .{ 11, 6, 10 });
+    try send(&comp, 8, "commit", .{});
 
     try comp.keyboardEnter(5);
     try comp.keyboardEnter(8); // grab: the popup takes the keyboard
     try t.expectEqual(@as(u32, 8), comp.keyboard_focus);
 
-    { // xdg_popup.destroy (GTK's path: the wl_surface is cached)
-        var b = wire.Builder.init(&buf, 11, 0);
-        try req(&comp, try b.finish());
-    }
+    // GTK's path: the wl_surface is cached.
+    try send(&comp, 11, "destroy", .{});
     // xdg_popup.grab semantics: focus falls back to the parent, not to
     // "nothing" (which desynchronizes the client's is-active latch).
     try t.expectEqual(@as(u32, 5), comp.keyboard_focus);
 
-    { // popup again on the cached surface: xdg 9 survived the role
-        // destroy, so get_popup(13, parent 6, pos 10) rebinds it.
-        var b = wire.Builder.init(&buf, 9, 2);
-        b.putNewId(13);
-        b.putObject(6);
-        b.putObject(10);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 8, 6); // commit
-        try req(&comp, try b2.finish());
-    }
+    // Popup again on the cached surface: xdg 9 survived the role destroy,
+    // so get_popup rebinds it.
+    try send(&comp, 9, "get_popup", .{ 13, 6, 10 });
+    try send(&comp, 8, "commit", .{});
     try comp.keyboardEnter(8);
     try t.expectEqual(@as(u32, 8), comp.keyboard_focus);
-    { // wl_surface.destroy on the focused popup: same fallback
-        var b = wire.Builder.init(&buf, 8, 0);
-        try req(&comp, try b.finish());
-    }
+    // Destroying the focused popup's surface falls back the same way.
+    try send(&comp, 8, "destroy", .{});
     try t.expectEqual(@as(u32, 5), comp.keyboard_focus);
 }
 
@@ -6949,26 +5785,16 @@ test "state sync v2: versions and input-protocol state round-trip" {
     var tv = TestView{};
     var brain = try Compositor.init(t.allocator, tv.view());
     defer brain.deinit();
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&brain);
     try bindGlobal(&brain, 3, "wl_seat", 8, 3);
     try bindGlobal(&brain, 1, "wl_compositor", 6, 4);
     try bindGlobal(&brain, 5, "xdg_wm_base", 6, 5);
     try bindGlobal(&brain, 16, "zwp_text_input_manager_v3", 1, 6);
-    { // surface 7, text input 8, enabled
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(7);
-        try req(&brain, try b.finish());
-        var b2 = wire.Builder.init(&buf, 6, 1);
-        b2.putNewId(8);
-        b2.putObject(0);
-        try req(&brain, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 8, 1); // enable
-        try req(&brain, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 8, 7); // commit
-        try req(&brain, try b4.finish());
-    }
+    try send(&brain, 4, "create_surface", .{7});
+    try send(&brain, 6, "get_text_input", .{ 8, 0 });
+    try send(&brain, 8, "enable", .{});
+    try send(&brain, 8, "commit", .{});
     try brain.keyboardEnter(7);
 
     const blob = try brain.serializeState(t.allocator);
@@ -6992,25 +5818,16 @@ test "fractional scale: set_scale re-announces, viewport sets logical size" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 6, 3);
     try bindGlobal(&comp, 8, "wp_viewporter", 1, 4);
     try bindGlobal(&comp, 21, "wp_fractional_scale_manager_v1", 1, 5);
     try bindGlobal(&comp, 2, "wl_shm", 1, 6);
-    { // surface 7
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(7);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 3, "create_surface", .{7});
     comp.clearOut();
-    { // get_fractional_scale(8, surface 7) → immediate preferred_scale
-        var b = wire.Builder.init(&buf, 5, 1);
-        b.putNewId(8);
-        b.putObject(7);
-        try req(&comp, try b.finish());
-    }
+    // preferred_scale comes at once.
+    try send(&comp, 5, "get_fractional_scale", .{ 8, 7 });
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
     try drainEvents(&comp, &evs);
@@ -7029,16 +5846,8 @@ test "fractional scale: set_scale re-announces, viewport sets logical size" {
     };
     try t.expectEqualSlices([2]u32, &rescale_expect, evs.items);
 
-    { // viewport(9) destination 100×50 logical
-        var b = wire.Builder.init(&buf, 4, 1); // get_viewport
-        b.putNewId(9);
-        b.putObject(7);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 9, 2); // set_destination
-        b2.putInt(100);
-        b2.putInt(50);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 4, "get_viewport", .{ 9, 7 });
+    try send(&comp, 9, "set_destination", .{ 100, 50 }); // logical
 
     // Commit a 150×75 physical buffer (1.5 × the 100×50 logical):
     // toplevel_frame must report lw=100, lh=50 with scale 1.
@@ -7053,36 +5862,16 @@ test "fractional scale: set_scale re-announces, viewport sets logical size" {
 
         // create_pool wl_msg so the object exists — the 'h' fd arg
         // carries no wire bytes (pool bytes ride the side-band unit).
-        var pb = wire.Builder.init(&buf, 6, 0);
-        pb.putNewId(10);
-        pb.putInt(150 * 75 * 4);
-        try req(&comp, try pb.finish());
-        var bb = wire.Builder.init(&buf, 10, 0); // create_buffer
-        bb.putNewId(11);
-        bb.putInt(0);
-        bb.putInt(150);
-        bb.putInt(75);
-        bb.putInt(150 * 4);
-        bb.putUint(0);
-        try req(&comp, try bb.finish());
-        var ab = wire.Builder.init(&buf, 7, 1); // attach
-        ab.putObject(11);
-        ab.putInt(0);
-        ab.putInt(0);
-        try req(&comp, try ab.finish());
+        try send(&comp, 6, "create_pool", .{ 10, 150 * 75 * 4 });
+        try send(&comp, 10, "create_buffer", .{ 11, 0, 150, 75, 150 * 4, 0 });
+        try send(&comp, 7, "attach", .{ 11, 0, 0 });
         // Needs a mapped role for pushFrame — make it a subsurface-free
         // toplevel via xdg? Simpler: subsurface role isn't available
         // here; bind wm_base and do the dance.
         try bindGlobal(&comp, 5, "xdg_wm_base", 6, 12);
-        var xb = wire.Builder.init(&buf, 12, 2); // get_xdg_surface(13, 7)
-        xb.putNewId(13);
-        xb.putObject(7);
-        try req(&comp, try xb.finish());
-        var tb = wire.Builder.init(&buf, 13, 1); // get_toplevel(14)
-        tb.putNewId(14);
-        try req(&comp, try tb.finish());
-        var cb = wire.Builder.init(&buf, 7, 6); // commit
-        try req(&comp, try cb.finish());
+        try send(&comp, 12, "get_xdg_surface", .{ 13, 7 });
+        try send(&comp, 13, "get_toplevel", .{14});
+        try send(&comp, 7, "commit", .{});
     }
     try t.expect(tv.frames >= 1);
     try t.expectEqual(@as(i32, 150), tv.last_w);
@@ -7104,7 +5893,6 @@ test "transient dialog: set_parent is delivered before the child's first frame" 
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 6, 3);
@@ -7112,37 +5900,17 @@ test "transient dialog: set_parent is delivered before the child's first frame" 
     try bindGlobal(&comp, 2, "wl_shm", 1, 12);
 
     // Parent toplevel: surface 6 → xdg_surface 7 → toplevel 8.
-    {
-        var b = wire.Builder.init(&buf, 3, 0); // create_surface(6)
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-        var xb = wire.Builder.init(&buf, 4, 2); // get_xdg_surface(7, 6)
-        xb.putNewId(7);
-        xb.putObject(6);
-        try req(&comp, try xb.finish());
-        var tb = wire.Builder.init(&buf, 7, 1); // get_toplevel(8)
-        tb.putNewId(8);
-        try req(&comp, try tb.finish());
-    }
+    try send(&comp, 3, "create_surface", .{6});
+    try send(&comp, 4, "get_xdg_surface", .{ 7, 6 });
+    try send(&comp, 7, "get_toplevel", .{8});
 
     // Dialog toplevel: surface 9 → xdg_surface 10 → toplevel 11, and
     // set_parent(8) at creation — BEFORE any buffer commit.
     tv.child_sid = 9;
-    {
-        var b = wire.Builder.init(&buf, 3, 0); // create_surface(9)
-        b.putNewId(9);
-        try req(&comp, try b.finish());
-        var xb = wire.Builder.init(&buf, 4, 2); // get_xdg_surface(10, 9)
-        xb.putNewId(10);
-        xb.putObject(9);
-        try req(&comp, try xb.finish());
-        var tb = wire.Builder.init(&buf, 10, 1); // get_toplevel(11)
-        tb.putNewId(11);
-        try req(&comp, try tb.finish());
-        var pb = wire.Builder.init(&buf, 11, 1); // set_parent(8)
-        pb.putObject(8);
-        try req(&comp, try pb.finish());
-    }
+    try send(&comp, 3, "create_surface", .{9});
+    try send(&comp, 4, "get_xdg_surface", .{ 10, 9 });
+    try send(&comp, 10, "get_toplevel", .{11});
+    try send(&comp, 11, "set_parent", .{8});
 
     // Parent resolved to the parent surface, and no frame yet.
     try t.expectEqual(@as(u32, 6), tv.child_parent);
@@ -7157,25 +5925,10 @@ test "transient dialog: set_parent is delivered before the child's first frame" 
         defer unit.deinit(t.allocator);
         try pipe.appendUnit(&unit, t.allocator, .pool_create, &meta);
         try comp.feed(unit.items);
-        var pb = wire.Builder.init(&buf, 12, 0); // wl_shm.create_pool(20)
-        pb.putNewId(20);
-        pb.putInt(400 * 300 * 4);
-        try req(&comp, try pb.finish());
-        var bb = wire.Builder.init(&buf, 20, 0); // create_buffer(21)
-        bb.putNewId(21);
-        bb.putInt(0);
-        bb.putInt(400);
-        bb.putInt(300);
-        bb.putInt(400 * 4);
-        bb.putUint(0);
-        try req(&comp, try bb.finish());
-        var ab = wire.Builder.init(&buf, 9, 1); // attach(21) to surface 9
-        ab.putObject(21);
-        ab.putInt(0);
-        ab.putInt(0);
-        try req(&comp, try ab.finish());
-        var cb = wire.Builder.init(&buf, 9, 6); // commit
-        try req(&comp, try cb.finish());
+        try send(&comp, 12, "create_pool", .{ 20, 400 * 300 * 4 });
+        try send(&comp, 20, "create_buffer", .{ 21, 0, 400, 300, 400 * 4, 0 });
+        try send(&comp, 9, "attach", .{ 21, 0, 0 });
+        try send(&comp, 9, "commit", .{});
     }
 
     // The frame landed, and the parent was known strictly before it.
@@ -7189,21 +5942,13 @@ test "host_drop: synthesized dnd delivers host data via drop_data" {
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    var buf: [64]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
     try bindGlobal(&comp, 3, "wl_seat", 8, 4);
     try bindGlobal(&comp, 6, "wl_data_device_manager", 3, 5);
-    { // surface 6, data device 7
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-        var b2 = wire.Builder.init(&buf, 5, 1);
-        b2.putNewId(7);
-        b2.putObject(4);
-        try req(&comp, try b2.finish());
-    }
+    try send(&comp, 3, "create_surface", .{6});
+    try send(&comp, 5, "get_data_device", .{ 7, 4 });
     comp.clearOut();
 
     { // host_drop intent: file uri onto surface 6 at (12, 34)
@@ -7229,11 +5974,7 @@ test "host_drop: synthesized dnd delivers host data via drop_data" {
     };
     try t.expectEqualSlices([2]u32, &drop_expect, evs.items);
 
-    { // client receives → drop_data unit with the payload
-        var b = wire.Builder.init(&buf, offer_id, 1); // receive
-        b.putString("text/uri-list");
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, offer_id, "receive", .{"text/uri-list"});
     {
         const bytes = comp.takeOut();
         var pos: usize = 0;
@@ -7249,10 +5990,7 @@ test "host_drop: synthesized dnd delivers host data via drop_data" {
         try t.expect(saw);
         comp.clearOut();
     }
-    { // finish clears the host drag
-        var b = wire.Builder.init(&buf, offer_id, 3);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, offer_id, "finish", .{});
     try t.expectEqual(@as(u32, 0), comp.host_drag.offer);
     try t.expect(!comp.dead);
 }
@@ -7343,24 +6081,12 @@ test "linux-dmabuf lenient replay accepts modifiers and restores tight pools" {
     var brain = try Compositor.init(t.allocator, tv.view());
     defer brain.deinit();
     brain.advertise_dmabuf = true;
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&brain);
     try bindGlobal(&brain, 22, "zwp_linux_dmabuf_v1", 3, 3);
-    { // create_params(4)
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putNewId(4);
-        try req(&brain, try b.finish());
-    }
-    { // padded source: plane 0, offset 8, stride 16, custom modifier
-        var b = wire.Builder.init(&buf, 4, 1);
-        b.putUint(0);
-        b.putUint(8);
-        b.putUint(16);
-        b.putUint(@truncate(custom_modifier >> 32));
-        b.putUint(@truncate(custom_modifier));
-        try req(&brain, try b.finish());
-    }
+    try send(&brain, 3, "create_params", .{4});
+    // A padded source with a custom modifier.
+    try send(&brain, 4, "add", .{ 0, 8, 16, @as(u32, custom_modifier >> 32), @as(u32, @truncate(custom_modifier)) });
     const state = try brain.serializeState(t.allocator);
     defer t.allocator.free(state);
 
@@ -7369,15 +6095,8 @@ test "linux-dmabuf lenient replay accepts modifiers and restores tight pools" {
     defer replica.deinit();
     replica.lenient = true;
     try replica.restoreState(state);
-    { // create_immed replays despite the replica's default LINEAR policy
-        var b = wire.Builder.init(&buf, 4, 3);
-        b.putNewId(5);
-        b.putInt(2);
-        b.putInt(2);
-        b.putUint(dmabuf.DRM_FORMAT_ARGB8888);
-        b.putUint(dmabuf.FLAG_Y_INVERT);
-        try req(&replica, try b.finish());
-    }
+    // Replays in spite of the replica's default LINEAR policy.
+    try send(&replica, 4, "create_immed", .{ 5, 2, 2, dmabuf.DRM_FORMAT_ARGB8888, dmabuf.FLAG_Y_INVERT });
     const info = replica.buffers.get(5).?;
     try t.expectEqual(@as(i32, 0), info.offset);
     try t.expectEqual(@as(i32, 8), info.stride);
@@ -7396,33 +6115,12 @@ test "linux-dmabuf authoritative create requires an announced capability" {
     defer comp.deinit();
     comp.advertise_dmabuf = true;
     comp.dmabuf_capabilities = &capabilities;
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 22, "zwp_linux_dmabuf_v1", 3, 3);
-    {
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putNewId(4);
-        try req(&comp, try b.finish());
-    }
-    {
-        var b = wire.Builder.init(&buf, 4, 1);
-        b.putUint(0);
-        b.putUint(0);
-        b.putUint(8);
-        b.putUint(0);
-        b.putUint(0); // LINEAR was not announced
-        try req(&comp, try b.finish());
-    }
-    {
-        var b = wire.Builder.init(&buf, 4, 3);
-        b.putNewId(5);
-        b.putInt(2);
-        b.putInt(2);
-        b.putUint(dmabuf.DRM_FORMAT_XRGB8888);
-        b.putUint(0);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 3, "create_params", .{4});
+    try send(&comp, 4, "add", .{ 0, 0, 8, 0, 0 }); // LINEAR was not announced
+    try send(&comp, 4, "create_immed", .{ 5, 2, 2, dmabuf.DRM_FORMAT_XRGB8888, 0 });
     try t.expect(comp.dead);
     try t.expect(comp.buffers.get(5) == null);
 }
@@ -7432,22 +6130,10 @@ test "linux-dmabuf: modifiers at bind, create_immed pixels + release, create fai
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
     comp.advertise_dmabuf = true;
-    var buf: [96]u8 = undefined;
 
-    { // get_registry(2)
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&comp, try b.finish());
-    }
+    try getRegistry(&comp);
     comp.clearOut();
-    { // bind dmabuf(name 22) v3 -> id 3
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(22);
-        b.putString("zwp_linux_dmabuf_v1");
-        b.putUint(3);
-        b.putNewId(3);
-        try req(&comp, try b.finish());
-    }
+    try bindGlobal(&comp, 22, "zwp_linux_dmabuf_v1", 3, 3);
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
     try drainEvents(&comp, &evs);
@@ -7458,66 +6144,16 @@ test "linux-dmabuf: modifiers at bind, create_immed pixels + release, create fai
     };
     try t.expectEqualSlices([2]u32, &bind_expect, evs.items);
 
-    { // bind compositor(name 1) -> 4
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(1);
-        b.putString("wl_compositor");
-        b.putUint(4);
-        b.putNewId(4);
-        try req(&comp, try b.finish());
-    }
-    { // bind xdg_wm_base(name 5) -> 5
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(5);
-        b.putString("xdg_wm_base");
-        b.putUint(2);
-        b.putNewId(5);
-        try req(&comp, try b.finish());
-    }
-    { // create_surface -> 6
-        var b = wire.Builder.init(&buf, 4, 0);
-        b.putNewId(6);
-        try req(&comp, try b.finish());
-    }
-    { // get_xdg_surface(7, 6)
-        var b = wire.Builder.init(&buf, 5, 2);
-        b.putNewId(7);
-        b.putObject(6);
-        try req(&comp, try b.finish());
-    }
-    { // get_toplevel(8)
-        var b = wire.Builder.init(&buf, 7, 1);
-        b.putNewId(8);
-        try req(&comp, try b.finish());
-    }
-    { // initial commit (no buffer)
-        var b = wire.Builder.init(&buf, 6, 6);
-        try req(&comp, try b.finish());
-    }
+    try bindGlobal(&comp, 1, "wl_compositor", 4, 4);
+    try bindGlobal(&comp, 5, "xdg_wm_base", 2, 5);
+    try send(&comp, 4, "create_surface", .{6});
+    try send(&comp, 5, "get_xdg_surface", .{ 7, 6 });
+    try send(&comp, 7, "get_toplevel", .{8});
+    try send(&comp, 6, "commit", .{});
 
-    { // create_params(9)
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putNewId(9);
-        try req(&comp, try b.finish());
-    }
-    { // add(fd, plane 0, offset 0, stride 8, LINEAR)
-        var b = wire.Builder.init(&buf, 9, 1);
-        b.putUint(0);
-        b.putUint(0);
-        b.putUint(8);
-        b.putUint(0);
-        b.putUint(0);
-        try req(&comp, try b.finish());
-    }
-    { // create_immed(10, 2x2, XR24, 0)
-        var b = wire.Builder.init(&buf, 9, 3);
-        b.putNewId(10);
-        b.putInt(2);
-        b.putInt(2);
-        b.putUint(protocol.DRM_FORMAT_XRGB8888);
-        b.putUint(0);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 3, "create_params", .{9});
+    try send(&comp, 9, "add", .{ 0, 0, 8, 0, 0 });
+    try send(&comp, 9, "create_immed", .{ 10, 2, 2, protocol.DRM_FORMAT_XRGB8888, 0 });
     // Synthetic pool under the buffer id, filled by pipe units like
     // any shm pool.
     try t.expect(comp.pools.get(10) != null);
@@ -7530,18 +6166,9 @@ test "linux-dmabuf: modifiers at bind, create_immed pixels + release, create fai
         try pipe.appendPoolUpdate(&unit, t.allocator, 10, 0, &px);
         try comp.feed(unit.items);
     }
-    { // attach(10)
-        var b = wire.Builder.init(&buf, 6, 1);
-        b.putObject(10);
-        b.putInt(0);
-        b.putInt(0);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 6, "attach", .{ 10, 0, 0 });
     comp.clearOut();
-    { // commit
-        var b = wire.Builder.init(&buf, 6, 6);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 6, "commit", .{});
     try t.expectEqual(@as(usize, 1), tv.frames);
     try t.expectEqual(@as(i32, 2), tv.last_w);
     try t.expectEqual(@as(i32, 2), tv.last_h);
@@ -7552,39 +6179,17 @@ test "linux-dmabuf: modifiers at bind, create_immed pixels + release, create fai
     try t.expectEqual([2]u32{ 10, 0 }, evs.items[0]); // wl_buffer.release
 
     // Non-immed create is declined with `failed` -> shm fallback.
-    { // create_params(11)
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putNewId(11);
-        try req(&comp, try b.finish());
-    }
-    {
-        var b = wire.Builder.init(&buf, 11, 1);
-        b.putUint(0);
-        b.putUint(0);
-        b.putUint(8);
-        b.putUint(0);
-        b.putUint(0);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 3, "create_params", .{11});
+    try send(&comp, 11, "add", .{ 0, 0, 8, 0, 0 });
     comp.clearOut();
-    { // create (non-immed)
-        var b = wire.Builder.init(&buf, 11, 2);
-        b.putInt(2);
-        b.putInt(2);
-        b.putUint(protocol.DRM_FORMAT_XRGB8888);
-        b.putUint(0);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 11, "create", .{ 2, 2, protocol.DRM_FORMAT_XRGB8888, 0 });
     evs.clearRetainingCapacity();
     try drainEvents(&comp, &evs);
     try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 11, 1 }}, evs.items); // failed
     try t.expect(!comp.dead);
 
     // Destroying the dmabuf buffer frees its synthetic pool.
-    {
-        var b = wire.Builder.init(&buf, 10, 0);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 10, "destroy", .{});
     try t.expect(comp.pools.get(10) == null);
 }
 
@@ -7667,10 +6272,7 @@ test "dmabuf v4 feedback answers with a table, a device and one tranche" {
     try t.expectEqual(@as(usize, 0), evs.items.len);
 
     { // get_default_feedback(4)
-        var buf: [32]u8 = undefined;
-        var b = wire.Builder.init(&buf, 3, 2);
-        b.putNewId(4);
-        try req(&comp, try b.finish());
+        try send(&comp, 3, "get_default_feedback", .{4});
     }
     try t.expect(comp.used_dmabuf_feedback);
 
@@ -7737,18 +6339,12 @@ test "dmabuf v4 feedback answers with a table, a device and one tranche" {
     // Per-surface feedback answers identically, and destroy releases
     // the object without touching the default feedback.
     { // get_surface_feedback(5, surface 0) — no surface needed here
-        var buf: [32]u8 = undefined;
-        var b = wire.Builder.init(&buf, 3, 3);
-        b.putNewId(5);
-        b.putObject(0);
-        try req(&comp, try b.finish());
+        try send(&comp, 3, "get_surface_feedback", .{ 5, 0 });
     }
     try t.expectEqual(@as(usize, 2), comp.dmabuf_feedbacks.count());
     comp.clearOut();
     {
-        var buf: [16]u8 = undefined;
-        var b = wire.Builder.init(&buf, 5, 0); // destroy
-        try req(&comp, try b.finish());
+        try send(&comp, 5, "destroy", .{});
     }
     try t.expectEqual(@as(usize, 1), comp.dmabuf_feedbacks.count());
     try t.expect(comp.objects.get(5) == null);
@@ -7760,58 +6356,22 @@ test "current state_sync: dmabuf buffer survives replica restore with pixels" {
     var brain = try Compositor.init(t.allocator, tv.view());
     defer brain.deinit();
     brain.advertise_dmabuf = true;
-    var buf: [96]u8 = undefined;
 
-    { // get_registry(2)
-        var b = wire.Builder.init(&buf, 1, 1);
-        b.putNewId(2);
-        try req(&brain, try b.finish());
-    }
+    try getRegistry(&brain);
     inline for (.{
         .{ 1, "wl_compositor", 4, 3 },
         .{ 5, "xdg_wm_base", 2, 5 },
         .{ 22, "zwp_linux_dmabuf_v1", 3, 4 },
     }) |bind| {
-        var b = wire.Builder.init(&buf, 2, 0);
-        b.putUint(bind[0]);
-        b.putString(bind[1]);
-        b.putUint(bind[2]);
-        b.putNewId(bind[3]);
-        try req(&brain, try b.finish());
+        try bindGlobal(&brain, bind[0], bind[1], bind[2], bind[3]);
     }
-    { // surface(6) + xdg(7) + toplevel(8) + initial commit
-        var b = wire.Builder.init(&buf, 3, 0);
-        b.putNewId(6);
-        try req(&brain, try b.finish());
-        var b2 = wire.Builder.init(&buf, 5, 2);
-        b2.putNewId(7);
-        b2.putObject(6);
-        try req(&brain, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 7, 1);
-        b3.putNewId(8);
-        try req(&brain, try b3.finish());
-        var b4 = wire.Builder.init(&buf, 6, 6);
-        try req(&brain, try b4.finish());
-    }
-    { // create_params(9) + add(plane 0, stride 8, LINEAR) + create_immed(10, 2x2 XR24)
-        var b = wire.Builder.init(&buf, 4, 1);
-        b.putNewId(9);
-        try req(&brain, try b.finish());
-        var b2 = wire.Builder.init(&buf, 9, 1);
-        b2.putUint(0);
-        b2.putUint(0);
-        b2.putUint(8);
-        b2.putUint(0);
-        b2.putUint(0);
-        try req(&brain, try b2.finish());
-        var b3 = wire.Builder.init(&buf, 9, 3);
-        b3.putNewId(10);
-        b3.putInt(2);
-        b3.putInt(2);
-        b3.putUint(protocol.DRM_FORMAT_XRGB8888);
-        b3.putUint(0);
-        try req(&brain, try b3.finish());
-    }
+    try send(&brain, 3, "create_surface", .{6});
+    try send(&brain, 5, "get_xdg_surface", .{ 7, 6 });
+    try send(&brain, 7, "get_toplevel", .{8});
+    try send(&brain, 6, "commit", .{});
+    try send(&brain, 4, "create_params", .{9});
+    try send(&brain, 9, "add", .{ 0, 0, 8, 0, 0 });
+    try send(&brain, 9, "create_immed", .{ 10, 2, 2, protocol.DRM_FORMAT_XRGB8888, 0 });
     var px: [16]u8 = undefined;
     for (&px, 0..) |*p, i| p.* = @intCast(i + 60);
     { // pixels side-band into the synthetic pool (as the daemon ships)
@@ -7820,15 +6380,8 @@ test "current state_sync: dmabuf buffer survives replica restore with pixels" {
         try pipe.appendPoolUpdate(&unit, t.allocator, 10, 0, &px);
         try brain.feed(unit.items);
     }
-    { // attach + commit
-        var b = wire.Builder.init(&buf, 6, 1);
-        b.putObject(10);
-        b.putInt(0);
-        b.putInt(0);
-        try req(&brain, try b.finish());
-        var b2 = wire.Builder.init(&buf, 6, 6);
-        try req(&brain, try b2.finish());
-    }
+    try send(&brain, 6, "attach", .{ 10, 0, 0 });
+    try send(&brain, 6, "commit", .{});
     try t.expectEqual(@as(usize, 1), tv.frames);
 
     const blob = try brain.serializeState(t.allocator);
@@ -7858,22 +6411,11 @@ test "v6 state_sync serializes legacy pending LINEAR dmabuf params" {
     var brain = try Compositor.init(t.allocator, tv.view());
     defer brain.deinit();
     brain.advertise_dmabuf = true;
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&brain);
     try bindGlobal(&brain, 22, "zwp_linux_dmabuf_v1", 3, 3);
-    { // create_params(4) + add a pending LINEAR plane
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putNewId(4);
-        try req(&brain, try b.finish());
-        var b2 = wire.Builder.init(&buf, 4, 1);
-        b2.putUint(0);
-        b2.putUint(12);
-        b2.putUint(64);
-        b2.putUint(0);
-        b2.putUint(0);
-        try req(&brain, try b2.finish());
-    }
+    try send(&brain, 3, "create_params", .{4});
+    try send(&brain, 4, "add", .{ 0, 12, 64, 0, 0 });
     const legacy = try brain.serializeStateVersion(t.allocator, 6);
     defer t.allocator.free(legacy);
     try t.expectEqual(@as(u8, 6), legacy[0]);
@@ -7900,67 +6442,36 @@ fn shmSetup(comp: *Compositor) !void {
 
 /// surface 6 -> xdg_surface 7 -> toplevel 8 -> the initial commit.
 fn shmToplevel(comp: *Compositor) !void {
-    var buf: [96]u8 = undefined;
-    var b = wire.Builder.init(&buf, 3, 0); // wl_compositor.create_surface
-    b.putNewId(6);
-    try req(comp, try b.finish());
-    b = wire.Builder.init(&buf, 5, 2); // xdg_wm_base.get_xdg_surface
-    b.putNewId(7);
-    b.putObject(6);
-    try req(comp, try b.finish());
-    b = wire.Builder.init(&buf, 7, 1); // xdg_surface.get_toplevel
-    b.putNewId(8);
-    try req(comp, try b.finish());
-    b = wire.Builder.init(&buf, 6, 6); // wl_surface.commit
-    try req(comp, try b.finish());
+    try send(comp, 3, "create_surface", .{6});
+    try send(comp, 5, "get_xdg_surface", .{ 7, 6 });
+    try send(comp, 7, "get_toplevel", .{8});
+    try send(comp, 6, "commit", .{});
 }
 
 /// wl_shm.create_pool(id, fd, size) on the shm bound as object 4.
 fn createPool(comp: *Compositor, id: u32, size: i32) !void {
-    var buf: [96]u8 = undefined;
-    var b = wire.Builder.init(&buf, 4, 0);
-    b.putNewId(id);
-    b.putInt(size);
-    try req(comp, try b.finish());
+    try send(comp, 4, "create_pool", .{ id, size });
 }
 
 /// wl_shm_pool.create_buffer(id, offset 0, w x h, stride, xrgb8888).
 fn createBuffer(comp: *Compositor, pool: u32, id: u32, w: i32, h: i32, stride: i32) !void {
-    var buf: [96]u8 = undefined;
-    var b = wire.Builder.init(&buf, pool, 0);
-    b.putNewId(id);
-    b.putInt(0);
-    b.putInt(w);
-    b.putInt(h);
-    b.putInt(stride);
-    b.putUint(1);
-    try req(comp, try b.finish());
+    try send(comp, pool, "create_buffer", .{ id, 0, w, h, stride, 1 });
 }
 
 /// wl_shm_pool.destroy(pool).
 fn destroyPool(comp: *Compositor, pool: u32) !void {
-    var buf: [16]u8 = undefined;
-    var b = wire.Builder.init(&buf, pool, 1);
-    try req(comp, try b.finish());
+    try send(comp, pool, "destroy", .{});
 }
 
 /// wl_buffer.destroy(buffer).
 fn destroyBuffer(comp: *Compositor, buffer: u32) !void {
-    var buf: [16]u8 = undefined;
-    var b = wire.Builder.init(&buf, buffer, 0);
-    try req(comp, try b.finish());
+    try send(comp, buffer, "destroy", .{});
 }
 
 /// wl_surface.attach(buffer, 0, 0) + commit, on surface 6.
 fn attachCommit(comp: *Compositor, buffer: u32) !void {
-    var buf: [96]u8 = undefined;
-    var b = wire.Builder.init(&buf, 6, 1);
-    b.putObject(buffer);
-    b.putInt(0);
-    b.putInt(0);
-    try req(comp, try b.finish());
-    b = wire.Builder.init(&buf, 6, 6);
-    try req(comp, try b.finish());
+    try send(comp, 6, "attach", .{ buffer, 0, 0 });
+    try send(comp, 6, "commit", .{});
 }
 
 test "shm pool bytes reclaim only after pool destroy AND last buffer destroy" {
@@ -8188,19 +6699,13 @@ test "zxdg_output v3: logical geometry then wl_output.done" {
     comp.output_width = 1024;
     comp.output_height = 768;
     comp.scale120 = 180;
-    var buf: [96]u8 = undefined;
 
     try getRegistry(&comp);
     try bindGlobal(&comp, 23, "zxdg_output_manager_v1", 3, 3);
     try bindGlobal(&comp, 4, "wl_output", 4, 4);
     comp.clearOut();
 
-    { // get_xdg_output(5, output 4)
-        var b = wire.Builder.init(&buf, 3, 1);
-        b.putNewId(5);
-        b.putObject(4);
-        try req(&comp, try b.finish());
-    }
+    try send(&comp, 3, "get_xdg_output", .{ 5, 4 });
     try expectEventWords(&comp, 5, 1, &.{ 682, 512 });
     var evs: std.ArrayList([2]u32) = .empty;
     defer evs.deinit(t.allocator);
@@ -8231,17 +6736,9 @@ test "virtual output size follows configured pixels and fractional scale" {
 /// wl_compositor(3) + xdg_wm_base(4) bound, then one toplevel built
 /// as surface `sid` → xdg_surface `sid+1` → xdg_toplevel `sid+2`.
 fn foreignToplevel(comp: *Compositor, sid: u32) !void {
-    var buf: [64]u8 = undefined;
-    var b = wire.Builder.init(&buf, 3, 0); // create_surface
-    b.putNewId(sid);
-    try req(comp, try b.finish());
-    var xb = wire.Builder.init(&buf, 4, 2); // get_xdg_surface
-    xb.putNewId(sid + 1);
-    xb.putObject(sid);
-    try req(comp, try xb.finish());
-    var tb = wire.Builder.init(&buf, sid + 1, 1); // get_toplevel
-    tb.putNewId(sid + 2);
-    try req(comp, try tb.finish());
+    try send(comp, 3, "create_surface", .{sid});
+    try send(comp, 4, "get_xdg_surface", .{ sid + 1, sid });
+    try send(comp, sid + 1, "get_toplevel", .{sid + 2});
 }
 
 /// registry + wl_compositor(3) + xdg_wm_base(4) + both xdg-foreign
@@ -8258,11 +6755,7 @@ fn foreignSetup(comp: *Compositor) !void {
 /// export_toplevel(exported, surface) on the exporter bound as id 5,
 /// returning the handle string carried by the handle event.
 fn foreignExport(comp: *Compositor, exported: u32, sid: u32) !ForeignHandle {
-    var buf: [64]u8 = undefined;
-    var b = wire.Builder.init(&buf, 5, 1);
-    b.putNewId(exported);
-    b.putObject(sid);
-    try req(comp, try b.finish());
+    try send(comp, 5, "export_toplevel", .{ exported, sid });
 
     var out: ForeignHandle = undefined;
     var found = false;
@@ -8289,11 +6782,7 @@ fn foreignExport(comp: *Compositor, exported: u32, sid: u32) !ForeignHandle {
 
 /// import_toplevel(imported, handle) on the importer bound as id 6.
 fn foreignImport(comp: *Compositor, imported: u32, handle: []const u8) !void {
-    var buf: [96]u8 = undefined;
-    var b = wire.Builder.init(&buf, 6, 1);
-    b.putNewId(imported);
-    b.putString(handle);
-    try req(comp, try b.finish());
+    try send(comp, 6, "import_toplevel", .{ imported, handle });
 }
 
 /// Whether a `destroyed` event (opcode 0) for `imported` is queued.
@@ -8366,19 +6855,12 @@ test "xdg-foreign: export mints an unguessable handle, non-toplevels are refused
     try t.expectEqual(@as(usize, 2), comp.foreignReg().exports.items.len);
 
     // A surface with no toplevel role is invalid_surface (fatal).
-    var buf: [64]u8 = undefined;
-    var b = wire.Builder.init(&buf, 3, 0); // create_surface(30)
-    b.putNewId(30);
-    try req(&comp, try b.finish());
+    try send(&comp, 3, "create_surface", .{30});
     _ = try foreignExportRefused(&comp, 31, 30);
 }
 
 fn foreignExportRefused(comp: *Compositor, exported: u32, sid: u32) !void {
-    var buf: [64]u8 = undefined;
-    var b = wire.Builder.init(&buf, 5, 1);
-    b.putNewId(exported);
-    b.putObject(sid);
-    try req(comp, try b.finish());
+    try send(comp, 5, "export_toplevel", .{ exported, sid });
     try t.expect(comp.dead);
 }
 
@@ -8398,10 +6880,7 @@ test "xdg-foreign: same-client import parents through the foreign path too" {
     // A known handle is NOT answered with destroyed.
     try t.expect(!try sawImportDestroyed(&comp, 21));
 
-    var buf: [32]u8 = undefined;
-    var b = wire.Builder.init(&buf, 21, 1); // set_parent_of(40)
-    b.putObject(40);
-    try req(&comp, try b.finish());
+    try send(&comp, 21, "set_parent_of", .{40});
 
     // ONE mechanism for both cases: the relation is reported through
     // toplevel_foreign_parent naming this connection, and tl_parent
@@ -8417,8 +6896,7 @@ test "xdg-foreign: same-client import parents through the foreign path too" {
     try t.expectEqual(@as(u32, 10), tv.foreign_sid);
 
     // Destroying the zxdg_imported_v2 invalidates the relationship.
-    var db = wire.Builder.init(&buf, 21, 0);
-    try req(&comp, try db.finish());
+    try send(&comp, 21, "destroy", .{});
     try t.expectEqual(@as(u32, 0), comp.surfaces.get(40).?.foreign_parent);
     try t.expectEqual(@as(usize, 2), tv.foreign_events);
     try t.expectEqual(@as(u32, 0), tv.foreign_conn);
@@ -8440,13 +6918,9 @@ test "xdg-foreign: an unknown handle is answered with destroyed" {
 
     // A dead import is inert: set_parent_of establishes nothing, and
     // the object still destroys cleanly.
-    var buf: [32]u8 = undefined;
-    var b = wire.Builder.init(&buf, 21, 1);
-    b.putObject(10);
-    try req(&comp, try b.finish());
+    try send(&comp, 21, "set_parent_of", .{10});
     try t.expectEqual(@as(u32, 0), comp.surfaces.get(10).?.tl_parent);
-    var db = wire.Builder.init(&buf, 21, 0);
-    try req(&comp, try db.finish());
+    try send(&comp, 21, "destroy", .{});
     try t.expect(!comp.dead);
 
     // A handle of the wrong length can never match either.
@@ -8486,10 +6960,7 @@ test "xdg-foreign: cross-client import resolves and the exporter's death notifie
     try foreignImport(&dialog, 21, &handle);
     try t.expect(!try sawImportDestroyed(&dialog, 21));
 
-    var buf: [32]u8 = undefined;
-    var b = wire.Builder.init(&buf, 21, 1); // set_parent_of(10)
-    b.putObject(10);
-    try req(&dialog, try b.finish());
+    try send(&dialog, 21, "set_parent_of", .{10});
 
     // The relation is recorded and flagged as pointing outside this
     // connection's id space; tl_parent stays clear because surface 10
@@ -8510,8 +6981,7 @@ test "xdg-foreign: cross-client import resolves and the exporter's death notifie
 
     // The exporting toplevel goes away: the importer is told, its
     // relationship is dropped, and the handle stops resolving.
-    var tb = wire.Builder.init(&buf, 12, 0); // xdg_toplevel.destroy
-    try req(&app, try tb.finish());
+    try send(&app, 12, "destroy", .{});
     try t.expect(try sawImportDestroyed(&dialog, 21));
     try t.expectEqual(@as(usize, 0), reg.exports.items.len);
     try t.expectEqual(@as(u32, 0), dialog.surfaces.get(10).?.foreign_parent);
@@ -8605,20 +7075,14 @@ test "xdg-foreign: a replica never judges the authoritative stream" {
     try foreignToplevel(&comp, 10);
     comp.clearOut();
 
-    var buf: [64]u8 = undefined;
-    var b = wire.Builder.init(&buf, 3, 0); // create_surface(30), no role
-    b.putNewId(30);
-    try req(&comp, try b.finish());
-    var eb = wire.Builder.init(&buf, 5, 1); // export a non-toplevel
-    eb.putNewId(31);
-    eb.putObject(30);
-    try req(&comp, try eb.finish());
+    // No role.
+    try send(&comp, 3, "create_surface", .{30});
+    // Not a toplevel.
+    try send(&comp, 5, "export_toplevel", .{ 31, 30 });
     try t.expect(!comp.dead);
 
     try foreignImport(&comp, 32, "0123456789abcdef0123456789abcdef");
-    var sb = wire.Builder.init(&buf, 32, 1); // set_parent_of(30), no role
-    sb.putObject(30);
-    try req(&comp, try sb.finish());
+    try send(&comp, 32, "set_parent_of", .{30});
     try t.expect(!comp.dead);
 }
 
@@ -8639,10 +7103,7 @@ test "xdg-foreign: a replica learns cross-connection parents from the daemon's u
     // The replica's own bookkeeping says nothing.
     const local = try foreignExport(&comp, 20, 10);
     try foreignImport(&comp, 21, &local);
-    var buf: [32]u8 = undefined;
-    var b = wire.Builder.init(&buf, 21, 1);
-    b.putObject(10);
-    try req(&comp, try b.finish());
+    try send(&comp, 21, "set_parent_of", .{10});
     try t.expectEqual(@as(usize, 0), tv.foreign_events);
 
     // The daemon's answer does, and names a window in ANOTHER
@@ -8700,18 +7161,12 @@ test "xdg-foreign: an old replica skips the unit instead of dying" {
 
 /// xdg_wm_dialog_v1.get_xdg_dialog(id, toplevel) on `manager`.
 fn dialogCreateReq(comp: *Compositor, manager: u32, id: u32, toplevel: u32) !void {
-    var buf: [32]u8 = undefined;
-    var b = wire.Builder.init(&buf, manager, 1);
-    b.putNewId(id);
-    b.putObject(toplevel);
-    try req(comp, try b.finish());
+    try send(comp, manager, "get_xdg_dialog", .{ id, toplevel });
 }
 
 /// xdg_dialog_v1.set_modal / unset_modal.
 fn dialogModalReq(comp: *Compositor, id: u32, modal: bool) !void {
-    var buf: [16]u8 = undefined;
-    var b = wire.Builder.init(&buf, id, if (modal) 1 else 2);
-    try req(comp, try b.finish());
+    try send(comp, id, if (modal) "set_modal" else "unset_modal", .{});
 }
 
 /// registry + wl_compositor(3) + xdg_wm_base(4) + xdg_wm_dialog_v1(7).
@@ -8757,9 +7212,7 @@ test "xdg-dialog: set_modal reaches the view and the gate latches at bind" {
     // Modality dies with the dialog object.
     try dialogModalReq(&comp, 30, true);
     try t.expect(comp.surfaces.get(10).?.modal);
-    var buf: [32]u8 = undefined;
-    var db = wire.Builder.init(&buf, 30, 0); // destroy
-    try req(&comp, try db.finish());
+    try send(&comp, 30, "destroy", .{});
     try t.expect(!comp.surfaces.get(10).?.modal);
     try t.expectEqual(@as(?bool, false), tv.modal);
     try t.expect(!comp.dead);
