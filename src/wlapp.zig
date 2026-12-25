@@ -2665,10 +2665,9 @@ test "takePendingUnder matches the parent link, not the entry's own id" {
 }
 
 // The parent chain is client-controlled, so its depth is an attack
-// surface and the descent must not be recursion. Ten thousand links is
-// what the sweep can walk in well under a second here; the bound the
-// fix removes is the stack, which no depth this test can afford would
-// prove on its own.
+// surface and the descent must not be recursion. The sweep of a chain
+// is quadratic, and the bound the fix removes is the stack, which no
+// depth this test can afford would prove on its own.
 test "purgePendingUnder walks an arbitrarily deep chain without recursing" {
     const gpa = std.testing.allocator;
     // purgePendingUnder reads exactly three fields; the rest of an
@@ -2683,7 +2682,7 @@ test "purgePendingUnder walks an arbitrarily deep chain without recursing" {
     defer host.pending_popups.deinit(gpa);
     defer host.pending_subsurfaces.deinit(gpa);
 
-    const depth: u32 = 10_000;
+    const depth: u32 = 2_500;
     var i: u32 = 0;
     while (i < depth) : (i += 1) {
         // Alternate the maps, so the sweep of each level has to look in

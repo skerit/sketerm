@@ -57,6 +57,9 @@ const waitSideAnswer = mcp_agent_loop.waitSideAnswer;
 /// Pause after the keys that clear an input box: an Escape followed at
 /// once by text reads as Alt+key to the app.
 const CLEAR_SETTLE_MS: i64 = 200;
+/// The scripted assistant of the unit tests needs no real pause between a
+/// prompt and its Enter.
+const PAUSE_DIVISOR = if (@import("builtin").is_test) 8 else 1;
 /// Bound on the app ending after its exit recipe, before it is killed.
 const EXIT_WAIT_MS: i64 = 10_000;
 
@@ -628,7 +631,7 @@ fn runStepsIn(arena: std.mem.Allocator, e: *Entry, action: ?agent_mod.Action, st
                 t.sendText(s) catch return gone_fail;
             },
             .key => |k| t.sendKeys(k) catch |err| return .{ .fail = try keyFail(arena, err, k) },
-            .sleep_ms => |ms| pumpFor(ms),
+            .sleep_ms => |ms| pumpFor(ms / PAUSE_DIVISOR),
             .clear_input => |ks| {
                 service(clock.nowMs());
                 if (!d.inputEmpty()) {

@@ -940,6 +940,10 @@ test "selectors name agents by host and state; agent_close takes several, and ex
         ags[i] = ag;
     }
     service(clock.nowMs());
+    // Already read, so that no agent_list waits for an ssh to nowhere.
+    const box = try mcp_agent_hosts.hostProbe("box.invalid");
+    box.stats = .{};
+    box.read_ms = clock.nowMs();
     try ags[2].source.screen.noteExited(clock.nowMs(), 0);
     for (state.entries.items) |e| _ = try e.cursor.take(e.agent.queue(), .{}, clock.nowMs(), a);
 
@@ -1081,6 +1085,22 @@ test "every per-agent result shape is declared: a live agent on a scripted scree
     const closed = try mcp.expectToolResultShape(a, "agent_close", try rig.call(.agent_close, "{}"));
     try testing.expect(closed.object.get("structuredContent").?.object.get("closed").?.bool);
     try testing.expectEqual(@as(usize, 0), state.entries.items.len);
+}
+
+/// Until the agent has given the answer `last` and is idle; its events are
+/// then handed out, as an agent_wait of any length would have done.
+fn waitAnswered(rig: *ToolRig, a: std.mem.Allocator, last: []const u8) !void {
+    const until = clock.nowMs() + 10_000;
+    while (clock.nowMs() < until) : (_ = c.usleep(50_000)) {
+        const read = try shaped(a, "agent_read", try rig.call(.agent_read, "{\"detail\":\"all\",\"since\":0}"));
+        const answered = for (read.get("records").?.array.items) |r| {
+            if (std.mem.eql(u8, r.object.get("text").?.string, last)) break true;
+        } else false;
+        const list = try shaped(a, "agent_list", try rig.call(.agent_list, "{}"));
+        const idle = std.mem.eql(u8, list.get("agents").?.array.items[0].object.get("state").?.string, "idle");
+        if (answered and idle) break;
+    } else return error.NeverAnswered;
+    _ = try shaped(a, "agent_wait", try rig.call(.agent_wait, "{\"timeout_ms\":0}"));
 }
 
 test "every agent tool answers in its declared shape: a scripted Claude Code on a fake daemon" {
@@ -1309,7 +1329,7 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     try testing.expectEqualStrings("held two", rq[1].object.get("text").?.string);
     try testing.expect(urgent.get("requeue_failed") == null);
     // All three answered, the urgent one first.
-    _ = try shaped(a, "agent_wait", try rig.call(.agent_wait, "{\"timeout_ms\":3000}"));
+    try waitAnswered(&rig, a, "echo: held two");
     const after_rq = try shaped(a, "agent_read", try rig.call(.agent_read, "{\"detail\":\"all\",\"since\":0}"));
     var order: [3]?usize = .{ null, null, null };
     for (after_rq.get("records").?.array.items, 0..) |r, i| {
@@ -1339,7 +1359,7 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     try testing.expectEqual(@as(usize, 2), hrq.len);
     try testing.expectEqualStrings("held three", hrq[0].object.get("text").?.string);
     try testing.expectEqualStrings("held four", hrq[1].object.get("text").?.string);
-    _ = try shaped(a, "agent_wait", try rig.call(.agent_wait, "{\"timeout_ms\":3000}"));
+    try waitAnswered(&rig, a, "echo: held four");
     const after_halt = try shaped(a, "agent_read", try rig.call(.agent_read, "{\"detail\":\"all\",\"since\":0}"));
     var halt_order: [2]?usize = .{ null, null };
     for (after_halt.get("records").?.array.items, 0..) |r, i| {

@@ -41,7 +41,7 @@ const HANDSHAKE_MS = 30_000;
 /// How long a tunnel outlives the browser's end of it, for what is still on
 /// its way out. A server that never closes would otherwise keep the slot, and
 /// a page that gives up on enough of them would leave none for anybody.
-const LINGER_MS = 2_000;
+const LINGER_MS = if (@import("builtin").is_test) 300 else 2_000;
 /// The C library's resolver runs on it.
 const STACK = 1 << 20;
 

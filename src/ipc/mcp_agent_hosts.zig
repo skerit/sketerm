@@ -67,7 +67,7 @@ pub const HostProbe = struct {
     }
 };
 
-fn hostProbe(host: ?[]const u8) !*HostProbe {
+pub fn hostProbe(host: ?[]const u8) !*HostProbe {
     for (state.hosts.items) |p| if (p.same(host)) return p;
     const a = state.allocator;
     const p = try a.create(HostProbe);
