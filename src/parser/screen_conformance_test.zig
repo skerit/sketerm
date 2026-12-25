@@ -364,8 +364,7 @@ test "parser.py: OSC 0 / OSC 2 set title (BEL terminated)" {
     defer h.deinit();
     h.arm();
     h.feed("a\x1b]2;hello\x07b");
-    try std.testing.expect(h.titles.items.len > 0);
-    try std.testing.expectEqualStrings("hello", h.titles.items[0]);
+    try h.expectCalls("title hello");
 }
 
 test "parser.py: OSC 2 with ST terminator" {
@@ -373,8 +372,7 @@ test "parser.py: OSC 2 with ST terminator" {
     defer h.deinit();
     h.arm();
     h.feed("\x1b]2;world\x1b\\");
-    try std.testing.expect(h.titles.items.len > 0);
-    try std.testing.expectEqualStrings("world", h.titles.items[0]);
+    try h.expectCalls("title world");
 }
 
 test "parser.py: OSC 8 malformed (no second ;) ignored" {

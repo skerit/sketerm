@@ -25,6 +25,7 @@ pub const ImageCapture = struct {
     image_id: u32 = 0,
     placement_id: u32 = 0,
     z_index: i32 = 0,
+    anchor_id: u64 = 0,
     cells_wide: u32 = 0,
     cells_high: u32 = 0,
     animation_changes: usize = 0,
@@ -44,12 +45,28 @@ pub const Harness = struct {
     allocator: std.mem.Allocator,
     /// Captured response bytes (e.g. DSR replies, DA1 reply).
     wtc: std.ArrayList(u8) = .empty,
-    /// Captured OSC titles (set by OSC 0/2).
-    titles: std.ArrayList([]u8) = .empty,
+    /// What the screen told its window otherwise (titles, notifications,
+    /// progress, the working directory ...), one line per call.
+    calls: std.ArrayList(u8) = .empty,
     /// Captured OSC 52 clipboard writes.
     clipboard: std.ArrayList(u8) = .empty,
     /// Most recent image event.
     image: ImageCapture = .{},
+
+    /// A harness on the heap with its sink connected, over the testing
+    /// allocator: what a test normally wants. `close` frees it.
+    pub fn open(cols: u16, rows: u16) !*Harness {
+        const self = try std.testing.allocator.create(Harness);
+        errdefer std.testing.allocator.destroy(self);
+        self.* = try Harness.init(std.testing.allocator, cols, rows);
+        self.arm();
+        return self;
+    }
+
+    pub fn close(self: *Harness) void {
+        self.deinit();
+        std.testing.allocator.destroy(self);
+    }
 
     pub fn init(a: std.mem.Allocator, cols: u16, rows: u16) !Harness {
         const pool_ptr = try a.create(Pool);
@@ -70,8 +87,7 @@ pub const Harness = struct {
         self.wtc.deinit(self.allocator);
         self.clipboard.deinit(self.allocator);
         if (self.image.rgba) |b| self.allocator.free(b);
-        for (self.titles.items) |t| self.allocator.free(t);
-        self.titles.deinit(self.allocator);
+        self.calls.deinit(self.allocator);
         self.screen.deinit();
         self.pool.deinit();
         self.allocator.destroy(self.pool);
@@ -83,10 +99,65 @@ pub const Harness = struct {
         self.wtc.appendSlice(self.allocator, bytes) catch {};
     }
 
-    fn captureTitle(ctx: ?*anyopaque, title: []const u8) void {
+    fn call(ctx: ?*anyopaque, comptime fmt: []const u8, args: anytype) void {
         const self: *Harness = @ptrCast(@alignCast(ctx.?));
-        const dup = self.allocator.dupe(u8, title) catch return;
-        self.titles.append(self.allocator, dup) catch self.allocator.free(dup);
+        if (self.calls.items.len > 0) self.calls.append(self.allocator, '\n') catch {};
+        self.calls.print(self.allocator, fmt, args) catch {};
+    }
+
+    fn callTitle(ctx: ?*anyopaque, title: []const u8) void {
+        call(ctx, "title {s}", .{title});
+    }
+
+    fn callBell(ctx: ?*anyopaque) void {
+        call(ctx, "bell", .{});
+    }
+
+    fn callPointer(ctx: ?*anyopaque, name: []const u8) void {
+        call(ctx, "pointer {s}", .{name});
+    }
+
+    fn callCwd(ctx: ?*anyopaque, path: []const u8) void {
+        call(ctx, "cwd {s}", .{path});
+    }
+
+    fn callProfile(ctx: ?*anyopaque, name: []const u8) void {
+        call(ctx, "profile {s}", .{name});
+    }
+
+    fn callProgress(ctx: ?*anyopaque, state: u8, percent: u8) void {
+        call(ctx, "progress {d} {d}%", .{ state, percent });
+    }
+
+    fn callDecanm(ctx: ?*anyopaque, ansi: bool) void {
+        call(ctx, "decanm {}", .{ansi});
+    }
+
+    fn callClipboardGet(ctx: ?*anyopaque, selection: u8) void {
+        call(ctx, "clipboard get {c}", .{selection});
+    }
+
+    fn callCmdStart(ctx: ?*anyopaque) void {
+        call(ctx, "command start", .{});
+    }
+
+    fn callCmdEnd(ctx: ?*anyopaque, exit: i32) void {
+        call(ctx, "command end {d}", .{exit});
+    }
+
+    /// Only the fields that say something: `notify title=Hello urgency=2`.
+    fn callNotify(ctx: ?*anyopaque, ev: Screen.NotificationEvent) void {
+        const self: *Harness = @ptrCast(@alignCast(ctx.?));
+        call(ctx, "notify", .{});
+        inline for (.{ "id", "title", "body", "icon_name", "icon_data", "buttons_raw" }) |field| {
+            const value = @field(ev, field);
+            if (value.len > 0) self.calls.print(self.allocator, " {s}={s}", .{ field, value }) catch {};
+        }
+        if (ev.urgency) |urgency| self.calls.print(self.allocator, " urgency={d}", .{urgency}) catch {};
+        if (ev.occasion != .always) self.calls.print(self.allocator, " {t}", .{ev.occasion}) catch {};
+        if (ev.want_report) self.calls.appendSlice(self.allocator, " want_report") catch {};
+        if (!ev.want_focus) self.calls.appendSlice(self.allocator, " !want_focus") catch {};
+        if (ev.close) self.calls.appendSlice(self.allocator, " close") catch {};
     }
 
     fn captureClipboard(ctx: ?*anyopaque, text: []const u8) void {
@@ -102,6 +173,7 @@ pub const Harness = struct {
         self.image.image_id = ev.image_id;
         self.image.placement_id = ev.placement_id;
         self.image.z_index = ev.z_index;
+        self.image.anchor_id = ev.anchor_id;
         self.image.cells_wide = ev.cells_wide;
         self.image.cells_high = ev.cells_high;
         if (self.image.rgba) |b| self.allocator.free(b);
@@ -117,10 +189,20 @@ pub const Harness = struct {
         self.screen.sink = .{
             .ctx = @ptrCast(self),
             .on_write_pty = captureWriteBytes,
-            .on_title = captureTitle,
+            .on_title = callTitle,
             .on_clipboard_set = captureClipboard,
             .on_image = captureImage,
             .on_image_animation = captureImageAnimation,
+            .on_bell = callBell,
+            .on_pointer_shape = callPointer,
+            .on_cwd = callCwd,
+            .on_set_profile = callProfile,
+            .on_progress = callProgress,
+            .on_decanm = callDecanm,
+            .on_clipboard_get = callClipboardGet,
+            .on_cmd_start = callCmdStart,
+            .on_cmd_end = callCmdEnd,
+            .on_notification = callNotify,
         };
     }
 
@@ -144,6 +226,43 @@ pub const Harness = struct {
         const got = try self.line(self.allocator, row);
         defer self.allocator.free(got);
         try std.testing.expectEqualStrings(expected, got);
+    }
+
+    /// Assert the whole screen, a line per row: a cell that is empty (rune
+    /// 0, unlike a printed space) shows as `·`, the second column of a wide
+    /// character as `«`, combining marks follow their base. Empty cells at
+    /// the end of a row and empty rows at the end are left out.
+    pub fn expectScreen(self: *Harness, expected: []const u8) !void {
+        try self.expectWidePairsWellFormed();
+        const a = self.allocator;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        for (0..self.screen.rows) |row| {
+            if (row > 0) try out.append(a, '\n');
+            var end = out.items.len;
+            for (self.screen.line(@intCast(row)).cells, 0..) |cell, col| {
+                const marks = self.screen.clusterAt(@intCast(row), @intCast(col));
+                const wide_cont = cell.flags & cell_mod.FLAG_WIDE_CONT != 0;
+                const shown: u21 = if (wide_cont) '«' else if (cell.rune == 0) '·' else @intCast(cell.rune);
+                try out.print(a, "{u}", .{shown});
+                for (marks) |mark| try out.print(a, "{u}", .{@as(u21, @intCast(mark))});
+                if (wide_cont or cell.rune != 0 or marks.len > 0) end = out.items.len;
+            }
+            out.shrinkRetainingCapacity(end);
+        }
+        try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, out.items, "\n"));
+    }
+
+    /// Assert what the screen wrote to the PTY since the last call.
+    pub fn expectReply(self: *Harness, expected: []const u8) !void {
+        defer self.wtc.clearRetainingCapacity();
+        try std.testing.expectEqualStrings(expected, self.wtc.items);
+    }
+
+    /// Assert the lines `calls` gathered since the last call.
+    pub fn expectCalls(self: *Harness, expected: []const u8) !void {
+        defer self.calls.clearRetainingCapacity();
+        try std.testing.expectEqualStrings(expected, self.calls.items);
     }
 
     /// Feed an OSC 52 clipboard write carrying `raw`, base64-encoded here.

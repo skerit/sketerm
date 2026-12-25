@@ -28,6 +28,7 @@ const kitty_ph = @import("kitty_placeholder.zig");
 const links_mod = @import("links.zig");
 const viewplace = @import("viewplace.zig");
 const glyph_protocol = @import("../parser/glyph_protocol.zig");
+const Harness = @import("../parser/test_harness.zig").Harness;
 
 pub const CMD_ZONE_CAP = 64;
 
@@ -5689,7 +5690,7 @@ fn prepareReflowFailureScreen(screen: *Screen, scenario: ReflowFailureScenario) 
         },
         .scrollback, .alt_active => {
             try screen.setScrollbackCapacity(2);
-            for ("abc") |rune| try pushScrollbackRune(screen, rune);
+            try pushScrollbackRunes(screen, "abc");
             setReflowTestLine(&screen.active[0], "ABCDEF", false, .dwl);
             setReflowTestLine(&screen.active[1], "GHIJKL", false, .dhl_top);
             setReflowTestLine(&screen.active[2], "MNOPQR", false, .dhl_bot);
@@ -5900,7 +5901,7 @@ fn prepareScrollFailureScreen(screen: *Screen, scenario: ScrollFailureScenario) 
     screen.active[2].cells[0].setLink(1);
 
     if (scenario == .full_ring) {
-        for ("abcde") |rune| try pushScrollbackRune(screen, rune);
+        try pushScrollbackRunes(screen, "abcde");
         screen.view_offset = 2;
     } else if (scenario == .partial_region) {
         screen.scroll_top = 1;
@@ -6000,11 +6001,13 @@ fn expectAllScrollAllocationFailures(scenario: ScrollFailureScenario, expected_a
     }
 }
 
-fn pushScrollbackRune(screen: *Screen, rune: u32) !void {
-    const cells = try screen.allocator.alloc(Cell, screen.cols);
-    @memset(cells, .{});
-    cells[0].rune = rune;
-    screen.pushScrollback(cells, screen.nextLineId(), false);
+fn pushScrollbackRunes(screen: *Screen, runes: []const u8) !void {
+    for (runes) |rune| {
+        const cells = try screen.allocator.alloc(Cell, screen.cols);
+        @memset(cells, .{});
+        cells[0].rune = rune;
+        screen.pushScrollback(cells, screen.nextLineId(), false);
+    }
 }
 
 fn expectScrollbackRunes(screen: *const Screen, expected: []const u8) !void {
@@ -6015,36 +6018,29 @@ fn expectScrollbackRunes(screen: *const Screen, expected: []const u8) !void {
 }
 
 test "init / blank cells" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
     try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(@as(u16, 0), s.row);
     try std.testing.expectEqual(@as(u16, 0), s.col);
 }
 
 test "print and lf/cr" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.printCp('H');
-    s.printCp('i');
-    s.execute('\r');
-    s.execute('\n');
-    s.printCp('!');
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("Hi\r\n!");
     try std.testing.expectEqual(@as(u32, 'H'), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(@as(u32, 'i'), s.cellAt(0, 1).rune);
     try std.testing.expectEqual(@as(u32, '!'), s.cellAt(1, 0).rune);
 }
 
 test "autowrap" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 3);
-    defer s.deinit();
-    inline for ("abcdefg") |ch| s.printCp(ch);
+    const h = try Harness.open(5, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("abcdefg");
     try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(@as(u32, 'e'), s.cellAt(0, 4).rune);
     try std.testing.expectEqual(@as(u32, 'f'), s.cellAt(1, 0).rune);
@@ -6052,10 +6048,9 @@ test "autowrap" {
 }
 
 test "cursor up" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 5);
-    defer s.deinit();
+    const h = try Harness.open(10, 5);
+    defer h.close();
+    const s = h.screen;
     s.row = 3;
     s.cursorUp(2);
     try std.testing.expectEqual(@as(u16, 1), s.row);
@@ -6064,104 +6059,63 @@ test "cursor up" {
 }
 
 test "csi cup" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 5);
-    defer s.deinit();
-    var csi = Event.Csi{};
-    csi.params[0] = 3;
-    csi.params[1] = 5;
-    csi.n_params = 2;
-    csi.final = 'H';
-    s.csi(csi);
+    const h = try Harness.open(10, 5);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b[3;5H");
     try std.testing.expectEqual(@as(u16, 2), s.row);
     try std.testing.expectEqual(@as(u16, 4), s.col);
 }
 
 test "csi sgr bold" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    var csi = Event.Csi{};
-    csi.params[0] = 1;
-    csi.n_params = 1;
-    csi.final = 'm';
-    s.csi(csi);
-    try std.testing.expect(pool.get(s.cur_style).attrs.bold);
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b[1m");
+    try std.testing.expect(h.pool.get(s.cur_style).attrs.bold);
 }
 
 test "csi sgr truecolor" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    var csi = Event.Csi{};
-    csi.params = .{ 38, 2, 255, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    csi.n_params = 5;
-    csi.final = 'm';
-    s.csi(csi);
-    const e = pool.get(s.cur_style);
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b[38;2;255;128;0m");
+    const e = h.pool.get(s.cur_style);
     try std.testing.expect(Color.equal(e.fg, .{ .rgb = .{ .r = 255, .g = 128, .b = 0 } }));
 }
 
 test "csi ed clears all" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 3);
-    defer s.deinit();
-    s.printCp('a');
-    s.printCp('b');
-    s.execute('\n');
-    s.printCp('c');
-    var csi = Event.Csi{};
-    csi.params[0] = 2;
-    csi.n_params = 1;
-    csi.final = 'J';
-    s.csi(csi);
+    const h = try Harness.open(5, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("ab\nc\x1b[2J");
     try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(@as(u32, 0), s.cellAt(1, 0).rune);
 }
 
-test "alt screen toggle" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 3);
-    defer s.deinit();
-    s.printCp('M'); // main screen
-    var csi = Event.Csi{};
-    csi.private = '?';
-    csi.params[0] = 1049;
-    csi.n_params = 1;
-    csi.final = 'h';
-    s.csi(csi);
-    try std.testing.expect(s.use_alt);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune); // alt is blank
-    csi.final = 'l';
-    s.csi(csi);
-    try std.testing.expect(!s.use_alt);
-    try std.testing.expectEqual(@as(u32, 'M'), s.cellAt(0, 0).rune); // main preserved
+test "1049 homes the cursor and gives it back, 47 only switches" {
+    inline for (.{ .{ "1049", 0, 0 }, .{ "47", 2, 3 } }) |mode| {
+        const number, const row, const col = mode;
+        const h = try Harness.open(10, 5);
+        defer h.close();
+        h.feed("M\x1b[3;4H\x1b[?" ++ number ++ "h");
+        try std.testing.expect(h.screen.use_alt);
+        try h.expectScreen("");
+        try h.expectCursor(row, col);
+        h.feed("\x1b[?" ++ number ++ "l");
+        try std.testing.expect(!h.screen.use_alt);
+        try h.expectScreen("M");
+        try h.expectCursor(2, 3);
+    }
 }
 
 test "column resize in alt screen normalizes main scrollback width" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 3);
-    defer s.deinit();
+    const h = try Harness.open(5, 3);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(2);
     // Fill the ring so its buffers will be recycled on the next scroll.
-    s.printCp('a');
-    s.execute('\r');
-    s.execute('\n');
-    s.printCp('b');
-    s.execute('\r');
-    s.execute('\n');
-    s.printCp('c');
-    s.execute('\r');
-    s.execute('\n');
-    s.printCp('d');
-    s.execute('\r');
-    s.execute('\n');
+    h.feed("a\r\nb\r\nc\r\nd\r\n");
     try std.testing.expectEqual(@as(usize, 2), s.scrollback.items.len);
 
     s.toggleAltScreen(true);
@@ -6179,27 +6133,23 @@ test "alt screen allocation failure leaves the screen untouched" {
     // deinit) and must leave the primary screen fully intact -- this
     // used to leak the line vector plus every Line already built, and
     // to drop the cluster table for a switch that never happened.
-    var probe_pool = try Pool.init(t.allocator);
-    defer probe_pool.deinit();
-    var probe = try Screen.init(t.allocator, &probe_pool, 20, 8);
-    defer probe.deinit();
+    const probe = try Harness.open(20, 8);
+    defer probe.close();
     var counting = t.FailingAllocator.init(t.allocator, .{});
-    probe.allocator = counting.allocator();
-    probe.toggleAltScreen(true);
-    probe.allocator = t.allocator;
+    probe.screen.allocator = counting.allocator();
+    probe.screen.toggleAltScreen(true);
+    probe.screen.allocator = t.allocator;
     const allocations = counting.alloc_index;
     try t.expect(allocations > 0);
 
     for (0..allocations) |index| {
-        var pool = try Pool.init(t.allocator);
-        defer pool.deinit();
-        var s = try Screen.init(t.allocator, &pool, 20, 8);
-        defer s.deinit();
+        const h = try Harness.open(20, 8);
+        defer h.close();
+        const s = h.screen;
         // A cluster on the primary screen: dropping it is the visible
         // half of a half-applied switch.
-        s.printCp('e');
-        s.appendCluster(0, 0, 0x301);
-        try t.expectEqual(@as(usize, 1), s.clusterAt(0, 0).len);
+        h.feed("e\u{301}");
+        try t.expectEqual(1, s.clusterAt(0, 0).len);
 
         var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = index });
         s.allocator = failing.allocator();
@@ -6209,38 +6159,30 @@ test "alt screen allocation failure leaves the screen untouched" {
         if (s.use_alt) {
             // The switch went through, so every line must be real.
             try t.expect(s.alt != null);
-            for (s.alt.?) |ln| try t.expectEqual(@as(usize, 20), ln.cells.len);
+            for (s.alt.?) |ln| try t.expectEqual(20, ln.cells.len);
         } else {
             // Degraded: nothing switched, so nothing may have changed.
             try t.expect(s.alt == null);
-            try t.expectEqual(@as(usize, 1), s.clusterAt(0, 0).len);
+            try t.expectEqual(1, s.clusterAt(0, 0).len);
         }
     }
 }
 
-test "scroll up moves content" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 3, 3);
-    defer s.deinit();
-    s.printCp('a');
-    s.execute('\r');
-    s.execute('\n');
-    s.printCp('b');
-    s.execute('\r');
-    s.execute('\n');
-    s.printCp('c');
+test "scrollUp moves lines with their scaling and adds a blank single-width one" {
+    const h = try Harness.open(3, 4);
+    defer h.close();
+    const s = h.screen;
+    h.feed("a\r\nb\r\nc\x1b#6");
     s.scrollUp(1);
-    try std.testing.expectEqual(@as(u32, 'b'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 'c'), s.cellAt(1, 0).rune);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(2, 0).rune);
+    try h.expectScreen("b\nc");
+    try std.testing.expectEqual(.dwl, s.active[1].scaling);
+    try std.testing.expectEqual(.single, s.active[3].scaling);
 }
 
 test "zero-capacity first scroll keeps no history and reuses the row" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 3, 2);
-    defer s.deinit();
+    const h = try Harness.open(3, 2);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(0);
 
     s.active[0].cells[0].rune = 'x';
@@ -6286,46 +6228,38 @@ test "resize under the alt screen preserves ownership on failure" {
 }
 
 test "scrollback capacity grow then shrink keeps newest lines" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 3, 2);
-    defer s.deinit();
+    const h = try Harness.open(3, 2);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(2);
-    try pushScrollbackRune(s, 'a');
-    try pushScrollbackRune(s, 'b');
-
+    try pushScrollbackRunes(s, "ab");
     try s.setScrollbackCapacity(4);
-    try pushScrollbackRune(s, 'c');
-    try pushScrollbackRune(s, 'd');
+    try pushScrollbackRunes(s, "cd");
     try expectScrollbackRunes(s, "abcd");
-
     try s.setScrollbackCapacity(3);
     try expectScrollbackRunes(s, "bcd");
-    try std.testing.expectEqual(@as(usize, 0), s.scrollback_head);
+    try std.testing.expectEqual(0, s.scrollback_head);
 }
 
 test "scrollback capacity shrink after wrap preserves logical order" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 3, 2);
-    defer s.deinit();
+    const h = try Harness.open(3, 2);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(3);
-    for ("abcde") |rune| try pushScrollbackRune(s, rune);
+    try pushScrollbackRunes(s, "abcde");
     try std.testing.expect(s.scrollback_head != 0);
     try expectScrollbackRunes(s, "cde");
-
     try s.setScrollbackCapacity(2);
     try expectScrollbackRunes(s, "de");
-    try std.testing.expectEqual(@as(usize, 0), s.scrollback_head);
+    try std.testing.expectEqual(0, s.scrollback_head);
 }
 
 test "scrollback capacity shrink to zero frees all rows" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 3, 2);
-    defer s.deinit();
+    const h = try Harness.open(3, 2);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(3);
-    for ("abc") |rune| try pushScrollbackRune(s, rune);
+    try pushScrollbackRunes(s, "abc");
     s.view_offset = 3;
     s.dirty = false;
 
@@ -6338,12 +6272,11 @@ test "scrollback capacity shrink to zero frees all rows" {
 }
 
 test "scrollback capacity allocation failure leaves wrapped ring unchanged" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 3, 2);
-    defer s.deinit();
+    const h = try Harness.open(3, 2);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(3);
-    for ("abcde") |rune| try pushScrollbackRune(s, rune);
+    try pushScrollbackRunes(s, "abcde");
     const old_head = s.scrollback_head;
     const old_capacity = s.scrollback_capacity;
     s.view_offset = 2;
@@ -6361,41 +6294,34 @@ test "scrollback capacity allocation failure leaves wrapped ring unchanged" {
 }
 
 test "decstbm scroll region" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 3, 5);
-    defer s.deinit();
-    var csi = Event.Csi{};
-    csi.params = .{ 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    csi.n_params = 2;
-    csi.final = 'r';
-    s.csi(csi);
+    const h = try Harness.open(3, 5);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b[2;4r");
     try std.testing.expectEqual(@as(u16, 1), s.scroll_top);
     try std.testing.expectEqual(@as(u16, 3), s.scroll_bot);
 }
 
 test "esc 7 / 8 save+restore cursor" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 3);
-    defer s.deinit();
+    const h = try Harness.open(5, 3);
+    defer h.close();
+    const s = h.screen;
     s.row = 1;
     s.col = 3;
-    s.escFinal(.{ .final = '7' });
+    h.feed("\x1b7");
     s.row = 0;
     s.col = 0;
-    s.escFinal(.{ .final = '8' });
+    h.feed("\x1b8");
     try std.testing.expectEqual(@as(u16, 1), s.row);
     try std.testing.expectEqual(@as(u16, 3), s.col);
 }
 
 test "wide CJK takes 2 columns and marks continuation" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 6, 2);
-    defer s.deinit();
+    const h = try Harness.open(6, 2);
+    defer h.close();
+    const s = h.screen;
     // U+4E2D '中' is a wide CJK ideograph.
-    s.printCp(0x4E2D);
+    h.feed("\u{4E2D}");
     try std.testing.expectEqual(@as(u32, 0x4E2D), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 1).rune);
     // Continuation flag bit 1 (is_wide_cont) set.
@@ -6404,78 +6330,54 @@ test "wide CJK takes 2 columns and marks continuation" {
 }
 
 test "wide-char wraps at right edge" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 3, 3);
-    defer s.deinit();
-    s.printCp('a');
-    s.printCp('b'); // col=2
+    const h = try Harness.open(3, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("a");
+    h.feed("b"); // col=2
     // Now at col=2; '中' would need 2 cols → wraps to next line.
-    s.printCp(0x4E2D);
+    h.feed("\u{4E2D}");
     try std.testing.expectEqual(@as(u32, 0x4E2D), s.cellAt(1, 0).rune);
     try std.testing.expect(s.cellAt(1, 1).flags & cell_mod.FLAG_WIDE_CONT != 0);
 }
 
 test "resize preserves active rows" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 4);
-    defer s.deinit();
-    s.printCp('a');
-    s.printCp('b');
-    s.printCp('c');
-    try s.resize(3, 4);
-    try std.testing.expectEqual(@as(u16, 3), s.cols);
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 'b'), s.cellAt(0, 1).rune);
-    try std.testing.expectEqual(@as(u32, 'c'), s.cellAt(0, 2).rune);
+    const h = try Harness.open(5, 4);
+    defer h.close();
+    h.feed("abc");
+    try h.screen.resize(3, 4);
+    try std.testing.expectEqual(3, h.screen.cols);
+    try h.expectScreen("abc");
 }
 
 test "rows-only shrink keeps cursor on its content line" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 4, 6);
-    defer s.deinit();
-    var i: usize = 0;
-    while (i < 4) : (i += 1) s.execute('\n');
-    s.printCp('$');
+    const h = try Harness.open(4, 6);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\n\n\n\n$");
     s.saved = .{ .explicit = true, .row = 4 };
-    try std.testing.expectEqual(@as(u16, 4), s.row);
     // Height-only shrink: the blank row below the text goes first, then
     // the top row drops into scrollback and the '$' line shifts from
     // row 4 to row 3 — the cursor must follow.
     try s.resize(4, 4);
-    try std.testing.expectEqual(@as(u16, 3), s.row);
-    try std.testing.expectEqual(@as(u16, 1), s.col);
-    try std.testing.expectEqual(@as(u16, 3), s.saved.row);
-    try std.testing.expectEqual(@as(u32, '$'), s.cellAt(3, 0).rune);
+    try h.expectScreen("\n\n\n$");
+    try h.expectCursor(3, 1);
+    try std.testing.expectEqual(3, s.saved.row);
 }
 
 test "alt-screen rows shrink keeps cursor on its content line" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 4, 6);
-    defer s.deinit();
-    var csi = Event.Csi{};
-    csi.private = '?';
-    csi.params[0] = 1049;
-    csi.n_params = 1;
-    csi.final = 'h';
-    s.csi(csi);
-    var i: usize = 0;
-    while (i < 4) : (i += 1) s.execute('\n');
-    s.printCp('x');
-    try std.testing.expectEqual(@as(u16, 4), s.row);
-    try s.resize(4, 4);
-    try std.testing.expectEqual(@as(u16, 2), s.row);
-    try std.testing.expectEqual(@as(u32, 'x'), s.cellAt(2, 0).rune);
+    const h = try Harness.open(4, 6);
+    defer h.close();
+    h.feed("\x1b[?1049h\n\n\n\nx");
+    try h.screen.resize(4, 4);
+    try h.expectScreen("\n\nx");
+    try h.expectCursor(2, 1);
 }
 
 test "alt-screen rows shrink scrolls main rows into scrollback, never frees them" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 4, 6);
-    defer s.deinit();
+    const h = try Harness.open(4, 6);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(16);
     // Six rows of shell output on the main screen.
     for ("uvwxyz", 0..) |rune, i| s.active[i].cells[0].rune = rune;
@@ -6494,70 +6396,45 @@ test "alt-screen rows shrink scrolls main rows into scrollback, never frees them
 }
 
 test "SGR colon-separated parses (NF spec)" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    const s = h.screen;
     // Parser flushes on both ; and : the same way for our purposes.
-    var csi = Event.Csi{};
-    csi.params = .{ 38, 5, 196, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    csi.n_params = 3;
-    csi.final = 'm';
-    s.csi(csi);
-    const e = pool.get(s.cur_style);
+    h.feed("\x1b[38;5;196m");
+    const e = h.pool.get(s.cur_style);
     try std.testing.expect(Color.equal(e.fg, .{ .palette = 196 }));
 }
 
 test "SGR 0 resets style" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    var csi = Event.Csi{};
-    csi.params[0] = 1;
-    csi.n_params = 1;
-    csi.final = 'm';
-    s.csi(csi);
-    try std.testing.expect(pool.get(s.cur_style).attrs.bold);
-    csi.params[0] = 0;
-    csi.n_params = 1;
-    csi.final = 'm';
-    s.csi(csi);
-    try std.testing.expect(!pool.get(s.cur_style).attrs.bold);
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b[1m");
+    try std.testing.expect(h.pool.get(s.cur_style).attrs.bold);
+    h.feed("\x1b[0m");
+    try std.testing.expect(!h.pool.get(s.cur_style).attrs.bold);
 }
 
 test "DECSTR clears mode flags" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 3);
-    defer s.deinit();
+    const h = try Harness.open(5, 3);
+    defer h.close();
+    const s = h.screen;
     s.bracketed_paste = true;
     s.mouse_mode = 1006;
     s.cursor_visible = false;
-    var csi = Event.Csi{};
-    csi.intermediates[0] = '!';
-    csi.n_intermediates = 1;
-    csi.final = 'p';
-    s.csi(csi);
+    h.feed("\x1b[!p");
     try std.testing.expect(!s.bracketed_paste);
     try std.testing.expectEqual(@as(u16, 0), s.mouse_mode);
     try std.testing.expect(s.cursor_visible);
 }
 
 test "ICH inserts blanks shifting right" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 6, 1);
-    defer s.deinit();
-    s.printCp('a');
-    s.printCp('b');
-    s.printCp('c');
+    const h = try Harness.open(6, 1);
+    defer h.close();
+    const s = h.screen;
+    h.feed("abc");
     s.col = 1;
-    var csi = Event.Csi{};
-    csi.params[0] = 2;
-    csi.n_params = 1;
-    csi.final = '@';
-    s.csi(csi);
+    h.feed("\x1b[2@");
     try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 1).rune);
     try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 2).rune);
@@ -6566,92 +6443,50 @@ test "ICH inserts blanks shifting right" {
 }
 
 test "DCH deletes chars shifting left" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 6, 1);
-    defer s.deinit();
-    s.printCp('a');
-    s.printCp('b');
-    s.printCp('c');
-    s.printCp('d');
+    const h = try Harness.open(6, 1);
+    defer h.close();
+    const s = h.screen;
+    h.feed("abcd");
     s.col = 1;
-    var csi = Event.Csi{};
-    csi.params[0] = 2;
-    csi.n_params = 1;
-    csi.final = 'P';
-    s.csi(csi);
+    h.feed("\x1b[2P");
     try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(@as(u32, 'd'), s.cellAt(0, 1).rune);
     try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 2).rune);
 }
 
 test "ED 3 clears scrollback" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 3, 2);
-    defer s.deinit();
+    const h = try Harness.open(3, 2);
+    defer h.close();
+    const s = h.screen;
     // Fill enough lines to push some into scrollback.
-    s.printCp('a');
-    s.execute('\r');
-    s.execute('\n');
-    s.printCp('b');
-    s.execute('\r');
-    s.execute('\n');
-    s.printCp('c');
-    s.execute('\r');
-    s.execute('\n');
-    s.printCp('d');
+    h.feed("a\r\nb\r\nc\r\nd");
     try std.testing.expect(s.scrollbackCount() > 0);
-    var csi = Event.Csi{};
-    csi.params[0] = 3;
-    csi.n_params = 1;
-    csi.final = 'J';
-    s.csi(csi);
+    h.feed("\x1b[3J");
     try std.testing.expectEqual(@as(u32, 0), s.scrollbackCount());
 }
 
 test "ED 3 resets scrollback_head so eviction order survives a clear" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 3, 2);
-    defer s.deinit();
+    const h = try Harness.open(3, 2);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(3); // tiny ring so we wrap quickly
-    // Fill the ring + wrap a few times to advance scrollback_head.
-    inline for (0..6) |_| {
-        s.printCp('x');
-        s.execute('\r');
-        s.execute('\n');
-    }
+    h.feed(repeat("x\r\n", 6));
     try std.testing.expect(s.scrollback_head > 0);
-
-    // Clear via ED 3.
-    var csi = Event.Csi{};
-    csi.params[0] = 3;
-    csi.n_params = 1;
-    csi.final = 'J';
-    s.csi(csi);
-    try std.testing.expectEqual(@as(usize, 0), s.scrollback_head);
-    try std.testing.expectEqual(@as(u32, 0), s.scrollbackCount());
-
-    // Now refill — scrollbackLine indexing must produce sane output.
-    inline for ("abc") |ch| {
-        s.printCp(ch);
-        s.execute('\r');
-        s.execute('\n');
-    }
-    // Walking scrollbackLine 0..N from oldest should return entries
-    // in the order they were pushed.
-    try std.testing.expect(s.scrollbackCount() > 0);
+    h.feed("\x1b[3J");
+    try std.testing.expectEqual(0, s.scrollback_head);
+    try std.testing.expectEqual(0, s.scrollbackCount());
+    // Refilled, the ring still reads oldest first.
+    h.feed("a\r\nb\r\nc\r\n");
+    try expectScrollbackRunes(s, "xab");
 }
 
 test "extract selection skips wide-cont" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 6, 1);
-    defer s.deinit();
-    s.printCp('a');
-    s.printCp(0x4E2D); // '中'
-    s.printCp('b');
+    const h = try Harness.open(6, 1);
+    defer h.close();
+    const s = h.screen;
+    h.feed("a");
+    h.feed("\u{4E2D}"); // '中'
+    h.feed("b");
     s.selection.start(0, 0, .normal);
     s.selection.extend(0, 5);
     const out = try s.extractSelection(std.testing.allocator);
@@ -6661,16 +6496,10 @@ test "extract selection skips wide-cont" {
 }
 
 test "REP repeats last printed glyph" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-    s.printCp('x');
-    var csi = Event.Csi{};
-    csi.params[0] = 4;
-    csi.n_params = 1;
-    csi.final = 'b';
-    s.csi(csi);
+    const h = try Harness.open(10, 1);
+    defer h.close();
+    const s = h.screen;
+    h.feed("x\x1b[4b");
     try std.testing.expectEqual(@as(u32, 'x'), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(@as(u32, 'x'), s.cellAt(0, 1).rune);
     try std.testing.expectEqual(@as(u32, 'x'), s.cellAt(0, 4).rune);
@@ -6678,332 +6507,171 @@ test "REP repeats last printed glyph" {
 }
 
 test "HTS sets and tab honors custom stop" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 1);
-    defer s.deinit();
+    const h = try Harness.open(20, 1);
+    defer h.close();
+    const s = h.screen;
     // Clear all stops, then set one at col 5.
-    var csi = Event.Csi{};
-    csi.params[0] = 3;
-    csi.n_params = 1;
-    csi.final = 'g';
-    s.csi(csi);
+    h.feed("\x1b[3g");
     s.col = 5;
-    s.escFinal(.{ .final = 'H' });
+    h.feed("\x1bH");
     s.col = 0;
-    s.execute(0x09);
+    h.feed("\t");
     try std.testing.expectEqual(@as(u16, 5), s.col);
 }
 
 test "CBT walks backward" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 30, 1);
-    defer s.deinit();
+    const h = try Harness.open(30, 1);
+    defer h.close();
+    const s = h.screen;
     s.col = 17;
-    var csi = Event.Csi{};
-    csi.params[0] = 2;
-    csi.n_params = 1;
-    csi.final = 'Z';
-    s.csi(csi);
+    h.feed("\x1b[2Z");
     // Default 8-col stops: from 17, prev=16, prev=8.
     try std.testing.expectEqual(@as(u16, 8), s.col);
 }
 
 test "SCS DEC graphics translates 'q' to ─" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
+    const h = try Harness.open(10, 1);
+    defer h.close();
+    const s = h.screen;
     // ESC ( 0 — designate G0 to DEC graphics.
-    s.escFinal(.{
-        .intermediates = .{ '(', 0, 0, 0 },
-        .n_intermediates = 1,
-        .final = '0',
-    });
-    s.printCp('q');
+    h.feed("\x1b(0q");
     try std.testing.expectEqual(@as(u32, 0x2500), s.cellAt(0, 0).rune);
     // SI returns to G0=ASCII when we redesignate.
-    s.escFinal(.{
-        .intermediates = .{ '(', 0, 0, 0 },
-        .n_intermediates = 1,
-        .final = 'B',
-    });
-    s.printCp('q');
+    h.feed("\x1b(Bq");
     try std.testing.expectEqual(@as(u32, 'q'), s.cellAt(0, 1).rune);
 }
 
 test "DECRQM reports mode state" {
-    const TestSink = struct {
-        var captured: [64]u8 = undefined;
-        var captured_len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, captured.len - captured_len);
-            @memcpy(captured[captured_len .. captured_len + n], bytes[0..n]);
-            captured_len += n;
-        }
-    };
-    TestSink.captured_len = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = TestSink.write };
+    const h = try Harness.open(10, 3);
+    defer h.close();
 
     // Set autowrap (default already true) and query 7.
-    var csi = Event.Csi{};
-    csi.private = '?';
-    csi.intermediates[0] = '$';
-    csi.n_intermediates = 1;
-    csi.params[0] = 7;
-    csi.n_params = 1;
-    csi.final = 'p';
-    s.csi(csi);
-    const got = TestSink.captured[0..TestSink.captured_len];
+    h.feed("\x1b[?7$p");
     // Autowrap is on by default → set → reply Ps=1.
-    try std.testing.expectEqualStrings("\x1b[?7;1$y", got);
+    try h.expectReply("\x1b[?7;1$y");
 }
 
 test "mouse encoding modes are mutually-exclusive last-set" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    try std.testing.expectEqual(Screen.MouseEnc.legacy, s.mouse_enc);
-
-    // DECSET 1006 (SGR)
-    var csi = Event.Csi{};
-    csi.private = '?';
-    csi.params[0] = 1006;
-    csi.n_params = 1;
-    csi.final = 'h';
-    s.csi(csi);
-    try std.testing.expectEqual(Screen.MouseEnc.sgr, s.mouse_enc);
-
-    // DECSET 1015 (urxvt) — supersedes
-    csi.params[0] = 1015;
-    s.csi(csi);
-    try std.testing.expectEqual(Screen.MouseEnc.urxvt, s.mouse_enc);
-
-    // DECSET 1016 (SGR-pixel)
-    csi.params[0] = 1016;
-    s.csi(csi);
-    try std.testing.expectEqual(Screen.MouseEnc.sgr_pixel, s.mouse_enc);
-
-    // DECRST 1016 → back to legacy
-    csi.final = 'l';
-    s.csi(csi);
-    try std.testing.expectEqual(Screen.MouseEnc.legacy, s.mouse_enc);
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    try std.testing.expectEqual(.legacy, h.screen.mouse_enc);
+    for ([_]struct { []const u8, Screen.MouseEnc }{
+        .{ "\x1b[?1006h", .sgr },
+        .{ "\x1b[?1015h", .urxvt },
+        .{ "\x1b[?1016h", .sgr_pixel },
+        .{ "\x1b[?1016l", .legacy },
+    }) |step| {
+        h.feed(step[0]);
+        try std.testing.expectEqual(step[1], h.screen.mouse_enc);
+    }
 }
 
 test "DECSET 2026 toggles sync_output and DECRST flushes" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
     try std.testing.expect(!s.sync_output);
 
-    var csi = Event.Csi{};
-    csi.private = '?';
-    csi.params[0] = 2026;
-    csi.n_params = 1;
-    csi.final = 'h'; // DECSET
-    s.csi(csi);
+    h.feed("\x1b[?2026h");
     try std.testing.expect(s.sync_output);
     try std.testing.expect(s.dirty);
 
     s.dirty = false;
-    csi.final = 'l'; // DECRST
-    s.csi(csi);
+    h.feed("\x1b[?2026l");
     try std.testing.expect(!s.sync_output);
     try std.testing.expect(s.dirty); // reset triggers immediate flush
 }
 
 test "CSI 20t / 21t report icon / window title" {
-    const TestSink = struct {
-        var captured: [128]u8 = undefined;
-        var captured_len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, captured.len - captured_len);
-            @memcpy(captured[captured_len .. captured_len + n], bytes[0..n]);
-            captured_len += n;
-        }
-    };
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 80, 24);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = TestSink.write };
+    const h = try Harness.open(80, 24);
+    defer h.close();
+    const s = h.screen;
     s.onOsc("0;hello world"); // sets last_title
 
-    TestSink.captured_len = 0;
-    var csi = Event.Csi{};
-    csi.params[0] = 21;
-    csi.n_params = 1;
-    csi.final = 't';
-    s.csi(csi);
-    try std.testing.expectEqualStrings("\x1b]lhello world\x1b\\", TestSink.captured[0..TestSink.captured_len]);
+    h.feed("\x1b[21t");
+    try h.expectReply("\x1b]lhello world\x1b\\");
 
-    TestSink.captured_len = 0;
-    csi.params[0] = 20;
-    s.csi(csi);
-    try std.testing.expectEqualStrings("\x1b]Lhello world\x1b\\", TestSink.captured[0..TestSink.captured_len]);
+    h.feed("\x1b[20t");
+    try h.expectReply("\x1b]Lhello world\x1b\\");
 }
 
 test "CSI 14t reports rows*cell_h × cols*cell_w when set" {
-    const TestSink = struct {
-        var captured: [64]u8 = undefined;
-        var captured_len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, captured.len - captured_len);
-            @memcpy(captured[captured_len .. captured_len + n], bytes[0..n]);
-            captured_len += n;
-        }
-    };
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 80, 24);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = TestSink.write };
+    const h = try Harness.open(80, 24);
+    defer h.close();
+    const s = h.screen;
     s.cell_pixel_w = 9;
     s.cell_pixel_h = 18;
 
-    TestSink.captured_len = 0;
-    var csi = Event.Csi{};
-    csi.params[0] = 14;
-    csi.n_params = 1;
-    csi.final = 't';
-    s.csi(csi);
-    try std.testing.expectEqualStrings("\x1b[4;432;720t", TestSink.captured[0..TestSink.captured_len]);
+    h.feed("\x1b[14t");
+    try h.expectReply("\x1b[4;432;720t");
 
-    TestSink.captured_len = 0;
-    csi.params[0] = 16;
-    s.csi(csi);
-    try std.testing.expectEqualStrings("\x1b[6;18;9t", TestSink.captured[0..TestSink.captured_len]);
+    h.feed("\x1b[16t");
+    try h.expectReply("\x1b[6;18;9t");
 }
 
 test "OSC 50 query responds with current font name" {
-    const TestSink = struct {
-        var captured: [128]u8 = undefined;
-        var captured_len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, captured.len - captured_len);
-            @memcpy(captured[captured_len .. captured_len + n], bytes[0..n]);
-            captured_len += n;
-        }
-    };
-    TestSink.captured_len = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = TestSink.write };
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    const s = h.screen;
     s.font_name = "/usr/share/fonts/Hack/Hack-Regular.ttf";
     s.onOsc("50;?");
-    try std.testing.expectEqualStrings(
-        "\x1b]50;/usr/share/fonts/Hack/Hack-Regular.ttf\x1b\\",
-        TestSink.captured[0..TestSink.captured_len],
-    );
+    try h.expectReply("\x1b]50;/usr/share/fonts/Hack/Hack-Regular.ttf\x1b\\");
 }
 
 test "OSC 1337 CursorShape and ClearScrollback directives" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-
-    // CursorShape=2 (underline)
-    s.onOsc("1337;CursorShape=2");
-    try std.testing.expectEqual(Screen.CursorShape.underline_steady, s.cursor_shape);
-
-    // ClearScrollback should clear the active grid (and scrollback).
-    inline for ("hello") |ch| s.printCp(ch);
-    s.execute('\n');
-    inline for ("world") |ch| s.printCp(ch);
-    s.onOsc("1337;ClearScrollback");
-    // After ClearScrollback, all rows are blank.
-    var any_nonzero = false;
-    for (s.buf()) |ln| {
-        for (ln.cells) |cell| if (cell.rune != 0) {
-            any_nonzero = true;
-            break;
-        };
-        if (any_nonzero) break;
-    }
-    try std.testing.expect(!any_nonzero);
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    h.screen.onOsc("1337;CursorShape=2");
+    try std.testing.expectEqual(.underline_steady, h.screen.cursor_shape);
+    // ClearScrollback takes the visible rows too.
+    h.feed("hello\nworld");
+    h.screen.onOsc("1337;ClearScrollback");
+    try h.expectScreen("");
 }
 
 test "SS2/SS3 single-shift bypass G0 charset for one cp" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    const s = h.screen;
 
     // Designate G0 to DEC graphics so 'a' would normally translate.
     s.charset_g0 = .dec_graphics;
 
     // SS2 escape: ESC N → pending_single_shift = ss2.
-    s.escFinal(.{ .final = 'N' });
+    h.feed("\x1bN");
     try std.testing.expectEqual(Screen.PendingSingleShift.ss2, s.pending_single_shift);
 
     // Print 'a' — bypasses G0 (would be 0x2592 ▒ in DEC graphics).
-    s.printCp('a');
+    h.feed("a");
     try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(Screen.PendingSingleShift.none, s.pending_single_shift);
 
     // Next char goes through G0 again.
-    s.printCp('a');
+    h.feed("a");
     // 'a' in DEC graphics maps to U+2592 (▒).
     try std.testing.expectEqual(@as(u32, 0x2592), s.cellAt(0, 1).rune);
 }
 
 test "DECRQM reports 1005/1015/1016" {
-    const TestSink = struct {
-        var captured: [64]u8 = undefined;
-        var captured_len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, captured.len - captured_len);
-            @memcpy(captured[captured_len .. captured_len + n], bytes[0..n]);
-            captured_len += n;
-        }
-    };
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = TestSink.write };
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
     s.mouse_enc = .urxvt;
 
     // Query 1015 — should be set.
-    TestSink.captured_len = 0;
-    var csi = Event.Csi{};
-    csi.private = '?';
-    csi.intermediates[0] = '$';
-    csi.n_intermediates = 1;
-    csi.params[0] = 1015;
-    csi.n_params = 1;
-    csi.final = 'p';
-    s.csi(csi);
-    try std.testing.expectEqualStrings("\x1b[?1015;1$y", TestSink.captured[0..TestSink.captured_len]);
+    h.feed("\x1b[?1015$p");
+    try h.expectReply("\x1b[?1015;1$y");
 
     // Query 1006 — should be reset.
-    TestSink.captured_len = 0;
-    csi.params[0] = 1006;
-    s.csi(csi);
-    try std.testing.expectEqualStrings("\x1b[?1006;2$y", TestSink.captured[0..TestSink.captured_len]);
+    h.feed("\x1b[?1006$p");
+    try h.expectReply("\x1b[?1006;2$y");
 }
 
 test "soft-wrap selection joins without newline" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 2);
-    defer s.deinit();
-    inline for ("hellowor") |ch| s.printCp(ch);
+    const h = try Harness.open(5, 2);
+    defer h.close();
+    const s = h.screen;
+    h.feed("hellowor");
     s.selection.start(0, 0, .normal);
     // Selection end is exclusive — col 4 covers row 1 [w o r].
     s.selection.extend(1, 4);
@@ -7014,15 +6682,10 @@ test "soft-wrap selection joins without newline" {
 }
 
 test "DECALN fills screen with E" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 4, 2);
-    defer s.deinit();
-    s.escFinal(.{
-        .intermediates = .{ '#', 0, 0, 0 },
-        .n_intermediates = 1,
-        .final = '8',
-    });
+    const h = try Harness.open(4, 2);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b#8");
     var r: u16 = 0;
     while (r < 2) : (r += 1) {
         var col: u16 = 0;
@@ -7032,158 +6695,54 @@ test "DECALN fills screen with E" {
     }
 }
 
-test "1049 saves and restores cursor" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 5);
-    defer s.deinit();
-    s.row = 2;
-    s.col = 3;
-    var csi = Event.Csi{};
-    csi.private = '?';
-    csi.params[0] = 1049;
-    csi.n_params = 1;
-    csi.final = 'h';
-    s.csi(csi);
-    try std.testing.expect(s.use_alt);
-    try std.testing.expectEqual(@as(u16, 0), s.row);
-    try std.testing.expectEqual(@as(u16, 0), s.col);
-    csi.final = 'l';
-    s.csi(csi);
-    try std.testing.expect(!s.use_alt);
-    try std.testing.expectEqual(@as(u16, 2), s.row);
-    try std.testing.expectEqual(@as(u16, 3), s.col);
-}
-
-test "legacy mode 47 toggles alt screen without cursor moves" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 5);
-    defer s.deinit();
-    s.row = 2;
-    s.col = 3;
-    var csi = Event.Csi{};
-    csi.private = '?';
-    csi.params[0] = 47;
-    csi.n_params = 1;
-    csi.final = 'h';
-    s.csi(csi);
-    try std.testing.expect(s.use_alt);
-    // 47 is the plain switch: no clear, no cursor save/home.
-    try std.testing.expectEqual(@as(u16, 2), s.row);
-    try std.testing.expectEqual(@as(u16, 3), s.col);
-    csi.final = 'l';
-    s.csi(csi);
-    try std.testing.expect(!s.use_alt);
-    try std.testing.expectEqual(@as(u16, 2), s.row);
-    try std.testing.expectEqual(@as(u16, 3), s.col);
-}
-
 test "kitty graphics query replies OK" {
-    const TestSink = struct {
-        var captured: [64]u8 = undefined;
-        var captured_len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, captured.len - captured_len);
-            @memcpy(captured[captured_len .. captured_len + n], bytes[0..n]);
-            captured_len += n;
-        }
-    };
-    TestSink.captured_len = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = TestSink.write };
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
     s.onApc("Gi=42,a=q");
-    const got = TestSink.captured[0..TestSink.captured_len];
-    try std.testing.expectEqualStrings("\x1b_Gi=42;OK\x1b\\", got);
+    try h.expectReply("\x1b_Gi=42;OK\x1b\\");
 }
 
 test "kitty graphics query honours q=1 quiet — no reply" {
-    const TestSink = struct {
-        var captured: [64]u8 = undefined;
-        var captured_len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, captured.len - captured_len);
-            @memcpy(captured[captured_len .. captured_len + n], bytes[0..n]);
-            captured_len += n;
-        }
-    };
-    TestSink.captured_len = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = TestSink.write };
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
     s.onApc("Gi=42,a=q,q=1");
-    try std.testing.expectEqual(@as(usize, 0), TestSink.captured_len);
+    try h.expectReply("");
 }
 
 // Shared helper for the Glyph Protocol tests: captures respond()d
 // bytes and builds `r` bodies around a valid hand-encoded triangle.
-const GlyphTestSink = struct {
-    var captured: [256]u8 = undefined;
-    var captured_len: usize = 0;
-    var coverage_queries: usize = 0;
-    var coverage_answer: bool = false;
-
-    fn reset() void {
-        captured_len = 0;
-        coverage_queries = 0;
-        coverage_answer = false;
-    }
-    fn write(_: ?*anyopaque, bytes: []const u8) void {
-        const n = @min(bytes.len, captured.len - captured_len);
-        @memcpy(captured[captured_len .. captured_len + n], bytes[0..n]);
-        captured_len += n;
-    }
-    fn coverage(_: ?*anyopaque, _: u32) bool {
-        coverage_queries += 1;
-        return coverage_answer;
-    }
-    fn got() []const u8 {
-        return captured[0..captured_len];
-    }
-};
-
-fn glyphRegisterBody(allocator: std.mem.Allocator, params: []const u8) ![]u8 {
-    const tri = try glyph_protocol.triangleBytes(allocator);
-    defer allocator.free(tri);
+/// Glyph Protocol `r` with `payload`, by default the hand-encoded triangle.
+fn registerGlyph(h: *Harness, params: []const u8, payload: ?[]const u8) !void {
+    const a = std.testing.allocator;
+    const triangle = try glyph_protocol.triangleBytes(a);
+    defer a.free(triangle);
+    const bytes = payload orelse triangle;
     const enc = std.base64.standard.Encoder;
-    const b64 = try allocator.alloc(u8, enc.calcSize(tri.len));
-    defer allocator.free(b64);
-    _ = enc.encode(b64, tri);
-    return std.fmt.allocPrint(allocator, "25a1;r;{s};{s}", .{ params, b64 });
+    const b64 = try a.alloc(u8, enc.calcSize(bytes.len));
+    defer a.free(b64);
+    const body = try std.fmt.allocPrint(a, "25a1;r;{s};{s}", .{ params, enc.encode(b64, bytes) });
+    defer a.free(body);
+    h.screen.onApc(body);
 }
 
 test "glyph protocol: register stores entry and replies status=0" {
-    GlyphTestSink.reset();
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = GlyphTestSink.write };
-    const body = try glyphRegisterBody(std.testing.allocator, "cp=E100;upm=2048;width=2");
-    defer std.testing.allocator.free(body);
-    s.onApc(body);
-    try std.testing.expect(s.glyphs.contains(0xE100));
-    const e = s.glyphs.get(0xE100).?;
-    try std.testing.expectEqual(@as(u16, 2048), e.upm);
-    try std.testing.expectEqual(@as(u8, 2), e.width);
-    try std.testing.expectEqualStrings("\x1b_25a1;r;cp=e100;status=0\x1b\\", GlyphTestSink.got());
-    try std.testing.expect(s.dirty);
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    h.screen.dirty = false;
+    try registerGlyph(h, "cp=E100;upm=2048;width=2", null);
+    const e = h.screen.glyphs.get(0xE100).?;
+    try std.testing.expectEqual(2048, e.upm);
+    try std.testing.expectEqual(2, e.width);
+    try h.expectReply("\x1b_25a1;r;cp=e100;status=0\x1b\\");
+    try std.testing.expect(h.screen.dirty);
 }
 
 test "glyph protocol: colrv0 register stores fmt; broken container rejected" {
-    GlyphTestSink.reset();
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = GlyphTestSink.write };
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
     const a = std.testing.allocator;
     const tri = try glyph_protocol.triangleBytes(a);
     defer a.free(tri);
@@ -7191,234 +6750,142 @@ test "glyph protocol: colrv0 register stores fmt; broken container rejected" {
         .{ .glyph = 0, .palette = glyph_protocol.PALETTE_FOREGROUND },
     }, &.{});
     defer a.free(container);
-    const enc = std.base64.standard.Encoder;
-    const b64 = try a.alloc(u8, enc.calcSize(container.len));
-    defer a.free(b64);
-    _ = enc.encode(b64, container);
-    const body = try std.fmt.allocPrint(a, "25a1;r;cp=E100;fmt=colrv0;{s}", .{b64});
-    defer a.free(body);
-    s.onApc(body);
-    try std.testing.expect(s.glyphs.contains(0xE100));
+    try registerGlyph(h, "cp=E100;fmt=colrv0", container);
     try std.testing.expectEqual(glyph_protocol.Format.colrv0, s.glyphs.get(0xE100).?.fmt);
-    try std.testing.expectEqualStrings("\x1b_25a1;r;cp=e100;status=0\x1b\\", GlyphTestSink.got());
+    try h.expectReply("\x1b_25a1;r;cp=e100;status=0\x1b\\");
 
     // A bare glyf record under fmt=colrv0 is not a container.
-    GlyphTestSink.reset();
-    const tri_b64 = try a.alloc(u8, enc.calcSize(tri.len));
-    defer a.free(tri_b64);
-    _ = enc.encode(tri_b64, tri);
-    const bad = try std.fmt.allocPrint(a, "25a1;r;cp=E101;fmt=colrv0;{s}", .{tri_b64});
-    defer a.free(bad);
-    s.onApc(bad);
+    try registerGlyph(h, "cp=E101;fmt=colrv0", null);
     try std.testing.expect(!s.glyphs.contains(0xE101));
-    try std.testing.expectEqualStrings("\x1b_25a1;r;cp=e101;status=1;reason=malformed_payload\x1b\\", GlyphTestSink.got());
+    try h.expectReply("\x1b_25a1;r;cp=e101;status=1;reason=malformed_payload\x1b\\");
 }
 
 test "glyph protocol: reply modes 0 and 2 suppress the success ACK" {
-    GlyphTestSink.reset();
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = GlyphTestSink.write };
-    const silent = try glyphRegisterBody(std.testing.allocator, "cp=E100;reply=0");
-    defer std.testing.allocator.free(silent);
-    s.onApc(silent);
-    try std.testing.expectEqual(@as(usize, 0), GlyphTestSink.captured_len);
-    const errs_only = try glyphRegisterBody(std.testing.allocator, "cp=E101;reply=2");
-    defer std.testing.allocator.free(errs_only);
-    s.onApc(errs_only);
-    try std.testing.expectEqual(@as(usize, 0), GlyphTestSink.captured_len);
-    try std.testing.expect(s.glyphs.contains(0xE100));
-    try std.testing.expect(s.glyphs.contains(0xE101));
-    // reply=2 still reports failures.
-    const bad = try glyphRegisterBody(std.testing.allocator, "cp=61;reply=2");
-    defer std.testing.allocator.free(bad);
-    s.onApc(bad);
-    try std.testing.expectEqualStrings("\x1b_25a1;r;cp=61;status=1;reason=out_of_namespace\x1b\\", GlyphTestSink.got());
-    // ...unless reply=0 suppressed those too.
-    GlyphTestSink.reset();
-    const bad_silent = try glyphRegisterBody(std.testing.allocator, "cp=61;reply=0");
-    defer std.testing.allocator.free(bad_silent);
-    s.onApc(bad_silent);
-    try std.testing.expectEqual(@as(usize, 0), GlyphTestSink.captured_len);
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    try registerGlyph(h, "cp=E100;reply=0", null);
+    try registerGlyph(h, "cp=E101;reply=2", null);
+    try h.expectReply("");
+    try std.testing.expect(h.screen.glyphs.contains(0xE100));
+    try std.testing.expect(h.screen.glyphs.contains(0xE101));
+    // reply=2 still reports failures, reply=0 not even those.
+    try registerGlyph(h, "cp=61;reply=2", null);
+    try h.expectReply("\x1b_25a1;r;cp=61;status=1;reason=out_of_namespace\x1b\\");
+    try registerGlyph(h, "cp=61;reply=0", null);
+    try h.expectReply("");
 }
 
-test "glyph protocol: structural rejects — composite, hinted, malformed" {
-    GlyphTestSink.reset();
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = GlyphTestSink.write };
+test "glyph protocol: a composite and an oversized payload are refused" {
     // Composite: numberOfContours = -1.
-    var comp: [10]u8 = @splat(0);
-    std.mem.writeInt(i16, comp[0..2], -1, .big);
-    const enc = std.base64.standard.Encoder;
-    var b64buf: [32]u8 = undefined;
-    const b64 = b64buf[0..enc.calcSize(comp.len)];
-    _ = enc.encode(b64, &comp);
-    const body = try std.fmt.allocPrint(std.testing.allocator, "25a1;r;cp=E100;{s}", .{b64});
-    defer std.testing.allocator.free(body);
-    s.onApc(body);
-    try std.testing.expect(!s.glyphs.contains(0xE100));
-    try std.testing.expectEqualStrings("\x1b_25a1;r;cp=e100;status=1;reason=composite_unsupported\x1b\\", GlyphTestSink.got());
+    const composite = "\xff\xff" ++ &@as([8]u8, @splat(0));
+    const oversized = &@as([glyph_protocol.MAX_PAYLOAD_BYTES + 1]u8, @splat(0));
+    for ([_][2][]const u8{
+        .{ composite, "composite_unsupported" },
+        .{ oversized, "payload_too_large" },
+    }) |case| {
+        const h = try Harness.open(10, 3);
+        defer h.close();
+        try registerGlyph(h, "cp=E100", case[0]);
+        try std.testing.expect(!h.screen.glyphs.contains(0xE100));
+        var want: [80]u8 = undefined;
+        try h.expectReply(try std.fmt.bufPrint(&want, "\x1b_25a1;r;cp=e100;status=1;reason={s}\x1b\\", .{case[1]}));
+    }
 }
 
 test "glyph protocol: support advertises all three formats; clear replies; kitty still dispatches" {
-    GlyphTestSink.reset();
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = GlyphTestSink.write };
-    s.onApc("25a1;s");
-    try std.testing.expectEqualStrings("\x1b_25a1;s;fmt=glyf,colrv0,colrv1\x1b\\", GlyphTestSink.got());
-
-    GlyphTestSink.reset();
-    const body = try glyphRegisterBody(std.testing.allocator, "cp=E100;reply=0");
-    defer std.testing.allocator.free(body);
-    s.onApc(body);
-    s.onApc("25a1;c;cp=E100");
-    try std.testing.expect(!s.glyphs.contains(0xE100));
-    try std.testing.expectEqualStrings("\x1b_25a1;c;cp=e100;status=0\x1b\\", GlyphTestSink.got());
-
-    // Clearing an empty slot is still a success.
-    GlyphTestSink.reset();
-    s.onApc("25a1;c;cp=E100");
-    try std.testing.expectEqualStrings("\x1b_25a1;c;cp=e100;status=0\x1b\\", GlyphTestSink.got());
-
-    // Clear-all and the non-PUA clear error.
-    GlyphTestSink.reset();
-    s.onApc("25a1;c");
-    try std.testing.expectEqualStrings("\x1b_25a1;c;status=0\x1b\\", GlyphTestSink.got());
-    GlyphTestSink.reset();
-    s.onApc("25a1;c;cp=61");
-    try std.testing.expectEqualStrings("\x1b_25a1;c;status=1;reason=out_of_namespace\x1b\\", GlyphTestSink.got());
-
-    // A kitty APC must still take its own path.
-    GlyphTestSink.reset();
-    s.onApc("Gi=42,a=q");
-    try std.testing.expectEqualStrings("\x1b_Gi=42;OK\x1b\\", GlyphTestSink.got());
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    try registerGlyph(h, "cp=E100;reply=0", null);
+    for ([_]struct { []const u8, []const u8, bool }{
+        // what is asked, the answer, is the glyph still there
+        .{ "25a1;s", "\x1b_25a1;s;fmt=glyf,colrv0,colrv1\x1b\\", true },
+        .{ "25a1;c;cp=E100", "\x1b_25a1;c;cp=e100;status=0\x1b\\", false },
+        // Clearing an empty slot is still a success.
+        .{ "25a1;c;cp=E100", "\x1b_25a1;c;cp=e100;status=0\x1b\\", false },
+        .{ "25a1;c", "\x1b_25a1;c;status=0\x1b\\", false },
+        .{ "25a1;c;cp=61", "\x1b_25a1;c;status=1;reason=out_of_namespace\x1b\\", false },
+        // A kitty APC must still take its own path.
+        .{ "Gi=42,a=q", "\x1b_Gi=42;OK\x1b\\", false },
+    }) |step| {
+        h.screen.onApc(step[0]);
+        try h.expectReply(step[1]);
+        try std.testing.expectEqual(step[2], h.screen.glyphs.contains(0xE100));
+    }
 }
 
 test "glyph protocol: mux mirror stays silent on register/clear, daemon defers q" {
-    GlyphTestSink.reset();
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = GlyphTestSink.write };
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
     // Mirror: respond() is muted but the glossary still applies —
     // both Screens run the same events.
     s.mute_responses = true;
-    const body = try glyphRegisterBody(std.testing.allocator, "cp=E100");
-    defer std.testing.allocator.free(body);
-    s.onApc(body);
+    try registerGlyph(h, "cp=E100", null);
     try std.testing.expect(s.glyphs.contains(0xE100));
     s.onApc("25a1;c;cp=E100");
     s.onApc("25a1;s");
-    try std.testing.expectEqual(@as(usize, 0), GlyphTestSink.captured_len);
+    try h.expectReply("");
 
     // Daemon side: defer_gui_queries leaves q unanswered there.
     s.mute_responses = false;
     s.defer_gui_queries = true;
     s.onApc("25a1;q;cp=E100");
-    try std.testing.expectEqual(@as(usize, 0), GlyphTestSink.captured_len);
+    try h.expectReply("");
 }
 
 test "glyph protocol: mirror answers q via respondForce with coverage bits" {
-    GlyphTestSink.reset();
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = GlyphTestSink.write, .on_glyph_coverage = GlyphTestSink.coverage };
+    const Font = struct {
+        var asked: usize = 0;
+        var has_it = false;
+        fn coverage(_: ?*anyopaque, _: u32) bool {
+            asked += 1;
+            return has_it;
+        }
+    };
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
+    s.sink.on_glyph_coverage = Font.coverage;
     // Mirror config: muted for protocol replies, but q is GUI-owned.
     s.mute_responses = true;
 
     s.onApc("25a1;q;cp=E100");
-    try std.testing.expectEqualStrings("\x1b_25a1;q;cp=e100;status=\x1b\\", GlyphTestSink.got());
-    try std.testing.expectEqual(@as(usize, 1), GlyphTestSink.coverage_queries);
+    try h.expectReply("\x1b_25a1;q;cp=e100;status=\x1b\\");
+    try std.testing.expectEqual(1, Font.asked);
 
-    GlyphTestSink.reset();
-    const body = try glyphRegisterBody(std.testing.allocator, "cp=E100;reply=0");
-    defer std.testing.allocator.free(body);
-    s.onApc(body);
-    GlyphTestSink.coverage_answer = true;
+    try registerGlyph(h, "cp=E100;reply=0", null);
+    Font.has_it = true;
     s.onApc("25a1;q;cp=E100");
-    try std.testing.expectEqualStrings("\x1b_25a1;q;cp=e100;status=system,glossary\x1b\\", GlyphTestSink.got());
+    try h.expectReply("\x1b_25a1;q;cp=e100;status=system,glossary\x1b\\");
 }
 
 test "glyph protocol: RIS and alt-screen leave the glossary intact" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    const body = try glyphRegisterBody(std.testing.allocator, "cp=E100;reply=0");
-    defer std.testing.allocator.free(body);
-    s.onApc(body);
-    try std.testing.expect(s.glyphs.contains(0xE100));
-    // Alt-screen round trip.
-    var csi = Event.Csi{};
-    csi.private = '?';
-    csi.params[0] = 1049;
-    csi.n_params = 1;
-    csi.final = 'h';
-    s.csi(csi);
-    try std.testing.expect(s.glyphs.contains(0xE100));
-    csi.final = 'l';
-    s.csi(csi);
-    try std.testing.expect(s.glyphs.contains(0xE100));
-    // RIS is a factory reset for everything EXCEPT the glossary
-    // (Rio parity — only `c` clears it).
-    s.fullReset();
-    try std.testing.expect(s.glyphs.contains(0xE100));
-}
-
-test "glyph protocol: oversized payload rejected via the full APC path" {
-    GlyphTestSink.reset();
-    const a = std.testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var s = try Screen.init(a, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = GlyphTestSink.write };
-    const big = try a.alloc(u8, glyph_protocol.MAX_PAYLOAD_BYTES + 1);
-    defer a.free(big);
-    @memset(big, 0);
-    const enc = std.base64.standard.Encoder;
-    const b64 = try a.alloc(u8, enc.calcSize(big.len));
-    defer a.free(b64);
-    _ = enc.encode(b64, big);
-    const body = try std.fmt.allocPrint(a, "25a1;r;cp=E100;{s}", .{b64});
-    defer a.free(body);
-    s.onApc(body);
-    try std.testing.expect(!s.glyphs.contains(0xE100));
-    try std.testing.expectEqualStrings("\x1b_25a1;r;cp=e100;status=1;reason=payload_too_large\x1b\\", GlyphTestSink.got());
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    try registerGlyph(h, "cp=E100;reply=0", null);
+    // An alt-screen round trip, then RIS: a factory reset for everything
+    // EXCEPT the glossary (Rio parity — only `c` clears it).
+    for ([_][]const u8{ "", "\x1b[?1049h", "\x1b[?1049l", "\x1bc" }) |bytes| {
+        h.feed(bytes);
+        try std.testing.expect(h.screen.glyphs.contains(0xE100));
+    }
 }
 
 test "RIS resets charset state" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    const s = h.screen;
     // ESC ( 0 — G0 to dec_graphics.
-    s.escFinal(.{
-        .intermediates = .{ '(', 0, 0, 0 },
-        .n_intermediates = 1,
-        .final = '0',
-    });
+    h.feed("\x1b(0");
     try std.testing.expectEqual(Screen.Charset.dec_graphics, s.charset_g0);
     s.fullReset();
     try std.testing.expectEqual(Screen.Charset.ascii, s.charset_g0);
 }
 
 test "tab_stops resize keeps existing on shrink, pads on grow" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    const s = h.screen;
     // Default: stop at 8.
     try std.testing.expect(s.tab_stops.items[8]);
     // Add a custom stop at col 3.
@@ -7435,17 +6902,10 @@ test "tab_stops resize keeps existing on shrink, pads on grow" {
 }
 
 test "clearAndScrollback wipes screen + ring + cursor home" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 2);
-    defer s.deinit();
-    inline for ("hello") |ch| s.printCp(ch);
-    s.execute('\r');
-    s.execute('\n');
-    inline for ("world") |ch| s.printCp(ch);
-    s.execute('\r');
-    s.execute('\n');
-    inline for ("x") |ch| s.printCp(ch);
+    const h = try Harness.open(5, 2);
+    defer h.close();
+    const s = h.screen;
+    h.feed("hello\r\nworld\r\nx");
     try std.testing.expect(s.scrollbackCount() > 0);
     s.clearAndScrollback();
     try std.testing.expectEqual(@as(u32, 0), s.scrollbackCount());
@@ -7455,144 +6915,87 @@ test "clearAndScrollback wipes screen + ring + cursor home" {
 }
 
 test "SGR 4:3 sets curly underline" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    const s = h.screen;
     // `\e[4:3m` — curly underline via colon-separated SGR.
-    var csi = Event.Csi{};
-    csi.params[0] = 4;
-    csi.params[1] = 3;
-    csi.setSub(1, true);
-    csi.n_params = 2;
-    csi.final = 'm';
-    s.csi(csi);
-    s.printCp('x');
-    const e = pool.get(s.cellAt(0, 0).style_ref);
+    h.feed("\x1b[4:3mx");
+    const e = h.pool.get(s.cellAt(0, 0).style_ref);
     try std.testing.expect(e.attrs.curly_underline);
     try std.testing.expect(!e.attrs.underline);
 }
 
 test "SGR 4;3 sets underline AND italic (semicolon — separate params)" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    const s = h.screen;
     // `\e[4;3m` — two independent SGR params: 4 (underline) + 3 (italic).
-    var csi = Event.Csi{};
-    csi.params[0] = 4;
-    csi.params[1] = 3;
     // is_sub[] all false — params separated by ';' in input.
-    csi.n_params = 2;
-    csi.final = 'm';
-    s.csi(csi);
-    s.printCp('x');
-    const e = pool.get(s.cellAt(0, 0).style_ref);
+    h.feed("\x1b[4;3mx");
+    const e = h.pool.get(s.cellAt(0, 0).style_ref);
     try std.testing.expect(e.attrs.underline);
     try std.testing.expect(e.attrs.italic);
     try std.testing.expect(!e.attrs.curly_underline);
 }
 
-test "OSC 22: pointer shape sink fires" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-
-    const Spy = struct {
-        var got: [32]u8 = undefined;
-        var got_len: usize = 0;
-        fn cb(_: ?*anyopaque, name: []const u8) void {
-            const n = @min(name.len, got.len);
-            @memcpy(got[0..n], name[0..n]);
-            got_len = n;
-        }
-    };
-    Spy.got_len = 0;
-    s.sink.on_pointer_shape = Spy.cb;
-    s.onOsc("22;hand2");
-    try std.testing.expectEqualStrings("hand2", Spy.got[0..Spy.got_len]);
-}
-
-test "title stack (CSI 22/23 t) push + pop" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-
-    const Spy = struct {
-        var got: [64]u8 = undefined;
-        var got_len: usize = 0;
-        fn cb(_: ?*anyopaque, t: []const u8) void {
-            const n = @min(t.len, got.len);
-            @memcpy(got[0..n], t[0..n]);
-            got_len = n;
-        }
-    };
-    s.sink.on_title = Spy.cb;
-
-    // OSC 0 ; first
-    s.onOsc("0;first");
-    try std.testing.expectEqualStrings("first", Spy.got[0..Spy.got_len]);
-    // Push.
-    var push = Event.Csi{};
-    push.params[0] = 22;
-    push.n_params = 1;
-    push.final = 't';
-    s.csi(push);
-    // OSC 0 ; second
-    s.onOsc("0;second");
-    try std.testing.expectEqualStrings("second", Spy.got[0..Spy.got_len]);
-    // Pop — should restore "first".
-    Spy.got_len = 0;
-    var pop = Event.Csi{};
-    pop.params[0] = 23;
-    pop.n_params = 1;
-    pop.final = 't';
-    s.csi(pop);
-    try std.testing.expectEqualStrings("first", Spy.got[0..Spy.got_len]);
+test "what a sequence tells the window" {
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    for ([_][2][]const u8{
+        .{ "\x07", "bell" },
+        .{ "\x1b]22;hand2\x07", "pointer hand2" },
+        .{ "\x1b]9;9;/home/user/project\x07", "cwd /home/user/project" },
+        .{ "\x1b]1337;SetProfile=Solarized\x07", "profile Solarized" },
+        .{ "\x1b[?2l", "decanm false" },
+        .{ "\x1b]777;notify;Hello;World\x07", "notify title=Hello body=World" },
+        // OSC 9;4 is progress, up to 100%; with no state from 0 to 4 in
+        // it, it is the text of a plain OSC 9.
+        .{ "\x1b]9;4;1;7\x07", "progress 1 7%" },
+        .{ "\x1b]9;4;2;29\x07", "progress 2 29%" },
+        .{ "\x1b]9;4;0\x07", "progress 0 0%" },
+        .{ "\x1b]9;4;1;250\x07", "progress 1 100%" },
+        .{ "\x1b]9;build done\x07", "notify title=sketerm body=build done" },
+        .{ "\x1b]9;4;banana\x07", "notify title=sketerm body=4;banana" },
+        .{ "\x1b]9;4;9;50\x07", "notify title=sketerm body=4;9;50" },
+        // CSI 22 t keeps the title, CSI 23 t brings it back.
+        .{ "\x1b]0;first\x07\x1b[22t\x1b]0;second\x07", "title first\ntitle second" },
+        .{ "\x1b[23t", "title first" },
+        // A D without a C (attached during a command) says nothing.
+        .{ "\x1b]133;D;9\x07", "" },
+        .{ "\x1b]133;C\x07", "command start" },
+        .{ "\x1b]133;D;3\x07", "command end 3" },
+        .{ "\x1b]633;C\x07\x1b]633;D\x07", "command start\ncommand end 0" },
+    }) |step| {
+        h.feed(step[0]);
+        try h.expectCalls(step[1]);
+    }
 }
 
 test "LNM (CSI 20 h): LF carries an implicit CR" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.printCp('a');
-    s.printCp('b');
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("ab");
     // Default mode (LNM off): bare LF moves down but col stays.
-    s.execute(0x0A);
+    h.feed("\n");
     try std.testing.expectEqual(@as(u16, 1), s.row);
     try std.testing.expectEqual(@as(u16, 2), s.col);
 
     // Reset, enable LNM (CSI 20 h).
     s.fullReset();
-    s.printCp('a');
-    s.printCp('b');
-    var csi = Event.Csi{};
-    csi.params[0] = 20;
-    csi.n_params = 1;
-    csi.final = 'h';
-    s.csi(csi);
-    s.execute(0x0A);
+    h.feed("ab\x1b[20h\n");
     try std.testing.expectEqual(@as(u16, 1), s.row);
     try std.testing.expectEqual(@as(u16, 0), s.col); // CR happened too
 }
 
 test "IRM shifts cells right" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    inline for ("abcd") |ch| s.printCp(ch);
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    const s = h.screen;
+    h.feed("abcd");
     s.col = 1;
     // CSI 4 h — insert mode on.
-    var csi = Event.Csi{};
-    csi.params[0] = 4;
-    csi.n_params = 1;
-    csi.final = 'h';
-    s.csi(csi);
-    s.printCp('X');
+    h.feed("\x1b[4hX");
     try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(@as(u32, 'X'), s.cellAt(0, 1).rune);
     try std.testing.expectEqual(@as(u32, 'b'), s.cellAt(0, 2).rune);
@@ -7616,10 +7019,9 @@ test "parseColor handles rgb: and #RRGGBB" {
 }
 
 test "OSC 133 ; A records prompt mark with line ID" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 3);
-    defer s.deinit();
+    const h = try Harness.open(5, 3);
+    defer h.close();
+    const s = h.screen;
     s.row = 1;
     const id1 = s.active[1].id;
     s.onOsc("133;A");
@@ -7640,162 +7042,84 @@ test "OSC 133 ; A records prompt mark with line ID" {
     try std.testing.expect(r2 != null);
 }
 
-fn testCsiPrivate(s: *Screen, comptime n_params: usize, params: [n_params]u16, final: u8) void {
-    var csi = Event.Csi{};
-    inline for (params, 0..) |p, i| csi.params[i] = p;
-    csi.n_params = n_params;
-    csi.private = '?';
-    csi.final = final;
-    s.apply(.{ .csi = csi });
-}
-
 test "mode 2048: report on set and on every resize" {
-    const Cap = struct {
-        var buf: [128]u8 = undefined;
-        var len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, buf.len - len);
-            @memcpy(buf[len .. len + n], bytes[0..n]);
-            len += n;
-        }
-    };
-    Cap.len = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = Cap.write };
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
 
     // Enable → immediate report. Pixel fields 0 (no cell metrics).
-    testCsiPrivate(s, 1, .{2048}, 'h');
-    try std.testing.expectEqualStrings("\x1b[48;3;10;0;0t", Cap.buf[0..Cap.len]);
+    h.feed("\x1b[?2048h");
+    try h.expectReply("\x1b[48;3;10;0;0t");
 
     // Resize with known cell metrics → report includes pixels.
-    Cap.len = 0;
     s.cell_pixel_w = 8;
     s.cell_pixel_h = 16;
     try s.resize(8, 2);
-    try std.testing.expectEqualStrings("\x1b[48;2;8;32;64t", Cap.buf[0..Cap.len]);
+    try h.expectReply("\x1b[48;2;8;32;64t");
 
     // DECRQM sees it set; reset stops the reports.
-    Cap.len = 0;
-    var rqm = Event.Csi{};
-    rqm.params[0] = 2048;
-    rqm.n_params = 1;
-    rqm.private = '?';
-    rqm.intermediates[0] = '$';
-    rqm.n_intermediates = 1;
-    rqm.final = 'p';
-    s.apply(.{ .csi = rqm });
-    try std.testing.expectEqualStrings("\x1b[?2048;1$y", Cap.buf[0..Cap.len]);
-    Cap.len = 0;
-    testCsiPrivate(s, 1, .{2048}, 'l');
+    h.feed("\x1b[?2048$p");
+    try h.expectReply("\x1b[?2048;1$y");
+    h.feed("\x1b[?2048l");
     try s.resize(10, 3);
-    try std.testing.expectEqual(@as(usize, 0), Cap.len);
+    try h.expectReply("");
 }
 
 test "mode 2027 reports permanently set; 996/997/2031 color scheme" {
-    const Cap = struct {
-        var buf: [128]u8 = undefined;
-        var len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, buf.len - len);
-            @memcpy(buf[len .. len + n], bytes[0..n]);
-            len += n;
-        }
-    };
-    Cap.len = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = Cap.write };
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
 
     // 2027 — always-on clustering, DECRPM 3.
-    var rqm = Event.Csi{};
-    rqm.params[0] = 2027;
-    rqm.n_params = 1;
-    rqm.private = '?';
-    rqm.intermediates[0] = '$';
-    rqm.n_intermediates = 1;
-    rqm.final = 'p';
-    s.apply(.{ .csi = rqm });
-    try std.testing.expectEqualStrings("\x1b[?2027;3$y", Cap.buf[0..Cap.len]);
+    h.feed("\x1b[?2027$p");
+    try h.expectReply("\x1b[?2027;3$y");
 
     // DSR ?996 — dark by default, light after the GUI pushes.
-    Cap.len = 0;
-    testCsiPrivate(s, 1, .{996}, 'n');
-    try std.testing.expectEqualStrings("\x1b[?997;1n", Cap.buf[0..Cap.len]);
-    Cap.len = 0;
+    h.feed("\x1b[?996n");
+    try h.expectReply("\x1b[?997;1n");
     s.color_scheme_dark = false;
-    testCsiPrivate(s, 1, .{996}, 'n');
-    try std.testing.expectEqualStrings("\x1b[?997;2n", Cap.buf[0..Cap.len]);
+    h.feed("\x1b[?996n");
+    try h.expectReply("\x1b[?997;2n");
 
     // Mode 2031: unsolicited report only when subscribed AND flipped.
-    Cap.len = 0;
     s.notifyColorScheme(true); // flip, but mode off → silent
-    try std.testing.expectEqual(@as(usize, 0), Cap.len);
-    testCsiPrivate(s, 1, .{2031}, 'h');
+    try h.expectReply("");
+    h.feed("\x1b[?2031h");
     s.notifyColorScheme(true); // no flip → silent
-    try std.testing.expectEqual(@as(usize, 0), Cap.len);
+    try h.expectReply("");
     s.notifyColorScheme(false); // flip → report
-    try std.testing.expectEqualStrings("\x1b[?997;2n", Cap.buf[0..Cap.len]);
+    try h.expectReply("\x1b[?997;2n");
 }
 
 test "mux mirror: mute_responses silences queries, GUI-owned paths still answer" {
-    const Cap = struct {
-        var buf: [128]u8 = undefined;
-        var len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, buf.len - len);
-            @memcpy(buf[len .. len + n], bytes[0..n]);
-            len += n;
-        }
-    };
-    Cap.len = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = Cap.write };
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
     s.mute_responses = true;
 
     // DSR 6 (cursor) and DA are answered by the daemon — the mirror
     // must stay silent or the app sees every reply twice.
-    var dsr6 = Event.Csi{};
-    dsr6.params[0] = 6;
-    dsr6.n_params = 1;
-    dsr6.final = 'n';
-    s.apply(.{ .csi = dsr6 });
-    var da = Event.Csi{};
-    da.final = 'c';
-    s.apply(.{ .csi = da });
-    try std.testing.expectEqual(@as(usize, 0), Cap.len);
+    h.feed("\x1b[6n\x1b[c");
+    try h.expectReply("");
 
     // GUI-owned replies bypass the mute: ?996 and the OSC 52 deny.
-    testCsiPrivate(s, 1, .{996}, 'n');
-    try std.testing.expectEqualStrings("\x1b[?997;1n", Cap.buf[0..Cap.len]);
-    Cap.len = 0;
+    h.feed("\x1b[?996n");
+    try h.expectReply("\x1b[?997;1n");
     s.onOsc("52;c;?");
-    try std.testing.expectEqualStrings("\x1b]52;c;\x1b\\", Cap.buf[0..Cap.len]);
+    try h.expectReply("\x1b]52;c;\x1b\\");
 
     // Daemon side: defer_gui_queries leaves both unanswered there.
-    Cap.len = 0;
     s.mute_responses = false;
     s.defer_gui_queries = true;
-    testCsiPrivate(s, 1, .{996}, 'n');
+    h.feed("\x1b[?996n");
     s.onOsc("52;c;?");
-    try std.testing.expectEqual(@as(usize, 0), Cap.len);
+    try h.expectReply("");
 }
 
 test "a title that is not UTF-8 becomes text" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
+    const h = try Harness.open(10, 1);
+    defer h.close();
+    const s = h.screen;
     s.onOsc("2;~/caf\xe9");
     try std.testing.expectEqualStrings("~/caf?", s.last_title.?);
     s.onOsc("2;~/caf\u{e9}");
@@ -7805,173 +7129,65 @@ test "a title that is not UTF-8 becomes text" {
 }
 
 test "OSC 99: a title over the limit is cut between characters" {
-    const Sink = struct {
-        var len: usize = 0;
-        var valid = false;
-        fn notify(_: ?*anyopaque, ev: Screen.NotificationEvent) void {
-            len = ev.title.len;
-            valid = std.unicode.utf8ValidateSlice(ev.title);
-        }
-    };
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-    s.sink = .{ .on_notification = Sink.notify };
-    s.onOsc("99;;" ++ comptime repeat("\u{20ac}", 300));
-    try std.testing.expectEqual(@as(usize, 510), Sink.len);
-    try std.testing.expect(Sink.valid);
+    const h = try Harness.open(10, 1);
+    defer h.close();
+    h.screen.onOsc("99;;" ++ comptime repeat("\u{20ac}", 300));
+    try h.expectCalls("notify id=0 title=" ++ comptime repeat("\u{20ac}", 510 / 3));
 }
 
-test "OSC 99 kitty notifications: chunked title+body, base64, id switch" {
-    const TestSink = struct {
-        var last: Screen.NotificationEvent = .{};
-        var title_buf: [128]u8 = undefined;
-        var body_buf: [128]u8 = undefined;
-        var buttons_buf: [128]u8 = undefined;
-        var icon_buf: [128]u8 = undefined;
-        var fired: u32 = 0;
-        fn notify(_: ?*anyopaque, ev: Screen.NotificationEvent) void {
-            // Slices are borrowed; copy what assertions need.
-            last = ev;
-            @memcpy(title_buf[0..ev.title.len], ev.title);
-            last.title = title_buf[0..ev.title.len];
-            @memcpy(body_buf[0..ev.body.len], ev.body);
-            last.body = body_buf[0..ev.body.len];
-            @memcpy(buttons_buf[0..ev.buttons_raw.len], ev.buttons_raw);
-            last.buttons_raw = buttons_buf[0..ev.buttons_raw.len];
-            @memcpy(icon_buf[0..ev.icon_name.len], ev.icon_name);
-            last.icon_name = icon_buf[0..ev.icon_name.len];
-            fired += 1;
-        }
-    };
-    TestSink.fired = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_notification = TestSink.notify };
-
-    // Simple single-chunk: payload is the title.
-    s.onOsc("99;;hello");
-    try std.testing.expectEqual(@as(u32, 1), TestSink.fired);
-    try std.testing.expectEqualStrings("hello", TestSink.last.title);
-    try std.testing.expect(!TestSink.last.want_report);
-    try std.testing.expect(TestSink.last.want_focus);
-
-    // Chunked: title, then body across two chunks, then done.
-    s.onOsc("99;i=x:d=0;Build");
-    try std.testing.expectEqual(@as(u32, 1), TestSink.fired); // not yet
-    s.onOsc("99;i=x:d=0:p=body;part1 ");
-    s.onOsc("99;i=x:p=body;part2");
-    try std.testing.expectEqual(@as(u32, 2), TestSink.fired);
-    try std.testing.expectEqualStrings("Build", TestSink.last.title);
-    try std.testing.expectEqualStrings("part1 part2", TestSink.last.body);
-    try std.testing.expectEqualStrings("x", TestSink.last.id);
-
-    // base64 payload (e=1): "aGk=" → "hi".
-    s.onOsc("99;e=1;aGk=");
-    try std.testing.expectEqualStrings("hi", TestSink.last.title);
-
-    // A new identifier discards an unfinished accumulation.
-    s.onOsc("99;i=a:d=0;stale");
-    s.onOsc("99;i=b;fresh");
-    try std.testing.expectEqualStrings("fresh", TestSink.last.title);
+test "OSC 99 kitty notifications" {
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    for ([_][2][]const u8{
+        .{ "99;;hello", "notify id=0 title=hello" },
+        // In pieces: a title, a body in two, and only the last one shows it.
+        .{ "99;i=x:d=0;Build", "" },
+        .{ "99;i=x:d=0:p=body;part1 ", "" },
+        .{ "99;i=x:p=body;part2", "notify id=x title=Build body=part1 part2" },
+        .{ "99;e=1;aGk=", "notify id=0 title=hi" }, // base64
+        // A new identifier discards an unfinished one.
+        .{ "99;i=a:d=0;stale", "" },
+        .{ "99;i=b;fresh", "notify id=b title=fresh" },
+        // Everything at once; n= is base64 for dialog-warning.
+        .{ "99;i=n1:d=0:u=2:a=report:o=unfocused:n=ZGlhbG9nLXdhcm5pbmc=;Disk alert", "" },
+        .{
+            "99;i=n1:p=buttons;Retry\u{2028}Ignore",
+            "notify id=n1 title=Disk alert icon_name=dialog-warning buttons_raw=Retry\u{2028}Ignore urgency=2 unfocused want_report",
+        },
+        .{ "99;i=n2:d=0:p=icon:e=1;UE5HIQ==", "" },
+        .{ "99;i=n2;t", "notify id=n2 title=t icon_data=PNG!" },
+        .{ "99;a=-focus;nofocus", "notify id=0 title=nofocus !want_focus" },
+        // The id of a close comes back without its control character.
+        .{ "99;i=ab\x07cd:p=close;", "notify id=abcd close" },
+        .{ "99;i=q2:p=alive;", "" }, // unsupported
+    }) |step| {
+        h.screen.onOsc(step[0]);
+        try h.expectCalls(step[1]);
+    }
+    try h.expectReply("");
+    // The capability answer has no c=: GNotification reports no close.
+    h.screen.onOsc("99;i=q1:p=?;");
+    try h.expectReply("\x1b]99;i=q1:p=?;a=report,focus:o=always,unfocused,invisible:p=title,body,buttons,icon,close:u=0,1,2\x1b\\");
 }
 
-test "OSC 99: buttons, icon, urgency, actions, occasion, close, query" {
-    const TestSink = struct {
-        var last: Screen.NotificationEvent = .{};
-        var buttons_buf: [128]u8 = undefined;
-        var icon_name_buf: [128]u8 = undefined;
-        var icon_data_buf: [128]u8 = undefined;
-        var id_buf: [64]u8 = undefined;
-        var fired: u32 = 0;
-        fn notify(_: ?*anyopaque, ev: Screen.NotificationEvent) void {
-            last = ev;
-            @memcpy(buttons_buf[0..ev.buttons_raw.len], ev.buttons_raw);
-            last.buttons_raw = buttons_buf[0..ev.buttons_raw.len];
-            @memcpy(icon_name_buf[0..ev.icon_name.len], ev.icon_name);
-            last.icon_name = icon_name_buf[0..ev.icon_name.len];
-            @memcpy(icon_data_buf[0..ev.icon_data.len], ev.icon_data);
-            last.icon_data = icon_data_buf[0..ev.icon_data.len];
-            @memcpy(id_buf[0..ev.id.len], ev.id);
-            last.id = id_buf[0..ev.id.len];
-            fired += 1;
-        }
-        var resp: [256]u8 = undefined;
-        var resp_len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, resp.len - resp_len);
-            @memcpy(resp[resp_len .. resp_len + n], bytes[0..n]);
-            resp_len += n;
-        }
-    };
-    TestSink.fired = 0;
-    TestSink.resp_len = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_notification = TestSink.notify, .on_write_pty = TestSink.write };
-
-    // Buttons (U+2028 separated), urgency, report action, occasion,
-    // icon name (n= is base64: "ZGlhbG9nLXdhcm5pbmc=" = dialog-warning).
-    s.onOsc("99;i=n1:d=0:u=2:a=report:o=unfocused:n=ZGlhbG9nLXdhcm5pbmc=;Disk alert");
-    s.onOsc("99;i=n1:p=buttons;Retry\xe2\x80\xa8Ignore");
-    try std.testing.expectEqual(@as(u32, 1), TestSink.fired);
-    try std.testing.expectEqualStrings("Retry\xe2\x80\xa8Ignore", TestSink.last.buttons_raw);
-    try std.testing.expectEqualStrings("dialog-warning", TestSink.last.icon_name);
-    try std.testing.expectEqual(@as(?u8, 2), TestSink.last.urgency);
-    try std.testing.expect(TestSink.last.want_report);
-    try std.testing.expectEqual(Screen.NotificationEvent.Occasion.unfocused, TestSink.last.occasion);
-
-    // Icon image payload (p=icon, base64).
-    s.onOsc("99;i=n2:d=0:p=icon:e=1;UE5HIQ==");
-    s.onOsc("99;i=n2;t");
-    try std.testing.expectEqualStrings("PNG!", TestSink.last.icon_data);
-
-    // -focus negation.
-    s.onOsc("99;a=-focus;nofocus");
-    try std.testing.expect(!TestSink.last.want_focus);
-
-    // p=close fires a close event with the sanitized id.
-    s.onOsc("99;i=ab\x07cd:p=close;");
-    try std.testing.expect(TestSink.last.close);
-    try std.testing.expectEqualStrings("abcd", TestSink.last.id);
-
-    // p=? capability query gets a reply that omits c= (no close
-    // feedback through GNotification) and echoes the id.
-    s.onOsc("99;i=q1:p=?;");
-    const resp = TestSink.resp[0..TestSink.resp_len];
-    try std.testing.expect(std.mem.startsWith(u8, resp, "\x1b]99;i=q1:p=?;"));
-    try std.testing.expect(std.mem.indexOf(u8, resp, "p=title,body,buttons,icon,close") != null);
-    try std.testing.expect(std.mem.indexOf(u8, resp, "c=") == null);
-
-    // p=alive is unsupported — ignored without a crash.
-    s.onOsc("99;i=q2:p=alive;");
-}
-
-test "OSC 4 multi-pair set + bare OSC 104/111 reset" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
+test "OSC 4 sets palette entries; OSC 104 resets some or all, OSC 111 the background" {
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
 
     // pywal-style: two pairs in one OSC 4.
-    s.onOsc("4;1;#102030;2;#405060");
+    s.onOsc("4;1;rgb:10/20/30;2;#405060");
     try std.testing.expectEqual([3]u8{ 0x10, 0x20, 0x30 }, s.palette[1]);
     try std.testing.expectEqual([3]u8{ 0x40, 0x50, 0x60 }, s.palette[2]);
 
     // Multi-index 104 resets only the named entries.
+    s.onOsc("4;3;#0a0b0c");
     s.onOsc("104;1;2");
     try std.testing.expectEqual(palette_default_256[1], s.palette[1]);
     try std.testing.expectEqual(palette_default_256[2], s.palette[2]);
+    try std.testing.expectEqual([3]u8{ 0x0a, 0x0b, 0x0c }, s.palette[3]);
 
     // Bare "104" (no semicolon at all) resets everything.
-    s.onOsc("4;3;#0a0b0c");
     s.onOsc("104");
     try std.testing.expectEqual(palette_default_256[3], s.palette[3]);
 
@@ -7983,84 +7199,47 @@ test "OSC 4 multi-pair set + bare OSC 104/111 reset" {
 }
 
 test "OSC 52 read: denied by default with empty reply, sink fired when allowed" {
-    const TestSink = struct {
-        var captured: [64]u8 = undefined;
-        var captured_len: usize = 0;
-        var get_fired: ?u8 = null;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, captured.len - captured_len);
-            @memcpy(captured[captured_len .. captured_len + n], bytes[0..n]);
-            captured_len += n;
-        }
-        fn get(_: ?*anyopaque, selection: u8) void {
-            get_fired = selection;
-        }
-    };
-    TestSink.captured_len = 0;
-    TestSink.get_fired = null;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = TestSink.write, .on_clipboard_get = TestSink.get };
-
-    // Default: denied → immediate empty reply, no sink call.
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
     s.onOsc("52;c;?");
-    try std.testing.expectEqualStrings("\x1b]52;c;\x1b\\", TestSink.captured[0..TestSink.captured_len]);
-    try std.testing.expectEqual(@as(?u8, null), TestSink.get_fired);
+    try h.expectReply("\x1b]52;c;\x1b\\");
+    try h.expectCalls("");
 
-    // Allowed: sink fires with the selection, no synchronous reply.
-    TestSink.captured_len = 0;
+    // Allowed: the window is asked for the selection, no synchronous reply.
     s.allow_clipboard_read = true;
     s.onOsc("52;p;?");
-    try std.testing.expectEqual(@as(usize, 0), TestSink.captured_len);
-    try std.testing.expectEqual(@as(?u8, 'p'), TestSink.get_fired);
+    try h.expectReply("");
+    try h.expectCalls("clipboard get p");
 
-    // Write path is unaffected by the gate (handled by clipboard_set).
+    // Writing is unaffected by the gate.
     s.onOsc("52;c;aGVsbG8=");
+    try std.testing.expectEqualStrings("hello", h.clipboard.items);
+}
+
+fn expectLastCommandOutput(s: *const Screen, expected: []const u8) !void {
+    const out = (try s.extractLastCommandOutput(std.testing.allocator)).?;
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings(expected, out);
 }
 
 test "OSC 133 C/D bounds the last-command-output zone" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 4);
-    defer s.deinit();
-
-    const nl = struct {
-        fn go(scr: *Screen) void {
-            scr.apply(.{ .execute = '\n' });
-            scr.apply(.{ .execute = '\r' });
-        }
-    }.go;
-
+    const h = try Harness.open(10, 4);
+    defer h.close();
+    const s = h.screen;
     // Prompt + command echo on row 0; output starts row 1.
-    s.onOsc("133;A");
-    for ("$ ls") |b| s.printCp(b);
-    nl(s);
-    s.onOsc("133;C");
-    for ("file1") |b| s.printCp(b);
-    nl(s);
-    for ("file2") |b| s.printCp(b);
-    nl(s);
-    s.onOsc("133;D;3");
-
+    h.feed("\x1b]133;A\x07$ ls\r\n\x1b]133;C\x07file1\r\nfile2\r\n\x1b]133;D;3\x07");
     try std.testing.expect(s.lastCommandOutputAvailable());
-    try std.testing.expectEqual(@as(i32, 3), s.last_cmd_exit);
-    const out = (try s.extractLastCommandOutput(std.testing.allocator)).?;
-    defer std.testing.allocator.free(out);
-    try std.testing.expectEqualStrings("file1\nfile2\n", out);
+    try std.testing.expectEqual(3, s.last_cmd_exit);
+    try expectLastCommandOutput(s, "file1\nfile2\n");
 
     // Zone survives scrolling into scrollback.
-    var k: u32 = 0;
-    while (k < 6) : (k += 1) s.scrollUp(1);
-    const out2 = (try s.extractLastCommandOutput(std.testing.allocator)).?;
-    defer std.testing.allocator.free(out2);
-    try std.testing.expectEqualStrings("file1\nfile2\n", out2);
+    for (0..6) |_| s.scrollUp(1);
+    try expectLastCommandOutput(s, "file1\nfile2\n");
 
     // D without a preceding C records nothing new.
     s.onOsc("133;D;0");
-    try std.testing.expectEqual(@as(i32, 3), s.last_cmd_exit);
+    try std.testing.expectEqual(3, s.last_cmd_exit);
 
     // Empty zone (C immediately followed by D on the same row) is
     // not "available".
@@ -8070,10 +7249,9 @@ test "OSC 133 C/D bounds the last-command-output zone" {
 }
 
 test "OSC 133 D on the alt screen still signals command completion" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 4);
-    defer s.deinit();
+    const h = try Harness.open(10, 4);
+    defer h.close();
+    const s = h.screen;
 
     // Command starts on the main screen, TUI enters the alt screen and
     // dies without leaving it; the shell prompt (with D) lands on alt.
@@ -8094,182 +7272,92 @@ test "OSC 133 D on the alt screen still signals command completion" {
 }
 
 test "OSC 133 mid-line C (bash DEBUG trap) excludes the command echo" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 4);
-    defer s.deinit();
-
-    const nl = struct {
-        fn go(scr: *Screen) void {
-            scr.apply(.{ .execute = '\n' });
-            scr.apply(.{ .execute = '\r' });
-        }
-    }.go;
-
+    const h = try Harness.open(20, 4);
+    defer h.close();
     // bash: C fires from the DEBUG trap BEFORE the accept-line
     // newline reaches the terminal — cursor still at the end of the
     // echoed command. The zone must start on the NEXT line.
-    s.onOsc("133;A");
-    for ("$ echo hi") |b| s.printCp(b);
-    s.onOsc("133;C");
-    nl(s);
-    for ("hi") |b| s.printCp(b);
-    nl(s);
-    s.onOsc("133;D;0");
-
-    const out = (try s.extractLastCommandOutput(std.testing.allocator)).?;
-    defer std.testing.allocator.free(out);
-    try std.testing.expectEqualStrings("hi\n", out);
+    h.feed("\x1b]133;A\x07$ echo hi\x1b]133;C\x07\r\nhi\r\n\x1b]133;D;0\x07");
+    try expectLastCommandOutput(h.screen, "hi\n");
 
     // Mid-line C, no output at all: empty zone, exit code preserved.
-    for ("$ false") |b| s.printCp(b);
-    s.onOsc("133;C");
-    nl(s);
-    s.onOsc("133;D;1");
-    try std.testing.expectEqual(@as(i32, 1), s.last_cmd_exit);
-    const empty = (try s.extractLastCommandOutput(std.testing.allocator)).?;
-    defer std.testing.allocator.free(empty);
-    try std.testing.expectEqualStrings("", empty);
+    h.feed("$ false\x1b]133;C\x07\r\n\x1b]133;D;1\x07");
+    try std.testing.expectEqual(1, h.screen.last_cmd_exit);
+    try expectLastCommandOutput(h.screen, "");
 }
 
 test "command-zone ring: membership, selection, fast row lookup" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 4);
-    defer s.deinit();
-
-    const nl = struct {
-        fn go(scr: *Screen) void {
-            scr.apply(.{ .execute = '\n' });
-            scr.apply(.{ .execute = '\r' });
-        }
-    }.go;
-
+    const h = try Harness.open(10, 4);
+    defer h.close();
+    const s = h.screen;
     // Two commands: first fails (exit 1), second succeeds.
-    s.onOsc("133;A");
-    for ("$ a") |b| s.printCp(b);
-    nl(s);
-    s.onOsc("133;C");
-    for ("boom") |b| s.printCp(b);
-    nl(s);
-    s.onOsc("133;D;1");
-    s.onOsc("133;A");
-    for ("$ b") |b| s.printCp(b);
-    nl(s);
-    s.onOsc("133;C");
-    for ("ok") |b| s.printCp(b);
-    nl(s);
-    s.onOsc("133;D;0");
+    h.feed("\x1b]133;A\x07$ a\r\n\x1b]133;C\x07boom\r\n\x1b]133;D;1\x07");
+    h.feed("\x1b]133;A\x07$ b\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
 
-    try std.testing.expectEqual(@as(u16, 2), s.cmd_zones_len);
+    try std.testing.expectEqual(2, s.cmd_zones_len);
     // Newest-first iteration.
-    try std.testing.expectEqual(@as(i32, 0), s.cmdZone(0).?.exit);
-    try std.testing.expectEqual(@as(i32, 1), s.cmdZone(1).?.exit);
+    try std.testing.expectEqual(0, s.cmdZone(0).?.exit);
+    try std.testing.expectEqual(1, s.cmdZone(1).?.exit);
     try std.testing.expect(s.cmdZone(2) == null);
 
     // The screen scrolled once while printing, so "boom" sits at
     // display row 0; it belongs to the failed zone.
     const z = s.cmdZoneContainingDisplayRow(0).?;
-    try std.testing.expectEqual(@as(i32, 1), z.exit);
-    try std.testing.expectEqual(@as(i32, 0), z.start_row);
-    try std.testing.expectEqual(@as(i32, 1), z.end_row);
+    try std.testing.expectEqual(1, z.exit);
+    try std.testing.expectEqual(0, z.start_row);
+    try std.testing.expectEqual(1, z.end_row);
 
     // Click-select primes a line-wise selection over the zone.
     try std.testing.expect(s.selectCmdZoneAt(0));
-    try std.testing.expectEqual(@import("selection.zig").Mode.line_select, s.selection.mode);
-    const text = try s.extractSelection(std.testing.allocator);
-    defer std.testing.allocator.free(text);
-    try std.testing.expect(std.mem.indexOf(u8, text, "boom") != null);
+    try std.testing.expectEqual(.line_select, s.selection.mode);
+    try h.expectSelection("boom");
 
     // The "$ b" prompt row between the two zones resolves to null.
     try std.testing.expect(s.cmdZoneContainingDisplayRow(1) == null);
 
     // Fast lookup agrees with the linear walk after scrolling the
     // zones into scrollback.
-    var k: u32 = 0;
-    while (k < 6) : (k += 1) s.scrollUp(1);
-    const fail_z = s.cmdZone(1).?;
-    try std.testing.expectEqual(
-        s.rowForLineId(fail_z.start_id),
-        s.rowForLineIdFast(fail_z.start_id),
-    );
+    for (0..6) |_| s.scrollUp(1);
+    const id = s.cmdZone(1).?.start_id;
+    try std.testing.expectEqual(s.rowForLineId(id), s.rowForLineIdFast(id));
 }
 
 test "jumpPrevPrompt scrolls into scrollback" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 3);
-    defer s.deinit();
-    // Record a mark at row 0, then scroll lots so it's in scrollback.
-    s.row = 0;
+    const h = try Harness.open(5, 3);
+    defer h.close();
+    const s = h.screen;
     s.onOsc("133;A");
-    var k: u32 = 0;
-    while (k < 10) : (k += 1) s.scrollUp(1);
-    try std.testing.expectEqual(@as(u32, 0), s.view_offset);
-    const off = s.jumpPrevPrompt();
-    try std.testing.expect(off != null);
+    for (0..10) |_| s.scrollUp(1);
+    try std.testing.expectEqual(0, s.view_offset);
+    try std.testing.expect(s.jumpPrevPrompt() != null);
     try std.testing.expect(s.view_offset > 0);
 }
 
 test "XTMODKEYS sets modify_other_keys level" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    var csi = Event.Csi{};
-    csi.private = '>';
-    csi.params[0] = 4;
-    csi.params[1] = 1;
-    csi.n_params = 2;
-    csi.final = 'm';
-    s.csi(csi);
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b[>4;1m");
     try std.testing.expectEqual(@as(u8, 1), s.modify_other_keys);
-    csi.params[1] = 2;
-    s.csi(csi);
+    h.feed("\x1b[>4;2m");
     try std.testing.expectEqual(@as(u8, 2), s.modify_other_keys);
 }
 
 test "DA1 advertises sixel + color" {
-    const TestSink = struct {
-        var captured: [64]u8 = undefined;
-        var captured_len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, captured.len - captured_len);
-            @memcpy(captured[captured_len .. captured_len + n], bytes[0..n]);
-            captured_len += n;
-        }
-    };
-    TestSink.captured_len = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = TestSink.write };
-    var csi = Event.Csi{};
-    csi.final = 'c';
-    s.csi(csi);
-    try std.testing.expectEqualStrings("\x1b[?62;4;22c", TestSink.captured[0..TestSink.captured_len]);
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    h.feed("\x1b[c");
+    try h.expectReply("\x1b[?62;4;22c");
 }
 
 test "clearScrollbackOnly wipes ring without disturbing visible screen" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 2);
-    defer s.deinit();
+    const h = try Harness.open(5, 2);
+    defer h.close();
+    const s = h.screen;
 
     // Push enough content to populate scrollback + leave content
     // visible: rows=2, so 4 lines of input → 2 in scrollback, 2 visible.
-    for ("aaa") |b| s.printCp(b);
-    s.apply(.{ .execute = '\n' });
-    s.apply(.{ .execute = '\r' });
-    for ("bbb") |b| s.printCp(b);
-    s.apply(.{ .execute = '\n' });
-    s.apply(.{ .execute = '\r' });
-    for ("ccc") |b| s.printCp(b);
-    s.apply(.{ .execute = '\n' });
-    s.apply(.{ .execute = '\r' });
-    for ("ddd") |b| s.printCp(b);
+    h.feed("aaa\n\rbbb\n\rccc\n\rddd");
 
     try std.testing.expect(s.scrollbackCount() > 0);
     s.clearScrollbackOnly();
@@ -8282,28 +7370,7 @@ test "clearScrollbackOnly wipes ring without disturbing visible screen" {
     try std.testing.expectEqualStrings("ccc\nddd\n", text);
 }
 
-test "OSC 4 sets palette index, OSC 104 resets it" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    s.onOsc("4;1;rgb:ff/00/00");
-    try std.testing.expectEqual([3]u8{ 255, 0, 0 }, s.palette[1]);
-    s.onOsc("104;1");
-    try std.testing.expectEqual(palette_default_256[1], s.palette[1]);
-}
-
 test "OSC color queries report 16-bit rgb specs" {
-    const TestSink = struct {
-        var captured: [128]u8 = undefined;
-        var captured_len: usize = 0;
-        fn write(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, captured.len - captured_len);
-            @memcpy(captured[captured_len .. captured_len + n], bytes[0..n]);
-            captured_len += n;
-        }
-    };
-
     // Each byte is duplicated into the high half, so 0xff -> 0xffff,
     // 0x80 -> 0x8080, 0x00 -> 0x0000.
     const cases = [_]struct {
@@ -8341,18 +7408,13 @@ test "OSC color queries report 16-bit rgb specs" {
     };
 
     for (cases) |case| {
-        TestSink.captured_len = 0;
-
-        var pool = try Pool.init(std.testing.allocator);
-        defer pool.deinit();
-        var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-        defer s.deinit();
-        s.sink = .{ .on_write_pty = TestSink.write };
+        const h = try Harness.open(5, 1);
+        defer h.close();
+        const s = h.screen;
 
         for (case.setup) |osc| s.onOsc(osc);
         s.onOsc(case.query);
-        const got = TestSink.captured[0..TestSink.captured_len];
-        std.testing.expectEqualStrings(case.want, got) catch |err| {
+        h.expectReply(case.want) catch |err| {
             std.debug.print("case: {s}\n", .{case.name});
             return err;
         };
@@ -8360,10 +7422,9 @@ test "OSC color queries report 16-bit rgb specs" {
 }
 
 test "OSC 11 sets default_bg, OSC 111 resets" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    const s = h.screen;
     s.onOsc("11;rgb:ff/00/80");
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), s.default_bg[0], 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), s.default_bg[1], 0.001);
@@ -8372,452 +7433,144 @@ test "OSC 11 sets default_bg, OSC 111 resets" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.10), s.default_bg[0], 0.01);
 }
 
-test "OSC 777 notify dispatches title+body" {
-    const Spy = struct {
-        var got_title: [64]u8 = undefined;
-        var got_body: [64]u8 = undefined;
-        var got_title_len: usize = 0;
-        var got_body_len: usize = 0;
-        fn cb(_: ?*anyopaque, ev: Screen.NotificationEvent) void {
-            const tn = @min(ev.title.len, got_title.len);
-            @memcpy(got_title[0..tn], ev.title[0..tn]);
-            got_title_len = tn;
-            const bn = @min(ev.body.len, got_body.len);
-            @memcpy(got_body[0..bn], ev.body[0..bn]);
-            got_body_len = bn;
-        }
-    };
-    Spy.got_title_len = 0;
-    Spy.got_body_len = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-    s.sink = .{ .on_notification = Spy.cb };
-    s.onOsc("777;notify;Hello;World");
-    try std.testing.expectEqualStrings("Hello", Spy.got_title[0..Spy.got_title_len]);
-    try std.testing.expectEqualStrings("World", Spy.got_body[0..Spy.got_body_len]);
-}
-
-test "OSC 9;4 routes to progress, plain OSC 9 stays a notification" {
-    const Spy = struct {
-        var progress: ?struct { state: u8, percent: u8 } = null;
-        var notified: usize = 0;
-        fn onProgress(_: ?*anyopaque, state: u8, percent: u8) void {
-            progress = .{ .state = state, .percent = percent };
-        }
-        fn onNotify(_: ?*anyopaque, _: Screen.NotificationEvent) void {
-            notified += 1;
-        }
-    };
-    Spy.progress = null;
-    Spy.notified = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-    s.sink = .{ .on_progress = Spy.onProgress, .on_notification = Spy.onNotify };
-
-    s.onOsc("9;4;1;7");
-    try std.testing.expectEqual(@as(u8, 1), Spy.progress.?.state);
-    try std.testing.expectEqual(@as(u8, 7), Spy.progress.?.percent);
-    try std.testing.expectEqual(@as(usize, 0), Spy.notified);
-
-    s.onOsc("9;4;2;29"); // error state
-    try std.testing.expectEqual(@as(u8, 2), Spy.progress.?.state);
-
-    s.onOsc("9;4;0"); // clear
-    try std.testing.expectEqual(@as(u8, 0), Spy.progress.?.state);
-
-    s.onOsc("9;4;1;250"); // out-of-range percent clamps
-    try std.testing.expectEqual(@as(u8, 100), Spy.progress.?.percent);
-
-    s.onOsc("9;build done"); // plain message → notification
-    try std.testing.expectEqual(@as(usize, 1), Spy.notified);
-
-    s.onOsc("9;4;banana"); // malformed 4; → notification fallback
-    try std.testing.expectEqual(@as(usize, 2), Spy.notified);
-
-    s.onOsc("9;4;9;50"); // unknown state → notification fallback
-    try std.testing.expectEqual(@as(usize, 3), Spy.notified);
-}
-
-test "XTGETTCAP: TN (Terminal Name) returns sketerm-256color" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-
-    // Capture writePty output.
-    const Spy = struct {
-        var got: [256]u8 = undefined;
-        var got_len: usize = 0;
-        fn cb(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, got.len - got_len);
-            @memcpy(got[got_len .. got_len + n], bytes[0..n]);
-            got_len += n;
-        }
-    };
-    Spy.got_len = 0;
-    s.sink.on_write_pty = Spy.cb;
-
-    // Hex of "TN" = 544E. Send DCS + q 544E ST.
-    var body1 = "544E".*;
-    s.onDcs(.{
-        .proto = .{
-            .params = @as([4]u16, @splat(0)),
-            .n_params = 0,
-            .intermediates = [_]u8{'+'} ++ @as([3]u8, @splat(0)),
-            .n_intermediates = 1,
-            .final = 'q',
-        },
-        .body = &body1,
-    });
-    // Should reply with `DCS 1 + r 544E=<hex of "sketerm-256color"> ST`.
-    const resp = Spy.got[0..Spy.got_len];
-    try std.testing.expect(std.mem.startsWith(u8, resp, "\x1bP1+r544E="));
-    try std.testing.expect(std.mem.endsWith(u8, resp, "\x1b\\"));
-    // Decoded value (between '=' and ST) must be hex of "sketerm-256color".
-    const eq_idx = std.mem.indexOfScalar(u8, resp, '=').?;
-    const hex_val = resp[eq_idx + 1 .. resp.len - 2];
-    var decoded_buf: [64]u8 = undefined;
-    const dn = Screen.hexDecode(hex_val, &decoded_buf).?;
-    try std.testing.expectEqualStrings("sketerm-256color", decoded_buf[0..dn]);
-}
-
-test "XTGETTCAP: unknown cap replies with 0+r" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-    const Spy = struct {
-        var got: [256]u8 = undefined;
-        var got_len: usize = 0;
-        fn cb(_: ?*anyopaque, bytes: []const u8) void {
-            const n = @min(bytes.len, got.len - got_len);
-            @memcpy(got[got_len .. got_len + n], bytes[0..n]);
-            got_len += n;
-        }
-    };
-    Spy.got_len = 0;
-    s.sink.on_write_pty = Spy.cb;
-
-    // Hex of "ZZZ" = 5A5A5A. Unknown cap.
-    var body2 = "5A5A5A".*;
-    s.onDcs(.{
-        .proto = .{
-            .params = @as([4]u16, @splat(0)),
-            .n_params = 0,
-            .intermediates = [_]u8{'+'} ++ @as([3]u8, @splat(0)),
-            .n_intermediates = 1,
-            .final = 'q',
-        },
-        .body = &body2,
-    });
-    const resp = Spy.got[0..Spy.got_len];
-    try std.testing.expectEqualStrings("\x1bP0+r5A5A5A\x1b\\", resp);
-}
-
-/// Counts replies instead of keeping them: the amplification cases below
-/// are about how MANY writes reach the PTY, not what they say.
-const ReplyCounter = struct {
-    var replies: usize = 0;
-    var bytes: usize = 0;
-    fn write(_: ?*anyopaque, out: []const u8) void {
-        replies += 1;
-        bytes += out.len;
-    }
-    fn reset() void {
-        replies = 0;
-        bytes = 0;
-    }
-};
-
-fn sendXtgettcap(s: *Screen, body: []u8) void {
-    s.onDcs(.{
-        .proto = .{
-            .params = @as([4]u16, @splat(0)),
-            .n_params = 0,
-            .intermediates = [_]u8{'+'} ++ @as([3]u8, @splat(0)),
-            .n_intermediates = 1,
-            .final = 'q',
-        },
-        .body = body,
-    });
+test "XTGETTCAP answers the terminal's name and refuses what it does not know" {
+    const h = try Harness.open(10, 1);
+    defer h.close();
+    h.feed("\x1bP+q544E\x1b\\"); // "TN" and, in the answer, "sketerm-256color" in hex
+    try h.expectReply("\x1bP1+r544E=736B657465726D2D323536636F6C6F72\x1b\\");
+    h.feed("\x1bP+q5A5A5A\x1b\\"); // "ZZZ"
+    try h.expectReply("\x1bP0+r5A5A5A\x1b\\");
 }
 
 test "XTGETTCAP answers at most the cap and never answers an empty field" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-    s.sink.on_write_pty = ReplyCounter.write;
-
+    const h = try Harness.open(10, 1);
+    defer h.close();
     // `DCS + q` plus nothing but separators. The DCS body is bounded
     // only by the parser's 16 MiB osc_max, so answering empty fields
     // turned one sequence into millions of writes and allocations inside
     // the daemon's single-threaded poll loop.
-    var empties: [4096]u8 = undefined;
-    @memset(&empties, ';');
-    ReplyCounter.reset();
-    sendXtgettcap(s, &empties);
-    try std.testing.expectEqual(@as(usize, 0), ReplyCounter.replies);
+    h.feed("\x1bP+q" ++ comptime repeat(";", 4096) ++ "\x1b\\");
+    try h.expectReply("");
 
     // Well-formed caps past the cap go unanswered. "5A5A" = "ZZ".
-    var many: [5 * 512]u8 = undefined;
-    var w: usize = 0;
-    while (w < many.len) : (w += 5) @memcpy(many[w..][0..5], "5A5A;");
-    ReplyCounter.reset();
-    sendXtgettcap(s, many[0 .. many.len - 1]); // trim the trailing ';'
-    try std.testing.expectEqual(Screen.XTGETTCAP_MAX_CAPS, ReplyCounter.replies);
+    h.feed("\x1bP+q" ++ comptime repeat("5A5A;", 512) ++ "\x1b\\");
+    try h.expectReply(repeat("\x1bP0+r5A5A\x1b\\", Screen.XTGETTCAP_MAX_CAPS));
 
     // Empty fields are skipped, not counted against the cap. "544E" = "TN".
-    var padded = ";;;544E;;;".*;
-    ReplyCounter.reset();
-    sendXtgettcap(s, &padded);
-    try std.testing.expectEqual(@as(usize, 1), ReplyCounter.replies);
+    h.feed("\x1bP+q;;;544E;;;\x1b\\");
+    try h.expectReply("\x1bP1+r544E=736B657465726D2D323536636F6C6F72\x1b\\");
 }
 
 test "OSC 4 and OSC 21 bound the replies one payload can amplify into" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-    s.sink.on_write_pty = ReplyCounter.write;
-
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(std.testing.allocator);
-
-    // OSC 4 answers one reply per queried pair.
-    try body.appendSlice(std.testing.allocator, "4");
-    var i: usize = 0;
-    while (i < Screen.OSC_COLOR_MAX_ITEMS * 4) : (i += 1) {
-        try body.appendSlice(std.testing.allocator, ";7;?");
-    }
-    ReplyCounter.reset();
-    s.onOsc(body.items);
-    try std.testing.expectEqual(Screen.OSC_COLOR_MAX_ITEMS, ReplyCounter.replies);
-
-    // OSC 21 accumulates one reply instead, so the cap bounds the buffer
-    // it grows rather than the write count.
-    body.clearRetainingCapacity();
-    try body.appendSlice(std.testing.allocator, "21;fg=?");
-    i = 0;
-    while (i < Screen.OSC_COLOR_MAX_ITEMS * 4) : (i += 1) {
-        try body.appendSlice(std.testing.allocator, ";fg=?");
-    }
-    ReplyCounter.reset();
-    s.onOsc(body.items);
-    // Header + payload + ST.
-    try std.testing.expectEqual(@as(usize, 3), ReplyCounter.replies);
-    // Each item is "fg=rgb:RRRR/GGGG/BBBB" (21 bytes) plus a separator.
-    try std.testing.expect(ReplyCounter.bytes <= 5 + 22 * Screen.OSC_COLOR_MAX_ITEMS + 2);
+    const h = try Harness.open(10, 1);
+    defer h.close();
+    const max = Screen.OSC_COLOR_MAX_ITEMS;
+    // OSC 4 answers one reply per queried pair, OSC 21 one for all.
+    h.screen.onOsc("4" ++ comptime repeat(";7;?", max * 4));
+    try std.testing.expectEqual(max, std.mem.count(u8, h.wtc.items, "\x1b]4;7;rgb:"));
+    h.wtc.clearRetainingCapacity();
+    h.screen.onOsc("21" ++ comptime repeat(";fg=?", max * 4));
+    try std.testing.expectEqual(max, std.mem.count(u8, h.wtc.items, "fg=rgb:"));
+    try std.testing.expectEqual(1, std.mem.count(u8, h.wtc.items, "\x1b]21;"));
 }
 
 test "visualToLogicalCol on pure-ASCII line is identity" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-    for ("hello") |b| s.printCp(b);
+    const h = try Harness.open(10, 1);
+    defer h.close();
+    const s = h.screen;
+    h.feed("hello");
     try std.testing.expectEqual(@as(u16, 3), s.visualToLogicalCol(std.testing.allocator, 0, 3));
     try std.testing.expectEqual(@as(u16, 0), s.visualToLogicalCol(std.testing.allocator, 0, 0));
 }
 
 test "visualToLogicalCol/logicalToVisualCol round-trip on a packed-RTL row" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
     // Row sized exactly to the 3 Hebrew characters — no trailing blanks
     // that would otherwise be swept into the RTL run by UAX #9.
-    var s = try Screen.init(std.testing.allocator, &pool, 3, 1);
-    defer s.deinit();
-    s.printCp(0x05D0); // aleph at logical 0
-    s.printCp(0x05D1); // bet
-    s.printCp(0x05D2); // gimel
-    // Round-trip every column.
-    for (0..3) |lc| {
-        const v = s.logicalToVisualCol(std.testing.allocator, 0, @intCast(lc));
-        const back = s.visualToLogicalCol(std.testing.allocator, 0, v);
-        try std.testing.expectEqual(@as(u16, @intCast(lc)), back);
+    const h = try Harness.open(3, 1);
+    defer h.close();
+    h.feed("\u{5D0}\u{5D1}\u{5D2}"); // aleph, bet, gimel
+    for ([_]u16{ 2, 1, 0 }, 0..) |visual, logical| {
+        try std.testing.expectEqual(visual, h.screen.logicalToVisualCol(std.testing.allocator, 0, @intCast(logical)));
+        try std.testing.expectEqual(@as(u16, @intCast(logical)), h.screen.visualToLogicalCol(std.testing.allocator, 0, visual));
     }
-    // Aleph (logical 0) lands at visual 2 (rightmost).
-    try std.testing.expectEqual(@as(u16, 2), s.logicalToVisualCol(std.testing.allocator, 0, 0));
 }
 
 test "REP after RIS does not replay stale" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-    s.printCp('x');
+    const h = try Harness.open(10, 1);
+    defer h.close();
+    const s = h.screen;
+    h.feed("x");
     s.fullReset();
-    var csi = Event.Csi{};
-    csi.params[0] = 3;
-    csi.n_params = 1;
-    csi.final = 'b';
-    s.csi(csi);
+    h.feed("\x1b[3b");
     try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune);
 }
 
-test "search finds matches in active screen" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 3);
-    defer s.deinit();
-    for ("hello world hello") |b| s.printCp(b);
+const SearchHow = enum { exact, any_case, regex };
 
-    const matches = try s.search(std.testing.allocator, "hello");
-    defer std.testing.allocator.free(matches);
-    try std.testing.expectEqual(@as(usize, 2), matches.len);
-    try std.testing.expectEqual(@as(i32, 0), matches[0].row);
-    try std.testing.expectEqual(@as(u32, 0), matches[0].col);
-    try std.testing.expectEqual(@as(u32, 5), matches[0].len);
-    try std.testing.expectEqual(@as(u32, 12), matches[1].col);
-}
-
-test "search case-insensitive matches across cases" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 30, 3);
-    defer s.deinit();
-    for ("Hello WORLD hello world") |b| s.printCp(b);
-
-    // CS — only one match
-    const cs = try s.searchOpts(std.testing.allocator, "hello", false);
-    defer std.testing.allocator.free(cs);
-    try std.testing.expectEqual(@as(usize, 1), cs.len);
-
-    // CI — both Hello and hello
-    const ci = try s.searchOpts(std.testing.allocator, "hello", true);
-    defer std.testing.allocator.free(ci);
-    try std.testing.expectEqual(@as(usize, 2), ci.len);
-}
-
-test "search returns empty for empty needle" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 3);
-    defer s.deinit();
-    for ("hello") |b| s.printCp(b);
-
-    const matches = try s.search(std.testing.allocator, "");
-    defer std.testing.allocator.free(matches);
-    try std.testing.expectEqual(@as(usize, 0), matches.len);
-}
-
-test "search finds multibyte runes" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 3);
-    defer s.deinit();
-    s.printCp('é'); // U+00E9 → 2-byte UTF-8
-    s.printCp('é');
-    s.printCp('a');
-
-    const matches = try s.search(std.testing.allocator, "é");
-    defer std.testing.allocator.free(matches);
-    try std.testing.expectEqual(@as(usize, 2), matches.len);
-    try std.testing.expectEqual(@as(u32, 0), matches[0].col);
-    try std.testing.expectEqual(@as(u32, 1), matches[1].col);
-}
-
-test "regex search anchors only at the beginning of a row" {
+/// Compare what a search finds, each match as `row:column+width`.
+fn expectMatches(h: *Harness, how: SearchHow, needle: []const u8, expected: []const u8) !void {
     const a = std.testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var s = try Screen.init(a, &pool, 8, 1);
-    defer s.deinit();
-    for ("aaa") |cp| s.printCp(cp);
-    const matches = try s.searchOptsRegex(a, "^a", false);
+    const matches = try switch (how) {
+        .exact => h.screen.search(a, needle),
+        .any_case => h.screen.searchOpts(a, needle, true),
+        .regex => h.screen.searchOptsRegex(a, needle, false),
+    };
     defer a.free(matches);
-    try std.testing.expectEqual(@as(usize, 1), matches.len);
-    try std.testing.expectEqual(@as(u32, 0), matches[0].col);
+    var found: std.ArrayList(u8) = .empty;
+    defer found.deinit(a);
+    for (matches) |m| try found.print(a, " {d}:{d}+{d}", .{ m.row, m.col, m.len });
+    try std.testing.expectEqualStrings(expected, std.mem.trimStart(u8, found.items, " "));
 }
 
-test "literal and regex search include combining marks and skip hidden main scrollback" {
-    const a = std.testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var s = try Screen.init(a, &pool, 8, 1);
-    defer s.deinit();
-    s.printCp('e');
-    s.lineFeed();
-    try std.testing.expectEqual(@as(u32, 1), s.scrollbackCount());
-    s.toggleAltScreen(true);
-    s.printCp('e');
-    s.printCp(0x301);
-    s.printCp(0x754c);
-    const needle = "e\u{301}\u{754c}";
-    for ([_]bool{ false, true }) |regex| {
-        const matches = if (regex) try s.searchOptsRegex(a, needle, false) else try s.search(a, needle);
-        defer a.free(matches);
-        try std.testing.expectEqual(@as(usize, 1), matches.len);
-        try std.testing.expectEqual(@as(u32, 3), matches[0].len);
-        const bases = if (regex) try s.searchOptsRegex(a, "e", false) else try s.search(a, "e");
-        defer a.free(bases);
-        try std.testing.expectEqual(@as(usize, 1), bases.len);
-        try std.testing.expectEqual(@as(i32, 0), bases[0].row);
+test "search: where a needle is found" {
+    for ([_]struct { []const u8, SearchHow, []const u8, []const u8 }{
+        .{ "hello world hello", .exact, "hello", "0:0+5 0:12+5" },
+        .{ "Hello WORLD hello world", .exact, "hello", "0:12+5" },
+        .{ "Hello WORLD hello world", .any_case, "hello", "0:0+5 0:12+5" },
+        .{ "hello", .exact, "", "" },
+        .{ "ééa", .exact, "é", "0:0+1 0:1+1" },
+        .{ "中文", .exact, "中", "0:0+2" }, // both columns
+        .{ "中文", .exact, "中文", "0:0+4" },
+        .{ "aaa", .regex, "^a", "0:0+1" }, // only at the beginning of the row
+        .{ "abc 123 xyz\r\nfoo 456 bar", .regex, "[0-9]+", "0:4+3 1:4+3" },
+        .{ "hello", .regex, "[unclosed", "" }, // no pattern, no error
+    }) |case| {
+        const text, const how, const needle, const expected = case;
+        const h = try Harness.open(30, 3);
+        defer h.close();
+        h.feed(text);
+        try expectMatches(h, how, needle, expected);
     }
 }
 
-test "search wide CJK match: visual width spans both cells" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 1);
-    defer s.deinit();
-    // 中 = U+4E2D, wide. 文 = U+6587, wide. Each takes 2 columns.
-    s.printCp(0x4E2D);
-    s.printCp(0x6587);
-
-    // "中" alone — len should be 2 (wide).
-    const m1 = try s.search(std.testing.allocator, "\xE4\xB8\xAD");
-    defer std.testing.allocator.free(m1);
-    try std.testing.expectEqual(@as(usize, 1), m1.len);
-    try std.testing.expectEqual(@as(u32, 0), m1[0].col);
-    try std.testing.expectEqual(@as(u32, 2), m1[0].len);
-
-    // "中文" — len should be 4 (two wide chars side-by-side).
-    const m2 = try s.search(std.testing.allocator, "\xE4\xB8\xAD\xE6\x96\x87");
-    defer std.testing.allocator.free(m2);
-    try std.testing.expectEqual(@as(usize, 1), m2.len);
-    try std.testing.expectEqual(@as(u32, 0), m2[0].col);
-    try std.testing.expectEqual(@as(u32, 4), m2[0].len);
+test "literal and regex search include combining marks and skip hidden main scrollback" {
+    const h = try Harness.open(8, 1);
+    defer h.close();
+    h.feed("e\n");
+    try std.testing.expectEqual(1, h.screen.scrollbackCount());
+    h.feed("\x1b[?1049he\u{301}\u{754C}");
+    for ([_]SearchHow{ .exact, .regex }) |how| {
+        try expectMatches(h, how, "e\u{301}\u{754c}", "0:0+3");
+        try expectMatches(h, how, "e", "0:0+1");
+    }
 }
 
-test "selectWordAt grabs full word" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 30, 1);
-    defer s.deinit();
-    for ("hello world.txt") |b| s.printCp(b);
-
-    s.selectWordAt(0, 7); // mid 'world'
-    const r = s.selection.rect().?;
-    try std.testing.expectEqual(@as(i32, 0), r.top_row);
-    try std.testing.expectEqual(@as(i32, 6), r.top_col);
-    try std.testing.expectEqual(@as(i32, 15), r.bot_col); // 'world.txt' is 9 chars from 6, 6+9=15
-}
-
-test "selectWordAt on space selects single col" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 1);
-    defer s.deinit();
-    for ("a b c") |b| s.printCp(b);
-
-    s.selectWordAt(0, 1); // the space
-    const r = s.selection.rect().?;
-    try std.testing.expectEqual(@as(i32, 1), r.top_col);
-    try std.testing.expectEqual(@as(i32, 2), r.bot_col);
+test "selectWordAt grabs a full word, and of blanks a single one" {
+    const h = try Harness.open(30, 1);
+    defer h.close();
+    h.feed("hello world.txt");
+    for ([_][3]u16{ .{ 7, 6, 15 }, .{ 5, 5, 6 } }) |case| {
+        const at, const from, const to = case;
+        h.screen.selectWordAt(0, at);
+        const r = h.screen.selection.rect().?;
+        try std.testing.expectEqual([3]i32{ 0, from, to }, [3]i32{ r.top_row, r.top_col, r.bot_col });
+    }
 }
 
 test "selectLineAt covers row" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 3);
-    defer s.deinit();
+    const h = try Harness.open(20, 3);
+    defer h.close();
+    const s = h.screen;
 
     s.selectLineAt(1);
     const r = s.selection.rect().?;
@@ -8828,19 +7581,16 @@ test "selectLineAt covers row" {
 }
 
 test "rectangular selection extracts column block" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 3);
-    defer s.deinit();
-    for ("foo bar") |b| s.printCp(b);
-    s.printCp('\n');
+    const h = try Harness.open(20, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("foo bar\n");
     s.col = 0;
     s.row = 1;
-    for ("baz qux") |b| s.printCp(b);
-    s.printCp('\n');
+    h.feed("baz qux\n");
     s.col = 0;
     s.row = 2;
-    for ("hi  yo") |b| s.printCp(b);
+    h.feed("hi  yo");
 
     // Cols 4..7 across rows 0..2 should yield "bar\nqux\nyo "
     s.selection.start(0, 4, .rectangular);
@@ -8850,53 +7600,14 @@ test "rectangular selection extracts column block" {
     try std.testing.expectEqualStrings("bar\nqux\nyo ", text);
 }
 
-test "searchOptsRegex finds POSIX ERE matches" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 30, 2);
-    defer s.deinit();
-
-    for ("abc 123 xyz") |b| s.printCp(b);
-    s.apply(.{ .execute = '\n' });
-    s.apply(.{ .execute = '\r' });
-    for ("foo 456 bar") |b| s.printCp(b);
-
-    const matches = try s.searchOptsRegex(std.testing.allocator, "[0-9]+", false);
-    defer std.testing.allocator.free(matches);
-    try std.testing.expectEqual(@as(usize, 2), matches.len);
-    try std.testing.expectEqual(@as(u32, 4), matches[0].col);
-    try std.testing.expectEqual(@as(u32, 3), matches[0].len);
-    try std.testing.expectEqual(@as(u32, 4), matches[1].col);
-    try std.testing.expectEqual(@as(u32, 3), matches[1].len);
-}
-
-test "searchOptsRegex invalid pattern returns empty silently" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-    for ("hello") |b| s.printCp(b);
-
-    const matches = try s.searchOptsRegex(std.testing.allocator, "[unclosed", false);
-    defer std.testing.allocator.free(matches);
-    try std.testing.expectEqual(@as(usize, 0), matches.len);
-}
-
 test "extractScrollback walks scrollback + active, joins soft-wraps" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 2);
-    defer s.deinit();
+    const h = try Harness.open(5, 2);
+    defer h.close();
+    const s = h.screen;
 
     // Print enough to push content into scrollback. Width=5 so
     // "abcdefg" wraps: "abcde" then "fg".
-    for ("abcdefg") |b| s.printCp(b);
-    s.apply(.{ .execute = '\n' });
-    s.apply(.{ .execute = '\r' });
-    for ("hello") |b| s.printCp(b);
-    s.apply(.{ .execute = '\n' });
-    s.apply(.{ .execute = '\r' });
-    for ("world") |b| s.printCp(b);
+    h.feed("abcdefg\n\rhello\n\rworld");
 
     const text = try s.extractScrollback(std.testing.allocator);
     defer std.testing.allocator.free(text);
@@ -8906,15 +7617,11 @@ test "extractScrollback walks scrollback + active, joins soft-wraps" {
 }
 
 test "extractScreen captures all visible rows + trims trailing blanks" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
 
-    for ("hello") |b| s.printCp(b);
-    s.apply(.{ .execute = '\n' });
-    s.apply(.{ .execute = '\r' });
-    for ("world") |b| s.printCp(b);
+    h.feed("hello\n\rworld");
 
     const text = try s.extractScreen(std.testing.allocator);
     defer std.testing.allocator.free(text);
@@ -8924,16 +7631,15 @@ test "extractScreen captures all visible rows + trims trailing blanks" {
 }
 
 test "extractSelection emits OSC 8 as markdown link" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 30, 1);
-    defer s.deinit();
+    const h = try Harness.open(30, 1);
+    defer h.close();
+    const s = h.screen;
 
     // OSC 8 ; ; https://example.com BEL <link text> OSC 8 ; ; BEL
     s.onOsc("8;;https://example.com");
-    for ("link") |b| s.printCp(b);
+    h.feed("link");
     s.onOsc("8;;");
-    for (" tail") |b| s.printCp(b);
+    h.feed(" tail");
 
     s.selection.start(0, 0, .normal);
     s.selection.extend(0, 9); // "link tail"
@@ -8943,15 +7649,14 @@ test "extractSelection emits OSC 8 as markdown link" {
 }
 
 test "extractSelection angle-escapes a ')' URI whether the link closes mid-run or at the end" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 30, 1);
-    defer s.deinit();
+    const h = try Harness.open(30, 1);
+    defer h.close();
+    const s = h.screen;
 
     s.onOsc("8;;https://example.com/a_(b)");
-    for ("link") |b| s.printCp(b);
+    h.feed("link");
     s.onOsc("8;;");
-    for (" tail") |b| s.printCp(b);
+    h.feed(" tail");
 
     // Mid-run close: the plain-text tail follows the link.
     s.selection.start(0, 0, .normal);
@@ -8968,397 +7673,175 @@ test "extractSelection angle-escapes a ')' URI whether the link closes mid-run o
     try std.testing.expectEqualStrings("[link](<https://example.com/a_(b)>)", end);
 }
 
-/// `CSI > flags u`, the sequence every kitty-protocol application
-/// uses to turn the protocol on.
-fn kittyKbdPushCsi(s: *Screen, flags: u16) void {
-    var csi = Event.Csi{};
-    csi.private = '>';
-    csi.params[0] = flags;
-    csi.n_params = 1;
-    csi.final = 'u';
-    s.csi(csi);
-}
-
-fn kittyKbdPopCsi(s: *Screen, n: u16) void {
-    var csi = Event.Csi{};
-    csi.private = '<';
-    csi.params[0] = n;
-    csi.n_params = 1;
-    csi.final = 'u';
-    s.csi(csi);
-}
-
-fn kittyKbdSetCsi(s: *Screen, flags: u16, mode: u16) void {
-    var csi = Event.Csi{};
-    csi.private = '=';
-    csi.params[0] = flags;
-    csi.params[1] = mode;
-    csi.n_params = 2;
-    csi.final = 'u';
-    s.csi(csi);
-}
-
-test "kitty kbd: CSI > N u pushes so CSI < N u restores the caller's flags" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    // A shell has the protocol on; a program it launches turns on
-    // more, then puts things back the way it found them.
-    kittyKbdPushCsi(s, 0x01);
-    try std.testing.expectEqual(@as(u8, 0x01), s.kitty_kbd_flags);
-    kittyKbdPushCsi(s, 0x0F);
-    try std.testing.expectEqual(@as(u8, 0x0F), s.kitty_kbd_flags);
-    kittyKbdPopCsi(s, 1);
-    try std.testing.expectEqual(@as(u8, 0x01), s.kitty_kbd_flags);
-}
-
-test "kitty kbd: CSI = N ; M u sets, ors and clears without touching the stack" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    kittyKbdPushCsi(s, 0x01);
-    kittyKbdSetCsi(s, 0x0A, 2); // set these bits, leave the rest
-    try std.testing.expectEqual(@as(u8, 0x0B), s.kitty_kbd_flags);
-    kittyKbdSetCsi(s, 0x02, 3); // clear these bits
-    try std.testing.expectEqual(@as(u8, 0x09), s.kitty_kbd_flags);
-    kittyKbdSetCsi(s, 0x04, 1); // assign
-    try std.testing.expectEqual(@as(u8, 0x04), s.kitty_kbd_flags);
-    try std.testing.expectEqual(@as(u8, 1), s.kitty_kbd_depth);
-    kittyKbdPopCsi(s, 1);
-    try std.testing.expectEqual(@as(u8, 0), s.kitty_kbd_flags);
-}
-
-test "kitty kbd: popping an empty stack disables the protocol" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    kittyKbdSetCsi(s, 0x0F, 1);
-    kittyKbdPopCsi(s, 3);
-    try std.testing.expectEqual(@as(u8, 0), s.kitty_kbd_flags);
-    try std.testing.expectEqual(@as(u8, 0), s.kitty_kbd_depth);
-}
-
-test "kitty kbd: a full stack drops its oldest entry" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    // Ten pushes into a nine-deep stack: the first is forgotten, the
-    // rest still unwind in order.
-    var i: u16 = 1;
-    while (i <= 10) : (i += 1) kittyKbdPushCsi(s, i);
-    try std.testing.expectEqual(@as(u8, 9), s.kitty_kbd_depth);
-    try std.testing.expectEqual(@as(u8, 10), s.kitty_kbd_flags);
-    kittyKbdPopCsi(s, 1);
-    try std.testing.expectEqual(@as(u8, 9), s.kitty_kbd_flags);
-}
-
-test "kitty kbd: the alternate screen keeps its own flags" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    kittyKbdPushCsi(s, 0x01); // the shell's flags
-    var alt = Event.Csi{};
-    alt.private = '?';
-    alt.params[0] = 1049;
-    alt.n_params = 1;
-    alt.final = 'h';
-    s.csi(alt);
-    try std.testing.expectEqual(@as(u8, 0), s.kitty_kbd_flags);
-    kittyKbdPushCsi(s, 0x1F); // a full-screen application's
-    alt.final = 'l';
-    s.csi(alt);
-    // Back on the main screen the shell's flags are exactly as it
-    // left them, whether or not the application cleaned up.
-    try std.testing.expectEqual(@as(u8, 0x01), s.kitty_kbd_flags);
+test "kitty kbd: the flags in force and the depth of the stack" {
+    const ten = "\x1b[>1u\x1b[>2u\x1b[>3u\x1b[>4u\x1b[>5u\x1b[>6u\x1b[>7u\x1b[>8u\x1b[>9u\x1b[>10u";
+    for ([_]struct { []const u8, u8, u8 }{
+        // A shell has the protocol on; a program it launches turns on
+        // more, then puts things back the way it found them.
+        .{ "\x1b[>1u", 1, 1 },
+        .{ "\x1b[>1u\x1b[>15u", 15, 2 },
+        .{ "\x1b[>1u\x1b[>15u\x1b[<1u", 1, 1 },
+        // `=` leaves the stack alone; mode 2 adds bits, 3 clears them, 1 assigns.
+        .{ "\x1b[>1u\x1b[=10;2u", 11, 1 },
+        .{ "\x1b[>1u\x1b[=10;2u\x1b[=2;3u", 9, 1 },
+        .{ "\x1b[>1u\x1b[=10;2u\x1b[=4;1u", 4, 1 },
+        .{ "\x1b[>1u\x1b[=4;1u\x1b[<1u", 0, 0 },
+        // Popping an empty stack disables the protocol.
+        .{ "\x1b[=15;1u\x1b[<3u", 0, 0 },
+        // Nine places: the first push is forgotten, the rest still
+        // unwind in order.
+        .{ ten, 10, 9 },
+        .{ ten ++ "\x1b[<1u", 9, 8 },
+        // The alternate screen has its own flags, and leaves the shell's
+        // as they were whether or not the application cleaned up.
+        .{ "\x1b[>1u\x1b[?1049h", 0, 0 },
+        .{ "\x1b[>1u\x1b[?1049h\x1b[>31u\x1b[?1049l", 1, 1 },
+    }) |case| {
+        const bytes, const flags, const depth = case;
+        errdefer std.debug.print("after {f}\n", .{std.ascii.hexEscape(bytes, .lower)});
+        const h = try Harness.open(5, 1);
+        defer h.close();
+        h.feed(bytes);
+        try std.testing.expectEqual(flags, h.screen.kitty_kbd_flags);
+        try std.testing.expectEqual(depth, h.screen.kitty_kbd_depth);
+    }
 }
 
 test "kitty kbd: CSI ? u query replies" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    const s = h.screen;
     s.kitty_kbd_flags = 0x05;
-    const Recv = struct {
-        var got: [32]u8 = undefined;
-        var got_len: usize = 0;
-        fn cb(_: ?*anyopaque, b: []const u8) void {
-            const n = @min(b.len, got.len);
-            @memcpy(got[0..n], b[0..n]);
-            got_len = n;
-        }
-    };
-    Recv.got_len = 0;
-    s.sink = .{ .on_write_pty = Recv.cb };
-    var q = Event.Csi{};
-    q.private = '?';
-    q.final = 'u';
-    s.csi(q);
-    try std.testing.expectEqualStrings("\x1b[?5u", Recv.got[0..Recv.got_len]);
+    h.feed("\x1b[?u");
+    try h.expectReply("\x1b[?5u");
 }
 
-test "DECDWL ESC #6 sets line scaling to dwl" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 3);
-    defer s.deinit();
-    s.row = 1;
-    var ef = Event.EscFinal{};
-    ef.intermediates[0] = '#';
-    ef.n_intermediates = 1;
-    ef.final = '6';
-    s.escFinal(ef);
-    try std.testing.expectEqual(@import("line.zig").Scaling.dwl, s.active[1].scaling);
-}
-
-test "DECDHL top + bottom on consecutive lines" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 3);
-    defer s.deinit();
-    s.row = 0;
-    var top = Event.EscFinal{};
-    top.intermediates[0] = '#';
-    top.n_intermediates = 1;
-    top.final = '3';
-    s.escFinal(top);
-    s.row = 1;
-    var bot = Event.EscFinal{};
-    bot.intermediates[0] = '#';
-    bot.n_intermediates = 1;
-    bot.final = '4';
-    s.escFinal(bot);
-    try std.testing.expectEqual(@import("line.zig").Scaling.dhl_top, s.active[0].scaling);
-    try std.testing.expectEqual(@import("line.zig").Scaling.dhl_bot, s.active[1].scaling);
-}
-
-test "DECSWL ESC #5 resets scaling" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    s.active[0].scaling = .dwl;
-    s.row = 0;
-    var ef = Event.EscFinal{};
-    ef.intermediates[0] = '#';
-    ef.n_intermediates = 1;
-    ef.final = '5';
-    s.escFinal(ef);
-    try std.testing.expectEqual(@import("line.zig").Scaling.single, s.active[0].scaling);
+test "ESC # 3, 4 and 6 scale a line, ESC # 5 resets it" {
+    const h = try Harness.open(5, 3);
+    defer h.close();
+    h.feed("\x1b#3\r\n\x1b#4\r\n\x1b#6");
+    for ([_]LineScaling{ .dhl_top, .dhl_bot, .dwl }, h.screen.active) |want, line| {
+        try std.testing.expectEqual(want, line.scaling);
+    }
+    h.feed("\x1b#5");
+    try std.testing.expectEqual(.single, h.screen.active[2].scaling);
 }
 
 test "DECSCNM (CSI ?5 h/l) toggles reverse_screen" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    var on = Event.Csi{};
-    on.private = '?';
-    on.params[0] = 5;
-    on.n_params = 1;
-    on.final = 'h';
-    s.csi(on);
+    const h = try Harness.open(5, 1);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b[?5h");
     try std.testing.expect(s.reverse_screen);
-    var off = Event.Csi{};
-    off.private = '?';
-    off.params[0] = 5;
-    off.n_params = 1;
-    off.final = 'l';
-    s.csi(off);
+    h.feed("\x1b[?5l");
     try std.testing.expect(!s.reverse_screen);
 }
 
 test "DECSET 40 + DECSET 3 widens to 132 columns" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 80, 24);
-    defer s.deinit();
+    const h = try Harness.open(80, 24);
+    defer h.close();
+    const s = h.screen;
     // Without DECSET 40, DECSET 3 is a no-op.
-    var col_set = Event.Csi{};
-    col_set.private = '?';
-    col_set.params[0] = 3;
-    col_set.n_params = 1;
-    col_set.final = 'h';
-    s.csi(col_set);
+    h.feed("\x1b[?3h");
     try std.testing.expectEqual(@as(u16, 80), s.cols);
     // Enable + retry.
-    var allow = Event.Csi{};
-    allow.private = '?';
-    allow.params[0] = 40;
-    allow.n_params = 1;
-    allow.final = 'h';
-    s.csi(allow);
-    s.csi(col_set);
+    h.feed("\x1b[?40h\x1b[?3h");
     try std.testing.expectEqual(@as(u16, 132), s.cols);
     // Reset returns to 80.
-    var col_rst = Event.Csi{};
-    col_rst.private = '?';
-    col_rst.params[0] = 3;
-    col_rst.n_params = 1;
-    col_rst.final = 'l';
-    s.csi(col_rst);
+    h.feed("\x1b[?3l");
     try std.testing.expectEqual(@as(u16, 80), s.cols);
-}
-
-test "DECRST 2 fires on_decanm with ansi=false" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 5, 1);
-    defer s.deinit();
-    const Spy = struct {
-        var got_calls: u8 = 0;
-        var last_ansi: bool = true;
-        fn cb(_: ?*anyopaque, ansi: bool) void {
-            got_calls += 1;
-            last_ansi = ansi;
-        }
-    };
-    Spy.got_calls = 0;
-    s.sink = .{ .on_decanm = Spy.cb };
-    var off = Event.Csi{};
-    off.private = '?';
-    off.params[0] = 2;
-    off.n_params = 1;
-    off.final = 'l';
-    s.csi(off);
-    try std.testing.expectEqual(@as(u8, 1), Spy.got_calls);
-    try std.testing.expectEqual(false, Spy.last_ansi);
 }
 
 test "style pool compaction recovers from exhaustion (ghost-text dim bug)" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 4, 1);
-    defer s.deinit();
+    const h = try Harness.open(4, 1);
+    defer h.close();
+    const s = h.screen;
 
     // A live cell on a non-default bold style — must survive compaction
     // with its appearance intact.
-    var bold = Event.Csi{};
-    bold.params[0] = 1;
-    bold.n_params = 1;
-    bold.final = 'm';
-    s.csi(bold);
-    s.printCp('A');
+    h.feed("\x1b[1mA");
     const a_style_before = s.cellAt(0, 0).style_ref;
-    try std.testing.expect(pool.get(a_style_before).attrs.bold);
+    try std.testing.expect(h.pool.get(a_style_before).attrs.bold);
 
     // Exhaust the 64K index space with distinct truecolor entries so
     // the next intern would overflow (the real-world trigger: a long
     // truecolor TUI session).
     var n: u32 = 0;
     while (n < 0x10000) : (n += 1) {
-        _ = pool.intern(.{ .fg = .{ .rgb = .{
+        _ = h.pool.intern(.{ .fg = .{ .rgb = .{
             .r = @intCast(n & 0xFF),
             .g = @intCast((n >> 8) & 0xFF),
             .b = @intCast(n >> 16 & 0xFF),
         } } }) catch break;
     }
-    try std.testing.expect(pool.entries.items.len >= 0xFFFF);
+    try std.testing.expect(h.pool.entries.items.len >= 0xFFFF);
 
     // The bug: without compaction, this `\e[2m` (dim) silently keeps
     // the previous cur_style, so ghost text renders bright + stale.
-    var dim = Event.Csi{};
-    dim.params[0] = 2;
-    dim.n_params = 1;
-    dim.final = 'm';
-    s.csi(dim);
+    h.feed("\x1b[2m");
 
     // cur_style must now genuinely be a dim style, and the pool must
     // have shrunk (dead truecolor entries reclaimed).
-    try std.testing.expect(pool.get(s.cur_style).attrs.dim);
-    try std.testing.expect(pool.entries.items.len < 0xFFFF);
+    try std.testing.expect(h.pool.get(s.cur_style).attrs.dim);
+    try std.testing.expect(h.pool.entries.items.len < 0xFFFF);
 
     // The pre-existing 'A' cell still renders bold after the
     // style_ref remap.
     try std.testing.expectEqual(@as(u32, 'A'), s.cellAt(0, 0).rune);
-    try std.testing.expect(pool.get(s.cellAt(0, 0).style_ref).attrs.bold);
+    try std.testing.expect(h.pool.get(s.cellAt(0, 0).style_ref).attrs.bold);
 
     // Newly printed dim text actually carries dim.
-    s.printCp('B');
-    try std.testing.expect(pool.get(s.cellAt(0, 1).style_ref).attrs.dim);
+    h.feed("B");
+    try std.testing.expect(h.pool.get(s.cellAt(0, 1).style_ref).attrs.dim);
 }
 
-test "ED 2 clears the cluster side-table" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.printCp('e');
-    s.printCp(0x0301); // combining acute -> cluster at (0,0)
-    try std.testing.expectEqual(@as(usize, 1), s.clusterAt(0, 0).len);
-    s.eraseDisplay(2);
-    try std.testing.expectEqual(@as(usize, 0), s.clusterAt(0, 0).len);
-    try std.testing.expectEqual(@as(usize, 0), s.clusters.count());
-}
-
-test "EL 0 clears clusters from cursor to end of line" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.printCp('a');
-    s.printCp(0x0301);
-    s.printCp('b');
-    s.printCp(0x0301);
-    try std.testing.expectEqual(@as(usize, 2), s.clusters.count());
-    s.col = 1;
-    s.eraseLine(0);
-    try std.testing.expectEqual(@as(usize, 1), s.clusterAt(0, 0).len);
-    try std.testing.expectEqual(@as(usize, 0), s.clusterAt(0, 1).len);
-}
-
-test "alt-screen toggle drops clusters keyed to the old buffer" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.printCp('e');
-    s.printCp(0x0301);
-    s.toggleAltScreen(true);
-    try std.testing.expectEqual(@as(usize, 0), s.clusters.count());
-    s.toggleAltScreen(false);
-    try std.testing.expectEqual(@as(usize, 0), s.clusters.count());
+test "combining marks go where their cell goes, and go with it" {
+    for ([_]struct { []const u8, []const u8, usize }{
+        // bytes, the screen, how many marks are still kept
+        .{ "e\u{301}\x1b[2J", "", 0 },
+        .{ "a\u{301}b\u{301}\x1b[2G\x1b[K", "a\u{301}", 1 },
+        .{ "ae\u{301}\r\x1b[P", "e\u{301}", 1 },
+        .{ "\u{754C}\u{301}\x1b[2Gx", "·x", 0 }, // half of a wide pair
+        // Kept per cell position, so both ways of a switch drop them.
+        .{ "e\u{301}\x1b[?1049h", "", 0 },
+        .{ "e\u{301}\x1b[?1049h\x1b[?1049l", "e", 0 },
+        // The 'a' scrolls up; its late mark finds a blank row.
+        .{ "\na\n\u{301}", "a", 0 },
+    }) |case| {
+        const bytes, const screen, const marks = case;
+        const h = try Harness.open(10, 2);
+        defer h.close();
+        h.feed(bytes);
+        try h.expectScreen(screen);
+        try std.testing.expectEqual(marks, h.screen.clusters.count());
+    }
 }
 
 test "grapheme cluster growth stops at CLUSTER_CP_MAX" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 4, 1);
-    defer s.deinit();
-
+    const h = try Harness.open(4, 1);
+    defer h.close();
     // `printf 'a'; while :; do printf '\xcc\x81'; done`: combining
     // marks never advance the cursor, so without a cap one cell's list
     // grows until the daemon that owns every session is out of memory.
-    s.printCp('a');
-    var i: usize = 0;
-    while (i < Screen.CLUSTER_CP_MAX * 4) : (i += 1) s.printCp(0x0301);
-
-    try std.testing.expectEqual(Screen.CLUSTER_CP_MAX, s.clusterAt(0, 0).len);
-    for (s.clusterAt(0, 0)) |cp| try std.testing.expectEqual(@as(u32, 0x0301), cp);
+    h.feed("a" ++ comptime repeat("\u{301}", Screen.CLUSTER_CP_MAX * 4));
     // The base still renders and the cursor is where it always was.
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u16, 1), s.col);
+    try h.expectScreen("a" ++ comptime repeat("\u{301}", Screen.CLUSTER_CP_MAX));
+    try h.expectCursor(0, 1);
     // A new base opens a fresh cluster rather than inheriting the full one.
-    s.printCp('b');
-    s.printCp(0x0301);
-    try std.testing.expectEqual(@as(usize, 1), s.clusterAt(0, 1).len);
+    h.feed("b\u{301}");
+    try std.testing.expectEqual(1, h.screen.clusterAt(0, 1).len);
 }
 
 test "narrow overwrite of wide-left blanks the continuation cell" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.printCp(0x4E2D); // CJK, occupies cols 0-1
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\u{4E2D}"); // CJK, occupies cols 0-1
     try std.testing.expect(s.cellAt(0, 0).flags & cell_mod.FLAG_WIDE_LEFT != 0);
     try std.testing.expect(s.cellAt(0, 1).flags & cell_mod.FLAG_WIDE_CONT != 0);
     s.row = 0;
     s.col = 0;
-    s.printCp('a');
+    h.feed("a");
     try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
     // The orphaned continuation must be a plain blank, not is_wide_cont.
     try std.testing.expectEqual(@as(u8, 0), s.cellAt(0, 1).flags);
@@ -9366,26 +7849,24 @@ test "narrow overwrite of wide-left blanks the continuation cell" {
 }
 
 test "narrow overwrite of wide continuation blanks the orphan wide-left" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.printCp(0x4E2D); // cols 0-1
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\u{4E2D}"); // cols 0-1
     s.row = 0;
     s.col = 1;
-    s.printCp('a');
+    h.feed("a");
     try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 1).rune);
     try std.testing.expectEqual(@as(u8, 0), s.cellAt(0, 0).flags);
     try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune);
 }
 
 test "fast ASCII path splits a straddled wide pair" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.printCp(0x4E2D); // cols 0-1
-    s.printCp(0x56FD); // cols 2-3
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\u{4E2D}"); // cols 0-1
+    h.feed("\u{56FD}"); // cols 2-3
     s.row = 0;
     s.col = 1;
     s.fastAsciiSlice("xy"); // overwrites cols 1-2
@@ -9396,23 +7877,14 @@ test "fast ASCII path splits a straddled wide pair" {
 }
 
 test "print run resyncs one byte past a malformed UTF-8 lead" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-
     // Latin-1 0xE9 classifies as a 3-byte lead, but 'a' is not a
     // continuation byte. The maximal-subpart rule consumes the lead
     // alone; skipping all three bytes ate 'a' and 'b' and rendered only
     // 'c'.
-    const bytes = "\xE9abc";
-    var run = Event.PrintRun{};
-    @memcpy(run.bytes[0..bytes.len], bytes);
-    run.len = bytes.len;
-    s.apply(.{ .print_run = run });
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 'b'), s.cellAt(0, 1).rune);
-    try std.testing.expectEqual(@as(u32, 'c'), s.cellAt(0, 2).rune);
+    const h = try Harness.open(10, 1);
+    defer h.close();
+    h.feed("\xE9abc");
+    try h.expectScreen("abc");
 
     // The stateful decoder is the other half of this path (it takes over
     // whenever a codepoint straddles the 64-byte run boundary), so the
@@ -9421,7 +7893,7 @@ test "print run resyncs one byte past a malformed UTF-8 lead" {
     var dec = utf8.Decoder{};
     var seen: [8]u32 = undefined;
     var n: usize = 0;
-    for (bytes) |b| {
+    for ("\xE9abc") |b| {
         if (dec.feed(b)) |cp| {
             seen[n] = cp;
             n += 1;
@@ -9431,97 +7903,37 @@ test "print run resyncs one byte past a malformed UTF-8 lead" {
 }
 
 test "ECH with huge parameter does not overflow column math" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.printCp('a');
-    s.printCp('b');
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
+    h.feed("ab");
     s.col = 1;
-    var ech = Event.Csi{};
-    ech.params[0] = 65535; // col + n would wrap u16
-    ech.n_params = 1;
-    ech.final = 'X';
-    s.csi(ech);
+    h.feed("\x1b[65535X");
     try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 1).rune);
 }
 
-test "scroll within region preserves DECDWL scaling of shifted lines" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 4);
-    defer s.deinit();
-    s.active[2].scaling = .dwl;
-    s.scrollUp(1);
-    try std.testing.expectEqual(@import("line.zig").Scaling.dwl, s.active[1].scaling);
-    // The recycled bottom row must come back as single-width.
-    try std.testing.expectEqual(@import("line.zig").Scaling.single, s.active[3].scaling);
-}
-
-test "DCH moves clusters on the shifted row" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.printCp('a');
-    s.printCp('e');
-    s.printCp(0x0301); // cluster at (0,1)
-    try std.testing.expectEqual(@as(usize, 1), s.clusters.count());
-    s.col = 0;
-    s.deleteChars(1); // 'e' shifts to col 0; old cluster key is stale
-    try std.testing.expectEqualSlices(u32, &.{0x0301}, s.clusterAt(0, 0));
-    try std.testing.expectEqual(@as(usize, 0), s.clusterAt(0, 1).len);
-}
-
 test "SGR 58 semicolon truecolor sets underline color; 59 resets" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    var sgr_ev = Event.Csi{};
-    sgr_ev.final = 'm';
-    sgr_ev.n_params = 6;
-    sgr_ev.params[0] = 4; // underline on
-    sgr_ev.params[1] = 58;
-    sgr_ev.params[2] = 2;
-    sgr_ev.params[3] = 255;
-    sgr_ev.params[4] = 0;
-    sgr_ev.params[5] = 128;
-    s.csi(sgr_ev);
-    const e = pool.get(s.cur_style);
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b[4;58;2;255;0;128m");
+    const e = h.pool.get(s.cur_style);
     try std.testing.expect(e.attrs.underline);
     try std.testing.expectEqual(@as(u8, 255), e.underline_color.rgb.r);
     try std.testing.expectEqual(@as(u8, 0), e.underline_color.rgb.g);
     try std.testing.expectEqual(@as(u8, 128), e.underline_color.rgb.b);
 
-    var off = Event.Csi{};
-    off.final = 'm';
-    off.n_params = 1;
-    off.params[0] = 59;
-    s.csi(off);
-    try std.testing.expect(pool.get(s.cur_style).underline_color == .default);
+    h.feed("\x1b[59m");
+    try std.testing.expect(h.pool.get(s.cur_style).underline_color == .default);
 }
 
 test "SGR 58 colon form with colorspace slot (58:2::r:g:b)" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    var ev = Event.Csi{};
-    ev.final = 'm';
-    ev.n_params = 7;
-    ev.params[0] = 58;
-    ev.params[1] = 2; // sub
-    ev.params[2] = 0; // empty colorspace, sub
-    ev.params[3] = 10; // r, sub
-    ev.params[4] = 20; // g, sub
-    ev.params[5] = 30; // b, sub
-    ev.params[6] = 1; // separate SGR: bold
-    var k: usize = 1;
-    while (k <= 5) : (k += 1) ev.setSub(k, true);
-    s.csi(ev);
-    const e = pool.get(s.cur_style);
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b[58:2::10:20:30;1m");
+    const e = h.pool.get(s.cur_style);
     try std.testing.expectEqual(@as(u8, 10), e.underline_color.rgb.r);
     try std.testing.expectEqual(@as(u8, 20), e.underline_color.rgb.g);
     try std.testing.expectEqual(@as(u8, 30), e.underline_color.rgb.b);
@@ -9529,43 +7941,17 @@ test "SGR 58 colon form with colorspace slot (58:2::r:g:b)" {
 }
 
 test "SGR 58 palette form (58:5:n)" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    var ev = Event.Csi{};
-    ev.final = 'm';
-    ev.n_params = 3;
-    ev.params[0] = 58;
-    ev.params[1] = 5;
-    ev.params[2] = 196;
-    ev.setSub(1, true);
-    ev.setSub(2, true);
-    s.csi(ev);
-    try std.testing.expectEqual(@as(u8, 196), pool.get(s.cur_style).underline_color.palette);
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b[58:5:196m");
+    try std.testing.expectEqual(@as(u8, 196), h.pool.get(s.cur_style).underline_color.palette);
 }
 
-const OscCapture = struct {
-    var buf: [256]u8 = undefined;
-    var len: usize = 0;
-    fn write(_: ?*anyopaque, bytes: []const u8) void {
-        const n = @min(bytes.len, buf.len - len);
-        @memcpy(buf[len .. len + n], bytes[0..n]);
-        len += n;
-    }
-    fn reset() void {
-        len = 0;
-    }
-    fn got() []const u8 {
-        return buf[0..len];
-    }
-};
-
 test "OSC 17/19 set + 117/119 reset selection colors" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    const s = h.screen;
 
     s.onOsc("17;rgb:ffff/0000/0000"); // selection bg = red
     try std.testing.expectEqual(@as(f32, 1.0), s.selection_bg[0]);
@@ -9581,23 +7967,17 @@ test "OSC 17/19 set + 117/119 reset selection colors" {
 }
 
 test "OSC 17 query replies with current selection bg" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = OscCapture.write };
-
-    s.onOsc("17;rgb:ffff/0000/0000");
-    OscCapture.reset();
-    s.onOsc("17;?");
-    try std.testing.expectEqualStrings("\x1b]17;rgb:ffff/0000/0000\x1b\\", OscCapture.got());
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    h.screen.onOsc("17;rgb:ffff/0000/0000");
+    h.screen.onOsc("17;?");
+    try h.expectReply("\x1b]17;rgb:ffff/0000/0000\x1b\\");
 }
 
 test "OSC 1337 SetUserVar stores, overwrites and clears" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    const s = h.screen;
 
     // base64("hello") = aGVsbG8=
     s.onOsc("1337;SetUserVar=greeting=aGVsbG8=");
@@ -9613,44 +7993,18 @@ test "OSC 1337 SetUserVar stores, overwrites and clears" {
 }
 
 test "OSC 1337 ReportCellSize replies with pixel dims" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = OscCapture.write };
-    s.cell_pixel_w = 9;
-    s.cell_pixel_h = 18;
-
-    OscCapture.reset();
-    s.onOsc("1337;ReportCellSize");
-    try std.testing.expectEqualStrings("\x1b]1337;ReportCellSize=18;9;1.0\x1b\\", OscCapture.got());
-}
-
-test "OSC 9;9 reports cwd" {
-    const Sink = struct {
-        var seen: [256]u8 = undefined;
-        var seen_len: usize = 0;
-        fn cwd(_: ?*anyopaque, path: []const u8) void {
-            @memcpy(seen[0..path.len], path);
-            seen_len = path.len;
-        }
-    };
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    s.sink = .{ .on_cwd = Sink.cwd };
-
-    Sink.seen_len = 0;
-    s.onOsc("9;9;/home/user/project");
-    try std.testing.expectEqualStrings("/home/user/project", Sink.seen[0..Sink.seen_len]);
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    h.screen.cell_pixel_w = 9;
+    h.screen.cell_pixel_h = 18;
+    h.screen.onOsc("1337;ReportCellSize");
+    try h.expectReply("\x1b]1337;ReportCellSize=18;9;1.0\x1b\\");
 }
 
 test "OSC 633 D records a command zone like 133" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 4);
-    defer s.deinit();
+    const h = try Harness.open(10, 4);
+    defer h.close();
+    const s = h.screen;
 
     s.onOsc("633;C"); // output start
     try std.testing.expect(s.pending_output_start_id != 0);
@@ -9661,19 +8015,11 @@ test "OSC 633 D records a command zone like 133" {
 }
 
 test "OSC 21 query + set" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    s.sink = .{ .on_write_pty = OscCapture.write };
-
-    // Set background to black, then query it back.
-    s.onOsc("21;background=#000000");
-    try std.testing.expectEqual(@as(f32, 0.0), s.default_bg[0]);
-
-    OscCapture.reset();
-    s.onOsc("21;background=?");
-    try std.testing.expectEqualStrings("\x1b]21;background=rgb:0000/0000/0000\x1b\\", OscCapture.got());
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    h.screen.onOsc("21;background=#000000");
+    h.screen.onOsc("21;background=?");
+    try h.expectReply("\x1b]21;background=rgb:0000/0000/0000\x1b\\");
 }
 
 fn expectImageAnchorVisible(screen: *Screen, anchor_id: u64, expected_row: i32) !void {
@@ -9684,10 +8030,9 @@ fn expectImageAnchorVisible(screen: *Screen, anchor_id: u64, expected_row: i32) 
 }
 
 test "imageRowForAnchor tracks multiple anchors through a wrapped ring" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 8, 3);
-    defer s.deinit();
+    const h = try Harness.open(8, 3);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(4);
 
     const older = s.buf()[1].id;
@@ -9721,10 +8066,9 @@ test "imageRowForAnchor tracks multiple anchors through a wrapped ring" {
 }
 
 test "imageRowForAnchor preserves surviving anchors across capacity shrink" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 8, 2);
-    defer s.deinit();
+    const h = try Harness.open(8, 2);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(5);
 
     for (0..7) |_| s.scrollUp(1);
@@ -9749,33 +8093,18 @@ test "imageRowForAnchor preserves surviving anchors across capacity shrink" {
 }
 
 test "emitImage stamps an anchor id from the placement row" {
-    const Sink = struct {
-        var anchor: u64 = 0;
-        var fired: bool = false;
-        fn img(_: ?*anyopaque, ev: Screen.ImageEvent) void {
-            anchor = ev.anchor_id;
-            fired = true;
-        }
-    };
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 8, 5);
-    defer s.deinit();
-    s.sink = .{ .on_image = Sink.img };
-    s.row = 3;
-
-    Sink.fired = false;
-    const px = [_]u8{ 0, 0, 0, 0 };
-    s.emitImage(.{ .width = 1, .height = 1, .rgba = &px, .row = 3, .col = 0 });
-    try std.testing.expect(Sink.fired);
-    try std.testing.expectEqual(s.buf()[3].id, Sink.anchor);
+    const h = try Harness.open(8, 5);
+    defer h.close();
+    h.screen.row = 3;
+    h.screen.emitImage(.{ .width = 1, .height = 1, .rgba = &.{ 0, 0, 0, 0 }, .row = 3, .col = 0 });
+    try std.testing.expect(h.image.fired);
+    try std.testing.expectEqual(h.screen.buf()[3].id, h.image.anchor_id);
 }
 
 test "emitImage retains one placement per (image_id, placement_id), not one per redraw" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 8, 5);
-    defer s.deinit();
+    const h = try Harness.open(8, 5);
+    defer h.close();
+    const s = h.screen;
     s.retain_images = true;
 
     // A spinner: two cells, re-placed 50 times each, exactly what a TUI
@@ -9801,10 +8130,9 @@ test "emitImage retains one placement per (image_id, placement_id), not one per 
 }
 
 test "retained image count bounds empty and tiny anonymous placements in FIFO order" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 8, 2);
-    defer s.deinit();
+    const h = try Harness.open(8, 2);
+    defer h.close();
+    const s = h.screen;
     s.retain_images = true;
     const px = [_]u8{ 1, 2, 3, 4 };
     for (0..Screen.RETAIN_IMAGE_COUNT + 100) |i| {
@@ -9821,10 +8149,9 @@ test "retained image count bounds empty and tiny anonymous placements in FIFO or
 }
 
 test "retained image byte eviction compacts a prefix and delete preserves survivor order" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 8, 2);
-    defer s.deinit();
+    const h = try Harness.open(8, 2);
+    defer h.close();
+    const s = h.screen;
     s.retain_images = true;
     const px = [_]u8{ 1, 2, 3, 4 };
     for (0..100) |i| {
@@ -9844,10 +8171,9 @@ test "retained image byte eviction compacts a prefix and delete preserves surviv
 }
 
 test "retained positional deletion follows anchors rather than stale rows or viewport" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 8, 3);
-    defer s.deinit();
+    const h = try Harness.open(8, 3);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(8);
     s.retain_images = true;
     const px = [_]u8{ 1, 2, 3, 4 };
@@ -9870,11 +8196,10 @@ test "retained positional deletion follows anchors rather than stale rows or vie
 }
 
 test "retained positional deletion succeeds with all allocations denied" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
     for ("cCpPqQxXyY") |what| {
-        var s = try Screen.init(std.testing.allocator, &pool, 8, 3);
-        defer s.deinit();
+        const h = try Harness.open(8, 3);
+        defer h.close();
+        const s = h.screen;
         try s.setScrollbackCapacity(8);
         s.retain_images = true;
         const px = [_]u8{ 1, 2, 3, 4 };
@@ -9898,10 +8223,9 @@ test "retained positional deletion succeeds with all allocations denied" {
 }
 
 test "batch line lookup resolves unordered large history duplicates and missing anchors without allocation" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 2, 3);
-    defer s.deinit();
+    const h = try Harness.open(2, 3);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(70000);
     const missing = s.nextLineId();
     for (0..70000) |_| s.scrollUp(1);
@@ -9946,10 +8270,9 @@ test "batch line lookup resolves unordered large history duplicates and missing 
 }
 
 test "retained deletion bounds oversized restored placements before using stack scratch" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 2, 2);
-    defer s.deinit();
+    const h = try Harness.open(2, 2);
+    defer h.close();
+    const s = h.screen;
     s.retain_images = true;
     // Snapshot decoding appends directly instead of passing through emitImage.
     const count = Screen.RETAIN_IMAGE_COUNT + 8;
@@ -9999,11 +8322,10 @@ test "retained reanchor matches explicit wide-cell position oracle" {
             .{ .row = 2, .col = 0 }, .{ .row = 2, .col = 1 }, .{ .row = 2, .col = 2 },
         } },
     };
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
     for (cases) |case| {
-        var s = try Screen.init(std.testing.allocator, &pool, 3, 4);
-        defer s.deinit();
+        const h = try Harness.open(3, 4);
+        defer h.close();
+        const s = h.screen;
         try s.setScrollbackCapacity(8);
         s.retain_images = true;
         // Logical content is ab<W>cd<V>, then z; row 0 ends in a structural blank.
@@ -10039,11 +8361,10 @@ test "retained reanchor matches explicit wide-cell position oracle" {
 }
 
 test "retained reanchor batches large history and long logical lines with dead anchors" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
     for ([_]bool{ false, true }) |wrapped| {
-        var s = try Screen.init(std.testing.allocator, &pool, 2, 2);
-        defer s.deinit();
+        const h = try Harness.open(2, 2);
+        defer h.close();
+        const s = h.screen;
         try s.setScrollbackCapacity(70000);
         s.retain_images = true;
         for (0..70000) |_| {
@@ -10080,10 +8401,9 @@ test "retained reanchor batches large history and long logical lines with dead a
 }
 
 test "retained reanchor drops destinations evicted by the new history cap" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 8, 2);
-    defer s.deinit();
+    const h = try Harness.open(8, 2);
+    defer h.close();
+    const s = h.screen;
     try s.setScrollbackCapacity(1);
     s.retain_images = true;
     s.row = 1;
@@ -10101,12 +8421,11 @@ test "retained reanchor drops destinations evicted by the new history cap" {
 }
 
 test "retained reanchor allocation failures leave pixels anchors and screen unchanged" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
-        var s = try Screen.init(std.testing.allocator, &pool, 4, 2);
-        defer s.deinit();
+        const h = try Harness.open(4, 2);
+        defer h.close();
+        const s = h.screen;
         s.retain_images = true;
         for (s.active) |*ln| ln.cells[0].rune = 'x';
         const px = [_]u8{ 1, 2, 3, 4 };
@@ -10139,10 +8458,9 @@ test "retained reanchor allocation failures leave pixels anchors and screen unch
 }
 
 test "reflow re-anchors retained placements onto the rewrapped lines" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 4);
-    defer s.deinit();
+    const h = try Harness.open(10, 4);
+    defer h.close();
+    const s = h.screen;
     s.retain_images = true;
 
     // Text on every row (reflow trims trailing blank lines away), one
@@ -10176,189 +8494,79 @@ test "reflow re-anchors retained placements onto the rewrapped lines" {
 }
 
 test "contentHash detects visible change, ignores identical repaint" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 20, 4);
-    defer s.deinit();
-
-    const h0 = s.contentHash();
-
-    // Print "hi" — visible change → hash differs.
-    s.apply(.{ .print = 'h' });
-    s.apply(.{ .print = 'i' });
-    const h1 = s.contentHash();
-    try std.testing.expect(h1 != h0);
-
-    // Repaint the exact same thing at the same spot: home the cursor and
-    // print "hi" again. No visible change → hash returns to h1.
-    s.apply(.{
-        .csi = blk: {
-            var ev = Event.Csi{};
-            ev.final = 'H'; // CUP → row1,col1
-            break :blk ev;
-        },
-    });
-    s.apply(.{ .print = 'h' });
-    s.apply(.{ .print = 'i' });
-    try std.testing.expectEqual(h1, s.contentHash());
-
-    // Change one cell → hash differs again.
-    s.apply(.{ .csi = blk: {
-        var ev = Event.Csi{};
-        ev.final = 'H';
-        break :blk ev;
-    } });
-    s.apply(.{ .print = 'H' }); // 'H' instead of 'h'
-    try std.testing.expect(s.contentHash() != h1);
+    const h = try Harness.open(20, 4);
+    defer h.close();
+    const blank = h.screen.contentHash();
+    h.feed("hi");
+    const hi = h.screen.contentHash();
+    try std.testing.expect(hi != blank);
+    h.feed("\x1b[Hhi"); // the same again at the same place
+    try std.testing.expectEqual(hi, h.screen.contentHash());
+    h.feed("\x1b[HH"); // one cell differs
+    try std.testing.expect(h.screen.contentHash() != hi);
 }
 
 test "next_line_id advances on scroll, not on in-place print" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
 
     // Printing into an existing (blank) row births no new line — the
     // activity drain would fall through to the content hash.
-    const before_print = s.next_line_id;
-    s.apply(.{ .print = 'x' });
-    try std.testing.expectEqual(before_print, s.next_line_id);
+    const before = s.next_line_id;
+    h.feed("x");
+    try std.testing.expectEqual(before, s.next_line_id);
 
     // Scrolling births new lines — the activity drain can short-circuit
     // (definite visible change) without hashing.
-    const before_scroll = s.next_line_id;
     s.scrollUp(1);
-    try std.testing.expect(s.next_line_id > before_scroll);
-}
-
-test "OSC 1337 SetProfile fires sink" {
-    const Sink = struct {
-        var name: [64]u8 = undefined;
-        var name_len: usize = 0;
-        fn setProfile(_: ?*anyopaque, n: []const u8) void {
-            @memcpy(name[0..n.len], n);
-            name_len = n.len;
-        }
-    };
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    s.sink = .{ .on_set_profile = Sink.setProfile };
-
-    Sink.name_len = 0;
-    s.onOsc("1337;SetProfile=Solarized");
-    try std.testing.expectEqualStrings("Solarized", Sink.name[0..Sink.name_len]);
+    try std.testing.expect(s.next_line_id > before);
 }
 
 test "SGR 38 colon form with colorspace slot still parses fg" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    var ev = Event.Csi{};
-    ev.final = 'm';
-    ev.n_params = 6;
-    ev.params[0] = 38;
-    ev.params[1] = 2;
-    ev.params[2] = 0; // colorspace
-    ev.params[3] = 1;
-    ev.params[4] = 2;
-    ev.params[5] = 3;
-    var k: usize = 1;
-    while (k <= 5) : (k += 1) ev.setSub(k, true);
-    s.csi(ev);
-    const e = pool.get(s.cur_style);
+    const h = try Harness.open(10, 2);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\x1b[38:2::1:2:3m");
+    const e = h.pool.get(s.cur_style);
     try std.testing.expectEqual(@as(u8, 1), e.fg.rgb.r);
     try std.testing.expectEqual(@as(u8, 2), e.fg.rgb.g);
     try std.testing.expectEqual(@as(u8, 3), e.fg.rgb.b);
 }
 
-test "OSC 133 C/D fire cmd start/end sinks with exit code" {
-    const TestSink = struct {
-        var starts: u32 = 0;
-        var ends: u32 = 0;
-        var last_exit: i32 = -1;
-        fn cmdStart(_: ?*anyopaque) void {
-            starts += 1;
-        }
-        fn cmdEnd(_: ?*anyopaque, exit: i32) void {
-            ends += 1;
-            last_exit = exit;
-        }
-    };
-    TestSink.starts = 0;
-    TestSink.ends = 0;
-
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.sink = .{ .on_cmd_start = TestSink.cmdStart, .on_cmd_end = TestSink.cmdEnd };
-
-    // D with no open zone (attach mid-command): dropped, no callback.
-    s.onOsc("133;D;9");
-    try std.testing.expectEqual(@as(u32, 0), TestSink.ends);
-
-    s.onOsc("133;C");
-    try std.testing.expectEqual(@as(u32, 1), TestSink.starts);
-    s.onOsc("133;D;3");
-    try std.testing.expectEqual(@as(u32, 1), TestSink.ends);
-    try std.testing.expectEqual(@as(i32, 3), TestSink.last_exit);
-
-    // Bare D (no exit field) reports 0; OSC 633 dialect works too.
-    s.onOsc("633;C");
-    s.onOsc("633;D");
-    try std.testing.expectEqual(@as(u32, 2), TestSink.ends);
-    try std.testing.expectEqual(@as(i32, 0), TestSink.last_exit);
-}
-
 test "line feed on a one-row screen recycles the row into scrollback" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 1);
-    defer s.deinit();
-    s.printCp('a');
-    s.lineFeed();
+    const h = try Harness.open(10, 1);
+    defer h.close();
     // A one-row region is still a region: the row scrolls away.
-    try std.testing.expectEqual(@as(u32, 1), s.scrollbackCount());
-    try std.testing.expectEqual(@as(u32, 'a'), s.scrollbackLine(0).cells[0].rune);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune);
+    h.feed("a\n");
+    try expectScrollbackRunes(h.screen, "a");
+    try h.expectScreen("");
 }
 
 test "DL and IL on the bottom margin row erase it" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 3);
-    defer s.deinit();
-    s.row = 2;
-    s.printCp('x');
-    s.col = 0;
-    s.deleteLines(1);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(2, 0).rune);
-
-    s.printCp('y');
-    s.col = 0;
-    s.insertLines(1);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(2, 0).rune);
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    for ([_][]const u8{ "\x1b[M", "\x1b[L" }) |line_op| {
+        h.feed("\x1b[3Hx\r");
+        h.feed(line_op);
+        try h.expectScreen("");
+    }
 }
 
 test "resize to one column keeps a wide glyph instead of failing" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 4, 2);
-    defer s.deinit();
-    s.printCp(0x754C); // wide
+    const h = try Harness.open(4, 2);
+    defer h.close();
+    const s = h.screen;
+    h.feed("\u{754C}"); // wide
     try s.resize(1, 2);
     try std.testing.expectEqual(@as(u16, 1), s.cols);
     for (s.active) |ln| try std.testing.expectEqual(@as(usize, 1), ln.cells.len);
 }
 
 test "autowrap off overwrites the last column for the rest of a print run" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 4, 2);
-    defer s.deinit();
+    const h = try Harness.open(4, 2);
+    defer h.close();
+    const s = h.screen;
     s.autowrap = false;
     var run: Event.PrintRun = .{};
     @memcpy(run.bytes[0..6], "abcdef");
@@ -10367,31 +8575,6 @@ test "autowrap off overwrites the last column for the rest of a print run" {
     try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
     try std.testing.expectEqual(@as(u32, 'f'), s.cellAt(0, 3).rune);
     try std.testing.expectEqual(@as(u16, 3), s.col);
-}
-
-test "splitting a wide pair drops the cluster on the half it blanks" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    s.printCp(0x754C); // wide pair at columns 0-1
-    s.printCp(0x0301); // cluster keyed at (0, 0)
-    try std.testing.expectEqual(@as(usize, 1), s.clusters.count());
-    s.col = 1;
-    s.printCp('x'); // blanks both halves of the pair
-    try std.testing.expectEqual(@as(usize, 0), s.clusters.count());
-}
-
-test "a combining mark after a scroll does not attach to the blanked row" {
-    var pool = try Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 10, 2);
-    defer s.deinit();
-    s.row = 1;
-    s.printCp('a');
-    s.lineFeed(); // 'a' scrolls up; row 1 is blank again
-    s.printCp(0x0301);
-    try std.testing.expectEqual(@as(usize, 0), s.clusters.count());
 }
 
 test "an out-of-range placeholder diacritic does not corrupt the image id" {
