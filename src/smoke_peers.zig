@@ -709,9 +709,9 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
     std.debug.print("smoke: peers: a pane server is p-<origin id>, durable across a restart, handed mail not redelivered, a standing-in server takes the address over ok\n", .{});
 
     // -- e. expiry --
-    // 16. alice -> carol (away since step 1): queued; past the TTL the
-    //     sweep expires it and alice's peer_read gets the event.
-    const late = send(&alice, arena, "carol", "you will never read this", "16. send to away carol");
+    // 16. alice -> carol (away since step 1): queued; past the TTL
+    //     alice's peer_read says that nobody read it, and that it is kept.
+    const late = send(&alice, arena, "carol", "you will read this late", "16. send to away carol");
     expectStr(late, "outcome", "queued", "16. outcome");
     const late_id = str(late, "id", "16.");
     {
@@ -722,27 +722,28 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         expectStr(ev, "id", late_id, "16. id");
         expectStr(ev, "outcome", "expired", "16. outcome");
         expectStr(ev, "to", namedAddr(arena, "carol"), "16. to");
-        contains(str(ev, "content", "16."), "expired unread after", "16. wording");
+        contains(str(ev, "content", "16."), "was not read within", "16. wording");
     }
-    // 17. the next carol learns it expired while she was away.
+    // 17. the next carol gets the message itself, as slow mail.
     {
         var carol2 = stage.server("carol", null);
         carol2.initialize();
         _ = registered(&carol2, arena, "17. carol again");
         const it = readOne(&carol2, arena, 5_000, "17. carol2 peer_read");
-        expectStr(it, "kind", "expired_away", "17. kind");
+        expectStr(it, "kind", "message", "17. kind");
         expectStr(it, "id", late_id, "17. id");
         expectStr(it, "from", namedAddr(arena, "alice"), "17. from");
-        contains(str(it, "content", "17."), "expired unread while you were away", "17. wording");
+        expectStr(it, "text", "you will read this late", "17. text");
+        if (!boolOf(it, "slow", "17.")) fail("17. mail past its time is not slow mail");
         carol2.closeStdinWait();
-        // 17b. it was acked: a third carol is not told it again.
+        // 17b. it was acked: a third carol does not get it again.
         var carol3 = stage.server("carol", null);
         carol3.initialize();
         _ = registered(&carol3, arena, "17b. carol a third time");
         expectNothing(&carol3, arena, "17b. carol3 peer_read");
         carol3.closeStdinWait();
     }
-    std.debug.print("smoke: peers: TTL expiry reaches the sender and the recipient's next server, once ok\n", .{});
+    std.debug.print("smoke: peers: past the TTL the sender hears it, and the recipient's next server gets the message, once ok\n", .{});
 
     // -- g. the Claude Code channel route --
     // 18. a server under a parent carrying the development-channels
@@ -1047,6 +1048,21 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         // With nothing waiting, the next turn's hook prints nothing.
         expectSilentOk(runInTree(arena, runs, exe, std.fmt.allocPrint(arena, "'{{exe}}' mcp hook < '{s}'", .{prompt_in}) catch fail("oom"), "41. empty hook"), "41. empty hook");
     }
+    // 41b. Two held: peer_read hands both, so the next turn's hook has nothing.
+    {
+        for ([_][]const u8{ "first of two", "second of two" }) |text| {
+            const r = call(&bob2, arena, "peer_send", std.fmt.allocPrint(arena, "{{\"to\":\"alice\",\"text\":\"{s}\",\"quiet\":true}}", .{text}) catch fail("oom"), "41b. quiet");
+            expectStr(r, "outcome", "queued_slow", "41b. outcome");
+        }
+        var got: usize = 0;
+        const deadline = nowMs() + 5_000;
+        while (got < 2) {
+            if (nowMs() > deadline) fail("41b. peer_read did not hand both held messages");
+            got += items(&alice, arena, "41b. alice peer_read").len;
+        }
+        expectSilentOk(runInTree(arena, runs, exe, std.fmt.allocPrint(arena, "'{{exe}}' mcp hook < '{s}'", .{prompt_in}) catch fail("oom"), "41b. hook"), "41b. the turn after peer_read");
+        expectNothing(&alice, arena, "41b. alice peer_read again");
+    }
     // 42. Dormant: alice reports 350k of context and ends her turn; past
     //     the rig's silence (SILENCE_MS) a message to her is slow mail,
     //     reason dormant, and her next turn's hook prints it.
@@ -1078,7 +1094,22 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         expectStr(r, "outcome", "queued_slow", "43. outcome");
         expectStr(r, "reason", "loop_limited", "43. reason");
     }
-    std.debug.print("smoke: peers: to lists, slow mail, dormancy and the loop cap ok\n", .{});
+    // 43b. dave has no turn at all: once that message's time is up it goes
+    //      over his channel, and the quiet one that waits with it. Nobody
+    //      is told that it expired.
+    {
+        expectStr(call(&bob2, arena, "peer_send", "{\"to\":\"dave\",\"text\":\"quiet beside it\",\"quiet\":true}", "43b. quiet"), "outcome", "queued_slow", "43b. outcome");
+        const deadline = nowMs() + EXPIRY_BUDGET_MS;
+        const line = while (true) {
+            const line = dave.recvLineOrNull(deadline - nowMs()) orelse fail("43b. held mail never woke dave");
+            if (std.mem.indexOf(u8, line, "ping past the cap") != null) break line;
+        };
+        contains(line, "\"notifications/claude/channel\"", "43b. the channel");
+        contains(line, "quiet beside it", "43b. what waited with it");
+        expectNothing(&dave, arena, "43b. dave peer_read after the wake");
+        expectNothing(&bob2, arena, "43b. bob peer_read");
+    }
+    std.debug.print("smoke: peers: to lists, slow mail, dormancy, the loop cap and a held message's time running out ok\n", .{});
 
     // 44. Untitled sessions are named after their working directory: two
     //     servers that asked for no name, in one repo, are zenit-workspace
@@ -1510,7 +1541,7 @@ pub fn runFederation(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
     expectRefused(&zed, arena, "nohost/x", "?", "unknown_address", "f5. unknown host on the hub");
 
     // 6. zed -> fedbox/mike (away): queued over there; past the TTL the
-    //    expiry event crosses back to zed.
+    //    event crosses back to zed, and mike's next server gets the mail.
     {
         const r = send(&zed, arena, FED_DOMAIN ++ "/mike", "you will not read this", "f6. send");
         expectStr(r, "outcome", "queued", "f6. outcome");
@@ -1519,6 +1550,11 @@ pub fn runFederation(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
         if (nowMs() - sent_at < FED_TTL_MS - 500) fail("f6. the expiry came before the TTL");
         expectStr(ev, "outcome", "expired", "f6. event outcome");
         expectStr(ev, "to", std.fmt.allocPrint(arena, FED_DOMAIN ++ "/{s}", .{namedAddr(arena, "mike")}) catch fail("oom"), "f6. event to");
+        contains(str(ev, "content", "f6."), "was not read within", "f6. the event says it is kept");
+        var mike = mem.server(allocator, arena, exe, "mike");
+        mike.initialize();
+        expectStr(readOne(&mike, arena, 10_000, "f6. mike's next server"), "text", "you will not read this", "f6. the mail");
+        mike.closeStdinWait();
     }
     std.debug.print("smoke: peers: federation TTL expiry reaches the sender across the link ok\n", .{});
 
