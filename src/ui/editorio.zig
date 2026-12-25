@@ -598,6 +598,11 @@ fn startLoadEx(view: *EditorView, tab: *ETab, keep_position: bool) void {
 }
 
 pub fn saveTab(view: *EditorView, tab: *ETab) void {
+    if (tab.waits()) {
+        tab.ahead.push(view.allocator, .{ .command = .save });
+        view.setStatusText("It is saved as soon as the file has been read.");
+        return;
+    }
     if (tab.file.loading or tab.file.unread) {
         view.setStatusText(if (tab.file.unread) "This file was not read, so it cannot be saved." else "Still loading \u{2014} try again in a moment.");
         return;
@@ -694,7 +699,7 @@ fn onIoDone(file: *OpenFile, job: *IoJob) void {
             onLoadDone(view, tab, job);
             // It closed when there was nothing to show.
             const f = openfile.find(id) orelse return;
-            for (f.tabs()) |t| t.view.doAhead(t);
+            for (f.tabs()) |t| t.view.doAhead(t, .file);
         },
         .save => onSaveDone(view, tab, job),
     }
@@ -1595,7 +1600,15 @@ test "editorio: what is typed while the text is being read goes into it, in orde
     view.runCommand(tab, .duplicate_line_down);
     try testing.expect(view.ipcInsertText("x"));
     try testing.expectEqual(@as(usize, 3), tab.ahead.acts.items.len);
-    view.doAhead(tab);
+    // The words are nowhere else: a close asks, and a save waits for the text.
+    try testing.expect(!tab.isDirty() and tab.waits());
+    try view.tabs.append(a, tab);
+    defer view.tabs.deinit(a);
+    try testing.expectEqual(@as(usize, 1), view.dirtyCount());
+    try testing.expectEqual(@as(usize, 1), @import("editorsession.zig").storeAll(&view));
+    saveTab(&view, tab);
+    try testing.expectEqual(@as(usize, 4), tab.ahead.acts.items.len);
+    view.doAhead(tab, .file);
     // Still not there: a file that could not be read takes nothing.
     try testing.expectEqual(@as(usize, 0), tab.ahead.acts.items.len);
     try testing.expect(!tab.isDirty());
@@ -1605,7 +1618,7 @@ test "editorio: what is typed while the text is being read goes into it, in orde
     try testing.expect(view.ipcInsertText("x"));
     tab.file.loading = false;
     tab.doc.frozen = false;
-    view.doAhead(tab);
+    view.doAhead(tab, .file);
     const text = try tab.doc.materialize(a);
     defer a.free(text);
     try testing.expectEqualStrings("new one\nnew xone\ntwo\n", text);

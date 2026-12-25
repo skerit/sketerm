@@ -423,11 +423,12 @@ pub const EditorWindow = struct {
         return 1;
     }
 
-    /// Ctrl+S and then a close: the file is written before the window goes.
+    /// Ctrl+S and then a close: the file is written before the window goes. Words typed into a file that is
+    /// still being read are in it by then, too.
     fn savesUnderWay(self: *EditorWindow) bool {
         if (self.close_ticks > POLL_TICKS) return false;
         for (self.split.views()) |v| for (v.tabs.items) |t| {
-            if (t.file.saving_state != null) return true;
+            if (t.file.saving_state != null or t.waits()) return true;
         };
         return false;
     }
@@ -453,7 +454,7 @@ pub const EditorWindow = struct {
         } else if (std.mem.eql(u8, resp, "save")) {
             self.closing = true;
             for (self.split.views()) |v| for (v.tabs.items) |t| {
-                if (!t.isDirty() or !t.speaks() or (keeps and editorjournal.isStored(t))) continue;
+                if (!t.waits() and (!t.isDirty() or !t.speaks() or (keeps and editorjournal.isStored(t)))) continue;
                 // Without a session the tab goes once it is saved; with one it is still open next time.
                 t.close_after_save = !keeps;
                 v.saveTab(t);

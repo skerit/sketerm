@@ -612,6 +612,7 @@ pub fn takeBack(asked: *EditorView, key: []const u8) ?*ETab {
     // Neither does one that still says it belongs to nobody's session.
     if (!separate and rec.header.kept == view.keeps_text) slot.handle.noteWritten(tab.doc.state());
     arm(view);
+    for (file.tabs()) |t| t.view.doAhead(t, .recovered);
     return tab;
 }
 
@@ -790,6 +791,36 @@ test "editorjournal: a confirmed close and a clean buffer leave no record behind
         release(fx.tab);
         try QuitFixture.expectOffered("");
     }
+}
+
+test "editorjournal: what was typed while the file loaded goes into the recovered text, and saves nothing" {
+    const a = std.testing.allocator;
+    var fx: QuitFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    keep_unsaved = true;
+    try fx.edit(" new");
+    release(fx.tab);
+    const entries = try journal.list(a);
+    defer journal.freeEntries(a, entries);
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+
+    try fx.view.tabs.append(a, fx.tab);
+    defer fx.view.tabs.deinit(a);
+    fx.tab.doc.markSaved();
+    fx.tab.file.loading = true;
+    fx.tab.doc.frozen = true;
+    fx.tab.ahead.push(a, .{ .typed = "typed " });
+    fx.tab.ahead.push(a, .{ .command = .save });
+    defer fx.tab.ahead.deinit(a);
+    try std.testing.expect(takeBack(&fx.view, entries[0].key) == fx.tab);
+    const text = try fx.tab.doc.materialize(a);
+    defer a.free(text);
+    try std.testing.expectEqualStrings("typed old new", text);
+    try std.testing.expect(!fx.tab.waits() and fx.tab.ahead.acts.items.len == 0);
+    try std.testing.expect(fx.tab.isDirty() and fx.tab.file.saving_state == null and fx.tab.file.io_gen == 0);
+    stopTimer(&fx.view);
+    release(fx.tab);
 }
 
 test "editorjournal: a closing window keeps its text for itself, and nobody else is offered it" {

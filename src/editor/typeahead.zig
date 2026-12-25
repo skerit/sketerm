@@ -62,6 +62,11 @@ pub const Queue = struct {
         });
     }
 
+    /// Whether it has words that are nowhere else.
+    pub fn holdsText(self: *const Queue) bool {
+        return self.bytes > 0;
+    }
+
     /// What was held, for the caller to do and to free; the queue is empty again.
     pub fn take(self: *Queue) Queue {
         defer self.* = .{};
@@ -73,16 +78,20 @@ test "what came while the text was read is kept in order, with texts of its own"
     const t = std.testing;
     var q: Queue = .{};
     defer q.deinit(t.allocator);
+    q.push(t.allocator, .{ .command = .copy });
+    try t.expect(!q.holdsText());
+    q.deinit(t.allocator);
     var word = "one".*;
     q.push(t.allocator, .{ .typed = &word });
     word = "two".*;
     q.push(t.allocator, .{ .key = .{ .val = 0xff0d, .ctrl = false, .shift = true } });
     q.push(t.allocator, .{ .pasted = &word });
     q.push(t.allocator, .{ .command = .save });
+    try t.expect(q.holdsText());
 
     var held = q.take();
     defer held.deinit(t.allocator);
-    try t.expectEqual(@as(usize, 0), q.acts.items.len);
+    try t.expect(q.acts.items.len == 0 and !q.holdsText());
     try t.expectEqual(@as(usize, 4), held.acts.items.len);
     try t.expectEqualStrings("one", held.acts.items[0].typed);
     try t.expect(held.acts.items[1].key.shift);

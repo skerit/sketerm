@@ -224,6 +224,8 @@ pub const Keeper = struct {
 pub fn storeAll(view: *EditorView) usize {
     var failed: usize = 0;
     for (view.tabs.items) |t| {
+        // Words that wait for their text have no document to be stored with.
+        if (t.waits()) failed += 1;
         if (!t.isDirty() or !t.speaks()) continue;
         editorjournal.store(t) catch |err| {
             std.debug.print("sketerm: unsaved text of {s} not kept: {s}\n", .{ t.title(), @errorName(err) });

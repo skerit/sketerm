@@ -538,6 +538,12 @@ pub const ETab = struct {
         return self.file.isDirty();
     }
 
+    /// Whether words typed into it wait for its text to be read. They are in no
+    /// document and no record yet, so whoever closes it asks first.
+    pub fn waits(self: *const ETab) bool {
+        return self.file.loading and self.ahead.holdsText();
+    }
+
     /// The one view that counts where every document counts once.
     pub fn speaks(self: *const ETab) bool {
         return self.file.views[0] == self;
@@ -2201,7 +2207,7 @@ pub const EditorView = struct {
     pub fn dirtyCount(self: *EditorView) usize {
         var n: usize = 0;
         for (self.tabs.items) |t| {
-            if (t.isDirty() and t.speaks()) n += 1;
+            if ((t.isDirty() and t.speaks()) or t.waits()) n += 1;
         }
         return n;
     }
@@ -2710,13 +2716,16 @@ pub const EditorView = struct {
 
     /// Close with the dirty confirmation. Nothing is lost while another half still shows the document.
     pub fn requestCloseTab(self: *EditorView, tab: *ETab) void {
-        if (!tab.isDirty() or tab.file.isShared()) {
+        if (!tab.waits() and (!tab.isDirty() or tab.file.isShared())) {
             self.closeTabForce(tab);
             return;
         }
         const ctx = DlgCtx.create(self, tab) orelse return;
         var body: [300:0]u8 = undefined;
-        const b = std.fmt.bufPrintSentinel(&body, "\"{s}\" has unsaved changes.", .{tab.title()}, 0) catch "This file has unsaved changes.";
+        const b = if (tab.waits())
+            std.fmt.bufPrintSentinel(&body, "\"{s}\" is still being read, and what you typed is not in it yet.", .{tab.title()}, 0) catch "This file is still being read."
+        else
+            std.fmt.bufPrintSentinel(&body, "\"{s}\" has unsaved changes.", .{tab.title()}, 0) catch "This file has unsaved changes.";
         if (confirm.present(self.dialogParent(), .{
             .heading = "Save changes?",
             .body = b.ptr,
@@ -4501,8 +4510,9 @@ pub const EditorView = struct {
         return true;
     }
 
-    /// The text of `tab` is there, or never will be: do what was done to it meanwhile.
-    pub fn doAhead(self: *EditorView, tab: *ETab) void {
+    /// The text of `tab` is there, or never will be: do what was done to it meanwhile. `on` a recovered copy nothing
+    /// is saved: nobody has seen yet what would go over the file.
+    pub fn doAhead(self: *EditorView, tab: *ETab, on: enum { file, recovered }) void {
         var held = tab.ahead.take();
         defer held.deinit(self.allocator);
         if (tab.doc.frozen) return;
@@ -4510,7 +4520,7 @@ pub const EditorView = struct {
             .key => |k| _ = self.handleEditKey(tab, k.val, k.ctrl, k.shift),
             .typed => |text| self.typeText(tab, text),
             .pasted => |text| self.insertText(tab, text),
-            .command => |cmd| self.runCommand(tab, cmd),
+            .command => |cmd| if (on == .file or cmd != .save) self.runCommand(tab, cmd),
         };
     }
 
@@ -5148,7 +5158,7 @@ pub const EditorView = struct {
         var saved: usize = 0;
         var untitled: usize = 0;
         for (self.tabs.items) |t| {
-            if (!t.isDirty()) continue;
+            if (!t.isDirty() and !t.waits()) continue;
             if (t.file.spec == null) {
                 untitled += 1;
                 continue;
