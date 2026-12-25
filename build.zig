@@ -2320,6 +2320,25 @@ fn addZstd(b: *std.Build, mod: *std.Build.Module) void {
         .file = b.path("vendor/zstd/zstd.c"),
         .flags = &.{ "-O3", "-Wno-unused-function", "-Wno-unused-but-set-variable", "-Wno-unused-parameter" },
     });
+    addPixfilterObject(b, mod);
+}
+
+/// The picture filters as LLVM compiles them, for the programs the
+/// self-hosted x86 compiler makes (`src/wlhost/pixfilter.zig`); the others
+/// have no reference to it and drop it.
+fn addPixfilterObject(b: *std.Build, mod: *std.Build.Module) void {
+    const target = mod.resolved_target orelse return;
+    if (target.result.cpu.arch != .x86_64 or target.result.os.tag != .linux or !target.result.abi.isGnu()) return;
+    const object = b.addObject(.{
+        .name = "pixfilter",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wlhost/pixfilter_object.zig"),
+            .target = target,
+            .optimize = Optimize.ReleaseFast,
+        }),
+        .use_llvm = true,
+    });
+    mod.addObject(object);
 }
 
 /// Vendored Tree-sitter runtime + the pinned upstream grammars behind

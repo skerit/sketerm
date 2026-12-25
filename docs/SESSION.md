@@ -24560,6 +24560,9 @@ is `zig fmt`-clean under 0.16.
   file name was confirmed, and only if GTK had a finished frame of the terminal: while a program
   was printing there was none, and nothing was saved or said. `widgetshot` draws the widget
   itself then, for `sketerm cli screenshot` too, and a failure has a message.
+- Over half of the processor time of smoke-e2e was the PNG filter of window pictures
+  (`wlhost/pixcodec.zig`), in code the dev compiler does not optimize. The filters are in
+  `pixfilter.zig` now, and dev programs link them from an object LLVM made.
 
 ## 2026-12-24: tabs in themes with padding
 
