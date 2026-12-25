@@ -571,6 +571,20 @@ const SUITE = rigparts.Suite{
     },
 };
 
+/// Whether this is a part that looks only at windows it starts itself: the
+/// main one would cost it seconds, and its processor, for nothing.
+fn startsItsOwnWindows() bool {
+    for ([_][]const u8{
+        "VIEWER",          "VIEWER_REUSE",    "FILES_BUGS",         "FILES_SELECTION", "FILES_FEATURES",
+        "FILES_TRANSFERS", "FILES_RECONNECT", "FILES_REMOTE_TRASH", "FILES_COMPARE",   "FILES_BYPASS",
+    }) |part| {
+        var name_buf: [64]u8 = undefined;
+        const name = std.fmt.bufPrintSentinel(&name_buf, "SKETERM_SMOKE_E2E_{s}_ONLY", .{part}, 0) catch unreachable;
+        if (c.getenv(name.ptr) != null) return true;
+    }
+    return false;
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     var gpa_state: std.heap.DebugAllocator(.{}) = .{};
     defer _ = gpa_state.deinit();
@@ -919,8 +933,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     // Spawn the freshly-built binary with its own app id so it
     // doesn't join a running user instance via GApplication.
-    const pid = c.fork();
-    if (pid < 0) return fail("fork");
+    const own_windows = startsItsOwnWindows();
+    const pid = if (own_windows) -1 else c.fork();
+    if (pid < 0 and !own_windows) return fail("fork");
     if (pid == 0) {
         platform.dieWithParent();
         if (!platform.is_macos) installGtkObserver(rt, false);
@@ -1012,7 +1027,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const sock_path = std.fmt.allocPrintSentinel(allocator, "{s}/sketerm/{d}.sock", .{ rt, pid }, 0) catch return fail("alloc");
     defer allocator.free(sock_path);
     waited = 0;
-    while (c.access(sock_path.ptr, c.F_OK) != 0) {
+    while (!own_windows and c.access(sock_path.ptr, c.F_OK) != 0) {
         _ = c.usleep(100_000);
         waited += 1;
         if (waited > 100 * PATIENCE) return fail("socket never appeared");
@@ -1020,13 +1035,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // The GUI must actually paint into the session — a GTK window that
     // never commits a buffer means the Wayland path is broken, which
     // the IPC stages alone would happily not notice.
-    if (drive) |app| {
+    if (!own_windows) if (drive) |app| {
         if (!app.waitFirstWindow(60_000))
             return fail("the GUI never committed a window into the display session");
         say("GUI window rendered into the display session");
-    }
+    };
     // Give the first pane's shell a moment to start.
-    _ = c.usleep(700_000);
+    if (!own_windows) _ = c.usleep(700_000);
 
     if (c.getenv("SKETERM_SMOKE_E2E_WEB_ONLY") != null) {
         if (mcpWebReaderStage(allocator, sock_path, rt)) |why| return failMsg(why);
@@ -8309,7 +8324,6 @@ fn viewerSizeChecks(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u3
 /// it is spawned as a second child and killed by exact pid.
 fn viewerMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     _ = app.drainLive(2_000);
-    if (app.windows.items.len == 0) return "the display session lost its window";
 
     // One flat colour, so that counting its pixels measures the picture.
     const img_path = std.fmt.allocPrintSentinel(allocator, "{s}/viewer-sample.png", .{rt}, 0) catch
