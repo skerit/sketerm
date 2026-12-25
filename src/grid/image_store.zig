@@ -11,6 +11,7 @@ const c = @import("../c.zig").c;
 const image_size = @import("image_size.zig");
 const kitty_images = @import("kitty_images.zig");
 const Screen = @import("screen.zig").Screen;
+const Harness = @import("../parser/test_harness.zig").Harness;
 
 /// A stored kitty image uploaded whole for Unicode-placeholder tiles,
 /// which draw sub-rectangles of it. Its pixels stay owned by the Screen's
@@ -681,49 +682,32 @@ pub const Store = struct {
     }
 };
 
-test "addWithId stores image_id" {
+test "addWithPlacement stores image_id, placement_id and z_index" {
     var s = Store.init(std.testing.allocator);
-    defer s.images.deinit(std.testing.allocator);
-    defer s.freeAllNoGL();
-    const rgba = @as([16]u8, @splat(0)); // 2x2 RGBA
-    try s.addWithId(&rgba, 2, 2, 0, 0, 42);
-    try std.testing.expectEqual(@as(u32, 42), s.images.items[0].image_id);
+    defer s.deinit();
+    try s.addWithPlacement(&@as([16]u8, @splat(0)), 2, 2, 0, 0, 7, 42, 5);
+    const img = s.images.items[0];
+    try std.testing.expectEqual(7, img.image_id);
+    try std.testing.expectEqual(42, img.placement_id);
+    try std.testing.expectEqual(5, img.z_index);
 }
 
 test "addFull rejects invalid dimensions and inconsistent pixel lengths" {
     var s = Store.init(std.testing.allocator);
     defer s.deinit();
-    const rgba = @as([17]u8, @splat(0));
-
-    try std.testing.expectError(image_size.Error.InvalidDimensions, s.addFull(.{
-        .rgba = rgba[0..16],
-        .width = 0,
-        .height = 2,
-        .row = 0,
-        .col = 0,
-    }));
-    try std.testing.expectError(image_size.Error.TooLarge, s.addFull(.{
-        .rgba = rgba[0..16],
-        .width = std.math.maxInt(u32),
-        .height = std.math.maxInt(u32),
-        .row = 0,
-        .col = 0,
-    }));
-    try std.testing.expectError(error.PixelDataLengthMismatch, s.addFull(.{
-        .rgba = rgba[0..15],
-        .width = 2,
-        .height = 2,
-        .row = 0,
-        .col = 0,
-    }));
-    try std.testing.expectError(error.PixelDataLengthMismatch, s.addFull(.{
-        .rgba = &rgba,
-        .width = 2,
-        .height = 2,
-        .row = 0,
-        .col = 0,
-    }));
-    try std.testing.expectEqual(@as(usize, 0), s.count());
+    const rgba: [17]u8 = @splat(0);
+    const huge = std.math.maxInt(u32);
+    for ([_]struct { u32, u32, usize, anyerror }{
+        // width, height, bytes given
+        .{ 0, 2, 16, error.InvalidDimensions },
+        .{ huge, huge, 16, error.TooLarge },
+        .{ 2, 2, 15, error.PixelDataLengthMismatch },
+        .{ 2, 2, 17, error.PixelDataLengthMismatch },
+    }) |case| {
+        const width, const height, const len, const err = case;
+        try std.testing.expectError(err, s.addFull(.{ .rgba = rgba[0..len], .width = width, .height = height, .row = 0, .col = 0 }));
+    }
+    try std.testing.expectEqual(0, s.count());
 }
 
 test "addFull evicts for the configured budget instead of rejecting" {
@@ -755,16 +739,11 @@ test "addFull evicts for the configured budget instead of rejecting" {
 test "addFull accepts a wide strip that fits the byte budget" {
     // 20000x2 RGBA = 160KB: one axis is past max_dimension, the total is
     // nowhere near the ceiling. GL_MAX_TEXTURE_SIZE is handled at upload.
-    const w: u32 = 20000;
-    const h: u32 = 2;
-    const rgba = try std.testing.allocator.alloc(u8, w * h * 4);
-    defer std.testing.allocator.free(rgba);
-    @memset(rgba, 0x7F);
-
+    const rgba: [20000 * 2 * 4]u8 = @splat(0x7F);
     var s = Store.init(std.testing.allocator);
     defer s.deinit();
-    try s.addFull(.{ .rgba = rgba, .width = w, .height = h, .row = 0, .col = 0 });
-    try std.testing.expectEqual(@as(usize, 1), s.count());
+    try s.addFull(.{ .rgba = &rgba, .width = 20000, .height = 2, .row = 0, .col = 0 });
+    try std.testing.expectEqual(1, s.count());
 }
 
 test "scaleForLimit downscales past the GL axis limit and leaves geometry alone" {
@@ -793,84 +772,47 @@ test "scaleForLimit downscales past the GL axis limit and leaves geometry alone"
     try std.testing.expectEqual(h, img.tex_h);
 }
 
-test "markByIdForDelete flags only matching images" {
+test "markByIdForDelete flags only matching images, markAllForDelete the rest" {
     var s = Store.init(std.testing.allocator);
-    defer s.images.deinit(std.testing.allocator);
-    defer s.freeAllNoGL();
-    const rgba = @as([16]u8, @splat(0));
-    try s.addWithId(&rgba, 2, 2, 0, 0, 1);
-    try s.addWithId(&rgba, 2, 2, 0, 0, 2);
-    try s.addWithId(&rgba, 2, 2, 0, 0, 1);
+    defer s.deinit();
+    const rgba: [16]u8 = @splat(0);
+    for ([_]u32{ 1, 2, 1, 3 }) |id| try s.addWithId(&rgba, 2, 2, 0, @intCast(s.count()), id);
     s.markByIdForDelete(1);
-    try std.testing.expectEqual(@as(usize, 2), s.count());
-    try std.testing.expect(!s.images.items[0].deleting);
-    try std.testing.expect(s.images.items[1].deleting);
+    // The second 1 took the place of the first.
+    for ([_]bool{ false, true, false }, s.images.items) |deleting, img| try std.testing.expectEqual(deleting, img.deleting);
     s.flushDeletesNoGL();
-    try std.testing.expectEqual(@as(usize, 1), s.count());
-    try std.testing.expectEqual(@as(u32, 2), s.images.items[0].image_id);
-}
-
-test "markAllForDelete flags everything" {
-    var s = Store.init(std.testing.allocator);
-    defer s.images.deinit(std.testing.allocator);
-    defer s.freeAllNoGL();
-    const rgba = @as([16]u8, @splat(0));
-    try s.addWithId(&rgba, 2, 2, 0, 0, 1);
-    try s.addWithId(&rgba, 2, 2, 0, 0, 2);
+    try std.testing.expectEqual(2, s.count());
+    try std.testing.expectEqual(2, s.images.items[0].image_id);
     s.markAllForDelete();
     s.flushDeletesNoGL();
-    try std.testing.expectEqual(@as(usize, 0), s.count());
+    try std.testing.expectEqual(0, s.count());
 }
 
-test "addWithPlacement stores placement_id and z_index" {
-    var s = Store.init(std.testing.allocator);
-    defer s.images.deinit(std.testing.allocator);
-    defer s.freeAllNoGL();
-    const rgba = @as([16]u8, @splat(0));
-    try s.addWithPlacement(&rgba, 2, 2, 0, 0, 7, 42, 5);
-    try std.testing.expectEqual(@as(u32, 7), s.images.items[0].image_id);
-    try std.testing.expectEqual(@as(u32, 42), s.images.items[0].placement_id);
-    try std.testing.expectEqual(@as(i32, 5), s.images.items[0].z_index);
-}
-
-test "markByPlacementForDelete: matches exact placement" {
-    var s = Store.init(std.testing.allocator);
-    defer s.images.deinit(std.testing.allocator);
-    defer s.freeAllNoGL();
-    const rgba = @as([16]u8, @splat(0));
-    try s.addWithPlacement(&rgba, 2, 2, 0, 0, 1, 100, 0);
-    try s.addWithPlacement(&rgba, 2, 2, 0, 0, 1, 200, 0);
-    try s.addWithPlacement(&rgba, 2, 2, 0, 0, 2, 100, 0);
-    s.markByPlacementForDelete(1, 100);
-    s.flushDeletesNoGL();
-    // Only the (image_id=1, placement_id=100) entry deleted.
-    try std.testing.expectEqual(@as(usize, 2), s.count());
-}
-
-test "markByPlacementForDelete: placement_id=0 matches all placements of image" {
-    var s = Store.init(std.testing.allocator);
-    defer s.images.deinit(std.testing.allocator);
-    defer s.freeAllNoGL();
-    const rgba = @as([16]u8, @splat(0));
-    try s.addWithPlacement(&rgba, 2, 2, 0, 0, 1, 100, 0);
-    try s.addWithPlacement(&rgba, 2, 2, 0, 0, 1, 200, 0);
-    try s.addWithPlacement(&rgba, 2, 2, 0, 0, 2, 100, 0);
-    s.markByPlacementForDelete(1, 0);
-    s.flushDeletesNoGL();
-    try std.testing.expectEqual(@as(usize, 1), s.count());
-    try std.testing.expectEqual(@as(u32, 2), s.images.items[0].image_id);
+test "a delete by image id takes one placement, or without one all of them" {
+    const h = try Harness.open(8, 4);
+    defer h.close();
+    const rgba: [16]u8 = @splat(0);
+    for ([_]u32{ 200, 0 }, [_][3]bool{ .{ false, true, false }, .{ true, true, false } }) |placement, want| {
+        var s = Store.init(std.testing.allocator);
+        defer s.deinit();
+        try s.addWithPlacement(&rgba, 2, 2, 0, 0, 1, 100, 0);
+        try s.addWithPlacement(&rgba, 2, 2, 0, 0, 1, 200, 0);
+        try s.addWithPlacement(&rgba, 2, 2, 0, 0, 2, 200, 0);
+        s.markSelectedForDelete(.{ .what = 'i', .image_id = 1, .placement_id = placement }, h.screen);
+        for (want, s.images.items) |deleting, img| try std.testing.expectEqual(deleting, img.deleting);
+    }
 }
 
 test "a cell extent past i32 max still covers its own cell" {
+    const h = try Harness.open(4, 4);
+    defer h.close();
     var s = Store.init(std.testing.allocator);
-    defer s.images.deinit(std.testing.allocator);
-    defer s.freeAllNoGL();
-    const rgba = @as([16]u8, @splat(0));
+    defer s.deinit();
     // `c=`/`r=` come straight off an escape sequence and saturate at u32
     // max; casting one to i32 turned the rectangle negative, so a
     // positional delete matched nothing and the placement stayed live.
     try s.addFull(.{
-        .rgba = &rgba,
+        .rgba = &@as([16]u8, @splat(0)),
         .width = 2,
         .height = 2,
         .row = 0,
@@ -880,35 +822,30 @@ test "a cell extent past i32 max still covers its own cell" {
         .cells_wide = 3_000_000_000,
         .cells_high = 3_000_000_000,
     });
-    var pool = try @import("style_pool.zig").Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(std.testing.allocator, &pool, 4, 4);
-    defer screen.deinit();
-    s.markSelectedForDelete(.{ .what = 'p', .image_id = 1, .x = 1, .y = 1 }, screen);
+    s.markSelectedForDelete(.{ .what = 'p', .image_id = 1, .x = 1, .y = 1 }, h.screen);
     try std.testing.expect(s.images.items[0].deleting);
 }
 
 test "forgetGL keeps all images, drops their GL handles" {
     var s = Store.init(std.testing.allocator);
-    defer s.images.deinit(std.testing.allocator);
-    defer s.freeAllNoGL();
-    const rgba = @as([16]u8, @splat(0));
-    try s.addWithId(&rgba, 2, 2, 0, 0, 1);
-    try s.addWithId(&rgba, 2, 2, 0, 0, 2);
-    s.images.items[0].gl_tex = 42; // simulate uploaded
-    s.images.items[1].gl_tex = 7;
+    defer s.deinit();
+    const rgba: [16]u8 = @splat(0);
+    for ([_]u32{ 1, 2 }) |id| {
+        try s.addWithId(&rgba, 2, 2, 0, 0, id);
+        s.images.items[id - 1].gl_tex = 40 + id; // simulate uploaded
+    }
     s.forgetGL();
-    try std.testing.expectEqual(@as(usize, 2), s.count());
-    try std.testing.expectEqual(@as(c_uint, 0), s.images.items[0].gl_tex);
-    try std.testing.expectEqual(@as(c_uint, 0), s.images.items[1].gl_tex);
-    try std.testing.expect(s.images.items[0].pending != null);
-    try std.testing.expect(s.images.items[1].pending != null);
+    try std.testing.expectEqual(2, s.count());
+    for (s.images.items) |img| {
+        try std.testing.expectEqual(0, img.gl_tex);
+        try std.testing.expect(img.pending != null);
+    }
 }
 
 test "number selectors use placement metadata after source eviction and snapshot replay" {
     const a = std.testing.allocator;
-    var h = try @import("../parser/test_harness.zig").Harness.init(a, 8, 4);
-    defer h.deinit();
+    const h = try Harness.open(8, 4);
+    defer h.close();
     h.screen.retain_images = true;
     h.screen.kitty_images.budget_bytes = 4;
     h.feed("\x1b_Gf=32,s=1,v=1,a=T,i=9,I=7,p=2;/wAA/w==\x1b\\");
@@ -958,65 +895,40 @@ test "number selectors use placement metadata after source eviction and snapshot
 
 test "budget evicts oldest images FIFO and bounds live_bytes" {
     var s = Store.init(std.testing.allocator);
-    defer s.images.deinit(std.testing.allocator);
-    defer s.freeAllNoGL();
-    const px = @as([(4 * 4 * 4)]u8, @splat(0)); // 64 bytes per image
-    s.budget_bytes = 64 * 3; // room for exactly three live images
-    var i: u32 = 0;
-    while (i < 10) : (i += 1) {
-        try s.addFull(.{ .rgba = &px, .width = 4, .height = 4, .row = 0, .col = 0, .image_id = i + 1 });
+    defer s.deinit();
+    const px: [4 * 4 * 4]u8 = @splat(0);
+    s.budget_bytes = px.len * 3; // room for exactly three live images
+    for (0..10) |i| {
+        try s.addFull(.{ .rgba = &px, .width = 4, .height = 4, .row = 0, .col = 0, .image_id = @intCast(i + 1) });
     }
-    // Retained pixel memory never exceeds the budget.
-    try std.testing.expect(s.live_bytes <= s.budget_bytes);
-    try std.testing.expectEqual(@as(usize, 64 * 3), s.live_bytes);
-    // The three newest survive (still hold pixels); the rest were evicted.
-    var live: usize = 0;
-    for (s.images.items) |*img| {
-        if (img.pending != null) live += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 3), live);
-    // The most recent image kept its pixels; the oldest lost them.
-    try std.testing.expect(s.images.items[s.images.items.len - 1].pending != null);
-    try std.testing.expect(s.images.items[0].pending == null);
+    try std.testing.expectEqual(px.len * 3, s.live_bytes);
+    // The three newest still hold pixels; the rest were evicted.
+    const evicted = s.count() - 3;
+    for (s.images.items, 0..) |img, i| try std.testing.expectEqual(i >= evicted, img.pending != null);
     try std.testing.expect(s.images.items[0].deleting);
 }
 
 test "replacePending stays under the budget when a frame grows" {
     var s = Store.init(std.testing.allocator);
-    defer s.images.deinit(std.testing.allocator);
-    defer s.freeAllNoGL();
-    const px = @as([(4 * 4 * 4)]u8, @splat(0)); // 64 bytes per placement
-    s.budget_bytes = 64 * 2; // room for two of the three placements
-    var p: u32 = 1;
-    while (p <= 3) : (p += 1) {
-        try s.addFull(.{
-            .rgba = &px,
-            .width = 4,
-            .height = 4,
-            .row = 0,
-            .col = 0,
-            .image_id = 9,
-            .placement_id = p,
-        });
-    }
+    defer s.deinit();
+    const px: [4 * 4 * 4]u8 = @splat(0);
+    s.budget_bytes = px.len * 2; // room for two of the three placements
+    for (1..4) |placement| try s.addWithPlacement(&px, 4, 4, 0, 0, 9, @intCast(placement), 0);
     try std.testing.expect(s.live_bytes <= s.budget_bytes);
     // An animation frame refills every placement of image 9. The one
     // the budget evicted must not silently buy its bytes back.
-    const frame = @as([(4 * 4 * 4)]u8, @splat(0xAB));
+    const frame: [px.len]u8 = @splat(0xAB);
     try s.replacePending(9, &frame, 1);
-    try std.testing.expect(s.live_bytes <= s.budget_bytes);
-    try std.testing.expectEqual(@as(usize, 64 * 2), s.live_bytes);
+    try std.testing.expectEqual(px.len * 2, s.live_bytes);
 }
 
 test "budget = 0 means unlimited (no eviction)" {
     var s = Store.init(std.testing.allocator);
-    defer s.images.deinit(std.testing.allocator);
-    defer s.freeAllNoGL();
-    const px = @as([16]u8, @splat(0));
-    var i: u32 = 0;
-    while (i < 50) : (i += 1) try s.addWithId(&px, 2, 2, 0, 0, i + 1);
-    for (s.images.items) |*img| try std.testing.expect(img.pending != null);
-    try std.testing.expectEqual(@as(usize, 50 * 16), s.live_bytes);
+    defer s.deinit();
+    const px: [16]u8 = @splat(0);
+    for (1..51) |id| try s.addWithId(&px, 2, 2, 0, 0, @intCast(id));
+    for (s.images.items) |img| try std.testing.expect(img.pending != null);
+    try std.testing.expectEqual(50 * px.len, s.live_bytes);
 }
 
 test "repeated replacements release pixels before any render" {
@@ -1047,98 +959,60 @@ test "repeated replacements release pixels before any render" {
 test "delete and replay without renders does not retain deleted pixels" {
     var s = Store.init(std.testing.allocator);
     defer s.deinit();
-    const px = @as([16]u8, @splat(0));
+    const px: [16]u8 = @splat(0);
     s.budget_bytes = px.len;
     for (0..128) |i| {
         try s.addWithPlacement(&px, 2, 2, 0, 0, 1, 7, 0);
-        try std.testing.expectEqual(@as(usize, 1), s.count());
+        try std.testing.expectEqual(1, s.count());
         try std.testing.expectEqual(px.len, s.live_bytes);
-        switch (i % 3) {
-            0 => s.markAllForDelete(),
-            1 => s.markByIdForDelete(1),
-            else => s.markByPlacementForDelete(1, 7),
-        }
-        try std.testing.expectEqual(@as(usize, 0), s.live_bytes);
+        if (i % 2 == 0) s.markAllForDelete() else s.markByIdForDelete(1);
+        try std.testing.expectEqual(0, s.live_bytes);
         try s.replacePending(1, &px, @intCast(i + 1));
-        try std.testing.expectEqual(@as(usize, 0), s.live_bytes);
+        try std.testing.expectEqual(0, s.live_bytes);
     }
     s.flushDeletesNoGL();
-    try std.testing.expectEqual(@as(usize, 0), s.count());
+    try std.testing.expectEqual(0, s.count());
 }
 
 test "positional deletes use terminal rows after scrolling without a render" {
-    var pool = try @import("style_pool.zig").Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(std.testing.allocator, &pool, 8, 4);
-    defer screen.deinit();
-    var s = Store.init(std.testing.allocator);
-    defer s.deinit();
-    const px = @as([16]u8, @splat(0));
-    const anchor = screen.active[2].id;
-    screen.row = screen.rows - 1;
-    screen.lineFeed();
+    const h = try Harness.open(8, 4);
+    defer h.close();
+    const screen = h.screen;
+    const image: Store.AddOpts = .{ .rgba = &@as([16]u8, @splat(0)), .width = 2, .height = 2, .row = 2, .col = 1, .image_id = 1, .anchor_id = screen.active[2].id, .z_index = 3 };
+    h.feed("\x1b[4H\n");
     screen.view_offset = 1;
     for ("cCpPqQxXyY") |what| {
-        s.freeAllNoGL();
-        try s.addFull(.{
-            .rgba = &px,
-            .width = 2,
-            .height = 2,
-            .row = 2,
-            .col = 1,
-            .image_id = 1,
-            .anchor_id = anchor,
-            .z_index = 3,
-        });
         // The old render coordinate is 2; the application sees row 1.
-        s.images.items[0].draw_row = 2;
-        if (what != 'x' and what != 'X') {
-            s.markSelectedForDelete(.{ .what = what, .x = 1, .y = 2, .z = 3 }, screen);
-            try std.testing.expect(!s.images.items[0].deleting);
-        }
-        s.markSelectedForDelete(.{ .what = what, .x = 1, .y = 1, .z = 3 }, screen);
-        try std.testing.expect(s.images.items[0].deleting);
-        try std.testing.expectEqual(@as(usize, 0), s.live_bytes);
+        if (what != 'x' and what != 'X') try expectDeletes(screen, image, .{ .what = what, .x = 1, .y = 2, .z = 3 }, false);
+        try expectDeletes(screen, image, .{ .what = what, .x = 1, .y = 1, .z = 3 }, true);
     }
 
-    s.freeAllNoGL();
-    try s.addFull(.{
-        .rgba = &px,
-        .width = 2,
-        .height = 2,
-        .row = 2,
-        .col = 1,
-        .image_id = 1,
-        .anchor_id = anchor,
-        .cells_high = 2,
-    });
-    screen.lineFeed();
-    screen.lineFeed(); // Anchor is now at -1; its second row covers row 0.
+    var tall = image;
+    tall.cells_high = 2;
+    h.feed("\n\n"); // Anchor is now at -1; its second row covers row 0.
     screen.view_offset = 3;
-    s.markSelectedForDelete(.{ .what = 'p', .x = 1, .y = 1 }, screen);
-    try std.testing.expect(!s.images.items[0].deleting);
-    s.markSelectedForDelete(.{ .what = 'p', .x = 1, .y = 0 }, screen);
-    try std.testing.expect(s.images.items[0].deleting);
+    try expectDeletes(screen, tall, .{ .what = 'p', .x = 1, .y = 1 }, false);
+    try expectDeletes(screen, tall, .{ .what = 'p', .x = 1, .y = 0 }, true);
 
-    s.freeAllNoGL();
-    try s.addWithId(&px, 2, 2, 2, 1, 2); // Unanchored placements stay pinned.
-    s.markSelectedForDelete(.{ .what = 'y', .y = 2 }, screen);
-    try std.testing.expect(s.images.items[0].deleting);
+    var pinned = image;
+    pinned.anchor_id = 0; // Unanchored placements stay pinned.
+    try expectDeletes(screen, pinned, .{ .what = 'y', .y = 2 }, true);
 
-    s.freeAllNoGL();
-    try s.addFull(.{
-        .rgba = &px,
-        .width = 2,
-        .height = 2,
-        .row = 0,
-        .col = 0,
-        .image_id = 3,
-        .anchor_id = std.math.maxInt(u64),
-    });
-    s.markSelectedForDelete(.{ .what = 'p' }, screen);
-    try std.testing.expect(!s.images.items[0].deleting);
-    s.markSelectedForDelete(.{ .what = 'i', .image_id = 3 }, screen);
-    try std.testing.expect(s.images.items[0].deleting);
+    var gone = image;
+    gone.anchor_id = std.math.maxInt(u64);
+    try expectDeletes(screen, gone, .{ .what = 'p' }, false);
+    try expectDeletes(screen, gone, .{ .what = 'i', .image_id = 1 }, true);
+}
+
+/// Whether this delete takes the image, alone in a store and last drawn at its first row.
+fn expectDeletes(screen: *Screen, image: Store.AddOpts, delete: Screen.ImageDeleteEvent, taken: bool) !void {
+    var s = Store.init(std.testing.allocator);
+    defer s.deinit();
+    try s.addFull(image);
+    s.images.items[0].draw_row = image.row;
+    s.markSelectedForDelete(delete, screen);
+    try std.testing.expectEqual(taken, s.images.items[0].deleting);
+    try std.testing.expectEqual(if (taken) 0 else image.rgba.len, s.live_bytes);
 }
 
 test "unuploaded replacements reclaim tombstones while preserving uploaded handles" {
@@ -1165,10 +1039,9 @@ test "unuploaded replacements reclaim tombstones while preserving uploaded handl
 }
 
 test "positional deletion batches missing anchors over deep history without renders or allocation" {
-    var pool = try @import("style_pool.zig").Pool.init(std.testing.allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(std.testing.allocator, &pool, 2, 3);
-    defer screen.deinit();
+    const h = try Harness.open(2, 3);
+    defer h.close();
+    const screen = h.screen;
     try screen.setScrollbackCapacity(70000);
     screen.row = 2;
     for (0..70000) |_| screen.lineFeed();
