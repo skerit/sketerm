@@ -135,6 +135,7 @@ fn start(comptime suite: Suite, part: usize, argv: []const [*:0]const u8) ?Runni
         if (fd > 2) _ = c.close(fd);
         const only = std.fmt.bufPrintSentinel(&buf, suite.env ++ "_{s}_ONLY", .{suite.parts[part]}, 0) catch c._exit(126);
         _ = c.setenv(only.ptr, "1", 1);
+        _ = c.setenv("SKETERM_SMOKE_PART", suite.parts[part].ptr, 1); // for dist/coverage.c
         _ = c.signal(c.SIGINT, null);
         _ = c.signal(c.SIGTERM, null);
         // The process's own argv: a null follows the last one.

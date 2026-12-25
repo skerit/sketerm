@@ -77,6 +77,19 @@ GUI system-package resolution is attached to reachable compile/TranslateC steps,
 
 `-Dtest-filter=TEXT` builds only the unit tests with TEXT in their name, `FILE.test.NAME` with dots for slashes: `zig build test -Dtest-filter=grid.screen` for one file, in seconds instead of minutes (the old-daemon check of `test-skew` is left out then).
 
+### Coverage: which lines the tests run
+
+`zig build coverage` (Linux x86-64 only) runs the unit tests and the window rig as they are, with a library in them that marks every line at its first run, and prints a table per folder with the largest files and functions nothing runs. It takes no special build and hardly more time than the tests themselves, and says below its tables what it leaves out. `dist/coverage.py` and `dist/coverage.c` are all of it; the output is in `zig-out/coverage/`.
+
+```bash
+zig build coverage -Dcoverage=unit         # the unit tests alone (with -Dtest-filter: one file's)
+zig build coverage -Dcoverage=FILES,QUAKE  # parts of smoke-e2e
+zig build coverage -Dcoverage=tests        # tests.txt: each unit test's time, lines, and lines no other runs
+python3 dist/coverage.py lost BEFORE.txt zig-out/coverage/lines.txt  # BEFORE: a copy of lines.txt from before the tests changed
+```
+
+A line that ran is not a line that was checked. Before a test goes, put the fault it was for into the code and see another test fail.
+
 ### The `glib` build option
 
 `build.zig` defines a bool `build_options.glib`. GUI targets get `true`; `sketerm-mux` and `smoke-mux` get `false` plus the lean `configureCoreDeps` dependency set (libc only). It gates GLib-only code inside modules BOTH dependency sets compile; today that is `ui/panel/assets.zig`'s GObject refcounting. `src/pty.zig` is GLib-free (only daemons own PTYs): the per-Pty write queue (`WRITE_QUEUE_CAP`, 1 MiB) is drained by `flushQueue` when the daemon's poll loop sees POLLOUT on the session entry (`Daemon.tick` -> `flushSessionInput`). `writeAll` never blocks or spins; the only refusal is the cap, reported through `WriteResult.first_drop` / `Flush.drained` so the daemon logs it (a spin-then-drop fallback silently truncated pastes into a slow child once). Anything imported by the mux side (`src/mux/*`, parser, grid) must stay free of GTK/GLib references.

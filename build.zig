@@ -1150,6 +1150,8 @@ pub fn build(b: *std.Build) void {
     if (test_filter.len == 0) test_step.dependOn(&skew.step);
     test_step.dependOn(&run_tests.step);
 
+    addCoverage(b, tests, smoke_e2e, dev_bins);
+
     const atomicwrite_tests_mod = b.createModule(.{
         .root_source_file = b.path("src/util/atomicwrite.zig"),
         .target = target,
@@ -1277,6 +1279,45 @@ const DevBins = struct {
 /// config as a peer hub.
 fn unitTestDaemon(run: *std.Build.Step.Run, d: DevBins) void {
     run.step.dependOn(d.mux);
+}
+
+/// `zig build coverage`: dist/coverage.py runs the unit tests and the window
+/// rig as they are, with a library in them that marks the lines they reach.
+fn addCoverage(b: *std.Build, unit: *std.Build.Step.Compile, rig: *std.Build.Step.Compile, d: DevBins) void {
+    const step = b.step("coverage", "Which lines the unit tests and the window rig run (Linux x86-64; see -Dcoverage)");
+    const choice = b.option([]const u8, "coverage", "What `coverage` runs: unit, tests (unit, with each test's own lines), or parts of smoke-e2e like FILES,QUAKE (default: unit and every part)") orelse "";
+    const host = b.graph.host.result;
+    if (host.os.tag != .linux or host.cpu.arch != .x86_64) {
+        step.dependOn(&b.addFail("coverage works on Linux x86-64 only").step);
+        return;
+    }
+    const lib_mod = b.createModule(.{ .target = b.graph.host, .optimize = Optimize.ReleaseFast, .link_libc = true });
+    lib_mod.addCSourceFile(.{ .file = b.path("dist/coverage.c") });
+    const lib = b.addLibrary(.{ .name = "coverage", .linkage = .dynamic, .root_module = lib_mod });
+
+    const run = b.addSystemCommand(&.{"python3"});
+    run.addFileArg(b.path("dist/coverage.py"));
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    run.addArg("--lib");
+    run.addArtifactArg(lib);
+    run.addArg("--src");
+    run.addDirectoryArg(b.path("src"));
+    const each_test = std.mem.eql(u8, choice, "tests");
+    const only_unit = each_test or std.mem.eql(u8, choice, "unit");
+    if (only_unit or choice.len == 0) {
+        unitTestDaemon(run, d);
+        run.addArg("--unit");
+        run.addArtifactArg(unit);
+    }
+    if (each_test) run.addArg("--each-test");
+    if (!only_unit) {
+        run.addArg("--rig");
+        run.addArtifactArg(rig);
+        d.drive(run, &.{ d.gui, d.mux });
+        run.addArgs(&.{ "--parts", choice });
+    }
+    step.dependOn(&run.step);
 }
 
 /// The commit and commit date dev-profile artifacts carry instead of git's.
