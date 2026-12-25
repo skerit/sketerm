@@ -4506,6 +4506,7 @@ fn onWindowDestroyed(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
             self.ipc_path = null;
         }
     } else {
+        @import("secondstart.zig").beginClose();
         const app = c.g_application_get_default();
         if (app != null) c.g_application_quit(@ptrCast(@alignCast(app)));
         return;

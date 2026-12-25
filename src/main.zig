@@ -28,6 +28,7 @@ const VERSION = @import("version.zig").string;
 const files_entry = @import("filebrowser/entry.zig");
 const editor_app = @import("editor_app.zig");
 const web_app = @import("web_app.zig");
+const secondstart = @import("ui/secondstart.zig");
 
 const App = struct {
     const Mode = enum { terminal, files, viewer, editor, web };
@@ -770,9 +771,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .web => web_app.APP_NAME,
     });
 
-    const app = c.adw_application_new(app_id, c.G_APPLICATION_HANDLES_COMMAND_LINE);
-    defer c.g_object_unref(app);
+    const status = secondstart.run(app_id, &makeApp, argc, c_argv);
+    @import("ui/browser/ops.zig").shutdownClipboard();
+    @import("ui/webext.zig").resetRegistry();
+    @import("ui/webface.zig").releaseAtExit(allocator);
+    @import("ui/panelhost.zig").releaseAtExit(allocator);
+    return @intCast(status & 0xff);
+}
 
+fn makeApp(app_id: [*:0]const u8, flags: c.GApplicationFlags) *c.GApplication {
+    const app = c.adw_application_new(app_id, flags);
+    _ = c.g_signal_connect_data(app, "startup", @ptrCast(&onStartup), null, null, c.G_CONNECT_DEFAULT);
     _ = c.g_signal_connect_data(
         app,
         "command-line",
@@ -812,7 +821,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     );
     c.g_action_map_add_action(@ptrCast(app), @ptrCast(toggle_action));
     c.g_object_unref(toggle_action);
+    return @ptrCast(app);
+}
 
+/// Only in the program that opens the windows: one that waits for another
+/// runs no main loop, and a signal has to end it.
+fn onStartup(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
     // Graceful shutdown on SIGTERM / SIGHUP / SIGINT — these
     // call g_application_quit which fires our "shutdown" signal,
     // letting saveLayoutQuietly run before exit.
@@ -823,13 +837,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // from a script after editing config.conf. Same effect as the
     // reload_config keybind but from outside the app.
     _ = c.g_unix_signal_add(c.SIGUSR1, onSignalReloadConfig, null);
-
-    const status = c.g_application_run(@ptrCast(app), argc, c_argv);
-    @import("ui/browser/ops.zig").shutdownClipboard();
-    @import("ui/webext.zig").resetRegistry();
-    @import("ui/webface.zig").releaseAtExit(allocator);
-    @import("ui/panelhost.zig").releaseAtExit(allocator);
-    return @intCast(status & 0xff);
 }
 
 /// Parse argv as a `sketerm files ...` invocation, or null when it is
@@ -908,6 +915,7 @@ fn viewerRequest(allocator: std.mem.Allocator, argv: []const [*:0]const u8) bool
 
 fn onSignalQuit(user: ?*anyopaque) callconv(.c) c.gboolean {
     const app: *c.GApplication = @ptrCast(@alignCast(user.?));
+    secondstart.beginClose();
     c.g_application_quit(app);
     return 0; // remove source
 }
@@ -932,10 +940,8 @@ fn onSignalReloadConfig(_: ?*anyopaque) callconv(.c) c.gboolean {
 fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _: ?*anyopaque) callconv(.c) c_int {
     // Its last window is gone and the main loop ends with this turn: a
     // window opened now would hang on the dead one.
-    if (Window.primary) |primary| if (primary.destroying) {
-        c.g_application_command_line_printerr_literal(cmdline, "sketerm: it was just closing, start it again\n");
-        return 1;
-    };
+    if (secondstart.isClosing()) return secondstart.CLOSING;
+    if (Window.primary) |primary| if (primary.destroying) return secondstart.CLOSING;
     var argc: c_int = 0;
     const argv_raw = c.g_application_command_line_get_arguments(cmdline, &argc);
     defer c.g_strfreev(argv_raw);
@@ -1330,6 +1336,8 @@ fn takeViewerBatch() viewer.Batch {
 }
 
 fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
+    secondstart.beginClose();
+    secondstart.holdForTest();
     if (g_app.viewer_batch) |*batch| batch.deinit();
     g_app.viewer_batch = null;
     freePlaySpecs();

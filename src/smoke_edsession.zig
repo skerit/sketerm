@@ -652,6 +652,49 @@ fn twoPrograms(first: u32) !void {
     try end(0, last, .close);
 }
 
+/// A start that arrives while the program is closing opens its file all the same, in the folder it was given; and
+/// when closing never ends, it does not wait for that.
+fn whileClosing(slow_ms: [:0]const u8, first_ends: bool) !void {
+    if (c.getenv("DBUS_SESSION_BUS_ADDRESS") == null) return say("no session bus: a start while closing is not checked", .{});
+    _ = c.setenv("SKETERM_TEST_SLOW_CLOSE_MS", slow_ms.ptr, 1);
+    _ = try start(0, &.{});
+    _ = unsetEnv("SKETERM_TEST_SLOW_CLOSE_MS");
+    const first = children[0];
+    _ = c.kill(first, c.SIGTERM);
+    pumpFor(400);
+    var newest: u32 = 0;
+    for (drive.?.windows.items) |w| newest = @max(newest, w.id);
+    const t0 = clock.nowMs();
+    const pid = c.fork();
+    if (pid < 0) return wrong("fork", .{});
+    if (pid == 0) {
+        platform.dieWithParent();
+        asClient(first);
+        if (c.chdir(g_notes.ptr) != 0) c._exit(126);
+        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "editor", "note-07.md", null };
+        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
+        c._exit(127);
+    }
+    children[1] = pid;
+    var status: c_int = 0;
+    while (clock.nowMs() - t0 < STEP_MS) {
+        pumpFor(100);
+        if (c.waitpid(pid, &status, c.WNOHANG) == pid) {
+            children[1] = 0;
+            return wrong("a start while closing ended (status {x}), and its file is lost", .{@as(c_uint, @bitCast(status))});
+        }
+        const win = for (drive.?.windows.items) |w| {
+            if (!w.popup and w.id > newest and w.w > 0) if (w.title) |title| if (std.mem.indexOf(u8, title, "note-07.md") != null) break w.id;
+        } else continue;
+        const gone = c.waitpid(first, &status, c.WNOHANG) == first;
+        if (gone) children[0] = 0;
+        if (gone != first_ends) return wrong("the first program {s}", .{if (gone) "ended" else "is still there"});
+        say("a start while closing for {s} ms opened its file after {d} ms", .{ slow_ms, clock.nowMs() - t0 });
+        return end(1, win, .close);
+    }
+    return wrong("a start while closing opened nothing", .{});
+}
+
 fn run() !void {
     const f = try fill();
     defer f.state.deinit();
@@ -665,6 +708,8 @@ fn run() !void {
     win = try inBoth(win);
     try windowBeside(win);
     try twoPrograms(win);
+    try whileClosing("1500", true);
+    try whileClosing("60000", false);
 }
 
 // ── the rig ───────────────────────────────────────────────────────
