@@ -618,6 +618,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     _ = c.setenv("XDG_CONFIG_HOME", rt.ptr, 1);
     _ = c.setenv("XDG_STATE_HOME", rt.ptr, 1);
     _ = c.setenv("XDG_CACHE_HOME", rt.ptr, 1);
+    @import("smoke/shadercache.zig").share();
     _ = c.setenv("XDG_DATA_HOME", rt.ptr, 1);
     _ = unsetEnv("SKETERM_SOCKET");
     // A GLib critical ends the window it happens in, whichever this run

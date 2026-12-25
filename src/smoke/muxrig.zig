@@ -91,6 +91,7 @@ pub fn leaveUserHomes(comptime rig: []const u8, sock_path: []const u8) void {
         }
         _ = c.setenv(name, mine.ptr, 1);
     }
+    @import("shadercache.zig").share();
 }
 
 /// Fork the broker serving `sock_path` and wait until it listens. The
