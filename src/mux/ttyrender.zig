@@ -526,6 +526,12 @@ fn feed(screen: *Screen, bytes: []const u8) void {
     parser.advance(bytes, feedEmit, @ptrCast(&ctx));
 }
 
+fn expectSent(bytes: []const u8, part: []const u8) !void {
+    if (std.mem.indexOf(u8, bytes, part) != null) return;
+    std.debug.print("no {f} in {f}\n", .{ std.zig.fmtString(part), std.zig.fmtString(bytes) });
+    return error.NotSent;
+}
+
 const Rig = struct {
     pool: Pool,
     host_pool: Pool,
@@ -534,8 +540,8 @@ const Rig = struct {
     renderer: Renderer,
     out: std.ArrayList(u8) = .empty,
 
-    fn init(cols: u16, rows: u16) !Rig {
-        var rig: Rig = undefined;
+    fn init(cols: u16, rows: u16) !*Rig {
+        const rig = try testing.allocator.create(Rig);
         rig.pool = try Pool.init(testing.allocator);
         rig.host_pool = try Pool.init(testing.allocator);
         rig.screen = try Screen.init(testing.allocator, &rig.pool, cols, rows);
@@ -546,12 +552,6 @@ const Rig = struct {
         return rig;
     }
 
-    fn fix(self: *Rig) void {
-        // The pools moved with the struct: re-point the screens.
-        self.screen.pool = &self.pool;
-        self.host.pool = &self.host_pool;
-    }
-
     fn deinit(self: *Rig) void {
         self.out.deinit(testing.allocator);
         self.renderer.deinit();
@@ -559,30 +559,45 @@ const Rig = struct {
         self.screen.deinit();
         self.host_pool.deinit();
         self.pool.deinit();
+        testing.allocator.destroy(self);
     }
 
     /// Render, replay the bytes into the host screen, return the bytes.
     fn frame(self: *Rig) ![]const u8 {
+        return self.frameOf(self.screen);
+    }
+
+    fn frameOf(self: *Rig, screen: *Screen) ![]const u8 {
         self.out.clearRetainingCapacity();
-        try self.renderer.render(&self.out, self.screen);
+        try self.renderer.render(&self.out, screen);
         feed(self.host, self.out.items);
         return self.out.items;
+    }
+
+    fn leave(self: *Rig) ![]const u8 {
+        self.out.clearRetainingCapacity();
+        try self.renderer.leave(&self.out);
+        feed(self.host, self.out.items);
+        return self.out.items;
+    }
+
+    fn expectHostText(self: *Rig, want: []const u8) !void {
+        const got = try self.host.extractScreen(testing.allocator);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(want, got);
     }
 
     fn expectHostMatches(self: *Rig) !void {
         const want = try self.screen.extractScreen(testing.allocator);
         defer testing.allocator.free(want);
-        const got = try self.host.extractScreen(testing.allocator);
-        defer testing.allocator.free(got);
-        try testing.expectEqualStrings(want, got);
+        try self.expectHostText(want);
         try testing.expectEqual(self.screen.row, self.host.row);
         try testing.expectEqual(self.screen.col, self.host.col);
     }
 };
 
 test "ttyrender: first frame paints everything, host grid matches the mirror" {
-    var rig = try Rig.init(20, 4);
-    rig.fix();
+    const rig = try Rig.init(20, 4);
     defer rig.deinit();
     feed(rig.screen, "hello \x1b[1;31mred\x1b[0m world\r\nline two");
     _ = try rig.frame();
@@ -595,8 +610,7 @@ test "ttyrender: first frame paints everything, host grid matches the mirror" {
 }
 
 test "ttyrender: unchanged frame writes no cells, a changed cell writes only itself" {
-    var rig = try Rig.init(20, 4);
-    rig.fix();
+    const rig = try Rig.init(20, 4);
     defer rig.deinit();
     feed(rig.screen, "abcdef");
     _ = try rig.frame();
@@ -607,19 +621,18 @@ test "ttyrender: unchanged frame writes no cells, a changed cell writes only its
 
     feed(rig.screen, "\x1b[1;3HX");
     const diff = try rig.frame();
-    try testing.expect(std.mem.indexOf(u8, diff, "X") != null);
+    try expectSent(diff, "X");
     try testing.expect(std.mem.indexOf(u8, diff, "abcdef") == null);
     try rig.expectHostMatches();
 }
 
 test "ttyrender: wide glyphs, truecolor and hyperlinks round-trip" {
-    var rig = try Rig.init(20, 3);
-    rig.fix();
+    const rig = try Rig.init(20, 3);
     defer rig.deinit();
     feed(rig.screen, "\x1b[38;2;10;20;30m\xe4\xb8\xad\xe6\x96\x87\x1b[0m \x1b]8;;https://x.y/\x1b\\link\x1b]8;;\x1b\\ end");
     const bytes = try rig.frame();
-    try testing.expect(std.mem.indexOf(u8, bytes, "38;2;10;20;30") != null);
-    try testing.expect(std.mem.indexOf(u8, bytes, "\x1b]8;;https://x.y/\x1b\\") != null);
+    try expectSent(bytes, "38;2;10;20;30");
+    try expectSent(bytes, "\x1b]8;;https://x.y/\x1b\\");
     try rig.expectHostMatches();
     try testing.expect(cell_mod.flagsFromU8(rig.host.cellAt(0, 0).flags).is_wide_left);
     try testing.expect(cell_mod.flagsFromU8(rig.host.cellAt(0, 1).flags).is_wide_cont);
@@ -629,8 +642,7 @@ test "ttyrender: wide glyphs, truecolor and hyperlinks round-trip" {
 }
 
 test "ttyrender: a link id that names a new target reaches the host" {
-    var rig = try Rig.init(10, 2);
-    rig.fix();
+    const rig = try Rig.init(10, 2);
     defer rig.deinit();
     feed(rig.screen, "\x1b[H\x1b]8;;https://t/first\x1b\\x\x1b]8;;\x1b\\");
     _ = try rig.frame();
@@ -649,16 +661,15 @@ test "ttyrender: a link id that names a new target reaches the host" {
 }
 
 test "ttyrender: session modes are mirrored to the host and reset on leave" {
-    var rig = try Rig.init(10, 2);
-    rig.fix();
+    const rig = try Rig.init(10, 2);
     defer rig.deinit();
     feed(rig.screen, "\x1b[?1h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[5 q");
     const bytes = try rig.frame();
-    try testing.expect(std.mem.indexOf(u8, bytes, "\x1b[?1h") != null);
-    try testing.expect(std.mem.indexOf(u8, bytes, "\x1b[?1002h") != null);
-    try testing.expect(std.mem.indexOf(u8, bytes, "\x1b[?1006h") != null);
-    try testing.expect(std.mem.indexOf(u8, bytes, "\x1b[?2004h") != null);
-    try testing.expect(std.mem.indexOf(u8, bytes, "\x1b[5 q") != null);
+    try expectSent(bytes, "\x1b[?1h");
+    try expectSent(bytes, "\x1b[?1002h");
+    try expectSent(bytes, "\x1b[?1006h");
+    try expectSent(bytes, "\x1b[?2004h");
+    try expectSent(bytes, "\x1b[5 q");
     try testing.expect(rig.host.app_cursor_keys);
     try testing.expectEqual(@as(u16, 1002), rig.host.mouse_mode);
     try testing.expect(rig.host.bracketed_paste);
@@ -667,25 +678,22 @@ test "ttyrender: session modes are mirrored to the host and reset on leave" {
     const again = try rig.frame();
     try testing.expect(std.mem.indexOf(u8, again, "?1002h") == null);
 
-    rig.out.clearRetainingCapacity();
-    try rig.renderer.leave(&rig.out);
-    feed(rig.host, rig.out.items);
+    _ = try rig.leave();
     try testing.expect(!rig.host.app_cursor_keys);
     try testing.expectEqual(@as(u16, 0), rig.host.mouse_mode);
     try testing.expect(!rig.host.bracketed_paste);
-    try testing.expect(std.mem.indexOf(u8, rig.out.items, "\x1b[?1049l") != null);
+    try expectSent(rig.out.items, "\x1b[?1049l");
 }
 
 test "ttyrender: scrolled-back view shows scrollback rows and hides the cursor" {
-    var rig = try Rig.init(30, 3);
-    rig.fix();
+    const rig = try Rig.init(30, 3);
     defer rig.deinit();
     feed(rig.screen, "one\r\ntwo\r\nthree\r\nfour\r\nfive");
     try testing.expectEqual(@as(u32, 2), rig.screen.scrollbackCount());
     rig.renderer.view_offset = 2;
     const bytes = try rig.frame();
-    try testing.expect(std.mem.indexOf(u8, bytes, "one") != null);
-    try testing.expect(std.mem.indexOf(u8, bytes, "scrollback 2/2") != null);
+    try expectSent(bytes, "one");
+    try expectSent(bytes, "scrollback 2/2");
     try testing.expect(std.mem.indexOf(u8, bytes, "\x1b[?25h") == null);
     // The host's first row is the oldest scrollback line.
     const text = try rig.host.extractScreen(testing.allocator);
@@ -698,8 +706,7 @@ test "ttyrender: scrolled-back view shows scrollback rows and hides the cursor" 
 }
 
 test "ttyrender: a wider mirror than the host is clipped, a narrower one padded" {
-    var rig = try Rig.init(10, 2);
-    rig.fix();
+    const rig = try Rig.init(10, 2);
     defer rig.deinit();
     // Mirror is 20 wide, host 10.
     var pool = try Pool.init(testing.allocator);
@@ -707,34 +714,24 @@ test "ttyrender: a wider mirror than the host is clipped, a narrower one padded"
     const wide = try Screen.init(testing.allocator, &pool, 20, 2);
     defer wide.deinit();
     feed(wide, "0123456789ABCDEFGHIJ");
-    rig.out.clearRetainingCapacity();
-    try rig.renderer.render(&rig.out, wide);
-    feed(rig.host, rig.out.items);
-    const text = try rig.host.extractScreen(testing.allocator);
-    defer testing.allocator.free(text);
-    try testing.expect(std.mem.startsWith(u8, text, "0123456789\n"));
-    try testing.expect(std.mem.indexOf(u8, text, "A") == null);
+    _ = try rig.frameOf(wide);
+    try rig.expectHostText("0123456789\n\n");
 
     // Narrower mirror: no crash, remaining host cells blank.
     const narrow = try Screen.init(testing.allocator, &pool, 4, 1);
     defer narrow.deinit();
     feed(narrow, "ab");
     try rig.renderer.resize(10, 2);
-    rig.out.clearRetainingCapacity();
-    try rig.renderer.render(&rig.out, narrow);
-    feed(rig.host, rig.out.items);
-    const text2 = try rig.host.extractScreen(testing.allocator);
-    defer testing.allocator.free(text2);
-    try testing.expect(std.mem.startsWith(u8, text2, "ab\n"));
+    _ = try rig.frameOf(narrow);
+    try rig.expectHostText("ab\n\n");
 }
 
 test "ttyrender: title and bell are forwarded once per change" {
-    var rig = try Rig.init(10, 2);
-    rig.fix();
+    const rig = try Rig.init(10, 2);
     defer rig.deinit();
     feed(rig.screen, "\x1b]0;my title\x1b\\x\x07");
     const first = try rig.frame();
-    try testing.expect(std.mem.indexOf(u8, first, "\x1b]0;my title\x1b\\") != null);
+    try expectSent(first, "\x1b]0;my title\x1b\\");
     // The bell that predates the attach is adopted silently.
     try testing.expect(std.mem.indexOfScalar(u8, first, 0x07) == null);
     // A later bell (a distinct timestamp; the clock may be coarse).
@@ -745,27 +742,21 @@ test "ttyrender: title and bell are forwarded once per change" {
 }
 
 test "ttyrender: a wide glyph clipped at the host's right edge becomes a blank, not a stray half" {
-    var rig = try Rig.init(5, 1);
-    rig.fix();
+    const rig = try Rig.init(5, 1);
     defer rig.deinit();
     var pool = try Pool.init(testing.allocator);
     defer pool.deinit();
     const wide = try Screen.init(testing.allocator, &pool, 6, 1);
     defer wide.deinit();
     feed(wide, "abcd\xe4\xb8\xad");
-    rig.out.clearRetainingCapacity();
-    try rig.renderer.render(&rig.out, wide);
-    feed(rig.host, rig.out.items);
-    const text = try rig.host.extractScreen(testing.allocator);
-    defer testing.allocator.free(text);
-    try testing.expectEqualStrings("abcd\n", text);
+    _ = try rig.frameOf(wide);
+    try rig.expectHostText("abcd\n");
     // The host never received the wide glyph.
     try testing.expect(std.mem.indexOf(u8, rig.out.items, "\xe4\xb8\xad") == null);
 }
 
 test "ttyrender: a mirror taller than the host keeps the cursor hidden instead of wrapping it" {
-    var rig = try Rig.init(20, 3);
-    rig.fix();
+    const rig = try Rig.init(20, 3);
     defer rig.deinit();
     var pool = try Pool.init(testing.allocator);
     defer pool.deinit();
@@ -773,17 +764,14 @@ test "ttyrender: a mirror taller than the host keeps the cursor hidden instead o
     defer tall.deinit();
     feed(tall, "\x1b[8;1Hdeep");
     try testing.expectEqual(@as(u16, 7), tall.row);
-    rig.out.clearRetainingCapacity();
-    try rig.renderer.render(&rig.out, tall);
-    feed(rig.host, rig.out.items);
+    _ = try rig.frameOf(tall);
     try testing.expect(std.mem.indexOf(u8, rig.out.items, "\x1b[?25h") == null);
     try testing.expect(std.mem.indexOf(u8, rig.out.items, "deep") == null);
     try testing.expect(rig.host.row < 3);
 }
 
 test "ttyrender: pending-wrap cursor lands on the last column" {
-    var rig = try Rig.init(4, 2);
-    rig.fix();
+    const rig = try Rig.init(4, 2);
     defer rig.deinit();
     feed(rig.screen, "abcd");
     try testing.expect(rig.screen.pending_wrap);
@@ -793,8 +781,7 @@ test "ttyrender: pending-wrap cursor lands on the last column" {
 }
 
 test "ttyrender: a host narrower than the scroll indicator still renders" {
-    var rig = try Rig.init(8, 2);
-    rig.fix();
+    const rig = try Rig.init(8, 2);
     defer rig.deinit();
     feed(rig.screen, "a\r\nb\r\nc");
     rig.renderer.view_offset = 1;
@@ -807,26 +794,22 @@ test "ttyrender: a host narrower than the scroll indicator still renders" {
 }
 
 test "ttyrender: reverse video, curly underline and underline colour round-trip" {
-    var rig = try Rig.init(12, 2);
-    rig.fix();
+    const rig = try Rig.init(12, 2);
     defer rig.deinit();
     feed(rig.screen, "\x1b[?5h\x1b[4:3;58;2;1;2;3mwavy\x1b[0m");
     const bytes = try rig.frame();
-    try testing.expect(std.mem.indexOf(u8, bytes, "\x1b[?5h") != null);
+    try expectSent(bytes, "\x1b[?5h");
     try testing.expect(rig.host.reverse_screen);
     const e = rig.host.pool.get(rig.host.cellAt(0, 0).style_ref);
     try testing.expect(e.attrs.curly_underline);
     try testing.expect(Color.equal(e.underline_color, .{ .rgb = .{ .r = 1, .g = 2, .b = 3 } }));
     try rig.expectHostMatches();
-    rig.out.clearRetainingCapacity();
-    try rig.renderer.leave(&rig.out);
-    feed(rig.host, rig.out.items);
+    _ = try rig.leave();
     try testing.expect(!rig.host.reverse_screen);
 }
 
 test "ttyrender: default colours after palette colours really reset on the host" {
-    var rig = try Rig.init(12, 1);
-    rig.fix();
+    const rig = try Rig.init(12, 1);
     defer rig.deinit();
     feed(rig.screen, "\x1b[31;44mab\x1b[39mcd\x1b[49mef");
     _ = try rig.frame();
@@ -839,8 +822,7 @@ test "ttyrender: default colours after palette colours really reset on the host"
 }
 
 test "ttyrender: a snapshot swap with a different pool repaints by value, not by index" {
-    var rig = try Rig.init(6, 1);
-    rig.fix();
+    const rig = try Rig.init(6, 1);
     defer rig.deinit();
     feed(rig.screen, "\x1b[31mred\x1b[0m");
     _ = try rig.frame();
@@ -852,9 +834,7 @@ test "ttyrender: a snapshot swap with a different pool repaints by value, not by
     defer fresh.deinit();
     feed(fresh, "\x1b[34m\x1b[0m\x1b[31mred\x1b[0m");
     rig.renderer.invalidate();
-    rig.out.clearRetainingCapacity();
-    try rig.renderer.render(&rig.out, fresh);
-    feed(rig.host, rig.out.items);
+    _ = try rig.frameOf(fresh);
     const e = rig.host.pool.get(rig.host.cellAt(0, 0).style_ref);
     try testing.expect(Color.equal(e.fg, .{ .palette = 1 }));
 }
