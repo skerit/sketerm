@@ -268,15 +268,9 @@ pub fn lease(host: ?[]const u8, lessee: *Lessee, opts: DialOptions) State {
     if (host == null) {
         // Local: a unix-socket connect is fast, so it stays synchronous.
         dial_count += 1;
-        link.conn = muxclient.Conn.connectLocalAutostart(alloc) catch return failNow(link, lessee);
-        if (!local_stale_checked) {
-            local_stale_checked = true;
-            if (link.conn.upgradeStaleIdle(alloc, null)) {
-                link.conn.deinit();
-                link.conn = .{ .allocator = alloc, .fd = -1 };
-                link.conn = muxclient.Conn.connectLocalAutostart(alloc) catch return failNow(link, lessee);
-            }
-        }
+        const conn = if (local_stale_checked) muxclient.Conn.connectLocalAutostart(alloc) else muxclient.Conn.connectLocalNewest(alloc);
+        local_stale_checked = true;
+        link.conn = conn catch return failNow(link, lessee);
         link.wire();
         return .ready;
     }
@@ -468,7 +462,12 @@ fn upgradeReconnect(job: *DialJob, conn: muxclient.Conn) ?muxclient.Conn {
     var live = conn;
     if (!live.upgradeStaleIdle(alloc, job.host)) return live;
     live.deinit();
-    return muxclient.Conn.connectRemote(alloc, job.host, job.options()) catch null;
+    // Until the old one has left, a connection can still reach it.
+    for (1..4) |attempt| {
+        _ = c.usleep(@intCast(attempt * 200_000));
+        return muxclient.Conn.connectRemote(alloc, job.host, job.options()) catch continue;
+    }
+    return null;
 }
 
 fn onDialIdle(user: ?*anyopaque) callconv(.c) c.gboolean {

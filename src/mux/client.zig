@@ -608,6 +608,44 @@ pub const Conn = struct {
     /// otherwise: that is the user's live daemon), and the daemon it starts
     /// gets `testDaemonXdg`'s config and state.
     pub fn connectLocalAutostartAt(allocator: std.mem.Allocator, sock_path: ?[]const u8) !Conn {
+        // A daemon that has just agreed to make room for its successor still
+        // takes connections, and hangs up before it says hello.
+        const deadline = nowMs() + LEAVING_MS;
+        while (true) {
+            return autostartOnce(allocator, sock_path) catch |err| {
+                if ((err != error.Disconnected and err != error.WriteFailed) or nowMs() >= deadline) return err;
+                _ = c.usleep(50_000);
+                continue;
+            };
+        }
+    }
+
+    /// How long a daemon that hangs up is taken for one that is leaving.
+    const LEAVING_MS: i64 = 3_000;
+
+    /// The local daemon, of this build when it can be had: one of an older
+    /// build is asked to make room, and the connection is to its successor.
+    pub fn connectLocalNewest(allocator: std.mem.Allocator) !Conn {
+        var conn = try connectLocalAutostart(allocator);
+        if (!conn.upgradeStaleIdle(allocator, null)) return conn;
+        conn.deinit();
+        return connectSuccessor(allocator, null);
+    }
+
+    /// The daemon after one that agreed to go. Until that one has left, a
+    /// connection can still reach it.
+    pub fn connectSuccessor(allocator: std.mem.Allocator, sock_path: ?[]const u8) !Conn {
+        const deadline = nowMs() + LEAVING_MS;
+        while (true) {
+            var conn = try connectLocalAutostartAt(allocator, sock_path);
+            // Still old at the end: another window started its own again.
+            if (!conn.buildStale() or nowMs() >= deadline) return conn;
+            conn.deinit();
+            _ = c.usleep(50_000);
+        }
+    }
+
+    fn autostartOnce(allocator: std.mem.Allocator, sock_path: ?[]const u8) !Conn {
         if (builtin.is_test and sock_path == null) return error.TestNeedsPrivateDaemon;
         const path = if (sock_path) |p|
             try allocator.dupe(u8, p)
@@ -3511,6 +3549,34 @@ test "a per-user daemon an MCP server autostarts inherits neither the assistant'
         "XDG_RUNTIME_DIR=/run/user/1000",
         "CLAUD=1",
     }) |e| try t.expect(!Conn.userDaemonScrubs(e));
+}
+
+test "a daemon that is leaving hangs up, and the one after it is waited for" {
+    const t = std.testing;
+    var td = @import("../util/pathz.zig").TempDir.make("leaving") orelse return error.SkipZigTest;
+    defer td.remove();
+    var path_buf: [128:0]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/mux.sock", .{td.path()}, 0);
+    const listener = try panelAttachListener(path);
+    defer _ = c.close(listener);
+    const Leaving = struct {
+        fn serve(fd: c_int, builds: []const []const u8) void {
+            for (builds) |welcome| {
+                var conn: Conn = .{ .allocator = std.heap.c_allocator, .fd = c.accept(fd, null, null), .proto = 1 };
+                defer conn.deinit();
+                if (welcome.len == 0) continue;
+                (conn.recvExpectFor(&.{.hello}, 5_000) catch return).deinit(conn.allocator);
+                conn.sendFrame(.welcome, welcome) catch return;
+            }
+        }
+    };
+    const old = "{\"proto\":6,\"version\":\"0.0.1\"}";
+    const new = "{\"proto\":6,\"version\":\"999.0.0\"}";
+    const server = try std.Thread.spawn(.{}, Leaving.serve, .{ listener, @as([]const []const u8, &.{ "", old, "", "", new }) });
+    defer server.join();
+    var conn = try Conn.connectSuccessor(t.allocator, path);
+    defer conn.deinit();
+    try t.expectEqualStrings("999.0.0", conn.serverVersion());
 }
 
 test "a unit test never autostarts the per-user daemon, and its private daemon reads config and state beside its socket" {

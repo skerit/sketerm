@@ -974,17 +974,10 @@ pub const Service = struct {
 
     fn connect(self: *Service) void {
         if (self.conn != null or self.shutting_down) return;
-        var conn = muxclient.Conn.connectLocalAutostart(self.allocator) catch {
+        var conn = muxclient.Conn.connectLocalNewest(self.allocator) catch {
             self.scheduleRetry();
             return;
         };
-        if (conn.upgradeStaleIdle(self.allocator, null)) {
-            conn.deinit();
-            conn = muxclient.Conn.connectLocalAutostart(self.allocator) catch {
-                self.scheduleRetry();
-                return;
-            };
-        }
         conn.setNonBlocking();
         self.conn = conn;
         self.daemon_retry.reset();

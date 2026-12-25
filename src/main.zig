@@ -378,25 +378,11 @@ const HELP_TEXT =
 
 var g_app: App = undefined;
 
-/// Replace a stale idle local daemon at startup, then wait (bounded)
-/// until a fresh one answers so the window's first session spawn
-/// cannot race the old daemon's exit.
+/// The daemon of an older build is asked to make room before the window
+/// starts its first session, and the wait is for its successor.
 fn upgradeLocalDaemon(allocator: std.mem.Allocator) void {
-    const muxclient = @import("mux/client.zig");
-    var conn = muxclient.Conn.connectLocalAutostart(allocator) catch return;
-    const upgraded = conn.upgradeStaleIdle(allocator, null);
+    var conn = @import("mux/client.zig").Conn.connectLocalNewest(allocator) catch return;
     conn.deinit();
-    if (!upgraded) return;
-    var tries: u32 = 0;
-    while (tries < 20) : (tries += 1) {
-        _ = c.usleep(50_000);
-        if (muxclient.Conn.connectLocalAutostart(allocator)) |fresh_conn| {
-            var m = fresh_conn;
-            const fresh = !m.buildStale();
-            m.deinit();
-            if (fresh) return;
-        } else |_| {}
-    }
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
