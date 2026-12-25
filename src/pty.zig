@@ -604,7 +604,9 @@ pub const Pty = struct {
 test "writeAll: input past a sleeping child is queued, never spun on or lost" {
     const clock = @import("util/clock.zig");
     var pty = try Pty.spawn(.{
-        .argv = &.{ "/bin/sh", "-c", "stty -echo; echo READY; sleep 1; md5sum" },
+        // Sleeps until the test wakes it, and not for ever, so that a write
+        // that waits for its reader fails instead of hanging.
+        .argv = &.{ "/bin/sh", "-c", "stty -echo; trap : USR1; echo READY; sleep 2 & wait; md5sum" },
     });
     defer _ = pty.closeAndReap();
 
@@ -640,6 +642,8 @@ test "writeAll: input past a sleeping child is queued, never spun on or lost" {
     try std.testing.expectEqual(@as(usize, 0), r1.dropped);
     try std.testing.expectEqual(@as(usize, 1), r2.queued);
     try std.testing.expectEqual(r1.queued + 1, pty.queuedBytes());
+    try std.testing.expect(pty.child_pid > 0); // 0 or -1 is more than the child
+    try std.testing.expectEqual(@as(c_int, 0), c.kill(pty.child_pid, c.SIGUSR1));
 
     // Owner loop: POLLOUT drains, POLLIN collects md5sum's verdict.
     len = 0;
