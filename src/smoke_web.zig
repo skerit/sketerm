@@ -1504,6 +1504,9 @@ const Client = struct {
     title_len: usize = 0,
     /// A view's renderer died (`ev_crashed`).
     crashed: bool = false,
+    /// The last `ev_page_hung`, and how many said so.
+    page_hung: bool = false,
+    n_hung: u32 = 0,
     /// View id the last `ev_title` named — under multi-client this must
     /// arrive in the CLIENT's namespace, so the stage asserts on it.
     title_view: u32 = 0,
@@ -2529,6 +2532,11 @@ const Client = struct {
                 }
             },
             .ev_crashed => self.crashed = true,
+            .ev_page_hung => {
+                const h = proto.decode(proto.EvPageHung, frame.payload) catch fail("ev_page_hung decode");
+                self.page_hung = h.hung != 0;
+                if (h.hung != 0) self.n_hung += 1;
+            },
             .ev_title => {
                 const t = proto.decode(proto.EvTitle, frame.payload) catch fail("ev_title decode");
                 if (self.pp_view != 0 and t.view == self.pp_view) {
@@ -8322,6 +8330,67 @@ fn runRouteProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const
     pass("stage 26p saved profile (fresh and from disk: page and service worker through the proxy, nothing direct)");
 }
 
+/// A page that loops where it was clicked: for 18 seconds, or for good.
+const looping_page = "data:text/html,<title>hung:ready</title><body%20style=%22margin:0;height:100vh%22>" ++
+    "<script>onclick=e=>{const%20t=Date.now();document.title='hung:loop';" ++
+    "while(e.clientX<300||Date.now()-t<18000);document.title='hung:back'}</script></body>";
+
+fn runHungStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    var sock_buf: [96]u8 = undefined;
+    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/hung.sock", .{dir}, 0) catch fail("hung sock path");
+    var cache_buf: [96]u8 = undefined;
+    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/hung-cache", .{dir}, 0) catch fail("hung cache path");
+    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
+    g_pid = pid;
+    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
+    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-hung" });
+    const acked_by = nowMs() + 15_000;
+    while (cl.ack_proto == 0 and nowMs() < acked_by) cl.pump(100);
+    if (!cl.acks(.page_hung)) fail("stage hu: hello_ack lacks the page-hung capability");
+    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
+
+    const waitHung = struct {
+        fn waitHung(client: *Client, hung: bool, n: u32) bool {
+            const deadline = nowMs() + 60_000;
+            while (nowMs() < deadline) {
+                client.pump(100);
+                if (client.page_hung == hung and client.n_hung == n) return true;
+            }
+            return false;
+        }
+    }.waitHung;
+
+    cl.send(proto.Navigate{ .view = view_id, .url = looping_page });
+    if (!cl.waitTitle("hung:ready", 30_000)) fail("stage hu: the looping page never loaded");
+    cl.clickAt(view_id, 500, 200);
+    if (!waitHung(&cl, true, 1)) fail("stage hu: a page that did not answer was not reported");
+    if (!waitHung(&cl, false, 1)) fail("stage hu: the page came back and nobody said so");
+    if (!cl.waitTitle("hung:back", 30_000)) fail("stage hu: the page did not go on after its loop");
+    // For good this time. An answer to a question that is gone changes nothing.
+    cl.send(proto.PageHungAnswer{ .view = view_id, .stop = 1 });
+    cl.clickAt(view_id, 100, 200);
+    if (!waitHung(&cl, true, 2)) fail("stage hu: the page that loops for good was not reported");
+    cl.send(proto.PageHungAnswer{ .view = view_id, .stop = 0 });
+    if (!waitHung(&cl, true, 3)) fail("stage hu: after Wait the hanging page was not reported again");
+    cl.send(proto.PageHungAnswer{ .view = view_id, .stop = 1 });
+    if (!waitHung(&cl, false, 3)) fail("stage hu: the page does not answer after its script was stopped");
+    if (cl.crashed) fail("stage hu: Stop ended the page and not only its script");
+    if (std.mem.eql(u8, cl.titleSlice(), "hung:back")) fail("stage hu: the stopped script went on");
+    // A page that does it again loses its process.
+    cl.clickAt(view_id, 100, 200);
+    if (!waitHung(&cl, true, 4)) fail("stage hu: the page that hangs again was not reported");
+    cl.send(proto.PageHungAnswer{ .view = view_id, .stop = 1 });
+    const ended_by = nowMs() + 30_000;
+    while (!cl.crashed and nowMs() < ended_by) cl.pump(100);
+    if (!cl.crashed) fail("stage hu: a second Stop did not end the hanging page");
+    cl.send(proto.Navigate{ .view = view_id, .url = looping_page });
+    if (!cl.waitTitle("hung:ready", 30_000)) fail("stage hu: the view opened nothing after its page was ended");
+    cl.send(proto.ViewDestroy{ .view = view_id });
+    cl.deinit();
+    reapHelper(pid, "stage hu");
+    pass("stage hu hung page (reported, back by itself, Wait asks again, Stop ends the script and then the page, the view lives on)");
+}
+
 fn runGlobalsStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
     var http = HttpProbe{ .body = globals_page };
     if (!http.start()) fail("stage gl: HTTP fixture did not start");
@@ -10842,6 +10911,7 @@ const OWN_HELPER = [_]struct { name: [:0]const u8, stages: []const *const fn (st
     .{ .name = "CAPTURE", .stages = &.{ runCaptureStage, runDownloadHoldStage } },
     .{ .name = "OBSERVE", .stages = &.{ runMultiClientStage, runObserveStage } },
     .{ .name = "GLOBALS", .stages = &.{runGlobalsStage} },
+    .{ .name = "HUNG", .stages = &.{runHungStage} },
     .{ .name = "DT", .stages = &.{runDevtoolsTimingStage} },
     .{ .name = "FEDCM", .stages = &.{runFedcmStage} },
     .{ .name = "ENCODED", .stages = &.{runEncodedStage} },
@@ -10855,7 +10925,7 @@ const SUITE = rigparts.Suite{
     .rig = "smoke-web",
     .env = "SKETERM_SMOKE_WEB",
     .mark = "smoke-web: FAIL ",
-    .parts = &.{ "BASE", "WEBEXT", "UBO", "LIFECYCLE", "COOKIE_SYNC", "FL", "OBSERVE", "CAPTURE", "FEDCM", "ENCODED", "DT", "GLOBALS", "SHM", "ROUTE" },
+    .parts = &.{ "BASE", "HUNG", "WEBEXT", "UBO", "LIFECYCLE", "COOKIE_SYNC", "FL", "OBSERVE", "CAPTURE", "FEDCM", "ENCODED", "DT", "GLOBALS", "SHM", "ROUTE" },
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {

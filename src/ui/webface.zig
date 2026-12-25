@@ -232,6 +232,7 @@ const wf_screen = @import("webface/screen.zig");
 const wf_store = @import("webface/store.zig");
 const wf_prompts = @import("webface/prompts.zig");
 const wf_fedcm = @import("webface/fedcm.zig");
+const wf_hung = @import("webface/hung.zig");
 const wf_cmds = @import("webface/commands.zig");
 const wf_menus = @import("webface/menus.zig");
 const wf_dl = @import("webface/downloads.zig");
@@ -309,6 +310,7 @@ const DEVTOOLS_GONE_MSG =
     "This DevTools view is gone (the browser helper restarted). " ++
     "Open it again from the page you want to inspect.";
 const CRASH_MSG = "This page's renderer crashed. Reload to bring it back.";
+const STOPPED_MSG = "You stopped this page. Reload to open it again.";
 const OBSERVED_GONE_MSG = "The assistant's browser is gone.";
 
 // ---------------------------------------------------------------------
@@ -953,6 +955,7 @@ const WEBFACE_CSS =
     \\.sketerm-web-interstitial .detail { color: #e0c8c8; font-family: monospace; font-size: 0.9em; }
     \\.sketerm-web-permbar { background: #303030; color: #ffffff; padding: 6px; }
     \\.sketerm-web-permbar label { color: #ffffff; }
+    \\.sketerm-web-status { background: #303030; color: #ffffff; padding: 16px 20px; border-radius: 10px; }
     \\.sketerm-web-fedcm { background: #303030; color: #ffffff; padding: 8px; }
     \\.sketerm-web-fedcm label { color: #ffffff; }
     \\.sketerm-web-fedcm label.who { font-weight: bold; }
@@ -1292,6 +1295,8 @@ pub const WebFace = struct {
     perm_queue: std.ArrayList(PermPrompt) = .empty,
     /// The federated sign-in strip and the dialog it shows (`webface/fedcm.zig`).
     fedcm: wf_fedcm.State = .{},
+    /// The strip over a page that hangs (`webface/hung.zig`).
+    hung: wf_hung.State = .{},
     /// Decisions this face remembers for the rest of its life, keyed on
     /// (origin, permission bits). In-process only — persistence belongs
     /// to whatever `SiteSettingSink` is set.
@@ -2599,6 +2604,7 @@ pub const WebFace = struct {
         c.gtk_box_append(@ptrCast(self.root_box), self.perm_bar);
         // Same construction, same reason: choosing an account is the page's own business, not the window's.
         wf_fedcm.build(self);
+        wf_hung.build(self);
 
         // Find-in-page bar, hidden until opened. Same toolbar
         // styling as the address bar above it.
@@ -2698,6 +2704,8 @@ pub const WebFace = struct {
         self.status_box = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 8);
         c.gtk_widget_set_halign(self.status_box, c.GTK_ALIGN_CENTER);
         c.gtk_widget_set_valign(self.status_box, c.GTK_ALIGN_CENTER);
+        // The last picture of the page can be behind it, in any color.
+        c.gtk_widget_add_css_class(self.status_box, "sketerm-web-status");
         self.status_label = c.gtk_label_new("");
         c.gtk_label_set_wrap(@ptrCast(self.status_label), 1);
         c.gtk_label_set_justify(@ptrCast(self.status_label), c.GTK_JUSTIFY_CENTER);
@@ -2910,6 +2918,7 @@ pub const WebFace = struct {
         self.exitReader();
         self.clearPermPrompts();
         self.clearFedcm();
+        self.clearHung();
         self.dropMap();
         if (self.actions) |a| a.helperGone();
         old.unregister(self);
@@ -2964,6 +2973,7 @@ pub const WebFace = struct {
         if (!self.widgets_dead) c.gtk_widget_set_visible(self.cert_box, 0);
         self.clearPermPrompts();
         self.clearFedcm();
+        self.clearHung();
         self.view_live = false;
         // A fresh helper holds no views at all, discarded or otherwise:
         // `ensureView` below mints this one again from scratch.
@@ -2996,6 +3006,7 @@ pub const WebFace = struct {
         if (!self.widgets_dead) c.gtk_widget_set_visible(self.cert_box, 0);
         self.clearPermPrompts();
         self.clearFedcm();
+        self.clearHung();
         self.view_live = false;
         self.stopDiscardTimer();
         self.noteRevived();
@@ -3341,6 +3352,7 @@ pub const WebFace = struct {
             self.cancelHints();
             self.invalidateReaderGuards();
             self.crashed = false;
+            self.clearHung();
             wf_icon.onDocument(self, ev.url);
             self.clearStatus();
             // A navigation the page started itself (a link the reader
@@ -3415,6 +3427,8 @@ pub const WebFace = struct {
     pub const answerFedcm = wf_fedcm.answerFedcm;
     pub const clearFedcm = wf_fedcm.clearFedcm;
     pub const deinitFedcm = wf_fedcm.deinitFedcm;
+    pub const onPageHung = wf_hung.onPageHung;
+    pub const clearHung = wf_hung.clearHung;
     /// What the pointer is over: a link says where it goes in the corner of
     /// the page, a tooltip shows as one.
     pub fn onHoverText(self: *WebFace, kind: u8, text: []const u8) void {
@@ -3589,7 +3603,9 @@ pub const WebFace = struct {
         self.invalidateReaderGuards();
         self.exitReader();
         self.dropMap();
-        self.setStatus(CRASH_MSG, true);
+        const stopped = self.hung.stopped;
+        self.clearHung();
+        self.setStatus(if (stopped) STOPPED_MSG else CRASH_MSG, true);
     }
 
     /// The Window this face is displayed in, resolved through the

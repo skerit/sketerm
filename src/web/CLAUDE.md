@@ -663,3 +663,4 @@ put new detail there rather than here.
 - Recorded-motion replay (0xE8 block, capability "motion-replay")
 - The client's share of a windowless page (capabilities "fullscreen", "desktop-scheme", "hover-text", "key-unused", "site-icon")
 - Filling in a login
+- A page that hangs (capability "page-hung")

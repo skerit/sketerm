@@ -1248,6 +1248,10 @@ pub const Client = struct {
                 const ev = proto.decode(proto.EvContextMenu, frame.payload) catch return;
                 if (self.findFace(ev.view)) |face| face.onContextMenu(ev);
             },
+            .ev_page_hung => {
+                const ev = proto.decode(proto.EvPageHung, frame.payload) catch return;
+                if (self.findFace(ev.view)) |face| face.onPageHung(ev.hung != 0);
+            },
             .ev_crashed => {
                 const ev = proto.decode(proto.EvCrashed, frame.payload) catch return;
                 if (self.findFace(ev.view)) |face| face.onCrashed();

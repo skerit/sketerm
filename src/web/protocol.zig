@@ -570,6 +570,10 @@ pub const CAP_SITE_ICON = "site-icon";
 /// without `allow-scripts`) is refused at once, and `SemResult.refusal`
 /// says so. An older helper answers it only at its own deadline.
 pub const CAP_SCRIPTS_BLOCKED = "scripts-blocked";
+/// The helper says when a page has not answered for 10 seconds after input,
+/// and when it does again (`ev_page_hung`); `page_hung_answer` ends its
+/// script or waits on. With an older helper only closing the view helps.
+pub const CAP_PAGE_HUNG = "page-hung";
 pub const MAX_VIEW_FPS: u16 = 240;
 pub const DEFAULT_HEADLESS_FPS: u16 = 60;
 
@@ -670,6 +674,7 @@ pub const Cap = enum {
     policy_any_host,
     scripts_blocked,
     page_locale,
+    page_hung,
 
     /// The wire name `hello_ack` carries.
     pub fn name(self: Cap) []const u8 {
@@ -902,6 +907,9 @@ pub const Tag = enum(u8) {
     ev_fedcm_dialog = 0x59,
     fedcm_decision = 0x5A,
     ev_fedcm_closed = 0x5B,
+    // Capability "page-hung" (see CAP_PAGE_HUNG), a held decision too.
+    ev_page_hung = 0x5C,
+    page_hung_answer = 0x5D,
     sem_snapshot_req = 0x60,
     sem_snapshot = 0x61,
     sem_act = 0x62,
@@ -1126,6 +1134,7 @@ test "observerAllows: read-only observers pace and pause, control drives, geomet
     try std.testing.expect(!observerAllows(.cert_decision, true));
     // An account choice is the owner's alone, like a certificate decision.
     try std.testing.expect(!observerAllows(.fedcm_decision, true));
+    try std.testing.expect(!observerAllows(.page_hung_answer, true));
 }
 
 /// `nav_action` action byte.
@@ -2325,6 +2334,22 @@ pub const EvConsole = struct {
 pub const EvCrashed = struct {
     pub const tag: Tag = .ev_crashed;
     view: u32,
+};
+
+pub const EvPageHung = struct {
+    pub const tag: Tag = .ev_page_hung;
+    view: u32,
+    /// 0 = the page answers again; whatever was asked is moot.
+    hung: u8,
+};
+
+pub const PageHungAnswer = struct {
+    pub const tag: Tag = .page_hung_answer;
+    view: u32,
+    /// 1 = end the script; a page that still does not answer, or hangs a
+    /// second time, loses its process (`ev_crashed`). 0 = wait, and say so
+    /// again if it still hangs 10 seconds from now.
+    stop: u8,
 };
 
 // -- find / zoom / context menu (0x50 block, caps "find"/"zoom"/
@@ -6454,6 +6479,8 @@ test "round-trip: scalar and string frames" {
     try roundTrip(EvCursor, .{ .view = 7, .cursor = 1 });
     try roundTrip(EvConsole, .{ .view = 7, .level = 2, .msg = "boom" });
     try roundTrip(EvCrashed, .{ .view = 7 });
+    try roundTrip(EvPageHung, .{ .view = 7, .hung = 1 });
+    try roundTrip(PageHungAnswer, .{ .view = 7, .stop = 1 });
     try roundTrip(Find, .{ .view = 7, .forward = 1, .match_case = 0, .find_next = 0, .text = "needle" });
     try roundTrip(FindStop, .{ .view = 7, .clear_selection = 1 });
     try roundTrip(SetZoom, .{ .view = 7, .level_x100 = -300 });

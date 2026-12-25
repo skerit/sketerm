@@ -2582,3 +2582,25 @@ protocol of its browser extension: one NaCl box per message; checked against
 KeePassXC 2.8.0), else the Secret Service. **A test must never dial the
 socket below the real `$XDG_RUNTIME_DIR`**: it is the owner's own KeePassXC.
 `WEB_LOGIN` of smoke-e2e has a fake one in the rig's runtime folder.
+
+## A page that hangs (capability "page-hung")
+
+`on_render_process_unresponsive` never comes here (measured on CEF 158, 60 s
+of an endless loop): Chromium ignores a hang while a DevTools session is
+attached, and `fedcm.zig` attaches one to every page somebody presents. So
+the helper asks for itself (`cefhost/hung.zig`): after a click, a key or a
+scroll it sends `Page.getLayoutMetrics`, which the page's main thread
+answers, at most once a second. No answer for 10 seconds is `ev_page_hung`
+0x5C with `hung` 1; `hung` 0 follows when the page answers after all.
+
+`page_hung_answer` 0x5D: `stop` 0 starts the 10 seconds over. `stop` 1 sends
+`Runtime.terminateExecution`, which interrupts a busy renderer: the script
+ends and the page stays, with what was typed into it. If it does not answer
+within 3 seconds, or the same document hangs a second time, `Page.crash` ends
+its process and `ev_crashed` follows. Only the view's owner is told and may
+answer. A view without a session (a page only an assistant drives) is never
+asked: opening one for this would show in what the page can see of the engine.
+
+The GUI shows a strip with Wait and Stop (`webface/hung.zig`). Pages of one
+site can share a process, so another tab of it can end with it. Tests:
+smoke-web `HUNG`, smoke-e2e `WEB_HUNG`.

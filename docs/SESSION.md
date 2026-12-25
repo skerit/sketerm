@@ -24600,3 +24600,12 @@ is `zig fmt`-clean under 0.16.
 - `Intl` follows `LANGUAGE`, and only as far as a word file of that name exists: the helper links
   the nearest one under the exact tag, reads back what the engine took, and serves nothing if it
   differs.
+
+## 2026-12-25: a page that hangs can be stopped
+
+- A web page that has not answered for 10 seconds after a click, a key or a scroll gets a strip:
+  "This page is not responding.", Wait and Stop. Only closing the tab helped before. Stop ends the
+  script and the page stays as it was; a page that still hangs, or does it again, is ended, says so
+  and has Reload (capability `page-hung`; `cefhost/hung.zig`, `webface/hung.zig`).
+- The engine's own monitor for this never speaks: Chromium ignores a hang while a DevTools session
+  is attached, and every page in a window has one for federated sign-in.

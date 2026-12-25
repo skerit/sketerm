@@ -532,15 +532,16 @@ const SUITE = rigparts.Suite{
     .env = "SKETERM_SMOKE_E2E",
     .mark = "smoke-e2e: FAIL: ",
     .parts = &.{
-        "BASE",               "SIDEBAR_DRAG",  "WATCH",         "PROJECT",     "OFFLOAD",
-        "FILES_SELECTION",    "KILL_SESSION",  "THEME",         "PANEL",       "FILES_COMPARE",
-        "FILES_FEATURES",     "FILES_BUGS",    "FILES_SELECT",  "WEB_PAGES",   "WEB_ROUTE",
-        "FILES_TRANSFERS",    "FILES_BYPASS",  "WORKSPACE",     "CAST",        "VIEWER",
-        "FILES_RECONNECT",    "EDITOR_LANG",   "EDITOR_OPS",    "FILES_REUSE", "WEB_KEYS",
-        "WEB_SESSION",        "WEB_LOGIN",     "WEB_ACTION",    "WEB_POPUP",   "WEB_FEDCM",
-        "TWO_GUIS",           "REMOTE_ATTACH", "INLINE_RENAME", "MOTION",      "WEB_MANAGERS",
-        "WEB",                "VIEWER_REUSE",  "NAMED_WEB",     "QUAKE",       "EDITOR_ATLAS",
-        "FILES_REMOTE_TRASH", "ICONS",         "BORDER",        "WEB_SCREEN",  "WINDOW_TITLE",
+        "BASE",            "SIDEBAR_DRAG",       "WATCH",         "PROJECT",       "OFFLOAD",
+        "FILES_SELECTION", "KILL_SESSION",       "THEME",         "PANEL",         "FILES_COMPARE",
+        "FILES_FEATURES",  "FILES_BUGS",         "FILES_SELECT",  "WEB_PAGES",     "WEB_ROUTE",
+        "FILES_TRANSFERS", "FILES_BYPASS",       "WORKSPACE",     "CAST",          "VIEWER",
+        "FILES_RECONNECT", "EDITOR_LANG",        "EDITOR_OPS",    "FILES_REUSE",   "WEB_KEYS",
+        "WEB_SESSION",     "WEB_LOGIN",          "WEB_ACTION",    "WEB_HUNG",      "WEB_POPUP",
+        "WEB_FEDCM",       "TWO_GUIS",           "REMOTE_ATTACH", "INLINE_RENAME", "MOTION",
+        "WEB_MANAGERS",    "WEB",                "VIEWER_REUSE",  "NAMED_WEB",     "QUAKE",
+        "EDITOR_ATLAS",    "FILES_REMOTE_TRASH", "ICONS",         "BORDER",        "WEB_SCREEN",
+        "WINDOW_TITLE",
     },
 };
 
@@ -1391,6 +1392,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const app = drive orelse return fail("focused Download File smoke has no display driver");
         if (remoteDownloadStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
         say("Download File: focused picker-over-the-pane's-session and download stage passed");
+        teardown();
+        return 0;
+    }
+    if (c.getenv("SKETERM_SMOKE_E2E_WEB_HUNG_ONLY") != null) {
+        const app = drive orelse return fail("focused hung page smoke has no display driver");
+        if (!have_web_action) return fail("the hung page stage needs sketerm-webengine (zig build web)");
+        if (webHungStage(allocator, app, sock_path)) |why| return failMsg(why);
+        say("web hung page: the strip came up over a page that loops, Stop ended its script, then the page, and Reload brought it back");
         teardown();
         return 0;
     }
@@ -7175,6 +7184,49 @@ fn waitOcrWord(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, ne
 /// completely, and a page the USER opened cannot close its own tab.
 /// Two loopback documents, real seat clicks (the engine's own popup
 /// blocker eats a gestureless open).
+const e2e_hung_page = "<!doctype html><title>e2e-hung</title><body style='margin:0;background:#ff00ff'>" ++
+    "<script>onclick=()=>{for(;;);}</script></body>";
+
+fn webHungStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8) ?[]const u8 {
+    var doc = HttpDoc{ .body = e2e_hung_page };
+    if (!doc.start()) return "the looping page's server did not start";
+    defer doc.stop();
+    var req_buf: [256]u8 = undefined;
+    const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"web-open\",\"target\":\"tab\",\"data\":\"http://127.0.0.1:{d}/\"}}\n", .{doc.lis.port}) catch return "web-open request";
+    const opened = roundtrip(allocator, sock, req) orelse return "opening the looping page failed";
+    defer allocator.free(opened);
+    const pane = parseNumAfter(opened, "\"pane\":") orelse return "the looping page has no pane";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "e2e-hung", 30_000)) return "the looping page never loaded";
+    const win = mainWin(app).id;
+    // Stop ends the script and leaves the page; the second time the page goes.
+    for ([_]bool{ false, true }) |ends| {
+        const at = waitPageColor(app, win, .magenta, 20_000) orelse return "the looping page is not there";
+        app.clickEx(win, at.x, at.y, 1, 100, 1) catch return "clicking the looping page failed";
+        const stop = waitOcrWordCenter(allocator, app, win, "Stop", 45_000) orelse {
+            shotTo(allocator, app, win, "zig-out/smoke-e2e-web-hung.png");
+            return "no strip over a page that hangs (zig-out/smoke-e2e-web-hung.png)";
+        };
+        shotTo(allocator, app, win, "zig-out/smoke-e2e-web-hung.png");
+        app.clickEx(win, stop.x, stop.y, 1, 100, 1) catch return "clicking Stop failed";
+        if (!ends) {
+            const by = clock.nowMs() + patience.wait(10_000);
+            while (ocrWordCenter(allocator, app, win, "responding") != null) : (pumpFor(app, 500))
+                if (clock.nowMs() >= by) return "the strip stayed up after Stop";
+            const text = webEval(allocator, sock, pane, "document.title", 10_000) orelse return "the page does not answer after its script was stopped";
+            defer allocator.free(text);
+            if (std.mem.indexOf(u8, text, "e2e-hung") == null) return "another page is there after Stop";
+        } else if (waitOcrWordCenter(allocator, app, win, "stopped", 20_000) == null) {
+            shotTo(allocator, app, win, "zig-out/smoke-e2e-web-hung-stopped.png");
+            return "the second Stop did not end the page (zig-out/smoke-e2e-web-hung-stopped.png)";
+        }
+    }
+    shotTo(allocator, app, win, "zig-out/smoke-e2e-web-hung-stopped.png");
+    const reload = waitOcrWordCenter(allocator, app, win, "Reload", 10_000) orelse return "a stopped page offers no Reload";
+    app.clickEx(win, reload.x, reload.y, 1, 100, 1) catch return "clicking Reload failed";
+    if (waitPageColor(app, win, .magenta, 20_000) == null) return "Reload did not bring the stopped page back";
+    return null;
+}
+
 fn webPopupStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8) ?[]const u8 {
     _ = app.drainLive(1_000);
     if (app.windows.items.len == 0) return "the display session lost its window before the popup stage";

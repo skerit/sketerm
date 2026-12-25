@@ -47,6 +47,7 @@ const reflect = @import("../util/reflect.zig");
 const host_obs = @import("cefhost/observe.zig");
 const host_us = @import("cefhost/usercontent.zig");
 const host_sec = @import("cefhost/security.zig");
+const host_hung = @import("cefhost/hung.zig");
 const host_dl = @import("cefhost/downloads.zig");
 const host_upload = @import("cefhost/upload.zig");
 const host_fedcm = @import("cefhost/fedcm.zig");
@@ -545,6 +546,7 @@ pub const View = struct {
     /// client shows one interstitial per view and could not answer two.
     /// The reference is owned and released when it is resolved.
     cert_cb: ?*cef.cef_callback_t = null,
+    hung: host_hung.State = .{},
     /// Permission prompts held for this view (see `PendingPerm`).
     perms: [max_pending_perms]PendingPerm = @splat(.{}),
     /// Files a client armed for this view's next file chooser.
@@ -3123,6 +3125,7 @@ pub const Host = struct {
         // decision the client can no longer make. Cancel, never
         // proceed.
         resolveCert(v, false);
+        host_hung.reset(self, v);
         for (&v.perms) |*p| resolvePerm(p, false);
         self.dropDownloadsOf(v.id);
         if (close and !browser_closed) {
@@ -3380,6 +3383,7 @@ pub const Host = struct {
         host_repaint.pump(self);
         host_upload.pump(self);
         host_fedcm.pump(self, now_ms);
+        host_hung.pump(self, now_ms);
         filterSubPump(self, now_ms);
         filterSubTick(self, now_ms);
         // A scroll that STOPPED left its resting position behind the
@@ -3845,6 +3849,7 @@ pub const Host = struct {
 
     pub const certDecision = host_sec.certDecision;
     pub const permissionDecision = host_sec.permissionDecision;
+    pub const pageHungAnswer = host_hung.pageHungAnswer;
     // -- input ---------------------------------------------------------
 
     pub fn pointer(self: *Host, req: proto.InputPointer) void {
@@ -3886,6 +3891,7 @@ pub const Host = struct {
             .up => withHostArgs(v, sendClick, .{ &ev, button, @as(c_int, 1), clicks }),
             _ => {},
         }
+        if (kind == .down or kind == .up) v.hung.touched = true;
     }
 
     pub fn scroll(self: *Host, req: proto.InputScroll) void {
@@ -3907,6 +3913,7 @@ pub const Host = struct {
         // The deltas live in view-rect space too, so they scale with it.
         const d = viewPoint(v, req.dx, req.dy);
         withHostArgs(v, sendWheel, .{ &ev, d.x, -d.y });
+        v.hung.touched = true;
     }
 
     pub fn key(self: *Host, req: proto.InputKey) void {
@@ -3921,6 +3928,7 @@ pub const Host = struct {
     pub fn keyTo(self: *Host, v: *View, req: proto.InputKey) void {
         const mapped = keymap.map(req.keyval);
         self.motionDriftYield(v);
+        v.hung.touched = true;
         var ev = std.mem.zeroes(cef.cef_key_event_t);
         ev.size = @sizeOf(cef.cef_key_event_t);
         ev.modifiers = keymap.eventFlags(req.mods);
@@ -9191,6 +9199,7 @@ fn onLoadStart(
         host.flushExecAtStart(v, f);
         host_perf.onMainLoadStart(host, v);
         host_fedcm.onMainLoadStart(host, v);
+        host_hung.reset(host, v);
     }
     host.injectMatchingExtensions(v, f, .document_start);
     // CEF reports a document only once it COMMITS, so the two events
@@ -9403,6 +9412,7 @@ fn onRenderProcessTerminated(
     defer releaseArg(browser);
     const host = g_host orelse return;
     const v = viewOf(browser) orelse return;
+    host_hung.gone(v);
     while (v.pending.items.len > 0) {
         const p = v.pending.orderedRemove(0);
         host.failPending(v, p, "semantic request canceled because the renderer crashed");
