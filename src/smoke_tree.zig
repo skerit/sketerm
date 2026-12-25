@@ -15,21 +15,13 @@
 //! step on from the directory. Every step is read back through the
 //! `browser-rows` verification command.
 //!
-//! Screenshots land in zig-out/smoke-tree-*.png. Everything created here
-//! is destroyed by exact pid / session name.
+//! Screenshots land in zig-out/smoke-tree-*.png.
 
 const std = @import("std");
-const bindir = @import("smoke/bindir.zig");
-const c = @import("c.zig").c;
-const unsetEnv = @import("util/env.zig").unset;
-const platform = @import("util/platform.zig");
-const appdrive = @import("ipc/appdrive.zig");
+const rig = @import("smoke/guirig.zig");
 const clock = @import("util/clock.zig");
-const smokecli = @import("smoke/displaycli.zig");
-const ctlsock = @import("smoke/ctlsock.zig");
+const env = @import("util/env.zig");
 
-const TTL = "180";
-const SESSION = "treesmoke";
 /// Directories `d-000`..; `NNN % 4` decides the contents: 0 empty,
 /// 1 one file, 2 a file plus a nested `inner` directory, 3 three files.
 const DIRS = 80;
@@ -39,67 +31,8 @@ const FILES = 40;
 /// rows. A rebuilt viewport binds every visible row (~30 here).
 const MAX_BINDS = 8;
 
-var g_alloc: std.mem.Allocator = undefined;
-var g_mux_sock: []const u8 = "";
-var g_gui_sock: [:0]const u8 = "";
-var g_win: u32 = 0;
-var drive: ?*appdrive.App = null;
-var child_pid: c.pid_t = 0;
-var daemon_pid: c.pid_t = 0;
-var display_ready = false;
-
-fn say(comptime fmt: []const u8, args: anytype) void {
-    var buf: [1024]u8 = undefined;
-    const s = std.fmt.bufPrintSentinel(&buf, "smoke-tree: " ++ fmt ++ "\n", args, 0) catch return;
-    _ = c.fprintf(platform.stdout(), "%s", s.ptr);
-    _ = c.fflush(platform.stdout());
-}
-
-fn teardown() void {
-    if (drive) |app| {
-        app.detach();
-        drive = null;
-    }
-    if (child_pid > 0) {
-        _ = c.kill(child_pid, c.SIGKILL);
-        var status: c_int = 0;
-        _ = c.waitpid(child_pid, &status, 0);
-        child_pid = 0;
-    }
-    if (display_ready and g_mux_sock.len > 0) {
-        const r = smokecli.runDisplayCli(g_alloc, &.{ "destroy", SESSION, "--socket", g_mux_sock });
-        g_alloc.free(r.out);
-        display_ready = false;
-    }
-    if (daemon_pid > 0) {
-        _ = c.kill(daemon_pid, c.SIGTERM);
-        var status: c_int = 0;
-        _ = c.waitpid(daemon_pid, &status, 0);
-        daemon_pid = 0;
-    }
-}
-
-fn fail(comptime fmt: []const u8, args: anytype) u8 {
-    var buf: [1024]u8 = undefined;
-    const s = std.fmt.bufPrintSentinel(&buf, "smoke-tree: FAIL - " ++ fmt ++ "\n", args, 0) catch "FAIL\n";
-    _ = c.fprintf(platform.stderr(), "%s", s.ptr);
-    teardown();
-    return 1;
-}
-
-fn pumpFor(app: *appdrive.App, ms: i64) void {
-    const t0 = clock.nowMs();
-    while (clock.nowMs() - t0 < ms) _ = app.pumpOnce(20);
-}
-
-fn savePng(app: *appdrive.App, stem: []const u8) void {
-    const png = app.screenshotPng(g_win, 1600, null, 0) catch return;
-    defer g_alloc.free(png.png);
-    var path_buf: [256]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(&path_buf, "zig-out/smoke-tree-{s}.png", .{stem}, 0) catch return;
-    const f = c.fopen(path.ptr, "wb") orelse return;
-    defer _ = c.fclose(f);
-    _ = c.fwrite(png.png.ptr, 1, png.png.len, f);
+pub fn main(init: std.process.Init.Minimal) !u8 {
+    return rig.main(init, "tree", run);
 }
 
 const Row = struct {
@@ -129,126 +62,121 @@ const Listing = struct {
     selected: []const []const u8 = &.{},
     rows: []Row = &.{},
 };
-const Reply = struct { ok: bool = false, listing: Listing = .{} };
-const Snap = std.json.Parsed(Reply);
 
-fn rows(app: *appdrive.App, label: []const u8) ?Snap {
-    const reply = ctlsock.roundtrip(g_alloc, app, g_gui_sock, "{\"cmd\":\"browser-rows\",\"pane\":1}\n") orelse return null;
-    defer g_alloc.free(reply);
-    const parsed = std.json.parseFromSlice(Reply, g_alloc, reply, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
-        say("browser-rows reply: {s}", .{reply[0..@min(reply.len, 600)]});
-        return null;
-    };
-    if (!parsed.value.ok or parsed.value.listing.rows.len == 0) {
-        say("browser-rows reply: {s}", .{reply[0..@min(reply.len, 600)]});
-        parsed.deinit();
-        return null;
-    }
-    const l = parsed.value.listing;
-    say("{s}: scroll {d:.0}/{d:.0}, {d} items, {d} rows visible ({s} .. {s}), focus {d} {s}, selected {d}{s}{s}, binds {d}, unmapped {d}", .{
-        label,                                l.scroll,                                                            l.upper, l.n_items,                          l.rows.len,
-        std.fs.path.basename(l.rows[0].path), std.fs.path.basename(l.rows[l.rows.len - 1].path),                   l.focus, std.fs.path.basename(l.focus_path), l.selected.len,
-        if (l.selected.len > 0) " " else "",  if (l.selected.len > 0) std.fs.path.basename(l.selected[0]) else "", l.binds, l.unmapped,
+fn listing() ?Listing {
+    const r = rig.ask(struct { listing: Listing = .{} }, .{ .cmd = "browser-rows", .pane = 1 }) orelse return null;
+    return if (r.listing.rows.len > 0) r.listing else null;
+}
+
+/// The listing once it is `want` rows long and the window has come to rest.
+/// Another length is for the caller to find wrong.
+fn rows(label: []const u8, want: ?u32) !Listing {
+    var wait = rig.within(5_000);
+    if (want) |n| while (wait.more()) if (listing()) |l| if (l.n_items == n) break;
+    rig.settle();
+    const l = listing() orelse return rig.fail("{s}: no rows: {s}", .{ label, rig.answer[0..@min(rig.answer.len, 600)] });
+    rig.say("{s}: scroll {d:.0}/{d:.0}, {d} items, {d} rows visible ({s} .. {s}), focus {d} {s}, selected {d}{s}{s}, binds {d}, unmapped {d}", .{
+        label,                             l.scroll,                            l.upper,
+        l.n_items,                         l.rows.len,                          base(l.rows[0].path),
+        base(l.rows[l.rows.len - 1].path), l.focus,                             base(l.focus_path),
+        l.selected.len,                    if (l.selected.len > 0) " " else "", if (l.selected.len > 0) base(l.selected[0]) else "",
+        l.binds,                           l.unmapped,
     });
-    return parsed;
+    return l;
 }
 
-fn findRow(l: Listing, path: []const u8) ?Row {
+const base = std.fs.path.basename;
+
+fn click(x: f64, y: f64, label: []const u8, want: ?u32) !Listing {
+    try rig.app.click(rig.win, x, y, 1);
+    return rows(label, want);
+}
+
+fn key(chord: []const u8, label: []const u8, want: ?u32) !Listing {
+    try rig.app.pressKey(rig.win, chord);
+    return rows(label, want);
+}
+
+fn rowOf(l: Listing, path: []const u8) !Row {
     for (l.rows) |r| if (std.mem.eql(u8, r.path, path)) return r;
-    return null;
+    return rig.fail("{s} is not on screen", .{path});
 }
 
-fn rowAt(l: Listing, pos: u32) ?Row {
+fn rowAt(l: Listing, pos: u32) !Row {
     for (l.rows) |r| if (r.pos == pos) return r;
-    return null;
+    return rig.fail("row {d} is not on screen", .{pos});
 }
 
 /// Pick a collapsed top-level `d-NNN` with room for the rows the stage visits.
-fn pickDir(l: Listing, kind: u32, below: usize, path_buf: []u8) ?[]const u8 {
+fn pickDir(l: Listing, kind: u32, below: usize) !Row {
     // Expanded children can fill the middle of a shorter viewport. Search
     // all usable rows, excluding clipped edges and leaving a row above.
-    if (l.rows.len < below + 4) return null;
-    for (l.rows[2 .. l.rows.len - below - 1]) |r| {
+    if (l.rows.len >= below + 4) for (l.rows[2 .. l.rows.len - below - 1]) |r| {
+        const name = base(r.path);
         if (r.depth != 0 or r.expanded or r.expander_x == 0) continue;
-        const base = std.fs.path.basename(r.path);
-        if (base.len != 5 or !std.mem.startsWith(u8, base, "d-")) continue;
-        const n = std.fmt.parseInt(u32, base[2..], 10) catch continue;
-        if (n % 4 != kind) continue;
-        if (r.path.len > path_buf.len) return null;
-        @memcpy(path_buf[0..r.path.len], r.path);
-        return path_buf[0..r.path.len];
-    }
-    return null;
+        if (name.len != 5 or !std.mem.startsWith(u8, name, "d-")) continue;
+        if ((std.fmt.parseInt(u32, name[2..], 10) catch continue) % 4 == kind) return r;
+    };
+    return rig.fail("no suitable directory on screen", .{});
 }
 
-var why_buf: [512]u8 = undefined;
-
-/// Null when expanding/collapsing `path` left the viewport where it
-/// was; otherwise what moved.
-fn stable(before: Listing, after: Listing, path: []const u8) ?[]const u8 {
-    if (@abs(after.scroll - before.scroll) > 1)
-        return std.fmt.bufPrint(&why_buf, "the scroll offset moved from {d:.0} to {d:.0}", .{ before.scroll, after.scroll }) catch "scroll moved";
-    const b = findRow(before, path) orelse return "the row was not on screen before";
-    const a = findRow(after, path) orelse return "the row is no longer on screen";
-    if (@abs(a.y - b.y) > 1)
-        return std.fmt.bufPrint(&why_buf, "the row moved on screen from y={d:.0} to y={d:.0}", .{ b.y, a.y }) catch "row moved";
-    if (after.binds - before.binds > MAX_BINDS)
-        return std.fmt.bufPrint(&why_buf, "{d} name cells rebound (at most {d} may)", .{ after.binds - before.binds, MAX_BINDS }) catch "rebound";
+/// Expanding or collapsing `path` left the viewport where it was.
+fn stable(before: Listing, after: Listing, path: []const u8) !void {
+    if (@abs(after.scroll - before.scroll) > 1) return rig.fail("the scroll offset moved from {d:.0} to {d:.0}", .{ before.scroll, after.scroll });
+    const b = try rowOf(before, path);
+    const a = try rowOf(after, path);
+    if (@abs(a.y - b.y) > 1) return rig.fail("the row moved on screen from y={d:.0} to y={d:.0}", .{ b.y, a.y });
+    if (after.binds - before.binds > MAX_BINDS) return rig.fail("{d} name cells rebound (at most {d} may)", .{ after.binds - before.binds, MAX_BINDS });
     // Kept rows must still be reachable by path (thumbnails, inline
     // rename): a splice that keeps a row also keeps its map entry.
-    if (after.unmapped != 0)
-        return std.fmt.bufPrint(&why_buf, "{d} visible rows lost their path -> name cell entry", .{after.unmapped}) catch "unmapped";
-    return stripes(after);
+    if (after.unmapped != 0) return rig.fail("{d} visible rows lost their path -> name cell entry", .{after.unmapped});
+    // Adjacent rows alternate their zebra stripe.
+    for (after.rows[0 .. after.rows.len - 1], after.rows[1..]) |x, y| if (x.pos + 1 == y.pos and x.alt == y.alt)
+        return rig.fail("rows {d} ({s}) and {d} ({s}) carry the same zebra stripe", .{ x.pos, base(x.path), y.pos, base(y.path) });
 }
 
-/// Null when adjacent rows alternate their zebra stripe.
-fn stripes(l: Listing) ?[]const u8 {
-    for (l.rows[0 .. l.rows.len - 1], l.rows[1..]) |a, b| {
-        if (a.pos + 1 != b.pos or a.alt != b.alt) continue;
-        return std.fmt.bufPrint(&why_buf, "rows {d} ({s}) and {d} ({s}) carry the same zebra stripe", .{
-            a.pos, std.fs.path.basename(a.path), b.pos, std.fs.path.basename(b.path),
-        }) catch "zebra out of phase";
-    }
-    return null;
+/// The keyboard is on `path`.
+fn focusOn(l: Listing, path: []const u8) !void {
+    if (!std.mem.eql(u8, l.focus_path, path)) return rig.fail("keyboard focus is on '{s}' (row {d}), not '{s}'", .{ l.focus_path, l.focus, path });
+}
+
+/// The keyboard and the (single) selection are on `path`.
+fn cursorOn(l: Listing, path: []const u8) !void {
+    try focusOn(l, path);
+    try selectionIs(l, &.{path});
+}
+
+/// The selection is exactly the paths in `want`, in any order.
+fn selectionIs(l: Listing, want: []const []const u8) !void {
+    var found: usize = 0;
+    for (want) |w| for (l.selected) |s| if (std.mem.eql(u8, s, w)) {
+        found += 1;
+    };
+    if (l.selected.len == want.len and found == want.len) return;
+    return rig.fail("the selection is {f}, want {f}", .{ std.json.fmt(l.selected, .{}), std.json.fmt(want, .{}) });
 }
 
 /// Expand a directory with Right, step Down onto its first child, then
 /// collapse the directory by its chevron: the selected child is hidden,
 /// so the selection and the cursor move to the directory, and the first
 /// Down moves on to the row below it.
-fn collapseUnderStage(app: *appdrive.App) ?[]const u8 {
-    const s0 = rows(app, "collapse under the cursor") orelse return "no rows";
-    defer s0.deinit();
-    var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, 3, 3, &pb) orelse return "no suitable directory on screen";
-    const t = findRow(s0.value.listing, path).?;
-    say("collapse under the cursor: {s}, Right, Down, chevron", .{std.fs.path.basename(path)});
-    app.click(g_win, t.label_x, t.y, 1) catch return "click failed";
-    pumpFor(app, 600);
-    const s1 = key(app, "Right", EXPAND_MS, "  Right") orelse return "no rows after Right";
-    defer s1.deinit();
-    const s2 = key(app, "Down", 500, "  Down") orelse return "no rows after Down";
-    defer s2.deinit();
-    const t2 = findRow(s2.value.listing, path) orelse return "the directory left the screen";
-    const child = rowAt(s2.value.listing, t2.pos + 1) orelse return "no child row";
-    if (cursorOn(s2.value.listing, child.path)) |why| return why;
-    app.click(g_win, t2.expander_x, t2.expander_y, 1) catch return "click failed";
-    pumpFor(app, 800);
-    const s3 = rows(app, "  collapsed") orelse return "no rows after collapse";
-    defer s3.deinit();
-    if (stable(s2.value.listing, s3.value.listing, path)) |why| return why;
-    const t3 = findRow(s3.value.listing, path).?;
-    if (t3.expanded) return "the directory did not collapse";
-    if (cursorOn(s3.value.listing, path)) |why| return why;
-    const next = rowAt(s3.value.listing, t3.pos + 1) orelse return "no row below";
-    var next_buf: [512]u8 = undefined;
-    const next_path = next_buf[0..next.path.len];
-    @memcpy(next_path, next.path);
-    const s4 = key(app, "Down", 500, "  Down") orelse return "no rows after Down";
-    defer s4.deinit();
-    if (cursorOn(s4.value.listing, next_path)) |why| return why;
-    if (@abs(s4.value.listing.scroll - s3.value.listing.scroll) > 1) return "Down scrolled the listing";
-    return null;
+fn collapseUnder() !void {
+    const s0 = try rows("collapse under the cursor", null);
+    const dir = try pickDir(s0, 3, 3);
+    rig.say("collapse under the cursor: {s}, Right, Down, chevron", .{base(dir.path)});
+    _ = try click(dir.label_x, dir.y, "  selected", null);
+    _ = try key("Right", "  Right", s0.n_items + 3);
+    const s2 = try key("Down", "  Down", null);
+    const open = try rowOf(s2, dir.path);
+    try cursorOn(s2, (try rowAt(s2, open.pos + 1)).path);
+    const s3 = try click(open.expander_x, open.expander_y, "  collapsed", s0.n_items);
+    try stable(s2, s3, dir.path);
+    const closed = try rowOf(s3, dir.path);
+    if (closed.expanded) return rig.fail("the directory did not collapse", .{});
+    try cursorOn(s3, dir.path);
+    const s4 = try key("Down", "  Down", null);
+    try cursorOn(s4, (try rowAt(s3, closed.pos + 1)).path);
+    if (@abs(s4.scroll - s3.scroll) > 1) return rig.fail("Down scrolled the listing", .{});
 }
 
 /// Expand a directory with Right, step Down onto its first child, move
@@ -256,45 +184,28 @@ fn collapseUnderStage(app: *appdrive.App) ?[]const u8 {
 /// collapse with Left: the selection follows the cursor to the directory,
 /// and Shift+Down extends the range from the directory, not from the
 /// hidden child.
-fn collapseLeftStage(app: *appdrive.App) ?[]const u8 {
-    const s0 = rows(app, "collapse with Left") orelse return "no rows";
-    defer s0.deinit();
-    var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, 3, 3, &pb) orelse return "no suitable directory on screen";
-    const t = findRow(s0.value.listing, path).?;
-    say("collapse with Left: {s}, Right, Down, Ctrl+Up, Left, Shift+Down", .{std.fs.path.basename(path)});
-    app.click(g_win, t.label_x, t.y, 1) catch return "click failed";
-    pumpFor(app, 600);
-    const s1 = key(app, "Right", EXPAND_MS, "  Right") orelse return "no rows after Right";
-    defer s1.deinit();
-    const s2 = key(app, "Down", 500, "  Down") orelse return "no rows after Down";
-    defer s2.deinit();
-    const t2 = findRow(s2.value.listing, path) orelse return "the directory left the screen";
-    const child = rowAt(s2.value.listing, t2.pos + 1) orelse return "no child row";
-    var child_buf: [512]u8 = undefined;
-    const child_path = child_buf[0..child.path.len];
-    @memcpy(child_path, child.path);
-    if (cursorOn(s2.value.listing, child_path)) |why| return why;
-    const s3 = key(app, "ctrl+Up", 500, "  Ctrl+Up") orelse return "no rows after Ctrl+Up";
-    defer s3.deinit();
-    if (!std.mem.eql(u8, s3.value.listing.focus_path, path)) return "Ctrl+Up did not move the cursor to the directory";
-    if (selectionIs(s3.value.listing, &.{child_path})) |why| return why;
-    const s4 = key(app, "Left", 800, "  Left") orelse return "no rows after Left";
-    defer s4.deinit();
-    if (stable(s3.value.listing, s4.value.listing, path)) |why| return why;
-    const t4 = findRow(s4.value.listing, path).?;
-    if (t4.expanded) return "Left did not collapse the directory";
-    if (cursorOn(s4.value.listing, path)) |why| return why;
-    const next = rowAt(s4.value.listing, t4.pos + 1) orelse return "no row below";
-    var next_buf: [512]u8 = undefined;
-    const next_path = next_buf[0..next.path.len];
-    @memcpy(next_path, next.path);
-    const s5 = key(app, "shift+Down", 500, "  Shift+Down") orelse return "no rows after Shift+Down";
-    defer s5.deinit();
-    if (!std.mem.eql(u8, s5.value.listing.focus_path, next_path)) return "Shift+Down did not move the cursor to the next row";
-    if (selectionIs(s5.value.listing, &.{ path, next_path })) |why| return why;
-    if (@abs(s5.value.listing.scroll - s4.value.listing.scroll) > 1) return "Shift+Down scrolled the listing";
-    return null;
+fn collapseLeft() !void {
+    const s0 = try rows("collapse with Left", null);
+    const dir = try pickDir(s0, 3, 3);
+    rig.say("collapse with Left: {s}, Right, Down, Ctrl+Up, Left, Shift+Down", .{base(dir.path)});
+    _ = try click(dir.label_x, dir.y, "  selected", null);
+    _ = try key("Right", "  Right", s0.n_items + 3);
+    const s2 = try key("Down", "  Down", null);
+    const child = try rowAt(s2, (try rowOf(s2, dir.path)).pos + 1);
+    try cursorOn(s2, child.path);
+    const s3 = try key("ctrl+Up", "  Ctrl+Up", null);
+    try focusOn(s3, dir.path);
+    try selectionIs(s3, &.{child.path});
+    const s4 = try key("Left", "  Left", s0.n_items);
+    try stable(s3, s4, dir.path);
+    const closed = try rowOf(s4, dir.path);
+    if (closed.expanded) return rig.fail("Left did not collapse the directory", .{});
+    try cursorOn(s4, dir.path);
+    const next = try rowAt(s4, closed.pos + 1);
+    const s5 = try key("shift+Down", "  Shift+Down", null);
+    try focusOn(s5, next.path);
+    try selectionIs(s5, &.{ dir.path, next.path });
+    if (@abs(s5.scroll - s4.scroll) > 1) return rig.fail("Shift+Down scrolled the listing", .{});
 }
 
 /// A multi-selection across a collapse: select the row above a
@@ -303,586 +214,262 @@ fn collapseLeftStage(app: *appdrive.App) ?[]const u8 {
 /// chevron. The visible row stays selected, the hidden child is
 /// replaced by the directory, the cursor is on the directory, and Down
 /// moves on to the next row alone.
-fn collapseMultiStage(app: *appdrive.App) ?[]const u8 {
-    const s0 = rows(app, "collapse a multi-selection") orelse return "no rows";
-    defer s0.deinit();
-    var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, 3, 3, &pb) orelse return "no suitable directory on screen";
-    const t = findRow(s0.value.listing, path).?;
-    const above = (if (t.pos == 0) null else rowAt(s0.value.listing, t.pos - 1)) orelse return "no row above the directory";
-    var above_buf: [512]u8 = undefined;
-    const above_path = above_buf[0..above.path.len];
-    @memcpy(above_path, above.path);
-    say("collapse a multi-selection: {s} and a child of {s}", .{ std.fs.path.basename(above_path), std.fs.path.basename(path) });
-    app.click(g_win, above.label_x, above.y, 1) catch return "click failed";
-    pumpFor(app, 600);
-    const s1 = key(app, "ctrl+Down", 500, "  Ctrl+Down") orelse return "no rows after Ctrl+Down";
-    defer s1.deinit();
-    if (!std.mem.eql(u8, s1.value.listing.focus_path, path)) return "Ctrl+Down did not move the cursor to the directory";
-    if (selectionIs(s1.value.listing, &.{above_path})) |why| return why;
-    const s2 = key(app, "Right", EXPAND_MS, "  Right") orelse return "no rows after Right";
-    defer s2.deinit();
-    const t2 = findRow(s2.value.listing, path) orelse return "the directory left the screen";
-    if (!t2.expanded) return "Right did not expand the directory";
-    const child = rowAt(s2.value.listing, t2.pos + 1) orelse return "no child row";
-    var child_buf: [512]u8 = undefined;
-    const child_path = child_buf[0..child.path.len];
-    @memcpy(child_path, child.path);
-    const s3 = key(app, "ctrl+Down", 500, "  Ctrl+Down") orelse return "no rows after Ctrl+Down";
-    defer s3.deinit();
-    if (!std.mem.eql(u8, s3.value.listing.focus_path, child_path)) return "Ctrl+Down did not reach the child";
-    const s4 = key(app, "ctrl+space", 500, "  Ctrl+Space") orelse return "no rows after Ctrl+Space";
-    defer s4.deinit();
-    if (selectionIs(s4.value.listing, &.{ above_path, child_path })) |why| return why;
-    const t4 = findRow(s4.value.listing, path) orelse return "the directory left the screen";
-    app.click(g_win, t4.expander_x, t4.expander_y, 1) catch return "click failed";
-    pumpFor(app, 800);
-    const s5 = rows(app, "  collapsed") orelse return "no rows after collapse";
-    defer s5.deinit();
-    if (stable(s4.value.listing, s5.value.listing, path)) |why| return why;
-    const t5 = findRow(s5.value.listing, path).?;
-    if (t5.expanded) return "the directory did not collapse";
-    if (!std.mem.eql(u8, s5.value.listing.focus_path, path))
-        return std.fmt.bufPrint(&why_buf, "keyboard focus is on '{s}', not the collapsed directory", .{s5.value.listing.focus_path}) catch "focus elsewhere";
-    if (selectionIs(s5.value.listing, &.{ above_path, path })) |why| return why;
-    const next = rowAt(s5.value.listing, t5.pos + 1) orelse return "no row below";
-    var next_buf: [512]u8 = undefined;
-    const next_path = next_buf[0..next.path.len];
-    @memcpy(next_path, next.path);
-    const s6 = key(app, "Down", 500, "  Down") orelse return "no rows after Down";
-    defer s6.deinit();
-    if (cursorOn(s6.value.listing, next_path)) |why| return why;
-    return null;
-}
-
-/// Null when the selection is exactly the paths in `want`, in any order.
-fn selectionIs(l: Listing, want: []const []const u8) ?[]const u8 {
-    var ok = l.selected.len == want.len;
-    for (want) |w| {
-        var found = false;
-        for (l.selected) |s| found = found or std.mem.eql(u8, s, w);
-        ok = ok and found;
-    }
-    if (ok) return null;
-    var list_buf: [400]u8 = undefined;
-    var n: usize = 0;
-    for (l.selected) |s| {
-        const piece = std.fmt.bufPrint(list_buf[n..], "{s} ", .{std.fs.path.basename(s)}) catch break;
-        n += piece.len;
-    }
-    return std.fmt.bufPrint(&why_buf, "the selection is [{s}] ({d} rows), want {d} rows ending '{s}'", .{
-        list_buf[0..n], l.selected.len, want.len, std.fs.path.basename(want[want.len - 1]),
-    }) catch "selection differs";
+fn collapseMulti() !void {
+    const s0 = try rows("collapse a multi-selection", null);
+    const dir = try pickDir(s0, 3, 3);
+    const above = try rowAt(s0, dir.pos - 1);
+    rig.say("collapse a multi-selection: {s} and a child of {s}", .{ base(above.path), base(dir.path) });
+    _ = try click(above.label_x, above.y, "  selected", null);
+    const s1 = try key("ctrl+Down", "  Ctrl+Down", null);
+    try focusOn(s1, dir.path);
+    try selectionIs(s1, &.{above.path});
+    const s2 = try key("Right", "  Right", s0.n_items + 3);
+    const open = try rowOf(s2, dir.path);
+    if (!open.expanded) return rig.fail("Right did not expand the directory", .{});
+    const child = try rowAt(s2, open.pos + 1);
+    try focusOn(try key("ctrl+Down", "  Ctrl+Down", null), child.path);
+    const s4 = try key("ctrl+space", "  Ctrl+Space", null);
+    try selectionIs(s4, &.{ above.path, child.path });
+    const still = try rowOf(s4, dir.path);
+    const s5 = try click(still.expander_x, still.expander_y, "  collapsed", s0.n_items);
+    try stable(s4, s5, dir.path);
+    const closed = try rowOf(s5, dir.path);
+    if (closed.expanded) return rig.fail("the directory did not collapse", .{});
+    try focusOn(s5, dir.path);
+    try selectionIs(s5, &.{ above.path, dir.path });
+    try cursorOn(try key("Down", "  Down", null), (try rowAt(s5, closed.pos + 1)).path);
 }
 
 /// With the cursor on a row BELOW a one-child directory, click that
 /// directory's chevron: every row after it shifts down one and flips
 /// its zebra parity, yet none may rebind, lose its stripe phase or
 /// take the cursor with it.
-fn aboveStage(app: *appdrive.App) ?[]const u8 {
-    const s0 = rows(app, "cursor below") orelse return "no rows";
-    defer s0.deinit();
-    var pb: [512]u8 = undefined;
+fn expandAbove() !void {
+    const s0 = try rows("cursor below", null);
     // Select three below, insert one above the selection, then step Down.
-    const path = pickDir(s0.value.listing, 1, 5, &pb) orelse return "no suitable directory on screen";
-    const d = findRow(s0.value.listing, path).?;
-    const r = rowAt(s0.value.listing, d.pos + 3) orelse return "no row three below";
-    var r_buf: [512]u8 = undefined;
-    const r_path = r_buf[0..r.path.len];
-    @memcpy(r_path, r.path);
-    say("cursor below: selecting {s}, then clicking the chevron of {s}", .{ std.fs.path.basename(r_path), std.fs.path.basename(path) });
-    app.click(g_win, r.label_x, r.y, 1) catch return "click failed";
-    pumpFor(app, 600);
-    const s1 = rows(app, "  selected") orelse return "no rows after select";
-    defer s1.deinit();
-    if (cursorOn(s1.value.listing, r_path)) |why| return why;
-    app.click(g_win, d.expander_x, d.expander_y, 1) catch return "click failed";
-    pumpFor(app, EXPAND_MS);
-    const s2 = rows(app, "  expanded above") orelse return "no rows after expand";
-    defer s2.deinit();
-    savePng(app, "above-expanded");
-    if (stable(s1.value.listing, s2.value.listing, path)) |why| return why;
-    if (s2.value.listing.n_items != s1.value.listing.n_items + 1) return "the child was not inserted";
-    if (cursorOn(s2.value.listing, r_path)) |why| return why;
-    const r2 = findRow(s2.value.listing, r_path) orelse return "the cursor row left the screen";
-    const next = rowAt(s2.value.listing, r2.pos + 1) orelse return "no row below the cursor";
-    var next_buf: [512]u8 = undefined;
-    const next_path = next_buf[0..next.path.len];
-    @memcpy(next_path, next.path);
-    const s3 = key(app, "Down", 500, "  Down") orelse return "no rows after Down";
-    defer s3.deinit();
-    if (cursorOn(s3.value.listing, next_path)) |why| return why;
-    const d3 = findRow(s3.value.listing, path) orelse return "the directory left the screen";
-    app.click(g_win, d3.expander_x, d3.expander_y, 1) catch return "click failed";
-    pumpFor(app, 800);
-    const s4 = rows(app, "  collapsed above") orelse return "no rows after collapse";
-    defer s4.deinit();
-    if (stable(s3.value.listing, s4.value.listing, path)) |why| return why;
-    if (cursorOn(s4.value.listing, next_path)) |why| return why;
-    return null;
+    const dir = try pickDir(s0, 1, 5);
+    const row = try rowAt(s0, dir.pos + 3);
+    rig.say("cursor below: selecting {s}, then clicking the chevron of {s}", .{ base(row.path), base(dir.path) });
+    const s1 = try click(row.label_x, row.y, "  selected", null);
+    try cursorOn(s1, row.path);
+    const s2 = try click(dir.expander_x, dir.expander_y, "  expanded above", s1.n_items + 1);
+    rig.shot("above-expanded", .{});
+    try stable(s1, s2, dir.path);
+    if (s2.n_items != s1.n_items + 1) return rig.fail("the child was not inserted", .{});
+    try cursorOn(s2, row.path);
+    const next = try rowAt(s2, (try rowOf(s2, row.path)).pos + 1);
+    const s3 = try key("Down", "  Down", null);
+    try cursorOn(s3, next.path);
+    const open = try rowOf(s3, dir.path);
+    const s4 = try click(open.expander_x, open.expander_y, "  collapsed above", s1.n_items);
+    try stable(s3, s4, dir.path);
+    try cursorOn(s4, next.path);
 }
-
-/// Null when keyboard focus and the (single) selection are on `path`.
-fn cursorOn(l: Listing, path: []const u8) ?[]const u8 {
-    if (!std.mem.eql(u8, l.focus_path, path))
-        return std.fmt.bufPrint(&why_buf, "keyboard focus is on '{s}' (row {d}), not '{s}'", .{ l.focus_path, l.focus, path }) catch "focus elsewhere";
-    if (l.selected.len != 1 or !std.mem.eql(u8, l.selected[0], path))
-        return std.fmt.bufPrint(&why_buf, "the selection is {d} rows ('{s}'), not '{s}'", .{ l.selected.len, if (l.selected.len > 0) l.selected[0] else "", path }) catch "selection elsewhere";
-    return null;
-}
-
-/// Press `key` and return the snapshot after it settled.
-fn key(app: *appdrive.App, spec: []const u8, settle_ms: i64, label: []const u8) ?Snap {
-    app.pressKey(g_win, spec) catch return null;
-    pumpFor(app, settle_ms);
-    return rows(app, label);
-}
-
-const EXPAND_MS = 1500;
 
 /// Click-expand then click-collapse a directory of `kind`.
-fn clickStage(app: *appdrive.App, kind: u32, children: u32, label: []const u8) ?[]const u8 {
-    const s0 = rows(app, label) orelse return "no rows";
-    defer s0.deinit();
-    var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, kind, children, &pb) orelse return "no suitable directory on screen";
-    const t = findRow(s0.value.listing, path).?;
-    say("{s}: clicking the chevron of {s}", .{ label, std.fs.path.basename(path) });
-    app.click(g_win, t.expander_x, t.expander_y, 1) catch return "click failed";
-    pumpFor(app, EXPAND_MS);
-    const s1 = rows(app, "  expanded") orelse return "no rows after expand";
-    defer s1.deinit();
-    savePng(app, "click-expanded");
-    if (stable(s0.value.listing, s1.value.listing, path)) |why| return why;
-    const t1 = findRow(s1.value.listing, path).?;
-    if (!t1.expanded) return "the directory did not expand";
-    if (s1.value.listing.n_items != s0.value.listing.n_items + children) return "the children were not inserted";
-    app.click(g_win, t1.expander_x, t1.expander_y, 1) catch return "click failed";
-    pumpFor(app, 800);
-    const s2 = rows(app, "  collapsed") orelse return "no rows after collapse";
-    defer s2.deinit();
-    if (stable(s1.value.listing, s2.value.listing, path)) |why| return why;
-    if (findRow(s2.value.listing, path).?.expanded) return "the directory did not collapse";
-    if (s2.value.listing.n_items != s0.value.listing.n_items) return "the children were not removed";
-    return null;
+fn byClick(kind: u32, children: u32, label: []const u8) !void {
+    const s0 = try rows(label, null);
+    const dir = try pickDir(s0, kind, children);
+    rig.say("{s}: clicking the chevron of {s}", .{ label, base(dir.path) });
+    const s1 = try click(dir.expander_x, dir.expander_y, "  expanded", s0.n_items + children);
+    rig.shot("click-expanded", .{});
+    try stable(s0, s1, dir.path);
+    const open = try rowOf(s1, dir.path);
+    if (!open.expanded) return rig.fail("the directory did not expand", .{});
+    if (s1.n_items != s0.n_items + children) return rig.fail("the children were not inserted", .{});
+    const s2 = try click(open.expander_x, open.expander_y, "  collapsed", s0.n_items);
+    try stable(s1, s2, dir.path);
+    if ((try rowOf(s2, dir.path)).expanded) return rig.fail("the directory did not collapse", .{});
+    if (s2.n_items != s0.n_items) return rig.fail("the children were not removed", .{});
 }
 
 /// Select a directory of `kind` by clicking it, expand it with Right,
 /// step Down into it and Up back, collapse it with Left and step Down
 /// to its next sibling.
-fn keyStage(app: *appdrive.App, kind: u32, children: u32, label: []const u8) ?[]const u8 {
-    const s0 = rows(app, label) orelse return "no rows";
-    defer s0.deinit();
-    var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, kind, children, &pb) orelse return "no suitable directory on screen";
-    const t = findRow(s0.value.listing, path).?;
-    say("{s}: selecting {s}, then Right", .{ label, std.fs.path.basename(path) });
-    app.click(g_win, t.label_x, t.y, 1) catch return "click failed";
-    pumpFor(app, 600);
-    const s1 = rows(app, "  selected") orelse return "no rows after select";
-    defer s1.deinit();
-    if (cursorOn(s1.value.listing, path)) |why| return why;
+fn byKeys(kind: u32, children: u32, label: []const u8) !void {
+    const s0 = try rows(label, null);
+    const dir = try pickDir(s0, kind, children);
+    rig.say("{s}: selecting {s}, then Right", .{ label, base(dir.path) });
+    const s1 = try click(dir.label_x, dir.y, "  selected", null);
+    try cursorOn(s1, dir.path);
 
-    const s2 = key(app, "Right", EXPAND_MS, "  Right") orelse return "no rows after Right";
-    defer s2.deinit();
-    savePng(app, "key-expanded");
-    if (stable(s1.value.listing, s2.value.listing, path)) |why| return why;
-    const t2 = findRow(s2.value.listing, path).?;
-    if (!t2.expanded) return "Right did not expand the directory";
-    if (s2.value.listing.n_items != s1.value.listing.n_items + children) return "the children were not inserted";
-    if (cursorOn(s2.value.listing, path)) |why| return why;
+    const s2 = try key("Right", "  Right", s1.n_items + children);
+    rig.shot("key-expanded", .{});
+    try stable(s1, s2, dir.path);
+    const open = try rowOf(s2, dir.path);
+    if (!open.expanded) return rig.fail("Right did not expand the directory", .{});
+    if (s2.n_items != s1.n_items + children) return rig.fail("the children were not inserted", .{});
+    try cursorOn(s2, dir.path);
 
-    const below = rowAt(s2.value.listing, t2.pos + 1) orelse return "no row below the expanded one";
-    var below_buf: [512]u8 = undefined;
-    const below_path = below_buf[0..below.path.len];
-    @memcpy(below_path, below.path);
-    const s3 = key(app, "Down", 500, "  Down") orelse return "no rows after Down";
-    defer s3.deinit();
-    if (cursorOn(s3.value.listing, below_path)) |why| return why;
-    const s4 = key(app, "Up", 500, "  Up") orelse return "no rows after Up";
-    defer s4.deinit();
-    if (cursorOn(s4.value.listing, path)) |why| return why;
+    try cursorOn(try key("Down", "  Down", null), (try rowAt(s2, open.pos + 1)).path);
+    const s4 = try key("Up", "  Up", null);
+    try cursorOn(s4, dir.path);
 
-    const s5 = key(app, "Left", 800, "  Left") orelse return "no rows after Left";
-    defer s5.deinit();
-    if (stable(s4.value.listing, s5.value.listing, path)) |why| return why;
-    const t5 = findRow(s5.value.listing, path).?;
-    if (t5.expanded) return "Left did not collapse the directory";
-    if (cursorOn(s5.value.listing, path)) |why| return why;
-    const next = rowAt(s5.value.listing, t5.pos + 1) orelse return "no row below the collapsed one";
-    var next_buf: [512]u8 = undefined;
-    const next_path = next_buf[0..next.path.len];
-    @memcpy(next_path, next.path);
-    const s6 = key(app, "Down", 500, "  Down") orelse return "no rows after Down";
-    defer s6.deinit();
-    if (cursorOn(s6.value.listing, next_path)) |why| return why;
-    return null;
+    const s5 = try key("Left", "  Left", s1.n_items);
+    try stable(s4, s5, dir.path);
+    const closed = try rowOf(s5, dir.path);
+    if (closed.expanded) return rig.fail("Left did not collapse the directory", .{});
+    try cursorOn(s5, dir.path);
+    try cursorOn(try key("Down", "  Down", null), (try rowAt(s5, closed.pos + 1)).path);
 }
 
 /// Expand a `kind 2` directory with Right, walk Down to its `inner`
 /// subdirectory, expand that too and step Down into it.
-fn nestedStage(app: *appdrive.App) ?[]const u8 {
-    const s0 = rows(app, "nested") orelse return "no rows";
-    defer s0.deinit();
-    var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, 2, 3, &pb) orelse return "no suitable directory on screen";
-    const t = findRow(s0.value.listing, path).?;
-    say("nested: selecting {s}, Right, down to inner, Right", .{std.fs.path.basename(path)});
-    app.click(g_win, t.label_x, t.y, 1) catch return "click failed";
-    pumpFor(app, 600);
-    const s1 = key(app, "Right", EXPAND_MS, "  Right") orelse return "no rows after Right";
-    defer s1.deinit();
-    if (stable(s0.value.listing, s1.value.listing, path)) |why| return why;
-    var inner_buf: [600]u8 = undefined;
-    const inner = std.fmt.bufPrint(&inner_buf, "{s}/inner", .{path}) catch return "path";
-    var steps: u32 = 0;
-    var cur = key(app, "Down", 500, "  Down") orelse return "no rows after Down";
-    while (!std.mem.eql(u8, cur.value.listing.focus_path, inner)) {
-        steps += 1;
-        if (steps > 2) {
-            cur.deinit();
-            return "Down never reached the inner directory";
-        }
-        cur.deinit();
-        cur = key(app, "Down", 500, "  Down") orelse return "no rows after Down";
-    }
-    defer cur.deinit();
-    if (cursorOn(cur.value.listing, inner)) |why| return why;
-    const s2 = key(app, "Right", EXPAND_MS, "  Right (inner)") orelse return "no rows after Right";
-    defer s2.deinit();
-    if (stable(cur.value.listing, s2.value.listing, inner)) |why| return why;
-    const ti = findRow(s2.value.listing, inner).?;
-    if (!ti.expanded) return "Right did not expand the inner directory";
-    if (cursorOn(s2.value.listing, inner)) |why| return why;
-    const deep = rowAt(s2.value.listing, ti.pos + 1) orelse return "no row below inner";
-    if (deep.depth != 2) return "the row below inner is not its child";
-    var deep_buf: [600]u8 = undefined;
-    const deep_path = deep_buf[0..deep.path.len];
-    @memcpy(deep_path, deep.path);
-    const s3 = key(app, "Down", 500, "  Down") orelse return "no rows after Down";
-    defer s3.deinit();
-    if (cursorOn(s3.value.listing, deep_path)) |why| return why;
-    return null;
+fn nested() !void {
+    const s0 = try rows("nested", null);
+    const dir = try pickDir(s0, 2, 3);
+    rig.say("nested: selecting {s}, Right, down to inner, Right", .{base(dir.path)});
+    _ = try click(dir.label_x, dir.y, "  selected", null);
+    const s1 = try key("Right", "  Right", s0.n_items + 2);
+    try stable(s0, s1, dir.path);
+    const inner = try std.fmt.allocPrint(rig.arena, "{s}/inner", .{dir.path});
+    const s2 = for (0..3) |_| {
+        const l = try key("Down", "  Down", null);
+        if (std.mem.eql(u8, l.focus_path, inner)) break l;
+    } else return rig.fail("Down never reached the inner directory", .{});
+    try cursorOn(s2, inner);
+    const s3 = try key("Right", "  Right (inner)", s1.n_items + 3);
+    try stable(s2, s3, inner);
+    const open = try rowOf(s3, inner);
+    if (!open.expanded) return rig.fail("Right did not expand the inner directory", .{});
+    try cursorOn(s3, inner);
+    const deep = try rowAt(s3, open.pos + 1);
+    if (deep.depth != 2) return rig.fail("the row below inner is not its child", .{});
+    try cursorOn(try key("Down", "  Down", null), deep.path);
 }
 
 /// Right on an empty directory: nothing inserted, nothing moves, and
 /// Down reaches the next sibling.
-fn emptyStage(app: *appdrive.App) ?[]const u8 {
-    const s0 = rows(app, "empty") orelse return "no rows";
-    defer s0.deinit();
-    var pb: [512]u8 = undefined;
-    const path = pickDir(s0.value.listing, 0, 1, &pb) orelse return "no suitable directory on screen";
-    const t = findRow(s0.value.listing, path).?;
-    say("empty: selecting {s}, then Right", .{std.fs.path.basename(path)});
-    app.click(g_win, t.label_x, t.y, 1) catch return "click failed";
-    pumpFor(app, 600);
-    const s1 = rows(app, "  selected") orelse return "no rows after select";
-    defer s1.deinit();
-    const s2 = key(app, "Right", EXPAND_MS, "  Right") orelse return "no rows after Right";
-    defer s2.deinit();
-    if (stable(s1.value.listing, s2.value.listing, path)) |why| return why;
-    if (s2.value.listing.n_items != s1.value.listing.n_items) return "rows appeared under an empty directory";
-    if (cursorOn(s2.value.listing, path)) |why| return why;
-    const t2 = findRow(s2.value.listing, path).?;
-    const next = rowAt(s2.value.listing, t2.pos + 1) orelse return "no row below";
-    var next_buf: [512]u8 = undefined;
-    const next_path = next_buf[0..next.path.len];
-    @memcpy(next_path, next.path);
-    const s3 = key(app, "Down", 500, "  Down") orelse return "no rows after Down";
-    defer s3.deinit();
-    if (cursorOn(s3.value.listing, next_path)) |why| return why;
-    return null;
+fn empty() !void {
+    const s0 = try rows("empty", null);
+    const dir = try pickDir(s0, 0, 1);
+    rig.say("empty: selecting {s}, then Right", .{base(dir.path)});
+    const s1 = try click(dir.label_x, dir.y, "  selected", null);
+    try rig.app.pressKey(rig.win, "Right");
+    // Time enough for rows that must not come.
+    rig.pump(1500);
+    const s2 = try rows("  Right", null);
+    try stable(s1, s2, dir.path);
+    if (s2.n_items != s1.n_items) return rig.fail("rows appeared under an empty directory", .{});
+    try cursorOn(s2, dir.path);
+    const next = try rowAt(s2, (try rowOf(s2, dir.path)).pos + 1);
+    try cursorOn(try key("Down", "  Down", null), next.path);
 }
 
-/// Whether the rows on screen are the ones the scroll offset asks for: it
-/// moves at once, the rows with the next frame.
-fn rowsFollow(l: Listing) bool {
-    const row_height = l.upper / @as(f64, @floatFromInt(l.n_items));
-    return @abs(l.scroll / row_height - @as(f64, @floatFromInt(l.rows[0].pos))) < 2;
-}
-
-fn scrollDown(app: *appdrive.App, x: f64, y: f64, min_scroll: f64) bool {
-    var i: u32 = 0;
-    while (i < 12) : (i += 1) {
-        app.scroll(g_win, x, y, 0, 3) catch return false;
-        const t0 = clock.nowMs();
-        while (true) {
-            pumpFor(app, 250);
-            const s = rows(app, "scrolling") orelse return false;
-            defer s.deinit();
-            if (rowsFollow(s.value.listing)) {
-                if (s.value.listing.scroll >= min_scroll) return true;
-                break;
-            }
-            if (clock.nowMs() - t0 > 10_000) return false;
-        }
+/// Wheel down to at least 400. The offset moves at once, the rows with the
+/// next frame: wait until those on screen are the ones it asks for.
+fn scrollDown() !void {
+    const l = try rows("at the top", null);
+    const x = l.rows[0].label_x + 40;
+    const y = l.rows[l.rows.len / 2].y;
+    for (0..12) |_| {
+        try rig.app.scroll(rig.win, x, y, 0, 3);
+        var wait = rig.within(10_000);
+        const s = while (wait.more()) {
+            const s = try rows("scrolling", null);
+            const row_height = s.upper / @as(f64, @floatFromInt(s.n_items));
+            if (@abs(s.scroll / row_height - @as(f64, @floatFromInt(s.rows[0].pos))) < 2) break s;
+        } else return rig.fail("the rows did not follow the scroll offset", .{});
+        if (s.scroll >= 400) return;
     }
-    return false;
+    return rig.fail("could not scroll the listing down", .{});
 }
-
-const ColReply = struct {
-    ok: bool = false,
-    listing: struct { columns: []struct { title: []const u8, x: f64, width: f64, y: f64 } = &.{} } = .{},
-};
 
 /// Opt-in measurement (`SKETERM_SMOKE_TREE_BIG=<entries>`): list a folder
 /// that big, then add files to it one at a time, and say what each
 /// render cost. Asserts nothing beyond the listing completing.
-fn bigStage(app: *appdrive.App, rt: []const u8) ?[]const u8 {
-    const env = c.getenv("SKETERM_SMOKE_TREE_BIG") orelse return null;
-    const n = std.fmt.parseInt(u32, std.mem.span(env), 10) catch return "SKETERM_SMOKE_TREE_BIG is not a count";
-    var dir_buf: [200]u8 = undefined;
-    const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}/big", .{rt}, 0) catch return "big dir path";
-    _ = c.mkdir(dir.ptr, 0o755);
-    var i: u32 = 0;
-    while (i < n) : (i += 1) touch("{s}/file-{d:0>6}.txt", .{ dir, i });
-    var req_buf: [256]u8 = undefined;
-    const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"browser-here\",\"pane\":1,\"data\":\"{s}\"}}\n", .{dir}) catch return "browser-here format";
+fn big() !void {
+    const n = std.fmt.parseInt(u32, env.get("SKETERM_SMOKE_TREE_BIG") orelse return, 10) catch
+        return rig.fail("SKETERM_SMOKE_TREE_BIG is not a count", .{});
+    for (0..n) |i| try touch("big/file-{d:0>6}.txt", .{i});
     const t0 = clock.nowMs();
-    const r = ctlsock.roundtrip(g_alloc, app, g_gui_sock, req) orelse return "browser-here roundtrip";
-    g_alloc.free(r);
-    if (waitItems(app, n, t0)) |why| return why;
-    var k: u32 = 0;
-    while (k < 5) : (k += 1) {
+    try rig.tell(.{ .cmd = "browser-here", .pane = 1, .data = rig.path("big", .{}) });
+    try waitItems(n, t0);
+    for (0..5) |k| {
         const t1 = clock.nowMs();
-        touch("{s}/new-{d}.txt", .{ dir, k });
-        if (waitItems(app, n + k + 1, t1)) |why| return why;
-    }
-    return null;
-}
-
-fn waitItems(app: *appdrive.App, want: u32, t0: i64) ?[]const u8 {
-    while (true) {
-        pumpFor(app, 50);
-        const reply = ctlsock.roundtrip(g_alloc, app, g_gui_sock, "{\"cmd\":\"browser-rows\",\"pane\":1}\n") orelse return "browser-rows roundtrip";
-        defer g_alloc.free(reply);
-        const s = std.json.parseFromSlice(Reply, g_alloc, reply, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return "browser-rows JSON";
-        defer s.deinit();
-        const l = s.value.listing;
-        if (l.n_items >= want) {
-            say("big: {d} items after {d} ms; {d} renders, last {d} us (sort {d} us, rows {d} us)", .{ l.n_items, clock.nowMs() - t0, l.renders, l.render_us, l.sort_us, l.list_us });
-            return null;
-        }
-        if (clock.nowMs() - t0 > 180_000) return "the big listing never completed";
+        try touch("big/new-{d}.txt", .{k});
+        try waitItems(n + @as(u32, @intCast(k)) + 1, t1);
     }
 }
 
-pub fn main(init: std.process.Init.Minimal) u8 {
-    var gpa_state: std.heap.DebugAllocator(.{}) = .{};
-    defer _ = gpa_state.deinit();
-    const allocator = gpa_state.allocator();
-    if (!bindir.init(init.args.vector)) return 1;
-    g_alloc = allocator;
+fn waitItems(want: u32, t0: i64) !void {
+    var wait = rig.within(45_000);
+    while (wait.more()) if (listing()) |l| if (l.n_items >= want)
+        return rig.say("big: {d} items after {d} ms; {d} renders, last {d} us (sort {d} us, rows {d} us)", .{ l.n_items, clock.nowMs() - t0, l.renders, l.render_us, l.sort_us, l.list_us });
+    return rig.fail("the big listing never completed", .{});
+}
 
-    if (platform.is_macos) {
-        say("skipped (no Wayland display sessions on macOS)", .{});
-        return 0;
-    }
-    if (!@import("util/lifetime.zig").arm()) return fail("lifetime fence", .{});
+fn touch(comptime fmt: []const u8, args: anytype) !void {
+    _ = try rig.file(try std.fmt.allocPrint(rig.arena, fmt, args), "");
+}
 
-    // Short isolated runtime dir: a long socket path cannot bind and the
-    // GUI would autostart the INSTALLED daemon (CLAUDE.md).
-    var rt_buf: [128]u8 = undefined;
-    const rt = std.fmt.bufPrintSentinel(&rt_buf, "/tmp/skt-{d}", .{c.getpid()}, 0) catch return fail("runtime path", .{});
-    _ = c.mkdir(rt.ptr, 0o700);
-    _ = c.setenv("XDG_RUNTIME_DIR", rt.ptr, 1);
-    _ = c.setenv("XDG_CONFIG_HOME", rt.ptr, 1);
-    _ = c.setenv("XDG_STATE_HOME", rt.ptr, 1);
-    for ([_][*:0]const u8{ "SKETERM_SOCKET", "SKETERM_MUX_SOCKET", "SKETERM_SESSION", "SKETERM_PANE_ID", "SKETERM_SESSION_ORIGIN_ID" }) |name| _ = unsetEnv(name);
-    defer @import("util/pathz.zig").removeTree(rt);
-    // Isolated XDG_CONFIG_HOME races pango/fontconfig unless warmed.
-    _ = c.system("fc-cache >/dev/null 2>&1");
-
-    // ── the folder ────────────────────────────────────────────────
-    var files_buf: [160]u8 = undefined;
-    const files_dir = std.fmt.bufPrintSentinel(&files_buf, "{s}/files", .{rt}, 0) catch return fail("files path", .{});
-    _ = c.mkdir(files_dir.ptr, 0o755);
-    {
-        var i: u32 = 0;
-        while (i < DIRS) : (i += 1) {
-            var d_buf: [256]u8 = undefined;
-            const d = std.fmt.bufPrintSentinel(&d_buf, "{s}/d-{d:0>3}", .{ files_dir, i }, 0) catch continue;
-            _ = c.mkdir(d.ptr, 0o755);
-            const files: u32 = switch (i % 4) {
-                0 => 0,
-                1, 2 => 1,
-                else => 3,
-            };
-            var k: u32 = 0;
-            while (k < files) : (k += 1) touch("{s}/c-{d}.txt", .{ d, k });
-            if (i % 4 == 2) {
-                var n_buf: [300]u8 = undefined;
-                const n = std.fmt.bufPrintSentinel(&n_buf, "{s}/inner", .{d}, 0) catch continue;
-                _ = c.mkdir(n.ptr, 0o755);
-                k = 0;
-                while (k < 3) : (k += 1) touch("{s}/deep-{d}.txt", .{ n, k });
-            }
+/// Click the Name header: adjacent top-level rows say that the order turned.
+fn sortDown() !void {
+    const Columns = struct { listing: struct { columns: []struct { title: []const u8, x: f64, width: f64, y: f64 } = &.{} } = .{} };
+    const l = rig.ask(Columns, .{ .cmd = "browser-columns", .pane = 1 }) orelse return rig.fail("browser-columns: {s}", .{rig.answer});
+    const col = for (l.listing.columns) |col| {
+        if (std.mem.eql(u8, col.title, "Name")) break col;
+    } else return rig.fail("no Name column header", .{});
+    rig.say("sorting: clicking the Name header", .{});
+    try rig.app.click(rig.win, col.x + col.width / 2, col.y, 1);
+    var wait = rig.within(5_000);
+    while (wait.more()) {
+        const s = try rows("sorted", null);
+        for (s.rows[0 .. s.rows.len - 1], s.rows[1..]) |a, b| {
+            if (a.depth != 0 or b.depth != 0 or a.pos + 1 != b.pos) continue;
+            if (std.mem.order(u8, base(a.path), base(b.path)) == .gt) return;
+            break;
         }
-        i = 0;
-        while (i < FILES) : (i += 1) touch("{s}/f-{d:0>3}.txt", .{ files_dir, i });
     }
+    return rig.fail("the Name header did not reverse the sort", .{});
+}
 
-    // ── private daemon ────────────────────────────────────────────
-    const mux_pid = c.fork();
-    if (mux_pid < 0) return fail("mux fork", .{});
-    if (mux_pid == 0) {
-        platform.dieWithParent();
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.@"sketerm-mux"), "--broker", null };
-        _ = c.execv(bindir.path(.@"sketerm-mux"), @ptrCast(@constCast(&argv)));
-        c._exit(127);
+fn run() !void {
+    for (0..DIRS) |i| {
+        _ = try rig.folder(try std.fmt.allocPrint(rig.arena, "files/d-{d:0>3}", .{i}));
+        for (0..([_]usize{ 0, 1, 1, 3 })[i % 4]) |k| try touch("files/d-{d:0>3}/c-{d}.txt", .{ i, k });
+        if (i % 4 == 2) for (0..3) |k| try touch("files/d-{d:0>3}/inner/deep-{d}.txt", .{ i, k });
     }
-    daemon_pid = mux_pid;
-    var sock_buf: [256]u8 = undefined;
-    const mux_sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/sketerm/mux.sock", .{rt}, 0) catch return fail("sock path", .{});
-    var waited: u32 = 0;
-    while (c.access(mux_sock.ptr, c.F_OK) != 0) {
-        _ = c.usleep(50_000);
-        waited += 1;
-        if (waited > 100) return fail("private mux socket never appeared", .{});
-    }
-    g_mux_sock = mux_sock;
+    for (0..FILES) |i| try touch("files/f-{d:0>3}.txt", .{i});
     // Zebra stripes on: an odd number of inserted children flips the
     // parity of every row after them, the case most likely to rebind.
-    {
-        var pl_buf: [200]u8 = undefined;
-        const pl = std.fmt.bufPrintSentinel(&pl_buf, "{s}/sketerm/places.json", .{rt}, 0) catch return fail("places path", .{});
-        const f = c.fopen(pl.ptr, "wb") orelse return fail("writing places.json", .{});
-        _ = c.fputs("{\"zebra\":true}\n", f);
-        _ = c.fclose(f);
-    }
+    _ = try rig.file("sketerm/places.json", "{\"zebra\":true}\n");
 
-    // ── display session + viewer (BEFORE the GUI) ─────────────────
-    var wl_z: [4096:0]u8 = undefined;
-    {
-        const r = smokecli.runDisplayCli(allocator, &.{ "create", "--name", SESSION, "--ttl", TTL, "--size", "1600x1000", "--json", "--socket", mux_sock });
-        defer allocator.free(r.out);
-        if (r.code != 0) return fail("display create failed", .{});
-        display_ready = true;
-        var parsed = std.json.parseFromSlice(smokecli.CreateReply, allocator, r.out, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
-            return fail("display create JSON", .{});
-        defer parsed.deinit();
-        const wl = parsed.value.environment.WAYLAND_DISPLAY;
-        if (wl.len == 0 or wl[0] != '/') return fail("no absolute WAYLAND_DISPLAY", .{});
-        _ = std.fmt.bufPrintSentinel(&wl_z, "{s}", .{wl}, 0) catch return fail("WAYLAND_DISPLAY too long", .{});
-    }
-    drive = appdrive.App.attachExisting(allocator, SESSION, null, mux_sock, null) catch
-        return fail("could not attach a viewer", .{});
-    const app = drive.?;
+    try rig.open("1600x1000");
+    try rig.start(.{});
+    try rig.resize(1200, 700);
+    try rig.tell(.{ .cmd = "browser-here", .pane = 1, .data = rig.path("files", .{}) });
+    const l = try rows("initial", DIRS + FILES);
+    if (l.n_items < DIRS + FILES) return rig.fail("only {d} rows listed", .{l.n_items});
+    try scrollDown();
+    rig.shot("1-scrolled", .{});
 
-    // ── the GUI ───────────────────────────────────────────────────
-    const pid = c.fork();
-    if (pid < 0) return fail("fork", .{});
-    if (pid == 0) {
-        platform.dieWithParent();
-        var id_buf: [64]u8 = undefined;
-        const app_id = std.fmt.bufPrintSentinel(&id_buf, "dev.sker.sketerm.treesmoke.p{d}", .{c.getpid()}, 0) catch c._exit(127);
-        _ = c.setenv("SKETERM_APP_ID", app_id.ptr, 1);
-        _ = c.setenv("WAYLAND_DISPLAY", &wl_z, 1);
-        _ = c.setenv("GDK_BACKEND", "wayland", 1);
-        _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        _ = c.setenv("GTK_A11Y", "none", 1);
-        _ = c.setenv("SKETERM_WELCOME", "0", 1);
-        _ = c.setenv("SKETERM_VERIFY_TREE", "1", 1);
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), null };
-        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
-        c._exit(127);
-    }
-    child_pid = pid;
-    if (!app.waitFirstWindow(60_000)) return fail("the GUI never committed a window", .{});
-    for (app.windows.items) |w| if (!w.popup and w.w > 0) {
-        g_win = w.id;
-        break;
-    };
-    if (g_win == 0) return fail("no toplevel window", .{});
-    var gui_buf: [256]u8 = undefined;
-    g_gui_sock = std.fmt.bufPrintSentinel(&gui_buf, "{s}/sketerm/{d}.sock", .{ rt, child_pid }, 0) catch return fail("GUI socket path", .{});
-    {
-        const t0 = clock.nowMs();
-        while (true) {
-            pumpFor(app, 200);
-            if (ctlsock.roundtrip(allocator, app, g_gui_sock, "{\"cmd\":\"list\"}\n")) |r| {
-                defer allocator.free(r);
-                if (std.mem.indexOf(u8, r, "\"ok\":true") != null) break;
-            }
-            if (clock.nowMs() - t0 > 30_000) return fail("the GUI control socket never answered", .{});
-        }
-    }
-    app.resizeWindow(g_win, 1200, 700) catch return fail("sizing the window", .{});
-    pumpFor(app, 1500);
+    rig.stage = "click expand/collapse (zig-out/smoke-tree-click-expanded.png)";
+    try byClick(3, 3, "click, three children");
+    rig.stage = "click expand/collapse (odd count)";
+    try byClick(1, 1, "click, one child");
+    rig.stage = "Right/Down/Up/Left (zig-out/smoke-tree-key-expanded.png)";
+    try byKeys(3, 3, "keys, three children");
+    rig.stage = "nested expand";
+    try nested();
+    rig.stage = "empty directory";
+    try empty();
+    rig.stage = "expand above the cursor (zig-out/smoke-tree-above-expanded.png)";
+    try expandAbove();
+    rig.stage = "collapse under the cursor";
+    try collapseUnder();
+    rig.stage = "collapse a selected child with Left";
+    try collapseLeft();
+    rig.stage = "collapse a multi-selection";
+    try collapseMulti();
 
-    // ── the file view, scrolled down ──────────────────────────────
-    {
-        var req_buf: [256]u8 = undefined;
-        const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"browser-here\",\"pane\":1,\"data\":\"{s}\"}}\n", .{files_dir}) catch return fail("browser-here format", .{});
-        const r = ctlsock.roundtrip(allocator, app, g_gui_sock, req) orelse return fail("browser-here roundtrip", .{});
-        defer allocator.free(r);
-        if (std.mem.indexOf(u8, r, "\"ok\":true") == null) return fail("browser-here refused: {s}", .{r});
-    }
-    pumpFor(app, 2500);
-    var sx: f64 = 0;
-    var sy: f64 = 0;
-    {
-        const s = rows(app, "initial") orelse return fail("no rows in the listing", .{});
-        defer s.deinit();
-        const l = s.value.listing;
-        if (l.n_items < DIRS + FILES) return fail("only {d} rows listed", .{l.n_items});
-        sx = l.rows[0].label_x + 40;
-        sy = l.rows[l.rows.len / 2].y;
-    }
-    if (!scrollDown(app, sx, sy, 400)) return fail("could not scroll the listing down", .{});
-    savePng(app, "1-scrolled");
+    rig.stage = "a descending sort";
+    try sortDown();
+    try scrollDown();
+    try byKeys(1, 1, "sorted, keys");
+    try byClick(3, 3, "sorted, click");
 
-    if (clickStage(app, 3, 3, "click, three children")) |why| return fail("click expand/collapse: {s} (zig-out/smoke-tree-click-expanded.png)", .{why});
-    if (clickStage(app, 1, 1, "click, one child")) |why| return fail("click expand/collapse (odd count): {s}", .{why});
-    if (keyStage(app, 3, 3, "keys, three children")) |why| return fail("Right/Down/Up/Left: {s} (zig-out/smoke-tree-key-expanded.png)", .{why});
-    if (nestedStage(app)) |why| return fail("nested expand: {s}", .{why});
-    if (emptyStage(app)) |why| return fail("empty directory: {s}", .{why});
-    if (aboveStage(app)) |why| return fail("expand above the cursor: {s} (zig-out/smoke-tree-above-expanded.png)", .{why});
-    if (collapseUnderStage(app)) |why| return fail("collapse under the cursor: {s}", .{why});
-    if (collapseLeftStage(app)) |why| return fail("collapse a selected child with Left: {s}", .{why});
-    if (collapseMultiStage(app)) |why| return fail("collapse a multi-selection: {s}", .{why});
-
-    // ── the same under a descending sort ──────────────────────────
-    {
-        const reply = ctlsock.roundtrip(allocator, app, g_gui_sock, "{\"cmd\":\"browser-columns\",\"pane\":1}\n") orelse return fail("browser-columns", .{});
-        defer allocator.free(reply);
-        const p = std.json.parseFromSlice(ColReply, allocator, reply, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return fail("browser-columns JSON", .{});
-        defer p.deinit();
-        var clicked = false;
-        for (p.value.listing.columns) |col| if (std.mem.eql(u8, col.title, "Name")) {
-            say("sorting: clicking the Name header", .{});
-            app.click(g_win, col.x + col.width / 2, col.y, 1) catch return fail("header click", .{});
-            clicked = true;
-            break;
-        };
-        if (!clicked) return fail("no Name column header", .{});
-        pumpFor(app, 1200);
-        const s = rows(app, "sorted") orelse return fail("no rows after sorting", .{});
-        defer s.deinit();
-        const l = s.value.listing;
-        // Descending by name: any two adjacent top-level rows say so.
-        var reversed = false;
-        for (l.rows[0 .. l.rows.len - 1], l.rows[1..]) |a, b| {
-            if (a.depth != 0 or b.depth != 0 or a.pos + 1 != b.pos) continue;
-            reversed = std.mem.order(u8, std.fs.path.basename(a.path), std.fs.path.basename(b.path)) == .gt;
-            break;
-        }
-        if (!reversed) return fail("the Name header did not reverse the sort", .{});
-    }
-    if (!scrollDown(app, sx, sy, 400)) return fail("could not scroll the sorted listing down", .{});
-    if (keyStage(app, 1, 1, "sorted, keys")) |why| return fail("sorted Right/Down/Up/Left: {s}", .{why});
-    if (clickStage(app, 3, 3, "sorted, click")) |why| return fail("sorted click expand/collapse: {s}", .{why});
-
-    if (bigStage(app, rt)) |why| return fail("big folder: {s}", .{why});
-    say("PASS: expanding and collapsing rows keeps the scroll, the rows on screen and the keyboard cursor", .{});
-    teardown();
-    return 0;
-}
-
-fn touch(comptime fmt: []const u8, args: anytype) void {
-    var p_buf: [400]u8 = undefined;
-    const p = std.fmt.bufPrintSentinel(&p_buf, fmt, args, 0) catch return;
-    const f = c.fopen(p.ptr, "wb") orelse return;
-    _ = c.fclose(f);
+    rig.stage = "big folder";
+    try big();
+    rig.say("PASS: expanding and collapsing rows keeps the scroll, the rows on screen and the keyboard cursor", .{});
 }
