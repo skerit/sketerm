@@ -130,6 +130,8 @@ const CrossCopy = struct {
     retryable_transport: bool = false,
     /// What the failure is to a client that is no transport one (`failKind`).
     fail_kind: []const u8 = "permanent",
+    /// The destination does not hold the copy, whatever phase was reached.
+    unproven: bool = false,
     /// Replace the destination file only while it is this version.
     only_if: ?OnlyIf = null,
     /// Set while a reconnect is being reported, so the notice reaches
@@ -299,7 +301,7 @@ const CrossCopy = struct {
         if (needsCleanupRetry(self.move, self.retryable_transport, phase)) {
             return cancelCleanupRetry(self.failedReason());
         }
-        if (self.move and fsjournal.phaseRank(phase) >= fsjournal.phaseRank("copied")) {
+        if (self.move and !self.unproven and fsjournal.phaseRank(phase) >= fsjournal.phaseRank("copied")) {
             // Past "copied" the destination is verified and installed
             // under its final name; only source cleanup remains. A bare
             // "failed" here reads as data loss, which it is not.
@@ -931,6 +933,16 @@ const CrossCopy = struct {
             }.lessThan);
         }
 
+        /// Of a sorted manifest: what `rel` is, or null when it is not in it.
+        fn kindOf(self: *const Manifest, rel: []const u8) ?ManifestKind {
+            const at = std.sort.binarySearch(ManifestItem, self.items.items, rel, struct {
+                fn order(wanted: []const u8, item: ManifestItem) std.math.Order {
+                    return std.mem.order(u8, wanted, item.rel);
+                }
+            }.order) orelse return null;
+            return self.items.items[at].kind;
+        }
+
         fn append(self: *Manifest, rel: []const u8, e: fsdrive.Entry) !void {
             const rel_owned = try self.allocator.dupe(u8, rel);
             errdefer self.allocator.free(rel_owned);
@@ -1311,6 +1323,36 @@ const CrossCopy = struct {
             };
             return true;
         }
+    }
+
+    /// Take from a stage an earlier attempt left what the source no longer has,
+    /// or has as something else: the copy only adds, and an entry too many
+    /// would fail every later attempt at the final check.
+    fn pruneStage(self: *CrossCopy, manifest: *const Manifest, stage: []const u8) bool {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const root = self.statProbe(.dst, arena.allocator(), stage) orelse return !self.retryable_transport;
+        if (!std.mem.eql(u8, root.kind, "dir")) return self.deleteOwnedDestinationPath(stage);
+        var have = Manifest{ .allocator = self.allocator };
+        defer have.deinit();
+        if (!self.buildManifestSide(.dst, &have, stage, "")) return false;
+        have.sort();
+        // Children sort after their folder, so backwards empties it first.
+        var i = have.items.items.len;
+        while (i > 0) {
+            i -= 1;
+            const item = &have.items.items[i];
+            if (manifest.kindOf(item.rel) == item.kind) continue;
+            if (std.mem.endsWith(u8, item.rel, PART_SUFFIX) and
+                manifest.kindOf(item.rel[0 .. item.rel.len - PART_SUFFIX.len]) == .file) continue;
+            var path_buf: [4096]u8 = undefined;
+            const path = treePath(&path_buf, stage, item.rel) orelse {
+                self.fail("destination staging path is too long: {s}", .{tailOf(stage)});
+                return false;
+            };
+            if (!self.deleteOwnedDestinationPath(path)) return false;
+        }
+        return true;
     }
 
     /// Remove the journaled no-replace stage without following symlinks.
@@ -2101,6 +2143,8 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
                 return emitError("transfer could not persist its destination staging path");
         }
         copy_dst = durable.destination_stage;
+        if (resume_phase == 0 and spec.destination_stage.len != 0 and std.mem.eql(u8, root.kind, "dir") and
+            !cc.pruneStage(&manifest, copy_dst)) return cc.emitFailure();
     }
     // A no-replace destination that already exists is a collision —
     // UNLESS this restarted job can show a journaled prior attempt AND
@@ -2228,7 +2272,10 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             durable.quarantine = makeSourceQuarantine(spec.src, spec.job_id, &quarantine_buf) orelse
                 return emitError("cannot create source quarantine path");
         }
-        if (!cc.verifyDestination(&manifest, active_src, spec.dst, root)) return cc.emitFailure();
+        if (!cc.verifyDestination(&manifest, active_src, spec.dst, root)) {
+            cc.unproven = true;
+            return cc.emitFailure();
+        }
         if (!persistCrossPhase(spec, "copied", &cc.progress, durable))
             return emitError("copy completed but its durable move phase could not be saved");
         if (!cc.quarantineSource(spec.src, durable)) return cc.emitFailure();
@@ -2247,7 +2294,17 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     delayForTest("SKETERM_FSJOB_QUARANTINE_DELAY_MS");
     if (cc.canceled())
         return finishMoveCancellation(allocator, cancellationSpec(spec, "copied", durable, &cc.progress));
-    if (!cc.verifyDestination(&manifest, active_src, spec.dst, root)) return cc.emitFailure();
+    if (!cc.verifyDestination(&manifest, active_src, spec.dst, root)) {
+        cc.unproven = true;
+        // Two host names or paths can lead to one folder, and then taking the
+        // source away took the copy too. Nothing is deleted yet: give it back.
+        if (!cc.retryable_transport and resume_phase < fsjournal.phaseRank("quarantined")) {
+            cc.fail_len = 0;
+            if (cc.restoreQuarantine(spec.src, durable.quarantine))
+                cc.fail("nothing was moved: {s} does not keep the copy; is it the source under another name?", .{tailOf(spec.dst)});
+        }
+        return cc.emitFailure();
+    }
     if (resume_phase < fsjournal.phaseRank("quarantined")) {
         if (!persistCrossPhase(spec, "quarantined", &cc.progress, durable)) {
             if (captured) _ = cc.restoreQuarantine(spec.src, durable.quarantine);

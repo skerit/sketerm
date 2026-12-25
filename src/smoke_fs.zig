@@ -3502,17 +3502,15 @@ fn crossStage(
                 .transfer_token = "xdev-stale-transfer",
             }) catch failErr("cross: retry stale-stage XDEV move", fs.lastErr());
             const stale_res = collectJob(&fs, stale_retry, 180_000);
-            if (!stale_res.is("error")) fail("cross: stale staged entry was silently installed");
-            if (!exists(stale_src)) fail("cross: stale-stage refusal deleted the current source root");
-            if (exists(stale_dst)) fail("cross: stale-stage refusal installed the destination root");
-            var stale_arena = std.heap.ArenaAllocator.init(allocator);
-            defer stale_arena.deinit();
-            if (fsjournal.load(stale_arena.allocator(), stale_journal)) |parsed_value| {
-                var parsed = parsed_value;
-                defer parsed.deinit();
-                if (parsed.value.destination_stage.len > 0)
-                    pathz.removeTree(parsed.value.destination_stage);
-            } else |_| {}
+            // What the source lost meanwhile is not brought back, and does not
+            // keep the rest from arriving.
+            if (!stale_res.is("done")) failErr("cross: a stage with a removed entry could not be resumed", stale_res.messageText());
+            if (exists(stale_src)) fail("cross: resumed stale-stage move left its source");
+            var stale_child: [2][256]u8 = undefined;
+            if (exists(std.fmt.bufPrint(&stale_child[0], "{s}/removed.bin", .{stale_dst}) catch unreachable))
+                fail("cross: stale staged entry was silently installed");
+            if (fileSize(std.fmt.bufPrint(&stale_child[1], "{s}/zz-tail.bin", .{stale_dst}) catch unreachable) != 8 << 20)
+                fail("cross: resumed stale-stage move lost an entry");
         }
     }
 
@@ -3598,6 +3596,20 @@ fn crossStage(
         if (!std.mem.eql(u8, &got, &expected)) fail("cross: collision damaged destination");
         if (!std.mem.eql(u8, res.kindText(), "exists") or !std.mem.eql(u8, retry_res.kindText(), "exists"))
             failErr("cross: a taken name was not named as the cause", retry_res.messageText());
+    }
+
+    // Two names can lead to one computer: a move onto itself changes nothing.
+    {
+        var paths: [2][256]u8 = undefined;
+        const own = std.fmt.bufPrint(&paths[0], "{s}/own", .{dir}) catch unreachable;
+        const itself = std.fmt.bufPrint(&paths[1], "{s}/same.txt", .{own}) catch unreachable;
+        mkdirAt(own);
+        touch(own, "same.txt", "only copy");
+        const job = fs.startCrossCopy("ssh:127.0.0.1", itself, "", itself, .{ .resumable = true, .delete_src = true }) catch
+            failErr("cross: start move onto itself", fs.lastErr());
+        if (!collectJob(&fs, job, 120_000).is("error")) fail("cross: a move onto itself reported success");
+        expectText(itself, "only copy", "cross: a move onto itself lost the file");
+        expectOnly(&fs, own, "same.txt");
     }
 
     // Opened from another computer, edited here, sent back: it replaces the
