@@ -164,25 +164,25 @@ fn childAppId(comptime name: []const u8) [:0]const u8 {
 /// how a "failed" run used to leave its whole process fleet running.
 fn reap(pid: c.pid_t, sig: c_int, grace_ms: u32) void {
     if (pid <= 0) return;
-    _ = c.kill(pid, sig);
+    // A pid that was waited for before can be somebody else's by now.
     var status: c_int = 0;
+    const found = c.waitpid(pid, &status, c.WNOHANG);
+    if (found != 0) return if (found == pid) noteCrash(pid, status);
+    // Read now: a process that is ending has no command line any more.
+    var buf: [1024]u8 = undefined;
+    const argv = platform.argvOfPid(pid, &buf) orelse buf[0..0];
+    std.mem.replaceScalar(u8, argv, 0, ' ');
+    _ = c.kill(pid, sig);
     var waited: u32 = 0;
     while (waited < grace_ms) : (waited += 20) {
         if (c.waitpid(pid, &status, c.WNOHANG) == pid) return noteCrash(pid, status);
         _ = c.usleep(20_000);
     }
-    if (grace_ms > 0) noteHung(pid, grace_ms);
+    // Said, not failed on: beside many other programs a window ends late too.
+    if (grace_ms > 0) std.debug.print("smoke-e2e: pid {d} did not end within {d} ms of being asked to and was killed: {s}\n", .{ pid, grace_ms, argv });
     _ = c.kill(pid, c.SIGKILL);
     _ = c.waitpid(pid, &status, 0);
     noteCrash(pid, status);
-}
-
-/// Said, not failed on: beside many other programs a window ends late too.
-fn noteHung(pid: c.pid_t, grace_ms: u32) void {
-    var buf: [1024]u8 = undefined;
-    const argv = platform.argvOfPid(pid, &buf) orelse buf[0..0];
-    std.mem.replaceScalar(u8, argv, 0, ' ');
-    std.debug.print("smoke-e2e: pid {d} did not end within {d} ms of being asked to and was killed: {s}\n", .{ pid, grace_ms, argv });
 }
 
 /// A child of this run died of a fault of its own; `teardown` then ends the run red.
