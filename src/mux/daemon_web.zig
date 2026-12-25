@@ -7,6 +7,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const wire = @import("wire.zig");
 const dmod = @import("daemon.zig");
+const testdaemon = @import("testdaemon.zig");
 const webroute = @import("../web/route.zig");
 const Daemon = dmod.Daemon;
 const Client = dmod.Client;
@@ -96,23 +97,17 @@ test "a packed 0xRRGGBB site color splits into its channels" {
 
 test "a web op refusal echoes the request id the client correlates by" {
     const t = std.testing;
-    const a = t.allocator;
-    var cl = Client{ .allocator = a, .fd = -1 };
-    defer cl.rbuf.deinit(a);
-    defer cl.wbuf.deinit(a);
-    defer cl.audio_wbuf.deinit(a);
-    webReplyErr(&cl, 77, "unknown web op");
-    const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.web_reply, reply.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"req\":77") != null);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"ok\":false") != null);
+    const d = try testdaemon.bare(.worker);
+    defer d.deinit();
+    const cl = try testdaemon.client(d, 1);
+    webReplyErr(cl, 77, "unknown web op");
+    const refusal = try testdaemon.answer(cl, .web_reply);
+    try testdaemon.expectWords("\"req\":77", refusal);
+    try testdaemon.expectWords("\"ok\":false", refusal);
     // A worker refuses every profile op: the store must outlive clients.
-    cl.wbuf.clearRetainingCapacity();
-    var empty: [0]u8 = .{};
-    var worker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..], .role = .worker };
     var err: []const u8 = "";
-    try t.expect(webProfileStore(&worker, "inst", &err) == null);
-    try t.expect(std.mem.indexOf(u8, err, "broker") != null);
+    try t.expect(webProfileStore(d, "inst", &err) == null);
+    try testdaemon.expectWords("broker", err);
 }
 
 pub fn webReplyErr(cl: *Client, req: u32, msg: []const u8) void {

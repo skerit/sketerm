@@ -192,50 +192,35 @@ pub fn deinit(d: *Daemon) void {
 
 const t = std.testing;
 const platform = @import("../util/platform.zig");
+const testdaemon = @import("testdaemon.zig");
 const ASK = "{\"scope\":\"host\"}";
 
-/// A worker with one session and a broker, joined by a real control channel.
+/// A worker with one session and two clients, and a broker, joined by a real
+/// control channel.
 const Pair = struct {
     worker: *Daemon,
-    broker: Daemon,
+    broker: *Daemon,
     /// The broker's record of that worker.
     record: *Worker,
-    clients: [2]Client = undefined,
+    clients: [2]*Client,
 
-    fn init(self: *Pair) !void {
-        const a = t.allocator;
+    fn init() !Pair {
         var fds: [2]c_int = undefined;
         try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&fds, daemon_control.WORKER_META_BUF));
-        self.worker = try daemon_control.initWorker(a, fds[1], "", "");
-        const s = try self.worker.spawnSession(.{ .name = "mine", .argv = &.{ "/bin/sh", "-c", "read x" }, .local = true });
-        try self.worker.sessions.append(a, s);
-        self.broker = .{ .allocator = a, .listen_fd = -1, .sock_path = @constCast("") };
-        self.record = try addSession(&self.broker, "mine", fds[0]);
-        for (&self.clients, 0..) |*cl, i| {
-            cl.* = .{ .allocator = a, .fd = -1, .id = @intCast(41 + i) };
-            try self.worker.clients.append(a, cl);
-        }
+        const worker = try daemon_control.initWorker(t.allocator, fds[1], "", "");
+        _ = try testdaemon.spawn(worker, .{ .name = "mine", .argv = &.{ "/bin/sh", "-c", "read x" }, .local = true });
+        const broker = try testdaemon.bare(.broker);
+        return .{
+            .worker = worker,
+            .broker = broker,
+            .record = try testdaemon.hosted(broker, "mine", fds[0]),
+            .clients = .{ try testdaemon.client(worker, 41), try testdaemon.client(worker, 42) },
+        };
     }
 
     fn deinit(self: *Pair) void {
-        for (&self.clients) |*cl| {
-            cl.rbuf.deinit(t.allocator);
-            cl.wbuf.deinit(t.allocator);
-            cl.audio_wbuf.deinit(t.allocator);
-        }
-        // They are not the worker's to free.
-        self.worker.clients.clearRetainingCapacity();
         self.worker.deinit();
-        for (self.broker.workers.items) |w| w.deinit();
-        self.broker.workers.deinit(t.allocator);
-    }
-
-    fn addSession(broker: *Daemon, name: []const u8, control_fd: c_int) !*Worker {
-        const a = t.allocator;
-        const w = try a.create(Worker);
-        w.* = .{ .allocator = a, .name = try a.dupe(u8, name), .origin_name = try a.dupe(u8, name), .origin_id = "10000000000000000000000000000001".*, .pid = 1, .control_fd = control_fd };
-        try broker.workers.append(a, w);
-        return w;
+        self.broker.deinit();
     }
 
     /// Let both ends handle what the other sent, until neither has anything left.
@@ -243,14 +228,14 @@ const Pair = struct {
         while (true) {
             var idle = true;
             if (readable(self.record.control_fd)) {
-                daemon_control.brokerOnWorkerControl(&self.broker, self.record);
+                daemon_control.brokerOnWorkerControl(self.broker, self.record);
                 idle = false;
             }
             if (readable(self.worker.control_fd)) {
                 daemon_control.workerOnControl(self.worker);
                 idle = false;
             }
-            if (tick(&self.broker, nowMs(), 500) != 500) idle = false;
+            if (tick(self.broker, nowMs(), 500) != 500) idle = false;
             if (idle) return;
         }
     }
@@ -270,32 +255,26 @@ const Reply = struct {
 
 /// The one frame waiting for `cl`, taken.
 fn takeReply(arena: std.mem.Allocator, cl: *Client) !Reply {
-    const got = (try wire.peelFrame(cl.wbuf.items)) orelse return error.NoReply;
-    try t.expectEqual(wire.FrameType.welcome, got.frame.ftype);
-    const reply = try std.json.parseFromSliceLeaky(Reply, arena, got.frame.payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-    try t.expectEqual(cl.wbuf.items.len, got.consumed);
-    cl.wbuf.clearRetainingCapacity();
-    return reply;
+    return std.json.parseFromSliceLeaky(Reply, arena, try testdaemon.answer(cl, .welcome), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
 }
 
 test "an attached client gets the whole computer, in as many datagrams as that takes" {
-    var p: Pair = undefined;
-    try p.init();
+    var p = try Pair.init();
     defer p.deinit();
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     // As ever: its own session, and no word of a scope.
-    p.worker.handleList(&p.clients[0], "");
-    var own = try takeReply(a, &p.clients[0]);
+    p.worker.handleList(p.clients[0], "");
+    var own = try takeReply(a, p.clients[0]);
     try t.expectEqual(@as(usize, 1), own.sessions.len);
     try t.expectEqualStrings("", own.scope);
     try t.expect(own.machine == null);
     // Nor does a scope it does not know, or nonsense, change that.
     for ([_][]const u8{ "{\"scope\":\"planet\"}", "{\"scope\":7}", "host" }) |payload| {
-        p.worker.handleList(&p.clients[0], payload);
-        own = try takeReply(a, &p.clients[0]);
+        p.worker.handleList(p.clients[0], payload);
+        own = try takeReply(a, p.clients[0]);
         try t.expectEqualStrings("", own.scope);
     }
 
@@ -303,15 +282,15 @@ test "an attached client gets the whole computer, in as many datagrams as that t
     const title: [200]u8 = @splat('t');
     var name_buf: [16]u8 = undefined;
     for (0..1500) |i| {
-        const w = try Pair.addSession(&p.broker, try std.fmt.bufPrint(&name_buf, "s{d}", .{i}), -1);
+        const w = try testdaemon.hosted(p.broker, try std.fmt.bufPrint(&name_buf, "s{d}", .{i}), -1);
         w.replaceOwned(&w.title, &title);
     }
-    p.worker.handleList(&p.clients[0], ASK);
+    p.worker.handleList(p.clients[0], ASK);
     // Somebody else asks meanwhile and shares the answer.
-    p.worker.handleList(&p.clients[1], ASK);
+    p.worker.handleList(p.clients[1], ASK);
     try t.expectEqual(@as(usize, 0), p.clients[0].wbuf.items.len);
     p.exchange();
-    for (&p.clients) |*cl| {
+    for (p.clients) |cl| {
         try t.expect(cl.wbuf.items.len > 20 * CHUNK);
         const all = try takeReply(a, cl);
         try t.expectEqualStrings(wire.HOST_SCOPE, all.scope);
@@ -323,34 +302,32 @@ test "an attached client gets the whole computer, in as many datagrams as that t
     try t.expect(p.worker.host_list == null and p.record.list_answer == null);
 
     // A client that asks a broker itself hears the same scope, whatever it sends.
-    var direct = Client{ .allocator = t.allocator, .fd = -1 };
-    defer direct.wbuf.deinit(t.allocator);
-    p.broker.handleList(&direct, "");
-    try t.expectEqualStrings(wire.HOST_SCOPE, (try takeReply(a, &direct)).scope);
+    const direct = try testdaemon.client(p.broker, 1);
+    p.broker.handleList(direct, "");
+    try t.expectEqualStrings(wire.HOST_SCOPE, (try takeReply(a, direct)).scope);
 }
 
 test "a client that left gets nothing, and those who stay get the answer" {
-    var p: Pair = undefined;
-    try p.init();
+    var p = try Pair.init();
     defer p.deinit();
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
-    for (&p.clients) |*cl| p.worker.handleList(cl, ASK);
+    for (p.clients) |cl| p.worker.handleList(cl, ASK);
     p.clients[0].dead = true;
     _ = p.worker.clients.orderedRemove(0);
+    defer p.clients[0].deinit();
     p.exchange();
     try t.expectEqual(@as(usize, 0), p.clients[0].wbuf.items.len);
-    try t.expectEqualStrings(wire.HOST_SCOPE, (try takeReply(arena.allocator(), &p.clients[1])).scope);
+    try t.expectEqualStrings(wire.HOST_SCOPE, (try takeReply(arena.allocator(), p.clients[1])).scope);
 }
 
 test "without a broker, or an answer in time, a worker answers for itself" {
-    var p: Pair = undefined;
-    try p.init();
+    var p = try Pair.init();
     defer p.deinit();
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cl = &p.clients[0];
+    const cl = p.clients[0];
 
     // 1. A broker that does not answer (an older one): the wait ends.
     p.worker.handleList(cl, ASK);
@@ -393,20 +370,19 @@ test "without a broker, or an answer in time, a worker answers for itself" {
 }
 
 test "a worker that does not read never holds the broker up, and its answer is dropped" {
-    var p: Pair = undefined;
-    try p.init();
+    var p = try Pair.init();
     defer p.deinit();
     const title: [200]u8 = @splat('t');
     for (0..1500) |_| {
-        const w = try Pair.addSession(&p.broker, "s", -1);
+        const w = try testdaemon.hosted(p.broker, "s", -1);
         w.replaceOwned(&w.title, &title);
     }
-    p.worker.handleList(&p.clients[0], ASK);
+    p.worker.handleList(p.clients[0], ASK);
     const before = nowMs();
-    daemon_control.brokerOnWorkerControl(&p.broker, p.record);
+    daemon_control.brokerOnWorkerControl(p.broker, p.record);
     const since = p.record.list_answer.?.since_ms;
-    try t.expectEqual(RETRY_MS, tick(&p.broker, since + 1, 500));
+    try t.expectEqual(RETRY_MS, tick(p.broker, since + 1, 500));
     try t.expect(nowMs() - before < 1000);
-    try t.expectEqual(@as(i32, 500), tick(&p.broker, since + WAIT_MS, 500));
+    try t.expectEqual(@as(i32, 500), tick(p.broker, since + WAIT_MS, 500));
     try t.expect(p.record.list_answer == null);
 }

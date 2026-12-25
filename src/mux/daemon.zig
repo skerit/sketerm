@@ -55,6 +55,7 @@ const webfindbin = @import("../web/findbin.zig");
 const webpresence = @import("../web/webpresence.zig");
 const shell_util = @import("shell.zig");
 const platform = @import("../util/platform.zig");
+const testdaemon = @import("testdaemon.zig");
 const lifetime = @import("../util/lifetime.zig");
 const relisten = @import("relisten.zig");
 const Foreground = @import("foreground.zig").Foreground;
@@ -156,13 +157,9 @@ test "a renamed session still answers to its immutable spawn name" {
 
 test "a dead rename requester frees the pending worker rename slot" {
     const t = std.testing;
-    const a = t.allocator;
-    var empty: [0]u8 = .{};
-    var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer d.clients.deinit(a);
-    const cl = try a.create(Client);
-    cl.* = .{ .allocator = a, .fd = -1, .id = 7, .dead = true };
-    try d.clients.append(a, cl);
+    const d = try testdaemon.bare(.broker);
+    defer d.deinit();
+    (try testdaemon.client(d, 7)).dead = true;
     d.worker_rename_request = .{ .request_id = 3, .requester_id = 7 };
     d.reap();
     try t.expect(d.worker_rename_request == null);
@@ -172,14 +169,9 @@ test "a dead rename requester frees the pending worker rename slot" {
 test "reap drops a dead client's in-flight listing before freeing the client" {
     const t = std.testing;
     const a = t.allocator;
-    var empty: [0]u8 = .{};
-    var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer d.clients.deinit(a);
-    defer d.fs_listings.deinit(a);
-
-    const cl = try a.create(Client);
-    cl.* = .{ .allocator = a, .fd = -1, .id = 11 };
-    try d.clients.append(a, cl);
+    const d = try testdaemon.bare(.broker);
+    defer d.deinit();
+    const cl = try testdaemon.client(d, 11);
 
     // A plain `fs_op list` (no view): dropFsViewAt does not cover it,
     // so only reap's own fs_listings sweep can retire it. Without one,
@@ -1743,16 +1735,10 @@ test "surface icon cache replays every live surface independently" {
 
 test "daemon startup preserves live owners and socket inode ownership" {
     const t = std.testing;
-    var path_buf: [256:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-daemon-owner-{d}.sock", .{c.getpid()}, 0);
-    var lock_buf: [280:0]u8 = undefined;
-    const lock_path = try std.fmt.bufPrintSentinel(&lock_buf, "{s}.lock", .{path}, 0);
-    _ = c.unlink(path.ptr);
-    _ = c.unlink(lock_path.ptr);
-    defer {
-        _ = c.unlink(path.ptr);
-        _ = c.unlink(lock_path.ptr);
-    }
+    const dir = pathz.TempDir.make("daemon") orelse return error.SkipZigTest;
+    defer dir.remove();
+    var path_buf: [80:0]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/mux.sock", .{dir.path()}, 0);
 
     var first = try Daemon.init(t.allocator, path);
     var first_live = true;
@@ -1771,16 +1757,10 @@ test "daemon startup preserves live owners and socket inode ownership" {
 
 test "daemon startup recovers a refused stale socket" {
     const t = std.testing;
-    var path_buf: [256:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-daemon-stale-{d}.sock", .{c.getpid()}, 0);
-    var lock_buf: [280:0]u8 = undefined;
-    const lock_path = try std.fmt.bufPrintSentinel(&lock_buf, "{s}.lock", .{path}, 0);
-    _ = c.unlink(path.ptr);
-    _ = c.unlink(lock_path.ptr);
-    defer {
-        _ = c.unlink(path.ptr);
-        _ = c.unlink(lock_path.ptr);
-    }
+    const dir = pathz.TempDir.make("daemon") orelse return error.SkipZigTest;
+    defer dir.remove();
+    var path_buf: [80:0]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/mux.sock", .{dir.path()}, 0);
 
     const fd = @import("../util/platform.zig").socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
     try t.expect(fd >= 0);
@@ -1796,18 +1776,9 @@ test "daemon startup recovers a refused stale socket" {
 
 test "a closed lifetime fence stops the daemon on the next tick" {
     const t = std.testing;
-    var path_buf: [256:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-daemon-fence-{d}.sock", .{c.getpid()}, 0);
-    var lock_buf: [280:0]u8 = undefined;
-    const lock_path = try std.fmt.bufPrintSentinel(&lock_buf, "{s}.lock", .{path}, 0);
-    _ = c.unlink(path.ptr);
-    _ = c.unlink(lock_path.ptr);
-    defer {
-        _ = c.unlink(path.ptr);
-        _ = c.unlink(lock_path.ptr);
-    }
-    var d = try Daemon.init(t.allocator, path);
-    defer d.deinit();
+    var td = try testdaemon.TestDaemon.init();
+    defer td.deinit();
+    const d = td.d;
 
     var fds: [2]c_int = undefined;
     try t.expect(c.pipe(&fds) == 0);
@@ -1826,17 +1797,7 @@ test "a closed lifetime fence stops the daemon on the next tick" {
 
 test "--idle-exit retires a daemon holding nothing; 0 never does" {
     const t = std.testing;
-    var path_buf: [256:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-daemon-idle-{d}.sock", .{c.getpid()}, 0);
-    var lock_buf: [280:0]u8 = undefined;
-    const lock_path = try std.fmt.bufPrintSentinel(&lock_buf, "{s}.lock", .{path}, 0);
-    _ = c.unlink(path.ptr);
-    _ = c.unlink(lock_path.ptr);
-    defer {
-        _ = c.unlink(path.ptr);
-        _ = c.unlink(lock_path.ptr);
-    }
-    var d = try Daemon.init(t.allocator, path);
+    const d = try testdaemon.bare(.broker);
     defer d.deinit();
 
     // Default: client-less forever (`reap` is the per-tick sweep the
@@ -1860,99 +1821,47 @@ test "--idle-exit retires a daemon holding nothing; 0 never does" {
     // Something held resets the clock rather than letting it run on.
     d.running = true;
     d.idle_since_ms = nowMs() - 10_000;
-    var a_client = try t.allocator.create(Client);
-    a_client.* = .{ .fd = -1, .allocator = t.allocator, .id = 1 };
-    try d.clients.append(t.allocator, a_client);
+    _ = try testdaemon.client(d, 1);
     d.reap();
     try t.expect(d.running);
     try t.expectEqual(@as(i64, 0), d.idle_since_ms);
-    _ = d.clients.pop();
-    a_client.deinit();
 }
 
 test "lsp_open resolves the root remotely, bridges stdio bytes, and reaps on close" {
     const t = std.testing;
-    const muxclient = @import("client.zig");
-    var path_buf: [256:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-daemon-lsp-{d}.sock", .{c.getpid()}, 0);
-    var lock_buf: [280:0]u8 = undefined;
-    const lock_path = try std.fmt.bufPrintSentinel(&lock_buf, "{s}.lock", .{path}, 0);
-    _ = c.unlink(path.ptr);
-    _ = c.unlink(lock_path.ptr);
-    defer {
-        _ = c.unlink(path.ptr);
-        _ = c.unlink(lock_path.ptr);
-    }
-    var d = try Daemon.init(t.allocator, path);
-    defer d.deinit();
+    var td = try testdaemon.TestDaemon.init();
+    defer td.deinit();
+    const d = td.d;
 
-    // A project tree whose marker sits one level above the document:
-    // the daemon must answer the MARKER directory as the root.
-    var root_buf: [256:0]u8 = undefined;
-    const root = try std.fmt.bufPrintSentinel(&root_buf, "/tmp/sketerm-lsp-root-{d}", .{c.getpid()}, 0);
-    var sub_buf: [256:0]u8 = undefined;
-    const sub = try std.fmt.bufPrintSentinel(&sub_buf, "{s}/src", .{root}, 0);
-    var mark_buf: [256:0]u8 = undefined;
+    var root_buf: [64:0]u8 = undefined;
+    const root = try std.fmt.bufPrintSentinel(&root_buf, "{s}/root", .{td.dir.path()}, 0);
+    var sub_buf: [64:0]u8 = undefined;
+    const sub = try std.fmt.bufPrintSentinel(&sub_buf, "{s}/sub", .{root}, 0);
+    var mark_buf: [64:0]u8 = undefined;
     const mark = try std.fmt.bufPrintSentinel(&mark_buf, "{s}/rootmark", .{root}, 0);
     _ = c.mkdir(root.ptr, 0o700);
     _ = c.mkdir(sub.ptr, 0o700);
-    {
-        const f = c.fopen(mark.ptr, "wb") orelse return error.TestSetupFailed;
-        _ = c.fclose(f);
-    }
-    defer {
-        _ = c.unlink(mark.ptr);
-        _ = c.rmdir(sub.ptr);
-        _ = c.rmdir(root.ptr);
-    }
+    _ = c.close(c.creat(mark.ptr, 0o600));
 
-    var conn = try muxclient.Conn.connect(t.allocator, path);
-    defer conn.deinit();
-
-    const Pump = struct {
-        fn next(dm: *Daemon, cn: *muxclient.Conn) !muxclient.Conn.OwnedFrame {
-            var spins: usize = 0;
-            while (spins < 4000) : (spins += 1) {
-                try dm.tick(0);
-                if (!cn.fillAvailable()) return error.Disconnected;
-                if (try cn.takeFrame()) |f| return f;
-                _ = c.usleep(1000);
-            }
-            return error.Timeout;
-        }
-    };
-
-    const Reply = struct {
-        req: u32 = 0,
-        ok: bool = false,
-        chan: u32 = 0,
-        name: []const u8 = "",
-        root: []const u8 = "",
-    };
+    const Reply = struct { req: u32 = 0, ok: bool = false, chan: u32 = 0, name: []const u8 = "", root: []const u8 = "" };
 
     // 1. No candidate installed -> silent ok:false, no channel.
-    try conn.sendJson(.lsp_open, .{
+    try td.conn.sendJson(.lsp_open, .{
         .req = @as(u32, 7),
         .dir = @as([]const u8, sub),
-        .servers = [_]Daemon.LspOpenSrv{
-            .{ .name = "nope", .command = "sketerm-no-such-binary-xyz" },
-        },
+        .servers = [_]Daemon.LspOpenSrv{.{ .name = "nope", .command = "sketerm-no-such-binary-xyz" }},
     });
     {
-        const f = try Pump.next(d, &conn);
-        defer f.deinit(t.allocator);
-        try t.expectEqual(wire.FrameType.lsp_reply, f.ftype);
-        var parsed = try std.json.parseFromSlice(Reply, t.allocator, f.payload, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        try t.expectEqual(@as(u32, 7), parsed.value.req);
-        try t.expect(!parsed.value.ok);
+        const refused = try td.reply(Reply, .lsp_reply);
+        defer refused.deinit();
+        try t.expectEqualDeep(Reply{ .req = 7 }, refused.value);
         try t.expectEqual(@as(usize, 0), d.channels.items.len);
     }
 
     // 2. The first candidate is missing, the second (`cat`) is not: the
     // daemon walks the list, resolves the marker root, spawns, answers
     // chan_open then lsp_reply.
-    try conn.sendJson(.lsp_open, .{
+    try td.conn.sendJson(.lsp_open, .{
         .req = @as(u32, 8),
         .dir = @as([]const u8, sub),
         .servers = [_]Daemon.LspOpenSrv{
@@ -1960,74 +1869,37 @@ test "lsp_open resolves the root remotely, bridges stdio bytes, and reaps on clo
             .{ .name = "echo", .command = "cat", .root_files = "rootmark" },
         },
     });
-    var chan_id: u32 = 0;
+    const chan_id = try td.opened(.lsp);
     {
-        const f = try Pump.next(d, &conn);
-        defer f.deinit(t.allocator);
-        try t.expectEqual(wire.FrameType.chan_open, f.ftype);
-        const co = wire.decodeChanOpen(f.payload).?;
-        try t.expectEqual(wire.ChannelKind.lsp, co.kind);
-        chan_id = co.id;
-    }
-    {
-        const f = try Pump.next(d, &conn);
-        defer f.deinit(t.allocator);
-        try t.expectEqual(wire.FrameType.lsp_reply, f.ftype);
-        var parsed = try std.json.parseFromSlice(Reply, t.allocator, f.payload, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        try t.expect(parsed.value.ok);
-        try t.expectEqual(@as(u32, 8), parsed.value.req);
-        try t.expectEqual(chan_id, parsed.value.chan);
-        try t.expectEqualStrings("echo", parsed.value.name);
-        try t.expectEqualStrings(root, parsed.value.root);
+        const ok = try td.reply(Reply, .lsp_reply);
+        defer ok.deinit();
+        try t.expectEqualDeep(Reply{ .req = 8, .ok = true, .chan = chan_id, .name = "echo", .root = root }, ok.value);
     }
 
     // 3. Bytes bridge both ways (`cat` echoes its stdin).
+    var payload: [4 + 5]u8 = undefined;
+    std.mem.writeInt(u32, payload[0..4], chan_id, .little);
+    @memcpy(payload[4..], "ping\n");
+    try td.conn.sendFrame(.chan_data, &payload);
     {
-        var payload: [4 + 5]u8 = undefined;
-        std.mem.writeInt(u32, payload[0..4], chan_id, .little);
-        @memcpy(payload[4..], "ping\n");
-        try conn.sendFrame(.chan_data, &payload);
-        const f = try Pump.next(d, &conn);
+        const f = try td.next();
         defer f.deinit(t.allocator);
         try t.expectEqual(wire.FrameType.chan_data, f.ftype);
-        try t.expectEqual(chan_id, wire.decodeChanId(f.payload).?);
-        try t.expectEqualStrings("ping\n", f.payload[4..]);
+        try t.expectEqualStrings(&payload, f.payload);
     }
 
     // 4. chan_close kills the child (SIGTERM -> reap) and empties both
     // the channel list and the reap list — nothing zombifies.
-    {
-        var payload: [4]u8 = undefined;
-        std.mem.writeInt(u32, payload[0..4], chan_id, .little);
-        try conn.sendFrame(.chan_close, &payload);
-        var spins: usize = 0;
-        while (spins < 4000) : (spins += 1) {
-            try d.tick(0);
-            if (d.channels.items.len == 0 and d.lsp_reaps.items.len == 0) break;
-            _ = c.usleep(1000);
-        }
-        try t.expectEqual(@as(usize, 0), d.channels.items.len);
-        try t.expectEqual(@as(usize, 0), d.lsp_reaps.items.len);
-    }
+    try td.conn.sendFrame(.chan_close, payload[0..4]);
+    try td.settle();
 }
 
 test "a remote language server's stderr tail rides its chan_close" {
     const t = std.testing;
-    const muxclient = @import("client.zig");
-    var path_buf: [256:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-daemon-lsperr-{d}.sock", .{c.getpid()}, 0);
-    var lock_buf: [280:0]u8 = undefined;
-    const lock_path = try std.fmt.bufPrintSentinel(&lock_buf, "{s}.lock", .{path}, 0);
-    var script_buf: [256:0]u8 = undefined;
-    const script = try std.fmt.bufPrintSentinel(&script_buf, "/tmp/sketerm-lsperr-{d}.sh", .{c.getpid()}, 0);
-    _ = c.unlink(path.ptr);
-    _ = c.unlink(lock_path.ptr);
-    defer {
-        _ = c.unlink(path.ptr);
-        _ = c.unlink(lock_path.ptr);
-        _ = c.unlink(script.ptr);
-    }
+    var td = try testdaemon.TestDaemon.init();
+    defer td.deinit();
+    var script_buf: [64:0]u8 = undefined;
+    const script = try std.fmt.bufPrintSentinel(&script_buf, "{s}/lsp.sh", .{td.dir.path()}, 0);
     {
         // A server that explains itself on stderr, floods past the tail's
         // window first, and dies.
@@ -2038,51 +1910,31 @@ test "a remote language server's stderr tail rides its chan_close" {
         _ = c.fclose(f);
         _ = c.chmod(script.ptr, 0o755);
     }
-    var d = try Daemon.init(t.allocator, path);
-    defer d.deinit();
-    var conn = try muxclient.Conn.connect(t.allocator, path);
-    defer conn.deinit();
-    try conn.sendJson(.lsp_open, .{
+    try td.conn.sendJson(.lsp_open, .{
         .req = @as(u32, 1),
         .dir = @as([]const u8, "/tmp"),
         .servers = [_]Daemon.LspOpenSrv{.{ .name = "broken", .command = script }},
     });
-    var tail: ?[]u8 = null;
-    defer if (tail) |b| t.allocator.free(b);
-    var spins: usize = 0;
-    while (tail == null and spins < 4000) : (spins += 1) {
-        try d.tick(0);
-        if (!conn.fillAvailable()) return error.Disconnected;
-        while (try conn.takeFrame()) |f| {
-            defer f.deinit(t.allocator);
-            if (f.ftype == .chan_close) tail = try t.allocator.dupe(u8, f.payload[4..]);
-        }
-        _ = c.usleep(1000);
-    }
-    const got = tail orelse return error.NoChanClose;
+    const last = while (true) {
+        const f = try td.next();
+        if (f.ftype == .chan_close) break f;
+        f.deinit(t.allocator);
+    };
+    defer last.deinit(t.allocator);
+    const got = last.payload[4..];
     // The last words survive the flood; the window stays bounded.
     try t.expect(std.mem.indexOf(u8, got, "fatal: toolchain not found") != null);
     try t.expect(got.len <= stderrtail.CAPACITY);
     try t.expect(std.mem.indexOf(u8, got, "noise line 0\n") == null);
 }
 
+const WebHelperReply = struct { req: u32 = 0, ok: bool = false, chan: u32 = 0, @"error": []const u8 = "" };
+
 test "web_helper_open: missing helper is a described refusal, a spawn bridges a channel" {
     const t = std.testing;
-    const muxclient = @import("client.zig");
-    var path_buf: [256:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-daemon-web-{d}.sock", .{c.getpid()}, 0);
-    var lock_buf: [280:0]u8 = undefined;
-    const lock_path = try std.fmt.bufPrintSentinel(&lock_buf, "{s}.lock", .{path}, 0);
-    _ = c.unlink(path.ptr);
-    _ = c.unlink(lock_path.ptr);
-    defer {
-        _ = c.unlink(path.ptr);
-        _ = c.unlink(lock_path.ptr);
-    }
-    var d = try Daemon.init(t.allocator, path);
-    defer d.deinit();
-    var conn = try muxclient.Conn.connect(t.allocator, path);
-    defer conn.deinit();
+    var td = try testdaemon.TestDaemon.init();
+    defer td.deinit();
+    const d = td.d;
 
     // The env pin is authoritative (findbin); tests running inside a
     // sketerm pane inherit real env, so save + restore it exactly.
@@ -2090,32 +1942,15 @@ test "web_helper_open: missing helper is a described refusal, a spawn bridges a 
     try saved.take("SKETERM_WEB_BIN");
     defer saved.restore();
 
-    const Pump = struct {
-        fn next(dm: *Daemon, cn: *muxclient.Conn) !muxclient.Conn.OwnedFrame {
-            var spins: usize = 0;
-            while (spins < 4000) : (spins += 1) {
-                try dm.tick(0);
-                if (!cn.fillAvailable()) return error.Disconnected;
-                if (try cn.takeFrame()) |f| return f;
-                _ = c.usleep(1000);
-            }
-            return error.Timeout;
-        }
-    };
-    const Reply = struct { req: u32 = 0, ok: bool = false, chan: u32 = 0, @"error": []const u8 = "" };
-
     // 1. No helper on this host: described ok:false, no channel.
     _ = c.setenv("SKETERM_WEB_BIN", "/no/such/sketerm-webengine-test", 1);
-    try conn.sendJson(.web_helper_open, .{ .req = @as(u32, 5) });
+    try td.conn.sendJson(.web_helper_open, .{ .req = @as(u32, 5) });
     {
-        const f = try Pump.next(d, &conn);
-        defer f.deinit(t.allocator);
-        try t.expectEqual(wire.FrameType.web_helper_reply, f.ftype);
-        var parsed = try std.json.parseFromSlice(Reply, t.allocator, f.payload, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        try t.expectEqual(@as(u32, 5), parsed.value.req);
-        try t.expect(!parsed.value.ok);
-        try t.expect(std.mem.indexOf(u8, parsed.value.@"error", "not installed") != null);
+        const refused = try td.reply(WebHelperReply, .web_helper_reply);
+        defer refused.deinit();
+        try t.expectEqual(@as(u32, 5), refused.value.req);
+        try t.expect(!refused.value.ok);
+        try testdaemon.expectWords("not installed", refused.value.@"error");
         try t.expectEqual(@as(usize, 0), d.channels.items.len);
     }
 
@@ -2136,118 +1971,54 @@ test "web_helper_open: missing helper is a described refusal, a spawn bridges a 
         return error.NoTrueBinary;
     };
     _ = c.setenv("SKETERM_WEB_BIN", stand_in, 1);
-    try conn.sendJson(.web_helper_open, .{ .req = @as(u32, 6) });
-    var chan_id: u32 = 0;
+    try td.conn.sendJson(.web_helper_open, .{ .req = @as(u32, 6) });
+    const chan_id = try td.opened(.web_helper);
     {
-        const f = try Pump.next(d, &conn);
-        defer f.deinit(t.allocator);
-        try t.expectEqual(wire.FrameType.chan_open, f.ftype);
-        const co = wire.decodeChanOpen(f.payload).?;
-        try t.expectEqual(wire.ChannelKind.web_helper, co.kind);
-        chan_id = co.id;
-    }
-    {
-        const f = try Pump.next(d, &conn);
-        defer f.deinit(t.allocator);
-        try t.expectEqual(wire.FrameType.web_helper_reply, f.ftype);
-        var parsed = try std.json.parseFromSlice(Reply, t.allocator, f.payload, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        try t.expect(parsed.value.ok);
-        try t.expectEqual(@as(u32, 6), parsed.value.req);
-        try t.expectEqual(chan_id, parsed.value.chan);
-    }
-    {
-        const f = try Pump.next(d, &conn);
-        defer f.deinit(t.allocator);
-        try t.expectEqual(wire.FrameType.chan_close, f.ftype);
-        try t.expectEqual(chan_id, wire.decodeChanId(f.payload).?);
+        const ok = try td.reply(WebHelperReply, .web_helper_reply);
+        defer ok.deinit();
+        try t.expectEqualDeep(WebHelperReply{ .req = 6, .ok = true, .chan = chan_id }, ok.value);
+        const closed = try td.next();
+        defer closed.deinit(t.allocator);
+        try t.expectEqual(wire.FrameType.chan_close, closed.ftype);
+        try t.expectEqual(chan_id, wire.decodeChanId(closed.payload).?);
     }
     // The dead child is reaped through the lsp grace path; nothing
     // zombifies and no channel lingers.
-    var spins: usize = 0;
-    while (spins < 4000) : (spins += 1) {
-        try d.tick(0);
-        if (d.channels.items.len == 0 and d.lsp_reaps.items.len == 0) break;
-        _ = c.usleep(1000);
-    }
-    try t.expectEqual(@as(usize, 0), d.channels.items.len);
-    try t.expectEqual(@as(usize, 0), d.lsp_reaps.items.len);
+    try td.settle();
+}
+
+/// A stand-in helper: a listener at `folder`/web.sock.
+fn standInHelper(buf: *[80:0]u8, folder: []const u8) !struct { fd: c_int, path: [:0]const u8 } {
+    const path = try std.fmt.bufPrintSentinel(buf, "{s}/web.sock", .{folder}, 0);
+    const fd = platform.socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
+    errdefer _ = c.close(fd);
+    var addr: c.struct_sockaddr_un = undefined;
+    try fillSockaddrUn(&addr, path);
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) != 0) return error.BindFailed;
+    if (c.listen(fd, 4) != 0) return error.ListenFailed;
+    _ = c.fcntl(fd, c.F_SETFL, c.O_NONBLOCK);
+    return .{ .fd = fd, .path = path };
 }
 
 test "web_helper_connect: bridges a helper serving beside the daemon socket, describes an absent one" {
     const t = std.testing;
-    const muxclient = @import("client.zig");
-    var dir_buf: [128:0]u8 = undefined;
-    const dir = try std.fmt.bufPrintSentinel(&dir_buf, "/tmp/sk-webc-{d}", .{c.getpid()}, 0);
-    _ = c.mkdir(dir.ptr, 0o700);
-    var path_buf: [160:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/mux.sock", .{dir}, 0);
-    var lock_buf: [180:0]u8 = undefined;
-    const lock_path = try std.fmt.bufPrintSentinel(&lock_buf, "{s}.lock", .{path}, 0);
-    var helper_buf: [160:0]u8 = undefined;
-    const helper_path = try std.fmt.bufPrintSentinel(&helper_buf, "{s}/web.sock", .{dir}, 0);
-    _ = c.unlink(path.ptr);
-    _ = c.unlink(lock_path.ptr);
-    _ = c.unlink(helper_path.ptr);
-    defer {
-        _ = c.unlink(path.ptr);
-        _ = c.unlink(lock_path.ptr);
-        _ = c.unlink(helper_path.ptr);
-        _ = c.rmdir(dir.ptr);
-    }
-    // A stand-in helper: a listener at the direct route's socket.
-    const lfd = platform.socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
-    try t.expect(lfd >= 0);
-    defer _ = c.close(lfd);
-    {
-        var addr = std.mem.zeroes(c.struct_sockaddr_un);
-        addr.sun_family = c.AF_UNIX;
-        @memcpy(addr.sun_path[0..helper_path.len], helper_path);
-        try t.expect(c.bind(lfd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) == 0);
-        try t.expect(c.listen(lfd, 4) == 0);
-        _ = c.fcntl(lfd, c.F_SETFL, c.O_NONBLOCK);
-    }
-    var d = try Daemon.init(t.allocator, path);
-    defer d.deinit();
-    var conn = try muxclient.Conn.connect(t.allocator, path);
-    defer conn.deinit();
-    const Pump = struct {
-        fn next(dm: *Daemon, cn: *muxclient.Conn) !muxclient.Conn.OwnedFrame {
-            var spins: usize = 0;
-            while (spins < 4000) : (spins += 1) {
-                try dm.tick(0);
-                if (!cn.fillAvailable()) return error.Disconnected;
-                if (try cn.takeFrame()) |f| return f;
-                _ = c.usleep(1000);
-            }
-            return error.Timeout;
-        }
-    };
-    const Reply = struct { req: u32 = 0, ok: bool = false, chan: u32 = 0, @"error": []const u8 = "" };
+    var td = try testdaemon.TestDaemon.init();
+    defer td.deinit();
+    const d = td.d;
+    var helper_buf: [80:0]u8 = undefined;
+    const helper = try standInHelper(&helper_buf, td.dir.path());
+    defer _ = c.close(helper.fd);
 
     // 1. The helper answers: chan_open (kind web_helper) then ok, and the
     // stand-in sees the daemon's connection arrive.
-    try conn.sendJson(.web_helper_connect, .{ .req = @as(u32, 7), .session = "" });
-    var chan_id: u32 = 0;
+    try td.conn.sendJson(.web_helper_connect, .{ .req = @as(u32, 7), .session = "" });
+    const chan_id = try td.opened(.web_helper);
     {
-        const f = try Pump.next(d, &conn);
-        defer f.deinit(t.allocator);
-        try t.expectEqual(wire.FrameType.chan_open, f.ftype);
-        const co = wire.decodeChanOpen(f.payload).?;
-        try t.expectEqual(wire.ChannelKind.web_helper, co.kind);
-        chan_id = co.id;
+        const ok = try td.reply(WebHelperReply, .web_helper_reply);
+        defer ok.deinit();
+        try t.expectEqualDeep(WebHelperReply{ .req = 7, .ok = true, .chan = chan_id }, ok.value);
     }
-    {
-        const f = try Pump.next(d, &conn);
-        defer f.deinit(t.allocator);
-        try t.expectEqual(wire.FrameType.web_helper_reply, f.ftype);
-        var parsed = try std.json.parseFromSlice(Reply, t.allocator, f.payload, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        try t.expect(parsed.value.ok);
-        try t.expectEqual(@as(u32, 7), parsed.value.req);
-        try t.expectEqual(chan_id, parsed.value.chan);
-    }
-    var afd = c.accept(lfd, null, null);
+    var afd = c.accept(helper.fd, null, null);
     try t.expect(afd >= 0);
     defer if (afd >= 0) {
         _ = c.close(afd);
@@ -2291,7 +2062,7 @@ test "web_helper_connect: bridges a helper serving beside the daemon socket, des
 
         var got: usize = 0;
         while (true) {
-            const f = try Pump.next(d, &conn);
+            const f = try td.next();
             defer f.deinit(t.allocator);
             try t.expectEqual(chan_id, std.mem.readInt(u32, f.payload[0..4], .little));
             if (f.ftype == .chan_close) break;
@@ -2305,103 +2076,50 @@ test "web_helper_connect: bridges a helper serving beside the daemon socket, des
     }
 
     // 2. No helper: a described refusal, no channel.
-    _ = c.unlink(helper_path.ptr);
-    try conn.sendJson(.web_helper_connect, .{ .req = @as(u32, 8), .session = "web-1-nope" });
-    while (true) {
-        const f = try Pump.next(d, &conn);
-        defer f.deinit(t.allocator);
-        if (f.ftype == .chan_close) continue;
-        try t.expectEqual(wire.FrameType.web_helper_reply, f.ftype);
-        var parsed = try std.json.parseFromSlice(Reply, t.allocator, f.payload, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        try t.expectEqual(@as(u32, 8), parsed.value.req);
-        try t.expect(!parsed.value.ok);
-        try t.expect(std.mem.indexOf(u8, parsed.value.@"error", "not running") != null);
-        break;
-    }
+    _ = c.unlink(helper.path.ptr);
+    try td.conn.sendJson(.web_helper_connect, .{ .req = @as(u32, 8), .session = "web-1-nope" });
+    const refused = try td.reply(WebHelperReply, .web_helper_reply);
+    defer refused.deinit();
+    try t.expectEqual(@as(u32, 8), refused.value.req);
+    try t.expect(!refused.value.ok);
+    try testdaemon.expectWords("not running", refused.value.@"error");
 }
 
 test "web_helper_connect: an instance name re-anchors the lookup in that MCP instance's directory" {
     const t = std.testing;
-    const muxclient = @import("client.zig");
-    var dir_buf: [128:0]u8 = undefined;
-    const dir = try std.fmt.bufPrintSentinel(&dir_buf, "/tmp/sk-webi-{d}", .{c.getpid()}, 0);
-    _ = c.mkdir(dir.ptr, 0o700);
-    var inst_buf: [160:0]u8 = undefined;
-    const inst_dir = try std.fmt.bufPrintSentinel(&inst_buf, "{s}/mcp-hub", .{dir}, 0);
-    _ = c.mkdir(inst_dir.ptr, 0o700);
-    var path_buf: [160:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/mux.sock", .{dir}, 0);
-    var lock_buf: [180:0]u8 = undefined;
-    const lock_path = try std.fmt.bufPrintSentinel(&lock_buf, "{s}.lock", .{path}, 0);
-    var helper_buf: [180:0]u8 = undefined;
-    const helper_path = try std.fmt.bufPrintSentinel(&helper_buf, "{s}/web.sock", .{inst_dir}, 0);
-    _ = c.unlink(path.ptr);
-    _ = c.unlink(lock_path.ptr);
-    _ = c.unlink(helper_path.ptr);
-    defer {
-        _ = c.unlink(path.ptr);
-        _ = c.unlink(lock_path.ptr);
-        _ = c.unlink(helper_path.ptr);
-        _ = c.rmdir(inst_dir.ptr);
-        _ = c.rmdir(dir.ptr);
-    }
+    var td = try testdaemon.TestDaemon.init();
+    defer td.deinit();
     // The stand-in helper serves beside the INSTANCE's socket, not this
     // daemon's: exactly the layout of `sketerm mcp --name hub`.
-    const lfd = platform.socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
-    try t.expect(lfd >= 0);
-    defer _ = c.close(lfd);
-    {
-        var addr = std.mem.zeroes(c.struct_sockaddr_un);
-        addr.sun_family = c.AF_UNIX;
-        @memcpy(addr.sun_path[0..helper_path.len], helper_path);
-        try t.expect(c.bind(lfd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) == 0);
-        try t.expect(c.listen(lfd, 4) == 0);
-        _ = c.fcntl(lfd, c.F_SETFL, c.O_NONBLOCK);
-    }
-    var d = try Daemon.init(t.allocator, path);
-    defer d.deinit();
-    var conn = try muxclient.Conn.connect(t.allocator, path);
-    defer conn.deinit();
-    const Reply = struct { req: u32 = 0, ok: bool = false, chan: u32 = 0, @"error": []const u8 = "" };
-    const Pump = struct {
-        fn reply(dm: *Daemon, cn: *muxclient.Conn, want: u32) !Reply {
-            var spins: usize = 0;
-            while (spins < 4000) : (spins += 1) {
-                try dm.tick(0);
-                if (!cn.fillAvailable()) return error.Disconnected;
-                if (try cn.takeFrame()) |f| {
-                    defer f.deinit(t.allocator);
-                    if (f.ftype != .web_helper_reply) continue;
-                    var parsed = try std.json.parseFromSlice(Reply, t.allocator, f.payload, .{ .ignore_unknown_fields = true });
-                    defer parsed.deinit();
-                    if (parsed.value.req != want) continue;
-                    var out = parsed.value;
-                    out.@"error" = "";
-                    if (!parsed.value.ok and std.mem.indexOf(u8, parsed.value.@"error", "instance name") != null) out.chan = 0xFFFF;
-                    return out;
-                }
-                _ = c.usleep(1000);
-            }
-            return error.Timeout;
-        }
-    };
+    var folder_buf: [64:0]u8 = undefined;
+    const folder = try std.fmt.bufPrintSentinel(&folder_buf, "{s}/mcp-hub", .{td.dir.path()}, 0);
+    _ = c.mkdir(folder.ptr, 0o700);
+    var helper_buf: [80:0]u8 = undefined;
+    const helper = try standInHelper(&helper_buf, folder);
+    defer _ = c.close(helper.fd);
 
-    // 1. Without the instance the per-user directory has no helper.
-    try conn.sendJson(.web_helper_connect, .{ .req = @as(u32, 1), .session = "" });
-    try t.expect(!(try Pump.reply(d, &conn, 1)).ok);
-    // 2. Naming the instance reaches its helper, and it sees the connect.
-    try conn.sendJson(.web_helper_connect, .{ .req = @as(u32, 2), .session = "", .instance = "hub" });
-    try t.expect((try Pump.reply(d, &conn, 2)).ok);
-    const afd = c.accept(lfd, null, null);
+    // Without the instance the per-user folder has no helper, and a name that
+    // would leave the runtime folder is refused as a name, before any path.
+    for ([_]struct { req: u32, instance: []const u8, refusal: []const u8 }{
+        .{ .req = 1, .instance = "", .refusal = "not running" },
+        .{ .req = 2, .instance = "../mcp-hub", .refusal = "instance name" },
+    }) |case| {
+        try td.conn.sendJson(.web_helper_connect, .{ .req = case.req, .session = "", .instance = case.instance });
+        const refused = try td.reply(WebHelperReply, .web_helper_reply);
+        defer refused.deinit();
+        try t.expectEqual(case.req, refused.value.req);
+        try t.expect(!refused.value.ok);
+        try testdaemon.expectWords(case.refusal, refused.value.@"error");
+    }
+    // Naming the instance reaches its helper, and it sees the connect.
+    try td.conn.sendJson(.web_helper_connect, .{ .req = @as(u32, 3), .session = "", .instance = "hub" });
+    const chan_id = try td.opened(.web_helper);
+    const ok = try td.reply(WebHelperReply, .web_helper_reply);
+    defer ok.deinit();
+    try t.expectEqualDeep(WebHelperReply{ .req = 3, .ok = true, .chan = chan_id }, ok.value);
+    const afd = c.accept(helper.fd, null, null);
     try t.expect(afd >= 0);
     _ = c.close(afd);
-    // 3. A name that would leave the runtime directory is refused as a
-    // name, before any path is built.
-    try conn.sendJson(.web_helper_connect, .{ .req = @as(u32, 3), .session = "", .instance = "../mcp-hub" });
-    const bad = try Pump.reply(d, &conn, 3);
-    try t.expect(!bad.ok);
-    try t.expectEqual(@as(u32, 0xFFFF), bad.chan);
 }
 
 /// Per-channel state of the sketerm-native app pipe: the session's
@@ -6586,7 +6304,6 @@ pub const Daemon = struct {
 
     test "forward_open dials loopback, answers chan_open and refuses bad requests" {
         const t = std.testing;
-        const a = t.allocator;
         // A loopback listener stands in for the forwarded service.
         const lfd = platform.socketCloexec(c.AF_INET, c.SOCK_STREAM, 0);
         try t.expect(lfd >= 0);
@@ -6600,27 +6317,17 @@ pub const Daemon = struct {
         try t.expectEqual(@as(c_int, 0), c.getsockname(lfd, @ptrCast(&sa), &sa_len));
         const port = std.mem.bigToNative(u16, sa.sin_port);
 
-        var empty: [0]u8 = .{};
-        var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-        defer {
-            for (d.channels.items) |ch| ch.deinit();
-            d.channels.deinit(a);
-        }
-        var cl = Client{ .allocator = a, .fd = -1 };
-        defer cl.rbuf.deinit(a);
-        defer cl.wbuf.deinit(a);
-        defer cl.audio_wbuf.deinit(a);
-
+        const d = try testdaemon.bare(.broker);
+        defer d.deinit();
+        const cl = try testdaemon.client(d, 1);
         var req_buf: [64]u8 = undefined;
-        d.handleForward(&cl, try std.fmt.bufPrint(&req_buf, "{{\"port\":{d}}}", .{port}));
+        d.handleForward(cl, try std.fmt.bufPrint(&req_buf, "{{\"port\":{d}}}", .{port}));
         try t.expectEqual(@as(usize, 1), d.channels.items.len);
         const ch = d.channels.items[0];
         try t.expect(ch.tcp);
         try t.expect(ch.session == null);
-        try t.expectEqual(@as(?*Client, &cl), ch.client);
-        const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-        try t.expectEqual(wire.FrameType.chan_open, reply.frame.ftype);
-        const open = wire.decodeChanOpen(reply.frame.payload) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(?*Client, cl), ch.client);
+        const open = wire.decodeChanOpen(try testdaemon.answer(cl, .chan_open)) orelse return error.TestUnexpectedResult;
         try t.expectEqual(ch.id, open.id);
         try t.expectEqual(wire.ChannelKind.tcp_forward, open.kind);
         // The nonblocking connect lands on the listener: the channel's
@@ -6638,14 +6345,10 @@ pub const Daemon = struct {
         try t.expectEqualStrings("hi", &got);
 
         // Port 0 and malformed JSON are answered, never dialed.
-        cl.wbuf.clearRetainingCapacity();
-        d.handleForward(&cl, "{\"port\":0}");
-        var refusal = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-        try t.expectEqual(wire.FrameType.err, refusal.frame.ftype);
-        cl.wbuf.clearRetainingCapacity();
-        d.handleForward(&cl, "{");
-        refusal = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-        try t.expectEqual(wire.FrameType.err, refusal.frame.ftype);
+        for ([_][]const u8{ "{\"port\":0}", "{" }) |bad| {
+            d.handleForward(cl, bad);
+            _ = try testdaemon.answer(cl, .err);
+        }
         try t.expectEqual(@as(usize, 1), d.channels.items.len);
     }
 
@@ -7158,49 +6861,28 @@ pub const Daemon = struct {
 
     test "direct kill origin fence preserves replacements and accepts exact or absent identity" {
         const t = std.testing;
-        const a = t.allocator;
-        var empty: [0]u8 = .{};
-        var daemon = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..], .role = .worker };
-        defer daemon.sessions.deinit(a);
-        defer daemon.clients.deinit(a);
-        defer daemon.channels.deinit(a);
-        defer daemon.panel_routes.deinit(a);
-        var requester = Client{ .allocator = a, .fd = -1 };
-        defer requester.rbuf.deinit(a);
-        defer requester.wbuf.deinit(a);
-        defer requester.audio_wbuf.deinit(a);
+        const daemon = try testdaemon.bare(.worker);
+        defer daemon.deinit();
+        const requester = try testdaemon.client(daemon, 1);
         var replacement: Session = undefined;
         replacement.name = @constCast("same");
         replacement.origin_name = @constCast("same");
         replacement.origin_id = "20000000000000000000000000000002".*;
         replacement.controller = null;
-        replacement.exited = false;
-        try daemon.sessions.append(a, &replacement);
+        try daemon.sessions.append(t.allocator, &replacement);
+        defer daemon.sessions.clearRetainingCapacity();
 
-        daemon.handleKill(&requester, "{\"name\":\"same\",\"origin_id\":\"10000000000000000000000000000001\"}");
-        try t.expect(!replacement.exited);
-        var reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-        try t.expectEqual(wire.FrameType.err, reply.frame.ftype);
-        try t.expect(std.mem.indexOf(u8, reply.frame.payload, "origin identity changed") != null);
-
-        requester.wbuf.clearRetainingCapacity();
-        daemon.handleKill(&requester, "{\"name\":\"same\",\"origin_id\":\"not-an-id\"}");
-        try t.expect(!replacement.exited);
-        reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-        try t.expectEqual(wire.FrameType.err, reply.frame.ftype);
-
-        requester.wbuf.clearRetainingCapacity();
-        daemon.handleKill(&requester, "{\"name\":\"same\",\"origin_id\":\"20000000000000000000000000000002\"}");
-        try t.expect(replacement.exited);
-        reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-        try t.expectEqual(wire.FrameType.ok, reply.frame.ftype);
-
-        replacement.exited = false;
-        requester.wbuf.clearRetainingCapacity();
-        daemon.handleKill(&requester, "{\"name\":\"same\"}");
-        try t.expect(replacement.exited);
-        reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-        try t.expectEqual(wire.FrameType.ok, reply.frame.ftype);
+        for ([_]struct { request: []const u8, killed: bool, answer: []const u8 }{
+            .{ .request = "{\"name\":\"same\",\"origin_id\":\"10000000000000000000000000000001\"}", .killed = false, .answer = "origin identity changed" },
+            .{ .request = "{\"name\":\"same\",\"origin_id\":\"not-an-id\"}", .killed = false, .answer = "" },
+            .{ .request = "{\"name\":\"same\",\"origin_id\":\"20000000000000000000000000000002\"}", .killed = true, .answer = "" },
+            .{ .request = "{\"name\":\"same\"}", .killed = true, .answer = "" },
+        }) |case| {
+            replacement.exited = false;
+            daemon.handleKill(requester, case.request);
+            try t.expectEqual(case.killed, replacement.exited);
+            try testdaemon.expectAnswer(requester, if (case.killed) .ok else .err, case.answer);
+        }
     }
 
     /// A worker owns one session, so `name` can only be that one; the
@@ -8660,8 +8342,8 @@ test "a drain of many inlined images never queues a frame an older client refuse
 
     var batch = harness.daemon.ingestBegin(&harness.session);
     ingestBytes(&harness.session, &batch, "AB");
-    // Six images are past even the 64 MiB a current client reads.
-    for (0..6) |_| ingestBytes(&harness.session, &batch, apc);
+    // One image fits a frame, two are past what an older client reads.
+    for (0..2) |_| ingestBytes(&harness.session, &batch, apc);
     harness.daemon.ingestFinish(&harness.session, &batch, true);
     for (&harness.clients) |*cl| {
         const first = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;

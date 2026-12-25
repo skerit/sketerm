@@ -13,6 +13,7 @@ const pulse = @import("pulse.zig");
 const snapshot = @import("snapshot.zig");
 const wlvcodec = @import("../wlhost/vcodec.zig");
 const dmod = @import("daemon.zig");
+const testdaemon = @import("testdaemon.zig");
 const Daemon = dmod.Daemon;
 const Client = dmod.Client;
 const Worker = dmod.Worker;
@@ -669,20 +670,16 @@ pub fn applyWorkerReady(self: *Daemon, w: *Worker, payload: []const u8) bool {
 
 test "a ready worker says what it was started with; an older one's record leaves that unknown" {
     const t = std.testing;
-    const a = t.allocator;
-    var empty: [0]u8 = .{};
-    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    const origin = "0123456789abcdef0123456789abcdef";
-    const w = try a.create(Worker);
-    w.* = .{ .allocator = a, .name = try a.dupe(u8, "n"), .origin_name = try a.dupe(u8, "n"), .origin_id = origin.*, .pid = 1, .control_fd = -1 };
-    defer w.deinit();
-    try t.expect(applyWorkerReady(&broker, w,
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const w = try testdaemon.hosted(broker, "n", -1);
+    try t.expect(applyWorkerReady(broker, w,
         \\{"pid":7,"argv":["nvim","a b"],"started_ms":1790000000123,"later":{"a":1}}
     ));
     try t.expectEqual(@as(i64, 1790000000123), w.started_ms);
     try t.expectEqual(@as(usize, 2), w.argv.len);
     try t.expectEqualStrings("a b", w.argv[1]);
-    try t.expect(applyWorkerReady(&broker, w, "{\"pid\":8}"));
+    try t.expect(applyWorkerReady(broker, w, "{\"pid\":8}"));
     try t.expectEqual(@as(i32, 8), w.child_pid);
     try t.expectEqual(@as(usize, 0), w.argv.len);
     try t.expectEqual(@as(i64, 0), w.started_ms);
@@ -1052,6 +1049,8 @@ fn testMarkedPrompt(d: *Daemon) bool {
 fn testRunArrives(d: *Daemon, broker: *Daemon, record: *Worker, program: []const u8, command: []const u8) !void {
     const deadline = nowMs() + 10_000;
     while (nowMs() < deadline) {
+        // Half a second goes by in every tick, so each looks again.
+        d.sessions.items[0].fg.looked_ms -= 500;
         try d.tick(20);
         var pfd = c.struct_pollfd{ .fd = record.control_fd, .events = c.POLLIN, .revents = 0 };
         while (c.poll(&pfd, 1, 0) > 0) brokerOnWorkerControl(broker, record);
@@ -1062,33 +1061,28 @@ fn testRunArrives(d: *Daemon, broker: *Daemon, record: *Worker, program: []const
     return error.RunNeverArrived;
 }
 
+/// A worker without a session; `pair[0]` is its broker's end of the channel.
+fn testWorker(pair: *[2]c_int) !*Daemon {
+    try std.testing.expectEqual(@as(c_int, 0), platform.controlSocketpair(pair, WORKER_META_BUF));
+    return initWorker(std.testing.allocator, pair[1], "", "");
+}
+
 test "the program in front and the line typed for it reach the broker, and are gone once the shell waits again" {
     const t = std.testing;
-    const a = t.allocator;
     var pair: [2]c_int = undefined;
-    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, WORKER_META_BUF));
-    var empty: [0]u8 = .{};
-    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    const worker = try initWorker(a, pair[1], "", "");
+    const worker = try testWorker(&pair);
     defer worker.deinit();
     // A plain sh that marks its prompt, and lines that mark themselves.
-    const s = try worker.spawnSession(.{ .name = "front", .argv = &.{ "/bin/sh", "-i" }, .env = &.{"PS1=\x1b]133;A\x07$ "}, .local = true, .rows = 24, .cols = 80 });
-    try worker.sessions.append(a, s);
-    const record = try a.create(Worker);
-    record.* = .{
-        .allocator = a,
-        .name = try a.dupe(u8, "front"),
-        .origin_name = try a.dupe(u8, "front"),
-        .origin_id = s.origin_id,
-        .pid = 1,
-        .control_fd = pair[0],
-    };
-    defer record.deinit();
+    const s = try testdaemon.spawn(worker, .{ .name = "front", .argv = &.{ "/bin/sh", "-i" }, .env = &.{"PS1=\x1b]133;A\x07$ "}, .local = true, .rows = 24, .cols = 80 });
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const record = try testdaemon.hosted(broker, "front", pair[0]);
+    record.origin_id = s.origin_id;
 
-    try testRunArrives(worker, &broker, record, "", "");
+    try testRunArrives(worker, broker, record, "", "");
     try t.expect(try testTickUntil(worker, 10_000, testMarkedPrompt));
     s.typeToChild("printf '\\033]133;C;cmdline_url=sleep%%2030\\007'; sleep 30\n");
-    try testRunArrives(worker, &broker, record, "sleep", "sleep 30");
+    try testRunArrives(worker, broker, record, "sleep", "sleep 30");
     // An app session's terminal is its log, and an ended session has none.
     s.app = true;
     try t.expectEqualStrings("", s.listProgram());
@@ -1099,22 +1093,19 @@ test "the program in front and the line typed for it reach the broker, and are g
     try t.expectEqualStrings("", s.listCommand());
     s.exited = false;
     s.typeToChild("\x03");
-    try testRunArrives(worker, &broker, record, "", "");
+    try testRunArrives(worker, broker, record, "", "");
     // One that says nothing of itself.
     s.typeToChild("printf '\\033]133;C\\007'; sleep 31\n");
-    try testRunArrives(worker, &broker, record, "sleep", "");
+    try testRunArrives(worker, broker, record, "sleep", "");
 }
 
 test "a worker rests long only while nothing it does by the clock is pending" {
     const t = std.testing;
-    const a = t.allocator;
     var pair: [2]c_int = undefined;
-    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, WORKER_META_BUF));
+    const worker = try testWorker(&pair);
     defer _ = c.close(pair[0]);
-    const worker = try initWorker(a, pair[1], "", "");
     defer worker.deinit();
-    const s = try worker.spawnSession(.{ .name = "quiet", .argv = &.{ "/bin/sh", "-c", "read x" }, .local = true, .rows = 24, .cols = 80 });
-    try worker.sessions.append(a, s);
+    const s = try testdaemon.spawn(worker, .{ .name = "quiet", .argv = &.{ "/bin/sh", "-c", "read x" }, .local = true, .rows = 24, .cols = 80 });
     // The broker has not heard of the session yet.
     try t.expectEqual(Daemon.TICK_MS, worker.restMs());
     try worker.tick(0);
@@ -1162,12 +1153,9 @@ test "a child that exits before the broker hands its spawner over still delivers
     const t = std.testing;
     const a = t.allocator;
     var pair: [2]c_int = undefined;
-    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, WORKER_META_BUF));
-    defer _ = c.close(pair[0]);
-    const worker = try initWorker(a, pair[1], "", "");
+    const worker = try testWorker(&pair);
     defer worker.deinit();
-    const s = try worker.spawnSession(.{ .name = "quick", .argv = &.{ "/bin/sh", "-c", "echo QUICK-OUT; exit 3" }, .local = true, .rows = 24, .cols = 80 });
-    try worker.sessions.append(a, s);
+    const s = try testdaemon.spawn(worker, .{ .name = "quick", .argv = &.{ "/bin/sh", "-c", "echo QUICK-OUT; exit 3" }, .local = true, .rows = 24, .cols = 80 });
     const origin = s.origin_id;
 
     // The exact order scp_put lost: the child is gone and reaped before
@@ -1179,32 +1167,23 @@ test "a child that exits before the broker hands its spawner over still delivers
     try t.expect(worker.running);
 
     // The broker routes the attach through the real 'A' handoff.
-    var empty: [0]u8 = .{};
-    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer broker.workers.deinit(a);
-    var record = Worker{
-        .allocator = a,
-        .name = @constCast("quick"),
-        .origin_name = @constCast("quick"),
-        .origin_id = origin,
-        .pid = 1,
-        .control_fd = pair[0],
-        .ready = true,
-    };
-    try broker.workers.append(a, &record);
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const record = try testdaemon.hosted(broker, "quick", pair[0]);
+    record.origin_id = origin;
+    record.ready = true;
     var conn: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&conn));
     defer _ = c.close(conn[1]);
-    var spawner = Client{ .allocator = a, .fd = conn[0], .id = 1, .proto = wire.PROTO_VERSION, .snapshot_version = snapshot.SNAPSHOT_VERSION };
-    defer spawner.rbuf.deinit(a);
-    defer spawner.wbuf.deinit(a);
-    defer spawner.audio_wbuf.deinit(a);
+    const spawner = try testdaemon.client(broker, 1);
+    spawner.fd = conn[0];
     var attach_buf: [160]u8 = undefined;
     const attach = try std.fmt.bufPrint(&attach_buf, "{{\"name\":\"quick\",\"origin_id\":\"{s}\",\"kind\":\"mcp\"}}", .{&origin});
-    broker.handleAttach(&spawner, attach);
+    broker.handleAttach(spawner, attach);
     try t.expect(spawner.dead); // handed off, nothing queued on the broker side
     try t.expectEqual(@as(usize, 0), spawner.wbuf.items.len);
     _ = c.close(conn[0]);
+    spawner.fd = -1;
 
     // The worker answers it with the final screen, the log and the exit,
     // then retires.
@@ -1238,29 +1217,24 @@ test "a child that exits before the broker hands its spawner over still delivers
 
 test "an exited session nobody attaches to is held only for the hold, and a viewed one not at all" {
     const t = std.testing;
-    const a = t.allocator;
     var pair: [2]c_int = undefined;
-    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, WORKER_META_BUF));
+    const worker = try testWorker(&pair);
     defer _ = c.close(pair[0]);
-    const worker = try initWorker(a, pair[1], "", "");
     defer worker.deinit();
-    worker.exit_hold_ms = 300;
-    const s = try worker.spawnSession(.{ .name = "orphan", .argv = &.{"/bin/true"}, .local = true, .rows = 24, .cols = 80 });
-    try worker.sessions.append(a, s);
+    _ = try testdaemon.spawn(worker, .{ .name = "gone", .argv = &.{"/bin/true"}, .local = true, .rows = 24, .cols = 80 });
+    worker.exit_hold_ms = 100;
     try t.expect(try testTickUntil(worker, 5_000, testSessionExited));
     const exited_at = nowMs();
     try t.expect(try testTickUntil(worker, 5_000, testWorkerRetired));
-    try t.expect(nowMs() - exited_at >= 200);
+    try t.expect(nowMs() - exited_at >= 60);
 
     // A session a viewer already saw exits as before: nobody is owed it,
     // so its worker retires long before the (default) hold would end.
     var pair2: [2]c_int = undefined;
-    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair2, WORKER_META_BUF));
+    const viewed = try testWorker(&pair2);
     defer _ = c.close(pair2[0]);
-    const viewed = try initWorker(a, pair2[1], "", "");
     defer viewed.deinit();
-    const s2 = try viewed.spawnSession(.{ .name = "seen", .argv = &.{"/bin/true"}, .local = true, .rows = 24, .cols = 80 });
-    try viewed.sessions.append(a, s2);
+    const s2 = try testdaemon.spawn(viewed, .{ .name = "seen", .argv = &.{"/bin/true"}, .local = true, .rows = 24, .cols = 80 });
     s2.viewed = true;
     try t.expect(try testTickUntil(viewed, @divTrunc(viewed.exit_hold_ms, 2), testWorkerRetired));
     try t.expectEqual(@as(usize, 0), viewed.sessions.items.len);
@@ -1287,12 +1261,10 @@ test "a broker that stops reading never blocks its worker, and hears everything 
     const t = std.testing;
     const a = t.allocator;
     var pair: [2]c_int = undefined;
-    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, WORKER_META_BUF));
+    const worker = try testWorker(&pair);
     defer _ = c.close(pair[0]);
-    const worker = try initWorker(a, pair[1], "", "");
     defer worker.deinit();
-    const s = try worker.spawnSession(.{ .name = "stalled", .argv = &.{"/bin/cat"}, .local = true, .rows = 24, .cols = 80 });
-    try worker.sessions.append(a, s);
+    const s = try testdaemon.spawn(worker, .{ .name = "stalled", .argv = &.{"/bin/cat"}, .local = true, .rows = 24, .cols = 80 });
     // Bounds a blocking send, so a regression fails instead of hanging.
     const guard = c.struct_timeval{ .tv_sec = 1, .tv_usec = 0 };
     try t.expectEqual(@as(c_int, 0), c.setsockopt(pair[1], c.SOL_SOCKET, c.SO_SNDTIMEO, &guard, @sizeOf(c.struct_timeval)));

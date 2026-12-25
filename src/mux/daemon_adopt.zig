@@ -463,6 +463,8 @@ pub fn handoverBlocker(self: *Daemon, buf: []u8) ?[]const u8 {
 }
 
 const t = std.testing;
+const testdaemon = @import("testdaemon.zig");
+const pathz = @import("../util/pathz.zig");
 
 test "an adoption record round-trips and tolerates old and new layouts" {
     const rec = WorkerAdopt{
@@ -494,46 +496,32 @@ test "an adoption record round-trips and tolerates old and new layouts" {
 }
 
 test "a broker adopts an orphaned worker over a fresh control channel" {
-    const a = t.allocator;
-    var dir_tmpl = "/tmp/skadoptXXXXXX".*;
-    const dir_ptr = c.mkdtemp(&dir_tmpl) orelse return error.SkipZigTest;
-    const dir = std.mem.span(dir_ptr);
+    const dir = pathz.TempDir.make("adopt") orelse return error.SkipZigTest;
+    defer dir.remove();
     var sock_buf: [128]u8 = undefined;
-    const sock = try std.fmt.bufPrint(&sock_buf, "{s}/mux.sock", .{dir});
-    defer {
-        var b2: [160]u8 = undefined;
-        const wd = std.fmt.bufPrintSentinel(&b2, "{s}" ++ DIR_SUFFIX, .{sock}, 0) catch unreachable;
-        _ = c.rmdir(wd.ptr);
-        _ = c.rmdir(dir_ptr);
-    }
+    const sock = try std.fmt.bufPrint(&sock_buf, "{s}/mux.sock", .{dir.path()});
 
     // The worker half, with a live "old broker" channel.
     var old_pair: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&old_pair, 4096));
-    var empty: [0]u8 = .{};
-    var worker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..], .role = .worker, .control_fd = old_pair[1] };
-    worker.broker_sock = try a.dupe(u8, sock);
-    defer a.free(worker.broker_sock.?);
-    defer worker.sessions.deinit(a);
-    const origin = "0123456789abcdef0123456789abcdef";
-    workerListen(&worker, origin);
+    const worker = try testdaemon.bare(.worker);
+    defer worker.deinit();
+    worker.control_fd = old_pair[1];
+    worker.broker_sock = try t.allocator.dupe(u8, sock);
+    workerListen(worker, "0123456789abcdef0123456789abcdef");
     try t.expect(worker.adopt_fd >= 0);
-    defer closeListener(&worker);
 
-    // The broker half.
-    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = sock };
-    defer {
-        for (broker.workers.items) |w| w.deinit();
-        broker.workers.deinit(a);
-    }
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    broker.sock_path = try t.allocator.dupe(u8, sock);
 
     // The scan finds the listener and offers a channel; the worker still
     // has its old broker (and no session), so it refuses: the offered
     // channel reads EOF and the old one is untouched.
-    brokerScan(&broker);
+    brokerScan(broker);
     try t.expectEqual(@as(usize, 1), broker.workers.items.len);
     try t.expect(broker.workers.items[0].adopting);
-    workerOnAdopt(&worker);
+    workerOnAdopt(worker);
     var buf: [256]u8 = undefined;
     var passed: c_int = -1;
     try t.expect(daemon_control.controlRecv(broker.workers.items[0].control_fd, &buf, &passed) <= 0);
@@ -542,29 +530,25 @@ test "a broker adopts an orphaned worker over a fresh control channel" {
     // The old broker dies: control EOF orphans an adoptable worker
     // instead of stopping it.
     _ = c.close(old_pair[0]);
-    daemon_control.workerOnControl(&worker);
+    daemon_control.workerOnControl(worker);
     try t.expect(worker.running);
     try t.expectEqual(@as(c_int, -1), worker.control_fd);
 }
 
 test "what a session was started with, and when, survives a change of broker" {
-    const a = t.allocator;
     var pair: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, daemon_control.WORKER_META_BUF));
-    const worker = try daemon_control.initWorker(a, pair[1], "", "");
+    const worker = try daemon_control.initWorker(t.allocator, pair[1], "", "");
     defer worker.deinit();
-    const s = try worker.spawnSession(.{ .name = "build", .argv = &.{ "/bin/sh", "-c", "read x" }, .local = true });
-    try worker.sessions.append(a, s);
+    const s = try testdaemon.spawn(worker, .{ .name = "build", .argv = &.{ "/bin/sh", "-c", "read x" }, .local = true });
     try t.expect(s.started_ms > 0);
 
-    var empty: [0]u8 = .{};
-    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer broker.workers.deinit(a);
-    const w = try newAdoptingWorker(&broker, &s.origin_id, pair[0]);
-    defer w.deinit();
-    try broker.workers.append(a, w);
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const w = try newAdoptingWorker(broker, &s.origin_id, pair[0]);
+    try broker.workers.append(t.allocator, w);
     try t.expect(sendAdoptRecord(worker));
-    daemon_control.brokerOnWorkerControl(&broker, w);
+    daemon_control.brokerOnWorkerControl(broker, w);
     try t.expect(w.ready);
     try t.expectEqual(s.started_ms, w.started_ms);
     try t.expectEqual(@as(usize, 3), w.argv.len);
@@ -573,39 +557,31 @@ test "what a session was started with, and when, survives a change of broker" {
     // A worker built before them sends neither.
     w.adopting = true;
     var buf: [160]u8 = undefined;
-    brokerOnAdoptRecord(&broker, w, try std.fmt.bufPrint(&buf, "{{\"wpid\":4242,\"name\":\"build\",\"origin_id\":\"{s}\"}}", .{&s.origin_id}));
+    brokerOnAdoptRecord(broker, w, try std.fmt.bufPrint(&buf, "{{\"wpid\":4242,\"name\":\"build\",\"origin_id\":\"{s}\"}}", .{&s.origin_id}));
     try t.expect(!w.dead and !w.adopting);
     try t.expectEqual(@as(usize, 0), w.argv.len);
     try t.expectEqual(@as(i64, 0), w.started_ms);
 }
 
 test "a handover refuses while a worker could not be adopted" {
-    const a = t.allocator;
-    var empty: [0]u8 = .{};
-    var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer d.workers.deinit(a);
-    var w = Worker{
-        .allocator = a,
-        .name = @constCast("legacy"),
-        .origin_name = @constCast("legacy"),
-        .origin_id = "10000000000000000000000000000001".*,
-        .pid = 123,
-        .control_fd = -1,
-        .ready = true,
-    };
-    try d.workers.append(a, &w);
-    var buf: [192]u8 = undefined;
-    try t.expect(handoverBlocker(&d, &buf) != null);
-    w.adoptable = true;
-    try t.expect(handoverBlocker(&d, &buf) == null);
-    w.ready = false;
-    try t.expect(handoverBlocker(&d, &buf) != null);
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const w = try testdaemon.hosted(broker, "legacy", -1);
+    for ([_]struct { ready: bool, adoptable: bool, blocked: bool }{
+        .{ .ready = true, .adoptable = false, .blocked = true },
+        .{ .ready = true, .adoptable = true, .blocked = false },
+        .{ .ready = false, .adoptable = true, .blocked = true },
+    }) |case| {
+        w.ready = case.ready;
+        w.adoptable = case.adoptable;
+        var buf: [192]u8 = undefined;
+        try t.expectEqual(case.blocked, handoverBlocker(broker, &buf) != null);
+    }
 }
 
 /// Adopts `w` from `record`, attaches a GUI client through the broker and
 /// returns the `PassedClient` the worker end of the control pair receives.
 fn testHandoffAfterAdopt(broker: *Daemon, w: *Worker, worker_end: c_int, record: []const u8, attach: []const u8) !daemon_control.PassedClient {
-    const a = t.allocator;
     w.adopting = true;
     w.ready = false;
     brokerOnAdoptRecord(broker, w, record);
@@ -613,20 +589,11 @@ fn testHandoffAfterAdopt(broker: *Daemon, w: *Worker, worker_end: c_int, record:
     var conn: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&conn));
     defer _ = c.close(conn[1]);
-    var cl = dmod.Client{
-        .allocator = a,
-        .fd = conn[0],
-        .id = 1,
-        .proto = wire.PROTO_VERSION,
-        .snapshot_version = snapshot.SNAPSHOT_VERSION,
-        .native_state_max = wire.NATIVE_STATE_VERSION,
-        .panel_rpc_support = wire.PANEL_RPC_VERSION,
-    };
-    defer cl.rbuf.deinit(a);
-    defer cl.wbuf.deinit(a);
-    defer cl.audio_wbuf.deinit(a);
-    broker.handleAttach(&cl, attach);
-    _ = c.close(conn[0]);
+    const cl = try testdaemon.client(broker, 1);
+    cl.fd = conn[0];
+    cl.native_state_max = wire.NATIVE_STATE_VERSION;
+    cl.panel_rpc_support = wire.PANEL_RPC_VERSION;
+    broker.handleAttach(cl, attach);
     if (!cl.dead) return error.AttachNotHandedOff;
     var buf: [256]u8 = undefined;
     var passed: c_int = -1;
@@ -637,32 +604,19 @@ fn testHandoffAfterAdopt(broker: *Daemon, w: *Worker, worker_end: c_int, record:
 }
 
 test "a broker caps every negotiated version it hands an adopted worker to what that worker serves" {
-    const a = t.allocator;
-    var empty: [0]u8 = .{};
-    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer broker.workers.deinit(a);
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
     var pair: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, 4096));
     defer _ = c.close(pair[1]);
-    const origin = "10000000000000000000000000000001";
-    const w = try a.create(Worker);
-    w.* = .{
-        .allocator = a,
-        .name = try a.dupe(u8, origin),
-        .origin_name = try a.dupe(u8, origin),
-        .origin_id = origin.*,
-        .pid = 0,
-        .control_fd = pair[0],
-        .adopted = true,
-    };
-    defer w.deinit();
-    try broker.workers.append(a, w);
+    const w = try testdaemon.hosted(broker, "10000000000000000000000000000001", pair[0]);
+    w.adopted = true;
     const gui = "{\"name\":\"Mail\",\"kind\":\"gui\",\"panel_rpc\":2}";
     const oldest = daemon_control.WorkerLimits.oldest;
 
     // A record from before any limits (e991f1b0..2a35649f): every field
     // falls back to adoption's origin; such a worker rejects snapshot v14.
-    var got = try testHandoffAfterAdopt(&broker, w, pair[1],
+    var got = try testHandoffAfterAdopt(broker, w, pair[1],
         \\{"v":1,"wpid":4242,"name":"Mail","origin_id":"10000000000000000000000000000001","build":"8bc57f22"}
     , gui);
     try t.expectEqual(oldest, w.limits);
@@ -672,14 +626,14 @@ test "a broker caps every negotiated version it hands an adopted worker to what 
     try t.expectEqual(oldest.panel_rpc, got.panel_rpc);
 
     // A 2a35649f worker's flat key still counts.
-    got = try testHandoffAfterAdopt(&broker, w, pair[1],
+    got = try testHandoffAfterAdopt(broker, w, pair[1],
         \\{"v":1,"wpid":4242,"name":"Mail","origin_id":"10000000000000000000000000000001","snapshot_max":12}
     , gui);
     try t.expectEqual(@as(u8, 12), got.snapshot_version);
     try t.expectEqual(oldest.native_state_max, got.native_state_max);
 
     // Reported limits below this build cap each field on their own.
-    got = try testHandoffAfterAdopt(&broker, w, pair[1],
+    got = try testHandoffAfterAdopt(broker, w, pair[1],
         \\{"v":1,"wpid":4242,"name":"Mail","origin_id":"10000000000000000000000000000001","snapshot_max":13,
         \\ "limits":{"proto":5,"native_state_max":7,"snapshot_version":9,"panel_rpc":1,"future_version":3}}
     , "{\"name\":\"Mail\",\"kind\":\"gui\",\"panel_rpc\":2,\"identity_first\":true}");
@@ -690,12 +644,12 @@ test "a broker caps every negotiated version it hands an adopted worker to what 
     try t.expect(got.identity_first);
 
     // A panel-only requester is refused rather than downgraded.
-    try t.expectError(error.AttachNotHandedOff, testHandoffAfterAdopt(&broker, w, pair[1],
+    try t.expectError(error.AttachNotHandedOff, testHandoffAfterAdopt(broker, w, pair[1],
         \\{"v":1,"wpid":4242,"name":"Mail","origin_id":"10000000000000000000000000000001","limits":{"panel_rpc":1}}
     , "{\"name\":\"Mail\",\"panel_only\":true,\"panel_rpc\":2}"));
 
     // Limits above this build (a newer worker) are capped to this build.
-    got = try testHandoffAfterAdopt(&broker, w, pair[1],
+    got = try testHandoffAfterAdopt(broker, w, pair[1],
         \\{"v":1,"wpid":4242,"name":"Mail","origin_id":"10000000000000000000000000000001",
         \\ "limits":{"proto":200,"native_state_max":200,"snapshot_version":200,"panel_rpc":200}}
     , gui);

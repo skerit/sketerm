@@ -12,6 +12,7 @@ const platform = @import("../util/platform.zig");
 const selfexec = @import("selfexec.zig");
 const pathz = @import("../util/pathz.zig");
 const dmod = @import("daemon.zig");
+const testdaemon = @import("testdaemon.zig");
 const Daemon = dmod.Daemon;
 const Client = dmod.Client;
 const Session = dmod.Session;
@@ -444,18 +445,9 @@ fn discardForkedWorker(cl: *Client, pid: c.pid_t, control_fd: c_int) void {
 test "a worker the broker cannot record is killed, reaped and answered" {
     const t = std.testing;
     const a = t.allocator;
-    var empty: [0]u8 = .{};
-    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    var broker = Daemon{
-        .allocator = failing.allocator(),
-        .listen_fd = -1,
-        .sock_path = empty[0..],
-    };
-    defer broker.workers.deinit(a);
-    var cl = Client{ .allocator = a, .fd = -1 };
-    defer cl.rbuf.deinit(a);
-    defer cl.wbuf.deinit(a);
-    defer cl.audio_wbuf.deinit(a);
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const cl = try testdaemon.client(broker, 1);
 
     var sp: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&sp, 4096));
@@ -471,18 +463,19 @@ test "a worker the broker cannot record is killed, reaped and answered" {
     }
     _ = c.close(sp[1]);
 
-    try t.expectError(error.OutOfMemory, brokerAdoptWorker(&broker, &cl, pid, sp[0], "40000000000000000000000000000004".*, .{ .name = "orphan" }));
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    broker.allocator = failing.allocator();
+    try t.expectError(error.OutOfMemory, brokerAdoptWorker(broker, cl, pid, sp[0], "40000000000000000000000000000004".*, .{ .name = "orphan" }));
+    broker.allocator = a;
     try t.expectEqual(@as(usize, 0), broker.workers.items.len);
 
-    discardForkedWorker(&cl, pid, sp[0]);
+    discardForkedWorker(cl, pid, sp[0]);
     // Already reaped: a second wait finds no such child, so nothing
     // was left as a zombie for a sweep that never walks this pid.
     var status: c_int = 0;
     try t.expectEqual(@as(c.pid_t, -1), c.waitpid(pid, &status, 0));
 
-    const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.err, reply.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "out of memory") != null);
+    try testdaemon.expectAnswer(cl, .err, "out of memory");
 }
 
 fn testAccountLoginShell() []const u8 {
@@ -742,12 +735,10 @@ test "spawn preparation owns login shell allocations failure-atomically" {
 test "new workers close every broker descriptor and release stale listeners" {
     const t = std.testing;
     const a = t.allocator;
-    var dir_buf: [128]u8 = undefined;
-    const dir = try std.fmt.bufPrintSentinel(&dir_buf, "/tmp/sketerm-worker-fds-{d}", .{c.getpid()}, 0);
-    _ = c.mkdir(dir.ptr, 0o700);
-    defer pathz.removeTree(dir);
-    var path_buf: [160]u8 = undefined;
-    const socket_path = try std.fmt.bufPrint(&path_buf, "{s}/mux.sock", .{dir});
+    const td = pathz.TempDir.make("worker-fds") orelse return error.SkipZigTest;
+    defer td.remove();
+    var path_buf: [80]u8 = undefined;
+    const socket_path = try std.fmt.bufPrint(&path_buf, "{s}/mux.sock", .{td.path()});
     const broker = try Daemon.init(a, socket_path);
     defer broker.deinit();
 
@@ -756,25 +747,15 @@ test "new workers close every broker descriptor and release stale listeners" {
     defer {
         if (client_pair[1] >= 0) _ = c.close(client_pair[1]);
     }
-    const client = try a.create(Client);
-    client.* = .{ .allocator = a, .fd = client_pair[0] };
-    try broker.clients.append(a, client);
+    const client = try testdaemon.client(broker, 1);
+    client.fd = client_pair[0];
 
     var worker_pair: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&worker_pair, 4096));
     defer {
         if (worker_pair[1] >= 0) _ = c.close(worker_pair[1]);
     }
-    const worker = try a.create(Worker);
-    worker.* = Worker{
-        .allocator = a,
-        .name = try a.dupe(u8, "existing"),
-        .origin_name = try a.dupe(u8, "existing"),
-        .origin_id = "10000000000000000000000000000001".*,
-        .pid = 1,
-        .control_fd = worker_pair[0],
-    };
-    try broker.workers.append(a, worker);
+    const worker = try testdaemon.hosted(broker, "existing", worker_pair[0]);
 
     const udp_fd = platform.socketCloexec(c.AF_INET, c.SOCK_DGRAM, 0);
     try t.expect(udp_fd >= 0);
@@ -1034,43 +1015,23 @@ pub fn listJson(self: *Daemon, arena: std.mem.Allocator, proto: u32, infos: []co
 test "broker list answers an allocation failure instead of dropping the reply" {
     const t = std.testing;
     const a = t.allocator;
-    var empty: [0]u8 = .{};
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const requester = try testdaemon.client(broker, 1);
+    _ = try testdaemon.hosted(broker, "listed", -1);
+
     // The daemon allocator fails; the client's does not, so the answer
     // this test is about can still be queued.
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    var broker = Daemon{
-        .allocator = failing.allocator(),
-        .listen_fd = -1,
-        .sock_path = empty[0..],
-    };
-    defer broker.workers.deinit(a);
-    var requester = Client{ .allocator = a, .fd = -1 };
-    defer requester.rbuf.deinit(a);
-    defer requester.wbuf.deinit(a);
-    defer requester.audio_wbuf.deinit(a);
-    var worker = Worker{
-        .allocator = a,
-        .name = @constCast("listed"),
-        .origin_name = @constCast("listed"),
-        .origin_id = "30000000000000000000000000000003".*,
-        .pid = 123,
-        .control_fd = -1,
-    };
-    try broker.workers.append(a, &worker);
-
-    brokerList(&broker, &requester);
-    const reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.err, reply.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "out of memory") != null);
+    broker.allocator = failing.allocator();
+    brokerList(broker, requester);
+    broker.allocator = a;
+    try testdaemon.expectAnswer(requester, .err, "out of memory");
     try t.expect(!requester.dead);
 
     // Same call with a working allocator still lists the worker.
-    requester.wbuf.clearRetainingCapacity();
-    broker.allocator = a;
-    brokerList(&broker, &requester);
-    const ok = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.welcome, ok.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, ok.frame.payload, "listed") != null);
+    brokerList(broker, requester);
+    try testdaemon.expectAnswer(requester, .welcome, "listed");
 }
 
 test "the list reply reports this host's live MCP servers and their agents" {
@@ -1094,18 +1055,12 @@ test "the list reply reports this host's live MCP servers and their agents" {
         .{ .id = "claude-2", .app = "claude", .sessions = &.{"agent-claude-2"}, .location = "host:hostb" },
     });
 
-    var empty: [0]u8 = .{};
-    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer broker.workers.deinit(a);
-    var requester = Client{ .allocator = a, .fd = -1 };
-    defer requester.rbuf.deinit(a);
-    defer requester.wbuf.deinit(a);
-    defer requester.audio_wbuf.deinit(a);
-    brokerList(&broker, &requester);
-    const reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.welcome, reply.frame.ftype);
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const requester = try testdaemon.client(broker, 1);
+    brokerList(broker, requester);
     const Listing = struct { assistants: []const mcp_registry.Report = &.{} };
-    const parsed = try std.json.parseFromSlice(Listing, a, reply.frame.payload, .{ .ignore_unknown_fields = true });
+    const parsed = try std.json.parseFromSlice(Listing, a, try testdaemon.answer(requester, .welcome), .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try t.expectEqual(@as(usize, 1), parsed.value.assistants.len);
     const hub = parsed.value.assistants[0];
@@ -1160,64 +1115,36 @@ pub fn brokerKill(self: *Daemon, cl: *Client, payload: []const u8) void {
 
 test "broker kill origin fence preserves replacements and accepts exact or absent identity" {
     const t = std.testing;
-    const a = t.allocator;
     var control: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&control, 4096));
-    defer _ = c.close(control[0]);
     defer _ = c.close(control[1]);
 
-    var empty: [0]u8 = .{};
-    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer broker.workers.deinit(a);
-    var requester = Client{ .allocator = a, .fd = -1 };
-    defer requester.rbuf.deinit(a);
-    defer requester.wbuf.deinit(a);
-    defer requester.audio_wbuf.deinit(a);
-    var replacement = Worker{
-        .allocator = a,
-        .name = @constCast("same"),
-        .origin_name = @constCast("same"),
-        .origin_id = "20000000000000000000000000000002".*,
-        .pid = 123,
-        .control_fd = control[0],
-    };
-    try broker.workers.append(a, &replacement);
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const requester = try testdaemon.client(broker, 1);
+    const replacement = try testdaemon.hosted(broker, "same", control[0]);
+    replacement.origin_id = "20000000000000000000000000000002".*;
 
-    brokerKill(&broker, &requester, "{\"name\":\"same\",\"origin_id\":\"10000000000000000000000000000001\"}");
-    try t.expect(!replacement.dead);
-    var reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.err, reply.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "origin identity changed") != null);
-    var pfd = c.struct_pollfd{ .fd = control[1], .events = c.POLLIN, .revents = 0 };
-    try t.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 0));
-
-    requester.wbuf.clearRetainingCapacity();
-    brokerKill(&broker, &requester, "{\"name\":\"same\",\"origin_id\":\"not-an-id\"}");
-    try t.expect(!replacement.dead);
-    reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.err, reply.frame.ftype);
-
-    requester.wbuf.clearRetainingCapacity();
-    brokerKill(&broker, &requester, "{\"name\":\"same\",\"origin_id\":\"20000000000000000000000000000002\"}");
-    try t.expect(replacement.dead);
-    var marker: [1]u8 = undefined;
-    try t.expectEqual(@as(isize, 1), c.recv(control[1], &marker, marker.len, 0));
-    try t.expectEqual(@as(u8, 'K'), marker[0]);
-
-    replacement.dead = false;
-    requester.wbuf.clearRetainingCapacity();
-    brokerKill(&broker, &requester, "{\"name\":\"same\"}");
-    try t.expect(replacement.dead);
-    try t.expectEqual(@as(isize, 1), c.recv(control[1], &marker, marker.len, 0));
-    try t.expectEqual(@as(u8, 'K'), marker[0]);
+    for ([_]struct { request: []const u8, killed: bool, answer: []const u8 }{
+        .{ .request = "{\"name\":\"same\",\"origin_id\":\"10000000000000000000000000000001\"}", .killed = false, .answer = "origin identity changed" },
+        .{ .request = "{\"name\":\"same\",\"origin_id\":\"not-an-id\"}", .killed = false, .answer = "" },
+        .{ .request = "{\"name\":\"same\",\"origin_id\":\"20000000000000000000000000000002\"}", .killed = true, .answer = "" },
+        .{ .request = "{\"name\":\"same\"}", .killed = true, .answer = "" },
+    }) |case| {
+        replacement.dead = false;
+        brokerKill(broker, requester, case.request);
+        try t.expectEqual(case.killed, replacement.dead);
+        try testdaemon.expectAnswer(requester, if (case.killed) .ok else .err, case.answer);
+        var marker: [2]u8 = undefined;
+        const n = c.recv(control[1], &marker, marker.len, c.MSG_DONTWAIT);
+        try t.expectEqualStrings(if (case.killed) "K" else "", marker[0..@intCast(@max(n, 0))]);
+    }
 }
 
 test "a worker that stopped reading never blocks the broker, and a kill still ends it" {
     const t = std.testing;
-    const a = t.allocator;
     var control: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&control, 4096));
-    defer _ = c.close(control[0]);
     defer _ = c.close(control[1]);
     // Bounds a blocking send, so a regression fails instead of hanging.
     const guard = c.struct_timeval{ .tv_sec = 1, .tv_usec = 0 };
@@ -1234,27 +1161,16 @@ test "a worker that stopped reading never blocks the broker, and a kill still en
         _ = c.waitpid(pid, null, 0);
     };
 
-    var empty: [0]u8 = .{};
-    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer broker.workers.deinit(a);
-    var requester = Client{ .allocator = a, .fd = -1 };
-    defer requester.rbuf.deinit(a);
-    defer requester.wbuf.deinit(a);
-    defer requester.audio_wbuf.deinit(a);
-    var stuck = Worker{
-        .allocator = a,
-        .name = @constCast("stuck"),
-        .origin_name = @constCast("stuck"),
-        .origin_id = "30000000000000000000000000000003".*,
-        .pid = pid,
-        .control_fd = control[0],
-    };
-    try broker.workers.append(a, &stuck);
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const requester = try testdaemon.client(broker, 1);
+    const stuck = try testdaemon.hosted(broker, "stuck", control[0]);
+    stuck.pid = pid;
 
     while (stuck.tell("Zfiller")) {}
     const before = nowMs();
-    replyBrokerRename(&broker, &stuck, 0, 1, true, "", "renamed");
-    brokerKill(&broker, &requester, "{\"name\":\"stuck\"}");
+    replyBrokerRename(broker, stuck, 0, 1, true, "", "renamed");
+    brokerKill(broker, requester, "{\"name\":\"stuck\"}");
     try t.expect(nowMs() - before < 500);
     try t.expect(stuck.dead);
     var waited: u32 = 0;
@@ -1361,44 +1277,26 @@ pub fn brokerWorkerRename(self: *Daemon, w: *Worker, payload: []const u8) void {
 
 test "broker rename renames the worker record and forwards one authoritative name" {
     const t = std.testing;
-    const a = t.allocator;
     var control: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&control, 4096));
     defer _ = c.close(control[1]);
 
-    var empty: [0]u8 = .{};
-    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer broker.clients.deinit(a);
-    defer broker.workers.deinit(a);
-    var requester = Client{ .allocator = a, .fd = -1, .id = 77 };
-    defer requester.rbuf.deinit(a);
-    defer requester.wbuf.deinit(a);
-    defer requester.audio_wbuf.deinit(a);
-    try broker.clients.append(a, &requester);
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    const requester = try testdaemon.client(broker, 77);
+    const worker = try testdaemon.hosted(broker, "current", control[0]);
+    t.allocator.free(worker.origin_name);
+    worker.origin_name = try t.allocator.dupe(u8, "origin");
+    worker.ready = true;
 
-    const worker = try a.create(Worker);
-    worker.* = .{
-        .allocator = a,
-        .name = try a.dupe(u8, "current"),
-        .origin_name = try a.dupe(u8, "origin"),
-        .origin_id = "70000000000000000000000000000007".*,
-        .pid = 123,
-        .control_fd = control[0],
-        .ready = true,
-    };
-    defer worker.deinit();
-    try broker.workers.append(a, worker);
-
-    brokerRename(&broker, &requester, "{\"name\":\"current\",\"new_name\":\"fresh\"}");
+    brokerRename(broker, requester, "{\"name\":\"current\",\"new_name\":\"fresh\"}");
     try t.expectEqualStrings("fresh", worker.name);
     // The immutable spawn name still resolves, so a child that captured it
     // before the rename can still attach.
     try t.expect(worker.matchesName("origin"));
     try t.expect(worker.matchesName("fresh"));
     try t.expect(!worker.matchesName("current"));
-    const reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.ok, reply.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "fresh") != null);
+    try testdaemon.expectAnswer(requester, .ok, "fresh");
 
     var buf: [128]u8 = undefined;
     var passed: c_int = -1;
@@ -1408,28 +1306,10 @@ test "broker rename renames the worker record and forwards one authoritative nam
     try t.expectEqualStrings("fresh", buf[1..@intCast(n)]);
 
     // A name another worker already answers to is refused outright.
-    var other_control: [2]c_int = undefined;
-    try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&other_control, 4096));
-    defer _ = c.close(other_control[1]);
-    const other = try a.create(Worker);
-    other.* = .{
-        .allocator = a,
-        .name = try a.dupe(u8, "taken"),
-        .origin_name = try a.dupe(u8, "taken"),
-        .origin_id = "80000000000000000000000000000008".*,
-        .pid = 124,
-        .control_fd = other_control[0],
-        .ready = true,
-    };
-    defer other.deinit();
-    try broker.workers.append(a, other);
-
-    requester.wbuf.clearRetainingCapacity();
-    brokerRename(&broker, &requester, "{\"name\":\"fresh\",\"new_name\":\"taken\"}");
+    (try testdaemon.hosted(broker, "taken", -1)).ready = true;
+    brokerRename(broker, requester, "{\"name\":\"fresh\",\"new_name\":\"taken\"}");
     try t.expectEqualStrings("fresh", worker.name);
-    const refusal = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.err, refusal.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, refusal.frame.payload, "already exists") != null);
+    try testdaemon.expectAnswer(requester, .err, "already exists");
 }
 
 pub const WaylandHub = struct {

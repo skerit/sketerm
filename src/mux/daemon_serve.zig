@@ -11,6 +11,7 @@ const c = @import("../c.zig").c;
 const log = @import("log.zig");
 const wire = @import("wire.zig");
 const platform = @import("../util/platform.zig");
+const testdaemon = @import("testdaemon.zig");
 const daemon_peers = @import("daemon_peers.zig");
 const snapshot = @import("snapshot.zig");
 const dmod = @import("daemon.zig");
@@ -532,61 +533,35 @@ pub fn handleQuitIdle(self: *Daemon, cl: *Client, payload: []const u8) void {
 
 test "quit_idle retires an idle daemon in one step and refuses a busy one" {
     const t = std.testing;
-    const a = t.allocator;
-    var empty: [0]u8 = .{};
-    var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer d.clients.deinit(a);
-    defer d.workers.deinit(a);
-    var requester = Client{ .allocator = a, .fd = -1, .id = 1 };
-    defer requester.rbuf.deinit(a);
-    defer requester.wbuf.deinit(a);
-    defer requester.audio_wbuf.deinit(a);
-    var bystander = Client{ .allocator = a, .fd = -1, .id = 2 };
-    defer bystander.rbuf.deinit(a);
-    defer bystander.wbuf.deinit(a);
-    defer bystander.audio_wbuf.deinit(a);
-    try d.clients.append(a, &requester);
-    try d.clients.append(a, &bystander);
+    const d = try testdaemon.bare(.broker);
+    defer d.deinit();
+    const requester = try testdaemon.client(d, 1);
+    const bystander = try testdaemon.client(d, 2);
 
     // A live worker (the broker's view of a session) is the race the
     // frame exists to close: refused, and the daemon keeps running.
-    var worker = Worker{
-        .allocator = a,
-        .name = @constCast("late"),
-        .origin_name = @constCast("late"),
-        .origin_id = "10000000000000000000000000000001".*,
-        .pid = 123,
-        .control_fd = -1,
-    };
-    try d.workers.append(a, &worker);
-    handleQuitIdle(&d, &requester, "");
+    const worker = try testdaemon.hosted(d, "late", -1);
+    handleQuitIdle(d, requester, "");
     try t.expect(d.running);
-    var reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.ok, reply.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"ok\":false") != null);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "1 session(s)") != null);
+    const refusal = try testdaemon.answer(requester, .ok);
+    try testdaemon.expectWords("\"ok\":false", refusal);
+    try testdaemon.expectWords("1 session(s)", refusal);
     try t.expectEqual(@as(usize, 0), bystander.wbuf.items.len);
 
     // A dead worker is on its way out and holds nothing.
     worker.dead = true;
-    requester.wbuf.clearRetainingCapacity();
-    handleQuitIdle(&d, &requester, "");
+    handleQuitIdle(d, requester, "");
     try t.expect(!d.running);
-    reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.ok, reply.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"ok\":true") != null);
+    try testdaemon.expectAnswer(requester, .ok, "\"ok\":true");
     // The other client learns the exit is intentional.
-    const gone = (try wire.peelFrame(bystander.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.gone, gone.frame.ftype);
+    _ = try testdaemon.answer(bystander, .gone);
 
     // A worker never answers for its broker.
     d.running = true;
     d.role = .worker;
-    requester.wbuf.clearRetainingCapacity();
-    handleQuitIdle(&d, &requester, "");
+    handleQuitIdle(d, requester, "");
     try t.expect(d.running);
-    reply = (try wire.peelFrame(requester.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"ok\":false") != null);
+    try testdaemon.expectAnswer(requester, .ok, "\"ok\":false");
 }
 
 test "a frame the peer sent before closing is still served after a write to it fails" {
@@ -599,16 +574,11 @@ test "a frame the peer sent before closing is still served after a write to it f
     platform.ignoreSigpipe();
     var fds: [2]c_int = undefined;
     try t.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds) == 0);
-    defer _ = c.close(fds[0]);
     try t.expect(c.fcntl(fds[0], c.F_SETFL, @as(c_int, c.O_NONBLOCK)) == 0);
-    var empty: [0]u8 = .{};
-    var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer d.clients.deinit(a);
-    var cl = Client{ .allocator = a, .fd = fds[0], .id = 1, .proto = wire.PROTO_VERSION };
-    defer cl.rbuf.deinit(a);
-    defer cl.wbuf.deinit(a);
-    defer cl.audio_wbuf.deinit(a);
-    try d.clients.append(a, &cl);
+    const d = try testdaemon.bare(.broker);
+    defer d.deinit();
+    const cl = try testdaemon.client(d, 1);
+    cl.fd = fds[0];
 
     // 1. The peer's last frame is in flight, and the peer is gone.
     var last: std.ArrayList(u8) = .empty;
@@ -627,14 +597,14 @@ test "a frame the peer sent before closing is still served after a write to it f
 
     // 3. Its input is still read and served: the idle daemon retires.
     try t.expect(d.running);
-    clientReadable(&d, &cl);
+    clientReadable(d, cl);
     try t.expect(!d.running);
     try t.expect(!cl.dead);
     // A reply to a reader that is gone is dropped, not queued.
     try t.expectEqual(@as(usize, 0), cl.queuedBytes());
 
     // 4. The end of its input is what ends it.
-    clientReadable(&d, &cl);
+    clientReadable(d, cl);
     try t.expect(cl.dead);
 }
 
@@ -643,17 +613,12 @@ test "a read of many small frames is served in order without losing a split fram
     const a = t.allocator;
     var fds: [2]c_int = undefined;
     try t.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds) == 0);
-    defer _ = c.close(fds[0]);
     defer _ = c.close(fds[1]);
     try t.expect(c.fcntl(fds[0], c.F_SETFL, @as(c_int, c.O_NONBLOCK)) == 0);
-    var empty: [0]u8 = .{};
-    var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer d.clients.deinit(a);
-    var cl = Client{ .allocator = a, .fd = fds[0], .id = 1, .proto = wire.PROTO_VERSION };
-    defer cl.rbuf.deinit(a);
-    defer cl.wbuf.deinit(a);
-    defer cl.audio_wbuf.deinit(a);
-    try d.clients.append(a, &cl);
+    const d = try testdaemon.bare(.broker);
+    defer d.deinit();
+    const cl = try testdaemon.client(d, 1);
+    cl.fd = fds[0];
 
     // Unattached keystrokes (each refused or dropped, never fatal), then the
     // frame whose effect is visible, split across two reads.
@@ -669,31 +634,37 @@ test "a read of many small frames is served in order without losing a split fram
         off += @intCast(n);
         // Each call reads at most 16 KiB: drain until nothing is pending.
         var pfd = c.struct_pollfd{ .fd = fds[0], .events = c.POLLIN, .revents = 0 };
-        while (!cl.dead and c.poll(&pfd, 1, 0) > 0) clientReadable(&d, &cl);
+        while (!cl.dead and c.poll(&pfd, 1, 0) > 0) clientReadable(d, cl);
     }
     try t.expect(!cl.dead);
     try t.expect(d.running);
     // Only the split frame's first 3 bytes are still buffered.
     try t.expectEqual(@as(usize, 3), cl.rbuf.items.len - cl.rhead);
     try t.expectEqual(@as(isize, 2), c.write(fds[1], stream.items.ptr + split, 2));
-    clientReadable(&d, &cl);
+    clientReadable(d, cl);
     try t.expect(!cl.dead);
     try t.expect(!d.running);
     try t.expectEqual(@as(usize, 0), cl.rbuf.items.len);
     try t.expectEqual(@as(usize, 0), cl.rhead);
 }
 
-/// Bytes the session's child echoed within `ms` (empty = it got nothing).
-fn testDrainChild(s: *Session, buf: []u8, ms: c_int) []const u8 {
+/// The session's child, a `cat`, has to give back `line` and nothing else:
+/// whatever was typed before it would come back before it.
+fn testEchoes(s: *Session, line: []const u8) !void {
+    // Once as the terminal's echo, once from `cat`.
+    var want_buf: [64]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "{s}\r\n{s}\r\n", .{ line, line });
     const fd = s.ptyPtr().?.master_fd;
+    var buf: [256]u8 = undefined;
     var got: usize = 0;
     var pfd = c.struct_pollfd{ .fd = fd, .events = c.POLLIN, .revents = 0 };
-    while (got < buf.len and c.poll(&pfd, 1, if (got == 0) ms else 100) > 0) {
+    while (!std.mem.endsWith(u8, buf[0..got], want)) {
+        if (c.poll(&pfd, 1, 2000) <= 0) return error.NothingEchoed;
         const n = c.read(fd, buf[got..].ptr, buf.len - got);
-        if (n <= 0) break;
+        if (n <= 0) return error.NothingEchoed;
         got += @intCast(n);
     }
-    return buf[0..got];
+    try std.testing.expectEqualStrings(want, buf[0..got]);
 }
 
 /// The `view_only` field of the newest `control_state` queued for `cl`.
@@ -711,25 +682,18 @@ fn testViewOnlyEcho(cl: *Client) !?bool {
     return echo;
 }
 
-fn testClient(d: *Daemon, id: u32) !*Client {
-    const cl = try d.allocator.create(Client);
-    cl.* = .{ .allocator = d.allocator, .fd = -1, .id = id, .proto = wire.PROTO_VERSION, .snapshot_version = snapshot.SNAPSHOT_VERSION };
-    try d.clients.append(d.allocator, cl);
-    return cl;
-}
+/// A window's attachment.
+const WINDOW: @import("daemon_sessions.zig").AttachSpec = .{ .kind = .gui, .read_only = false, .want_control = false, .panel_only = false, .panel_rpc = 0, .identity_first = false };
 
 test "attach after a fast exit preserves negotiated identity and final screen ordering" {
     const t = std.testing;
-    const a = t.allocator;
-    const d = try a.create(Daemon);
-    d.* = .{ .allocator = a, .listen_fd = -1, .sock_path = try a.dupe(u8, ""), .role = .worker };
+    const d = try testdaemon.bare(.worker);
     defer d.deinit();
-    const s = try d.spawnSession(.{ .name = "brief", .argv = &.{ "/bin/sh", "-c", "exit 7" }, .local = true, .rows = 2, .cols = 8 });
-    try d.sessions.append(a, s);
+    const s = try testdaemon.spawn(d, .{ .name = "brief", .argv = &.{ "/bin/sh", "-c", "exit 7" }, .local = true, .rows = 2, .cols = 8 });
     s.exited = true;
     s.exit_status = 7;
     for ([_]bool{ true, false }) |identity_first| {
-        const cl = try testClient(d, if (identity_first) 1 else 2);
+        const cl = try testdaemon.client(d, if (identity_first) 1 else 2);
         d.attachClientToSession(cl, s, .{ .kind = .gui, .read_only = false, .want_control = false, .panel_only = false, .panel_rpc = 1, .identity_first = identity_first }, "test");
         var frames = cl.wbuf.items;
         if (identity_first) {
@@ -753,30 +717,29 @@ test "attach after a fast exit preserves negotiated identity and final screen or
 
 test "a resize drag queues no more than a backlog and ends on the final size" {
     const t = std.testing;
-    const a = t.allocator;
-    const d = try a.create(Daemon);
-    d.* = .{ .allocator = a, .listen_fd = -1, .sock_path = try a.dupe(u8, ""), .role = .worker };
+    const d = try testdaemon.bare(.worker);
     defer d.deinit();
-    const s = try d.spawnSession(.{ .name = "drag", .argv = &.{"/bin/cat"}, .local = true, .rows = 50, .cols = 300 });
-    try d.sessions.append(a, s);
+    const s = try testdaemon.spawn(d, .{ .name = "drag", .argv = &.{"/bin/cat"}, .local = true, .rows = 50, .cols = 300 });
     var batch = d.ingestBegin(s);
-    for (0..4000) |_| dmod.ingestBytes(s, &batch, "line\r\n");
+    for (0..1200) |_| dmod.ingestBytes(s, &batch, "line\r\n");
     d.ingestFinish(s, &batch, true);
-    const viewer = try testClient(d, 1);
-    const sender = try testClient(d, 2);
+    const viewer = try testdaemon.client(d, 1);
+    const sender = try testdaemon.client(d, 2);
     for ([_]*Client{ viewer, sender }) |cl|
-        d.attachClientToSession(cl, s, .{ .kind = .gui, .read_only = false, .want_control = false, .panel_only = false, .panel_rpc = 0, .identity_first = false }, "test");
+        d.attachClientToSession(cl, s, WINDOW, "test");
+    // The six of the drag are far more than the 8 MiB that may wait.
+    const one = viewer.queuedBytes();
+    try t.expect(one > 2 << 20);
 
     var rz: [4]u8 = undefined;
     std.mem.writeInt(u16, rz[0..2], 50, .little);
-    // One snapshot of these 4000 rows is over 9 MB.
     for (0..6) |step| {
         std.mem.writeInt(u16, rz[2..4], @intCast(299 - step), .little);
         handleFrame(d, sender, .{ .ftype = .resize, .payload = &rz });
     }
     for ([_]*Client{ viewer, sender }) |cl| {
         try t.expect(!cl.dead);
-        try t.expect(cl.queuedBytes() < (8 << 20) + wire.MAX_SEND_FRAME);
+        try t.expect(cl.queuedBytes() < (8 << 20) + one);
         cl.wbuf.clearRetainingCapacity();
     }
     // Once drained, one snapshot brings each to the size the drag ended on.
@@ -792,16 +755,13 @@ test "a resize drag queues no more than a backlog and ends on the final size" {
 
 test "a resize to the current size answers only the client that sent it" {
     const t = std.testing;
-    const a = t.allocator;
-    const d = try a.create(Daemon);
-    d.* = .{ .allocator = a, .listen_fd = -1, .sock_path = try a.dupe(u8, ""), .role = .worker };
+    const d = try testdaemon.bare(.worker);
     defer d.deinit();
-    const s = try d.spawnSession(.{ .name = "same", .argv = &.{"/bin/cat"}, .local = true, .rows = 24, .cols = 80 });
-    try d.sessions.append(a, s);
-    const viewer = try testClient(d, 1);
-    const sender = try testClient(d, 2);
+    const s = try testdaemon.spawn(d, .{ .name = "same", .argv = &.{"/bin/cat"}, .local = true, .rows = 24, .cols = 80 });
+    const viewer = try testdaemon.client(d, 1);
+    const sender = try testdaemon.client(d, 2);
     for ([_]*Client{ viewer, sender }) |cl| {
-        d.attachClientToSession(cl, s, .{ .kind = .gui, .read_only = false, .want_control = false, .panel_only = false, .panel_rpc = 0, .identity_first = false }, "test");
+        d.attachClientToSession(cl, s, WINDOW, "test");
         cl.wbuf.clearRetainingCapacity();
     }
     viewer.wbuf.clearRetainingCapacity();
@@ -820,16 +780,11 @@ test "a resize to the current size answers only the client that sent it" {
 
 test "a view-only client cannot type into, paste into or resize a terminal session" {
     const t = std.testing;
-    const a = t.allocator;
-    const d = try a.create(Daemon);
-    d.* = .{ .allocator = a, .listen_fd = -1, .sock_path = try a.dupe(u8, ""), .role = .worker };
+    const d = try testdaemon.bare(.worker);
     defer d.deinit();
-    // `cat` with echo on: anything that reaches the child comes back.
-    const s = try d.spawnSession(.{ .name = "agent", .argv = &.{"/bin/cat"}, .local = true, .rows = 24, .cols = 80 });
-    try d.sessions.append(a, s);
-    var buf: [256]u8 = undefined;
+    const s = try testdaemon.spawn(d, .{ .name = "agent", .argv = &.{"/bin/cat"}, .local = true, .rows = 24, .cols = 80 });
 
-    const watcher = try testClient(d, 1);
+    const watcher = try testdaemon.client(d, 1);
     d.attachClientToSession(watcher, s, .{ .kind = .gui, .read_only = true, .want_control = false, .view_only = true, .panel_only = false, .panel_rpc = 0, .identity_first = false }, "test");
     try t.expect(watcher.view_only and watcher.read_only);
     try t.expectEqual(@as(?bool, true), try testViewOnlyEcho(watcher));
@@ -838,7 +793,6 @@ test "a view-only client cannot type into, paste into or resize a terminal sessi
     handleFrame(d, watcher, .{ .ftype = .input, .payload = "typed\n" });
     handleFrame(d, watcher, .{ .ftype = .input, .payload = "\x1b[200~pasted\x1b[201~" });
     handleFrame(d, watcher, .{ .ftype = .input, .payload = "\x1b[<0;5;5M" });
-    try t.expectEqual(@as(usize, 0), testDrainChild(s, &buf, 300).len);
     var rz: [4]u8 = undefined;
     std.mem.writeInt(u16, rz[0..2], 40, .little);
     std.mem.writeInt(u16, rz[2..4], 120, .little);
@@ -847,11 +801,11 @@ test "a view-only client cannot type into, paste into or resize a terminal sessi
     try t.expectEqual(@as(u16, 24), s.screen.rows);
 
     // A one-shot `mux send` attach is read_only but NOT a watcher: it types.
-    const sender = try testClient(d, 2);
+    const sender = try testdaemon.client(d, 2);
     d.attachClientToSession(sender, s, .{ .kind = .cli, .read_only = true, .want_control = false, .panel_only = false, .panel_rpc = 0, .identity_first = false }, "test");
     try t.expectEqual(@as(?bool, false), try testViewOnlyEcho(sender));
     handleFrame(d, sender, .{ .ftype = .input, .payload = "sent\n" });
-    try t.expect(std.mem.indexOf(u8, testDrainChild(s, &buf, 2000), "sent") != null);
+    try testEchoes(s, "sent");
 
     // Nor kill or rename it, or query its app's accessibility bus; each
     // refusal says why.
@@ -879,7 +833,7 @@ test "a view-only client cannot type into, paste into or resize a terminal sessi
     try t.expect(!watcher.view_only);
     try t.expectEqual(@as(?bool, false), try testViewOnlyEcho(watcher));
     handleFrame(d, watcher, .{ .ftype = .input, .payload = "controlled\n" });
-    try t.expect(std.mem.indexOf(u8, testDrainChild(s, &buf, 2000), "controlled") != null);
+    try testEchoes(s, "controlled");
     handleFrame(d, watcher, .{ .ftype = .resize, .payload = &rz });
     try t.expectEqual(@as(u16, 120), s.screen.cols);
     try t.expectEqual(@as(u16, 40), s.screen.rows);

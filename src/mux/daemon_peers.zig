@@ -44,6 +44,7 @@ const Config = @import("../config.zig").Config;
 const wire = @import("wire.zig");
 const peerwork = @import("peerwork.zig");
 const dmod = @import("daemon.zig");
+const testdaemon = @import("testdaemon.zig");
 const Daemon = dmod.Daemon;
 const Client = dmod.Client;
 const Worker = dmod.Worker;
@@ -931,38 +932,30 @@ test "a pane's peer is the nearest one in its process tree; a pane without one h
 test "a session lists the assistant in its process tree, also once only its server is gone" {
     const t = std.testing;
     const a = t.allocator;
-    var empty: [0]u8 = .{};
-    var broker = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer broker.workers.deinit(a);
-    defer deinit(&broker);
-    broker.peers.store = try peermail.Store.init(a, .{ .emit = .{ .ctx = &broker, .func = emit } });
+    const broker = try testdaemon.bare(.broker);
+    defer broker.deinit();
+    broker.peers.store = try peermail.Store.init(a, .{ .emit = .{ .ctx = broker, .func = emit } });
     const s = &broker.peers.store.?;
-    var pairs: [2][2]c_int = undefined;
-    var workers: [2]Worker = undefined;
-    for (&pairs, &workers, 0..) |*pair, *w, i| {
-        try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(pair, 4096));
-        w.* = .{
-            .allocator = a,
-            .name = @constCast(if (i == 0) "pane" else "other"),
-            .origin_name = @constCast("s1-1"),
-            .origin_id = "30000000000000000000000000000003".*,
-            .pid = @intCast(9001 + i),
-            .control_fd = pair[0],
-            // This process stands for the pane's shell and all it runs.
-            .child_pid = if (i == 0) c.getpid() else 0,
-        };
-        try broker.workers.append(a, w);
-    }
-    defer for (pairs) |pair| for (pair) |fd| {
+    var far_ends: [2]c_int = undefined;
+    defer for (far_ends) |fd| {
         _ = c.close(fd);
     };
+    for (&far_ends, [_][]const u8{ "pane", "other" }, 9001..) |*far, name, pid| {
+        var pair: [2]c_int = undefined;
+        try t.expectEqual(@as(c_int, 0), platform.controlSocketpair(&pair, 4096));
+        far.* = pair[1];
+        const w = try testdaemon.hosted(broker, name, pair[0]);
+        w.pid = @intCast(pid);
+    }
+    // This process stands for the pane's shell and all it runs.
+    broker.workers.items[0].child_pid = c.getpid();
     var arena_state: std.heap.ArenaAllocator = .init(a);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     // 1. Nobody registered: nothing in either.
-    remap(&broker, s);
-    for (try sessionAssistants(&broker, arena)) |got| try t.expect(got == null);
+    remap(broker, s);
+    for (try sessionAssistants(broker, arena)) |got| try t.expect(got == null);
 
     // 2. A server under the pane's shell, at an address of its own choice.
     const facts = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"context_used_percent\":61}", .{});
@@ -970,8 +963,8 @@ test "a session lists the assistant in its process tree, also once only its serv
     try s.register(7, req, clock.wallMs());
     try s.setSubject("n-0a1b2c3d", "TCG");
     try s.setNote("n-0a1b2c3d", "reading", clock.wallMs());
-    remap(&broker, s);
-    var got = try sessionAssistants(&broker, arena);
+    remap(broker, s);
+    var got = try sessionAssistants(broker, arena);
     try t.expect(got[1] == null);
     const live = got[0].?;
     try t.expectEqualStrings("claude-code", live.app);
@@ -985,18 +978,18 @@ test "a session lists the assistant in its process tree, also once only its serv
     // A mail program at the same place is no assistant.
     req.app = "cli";
     try s.register(7, req, clock.wallMs());
-    remap(&broker, s);
-    try t.expect((try sessionAssistants(&broker, arena))[0] == null);
+    remap(broker, s);
+    try t.expect((try sessionAssistants(broker, arena))[0] == null);
     req.app = "claude-code";
     try s.register(7, req, clock.wallMs());
-    remap(&broker, s);
+    remap(broker, s);
 
     // 3. The server stops: no assistant, until its session's hook reports.
     s.deregister(7, clock.wallMs());
-    remap(&broker, s);
-    try t.expect((try sessionAssistants(&broker, arena))[0] == null);
+    remap(broker, s);
+    try t.expect((try sessionAssistants(broker, arena))[0] == null);
     _ = s.hookPresence(.{ .ancestry = &.{4242}, .state = .waiting_user, .conversation = "7b2c-2" }, clock.wallMs());
-    const alone = (try sessionAssistants(&broker, arena))[0].?;
+    const alone = (try sessionAssistants(broker, arena))[0].?;
     try t.expectEqualStrings("claude-code", alone.app);
     try t.expectEqualStrings("waiting_user", alone.state);
     try t.expectEqualStrings("TCG", alone.subject);
@@ -1007,13 +1000,13 @@ test "a session lists the assistant in its process tree, also once only its serv
     // 4. The same address lives in the other session now: it left this one.
     req.pid = 0;
     try s.register(8, req, clock.wallMs());
-    remap(&broker, s);
-    try t.expect((try sessionAssistants(&broker, arena))[0] == null);
+    remap(broker, s);
+    try t.expect((try sessionAssistants(broker, arena))[0] == null);
 
     // 5. Its session ended for good.
     s.deregister(8, clock.wallMs());
     _ = s.hookPresence(.{ .ancestry = &.{4242}, .state = .gone }, clock.wallMs());
-    remap(&broker, s);
-    got = try sessionAssistants(&broker, arena);
+    remap(broker, s);
+    got = try sessionAssistants(broker, arena);
     try t.expect(got[0] == null and got[1] == null);
 }

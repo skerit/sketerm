@@ -9,6 +9,7 @@ const wire = @import("wire.zig");
 const platform = @import("../util/platform.zig");
 const selfexec = @import("selfexec.zig");
 const dmod = @import("daemon.zig");
+const testdaemon = @import("testdaemon.zig");
 const Daemon = dmod.Daemon;
 const Client = dmod.Client;
 
@@ -152,15 +153,11 @@ pub fn handleUdpTicketReq(self: *Daemon, cl: *Client, payload: []const u8) void 
 }
 
 test "a ticket refusal is answered on the udp_ticket frame the client waits for" {
-    const t = std.testing;
-    const a = t.allocator;
-    var cl = Client{ .allocator = a, .fd = -1 };
-    defer cl.rbuf.deinit(a);
-    defer cl.wbuf.deinit(a);
-    defer cl.audio_wbuf.deinit(a);
-    udpTicketErr(&cl, "no listener binary");
-    const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.udp_ticket, reply.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"ok\":false") != null);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "no listener binary") != null);
+    const d = try testdaemon.bare(.broker);
+    defer d.deinit();
+    const cl = try testdaemon.client(d, 1);
+    udpTicketErr(cl, "no listener binary");
+    const refusal = try testdaemon.answer(cl, .udp_ticket);
+    try testdaemon.expectWords("\"ok\":false", refusal);
+    try testdaemon.expectWords("no listener binary", refusal);
 }

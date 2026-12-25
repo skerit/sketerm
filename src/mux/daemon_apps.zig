@@ -5,6 +5,7 @@
 const std = @import("std");
 const wire = @import("wire.zig");
 const dmod = @import("daemon.zig");
+const testdaemon = @import("testdaemon.zig");
 const Daemon = dmod.Daemon;
 const Client = dmod.Client;
 const nowMs = @import("../util/clock.zig").nowMs;
@@ -117,27 +118,19 @@ fn queueA11yTree(self: *Daemon, cl: *Client, tree: []const u8) void {
 test "an a11y tree reply that cannot be built is still an app_a11y_tree frame" {
     const t = std.testing;
     const a = t.allocator;
-    var empty: [0]u8 = .{};
+    const d = try testdaemon.bare(.broker);
+    defer d.deinit();
+    const cl = try testdaemon.client(d, 1);
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    var d = Daemon{ .allocator = failing.allocator(), .listen_fd = -1, .sock_path = empty[0..] };
-    var cl = Client{ .allocator = a, .fd = -1 };
-    defer cl.rbuf.deinit(a);
-    defer cl.wbuf.deinit(a);
-    defer cl.audio_wbuf.deinit(a);
-
-    queueA11yTree(&d, &cl, "{\"role\":\"application\"}");
+    d.allocator = failing.allocator();
+    queueA11yTree(d, cl, "{\"role\":\"application\"}");
+    d.allocator = a;
     try t.expect(failing.has_induced_failure);
-    const failed = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.app_a11y_tree, failed.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, failed.frame.payload, "out of memory") != null);
+    try testdaemon.expectAnswer(cl, .app_a11y_tree, "out of memory");
     try t.expect(!cl.dead);
 
-    cl.wbuf.clearRetainingCapacity();
-    d.allocator = a;
-    queueA11yTree(&d, &cl, "{\"role\":\"application\"}");
-    const ok = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.app_a11y_tree, ok.frame.ftype);
-    try t.expectEqualStrings("{\"tree\":{\"role\":\"application\"}}", ok.frame.payload);
+    queueA11yTree(d, cl, "{\"role\":\"application\"}");
+    try t.expectEqualStrings("{\"tree\":{\"role\":\"application\"}}", try testdaemon.answer(cl, .app_a11y_tree));
 }
 
 /// Start an asciicast v2 recording of the attached session. The

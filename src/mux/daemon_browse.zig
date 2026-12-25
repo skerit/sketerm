@@ -6,6 +6,8 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const wire = @import("wire.zig");
 const dmod = @import("daemon.zig");
+const testdaemon = @import("testdaemon.zig");
+const pathz = @import("../util/pathz.zig");
 const Daemon = dmod.Daemon;
 const Client = dmod.Client;
 const Session = dmod.Session;
@@ -32,72 +34,41 @@ pub fn listingError(cl: *Client, xfer: u32, path: []const u8, msg: []const u8) v
 }
 
 test "a listing error is an empty listing on the frame the picker waits for" {
-    const t = std.testing;
-    const a = t.allocator;
-    var cl = Client{ .allocator = a, .fd = -1 };
-    defer cl.rbuf.deinit(a);
-    defer cl.wbuf.deinit(a);
-    defer cl.audio_wbuf.deinit(a);
-    listingError(&cl, 9, "/nope", "no such directory");
-    const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.file_listing, reply.frame.ftype);
-    const Listing = struct { xfer: u32 = 0, path: []const u8 = "", entries: []const ListEntry = &.{}, @"error": []const u8 = "", truncated: bool = true };
-    const parsed = try std.json.parseFromSlice(Listing, a, reply.frame.payload, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    try t.expectEqual(@as(u32, 9), parsed.value.xfer);
-    try t.expectEqualStrings("/nope", parsed.value.path);
-    try t.expectEqual(@as(usize, 0), parsed.value.entries.len);
-    try t.expectEqualStrings("no such directory", parsed.value.@"error");
-    try t.expect(!parsed.value.truncated);
+    const d = try testdaemon.bare(.worker);
+    defer d.deinit();
+    const cl = try testdaemon.client(d, 1);
+    listingError(cl, 9, "/nope", "no such directory");
+    try std.testing.expectEqualStrings(
+        \\{"xfer":9,"path":"/nope","entries":[],"error":"no such directory","truncated":false}
+    , try testdaemon.answer(cl, .file_listing));
 }
 
 test "a directory listing is bounded and answered on the same frame" {
     const t = std.testing;
-    const a = t.allocator;
-    var dir_buf: [64:0]u8 = undefined;
-    const dir = try std.fmt.bufPrintSentinel(&dir_buf, "/tmp/sk-browse-{d}", .{c.getpid()}, 0);
-    try t.expectEqual(@as(c_int, 0), c.mkdir(dir.ptr, 0o700));
-    defer _ = c.rmdir(dir.ptr);
-    var sub_buf: [80:0]u8 = undefined;
-    const sub = try std.fmt.bufPrintSentinel(&sub_buf, "{s}/sub", .{dir}, 0);
+    const dir = pathz.TempDir.make("browse") orelse return error.SkipZigTest;
+    defer dir.remove();
+    var path_buf: [96]u8 = undefined;
+    const sub = try std.fmt.bufPrintSentinel(&path_buf, "{s}/sub", .{dir.path()}, 0);
     try t.expectEqual(@as(c_int, 0), c.mkdir(sub.ptr, 0o700));
-    defer _ = c.rmdir(sub.ptr);
-    var file_buf: [80:0]u8 = undefined;
-    const file = try std.fmt.bufPrintSentinel(&file_buf, "{s}/f.txt", .{dir}, 0);
-    const fd = c.open(file.ptr, c.O_WRONLY | c.O_CREAT, @as(c_uint, 0o600));
-    try t.expect(fd >= 0);
-    try t.expectEqual(@as(isize, 3), c.write(fd, "abc", 3));
-    _ = c.close(fd);
-    defer _ = c.unlink(file.ptr);
+    const file = try std.fmt.bufPrint(&path_buf, "{s}/f.txt", .{dir.path()});
+    try @import("../util/atomicwrite.zig").writeFile(file, "abc", 0o600);
 
-    var empty: [0]u8 = .{};
-    var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..], .role = .worker };
+    const d = try testdaemon.bare(.worker);
+    defer d.deinit();
+    const cl = try testdaemon.client(d, 1);
     // Attach-scoped: an absolute path never consults the session's cwd,
     // so a bare Session record is enough here.
     var session: Session = undefined;
     session.exited = false;
-    var cl = Client{ .allocator = a, .fd = -1, .attached = &session };
-    defer cl.rbuf.deinit(a);
-    defer cl.wbuf.deinit(a);
-    defer cl.audio_wbuf.deinit(a);
+    cl.attached = &session;
+    defer cl.attached = null;
     var req_buf: [128]u8 = undefined;
-    handleFileList(&d, &cl, try std.fmt.bufPrint(&req_buf, "{{\"xfer\":3,\"path\":\"{s}\"}}", .{dir}));
-    cl.attached = null;
-    const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.file_listing, reply.frame.ftype);
-    const Listing = struct { xfer: u32 = 0, entries: []const ListEntry = &.{}, @"error": []const u8 = "" };
-    const parsed = try std.json.parseFromSlice(Listing, a, reply.frame.payload, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    try t.expectEqual(@as(u32, 3), parsed.value.xfer);
-    try t.expectEqualStrings("", parsed.value.@"error");
-    var saw_dir = false;
-    var saw_file = false;
-    for (parsed.value.entries) |e| {
-        if (std.mem.eql(u8, e.name, "sub")) saw_dir = e.dir;
-        if (std.mem.eql(u8, e.name, "f.txt")) saw_file = !e.dir and e.size == 3;
-    }
-    try t.expect(saw_dir);
-    try t.expect(saw_file);
+    handleFileList(d, cl, try std.fmt.bufPrint(&req_buf, "{{\"xfer\":3,\"path\":\"{s}\"}}", .{dir.path()}));
+    const listing = try testdaemon.answer(cl, .file_listing);
+    try testdaemon.expectWords("\"xfer\":3,", listing);
+    try testdaemon.expectWords("\"error\":\"\"", listing);
+    try testdaemon.expectWords("{\"name\":\"sub\",\"dir\":true,", listing);
+    try testdaemon.expectWords("{\"name\":\"f.txt\",\"dir\":false,\"size\":3}", listing);
 }
 
 pub fn handleFileList(self: *Daemon, cl: *Client, payload: []const u8) void {

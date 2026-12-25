@@ -8,12 +8,14 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const wire = @import("wire.zig");
 const dmod = @import("daemon.zig");
+const testdaemon = @import("testdaemon.zig");
 const Daemon = dmod.Daemon;
 const Client = dmod.Client;
 const Upload = dmod.Upload;
 const Download = dmod.Download;
 const cwdOfPid = dmod.cwdOfPid;
-const pathZ = @import("../util/pathz.zig").pathZ;
+const pathz = @import("../util/pathz.zig");
+const pathZ = pathz.pathZ;
 
 const daemon_fsops = @import("daemon_fsops.zig");
 const openChecked = daemon_fsops.openChecked;
@@ -101,46 +103,35 @@ test "an upload lands under its base name and never clobbers an existing file" {
     try t.expectEqualStrings("notes.txt", uploadBaseName("notes.txt"));
     try t.expectEqualStrings("", uploadBaseName("dir/"));
 
-    var dir_buf: [64:0]u8 = undefined;
-    const dir = try std.fmt.bufPrintSentinel(&dir_buf, "/tmp/sk-upload-{d}", .{c.getpid()}, 0);
-    try t.expectEqual(@as(c_int, 0), c.mkdir(dir.ptr, 0o700));
-    defer _ = c.rmdir(dir.ptr);
+    const td = pathz.TempDir.make("upload") orelse return error.SkipZigTest;
+    defer td.remove();
+    const dir = td.path();
     var out: [4096]u8 = undefined;
     var first_buf: [4096]u8 = undefined;
     const first = try openUploadDest(dir, "notes.txt", &first_buf);
     _ = c.close(first.fd);
-    defer _ = c.unlink(@as([*:0]const u8, @ptrCast(first.path.ptr)));
     try t.expect(std.mem.endsWith(u8, first.path, "/notes.txt"));
     // The same name again: the suffix goes before the extension.
     const second = try openUploadDest(dir, "notes.txt", &out);
     _ = c.close(second.fd);
-    defer _ = c.unlink(@as([*:0]const u8, @ptrCast(second.path.ptr)));
     try t.expect(std.mem.endsWith(u8, second.path, "/notes (1).txt"));
     // A dotfile keeps its whole name as the stem.
     var dot_buf: [4096]u8 = undefined;
     const dot = try openUploadDest(dir, ".env", &dot_buf);
     _ = c.close(dot.fd);
-    defer _ = c.unlink(@as([*:0]const u8, @ptrCast(dot.path.ptr)));
     var dot2_buf: [4096]u8 = undefined;
     const dot2 = try openUploadDest(dir, ".env", &dot2_buf);
     _ = c.close(dot2.fd);
-    defer _ = c.unlink(@as([*:0]const u8, @ptrCast(dot2.path.ptr)));
     try t.expect(std.mem.endsWith(u8, dot2.path, "/.env (1)"));
 }
 
 test "a file reply carries the transfer id, status and path the client keys on" {
-    const t = std.testing;
-    const a = t.allocator;
-    var cl = Client{ .allocator = a, .fd = -1 };
-    defer cl.rbuf.deinit(a);
-    defer cl.wbuf.deinit(a);
-    defer cl.audio_wbuf.deinit(a);
-    fileReply(&cl, 42, "done", 1234, "/tmp/x", "");
-    const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try t.expectEqual(wire.FrameType.file_reply, reply.frame.ftype);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"xfer\":42") != null);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"status\":\"done\"") != null);
-    try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"written\":1234") != null);
+    const d = try testdaemon.bare(.broker);
+    defer d.deinit();
+    const cl = try testdaemon.client(d, 1);
+    fileReply(cl, 42, "done", 1234, "/tmp/x", "");
+    const reply = try testdaemon.answer(cl, .file_reply);
+    for ([_][]const u8{ "\"xfer\":42", "\"status\":\"done\"", "\"written\":1234" }) |field| try testdaemon.expectWords(field, reply);
 }
 
 pub fn handleFileOpen(self: *Daemon, cl: *Client, payload: []const u8) void {

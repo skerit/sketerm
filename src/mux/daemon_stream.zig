@@ -21,6 +21,7 @@ const publicdial = @import("../util/publicdial.zig");
 const scmrights = @import("../util/scmrights.zig");
 const daemon_sessions = @import("daemon_sessions.zig");
 const dmod = @import("daemon.zig");
+const testdaemon = @import("testdaemon.zig");
 const Daemon = dmod.Daemon;
 const Client = dmod.Client;
 const Channel = dmod.Channel;
@@ -287,55 +288,42 @@ test "a public stream never connects to this host or a private network" {
     try t.expectEqual(@as(c_int, 0), c.getsockname(lfd, @ptrCast(&sa), &len));
     const port = std.mem.bigToNative(u16, sa.sin_port);
 
-    const a = t.allocator;
-    var empty: [0]u8 = .{};
-    var d = Daemon{ .allocator = a, .listen_fd = -1, .sock_path = empty[0..] };
-    defer {
-        d.streams.deinit(a);
-        for (d.channels.items) |ch| ch.deinit();
-        d.channels.deinit(a);
-        d.clients.deinit(a);
-    }
-    var cl = Client{ .allocator = a, .fd = -1, .id = 5 };
-    defer cl.rbuf.deinit(a);
-    defer cl.wbuf.deinit(a);
-    defer cl.audio_wbuf.deinit(a);
-    try d.clients.append(a, &cl);
+    const d = try testdaemon.bare(.broker);
+    defer d.deinit();
+    const cl = try testdaemon.client(d, 5);
+    var req_buf: [96]u8 = undefined;
 
     // Refused ones, the listener itself without `public`, and a closed port.
-    var req_buf: [96]u8 = undefined;
     for ([_][]const u8{ "127.0.0.1", "localhost" }) |host| {
-        try testAsk(&d, &cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":7,\"host\":\"{s}\",\"port\":{d},\"public\":true}}", .{ host, port }));
-        const reply = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
-        try t.expectEqual(wire.FrameType.stream_reply, reply.frame.ftype);
-        try t.expect(std.mem.indexOf(u8, reply.frame.payload, "\"why\":\"" ++ wire.STREAM_NOT_PUBLIC ++ "\"") != null);
+        try testAsk(d, cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":7,\"host\":\"{s}\",\"port\":{d},\"public\":true}}", .{ host, port }));
+        try testdaemon.expectAnswer(cl, .stream_reply, "\"why\":\"" ++ wire.STREAM_NOT_PUBLIC ++ "\"");
         try t.expectEqual(@as(usize, 0), d.channels.items.len);
     }
     var pfd = c.struct_pollfd{ .fd = lfd, .events = c.POLLIN, .revents = 0 };
     try t.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 50));
-    try testAsk(&d, &cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":8,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
+    try testAsk(d, cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":8,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
     try t.expectEqual(@as(usize, 1), d.channels.items.len);
     try t.expect(c.poll(&pfd, 1, 2_000) > 0);
-    try testAsk(&d, &cl, "{\"req\":9,\"host\":\"\",\"port\":80}");
-    try t.expect(std.mem.indexOf(u8, cl.wbuf.items, "bad host/port") != null);
+    try testAsk(d, cl, "{\"req\":9,\"host\":\"\",\"port\":80}");
+    try testdaemon.expectAnswer(cl, .stream_reply, "bad host/port");
 
     // A dialer that dies fails what it had, and the next stream has another.
     const pid = d.streams.pid;
     try t.expect(pid > 0);
     _ = c.kill(pid, c.SIGSTOP);
     cl.wbuf.clearRetainingCapacity();
-    handleStream(&d, &cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":10,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
+    handleStream(d, cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":10,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
     _ = c.kill(pid, c.SIGKILL);
-    try testAnswer(&d);
-    try t.expect(std.mem.indexOf(u8, cl.wbuf.items, "connect failed") != null);
+    try testAnswer(d);
+    try testdaemon.expectAnswer(cl, .stream_reply, "connect failed");
     try t.expect(!d.streams.running());
-    try testAsk(&d, &cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":11,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
+    try testAsk(d, cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":11,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
     try t.expectEqual(@as(usize, 2), d.channels.items.len);
 
     // A client that left meanwhile gets no channel.
-    handleStream(&d, &cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":12,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
+    handleStream(d, cl, try std.fmt.bufPrint(&req_buf, "{{\"req\":12,\"host\":\"127.0.0.1\",\"port\":{d}}}", .{port}));
     cl.dead = true;
-    try testAnswer(&d);
+    try testAnswer(d);
     try t.expectEqual(@as(usize, 2), d.channels.items.len);
 
     d.streams.rest(clock.nowMs() + REST_MS / 2);
