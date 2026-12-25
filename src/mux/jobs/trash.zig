@@ -92,6 +92,13 @@ const TrashResult = enum { ok, xdev, fail };
 /// Emits the done event itself on success.
 fn trashInto(job: *const Job, src: []const u8, root: []const u8) TrashResult {
     if (!ensureTrashDirs(root)) return .fail;
+    var text: [8192]u8 = undefined;
+    var w = std.Io.Writer.fixed(&text);
+    w.writeAll("[Trash Info]\nPath=") catch return .fail;
+    @import("../../util/percent.zig").encode(&w, .file_uri, src) catch return .fail;
+    var stamp_buf: [32]u8 = undefined;
+    w.print("\nDeletionDate={s}\n", .{deletionStamp(&stamp_buf)}) catch return .fail;
+
     const base = std.fs.path.basename(src);
     var name_buf: [512]u8 = undefined;
     var files_buf: [4096]u8 = undefined;
@@ -99,7 +106,10 @@ fn trashInto(job: *const Job, src: []const u8, root: []const u8) TrashResult {
     var attempt: u32 = 0;
     var trashed: []const u8 = undefined;
     var info_path: []const u8 = undefined;
-    while (attempt < 10000) : (attempt += 1) {
+    var iz: [4096]u8 = undefined;
+    // Creating the info file claims the name: an info file whose item is gone,
+    // or another item of this name on its way here, is a name taken too.
+    const info = while (attempt < 10000) : (attempt += 1) {
         const name = if (attempt == 0)
             std.fmt.bufPrint(&name_buf, "{s}", .{base}) catch return .fail
         else
@@ -109,19 +119,13 @@ fn trashInto(job: *const Job, src: []const u8, root: []const u8) TrashResult {
         var z: [4096]u8 = undefined;
         var st: c.struct_stat = undefined;
         if (c.lstat(pathz.pathZ(&z, trashed) catch return .fail, &st) != 0 and
-            std.posix.errno(@as(c_int, -1)) == .NOENT) break;
-    }
-    if (attempt == 10000) return .fail;
-
-    var text: [8192]u8 = undefined;
-    var w = std.Io.Writer.fixed(&text);
-    w.writeAll("[Trash Info]\nPath=") catch return .fail;
-    @import("../../util/percent.zig").encode(&w, .file_uri, src) catch return .fail;
-    var stamp_buf: [32]u8 = undefined;
-    w.print("\nDeletionDate={s}\n", .{deletionStamp(&stamp_buf)}) catch return .fail;
-    var iz: [4096]u8 = undefined;
+            std.posix.errno(@as(c_int, -1)) == .NOENT)
+        {
+            if (c.fopen(pathz.pathZ(&iz, info_path) catch return .fail, "wx")) |claimed| break claimed;
+            if (std.posix.errno(@as(c_int, -1)) != .EXIST) return .fail;
+        }
+    } else return .fail;
     const ip = pathz.pathZ(&iz, info_path) catch return .fail;
-    const info = c.fopen(ip, "wx") orelse return .fail;
     if (c.fwrite(w.buffered().ptr, 1, w.buffered().len, info) != w.buffered().len or c.fclose(info) != 0) {
         _ = c.unlink(ip);
         return .fail;
@@ -131,6 +135,7 @@ fn trashInto(job: *const Job, src: []const u8, root: []const u8) TrashResult {
     if (c.rename(pathz.pathZ(&sz, src) catch return .fail, pathz.pathZ(&tz, trashed) catch return .fail) != 0) {
         const failed_errno = std.posix.errno(@as(c_int, -1));
         _ = c.unlink(ip);
+        std.c._errno().* = @intFromEnum(failed_errno);
         return if (failed_errno == .XDEV) .xdev else .fail;
     }
     job.emit(.{ .ev = "done", .done = @as(u64, 1), .total = @as(u64, 1), .path = trashed, .text = info_path });
@@ -273,4 +278,26 @@ test "trash restore preserves collisions and retries without losing payload or m
         const n = c.fread(&buf, 1, buf.len, f);
         try t.expectEqualStrings(payload, buf[0..n]);
     }
+}
+
+test "trashing takes the next name when only an info file holds the first" {
+    const t = std.testing;
+    const saved_state = fsjob.durable_state;
+    defer fsjob.durable_state = saved_state;
+    const td = pathz.TempDir.make("trash-names") orelse return error.SkipZigTest;
+    defer td.remove();
+    var bufs: [4][256]u8 = undefined;
+    const src = try std.fmt.bufPrintSentinel(&bufs[0], "{s}/note", .{td.path()}, 0);
+    const root = try std.fmt.bufPrint(&bufs[1], "{s}/Trash", .{td.path()});
+    try t.expect(ensureTrashDirs(root));
+    const job = Job{ .allocator = t.allocator, .spec = .{ .src = src } };
+    // What is left when an item leaves the trash without its info file.
+    const orphan = try std.fmt.bufPrintSentinel(&bufs[2], "{s}/info/note.trashinfo", .{root}, 0);
+    for ([_][*:0]const u8{ orphan, src }) |path| _ = c.fclose(c.fopen(path, "wb") orelse return error.CreateFailed);
+    fsjob.durable_state = .{ .defer_terminal = true };
+    try t.expectEqual(TrashResult.ok, trashInto(&job, src, root));
+    for ([_][]const u8{ "files/note.1", "info/note.1.trashinfo", "info/note.trashinfo" }) |name| {
+        try t.expect(c.access(try std.fmt.bufPrintSentinel(&bufs[3], "{s}/{s}", .{ root, name }, 0), c.F_OK) == 0);
+    }
+    try t.expect(c.access(src, c.F_OK) != 0);
 }
