@@ -827,6 +827,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const status = c.g_application_run(@ptrCast(app), argc, c_argv);
     @import("ui/browser/ops.zig").shutdownClipboard();
     @import("ui/webext.zig").resetRegistry();
+    @import("ui/webface.zig").releaseAtExit(allocator);
+    @import("ui/panelhost.zig").releaseAtExit(allocator);
     return @intCast(status & 0xff);
 }
 

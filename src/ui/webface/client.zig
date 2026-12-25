@@ -433,6 +433,16 @@ pub const Client = struct {
         self.releaseEmptyFaces();
     }
 
+    /// The buffers of a client nobody serves any more (`webface.releaseAtExit`).
+    pub fn releaseAtExit(self: *Client) void {
+        if (!self.initialized) return;
+        self.fds.clearAndFree(self.gpa);
+        self.in.clearAndFree(self.gpa);
+        self.out.deinit();
+        self.out = proto.Outbox.init(self.gpa);
+        self.faces.clearAndFree(self.gpa);
+    }
+
     fn releaseEmptyFaces(self: *Client) void {
         if (self.read_depth == 0 and self.faces.items.len == 0)
             self.faces.clearAndFree(self.gpa);

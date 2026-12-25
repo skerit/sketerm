@@ -150,6 +150,7 @@ pub fn finish() void {
     if (!state.live) return;
     state.live = false;
     dropTimer();
+    defer forgetClosed();
     defer dropBeforeClose();
     if (!state.enabled) return;
     const recent = state.before_close != null and clock.nowMs() - state.before_close_ms <= GRACE_MS;
@@ -259,6 +260,11 @@ fn remember(kind: @FieldType(Closed, "kind"), value: anytype) void {
     const json = std.json.Stringify.valueAlloc(state.gpa, value, .{}) catch return;
     if (state.closed.items.len == MAX_CLOSED) state.gpa.free(state.closed.orderedRemove(0).json);
     state.closed.append(state.gpa, .{ .kind = kind, .json = json }) catch state.gpa.free(json);
+}
+
+fn forgetClosed() void {
+    for (state.closed.items) |it| state.gpa.free(it.json);
+    state.closed.clearAndFree(state.gpa);
 }
 
 pub fn canReopen() bool {

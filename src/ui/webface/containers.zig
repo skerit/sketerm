@@ -67,6 +67,13 @@ pub const Container = struct {
     /// endpoint, it is not config); "" otherwise.
     route_endpoint: []u8 = &.{},
 
+    fn free(self: Container, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.jar);
+        gpa.free(self.route_host);
+        gpa.free(self.route_endpoint);
+    }
+
     pub fn route(self: *const Container) webroute.Spec {
         return switch (self.route_kind) {
             .direct => .{},
@@ -226,11 +233,7 @@ pub fn destroyContainer(gpa: std.mem.Allocator, id: u32) bool {
         for (host_mod.g_aux_clients.items) |cl| {
             if (cl.state == .ready) cl.post(proto.ContextDestroy{ .id = id });
         }
-        const dead = g_containers.orderedRemove(i);
-        gpa.free(dead.name);
-        gpa.free(dead.jar);
-        gpa.free(dead.route_host);
-        gpa.free(dead.route_endpoint);
+        g_containers.orderedRemove(i).free(gpa);
         // Sweep the per-site rules too, exactly as the daemon store
         // does. Leaving them behind kept routing new tabs for those
         // hosts into a destroyed identity: the helper silently falls
@@ -250,6 +253,17 @@ pub fn destroyContainer(gpa: std.mem.Allocator, id: u32) bool {
 /// One-shot incognito preset: a throwaway ephemeral container.
 pub fn createIncognito(gpa: std.mem.Allocator) u32 {
     return createContainer(gpa, "Incognito", true, .{});
+}
+
+/// `webface.releaseAtExit` for the lists kept here. No helper is told: a
+/// stored container may be open in another window's process.
+pub fn releaseAtExit(gpa: std.mem.Allocator) void {
+    for (g_containers.items) |ctn| ctn.free(gpa);
+    g_containers.clearAndFree(gpa);
+    for (g_container_sites.items) |rule| gpa.free(rule.host);
+    g_container_sites.clearAndFree(gpa);
+    for (g_sub_urls.items) |url| gpa.free(url);
+    g_sub_urls.clearAndFree(gpa);
 }
 
 pub fn publishOne(cl: *Client, ctn: *const Container) void {

@@ -443,6 +443,14 @@ const MAX_PENDING_PER_ORIGIN: usize = 4;
 const MAX_OPEN_SESSION_COMPLETED: usize = 64;
 const MAX_OPEN_SESSION_WAITERS: usize = 32;
 
+/// GTK has dispatched its last event: give back the room of the lists of
+/// work. Not when a list gets empty, because entries leave it from inside
+/// loops over it.
+pub fn releaseAtExit(allocator: std.mem.Allocator) void {
+    if (hydrations.items.len == 0) hydrations.clearAndFree(allocator);
+    if (queued_panel_operations.items.len == 0) queued_panel_operations.clearAndFree(allocator);
+}
+
 fn register(allocator: std.mem.Allocator, entry: *Entry) !void {
     try panels.append(allocator, entry);
 }

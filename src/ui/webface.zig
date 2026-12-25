@@ -881,6 +881,22 @@ pub fn observerClient(gpa: std.mem.Allocator, spec: ObserverSpec) ?*Client {
     return cl;
 }
 
+/// GTK has dispatched its last event: free what the registries keep for the
+/// life of the process, so that a checked build's leak report names only
+/// what is lost. Connections and a bridge's worker end with the process.
+pub fn releaseAtExit(gpa: std.mem.Allocator) void {
+    wf_ctn.releaseAtExit(gpa);
+    wf_cksync.g_seed_jobs.clearAndFree(gpa);
+    g_client.releaseAtExit();
+    for ([_]*std.ArrayList(*Client){ &g_aux_clients, &g_observer_clients }) |list| {
+        for (list.items) |cl| {
+            cl.releaseAtExit();
+            gpa.destroy(cl);
+        }
+        list.clearAndFree(gpa);
+    }
+}
+
 /// A fresh view id from the process-wide mint, for a face that
 /// presents somebody else's view (an observed page).
 pub fn mintViewId() u32 {
