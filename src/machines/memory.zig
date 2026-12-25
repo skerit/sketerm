@@ -94,12 +94,6 @@ pub const Machine = struct {
     /// When this record last changed: of two programs' the newer one stays.
     changed_ms: i64 = 0,
     sessions: []const Session = &.{},
-
-    pub fn lostCount(self: *const Machine) usize {
-        var n: usize = 0;
-        for (self.sessions) |s| n += @intFromBool(s.lost_ms != 0);
-        return n;
-    }
 };
 
 const File = struct {
@@ -577,6 +571,13 @@ fn listing(sessions: []mux_cli.SessionInfo, boot_ms: i64, daemon_ms: i64) mux_cl
     return .{ .daemon_pid = 7, .sessions = sessions, .machine = .{ .hostname = "box", .os = "Arch Linux", .boot_ms = boot_ms, .daemon_ms = daemon_ms } };
 }
 
+/// How many sessions of `m` are remembered as lost.
+fn lostOn(m: *const Machine) usize {
+    var n: usize = 0;
+    for (m.sessions) |s| n += @intFromBool(s.lost_ms != 0);
+    return n;
+}
+
 fn named(m: *const Machine, name: []const u8) ?*const Session {
     for (m.sessions) |*s| if (std.mem.eql(u8, s.name, name)) return s;
     return null;
@@ -626,7 +627,7 @@ test "a restart keeps what ran, an ended session goes" {
 
     // And months later nobody is asked about it any more.
     _ = try mem.learn("box", &listing(&none, 1006 * DAY, 1006 * DAY), 1006 * DAY);
-    try t.expectEqual(@as(usize, 1), mem.machine("box").?.lostCount());
+    try t.expectEqual(@as(usize, 1), lostOn(mem.machine("box").?));
     _ = try mem.learn("box", &listing(&none, 1006 * DAY, 1006 * DAY), 1007 * DAY + LOST_KEEP_MS);
     try t.expectEqual(@as(usize, 0), mem.machine("box").?.sessions.len);
 }
@@ -683,7 +684,7 @@ test "an empty shell where something ran keeps what ran there" {
     try mem.forgetSession("box", "s1-3", 3 * DAY);
     _ = try mem.learn("box", &listing(&anew, 2 * DAY, 2 * DAY), 3 * DAY);
     try t.expect(named(mem.machine("box").?, "s1-3") == null);
-    try t.expectEqual(@as(usize, 2), mem.machine("box").?.lostCount());
+    try t.expectEqual(@as(usize, 2), lostOn(mem.machine("box").?));
 }
 
 test "what ended with its window is offered for a while, and is a restart's when one follows" {
@@ -780,7 +781,7 @@ test "what a window shows completes an older daemon's list" {
     try t.expectEqual(@as(usize, 1), (try mem.learn("box", &.{ .daemon_pid = 4, .sessions = &none }, 4 * DAY)).lost);
     // Shown again (a layout made it anew), it is lost no longer.
     _ = try mem.learnOpen("box", &open, 4 * DAY);
-    try t.expectEqual(@as(usize, 0), mem.machine("box").?.lostCount());
+    try t.expectEqual(@as(usize, 0), lostOn(mem.machine("box").?));
     // This computer's idle, nameless shells are not worth a line.
     _ = try mem.learnOpen("", &.{.{ .name = "s1-2" }}, 4 * DAY);
     try t.expectEqual(@as(usize, 0), mem.machine("").?.sessions.len);
@@ -843,7 +844,7 @@ test "forgetting one lost session keeps the others" {
     var none = [_]mux_cli.SessionInfo{};
     _ = try mem.learn("box", &listing(&none, 3 * DAY, 3 * DAY), 3 * DAY);
     try mem.forgetSession("box", "one", 3 * DAY);
-    try t.expectEqual(@as(usize, 1), mem.machine("box").?.lostCount());
+    try t.expectEqual(@as(usize, 1), lostOn(mem.machine("box").?));
     try t.expect(named(mem.machine("box").?, "two") != null);
 }
 

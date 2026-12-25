@@ -28,8 +28,7 @@ pub fn mint(buf: []u8, prefix: []const u8, n: usize) error{ NoEntropy, NoSpaceLe
     return buf[0 .. prefix.len + n];
 }
 
-/// Whether every character of `s` is in the alphabet.
-pub fn isAlphabet(s: []const u8) bool {
+fn isAlphabet(s: []const u8) bool {
     for (s) |ch| if (std.mem.indexOfScalar(u8, ALPHABET, ch) == null) return false;
     return true;
 }

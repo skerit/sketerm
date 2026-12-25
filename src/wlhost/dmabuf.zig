@@ -160,12 +160,6 @@ pub const Params = struct {
         if (self.modifier == null) self.modifier = plane.modifier;
     }
 
-    /// Returns one plane or null for an unset or out-of-range index.
-    pub fn getPlane(self: *const Params, index: u32) ?Plane {
-        if (index >= MAX_PLANES) return null;
-        return self.planes[@intCast(index)];
-    }
-
     /// Consumes the params and validates an ARGB8888 or XRGB8888 buffer.
     pub fn create(self: *Params, width: i32, height: i32, format: u32, flags: u32) Error!BufferInfo {
         if (self.used) return Error.AlreadyUsed;
@@ -253,9 +247,8 @@ test "planes may arrive in reverse order" {
         try params.add(index, testPlane(index, 64, DRM_FORMAT_MOD_LINEAR, 4096));
     }
 
-    try t.expectEqual(@as(u32, 0), params.getPlane(0).?.offset);
-    try t.expectEqual(@as(u32, 3), params.getPlane(3).?.offset);
-    try t.expectEqual(@as(?Plane, null), params.getPlane(MAX_PLANES));
+    try t.expectEqual(@as(u32, 0), params.planes[0].?.offset);
+    try t.expectEqual(@as(u32, 3), params.planes[3].?.offset);
     try t.expectError(Error.PlaneIndex, params.add(MAX_PLANES, testPlane(0, 64, 0, 4096)));
 }
 
@@ -264,7 +257,7 @@ test "duplicate planes are rejected without replacing metadata" {
     const first = testPlane(7, 64, DRM_FORMAT_MOD_LINEAR, 4096);
     try params.add(0, first);
     try t.expectError(Error.PlaneSet, params.add(0, testPlane(9, 128, DRM_FORMAT_MOD_INVALID, 8192)));
-    try t.expectEqual(first, params.getPlane(0).?);
+    try t.expectEqual(first, params.planes[0].?);
 }
 
 test "params are consumed by the first create attempt" {
@@ -285,7 +278,7 @@ test "all planes must use one modifier" {
         Error.ModifierMismatch,
         params.add(0, testPlane(0, 64, DRM_FORMAT_MOD_INVALID, 4096)),
     );
-    try t.expectEqual(@as(?Plane, null), params.getPlane(0));
+    try t.expectEqual(@as(?Plane, null), params.planes[0]);
 }
 
 test "LINEAR requires exactly plane zero while modifiers may add auxiliary planes" {

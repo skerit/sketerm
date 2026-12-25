@@ -1386,20 +1386,6 @@ pub const WebStore = struct {
             return err;
         };
     }
-
-    /// Container assigned to exactly this host, or null. Matching is
-    /// exact on the lowercased host — no parent-domain fallback, so
-    /// "mail.example.com" is not governed by an "example.com" rule.
-    pub fn containerSiteFor(self: *WebStore, host: []const u8) ?u32 {
-        if (host.len == 0 or host.len > MAX_HOST) return null;
-        var hbuf: [MAX_HOST]u8 = undefined;
-        for (host, 0..) |ch, i| hbuf[i] = std.ascii.toLower(ch);
-        const key = hbuf[0..host.len];
-        for (self.container_sites.items) |s| {
-            if (std.mem.eql(u8, s.host, key)) return s.container;
-        }
-        return null;
-    }
 };
 
 // ── tests ───────────────────────────────────────────────────────
@@ -1844,7 +1830,7 @@ test "webstore: pre-route container files migrate their host fields" {
     try t.expect(store.containerFind(3) == null);
 }
 
-test "webstore: site assignment is exact, clears, and dies with its container" {
+test "webstore: a site assignment is kept in lower case, clears, and dies with its container" {
     const t = std.testing;
     const td = pathz.TempDir.make("webstore") orelse return error.SkipZigTest;
     defer td.remove();
@@ -1862,19 +1848,17 @@ test "webstore: site assignment is exact, clears, and dies with its container" {
     {
         var store = try WebStore.init(t.allocator, dir);
         defer store.deinit();
-        // Host keys are case-normalized on both write and read.
-        try t.expectEqual(@as(?u32, work), store.containerSiteFor("example.com"));
-        try t.expectEqual(@as(?u32, work), store.containerSiteFor("EXAMPLE.com"));
-        // Exact match only: no parent-domain fallback.
-        try t.expect(store.containerSiteFor("mail.example.com") == null);
-        try store.containerSiteSet("example.com", 0);
-        try t.expect(store.containerSiteFor("example.com") == null);
+        try t.expectEqual(@as(usize, 1), store.container_sites.items.len);
+        try t.expectEqualStrings("example.com", store.container_sites.items[0].host);
+        try t.expectEqual(work, store.container_sites.items[0].container);
+        try store.containerSiteSet("EXAMPLE.com", 0);
+        try t.expectEqual(@as(usize, 0), store.container_sites.items.len);
 
         try store.containerSiteSet("example.com", work);
         try t.expect(try store.containerRemove(work));
         // Removing the container removes its rules, so nothing points at
         // an id that no longer resolves.
-        try t.expect(store.containerSiteFor("example.com") == null);
+        try t.expectEqual(@as(usize, 0), store.container_sites.items.len);
     }
     var store = try WebStore.init(t.allocator, dir);
     defer store.deinit();

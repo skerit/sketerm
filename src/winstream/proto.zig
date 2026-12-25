@@ -165,25 +165,6 @@ pub fn decodeFrameZ(p: []const u8) ?FrameZ {
     };
 }
 
-/// Emit a frame, deflating into caller-owned `zbuf` scratch when it
-/// shrinks (receivers accept both forms — see decodeFrameAny). Every
-/// capture source wants this exact compress-or-fall-back-to-raw
-/// dance; keep it in one place. `zbuf` is resized to fit.
-pub fn appendFrameMaybeZ(
-    out: *std.ArrayList(u8),
-    out_a: std.mem.Allocator,
-    zbuf: *std.ArrayList(u8),
-    zbuf_a: std.mem.Allocator,
-    v: Frame,
-) !void {
-    try zbuf.resize(zbuf_a, v.pixels.len);
-    if (zpool.compress(v.pixels, zbuf.items)) |z| {
-        try appendFrameZ(out, out_a, .{ .win = v.win, .w = v.w, .h = v.h, .raw_len = @intCast(v.pixels.len), .z = z });
-    } else {
-        try appendFrame(out, out_a, v);
-    }
-}
-
 /// Decode a win_frame OR win_frame_z unit to a pixel frame, inflating
 /// the _z form into caller-owned `scratch` (resized to fit). Returned
 /// pixels alias either the payload or `scratch`. Null on a malformed
@@ -607,31 +588,30 @@ test "win_drag round-trips rects + ref dims" {
     try t.expectEqual(@as(u16, max_drag_rects), decodeWinDrag(um.unit.payload).?.n);
 }
 
-test "appendFrameMaybeZ ↔ decodeFrameAny round-trips both forms" {
+test "decodeFrameAny takes a raw and a compressed frame, and neither with sizes that do not fit" {
     const a = t.allocator;
-    var zbuf: std.ArrayList(u8) = .empty;
-    defer zbuf.deinit(a);
     var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(a);
+    const w = 8;
+    const h = 8;
+    var px: [w * h * 4]u8 = undefined;
+    for (&px, 0..) |*b, i| b.* = @intCast((i / 32) % 3);
+    var zbuf: [px.len]u8 = undefined;
+    const z = zpool.compress(&px, &zbuf) orelse return error.NotCompressed;
 
-    // Compressible pixels (long runs) take the _z path; random-ish
-    // pixels stay raw. Exercise both and confirm a faithful frame.
-    inline for (.{ true, false }) |compressible| {
-        const w = 8;
-        const h = 8;
-        var px: [w * h * 4]u8 = undefined;
-        for (&px, 0..) |*b, i| b.* = if (compressible) @intCast((i / 32) % 3) else @truncate(i * 131 + 7);
-
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(a);
-        try appendFrameMaybeZ(&out, a, &zbuf, a, .{ .win = 9, .w = w, .h = h, .pixels = &px });
-
-        const u = (try peelUnit(out.items)).?;
-        try t.expect(u.unit.tag == .win_frame or u.unit.tag == .win_frame_z);
-        if (compressible) try t.expectEqual(Tag.win_frame_z, u.unit.tag);
+    var both: std.ArrayList(u8) = .empty;
+    defer both.deinit(a);
+    try appendFrame(&both, a, .{ .win = 9, .w = w, .h = h, .pixels = &px });
+    try appendFrameZ(&both, a, .{ .win = 9, .w = w, .h = h, .raw_len = px.len, .z = z });
+    var pos: usize = 0;
+    for ([_]Tag{ .win_frame, .win_frame_z }) |tag| {
+        const u = (try peelUnit(both.items[pos..])).?;
+        pos += u.consumed;
+        try t.expectEqual(tag, u.unit.tag);
         const fr = (try decodeFrameAny(u.unit.tag, u.unit.payload, &scratch, a)).?;
         try t.expectEqual(@as(u32, 9), fr.win);
         try t.expectEqual(@as(i32, w), fr.w);
+        try t.expectEqual(@as(i32, h), fr.h);
         try t.expectEqualSlices(u8, &px, fr.pixels);
     }
 
