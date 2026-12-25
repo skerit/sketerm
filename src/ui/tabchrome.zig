@@ -181,10 +181,7 @@ pub const TabAck = struct {
 /// cancelled, so flicking through tabs never acknowledges the ones merely
 /// passed over — only the tab dwelt on long enough.
 pub fn scheduleTabAck(self: *Window, page: *c.AdwTabPage) void {
-    if (self.tab_ack.timer_id != 0) {
-        _ = c.g_source_remove(self.tab_ack.timer_id);
-        self.tab_ack.timer_id = 0;
-    }
+    cancelTabAck(self);
     const delay = self.config.tab_ack_delay_secs;
     if (delay <= 0) {
         tab_effects.markAck(page);
@@ -194,6 +191,11 @@ pub fn scheduleTabAck(self: *Window, page: *c.AdwTabPage) void {
     self.tab_ack.page = page;
     const ms: c.guint = @intFromFloat(delay * 1000.0);
     self.tab_ack.timer_id = c.g_timeout_add(ms, @ptrCast(&onTabAckTimer), self);
+}
+
+pub fn cancelTabAck(self: *Window) void {
+    if (self.tab_ack.timer_id != 0) _ = c.g_source_remove(self.tab_ack.timer_id);
+    self.tab_ack = .{};
 }
 
 /// Wrap a 64×64 RGBA buffer in a GdkTexture for tab iconography

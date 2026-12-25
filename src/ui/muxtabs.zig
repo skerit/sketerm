@@ -355,8 +355,10 @@ pub fn unlistAppSession(self: *Window, as: *AppSession) void {
 /// terminal ("Show in Tab", or exit-without-window feedback).
 /// Pane.init rewires user_ctx and callbacks; the AppSession is
 /// freed (terminal ownership moves to panes/terminals). On
-/// failure the whole session is dropped and null returned.
+/// failure the whole session is dropped and null returned. A dying
+/// window takes no tab; its `deinit` ends the session.
 pub fn adoptAppSessionIntoTab(self: *Window, as: *AppSession) ?*Pane {
+    if (self.destroying) return null;
     const term = as.terminal;
     if (as.reap_idle_id != 0) {
         _ = c.g_source_remove(as.reap_idle_id);

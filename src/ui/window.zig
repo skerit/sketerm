@@ -1126,6 +1126,10 @@ pub const Window = struct {
 
     pub fn deinit(self: *Window) void {
         self.beginDestroy();
+        if (self.tab_ack.timer_id != 0 and c.getenv("SKETERM_VERIFY_WINDOW_TEARDOWN") != null) {
+            std.debug.print("sketerm: a tab timer outlived the widgets of its window\n", .{});
+            c.abort();
+        }
         self.detachGlobalSignals();
         while (self.pending_page_detaches) |pending| {
             _ = c.g_source_remove(pending.source);
@@ -1151,13 +1155,6 @@ pub const Window = struct {
         //
         // Reversing #2 and #3 — the obvious order — would let a
         // late queued callback dispatch into a freed Pane.
-        if (self.tab_ack.timer_id != 0) {
-            _ = c.g_source_remove(self.tab_ack.timer_id);
-            self.tab_ack.timer_id = 0;
-        }
-        // Before anything else: a pending debounce timer would fire
-        // into a half-torn-down window.
-        @import("configwatch.zig").uninstall(self);
         if (self.assistants) |watcher| {
             watcher.stop();
             self.assistants = null;
@@ -1242,13 +1239,18 @@ pub const Window = struct {
         self.allocator.destroy(self);
     }
 
-    /// Fence widget callbacks and flush pending sidebar config before GTK disposal can outlive this Window.
+    /// The one place where a dying window stops what can still call into
+    /// it, and writes a config save that is still pending. Its widgets go
+    /// before the Window does, and the main loop turns in between: whatever
+    /// holds this Window and touches `tab_view` or `app_window` ends here,
+    /// not in `deinit`; what cannot be stopped asks `destroying`.
     fn beginDestroy(self: *Window) void {
         if (self.destroying) return;
         self.destroying = true;
         @import("machineswin.zig").windowGone(self);
         @import("webfull.zig").sever(self);
         self.tabbar.sever();
+        tabchrome.cancelTabAck(self);
         if (self.assistants) |watcher| watcher.sever();
         @import("prefs.zig").closeForWindow(@ptrCast(self));
         if (self.tab_sidebar) |sb| sb.sever();
@@ -1256,6 +1258,7 @@ pub const Window = struct {
         const sidebar_flush = self.config_save.teardown();
         if (sidebar_flush.source != 0) _ = c.g_source_remove(sidebar_flush.source);
         if (sidebar_flush.persist) winconfig_mod.persistConfig(self);
+        @import("configwatch.zig").uninstall(self);
     }
 
     pub fn destroyToplevel(self: *Window) void {
@@ -3803,6 +3806,7 @@ const openUploadDialog = winpickers.openUploadDialog;
 
 /// Float a transient toast over the grid (transfer finished / failed).
 pub fn showToast(self: *Window, text: []const u8) void {
+    if (self.destroying) return;
     var buf: [512]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{text}, 0) catch return;
     const toast = c.adw_toast_new(z.ptr);

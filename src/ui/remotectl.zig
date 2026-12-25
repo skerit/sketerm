@@ -528,6 +528,8 @@ pub fn ipcDispatchTrampoline(ctx: *anyopaque, req: ipc_protocol.Request, out: *s
         req.session orelse "-",
     });
     defer crashlog.clear();
+    if (self.destroying)
+        return ipc_protocol.writeErr(out, allocator, .unavailable, "the last window is closing") catch {};
     ipcDispatch(self, req, out, allocator) catch |err| {
         // Name the error. A bare "internal error" tells the caller
         // nothing about WHICH way a command went wrong, and this is the
