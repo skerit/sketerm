@@ -1694,12 +1694,7 @@ fn toggleOutline(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32) 
 /// discovery listings, `git diff` through the panelize verb, grep, the
 /// candidate reads), so this stage is also the proof that the layer
 /// works for a document the GUI never touched the disk for.
-fn projectStage(
-    allocator: std.mem.Allocator,
-    maybe_app: ?*appdrive.App,
-    sock_path: [:0]const u8,
-    rt: []const u8,
-) ?[]const u8 {
+fn projectStage(allocator: std.mem.Allocator, maybe_app: ?*appdrive.App, sock_path: [:0]const u8, rt: []const u8) ?[]const u8 {
     // ── a scratch repository ──────────────────────────────────────
     var cmd_buf: [2048:0]u8 = undefined;
     const setup = std.fmt.bufPrintSentinel(&cmd_buf,
@@ -1721,20 +1716,13 @@ fn projectStage(
 
     // ── open it in an editor tab ──────────────────────────────────
     var req_buf: [900]u8 = undefined;
-    const oreq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"new-editor-tab\",\"data\":\"{s}\"}}\n", .{main_path}) catch return "fmt";
-    const oresp = roundtrip(allocator, sock_path, oreq) orelse return "project new-editor-tab roundtrip";
-    defer allocator.free(oresp);
-    if (std.mem.indexOf(u8, oresp, "\"ok\":true") == null) return "project new-editor-tab not ok";
-    const ppane = parseNumAfter(oresp, "\"pane\":") orelse return "project editor tab has no pane id";
+    const ppane = newPane(allocator, sock_path, .{ .cmd = "new-editor-tab", .data = main_path }) orelse return "project editor tab has no pane id";
     _ = c.usleep(1_500_000);
     // The new tab is not necessarily the VISIBLE one (the rig already
     // owns an editor tab), and every pixel assertion below reads the
     // window, so make it the visible one first.
     {
-        const freq0 = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{ppane}) catch return "fmt";
-        const fresp0 = roundtrip(allocator, sock_path, freq0) orelse return "project focus roundtrip";
-        defer allocator.free(fresp0);
-        if (std.mem.indexOf(u8, fresp0, "\"ok\":true") == null) return "project focus not ok";
+        if (!told(allocator, sock_path, .{ .cmd = "focus", .pane = ppane })) return "project focus not ok";
         _ = c.usleep(700_000);
     }
 
@@ -1757,12 +1745,8 @@ fn projectStage(
         const win_id = mainWin(app).id;
         const before = gutterMarkPixels(allocator, app, win_id);
 
-        const treq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"// touched\"}}\n", .{ppane}) catch return "fmt";
-        const tresp = roundtrip(allocator, sock_path, treq) orelse return "project send-text roundtrip";
-        allocator.free(tresp);
-        const sreq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-keys\",\"pane\":{d},\"data\":\"ctrl+s\"}}\n", .{ppane}) catch return "fmt";
-        const sresp = roundtrip(allocator, sock_path, sreq) orelse return "project save roundtrip";
-        allocator.free(sresp);
+        if (!told(allocator, sock_path, .{ .cmd = "send-text", .pane = ppane, .data = "// touched" })) return "project send-text roundtrip";
+        if (!told(allocator, sock_path, .{ .cmd = "send-keys", .pane = ppane, .data = "ctrl+s" })) return "project save roundtrip";
 
         var after: usize = 0;
         var tries: u32 = 0;
@@ -1774,10 +1758,7 @@ fn projectStage(
             after = gutterMarkPixels(allocator, app, win_id);
             if (after > before + 8) break;
         }
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-git-gutter.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-git-gutter.png");
         if (after <= before + 8) {
             _ = c.fprintf(platform.stderr(), "smoke-e2e: gutter pixels before=%zu after=%zu\n", before, after);
             dumpLeftStrip(allocator, app, win_id);
@@ -1789,9 +1770,7 @@ fn projectStage(
         // a marker: the text says exactly where the caret was. It is typed
         // on the seat too: over the socket it can arrive before F7.
         {
-            const ereq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-keys\",\"pane\":{d},\"data\":\"ctrl+end\"}}\n", .{ppane}) catch return "fmt";
-            const eresp2 = roundtrip(allocator, sock_path, ereq) orelse return "ctrl+end roundtrip";
-            allocator.free(eresp2);
+            if (!told(allocator, sock_path, .{ .cmd = "send-keys", .pane = ppane, .data = "ctrl+end" })) return "ctrl+end roundtrip";
             app.pressKey(null, "F7") catch return "injecting F7 failed";
             app.typeText(null, "HUNKMARK") catch return "typing the hunk marker failed";
             // The only change against HEAD is on line 1, so F7 must have
@@ -1799,9 +1778,7 @@ fn projectStage(
             if (!waitPaneText(allocator, sock_path, ppane, "HUNKMARK// touched", 10_000))
                 return "F7 did not move the caret to the change hunk";
             // Undo the marker so the search stage sees the file it expects.
-            const ureq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-keys\",\"pane\":{d},\"data\":\"ctrl+z\"}}\n", .{ppane}) catch return "fmt";
-            const uresp = roundtrip(allocator, sock_path, ureq) orelse return "undo roundtrip";
-            allocator.free(uresp);
+            if (!told(allocator, sock_path, .{ .cmd = "send-keys", .pane = ppane, .data = "ctrl+z" })) return "undo roundtrip";
         }
     }
 
@@ -1809,9 +1786,7 @@ fn projectStage(
     if (maybe_app) |app| {
         const win_id = mainWin(app).id;
         // Focus the canvas so the chord reaches the editor face.
-        const freq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{ppane}) catch return "fmt";
-        const fresp = roundtrip(allocator, sock_path, freq) orelse return "project focus roundtrip";
-        allocator.free(fresp);
+        if (!told(allocator, sock_path, .{ .cmd = "focus", .pane = ppane })) return "project focus roundtrip";
         _ = app.waitIdle(300, 4_000);
 
         var ref = app.frameRef(win_id, true) orelse return "no baseline frame for the project search";
@@ -1830,10 +1805,7 @@ fn projectStage(
         defer ref2.deinit(allocator);
         _ = changedSince(app, win_id, &ref2, 20_000, 0.005, null);
         _ = app.waitVisualSettle(win_id, 500, 10_000, 0.002, null);
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-project-search.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-project-search.png");
 
         // Activate the first hit: it must open other.zig at the match.
         // Rows are at the bottom panel; walk down from the entry with
@@ -1860,9 +1832,7 @@ fn projectStage(
         const win_id = mainWin(app).id;
         // Focus is in the search panel after activating a hit; the
         // outline chord belongs to the editor canvas.
-        const freq2 = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{ppane}) catch return "fmt";
-        const fresp2 = roundtrip(allocator, sock_path, freq2) orelse return "outline focus roundtrip";
-        allocator.free(fresp2);
+        if (!told(allocator, sock_path, .{ .cmd = "focus", .pane = ppane })) return "outline focus roundtrip";
         _ = app.waitIdle(300, 4_000);
         // The hit left the caret at the start of its match, on whichever
         // of the two lines was clicked: each has a two-byte letter before
@@ -1873,10 +1843,7 @@ fn projectStage(
         _ = app.waitIdle(300, 4_000);
         const opened = toggleOutline(allocator, app, win_id);
         _ = app.waitVisualSettle(win_id, 400, 8_000, 0.002, null);
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-outline.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-outline.png");
         if (!opened) return "the outline panel did not take a column from the canvas";
         if (!toggleOutline(allocator, app, win_id)) return "closing the outline panel did not give its column back to the canvas";
     }
@@ -1893,10 +1860,7 @@ fn projectStage(
         // Enter previews: nothing may be written yet.
         app.pressKey(null, "return") catch return "injecting return failed";
         stillButCaret(app, win_id);
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-replace-preview.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-replace-preview.png");
         if (fileContains(other_path, "REPLACEDTOKEN"))
             return "the replace PREVIEW wrote to disk";
         if (!fileContains(other_path, "NEEDLETOKEN"))
@@ -1913,10 +1877,7 @@ fn projectStage(
         if (fileContains(other_path, "REPLACEDTOKEN"))
             return "the applied replace wrote to disk behind the user's back";
         stillButCaret(app, win_id);
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-replace-applied.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-replace-applied.png");
         app.pressKey(null, "escape") catch {};
         _ = app.waitIdle(300, 4_000);
         // Save All, from the canvas the closed panel hands focus back to.
@@ -2183,10 +2144,7 @@ fn learnDragRowPair(
     const f = first orelse none;
     const d = drag orelse none;
     _ = c.fprintf(platform.stderr(), "smoke-e2e: last chip reads: pane 1 x=%zu y=%zu, pane %u x=%zu y=%zu (zig-out/smoke-e2e-sidebar-rows.png)\n", f.min_x, f.min_y, drag_pane, d.min_x, d.min_y);
-    if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng("zig-out/smoke-e2e-sidebar-rows.png", shot.png);
-    } else |_| {}
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-sidebar-rows.png");
     return null;
 }
 
@@ -2428,9 +2386,7 @@ fn paletteTabs(
     _ = app.waitIdle(300, 5_000);
     var ref = app.frameRef(win_id, true) orelse return "no baseline frame for the command palette";
     defer ref.deinit(allocator);
-    const opened = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"pane\":1,\"data\":\"command_palette\"}\n") orelse
-        return "command_palette action roundtrip failed";
-    allocator.free(opened);
+    if (!told(allocator, sock_path, .{ .cmd = "action", .pane = 1, .data = "command_palette" })) return "command_palette action roundtrip failed";
     if (!changedSince(app, win_id, &ref, 15_000, 0.01, null))
         return "the command palette did not open";
     // Type the query and press Return at once: GTK's search signal waits
@@ -2450,10 +2406,7 @@ fn paletteTabs(
         pumpFor(app, 100);
     }
     _ = c.fprintf(platform.stderr(), "smoke-e2e: palette \"%.*s\": %zu tabs, wanted %zu\n", @as(c_int, @intCast(query.len)), query.ptr, got, want);
-    if (app.screenshotPng(win_id, 1400, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng("/tmp/sketerm-e2e-command-palette-fail.png", shot.png);
-    } else |_| {}
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-command-palette-fail.png");
     // Leave nothing armed if the WRONG row won: hints_open (the decoy)
     // puts the pane into hint mode.
     app.pressKey(null, "escape") catch {};
@@ -2489,9 +2442,7 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     // Real seat events from every face that owns local key handling.
     // IPC only selects/setup states; the product behavior under test is
     // the physical chord flowing through GTK's focused widget.
-    const seed_tab = roundtrip(allocator, sock_path, "{\"cmd\":\"new-tab\"}\n") orelse
-        return "creating a second tab for real tree-key coverage failed";
-    allocator.free(seed_tab);
+    if (!told(allocator, sock_path, .{ .cmd = "new-tab" })) return "creating a second tab for real tree-key coverage failed";
     _ = app.waitIdle(300, 5_000);
     if (roundtrip(allocator, sock_path, "{\"cmd\":\"focus\",\"pane\":1}\n")) |r| allocator.free(r) else return "terminal focus failed before real tree-key coverage";
     _ = app.waitIdle(200, 4_000);
@@ -2622,9 +2573,7 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
         defer allocator.free(r);
         break :blk countTabs(r);
     };
-    const nt1 = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"new_tab\"}\n") orelse
-        return "new_tab action roundtrip failed";
-    allocator.free(nt1);
+    if (!told(allocator, sock_path, .{ .cmd = "action", .data = "new_tab" })) return "new_tab action roundtrip failed";
     _ = app.waitIdle(300, 5_000);
     {
         const r = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse
@@ -2661,9 +2610,7 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
         break :blk countTabs(r);
     };
 
-    const nt2 = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"new_tab\"}\n") orelse
-        return "new_tab action roundtrip failed with the sidebar open";
-    allocator.free(nt2);
+    if (!told(allocator, sock_path, .{ .cmd = "action", .data = "new_tab" })) return "new_tab action roundtrip failed with the sidebar open";
     _ = app.waitIdle(400, 8_000);
 
     {
@@ -2751,10 +2698,7 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     // artefact a human reviews for the styling and the indent.
     if (app.windows.items.len == 0) return "the display session lost its window";
     _ = app.waitVisualSettle(win_id, 300, 5_000, 0.002, null);
-    if (app.screenshotPng(win_id, 1400, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng("/tmp/sketerm-e2e-tab-sidebar.png", shot.png);
-    } else |_| {}
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-tab-sidebar.png");
 
     // ── the divider resizes, and the width is remembered ───────
     // The sidebar is measured from its selected row's chip rather than
@@ -3060,10 +3004,7 @@ fn sidebarDragStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
         return "dropping a sidebar row above another did not move it to the top";
     }
 
-    if (app.screenshotPng(win_id, 1400, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng("/tmp/sketerm-e2e-tab-sidebar-drag.png", shot.png);
-    } else |_| {}
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-tab-sidebar-drag.png");
 
     app.pressKey(null, tree_toggle_key) catch return "hiding the sidebar after the drag stage failed";
     if (!waitSidebarVisible(app, win_id, false, 6_000))
@@ -3473,17 +3414,11 @@ fn assistantChipStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_pat
     // driven accent retired, so accent pixels in the tab-bar band are
     // the chip and nothing else.
     const chip = waitAssistantChip(app, win_id, true, 30_000) orelse {
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-assistant-nochip.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-assistant-nochip.png");
         return "no assistant chip appeared on the tab bar (see zig-out/smoke-e2e-assistant-nochip.png)";
     };
     const accent_before_watch = accentPixels(app, win_id);
-    if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng("zig-out/smoke-e2e-assistant-chip.png", shot.png);
-    } else |_| {}
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-assistant-chip.png");
     if (waitPopup(app, false, 10_000) == null) return "a popup surface was already open before the chip was clicked";
     app.click(win_id, chip.x + chip.w / 2, chip.y + chip.h / 2, 1) catch return "clicking the assistant chip failed";
     // The popover is its own xdg_popup surface (see openPopup): read
@@ -3519,10 +3454,7 @@ fn assistantChipStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_pat
     while (embed_waited < 20_000 * PATIENCE and magentaPixels(app, win_id) < 5_000) : (embed_waited += 250)
         pumpFor(app, 250);
     if (magentaPixels(app, win_id) < 5_000) {
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-assistant-noembed.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-assistant-noembed.png");
         return "the watched app was not embedded in the tab (no magenta canvas in the main window; see zig-out/smoke-e2e-assistant-noembed.png)";
     }
     if (toplevelCount(app) != toplevels_before)
@@ -3701,7 +3633,7 @@ fn watchedTerminalIsReadOnly(
     var line_buf: [256]u8 = undefined;
     if (logLineSince(allocator, log_path, from, who, &line_buf)) |line|
         return whyf("a Watch pane drove the agent: its log got `{s}`", .{line});
-    shotTo(allocator, app, win_id, shot);
+    rigwin.savePng(app, win_id, shot);
     {
         var get_buf: [96]u8 = undefined;
         const get = std.fmt.bufPrint(&get_buf, "{{\"cmd\":\"get-text\",\"pane\":{d}}}\n", .{pane}) catch return "fmt";
@@ -3768,7 +3700,7 @@ fn assistantLocalTermStage(allocator: std.mem.Allocator, app: *appdrive.App, soc
     const who = std.fmt.bufPrint(&who_buf, "agent-{s} ", .{agent}) catch return "agent session prefix";
 
     const chip = waitAssistantChip(app, win_id, true, 30_000) orelse {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-localterm-nochip.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-localterm-nochip.png");
         return "the local assistant raised no chip (see zig-out/smoke-e2e-localterm-nochip.png)";
     };
     if (waitPopup(app, false, 10_000) == null) return "a popup was already open before the chip click";
@@ -3778,7 +3710,7 @@ fn assistantLocalTermStage(allocator: std.mem.Allocator, app: *appdrive.App, soc
     const watch_name = std.fmt.bufPrint(&watch_name_buf, "Watch {s} (", .{agent}) catch return "watch name";
     if (pressNamed(allocator, app, watch_name, pop_id, "zig-out/smoke-e2e-localterm-popover.png", 15_000)) |why| return why;
     const pane = waitNewPaneText(allocator, sock_path, keep_ids[0..keep_n], &.{}, "manual mode on", 30_000) orelse {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-localterm-watch.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-localterm-watch.png");
         return whyf("Watch opened no pane showing the local {s} (see zig-out/smoke-e2e-localterm-watch.png)", .{agent});
     };
     if (watchedTerminalIsReadOnly(allocator, app, sock_path, win_id, pane, log_path, who, "lw", "zig-out/smoke-e2e-watch-readonly-local.png")) |why| return why;
@@ -3903,10 +3835,7 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     // its own line (see waitOcrLineBelow), never by whole-popover OCR.
     if (!waitOcrLineBelow(allocator, app, pop_id, "Login", "Local page", 10_000))
         return "the AI badge did not show the page subtitle";
-    if (app.screenshotPng(pop_id, 0, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng("zig-out/smoke-e2e-webwatch-menu.png", shot.png);
-    } else |_| {}
+    rigwin.savePng(app, pop_id, "zig-out/smoke-e2e-webwatch-menu.png");
     if (pressNamed(allocator, app, "Watch Login", pop_id, "zig-out/smoke-e2e-webwatch-popover.png", 10_000)) |why| return why;
 
     // A WEB tab: a face whose address bar carries the page's url.
@@ -3925,10 +3854,7 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
         }
     }
     if (web_pane == 0) {
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-webwatch-notab.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-notab.png");
         return "Watch opened no web tab showing the assistant's page url (see zig-out/smoke-e2e-webwatch-notab.png)";
     }
     if (contains(keep_ids[0..keep_n], web_pane)) return "the watched page landed in a pre-existing pane";
@@ -3949,16 +3875,10 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     }
     // The page's red surface painted in the main window.
     const red = waitColorBox(app, win_id, isRed, 30_000) orelse {
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-webwatch-noframe.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-noframe.png");
         return "the watched page never painted its red surface into the web tab (see zig-out/smoke-e2e-webwatch-noframe.png)";
     };
-    if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng("zig-out/smoke-e2e-webwatch-tab.png", shot.png);
-    } else |_| {}
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-tab.png");
 
     // Read-only: a real click on the page changes nothing.
     app.click(win_id, red.x + red.w / 2, red.y + red.h / 2, 1) catch return "clicking the watched page failed";
@@ -3974,21 +3894,12 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     // chip in the pane titlebar, BELOW the tab bar's own assistant chip;
     // the button is beside it (OCR cannot read its 11px label).
     const take = waitPaneChip(app, win_id, 10_000) orelse {
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-webwatch-notake.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-notake.png");
         return "the watched web pane offered no Take control (see zig-out/smoke-e2e-webwatch-notake.png)";
     };
-    if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng("zig-out/smoke-e2e-webwatch-viewonly.png", shot.png);
-    } else |_| {}
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-viewonly.png");
     if (!takeControl(app, win_id, take)) {
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-webwatch-notaken.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-notaken.png");
         return whyf("clicking Take control at {d},{d} (chip {d},{d} {d}x{d}) did not flip the pane's lease chip (see zig-out/smoke-e2e-webwatch-notaken.png)", .{ take.x + take.w + TAKE_BUTTON_PX, take.y + take.h / 2, take.x, take.y, take.w, take.h });
     }
     _ = app.waitIdle(300, 5_000);
@@ -4019,10 +3930,7 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
         lime = waitColorBox(app, win_id, isLime, 500);
     }
     if (lime == null) {
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-webwatch-nocontrol.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-nocontrol.png");
         return "a click after Take control did not change the assistant's page (see zig-out/smoke-e2e-webwatch-nocontrol.png)";
     }
     {
@@ -4052,10 +3960,7 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     if (!resizeSettled(app, win_id, 1500, 1000, 8_000)) return "the watch window never took the 1500x1000 size";
     const large = waitColorBox(app, win_id, isLime, 5_000) orelse return "watch vanished after enlarging";
     if (large.w <= small.w or large.h <= small.h) {
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-webwatch-resize.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-resize.png");
         return whyf("enlarged watch did not grow: {d:.0}x{d:.0} -> {d:.0}x{d:.0}", .{ small.w, small.h, large.w, large.h });
     }
     if (!resizeSettled(app, win_id, original_size.w, original_size.h, 8_000)) return "restoring the watch size failed";
@@ -4069,10 +3974,7 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
         if (mcpHas(closed, "isError")) return "closing the last owner tab failed";
         if (waitOcrWordCenter(allocator, app, win_id, "Following", 10_000) == null)
             return "the last owner close did not leave a following placeholder";
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-webwatch-waiting.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-waiting.png");
         const reopened = m.call("web_open", open_args, 90_000) orelse return "reopening the owner tab timed out";
         if (mcpHas(reopened, "isError")) return "reopening the owner tab failed";
         const replacement = waitColorBox(app, win_id, isRed, 15_000) orelse return "the viewer did not follow the next owner tab";
@@ -4089,18 +3991,12 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     const move_chip = waitAssistantChip(app, win_id, true, 10_000) orelse return "no chip for moving the watch";
     app.click(win_id, move_chip.x + move_chip.w / 2, move_chip.y + move_chip.h / 2, 1) catch return "opening the move menu failed";
     const move_pop = waitPopup(app, true, 10_000) orelse {
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-webwatch-nomove.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-nomove.png");
         return whyf("no move popover after clicking {d:.0},{d:.0}", .{ move_chip.x + move_chip.w / 2, move_chip.y + move_chip.h / 2 });
     };
     if (pressNamed(allocator, app, "Show beside pane Login", move_pop, "zig-out/smoke-e2e-webwatch-move-menu.png", 10_000)) |why| return why;
     if (waitColorBox(app, win_id, isLime, 15_000) == null) {
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-webwatch-beside.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-beside.png");
         if (roundtrip(allocator, sock_path, "{\"cmd\":\"web-list\"}\n")) |r| {
             defer allocator.free(r);
             return whyf("Beside did not show the existing page: {s}", .{r});
@@ -4109,10 +4005,7 @@ fn assistantWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     }
     if (tabCount(allocator, sock_path) != tabs_before) return "Beside opened a new tab instead of a split";
     if (!waitPaneGone(allocator, sock_path, web_pane, 5_000)) return "Beside left the old viewer behind";
-    if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng("zig-out/smoke-e2e-webwatch-side-by-side.png", shot.png);
-    } else |_| {}
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webwatch-side-by-side.png");
 
     // Close the tab: the assistant's page lives on, changed by our click.
     closeAddedPanes(allocator, sock_path, app, keep_ids[0..keep_n]);
@@ -4190,8 +4083,7 @@ fn assistantNamedWebStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
             before[before_n] = w.id;
             before_n += 1;
         };
-        const r = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"app_windows\"}\n") orelse return "opening Computers and Sessions failed";
-        allocator.free(r);
+        if (!told(allocator, sock_path, .{ .cmd = "action", .data = "app_windows" })) return "opening Computers and Sessions failed";
         var ov_id: ?u32 = null;
         var ov_waited: u32 = 0;
         while (ov_waited < 10_000 * PATIENCE and ov_id == null) : (ov_waited += 200) {
@@ -4216,7 +4108,7 @@ fn assistantNamedWebStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     const pop_id = waitPopup(app, true, 10_000) orelse return "the assistant chip opened no popover surface";
     if (pressNamed(allocator, app, "Watch Named review", pop_id, "zig-out/smoke-e2e-namedweb-popover.png", 15_000)) |why| return why;
     if (namedPageShown(allocator, app, sock_path, win_id)) |why| return why;
-    shotTo(allocator, app, win_id, "zig-out/smoke-e2e-namedweb-tab.png");
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-namedweb-tab.png");
 
     closeAddedPanes(allocator, sock_path, app, keep_ids[0..keep_n]);
     _ = app.waitIdle(300, 5_000);
@@ -4240,11 +4132,11 @@ fn namedPageShown(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [
         shown = std.mem.indexOf(u8, r, "named-page.html") != null;
     }
     if (!shown) {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-namedweb-notab.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-namedweb-notab.png");
         return "Watch opened no web tab showing the named assistant's page (see zig-out/smoke-e2e-namedweb-notab.png)";
     }
     if (waitColorBox(app, win_id, isRed, 30_000) == null) {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-namedweb-noframe.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-namedweb-noframe.png");
         return "the named assistant's page never painted into the web tab (see zig-out/smoke-e2e-namedweb-noframe.png)";
     }
     return null;
@@ -4369,10 +4261,8 @@ fn webActionGuiStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0
         break :blk listPaneIds(before, &keep_ids);
     };
 
-    const open = roundtrip(allocator, sock, "{\"cmd\":\"web-open\",\"target\":\"tab\",\"data\":\"data:text/html,<title>action-one</title><body style='margin:0;background:%23eee'>one</body>\"}\n") orelse
-        return "opening the browser-action page failed";
+    const open = answerTo(allocator, sock, .{ .cmd = "web-open", .target = "tab", .data = "data:text/html,<title>action-one</title><body style='margin:0;background:%23eee'>one</body>" }) orelse return "the browser-action page was rejected";
     defer allocator.free(open);
-    if (std.mem.indexOf(u8, open, "\"ok\":true") == null) return "the browser-action page was rejected";
     const pane = parseNumAfter(open, "\"pane\":") orelse return "the browser-action page reply had no pane";
 
     var views: [4]u32 = undefined;
@@ -4391,10 +4281,7 @@ fn webActionGuiStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0
             defer allocator.free(l);
             _ = c.fprintf(platform.stderr(), "smoke-e2e: web-list at failure: %.*s\n", @as(c_int, @intCast(@min(l.len, 1500))), l.ptr);
         }
-        if (app.screenshotPng(win_id, 1024, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("/tmp/sketerm-e2e-webaction-fail.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-webaction-fail.png");
         return "the browser action never appeared in the real GTK toolbar";
     }
 
@@ -4447,7 +4334,7 @@ fn webActionGuiStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0
         return "trusted popup input did not repaint the extension document";
     if (app.screenshotPng(popup, 1024, null, 0)) |shot| {
         defer allocator.free(shot.png);
-        writePng("/tmp/sketerm-e2e-webaction-popup.png", shot.png);
+        writePng("zig-out/smoke-e2e-webaction-popup.png", shot.png);
     } else |_| return "screenshotting the extension popup failed";
     app.pressKey(popup, "Escape") catch return "injecting Escape into the extension popup failed";
     if (waitPopup(app, false, 10_000) == null) return "the extension popup did not close on Escape";
@@ -4474,10 +4361,7 @@ fn webActionGuiStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0
     // Repeat across real GTK toplevels. The new focused window gets the
     // action and its trusted click must open a real popup there; returning
     // focus to the primary clears the secondary's stale action.
-    const window_open = roundtrip(allocator, sock, "{\"cmd\":\"web-open\",\"target\":\"window\",\"data\":\"data:text/html,<title>action-two</title><body style='margin:0;background:%23ddd'>window</body>\"}\n") orelse
-        return "opening the browser-action window failed";
-    defer allocator.free(window_open);
-    const window_pane = parseNumAfter(window_open, "\"pane\":") orelse return "the browser-action window returned no pane";
+    const window_pane = newPane(allocator, sock, .{ .cmd = "web-open", .target = "window", .data = "data:text/html,<title>action-two</title><body style='margin:0;background:%23ddd'>window</body>" }) orelse return "the browser-action window returned no pane";
     const second_win = blk: {
         var waited: u32 = 0;
         while (waited < 20_000 * PATIENCE) : (waited += 100) {
@@ -4698,12 +4582,7 @@ fn selectedTabHasPane(resp: []const u8, pane: u32) bool {
     return false;
 }
 
-fn remoteProjectStage(
-    allocator: std.mem.Allocator,
-    maybe_app: ?*appdrive.App,
-    sock_path: [:0]const u8,
-    rt: []const u8,
-) ?[]const u8 {
+fn remoteProjectStage(allocator: std.mem.Allocator, maybe_app: ?*appdrive.App, sock_path: [:0]const u8, rt: []const u8) ?[]const u8 {
     // "localhost" resolves through $SKETERM_SSH (set at GUI launch) to
     // the harness's second private daemon — the freshly built
     // sketerm-mux, not whatever the machine's installed one is. No
@@ -4734,10 +4613,7 @@ fn remoteProjectStage(
     }
     if (!loaded) return "a remote (ssh) document never loaded into the editor";
 
-    const freq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{rpane}) catch return "fmt";
-    const fresp = roundtrip(allocator, sock_path, freq) orelse return "remote focus roundtrip";
-    defer allocator.free(fresp);
-    if (std.mem.indexOf(u8, fresp, "\"ok\":true") == null) return "remote focus was refused";
+    if (!told(allocator, sock_path, .{ .cmd = "focus", .pane = rpane })) return "remote focus was refused";
 
     // The gutter scan below reads WINDOW pixels, so it is evidence
     // about the remote document only while the remote tab is the one
@@ -4775,50 +4651,23 @@ fn remoteProjectStage(
         // Evidence for the postmortem: what the (confirmed-selected)
         // remote tab actually shows.
         dumpLeftStrip(allocator, app, win_id);
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-remote-gutter-FAIL.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-remote-gutter-FAIL.png");
         return "the git gutter never painted for a document served over ssh";
     }
-    if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng("zig-out/smoke-e2e-remote-gutter.png", shot.png);
-    } else |_| {}
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-remote-gutter.png");
     say("remote (ssh localhost) document: project resolved and the gutter painted on the remote host");
 
-    const creq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{rpane}) catch return "fmt";
-    const cresp = roundtrip(allocator, sock_path, creq) orelse return "remote close roundtrip";
-    allocator.free(cresp);
+    if (!told(allocator, sock_path, .{ .cmd = "close-pane", .pane = rpane })) return "remote close roundtrip";
     _ = c.usleep(500_000);
     return null;
 }
 
 /// A real restart: a SECOND GUI process started with `--restore` must
 /// bring the editor session back — the files, not just the window.
-fn restoreStage(
-    allocator: std.mem.Allocator,
-    maybe_app: ?*appdrive.App,
-    rt: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn restoreStage(allocator: std.mem.Allocator, maybe_app: ?*appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     const app = maybe_app orelse return null;
 
-    const pid = c.fork();
-    if (pid < 0) return "fork for the restore GUI failed";
-    if (pid == 0) {
-        platform.dieWithParent();
-        _ = c.setenv("SKETERM_APP_ID", "dev.sker.sketerm.e2e.restore", 1);
-        _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
-        _ = c.setenv("GDK_BACKEND", "wayland", 1);
-        _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        _ = c.setenv("GTK_A11Y", "none", 1);
-        _ = c.setenv("SKETERM_VERIFY_TREE", "1", 1);
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "--restore", "--no-save", null };
-        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
-        c._exit(127);
-    }
+    const pid = startProgram("dev.sker.sketerm.e2e.restore", wl, &.{ "--restore", "--no-save" }, &.{.{ "SKETERM_VERIFY_TREE", "1" }}) orelse return "fork for the restore GUI failed";
     restore_pid = pid;
     defer {
         if (restore_pid > 0) {
@@ -4902,10 +4751,7 @@ fn restoreStage(
         // The restored instance owns the newest toplevel.
         const win_id = app.windows.items[app.windows.items.len - 1].id;
         stillButCaret(app, win_id);
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-restored-session.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-restored-session.png");
     }
     say("session restored by a second GUI started with --restore");
     return null;
@@ -5186,7 +5032,7 @@ fn webRouteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
             const shot = app.screenshotPng(id, 1400, null, 0) catch continue;
             defer allocator.free(shot.png);
             var pbuf: [96:0]u8 = undefined;
-            const p = std.fmt.bufPrintSentinel(&pbuf, "/tmp/sketerm-e2e-route-fail-{d}.png", .{i}, 0) catch continue;
+            const p = std.fmt.bufPrintSentinel(&pbuf, "zig-out/smoke-e2e-route-fail-{d}.png", .{i}, 0) catch continue;
             writePng(p.ptr, shot.png);
         }
         return "the route page never painted its magenta body in any toplevel";
@@ -5195,7 +5041,7 @@ fn webRouteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
     _ = app.waitIdle(300, 5_000);
     if (app.screenshotPng(gui_win, 1400, null, 0)) |shot| {
         defer allocator.free(shot.png);
-        writePng("/tmp/sketerm-e2e-route-1-direct.png", shot.png);
+        writePng("zig-out/smoke-e2e-route-1-direct.png", shot.png);
     } else |_| return "screenshotting the direct tab failed";
 
     const ocr = @import("util/ocr.zig");
@@ -5209,16 +5055,13 @@ fn webRouteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
         const menu = waitPopup(app, true, 10_000) orelse {
             _ = c.fprintf(platform.stderr(), "smoke-e2e: route button clicked at %.1f,%.1f\n", btn.x, btn.y);
             dumpToplevels(app);
-            if (app.screenshotPng(gui_win, 1400, null, 0)) |shot| {
-                defer allocator.free(shot.png);
-                writePng("/tmp/sketerm-e2e-route-nomenu.png", shot.png);
-            } else |_| {}
+            rigwin.savePng(app, gui_win, "zig-out/smoke-e2e-route-nomenu.png");
             return "the route button opened no menu";
         };
         _ = app.waitIdle(200, 3_000);
         if (app.screenshotPng(menu, 1024, null, 0)) |shot| {
             defer allocator.free(shot.png);
-            writePng("/tmp/sketerm-e2e-route-2-menu.png", shot.png);
+            writePng("zig-out/smoke-e2e-route-2-menu.png", shot.png);
         } else |_| return "screenshotting the route menu failed";
         const tor_row = waitOcrWordCenter(allocator, app, menu, "Tor", 15_000) orelse
             return "the route menu shows no \"Tor\" row";
@@ -5227,8 +5070,7 @@ fn webRouteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
         seat_switched = true;
     } else {
         say("route: tesseract unavailable; switching over IPC instead of the seat");
-        const r = roundtrip(allocator, sock, "{\"cmd\":\"action\",\"data\":\"web_route_tor\"}\n") orelse return "web_route_tor roundtrip failed";
-        allocator.free(r);
+        if (!told(allocator, sock, .{ .cmd = "action", .data = "web_route_tor" })) return "web_route_tor roundtrip failed";
     }
 
     // The tab moved: route reported, page reloaded THROUGH the stub.
@@ -5254,7 +5096,7 @@ fn webRouteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
     _ = app.waitIdle(300, 5_000);
     if (app.screenshotPng(gui_win, 1400, null, 0)) |shot| {
         defer allocator.free(shot.png);
-        writePng("/tmp/sketerm-e2e-route-3-tor.png", shot.png);
+        writePng("zig-out/smoke-e2e-route-3-tor.png", shot.png);
     } else |_| return "screenshotting the Tor tab failed";
     if (ocr.available()) {
         if (waitOcrWordCenter(allocator, app, gui_win, "Tor", 15_000) == null) return "the toolbar's route button does not read \"Tor\" after the switch";
@@ -5351,17 +5193,11 @@ fn siteInfoAnswersStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: 
         // The fixture sets no cookies. Read the actual count rather than
         // the low-contrast explanatory text below it.
         if (!viewerWaitOcr(allocator, app, pop, "Cookies (0)", 20_000)) {
-            if (app.screenshotPng(pop, 1024, null, 0)) |shot| {
-                defer allocator.free(shot.png);
-                writePng("/tmp/sketerm-e2e-route-siteinfo-fail.png", shot.png);
-            } else |_| {}
+            rigwin.savePng(app, pop, "zig-out/smoke-e2e-route-siteinfo-fail.png");
             return "the routed tab's site-info popover never showed its cookie count";
         }
     } else say("route: tesseract unavailable; the site-info popover opened but its cookie count was not read");
-    if (app.screenshotPng(pop, 1024, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng("/tmp/sketerm-e2e-route-4-siteinfo.png", shot.png);
-    } else |_| {}
+    rigwin.savePng(app, pop, "zig-out/smoke-e2e-route-4-siteinfo.png");
     app.pressKey(pop, "Escape") catch return "injecting Escape into the site-info popover failed";
     if (waitPopup(app, false, 10_000) == null) return "the site-info popover did not close on Escape";
     // The popup surface disappears before GTK finishes restoring focus.
@@ -5410,10 +5246,7 @@ fn routeHostTypingStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: 
     app.typeText(pop, "typeprobe") catch return "typing into the host entry failed";
     _ = app.waitIdle(300, 5_000);
     if (!viewerWaitOcr(allocator, app, pop, "typeprobe", 20_000)) {
-        if (app.screenshotPng(pop, 1024, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("/tmp/sketerm-e2e-route-hosttyping-fail.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, pop, "zig-out/smoke-e2e-route-hosttyping-fail.png");
         return "the host entry of the Via server route did not take typed text";
     }
     app.pressKey(pop, "Escape") catch return "injecting Escape into the host popover failed";
@@ -5472,7 +5305,7 @@ fn webUploadPickerStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: 
     const pane = parseNumAfter(opened, "\"pane\":") orelse return "the upload page reply named no pane";
     if (!waitWebPaneTitled(allocator, sock, app, pane, "pick:none", 90_000)) {
         dumpWebList(allocator, sock);
-        shotTo(allocator, app, mainWin(app).id, "zig-out/smoke-e2e-upload-noload.png");
+        rigwin.savePng(app, mainWin(app).id, "zig-out/smoke-e2e-upload-noload.png");
         return "the upload page never loaded (see zig-out/smoke-e2e-upload-noload.png)";
     }
     if (remote and !webPaneTitled(allocator, sock, pane, "\"route\":\"on:localhost\"")) return "the upload tab does not report route on:localhost";
@@ -5488,11 +5321,11 @@ fn webUploadPickerStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: 
     const known = known_buf[0..knownToplevels(app, &known_buf)];
     app.click(win_id, @as(f64, @floatFromInt(geo.w)) / 2, @as(f64, @floatFromInt(geo.h)) * 0.6, 1) catch return "clicking the upload page failed";
     const picker = waitNewToplevel(app, known, 15_000) orelse {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-upload-nopicker.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-upload-nopicker.png");
         return "the page's file chooser opened no file picker (see zig-out/smoke-e2e-upload-nopicker.png)";
     };
     _ = app.waitIdle(300, 5_000);
-    shotTo(allocator, app, picker, "zig-out/smoke-e2e-upload-picker.png");
+    rigwin.savePng(app, picker, "zig-out/smoke-e2e-upload-picker.png");
     // An absolute path typed into the picker's name entry is the pick. In
     // open mode the listing has the focus, so the entry (the bottom row,
     // left of the buttons) is clicked first.
@@ -5506,14 +5339,14 @@ fn webUploadPickerStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: 
     app.typeText(picker, file) catch return "typing the upload path failed";
     app.pressKey(picker, "Enter") catch return "confirming the file picker failed";
     if (!waitToplevelGone(app, picker, 10_000)) {
-        shotTo(allocator, app, picker, "zig-out/smoke-e2e-upload-picker-stuck.png");
+        rigwin.savePng(app, picker, "zig-out/smoke-e2e-upload-picker-stuck.png");
         return "the file picker stayed open after Enter (see zig-out/smoke-e2e-upload-picker-stuck.png)";
     }
     var want_buf: [96]u8 = undefined;
     const want = std.fmt.bufPrint(&want_buf, "pick:{s}=PICKED", .{leaf}) catch return "expected title";
     if (!waitWebPaneTitled(allocator, sock, app, pane, want, 60_000)) {
         dumpWebList(allocator, sock);
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-upload-notaken.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-upload-notaken.png");
         return "the picked file never reached the page";
     }
     if (remote and !stagedUploadExists(leaf)) return "the remote helper's page read the file, but not from a staging tree of its helper";
@@ -5643,11 +5476,8 @@ fn historyEnter(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]cons
     app.pressKey(win, "return") catch return "injecting return into the History window failed";
     if (!waitWebPaneTitled(allocator, sock, app, pane, "/e2e-normal-visit", 15_000)) {
         dumpWebList(allocator, sock);
-        if (app.screenshotPng(win, 1024, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("/tmp/sketerm-e2e-history-enter-fail.png", shot.png);
-        } else |_| {}
-        return "Return right after a history query did not open the page that matches it (/tmp/sketerm-e2e-history-enter-fail.png)";
+        rigwin.savePng(app, win, "zig-out/smoke-e2e-history-enter-fail.png");
+        return "Return right after a history query did not open the page that matches it (zig-out/smoke-e2e-history-enter-fail.png)";
     }
     // The first Escape clears the search, the second closes the window.
     app.pressKey(win, "Escape") catch return "injecting Escape into the History window failed";
@@ -5820,7 +5650,7 @@ fn webRemotePrintStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [
         if (app.windows.items.len != 0) {
             if (app.screenshotPng(mainWin(app).id, 1400, null, 0)) |shot| {
                 defer allocator.free(shot.png);
-                writePng("/tmp/sketerm-e2e-remote-print-fail.png", shot.png);
+                writePng("zig-out/smoke-e2e-remote-print-fail.png", shot.png);
             } else |_| {}
         }
         return "the remote tab's PDF never arrived at the local path picked";
@@ -5870,9 +5700,8 @@ fn remoteDownloadStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [
     const dest = std.fmt.bufPrintSentinel(&dest_buf, "{s}/dl/e2e-remote-dl.txt", .{rt}, 0) catch return "download dest path";
     _ = c.unlink(dest.ptr);
 
-    const opened = roundtrip(allocator, sock, "{\"cmd\":\"new-durable-tab\",\"host\":\"ssh:localhost\"}\n") orelse return "opening a remote session tab failed";
+    const opened = answerTo(allocator, sock, .{ .cmd = "new-durable-tab", .host = "ssh:localhost" }) orelse return "the remote session tab was refused";
     defer allocator.free(opened);
-    if (std.mem.indexOf(u8, opened, "\"ok\":true") == null) return "the remote session tab was refused";
     const pane = parseNumAfter(opened, "\"pane\":") orelse return "the remote session reply named no pane";
     // The tab's own dial is done once it answers. From here to the
     // finished download nothing may dial the host again: the picker
@@ -5924,10 +5753,7 @@ fn remoteDownloadStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [
     if (roundtrip(allocator, sock, "{\"cmd\":\"action\",\"data\":\"download_file\"}\n")) |r| allocator.free(r) else return "download_file roundtrip failed";
     const picker = waitNewToplevel(app, known, 15_000) orelse return "Download File opened no picker";
     if (!viewerWaitOcr(allocator, app, picker, "e2e-remote-dl", 20_000)) {
-        if (app.screenshotPng(picker, 1400, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("/tmp/sketerm-e2e-download-picker-fail.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, picker, "zig-out/smoke-e2e-download-picker-fail.png");
         return "the Download File picker does not list the pane's directory on its host";
     }
     // The listing has focus: type-ahead selects the one file, Enter picks it.
@@ -6234,9 +6060,7 @@ fn webManagersStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     const toplevels_before = app.windows.items.len;
     var ref = app.frameRef(win_id, true) orelse return "no baseline frame before the palette";
     defer ref.deinit(allocator);
-    const opened = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"pane\":1,\"data\":\"command_palette\"}\n") orelse
-        return "command_palette action roundtrip failed";
-    allocator.free(opened);
+    if (!told(allocator, sock_path, .{ .cmd = "action", .pane = 1, .data = "command_palette" })) return "command_palette action roundtrip failed";
     if (!changedSince(app, win_id, &ref, 15_000, 0.01, null)) return "the command palette did not open";
     if (editorlang_stage.paletteQuery(app, win_id, win_id, "filter lists")) |why| return why;
 
@@ -6285,10 +6109,7 @@ fn webManagersStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
         .{ .data = "web_extensions", .title = "Browser Extensions" },
         .{ .data = "web_userscripts", .title = "Userscripts" },
     }) |verb| {
-        var req_buf: [128]u8 = undefined;
-        const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"action\",\"data\":\"{s}\"}}\n", .{verb.data}) catch return "fmt";
-        const r = roundtrip(allocator, sock_path, req) orelse return "manager action roundtrip failed";
-        allocator.free(r);
+        if (!told(allocator, sock_path, .{ .cmd = "action", .data = verb.data })) return "manager action roundtrip failed";
         var got: ?u32 = null;
         tries = 0;
         while (tries < 100 * PATIENCE and got == null) : (tries += 1) {
@@ -6382,7 +6203,7 @@ fn motionTrainerStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_pat
             }
         }
         const bytes = found orelse {
-            shotTo(allocator, app, win, "zig-out/smoke-e2e-motion-trainer.png");
+            rigwin.savePng(app, win, "zig-out/smoke-e2e-motion-trainer.png");
             return "Ctrl+S in the trainer installed no pack (window: zig-out/smoke-e2e-motion-trainer.png)";
         };
         var arena: std.heap.ArenaAllocator = .init(allocator);
@@ -6428,7 +6249,7 @@ fn motionTrainerStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_pat
     _ = c.fprintf(platform.stderr(), "smoke-e2e: continued trainer pack: %d reaches (was %d)\n", @as(c_int, @intCast(now_reaches)), @as(c_int, @intCast(first_reaches)));
     // The window after the continued save, for a reviewer's eye.
     pumpFor(app, 300);
-    shotTo(allocator, app, win, "zig-out/smoke-e2e-motion-continue.png");
+    rigwin.savePng(app, win, "zig-out/smoke-e2e-motion-continue.png");
     if (now_reaches <= first_reaches) return "saving a continued pack did not add reaches to it (window: zig-out/smoke-e2e-motion-continue.png)";
     return null;
 }
@@ -6440,9 +6261,7 @@ fn openMotionTrainer(allocator: std.mem.Allocator, app: *appdrive.App, sock_path
     _ = app.waitIdle(300, 5_000);
     var ref = app.frameRef(main_id, true) orelse return "no baseline frame before the palette";
     defer ref.deinit(allocator);
-    const opened = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"pane\":1,\"data\":\"command_palette\"}\n") orelse
-        return "command_palette action roundtrip failed";
-    allocator.free(opened);
+    if (!told(allocator, sock_path, .{ .cmd = "action", .pane = 1, .data = "command_palette" })) return "command_palette action roundtrip failed";
     if (!changedSince(app, main_id, &ref, 15_000, 0.01, null)) return "the command palette did not open";
     if (editorlang_stage.paletteQuery(app, main_id, main_id, "record motion")) |why| return why;
     out.* = waitTitled(app, "Record Motion Pack", 15_000) orelse return "the palette's Record Motion Pack row did not open the trainer";
@@ -6637,11 +6456,8 @@ fn webFedcmStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
         }
     }
     if (gui_win == 0) {
-        for (known) |id| if (app.screenshotPng(id, 1024, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("/tmp/sketerm-e2e-webfedcm-fail.png", shot.png);
-        } else |_| {};
-        return "the relying party never painted its sign-in button in any toplevel (see /tmp/sketerm-e2e-webfedcm-fail.png)";
+        for (known) |id| rigwin.savePng(app, id, "zig-out/smoke-e2e-webfedcm-fail.png");
+        return "the relying party never painted its sign-in button in any toplevel (see zig-out/smoke-e2e-webfedcm-fail.png)";
     }
     app.focusWindow(gui_win) catch return "focusing the relying party's window failed";
 
@@ -6654,11 +6470,8 @@ fn webFedcmStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
     if (fx.login_hits.load(.acquire) == 0) return "the provider's sign-in page was never opened";
     // 2. The strip lists the accounts; nothing is signed in until one is clicked.
     if (!clickOcrWordScaled(allocator, app, gui_win, "Bob", 1, 30_000)) {
-        if (app.screenshotPng(gui_win, 1024, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("/tmp/sketerm-e2e-webfedcm-fail.png", shot.png);
-        } else |_| {}
-        return "the account strip never showed the provider's second account (see /tmp/sketerm-e2e-webfedcm-fail.png)";
+        rigwin.savePng(app, gui_win, "zig-out/smoke-e2e-webfedcm-fail.png");
+        return "the account strip never showed the provider's second account (see zig-out/smoke-e2e-webfedcm-fail.png)";
     }
     if (!waitWebPaneTitled(allocator, sock, app, pane, "fc:token:tok-acc-bob", 20_000)) {
         if (webPaneTitled(allocator, sock, pane, "fc:token:")) return "the page was signed in with an account other than the one clicked";
@@ -6733,12 +6546,12 @@ fn webPrintStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
         if (roundtrip(allocator, sock, "{\"cmd\":\"action\",\"data\":\"web_print\"}\n")) |r| allocator.free(r) else return "the print action failed";
         const dialog = waitNewToplevel(app, known, 15_000) orelse return "Print opened no dialog";
         const file = waitOcrWordCenter(allocator, app, dialog, "File", 15_000) orelse {
-            shotTo(allocator, app, dialog, "zig-out/smoke-e2e-web-print.png");
+            rigwin.savePng(app, dialog, "zig-out/smoke-e2e-web-print.png");
             return "the print dialog offers no Print to File (zig-out/smoke-e2e-web-print.png)";
         };
         if (choose) app.clickEx(dialog, file.x, file.y, 1, 100, 1) catch return "clicking Print to File failed";
         pumpFor(app, 700);
-        shotTo(allocator, app, dialog, "zig-out/smoke-e2e-web-print.png");
+        rigwin.savePng(app, dialog, "zig-out/smoke-e2e-web-print.png");
         // Its Print button is at the right end of the title bar.
         const width = for (app.windows.items) |w| {
             if (w.id == dialog) break @as(f64, @floatFromInt(w.w));
@@ -6755,7 +6568,7 @@ fn webPrintStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
                 }
             }
             if (clock.nowMs() < by) continue;
-            shotTo(allocator, app, dialog, "zig-out/smoke-e2e-web-print-late.png");
+            rigwin.savePng(app, dialog, "zig-out/smoke-e2e-web-print-late.png");
             return "the page did not arrive where the dialog prints to (zig-out/smoke-e2e-web-print.png)";
         }
         if (!waitToplevelGone(app, dialog, 10_000)) return "the print dialog stayed open";
@@ -6779,10 +6592,10 @@ fn webHungStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]cons
         const at = waitPageColor(app, win, .magenta, 20_000) orelse return "the looping page is not there";
         app.clickEx(win, at.x, at.y, 1, 100, 1) catch return "clicking the looping page failed";
         const stop = waitOcrWordCenter(allocator, app, win, "Stop", 45_000) orelse {
-            shotTo(allocator, app, win, "zig-out/smoke-e2e-web-hung.png");
+            rigwin.savePng(app, win, "zig-out/smoke-e2e-web-hung.png");
             return "no strip over a page that hangs (zig-out/smoke-e2e-web-hung.png)";
         };
-        shotTo(allocator, app, win, "zig-out/smoke-e2e-web-hung.png");
+        rigwin.savePng(app, win, "zig-out/smoke-e2e-web-hung.png");
         app.clickEx(win, stop.x, stop.y, 1, 100, 1) catch return "clicking Stop failed";
         if (!ends) {
             const by = clock.nowMs() + patience.wait(10_000);
@@ -6792,11 +6605,11 @@ fn webHungStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]cons
             defer allocator.free(text);
             if (std.mem.indexOf(u8, text, "e2e-hung") == null) return "another page is there after Stop";
         } else if (waitOcrWordCenter(allocator, app, win, "stopped", 20_000) == null) {
-            shotTo(allocator, app, win, "zig-out/smoke-e2e-web-hung-stopped.png");
+            rigwin.savePng(app, win, "zig-out/smoke-e2e-web-hung-stopped.png");
             return "the second Stop did not end the page (zig-out/smoke-e2e-web-hung-stopped.png)";
         }
     }
-    shotTo(allocator, app, win, "zig-out/smoke-e2e-web-hung-stopped.png");
+    rigwin.savePng(app, win, "zig-out/smoke-e2e-web-hung-stopped.png");
     const reload = waitOcrWordCenter(allocator, app, win, "Reload", 10_000) orelse return "a stopped page offers no Reload";
     app.clickEx(win, reload.x, reload.y, 1, 100, 1) catch return "clicking Reload failed";
     if (waitPageColor(app, win, .magenta, 20_000) == null) return "Reload did not bring the stopped page back";
@@ -6889,10 +6702,7 @@ fn webPopupStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
         }
     }
     const pw = popup_win orelse {
-        if (app.screenshotPng(gui_win, 1024, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("/tmp/sketerm-e2e-webpopup-fail.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, gui_win, "zig-out/smoke-e2e-webpopup-fail.png");
         return "a popup-shaped window.open opened no second toplevel";
     };
     // The popup document paints solid yellow, so its bounding box in
@@ -7258,9 +7068,7 @@ fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:
     var req_buf: [512]u8 = undefined;
     for (0..3) |_| {
         for (panes) |pane| {
-            const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{pane}) catch return "offload focus format";
-            const focused = roundtrip(allocator, sock, req) orelse return "offload tab switch failed";
-            defer allocator.free(focused);
+            if (!told(allocator, sock, .{ .cmd = "focus", .pane = pane })) return "offload tab switch failed";
             if (expectOffload(allocator, app, 1, 2)) |why| return why;
         }
     }
@@ -7270,10 +7078,7 @@ fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:
     const browser_pane = parseNumAfter(browser, "\"pane\":") orelse return "offload browser pane missing";
     if (expectOffload(allocator, app, 0, 3)) |why| return why;
     for (0..2) |i| {
-        const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"action\",\"pane\":{d},\"data\":\"toggle_browser_face\"}}\n", .{browser_pane}) catch return "offload face format";
-        const toggled = roundtrip(allocator, sock, req) orelse return "offload face toggle failed";
-        defer allocator.free(toggled);
-        if (!mcpHas(toggled, "\"ok\":true")) return "offload face toggle refused";
+        if (!told(allocator, sock, .{ .cmd = "action", .pane = browser_pane, .data = "toggle_browser_face" })) return "offload face toggle refused";
         if (expectOffload(allocator, app, if (i == 0) 1 else 0, 2)) |why| return why;
     }
     if (!closeGuiPaneAndWait(allocator, sock, browser_pane)) return "offload browser close failed";
@@ -7287,9 +7092,7 @@ fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:
     // In the rig's red runs the tty had echoed ^C mid-stream and the loop
     // printed on after it, so the keystroke HAD arrived; with the trap a
     // surviving loop can only mean it never reached the terminal.
-    const animate = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"sh -c 'trap exit INT; i=0; while :; do printf \\\\rFRAME-%s $i; i=$((i+1)); sleep 0.02; done'\\n\"}}\n", .{panes[1]}) catch return "offload redraw format";
-    const sent = roundtrip(allocator, sock, animate) orelse return "offload redraw command failed";
-    defer allocator.free(sent);
+    if (!told(allocator, sock, .{ .cmd = "send-text", .pane = panes[1], .data = "sh -c 'trap exit INT; i=0; while :; do printf \\rFRAME-%s $i; i=$((i+1)); sleep 0.02; done'\n" })) return "offload redraw command failed";
     // Two renewals and a half: a surface that is never renewed asks for
     // more callbacks than the trace checker allows it well before the end.
     const frames_wanted = @import("ui/offload.zig").FRAME_BUDGET * 5 / 2;
@@ -7315,10 +7118,8 @@ fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:
         _ = app.pumpOnce(20);
     }
     say(whyf("offload redraw: {d} frames in {d} ms", .{ frames_wanted, clock.nowMs() - redraw_started }));
-    const stop_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-keys\",\"pane\":{d},\"data\":\"ctrl+c\"}}\n", .{panes[1]}) catch return "offload stop format";
-    const stopped = roundtrip(allocator, sock, stop_req) orelse return "offload redraw stop failed";
+    const stopped = answerTo(allocator, sock, .{ .cmd = "send-keys", .pane = panes[1], .data = "ctrl+c" }) orelse return "offload redraw stop refused";
     defer allocator.free(stopped);
-    if (!mcpHas(stopped, "\"ok\":true")) return "offload redraw stop refused";
     // Prove the shell is reading again regardless of its prompt (fish,
     // bash, custom themes). Echoing the command cannot form the marker.
     const probe = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"printf '%s%s\\\\n' REDRAW STOPPED\\n\"}}\n", .{panes[1]}) catch return "offload stop probe format";
@@ -7339,10 +7140,7 @@ fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:
     // Explicit true in config must stay harmless across reload and dialog
     // restore, not only when the pane was first constructed.
     for ([_][]const u8{ "reload_config", "prefs_open" }) |action| {
-        const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"action\",\"pane\":{d},\"data\":\"{s}\"}}\n", .{ panes[1], action }) catch return "offload action format";
-        const reply = roundtrip(allocator, sock, req) orelse return "offload action failed";
-        defer allocator.free(reply);
-        if (!mcpHas(reply, "\"ok\":true")) return "offload action refused";
+        if (!told(allocator, sock, .{ .cmd = "action", .pane = panes[1], .data = action })) return "offload action refused";
         if (std.mem.eql(u8, action, "reload_config")) {
             if (expectOffload(allocator, app, 1, 1)) |why| return why;
         }
@@ -7360,13 +7158,11 @@ fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:
     if (!closeGuiPaneAndWait(allocator, sock, split_pane)) return "offload split close failed";
     if (expectOffload(allocator, app, 1, 1)) |why| return why;
 
-    const text_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"printf '\\\\033[2J\\\\033[H%s%s\\\\n' OFFLOAD OK\\n\"}}\n", .{panes[1]}) catch return "offload text format";
-    const text_reply = roundtrip(allocator, sock, text_req) orelse return "offload text send failed";
-    defer allocator.free(text_reply);
+    if (!told(allocator, sock, .{ .cmd = "send-text", .pane = panes[1], .data = "printf '\\033[2J\\033[H%s%s\\n' OFFLOAD OK\n" })) return "offload text send failed";
     if (!waitPaneText(allocator, sock, panes[1], "OFFLOADOK", 10_000)) return "offload survivor did not execute fresh input";
     const before = mainWin(app).frames;
     if (waitOcrWordCenter(allocator, app, mainWin(app).id, "OFFLOADOK", 10_000) == null) {
-        shotTo(allocator, app, mainWin(app).id, "zig-out/smoke-e2e-offload-survivor.png");
+        rigwin.savePng(app, mainWin(app).id, "zig-out/smoke-e2e-offload-survivor.png");
         const read = mainWin(app).frames;
         // Late pictures and a window that stopped painting look the same in the one above.
         pumpFor(app, 10_000);
@@ -7444,11 +7240,8 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
     // that way, and the second window's input went to one of them.
     var known_buf: [32]u32 = undefined;
     const known = known_buf[0..knownToplevels(app, &known_buf)];
-    var detach_buf: [128]u8 = undefined;
-    const detach_req = std.fmt.bufPrint(&detach_buf, "{{\"cmd\":\"action\",\"data\":\"detach_tab\",\"pane\":{d}}}\n", .{second_pane}) catch return "Kill Session: detach format";
-    const detached = roundtrip(allocator, sock_path, detach_req) orelse return "Kill Session: detach tab failed";
+    const detached = answerTo(allocator, sock_path, .{ .cmd = "action", .data = "detach_tab", .pane = second_pane }) orelse return "Kill Session: detach tab refused";
     defer allocator.free(detached);
-    if (!mcpHas(detached, "\"ok\":true")) return "Kill Session: detach tab refused";
     const second_win = waitNewToplevel(app, known, 10_000) orelse return "Kill Session: second window never rendered";
     var focus_buf: [128]u8 = undefined;
     const primary_focus = std.fmt.bufPrint(&focus_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{survivor}) catch return "Kill Session: primary focus format";
@@ -7482,10 +7275,7 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
             const origin = parseNumAfter(split, "\"pane\":") orelse return "Kill Session: split has no pane id";
             const before = listedPaneIds(allocator, sock_path) orelse return "Kill Session: pre-takeover list failed";
             defer allocator.free(before);
-            const attach_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"attach-session\",\"pane\":{d},\"data\":\"{s}\",\"host\":\"{s}\"}}\n", .{ origin, session, host }) catch return "Kill Session: attach format";
-            const attached = roundtrip(allocator, sock_path, attach_req) orelse return "Kill Session: split attach failed";
-            defer allocator.free(attached);
-            if (!mcpHas(attached, "\"ok\":true")) return "Kill Session: split attach refused";
+            if (!told(allocator, sock_path, .{ .cmd = "attach-session", .pane = origin, .data = session, .host = host })) return "Kill Session: split attach refused";
             break :blk newPaneId(allocator, sock_path, before, 10_000) orelse return "Kill Session: split takeover never landed";
         };
         if (!waitPaneText(allocator, sock_path, target, "KILLTARGET", 10_000)) return "Kill Session: durable target never rendered";
@@ -7515,9 +7305,7 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         const survivor_tab = tabOfPane(layout, survivor) orelse return "Kill Session: survivor missing before kill";
         const target_tab = tabOfPane(layout, target) orelse return "Kill Session: target missing before kill";
         if ((survivor_tab.id == target_tab.id) != (index == 0)) return "Kill Session: wrong split/tab placement";
-        const focus_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{target}) catch return "Kill Session: focus format";
-        const focused = roundtrip(allocator, sock_path, focus_req) orelse return "Kill Session: target focus failed";
-        defer allocator.free(focused);
+        if (!told(allocator, sock_path, .{ .cmd = "focus", .pane = target })) return "Kill Session: target focus failed";
         _ = app.drainLive(2_000);
         if (app.windows.items.len == 0) return "Kill Session: GUI window disappeared";
         const win = mainWin(app).id;
@@ -7589,9 +7377,7 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         const remaining = listedPaneIds(allocator, sock_path) orelse return "Kill Session: GUI stopped answering list";
         defer allocator.free(remaining);
         if (!samePaneIds(survivor_ids, remaining)) return "Kill Session: killing target changed survivor panes";
-        const survivor_focus = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{survivor}) catch return "Kill Session: survivor focus format";
-        const refocused = roundtrip(allocator, sock_path, survivor_focus) orelse return "Kill Session: survivor focus failed";
-        defer allocator.free(refocused);
+        if (!told(allocator, sock_path, .{ .cmd = "focus", .pane = survivor })) return "Kill Session: survivor focus failed";
         _ = app.drainLive(1_000);
         const marker = if (index == 0) "KILLSPLITSURVIVOR" else "KILLTABSURVIVOR";
         const command = std.fmt.bufPrint(&req_buf, "printf '%s%s\\n' '{s}' 'OK'\n", .{marker}) catch return "Kill Session: marker format";
@@ -7599,9 +7385,7 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         const output = std.fmt.bufPrint(&req_buf, "{s}OK", .{marker}) catch return "Kill Session: output format";
         if (!waitPaneText(allocator, sock_path, survivor, output, 10_000)) return "Kill Session: survivor did not execute real typed input";
         say(if (index == 0) "Kill Session: split removed, daemon session gone, survivor executed KILLSPLITSURVIVOROK" else "Kill Session: whole tab removed, daemon session gone, survivor executed KILLTABSURVIVOROK");
-        const second_focus = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{second_pane}) catch return "Kill Session: second focus format";
-        const second_focused = roundtrip(allocator, sock_path, second_focus) orelse return "Kill Session: second window stopped responding";
-        defer allocator.free(second_focused);
+        if (!told(allocator, sock_path, .{ .cmd = "focus", .pane = second_pane })) return "Kill Session: second window stopped responding";
         app.focusWindow(second_win) catch return "Kill Session: second-window seat focus failed";
         app.typeText(second_win, if (index == 0) "printf '%s%s\\n' SECOND SPLITOK\n" else "printf '%s%s\\n' SECOND TABOK\n") catch return "Kill Session: second-window input failed";
         if (!waitPaneText(allocator, sock_path, second_pane, if (index == 0) "SECONDSPLITOK" else "SECONDTABOK", 10_000)) return "Kill Session: second window did not execute input";
@@ -7644,7 +7428,7 @@ fn contextMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     // A PNG of the menu surface itself — the artefact a human reviews.
     if (app.screenshotPng(menu_id, 1024, null, 0)) |shot| {
         defer allocator.free(shot.png);
-        writePng("/tmp/sketerm-e2e-context-menu.png", shot.png);
+        writePng("zig-out/smoke-e2e-context-menu.png", shot.png);
         if (shot.img_w < 40 or shot.img_h < 40) return "the context menu popup has no real size";
     } else |_| return "screenshotting the open context menu failed";
 
@@ -7660,7 +7444,7 @@ fn contextMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     _ = app.waitVisualSettle(kb_id, 300, 5_000, 0.002, null);
     if (app.screenshotPng(kb_id, 1024, null, 0)) |shot| {
         defer allocator.free(shot.png);
-        writePng("/tmp/sketerm-e2e-context-menu-keyboard.png", shot.png);
+        writePng("zig-out/smoke-e2e-context-menu-keyboard.png", shot.png);
     } else |_| return "screenshotting the keyboard-opened context menu failed";
 
     app.pressKey(null, "Escape") catch return "injecting Escape failed";
@@ -7707,6 +7491,42 @@ fn dumpWindowRoster(app: *appdrive.App, why: []const u8) void {
             app_id.ptr,
         );
     }
+}
+
+/// Start another sketerm in the display session. Its app id is its own, or it
+/// would hand its window to the instance that runs there. @return its pid.
+fn startProgram(app_id: [:0]const u8, wl: [*:0]const u8, args: []const [*:0]const u8, env: []const [2][*:0]const u8) ?c.pid_t {
+    const pid = c.fork();
+    if (pid != 0) return if (pid < 0) null else pid;
+    platform.dieWithParent();
+    for ([_][2][*:0]const u8{
+        .{ "SKETERM_APP_ID", app_id },
+        .{ "WAYLAND_DISPLAY", wl },
+        .{ "GDK_BACKEND", "wayland" },
+        .{ "LIBGL_ALWAYS_SOFTWARE", "1" },
+        .{ "GTK_A11Y", "none" },
+    }) |entry| _ = c.setenv(entry[0], entry[1], 1);
+    for (env) |entry| _ = c.setenv(entry[0], entry[1], 1);
+    _ = unsetEnv("DISPLAY");
+    var argv: [16:null]?[*:0]const u8 = @splat(null);
+    argv[0] = bindir.path(.sketerm);
+    for (args, argv[1..][0..args.len]) |arg, *to| to.* = arg;
+    _ = c.execv(argv[0].?, @ptrCast(@constCast(&argv)));
+    c._exit(127);
+}
+
+/// The id of the newest toplevel or popup, for `newWindow`.
+fn newestWindow(app: *appdrive.App) u32 {
+    var newest: u32 = 0;
+    for (app.windows.items) |w| newest = @max(newest, w.id);
+    return newest;
+}
+
+/// A toplevel that came after `than` and shows something.
+fn newWindow(app: *appdrive.App, than: u32) ?u32 {
+    pumpFor(app, 120);
+    for (app.windows.items) |w| if (!w.popup and w.id > than and w.frames > 0) return w.id;
+    return null;
 }
 
 /// Ids of every non-popup surface currently known, so a newly mapped
@@ -7807,35 +7627,15 @@ fn viewerMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const
             return "could not produce a sample image for the viewer";
     }
 
-    var known: [8]u32 = undefined;
-    var n_known: usize = 0;
-    for (app.windows.items) |w| {
-        if (w.popup or n_known >= known.len) continue;
-        known[n_known] = w.id;
-        n_known += 1;
-    }
+    const newest = newestWindow(app);
 
-    const pid = c.fork();
-    if (pid < 0) return "fork for the viewer failed";
-    if (pid == 0) {
-        platform.dieWithParent();
-        // Its own app id: `sketerm view` registers a viewer identity,
-        // and it must not join the terminal instance already running.
-        _ = c.setenv("SKETERM_APP_ID", childAppId("e2eview").ptr, 1);
-        _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
-        _ = c.setenv("GDK_BACKEND", "wayland", 1);
-        _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        _ = c.setenv("GTK_A11Y", "none", 1);
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "view", img_path.ptr, null };
-        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
-        c._exit(127);
-    }
+    // Its own app id: `sketerm view` registers a viewer identity, // and it must not join the terminal instance already running.
+    const pid = startProgram(childAppId("e2eview"), wl, &.{ "view", img_path.ptr }, &.{}) orelse return "fork for the viewer failed";
     viewer_pid = pid;
 
     var waited: u32 = 0;
     const viewer_win = while (waited < 25_000 * PATIENCE) : (waited += 200) {
-        if (hasToplevelOtherThan(app, known[0..n_known])) |id| break id;
+        if (newWindow(app, newest)) |id| break id;
         pumpFor(app, 200);
     } else return "the image viewer never mapped a window";
     _ = app.waitVisualSettle(viewer_win, 400, 10_000, 0.002, null);
@@ -7852,7 +7652,7 @@ fn viewerMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const
     _ = app.waitVisualSettle(menu_id, 300, 5_000, 0.002, null);
     if (app.screenshotPng(menu_id, 1024, null, 0)) |shot| {
         defer allocator.free(shot.png);
-        writePng("/tmp/sketerm-e2e-viewer-menu.png", shot.png);
+        writePng("zig-out/smoke-e2e-viewer-menu.png", shot.png);
         if (shot.img_w < 40 or shot.img_h < 40) return "the viewer's menu popup has no real size";
     } else |_| return "screenshotting the viewer's context menu failed";
 
@@ -8012,22 +7812,9 @@ fn castPlaybackStage(
         n_known += 1;
     }
 
-    const pid = c.fork();
-    if (pid < 0) return "fork for sketerm play failed";
-    if (pid == 0) {
-        platform.dieWithParent();
-        // Its own app id: it must not join the terminal instance
-        // already running in this display session.
-        _ = c.setenv("SKETERM_APP_ID", childAppId("e2ecast").ptr, 1);
-        _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
-        _ = c.setenv("GDK_BACKEND", "wayland", 1);
-        _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        _ = c.setenv("GTK_A11Y", "none", 1);
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "play", cast_path.ptr, null };
-        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
-        c._exit(127);
-    }
+    // Its own app id: it must not join the terminal instance
+    // already running in this display session.
+    const pid = startProgram(childAppId("e2ecast"), wl, &.{ "play", cast_path.ptr }, &.{}) orelse return "fork for sketerm play failed";
     cast_pid = pid;
 
     var waited: u32 = 0;
@@ -8280,11 +8067,11 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
             // against the screenshot PNG is what separates "our pixels
             // are wrong" from "tesseract cannot read this frame".
             if (png_util.encodeRgba(arena.allocator(), shot.px, shot.w, shot.h)) |raw| {
-                writePng("/tmp/sketerm-e2e-ocr-input.png", raw);
+                writePng("zig-out/smoke-e2e-ocr-input.png", raw);
             } else |_| {}
             if (app.screenshotPng(win_id, 1024, null, 0)) |dbgshot| {
                 defer allocator.free(dbgshot.png);
-                writePng("/tmp/sketerm-e2e-ocr-fail.png", dbgshot.png);
+                writePng("zig-out/smoke-e2e-ocr-fail.png", dbgshot.png);
             } else |_| {}
         }
     }
@@ -8311,13 +8098,7 @@ fn ocrWordCore(text: []const u8) []const u8 {
 /// usual white behind it shows nothing, try its own average colour.
 const ocr_backs = [_]@import("util/ocr.zig").Back{ .white, .average };
 
-fn waitOcrWordCenter(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    win_id: u32,
-    word: []const u8,
-    timeout_ms: i64,
-) ?OcrPoint {
+fn waitOcrWordCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, word: []const u8, timeout_ms: i64) ?OcrPoint {
     const ocr = @import("util/ocr.zig");
     const png_util = @import("util/png.zig");
     if (!ocr.available()) return null;
@@ -8491,7 +8272,7 @@ fn keepMuxLog(rt: []const u8) void {
     const src = std.fmt.bufPrintSentinel(&src_buf, "{s}/sketerm/mux.log", .{rt}, 0) catch return;
     const in = c.fopen(src.ptr, "rb") orelse return;
     defer _ = c.fclose(in);
-    const out = c.fopen("/tmp/sketerm-e2e-mux-fail.log", "wb") orelse return;
+    const out = c.fopen("zig-out/smoke-e2e-mux-fail.log", "wb") orelse return;
     defer _ = c.fclose(out);
     var buf: [65536]u8 = undefined;
     while (true) {
@@ -8499,7 +8280,7 @@ fn keepMuxLog(rt: []const u8) void {
         if (n == 0) break;
         _ = c.fwrite(&buf, 1, n, out);
     }
-    _ = c.fprintf(platform.stderr(), "smoke-e2e: daemon log kept at /tmp/sketerm-e2e-mux-fail.log\n");
+    _ = c.fprintf(platform.stderr(), "smoke-e2e: daemon log kept at zig-out/smoke-e2e-mux-fail.log\n");
 }
 
 /// Every toplevel the display session shows, for a failure report.
@@ -8538,7 +8319,7 @@ fn viewerWhy(expected: []const u8) []const u8 {
 /// covers the frames it managed to grab).
 fn viewerShot(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, tag: [*:0]const u8) void {
     var path_buf: [256:0]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-e2e-viewer-{s}.png", .{std.mem.span(tag)}, 0) catch return;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "zig-out/smoke-e2e-viewer-{s}.png", .{std.mem.span(tag)}, 0) catch return;
     const shot = app.screenshotPng(win_id, 1024, null, 0) catch return;
     defer allocator.free(shot.png);
     writePng(path, shot.png);
@@ -8633,27 +8414,8 @@ fn viewerReuseStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [:0]co
     }
 
     _ = app.drainLive(2_000);
-    var known: [32]u32 = undefined;
-    var n_known: usize = 0;
-    for (app.windows.items) |w| {
-        if (w.popup or n_known >= known.len) continue;
-        known[n_known] = w.id;
-        n_known += 1;
-    }
-    const pid = c.fork();
-    if (pid < 0) return "viewer reuse: fork";
-    if (pid == 0) {
-        platform.dieWithParent();
-        _ = c.setenv("SKETERM_APP_ID", childAppId("e2evreuse").ptr, 1);
-        _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
-        _ = c.setenv("GDK_BACKEND", "wayland", 1);
-        _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        _ = c.setenv("GTK_A11Y", "none", 1);
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "view", &specs[0], &specs[1], &specs[2], null };
-        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
-        c._exit(127);
-    }
+    const newest = newestWindow(app);
+    const pid = startProgram(childAppId("e2evreuse"), wl, &.{ "view", &specs[0], &specs[1], &specs[2] }, &.{}) orelse return "viewer reuse: fork";
     vcast_pid = pid;
     defer if (vcast_pid > 0) {
         reap(vcast_pid, c.SIGTERM, 3000);
@@ -8661,7 +8423,7 @@ fn viewerReuseStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [:0]co
     };
     var waited: u32 = 0;
     const vwin = while (waited < 25_000 * PATIENCE) : (waited += 200) {
-        if (hasToplevelOtherThan(app, known[0..n_known])) |id| break id;
+        if (newWindow(app, newest)) |id| break id;
         pumpFor(app, 200);
     } else return "viewer reuse: sketerm view never mapped a window";
 
@@ -8748,27 +8510,8 @@ fn viewerRemoteImageStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: 
     _ = std.fmt.bufPrintSentinel(&specs[4], "localhost:{s}/._doc.pdf", .{dir}, 0) catch return "viewer remote images: spec";
 
     _ = app.drainLive(2_000);
-    var known: [32]u32 = undefined;
-    var n_known: usize = 0;
-    for (app.windows.items) |w| {
-        if (w.popup or n_known >= known.len) continue;
-        known[n_known] = w.id;
-        n_known += 1;
-    }
-    const pid = c.fork();
-    if (pid < 0) return "viewer remote images: fork";
-    if (pid == 0) {
-        platform.dieWithParent();
-        _ = c.setenv("SKETERM_APP_ID", childAppId("e2evimg").ptr, 1);
-        _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
-        _ = c.setenv("GDK_BACKEND", "wayland", 1);
-        _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        _ = c.setenv("GTK_A11Y", "none", 1);
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "view", &specs[0], &specs[1], &specs[2], &specs[3], &specs[4], null };
-        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
-        c._exit(127);
-    }
+    const newest = newestWindow(app);
+    const pid = startProgram(childAppId("e2evimg"), wl, &.{ "view", &specs[0], &specs[1], &specs[2], &specs[3], &specs[4] }, &.{}) orelse return "viewer remote images: fork";
     vcast_pid = pid;
     defer if (vcast_pid > 0) {
         reap(vcast_pid, c.SIGTERM, 3000);
@@ -8776,7 +8519,7 @@ fn viewerRemoteImageStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: 
     };
     var waited: u32 = 0;
     const vwin = while (waited < 25_000 * PATIENCE) : (waited += 200) {
-        if (hasToplevelOtherThan(app, known[0..n_known])) |id| break id;
+        if (newWindow(app, newest)) |id| break id;
         pumpFor(app, 200);
     } else return "viewer remote images: sketerm view never mapped a window";
 
@@ -8919,27 +8662,8 @@ fn pdfFallbackStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [:0]co
         _ = std.fmt.bufPrintSentinel(&specs[1], "nopdfhost:{s}", .{big}, 0) catch return "pdf fallback: spec";
         _ = std.fmt.bufPrintSentinel(&specs[2], "localhost:{s}", .{ref}, 0) catch return "pdf fallback: spec";
         _ = app.drainLive(2_000);
-        var known: [32]u32 = undefined;
-        var n_known: usize = 0;
-        for (app.windows.items) |w| {
-            if (w.popup or n_known >= known.len) continue;
-            known[n_known] = w.id;
-            n_known += 1;
-        }
-        const pid = c.fork();
-        if (pid < 0) return "pdf fallback: fork";
-        if (pid == 0) {
-            platform.dieWithParent();
-            _ = c.setenv("SKETERM_APP_ID", childAppId("e2evpdf").ptr, 1);
-            _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
-            _ = c.setenv("GDK_BACKEND", "wayland", 1);
-            _ = unsetEnv("DISPLAY");
-            _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-            _ = c.setenv("GTK_A11Y", "none", 1);
-            const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "view", &specs[0], &specs[1], &specs[2], null };
-            _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
-            c._exit(127);
-        }
+        const newest = newestWindow(app);
+        const pid = startProgram(childAppId("e2evpdf"), wl, &.{ "view", &specs[0], &specs[1], &specs[2] }, &.{}) orelse return "pdf fallback: fork";
         vcast_pid = pid;
         defer if (vcast_pid > 0) {
             reap(vcast_pid, c.SIGTERM, 3000);
@@ -8947,7 +8671,7 @@ fn pdfFallbackStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [:0]co
         };
         var waited: u32 = 0;
         const vwin = while (waited < 25_000 * PATIENCE) : (waited += 200) {
-            if (hasToplevelOtherThan(app, known[0..n_known])) |id| break id;
+            if (newWindow(app, newest)) |id| break id;
             pumpFor(app, 200);
         } else return "pdf fallback: sketerm view never mapped a window";
 
@@ -9043,13 +8767,7 @@ fn pdfFallbackStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [:0]co
 /// cast session down completely (no leaked session) and can rebuild a
 /// fresh one, and the universal text fallback renders a .txt as text
 /// and an arbitrary binary as a hex dump.
-fn viewerCastStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    rt: []const u8,
-    mux_sock: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn viewerCastStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, mux_sock: []const u8, wl: [*:0]const u8) ?[]const u8 {
     _ = app.drainLive(2_000);
     if (app.windows.items.len == 0) return "the display session lost its window";
     const term_win = mainWin(app).id;
@@ -9127,13 +8845,7 @@ fn viewerCastStage(
     };
     if (!have_video) say("viewer video: ffmpeg unavailable; the batch carries no video item");
 
-    var known: [16]u32 = undefined;
-    var n_known: usize = 0;
-    for (app.windows.items) |w| {
-        if (w.popup or n_known >= known.len) continue;
-        known[n_known] = w.id;
-        n_known += 1;
-    }
+    const newest = newestWindow(app);
 
     const pid = c.fork();
     if (pid < 0) return "fork for the viewer failed";
@@ -9160,7 +8872,7 @@ fn viewerCastStage(
 
     var waited: u32 = 0;
     const vwin = while (waited < 25_000 * PATIENCE) : (waited += 200) {
-        if (hasToplevelOtherThan(app, known[0..n_known])) |id| break id;
+        if (newWindow(app, newest)) |id| break id;
         pumpFor(app, 200);
     } else return "sketerm view never mapped a window";
     _ = app.waitVisualSettle(vwin, 400, 10_000, 0.002, null);
@@ -9430,13 +9142,7 @@ fn launchRenameFiles(
     wl: [*:0]const u8,
 ) ?RenameFilesChild {
     _ = app.drainLive(2_000);
-    var known: [32]u32 = undefined;
-    var n_known: usize = 0;
-    for (app.windows.items) |w| {
-        if (w.popup or n_known >= known.len) continue;
-        known[n_known] = w.id;
-        n_known += 1;
-    }
+    const newest = newestWindow(app);
 
     var app_id_buf: [128:0]u8 = undefined;
     const app_id = std.fmt.bufPrintSentinel(&app_id_buf, "dev.sker.sketerm.e2erename{s}.p{d}", .{ tag, rigPid() }, 0) catch return null;
@@ -9472,7 +9178,7 @@ fn launchRenameFiles(
     const sock = std.fmt.bufPrint(&sock_buf, "{s}/sketerm/files-{d}.sock", .{ g_rt, pid }) catch return null;
     const deadline = clock.nowMs() + 25_000;
     while (clock.nowMs() < deadline) {
-        if (hasToplevelOtherThan(app, known[0..n_known])) |win|
+        if (newWindow(app, newest)) |win|
             return .{ .pid = pid, .win = win, .files = FilesPane.init(g_alloc, app, win, 1, sock) };
     }
     return null;
@@ -9483,14 +9189,7 @@ fn pumpRenameFor(app: *appdrive.App, duration_ms: i64) void {
     while (clock.nowMs() < deadline) _ = app.pumpOnce(50);
 }
 
-fn armInlineRename(
-    app: *appdrive.App,
-    win_id: u32,
-    initial: []const u8,
-    replacement: []const u8,
-    x_fraction: f64,
-    cancel: bool,
-) bool {
+fn armInlineRename(app: *appdrive.App, win_id: u32, initial: []const u8, replacement: []const u8, x_fraction: f64, cancel: bool) bool {
     const win = app.winById(win_id) orelse return false;
     const x = @as(f64, @floatFromInt(win.w)) * x_fraction;
     const y = @as(f64, @floatFromInt(win.h)) * 0.65;
@@ -9555,12 +9254,7 @@ fn closeRenameFilesWithin(app: *appdrive.App, child: RenameFilesChild, exit_ms: 
     return false;
 }
 
-fn findRenameControlSocket(
-    allocator: std.mem.Allocator,
-    rt: []const u8,
-    main_sock: []const u8,
-    out: *[512:0]u8,
-) ?[:0]u8 {
+fn findRenameControlSocket(allocator: std.mem.Allocator, rt: []const u8, main_sock: []const u8, out: *[512:0]u8) ?[:0]u8 {
     var dir_buf: [512:0]u8 = undefined;
     const dir_path = std.fmt.bufPrintSentinel(&dir_buf, "{s}/sketerm", .{rt}, 0) catch return null;
     const dir = c.opendir(dir_path.ptr) orelse return null;
@@ -9599,37 +9293,16 @@ fn spawnWebGui(
     gui: *WebGui,
 ) ?[]const u8 {
     _ = app.drainLive(2_000);
-    var known: [32]u32 = undefined;
-    var n_known: usize = 0;
-    for (app.windows.items) |w| {
-        if (w.popup or n_known >= known.len) continue;
-        known[n_known] = w.id;
-        n_known += 1;
-    }
+    const newest = newestWindow(app);
     if (!gui.keep_session) dropWebSession();
-    const pid = c.fork();
-    if (pid < 0) return "forking the browser window failed";
-    if (pid == 0) {
-        platform.dieWithParent();
-        _ = c.setenv("SKETERM_APP_ID", childAppId("e2eweb2").ptr, 1);
-        _ = c.setenv("ADW_DEBUG_COLOR_SCHEME", "prefer-dark", 1);
-        _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
-        _ = c.setenv("GDK_BACKEND", "wayland", 1);
-        _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        _ = c.setenv("SKETERM_WEB_FRAMES", "cpu", 1);
-        _ = c.setenv("GTK_A11Y", "none", 1);
-        _ = c.setenv("SKETERM_WELCOME", "0", 1);
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "web", if (url) |u| u.ptr else null, null };
-        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
-        c._exit(127);
-    }
+    const args = [2][*:0]const u8{ "web", url orelse "" };
+    const pid = startProgram(childAppId("e2eweb2"), wl, args[0..if (url == null) 1 else 2], &.{ .{ "ADW_DEBUG_COLOR_SCHEME", "prefer-dark" }, .{ "SKETERM_WEB_FRAMES", "cpu" }, .{ "SKETERM_WELCOME", "0" } }) orelse return "forking the browser window failed";
     web2_pid = pid;
-    const shown_by = clock.nowMs() + 30_000;
+    const shown_by = clock.nowMs() + patience.wait(30_000);
     gui.win = while (clock.nowMs() < shown_by) {
-        if (hasToplevelOtherThan(app, known[0..n_known])) |id| break id;
+        if (newWindow(app, newest)) |id| break id;
     } else return "the second browser window never appeared";
-    const served_by = clock.nowMs() + 20_000;
+    const served_by = clock.nowMs() + patience.wait(20_000);
     gui.sock = while (clock.nowMs() < served_by) {
         pumpFor(app, 200);
         if (findRenameControlSocket(allocator, rt, sock_path, &gui.sock_buf)) |found| break found;
@@ -9675,13 +9348,7 @@ fn webSessionStage(
 
 /// The login of a KeePassXC goes into the form of a page
 /// (`smoke/weblogin.zig`).
-fn webLoginStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    rt: []const u8,
-    sock_path: [:0]const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn webLoginStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, sock_path: [:0]const u8, wl: [*:0]const u8) ?[]const u8 {
     var doc = HttpDoc{ .body = weblogin_stage.PAGE };
     if (!doc.start()) return "the web-login document server did not start";
     defer doc.stop();
@@ -9731,13 +9398,7 @@ fn stopWebGui() void {
 
 /// The browser's keys (`smoke/webkeys.zig`): in a window of its own, and
 /// on a web tab of the terminal window.
-fn webKeysStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    rt: []const u8,
-    sock_path: [:0]const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn webKeysStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, sock_path: [:0]const u8, wl: [*:0]const u8) ?[]const u8 {
     var doc = HttpDoc{ .body = webkeys_stage.PAGE };
     if (!doc.start()) return "the web-keys document server did not start";
     defer doc.stop();
@@ -9753,11 +9414,7 @@ fn webKeysStage(
     _ = app.waitIdle(300, 5_000);
     const win = mainWin(app).id;
     app.focusWindow(win) catch return "the terminal window could not be activated";
-    var req_buf: [256]u8 = undefined;
-    const open_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"web-open\",\"target\":\"tab\",\"data\":\"{s}\"}}\n", .{url}) catch return "web-keys web-open request";
-    const opened = roundtrip(allocator, sock_path, open_req) orelse return "the terminal window's web-open failed";
-    defer allocator.free(opened);
-    const pane = parseNumAfter(opened, "\"pane\":") orelse return "the terminal window's web-open named no pane";
+    const pane = newPane(allocator, sock_path, .{ .cmd = "web-open", .target = "tab", .data = url }) orelse return "the terminal window's web-open named no pane";
     return webkeys_stage.terminalWindow(allocator, app, win, sock_path, pane);
 }
 
@@ -9914,12 +9571,7 @@ fn respawnRemoteMux(rt: []const u8) bool {
 /// rerouted and the location bar says "via sketerm"), one whose
 /// mountpoint shows different files (stays on the mount), and one
 /// whose host cannot be reached (stays on the mount).
-fn filesMountBypassStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    rt: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn filesMountBypassStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     const ocr = @import("util/ocr.zig");
     if (!ocr.available()) {
         say("files bypass: tesseract unavailable; skipping");
@@ -10018,12 +9670,7 @@ fn waitTitlePart(app: *appdrive.App, win_id: u32, part: []const u8, timeout_ms: 
 /// refused ("view id in use": every re-opened directory asked for view
 /// 0), and a file created afterwards arrives as a live delta, which
 /// proves the fresh subscription is real.
-fn filesReconnectStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    rt: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn filesReconnectStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     const ocr = @import("util/ocr.zig");
     if (!ocr.available()) {
         say("files reconnect: tesseract unavailable; skipping");
@@ -10409,11 +10056,7 @@ fn filesMutationSelectStage(
         body.appendSlice(allocator, "env\x00dump\n") catch return "files select: oom";
         if (!writeFile(nul_path, body.items)) return "files select: nul file create";
         var req_buf: [900]u8 = undefined;
-        const oreq = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"new-editor-tab\",\"data\":\"{s}\"}}\n", .{nul_path}) catch return "fmt";
-        const oresp = roundtrip(allocator, main_sock, oreq) orelse return "files select: new-editor-tab roundtrip";
-        defer allocator.free(oresp);
-        if (!mcpHas(oresp, "\"ok\":true")) return "files select: new-editor-tab not ok";
-        const pane = parseNumAfter(oresp, "\"pane\":") orelse return "files select: editor tab has no pane id";
+        const pane = newPane(allocator, main_sock, .{ .cmd = "new-editor-tab", .data = nul_path }) orelse return "files select: editor tab has no pane id";
         var loaded = false;
         var t: u32 = 0;
         while (t < 60 and !loaded) : (t += 1) {
@@ -10557,12 +10200,7 @@ fn openFilesRow(app: *appdrive.App, child: *const RenameFilesChild, name: []cons
 /// undone by ONE Ctrl+Z), a user action whose conditions and tokens
 /// decide what the menu offers and what runs, Open in Terminal typing
 /// into the pane's shell, and a `#tag` search.
-fn filesFeaturesStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    rt: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn filesFeaturesStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     const ocr = @import("util/ocr.zig");
     if (!ocr.available()) {
         say("files features: tesseract unavailable; skipping");
@@ -10817,12 +10455,7 @@ fn ocrPairCenter(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
 /// A remote tab's Trash is THAT host's trash: Delete on a remote row
 /// lands in the remote daemon's trash (its own data home, not this
 /// machine's), and Go > Trash on the remote tab lists it there.
-fn filesRemoteTrashStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    rt: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn filesRemoteTrashStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     const ocr = @import("util/ocr.zig");
     if (!ocr.available()) {
         say("files remote trash: tesseract unavailable; skipping");
@@ -10888,12 +10521,7 @@ fn fileHas(path: [:0]const u8, want: []const u8) bool {
 /// the other alone; Ctrl+Shift+J then opens the header popover with the
 /// copy's card, whose "Show All Transfers" opens the Transfer Center,
 /// and the center's close button closes it.
-fn filesTransfersStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    rt: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn filesTransfersStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     const ocr = @import("util/ocr.zig");
     if (!ocr.available()) {
         say("files transfers: tesseract unavailable; skipping");
@@ -11109,12 +10737,7 @@ fn executeMirror(allocator: std.mem.Allocator, app: *appdrive.App, cw: u32, know
 /// that lists it -- cancelling leaves the target untouched -- and a
 /// confirmed one goes to the host's trash, not to unlink, while the
 /// source-only file is copied across.
-fn filesCompareSyncStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    rt: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn filesCompareSyncStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     const ocr = @import("util/ocr.zig");
     if (!ocr.available()) {
         say("files compare: tesseract unavailable; skipping");
@@ -11227,12 +10850,7 @@ fn filesCompareSyncStage(
 /// status count over hidden rows, the transfers tooltip on a trash, Keep
 /// Both's naming, the focus after a typed location, the information
 /// panel after Up, and a row dragged onto a folder row.
-fn filesBrowserBugsStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    rt: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn filesBrowserBugsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     const ocr = @import("util/ocr.zig");
     if (!ocr.available()) {
         say("files bugs: tesseract unavailable; skipping");
@@ -11510,12 +11128,7 @@ fn waitFilesInfo(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, reg
 /// Every check is destructive on purpose -- the whole class is "a verb
 /// acted on rows that were not on screen", so the assertion is which
 /// files are still there afterwards.
-fn filesSelectionBugsStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    rt: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn filesSelectionBugsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     const ocr = @import("util/ocr.zig");
     if (!ocr.available()) {
         say("files selection: tesseract unavailable; skipping");
@@ -11651,13 +11264,7 @@ fn filesSelectionBugsStage(
     // Every toplevel that exists BEFORE Properties opens, the
     // harness's own GUI included: "some other window" resolves to it
     // otherwise, and the stage reads a terminal for a dialog.
-    var seen: [32]u32 = undefined;
-    var n_seen: usize = 0;
-    for (app.windows.items) |w| {
-        if (w.popup or n_seen >= seen.len) continue;
-        seen[n_seen] = w.id;
-        n_seen += 1;
-    }
+    const newest = newestWindow(app);
     app.clickEx(child.win, link_row.x, link_row.y, 3, 80, 1) catch return "files selection: right-click on the link failed";
     const link_menu = waitPopup(app, true, 15_000) orelse
         return "files selection: the link's menu never opened";
@@ -11669,7 +11276,7 @@ fn filesSelectionBugsStage(
     const props_win = blk: {
         const deadline = clock.nowMs() + 15_000;
         while (clock.nowMs() < deadline) {
-            if (hasToplevelOtherThan(app, seen[0..n_seen])) |w| break :blk w;
+            if (newWindow(app, newest)) |w| break :blk w;
         }
         viewerShot(allocator, app, child.win, "files-sel-noprops");
         return "files selection: the Properties window never appeared";
@@ -11833,11 +11440,7 @@ fn filesHtmlOpenCheck(
     {
         const web_pane = parseNumAfter(last_list.?, "\"pane\":") orelse
             return "files select: web-list names no pane for the html view";
-        var close_buf: [128]u8 = undefined;
-        const close_req = std.fmt.bufPrint(&close_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{web_pane}) catch return "fmt";
-        const closed = roundtrip(allocator, hsock, close_req) orelse return "files select: close-pane did not reply";
-        defer allocator.free(closed);
-        if (!mcpHas(closed, "\"ok\":true")) return "files select: closing the web pane was refused";
+        if (!told(allocator, hsock, .{ .cmd = "close-pane", .pane = web_pane })) return "files select: closing the web pane was refused";
         pumpFor(app, 1_500);
     }
     if (!closeRenameFilesWithin(app, hchild, 45_000)) return "files select: the html Files window did not close cleanly";
@@ -11963,19 +11566,8 @@ fn inlineRenameLifetimeStage(
     // the SAME socket, so it lands strictly before the close.
     if (!armInlineRename(app, pane_child.win, "p", "abandoned", 0.82, false))
         return "could not arm inline rename before pane close";
-    const refocus = roundtrip(allocator, sock, "{\"cmd\":\"focus\",\"pane\":1}\n") orelse
-        return "inline rename sibling focus did not reply";
-    defer allocator.free(refocus);
-    if (std.mem.indexOf(u8, refocus, "\"ok\":true") == null)
-        return "inline rename sibling focus was rejected";
-    var close_buf: [128]u8 = undefined;
-    const close_req = std.fmt.bufPrint(&close_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{pane_id}) catch
-        return "inline rename close-pane request is too long";
-    const closed = roundtrip(allocator, sock, close_req) orelse
-        return "inline rename close-pane did not reply";
-    defer allocator.free(closed);
-    if (!mcpHas(closed, "\"ok\":true"))
-        return "inline rename close-pane was rejected";
+    if (!told(allocator, sock, .{ .cmd = "focus", .pane = 1 })) return "inline rename sibling focus was rejected";
+    if (!told(allocator, sock, .{ .cmd = "close-pane", .pane = pane_id })) return "inline rename close-pane was rejected";
     pumpFor(app, 800);
     const healthy = roundtrip(allocator, sock, "{\"cmd\":\"list\"}\n") orelse
         return "files process stopped serving after inline rename pane close";
@@ -12029,25 +11621,11 @@ fn quickLookStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const 
         n_known += 1;
     }
 
-    const pid = c.fork();
-    if (pid < 0) return "fork for the files window failed";
-    if (pid == 0) {
-        platform.dieWithParent();
-        // Its own app id (files mode appends its .files suffix), so it
-        // never joins the terminal instance in this session.
-        _ = c.setenv("SKETERM_APP_ID", childAppId("e2eql").ptr, 1);
-        _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
-        _ = c.setenv("GDK_BACKEND", "wayland", 1);
-        _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        _ = c.setenv("GTK_A11Y", "none", 1);
-        // A rig must never meet the first-run tour: it covers the
-        // listing and eats the clicks meant for it (welcome.zig).
-        _ = c.setenv("SKETERM_WELCOME", "0", 1);
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "files", dir.ptr, null };
-        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
-        c._exit(127);
-    }
+    // Its own app id (files mode appends its .files suffix), so it
+    // never joins the terminal instance in this session.
+    // A rig must never meet the first-run tour: it covers the
+    // listing and eats the clicks meant for it (welcome.zig).
+    const pid = startProgram(childAppId("e2eql"), wl, &.{ "files", dir.ptr }, &.{.{ "SKETERM_WELCOME", "0" }}) orelse return "fork for the files window failed";
     qlfiles_pid = pid;
 
     var waited: u32 = 0;
@@ -12107,10 +11685,7 @@ fn quickLookStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const 
     app.pressKey(ql2, "space") catch return "injecting the second closing Space failed";
     if (!waitWindowGone(app, ql2, 15_000)) {
         dumpWindowRoster(app, "quick look: reopened viewer did not close");
-        if (app.screenshotPng(ql2, 1024, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("/tmp/sketerm-e2e-ql2-fail.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, ql2, "zig-out/smoke-e2e-ql2-fail.png");
         return "the reopened quick-look viewer did not close";
     }
 
@@ -12120,12 +11695,7 @@ fn quickLookStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const 
     return null;
 }
 
-fn panelRelayCall(
-    allocator: std.mem.Allocator,
-    conn: *muxclient.Conn,
-    id: u64,
-    request: []const u8,
-) ?[]u8 {
+fn panelRelayCall(allocator: std.mem.Allocator, conn: *muxclient.Conn, id: u64, request: []const u8) ?[]u8 {
     conn.sendPanelRequest(id, request) catch return null;
     const frame = conn.recvExpectFor(&.{.panel_reply}, 45_000) catch return null;
     defer frame.deinit(allocator);
@@ -12227,32 +11797,6 @@ fn guiAnswersWithin(allocator: std.mem.Allocator, sock_path: [:0]const u8, limit
     return std.mem.indexOf(u8, resp, "\"ok\":true") != null;
 }
 
-/// Poll `panel-list` over a relay requester until EVERY needle is present, or
-/// the deadline passes. Registry metadata (a session rename, for one) reaches
-/// the GUI asynchronously, and this file's timings are load-bearing: a fixed
-/// settle sleep is either flaky or needlessly slow, a bounded poll is neither.
-fn waitPanelListMatch(
-    allocator: std.mem.Allocator,
-    conn: *muxclient.Conn,
-    base_id: u64,
-    needles: []const []const u8,
-    timeout_ms: i64,
-) bool {
-    const deadline = clock.nowMs() + patience.wait(timeout_ms);
-    var id = base_id;
-    while (true) : (id += 1) {
-        const list = panelRelayCall(allocator, conn, id, "{\"cmd\":\"panel-list\"}") orelse return false;
-        defer allocator.free(list);
-        var all = true;
-        for (needles) |needle| {
-            if (std.mem.indexOf(u8, list, needle) == null) all = false;
-        }
-        if (all) return true;
-        if (clock.nowMs() >= deadline) return false;
-        _ = c.usleep(100_000);
-    }
-}
-
 fn listedPaneIds(allocator: std.mem.Allocator, gui_sock: [:0]const u8) ?[]u32 {
     const response = roundtrip(allocator, gui_sock, "{\"cmd\":\"list\"}\n") orelse return null;
     defer allocator.free(response);
@@ -12286,12 +11830,7 @@ fn samePaneIds(a: []const u32, b: []const u32) bool {
     return true;
 }
 
-fn paneIsSelectedTab(
-    allocator: std.mem.Allocator,
-    gui_sock: [:0]const u8,
-    tab_id: u32,
-    pane_id: u32,
-) bool {
+fn paneIsSelectedTab(allocator: std.mem.Allocator, gui_sock: [:0]const u8, tab_id: u32, pane_id: u32) bool {
     const response = roundtrip(allocator, gui_sock, "{\"cmd\":\"list\"}\n") orelse return false;
     defer allocator.free(response);
     const PaneInfo = struct { id: u32 = 0 };
@@ -12338,12 +11877,7 @@ fn newPaneId(allocator: std.mem.Allocator, gui_sock: [:0]const u8, before: []con
     }
 }
 
-fn attachDuplicateGuiPane(
-    allocator: std.mem.Allocator,
-    gui_sock: [:0]const u8,
-    mux_sock: []const u8,
-    session: []const u8,
-) ?u32 {
+fn attachDuplicateGuiPane(allocator: std.mem.Allocator, gui_sock: [:0]const u8, mux_sock: []const u8, session: []const u8) ?u32 {
     const before = listedPaneIds(allocator, gui_sock) orelse return null;
     defer allocator.free(before);
     var request_buf: [512]u8 = undefined;
@@ -12403,831 +11937,424 @@ fn closeGuiPaneAndWait(allocator: std.mem.Allocator, gui_sock: [:0]const u8, pan
     return false;
 }
 
+/// Panel requests as an assistant sends them, through a session of the daemon,
+/// and what the stage does to that session meanwhile. Answers live in `arena`.
+const PanelRelay = struct {
+    arena: std.mem.Allocator,
+    mux_sock: []const u8,
+    gui_sock: [:0]const u8,
+    admin: *muxclient.Conn,
+    last_id: u64 = 0x500,
+    why: []const u8 = "the panel relay stage ran out of memory",
+
+    const Reply = struct {
+        json: []const u8,
+
+        fn has(self: Reply, needle: []const u8) bool {
+            return std.mem.indexOf(u8, self.json, needle) != null;
+        }
+
+        fn ok(self: Reply) bool {
+            return self.has("\"ok\":true");
+        }
+
+        fn panel(self: Reply) ?u32 {
+            return parseNumAfter(self.json, "\"panel_id\":");
+        }
+    };
+
+    fn fail(self: *PanelRelay, comptime fmt: []const u8, args: anytype) error{Failed} {
+        self.why = whyf(fmt, args);
+        return error.Failed;
+    }
+
+    fn open(self: *PanelRelay, session: []const u8) !muxclient.Conn {
+        return muxclient.connectPanelRequester(self.arena, self.mux_sock, session, 10_000) catch |err|
+            self.fail("no panel requester on session {s}: {s}", .{ session, @errorName(err) });
+    }
+
+    fn send(self: *PanelRelay, conn: *muxclient.Conn, request: anytype) !u64 {
+        const json = try std.json.Stringify.valueAlloc(self.arena, request, .{});
+        self.last_id += 1;
+        conn.sendPanelRequest(self.last_id, json) catch return self.fail("could not send {s}", .{json});
+        return self.last_id;
+    }
+
+    /// The next reply, which must be the one to request `id`.
+    fn receive(self: *PanelRelay, conn: *muxclient.Conn, id: u64, what: []const u8) !Reply {
+        const frame = conn.recvExpectFor(&.{.panel_reply}, 45_000) catch return self.fail("{s}: no reply", .{what});
+        const envelope = muxwire.decodePanelEnvelope(frame.payload) catch return self.fail("{s}: malformed envelope", .{what});
+        if (envelope.id != id) return self.fail("{s}: overtaken by the reply to another request: {s}", .{ what, envelope.json });
+        return .{ .json = envelope.json };
+    }
+
+    fn ask(self: *PanelRelay, conn: *muxclient.Conn, request: anytype) !Reply {
+        return self.receive(conn, try self.send(conn, request), request.cmd);
+    }
+
+    /// `ask` for what must be done.
+    fn done(self: *PanelRelay, conn: *muxclient.Conn, request: anytype) !Reply {
+        const reply = try self.ask(conn, request);
+        return if (reply.ok()) reply else self.fail("{s} was refused: {s}", .{ request.cmd, reply.json });
+    }
+
+    /// Ask again until the reply has every one of `needles`. One that is ok
+    /// without them ends the wait with `wrong`; all others are the window in
+    /// which a viewer comes or goes.
+    fn becomes(self: *PanelRelay, conn: *muxclient.Conn, request: anytype, needles: []const []const u8, wrong: ?[]const u8) !void {
+        const deadline = clock.nowMs() + patience.wait(10_000);
+        while (true) : (_ = c.usleep(100_000)) {
+            const reply = try self.ask(conn, request);
+            for (needles) |needle| {
+                if (!reply.has(needle)) break;
+            } else return;
+            if (reply.ok()) if (wrong) |what| return self.fail("{s}: {s}", .{ what, reply.json });
+            if (clock.nowMs() >= deadline) return self.fail("{s} never answered with {s}: {s}", .{ request.cmd, needles[needles.len - 1], reply.json });
+        }
+    }
+
+    fn textDocument(self: *PanelRelay, text: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.arena, "{{\"root\":\"t\",\"components\":{{\"t\":{{\"type\":\"text\",\"text\":\"{s}\"}}}}}}", .{text});
+    }
+
+    /// Show a panel of one text. @return its id.
+    fn show(self: *PanelRelay, conn: *muxclient.Conn, name: []const u8, target: []const u8, text: []const u8) !u32 {
+        const reply = try self.done(conn, .{ .cmd = "panel-show", .name = name, .target = target, .document = try self.textDocument(text) });
+        return reply.panel() orelse self.fail("panel-show of {s} named no panel: {s}", .{ name, reply.json });
+    }
+
+    fn close(self: *PanelRelay, conn: *muxclient.Conn, id: u32) !void {
+        _ = try self.done(conn, .{ .cmd = "panel-close", .panel_id = id });
+    }
+
+    fn identity(self: *PanelRelay, reply: Reply, field: []const u8) !muxwire.SessionOriginId {
+        return fixedIdentityField(self.arena, reply.json, field) orelse self.fail("no valid {s} in {s}", .{ field, reply.json });
+    }
+
+    fn admins(self: *PanelRelay, comptime tag: muxwire.FrameType, request: anytype, what: []const u8) !void {
+        self.admin.sendJson(tag, request) catch return self.fail("could not send {s}", .{what});
+        return self.acknowledged(what);
+    }
+
+    fn acknowledged(self: *PanelRelay, what: []const u8) !void {
+        (self.admin.recvExpectFor(&.{.ok}, 10_000) catch return self.fail("{s} was not acknowledged", .{what})).deinit(self.admin.allocator);
+    }
+
+    fn rename(self: *PanelRelay, from: []const u8, to: []const u8) !void {
+        return self.admins(.rename, .{ .name = from, .new_name = to }, "a rename");
+    }
+
+    fn spawn(self: *PanelRelay, session: []const u8, app: bool) !muxwire.SessionOriginId {
+        try self.admins(.spawn, .{
+            .name = session,
+            .argv = [_][]const u8{ "sh", "-c", "while :; do sleep 30; done" },
+            .rows = @as(u16, 24),
+            .cols = @as(u16, 80),
+            .app = app,
+            .ttl_secs = @as(u32, 120),
+        }, session);
+        return sessionOriginId(self.arena, self.mux_sock, session) orelse self.fail("session {s} has no identity", .{session});
+    }
+
+    /// With `origin`, only the session that has it; "" goes by the name alone.
+    fn kill(self: *PanelRelay, session: []const u8, origin: []const u8) !void {
+        self.admin.sendKill(.{ .name = session, .origin_id = origin }) catch return self.fail("could not kill {s}", .{session});
+        return self.acknowledged(session);
+    }
+
+    fn panes(self: *PanelRelay) ![]const u32 {
+        return listedPaneIds(self.arena, self.gui_sock) orelse self.fail("the GUI did not list its panes", .{});
+    }
+
+    /// Attach the GUI to `session` once more. @return the new pane.
+    fn attach(self: *PanelRelay, session: []const u8) !u32 {
+        return attachDuplicateGuiPane(self.arena, self.gui_sock, self.mux_sock, session) orelse self.fail("the GUI did not attach to {s}", .{session});
+    }
+
+    fn closePane(self: *PanelRelay, pane: u32, what: []const u8) !void {
+        if (!closeGuiPaneAndWait(self.arena, self.gui_sock, pane)) return self.fail("closing {s} did not finish", .{what});
+    }
+
+    /// `request` is refused with `needle`, and no pane comes of it.
+    fn opensNothing(self: *PanelRelay, conn: *muxclient.Conn, request: anytype, needle: []const u8, what: []const u8) !void {
+        const before = try self.panes();
+        const reply = try self.ask(conn, request);
+        if (!reply.has(needle)) return self.fail("panel-open-session with {s} was not refused: {s}", .{ what, reply.json });
+        if (!samePaneIds(before, try self.panes())) return self.fail("panel-open-session with {s} opened a pane", .{what});
+    }
+
+    /// One panel through its life. The request forges its session and pane;
+    /// direct GUI IPC is a separate namespace: neither a guessed relay id nor
+    /// an unfiltered list may cross into the mux-origin registry.
+    fn lifetime(self: *PanelRelay, session: []const u8, requester: *muxclient.Conn) !void {
+        const shown = try self.done(requester, .{
+            .cmd = "panel-show",
+            .name = "relay-native",
+            .session = "forged",
+            .pane = @as(u32, std.math.maxInt(u32)),
+            .target = "pane",
+            .document = "{\"title\":\"Relay Native\",\"root\":\"r\",\"components\":{\"r\":{\"type\":\"heading\",\"text\":\"Relayed\",\"level\":1}}}",
+        });
+        const id = shown.panel() orelse return self.fail("the relayed panel-show reply had no panel_id", .{});
+        const epoch = try self.identity(shown, "event_epoch");
+        const named = try std.fmt.allocPrint(self.arena, "\"session\":\"{s}\"", .{session});
+        if (!shown.has(named)) return self.fail("relay dispatch trusted the request's forged session instead of the receiving Terminal", .{});
+
+        const direct_get = roundtrip(self.arena, self.gui_sock, try std.fmt.allocPrint(self.arena, "{{\"cmd\":\"panel-get\",\"panel_id\":{d}}}\n", .{id})) orelse
+            return self.fail("direct panel-get did not answer", .{});
+        if (!(Reply{ .json = direct_get }).has("\"ok\":false")) return self.fail("direct GUI IPC reached a mux-origin panel id", .{});
+        const direct_list = roundtrip(self.arena, self.gui_sock, "{\"cmd\":\"panel-list\"}\n") orelse return self.fail("direct panel-list did not answer", .{});
+        if ((Reply{ .json = direct_list }).has("relay-native")) return self.fail("direct GUI IPC listed a mux-origin panel", .{});
+        const before = try self.panes();
+        const direct_open = roundtrip(self.arena, self.gui_sock, "{\"cmd\":\"panel-open-session\",\"mux_session\":\"forged\",\"mux_origin_id\":\"10000000000000000000000000000001\"}\n") orelse
+            return self.fail("direct panel-open-session did not answer", .{});
+        if (!(Reply{ .json = direct_open }).has("relay-only")) return self.fail("direct GUI socket invocation of panel-open-session was not refused", .{});
+        if (!samePaneIds(before, try self.panes())) return self.fail("direct panel-open-session invocation opened a pane", .{});
+
+        // The panel remains keyed by immutable origin, while list/get metadata
+        // deliberately follows the mutable display name.
+        try self.rename(session, "relay-renamed");
+        try self.becomes(requester, .{ .cmd = "panel-list" }, &.{ "relay-native", "\"session\":\"relay-renamed\"" }, null);
+        try self.rename("relay-renamed", session);
+        try self.becomes(requester, .{ .cmd = "panel-list" }, &.{ "relay-native", named }, null);
+
+        try self.openSession(requester, id, epoch);
+
+        _ = try self.done(requester, .{ .cmd = "panel-patch", .panel_id = id, .patch = "[{\"op\":\"title\",\"value\":\"Relayed 2\"}]" });
+        const events = try self.ask(requester, .{ .cmd = "panel-events-reliable", .panel_id = id, .ack = 0 });
+        if (!std.mem.eql(u8, &try self.identity(events, "event_epoch"), &epoch)) return self.fail("panel patch changed the reliable event epoch", .{});
+        try self.close(requester, id);
+
+        const recreated = try self.done(requester, .{ .cmd = "panel-show", .name = "relay-native", .target = "pane", .document = try self.textDocument("new lifetime") });
+        const new_id = recreated.panel() orelse return self.fail("recreated panel returned no panel id", .{});
+        if (new_id == id) return self.fail("recreated panel reused a destroyed panel id", .{});
+        if (std.mem.eql(u8, &try self.identity(recreated, "event_epoch"), &epoch)) return self.fail("destroyed and recreated panel reused its event epoch", .{});
+        try self.close(requester, new_id);
+    }
+
+    /// panel-open-session has two authority fields plus one bounded
+    /// idempotency token. The source Terminal supplies the daemon/remote
+    /// transport and the destination is always a fresh selected tab; routing
+    /// overrides are rejected before any connection starts.
+    fn openSession(self: *PanelRelay, requester: *muxclient.Conn, office: u32, epoch: muxwire.SessionOriginId) !void {
+        const Open = struct { cmd: []const u8 = "panel-open-session", mux_session: []const u8, mux_origin_id: []const u8, request_token: []const u8 };
+        const real = try self.spawn("panel-open-wrong", false);
+        var wrong = real;
+        wrong[0] = if (wrong[0] == '0') '1' else '0';
+        try self.opensNothing(requester, Open{ .mux_session = "panel-open-wrong", .mux_origin_id = &wrong, .request_token = "wrong-origin" }, "origin identity changed", "a wrong origin");
+        try self.kill("panel-open-wrong", &real);
+
+        const stale = try self.spawn("panel-open-stale", false);
+        try self.kill("panel-open-stale", &stale);
+        const replacement = try self.spawn("panel-open-stale", false);
+        if (std.mem.eql(u8, &stale, &replacement)) return self.fail("same-name panel-open replacement reused its origin identity", .{});
+        try self.opensNothing(requester, Open{ .mux_session = "panel-open-stale", .mux_origin_id = &stale, .request_token = "stale-origin" }, "origin identity changed", "the origin of a killed namesake");
+        try self.kill("panel-open-stale", &replacement);
+
+        const origin = try self.spawn("panel-open-app", true);
+        try self.opensNothing(requester, .{
+            .cmd = "panel-open-session",
+            .mux_session = "panel-open-app",
+            .mux_origin_id = &origin,
+            .request_token = "hostile-override",
+            .host = "attacker",
+            .socket = "/tmp/attacker",
+            .command = "evil",
+            .takeover = true,
+        }, "UnexpectedField", "routing or takeover fields");
+
+        const exact: Open = .{ .mux_session = "panel-open-app", .mux_origin_id = &origin, .request_token = "lost-reply-proof-5113" };
+        const before = try self.panes();
+        const first = try self.send(requester, exact);
+        if (!guiAnswersWithin(self.arena, self.gui_sock, 3_000)) return self.fail("GTK stopped serving while panel-open-session connected and attached", .{});
+        const opened = try self.receive(requester, first, "exact panel-open-session");
+        if (!opened.ok()) return self.fail("exact panel-open-session was refused: {s}", .{opened.json});
+        if (!std.mem.eql(u8, &try self.identity(opened, "origin_id"), &origin)) return self.fail("panel-open-session reply reported a different target origin", .{});
+        const tab = parseNumAfter(opened.json, "\"tab\":") orelse return self.fail("panel-open-session reply had no tab id", .{});
+        const pane = parseNumAfter(opened.json, "\"pane\":") orelse return self.fail("panel-open-session reply had no pane id", .{});
+        if (!paneIsSelectedTab(self.arena, self.gui_sock, tab, pane)) return self.fail("panel-open-session did not force the app target into a selected tab", .{});
+        const after = try self.panes();
+        if (after.len != before.len + 1) return self.fail("exact panel-open-session did not add exactly one pane", .{});
+
+        const reshown = try self.done(requester, .{
+            .cmd = "panel-show",
+            .name = "relay-native",
+            .target = "pane",
+            .document = "{\"title\":\"Relayed 3\",\"root\":\"r\",\"components\":{\"r\":{\"type\":\"heading\",\"text\":\"Relayed again\",\"level\":1}}}",
+        });
+        if (reshown.panel() != office) return self.fail("same-name full panel re-show changed the panel id", .{});
+        if (!std.mem.eql(u8, &try self.identity(reshown, "event_epoch"), &epoch)) return self.fail("same-name full panel re-show changed the event epoch", .{});
+        if (!paneIsSelectedTab(self.arena, self.gui_sock, tab, pane)) return self.fail("same-name panel re-show stole selection from the newly opened session tab", .{});
+
+        // Treat the first reply as lost and retry the exact request token. The
+        // GUI must return the byte-identical completed result without another tab.
+        const retried = try self.ask(requester, exact);
+        if (!std.mem.eql(u8, retried.json, opened.json)) return self.fail("panel-open-session retry did not return the original result: {s}", .{retried.json});
+        if (!samePaneIds(after, try self.panes())) return self.fail("panel-open-session retry opened a duplicate pane", .{});
+        const office_live = try self.done(requester, .{ .cmd = "panel-get", .panel_id = office });
+        _ = try self.identity(office_live, "event_epoch");
+        if (!office_live.has("Relayed")) return self.fail("opening a target destroyed or replaced the source office panel", .{});
+        try self.closePane(pane, "the panel-open target tab");
+        try self.kill("panel-open-app", &origin);
+    }
+
+    /// One relay scope hosts many panels at once across all three targets,
+    /// same-name replacement reuses the panel in place rather than adding
+    /// another, and every one of them closes cleanly.
+    fn many(self: *PanelRelay, requester: *muxclient.Conn) !void {
+        var ids: [12]u32 = undefined;
+        for (&ids, 0..) |*id, i| {
+            const target = if (i == 0) "pane" else if (i % 2 == 0) "tab" else "window";
+            id.* = try self.show(requester, try std.fmt.allocPrint(self.arena, "many-{d}", .{i}), target, "one of many");
+        }
+        if (try self.show(requester, "many-0", "pane", "replacement") != ids[0]) return self.fail("same-name panel replacement did not reuse the live panel", .{});
+        for (ids) |id| try self.close(requester, id);
+    }
+
+    /// Requests of one name are done in the order they were sent, also when
+    /// the older one waits for a worker.
+    fn order(self: *PanelRelay, requester: *muxclient.Conn) !void {
+        // A close behind an older show that has to be hydrated.
+        const id = try self.show(requester, "close-ordered", "pane", "base");
+        const older = try self.send(requester, .{
+            .cmd = "panel-show",
+            .name = "close-ordered",
+            .target = "pane",
+            .document = "{\"root\":\"img\",\"components\":{\"img\":{\"type\":\"image\",\"src\":\"/proc/self/exe\"}}}",
+        });
+        const closing = try self.send(requester, .{ .cmd = "panel-close", .panel_id = id });
+        const hydrated = try self.receive(requester, older, "the hydrated show before the close");
+        if (!hydrated.ok() or hydrated.panel() != id) return self.fail("panel-close overtook the older hydrated show: {s}", .{hydrated.json});
+        if (!(try self.receive(requester, closing, "the close behind a hydrated show")).ok()) return self.fail("queued panel-close failed after the older show", .{});
+        if ((try self.ask(requester, .{ .cmd = "panel-list" })).has("close-ordered")) return self.fail("an older hydrated show recreated its panel after close success", .{});
+
+        // The default target is a fresh tab, and the GUI remains serviceable
+        // while daemon connect/spawn/attach runs on the worker.
+        const before = try self.panes();
+        const tabbed = try self.send(requester, .{ .cmd = "panel-show", .name = "relay-tab", .document = try self.textDocument("async tab") });
+        if (!told(self.arena, self.gui_sock, .{ .cmd = "screen-info", .pane = 1 })) return self.fail("GUI health probe failed during relayed tab setup", .{});
+        const tab = try self.receive(requester, tabbed, "the asynchronous relayed tab");
+        const tab_id = tab.panel() orelse return self.fail("the asynchronous relayed tab returned no panel id: {s}", .{tab.json});
+        const pane = newPaneId(self.arena, self.gui_sock, before, 10_000) orelse return self.fail("the initial relayed tab panel did not open a new pane", .{});
+        const list = roundtrip(self.arena, self.gui_sock, "{\"cmd\":\"list\"}\n") orelse return self.fail("could not inspect selection after the initial relayed tab panel", .{});
+        if (!selectedTabHasPane(list, pane)) return self.fail("the initial relayed tab panel did not select its new tab", .{});
+        try self.close(requester, tab_id);
+
+        // Before tab jobs occupied the origin slot, the newer pane show
+        // replied first and the old worker later overwrote it.
+        const deferred = try self.send(requester, .{ .cmd = "panel-show", .name = "relay-ordered", .target = "tab", .document = try self.textDocument("older deferred") });
+        const newest = try self.send(requester, .{ .cmd = "panel-show", .name = "relay-ordered", .target = "pane", .document = try self.textDocument("newest committed") });
+        const first = try self.receive(requester, deferred, "the older deferred show");
+        const ordered = first.panel() orelse return self.fail("the older ordered panel show returned no panel id: {s}", .{first.json});
+        if ((try self.receive(requester, newest, "the newer show")).panel() != ordered) return self.fail("the queued newer panel show did not replace the older panel deterministically", .{});
+        const live = try self.ask(requester, .{ .cmd = "panel-get", .panel_id = ordered });
+        if (!live.has("newest committed") or live.has("older deferred")) return self.fail("the older deferred show overwrote the newer panel document", .{});
+        try self.close(requester, ordered);
+    }
+
+    /// Destroy a GUI-attached session and immediately reuse its name. The
+    /// recorded origin_id must fence the replacement: it may exist, but it must
+    /// have no GUI presenter and therefore cannot inherit the old pane.
+    fn reusedName(self: *PanelRelay) !void {
+        const session = "relay-reconnect-reuse";
+        _ = try self.spawn(session, false);
+        const pane = try self.attach(session);
+        var old = try self.open(session);
+        defer old.deinit();
+        try self.becomes(&old, .{ .cmd = "panel-list" }, &.{"\"ok\":true"}, null);
+        try self.kill(session, "");
+        _ = try self.spawn(session, false);
+
+        // Positive fence first: the OLD lifetime must be provably gone before
+        // its absence can mean anything. Our requester on that lifetime stops
+        // answering at the same moment the GUI's own connection to it dies,
+        // which is what starts the GUI's reconnect-by-name cycle.
+        const gone = clock.nowMs() + patience.wait(10_000);
+        while (panelRelayCall(self.arena, &old, 1, "{\"cmd\":\"panel-list\"}") != null) : (_ = c.usleep(100_000))
+            if (clock.nowMs() >= gone) return self.fail("the killed reconnect fixture lifetime kept answering panel calls", .{});
+
+        // Refusing adoption produces no event of its own, so this samples an
+        // absence: across several GUI reconnect cycles (the retry backoff
+        // starts at 1s), with a fresh requester every round so that no cached
+        // connection can carry the verdict.
+        const held = clock.nowMs() + 6_000;
+        while (clock.nowMs() < held) : (_ = c.usleep(500_000)) {
+            var replacement = try self.open(session);
+            defer replacement.deinit();
+            const list = try self.ask(&replacement, .{ .cmd = "panel-list" });
+            if (!list.has("no compatible GUI")) return self.fail("GUI Terminal adopted a same-name session replacement with a different origin_id: {s}", .{list.json});
+        }
+
+        // A killed lifetime reaches the GUI one of two ways, and both are
+        // legitimate: an explicit `.gone` frame closes the pane, a bare worker
+        // EOF leaves it in its reconnect cycle. Clean up BY PANE ID: a close
+        // addressed by the stale session NAME used to fall back to the focused
+        // pane and close the GUI's own session.
+        if (!closeGuiPaneIfPresent(self.arena, self.gui_sock, pane)) return self.fail("reconnect fixture pane {d} could not be closed", .{pane});
+        try self.kill(session, "");
+    }
+
+    /// Two GUI attachments of one session in this process share one
+    /// origin_id-keyed panel scope. The oldest receives the first route; after
+    /// it closes, its target:pane face must move to the surviving duplicate
+    /// without changing the pane tree or panel id. Closing the survivor is the
+    /// permanent last-viewer boundary and must remove that shared scope.
+    fn sharedScope(self: *PanelRelay) !void {
+        const session = "relay-duplicate-scope";
+        _ = try self.spawn(session, false);
+        const first = try self.attach(session);
+        const second = try self.attach(session);
+        var requester = try self.open(session);
+        defer requester.deinit();
+        const shared = try self.show(&requester, "duplicate-shared", "pane", "shared session panel");
+        try self.closePane(first, "the oldest duplicate GUI pane");
+        try self.becomes(&requester, .{ .cmd = "panel-get", .panel_id = shared }, &.{"shared session panel"}, "first duplicate teardown did not rehost the shared pane panel");
+        if (!(try self.ask(&requester, .{ .cmd = "panel-list" })).has("\"target\":\"pane\"")) return self.fail("rehosted duplicate panel changed its target shape", .{});
+        try self.closePane(second, "the last duplicate GUI pane");
+        // With the last panel-capable attachment of this session gone, the
+        // next request fails the route pre-delivery.
+        try self.becomes(&requester, .{ .cmd = "panel-list" }, &.{"no_compatible_gui"}, null);
+
+        const departing = try self.attach(session);
+        const list = try self.done(&requester, .{ .cmd = "panel-list" });
+        if (list.has("duplicate-shared")) return self.fail("last-viewer teardown did not remove the shared panel registry", .{});
+
+        // Rehosting must never evict an unrelated panel already mounted on the
+        // only survivor: the panel on the departing viewer closes instead.
+        const occupied = try self.attach(session);
+        const reply = answerTo(self.arena, self.gui_sock, .{ .cmd = "panel-show", .pane = occupied, .name = "occupied-survivor", .target = "pane", .document = try self.textDocument("survivor stays") }) orelse
+            return self.fail("could not occupy the surviving duplicate pane", .{});
+        const stays = parseNumAfter(reply, "\"panel_id\":") orelse return self.fail("occupied-survivor panel show returned no id", .{});
+        const goes = try self.show(&requester, "no-empty-survivor", "pane", "departing panel");
+        try self.closePane(departing, "the occupied-survivor source pane");
+        try self.becomes(&requester, .{ .cmd = "panel-get", .panel_id = goes }, &.{"no such panel"}, "a departing panel displaced the occupied surviving pane");
+        const live = answerTo(self.arena, self.gui_sock, .{ .cmd = "panel-get", .pane = occupied, .panel_id = stays }) orelse "";
+        if (!(Reply{ .json = live }).has("survivor stays")) return self.fail("rehosting evicted the panel on an occupied surviving pane", .{});
+        if (!told(self.arena, self.gui_sock, .{ .cmd = "panel-close", .pane = occupied, .panel_id = stays })) return self.fail("occupied-survivor panel cleanup failed", .{});
+        try self.closePane(occupied, "the occupied duplicate GUI pane");
+        try self.kill(session, "");
+    }
+
+    fn all(self: *PanelRelay, session: []const u8) !void {
+        var requester = try self.open(session);
+        defer requester.deinit();
+        try self.lifetime(session, &requester);
+        try self.many(&requester);
+        try self.order(&requester);
+        try self.reusedName();
+        try self.sharedScope();
+    }
+};
+
 /// Real daemon -> real GUI Terminal -> native panelhost -> correlated daemon
 /// reply, without involving MCP routing.
-fn panelRelayGuiStage(
-    allocator: std.mem.Allocator,
-    mux_sock: []const u8,
-    session: []const u8,
-    gui_sock: [:0]const u8,
-) ?[]const u8 {
-    var requester = muxclient.connectPanelRequester(allocator, mux_sock, session, 10_000) catch
-        return "could not attach a panel-only requester to the GUI's terminal session";
-    defer requester.deinit();
-
-    const shown = panelRelayCall(
-        allocator,
-        &requester,
-        0x501,
-        "{\"cmd\":\"panel-show\",\"name\":\"relay-native\",\"session\":\"forged\"," ++
-            "\"pane\":4294967295,\"target\":\"pane\"," ++
-            "\"document\":\"{\\\"title\\\":\\\"Relay Native\\\",\\\"root\\\":\\\"r\\\"," ++
-            "\\\"components\\\":{\\\"r\\\":{\\\"type\\\":\\\"heading\\\",\\\"text\\\":\\\"Relayed\\\",\\\"level\\\":1}}}\"}",
-    ) orelse return "the GUI did not return the correlated panel-show reply";
-    defer allocator.free(shown);
-    if (!mcpHas(shown, "\"ok\":true"))
-        return "the GUI rejected a valid relayed panel document";
-    const panel_id = parseNumAfter(shown, "\"panel_id\":") orelse
-        return "the relayed panel-show reply had no panel_id";
-    const event_epoch = fixedIdentityField(allocator, shown, "event_epoch") orelse
-        return "the relayed panel-show reply had no valid event_epoch";
-    var session_needle_buf: [96]u8 = undefined;
-    const session_needle = std.fmt.bufPrint(&session_needle_buf, "\"session\":\"{s}\"", .{session}) catch
-        return "the GUI session name was too long";
-    if (std.mem.indexOf(u8, shown, session_needle) == null)
-        return "relay dispatch trusted the request's forged session instead of the receiving Terminal";
-
-    // Direct GUI IPC is a separate namespace: neither a guessed relay id nor
-    // an unfiltered list may cross into the mux-origin registry.
-    var direct_get_buf: [96]u8 = undefined;
-    const direct_get_req = std.fmt.bufPrint(&direct_get_buf, "{{\"cmd\":\"panel-get\",\"panel_id\":{d}}}\n", .{panel_id}) catch
-        return "formatting direct namespace probe failed";
-    const direct_get = roundtrip(allocator, gui_sock, direct_get_req) orelse
-        return "direct namespace panel-get did not answer";
-    defer allocator.free(direct_get);
-    if (std.mem.indexOf(u8, direct_get, "\"ok\":false") == null)
-        return "direct GUI IPC reached a mux-origin panel id";
-    const direct_list = roundtrip(allocator, gui_sock, "{\"cmd\":\"panel-list\"}\n") orelse
-        return "direct namespace panel-list did not answer";
-    defer allocator.free(direct_list);
-    if (std.mem.indexOf(u8, direct_list, "relay-native") != null)
-        return "direct GUI IPC listed a mux-origin panel";
-    const before_direct_open = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes before direct panel-open-session refusal";
-    defer allocator.free(before_direct_open);
-    const direct_open = roundtrip(
-        allocator,
-        gui_sock,
-        "{\"cmd\":\"panel-open-session\",\"mux_session\":\"forged\",\"mux_origin_id\":\"10000000000000000000000000000001\"}\n",
-    ) orelse return "direct panel-open-session refusal did not answer";
-    defer allocator.free(direct_open);
-    if (std.mem.indexOf(u8, direct_open, "relay-only") == null)
-        return "direct GUI socket invocation of panel-open-session was not refused";
-    const after_direct_open = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes after direct panel-open-session refusal";
-    defer allocator.free(after_direct_open);
-    if (!samePaneIds(before_direct_open, after_direct_open))
-        return "direct panel-open-session invocation opened a pane";
-
-    // Rename through the daemon. The panel remains keyed by immutable origin,
-    // while list/get metadata deliberately follows the mutable display name.
-    var admin = muxclient.Conn.connectProbed(allocator, mux_sock) catch
-        return "could not connect for relay rename regression";
+fn panelRelayGuiStage(allocator: std.mem.Allocator, mux_sock: []const u8, session: []const u8, gui_sock: [:0]const u8) ?[]const u8 {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var admin = muxclient.Conn.connectProbed(allocator, mux_sock) catch return "the panel relay stage cannot reach the daemon";
     defer admin.deinit();
-    const renamed_session = "relay-renamed";
-    admin.sendJson(.rename, .{ .name = session, .new_name = renamed_session }) catch
-        return "could not send relay session rename";
-    (admin.recvExpectFor(&.{.ok}, 5_000) catch return "relay session rename was not acknowledged").deinit(allocator);
-    if (!waitPanelListMatch(
-        allocator,
-        &requester,
-        0x5011,
-        &.{ "relay-native", "\"session\":\"relay-renamed\"" },
-        10_000,
-    )) return "session rename orphaned the relay panel or left stale metadata";
-    admin.sendJson(.rename, .{ .name = renamed_session, .new_name = session }) catch
-        return "could not restore relay session name";
-    (admin.recvExpectFor(&.{.ok}, 5_000) catch return "restoring relay session name was not acknowledged").deinit(allocator);
-    if (!waitPanelListMatch(allocator, &requester, 0x5100, &.{ "relay-native", session_needle }, 10_000))
-        return "restoring the relay session name left stale panel metadata";
-
-    // panel-open-session has two authority fields plus one bounded idempotency
-    // token. The
-    // source Terminal supplies the daemon/remote transport and the destination
-    // is always a fresh selected tab; direct sockets and routing overrides are
-    // rejected before any connection starts.
-    const wrong_session = "panel-open-wrong";
-    admin.sendJson(.spawn, .{
-        .name = wrong_session,
-        .argv = [_][]const u8{ "sh", "-c", "sleep 30" },
-        .rows = @as(u16, 24),
-        .cols = @as(u16, 80),
-        .ttl_secs = @as(u32, 120),
-    }) catch return "could not spawn panel-open wrong-origin fixture";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "panel-open wrong-origin spawn was not acknowledged").deinit(allocator);
-    const wrong_real_origin = sessionOriginId(allocator, mux_sock, wrong_session) orelse
-        return "could not read panel-open wrong-origin fixture identity";
-    var wrong_origin = wrong_real_origin;
-    wrong_origin[0] = if (wrong_origin[0] == '0') '1' else '0';
-    const before_wrong = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes before wrong-origin open";
-    defer allocator.free(before_wrong);
-    var open_buf: [512]u8 = undefined;
-    const wrong_request = std.fmt.bufPrint(
-        &open_buf,
-        "{{\"cmd\":\"panel-open-session\",\"mux_session\":\"{s}\",\"mux_origin_id\":\"{s}\",\"request_token\":\"wrong-origin\"}}",
-        .{ wrong_session, &wrong_origin },
-    ) catch return "formatting wrong-origin panel-open-session failed";
-    const wrong_reply = panelRelayCall(allocator, &requester, 0x5110, wrong_request) orelse
-        return "wrong-origin panel-open-session did not reply";
-    defer allocator.free(wrong_reply);
-    if (std.mem.indexOf(u8, wrong_reply, "origin identity changed") == null)
-        return "wrong-origin panel-open-session was not fenced by the daemon";
-    const after_wrong = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes after wrong-origin open";
-    defer allocator.free(after_wrong);
-    if (!samePaneIds(before_wrong, after_wrong))
-        return "wrong-origin panel-open-session opened a pane";
-    admin.sendKill(.{ .name = wrong_session, .origin_id = &wrong_real_origin }) catch
-        return "could not clean up wrong-origin fixture";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "wrong-origin fixture cleanup was not acknowledged").deinit(allocator);
-
-    const stale_session = "panel-open-stale";
-    admin.sendJson(.spawn, .{
-        .name = stale_session,
-        .argv = [_][]const u8{ "sh", "-c", "sleep 30" },
-        .rows = @as(u16, 24),
-        .cols = @as(u16, 80),
-        .ttl_secs = @as(u32, 120),
-    }) catch return "could not spawn panel-open stale-origin fixture";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "panel-open stale-origin spawn was not acknowledged").deinit(allocator);
-    const stale_origin = sessionOriginId(allocator, mux_sock, stale_session) orelse
-        return "could not read panel-open stale fixture identity";
-    admin.sendKill(.{ .name = stale_session, .origin_id = &stale_origin }) catch
-        return "could not kill panel-open stale fixture";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "panel-open stale fixture kill was not acknowledged").deinit(allocator);
-    admin.sendJson(.spawn, .{
-        .name = stale_session,
-        .argv = [_][]const u8{ "sh", "-c", "sleep 30" },
-        .rows = @as(u16, 24),
-        .cols = @as(u16, 80),
-        .ttl_secs = @as(u32, 120),
-    }) catch return "could not spawn panel-open same-name replacement";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "panel-open replacement spawn was not acknowledged").deinit(allocator);
-    const replacement_origin = sessionOriginId(allocator, mux_sock, stale_session) orelse
-        return "could not read panel-open replacement identity";
-    if (std.mem.eql(u8, &stale_origin, &replacement_origin))
-        return "same-name panel-open replacement reused its origin identity";
-    const before_stale = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes before stale-origin open";
-    defer allocator.free(before_stale);
-    const stale_request = std.fmt.bufPrint(
-        &open_buf,
-        "{{\"cmd\":\"panel-open-session\",\"mux_session\":\"{s}\",\"mux_origin_id\":\"{s}\",\"request_token\":\"stale-origin\"}}",
-        .{ stale_session, &stale_origin },
-    ) catch return "formatting stale-origin panel-open-session failed";
-    const stale_reply = panelRelayCall(allocator, &requester, 0x5111, stale_request) orelse
-        return "stale-origin panel-open-session did not reply";
-    defer allocator.free(stale_reply);
-    if (std.mem.indexOf(u8, stale_reply, "origin identity changed") == null)
-        return "stale-origin panel-open-session adopted a same-name replacement";
-    const after_stale = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes after stale-origin open";
-    defer allocator.free(after_stale);
-    if (!samePaneIds(before_stale, after_stale))
-        return "stale-origin panel-open-session opened a pane";
-    admin.sendKill(.{ .name = stale_session, .origin_id = &replacement_origin }) catch
-        return "could not clean up panel-open replacement";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "panel-open replacement cleanup was not acknowledged").deinit(allocator);
-
-    const app_session = "panel-open-app";
-    admin.sendJson(.spawn, .{
-        .name = app_session,
-        .argv = [_][]const u8{ "sh", "-c", "printf 'panel-open-app\\n'; sleep 30" },
-        .rows = @as(u16, 24),
-        .cols = @as(u16, 80),
-        .app = true,
-        .ttl_secs = @as(u32, 120),
-    }) catch return "could not spawn panel-open app fixture";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "panel-open app spawn was not acknowledged").deinit(allocator);
-    const app_origin = sessionOriginId(allocator, mux_sock, app_session) orelse
-        return "could not read panel-open app identity";
-    const before_override = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes before routing-override refusal";
-    defer allocator.free(before_override);
-    const override_request = std.fmt.bufPrint(
-        &open_buf,
-        "{{\"cmd\":\"panel-open-session\",\"mux_session\":\"{s}\",\"mux_origin_id\":\"{s}\",\"request_token\":\"hostile-override\",\"host\":\"attacker\",\"socket\":\"/tmp/attacker\",\"command\":\"evil\",\"takeover\":true}}",
-        .{ app_session, &app_origin },
-    ) catch return "formatting routing-override panel-open-session failed";
-    const override_reply = panelRelayCall(allocator, &requester, 0x5112, override_request) orelse
-        return "routing-override panel-open-session did not reply";
-    defer allocator.free(override_reply);
-    if (std.mem.indexOf(u8, override_reply, "UnexpectedField") == null)
-        return "panel-open-session accepted requester routing or takeover fields";
-    const after_override = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes after routing-override refusal";
-    defer allocator.free(after_override);
-    if (!samePaneIds(before_override, after_override))
-        return "routing-override panel-open-session opened a pane";
-
-    const app_request = std.fmt.bufPrint(
-        &open_buf,
-        "{{\"cmd\":\"panel-open-session\",\"mux_session\":\"{s}\",\"mux_origin_id\":\"{s}\",\"request_token\":\"lost-reply-proof-5113\"}}",
-        .{ app_session, &app_origin },
-    ) catch return "formatting exact panel-open-session failed";
-    const before_exact = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes before exact panel-open-session";
-    defer allocator.free(before_exact);
-    requester.sendPanelRequest(0x5113, app_request) catch
-        return "could not send exact panel-open-session";
-    if (!guiAnswersWithin(allocator, gui_sock, 3_000))
-        return "GTK stopped serving while panel-open-session connected and attached";
-    const app_frame = requester.recvExpectFor(&.{.panel_reply}, 45_000) catch
-        return "exact panel-open-session never replied";
-    defer app_frame.deinit(allocator);
-    const app_envelope = muxwire.decodePanelEnvelope(app_frame.payload) catch
-        return "exact panel-open-session returned a malformed envelope";
-    if (app_envelope.id != 0x5113 or std.mem.indexOf(u8, app_envelope.json, "\"ok\":true") == null)
-        return "exact panel-open-session returned the wrong correlated result";
-    if (fixedIdentityField(allocator, app_envelope.json, "origin_id")) |opened_origin| {
-        if (!std.mem.eql(u8, &opened_origin, &app_origin))
-            return "panel-open-session reply reported a different target origin";
-    } else return "panel-open-session reply had no valid target origin";
-    const opened_tab = parseNumAfter(app_envelope.json, "\"tab\":") orelse
-        return "panel-open-session reply had no tab id";
-    const opened_pane = parseNumAfter(app_envelope.json, "\"pane\":") orelse
-        return "panel-open-session reply had no pane id";
-    if (!paneIsSelectedTab(allocator, gui_sock, opened_tab, opened_pane))
-        return "panel-open-session did not force the app target into a selected tab";
-    const after_first_open = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes after exact panel-open-session";
-    defer allocator.free(after_first_open);
-    if (after_first_open.len != before_exact.len + 1)
-        return "exact panel-open-session did not add exactly one pane";
-
-    const reshown = panelRelayCall(
-        allocator,
-        &requester,
-        0x51131,
-        "{\"cmd\":\"panel-show\",\"name\":\"relay-native\",\"target\":\"pane\"," ++
-            "\"document\":\"{\\\"title\\\":\\\"Relayed 3\\\",\\\"root\\\":\\\"r\\\"," ++
-            "\\\"components\\\":{\\\"r\\\":{\\\"type\\\":\\\"heading\\\",\\\"text\\\":\\\"Relayed again\\\",\\\"level\\\":1}}}\"}",
-    ) orelse return "immediate same-name full panel re-show timed out";
-    defer allocator.free(reshown);
-    if (parseNumAfter(reshown, "\"panel_id\":") != panel_id)
-        return "same-name full panel re-show changed the panel id";
-    const reshown_epoch = fixedIdentityField(allocator, reshown, "event_epoch") orelse
-        return "same-name full panel re-show returned no event_epoch";
-    if (!std.mem.eql(u8, &reshown_epoch, &event_epoch))
-        return "same-name full panel re-show changed the event epoch";
-    if (!paneIsSelectedTab(allocator, gui_sock, opened_tab, opened_pane))
-        return "same-name panel re-show stole selection from the newly opened session tab";
-
-    // Treat the first reply as lost and retry the exact request token. The GUI
-    // must return the byte-identical completed result without another tab.
-    requester.sendPanelRequest(0x5114, app_request) catch
-        return "could not retry the lost panel-open-session reply";
-    const retry_frame = requester.recvExpectFor(&.{.panel_reply}, 10_000) catch
-        return "panel-open-session retry never returned its cached result";
-    defer retry_frame.deinit(allocator);
-    const retry_envelope = muxwire.decodePanelEnvelope(retry_frame.payload) catch
-        return "panel-open-session retry returned a malformed envelope";
-    if (retry_envelope.id != 0x5114 or !std.mem.eql(u8, retry_envelope.json, app_envelope.json))
-        return "panel-open-session retry did not return the original result";
-    const after_retry = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes after panel-open-session retry";
-    defer allocator.free(after_retry);
-    if (!samePaneIds(after_first_open, after_retry))
-        return "panel-open-session retry opened a duplicate pane";
-    var office_get_buf: [128]u8 = undefined;
-    const office_get_req = std.fmt.bufPrint(
-        &office_get_buf,
-        "{{\"cmd\":\"panel-get\",\"panel_id\":{d}}}",
-        .{panel_id},
-    ) catch return "formatting office survival probe failed";
-    const office_live = panelRelayCall(allocator, &requester, 0x5115, office_get_req) orelse
-        return "source office panel did not answer after opening a target";
-    defer allocator.free(office_live);
-    if (std.mem.indexOf(u8, office_live, "Relayed") == null or
-        fixedIdentityField(allocator, office_live, "event_epoch") == null)
-        return "opening a target destroyed or replaced the source office panel";
-    if (!closeGuiPaneAndWait(allocator, gui_sock, opened_pane))
-        return "closing the panel-open target tab did not finish";
-    admin.sendKill(.{ .name = app_session, .origin_id = &app_origin }) catch
-        return "could not clean up panel-open app fixture";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "panel-open app cleanup was not acknowledged").deinit(allocator);
-
-    var patch_buf: [256]u8 = undefined;
-    const patch = std.fmt.bufPrint(
-        &patch_buf,
-        "{{\"cmd\":\"panel-patch\",\"panel_id\":{d},\"patch\":\"[{{\\\"op\\\":\\\"title\\\",\\\"value\\\":\\\"Relayed 2\\\"}}]\"}}",
-        .{panel_id},
-    ) catch return "relay patch request formatting failed";
-    const patched = panelRelayCall(allocator, &requester, 0x502, patch) orelse
-        return "the GUI did not return the correlated panel-patch reply";
-    defer allocator.free(patched);
-    if (!mcpHas(patched, "\"ok\":true"))
-        return "relayed panel-patch failed";
-
-    var events_buf: [160]u8 = undefined;
-    const reliable_req = std.fmt.bufPrint(
-        &events_buf,
-        "{{\"cmd\":\"panel-events-reliable\",\"panel_id\":{d},\"ack\":0}}",
-        .{panel_id},
-    ) catch return "formatting reliable event epoch probe failed";
-    const reliable = panelRelayCall(allocator, &requester, 0x5021, reliable_req) orelse
-        return "reliable event epoch probe timed out";
-    defer allocator.free(reliable);
-    const reliable_epoch = fixedIdentityField(allocator, reliable, "event_epoch") orelse
-        return "reliable panel-events reply had no valid event_epoch";
-    if (!std.mem.eql(u8, &reliable_epoch, &event_epoch))
-        return "panel patch changed the reliable event epoch";
-
-    var close_buf: [96]u8 = undefined;
-    const close = std.fmt.bufPrint(&close_buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d}}}", .{panel_id}) catch
-        return "relay close request formatting failed";
-    const closed = panelRelayCall(allocator, &requester, 0x503, close) orelse
-        return "the GUI did not return the correlated panel-close reply";
-    defer allocator.free(closed);
-    if (!mcpHas(closed, "\"ok\":true"))
-        return "relayed panel-close failed";
-
-    const recreated = panelRelayCall(
-        allocator,
-        &requester,
-        0x5031,
-        "{\"cmd\":\"panel-show\",\"name\":\"relay-native\",\"target\":\"pane\"," ++
-            "\"document\":\"{\\\"root\\\":\\\"r\\\",\\\"components\\\":{\\\"r\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"new lifetime\\\"}}}\"}",
-    ) orelse return "recreating the closed panel timed out";
-    defer allocator.free(recreated);
-    const recreated_id = parseNumAfter(recreated, "\"panel_id\":") orelse
-        return "recreated panel returned no panel id";
-    if (recreated_id == panel_id) return "recreated panel reused a destroyed panel id";
-    const recreated_epoch = fixedIdentityField(allocator, recreated, "event_epoch") orelse
-        return "recreated panel returned no valid event_epoch";
-    if (std.mem.eql(u8, &recreated_epoch, &event_epoch))
-        return "destroyed and recreated panel reused its event epoch";
-    const recreated_close = std.fmt.bufPrint(
-        &close_buf,
-        "{{\"cmd\":\"panel-close\",\"panel_id\":{d}}}",
-        .{recreated_id},
-    ) catch return "formatting recreated panel close failed";
-    const recreated_closed = panelRelayCall(allocator, &requester, 0x5032, recreated_close) orelse
-        return "closing recreated panel timed out";
-    defer allocator.free(recreated_closed);
-    if (std.mem.indexOf(u8, recreated_closed, "\"ok\":true") == null)
-        return "closing recreated panel failed";
-
-    // One relay scope hosts many panels at once across all three targets,
-    // same-name replacement reuses the panel in place rather than adding
-    // another, and every one of them closes cleanly.
-    var many_ids: [12]u32 = undefined;
-    for (&many_ids, 0..) |*id, i| {
-        const target = if (i == 0) "pane" else if (i % 2 == 0) "tab" else "window";
-        var request_buf: [640]u8 = undefined;
-        const request = std.fmt.bufPrint(
-            &request_buf,
-            "{{\"cmd\":\"panel-show\",\"name\":\"many-{d}\",\"target\":\"{s}\"," ++
-                "\"document\":\"{{\\\"root\\\":\\\"t\\\",\\\"components\\\":{{\\\"t\\\":{{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"panel {d}\\\"}}}}}}\"}}",
-            .{ i, target, i },
-        ) catch return "formatting a multi-panel show failed";
-        const response = panelRelayCall(allocator, &requester, 0x800 + i, request) orelse
-            return "multi-panel show timed out";
-        defer allocator.free(response);
-        if (std.mem.indexOf(u8, response, "\"ok\":true") == null)
-            return "one of many concurrent panels in a single relay scope was rejected";
-        id.* = parseNumAfter(response, "\"panel_id\":") orelse
-            return "multi-panel show returned no panel id";
-    }
-    const replaced = panelRelayCall(
-        allocator,
-        &requester,
-        0x821,
-        "{\"cmd\":\"panel-show\",\"name\":\"many-0\",\"target\":\"pane\"," ++
-            "\"document\":\"{\\\"root\\\":\\\"t\\\",\\\"components\\\":{\\\"t\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"replacement\\\"}}}\"}",
-    ) orelse return "same-name replacement timed out";
-    defer allocator.free(replaced);
-    if (std.mem.indexOf(u8, replaced, "\"ok\":true") == null or
-        parseNumAfter(replaced, "\"panel_id\":") != many_ids[0])
-        return "same-name panel replacement did not reuse the live panel";
-
-    for (many_ids, 0..) |id, i| {
-        var close_buf_many: [96]u8 = undefined;
-        const close_many = std.fmt.bufPrint(&close_buf_many, "{{\"cmd\":\"panel-close\",\"panel_id\":{d}}}", .{id}) catch
-            return "formatting multi-panel cleanup failed";
-        const response = panelRelayCall(allocator, &requester, 0x830 + i, close_many) orelse
-            return "multi-panel cleanup timed out";
-        defer allocator.free(response);
-        if (std.mem.indexOf(u8, response, "\"ok\":true") == null)
-            return "multi-panel cleanup failed";
-    }
-
-    const close_order_base = panelRelayCall(
-        allocator,
-        &requester,
-        0x850,
-        "{\"cmd\":\"panel-show\",\"name\":\"close-ordered\",\"target\":\"pane\"," ++
-            "\"document\":\"{\\\"root\\\":\\\"t\\\",\\\"components\\\":{\\\"t\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"base\\\"}}}\"}",
-    ) orelse return "ordered-close base panel timed out";
-    defer allocator.free(close_order_base);
-    const close_order_id = parseNumAfter(close_order_base, "\"panel_id\":") orelse
-        return "ordered-close base panel returned no id";
-    requester.sendPanelRequest(
-        0x851,
-        "{\"cmd\":\"panel-show\",\"name\":\"close-ordered\",\"target\":\"pane\"," ++
-            "\"document\":\"{\\\"root\\\":\\\"img\\\",\\\"components\\\":{\\\"img\\\":{\\\"type\\\":\\\"image\\\",\\\"src\\\":\\\"/proc/self/exe\\\"}}}\"}",
-    ) catch return "could not send older hydrated show before close";
-    var close_order_buf: [96]u8 = undefined;
-    const close_order_req = std.fmt.bufPrint(
-        &close_order_buf,
-        "{{\"cmd\":\"panel-close\",\"panel_id\":{d}}}",
-        .{close_order_id},
-    ) catch return "formatting ordered close failed";
-    requester.sendPanelRequest(0x852, close_order_req) catch
-        return "could not send close behind older hydrated show";
-
-    const close_order_first = requester.recvExpectFor(&.{.panel_reply}, 45_000) catch
-        return "older hydrated show did not resolve before close";
-    defer close_order_first.deinit(allocator);
-    const close_order_first_env = muxwire.decodePanelEnvelope(close_order_first.payload) catch
-        return "older hydrated show returned a malformed reply";
-    if (close_order_first_env.id != 0x851 or
-        std.mem.indexOf(u8, close_order_first_env.json, "\"ok\":true") == null or
-        parseNumAfter(close_order_first_env.json, "\"panel_id\":") != close_order_id)
-        return "panel-close overtook the older hydrated show";
-    const close_order_second = requester.recvExpectFor(&.{.panel_reply}, 45_000) catch
-        return "queued panel-close never resolved";
-    defer close_order_second.deinit(allocator);
-    const close_order_second_env = muxwire.decodePanelEnvelope(close_order_second.payload) catch
-        return "queued panel-close returned a malformed reply";
-    if (close_order_second_env.id != 0x852 or
-        std.mem.indexOf(u8, close_order_second_env.json, "\"ok\":true") == null)
-        return "queued panel-close failed after the older show";
-    const after_ordered_close = panelRelayCall(allocator, &requester, 0x853, "{\"cmd\":\"panel-list\"}") orelse
-        return "panel-list after ordered close timed out";
-    defer allocator.free(after_ordered_close);
-    if (std.mem.indexOf(u8, after_ordered_close, "close-ordered") != null)
-        return "an older hydrated show recreated its panel after close success";
-
-    // The default target is a fresh tab. Send without waiting, then prove the
-    // GUI socket remains serviceable while daemon connect/spawn/attach runs on
-    // the worker; finally consume the correlated reply and close the tab.
-    const before_relay_tab = listedPaneIds(allocator, gui_sock) orelse
-        return "could not list panes before the initial relayed tab panel";
-    defer allocator.free(before_relay_tab);
-    requester.sendPanelRequest(
-        0x504,
-        "{\"cmd\":\"panel-show\",\"name\":\"relay-tab\",\"document\":\"{\\\"root\\\":\\\"t\\\",\\\"components\\\":{\\\"t\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"async tab\\\"}}}\"}",
-    ) catch return "could not send relayed tab panel";
-    const responsive = roundtrip(allocator, gui_sock, "{\"cmd\":\"screen-info\",\"pane\":1}\n") orelse
-        return "GTK stopped serving while the relayed tab transport was prepared";
-    defer allocator.free(responsive);
-    if (std.mem.indexOf(u8, responsive, "\"ok\":true") == null)
-        return "GUI health probe failed during relayed tab setup";
-    const tab_frame = requester.recvExpectFor(&.{.panel_reply}, 45_000) catch
-        return "the asynchronous relayed tab never replied";
-    defer tab_frame.deinit(allocator);
-    const tab_envelope = muxwire.decodePanelEnvelope(tab_frame.payload) catch
-        return "the asynchronous relayed tab returned a malformed envelope";
-    if (tab_envelope.id != 0x504 or std.mem.indexOf(u8, tab_envelope.json, "\"ok\":true") == null)
-        return "the asynchronous relayed tab returned the wrong correlated result";
-    const tab_id = parseNumAfter(tab_envelope.json, "\"panel_id\":") orelse
-        return "the asynchronous relayed tab returned no panel id";
-    const relay_tab_pane = newPaneId(allocator, gui_sock, before_relay_tab, 10_000) orelse
-        return "the initial relayed tab panel did not open a new pane";
-    const relay_tab_list = roundtrip(allocator, gui_sock, "{\"cmd\":\"list\"}\n") orelse
-        return "could not inspect selection after the initial relayed tab panel";
-    defer allocator.free(relay_tab_list);
-    if (!selectedTabHasPane(relay_tab_list, relay_tab_pane))
-        return "the initial relayed tab panel did not select its new tab";
-    var tab_close_buf: [96]u8 = undefined;
-    const tab_close_req = std.fmt.bufPrint(&tab_close_buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d}}}", .{tab_id}) catch
-        return "formatting asynchronous tab close failed";
-    const tab_closed = panelRelayCall(allocator, &requester, 0x505, tab_close_req) orelse
-        return "closing the asynchronous relayed tab timed out";
-    defer allocator.free(tab_closed);
-    if (std.mem.indexOf(u8, tab_closed, "\"ok\":true") == null)
-        return "closing the asynchronous relayed tab failed";
-
-    // A deferred older show and an immediate newer show for the same name must
-    // commit in request order. Before tab jobs occupied the origin slot, the
-    // newer pane show replied first and the old worker later overwrote it.
-    requester.sendPanelRequest(
-        0x506,
-        "{\"cmd\":\"panel-show\",\"name\":\"relay-ordered\",\"target\":\"tab\"," ++
-            "\"document\":\"{\\\"root\\\":\\\"t\\\",\\\"components\\\":{\\\"t\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"older deferred\\\"}}}\"}",
-    ) catch return "could not send the older ordered panel show";
-    requester.sendPanelRequest(
-        0x507,
-        "{\"cmd\":\"panel-show\",\"name\":\"relay-ordered\",\"target\":\"pane\"," ++
-            "\"document\":\"{\\\"root\\\":\\\"t\\\",\\\"components\\\":{\\\"t\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"newest committed\\\"}}}\"}",
-    ) catch return "could not send the newer ordered panel show";
-    const ordered_first = requester.recvExpectFor(&.{.panel_reply}, 45_000) catch
-        return "the older ordered panel show never replied";
-    defer ordered_first.deinit(allocator);
-    const ordered_first_env = muxwire.decodePanelEnvelope(ordered_first.payload) catch
-        return "the older ordered panel show returned a malformed envelope";
-    if (ordered_first_env.id != 0x506 or std.mem.indexOf(u8, ordered_first_env.json, "\"ok\":true") == null)
-        return "a newer panel show committed before the older deferred show";
-    const ordered_id = parseNumAfter(ordered_first_env.json, "\"panel_id\":") orelse
-        return "the older ordered panel show returned no panel id";
-    const ordered_second = requester.recvExpectFor(&.{.panel_reply}, 45_000) catch
-        return "the newer ordered panel show never replied";
-    defer ordered_second.deinit(allocator);
-    const ordered_second_env = muxwire.decodePanelEnvelope(ordered_second.payload) catch
-        return "the newer ordered panel show returned a malformed envelope";
-    if (ordered_second_env.id != 0x507 or std.mem.indexOf(u8, ordered_second_env.json, "\"ok\":true") == null or
-        parseNumAfter(ordered_second_env.json, "\"panel_id\":") != ordered_id)
-        return "the queued newer panel show did not replace the older panel deterministically";
-    var ordered_get_buf: [96]u8 = undefined;
-    const ordered_get_req = std.fmt.bufPrint(&ordered_get_buf, "{{\"cmd\":\"panel-get\",\"panel_id\":{d}}}", .{ordered_id}) catch
-        return "formatting ordered panel-get failed";
-    const ordered_live = panelRelayCall(allocator, &requester, 0x508, ordered_get_req) orelse
-        return "ordered panel-get timed out";
-    defer allocator.free(ordered_live);
-    if (std.mem.indexOf(u8, ordered_live, "newest committed") == null or
-        std.mem.indexOf(u8, ordered_live, "older deferred") != null)
-        return "the older deferred show overwrote the newer panel document";
-    var ordered_close_buf: [96]u8 = undefined;
-    const ordered_close_req = std.fmt.bufPrint(&ordered_close_buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d}}}", .{ordered_id}) catch
-        return "formatting ordered panel close failed";
-    const ordered_closed = panelRelayCall(allocator, &requester, 0x509, ordered_close_req) orelse
-        return "closing the ordered panel timed out";
-    defer allocator.free(ordered_closed);
-    if (std.mem.indexOf(u8, ordered_closed, "\"ok\":true") == null)
-        return "closing the ordered panel failed";
-
-    // Destroy a GUI-attached session and immediately reuse its name. The
-    // recorded origin_id must fence the replacement: it may exist, but it must
-    // have no GUI presenter and therefore cannot inherit the old pane.
-    const reuse_session = "relay-reconnect-reuse";
-    admin.sendJson(.spawn, .{
-        .name = reuse_session,
-        .argv = [_][]const u8{ "sh", "-c", "while :; do sleep 30; done" },
-        .rows = @as(u16, 24),
-        .cols = @as(u16, 80),
-        .ttl_secs = @as(u32, 120),
-    }) catch return "could not spawn reconnect identity fixture";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "reconnect identity fixture spawn was not acknowledged").deinit(allocator);
-    // Attach through the helper that reports the NEW pane id: this stage
-    // later closes that pane while a same-name replacement session exists,
-    // and a close addressed by session name would resolve to whichever
-    // pane the name maps to then.
-    const reuse_pane = attachDuplicateGuiPane(allocator, gui_sock, mux_sock, reuse_session) orelse
-        return "GUI refused the reconnect identity fixture";
-    std.debug.print("smoke-e2e: reconnect fixture attached as pane {d}\n", .{reuse_pane});
-    _ = c.usleep(250_000);
-
-    var old_lifetime = muxclient.connectPanelRequester(allocator, mux_sock, reuse_session, 10_000) catch
-        return "could not attach to the old reconnect fixture lifetime";
-    defer old_lifetime.deinit();
-    const old_ready = panelRelayCall(allocator, &old_lifetime, 0x570, "{\"cmd\":\"panel-list\"}") orelse
-        return "old reconnect fixture had no GUI presenter";
-    defer allocator.free(old_ready);
-    if (std.mem.indexOf(u8, old_ready, "\"ok\":true") == null)
-        return "old reconnect fixture presenter was not ready";
-    admin.sendJson(.kill, .{ .name = reuse_session }) catch return "could not kill old reconnect fixture";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "old reconnect fixture kill was not acknowledged").deinit(allocator);
-    admin.sendJson(.spawn, .{
-        .name = reuse_session,
-        .argv = [_][]const u8{ "sh", "-c", "while :; do sleep 30; done" },
-        .rows = @as(u16, 24),
-        .cols = @as(u16, 80),
-        .ttl_secs = @as(u32, 120),
-    }) catch return "could not spawn same-name reconnect replacement";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "same-name reconnect replacement spawn was not acknowledged").deinit(allocator);
-
-    // Positive fence first: the OLD lifetime must be provably gone before its
-    // absence can mean anything. Our requester on that lifetime stops
-    // answering at the same moment the GUI's own connection to it dies, which
-    // is what starts the GUI's reconnect-by-name cycle.
-    {
-        const gone_deadline = clock.nowMs() + 10_000;
-        var id: u64 = 0x571;
-        while (true) : (id += 1) {
-            const still = panelRelayCall(allocator, &old_lifetime, id, "{\"cmd\":\"panel-list\"}");
-            if (still == null) break;
-            allocator.free(still.?);
-            if (clock.nowMs() >= gone_deadline)
-                return "the killed reconnect fixture lifetime kept answering panel calls";
-            _ = c.usleep(100_000);
-        }
-    }
-
-    // Then hold the refusal across a window several GUI reconnect cycles long
-    // (the retry backoff starts at 1s), re-attaching a fresh requester every
-    // round so no cached connection can carry the verdict, and requiring the
-    // refusal at EVERY sample including the last one. Residual weakness,
-    // stated plainly: refusing adoption produces no daemon- or socket-visible
-    // event of its own (the GUI simply declines to register as a presenter),
-    // so this samples an absence rather than fencing on a positive
-    // transition. The bounded window, not a single sleep, is what makes a
-    // late adoption fail the stage.
-    {
-        const hold_deadline = clock.nowMs() + 6_000;
-        var id: u64 = 0x5720;
-        while (true) : (id += 1) {
-            var replacement = muxclient.connectPanelRequester(allocator, mux_sock, reuse_session, 10_000) catch
-                return "could not inspect same-name reconnect replacement";
-            defer replacement.deinit();
-            const replacement_list = panelRelayCall(allocator, &replacement, id, "{\"cmd\":\"panel-list\"}") orelse
-                return "same-name reconnect replacement panel probe timed out";
-            defer allocator.free(replacement_list);
-            if (std.mem.indexOf(u8, replacement_list, "no compatible GUI") == null)
-                return "GUI Terminal adopted a same-name session replacement with a different origin_id";
-            if (clock.nowMs() >= hold_deadline) break;
-            _ = c.usleep(500_000);
-        }
-    }
-
-    // A killed lifetime reaches the GUI one of two ways, and both are
-    // legitimate: an explicit `.gone` frame fires the pane's exit action
-    // and closes it, while a bare worker EOF leaves the pane in its
-    // reconnect-by-name cycle, where it refuses the different-origin
-    // replacement (asserted above). Clean up whichever remains, BY PANE
-    // ID: a close addressed by the stale session NAME used to fall back
-    // to the focused pane and close the GUI's own session, which the
-    // next stage then failed to find.
-    if (!closeGuiPaneIfPresent(allocator, gui_sock, reuse_pane))
-        return whyf("reconnect fixture pane {d} could not be closed", .{reuse_pane});
-    admin.sendJson(.kill, .{ .name = reuse_session }) catch return "could not clean up reconnect replacement";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "reconnect replacement cleanup was not acknowledged").deinit(allocator);
-
-    // Two GUI attachments of one session in this process share one
-    // origin_id-keyed panel scope. The oldest receives the first route; after
-    // it closes, its target:pane face must move to the surviving duplicate
-    // without changing the pane tree or panel id. Closing the survivor is the
-    // permanent last-viewer boundary and must remove that shared scope.
-    const duplicate_session = "relay-duplicate-scope";
-    admin.sendJson(.spawn, .{
-        .name = duplicate_session,
-        .argv = [_][]const u8{ "sh", "-c", "while :; do sleep 30; done" },
-        .rows = @as(u16, 24),
-        .cols = @as(u16, 80),
-        .ttl_secs = @as(u32, 120),
-    }) catch return "could not spawn duplicate panel-scope fixture";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "duplicate panel-scope spawn was not acknowledged").deinit(allocator);
-    const first_duplicate = attachDuplicateGuiPane(allocator, gui_sock, mux_sock, duplicate_session) orelse
-        return "could not attach the first duplicate GUI pane";
-    const second_duplicate = attachDuplicateGuiPane(allocator, gui_sock, mux_sock, duplicate_session) orelse
-        return "could not attach the second duplicate GUI pane";
-    if (first_duplicate == second_duplicate) return "duplicate GUI attachments reused one pane identity";
-
-    var duplicate_requester = muxclient.connectPanelRequester(allocator, mux_sock, duplicate_session, 10_000) catch
-        return "could not attach the duplicate-scope panel requester";
-    defer duplicate_requester.deinit();
-    const duplicate_shown = panelRelayCall(
-        allocator,
-        &duplicate_requester,
-        0x580,
-        "{\"cmd\":\"panel-show\",\"name\":\"duplicate-shared\",\"target\":\"pane\"," ++
-            "\"document\":\"{\\\"root\\\":\\\"t\\\",\\\"components\\\":{\\\"t\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"shared session panel\\\"}}}\"}",
-    ) orelse return "duplicate-scope panel show timed out";
-    defer allocator.free(duplicate_shown);
-    if (std.mem.indexOf(u8, duplicate_shown, "\"ok\":true") == null)
-        return "duplicate-scope panel show failed";
-    const duplicate_panel_id = parseNumAfter(duplicate_shown, "\"panel_id\":") orelse
-        return "duplicate-scope panel show returned no id";
-
-    if (!closeGuiPaneAndWait(allocator, gui_sock, first_duplicate))
-        return "closing the oldest duplicate GUI pane did not finish";
-    var duplicate_get_buf: [128]u8 = undefined;
-    const duplicate_get_req = std.fmt.bufPrint(
-        &duplicate_get_buf,
-        "{{\"cmd\":\"panel-get\",\"panel_id\":{d}}}",
-        .{duplicate_panel_id},
-    ) catch return "formatting duplicate-scope panel-get failed";
-    var duplicate_rehosted = false;
-    var duplicate_get_try: u64 = 0;
-    while (duplicate_get_try < 100) : (duplicate_get_try += 1) {
-        const duplicate_state = panelRelayCall(
-            allocator,
-            &duplicate_requester,
-            0x581 + duplicate_get_try,
-            duplicate_get_req,
-        ) orelse return "surviving duplicate GUI pane could not read the shared panel";
-        defer allocator.free(duplicate_state);
-        if (std.mem.indexOf(u8, duplicate_state, "shared session panel") != null) {
-            duplicate_rehosted = true;
-            break;
-        }
-        // Teardown/rehost is asynchronous: a probe may land in the window
-        // where the departing attachment's route fails. Any non-ok reply is
-        // a transient; a success without the document is a real regression.
-        if (std.mem.indexOf(u8, duplicate_state, "\"ok\":true") != null)
-            return "first duplicate teardown did not rehost the shared pane panel";
-        _ = c.usleep(100_000);
-    }
-    if (!duplicate_rehosted)
-        return "surviving duplicate presenter did not recover after pane rehost";
-    const duplicate_list = panelRelayCall(allocator, &duplicate_requester, 0x5811, "{\"cmd\":\"panel-list\"}") orelse
-        return "surviving duplicate GUI pane could not list the rehosted panel";
-    defer allocator.free(duplicate_list);
-    if (std.mem.indexOf(u8, duplicate_list, "\"target\":\"pane\"") == null)
-        return "rehosted duplicate panel changed its target shape";
-
-    if (!closeGuiPaneAndWait(allocator, gui_sock, second_duplicate))
-        return "closing the last duplicate GUI pane did not finish";
-    // With the last panel-capable attachment of this session gone, the next
-    // request fails the route pre-delivery as `no_compatible_gui`.
-    var presenter_gone = false;
-    var presenter_try: u64 = 0;
-    while (presenter_try < 100) : (presenter_try += 1) {
-        const presenter_absent = panelRelayCall(
-            allocator,
-            &duplicate_requester,
-            0x582 + presenter_try,
-            "{\"cmd\":\"panel-list\"}",
-        ) orelse return "last duplicate teardown did not resolve presenter absence";
-        defer allocator.free(presenter_absent);
-        if (std.mem.indexOf(u8, presenter_absent, "no_compatible_gui") != null) {
-            presenter_gone = true;
-            break;
-        }
-        _ = c.usleep(100_000);
-    }
-    if (!presenter_gone) return "last duplicate teardown left a compatible presenter attached";
-
-    const replacement_duplicate = attachDuplicateGuiPane(allocator, gui_sock, mux_sock, duplicate_session) orelse
-        return "could not reattach a duplicate GUI pane after last-viewer teardown";
-    const after_last = panelRelayCall(allocator, &duplicate_requester, 0x600, "{\"cmd\":\"panel-list\"}") orelse
-        return "reattached duplicate GUI pane did not answer panel-list";
-    defer allocator.free(after_last);
-    if (std.mem.indexOf(u8, after_last, "\"ok\":true") == null or
-        std.mem.indexOf(u8, after_last, "duplicate-shared") != null)
-        return "last-viewer teardown did not remove the shared panel registry";
-
-    // Rehosting must never evict an unrelated panel already mounted on the
-    // only survivor. In that shape there is no empty pane host: the panel on
-    // the departing viewer closes, while the occupied survivor stays intact.
-    const occupied_duplicate = attachDuplicateGuiPane(allocator, gui_sock, mux_sock, duplicate_session) orelse
-        return "could not attach the occupied duplicate GUI pane";
-    var occupied_show_buf: [640]u8 = undefined;
-    const occupied_show_req = std.fmt.bufPrint(
-        &occupied_show_buf,
-        "{{\"cmd\":\"panel-show\",\"pane\":{d},\"name\":\"occupied-survivor\",\"target\":\"pane\"," ++
-            "\"document\":\"{{\\\"root\\\":\\\"t\\\",\\\"components\\\":{{\\\"t\\\":{{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"survivor stays\\\"}}}}}}\"}}\n",
-        .{occupied_duplicate},
-    ) catch return "formatting occupied-survivor panel show failed";
-    const occupied_shown = roundtrip(allocator, gui_sock, occupied_show_req) orelse
-        return "occupied-survivor panel show timed out";
-    defer allocator.free(occupied_shown);
-    if (std.mem.indexOf(u8, occupied_shown, "\"ok\":true") == null)
-        return "could not occupy the surviving duplicate pane";
-    const occupied_panel_id = parseNumAfter(occupied_shown, "\"panel_id\":") orelse
-        return "occupied-survivor panel show returned no id";
-
-    const no_host_shown = panelRelayCall(
-        allocator,
-        &duplicate_requester,
-        0x601,
-        "{\"cmd\":\"panel-show\",\"name\":\"no-empty-survivor\",\"target\":\"pane\"," ++
-            "\"document\":\"{\\\"root\\\":\\\"t\\\",\\\"components\\\":{\\\"t\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"departing panel\\\"}}}\"}",
-    ) orelse return "occupied-survivor relay panel show timed out";
-    defer allocator.free(no_host_shown);
-    if (std.mem.indexOf(u8, no_host_shown, "\"ok\":true") == null)
-        return "occupied-survivor relay panel show failed";
-    const no_host_panel_id = parseNumAfter(no_host_shown, "\"panel_id\":") orelse
-        return "occupied-survivor relay panel show returned no id";
-
-    if (!closeGuiPaneAndWait(allocator, gui_sock, replacement_duplicate))
-        return "closing the occupied-survivor source pane did not finish";
-    var no_host_get_buf: [128]u8 = undefined;
-    const no_host_get_req = std.fmt.bufPrint(
-        &no_host_get_buf,
-        "{{\"cmd\":\"panel-get\",\"panel_id\":{d}}}",
-        .{no_host_panel_id},
-    ) catch return "formatting occupied-survivor relay panel-get failed";
-    var no_host_removed = false;
-    var no_host_try: u64 = 0;
-    while (no_host_try < 100) : (no_host_try += 1) {
-        const no_host_state = panelRelayCall(
-            allocator,
-            &duplicate_requester,
-            0x602 + no_host_try,
-            no_host_get_req,
-        ) orelse return "occupied-survivor relay panel-get timed out";
-        defer allocator.free(no_host_state);
-        if (std.mem.indexOf(u8, no_host_state, "no such panel") != null) {
-            no_host_removed = true;
-            break;
-        }
-        if (std.mem.indexOf(u8, no_host_state, "\"ok\":true") != null)
-            return "a departing panel displaced the occupied surviving pane";
-        // Any other non-ok reply is a transient from the teardown window.
-        _ = c.usleep(100_000);
-    }
-    if (!no_host_removed)
-        return "occupied-survivor presenter did not recover after source teardown";
-
-    var occupied_get_buf: [160]u8 = undefined;
-    const occupied_get_req = std.fmt.bufPrint(
-        &occupied_get_buf,
-        "{{\"cmd\":\"panel-get\",\"pane\":{d},\"panel_id\":{d}}}\n",
-        .{ occupied_duplicate, occupied_panel_id },
-    ) catch return "formatting occupied-survivor direct panel-get failed";
-    const occupied_live = roundtrip(allocator, gui_sock, occupied_get_req) orelse
-        return "occupied-survivor direct panel-get timed out";
-    defer allocator.free(occupied_live);
-    if (std.mem.indexOf(u8, occupied_live, "survivor stays") == null)
-        return "rehosting evicted the panel on an occupied surviving pane";
-
-    var occupied_close_buf: [160]u8 = undefined;
-    const occupied_close_req = std.fmt.bufPrint(
-        &occupied_close_buf,
-        "{{\"cmd\":\"panel-close\",\"pane\":{d},\"panel_id\":{d}}}\n",
-        .{ occupied_duplicate, occupied_panel_id },
-    ) catch return "formatting occupied-survivor cleanup failed";
-    const occupied_closed = roundtrip(allocator, gui_sock, occupied_close_req) orelse
-        return "occupied-survivor cleanup timed out";
-    defer allocator.free(occupied_closed);
-    if (std.mem.indexOf(u8, occupied_closed, "\"ok\":true") == null)
-        return "occupied-survivor panel cleanup failed";
-    if (!closeGuiPaneAndWait(allocator, gui_sock, occupied_duplicate))
-        return "closing the occupied duplicate GUI pane did not finish";
-    admin.sendJson(.kill, .{ .name = duplicate_session }) catch return "could not clean up duplicate panel-scope fixture";
-    (admin.recvExpectFor(&.{.ok}, 10_000) catch return "duplicate panel-scope cleanup was not acknowledged").deinit(allocator);
+    var relay: PanelRelay = .{ .arena = arena.allocator(), .mux_sock = mux_sock, .gui_sock = gui_sock, .admin = &admin };
+    relay.all(session) catch return relay.why;
     return null;
 }
 
@@ -13333,12 +12460,7 @@ fn typeSettled(app: *appdrive.App, win_id: u32, text: []const u8) bool {
 /// the live tree, and the image_compare's own drag handling actually
 /// moves pixels. Every assertion goes through the SAME control-socket
 /// commands an assistant uses.
-fn panelStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    sock_path: [:0]const u8,
-    rt: []const u8,
-) ?[]const u8 {
+fn panelStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8, rt: []const u8) ?[]const u8 {
     _ = app.drainLive(2_000);
     var known: [16]u32 = undefined;
     var n_known: usize = 0;
@@ -13404,12 +12526,8 @@ fn panelStage(
     var tries: u32 = 0;
     while (tries < 40 * PATIENCE and !got_click) : (tries += 1) {
         pumpFor(app, 150);
-        var ev_buf: [128]u8 = undefined;
-        const ev_req = std.fmt.bufPrint(&ev_buf, "{{\"cmd\":\"panel-events\",\"panel_id\":{d},\"session\":\"e2e-scope\"}}\n", .{panel_id}) catch
-            return "panel-events fmt";
-        const evs = roundtrip(allocator, sock_path, ev_req) orelse return "panel-events roundtrip";
+        const evs = answerTo(allocator, sock_path, .{ .cmd = "panel-events", .panel_id = panel_id, .session = "e2e-scope" }) orelse return "panel-events not ok";
         defer allocator.free(evs);
-        if (std.mem.indexOf(u8, evs, "\"ok\":true") == null) return "panel-events not ok";
         if (std.mem.indexOf(u8, evs, "\"dropped\":") == null) return "panel-events reply has no dropped count";
         if (std.mem.indexOf(u8, evs, "\"component\":\"ok\"") != null and
             std.mem.indexOf(u8, evs, "\"kind\":\"click\"") != null)
@@ -13777,8 +12895,8 @@ fn panelStage(
     const after = app.screenshotPng(term_win, 640, null, 0) catch return "screenshotting after the drag failed";
     defer allocator.free(after.png);
     if (std.mem.eql(u8, before.png, after.png)) {
-        writePng("/tmp/sketerm-e2e-compare-before.png", before.png);
-        writePng("/tmp/sketerm-e2e-compare-after.png", after.png);
+        writePng("zig-out/smoke-e2e-compare-before.png", before.png);
+        writePng("zig-out/smoke-e2e-compare-after.png", after.png);
         _ = c.fprintf(platform.stderr(), "smoke-e2e: compare window %dx%d, dragged %.0f -> %.0f at y=%.0f\n", tw.w, tw.h, @as(f64, @floatFromInt(tw.w)) * 0.5, @as(f64, @floatFromInt(tw.w)) * 0.2, ty);
         return "dragging the image_compare split repainted nothing";
     }
@@ -13846,11 +12964,7 @@ fn panelStage(
     // 8. Close both. The compare panel sat ON pane 1, so closing it
     // must give the pane back to its shell rather than close the tab.
     var close_buf: [128]u8 = undefined;
-    const close_cmp = std.fmt.bufPrint(&close_buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d},\"session\":\"e2e-scope\"}}\n", .{cmp_id}) catch
-        return "panel-close fmt";
-    const closed_cmp = roundtrip(allocator, sock_path, close_cmp) orelse return "panel-close roundtrip";
-    defer allocator.free(closed_cmp);
-    if (std.mem.indexOf(u8, closed_cmp, "\"ok\":true") == null) return "panel-close(compare) not ok";
+    if (!told(allocator, sock_path, .{ .cmd = "panel-close", .panel_id = cmp_id, .session = "e2e-scope" })) return "panel-close(compare) not ok";
 
     const close_req = std.fmt.bufPrint(&close_buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d},\"session\":\"e2e-scope\"}}\n", .{panel_id}) catch
         return "panel-close fmt";
@@ -13871,10 +12985,8 @@ fn panelStage(
     if (!mcpHas(stale, "\"ok\":false")) return "closing a dead panel reported success";
 
     // The pane the compare panel rode on is still a working terminal.
-    const alive = roundtrip(allocator, sock_path, "{\"cmd\":\"screen-info\",\"pane\":1}\n") orelse
-        return "screen-info after panel close roundtrip";
+    const alive = answerTo(allocator, sock_path, .{ .cmd = "screen-info", .pane = 1 }) orelse return "the pane did not survive its panel";
     defer allocator.free(alive);
-    if (std.mem.indexOf(u8, alive, "\"ok\":true") == null) return "the pane did not survive its panel";
 
     // 7b. The DEFAULT target: a tab of its own. Closing that panel
     // must take its tab with it (the pane exists only for the panel),
@@ -13898,12 +13010,7 @@ fn panelStage(
             return "omitting target did not default to a tab";
         if (!waitIdCount(allocator, sock_path, ids_before + 2, true, 10_000))
             return "the tab panel did not add a tab and a pane";
-        var tclose: [128]u8 = undefined;
-        const tclose_req = std.fmt.bufPrint(&tclose, "{{\"cmd\":\"panel-close\",\"panel_id\":{d},\"session\":\"e2e-scope\"}}\n", .{tab_id}) catch
-            return "fmt";
-        const tclosed = roundtrip(allocator, sock_path, tclose_req) orelse return "panel-close(tab) roundtrip";
-        defer allocator.free(tclosed);
-        if (std.mem.indexOf(u8, tclosed, "\"ok\":true") == null) return "panel-close(tab) not ok";
+        if (!told(allocator, sock_path, .{ .cmd = "panel-close", .panel_id = tab_id, .session = "e2e-scope" })) return "panel-close(tab) not ok";
         if (!waitIdCount(allocator, sock_path, ids_before, true, 10_000))
             return "closing a tab panel left its tab behind";
     }
@@ -13913,11 +13020,7 @@ fn panelStage(
     // then prove a new image source is rejected BEFORE document commit while
     // an unrelated title patch remains usable.
     {
-        const opened = roundtrip(allocator, sock_path, "{\"cmd\":\"new-tab\"}\n") orelse
-            return "new-tab(dead panel origin) roundtrip";
-        defer allocator.free(opened);
-        const origin_pane = parseNumAfter(opened, "\"pane\":") orelse
-            return "new-tab(dead panel origin) returned no pane id";
+        const origin_pane = newPane(allocator, sock_path, .{ .cmd = "new-tab" }) orelse return "new-tab(dead panel origin) returned no pane id";
         var req_buf: [1600]u8 = undefined;
         const show_origin = std.fmt.bufPrint(
             &req_buf,
@@ -14701,11 +13804,7 @@ fn mcpMuxPanelStage(
         return "local-origin ui_delete failed";
     }
     pumpFor(app, 500);
-    const alive = roundtrip(allocator, gui_sock, "{\"cmd\":\"screen-info\",\"pane\":1}\n") orelse
-        return "the origin pane stopped answering after ui_close";
-    defer allocator.free(alive);
-    if (std.mem.indexOf(u8, alive, "\"ok\":true") == null)
-        return "ui_close did not restore the origin pane";
+    if (!told(allocator, gui_sock, .{ .cmd = "screen-info", .pane = 1 })) return "ui_close did not restore the origin pane";
     return null;
 }
 
@@ -14719,13 +13818,7 @@ fn mcpMuxPanelStage(
 /// that save/load/close and delete stay distinct operations.
 fn mcpPanelStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8) ?[]const u8 {
     _ = app.drainLive(2_000);
-    var known: [16]u32 = undefined;
-    var n_known: usize = 0;
-    for (app.windows.items) |w| {
-        if (w.popup or n_known >= known.len) continue;
-        known[n_known] = w.id;
-        n_known += 1;
-    }
+    const newest = newestWindow(app);
 
     var m = McpChild.spawn(allocator, sock_path) orelse return "could not spawn `sketerm mcp`";
     defer m.close();
@@ -14754,7 +13847,7 @@ fn mcpPanelStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:
 
     var waited: u32 = 0;
     const win_id = while (waited < 25_000 * PATIENCE) : (waited += 200) {
-        if (hasToplevelOtherThan(app, known[0..n_known])) |id| break id;
+        if (newWindow(app, newest)) |id| break id;
         pumpFor(app, 200);
     } else return "ui_show never mapped a panel window";
     _ = app.waitVisualSettle(win_id, 400, 10_000, 0.002, null);
@@ -14778,10 +13871,7 @@ fn mcpPanelStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:
     const ev = m.recv(30_000) orelse return "ui_wait_event never answered";
     if (mcpHas(ev, "isError")) return "ui_wait_event returned an error";
     if (mcpHas(ev, "\"timed_out\":true")) {
-        if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-mcp-panel-noclick.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-mcp-panel-noclick.png");
         _ = c.fprintf(platform.stderr(), "smoke-e2e: MCP panel window %u is %ux%u, clicked (%.0f,%.0f), reply: %.*s\n", win_id, pw.w, pw.h, click.x, click.y, @as(c_int, @intCast(@min(ev.len, 600))), ev.ptr);
         return "ui_wait_event timed out on a real click (see zig-out/smoke-e2e-mcp-panel-noclick.png)";
     }
@@ -14825,12 +13915,7 @@ fn mcpPanelStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:
         return "ui_save could not persist a panel shown by another process";
     if (savedPanelMatchesLive(allocator, sock_path, "", "foreign", foreign_id)) |why| return why;
     {
-        var fbuf: [128]u8 = undefined;
-        const fclose_req = std.fmt.bufPrint(&fbuf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d},\"session\":\"\"}}\n", .{foreign_id}) catch
-            return "panel-close fmt";
-        const fclosed = roundtrip(allocator, sock_path, fclose_req) orelse return "panel-close(foreign) roundtrip";
-        defer allocator.free(fclosed);
-        if (std.mem.indexOf(u8, fclosed, "\"ok\":true") == null) return "panel-close(foreign) not ok";
+        if (!told(allocator, sock_path, .{ .cmd = "panel-close", .panel_id = foreign_id, .session = "" })) return "panel-close(foreign) not ok";
     }
     const dropped = m.call("ui_delete", "{\"name\":\"foreign\",\"session\":\"\"}", 20_000) orelse
         return "ui_delete(foreign) timed out";
@@ -14875,12 +13960,7 @@ fn mcpPanelStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:
 /// Remote MCP origin -> remote daemon -> fake SSH GUI attachment -> native
 /// panel cache. The logical source resolves only under the remote daemon's
 /// cwd (REMOTE_PANEL_ASSET_DIR), so GTK cannot accidentally pass by opening it.
-fn remotePanelAssetStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    gui_sock: [:0]const u8,
-    rt: []const u8,
-) ?[]const u8 {
+fn remotePanelAssetStage(allocator: std.mem.Allocator, app: *appdrive.App, gui_sock: [:0]const u8, rt: []const u8) ?[]const u8 {
     const session = "remote-panel-assets";
 
     var gui_view_buf: [128]u8 = undefined;
@@ -15038,10 +14118,7 @@ fn remotePanelAssetStage(
     // stage on it reported "the text did not render" about a frame that
     // plainly contained the text. The frame is kept either way.
     if (!viewerWaitOcr(allocator, app, control_win, "Approve remote", 10_000)) {
-        if (app.screenshotPng(control_win, 1024, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("/tmp/sketerm-e2e-remote-control.png", shot.png);
-        } else |_| {}
+        rigwin.savePng(app, control_win, "zig-out/smoke-e2e-remote-control.png");
         say("remote control: OCR could not read the label; the click assertion below is the verdict");
     }
     if (!m.startCall(
@@ -15400,11 +14477,7 @@ fn remotePanelAssetStage(
         return "a patch into a torn-down panel origin reported success";
     if (!mcpHas(after_teardown_patch, "no compatible GUI is attached"))
         return "a patch into a torn-down panel origin failed for the wrong reason";
-    const after_decode_teardown = roundtrip(allocator, gui_sock, "{\"cmd\":\"list\"}\n") orelse
-        return "the GUI stopped serving after origin teardown";
-    defer allocator.free(after_decode_teardown);
-    if (std.mem.indexOf(u8, after_decode_teardown, "\"ok\":true") == null)
-        return "the GUI became unhealthy after origin teardown";
+    if (!told(allocator, gui_sock, .{ .cmd = "list" })) return "the GUI became unhealthy after origin teardown";
 
     owner.sendJson(.kill, .{ .name = session }) catch return "could not send remote panel session cleanup";
     const killed = owner.recvExpectFor(&.{.ok}, 10_000) catch return "remote panel session cleanup was not acknowledged";
@@ -15509,9 +14582,8 @@ fn savedPanelResponseMatches(
 /// Row count of pane 1's grid — the cheapest socket-visible proof that
 /// a config change (font size) actually landed.
 fn paneRows(allocator: std.mem.Allocator, sock_path: [:0]const u8) ?u32 {
-    const resp = roundtrip(allocator, sock_path, "{\"cmd\":\"screen-info\",\"pane\":1}\n") orelse return null;
+    const resp = answerTo(allocator, sock_path, .{ .cmd = "screen-info", .pane = 1 }) orelse return null;
     defer allocator.free(resp);
-    if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return null;
     return parseNumAfter(resp, "\"rows\":");
 }
 
@@ -15565,12 +14637,7 @@ fn pickerListed(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32) b
 /// dispatched is identical either way — `dispatchAction` is the one
 /// path — and the picker itself takes plain key events because it has
 /// no text entry at all.
-fn panelPickerStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    sock_path: [:0]const u8,
-    rt: []const u8,
-) ?[]const u8 {
+fn panelPickerStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8, rt: []const u8) ?[]const u8 {
     const panelstore = @import("ipc/panelstore.zig");
 
     _ = app.drainLive(2_000);
@@ -15586,10 +14653,8 @@ fn panelPickerStage(
     // first and learn that pane's session the way the subsystem itself
     // reports it (a panel-show with no explicit session echoes the
     // session it resolved to).
-    const focused = roundtrip(allocator, sock_path, "{\"cmd\":\"focus\",\"pane\":1}\n") orelse
-        return "focus roundtrip";
+    const focused = answerTo(allocator, sock_path, .{ .cmd = "focus", .pane = 1 }) orelse return "focusing pane 1 failed";
     defer allocator.free(focused);
-    if (std.mem.indexOf(u8, focused, "\"ok\":true") == null) return "focusing pane 1 failed";
 
     const probe = roundtrip(
         allocator,
@@ -15603,12 +14668,7 @@ fn panelPickerStage(
     var daemon_origin_buf: [512]u8 = undefined;
     const daemon_origin = std.fmt.bufPrint(&daemon_origin_buf, "{s}/sketerm/mux.sock", .{rt}) catch
         return "formatting the picker daemon origin failed";
-    var close_buf: [128]u8 = undefined;
-    const close_probe = std.fmt.bufPrint(&close_buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d}}}\n", .{probe_id}) catch
-        return "panel-close fmt";
-    const probe_closed = roundtrip(allocator, sock_path, close_probe) orelse return "panel-close(probe) roundtrip";
-    defer allocator.free(probe_closed);
-    if (std.mem.indexOf(u8, probe_closed, "\"ok\":true") == null) return "panel-close(probe) not ok";
+    if (!told(allocator, sock_path, .{ .cmd = "panel-close", .panel_id = probe_id })) return "panel-close(probe) not ok";
     pumpFor(app, 500);
 
     // Attach that same local lifetime through an explicit `sock:/path` host.
@@ -15833,14 +14893,7 @@ fn panelPickerStage(
 
     // This is the exact GUI command `ui_close` reaches. It must answer only
     // after detaching the face, even though closing the tab remains pending.
-    var ui_close_buf: [128]u8 = undefined;
-    const ui_close_req = std.fmt.bufPrint(&ui_close_buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d},\"session\":\"{s}\"}}\n", .{ saved_panel_id, picker_session }) catch
-        return "formatting ui_close cancellation request failed";
-    const ui_closed = roundtrip(allocator, sock_path, ui_close_req) orelse
-        return "ui_close cancellation roundtrip";
-    defer allocator.free(ui_closed);
-    if (std.mem.indexOf(u8, ui_closed, "\"ok\":true") == null)
-        return "ui_close did not report a detached panel";
+    if (!told(allocator, sock_path, .{ .cmd = "panel-close", .panel_id = saved_panel_id, .session = picker_session })) return "ui_close did not report a detached panel";
     var closed = false;
     tries = 0;
     while (tries < 50 * PATIENCE and !closed) : (tries += 1) {
@@ -15880,14 +14933,7 @@ fn panelPickerStage(
     }
     if (!waitIdCount(allocator, sock_path, ids_before + 2, true, 3_000))
         return "canceling panel tab closure did not leave the shell tab mounted";
-    var panel_screen_buf: [96]u8 = undefined;
-    const panel_screen_req = std.fmt.bufPrint(&panel_screen_buf, "{{\"cmd\":\"screen-info\",\"pane\":{d}}}\n", .{panel_pane}) catch
-        return "formatting canceled panel-tab screen probe failed";
-    const panel_screen = roundtrip(allocator, sock_path, panel_screen_req) orelse
-        return "canceled panel-tab screen probe roundtrip";
-    defer allocator.free(panel_screen);
-    if (std.mem.indexOf(u8, panel_screen, "\"ok\":true") == null)
-        return "canceling panel tab closure left no valid shell pane";
+    if (!told(allocator, sock_path, .{ .cmd = "screen-info", .pane = panel_pane })) return "canceling panel tab closure left no valid shell pane";
 
     // Closing is not deleting: both stored documents are still there.
     const still = panelstore.listScoped(allocator, store_scope) catch return "re-listing the store failed";
@@ -15930,8 +14976,8 @@ fn panelPickerStage(
     // go nowhere until the rows were there.
     app.pressKey(term_win, "Escape") catch return "closing the teardown picker failed";
     if (!changedSince(app, term_win, &picker_up, 10_000, 5, null)) {
-        shotTo(allocator, app, term_win, "/tmp/sketerm-e2e-picker-stuck.png");
-        return "Escape did not close a picker that is still reading (see /tmp/sketerm-e2e-picker-stuck.png)";
+        rigwin.savePng(app, term_win, "zig-out/smoke-e2e-picker-stuck.png");
+        return "Escape did not close a picker that is still reading (see zig-out/smoke-e2e-picker-stuck.png)";
     }
     // Let the worker go on. The pipe is gone before the next picker reads the
     // folder, and before a late worker does.
@@ -15940,11 +14986,7 @@ fn panelPickerStage(
     if (release >= 0) _ = c.close(release);
     var teardown_waited: u32 = 0;
     while (teardown_waited < 1_400) : (teardown_waited += 100) pumpFor(app, 100);
-    const after_teardown = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse
-        return "GUI stopped serving after picker worker teardown";
-    defer allocator.free(after_teardown);
-    if (std.mem.indexOf(u8, after_teardown, "\"ok\":true") == null)
-        return "picker worker handback corrupted GUI state after teardown";
+    if (!told(allocator, sock_path, .{ .cmd = "list" })) return "picker worker handback corrupted GUI state after teardown";
 
     // The cancellation assertion needs `always`; later window-lifecycle stages
     // use the normal policy and must not inherit an unrelated confirmation.
@@ -15990,23 +15032,13 @@ fn panelPickerStage(
                 return "the window-opened saved panel has no id";
             break;
         } else return "panel_open_window never opened the saved panel";
-        var win_close_buf: [128]u8 = undefined;
-        const close_req = std.fmt.bufPrint(&win_close_buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d},\"session\":\"{s}\"}}\n", .{ window_panel, picker_session }) catch
-            return "formatting the window panel close failed";
-        const closed_window = roundtrip(allocator, sock_path, close_req) orelse
-            return "closing the window-opened panel roundtrip";
-        defer allocator.free(closed_window);
-        if (std.mem.indexOf(u8, closed_window, "\"ok\":true") == null)
-            return "closing the window-opened panel failed";
+        if (!told(allocator, sock_path, .{ .cmd = "panel-close", .panel_id = window_panel, .session = picker_session })) return "closing the window-opened panel failed";
         var settle: u32 = 0;
         while (settle < 1_000) : (settle += 100) pumpFor(app, 100);
     }
 
     // The pane the picker was driven from is still a working terminal.
-    const alive = roundtrip(allocator, sock_path, "{\"cmd\":\"screen-info\",\"pane\":1}\n") orelse
-        return "screen-info after the picker stage roundtrip";
-    defer allocator.free(alive);
-    if (std.mem.indexOf(u8, alive, "\"ok\":true") == null) return "the pane did not survive the picker stage";
+    if (!told(allocator, sock_path, .{ .cmd = "screen-info", .pane = 1 })) return "the pane did not survive the picker stage";
     return null;
 }
 
@@ -16029,11 +15061,7 @@ fn panelPickerStage(
 /// because "whoever held the last reference" varies with what the
 /// compositor did in between. A unit test cannot reach any of this: it
 /// needs a real widget lifecycle on a real frame clock.
-fn panePanelLifetimeStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    sock_path: [:0]const u8,
-) ?[]const u8 {
+fn panePanelLifetimeStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8) ?[]const u8 {
     _ = app.drainLive(1_000);
     var term_win: u32 = 0;
     for (app.windows.items) |w| {
@@ -16102,13 +15130,8 @@ fn panePanelLifetimeStage(
             return "pane panel image did not decode before deferred-finalization close";
         }
 
-        var buf: [128]u8 = undefined;
-        const close_req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"panel-close\",\"panel_id\":{d},\"session\":\"e2e-scope\"}}\n", .{id}) catch
-            return "panel-close fmt";
-        const closed = roundtrip(allocator, sock_path, close_req) orelse
-            return "panel-close(pane face) roundtrip";
+        const closed = answerTo(allocator, sock_path, .{ .cmd = "panel-close", .panel_id = id, .session = "e2e-scope" }) orelse return "panel-close(pane face) not ok";
         defer allocator.free(closed);
-        if (!mcpHas(closed, "\"ok\":true")) return "panel-close(pane face) not ok";
 
         // The fuse. Keep the display session pumping and keep asking:
         // a GUI that faulted on the deferred destroy stops answering,
@@ -16117,11 +15140,7 @@ fn panePanelLifetimeStage(
         var waited: u32 = 0;
         while (waited < 3_000) : (waited += 250) {
             pumpFor(app, 250);
-            const alive = roundtrip(allocator, sock_path, "{\"cmd\":\"screen-info\",\"pane\":1}\n") orelse
-                return "the GUI stopped serving after a pane panel was closed";
-            defer allocator.free(alive);
-            if (std.mem.indexOf(u8, alive, "\"ok\":true") == null)
-                return "the GUI went unhealthy after a pane panel was closed";
+            if (!told(allocator, sock_path, .{ .cmd = "screen-info", .pane = 1 })) return "the GUI went unhealthy after a pane panel was closed";
         }
 
         // And the panel really is gone, so the next round mounts a
@@ -16147,12 +15166,7 @@ fn panePanelLifetimeStage(
 /// 200ms would repaint the window under every pixel assertion the
 /// other stages make. It shares the display session — a second viewer
 /// is not needed, the same hub sees both instances' windows.
-fn themeSingletonStage(
-    allocator: std.mem.Allocator,
-    maybe_app: ?*appdrive.App,
-    rt: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
+fn themeSingletonStage(allocator: std.mem.Allocator, maybe_app: ?*appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     const app = maybe_app orelse return null;
 
     var theme_cfg_buf: [512:0]u8 = undefined;
@@ -16176,34 +15190,15 @@ fn themeSingletonStage(
     // the hub, so no pre-fork baseline can be trusted here.
     _ = app.drainLive(500);
 
-    const pid = c.fork();
-    if (pid < 0) return "fork for the theme GUI failed";
-    if (pid == 0) {
-        platform.dieWithParent();
-        _ = c.setenv("SKETERM_APP_ID", "dev.sker.sketerm.e2e.theme", 1);
-        _ = c.setenv("WAYLAND_DISPLAY", wl, 1);
-        _ = c.setenv("GDK_BACKEND", "wayland", 1);
-        _ = unsetEnv("DISPLAY");
-        _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-        _ = c.setenv("GTK_A11Y", "none", 1);
-        _ = c.setenv("SKETERM_VERIFY_TREE", "1", 1);
-        // Every custom strip keeps real effect/warning sources pending and
-        // aborts unless its Window severs all raw callbacks before freeing it.
-        _ = c.setenv("SKETERM_VERIFY_TABBAR_TEARDOWN", "1", 1);
-        _ = c.setenv("XDG_CONFIG_HOME", theme_cfg.ptr, 1);
-        // The hook this stage exists for: nothing outside the process
-        // can emit notify::dark (libadwaita takes the system preference
-        // from the desktop portal only).
-        _ = c.setenv("SKETERM_THEME_FLIP_MS", "200", 1);
-        // The AI-badge watcher's roster tick, every 100ms instead of 3s,
-        // so ticks land between a closed window's destroy and its
-        // deferred free (which a pending page detach delays); one that
-        // walks a window past beginDestroy aborts.
-        _ = c.setenv("SKETERM_ASSISTANTS_TICK_MS", "100", 1);
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "--no-save", null };
-        _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
-        c._exit(127);
-    }
+    // Every custom strip keeps real effect/warning sources pending and
+    // aborts unless its Window severs all raw callbacks before freeing it.
+    // The hook this stage exists for: nothing outside the process
+    // can emit notify::dark (libadwaita takes the system preference
+    // from the desktop portal only).
+    // The AI-badge watcher's roster tick, every 100ms instead of 3s, // so ticks land between a closed window's destroy and its
+    // deferred free (which a pending page detach delays); one that
+    // walks a window past beginDestroy aborts.
+    const pid = startProgram("dev.sker.sketerm.e2e.theme", wl, &.{"--no-save"}, &.{ .{ "SKETERM_VERIFY_TREE", "1" }, .{ "SKETERM_VERIFY_TABBAR_TEARDOWN", "1" }, .{ "XDG_CONFIG_HOME", theme_cfg.ptr }, .{ "SKETERM_THEME_FLIP_MS", "200" }, .{ "SKETERM_ASSISTANTS_TICK_MS", "100" } }) orelse return "fork for the theme GUI failed";
     theme_pid = pid;
     defer themeTeardown();
 
@@ -16245,19 +15240,12 @@ fn themeSingletonStage(
     // one pane means the confirm-close policy lets the window go
     // without putting a dialog up. A tab created over IPC is not
     // necessarily the selected one, hence the explicit focus.
-    const opened = roundtrip(allocator, sock, "{\"cmd\":\"new-tab\"}\n") orelse
-        return "new-tab(for detach) roundtrip";
+    const opened = answerTo(allocator, sock, .{ .cmd = "new-tab" }) orelse return "new-tab(for detach) not ok";
     defer allocator.free(opened);
-    if (!mcpHas(opened, "\"ok\":true")) return "new-tab(for detach) not ok";
     const pane = parseNumAfter(opened, "\"pane\":") orelse
         return "new-tab(for detach) reply has no pane id";
 
-    var buf: [128]u8 = undefined;
-    const focus_req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{pane}) catch
-        return "focus fmt";
-    const focused = roundtrip(allocator, sock, focus_req) orelse return "focus roundtrip";
-    defer allocator.free(focused);
-    if (std.mem.indexOf(u8, focused, "\"ok\":true") == null) return "focus not ok";
+    if (!told(allocator, sock, .{ .cmd = "focus", .pane = pane })) return "focus not ok";
 
     const detached = roundtrip(allocator, sock, "{\"cmd\":\"action\",\"data\":\"detach_tab\"}\n") orelse
         return "detach_tab roundtrip";
@@ -16426,21 +15414,10 @@ fn themeSingletonStage(
     // GLib main loop, so the toggle is applied before the detach that
     // follows. Detaching the secondary's only tab destroys its
     // now-empty source while Preferences is still open.
-    var toggle_buf: [128]u8 = undefined;
-    const toggle_req = std.fmt.bufPrint(&toggle_buf, "{{\"cmd\":\"action\",\"pane\":{d},\"data\":\"toggle_tab_sidebar\"}}\n", .{pane}) catch
-        return "sidebar toggle request fmt";
-    const toggled = roundtrip(allocator, sock, toggle_req) orelse
-        return "toggling the secondary sidebar over IPC failed";
-    defer allocator.free(toggled);
-    if (std.mem.indexOf(u8, toggled, "\"ok\":true") == null) return "toggling the secondary sidebar over IPC was not ok";
+    if (!told(allocator, sock, .{ .cmd = "action", .pane = pane, .data = "toggle_tab_sidebar" })) return "toggling the secondary sidebar over IPC was not ok";
     if (!waitSidebarVisible(app, secondary, false, 6_000))
         return "the IPC sidebar toggle did not hide the secondary's sidebar";
-    var detach_again_buf: [128]u8 = undefined;
-    const detach_again = std.fmt.bufPrint(&detach_again_buf, "{{\"cmd\":\"action\",\"pane\":{d},\"data\":\"detach_tab\"}}\n", .{pane}) catch
-        return "second detach request fmt";
-    const moved = roundtrip(allocator, sock, detach_again) orelse return "detaching from the secondary failed";
-    defer allocator.free(moved);
-    if (std.mem.indexOf(u8, moved, "\"ok\":true") == null) return "detaching from the secondary was not ok";
+    if (!told(allocator, sock, .{ .cmd = "action", .pane = pane, .data = "detach_tab" })) return "detaching from the secondary was not ok";
     // Wall clock, as in `waitPopup`: a pump-counted budget ran out while
     // the teardown was still queued behind the main window's frames.
     const gone_deadline = clock.nowMs() + 20_000;
@@ -16582,13 +15559,7 @@ fn panelColorPixels(rgba: []const u8, want: [3]u8) usize {
     return hits;
 }
 
-fn waitForPanelColor(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    win_id: u32,
-    want: [3]u8,
-    timeout_ms: u32,
-) bool {
+fn waitForPanelColor(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, want: [3]u8, timeout_ms: u32) bool {
     var waited: u32 = 0;
     while (waited < patience.wait(timeout_ms)) : (waited += 200) {
         pumpFor(app, 200);
@@ -16599,12 +15570,7 @@ fn waitForPanelColor(
     return false;
 }
 
-fn waitForPanelColorAny(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    want: [3]u8,
-    timeout_ms: u32,
-) bool {
+fn waitForPanelColorAny(allocator: std.mem.Allocator, app: *appdrive.App, want: [3]u8, timeout_ms: u32) bool {
     var waited: u32 = 0;
     while (waited < patience.wait(timeout_ms)) : (waited += 200) {
         pumpFor(app, 200);
@@ -17106,13 +16072,7 @@ fn gridSize(allocator: std.mem.Allocator, sock: [:0]const u8) ?u32 {
 }
 
 /// Poll a pane's text until `needle` is NOT in it.
-fn waitPaneTextAbsent(
-    allocator: std.mem.Allocator,
-    sock: [:0]const u8,
-    pane: u32,
-    needle: []const u8,
-    ms: u32,
-) bool {
+fn waitPaneTextAbsent(allocator: std.mem.Allocator, sock: [:0]const u8, pane: u32, needle: []const u8, ms: u32) bool {
     var waited: u32 = 0;
     while (waited < patience.wait(ms)) : (waited += 200) {
         var buf: [128]u8 = undefined;
@@ -17127,13 +16087,7 @@ fn waitPaneTextAbsent(
 }
 
 /// Poll a pane's text until `needle` appears at least `want` times.
-fn waitMarkerCount(
-    allocator: std.mem.Allocator,
-    sock: [:0]const u8,
-    needle: []const u8,
-    want: usize,
-    ms: u32,
-) bool {
+fn waitMarkerCount(allocator: std.mem.Allocator, sock: [:0]const u8, needle: []const u8, want: usize, ms: u32) bool {
     var waited: u32 = 0;
     while (waited < patience.wait(ms)) : (waited += 200) {
         if (roundtrip(allocator, sock, "{\"cmd\":\"get-text\",\"pane\":1}\n")) |resp| {
@@ -17169,9 +16123,8 @@ fn waitIdCount(allocator: std.mem.Allocator, sock_path: [:0]const u8, want: usiz
 /// pane count returning to baseline with the GUI still answering is
 /// the assertion.
 fn exitActionStage(allocator: std.mem.Allocator, sock_path: [:0]const u8) ?[]const u8 {
-    const before = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse return "exit-action: list roundtrip";
+    const before = answerTo(allocator, sock_path, .{ .cmd = "list" }) orelse return "exit-action: list not ok";
     defer allocator.free(before);
-    if (std.mem.indexOf(u8, before, "\"ok\":true") == null) return "exit-action: list not ok";
     const ids_before = std.mem.count(u8, before, "\"id\":");
 
     const split = roundtrip(allocator, sock_path, "{\"cmd\":\"split\",\"pane\":1,\"direction\":\"h\"}\n") orelse return "exit-action: split roundtrip";
@@ -17228,7 +16181,7 @@ fn editorPaneCloseStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
     const pane = parseNumAfter(opened, "\"pane\":") orelse return "pane close: new-editor-tab returned no pane";
     if (!waitEditorLoaded(allocator, sock_path, pane)) return "pane close: the new file never finished loading";
 
-    if (!paneCmdOk(allocator, sock_path, "split", pane, "\"direction\":\"h\"")) return "pane close: split failed";
+    if (!told(allocator, sock_path, .{ .cmd = "split", .pane = pane, .direction = "h" })) return "pane close: split failed";
     var shell: @TypeOf(otherPaneInSelectedTab("", pane)) = 0;
     const split_by = clock.nowMs() + 5_000 * PATIENCE;
     while (shell == 0 and clock.nowMs() < split_by) {
@@ -17239,14 +16192,14 @@ fn editorPaneCloseStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
     }
     if (shell == 0) return "pane close: the split's new pane is not in the selected tab";
 
-    if (!paneCmdOk(allocator, sock_path, "send-text", pane, "\"data\":\"kept words\"")) return "pane close: typing failed";
+    if (!told(allocator, sock_path, .{ .cmd = "send-text", .pane = pane, .data = "kept words" })) return "pane close: typing failed";
     if (closeAsks(allocator, app, sock_path, pane)) |why| return why;
     if (!dialogKeys(app, &.{"escape"})) return "pane close: Escape did not dismiss the question";
     if (waitPaneGone(allocator, sock_path, pane, 0)) return "pane close: Cancel closed the pane";
-    if (!paneCmdOk(allocator, sock_path, "send-keys", pane, "\"data\":\"ctrl+s\"")) return "pane close: save failed";
+    if (!told(allocator, sock_path, .{ .cmd = "send-keys", .pane = pane, .data = "ctrl+s" })) return "pane close: save failed";
     if (!waitFileIs(app, path, "kept words")) return "pane close: the text did not survive a cancelled close";
 
-    if (!paneCmdOk(allocator, sock_path, "send-text", pane, "\"data\":\"lost words\"")) return "pane close: retyping failed";
+    if (!told(allocator, sock_path, .{ .cmd = "send-text", .pane = pane, .data = "lost words" })) return "pane close: retyping failed";
     if (closeAsks(allocator, app, sock_path, pane)) |why| return why;
     if (!dialogKeys(app, &.{ "shift+tab", "return" })) return "pane close: the question ignored Shift+Tab and Return";
     if (!waitPaneGone(allocator, sock_path, pane, 5_000)) return "pane close: Discard and Close left the pane open";
@@ -17289,20 +16242,12 @@ fn dialogKeys(app: *appdrive.App, keys: []const []const u8) bool {
     if (changedSince(app, win, &ref, 15_000, 3, null)) return true;
     if (app.screenshotPng(win, 0, null, 0)) |shot| {
         defer app.allocator.free(shot.png);
-        writePng("/tmp/sketerm-e2e-pane-close-fail.png", shot.png);
+        writePng("zig-out/smoke-e2e-pane-close-fail.png", shot.png);
     } else |_| {}
     return false;
 }
 
 /// `cmd` on `pane` with one more JSON member, answered ok.
-fn paneCmdOk(allocator: std.mem.Allocator, sock_path: [:0]const u8, cmd: []const u8, pane: u32, member: []const u8) bool {
-    var buf: [256]u8 = undefined;
-    const req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"{s}\",\"pane\":{d},{s}}}\n", .{ cmd, pane, member }) catch return false;
-    const resp = roundtrip(allocator, sock_path, req) orelse return false;
-    defer allocator.free(resp);
-    return std.mem.indexOf(u8, resp, "\"ok\":true") != null;
-}
-
 /// A new file has to load as well before the editor takes text.
 fn waitEditorLoaded(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u32) bool {
     var buf: [96]u8 = undefined;
@@ -17406,397 +16351,161 @@ fn editorAtlasHealthy(stats: EditorAtlasStats) bool {
         stats.live == 1 and stats.realized and stats.texture_valid;
 }
 
-fn waitEditorAtlasExact(
+/// The atlas of one editor, and what was counted when it was last as it should be.
+const AtlasWatch = struct {
     allocator: std.mem.Allocator,
     app: *appdrive.App,
-    sock_path: [:0]const u8,
+    sock: [:0]const u8,
     pane: u32,
-    created: u64,
-    deleted: u64,
-    config_syncs: u64,
-    layout_rebuilds: u64,
-    font_size: u16,
-) ?EditorAtlasStats {
-    var waited: u32 = 0;
-    while (waited < 15_000 * PATIENCE) : (waited += 100) {
-        pumpFor(app, 100);
-        const stats = editorAtlasStats(allocator, sock_path, pane) orelse continue;
-        if (stats.created == created and stats.deleted == deleted and
-            stats.config_syncs == config_syncs and stats.layout_rebuilds == layout_rebuilds and
-            stats.font_size == font_size and editorAtlasHealthy(stats)) return stats;
-    }
-    return null;
-}
+    now: EditorAtlasStats = .{},
 
-fn waitEditorAtlasRecreated(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    sock_path: [:0]const u8,
-    pane: u32,
-    before: EditorAtlasStats,
-) ?EditorAtlasStats {
-    var waited: u32 = 0;
-    while (waited < 15_000 * PATIENCE) : (waited += 100) {
-        pumpFor(app, 100);
-        const stats = editorAtlasStats(allocator, sock_path, pane) orelse continue;
-        if (stats.created > before.created and stats.deleted >= before.deleted and
-            stats.created - before.created == stats.deleted - before.deleted and
-            stats.font_size == before.font_size and editorAtlasHealthy(stats)) return stats;
+    /// What was made since then; every new texture retires the one before it.
+    const Made = struct { textures: u64 = 1, layouts: u64 = 1, syncs: u64 = 1, size: u16 };
+
+    fn becomes(self: *AtlasWatch, made: Made) bool {
+        const Exactly = struct {
+            fn is(was: EditorAtlasStats, stats: EditorAtlasStats, want: Made) bool {
+                return stats.created == was.created + want.textures and stats.deleted == was.deleted + want.textures and
+                    stats.config_syncs == was.config_syncs + want.syncs and
+                    stats.layout_rebuilds == was.layout_rebuilds + want.layouts and stats.font_size == want.size;
+            }
+        };
+        return self.wait(made, Exactly.is);
     }
-    return null;
-}
+
+    /// The area got a new GL context: every texture of the old one is gone.
+    fn isRecreated(self: *AtlasWatch) bool {
+        const Balanced = struct {
+            fn is(was: EditorAtlasStats, stats: EditorAtlasStats, _: void) bool {
+                return stats.created > was.created and stats.deleted >= was.deleted and
+                    stats.created - was.created == stats.deleted - was.deleted and stats.font_size == was.font_size;
+            }
+        };
+        return self.wait({}, Balanced.is);
+    }
+
+    fn starts(self: *AtlasWatch) bool {
+        const Any = struct {
+            fn is(_: EditorAtlasStats, _: EditorAtlasStats, _: void) bool {
+                return true;
+            }
+        };
+        return self.wait({}, Any.is);
+    }
+
+    fn wait(self: *AtlasWatch, ctx: anytype, is: *const fn (EditorAtlasStats, EditorAtlasStats, @TypeOf(ctx)) bool) bool {
+        const deadline = clock.nowMs() + patience.wait(15_000);
+        while (clock.nowMs() < deadline) {
+            pumpFor(self.app, 100);
+            const stats = editorAtlasStats(self.allocator, self.sock, self.pane) orelse continue;
+            if (!editorAtlasHealthy(stats) or !is(self.now, stats, ctx)) continue;
+            self.now = stats;
+            return true;
+        }
+        std.debug.print("smoke-e2e: the editor atlas was {any} and is {any}\n", .{ self.now, editorAtlasStats(self.allocator, self.sock, self.pane) });
+        return false;
+    }
+};
 
 /// Exercise the real EditorView atlas replacement and widget GL lifecycle.
-fn editorAtlasLifecycleStage(
-    allocator: std.mem.Allocator,
-    app: *appdrive.App,
-    sock_path: [:0]const u8,
-    rt: []const u8,
-    pane: u32,
-) ?[]const u8 {
-    var stats = blk: {
-        var waited: u32 = 0;
-        while (waited < 15_000 * PATIENCE) : (waited += 100) {
-            pumpFor(app, 100);
-            const current = editorAtlasStats(allocator, sock_path, pane) orelse continue;
-            if (editorAtlasHealthy(current)) break :blk current;
-        }
-        return "the editor did not start with exactly one valid atlas texture";
-    };
-    const configured_size = stats.font_size;
+fn editorAtlasLifecycleStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8, rt: []const u8, pane: u32) ?[]const u8 {
+    var atlas: AtlasWatch = .{ .allocator = allocator, .app = app, .sock = sock, .pane = pane };
+    if (!atlas.starts()) return "the editor did not start with exactly one valid atlas texture";
+    const configured_size = atlas.now.font_size;
 
     // Real user zoom actions: each replacement creates one texture and
     // deletes its predecessor while the editor area's context is current.
-    var zoom_round: u32 = 0;
-    while (zoom_round < 3) : (zoom_round += 1) {
-        const next_size = stats.font_size + 1;
+    for (0..3) |_| {
         app.pressKey(null, "ctrl+=") catch return "injecting editor font zoom failed";
-        stats = waitEditorAtlasExact(
-            allocator,
-            app,
-            sock_path,
-            pane,
-            stats.created + 1,
-            stats.deleted + 1,
-            stats.config_syncs,
-            stats.layout_rebuilds + 1,
-            next_size,
-        ) orelse return "an editor zoom did not create one texture and delete one texture";
+        if (!atlas.becomes(.{ .syncs = 0, .size = atlas.now.font_size + 1 })) return "an editor zoom did not create one texture and delete one texture";
     }
 
     // Fail after replacement CPU state exists but before the active atlas
     // is retired. The old texture must remain valid and the counters must
     // not move; the following ordinary zoom proves the view recovers.
-    var req_buf: [128]u8 = undefined;
-    const fail_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"editor-atlas-fail-next\",\"pane\":{d}}}\n", .{pane}) catch
-        return "formatting the editor atlas failure request failed";
-    const armed = roundtrip(allocator, sock_path, fail_req) orelse
-        return "arming the editor atlas rebuild failure failed";
-    defer allocator.free(armed);
-    if (std.mem.indexOf(u8, armed, "\"ok\":true") == null)
-        return "the editor atlas rebuild failure hook was refused";
-    const failed_size = stats.font_size + 1;
+    if (!told(allocator, sock, .{ .cmd = "editor-atlas-fail-next", .pane = pane })) return "the editor atlas rebuild failure hook was refused";
     app.pressKey(null, "ctrl+=") catch return "injecting the failing editor font zoom failed";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created,
-        stats.deleted,
-        stats.config_syncs,
-        stats.layout_rebuilds,
-        failed_size,
-    ) orelse return "a failed editor rebuild deleted or replaced the active atlas texture";
-
-    const recovered_size = stats.font_size + 1;
+    if (!atlas.becomes(.{ .textures = 0, .layouts = 0, .syncs = 0, .size = atlas.now.font_size + 1 })) return "a failed editor rebuild deleted or replaced the active atlas texture";
     app.pressKey(null, "ctrl+=") catch return "injecting the editor recovery zoom failed";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created + 1,
-        stats.deleted + 1,
-        stats.config_syncs,
-        stats.layout_rebuilds + 1,
-        recovered_size,
-    ) orelse return "the editor did not recover after a failed atlas rebuild";
+    if (!atlas.becomes(.{ .syncs = 0, .size = atlas.now.font_size + 1 })) return "the editor did not recover after a failed atlas rebuild";
 
-    // Config sync uses the same rebuild path, including rename-over saves.
-    var cfg_buf: [512:0]u8 = undefined;
-    const cfg_path = std.fmt.bufPrintSentinel(&cfg_buf, "{s}/sketerm/config.conf", .{rt}, 0) catch return "editor atlas config path";
-    const cfg_size_1: u16 = if (stats.font_size != 27) 27 else 28;
-    var body_buf: [2048]u8 = undefined;
-    const body_1 = std.fmt.bufPrint(&body_buf, "# editor atlas smoke\neditor_font_size = {d}\n", .{cfg_size_1}) catch
-        return "formatting editor atlas config failed";
-    if (!writeFile(cfg_path, body_1)) return "writing editor atlas config failed";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created + 1,
-        stats.deleted + 1,
-        stats.config_syncs + 1,
-        stats.layout_rebuilds + 1,
-        cfg_size_1,
-    ) orelse return "an editor config rebuild did not balance its atlas texture";
-
-    var tmp_buf: [512:0]u8 = undefined;
-    const tmp_path = std.fmt.bufPrintSentinel(&tmp_buf, "{s}/sketerm/config.conf.editor-atlas", .{rt}, 0) catch
-        return "editor atlas temp config path";
-    const cfg_size_2: u16 = if (cfg_size_1 == 29) 30 else 29;
-    const body_2 = std.fmt.bufPrint(&body_buf, "# editor atlas smoke rename\neditor_font_size = {d}\n", .{cfg_size_2}) catch
-        return "formatting renamed editor atlas config failed";
-    if (!writeFile(tmp_path, body_2)) return "writing renamed editor atlas config failed";
-    if (c.rename(tmp_path.ptr, cfg_path.ptr) != 0) return "renaming editor atlas config failed";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created + 1,
-        stats.deleted + 1,
-        stats.config_syncs + 1,
-        stats.layout_rebuilds + 1,
-        cfg_size_2,
-    ) orelse return "a rename-over editor config rebuild did not balance its atlas texture";
-
-    // The effective font bundle is more than family + size. Exercise
-    // path set/change/remove, explicit-editor-family precedence, line
-    // padding, and a live named-profile switch against the real GL view.
-    const font_path = atlas_mod.resolveFamilyPath(allocator, "DejaVu Sans") orelse
-        return "fontconfig found no font for the editor config smoke";
+    // Config sync uses the same rebuild path. The effective font bundle is
+    // more than family + size: path set/change/remove, explicit-editor-family
+    // precedence, line padding, and a profile nobody shows yet.
+    const font_path = atlas_mod.resolveFamilyPath(allocator, "DejaVu Sans") orelse return "fontconfig found no font for the editor config smoke";
     defer allocator.free(font_path);
     var link_buf: [512:0]u8 = undefined;
-    const font_link = std.fmt.bufPrintSentinel(&link_buf, "{s}/editor-font-link.ttf", .{rt}, 0) catch
-        return "editor config font link path is too long";
-    _ = c.unlink(font_link.ptr);
-    if (c.symlink(font_path.ptr, font_link.ptr) != 0)
-        return "creating the editor config font link failed";
-    defer _ = c.unlink(font_link.ptr);
+    const link_path = std.fmt.bufPrintSentinel(&link_buf, "{s}/editor-font-link.ttf", .{rt}, 0) catch return "editor config font link path";
+    if (c.symlink(font_path.ptr, link_path.ptr) != 0) return "creating the editor config font link failed";
+    var cfg_buf: [512:0]u8 = undefined;
+    const cfg_path = std.fmt.bufPrintSentinel(&cfg_buf, "{s}/sketerm/config.conf", .{rt}, 0) catch return "editor atlas config path";
+    var new_buf: [512:0]u8 = undefined;
+    const new_path = std.fmt.bufPrintSentinel(&new_buf, "{s}/sketerm/config.conf.editor-atlas", .{rt}, 0) catch return "editor atlas config path";
 
-    const path_set = std.fmt.bufPrint(
-        &body_buf,
-        "# editor font path set\nfont = {s}\neditor_font_size = {d}\n",
-        .{ font_path, cfg_size_2 },
-    ) catch return "formatting the editor font path config failed";
-    if (!writeFile(cfg_path, path_set)) return "writing the editor font path config failed";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created + 1,
-        stats.deleted + 1,
-        stats.config_syncs + 1,
-        stats.layout_rebuilds + 1,
-        cfg_size_2,
-    ) orelse return "setting editor font_path did not rebuild one atlas and layout";
-    if (!stats.font_path_set or stats.line_pad != 0)
-        return "setting editor font_path did not update the owned effective bundle";
+    const Config = struct {
+        what: []const u8,
+        font: []const u8 = "",
+        more: []const u8 = "",
+        /// Moved over the file, as every editor saves it.
+        renamed: bool = false,
+        made: AtlasWatch.Made = .{ .size = 29 },
+        path_set: bool,
+        line_pad: i16 = 0,
+        taller: ?u16 = null,
+    };
+    for ([_]Config{
+        .{ .what = "a font size", .made = .{ .size = 27 }, .path_set = false },
+        .{ .what = "a font size in a rename-over", .renamed = true, .path_set = false },
+        .{ .what = "a font path", .font = font_path, .path_set = true },
+        .{ .what = "another font path", .font = link_path, .path_set = true },
+        .{ .what = "no font path", .path_set = false },
+        .{ .what = "an editor family, which wins over the terminal's path", .font = font_path, .more = "editor_font_family = DejaVu Sans\n", .path_set = false },
+        .{ .what = "the path without that family", .font = font_path, .path_set = true },
+        .{ .what = "line padding", .font = font_path, .more = "line_pad_px = 4\n", .path_set = true, .line_pad = 4, .taller = 4 },
+        .{
+            .what = "a profile beside an unchanged default",
+            .font = font_path,
+            .more = whyf("line_pad_px = 4\n\n[profile.editor-alt]\nfont = {s}\nline_pad_px = 7\n", .{link_path}),
+            .made = .{ .textures = 0, .layouts = 0, .size = 29 },
+            .path_set = true,
+            .line_pad = 4,
+        },
+    }) |config| {
+        const height = atlas.now.line_height;
+        var text_buf: [2048]u8 = undefined;
+        const text = std.fmt.bufPrint(&text_buf, "# {s}\n{s}{s}{s}editor_font_size = {d}\n{s}", .{
+            config.what,      if (config.font.len > 0) "font = " else "", config.font, if (config.font.len > 0) "\n" else "",
+            config.made.size, config.more,
+        }) catch return "editor atlas config text";
+        if (!writeFile(if (config.renamed) new_path else cfg_path, text)) return "writing editor atlas config failed";
+        if (config.renamed and c.rename(new_path.ptr, cfg_path.ptr) != 0) return "renaming editor atlas config failed";
+        if (!atlas.becomes(config.made)) return whyf("config.conf with {s}: not {d} new atlas and {d} new layout in the editor", .{ config.what, config.made.textures, config.made.layouts });
+        if (atlas.now.font_path_set != config.path_set or atlas.now.line_pad != config.line_pad)
+            return whyf("config.conf with {s}: the editor has font_path_set={} line_pad={d}", .{ config.what, atlas.now.font_path_set, atlas.now.line_pad });
+        if (config.taller) |more| if (atlas.now.line_height != height + more)
+            return whyf("config.conf with {s}: a line is {d} high, was {d}", .{ config.what, atlas.now.line_height, height });
+    }
 
-    const path_changed = std.fmt.bufPrint(
-        &body_buf,
-        "# editor font path change\nfont = {s}\neditor_font_size = {d}\n",
-        .{ font_link, cfg_size_2 },
-    ) catch return "formatting the changed editor font path config failed";
-    if (!writeFile(cfg_path, path_changed)) return "writing the changed editor font path config failed";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created + 1,
-        stats.deleted + 1,
-        stats.config_syncs + 1,
-        stats.layout_rebuilds + 1,
-        cfg_size_2,
-    ) orelse return "changing editor font_path did not rebuild one atlas and layout";
-    if (!stats.font_path_set) return "changing editor font_path dropped the owned path";
-
-    const path_removed = std.fmt.bufPrint(
-        &body_buf,
-        "# editor font path remove\neditor_font_size = {d}\n",
-        .{cfg_size_2},
-    ) catch return "formatting the removed editor font path config failed";
-    if (!writeFile(cfg_path, path_removed)) return "writing the removed editor font path config failed";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created + 1,
-        stats.deleted + 1,
-        stats.config_syncs + 1,
-        stats.layout_rebuilds + 1,
-        cfg_size_2,
-    ) orelse return "removing editor font_path did not rebuild one atlas and layout";
-    if (stats.font_path_set) return "removing editor font_path left the old owned path active";
-
-    const explicit_family = std.fmt.bufPrint(
-        &body_buf,
-        "# editor family wins over terminal path\nfont = {s}\neditor_font_family = DejaVu Sans\neditor_font_size = {d}\n",
-        .{ font_path, cfg_size_2 },
-    ) catch return "formatting the explicit editor family config failed";
-    if (!writeFile(cfg_path, explicit_family)) return "writing the explicit editor family config failed";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created + 1,
-        stats.deleted + 1,
-        stats.config_syncs + 1,
-        stats.layout_rebuilds + 1,
-        cfg_size_2,
-    ) orelse return "an explicit editor family did not rebuild one atlas and layout";
-    if (stats.font_path_set) return "an explicit editor family did not suppress the terminal font path";
-
-    const family_removed = std.fmt.bufPrint(
-        &body_buf,
-        "# editor family remove restores terminal path\nfont = {s}\neditor_font_size = {d}\n",
-        .{ font_path, cfg_size_2 },
-    ) catch return "formatting the removed editor family config failed";
-    if (!writeFile(cfg_path, family_removed)) return "writing the removed editor family config failed";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created + 1,
-        stats.deleted + 1,
-        stats.config_syncs + 1,
-        stats.layout_rebuilds + 1,
-        cfg_size_2,
-    ) orelse return "removing the explicit editor family did not rebuild one atlas and layout";
-    if (!stats.font_path_set) return "removing the explicit editor family did not restore the terminal font path";
-
-    const line_height_before = stats.line_height;
-    const padded = std.fmt.bufPrint(
-        &body_buf,
-        "# editor line padding\nfont = {s}\neditor_font_size = {d}\nline_pad_px = 4\n",
-        .{ font_path, cfg_size_2 },
-    ) catch return "formatting the editor line padding config failed";
-    if (!writeFile(cfg_path, padded)) return "writing the editor line padding config failed";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created + 1,
-        stats.deleted + 1,
-        stats.config_syncs + 1,
-        stats.layout_rebuilds + 1,
-        cfg_size_2,
-    ) orelse return "changing editor line padding did not rebuild one atlas and layout";
-    if (stats.line_pad != 4 or stats.line_height != line_height_before + 4)
-        return "editor line padding did not change the effective line layout";
-
-    const profile_cfg = std.fmt.bufPrint(
-        &body_buf,
-        "# editor profile switch\nfont = {s}\neditor_font_size = {d}\nline_pad_px = 4\n\n[profile.editor-alt]\nfont = {s}\nline_pad_px = 7\n",
-        .{ font_path, cfg_size_2, font_link },
-    ) catch return "formatting the editor profile config failed";
-    if (!writeFile(cfg_path, profile_cfg)) return "writing the editor profile config failed";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created,
-        stats.deleted,
-        stats.config_syncs + 1,
-        stats.layout_rebuilds,
-        cfg_size_2,
-    ) orelse return "loading an unchanged default editor profile rebuilt the atlas or layout";
-
-    var toggle_buf: [128]u8 = undefined;
-    const toggle_req = std.fmt.bufPrint(
-        &toggle_buf,
-        "{{\"cmd\":\"action\",\"pane\":{d},\"data\":\"toggle_editor_face\"}}\n",
-        .{pane},
-    ) catch return "formatting the editor profile face toggle failed";
-    const hidden = roundtrip(allocator, sock_path, toggle_req) orelse
-        return "hiding the editor for its profile switch failed";
-    defer allocator.free(hidden);
-    if (std.mem.indexOf(u8, hidden, "\"ok\":true") == null)
-        return "hiding the editor for its profile switch was refused";
-    const profile_req = std.fmt.bufPrint(
-        &req_buf,
-        "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"printf '\\\\033]1337;SetProfile=editor-alt\\\\a'\\n\"}}\n",
-        .{pane},
-    ) catch return "formatting the editor profile switch command failed";
-    const switched = roundtrip(allocator, sock_path, profile_req) orelse
-        return "sending the editor profile switch failed";
-    defer allocator.free(switched);
-    if (std.mem.indexOf(u8, switched, "\"ok\":true") == null)
-        return "sending the editor profile switch was refused";
-    const default_profile_height = stats.line_height;
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created + 1,
-        stats.deleted + 1,
-        stats.config_syncs + 1,
-        stats.layout_rebuilds + 1,
-        cfg_size_2,
-    ) orelse return "applying a profile did not sync the editor exactly once";
-    if (!stats.font_path_set or stats.line_pad != 7 or stats.line_height != default_profile_height + 3)
+    // A live switch to that profile, from the shell behind the editor.
+    const toggle = .{ .cmd = "action", .pane = pane, .data = "toggle_editor_face" };
+    if (!told(allocator, sock, toggle)) return "hiding the editor for its profile switch was refused";
+    if (!told(allocator, sock, .{ .cmd = "send-text", .pane = pane, .data = "printf '\\033]1337;SetProfile=editor-alt\\a'\n" })) return "sending the editor profile switch was refused";
+    const height = atlas.now.line_height;
+    if (!atlas.becomes(.{ .size = 29 })) return "applying a profile did not sync the editor exactly once";
+    if (!atlas.now.font_path_set or atlas.now.line_pad != 7 or atlas.now.line_height != height + 3)
         return "the editor did not adopt the named profile's complete font bundle";
-
-    const shown = roundtrip(allocator, sock_path, toggle_req) orelse
-        return "showing the editor after its profile switch failed";
-    defer allocator.free(shown);
-    if (!mcpHas(shown, "\"ok\":true"))
-        return "showing the editor after its profile switch was refused";
+    if (!told(allocator, sock, toggle)) return "showing the editor after its profile switch was refused";
 
     _ = c.unlink(cfg_path.ptr);
-    const reload_req = std.fmt.bufPrint(
-        &req_buf,
-        "{{\"cmd\":\"action\",\"pane\":{d},\"data\":\"reload_config\"}}\n",
-        .{pane},
-    ) catch return "formatting editor config reset failed";
-    const reloaded = roundtrip(allocator, sock_path, reload_req) orelse return "resetting editor config failed";
-    defer allocator.free(reloaded);
-    if (std.mem.indexOf(u8, reloaded, "\"ok\":true") == null) return "resetting editor config was refused";
-    stats = waitEditorAtlasExact(
-        allocator,
-        app,
-        sock_path,
-        pane,
-        stats.created + 1,
-        stats.deleted + 1,
-        stats.config_syncs + 1,
-        stats.layout_rebuilds + 1,
-        configured_size,
-    ) orelse return "resetting editor config did not balance its atlas texture";
+    if (!told(allocator, sock, .{ .cmd = "action", .pane = pane, .data = "reload_config" })) return "resetting editor config was refused";
+    if (!atlas.becomes(.{ .size = configured_size })) return "resetting editor config did not balance its atlas texture";
 
     // Splitting reparents the editor subtree, forcing an unrealize/realize;
-    // collapsing the split does it again. Each cycle must retire every old
-    // texture and leave exactly the one belonging to the new live context.
-    const split_req = std.fmt.bufPrint(
-        &req_buf,
-        "{{\"cmd\":\"split\",\"pane\":{d},\"direction\":\"h\"}}\n",
-        .{pane},
-    ) catch return "formatting editor re-realize split failed";
-    const split = roundtrip(allocator, sock_path, split_req) orelse return "editor re-realize split failed";
-    defer allocator.free(split);
-    if (std.mem.indexOf(u8, split, "\"ok\":true") == null) return "editor re-realize split was refused";
-    const other = parseNumAfter(split, "\"pane\":") orelse return "editor re-realize split returned no pane";
-    stats = waitEditorAtlasRecreated(allocator, app, sock_path, pane, stats) orelse
-        return "splitting did not release and recreate the editor atlas texture";
-
-    const close_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{other}) catch
-        return "formatting editor re-realize collapse failed";
-    const closed = roundtrip(allocator, sock_path, close_req) orelse return "editor re-realize collapse failed";
-    defer allocator.free(closed);
-    if (!mcpHas(closed, "\"ok\":true")) return "editor re-realize collapse was refused";
-    _ = waitEditorAtlasRecreated(allocator, app, sock_path, pane, stats) orelse
-        return "collapsing the split did not release and recreate the editor atlas texture";
+    // collapsing the split does it again.
+    const other = newPane(allocator, sock, .{ .cmd = "split", .pane = pane, .direction = "h" }) orelse return "editor re-realize split returned no pane";
+    if (!atlas.isRecreated()) return "splitting did not release and recreate the editor atlas texture";
+    if (!told(allocator, sock, .{ .cmd = "close-pane", .pane = other })) return "editor re-realize collapse was refused";
+    if (!atlas.isRecreated()) return "collapsing the split did not release and recreate the editor atlas texture";
     return null;
 }
 
@@ -17898,20 +16607,11 @@ fn deadKeyStage(allocator: std.mem.Allocator, rt: []const u8, mux_sock: []const 
     // ── face 2: an editor tab ─────────────────────────────────────
     var path_buf: [512]u8 = undefined;
     const efile = std.fmt.bufPrintSentinel(&path_buf, "{s}/e2e-deadkey.txt", .{rt}, 0) catch return "editor path";
-    var req_buf: [700]u8 = undefined;
-    const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"new-editor-tab\",\"data\":\"{s}\"}}\n", .{efile}) catch
-        return "editor req fmt";
-    const resp = roundtrip(allocator, sock, req) orelse return "Belgian new-editor-tab roundtrip";
-    defer allocator.free(resp);
-    if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return "Belgian new-editor-tab not ok";
-    const epane = parseNumAfter(resp, "\"pane\":") orelse return "Belgian new-editor-tab reply has no pane id";
+    const epane = newPane(allocator, sock, .{ .cmd = "new-editor-tab", .data = efile }) orelse return "Belgian new-editor-tab reply has no pane id";
     if (!waitEditorLoaded(allocator, sock, epane)) return "the Belgian editor never finished loading";
     _ = c.usleep(500_000);
 
-    var freq_buf: [128]u8 = undefined;
-    const freq = std.fmt.bufPrint(&freq_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{epane}) catch return "fmt";
-    const fresp = roundtrip(allocator, sock, freq) orelse return "Belgian editor focus roundtrip";
-    allocator.free(fresp);
+    if (!told(allocator, sock, .{ .cmd = "focus", .pane = epane })) return "Belgian editor focus roundtrip";
     // ...and a real click on the canvas, so the seat's keyboard focus
     // is genuinely there and not merely GTK's idea of it.
     app.clickEx(win_id, cx, cy, 1, 100, 1) catch return "clicking the Belgian editor canvas failed";
@@ -17987,9 +16687,7 @@ fn configReloadStage(allocator: std.mem.Allocator, sock_path: [:0]const u8, rt: 
     // 5. Back to defaults on demand — which re-installs the watcher,
     //    since the reloaded config has the key at its default (on).
     _ = c.unlink(cfg_path.ptr);
-    const rl = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"reload_config\"}\n") orelse
-        return "reload_config roundtrip";
-    allocator.free(rl);
+    if (!told(allocator, sock_path, .{ .cmd = "action", .data = "reload_config" })) return "reload_config roundtrip";
     if (waitCols(allocator, sock_path, base_cols, true, 15_000) == null)
         return "an on-demand reload did not restore the default font";
 
@@ -18009,9 +16707,7 @@ fn configReloadStage(allocator: std.mem.Allocator, sock_path: [:0]const u8, rt: 
     if (paneCols(allocator, sock_path) != big_cols)
         return "deleting config.conf wiped the running config";
 
-    const rl2 = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"reload_config\"}\n") orelse
-        return "final reload_config roundtrip";
-    allocator.free(rl2);
+    if (!told(allocator, sock_path, .{ .cmd = "action", .data = "reload_config" })) return "final reload_config roundtrip";
     if (waitCols(allocator, sock_path, base_cols, true, 15_000) == null)
         return "the stage could not put the defaults back for the stages after it";
     return null;
@@ -18096,11 +16792,7 @@ fn jsFolder(rt: [:0]const u8) ?[]const u8 {
 fn iconViewsStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8, rt: [:0]const u8) ?[]const u8 {
     const dir = jsFolder(rt) orelse return "icons: making the folder failed";
     const pane = wsNewTab(allocator, sock_path) orelse return "icons: opening a tab failed";
-    var req_buf: [300]u8 = undefined;
-    const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"browser-here\",\"pane\":{d},\"data\":\"{s}\"}}\n", .{ pane, dir }) catch return "icons: folder request";
-    const shown = roundtrip(allocator, sock_path, req) orelse return "icons: showing the folder failed";
-    defer allocator.free(shown);
-    if (!mcpHas(shown, "\"ok\":true")) return "icons: showing the folder was refused";
+    if (!told(allocator, sock_path, .{ .cmd = "browser-here", .pane = pane, .data = dir })) return "icons: showing the folder was refused";
     pumpFor(app, 1_000);
     if (!wsAction(allocator, sock_path, "prefs_open", pane)) return "icons: opening Preferences failed";
     const prefs = waitTitledToplevel(app, "Preferences", 10_000) orelse return "icons: Preferences never rendered";
@@ -18191,14 +16883,7 @@ fn wsMainWindow(app: *appdrive.App) ?u32 {
 }
 
 fn wsAction(allocator: std.mem.Allocator, sock_path: [:0]const u8, name: []const u8, pane: ?u32) bool {
-    var buf: [160]u8 = undefined;
-    const req = if (pane) |p|
-        std.fmt.bufPrint(&buf, "{{\"cmd\":\"action\",\"data\":\"{s}\",\"pane\":{d}}}\n", .{ name, p }) catch return false
-    else
-        std.fmt.bufPrint(&buf, "{{\"cmd\":\"action\",\"data\":\"{s}\"}}\n", .{name}) catch return false;
-    const resp = roundtrip(allocator, sock_path, req) orelse return false;
-    defer allocator.free(resp);
-    return std.mem.indexOf(u8, resp, "\"ok\":true") != null;
+    return told(allocator, sock_path, .{ .cmd = "action", .data = name, .pane = pane });
 }
 
 fn wsSendText(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u32, text: []const u8) bool {
@@ -18210,11 +16895,7 @@ fn wsSendText(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u32, 
 }
 
 fn wsFocus(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u32) bool {
-    var buf: [64]u8 = undefined;
-    const req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{pane}) catch return false;
-    const resp = roundtrip(allocator, sock_path, req) orelse return false;
-    defer allocator.free(resp);
-    return std.mem.indexOf(u8, resp, "\"ok\":true") != null;
+    return told(allocator, sock_path, .{ .cmd = "focus", .pane = pane });
 }
 
 /// Occurrences of `needle` in one pane's visible text.
@@ -18306,7 +16987,7 @@ fn wsShot(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, tag: []con
     const shot = app.screenshotPng(win, 1400, null, 0) catch return;
     defer allocator.free(shot.png);
     var name_buf: [128]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&name_buf, "/tmp/sketerm-e2e-workspace-{s}.png", .{tag}, 0) catch return;
+    const name = std.fmt.bufPrintSentinel(&name_buf, "zig-out/smoke-e2e-workspace-{s}.png", .{tag}, 0) catch return;
     writePng(name.ptr, shot.png);
     _ = c.fprintf(platform.stderr(), "smoke-e2e: workspace screenshot %s\n", name.ptr);
 }
@@ -18317,11 +16998,7 @@ fn wsSplit(allocator: std.mem.Allocator, sock_path: [:0]const u8, of: u32) ?u32 
     defer allocator.free(before);
     var ids: [64]u32 = undefined;
     const n = listPaneIds(before, &ids);
-    var buf: [96]u8 = undefined;
-    const req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"split\",\"pane\":{d},\"direction\":\"h\"}}\n", .{of}) catch return null;
-    const resp = roundtrip(allocator, sock_path, req) orelse return null;
-    defer allocator.free(resp);
-    if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return null;
+    if (!told(allocator, sock_path, .{ .cmd = "split", .pane = of, .direction = "h" })) return null;
     var waited: u32 = 0;
     while (waited < 10_000 * PATIENCE) : (waited += 100) {
         const r = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse return null;
@@ -18337,9 +17014,8 @@ fn wsSplit(allocator: std.mem.Allocator, sock_path: [:0]const u8, of: u32) ?u32 
 }
 
 fn wsNewTab(allocator: std.mem.Allocator, sock_path: [:0]const u8) ?u32 {
-    const resp = roundtrip(allocator, sock_path, "{\"cmd\":\"new-tab\"}\n") orelse return null;
+    const resp = answerTo(allocator, sock_path, .{ .cmd = "new-tab" }) orelse return null;
     defer allocator.free(resp);
-    if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return null;
     return parseNumAfter(resp, "\"pane\":");
 }
 
@@ -18413,10 +17089,7 @@ fn captureSaveStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]
         if (!capturePickPath(app, pick, denied)) return "capture: accept denied destination";
         app.focusWindow(main_win) catch return "capture: restoring focus after the picker failed";
         if (!viewerWaitOcr(allocator, app, main_win, "Could not save file", 12_000)) {
-            if (app.screenshotPng(main_win, 0, null, 0)) |shot| {
-                defer allocator.free(shot.png);
-                writePng("zig-out/smoke-e2e-capture-denied.png", shot.png);
-            } else |_| {}
+            rigwin.savePng(app, main_win, "zig-out/smoke-e2e-capture-denied.png");
             return "capture: failed save produced no visible error (zig-out/smoke-e2e-capture-denied.png)";
         }
         if (c.access(denied.ptr, c.F_OK) == 0) return "capture: unexpected file in read-only directory";
@@ -18434,7 +17107,7 @@ fn captureSaveStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]
     // stops printing leaves no finished frame to take it from, and closing
     // the pane under the picker changes nothing.
     const target = wsNewTab(allocator, sock) orelse return "capture: create closing pane";
-    if (!paneCmdOk(allocator, sock, "send-text", target, "\"data\":\"yes BUSY\\n\"")) return "capture: start the busy program";
+    if (!told(allocator, sock, .{ .cmd = "send-text", .pane = target, .data = "yes BUSY\n" })) return "capture: start the busy program";
     if (!wsWaitMarkerIn(allocator, app, sock, target, "BUSY", 3, 15_000)) return "capture: the busy program never printed";
     const busy_pick = busyCapturePicker(app, sock, allocator, target) orelse return "capture: open the picker over a busy terminal";
     if (!wsClosePane(allocator, sock, target)) return "capture: close picker target";
@@ -18630,10 +17303,7 @@ fn placeholderStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]
 }
 
 fn wsClosePane(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u32) bool {
-    var buf: [64]u8 = undefined;
-    const req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{pane}) catch return false;
-    if (roundtrip(allocator, sock_path, req)) |r| allocator.free(r) else return false;
-    return waitPaneGone(allocator, sock_path, pane, 15_000);
+    return told(allocator, sock_path, .{ .cmd = "close-pane", .pane = pane }) and waitPaneGone(allocator, sock_path, pane, 15_000);
 }
 
 /// Type a shell line on the seat into the focused pane and wait for
@@ -19292,7 +17962,7 @@ fn wsCloseButtons(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, so
 /// A captured strip as raw RGBA under /tmp, for a failed comparison.
 fn wsDumpStrip(tag: []const u8, px: []const u8, w: u32, h: u32) void {
     var name_buf: [128]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&name_buf, "/tmp/sketerm-e2e-closebtn-{s}-{d}x{d}.rgba", .{ tag, w, h }, 0) catch return;
+    const name = std.fmt.bufPrintSentinel(&name_buf, "zig-out/smoke-e2e-closebtn-{s}-{d}x{d}.rgba", .{ tag, w, h }, 0) catch return;
     writePng(name.ptr, px);
     _ = c.fprintf(platform.stderr(), "smoke-e2e: close buttons: raw strip %s\n", name.ptr);
 }
@@ -19557,12 +18227,7 @@ fn cpuOver(pid: c.pid_t, ms: u32) ?u64 {
 /// assertion — its magnitude depends on the host's GL — but it is
 /// what makes the idle number mean something: if the trail never ran
 /// at all, the third measurement would pass trivially.
-fn cursorTrailStage(
-    allocator: std.mem.Allocator,
-    sock_path: [:0]const u8,
-    rt: []const u8,
-    gui: c.pid_t,
-) ?[]const u8 {
+fn cursorTrailStage(allocator: std.mem.Allocator, sock_path: [:0]const u8, rt: []const u8, gui: c.pid_t) ?[]const u8 {
     // macOS has no per-process CPU counter this can trust. MEASURED
     // against a child doing 60 fps-shaped bursts: `ps` (ground truth)
     // saw 0.10s of CPU over a 2s window while BOTH libproc sources —
@@ -19637,9 +18302,7 @@ fn cursorTrailStage(
     // which is how an unlink survived here.
     if (!writeFile(cfg_path, "# smoke: back to defaults\n"))
         return "could not write the defaults config";
-    const rl = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"reload_config\"}\n") orelse
-        return "reload_config roundtrip";
-    allocator.free(rl);
+    if (!told(allocator, sock_path, .{ .cmd = "action", .data = "reload_config" })) return "reload_config roundtrip";
     if (waitCols(allocator, sock_path, base_cols, true, 15_000) == null)
         return "the stage could not put the default config back";
     return null;
@@ -19654,13 +18317,7 @@ fn paneCols(allocator: std.mem.Allocator, sock_path: [:0]const u8) ?u32 {
 
 /// Poll until pane 1's column count equals (`want_equal`) or differs
 /// from (`!want_equal`) `reference`. Returns the observed value.
-fn waitCols(
-    allocator: std.mem.Allocator,
-    sock_path: [:0]const u8,
-    reference: u32,
-    want_equal: bool,
-    ms: u32,
-) ?u32 {
+fn waitCols(allocator: std.mem.Allocator, sock_path: [:0]const u8, reference: u32, want_equal: bool, ms: u32) ?u32 {
     var waited: u32 = 0;
     while (waited < patience.wait(ms)) : (waited += 250) {
         if (paneCols(allocator, sock_path)) |cols| {
@@ -19694,13 +18351,7 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: [:0]const u8) ?[]u8 {
     return out.toOwnedSlice(allocator) catch null;
 }
 
-fn waitPaneText(
-    allocator: std.mem.Allocator,
-    sock: [:0]const u8,
-    pane: u32,
-    needle: []const u8,
-    ms: u32,
-) bool {
+fn waitPaneText(allocator: std.mem.Allocator, sock: [:0]const u8, pane: u32, needle: []const u8, ms: u32) bool {
     var waited: u32 = 0;
     while (waited < patience.wait(ms)) : (waited += 200) {
         var buf: [128]u8 = undefined;
@@ -20056,14 +18707,14 @@ fn pressNamed(allocator: std.mem.Allocator, app: *appdrive.App, name: []const u8
                     insensitive = true;
                     continue;
                 }
-                shotTo(allocator, app, pop, shot);
+                rigwin.savePng(app, pop, shot);
                 if (a11y_hub.?.doAction(allocator, hit.id, 0)) return null;
                 return whyf("pressing \"{s}\" over AT-SPI failed", .{hit.name});
             }
         }
         pumpFor(app, 250);
     }
-    shotTo(allocator, app, pop, shot);
+    rigwin.savePng(app, pop, shot);
     if (insensitive) return whyf("the button \"{s}...\" stayed insensitive (see {s})", .{ name, std.mem.span(shot) });
     return whyf("no button named \"{s}...\" in the accessibility tree (see {s})", .{ name, std.mem.span(shot) });
 }
@@ -20110,7 +18761,7 @@ fn badgeLayoutStage(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u3
     if (!spawnIdleProbes(rt)) return "could not start the idle-instance probes";
     defer killIdleProbes();
     const chip = waitAssistantChip(app, win_id, true, 30_000) orelse {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-badge-nochip.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-badge-nochip.png");
         return "the idle instances raised no assistant chip (see zig-out/smoke-e2e-badge-nochip.png)";
     };
     // Let the first polls classify every probe (3 s tick).
@@ -20132,17 +18783,17 @@ fn badgeLayoutStage(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u3
             const nh = @min(a11ynode.scan(json, "", .prefix, a11ynode.ROLE_HEADING, &heads), heads.len);
             for (heads[0..nh], 0..) |h, i| {
                 for (heads[0..i]) |prev| if (std.mem.eql(u8, prev.name, h.name)) {
-                    shotTo(allocator, app, pop_id, shot);
+                    rigwin.savePng(app, pop_id, shot);
                     return whyf("the badge repeats the instance heading \"{s}\" (see {s})", .{ h.name, shot });
                 };
                 if (std.mem.startsWith(u8, h.name, IDLE_PROBE_NAME)) {
-                    shotTo(allocator, app, pop_id, shot);
+                    rigwin.savePng(app, pop_id, shot);
                     return whyf("idle instance \"{s}\" got a heading of its own instead of the collapsed line (see {s})", .{ h.name, shot });
                 }
             }
             if (a11ynode.first(json, want, .prefix, null)) |hit| {
                 if (hit.states_lo & a11ynode.STATE_EXPANDED_BIT != 0) {
-                    shotTo(allocator, app, pop_id, shot);
+                    rigwin.savePng(app, pop_id, shot);
                     return whyf("the \"{s}\" line starts expanded (see {s})", .{ hit.name, shot });
                 }
                 expander_id = allocator.dupe(u8, hit.id) catch return "oom";
@@ -20150,7 +18801,7 @@ fn badgeLayoutStage(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u3
         }
         if (expander_id == null) pumpFor(app, 250);
     }
-    shotTo(allocator, app, pop_id, shot);
+    rigwin.savePng(app, pop_id, shot);
     const id = expander_id orelse return whyf("no collapsed \"{s}...\" line in the badge (see {s})", .{ want, shot });
     const collapsed_h = popupHeight(app, pop_id);
     if (!a11y_hub.?.doAction(allocator, id, 0)) return "expanding the idle line over AT-SPI failed";
@@ -20159,7 +18810,7 @@ fn badgeLayoutStage(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u3
     _ = app.waitWindowSettle(pop_id, 400, 5_000);
     pumpFor(app, 500);
     const open_shot = "zig-out/smoke-e2e-badge-expanded.png";
-    shotTo(allocator, app, pop_id, open_shot);
+    rigwin.savePng(app, pop_id, open_shot);
     // Expanded, the probes' names are listed, each told apart by pid.
     if (a11yDump(allocator, app)) |json| {
         defer allocator.free(json);
@@ -20243,14 +18894,6 @@ fn rowAction(words: []const @import("util/ocr.zig").Word, row: []const u8, actio
         if (best == null or @abs(p.y - ry) < @abs(best.?.y - ry)) best = p;
     }
     return best;
-}
-
-/// Save a window's screenshot as evidence.
-fn shotTo(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, path: [*:0]const u8) void {
-    if (app.screenshotPng(win_id, 0, null, 0)) |shot| {
-        defer allocator.free(shot.png);
-        writePng(path, shot.png);
-    } else |_| {}
 }
 
 /// A pane outside `keep` and `skip` whose `get-text` shows `needle`.
@@ -20396,7 +19039,7 @@ fn assistantRemoteWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App
 
     // ── the badge: Show beside pane on the remote browser ──
     const chip = waitAssistantChip(app, win_id, true, 40_000) orelse {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-rwatch-nochip.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-rwatch-nochip.png");
         return "hosta's browsing assistant raised no chip (see zig-out/smoke-e2e-rwatch-nochip.png)";
     };
     if (waitPopup(app, false, 10_000) == null) return "a popup was already open before the remote web chip click";
@@ -20417,7 +19060,7 @@ fn assistantRemoteWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App
         }
     }
     if (web_pane == 0) {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-rwatch-nopane.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-rwatch-nopane.png");
         return "Show beside pane opened no web pane showing the remote page (see zig-out/smoke-e2e-rwatch-nopane.png)";
     }
     {
@@ -20433,10 +19076,10 @@ fn assistantRemoteWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App
 
     // ── the page is presented: its blue target, and it animates ──
     const blue = waitColorBox(app, win_id, isBlue, 30_000) orelse {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-rwatch-noframe.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-rwatch-noframe.png");
         return "the remote page's blue target never painted (see zig-out/smoke-e2e-rwatch-noframe.png)";
     };
-    shotTo(allocator, app, win_id, "zig-out/smoke-e2e-rwatch-beside.png");
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-rwatch-beside.png");
     {
         // The noise band above the target: page pixels, never chrome.
         const band: ChipBox = .{ .x = blue.x, .y = blue.y - blue.h * 0.5, .w = blue.w, .h = blue.h * 0.5 - 4 };
@@ -20489,7 +19132,7 @@ fn assistantRemoteWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App
         const reopened = m.call("web_open", open_args, 90_000) orelse return "the second web_open on hosta timed out";
         if (mcpHas(reopened, "isError")) return whyf("the second web_open on hosta failed: {s}", .{reopened[0..@min(reopened.len, 400)]});
         if (waitColorBox(app, win_id, isBlue, 30_000) == null) {
-            shotTo(allocator, app, win_id, "zig-out/smoke-e2e-rwatch-follow.png");
+            rigwin.savePng(app, win_id, "zig-out/smoke-e2e-rwatch-follow.png");
             return "the viewer followed the assistant's next tab but never painted it (see zig-out/smoke-e2e-rwatch-follow.png)";
         }
     }
@@ -20501,7 +19144,7 @@ fn assistantRemoteWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App
     app.click(win_id, cx, cy, 1) catch return "clicking the watched remote page failed";
     if (waitColorBox(app, win_id, isLime, 2_500) != null) return "a read-only remote watch's click changed the assistant's page";
     const take = waitPaneChip(app, win_id, 10_000) orelse {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-rwatch-notake.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-rwatch-notake.png");
         return "the remote watch pane offered no Take control (see zig-out/smoke-e2e-rwatch-notake.png)";
     };
     if (!takeControl(app, win_id, take)) return "Take control did not flip the remote watch's lease chip";
@@ -20514,14 +19157,14 @@ fn assistantRemoteWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App
         }
     }
     if (lime == null) {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-rwatch-nocontrol.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-rwatch-nocontrol.png");
         return "a click after Take control did not change the remote page (see zig-out/smoke-e2e-rwatch-nocontrol.png)";
     }
     {
         const title = m.call("web_eval", "{\"code\":\"document.title\"}", 30_000) orelse return "web_eval on hosta timed out";
         if (!mcpHas(title, "rwatch:clicked")) return whyf("the remote page did not see the controlled click: {s}", .{title[0..@min(title.len, 300)]});
     }
-    shotTo(allocator, app, win_id, "zig-out/smoke-e2e-rwatch-control.png");
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-rwatch-control.png");
     say("assistant remote web watch: Take control's click reached the remote page (lime target, title rwatch:clicked)");
 
     // The server exits while hosta's pane keeps its report coming, as in
@@ -20535,7 +19178,7 @@ fn assistantRemoteWebWatchStage(allocator: std.mem.Allocator, app: *appdrive.App
     m.close();
     m_open = false;
     if (waitAssistantChip(app, win_id, false, 40_000) == null) {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-rwatch-stale.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-rwatch-stale.png");
         return "the chip survived hosta's browsing assistant exiting (see zig-out/smoke-e2e-rwatch-stale.png)";
     }
     closeAddedPanes(allocator, sock_path, app, keep_ids[0..keep_n]);
@@ -20696,7 +19339,7 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
     // ── discovery: hosta's report raises the chip ──
     const started = clock.nowMs();
     const chip = waitAssistantChip(app, win_id, true, 40_000) orelse {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-remote-nochip.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-remote-nochip.png");
         return "hosta's assistants raised no chip (see zig-out/smoke-e2e-remote-nochip.png)";
     };
     {
@@ -20712,8 +19355,7 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
             before[before_n] = w.id;
             before_n += 1;
         };
-        const r = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"app_windows\"}\n") orelse return "opening Computers and Sessions failed";
-        allocator.free(r);
+        if (!told(allocator, sock_path, .{ .cmd = "action", .data = "app_windows" })) return "opening Computers and Sessions failed";
         var ov_id: ?u32 = null;
         var waited: u32 = 0;
         while (waited < 10_000 * PATIENCE and ov_id == null) : (waited += 200) {
@@ -20731,11 +19373,11 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         for ([_][]const u8{ agent_a, agent_b }, [_][]const u8{ "hosta", "hostb" }) |agent, host| {
             const button = std.fmt.allocPrint(arena, "Watch {s} (", .{agent}) catch return "oom";
             if (!waitNamedButton(allocator, app, button, 20_000) or waitOcrRowAction(allocator, app, ov, host, host, 20_000) == null) {
-                shotTo(allocator, app, ov, "zig-out/smoke-e2e-remote-overview.png");
+                rigwin.savePng(app, ov, "zig-out/smoke-e2e-remote-overview.png");
                 return whyf("Computers and Sessions does not show {s} on {s} (see zig-out/smoke-e2e-remote-overview.png)", .{ agent, host });
             }
         }
-        shotTo(allocator, app, ov, "zig-out/smoke-e2e-remote-overview.png");
+        rigwin.savePng(app, ov, "zig-out/smoke-e2e-remote-overview.png");
         app.closeWindow(ov) catch return "closing Computers and Sessions failed";
         pumpFor(app, 500);
         say("assistant remote watch: Computers and Sessions lists both agents, the second on hostb via hosta");
@@ -20747,15 +19389,15 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
     var pop_id = waitPopup(app, true, 10_000) orelse return "the assistant chip opened no popover";
     for ([_][]const u8{ "hosta", "hostb" }) |word| {
         if (waitOcrWordCenter(allocator, app, pop_id, word, 15_000) == null) {
-            shotTo(allocator, app, pop_id, "zig-out/smoke-e2e-remote-popover.png");
+            rigwin.savePng(app, pop_id, "zig-out/smoke-e2e-remote-popover.png");
             return whyf("the popover does not name {s} (see zig-out/smoke-e2e-remote-popover.png)", .{word});
         }
     }
-    shotTo(allocator, app, pop_id, "zig-out/smoke-e2e-remote-popover.png");
+    rigwin.savePng(app, pop_id, "zig-out/smoke-e2e-remote-popover.png");
     const watch_name = std.fmt.allocPrint(arena, "Watch {s} (", .{agent_a}) catch return "oom";
     if (pressNamed(allocator, app, watch_name, pop_id, "zig-out/smoke-e2e-remote-popover.png", 15_000)) |why| return why;
     const watch_pane = waitNewPaneText(allocator, sock_path, keep_ids[0..keep_n], skip_ids[0..skip_n], "manual mode on", 30_000) orelse {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-remote-watch.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-remote-watch.png");
         return whyf("Watch opened no pane showing {s}'s screen (see zig-out/smoke-e2e-remote-watch.png)", .{agent_a});
     };
     skip_ids[skip_n] = watch_pane;
@@ -20770,7 +19412,7 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
     const take_name = std.fmt.allocPrint(arena, "Take control {s} (", .{agent_b}) catch return "oom";
     if (pressNamed(allocator, app, take_name, pop_id, "zig-out/smoke-e2e-remote-popover2.png", 15_000)) |why| return why;
     const ctl_pane = waitNewPaneText(allocator, sock_path, keep_ids[0..keep_n], skip_ids[0..skip_n], "manual mode on", 40_000) orelse {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-remote-control.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-remote-control.png");
         return whyf("Take control opened no pane showing {s}'s screen (see zig-out/smoke-e2e-remote-control.png)", .{agent_b});
     };
     focusPane(allocator, sock_path, ctl_pane);
@@ -20781,7 +19423,7 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         var waited: u32 = 0;
         while (waited < 15_000 * PATIENCE and !logHas(allocator, log_path, typed_b)) : (waited += 250) pumpFor(app, 250);
     }
-    shotTo(allocator, app, win_id, "zig-out/smoke-e2e-remote-control.png");
+    rigwin.savePng(app, win_id, "zig-out/smoke-e2e-remote-control.png");
     if (!logHas(allocator, log_path, typed_b))
         return whyf("text typed after Take control never reached {s} on hostb (see zig-out/smoke-e2e-remote-control.png)", .{agent_b});
     say("assistant remote watch: Take control typed into hostb's agent through route:hosta/hostb");
@@ -20808,7 +19450,7 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
     m_open = false;
     const gone_at = clock.nowMs();
     if (waitAssistantChip(app, win_id, false, 40_000) == null) {
-        shotTo(allocator, app, win_id, "zig-out/smoke-e2e-remote-stale.png");
+        rigwin.savePng(app, win_id, "zig-out/smoke-e2e-remote-stale.png");
         return "the chip survived hosta's MCP server exiting (see zig-out/smoke-e2e-remote-stale.png)";
     }
     const retired_ms = clock.nowMs() - gone_at;
