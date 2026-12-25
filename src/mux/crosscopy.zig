@@ -36,6 +36,7 @@ const emitCopyDone = fsjob.emitCopyDone;
 const stampEntry = @import("jobs/copy.zig").stampEntry;
 const cancelRequested = fsjob.cancelRequested;
 const sleepMs = fsjob.sleepMs;
+const delayForTest = @import("jobs/common.zig").delayForTest;
 const Backoff = @import("../util/backoff.zig").Backoff;
 const nowMs = @import("../util/clock.zig").nowMs;
 const strz = @import("../util/strz.zig");
@@ -1526,13 +1527,6 @@ fn tailOf(path: []const u8) []const u8 {
 /// Test hook that widens the durable deletion boundary for crash injection.
 fn delayDeletingForTest() void {
     delayForTest("SKETERM_FSJOB_DELETE_DELAY_MS");
-}
-
-fn delayForTest(name: [*:0]const u8) void {
-    const raw = c.getenv(name) orelse return;
-    const text = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
-    const ms = std.fmt.parseInt(u32, text, 10) catch return;
-    sleepMs(@min(ms, 10_000));
 }
 
 /// Open one side, retrying the dial itself: the destination daemon may

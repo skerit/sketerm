@@ -8,6 +8,17 @@ const pathz = @import("../../util/pathz.zig");
 /// runaway query costs a bounded stream, never a flooded daemon pipe.
 pub const MAX_MATCHES: usize = 2000;
 
+/// Hold a job still where a test wants to interrupt it: for as many
+/// milliseconds as the variable says, or while the file it names exists.
+pub fn delayForTest(name: [*:0]const u8) void {
+    const sleepMs = @import("../fsjob.zig").sleepMs;
+    const raw = c.getenv(name) orelse return;
+    const text = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
+    if (std.fmt.parseInt(u32, text, 10)) |ms| return sleepMs(@min(ms, 10_000)) else |_| {}
+    var left: u32 = 3_000;
+    while (left > 0 and c.access(raw, c.F_OK) == 0) : (left -= 1) sleepMs(10);
+}
+
 pub fn runArgv(argv: []const ?[*:0]const u8) bool {
     const pid = c.fork();
     if (pid < 0) return false;

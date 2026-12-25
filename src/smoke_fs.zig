@@ -2144,9 +2144,30 @@ fn policyStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime tag
         expectText(dst_kept, "NEW", "keep_both did not write the renamed copy");
     }
 
-    // ── replace: the destination tree is gone first, so entries
-    // that existed only there do NOT survive ───────────────────
+    // ── replace: entries that existed only there do NOT survive ─
     resetMergeDest(&fs, dir);
+    {
+        // Killed before the two swap names: the old one still stands, and
+        // the daemon deletes the new one.
+        _ = c.setenv("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS", "10000", 1);
+        const job = fs.startCopy(src, dst, .{ .dir_mode = "replace" }) catch failErr("replace to cancel", fs.lastErr());
+        _ = unsetEnv("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS");
+        var pb2: [4096]u8 = undefined;
+        const parent = std.fmt.bufPrint(&pb2, "{s}/dest", .{dir}) catch unreachable;
+        const start = clock.nowMs();
+        while (!hasCopyStage(parent, null)) {
+            if (clock.nowMs() - start > 20_000) fail("replace built nothing beside the old folder");
+            _ = c.usleep(1_000);
+        }
+        fs.jobCancel(job) catch failErr("replace cancel", fs.lastErr());
+        if (!collectJob(&fs, job, 20_000).is("canceled")) fail("canceled replace outcome");
+        expectText(dst_shared, "OLD", "canceled replace touched the old folder");
+        expectText(dst_only, "KEEP", "canceled replace emptied the old folder");
+        while (!holdsOnly(&fs, parent, "tree")) {
+            if (clock.nowMs() - start > 40_000) fail("canceled replace left its folder behind");
+            _ = c.usleep(5_000);
+        }
+    }
     {
         const job = fs.startCopy(src, dst, .{ .dir_mode = "replace" }) catch failErr("replace copy", fs.lastErr());
         if (!collectJob(&fs, job, 20_000).is("done")) fail("replace copy outcome");
@@ -4598,6 +4619,17 @@ const GitRepo = struct {
 fn copyInto(dst: []u8, len: *usize, src: []const u8) void {
     len.* = @min(src.len, dst.len);
     @memcpy(dst[0..len.*], src[0..len.*]);
+}
+
+/// Whether `dir` holds `name` and nothing else, hidden leftovers included.
+fn holdsOnly(fs: *fsdrive.Fs, dir: []const u8, name: []const u8) bool {
+    var listing = fs.list(dir) catch failErr("listing", fs.lastErr());
+    defer listing.deinit();
+    return listing.entries.len == 1 and std.mem.eql(u8, listing.entries[0].name, name);
+}
+
+fn expectOnly(fs: *fsdrive.Fs, dir: []const u8, name: []const u8) void {
+    if (!holdsOnly(fs, dir, name)) failErr("more or less than one name is left in", dir);
 }
 
 /// Run `tree_files` on `root` and compare the names it sends.

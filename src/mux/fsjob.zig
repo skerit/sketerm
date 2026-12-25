@@ -126,7 +126,7 @@ pub const Spec = struct {
     conflict: []const u8 = "",
     /// copy of a directory onto an existing directory: "" / "merge"
     /// recurses and keeps destination-only entries (Finder merge),
-    /// "replace" removes the destination tree first.
+    /// "replace" swaps the finished copy in and removes the old tree.
     dir_mode: []const u8 = "",
     /// copy: a failed attempt keeps its stage for a later job to continue.
     keep_partial: bool = false,

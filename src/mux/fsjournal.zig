@@ -22,9 +22,8 @@ pub const Record = struct {
     /// copy: per-entry collision policy inside a tree. Persisted
     /// because it is a SEMANTIC choice — a job restarted after a
     /// daemon crash must not start overwriting what the user chose to
-    /// skip. `dir_mode` deliberately is NOT persisted: replacing the
-    /// destination already happened before any copying, and doing it
-    /// again on restart would only destroy the partial result.
+    /// skip. `dir_mode` is not: a copy never restarts by itself, and
+    /// whoever retries it says again what to do.
     conflict: []const u8 = "",
     no_replace: bool = false,
     /// cross_copy: this job is a MOVE (source deleted after verify).

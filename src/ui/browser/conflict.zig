@@ -500,11 +500,8 @@ fn refreshButtons(self: *BrowserView, item: *Item) void {
     }
     if (item.mergeable()) {
         choiceButton(self, buttons, "Merge (files only in the destination stay)", .merge, false);
-        // Replacing a folder means deleting what is there first, which
-        // only the daemon-side copy can express; a cross-host paste
-        // gets merge rather than a button that cannot work.
         if (item.sameHost())
-            choiceButton(self, buttons, "Replace (delete the destination folder first)", .replace, true);
+            choiceButton(self, buttons, "Replace (the folder in the destination is deleted)", .replace, true);
     } else {
         choiceButton(self, buttons, "Replace", .overwrite, true);
     }

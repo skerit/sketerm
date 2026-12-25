@@ -6,6 +6,7 @@ const platform = @import("../../util/platform.zig");
 const atomicwrite = @import("../../util/atomicwrite.zig");
 const fsjournal = @import("../fsjournal.zig");
 const marker = "user.sketerm.copy-owner";
+const tree_receipt = "tree";
 const max_record = 32 * 1024;
 
 pub const Journal = struct {
@@ -52,6 +53,60 @@ pub const Journal = struct {
         _ = c.rename(old.directory(&from_buf) catch return, self.directory(&to_buf) catch return);
     }
 
+    /// Name the folder a Replace builds beside `dst`, and what stands there
+    /// now: the two swap names, so either may be found under the stage's.
+    pub fn recordTree(self: Journal, dst: []const u8, stage: [:0]const u8, st: *const c.struct_stat, old: *const c.struct_stat) !void {
+        if (!self.enabled()) return;
+        var buf: [4096]u8 = undefined;
+        try self.write(try self.treePath(&buf), .{
+            .dst = dst,
+            .nonce = stage[stage.len - 32 ..],
+            .dev = @intCast(st.st_dev),
+            .ino = @intCast(st.st_ino),
+            .old_ino = @intCast(old.st_ino),
+        });
+    }
+
+    pub fn forgetTree(self: Journal) void {
+        var buf: [4096]u8 = undefined;
+        if (self.enabled()) removeReceipt(self.treePath(&buf) catch return) catch {};
+    }
+
+    /// The folder a killed Replace left beside its destination: the half-built
+    /// new one, or the old one after the swap. Nobody needs either, but it can
+    /// be large, so deleting it is the caller's. An old folder that lost its
+    /// name gets it back here first. Caller holds the job control lock.
+    pub fn leftoverTree(self: Journal, out: []u8) !?[:0]const u8 {
+        if (!self.enabled()) return null;
+        var buf: [4096]u8 = undefined;
+        const p = try self.treePath(&buf);
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const receipt = try readReceipt(p, arena.allocator()) orelse return null;
+        var st: c.struct_stat = undefined;
+        var aside_buf: [4096]u8 = undefined;
+        const aside = try asideOf(try sibling(receipt.dst, receipt.nonce, out), &aside_buf);
+        if (c.lstat(aside, &st) == 0 and st.st_dev == receipt.dev and st.st_ino == receipt.old_ino) {
+            const dst = try arena.allocator().dupeSentinel(u8, receipt.dst, 0);
+            switch (platform.renameNoReplace(aside, dst)) {
+                .ok => {},
+                .exists => return try std.fmt.bufPrintSentinel(out, "{s}", .{aside}, 0),
+                else => return error.RestoreFolder,
+            }
+        }
+        const stage = try sibling(receipt.dst, receipt.nonce, out);
+        if (c.lstat(stage, &st) == 0 and st.st_dev == receipt.dev and
+            (st.st_ino == receipt.ino or st.st_ino == receipt.old_ino)) return stage;
+        try removeReceipt(p);
+        return null;
+    }
+
+    fn treePath(self: Journal, buf: []u8) ![:0]u8 {
+        const root = try self.directory(buf);
+        const name = try std.fmt.bufPrintSentinel(buf[root.len..], "/" ++ tree_receipt, .{}, 0);
+        return buf[0 .. root.len + name.len :0];
+    }
+
     /// Forget a receipt directory that holds nothing, so `staged` means a stage.
     pub fn dropEmpty(self: Journal) void {
         var buf: [4096]u8 = undefined;
@@ -89,6 +144,11 @@ pub const Journal = struct {
         defer _ = c.closedir(dir);
         while (c.readdir(dir)) |entry| {
             const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry.*.d_name)));
+            if (std.mem.eql(u8, name, tree_receipt)) {
+                var tree_buf: [4096]u8 = undefined;
+                _ = try self.leftoverTree(&tree_buf);
+                continue;
+            }
             const link = std.mem.eql(u8, name, "link");
             if (!link and name.len != 64) continue;
             var buf: [4096]u8 = undefined;
@@ -110,16 +170,20 @@ pub const Journal = struct {
             .ino = @intCast(st.st_ino),
             .marked = mark and platform.lsetxattr(stage, marker, nonce),
         };
+        var buf: [4096]u8 = undefined;
+        try self.write(try self.path(link, dst, &buf), receipt);
+    }
+
+    fn write(self: Journal, p: [:0]const u8, receipt: Receipt) !void {
         var bytes: [max_record]u8 = undefined;
         var writer = std.Io.Writer.fixed(&bytes);
         try std.json.Stringify.value(receipt, .{}, &writer);
         var buf: [4096]u8 = undefined;
-        const root = try self.directory(&buf);
-        const rc = c.mkdir(root, 0o700);
+        const rc = c.mkdir(try self.directory(&buf), 0o700);
         if (rc != 0 and std.posix.errno(rc) != .EXIST) return error.CreateReceipts;
         // Not durable: power loss can only orphan an unsynced stage, and two
         // extra fsyncs per file doubled the cost of small-file tree copies.
-        try atomicwrite.writeCacheFile(try self.path(link, dst, &buf), writer.buffered(), 0o600);
+        try atomicwrite.writeCacheFile(p, writer.buffered(), 0o600);
     }
 
     /// Never adopt or remove a name that no longer identifies our stage.
@@ -130,20 +194,9 @@ pub const Journal = struct {
     }
 
     fn resolve(self: Journal, p: [:0]const u8, link: bool, dst: ?[]const u8, out: []u8) !?Owned {
-        const fd = c.open(p, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC);
-        if (fd < 0) {
-            if (std.posix.errno(fd) == .NOENT) return null;
-            return error.OpenReceipt;
-        }
-        defer _ = c.close(fd);
-        var bytes: [max_record]u8 = undefined;
-        const n = c.read(fd, &bytes, bytes.len);
-        if (n <= 0 or n == bytes.len) return error.ReadReceipt;
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        const receipt = try std.json.parseFromSliceLeaky(Receipt, arena.allocator(), bytes[0..@intCast(n)], .{});
-        if (receipt.nonce.len != 32 or std.mem.indexOfScalar(u8, receipt.dst, 0) != null) return error.InvalidReceipt;
-        for (receipt.nonce) |b| if (!std.ascii.isHex(b)) return error.InvalidReceipt;
+        const receipt = try readReceipt(p, arena.allocator()) orelse return null;
         var expected: [4096]u8 = undefined;
         if (!std.mem.eql(u8, p, try self.path(link, receipt.dst, &expected))) return error.InvalidReceipt;
         const stage = try sibling(receipt.dst, receipt.nonce, out);
@@ -163,12 +216,30 @@ pub const Journal = struct {
     }
 };
 
+fn readReceipt(p: [:0]const u8, arena: std.mem.Allocator) !?Receipt {
+    const fd = c.open(p, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC);
+    if (fd < 0) {
+        if (std.posix.errno(fd) == .NOENT) return null;
+        return error.OpenReceipt;
+    }
+    defer _ = c.close(fd);
+    const bytes = try arena.alloc(u8, max_record);
+    const n = c.read(fd, bytes.ptr, bytes.len);
+    if (n <= 0 or n == bytes.len) return error.ReadReceipt;
+    const receipt = try std.json.parseFromSliceLeaky(Receipt, arena, bytes[0..@intCast(n)], .{});
+    if (receipt.nonce.len != 32 or std.mem.indexOfScalar(u8, receipt.dst, 0) != null) return error.InvalidReceipt;
+    for (receipt.nonce) |b| if (!std.ascii.isHex(b)) return error.InvalidReceipt;
+    return receipt;
+}
+
 const Receipt = struct {
     dst: []const u8,
     nonce: []const u8,
     dev: u64,
     ino: u64,
-    marked: bool,
+    marked: bool = false,
+    /// Replace: what stood at `dst` when the stage was made.
+    old_ino: u64 = 0,
 
     fn owns(self: Receipt, path: [:0]const u8, st: *const c.struct_stat, link: bool) bool {
         const kind: c_uint = if (link) c.S_IFLNK else c.S_IFREG;
@@ -185,6 +256,11 @@ pub const Owned = struct { path: [:0]const u8, st: c.struct_stat };
 fn sibling(dst: []const u8, nonce: []const u8, buf: []u8) ![:0]const u8 {
     const parent = std.fs.path.dirname(dst) orelse ".";
     return std.fmt.bufPrintSentinel(buf, "{s}/.sketerm-copy-{s}", .{ if (std.mem.eql(u8, parent, "/")) "" else parent, nonce }, 0);
+}
+
+/// Where a Replace keeps the old folder on a filesystem that cannot swap names.
+pub fn asideOf(stage: []const u8, buf: []u8) ![:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s}-old", .{stage}, 0);
 }
 
 pub fn fresh(dst: []const u8, buf: []u8) ?[:0]const u8 {

@@ -264,8 +264,7 @@ fn stagedCopyFor(self: *Daemon, src: []const u8, dst: []const u8) u64 {
 /// Respawn a terminally-failed transfer job from its journal, keeping
 /// its id — and therefore its staged partials, destination stage,
 /// quarantine and durable move phase. The new attempt's client_token
-/// replaces the spent one, and so does a same-host copy's policy, except
-/// `dir_mode`: replacing again would delete the partial result. A
+/// replaces the spent one, and so does a same-host copy's policy. A
 /// cross-host transfer keeps the policy its phases were journaled under.
 /// Returns null when the journal is gone or the respawn fails; the caller
 /// then replays the terminal state.
@@ -287,7 +286,11 @@ fn restartFsJobFromJournal(self: *Daemon, cl: *Client, existing: *FsJob, r: FsOp
         .client_token = r.client_token,
         .transfer_token = rec.transfer_token,
         .resumable = true,
-        .copy = if (op == .copy) .{ .conflict = r.conflict, .no_replace = r.no_replace } else .{ .conflict = rec.conflict, .no_replace = rec.no_replace },
+        .copy = .{
+            .conflict = if (op == .copy) r.conflict else rec.conflict,
+            .dir_mode = if (op == .copy) r.dir_mode else "",
+            .no_replace = if (op == .copy) r.no_replace else rec.no_replace,
+        },
         .delete_src = rec.delete_src,
         .verify = if (op == .copy) r.verify else rec.verify,
         .phase = rec.phase,
@@ -708,6 +711,41 @@ fn cancelCopy(self: *Daemon, job: *FsJob) !void {
     job.terminal_pending = job.out_fd >= 0;
 }
 
+fn hasStages(self: *Daemon, job: *const FsJob) bool {
+    return job.op == .copy and !job.ephemeral and (CopyJournal{ .dir = self.fs_job_dir, .id = job.id }).staged();
+}
+
+/// A killed Replace leaves a whole folder behind (`Journal.leftoverTree`).
+/// That is too much to delete in the poll loop, so a job of its own does it.
+pub fn sweepCopyTrees(self: *Daemon) void {
+    var i: usize = 0;
+    while (i < self.fs_jobs.items.len) : (i += 1) {
+        const job = self.fs_jobs.items[i];
+        if (!job.sweep_tree or job.out_fd >= 0) continue;
+        const journal = CopyJournal{ .dir = self.fs_job_dir, .id = job.id };
+        const guard = journal.lock() catch |err| {
+            // A helper that outlived the daemon still works on it.
+            if (err != error.CopyBusy) job.sweep_tree = false;
+            continue;
+        };
+        defer if (guard) |held| held.release();
+        job.sweep_tree = false;
+        var buf: [4096]u8 = undefined;
+        const left = journal.leftoverTree(&buf) catch |err| {
+            log.warn("fs job {d}: cannot settle its replaced folder ({s})", .{ job.id, @errorName(err) });
+            continue;
+        } orelse {
+            journal.dropEmpty();
+            continue;
+        };
+        const sweep = spawnFsJob(self, null, .delete_tree, self.next_fs_job_id, .{ .src = left }) catch |err| {
+            log.warn("fs job {d}: cannot delete the leftover {s} ({s})", .{ job.id, left, @errorName(err) });
+            continue;
+        };
+        self.next_fs_job_id = sweep.id +| 1;
+    }
+}
+
 pub fn deleteFsJobJournal(self: *Daemon, id: u64) void {
     const guard = fsjournal.lockControl(self.fs_job_dir, id) catch return;
     const journal = CopyJournal{ .dir = self.fs_job_dir, .id = id };
@@ -891,6 +929,7 @@ pub fn restoredFsJob(self: *Daemon, rec: fsjournal.Record, op: FsJob.Op, state: 
     job.setMessage(rec.message);
     setFsJobErrorKind(job, rec.error_kind);
     job.setPhase(rec.phase);
+    job.sweep_tree = hasStages(self, job);
     self.fs_jobs.append(self.allocator, job) catch {
         job.deinit(false);
         return null;
@@ -987,10 +1026,6 @@ pub fn restoreFsJobs(self: *Daemon) void {
                 };
                 continue;
             }
-            // dir_mode is deliberately absent: the destination was
-            // already replaced before any bytes moved, so a
-            // restart merges into the partial result instead of
-            // destroying it.
             _ = spawnFsJob(self, null, op, rec.id, .{
                 .src = rec.src,
                 .dst = rec.dst,
@@ -1739,6 +1774,7 @@ pub fn fsJobExited(self: *Daemon, job: *FsJob) void {
     job.releaseOwnedSource();
     _ = c.close(job.out_fd);
     job.out_fd = -1;
+    job.sweep_tree = hasStages(self, job);
     var emit_terminal = job.terminal_pending;
     if (!job.finished()) {
         if (cancelNeedsDurableFence(job.op, job.delete_src, job.no_replace)) {

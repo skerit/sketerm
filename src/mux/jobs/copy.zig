@@ -30,6 +30,7 @@ pub fn runCopy(job: *const Job) u8 {
     const lock = journal.lock() catch return job.emitError("cannot claim copy journal");
     defer if (lock) |guard| guard.release();
     if (spec.inherit_job != 0) journal.inherit(spec.inherit_job);
+    reclaimTree(journal);
     const result = runLocked(job, journal);
     if (result == 0) journal.cleanup() catch return job.emitError("cannot retire copy stage") else journal.dropEmpty();
     return result;
@@ -46,7 +47,7 @@ fn runLocked(job: *const Job, journal: Journal) u8 {
     var st: c.struct_stat = undefined;
     if (!statOf(spec.src, &st, false)) return job.emitErrno("stat src");
 
-    if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) return runCopyTree(job);
+    if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) return runCopyTree(job, journal);
     if ((st.st_mode & c.S_IFMT) == c.S_IFLNK) return runCopyRootLink(job, journal);
 
     var progress = Progress{
@@ -329,9 +330,8 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
 ///
 /// A destination directory that already exists is MERGED by default:
 /// the walk recurses into it and entries that exist only there are
-/// left alone. `dir_mode = "replace"` deletes the destination tree
-/// first, so those entries are gone.
-fn runCopyTree(job: *const Job) u8 {
+/// left alone. `dir_mode = "replace"` is `replaceTree`.
+fn runCopyTree(job: *const Job, journal: Journal) u8 {
     const allocator = job.allocator;
     const spec = job.spec;
     var progress = Progress{};
@@ -345,20 +345,20 @@ fn runCopyTree(job: *const Job) u8 {
     if (opts.no_replace and opts.replace)
         return job.emitError("no_replace conflicts with dir_mode=replace");
     if (opts.replace) {
-        var dst_st: c.struct_stat = undefined;
-        if (statOf(spec.dst, &dst_st, false)) {
-            var drop = Progress{ .quiet = true };
-            const removed = if ((dst_st.st_mode & c.S_IFMT) == c.S_IFDIR)
-                deleteTreeDir(spec.dst, &drop)
-            else blk: {
-                var z: [4096]u8 = undefined;
-                break :blk c.unlink(pathz.pathZ(&z, spec.dst) catch
-                    return job.emitError("path too long")) == 0;
-            };
-            if (!removed) return job.emitErrno("replace destination");
-        }
+        var old: c.struct_stat = undefined;
+        if (statOf(spec.dst, &old, false)) return replaceTree(job, journal, &old, &before, &progress);
+        if (std.posix.errno(@as(c_int, -1)) != .NOENT) return job.emitErrno("stat destination");
     }
-    switch (copyTreeDir(allocator, spec.src, spec.dst, opts, &progress, true)) {
+    if (copyWholeTree(job, spec.dst, opts, &before, &progress)) |failed| return failed;
+    job.emitCopyDone(&progress);
+    return 0;
+}
+
+/// Copy the source tree to `dst` and prove it did not change meanwhile.
+/// A failure is reported, and is the job's exit status.
+fn copyWholeTree(job: *const Job, dst: []const u8, opts: CopyOpts, before: *const [Sha256.digest_length]u8, progress: *Progress) ?u8 {
+    const spec = job.spec;
+    switch (copyTreeDir(job.allocator, spec.src, dst, opts, progress, true)) {
         .ok => {},
         .err => |m| return job.emitError(m),
         .errno => |what| return job.emitErrno(what),
@@ -368,15 +368,95 @@ fn runCopyTree(job: *const Job) u8 {
     var after_total: u64 = 0;
     var after_files: u64 = 0;
     var after_hash = Sha256.init(.{});
-    if (!sizeTree(allocator, spec.src, &after_total, &after_files, &after_hash))
+    if (!sizeTree(job.allocator, spec.src, &after_total, &after_files, &after_hash))
         return job.emitError("source tree changed while it was copied; final listing failed");
     var after: [Sha256.digest_length]u8 = undefined;
     after_hash.final(&after);
     if (after_total != progress.total or after_files != progress.entries_total or
-        !std.mem.eql(u8, &before, &after))
+        !std.mem.eql(u8, before, &after))
         return job.emitError("source tree changed while it was copied; source fingerprint drifted");
-    job.emitCopyDone(&progress);
+    return null;
+}
+
+/// Put a copy of the source where `old` stands. The new folder is built beside
+/// it and the two swap names once the copy is complete, so a Replace that
+/// fails, is canceled or gets killed leaves the old folder whole, and the
+/// source may lie inside the folder it replaces. Needs room for both.
+fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, before: *const [Sha256.digest_length]u8, progress: *Progress) u8 {
+    const spec = job.spec;
+    var src: c.struct_stat = undefined;
+    if (!statOf(spec.src, &src, false)) return job.emitErrno("stat src");
+    if (sameFile(&src, old)) return job.emitError("source and destination are the same folder");
+    var dst_buf: [4096]u8 = undefined;
+    const dst = pathz.pathZ(&dst_buf, spec.dst) catch return job.emitError("path too long");
+    var stage_buf: [4096]u8 = undefined;
+    const stage = stages.fresh(spec.dst, &stage_buf) orelse return job.emitError("cannot name copy stage");
+    if (c.mkdir(stage, @intCast(src.st_mode & 0o7777 | 0o700)) != 0) return job.emitErrno("create copy stage");
+    var owned: c.struct_stat = undefined;
+    if (!statOf(stage, &owned, false)) return job.emitErrno("stat copy stage");
+    journal.recordTree(spec.dst, stage, &owned, old) catch {
+        _ = c.rmdir(stage);
+        return job.emitError("cannot journal copy stage");
+    };
+    defer journal.forgetTree();
+    // Private folder, so entries need no receipts and meet no collisions.
+    if (copyWholeTree(job, stage, .{ .verify = spec.verify }, before, progress)) |failed| {
+        dropTree(stage);
+        return failed;
+    }
+    const denied = 0o700 & ~src.st_mode;
+    if (denied != 0) _ = c.chmod(stage, @intCast(owned.st_mode & 0o7777 & ~denied));
+
+    var aside_buf: [4096]u8 = undefined;
+    var replaced = stage;
+    common.delayForTest("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS");
+    switch (platform.renameExchange(stage, dst)) {
+        .ok => {},
+        .unsupported => {
+            replaced = stages.asideOf(stage, &aside_buf) catch {
+                dropTree(stage);
+                return job.emitError("path too long");
+            };
+            if (c.rename(dst, replaced) != 0) {
+                const failed = job.emitErrno("move the old folder aside");
+                dropTree(stage);
+                return failed;
+            }
+            if (c.rename(stage, dst) != 0) {
+                const failed = job.emitErrno("install the new folder");
+                _ = platform.renameNoReplace(replaced, dst);
+                dropTree(stage);
+                return failed;
+            }
+        },
+        .cross_device, .failed => {
+            const failed = job.emitError("cannot swap in the new folder; the old one is untouched");
+            dropTree(stage);
+            return failed;
+        },
+    }
+    if (!fsyncParent(spec.dst)) return job.emitErrno("fsync destination parent");
+    dropTree(replaced);
+    if (statOf(replaced, &owned, false)) {
+        var msg: [180]u8 = undefined;
+        return job.emitError(std.fmt.bufPrint(&msg, "replaced, but some of the old folder could not be deleted and is now {s}", .{std.fs.path.basename(replaced)}) catch "replaced, but some of the old folder could not be deleted");
+    }
+    job.emitCopyDone(progress);
     return 0;
+}
+
+fn dropTree(path: [:0]const u8) void {
+    var st: c.struct_stat = undefined;
+    if (!statOf(path, &st, false)) return;
+    var quiet = Progress{ .quiet = true };
+    if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) _ = deleteTreeDir(path, &quiet) else _ = c.unlink(path);
+}
+
+/// Delete what a killed Replace of this job left behind.
+fn reclaimTree(journal: Journal) void {
+    var buf: [4096]u8 = undefined;
+    dropTree((journal.leftoverTree(&buf) catch return) orelse return);
+    journal.forgetTree();
 }
 
 fn stampU64(hash: *Sha256, value: u64) void {
@@ -996,4 +1076,104 @@ test "copyOneFile resumes a stage interrupted after applying read-only source pe
     try t.expect(statOf(dst, &installed, false) and sameFile(&installed, &owned));
     try t.expectEqual(0o444, installed.st_mode & 0o7777);
     try t.expectEqual(hashPrefix(src, 8, null).?, hashPrefix(dst, 8, null).?);
+}
+
+test "a Replace keeps the old folder until the new one is complete" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("copy-replace") orelse return error.SkipZigTest;
+    defer td.remove();
+    const Limit = struct {
+        const Pair = extern struct { cur: u64, max: u64 };
+        extern "c" fn setrlimit(resource: c_int, limit: *const Pair) c_int;
+        fn die(_: c_int) callconv(.c) void {
+            c._exit(73);
+        }
+    };
+    const Rig = struct {
+        root: []const u8,
+
+        fn at(self: @This(), buf: *[256]u8, name: []const u8) [:0]const u8 {
+            return std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ self.root, name }, 0) catch unreachable;
+        }
+        fn dir(self: @This(), name: []const u8) !void {
+            var buf: [256]u8 = undefined;
+            try t.expect(c.mkdir(self.at(&buf, name), 0o700) == 0);
+        }
+        fn put(self: @This(), name: []const u8, data: []const u8) !void {
+            var buf: [256]u8 = undefined;
+            try seedCopyFile(self.at(&buf, name), data);
+        }
+        fn has(self: @This(), name: []const u8, data: []const u8) bool {
+            var buf: [256]u8 = undefined;
+            var st: c.struct_stat = undefined;
+            const path = self.at(&buf, name);
+            if (!statOf(path, &st, false) or st.st_size != data.len) return false;
+            var want: [Sha256.digest_length]u8 = undefined;
+            Sha256.hash(data, &want, .{});
+            return std.mem.eql(u8, &want, &(hashPrefix(path, data.len, null) orelse return false));
+        }
+        fn replace(self: @This(), src: []const u8, dst: []const u8) u8 {
+            var bufs: [3][256]u8 = undefined;
+            return runCopy(&.{ .allocator = t.allocator, .spec = .{ .src = self.at(&bufs[0], src), .dst = self.at(&bufs[1], dst), .dir_mode = "replace", .journal_dir = self.at(&bufs[2], "jobs"), .job_id = 9 } });
+        }
+    };
+    const rig = Rig{ .root = td.path() };
+    const big = try t.allocator.alloc(u8, 256 * 1024);
+    defer t.allocator.free(big);
+    @memset(big, 'n');
+    for ([_][]const u8{ "jobs", "new", "old", "old/new" }) |name| try rig.dir(name);
+    try rig.put("new/a", "fits");
+    try rig.put("new/big", big);
+    try rig.put("old/mine", "kept");
+    try rig.put("old/new/inner", "inner");
+
+    // A full disk, then a helper killed half way.
+    var jobs_buf: [256]u8 = undefined;
+    const journal = Journal{ .dir = rig.at(&jobs_buf, "jobs"), .id = 9 };
+    for ([_]bool{ false, true }) |killed| {
+        const pid = c.fork();
+        if (pid == 0) {
+            _ = c.signal(c.SIGXFSZ, if (killed) &Limit.die else c.SIG_IGN);
+            if (Limit.setrlimit(1, &.{ .cur = 96 * 1024, .max = 96 * 1024 }) != 0) c._exit(2);
+            c._exit(rig.replace("new", "old"));
+        }
+        var status: c_int = 0;
+        try t.expectEqual(pid, c.waitpid(pid, &status, 0));
+        try t.expectEqual(@as(c_int, if (killed) 73 else 1), c.WEXITSTATUS(status));
+        try t.expect(rig.has("old/mine", "kept") and rig.has("old/new/inner", "inner"));
+        try t.expectEqual(@as(usize, @intFromBool(killed)), try countStages(td.path()));
+        try t.expectEqual(killed, journal.staged());
+    }
+
+    // The same folder under two names is no replacement at all.
+    var bufs: [2][256]u8 = undefined;
+    try t.expect(c.symlink(td.pathZ(), rig.at(&bufs[0], "alias")) == 0);
+    try t.expectEqual(@as(u8, 1), rig.replace("alias/old", "old"));
+    try t.expect(rig.has("old/mine", "kept"));
+
+    // The source may lie inside what it replaces.
+    try t.expectEqual(@as(u8, 0), rig.replace("old/new", "old"));
+    try t.expect(rig.has("old/inner", "inner") and !rig.has("old/mine", "kept"));
+    try t.expectEqual(@as(u8, 0), rig.replace("new", "old"));
+    try t.expect(rig.has("old/big", big) and rig.has("old/a", "fits") and !rig.has("old/inner", "inner"));
+    try t.expectEqual(@as(usize, 0), try countStages(td.path()));
+    try t.expect(!journal.staged());
+
+    // Killed on a filesystem that cannot swap names: the old folder was only
+    // moved aside, and gets its name back.
+    var stage_buf: [4096]u8 = undefined;
+    const old = rig.at(&bufs[0], "old");
+    const stage = stages.fresh(old, &stage_buf) orelse return error.NoStage;
+    try t.expect(c.mkdir(stage, 0o700) == 0);
+    var made: c.struct_stat = undefined;
+    var was: c.struct_stat = undefined;
+    try t.expect(statOf(stage, &made, false) and statOf(old, &was, false));
+    try journal.recordTree(old, stage, &made, &was);
+    var aside_buf: [4096]u8 = undefined;
+    try t.expect(c.rename(old, try stages.asideOf(stage, &aside_buf)) == 0);
+    var left_buf: [4096]u8 = undefined;
+    try t.expectEqualStrings(stage, (try journal.leftoverTree(&left_buf)).?);
+    try t.expect(rig.has("old/a", "fits"));
+    reclaimTree(journal);
+    try t.expectEqual(@as(usize, 0), try countStages(td.path()));
 }

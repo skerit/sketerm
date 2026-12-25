@@ -2959,6 +2959,8 @@ pub const FsJob = struct {
     /// Helper died after a durable cross-move boundary; reap replaces
     /// it with a recovery helper before exposing a terminal failure.
     restart_pending: bool = false,
+    /// copy: a killed Replace may have left a folder (`sweepCopyTrees`).
+    sweep_tree: bool = false,
     recovery_attempts: u32 = 0,
     resumable: bool = false,
     /// Short-lived client-owned helper: no journal/history and killed
@@ -7467,6 +7469,7 @@ pub const Daemon = struct {
         {
             self.pumpFsJobCancelElections();
             self.restartCrashedFsJobs();
+            daemon_fsjobs.sweepCopyTrees(self);
             for (self.fs_jobs.items) |j| {
                 if (j.cancel_client) |cancel_client| {
                     if (cancel_client.dead) {
