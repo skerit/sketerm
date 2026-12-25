@@ -380,343 +380,147 @@ pub const PositionCursor = struct {
 // ── Tests ──────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const alloc = testing.allocator;
 
-fn makeRow(allocator: std.mem.Allocator, text: []const u8, cols: u16, continues: bool) !Line {
-    const cells = try allocator.alloc(Cell, cols);
-    @memset(cells, .{});
-    for (text, 0..) |b, i| {
-        if (i >= cols) break;
-        cells[i] = .{ .rune = b };
+/// Rows as text and back: `/` between two rows, `+` before one that continues the row above,
+/// `·` an empty cell, `[界]` a wide character and its second half.
+fn readRows(text: []const u8) ![]Line {
+    var rows: std.ArrayList(Line) = .empty;
+    errdefer freeRows(rows.items);
+    var it = std.mem.splitScalar(u8, text, '/');
+    while (it.next()) |row| {
+        const continues = std.mem.startsWith(u8, row, "+");
+        var cells: std.ArrayList(Cell) = .empty;
+        errdefer cells.deinit(alloc);
+        var wide = false;
+        var runes = (try std.unicode.Utf8View.init(row[@intFromBool(continues)..])).iterator();
+        while (runes.nextCodepoint()) |rune| switch (rune) {
+            '[' => wide = true,
+            ']' => try cells.append(alloc, .{ .flags = wide_cont }),
+            else => {
+                try cells.append(alloc, .{ .rune = if (rune == '·') 0 else rune, .flags = if (wide) wide_left else 0 });
+                wide = false;
+            },
+        };
+        try rows.append(alloc, .{ .cells = try cells.toOwnedSlice(alloc), .continues_above = continues, .dirty = true });
     }
-    return .{ .cells = cells, .continues_above = continues, .dirty = true };
+    return rows.toOwnedSlice(alloc);
 }
 
-fn putWide(cells: []Cell, col: usize, rune: u32) void {
-    cells[col] = .{ .rune = rune, .flags = wide_left };
-    cells[col + 1] = .{ .flags = wide_cont };
+fn freeRows(rows: []Line) void {
+    for (rows) |*row| row.deinit(alloc);
+    alloc.free(rows);
 }
 
-test "build groups continuations into logical lines" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var rows = [_]Line{
-        try makeRow(a, "hello", 5, false),
-        try makeRow(a, "world", 5, true), // soft-wrap continuation
-        try makeRow(a, "next", 5, false),
+fn printCells(out: *std.Io.Writer, cells: []const Cell) !void {
+    for (cells) |cell| {
+        if (cell.flags & wide_left != 0) try out.writeByte('[');
+        const rune: u21 = if (cell.flags & wide_cont != 0) ']' else if (cell.rune == 0) '·' else @intCast(cell.rune);
+        try out.print("{u}", .{rune});
+    }
+}
+
+fn expectRows(want: []const u8, rows: []const Line) !void {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    for (rows, 0..) |row, i| {
+        if (i > 0) try out.writer.writeByte('/');
+        if (row.continues_above) try out.writer.writeByte('+');
+        try printCells(&out.writer, row.cells);
+    }
+    try testing.expectEqualStrings(want, out.written());
+}
+
+/// The logical lines of some rows.
+const Lines = struct {
+    pool: Pool,
+    rows: []Line,
+    list: std.ArrayList(Logical),
+
+    fn init(text: []const u8) !Lines {
+        var pool = try Pool.init(alloc);
+        errdefer pool.deinit();
+        const rows = try readRows(text);
+        errdefer freeRows(rows);
+        const list = try build(alloc, rows, false, &pool);
+        return .{ .pool = pool, .rows = rows, .list = list };
+    }
+
+    fn deinit(self: *Lines) void {
+        for (self.list.items) |*line| line.cells.deinit(alloc);
+        self.list.deinit(alloc);
+        freeRows(self.rows);
+        self.pool.deinit();
+    }
+
+    fn expect(self: *const Lines, want: []const u8) !void {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        for (self.list.items, 0..) |line, i| {
+            if (i > 0) try out.writer.writeByte('/');
+            try printCells(&out.writer, line.cells.items);
+        }
+        try testing.expectEqualStrings(want, out.written());
+    }
+};
+
+test "rows become logical lines, and those the rows of another width" {
+    const cases = [_]struct { []const u8, []const u8, u16, []const u8 }{
+        .{ "hello/+world/next·", "helloworld/next·", 10, "helloworld/next······" },
+        .{ "hello/+wor··", "hellowor··", 10, "hellowor··" },
+        .{ "hellowor", "hellowor", 4, "hell/+owor" },
+        .{ "hi···/x····", "hi···/x····", 2, "hi/x·" },
+        .{ "ab[界]", "ab[界]", 4, "ab[界]" },
+        .{ "ab[界]c", "ab[界]c", 4, "ab[界]/+c···" },
+        .{ "ab[界]c", "ab[界]c", 3, "ab·/+[界]c" },
+        .{ "ab·/+[界]c", "ab[界]c", 5, "ab[界]c" },
+        // One column cannot hold a wide character, but a refusal would fail the whole resize.
+        .{ "[界][畍]", "[界][畍]", 1, "界/+畍" },
     };
-    defer for (&rows) |*r| r.deinit(a);
-    var logicals = try build(a, &rows, false, &pool);
-    defer {
-        for (logicals.items) |*ll| ll.cells.deinit(a);
-        logicals.deinit(a);
+    for (cases) |case| {
+        const before, const built, const width, const after = case;
+        var lines = try Lines.init(before);
+        defer lines.deinit();
+        try lines.expect(built);
+
+        trim(&lines.list, alloc, &lines.pool);
+        const rows = try rechunk(alloc, lines.list.items, width);
+        defer freeRows(rows);
+        try expectRows(after, rows);
+
+        // Each character stands where the two position functions say.
+        for (lines.rows, 0..) |row, r| for (row.cells, 0..) |cell, c| {
+            if (cell.rune == 0 and !isWideCont(cell)) continue;
+            const source = positionInLogicals(lines.rows, r, @intCast(c), &lines.pool);
+            const at = positionAfterRechunk(lines.list.items, rows, source.idx, source.col, width);
+            const want = if (width == 1 and isWideCont(cell)) row.cells[c - 1] else cell;
+            try testing.expectEqual(want.rune, rows[at.row].cells[at.col].rune);
+        };
     }
-    try testing.expectEqual(@as(usize, 2), logicals.items.len);
-    try testing.expectEqual(@as(usize, 10), logicals.items[0].cells.items.len);
-    try testing.expectEqual(@as(u32, 'h'), logicals.items[0].cells.items[0].rune);
-    try testing.expectEqual(@as(u32, 'w'), logicals.items[0].cells.items[5].rune);
-    try testing.expectEqual(@as(usize, 5), logicals.items[1].cells.items.len);
 }
 
-test "trim drops trailing blank cells from each logical line" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var rows = [_]Line{
-        try makeRow(a, "hi", 5, false),
-        try makeRow(a, "x", 5, false),
-    };
-    defer for (&rows) |*r| r.deinit(a);
-    var logicals = try build(a, &rows, false, &pool);
-    defer {
-        for (logicals.items) |*ll| ll.cells.deinit(a);
-        logicals.deinit(a);
-    }
-    try testing.expectEqual(@as(usize, 5), logicals.items[0].cells.items.len);
-    trim(&logicals, a, &pool);
-    try testing.expectEqual(@as(usize, 2), logicals.items.len);
-    try testing.expectEqual(@as(usize, 2), logicals.items[0].cells.items.len);
-    try testing.expectEqual(@as(usize, 1), logicals.items[1].cells.items.len);
-}
-
-test "trim preserves a wide pair in the final old columns" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var row = try makeRow(a, "ab", 4, false);
-    defer row.deinit(a);
-    putWide(row.cells, 2, 0x754C);
-
-    var logicals = try build(a, &.{row}, false, &pool);
-    defer {
-        for (logicals.items) |*ll| ll.cells.deinit(a);
-        logicals.deinit(a);
-    }
-    trim(&logicals, a, &pool);
-
-    try testing.expectEqual(@as(usize, 4), logicals.items[0].cells.items.len);
-    try testing.expect(isValidWidePair(logicals.items[0].cells.items, 2));
-}
-
-test "build removes only the blank inserted before a wrapped wide pair" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var rows = [_]Line{
-        try makeRow(a, "ab", 3, false),
-        try makeRow(a, "", 3, true),
-    };
-    defer for (&rows) |*row| row.deinit(a);
-    putWide(rows[1].cells, 0, 0x754C);
-    rows[1].cells[2].rune = 'c';
-
-    var logicals = try build(a, &rows, false, &pool);
-    defer {
-        for (logicals.items) |*ll| ll.cells.deinit(a);
-        logicals.deinit(a);
-    }
-    trim(&logicals, a, &pool);
-
-    const cells = logicals.items[0].cells.items;
-    try testing.expectEqual(@as(usize, 5), cells.len);
-    try testing.expectEqual(@as(u32, 'a'), cells[0].rune);
-    try testing.expectEqual(@as(u32, 'b'), cells[1].rune);
-    try testing.expect(isValidWidePair(cells, 2));
-    try testing.expectEqual(@as(u32, 'c'), cells[4].rune);
-}
-
-test "rechunk places a wide pair at exact and off-by-one boundaries" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var row = try makeRow(a, "ab", 5, false);
-    defer row.deinit(a);
-    putWide(row.cells, 2, 0x754C);
-    row.cells[4].rune = 'c';
-
-    var logicals = try build(a, &.{row}, false, &pool);
-    defer {
-        for (logicals.items) |*ll| ll.cells.deinit(a);
-        logicals.deinit(a);
-    }
-    trim(&logicals, a, &pool);
-
-    const exact = try rechunk(a, logicals.items, 4);
-    defer {
-        for (exact) |*line| line.deinit(a);
-        a.free(exact);
-    }
-    try testing.expectEqual(@as(usize, 2), exact.len);
-    try testing.expect(isValidWidePair(exact[0].cells, 2));
-    try testing.expectEqual(@as(u32, 'c'), exact[1].cells[0].rune);
-    try testing.expect(exact[1].continues_above);
-
-    const off_by_one = try rechunk(a, logicals.items, 3);
-    defer {
-        for (off_by_one) |*line| line.deinit(a);
-        a.free(off_by_one);
-    }
-    try testing.expectEqual(@as(usize, 2), off_by_one.len);
-    try testing.expectEqual(@as(u32, 0), off_by_one[0].cells[2].rune);
-    try testing.expect(isValidWidePair(off_by_one[1].cells, 0));
-    try testing.expectEqual(@as(u32, 'c'), off_by_one[1].cells[2].rune);
-
-    const position = positionAfterRechunk(logicals.items, off_by_one, 0, 4, 3);
-    try testing.expectEqual(@as(usize, 1), position.row);
-    try testing.expectEqual(@as(u16, 2), position.col);
-}
-
-test "rechunk repairs malformed wide halves and rejects an impossible width" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var row = try makeRow(a, "", 3, false);
-    defer row.deinit(a);
-    row.cells[0] = .{ .flags = wide_cont };
-    row.cells[1] = .{ .rune = 'x' };
-    row.cells[2] = .{ .rune = 0x754C, .flags = wide_left };
-
-    var logicals = try build(a, &.{row}, false, &pool);
-    defer {
-        for (logicals.items) |*ll| ll.cells.deinit(a);
-        logicals.deinit(a);
-    }
-    const repaired = try rechunk(a, logicals.items, 2);
-    defer {
-        for (repaired) |*line| line.deinit(a);
-        a.free(repaired);
-    }
-    try testing.expectEqual(@as(u8, 0), repaired[0].cells[0].flags);
-    try testing.expectEqual(@as(u32, 'x'), repaired[0].cells[1].rune);
-    try testing.expectEqual(@as(u8, 0), repaired[1].cells[0].flags);
-
-    var valid_row = try makeRow(a, "", 2, false);
-    defer valid_row.deinit(a);
-    putWide(valid_row.cells, 0, 0x754C);
-    var valid = try build(a, &.{valid_row}, false, &pool);
-    defer {
-        for (valid.items) |*ll| ll.cells.deinit(a);
-        valid.deinit(a);
-    }
-    // A one-column grid cannot hold a wide glyph, but failing the
-    // rechunk fails the whole resize: the caller is left with a screen
-    // whose width no longer matches its window. Degrade to a narrow
-    // cell instead.
-    const narrow = try rechunk(a, valid.items, 1);
-    defer {
-        for (narrow) |*line| line.deinit(a);
-        a.free(narrow);
-    }
-    try testing.expectEqual(@as(usize, 1), narrow.len);
-    try testing.expectEqual(@as(u32, 0x754C), narrow[0].cells[0].rune);
-    try testing.expectEqual(@as(u8, 0), narrow[0].cells[0].flags);
-}
-
-test "positionAfterRechunk stays in range on a one-column grid" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var row = try makeRow(a, "", 4, false);
-    defer row.deinit(a);
-    putWide(row.cells, 0, 0x754C);
-    putWide(row.cells, 2, 0x754D);
-
-    var logicals = try build(a, &.{row}, false, &pool);
-    defer {
-        for (logicals.items) |*ll| ll.cells.deinit(a);
-        logicals.deinit(a);
-    }
-    trim(&logicals, a, &pool);
-    const rows = try rechunk(a, logicals.items, 1);
-    defer {
-        for (rows) |*line| line.deinit(a);
-        a.free(rows);
-    }
-    // Every logical column must map inside the one-column grid; the
-    // second pair used to walk `col` past `width` and then underflow
-    // `width - col`.
-    var col: u32 = 0;
-    while (col < 4) : (col += 1) {
-        const p = positionAfterRechunk(logicals.items, rows, 0, col, 1);
-        try testing.expectEqual(@as(u16, 0), p.col);
-        try testing.expect(p.row < rows.len);
-    }
+test "half a wide character becomes an empty cell" {
+    var lines = try Lines.init("]x[界");
+    defer lines.deinit();
+    const rows = try rechunk(alloc, lines.list.items, 2);
+    defer freeRows(rows);
+    try expectRows("·x/+··", rows);
+    trim(&lines.list, alloc, &lines.pool);
+    try lines.expect("·x");
 }
 
 test "PositionCursor incremental seeks match independent mapping across wide pairs and padding" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var row = try makeRow(a, "abcdefghi", 9, false);
-    defer row.deinit(a);
-    putWide(row.cells, 2, 0x754C);
-    putWide(row.cells, 6, 0x754D);
-    var logicals = try build(a, &.{row}, false, &pool);
-    defer {
-        for (logicals.items) |*ll| ll.cells.deinit(a);
-        logicals.deinit(a);
-    }
+    var lines = try Lines.init("ab[界]ef[畍]i");
+    defer lines.deinit();
     for ([_]u16{ 1, 2, 3, 4, 10 }) |width| {
-        const rows = try rechunk(a, logicals.items, width);
-        defer {
-            for (rows) |*ln| ln.deinit(a);
-            a.free(rows);
-        }
+        const rows = try rechunk(alloc, lines.list.items, width);
+        defer freeRows(rows);
         var cursor = PositionCursor{};
         for (0..15) |col| {
-            const expected = positionAfterRechunk(logicals.items, rows, 0, @intCast(col), width);
+            const expected = positionAfterRechunk(lines.list.items, rows, 0, @intCast(col), width);
             for (0..2) |_| {
-                const actual = cursor.seek(logicals.items[0].cells.items, @intCast(col), width, rows.len);
-                try testing.expectEqual(expected.row, actual.row);
-                try testing.expectEqual(expected.col, actual.col);
+                try testing.expectEqual(expected, cursor.seek(lines.list.items[0].cells.items, @intCast(col), width, rows.len));
             }
         }
     }
-}
-
-test "rechunk widens — 'hellowor' in 5-col rows becomes 1 row at 10 cols" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var rows = [_]Line{
-        try makeRow(a, "hello", 5, false),
-        try makeRow(a, "wor", 5, true),
-    };
-    defer for (&rows) |*r| r.deinit(a);
-    var logicals = try build(a, &rows, false, &pool);
-    defer {
-        for (logicals.items) |*ll| ll.cells.deinit(a);
-        logicals.deinit(a);
-    }
-    trim(&logicals, a, &pool);
-    const out = try rechunk(a, logicals.items, 10);
-    defer {
-        for (out) |*r| r.deinit(a);
-        a.free(out);
-    }
-    try testing.expectEqual(@as(usize, 1), out.len);
-    try testing.expectEqual(@as(u32, 'h'), out[0].cells[0].rune);
-    try testing.expectEqual(@as(u32, 'r'), out[0].cells[7].rune);
-    try testing.expect(!out[0].continues_above);
-}
-
-test "rechunk narrows — 'hellowor' in 8-col row becomes 2 rows at 4 cols" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var rows = [_]Line{
-        try makeRow(a, "hellowor", 8, false),
-    };
-    defer for (&rows) |*r| r.deinit(a);
-    var logicals = try build(a, &rows, false, &pool);
-    defer {
-        for (logicals.items) |*ll| ll.cells.deinit(a);
-        logicals.deinit(a);
-    }
-    trim(&logicals, a, &pool);
-    const out = try rechunk(a, logicals.items, 4);
-    defer {
-        for (out) |*r| r.deinit(a);
-        a.free(out);
-    }
-    try testing.expectEqual(@as(usize, 2), out.len);
-    try testing.expect(!out[0].continues_above);
-    try testing.expect(out[1].continues_above);
-    try testing.expectEqual(@as(u32, 'h'), out[0].cells[0].rune);
-    // "hellowor" split at width 4: row 0 = "hell", row 1 = "owor"
-    try testing.expectEqual(@as(u32, 'o'), out[1].cells[0].rune);
-    try testing.expectEqual(@as(u32, 'r'), out[1].cells[3].rune);
-}
-
-test "positionInLogicals: row 1 col 2 in a 2-row logical line → idx 0 col 7" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var rows = [_]Line{
-        try makeRow(a, "hello", 5, false),
-        try makeRow(a, "world", 5, true),
-    };
-    defer for (&rows) |*r| r.deinit(a);
-    const p = positionInLogicals(&rows, 1, 2, &pool);
-    try testing.expectEqual(@as(usize, 0), p.idx);
-    try testing.expectEqual(@as(u32, 7), p.col);
-}
-
-test "positionAfterRechunk: idx 0 col 7 → row 0 col 7 at new_cols=10" {
-    const a = testing.allocator;
-    var pool = try Pool.init(a);
-    defer pool.deinit();
-    var rows = [_]Line{
-        try makeRow(a, "helloworld", 10, false),
-    };
-    defer for (&rows) |*r| r.deinit(a);
-    var logicals = try build(a, &rows, false, &pool);
-    defer {
-        for (logicals.items) |*ll| ll.cells.deinit(a);
-        logicals.deinit(a);
-    }
-    trim(&logicals, a, &pool);
-    const p = positionAfterRechunk(logicals.items, &rows, 0, 7, 10);
-    try testing.expectEqual(@as(usize, 0), p.row);
-    try testing.expectEqual(@as(u16, 7), p.col);
 }
