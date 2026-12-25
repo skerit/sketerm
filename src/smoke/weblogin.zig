@@ -9,6 +9,7 @@ const std = @import("std");
 const appdrive = @import("../ipc/appdrive.zig");
 const c = @import("../c.zig").c;
 const clock = @import("../util/clock.zig");
+const patience = @import("patience.zig");
 const keepassxc = @import("../web/keepassxc.zig");
 const platform = @import("../util/platform.zig");
 const sockpath = @import("../mux/sockpath.zig");
@@ -105,7 +106,7 @@ pub fn run(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock: [:0
     rig.press("alt+shift+u");
     if (!title(&rig, &.{"|jo@example.org|geheim-\u{e4} 1/one"})) return "the login did not go into the form as it is";
     rig.press("alt+shift+u");
-    const shown_by = clock.nowMs() + 10_000;
+    const shown_by = clock.nowMs() + patience.wait(10_000);
     while (!hasPopup(app)) : (rig.pump(100)) {
         if (clock.nowMs() >= shown_by) return "two logins did not come up as a menu";
     }
@@ -131,7 +132,7 @@ pub fn run(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock: [:0
 /// Right-click the search field and take the first row of its menu.
 fn firstOfMenu(rig: *webkeys.Rig) ?[]const u8 {
     rig.clickAt(50, 80, 3);
-    const shown_by = clock.nowMs() + 10_000;
+    const shown_by = clock.nowMs() + patience.wait(10_000);
     while (!hasPopup(rig.app)) : (rig.pump(100)) {
         if (clock.nowMs() >= shown_by) return "a right click on a field opened no menu";
     }
@@ -146,7 +147,7 @@ fn hasPopup(app: *appdrive.App) bool {
 }
 
 fn title(rig: *webkeys.Rig, wanted: []const []const u8) bool {
-    const deadline = clock.nowMs() + 10_000;
+    const deadline = clock.nowMs() + patience.wait(10_000);
     while (clock.nowMs() < deadline) : (rig.pump(150)) {
         for (rig.rows()) |row| for (wanted) |want| if (std.mem.eql(u8, row.title, want)) return true;
     }

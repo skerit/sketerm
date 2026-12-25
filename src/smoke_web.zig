@@ -59,6 +59,7 @@ const smoke_tls = @import("smoke_tls.zig");
 const smoke_pdf = @import("smoke/pdf.zig");
 const tcpserver = @import("smoke/tcpserver.zig");
 const scriptless = @import("smoke/scriptless.zig");
+const rigparts = @import("smoke/parts.zig");
 const FedcmFixture = @import("smoke/fedcm_fixture.zig").FedcmFixture;
 const unixsock = @import("smoke/unixsock.zig");
 const userns = @import("util/userns.zig");
@@ -10825,7 +10826,40 @@ fn runRepaintStage(cl: *Client) void {
     pass("stage 22r repaint fence (still page answered at once; DOM changes and clicks always in the buffer)");
 }
 
+/// Stage 35b's extension archive, "" without one.
+var g_ubo_xpi: []const u8 = "";
+
+fn runUbo(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
+    runUboStage(gpa, exe, dir, g_ubo_xpi);
+}
+
+/// The stages that start a helper of their own, by part.
+const OWN_HELPER = [_]struct { name: [:0]const u8, stages: []const *const fn (std.mem.Allocator, [*:0]const u8, []const u8) void }{
+    .{ .name = "WEBEXT", .stages = &.{ runWebextStage, runActionStage, runWebrequestStage, runExtApiStage, runGmStage } },
+    .{ .name = "UBO", .stages = &.{ runShapeStage, runUbo } },
+    .{ .name = "LIFECYCLE", .stages = &.{ runLifecycleStage, runNetChangeStage, runRefusedStage, runSlowProfileStage } },
+    .{ .name = "SHM", .stages = &.{runSmallShmStage} },
+    .{ .name = "CAPTURE", .stages = &.{ runCaptureStage, runDownloadHoldStage } },
+    .{ .name = "OBSERVE", .stages = &.{ runMultiClientStage, runObserveStage } },
+    .{ .name = "GLOBALS", .stages = &.{runGlobalsStage} },
+    .{ .name = "DT", .stages = &.{runDevtoolsTimingStage} },
+    .{ .name = "FEDCM", .stages = &.{runFedcmStage} },
+    .{ .name = "ENCODED", .stages = &.{runEncodedStage} },
+    .{ .name = "FL", .stages = &.{runFlushLingerStage} },
+    .{ .name = "COOKIE_SYNC", .stages = &.{runCookieSyncStage} },
+    .{ .name = "ROUTE", .stages = &.{runRouteStages} },
+};
+
+/// BASE is one helper through one long session.
+const SUITE = rigparts.Suite{
+    .rig = "smoke-web",
+    .env = "SKETERM_SMOKE_WEB",
+    .mark = "smoke-web: FAIL ",
+    .parts = &.{ "BASE", "WEBEXT", "UBO", "LIFECYCLE", "COOKIE_SYNC", "FL", "OBSERVE", "CAPTURE", "FEDCM", "ENCODED", "DT", "GLOBALS", "SHM", "ROUTE" },
+};
+
 pub fn main(init: std.process.Init.Minimal) u8 {
+    if (rigparts.wanted(SUITE)) return rigparts.run(SUITE, init.args.vector);
     _ = c.signal(c.SIGPIPE, &sigNoop);
     const argv = init.args.vector;
     if (argv.len < 2) {
@@ -10840,7 +10874,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (!@import("util/lifetime.zig").arm()) fail("lifetime fence");
     // argv[3] is stage 35b's real-extension fixture: a PATH that may
     // legitimately not exist (the stage then reports itself skipped).
-    const ubo_xpi: []const u8 = if (argv.len > 3) std.mem.span(argv[3]) else "";
+    g_ubo_xpi = if (argv.len > 3) std.mem.span(argv[3]) else "";
     g_echo_console = c.getenv("SKETERM_SMOKE_WEB_CONSOLE") != null;
     // Every helper below inherits it: semantic.js's latency hooks (the
     // `data-sketerm-delay-*` attributes) answer only when it is set.
@@ -10856,134 +10890,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (c.mkdtemp(@ptrCast(&g_dir)) == null) fail("mkdtemp");
     const dir = std.mem.span(@as([*:0]const u8, @ptrCast(&g_dir)));
 
-    if (c.getenv("SKETERM_SMOKE_WEB_LIFECYCLE_ONLY") != null) {
-        runLifecycleStage(gpa, exe, dir);
-        runNetChangeStage(gpa, exe, dir);
-        runRefusedStage(gpa, exe, dir);
-        runSlowProfileStage(gpa, exe, dir);
-        cleanup();
-        if (gpa_state.deinit() == .leak) return 1;
-        say("smoke-web: PASS (lifecycle only)");
-        return 0;
-    }
-
-    if (c.getenv("SKETERM_SMOKE_WEB_SHM_ONLY") != null) {
-        runSmallShmStage(gpa, exe, dir);
-        cleanup();
-        if (gpa_state.deinit() == .leak) return 1;
-        say("smoke-web: PASS (small /dev/shm only)");
-        return 0;
-    }
-
-    // Focused run for the flush/linger family (iterating on a late
-    // stage without paying the ~35 before it), the
-    // SKETERM_SMOKE_MCP_WEBSHARED_ONLY precedent.
-    if (c.getenv("SKETERM_SMOKE_WEB_FL_ONLY") != null) {
-        runFlushLingerStage(gpa, exe, dir);
+    for (OWN_HELPER) |part| {
+        var only: [64:0]u8 = undefined;
+        const name = std.fmt.bufPrintSentinel(&only, "SKETERM_SMOKE_WEB_{s}_ONLY", .{part.name}, 0) catch unreachable;
+        if (c.getenv(name.ptr) == null) continue;
+        for (part.stages) |stage| stage(gpa, exe, dir);
         cleanup();
         if (gpa_state.deinit() == .leak) {
             say("smoke-web: FAIL leaked memory (see GPA report above)");
             return 1;
         }
-        say("smoke-web: PASS (fl only)");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_WEB_COOKIE_SYNC_ONLY") != null) {
-        runCookieSyncStage(gpa, exe, dir);
-        cleanup();
-        if (gpa_state.deinit() == .leak) {
-            say("smoke-web: FAIL leaked memory (see GPA report above)");
-            return 1;
-        }
-        say("smoke-web: PASS (cookie sync only)");
-        return 0;
-    }
-    // Focused run for the WebExtension + userscript family (stages 28,
-    // 33-35, 40, 43-44) without the ~35 stages before them.
-    if (c.getenv("SKETERM_SMOKE_WEB_WEBEXT_ONLY") != null) {
-        runWebextStage(gpa, exe, dir);
-        runActionStage(gpa, exe, dir);
-        runWebrequestStage(gpa, exe, dir);
-        runExtApiStage(gpa, exe, dir);
-        runGmStage(gpa, exe, dir);
-        runShapeStage(gpa, exe, dir);
-        runUboStage(gpa, exe, dir, ubo_xpi);
-        cleanup();
-        if (gpa_state.deinit() == .leak) {
-            say("smoke-web: FAIL leaked memory (see GPA report above)");
-            return 1;
-        }
-        say("smoke-web: PASS (webext only)");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_WEB_CAPTURE_ONLY") != null) {
-        runCaptureStage(gpa, exe, dir);
-        cleanup();
-        if (gpa_state.deinit() == .leak) {
-            say("smoke-web: FAIL leaked memory (see GPA report above)");
-            return 1;
-        }
-        say("smoke-web: PASS (capture only)");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_WEB_ENCODED_ONLY") != null) {
-        runEncodedStage(gpa, exe, dir);
-        cleanup();
-        if (gpa_state.deinit() == .leak) {
-            say("smoke-web: FAIL leaked memory (see GPA report above)");
-            return 1;
-        }
-        say("smoke-web: PASS (encoded frames only)");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_WEB_FEDCM_ONLY") != null) {
-        runFedcmStage(gpa, exe, dir);
-        cleanup();
-        if (gpa_state.deinit() == .leak) {
-            say("smoke-web: FAIL leaked memory (see GPA report above)");
-            return 1;
-        }
-        say("smoke-web: PASS (federated sign-in only)");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_WEB_DT_ONLY") != null) {
-        runDevtoolsTimingStage(gpa, exe, dir);
-        cleanup();
-        if (gpa_state.deinit() == .leak) {
-            say("smoke-web: FAIL leaked memory (see GPA report above)");
-            return 1;
-        }
-        say("smoke-web: PASS (devtools timing only)");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_WEB_GLOBALS_ONLY") != null) {
-        runGlobalsStage(gpa, exe, dir);
-        cleanup();
-        if (gpa_state.deinit() == .leak) {
-            say("smoke-web: FAIL leaked memory (see GPA report above)");
-            return 1;
-        }
-        say("smoke-web: PASS (globals only)");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_WEB_ROUTE_ONLY") != null) {
-        runRouteStages(gpa, exe, dir);
-        cleanup();
-        if (gpa_state.deinit() == .leak) {
-            say("smoke-web: FAIL leaked memory (see GPA report above)");
-            return 1;
-        }
-        say("smoke-web: PASS (route only)");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_WEB_OBSERVE_ONLY") != null) {
-        runObserveStage(gpa, exe, dir);
-        cleanup();
-        if (gpa_state.deinit() == .leak) {
-            say("smoke-web: FAIL leaked memory (see GPA report above)");
-            return 1;
-        }
-        say("smoke-web: PASS (observe only)");
+        say("smoke-web: PASS (one part)");
         return 0;
     }
 
@@ -13448,8 +13365,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         reapHelper(sw_pid, "stage 25 forced software");
     }
 
-    runRouteStages(gpa, exe, dir);
-
     // ── Stage 37: cookie JAR isolation between containers ─────
     //
     // Stages 26/27 prove two containers EGRESS independently. They say
@@ -13775,34 +13690,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     } else {
         say("smoke-web: NOTE stage 32 skipped (no sketerm-mux path in argv[2])");
     }
-    // ── Stage 28: WebExtensions foundation ────────────────────────
-    runWebextStage(gpa, exe, dir);
-    runActionStage(gpa, exe, dir);
-    runWebrequestStage(gpa, exe, dir);
-    runExtApiStage(gpa, exe, dir);
-    runGmStage(gpa, exe, dir);
-    runDownloadHoldStage(gpa, exe, dir);
-    runNetChangeStage(gpa, exe, dir);
-    runRefusedStage(gpa, exe, dir);
-    runLifecycleStage(gpa, exe, dir);
-    runSmallShmStage(gpa, exe, dir);
-    runCaptureStage(gpa, exe, dir);
-    // ── Stage 35: real MV2 extensions ─────────────────────────────
-    runShapeStage(gpa, exe, dir);
-    runUboStage(gpa, exe, dir, ubo_xpi);
-    // ── Stage mc: multi-client serving ────────────────────────────
-    runMultiClientStage(gpa, exe, dir);
-    runObserveStage(gpa, exe, dir);
-    runGlobalsStage(gpa, exe, dir);
-    runDevtoolsTimingStage(gpa, exe, dir);
-    runFedcmStage(gpa, exe, dir);
-    runEncodedStage(gpa, exe, dir);
-    // ── Stage fl: flush + linger (broker-owned lifecycle) ─────────
-    runSlowProfileStage(gpa, exe, dir);
-    runFlushLingerStage(gpa, exe, dir);
-    // ── Stage 42: cross-instance cookie sync (two real helpers) ───
-    runCookieSyncStage(gpa, exe, dir);
-
     cleanup();
     if (gpa_state.deinit() == .leak) {
         say("smoke-web: FAIL leaked memory (see GPA report above)");

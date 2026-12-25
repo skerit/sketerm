@@ -24545,28 +24545,36 @@ is `zig fmt`-clean under 0.16.
   Tesseract starts four threads that wait for each other by spinning. Each reading has one thread
   now (`ocr.OneThread`) and needs 0.35 s. `OMP_THREAD_LIMIT` was not enough: the video decoder can
   load OpenMP before tesseract, and one picture then took up to two minutes.
+- Escape closes Open Saved Panel while it still reads (`panelpicker.zig`); the dialog had nothing
+  that could take the key until its list was there.
+- A crash record is followed by where the program was, module and offset per frame
+  (`crashlog.writeTrace`; not in the musl builds). `addr2line -e` makes lines of them. The one
+  crash the full smoke-e2e met had left a core dump without memory: nib's shells leave it out
+  (`coredump_filter`), so the rig sets the filter for the window it starts.
 - What is typed right after Ctrl+G (and Open With, the language picker, the search over all
   sessions, a bookmark's new name) gets into the dialog (`keyhold.zig`). AdwDialog takes the
   keyboard at once and gives it to its field two frames later, and the keys in between were lost:
   60 of 60 quick "Ctrl+G, 3, Enter" on a busy machine. The palette and Ctrl+P use the same hold now.
 - Rename Symbol has the keyboard in its field, not on its button, and Enter renames. Enter also
   saves in Rename Bookmark and Move Bookmark to Folder.
-- A crash record is followed by where the program was, module and offset per frame
-  (`crashlog.writeTrace`; not in the musl builds). `addr2line -e` makes lines of them. The one
-  crash the full smoke-e2e met had left a core dump without memory: nib's shells leave it out
-  (`coredump_filter`), so the rig sets the filter for the window it starts.
+- The rigs typed and looked too early on a busy machine. They wait for what a window shows, by the
+  wall clock and four times as long (`smoke/patience.zig`). The main window of smoke-e2e runs with
+  `G_DEBUG=fatal-criticals`: a GLib critical ends the run where it happens.
 - Move Down is off for the last bookmark.
+- The sound server of a forwarded application wakes for the next piece it has to ask for
+  (`pulse.zig`). Looked at between two requests it slept until the whole buffer was empty, so an
+  AudioContext's clock stood still for up to 500 ms (reported from protoblast's tests).
 - Screenshot Pane saves the picture of the moment the command is given. It was taken when the
   file name was confirmed, and only if GTK had a finished frame of the terminal: while a program
   was printing there was none, and nothing was saved or said. `widgetshot` draws the widget
   itself then, for `sketerm cli screenshot` too, and a failure has a message.
+- smoke-e2e runs in 45 parts, four side by side (`smoke/parts.zig`): 10 minutes on a machine
+  that others keep busy, 36 before, and ten stages more. smoke-mcp and smoke-web have the same
+  runner: 3 and 2 minutes, without the build.
 - Over half of the processor time of smoke-e2e was the PNG filter of window pictures
   (`wlhost/pixcodec.zig`), in code the dev compiler does not optimize. The filters are in
   `pixfilter.zig` now, and dev programs link them from an object LLVM made.
 - 25 of the 4097 core tests took 118 of 187 s. The five longest are smaller.
-- The sound server of a forwarded application wakes for the next piece it has to ask for
-  (`pulse.zig`). Looked at between two requests it slept until the whole buffer was empty, so an
-  AudioContext's clock stood still for up to 500 ms (reported from protoblast's tests).
 
 ## 2026-12-24: tabs in themes with padding
 

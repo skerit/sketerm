@@ -9,6 +9,7 @@
 const std = @import("std");
 const appdrive = @import("../ipc/appdrive.zig");
 const clock = @import("../util/clock.zig");
+const patience = @import("patience.zig");
 const ocr = @import("../util/ocr.zig");
 const png = @import("../util/png.zig");
 const ctlsock = @import("ctlsock.zig");
@@ -85,7 +86,7 @@ pub const FilesPane = struct {
     /// there instead is on stderr.
     pub fn row(self: *const FilesPane, name: []const u8, timeout_ms: i64) ?Point {
         const stem = std.fs.path.stem(name);
-        const deadline = clock.nowMs() + timeout_ms;
+        const deadline = clock.nowMs() + patience.wait(timeout_ms);
         // A row that just moved is reported where it was, and the picture
         // agrees, until the listing is laid out again: its place counts once
         // the window has drawn a frame and the row still stands there.
@@ -146,7 +147,7 @@ pub const FilesPane = struct {
 
     /// Wait until `which` is on screen and at rest. @return its centre.
     pub fn control(self: *const FilesPane, comptime which: Control, timeout_ms: i64) ?Point {
-        const deadline = clock.nowMs() + timeout_ms;
+        const deadline = clock.nowMs() + patience.wait(timeout_ms);
         var last: ?Point = null;
         while (true) {
             const now: ?Point = if (self.report()) |rep| at: {
@@ -174,7 +175,7 @@ pub const FilesPane = struct {
     /// Wait until the status line or a toast says `text`. Either may be
     /// gone again before a picture of it is read.
     pub fn says(self: *const FilesPane, text: []const u8, timeout_ms: i64) bool {
-        const deadline = clock.nowMs() + timeout_ms;
+        const deadline = clock.nowMs() + patience.wait(timeout_ms);
         while (true) {
             if (self.ask(Said, "browser-places")) |rep| {
                 defer rep.deinit();
@@ -187,7 +188,7 @@ pub const FilesPane = struct {
     }
 
     fn reaches(self: *const FilesPane, wanted: []const u8, timeout_ms: i64, comptime done: fn (Listing, []const u8) bool) bool {
-        const deadline = clock.nowMs() + timeout_ms;
+        const deadline = clock.nowMs() + patience.wait(timeout_ms);
         while (true) {
             if (self.report()) |rep| {
                 defer rep.deinit();

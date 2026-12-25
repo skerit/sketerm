@@ -34,6 +34,7 @@ const appdrive = @import("ipc/appdrive.zig");
 const platform = @import("util/platform.zig");
 const testserver = @import("agent/testserver.zig");
 const facts = @import("agent/facts.zig");
+const rigparts = @import("smoke/parts.zig");
 const readfile = @import("util/readfile.zig");
 const SpinLock = @import("util/spinlock.zig").SpinLock;
 const termdrive = @import("ipc/termdrive.zig");
@@ -440,6 +441,23 @@ fn sessionCount(allocator: std.mem.Allocator, owner: *muxclient.Conn) usize {
     return parsed.value.sessions.len;
 }
 
+/// BASE is the server itself: isolation, durability, tool policies and the
+/// panels. `SKETERM_SMOKE_MCP=WEB` runs all that needs a browser.
+const SUITE = rigparts.Suite{
+    .rig = "smoke-mcp",
+    .env = "SKETERM_SMOKE_MCP",
+    .mark = "smoke-mcp: FAIL ",
+    .parts = &.{
+        "WEBPAGE",    "BASE",       "AGENT",         "AGENTSSH",     "APP",
+        "WEBENGINE",  "WEBSHARED",  "WEBPOLICYREAL", "WEBPRESENTER", "WEBTABS",
+        "WEBPERSIST", "WEBCAPTURE", "WEBLOST",       "HANGUP",       "WEBPERF",
+        "WEBTRACE",   "WEBNAV",     "WEBREFUSED",    "WEBPREFETCH",  "WEBFETCH",
+        "WEBCONC",    "WEBREAD",    "WEBSCRIPTLESS", "HEADFUL",      "ROUTE",
+        "MOTION",     "WEBSESSION", "WEBPROFILE",    "WEBPOLICY",    "WEBGUI",
+        "WEBSTARTUP",
+    },
+};
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     var gpa = std.heap.DebugAllocator(.{}){};
     const allocator = gpa.allocator();
@@ -512,6 +530,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     // `--bin-dir <dir>`: where build.zig installed the GUI and sketerm-mux.
     if (!bindir.init(init.args.vector)) return 1;
+    if (rigparts.wanted(SUITE)) return rigparts.run(SUITE, init.args.vector);
 
     // Every daemon below this process -- the ones `sketerm mcp` autostarts,
     // named/durable ones included, and their workers -- dies with it, by
@@ -625,11 +644,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         headfulReferenceCapture(allocator, exe, rt, c.getenv("SKETERM_SMOKE_MCP_HEADFUL_BROWSER") orelse "chromium", out);
         return 0;
     }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEB_ONLY") != null) {
-        // The client-spawn lane (sessions); see the full run's note.
+    for ([_][*:0]const u8{ "SKETERM_SMOKE_MCP_WEBPAGE_ONLY", "SKETERM_SMOKE_MCP_WEBPOLICYREAL_ONLY" }, 0..) |only, which| {
+        if (c.getenv(only) == null) continue;
+        var bin_buf: [4096:0]u8 = undefined;
+        const web_bin = resolveWebBin(&bin_buf) orelse {
+            say("smoke-mcp: SKIP web stage (sketerm-webengine not built; `zig build web`)");
+            return 0;
+        };
+        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
         _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        return webOnly(allocator, exe, rt);
+        if (which == 0) webStage(allocator, exe, rt) else webPolicyStage(allocator, exe, rt);
+        say("smoke-mcp: web part ok");
+        return 0;
     }
     if (c.getenv("SKETERM_SMOKE_MCP_WEBSESSION_ONLY") != null) {
         _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
@@ -2412,78 +2438,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // shared-profile and engine-lifecycle stages cover.
     _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
 
-    // ── watchable web session plumbing (no CEF needed) ─────────────
-    webSessionFakeStage(allocator, exe, rt);
-    say("smoke-mcp: watchable web session plumbing ok");
-
-    // ── headless browsing profiles (no CEF needed) ─────────────────
-    webProfileFakeStage(allocator, exe, rt);
-    say("smoke-mcp: headless browsing profiles (fake helper) ok");
-
-    // ── enforced network policy (no CEF needed) ────────────────────
-    webPolicyFakeStage(allocator, exe, rt);
-    say("smoke-mcp: enforced network policy (fake helper) ok");
-
-    // -- the web_gui grant: the user's OWN browser for web_* only --
-    webGuiGrantStage(allocator, exe, rt);
-    say("smoke-mcp: web_gui grant (discover, spawn, fail closed) ok");
-
     // -- scp/port forwards through the real ssh tool paths ------------
     sshToolsStage(allocator, exe, rt);
     say("smoke-mcp: scp_get/scp_put and port_forward_* over a fake ssh ok");
-
-    // -- sub-agents: agent_* against a fake Claude Code and opencode ----
-    agentStage(allocator, exe, rt);
-    say("smoke-mcp: agent_* tools against fake Claude Code and opencode ok");
-    agentSshStage(allocator, exe, rt);
-    say("smoke-mcp: agent_* tools on an SSH host (both transports) ok");
-
-    // -- app_* against a real GTK app on the private headless display --
-    appToolsStage(allocator, exe, rt);
-    say("smoke-mcp: app_* tools against a real windowed app ok");
-
-    // ── web_* headless: isolated mode, NO GUI, no --shared ─────────
-    //
-    // The regression this guards: the web tools once hard-failed with
-    // "no GUI control socket ... restart with --shared" in the DEFAULT
-    // mode — the mode assistants actually run in. They must work
-    // against the MCP server's own sketerm-webengine instead. Gated on
-    // the helper being built (CEF is optional): a clean SKIP, never a
-    // silent pass.
-    {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf);
-        if (web_bin == null) {
-            say("smoke-mcp: SKIP web stage (sketerm-webengine not built; `zig build web`)");
-        } else {
-            _ = c.setenv("SKETERM_WEB_BIN", web_bin.?, 1);
-            defer _ = unsetEnv("SKETERM_WEB_BIN");
-            webStartupStage(allocator, exe);
-            webStage(allocator, exe, rt);
-            say("smoke-mcp: headless web tools ok");
-            webPolicyStage(allocator, exe, rt);
-            say("smoke-mcp: enforced network policy (real CEF) ok");
-            webCaptureStage(allocator, exe, rt);
-            say("smoke-mcp: response-body capture (real CEF) ok");
-            webTabsStage(allocator, exe, rt);
-            say("smoke-mcp: shared-browser tab targeting (real CEF) ok");
-            webPersistStage(allocator, exe, rt);
-            say("smoke-mcp: web persistence facts (real CEF) ok");
-            webLostHelperStage(allocator, exe, rt);
-            say("smoke-mcp: calls under a lost browser helper (real CEF) ok");
-            _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-            webSharedProfileStage(allocator, exe, rt);
-            say("smoke-mcp: broker-owned shared profiles (real CEF) ok");
-            webEngineLifecycleStage(allocator, exe, rt);
-            say("smoke-mcp: broker-owned engine lifecycle (real CEF) ok");
-            webHangupStage(allocator, exe, rt);
-            say("smoke-mcp: stdin hangup ends calls in flight (real CEF) ok");
-            webPresenterStage(allocator, exe, rt);
-            say("smoke-mcp: watch-along presenter (real CEF) ok");
-            // Last: a red audit must not hide the stages above.
-            headfulAuditStage(allocator, exe, rt);
-        }
-    }
 
     // Retire the durable daemon we started, then the dir: a passing run
     // leaves nothing in /tmp (a failing one keeps it, see `fail`).
@@ -10630,53 +10587,6 @@ fn expectPersist(p: std.json.ObjectMap, identity: []const u8, durable: bool, com
         fail(what ++ " (durable)");
     }
     if (!durable and p.get("reason").? != .string) fail(what ++ ": not durable without a reason");
-}
-
-fn webOnly(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) u8 {
-    var bin_buf: [4096:0]u8 = undefined;
-    const web_bin = resolveWebBin(&bin_buf) orelse
-        fail("sketerm-webengine not built for --web-only");
-    _ = c.setenv("XDG_RUNTIME_DIR", rt.ptr, 1);
-    _ = c.setenv("XDG_STATE_HOME", rt.ptr, 1);
-    _ = c.setenv("HOME", rt.ptr, 1);
-    clearInheritedOrigin();
-    _ = c.setenv("SKETERM_MUX_BIN", bindir.path(.@"sketerm-mux"), 1);
-    _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-    g_rt = rt;
-    webStartupStage(allocator, exe);
-    webStage(allocator, exe, rt);
-    say("smoke-mcp: focused headless web tools ok");
-    webPolicyStage(allocator, exe, rt);
-    say("smoke-mcp: focused enforced network policy ok");
-    webCaptureStage(allocator, exe, rt);
-    say("smoke-mcp: focused response-body capture ok");
-    webTabsStage(allocator, exe, rt);
-    say("smoke-mcp: focused shared-browser tab targeting ok");
-    webNavStage(allocator, exe, rt);
-    say("smoke-mcp: focused navigation results ok");
-    webRefusedStage(allocator, exe, rt);
-    say("smoke-mcp: focused refused documents ok");
-    webPrefetchStage(allocator, exe);
-    say("smoke-mcp: focused pages fetched ahead of time ok");
-    webFetchStage(allocator, exe, rt);
-    say("smoke-mcp: focused web_fetch ok");
-    webConcStage(allocator, exe);
-    say("smoke-mcp: focused concurrent web calls ok");
-    webLostHelperStage(allocator, exe, rt);
-    say("smoke-mcp: focused lost browser helper ok");
-    webHangupStage(allocator, exe, rt);
-    say("smoke-mcp: focused stdin hangup ok");
-    webReadStage(allocator, exe, rt);
-    say("smoke-mcp: focused web reading ok");
-    webScriptlessStage(allocator, exe);
-    say("smoke-mcp: focused script-less page ok");
-    webPersistStage(allocator, exe, rt);
-    say("smoke-mcp: focused web persistence facts ok");
-    killDaemonsUnderRt(rt, allocator);
-    _ = c.usleep(500_000);
-    g_rt = null;
-    pathz.removeTree(rt);
-    return 0;
 }
 
 // -- ssh tools over a fake ssh ---------------------------------------

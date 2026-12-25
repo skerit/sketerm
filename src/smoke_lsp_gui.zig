@@ -585,10 +585,7 @@ fn waitCaretBox(app: *appdrive.App, win_id: u32, budget_ms: i64) ?[4]u32 {
     return null;
 }
 
-/// Rest the pointer and watch for a new popup for `budget_ms` of REAL
-/// time. `pumpFor` counts frames, not milliseconds — it returns early
-/// on every frame that is already buffered — and the editor's dwell
-/// timer is wall-clock, so the rest has to be measured on a clock.
+/// Rest the pointer and watch for a new popup for `budget_ms`.
 fn waitPopupFor(app: *appdrive.App, base: usize, budget_ms: i64) bool {
     const t0 = clock.nowMs();
     while (clock.nowMs() - t0 < budget_ms) {
@@ -677,9 +674,15 @@ fn popupCount(app: *appdrive.App) usize {
     return n;
 }
 
+/// Pump for `ms` of real time: `pumpOnce` returns early on every frame that
+/// is already buffered, so counting its calls runs out long before.
 fn pumpFor(app: *appdrive.App, ms: i64) void {
-    var spent: i64 = 0;
-    while (spent < ms) : (spent += 20) _ = app.pumpOnce(20);
+    const until = clock.nowMs() + ms;
+    while (true) {
+        const left = until - clock.nowMs();
+        if (left <= 0) return;
+        _ = app.pumpOnce(@intCast(@min(left, 20)));
+    }
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -1110,7 +1113,12 @@ fn runLeg(allocator: std.mem.Allocator, remote: bool) u8 {
     // this exact byte: a pointer parked on "some painted glyph"
     // measures the server's opinion of `int`, `(` and `return` (all
     // empty from clangd) rather than the dwell path.
+    // The Ctrl+I popup must be gone before popups are counted again, or the
+    // dwell's own one never exceeds the count.
     app.pressKey(win_id, "Escape") catch {};
+    const hover_gone_ms = waitPopupsGone(app, popups_before_hover, 10_000) orelse
+        return fail("Escape left the hover popup open", .{});
+    say("the hover popup was gone {d} ms after Escape", .{hover_gone_ms});
     pumpFor(app, 500);
     {
         const popups_before_dwell = popupCount(app);
@@ -1221,21 +1229,26 @@ fn runLeg(allocator: std.mem.Allocator, remote: bool) u8 {
     if (popupCount(app) <= popups_before_completion)
         return fail("completion popup vanished before the accept", .{});
     app.pressKey(win_id, "Return") catch {};
-    pumpFor(app, 1200);
     // Accepting must CLOSE the list — a Return that fell through to
     // the document (popup already dead) also changes pixels, so the
     // diff below alone is not proof of an accepted completion.
-    if (popupCount(app) > popups_before_completion)
+    if (waitPopupsGone(app, popups_before_completion, 10_000) == null)
         return fail("completion popup still open after accepting", .{});
-    const after = app.snapshotRgba(win_id, null) catch return fail("snapshot", .{});
-    defer allocator.free(after.px);
+    pumpFor(app, 1200);
     var changed: usize = 0;
-    const n = @min(before.px.len, after.px.len);
-    var i: usize = 0;
-    while (i < n) : (i += 4) {
-        if (before.px[i] != after.px[i]) changed += 1;
+    const accept_deadline = clock.nowMs() + 10_000;
+    while (true) {
+        const after = app.snapshotRgba(win_id, null) catch return fail("snapshot", .{});
+        defer allocator.free(after.px);
+        const n = @min(before.px.len, after.px.len);
+        var i: usize = 0;
+        while (i < n) : (i += 4) {
+            if (before.px[i] != after.px[i]) changed += 1;
+        }
+        if (changed > 0) break;
+        if (clock.nowMs() >= accept_deadline) return fail("accepting a completion changed nothing on screen", .{});
+        pumpFor(app, 200);
     }
-    if (changed == 0) return fail("accepting a completion changed nothing on screen", .{});
     savePng(app, win_id, shot("completion-accepted.png"));
     say("PASS completion accepted ({d} pixels changed) -> zig-out/smoke-lsp-gui{s}-completion-accepted.png", .{ changed, g_leg });
 

@@ -18,6 +18,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const appdrive = @import("../ipc/appdrive.zig");
 const el = @import("editorlang.zig");
+const patience = @import("patience.zig");
 const rigwin = @import("rigwin.zig");
 
 /// What this stage adds to config.conf for its rebound command.
@@ -63,7 +64,7 @@ const Rebind = struct {
 fn waitText(ctx: *el.Ctx, pane: u32, want: []const u8, what: []const u8) ?[]const u8 {
     var waited: u32 = 0;
     var last: []const u8 = "";
-    while (waited < 10_000) : (waited += 100) {
+    while (waited < patience.wait(10_000)) : (waited += 100) {
         if (ctx.text(pane)) |t| {
             if (std.mem.eql(u8, t, want)) return null;
             last = t;
@@ -107,7 +108,7 @@ fn readFile(a: std.mem.Allocator, path: []const u8) ?[]u8 {
 fn waitDisk(ctx: *el.Ctx, path: []const u8, want: []const u8, what: []const u8) ?[]const u8 {
     var waited: u32 = 0;
     var last: []const u8 = "";
-    while (waited < 10_000) : (waited += 100) {
+    while (waited < patience.wait(10_000)) : (waited += 100) {
         if (readFile(ctx.a(), path)) |t| {
             if (std.mem.eql(u8, t, want)) return null;
             last = t;

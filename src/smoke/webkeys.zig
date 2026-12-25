@@ -30,7 +30,7 @@ pub const PAGE = "<html><head><title>-</title></head><body onclick=\"event.targe
     "</script><style>a{position:fixed;bottom:0;width:50%;height:50%}</style><a href=\"/link\" style=\"left:0\"></a>" ++
     "<a href=\"/blank\" target=_blank style=\"right:0\"></a></body></html>";
 
-const WAIT_MS = 20_000;
+const WAIT_MS = 60_000;
 const FAIL_SHOT = "zig-out/smoke-e2e-webkeys.png";
 
 const Row = struct {

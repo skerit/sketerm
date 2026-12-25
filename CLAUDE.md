@@ -48,6 +48,21 @@ rigs, the `bench-*` microbenchmarks, and `replay`:
 zig build replay -- cap.bin [cols rows]  # raw PTY bytes -> Screen grid dump
 ```
 
+**Run what the change touches, not everything.** `smoke-e2e`, `smoke-mcp`
+and `smoke-web` run as parts, four side by side, each with a daemon and a window of its
+own (`src/smoke/parts.zig`); a failure does not stop the others:
+
+```bash
+SKETERM_SMOKE_E2E=FILES,EDITOR_OPS zig build smoke-e2e  # parts whose names begin so
+SKETERM_SMOKE_E2E=rest zig build smoke-e2e              # only what did not pass last time
+SKETERM_SMOKE_MCP=WEB zig build smoke-mcp               # the same for smoke-mcp and smoke-web
+```
+
+The names are in each rig's `SUITE`; a part's output is `zig-out/<rig>/<PART>.log`. A new
+stage gets a part, or a place in one, and its waits go through `src/smoke/patience.zig`: a
+fixed pause followed by ONE look fails on a busy machine. The whole of a rig runs once,
+before a branch lands.
+
 Tests are discovered via `src/tests.zig`, which `_ = @import(...)`s every module containing `test` blocks. **When adding a new test file, add it to `src/tests.zig`** or `zig build test` won't pick it up.
 
 `src/tests_core.zig` is the GTK-free subset behind `zig build test-core`, built with the same lean `configureCoreDeps` set as `sketerm-mux`. It exists because `zig build test` compiles the GUI, so on a host whose GTK predates what the GUI calls into (Ubuntu 22.04 ships 4.6 vs the 4.16 required) the whole suite — daemon logic included — is unrunnable. **A new core-side test file belongs in BOTH roots**; anything reaching `ui/`/`render/` belongs only in `tests.zig`, and putting it in `tests_core.zig` breaks the build for `mux-portable` users.

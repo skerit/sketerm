@@ -18,6 +18,7 @@ const appdrive = @import("../ipc/appdrive.zig");
 const ctlsock = @import("ctlsock.zig");
 const rigwin = @import("rigwin.zig");
 const clock = @import("../util/clock.zig");
+const patience = @import("patience.zig");
 const platform = @import("../util/platform.zig");
 
 const Info = struct {
@@ -72,7 +73,7 @@ pub const Ctx = struct {
 
     pub fn waitInfo(self: *Ctx, pane: u32, offset: ?usize) ?Info {
         var waited: u32 = 0;
-        while (waited < 15_000) : (waited += 100) {
+        while (waited < patience.wait(15_000)) : (waited += 100) {
             if (self.info(pane, offset)) |i| return i;
             _ = self.app.pumpOnce(100);
         }
@@ -92,7 +93,7 @@ pub const Ctx = struct {
     pub fn waitTextPrefix(self: *Ctx, pane: u32, prefix: []const u8) bool {
         var waited: u32 = 0;
         var last: []const u8 = "";
-        while (waited < 10_000) : (waited += 100) {
+        while (waited < patience.wait(10_000)) : (waited += 100) {
             if (self.text(pane)) |t| {
                 if (std.mem.startsWith(u8, t, prefix)) return true;
                 last = t;
@@ -320,7 +321,7 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         if (paletteRun(&ctx, "Indent Using Tabs")) |why| return why;
         var waited: u32 = 0;
         var ok = false;
-        while (waited < 10_000) : (waited += 100) {
+        while (waited < patience.wait(10_000)) : (waited += 100) {
             if (ctx.info(pane, null)) |j| {
                 if (std.mem.eql(u8, j.indent_style, "tabs") and std.mem.eql(u8, j.indent_source, "override")) {
                     ok = true;
@@ -358,7 +359,7 @@ pub fn waitEntry(app: *appdrive.App, kind: []const u8, query: ?[]const u8, title
     var res_buf: [512]u8 = undefined;
     const req = std.fmt.bufPrintSentinel(&req_buf, "{s}/{s}-request", .{ std.mem.span(dir), kind }, 0) catch return false;
     const res = std.fmt.bufPrintSentinel(&res_buf, "{s}/{s}-result", .{ std.mem.span(dir), kind }, 0) catch return false;
-    const deadline = clock.nowMs() + 10_000;
+    const deadline = clock.nowMs() + patience.wait(10_000);
     var buf: [512]u8 = undefined;
     var n: usize = 0;
     while (clock.nowMs() < deadline) {
