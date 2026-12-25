@@ -9829,12 +9829,6 @@ fn secondGuiBrowserStage(
     return null;
 }
 
-/// Occurrences of `needle` in one OCR pass over the window, the most
-/// any of the recognizer's modes finds. Null when tesseract is absent.
-fn ocrCount(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, needle: []const u8) ?usize {
-    return ocrCountScaled(allocator, app, win_id, needle, 1);
-}
-
 /// Poll `ocrCountScaled` (2x) until the count lands in `min..max`: an
 /// app redraw reaches the replica a frame or more after the input that
 /// caused it, and one read after a fixed wait raced that frame.
