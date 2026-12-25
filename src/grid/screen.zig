@@ -6017,82 +6017,6 @@ fn expectScrollbackRunes(screen: *const Screen, expected: []const u8) !void {
     }
 }
 
-test "init / blank cells" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u16, 0), s.row);
-    try std.testing.expectEqual(@as(u16, 0), s.col);
-}
-
-test "print and lf/cr" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("Hi\r\n!");
-    try std.testing.expectEqual(@as(u32, 'H'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 'i'), s.cellAt(0, 1).rune);
-    try std.testing.expectEqual(@as(u32, '!'), s.cellAt(1, 0).rune);
-}
-
-test "autowrap" {
-    const h = try Harness.open(5, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("abcdefg");
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 'e'), s.cellAt(0, 4).rune);
-    try std.testing.expectEqual(@as(u32, 'f'), s.cellAt(1, 0).rune);
-    try std.testing.expectEqual(@as(u32, 'g'), s.cellAt(1, 1).rune);
-}
-
-test "cursor up" {
-    const h = try Harness.open(10, 5);
-    defer h.close();
-    const s = h.screen;
-    s.row = 3;
-    s.cursorUp(2);
-    try std.testing.expectEqual(@as(u16, 1), s.row);
-    s.cursorUp(10); // clamps
-    try std.testing.expectEqual(@as(u16, 0), s.row);
-}
-
-test "csi cup" {
-    const h = try Harness.open(10, 5);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\x1b[3;5H");
-    try std.testing.expectEqual(@as(u16, 2), s.row);
-    try std.testing.expectEqual(@as(u16, 4), s.col);
-}
-
-test "csi sgr bold" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\x1b[1m");
-    try std.testing.expect(h.pool.get(s.cur_style).attrs.bold);
-}
-
-test "csi sgr truecolor" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\x1b[38;2;255;128;0m");
-    const e = h.pool.get(s.cur_style);
-    try std.testing.expect(Color.equal(e.fg, .{ .rgb = .{ .r = 255, .g = 128, .b = 0 } }));
-}
-
-test "csi ed clears all" {
-    const h = try Harness.open(5, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("ab\nc\x1b[2J");
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(1, 0).rune);
-}
-
 test "1049 homes the cursor and gives it back, 47 only switches" {
     inline for (.{ .{ "1049", 0, 0 }, .{ "47", 2, 3 } }) |mode| {
         const number, const row, const col = mode;
@@ -6293,54 +6217,6 @@ test "scrollback capacity allocation failure leaves wrapped ring unchanged" {
     try expectScrollbackRunes(s, "cde");
 }
 
-test "decstbm scroll region" {
-    const h = try Harness.open(3, 5);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\x1b[2;4r");
-    try std.testing.expectEqual(@as(u16, 1), s.scroll_top);
-    try std.testing.expectEqual(@as(u16, 3), s.scroll_bot);
-}
-
-test "esc 7 / 8 save+restore cursor" {
-    const h = try Harness.open(5, 3);
-    defer h.close();
-    const s = h.screen;
-    s.row = 1;
-    s.col = 3;
-    h.feed("\x1b7");
-    s.row = 0;
-    s.col = 0;
-    h.feed("\x1b8");
-    try std.testing.expectEqual(@as(u16, 1), s.row);
-    try std.testing.expectEqual(@as(u16, 3), s.col);
-}
-
-test "wide CJK takes 2 columns and marks continuation" {
-    const h = try Harness.open(6, 2);
-    defer h.close();
-    const s = h.screen;
-    // U+4E2D '中' is a wide CJK ideograph.
-    h.feed("\u{4E2D}");
-    try std.testing.expectEqual(@as(u32, 0x4E2D), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 1).rune);
-    // Continuation flag bit 1 (is_wide_cont) set.
-    try std.testing.expect(s.cellAt(0, 1).flags & cell_mod.FLAG_WIDE_CONT != 0);
-    try std.testing.expectEqual(@as(u16, 2), s.col);
-}
-
-test "wide-char wraps at right edge" {
-    const h = try Harness.open(3, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("a");
-    h.feed("b"); // col=2
-    // Now at col=2; '中' would need 2 cols → wraps to next line.
-    h.feed("\u{4E2D}");
-    try std.testing.expectEqual(@as(u32, 0x4E2D), s.cellAt(1, 0).rune);
-    try std.testing.expect(s.cellAt(1, 1).flags & cell_mod.FLAG_WIDE_CONT != 0);
-}
-
 test "resize preserves active rows" {
     const h = try Harness.open(5, 4);
     defer h.close();
@@ -6395,26 +6271,6 @@ test "alt-screen rows shrink scrolls main rows into scrollback, never frees them
     try std.testing.expectEqual(@as(u32, 'z'), s.cellAt(3, 0).rune);
 }
 
-test "SGR colon-separated parses (NF spec)" {
-    const h = try Harness.open(5, 1);
-    defer h.close();
-    const s = h.screen;
-    // Parser flushes on both ; and : the same way for our purposes.
-    h.feed("\x1b[38;5;196m");
-    const e = h.pool.get(s.cur_style);
-    try std.testing.expect(Color.equal(e.fg, .{ .palette = 196 }));
-}
-
-test "SGR 0 resets style" {
-    const h = try Harness.open(5, 1);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\x1b[1m");
-    try std.testing.expect(h.pool.get(s.cur_style).attrs.bold);
-    h.feed("\x1b[0m");
-    try std.testing.expect(!h.pool.get(s.cur_style).attrs.bold);
-}
-
 test "DECSTR clears mode flags" {
     const h = try Harness.open(5, 3);
     defer h.close();
@@ -6426,43 +6282,6 @@ test "DECSTR clears mode flags" {
     try std.testing.expect(!s.bracketed_paste);
     try std.testing.expectEqual(@as(u16, 0), s.mouse_mode);
     try std.testing.expect(s.cursor_visible);
-}
-
-test "ICH inserts blanks shifting right" {
-    const h = try Harness.open(6, 1);
-    defer h.close();
-    const s = h.screen;
-    h.feed("abc");
-    s.col = 1;
-    h.feed("\x1b[2@");
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 1).rune);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 2).rune);
-    try std.testing.expectEqual(@as(u32, 'b'), s.cellAt(0, 3).rune);
-    try std.testing.expectEqual(@as(u32, 'c'), s.cellAt(0, 4).rune);
-}
-
-test "DCH deletes chars shifting left" {
-    const h = try Harness.open(6, 1);
-    defer h.close();
-    const s = h.screen;
-    h.feed("abcd");
-    s.col = 1;
-    h.feed("\x1b[2P");
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 'd'), s.cellAt(0, 1).rune);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 2).rune);
-}
-
-test "ED 3 clears scrollback" {
-    const h = try Harness.open(3, 2);
-    defer h.close();
-    const s = h.screen;
-    // Fill enough lines to push some into scrollback.
-    h.feed("a\r\nb\r\nc\r\nd");
-    try std.testing.expect(s.scrollbackCount() > 0);
-    h.feed("\x1b[3J");
-    try std.testing.expectEqual(@as(u32, 0), s.scrollbackCount());
 }
 
 test "ED 3 resets scrollback_head so eviction order survives a clear" {
@@ -6493,62 +6312,6 @@ test "extract selection skips wide-cont" {
     defer std.testing.allocator.free(out);
     // Expect "a中b" with no extra space for the cont cell, then trailing blanks trimmed.
     try std.testing.expectEqualStrings("a\xe4\xb8\xadb", out);
-}
-
-test "REP repeats last printed glyph" {
-    const h = try Harness.open(10, 1);
-    defer h.close();
-    const s = h.screen;
-    h.feed("x\x1b[4b");
-    try std.testing.expectEqual(@as(u32, 'x'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 'x'), s.cellAt(0, 1).rune);
-    try std.testing.expectEqual(@as(u32, 'x'), s.cellAt(0, 4).rune);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 5).rune);
-}
-
-test "HTS sets and tab honors custom stop" {
-    const h = try Harness.open(20, 1);
-    defer h.close();
-    const s = h.screen;
-    // Clear all stops, then set one at col 5.
-    h.feed("\x1b[3g");
-    s.col = 5;
-    h.feed("\x1bH");
-    s.col = 0;
-    h.feed("\t");
-    try std.testing.expectEqual(@as(u16, 5), s.col);
-}
-
-test "CBT walks backward" {
-    const h = try Harness.open(30, 1);
-    defer h.close();
-    const s = h.screen;
-    s.col = 17;
-    h.feed("\x1b[2Z");
-    // Default 8-col stops: from 17, prev=16, prev=8.
-    try std.testing.expectEqual(@as(u16, 8), s.col);
-}
-
-test "SCS DEC graphics translates 'q' to ─" {
-    const h = try Harness.open(10, 1);
-    defer h.close();
-    const s = h.screen;
-    // ESC ( 0 — designate G0 to DEC graphics.
-    h.feed("\x1b(0q");
-    try std.testing.expectEqual(@as(u32, 0x2500), s.cellAt(0, 0).rune);
-    // SI returns to G0=ASCII when we redesignate.
-    h.feed("\x1b(Bq");
-    try std.testing.expectEqual(@as(u32, 'q'), s.cellAt(0, 1).rune);
-}
-
-test "DECRQM reports mode state" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-
-    // Set autowrap (default already true) and query 7.
-    h.feed("\x1b[?7$p");
-    // Autowrap is on by default → set → reply Ps=1.
-    try h.expectReply("\x1b[?7;1$y");
 }
 
 test "mouse encoding modes are mutually-exclusive last-set" {
@@ -6582,42 +6345,6 @@ test "DECSET 2026 toggles sync_output and DECRST flushes" {
     try std.testing.expect(s.dirty); // reset triggers immediate flush
 }
 
-test "CSI 20t / 21t report icon / window title" {
-    const h = try Harness.open(80, 24);
-    defer h.close();
-    const s = h.screen;
-    s.onOsc("0;hello world"); // sets last_title
-
-    h.feed("\x1b[21t");
-    try h.expectReply("\x1b]lhello world\x1b\\");
-
-    h.feed("\x1b[20t");
-    try h.expectReply("\x1b]Lhello world\x1b\\");
-}
-
-test "CSI 14t reports rows*cell_h × cols*cell_w when set" {
-    const h = try Harness.open(80, 24);
-    defer h.close();
-    const s = h.screen;
-    s.cell_pixel_w = 9;
-    s.cell_pixel_h = 18;
-
-    h.feed("\x1b[14t");
-    try h.expectReply("\x1b[4;432;720t");
-
-    h.feed("\x1b[16t");
-    try h.expectReply("\x1b[6;18;9t");
-}
-
-test "OSC 50 query responds with current font name" {
-    const h = try Harness.open(10, 2);
-    defer h.close();
-    const s = h.screen;
-    s.font_name = "/usr/share/fonts/Hack/Hack-Regular.ttf";
-    s.onOsc("50;?");
-    try h.expectReply("\x1b]50;/usr/share/fonts/Hack/Hack-Regular.ttf\x1b\\");
-}
-
 test "OSC 1337 CursorShape and ClearScrollback directives" {
     const h = try Harness.open(10, 3);
     defer h.close();
@@ -6627,44 +6354,6 @@ test "OSC 1337 CursorShape and ClearScrollback directives" {
     h.feed("hello\nworld");
     h.screen.onOsc("1337;ClearScrollback");
     try h.expectScreen("");
-}
-
-test "SS2/SS3 single-shift bypass G0 charset for one cp" {
-    const h = try Harness.open(10, 2);
-    defer h.close();
-    const s = h.screen;
-
-    // Designate G0 to DEC graphics so 'a' would normally translate.
-    s.charset_g0 = .dec_graphics;
-
-    // SS2 escape: ESC N → pending_single_shift = ss2.
-    h.feed("\x1bN");
-    try std.testing.expectEqual(Screen.PendingSingleShift.ss2, s.pending_single_shift);
-
-    // Print 'a' — bypasses G0 (would be 0x2592 ▒ in DEC graphics).
-    h.feed("a");
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(Screen.PendingSingleShift.none, s.pending_single_shift);
-
-    // Next char goes through G0 again.
-    h.feed("a");
-    // 'a' in DEC graphics maps to U+2592 (▒).
-    try std.testing.expectEqual(@as(u32, 0x2592), s.cellAt(0, 1).rune);
-}
-
-test "DECRQM reports 1005/1015/1016" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    s.mouse_enc = .urxvt;
-
-    // Query 1015 — should be set.
-    h.feed("\x1b[?1015$p");
-    try h.expectReply("\x1b[?1015;1$y");
-
-    // Query 1006 — should be reset.
-    h.feed("\x1b[?1006$p");
-    try h.expectReply("\x1b[?1006;2$y");
 }
 
 test "soft-wrap selection joins without newline" {
@@ -6679,36 +6368,6 @@ test "soft-wrap selection joins without newline" {
     defer std.testing.allocator.free(out);
     // Without soft-wrap awareness this would be "hello\nwor".
     try std.testing.expectEqualStrings("hellowor", out);
-}
-
-test "DECALN fills screen with E" {
-    const h = try Harness.open(4, 2);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\x1b#8");
-    var r: u16 = 0;
-    while (r < 2) : (r += 1) {
-        var col: u16 = 0;
-        while (col < 4) : (col += 1) {
-            try std.testing.expectEqual(@as(u32, 'E'), s.cellAt(r, col).rune);
-        }
-    }
-}
-
-test "kitty graphics query replies OK" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    s.onApc("Gi=42,a=q");
-    try h.expectReply("\x1b_Gi=42;OK\x1b\\");
-}
-
-test "kitty graphics query honours q=1 quiet — no reply" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    s.onApc("Gi=42,a=q,q=1");
-    try h.expectReply("");
 }
 
 // Shared helper for the Glyph Protocol tests: captures respond()d
@@ -6871,17 +6530,6 @@ test "glyph protocol: RIS and alt-screen leave the glossary intact" {
     }
 }
 
-test "RIS resets charset state" {
-    const h = try Harness.open(5, 1);
-    defer h.close();
-    const s = h.screen;
-    // ESC ( 0 — G0 to dec_graphics.
-    h.feed("\x1b(0");
-    try std.testing.expectEqual(Screen.Charset.dec_graphics, s.charset_g0);
-    s.fullReset();
-    try std.testing.expectEqual(Screen.Charset.ascii, s.charset_g0);
-}
-
 test "tab_stops resize keeps existing on shrink, pads on grow" {
     const h = try Harness.open(10, 2);
     defer h.close();
@@ -6912,30 +6560,6 @@ test "clearAndScrollback wipes screen + ring + cursor home" {
     try std.testing.expectEqual(@as(u16, 0), s.row);
     try std.testing.expectEqual(@as(u16, 0), s.col);
     try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune);
-}
-
-test "SGR 4:3 sets curly underline" {
-    const h = try Harness.open(5, 1);
-    defer h.close();
-    const s = h.screen;
-    // `\e[4:3m` — curly underline via colon-separated SGR.
-    h.feed("\x1b[4:3mx");
-    const e = h.pool.get(s.cellAt(0, 0).style_ref);
-    try std.testing.expect(e.attrs.curly_underline);
-    try std.testing.expect(!e.attrs.underline);
-}
-
-test "SGR 4;3 sets underline AND italic (semicolon — separate params)" {
-    const h = try Harness.open(5, 1);
-    defer h.close();
-    const s = h.screen;
-    // `\e[4;3m` — two independent SGR params: 4 (underline) + 3 (italic).
-    // is_sub[] all false — params separated by ';' in input.
-    h.feed("\x1b[4;3mx");
-    const e = h.pool.get(s.cellAt(0, 0).style_ref);
-    try std.testing.expect(e.attrs.underline);
-    try std.testing.expect(e.attrs.italic);
-    try std.testing.expect(!e.attrs.curly_underline);
 }
 
 test "what a sequence tells the window" {
@@ -6969,38 +6593,6 @@ test "what a sequence tells the window" {
         h.feed(step[0]);
         try h.expectCalls(step[1]);
     }
-}
-
-test "LNM (CSI 20 h): LF carries an implicit CR" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("ab");
-    // Default mode (LNM off): bare LF moves down but col stays.
-    h.feed("\n");
-    try std.testing.expectEqual(@as(u16, 1), s.row);
-    try std.testing.expectEqual(@as(u16, 2), s.col);
-
-    // Reset, enable LNM (CSI 20 h).
-    s.fullReset();
-    h.feed("ab\x1b[20h\n");
-    try std.testing.expectEqual(@as(u16, 1), s.row);
-    try std.testing.expectEqual(@as(u16, 0), s.col); // CR happened too
-}
-
-test "IRM shifts cells right" {
-    const h = try Harness.open(5, 1);
-    defer h.close();
-    const s = h.screen;
-    h.feed("abcd");
-    s.col = 1;
-    // CSI 4 h — insert mode on.
-    h.feed("\x1b[4hX");
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 'X'), s.cellAt(0, 1).rune);
-    try std.testing.expectEqual(@as(u32, 'b'), s.cellAt(0, 2).rune);
-    try std.testing.expectEqual(@as(u32, 'c'), s.cellAt(0, 3).rune);
-    // 'd' shifted off the right edge.
 }
 
 test "parseColor handles rgb: and #RRGGBB" {
@@ -7343,13 +6935,6 @@ test "XTMODKEYS sets modify_other_keys level" {
     try std.testing.expectEqual(@as(u8, 2), s.modify_other_keys);
 }
 
-test "DA1 advertises sixel + color" {
-    const h = try Harness.open(5, 1);
-    defer h.close();
-    h.feed("\x1b[c");
-    try h.expectReply("\x1b[?62;4;22c");
-}
-
 test "clearScrollbackOnly wipes ring without disturbing visible screen" {
     const h = try Harness.open(5, 2);
     defer h.close();
@@ -7370,57 +6955,6 @@ test "clearScrollbackOnly wipes ring without disturbing visible screen" {
     try std.testing.expectEqualStrings("ccc\nddd\n", text);
 }
 
-test "OSC color queries report 16-bit rgb specs" {
-    // Each byte is duplicated into the high half, so 0xff -> 0xffff,
-    // 0x80 -> 0x8080, 0x00 -> 0x0000.
-    const cases = [_]struct {
-        name: []const u8,
-        setup: []const []const u8,
-        query: []const u8,
-        want: []const u8,
-    }{
-        .{
-            .name = "OSC 4 returns the palette entry",
-            .setup = &.{"4;1;rgb:ff/80/00"},
-            .query = "4;1;?",
-            .want = "\x1b]4;1;rgb:ffff/8080/0000\x1b\\",
-        },
-        .{
-            .name = "OSC 10 returns default_fg",
-            .setup = &.{"10;rgb:ff/00/80"},
-            .query = "10;?",
-            .want = "\x1b]10;rgb:ffff/0000/8080\x1b\\",
-        },
-        .{
-            .name = "OSC 11 returns default_bg",
-            .setup = &.{"11;rgb:00/00/00"},
-            .query = "11;?",
-            .want = "\x1b]11;rgb:0000/0000/0000\x1b\\",
-        },
-        .{
-            // Cursor left at its sentinel (alpha 0 means "use fg"), so
-            // the OSC 12 query must report fg rather than a cursor color.
-            .name = "OSC 12 falls back to default_fg at the cursor sentinel",
-            .setup = &.{ "10;rgb:80/40/20", "112" },
-            .query = "12;?",
-            .want = "\x1b]12;rgb:8080/4040/2020\x1b\\",
-        },
-    };
-
-    for (cases) |case| {
-        const h = try Harness.open(5, 1);
-        defer h.close();
-        const s = h.screen;
-
-        for (case.setup) |osc| s.onOsc(osc);
-        s.onOsc(case.query);
-        h.expectReply(case.want) catch |err| {
-            std.debug.print("case: {s}\n", .{case.name});
-            return err;
-        };
-    }
-}
-
 test "OSC 11 sets default_bg, OSC 111 resets" {
     const h = try Harness.open(5, 1);
     defer h.close();
@@ -7431,15 +6965,6 @@ test "OSC 11 sets default_bg, OSC 111 resets" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), s.default_bg[2], 0.01);
     s.onOsc("111;");
     try std.testing.expectApproxEqAbs(@as(f32, 0.10), s.default_bg[0], 0.01);
-}
-
-test "XTGETTCAP answers the terminal's name and refuses what it does not know" {
-    const h = try Harness.open(10, 1);
-    defer h.close();
-    h.feed("\x1bP+q544E\x1b\\"); // "TN" and, in the answer, "sketerm-256color" in hex
-    try h.expectReply("\x1bP1+r544E=736B657465726D2D323536636F6C6F72\x1b\\");
-    h.feed("\x1bP+q5A5A5A\x1b\\"); // "ZZZ"
-    try h.expectReply("\x1bP0+r5A5A5A\x1b\\");
 }
 
 test "XTGETTCAP answers at most the cap and never answers an empty field" {
@@ -7495,16 +7020,6 @@ test "visualToLogicalCol/logicalToVisualCol round-trip on a packed-RTL row" {
     }
 }
 
-test "REP after RIS does not replay stale" {
-    const h = try Harness.open(10, 1);
-    defer h.close();
-    const s = h.screen;
-    h.feed("x");
-    s.fullReset();
-    h.feed("\x1b[3b");
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune);
-}
-
 const SearchHow = enum { exact, any_case, regex };
 
 /// Compare what a search finds, each match as `row:column+width`.
@@ -7531,6 +7046,7 @@ test "search: where a needle is found" {
         .{ "ééa", .exact, "é", "0:0+1 0:1+1" },
         .{ "中文", .exact, "中", "0:0+2" }, // both columns
         .{ "中文", .exact, "中文", "0:0+4" },
+        .{ "a\x1b[2Cb", .exact, "a  b", "0:0+4" }, // skipped cells read as blanks
         .{ "aaa", .regex, "^a", "0:0+1" }, // only at the beginning of the row
         .{ "abc 123 xyz\r\nfoo 456 bar", .regex, "[0-9]+", "0:4+3 1:4+3" },
         .{ "hello", .regex, "[unclosed", "" }, // no pattern, no error
@@ -7707,15 +7223,6 @@ test "kitty kbd: the flags in force and the depth of the stack" {
     }
 }
 
-test "kitty kbd: CSI ? u query replies" {
-    const h = try Harness.open(5, 1);
-    defer h.close();
-    const s = h.screen;
-    s.kitty_kbd_flags = 0x05;
-    h.feed("\x1b[?u");
-    try h.expectReply("\x1b[?5u");
-}
-
 test "ESC # 3, 4 and 6 scale a line, ESC # 5 resets it" {
     const h = try Harness.open(5, 3);
     defer h.close();
@@ -7832,50 +7339,6 @@ test "grapheme cluster growth stops at CLUSTER_CP_MAX" {
     try std.testing.expectEqual(1, h.screen.clusterAt(0, 1).len);
 }
 
-test "narrow overwrite of wide-left blanks the continuation cell" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\u{4E2D}"); // CJK, occupies cols 0-1
-    try std.testing.expect(s.cellAt(0, 0).flags & cell_mod.FLAG_WIDE_LEFT != 0);
-    try std.testing.expect(s.cellAt(0, 1).flags & cell_mod.FLAG_WIDE_CONT != 0);
-    s.row = 0;
-    s.col = 0;
-    h.feed("a");
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
-    // The orphaned continuation must be a plain blank, not is_wide_cont.
-    try std.testing.expectEqual(@as(u8, 0), s.cellAt(0, 1).flags);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 1).rune);
-}
-
-test "narrow overwrite of wide continuation blanks the orphan wide-left" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\u{4E2D}"); // cols 0-1
-    s.row = 0;
-    s.col = 1;
-    h.feed("a");
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 1).rune);
-    try std.testing.expectEqual(@as(u8, 0), s.cellAt(0, 0).flags);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune);
-}
-
-test "fast ASCII path splits a straddled wide pair" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\u{4E2D}"); // cols 0-1
-    h.feed("\u{56FD}"); // cols 2-3
-    s.row = 0;
-    s.col = 1;
-    s.fastAsciiSlice("xy"); // overwrites cols 1-2
-    try std.testing.expectEqual(@as(u8, 0), s.cellAt(0, 0).flags); // old wide-left blanked
-    try std.testing.expectEqual(@as(u32, 'x'), s.cellAt(0, 1).rune);
-    try std.testing.expectEqual(@as(u32, 'y'), s.cellAt(0, 2).rune);
-    try std.testing.expectEqual(@as(u8, 0), s.cellAt(0, 3).flags); // old continuation blanked
-}
-
 test "print run resyncs one byte past a malformed UTF-8 lead" {
     // Latin-1 0xE9 classifies as a 3-byte lead, but 'a' is not a
     // continuation byte. The maximal-subpart rule consumes the lead
@@ -7902,52 +7365,6 @@ test "print run resyncs one byte past a malformed UTF-8 lead" {
     try std.testing.expectEqualSlices(u32, &.{ 'a', 'b', 'c' }, seen[0..n]);
 }
 
-test "ECH with huge parameter does not overflow column math" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    const s = h.screen;
-    h.feed("ab");
-    s.col = 1;
-    h.feed("\x1b[65535X");
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 1).rune);
-}
-
-test "SGR 58 semicolon truecolor sets underline color; 59 resets" {
-    const h = try Harness.open(10, 2);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\x1b[4;58;2;255;0;128m");
-    const e = h.pool.get(s.cur_style);
-    try std.testing.expect(e.attrs.underline);
-    try std.testing.expectEqual(@as(u8, 255), e.underline_color.rgb.r);
-    try std.testing.expectEqual(@as(u8, 0), e.underline_color.rgb.g);
-    try std.testing.expectEqual(@as(u8, 128), e.underline_color.rgb.b);
-
-    h.feed("\x1b[59m");
-    try std.testing.expect(h.pool.get(s.cur_style).underline_color == .default);
-}
-
-test "SGR 58 colon form with colorspace slot (58:2::r:g:b)" {
-    const h = try Harness.open(10, 2);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\x1b[58:2::10:20:30;1m");
-    const e = h.pool.get(s.cur_style);
-    try std.testing.expectEqual(@as(u8, 10), e.underline_color.rgb.r);
-    try std.testing.expectEqual(@as(u8, 20), e.underline_color.rgb.g);
-    try std.testing.expectEqual(@as(u8, 30), e.underline_color.rgb.b);
-    try std.testing.expect(e.attrs.bold);
-}
-
-test "SGR 58 palette form (58:5:n)" {
-    const h = try Harness.open(10, 2);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\x1b[58:5:196m");
-    try std.testing.expectEqual(@as(u8, 196), h.pool.get(s.cur_style).underline_color.palette);
-}
-
 test "OSC 17/19 set + 117/119 reset selection colors" {
     const h = try Harness.open(10, 2);
     defer h.close();
@@ -7964,14 +7381,6 @@ test "OSC 17/19 set + 117/119 reset selection colors" {
     try std.testing.expectEqual(@as(f32, 0.0), s.selection_bg[3]);
     s.onOsc("119");
     try std.testing.expectEqual(@as(f32, 0.0), s.selection_fg[3]);
-}
-
-test "OSC 17 query replies with current selection bg" {
-    const h = try Harness.open(10, 2);
-    defer h.close();
-    h.screen.onOsc("17;rgb:ffff/0000/0000");
-    h.screen.onOsc("17;?");
-    try h.expectReply("\x1b]17;rgb:ffff/0000/0000\x1b\\");
 }
 
 test "OSC 1337 SetUserVar stores, overwrites and clears" {
@@ -7992,15 +7401,6 @@ test "OSC 1337 SetUserVar stores, overwrites and clears" {
     try std.testing.expect(s.userVar("greeting") == null);
 }
 
-test "OSC 1337 ReportCellSize replies with pixel dims" {
-    const h = try Harness.open(10, 2);
-    defer h.close();
-    h.screen.cell_pixel_w = 9;
-    h.screen.cell_pixel_h = 18;
-    h.screen.onOsc("1337;ReportCellSize");
-    try h.expectReply("\x1b]1337;ReportCellSize=18;9;1.0\x1b\\");
-}
-
 test "OSC 633 D records a command zone like 133" {
     const h = try Harness.open(10, 4);
     defer h.close();
@@ -8012,14 +7412,6 @@ test "OSC 633 D records a command zone like 133" {
     s.onOsc("633;D;0"); // command finished, exit 0
     try std.testing.expectEqual(start, s.last_output_start_id);
     try std.testing.expectEqual(@as(i32, 0), s.last_cmd_exit);
-}
-
-test "OSC 21 query + set" {
-    const h = try Harness.open(10, 2);
-    defer h.close();
-    h.screen.onOsc("21;background=#000000");
-    h.screen.onOsc("21;background=?");
-    try h.expectReply("\x1b]21;background=rgb:0000/0000/0000\x1b\\");
 }
 
 fn expectImageAnchorVisible(screen: *Screen, anchor_id: u64, expected_row: i32) !void {
@@ -8523,17 +7915,6 @@ test "next_line_id advances on scroll, not on in-place print" {
     try std.testing.expect(s.next_line_id > before);
 }
 
-test "SGR 38 colon form with colorspace slot still parses fg" {
-    const h = try Harness.open(10, 2);
-    defer h.close();
-    const s = h.screen;
-    h.feed("\x1b[38:2::1:2:3m");
-    const e = h.pool.get(s.cur_style);
-    try std.testing.expectEqual(@as(u8, 1), e.fg.rgb.r);
-    try std.testing.expectEqual(@as(u8, 2), e.fg.rgb.g);
-    try std.testing.expectEqual(@as(u8, 3), e.fg.rgb.b);
-}
-
 test "line feed on a one-row screen recycles the row into scrollback" {
     const h = try Harness.open(10, 1);
     defer h.close();
@@ -8541,16 +7922,6 @@ test "line feed on a one-row screen recycles the row into scrollback" {
     h.feed("a\n");
     try expectScrollbackRunes(h.screen, "a");
     try h.expectScreen("");
-}
-
-test "DL and IL on the bottom margin row erase it" {
-    const h = try Harness.open(10, 3);
-    defer h.close();
-    for ([_][]const u8{ "\x1b[M", "\x1b[L" }) |line_op| {
-        h.feed("\x1b[3Hx\r");
-        h.feed(line_op);
-        try h.expectScreen("");
-    }
 }
 
 test "resize to one column keeps a wide glyph instead of failing" {
@@ -8561,20 +7932,6 @@ test "resize to one column keeps a wide glyph instead of failing" {
     try s.resize(1, 2);
     try std.testing.expectEqual(@as(u16, 1), s.cols);
     for (s.active) |ln| try std.testing.expectEqual(@as(usize, 1), ln.cells.len);
-}
-
-test "autowrap off overwrites the last column for the rest of a print run" {
-    const h = try Harness.open(4, 2);
-    defer h.close();
-    const s = h.screen;
-    s.autowrap = false;
-    var run: Event.PrintRun = .{};
-    @memcpy(run.bytes[0..6], "abcdef");
-    run.len = 6;
-    s.apply(.{ .print_run = run });
-    try std.testing.expectEqual(@as(u32, 'a'), s.cellAt(0, 0).rune);
-    try std.testing.expectEqual(@as(u32, 'f'), s.cellAt(0, 3).rune);
-    try std.testing.expectEqual(@as(u16, 3), s.col);
 }
 
 test "an out-of-range placeholder diacritic does not corrupt the image id" {

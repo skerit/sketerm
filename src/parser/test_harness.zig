@@ -343,3 +343,29 @@ pub const Harness = struct {
         return try out.toOwnedSlice(allocator);
     }
 };
+
+/// Each `bytes` into a screen of its own, then all of that screen (see
+/// `Harness.expectScreen`) and the cursor's row and column.
+pub fn expectCases(cols: u16, rows: u16, cases: []const struct { []const u8, []const u8, [2]u16 }) !void {
+    for (cases) |case| {
+        const bytes, const screen, const cursor = case;
+        errdefer std.debug.print("after \"{f}\"\n", .{std.ascii.hexEscape(bytes, .lower)});
+        const h = try Harness.open(cols, rows);
+        defer h.close();
+        h.feed(bytes);
+        try h.expectScreen(screen);
+        try h.expectCursor(cursor[0], cursor[1]);
+    }
+}
+
+/// Bytes into ONE screen, and the cursor's row and column after each step.
+pub fn expectCursorPath(cols: u16, rows: u16, steps: []const struct { []const u8, [2]u16 }) !void {
+    const h = try Harness.open(cols, rows);
+    defer h.close();
+    for (steps) |step| {
+        const bytes, const cursor = step;
+        errdefer std.debug.print("after \"{f}\"\n", .{std.ascii.hexEscape(bytes, .lower)});
+        h.feed(bytes);
+        try h.expectCursor(cursor[0], cursor[1]);
+    }
+}

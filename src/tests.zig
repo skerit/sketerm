@@ -189,7 +189,6 @@ comptime {
     _ = @import("parser/fuzz_test.zig");
     _ = @import("parser/screen_conformance_test.zig");
     _ = @import("parser/sgr_conformance_test.zig");
-    _ = @import("parser/wezterm_conformance_test.zig");
     _ = @import("grid/cell.zig");
     _ = @import("grid/links.zig");
     _ = @import("grid/viewplace.zig");

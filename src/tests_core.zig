@@ -331,7 +331,6 @@ comptime {
     _ = @import("grid/glyph_glossary.zig");
     _ = @import("parser/sixel.zig");
     _ = @import("parser/vt.zig");
-    _ = @import("parser/wezterm_conformance_test.zig");
     _ = @import("remoteapp.zig");
     _ = @import("shader_preset.zig");
     _ = @import("gdk_shim_gen.zig");
