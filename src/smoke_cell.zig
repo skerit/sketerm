@@ -63,19 +63,7 @@ pub fn main() !u8 {
     // real terminal uses. Color text via SGR 38;5;2 (palette green).
     var parser = @import("parser/vt.zig").Parser.init(allocator);
     defer parser.deinit();
-    const Ctx = struct {
-        screen: *Screen,
-        allocator: std.mem.Allocator,
-    };
-    const Emit = struct {
-        fn cb(user: ?*anyopaque, ev: @import("parser/event.zig").Event) void {
-            const ec: *Ctx = @ptrCast(@alignCast(user.?));
-            var mut_ev = ev;
-            ec.screen.apply(ev);
-            mut_ev.deinit(ec.allocator);
-        }
-    };
-    var ec = Ctx{ .screen = screen, .allocator = allocator };
+    var ec: Feed = .{ .screen = screen, .allocator = allocator };
     // Row 0: green text (SGR 38;5;2).
     // Row 2: red underlined text (SGR 31;4).
     // Row 4: a row of box-drawing chars (┌─┐│). These are non-ASCII
@@ -104,7 +92,7 @@ pub fn main() !u8 {
         // the assertion below reads the pixel column back and refuses
         // a gap at the cell boundary.
         "\x1b[1;30H│\x1b[2;30H│";
-    parser.advance(greeting, Emit.cb, @ptrCast(&ec));
+    parser.advance(greeting, Feed.event, @ptrCast(&ec));
 
     // Cell pass.
     var cell_pass = CellPass.init(allocator);
@@ -795,7 +783,7 @@ pub fn main() !u8 {
 
         // Wipe the earlier scene; drop overlays.
         screen.hints_overlay = &.{};
-        parser.advance("\x1b[0m\x1b[2J\x1b[H", Emit.cb, @ptrCast(&ec));
+        parser.advance("\x1b[0m\x1b[2J\x1b[H", Feed.event, @ptrCast(&ec));
 
         const render = struct {
             fn go(cp_: *CellPass, sc: *Screen, pl: *StylePool, at: *Atlas, fbuf: []u8) !void {
@@ -813,7 +801,7 @@ pub fn main() !u8 {
         // Stage C asserts a cleared slot falls back to tofu, which holds
         // only while no installed font covers the fixture codepoint (Nerd
         // Fonts cover plane 15 from U+F0001): prove it here, unregistered.
-        parser.advance("\x1b[1;1H\u{10FF00}", Emit.cb, @ptrCast(&ec));
+        parser.advance("\x1b[1;1H\u{10FF00}", Feed.event, @ptrCast(&ec));
         // The offscreen FBO from the top of main is still what we
         // want to render into (id in `fbo`).
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
@@ -831,8 +819,8 @@ pub fn main() !u8 {
         defer allocator.free(rect_hi);
         const apc_hi = try helpers.registerApc(allocator, 0x10FF00, "", rect_hi);
         defer allocator.free(apc_hi);
-        parser.advance(apc_hi, Emit.cb, @ptrCast(&ec));
-        parser.advance("\x1b[1;1H\u{10FF00}", Emit.cb, @ptrCast(&ec));
+        parser.advance(apc_hi, Feed.event, @ptrCast(&ec));
+        parser.advance("\x1b[1;1H\u{10FF00}", Feed.event, @ptrCast(&ec));
 
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
         try render(&cell_pass, screen, &pool, atlas.?, fb);
@@ -852,7 +840,7 @@ pub fn main() !u8 {
         defer allocator.free(rect_lo);
         const apc_lo = try helpers.registerApc(allocator, 0x10FF00, "", rect_lo);
         defer allocator.free(apc_lo);
-        parser.advance(apc_lo, Emit.cb, @ptrCast(&ec));
+        parser.advance(apc_lo, Feed.event, @ptrCast(&ec));
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
         try render(&cell_pass, screen, &pool, atlas.?, fb);
         const b_stats = helpers.stats(fb, padu, padu, cw, chh);
@@ -870,7 +858,7 @@ pub fn main() !u8 {
 
         // Stage C: clear the slot; the cell must fall back to tofu
         // (U+10FF00 has no system-font coverage — the cell goes dark).
-        parser.advance("\x1b_25a1;c;cp=10FF00\x1b\\", Emit.cb, @ptrCast(&ec));
+        parser.advance("\x1b_25a1;c;cp=10FF00\x1b\\", Feed.event, @ptrCast(&ec));
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
         try render(&cell_pass, screen, &pool, atlas.?, fb);
         const c_stats = helpers.stats(fb, padu, padu, cw, chh);
@@ -885,8 +873,8 @@ pub fn main() !u8 {
         defer allocator.free(rect_wide);
         const apc_wide = try helpers.registerApc(allocator, 0x10FF01, ";width=2", rect_wide);
         defer allocator.free(apc_wide);
-        parser.advance(apc_wide, Emit.cb, @ptrCast(&ec));
-        parser.advance("\x1b[3;1H\u{10FF01}", Emit.cb, @ptrCast(&ec));
+        parser.advance(apc_wide, Feed.event, @ptrCast(&ec));
+        parser.advance("\x1b[3;1H\u{10FF01}", Feed.event, @ptrCast(&ec));
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
         try render(&cell_pass, screen, &pool, atlas.?, fb);
         const d_first = helpers.stats(fb, padu, padu + 2 * chh, cw, chh);
@@ -900,7 +888,7 @@ pub fn main() !u8 {
         // Stage E: the GridPass overlay path (a row containing RTL is
         // routed there) must resolve the glossary too. Hebrew aleph +
         // the wide glyph on row 5.
-        parser.advance("\x1b[5;1H\u{05D0} \u{10FF01}", Emit.cb, @ptrCast(&ec));
+        parser.advance("\x1b[5;1H\u{05D0} \u{10FF01}", Feed.event, @ptrCast(&ec));
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
         try render(&cell_pass, screen, &pool, atlas.?, fb);
         try grid_pass.buildVertices(screen, &pool, atlas.?, false, true, &.{});
@@ -992,8 +980,8 @@ pub fn main() !u8 {
         defer allocator.free(two_layer);
         const apc_colr = try colr_helpers.registerColrApc(allocator, 0x10FF02, two_layer);
         defer allocator.free(apc_colr);
-        parser.advance(apc_colr, Emit.cb, @ptrCast(&ec));
-        parser.advance("\x1b[2;1H\u{10FF02}", Emit.cb, @ptrCast(&ec));
+        parser.advance(apc_colr, Feed.event, @ptrCast(&ec));
+        parser.advance("\x1b[2;1H\u{10FF02}", Feed.event, @ptrCast(&ec));
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
         try render(&cell_pass, screen, &pool, atlas.?, fb);
         const g_x0 = padu;
@@ -1021,8 +1009,8 @@ pub fn main() !u8 {
         defer allocator.free(fg_container);
         const apc_fg = try colr_helpers.registerColrApc(allocator, 0x10FF03, fg_container);
         defer allocator.free(apc_fg);
-        parser.advance(apc_fg, Emit.cb, @ptrCast(&ec));
-        parser.advance("\x1b[4;1H\x1b[38;2;255;0;0m\u{10FF03}\x1b[4;3H\x1b[38;2;0;0;255m\u{10FF03}\x1b[0m", Emit.cb, @ptrCast(&ec));
+        parser.advance(apc_fg, Feed.event, @ptrCast(&ec));
+        parser.advance("\x1b[4;1H\x1b[38;2;255;0;0m\u{10FF03}\x1b[4;3H\x1b[38;2;0;0;255m\u{10FF03}\x1b[0m", Feed.event, @ptrCast(&ec));
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
         try render(&cell_pass, screen, &pool, atlas.?, fb);
         const fg_y = padu + 3 * chh + chh / 2;
@@ -1146,16 +1134,16 @@ pub fn main() !u8 {
         defer allocator.free(apc_m);
 
         // Register everything, lay the five rows out, render once.
-        parser.advance(apc_i, Emit.cb, @ptrCast(&ec));
-        parser.advance(apc_j, Emit.cb, @ptrCast(&ec));
-        parser.advance(apc_k, Emit.cb, @ptrCast(&ec));
-        parser.advance(apc_l, Emit.cb, @ptrCast(&ec));
-        parser.advance(apc_m, Emit.cb, @ptrCast(&ec));
-        parser.advance("\x1b[0m\x1b[2J\x1b[H\u{10FF04}", Emit.cb, @ptrCast(&ec));
-        parser.advance("\x1b[2;1H\u{10FF05}", Emit.cb, @ptrCast(&ec));
-        parser.advance("\x1b[3;1H\u{10FF06}", Emit.cb, @ptrCast(&ec));
-        parser.advance("\x1b[4;1H\x1b[38;2;255;0;0m\u{10FF07}\x1b[4;3H\x1b[38;2;0;0;255m\u{10FF07}\x1b[0m", Emit.cb, @ptrCast(&ec));
-        parser.advance("\x1b[5;1H\u{10FF08}", Emit.cb, @ptrCast(&ec));
+        parser.advance(apc_i, Feed.event, @ptrCast(&ec));
+        parser.advance(apc_j, Feed.event, @ptrCast(&ec));
+        parser.advance(apc_k, Feed.event, @ptrCast(&ec));
+        parser.advance(apc_l, Feed.event, @ptrCast(&ec));
+        parser.advance(apc_m, Feed.event, @ptrCast(&ec));
+        parser.advance("\x1b[0m\x1b[2J\x1b[H\u{10FF04}", Feed.event, @ptrCast(&ec));
+        parser.advance("\x1b[2;1H\u{10FF05}", Feed.event, @ptrCast(&ec));
+        parser.advance("\x1b[3;1H\u{10FF06}", Feed.event, @ptrCast(&ec));
+        parser.advance("\x1b[4;1H\x1b[38;2;255;0;0m\u{10FF07}\x1b[4;3H\x1b[38;2;0;0;255m\u{10FF07}\x1b[0m", Feed.event, @ptrCast(&ec));
+        parser.advance("\x1b[5;1H\u{10FF08}", Feed.event, @ptrCast(&ec));
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
         try render(&cell_pass, screen, &pool, atlas.?, fb);
 
@@ -1232,7 +1220,7 @@ pub fn main() !u8 {
 
         // Blank grid, cursor parked at home so nothing but the trail
         // can light up the middle of the viewport.
-        parser.advance("\x1b[0m\x1b[2J\x1b[H", Emit.cb, @ptrCast(&ec));
+        parser.advance("\x1b[0m\x1b[2J\x1b[H", Feed.event, @ptrCast(&ec));
         screen.hints_overlay = &.{};
         screen.cursor_shape = .block_steady;
 
@@ -1401,74 +1389,24 @@ fn blendModeStage(allocator: std.mem.Allocator) !u8 {
     const BW: c_int = 256;
     const BH: c_int = 64;
 
-    var fbo: c_uint = 0;
-    var rbo: c_uint = 0;
-    c.glGenFramebuffers(1, &fbo);
-    c.glGenRenderbuffers(1, &rbo);
-    c.glBindRenderbuffer(c.GL_RENDERBUFFER, rbo);
-    c.glRenderbufferStorage(c.GL_RENDERBUFFER, c.GL_RGBA8, BW, BH);
-    c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
-    c.glFramebufferRenderbuffer(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_RENDERBUFFER, rbo);
-    defer {
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
-        c.glDeleteFramebuffers(1, &fbo);
-        c.glDeleteRenderbuffers(1, &rbo);
-    }
-    if (c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) != c.GL_FRAMEBUFFER_COMPLETE) {
-        std.debug.print("smoke-cell: blend FAIL — framebuffer incomplete\n", .{});
-        return 70;
-    }
-
-    const atlas: ?*Atlas = fonts.openAtlas(allocator, FONT_SIZE);
-    if (atlas == null) {
-        std.debug.print("smoke-cell: blend FAIL — no font\n", .{});
-        return 71;
-    }
-    defer atlas.?.deinit();
-    atlas.?.realize();
-
-    var pool = try StylePool.init(allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(allocator, &pool, 24, 3);
-    defer screen.deinit();
-
-    var parser = @import("parser/vt.zig").Parser.init(allocator);
-    defer parser.deinit();
-    const Ctx = struct { screen: *Screen, allocator: std.mem.Allocator };
-    const Emit = struct {
-        fn cb(user: ?*anyopaque, ev: @import("parser/event.zig").Event) void {
-            const ec: *Ctx = @ptrCast(@alignCast(user.?));
-            var mut = ev;
-            ec.screen.apply(ev);
-            mut.deinit(ec.allocator);
-        }
-    };
-    var ec = Ctx{ .screen = screen, .allocator = allocator };
+    const term = Terminal.create(allocator, BW, BH, 24, 3) catch |err| return setUpFailed("blend", err, 70);
+    defer term.destroy();
+    const cell_pass = &term.cell_pass;
+    const grid_pass = &term.grid_pass;
     // Row 0: pure red on pure green, ASCII — CellPass.
     // Row 2: the same colours and the same glyphs, but the line is
     //        DECDWL (ESC # 6). `ln.scaling != .single` is what routes
     //        a row to the GridPass overlay, so this exercises the
     //        OTHER shader pair without depending on a CJK or emoji
     //        font being installed on the build host.
-    parser.advance(
+    term.feed(
         "\x1b[38;2;255;0;0m\x1b[48;2;0;255;0mHHHHHHHHHH" ++
             // Full blocks alongside the letters: a 2x-scaled `H` stem
             // never reaches full coverage under the atlas's linear
             // filter, so without them the row has no interior pixels
             // to hold still.
             "\x1b[3;1H\x1b#6\x1b[38;2;255;0;0m\x1b[48;2;0;255;0mH█H█H█H█\x1b[0m",
-        Emit.cb,
-        @ptrCast(&ec),
     );
-
-    var cell_pass = CellPass.init(allocator);
-    defer cell_pass.deinit();
-    try cell_pass.realize();
-    var grid_pass = GridPass.init(allocator);
-    defer grid_pass.deinit();
-    try grid_pass.realize();
-    grid_pass.canvas_w = @floatFromInt(BW);
-    grid_pass.canvas_h = @floatFromInt(BH);
 
     var target: Blend.LinearTarget = .{};
     defer target.releaseGL();
@@ -1480,7 +1418,7 @@ fn blendModeStage(allocator: std.mem.Allocator) !u8 {
 
     const modes = [3]Blend.Mode{ .native, .linear, .linear_corrected };
     for (modes, 0..) |mode, mi| {
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, term.canvas.fbo);
         const on = target.begin(mode, BW, BH);
         if (mode != .native and !on) {
             std.debug.print("smoke-cell: blend FAIL — sRGB target unavailable for {s}\n", .{@tagName(mode)});
@@ -1496,21 +1434,21 @@ fn blendModeStage(allocator: std.mem.Allocator) !u8 {
         c.glClearColor(clear[0], clear[1], clear[2], clear[3]);
         c.glClear(c.GL_COLOR_BUFFER_BIT);
         cell_pass.markAllDirty();
-        try cell_pass.rebuildAndUpload(screen, &pool, atlas.?);
-        cell_pass.draw(atlas.?, BW, BH);
+        try cell_pass.rebuildAndUpload(term.screen, &term.pool, term.atlas);
+        cell_pass.draw(term.atlas, BW, BH);
         grid_pass.vbuf_valid = false;
-        try grid_pass.buildVertices(screen, &pool, atlas.?, false, true, &.{});
-        grid_pass.draw(atlas.?, BW, BH);
+        try grid_pass.buildVertices(term.screen, &term.pool, term.atlas, false, true, &.{});
+        grid_pass.draw(term.atlas, BW, BH);
         if (on) target.finish(BW, BH);
         c.glFinish();
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, term.canvas.fbo);
         c.glReadPixels(0, 0, BW, BH, c.GL_RGBA, c.GL_UNSIGNED_BYTE, shots[mi].ptr);
     }
 
     // Cell geometry: row 0 is the CellPass row, row 2 the GridPass one.
     // glReadPixels is bottom-up, so a screen row r maps to scanlines
     // [BH - (pad + (r+1)*ch), BH - (pad + r*ch)).
-    const ch: usize = atlas.?.cell_h;
+    const ch: usize = term.atlas.cell_h;
     const pad: usize = @intFromFloat(grid_pass.pad);
     const hu: usize = @intCast(BH);
     const wu: usize = @intCast(BW);
@@ -1687,88 +1625,18 @@ fn curlyUnderlineStage(allocator: std.mem.Allocator) !u8 {
     const BW: c_int = 256;
     const BH: c_int = 64;
 
-    var fbo: c_uint = 0;
-    var rbo: c_uint = 0;
-    c.glGenFramebuffers(1, &fbo);
-    c.glGenRenderbuffers(1, &rbo);
-    c.glBindRenderbuffer(c.GL_RENDERBUFFER, rbo);
-    c.glRenderbufferStorage(c.GL_RENDERBUFFER, c.GL_RGBA8, BW, BH);
-    c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
-    c.glFramebufferRenderbuffer(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_RENDERBUFFER, rbo);
-    defer {
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
-        c.glDeleteFramebuffers(1, &fbo);
-        c.glDeleteRenderbuffers(1, &rbo);
-    }
-    if (c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) != c.GL_FRAMEBUFFER_COMPLETE) {
-        std.debug.print("smoke-cell: curly FAIL - framebuffer incomplete\n", .{});
-        return 80;
-    }
-
-    const atlas: ?*Atlas = fonts.openAtlas(allocator, FONT_SIZE);
-    if (atlas == null) {
-        std.debug.print("smoke-cell: curly FAIL - no font\n", .{});
-        return 81;
-    }
-    defer atlas.?.deinit();
-    atlas.?.realize();
-
-    var pool = try StylePool.init(allocator);
-    defer pool.deinit();
     const cols: usize = 12;
-    const screen = try Screen.init(allocator, &pool, @intCast(cols), 3);
-    defer screen.deinit();
-
-    var parser = @import("parser/vt.zig").Parser.init(allocator);
-    defer parser.deinit();
-    const Ctx = struct { screen: *Screen, allocator: std.mem.Allocator };
-    const Emit = struct {
-        fn cb(user: ?*anyopaque, ev: @import("parser/event.zig").Event) void {
-            const ec: *Ctx = @ptrCast(@alignCast(user.?));
-            var mut = ev;
-            ec.screen.apply(ev);
-            mut.deinit(ec.allocator);
-        }
-    };
-    var ec = Ctx{ .screen = screen, .allocator = allocator };
     const deco = "\x1b[4:3m\x1b[58;2;255;0;0m";
-    parser.advance(
-        deco ++ "xxxxxxxxxxxx" ++
-            "\x1b[3;1H" ++ deco ++ "\u{05D0}\u{05D0}\u{05D0}\u{05D0}\u{05D0}\u{05D0}" ++
-            "\u{05D0}\u{05D0}\u{05D0}\u{05D0}\u{05D0}\u{05D0}\x1b[0m",
-        Emit.cb,
-        @ptrCast(&ec),
-    );
-
-    var cell_pass = CellPass.init(allocator);
-    defer cell_pass.deinit();
-    try cell_pass.realize();
-    var grid_pass = GridPass.init(allocator);
-    defer grid_pass.deinit();
-    try grid_pass.realize();
-    grid_pass.canvas_w = @floatFromInt(BW);
-    grid_pass.canvas_h = @floatFromInt(BH);
-
-    c.glViewport(0, 0, BW, BH);
-    c.glClearColor(0.0, 0.0, 0.0, 1.0);
-    c.glClear(c.GL_COLOR_BUFFER_BIT);
-    cell_pass.markAllDirty();
-    try cell_pass.rebuildAndUpload(screen, &pool, atlas.?);
-    cell_pass.draw(atlas.?, BW, BH);
-    grid_pass.vbuf_valid = false;
-    try grid_pass.buildVertices(screen, &pool, atlas.?, false, true, &.{});
-    grid_pass.draw(atlas.?, BW, BH);
-    c.glFinish();
-
-    const wu: usize = @intCast(BW);
-    const hu: usize = @intCast(BH);
-    const fb = try allocator.alloc(u8, wu * hu * 4);
-    defer allocator.free(fb);
-    c.glReadPixels(0, 0, BW, BH, c.GL_RGBA, c.GL_UNSIGNED_BYTE, fb.ptr);
-
-    const ch: usize = atlas.?.cell_h;
-    const cw: usize = atlas.?.cell_w;
-    const pad: usize = @intFromFloat(grid_pass.pad);
+    const shot = shoot(allocator, BW, BH, @intCast(cols), 3, deco ++ "xxxxxxxxxxxx" ++
+        "\x1b[3;1H" ++ deco ++ "\u{05D0}\u{05D0}\u{05D0}\u{05D0}\u{05D0}\u{05D0}" ++
+        "\u{05D0}\u{05D0}\u{05D0}\u{05D0}\u{05D0}\u{05D0}\x1b[0m") catch |err| return setUpFailed("curly", err, 80);
+    defer shot.deinit(allocator);
+    const fb = shot.fb;
+    const wu = shot.w;
+    const hu = shot.h;
+    const ch = shot.ch;
+    const cw = shot.cw;
+    const pad = shot.pad;
     // Ask the shared geometry where the strip is — it no longer sits
     // flush with the cell bottom (there is a 1px clearance now), and
     // hardcoding either number here would just be a third copy.
@@ -1883,50 +1751,6 @@ fn decoGeometryStage(allocator: std.mem.Allocator) !u8 {
     const DW: c_int = 320;
     const DH: c_int = 160;
 
-    var fbo: c_uint = 0;
-    var rbo: c_uint = 0;
-    c.glGenFramebuffers(1, &fbo);
-    c.glGenRenderbuffers(1, &rbo);
-    c.glBindRenderbuffer(c.GL_RENDERBUFFER, rbo);
-    c.glRenderbufferStorage(c.GL_RENDERBUFFER, c.GL_RGBA8, DW, DH);
-    c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
-    c.glFramebufferRenderbuffer(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_RENDERBUFFER, rbo);
-    defer {
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
-        c.glDeleteFramebuffers(1, &fbo);
-        c.glDeleteRenderbuffers(1, &rbo);
-    }
-    if (c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) != c.GL_FRAMEBUFFER_COMPLETE) {
-        std.debug.print("smoke-cell: deco FAIL - framebuffer incomplete\n", .{});
-        return 84;
-    }
-
-    const atlas: ?*Atlas = fonts.openAtlas(allocator, FONT_SIZE);
-    if (atlas == null) {
-        std.debug.print("smoke-cell: deco FAIL - no font\n", .{});
-        return 85;
-    }
-    defer atlas.?.deinit();
-    atlas.?.realize();
-
-    var pool = try StylePool.init(allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(allocator, &pool, 24, 6);
-    defer screen.deinit();
-
-    var parser = @import("parser/vt.zig").Parser.init(allocator);
-    defer parser.deinit();
-    const Ctx = struct { screen: *Screen, allocator: std.mem.Allocator };
-    const Emit = struct {
-        fn cb(user: ?*anyopaque, ev: @import("parser/event.zig").Event) void {
-            const ec: *Ctx = @ptrCast(@alignCast(user.?));
-            var mut = ev;
-            ec.screen.apply(ev);
-            mut.deinit(ec.allocator);
-        }
-    };
-    var ec = Ctx{ .screen = screen, .allocator = allocator };
-
     // Decorated SPACES only: nothing but the decoration is lit inside
     // the probed cells, so a lit map is the decoration itself.
     // Column groups (0-based): 0-1 underline, 3-4 double, 6-7 strike,
@@ -1941,45 +1765,22 @@ fn decoGeometryStage(allocator: std.mem.Allocator) !u8 {
         "\x1b[4:3m  \x1b[24m " ++
         "\x1b[4:4m  \x1b[24m " ++
         "\x1b[4:5m  \x1b[24m";
-    parser.advance("\x1b[1;1H" ++ deco_row ++ "\x1b[3;1H" ++ deco_row ++
+    const shot = shoot(allocator, DW, DH, 24, 6, "\x1b[1;1H" ++ deco_row ++ "\x1b[3;1H" ++ deco_row ++
         // One Thai codepoint far to the right of the probes routes row
         // 3 to the GridPass overlay (complex script) while leaving the
         // row left-to-right, so visual columns == logical columns.
         "\x1b[3;22H\u{0E01}" ++
         // Park the cursor on the last row so its quad cannot land in a
         // probed band.
-        "\x1b[6;24H", Emit.cb, @ptrCast(&ec));
-
-    var cell_pass = CellPass.init(allocator);
-    defer cell_pass.deinit();
-    try cell_pass.realize();
-    var grid_pass = GridPass.init(allocator);
-    defer grid_pass.deinit();
-    try grid_pass.realize();
-    grid_pass.canvas_w = @floatFromInt(DW);
-    grid_pass.canvas_h = @floatFromInt(DH);
-
-    c.glViewport(0, 0, DW, DH);
-    c.glClearColor(0, 0, 0, 1);
-    c.glClear(c.GL_COLOR_BUFFER_BIT);
-    cell_pass.markAllDirty();
-    try cell_pass.rebuildAndUpload(screen, &pool, atlas.?);
-    cell_pass.draw(atlas.?, DW, DH);
-    grid_pass.vbuf_valid = false;
-    try grid_pass.buildVertices(screen, &pool, atlas.?, false, true, &.{});
-    grid_pass.draw(atlas.?, DW, DH);
-    c.glFinish();
-
-    const fb = try allocator.alloc(u8, @as(usize, @intCast(DW * DH)) * 4);
-    defer allocator.free(fb);
-    c.glReadPixels(0, 0, DW, DH, c.GL_RGBA, c.GL_UNSIGNED_BYTE, fb.ptr);
-
-    const wu: usize = @intCast(DW);
-    const hu: usize = @intCast(DH);
-    const cw: usize = atlas.?.cell_w;
-    const chu: usize = atlas.?.cell_h;
+        "\x1b[6;24H") catch |err| return setUpFailed("deco", err, 84);
+    defer shot.deinit(allocator);
+    const fb = shot.fb;
+    const wu = shot.w;
+    const hu = shot.h;
+    const cw = shot.cw;
+    const chu = shot.ch;
     const chf: f32 = @floatFromInt(chu);
-    const pad: usize = @intFromFloat(grid_pass.pad);
+    const pad = shot.pad;
 
     const helpers = struct {
         /// Lit test at a screen pixel — glReadPixels is bottom-up.
@@ -2119,96 +1920,34 @@ fn decoColorParityStage(allocator: std.mem.Allocator) !u8 {
     const DW: c_int = 160;
     const DH: c_int = 96;
 
-    var fbo: c_uint = 0;
-    var rbo: c_uint = 0;
-    c.glGenFramebuffers(1, &fbo);
-    c.glGenRenderbuffers(1, &rbo);
-    c.glBindRenderbuffer(c.GL_RENDERBUFFER, rbo);
-    c.glRenderbufferStorage(c.GL_RENDERBUFFER, c.GL_RGBA8, DW, DH);
-    c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
-    c.glFramebufferRenderbuffer(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_RENDERBUFFER, rbo);
-    defer {
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
-        c.glDeleteFramebuffers(1, &fbo);
-        c.glDeleteRenderbuffers(1, &rbo);
-    }
-    if (c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) != c.GL_FRAMEBUFFER_COMPLETE) {
-        std.debug.print("smoke-cell: deco colour FAIL - framebuffer incomplete\n", .{});
-        return 87;
-    }
-
-    const atlas: ?*Atlas = fonts.openAtlas(allocator, FONT_SIZE);
-    if (atlas == null) {
-        std.debug.print("smoke-cell: deco colour FAIL - no font\n", .{});
-        return 88;
-    }
-    defer atlas.?.deinit();
-    atlas.?.realize();
-
-    var pool = try StylePool.init(allocator);
-    defer pool.deinit();
     const cols: u16 = 12;
-    const screen = try Screen.init(allocator, &pool, cols, 4);
-    defer screen.deinit();
-
-    var parser = @import("parser/vt.zig").Parser.init(allocator);
-    defer parser.deinit();
-    const Ctx = struct { screen: *Screen, allocator: std.mem.Allocator };
-    const Emit = struct {
-        fn cb(user: ?*anyopaque, ev: @import("parser/event.zig").Event) void {
-            const ec: *Ctx = @ptrCast(@alignCast(user.?));
-            var mut = ev;
-            ec.screen.apply(ev);
-            mut.deinit(ec.allocator);
-        }
-    };
-    var ec = Ctx{ .screen = screen, .allocator = allocator };
+    const term = Terminal.create(allocator, DW, DH, cols, 4) catch |err| return setUpFailed("deco colour", err, 87);
+    defer term.destroy();
+    const screen = term.screen;
     // Blue on blue: bold lifts the fg to bright blue, reverse makes
     // that the bg, dim darkens the plain blue the underline is drawn
     // in, and the contrast floor then snaps it against the bright bg.
     const styled = "\x1b[1;2;7;4;34;44m  \x1b[0m";
-    parser.advance("\x1b[1;1H" ++ styled ++
+    term.feed("\x1b[1;1H" ++ styled ++
         // Row 3: the same two cells followed by a Hebrew letter, which
         // routes the row to the overlay AND mirrors it (RTL paragraph).
         "\x1b[3;1H" ++ styled ++ "\x1b[3;12H\u{05D0}" ++
-        "\x1b[4;12H", Emit.cb, @ptrCast(&ec));
-
-    var cell_pass = CellPass.init(allocator);
-    defer cell_pass.deinit();
-    try cell_pass.realize();
-    cell_pass.min_contrast = 4.5;
-    var grid_pass = GridPass.init(allocator);
-    defer grid_pass.deinit();
-    try grid_pass.realize();
-    grid_pass.min_contrast = 4.5;
-    grid_pass.canvas_w = @floatFromInt(DW);
-    grid_pass.canvas_h = @floatFromInt(DH);
-
-    c.glViewport(0, 0, DW, DH);
-    c.glClearColor(0, 0, 0, 1);
-    c.glClear(c.GL_COLOR_BUFFER_BIT);
-    cell_pass.markAllDirty();
-    try cell_pass.rebuildAndUpload(screen, &pool, atlas.?);
-    cell_pass.draw(atlas.?, DW, DH);
-    grid_pass.vbuf_valid = false;
-    try grid_pass.buildVertices(screen, &pool, atlas.?, false, true, &.{});
-    grid_pass.draw(atlas.?, DW, DH);
-    c.glFinish();
-
-    const fb = try allocator.alloc(u8, @as(usize, @intCast(DW * DH)) * 4);
-    defer allocator.free(fb);
-    c.glReadPixels(0, 0, DW, DH, c.GL_RGBA, c.GL_UNSIGNED_BYTE, fb.ptr);
-
-    const wu: usize = @intCast(DW);
-    const hu: usize = @intCast(DH);
-    const cw: usize = atlas.?.cell_w;
-    const chu: usize = atlas.?.cell_h;
+        "\x1b[4;12H");
+    term.cell_pass.min_contrast = 4.5;
+    term.grid_pass.min_contrast = 4.5;
+    const shot = try term.shoot();
+    defer shot.deinit(allocator);
+    const fb = shot.fb;
+    const wu = shot.w;
+    const hu = shot.h;
+    const cw = shot.cw;
+    const chu = shot.ch;
     const chf: f32 = @floatFromInt(chu);
-    const pad: usize = @intFromFloat(grid_pass.pad);
+    const pad = shot.pad;
 
     // The prediction, from the one resolver both passes use, over the
     // same defaults, palette and tunables they were given.
-    const entry = pool.get(screen.cellAt(0, 0).style_ref);
+    const entry = term.pool.get(screen.cellAt(0, 0).style_ref);
     const want = (style_util.Resolver{
         .default_fg = screen.default_fg,
         .default_bg = screen.default_bg,
@@ -2322,76 +2061,112 @@ const Shot = struct {
 };
 
 fn shoot(allocator: std.mem.Allocator, w: c_int, h: c_int, cols: u16, rows: u16, bytes: []const u8) !Shot {
-    const target = try eglboot.offscreenRgba8(w, h);
-    defer {
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
-        c.glDeleteFramebuffers(1, &target.fbo);
-        c.glDeleteRenderbuffers(1, &target.rbo);
-    }
-    const atlas: *Atlas = fonts.openAtlas(allocator, FONT_SIZE) orelse return error.NoFont;
-    defer atlas.deinit();
-    atlas.realize();
-
-    var pool = try StylePool.init(allocator);
-    defer pool.deinit();
-    const screen = try Screen.init(allocator, &pool, cols, rows);
-    defer screen.deinit();
-
-    var parser = @import("parser/vt.zig").Parser.init(allocator);
-    defer parser.deinit();
-    const Ctx = struct { screen: *Screen, allocator: std.mem.Allocator };
-    const Emit = struct {
-        fn cb(user: ?*anyopaque, ev: @import("parser/event.zig").Event) void {
-            const ec: *Ctx = @ptrCast(@alignCast(user.?));
-            var mut = ev;
-            ec.screen.apply(ev);
-            mut.deinit(ec.allocator);
-        }
-    };
-    var ec = Ctx{ .screen = screen, .allocator = allocator };
-    parser.advance(bytes, Emit.cb, @ptrCast(&ec));
-
-    var cell_pass = CellPass.init(allocator);
-    defer cell_pass.deinit();
-    try cell_pass.realize();
-    var grid_pass = GridPass.init(allocator);
-    defer grid_pass.deinit();
-    try grid_pass.realize();
-    grid_pass.canvas_w = @floatFromInt(w);
-    grid_pass.canvas_h = @floatFromInt(h);
-    var border_pass = border_pass_mod.BorderPass.init(allocator);
-    defer border_pass.deinit();
-    try border_pass.realize();
-
-    c.glClearColor(0, 0, 0, 1);
-    c.glClear(c.GL_COLOR_BUFFER_BIT);
-    try cell_pass.rebuildAndUpload(screen, &pool, atlas);
-    try grid_pass.buildVertices(screen, &pool, atlas, false, true, &.{});
-    try border_pass.build(screen, &pool, .{
-        .cell_w = atlas.cell_w,
-        .cell_h = atlas.cell_h,
-        .pad = grid_pass.pad,
-    }, true);
-    @import("render/scene.zig").drawGrid(&cell_pass, &grid_pass, &border_pass, atlas, w, h);
-    c.glFinish();
-
-    const fb = try allocator.alloc(u8, @as(usize, @intCast(w * h)) * 4);
-    c.glReadPixels(0, 0, w, h, c.GL_RGBA, c.GL_UNSIGNED_BYTE, fb.ptr);
-    return .{
-        .fb = fb,
-        .w = @intCast(w),
-        .h = @intCast(h),
-        .cw = atlas.cell_w,
-        .ch = atlas.cell_h,
-        .pad = @intFromFloat(grid_pass.pad),
-        .had_overlays = pool.hasOverlays(),
-    };
+    const term = try Terminal.create(allocator, w, h, cols, rows);
+    defer term.destroy();
+    term.feed(bytes);
+    return term.shoot();
 }
 
-/// A `shoot` setup failure as `stage`'s exit code: `base` for an
+/// The parser's events on their way to a screen, as in the program.
+const Feed = struct {
+    screen: *Screen,
+    allocator: std.mem.Allocator,
+
+    fn event(user: ?*anyopaque, ev: @import("parser/event.zig").Event) void {
+        const self: *Feed = @ptrCast(@alignCast(user.?));
+        var mut = ev;
+        self.screen.apply(ev);
+        mut.deinit(self.allocator);
+    }
+};
+
+/// A canvas, a screen and the passes that draw it. On the heap: the screen
+/// keeps a pointer to the pool.
+const Terminal = struct {
+    allocator: std.mem.Allocator,
+    canvas: eglboot.Fbo,
+    w: c_int,
+    h: c_int,
+    atlas: *Atlas,
+    pool: StylePool,
+    screen: *Screen,
+    parser: @import("parser/vt.zig").Parser,
+    cell_pass: CellPass,
+    grid_pass: GridPass,
+    border_pass: border_pass_mod.BorderPass,
+
+    fn create(allocator: std.mem.Allocator, w: c_int, h: c_int, cols: u16, rows: u16) !*Terminal {
+        const self = try allocator.create(Terminal);
+        errdefer allocator.destroy(self);
+        self.allocator = allocator;
+        self.w = w;
+        self.h = h;
+        self.canvas = try eglboot.offscreenRgba8(w, h);
+        self.atlas = fonts.openAtlas(allocator, FONT_SIZE) orelse return error.NoFont;
+        self.atlas.realize();
+        self.pool = try StylePool.init(allocator);
+        self.screen = try Screen.init(allocator, &self.pool, cols, rows);
+        self.parser = .init(allocator);
+        self.cell_pass = .init(allocator);
+        try self.cell_pass.realize();
+        self.grid_pass = .init(allocator);
+        try self.grid_pass.realize();
+        self.grid_pass.canvas_w = @floatFromInt(w);
+        self.grid_pass.canvas_h = @floatFromInt(h);
+        self.border_pass = .init(allocator);
+        try self.border_pass.realize();
+        return self;
+    }
+
+    fn destroy(self: *Terminal) void {
+        self.border_pass.deinit();
+        self.grid_pass.deinit();
+        self.cell_pass.deinit();
+        self.parser.deinit();
+        self.screen.deinit();
+        self.pool.deinit();
+        self.atlas.deinit();
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        c.glDeleteFramebuffers(1, &self.canvas.fbo);
+        c.glDeleteRenderbuffers(1, &self.canvas.rbo);
+        self.allocator.destroy(self);
+    }
+
+    fn feed(self: *Terminal, bytes: []const u8) void {
+        var to: Feed = .{ .screen = self.screen, .allocator = self.allocator };
+        self.parser.advance(bytes, Feed.event, @ptrCast(&to));
+    }
+
+    fn shoot(self: *Terminal) !Shot {
+        c.glClearColor(0, 0, 0, 1);
+        c.glClear(c.GL_COLOR_BUFFER_BIT);
+        try self.cell_pass.rebuildAndUpload(self.screen, &self.pool, self.atlas);
+        try self.grid_pass.buildVertices(self.screen, &self.pool, self.atlas, false, true, &.{});
+        try self.border_pass.build(self.screen, &self.pool, .{
+            .cell_w = self.atlas.cell_w,
+            .cell_h = self.atlas.cell_h,
+            .pad = self.grid_pass.pad,
+        }, true);
+        @import("render/scene.zig").drawGrid(&self.cell_pass, &self.grid_pass, &self.border_pass, self.atlas, self.w, self.h);
+        c.glFinish();
+        const fb = try self.allocator.alloc(u8, @as(usize, @intCast(self.w * self.h)) * 4);
+        c.glReadPixels(0, 0, self.w, self.h, c.GL_RGBA, c.GL_UNSIGNED_BYTE, fb.ptr);
+        return .{
+            .fb = fb,
+            .w = @intCast(self.w),
+            .h = @intCast(self.h),
+            .cw = self.atlas.cell_w,
+            .ch = self.atlas.cell_h,
+            .pad = @intFromFloat(self.grid_pass.pad),
+            .had_overlays = self.pool.hasOverlays(),
+        };
+    }
+};
+
+/// A failed `Terminal.create` as `stage`'s exit code: `base` for an
 /// incomplete framebuffer, `base + 1` for no font; anything else
 /// propagates.
-fn shotFailed(stage: []const u8, err: anyerror, base: u8) !u8 {
+fn setUpFailed(stage: []const u8, err: anyerror, base: u8) !u8 {
     const code: u8 = switch (err) {
         error.Incomplete => base,
         error.NoFont => base + 1,
@@ -2434,7 +2209,7 @@ fn borderStage(allocator: std.mem.Allocator) !u8 {
         "\x1b[1;19H" ++ white_block ++ borderSet(1, 19, borders.group.horizontal, 64, "ff0000", .inside, .below_text) ++
         "\x1b[1;21H" ++ white_block ++ borderSet(1, 21, borders.group.horizontal, 64, "ff0000", .inside, .above_text) ++
         borderProbeRow(3) ++ "\x1b[3;25H\u{0E01}" ++
-        "\x1b[6;26H") catch |err| return shotFailed("borders", err, 120);
+        "\x1b[6;26H") catch |err| return setUpFailed("borders", err, 120);
     defer shot.deinit(allocator);
 
     const Px = struct {
@@ -2526,7 +2301,7 @@ fn overstrikeStage(allocator: std.mem.Allocator) !u8 {
     // painted it, the blue would be gone.
     const struck = "\x1b[38;2;255;0;0;48;2;0;0;255mA\x08\x1b[38;2;0;255;0;48;2;0;0;0m\x1b[8:7m/\x1b[0m";
     const shot = shoot(allocator, OW, OH, 12, 4, "\x1b[1;2H" ++ struck ++ "\x1b[3;2H" ++ struck ++ "\x1b[3;12H\u{0E01}\x1b[4;12H") catch |err|
-        return shotFailed("overstrike", err, 130);
+        return setUpFailed("overstrike", err, 130);
     defer shot.deinit(allocator);
     if (!shot.had_overlays) {
         std.debug.print("smoke-cell: overstrike FAIL - no layer was recorded\n", .{});
@@ -2587,7 +2362,7 @@ fn concealStage(allocator: std.mem.Allocator) !u8 {
         "\x1b[3;2H" ++ hidden ++ "\x1b[3;4H" ++ layer ++ "\x1b[3;6H" ++ bordered ++
         borderSet(3, 6, borders.group.left, 64, "ffff00", .inside, .above_text) ++
         "\x1b[3;12H\u{0E01}\x1b[4;12H";
-    const shot = shoot(allocator, 240, 120, 12, 4, scene) catch |err| return shotFailed("conceal", err, 140);
+    const shot = shoot(allocator, 240, 120, 12, 4, scene) catch |err| return setUpFailed("conceal", err, 140);
     defer shot.deinit(allocator);
     const cw = shot.cw;
     const ch = shot.ch;
