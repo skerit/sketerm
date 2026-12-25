@@ -1084,13 +1084,14 @@ test "encodeTransport: JPEG for opaque pixels, PNG once alpha appears or JPEG is
 test "encodeFitting halves an over-cap preview but never below the 512 px tier" {
     const t = std.testing;
     // Translucent noise: PNG is the only listed codec that keeps it,
-    // and 1024x1024 of it is far over the 2 MiB cap.
-    const side: u32 = 1024;
-    const rgba = try t.allocator.alloc(u8, side * side * 4);
+    // and this much of it is just over the 2 MiB cap.
+    const w0 = 1024;
+    const h0 = 520;
+    const rgba = try t.allocator.alloc(u8, w0 * h0 * 4);
     defer t.allocator.free(rgba);
     var prng = std.Random.DefaultPrng.init(42);
     prng.random().bytes(rgba);
-    const img = ScaledRgba{ .rgba = rgba, .w = side, .h = side, .pixels = null, .scaled = null };
+    const img = ScaledRgba{ .rgba = rgba, .w = w0, .h = h0, .pixels = null, .scaled = null };
     const fitted = encodeFitting(t.allocator, img, "jpeg,png") orelse return error.TestUnexpectedResult;
     defer t.allocator.free(fitted.bytes);
     try t.expectEqualStrings("png", fitted.ext);
@@ -1100,7 +1101,7 @@ test "encodeFitting halves an over-cap preview but never below the 512 px tier" 
     var n: c_int = 0;
     try t.expect(c.stbi_info_from_memory(fitted.bytes.ptr, @intCast(fitted.bytes.len), &w, &h, &n) != 0);
     try t.expectEqual(@as(c_int, 512), w);
-    try t.expectEqual(@as(c_int, 512), h);
+    try t.expectEqual(@as(c_int, 260), h);
 }
 
 test "rasterThumbnail puts the longest side exactly on the bound and keeps small images as-is" {

@@ -327,7 +327,7 @@ test "publicdial: gives up when whoever asked has hung up" {
     };
     for (&filler) |*fd| switch (dialAny("127.0.0.1", port, 200)) {
         .fd => |got| fd.* = got,
-        .failed => {},
+        .failed => break,
     };
     if (std.mem.indexOfScalar(c_int, &filler, -1) == null) return error.SkipZigTest;
     var pair: [2]c_int = undefined;

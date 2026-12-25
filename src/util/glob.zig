@@ -241,7 +241,9 @@ fn nthString(buf: []u8, idx: usize, alphabet: []const u8, len: usize) []const u8
 }
 
 test "glob: exhaustive agreement with the recursive reference" {
-    const pat_alphabet = "ab*?/";
+    // A slash in a pattern is a letter like any other, so none here: the
+    // tables above have some.
+    const pat_alphabet = "ab*?";
     const txt_alphabet = "abA*?/";
     var pat_buf: [8]u8 = undefined;
     var txt_buf: [8]u8 = undefined;

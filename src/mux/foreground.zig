@@ -583,7 +583,7 @@ test "a script goes by its own name until a program takes the terminal over" {
     if (!platform.is_linux or !childrenKnown()) return error.SkipZigTest;
     var path_buf: [64:0]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sk-front-{d}", .{c.getpid()}, 0);
-    const text = "sleep 0.5; stty raw; sleep 30; :\n";
+    const text = "head -n1 >/dev/null; stty raw; sleep 30; :\n";
     const fd = c.open(path.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, @as(c_uint, 0o700));
     try t.expect(fd >= 0);
     defer _ = c.unlink(path.ptr);
@@ -592,6 +592,7 @@ test "a script goes by its own name until a program takes the terminal over" {
     var term = try TestTerminal.start(&.{ "/bin/sh", path.ptr });
     defer term.stop();
     try term.expectProgram(std.fs.path.basename(path), false);
+    try term.say("\n");
     try term.expectProgram("sleep", false);
 }
 
