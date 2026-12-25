@@ -155,3 +155,37 @@ test "a move onto itself through a network mount moves and deletes nothing" {
         \\
     );
 }
+
+test "a copy whose source disk went away keeps what arrived and goes on when it is back" {
+    try expect(
+        \\mkdir -p tree/disk usb stick to; mount -t tmpfs none stick; mount -t tmpfs -o size=5m none to
+        \\echo one > tree/one; echo two > stick/a; head -c 3000000 /dev/urandom > stick/b
+        \\copy() {
+        \\  job cross_copy $1 to/$1 "\"no_replace\":true,\"resume\":true$([ ! -e jobs/1.json ] ||
+        \\    grep -oE '"(phase|destination_stage|source_(kind|dev|ino))":[^,}]*' jobs/1.json | sed 's/^/,/' | tr -d '\n')"
+        \\}
+        \\for where in usb tree/disk; do
+        \\  from=${where%/disk}
+        \\  mount --bind stick $where; head -c 4000000 /dev/zero > to/full
+        \\  copy $from | sed 's/:.*//'
+        \\  umount $where; rm to/full
+        \\  copy $from; cat $(find to -name a)
+        \\  mount --bind stick $where; copy $from
+        \\  cmp stick/b to/$where/b; ls -A to; umount $where
+        \\  rm -r to/$from jobs
+        \\done
+        \\
+    ,
+        \\error
+        \\error: usb is not the folder this copy began with; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again
+        \\two
+        \\done
+        \\usb
+        \\error
+        \\error: disk is empty now; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again
+        \\two
+        \\done
+        \\tree
+        \\
+    );
+}

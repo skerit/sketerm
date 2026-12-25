@@ -954,6 +954,23 @@ const CrossCopy = struct {
             return self.items.items[at].kind;
         }
 
+        /// Whether the folder `rel` holds anything; "" is the root.
+        fn occupied(self: *const Manifest, rel: []const u8) bool {
+            if (rel.len == 0) return self.items.items.len > 0;
+            for (self.items.items) |*item| {
+                if (item.rel.len > rel.len and item.rel[rel.len] == '/' and std.mem.startsWith(u8, item.rel, rel)) return true;
+            }
+            return false;
+        }
+
+        /// Whether a stage may hold `item`: the source has it, or it is the
+        /// beginning of a file that the source has.
+        fn wants(self: *const Manifest, item: *const ManifestItem) bool {
+            if (self.kindOf(item.rel) == item.kind) return true;
+            return std.mem.endsWith(u8, item.rel, PART_SUFFIX) and
+                self.kindOf(item.rel[0 .. item.rel.len - PART_SUFFIX.len]) == .file;
+        }
+
         fn append(self: *Manifest, rel: []const u8, e: fsdrive.Entry) !void {
             const rel_owned = try self.allocator.dupe(u8, rel);
             errdefer self.allocator.free(rel_owned);
@@ -1372,7 +1389,13 @@ const CrossCopy = struct {
     /// Take from a stage an earlier attempt left what the source no longer has,
     /// or has as something else: the copy only adds, and an entry too many
     /// would fail every later attempt at the final check.
-    fn pruneStage(self: *CrossCopy, manifest: *const Manifest, stage: []const u8) bool {
+    ///
+    /// A disk that is not mounted leaves an empty folder, or another one than
+    /// the copy began with (`same_source`): what came from it is not dropped for
+    /// that. The disk may also be back under other numbers, so another folder
+    /// that has everything is fine; its content is compared like any other.
+    fn pruneStage(self: *CrossCopy, manifest: *const Manifest, src_root: []const u8, stage: []const u8, same_source: bool) bool {
+        if (!same_source and !manifest.occupied("")) return self.sourceGone(src_root, same_source);
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const root = self.statProbe(.dst, arena.allocator(), stage) orelse return !self.retryable_transport;
@@ -1381,14 +1404,19 @@ const CrossCopy = struct {
         defer have.deinit();
         if (!self.buildManifestSide(.dst, &have, stage, "")) return false;
         have.sort();
+        for (have.items.items) |*item| {
+            if (manifest.wants(item)) continue;
+            const parent = std.fs.path.dirname(item.rel) orelse "";
+            if (parent.len != 0 and manifest.kindOf(parent) != .dir) continue; // goes, or stays, with that
+            if (!same_source) return self.sourceGone(src_root, same_source);
+            if (!manifest.occupied(parent)) return self.sourceGone(if (parent.len == 0) src_root else parent, same_source);
+        }
         // Children sort after their folder, so backwards empties it first.
         var i = have.items.items.len;
         while (i > 0) {
             i -= 1;
             const item = &have.items.items[i];
-            if (manifest.kindOf(item.rel) == item.kind) continue;
-            if (std.mem.endsWith(u8, item.rel, PART_SUFFIX) and
-                manifest.kindOf(item.rel[0 .. item.rel.len - PART_SUFFIX.len]) == .file) continue;
+            if (manifest.wants(item)) continue;
             var path_buf: [4096]u8 = undefined;
             const path = treePath(&path_buf, stage, item.rel) orelse {
                 self.fail("destination staging path is too long: {s}", .{tailOf(stage)});
@@ -1397,6 +1425,13 @@ const CrossCopy = struct {
             if (!self.deleteOwnedDestinationPath(path)) return false;
         }
         return true;
+    }
+
+    fn sourceGone(self: *CrossCopy, path: []const u8, same_source: bool) bool {
+        self.fail("{s} is {s}; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again", .{
+            std.fs.path.basename(path), if (same_source) "empty now" else "not the folder this copy began with",
+        });
+        return false;
     }
 
     /// Remove the journaled no-replace stage without following symlinks.
@@ -2189,12 +2224,17 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         if (durable.destination_stage.len == 0) {
             durable.destination_stage = makeDestinationStage(spec.dst, spec.job_id, &destination_stage_buf) orelse
                 return emitError("cannot create destination staging path");
+            if (!spec.delete_src) {
+                durable.source_kind = root.kind;
+                durable.source_dev = root.dev;
+                durable.source_ino = root.ino;
+            }
             if (!persistCrossPhase(spec, "rename_planned", &cc.progress, durable))
                 return emitError("transfer could not persist its destination staging path");
         }
         copy_dst = durable.destination_stage;
         if (resume_phase == 0 and spec.destination_stage.len != 0 and std.mem.eql(u8, root.kind, "dir") and
-            !cc.pruneStage(&manifest, copy_dst)) return cc.emitFailure();
+            !cc.pruneStage(&manifest, spec.src, copy_dst, CrossCopy.durableMatchesRoot(durable, root))) return cc.emitFailure();
     }
     // A no-replace destination that already exists is a collision —
     // UNLESS this restarted job can show a journaled prior attempt AND
