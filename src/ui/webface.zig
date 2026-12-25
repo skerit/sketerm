@@ -3164,6 +3164,7 @@ pub const WebFace = struct {
         // And it knows no popup policy. It must, BEFORE the first page
         // can call window.open: the decision is synchronous helper-side.
         self.pushPopupPolicy();
+        self.save.watching = false;
         self.pushLoginWatch();
         self.pushHistory();
         // A fresh helper knows no user zoom either.

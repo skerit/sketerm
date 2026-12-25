@@ -35,6 +35,8 @@ pub const State = struct {
     name: *c.GtkWidget = undefined,
     offer: ?Offer = null,
     timer: c.guint = 0,
+    /// What the helper was told last for this view.
+    watching: bool = false,
 };
 
 const Hash = std.crypto.hash.Blake3;
@@ -121,10 +123,15 @@ pub fn build(self: *WebFace) void {
     c.gtk_box_append(@ptrCast(self.root_box), bar);
 }
 
-/// Tell the helper whether to say which logins are typed into the page.
+/// Tell the helper whether to say which logins are typed into the page: only
+/// while a KeePassXC is there, or a password would leave the page for nothing.
+/// Asked again at every page, as it can start and end meanwhile.
 pub fn pushLoginWatch(self: *WebFace) void {
     if (!self.view_live or self.borrowed() or !self.cl.has(.login_watch)) return;
-    self.cl.post(proto.LoginWatch{ .view = self.view, .on = @intFromBool(enabled and !self.isPrivate()) });
+    const on = enabled and !self.isPrivate() and keepassclient.running();
+    if (on == self.save.watching) return;
+    self.save.watching = on;
+    self.cl.post(proto.LoginWatch{ .view = self.view, .on = @intFromBool(on) });
 }
 
 pub fn onLoginUsed(self: *WebFace, ev: proto.EvLoginUsed) void {

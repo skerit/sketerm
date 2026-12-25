@@ -19,6 +19,7 @@ const WebFace = host_mod.WebFace;
 /// daemon web store (never for a private page, `isPrivate`) and,
 /// when the origin changed, fetch its stored per-site settings.
 pub fn noteNavigation(self: *WebFace, url: []const u8) void {
+    self.pushLoginWatch();
     if (!recordableUrl(url)) {
         // A blank/error page is bookmarkable by nothing; make sure
         // the star does not keep claiming the page before it.

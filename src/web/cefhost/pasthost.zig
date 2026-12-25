@@ -116,6 +116,8 @@ pub const Came = enum { new_document, history, other };
 
 /// Something about the page's place changed: follow it, and tell the client.
 pub fn look(self: *Host, v: *View, came: Came) void {
+    // Nobody keeps this view's list, and it has none beside the engine's.
+    if (!v.past.told and v.past.book.kept.list.visits.len == 0) return;
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
     const a = arena.allocator();

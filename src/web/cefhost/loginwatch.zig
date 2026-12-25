@@ -44,10 +44,14 @@ pub const State = struct {
     /// main frame's name, for a world in it, or there (or refused).
     step: enum { none, wanted, frame, world, done } = .none,
     request: c_int = 0,
+    /// The address of the document the script was put into, owned: by the
+    /// time it speaks the view can be somewhere else.
+    site: []u8 = &.{},
     sent: ?Sent = null,
 
     pub fn clear(self: *State, gpa: std.mem.Allocator) void {
         self.dropSent(gpa);
+        gpa.free(self.site);
         self.* = .{ .on = self.on };
     }
 
@@ -143,18 +147,22 @@ fn install(self: *Host, v: *View) !void {
         .{ "Runtime.addBinding", "{\"name\":\"" ++ NAME ++ "\",\"executionContextName\":\"" ++ NAME ++ "\"}" },
         .{ "Runtime.evaluate", params },
     }) |call| session.forget(try session.send(browser, call[0], call[1], METHOD_MS, .memory, ""));
+    const site = try self.gpa.dupe(u8, v.url);
+    self.gpa.free(st.site);
+    st.site = site;
     st.step = .done;
 }
 
 fn onEvent(ctx: *anyopaque, _: []const u8, params: []const u8) void {
     const v: *View = @ptrCast(@alignCast(ctx));
     const host = host_mod.g_host orelse return;
-    heard(host.gpa, &v.login, v.url, params, clock.nowMs()) catch {};
+    heard(host.gpa, &v.login, params, clock.nowMs()) catch {};
 }
 
 /// What the script said. The page's process sends it, so where it is comes
-/// from the browser process (`url`) and has to agree.
-fn heard(gpa: std.mem.Allocator, st: *State, url: []const u8, params: []const u8, now: i64) !void {
+/// from the browser process (`State.site`) and has to agree.
+fn heard(gpa: std.mem.Allocator, st: *State, params: []const u8, now: i64) !void {
+    const url = st.site;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -179,20 +187,21 @@ fn heard(gpa: std.mem.Allocator, st: *State, url: []const u8, params: []const u8
     const login = try gpa.dupe(u8, said.u);
     errdefer gpa.free(login);
     st.sent = .{ .origin = origin, .login = login, .password = try gpa.dupe(u8, said.p), .at_ms = now };
+    // A fast server's next page can be there before this message is.
+    st.sent.?.left = st.step != .done;
 }
 
 test "loginwatch: a login is kept for the site the browser is at, and told when the page goes on" {
     const t = std.testing;
-    var st: State = .{ .on = true };
-    defer st.dropSent(t.allocator);
-    const url = "https://a.example/in?next=1";
+    var st: State = .{ .on = true, .step = .done, .site = try t.allocator.dupe(u8, "https://a.example/in?next=1") };
+    defer st.clear(t.allocator);
     const say = struct {
         fn say(s: *State, at: []const u8, what: []const u8) !void {
             var buf: [512]u8 = undefined;
             const payload = try std.fmt.bufPrint(buf[0..256], "{{\"at\":\"{s}\",{s}}}", .{ at, what });
             const params = try std.json.Stringify.valueAlloc(t.allocator, .{ .name = NAME, .payload = payload, .executionContextId = 3 }, .{});
             defer t.allocator.free(params);
-            try heard(t.allocator, s, url, params, 5);
+            try heard(t.allocator, s, params, 5);
         }
     }.say;
     try say(&st, "https://a.example", "\"u\":\"jo\",\"p\":\"one\"");
@@ -203,6 +212,10 @@ test "loginwatch: a login is kept for the site the browser is at, and told when 
     for ([_][]const u8{ "https://a.exam", "https://b.example", "null" }) |at| try say(&st, at, "\"u\":\"x\",\"p\":\"x\"");
     try t.expectEqualStrings("jo", st.sent.?.login);
     try say(&st, "https://a.example", "\"gone\":1");
+    try t.expect(st.sent.?.left);
+    // The next document began before the message of this one came.
+    st.step = .none;
+    try say(&st, "https://a.example", "\"u\":\"jo\",\"p\":\"three\"");
     try t.expect(st.sent.?.left);
     st.on = false;
     st.dropSent(t.allocator);

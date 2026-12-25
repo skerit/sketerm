@@ -2607,11 +2607,15 @@ another site changes the renderer, and the session with it. The client hears
 it when the page goes on, which is another main document within 30 seconds or
 a password field that is gone. So a login that the page refuses in place is
 not offered; one that is refused with a new page is. An address the user
-opens himself drops it.
+opens himself drops it. The message can also come after the next document
+has begun; it counts for the document its script was put into.
 
 The site comes from the browser process and has to match what the script
 says. Not seen: a form in a frame, and a popup that closes itself after the
 login.
+
+The GUI asks for it only while a KeePassXC is running, so that no password
+leaves a page for nothing, and looks again at every page.
 
 The GUI (`webface/savelogin.zig`) asks its user first and KeePassXC after
 Save, because `get-logins` can bring up KeePassXC's window. An entry of the

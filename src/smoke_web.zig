@@ -8462,15 +8462,15 @@ fn runLoginStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
                 fail("stage lw: the name did not arrive, or the page sees who listens");
             }
             // The first key put the script on its way; nobody types a password this soon after.
-            _ = client.drive(500, 0);
+            _ = client.drive(1_500, 0);
             client.typeKey(0xff09, "");
             client.typeAscii(t.password);
             var want_buf: [48]u8 = undefined;
             const want = std.fmt.bufPrint(&want_buf, "lw:undefined:out:12:{d}", .{t.password.len}) catch fail("login title");
             if (!client.waitTitle(want, 30_000)) fail("stage lw: the password did not arrive");
+            const before = client.n_logins;
             client.typeKey(0xff0d, "");
             if (!client.waitTitle(t.ends, 30_000)) fail("stage lw: Enter did not send the form");
-            const before = client.n_logins;
             const by = nowMs() + @as(i64, if (t.told) 15_000 else 3_000);
             while (client.n_logins == before and nowMs() < by) client.pump(100);
             if ((client.n_logins != before) == t.told) return;
