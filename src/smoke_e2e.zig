@@ -551,35 +551,367 @@ fn runCli(allocator: std.mem.Allocator, argv: []const []const u8) CliResult {
     return .{ .code = code, .out = cap.finish(allocator) };
 }
 
-/// BASE is what the first seconds of the main window go through, and all
-/// that is too short for a window of its own.
+/// What a stage can be given, by name (see `stage`).
+const World = struct {
+    drive: ?*appdrive.App,
+    /// The same, for a stage that needs it: `stage` has it skipped without.
+    app: *appdrive.App,
+    /// The GUI's window, process and control socket; none in a part with `own_windows`.
+    win: u32,
+    pid: c.pid_t,
+    sock: [:0]const u8,
+    /// The session of the GUI's first pane.
+    session: [:0]const u8,
+    rt: [:0]const u8,
+    wl: [*:0]const u8,
+    mux_sock: [:0]const u8,
+    have_web: bool,
+};
+
+const Stage = struct {
+    run: *const fn (*const World) ?[]const u8,
+    /// What it says once it has passed; null when it says that itself.
+    said: ?[]const u8,
+    needs_display: bool,
+    /// It is skipped without the browser helper.
+    web: bool = false,
+};
+
+/// `f` with the allocator and `args`: `.app` stands for the World's field of that name, everything
+/// else for itself. It returns what went wrong.
+fn stage(comptime f: anytype, comptime args: anytype, comptime said: ?[]const u8) Stage {
+    const S = struct {
+        fn ofWorld(comptime arg: anytype) bool {
+            return @TypeOf(arg) == @TypeOf(.literal) and @hasField(World, @tagName(arg));
+        }
+
+        fn needsDisplay() bool {
+            inline for (args) |arg| if (ofWorld(arg) and (arg == .app or arg == .wl)) return true;
+            return false;
+        }
+
+        fn run(w: *const World) ?[]const u8 {
+            var all: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+            all[0] = g_alloc;
+            inline for (args, 1..) |arg, i| all[i] = if (comptime ofWorld(arg)) @field(w, @tagName(arg)) else arg;
+            return @call(.auto, f, all);
+        }
+    };
+    return .{ .run = S.run, .said = said, .needs_display = comptime S.needsDisplay() };
+}
+
+fn webStage(comptime f: anytype, comptime args: anytype, comptime said: ?[]const u8) Stage {
+    var it = stage(f, args, said);
+    it.web = true;
+    return it;
+}
+
+const Part = struct {
+    name: [:0]const u8,
+    stages: []const Stage,
+    /// Not in the whole run: stages of another part, to try them alone.
+    alone: bool = false,
+    /// It looks only at windows it starts itself: the main one would cost it
+    /// seconds, and its processor, for nothing.
+    own_windows: bool = false,
+    needs_web: bool = false,
+    /// Native toolbar actions are only presented on a focused window.
+    focus: bool = false,
+    /// Its stages press buttons by accessible name.
+    a11y: bool = false,
+    /// More lines for config.conf.
+    config: []const u8 = "",
+    env: []const [2][*:0]const u8 = &.{},
+    gui_arg: ?[*:0]const u8 = null,
+    /// The file the main GUI's stderr goes to, for a stage that reads it.
+    gui_log: ?[:0]const u8 = null,
+};
+
+const named_title = stage(namedSessionTitleStage, .{ .app, .sock }, "named session title: the tab kept the session's name over its program's OSC title");
+const window_title = stage(windowTitleStage, .{ .app, .sock }, "window title: sketerm | tab | pane, with a repeated part shown once");
+const download = stage(remoteDownloadStage, .{ .app, .sock, .rt }, "Download File: the picker opened on the remote pane's directory and the pick downloaded into the download directory");
+const palette = stage(commandPaletteStage, .{ .app, .sock }, "command palette: 'tab' + Enter opened a tab, 'close tab' closed it, and 'tab' opened one again");
+const copy_mode = stage(copyModeStage, .{ .app, .sock }, "copy mode selected a word with vi motions and yanked it to the clipboard");
+const hints = stage(hintsStage, .{ .app, .sock }, "hint labels typed on the real seat, with the copy override");
+const scrollbar = stage(scrollbarStage, .{ .app, .sock }, "overlay scrollbar dragged and paged on the real seat, mouse mode included");
+const config_reload = stage(configReloadStage, .{ .sock, .rt }, "config.conf edited on disk applied live, in-place AND rename-over");
+const capture_save = stage(captureSaveStage, .{ .app, .sock, .rt }, "capture: save errors are visible, successful PNGs land, and closed-pane picks are inert");
+const placeholders = stage(placeholderStage, .{ .app, .sock, .rt }, "placeholders: nothing drawn before the upload, image shown after it, no stale rows after a redraw scroll, gone after delete");
+const exit_action = stage(exitActionStage, .{.sock}, "exit_action: a pane whose shell exited closed itself, GUI healthy");
+const editor_pane_close = stage(editorPaneCloseStage, .{ .app, .sock, .rt }, "editor pane close: unsaved text in a split is asked about, kept on Cancel and dropped on Discard");
+const badge = stage(badgeLayoutStage, .{ .app, .win, .rt }, null);
+const web_watch = webStage(assistantWebWatchStage, .{ .app, .sock, .rt }, "assistant web watch: focused browser watch stage passed");
+const remote_web_watch = webStage(assistantRemoteWebWatchStage, .{ .app, .sock, .rt }, "assistant remote web watch: beside, encoded frames, animation and control on hosta's browser");
+const web_upload = stage(webUploadPickerStage, .{ .app, .sock, .rt, false }, "web upload: a page's file chooser opened the file picker and the pick reached the page");
+const remote_web_upload = stage(webUploadPickerStage, .{ .app, .sock, .rt, true }, "remote web upload: a pick on this machine was delivered to the on: tab's helper, reached its page, and was removed with the view");
+const files_select = stage(filesMutationSelectStage, .{ .app, .rt, .sock, .wl, .have_web }, "files select: created/renamed/pasted entries were selected, a remote Ctrl+C exported the path, a late NUL stayed text, a repeat edit joined the editor window, and an html row opened in a web tab");
+
+/// The slowest first (`smoke/parts.zig`). BASE is what the first seconds of the main window go
+/// through, and all that is too short for a window of its own.
+const PARTS = [_]Part{
+    .{
+        .name = "BASE",
+        .stages = &.{
+            stage(firstPaneStage, .{.sock}, null),
+            stage(realInputStage, .{ .app, .sock }, "real seat input reached the shell and repainted the window"),
+            stage(kittyKbdStage, .{ .app, .sock }, "kitty keyboard protocol encodes real key events correctly"),
+            // The tree-style tab sidebar is the BROWSER's tab surface while
+            // it is open: new tabs become pages of the browser, not window tabs.
+            stage(treeSidebarStage, .{ .app, .sock, .rt }, "tree sidebar: open, new_tab made a browser PAGE; closed, new_tab made a window tab"),
+            stage(watchAlongStage, .{ .app, .sock }, "watch-along: driver attach raised the accent indicator, detach retired it, and a read-only watch pane showed the view-only chip"),
+            named_title,
+            window_title,
+            download,
+            palette,
+            copy_mode,
+            hints,
+            scrollbar,
+            // Contents and per-row sensitivity are asserted in smoke_atspi.
+            stage(contextMenuStage, .{ .app, .sock }, "context menu: right-click and Shift+F10 both opened it, Escape closed it, focus returned to the pane"),
+            stage(iconViewsStage, .{ .app, .sock, .rt }, null),
+            stage(iconLogStage, .{}, "icons: the palette, the menus, a file view and Preferences drew none that the theme only promises"),
+            config_reload,
+            // Measured in CPU, since "no timer is armed" has no other observable.
+            stage(cursorTrailStage, .{ .sock, .rt, .pid }, "cursor trail animated on cursor jumps and returned the pane to idle"),
+            capture_save,
+            placeholders,
+            stage(splitStage, .{.sock}, null),
+            exit_action,
+            editor_pane_close,
+            stage(browserSplitStage, .{.sock}, null),
+            stage(editorFaceStage, .{ .drive, .sock, .rt }, null),
+            stage(mcpMuxPanelStage, .{ .app, .mux_sock, .session, .sock }, "mux-native MCP: default isolated server rendered in its exact origin pane, returned a real click, and kept app/terminal resources private"),
+            // The path an assistant actually takes.
+            stage(mcpPanelStage, .{ .app, .sock }, "mcp: ui_show rendered a panel, ui_wait_event returned a real click, ui_save read the live document back (another process's panel included), save/load/close/delete held"),
+            // With the fuse it needs: the GUI is kept running long enough for
+            // the closed face's widgets to be finalized.
+            stage(panePanelLifetimeStage, .{ .app, .sock }, "panel face on a pane: shown and closed three times, and the GUI outlived every deferred widget destroy"),
+            stage(quickLookStage, .{ .app, .rt, .wl }, "quick look: Space in a Files window opened the shared viewer on the focused file, Right stepped to the next entry, Space closed it, and the browser stayed healthy"),
+            stage(deadKeyStage, .{ .rt, .mux_sock }, "dead keys composed on a Belgian seat: '^'+'e' -> 'e-circumflex' in both the terminal and the editor"),
+            stage(refusedStage, .{.sock}, null),
+            stage(shutdownStage, .{ .drive, .sock, .mux_sock, .session, .pid }, null),
+        },
+    },
+    .{ .name = "WATCH", .a11y = true, .gui_log = WATCH_GUI_LOG, .env = &.{WEB_STATS}, .stages = &.{
+        badge,
+        stage(assistantChipStage, .{ .app, .sock }, "assistant chip: focused embedded-app watch stage passed"),
+        stage(assistantLocalTermStage, .{ .app, .sock, .rt }, "assistant local terminal watch: Watch is read-only, Take control types"),
+        web_watch,
+        stage(assistantRemoteStage, .{ .app, .sock, .rt }, "assistant remote watch: agents on hosta and hostb (via hosta) listed, watched and controlled"),
+        remote_web_watch,
+    } },
+    .{ .name = "VIEWER_REUSE", .own_windows = true, .stages = &.{
+        stage(viewerReuseStage, .{ .app, .rt, .wl }, "viewer reuse: stepping through a remote batch rode the connection the first load dialed"),
+        stage(viewerRemoteImageStage, .{ .app, .rt, .wl }, "viewer remote images: a small original arrives at full resolution, a large one as a display-sized preview, PDFs as page-1 posters (a broken one says why)"),
+        stage(pdfFallbackStage, .{ .app, .rt, .wl }, "pdf fallback: a host without pdftoppm gets its small PDFs rendered here and its big ones refused by size"),
+    } },
+    .{ .name = "PANEL", .stages = &.{
+        stage(panelRelayGuiStage, .{ .mux_sock, .session, .sock }, "panel relay: focused transport, session-open, replacement, and lifecycle stage passed"),
+        stage(panelStage, .{ .app, .sock, .rt }, "panel: focused real-GTK scene, text input, events, patch, compare, and lifecycle stage passed"),
+        stage(panelPickerStage, .{ .app, .sock, .rt }, "panel picker: palette/keybind open in a tab and in a window, close, teardown"),
+    } },
+    .{ .name = "WEB_HUNG", .needs_web = true, .stages = &.{
+        stage(webHungStage, .{ .app, .sock }, "web hung page: the strip came up over a page that loops, Stop ended its script, then the page, and Reload brought it back"),
+    } },
+    .{ .name = "FILES_TRANSFERS", .own_windows = true, .stages = &.{
+        stage(filesTransfersStage, .{ .app, .rt, .wl }, "files transfers: the conflict dialog's Replace and Skip, the transfers popover and the Transfer Center all held"),
+    } },
+    .{ .name = "WORKSPACE", .gui_arg = "--debug-events", .gui_log = debug_events_log, .stages = &.{
+        stage(workspaceStage, .{ .app, .sock, .rt }, "workspace: focused keybind, pane, tab, search, profile, shader and panel-face stage passed"),
+        stage(debugEventsLogStage, .{}, "--debug-events: applied daemon events and snapshot swaps reached stderr"),
+    } },
+    .{ .name = "FILES_SELECT", .stages = &.{files_select} },
+    .{ .name = "OFFLOAD", .gui_log = "zig-out/smoke-e2e-offload-wayland.log", .env = &.{WAYLAND_TRACE}, .stages = &.{
+        stage(offloadPolicyStage, .{ .app, .sock }, null),
+        stage(offloadTraceStage, .{ .app, .win }, null),
+    } },
+    .{ .name = "EDITOR_OPS", .stages = &.{
+        stage(editorops_stage.stage, .{ .app, .sock, .rt }, "editor ops: rebound join_lines on its config chord, find-bar Replace All in one undo step, Go to Line, a fold stepped over, project Replace in buffers until Save All, a file picked by name, a Markdown list written and its link followed"),
+    } },
+    .{
+        .name = "WEB_PAGES",
+        .needs_web = true,
+        .focus = true,
+        .stages = &.{
+            web_upload,
+            stage(webPrivateStage, .{ .app, .sock, .rt }, "private browsing: an incognito tab's page stayed out of the history journal that an ordinary tab's page reached"),
+            stage(webClosePageStage, .{ .app, .sock }, "web_close: MCP closed one of a browser's two pages and kept the pane, then the last page took the pane"),
+            stage(webViaRouteStage, .{ .app, .sock, .rt }, "via: route: the tab's instance ran behind the loopback SOCKS5 bridge and its page arrived through the fake-SSH host"),
+            stage(webRemotePrintStage, .{ .app, .sock, .rt }, "remote print: Print to PDF on an on: tab staged the PDF on the remote host and delivered it to the local path picked"),
+            remote_web_upload,
+            // A separate Files process must be able to use the remote
+            // profile after the terminal's last on:localhost page closed.
+            stage(filesHtmlOpenCheck, .{ .app, .rt, .sock, .wl, true }, null),
+        },
+    },
+    .{ .name = "CAST", .stages = &.{
+        stage(castPlaybackStage, .{ .app, .rt, .mux_sock, .wl }, "cast playback: focused play-window stage passed"),
+        stage(viewerCastStage, .{ .app, .rt, .mux_sock, .wl }, "viewer cast: focused viewer batch stage passed"),
+    } },
+    .{ .name = "FILES_BUGS", .own_windows = true, .stages = &.{
+        stage(filesBrowserBugsStage, .{ .app, .rt, .wl }, "files bugs: hidden count, trash tooltip, Keep Both naming, location-entry focus, panel after Up and row drag all held"),
+    } },
+    .{ .name = "KILL_SESSION", .stages = &.{
+        stage(killSessionMenuStage, .{ .app, .sock, .socket }, null),
+        stage(killSessionMenuStage, .{ .app, .sock, .ssh }, null),
+        stage(killSessionMenuStage, .{ .app, .sock, .auto }, null),
+        stage(killSessionMenuStage, .{ .app, .sock, .udp }, "Kill Session: split and tab sessions removed over a socket, SSH, the automatic route and UDP; both windows accept real input"),
+    } },
+    .{ .name = "WEB_KEYS", .needs_web = true, .stages = &.{
+        stage(webKeysStage, .{ .app, .rt, .sock, .wl }, "web keys: reload, zoom, address, back, tabs, pages, windows and close worked from the page and the address bar, in `sketerm web` and in a terminal window"),
+    } },
+    .{ .name = "THEME", .stages = &.{
+        stage(themeSingletonStage, .{ .drive, .rt, .wl }, "secondary window: one Preferences child, sidebar flush on close, alive through theme flips"),
+    } },
+    .{ .name = "WEB_ROUTE", .needs_web = true, .focus = true, .stages = &.{
+        stage(webRouteStage, .{ .app, .sock, .rt }, "web route: focused route-button, menu, Tor switch through the SOCKS5 stub, site info, palette actions and Tor-born tab stage passed"),
+    } },
+    // The project layer on a local document, on one another host serves, and
+    // in the session the layout then recorded, restored by a second GUI.
+    .{ .name = "PROJECT", .stages = &.{
+        stage(projectStage, .{ .drive, .sock, .rt }, "project layer: git gutter painted, project search navigated, outline listed symbols"),
+        stage(remoteProjectStage, .{ .drive, .sock, .rt }, null),
+        stage(restoreStage, .{ .drive, .rt, .wl }, null),
+    } },
+    .{ .name = "FILES_SELECTION", .own_windows = true, .stages = &.{
+        stage(filesSelectionBugsStage, .{ .app, .rt, .wl }, "files selection: Select All, the narrowed mirror, a link's permissions and a folder dropped into itself all held"),
+    } },
+    .{ .name = "FILES_BYPASS", .own_windows = true, .stages = &.{
+        stage(filesMountBypassStage, .{ .app, .rt, .wl }, "files bypass: a proven mount was browsed via its host, a mismatched one and an unreachable one stayed on the mount"),
+    } },
+    .{ .name = "MOTION", .stages = &.{
+        stage(motionTrainerStage, .{ .app, .sock, .rt, .wl }, "motion trainer: CLI and palette open it, injected reaches + Ctrl+S install a valid pack, reopening continues it"),
+    } },
+    .{ .name = "WEB_LOGIN", .needs_web = true, .stages = &.{
+        stage(webLoginStage, .{ .app, .rt, .sock, .wl }, "web login: Alt+Shift+U typed the login a KeePassXC had into the form of the page, and the one picked from its menu when there were two; Cut and Paste in the menu of a field did so"),
+    } },
+    .{ .name = "FILES_RECONNECT", .own_windows = true, .stages = &.{
+        stage(filesReconnectStage, .{ .app, .rt, .wl }, "files reconnect: the remote daemon died and came back; every row listed exactly once, no view id collision, and live deltas resumed"),
+    } },
+    .{ .name = "WEB_ACTION", .needs_web = true, .focus = true, .stages = &.{
+        stage(warmBrowserStage, .{ .app, .sock }, null),
+        stage(webActionGuiStage, .{ .app, .sock }, "browser action: focused WebGroup icon, popup, split and window stage passed"),
+    } },
+    .{ .name = "INLINE_RENAME", .stages = &.{
+        stage(inlineRenameLifetimeStage, .{ .app, .rt, .sock, .wl }, "inline rename: normal completion and tab/pane/window teardown canceled pending idles"),
+    } },
+    .{ .name = "WEB", .stages = &.{
+        stage(mcpWebReaderStage, .{ .sock, .rt }, "mcp GUI web adapter: focused reader-ID stage passed"),
+    } },
+    .{ .name = "FILES_FEATURES", .own_windows = true, .stages = &.{
+        stage(filesFeaturesStage, .{ .app, .rt, .wl }, "files features: batch rename (preview, count, one undo), a conditioned user action and Open in Terminal all held"),
+    } },
+    .{ .name = "WEB_SESSION", .needs_web = true, .stages = &.{
+        stage(webSessionStage, .{ .app, .rt, .sock, .wl }, "web session: two browser windows closed one after the other came back with their tabs, without the private one, and a tab loaded when it was looked at"),
+    } },
+    .{ .name = "WEB_FEDCM", .needs_web = true, .focus = true, .stages = &.{
+        stage(webFedcmStage, .{ .app, .sock }, "web federated sign-in: focused provider-popup, account-strip, chosen-account and cancel stage passed"),
+    } },
+    .{ .name = "SIDEBAR_DRAG", .stages = &.{
+        stage(sidebarDragStage, .{ .app, .sock }, "tree sidebar drag: focused nest, unnest, and reorder stage passed"),
+    } },
+    .{ .name = "REMOTE_ATTACH", .stages = &.{
+        stage(remotePanelAssetStage, .{ .app, .sock, .rt }, "remote attach: GUI IPC stayed responsive through a delayed SSH handshake and the pane landed afterwards"),
+    } },
+    .{ .name = "FILES_COMPARE", .own_windows = true, .stages = &.{
+        stage(filesCompareSyncStage, .{ .app, .rt, .wl }, "files compare: a mirror deletion waited for its confirmation, a cancel deleted nothing, a confirm trashed it"),
+    } },
+    .{ .name = "NAMED_WEB", .needs_web = true, .a11y = true, .stages = &.{
+        stage(assistantNamedWebStage, .{ .app, .sock, .rt }, "named assistant browser: the badge listed the broker-owned engine and Watch opened its page"),
+    } },
+    .{ .name = "EDITOR_LANG", .stages = &.{
+        stage(editorlang_stage.stage, .{ .app, .sock, .rt }, "editor languages: Python/Makefile/TypeScript highlighted, Ctrl+/ wrote each language's comment token, string brackets refused (tree and lexical), Makefile Tab wrote a tab, .editorconfig and the palette override set the indentation"),
+    } },
+    // Its file chooser would open on the user's own screen otherwise.
+    .{ .name = "WEB_MANAGERS", .env = &.{.{ "GDK_DEBUG", "no-portals" }}, .stages = &.{
+        stage(webManagersStage, .{ .app, .sock, .rt }, "web managers: the palette's Filter Lists row opened the manager and a typed url became a filter_list line; the web_extensions and web_userscripts verbs (the window menu's Browser rows) opened theirs"),
+    } },
+    .{ .name = "WEB_PRINT", .needs_web = true, .stages = &.{
+        stage(webPrintStage, .{ .app, .sock, .rt }, "web print: the desktop's dialog came up, and the page went where it prints to"),
+    } },
+    .{ .name = "FILES_REUSE", .stages = &.{
+        stage(filesReuseStage, .{ .app, .sock, .rt }, "files reuse: a second file-manager tab on the same host rode the first one's connection"),
+    } },
+    .{ .name = "WEB_POPUP", .needs_web = true, .focus = true, .stages = &.{
+        stage(webPopupStage, .{ .app, .sock }, "web popups: focused popup-window, self-close, tab popup and user-tab stage passed"),
+    } },
+    .{ .name = "VIEWER", .own_windows = true, .stages = &.{
+        stage(viewerMenuStage, .{ .app, .rt, .wl }, "image viewer: the canvas menu by mouse and keyboard, the size the header says, Properties, and a window 500 wide"),
+    } },
+    .{ .name = "TWO_GUIS", .needs_web = true, .stages = &.{
+        stage(secondGuiBrowserStage, .{ .app, .rt, .sock, .wl }, "two GUIs: a second sketerm window browsed the same profile while the first held a page"),
+    } },
+    .{ .name = "EDITOR_ATLAS", .stages = &.{
+        stage(editorAtlasPaneStage, .{ .app, .sock, .rt }, "editor atlas: zoom/config/profile/failure/re-realize accounting and final teardown passed"),
+    } },
+    .{ .name = "FILES_REMOTE_TRASH", .own_windows = true, .stages = &.{
+        stage(filesRemoteTrashStage, .{ .app, .rt, .wl }, "files remote trash: a remote row went to its host's trash, and Go > Trash listed it there"),
+    } },
+    // `sketerm --toggle` against a window that was placed by quake config from its first map.
+    .{ .name = "QUAKE", .config = QUAKE_CONFIG_LINE, .stages = &.{
+        stage(quakeToggleStage, .{ .app, .sock, .rt, .wl }, "quake: link order, placement, --toggle hide/show with the pane intact, and live reload passed"),
+    } },
+    .{ .name = "WEB_SCREEN", .needs_web = true, .stages = &.{
+        stage(webScreenStage, .{ .app, .sock }, "web screen: focused real-geometry stage passed"),
+    } },
+
+    .{ .name = "KILL_IMAGES", .alone = true, .gui_log = "zig-out/smoke-e2e-kill-wayland.log", .env = &.{ WAYLAND_TRACE, .{ "SKETERM_MUX_LOG", "debug" } }, .stages = &.{
+        stage(offloadPolicyStage, .{ .app, .sock }, null),
+        stage(killImagesStage, .{ .app, .sock, .rt }, "Kill Session: bounded image-rich auto/UDP split/tab kills passed; trace in zig-out/smoke-e2e-kill-wayland.log"),
+    } },
+    .{ .name = "FILES_ICONS", .alone = true, .config = "files_default_view = icons\n", .stages = &.{files_select} },
+    .{ .name = "BADGE", .alone = true, .a11y = true, .stages = &.{badge} },
+    .{ .name = "WEB_WATCH", .alone = true, .a11y = true, .needs_web = true, .stages = &.{web_watch} },
+    .{ .name = "REMOTE_WEB_WATCH", .alone = true, .a11y = true, .needs_web = true, .gui_log = WATCH_GUI_LOG, .env = &.{WEB_STATS}, .stages = &.{remote_web_watch} },
+    .{ .name = "WEB_UPLOAD", .alone = true, .needs_web = true, .focus = true, .stages = &.{ web_upload, remote_web_upload } },
+    .{ .name = "NAMED_TITLE", .alone = true, .stages = &.{named_title} },
+    .{ .name = "WINDOW_TITLE", .alone = true, .stages = &.{window_title} },
+    .{ .name = "DOWNLOAD", .alone = true, .stages = &.{download} },
+    .{ .name = "PALETTE", .alone = true, .stages = &.{palette} },
+    .{ .name = "SCROLLBACK", .alone = true, .stages = &.{ copy_mode, hints, scrollbar } },
+    .{ .name = "CONFIG", .alone = true, .stages = &.{config_reload} },
+    .{ .name = "CAPTURE", .alone = true, .stages = &.{capture_save} },
+    .{ .name = "PLACEHOLDER", .alone = true, .stages = &.{placeholders} },
+    .{ .name = "EXIT_ACTION", .alone = true, .stages = &.{exit_action} },
+    .{ .name = "PANE_CLOSE", .alone = true, .stages = &.{editor_pane_close} },
+    .{ .name = "BORDER", .alone = true, .stages = &.{
+        stage(wsBorderReload, .{ .app, .win, .sock }, "border: the focused pane's border keeps its shade across a config reload"),
+    } },
+};
+
+const WEB_STATS = [2][*:0]const u8{ "SKETERM_WEB_STATS", "1" };
+const WAYLAND_TRACE = [2][*:0]const u8{ "WAYLAND_DEBUG", "client" };
+
 const SUITE = rigparts.Suite{
     .rig = "smoke-e2e",
     .env = "SKETERM_SMOKE_E2E",
     .mark = "smoke-e2e: FAIL: ",
-    .parts = &.{
-        "BASE",            "WATCH",              "VIEWER_REUSE",    "PANEL",           "WEB_HUNG",
-        "FILES_TRANSFERS", "WORKSPACE",          "FILES_SELECT",    "OFFLOAD",         "EDITOR_OPS",
-        "WEB_PAGES",       "CAST",               "FILES_BUGS",      "KILL_SESSION",    "WEB_KEYS",
-        "THEME",           "WEB_ROUTE",          "PROJECT",         "FILES_SELECTION", "FILES_BYPASS",
-        "MOTION",          "WEB_LOGIN",          "FILES_RECONNECT", "WEB_ACTION",      "INLINE_RENAME",
-        "WEB",             "FILES_FEATURES",     "WEB_SESSION",     "WEB_FEDCM",       "SIDEBAR_DRAG",
-        "REMOTE_ATTACH",   "FILES_COMPARE",      "NAMED_WEB",       "EDITOR_LANG",     "WEB_MANAGERS",
-        "WEB_PRINT",       "FILES_REUSE",        "WEB_POPUP",       "VIEWER",          "TWO_GUIS",
-        "EDITOR_ATLAS",    "FILES_REMOTE_TRASH", "QUAKE",           "WEB_SCREEN",
+    .parts = names: {
+        var names: []const [:0]const u8 = &.{};
+        for (PARTS) |p| if (!p.alone) {
+            names = names ++ &[_][:0]const u8{p.name};
+        };
+        break :names names;
     },
 };
 
-/// Whether this is a part that looks only at windows it starts itself: the
-/// main one would cost it seconds, and its processor, for nothing.
-fn startsItsOwnWindows() bool {
-    for ([_][]const u8{
-        "VIEWER",          "VIEWER_REUSE",    "FILES_BUGS",         "FILES_SELECTION", "FILES_FEATURES",
-        "FILES_TRANSFERS", "FILES_RECONNECT", "FILES_REMOTE_TRASH", "FILES_COMPARE",   "FILES_BYPASS",
-    }) |part| {
-        var name_buf: [64]u8 = undefined;
-        const name = std.fmt.bufPrintSentinel(&name_buf, "SKETERM_SMOKE_E2E_{s}_ONLY", .{part}, 0) catch unreachable;
-        if (c.getenv(name.ptr) != null) return true;
+/// The part this process runs, and how often its variable says: `SKETERM_SMOKE_E2E_PALETTE_ONLY=20`
+/// goes through its stages twenty times.
+var the_part: *const Part = undefined;
+var rounds: u32 = 1;
+
+fn isPart(name: []const u8) bool {
+    return std.mem.eql(u8, the_part.name, name);
+}
+
+fn choosePart() bool {
+    for (&PARTS) |*p| {
+        var buf: [64]u8 = undefined;
+        const key = std.fmt.bufPrintSentinel(&buf, "SKETERM_SMOKE_E2E_{s}_ONLY", .{p.name}, 0) catch unreachable;
+        const value = c.getenv(key.ptr) orelse continue;
+        the_part = p;
+        rounds = std.fmt.parseInt(u32, std.mem.span(value), 10) catch 1;
+        return true;
     }
     return false;
 }
@@ -601,6 +933,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 
     if (rigparts.wanted(SUITE)) return rigparts.run(SUITE, init.args.vector);
+    if (!choosePart()) return fail("no part of that name");
 
     g_alloc = allocator;
 
@@ -671,12 +1004,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const ud = std.fmt.bufPrint(&ud_buf, "XDG_DOWNLOAD_DIR=\"{s}\"\nXDG_DOCUMENTS_DIR=\"{s}\"\n", .{ dl, dl }) catch return fail("user-dirs body");
         if (!writeFile(ud_path, ud)) return fail("could not write the rig's user-dirs.dirs");
     }
-    if (c.getenv("SKETERM_SMOKE_E2E_KILL_IMAGES") != null)
-        _ = c.setenv("SKETERM_MUX_LOG", "debug", 1);
+    for (the_part.env) |entry| _ = c.setenv(entry[0], entry[1], 1);
     defer @import("util/pathz.zig").removeTree(rt);
 
-    const have_web_action = c.access("zig-out/bin/sketerm-webengine", c.X_OK) == 0;
-    if (have_web_action and !prepareWebActionFixture(allocator, rt))
+    const have_web = c.access("zig-out/bin/sketerm-webengine", c.X_OK) == 0;
+    if (the_part.needs_web and !have_web) return fail("the part needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
+    if (have_web and !prepareWebActionFixture(allocator, rt))
         return fail("could not prepare the browser-action GUI fixture");
 
     // A fresh XDG_CONFIG_HOME changes fontconfig's cache key, so every
@@ -868,7 +1201,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // names its port.
         var tor_line_buf: [64]u8 = undefined;
         var tor_line: []const u8 = "";
-        if (have_web_action) {
+        if (have_web) {
             if (!tor_stub.start()) return fail("the Tor stub did not start");
             tor_stub_up = true;
             tor_line = std.fmt.bufPrint(&tor_line_buf, "mux_tor_socks_endpoint = 127.0.0.1:{d}\n", .{tor_stub.lis.port}) catch return fail("tor line");
@@ -876,35 +1209,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var config_buf: [512]u8 = undefined;
         const config_text = std.fmt.bufPrint(&config_buf, "# smoke-e2e\napp_view = window\ngraphics_offload = true\n" ++
             // A word typed into an address bar by mistake stays here.
-            "web_search_engine = http://127.0.0.1:9/?q={{q}}\n{s}{s}{s}", .{
-            if (c.getenv("SKETERM_SMOKE_E2E_FILES_ICONS") != null) "files_default_view = icons\n" else "",
-            // The quake stage drives `sketerm --toggle` against a window
-            // that was placed by quake config from its first map.
-            if (c.getenv("SKETERM_SMOKE_E2E_QUAKE_ONLY") != null) QUAKE_CONFIG_LINE else "",
-            tor_line,
-        }) catch return fail("config text");
+            "web_search_engine = http://127.0.0.1:9/?q={{q}}\n{s}{s}", .{ the_part.config, tor_line }) catch return fail("config text");
         if (!writeFile(cfg, config_text)) return fail("could not write the isolated config.conf");
     }
 
-    if (c.getenv("SKETERM_SMOKE_E2E_OFFLOAD_ONLY") != null) {
-        var css_dir_buf: [320:0]u8 = undefined;
-        const css_dir = std.fmt.bufPrintSentinel(&css_dir_buf, "{s}/gtk-4.0", .{rt}, 0) catch return fail("offload CSS directory");
-        _ = c.mkdir(css_dir.ptr, 0o700);
-        var css_path_buf: [350:0]u8 = undefined;
-        const css_path = std.fmt.bufPrintSentinel(&css_path_buf, "{s}/gtk.css", .{css_dir}, 0) catch return fail("offload CSS path");
-        // A mapped wrapper whose content GSK rejects reproduced callback
-        // accumulation despite the old hidden-tab fix. Do not hide it.
-        if (!writeFile(css_path, "graphicsoffload { opacity: 0.5; }\n")) return fail("offload CSS write");
-    }
+    if (isPart("OFFLOAD") and !rejectOffloadedContent(rt)) return fail("offload CSS write");
 
     // The runs that keep the GUI's stderr for themselves have no use for it.
     var icon_tee: c_int = -1;
-    const own_stderr = for ([_][*:0]const u8{ "KILL_IMAGES", "OFFLOAD_ONLY", "WORKSPACE_ONLY", "WATCH_ONLY", "REMOTE_WEB_WATCH_ONLY" }) |tail| {
-        var name_buf: [64]u8 = undefined;
-        const name = std.fmt.bufPrintSentinel(&name_buf, "SKETERM_SMOKE_E2E_{s}", .{tail}, 0) catch unreachable;
-        if (c.getenv(name.ptr) != null) break true;
-    } else false;
-    if (!platform.is_macos and !own_stderr) {
+    if (!platform.is_macos and the_part.gui_log == null) {
         icon_tee = lyingIconTheme(rt) catch return fail("setting up the icon theme with a stale cache failed");
         icon_theme_lies = icon_tee >= 0;
         if (!icon_theme_lies) say("icons: gtk4-update-icon-cache is not installed; the stale-cache check is off");
@@ -917,7 +1230,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // The AI popovers' icon-only actions are pressed by accessible name:
     // the runs that drive them publish the GUI's tree on a private bus,
     // set up before the GUI (toolkits check once, at startup).
-    if (!platform.is_macos and popoverA11yRun() and @import("mux/a11yhub.zig").toolingPresent()) {
+    if (!platform.is_macos and the_part.a11y and @import("mux/a11yhub.zig").toolingPresent()) {
         // The private bus has no desktop. Its portal service otherwise
         // repeatedly launches a KDE backend that cannot reach a display.
         var portal_buf: [350:0]u8 = undefined;
@@ -932,9 +1245,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     // Spawn the freshly-built binary with its own app id so it
     // doesn't join a running user instance via GApplication.
-    const own_windows = startsItsOwnWindows();
-    const pid = if (own_windows) -1 else c.fork();
-    if (pid < 0 and !own_windows) return fail("fork");
+    const pid = if (the_part.own_windows) -1 else c.fork();
+    if (pid < 0 and !the_part.own_windows) return fail("fork");
     if (pid == 0) {
         platform.dieWithParent();
         if (!platform.is_macos) installGtkObserver(rt, false);
@@ -985,37 +1297,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             _ = c.setenv("GTK_A11Y", "atspi", 1);
             _ = c.setenv("DBUS_SESSION_BUS_ADDRESS", hub.bus_addr_z.ptr, 1);
         } else _ = c.setenv("GTK_A11Y", "none", 1);
-        if (c.getenv("SKETERM_SMOKE_E2E_KILL_IMAGES") != null or c.getenv("SKETERM_SMOKE_E2E_OFFLOAD_ONLY") != null) {
-            const path: [*:0]const u8 = if (c.getenv("SKETERM_SMOKE_E2E_OFFLOAD_ONLY") != null) "zig-out/smoke-e2e-offload-wayland.log" else "zig-out/smoke-e2e-kill-wayland.log";
-            const trace = c.open(path, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, @as(c_uint, 0o600));
-            if (trace < 0 or c.dup2(trace, 2) < 0) c._exit(126);
-            if (trace != 2) _ = c.close(trace);
-            _ = c.setenv("WAYLAND_DEBUG", "client", 1);
-        }
-        // Its file chooser would open on the user's own screen otherwise.
-        if (c.getenv("SKETERM_SMOKE_E2E_WEB_MANAGERS_ONLY") != null) _ = c.setenv("GDK_DEBUG", "no-portals", 1);
-        // The workspace stage also proves `--debug-events` end to end:
-        // the flag goes on the real command line and stderr is kept.
-        const debug_events = c.getenv("SKETERM_SMOKE_E2E_WORKSPACE_ONLY") != null;
-        if (debug_events) {
-            const trace = c.open(debug_events_log, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, @as(c_uint, 0o600));
-            if (trace < 0 or c.dup2(trace, 2) < 0) c._exit(126);
-            if (trace != 2) _ = c.close(trace);
-        }
-        // The watch stages read the GUI's own messages (a route must never
-        // report UDP as unavailable), so they keep its stderr.
-        if (c.getenv("SKETERM_SMOKE_E2E_WATCH_ONLY") != null or c.getenv("SKETERM_SMOKE_E2E_REMOTE_WEB_WATCH_ONLY") != null) {
-            const trace = c.open(WATCH_GUI_LOG.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, @as(c_uint, 0o600));
-            if (trace < 0 or c.dup2(trace, 2) < 0) c._exit(126);
-            if (trace != 2) _ = c.close(trace);
-            // The remote web watch reads the face's encoded-frame facts.
-            _ = c.setenv("SKETERM_WEB_STATS", "1", 1);
+        if (the_part.gui_log) |path| {
+            const log = c.open(path.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, @as(c_uint, 0o600));
+            if (log < 0 or c.dup2(log, 2) < 0) c._exit(126);
+            if (log != 2) _ = c.close(log);
         }
         if (icon_tee >= 0) {
             _ = c.dup2(icon_tee, 2);
             _ = c.close(icon_tee);
         }
-        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "--no-save", if (debug_events) "--debug-events" else null, null };
+        const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "--no-save", the_part.gui_arg, null };
         _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
         c._exit(127);
     }
@@ -1026,7 +1317,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const sock_path = std.fmt.allocPrintSentinel(allocator, "{s}/sketerm/{d}.sock", .{ rt, pid }, 0) catch return fail("alloc");
     defer allocator.free(sock_path);
     waited = 0;
-    while (!own_windows and c.access(sock_path.ptr, c.F_OK) != 0) {
+    while (!the_part.own_windows and c.access(sock_path.ptr, c.F_OK) != 0) {
         _ = c.usleep(100_000);
         waited += 1;
         if (waited > 100 * PATIENCE) return fail("socket never appeared");
@@ -1034,1048 +1325,276 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // The GUI must actually paint into the session — a GTK window that
     // never commits a buffer means the Wayland path is broken, which
     // the IPC stages alone would happily not notice.
-    if (!own_windows) if (drive) |app| {
+    if (!the_part.own_windows) if (drive) |app| {
         if (!app.waitFirstWindow(60_000))
             return fail("the GUI never committed a window into the display session");
         say("GUI window rendered into the display session");
     };
     // Give the first pane's shell a moment to start.
-    if (!own_windows) _ = c.usleep(700_000);
+    if (!the_part.own_windows) _ = c.usleep(700_000);
 
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_ONLY") != null) {
-        if (mcpWebReaderStage(allocator, sock_path, rt)) |why| return failMsg(why);
-        say("mcp GUI web adapter: focused reader-ID stage passed");
-        teardown();
-        return 0;
-    }
-    // The browser half of WATCH_ONLY alone (encoded frames ride it).
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_WATCH_ONLY") != null) {
-        const app = drive orelse return fail("focused assistant web watch smoke has no display driver");
-        if (!have_web_action) return fail("the assistant web watch stage needs sketerm-webengine (zig build web)");
-        if (assistantWebWatchStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("assistant web watch: focused browser watch stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_NAMED_WEB_ONLY") != null) {
-        const app = drive orelse return fail("focused named-assistant browser smoke has no display driver");
-        if (!have_web_action) return fail("the named assistant browser stage needs sketerm-webengine (zig build web)");
-        if (assistantNamedWebStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("named assistant browser: the badge listed the broker-owned engine and Watch opened its page");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_PANE_CLOSE_ONLY") != null) {
-        const app = drive orelse return fail("focused pane-close smoke has no display driver");
-        if (editorPaneCloseStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("editor pane close: focused stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_NAMED_TITLE_ONLY") != null) {
-        const app = drive orelse return fail("focused named-session title smoke has no display driver");
-        if (namedSessionTitleStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("named session title: the tab kept the session's name over its program's OSC title");
-        teardown();
-        return 0;
-    }
-    // The AI badge popover's layout alone.
-    if (c.getenv("SKETERM_SMOKE_E2E_BADGE_ONLY") != null) {
-        const app = drive orelse return fail("focused badge layout smoke has no display driver");
-        if (badgeLayoutStage(allocator, app, mainWin(app).id, rt)) |why| return failMsg(why);
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WATCH_ONLY") != null) {
-        const app = drive orelse return fail("focused assistant-watch smoke has no display driver");
-        if (badgeLayoutStage(allocator, app, mainWin(app).id, rt)) |why| return failMsg(why);
-        if (assistantChipStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("assistant chip: focused embedded-app watch stage passed");
-        if (assistantLocalTermStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("assistant local terminal watch: Watch is read-only, Take control types");
-        if (have_web_action) {
-            if (assistantWebWatchStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-            say("assistant web watch: focused browser watch stage passed");
-        } else {
-            say("SKIP assistant web watch stage (sketerm-webengine is not built)");
-        }
-        if (assistantRemoteStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("assistant remote watch: agents on hosta and hostb (via hosta) listed, watched and controlled");
-        if (have_web_action) {
-            if (assistantRemoteWebWatchStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-            say("assistant remote web watch: beside, encoded frames, animation and control on hosta's browser");
-        } else {
-            say("SKIP assistant remote web watch stage (sketerm-webengine is not built)");
-        }
-        teardown();
-        return 0;
-    }
-    // The remote browser half of WATCH_ONLY alone.
-    if (c.getenv("SKETERM_SMOKE_E2E_REMOTE_WEB_WATCH_ONLY") != null) {
-        const app = drive orelse return fail("focused remote web watch smoke has no display driver");
-        if (!have_web_action) return fail("the remote web watch stage needs sketerm-webengine (zig build web)");
-        if (assistantRemoteWebWatchStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("assistant remote web watch: focused remote browser watch stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_PANEL_ONLY") != null) {
-        const app = drive orelse return fail("focused panel smoke has no display driver");
-        var gui_session_buf: [64]u8 = undefined;
-        const gui_session = std.fmt.bufPrintSentinel(&gui_session_buf, "s{d}-1", .{pid}, 0) catch return fail("GUI session name");
-        if (panelRelayGuiStage(allocator, mux_sock, gui_session, sock_path)) |why| return failMsg(why);
-        say("panel relay: focused transport, session-open, replacement, and lifecycle stage passed");
-        if (panelStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("panel: focused real-GTK scene, text input, events, patch, compare, and lifecycle stage passed");
-        if (panelPickerStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("panel picker: palette/keybind open in a tab and in a window, close, teardown");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_CAST_ONLY") != null) {
-        const app = drive orelse return fail("focused cast smoke has no display driver");
-        if (!have_wl) return fail("focused cast smoke is GTK/Wayland-only");
-        if (castPlaybackStage(allocator, app, rt, mux_sock, &wl_z)) |why| return failMsg(why);
-        say("cast playback: focused play-window stage passed");
-        if (viewerCastStage(allocator, app, rt, mux_sock, &wl_z)) |why| return failMsg(why);
-        say("viewer cast: focused viewer batch stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_MOTION_ONLY") != null) {
-        const app = drive orelse return fail("focused motion smoke has no display driver");
-        if (!have_wl) return fail("focused motion smoke is GTK/Wayland-only");
-        if (motionTrainerStage(allocator, app, sock_path, rt, &wl_z)) |why| return failMsg(why);
-        say("motion trainer: CLI and palette open it, injected reaches + Ctrl+S install a valid pack, reopening continues it");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_VIEWER_REUSE_ONLY") != null) {
-        const app = drive orelse return fail("focused viewer-reuse smoke has no display driver");
-        if (!have_wl) return fail("focused viewer-reuse smoke is GTK/Wayland-only");
-        if (viewerReuseStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("viewer reuse: stepping through a remote batch rode the connection the first load dialed");
-        if (viewerRemoteImageStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("viewer remote images: a small original arrives at full resolution, a large one as a display-sized preview, PDFs as page-1 posters (a broken one says why)");
-        if (pdfFallbackStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("pdf fallback: a host without pdftoppm gets its small PDFs rendered here and its big ones refused by size");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_FILES_REUSE_ONLY") != null) {
-        const app = drive orelse return fail("focused files-reuse smoke has no display driver");
-        if (!have_wl) return fail("focused files-reuse smoke is GTK/Wayland-only");
-        if (filesReuseStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("files reuse: a second file-manager tab on the same host rode the first one's connection");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_VIEWER_ONLY") != null) {
-        const app = drive orelse return fail("focused viewer smoke has no display driver");
-        if (!have_wl) return fail("focused viewer smoke is GTK/Wayland-only");
-        if (viewerMenuStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("image viewer: the canvas menu by mouse and keyboard, the size the header says, Properties, and a window 500 wide");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_OFFLOAD_ONLY") != null) {
-        const app = drive orelse return fail("focused offload smoke needs the isolated Wayland display");
-        if (offloadPolicyStage(allocator, app, sock_path)) |why| return failMsg(why);
-        // The trace has to hold the surfaces' destruction, so the window
-        // is closed here and not left to `teardown`.
-        app.closeWindow(mainWin(app).id) catch return fail("offload final window close failed");
-        const exit_deadline = clock.nowMs() + 10_000;
-        var exit_status: c_int = 0;
-        while (clock.nowMs() < exit_deadline) {
-            if (c.waitpid(child_pid, &exit_status, c.WNOHANG) == child_pid) {
-                child_pid = 0;
-                if (exit_status != 0) return fail("offload GUI exited abnormally");
-                break;
-            }
-            _ = app.pumpOnce(20);
-        } else return fail("offload GUI did not close cleanly");
-        teardown();
-        if (c.system("python3 dist/test-offload-trace.py --self-test") != 0) return fail("offload trace parser self-tests failed");
-        if (c.system("python3 dist/test-offload-trace.py zig-out/smoke-e2e-offload-wayland.log") != 0) return fail("offload callback generation bound failed");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_KILL_SESSION_ONLY") != null) {
-        const app = drive orelse return fail("focused Kill Session smoke has no display driver");
-        if (c.getenv("SKETERM_SMOKE_E2E_KILL_IMAGES") != null) {
-            if (offloadPolicyStage(allocator, app, sock_path)) |why| return failMsg(why);
-            defer keepMuxLog(rt);
-            if (killSessionMenuStage(allocator, app, sock_path, .auto)) |why| return failMsg(why);
-            say("Kill Session: bounded image-rich auto/UDP split/tab kills passed; trace in zig-out/smoke-e2e-kill-wayland.log");
-            teardown();
-            return 0;
-        }
-        for ([_]KillTransport{ .socket, .ssh, .auto, .udp }) |transport| {
-            if (killSessionMenuStage(allocator, app, sock_path, transport)) |why| return failMsg(why);
-        }
-        say("Kill Session: split and tab sessions removed over a socket, SSH, the automatic route and UDP; both windows accept real input");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_EXIT_ACTION_ONLY") != null) {
-        if (exitActionStage(allocator, sock_path)) |why| return failMsg(why);
-        say("exit_action: a pane whose shell exited closed itself, GUI healthy");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_SIDEBAR_DRAG_ONLY") != null) {
-        const app = drive orelse return fail("focused sidebar-drag smoke has no display driver");
-        if (!have_wl) return fail("focused sidebar-drag smoke is GTK/Wayland-only");
-        if (sidebarDragStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("tree sidebar drag: focused nest, unnest, and reorder stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_TABBAR_ONLY") != null) {
-        if (platform.is_macos) return fail("focused TabBar smoke is GTK-only");
-        if (themeSingletonStage(allocator, drive, rt, &wl_z)) |why| return failMsg(why);
-        say("TabBar lifetime: secondary close and ordinary shutdown severed active effect/warning callbacks");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_TWO_GUIS_ONLY") != null) {
-        const app = drive orelse return fail("focused two-GUI smoke has no display driver");
-        if (!have_wl) return fail("focused two-GUI smoke is GTK/Wayland-only");
-        // Both GUIs browse a web page: without the CEF helper the second
-        // window's page never loads and the stage failed on a timeout
-        // that did not say why.
-        if (!have_web_action) return fail("focused two-GUI smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
-        if (secondGuiBrowserStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
-        say("two GUIs: a second sketerm window browsed the same profile while the first held a page");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_KEYS_ONLY") != null) {
-        const app = drive orelse return fail("focused web keys smoke has no display driver");
-        if (!have_wl) return fail("focused web keys smoke is GTK/Wayland-only");
-        if (!have_web_action) return fail("focused web keys smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
-        if (webKeysStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
-        say(WEB_KEYS_SAY);
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_SESSION_ONLY") != null) {
-        const app = drive orelse return fail("focused web session smoke has no display driver");
-        if (!have_wl) return fail("focused web session smoke is GTK/Wayland-only");
-        if (!have_web_action) return fail("focused web session smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
-        if (webSessionStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
-        say(WEB_SESSION_SAY);
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_LOGIN_ONLY") != null) {
-        const app = drive orelse return fail("focused web login smoke has no display driver");
-        if (!have_wl) return fail("focused web login smoke is GTK/Wayland-only");
-        if (!have_web_action) return fail("focused web login smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
-        if (webLoginStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
-        say(WEB_LOGIN_SAY);
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_FILES_RECONNECT_ONLY") != null) {
-        const app = drive orelse return fail("focused files-reconnect smoke has no display driver");
-        if (!have_wl) return fail("focused files-reconnect smoke is GTK/Wayland-only");
-        if (filesReconnectStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("files reconnect: the remote daemon died and came back; every row listed exactly once, no view id collision, and live deltas resumed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_REMOTE_ATTACH_ONLY") != null) {
-        const app = drive orelse return fail("focused remote-attach smoke has no display driver");
-        if (!have_wl) return fail("focused remote-attach smoke is GTK/Wayland-only");
-        if (remotePanelAssetStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("remote attach: GUI IPC stayed responsive through a delayed SSH handshake and the pane landed afterwards");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_FILES_SELECT_ONLY") != null) {
-        const app = drive orelse return fail("focused files-select smoke has no display driver");
-        if (!have_wl) return fail("focused files-select smoke is GTK/Wayland-only");
-        if (filesMutationSelectStage(allocator, app, rt, sock_path, &wl_z, have_web_action)) |why| return failMsg(why);
-        say("files select: created/renamed/pasted entries were selected, a remote Ctrl+C exported the path, a late NUL stayed text, a repeat edit joined the editor window, and an html row opened in a web tab");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_FILES_BUGS_ONLY") != null) {
-        const app = drive orelse return fail("focused files-bugs smoke has no display driver");
-        if (!have_wl) return fail("focused files-bugs smoke is GTK/Wayland-only");
-        if (filesBrowserBugsStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("files bugs: hidden count, trash tooltip, Keep Both naming, location-entry focus, panel after Up and row drag all held");
-        if (c.getenv("SKETERM_SMOKE_E2E_FILES_SELECTION_ONLY") != null) {
-            if (filesSelectionBugsStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        }
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_FILES_FEATURES_ONLY") != null) {
-        const app = drive orelse return fail("focused files-features smoke has no display driver");
-        if (!have_wl) return fail("focused files-features smoke is GTK/Wayland-only");
-        if (filesFeaturesStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("files features: batch rename (preview, count, one undo), a conditioned user action and Open in Terminal all held");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_FILES_REMOTE_TRASH_ONLY") != null) {
-        const app = drive orelse return fail("focused files-remote-trash smoke has no display driver");
-        if (!have_wl) return fail("focused files-remote-trash smoke is GTK/Wayland-only");
-        if (filesRemoteTrashStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("files remote trash: a remote row went to its host's trash, and Go > Trash listed it there");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_FILES_TRANSFERS_ONLY") != null) {
-        const app = drive orelse return fail("focused files-transfers smoke has no display driver");
-        if (!have_wl) return fail("focused files-transfers smoke is GTK/Wayland-only");
-        if (filesTransfersStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("files transfers: the conflict dialog's Replace and Skip, the transfers popover and the Transfer Center all held");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_FILES_COMPARE_ONLY") != null) {
-        const app = drive orelse return fail("focused files-compare smoke has no display driver");
-        if (!have_wl) return fail("focused files-compare smoke is GTK/Wayland-only");
-        if (filesCompareSyncStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("files compare: a mirror deletion waited for its confirmation, a cancel deleted nothing, a confirm trashed it");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_FILES_BYPASS_ONLY") != null) {
-        const app = drive orelse return fail("focused files-bypass smoke has no display driver");
-        if (!have_wl) return fail("focused files-bypass smoke is GTK/Wayland-only");
-        if (filesMountBypassStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("files bypass: a proven mount was browsed via its host, a mismatched one and an unreachable one stayed on the mount");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_FILES_SELECTION_ONLY") != null) {
-        const app = drive orelse return fail("focused files-selection smoke has no display driver");
-        if (!have_wl) return fail("focused files-selection smoke is GTK/Wayland-only");
-        if (filesSelectionBugsStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-        say("files selection: Select All, the narrowed mirror, a link's permissions and a folder dropped into itself all held");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_INLINE_RENAME_ONLY") != null) {
-        const app = drive orelse return fail("focused inline-rename smoke has no display driver");
-        if (!have_wl) return fail("focused inline-rename smoke is GTK/Wayland-only");
-        if (inlineRenameLifetimeStage(allocator, app, rt, sock_path, &wl_z)) |why| return failMsg(why);
-        say("inline rename: normal completion and tab/pane/window teardown canceled pending idles");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_ACTION_ONLY") != null) {
-        const app = drive orelse return fail("focused browser-action smoke has no display driver");
-        if (!have_web_action) return fail("focused browser-action smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
-        // The full rig reaches this stage with the toplevel holding the
-        // seat keyboard (the real-input stage put it there) and the
-        // helper already warm (the tree-sidebar stage opened a web tab).
-        // Native toolbar actions are only PRESENTED on a focused window,
-        // so give the toplevel focus the way a desktop would and warm
-        // the helper the same way before the stage proper.
-        if (app.windows.items.len == 0) return fail("focused browser-action smoke lost its window");
-        app.focusWindow(mainWin(app).id) catch return fail("focused browser-action smoke could not focus the window");
-        if (roundtrip(allocator, sock_path, "{\"cmd\":\"web-open\",\"target\":\"tab\"}\n")) |r| allocator.free(r) else return fail("focused browser-action smoke could not warm the browser helper");
-        var warm_tries: u32 = 0;
-        while (warm_tries < 600) : (warm_tries += 1) {
-            const list = roundtrip(allocator, sock_path, "{\"cmd\":\"web-list\"}\n") orelse continue;
-            defer allocator.free(list);
-            if (std.mem.indexOf(u8, list, "\"helper\":\"ready\"") != null) break;
-            pumpFor(app, 100);
-        } else return fail("focused browser-action smoke: the browser helper never became ready");
-        _ = app.waitIdle(300, 8_000);
-        if (webActionGuiStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("browser action: focused WebGroup icon, popup, split and window stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_MANAGERS_ONLY") != null) {
-        const app = drive orelse return fail("focused web managers smoke has no display driver");
-        if (app.windows.items.len == 0) return fail("focused web managers smoke lost its window");
-        if (webManagersStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("web managers: the palette's Filter Lists row opened the manager and a typed url became a filter_list line; the web_extensions and web_userscripts verbs (the window menu's Browser rows) opened theirs");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_ROUTE_ONLY") != null) {
-        const app = drive orelse return fail("focused web route smoke has no display driver");
-        if (!have_web_action) return fail("focused web route smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
-        if (app.windows.items.len == 0) return fail("focused web route smoke lost its window");
-        app.focusWindow(mainWin(app).id) catch return fail("focused web route smoke could not focus the window");
-        if (webRouteStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("web route: focused route-button, menu, Tor switch through the SOCKS5 stub, site info, palette actions and Tor-born tab stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_PAGES_ONLY") != null) {
-        const app = drive orelse return fail("focused web pages smoke has no display driver");
-        if (!have_web_action) return fail("focused web pages smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
-        if (app.windows.items.len == 0) return fail("focused web pages smoke lost its window");
-        app.focusWindow(mainWin(app).id) catch return fail("focused web pages smoke could not focus the window");
-        if (webPagesStages(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        // A separate Files process must be able to use the remote
-        // profile after the terminal's last on:localhost page closed.
-        if (filesHtmlOpenCheck(allocator, app, rt, sock_path, &wl_z, true)) |why| return failMsg(why);
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_UPLOAD_ONLY") != null) {
-        const app = drive orelse return fail("focused web upload smoke has no display driver");
-        if (!have_web_action) return fail("focused web upload smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
-        if (app.windows.items.len == 0) return fail("focused web upload smoke lost its window");
-        app.focusWindow(mainWin(app).id) catch return fail("focused web upload smoke could not focus the window");
-        if (webUploadPickerStage(allocator, app, sock_path, rt, false)) |why| return failMsg(why);
-        say("web upload: a page's file chooser opened the file picker and the pick reached the page");
-        if (webUploadPickerStage(allocator, app, sock_path, rt, true)) |why| return failMsg(why);
-        say("remote web upload: a pick on this machine was delivered to the on: tab's helper, reached its page, and was removed with the view");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_DOWNLOAD_ONLY") != null) {
-        const app = drive orelse return fail("focused Download File smoke has no display driver");
-        if (remoteDownloadStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("Download File: focused picker-over-the-pane's-session and download stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_PRINT_ONLY") != null) {
-        const app = drive orelse return fail("the print stage has no display driver");
-        if (!have_web_action) return fail("the print stage needs sketerm-webengine (zig build web)");
-        if (webPrintStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("web print: the desktop's dialog came up, and the page went where it prints to");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_HUNG_ONLY") != null) {
-        const app = drive orelse return fail("focused hung page smoke has no display driver");
-        if (!have_web_action) return fail("the hung page stage needs sketerm-webengine (zig build web)");
-        if (webHungStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("web hung page: the strip came up over a page that loops, Stop ended its script, then the page, and Reload brought it back");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_POPUP_ONLY") != null) {
-        const app = drive orelse return fail("focused web popup smoke has no display driver");
-        if (!have_web_action) return fail("focused web popup smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
-        if (app.windows.items.len == 0) return fail("focused web popup smoke lost its window");
-        app.focusWindow(mainWin(app).id) catch return fail("focused web popup smoke could not focus the window");
-        if (webPopupStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("web popups: focused popup-window, self-close, tab popup and user-tab stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_FEDCM_ONLY") != null) {
-        const app = drive orelse return fail("focused web sign-in smoke has no display driver");
-        if (!have_web_action) return fail("focused web sign-in smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
-        if (app.windows.items.len == 0) return fail("focused web sign-in smoke lost its window");
-        app.focusWindow(mainWin(app).id) catch return fail("focused web sign-in smoke could not focus the window");
-        if (webFedcmStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("web federated sign-in: focused provider-popup, account-strip, chosen-account and cancel stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WEB_SCREEN_ONLY") != null) {
-        const app = drive orelse return fail("focused web screen smoke has no display driver");
-        if (!have_web_action) return fail("focused web screen smoke needs zig-out/bin/sketerm-webengine (run `zig build web` first)");
-        if (app.windows.items.len == 0) return fail("focused web screen smoke lost its window");
-        if (webScreenStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("web screen: focused real-geometry stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_EDITOR_LANG_ONLY") != null and c.getenv("SKETERM_SMOKE_E2E_EDITOR_ATLAS_ONLY") == null) {
-        const app = drive orelse return fail("focused editor language smoke has no display driver");
-        if (editorlang_stage.stage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("editor languages: Python/Makefile/TypeScript highlighted, Ctrl+/ wrote each language's comment token, string brackets refused (tree and lexical), Makefile Tab wrote a tab, .editorconfig and the palette override set the indentation");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_THEME_ONLY") != null) {
-        if (themeSingletonStage(allocator, drive, rt, &wl_z)) |why| return failMsg(why);
-        say("secondary window: one Preferences child, sidebar flush on close, alive through theme flips");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_EDITOR_OPS_ONLY") != null) {
-        const app = drive orelse return fail("focused editor ops smoke has no display driver");
-        if (editorops_stage.stage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("editor ops: rebound join_lines on its config chord, find-bar Replace All in one undo step, Go to Line, a fold stepped over, project Replace in buffers until Save All, a file picked by name, a Markdown list written and its link followed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_PROJECT_ONLY") != null) {
-        if (projectStages(allocator, drive, sock_path, rt, &wl_z)) |why| return failMsg(why);
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_EDITOR_ATLAS_ONLY") != null) {
-        const app = drive orelse return fail("focused editor atlas smoke has no display driver");
-        const opened = roundtrip(allocator, sock_path, "{\"cmd\":\"new-editor-tab\"}\n") orelse
-            return fail("focused editor atlas tab open failed");
-        defer allocator.free(opened);
-        const pane = parseNumAfter(opened, "\"pane\":") orelse
-            return fail("focused editor atlas tab returned no pane");
-        var req_buf: [128]u8 = undefined;
-        const focus_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{pane}) catch
-            return fail("focused editor atlas focus format");
-        const focused = roundtrip(allocator, sock_path, focus_req) orelse
-            return fail("focused editor atlas focus failed");
-        defer allocator.free(focused);
-        if (std.mem.indexOf(u8, focused, "\"ok\":true") == null)
-            return fail("focused editor atlas focus was refused");
-        _ = app.drainLive(1_000);
-        if (editorAtlasLifecycleStage(allocator, app, sock_path, rt, pane)) |why| return failMsg(why);
-        if (c.getenv("SKETERM_SMOKE_E2E_EDITOR_LANG_ONLY") != null) {
-            if (editorlang_stage.stage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        }
-
-        const close_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{pane}) catch
-            return fail("focused editor atlas close format");
-        const closed = roundtrip(allocator, sock_path, close_req) orelse
-            return fail("focused editor atlas close failed");
-        defer allocator.free(closed);
-        if (!mcpHas(closed, "\"ok\":true"))
-            return fail("focused editor atlas close was refused");
-        if (!waitPaneGone(allocator, sock_path, pane, 15_000))
-            return fail("focused editor atlas pane did not finish teardown");
-        const alive = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse
-            return fail("GUI exited during editor atlas teardown");
-        defer allocator.free(alive);
-        if (std.mem.indexOf(u8, alive, "\"ok\":true") == null)
-            return fail("GUI became unhealthy during editor atlas teardown");
-        say("editor atlas: zoom/config/profile/failure/re-realize accounting and final teardown passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_CAPTURE_ONLY") != null) {
-        const app = drive orelse return fail("capture smoke has no display driver");
-        if (captureSaveStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("capture: save errors are visible, successful PNGs land, and closed-pane picks are inert");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_PLACEHOLDER_ONLY") != null) {
-        const app = drive orelse return fail("placeholder smoke has no display driver");
-        if (placeholderStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("placeholders: nothing drawn before the upload, image shown after it, no stale rows after a redraw scroll, gone after delete");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WORKSPACE_ONLY") != null) {
-        const app = drive orelse return fail("focused workspace smoke has no display driver");
-        if (workspaceStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("workspace: focused keybind, pane, tab, search, profile, shader and panel-face stage passed");
-        if (debugEventsLogStage(allocator)) |why| return failMsg(why);
-        say("--debug-events: applied daemon events and snapshot swaps reached stderr");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_PALETTE_ONLY")) |rounds| {
-        const app = drive orelse return fail("the palette stage needs the display session driver");
-        const n = std.fmt.parseInt(u32, std.mem.span(rounds), 10) catch 1;
-        for (0..n) |_| if (commandPaletteStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("command palette: 'tab' + Enter opened a tab, 'close tab' closed it, and 'tab' opened one again");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_SCROLLBACK_ONLY") != null) {
-        const app = drive orelse return fail("the scrollback stages need the display session driver");
-        if (copyModeStage(allocator, app, sock_path)) |why| return failMsg(why);
-        if (hintsStage(allocator, app, sock_path)) |why| return failMsg(why);
-        if (scrollbarStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("scrollback: copy mode, hints and the scrollbar; the view kept its text across font sizes");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_WINDOW_TITLE_ONLY") != null) {
-        const app = drive orelse return fail("the window-title stage needs the display session driver");
-        if (windowTitleStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("window title: sketerm | tab | pane, with a repeated part shown once");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_BORDER_ONLY") != null) {
-        const app = drive orelse return fail("the border stage needs the display session driver");
-        const win = wsMainWindow(app) orelse return fail("border: no GUI window");
-        if (wsBorderReload(allocator, app, win, sock_path)) |why| return failMsg(why);
-        say("border: the focused pane's border keeps its shade across a config reload");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_CONFIG_ONLY") != null) {
-        if (configReloadStage(allocator, sock_path, rt)) |why| return failMsg(why);
-        say("config: focused live in-place, rename-over, watcher, and repeated reload stage passed");
-        teardown();
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_E2E_QUAKE_ONLY") != null) {
-        const app = drive orelse return fail("the quake stage needs the display session driver");
-        if (quakeToggleStage(allocator, app, sock_path, rt, &wl_z)) |why| return failMsg(why);
-        say("quake: link order, placement, --toggle hide/show with the pane intact, and live reload passed");
-        teardown();
-        return 0;
-    }
-
-    // 1. list — exactly one tab with at least one pane.
-    const list_resp = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse return fail("list roundtrip");
-    defer allocator.free(list_resp);
-    if (std.mem.indexOf(u8, list_resp, "\"ok\":true") == null) return fail("list not ok");
-    if (std.mem.indexOf(u8, list_resp, "\"panes\":[{") == null) return fail("list has no panes");
-
-    // 2. send-text an echo with a unique marker...
-    var req_buf: [256]u8 = undefined;
-    const send_req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"send-text\",\"pane\":1,\"data\":\"echo {s}\\n\"}}\n", .{MARKER}) catch return fail("fmt");
-    const send_resp = roundtrip(allocator, sock_path, send_req) orelse return fail("send-text roundtrip");
-    defer allocator.free(send_resp);
-    if (std.mem.indexOf(u8, send_resp, "\"ok\":true") == null) return fail("send-text not ok");
-
-    // 3. ...and poll get-text until the marker shows up as command
-    // OUTPUT (echoed line + result = at least 2 occurrences; a shell
-    // that hasn't run it yet shows at most the typed line).
-    var tries: u32 = 0;
-    var seen = false;
-    while (tries < 50 * PATIENCE) : (tries += 1) {
-        _ = c.usleep(200_000);
-        const text_resp = roundtrip(allocator, sock_path, "{\"cmd\":\"get-text\",\"pane\":1}\n") orelse return fail("get-text roundtrip");
-        defer allocator.free(text_resp);
-        if (countMarker(allocator, text_resp, MARKER) >= 2) {
-            seen = true;
-            break;
-        }
-        if (tries == 50 * PATIENCE - 1) {
-            // Diagnosability: show what the screen actually held.
-            _ = c.fprintf(platform.stderr(), "smoke-e2e: last get-text: %.*s\n", @as(c_int, @intCast(@min(text_resp.len, 2000))), text_resp.ptr);
-        }
-    }
-    if (!seen) return fail("marker output never appeared in get-text");
-
-    // 3b. REAL input, not IPC: evdev keycodes and a pointer click
-    // injected on the display session's seat, exactly what a physical
-    // keyboard and mouse produce. Proves the whole chain the IPC
-    // stages bypass — compositor → GDK/GTK event delivery → pane key
-    // handling → daemon PTY → Screen → GL render → committed frame.
-    if (drive) |app| {
-        if (realInputStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("real seat input reached the shell and repainted the window");
-
-        if (kittyKbdStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("kitty keyboard protocol encodes real key events correctly");
-
-        // The tree-style tab sidebar is the BROWSER's tab surface while
-        // it is open: new tabs become pages of the browser, not window
-        // tabs. Runs before copy mode so a failure there (a known,
-        // unrelated red stage) does not hide this one.
-        if (treeSidebarStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("tree sidebar: open, new_tab made a browser PAGE; closed, new_tab made a window tab");
-
-        if (watchAlongStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("watch-along: driver attach raised the accent indicator, detach retired it, and a read-only watch pane showed the view-only chip");
-
-        if (namedSessionTitleStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("named session title: the tab kept the session's name over its program's OSC title");
-
-        if (windowTitleStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("window title: sketerm | tab | pane, with a repeated part shown once");
-
-        if (remoteDownloadStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("Download File: the picker opened on the remote pane's directory and the pick downloaded into the download directory");
-
-        // The palette RANKS rather than filters. Also before copy mode,
-        // for the same reason the sidebar stage is.
-        if (commandPaletteStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("command palette: 'tab' + Enter opened a tab, 'close tab' closed it, and 'tab' opened one again");
-        if (copyModeStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("copy mode selected a word with vi motions and yanked it to the clipboard");
-        if (hintsStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("hint labels typed on the real seat, with the copy override");
-        if (scrollbarStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("overlay scrollbar dragged and paged on the real seat, mouse mode included");
-
-        // 3c. The pane's context menu, driven by a real right-click and
-        // by the keyboard. Contents and per-row sensitivity are
-        // asserted in smoke_atspi (this rig runs GTK_A11Y=none).
-        if (contextMenuStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("context menu: right-click and Shift+F10 both opened it, Escape closed it, focus returned to the pane");
-        if (iconViewsStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        if (iconLogStage(allocator)) |why| return failMsg(why);
-        say("icons: the palette, the menus, a file view and Preferences drew none that the theme only promises");
-    }
-
-    // 3c. The config file, edited underneath the running GUI, applies
-    // itself — including the rename-over that every editor save is.
-    if (configReloadStage(allocator, sock_path, rt)) |why| return failMsg(why);
-    say("config.conf edited on disk applied live, in-place AND rename-over");
-
-    // 3e. The cursor trail animates and then leaves the pane fully
-    // idle — measured in CPU, since "no timer is armed" has no other
-    // observable.
-    if (cursorTrailStage(allocator, sock_path, rt, pid)) |why| return failMsg(why);
-    say("cursor trail animated on cursor jumps and returned the pane to idle");
-
-    // 3f. The workspace verbs through their own entry points: chords on
-    // the seat, the palette's `action` path, and config keys.
-    if (drive) |app| {
-        if (captureSaveStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        if (placeholderStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("placeholders: late upload shown, redraw scroll leaves no stale rows, delete clears");
-    }
-
-    // 4. split, then list must show two panes.
-    const split_resp = roundtrip(allocator, sock_path, "{\"cmd\":\"split\",\"pane\":1,\"direction\":\"h\"}\n") orelse return fail("split roundtrip");
-    defer allocator.free(split_resp);
-    if (std.mem.indexOf(u8, split_resp, "\"ok\":true") == null) return fail("split not ok");
-    // 1 tab id + 2 pane ids.
-    if (!waitIdCount(allocator, sock_path, 3, false, 10_000)) return fail("split did not add a pane");
-    const list2 = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse return fail("list2 roundtrip");
-    defer allocator.free(list2);
-
-    // 5. nested split (vertical on the new pane), then close it —
-    // exercises the tree model's deep split + collapse paths under
-    // SKETERM_VERIFY_TREE.
-    const new_pane = otherPaneInSelectedTab(list2, 1);
-    if (new_pane == 0) return fail("the split's new pane is not in the selected tab");
-    var split_buf: [96]u8 = undefined;
-    const split2_cmd = std.fmt.bufPrint(&split_buf, "{{\"cmd\":\"split\",\"pane\":{d},\"direction\":\"v\"}}\n", .{new_pane}) catch
-        return fail("building the split2 command");
-    const split2 = roundtrip(allocator, sock_path, split2_cmd) orelse return fail("split2 roundtrip");
-    defer allocator.free(split2);
-    if (std.mem.indexOf(u8, split2, "\"ok\":true") == null) return fail("split2 not ok");
-    _ = c.usleep(500_000);
-    var close_buf: [96]u8 = undefined;
-    const close2_cmd = std.fmt.bufPrint(&close_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{new_pane}) catch
-        return fail("building the close-pane command");
-    const close2 = roundtrip(allocator, sock_path, close2_cmd) orelse return fail("close-pane roundtrip");
-    defer allocator.free(close2);
-    if (std.mem.indexOf(u8, close2, "\"ok\":true") == null) return fail("close-pane not ok");
-    // Relative invariant (the instance may have restored a saved
-    // default layout, so absolute counts are unknowable): split2
-    // added one pane, close-pane removed one — net equal to list2.
-    const ids2 = std.mem.count(u8, list2, "\"id\":");
-    if (!waitIdCount(allocator, sock_path, ids2, true, 10_000)) return fail("close-pane wrong pane count");
-
-    // 5b. A pane whose shell EXITS (rather than being closed) applies
-    // exit_action=close: it removes itself from the tick path.
-    if (exitActionStage(allocator, sock_path)) |why| return failMsg(why);
-    if (drive) |app| {
-        if (editorPaneCloseStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("editor pane close: unsaved text in a split is asked about, kept on Cancel and dropped on Discard");
-    }
-    say("exit_action: a pane whose shell exited closed itself, GUI healthy");
-
-    // 6. Closing a split that wears a browser face must synchronously
-    // stop its filesystem mux watch and fence GTK's synchronous model
-    // callbacks before their child widgets are destroyed.
-    const split_browser = roundtrip(allocator, sock_path, "{\"cmd\":\"split\",\"pane\":1,\"direction\":\"h\"}\n") orelse return fail("browser split roundtrip");
-    defer allocator.free(split_browser);
-    if (std.mem.indexOf(u8, split_browser, "\"ok\":true") == null) {
-        // Show the daemon's own reason — "not ok" alone says nothing
-        // about WHICH way it went wrong (missing pane vs failed split).
-        _ = c.fprintf(platform.stderr(), "smoke-e2e: browser split reply: %.*s\n", @as(c_int, @intCast(@min(split_browser.len, 500))), split_browser.ptr);
-        const l = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n");
-        if (l) |ls| {
-            defer allocator.free(ls);
-            _ = c.fprintf(platform.stderr(), "smoke-e2e: tree at failure: %.*s\n", @as(c_int, @intCast(@min(ls.len, 1500))), ls.ptr);
-        }
-        return fail("browser split not ok");
-    }
-    // Same rule as split2: ASK which pane the split made rather than
-    // assuming an id.
-    const bpane = blk: {
-        const l = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse return fail("list before browser-here");
-        defer allocator.free(l);
-        break :blk otherPaneInSelectedTab(l, 1);
+    var session_buf: [64]u8 = undefined;
+    const world: World = .{
+        .drive = drive,
+        .app = drive orelse undefined,
+        .win = if (the_part.own_windows) 0 else if (drive) |app| mainWin(app).id else 0,
+        .pid = pid,
+        .sock = sock_path,
+        .session = std.fmt.bufPrintSentinel(&session_buf, "s{d}-1", .{pid}, 0) catch return fail("GUI session name"),
+        .rt = rt,
+        .wl = &wl_z,
+        .mux_sock = mux_sock,
+        .have_web = have_web,
     };
-    if (bpane == 0) return fail("the browser split's new pane is not in the selected tab");
-    var bh_buf: [128]u8 = undefined;
-    const bh_cmd = std.fmt.bufPrint(&bh_buf, "{{\"cmd\":\"browser-here\",\"pane\":{d},\"data\":\"/\"}}\n", .{bpane}) catch
-        return fail("building the browser-here command");
-    const browser_here = roundtrip(allocator, sock_path, bh_cmd) orelse return fail("browser-here roundtrip");
-    defer allocator.free(browser_here);
-    if (std.mem.indexOf(u8, browser_here, "\"ok\":true") == null) return fail("browser-here not ok");
-    var bc_buf: [96]u8 = undefined;
-    const bc_cmd = std.fmt.bufPrint(&bc_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{bpane}) catch
-        return fail("building the browser close command");
-    const close_browser = roundtrip(allocator, sock_path, bc_cmd) orelse return fail("browser close roundtrip");
-    defer allocator.free(close_browser);
-    if (std.mem.indexOf(u8, close_browser, "\"ok\":true") == null) return fail("browser close not ok");
-    // The browser face tears down asynchronously (mux watch stop, model
-    // callbacks, widget destroy) — poll rather than guess a delay.
-    if (!waitIdCount(allocator, sock_path, ids2, true, 15_000))
-        return fail("browser split close did not remove its pane (or the GUI stopped serving)");
-
-    // 6b. Editor face end-to-end: a new editor tab on a (not yet
-    // existing) file spec, text typed over IPC, Ctrl+S saved through
-    // the daemon, file content asserted, pane closed.
-    {
-        var efile_buf: [512]u8 = undefined;
-        const efile = std.fmt.bufPrintSentinel(&efile_buf, "{s}/e2e-editor.txt", .{rt}, 0) catch return fail("editor path");
-        var ereq_buf: [700]u8 = undefined;
-        const ereq = std.fmt.bufPrint(&ereq_buf, "{{\"cmd\":\"new-editor-tab\",\"data\":\"{s}\"}}\n", .{efile}) catch return fail("editor req fmt");
-        const eresp = roundtrip(allocator, sock_path, ereq) orelse return fail("new-editor-tab roundtrip");
-        defer allocator.free(eresp);
-        if (std.mem.indexOf(u8, eresp, "\"ok\":true") == null) return fail("new-editor-tab not ok");
-        const epane = parseNumAfter(eresp, "\"pane\":") orelse return fail("new-editor-tab reply has no pane id");
-        if (!waitEditorLoaded(allocator, sock_path, epane)) return fail("the editor tab of a new file never finished loading");
-
-        var treq_buf: [256]u8 = undefined;
-        const treq = std.fmt.bufPrint(&treq_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"hello editor\"}}\n", .{epane}) catch return fail("fmt");
-        const tresp = roundtrip(allocator, sock_path, treq) orelse return fail("editor send-text roundtrip");
-        defer allocator.free(tresp);
-        if (std.mem.indexOf(u8, tresp, "\"ok\":true") == null) return fail("editor send-text not ok");
-
-        const kreq = std.fmt.bufPrint(&treq_buf, "{{\"cmd\":\"send-keys\",\"pane\":{d},\"data\":\"ctrl+s\"}}\n", .{epane}) catch return fail("fmt");
-        const kresp = roundtrip(allocator, sock_path, kreq) orelse return fail("editor save roundtrip");
-        defer allocator.free(kresp);
-        if (std.mem.indexOf(u8, kresp, "\"ok\":true") == null) return fail("editor ctrl+s not ok");
-
-        // The save is a daemon-backed async write: poll the file.
-        var saved = false;
-        var etries: u32 = 0;
-        while (etries < 50 * PATIENCE) : (etries += 1) {
-            _ = c.usleep(200_000);
-            const f = c.fopen(efile.ptr, "rb") orelse continue;
-            var content: [64]u8 = undefined;
-            const n = c.fread(&content, 1, content.len, f);
-            _ = c.fclose(f);
-            if (std.mem.eql(u8, content[0..n], "hello editor")) {
-                saved = true;
-                break;
-            }
+    if (the_part.focus) world.app.focusWindow(world.win) catch return fail("could not focus the window");
+    for (0..rounds) |_| for (the_part.stages) |s| {
+        if (s.web and !have_web or s.needs_display and drive == null) {
+            say(whyf("SKIP ({s}): {s}", .{ if (drive == null) "no display session on this system" else "sketerm-webengine is not built", s.said orelse "a stage" }));
+            continue;
         }
-        if (!saved) return fail("editor save never produced the expected file content");
+        if (s.run(&world)) |why| return failMsg(why);
+        if (s.said) |text| say(text);
+    };
+    teardown();
+    _ = c.fputs("smoke-e2e: PASS\n", platform.stdout());
+    return 0;
+}
 
-        // Editor V2 chords driven over IPC: newline, soft wrap toggle
-        // (Alt+Z), and the document-edge jumps that go through the
-        // anchored scroll path. Chords that open GTK widgets (Ctrl+F)
-        // need a real seat and are covered by editorInputStage below.
-        {
-            const chords = [_][]const u8{ "enter", "alt+z", "ctrl+home", "ctrl+end" };
-            for (chords) |ch| {
-                if (std.mem.eql(u8, ch, "enter")) {
-                    const r0 = std.fmt.bufPrint(&treq_buf, "{{\"cmd\":\"send-keys\",\"pane\":{d},\"data\":\"enter\"}}\n", .{epane}) catch return fail("fmt");
-                    const p0 = roundtrip(allocator, sock_path, r0) orelse return fail("editor enter roundtrip");
-                    defer allocator.free(p0);
-                    if (std.mem.indexOf(u8, p0, "\"ok\":true") == null) return fail("editor enter not ok");
-                    const r1 = std.fmt.bufPrint(&treq_buf, "{{\"cmd\":\"send-text\",\"pane\":{d},\"data\":\"second line\"}}\n", .{epane}) catch return fail("fmt");
-                    const p1 = roundtrip(allocator, sock_path, r1) orelse return fail("editor second-line roundtrip");
-                    defer allocator.free(p1);
-                    if (std.mem.indexOf(u8, p1, "\"ok\":true") == null) return fail("editor second-line not ok");
-                    continue;
-                }
-                var cbuf: [256]u8 = undefined;
-                const rq = std.fmt.bufPrint(&cbuf, "{{\"cmd\":\"send-keys\",\"pane\":{d},\"data\":\"{s}\"}}\n", .{ epane, ch }) catch return fail("fmt");
-                const rp = roundtrip(allocator, sock_path, rq) orelse return fail("editor chord roundtrip");
-                defer allocator.free(rp);
-                if (std.mem.indexOf(u8, rp, "\"ok\":true") == null) return fail("editor chord not ok");
-            }
-            const kreq2 = std.fmt.bufPrint(&treq_buf, "{{\"cmd\":\"send-keys\",\"pane\":{d},\"data\":\"ctrl+s\"}}\n", .{epane}) catch return fail("fmt");
-            const kresp2 = roundtrip(allocator, sock_path, kreq2) orelse return fail("editor second save roundtrip");
-            defer allocator.free(kresp2);
-            var saved2 = false;
-            var t2: u32 = 0;
-            while (t2 < 50) : (t2 += 1) {
-                _ = c.usleep(200_000);
-                const f = c.fopen(efile.ptr, "rb") orelse continue;
-                var content: [64]u8 = undefined;
-                const n = c.fread(&content, 1, content.len, f);
-                _ = c.fclose(f);
-                if (std.mem.eql(u8, content[0..n], "hello editor\nsecond line")) {
-                    saved2 = true;
-                    break;
-                }
-            }
-            if (!saved2) return fail("editor wrap/edge chord sequence did not round-trip through a save");
-        }
+/// What the control socket says of the first pane, and what its shell prints.
+fn firstPaneStage(allocator: std.mem.Allocator, sock: [:0]const u8) ?[]const u8 {
+    const list = roundtrip(allocator, sock, "{\"cmd\":\"list\"}\n") orelse return "list roundtrip";
+    defer allocator.free(list);
+    if (std.mem.indexOf(u8, list, "\"ok\":true") == null) return "list not ok";
+    if (std.mem.indexOf(u8, list, "\"panes\":[{") == null) return "list has no panes";
+    if (!told(allocator, sock, .{ .cmd = "send-text", .pane = 1, .data = "echo " ++ MARKER ++ "\n" })) return "send-text not ok";
 
-        // External modification of a CLEAN buffer must reload itself,
-        // quietly. The rewrite is an ATOMIC one (temp + rename, so a
-        // NEW inode) — the case an mtime-only check misses. The probe
-        // is driven by focusing the pane, which is what a user coming
-        // back to the editor does.
-        {
-            var tmp_buf: [600]u8 = undefined;
-            const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}/e2e-editor.new", .{rt}, 0) catch return fail("editor tmp path");
-            const f = c.fopen(tmp.ptr, "wb") orelse return fail("editor external write open");
-            const body = "changed on disk\n";
-            _ = c.fwrite(body.ptr, 1, body.len, f);
-            _ = c.fclose(f);
-            if (c.rename(tmp.ptr, efile.ptr) != 0) return fail("editor external rename");
-
-            const freq = std.fmt.bufPrint(&treq_buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{epane}) catch return fail("fmt");
-            const fresp = roundtrip(allocator, sock_path, freq) orelse return fail("editor focus roundtrip");
-            defer allocator.free(fresp);
-            if (std.mem.indexOf(u8, fresp, "\"ok\":true") == null) return fail("editor focus not ok");
-
-            var reloaded = false;
-            var rt_tries: u32 = 0;
-            while (rt_tries < 50 * PATIENCE) : (rt_tries += 1) {
-                _ = c.usleep(200_000);
-                const greq = std.fmt.bufPrint(&treq_buf, "{{\"cmd\":\"get-text\",\"pane\":{d}}}\n", .{epane}) catch return fail("fmt");
-                const gresp = roundtrip(allocator, sock_path, greq) orelse continue;
-                defer allocator.free(gresp);
-                if (std.mem.indexOf(u8, gresp, "changed on disk") != null) {
-                    reloaded = true;
-                    break;
-                }
-            }
-            if (!reloaded) return fail("editor did not auto-reload a clean buffer after an external atomic rewrite");
-        }
-
-        // 6c. The editor, driven by a real seat: the GTK-widget chord
-        // (Ctrl+F) that no IPC command can reach, plus the proof that
-        // this face is on GTK's WAYLAND input-method path.
-        if (drive) |app| {
-            if (editorInputStage(allocator, app)) |why| return failMsg(why);
-            say("editor search bar opened by a real Ctrl+F, on the Wayland IM path");
-        }
-
-        const creq = std.fmt.bufPrint(&treq_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{epane}) catch return fail("fmt");
-        const cresp = roundtrip(allocator, sock_path, creq) orelse return fail("editor close roundtrip");
-        defer allocator.free(cresp);
-        if (std.mem.indexOf(u8, cresp, "\"ok\":true") == null) return fail("editor close-pane not ok");
-        _ = c.usleep(500_000);
-        const after_editor = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse return fail("GUI stopped serving after editor close");
-        defer allocator.free(after_editor);
-        if (std.mem.indexOf(u8, after_editor, "\"ok\":true") == null) return fail("GUI unhealthy after editor close");
+    // As command OUTPUT: the echoed line and the result are two, a shell
+    // that has not run it yet shows at most the typed line.
+    const deadline = clock.nowMs() + patience.wait(10_000);
+    while (true) {
+        const text = roundtrip(allocator, sock, "{\"cmd\":\"get-text\",\"pane\":1}\n") orelse return "get-text roundtrip";
+        defer allocator.free(text);
+        if (countMarker(allocator, text, MARKER) >= 2) return null;
+        if (clock.nowMs() > deadline) return whyf("marker output never appeared in get-text: {s}", .{text[0..@min(text.len, 900)]});
+        _ = c.usleep(200_000);
     }
+}
 
-    // 6c-4. Declarative UI panels (src/ui/panel + ui/panelhost.zig):
-    // a document rendered into a real window, clicked on a real seat,
-    // and the interaction read back over the socket.
-    if (drive) |app| {
-        var gui_session_buf: [64]u8 = undefined;
-        const gui_session = std.fmt.bufPrintSentinel(&gui_session_buf, "s{d}-1", .{pid}, 0) catch return fail("GUI session name");
+/// How many tabs and panes there are.
+fn idCount(allocator: std.mem.Allocator, sock: [:0]const u8) ?usize {
+    const list = roundtrip(allocator, sock, "{\"cmd\":\"list\"}\n") orelse return null;
+    defer allocator.free(list);
+    return std.mem.count(u8, list, "\"id\":");
+}
 
-        if (mcpMuxPanelStage(allocator, app, mux_sock, gui_session, sock_path)) |why| return failMsg(why);
-        say("mux-native MCP: default isolated server rendered in its exact origin pane, returned a real click, and kept app/terminal resources private");
+/// Split pane 1 and name the pane that made.
+fn splitFirstPane(allocator: std.mem.Allocator, sock: [:0]const u8) ?u32 {
+    const ids = idCount(allocator, sock) orelse return null;
+    if (!told(allocator, sock, .{ .cmd = "split", .pane = 1, .direction = "h" })) return null;
+    if (!waitIdCount(allocator, sock, ids + 1, true, 10_000)) return null;
+    const list = roundtrip(allocator, sock, "{\"cmd\":\"list\"}\n") orelse return null;
+    defer allocator.free(list);
+    const pane = otherPaneInSelectedTab(list, 1);
+    return if (pane == 0) null else pane;
+}
 
-        // 6c-5. The same panels through a REAL `sketerm mcp` server —
-        // the path an assistant actually takes.
-        if (mcpPanelStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("mcp: ui_show rendered a panel, ui_wait_event returned a real click, ui_save read the live document back (another process's panel included), save/load/close/delete held");
+/// The tree model's deep split and collapse paths, under SKETERM_VERIFY_TREE.
+fn splitStage(allocator: std.mem.Allocator, sock: [:0]const u8) ?[]const u8 {
+    const pane = splitFirstPane(allocator, sock) orelse return "split did not add a pane to the selected tab";
+    const ids = idCount(allocator, sock) orelse return "list roundtrip";
+    if (!told(allocator, sock, .{ .cmd = "split", .pane = pane, .direction = "v" })) return "split2 not ok";
+    if (!waitIdCount(allocator, sock, ids + 1, true, 10_000)) return "split2 did not add a pane";
+    if (!told(allocator, sock, .{ .cmd = "close-pane", .pane = pane })) return "close-pane not ok";
+    if (!waitIdCount(allocator, sock, ids, true, 10_000)) return "close-pane wrong pane count";
+    return null;
+}
 
-        // 6c-7. The pane-face lifetime, with the fuse it needs: a panel
-        // put ON an existing pane, closed, and then the GUI kept
-        // running long enough for the face's widgets to be finalized.
-        if (panePanelLifetimeStage(allocator, app, sock_path)) |why| return failMsg(why);
-        say("panel face on a pane: shown and closed three times, and the GUI outlived every deferred widget destroy");
-    }
+/// Closing a split that wears a browser face must synchronously stop its
+/// filesystem mux watch and fence GTK's synchronous model callbacks before
+/// their child widgets are destroyed.
+fn browserSplitStage(allocator: std.mem.Allocator, sock: [:0]const u8) ?[]const u8 {
+    const ids = idCount(allocator, sock) orelse return "list roundtrip";
+    const pane = splitFirstPane(allocator, sock) orelse return "browser split did not add a pane to the selected tab";
+    if (!told(allocator, sock, .{ .cmd = "browser-here", .pane = pane, .data = "/" })) return "browser-here not ok";
+    if (!told(allocator, sock, .{ .cmd = "close-pane", .pane = pane })) return "browser close not ok";
+    // The face tears down asynchronously (mux watch stop, model callbacks,
+    // widget destroy).
+    if (!waitIdCount(allocator, sock, ids, true, 15_000)) return "browser split close did not remove its pane (or the GUI stopped serving)";
+    return null;
+}
 
-    if (drive) |app| {
-        if (have_wl) {
-            // 6c-10. Files' Quick Look, which now HOSTS the shared
-            // Viewer: Space in a real Files window opens a
-            // ViewerWindow on the focused entry, arrows step the
-            // listing batch, Space closes it again.
-            if (quickLookStage(allocator, app, rt, &wl_z)) |why| return failMsg(why);
-            say("quick look: Space in a Files window opened the shared viewer on the focused file, Right stepped to the next entry, Space closed it, and the browser stayed healthy");
+/// Whether `path` comes to hold exactly `want`.
+fn fileBecomes(allocator: std.mem.Allocator, path: [:0]const u8, want: []const u8) bool {
+    var tries: u32 = 0;
+    while (tries < 100 * PATIENCE) : (tries += 1) {
+        if (readFileAlloc(allocator, path)) |text| {
+            defer allocator.free(text);
+            if (std.mem.eql(u8, text, want)) return true;
         }
+        _ = c.usleep(100_000);
     }
+    return false;
+}
 
-    // 6d. Dead keys, composed by a real seat on a Belgian keymap, in
-    // the terminal AND in the editor. Its own session + GUI — see
-    // deadKeyStage for why neither can be shared with the stages above.
-    if (!platform.is_macos) {
-        if (deadKeyStage(allocator, rt, mux_sock)) |why| return failMsg(why);
-        say("dead keys composed on a Belgian seat: '^'+'e' -> 'e-circumflex' in both the terminal and the editor");
+/// An editor tab on a file that does not exist yet: text over IPC, saved
+/// through the daemon, rewritten from outside, and its search bar.
+fn editorFaceStage(allocator: std.mem.Allocator, app: ?*appdrive.App, sock: [:0]const u8, rt: [:0]const u8) ?[]const u8 {
+    var file_buf: [512]u8 = undefined;
+    const file = std.fmt.bufPrintSentinel(&file_buf, "{s}/e2e-editor.txt", .{rt}, 0) catch return "editor path";
+    const pane = newPane(allocator, sock, .{ .cmd = "new-editor-tab", .data = file }) orelse return "new-editor-tab gave no pane";
+    if (!waitEditorLoaded(allocator, sock, pane)) return "the editor tab of a new file never finished loading";
+    if (!told(allocator, sock, .{ .cmd = "send-text", .pane = pane, .data = "hello editor" })) return "editor send-text not ok";
+    if (!told(allocator, sock, .{ .cmd = "send-keys", .pane = pane, .data = "ctrl+s" })) return "editor ctrl+s not ok";
+    if (!fileBecomes(allocator, file, "hello editor")) return "editor save never produced the expected file content";
+
+    // Newline, the soft wrap toggle, and the document-edge jumps that go
+    // through the anchored scroll path.
+    if (!told(allocator, sock, .{ .cmd = "send-keys", .pane = pane, .data = "enter" })) return "editor enter not ok";
+    if (!told(allocator, sock, .{ .cmd = "send-text", .pane = pane, .data = "second line" })) return "editor second-line not ok";
+    for ([_][]const u8{ "alt+z", "ctrl+home", "ctrl+end", "ctrl+s" }) |chord| {
+        if (!told(allocator, sock, .{ .cmd = "send-keys", .pane = pane, .data = chord })) return whyf("editor {s} not ok", .{chord});
     }
+    if (!fileBecomes(allocator, file, "hello editor\nsecond line")) return "editor wrap/edge chord sequence did not round-trip through a save";
 
-    // 7. A stale SKETERM_PANE_ID (the GUI restarted since the pane's
-    // shell was spawned, so its baked-in id no longer matches a live
-    // pane) must NOT fail an attach with "no such pane" — the takeover
-    // falls back to the current pane. Using a bogus session name keeps
-    // this non-destructive: attachMux fails at the snapshot step (after
-    // the pane resolution we're testing), for a reason that ISN'T
-    // "no such pane".
-    const stale = roundtrip(allocator, sock_path, "{\"cmd\":\"attach-session\",\"pane\":99999,\"data\":\"no-such-sess-e2e\"}\n") orelse return fail("stale-pane roundtrip");
+    // A CLEAN buffer reloads itself, quietly. The rewrite is an ATOMIC one
+    // (temp + rename, so a NEW inode), the case an mtime-only check misses,
+    // and focusing the pane is what a user coming back to the editor does.
+    var new_buf: [600]u8 = undefined;
+    const new = std.fmt.bufPrintSentinel(&new_buf, "{s}/e2e-editor.new", .{rt}, 0) catch return "editor tmp path";
+    if (!writeFile(new, "changed on disk\n") or c.rename(new.ptr, file.ptr) != 0) return "editor external rewrite";
+    if (!told(allocator, sock, .{ .cmd = "focus", .pane = pane })) return "editor focus not ok";
+    if (!waitPaneText(allocator, sock, pane, "changed on disk", 10_000)) return "editor did not auto-reload a clean buffer after an external atomic rewrite";
+
+    // The GTK-widget chord (Ctrl+F) that no IPC command can reach, plus the
+    // proof that this face is on GTK's WAYLAND input-method path.
+    if (app) |seat| {
+        if (editorInputStage(allocator, seat)) |why| return why;
+        say("editor search bar opened by a real Ctrl+F, on the Wayland IM path");
+    }
+    if (!told(allocator, sock, .{ .cmd = "close-pane", .pane = pane })) return "editor close-pane not ok";
+    if (!waitPaneGone(allocator, sock, pane, 15_000)) return "GUI unhealthy after editor close";
+    return null;
+}
+
+/// What cannot be done is refused, and the GUI goes on serving: a crash
+/// takes every attached durable session's viewer with it.
+fn refusedStage(allocator: std.mem.Allocator, sock: [:0]const u8) ?[]const u8 {
+    // A stale SKETERM_PANE_ID (the GUI restarted since the pane's shell was
+    // spawned) falls back to the current pane. The session does not exist,
+    // so the attach fails after that, for a reason that is not the pane.
+    const stale = roundtrip(allocator, sock, "{\"cmd\":\"attach-session\",\"pane\":99999,\"data\":\"no-such-sess-e2e\"}\n") orelse return "stale-pane roundtrip";
     defer allocator.free(stale);
-    if (mcpHas(stale, "no such pane")) return fail("stale SKETERM_PANE_ID regressed to 'no such pane'");
+    if (mcpHas(stale, "no such pane")) return "stale SKETERM_PANE_ID regressed to 'no such pane'";
 
-    // 7b. An attach that cannot proceed must DEGRADE, never abort the
-    // process: a crash here takes every attached durable session's viewer
-    // with it. Sessions whose names carry a space or a colon ("Traffic
-    // Giant", "ST:AFU") travel through the JSON request and the daemon's
-    // lookup, so they must fail the same clean way; every shape is followed
-    // by a `list` that proves the GUI is still serving.
-    const attach_shapes = [_][]const u8{
+    // Names with a space or a colon travel through the JSON request and the
+    // daemon's lookup, so they must fail the same clean way.
+    for ([_][]const u8{
         "{\"cmd\":\"attach-session\",\"data\":\"no-such-sess-e2e\"}\n",
         "{\"cmd\":\"attach-session\",\"data\":\"no such sess e2e\"}\n",
         "{\"cmd\":\"attach-session\",\"data\":\"NO:SUCH:E2E\",\"session\":\"nope-e2e\"}\n",
         "{\"cmd\":\"attach-session\",\"data\":\"\"}\n",
         "{\"cmd\":\"attach-session\"}\n",
-    };
-    for (attach_shapes) |shape| {
-        const resp = roundtrip(allocator, sock_path, shape) orelse return fail("attach-failure roundtrip");
-        defer allocator.free(resp);
-        if (std.mem.indexOf(u8, resp, "\"ok\":false") == null)
-            return fail("a doomed attach did not report failure");
-        const still = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse
-            return fail("GUI stopped serving after a failed attach");
-        defer allocator.free(still);
-        if (std.mem.indexOf(u8, still, "\"ok\":true") == null)
-            return fail("GUI unhealthy after a failed attach");
+        "{\"cmd\":\"nope\"}\n",
+    }) |request| {
+        const reply = roundtrip(allocator, sock, request) orelse return whyf("no answer to {s}", .{request});
+        defer allocator.free(reply);
+        if (std.mem.indexOf(u8, reply, "\"ok\":false") == null) return whyf("{s} did not report failure: {s}", .{ request, reply[0..@min(reply.len, 400)] });
+        if (!told(allocator, sock, .{ .cmd = "list" })) return whyf("the GUI stopped serving after {s}", .{request});
     }
+    return null;
+}
 
-    // 8. unknown command must error.
-    const bad = roundtrip(allocator, sock_path, "{\"cmd\":\"nope\"}\n") orelse return fail("bad-cmd roundtrip");
-    defer allocator.free(bad);
-    if (!mcpHas(bad, "\"ok\":false")) return fail("unknown cmd not rejected");
-
-    // Leave one relayed panel tab mounted and a second target:tab setup in
-    // the deliberate worker delay. SIGTERM must synchronously sever the first
-    // entry, cancel the second job, and ignore its eventual handback without
-    // queueing page-detach work against a freed Window.
-    var teardown_requester: ?muxclient.Conn = null;
-    defer if (teardown_requester) |*requester| requester.deinit();
-    if (drive != null) {
-        var gui_session_buf: [64]u8 = undefined;
-        const gui_session = std.fmt.bufPrintSentinel(&gui_session_buf, "s{d}-1", .{pid}, 0) catch
-            return fail("teardown GUI session name");
-        var requester = muxclient.connectPanelRequester(allocator, mux_sock, gui_session, 10_000) catch
-            return fail("teardown panel requester attach");
-        const mounted = panelRelayCall(
-            allocator,
-            &requester,
-            0x5f01,
-            "{\"cmd\":\"panel-show\",\"name\":\"teardown-mounted\",\"target\":\"tab\"," ++
-                "\"document\":\"{\\\"root\\\":\\\"t\\\",\\\"components\\\":{\\\"t\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"mounted\\\"}}}\"}",
-        ) orelse return fail("teardown mounted panel did not reply");
+/// SIGTERM with one relayed panel tab mounted and a second target:tab setup
+/// in the deliberate worker delay: it must synchronously sever the first
+/// entry, cancel the second job, and ignore its eventual handback without
+/// queueing page-detach work against a freed Window.
+fn shutdownStage(allocator: std.mem.Allocator, app: ?*appdrive.App, sock: [:0]const u8, mux_sock: [:0]const u8, session: [:0]const u8, gui: c.pid_t) ?[]const u8 {
+    var requester: ?muxclient.Conn = null;
+    defer if (requester) |*it| it.deinit();
+    if (app != null) {
+        requester = muxclient.connectPanelRequester(allocator, mux_sock, session, 10_000) catch return "teardown panel requester attach";
+        const document = "\"document\":\"{\\\"root\\\":\\\"t\\\",\\\"components\\\":{\\\"t\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"up\\\"}}}\"}";
+        const mounted = panelRelayCall(allocator, &requester.?, 0x5f01, "{\"cmd\":\"panel-show\",\"name\":\"teardown-mounted\",\"target\":\"tab\"," ++ document) orelse
+            return "teardown mounted panel did not reply";
         defer allocator.free(mounted);
-        if (std.mem.indexOf(u8, mounted, "\"ok\":true") == null)
-            return fail("teardown mounted panel was rejected");
-        requester.sendPanelRequest(
-            0x5f02,
-            "{\"cmd\":\"panel-show\",\"name\":\"teardown-pending\",\"target\":\"tab\"," ++
-                "\"document\":\"{\\\"root\\\":\\\"t\\\",\\\"components\\\":{\\\"t\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"pending\\\"}}}\"}",
-        ) catch return fail("teardown pending panel send");
-        teardown_requester = requester;
+        if (std.mem.indexOf(u8, mounted, "\"ok\":true") == null) return "teardown mounted panel was rejected";
+        requester.?.sendPanelRequest(0x5f02, "{\"cmd\":\"panel-show\",\"name\":\"teardown-pending\",\"target\":\"tab\"," ++ document) catch return "teardown pending panel send";
         _ = c.usleep(100_000);
     }
-
-    // Shut down via SIGTERM (graceful path) and check socket cleanup.
-    _ = c.kill(pid, c.SIGTERM);
+    _ = c.kill(gui, c.SIGTERM);
     var status: c_int = 0;
-    _ = c.waitpid(pid, &status, 0);
-    const gui_ok = c.WIFEXITED(status) and c.WEXITSTATUS(status) == 0;
+    _ = c.waitpid(gui, &status, 0);
     child_pid = 0;
-    if (!gui_ok) return fail("GUI exited abnormally during final teardown");
-    if (c.access(sock_path.ptr, c.F_OK) == 0) return fail("socket not unlinked on shutdown");
+    if (!c.WIFEXITED(status) or c.WEXITSTATUS(status) != 0) return "GUI exited abnormally during final teardown";
+    if (c.access(sock.ptr, c.F_OK) == 0) return "socket not unlinked on shutdown";
     if (web_helper_pid > 0) {
-        var helper_wait: u32 = 0;
-        while (!pidGone(web_helper_pid) and helper_wait < 10_000) : (helper_wait += 50)
-            _ = c.usleep(50_000);
-        if (!pidGone(web_helper_pid)) return fail("browser helper outlived the GUI's graceful shutdown");
+        const deadline = clock.nowMs() + patience.wait(10_000);
+        while (!pidGone(web_helper_pid) and clock.nowMs() < deadline) _ = c.usleep(50_000);
+        if (!pidGone(web_helper_pid)) return "browser helper outlived the GUI's graceful shutdown";
         web_helper_pid = -1;
     }
+    return null;
+}
 
-    // Viewer, display session, daemon — by exact pid and by name.
-    teardown();
+/// A mapped wrapper whose content GSK rejects reproduced callback
+/// accumulation despite the old hidden-tab fix. Do not hide it.
+fn rejectOffloadedContent(rt: [:0]const u8) bool {
+    var dir_buf: [320:0]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}/gtk-4.0", .{rt}, 0) catch return false;
+    _ = c.mkdir(dir.ptr, 0o700);
+    var css_buf: [350:0]u8 = undefined;
+    const css = std.fmt.bufPrintSentinel(&css_buf, "{s}/gtk.css", .{dir}, 0) catch return false;
+    return writeFile(css, "graphicsoffload { opacity: 0.5; }\n");
+}
 
-    _ = c.fputs("smoke-e2e: PASS\n", platform.stdout());
-    return 0;
+/// The trace has to hold the surfaces' destruction, so the window is closed
+/// here and not left to `teardown`.
+fn offloadTraceStage(allocator: std.mem.Allocator, app: *appdrive.App, win: u32) ?[]const u8 {
+    _ = allocator;
+    app.closeWindow(win) catch return "offload final window close failed";
+    const deadline = clock.nowMs() + patience.wait(10_000);
+    var status: c_int = 0;
+    while (c.waitpid(child_pid, &status, c.WNOHANG) != child_pid) {
+        if (clock.nowMs() > deadline) return "offload GUI did not close cleanly";
+        _ = app.pumpOnce(20);
+    }
+    child_pid = 0;
+    if (status != 0) return "offload GUI exited abnormally";
+    if (c.system("python3 dist/test-offload-trace.py --self-test") != 0) return "offload trace parser self-tests failed";
+    if (c.system("python3 dist/test-offload-trace.py zig-out/smoke-e2e-offload-wayland.log") != 0) return "offload callback generation bound failed";
+    return null;
+}
+
+fn killImagesStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8, rt: [:0]const u8) ?[]const u8 {
+    defer keepMuxLog(rt);
+    return killSessionMenuStage(allocator, app, sock, .auto);
+}
+
+/// The full rig reaches the browser-action stage with the helper already
+/// warm (the tree-sidebar stage opened a web tab).
+fn warmBrowserStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8) ?[]const u8 {
+    if (!told(allocator, sock, .{ .cmd = "web-open", .target = "tab" })) return "could not warm the browser helper";
+    var tries: u32 = 0;
+    while (tries < 600) : (tries += 1) {
+        const list = roundtrip(allocator, sock, "{\"cmd\":\"web-list\"}\n") orelse continue;
+        defer allocator.free(list);
+        if (std.mem.indexOf(u8, list, "\"helper\":\"ready\"") != null) break;
+        pumpFor(app, 100);
+    } else return "the browser helper never became ready";
+    _ = app.waitIdle(300, 8_000);
+    return null;
+}
+
+/// The atlas stage on an editor tab of its own, and the GUI that outlives it.
+fn editorAtlasPaneStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8, rt: [:0]const u8) ?[]const u8 {
+    const pane = newPane(allocator, sock, .{ .cmd = "new-editor-tab" }) orelse return "editor atlas tab returned no pane";
+    if (!told(allocator, sock, .{ .cmd = "focus", .pane = pane })) return "editor atlas focus was refused";
+    _ = app.drainLive(1_000);
+    if (editorAtlasLifecycleStage(allocator, app, sock, rt, pane)) |why| return why;
+    if (!told(allocator, sock, .{ .cmd = "close-pane", .pane = pane })) return "editor atlas close was refused";
+    if (!waitPaneGone(allocator, sock, pane, 15_000)) return "editor atlas pane did not finish teardown";
+    if (!told(allocator, sock, .{ .cmd = "list" })) return "GUI became unhealthy during editor atlas teardown";
+    return null;
 }
 
 /// Occurrences of `marker` in a get-text reply, counted on a de-wrapped
@@ -2167,21 +1686,6 @@ fn toggleOutline(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32) 
     defer before.deinit(allocator);
     app.pressKey(null, "ctrl+shift+o") catch return false;
     return changedSince(app, win_id, &before, 15_000, 33, column);
-}
-
-/// The project layer on a local document, on one another host serves, and
-/// in the session the layout then recorded, restored by a second GUI.
-fn projectStages(
-    allocator: std.mem.Allocator,
-    maybe_app: ?*appdrive.App,
-    sock_path: [:0]const u8,
-    rt: []const u8,
-    wl: [*:0]const u8,
-) ?[]const u8 {
-    if (projectStage(allocator, maybe_app, sock_path, rt)) |why| return why;
-    say("project layer: git gutter painted, project search navigated, outline listed symbols");
-    if (remoteProjectStage(allocator, maybe_app, sock_path, rt)) |why| return why;
-    return restoreStage(allocator, maybe_app, rt, wl);
 }
 
 /// The project layer end to end against a REAL repository.
@@ -5917,24 +5421,6 @@ fn routeHostTypingStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: 
     return null;
 }
 
-/// The browser stages after the route stage, in the order the full rig
-/// and `SKETERM_SMOKE_E2E_WEB_PAGES_ONLY` both run them.
-fn webPagesStages(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8, rt: [:0]const u8) ?[]const u8 {
-    if (webUploadPickerStage(allocator, app, sock, rt, false)) |why| return why;
-    say("web upload: a page's file chooser opened the file picker and the pick reached the page");
-    if (webPrivateStage(allocator, app, sock, rt)) |why| return why;
-    say("private browsing: an incognito tab's page stayed out of the history journal that an ordinary tab's page reached");
-    if (webClosePageStage(allocator, app, sock)) |why| return why;
-    say("web_close: MCP closed one of a browser's two pages and kept the pane, then the last page took the pane");
-    if (webViaRouteStage(allocator, app, sock, rt)) |why| return why;
-    say("via: route: the tab's instance ran behind the loopback SOCKS5 bridge and its page arrived through the fake-SSH host");
-    if (webRemotePrintStage(allocator, app, sock, rt)) |why| return why;
-    say("remote print: Print to PDF on an on: tab staged the PDF on the remote host and delivered it to the local path picked");
-    if (webUploadPickerStage(allocator, app, sock, rt, true)) |why| return why;
-    say("remote web upload: a pick on this machine was delivered to the on: tab's helper, reached its page, and was removed with the view");
-    return null;
-}
-
 fn windowHeightOrWidth(app: *appdrive.App, id: u32, comptime which: enum { w, h }) i32 {
     for (app.windows.items) |w| if (w.id == id) return if (which == .w) w.w else w.h;
     return 0;
@@ -7906,7 +7392,7 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         .udp => "udp:kill-menu.invalid",
         .socket => std.fmt.bufPrint(&host_buf, "sock:{s}", .{mux_sock}) catch return "Kill Session: host format",
     };
-    const images = c.getenv("SKETERM_SMOKE_E2E_KILL_IMAGES") != null;
+    const images = isPart("KILL_IMAGES");
     var image_script_buf: [512:0]u8 = undefined;
     const image_script = std.fmt.bufPrintSentinel(&image_script_buf, "{s}/kill-images.sh", .{g_rt}, 0) catch return "Kill Session: image script path";
     if (images) {
@@ -10243,10 +9729,6 @@ fn stopWebGui() void {
     web2_pid = -1;
 }
 
-const WEB_SESSION_SAY = "web session: two browser windows closed one after the other came back with their tabs, without the private one, and a tab loaded when it was looked at";
-const WEB_LOGIN_SAY = "web login: Alt+Shift+U typed the login a KeePassXC had into the form of the page, and the one picked from its menu when there were two; Cut and Paste in the menu of a field did so";
-const WEB_KEYS_SAY = "web keys: reload, zoom, address, back, tabs, pages, windows and close worked from the page and the address bar, in `sketerm web` and in a terminal window";
-
 /// The browser's keys (`smoke/webkeys.zig`): in a window of its own, and
 /// on a web tab of the terminal window.
 fn webKeysStage(
@@ -10811,7 +10293,7 @@ fn filesMutationSelectStage(
     // Delta, throttled render, selection. Then F2 acts on the
     // selection alone — nothing has been clicked since.
     pumpRenameFor(app, 1_500);
-    if (c.getenv("SKETERM_SMOKE_E2E_FILES_ICONS") != null) {
+    if (isPart("FILES_ICONS")) {
         var update_buf: [600:0]u8 = undefined;
         const update = std.fmt.bufPrintSentinel(&update_buf, "{s}/ZZZUPDATE.txt", .{dir}, 0) catch return "icon update path";
         if (!writeFile(update, "unrelated listing update\n")) return "icon update write";
@@ -17681,7 +17163,7 @@ fn waitIdCount(allocator: std.mem.Allocator, sock_path: [:0]const u8, want: usiz
         const ok = std.mem.indexOf(u8, resp, "\"ok\":true") != null;
         allocator.free(resp);
         if (ok and (if (exact) n == want else n >= want)) return true;
-        if (waited >= ms) return false;
+        if (waited >= patience.wait(ms)) return false;
         _ = c.usleep(100_000);
         waited += 100;
     }
@@ -17733,7 +17215,7 @@ fn waitPaneGone(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u32
             std.mem.indexOf(u8, resp, "no such pane") != null;
         allocator.free(resp);
         if (gone) return true;
-        if (waited >= ms) return false;
+        if (waited >= patience.wait(ms)) return false;
         _ = c.usleep(100_000);
         waited += 100;
     }
@@ -18555,7 +18037,7 @@ fn configReloadStage(allocator: std.mem.Allocator, sock_path: [:0]const u8, rt: 
 
 /// The GUI's stderr in the focused workspace run, which passes
 /// `--debug-events`.
-const debug_events_log: [*:0]const u8 = "zig-out/smoke-e2e-debug-events.log";
+const debug_events_log: [:0]const u8 = "zig-out/smoke-e2e-debug-events.log";
 /// The GUI's stderr in the focused watch run.
 const WATCH_GUI_LOG: [:0]const u8 = "zig-out/smoke-e2e-watch-gui.log";
 
@@ -18672,7 +18154,7 @@ fn iconLogStage(allocator: std.mem.Allocator) ?[]const u8 {
 var icon_theme_lies = false;
 
 fn debugEventsLogStage(allocator: std.mem.Allocator) ?[]const u8 {
-    const log = readFileAlloc(allocator, std.mem.span(debug_events_log)) orelse
+    const log = readFileAlloc(allocator, debug_events_log) orelse
         return "--debug-events: the GUI's stderr log is missing";
     defer allocator.free(log);
     if (std.mem.indexOf(u8, log, "] print_run \"") == null)
@@ -19876,7 +19358,7 @@ const QUAKE_MARKER = "sketerm-e2e-quake-5150";
 
 /// Quake mode through its one user entry point, `sketerm --toggle`,
 /// against a GUI started with `quake_enabled = true`
-/// (SKETERM_SMOKE_E2E_QUAKE_ONLY). This display session has no
+/// (the part QUAKE). This display session has no
 /// zwlr_layer_shell_v1, so what runs here is the xdg-toplevel FALLBACK
 /// of `Window.applyQuakeGeometry`; the layer path needs a KWin or
 /// wlroots session and no rig on the box can exercise it.
@@ -20299,6 +19781,31 @@ fn parseNumAfter(text: []const u8, key: []const u8) ?u32 {
     return if (any) v else null;
 }
 
+/// Send `request`, a struct, as one line of JSON; whether the GUI did it.
+fn told(allocator: std.mem.Allocator, sock: [:0]const u8, request: anytype) bool {
+    const reply = answerTo(allocator, sock, request) orelse return false;
+    allocator.free(reply);
+    return true;
+}
+
+/// The same, for the reply of a request the GUI did. Caller frees.
+fn answerTo(allocator: std.mem.Allocator, sock: [:0]const u8, request: anytype) ?[]u8 {
+    const line = std.fmt.allocPrint(allocator, "{f}\n", .{std.json.fmt(request, .{ .emit_null_optional_fields = false })}) catch return null;
+    defer allocator.free(line);
+    const reply = roundtrip(allocator, sock, line) orelse return null;
+    if (std.mem.indexOf(u8, reply, "\"ok\":true") != null) return reply;
+    say(whyf("the GUI refused {s}: {s}", .{ std.mem.trimEnd(u8, line, "\n"), reply[0..@min(reply.len, 500)] }));
+    allocator.free(reply);
+    return null;
+}
+
+/// Send a request that makes a pane. @return its id.
+fn newPane(allocator: std.mem.Allocator, sock: [:0]const u8, request: anytype) ?u32 {
+    const reply = answerTo(allocator, sock, request) orelse return null;
+    defer allocator.free(reply);
+    return parseNumAfter(reply, "\"pane\":");
+}
+
 /// One connect -> one request line -> one response line. Caller frees,
 /// and the display-session viewer is pumped first.
 fn roundtrip(allocator: std.mem.Allocator, sock_path: [:0]const u8, line: []const u8) ?[]u8 {
@@ -20518,21 +20025,6 @@ fn ocrContains(hay: []const u8, needle: []const u8) bool {
 /// The private a11y bus of a run that drives the AI popovers; null in
 /// every other run (the GUI then keeps GTK_A11Y=none).
 var a11y_hub: ?A11yHub = null;
-
-/// Whether this run includes the assistant stages: a focused watch run,
-/// or the full run (no `SKETERM_SMOKE_E2E_*_ONLY` selector at all).
-fn popoverA11yRun() bool {
-    for ([_][*:0]const u8{ "SKETERM_SMOKE_E2E_WATCH_ONLY", "SKETERM_SMOKE_E2E_WEB_WATCH_ONLY", "SKETERM_SMOKE_E2E_NAMED_WEB_ONLY", "SKETERM_SMOKE_E2E_REMOTE_WEB_WATCH_ONLY", "SKETERM_SMOKE_E2E_BADGE_ONLY" }) |key| {
-        if (c.getenv(key) != null) return true;
-    }
-    var i: usize = 0;
-    while (std.c.environ[i]) |entry| : (i += 1) {
-        const kv = std.mem.span(entry);
-        const key = kv[0 .. std.mem.indexOfScalar(u8, kv, '=') orelse kv.len];
-        if (std.mem.startsWith(u8, key, "SKETERM_SMOKE_E2E_") and std.mem.endsWith(u8, key, "_ONLY")) return false;
-    }
-    return true;
-}
 
 /// One dump of the GUI's accessibility tree (caller frees).
 fn a11yDump(allocator: std.mem.Allocator, app: *appdrive.App) ?[]u8 {
