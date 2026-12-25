@@ -3515,6 +3515,12 @@ pub const EditorView = struct {
         return @floatFromInt(w * scale);
     }
 
+    /// Room for text beside the gutter. Not from `pass.text_origin_x`: that is
+    /// the last frame's, and holds the scroll position of that frame.
+    fn textWidthPx(self: *EditorView, tab: *ETab, view_w: f32) f32 {
+        return @max(50.0, view_w - self.gutterWidthOf(tab) - editor_pass.MARGIN_X);
+    }
+
     fn viewportRows(self: *EditorView) usize {
         const line_h = self.lineHeight();
         const vh = self.viewportHeightPx();
@@ -3725,7 +3731,7 @@ pub const EditorView = struct {
             if (lowest.before(.{ .line = tab.anchor.line, .row = tab.anchor.row }))
                 tab.anchor = .{ .line = lowest.line, .row = lowest.row };
         }
-        const max_x = @max(0.0, tab.max_width - @max(50.0, self.viewportWidthPx() - self.pass.text_origin_x));
+        const max_x = @max(0.0, tab.max_width - self.textWidthPx(tab, self.viewportWidthPx()));
         tab.scroll_x = std.math.clamp(tab.scroll_x, 0, if (tab.wrap) 0 else max_x);
     }
 
@@ -3811,7 +3817,7 @@ pub const EditorView = struct {
         }
         // Horizontal (wrap off only — wrapped text never overflows).
         if (!tab.wrap) {
-            const text_w = @max(50.0, self.viewportWidthPx() - self.pass.text_origin_x - tab.scroll_x);
+            const text_w = self.textWidthPx(tab, self.viewportWidthPx());
             if (cv.x < tab.scroll_x) tab.scroll_x = @max(0, cv.x - 24);
             if (cv.x > tab.scroll_x + text_w - 8) tab.scroll_x = cv.x - text_w + 24;
             tab.max_width = @max(tab.max_width, cv.x + 40);
@@ -3867,7 +3873,7 @@ pub const EditorView = struct {
         const page: f64 = @max(1.0, @as(f64, view_h / line_h));
         const value: f64 = @floatFromInt(viewport_mod.anchorRow(&tab.rows, tab.anchor));
         // Horizontal: only meaningful with wrap off.
-        const text_w: f64 = @max(1.0, view_w - self.pass.text_origin_x - tab.scroll_x);
+        const text_w: f64 = self.textWidthPx(tab, view_w);
         const hupper: f64 = @max(@as(f64, tab.max_width + 40), text_w);
         const geom: ScrollGeom = .{
             .v_value = value,
