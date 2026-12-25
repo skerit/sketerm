@@ -1012,9 +1012,9 @@ test "a title a shell sets is no name, one a person gave is" {
     try t.expectEqualStrings("", shell.about);
     const given = describe(.{ .title = "\u{2301} Sketerm @ archdev", .session = "s1-1", .doing = "", .program = "", .cwd = "/" }, &names);
     try t.expectEqualStrings("Sketerm", given.name);
-    const elsewhere = describe(.{ .title = "TCG @ Gobelijn", .session = "s1-1", .doing = "Deck editor", .program = "claude", .cwd = "/" }, &names);
-    try t.expectEqualStrings("TCG @ Gobelijn", elsewhere.name);
-    try t.expectEqualStrings("Deck editor", elsewhere.about);
+    const elsewhere = describe(.{ .title = "Chess @ Attic", .session = "s1-1", .doing = "Openings", .program = "claude", .cwd = "/" }, &names);
+    try t.expectEqualStrings("Chess @ Attic", elsewhere.name);
+    try t.expectEqualStrings("Openings", elsewhere.about);
     const own = describe(.{ .title = "", .session = "Orcono", .doing = "~/x", .program = "fish", .cwd = "" }, &names);
     try t.expectEqualStrings("Orcono", own.name);
     const nothing = describe(.{ .title = "", .session = "s1-1", .doing = "", .program = "", .cwd = "" }, &names);
