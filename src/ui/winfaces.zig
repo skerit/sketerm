@@ -165,6 +165,7 @@ pub fn newIncognitoWebTab(self: *Window) !void {
     const webface = @import("webface.zig");
     const id = webface.createIncognito(self.allocator);
     if (id == 0) return error.ContainerCreateFailed;
+    errdefer webface.containerPageGone(self.allocator, id);
     try newWebTabIn(self, null, id, null);
 }
 

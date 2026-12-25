@@ -53,6 +53,10 @@ pub const Container = struct {
     jar: []u8,
     color: [3]u8,
     ephemeral: bool,
+    /// Made for one incognito tab (`createIncognito`), so it goes with the
+    /// last page in it (`pageGone`). A container that was asked for by name
+    /// stays: somebody holds its id.
+    throwaway: bool = false,
     /// The DEFAULT route of tabs opened in this container (a tab may
     /// override it through `WebFace.setRoute`). A route is realized as
     /// a whole helper instance (`clientForRoute`), never as a proxy on
@@ -250,9 +254,28 @@ pub fn destroyContainer(gpa: std.mem.Allocator, id: u32) bool {
     return false;
 }
 
-/// One-shot incognito preset: a throwaway ephemeral container.
+/// One-shot incognito preset: a throwaway ephemeral container. Whoever
+/// fails to open a page in it says so with `pageGone`.
 pub fn createIncognito(gpa: std.mem.Allocator) u32 {
-    return createContainer(gpa, "Incognito", true, .{});
+    const id = createContainer(gpa, "Incognito", true, .{});
+    if (findContainer(id)) |ctn| ctn.throwaway = true;
+    return id;
+}
+
+/// A page of container `id` closed. The last one takes an incognito
+/// container with it, which is what makes the helpers drop its cookies and
+/// cache. Links and popups keep the container of the page they came from,
+/// so it can hold several.
+pub fn pageGone(gpa: std.mem.Allocator, id: u32) void {
+    const ctn = findContainer(id) orelse return;
+    if (!ctn.throwaway or hasPage(client(), id)) return;
+    for (host_mod.g_aux_clients.items) |cl| if (hasPage(cl, id)) return;
+    _ = destroyContainer(gpa, id);
+}
+
+fn hasPage(cl: *const Client, container: u32) bool {
+    for (cl.faces.items) |face| if (face.container == container) return true;
+    return false;
 }
 
 /// `webface.releaseAtExit` for the lists kept here. No helper is told: a
@@ -529,6 +552,46 @@ test "a container with an invalid route is refused, not registered direct" {
         .route = .{ .kind = .tor },
     }));
     try t.expectEqual(before, g_containers.items.len);
+}
+
+test "an incognito container goes with the last page in it" {
+    const t = std.testing;
+    const saved = .{ host_mod.g_client, g_containers };
+    host_mod.g_client = .{};
+    g_containers = .empty;
+    defer {
+        host_mod.g_client.releaseAtExit();
+        releaseAtExit(t.allocator);
+        host_mod.g_client = saved[0];
+        g_containers = saved[1];
+    }
+    const cl = client();
+    cl.prepare(t.allocator);
+    const incognito = createIncognito(t.allocator);
+    const named = createContainer(t.allocator, "mine", true, .{});
+    var page: WebFace = undefined;
+    var link: WebFace = undefined;
+    var other: WebFace = undefined;
+    page.container = incognito;
+    link.container = incognito;
+    other.container = named;
+    for ([_]*WebFace{ &page, &link, &other }) |face| cl.register(face);
+
+    cl.unregister(&page);
+    pageGone(t.allocator, incognito);
+    try t.expect(findContainer(incognito) != null);
+    cl.unregister(&link);
+    pageGone(t.allocator, incognito);
+    try t.expect(findContainer(incognito) == null);
+    // Asked for by name, so its id is still somebody's.
+    cl.unregister(&other);
+    pageGone(t.allocator, named);
+    try t.expect(findContainer(named) != null);
+    // A tab that never got its page.
+    const unused = createIncognito(t.allocator);
+    try t.expect(unused != incognito);
+    pageGone(t.allocator, unused);
+    try t.expect(findContainer(unused) == null);
 }
 
 test "a container's route is the default for its tabs and resolves Tor from config" {

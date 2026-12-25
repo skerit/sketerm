@@ -932,6 +932,7 @@ pub const renameContainer = wf_ctn.renameContainer;
 pub const recolorContainer = wf_ctn.recolorContainer;
 pub const destroyContainer = wf_ctn.destroyContainer;
 pub const createIncognito = wf_ctn.createIncognito;
+pub const containerPageGone = wf_ctn.pageGone;
 pub const publishContexts = wf_ctn.publishContexts;
 const windowFocused = wf_ctn.windowFocused;
 pub const setFilterSubscriptions = wf_ctn.setFilterSubscriptions;
@@ -1999,6 +2000,7 @@ pub const WebFace = struct {
         // keeps the assistant's view.
         if (self.view_live) cl.post(proto.ViewDestroy{ .view = self.view });
         cl.unregister(self);
+        wf_ctn.pageGone(self.allocator, self.container);
         if (self.watch) |w| {
             self.watch = null;
             webwatch.Watch.onFaceGone(@ptrCast(@alignCast(w)), self);
