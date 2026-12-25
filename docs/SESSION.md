@@ -24627,3 +24627,10 @@ is `zig fmt`-clean under 0.16.
 - Back and Forward work in a tab that was reopened (Ctrl+Shift+T), came back with the last session,
   or whose page was freed to save memory. The engine cannot be given a history, so the helper keeps
   one beside it (`cefhost/pasthost.zig`, capability `nav-history`), and the session file has it.
+
+## 2026-12-25: pages go to a printer
+
+- Ctrl+P prints a web page through the desktop's print dialog (`webface/printer.zig`): printer and
+  paper first, then the engine lays the page out for that paper (`PrintPdf.sheet_w`, `sheet_h`).
+  Print to PDF stays, in Tools and the page's own menu. Rigs have the printer that is a file, and
+  no other.

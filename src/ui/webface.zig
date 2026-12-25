@@ -235,6 +235,7 @@ const wf_fedcm = @import("webface/fedcm.zig");
 const wf_hung = @import("webface/hung.zig");
 const wf_save = @import("webface/savelogin.zig");
 const wf_past = @import("webface/past.zig");
+const wf_printer = @import("webface/printer.zig");
 const navhistory = @import("../web/navhistory.zig");
 const wf_cmds = @import("webface/commands.zig");
 const wf_menus = @import("webface/menus.zig");
@@ -2043,6 +2044,7 @@ pub const WebFace = struct {
         self.perm_queue.deinit(self.allocator);
         self.deinitFedcm();
         self.dropSave();
+        wf_printer.viewGone(self);
         self.past.deinit();
         for (self.site_settings.items) |s| self.allocator.free(s.origin);
         self.site_settings.deinit(self.allocator);
@@ -3820,6 +3822,8 @@ pub const WebFace = struct {
     pub const canPrintPdf = wf_print.canPrintPdf;
     pub const printRefusal = wf_print.printRefusal;
     pub const printToPdf = wf_print.printToPdf;
+    pub const printPage = wf_printer.printPage;
+    pub const canPrint = wf_printer.canPrint;
     pub const suggestedPdfName = wf_print.suggestedPdfName;
     pub const onPrintDone = wf_print.onPrintDone;
     pub const deliverStagedPdf = wf_print.deliverStagedPdf;

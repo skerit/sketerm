@@ -146,7 +146,7 @@ pub fn onContextMenu(self: *WebFace, ev: proto.EvContextMenu) void {
 const CONTEXT = [_][]const cmds.Command{
     &.{ .reader, .copy_address, .bookmark, .allow_popups },
     &.{ .history, .bookmarks, .userscripts, .filter_lists, .site_style },
-    &.{ .print, .fill_password },
+    &.{ .print, .print_pdf, .fill_password },
     &.{ .new_incognito_tab, .extensions },
 };
 

@@ -12,6 +12,7 @@ const platform = @import("../../util/platform.zig");
 const scmrights = @import("../../util/scmrights.zig");
 const proto = @import("../../web/protocol.zig");
 const webfull = @import("../webfull.zig");
+const printer = @import("printer.zig");
 const socksbridge = @import("../../ipc/socksbridge.zig");
 const webext = @import("../webext.zig");
 const webremote = @import("../webremote.zig");
@@ -387,6 +388,7 @@ pub const Client = struct {
         self.state = .unavailable;
         self.reason = reason;
         self.reason_retryable = retryable;
+        printer.engineLost(self);
         for (self.faces.items) |f| f.onHelperUnavailable(reason, retryable);
         if (self.observer) webwatch.onClientLost(self);
     }
@@ -1312,6 +1314,7 @@ pub const Client = struct {
             },
             .ev_print_pdf_done => {
                 const ev = proto.decode(proto.EvPrintPdfDone, frame.payload) catch return;
+                if (printer.onPdf(ev)) return;
                 if (self.findFace(ev.view)) |face| face.onPrintDone(ev);
             },
             .ev_download_offer => {

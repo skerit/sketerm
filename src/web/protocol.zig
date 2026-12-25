@@ -4707,6 +4707,10 @@ pub const PrintPdf = struct {
     /// An older helper ignores the byte and writes `path` itself, which
     /// is why a client sends it only when the capability is advertised.
     stage: u8 = 0,
+    /// The sheet in tenths of a millimetre, in place of `paper`; 0 = none. An
+    /// older helper uses `paper`, and a printer scales what comes out.
+    sheet_w: u16 = 0,
+    sheet_h: u16 = 0,
 };
 
 /// `PrintPdf.flags` bits.

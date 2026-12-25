@@ -203,6 +203,9 @@ pub const Action = enum {
     /// Save the focused web pane's page as a PDF, through a save
     /// dialog; the browser helper writes the file.
     web_print_pdf,
+    /// Print the focused web pane's page on paper, through the desktop's
+    /// print dialog (src/ui/webface/printer.zig).
+    web_print,
     /// Type the login that KeePassXC or the keyring has for the focused
     /// web page into its form, or the one-time code
     /// (src/ui/webface/password.zig). Nothing fills on its own.

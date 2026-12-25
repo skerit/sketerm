@@ -2989,6 +2989,10 @@ pub const Host = struct {
             settings.paper_width = sheet.w;
             settings.paper_height = sheet.h;
         }
+        if (req.sheet_w != 0 and req.sheet_h != 0) {
+            settings.paper_width = @as(f64, @floatFromInt(req.sheet_w)) / 254;
+            settings.paper_height = @as(f64, @floatFromInt(req.sheet_h)) / 254;
+        }
         if (req.flags & proto.print_flag_css_page_size != 0) settings.prefer_css_page_size = 1;
         if (req.flags & proto.print_flag_no_margins != 0) settings.margin_type = cef.PDF_PRINT_MARGIN_NONE;
         var path = std.mem.zeroes(cef.cef_string_t);

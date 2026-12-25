@@ -1315,6 +1315,7 @@ fn paneRoute(action: input.Action) PaneRoute {
         .web_reader,
         .web_devtools,
         .web_print_pdf,
+        .web_print,
         .web_fill_password,
         .web_site_info,
         .web_route_menu,

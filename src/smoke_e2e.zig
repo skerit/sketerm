@@ -532,16 +532,16 @@ const SUITE = rigparts.Suite{
     .env = "SKETERM_SMOKE_E2E",
     .mark = "smoke-e2e: FAIL: ",
     .parts = &.{
-        "BASE",            "SIDEBAR_DRAG",       "WATCH",         "PROJECT",       "OFFLOAD",
-        "FILES_SELECTION", "KILL_SESSION",       "THEME",         "PANEL",         "FILES_COMPARE",
-        "FILES_FEATURES",  "FILES_BUGS",         "FILES_SELECT",  "WEB_PAGES",     "WEB_ROUTE",
-        "FILES_TRANSFERS", "FILES_BYPASS",       "WORKSPACE",     "CAST",          "VIEWER",
-        "FILES_RECONNECT", "EDITOR_LANG",        "EDITOR_OPS",    "FILES_REUSE",   "WEB_KEYS",
-        "WEB_SESSION",     "WEB_LOGIN",          "WEB_ACTION",    "WEB_HUNG",      "WEB_POPUP",
-        "WEB_FEDCM",       "TWO_GUIS",           "REMOTE_ATTACH", "INLINE_RENAME", "MOTION",
-        "WEB_MANAGERS",    "WEB",                "VIEWER_REUSE",  "NAMED_WEB",     "QUAKE",
-        "EDITOR_ATLAS",    "FILES_REMOTE_TRASH", "ICONS",         "BORDER",        "WEB_SCREEN",
-        "WINDOW_TITLE",
+        "BASE",            "SIDEBAR_DRAG", "WATCH",              "PROJECT",       "OFFLOAD",
+        "FILES_SELECTION", "KILL_SESSION", "THEME",              "PANEL",         "FILES_COMPARE",
+        "FILES_FEATURES",  "FILES_BUGS",   "FILES_SELECT",       "WEB_PAGES",     "WEB_ROUTE",
+        "FILES_TRANSFERS", "FILES_BYPASS", "WORKSPACE",          "CAST",          "VIEWER",
+        "FILES_RECONNECT", "EDITOR_LANG",  "EDITOR_OPS",         "FILES_REUSE",   "WEB_KEYS",
+        "WEB_SESSION",     "WEB_LOGIN",    "WEB_ACTION",         "WEB_HUNG",      "WEB_PRINT",
+        "WEB_POPUP",       "WEB_FEDCM",    "TWO_GUIS",           "REMOTE_ATTACH", "INLINE_RENAME",
+        "MOTION",          "WEB_MANAGERS", "WEB",                "VIEWER_REUSE",  "NAMED_WEB",
+        "QUAKE",           "EDITOR_ATLAS", "FILES_REMOTE_TRASH", "ICONS",         "BORDER",
+        "WEB_SCREEN",      "WINDOW_TITLE",
     },
 };
 
@@ -610,7 +610,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var ud_path_buf: [300:0]u8 = undefined;
         const ud_path = std.fmt.bufPrintSentinel(&ud_path_buf, "{s}/user-dirs.dirs", .{rt}, 0) catch return fail("user-dirs path");
         var ud_buf: [400]u8 = undefined;
-        const ud = std.fmt.bufPrint(&ud_buf, "XDG_DOWNLOAD_DIR=\"{s}\"\n", .{dl}) catch return fail("user-dirs body");
+        // GTK's "Print to File" writes into Documents, and no rig reaches a
+        // real printer.
+        _ = c.setenv("CUPS_SERVER", "localhost:1", 1);
+        _ = c.setenv("LC_PAPER", "C.UTF-8", 1);
+        const ud = std.fmt.bufPrint(&ud_buf, "XDG_DOWNLOAD_DIR=\"{s}\"\nXDG_DOCUMENTS_DIR=\"{s}\"\n", .{ dl, dl }) catch return fail("user-dirs body");
         if (!writeFile(ud_path, ud)) return fail("could not write the rig's user-dirs.dirs");
     }
     if (c.getenv("SKETERM_SMOKE_E2E_KILL_IMAGES") != null)
@@ -1392,6 +1396,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const app = drive orelse return fail("focused Download File smoke has no display driver");
         if (remoteDownloadStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
         say("Download File: focused picker-over-the-pane's-session and download stage passed");
+        teardown();
+        return 0;
+    }
+    if (c.getenv("SKETERM_SMOKE_E2E_WEB_PRINT_ONLY") != null) {
+        const app = drive orelse return fail("the print stage has no display driver");
+        if (!have_web_action) return fail("the print stage needs sketerm-webengine (zig build web)");
+        if (webPrintStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
+        say("web print: the desktop's dialog came up, and the page went where it prints to");
         teardown();
         return 0;
     }
@@ -7186,6 +7198,59 @@ fn waitOcrWord(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, ne
 /// blocker eats a gestureless open).
 const e2e_hung_page = "<!doctype html><title>e2e-hung</title><body style='margin:0;background:#ff00ff'>" ++
     "<script>onclick=()=>{for(;;);}</script></body>";
+
+/// Print a page through the desktop's dialog. The rig has no printer but the
+/// one that is a file: `gtk-print-backends` keeps the real ones out.
+fn webPrintStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8, rt: [:0]const u8) ?[]const u8 {
+    var doc = HttpDoc{ .body = "<title>e2e-print</title><body style='margin:0;background:magenta'>paper</body>" };
+    if (!doc.start()) return "the printed page's server did not start";
+    defer doc.stop();
+    var req_buf: [256]u8 = undefined;
+    const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"web-open\",\"target\":\"tab\",\"data\":\"http://127.0.0.1:{d}/\"}}\n", .{doc.lis.port}) catch return "web-open request";
+    const opened = roundtrip(allocator, sock, req) orelse return "opening the page to print failed";
+    defer allocator.free(opened);
+    const pane = parseNumAfter(opened, "\"pane\":") orelse return "the page to print has no pane";
+    if (!waitWebPaneTitled(allocator, sock, app, pane, "e2e-print", 30_000)) return "the page to print never loaded";
+    if (waitPageColor(app, mainWin(app).id, .magenta, 20_000) == null) return "the page to print is not there";
+    var known_buf: [16]u32 = undefined;
+    const known = known_buf[0..knownToplevels(app, &known_buf)];
+    var out_buf: [320:0]u8 = undefined;
+    const out = std.fmt.bufPrintSentinel(&out_buf, "{s}/dl/e2e-print.pdf", .{rt}, 0) catch return "printed path";
+    // The printer chosen the first time is the one the second dialog has.
+    for ([_]bool{ true, false }) |choose| {
+        _ = c.unlink(out.ptr);
+        if (roundtrip(allocator, sock, "{\"cmd\":\"action\",\"data\":\"web_print\"}\n")) |r| allocator.free(r) else return "the print action failed";
+        const dialog = waitNewToplevel(app, known, 15_000) orelse return "Print opened no dialog";
+        const file = waitOcrWordCenter(allocator, app, dialog, "File", 15_000) orelse {
+            shotTo(allocator, app, dialog, "zig-out/smoke-e2e-web-print.png");
+            return "the print dialog offers no Print to File (zig-out/smoke-e2e-web-print.png)";
+        };
+        if (choose) app.clickEx(dialog, file.x, file.y, 1, 100, 1) catch return "clicking Print to File failed";
+        pumpFor(app, 700);
+        shotTo(allocator, app, dialog, "zig-out/smoke-e2e-web-print.png");
+        // Its Print button is at the right end of the title bar.
+        const width = for (app.windows.items) |w| {
+            if (w.id == dialog) break @as(f64, @floatFromInt(w.w));
+        } else return "the print dialog is gone";
+        app.clickEx(dialog, width - 65, 35, 1, 100, 1) catch return "clicking Print failed";
+        const by = clock.nowMs() + patience.wait(15_000);
+        while (true) : (pumpFor(app, 250)) {
+            if (readFileAlloc(allocator, out)) |body| {
+                defer allocator.free(body);
+                if (std.mem.startsWith(u8, body, "%PDF") and std.mem.indexOf(u8, body, "%%EOF") != null) {
+                    // The locale's paper, A4 here, where the engine's own is Letter.
+                    if (std.mem.indexOf(u8, body, "/MediaBox [0 0 59") != null) break;
+                    return "the page was not laid out for the paper of the dialog";
+                }
+            }
+            if (clock.nowMs() < by) continue;
+            shotTo(allocator, app, dialog, "zig-out/smoke-e2e-web-print-late.png");
+            return "the page did not arrive where the dialog prints to (zig-out/smoke-e2e-web-print.png)";
+        }
+        if (!waitToplevelGone(app, dialog, 10_000)) return "the print dialog stayed open";
+    }
+    return null;
+}
 
 fn webHungStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8) ?[]const u8 {
     var doc = HttpDoc{ .body = e2e_hung_page };
@@ -18480,7 +18545,7 @@ fn lyingIconTheme(rt: [:0]const u8) !c_int {
         \\printf '[Icon Theme]\nName=Liar\nInherits=Adwaita,hicolor\nDirectories=apps/16\n[apps/16]\nSize=16\nType=Scalable\nMinSize=8\nMaxSize=512\n' > icons/Liar/index.theme
         \\for n in {s} {s} {s}; do echo '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>' > icons/Liar/apps/16/$n.svg; done
         \\gtk4-update-icon-cache -q -f icons/Liar; rm icons/Liar/apps/16/*.svg
-        \\printf '[Settings]\ngtk-icon-theme-name=Liar\n' > gtk-4.0/settings.ini
+        \\printf '[Settings]\ngtk-icon-theme-name=Liar\ngtk-print-backends=file\n' > gtk-4.0/settings.ini
         \\printf "[org/gnome/desktop/interface]\nicon-theme='Liar'\n" > glib-2.0/settings/keyfile
     , .{ rt, LYING_ICONS[0], LYING_ICONS[1], LYING_ICONS[2] }, 0);
     const status = c.system(cmd.ptr);

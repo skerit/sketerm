@@ -455,6 +455,12 @@ a bookmark ("git" becomes "github.com/"); type on, or press Backspace, to
 be rid of it. Preferences > Browser > Import from Firefox copies its
 bookmarks and visited pages, so that it knows them from the start.
 
+**Print** (`Ctrl+P`, or the page's menu) asks for the printer and the paper
+in the desktop's own dialog, and the page is laid out for that paper; the
+dialog's "Print to File" is a PDF. **Print to PDF** (right-click the page, or
+the menu's Tools) asks for a file name only.
+A page that runs on another computer (`on:<host>`) can only do the second.
+
 **Fill Password** (`Alt+Shift+U`, or the page's menu) types the login that
 a running KeePassXC has for the site into its form. In KeePassXC, turn on
 Settings > Browser Integration; it asks once for a name for this browser,
@@ -721,7 +727,7 @@ mux_rename mux_kill files_browse_here files_open_app show_scrollback
 new_durable_tab new_browser_tab new_browser_split new_web_tab
 new_web_split new_incognito_web_tab new_tor_web_tab web_route_menu
 web_route_direct web_route_tor web_hints web_reader
-web_discard_background web_devtools web_print_pdf web_fill_password
+web_discard_background web_devtools web_print web_print_pdf web_fill_password
 web_site_info web_history web_bookmarks web_extensions web_userscripts
 web_filter_lists motion_trainer close_pane toggle_browser_face
 new_editor_tab new_editor_split toggle_editor_face toggle_web_face

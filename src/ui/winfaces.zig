@@ -270,7 +270,7 @@ pub fn discardBackgroundWebTabs(self: *Window) void {
 /// A palette verb that only means something on a pane wearing the
 /// WEB face. A pane without one is told so, rather than left
 /// wondering why the action did nothing.
-pub fn webFaceAction(self: *Window, what: enum { devtools, print_pdf, fill_password, site_info, route_menu, route_direct, route_tor }) void {
+pub fn webFaceAction(self: *Window, what: enum { devtools, print, print_pdf, fill_password, site_info, route_menu, route_direct, route_tor }) void {
     const pane = self.focusedPane() orelse return;
     const face = @import("webface.zig").WebFace.fromPane(pane) orelse {
         showToast(self, "This pane has no web page. Use New Web Tab.");
@@ -278,6 +278,7 @@ pub fn webFaceAction(self: *Window, what: enum { devtools, print_pdf, fill_passw
     };
     switch (what) {
         .devtools => face.openDevTools(),
+        .print => face.printPage(),
         .print_pdf => face.printToPdf(),
         .fill_password => face.fillPassword(),
         .site_info => face.showSiteInfo(),

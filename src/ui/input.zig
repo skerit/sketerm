@@ -515,6 +515,7 @@ pub fn actionLabel(a: Action) []const u8 {
         .web_discard_background => "Discard background web tabs (free their memory)",
         .web_devtools => "Open DevTools for this web pane (in a window of its own)",
         .web_print_pdf => "Print this web page to a PDF file",
+        .web_print => "Print this web page",
         .web_fill_password => "Fill in the login KeePassXC or the keyring has for this web page",
         .web_site_info => "Site information, permissions and stored data for this web page",
         .web_history => "Browsing history (search, open, forget pages)",
