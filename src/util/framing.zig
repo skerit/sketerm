@@ -128,7 +128,7 @@ test "framing: append produces the documented header bytes" {
     try t.expectEqualSlices(u8, &.{ 0x04, 0x00, 0x00, 0x00, 0x07, 'a', 'b', 'c' }, out.items);
 }
 
-test "framing: round-trips through peel" {
+test "framing: peel takes one whole unit after the other, and nothing of a cut one" {
     const t = std.testing;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(t.allocator);
@@ -137,6 +137,9 @@ test "framing: round-trips through peel" {
     try TestFraming.append(&out, t.allocator, .world, "");
     try TestFraming.append(&out, t.allocator, @enumFromInt(200), "two");
 
+    for (0..8) |n| {
+        try t.expectEqual(@as(?TestFraming.Peeled, null), try TestFraming.peel(out.items[0..n]));
+    }
     const a = (try TestFraming.peel(out.items)).?;
     try t.expectEqual(TestTag.hello, a.tag);
     try t.expectEqualStrings("one", a.payload);
@@ -174,39 +177,6 @@ test "framing: over-bound length is TooLong, not incomplete" {
     // Exactly at the bound is legal (just incomplete here).
     std.mem.writeInt(u32, bytes[0..4], 64, .little);
     try t.expectEqual(@as(?TestFraming.Peeled, null), try TestFraming.peel(&bytes));
-}
-
-test "framing: incomplete buffers return null at every prefix length" {
-    const t = std.testing;
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(t.allocator);
-    try TestFraming.append(&out, t.allocator, .hello, "payload");
-
-    var n: usize = 0;
-    while (n < out.items.len) : (n += 1) {
-        try t.expectEqual(
-            @as(?TestFraming.Peeled, null),
-            try TestFraming.peel(out.items[0..n]),
-        );
-    }
-    try t.expect((try TestFraming.peel(out.items)) != null);
-}
-
-test "framing: one whole unit plus a stray byte peels exactly one" {
-    const t = std.testing;
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(t.allocator);
-    try TestFraming.append(&out, t.allocator, .hello, "abc");
-    try out.append(t.allocator, 0xff);
-
-    const p = (try TestFraming.peel(out.items)).?;
-    try t.expectEqualStrings("abc", p.payload);
-    try t.expectEqual(out.items.len - 1, p.consumed);
-    // The tail alone is a truncated header, not an error.
-    try t.expectEqual(
-        @as(?TestFraming.Peeled, null),
-        try TestFraming.peel(out.items[p.consumed..]),
-    );
 }
 
 test "framing: writeHeader matches what append writes" {

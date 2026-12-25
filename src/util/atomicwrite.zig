@@ -489,6 +489,14 @@ const TempFile = struct {
     fn sibling(self: *const @This(), buf: []u8, comptime leaf: []const u8) ![]const u8 {
         return std.fmt.bufPrint(buf, "{s}/" ++ leaf, .{self.base});
     }
+
+    fn expect(self: *const @This(), text: []const u8, mode: c.mode_t) !void {
+        var buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(text, try readTestFile(self.path, &buf));
+        var st: c.struct_stat = undefined;
+        try std.testing.expect(c.lstat(self.path_z.ptr, &st) == 0);
+        try std.testing.expectEqual(mode, @as(c.mode_t, @intCast(st.st_mode & 0o777)));
+    }
 };
 
 fn readTestFile(path: []const u8, buf: []u8) ![]const u8 {
@@ -537,124 +545,91 @@ test "writeSerialized preserves the old file across every pre-install failure" {
     const path = tmp.path;
     try writeFile(path, "old-valid", 0o600);
 
-    const fixture: SerializedFixture = .{ .bytes = "new-valid" };
-    var allocator_config: t.FailingAllocator.Config = .{};
-    allocator_config.fail_index = 0;
-    var failing_allocator = t.FailingAllocator.init(t.allocator, allocator_config);
-    var file_writer: FailingFileWriter = .{};
-    try t.expectError(error.OutOfMemory, writeSerializedWith(
-        failing_allocator.allocator(),
-        path,
-        64,
-        0o600,
-        &fixture,
-        SerializedFixture.serialise,
-        &file_writer,
-    ));
-    try t.expect(failing_allocator.has_induced_failure);
-    try t.expectEqual(@as(usize, 0), file_writer.calls);
-
-    const broken: SerializedFixture = .{ .bytes = "partial", .fail = true };
-    try t.expectError(error.SerializationFailed, writeSerializedWith(
-        t.allocator,
-        path,
-        64,
-        0o600,
-        &broken,
-        SerializedFixture.serialise,
-        &file_writer,
-    ));
-    try t.expectEqual(@as(usize, 0), file_writer.calls);
-
-    const oversized: SerializedFixture = .{ .bytes = "123456789" };
-    try t.expectError(error.OutputTooLarge, writeSerializedWith(
-        t.allocator,
-        path,
-        8,
-        0o600,
-        &oversized,
-        SerializedFixture.serialise,
-        &file_writer,
-    ));
-    try t.expectEqual(@as(usize, 0), file_writer.calls);
-
-    file_writer.failure = error.WriteFailed;
-    try t.expectError(error.WriteFailed, writeSerializedWith(
-        t.allocator,
-        path,
-        64,
-        0o600,
-        &fixture,
-        SerializedFixture.serialise,
-        &file_writer,
-    ));
-    try t.expectEqual(@as(usize, 1), file_writer.calls);
-
-    file_writer.failure = error.RenameFailed;
-    try t.expectError(error.RenameFailed, writeSerializedWith(
-        t.allocator,
-        path,
-        64,
-        0o600,
-        &fixture,
-        SerializedFixture.serialise,
-        &file_writer,
-    ));
-    try t.expectEqual(@as(usize, 2), file_writer.calls);
+    var no_memory = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    for ([_]struct { fixture: SerializedFixture = .{ .bytes = "new-valid" }, allocator: std.mem.Allocator = t.allocator, disk: ?Error = null, err: anyerror }{
+        .{ .err = error.OutOfMemory, .allocator = no_memory.allocator() },
+        .{ .err = error.SerializationFailed, .fixture = .{ .bytes = "partial", .fail = true } },
+        .{ .err = error.OutputTooLarge, .fixture = .{ .bytes = "new-valid!" } },
+        .{ .err = error.WriteFailed, .disk = error.WriteFailed },
+        .{ .err = error.RenameFailed, .disk = error.RenameFailed },
+    }) |case| {
+        errdefer std.debug.print("case {t}\n", .{case.err});
+        var file_writer: FailingFileWriter = .{ .failure = case.disk };
+        try t.expectError(case.err, writeSerializedWith(
+            case.allocator,
+            path,
+            "new-valid".len,
+            0o600,
+            &case.fixture,
+            SerializedFixture.serialise,
+            &file_writer,
+        ));
+        // Only a finished text is offered to the disk.
+        try t.expectEqual(@as(usize, @intFromBool(case.disk != null)), file_writer.calls);
+    }
+    try t.expect(no_memory.has_induced_failure);
 
     var got: [32]u8 = undefined;
     try t.expectEqualStrings("old-valid", try readTestFile(path, &got));
 }
 
-test "writeFile completes short writes and syncs the parent" {
-    var tmp: TempFile = undefined;
-    try tmp.init("short", "state.json");
-    defer tmp.deinit();
-    const path = tmp.path;
+test "a replacement that fails keeps the old file, and one that committed counts as saved" {
+    const t = std.testing;
+    for ([_]struct { ops: FaultOps, err: ?Error = null }{
+        .{ .ops = .{ .short_write = 3 } },
+        .{ .ops = .{ .eintr_data_syncs = 2 } },
+        // A directory fsync that fails (FUSE, NFS) must not be laundered into a
+        // "nothing was written" error: the rename already committed, so a caller
+        // that rolls back or warns here discards data that is on disk.
+        .{ .ops = .{ .fail_parent_sync = true } },
+        .{ .ops = .{ .short_write = 2, .fail_write_after = 4 }, .err = error.WriteFailed },
+        .{ .ops = .{ .fail_data_sync = true }, .err = error.DataSyncFailed },
+        .{ .ops = .{ .fail_rename = true }, .err = error.RenameFailed },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var tmp: TempFile = undefined;
+        try tmp.init("replace", "state.json");
+        defer tmp.deinit();
+        try writeFile(tmp.path, "old-valid", 0o600);
 
-    var ops: FaultOps = .{ .short_write = 3 };
-    try writeFileWithOps(&ops, path, "complete short write", 0o600, .durable, .preserve_existing);
-    var got: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("complete short write", try readTestFile(path, &got));
-    try std.testing.expectEqual(@as(usize, 1), ops.parent_syncs);
+        var ops = case.ops;
+        const done = writeFileWithOps(&ops, tmp.path, "new-complete", 0o600, .durable, .preserve_existing);
+        if (case.err) |err| {
+            try t.expectError(err, done);
+            try tmp.expect("old-valid", 0o600);
+        } else {
+            try done;
+            try tmp.expect("new-complete", 0o600);
+            try t.expectEqual(@as(usize, 1), ops.data_syncs);
+            try t.expectEqual(@as(usize, 1), ops.parent_syncs);
+        }
+        var st: c.struct_stat = undefined;
+        try t.expect(c.lstat(ops.lastStage().ptr, &st) != 0);
+    }
+}
+
+test "a write that stalls on a new file is not taken for a missing path" {
+    var tmp: TempFile = undefined;
+    try tmp.init("stall", "fresh.json");
+    defer tmp.deinit();
+    // The destination's lstat leaves ENOENT in errno; a write that returns
+    // zero must not be reported through it.
+    var ops: FaultOps = .{ .short_write = 0 };
+    try std.testing.expectError(error.WriteFailed, writeFileWithOps(&ops, tmp.path, "never lands", 0o600, .durable, .preserve_existing));
+    var st: c.struct_stat = undefined;
+    try std.testing.expect(c.lstat(ops.lastStage().ptr, &st) != 0);
 }
 
 test "writeCacheFile keeps atomic install checks but deliberately skips syncs" {
     var tmp: TempFile = undefined;
     try tmp.init("cache", "cache.bin");
     defer tmp.deinit();
-    const path = tmp.path;
-
-    try writeFile(path, "old-public-cache", 0o644);
+    try writeFile(tmp.path, "old-public-cache", 0o644);
     var ops: FaultOps = .{ .short_write = 2, .fail_data_sync = true };
-    try writeFileWithOps(&ops, path, "recoverable", 0o600, .recoverable_cache, .exact);
-    var got: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("recoverable", try readTestFile(path, &got));
+    try writeFileWithOps(&ops, tmp.path, "recoverable", 0o600, .recoverable_cache, .exact);
+    try tmp.expect("recoverable", 0o600);
     try std.testing.expectEqual(@as(usize, 0), ops.data_syncs);
     try std.testing.expectEqual(@as(usize, 0), ops.parent_syncs);
-    var st: c.struct_stat = undefined;
-    try std.testing.expect(c.lstat(tmp.path_z.ptr, &st) == 0);
-    try std.testing.expectEqual(@as(c.mode_t, 0o600), @as(c.mode_t, @intCast(st.st_mode & 0o777)));
-}
-
-test "write and data-sync failures preserve the old file and clean the stage" {
-    var tmp: TempFile = undefined;
-    try tmp.init("disk", "state.json");
-    defer tmp.deinit();
-    const path = tmp.path;
-    try writeFile(path, "old-valid", 0o600);
-
-    var write_ops: FaultOps = .{ .short_write = 2, .fail_write_after = 4 };
-    try std.testing.expectError(error.WriteFailed, writeFileWithOps(&write_ops, path, "new-incomplete", 0o600, .durable, .preserve_existing));
-    var st: c.struct_stat = undefined;
-    try std.testing.expect(c.lstat(write_ops.lastStage().ptr, &st) != 0);
-    var got: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("old-valid", try readTestFile(path, &got));
-
-    var sync_ops: FaultOps = .{ .fail_data_sync = true };
-    try std.testing.expectError(error.DataSyncFailed, writeFileWithOps(&sync_ops, path, "new-unsynced", 0o600, .durable, .preserve_existing));
-    try std.testing.expect(c.lstat(sync_ops.lastStage().ptr, &st) != 0);
-    try std.testing.expectEqualStrings("old-valid", try readTestFile(path, &got));
 }
 
 test "every staged name a writer produces is recognised as one" {
@@ -686,54 +661,6 @@ test "every staged name a writer produces is recognised as one" {
     try t.expect(!isStageName("state.json.part"));
 }
 
-test "an interrupted data sync is retried and a stalled write is not misclassified" {
-    var tmp: TempFile = undefined;
-    try tmp.init("eintr", "state.json");
-    defer tmp.deinit();
-    const path = tmp.path;
-
-    var eintr_ops: FaultOps = .{ .eintr_data_syncs = 2 };
-    try writeFileWithOps(&eintr_ops, path, "survives a signal", 0o600, .durable, .preserve_existing);
-    var got: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("survives a signal", try readTestFile(path, &got));
-    try std.testing.expectEqual(@as(usize, 1), eintr_ops.data_syncs);
-
-    // The destination's lstat leaves ENOENT in errno; a write that returns
-    // zero must not be reported through it as though the path were missing.
-    var missing_buf: [512]u8 = undefined;
-    const missing = try tmp.sibling(&missing_buf, "fresh.json");
-    var stall_ops: FaultOps = .{ .short_write = 0 };
-    try std.testing.expectError(error.WriteFailed, writeFileWithOps(
-        &stall_ops,
-        missing,
-        "never lands",
-        0o600,
-        .durable,
-        .preserve_existing,
-    ));
-    var st: c.struct_stat = undefined;
-    try std.testing.expect(c.lstat(stall_ops.lastStage().ptr, &st) != 0);
-}
-
-test "a failed parent sync reports the committed replacement as saved" {
-    var tmp: TempFile = undefined;
-    try tmp.init("dirsync", "state.json");
-    defer tmp.deinit();
-    const path = tmp.path;
-    try writeFile(path, "old-valid", 0o600);
-
-    // A directory fsync that fails (FUSE, NFS) must not be laundered into a
-    // "nothing was written" error: the rename already committed, so a caller
-    // that rolls back or warns here discards data that is on disk.
-    var ops: FaultOps = .{ .fail_parent_sync = true };
-    try writeFileWithOps(&ops, path, "new-committed", 0o600, .durable, .preserve_existing);
-    try std.testing.expectEqual(@as(usize, 1), ops.parent_syncs);
-    var got: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("new-committed", try readTestFile(path, &got));
-    var st: c.struct_stat = undefined;
-    try std.testing.expect(c.lstat(ops.lastStage().ptr, &st) != 0);
-}
-
 test "a stale exclusive stage is bypassed without deleting it" {
     var tmp: TempFile = undefined;
     try tmp.init("stale", "state.json");
@@ -749,37 +676,17 @@ test "a stale exclusive stage is bypassed without deleting it" {
     try std.testing.expectEqualStrings("new", try readTestFile(path, &got));
 }
 
-test "rename failure preserves the old file and removes its stage" {
-    var tmp: TempFile = undefined;
-    try tmp.init("rename", "state.json");
-    defer tmp.deinit();
-    const path = tmp.path;
-    try writeFile(path, "old-valid", 0o600);
-
-    var ops: FaultOps = .{ .fail_rename = true };
-    try std.testing.expectError(error.RenameFailed, writeFileWithOps(&ops, path, "new", 0o600, .durable, .preserve_existing));
-    var st: c.struct_stat = undefined;
-    try std.testing.expect(c.lstat(ops.lastStage().ptr, &st) != 0);
-    var got: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("old-valid", try readTestFile(path, &got));
-}
-
-test "writeFile creates restrictive files and preserves replacement mode" {
+test "writeFile creates restrictive files and preserves replacement mode, writeFileExact sets it" {
     var tmp: TempFile = undefined;
     try tmp.init("mode", "state.json");
     defer tmp.deinit();
-    const path = tmp.path;
-
-    try writeFile(path, "first", 0o600);
-    var st: c.struct_stat = undefined;
-    try std.testing.expect(c.lstat(tmp.path_z.ptr, &st) == 0);
-    try std.testing.expectEqual(@as(c.mode_t, 0o600), @as(c.mode_t, @intCast(st.st_mode & 0o777)));
+    try writeFile(tmp.path, "first", 0o600);
+    try tmp.expect("first", 0o600);
     try std.testing.expect(c.chmod(tmp.path_z.ptr, @as(c.mode_t, 0o640)) == 0);
-    try writeFile(path, "second-and-longer", 0o600);
-    try std.testing.expect(c.lstat(tmp.path_z.ptr, &st) == 0);
-    try std.testing.expectEqual(@as(c.mode_t, 0o640), @as(c.mode_t, @intCast(st.st_mode & 0o777)));
-    var got: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("second-and-longer", try readTestFile(path, &got));
+    try writeFile(tmp.path, "second-and-longer", 0o600);
+    try tmp.expect("second-and-longer", 0o640);
+    try writeFileExact(tmp.path, "private", 0o600);
+    try tmp.expect("private", 0o600);
 }
 
 test "writePartsExact writes the parts in order through short writes" {
@@ -788,23 +695,7 @@ test "writePartsExact writes the parts in order through short writes" {
     defer tmp.deinit();
     var ops = FaultOps{ .short_write = 3 };
     try writePartsWithOps(&ops, tmp.path, &.{ "{\"v\":1}", "\n", "", "the content" }, 0o600, .durable, .exact);
-    var got: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("{\"v\":1}\nthe content", try readTestFile(tmp.path, &got));
-}
-
-test "writeFileExact replaces an existing file with the requested mode" {
-    var tmp: TempFile = undefined;
-    try tmp.init("exact-mode", "state.json");
-    defer tmp.deinit();
-    const path = tmp.path;
-
-    try writeFile(path, "public", 0o644);
-    try writeFileExact(path, "private", 0o600);
-    var st: c.struct_stat = undefined;
-    try std.testing.expect(c.lstat(tmp.path_z.ptr, &st) == 0);
-    try std.testing.expectEqual(@as(c.mode_t, 0o600), @as(c.mode_t, @intCast(st.st_mode & 0o777)));
-    var got: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("private", try readTestFile(path, &got));
+    try tmp.expect("{\"v\":1}\nthe content", 0o600);
 }
 
 test "concurrent writers install one complete value without stage collisions" {
