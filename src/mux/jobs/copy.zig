@@ -18,7 +18,7 @@ const Journal = stages.Journal;
 const common = @import("common.zig");
 const statOf = common.statOf;
 const hashPrefix = @import("hash.zig").hashPrefix;
-const deleteTreeDir = @import("tree.zig").deleteTreeDir;
+const tree = @import("tree.zig");
 
 // ── copy ────────────────────────────────────────────────────────
 
@@ -387,6 +387,12 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
     var src: c.struct_stat = undefined;
     if (!statOf(spec.src, &src, false)) return job.emitErrno("stat src");
     if (sameFile(&src, old)) return job.emitError("source and destination are the same folder");
+    var disk: tree.OtherDisk = .{};
+    var count = tree.Walk{};
+    if (disk.find(spec.dst, &count)) |name| {
+        var buf: [400]u8 = undefined;
+        return job.emitErrorKind("permanent", std.fmt.bufPrint(&buf, "{s}, in the folder to replace, is a disk of its own; nothing was replaced", .{name}) catch "the folder to replace holds a disk of its own; nothing was replaced");
+    }
     var dst_buf: [4096]u8 = undefined;
     const dst = pathz.pathZ(&dst_buf, spec.dst) catch return job.emitError("path too long");
     var stage_buf: [4096]u8 = undefined;
@@ -449,7 +455,7 @@ fn dropTree(path: [:0]const u8) void {
     var st: c.struct_stat = undefined;
     if (!statOf(path, &st, false)) return;
     var quiet = Progress{ .quiet = true };
-    if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) _ = deleteTreeDir(path, &quiet) else _ = c.unlink(path);
+    if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) _ = tree.deleteTreeDir(path, &quiet) else _ = c.unlink(path);
 }
 
 /// Delete what a killed Replace of this job left behind.

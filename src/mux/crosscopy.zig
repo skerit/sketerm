@@ -2127,6 +2127,12 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         cc.fail("unsupported source entry: {s}", .{tailOf(active_src)});
         return cc.emitFailure();
     }
+    // Moving a folder deletes what is in it, a disk mounted there included.
+    if (spec.delete_src and resume_phase == 0) for (manifest.items.items) |*item| {
+        if (item.kind != .dir or item.dev == root.dev) continue;
+        cc.fail("{s} is a disk of its own; copy the folder instead, nothing was moved", .{tailOf(item.rel)});
+        return cc.emitFailure();
+    };
 
     var destination_stage_buf: [4096]u8 = undefined;
     var stage_fingerprint_buf: [Sha256.digest_length * 2]u8 = undefined;

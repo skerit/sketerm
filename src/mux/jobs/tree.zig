@@ -8,6 +8,7 @@ const disk_usage = @import("../disk_usage.zig");
 const fsjob = @import("../fsjob.zig");
 const Job = fsjob.Job;
 const Progress = fsjob.Progress;
+const mounts = @import("../../util/mounts.zig");
 const common = @import("common.zig");
 const statOf = common.statOf;
 
@@ -22,10 +23,13 @@ pub fn runDeleteTree(job: *const Job) u8 {
         // Count first (a stat walk, cheap against the unlink storm to
         // come) so the panel can show a fraction rather than a
         // number climbing toward an unknown ceiling.
-        var bytes: u64 = 0;
-        var entries: u64 = 0;
-        dirSizeWalk(job, spec.src, &bytes, &entries, false);
-        progress.total = entries + 1; // + the root directory itself
+        var count = Walk{};
+        var disk: OtherDisk = .{};
+        if (disk.find(spec.src, &count)) |name| {
+            var buf: [400]u8 = undefined;
+            return job.emitErrorKind("permanent", std.fmt.bufPrint(&buf, "{s} is a disk of its own; nothing was deleted", .{name}) catch "it holds a disk of its own; nothing was deleted");
+        }
+        progress.total = count.entries + 1; // + the root directory itself
         progress.entries_total = progress.total;
         if (!deleteTreeDir(spec.src, &progress)) return deleteFailed(job, &progress);
     } else {
@@ -61,6 +65,28 @@ fn deleteFailed(job: *const Job, progress: *const Progress) u8 {
     return job.emitError(std.fmt.bufPrint(&buf, "delete {s}: {s}", .{ std.fs.path.basename(at), why }) catch "delete failed");
 }
 
+/// A disk or volume mounted somewhere in a tree. Emptying the tree would empty
+/// that too, and it is rarely what somebody deletes a folder for.
+pub const OtherDisk = struct {
+    path: [4096]u8 = undefined,
+
+    /// Its name, or null. Counts the tree on the way. The mount table knows a
+    /// folder bound here from the same disk; the device number, a btrfs volume.
+    pub fn find(self: *OtherDisk, root: []const u8, count: *Walk) ?[]const u8 {
+        var z: [4096]u8 = undefined;
+        const found = mounts.within(pathz.pathZ(&z, root) catch return null, &self.path) orelse blk: {
+            var st: c.struct_stat = undefined;
+            if (!statOf(root, &st, false)) return null;
+            count.dev = st.st_dev;
+            count.other = &self.path;
+            dirSizeWalk(root, count);
+            if (count.other_len == 0) return null;
+            break :blk self.path[0..count.other_len];
+        };
+        return std.fs.path.basename(found);
+    }
+};
+
 /// Post-order removal. Progress counts ENTRIES (files + dirs), since
 /// byte totals mean nothing for deletion. Stack-recursive over path
 /// depth; the wide-directory retry is a LOOP, because as recursion it
@@ -71,7 +97,15 @@ fn deleteFailed(job: *const Job, progress: *const Progress) u8 {
 /// `if (overflow) return deleteTreeDir(...)` re-ran the identical pass
 /// until the 64 KiB-per-frame buffer overflowed the stack and took the
 /// job helper down mid-delete. No progress in a pass is a failure.
+///
+/// Never crosses onto another device: `OtherDisk` refuses such a tree before
+/// anything is deleted, this stops at one mounted since.
 pub fn deleteTreeDir(dir_path: []const u8, progress: *Progress) bool {
+    var st: c.struct_stat = undefined;
+    return statOf(dir_path, &st, false) and deleteWithin(st.st_dev, dir_path, progress);
+}
+
+fn deleteWithin(dev: c.dev_t, dir_path: []const u8, progress: *Progress) bool {
     var z: [4096]u8 = undefined;
     const dz = pathz.pathZ(&z, dir_path) catch return false;
     while (true) {
@@ -111,7 +145,12 @@ pub fn deleteTreeDir(dir_path: []const u8, progress: *Progress) bool {
             var st: c.struct_stat = undefined;
             if (c.lstat(fz, &st) != 0) continue;
             if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) {
-                if (!deleteTreeDir(full, progress)) return false;
+                if (st.st_dev != dev) {
+                    progress.setFile(full);
+                    std.c._errno().* = @intFromEnum(std.posix.E.XDEV);
+                    return false;
+                }
+                if (!deleteWithin(dev, full, progress)) return false;
             } else {
                 progress.setFile(full);
                 if (c.unlink(fz) != 0) return false;
@@ -139,15 +178,14 @@ pub fn runDirSize(job: *const Job) u8 {
     const spec = job.spec;
     var st: c.struct_stat = undefined;
     if (!statOf(spec.src, &st, false)) return job.emitErrno("stat");
-    var bytes: u64 = 0;
-    var entries: u64 = 0;
+    var count = Walk{ .job = job };
     if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) {
-        dirSizeWalk(job, spec.src, &bytes, &entries, true);
+        dirSizeWalk(spec.src, &count);
     } else {
-        bytes = @intCast(st.st_size);
-        entries = 1;
+        count.bytes = @intCast(st.st_size);
+        count.entries = 1;
     }
-    job.emit(.{ .ev = "done", .done = bytes, .total = entries });
+    job.emit(.{ .ev = "done", .done = count.bytes, .total = count.entries });
     return 0;
 }
 
@@ -208,15 +246,26 @@ pub fn runDiskUsage(job: *const Job) u8 {
     return 0;
 }
 
-/// @param report false when the walk is a silent pre-count (delete's
-/// entry total) rather than the dir_size job's own answer.
-fn dirSizeWalk(job: *const Job, dir_path: []const u8, bytes: *u64, entries: *u64, report: bool) void {
+pub const Walk = struct {
+    bytes: u64 = 0,
+    entries: u64 = 0,
+    /// The dir_size job that reports as it goes; null for a silent count.
+    job: ?*const Job = null,
+    /// Stop at the first folder on another device than this one, and keep
+    /// its path in `other`.
+    dev: ?c.dev_t = null,
+    other: []u8 = &.{},
+    other_len: usize = 0,
+};
+
+fn dirSizeWalk(dir_path: []const u8, walk: *Walk) void {
     var z: [4096]u8 = undefined;
     const dz = pathz.pathZ(&z, dir_path) catch return;
     const dir = c.opendir(dz) orelse return;
     defer _ = c.closedir(dir);
     var since_emit: u64 = 0;
     while (c.readdir(dir)) |de| {
+        if (walk.other_len > 0) return;
         const name = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
         if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         var fbuf: [4096]u8 = undefined;
@@ -225,17 +274,22 @@ fn dirSizeWalk(job: *const Job, dir_path: []const u8, bytes: *u64, entries: *u64
         const full = w.buffered();
         var st: c.struct_stat = undefined;
         if (!statOf(full, &st, false)) continue;
-        entries.* += 1;
+        walk.entries += 1;
         if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) {
-            dirSizeWalk(job, full, bytes, entries, report);
+            if (walk.dev != null and walk.dev.? != st.st_dev) {
+                walk.other_len = @min(full.len, walk.other.len);
+                @memcpy(walk.other[0..walk.other_len], full[0..walk.other_len]);
+                return;
+            }
+            dirSizeWalk(full, walk);
         } else {
-            bytes.* += @intCast(st.st_size);
+            walk.bytes += @intCast(st.st_size);
         }
         since_emit += 1;
-        if (report and since_emit >= 2000) {
+        if (walk.job) |job| if (since_emit >= 2000) {
             since_emit = 0;
-            job.emit(.{ .ev = "progress", .done = bytes.*, .total = entries.* });
-        }
+            job.emit(.{ .ev = "progress", .done = walk.bytes, .total = walk.entries });
+        };
     }
 }
 

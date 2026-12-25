@@ -245,6 +245,7 @@ comptime {
     _ = @import("mux/jobs/archive.zig");
     _ = @import("mux/jobs/common.zig");
     _ = @import("mux/jobs/copy.zig");
+    _ = @import("mux/jobs/oddfs_test.zig");
     _ = @import("mux/jobs/filetools.zig");
     _ = @import("mux/jobs/git.zig");
     _ = @import("mux/jobs/hash.zig");

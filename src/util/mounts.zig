@@ -109,6 +109,30 @@ pub fn forEach(ctx: anytype) void {
     }
 }
 
+/// The first mount point that is `path` or lies below it, links resolved.
+pub fn within(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const Search = struct {
+        root: []const u8,
+        buf: []u8,
+        found: ?[]const u8 = null,
+
+        pub fn visit(self: *@This(), e: Entry) bool {
+            if (!std.mem.startsWith(u8, e.mountpoint, self.root)) return true;
+            const rest = e.mountpoint[self.root.len..];
+            if (rest.len > 0 and rest[0] != '/' and self.root.len > 1) return true;
+            const n = @min(e.mountpoint.len, self.buf.len);
+            @memcpy(self.buf[0..n], e.mountpoint[0..n]);
+            self.found = self.buf[0..n];
+            return false;
+        }
+    };
+    var real: [4096:0]u8 = undefined;
+    const root = c.realpath(path, &real) orelse return null;
+    var search = Search{ .root = std.mem.span(@as([*:0]const u8, @ptrCast(root))), .buf = buf };
+    forEach(&search);
+    return search.found;
+}
+
 /// Decode /proc/mounts octal escapes (\040 = space, ...) into `buf`, truncating at its end.
 pub fn unescape(buf: []u8, src: []const u8) []const u8 {
     var w: usize = 0;
