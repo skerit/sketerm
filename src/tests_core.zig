@@ -142,6 +142,7 @@ comptime {
     _ = @import("grid/slot_table.zig");
     _ = @import("grid/overlay.zig");
     _ = @import("grid/overstrike_screen_test.zig");
+    _ = @import("grid/reset_test.zig");
     _ = @import("grid/url_scan.zig");
     _ = @import("grid/word_motion.zig");
     _ = @import("grid/bracket.zig");

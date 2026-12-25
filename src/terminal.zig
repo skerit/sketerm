@@ -4057,9 +4057,11 @@ test "Reset Terminal asks the session's daemon, or resets this window where it c
         const control_state, const asks = case;
         term.handleRemoteFrame(.{ .ftype = .control_state, .payload = control_state });
         h.screen.mouse_mode = 1003;
+        h.screen.dirty = false;
         term.resetTerminal();
         // Its own picture waits for the event the daemon sends to all.
         try std.testing.expectEqual(@as(u16, if (asks) 1003 else 0), h.screen.mouse_mode);
+        try std.testing.expectEqual(!asks, h.screen.dirty);
         if (asks) {
             const frame = try peer.recvExpectFor(&.{.reset_terminal}, 1_000);
             frame.deinit(a);

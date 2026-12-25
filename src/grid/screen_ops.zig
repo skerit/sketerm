@@ -8,6 +8,7 @@ const Screen = @import("screen.zig").Screen;
 const Event = @import("../parser/event.zig").Event;
 const Cell = @import("cell.zig").Cell;
 const Line = @import("line.zig").Line;
+const links_mod = @import("links.zig");
 const Pool = @import("style_pool.zig").Pool;
 const Charset = Screen.Charset;
 const Entry = @import("style_pool.zig").Entry;
@@ -595,106 +596,95 @@ pub fn escFinal(self: *Screen, ef: Event.EscFinal) void {
     }
 }
 
+/// DECSTR (`CSI ! p`): every mode, the pen and the colours as they were at
+/// the start. The text, the cursor, tab stops and the buffer in use stay,
+/// as in xterm; mouse, focus and paste reporting go too, as in kitty. The
+/// keyboard flags pushed before stay for the program that will pop them.
 pub fn decstr(self: *Screen) void {
-    // Soft reset (CSI ! p) — reset modes / scroll region /
-    // attributes but keep screen contents.
-    self.row = 0;
-    self.col = 0;
     self.cur_style = 0;
     self.overstrike = false;
+    self.current_link_id = 0;
+    if (self.use_alt) self.alt_saved = .{} else self.saved = .{};
     self.scroll_top = 0;
     self.scroll_bot = if (self.rows > 0) self.rows - 1 else 0;
     self.autowrap = true;
     self.origin_mode = false;
     self.insert_mode = false;
     self.line_feed_mode = false;
-    self.cursor_visible = true;
-    self.cursor_shape = .block_blink;
-    self.bracketed_paste = false;
-    self.focus_reports = false;
-    self.sync_output = false;
-    self.app_cursor_keys = false;
-    self.app_keypad = false;
-    self.mouse_mode = 0;
-    self.mouse_sgr = false;
-    self.mouse_enc = .legacy;
     self.pending_wrap = false;
     self.pending_single_shift = .none;
     self.charset_g0 = .ascii;
     self.charset_g1 = .ascii;
     self.active_charset = .g0;
-    // Per VT520 Programmer Reference, DECSTR resets DECSCNM too.
-    // DECCOLM stays as-is (the "allow" flag is sticky per xterm).
-    self.reverse_screen = false;
-    // Kitty kbd flag stack — clear the active flags but leave the
-    // saved stack alone (apps that DECSTR mid-session still expect
-    // their previous push state on subsequent CSI <N u).
+    self.app_cursor_keys = false;
+    self.app_keypad = false;
     self.kitty_kbd_flags = 0;
-    if (self.use_alt) toggleAltScreen(self, false);
+    self.mouse_mode = 0;
+    self.mouse_sgr = false;
+    self.mouse_enc = .legacy;
+    self.bracketed_paste = false;
+    self.focus_reports = false;
+    self.mode_2031 = false;
+    self.in_band_resize = false;
+    self.sync_output = false;
+    self.cursor_visible = true;
+    self.reverse_screen = false;
+    self.default_fg = self.configured.fg;
+    self.default_bg = self.configured.bg;
+    self.cursor_color = self.configured.cursor_color;
+    self.palette = self.configured.palette;
+    self.selection_bg = .{ 0, 0, 0, 0 };
+    self.selection_fg = .{ 0, 0, 0, 0 };
+    self.cursor_shape = self.configured.cursor_shape;
+    self.modify_other_keys = self.configured.modify_other_keys;
+    self.dirty = true;
 }
 
-/// RIS (`ESC c`), and what Reset Terminal does. Scrollback with its marks,
-/// the title and registered glyphs stay.
+/// RIS (`ESC c`), and what Reset Terminal does: all that a new screen has
+/// not. Scrollback with its marks, the title, the user variables and the
+/// registered glyphs stay.
 pub fn fullReset(self: *Screen) void {
     toggleAltScreen(self, false);
-    for (self.buf()) |*l| l.clear();
+    decstr(self);
+    if (self.alt) |alt| {
+        for (alt) |*l| l.deinit(self.allocator);
+        self.allocator.free(alt);
+        self.alt = null;
+    }
+    for (self.active) |*l| l.clear();
     self.row = 0;
     self.col = 0;
-    self.cur_style = 0;
-    self.overstrike = false;
-    // RIS clears the pen and every border, scrollback and the other
-    // buffer included; a pen parked in DECSC must not come back either.
-    self.saved = .{};
+    self.viewport_epoch +%= 1;
     self.alt_saved = null;
     dropAllBorders(self);
-    self.scroll_top = 0;
-    self.scroll_bot = if (self.rows > 0) self.rows - 1 else 0;
-    self.autowrap = true;
-    self.origin_mode = false;
-    self.insert_mode = false;
-    self.line_feed_mode = false;
-    self.pending_wrap = false;
-    self.pending_single_shift = .none;
-    self.charset_g0 = .ascii;
-    self.charset_g1 = .ascii;
-    self.active_charset = .g0;
-    self.current_link_id = 0;
-    self.app_cursor_keys = false;
-    self.app_keypad = false;
-    self.mouse_mode = 0;
-    self.mouse_sgr = false;
-    self.mouse_enc = .legacy;
-    self.bracketed_paste = false;
-    self.focus_reports = false;
-    self.sync_output = false;
-    self.cursor_visible = true;
-    self.cursor_shape = .block_blink;
-    self.reverse_screen = false;
-    self.kitty_kbd_flags = 0;
+    // The scrollback still names some of the links.
+    if (self.links.count() > 0) links_mod.recycle(self);
     self.kitty_kbd_depth = 0;
     self.kitty_kbd_other_flags = 0;
     self.kitty_kbd_other_depth = 0;
     self.last_print_cp = 0;
-    self.ph_pending = null;
-    self.ph_last = null;
+    self.last_print_key = 0;
+    self.decoder = .{};
     self.bell_at_us = 0;
-    // Cells holding link references were just zeroed by `l.clear()`
-    // above, so nothing dangles.
-    self.links.clear();
-    // Title stack — free each saved title before zeroing the
-    // depth. RIS is "factory reset" so the saved-title chain
-    // shouldn't survive it.
+    self.clearNotifyAccum();
     for (&self.title_stack) |*entry| {
         if (entry.*) |t| self.allocator.free(t);
         entry.* = null;
     }
     self.title_stack_depth = 0;
-    // Active IME preedit — release the buffer; the next IM
-    // commit / preedit-changed will allocate fresh.
     if (self.preedit_text) |t| self.allocator.free(t);
     self.preedit_text = null;
     self.clearAllClusters();
+    self.ph_pending = null;
+    self.ph_last = null;
     self.ph_tiles.clearRetainingCapacity();
+    self.virtual_placements.clearRetainingCapacity();
+    self.kitty_images.dropAll();
+    self.clearRetainedImages();
+    if (self.sink.on_image_delete_full) |f| f(self.sink.ctx, .{ .what = 'A' });
+    if (self.sink.on_image_animation) |f| f(self.sink.ctx);
+    if (self.sink.on_pointer_shape) |f| f(self.sink.ctx, "");
+    if (self.sink.on_progress) |f| f(self.sink.ctx, 0, 0);
     self.resetTabStops() catch |e| std.debug.print("sketerm: resetTabStops failed: {s}\n", .{@errorName(e)});
     // Bring the parser back to ANSI mode if it's in VT52.
     if (self.sink.on_decanm) |f| f(self.sink.ctx, true);

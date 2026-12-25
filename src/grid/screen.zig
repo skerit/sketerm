@@ -414,8 +414,8 @@ pub const Screen = struct {
     default_bg: [4]f32 = .{ 0.10, 0.10, 0.10, 1.0 },
     cursor_color: [4]f32 = .{ 0, 0, 0, 0 },
     /// What the user's config says of what a program can change, and what
-    /// a reset (OSC 104, 110 to 112, `CSI 0 SP q`, `CSI > 4 m`) goes back
-    /// to. The daemon has no config: its screen keeps these
+    /// a reset (OSC 104, 110 to 112, `CSI 0 SP q`, `CSI > 4 m`, DECSTR,
+    /// RIS) goes back to. The daemon has no config: its screen keeps these
     /// built-in values, a window replaces them with `configure`.
     configured: Configured = .{},
 
@@ -3186,7 +3186,7 @@ pub const Screen = struct {
         }
     }
 
-    fn clearNotifyAccum(self: *Screen) void {
+    pub fn clearNotifyAccum(self: *Screen) void {
         self.notify_title.clearRetainingCapacity();
         self.notify_body.clearRetainingCapacity();
         self.notify_buttons.clearRetainingCapacity();
@@ -6260,19 +6260,6 @@ test "alt-screen rows shrink scrolls main rows into scrollback, never frees them
     try std.testing.expectEqual(@as(u32, 'z'), s.cellAt(3, 0).rune);
 }
 
-test "DECSTR clears mode flags" {
-    const h = try Harness.open(5, 3);
-    defer h.close();
-    const s = h.screen;
-    s.bracketed_paste = true;
-    s.mouse_mode = 1006;
-    s.cursor_visible = false;
-    h.feed("\x1b[!p");
-    try std.testing.expect(!s.bracketed_paste);
-    try std.testing.expectEqual(@as(u16, 0), s.mouse_mode);
-    try std.testing.expect(s.cursor_visible);
-}
-
 test "ED 3 resets scrollback_head so eviction order survives a clear" {
     const h = try Harness.open(3, 2);
     defer h.close();
@@ -6531,6 +6518,8 @@ test "what a sequence tells the window" {
         .{ "\x1b]9;9;/home/user/project\x07", "cwd /home/user/project" },
         .{ "\x1b]1337;SetProfile=Solarized\x07", "profile Solarized" },
         .{ "\x1b[?2l", "decanm false" },
+        // RIS: the pointer's shape and a progress bar go too.
+        .{ "\x1bc", "pointer \nprogress 0 0%\ndecanm true" },
         .{ "\x1b]777;notify;Hello;World\x07", "notify title=Hello body=World" },
         // OSC 9;4 is progress, up to 100%; with no state from 0 to 4 in
         // it, it is the text of a plain OSC 9.

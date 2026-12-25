@@ -49,18 +49,10 @@ pub const Table = struct {
     }
 
     pub fn deinit(self: *Table) void {
-        self.clear();
-        self.entries.deinit(self.allocator);
-        self.by_key.deinit(self.allocator);
-    }
-
-    /// Drop every target. The caller blanked the cells that name them.
-    pub fn clear(self: *Table) void {
         var it = self.entries.valueIterator();
         while (it.next()) |entry| self.allocator.free(entry.uri);
-        self.entries.clearRetainingCapacity();
-        self.by_key.clearRetainingCapacity();
-        self.bytes = 0;
+        self.entries.deinit(self.allocator);
+        self.by_key.deinit(self.allocator);
     }
 
     pub fn count(self: *const Table) usize {

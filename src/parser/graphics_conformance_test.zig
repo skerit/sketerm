@@ -24,6 +24,7 @@ test "graphics: a delete request reaches the sink with its ids and coordinates" 
         .{ "\x1b_Ga=d,d=p,x=4,y=2\x1b\\", .{ 'p', 0, 0, 3, 1 } },
         .{ "\x1b[3;8H\x1b_Ga=d,d=c\x1b\\", .{ 'c', 0, 0, 7, 2 } },
         .{ "\x1b_Ga=d,d=p,i=7,p=11\x1b\\", .{ 'p', 7, 11, 0, 0 } },
+        .{ "\x1bc", .{ 'A', 0, 0, 0, 0 } }, // RIS: every image
     }) |case| {
         Capture.got = null;
         h.feed(case[0]);

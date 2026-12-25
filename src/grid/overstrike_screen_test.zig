@@ -179,7 +179,7 @@ test "copy and selection return the base text" {
     try h.expectSelection("AB");
 }
 
-test "DECSC/DECRC and 1048 save and restore the flag; DECSTR and RIS clear it" {
+test "DECSC/DECRC and 1048 save and restore the flag" {
     var h = try Harness.init(testing.allocator, 6, 2);
     defer h.deinit();
     h.feed("\x1b8");
@@ -190,12 +190,6 @@ test "DECSC/DECRC and 1048 save and restore the flag; DECSTR and RIS clear it" {
     try testing.expect(h.screen.overstrike);
     h.feed("\x1b[?1048h" ++ off ++ "\x1b[?1048l");
     try testing.expect(h.screen.overstrike);
-    h.feed("\x1b[!p");
-    try testing.expect(!h.screen.overstrike);
-    h.feed("\x1b8");
-    try testing.expect(h.screen.overstrike);
-    h.feed("\x1bc\x1b8");
-    try testing.expect(!h.screen.overstrike);
 }
 
 test "style GC collects layer lists nothing uses and keeps live ones in place" {
