@@ -136,6 +136,30 @@ const mounted_box =
     \\
 ;
 
+test "Replace on a network mount, which cannot swap two names" {
+    try expect(mounted_box ++
+        \\mkdir new box/old; echo new > new/file; echo old > box/old/file
+        \\during() {
+        \\  held SKETERM_FSJOB_PRE_SWAP_DELAY_MS copy new mnt/old '"dir_mode":"replace"'
+        \\  $1; rm hold; wait; cat said
+        \\}
+        \\during "touch box/old/added"; ls -A box/old
+        \\rm box/old/added; job copy new mnt/old '"dir_mode":"replace"'
+        \\ls -A box; cat box/old/file box/.Trash-*/files/old/file
+        \\
+    ,
+        \\error: old was changed during the copy; nothing was replaced
+        \\added
+        \\file
+        \\done
+        \\.Trash-0
+        \\old
+        \\new
+        \\old
+        \\
+    );
+}
+
 test "a move onto itself through a network mount moves and deletes nothing" {
     try expect(mounted_box ++
         \\move='"src_host":"ssh:box","delete_src":true,"resume":true'
