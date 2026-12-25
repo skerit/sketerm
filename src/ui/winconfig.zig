@@ -323,6 +323,7 @@ pub fn applyPaneConfig(self: *Window, pane: *Pane, opts: Window.PaneConfigOpts) 
     pane.surface.font_family = if (s.font_family.len > 0) s.font_family else null;
     pane.surface.font_features = if (s.font_features.len > 0) s.font_features else null;
     pane.surface.font_opts = fontOptsFor(self, s);
+    pushTerminalDefaults(self, term.screen);
     pane.surface.cursor_blink_us = @as(i64, @intCast(self.config.cursor_blink_ms)) * 1000;
     pane.restartBlinkTimer();
     pane.applyTrailConfig(self.config.cursor_trail, self.config.cursor_trail_ms);
@@ -737,8 +738,8 @@ pub fn pushPaneColors(self: *Window, pane: *Pane, s: *const ProfileSettings) voi
     const screen = pane.terminal.screen;
     screen.default_fg = fg_bg.fg;
     screen.default_bg = fg_bg.bg;
-    screen.configured_fg = fg_bg.fg;
-    screen.configured_bg = fg_bg.bg;
+    screen.configured.fg = fg_bg.fg;
+    screen.configured.bg = fg_bg.bg;
     screen.notifyColorScheme(isDarkBg(fg_bg.bg));
     // Renderer convention: alpha=0 means "use fg colour". We map
     // cursor_color_default → that sentinel.
@@ -746,6 +747,8 @@ pub fn pushPaneColors(self: *Window, pane: *Pane, s: *const ProfileSettings) voi
         .{ 0, 0, 0, 0 }
     else
         eff.cursor_color;
+    screen.configured.cursor_color = screen.cursor_color;
+    screen.configured.palette[0..16].* = resolvePalette(&eff) orelse palette_default_ansi;
     pane.surface.grid_pass.default_fg = fg_bg.fg;
     pane.surface.grid_pass.default_bg = fg_bg.bg;
     pane.surface.cell_pass.default_fg = fg_bg.fg;
@@ -922,7 +925,7 @@ pub fn applyConfigChangeOpts(self: *Window, new_cfg: *const Config, opts: ApplyO
         screen.track_activity = self.config.track_tab_activity;
         // Cursor. Shape or interval changes re-arm (or drop) the
         // blink timer — it only runs while the shape blinks.
-        screen.cursor_shape = mapCursorShape(self.config.cursor_shape, self.config.cursor_blink);
+        pushTerminalDefaults(self, screen);
         if (self.config.cursor_blink_ms != old_blink_ms) {
             p.surface.cursor_blink_us = @as(i64, @intCast(self.config.cursor_blink_ms)) * 1000;
         }
@@ -950,7 +953,6 @@ pub fn applyConfigChangeOpts(self: *Window, new_cfg: *const Config, opts: ApplyO
         p.surface.text_blending = textBlendMode(self.config.text_blending);
         // Behavior.
         screen.bracketed_paste = self.config.bracketed_paste;
-        screen.modify_other_keys = self.config.modify_other_keys;
         applyScrollbackCapacity(screen, s.scrollback);
         screen.scroll_on_output = self.config.scroll_on_output;
         screen.word_chars = self.config.word_chars;
@@ -1573,6 +1575,14 @@ pub fn prefsApplyCallback(win_ptr: *anyopaque, new_cfg: *const Config) void {
     if (new_cfg.show_tab_sidebar != win.config.show_tab_sidebar) win.sidebar_user_set = false;
     const merged = @import("prefs.zig").withLiveFields(new_cfg, &win.config);
     win.applyConfigChange(&merged);
+}
+
+/// The configured cursor shape and modifyOtherKeys level; a program's own stay.
+fn pushTerminalDefaults(self: *Window, screen: *@import("../grid/screen.zig").Screen) void {
+    var next = screen.configured;
+    next.cursor_shape = mapCursorShape(self.config.cursor_shape, self.config.cursor_blink);
+    next.modify_other_keys = self.config.modify_other_keys;
+    screen.configure(next);
 }
 
 /// Map config (cursor_shape + cursor_blink) into the screen's

@@ -132,8 +132,8 @@ copy returns the base character only; see `docs/overstrike.md`.
 htop and btop need the report subset for accurate rendering.
 
 ### Cursor shape — DECSCUSR
-`CSI Ps SP q` - ✓
-- `0`/`1` — blinking block (default)
+`CSI Ps SP q` - ✓ (`0` or nothing: the configured shape)
+- `1` — blinking block (default)
 - `2` — steady block
 - `3` — blinking underline
 - `4` — steady underline
@@ -168,8 +168,8 @@ htop and btop need the report subset for accurate rendering.
 | 10/11/12 | Default fg / bg / cursor color (query+set)| ✓ |
 | 52     | Clipboard set + read query                | ✓ (read gated behind `clipboard_read = allow`, empty reply when denied; 1 MB cap both ways) |
 | 99     | Kitty desktop notifications               | ✓ (chunked title/body, buttons + activation reports, themed-icon names + image payloads, urgency, occasion filter, close/withdraw, `p=?` capability reply; NOT supported: close events `c=`, `p=alive`, sounds, timeouts — GNotification gives no closure feedback) |
-| 104    | Reset color palette (bare / index list)   | ✓ |
-| 110/111/112 | Reset fg/bg/cursor (incl. bare form) | ✓ |
+| 104    | Reset color palette to the configured one (bare / index list) | ✓ |
+| 110/111/112 | Reset fg/bg/cursor to the configured color (incl. bare form) | ✓ |
 | 133    | Shell integration (FinalTerm prompt marks)| ✓ (A-marks navigate via Ctrl+Shift+Up/Down; C/D bound the command-output zone behind "Copy Command Output" / `copy_command_output`; the command line in `C;cmdline_url=` or `C;cmdline=` is listed as the session's `command` while it runs) |
 | 9      | iTerm2 desktop notification               | ✓ |
 | 9;4    | ConEmu progress (tab ring + taskbar)      | ✓ |

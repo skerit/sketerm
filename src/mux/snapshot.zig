@@ -48,7 +48,6 @@ const wire = @import("wire.zig");
 const Pool = style_pool.Pool;
 const borders = @import("../grid/borders.zig");
 const overlay = @import("../grid/overlay.zig");
-const palette_default_256 = @import("../grid/palette.zig").default_256;
 
 /// v13: style entries carry a border-set ID, followed by the border-set
 /// table (cell-border protocol). Older bodies restore with no borders.
@@ -208,10 +207,9 @@ const field_policy = [_]struct { name: []const u8, class: FieldClass }{
     .{ .name = "default_fg", .class = .carried },
     .{ .name = "default_bg", .class = .carried },
     .{ .name = "cursor_color", .class = .carried },
-    // OSC 110/111 reset to the VIEWER's configured colors; carrying the
-    // daemon's would overwrite the user's theme on every attach.
-    .{ .name = "configured_fg", .class = .transient },
-    .{ .name = "configured_bg", .class = .transient },
+    // Resets go back to the VIEWER's config; carrying the daemon's would
+    // overwrite the user's theme on every attach.
+    .{ .name = "configured", .class = .transient },
     .{ .name = "selection_bg", .class = .carried },
     .{ .name = "selection_fg", .class = .carried },
     .{ .name = "user_vars", .class = .carried },
@@ -1097,38 +1095,13 @@ fn validateLinkState(screen: *const Screen) !void {
     }
 }
 
-/// Hand a viewer's configured colours to a screen fresh out of a
-/// snapshot. The daemon never learns them: its `default_fg`/`default_bg`
-/// are its own built-ins unless an app moved them (OSC 10/11), yet they
-/// are carried, so every attach or resize snapshot used to repaint the
-/// pane in the daemon's colours until the next config push (a reload
-/// "changed" the pane: its bg, and the focus border blended over it).
-/// Where the daemon is still on its configured default the viewer's
-/// wins; an app's OSC 10/11 colour is kept. `configured_*` is
-/// transient, so it comes from the viewer too, and OSC 110/111 keep
-/// resetting to the viewer's theme.
-///
-/// The palette and the cursor colour are the same class: the config's
-/// scheme/palette and `cursor_color` are pushed to the viewer's screen
-/// only. A daemon palette entry still at its built-in value, and a
-/// cursor colour still unset, take the viewer's; an app's OSC 4 / OSC 12
-/// colour (the daemon moved it) is kept.
-pub fn keepViewerColors(fresh: *Screen, viewer: *const Screen) void {
-    if (std.mem.eql(f32, &fresh.default_fg, &fresh.configured_fg)) fresh.default_fg = viewer.configured_fg;
-    if (std.mem.eql(f32, &fresh.default_bg, &fresh.configured_bg)) fresh.default_bg = viewer.configured_bg;
-    fresh.configured_fg = viewer.configured_fg;
-    fresh.configured_bg = viewer.configured_bg;
-    for (&fresh.palette, viewer.palette, palette_default_256) |*entry, theirs, builtin| {
-        if (std.mem.eql(u8, entry, &builtin)) entry.* = theirs;
-    }
-    if (fresh.cursor_color[3] == 0) fresh.cursor_color = viewer.cursor_color;
-}
-
 /// Hand a viewer's own settings, which no snapshot carries, to a screen
 /// fresh out of one: they come from its config and its window, and are
-/// next pushed when either changes. Colours have rules of their own, see
-/// `keepViewerColors`.
+/// next pushed when either changes. Colours, the cursor shape and
+/// modifyOtherKeys are carried, but the daemon knows no config: where it
+/// is still on its built-in value the viewer's configured one is meant.
 pub fn keepViewerSettings(fresh: *Screen, viewer: *const Screen) void {
+    fresh.configure(viewer.configured);
     fresh.word_chars = viewer.word_chars;
     fresh.cell_pixel_w = viewer.cell_pixel_w;
     fresh.cell_pixel_h = viewer.cell_pixel_h;
@@ -2162,80 +2135,47 @@ test "restore rebuilds the pool index: colours don't swap after a resize" {
     try testing.expectEqual(h.pool.entries.items.len, p.entries.items.len);
 }
 
-test "snapshot: a restore keeps the viewer's configured colours" {
+test "snapshot: a restore keeps the viewer's config where no program chose" {
     const a = testing.allocator;
-    // The daemon's screen: built-in colours, except that in the second
-    // case an app set its own background with OSC 11.
-    inline for (.{ false, true }) |app_set_bg| {
+    const Configured = Screen.Configured;
+    const theirs = @import("../grid/screen.zig").test_config;
+    for ([_]struct { []const u8, Configured }{
+        .{ "", theirs },
+        .{ "\x1b]11;#ff0000\x07\x1b]4;2;#ff0000\x07\x1b[4 q", chosen: {
+            var c = theirs;
+            c.bg = .{ 1, 0, 0, 1 };
+            c.palette[2] = .{ 255, 0, 0 };
+            c.cursor_shape = .underline_steady;
+            break :chosen c;
+        } },
+        .{ "\x1b]10;#ff0000\x07\x1b]12;#ff0000\x07\x1b[>4;2m", chosen: {
+            var c = theirs;
+            c.fg = .{ 1, 0, 0, 1 };
+            c.cursor_color = .{ 1, 0, 0, 1 };
+            c.modify_other_keys = 2;
+            break :chosen c;
+        } },
+    }) |case| {
+        const chose, const want = case;
         var h = try Harness.init(a, 10, 2);
         defer h.deinit();
-        if (app_set_bg) h.feed("\x1b]11;rgb:40/00/00\x1b\\");
+        h.feed(chose);
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
         try serialize(h.screen, &buf, a);
-
-        // The viewer: a light theme pushed by its config.
         var vh = try Harness.init(a, 10, 2);
         defer vh.deinit();
-        const light_fg: [4]f32 = .{ 0.10, 0.10, 0.10, 1.0 };
-        const light_bg: [4]f32 = .{ 0.97, 0.97, 0.97, 0.9 };
-        vh.screen.configured_fg = light_fg;
-        vh.screen.configured_bg = light_bg;
+        vh.screen.configure(theirs);
+        // What the viewer showed before the snapshot is no config.
+        vh.feed("\x1b]4;9;#00ff00\x07");
 
         var p = try Pool.init(a);
         defer p.deinit();
         const back = try restore(a, &p, buf.items);
         defer back.deinit();
-        keepViewerColors(back, vh.screen);
-
-        try testing.expectEqual(light_fg, back.default_fg);
-        try testing.expectEqual(light_fg, back.configured_fg);
-        try testing.expectEqual(light_bg, back.configured_bg);
-        if (app_set_bg) {
-            try testing.expectApproxEqAbs(@as(f32, 0x40) / 255.0, back.default_bg[0], 0.005);
-            try testing.expectApproxEqAbs(@as(f32, 0.0), back.default_bg[1], 0.005);
-        } else {
-            try testing.expectEqual(light_bg, back.default_bg);
-        }
-    }
-}
-
-test "snapshot: a restore keeps the viewer's configured palette and cursor colour" {
-    const a = testing.allocator;
-    // The daemon's screen: the built-in palette and no cursor colour,
-    // except that in the second case an app set palette 2 (OSC 4) and
-    // the cursor colour (OSC 12) itself.
-    inline for (.{ false, true }) |app_set| {
-        var h = try Harness.init(a, 10, 2);
-        defer h.deinit();
-        if (app_set) h.feed("\x1b]4;2;rgb:12/34/56\x1b\\\x1b]12;rgb:ff/00/ff\x1b\\");
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(a);
-        try serialize(h.screen, &buf, a);
-
-        // The viewer: a scheme and a cursor colour pushed by its config.
-        var vh = try Harness.init(a, 10, 2);
-        defer vh.deinit();
-        vh.screen.palette[1] = .{ 0xaa, 0x11, 0x22 };
-        vh.screen.palette[2] = .{ 0x33, 0xbb, 0x44 };
-        const cursor: [4]f32 = .{ 0.9, 0.5, 0.1, 1.0 };
-        vh.screen.cursor_color = cursor;
-
-        var p = try Pool.init(a);
-        defer p.deinit();
-        const back = try restore(a, &p, buf.items);
-        defer back.deinit();
-        keepViewerColors(back, vh.screen);
-
-        try testing.expectEqual([3]u8{ 0xaa, 0x11, 0x22 }, back.palette[1]);
-        try testing.expectEqual(palette_default_256[200], back.palette[200]);
-        if (app_set) {
-            try testing.expectEqual([3]u8{ 0x12, 0x34, 0x56 }, back.palette[2]);
-            try testing.expectEqual([4]f32{ 1.0, 0.0, 1.0, 1.0 }, back.cursor_color);
-        } else {
-            try testing.expectEqual([3]u8{ 0x33, 0xbb, 0x44 }, back.palette[2]);
-            try testing.expectEqual(cursor, back.cursor_color);
-        }
+        keepViewerSettings(back, vh.screen);
+        try @import("../grid/screen.zig").expectConfigured(back, want);
+        try testing.expectEqual(theirs, back.configured);
     }
 }
 

@@ -88,7 +88,7 @@ pub fn csiAux(self: *Screen, params: Event.Csi) void {
                 self.modify_other_keys = if (params.n_params >= 2)
                     @intCast(@min(params.params[1], 2))
                 else
-                    0;
+                    self.configured.modify_other_keys;
             }
         },
         'u' => {
@@ -396,7 +396,8 @@ pub fn respondDa(self: *Screen) void {
 
 pub fn decscusr(self: *Screen, ps: u32) void {
     self.cursor_shape = switch (ps) {
-        0, 1 => .block_blink,
+        0 => self.configured.cursor_shape,
+        1 => .block_blink,
         2 => .block_steady,
         3 => .underline_blink,
         4 => .underline_steady,

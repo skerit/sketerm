@@ -1853,7 +1853,6 @@ pub const Terminal = struct {
         const fresh = restored.screen;
         try fresh.setScrollbackCapacity(self.screen.scrollback_capacity);
         mux_snapshot.keepViewerSettings(fresh, self.screen);
-        mux_snapshot.keepViewerColors(fresh, self.screen);
         const viewer = viewplace.note(self.screen);
         restored.commitReplacing(&self.screen);
         if (viewer) |place| place.restore(self.screen);

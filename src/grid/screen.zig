@@ -413,11 +413,11 @@ pub const Screen = struct {
     default_fg: [4]f32 = .{ 0.92, 0.92, 0.92, 1.0 },
     default_bg: [4]f32 = .{ 0.10, 0.10, 0.10, 1.0 },
     cursor_color: [4]f32 = .{ 0, 0, 0, 0 },
-    /// What OSC 110/111 reset to — the CONFIGURED defaults, kept
-    /// separate because OSC 10/11 mutate default_fg/bg directly.
-    /// The Window sets these alongside default_fg/bg.
-    configured_fg: [4]f32 = .{ 0.92, 0.92, 0.92, 1.0 },
-    configured_bg: [4]f32 = .{ 0.10, 0.10, 0.10, 1.0 },
+    /// What the user's config says of what a program can change, and what
+    /// a reset (OSC 104, 110 to 112, `CSI 0 SP q`, `CSI > 4 m`) goes back
+    /// to. The daemon has no config: its screen keeps these
+    /// built-in values, a window replaces them with `configure`.
+    configured: Configured = .{},
 
     /// Selection (highlight) colors. Set via OSC 17 (bg) / 19 (fg),
     /// reset via OSC 117 / 119. Sentinel alpha=0 = "unset": the
@@ -536,6 +536,15 @@ pub const Screen = struct {
 
     /// Side-effect sink — optional callbacks invoked by apply.
     sink: Sink = .{},
+
+    pub const Configured = struct {
+        fg: [4]f32 = .{ 0.92, 0.92, 0.92, 1.0 },
+        bg: [4]f32 = .{ 0.10, 0.10, 0.10, 1.0 },
+        cursor_color: [4]f32 = .{ 0, 0, 0, 0 },
+        palette: [256][3]u8 = palette_default_256,
+        cursor_shape: CursorShape = .block_blink,
+        modify_other_keys: u8 = 0,
+    };
 
     pub const CursorShape = enum {
         block_blink,
@@ -4357,30 +4366,28 @@ pub const Screen = struct {
             // entries; with `; n [; n …]` reset only those indices.
             104 => {
                 if (rest.len == 0) {
-                    self.palette = palette_default_256;
+                    self.palette = self.configured.palette;
                 } else {
                     var it = std.mem.splitScalar(u8, rest, ';');
                     while (it.next()) |idx_str| {
                         if (std.fmt.parseInt(u8, idx_str, 10)) |idx| {
-                            self.palette[idx] = palette_default_256[idx];
+                            self.palette[idx] = self.configured.palette[idx];
                         } else |_| {}
                     }
                 }
                 self.dirty = true;
             },
-            // OSC 110 / 111 — fg / bg color reset to the configured
-            // defaults (not the compiled-in fallbacks).
+            // OSC 110 / 111 / 112 — fg / bg / cursor color reset.
             110 => {
-                self.default_fg = self.configured_fg;
+                self.default_fg = self.configured.fg;
                 self.dirty = true;
             },
             111 => {
-                self.default_bg = self.configured_bg;
+                self.default_bg = self.configured.bg;
                 self.dirty = true;
             },
-            // OSC 112 — cursor color reset (sentinel: alpha=0 → use fg).
             112 => {
-                self.cursor_color = .{ 0, 0, 0, 0 };
+                self.cursor_color = self.configured.cursor_color;
                 self.dirty = true;
             },
             1337 => self.handleOsc1337(rest),
@@ -5140,6 +5147,21 @@ pub const Screen = struct {
     fn tab(self: *Screen) void {
         self.col = self.nextTabStop(self.col);
         self.pending_wrap = false;
+    }
+
+    /// Take over what the config says now; what a program chose stays.
+    pub fn configure(self: *Screen, next: Configured) void {
+        const old = &self.configured;
+        if (std.meta.eql(self.default_fg, old.fg)) self.default_fg = next.fg;
+        if (std.meta.eql(self.default_bg, old.bg)) self.default_bg = next.bg;
+        if (std.meta.eql(self.cursor_color, old.cursor_color)) self.cursor_color = next.cursor_color;
+        for (&self.palette, old.palette, next.palette) |*entry, was, now| {
+            if (std.meta.eql(entry.*, was)) entry.* = now;
+        }
+        if (self.cursor_shape == old.cursor_shape) self.cursor_shape = next.cursor_shape;
+        if (self.modify_other_keys == old.modify_other_keys) self.modify_other_keys = next.modify_other_keys;
+        self.configured = next;
+        self.dirty = true;
     }
 
     /// Reset tab_stops to default every-8 columns. Sized to current cols.
@@ -6720,12 +6742,51 @@ test "OSC 4 sets palette entries; OSC 104 resets some or all, OSC 111 the backgr
     // Bare "104" (no semicolon at all) resets everything.
     s.onOsc("104");
     try std.testing.expectEqual(palette_default_256[3], s.palette[3]);
+}
 
-    // Bare "111" restores the configured bg.
-    s.configured_bg = .{ 0.5, 0.5, 0.5, 1.0 };
-    s.default_bg = .{ 0.0, 0.0, 0.0, 1.0 };
-    s.onOsc("111");
-    try std.testing.expectEqual(@as(f32, 0.5), s.default_bg[0]);
+/// A config unlike the built-in one in everything it can say.
+pub const test_config: Screen.Configured = .{
+    .fg = .{ 0.1, 0.1, 0.1, 1.0 },
+    .bg = .{ 0.9, 0.9, 0.9, 0.8 },
+    .cursor_color = .{ 0.9, 0.5, 0.1, 1.0 },
+    .palette = @splat(.{ 0xaa, 0x11, 0x22 }),
+    .cursor_shape = .bar_steady,
+    .modify_other_keys = 1,
+};
+
+pub fn expectConfigured(s: *const Screen, want: Screen.Configured) !void {
+    try std.testing.expectEqual(want, Screen.Configured{
+        .fg = s.default_fg,
+        .bg = s.default_bg,
+        .cursor_color = s.cursor_color,
+        .palette = s.palette,
+        .cursor_shape = s.cursor_shape,
+        .modify_other_keys = s.modify_other_keys,
+    });
+}
+
+test "colours, cursor shape and modifyOtherKeys go back to what is configured" {
+    const h = try Harness.open(10, 3);
+    defer h.close();
+    const s = h.screen;
+    s.dirty = false;
+    s.configure(test_config);
+    try std.testing.expect(s.dirty);
+    try expectConfigured(s, test_config);
+
+    // A new config leaves alone what a program chose.
+    h.feed("\x1b]10;#ff0000\x07\x1b]11;#ff0000\x07\x1b]12;#ff0000\x07\x1b]4;7;#ff0000\x07\x1b[4 q\x1b[>4;2m");
+    const red: [4]f32 = .{ 1, 0, 0, 1 };
+    var chosen = Screen.Configured{ .fg = red, .bg = red, .cursor_color = red, .cursor_shape = .underline_steady, .modify_other_keys = 2 };
+    chosen.palette[7] = .{ 255, 0, 0 };
+    s.configure(.{});
+    try expectConfigured(s, chosen);
+
+    s.configure(test_config);
+    h.feed("\x1b]110\x07\x1b]111\x07\x1b]112\x07\x1b]104;7\x07\x1b[0 q\x1b[>4m");
+    try expectConfigured(s, test_config);
+    h.feed("\x1b]4;7;#ff0000\x07\x1b]104\x07\x1b[3 q\x1b[ q");
+    try expectConfigured(s, test_config);
 }
 
 test "OSC 52 read: denied by default with empty reply, sink fired when allowed" {
