@@ -11,8 +11,10 @@
 //!
 //! Async-signal-safe by construction: the log fd is opened at install
 //! time, the record is formatted into a fixed buffer (no allocator, no
-//! printf) and written with one `write`. The handler then re-raises the
-//! signal with the default disposition, so core dumps still happen.
+//! printf) and written with one `write`. The return addresses follow it
+//! (`writeTrace`), as module and offset, which `addr2line -e` turns into
+//! lines. The handler then re-raises the signal with the default
+//! disposition, so core dumps still happen.
 //!
 //! libc only, no allocator - same constraints as mux/log.zig.
 
@@ -46,6 +48,11 @@ pub fn install() void {
 
     var buf: [4096]u8 = undefined;
     if (defaultPath(&buf)) |p| g.fd = openLog(p);
+    // The first call loads the unwinder, which a signal handler must not do.
+    if (has_backtrace) {
+        var warm: [1]?*anyopaque = undefined;
+        _ = backtrace(&warm, warm.len);
+    }
 
     var sa = std.mem.zeroes(c.struct_sigaction);
     platform.setSigAction(&sa, &onFatal);
@@ -105,8 +112,23 @@ fn onFatal(sig: c_int, info: [*c]c.siginfo_t, _: ?*anyopaque) callconv(.c) void 
     });
     if (g.fd >= 0) _ = c.write(g.fd, rec.ptr, rec.len);
     _ = c.write(2, rec.ptr, rec.len);
+    writeTrace(&.{ g.fd, 2 });
     // SA_RESETHAND already restored the default action.
     _ = c.raise(sig);
+}
+
+/// glibc and Darwin have these in libc; musl (the portable builds) has not.
+const has_backtrace = builtin.os.tag == .macos or (builtin.os.tag == .linux and builtin.abi.isGnu());
+extern "c" fn backtrace(buffer: [*]?*anyopaque, size: c_int) c_int;
+extern "c" fn backtrace_symbols_fd(buffer: [*]const ?*anyopaque, size: c_int, fd: c_int) void;
+
+/// The calling thread's return addresses to each fd, one per line. In a
+/// signal handler the first few are the handler's own.
+fn writeTrace(fds: []const c_int) void {
+    if (!has_backtrace) return;
+    var frames: [64]?*anyopaque = undefined;
+    const n = backtrace(&frames, frames.len);
+    for (fds) |fd| if (fd >= 0) backtrace_symbols_fd(&frames, n, fd);
 }
 
 /// si_addr for the fault signals. `_sifields` is an unnamed union in the
@@ -210,6 +232,19 @@ fn mkdirParents(z: [*:0]u8) void {
 // --- tests ------------------------------------------------------
 
 const t = std.testing;
+
+test "crashlog: the trace names a module and an offset per frame" {
+    if (!has_backtrace) return error.SkipZigTest;
+    var fds: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    defer _ = c.close(fds[0]);
+    writeTrace(&.{ -1, fds[1] });
+    _ = c.close(fds[1]);
+    var buf: [16384]u8 = undefined;
+    const n = c.read(fds[0], &buf, buf.len);
+    try t.expect(n > 0);
+    try t.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "[0x") != null);
+}
 
 test "crashlog: record names the signal and the breadcrumb" {
     var buf: [512]u8 = undefined;

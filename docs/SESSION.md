@@ -24551,6 +24551,10 @@ is `zig fmt`-clean under 0.16.
   60 of 60 quick "Ctrl+G, 3, Enter" on a busy machine. The palette and Ctrl+P use the same hold now.
 - Rename Symbol has the keyboard in its field, not on its button, and Enter renames. Enter also
   saves in Rename Bookmark and Move Bookmark to Folder.
+- A crash record is followed by where the program was, module and offset per frame
+  (`crashlog.writeTrace`; not in the musl builds). `addr2line -e` makes lines of them. The one
+  crash the full smoke-e2e met had left a core dump without memory: nib's shells leave it out
+  (`coredump_filter`), so the rig sets the filter for the window it starts.
 
 ## 2026-12-24: tabs in themes with padding
 
