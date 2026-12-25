@@ -4798,6 +4798,10 @@ pub const Daemon = struct {
         // another session, so the importer is safe to bring up here.
         if (dmabuf_egl.Importer.init(self.allocator)) |importer_value| {
             var importer = importer_value;
+            if (!@import("drmdev.zig").mayImportOn(importer.renderNode())) {
+                importer.deinit();
+                return self.dmabuf_capabilities.items;
+            }
             self.dmabuf_capabilities.ensureTotalCapacity(
                 self.allocator,
                 self.dmabuf_capabilities.items.len + importer.capabilities().len,
@@ -4816,11 +4820,12 @@ pub const Daemon = struct {
     }
 
     /// dev_t clients should allocate dmabufs on, resolved once per
-    /// daemon (0 = none, which keeps linux-dmabuf at v3).
+    /// daemon, after `dmabufCapabilities` (0 = none, which keeps
+    /// linux-dmabuf at v3).
     fn dmabufMainDevice(self: *Daemon) u64 {
         if (!self.drm_device_probed) {
             self.drm_device_probed = true;
-            self.drm_device = @import("drmdev.zig").mainDevice() orelse 0;
+            self.drm_device = @import("drmdev.zig").mainDevice(if (self.dmabuf_importer) |*importer| importer.renderNode() else null) orelse 0;
             if (self.drm_device == 0)
                 log.info("dmabuf feedback: no usable DRM render node, announcing linux-dmabuf v3", .{});
         }
@@ -4879,6 +4884,11 @@ pub const Daemon = struct {
         brain.advertise_dmabuf = s.gpu or c.getenv("SKETERM_MUX_DMABUF") != null;
         native.* = .{ .allocator = self.allocator, .tracker = tracker, .brain = brain };
         if (brain.advertise_dmabuf) {
+            // The importer has to sit on the card too: on the software
+            // driver it takes linear buffers only, and those are read
+            // out of the card's memory by the CPU, 5 s for a window. A
+            // worker's environment serves this one session.
+            if (s.gpu and self.isWorker()) _ = @import("../util/env.zig").unset("LIBGL_ALWAYS_SOFTWARE");
             brain.dmabuf_capabilities = self.dmabufCapabilities();
             // linux-dmabuf v4 needs a main device to point clients at;
             // without one the brain announces v3 (mpv and other

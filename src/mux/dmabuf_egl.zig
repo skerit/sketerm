@@ -143,6 +143,8 @@ const EGL_FALSE: EglBoolean = 0;
 const EGL_TRUE: EglBoolean = 1;
 const EGL_NONE: EglInt = 0x3038;
 const EGL_EXTENSIONS: EglInt = 0x3055;
+const EGL_DEVICE_EXT: EglInt = 0x322C;
+const EGL_DRM_RENDER_NODE_FILE_EXT: EglInt = 0x3377;
 const EGL_SURFACE_TYPE: EglInt = 0x3033;
 const EGL_PBUFFER_BIT: EglInt = 0x0001;
 const EGL_RENDERABLE_TYPE: EglInt = 0x3040;
@@ -205,6 +207,8 @@ const DestroySurface = *const fn (EglDisplay, EglSurface) callconv(.c) EglBoolea
 const MakeCurrent = *const fn (EglDisplay, EglSurface, EglSurface, EglContext) callconv(.c) EglBoolean;
 const QueryString = *const fn (EglDisplay, EglInt) callconv(.c) ?[*:0]const u8;
 const GetProcAddress = *const fn ([*:0]const u8) callconv(.c) ?*anyopaque;
+const QueryDisplayAttrib = *const fn (EglDisplay, EglInt, *EglAttrib) callconv(.c) EglBoolean;
+const QueryDeviceString = *const fn (?*anyopaque, EglInt) callconv(.c) ?[*:0]const u8;
 const CreateImage = *const fn (EglDisplay, EglContext, EglEnum, EglClientBuffer, [*]const EglInt) callconv(.c) EglImage;
 const DestroyImage = *const fn (EglDisplay, EglImage) callconv(.c) EglBoolean;
 const QueryFormats = *const fn (EglDisplay, EglInt, ?[*]EglInt, *EglInt) callconv(.c) EglBoolean;
@@ -269,6 +273,8 @@ const EglApi = struct {
     destroy_image: DestroyImage,
     query_formats: QueryFormats,
     query_modifiers: QueryModifiers,
+    query_display_attrib: ?QueryDisplayAttrib,
+    query_device_string: ?QueryDeviceString,
 };
 
 const GlApi = struct {
@@ -368,6 +374,8 @@ fn loadEgl() ?EglApi {
         .destroy_image = eglProc(DestroyImage, handle, get_proc, "eglDestroyImageKHR") orelse return null,
         .query_formats = eglProc(QueryFormats, handle, get_proc, "eglQueryDmaBufFormatsEXT") orelse return null,
         .query_modifiers = eglProc(QueryModifiers, handle, get_proc, "eglQueryDmaBufModifiersEXT") orelse return null,
+        .query_display_attrib = eglProc(QueryDisplayAttrib, handle, get_proc, "eglQueryDisplayAttribEXT"),
+        .query_device_string = eglProc(QueryDeviceString, handle, get_proc, "eglQueryDeviceStringEXT"),
     };
     success = true;
     return api;
@@ -704,6 +712,16 @@ pub const Importer = if (enabled) struct {
         _ = dlclose(self.egl.handle);
     }
 
+    /// The render node of the card this importer reads on; null when the
+    /// driver does not say, or is a software one.
+    pub fn renderNode(self: *const @This()) ?[:0]const u8 {
+        const attrib = self.egl.query_display_attrib orelse return null;
+        const string = self.egl.query_device_string orelse return null;
+        var device: EglAttrib = 0;
+        if (attrib(self.display, EGL_DEVICE_EXT, &device) == EGL_FALSE or device == 0) return null;
+        return std.mem.span(string(@ptrFromInt(@as(usize, @bitCast(device))), EGL_DRM_RENDER_NODE_FILE_EXT) orelse return null);
+    }
+
     pub fn capabilities(self: *const @This()) []const Capability {
         return self.caps.items;
     }
@@ -853,6 +871,11 @@ pub const Importer = if (enabled) struct {
 
     pub fn deinit(self: *@This()) void {
         _ = self;
+    }
+
+    pub fn renderNode(self: *const @This()) ?[:0]const u8 {
+        _ = self;
+        return null;
     }
 
     pub fn capabilities(self: *const @This()) []const Capability {

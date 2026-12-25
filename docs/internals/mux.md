@@ -128,23 +128,27 @@ primary selection, relative-pointer + pointer-constraints, text-input v3 (host I
 WITHIN-app dnd (`start_drag` state machine; the drop transfer is daemon-local via the `dnd_send`
 unit). Buffers are shm plus opt-in linux-dmabuf — per session via `SpawnReq.gpu` (`sketerm app
 --gpu`, MCP `launch_app gpu:true`, launcher right-click "Launch with GPU", config `gpu_apps`
-list) or daemon-wide via `SKETERM_MUX_DMABUF=1`; either announces the global AND drops the
-forced `LIBGL_ALWAYS_SOFTWARE`. **DMABUF policy:** native Linux builds runtime-load EGL/GLES
-(`-Ddmabuf-import`, `mux-portable` pins it off; never hard-link EGL/GLES/libdrm into
+list) or daemon-wide via `SKETERM_MUX_DMABUF=1`; either announces the global AND drops the forced
+`LIBGL_ALWAYS_SOFTWARE`. A `gpu` session also unsets an INHERITED one, for the app and for the
+worker's own importer: on the software driver the importer takes linear buffers only, as does Mesa
+for an app told of another card than it draws on, and the CPU reads those out of the card's memory
+at about 1 MB/s (5 s a frame, 2026-12). **DMABUF policy:** native Linux builds runtime-load
+EGL/GLES (`-Ddmabuf-import`, `mux-portable` pins it off; never hard-link EGL/GLES/libdrm into
 `sketerm-mux`) for modifier-backed ARGB/XRGB import, one importer per worker shared by its app
 channels, its non-external modifier capabilities unioned with the guaranteed LINEAR tuples. A
 LINEAR plane is classified by `DMA_BUF_IOCTL_SYNC` (`daemon.dmabufSync`): a REAL dma-buf (ioctl
-succeeds; immutable size) is mmapped, and anything answering ENOTTY -- a memfd, shm or plain
-file posing as a dma-buf -- is `DmabufMirror.linear_file`, read with `pread` at every commit and
-NEVER mapped, for the same reason as wl_shm pools below (the app can ftruncate it; a shrunk one
-costs it `wl_display.error` and its connection, not the daemon a SIGBUS). The daemon snapshots
-every committed buffer into a tight BGRA staging copy before `wl_buffer.release`, so
-transport/replay never reread released producer storage. **linux-dmabuf v4 feedback** is spoken
-whenever a main DRM device resolves (`src/mux/drmdev.zig` picks the first readable+writable
-`/dev/dri/renderD*`; `SKETERM_MUX_DRM_DEVICE` overrides) — mpv/mesa bind v4 and learn formats
-ONLY through feedback objects, so a v3-only announcement makes every GPU video output refuse to
-initialize. No device or an empty format table = the announcement stays at v3 and a v4 bind is a
-protocol error. `format_table` carries an fd the brain cannot emit, so it rides the
+succeeds; immutable size) is mmapped, and anything answering ENOTTY -- a memfd, shm or plain file
+posing as a dma-buf -- is `DmabufMirror.linear_file`, read with `pread` at every commit and NEVER
+mapped, for the same reason as wl_shm pools below (the app can ftruncate it; a shrunk one costs it
+`wl_display.error` and its connection, not the daemon a SIGBUS). The daemon snapshots every
+committed buffer into a tight BGRA staging copy before `wl_buffer.release`, so transport/replay
+never reread released producer storage. **linux-dmabuf v4 feedback** is spoken whenever a main DRM
+device resolves (`src/mux/drmdev.zig`: the card the importer reads on, else the first
+readable+writable `/dev/dri/renderD*`; `SKETERM_MUX_DRM_DEVICE` overrides, and an importer on
+another card is then not used, so only linear buffers are offered) — mpv/mesa bind v4 and learn
+formats ONLY through feedback objects, so a v3-only announcement makes every GPU video output
+refuse to initialize. No device or an empty format table = the announcement stays at v3 and a v4
+bind is a protocol error. `format_table` carries an fd the brain cannot emit, so it rides the
 `dmabuf_feedback` pipe unit and the daemon materializes the anon fd (same trick as
 `wl_keyboard.keymap`). Pre-v8 replicas have no feedback interface, so `Session.native_state_min`
 (6 legacy / 7 modifiers / 8 feedback) gates the native channel, keyed on the app binding dmabuf

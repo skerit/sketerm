@@ -263,8 +263,10 @@ pub const Pty = struct {
             // Mesa renders on the real GPU and presents dmabufs.
             // SKETERM_MUX_NO_SOFTGL=1 also opts out; an
             // explicit user value is respected.
-            if (!opts.gpu and
-                c.getenv("SKETERM_MUX_NO_SOFTGL") == null and
+            // A daemon started from a pane carries that pane's value.
+            if (opts.gpu)
+                _ = unsetEnv("LIBGL_ALWAYS_SOFTWARE")
+            else if (c.getenv("SKETERM_MUX_NO_SOFTGL") == null and
                 c.getenv("SKETERM_MUX_DMABUF") == null)
                 _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 0);
         }
@@ -724,6 +726,38 @@ test "writeAll reports hard failures without silently losing input" {
     try std.testing.expect(pty.writeAll("new episode").first_drop);
 }
 
+test "spawn: a GPU session draws on the card although the daemon's own shell says software" {
+    var saved: @import("util/env.zig").SavedSet(&.{"LIBGL_ALWAYS_SOFTWARE"}) = .{};
+    try saved.take();
+    defer saved.restore();
+    _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+    for ([_]bool{ true, false }) |gpu| {
+        var pty = try Pty.spawn(.{
+            .argv = &.{ "/bin/sh", "-c", "echo L=${LIBGL_ALWAYS_SOFTWARE-unset}." },
+            .wayland_display = "wl-test",
+            .gpu = gpu,
+        });
+        var out: [128]u8 = undefined;
+        const text = readUntil(&pty, &out, ".");
+        _ = pty.closeAndReap();
+        try std.testing.expect(std.mem.indexOf(u8, text, if (gpu) "L=unset." else "L=1.") != null);
+    }
+}
+
+/// What the child wrote, up to `end` or 10 s.
+fn readUntil(pty: *Pty, out: []u8, end: []const u8) []const u8 {
+    var len: usize = 0;
+    var tries: u32 = 0;
+    while (tries < 200 and std.mem.indexOf(u8, out[0..len], end) == null) : (tries += 1) {
+        var pfd = c.struct_pollfd{ .fd = pty.master_fd, .events = c.POLLIN, .revents = 0 };
+        if (c.poll(&pfd, 1, 50) <= 0) continue;
+        const n = c.read(pty.master_fd, out[len..].ptr, out.len - len);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    return out[0..len];
+}
+
 test "spawn: pane identity not exported is ABSENT in the child, never inherited" {
     // The spawning process stands in for a daemon started from inside a
     // pane: it carries a pane identity the child must not see.
@@ -738,17 +772,8 @@ test "spawn: pane identity not exported is ABSENT in the child, never inherited"
         .session_name = "durable-1",
     });
     var out: [256]u8 = undefined;
-    var len: usize = 0;
-    var tries: u32 = 0;
-    while (tries < 200 and std.mem.indexOf(u8, out[0..len], "K=") == null) : (tries += 1) {
-        var pfd = c.struct_pollfd{ .fd = pty.master_fd, .events = c.POLLIN, .revents = 0 };
-        if (c.poll(&pfd, 1, 50) <= 0) continue;
-        const n = c.read(pty.master_fd, out[len..].ptr, out.len - len);
-        if (n <= 0) break;
-        len += @intCast(n);
-    }
+    const text = readUntil(&pty, &out, "K=");
     _ = pty.closeAndReap();
-    const text = out[0..len];
     try std.testing.expect(std.mem.indexOf(u8, text, "P=unset") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "S=durable-1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "K=unset") != null);
