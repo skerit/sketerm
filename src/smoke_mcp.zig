@@ -10005,6 +10005,17 @@ const ReadHttp = struct {
         \\</body></html>
     ;
 
+    /// Half of a surrogate pair in the text, a button's name, the console and
+    /// a title, and a whole pair that a cut after three units goes through.
+    const half =
+        \\<!doctype html><html><head><title>wr-half</title></head><body><main><h1 id="h"></h1><p id="p"></p><p id="w"></p><button id="b"></button></main>
+        \\<script>
+        \\h.textContent = "HEAD \ud835. rest"; p.textContent = "PARA \ud835. rest"; b.textContent = "Go \ud835";
+        \\w.textContent = "ab\ud835\udc00cd"; b.onclick = function () { document.title = "clicked \udc00"; };
+        \\console.log("SAID \ud835. rest");
+        \\</script></body></html>
+    ;
+
     var g_long: []const u8 = "";
 
     fn start(self: *ReadHttp) bool {
@@ -10025,6 +10036,8 @@ const ReadHttp = struct {
             tcpserver.respondOk(afd, "text/html", second, "");
         } else if (eq(u8, path, "/late")) {
             tcpserver.respondOk(afd, "text/html", late, "");
+        } else if (eq(u8, path, "/half")) {
+            tcpserver.respondOk(afd, "text/html", half, "");
         } else if (eq(u8, path, "/s.js")) {
             tcpserver.respondOk(afd, "application/javascript", "void 0;", "");
         } else if (eq(u8, path, "/frame")) {
@@ -10171,7 +10184,6 @@ fn webScriptlessStage(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
 /// the DOM and from a capture; an older helper's explicit refusal; and
 /// no page-visible global after all of it.
 fn webReadStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
-    _ = rt;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10391,6 +10403,7 @@ fn webReadStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8
         if (capInt(r, "total_chars") != @as(i64, @intCast(http.long.len))) fail("wr: the response body is not the bytes served");
     }
     _ = capSc(arena, m.callTool("web_close", "{\"label\":\"wr\"}"), "wr: close captured", false);
+    halfStage(arena, &m, port, rt);
     m.closeStdinWait();
 
     // (11) An older helper: page reading refuses explicitly, find_text
@@ -10417,6 +10430,70 @@ fn webReadStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8
     findAfterNavigation(arena, &old, port, "wr: old");
     _ = capSc(arena, old.callTool("web_close", "{\"label\":\"wr\"}"), "wr: old close", false);
     old.closeStdinWait();
+}
+
+/// A page with half of a surrogate pair in its strings: every tool answers,
+/// with U+FFFD for the half. A helper before `lone-surrogates` dropped each
+/// such answer, and the call ran into its deadline.
+fn halfStage(arena: std.mem.Allocator, m: *Mcp, port: u16, rt: []const u8) void {
+    var args: [1024]u8 = undefined;
+    m.sendTool("web_open", std.fmt.bufPrint(&args, "{{\"url\":\"http://127.0.0.1:{d}/half\",\"label\":\"wr\"}}", .{port}) catch unreachable);
+    const opened = capSc(arena, m.recvLine(60_000), "wr: open half", false);
+    if (opened.get("snapshot_error") != null) fail("wr: the open of a page with half a pair has no tree");
+    if (!capSc(arena, m.callTool("capabilities", "{}"), "wr: half capabilities", false).get("web_lone_surrogates").?.bool)
+        fail("wr: the built helper does not report lone-surrogates");
+
+    const file = std.fmt.allocPrint(arena, "{s}/half.txt", .{rt}) catch unreachable;
+    for ([_]struct { code: []const u8, want: []const u8, format: []const u8 }{
+        .{ .code = "'\\\\ud835.'", .want = "\u{fffd}.", .format = "text" },
+        .{ .code = "({a: '\\\\ud835.', '\\\\udc00': 1})", .want = "{\"a\":\"\u{fffd}.\",\"\u{fffd}\":1}", .format = "json" },
+        .{ .code = "'\\\\ud835\\\\udc00.'", .want = "\u{1d400}.", .format = "text" },
+        // The way to the exact value.
+        .{ .code = "JSON.stringify('\\\\ud835.')", .want = "\"\\ud835.\"", .format = "text" },
+    }) |case| {
+        const r = capSc(arena, m.callTool("web_eval", std.fmt.bufPrint(&args, "{{\"code\":\"{s}\"}}", .{case.code}) catch unreachable), "wr: half eval", false);
+        const value = (r.get("value") orelse fail("wr: half eval has no value")).object.get("value").?;
+        const got = if (value == .string) value.string else std.json.Stringify.valueAlloc(arena, value, .{}) catch fail("oom");
+        if (!std.mem.eql(u8, got, case.want)) {
+            say(got);
+            fail("wr: half a pair in an eval's value");
+        }
+        const f = capSc(arena, m.callTool("web_eval", std.fmt.bufPrint(&args, "{{\"code\":\"{s}\",\"out_file\":\"{s}\"}}", .{ case.code, file }) catch unreachable), "wr: half eval to a file", false);
+        expectFact(f, "format", case.format, "wr: half eval's file format");
+        const wrote = readFileAlloc(arena, file) orelse fail("wr: half eval wrote no file");
+        if (!std.mem.eql(u8, wrote, case.want)) {
+            say(wrote);
+            fail("wr: half a pair in an eval's file");
+        }
+    }
+
+    _ = capSc(arena, m.callToolTimeout("web_wait", "{\"for\":\"idle\",\"timeout_ms\":15000}", 30_000), "wr: half idle", false);
+    expectContains(m.callToolTimeout("web_snapshot", "{\"mode\":\"full\"}", 30_000), "HEAD \u{fffd}. rest", "wr: half a pair in a snapshot");
+    const text = capSc(arena, m.callToolTimeout("web_read", "{}", 30_000), "wr: half read", false);
+    expectContains(scStr(text, "markdown", "wr: half read"), "PARA \u{fffd}. rest", "wr: half a pair in the text");
+    const source = capSc(arena, m.callToolTimeout("web_read", "{\"mode\":\"raw\"}", 30_000), "wr: half source", false);
+    expectContains(scStr(source, "body", "wr: half source"), ">PARA \u{fffd}. rest<", "wr: half a pair in the source");
+    const console = capSc(arena, m.callTool("web_console", "{}"), "wr: half console", false);
+    expectContains(scStr(console, "lines", "wr: half console"), "SAID \u{fffd}. rest", "wr: half a pair in the console");
+
+    // A piece of a text never ends between the halves of a pair.
+    const query = capSc(arena, m.callToolTimeout("web_query", "{\"kind\":\"find_text\",\"arg\":\"ab\u{1d400}\"}", 30_000), "wr: half query", false);
+    const found = scStr(query, "matches", "wr: half query");
+    const open = std.mem.indexOfScalar(u8, found, '[') orelse fail("wr: no text to expand");
+    const close = std.mem.indexOfScalarPos(u8, found, open, ']') orelse fail("wr: no text to expand");
+    const id = std.fmt.parseInt(u32, found[open + 1 .. close], 10) catch fail("wr: no id to expand");
+    for ([_]struct { off: u32, len: u32, want: []const u8 }{
+        .{ .off = 0, .len = 3, .want = "ab" },
+        .{ .off = 2, .len = 1, .want = "\u{1d400}" },
+        .{ .off = 2, .len = 3, .want = "\u{1d400}c" },
+    }) |piece| {
+        const r = capSc(arena, m.callToolTimeout("web_expand", std.fmt.bufPrint(&args, "{{\"id\":{d},\"offset\":{d},\"len\":{d}}}", .{ id, piece.off, piece.len }) catch unreachable, 30_000), "wr: half expand", false);
+        expectFact(r, "text", piece.want, "wr: a piece of a text cut through a pair");
+    }
+
+    _ = capSc(arena, m.callToolTimeout("web_act", "{\"action\":\"click\",\"name\":\"Go\"}", 30_000), "wr: half act", false);
+    _ = capSc(arena, m.callToolTimeout("web_wait", "{\"for\":\"title\",\"arg\":\"clicked \u{fffd}\",\"timeout_ms\":15000}", 30_000), "wr: half title", false);
+    _ = capSc(arena, m.callTool("web_close", "{\"label\":\"wr\"}"), "wr: half close", false);
 }
 
 /// find_text after a navigation and after a late render, never having
