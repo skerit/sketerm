@@ -618,252 +618,327 @@ pub fn parseAnnounce(line: []const u8) ?Announce {
 
 // ── tests ───────────────────────────────────────────────────────
 
-const TestNet = struct {
-    /// Queued datagrams per direction.
-    to_b: std.ArrayList([]u8) = .empty,
-    to_a: std.ArrayList([]u8) = .empty,
-    allocator: std.mem.Allocator,
-    /// Deterministic PRNG for loss simulation.
-    prng: std.Random.DefaultPrng,
+/// Two channels of one key and the network between them. Time is `now`,
+/// which only the test moves.
+const Link = struct {
+    /// The end that dialed, and the one that answers.
+    a: Channel,
+    b: Channel,
+    now: i64 = 0,
+    one_way_ms: i64 = 0,
     loss_pct: u8 = 0,
+    prng: std.Random.DefaultPrng = .init(42),
+    /// Datagrams under way to each end, oldest first.
+    to_a: std.ArrayList(Datagram) = .empty,
+    to_b: std.ArrayList(Datagram) = .empty,
+    /// Datagrams A sent, originals, repeats and lost ones alike.
+    sent_a: usize = 0,
+    /// The bytes that came out of each end.
+    a_got: std.ArrayList(u8) = .empty,
+    b_got: std.ArrayList(u8) = .empty,
 
-    fn emitToB(ctx: ?*anyopaque, d: []const u8) void {
-        const self: *TestNet = @ptrCast(@alignCast(ctx.?));
-        if (self.prng.random().intRangeAtMost(u8, 0, 99) < self.loss_pct) return;
-        const copy = self.allocator.dupe(u8, d) catch return;
-        self.to_b.append(self.allocator, copy) catch {};
+    const gpa = std.testing.allocator;
+    const Datagram = struct { at: i64, data: []u8 };
+
+    fn init() Link {
+        var key: [KEY_LEN]u8 = undefined;
+        for (&key, 0..) |*b, i| b.* = @truncate(i * 7 + 3);
+        return .{ .a = Channel.init(gpa, key, true), .b = Channel.init(gpa, key, false) };
     }
 
-    fn emitToA(ctx: ?*anyopaque, d: []const u8) void {
-        const self: *TestNet = @ptrCast(@alignCast(ctx.?));
-        if (self.prng.random().intRangeAtMost(u8, 0, 99) < self.loss_pct) return;
-        const copy = self.allocator.dupe(u8, d) catch return;
-        self.to_a.append(self.allocator, copy) catch {};
+    fn deinit(self: *Link) void {
+        self.a.deinit();
+        self.b.deinit();
+        for ([_]*std.ArrayList(Datagram){ &self.to_a, &self.to_b }) |queue| {
+            for (queue.items) |d| gpa.free(d.data);
+            queue.deinit(gpa);
+        }
+        self.a_got.deinit(gpa);
+        self.b_got.deinit(gpa);
     }
 
-    fn deinit(self: *TestNet) void {
-        for (self.to_a.items) |d| self.allocator.free(d);
-        for (self.to_b.items) |d| self.allocator.free(d);
-        self.to_a.deinit(self.allocator);
-        self.to_b.deinit(self.allocator);
+    fn put(self: *Link, queue: *std.ArrayList(Datagram), data: []const u8) void {
+        if (self.prng.random().uintLessThan(u8, 100) < self.loss_pct) return;
+        const copy = gpa.dupe(u8, data) catch @panic("OOM");
+        queue.append(gpa, .{ .at = self.now + self.one_way_ms, .data = copy }) catch @panic("OOM");
+    }
+
+    fn emitToA(ctx: ?*anyopaque, data: []const u8) void {
+        const self: *Link = @ptrCast(@alignCast(ctx.?));
+        self.put(&self.to_a, data);
+    }
+
+    fn emitToB(ctx: ?*anyopaque, data: []const u8) void {
+        const self: *Link = @ptrCast(@alignCast(ctx.?));
+        self.sent_a += 1;
+        self.put(&self.to_b, data);
+    }
+
+    fn sendA(self: *Link, bytes: []const u8) !void {
+        try self.a.send(bytes, self.now, emitToB, self);
+    }
+
+    fn sendB(self: *Link, bytes: []const u8) !void {
+        try self.b.send(bytes, self.now, emitToA, self);
+    }
+
+    fn tickA(self: *Link) void {
+        _ = self.a.tick(self.now, emitToB, self);
+    }
+
+    fn tickB(self: *Link) void {
+        _ = self.b.tick(self.now, emitToA, self);
+    }
+
+    fn handB(self: *Link, data: []const u8) !void {
+        _ = try self.b.onDatagram(data, self.now, &self.b_got, emitToA, self);
+    }
+
+    /// The next datagram that is due at B arrives; false without one.
+    fn oneToB(self: *Link) !bool {
+        if (self.to_b.items.len == 0 or self.to_b.items[0].at > self.now) return false;
+        const d = self.to_b.orderedRemove(0);
+        defer gpa.free(d.data);
+        try self.handB(d.data);
+        return true;
+    }
+
+    fn allToB(self: *Link) !void {
+        while (try self.oneToB()) {}
+    }
+
+    fn allToA(self: *Link) !void {
+        while (self.to_a.items.len > 0 and self.to_a.items[0].at <= self.now) {
+            const d = self.to_a.orderedRemove(0);
+            defer gpa.free(d.data);
+            _ = try self.a.onDatagram(d.data, self.now, &self.a_got, emitToB, self);
+        }
+    }
+
+    /// The datagrams `from`..`to` on their way to B are lost.
+    fn lose(self: *Link, from: usize, to: usize) void {
+        for (from..to) |_| gpa.free(self.to_b.orderedRemove(from).data);
+    }
+
+    /// `ms` later: what is due arrives, then both ends do what is due.
+    fn step(self: *Link, ms: i64) !void {
+        self.now += ms;
+        try self.allToB();
+        try self.allToA();
+        self.tickA();
+        self.tickB();
     }
 };
 
-test "rudp: bulk transfer survives 30% loss, in order" {
-    const a = std.testing.allocator;
-    var key: [KEY_LEN]u8 = undefined;
-    for (&key, 0..) |*b, i| b.* = @truncate(i * 7 + 3);
-
-    var net = TestNet{ .allocator = a, .prng = std.Random.DefaultPrng.init(42), .loss_pct = 30 };
-    defer net.deinit();
-    var ca = Channel.init(a, key, true);
-    defer ca.deinit();
-    var cb = Channel.init(a, key, false);
-    defer cb.deinit();
-
-    // 64 KB deterministic payload.
-    var payload: [65536]u8 = undefined;
+/// `len` bytes that no two places have alike; the caller frees them.
+fn testPayload(len: usize) ![]u8 {
+    const payload = try std.testing.allocator.alloc(u8, len);
     var prng = std.Random.DefaultPrng.init(7);
-    prng.random().bytes(&payload);
+    prng.random().bytes(payload);
+    return payload;
+}
 
-    var received: std.ArrayList(u8) = .empty;
-    defer received.deinit(a);
-
-    var now: i64 = 0;
-    try ca.send(&payload, now, TestNet.emitToB, @ptrCast(&net));
-
-    var rounds: u32 = 0;
-    while (received.items.len < payload.len and rounds < 20000) : (rounds += 1) {
-        now += 17;
-        // Drain network both ways.
-        while (net.to_b.items.len > 0) {
-            const d = net.to_b.orderedRemove(0);
-            defer a.free(d);
-            _ = try cb.onDatagram(d, now, &received, TestNet.emitToA, @ptrCast(&net));
-        }
-        var sink_a: std.ArrayList(u8) = .empty;
-        defer sink_a.deinit(a);
-        while (net.to_a.items.len > 0) {
-            const d = net.to_a.orderedRemove(0);
-            defer a.free(d);
-            _ = try ca.onDatagram(d, now, &sink_a, TestNet.emitToB, @ptrCast(&net));
-        }
-        _ = ca.tick(now, TestNet.emitToB, @ptrCast(&net));
-        _ = cb.tick(now, TestNet.emitToA, @ptrCast(&net));
+test "rudp: bulk transfer survives 30% loss, in order" {
+    var l = Link.init();
+    defer l.deinit();
+    l.loss_pct = 30;
+    const payload = try testPayload(65536);
+    defer std.testing.allocator.free(payload);
+    try l.sendA(payload);
+    for (0..20_000) |_| {
+        if (l.b_got.items.len >= payload.len) break;
+        try l.step(17);
     }
-
-    try std.testing.expectEqual(payload.len, received.items.len);
-    try std.testing.expectEqualSlices(u8, &payload, received.items);
+    try std.testing.expectEqualSlices(u8, payload, l.b_got.items);
 }
 
 test "rudp: replayed and tampered datagrams are rejected" {
-    const a = std.testing.allocator;
-    const key: [KEY_LEN]u8 = @splat(9);
-    var net = TestNet{ .allocator = a, .prng = std.Random.DefaultPrng.init(1) };
-    defer net.deinit();
-    var ca = Channel.init(a, key, true);
-    defer ca.deinit();
-    var cb = Channel.init(a, key, false);
-    defer cb.deinit();
+    var l = Link.init();
+    defer l.deinit();
+    try l.sendA("hello");
+    try std.testing.expectEqual(@as(usize, 1), l.to_b.items.len);
+    try l.handB(l.to_b.items[0].data);
+    try std.testing.expectEqualStrings("hello", l.b_got.items);
 
-    var received: std.ArrayList(u8) = .empty;
-    defer received.deinit(a);
-
-    try ca.send("hello", 0, TestNet.emitToB, @ptrCast(&net));
-    try std.testing.expectEqual(@as(usize, 1), net.to_b.items.len);
-    const dgram = net.to_b.items[0];
-
-    // First delivery works.
-    _ = try cb.onDatagram(dgram, 0, &received, TestNet.emitToA, @ptrCast(&net));
-    try std.testing.expectEqualStrings("hello", received.items);
-
-    // Replay: dropped (nothing delivered twice).
-    _ = try cb.onDatagram(dgram, 0, &received, TestNet.emitToA, @ptrCast(&net));
-    try std.testing.expectEqualStrings("hello", received.items);
-
+    // Replay: nothing is delivered twice.
+    try l.handB(l.to_b.items[0].data);
     // Tamper: flip a ciphertext byte of a fresh datagram.
-    try ca.send("world", 0, TestNet.emitToB, @ptrCast(&net));
-    const d2 = net.to_b.items[net.to_b.items.len - 1];
-    d2[HDR_LEN] ^= 0x40;
-    _ = try cb.onDatagram(d2, 0, &received, TestNet.emitToA, @ptrCast(&net));
-    try std.testing.expectEqualStrings("hello", received.items);
-
+    try l.sendA("world");
+    l.to_b.items[1].data[HDR_LEN] ^= 0x40;
+    try l.handB(l.to_b.items[1].data);
     // Wrong key: a third party can't even produce a valid packet.
-    const key2: [KEY_LEN]u8 = @splat(8);
-    var cx = Channel.init(a, key2, true);
-    defer cx.deinit();
-    try cx.send("evil", 0, TestNet.emitToB, @ptrCast(&net));
-    const d3 = net.to_b.items[net.to_b.items.len - 1];
-    _ = try cb.onDatagram(d3, 0, &received, TestNet.emitToA, @ptrCast(&net));
-    try std.testing.expectEqualStrings("hello", received.items);
+    var stranger = Channel.init(std.testing.allocator, @splat(8), true);
+    defer stranger.deinit();
+    try stranger.send("evil", 0, Link.emitToB, &l);
+    try l.handB(l.to_b.items[2].data);
+    try std.testing.expectEqualStrings("hello", l.b_got.items);
 }
 
 test "rudp: retransmission recovers a fully-dropped window" {
-    const a = std.testing.allocator;
-    const key: [KEY_LEN]u8 = @splat(3);
-    var net = TestNet{ .allocator = a, .prng = std.Random.DefaultPrng.init(2), .loss_pct = 100 };
-    defer net.deinit();
-    var ca = Channel.init(a, key, true);
-    defer ca.deinit();
-    var cb = Channel.init(a, key, false);
-    defer cb.deinit();
-
-    var received: std.ArrayList(u8) = .empty;
-    defer received.deinit(a);
-
-    try ca.send("important", 0, TestNet.emitToB, @ptrCast(&net));
-    try std.testing.expectEqual(@as(usize, 0), net.to_b.items.len); // eaten
+    var l = Link.init();
+    defer l.deinit();
+    l.loss_pct = 100;
+    try l.sendA("important");
+    // Each repeat waits twice as long as the one before: 500 ms, then 1000.
+    for (0..60) |_| try l.step(50);
+    try std.testing.expectEqual(@as(usize, 3), l.sent_a);
+    try std.testing.expectEqual(@as(usize, 0), l.to_b.items.len); // eaten
 
     // Heal the network; RTO fires; data arrives.
-    net.loss_pct = 0;
-    var now: i64 = 0;
-    var rounds: u32 = 0;
-    while (received.items.len == 0 and rounds < 100) : (rounds += 1) {
-        now += 50;
-        _ = ca.tick(now, TestNet.emitToB, @ptrCast(&net));
-        while (net.to_b.items.len > 0) {
-            const d = net.to_b.orderedRemove(0);
-            defer a.free(d);
-            _ = try cb.onDatagram(d, now, &received, TestNet.emitToA, @ptrCast(&net));
-        }
+    l.loss_pct = 0;
+    for (0..100) |_| {
+        if (l.b_got.items.len > 0) break;
+        try l.step(50);
     }
-    try std.testing.expectEqualStrings("important", received.items);
+    try std.testing.expectEqualStrings("important", l.b_got.items);
 }
 
 test "rudp: reorder buffer releases the run behind one lost segment" {
-    const a = std.testing.allocator;
-    const key: [KEY_LEN]u8 = @splat(5);
-    var net = TestNet{ .allocator = a, .prng = std.Random.DefaultPrng.init(3) };
-    defer net.deinit();
-    var ca = Channel.init(a, key, true);
-    defer ca.deinit();
-    var cb = Channel.init(a, key, false);
-    defer cb.deinit();
+    var l = Link.init();
+    defer l.deinit();
+    const payload = try testPayload(SEG_MAX * 10);
+    defer std.testing.allocator.free(payload);
+    try l.sendA(payload);
+    try std.testing.expectEqual(@as(usize, 10), l.to_b.items.len);
 
-    var received: std.ArrayList(u8) = .empty;
-    defer received.deinit(a);
-
-    // Ten full segments in one send.
-    const payload = try a.alloc(u8, SEG_MAX * 10);
-    defer a.free(payload);
-    var prng = std.Random.DefaultPrng.init(11);
-    prng.random().bytes(payload);
-    try ca.send(payload, 0, TestNet.emitToB, @ptrCast(&net));
-    try std.testing.expectEqual(@as(usize, 10), net.to_b.items.len);
-
-    // Drop segment 0; deliver 1..9 out of order — nothing reaches the
-    // stream yet, but everything is buffered.
-    a.free(net.to_b.orderedRemove(0));
-    while (net.to_b.items.len > 0) {
-        const d = net.to_b.orderedRemove(0);
-        defer a.free(d);
-        _ = try cb.onDatagram(d, 0, &received, TestNet.emitToA, @ptrCast(&net));
-    }
-    try std.testing.expectEqual(@as(usize, 0), received.items.len);
-    try std.testing.expectEqual(@as(usize, 9), cb.reorder.items.len);
+    // Without segment 0 nothing reaches the stream yet, but everything is
+    // buffered.
+    l.lose(0, 1);
+    try l.allToB();
+    try std.testing.expectEqual(@as(usize, 0), l.b_got.items.len);
+    try std.testing.expectEqual(@as(usize, 9), l.b.reorder.items.len);
 
     // The receiver's duplicate acks trigger a fast retransmit of the
     // head — one datagram releases the whole run.
-    while (net.to_a.items.len > 0) {
-        const d = net.to_a.orderedRemove(0);
-        defer a.free(d);
-        var sink: std.ArrayList(u8) = .empty;
-        defer sink.deinit(a);
-        _ = try ca.onDatagram(d, 0, &sink, TestNet.emitToB, @ptrCast(&net));
-    }
-    _ = ca.tick(1000, TestNet.emitToB, @ptrCast(&net)); // RTO backstop if dup-acks were < 3
-    try std.testing.expect(net.to_b.items.len >= 1);
-    while (net.to_b.items.len > 0) {
-        const d = net.to_b.orderedRemove(0);
-        defer a.free(d);
-        _ = try cb.onDatagram(d, 1000, &received, TestNet.emitToA, @ptrCast(&net));
-    }
-    try std.testing.expectEqualSlices(u8, payload, received.items);
-    try std.testing.expectEqual(@as(usize, 0), cb.reorder.items.len);
+    try l.allToA();
+    l.now = 1000;
+    l.tickA(); // RTO backstop if dup-acks were < 3
+    try std.testing.expect(l.to_b.items.len >= 1);
+    try l.allToB();
+    try std.testing.expectEqualSlices(u8, payload, l.b_got.items);
+    try std.testing.expectEqual(@as(usize, 0), l.b.reorder.items.len);
 }
 
 test "rudp: duplicate acks fast-retransmit the head before the RTO" {
-    const a = std.testing.allocator;
-    const key: [KEY_LEN]u8 = @splat(6);
-    var net = TestNet{ .allocator = a, .prng = std.Random.DefaultPrng.init(4) };
-    defer net.deinit();
-    var ca = Channel.init(a, key, true);
-    defer ca.deinit();
-    var cb = Channel.init(a, key, false);
-    defer cb.deinit();
-
-    var received: std.ArrayList(u8) = .empty;
-    defer received.deinit(a);
-
-    const payload = try a.alloc(u8, SEG_MAX * 5);
-    defer a.free(payload);
-    @memset(payload, 0xab);
-    try ca.send(payload, 0, TestNet.emitToB, @ptrCast(&net));
-    a.free(net.to_b.orderedRemove(0)); // lose the head
+    var l = Link.init();
+    defer l.deinit();
+    const payload = try testPayload(SEG_MAX * 5);
+    defer std.testing.allocator.free(payload);
+    try l.sendA(payload);
+    l.lose(0, 1);
 
     // Receiver acks each stray segment at the same cumulative value.
-    while (net.to_b.items.len > 0) {
-        const d = net.to_b.orderedRemove(0);
-        defer a.free(d);
-        _ = try cb.onDatagram(d, 0, &received, TestNet.emitToA, @ptrCast(&net));
-        _ = cb.tick(0, TestNet.emitToA, @ptrCast(&net));
-    }
+    while (try l.oneToB()) l.tickB();
     // Feed those duplicate acks to the sender WITHOUT advancing time:
     // the head must be resent by dup-ack logic alone.
-    while (net.to_a.items.len > 0) {
-        const d = net.to_a.orderedRemove(0);
-        defer a.free(d);
-        var sink: std.ArrayList(u8) = .empty;
-        defer sink.deinit(a);
-        _ = try ca.onDatagram(d, 0, &sink, TestNet.emitToB, @ptrCast(&net));
+    try l.allToA();
+    try std.testing.expect(l.to_b.items.len >= 1); // fast retransmit fired at t=0
+    try l.allToB();
+    try std.testing.expectEqualSlices(u8, payload, l.b_got.items);
+}
+
+test "rudp: a steady 300ms path never retransmits and the window outgrows 128 segments" {
+    var l = Link.init();
+    defer l.deinit();
+    l.one_way_ms = 150;
+    const segs = 400;
+    const payload = try testPayload(SEG_MAX * segs);
+    defer std.testing.allocator.free(payload);
+    try l.sendA(payload);
+    var max_flight: usize = 0;
+    for (0..2000) |_| {
+        if (l.b_got.items.len >= payload.len) break;
+        try l.step(5);
+        max_flight = @max(max_flight, l.a.flight().len);
     }
-    try std.testing.expect(net.to_b.items.len >= 1); // fast retransmit fired at t=0
-    while (net.to_b.items.len > 0) {
-        const d = net.to_b.orderedRemove(0);
-        defer a.free(d);
-        _ = try cb.onDatagram(d, 0, &received, TestNet.emitToA, @ptrCast(&net));
+    try std.testing.expectEqualSlices(u8, payload, l.b_got.items);
+    // The old fixed 80ms timer resent every segment of this path.
+    try std.testing.expectEqual(@as(usize, segs), l.sent_a);
+    try std.testing.expect(max_flight > 128);
+    try std.testing.expect(l.a.rto_ms >= 300);
+}
+
+test "rudp: 1.25 MB over a lossy 100ms path arrives intact with bounded resends" {
+    var l = Link.init();
+    defer l.deinit();
+    l.one_way_ms = 50;
+    l.loss_pct = 3;
+    // Enough that the backlog moves up while it still holds data.
+    const payload = try testPayload(BACKLOG_COMPACT + (1 << 18));
+    defer std.testing.allocator.free(payload);
+    try l.sendA(payload);
+    for (0..20_000) |_| {
+        if (l.b_got.items.len >= payload.len) break;
+        try l.step(5);
     }
-    try std.testing.expectEqualSlices(u8, payload, received.items);
+    try std.testing.expectEqualSlices(u8, payload, l.b_got.items);
+    const segs = (payload.len + SEG_MAX - 1) / SEG_MAX;
+    // 3% loss each way; repairs should stay far below resending everything.
+    try std.testing.expect(l.sent_a < segs + segs / 4);
+}
+
+test "rudp: a contiguous burst loss is resent whole from one hole report" {
+    var l = Link.init();
+    defer l.deinit();
+    l.a.cwnd = 128;
+    const payload = try testPayload(SEG_MAX * 100);
+    defer std.testing.allocator.free(payload);
+    try l.sendA(payload);
+    try std.testing.expectEqual(@as(usize, 100), l.to_b.items.len);
+
+    // Lose segments 10..29 in one burst; the rest arrives.
+    l.lose(10, 30);
+    try l.allToB();
+    l.tickB();
+    l.now = 1;
+    try l.allToA();
+    // Exactly the 20 missing segments, each once, without waiting for an RTO.
+    try std.testing.expectEqual(@as(usize, 20), l.to_b.items.len);
+    l.now = 2;
+    try l.allToB();
+    try std.testing.expectEqualSlices(u8, payload, l.b_got.items);
+}
+
+test "rudp: a spurious RTO does not resend the flight the receiver already holds" {
+    var l = Link.init();
+    defer l.deinit();
+    l.a.cwnd = 64;
+    const payload = try testPayload(SEG_MAX * 50);
+    defer std.testing.allocator.free(payload);
+    try l.sendA(payload);
+    // The path stalls past the RTO: a small go-back-N burst goes out.
+    l.now = RTO_INIT_MS + 1;
+    l.tickA();
+    try std.testing.expectEqual(@as(usize, 50 + CWND_MIN), l.to_b.items.len);
+    try std.testing.expect(l.a.go_back_n);
+
+    // Then the delayed originals 0..39 land and their ack comes back.
+    l.lose(40, l.to_b.items.len);
+    l.now = 600;
+    try l.allToB();
+    l.tickB();
+    l.now = 601;
+    try l.allToA();
+    try std.testing.expect(!l.a.go_back_n);
+    try std.testing.expectEqual(@as(usize, 0), l.to_b.items.len);
+    try std.testing.expectEqual(@as(usize, 10), l.a.flight().len);
+}
+
+test "rudp: acks piggybacked on reverse data are not duplicate acks" {
+    var l = Link.init();
+    defer l.deinit();
+    const payload = try testPayload(SEG_MAX * 20);
+    defer std.testing.allocator.free(payload);
+    try l.sendA(payload);
+    try l.sendB(payload);
+    const a_sent = l.to_b.items.len;
+
+    // B's data was sent before it saw any of A's, so it all carries
+    // ack 0. That is B being busy, not B missing A's head.
+    try l.allToA();
+    try std.testing.expect(!l.a.in_recovery);
+    try std.testing.expectEqual(a_sent, l.to_b.items.len);
+    try std.testing.expectEqualSlices(u8, payload[0 .. SEG_MAX * CWND_START], l.a_got.items);
 }
 
 test "rudp: key hex round-trip" {
@@ -889,231 +964,6 @@ test "rudp: queuedBytes includes the window and unsent backlog" {
     try channel.send(bytes, 0, Drop.emit, null);
     try std.testing.expectEqual(bytes.len, channel.queuedBytes());
     try std.testing.expect(channel.backlog.items.len > 0);
-}
-
-/// A network with a fixed one-way delay, for timing-sensitive tests.
-const DelayNet = struct {
-    allocator: std.mem.Allocator,
-    one_way_ms: i64,
-    now: i64 = 0,
-    /// Datagrams A emitted (originals and retransmits alike).
-    sent_a: usize = 0,
-    /// Random loss in both directions, for the stress test.
-    loss_pct: u8 = 0,
-    prng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(99),
-    queue: std.ArrayList(Pending) = .empty,
-
-    const Pending = struct { at: i64, to_b: bool, data: []u8 };
-
-    fn push(self: *DelayNet, to_b: bool, d: []const u8) void {
-        if (self.loss_pct > 0 and self.prng.random().intRangeAtMost(u8, 0, 99) < self.loss_pct) return;
-        const copy = self.allocator.dupe(u8, d) catch return;
-        self.queue.append(self.allocator, .{ .at = self.now + self.one_way_ms, .to_b = to_b, .data = copy }) catch self.allocator.free(copy);
-    }
-
-    fn emitToB(ctx: ?*anyopaque, d: []const u8) void {
-        const self: *DelayNet = @ptrCast(@alignCast(ctx.?));
-        self.sent_a += 1;
-        self.push(true, d);
-    }
-
-    fn emitToA(ctx: ?*anyopaque, d: []const u8) void {
-        const self: *DelayNet = @ptrCast(@alignCast(ctx.?));
-        self.push(false, d);
-    }
-
-    /// Advance by `dt` ms, delivering every datagram now due in order, then tick both ends.
-    fn step(self: *DelayNet, dt: i64, ca: *Channel, cb: *Channel, b_rx: *std.ArrayList(u8)) !void {
-        self.now += dt;
-        var sink: std.ArrayList(u8) = .empty;
-        defer sink.deinit(self.allocator);
-        var i: usize = 0;
-        while (i < self.queue.items.len) {
-            const p = self.queue.items[i];
-            if (p.at > self.now) {
-                i += 1;
-                continue;
-            }
-            _ = self.queue.orderedRemove(i);
-            defer self.allocator.free(p.data);
-            if (p.to_b) {
-                _ = try cb.onDatagram(p.data, self.now, b_rx, emitToA, @ptrCast(self));
-            } else {
-                _ = try ca.onDatagram(p.data, self.now, &sink, emitToB, @ptrCast(self));
-            }
-        }
-        _ = ca.tick(self.now, emitToB, @ptrCast(self));
-        _ = cb.tick(self.now, emitToA, @ptrCast(self));
-    }
-
-    fn deinit(self: *DelayNet) void {
-        for (self.queue.items) |p| self.allocator.free(p.data);
-        self.queue.deinit(self.allocator);
-    }
-};
-
-test "rudp: a steady 300ms path never retransmits and the window outgrows 128 segments" {
-    const a = std.testing.allocator;
-    const key: [KEY_LEN]u8 = @splat(12);
-    var net = DelayNet{ .allocator = a, .one_way_ms = 150 };
-    defer net.deinit();
-    var ca = Channel.init(a, key, true);
-    defer ca.deinit();
-    var cb = Channel.init(a, key, false);
-    defer cb.deinit();
-    var received: std.ArrayList(u8) = .empty;
-    defer received.deinit(a);
-
-    const segs = 400;
-    const payload = try a.alloc(u8, SEG_MAX * segs);
-    defer a.free(payload);
-    var prng = std.Random.DefaultPrng.init(21);
-    prng.random().bytes(payload);
-    try ca.send(payload, 0, DelayNet.emitToB, @ptrCast(&net));
-
-    var max_flight: usize = 0;
-    var rounds: usize = 0;
-    while (received.items.len < payload.len and rounds < 2000) : (rounds += 1) {
-        try net.step(5, &ca, &cb, &received);
-        max_flight = @max(max_flight, ca.flight().len);
-    }
-    try std.testing.expectEqualSlices(u8, payload, received.items);
-    // The old fixed 80ms timer resent every segment of this path.
-    try std.testing.expectEqual(@as(usize, segs), net.sent_a);
-    try std.testing.expect(max_flight > 128);
-    try std.testing.expect(ca.rto_ms >= 300);
-}
-
-test "rudp: 2 MB over a lossy 100ms path arrives intact with bounded resends" {
-    const a = std.testing.allocator;
-    const key: [KEY_LEN]u8 = @splat(16);
-    var net = DelayNet{ .allocator = a, .one_way_ms = 50, .loss_pct = 3 };
-    defer net.deinit();
-    var ca = Channel.init(a, key, true);
-    defer ca.deinit();
-    var cb = Channel.init(a, key, false);
-    defer cb.deinit();
-    var received: std.ArrayList(u8) = .empty;
-    defer received.deinit(a);
-
-    const payload = try a.alloc(u8, 2 << 20);
-    defer a.free(payload);
-    var prng = std.Random.DefaultPrng.init(23);
-    prng.random().bytes(payload);
-    try ca.send(payload, 0, DelayNet.emitToB, @ptrCast(&net));
-
-    var rounds: usize = 0;
-    while (received.items.len < payload.len and rounds < 20_000) : (rounds += 1) {
-        try net.step(5, &ca, &cb, &received);
-    }
-    try std.testing.expectEqualSlices(u8, payload, received.items);
-    const segs = (payload.len + SEG_MAX - 1) / SEG_MAX;
-    // 3% loss each way; repairs should stay far below resending everything.
-    try std.testing.expect(net.sent_a < segs + segs / 4);
-}
-
-test "rudp: a contiguous burst loss is resent whole from one hole report" {
-    const a = std.testing.allocator;
-    const key: [KEY_LEN]u8 = @splat(13);
-    var net = TestNet{ .allocator = a, .prng = std.Random.DefaultPrng.init(5) };
-    defer net.deinit();
-    var ca = Channel.init(a, key, true);
-    defer ca.deinit();
-    var cb = Channel.init(a, key, false);
-    defer cb.deinit();
-    var received: std.ArrayList(u8) = .empty;
-    defer received.deinit(a);
-
-    ca.cwnd = 128;
-    const payload = try a.alloc(u8, SEG_MAX * 100);
-    defer a.free(payload);
-    var prng = std.Random.DefaultPrng.init(17);
-    prng.random().bytes(payload);
-    try ca.send(payload, 0, TestNet.emitToB, @ptrCast(&net));
-    try std.testing.expectEqual(@as(usize, 100), net.to_b.items.len);
-
-    // Lose segments 10..29 in one burst; the rest arrives.
-    for (net.to_b.items, 0..) |d, i| {
-        if (i >= 10 and i < 30) continue;
-        _ = try cb.onDatagram(d, 0, &received, TestNet.emitToA, @ptrCast(&net));
-    }
-    for (net.to_b.items) |d| a.free(d);
-    net.to_b.clearRetainingCapacity();
-    _ = cb.tick(0, TestNet.emitToA, @ptrCast(&net));
-
-    var sink: std.ArrayList(u8) = .empty;
-    defer sink.deinit(a);
-    for (net.to_a.items) |d| _ = try ca.onDatagram(d, 1, &sink, TestNet.emitToB, @ptrCast(&net));
-    for (net.to_a.items) |d| a.free(d);
-    net.to_a.clearRetainingCapacity();
-
-    // Exactly the 20 missing segments, each once, without waiting for an RTO.
-    try std.testing.expectEqual(@as(usize, 20), net.to_b.items.len);
-    for (net.to_b.items) |d| _ = try cb.onDatagram(d, 2, &received, TestNet.emitToA, @ptrCast(&net));
-    try std.testing.expectEqualSlices(u8, payload, received.items);
-}
-
-test "rudp: a spurious RTO does not resend the flight the receiver already holds" {
-    const a = std.testing.allocator;
-    const key: [KEY_LEN]u8 = @splat(14);
-    var net = TestNet{ .allocator = a, .prng = std.Random.DefaultPrng.init(6) };
-    defer net.deinit();
-    var ca = Channel.init(a, key, true);
-    defer ca.deinit();
-    var cb = Channel.init(a, key, false);
-    defer cb.deinit();
-    var received: std.ArrayList(u8) = .empty;
-    defer received.deinit(a);
-
-    ca.cwnd = 64;
-    const payload = try a.alloc(u8, SEG_MAX * 50);
-    defer a.free(payload);
-    @memset(payload, 0x42);
-    try ca.send(payload, 0, TestNet.emitToB, @ptrCast(&net));
-    // The path stalls past the RTO: a small go-back-N burst goes out.
-    _ = ca.tick(RTO_INIT_MS + 1, TestNet.emitToB, @ptrCast(&net));
-    try std.testing.expectEqual(@as(usize, 50 + CWND_MIN), net.to_b.items.len);
-    try std.testing.expect(ca.go_back_n);
-
-    // Then the delayed originals 0..39 land and their ack comes back.
-    for (net.to_b.items[0..40]) |d| _ = try cb.onDatagram(d, 600, &received, TestNet.emitToA, @ptrCast(&net));
-    for (net.to_b.items) |d| a.free(d);
-    net.to_b.clearRetainingCapacity();
-    _ = cb.tick(600, TestNet.emitToA, @ptrCast(&net));
-    var sink: std.ArrayList(u8) = .empty;
-    defer sink.deinit(a);
-    for (net.to_a.items) |d| _ = try ca.onDatagram(d, 601, &sink, TestNet.emitToB, @ptrCast(&net));
-
-    try std.testing.expect(!ca.go_back_n);
-    try std.testing.expectEqual(@as(usize, 0), net.to_b.items.len);
-    try std.testing.expectEqual(@as(usize, 10), ca.flight().len);
-}
-
-test "rudp: acks piggybacked on reverse data are not duplicate acks" {
-    const a = std.testing.allocator;
-    const key: [KEY_LEN]u8 = @splat(15);
-    var net = TestNet{ .allocator = a, .prng = std.Random.DefaultPrng.init(7) };
-    defer net.deinit();
-    var ca = Channel.init(a, key, true);
-    defer ca.deinit();
-    var cb = Channel.init(a, key, false);
-    defer cb.deinit();
-
-    const payload = try a.alloc(u8, SEG_MAX * 20);
-    defer a.free(payload);
-    @memset(payload, 0x11);
-    try ca.send(payload, 0, TestNet.emitToB, @ptrCast(&net));
-    try cb.send(payload, 0, TestNet.emitToA, @ptrCast(&net));
-    const a_sent = net.to_b.items.len;
-
-    // B's data was sent before it saw any of A's, so it all carries
-    // ack 0. That is B being busy, not B missing A's head.
-    var sink: std.ArrayList(u8) = .empty;
-    defer sink.deinit(a);
-    for (net.to_a.items) |d| _ = try ca.onDatagram(d, 0, &sink, TestNet.emitToB, @ptrCast(&net));
-    try std.testing.expect(!ca.in_recovery);
-    try std.testing.expectEqual(a_sent, net.to_b.items.len);
-    try std.testing.expectEqualSlices(u8, payload[0 .. SEG_MAX * CWND_START], sink.items);
 }
 
 test "rudp: announce line parses and rejects malformed variants" {
