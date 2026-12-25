@@ -266,6 +266,11 @@ pub fn applyWorkerLimits() void {
     _ = S.setrlimit(RLIMIT_AS, &rl);
 }
 
+/// The name a crash of this worker is recorded under.
+pub fn nameWorker(session: []const u8) void {
+    @import("../util/crashlog.zig").identify("sketerm-mux session '{s}'", .{session});
+}
+
 fn workerKeepsFd(fd: c_int, control_fd: c_int, scan_fd: c_int) bool {
     // The lifetime fence survives too: an orphaned worker (its broker
     // gone, awaiting adoption) exits on it, see daemon_adopt.zig.
@@ -362,6 +367,7 @@ pub fn brokerSpawn(self: *Daemon, cl: *Client, payload: []const u8) void {
         // single-session worker. `req` is valid here via COW; we _exit
         // before the parent's normalized request is released.
         _ = c.close(sp[0]);
+        nameWorker(req.name);
         closeInheritedBrokerFds(self, sp[1]);
         _ = c.setsid();
         applyWorkerLimits();

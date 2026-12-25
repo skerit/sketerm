@@ -21,7 +21,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     defer gpa_state.deinit();
     const allocator = gpa_state.allocator();
 
-    @import("util/crashlog.zig").install();
+    @import("util/crashlog.zig").install("sketerm-mcp");
+    @import("util/platform.zig").ignoreSigpipe();
 
     // `sketerm-mcp mcp ...` is `sketerm mcp ...` spelled with this binary:
     // a watch_command names the running executable followed by `mcp`.

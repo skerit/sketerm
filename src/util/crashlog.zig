@@ -1,27 +1,30 @@
-//! GUI post-mortem: a fatal-signal handler that records WHAT the process
-//! was doing when it died, plus SIGPIPE neutering.
+//! A fatal-signal handler for every sketerm program that records WHAT the
+//! process was and did when it died.
 //!
-//! A GUI death is worse than a daemon death here: every attached durable
-//! session loses its viewer at once, and a bare SIGSEGV/SIGPIPE in a
-//! stripped ReleaseFast build leaves no trace anywhere - the only evidence
-//! is the daemon's "client gone" lines on the far side, which cannot say
-//! what the GUI was doing. So every risky operation drops a breadcrumb
-//! (`set`/`clear`) and the handler appends it to
-//! `$XDG_STATE_HOME/sketerm/crash.log` next to the daemon's mux.log.
+//! A GUI death takes every attached session's viewer at once, a session
+//! worker's death takes the shell with it, and a bare SIGSEGV in a stripped
+//! ReleaseFast build leaves no trace anywhere. So every process says what it
+//! is (`install`, `identify`), the GUI drops a breadcrumb around risky
+//! operations (`set`/`clear`), and the handler appends all of it to
+//! `$XDG_STATE_HOME/sketerm/crash.log` next to the daemon's mux.log, which
+//! gets the first line too. `sketerm doctor` reads it back (`parseRecord`).
 //!
-//! Async-signal-safe by construction: the log fd is opened at install
+//! Async-signal-safe by construction: the log's path is made at install
 //! time, the record is formatted into a fixed buffer (no allocator, no
 //! printf) and written with one `write`. The instruction that failed and
 //! its callers follow it (`writeTrace`), as module and offset: `addr2line
 //! -fe MODULE 0xOFFSET` names the function, a caller's offset being one
-//! past its call. The handler then re-raises the signal with the default
-//! disposition, so core dumps still happen.
+//! past its call. Then the signal strikes again with the default
+//! disposition, so core dumps still happen. The log is opened only then: a
+//! daemon runs for weeks, and one that held it open would write into a file
+//! that somebody has thrown away since.
 //!
 //! libc only, no allocator - same constraints as mux/log.zig.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("../c.zig").c;
+const build_options = @import("build_options");
 const platform = @import("platform.zig");
 
 /// Longest breadcrumb kept. Truncation is fine; the leading words carry
@@ -29,57 +32,85 @@ const platform = @import("platform.zig");
 pub const CRUMB_MAX: usize = 240;
 
 const State = struct {
-    fd: c_int = -1,
     installed: bool = false,
+    path: [4096:0]u8 = undefined,
+    path_len: usize = 0,
+    /// The process `who` is about: a forked child is somebody else until it says so.
+    pid: c.pid_t = 0,
+    who: [160]u8 = undefined,
+    who_len: usize = 0,
     crumb: [CRUMB_MAX]u8 = undefined,
     crumb_len: usize = 0,
-    /// Monotonic ms at install, so the record can state process uptime
-    /// without touching localtime in the handler.
     start_ms: i64 = 0,
+    /// Taken once, because localtime takes a lock.
+    utc_offset_s: i32 = 0,
 };
 var g: State = .{};
 
-/// Install the fatal-signal post-mortem handler and neuter SIGPIPE.
+/// The daemon's own log, set by `mux/log.zig`: it gets the record's first line, and all of it when crash.log does not open.
+pub var log_fd: c_int = -1;
+
+/// A stack overflow leaves the handler no stack of its own.
+var signal_stack: [64 * 1024]u8 align(16) = undefined;
+
+/// Install the fatal-signal post-mortem handler.
 /// Idempotent; never fails (a log file it cannot open degrades to
 /// stderr-only). Call as early as possible in main.
-pub fn install() void {
+pub fn install(comptime who: []const u8) void {
     if (g.installed) return;
     g.installed = true;
-    g.start_ms = nowMs();
+    identify(who, .{});
 
-    var buf: [4096]u8 = undefined;
-    if (defaultPath(&buf)) |p| g.fd = openLog(p);
+    if (defaultPath(&g.path)) |p| {
+        g.path_len = p.len;
+        g.path[p.len] = 0;
+        mkdirParents(&g.path);
+    }
+    var secs: c.time_t = @intCast(@divTrunc(wallMs(), 1000));
+    var tm = std.mem.zeroes(c.struct_tm);
+    if (c.localtime_r(&secs, &tm) != null) g.utc_offset_s = @intCast(tm.tm_gmtoff);
     // The first call loads the unwinder, which a signal handler must not do.
     if (has_backtrace) {
         var warm: [1]?*anyopaque = undefined;
         _ = backtrace(&warm, warm.len);
     }
 
+    var stack = std.mem.zeroes(c.stack_t);
+    stack.ss_sp = &signal_stack;
+    stack.ss_size = signal_stack.len;
+    _ = c.sigaltstack(&stack, null);
     var sa = std.mem.zeroes(c.struct_sigaction);
     platform.setSigAction(&sa, &onFatal);
     // RESETHAND: entering the handler restores the default disposition, so
-    // the re-raise below dumps core and a fault INSIDE the handler cannot
+    // the second strike dumps core and a fault INSIDE the handler cannot
     // loop forever. SA_RESETHAND does not fit a positive c_int, so the
     // flags are assembled unsigned.
     const flags: u32 = @as(u32, @intCast(c.SA_SIGINFO)) |
         @as(u32, @intCast(c.SA_NODEFER)) |
+        @as(u32, @intCast(c.SA_ONSTACK)) |
         @as(u32, @intCast(c.SA_RESETHAND));
     sa.sa_flags = @bitCast(flags);
     for (fatal_signals) |sig| _ = c.sigaction(sig, &sa, null);
+}
 
-    // SIGPIPE: a no-op handler rather than SIG_IGN (the SIG_IGN macro
-    // translates to a bogus fn pointer - see mux_main.zig). Without this,
-    // any write to a socket/pipe whose peer just exited kills the whole
-    // GUI silently, taking every attached session's viewer with it. The
-    // daemon, mcp server and fs jobs have always done this; the GUI never
-    // did.
-    _ = c.signal(c.SIGPIPE, sig_ign);
+/// What this process is, as its record names it. A forked child that stays (a session worker) must call this, or its
+/// crash is not recorded: until then it counts as one that is about to exec something else.
+pub fn identify(comptime fmt: []const u8, args: anytype) void {
+    var w = std.Io.Writer.fixed(&g.who);
+    w.print(fmt, args) catch {};
+    // A record is one line, whatever a session is called.
+    for (g.who[0..w.end]) |*ch| if (ch.* < ' ' or ch.* == 0x7f) {
+        ch.* = '?';
+    };
+    g.who_len = w.end;
+    const pid = c.getpid();
+    if (pid == g.pid) return;
+    g.pid = pid;
+    g.start_ms = nowMs();
+    clear();
 }
 
 const fatal_signals = [_]c_int{ c.SIGSEGV, c.SIGBUS, c.SIGILL, c.SIGFPE, c.SIGABRT, c.SIGTRAP };
-
-fn sigNoop(_: c_int) callconv(.c) void {}
-const sig_ign = &sigNoop;
 
 /// Record the operation in flight. Overwrites the previous breadcrumb.
 /// Oversized text is TRUNCATED rather than dropped - the leading words are
@@ -100,22 +131,49 @@ pub fn breadcrumb() []const u8 {
 }
 
 fn onFatal(sig: c_int, info: [*c]c.siginfo_t, context: ?*anyopaque) callconv(.c) void {
-    var buf: [512]u8 = undefined;
-    const addr: usize = faultAddr(info);
     const code: c_int = if (info != null) info.*.si_code else 0;
+    if (c.getpid() == g.pid) record(sig, code, faultAddr(info), context);
+    // SA_RESETHAND already restored the default action. What the processor refused it refuses again, and then the core
+    // dump shows the place itself; what was sent, and a breakpoint that is behind us, has to be sent again.
+    if (!wasSent(code) and sig != c.SIGTRAP) return;
+    _ = c.raise(sig);
+}
+
+/// By `kill`, `raise` or `abort`, not by a fault. Darwin's codes for that are large numbers.
+fn wasSent(code: c_int) bool {
+    return code <= 0 or (builtin.os.tag == .macos and code >= 0x10001);
+}
+
+fn record(sig: c_int, code: c_int, addr: usize, context: ?*const anyopaque) void {
+    var buf: [1024]u8 = undefined;
     const rec = formatRecord(&buf, .{
+        .at_s = @divTrunc(wallMs(), 1000),
+        .utc_offset_s = g.utc_offset_s,
+        .who = g.who[0..g.who_len],
         .sig = sig,
         .code = code,
         .addr = addr,
-        .pid = c.getpid(),
+        .pid = g.pid,
         .uptime_ms = nowMs() - g.start_ms,
         .crumb = g.crumb[0..g.crumb_len],
     });
-    if (g.fd >= 0) _ = c.write(g.fd, rec.ptr, rec.len);
-    _ = c.write(2, rec.ptr, rec.len);
-    writeTrace(&.{ g.fd, 2 }, sig, context);
-    // SA_RESETHAND already restored the default action.
-    _ = c.raise(sig);
+    const own = if (g.path_len > 0) openLog(&g.path) else -1;
+    const fd = if (own >= 0) own else log_fd;
+    put(fd, rec);
+    if (log_fd != fd) put(log_fd, rec);
+    put(2, rec);
+    writeTrace(&.{ fd, 2 }, sig, context);
+    if (own >= 0) _ = c.close(own);
+}
+
+/// Standard error may be a pipe that nobody empties, and a crash must not wait for it.
+fn put(fd: c_int, text: []const u8) void {
+    if (fd < 0) return;
+    if (fd == 2) {
+        var p = c.struct_pollfd{ .fd = fd, .events = c.POLLOUT, .revents = 0 };
+        if (c.poll(&p, 1, 0) <= 0 or p.revents & c.POLLOUT == 0) return;
+    }
+    _ = c.write(fd, text.ptr, text.len);
 }
 
 /// glibc and Darwin have this in libc; musl (the portable builds) has not.
@@ -243,9 +301,7 @@ fn writeFrame(fds: []const c_int, label: []const u8, pc: usize, place: *Place) v
         std.fmt.bufPrint(&buf, "  {s} {s}+0x{x}\n", .{ label, place.name[0..place.len], pc - place.base })
     else
         std.fmt.bufPrint(&buf, "  {s} 0x{x}\n", .{ label, pc })) catch return;
-    for (fds) |fd| if (fd >= 0) {
-        _ = c.write(fd, line.ptr, line.len);
-    };
+    for (fds) |fd| put(fd, line);
 }
 
 /// The module that an address belongs to. Read from /proc/self/maps, which takes no lock; Darwin has only `dladdr`.
@@ -346,53 +402,112 @@ fn isFixed(base: usize) bool {
 /// unnamed union in the translated header, and si_addr is its first member on
 /// Linux - read it positionally rather than not reporting the address at all.
 fn faultAddr(info: [*c]c.siginfo_t) usize {
-    if (comptime builtin.os.tag != .linux) return 0;
     if (info == null) return 0;
+    if (comptime builtin.os.tag == .macos) return @intFromPtr(info.*.si_addr);
+    if (comptime builtin.os.tag != .linux) return 0;
     const fields = if (@hasField(c.siginfo_t, "__si_fields")) &info.*.__si_fields else &info.*._sifields;
     const p: *const usize = @ptrCast(@alignCast(fields));
     return p.*;
 }
 
 pub const Record = struct {
+    at_s: i64 = 0,
+    utc_offset_s: i32 = 0,
+    who: []const u8 = "sketerm",
     sig: c_int,
     code: c_int,
     addr: usize,
     pid: c_int,
     uptime_ms: i64,
-    crumb: []const u8,
+    crumb: []const u8 = "",
 };
+
+const FATAL = ": FATAL ";
 
 /// Format one crash line. Pure (no fd, no clock) so it is unit-testable
 /// and provably allocation-free. Always ends in a newline.
 pub fn formatRecord(buf: []u8, r: Record) []const u8 {
-    const line = std.fmt.bufPrint(
-        buf,
-        "sketerm: FATAL {s} (signal {d} code {d}) at 0x{x} pid {d} after {d}ms while: {s}\n",
-        .{
-            signalName(r.sig),
-            r.sig,
-            r.code,
-            r.addr,
-            r.pid,
-            r.uptime_ms,
-            if (r.crumb.len > 0) r.crumb else "(idle: no operation in flight)",
-        },
-    ) catch {
+    var w = std.Io.Writer.fixed(buf);
+    writeRecord(&w, r) catch {
         // Truncating fallback: the signal name alone still beats silence.
         // The number's width is platform-dependent (SIGBUS is 7 on Linux
         // but 10 on Darwin), so a buffer that holds the short form on one
         // OS can overflow it on the other — degrade to a numberless
         // notice, clipped to whatever room there is, rather than to the
         // empty string this used to return.
-        const short = std.fmt.bufPrint(buf, "sketerm: FATAL signal {d}\n", .{r.sig}) catch {
+        return std.fmt.bufPrint(buf, "sketerm: FATAL signal {d}\n", .{r.sig}) catch {
             const notice = "sketerm: FATAL signal\n";
             const n = @min(buf.len, notice.len);
             @memcpy(buf[0..n], notice[0..n]);
             return buf[0..n];
         };
-        return short;
     };
-    return line;
+    return w.buffered();
+}
+
+fn writeRecord(w: *std.Io.Writer, r: Record) std.Io.Writer.Error!void {
+    try writeTime(w, r.at_s, r.utc_offset_s);
+    try w.print(" [{d}] {s}" ++ FATAL ++ "{s} (signal {d} code {d}) ", .{ r.pid, r.who, signalName(r.sig), r.sig, r.code });
+    if (!wasSent(r.code)) {
+        try w.print("at 0x{x}", .{r.addr});
+    } else if (builtin.os.tag == .linux) {
+        // The sender's pid is where a fault has its address.
+        const from: c_int = @truncate(@as(isize, @bitCast(r.addr)));
+        if (from == r.pid) try w.writeAll("from itself") else try w.print("from pid {d}", .{from});
+    } else try w.writeAll("from a process");
+    const minutes = @divTrunc(r.uptime_ms, 60_000);
+    if (minutes < 60) try w.print(" after {d}ms", .{r.uptime_ms}) else try w.print(" after {d}h{d}m", .{ @divTrunc(minutes, 60), @mod(minutes, 60) });
+    try w.print(", build {s}", .{build_options.commit});
+    if (r.crumb.len > 0) try w.print(" while: {s}", .{r.crumb});
+    try w.writeByte('\n');
+}
+
+/// Local time with its distance from UTC, `2026-12-25T21:14:03+01:00`: the daemon may have started in another season.
+fn writeTime(w: *std.Io.Writer, at_s: i64, offset_s: i32) std.Io.Writer.Error!void {
+    const secs: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(0, at_s + offset_s)) };
+    const year = secs.getEpochDay().calculateYearDay();
+    const month = year.calculateMonthDay();
+    const day = secs.getDaySeconds();
+    const off = @abs(offset_s) / 60;
+    try w.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}{c}{d:0>2}:{d:0>2}", .{
+        year.year,                               month.month.numeric(),    month.day_index + 1,
+        day.getHoursIntoDay(),                   day.getMinutesIntoHour(), day.getSecondsIntoMinute(),
+        @as(u8, if (offset_s < 0) '-' else '+'), off / 60,                 off % 60,
+    });
+}
+
+/// The seconds since 1970 that `writeTime` wrote.
+fn parseTime(text: []const u8) ?i64 {
+    if (text.len != 25 or text[4] != '-' or text[7] != '-' or text[10] != 'T' or text[13] != ':' or text[16] != ':' or text[22] != ':') return null;
+    var n: [8]i64 = undefined;
+    for ([_][2]usize{ .{ 0, 4 }, .{ 5, 7 }, .{ 8, 10 }, .{ 11, 13 }, .{ 14, 16 }, .{ 17, 19 }, .{ 20, 22 }, .{ 23, 25 } }, &n) |at, *out|
+        out.* = std.fmt.parseInt(u16, text[at[0]..at[1]], 10) catch return null;
+    // Days since 1970, counting years from March so that the leap day is the last.
+    const y = if (n[1] <= 2) n[0] - 1 else n[0];
+    const m = @mod(n[1] + 9, 12);
+    const days = 365 * y + @divFloor(y, 4) - @divFloor(y, 100) + @divFloor(y, 400) + @divFloor(153 * m + 2, 5) + n[2] - 1 - 719468;
+    const local = ((days * 24 + n[3]) * 60 + n[4]) * 60 + n[5];
+    const off = (n[6] * 60 + n[7]) * 60;
+    return if (text[19] == '-') local + off else local - off;
+}
+
+pub const Seen = struct {
+    at_s: i64,
+    /// The same as text, in local time.
+    when: []const u8,
+    who: []const u8,
+    /// The signal and what follows it.
+    what: []const u8,
+};
+
+/// A line of crash.log that starts a record. Null for the lines of its trace, and for records without a date, as
+/// older versions wrote them.
+pub fn parseRecord(line: []const u8) ?Seen {
+    const date = std.mem.indexOfScalar(u8, line, ' ') orelse return null;
+    const at_s = parseTime(line[0..date]) orelse return null;
+    const pid = std.mem.indexOfPos(u8, line, date, "] ") orelse return null;
+    const fatal = std.mem.indexOfPos(u8, line, pid, FATAL) orelse return null;
+    return .{ .at_s = at_s, .when = line[0..date], .who = line[pid + 2 .. fatal], .what = line[fatal + FATAL.len ..] };
 }
 
 pub fn signalName(sig: c_int) []const u8 {
@@ -409,11 +524,12 @@ pub fn signalName(sig: c_int) []const u8 {
 }
 
 const nowMs = @import("clock.zig").nowMs;
+const wallMs = @import("clock.zig").wallMs;
 
 /// $XDG_STATE_HOME/sketerm/crash.log (fallback ~/.local/state/...) -
 /// deliberately beside the daemon's mux.log so a post-mortem has both
 /// halves of the story in one directory.
-fn defaultPath(buf: []u8) ?[]const u8 {
+pub fn defaultPath(buf: []u8) ?[]const u8 {
     if (std.c.getenv("XDG_STATE_HOME")) |sh| {
         const s = std.mem.span(sh);
         if (s.len > 0)
@@ -423,11 +539,8 @@ fn defaultPath(buf: []u8) ?[]const u8 {
     return std.fmt.bufPrint(buf, "{s}/.local/state/sketerm/crash.log", .{std.mem.span(home)}) catch null;
 }
 
-fn openLog(path: []const u8) c_int {
-    var z_buf: [4096]u8 = undefined;
-    const z = std.fmt.bufPrintSentinel(&z_buf, "{s}", .{path}, 0) catch return -1;
-    mkdirParents(z);
-    return c.open(z, c.O_WRONLY | c.O_CREAT | c.O_APPEND | c.O_CLOEXEC, @as(c.mode_t, 0o600));
+fn openLog(path: [*:0]const u8) c_int {
+    return c.open(path, c.O_WRONLY | c.O_CREAT | c.O_APPEND | c.O_CLOEXEC, @as(c.mode_t, 0o600));
 }
 
 fn mkdirParents(z: [*:0]u8) void {
@@ -569,32 +682,186 @@ test "crashlog: a mapping line gives the module, what its addresses count from, 
     try t.expect(!place.takeMapping("garbage", 1));
 }
 
-test "crashlog: record names the signal and the breadcrumb" {
+test "crashlog: a record says who, when, where, which build and what was going on, and doctor reads it back" {
     var buf: [512]u8 = undefined;
     const rec = formatRecord(&buf, .{
+        .at_s = 1798229643,
+        .utc_offset_s = 3600,
+        .who = "sketerm-mux session 'Chess [2] @ attic'",
         .sig = c.SIGSEGV,
         .code = 1,
         .addr = 0xdeadbeef,
         .pid = 4242,
         .uptime_ms = 1234,
-        .crumb = "ipc attach-session 'ST:AFU' @ archdev: connecting transport",
+        .crumb = "ipc attach-session 'Chess' @ attic: connecting transport",
     });
-    try t.expect(std.mem.indexOf(u8, rec, "SIGSEGV") != null);
-    try t.expect(std.mem.indexOf(u8, rec, "0xdeadbeef") != null);
-    try t.expect(std.mem.indexOf(u8, rec, "pid 4242") != null);
-    try t.expect(std.mem.indexOf(u8, rec, "attach-session 'ST:AFU' @ archdev") != null);
-    try t.expectEqual(@as(u8, '\n'), rec[rec.len - 1]);
+    try t.expectEqualStrings("2026-12-25T21:14:03+01:00 [4242] sketerm-mux session 'Chess [2] @ attic': FATAL SIGSEGV (signal 11 code 1) at " ++
+        "0xdeadbeef after 1234ms, build " ++ build_options.commit ++ " while: ipc attach-session 'Chess' @ attic: connecting transport\n", rec);
+    const seen = parseRecord(rec[0 .. rec.len - 1]).?;
+    try t.expectEqual(@as(i64, 1798229643), seen.at_s);
+    try t.expectEqualStrings("sketerm-mux session 'Chess [2] @ attic'", seen.who);
+    try t.expect(std.mem.startsWith(u8, seen.what, "SIGSEGV (signal 11 code 1) at 0xdeadbeef after 1234ms"));
+    for ([_][]const u8{
+        "",
+        "  #0 /usr/lib/libc.so.6+0x27781",
+        "  caller, if it has no frame: /usr/bin/sketerm+0x40",
+        "sketerm: FATAL SIGSEGV (signal 11 code 1) at 0x50 pid 7 after 3396ms while: (idle: no operation in flight)",
+        "2026-13-xxT21:14:03+01:00 [4242] sketerm: FATAL SIGSEGV",
+        "2026-12-25T21:14:03+01:00 [4242] a line of another kind",
+    }) |line| try t.expectEqual(@as(?Seen, null), parseRecord(line));
 }
 
-test "crashlog: an empty breadcrumb says so instead of trailing nothing" {
+test "crashlog: a signal that was sent has a sender and no address, and a long life is told in hours" {
     var buf: [512]u8 = undefined;
-    const rec = formatRecord(&buf, .{ .sig = c.SIGABRT, .code = 0, .addr = 0, .pid = 1, .uptime_ms = 0, .crumb = "" });
-    try t.expect(std.mem.indexOf(u8, rec, "no operation in flight") != null);
+    const of = 1000 << 32;
+    var r: Record = .{ .sig = c.SIGABRT, .code = -6, .addr = of | 77, .pid = 77, .uptime_ms = 3 * 60 * 60_000 + 61_000 };
+    if (builtin.os.tag == .linux) {
+        try t.expect(std.mem.indexOf(u8, formatRecord(&buf, r), "SIGABRT (signal 6 code -6) from itself after 3h1m,") != null);
+        r.addr = of | 78;
+        try t.expect(std.mem.indexOf(u8, formatRecord(&buf, r), " from pid 78 ") != null);
+    } else {
+        try t.expect(std.mem.indexOf(u8, formatRecord(&buf, r), " from a process ") != null);
+    }
+}
+
+test "crashlog: a time is read back as it was, on either side of UTC and round a leap day" {
+    for ([_]i64{ 0, 951_782_399, 951_782_400, 951_868_800, 1_709_164_800, 1_798_229_643, 4_107_542_399 }) |at| {
+        for ([_]i32{ 0, 3600, -12_600, 45_900 }) |offset| {
+            if (at + offset < 0) continue;
+            var buf: [64]u8 = undefined;
+            var w = std.Io.Writer.fixed(&buf);
+            try writeTime(&w, at, offset);
+            try t.expectEqual(@as(?i64, at), parseTime(w.buffered()));
+        }
+    }
+}
+
+/// A process with the real handler, and what it left in its crash.log.
+const Dying = struct {
+    dir: [:0]const u8,
+    end: c_int,
+
+    /// `body` runs in a child that is installed as a broker; its return ends the child.
+    fn run(dir: [:0]const u8, body: *const fn () void) !Dying {
+        const pid = c.fork();
+        if (pid == 0) {
+            _ = c.setenv("XDG_STATE_HOME", dir.ptr, 1);
+            // One byte: the kernel then does not even start its core dump program.
+            const RLimit = extern struct { cur: u64, max: u64 };
+            const setrlimit = @extern(*const fn (c_int, *const RLimit) callconv(.c) c_int, .{ .name = "setrlimit" });
+            _ = setrlimit(4, &.{ .cur = 1, .max = 1 });
+            g = .{};
+            log_fd = -1;
+            const null_fd = c.open("/dev/null", c.O_WRONLY);
+            _ = c.dup2(null_fd, 2);
+            install("sketerm-mux broker");
+            body();
+            c._exit(0);
+        }
+        try t.expect(pid > 0);
+        var status: c_int = 0;
+        try t.expectEqual(pid, c.waitpid(pid, &status, 0));
+        return .{ .dir = dir, .end = status };
+    }
+
+    fn text(self: *const Dying, buf: []u8) []const u8 {
+        var path: [512]u8 = undefined;
+        const fd = c.open((std.fmt.bufPrintSentinel(&path, "{s}/sketerm/crash.log", .{self.dir}, 0) catch unreachable).ptr, c.O_RDONLY);
+        if (fd < 0) return "";
+        defer _ = c.close(fd);
+        const n = c.read(fd, buf.ptr, buf.len);
+        return buf[0..@intCast(@max(0, n))];
+    }
+
+    fn segfault(self: *const Dying) !void {
+        try t.expect(c.WIFSIGNALED(self.end));
+        try t.expectEqual(@as(c_int, c.SIGSEGV), c.WTERMSIG(self.end));
+    }
+
+    fn forked(comptime identified: bool) void {
+        const pid = c.fork();
+        if (pid == 0) {
+            if (identified) identify("sketerm-mux session '{s}'", .{"two\nlines"});
+            Crash.outer(0x50);
+        }
+        var status: c_int = 0;
+        _ = c.waitpid(pid, &status, 0);
+        // The end of the child is the end of its parent, so that the test sees it.
+        if (c.WIFSIGNALED(status) and c.WTERMSIG(status) == c.SIGSEGV) c._exit(3);
+    }
+
+    fn worker() void {
+        forked(true);
+    }
+
+    fn onItsWayToExec() void {
+        forked(false);
+    }
+
+    fn broker() void {
+        Crash.outer(0x50);
+    }
+
+    fn overflow() void {
+        std.mem.doNotOptimizeAway(deeper(1));
+    }
+
+    fn deeper(n: usize) usize {
+        var room: [4096]u8 = undefined;
+        @memset(&room, @truncate(n));
+        std.mem.doNotOptimizeAway(&room);
+        if (n == 0) return 0;
+        return deeper(n + 1) + room[n % room.len];
+    }
+
+    /// 0 when a program it starts has no signal caught, ignored or blocked that kills.
+    fn execs() void {
+        const argv = [_:null]?[*:0]const u8{
+            "sh", "-c",
+            \\while read k v; do case $k in SigBlk:|SigIgn:|SigCgt:) [ $((0x$v & 0x10fc)) = 0 ] || exit 9;; esac; done < /proc/$$/status; exit 4
+        };
+        _ = c.execv("/bin/sh", @ptrCast(@constCast(&argv)));
+    }
+};
+
+test "crashlog: the broker, its workers and an overflowing stack leave a record, a child before its exec does not" {
+    if (interruptedIsUnknown()) return error.SkipZigTest;
+    var dir_buf: [256]u8 = undefined;
+    const dir = try std.fmt.bufPrintSentinel(&dir_buf, "/tmp/sketerm-crashlog-end-{d}", .{c.getpid()}, 0);
+    _ = c.mkdir(dir.ptr, 0o700);
+    defer @import("pathz.zig").removeTree(dir);
+    var buf: [32768]u8 = undefined;
+
+    const child = try Dying.run(dir, &Dying.onItsWayToExec);
+    try t.expectEqual(@as(c_int, 3 << 8), child.end);
+    try t.expectEqualStrings("", child.text(&buf));
+    if (builtin.os.tag == .linux) try t.expectEqual(@as(c_int, 4 << 8), (try Dying.run(dir, &Dying.execs)).end);
+
+    const worker = try Dying.run(dir, &Dying.worker);
+    try t.expectEqual(@as(c_int, 3 << 8), worker.end);
+    const first = worker.text(&buf);
+    try t.expect(std.mem.indexOf(u8, first, "] sketerm-mux session 'two?lines': FATAL SIGSEGV") != null);
+    const before = first.len;
+
+    const broker = try Dying.run(dir, &Dying.broker);
+    try broker.segfault();
+    const both = broker.text(&buf);
+    const second = parseRecord(std.mem.sliceTo(both[before..], '\n')).?;
+    try t.expectEqualStrings("sketerm-mux broker", second.who);
+    try t.expect(@abs(second.at_s - @divTrunc(wallMs(), 1000)) < 60);
+    try t.expect(std.mem.indexOf(u8, both[before..], "\n  #1 ") != null);
+    const twice = both.len;
+
+    const deep = try Dying.run(dir, &Dying.overflow);
+    try deep.segfault();
+    const all = deep.text(&buf);
+    try t.expect(std.mem.indexOf(u8, all[twice..], "sketerm-mux broker: FATAL SIGSEGV") != null);
+    try t.expect(std.mem.indexOf(u8, all[twice..], "\n  #2 ") != null);
 }
 
 test "crashlog: a too-small buffer still reports the signal" {
     var buf: [24]u8 = undefined;
-    const rec = formatRecord(&buf, .{ .sig = c.SIGBUS, .code = 0, .addr = 0, .pid = 1, .uptime_ms = 0, .crumb = "x" });
+    const rec = formatRecord(&buf, .{ .sig = c.SIGBUS, .code = 0, .addr = 0, .pid = 1, .uptime_ms = 0 });
     try t.expect(std.mem.indexOf(u8, rec, "FATAL signal") != null);
 }
 
@@ -610,7 +877,9 @@ test "crashlog: the log path resolves under XDG_STATE_HOME and opens" {
     var buf: [4096]u8 = undefined;
     const path = defaultPath(&buf) orelse return error.NoPath;
     try t.expect(std.mem.endsWith(u8, path, "/sketerm/crash.log"));
-    const fd = openLog(path);
+    buf[path.len] = 0;
+    mkdirParents(buf[0..path.len :0]);
+    const fd = openLog(buf[0..path.len :0]);
     try t.expect(fd >= 0);
     _ = c.close(fd);
 }

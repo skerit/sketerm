@@ -363,6 +363,7 @@ pub const Links = struct {
         }
         if (pid == 0) {
             daemon_sessions.closeInheritedBrokerFds(d, sp[1]);
+            @import("../util/crashlog.zig").identify("sketerm-mux peer dialer", .{});
             dialChild(l.spec, sp[1]);
         }
         _ = c.close(sp[1]);

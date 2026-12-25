@@ -12,6 +12,7 @@ const selfexec = @import("mux/selfexec.zig");
 const proxyroute = @import("mux/proxyroute.zig");
 const relisten = @import("mux/relisten.zig");
 const log = @import("mux/log.zig");
+const crashlog = @import("util/crashlog.zig");
 const VERSION = @import("version.zig").string;
 
 const HELP =
@@ -86,6 +87,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
     // Self-spawns exec /proc/self/exe, which the kernel would name "exe".
     platform.setProcessName(selfexec.BINARY);
+    crashlog.install("sketerm-mux");
     // Cross-host daemon jobs can originate Tor-routed SSH themselves, so the
     // libc-only binary must expose the same hidden ProxyCommand entry point.
     if (argv.len == 5 and selfexec.Mode.socks5_connect.is(std.mem.span(argv[1]))) {
@@ -120,6 +122,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             // Internal: file-job helper (spawned by the daemon; spec on
             // stdin, JSON-lines progress on stdout). One process per
             // copy/delete_tree/hash operation — kill = cancel.
+            crashlog.identify("sketerm-mux file job", .{});
             return @import("mux/fsjob.zig").serve(allocator);
         } else if (selfexec.Mode.keep.is(a)) {
             // Internal: the keeper child of a display session. Blocks
@@ -127,6 +130,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             // is exactly what it is for a shell — no special case in
             // the daemon, and killing the session kills this.
             platform.ignoreSigpipe();
+            crashlog.identify("sketerm-mux display keeper of session '{s}'", .{if (c.getenv("SKETERM_SESSION")) |name| std.mem.span(name) else "?"});
             return @import("mux/keep.zig").serve();
         } else if (selfexec.Mode.display.is(a)) {
             // Everything after the keyword belongs to the subcommand.
@@ -248,6 +252,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         log.warn("not starting: bind {s} failed: {s}", .{ path, @errorName(err) });
         return 1;
     };
+    crashlog.identify("sketerm-mux broker", .{});
     d.idle_exit_ms = idle_exit_ms;
     d.lifetime_fd = lifetime_fd;
     // The autostart knob travelled in OUR environment; the shells and

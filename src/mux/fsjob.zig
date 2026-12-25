@@ -500,6 +500,7 @@ pub fn serve(allocator: std.mem.Allocator) u8 {
     durable_state.progress.phase.set(spec.phase);
 
     const job = Job{ .allocator = allocator, .spec = spec };
+    @import("../util/crashlog.zig").identify("sketerm-mux file job {d} ({s})", .{ spec.job_id, spec.op });
     const rc: u8 = if (std.meta.stringToEnum(Op, spec.op)) |op| switch (op) {
         .copy => copy.runCopy(&job),
         .delete_tree => tree.runDeleteTree(&job),

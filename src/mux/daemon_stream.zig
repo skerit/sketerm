@@ -96,6 +96,7 @@ pub const Dialer = struct {
         if (pid == 0) {
             daemon_sessions.closeInheritedBrokerFds(d, pair[1]);
             platform.setProcessName("sketerm-dial");
+            @import("../util/crashlog.zig").identify("sketerm-mux dialer", .{});
             serve(pair[1]);
         }
         _ = c.close(pair[1]);

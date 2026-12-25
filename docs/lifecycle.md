@@ -542,17 +542,26 @@ GUI (`src/main.zig`, `src/util/crashlog.zig`):
 
 `g_unix_signal_add` dispatches on the main thread, so those handlers may
 touch GTK state; the fatal handler may not, and is async-signal-safe by
-construction (fd opened at install, fixed buffer, one `write`,
-`SA_RESETHAND | SA_NODEFER | SA_SIGINFO`).
+construction (path made at install, fixed buffer, one `write`, a stack of
+its own, `SA_RESETHAND | SA_NODEFER | SA_ONSTACK | SA_SIGINFO`).
 
-`crashlog.set`/`clear` leave a breadcrumb around risky operations, which
-the fatal handler appends to `$XDG_STATE_HOME/sketerm/crash.log`. A GUI
-death is worse than a daemon death - it takes every attached session's
-viewer at once - and a stripped ReleaseFast build leaves no other
-evidence. The instruction that failed and its callers follow the record as
+Every sketerm program records its own crash in
+`$XDG_STATE_HOME/sketerm/crash.log`, the daemon's processes too: when, which
+process ("sketerm-mux session 'build'", "sketerm-mux broker", a file job, a
+display keeper), the signal, the address, the build, and for the GUI the
+breadcrumb that `crashlog.set`/`clear` leave around risky operations. mux.log
+gets that line as well, and `sketerm doctor` lists the crashes of the last
+week. The instruction that failed and its callers follow in crash.log as
 module and offset, in dev builds too: `addr2line -fe MODULE 0xOFFSET` names
 the function. A stripped program has no names, and an unstripped build of
 the same commit has other addresses: find the same instructions in it.
+
+A forked child is not recorded until it says what it is
+(`crashlog.identify`, a session worker does), so a child that fails before
+its exec does not look like a crash of its parent; the exec resets the
+handlers, and a session's program starts with default signal handling. After
+the record the signal strikes again with the default action: same exit
+status, and a core dump of the place itself.
 
 Daemon (`src/mux_main.zig`): `SIGTERM`/`SIGINT` set the run loop's
 `running = false` for a clean shutdown (socket unlink, child reap);

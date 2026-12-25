@@ -117,6 +117,7 @@ pub fn forkBroker(comptime rig: []const u8, sock_path: []const u8) c.pid_t {
         // that skips it dies of signal 13 the first time a worker or a
         // client drops its socket mid-write.
         platform.ignoreSigpipe();
+        @import("../util/crashlog.zig").install("sketerm-mux broker");
         var gpa: std.heap.DebugAllocator(.{ .safety = true }) = .{};
         const d = daemon_mod.Daemon.init(gpa.allocator(), sock_path) catch c._exit(@intFromEnum(Exit.init));
         d.lifetime_fd = lifetime.inherited() catch c._exit(@intFromEnum(Exit.init));

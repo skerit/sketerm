@@ -18,6 +18,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const diag = @import("../util/diag.zig");
 const clock = @import("../util/clock.zig");
+const crashlog = @import("../util/crashlog.zig");
 
 /// One-generation rotation: at open, a file past this moves to
 /// <path>.old so the log can't grow unbounded across months.
@@ -61,6 +62,7 @@ pub fn init() void {
         .default => defaultPath(&buf),
     };
     if (path) |p| g.fd = openLog(p);
+    crashlog.log_fd = g.fd;
 }
 
 /// Return the append-only descriptor workers intentionally inherit.

@@ -112,6 +112,7 @@ fn workerApplyRename(self: *Daemon, payload: []const u8) void {
     if (payload.len <= 1 or self.sessions.items.len == 0) return;
     const session = self.sessions.items[0];
     session.renameTo(payload[1..]) catch return;
+    @import("daemon_sessions.zig").nameWorker(session.name);
     self.broadcastSessionIdentity(session);
 }
 

@@ -6,7 +6,7 @@
 //!   - spawn forks a worker; attach routes the client fd to it (SCM_RIGHTS);
 //!   - input typed at the client echoes back through the worker (fd-passing);
 //!   - list reflects the workers' pushed metadata; rename + kill work;
-//!   - crash isolation: SIGKILL one worker → broker + the sibling survive,
+//!   - crash isolation: SIGSEGV to one worker → broker + the sibling survive,
 //!     the dead session drops from list, and no zombie is left behind.
 //!
 //! Linux-only (the worker-pid scan reads /proc); the broker is a Linux dev
@@ -54,6 +54,8 @@ const SessList = struct {
         cols: u16 = 0,
         clients: u32 = 0,
         exited: bool = false,
+        /// Its program, a child of its worker.
+        pid: c.pid_t = 0,
     } = &.{},
 };
 
@@ -131,6 +133,60 @@ fn firstChildOf(ppid: c.pid_t) c.pid_t {
     }
     return -1;
 }
+
+/// A session's program starts as if no daemon had been there: nothing blocked, and no fatal signal ignored or caught.
+fn defaultSignals(pid: c.pid_t) void {
+    if (!@import("util/platform.zig").is_linux) return;
+    if (pid <= 0) fail("the victim session has no program");
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/status", .{pid}, 0) catch unreachable;
+    var buf: [8192]u8 = undefined;
+    const text = readFile(path, &buf);
+    var deadly: u64 = 0;
+    for ([_]c_int{ c.SIGSEGV, c.SIGBUS, c.SIGILL, c.SIGFPE, c.SIGABRT, c.SIGTRAP, c.SIGPIPE }) |sig| deadly |= @as(u64, 1) << @intCast(sig - 1);
+    var seen: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| for ([_][]const u8{ "SigBlk:\t", "SigIgn:\t", "SigCgt:\t" }) |field| {
+        if (!std.mem.startsWith(u8, line, field)) continue;
+        seen += 1;
+        const mask = std.fmt.parseInt(u64, line[field.len..], 16) catch fail("unreadable signal mask");
+        if (mask & deadly != 0) fail("a session's program inherited the daemon's signal handling");
+    };
+    if (seen != 3) fail("no signal masks in /proc");
+}
+
+/// A limit of one byte: the kernel then does not start its dump program, which would keep the core of every run.
+fn noCoreDumps(pid: c.pid_t) void {
+    if (!@import("util/platform.zig").is_linux) return;
+    const one: std.os.linux.rlimit = .{ .cur = 1, .max = 1 };
+    _ = std.os.linux.prlimit(pid, .CORE, &one, null);
+}
+
+fn readFile(path: [:0]const u8, buf: []u8) []const u8 {
+    const fd = c.open(path.ptr, c.O_RDONLY);
+    if (fd < 0) return "";
+    defer _ = c.close(fd);
+    const n = c.read(fd, buf.ptr, buf.len);
+    return buf[0..@intCast(@max(0, n))];
+}
+
+/// crash.log names the process and what called what; mux.log has the line as well.
+fn crashRecorded(pid: c.pid_t, who: []const u8) void {
+    const home = std.mem.span(c.getenv("XDG_STATE_HOME") orelse fail("no state home"));
+    var want_buf: [128]u8 = undefined;
+    const want = std.fmt.bufPrint(&want_buf, "[{d}] {s}: FATAL SIGSEGV", .{ pid, who }) catch unreachable;
+    for ([_][]const u8{ "crash.log", "mux.log" }) |name| {
+        var path_buf: [512]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/sketerm/{s}", .{ home, name }, 0) catch fail("state home too long");
+        const text = readFile(path, &record_buf);
+        const at = std.mem.indexOf(u8, text, want) orelse {
+            std.debug.print("{s}:\n{s}\n", .{ path, text });
+            fail("the crash left no record");
+        };
+        if (std.mem.eql(u8, name, "crash.log") and std.mem.indexOf(u8, text[at..], "\n  #1 ") == null) fail("the crash record names no caller");
+    }
+}
+var record_buf: [1 << 20]u8 = undefined;
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     // This binary HOSTS a daemon (forked broker + its workers), so a
@@ -284,7 +340,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (sessionCount(sock_path, allocator) != 1) fail("kill: expected 1 session left");
     std.debug.print("smoke-broker: graceful kill ok\n", .{});
 
-    // ── crash isolation: spawn a victim, SIGKILL its worker, confirm the
+    // ── crash isolation: spawn a victim, crash its worker, confirm the
     //    broker + the surviving session keep working and no zombie is left ──
     {
         var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("victim connect");
@@ -295,20 +351,32 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     _ = c.usleep(300_000);
     if (sessionCount(sock_path, allocator) != 2) fail("victim spawn: expected 2 sessions");
 
-    // Find a worker process (child of the broker) and SIGKILL it.
-    const victim_pid = firstChildOf(bpid);
-    if (victim_pid <= 0) fail("could not find a worker process to kill");
-    _ = c.kill(victim_pid, c.SIGKILL);
-    _ = c.usleep(500_000);
+    // Find its worker process (a child of the broker) and end it as a fault
+    // would: that also leaves a record, and nothing that it started may have
+    // inherited how.
+    const program = blk: {
+        var lst = listSessions(allocator, sock_path);
+        defer lst.deinit();
+        for (lst.value.sessions) |s| if (std.mem.eql(u8, s.name, "victim")) break :blk s.pid;
+        fail("the victim is not listed");
+    };
+    const victim_pid = ppidOf(program);
+    if (victim_pid <= 0 or ppidOf(victim_pid) != bpid) fail("could not find a worker process to kill");
+    defaultSignals(program);
+    noCoreDumps(victim_pid);
+    _ = c.kill(victim_pid, c.SIGSEGV);
+    var ending: usize = 0;
+    while (ppidOf(victim_pid) == bpid and ending < 300) : (ending += 1) _ = c.usleep(100_000);
 
     // Broker still alive?
-    if (c.kill(bpid, 0) != 0) fail("broker died when a worker was SIGKILLed");
+    if (c.kill(bpid, 0) != 0) fail("broker died when a worker crashed");
     // Down to one session (the killed worker dropped via control EOF).
     if (sessionCount(sock_path, allocator) != 1) fail("isolation: dead worker not dropped from list");
     // No zombie left behind (the broker's waitpid reaping ran). A reaped pid
     // returns -1 from ppidOf (no /proc entry); a zombie would still be a child
     // of the broker — so simply assert it's no longer the broker's child.
-    if (ppidOf(victim_pid) == bpid) fail("isolation: killed worker still a live child of the broker");
+    if (ppidOf(victim_pid) == bpid) fail("isolation: crashed worker still a live child of the broker");
+    crashRecorded(victim_pid, "sketerm-mux session 'victim'");
 
     // The surviving session still echoes (proves it was unaffected).
     const survivor = blk: {
@@ -319,7 +387,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
     defer allocator.free(survivor);
     attachAndEcho(allocator, sock_path, survivor, "SURVIVOR-OK-7");
-    std.debug.print("smoke-broker: crash isolation (SIGKILL worker) ok\n", .{});
+    std.debug.print("smoke-broker: crash isolation (SIGSEGV worker) ok, with a record\n", .{});
 
     // ── mcp backlog gap + live-mirror resync THROUGH THE BROKER ──
     // The attach kind must survive the 'A' worker handoff or the
