@@ -40,6 +40,7 @@ const editorlang_stage = @import("smoke/editorlang.zig");
 const editorops_stage = @import("smoke/editorops.zig");
 const webkeys_stage = @import("smoke/webkeys.zig");
 const weblogin_stage = @import("smoke/weblogin.zig");
+const extrows_stage = @import("smoke/extrows.zig");
 const rigwin = @import("smoke/rigwin.zig");
 const filespane = @import("smoke/filespane.zig");
 const FilesPane = filespane.FilesPane;
@@ -976,6 +977,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (trace != 2) _ = c.close(trace);
             _ = c.setenv("WAYLAND_DEBUG", "client", 1);
         }
+        // Its file chooser would open on the user's own screen otherwise.
+        if (c.getenv("SKETERM_SMOKE_E2E_WEB_MANAGERS_ONLY") != null) _ = c.setenv("GDK_DEBUG", "no-portals", 1);
         // The workspace stage also proves `--debug-events` end to end:
         // the flag goes on the real command line and stderr is kept.
         const debug_events = c.getenv("SKETERM_SMOKE_E2E_WORKSPACE_ONLY") != null;
@@ -6817,6 +6820,8 @@ fn webManagersStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
             }
         }
         const gid = got orelse return "a browser-manager verb did not open its window";
+        if (std.mem.eql(u8, verb.data, "web_extensions"))
+            if (extrows_stage.run(allocator, app, gid, sock_path, waitOcrWordCenter)) |why| return why;
         app.closeWindow(gid) catch {};
         _ = waitToplevelGone(app, gid, 5_000);
     }
