@@ -170,9 +170,18 @@ fn reap(pid: c.pid_t, sig: c_int, grace_ms: u32) void {
         if (c.waitpid(pid, &status, c.WNOHANG) == pid) return noteCrash(pid, status);
         _ = c.usleep(20_000);
     }
+    if (grace_ms > 0) noteHung(pid, grace_ms);
     _ = c.kill(pid, c.SIGKILL);
     _ = c.waitpid(pid, &status, 0);
     noteCrash(pid, status);
+}
+
+/// Said, not failed on: beside many other programs a window ends late too.
+fn noteHung(pid: c.pid_t, grace_ms: u32) void {
+    var buf: [1024]u8 = undefined;
+    const argv = platform.argvOfPid(pid, &buf) orelse buf[0..0];
+    std.mem.replaceScalar(u8, argv, 0, ' ');
+    std.debug.print("smoke-e2e: pid {d} did not end within {d} ms of being asked to and was killed: {s}\n", .{ pid, grace_ms, argv });
 }
 
 /// A child of this run died of a fault of its own; `teardown` then ends the run red.
@@ -183,7 +192,7 @@ fn noteCrash(pid: c.pid_t, status: c_int) void {
     for ([_]c_int{ c.SIGILL, c.SIGTRAP, c.SIGABRT, c.SIGBUS, c.SIGFPE, c.SIGSEGV }) |fault| {
         if (signal != fault) continue;
         child_crashed = true;
-        _ = c.fprintf(platform.stderr(), "smoke-e2e: pid %d of this run died of signal %d; its own trace is above\n", @as(c_int, @intCast(pid)), signal);
+        _ = c.fprintf(platform.stderr(), "smoke-e2e: FAIL: pid %d of this run died of signal %d; its own trace is above\n", @as(c_int, @intCast(pid)), signal);
     }
 }
 
@@ -333,7 +342,11 @@ fn sweepRuntimeDir(dir: []const u8) usize {
     }
     // Reap whatever of ours died along the way; orphans belong to init.
     var st: c_int = 0;
-    while (c.waitpid(-1, &st, c.WNOHANG) > 0) {}
+    while (true) {
+        const pid = c.waitpid(-1, &st, c.WNOHANG);
+        if (pid <= 0) break;
+        noteCrash(pid, st);
+    }
     return killed;
 }
 
@@ -452,15 +465,13 @@ fn installTeardownSignals() void {
 /// exact pid and by name, like `teardown` itself. Idempotent, so the
 /// stage's own early returns and the global teardown share it.
 fn dkTeardown() void {
+    if (dk_pid > 0) {
+        reap(dk_pid, c.SIGTERM, WINDOW_END_MS);
+        dk_pid = 0;
+    }
     if (dk_drive) |app| {
         app.detach();
         dk_drive = null;
-    }
-    if (dk_pid > 0) {
-        _ = c.kill(dk_pid, c.SIGKILL);
-        var status: c_int = 0;
-        _ = c.waitpid(dk_pid, &status, 0);
-        dk_pid = 0;
     }
     if (dk_ready and g_mux_sock.len > 0) {
         const r = runDisplayCli(g_alloc, &.{ "destroy", DEADKEY_SESSION, "--socket", g_mux_sock });
@@ -473,9 +484,7 @@ fn dkTeardown() void {
 /// the stage's own early returns and the global teardown share it.
 fn themeTeardown() void {
     if (theme_pid > 0) {
-        _ = c.kill(theme_pid, c.SIGKILL);
-        var st: c_int = 0;
-        _ = c.waitpid(theme_pid, &st, 0);
+        reap(theme_pid, c.SIGTERM, WINDOW_END_MS);
         theme_pid = -1;
     }
 }
