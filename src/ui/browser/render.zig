@@ -304,7 +304,7 @@ fn applyPendingReveal(self: *BrowserView, tab: *BTab) void {
 /// still missing wait for the next render until the grace runs out;
 /// a path whose folder is no longer this tab's root is dropped.
 pub fn applyPendingSelect(self: *BrowserView, tab: *BTab) void {
-    if (tab.pending_select.items.len == 0) return;
+    if (self.widgets_dead or tab.pending_select.items.len == 0) return;
     const a = self.allocator;
     const expired = clock.nowMs() > tab.pending_select_until_ms;
     var first_landed: ?[]const u8 = null;

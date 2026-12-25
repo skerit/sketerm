@@ -1168,13 +1168,13 @@ fn drainFrames(self: *BrowserView, hc: *HostConn) bool {
 }
 
 /// What a run of frames left to do once, after the run.
-const FrameEffects = struct {
+pub const FrameEffects = struct {
     dirty: bool = false,
     xfer_touched: bool = false,
 };
 
 /// Hand one frame to whichever part of the view is waiting for it.
-fn feedFrame(self: *BrowserView, hc: *HostConn, ftype: mux_wire.FrameType, payload: []const u8, effects: *FrameEffects) void {
+pub fn feedFrame(self: *BrowserView, hc: *HostConn, ftype: mux_wire.FrameType, payload: []const u8, effects: *FrameEffects) void {
     if (self.feedTransfers(hc, ftype, payload)) {
         effects.xfer_touched = true;
         return;

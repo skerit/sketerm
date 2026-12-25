@@ -1410,6 +1410,52 @@ pub const BrowserView = struct {
         return self;
     }
 
+    /// Free everything about file operations under way. Copies go on without
+    /// this view (`unclaimMediated` first); it touches no widget.
+    pub fn dropOperations(self: *BrowserView) void {
+        self.copy_queue.deinit(self.allocator);
+        for (self.deferred_transfers.items) |d| d.destroy(self.allocator);
+        self.deferred_transfers.deinit(self.allocator);
+        self.cancelPendingRetries();
+        for (self.copy_acks.items) |ack| self.allocator.free(ack.token);
+        self.copy_acks.deinit(self.allocator);
+        self.conflicts.deinit(self.allocator);
+        for (self.pending_jobs.items) |pj| {
+            if (pj.undo_op) |u| u.destroy(self.allocator);
+            if (pj.undo_trash_orig) |o| self.allocator.free(o);
+            if (pj.history_op) |op| op.destroy(self.allocator);
+            if (pj.retry) |r| r.destroy(self.allocator);
+            self.allocator.free(pj.label);
+            self.allocator.destroy(pj);
+        }
+        self.pending_jobs.deinit(self.allocator);
+        for (self.drop_probes.items) |probe| probe.destroy(self.allocator);
+        self.drop_probes.deinit(self.allocator);
+        if (self.paste_idle != 0) _ = c.g_source_remove(self.paste_idle);
+        for (self.paste_runs.items) |run| run.destroy(self.allocator);
+        self.paste_runs.deinit(self.allocator);
+        for (self.jobs.items) |j| {
+            if (j.undo_op) |u| u.destroy(self.allocator);
+            if (j.undo_trash_orig) |o| self.allocator.free(o);
+            if (j.history_op) |op| op.destroy(self.allocator);
+            if (j.retry) |r| r.destroy(self.allocator);
+            self.allocator.free(j.label);
+            self.allocator.destroy(j);
+        }
+        self.jobs.deinit(self.allocator);
+        for (self.undo_stack.items) |u| u.destroy(self.allocator);
+        self.undo_stack.deinit(self.allocator);
+        for (self.redo_stack.items) |u| u.destroy(self.allocator);
+        self.redo_stack.deinit(self.allocator);
+        for (self.pending_undo.items) |pu| pu.op.destroy(self.allocator);
+        self.pending_undo.deinit(self.allocator);
+        for (self.pending_history.items) |ph| ph.op.destroy(self.allocator);
+        self.pending_history.deinit(self.allocator);
+        self.op_batches.deinit(self.allocator);
+        for (self.rename_runs.items) |run| run.destroy(self.allocator);
+        self.rename_runs.deinit(self.allocator);
+    }
+
     pub fn deinit(self: *BrowserView) void {
         @import("ops.zig").cancelExternalPaste(self, null);
         self.cancelInlineRename(null);
@@ -1468,13 +1514,6 @@ pub const BrowserView = struct {
         for (self.pending_opens.items) |pending| pending.view = null;
         self.pending_opens.deinit(self.allocator);
         self.jobs_panel.deinit(self.allocator);
-        self.copy_queue.deinit(self.allocator);
-        for (self.deferred_transfers.items) |d| d.destroy(self.allocator);
-        self.deferred_transfers.deinit(self.allocator);
-        self.cancelPendingRetries();
-        for (self.copy_acks.items) |ack| self.allocator.free(ack.token);
-        self.copy_acks.deinit(self.allocator);
-        self.conflicts.deinit(self.allocator);
         self.templates.deinit(self.allocator);
         for (self.transfers.items) |t| {
             t.x.deinit();
@@ -1501,29 +1540,8 @@ pub const BrowserView = struct {
             self.allocator.destroy(p);
         }
         self.pending.deinit(self.allocator);
-        for (self.pending_jobs.items) |pj| {
-            if (pj.undo_op) |u| u.destroy(self.allocator);
-            if (pj.undo_trash_orig) |o| self.allocator.free(o);
-            if (pj.history_op) |op| op.destroy(self.allocator);
-            if (pj.retry) |r| r.destroy(self.allocator);
-            self.allocator.free(pj.label);
-            self.allocator.destroy(pj);
-        }
-        self.pending_jobs.deinit(self.allocator);
-        for (self.drop_probes.items) |probe| probe.destroy(self.allocator);
-        self.drop_probes.deinit(self.allocator);
-        if (self.paste_idle != 0) _ = c.g_source_remove(self.paste_idle);
-        for (self.paste_runs.items) |run| run.destroy(self.allocator);
-        self.paste_runs.deinit(self.allocator);
-        for (self.jobs.items) |j| {
-            if (j.undo_op) |u| u.destroy(self.allocator);
-            if (j.undo_trash_orig) |o| self.allocator.free(o);
-            if (j.history_op) |op| op.destroy(self.allocator);
-            if (j.retry) |r| r.destroy(self.allocator);
-            self.allocator.free(j.label);
-            self.allocator.destroy(j);
-        }
-        self.jobs.deinit(self.allocator);
+        // After the tabs, whose queries still look for their jobs.
+        self.dropOperations();
         self.shutdownPreviewTransfers();
         // Every HostConn borrows its connection (a shared link or a
         // pane's lane); a connect still in flight belongs to the link,
@@ -1566,17 +1584,6 @@ pub const BrowserView = struct {
         }
         self.remote_thumbs.deinit(self.allocator);
         self.remote_thumb_queue.deinit(self.allocator);
-        for (self.undo_stack.items) |u| u.destroy(self.allocator);
-        self.undo_stack.deinit(self.allocator);
-        for (self.redo_stack.items) |u| u.destroy(self.allocator);
-        self.redo_stack.deinit(self.allocator);
-        for (self.pending_undo.items) |pu| pu.op.destroy(self.allocator);
-        self.pending_undo.deinit(self.allocator);
-        for (self.pending_history.items) |ph| ph.op.destroy(self.allocator);
-        self.pending_history.deinit(self.allocator);
-        self.op_batches.deinit(self.allocator);
-        for (self.rename_runs.items) |run| run.destroy(self.allocator);
-        self.rename_runs.deinit(self.allocator);
         for (self.bookmarks.items) |b| self.allocator.free(b);
         self.bookmarks.deinit(self.allocator);
         for (self.bookmark_labels.items) |b| self.allocator.free(b);

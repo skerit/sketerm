@@ -390,6 +390,7 @@ fn choiceButtonStyled(self: *BrowserView, box: *c.GtkWidget, label: [*:0]const u
 /// Build the decision popover once; the head item's details are filled
 /// in (and refilled) by refreshDialog.
 fn showDialog(self: *BrowserView) void {
+    if (self.widgets_dead) return;
     // Open already: a conflict joined the queue's TAIL, so only the
     // heading's count changed and the head's buttons stay as they are.
     if (self.conflicts.popover != null) {
@@ -571,7 +572,7 @@ fn onChoice(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     if (self.conflicts.queue.items.len > 0) showDialog(self);
 }
 
-fn applyChoices(self: *BrowserView, choice: Choice, all: bool) usize {
+pub fn applyChoices(self: *BrowserView, choice: Choice, all: bool) usize {
     var applied: usize = 0;
     while (self.conflicts.queue.items.len > 0) {
         const item = self.conflicts.queue.items[0];
@@ -582,13 +583,12 @@ fn applyChoices(self: *BrowserView, choice: Choice, all: bool) usize {
             break :blk manifest_buf[0..token.len];
         } else manifest_buf[0..0];
         var status_buf: [256]u8 = undefined;
-        const status = std.mem.span(c.gtk_label_get_text(self.status_label));
-        const status_len = @min(status.len, status_buf.len);
-        @memcpy(status_buf[0..status_len], status[0..status_len]);
+        const status = @import("ops.zig").statusSnapshot(self, &status_buf);
         if (!applyOne(self, item, choice)) {
             // Some durable-admission refusals have no status of their own.
             // Never leave the previous item's success on a failed decision.
-            if (std.mem.eql(u8, status_buf[0..status_len], std.mem.span(c.gtk_label_get_text(self.status_label))))
+            var now_buf: [256]u8 = undefined;
+            if (std.mem.eql(u8, status, @import("ops.zig").statusSnapshot(self, &now_buf)))
                 self.setStatusFmt("could not apply \"{s}\" to {s}; retry or skip", .{ @tagName(choice), item.name() });
             return applied;
         }

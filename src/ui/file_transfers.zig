@@ -3744,6 +3744,80 @@ test "direct transport loss waits and exhausts the same retry budget" {
     try t.expect(it.retry_due_ms > 0);
 }
 
+test "an edit goes back to its computer, one saved meanwhile too, and stops at a change made there" {
+    const t = std.testing;
+    const Rig = @import("browser/transfer_test.zig").Rig;
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const service = rig.service;
+    var bufs: [3][256]u8 = undefined;
+    const there = rig.path(&bufs[0], "far/src/notes");
+    const here = rig.path(&bufs[1], "near/dst/notes");
+    // As the download that opened it leaves them: one text, one time.
+    try rig.write("far/src/notes", "as opened");
+    try rig.write("near/dst/notes", "as opened");
+    const then = [2]c.struct_timespec{ .{ .tv_sec = 1_700_000_000, .tv_nsec = 0 }, .{ .tv_sec = 1_700_000_000, .tv_nsec = 0 } };
+    for ([_][:0]const u8{ there, here }) |path| try t.expect(c.utimensat(c.AT_FDCWD, path.ptr, &then, 0) == 0);
+    service.attach(try muxclient.Conn.connectLocalAutostartAt(t.allocator, rig.path(&bufs[2], "near/sketerm/mux.sock")));
+    const w = service.ensureWatch("watch", "ssh:far", there, here) orelse return error.NoWatch;
+    service.captureFingerprint(w);
+    service.armWatch(w);
+    service.shutting_down = false;
+    const delay = retry_delay_ms;
+    retry_delay_ms = 50;
+    defer retry_delay_ms = delay;
+
+    const Wait = struct {
+        rig: *Rig,
+        /// The daemon alone, or this program's events too.
+        listen: bool,
+
+        fn until(self: @This(), what: []const u8, done: *const fn (*Rig) bool) !void {
+            const start = nowMs();
+            while (!done(self.rig)) {
+                if (nowMs() - start > 30_000) {
+                    std.debug.print("waited in vain for {s}\n", .{what});
+                    return error.Timeout;
+                }
+                if (self.listen) while (c.g_main_context_iteration(null, 0) != 0) {};
+                _ = c.usleep(1_000);
+            }
+        }
+        fn sent(r: *Rig) bool {
+            const items = r.service.intents.items;
+            return items.len > 0 and (items[0].state == .submitting or items[0].state == .running);
+        }
+        fn first(r: *Rig) bool {
+            return r.holds("far/src/notes", "first edit");
+        }
+        fn second(r: *Rig) bool {
+            return r.holds("far/src/notes", "second edit, soon after") and r.service.intents.items.len == 0;
+        }
+        fn refused(r: *Rig) bool {
+            const items = r.service.intents.items;
+            return items.len > 0 and items[0].state == .failed and items[0].ack_job == 0;
+        }
+        fn third(r: *Rig) bool {
+            return r.holds("far/src/notes", "third edit") and r.service.intents.items.len == 0;
+        }
+    };
+    const events = Wait{ .rig = &rig, .listen = true };
+    try rig.write("near/dst/notes", "first edit");
+    try events.until("the first edit to be sent", &Wait.sent);
+    // It arrives, and before that is heard here the file is saved again.
+    try (Wait{ .rig = &rig, .listen = false }).until("the first edit to arrive", &Wait.first);
+    try rig.write("near/dst/notes", "second edit, soon after");
+    try events.until("the second edit to arrive", &Wait.second);
+
+    try rig.write("far/src/notes", "written there");
+    try rig.write("near/dst/notes", "third edit");
+    try events.until("the third edit to be refused", &Wait.refused);
+    try t.expect(rig.holds("far/src/notes", "written there"));
+    service.retryMediated(service.intents.items[0].token);
+    try events.until("the third edit to arrive after all", &Wait.third);
+}
+
 test "a sync-back replaces only the version it was edited from, until the user says otherwise" {
     const t = std.testing;
     const td = pathz.TempDir.make("xfer-syncback") orelse return error.SkipZigTest;

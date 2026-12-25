@@ -652,7 +652,8 @@ fn pasteBatchAction(admitted: usize, conflicts: usize, rejected: usize, concrete
     return .queued;
 }
 
-fn statusSnapshot(self: *BrowserView, buf: *[256]u8) []const u8 {
+pub fn statusSnapshot(self: *BrowserView, buf: *[256]u8) []const u8 {
+    if (self.widgets_dead) return buf[0..0];
     const raw = c.gtk_label_get_text(self.status_label) orelse return buf[0..0];
     const text = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
     const n = @min(text.len, buf.len);
@@ -941,10 +942,15 @@ fn finishPasteRun(self: *BrowserView, run: *PasteRun) void {
 
 fn onPasteIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     const self = cast.userData(BrowserView, user);
-    if (self.widgets_dead or self.paste_runs.items.len == 0) {
-        self.paste_idle = 0;
-        return 0;
-    }
+    if (!self.widgets_dead and stepPaste(self)) return 1;
+    self.paste_idle = 0;
+    return 0;
+}
+
+/// Hand out the next item of the oldest paste.
+/// @return whether there is more to do
+pub fn stepPaste(self: *BrowserView) bool {
+    if (self.paste_runs.items.len == 0) return false;
     const run = self.paste_runs.items[0];
     if (run.next < run.items.items.len) {
         const item = run.items.items[run.next];
@@ -958,7 +964,7 @@ fn onPasteIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
             self.setStatusFmt("queuing {d} of {d} transfer(s)", .{ run.next, run.total });
         self.renderJobs();
     }
-    if (run.next < run.items.items.len) return 1;
+    if (run.next < run.items.items.len) return true;
     finishPasteRun(self, run);
     const manifest = run.manifest_token;
     run.manifest_token = null;
@@ -969,9 +975,7 @@ fn onPasteIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
         self.allocator.free(token);
     }
     self.renderJobs();
-    if (self.paste_runs.items.len > 0) return 1;
-    self.paste_idle = 0;
-    return 0;
+    return self.paste_runs.items.len > 0;
 }
 
 /// Rebuild an interrupted admission run from its durable manifest.

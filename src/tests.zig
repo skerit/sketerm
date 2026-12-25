@@ -328,6 +328,7 @@ comptime {
     _ = @import("ui/browser/selection.zig");
     _ = @import("ui/browser/conflict.zig");
     _ = @import("ui/browser/opbatch.zig");
+    _ = @import("ui/browser/transfer_test.zig");
     _ = @import("ui/browser/templates.zig");
     _ = @import("ui/browser/dnd.zig");
     _ = @import("ui/browser/diskusage.zig");

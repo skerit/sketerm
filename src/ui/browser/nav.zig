@@ -221,6 +221,7 @@ pub fn newTab(self: *BrowserView, host: ?[]const u8, path: []const u8) ?*BTab {
 }
 
 pub fn currentTab(self: *BrowserView) ?*BTab {
+    if (self.widgets_dead) return null;
     const idx = c.gtk_notebook_get_current_page(self.notebook);
     if (idx < 0) return null;
     const page = c.gtk_notebook_get_nth_page(self.notebook, idx) orelse return null;
