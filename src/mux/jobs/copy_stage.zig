@@ -101,6 +101,30 @@ pub const Journal = struct {
         return null;
     }
 
+    /// Whether what a killed attempt made is at `dst` already. Then it was
+    /// killed after the last thing that counts, and `dst` is new.
+    pub fn installed(self: Journal, dst: []const u8) bool {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        if (!self.enabled()) return false;
+        for ([_]enum { tree, file, link }{ .tree, .file, .link }) |what| {
+            var buf: [4096]u8 = undefined;
+            const p = switch (what) {
+                .tree => self.treePath(&buf),
+                .file, .link => self.path(what == .link, dst, &buf),
+            } catch continue;
+            const receipt = (readReceipt(p, arena.allocator()) catch continue) orelse continue;
+            if (!std.mem.eql(u8, receipt.dst, dst)) continue;
+            var st: c.struct_stat = undefined;
+            var stage_buf: [4096]u8 = undefined;
+            const z = arena.allocator().dupeSentinel(u8, dst, 0) catch continue;
+            if (c.lstat(z, &st) != 0 or st.st_dev != receipt.dev or st.st_ino != receipt.ino) continue;
+            if (what == .file) unmark(z, sibling(dst, receipt.nonce, &stage_buf) catch continue, &st);
+            return true;
+        }
+        return false;
+    }
+
     fn treePath(self: Journal, buf: []u8) ![:0]u8 {
         const root = try self.directory(buf);
         const name = try std.fmt.bufPrintSentinel(buf[root.len..], "/" ++ tree_receipt, .{}, 0);

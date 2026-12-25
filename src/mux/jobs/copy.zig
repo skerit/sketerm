@@ -405,69 +405,58 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
         _ = c.rmdir(stage);
         return job.emitError("cannot journal copy stage");
     };
-    defer journal.forgetTree();
     // Private folder, so entries need no receipts and meet no collisions.
-    if (copyWholeTree(job, stage, .{ .verify = spec.verify }, before, progress)) |failed| {
-        dropTree(stage);
-        return failed;
-    }
+    if (copyWholeTree(job, stage, .{ .verify = spec.verify }, before, progress)) |failed| return giveUp(journal, stage, failed);
     const denied = 0o700 & ~src.st_mode;
     if (denied != 0) _ = c.chmod(stage, @intCast(owned.st_mode & 0o7777 & ~denied));
 
     var aside_buf: [4096]u8 = undefined;
     var replaced = stage;
     common.delayForTest("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS");
-    if (!unchanged(was, stampOf(job.allocator, spec.dst))) {
-        const failed = changedMeanwhile(job);
-        dropTree(stage);
-        return failed;
-    }
+    if (!unchanged(was, stampOf(job.allocator, spec.dst))) return giveUp(journal, stage, changedMeanwhile(job, "nothing was replaced"));
     common.delayForTest("SKETERM_FSJOB_PRE_SWAP_DELAY_MS");
     switch (platform.renameExchange(stage, dst)) {
         .ok => if (!unchanged(was, stampOf(job.allocator, stage))) {
-            _ = platform.renameExchange(stage, dst);
-            const failed = changedMeanwhile(job);
-            dropTree(stage);
-            return failed;
+            if (platform.renameExchange(stage, dst) == .ok) return giveUp(journal, stage, changedMeanwhile(job, "nothing was replaced"));
+            // Nobody may delete it now, whatever becomes of this job.
+            journal.forgetTree();
+            var kept: Trashed = .{};
+            var name_buf: [200]u8 = undefined;
+            if (kept.put(stage, spec.dst) == null) return changedMeanwhile(job, "what was there is in the trash");
+            return changedMeanwhile(job, std.fmt.bufPrint(&name_buf, "what was there is beside it as {s}", .{std.fs.path.basename(stage)}) catch unreachable);
         },
         .unsupported => {
-            replaced = stages.asideOf(stage, &aside_buf) catch {
-                dropTree(stage);
-                return job.emitError("path too long");
-            };
-            if (c.rename(dst, replaced) != 0) {
-                const failed = job.emitErrno("move the old folder aside");
-                dropTree(stage);
-                return failed;
-            }
+            replaced = stages.asideOf(stage, &aside_buf) catch return giveUp(journal, stage, job.emitError("path too long"));
+            if (c.rename(dst, replaced) != 0) return giveUp(journal, stage, job.emitErrno("move the old folder aside"));
             if (c.rename(stage, dst) != 0) {
                 const failed = job.emitErrno("install the new folder");
                 _ = platform.renameNoReplace(replaced, dst);
-                dropTree(stage);
-                return failed;
+                return giveUp(journal, stage, failed);
             }
         },
-        .cross_device, .failed => {
-            const failed = job.emitError("cannot swap in the new folder; the old one is untouched");
-            dropTree(stage);
-            return failed;
-        },
+        .cross_device, .failed => return giveUp(journal, stage, job.emitError("cannot swap in the new folder; the old one is untouched")),
     }
-    if (!fsyncParent(spec.dst)) return job.emitErrno("fsync destination parent");
-    // Where there is no trash, what the user agreed to lose is deleted.
+    // Replaced: from here nothing may fail the job or take long, or a cancel
+    // would be told that nothing happened. Where there is no trash, what the
+    // user agreed to lose is deleted by the daemon afterwards, by its record.
+    common.delayForTest("SKETERM_FSJOB_POST_INSTALL_DELAY_MS");
+    _ = fsyncParent(spec.dst);
     var trashed: Trashed = .{};
-    if (trashed.put(replaced, spec.dst) != null) dropTree(replaced);
-    if (statOf(replaced, &owned, false)) {
-        var msg: [180]u8 = undefined;
-        return job.emitError(std.fmt.bufPrint(&msg, "replaced, but some of the old folder could not be deleted and is now {s}", .{std.fs.path.basename(replaced)}) catch "replaced, but some of the old folder could not be deleted");
-    }
+    if (trashed.put(replaced, spec.dst) == null) journal.forgetTree() else if (!journal.enabled()) dropTree(replaced);
     job.emitCopyDone(progress);
     return 0;
 }
 
-fn changedMeanwhile(job: *const Job) u8 {
+/// Delete the half-built folder of a Replace that ends as `failed`.
+fn giveUp(journal: Journal, stage: [:0]const u8, failed: u8) u8 {
+    dropTree(stage);
+    journal.forgetTree();
+    return failed;
+}
+
+fn changedMeanwhile(job: *const Job, outcome: []const u8) u8 {
     var buf: [400]u8 = undefined;
-    return job.emitErrorKind("conflict", std.fmt.bufPrint(&buf, "{s} was changed during the copy; nothing was replaced", .{std.fs.path.basename(job.spec.dst)}) catch "the folder was changed during the copy; nothing was replaced");
+    return job.emitErrorKind("conflict", std.fmt.bufPrint(&buf, "{s} was changed during the copy; {s}", .{ std.fs.path.basename(job.spec.dst), outcome }) catch outcome);
 }
 
 fn dropTree(path: [:0]const u8) void {

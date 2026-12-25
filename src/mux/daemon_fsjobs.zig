@@ -710,6 +710,11 @@ pub fn saveFsJob(self: *Daemon, job: *FsJob) !void {
         const journal = CopyJournal{ .dir = self.fs_job_dir, .id = job.id };
         const guard = try journal.lock();
         defer if (guard) |held| held.release();
+        // Killed after its last step: what was to be replaced is.
+        if (journal.installed(job.dst)) {
+            job.state = .done;
+            try saveFsJob(self, job);
+        }
         try journal.cleanup();
     }
 }
@@ -1303,7 +1308,8 @@ pub fn fsJobOp(self: *Daemon, cl: *Client, r: FsOpReq) void {
         if (job.op == .copy) {
             const already_settled = job.state == .canceled and !job.terminal_pending;
             cancelCopy(self, job) catch return fsReplyErr(cl, r.req, "cannot persist copy cancellation");
-            if (!already_settled and job.state == .canceled and !job.terminal_pending) fsJobEmit(self, job, "canceled");
+            if (!already_settled and job.finished() and !job.terminal_pending)
+                fsJobEmit(self, job, if (job.state == .done) "done" else "canceled");
         } else if (!job.finished()) {
             const durable_cancel = cancelNeedsDurableFence(job.op, job.delete_src, job.no_replace);
             if (durable_cancel) {
@@ -1826,6 +1832,12 @@ pub fn fsJobExited(self: *Daemon, job: *FsJob) void {
                     }
                 } else |_| {}
             } else |_| {}
+        }
+        if (!job.finished() and job.op == .copy and !job.ephemeral and
+            (CopyJournal{ .dir = self.fs_job_dir, .id = job.id }).installed(job.dst))
+        {
+            job.state = .done;
+            emit_terminal = true;
         }
         if (!job.finished()) {
             job.state = .failed;

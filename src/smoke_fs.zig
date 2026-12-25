@@ -2168,7 +2168,25 @@ fn policyStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime tag
             if (clock.nowMs() - start > 40_000) fail("canceled replace left its folder behind");
             _ = c.usleep(5_000);
         }
+
+        // Killed after it: the folder is replaced, so that is the answer.
+        _ = c.setenv("SKETERM_FSJOB_POST_INSTALL_DELAY_MS", "10000", 1);
+        const late = fs.startCopy(src, dst, .{ .dir_mode = "replace" }) catch failErr("replace to cancel late", fs.lastErr());
+        _ = unsetEnv("SKETERM_FSJOB_POST_INSTALL_DELAY_MS");
+        const late_start = clock.nowMs();
+        while (exists(dst_only)) {
+            if (clock.nowMs() - late_start > 20_000) fail("replace never swapped the folders");
+            _ = c.usleep(1_000);
+        }
+        fs.jobCancel(late) catch failErr("late replace cancel", fs.lastErr());
+        if (!collectJob(&fs, late, 20_000).is("done")) fail("a cancel after the swap denied that the folder was replaced");
+        expectText(dst_shared, "NEW", "the replaced folder is not the new one");
+        while (!holdsOnly(&fs, parent, "tree")) {
+            if (clock.nowMs() - late_start > 40_000) fail("the replaced folder stayed under a hidden name");
+            _ = c.usleep(5_000);
+        }
     }
+    resetMergeDest(&fs, dir);
     {
         const job = fs.startCopy(src, dst, .{ .dir_mode = "replace" }) catch failErr("replace copy", fs.lastErr());
         if (!collectJob(&fs, job, 20_000).is("done")) fail("replace copy outcome");
