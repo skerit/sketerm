@@ -505,6 +505,12 @@ const CrossCopy = struct {
         if (size == 0) {
             if (!self.writeChunk(part, 0, &.{}, .{ .create = true, .truncate = true })) return false;
         }
+        // The version whose text was just sent, if the two hashes agree. Asked
+        // later, a source saved again would lend its time to the older text.
+        var arena_meta = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_meta.deinit();
+        const sent = self.statProbe(.src, arena_meta.allocator(), src_path);
+        if (sent) |e| self.dst.utimens(part, e.atime_ms, e.mtime_ms) catch {};
         if (!self.simpleDst("fsync", part, fsdrive.Fs.fsync)) return false;
         const sh = self.hashCached(.src, src_path) orelse return false;
         const dh = self.hashCached(.dst, part) orelse return false;
@@ -531,15 +537,10 @@ const CrossCopy = struct {
             if (no_replace) self.dst.deletePath(part) catch {};
             return false;
         }
-        var arena_meta = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena_meta.deinit();
-        if (self.statProbe(.src, arena_meta.allocator(), src_path)) |e| {
-            self.dst.chmod(dst_path, e.mode) catch {};
-            self.dst.utimens(dst_path, e.atime_ms, e.mtime_ms) catch {};
-        }
-        // utimens moved the destination's mtime off the cached
-        // identity: rebind the proven digest to what a later verify
-        // pass will stat, so it does not reread the whole file.
+        // Not on the partial: a read-only one could not be resumed.
+        if (sent) |e| self.dst.chmod(dst_path, e.mode) catch {};
+        // Rebind the proven digest to what a later verify pass will stat
+        // under the final name, so it does not reread the whole file.
         _ = arena_meta.reset(.retain_capacity);
         if (self.statProbe(.dst, arena_meta.allocator(), dst_path)) |e| {
             if (std.mem.eql(u8, e.kind, "file") and e.size == size)
@@ -749,7 +750,7 @@ const CrossCopy = struct {
                 return false;
             };
             // No digest restamp here: copyFile rebinds the proven
-            // digest after its utimens anyway.
+            // digest to the final name anyway.
             return true;
         }
     }
