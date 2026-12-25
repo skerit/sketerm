@@ -1021,7 +1021,7 @@ pub fn runAction(ctx: *Ctx, action: Action) c.gboolean {
             return if (verb(ctx.pane_ctx, action == .copy_link)) 1 else 0;
         },
         .reset_terminal => {
-            ctx.terminal.screen.fullReset();
+            ctx.terminal.resetTerminal();
             c.gtk_gl_area_queue_render(@ptrCast(ctx.widget));
             return 1;
         },

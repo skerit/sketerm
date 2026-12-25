@@ -102,6 +102,11 @@ pub const Parser = struct {
         self.osc_buf.deinit(self.allocator);
     }
 
+    /// Forget the sequence or string being read, as CAN does.
+    pub fn abort(self: *Parser) void {
+        self.transitionTo(.ground);
+    }
+
     /// Feed bytes; `emit` runs synchronously, once per event produced.
     pub fn advance(
         self: *Parser,

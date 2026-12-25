@@ -372,6 +372,9 @@ pub fn handleFrame(self: *Daemon, cl: *Client, frame: wire.Frame) void {
         // NOT attach-scoped: the broker keeps the tombstones.
         .tombstone_get => self.handleTombstoneGet(cl, frame.payload),
         .fg_signal => self.handleFgSignal(cl, frame.payload),
+        .reset_terminal => {
+            if (cl.drivesTerminal()) if (cl.attached) |s| self.resetTerminal(s);
+        },
         // NOT attach-scoped: the broker keeps the peer table; a worker
         // refuses these, naming why.
         .peer_register => daemon_peers.handleRegister(self, cl, frame.payload),
@@ -808,6 +811,58 @@ test "a resize to the current size answers only the client that sent it" {
     std.mem.writeInt(u16, rz[2..4], 81, .little);
     handleFrame(d, sender, .{ .ftype = .resize, .payload = &rz });
     try t.expect(viewer.queuedBytes() > 0);
+}
+
+test "reset_terminal resets the session for all who watch it and its program hears nothing" {
+    const t = std.testing;
+    const Event = @import("../parser/event.zig").Event;
+    const d = try testdaemon.bare(.worker);
+    defer d.deinit();
+    const s = try testdaemon.spawn(d, .{ .name = "mess", .argv = &.{"/bin/cat"}, .local = true, .rows = 24, .cols = 80 });
+    const owner = try testdaemon.client(d, 1);
+    const watcher = try testdaemon.client(d, 2);
+    var watching = WINDOW;
+    watching.read_only = true;
+    watching.view_only = true;
+    d.attachClientToSession(owner, s, WINDOW, "test");
+    d.attachClientToSession(watcher, s, watching, "test");
+
+    // What a program that died left on, and a title it never finished.
+    var batch = d.ingestBegin(s);
+    dmod.ingestBytes(s, &batch, "\x1b[?1049h\x1b[?1003h\x1b[2;4r\x1b(0\x1b]0;half a ti");
+    d.ingestFinish(s, &batch, true);
+    for ([_]*Client{ owner, watcher }) |cl| cl.wbuf.clearRetainingCapacity();
+    const seq = s.seq;
+
+    handleFrame(d, watcher, .{ .ftype = .reset_terminal, .payload = "" });
+    try t.expectEqual(seq, s.seq);
+    try t.expect(s.screen.use_alt);
+
+    handleFrame(d, owner, .{ .ftype = .reset_terminal, .payload = "" });
+    try t.expect(!s.screen.use_alt);
+    try t.expectEqual(0, s.screen.mouse_mode);
+    try t.expectEqual(0, s.screen.scroll_top);
+    try t.expectEqual(.ascii, s.screen.charset_g0);
+    const Seen = struct {
+        resets: u32 = 0,
+        fn apply(self: *@This(), ev: Event) void {
+            if (ev == .esc_final and ev.esc_final.final == 'c') self.resets += 1;
+        }
+    };
+    for ([_]*Client{ owner, watcher }) |cl| {
+        var seen = Seen{};
+        try t.expectEqual(seq + 1, try wire.applyEventFrame(try testdaemon.answer(cl, .events), seq, t.allocator, &seen, Seen.apply));
+        try t.expectEqual(1, seen.resets);
+    }
+
+    // What the program prints next is text, not the rest of that title.
+    batch = d.ingestBegin(s);
+    dmod.ingestBytes(s, &batch, "ok");
+    d.ingestFinish(s, &batch, true);
+    try t.expectEqual('o', s.screen.cellAt(0, 0).rune);
+    // It gives back what is typed now, and heard nothing before it.
+    handleFrame(d, owner, .{ .ftype = .input, .payload = "typed\n" });
+    try testEchoes(s, "typed");
 }
 
 test "a view-only client cannot type into, paste into or resize a terminal session" {

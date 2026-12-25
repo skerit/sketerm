@@ -390,6 +390,14 @@ the welcome flag, is the proof, because a new broker can front an adopted OLDER 
 resize itself whatever the daemon does, and says in the pane when no echo came ("not enforced by
 this daemon").
 
+**Reset Terminal (`reset_terminal`, 48) is the daemon's to do.** The modes live in its screen, so
+a window that reset only its own copy got them back with the next snapshot (a new size, a new
+attachment). `Daemon.resetTerminal` ends a half-read sequence and applies the event of `ESC c`,
+which every viewer receives like any other: `Screen.fullReset` is the one list of what a reset is.
+The program gets no byte and no signal. A `view_only` frame is dropped, a recording has nothing to
+reset, and `control_state` says `resets:true` when the process that holds the session takes the
+frame; without it, and for a watcher, the window resets its own copy.
+
 ## Host clipboard paste into forwarded apps
 
 The brain cannot read the host clipboard, and a replica cannot resolve a receive on the brain's

@@ -1038,6 +1038,10 @@ test "cast spawn: header validated eagerly, screen sized from it, paused at 0" {
     try testing.expectEqual(@as(c_int, -1), v.s.masterFd());
     try testing.expectEqual(@as(c.pid_t, -1), v.s.childPid());
     try testing.expect(v.s.screen.last_title != null);
+    // Its screen is the recording's: Reset Terminal leaves it alone.
+    v.s.screen.mouse_mode = 1000;
+    v.d.resetTerminal(v.s);
+    try testing.expectEqual(1000, v.s.screen.mouse_mode);
 
     // Bad files are SPAWN errors, not dead sessions.
     for ([_]struct { []const u8, anyerror }{

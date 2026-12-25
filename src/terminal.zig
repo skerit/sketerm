@@ -356,6 +356,9 @@ pub const Terminal = struct {
         /// control_state; null = never echoed (an old daemon or worker
         /// that does not enforce it).
         view_only_echo: ?bool = null,
+        /// `resets` of the newest control_state: the session's process takes
+        /// `reset_terminal`.
+        daemon_resets: bool = false,
         /// Preserve an acquired/requested controller lease across transport
         /// replacement; a replacement attach may need to evict the stale fd.
         force_control: bool = false,
@@ -2644,6 +2647,7 @@ pub const Terminal = struct {
             controller_label: []const u8 = "",
             viewers: u32 = 0,
             view_only: ?bool = null,
+            resets: bool = false,
         };
         const parsed = std.json.parseFromSlice(Msg, self.allocator, payload, .{
             .ignore_unknown_fields = true,
@@ -2656,6 +2660,7 @@ pub const Terminal = struct {
             const was_watching = remote.view_only;
             remote.view_only = nextViewOnly(remote.view_only, parsed.value.read_only, parsed.value.view_only);
             remote.view_only_echo = parsed.value.view_only;
+            remote.daemon_resets = parsed.value.resets;
             watch_changed = was_watching != remote.view_only;
             remote.read_only = parsed.value.read_only;
             remote.force_control = parsed.value.controller;
@@ -3092,6 +3097,16 @@ pub const Terminal = struct {
         if (r.view_only) return;
         if (!r.sendInput(bytes) and r.canSend())
             self.writeFailed("input write failed");
+    }
+
+    /// Reset this terminal as `ESC c` does: in the session's daemon, whose
+    /// event then resets every window that shows it, this one too. Where
+    /// that cannot be asked (an older daemon, a recording, a watcher, no
+    /// connection) only this window's picture is, until the next snapshot.
+    pub fn resetTerminal(self: *Terminal) void {
+        const r = self.remote orelse return self.screen.fullReset();
+        if (!r.daemon_resets or r.view_only or !r.canSend()) return self.screen.fullReset();
+        r.conn.sendFrame(.reset_terminal, "") catch self.writeFailed("reset write failed");
     }
 
     /// Resize, routed to the mux daemon. The daemon answers with a fresh
@@ -4005,6 +4020,52 @@ test "panel request dispatch returns a correlated reply on the same connection" 
     const envelope = try mux_wire.decodePanelEnvelope(frame.payload);
     try std.testing.expectEqual(@as(u64, 0x1234), envelope.id);
     try std.testing.expectEqualStrings("{\"ok\":true,\"panels\":[]}", envelope.json);
+}
+
+test "Reset Terminal asks the session's daemon, or resets this window where it cannot" {
+    const a = std.testing.allocator;
+    var pair: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
+    var session = [_]u8{ 'm', 'e', 's', 's' };
+    var remote = Terminal.Remote{
+        .conn = .{ .allocator = a, .fd = pair[0], .proto = mux_wire.PROTO_VERSION },
+        .session = &session,
+        .origin_name = &session,
+        .predictor = undefined,
+    };
+    defer remote.conn.deinit();
+    remote.conn.setNonBlocking();
+    var peer = mux_client.Conn{ .allocator = a, .fd = pair[1], .proto = mux_wire.PROTO_VERSION };
+    defer peer.deinit();
+    const h = try @import("parser/test_harness.zig").Harness.open(4, 2);
+    defer h.close();
+
+    var term: Terminal = undefined;
+    term.allocator = a;
+    term.remote = &remote;
+    term.screen = h.screen;
+    term.has_control = true;
+    term.control_holder_len = 0;
+    term.peer_viewers = 0;
+    term.on_peers = null;
+    term.user_ctx = null;
+
+    for ([_]struct { []const u8, bool }{
+        .{ "{\"controller\":true,\"viewers\":1}", false }, // an older daemon
+        .{ "{\"controller\":true,\"viewers\":1,\"resets\":true}", true },
+        .{ "{\"controller\":false,\"read_only\":true,\"view_only\":true,\"viewers\":2,\"resets\":true}", false }, // a watcher
+    }) |case| {
+        const control_state, const asks = case;
+        term.handleRemoteFrame(.{ .ftype = .control_state, .payload = control_state });
+        h.screen.mouse_mode = 1003;
+        term.resetTerminal();
+        // Its own picture waits for the event the daemon sends to all.
+        try std.testing.expectEqual(@as(u16, if (asks) 1003 else 0), h.screen.mouse_mode);
+        if (asks) {
+            const frame = try peer.recvExpectFor(&.{.reset_terminal}, 1_000);
+            frame.deinit(a);
+        } else try std.testing.expectError(error.Timeout, peer.recvExpectFor(&.{.reset_terminal}, 50));
+    }
 }
 
 test "a watcher withholds input and resize itself when the daemon does not enforce it" {

@@ -587,13 +587,7 @@ pub fn escFinal(self: *Screen, ef: Event.EscFinal) void {
         'Z' => respondDa(
             self,
         ), // DECID — identify, same payload as DA1
-        'c' => {
-            // Not part of fullReset: Reset Terminal calls that on the
-            // window's copy alone, and the program that has the alternate
-            // screen goes on drawing there.
-            toggleAltScreen(self, false);
-            fullReset(self);
-        },
+        'c' => fullReset(self),
         '=' => self.app_keypad = true, // DECPAM — application keypad on
         '>' => self.app_keypad = false, // DECPNM — application keypad off
         else => {},
@@ -638,7 +632,10 @@ pub fn decstr(self: *Screen) void {
     if (self.use_alt) toggleAltScreen(self, false);
 }
 
+/// RIS (`ESC c`), and what Reset Terminal does. Scrollback with its marks,
+/// the title and registered glyphs stay.
 pub fn fullReset(self: *Screen) void {
+    toggleAltScreen(self, false);
     for (self.buf()) |*l| l.clear();
     self.row = 0;
     self.col = 0;

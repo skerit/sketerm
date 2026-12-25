@@ -5159,6 +5159,7 @@ pub const Daemon = struct {
                 .controller_label = label,
                 .viewers = viewers,
                 .view_only = cl.view_only,
+                .resets = s.ptyPtr() != null,
             });
         }
     }
@@ -7155,6 +7156,18 @@ pub const Daemon = struct {
             }
             log.debug("marker #{d} '{s}' after={d} (session '{s}')", .{ m.id, m.label, m.after, s.name });
         }
+    }
+
+    /// What a program does by printing `ESC c`, done for one that will not:
+    /// first out of a string or sequence it never finished, in which that
+    /// `ESC c` would only have been text. A recording shows what it holds.
+    pub fn resetTerminal(self: *Daemon, s: *Session) void {
+        if (s.ptyPtr() == null) return;
+        s.parser.abort();
+        if (s.cast_recorder) |*rec| rec.output(nowMs(), "\x18\x1bc");
+        var batch = self.ingestBegin(s);
+        EventCollector.emit(@ptrCast(&batch), .{ .esc_final = .{ .final = 'c' } });
+        self.ingestFinish(s, &batch, true);
     }
 
     fn sessionExited(self: *Daemon, s: *Session) void {

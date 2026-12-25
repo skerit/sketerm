@@ -334,6 +334,13 @@ pub const FrameType = enum(u8) {
     /// on a link either way, only to a far broker that said it takes them
     /// (welcome `peer_link_beat`, or `beat` in its hello).
     peer_link_beat = 47,
+    /// Reset the ATTACHED session's terminal as `ESC c` does, for all who
+    /// watch it: the daemon drops a half-read sequence, resets its own
+    /// screen and sends every viewer that same event. The program is told
+    /// nothing. No body, no reply; a view-only attachment's is dropped.
+    /// Only sent to a session whose `control_state` said `resets:true`,
+    /// never on the welcome's word: a newer broker keeps older workers.
+    reset_terminal = 48,
     // daemon → client
     welcome = 64,
     snapshot = 65,
@@ -423,6 +430,7 @@ pub const FrameType = enum(u8) {
     /// control and did not get it learns so without polling. `view_only`
     /// is present only from a daemon that ENFORCES it (capability
     /// `view_only`); its absence means an old process holds the session.
+    /// `resets` says that process takes `reset_terminal`.
     control_state = 89,
     /// Daemon-authoritative metadata for the attached session. JSON
     /// `{cwd}` follows every snapshot so a newly attached GUI does not

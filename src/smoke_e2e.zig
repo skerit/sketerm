@@ -17436,6 +17436,54 @@ fn wsZoomAndClosePane(allocator: std.mem.Allocator, app: *appdrive.App, win: u32
     return null;
 }
 
+const WsScreen = struct { cols: u16, alt_screen: bool, app_cursor_keys: bool };
+
+fn wsScreen(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u32) ?WsScreen {
+    var buf: [64]u8 = undefined;
+    const req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"screen-info\",\"pane\":{d}}}\n", .{pane}) catch return null;
+    const resp = roundtrip(allocator, sock_path, req) orelse return null;
+    defer allocator.free(resp);
+    const info = std.json.parseFromSlice(struct { screen: WsScreen }, allocator, resp, .{ .ignore_unknown_fields = true }) catch return null;
+    defer info.deinit();
+    return info.value.screen;
+}
+
+/// Poll until the pane's program has, or has not, both modes on.
+fn wsWaitModes(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u32, on: bool) bool {
+    var waited: u32 = 0;
+    while (waited < patience.wait(8_000)) : (waited += 100) {
+        if (wsScreen(allocator, sock_path, pane)) |s| if (s.alt_screen == on and s.app_cursor_keys == on) return true;
+        _ = c.usleep(100_000);
+    }
+    return false;
+}
+
+/// Reset Terminal lasts: the daemon resets its screen too, so the modes a
+/// program left on do not come back with the snapshot a new size brings.
+fn wsResetTerminal(allocator: std.mem.Allocator, _: *appdrive.App, _: u32, sock_path: [:0]const u8) ?[]const u8 {
+    const pane = wsSplit(allocator, sock_path, 1) orelse return "reset: split failed";
+    defer _ = wsClosePane(allocator, sock_path, pane);
+    // `cat -v` shows whatever the reset would send to the program.
+    if (!wsSendText(allocator, sock_path, pane, "printf '\\\\033[?1049h\\\\033[?1hZWmess'; cat -v\\n")) return "reset: send-text";
+    if (!wsWaitModes(allocator, sock_path, pane, true)) return "reset: the program's modes never showed";
+    if (!wsAction(allocator, sock_path, "reset_terminal", pane)) return "reset: reset_terminal action";
+    if (!wsWaitModes(allocator, sock_path, pane, false)) return "reset: Reset Terminal left the alternate screen or the cursor key mode on";
+    const before = wsScreen(allocator, sock_path, pane) orelse return "reset: screen-info";
+    const narrower = wsSplit(allocator, sock_path, pane) orelse return "reset: second split failed";
+    defer _ = wsClosePane(allocator, sock_path, narrower);
+    var waited: u32 = 0;
+    const after = while (waited < patience.wait(8_000)) : (waited += 100) {
+        const now = wsScreen(allocator, sock_path, pane) orelse return "reset: screen-info";
+        if (now.cols != before.cols) break now;
+        _ = c.usleep(100_000);
+    } else return "reset: the split did not resize the pane";
+    if (after.alt_screen or after.app_cursor_keys) return "reset: what Reset Terminal took away came back with the next snapshot";
+    for ([_][]const u8{ "ZWmess", "^[" }) |left| {
+        if (wsMarkerIn(allocator, sock_path, pane, left) != 0) return whyf("reset: the pane shows `{s}`", .{left});
+    }
+    return null;
+}
+
 fn wsBroadcast(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock_path: [:0]const u8) ?[]const u8 {
     const extra = wsSplit(allocator, sock_path, 1) orelse return "broadcast: split failed";
     defer _ = wsClosePane(allocator, sock_path, extra);
@@ -17985,6 +18033,7 @@ fn workspaceStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [
         .{ "font resize", wsFontResize },
         .{ "copy/paste keybinds", wsCopyPasteKeybinds },
         .{ "zoom + close_pane chord", wsZoomAndClosePane },
+        .{ "reset_terminal", wsResetTerminal },
         .{ "broadcast typing", wsBroadcast },
         .{ "find bar", wsFindBar },
         .{ "cross-session search", wsCrossSearch },
