@@ -587,9 +587,13 @@ pub fn escFinal(self: *Screen, ef: Event.EscFinal) void {
         'Z' => respondDa(
             self,
         ), // DECID — identify, same payload as DA1
-        'c' => fullReset(
-            self,
-        ),
+        'c' => {
+            // Not part of fullReset: Reset Terminal calls that on the
+            // window's copy alone, and the program that has the alternate
+            // screen goes on drawing there.
+            toggleAltScreen(self, false);
+            fullReset(self);
+        },
         '=' => self.app_keypad = true, // DECPAM — application keypad on
         '>' => self.app_keypad = false, // DECPNM — application keypad off
         else => {},

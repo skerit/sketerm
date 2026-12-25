@@ -344,7 +344,7 @@ test "saved cursors resize with their own buffers and RIS clears both" {
     try h.expectLine(1, "main!");
     h.feed("\x1b[?47h\x1bc\x1b8");
     try h.expectCursor(0, 0);
-    h.feed("\x1b[?47l\x1b8");
+    h.feed("\x1b[?47h\x1b8");
     try h.expectCursor(0, 0);
 }
 
@@ -407,13 +407,14 @@ test "OSC 8: an oversized target links nothing" {
     try std.testing.expectEqual(@as(usize, 1), h.screen.links.count());
 }
 
-test "a reset ends a synchronized update, insert mode and newline mode" {
+test "a reset ends the alternate screen, a synchronized update, insert mode and newline mode" {
     for ([_][]const u8{ "\x1bc", "\x1b[!p" }) |reset| {
         const h = try Harness.open(8, 2);
         defer h.close();
-        h.feed("\x1b[?2026h\x1b[4h\x1b[20h");
-        try std.testing.expect(h.screen.sync_output and h.screen.insert_mode and h.screen.line_feed_mode);
+        h.feed("\x1b[?1049h\x1b[?2026h\x1b[4h\x1b[20h");
+        try std.testing.expect(h.screen.use_alt and h.screen.sync_output and h.screen.insert_mode and h.screen.line_feed_mode);
         h.feed(reset);
+        try std.testing.expect(!h.screen.use_alt);
         try std.testing.expect(!h.screen.sync_output);
         try std.testing.expect(!h.screen.insert_mode);
         try std.testing.expect(!h.screen.line_feed_mode);
