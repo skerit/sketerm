@@ -566,8 +566,7 @@ const SUITE = rigparts.Suite{
         "WEB_SESSION",     "WEB_LOGIN",    "WEB_ACTION",         "WEB_HUNG",      "WEB_PRINT",
         "WEB_POPUP",       "WEB_FEDCM",    "TWO_GUIS",           "REMOTE_ATTACH", "INLINE_RENAME",
         "MOTION",          "WEB_MANAGERS", "WEB",                "VIEWER_REUSE",  "NAMED_WEB",
-        "QUAKE",           "EDITOR_ATLAS", "FILES_REMOTE_TRASH", "ICONS",         "BORDER",
-        "WEB_SCREEN",      "WINDOW_TITLE",
+        "QUAKE",           "EDITOR_ATLAS", "FILES_REMOTE_TRASH", "WEB_SCREEN",
     },
 };
 
@@ -1417,8 +1416,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (app.windows.items.len == 0) return fail("focused web pages smoke lost its window");
         app.focusWindow(mainWin(app).id) catch return fail("focused web pages smoke could not focus the window");
         if (webPagesStages(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        if (remoteDownloadStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
-        say("Download File: the picker opened on the remote pane's directory and the pick downloaded into the download directory");
         // A separate Files process must be able to use the remote
         // profile after the terminal's last on:localhost page closed.
         if (filesHtmlOpenCheck(allocator, app, rt, sock_path, &wl_z, true)) |why| return failMsg(why);
@@ -1584,32 +1581,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         teardown();
         return 0;
     }
-    if (c.getenv("SKETERM_SMOKE_E2E_ICONS_ONLY") != null) {
-        const app = drive orelse return fail("the icon stage needs the display session driver");
-        if (commandPaletteStage(allocator, app, sock_path)) |why| return failMsg(why);
-        if (contextMenuStage(allocator, app, sock_path)) |why| return failMsg(why);
-        if (jsFolder(rt)) |dir| {
-            var req_buf: [256]u8 = undefined;
-            const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"browser-here\",\"pane\":1,\"data\":\"{s}\"}}\n", .{dir}) catch return fail("icon folder request");
-            const reply = roundtrip(allocator, sock_path, req) orelse return fail("icon folder roundtrip");
-            defer allocator.free(reply);
-            if (std.mem.indexOf(u8, reply, "\"ok\":true") == null) return fail("icon folder not ok");
-        } else return fail("icon folder");
-        pumpFor(app, 2_000);
-        if (roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"pane\":1,\"data\":\"prefs_open\"}\n")) |reply| {
-            defer allocator.free(reply);
-            if (std.mem.indexOf(u8, reply, "\"ok\":true") == null) return fail("icon stage: prefs_open not ok");
-        } else return fail("icon stage: prefs_open roundtrip");
-        pumpFor(app, 2_000);
-        if (wsMainWindow(app)) |win| if (app.screenshotPng(win, 0, null, 0)) |shot| {
-            defer allocator.free(shot.png);
-            writePng("zig-out/smoke-e2e-icons.png", shot.png);
-        } else |_| {};
-        if (iconLogStage(allocator)) |why| return failMsg(why);
-        say("icons: the palette, the context menu, a file view and Preferences drew no icon that the theme only promises");
-        teardown();
-        return 0;
-    }
     if (c.getenv("SKETERM_SMOKE_E2E_SCROLLBACK_ONLY") != null) {
         const app = drive orelse return fail("the scrollback stages need the display session driver");
         if (copyModeStage(allocator, app, sock_path)) |why| return failMsg(why);
@@ -1706,6 +1677,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (namedSessionTitleStage(allocator, app, sock_path)) |why| return failMsg(why);
         say("named session title: the tab kept the session's name over its program's OSC title");
 
+        if (windowTitleStage(allocator, app, sock_path)) |why| return failMsg(why);
+        say("window title: sketerm | tab | pane, with a repeated part shown once");
+
         if (remoteDownloadStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
         say("Download File: the picker opened on the remote pane's directory and the pick downloaded into the download directory");
 
@@ -1725,8 +1699,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // asserted in smoke_atspi (this rig runs GTK_A11Y=none).
         if (contextMenuStage(allocator, app, sock_path)) |why| return failMsg(why);
         say("context menu: right-click and Shift+F10 both opened it, Escape closed it, focus returned to the pane");
+        if (iconViewsStage(allocator, app, sock_path, rt)) |why| return failMsg(why);
         if (iconLogStage(allocator)) |why| return failMsg(why);
-        say("icons: nothing drawn so far fell for a theme that promises files it does not have");
+        say("icons: the palette, the menus, a file view and Preferences drew none that the theme only promises");
     }
 
     // 3c. The config file, edited underneath the running GUI, applies
@@ -7883,16 +7858,7 @@ fn offloadPolicyStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:
             if (expectOffload(allocator, app, 1, 1)) |why| return why;
         }
     }
-    const prefs = blk: {
-        const until = clock.nowMs() + 10_000;
-        while (clock.nowMs() < until) {
-            pumpFor(app, 100);
-            for (app.windows.items) |w| {
-                if (!w.popup and w.frames > 0 and std.mem.eql(u8, w.title orelse "", "Preferences")) break :blk w.id;
-            }
-        }
-        return "offload Preferences never rendered";
-    };
+    const prefs = waitTitledToplevel(app, "Preferences", 10_000) orelse return "offload Preferences never rendered";
     app.closeWindow(prefs) catch return "offload Preferences close failed";
     if (!waitToplevelGone(app, prefs, 10_000)) return "offload Preferences remained open";
     if (expectOffload(allocator, app, 1, 1)) |why| return why;
@@ -18573,7 +18539,6 @@ const WATCH_GUI_LOG: [:0]const u8 = "zig-out/smoke-e2e-watch-gui.log";
 /// `--debug-events` printed the events the workspace stage caused and
 /// the snapshot swaps its font resizes forced (a resize answers with a
 /// SNAPSHOT), each tagged with its session.
-const ICON_LOG = "zig-out/smoke-e2e-gui.log";
 /// Icons the rig's theme promises and does not have: what the terminal's
 /// menus and the palette draw, and what a real theme got wrong.
 const LYING_ICONS = [_][]const u8{ "utilities-terminal-symbolic", "system-file-manager-symbolic", "text-javascript" };
@@ -18609,7 +18574,7 @@ fn lyingIconTheme(rt: [:0]const u8) !c_int {
         _ = c.dup2(2, 1);
         _ = c.close(pipe[0]);
         _ = c.close(pipe[1]);
-        const argv = [_:null]?[*:0]const u8{ "tee", ICON_LOG };
+        const argv = [_:null]?[*:0]const u8{ "tee", iconLogPath() };
         _ = c.execvp("tee", @ptrCast(@constCast(&argv)));
         c._exit(127);
     }
@@ -18627,11 +18592,48 @@ fn jsFolder(rt: [:0]const u8) ?[]const u8 {
     return if (writeFile(file, "let x = 1;\n")) dir else null;
 }
 
+/// Draw what has icons besides the palette and the menus: a folder with a
+/// JavaScript file in it, and Preferences.
+fn iconViewsStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8, rt: [:0]const u8) ?[]const u8 {
+    const dir = jsFolder(rt) orelse return "icons: making the folder failed";
+    const pane = wsNewTab(allocator, sock_path) orelse return "icons: opening a tab failed";
+    var req_buf: [300]u8 = undefined;
+    const req = std.fmt.bufPrint(&req_buf, "{{\"cmd\":\"browser-here\",\"pane\":{d},\"data\":\"{s}\"}}\n", .{ pane, dir }) catch return "icons: folder request";
+    const shown = roundtrip(allocator, sock_path, req) orelse return "icons: showing the folder failed";
+    defer allocator.free(shown);
+    if (!mcpHas(shown, "\"ok\":true")) return "icons: showing the folder was refused";
+    pumpFor(app, 1_000);
+    if (!wsAction(allocator, sock_path, "prefs_open", pane)) return "icons: opening Preferences failed";
+    const prefs = waitTitledToplevel(app, "Preferences", 10_000) orelse return "icons: Preferences never rendered";
+    pumpFor(app, 500);
+    app.closeWindow(prefs) catch return "icons: closing Preferences failed";
+    if (!waitToplevelGone(app, prefs, 10_000)) return "icons: Preferences remained open";
+    app.focusWindow(mainWin(app).id) catch return "icons: going back to the terminal failed";
+    return if (closeGuiPaneAndWait(allocator, sock_path, pane)) null else "icons: closing the tab failed";
+}
+
+/// A toplevel of that title, once it has painted.
+fn waitTitledToplevel(app: *appdrive.App, title: []const u8, ms: i64) ?u32 {
+    const deadline = clock.nowMs() + patience.wait(ms);
+    while (true) : (pumpFor(app, 100)) {
+        for (app.windows.items) |w| {
+            if (!w.popup and w.frames > 0 and std.mem.eql(u8, w.title orelse "", title)) return w.id;
+        }
+        if (clock.nowMs() >= deadline) return null;
+    }
+}
+
+var icon_log_buf: [300:0]u8 = undefined;
+/// The main window's own words, of this run alone.
+fn iconLogPath() [*:0]const u8 {
+    return (std.fmt.bufPrintSentinel(&icon_log_buf, "{s}/gui-stderr.log", .{g_rt}, 0) catch unreachable).ptr;
+}
+
 /// Null when the lying theme was in use and GTK never went for one of the
 /// files it does not have.
 fn iconLogStage(allocator: std.mem.Allocator) ?[]const u8 {
     if (!icon_theme_lies) return null;
-    const log = readFileAlloc(allocator, ICON_LOG) orelse return "the GUI's stderr log is missing";
+    const log = readFileAlloc(allocator, std.mem.span(iconLogPath())) orelse return "the GUI's stderr log is missing";
     defer allocator.free(log);
     if (std.mem.indexOf(u8, log, "Failed to load icon")) |at| {
         const end = std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len;
@@ -19657,26 +19659,21 @@ fn wtSetTitle(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u32, 
 /// whose OSC title the tab also shows is listed once, and after a split
 /// retitles the tab, focusing the first pane shows both.
 fn windowTitleStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8) ?[]const u8 {
-    if (!wtSetTitle(allocator, sock_path, 1, "e2e-wt-one")) return "send-text for pane 1's title failed";
+    const keep = listedPaneIds(allocator, sock_path) orelse return "window title: the pane list failed";
+    defer allocator.free(keep);
+    defer closeAddedPanes(allocator, sock_path, app, keep);
+    const one = wsNewTab(allocator, sock_path) orelse return "window title: opening a tab failed";
+    if (!wsFocus(allocator, sock_path, one)) return "window title: focusing the tab failed";
+    if (!wtSetTitle(allocator, sock_path, one, "e2e-wt-one")) return "send-text for the first pane's title failed";
     if (waitMainTitle(app, "sketerm | e2e-wt-one", "a pane title equal to its tab title was not shown once")) |e| return e;
 
-    const split = roundtrip(allocator, sock_path, "{\"cmd\":\"split\",\"pane\":1,\"direction\":\"h\"}\n") orelse return "split roundtrip failed";
-    defer allocator.free(split);
-    if (std.mem.indexOf(u8, split, "\"ok\":true") == null) return "split was not ok";
-    if (!waitIdCount(allocator, sock_path, 3, false, 10_000)) return "the split did not add a pane";
-    const list = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse return "list roundtrip failed";
-    defer allocator.free(list);
-    const two = otherPaneInSelectedTab(list, 1);
-    if (two == 0) return "the split's new pane is not in the selected tab";
-
-    var buf: [64]u8 = undefined;
-    const focus_two = std.fmt.bufPrint(&buf, "{{\"cmd\":\"focus\",\"pane\":{d}}}\n", .{two}) catch return "fmt";
-    if (roundtrip(allocator, sock_path, focus_two)) |r| allocator.free(r) else return "focusing the new pane failed";
+    const two = wsSplit(allocator, sock_path, one) orelse return "window title: the split added no pane";
+    if (!wsFocus(allocator, sock_path, two)) return "focusing the new pane failed";
     if (!wtSetTitle(allocator, sock_path, two, "e2e-wt-two")) return "send-text for the new pane's title failed";
     if (waitMainTitle(app, "sketerm | e2e-wt-two", "the focused new pane's title did not replace the tab part")) |e| return e;
 
-    if (roundtrip(allocator, sock_path, "{\"cmd\":\"focus\",\"pane\":1}\n")) |r| allocator.free(r) else return "focusing pane 1 failed";
-    return waitMainTitle(app, "sketerm | e2e-wt-two | e2e-wt-one", "focusing pane 1 did not show the tab and pane titles");
+    if (!wsFocus(allocator, sock_path, one)) return "focusing the first pane failed";
+    return waitMainTitle(app, "sketerm | e2e-wt-two | e2e-wt-one", "focusing the first pane did not show the tab and pane titles");
 }
 
 fn wsBorderReload(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock_path: [:0]const u8) ?[]const u8 {
