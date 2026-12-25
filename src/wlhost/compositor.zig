@@ -3934,10 +3934,39 @@ fn sendOp(comp: *Compositor, object: u32, opcode: u16, args: anytype) !void {
         .int, .comptime_int => b.putUint(@truncate(@as(u64, @bitCast(@as(i64, arg))))),
         else => b.putString(arg),
     };
+    try feedUnit(comp, pipe.appendUnit, .{ .wl_msg, try b.finish() });
+}
+
+/// One unit of the stream beside the requests, written by a function of
+/// pipe.zig: `feedUnit(&comp, pipe.appendPoolUpdate, .{ 9, 0, &px })`.
+fn feedUnit(comp: *Compositor, comptime append: anytype, args: anytype) !void {
     var unit: std.ArrayList(u8) = .empty;
     defer unit.deinit(t.allocator);
-    try pipe.appendUnit(&unit, t.allocator, .wl_msg, try b.finish());
+    try @call(.auto, append, .{ &unit, t.allocator } ++ args);
     try comp.feed(unit.items);
+}
+
+/// The same for what a viewer asks: the unit goes to `applyIntent`.
+fn intend(comp: *Compositor, comptime append: anytype, args: anytype) !void {
+    var unit: std.ArrayList(u8) = .empty;
+    defer unit.deinit(t.allocator);
+    try @call(.auto, append, .{ &unit, t.allocator } ++ args);
+    const p = (try pipe.peelUnit(unit.items)).?;
+    comp.applyIntent(p.unit.tag, p.unit.payload);
+}
+
+/// What a viewer that attaches gets: a pool, its pixels, the state.
+fn replay(replica: *Compositor, pool: u32, px: []const u8, state: []const u8) !void {
+    try feedUnit(replica, pipe.appendPoolMeta, .{ .pool_create, pool, @as(u32, @intCast(px.len)) });
+    try feedUnit(replica, pipe.appendPoolUpdate, .{ pool, 0, px });
+    try feedUnit(replica, pipe.appendUnit, .{ .state_sync, state });
+}
+
+/// Pixel bytes that count up from `first`.
+fn ramp(comptime len: usize, first: u8) [len]u8 {
+    var px: [len]u8 = undefined;
+    for (&px, 0..) |*p, i| p.* = first +% @as(u8, @truncate(i));
+    return px;
 }
 
 test "replica pool storage starts zeroed before partial updates" {
@@ -3962,24 +3991,57 @@ fn drainEvents(comp: *Compositor, list: *std.ArrayList([2]u32)) !void {
     comp.clearOut();
 }
 
-/// Assert the raw 32-bit body words of one queued Wayland event.
-fn expectEventWords(comp: *Compositor, object: u32, opcode: u16, expected: []const u32) !void {
+/// The queued events are exactly these {object, opcode} pairs.
+fn expectEvents(comp: *Compositor, expected: []const [2]u32) !void {
+    var list: std.ArrayList([2]u32) = .empty;
+    defer list.deinit(t.allocator);
+    try drainEvents(comp, &list);
+    try t.expectEqualSlices([2]u32, expected, list.items);
+}
+
+/// The body of the first queued event `opcode` of `object`.
+fn eventBody(comp: *Compositor, object: u32, opcode: u16) ![]const u8 {
     var pos: usize = 0;
     const bytes = comp.takeOut();
-    while (try pipe.peelUnit(bytes[pos..])) |p| {
-        if (p.unit.tag == .wl_msg) {
-            const hdr = (try wire.parseHeader(p.unit.payload)).?;
-            if (hdr.object == object and hdr.opcode == opcode) {
-                const body = p.unit.payload[wire.header_size..hdr.size];
-                try t.expectEqual(expected.len * 4, body.len);
-                for (expected, 0..) |word, i|
-                    try t.expectEqual(word, std.mem.readInt(u32, body[i * 4 ..][0..4], native_endian));
-                return;
-            }
-        }
-        pos += p.consumed;
+    while (try pipe.peelUnit(bytes[pos..])) |p| : (pos += p.consumed) {
+        if (p.unit.tag != .wl_msg) continue;
+        const hdr = (try wire.parseHeader(p.unit.payload)).?;
+        if (hdr.object == object and hdr.opcode == opcode) return p.unit.payload[wire.header_size..hdr.size];
     }
-    try t.expect(false);
+    return error.NoSuchEvent;
+}
+
+/// Its arguments, as the 32-bit words they are on the wire.
+fn expectEventWords(comp: *Compositor, object: u32, opcode: u16, expected: []const u32) !void {
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), try eventBody(comp, object, opcode));
+}
+
+/// `device` was told of a new offer, the object `id`, which is a `iface`.
+fn expectOffered(comp: *Compositor, device: u32, id: u32, iface: *const protocol.Interface) !void {
+    try expectEventWords(comp, device, 0, &.{id});
+    try t.expectEqual(iface, comp.objects.get(id).?);
+}
+
+/// The payload of the first queued unit of this kind.
+fn queuedUnit(comp: *Compositor, tag: pipe.Tag) ![]const u8 {
+    var pos: usize = 0;
+    const bytes = comp.takeOut();
+    while (try pipe.peelUnit(bytes[pos..])) |p| : (pos += p.consumed) {
+        if (p.unit.tag == tag) return p.unit.payload;
+    }
+    return error.NoSuchUnit;
+}
+
+/// The version registry 2 announces of a global, 0 when it does not.
+fn announcedVersion(comp: *Compositor, iface: []const u8) !u32 {
+    var pos: usize = 0;
+    const bytes = comp.takeOut();
+    while (try pipe.peelUnit(bytes[pos..])) |p| : (pos += p.consumed) {
+        var it = wire.ArgIter.init(p.unit.payload[wire.header_size..], "usu");
+        _ = try it.next();
+        if (std.mem.eql(u8, (try it.next()).?.string.?, iface)) return (try it.next()).?.uint;
+    }
+    return 0;
 }
 
 test "registry dance announces our globals" {
@@ -3991,17 +4053,8 @@ test "registry dance announces our globals" {
 
     try getRegistry(&comp);
 
-    var seen: usize = 0;
-    var pos: usize = 0;
-    const bytes = comp.takeOut();
-    while (try pipe.peelUnit(bytes[pos..])) |p| {
-        const hdr = (try wire.parseHeader(p.unit.payload)).?;
-        try t.expectEqual(@as(u32, 2), hdr.object); // registry
-        try t.expectEqual(@as(u16, 0), hdr.opcode); // global
-        seen += 1;
-        pos += p.consumed;
-    }
-    try t.expectEqual(globals.len, seen);
+    const global = [2]u32{ 2, 0 }; // wl_registry.global
+    try expectEvents(&comp, &@as([globals.len][2]u32, @splat(global)));
 
     // Default (no SKETERM_MUX_DMABUF): dmabuf is NOT announced —
     // clients that would create unmappable GPU buffers stay on shm.
@@ -4009,16 +4062,8 @@ test "registry dance announces our globals" {
     var comp2 = try Compositor.init(t.allocator, tv2.view());
     defer comp2.deinit();
     try getRegistry(&comp2);
-    seen = 0;
-    pos = 0;
-    const bytes2 = comp2.takeOut();
-    while (try pipe.peelUnit(bytes2[pos..])) |p| {
-        const body = p.unit.payload[wire.header_size..];
-        try t.expect(std.mem.indexOf(u8, body, "zwp_linux_dmabuf") == null);
-        seen += 1;
-        pos += p.consumed;
-    }
-    try t.expectEqual(globals.len - 1, seen);
+    try t.expectEqual(@as(u32, 0), try announcedVersion(&comp2, "zwp_linux_dmabuf_v1"));
+    try expectEvents(&comp2, &@as([globals.len - 1][2]u32, @splat(global)));
 
     // An authoritative client cannot guess the stable global name.
     try bindGlobal(&comp2, 22, "zwp_linux_dmabuf_v1", 3, 3);
@@ -4064,16 +4109,9 @@ test "full client lifecycle: bind, surface, xdg dance, commit, pixels" {
     try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
     try bindGlobal(&comp, 2, "wl_shm", 1, 4);
     try bindGlobal(&comp, 5, "xdg_wm_base", 2, 5);
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    // shm formats announced on bind
-    try t.expect(evs.items.len >= 2);
-    try t.expectEqual([2]u32{ 4, 0 }, evs.items[0]);
+    try expectEvents(&comp, &.{ .{ 4, 0 }, .{ 4, 0 } }); // the shm formats
 
-    try send(&comp, 3, "create_surface", .{6});
-    try send(&comp, 5, "get_xdg_surface", .{ 7, 6 });
-    try send(&comp, 7, "get_toplevel", .{8});
+    try newToplevel(&comp, 5, 6);
     try t.expectEqual(@as(usize, 1), tv.new_count);
     try send(&comp, 8, "set_title", .{"hello"});
     try t.expectEqualStrings("hello", tv.title_buf[0..tv.title_len]);
@@ -4081,22 +4119,15 @@ test "full client lifecycle: bind, surface, xdg dance, commit, pixels" {
     // First commit (no buffer) → toplevel.configure + xdg.configure
     comp.clearOut();
     try send(&comp, 6, "commit", .{});
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    try t.expectEqual(@as(usize, 2), evs.items.len);
-    try t.expectEqual([2]u32{ 8, 0 }, evs.items[0]); // toplevel configure
-    try t.expectEqual([2]u32{ 7, 0 }, evs.items[1]); // xdg configure
+    try expectEvents(&comp, &.{
+        .{ 8, 0 }, // toplevel configure
+        .{ 7, 0 }, // xdg configure
+    });
 
     // Pool (side-band sized), buffer 2x2, attach, frame cb, commit.
     try send(&comp, 4, "create_pool", .{ 9, 16 });
-    { // pool bytes via side-band update
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        var px: [16]u8 = undefined;
-        for (&px, 0..) |*p, i| p.* = @intCast(i + 100);
-        try pipe.appendPoolUpdate(&unit, t.allocator, 9, 0, &px);
-        try comp.feed(unit.items);
-    }
+    const px = ramp(16, 100);
+    try feedUnit(&comp, pipe.appendPoolUpdate, .{ 9, 0, &px });
     try send(&comp, 9, "create_buffer", .{ 10, 0, 2, 2, 8, 1 });
     try send(&comp, 6, "attach", .{ 10, 0, 0 });
     try send(&comp, 6, "frame", .{11});
@@ -4108,13 +4139,11 @@ test "full client lifecycle: bind, surface, xdg dance, commit, pixels" {
     try t.expectEqual(@as(u8, 100), tv.last_pixels[0]);
     try t.expectEqual(@as(u8, 115), tv.last_pixels[15]);
 
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    // buffer release + frame done + delete_id(11)
-    try t.expectEqual(@as(usize, 3), evs.items.len);
-    try t.expectEqual([2]u32{ 10, 0 }, evs.items[0]); // release
-    try t.expectEqual([2]u32{ 11, 0 }, evs.items[1]); // done
-    try t.expectEqual([2]u32{ 1, 1 }, evs.items[2]); // delete_id
+    try expectEvents(&comp, &.{
+        .{ 10, 0 }, // release
+        .{ 11, 0 }, // done
+        .{ 1, 1 }, // delete_id
+    });
 
     // Re-commit WITHOUT a fresh attach (frame-callback-only repaint,
     // as GTK does on cursor/hover redraws). The buffer must NOT be
@@ -4124,11 +4153,10 @@ test "full client lifecycle: bind, surface, xdg dance, commit, pixels" {
     try send(&comp, 6, "frame", .{12});
     try send(&comp, 6, "commit", .{});
     try t.expectEqual(@as(usize, 1), tv.frames); // no new frame pushed
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    try t.expectEqual(@as(usize, 2), evs.items.len); // NO release
-    try t.expectEqual([2]u32{ 12, 0 }, evs.items[0]); // done
-    try t.expectEqual([2]u32{ 1, 1 }, evs.items[1]); // delete_id(12)
+    try expectEvents(&comp, &.{
+        .{ 12, 0 }, // done
+        .{ 1, 1 }, // delete_id(12)
+    });
 
     // Toplevel destroy → gone callback.
     try send(&comp, 8, "destroy", .{});
@@ -4148,21 +4176,10 @@ test "seat: devices bind, keymap unit emitted, input events flow" {
     try send(&comp, 3, "get_pointer", .{6});
     try send(&comp, 3, "get_keyboard", .{7});
     // keymap unit with keyboard id 7, format 1, the embedded blob.
-    {
-        var found = false;
-        var pos: usize = 0;
-        const bytes = comp.takeOut();
-        while (try pipe.peelUnit(bytes[pos..])) |p| {
-            if (p.unit.tag == .keymap) {
-                try t.expectEqual(@as(u32, 7), std.mem.readInt(u32, p.unit.payload[0..4], .little));
-                try t.expectEqual(@as(u32, 1), std.mem.readInt(u32, p.unit.payload[4..8], .little));
-                try t.expectEqual(us_keymap.len, p.unit.payload.len - 8);
-                found = true;
-            }
-            pos += p.consumed;
-        }
-        try t.expect(found);
-    }
+    const keymap = try queuedUnit(&comp, .keymap);
+    try t.expectEqual(@as(u32, 7), std.mem.readInt(u32, keymap[0..4], .little));
+    try t.expectEqual(@as(u32, 1), std.mem.readInt(u32, keymap[4..8], .little));
+    try t.expectEqual(us_keymap.len, keymap.len - 8);
     comp.clearOut();
 
     // enter + motion + button + key reach the device objects.
@@ -4173,18 +4190,14 @@ test "seat: devices bind, keymap unit emitted, input events flow" {
     try comp.keyboardKey(38, true); // evdev 'a'
     try comp.keyboardModifiers(1, 0, 0, 0);
 
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    const expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 6, 0 }, // pointer enter
         .{ 6, 2 }, // motion
         .{ 6, 3 }, // button
         .{ 7, 1 }, // keyboard enter
         .{ 7, 3 }, // key
         .{ 7, 4 }, // modifiers
-    };
-    try t.expectEqualSlices([2]u32, &expect, evs.items);
+    });
 
     // No focus → no events.
     try comp.pointerLeave();
@@ -4219,17 +4232,13 @@ test "JBR binds: seat v5 frame-grouped input, data_device_manager v3" {
     try comp.pointerAxis(0, 15.0, 0);
     try comp.pointerLeave();
 
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    const expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 7, 0 }, .{ 7, 5 }, // enter + frame
         .{ 7, 2 }, .{ 7, 5 }, // motion + frame
         .{ 7, 3 }, .{ 7, 5 }, // button + frame
         .{ 7, 4 }, .{ 7, 5 }, // axis + frame
         .{ 7, 1 }, .{ 7, 5 }, // leave + frame
-    };
-    try t.expectEqualSlices([2]u32, &expect, evs.items);
+    });
 
     // release is a v5 request and no protocol error.
     try send(&comp, 3, "release", .{});
@@ -4260,12 +4269,7 @@ test "clipboard: copy offer, fetch, paste offer, receive answer" {
         try t.expectEqual(@as(u32, 4), std.mem.readInt(u32, p.unit.payload[0..4], .little));
     }
     comp.clearOut();
-    {
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        try pipe.appendUnit(&unit, t.allocator, .clip_data, "COPIED");
-        try comp.feed(unit.items);
-    }
+    try feedUnit(&comp, pipe.appendUnit, .{ .clip_data, "COPIED" });
     try t.expectEqualStrings("COPIED", tv.clip_data[0..tv.clip_data_len]);
 
     // offerSelection → the app's own source 4 loses the selection
@@ -4273,24 +4277,20 @@ test "clipboard: copy offer, fetch, paste offer, receive answer" {
     // receive on the server-created offer → clipboard_read.
     comp.clearOut();
     try comp.offerSelection("text/plain;charset=utf-8");
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    try t.expectEqual(@as(usize, 4), evs.items.len);
-    try t.expectEqual([2]u32{ 4, 2 }, evs.items[0]); // source.cancelled
-    try t.expectEqual([2]u32{ 5, 0 }, evs.items[1]); // data_offer
-    try t.expectEqual([2]u32{ 0xff000000, 0 }, .{ evs.items[2][0], evs.items[2][1] }); // offer(mime)
-    try t.expectEqual([2]u32{ 5, 5 }, evs.items[3]); // selection
+    try expectOffered(&comp, 5, 0xff000000, &protocol.wl_data_offer);
+    try expectEvents(&comp, &.{
+        .{ 4, 2 }, // source.cancelled
+        .{ 5, 0 }, // data_offer
+        .{ 0xff000000, 0 }, // offer(mime)
+        .{ 5, 5 }, // selection
+    });
     try t.expectEqual(@as(u32, 0), comp.selection_source);
 
     // Wayland strings are not limited to the old fixed 128/256-byte
     // scratch buffers. A long but legal MIME must remain a normal offer.
-    comp.clearOut();
-    evs.clearRetainingCapacity();
     const long_mime = "application/x-sketerm-" ++ (&@as([512:0]u8, @splat('a')));
     try comp.offerSelection(long_mime);
-    try drainEvents(&comp, &evs);
-    try t.expectEqual(@as(usize, 3), evs.items.len);
+    try expectEvents(&comp, &.{ .{ 5, 0 }, .{ 0xff000001, 0 }, .{ 5, 5 } });
     try t.expect(!comp.dead);
     try send(&comp, 0xff000000, "receive", .{"text/plain;charset=utf-8"});
     try t.expectEqual(@as(usize, 1), tv.clip_reads);
@@ -4307,33 +4307,23 @@ test "clipboard: a replaced or host-overridden app selection is cancelled once" 
     var tv = TestView{};
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
-    { // registry(2) + wl_data_device_manager(3), sources 4 and 6, device 5
-        try getRegistry(&comp);
-        try bindGlobal(&comp, 6, "wl_data_device_manager", 1, 3);
-        for ([_]u32{ 4, 6 }) |id| {
-            try send(&comp, 3, "create_data_source", .{id});
-        }
-        try send(&comp, 3, "get_data_device", .{ 5, 0 });
-    }
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
+    try getRegistry(&comp);
+    try bindGlobal(&comp, 6, "wl_data_device_manager", 1, 3);
+    try send(&comp, 3, "create_data_source", .{4});
+    try send(&comp, 3, "create_data_source", .{6});
+    try send(&comp, 3, "get_data_device", .{ 5, 0 });
     // Source 4 takes the selection: nobody is cancelled.
     comp.clearOut();
     try send(&comp, 5, "set_selection", .{ 4, 1 });
-    try drainEvents(&comp, &evs);
-    try t.expectEqual(@as(usize, 0), evs.items.len);
+    try expectEvents(&comp, &.{});
     // Source 6 replaces it: 4 hears cancelled.
     try send(&comp, 5, "set_selection", .{ 6, 2 });
-    try drainEvents(&comp, &evs);
-    try t.expectEqual(@as(usize, 1), evs.items.len);
-    try t.expectEqual([2]u32{ 4, 2 }, evs.items[0]);
+    try expectEvents(&comp, &.{.{ 4, 2 }});
     // A destroyed source holds nothing: the host override cancels no one.
-    evs.clearRetainingCapacity();
     try send(&comp, 6, "destroy", .{});
     comp.clearOut();
     try comp.offerSelection("text/plain;charset=utf-8");
-    try drainEvents(&comp, &evs);
-    try t.expectEqual(@as(usize, 3), evs.items.len); // offer only, no cancel
+    try expectEvents(&comp, &.{ .{ 5, 0 }, .{ 0xff000000, 0 }, .{ 5, 5 } }); // offer only, no cancel
 }
 
 test "clipboard: a replica answers host pastes only on paste_request" {
@@ -4378,15 +4368,12 @@ test "wlr-data-control: surfaceless copy + paste, distinct opcodes" {
     // get_data_device must advertise the current selection right away
     // (no focus event drives it for a surfaceless client): data_offer,
     // offer(mime), selection — selection on op 1 (vs wl_data_device 5).
-    {
-        var evs: std.ArrayList([2]u32) = .empty;
-        defer evs.deinit(t.allocator);
-        try drainEvents(&comp, &evs);
-        try t.expectEqual(@as(usize, 3), evs.items.len);
-        try t.expectEqual([2]u32{ 5, 0 }, evs.items[0]); // data_offer
-        try t.expectEqual([2]u32{ 0xff000000, 0 }, evs.items[1]); // offer(mime)
-        try t.expectEqual([2]u32{ 5, 1 }, evs.items[2]); // selection (op 1)
-    }
+    try expectOffered(&comp, 5, 0xff000000, &protocol.zwlr_data_control_offer_v1);
+    try expectEvents(&comp, &.{
+        .{ 5, 0 }, // data_offer
+        .{ 0xff000000, 0 }, // offer(mime)
+        .{ 5, 1 }, // selection (op 1)
+    });
     try send(&comp, 5, "set_selection", .{4}); // no serial here
     try t.expectEqual(@as(u32, 4), tv.clip_source);
     try t.expectEqualStrings("text/plain;charset=utf-8", tv.clip_mime[0..tv.clip_mime_len]);
@@ -4402,16 +4389,8 @@ test "popup lifecycle: positioner place, configure, frame, grab dismiss" {
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
 
-    // registry(2), compositor(3), shm(4), wm_base(5); toplevel
-    // surface 6 with xdg 7 + toplevel 8, committed once.
-    try getRegistry(&comp);
-    try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
-    try bindGlobal(&comp, 2, "wl_shm", 1, 4);
-    try bindGlobal(&comp, 5, "xdg_wm_base", 2, 5);
-    try send(&comp, 3, "create_surface", .{6});
-    try send(&comp, 5, "get_xdg_surface", .{ 7, 6 });
-    try send(&comp, 7, "get_toplevel", .{8});
-    try send(&comp, 6, "commit", .{});
+    try shmSetup(&comp);
+    try shmToplevel(&comp);
 
     // Positioner 9: 100x200 menu anchored bottom-left of a rect at
     // (10, 20, 30, 40), gravity bottom-right → lands at (10, 60).
@@ -4422,8 +4401,6 @@ test "popup lifecycle: positioner place, configure, frame, grab dismiss" {
     try send(&comp, 9, "set_gravity", .{8}); // bottom_right
 
     // Popup: surface 10, xdg 11, popup 12, grab, commit.
-    var popup_seen_at: [2]i32 = .{ -1, -1 };
-    _ = &popup_seen_at;
     try send(&comp, 3, "create_surface", .{10});
     try send(&comp, 5, "get_xdg_surface", .{ 11, 10 });
     try send(&comp, 11, "get_popup", .{ 12, 7, 9 });
@@ -4436,18 +4413,15 @@ test "popup lifecycle: positioner place, configure, frame, grab dismiss" {
     // First popup commit → xdg_popup.configure(10,60,100,200).
     comp.clearOut();
     try send(&comp, 10, "commit", .{});
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    try t.expectEqual([2]u32{ 12, 0 }, evs.items[0]); // popup configure
-    try t.expectEqual([2]u32{ 11, 0 }, evs.items[1]); // xdg configure
+    try expectEvents(&comp, &.{
+        .{ 12, 0 }, // popup configure
+        .{ 11, 0 }, // xdg configure
+    });
 
     // Click-outside dismiss → popup_done on the grabbed popup.
     comp.clearOut();
     try comp.dismissPopups();
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    try t.expectEqual([2]u32{ 12, 1 }, evs.items[0]); // popup_done
+    try expectEvents(&comp, &.{.{ 12, 1 }}); // popup_done
     try t.expectEqual(@as(u32, 0), comp.grabbed_popup);
 
     // Destroy → popup_gone.
@@ -4544,10 +4518,7 @@ test "xdg-decoration: SSD negotiation reaches the view" {
     comp.clearOut();
     try send(&comp, 9, "set_mode", .{2}); // server_side
     try t.expectEqual(@as(?bool, true), tv.ssd);
-    const p = (try pipe.peelUnit(comp.takeOut())).?;
-    const hdr = (try wire.parseHeader(p.unit.payload)).?;
-    try t.expectEqual(@as(u32, 9), hdr.object); // configure(mode)
-    try t.expectEqual(@as(u32, 2), std.mem.readInt(u32, p.unit.payload[wire.header_size..][0..4], .little));
+    try expectEventWords(&comp, 9, 0, &.{2}); // configure(mode)
     // client_side flips it back
     try send(&comp, 9, "set_mode", .{1});
     try t.expectEqual(@as(?bool, false), tv.ssd);
@@ -4560,11 +4531,7 @@ test "protocol violation produces wl_display.error and dead" {
     // bind on a nonexistent registry object
     try sendOp(&comp, 99, 0, .{1});
     try t.expect(comp.dead);
-    const bytes = comp.takeOut();
-    const p = (try pipe.peelUnit(bytes)).?;
-    const hdr = (try wire.parseHeader(p.unit.payload)).?;
-    try t.expectEqual(@as(u32, 1), hdr.object); // wl_display
-    try t.expectEqual(@as(u16, 0), hdr.opcode); // error
+    try expectEvents(&comp, &.{.{ 1, 0 }}); // wl_display.error
 }
 
 test "stale mirror bounds are never trusted" {
@@ -4592,28 +4559,13 @@ test "state_sync: serialize, restore into replica, windows replay" {
     var brain = try Compositor.init(t.allocator, tv.view());
     defer brain.deinit();
 
-    try getRegistry(&brain);
-    inline for (.{
-        .{ 1, "wl_compositor", 4, 3 },
-        .{ 2, "wl_shm", 1, 4 },
-        .{ 5, "xdg_wm_base", 2, 5 },
-    }) |bind| {
-        try bindGlobal(&brain, bind[0], bind[1], bind[2], bind[3]);
-    }
-    try send(&brain, 3, "create_surface", .{6});
-    try send(&brain, 5, "get_xdg_surface", .{ 7, 6 });
-    try send(&brain, 7, "get_toplevel", .{8});
+    try shmSetup(&brain);
+    try newToplevel(&brain, 5, 6);
     try send(&brain, 8, "set_title", .{"hello"});
     try send(&brain, 6, "commit", .{});
     try send(&brain, 4, "create_pool", .{ 9, 16 });
-    var px: [16]u8 = undefined;
-    for (&px, 0..) |*p, i| p.* = @intCast(i + 100);
-    { // pool bytes side-band
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        try pipe.appendPoolUpdate(&unit, t.allocator, 9, 0, &px);
-        try brain.feed(unit.items);
-    }
+    const px = ramp(16, 100);
+    try feedUnit(&brain, pipe.appendPoolUpdate, .{ 9, 0, &px });
     try send(&brain, 9, "create_buffer", .{ 10, 0, 2, 2, 8, 1 });
     try send(&brain, 6, "attach", .{ 10, 0, 0 });
     try send(&brain, 6, "commit", .{});
@@ -4627,14 +4579,7 @@ test "state_sync: serialize, restore into replica, windows replay" {
     var tv2 = TestView{};
     var replica = try Compositor.init(t.allocator, tv2.view());
     defer replica.deinit();
-    {
-        var units: std.ArrayList(u8) = .empty;
-        defer units.deinit(t.allocator);
-        try pipe.appendPoolMeta(&units, t.allocator, .pool_create, 9, 16);
-        try pipe.appendPoolUpdate(&units, t.allocator, 9, 0, &px);
-        try pipe.appendUnit(&units, t.allocator, .state_sync, blob);
-        try replica.feed(units.items);
-    }
+    try replay(&replica, 9, &px, blob);
     try t.expectEqual(@as(usize, 1), tv2.new_count);
     try t.expectEqualStrings("hello", tv2.title_buf[0..tv2.title_len]);
     try t.expectEqual(@as(usize, 1), tv2.frames);
@@ -4661,25 +4606,13 @@ test "state_sync: role-less surfaces with a buffer never replay as windows" {
     var brain = try Compositor.init(t.allocator, tv.view());
     defer brain.deinit();
 
-    try getRegistry(&brain);
-    try bindGlobal(&brain, 1, "wl_compositor", 4, 3);
-    try bindGlobal(&brain, 2, "wl_shm", 1, 4);
-    try bindGlobal(&brain, 5, "xdg_wm_base", 2, 5);
-    try send(&brain, 3, "create_surface", .{6});
-    try send(&brain, 5, "get_xdg_surface", .{ 7, 6 });
-    try send(&brain, 7, "get_toplevel", .{8});
-    try send(&brain, 6, "commit", .{});
+    try shmSetup(&brain);
+    try shmToplevel(&brain);
     // The role-less surface.
     try send(&brain, 3, "create_surface", .{11});
     try send(&brain, 4, "create_pool", .{ 9, 32 });
-    var px: [32]u8 = undefined;
-    for (&px, 0..) |*p, i| p.* = @intCast(i + 1);
-    {
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        try pipe.appendPoolUpdate(&unit, t.allocator, 9, 0, &px);
-        try brain.feed(unit.items);
-    }
+    const px = ramp(32, 1);
+    try feedUnit(&brain, pipe.appendPoolUpdate, .{ 9, 0, &px });
     // Buffers 10 (toplevel) and 12 (icon): 2x2 xrgb each, stride 8.
     inline for (.{ .{ 10, 0, 6 }, .{ 12, 16, 11 } }) |spec| {
         try send(&brain, 9, "create_buffer", .{ spec[0], spec[1], 2, 2, 8, 1 });
@@ -4694,14 +4627,7 @@ test "state_sync: role-less surfaces with a buffer never replay as windows" {
     var tv2 = TestView{};
     var replica = try Compositor.init(t.allocator, tv2.view());
     defer replica.deinit();
-    {
-        var units: std.ArrayList(u8) = .empty;
-        defer units.deinit(t.allocator);
-        try pipe.appendPoolMeta(&units, t.allocator, .pool_create, 9, 32);
-        try pipe.appendPoolUpdate(&units, t.allocator, 9, 0, &px);
-        try pipe.appendUnit(&units, t.allocator, .state_sync, blob);
-        try replica.feed(units.items);
-    }
+    try replay(&replica, 9, &px, blob);
     try t.expectEqual(@as(usize, 1), tv2.new_count);
     try t.expectEqual(@as(usize, 1), tv2.frames);
     try t.expectEqual(@as(u8, 1), tv2.last_pixels[0]);
@@ -4713,43 +4639,19 @@ test "applyIntent: configure and request_close reach the app" {
     defer brain.deinit();
 
     try getRegistry(&brain);
-    inline for (.{
-        .{ 1, "wl_compositor", 4, 3 },
-        .{ 5, "xdg_wm_base", 2, 5 },
-    }) |bind| {
-        try bindGlobal(&brain, bind[0], bind[1], bind[2], bind[3]);
-    }
-    try send(&brain, 3, "create_surface", .{6});
-    try send(&brain, 5, "get_xdg_surface", .{ 7, 6 });
-    try send(&brain, 7, "get_toplevel", .{8});
-    try send(&brain, 6, "commit", .{});
+    try bindGlobal(&brain, 1, "wl_compositor", 4, 3);
+    try bindGlobal(&brain, 5, "xdg_wm_base", 2, 5);
+    try shmToplevel(&brain);
     brain.clearOut();
 
-    { // configure intent: 640x480, activated|maximized
-        var units: std.ArrayList(u8) = .empty;
-        defer units.deinit(t.allocator);
-        try pipe.appendConfigure(&units, t.allocator, 6, 640, 480, 1 | 2);
-        const p = (try pipe.peelUnit(units.items)).?;
-        brain.applyIntent(p.unit.tag, p.unit.payload);
-    }
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&brain, &evs);
-    try t.expectEqual(@as(usize, 2), evs.items.len);
-    try t.expectEqual([2]u32{ 8, 0 }, evs.items[0]); // toplevel.configure
-    try t.expectEqual([2]u32{ 7, 0 }, evs.items[1]); // xdg.configure
+    try intend(&brain, pipe.appendConfigure, .{ 6, 640, 480, 1 | 2 });
+    try expectEvents(&brain, &.{
+        .{ 8, 0 }, // toplevel.configure
+        .{ 7, 0 }, // xdg.configure
+    });
 
-    { // request_close intent
-        var units: std.ArrayList(u8) = .empty;
-        defer units.deinit(t.allocator);
-        try pipe.appendRequestClose(&units, t.allocator, 6);
-        const p = (try pipe.peelUnit(units.items)).?;
-        brain.applyIntent(p.unit.tag, p.unit.payload);
-    }
-    evs.clearRetainingCapacity();
-    try drainEvents(&brain, &evs);
-    try t.expectEqual(@as(usize, 1), evs.items.len);
-    try t.expectEqual([2]u32{ 8, 1 }, evs.items[0]); // toplevel.close
+    try intend(&brain, pipe.appendRequestClose, .{6});
+    try expectEvents(&brain, &.{.{ 8, 1 }}); // toplevel.close
 
     // Malformed intents must be inert, never fatal.
     brain.applyIntent(.seat_enter, "xx");
@@ -4795,42 +4697,31 @@ test "Firefox: per-object seat versions gate pointer axis and repeat_info" {
     comp.clearOut();
     try comp.pointerAxis(0, 15.0, 120);
 
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
     // Pointer 6 is v5: axis_discrete (8), never axis_value120 (9).
     // Pointer 8 is v8: axis_value120 (9), never axis_discrete.
-    const expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 6, 8 }, .{ 6, 4 }, .{ 6, 5 }, // discrete, axis, frame
         .{ 8, 9 }, .{ 8, 4 }, .{ 8, 5 }, // value120, axis, frame
-    };
-    try t.expectEqualSlices([2]u32, &expect, evs.items);
+    });
 
     // A v3 seat's keyboard predates repeat_info (v4) and must not get it.
     try bindGlobal(&comp, 3, "wl_seat", 3, 11);
     comp.clearOut();
-    try send(&comp, 11, "get_keyboard", .{12}); // on the v3 seat
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    for (evs.items) |e| try t.expect(!(e[0] == 12 and e[1] == 5));
+    try send(&comp, 11, "get_keyboard", .{12});
+    try expectEvents(&comp, &.{});
     // ...while the v8 seat's keyboard does.
-    comp.clearOut();
-    try send(&comp, 5, "get_keyboard", .{13}); // on the v8 seat
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    var saw_repeat = false;
-    for (evs.items) |e| if (e[0] == 13 and e[1] == 5) {
-        saw_repeat = true;
-    };
-    try t.expect(saw_repeat);
+    try send(&comp, 5, "get_keyboard", .{13});
+    try expectEvents(&comp, &.{.{ 13, 5 }});
 
     // A v3 pointer gets neither the v5 frame nor any discrete event.
-    try send(&comp, 11, "get_pointer", .{14}); // on the v3 seat
+    try send(&comp, 11, "get_pointer", .{14});
     comp.clearOut();
     try comp.pointerAxis(0, 15.0, 120);
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    for (evs.items) |e| if (e[0] == 14) try t.expectEqual(@as(u32, 4), e[1]);
+    try expectEvents(&comp, &.{
+        .{ 6, 8 }, .{ 6, 4 }, .{ 6, 5 },
+        .{ 8, 9 }, .{ 8, 4 }, .{ 8, 5 },
+        .{ 14, 4 }, // axis
+    });
 }
 
 test "Firefox: content subsurface layers above the CSD root and takes input" {
@@ -4850,24 +4741,15 @@ test "Firefox: content subsurface layers above the CSD root and takes input" {
     try bindGlobal(&comp, 11, "wl_subcompositor", 1, 6);
 
     // Root surface 7.
-    try send(&comp, 3, "create_surface", .{7});
-    try send(&comp, 5, "get_xdg_surface", .{ 8, 7 });
-    try send(&comp, 8, "get_toplevel", .{9});
+    try newToplevel(&comp, 5, 7);
     try send(&comp, 7, "commit", .{});
     // Content surface 10, a subsurface of 7.
     try send(&comp, 3, "create_surface", .{10});
     try send(&comp, 6, "get_subsurface", .{ 11, 10, 7 });
     try send(&comp, 11, "set_position", .{ 10, 5 });
-    { // pool 12 with room for both buffers
-        try send(&comp, 4, "create_pool", .{ 12, 5600 });
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        const px = try t.allocator.alloc(u8, 5600);
-        defer t.allocator.free(px);
-        @memset(px, 0x40);
-        try pipe.appendPoolUpdate(&unit, t.allocator, 12, 0, px);
-        try comp.feed(unit.items);
-    }
+    try send(&comp, 4, "create_pool", .{ 12, 5600 });
+    const px: [5600]u8 = @splat(0x40);
+    try feedUnit(&comp, pipe.appendPoolUpdate, .{ 12, 0, &px });
     try send(&comp, 12, "create_buffer", .{ 13, 0, 40, 30, 160, 0 });
     try send(&comp, 12, "create_buffer", .{ 14, 4800, 20, 10, 80, 0 });
     try send(&comp, 7, "attach", .{ 13, 0, 0 });
@@ -4901,8 +4783,7 @@ test "Firefox: content subsurface layers above the CSD root and takes input" {
     try t.expectEqual(@as(u32, 7), outside.sid);
     try t.expectEqual(@as(f64, 2), outside.x);
 
-    // A nested subsurface accumulates offsets and wins the hit.
-    // Surface 15, a subsurface of 10, with the same buffer.
+    // A nested subsurface (15, in 10) accumulates offsets and wins the hit.
     try send(&comp, 3, "create_surface", .{15});
     try send(&comp, 6, "get_subsurface", .{ 16, 15, 10 });
     try send(&comp, 16, "set_position", .{ 2, 1 });
@@ -4931,7 +4812,6 @@ test "Firefox: content subsurface layers above the CSD root and takes input" {
 
     // A root that rejects the point (CSD shadow: input region excludes
     // it) hands the hit to the below-parent layer under it.
-    // A region without rects.
     try send(&comp, 3, "create_region", .{17});
     try send(&comp, 7, "set_input_region", .{17});
     try send(&comp, 7, "commit", .{});
@@ -4958,21 +4838,16 @@ test "libdecor shadow: add+subtract input region moves pointer focus back to the
     try bindGlobal(&comp, 3, "wl_seat", 5, 20);
     try send(&comp, 20, "get_pointer", .{21});
     // Root surface 7.
-    try send(&comp, 3, "create_surface", .{7});
-    try send(&comp, 5, "get_xdg_surface", .{ 8, 7 });
-    try send(&comp, 8, "get_toplevel", .{9});
+    try newToplevel(&comp, 5, 7);
     try send(&comp, 7, "commit", .{});
     // Shadow surface 10, never placed below.
     try send(&comp, 3, "create_surface", .{10});
     try send(&comp, 6, "get_subsurface", .{ 11, 10, 7 });
     try send(&comp, 11, "set_position", .{ -24, -48 });
-    { // pool 12: 640x480 root + 688x552 shadow (4 bytes/px)
-        const root_bytes: i32 = 640 * 480 * 4;
-        const total: i32 = root_bytes + 688 * 552 * 4;
-        try send(&comp, 4, "create_pool", .{ 12, total });
-        try send(&comp, 12, "create_buffer", .{ 13, 0, 640, 480, 640 * 4, 0 }); // root
-        try send(&comp, 12, "create_buffer", .{ 14, root_bytes, 688, 552, 688 * 4, 0 }); // shadow
-    }
+    const root_bytes = 640 * 480 * 4;
+    try send(&comp, 4, "create_pool", .{ 12, root_bytes + 688 * 552 * 4 });
+    try send(&comp, 12, "create_buffer", .{ 13, 0, 640, 480, 640 * 4, 0 }); // root
+    try send(&comp, 12, "create_buffer", .{ 14, root_bytes, 688, 552, 688 * 4, 0 }); // shadow
     try send(&comp, 7, "attach", .{ 13, 0, 0 });
     try send(&comp, 7, "commit", .{});
     try send(&comp, 10, "attach", .{ 14, 0, 0 });
@@ -4997,28 +4872,9 @@ test "libdecor shadow: add+subtract input region moves pointer focus back to the
     const after = comp.hitTest(t.allocator, 7, 320, 240);
     try t.expectEqual(@as(u32, 7), after.sid);
     try t.expectEqual(@as(u32, 7), comp.pointer_focus);
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    const out = comp.takeOut();
-    var pos: usize = 0;
-    var saw_leave = false;
-    var saw_enter = false;
-    while (try pipe.peelUnit(out[pos..])) |p| {
-        if (p.unit.tag == .wl_msg) {
-            const hdr = (try wire.parseHeader(p.unit.payload)).?;
-            if (hdr.object == 21 and hdr.opcode == 1) saw_leave = true;
-            if (hdr.object == 21 and hdr.opcode == 0) {
-                saw_enter = true;
-                const body = p.unit.payload[wire.header_size..hdr.size];
-                try t.expectEqual(@as(u32, 7), std.mem.readInt(u32, body[4..8], native_endian));
-                try t.expectEqual(@as(u32, 320 * 256), std.mem.readInt(u32, body[8..12], native_endian));
-                try t.expectEqual(@as(u32, 240 * 256), std.mem.readInt(u32, body[12..16], native_endian));
-            }
-        }
-        pos += p.consumed;
-    }
-    try t.expect(saw_leave);
-    try t.expect(saw_enter);
+    _ = try eventBody(&comp, 21, 1);
+    const enter = try eventBody(&comp, 21, 0); // serial, surface, x, y
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&[_]u32{ 7, 320 * 256, 240 * 256 }), enter[4..]);
     // The shadow's resize edge still takes input.
     const edge = comp.hitTest(t.allocator, 7, -10, 100);
     try t.expectEqual(@as(u32, 10), edge.sid);
@@ -5045,35 +4901,25 @@ test "v6 compositor / v6 wm_base / v4 output obligations" {
 
     try bindGlobal(&comp, 4, "wl_output", 4, 5);
     try expectEventWords(&comp, 5, 1, &.{ 3, 1234, 777, 60000 });
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
     // geometry, mode, scale, name, description, done — in order.
-    const out_expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 5, 0 }, .{ 5, 1 }, .{ 5, 3 }, .{ 5, 4 }, .{ 5, 5 }, .{ 5, 2 },
-    };
-    try t.expectEqualSlices([2]u32, &out_expect, evs.items);
+    });
 
     try send(&comp, 3, "create_surface", .{6});
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    const surf_expect = [_][2]u32{ .{ 6, 2 }, .{ 6, 3 } };
-    try t.expectEqualSlices([2]u32, &surf_expect, evs.items);
+    try expectEvents(&comp, &.{ .{ 6, 2 }, .{ 6, 3 } });
 
     try send(&comp, 4, "get_xdg_surface", .{ 7, 6 });
     try send(&comp, 7, "get_toplevel", .{8});
     comp.clearOut();
     try send(&comp, 6, "commit", .{});
     try expectEventWords(&comp, 8, 2, &.{ 1234, 777 });
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    const cfg_expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 8, 2 }, // configure_bounds
         .{ 8, 3 }, // wm_capabilities
         .{ 8, 0 }, // toplevel configure
         .{ 7, 0 }, // xdg_surface configure
-    };
-    try t.expectEqualSlices([2]u32, &cfg_expect, evs.items);
+    });
     try t.expect(!comp.dead);
 }
 
@@ -5091,21 +4937,14 @@ test "seat v8: wheel scrolls carry axis_value120" {
     comp.clearOut();
 
     try comp.pointerAxis(0, 20.0, 240); // two wheel detents
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    const wheel_expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 6, 9 }, // axis_value120
         .{ 6, 4 }, // axis
         .{ 6, 5 }, // frame
-    };
-    try t.expectEqualSlices([2]u32, &wheel_expect, evs.items);
+    });
 
     try comp.pointerAxis(0, 3.5, 0); // touchpad: no discrete info
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    const smooth_expect = [_][2]u32{ .{ 6, 4 }, .{ 6, 5 } };
-    try t.expectEqualSlices([2]u32, &smooth_expect, evs.items);
+    try expectEvents(&comp, &.{ .{ 6, 4 }, .{ 6, 5 } });
 }
 
 test "seat v9: every axis event is preceded by axis_relative_direction" {
@@ -5129,14 +4968,11 @@ test "seat v9: every axis event is preceded by axis_relative_direction" {
     comp.clearOut();
 
     try comp.pointerAxis(0, 20.0, 240);
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
     // The v9 pointer leads with direction (spec: it is always
     // followed by exactly one axis event for that axis in the frame);
     // the v8 pointer must never see opcode 10 — its listener slot is
     // NULL and libwayland aborts the client.
-    const expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 6, 10 }, // axis_relative_direction
         .{ 6, 9 }, // axis_value120
         .{ 6, 4 }, // axis
@@ -5144,16 +4980,12 @@ test "seat v9: every axis event is preceded by axis_relative_direction" {
         .{ 7, 9 }, // v8 pointer: value120
         .{ 7, 4 },
         .{ 7, 5 },
-    };
-    try t.expectEqualSlices([2]u32, &expect, evs.items);
+    });
 
     // Smooth scroll carries the direction too (it is coupled to the
     // axis event, not to the discrete info).
     try comp.pointerAxis(1, 3.5, 0);
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    const smooth = [_][2]u32{ .{ 6, 10 }, .{ 6, 4 }, .{ 6, 5 }, .{ 7, 4 }, .{ 7, 5 } };
-    try t.expectEqualSlices([2]u32, &smooth, evs.items);
+    try expectEvents(&comp, &.{ .{ 6, 10 }, .{ 6, 4 }, .{ 6, 5 }, .{ 7, 4 }, .{ 7, 5 } });
 }
 
 test "core destructors: release drops the global, not what it made" {
@@ -5226,10 +5058,7 @@ test "wl_surface.get_release: done rides the buffer release, no_buffer otherwise
     try bindGlobal(&comp, 1, "wl_compositor", 7, 3);
     try bindGlobal(&comp, 2, "wl_shm", 2, 4);
     try bindGlobal(&comp, 5, "xdg_wm_base", 2, 5);
-    try send(&comp, 3, "create_surface", .{6});
-    try send(&comp, 5, "get_xdg_surface", .{ 7, 6 });
-    try send(&comp, 7, "get_toplevel", .{8});
-    try send(&comp, 6, "commit", .{});
+    try shmToplevel(&comp);
     try send(&comp, 4, "create_pool", .{ 9, 16 });
     try send(&comp, 9, "create_buffer", .{ 10, 0, 2, 2, 8, 1 });
 
@@ -5237,22 +5066,16 @@ test "wl_surface.get_release: done rides the buffer release, no_buffer otherwise
     try send(&comp, 6, "get_release", .{11});
     comp.clearOut();
     try send(&comp, 6, "commit", .{});
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    // wl_buffer.release, then the release callback's done, then its
-    // delete_id on wl_display.
     try t.expect(!comp.dead);
-    try t.expectEqualSlices([2]u32, &[_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 10, 0 }, // wl_buffer.release
         .{ 11, 0 }, // wl_callback.done
         .{ 1, 1 }, // wl_display.delete_id
-    }, evs.items);
+    });
     try t.expect(comp.objects.get(11) == null);
     try t.expect(comp.used_post_v8_request);
 
     // A content update with no attached buffer is the no_buffer error.
-    // Nothing attached.
     try send(&comp, 6, "get_release", .{12});
     try send(&comp, 6, "commit", .{});
     try t.expect(comp.dead);
@@ -5277,33 +5100,23 @@ test "relative pointer + pointer lock: locked suppresses absolute motion" {
     try comp.pointerEnter(7, 5, 5);
     try t.expect(tv.locked);
     try t.expectEqual(@as(u32, 7), tv.locked_sid);
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    const enter_expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 8, 0 }, .{ 8, 5 }, // enter + frame
         .{ 10, 0 }, // locked
-    };
-    try t.expectEqualSlices([2]u32, &enter_expect, evs.items);
+    });
 
     try comp.pointerMotion(8, 6);
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    const motion_expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 9, 0 }, // relative_motion (NO absolute 8,2)
         .{ 8, 5 }, // frame
-    };
-    try t.expectEqualSlices([2]u32, &motion_expect, evs.items);
+    });
 
     try comp.pointerLeave();
     try t.expect(!tv.locked);
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    const leave_expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 10, 1 }, // unlocked
         .{ 8, 1 }, .{ 8, 5 }, // leave + frame
-    };
-    try t.expectEqualSlices([2]u32, &leave_expect, evs.items);
+    });
 
     // The persistent lock object can outlive its surface, but must
     // neither keep the cursor hidden nor follow a recycled surface id.
@@ -5315,9 +5128,7 @@ test "relative pointer + pointer lock: locked suppresses absolute motion" {
     comp.clearOut();
     try comp.pointerEnter(7, 1, 1);
     try comp.pointerMotion(2, 2);
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &.{ .{ 8, 0 }, .{ 8, 5 }, .{ 8, 2 }, .{ 9, 0 }, .{ 8, 5 } }, evs.items);
+    try expectEvents(&comp, &.{ .{ 8, 0 }, .{ 8, 5 }, .{ 8, 2 }, .{ 9, 0 }, .{ 8, 5 } });
     try send(&comp, 10, "destroy", .{});
 }
 
@@ -5337,17 +5148,14 @@ test "primary selection: offer both ways + receive routing" {
     // Host announces ITS primary selection toward the device.
     comp.clearOut();
     try comp.offerPrimary("text/plain;charset=utf-8");
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
     const offer_id = comp.next_server_id - 1;
-    const offer_expect = [_][2]u32{
+    try expectOffered(&comp, 5, offer_id, &protocol.zwp_primary_selection_offer_v1);
+    try expectEvents(&comp, &.{
         .{ 4, 1 }, // the app's own source 4: cancelled
         .{ 5, 0 }, // data_offer
         .{ offer_id, 0 }, // offer(mime)
         .{ 5, 1 }, // selection
-    };
-    try t.expectEqualSlices([2]u32, &offer_expect, evs.items);
+    });
 
     // The app pastes from it: primary_read, a separate fd FIFO.
     try send(&comp, offer_id, "receive", .{"text/plain;charset=utf-8"});
@@ -5397,14 +5205,10 @@ test "text-input v3: enable/commit gates IM, commit_string + done" {
     try t.expectEqual(@as(usize, 1), tv.text_flips);
 
     try comp.commitString("héllo");
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    const ti_expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 6, 3 }, // commit_string
         .{ 6, 5 }, // done
-    };
-    try t.expectEqualSlices([2]u32, &ti_expect, evs.items);
+    });
 
     try send(&comp, 6, "disable", .{});
     try send(&comp, 6, "commit", .{});
@@ -5424,10 +5228,7 @@ test "destroying an accepted offer before release cancels instead of dropping" {
     comp.clearOut();
     try send(&comp, comp.drag.offer, "destroy", .{});
     try comp.pointerButton(0x110, false);
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &.{ .{ 6, 2 }, .{ 7, 2 } }, evs.items);
+    try expectEvents(&comp, &.{ .{ 6, 2 }, .{ 7, 2 } });
 }
 
 test "destroying a drag origin leaves the live destination before cancelling" {
@@ -5443,10 +5244,7 @@ test "destroying a drag origin leaves the live destination before cancelling" {
     comp.drag = .{ .active = true, .origin = 4, .focus = 5, .source = 7, .accepted = true, .action = 1 };
     comp.clearOut();
     try send(&comp, 4, "destroy", .{});
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &.{ .{ 6, 2 }, .{ 7, 2 }, .{ 1, 1 } }, evs.items);
+    try expectEvents(&comp, &.{ .{ 6, 2 }, .{ 7, 2 }, .{ 1, 1 } });
     try t.expect(!comp.drag.active and !comp.drag.dropped);
 }
 
@@ -5472,24 +5270,18 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
     try send(&comp, 8, "start_drag", .{ 7, 6, 0, 99 });
     try t.expect(comp.drag.active);
     var offer_id = comp.drag.offer;
-    try t.expect(offer_id != 0);
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    const start_expect = [_][2]u32{
+    try expectOffered(&comp, 8, offer_id, &protocol.wl_data_offer);
+    try expectEvents(&comp, &.{
         .{ 9, 1 }, .{ 9, 5 }, // pointer leave + frame
         .{ 8, 0 }, // data_offer
         .{ offer_id, 0 }, // offer(mime)
         .{ offer_id, 1 }, // source_actions
         .{ 8, 1 }, // dd enter
-    };
-    try t.expectEqualSlices([2]u32, &start_expect, evs.items);
+    });
 
     // Motion is dd.motion, not pointer.motion.
     try comp.pointerMotion(10, 10);
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 8, 3 }}, evs.items);
+    try expectEvents(&comp, &.{.{ 8, 3 }});
 
     // GTK answers action events with set_actions again. Only the first
     // result (even NONE) and real transitions may notify either endpoint.
@@ -5508,9 +5300,7 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
         if (step.announce) |action| {
             try expectEventWords(&comp, offer_id, 2, &.{action});
             try expectEventWords(&comp, 7, 5, &.{action});
-            evs.clearRetainingCapacity();
-            try drainEvents(&comp, &evs);
-            try t.expectEqual(@as(usize, 2), evs.items.len);
+            try expectEvents(&comp, &.{ .{ offer_id, 2 }, .{ 7, 5 } });
         } else try t.expectEqual(@as(usize, 0), comp.takeOut().len);
     }
 
@@ -5521,63 +5311,42 @@ test "within-app dnd: start_drag through drop, transfer, finish" {
     try t.expect(comp.drag.offer != 0 and comp.drag.offer != offer_id);
     offer_id = comp.drag.offer;
     comp.clearOut();
-    { // target negotiates: set_actions + accept
-        try send(&comp, offer_id, "set_actions", .{ 1, 1 }); // copy, copy
-        try expectEventWords(&comp, offer_id, 2, &.{1});
-        try expectEventWords(&comp, 7, 5, &.{1});
-        try send(&comp, offer_id, "accept", .{ 99, "text/uri-list" });
-    }
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    const nego_expect = [_][2]u32{
+    try send(&comp, offer_id, "set_actions", .{ 1, 1 }); // copy, copy
+    try expectEventWords(&comp, offer_id, 2, &.{1});
+    try expectEventWords(&comp, 7, 5, &.{1});
+    try send(&comp, offer_id, "accept", .{ 99, "text/uri-list" });
+    try expectEvents(&comp, &.{
         .{ offer_id, 2 }, // offer.action
         .{ 7, 5 }, // source.action
         .{ 7, 0 }, // source.target
-    };
-    try t.expectEqualSlices([2]u32, &nego_expect, evs.items);
+    });
 
     // Release → drop.
     try comp.pointerButton(0x110, false);
     try t.expect(!comp.drag.active);
     try t.expect(comp.drag.dropped);
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    const drop_expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 8, 4 }, // drop
         .{ 7, 3 }, // dnd_drop_performed
         // The session is over even though the offer below still works:
         // a toolkit that never gets this leave keeps the finished drop
         // and ignores the NEXT drag entirely.
         .{ 8, 2 }, // dd leave
-    };
-    try t.expectEqualSlices([2]u32, &drop_expect, evs.items);
+    });
 
     // A delayed destroy from the previous enter must not sever this transfer.
     try send(&comp, retired_offer, "destroy", .{});
 
     // receive goes to the SOURCE, as a dnd_send unit.
     try send(&comp, offer_id, "receive", .{"text/uri-list"});
-    {
-        const bytes = comp.takeOut();
-        var pos: usize = 0;
-        var saw_dnd_send = false;
-        while (try pipe.peelUnit(bytes[pos..])) |p| {
-            if (p.unit.tag == .dnd_send) {
-                try t.expectEqual(@as(u32, 7), std.mem.readInt(u32, p.unit.payload[0..4], .little));
-                try t.expectEqual(offer_id, std.mem.readInt(u32, p.unit.payload[4..8], .little));
-                try t.expectEqualStrings("text/uri-list", p.unit.payload[8..]);
-                saw_dnd_send = true;
-            }
-            pos += p.consumed;
-        }
-        try t.expect(saw_dnd_send);
-        comp.clearOut();
-    }
+    const dnd_send = try queuedUnit(&comp, .dnd_send);
+    try t.expectEqual(@as(u32, 7), std.mem.readInt(u32, dnd_send[0..4], .little));
+    try t.expectEqual(offer_id, std.mem.readInt(u32, dnd_send[4..8], .little));
+    try t.expectEqualStrings("text/uri-list", dnd_send[8..]);
+    comp.clearOut();
 
     try send(&comp, offer_id, "finish", .{});
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 7, 4 }}, evs.items);
+    try expectEvents(&comp, &.{.{ 7, 4 }});
     try t.expect(!comp.drag.dropped);
     try t.expect(!comp.dead);
 }
@@ -5594,8 +5363,6 @@ test "a paced brain answers frame callbacks at 60 per second, the first one at o
         try send(&comp, 3, "create_surface", .{surface});
     }
     comp.clearOut();
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
     const Frame = struct {
         fn ask(c: *Compositor, surface: u32, cb: u32) !void {
             try send(c, surface, "frame", .{cb});
@@ -5607,8 +5374,7 @@ test "a paced brain answers frame callbacks at 60 per second, the first one at o
     // Nothing drawn lately: no delay, on a clock about to wrap.
     comp.now_ms = 0xffff_fff8;
     try Frame.ask(&comp, 5, 10);
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &answered, evs.items);
+    try expectEvents(&comp, &answered);
     try t.expectEqual(@as(?u32, null), try comp.fireDueFrames());
 
     // Drawn again 2 ms later: both answers wait for the next frame, and
@@ -5617,21 +5383,16 @@ test "a paced brain answers frame callbacks at 60 per second, the first one at o
     try send(&comp, 4, "feedback", .{ 5, 11 });
     try Frame.ask(&comp, 5, 10);
     try t.expect(comp.objects.get(10) == null);
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    try t.expectEqual(@as(usize, 0), evs.items.len);
+    try expectEvents(&comp, &.{});
     try t.expectEqual(@as(?u32, 14), try comp.fireDueFrames());
     // Another surface has its own pace.
     try Frame.ask(&comp, 6, 20);
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &.{ .{ 20, 0 }, .{ 1, 1 } }, evs.items);
+    try expectEvents(&comp, &.{ .{ 20, 0 }, .{ 1, 1 } });
 
     // Fired 3 ms late, the next frame is still due 16 ms after the due time.
     comp.now_ms = 8 + 3;
-    evs.clearRetainingCapacity();
     try t.expectEqual(@as(?u32, null), try comp.fireDueFrames());
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &.{ .{ 10, 0 }, .{ 1, 1 }, .{ 11, 1 }, .{ 1, 1 } }, evs.items);
+    try expectEvents(&comp, &.{ .{ 10, 0 }, .{ 1, 1 }, .{ 11, 1 }, .{ 1, 1 } });
     try Frame.ask(&comp, 5, 10);
     try t.expectEqual(@as(?u32, 13), try comp.fireDueFrames());
 
@@ -5639,10 +5400,8 @@ test "a paced brain answers frame callbacks at 60 per second, the first one at o
     try send(&comp, 5, "destroy", .{});
     comp.clearOut();
     comp.now_ms = 24;
-    evs.clearRetainingCapacity();
     try t.expectEqual(@as(?u32, null), try comp.fireDueFrames());
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &answered, evs.items);
+    try expectEvents(&comp, &answered);
     try t.expect(!comp.dead);
 }
 
@@ -5658,31 +5417,21 @@ test "xdg-activation, presentation-time, idle-inhibit, gestures" {
     comp.clearOut();
     try send(&comp, 3, "get_activation_token", .{6});
     try send(&comp, 6, "commit", .{});
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 6, 0 }}, evs.items);
+    try expectEvents(&comp, &.{.{ 6, 0 }});
     try send(&comp, 3, "activate", .{ "whatever", 5 });
     try t.expectEqual(@as(u32, 5), tv.raised);
 
     // Presentation: clock_id at bind, presented at commit.
     comp.clearOut();
     try bindGlobal(&comp, 18, "wp_presentation", 1, 7);
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 7, 0 }}, evs.items); // clock_id
-    { // feedback(surface 5, id 8) + commit
-        try send(&comp, 7, "feedback", .{ 5, 8 });
-        comp.clearOut();
-        try send(&comp, 5, "commit", .{});
-    }
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    const pres_expect = [_][2]u32{
+    try expectEvents(&comp, &.{.{ 7, 0 }}); // clock_id
+    try send(&comp, 7, "feedback", .{ 5, 8 });
+    comp.clearOut();
+    try send(&comp, 5, "commit", .{});
+    try expectEvents(&comp, &.{
         .{ 8, 1 }, // presented
         .{ 1, 1 }, // delete_id(8) — one-shot object
-    };
-    try t.expectEqualSlices([2]u32, &pres_expect, evs.items);
+    });
 
     // Idle inhibit + gestures: accepted, inert, never fatal.
     try bindGlobal(&comp, 19, "zwp_idle_inhibit_manager_v1", 1, 9);
@@ -5704,9 +5453,7 @@ test "xdg_popup.reposition: repositioned + configure + view move" {
     try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
     try bindGlobal(&comp, 5, "xdg_wm_base", 6, 4);
     // The parent.
-    try send(&comp, 3, "create_surface", .{5});
-    try send(&comp, 4, "get_xdg_surface", .{ 6, 5 });
-    try send(&comp, 6, "get_toplevel", .{7});
+    try newToplevel(&comp, 4, 5);
     try send(&comp, 5, "commit", .{});
     // The popup.
     try send(&comp, 3, "create_surface", .{8});
@@ -5727,15 +5474,11 @@ test "xdg_popup.reposition: repositioned + configure + view move" {
     try t.expectEqual(@as(usize, 1), tv.popup_moves);
     try t.expectEqual(@as(i32, 30), tv.popup_x);
     try t.expectEqual(@as(i32, 40), tv.popup_y);
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    const repos_expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 11, 2 }, // repositioned(token)
         .{ 11, 0 }, // popup configure
         .{ 9, 0 }, // xdg_surface configure
-    };
-    try t.expectEqualSlices([2]u32, &repos_expect, evs.items);
+    });
 }
 
 test "destroying a keyboard-focused popup returns focus to its parent" {
@@ -5747,9 +5490,7 @@ test "destroying a keyboard-focused popup returns focus to its parent" {
     try bindGlobal(&comp, 1, "wl_compositor", 4, 3);
     try bindGlobal(&comp, 5, "xdg_wm_base", 6, 4);
     // The parent.
-    try send(&comp, 3, "create_surface", .{5});
-    try send(&comp, 4, "get_xdg_surface", .{ 6, 5 });
-    try send(&comp, 6, "get_toplevel", .{7});
+    try newToplevel(&comp, 4, 5);
     try send(&comp, 5, "commit", .{});
     // The popup.
     try send(&comp, 3, "create_surface", .{8});
@@ -5828,51 +5569,32 @@ test "fractional scale: set_scale re-announces, viewport sets logical size" {
     comp.clearOut();
     // preferred_scale comes at once.
     try send(&comp, 5, "get_fractional_scale", .{ 8, 7 });
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 8, 0 }}, evs.items);
+    try expectEvents(&comp, &.{.{ 8, 0 }});
 
     // Viewer announces 1.5×: preferred_scale re-fires with 180 and
     // preferred_buffer_scale (v6) says ceil = 2.
     comp.applyIntent(.set_scale, &[_]u8{ 180, 0, 0, 0 });
     try t.expectEqual(@as(u32, 180), comp.scale120);
     try t.expectEqual(@as(i32, 2), comp.output_scale);
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    const rescale_expect = [_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 8, 0 }, // preferred_scale(180)
         .{ 7, 2 }, // preferred_buffer_scale(2)
-    };
-    try t.expectEqualSlices([2]u32, &rescale_expect, evs.items);
+    });
 
     try send(&comp, 4, "get_viewport", .{ 9, 7 });
     try send(&comp, 9, "set_destination", .{ 100, 50 }); // logical
 
     // Commit a 150×75 physical buffer (1.5 × the 100×50 logical):
     // toplevel_frame must report lw=100, lh=50 with scale 1.
-    { // pool 10 (via side-band), buffer 11, attach + commit
-        var meta: [8]u8 = undefined;
-        std.mem.writeInt(u32, meta[0..4], 10, .little);
-        std.mem.writeInt(u32, meta[4..8], 150 * 75 * 4, .little);
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        try pipe.appendUnit(&unit, t.allocator, .pool_create, &meta);
-        try comp.feed(unit.items);
-
-        // create_pool wl_msg so the object exists — the 'h' fd arg
-        // carries no wire bytes (pool bytes ride the side-band unit).
-        try send(&comp, 6, "create_pool", .{ 10, 150 * 75 * 4 });
-        try send(&comp, 10, "create_buffer", .{ 11, 0, 150, 75, 150 * 4, 0 });
-        try send(&comp, 7, "attach", .{ 11, 0, 0 });
-        // Needs a mapped role for pushFrame — make it a subsurface-free
-        // toplevel via xdg? Simpler: subsurface role isn't available
-        // here; bind wm_base and do the dance.
-        try bindGlobal(&comp, 5, "xdg_wm_base", 6, 12);
-        try send(&comp, 12, "get_xdg_surface", .{ 13, 7 });
-        try send(&comp, 13, "get_toplevel", .{14});
-        try send(&comp, 7, "commit", .{});
-    }
+    try feedUnit(&comp, pipe.appendPoolMeta, .{ .pool_create, 10, 150 * 75 * 4 });
+    try send(&comp, 6, "create_pool", .{ 10, 150 * 75 * 4 });
+    try send(&comp, 10, "create_buffer", .{ 11, 0, 150, 75, 150 * 4, 0 });
+    try send(&comp, 7, "attach", .{ 11, 0, 0 });
+    // Only a surface with a role is shown.
+    try bindGlobal(&comp, 5, "xdg_wm_base", 6, 12);
+    try send(&comp, 12, "get_xdg_surface", .{ 13, 7 });
+    try send(&comp, 13, "get_toplevel", .{14});
+    try send(&comp, 7, "commit", .{});
     try t.expect(tv.frames >= 1);
     try t.expectEqual(@as(i32, 150), tv.last_w);
     try t.expectEqual(@as(i32, 75), tv.last_h);
@@ -5900,16 +5622,12 @@ test "transient dialog: set_parent is delivered before the child's first frame" 
     try bindGlobal(&comp, 2, "wl_shm", 1, 12);
 
     // Parent toplevel: surface 6 → xdg_surface 7 → toplevel 8.
-    try send(&comp, 3, "create_surface", .{6});
-    try send(&comp, 4, "get_xdg_surface", .{ 7, 6 });
-    try send(&comp, 7, "get_toplevel", .{8});
+    try newToplevel(&comp, 4, 6);
 
     // Dialog toplevel: surface 9 → xdg_surface 10 → toplevel 11, and
     // set_parent(8) at creation — BEFORE any buffer commit.
     tv.child_sid = 9;
-    try send(&comp, 3, "create_surface", .{9});
-    try send(&comp, 4, "get_xdg_surface", .{ 10, 9 });
-    try send(&comp, 10, "get_toplevel", .{11});
+    try newToplevel(&comp, 4, 9);
     try send(&comp, 11, "set_parent", .{8});
 
     // Parent resolved to the parent surface, and no frame yet.
@@ -5917,19 +5635,11 @@ test "transient dialog: set_parent is delivered before the child's first frame" 
     try t.expectEqual(@as(usize, 0), tv.child_frames);
 
     // Now the dialog commits its first buffer (400×300).
-    {
-        var meta: [8]u8 = undefined;
-        std.mem.writeInt(u32, meta[0..4], 20, .little);
-        std.mem.writeInt(u32, meta[4..8], 400 * 300 * 4, .little);
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        try pipe.appendUnit(&unit, t.allocator, .pool_create, &meta);
-        try comp.feed(unit.items);
-        try send(&comp, 12, "create_pool", .{ 20, 400 * 300 * 4 });
-        try send(&comp, 20, "create_buffer", .{ 21, 0, 400, 300, 400 * 4, 0 });
-        try send(&comp, 9, "attach", .{ 21, 0, 0 });
-        try send(&comp, 9, "commit", .{});
-    }
+    try feedUnit(&comp, pipe.appendPoolMeta, .{ .pool_create, 20, 400 * 300 * 4 });
+    try send(&comp, 12, "create_pool", .{ 20, 400 * 300 * 4 });
+    try send(&comp, 20, "create_buffer", .{ 21, 0, 400, 300, 400 * 4, 0 });
+    try send(&comp, 9, "attach", .{ 21, 0, 0 });
+    try send(&comp, 9, "commit", .{});
 
     // The frame landed, and the parent was known strictly before it.
     try t.expect(tv.child_frames >= 1);
@@ -5951,19 +5661,10 @@ test "host_drop: synthesized dnd delivers host data via drop_data" {
     try send(&comp, 5, "get_data_device", .{ 7, 4 });
     comp.clearOut();
 
-    { // host_drop intent: file uri onto surface 6 at (12, 34)
-        var units: std.ArrayList(u8) = .empty;
-        defer units.deinit(t.allocator);
-        try pipe.appendHostDrop(&units, t.allocator, 6, 12.0, 34.0, "text/uri-list", "file:///tmp/x.txt\r\n");
-        const p = (try pipe.peelUnit(units.items)).?;
-        comp.applyIntent(p.unit.tag, p.unit.payload);
-    }
+    try intend(&comp, pipe.appendHostDrop, .{ 6, 12.0, 34.0, "text/uri-list", "file:///tmp/x.txt\r\n" });
     const offer_id = comp.host_drag.offer;
-    try t.expect(offer_id != 0);
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    const drop_expect = [_][2]u32{
+    try expectOffered(&comp, 7, offer_id, &protocol.wl_data_offer);
+    try expectEvents(&comp, &.{
         .{ 7, 0 }, // data_offer
         .{ offer_id, 0 }, // offer(mime)
         .{ offer_id, 1 }, // source_actions
@@ -5971,108 +5672,52 @@ test "host_drop: synthesized dnd delivers host data via drop_data" {
         .{ offer_id, 2 }, // action
         .{ 7, 3 }, // motion
         .{ 7, 4 }, // drop
-    };
-    try t.expectEqualSlices([2]u32, &drop_expect, evs.items);
+    });
 
     try send(&comp, offer_id, "receive", .{"text/uri-list"});
-    {
-        const bytes = comp.takeOut();
-        var pos: usize = 0;
-        var saw = false;
-        while (try pipe.peelUnit(bytes[pos..])) |p| {
-            if (p.unit.tag == .drop_data) {
-                try t.expectEqual(offer_id, std.mem.readInt(u32, p.unit.payload[0..4], .little));
-                try t.expectEqualStrings("file:///tmp/x.txt\r\n", p.unit.payload[4..]);
-                saw = true;
-            }
-            pos += p.consumed;
-        }
-        try t.expect(saw);
-        comp.clearOut();
-    }
+    const drop_data = try queuedUnit(&comp, .drop_data);
+    try t.expectEqual(offer_id, std.mem.readInt(u32, drop_data[0..4], .little));
+    try t.expectEqualStrings("file:///tmp/x.txt\r\n", drop_data[4..]);
+    comp.clearOut();
     try send(&comp, offer_id, "finish", .{});
     try t.expectEqual(@as(u32, 0), comp.host_drag.offer);
     try t.expect(!comp.dead);
 }
 
-test "linux-dmabuf announces configured modifiers without legacy overadvertisement" {
+test "linux-dmabuf announces modifiers from v3 on, and only implicit formats before" {
     const custom_modifier: u64 = 0x0123_4567_89ab_cdef;
     const capabilities = [_]dmabuf.Capability{
         .{ .format = dmabuf.DRM_FORMAT_ARGB8888, .modifier = dmabuf.DRM_FORMAT_MOD_LINEAR },
         .{ .format = dmabuf.DRM_FORMAT_ARGB8888, .modifier = custom_modifier },
         .{ .format = dmabuf.DRM_FORMAT_XRGB8888, .modifier = dmabuf.DRM_FORMAT_MOD_INVALID },
     };
-    var tv = TestView{};
-    var comp = try Compositor.init(t.allocator, tv.view());
-    defer comp.deinit();
-    comp.advertise_dmabuf = true;
-    comp.dmabuf_capabilities = &capabilities;
+    for ([_]u32{ 3, 2 }) |version| {
+        var tv = TestView{};
+        var comp = try Compositor.init(t.allocator, tv.view());
+        defer comp.deinit();
+        comp.advertise_dmabuf = true;
+        comp.dmabuf_capabilities = &capabilities;
+        try getRegistry(&comp);
+        comp.clearOut();
+        try bindGlobal(&comp, 22, "zwp_linux_dmabuf_v1", version, 3);
 
-    try getRegistry(&comp);
-    comp.clearOut();
-    try bindGlobal(&comp, 22, "zwp_linux_dmabuf_v1", 3, 3);
-
-    var formats: std.ArrayList(u32) = .empty;
-    defer formats.deinit(t.allocator);
-    var pairs: std.ArrayList([2]u64) = .empty;
-    defer pairs.deinit(t.allocator);
-    var pos: usize = 0;
-    const bytes = comp.takeOut();
-    while (try pipe.peelUnit(bytes[pos..])) |peeled| {
-        if (peeled.unit.tag == .wl_msg) {
-            const hdr = (try wire.parseHeader(peeled.unit.payload)).?;
-            const body = peeled.unit.payload[wire.header_size..hdr.size];
-            if (hdr.opcode == 0) {
-                var args = wire.ArgIter.init(body, "u");
-                try formats.append(t.allocator, (try args.next()).?.uint);
-            } else if (hdr.opcode == 1) {
-                var args = wire.ArgIter.init(body, "uuu");
-                const format = (try args.next()).?.uint;
-                const hi: u64 = (try args.next()).?.uint;
-                const lo: u64 = (try args.next()).?.uint;
-                try pairs.append(t.allocator, .{ format, hi << 32 | lo });
-            }
+        if (version == 2) {
+            try expectEventWords(&comp, 3, 0, &.{dmabuf.DRM_FORMAT_XRGB8888});
+            try expectEvents(&comp, &.{.{ 3, 0 }}); // format
+            continue;
         }
-        pos += peeled.consumed;
-    }
-    try t.expectEqual(@as(usize, 0), formats.items.len);
-    try t.expectEqualSlices([2]u64, &.{
-        .{ dmabuf.DRM_FORMAT_ARGB8888, dmabuf.DRM_FORMAT_MOD_LINEAR },
-        .{ dmabuf.DRM_FORMAT_ARGB8888, custom_modifier },
-        .{ dmabuf.DRM_FORMAT_XRGB8888, dmabuf.DRM_FORMAT_MOD_INVALID },
-    }, pairs.items);
-}
-
-test "linux-dmabuf legacy bind announces only implicit formats" {
-    const capabilities = [_]dmabuf.Capability{
-        .{ .format = dmabuf.DRM_FORMAT_ARGB8888, .modifier = dmabuf.DRM_FORMAT_MOD_LINEAR },
-        .{ .format = dmabuf.DRM_FORMAT_XRGB8888, .modifier = dmabuf.DRM_FORMAT_MOD_INVALID },
-    };
-    var tv = TestView{};
-    var comp = try Compositor.init(t.allocator, tv.view());
-    defer comp.deinit();
-    comp.advertise_dmabuf = true;
-    comp.dmabuf_capabilities = &capabilities;
-
-    try getRegistry(&comp);
-    comp.clearOut();
-    try bindGlobal(&comp, 22, "zwp_linux_dmabuf_v1", 2, 3);
-
-    var formats: std.ArrayList(u32) = .empty;
-    defer formats.deinit(t.allocator);
-    var pos: usize = 0;
-    const bytes = comp.takeOut();
-    while (try pipe.peelUnit(bytes[pos..])) |peeled| {
-        if (peeled.unit.tag == .wl_msg) {
-            const hdr = (try wire.parseHeader(peeled.unit.payload)).?;
-            if (hdr.opcode == 0) {
-                var args = wire.ArgIter.init(peeled.unit.payload[wire.header_size..hdr.size], "u");
-                try formats.append(t.allocator, (try args.next()).?.uint);
-            }
+        var announced: std.ArrayList(u8) = .empty;
+        defer announced.deinit(t.allocator);
+        for (capabilities) |cap| {
+            var buf: [wire.header_size + 12]u8 = undefined;
+            var b = wire.Builder.init(&buf, 3, 1); // modifier(format, hi, lo)
+            b.putUint(cap.format);
+            b.putUint(@truncate(cap.modifier >> 32));
+            b.putUint(@truncate(cap.modifier));
+            try pipe.appendUnit(&announced, t.allocator, .wl_msg, try b.finish());
         }
-        pos += peeled.consumed;
+        try t.expectEqualSlices(u8, announced.items, comp.takeOut());
     }
-    try t.expectEqualSlices(u32, &.{dmabuf.DRM_FORMAT_XRGB8888}, formats.items);
 }
 
 test "linux-dmabuf lenient replay accepts modifiers and restores tight pools" {
@@ -6134,15 +5779,8 @@ test "linux-dmabuf: modifiers at bind, create_immed pixels + release, create fai
     try getRegistry(&comp);
     comp.clearOut();
     try bindGlobal(&comp, 22, "zwp_linux_dmabuf_v1", 3, 3);
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
     // ARGB + XRGB, each as a LINEAR modifier tuple.
-    const bind_expect = [_][2]u32{
-        .{ 3, 1 },
-        .{ 3, 1 },
-    };
-    try t.expectEqualSlices([2]u32, &bind_expect, evs.items);
+    try expectEvents(&comp, &.{ .{ 3, 1 }, .{ 3, 1 } });
 
     try bindGlobal(&comp, 1, "wl_compositor", 4, 4);
     try bindGlobal(&comp, 5, "xdg_wm_base", 2, 5);
@@ -6158,14 +5796,8 @@ test "linux-dmabuf: modifiers at bind, create_immed pixels + release, create fai
     // any shm pool.
     try t.expect(comp.pools.get(10) != null);
     try t.expectEqual(@as(usize, 16), comp.pools.get(10).?.bytes.items.len);
-    {
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        var px: [16]u8 = undefined;
-        for (&px, 0..) |*p, i| p.* = @intCast(i + 50);
-        try pipe.appendPoolUpdate(&unit, t.allocator, 10, 0, &px);
-        try comp.feed(unit.items);
-    }
+    const px = ramp(16, 50);
+    try feedUnit(&comp, pipe.appendPoolUpdate, .{ 10, 0, &px });
     try send(&comp, 6, "attach", .{ 10, 0, 0 });
     comp.clearOut();
     try send(&comp, 6, "commit", .{});
@@ -6173,44 +5805,19 @@ test "linux-dmabuf: modifiers at bind, create_immed pixels + release, create fai
     try t.expectEqual(@as(i32, 2), tv.last_w);
     try t.expectEqual(@as(i32, 2), tv.last_h);
     try t.expectEqual(@as(u8, 50), tv.last_pixels[0]);
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    try t.expect(evs.items.len >= 1);
-    try t.expectEqual([2]u32{ 10, 0 }, evs.items[0]); // wl_buffer.release
+    try expectEvents(&comp, &.{.{ 10, 0 }}); // wl_buffer.release
 
     // Non-immed create is declined with `failed` -> shm fallback.
     try send(&comp, 3, "create_params", .{11});
     try send(&comp, 11, "add", .{ 0, 0, 8, 0, 0 });
     comp.clearOut();
     try send(&comp, 11, "create", .{ 2, 2, protocol.DRM_FORMAT_XRGB8888, 0 });
-    evs.clearRetainingCapacity();
-    try drainEvents(&comp, &evs);
-    try t.expectEqualSlices([2]u32, &[_][2]u32{.{ 11, 1 }}, evs.items); // failed
+    try expectEvents(&comp, &.{.{ 11, 1 }}); // failed
     try t.expect(!comp.dead);
 
     // Destroying the dmabuf buffer frees its synthetic pool.
     try send(&comp, 10, "destroy", .{});
     try t.expect(comp.pools.get(10) == null);
-}
-
-/// Peel every unit, returning the announced version of the
-/// zwp_linux_dmabuf_v1 global (0 = not announced).
-fn announcedDmabufVersion(comp: *Compositor) !u32 {
-    var pos: usize = 0;
-    var found: u32 = 0;
-    const bytes = comp.takeOut();
-    while (try pipe.peelUnit(bytes[pos..])) |p| {
-        pos += p.consumed;
-        if (p.unit.tag != .wl_msg) continue;
-        const body = p.unit.payload[wire.header_size..];
-        var it = wire.ArgIter.init(body, "usu");
-        _ = try it.next();
-        const iname = (try it.next()).?.string orelse continue;
-        if (!std.mem.eql(u8, iname, "zwp_linux_dmabuf_v1")) continue;
-        found = (try it.next()).?.uint;
-    }
-    comp.clearOut();
-    return found;
 }
 
 test "linux-dmabuf v4 is announced only with a main device" {
@@ -6222,7 +5829,7 @@ test "linux-dmabuf v4 is announced only with a main device" {
     // No main device: v3, and a v4 bind is a protocol error (the
     // client would wait forever for feedback we cannot answer).
     try getRegistry(&comp);
-    try t.expectEqual(@as(u32, 3), try announcedDmabufVersion(&comp));
+    try t.expectEqual(@as(u32, 3), try announcedVersion(&comp, "zwp_linux_dmabuf_v1"));
     try bindGlobal(&comp, 22, "zwp_linux_dmabuf_v1", 4, 3);
     try t.expect(comp.dead);
 
@@ -6232,7 +5839,7 @@ test "linux-dmabuf v4 is announced only with a main device" {
     comp2.advertise_dmabuf = true;
     comp2.dmabuf_main_device = 0xe280; // any nonzero dev_t
     try getRegistry(&comp2);
-    try t.expectEqual(@as(u32, 4), try announcedDmabufVersion(&comp2));
+    try t.expectEqual(@as(u32, 4), try announcedVersion(&comp2, "zwp_linux_dmabuf_v1"));
 
     // A main device with nothing importable stays at v3: an empty
     // format table is not a legal feedback answer.
@@ -6243,7 +5850,7 @@ test "linux-dmabuf v4 is announced only with a main device" {
     comp3.dmabuf_main_device = 0xe280;
     comp3.dmabuf_capabilities = &.{};
     try getRegistry(&comp3);
-    try t.expectEqual(@as(u32, 3), try announcedDmabufVersion(&comp3));
+    try t.expectEqual(@as(u32, 3), try announcedVersion(&comp3, "zwp_linux_dmabuf_v1"));
 }
 
 test "dmabuf v4 feedback answers with a table, a device and one tranche" {
@@ -6266,14 +5873,9 @@ test "dmabuf v4 feedback answers with a table, a device and one tranche" {
     try t.expect(comp.used_dmabuf_feedback);
 
     // v4 forbids the legacy format/modifier announcements.
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
-    try t.expectEqual(@as(usize, 0), evs.items.len);
+    try expectEvents(&comp, &.{});
 
-    { // get_default_feedback(4)
-        try send(&comp, 3, "get_default_feedback", .{4});
-    }
+    try send(&comp, 3, "get_default_feedback", .{4});
     try t.expect(comp.used_dmabuf_feedback);
 
     var table: ?[]const u8 = null;
@@ -6323,29 +5925,16 @@ test "dmabuf v4 feedback answers with a table, a device and one tranche" {
     const tbl = table.?;
     try t.expectEqual(@as(usize, 2 * dmabuf.table_entry_size), tbl.len);
     try t.expectEqualSlices(u16, &[_]u16{ 0, 1 }, tranche_indices.items);
-    try t.expectEqual(
-        dmabuf.DRM_FORMAT_ARGB8888,
-        std.mem.readInt(u32, tbl[0..4], native_endian),
-    );
-    try t.expectEqual(
-        dmabuf.DRM_FORMAT_MOD_LINEAR,
-        std.mem.readInt(u64, tbl[8..16], native_endian),
-    );
-    try t.expectEqual(
-        dmabuf.DRM_FORMAT_XRGB8888,
-        std.mem.readInt(u32, tbl[16..20], native_endian),
-    );
+    try t.expectEqual(dmabuf.DRM_FORMAT_ARGB8888, std.mem.readInt(u32, tbl[0..4], native_endian));
+    try t.expectEqual(dmabuf.DRM_FORMAT_MOD_LINEAR, std.mem.readInt(u64, tbl[8..16], native_endian));
+    try t.expectEqual(dmabuf.DRM_FORMAT_XRGB8888, std.mem.readInt(u32, tbl[16..20], native_endian));
 
     // Per-surface feedback answers identically, and destroy releases
     // the object without touching the default feedback.
-    { // get_surface_feedback(5, surface 0) — no surface needed here
-        try send(&comp, 3, "get_surface_feedback", .{ 5, 0 });
-    }
+    try send(&comp, 3, "get_surface_feedback", .{ 5, 0 });
     try t.expectEqual(@as(usize, 2), comp.dmabuf_feedbacks.count());
     comp.clearOut();
-    {
-        try send(&comp, 5, "destroy", .{});
-    }
+    try send(&comp, 5, "destroy", .{});
     try t.expectEqual(@as(usize, 1), comp.dmabuf_feedbacks.count());
     try t.expect(comp.objects.get(5) == null);
     try t.expect(!comp.dead);
@@ -6358,28 +5947,15 @@ test "current state_sync: dmabuf buffer survives replica restore with pixels" {
     brain.advertise_dmabuf = true;
 
     try getRegistry(&brain);
-    inline for (.{
-        .{ 1, "wl_compositor", 4, 3 },
-        .{ 5, "xdg_wm_base", 2, 5 },
-        .{ 22, "zwp_linux_dmabuf_v1", 3, 4 },
-    }) |bind| {
-        try bindGlobal(&brain, bind[0], bind[1], bind[2], bind[3]);
-    }
-    try send(&brain, 3, "create_surface", .{6});
-    try send(&brain, 5, "get_xdg_surface", .{ 7, 6 });
-    try send(&brain, 7, "get_toplevel", .{8});
-    try send(&brain, 6, "commit", .{});
+    try bindGlobal(&brain, 1, "wl_compositor", 4, 3);
+    try bindGlobal(&brain, 5, "xdg_wm_base", 2, 5);
+    try bindGlobal(&brain, 22, "zwp_linux_dmabuf_v1", 3, 4);
+    try shmToplevel(&brain);
     try send(&brain, 4, "create_params", .{9});
     try send(&brain, 9, "add", .{ 0, 0, 8, 0, 0 });
     try send(&brain, 9, "create_immed", .{ 10, 2, 2, protocol.DRM_FORMAT_XRGB8888, 0 });
-    var px: [16]u8 = undefined;
-    for (&px, 0..) |*p, i| p.* = @intCast(i + 60);
-    { // pixels side-band into the synthetic pool (as the daemon ships)
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        try pipe.appendPoolUpdate(&unit, t.allocator, 10, 0, &px);
-        try brain.feed(unit.items);
-    }
+    const px = ramp(16, 60);
+    try feedUnit(&brain, pipe.appendPoolUpdate, .{ 10, 0, &px });
     try send(&brain, 6, "attach", .{ 10, 0, 0 });
     try send(&brain, 6, "commit", .{});
     try t.expectEqual(@as(usize, 1), tv.frames);
@@ -6392,14 +5968,7 @@ test "current state_sync: dmabuf buffer survives replica restore with pixels" {
     var tv2 = TestView{};
     var replica = try Compositor.init(t.allocator, tv2.view());
     defer replica.deinit();
-    {
-        var units: std.ArrayList(u8) = .empty;
-        defer units.deinit(t.allocator);
-        try pipe.appendPoolMeta(&units, t.allocator, .pool_create, 10, 16);
-        try pipe.appendPoolUpdate(&units, t.allocator, 10, 0, &px);
-        try pipe.appendUnit(&units, t.allocator, .state_sync, blob);
-        try replica.feed(units.items);
-    }
+    try replay(&replica, 10, &px, blob);
     try t.expectEqual(@as(usize, 1), tv2.new_count);
     try t.expectEqual(@as(usize, 1), tv2.frames);
     try t.expectEqual(@as(u8, 60), tv2.last_pixels[0]);
@@ -6440,11 +6009,17 @@ fn shmSetup(comp: *Compositor) !void {
     try bindGlobal(comp, 5, "xdg_wm_base", 2, 5);
 }
 
+/// Surface `sid` -> xdg_surface `sid + 1` -> xdg_toplevel `sid + 2`, not
+/// committed. wl_compositor is object 3.
+fn newToplevel(comp: *Compositor, wm_base: u32, sid: u32) !void {
+    try send(comp, 3, "create_surface", .{sid});
+    try send(comp, wm_base, "get_xdg_surface", .{ sid + 1, sid });
+    try send(comp, sid + 1, "get_toplevel", .{sid + 2});
+}
+
 /// surface 6 -> xdg_surface 7 -> toplevel 8 -> the initial commit.
 fn shmToplevel(comp: *Compositor) !void {
-    try send(comp, 3, "create_surface", .{6});
-    try send(comp, 5, "get_xdg_surface", .{ 7, 6 });
-    try send(comp, 7, "get_toplevel", .{8});
+    try newToplevel(comp, 5, 6);
     try send(comp, 6, "commit", .{});
 }
 
@@ -6508,7 +6083,6 @@ test "recycled pool id: old buffer's destroy must not reclaim the new incarnatio
     defer comp.deinit();
 
     try shmSetup(&comp);
-
     try shmToplevel(&comp);
 
     // Probe pool (id 9) + probe buffer 10; pool destroyed at once —
@@ -6520,14 +6094,9 @@ test "recycled pool id: old buffer's destroy must not reclaim the new incarnatio
     // Client recycles id 9 for the real 4x4 swapchain pool.
     try createPool(&comp, 9, 64); // recycled id
     try t.expectEqual(@as(usize, 1), comp.orphan_pools.count());
-    { // pool bytes via side-band update
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        var px: [64]u8 = undefined;
-        for (&px, 0..) |*p, i| p.* = @intCast((i + 200) & 0xff);
-        try pipe.appendPoolUpdate(&unit, t.allocator, 9, 0, &px);
-        try comp.feed(unit.items);
-    }
+    var px: [64]u8 = undefined;
+    for (&px, 0..) |*p, i| p.* = @intCast((i + 200) & 0xff);
+    try feedUnit(&comp, pipe.appendPoolUpdate, .{ 9, 0, &px });
     // Swapchain steady state: buffer 11, pool destroyed.
     try createBuffer(&comp, 9, 11, 4, 4, 16);
     try destroyPool(&comp, 9);
@@ -6588,16 +6157,10 @@ test "orphaned pool incarnation: serial adoption + pool_update_s keep a displace
     defer comp.deinit();
 
     try shmSetup(&comp);
-
     try shmToplevel(&comp);
 
     try createPool(&comp, 9, 64);
-    { // ADOPT the daemon's serial (7000)
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        try pipe.appendPoolSerial(&unit, t.allocator, 9, 7000);
-        try comp.feed(unit.items);
-    }
+    try feedUnit(&comp, pipe.appendPoolSerial, .{ 9, 7000 });
     try t.expectEqual(@as(u64, 7000), comp.pools.get(9).?.serial);
 
     // create_buffer(10, 4x4) — inherits the adopted serial.
@@ -6607,23 +6170,15 @@ test "orphaned pool incarnation: serial adoption + pool_update_s keep a displace
     // Destroy pool 9 and recycle its id (DirectDraw mode switch).
     try destroyPool(&comp, 9);
     try createPool(&comp, 9, 64);
-    {
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
-        try pipe.appendPoolSerial(&unit, t.allocator, 9, 7001);
-        try comp.feed(unit.items);
-    }
+    try feedUnit(&comp, pipe.appendPoolSerial, .{ 9, 7001 });
     // Old incarnation orphaned under its ADOPTED serial.
     try t.expect(comp.orphan_pools.get(7000) != null);
 
-    { // serial-addressed pixels land in the orphan
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
+    {
         var px: [64]u8 = undefined;
         for (&px, 0..) |*p, i| p.* = @intCast((i + 40) & 0xff);
         const enc = pixcodec.Encoded{ .coder = .raw, .filter = .none, .bytes = &px };
-        try pipe.appendPoolUpdateS(&unit, t.allocator, 7000, 0, enc, 64, 16);
-        try comp.feed(unit.items);
+        try feedUnit(&comp, pipe.appendPoolUpdateS, .{ 7000, 0, enc, 64, 16 });
     }
     try t.expectEqual(@as(u8, 40), comp.orphan_pools.get(7000).?.bytes.items[0]);
 
@@ -6634,13 +6189,10 @@ test "orphaned pool incarnation: serial adoption + pool_update_s keep a displace
 
     // A stale serial (already released) must be skipped, not fatal.
     {
-        var unit: std.ArrayList(u8) = .empty;
-        defer unit.deinit(t.allocator);
         var px: [16]u8 = undefined;
         @memset(&px, 1);
         const enc = pixcodec.Encoded{ .coder = .raw, .filter = .none, .bytes = &px };
-        try pipe.appendPoolUpdateS(&unit, t.allocator, 4242, 0, enc, 16, 16);
-        try comp.feed(unit.items);
+        try feedUnit(&comp, pipe.appendPoolUpdateS, .{ 4242, 0, enc, 16, 16 });
     }
     try t.expect(!comp.dead);
 }
@@ -6651,7 +6203,6 @@ test "pool_orphan replay: v5 state_sync binds a displaced buffer to the replayed
     defer comp.deinit();
 
     try shmSetup(&comp);
-
     try shmToplevel(&comp);
     // Pool 9 + buffer 10, pool destroyed, id recycled.
     try createPool(&comp, 9, 64);
@@ -6707,17 +6258,14 @@ test "zxdg_output v3: logical geometry then wl_output.done" {
 
     try send(&comp, 3, "get_xdg_output", .{ 5, 4 });
     try expectEventWords(&comp, 5, 1, &.{ 682, 512 });
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(&comp, &evs);
     // v3 + name/description (since 2), completion via wl_output.done.
-    try t.expectEqualSlices([2]u32, &[_][2]u32{
+    try expectEvents(&comp, &.{
         .{ 5, 0 }, // logical_position
         .{ 5, 1 }, // logical_size
         .{ 5, 3 }, // name
         .{ 5, 4 }, // description
         .{ 4, 2 }, // wl_output.done (xdg done is deprecated at v3)
-    }, evs.items);
+    });
     try t.expect(!comp.dead);
 }
 
@@ -6732,14 +6280,6 @@ test "virtual output size follows configured pixels and fractional scale" {
 }
 
 // ─── xdg-foreign v2 tests ───────────────────────────────────────
-
-/// wl_compositor(3) + xdg_wm_base(4) bound, then one toplevel built
-/// as surface `sid` → xdg_surface `sid+1` → xdg_toplevel `sid+2`.
-fn foreignToplevel(comp: *Compositor, sid: u32) !void {
-    try send(comp, 3, "create_surface", .{sid});
-    try send(comp, 4, "get_xdg_surface", .{ sid + 1, sid });
-    try send(comp, sid + 1, "get_toplevel", .{sid + 2});
-}
 
 /// registry + wl_compositor(3) + xdg_wm_base(4) + both xdg-foreign
 /// managers (exporter 5, importer 6), the id layout every test below
@@ -6757,27 +6297,11 @@ fn foreignSetup(comp: *Compositor) !void {
 fn foreignExport(comp: *Compositor, exported: u32, sid: u32) !ForeignHandle {
     try send(comp, 5, "export_toplevel", .{ exported, sid });
 
-    var out: ForeignHandle = undefined;
-    var found = false;
-    var pos: usize = 0;
-    const bytes = comp.takeOut();
-    while (try pipe.peelUnit(bytes[pos..])) |p| {
-        if (p.unit.tag == .wl_msg) {
-            const hdr = (try wire.parseHeader(p.unit.payload)).?;
-            if (hdr.object == exported and hdr.opcode == 0) {
-                const body = p.unit.payload[wire.header_size..hdr.size];
-                var it = wire.ArgIter.init(body, "s");
-                const s = (try it.next()).?.string.?;
-                try t.expectEqual(foreign_handle_len, s.len);
-                @memcpy(&out, s);
-                found = true;
-            }
-        }
-        pos += p.consumed;
-    }
+    var it = wire.ArgIter.init(try eventBody(comp, exported, 0), "s");
+    const handle = (try it.next()).?.string.?;
+    try t.expectEqual(foreign_handle_len, handle.len);
     comp.clearOut();
-    try t.expect(found);
-    return out;
+    return handle[0..foreign_handle_len].*;
 }
 
 /// import_toplevel(imported, handle) on the importer bound as id 6.
@@ -6787,13 +6311,9 @@ fn foreignImport(comp: *Compositor, imported: u32, handle: []const u8) !void {
 
 /// Whether a `destroyed` event (opcode 0) for `imported` is queued.
 fn sawImportDestroyed(comp: *Compositor, imported: u32) !bool {
-    var evs: std.ArrayList([2]u32) = .empty;
-    defer evs.deinit(t.allocator);
-    try drainEvents(comp, &evs);
-    for (evs.items) |e| {
-        if (e[0] == imported and e[1] == 0) return true;
-    }
-    return false;
+    defer comp.clearOut();
+    _ = eventBody(comp, imported, 0) catch |err| return if (err == error.NoSuchEvent) false else err;
+    return true;
 }
 
 test "xdg-foreign: globals bind at v1 and a higher bind is refused" {
@@ -6803,26 +6323,8 @@ test "xdg-foreign: globals bind at v1 and a higher bind is refused" {
 
     // The announcement carries version 1 for both managers.
     try getRegistry(&comp);
-    var seen: usize = 0;
-    var pos: usize = 0;
-    const bytes = comp.takeOut();
-    while (try pipe.peelUnit(bytes[pos..])) |p| {
-        const hdr = (try wire.parseHeader(p.unit.payload)).?;
-        const body = p.unit.payload[wire.header_size..hdr.size];
-        var it = wire.ArgIter.init(body, "usu");
-        _ = try it.next();
-        const name = (try it.next()).?.string.?;
-        const ver = (try it.next()).?.uint;
-        if (std.mem.eql(u8, name, "zxdg_exporter_v2") or
-            std.mem.eql(u8, name, "zxdg_importer_v2"))
-        {
-            try t.expectEqual(@as(u32, 1), ver);
-            seen += 1;
-        }
-        pos += p.consumed;
-    }
-    comp.clearOut();
-    try t.expectEqual(@as(usize, 2), seen);
+    try t.expectEqual(@as(u32, 1), try announcedVersion(&comp, "zxdg_exporter_v2"));
+    try t.expectEqual(@as(u32, 1), try announcedVersion(&comp, "zxdg_importer_v2"));
 
     // v1 is the only legal bind; the gate latches the viewer version.
     try t.expect(!comp.used_foreign);
@@ -6840,7 +6342,7 @@ test "xdg-foreign: export mints an unguessable handle, non-toplevels are refused
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
     try foreignSetup(&comp);
-    try foreignToplevel(&comp, 10); // surface 10, toplevel 12
+    try newToplevel(&comp, 4, 10); // surface 10, toplevel 12
     comp.clearOut();
 
     const h1 = try foreignExport(&comp, 20, 10);
@@ -6856,11 +6358,7 @@ test "xdg-foreign: export mints an unguessable handle, non-toplevels are refused
 
     // A surface with no toplevel role is invalid_surface (fatal).
     try send(&comp, 3, "create_surface", .{30});
-    _ = try foreignExportRefused(&comp, 31, 30);
-}
-
-fn foreignExportRefused(comp: *Compositor, exported: u32, sid: u32) !void {
-    try send(comp, 5, "export_toplevel", .{ exported, sid });
+    try send(&comp, 5, "export_toplevel", .{ 31, 30 });
     try t.expect(comp.dead);
 }
 
@@ -6870,9 +6368,9 @@ test "xdg-foreign: same-client import parents through the foreign path too" {
     defer comp.deinit();
     comp.conn_id = 7;
     try foreignSetup(&comp);
-    try foreignToplevel(&comp, 10); // parent surface 10
+    try newToplevel(&comp, 4, 10); // parent surface 10
     tv.child_sid = 40;
-    try foreignToplevel(&comp, 40); // child surface 40
+    try newToplevel(&comp, 4, 40); // child surface 40
     comp.clearOut();
 
     const handle = try foreignExport(&comp, 20, 10);
@@ -6910,7 +6408,7 @@ test "xdg-foreign: an unknown handle is answered with destroyed" {
     var comp = try Compositor.init(t.allocator, tv.view());
     defer comp.deinit();
     try foreignSetup(&comp);
-    try foreignToplevel(&comp, 10);
+    try newToplevel(&comp, 4, 10);
     comp.clearOut();
 
     try foreignImport(&comp, 21, "ffffffffffffffffffffffffffffffff");
@@ -6949,11 +6447,11 @@ test "xdg-foreign: cross-client import resolves and the exporter's death notifie
     dialog.conn_id = 4;
 
     try foreignSetup(&app);
-    try foreignToplevel(&app, 10);
+    try newToplevel(&app, 4, 10);
     app.clearOut();
     try foreignSetup(&dialog);
     dtv.child_sid = 10;
-    try foreignToplevel(&dialog, 10); // same ids, different id space
+    try newToplevel(&dialog, 4, 10); // same ids, different id space
     dialog.clearOut();
 
     const handle = try foreignExport(&app, 20, 10);
@@ -7028,7 +6526,7 @@ test "xdg-foreign: an exporting client that just vanishes still notifies importe
         defer app.deinit(); // no destroy requests at all — a crash
         app.foreign_shared = &reg;
         try foreignSetup(&app);
-        try foreignToplevel(&app, 10);
+        try newToplevel(&app, 4, 10);
         app.clearOut();
         handle = try foreignExport(&app, 20, 10);
         try foreignImport(&dialog, 21, &handle);
@@ -7052,7 +6550,7 @@ test "xdg-foreign: a client's own imports and exports die with it" {
         defer comp.deinit();
         comp.foreign_shared = &reg;
         try foreignSetup(&comp);
-        try foreignToplevel(&comp, 10);
+        try newToplevel(&comp, 4, 10);
         comp.clearOut();
         const handle = try foreignExport(&comp, 20, 10);
         try foreignImport(&comp, 21, &handle);
@@ -7072,12 +6570,11 @@ test "xdg-foreign: a replica never judges the authoritative stream" {
     defer comp.deinit();
     comp.lenient = true;
     try foreignSetup(&comp);
-    try foreignToplevel(&comp, 10);
+    try newToplevel(&comp, 4, 10);
     comp.clearOut();
 
-    // No role.
+    // Surface 30 has no role, so it is no toplevel to export.
     try send(&comp, 3, "create_surface", .{30});
-    // Not a toplevel.
     try send(&comp, 5, "export_toplevel", .{ 31, 30 });
     try t.expect(!comp.dead);
 
@@ -7097,7 +6594,7 @@ test "xdg-foreign: a replica learns cross-connection parents from the daemon's u
     comp.conn_id = 4;
     try foreignSetup(&comp);
     tv.child_sid = 10;
-    try foreignToplevel(&comp, 10);
+    try newToplevel(&comp, 4, 10);
     comp.clearOut();
 
     // The replica's own bookkeeping says nothing.
@@ -7109,10 +6606,7 @@ test "xdg-foreign: a replica learns cross-connection parents from the daemon's u
     // The daemon's answer does, and names a window in ANOTHER
     // connection (conn 3, surface 10 — an id this compositor also
     // uses, for a different window).
-    var units: std.ArrayList(u8) = .empty;
-    defer units.deinit(t.allocator);
-    try pipe.appendForeignParent(&units, t.allocator, 10, 3, 10);
-    try comp.feed(units.items);
+    try feedUnit(&comp, pipe.appendForeignParent, .{ 10, 3, 10 });
     try t.expectEqual(@as(usize, 1), tv.foreign_events);
     try t.expectEqual(@as(u32, 10), tv.foreign_child);
     try t.expectEqual(@as(u32, 3), tv.foreign_conn);
@@ -7125,9 +6619,7 @@ test "xdg-foreign: a replica learns cross-connection parents from the daemon's u
     try t.expectEqual(@as(u32, 0), tv.child_parent);
 
     // The parent dies: the clear arrives the same way.
-    units.clearRetainingCapacity();
-    try pipe.appendForeignParent(&units, t.allocator, 10, 0, 0);
-    try comp.feed(units.items);
+    try feedUnit(&comp, pipe.appendForeignParent, .{ 10, 0, 0 });
     try t.expectEqual(@as(usize, 2), tv.foreign_events);
     try t.expectEqual(@as(u32, 0), comp.surfaces.get(10).?.foreign_parent);
     try t.expect(!comp.dead);
@@ -7144,7 +6636,7 @@ test "xdg-foreign: an old replica skips the unit instead of dying" {
     defer comp.deinit();
     comp.lenient = true;
     try foreignSetup(&comp);
-    try foreignToplevel(&comp, 10);
+    try newToplevel(&comp, 4, 10);
     comp.clearOut();
 
     var units: std.ArrayList(u8) = .empty;
@@ -7191,7 +6683,7 @@ test "xdg-dialog: set_modal reaches the view and the gate latches at bind" {
     // must raise the viewer floor.
     try t.expect(comp.used_dialog);
 
-    try foreignToplevel(&comp, 10); // surface 10, xdg_toplevel 12
+    try newToplevel(&comp, 4, 10); // surface 10, xdg_toplevel 12
     comp.clearOut();
 
     try dialogCreateReq(&comp, 7, 30, 12);
@@ -7223,7 +6715,7 @@ test "xdg-dialog: modality survives a state_sync into a fresh replica" {
     var brain = try Compositor.init(t.allocator, btv.view());
     defer brain.deinit();
     try dialogSetup(&brain);
-    try foreignToplevel(&brain, 10);
+    try newToplevel(&brain, 4, 10);
     try dialogCreateReq(&brain, 7, 30, 12);
     try dialogModalReq(&brain, 30, true);
     brain.clearOut();
@@ -7235,10 +6727,7 @@ test "xdg-dialog: modality survives a state_sync into a fresh replica" {
     var replica = try Compositor.init(t.allocator, rtv.view());
     defer replica.deinit();
     replica.lenient = true;
-    var units: std.ArrayList(u8) = .empty;
-    defer units.deinit(t.allocator);
-    try pipe.appendUnit(&units, t.allocator, .state_sync, blob);
-    try replica.feed(units.items);
+    try feedUnit(&replica, pipe.appendUnit, .{ .state_sync, blob });
     try t.expect(replica.surfaces.get(10).?.modal);
     try t.expectEqual(@as(?bool, true), rtv.modal);
     replica.clearOut();
@@ -7261,7 +6750,7 @@ test "state-sync: a v10 replica gets no modality field and no dialog table" {
     try getRegistry(&brain);
     try bindGlobal(&brain, 1, "wl_compositor", 6, 3);
     try bindGlobal(&brain, 5, "xdg_wm_base", 6, 4);
-    try foreignToplevel(&brain, 10);
+    try newToplevel(&brain, 4, 10);
     brain.clearOut();
 
     const v10 = try brain.serializeStateVersion(t.allocator, 10);
@@ -7277,10 +6766,7 @@ test "state-sync: a v10 replica gets no modality field and no dialog table" {
     var replica = try Compositor.init(t.allocator, rtv.view());
     defer replica.deinit();
     replica.lenient = true;
-    var units: std.ArrayList(u8) = .empty;
-    defer units.deinit(t.allocator);
-    try pipe.appendUnit(&units, t.allocator, .state_sync, v10);
-    try replica.feed(units.items);
+    try feedUnit(&replica, pipe.appendUnit, .{ .state_sync, v10 });
     try t.expect(!replica.dead);
     try t.expect(!replica.surfaces.get(10).?.modal);
     try t.expectEqual(@as(usize, 0), rtv.modal_events);
@@ -7310,10 +6796,7 @@ test "a pool costs memory only where the client drew" {
     const size = 512 << 20;
     const before = try residentBytes();
     try createPool(&comp, 9, size);
-    var unit: std.ArrayList(u8) = .empty;
-    defer unit.deinit(t.allocator);
-    try pipe.appendPoolUpdate(&unit, t.allocator, 9, size - 4, &.{ 1, 2, 3, 4 });
-    try comp.feed(unit.items);
+    try feedUnit(&comp, pipe.appendPoolUpdate, .{ 9, size - 4, &.{ 1, 2, 3, 4 } });
     try t.expect((try residentBytes()) -| before < 32 << 20);
     const bytes = comp.pools.get(9).?.bytes.items;
     try t.expectEqual(@as(usize, size), bytes.len);
@@ -7344,25 +6827,17 @@ test "updates past a connection's pool memory are dropped, not fatal" {
     try createPool(&comp, 9, 4096);
     try createPool(&comp, 10, 4096);
     const px: [64]u8 = @splat(5);
-    const Draw = struct {
-        fn at(cp: *Compositor, pool: u32, offset: u32, bytes: []const u8) !void {
-            var unit: std.ArrayList(u8) = .empty;
-            defer unit.deinit(t.allocator);
-            try pipe.appendPoolUpdate(&unit, t.allocator, pool, offset, bytes);
-            try cp.feed(unit.items);
-        }
-    };
-    try Draw.at(&comp, 9, 1024, &px);
-    try Draw.at(&comp, 10, 0, &px); // 128 in all: dropped
+    try feedUnit(&comp, pipe.appendPoolUpdate, .{ 9, 1024, &px });
+    try feedUnit(&comp, pipe.appendPoolUpdate, .{ 10, 0, &px }); // 128 in all: dropped
     try t.expect(std.mem.allEqual(u8, comp.pools.get(10).?.bytes.items, 0));
     try t.expect(!comp.dead);
     // What fits still lands, a redraw costs nothing, freeing makes room.
-    try Draw.at(&comp, 10, 0, px[0..32]);
-    try Draw.at(&comp, 9, 1024, &@as([64]u8, @splat(6)));
+    try feedUnit(&comp, pipe.appendPoolUpdate, .{ 10, 0, px[0..32] });
+    try feedUnit(&comp, pipe.appendPoolUpdate, .{ 9, 1024, &@as([64]u8, @splat(6)) });
     try t.expectEqual(@as(u8, 5), comp.pools.get(10).?.bytes.items[31]);
     try t.expectEqual(@as(u8, 6), comp.pools.get(9).?.bytes.items[1024 + 63]);
     try destroyPool(&comp, 9);
-    try Draw.at(&comp, 10, 0, &px);
+    try feedUnit(&comp, pipe.appendPoolUpdate, .{ 10, 0, &px });
     try t.expectEqual(@as(u8, 5), comp.pools.get(10).?.bytes.items[63]);
 }
 
