@@ -861,11 +861,6 @@ const Box = struct {
         return n;
     }
 
-    fn has(self: *const Box, id: []const u8) bool {
-        for (self.items.items) |s| if (std.mem.eql(u8, s.item.id, id)) return true;
-        return false;
-    }
-
     /// An outbound (route) mailbox rather than a peer's.
     fn isRoute(self: *const Box) bool {
         return std.mem.startsWith(u8, self.address, ROUTE_PREFIX);
@@ -3241,7 +3236,9 @@ pub const Store = struct {
                 bad += 1;
                 continue;
             };
-            if (s.item.id.len == 0 or box.has(s.item.id)) {
+            // One `to_list` message is several items under one id: a route's
+            // mail to two peers of its host, two recipients' events.
+            if (s.item.id.len == 0 or box.findTo(s.item.id, s.item.kind, s.item.to) != null) {
                 freeStored(self.allocator, s);
                 bad += 1;
                 continue;
@@ -4478,6 +4475,43 @@ test "late mail: a full mailbox drops what is past its time first" {
     try t.expectEqual(@as(usize, PEER_MAIL_MAX), rec.count(3, .deliver));
     try t.expect(handed(&rec, 3, "mail 0") == null);
     try t.expect(handed(&rec, 3, "new") != null);
+}
+
+test "one list message is several items under one id, and all of them survive a daemon restart" {
+    var td = pathz.TempDir.make("peermail-list") orelse return error.SkipZigTest;
+    defer td.remove();
+    var rec = Rec.init();
+    defer rec.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var idb: [ID_LEN]u8 = undefined;
+    const opts: Options = .{ .dir = td.path(), .host = "hub", .ttl_ms = 1000, .hub = true, .domains = &.{"box"}, .emit = rec.emit() };
+    {
+        var s = try Store.init(t.allocator, opts);
+        defer s.deinit();
+        s.load(0);
+        try s.register(1, regSlow("zenit"), 0);
+        for ([_]u32{ 2, 3 }, [_][]const u8{ "qq", "rr" }) |conn, name| {
+            try s.register(conn, regHeld(name), 0);
+            s.deregister(conn, 0);
+        }
+        // 1. The mail of two peers of a host that cannot be reached now.
+        s.linkUp("box", HUB_LINK, .{ .slow = true }, 0, 0);
+        s.connGone(HUB_LINK, 0);
+        _ = try s.sendMany(arena.allocator(), 1, .{ .to_list = &.{ "box/a", "box/b" }, .text = "both" }, 500, &idb);
+        try t.expectEqual(@as(usize, 2), s.routeNamed("box").?.box.items.items.len);
+        // 2. What became of one message to two others, whose sender left.
+        _ = try s.sendMany(arena.allocator(), 1, .{ .to_list = &.{ "qq", "rr" }, .text = "news" }, 0, &idb);
+        s.deregister(1, 1);
+        s.sweep(1000);
+    }
+    var s = try Store.init(t.allocator, opts);
+    defer s.deinit();
+    s.load(1100);
+    try t.expectEqual(@as(usize, 2), s.routeNamed("box").?.box.items.items.len);
+    try s.register(4, regSlow("zenit"), 1100);
+    s.flush(4, 1100);
+    try t.expectEqual(@as(usize, 2), rec.count(4, .event));
 }
 
 test "a mailbox file of 0.2.6 is read as it was written: held mail wakes, waiting mail waits" {
