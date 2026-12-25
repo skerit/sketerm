@@ -16,95 +16,57 @@
 
 const std = @import("std");
 const c = @import("c.zig").c;
-const sendWithFd = @import("smoke/unixsock.zig").sendWithFd;
-const daemon_mod = @import("mux/daemon.zig");
-const client_mod = @import("mux/client.zig");
 const muxrig = @import("smoke/muxrig.zig");
+const patience = @import("smoke/patience.zig");
+const wlscript = @import("smoke/wlscript.zig");
 const wire = @import("mux/wire.zig");
-const wlwire = @import("wlhost/wire.zig");
 const wlpipe = @import("wlhost/pipe.zig");
 const wlpixcodec = @import("wlhost/pixcodec.zig");
 
+const RIG = "smoke backlog stage";
+
 fn fail(comptime msg: []const u8) noreturn {
-    std.debug.print("smoke backlog stage: FAIL: " ++ msg ++ "\n", .{});
+    std.debug.print(RIG ++ ": FAIL: " ++ msg ++ "\n", .{});
     std.process.exit(1);
 }
 
-/// wl_surface(7).commit — the needle marking "our commit was relayed".
-fn commitNeedle() [8]u8 {
-    var buf: [8]u8 = undefined;
-    var b = wlwire.Builder.init(&buf, 7, 6);
-    _ = b.finish() catch unreachable;
-    return buf;
+/// Return once the brain has done all the app asked for so far. The
+/// answer is told from what else waits on this socket by its object.
+fn synced(app: *wlscript.App, callback: u32) void {
+    app.req(1, 0, .{callback}); // wl_display.sync
+    _ = app.event(callback, 0, "the answer to its sync (daemon stalled)");
 }
 
-/// App-side processing barrier: send wl_display.get_registry(new_id)
-/// and wait for an event ADDRESSED TO that registry (its globals) —
-/// the brain answers it only after every preceding request, so its
-/// reply proves the daemon processed everything sent before. Earlier
-/// brain events (buffer releases, shm formats) also sit on this
-/// socket and must not satisfy the wait.
-fn registryBarrier(allocator: std.mem.Allocator, app_fd: c_int, new_id: u32) void {
-    var mbuf: [64]u8 = undefined;
-    var b = wlwire.Builder.init(&mbuf, 1, 1);
-    b.putNewId(new_id);
-    const m = b.finish() catch unreachable;
-    if (c.write(app_fd, m.ptr, m.len) != @as(isize, @intCast(m.len))) fail("barrier write");
-    var evbuf: std.ArrayList(u8) = .empty;
-    defer evbuf.deinit(allocator);
-    var rounds: usize = 0;
-    while (rounds < 4000) : (rounds += 1) {
-        var pos: usize = 0;
-        while (true) {
-            const h = (wlwire.parseHeader(evbuf.items[pos..]) catch fail("barrier hdr")) orelse break;
-            if (evbuf.items[pos..].len < h.size) break;
-            if (h.object == new_id) return;
-            pos += h.size;
-        }
-        if (pos > 0) {
-            const rem = evbuf.items.len - pos;
-            std.mem.copyForwards(u8, evbuf.items[0..rem], evbuf.items[pos..]);
-            evbuf.shrinkRetainingCapacity(rem);
-        }
-        var got: [4096]u8 = undefined;
-        const r = c.read(app_fd, &got, got.len);
-        if (r <= 0) fail("barrier read (daemon stalled)");
-        evbuf.appendSlice(allocator, got[0..@intCast(r)]) catch fail("oom");
+/// Bytes that do not deflate, the same for the same `seed`.
+fn fillRandom(buf: []u8, seed: u64) void {
+    var rng = seed;
+    for (buf) |*b| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        b.* = @truncate(rng);
     }
-    fail("barrier: registry reply never arrived");
 }
 
 pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
-    var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("connect");
+    var conn = muxrig.connect(RIG, allocator, sock_path, "viewer");
     defer conn.deinit();
-    const tv = c.struct_timeval{ .tv_sec = 30, .tv_usec = 0 };
-    _ = c.setsockopt(conn.fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.struct_timeval));
-    conn.sendJson(.hello, .{ .proto = wire.PROTO_VERSION }) catch fail("hello");
-    (conn.recvExpect(&.{.welcome}) catch fail("welcome")).deinit(allocator);
-    conn.sendJson(.spawn, .{
+    muxrig.tell(RIG, &conn, .spawn, .{
         .name = "bkapp",
         .argv = [_][]const u8{ "/bin/sleep", "60" },
         .rows = @as(u16, 10),
         .cols = @as(u16, 40),
         .app = true,
-    }) catch fail("spawn");
-    (conn.recvExpect(&.{.ok}) catch fail("spawn ok")).deinit(allocator);
+    }, .ok, "viewer");
     // The attach KIND is the load-bearing bit: only "mcp" clients get
     // the gap/resync policy, and broker mode must carry it through
     // the worker handoff.
-    conn.sendJson(.attach, .{ .name = "bkapp", .kind = "mcp" }) catch fail("attach");
-    (conn.recvExpect(&.{.snapshot}) catch fail("snapshot")).deinit(allocator);
+    muxrig.tell(RIG, &conn, .attach, .{ .name = "bkapp", .kind = "mcp" }, .snapshot, "viewer");
 
     // Fake Wayland app on the session's display socket.
     var disp_buf: [256]u8 = undefined;
-    const disp = muxrig.sessionWlDisplay("smoke-backlog", allocator, sock_path, "bkapp", &disp_buf);
-    const app_fd = @import("util/platform.zig").socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
-    if (app_fd < 0) fail("app socket");
-    var addr: c.struct_sockaddr_un = undefined;
-    daemon_mod.fillSockaddrUn(&addr, disp) catch fail("sockaddr");
-    if (c.connect(app_fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) != 0) fail("app connect");
-    defer _ = c.close(app_fd);
-    _ = c.setsockopt(app_fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.struct_timeval));
+    var app = wlscript.App.connect(allocator, muxrig.sessionWlDisplay(RIG, allocator, sock_path, "bkapp", &disp_buf));
+    defer app.deinit();
 
     // 128x128 XRGB buffer = 64KB per full-copy commit; the pool file
     // stays open so content can be rewritten between commits.
@@ -119,115 +81,46 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
     // or 250 commits of constant pixels would deflate under the cap.
     const pool_random = allocator.alloc(u8, POOL_SIZE) catch fail("oom");
     defer allocator.free(pool_random);
-    var rng: u64 = 0x9e3779b97f4a7c15;
-    for (pool_random) |*b| {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        b.* = @truncate(rng);
-    }
+    fillRandom(pool_random, 0x9e3779b97f4a7c15);
     if (c.pwrite(pool_fd, pool_random.ptr, POOL_SIZE, 0) != POOL_SIZE) fail("pool fill");
 
-    var mbuf: [256]u8 = undefined;
-    var stream: std.ArrayList(u8) = .empty;
-    defer stream.deinit(allocator);
-    { // get_registry(2), bind shm(3) + compositor(6)
-        var b = wlwire.Builder.init(&mbuf, 1, 1);
-        b.putNewId(2);
-        stream.appendSlice(allocator, b.finish() catch unreachable) catch fail("oom");
-        var b2 = wlwire.Builder.init(mbuf[32..], 2, 0);
-        b2.putUint(2);
-        b2.putString("wl_shm");
-        b2.putUint(1);
-        b2.putNewId(3);
-        stream.appendSlice(allocator, b2.finish() catch unreachable) catch fail("oom");
-        var b3 = wlwire.Builder.init(mbuf[96..], 2, 0);
-        b3.putUint(1);
-        b3.putString("wl_compositor");
-        b3.putUint(4);
-        b3.putNewId(6);
-        stream.appendSlice(allocator, b3.finish() catch unreachable) catch fail("oom");
-        if (c.write(app_fd, stream.items.ptr, stream.items.len) != @as(isize, @intCast(stream.items.len))) fail("write binds");
-    }
-    { // wl_shm.create_pool(4, fd, POOL_SIZE)
-        var b = wlwire.Builder.init(&mbuf, 3, 0);
-        b.putNewId(4);
-        b.putInt(POOL_SIZE);
-        sendWithFd(app_fd, b.finish() catch unreachable, pool_fd) catch fail("create_pool");
-    }
-    stream.clearRetainingCapacity();
-    { // create_buffer(5, 0, 128x128, stride 512, fmt 1) + surface(7) + attach + commit
-        var b = wlwire.Builder.init(&mbuf, 4, 0);
-        b.putNewId(5);
-        b.putInt(0);
-        b.putInt(128);
-        b.putInt(128);
-        b.putInt(512);
-        b.putUint(1);
-        stream.appendSlice(allocator, b.finish() catch unreachable) catch fail("oom");
-        var b2 = wlwire.Builder.init(mbuf[64..], 6, 0);
-        b2.putNewId(7);
-        stream.appendSlice(allocator, b2.finish() catch unreachable) catch fail("oom");
-        var b3 = wlwire.Builder.init(mbuf[96..], 7, 1);
-        b3.putObject(5);
-        b3.putInt(0);
-        b3.putInt(0);
-        stream.appendSlice(allocator, b3.finish() catch unreachable) catch fail("oom");
-        stream.appendSlice(allocator, &commitNeedle()) catch fail("oom");
-        if (c.write(app_fd, stream.items.ptr, stream.items.len) != @as(isize, @intCast(stream.items.len))) fail("write setup");
-    }
+    app.put(1, 1, .{2}); // get_registry(2)
+    app.put(2, 0, .{ 2, "wl_shm", 1, 3 });
+    app.put(2, 0, .{ 1, "wl_compositor", 4, 6 });
+    app.flush();
+    app.reqFd(3, 0, .{ 4, POOL_SIZE }, pool_fd); // create_pool(4)
+    app.put(4, 0, .{ 5, 0, 128, 128, 512, 1 }); // create_buffer(5, 0, 128x128, stride 512, xrgb)
+    app.put(6, 0, .{7}); // create_surface(7)
+    app.put(7, 1, .{ 5, 0, 0 }); // attach(5)
+    app.put(7, 6, .{}); // commit
+    app.flush();
 
     // Streaming sanity: the first commit reaches the mcp client.
     {
-        var seen_commit = false;
-        var rounds: usize = 0;
-        while (!seen_commit and rounds < 400) : (rounds += 1) {
-            const f = conn.recvFrame() catch fail("first-commit read");
-            defer f.deinit(allocator);
-            if (f.ftype == .chan_data and std.mem.indexOf(u8, f.payload[4..], &commitNeedle()) != null)
-                seen_commit = true;
-        }
-        if (!seen_commit) fail("first commit never streamed");
+        var chan = wlscript.Channel.init(&conn);
+        defer chan.deinit();
+        chan.request(7, 6, "the first commit");
     }
 
     // FLOOD while the client stalls: 250 x 64KB incompressible full
     // copies ≈ 16MB — far past the mcp backlog cap.
-    {
-        var flood: std.ArrayList(u8) = .empty;
-        defer flood.deinit(allocator);
-        for (0..250) |_| flood.appendSlice(allocator, &commitNeedle()) catch fail("oom");
-        var off: usize = 0;
-        while (off < flood.items.len) {
-            const n = c.write(app_fd, flood.items.ptr + off, flood.items.len - off);
-            if (n <= 0) fail("flood write");
-            off += @intCast(n);
-        }
-    }
+    for (0..250) |_| app.put(7, 6, .{});
+    app.flush();
     // Barrier BEFORE swapping content: the daemon must have processed
     // (and encoded) the flood against the random bytes, or the pool
     // would already hold the final pattern when it reads the commits
     // and every "flood" copy would deflate under the cap.
-    registryBarrier(allocator, app_fd, 99);
+    synced(&app, 99);
 
     // The FINAL content ("what the app shows now") — also
     // incompressible, but a DIFFERENT deterministic sequence — then
     // one more commit and a second barrier.
     const final_pat = allocator.alloc(u8, POOL_SIZE) catch fail("oom");
     defer allocator.free(final_pat);
-    var rng2: u64 = 0x2545f4914f6cdd1d;
-    for (final_pat) |*b| {
-        rng2 ^= rng2 << 13;
-        rng2 ^= rng2 >> 7;
-        rng2 ^= rng2 << 17;
-        b.* = @truncate(rng2);
-    }
+    fillRandom(final_pat, 0x2545f4914f6cdd1d);
     if (c.pwrite(pool_fd, final_pat.ptr, POOL_SIZE, 0) != POOL_SIZE) fail("final fill");
-    {
-        var b = wlwire.Builder.init(&mbuf, 7, 6); // commit
-        const m = b.finish() catch unreachable;
-        if (c.write(app_fd, m.ptr, m.len) != @as(isize, @intCast(m.len))) fail("final commit");
-    }
-    registryBarrier(allocator, app_fd, 100);
+    app.put(7, 6, .{});
+    synced(&app, 100);
 
     // Drain. Expect: (stale frames…) native_gap, then NOTHING more of
     // the flood; once we've caught up, the replay: chan_open again,
@@ -236,13 +129,12 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
     var saw_sync = false;
     var saw_reopen = false;
     var saw_state_sync = false;
-    var replay_units: std.ArrayList(u8) = .empty;
-    defer replay_units.deinit(allocator);
+    var replay = wlscript.Units{ .allocator = allocator };
+    defer replay.deinit();
     var shadow = allocator.alloc(u8, POOL_SIZE) catch fail("oom");
     defer allocator.free(shadow);
     @memset(shadow, 0);
-    var rounds: usize = 0;
-    while (!saw_sync and rounds < 20_000) : (rounds += 1) {
+    while (!saw_sync) {
         const f = conn.recvFrame() catch fail("drain read (native_sync never arrived)");
         defer f.deinit(allocator);
         switch (f.ftype) {
@@ -256,28 +148,18 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
             },
             .chan_data => {
                 if (!saw_reopen) continue; // pre-gap stale frames
-                replay_units.appendSlice(allocator, f.payload[4..]) catch fail("oom");
-                var pos: usize = 0;
-                while ((wlpipe.peelUnit(replay_units.items[pos..]) catch fail("replay unit")) != null) {
-                    const p = (wlpipe.peelUnit(replay_units.items[pos..]) catch unreachable).?;
-                    switch (p.unit.tag) {
-                        .pool_update_c => {
-                            const upd = wlpipe.decodePoolUpdateC(p.unit.payload) orelse fail("replay update");
-                            if (upd.pool == 4 and upd.offset + upd.body.raw_len <= POOL_SIZE) {
-                                const dst = shadow[upd.offset..][0..upd.body.raw_len];
-                                wlpixcodec.decodeBody(upd.body, dst) catch fail("replay decode");
-                            }
-                        },
-                        .state_sync => saw_state_sync = true,
-                        else => {},
-                    }
-                    pos += p.consumed;
-                }
-                if (pos > 0) {
-                    const rem = replay_units.items.len - pos;
-                    std.mem.copyForwards(u8, replay_units.items[0..rem], replay_units.items[pos..]);
-                    replay_units.shrinkRetainingCapacity(rem);
-                }
+                replay.add(f.payload[4..]);
+                while (replay.next()) |unit| switch (unit.tag) {
+                    .pool_update_c => {
+                        const upd = wlpipe.decodePoolUpdateC(unit.payload) orelse fail("replay update");
+                        if (upd.pool == 4 and upd.offset + upd.body.raw_len <= POOL_SIZE) {
+                            const dst = shadow[upd.offset..][0..upd.body.raw_len];
+                            wlpixcodec.decodeBody(upd.body, dst) catch fail("replay decode");
+                        }
+                    },
+                    .state_sync => saw_state_sync = true,
+                    else => {},
+                };
             },
             else => {},
         }
@@ -285,28 +167,12 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
     if (!saw_gap) fail("native_gap never sent (backlog cap not enforced for mcp client — kind lost?)");
     if (!saw_reopen) fail("replay chan_open missing after drain");
     if (!saw_state_sync) fail("replay state_sync missing");
-    if (!saw_sync) fail("native_sync never arrived");
     if (!std.mem.eql(u8, shadow, final_pat)) fail("replay pool bytes are not the LIVE mirror (stale screenshot regression)");
     std.debug.print("smoke backlog stage: mcp gap + live-mirror resync ok\n", .{});
 
     // Tear the session down over a FRESH connection (in broker mode
     // the attached conn is served by the worker, which owns no
     // routing); the attached client still gets `gone`.
-    {
-        var kconn = client_mod.Conn.connect(allocator, sock_path) catch fail("kill connect");
-        defer kconn.deinit();
-        _ = c.setsockopt(kconn.fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.struct_timeval));
-        kconn.sendJson(.hello, .{ .proto = wire.PROTO_VERSION }) catch fail("kill hello");
-        (kconn.recvExpect(&.{.welcome}) catch fail("kill welcome")).deinit(allocator);
-        kconn.sendJson(.kill, .{ .name = "bkapp" }) catch fail("kill send");
-        (kconn.recvExpect(&.{.ok}) catch fail("kill ok")).deinit(allocator);
-    }
-    var kr: usize = 0;
-    var got_gone = false;
-    while (!got_gone and kr < 400) : (kr += 1) {
-        const f = conn.recvFrame() catch fail("kill read");
-        defer f.deinit(allocator);
-        if (f.ftype == .gone) got_gone = true;
-    }
-    if (!got_gone) fail("gone never arrived after kill");
+    muxrig.once(RIG, allocator, sock_path, .kill, .{ .name = "bkapp" }, .ok, "kill");
+    (conn.recvExpectFor(&.{.gone}, patience.wait(15_000)) catch fail("gone never arrived after kill")).deinit(allocator);
 }

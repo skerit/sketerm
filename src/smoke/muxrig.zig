@@ -21,6 +21,7 @@ const platform = @import("../util/platform.zig");
 const lifetime = @import("../util/lifetime.zig");
 const pathz = @import("../util/pathz.zig");
 const nowMs = @import("../util/clock.zig").nowMs;
+const patience = @import("patience.zig");
 const daemon_mod = @import("../mux/daemon.zig");
 const client_mod = @import("../mux/client.zig");
 const selfexec = @import("../mux/selfexec.zig");
@@ -234,26 +235,67 @@ pub fn expectNoBusFolders(comptime rig: []const u8, dir: []const u8) void {
     fail(rig, "an app session left its private bus folder behind");
 }
 
-const SessionList = struct {
-    sessions: []struct {
-        name: []const u8 = "",
-        wl_display: []const u8 = "",
-    } = &.{},
-};
+/// A read of `fd` that gets nothing for this long fails, so a rig ends
+/// where a stall would hang it.
+pub fn limitSilence(fd: c_int) void {
+    const limit = c.struct_timeval{ .tv_sec = @divExact(patience.wait(15_000), 1_000), .tv_usec = 0 };
+    _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &limit, @sizeOf(c.struct_timeval));
+}
+
+/// A welcomed connection. It says hello as the plainest client does, with
+/// nothing but the protocol; `Conn.connectProbed` offers all a GUI can.
+pub fn connect(comptime rig: []const u8, allocator: std.mem.Allocator, sock_path: []const u8, comptime what: []const u8) client_mod.Conn {
+    var conn = client_mod.Conn.connect(allocator, sock_path) catch fail(rig, what ++ ": connect");
+    limitSilence(conn.fd);
+    tell(rig, &conn, .hello, .{ .proto = wire.PROTO_VERSION }, .welcome, what);
+    return conn;
+}
+
+/// Ask for something and wait for `want`, the one answer that will do.
+pub fn tell(comptime rig: []const u8, conn: *client_mod.Conn, comptime ask: wire.FrameType, req: anytype, comptime want: wire.FrameType, comptime what: []const u8) void {
+    conn.sendJson(ask, req) catch fail(rig, what ++ ": " ++ @tagName(ask) ++ " send");
+    const f = conn.recvExpect(&.{want}) catch |err| {
+        std.debug.print(rig ++ ": {s}: {s}\n", .{ @errorName(err), conn.lastErr() });
+        fail(rig, what ++ ": " ++ @tagName(ask) ++ " was not answered with " ++ @tagName(want));
+    };
+    f.deinit(conn.allocator);
+}
+
+/// `tell` on a connection of its own.
+pub fn once(comptime rig: []const u8, allocator: std.mem.Allocator, sock_path: []const u8, comptime ask: wire.FrameType, req: anytype, comptime want: wire.FrameType, comptime what: []const u8) void {
+    var conn = connect(rig, allocator, sock_path, what);
+    defer conn.deinit();
+    tell(rig, &conn, ask, req, want, what);
+}
+
+/// End the daemon as its owner does; `waitBroker` sees it go.
+pub fn shutdown(comptime rig: []const u8, allocator: std.mem.Allocator, sock_path: []const u8) void {
+    var conn = client_mod.Conn.connect(allocator, sock_path) catch fail(rig, "shutdown connect");
+    defer conn.deinit();
+    conn.sendFrame(.shutdown, "") catch fail(rig, "shutdown send");
+}
+
+/// What the daemon lists, as far as `Reply` names it; the caller frees it.
+pub fn list(comptime Reply: type, comptime rig: []const u8, conn: *client_mod.Conn) std.json.Parsed(Reply) {
+    conn.sendFrame(.list, "") catch fail(rig, "list send");
+    const f = conn.recvExpectFor(&.{.welcome}, patience.wait(10_000)) catch fail(rig, "list reply");
+    defer f.deinit(conn.allocator);
+    return std.json.parseFromSlice(Reply, conn.allocator, f.payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch fail(rig, "list parse");
+}
+
+pub fn alive(pid: c.pid_t) bool {
+    return pid > 0 and c.kill(pid, 0) == 0;
+}
 
 /// The Wayland display socket of the session called `name`, as the
 /// daemon lists it. Sockets are named by the owning worker's pid, so
 /// this is the ONLY way a rig may learn one.
 pub fn sessionWlDisplay(comptime rig: []const u8, allocator: std.mem.Allocator, sock_path: []const u8, name: []const u8, out: *[256]u8) []const u8 {
-    var conn = client_mod.Conn.connect(allocator, sock_path) catch fail(rig, "wl lookup connect");
+    var conn = client_mod.Conn.connectProbed(allocator, sock_path) catch fail(rig, "wl lookup connect");
     defer conn.deinit();
-    conn = client_mod.Conn.probe(allocator, conn) catch fail(rig, "wl lookup probe");
-    conn.sendFrame(.list, "") catch fail(rig, "wl lookup list send");
-    const f = conn.recvExpectFor(&.{.welcome}, 10_000) catch fail(rig, "wl lookup list reply");
-    defer f.deinit(allocator);
-    const parsed = std.json.parseFromSlice(SessionList, allocator, f.payload, .{ .ignore_unknown_fields = true }) catch fail(rig, "wl lookup list parse");
-    defer parsed.deinit();
-    for (parsed.value.sessions) |s| {
+    const listed = list(struct { sessions: []struct { name: []const u8 = "", wl_display: []const u8 = "" } = &.{} }, rig, &conn);
+    defer listed.deinit();
+    for (listed.value.sessions) |s| {
         if (!std.mem.eql(u8, s.name, name)) continue;
         if (s.wl_display.len == 0) fail(rig, "session lists no Wayland display socket");
         if (s.wl_display.len > out.len) fail(rig, "Wayland display path too long");
@@ -269,6 +311,19 @@ pub const Mirror = struct {
     allocator: std.mem.Allocator,
     pool: *Pool,
     screen: ?*Screen = null,
+
+    pub fn init(allocator: std.mem.Allocator) !Mirror {
+        const pool = try allocator.create(Pool);
+        errdefer allocator.destroy(pool);
+        pool.* = try Pool.init(allocator);
+        return .{ .allocator = allocator, .pool = pool };
+    }
+
+    pub fn deinit(self: *Mirror) void {
+        if (self.screen) |s| s.deinit();
+        self.pool.deinit();
+        self.allocator.destroy(self.pool);
+    }
 
     pub fn applySnapshot(self: *Mirror, payload: []const u8) !void {
         if (payload.len < 9) return error.Truncated; // [seq:u64][app:u8] header
@@ -290,8 +345,43 @@ pub const Mirror = struct {
         }
     }
 
+    /// Take in one frame of the stream; those that change no screen pass by.
+    pub fn apply(self: *Mirror, f: client_mod.Conn.OwnedFrame) !void {
+        switch (f.ftype) {
+            .snapshot => try self.applySnapshot(f.payload),
+            .events => try self.applyEvents(f.payload),
+            else => {},
+        }
+    }
+
     pub fn text(self: *Mirror) ![]u8 {
         return (self.screen orelse return error.NoScreen).extractScreen(self.allocator);
+    }
+
+    /// How often `want` is on the screen.
+    pub fn count(self: *Mirror, want: []const u8) !usize {
+        const txt = try self.text();
+        defer self.allocator.free(txt);
+        return std.mem.count(u8, txt, want);
+    }
+
+    /// Follow the stream until `want` is on the screen `times` times (a
+    /// typed line shows once as typed and once as answered). False after
+    /// `ms`, with the screen printed.
+    pub fn awaitText(self: *Mirror, conn: *client_mod.Conn, want: []const u8, times: usize, ms: i64) !bool {
+        const deadline = nowMs() + patience.wait(ms);
+        while (try self.count(want) < times) {
+            const f = conn.recvFrameFor(@max(deadline - nowMs(), 0)) catch |err| {
+                if (err != error.Timeout) return err;
+                const txt = try self.text();
+                defer self.allocator.free(txt);
+                std.debug.print("smoke: '{s}' is not on the screen:\n{s}\n", .{ want, std.mem.trimEnd(u8, txt, " \n") });
+                return false;
+            };
+            defer f.deinit(self.allocator);
+            try self.apply(f);
+        }
+        return true;
     }
 };
 
@@ -310,9 +400,8 @@ pub fn Viewer(comptime rig: []const u8) type {
             v.* = .{
                 .allocator = allocator,
                 .conn = client_mod.Conn.connectProbed(allocator, sock) catch fail(rig, "viewer connect"),
-                .mirror = .{ .allocator = allocator, .pool = allocator.create(Pool) catch fail(rig, "oom") },
+                .mirror = Mirror.init(allocator) catch fail(rig, "oom"),
             };
-            v.mirror.pool.* = Pool.init(allocator) catch fail(rig, "pool");
             v.conn.sendJson(.attach, .{ .name = name }) catch fail(rig, "attach send");
             const snap = v.conn.recvExpectFor(&.{.snapshot}, WAIT_MS) catch fail(rig, "attach snapshot");
             defer snap.deinit(allocator);
@@ -322,9 +411,7 @@ pub fn Viewer(comptime rig: []const u8) type {
 
         pub fn deinit(v: *Self) void {
             v.conn.deinit();
-            if (v.mirror.screen) |s| s.deinit();
-            v.mirror.pool.deinit();
-            v.allocator.destroy(v.mirror.pool);
+            v.mirror.deinit();
             v.allocator.destroy(v);
         }
 
@@ -335,33 +422,23 @@ pub fn Viewer(comptime rig: []const u8) type {
         /// Type `line` and wait until `want` shows on the screen.
         pub fn expect(v: *Self, line: []const u8, want: []const u8, comptime what: []const u8) void {
             v.input(line);
-            const deadline = nowMs() + WAIT_MS;
-            while (nowMs() < deadline) {
-                v.follow(what);
-                const txt = v.mirror.text() catch fail(rig, what ++ ": text");
-                defer v.allocator.free(txt);
-                if (std.mem.indexOf(u8, txt, want) != null) return;
-            }
-            fail(rig, what ++ ": expected text never appeared");
+            v.awaitText(want, WAIT_MS, what);
+        }
+
+        /// Wait at most `ms` until `want` shows on the screen.
+        pub fn awaitText(v: *Self, want: []const u8, ms: i64, comptime what: []const u8) void {
+            if (!(v.mirror.awaitText(&v.conn, want, 1, ms) catch fail(rig, what ++ ": stream")))
+                fail(rig, what ++ ": expected text never appeared");
         }
 
         /// Wait until the session's shell has marked its prompt (OSC 133 ; A).
         pub fn awaitPrompt(v: *Self, comptime what: []const u8) void {
-            const deadline = nowMs() + WAIT_MS;
+            const deadline = nowMs() + patience.wait(WAIT_MS);
             while (v.mirror.screen.?.prompt_marks_len == 0) {
-                if (nowMs() > deadline) fail(rig, what ++ ": the shell marked no prompt");
-                v.follow(what);
+                const f = v.conn.recvFrameFor(@max(deadline - nowMs(), 0)) catch fail(rig, what ++ ": the shell marked no prompt");
+                defer f.deinit(v.allocator);
+                v.mirror.apply(f) catch fail(rig, what ++ ": stream");
             }
-        }
-
-        /// Take in the next change of the screen.
-        fn follow(v: *Self, comptime what: []const u8) void {
-            const f = v.conn.recvExpectFor(&.{ .events, .snapshot }, WAIT_MS) catch fail(rig, what ++ ": stream read");
-            defer f.deinit(v.allocator);
-            if (f.ftype == .snapshot)
-                v.mirror.applySnapshot(f.payload) catch fail(rig, what ++ ": snapshot")
-            else
-                v.mirror.applyEvents(f.payload) catch fail(rig, what ++ ": events");
         }
     };
 }
@@ -384,33 +461,16 @@ pub fn spawnCat(comptime rig: []const u8, allocator: std.mem.Allocator, conn: *c
 pub fn attachAndEcho(comptime rig: []const u8, allocator: std.mem.Allocator, conn: *client_mod.Conn, name: []const u8, token: []const u8) void {
     conn.sendJson(.attach, .{ .name = name }) catch fail(rig, "echo attach");
     const snap = conn.recvExpectFor(&.{.snapshot}, 10_000) catch fail(rig, "echo snapshot");
-
-    var mirror = Mirror{ .allocator = allocator, .pool = allocator.create(Pool) catch fail(rig, "echo pool") };
-    mirror.pool.* = Pool.init(allocator) catch fail(rig, "echo pool init");
-    defer {
-        if (mirror.screen) |s| s.deinit();
-        mirror.pool.deinit();
-        allocator.destroy(mirror.pool);
-    }
-    mirror.applySnapshot(snap.payload) catch fail(rig, "echo snap apply");
-    snap.deinit(allocator);
+    defer snap.deinit(allocator);
+    var mirror = Mirror.init(allocator) catch fail(rig, "echo oom");
+    defer mirror.deinit();
+    mirror.apply(snap) catch fail(rig, "echo snap apply");
 
     var line_buf: [128]u8 = undefined;
     const line = std.fmt.bufPrint(&line_buf, "{s}\n", .{token}) catch unreachable;
     conn.sendFrame(.input, line) catch fail(rig, "echo input");
-
-    var tries: usize = 0;
-    while (tries < 200) : (tries += 1) {
-        const f = conn.recvExpectFor(&.{.events}, 5_000) catch fail(rig, "echo stream read");
-        defer f.deinit(allocator);
-        mirror.applyEvents(f.payload) catch fail(rig, "echo events apply");
-        const txt = mirror.text() catch fail(rig, "echo extract");
-        defer allocator.free(txt);
-        if (std.mem.indexOf(u8, txt, token) != null) {
-            conn.sendJson(.detach, .{}) catch {};
-            (conn.recvExpectFor(&.{.ok}, 5_000) catch fail(rig, "echo detach ok")).deinit(allocator);
-            return;
-        }
-    }
-    fail(rig, "echo: token never appeared on the session screen");
+    if (!(mirror.awaitText(conn, token, 1, 10_000) catch fail(rig, "echo stream")))
+        fail(rig, "echo: token never appeared on the session screen");
+    conn.sendJson(.detach, .{}) catch {};
+    (conn.recvExpectFor(&.{.ok}, 5_000) catch fail(rig, "echo detach ok")).deinit(allocator);
 }

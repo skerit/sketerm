@@ -30,6 +30,28 @@ pub fn sendWithFd(sock: c_int, bytes: []const u8, fd: c_int) !void {
     if (c.sendmsg(sock, &mh, 0) != @as(isize, @intCast(bytes.len))) return error.SendFailed;
 }
 
+/// `read` that also takes the file descriptor sent along, into `fd` (closing
+/// the one an earlier read left there). The caller closes it.
+pub fn recvWithFd(sock: c_int, buf: []u8, fd: *c_int) isize {
+    var iov = c.struct_iovec{ .iov_base = buf.ptr, .iov_len = buf.len };
+    var cbuf: [64]u8 align(@alignOf(c.struct_cmsghdr)) = undefined;
+    var mh = std.mem.zeroes(c.struct_msghdr);
+    mh.msg_iov = @ptrCast(&iov);
+    mh.msg_iovlen = 1;
+    mh.msg_control = &cbuf;
+    mh.msg_controllen = cbuf.len;
+    const n = c.recvmsg(sock, &mh, 0);
+    if (n <= 0) return n;
+    const hdr_size: usize = @sizeOf(c.struct_cmsghdr);
+    const len: usize = @intCast(mh.msg_controllen);
+    if (len < hdr_size + @sizeOf(c_int)) return n;
+    const cmsg: *const c.struct_cmsghdr = @ptrCast(&cbuf);
+    if (cmsg.cmsg_level != c.SOL_SOCKET or cmsg.cmsg_type != c.SCM_RIGHTS) return n;
+    if (fd.* >= 0) _ = c.close(fd.*);
+    @memcpy(std.mem.asBytes(fd), cbuf[hdr_size..][0..@sizeOf(c_int)]);
+    return n;
+}
+
 /// Why a `connectWithRetry` gave up. Kept as distinct members so each
 /// rig can keep its own wording (and its own `fail` path).
 pub const ConnectError = error{
