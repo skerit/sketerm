@@ -19,6 +19,7 @@
 //!     tokens are materialized incrementally by that same driver.
 
 const std = @import("std");
+const rawname = @import("../util/rawname.zig");
 const c = @import("../c.zig").c;
 const EnvSave = @import("../util/env.zig").Saved;
 const muxclient = @import("../mux/client.zig");
@@ -1127,7 +1128,7 @@ pub const Service = struct {
         const Reply = struct { req: u32 = 0, ok: bool = false, job: u64 = 0, state: []const u8 = "", done: u64 = 0, total: u64 = 0, @"error": []const u8 = "", message: []const u8 = "", kind: []const u8 = "" };
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const rep = std.json.parseFromSliceLeaky(Reply, arena.allocator(), payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return;
+        const rep = rawname.readOwned(Reply, arena.allocator(), payload) catch return;
         for (self.intents.items) |it| {
             if (it.ack_req == 0 or it.ack_req != rep.req) continue;
             it.ack_req = 0;
@@ -1198,7 +1199,7 @@ pub const Service = struct {
         };
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const ev = std.json.parseFromSliceLeaky(Event, arena.allocator(), payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return;
+        const ev = rawname.readOwned(Event, arena.allocator(), payload) catch return;
         for (self.intents.items) |it| {
             if (it.job != ev.job or it.retired) continue;
             if (std.mem.eql(u8, ev.ev, "done")) {
@@ -1711,6 +1712,13 @@ pub const Service = struct {
         self.persist();
     }
 
+    /// One request to the file service, with a name that is no text as the bytes it is.
+    fn sendFs(allocator: std.mem.Allocator, conn: *muxclient.Conn, args: anytype) !void {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try conn.sendJson(.fs_op, try rawname.bytesIn(arena.allocator(), args));
+    }
+
     /// @return false when the connection died mid-submit (the caller
     /// must stop touching `conn`).
     fn submit(self: *Service, conn: *muxclient.Conn, it: *Intent) bool {
@@ -1735,7 +1743,7 @@ pub const Service = struct {
             it.submission_uncertain = false;
             return true;
         }
-        conn.sendJson(.fs_op, .{
+        sendFs(self.allocator, conn, .{
             .req = req,
             .op = "cross_copy",
             .path = it.src_path,

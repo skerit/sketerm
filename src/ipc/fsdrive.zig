@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const reflect = @import("../util/reflect.zig");
+const rawname = @import("../util/rawname.zig");
 const c = @import("../c.zig").c;
 const client = @import("../mux/client.zig");
 const wire = @import("../mux/wire.zig");
@@ -524,10 +525,24 @@ pub const Fs = struct {
     /// A deadline/error after partial frame delivery makes the stream
     /// framing unsafe to reuse; the owner must reconnect it.
     send_broken: bool = false,
+    /// The caller is a window, whose names are text: they are converted on
+    /// the way in and out (`util/rawname.zig`).
+    text_names: bool = false,
 
     /// Adopt an already hello-probed connection (ownership moves).
     pub fn initConn(allocator: std.mem.Allocator, conn: client.Conn) Fs {
         return .{ .allocator = allocator, .conn = conn };
+    }
+
+    /// `initConn` for a window.
+    pub fn initWindow(allocator: std.mem.Allocator, conn: client.Conn) Fs {
+        return .{ .allocator = allocator, .conn = conn, .text_names = true };
+    }
+
+    /// A frame's JSON, every string in it a copy: the frame goes first.
+    fn parse(self: *const Fs, comptime T: type, arena: std.mem.Allocator, payload: []const u8) !T {
+        if (self.text_names) return rawname.readOwned(T, arena, payload);
+        return std.json.parseFromSliceLeaky(T, arena, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     }
 
     /// Connect to a daemon socket and complete the hello probe.
@@ -582,10 +597,7 @@ pub const Fs = struct {
         const a = arena.allocator();
         // alloc_always: the frame payload dies with the caller's scope —
         // parsed strings must never alias it.
-        const parsed = std.json.parseFromSliceLeaky(DeltaWire, a, payload, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        }) catch {
+        const parsed = self.parse(DeltaWire, a, payload) catch {
             arena.deinit();
             return;
         };
@@ -600,10 +612,7 @@ pub const Fs = struct {
 
     fn stashJobEvent(self: *Fs, payload: []const u8) void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
-        const parsed = std.json.parseFromSliceLeaky(JobEventWire, arena.allocator(), payload, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        }) catch {
+        const parsed = self.parse(JobEventWire, arena.allocator(), payload) catch {
             arena.deinit();
             return;
         };
@@ -630,10 +639,7 @@ pub const Fs = struct {
         if (self.pending_ops.items.len == 0) return;
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
-        const rep = std.json.parseFromSliceLeaky(Reply, scratch.allocator(), payload, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        }) catch return;
+        const rep = self.parse(Reply, scratch.allocator(), payload) catch return;
         _ = self.completePending(&rep);
     }
 
@@ -749,10 +755,7 @@ pub const Fs = struct {
                     // alloc_always: f.payload is freed on return; the
                     // reply must own its strings (use-after-free bug
                     // class — flaky SEGV in the smoke, once).
-                    const rep = std.json.parseFromSliceLeaky(Reply, arena, f.payload, .{
-                        .ignore_unknown_fields = true,
-                        .allocate = .alloc_always,
-                    }) catch return Error.BadReply;
+                    const rep = self.parse(Reply, arena, f.payload) catch return Error.BadReply;
                     if (rep.req != req) {
                         // A pipelined op's reply, or a stale reply for
                         // an abandoned request.
@@ -849,7 +852,11 @@ pub const Fs = struct {
         inline for (reflect.fields(@TypeOf(args))) |fld| {
             @field(b, fld.name) = @field(args, fld.name);
         }
-        try self.sendJsonFor(.fs_op, b, timeout_ms);
+        if (!self.text_names) return self.sendJsonFor(.fs_op, b, timeout_ms);
+        b.raw_names = true;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        try self.sendJsonFor(.fs_op, try rawname.bytesIn(arena.allocator(), b), timeout_ms);
     }
 
     fn sendOp(self: *Fs, op: []const u8, req: u32, args: anytype) Error!void {
@@ -1272,10 +1279,7 @@ pub const Fs = struct {
                 .fs_reply => {
                     var scratch = std.heap.ArenaAllocator.init(self.allocator);
                     defer scratch.deinit();
-                    const rep = std.json.parseFromSliceLeaky(Reply, scratch.allocator(), f.payload, .{
-                        .ignore_unknown_fields = true,
-                        .allocate = .alloc_always,
-                    }) catch continue;
+                    const rep = self.parse(Reply, scratch.allocator(), f.payload) catch continue;
                     _ = self.completePending(&rep);
                 },
                 .err => {
@@ -1324,10 +1328,7 @@ pub const Fs = struct {
                 .fs_reply => {
                     var scratch = std.heap.ArenaAllocator.init(self.allocator);
                     defer scratch.deinit();
-                    const rep = std.json.parseFromSliceLeaky(Reply, scratch.allocator(), f.payload, .{
-                        .ignore_unknown_fields = true,
-                        .allocate = .alloc_always,
-                    }) catch return Error.BadReply;
+                    const rep = self.parse(Reply, scratch.allocator(), f.payload) catch return Error.BadReply;
                     if (rep.req != req) {
                         _ = self.completePending(&rep);
                         continue;
@@ -1367,7 +1368,10 @@ pub const Fs = struct {
         return rep.written;
     }
 
-    fn sendWriteFor(self: *Fs, req: u32, path: []const u8, off: u64, data: []const u8, flags: WriteFlags, timeout_ms: i64) Error!void {
+    fn sendWriteFor(self: *Fs, req: u32, path_: []const u8, off: u64, data: []const u8, flags: WriteFlags, timeout_ms: i64) Error!void {
+        const bytes: ?[]u8 = if (self.text_names and rawname.isMarked(path_)) try rawname.toBytes(self.allocator, path_) else null;
+        defer if (bytes) |b| self.allocator.free(b);
+        const path = bytes orelse path_;
         var payload: std.ArrayList(u8) = .empty;
         defer payload.deinit(self.allocator);
         var hdr: [15]u8 = undefined;

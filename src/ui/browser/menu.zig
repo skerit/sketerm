@@ -3,6 +3,7 @@
 //! the module that owns the behavior.
 
 const std = @import("std");
+const rawname = @import("../../util/rawname.zig");
 const useractions = @import("../../filebrowser/useractions.zig");
 const c = @import("../../c.zig").c;
 const clipboard = @import("../clipboard.zig");
@@ -1142,9 +1143,7 @@ pub fn onMenuWebBrowser(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
         });
         return;
     };
-    const pz = self.allocator.dupeSentinel(u8, copied, 0) catch return;
-    defer self.allocator.free(pz);
-    const uri = c.g_filename_to_uri(pz.ptr, null, null) orelse return;
+    const uri = @import("open.zig").filenameUri(copied) orelse return;
     defer c.g_free(uri);
     face.navigate(std.mem.span(@as([*:0]const u8, @ptrCast(uri))));
 }
@@ -1527,14 +1526,14 @@ pub fn onActionActivated(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
         if (self.on_host_exec) |cb| {
             if (self.hooks_ctx) |hctx| {
                 var z: [4096:0]u8 = undefined;
-                const cl = std.fmt.bufPrintSentinel(&z, "{s}", .{actx.cmdline}, 0) catch return;
+                const cl = rawname.bytesZ(&z, actx.cmdline) orelse return;
                 cb(hctx, actx.host orelse "", cl);
                 self.setStatus("action started (app session)");
             }
         }
     } else {
         var z: [4096:0]u8 = undefined;
-        const cl = std.fmt.bufPrintSentinel(&z, "{s}", .{actx.cmdline}, 0) catch return;
+        const cl = rawname.bytesZ(&z, actx.cmdline) orelse return;
         _ = c.g_spawn_command_line_async(cl.ptr, null);
         self.setStatus("action started");
     }

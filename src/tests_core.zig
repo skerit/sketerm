@@ -467,6 +467,7 @@ comptime {
     _ = @import("ipc/peeraddr.zig");
     _ = @import("util/headers.zig");
     _ = @import("util/percent.zig");
+    _ = @import("util/rawname.zig");
     _ = @import("util/autofill.zig");
     _ = @import("util/suggest.zig");
     _ = @import("util/platform.zig");

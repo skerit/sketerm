@@ -1433,6 +1433,7 @@ fn jobStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime tag: [
     const pout = collectJob(&fs, pjob, 20_000);
     if (!pout.is("canceled")) fail("blocked job not canceled");
     resumeByPathStage(allocator, &fs, sock_path, dir);
+    if (@import("builtin").os.tag == .linux) rawNamesInWindow(allocator, sock_path, dir);
 
     // ── tree copy + delete_tree ────────────────────────────────
     const tsrc = (std.fmt.bufPrint(&pb[6], "{s}/tree", .{dir}) catch unreachable);
@@ -3138,6 +3139,68 @@ fn writeScript(path: [:0]const u8, body: []const u8) void {
     if (c.fwrite(body.ptr, 1, body.len, f) != body.len) fail("write fake-ssh body");
     _ = c.fclose(f);
     if (c.chmod(path.ptr, 0o755) != 0) fail("chmod fake-ssh");
+}
+
+/// The same names in a window, which shows them as text (`util/rawname.zig`):
+/// what it does with one reaches that file, not one that looks like it.
+fn rawNamesInWindow(allocator: std.mem.Allocator, sock_path: []const u8, dir: []const u8) void {
+    const rawname = @import("util/rawname.zig");
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = std.fmt.allocPrint(a, "{s}/window-names", .{dir}) catch fail("oom");
+    const at = struct {
+        fn at(al: std.mem.Allocator, r: []const u8, name: []const u8) []const u8 {
+            return std.fmt.allocPrint(al, "{s}/{s}", .{ r, name }) catch fail("oom");
+        }
+    }.at;
+    mkdirAt(root);
+    // Three names that look the same, and the one a careless window would mean.
+    const names = [_][]const u8{ "caf\xe9.txt", "caf\xe8.txt", "caf\u{fffd}.txt", "caf\u{fffd}\u{e0169}.txt" };
+    for (names) |name| writeFile(at(a, root, name), name);
+
+    var plain = fsdrive.Fs.connect(allocator, sock_path) catch fail("window names: connect");
+    defer plain.deinit();
+    var old = plain.openView(71, root) catch failErr("window names: plain view", plain.lastErr());
+    defer old.deinit();
+    if (old.entries.len != 2 or old.skipped_names != 2) fail("window names: a client that did not ask got names it cannot show");
+
+    var win = fsdrive.Fs.connect(allocator, sock_path) catch fail("window names: connect");
+    defer win.deinit();
+    win.text_names = true;
+    var shown = win.openView(72, root) catch failErr("window names: view", win.lastErr());
+    defer shown.deinit();
+    if (shown.entries.len != names.len or shown.skipped_names != 0) fail("window names: not every file is in the view");
+    for (names) |name| {
+        const text = rawname.toText(a, name) catch fail("oom");
+        for (shown.entries) |e| {
+            if (std.mem.eql(u8, e.name, text)) break;
+        } else fail("window names: a file has another name in the view");
+        var read: std.ArrayList(u8) = .empty;
+        defer read.deinit(allocator);
+        _ = win.read(at(a, root, text), 0, 100, &read) catch failErr("window names: read", win.lastErr());
+        if (!std.mem.eql(u8, read.items, name)) fail("window names: another file was read");
+    }
+    const first = rawname.toText(a, names[0]) catch fail("oom");
+    win.rename(at(a, root, first), at(a, root, "caf\u{e9}.txt")) catch failErr("window names: rename", win.lastErr());
+    expectText(at(a, root, "caf\u{e9}.txt"), names[0], "window names: rename");
+    if (exists(at(a, root, names[0]))) fail("window names: the renamed file is still there");
+    const second = rawname.toText(a, names[1]) catch fail("oom");
+    win.deletePath(at(a, root, second)) catch failErr("window names: delete", win.lastErr());
+    if (exists(at(a, root, names[1]))) fail("window names: the deleted file is still there");
+    for (names[2..]) |name| expectText(at(a, root, name), name, "window names: a file nobody touched");
+    // Both watch the folder: only the window hears about a name that is no text.
+    var log = DeltaLog{ .allocator = allocator };
+    defer log.deinit();
+    var plain_log = DeltaLog{ .allocator = allocator };
+    defer plain_log.deinit();
+    const third = rawname.toText(a, "n\xfc") catch fail("oom");
+    _ = win.write(at(a, root, third), 0, "new", .{ .create = true }) catch failErr("window names: write", win.lastErr());
+    if (log.expect(&win, 72, "upsert", third) == null) fail("window names: no word of a new file");
+    writeFile(at(a, root, "last"), "x");
+    if (plain_log.expect(&plain, 71, "upsert", "last") == null) fail("window names: the plain view is silent");
+    for (plain_log.recs.items) |r| if (!std.unicode.utf8ValidateSlice(r.name)) fail("window names: a plain client got a name it cannot show");
+    pathz.removeTree(root);
 }
 
 /// Names that are not UTF-8 (an old Latin-1 archive): a listing says how

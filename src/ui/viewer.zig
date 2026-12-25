@@ -351,7 +351,7 @@ pub fn connectFs(host: ?[]const u8) !fsdrive.Fs {
         defer config.deinit();
         break :blk try muxclient.Conn.connectRemote(allocator, remote, config.muxConnectOptions());
     } else try muxclient.Conn.connectLocalAutostart(allocator);
-    return fsdrive.Fs.initConn(allocator, conn);
+    return fsdrive.Fs.initWindow(allocator, conn);
 }
 
 /// Read a whole file in MAX_READ chunks. No stat probe first: the first

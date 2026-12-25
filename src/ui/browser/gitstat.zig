@@ -7,6 +7,7 @@
 //! rollup and display decisions live in `filebrowser/gitstatus.zig`.
 
 const std = @import("std");
+const rawname = @import("../../util/rawname.zig");
 const c = @import("../../c.zig").c;
 const wire = @import("../../mux/wire.zig");
 const clock = @import("../../util/clock.zig");
@@ -198,9 +199,7 @@ pub fn feedGit(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, payload
     switch (ftype) {
         .fs_reply => {
             if (self.git_rreq == 0) return false;
-            const rep = std.json.parseFromSliceLeaky(WireReply, arena.allocator(), payload, .{
-                .ignore_unknown_fields = true,
-            }) catch return false;
+            const rep = rawname.read(WireReply, arena.allocator(), payload) catch return false;
             if (rep.req != self.git_rreq) return false;
             self.git_rreq = 0;
             if (rep.ok and rep.job != 0) {
@@ -212,9 +211,7 @@ pub fn feedGit(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, payload
         },
         .fs_job => {
             if (self.git_rjob == 0) return false;
-            const ev = std.json.parseFromSliceLeaky(WireJobEv, arena.allocator(), payload, .{
-                .ignore_unknown_fields = true,
-            }) catch return false;
+            const ev = rawname.read(WireJobEv, arena.allocator(), payload) catch return false;
             if (ev.job != self.git_rjob) return false;
             if (std.mem.eql(u8, ev.ev, "match")) {
                 if (ev.path.len == 0) return true;

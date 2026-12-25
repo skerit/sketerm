@@ -205,7 +205,7 @@ const FsOps = struct {
             defer config.deinit();
             break :blk try muxclient.Conn.connectRemote(allocator, remote, config.muxConnectOptions());
         } else try muxclient.Conn.connectLocalAutostart(allocator);
-        return fsdrive.Fs.initConn(allocator, conn);
+        return fsdrive.Fs.initWindow(allocator, conn);
     }
 
     fn usable(fs: *fsdrive.Fs) bool {
@@ -263,7 +263,7 @@ pub fn takeConn(fs: *fsdrive.Fs) muxclient.Conn {
 /// Give a connection taken with `takeConn` (or dialed with the C
 /// allocator) back to the pool for the next user on `host`.
 pub fn returnConn(host: ?[]const u8, conn: muxclient.Conn) void {
-    var lease: FsPool.Lease = .{ .conn = fsdrive.Fs.initConn(std.heap.c_allocator, conn), .reused = false };
+    var lease: FsPool.Lease = .{ .conn = fsdrive.Fs.initWindow(std.heap.c_allocator, conn), .reused = false };
     pool.release(host, &lease);
 }
 

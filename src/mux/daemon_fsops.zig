@@ -145,8 +145,9 @@ pub const FsOpReq = struct {
     /// Comma-separated extended-attribute names to include with
     /// every entry (listings, stat and deltas).
     attrs: []const u8 = "",
-    /// list: also entries whose name is not UTF-8, for a client that
-    /// copies the directory. Without it the reply counts them.
+    /// list, open_view: also entries whose name is not UTF-8, for a client
+    /// that copies the directory or has a way to show them. Without it the
+    /// reply counts them, and a view's deltas leave them out.
     raw_names: bool = false,
     /// Preferred image transport codecs supported by the receiver.
     image_codecs: []const u8 = "",
@@ -817,6 +818,7 @@ pub fn fsOpenView(self: *Daemon, cl: *Client, r: FsOpReq) void {
         .path = path_owned,
         .wd = wd,
         .attrs = attrs_owned,
+        .raw_names = r.raw_names,
     };
     self.fs_views.append(self.allocator, view) catch {
         view.deinit();
@@ -824,7 +826,7 @@ pub fn fsOpenView(self: *Daemon, cl: *Client, r: FsOpReq) void {
     };
     // Listing failure (dir vanished between checks) → the open as
     // a whole failed; the view must not linger daemon-side.
-    if (!fsStartListing(self, cl, r.req, canon, r.attrs, .utf8, view))
+    if (!fsStartListing(self, cl, r.req, canon, r.attrs, if (r.raw_names) .any else .utf8, view))
         dropFsViewAt(self, self.fs_views.items.len - 1);
 }
 
@@ -1685,7 +1687,7 @@ pub fn fsWatchReadable(self: *Daemon) void {
                     pv.gone = true;
                     continue;
                 }
-                if (ev.name.len == 0) continue;
+                if (ev.name.len == 0 or !v.shows(ev.name)) continue;
                 // Last state wins: drop any earlier change for this
                 // name, then append the current verdict.
                 var i: usize = 0;

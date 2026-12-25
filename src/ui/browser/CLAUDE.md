@@ -42,6 +42,11 @@ Gotchas that bite:
 - `renderPlaces` destroys and rebuilds EVERY sidebar row on any change. A row/menu handler must copy its ctx string to a stack buffer BEFORE calling anything that re-renders (savePlaces/navigate/toggle) — the ctx dies mid-handler otherwise. Same pattern throughout `places.zig`.
 - Context menus are `classicmenu.zig` (hand-built popover rows, NOT GMenuModel — model menus can't do per-item icons). Submenus only off the TOP menu (depth limit); per-item heap ctxs register with `root.own(cb, ctx)`; the popover pops down BEFORE the handler runs. `itemIconEnabled` builds a row insensitive rather than hiding it.
 - The per-TAB menu is NOT the browser's own: `ui/tabhost.zig` owns the close/duplicate/new-window rows for both inner-tab consumers and asks `tabs.tabMenuSpec()`'s predicates at popup time. Add a browser-only row in `tabs.menuExtra`, never a second gesture on the label box.
+- **A file name is text in every window and bytes on the wire** (`util/rawname.zig`). A name that is no UTF-8
+  has a wrong byte written as U+FFFD plus an invisible selector that names it. Replies come in through
+  `rawname.read`/`readOwned` (never `std.json.parseFromSlice` on one), fs_op requests leave through
+  `conn.sendOp`/`sendOpResult` or an `Fs` of `initWindow`; a path handed to anything else on this machine (a
+  URI, an argv, a GTK file) goes through `rawname.toBytes` first.
 - `classicmenu` short menus disable vertical scrollbar negotiation after measuring; an unused `GTK_POLICY_AUTOMATIC` scrollbar changes height during popup realization under desktop themes. Longer menus keep automatic scrolling.
 - **Every verb of the pane is a command** in `filebrowser/commands.zig` (name, explanation, icon, keys);
   `commands.zig` here runs it and says whether it can act. The menu bar (each command in exactly one menu,

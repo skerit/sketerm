@@ -24,6 +24,7 @@
 //! the callback, cancelled or not, and the job frees itself there.
 
 const std = @import("std");
+const rawname = @import("../util/rawname.zig");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
 
@@ -221,7 +222,13 @@ fn onInfo(source: ?*c.GObject, result: ?*c.GAsyncResult, user: ?*anyopaque) call
     if (err) |e| c.g_error_free(e);
     if (!job.live()) return job.destroy();
     const i = job.plan.cursor;
-    if (job.plan.record(kind)) job.owner.on_file(job.owner.ctx.?, job.paths[i], job.plan.opened - 1);
+    if (job.plan.record(kind)) {
+        // From here on the name is shown and stored.
+        if (rawname.toTextZ(job.owner.allocator, job.paths[i])) |text| {
+            defer job.owner.allocator.free(text);
+            job.owner.on_file(job.owner.ctx.?, text, job.plan.opened - 1);
+        } else |_| {}
+    }
     queryNext(job);
 }
 

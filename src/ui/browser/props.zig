@@ -3,6 +3,7 @@
 //! info) that fill its fields from daemon jobs.
 
 const std = @import("std");
+const rawname = @import("../../util/rawname.zig");
 const c = @import("../../c.zig").c;
 const wire = @import("../../mux/wire.zig");
 const colkeys = @import("../../filebrowser/colkeys.zig");
@@ -124,10 +125,7 @@ pub fn feedProbes(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, payl
             return false;
         },
         .fs_job => {
-            const ev = std.json.parseFromSliceLeaky(WireJobEv, arena.allocator(), payload, .{
-                .ignore_unknown_fields = true,
-                .allocate = .alloc_always,
-            }) catch return false;
+            const ev = rawname.readOwned(WireJobEv, arena.allocator(), payload) catch return false;
             for (self.probes.items, 0..) |*probe, i| {
                 if (probe.hc != hc or probe.job == 0 or probe.job != ev.job) continue;
                 const done = std.mem.eql(u8, ev.ev, "done");
@@ -1285,9 +1283,7 @@ pub fn feedSnapRequest(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType,
     if (sr.hc != hc) return false;
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
-    const rep = std.json.parseFromSliceLeaky(WireReply, arena.allocator(), payload, .{
-        .ignore_unknown_fields = true,
-    }) catch return false;
+    const rep = rawname.read(WireReply, arena.allocator(), payload) catch return false;
     if (rep.req == 0 or rep.req != sr.req) return false;
 
     switch (sr.phase) {

@@ -4,6 +4,7 @@
 //! receiver and are aliased back into Window.
 
 const std = @import("std");
+const rawname = @import("../util/rawname.zig");
 const c = @import("../c.zig").c;
 const cast = @import("../util/cast.zig");
 const winmod = @import("window.zig");
@@ -509,7 +510,8 @@ fn browserTransferNotify(ctx: *anyopaque, text: []const u8) void {
 fn browserHostTermCb(ctx: *anyopaque, host: []const u8, path: []const u8) void {
     const self: *Window = @ptrCast(@alignCast(ctx));
     const h: ?[]const u8 = if (host.len > 0) host else null;
-    self.newDurableSessionAt(h, path) catch |err|
+    var buf: [4096]u8 = undefined;
+    self.newDurableSessionAt(h, rawname.bytesZ(&buf, path) orelse return) catch |err|
         logActionError("browser terminal-here", err);
 }
 
@@ -540,7 +542,8 @@ const host_open_sh =
 fn browserHostOpenCb(ctx: *anyopaque, host: []const u8, path: []const u8) void {
     const self: *Window = @ptrCast(@alignCast(ctx));
     const h: ?[]const u8 = if (host.len > 0) host else null;
-    const argv = [_][]const u8{ "/bin/sh", "-c", host_open_sh, "sketerm-open", path };
+    var buf: [4096]u8 = undefined;
+    const argv = [_][]const u8{ "/bin/sh", "-c", host_open_sh, "sketerm-open", rawname.bytesZ(&buf, path) orelse return };
     self.launchRemoteAppSession(h, &argv, false) catch |err|
         logActionError("browser open-on-host", err);
 }

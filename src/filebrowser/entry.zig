@@ -4,6 +4,7 @@
 //! widgets.
 
 const std = @import("std");
+const rawname = @import("../util/rawname.zig");
 const c = @import("../c.zig").c;
 const paths = @import("paths.zig");
 const percent = @import("../util/percent.zig");
@@ -120,8 +121,16 @@ pub fn normalizeArg(buf: []u8, arg: []const u8) []const u8 {
     return paths.formatSpec(buf, authority, path);
 }
 
-/// Allocate the normalized command-line resource without truncating long URIs.
+/// Allocate the normalized command-line resource without truncating long
+/// URIs. A name that is no text comes back in the form windows use.
 pub fn normalizeArgAlloc(allocator: std.mem.Allocator, arg: []const u8) ![]u8 {
+    const spec = try rawSpecOf(allocator, arg);
+    if (rawname.isText(spec)) return spec;
+    defer allocator.free(spec);
+    return rawname.toText(allocator, spec);
+}
+
+fn rawSpecOf(allocator: std.mem.Allocator, arg: []const u8) ![]u8 {
     const scheme = "file://";
     if (!std.ascii.startsWithIgnoreCase(arg, scheme)) return allocator.dupe(u8, arg);
     const rest = arg[scheme.len..];
@@ -182,9 +191,12 @@ pub fn startLocation(buf: []u8, arg: []const u8) []const u8 {
     var dir_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
     const normalized = normalizeArg(&uri_buf, arg);
     const resolved = parentIfFile(&dir_buf, normalized);
-    if (resolved.len > buf.len) return arg;
-    @memcpy(buf[0..resolved.len], resolved);
-    return buf[0..resolved.len];
+    var text_buf: [4 * paths.SPEC_BUF_LEN]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&text_buf);
+    const text = if (rawname.isText(resolved)) resolved else rawname.toText(fixed.allocator(), resolved) catch return arg;
+    if (text.len > buf.len) return arg;
+    @memcpy(buf[0..text.len], text);
+    return buf[0..text.len];
 }
 
 test "files entry: no files token" {

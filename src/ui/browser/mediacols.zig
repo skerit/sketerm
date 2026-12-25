@@ -19,6 +19,7 @@
 //! sources share.
 
 const std = @import("std");
+const rawname = @import("../../util/rawname.zig");
 const c = @import("../../c.zig").c;
 const colkeys = @import("../../filebrowser/colkeys.zig");
 const fsdrive = @import("../../ipc/fsdrive.zig");
@@ -586,10 +587,7 @@ pub fn feed(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, payload: [
     switch (ftype) {
         .fs_reply => {
             if (st.req == 0) return false;
-            const rep = std.json.parseFromSliceLeaky(WireReply, arena.allocator(), payload, .{
-                .ignore_unknown_fields = true,
-                .allocate = .alloc_always,
-            }) catch return false;
+            const rep = rawname.readOwned(WireReply, arena.allocator(), payload) catch return false;
             if (rep.req != st.req) return false;
             if (!rep.ok or rep.job == 0) {
                 // A refused request is not evidence about the files;
@@ -608,10 +606,7 @@ pub fn feed(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, payload: [
         },
         .fs_job => {
             if (st.job == 0) return false;
-            const ev = std.json.parseFromSliceLeaky(WireJobEv, arena.allocator(), payload, .{
-                .ignore_unknown_fields = true,
-                .allocate = .alloc_always,
-            }) catch return false;
+            const ev = rawname.readOwned(WireJobEv, arena.allocator(), payload) catch return false;
             if (ev.job != st.job) return false;
             if (std.mem.eql(u8, ev.ev, "match")) {
                 store(self, ev);

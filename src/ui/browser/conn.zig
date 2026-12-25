@@ -8,6 +8,7 @@
 //! the reply/delta dispatch into the rest of the view.
 
 const std = @import("std");
+const rawname = @import("../../util/rawname.zig");
 const c = @import("../../c.zig").c;
 const colkeys = @import("../../filebrowser/colkeys.zig");
 const colview = @import("colview.zig");
@@ -695,6 +696,13 @@ fn needsMutationFallback(op: []const u8) bool {
     return false;
 }
 
+/// One request to the file service. A name that is no text leaves here as the bytes it is (`rawname`).
+fn queueFs(self: *BrowserView, hc: *HostConn, args: anytype) !void {
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    try hc.io().queueJson(.fs_op, try rawname.bytesIn(arena.allocator(), args));
+}
+
 pub fn sendOpResult(self: *BrowserView, hc: *HostConn, args: anytype) SendResult {
     if (hc.state != .ready) {
         self.setStatusFmt("not connected to {s}", .{hc.label()});
@@ -705,7 +713,7 @@ pub fn sendOpResult(self: *BrowserView, hc: *HostConn, args: anytype) SendResult
         self.setStatus("could not track filesystem request");
         return .setup;
     };
-    hc.io().queueJson(.fs_op, args) catch |err| {
+    queueFs(self, hc, args) catch |err| {
         if (err == error.WriteFailed) {
             self.setStatus("daemon connection lost");
             return .transport;
@@ -831,6 +839,7 @@ pub fn sendListingOp(self: *BrowserView, p: *Pending) void {
             .path = p.dir.path,
             .view = p.dir.view_id,
             .attrs = attrs,
+            .raw_names = true,
         }),
         .list => self.sendOp(p.hc, .{
             .req = p.req,
@@ -838,6 +847,7 @@ pub fn sendListingOp(self: *BrowserView, p: *Pending) void {
             .path = p.dir.path,
             .view = p.dir.view_id,
             .attrs = attrs,
+            .raw_names = true,
         }),
     }
     // Free space rides every root listing: navigation, reload and
@@ -1243,9 +1253,7 @@ pub fn onFdReadable(fd: c_int, cond: c.GIOCondition, user: ?*anyopaque) callconv
 pub fn onReply(self: *BrowserView, hc: *HostConn, payload: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
-    const rep = std.json.parseFromSliceLeaky(WireReply, arena.allocator(), payload, .{
-        .ignore_unknown_fields = true,
-    }) catch return false;
+    const rep = rawname.read(WireReply, arena.allocator(), payload) catch return false;
     return dispatchReply(self, hc, rep) catch {
         mutationFailed(self, "operation failed", rep.@"error");
         return false;
@@ -1802,9 +1810,7 @@ pub fn cancelPendingDir(self: *BrowserView, dir: *Dir) void {
 pub fn onDelta(self: *BrowserView, hc: *HostConn, payload: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
-    const d = std.json.parseFromSliceLeaky(WireDelta, arena.allocator(), payload, .{
-        .ignore_unknown_fields = true,
-    }) catch return false;
+    const d = rawname.read(WireDelta, arena.allocator(), payload) catch return false;
     for (self.tabs.items) |tab| {
         if (tab.hc != hc) continue;
         const dir = tab.dirByView(d.view) orelse continue;

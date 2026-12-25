@@ -3,6 +3,7 @@
 //! undo/redo stacks, tags, and archive browsing.
 
 const std = @import("std");
+const rawname = @import("../../util/rawname.zig");
 const c = @import("../../c.zig").c;
 const unsetEnv = @import("../../util/env.zig").unset;
 const platform = @import("../../util/platform.zig");
@@ -2506,9 +2507,7 @@ pub fn feedRestore(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, pay
         .fs_reply => {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            const rep = std.json.parseFromSliceLeaky(WireReply, arena.allocator(), payload, .{
-                .ignore_unknown_fields = true,
-            }) catch return false;
+            const rep = rawname.read(WireReply, arena.allocator(), payload) catch return false;
             if (rep.req != rr.req) return false;
             defer {
                 rr.destroy(self.allocator);

@@ -26,6 +26,7 @@
 //! exactly "run this there, then read what it made".
 
 const std = @import("std");
+const rawname = @import("../../util/rawname.zig");
 const c = @import("../../c.zig").c;
 const atomicwrite = @import("../../util/atomicwrite.zig");
 const clock = @import("../../util/clock.zig");
@@ -557,15 +558,18 @@ pub fn thumbProcess(tc: *ThumbCtx, req: *ThumbReq) void {
     var decoded_width: u32 = 0;
     var decoded_height: u32 = 0;
 
+    // The cache is every program's, keyed by the name as the disk has it.
+    var path_buf: [4300]u8 = undefined;
+    const path = rawname.bytesZ(&path_buf, req.path) orelse return;
     var ubuf: [4096 * 3 + 8]u8 = undefined;
-    const uri = thumbs_mod.fileUri(req.path, &ubuf) orelse return;
+    const uri = thumbs_mod.fileUri(path, &ubuf) orelse return;
     var mstr: [24:0]u8 = undefined;
     const msec = std.fmt.bufPrintSentinel(&mstr, "{d}", .{@divTrunc(req.mtime_ms, 1000)}, 0) catch return;
 
     if (req.data == null) {
         // LOCAL: cached thumbnail first (validated by MTime).
         var tp_buf: [4300:0]u8 = undefined;
-        const tp = thumbs_mod.thumbPath(tc.cache_dir, req.path, tp_buf[0 .. tp_buf.len - 1]) orelse return;
+        const tp = thumbs_mod.thumbPath(tc.cache_dir, path, tp_buf[0 .. tp_buf.len - 1]) orelse return;
         tp_buf[tp.len] = 0;
         if (c.gdk_pixbuf_new_from_file(&tp_buf, null)) |cached| {
             const mt = c.gdk_pixbuf_get_option(cached, "tEXt::Thumb::MTime");
@@ -578,7 +582,7 @@ pub fn thumbProcess(tc: *ThumbCtx, req: *ThumbReq) void {
         }
         if (pixbuf == null) {
             var pz: [4300:0]u8 = undefined;
-            const pp = std.fmt.bufPrintSentinel(&pz, "{s}", .{req.path}, 0) catch return;
+            const pp = std.fmt.bufPrintSentinel(&pz, "{s}", .{path}, 0) catch return;
             pixbuf = c.gdk_pixbuf_new_from_file_at_size(pp.ptr, 128, 128, null);
             if (pixbuf != null) saveLocalThumbRecoverable(tc, pixbuf.?, &tp_buf, tp.len, uri, msec);
         }
@@ -1229,9 +1233,7 @@ pub fn feedRemoteThumb(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType,
         .fs_reply => {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            const rep = std.json.parseFromSliceLeaky(WireReply, arena.allocator(), payload, .{
-                .ignore_unknown_fields = true,
-            }) catch return false;
+            const rep = rawname.read(WireReply, arena.allocator(), payload) catch return false;
             const rt = thumbByReq(self, hc, rep.req) orelse return false;
             rt.touch();
             switch (rt.phase) {
@@ -1289,7 +1291,7 @@ pub fn feedRemoteThumb(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType,
         .fs_job => {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            const ev = std.json.parseFromSliceLeaky(WireJobEv, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return false;
+            const ev = rawname.read(WireJobEv, arena.allocator(), payload) catch return false;
             const rt = thumbByJob(self, hc, ev.job) orelse return false;
             rt.touch();
             if (std.mem.eql(u8, ev.ev, "done") and ev.path.len > 0) {
@@ -2416,9 +2418,7 @@ fn feedReadSlot(
         .fs_reply => {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            const rep = std.json.parseFromSliceLeaky(WireReply, arena.allocator(), payload, .{
-                .ignore_unknown_fields = true,
-            }) catch return false;
+            const rep = rawname.read(WireReply, arena.allocator(), payload) catch return false;
             if (rep.req != pr.req) return false;
             switch (pr.phase) {
                 .job_start => {
@@ -2490,9 +2490,7 @@ fn feedReadSlot(
             if (pr.phase != .job_wait) return false;
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            const ev = std.json.parseFromSliceLeaky(WireJobEv, arena.allocator(), payload, .{
-                .ignore_unknown_fields = true,
-            }) catch return false;
+            const ev = rawname.read(WireJobEv, arena.allocator(), payload) catch return false;
             if (ev.job != pr.job) return false;
             if (std.mem.eql(u8, ev.ev, "match")) {
                 // A host previewer names its scratch file; the wrapper

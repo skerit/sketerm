@@ -3,6 +3,7 @@
 //! the host that owns both files, so only its text crosses the wire.
 
 const std = @import("std");
+const rawname = @import("../../util/rawname.zig");
 const c = @import("../../c.zig").c;
 const wire = @import("../../mux/wire.zig");
 
@@ -62,9 +63,7 @@ pub fn feedDiff(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, payloa
     switch (ftype) {
         .fs_reply => {
             if (st.req == 0) return false;
-            const rep = std.json.parseFromSliceLeaky(WireReply, arena.allocator(), payload, .{
-                .ignore_unknown_fields = true,
-            }) catch return false;
+            const rep = rawname.read(WireReply, arena.allocator(), payload) catch return false;
             if (rep.req != st.req) return false;
             st.req = 0;
             if (rep.ok and rep.job != 0) {
@@ -77,9 +76,7 @@ pub fn feedDiff(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, payloa
         },
         .fs_job => {
             if (st.job == 0) return false;
-            const ev = std.json.parseFromSliceLeaky(WireJobEv, arena.allocator(), payload, .{
-                .ignore_unknown_fields = true,
-            }) catch return false;
+            const ev = rawname.read(WireJobEv, arena.allocator(), payload) catch return false;
             if (ev.job != st.job) return false;
             if (std.mem.eql(u8, ev.ev, "line")) {
                 if (st.buf.items.len < 512 * 1024) {

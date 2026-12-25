@@ -29,6 +29,7 @@
 //! chat clients upload asynchronously after the drop or paste.
 
 const std = @import("std");
+const rawname = @import("../../util/rawname.zig");
 const c = @import("../../c.zig").c;
 const dragout = @import("../../filebrowser/dragout.zig");
 const file_transfers = @import("../file_transfers.zig");
@@ -276,7 +277,7 @@ pub fn newProvider(allocator: std.mem.Allocator, sources: []const Source, origin
                 return null;
             };
         } else {
-            item.local = allocator.dupeSentinel(u8, src.path, 0) catch {
+            item.local = rawname.toBytesZ(allocator, src.path) catch {
                 state.deinit();
                 return null;
             };

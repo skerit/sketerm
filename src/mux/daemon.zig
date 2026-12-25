@@ -2815,7 +2815,14 @@ pub const FsView = struct {
     /// Comma-separated extended-attribute names this view asked for;
     /// deltas must carry the same attributes as the initial listing.
     attrs: []u8 = &.{},
+    /// The client can show a name that is not UTF-8, so it gets them all.
+    raw_names: bool = false,
     boundary: fs_boundary.Server = .{},
+
+    /// Whether the client is told about an entry called `name`.
+    pub fn shows(self: *const FsView, name: []const u8) bool {
+        return self.raw_names or std.unicode.utf8ValidateSlice(name);
+    }
 
     pub fn deinit(self: *FsView) void {
         self.boundary.deinit(self.allocator);

@@ -4,6 +4,7 @@
 //! upload a remotely-sourced file again after an editor writes it.
 
 const std = @import("std");
+const rawname = @import("../../util/rawname.zig");
 const c = @import("../../c.zig").c;
 
 const BTab = @import("types.zig").BTab;
@@ -405,7 +406,7 @@ pub fn launchCastPlayer(self: *BrowserView, spec: []const u8) void {
         break :blk candidate.ptr;
     };
     var spec_buf: [paths.SPEC_BUF_LEN:0]u8 = undefined;
-    const spec_z = std.fmt.bufPrintSentinel(&spec_buf, "{s}", .{spec}, 0) catch return;
+    const spec_z = rawname.bytesZ(&spec_buf, spec) orelse return;
     var argv: [4]?[*:0]u8 = .{
         @constCast(binary),
         @constCast(@as([*:0]const u8, "play")),
@@ -603,7 +604,7 @@ pub fn appInfoById(appid: []const u8) ?*c.GAppInfo {
 
 pub fn filenameUri(path: []const u8) ?[*c]c.gchar {
     var path_buf: [4096:0]u8 = undefined;
-    const path_z = std.fmt.bufPrintSentinel(&path_buf, "{s}", .{path}, 0) catch return null;
+    const path_z = rawname.bytesZ(&path_buf, path) orelse return null;
     const uri = c.g_filename_to_uri(path_z.ptr, null, null);
     return if (uri == null) null else uri;
 }

@@ -8,6 +8,7 @@
 //! panel that displays all of this lives in jobpanel.zig.
 
 const std = @import("std");
+const rawname = @import("../../util/rawname.zig");
 const c = @import("../../c.zig").c;
 const wire = @import("../../mux/wire.zig");
 const file_transfers = @import("../file_transfers.zig");
@@ -1827,9 +1828,7 @@ fn selectJobDestination(self: *BrowserView, row: *JobRow) void {
 pub fn onJobEvent(self: *BrowserView, hc: *HostConn, payload: []const u8) void {
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
-    const e = std.json.parseFromSliceLeaky(WireJobEv, arena.allocator(), payload, .{
-        .ignore_unknown_fields = true,
-    }) catch return;
+    const e = rawname.read(WireJobEv, arena.allocator(), payload) catch return;
     if (self.compare) |cmp| {
         if (cmp.consumeJobEvent(hc, e)) return;
         if (cmp.consumeHashEvent(hc, e)) return;
