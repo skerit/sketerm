@@ -35,9 +35,32 @@ fn deletionStamp(buf: *[32]u8) []const u8 {
     var now: c.time_t = c.time(null);
     var tm: c.struct_tm = undefined;
     _ = c.localtime_r(&now, &tm);
-    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}", .{
-        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
-    }) catch "1970-01-01T00:00:00";
+    return stampText(buf, &tm);
+}
+
+/// The trash specification's `YYYY-MM-DDThh:mm:ss`. The fields are signed, and std prints a
+/// signed number that has a width with a plus: `+2026-+12-+25T...`, which nobody reads as a date.
+fn stampText(buf: *[32]u8, tm: *const c.struct_tm) []const u8 {
+    var n: [6]u32 = undefined;
+    for (&n, [_]c_int{ tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec }) |*to, from| to.* = @intCast(from);
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}", .{ n[0], n[1], n[2], n[3], n[4], n[5] }) catch "1970-01-01T00:00:00";
+}
+
+test "the deletion date is written as the trash specification says" {
+    const t = std.testing;
+    var tm: c.struct_tm = std.mem.zeroes(c.struct_tm);
+    tm.tm_year = 126;
+    tm.tm_mon = 11;
+    tm.tm_mday = 5;
+    tm.tm_hour = 9;
+    tm.tm_min = 7;
+    var buf: [32]u8 = undefined;
+    try t.expectEqualStrings("2026-12-05T09:07:00", stampText(&buf, &tm));
+    const now = deletionStamp(&buf);
+    try t.expectEqual(@as(usize, 19), now.len);
+    for (now, "dddd-dd-ddTdd:dd:dd") |got, want| {
+        if (want == 'd') try t.expect(std.ascii.isDigit(got)) else try t.expectEqual(want, got);
+    }
 }
 
 pub fn runTrash(job: *const Job) u8 {

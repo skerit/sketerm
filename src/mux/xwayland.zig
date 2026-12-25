@@ -327,7 +327,7 @@ fn createDisplayLock(lock_z: [*:0]const u8) !?c_int {
     }
     if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) return error.LockFailed;
     var pid_text: [16]u8 = undefined;
-    const text = std.fmt.bufPrint(&pid_text, "{d: >10}\n", .{c.getpid()}) catch return error.LockFailed;
+    const text = lockText(&pid_text, @intCast(c.getpid()));
     if (!writeAll(fd, text) or c.fchmod(fd, 0o444) != 0) return error.LockFailed;
     const linked = c.link(temp.ptr, lock_z);
     if (linked != 0) {
@@ -336,6 +336,16 @@ fn createDisplayLock(lock_z: [*:0]const u8) !?c_int {
     }
     published = true;
     return fd;
+}
+
+/// What every X server puts in its lock file, `%10d\n`. A signed number would get a plus.
+fn lockText(buf: *[16]u8, pid: u32) []const u8 {
+    return std.fmt.bufPrint(buf, "{d: >10}\n", .{pid}) catch unreachable;
+}
+
+test "the display lock holds the pid as X servers write it" {
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("    123456\n", lockText(&buf, 123456));
 }
 
 fn socketAccepts(path: []const u8) bool {
