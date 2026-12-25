@@ -219,7 +219,7 @@ fn type_(pane: *Pane, line: []const u8) void {
     defer gpa.free(shown);
     if (endsWithLine(shown, line)) return;
     // Unprotected, the first line of several would run.
-    if (std.mem.indexOfScalar(u8, line, '\n') != null and !term.screen.bracketed_paste) return;
+    if (std.mem.indexOfScalar(u8, line, '\n') != null and !term.screen.bracketsPaste()) return;
     clipboard.pasteText(term, line);
 }
 

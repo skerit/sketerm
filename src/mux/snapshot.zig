@@ -126,6 +126,7 @@ const field_policy = [_]struct { name: []const u8, class: FieldClass }{
     .{ .name = "bracketed_paste", .class = .carried },
     // Config policy and per-process role flags: the daemon's answer is
     // not the viewer's answer.
+    .{ .name = "allow_bracketed_paste", .class = .transient },
     .{ .name = "allow_clipboard_read", .class = .transient },
     .{ .name = "mode_2031", .class = .carried },
     .{ .name = "in_band_resize", .class = .carried },
@@ -1106,6 +1107,7 @@ pub fn keepViewerSettings(fresh: *Screen, viewer: *const Screen) void {
     fresh.cell_pixel_w = viewer.cell_pixel_w;
     fresh.cell_pixel_h = viewer.cell_pixel_h;
     fresh.mute_responses = viewer.mute_responses;
+    fresh.allow_bracketed_paste = viewer.allow_bracketed_paste;
     fresh.allow_clipboard_read = viewer.allow_clipboard_read;
     fresh.color_scheme_dark = viewer.color_scheme_dark;
     fresh.scroll_on_output = viewer.scroll_on_output;

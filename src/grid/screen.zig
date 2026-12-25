@@ -206,6 +206,9 @@ pub const Screen = struct {
     insert_mode: bool = false,
     /// DECSET 2004 — bracketed paste.
     bracketed_paste: bool = false,
+    /// Config `bracketed_paste`: off = pastes are never marked, whatever
+    /// the program asked for. Read both through `bracketsPaste`.
+    allow_bracketed_paste: bool = true,
     /// OSC 52 read queries allowed (config `clipboard_read = allow`).
     /// Off by default: any app on the PTY could exfiltrate the
     /// clipboard. Denied queries get an empty reply.
@@ -5147,6 +5150,10 @@ pub const Screen = struct {
     fn tab(self: *Screen) void {
         self.col = self.nextTabStop(self.col);
         self.pending_wrap = false;
+    }
+
+    pub fn bracketsPaste(self: *const Screen) bool {
+        return self.bracketed_paste and self.allow_bracketed_paste;
     }
 
     /// Take over what the config says now; what a program chose stays.

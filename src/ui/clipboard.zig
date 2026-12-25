@@ -103,7 +103,7 @@ fn onPasteRead(ctx: ?*anyopaque, text: ?[]const u8) void {
 
 /// Send pasted text to the PTY, honouring bracketed paste.
 pub fn pasteText(term: *Terminal, pasted: []const u8) void {
-    emitPaste(pasted, term.screen.bracketed_paste, term, Terminal.writeUserInput);
+    emitPaste(pasted, term.screen.bracketsPaste(), term, Terminal.writeUserInput);
 }
 
 /// Hand `sink` the bytes a paste of `pasted` sends, in order; when

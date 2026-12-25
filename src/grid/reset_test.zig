@@ -18,7 +18,8 @@ const Fields = struct { []const u8, []const u8 };
 const no_terminal_state = [_]Fields{
     .{ "memory and wiring", "pool allocator sink" },
     .{ "the window decides", "cols rows cell_pixel_w cell_pixel_h font_name" },
-    .{ "from the config", "configured scrollback_capacity scroll_on_output track_activity word_chars allow_clipboard_read" },
+    .{ "from the config", "configured scrollback_capacity scroll_on_output track_activity word_chars" },
+    .{ "the same", "allow_bracketed_paste allow_clipboard_read" },
     .{ "what this copy is for", "mute_responses defer_gui_queries retain_images" },
     .{ "the viewer's", "view_offset selection copy_cursor search_highlights search_scrolled search_active_idx" },
     .{ "the viewer's", "hints_overlay predictions_overlay cursor_blink_on color_scheme_dark" },

@@ -350,7 +350,7 @@ that framebuffer and costs nothing extra.
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `bracketed_paste` | bool | `true` | |
+| `bracketed_paste` | bool | `true` | Mark pasted text for programs that ask for it. `false` never marks it. |
 | `modify_other_keys` | int | `0` | `0` off, `1` basic, `2` full. Anything higher is a parse error. |
 | `word_chars` | string | `-_.,/?:@&=+%~` | Extra characters counted as part of a word for double-click selection, on top of alphanumerics. |
 | `smart_copy` | bool | `true` | With no selection, Ctrl+Shift+C forwards Ctrl+C instead of doing nothing. |

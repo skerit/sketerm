@@ -345,7 +345,7 @@ pub fn applyPaneConfig(self: *Window, pane: *Pane, opts: Window.PaneConfigOpts) 
     applyScrollbackCapacity(term.screen, s.scrollback);
     pane.surface.image_store.budget_bytes = @as(usize, self.config.image_memory_mb) * 1024 * 1024;
     term.screen.kitty_images.budget_bytes = @as(usize, self.config.image_memory_mb) * 1024 * 1024;
-    term.screen.bracketed_paste = self.config.bracketed_paste;
+    term.screen.allow_bracketed_paste = self.config.bracketed_paste;
     term.screen.scroll_on_output = self.config.scroll_on_output;
     // Master switch for the drain's visible-change detection; the
     // per-tab effect toggles only control what's drawn from it.
@@ -952,7 +952,7 @@ pub fn applyConfigChangeOpts(self: *Window, new_cfg: *const Config, opts: ApplyO
         p.surface.cell_pass.min_contrast = self.config.minimum_contrast;
         p.surface.text_blending = textBlendMode(self.config.text_blending);
         // Behavior.
-        screen.bracketed_paste = self.config.bracketed_paste;
+        screen.allow_bracketed_paste = self.config.bracketed_paste;
         applyScrollbackCapacity(screen, s.scrollback);
         screen.scroll_on_output = self.config.scroll_on_output;
         screen.word_chars = self.config.word_chars;

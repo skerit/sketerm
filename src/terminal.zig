@@ -4685,6 +4685,7 @@ test "a snapshot swap keeps the viewer's own screen settings" {
     mine.cell_pixel_w = 9;
     mine.cell_pixel_h = 19;
     mine.mute_responses = true;
+    mine.allow_bracketed_paste = false;
     mine.allow_clipboard_read = true;
     mine.color_scheme_dark = !mine.color_scheme_dark;
     const dark = mine.color_scheme_dark;
@@ -4699,6 +4700,8 @@ test "a snapshot swap keeps the viewer's own screen settings" {
     defer pool.deinit();
     const daemon = try Screen.init(a, &pool, 10, 3);
     defer daemon.deinit();
+    daemon.bracketed_paste = true;
+    try std.testing.expect(daemon.bracketsPaste());
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(a);
     try payload.appendSlice(a, &@as([9]u8, @splat(0)));
@@ -4711,6 +4714,8 @@ test "a snapshot swap keeps the viewer's own screen settings" {
     try std.testing.expectEqual(@as(u32, 9), now.cell_pixel_w);
     try std.testing.expectEqual(@as(u32, 19), now.cell_pixel_h);
     try std.testing.expect(now.mute_responses);
+    // The program asked for marked pastes, the config refuses them.
+    try std.testing.expect(now.bracketed_paste and !now.bracketsPaste());
     try std.testing.expect(now.allow_clipboard_read);
     try std.testing.expectEqual(dark, now.color_scheme_dark);
     try std.testing.expect(now.scroll_on_output);
