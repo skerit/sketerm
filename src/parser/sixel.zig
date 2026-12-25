@@ -475,111 +475,77 @@ fn parseParams(body: []const u8, i: *usize) []u32 {
 
 // ── tests ────────────────────────────────────────────────────────
 
-test "decode all-on single column" {
-    // Body: define color 1 as red, select it, '~' = all 6 pixels.
-    const body = "#1;2;100;0;0#1~";
-    const out = try decode(std.testing.allocator, body, .{});
-    defer std.testing.allocator.free(out.rgba);
-    try std.testing.expectEqual(@as(u32, 1), out.width);
-    try std.testing.expectEqual(@as(u32, 6), out.height);
-    try std.testing.expectEqual(@as(u8, 255), out.rgba[0]); // r
-    try std.testing.expectEqual(@as(u8, 0), out.rgba[1]); // g
-    try std.testing.expectEqual(@as(u8, 0), out.rgba[2]); // b
+/// The picture, equal rows counted: `6*RB.` is six rows of a red, a blue and a transparent pixel.
+fn expectPicture(want: []const u8, body: []const u8, p1: u32, background: ?[4]u8) !void {
+    const aspect = aspectFromP1(p1);
+    const image = try decode(std.testing.allocator, body, .{ .aspect_num = aspect[0], .aspect_den = aspect[1], .background = background });
+    defer std.testing.allocator.free(image.rgba);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const stride = image.width * 4;
+    var y: usize = 0;
+    while (y < image.height) {
+        const row = image.rgba[y * stride ..][0..stride];
+        var same: usize = 1;
+        while (y + same < image.height and std.mem.eql(u8, row, image.rgba[(y + same) * stride ..][0..stride])) same += 1;
+        if (y > 0) try out.writer.writeByte(' ');
+        try out.writer.print("{d}*", .{same});
+        for (std.mem.bytesAsSlice([4]u8, row)) |pixel| try out.writer.writeByte(switch (std.mem.readInt(u32, &pixel, .big)) {
+            0xff0000ff => 'R',
+            0x00ff00ff => 'G',
+            0x0000ffff => 'B',
+            else => if (pixel[3] == 0) '.' else '?',
+        });
+        y += same;
+    }
+    try std.testing.expectEqualStrings(want, out.written());
 }
 
-test "decode 4-wide red bar" {
-    // Define color 2 = green; select; print 4 columns of 'O' = bits 5..0?
-    // 'O' = 0x4F - 0x3F = 0x10 = 16 = bit 4 → only the 5th pixel (y=4).
-    const body = "#2;2;0;100;0#2OOOO";
-    const out = try decode(std.testing.allocator, body, .{});
-    defer std.testing.allocator.free(out.rgba);
-    try std.testing.expectEqual(@as(u32, 4), out.width);
-    try std.testing.expectEqual(@as(u32, 6), out.height);
-    // Pixel (x=0, y=4) should be green.
-    const off = (4 * 4 + 0) * 4;
-    try std.testing.expectEqual(@as(u8, 0), out.rgba[off]); // r
-    try std.testing.expectEqual(@as(u8, 255), out.rgba[off + 1]); // g
-    try std.testing.expectEqual(@as(u8, 0), out.rgba[off + 2]); // b
-}
-
-test "RLE expansion" {
-    // Define green; select; !5~ should produce 5 columns all-on green.
-    const body = "#2;2;0;100;0#2!5~";
-    const out = try decode(std.testing.allocator, body, .{});
-    defer std.testing.allocator.free(out.rgba);
-    try std.testing.expectEqual(@as(u32, 5), out.width);
-    try std.testing.expectEqual(@as(u32, 6), out.height);
-}
-
-test "oversized RLE and raster numbers saturate before dimension clamp" {
-    const rle = scanDimensions("!999999999999999999999999~");
-    try std.testing.expectEqual(MAX_DIM, rle.width);
-    try std.testing.expectEqual(@as(u32, 6), rle.height);
-    const raster = scanDimensions("\"1;1;999999999999999999999;2~");
-    try std.testing.expectEqual(MAX_DIM, raster.width);
-    try std.testing.expectEqual(@as(u32, 2), raster.height);
-}
-
-test "raster attrs honored" {
-    const body = "\"1;1;10;6#1;2;0;0;100#1~";
-    const out = try decode(std.testing.allocator, body, .{});
-    defer std.testing.allocator.free(out.rgba);
-    try std.testing.expectEqual(@as(u32, 10), out.width);
-    try std.testing.expectEqual(@as(u32, 6), out.height);
+test "decode: what is painted, repeated, stretched and filled" {
+    const red = "#1;2;100;0;0#1";
+    const green = "#2;2;0;100;0#2";
+    const blue = "#1;2;0;0;100#1";
+    const blue_background = [4]u8{ 0, 0, 255, 255 };
+    const cases = [_]struct { p1: u32 = 7, body: []const u8, background: ?[4]u8 = null, want: []const u8 }{
+        .{ .body = red ++ "~", .want = "6*R" },
+        .{ .body = green ++ "OOOO", .want = "4*.... 1*GGGG 1*...." },
+        .{ .body = green ++ "!5~", .want = "6*GGGGG" },
+        .{ .body = "\"1;1;10;6" ++ blue ++ "~", .want = "6*B........." },
+        // P1 stretches; a ratio in the raster attributes wins over it, in both directions.
+        .{ .p1 = 3, .body = red ++ "~", .want = "18*R" },
+        .{ .p1 = 2, .body = "\"1;1;1;6" ++ red ++ "~", .want = "6*R" },
+        .{ .p1 = 7, .body = "\"2;1;1;6" ++ red ++ "~", .want = "12*R" },
+        .{ .body = "\"1;2;1;6" ++ red ++ "~", .want = "6*RR" },
+        // The background fills only what the data misses.
+        .{ .body = "\"1;1;2;6" ++ red ++ "~?", .want = "6*R." },
+        .{ .body = "\"1;1;2;6" ++ red ++ "~?", .background = blue_background, .want = "6*RB" },
+        .{ .p1 = 5, .body = red ++ "~?", .background = blue_background, .want = "12*RB" },
+    };
+    for (cases) |case| try expectPicture(case.want, case.body, case.p1, case.background);
 }
 
 test "P1 macro parameter maps to the VT330 aspect table" {
-    try std.testing.expectEqual([2]u32{ 2, 1 }, aspectFromP1(0));
-    try std.testing.expectEqual([2]u32{ 2, 1 }, aspectFromP1(1));
-    try std.testing.expectEqual([2]u32{ 5, 1 }, aspectFromP1(2));
-    try std.testing.expectEqual([2]u32{ 3, 1 }, aspectFromP1(3));
-    try std.testing.expectEqual([2]u32{ 3, 1 }, aspectFromP1(4));
-    try std.testing.expectEqual([2]u32{ 2, 1 }, aspectFromP1(5));
-    try std.testing.expectEqual([2]u32{ 2, 1 }, aspectFromP1(6));
-    try std.testing.expectEqual([2]u32{ 1, 1 }, aspectFromP1(7));
-    try std.testing.expectEqual([2]u32{ 1, 1 }, aspectFromP1(8));
-    try std.testing.expectEqual([2]u32{ 1, 1 }, aspectFromP1(9));
+    const ratios = [_][2]u32{ .{ 2, 1 }, .{ 2, 1 }, .{ 5, 1 }, .{ 3, 1 }, .{ 3, 1 }, .{ 2, 1 }, .{ 2, 1 }, .{ 1, 1 }, .{ 1, 1 }, .{ 1, 1 } };
+    for (ratios, 0..) |ratio, p1| try std.testing.expectEqual(ratio, aspectFromP1(@intCast(p1)));
     // Off the end of the table: no invented ratio.
-    try std.testing.expectEqual([2]u32{ 1, 1 }, aspectFromP1(10));
-    try std.testing.expectEqual([2]u32{ 1, 1 }, aspectFromP1(65535));
+    for ([_]u32{ 10, 65535 }) |p1| try std.testing.expectEqual([2]u32{ 1, 1 }, aspectFromP1(p1));
 }
 
-test "P1 aspect ratio stretches the image vertically" {
-    // One all-on column, 1 x 6 sixel pixels, at 3:1 -> 1 x 18 device.
-    const body = "#1;2;100;0;0#1~";
-    const out = try decode(std.testing.allocator, body, .{ .aspect_num = 3, .aspect_den = 1 });
-    defer std.testing.allocator.free(out.rgba);
-    try std.testing.expectEqual(@as(u32, 1), out.width);
-    try std.testing.expectEqual(@as(u32, 18), out.height);
-    // Every replicated row carries the source pixel.
-    var y: u32 = 0;
-    while (y < 18) : (y += 1) {
-        try std.testing.expectEqual(@as(u8, 255), out.rgba[y * 4 + 0]);
-        try std.testing.expectEqual(@as(u8, 255), out.rgba[y * 4 + 3]);
+test "scanDimensions: huge numbers saturate, and a raster attribute alone cannot demand an unbounded canvas" {
+    const cases = [_]struct { []const u8, u32, u32 }{
+        .{ "\"1;1;640;480#0~", 640, 480 },
+        .{ "!999999999999999999999999~", MAX_DIM, 6 },
+        .{ "\"1;1;999999999999999999999;2~", MAX_DIM, 2 },
+    };
+    for (cases) |case| {
+        const body, const width, const height = case;
+        const size = scanDimensions(body);
+        try std.testing.expectEqual(width, size.width);
+        try std.testing.expectEqual(height, size.height);
     }
-}
-
-test "a raster attribute ratio overrides P1" {
-    // P1 = 2 asks for 5:1; the body says 1:1 and wins.
-    const body = "\"1;1;1;6#1;2;100;0;0#1~";
-    const a = aspectFromP1(2);
-    const out = try decode(std.testing.allocator, body, .{ .aspect_num = a[0], .aspect_den = a[1] });
-    defer std.testing.allocator.free(out.rgba);
-    try std.testing.expectEqual(@as(u32, 6), out.height);
-
-    // And the reverse: a 2:1 raster attribute stretches even though
-    // P1 = 7 asks for 1:1.
-    const b = aspectFromP1(7);
-    const out2 = try decode(std.testing.allocator, "\"2;1;1;6#1;2;100;0;0#1~", .{ .aspect_num = b[0], .aspect_den = b[1] });
-    defer std.testing.allocator.free(out2.rgba);
-    try std.testing.expectEqual(@as(u32, 12), out2.height);
-}
-
-test "a raster attribute wider than tall stretches horizontally" {
-    const out = try decode(std.testing.allocator, "\"1;2;1;6#1;2;100;0;0#1~", .{});
-    defer std.testing.allocator.free(out.rgba);
-    try std.testing.expectEqual(@as(u32, 2), out.width);
-    try std.testing.expectEqual(@as(u32, 6), out.height);
+    // 19 bytes asking for 400 MB, painted inside the daemon's single-threaded poll loop.
+    const huge = scanDimensions("\"5;1;10000;10000#0~");
+    try std.testing.expect(@as(u64, huge.width) * huge.height <= MAX_PIXELS);
 }
 
 test "aspect scaling stays inside MAX_DIM" {
@@ -590,53 +556,8 @@ test "aspect scaling stays inside MAX_DIM" {
     try std.testing.expectEqual(MAX_DIM, out.height);
 }
 
-test "background select fills only the pixels the data misses" {
-    // 2x6 image, left column all-on red, right column never painted.
-    const body = "\"1;1;2;6#1;2;100;0;0#1~?";
-    const out = try decode(std.testing.allocator, body, .{ .background = .{ 0, 0, 255, 255 } });
-    defer std.testing.allocator.free(out.rgba);
-    try std.testing.expectEqual(@as(u32, 2), out.width);
-    // Painted pixel keeps its own colour, not the background.
-    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, out.rgba[0..4]);
-    // Untouched neighbour took the background, opaque.
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, out.rgba[4..8]);
-}
-
-test "no background select leaves untouched pixels transparent" {
-    const body = "\"1;1;2;6#1;2;100;0;0#1~?";
-    const out = try decode(std.testing.allocator, body, .{});
-    defer std.testing.allocator.free(out.rgba);
-    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, out.rgba[0..4]);
-    try std.testing.expectEqual(@as(u8, 0), out.rgba[7]); // alpha
-}
-
-test "a raster attribute alone cannot demand an unbounded canvas" {
-    // 19 bytes of DCS body asking for 10000x10000 RGBA = 400 MB, painted
-    // and (with a non-1:1 ratio) copied into a second buffer the same
-    // size — inside the daemon's single-threaded poll loop.
-    const d = scanDimensions("\"5;1;10000;10000#0~");
-    try std.testing.expect(@as(u64, d.width) * @as(u64, d.height) <= MAX_PIXELS);
-    // Ordinary sixels are untouched by the cap.
-    const small = scanDimensions("\"1;1;640;480#0~");
-    try std.testing.expectEqual(@as(u32, 640), small.width);
-    try std.testing.expectEqual(@as(u32, 480), small.height);
-}
-
 test "aspect scaling stays inside the pixel budget" {
     const out = clampCanvas(MAX_DIM, MAX_DIM);
     try std.testing.expect(@as(u64, out[0]) * @as(u64, out[1]) <= MAX_PIXELS);
     try std.testing.expectEqual(MAX_DIM, out[0]);
-}
-
-test "background fill survives aspect scaling" {
-    const out = try decode(std.testing.allocator, "#1;2;100;0;0#1~?", .{
-        .aspect_num = 2,
-        .aspect_den = 1,
-        .background = .{ 7, 8, 9, 255 },
-    });
-    defer std.testing.allocator.free(out.rgba);
-    try std.testing.expectEqual(@as(u32, 12), out.height);
-    // Row 11, column 1 is still background.
-    const off = (11 * 2 + 1) * 4;
-    try std.testing.expectEqualSlices(u8, &.{ 7, 8, 9, 255 }, out.rgba[off .. off + 4]);
 }
