@@ -27,7 +27,7 @@ const FAR = "ssh:far";
 pub const Rig = struct {
     td: pathz.TempDir,
     pids: [2]c.pid_t = .{ -1, -1 },
-    saved_env: [6]env.Saved = @splat(.{}),
+    saved_env: [7]env.Saved = @splat(.{}),
     service: *file_transfers.Service = undefined,
 
     const dirs = [_][]const u8{ "near", "far" };
@@ -64,6 +64,8 @@ pub const Rig = struct {
         try t.expect(c.chmod(ssh.ptr, 0o755) == 0);
         try self.saved_env[4].override("SKETERM_SSH", ssh.ptr);
         try self.saved_env[5].override("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS", self.path(&buf, "hold").ptr);
+        // The user's own trash is not this rig's.
+        try self.saved_env[6].override("XDG_DATA_HOME", self.td.pathZ());
         for (dirs, &self.pids) |name, *pid| {
             var rel: [64]u8 = undefined;
             for ([_][]const u8{ "", "/bin", "/src", "/dst" }) |sub|

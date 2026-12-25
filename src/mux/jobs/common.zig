@@ -9,12 +9,17 @@ const pathz = @import("../../util/pathz.zig");
 pub const MAX_MATCHES: usize = 2000;
 
 /// Hold a job still where a test wants to interrupt it: for as many
-/// milliseconds as the variable says, or while the file it names exists.
+/// milliseconds as the variable says, or while the file it names exists,
+/// which is no longer empty once the job is there.
 pub fn delayForTest(name: [*:0]const u8) void {
     const sleepMs = @import("../fsjob.zig").sleepMs;
     const raw = c.getenv(name) orelse return;
     const text = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
     if (std.fmt.parseInt(u32, text, 10)) |ms| return sleepMs(@min(ms, 10_000)) else |_| {}
+    const fd = c.open(raw, c.O_WRONLY | c.O_CLOEXEC);
+    if (fd < 0) return;
+    _ = c.write(fd, "held", 4);
+    _ = c.close(fd);
     var left: u32 = 3_000;
     while (left > 0 and c.access(raw, c.F_OK) == 0) : (left -= 1) sleepMs(10);
 }

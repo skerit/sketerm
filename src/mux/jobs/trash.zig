@@ -66,43 +66,60 @@ test "the deletion date is written as the trash specification says" {
 pub fn runTrash(job: *const Job) u8 {
     const spec = job.spec;
     if (spec.src.len <= 1) return job.emitError("refusing to trash root");
-    var root_buf: [4096]u8 = undefined;
-    const home_root = trashRoot(&root_buf) orelse return job.emitError("cannot locate trash directory");
-    switch (trashInto(job, spec.src, home_root)) {
-        .ok => return 0,
-        .fail => return job.emitErrno("move to trash"),
-        .xdev => {},
-    }
-    // Different filesystem: freedesktop $topdir/.Trash-$uid fallback.
-    var mp_buf: [4096]u8 = undefined;
-    const mp = deviceMountpoint(spec.src, &mp_buf) orelse return job.emitError("move to trash: cross-device and no mountpoint found");
-    var top_buf: [4096]u8 = undefined;
-    const top_root = std.fmt.bufPrint(&top_buf, "{s}/.Trash-{d}", .{
-        if (mp.len == 1) "" else mp, c.getuid(),
-    }) catch return job.emitError("trash path too long");
-    return switch (trashInto(job, spec.src, top_root)) {
-        .ok => 0,
-        else => job.emitErrno("move to trash (topdir)"),
-    };
+    var item: Trashed = .{};
+    if (item.put(spec.src, spec.src)) |refused|
+        return if (refused.errno) job.emitErrno(refused.what) else job.emitError(refused.what);
+    job.emit(.{ .ev = "done", .done = @as(u64, 1), .total = @as(u64, 1), .path = item.path, .text = item.info });
+    return 0;
 }
+
+/// Something in the trash: where it is, and the file that says where it came from.
+pub const Trashed = struct {
+    path: []const u8 = "",
+    info: []const u8 = "",
+    path_buf: [4096]u8 = undefined,
+    info_buf: [4096]u8 = undefined,
+
+    /// Why it stayed where it was; with `errno` set, that says more.
+    pub const Refusal = struct { what: []const u8, errno: bool = false };
+
+    /// Move `src` to the trash as the thing that stood at `original`.
+    pub fn put(self: *Trashed, src: []const u8, original: []const u8) ?Refusal {
+        var root_buf: [4096]u8 = undefined;
+        const home_root = trashRoot(&root_buf) orelse return .{ .what = "cannot locate trash directory" };
+        switch (trashInto(self, src, original, home_root)) {
+            .ok => return null,
+            .fail => return .{ .what = "move to trash", .errno = true },
+            .xdev => {},
+        }
+        // Different filesystem: freedesktop $topdir/.Trash-$uid fallback.
+        var mp_buf: [4096]u8 = undefined;
+        const mp = deviceMountpoint(src, &mp_buf) orelse return .{ .what = "move to trash: cross-device and no mountpoint found" };
+        var top_buf: [4096]u8 = undefined;
+        const top_root = std.fmt.bufPrint(&top_buf, "{s}/.Trash-{d}", .{
+            if (mp.len == 1) "" else mp, c.getuid(),
+        }) catch return .{ .what = "trash path too long" };
+        return switch (trashInto(self, src, original, top_root)) {
+            .ok => null,
+            else => .{ .what = "move to trash (topdir)", .errno = true },
+        };
+    }
+};
 
 const TrashResult = enum { ok, xdev, fail };
 
 /// One trash attempt into `root` (files/ + info/ created as needed).
-/// Emits the done event itself on success.
-fn trashInto(job: *const Job, src: []const u8, root: []const u8) TrashResult {
+fn trashInto(item: *Trashed, src: []const u8, original: []const u8, root: []const u8) TrashResult {
     if (!ensureTrashDirs(root)) return .fail;
     var text: [8192]u8 = undefined;
     var w = std.Io.Writer.fixed(&text);
     w.writeAll("[Trash Info]\nPath=") catch return .fail;
-    @import("../../util/percent.zig").encode(&w, .file_uri, src) catch return .fail;
+    @import("../../util/percent.zig").encode(&w, .file_uri, original) catch return .fail;
     var stamp_buf: [32]u8 = undefined;
     w.print("\nDeletionDate={s}\n", .{deletionStamp(&stamp_buf)}) catch return .fail;
 
-    const base = std.fs.path.basename(src);
+    const base = std.fs.path.basename(original);
     var name_buf: [512]u8 = undefined;
-    var files_buf: [4096]u8 = undefined;
-    var info_buf: [4096]u8 = undefined;
     var attempt: u32 = 0;
     var trashed: []const u8 = undefined;
     var info_path: []const u8 = undefined;
@@ -114,8 +131,8 @@ fn trashInto(job: *const Job, src: []const u8, root: []const u8) TrashResult {
             std.fmt.bufPrint(&name_buf, "{s}", .{base}) catch return .fail
         else
             std.fmt.bufPrint(&name_buf, "{s}.{d}", .{ base, attempt }) catch return .fail;
-        trashed = std.fmt.bufPrint(&files_buf, "{s}/files/{s}", .{ root, name }) catch return .fail;
-        info_path = std.fmt.bufPrint(&info_buf, "{s}/info/{s}.trashinfo", .{ root, name }) catch return .fail;
+        trashed = std.fmt.bufPrint(&item.path_buf, "{s}/files/{s}", .{ root, name }) catch return .fail;
+        info_path = std.fmt.bufPrint(&item.info_buf, "{s}/info/{s}.trashinfo", .{ root, name }) catch return .fail;
         var z: [4096]u8 = undefined;
         var st: c.struct_stat = undefined;
         if (c.lstat(pathz.pathZ(&z, trashed) catch return .fail, &st) != 0 and
@@ -138,7 +155,8 @@ fn trashInto(job: *const Job, src: []const u8, root: []const u8) TrashResult {
         std.c._errno().* = @intFromEnum(failed_errno);
         return if (failed_errno == .XDEV) .xdev else .fail;
     }
-    job.emit(.{ .ev = "done", .done = @as(u64, 1), .total = @as(u64, 1), .path = trashed, .text = info_path });
+    item.path = trashed;
+    item.info = info_path;
     return .ok;
 }
 
@@ -282,20 +300,17 @@ test "trash restore preserves collisions and retries without losing payload or m
 
 test "trashing takes the next name when only an info file holds the first" {
     const t = std.testing;
-    const saved_state = fsjob.durable_state;
-    defer fsjob.durable_state = saved_state;
     const td = pathz.TempDir.make("trash-names") orelse return error.SkipZigTest;
     defer td.remove();
     var bufs: [4][256]u8 = undefined;
     const src = try std.fmt.bufPrintSentinel(&bufs[0], "{s}/note", .{td.path()}, 0);
     const root = try std.fmt.bufPrint(&bufs[1], "{s}/Trash", .{td.path()});
     try t.expect(ensureTrashDirs(root));
-    const job = Job{ .allocator = t.allocator, .spec = .{ .src = src } };
+    var item: Trashed = .{};
     // What is left when an item leaves the trash without its info file.
     const orphan = try std.fmt.bufPrintSentinel(&bufs[2], "{s}/info/note.trashinfo", .{root}, 0);
     for ([_][*:0]const u8{ orphan, src }) |path| _ = c.fclose(c.fopen(path, "wb") orelse return error.CreateFailed);
-    fsjob.durable_state = .{ .defer_terminal = true };
-    try t.expectEqual(TrashResult.ok, trashInto(&job, src, root));
+    try t.expectEqual(TrashResult.ok, trashInto(&item, src, src, root));
     for ([_][]const u8{ "files/note.1", "info/note.1.trashinfo", "info/note.trashinfo" }) |name| {
         try t.expect(c.access(try std.fmt.bufPrintSentinel(&bufs[3], "{s}/{s}", .{ root, name }, 0), c.F_OK) == 0);
     }

@@ -24,6 +24,12 @@ const prelude =
     \\    "$1" "$PWD/$2" "$PWD/$3" "$PWD/jobs" "${4:+,$4}" | "$mux" --job | sed -n \
     \\    -e 's/.*"ev":"error".*"message":"\([^"]*\)".*/error: \1/p' -e 's/.*"ev":"\(done\|canceled\)".*/\1/p'
     \\}
+    \\# held VARIABLE JOB...: run a job up to where the variable holds it; `rm hold` lets it go on.
+    \\held() {
+    \\  : > hold; at=$1; shift
+    \\  (export "$at=$PWD/hold"; job "$@") > said &
+    \\  n=0; until [ -s hold ] || [ $n = 300 ]; do n=$((n+1)); sleep .01; done
+    \\}
     \\
 ;
 
@@ -48,6 +54,33 @@ fn expect(script: []const u8, want: []const u8) !void {
     const n = c.fread(&got, 1, got.len, pipe);
     _ = c.pclose(pipe);
     try t.expectEqualStrings(want, got[0..n]);
+}
+
+test "a Replace stops when somebody writes into the old folder, and leaves the old one in the trash" {
+    try expect(
+        \\mkdir new old; echo new > new/file; echo old > old/file
+        \\during() {
+        \\  held $1 copy new old '"dir_mode":"replace"'
+        \\  echo added > old/added; rm hold; wait
+        \\  cat said; echo $(ls -A old) $(ls -A | grep sketerm); rm -f old/added
+        \\}
+        \\during SKETERM_FSJOB_PRE_INSTALL_DELAY_MS
+        \\during SKETERM_FSJOB_PRE_SWAP_DELAY_MS
+        \\job copy new old '"dir_mode":"replace"'
+        \\cat old/file data/Trash/files/old/file
+        \\grep -c "Path=$PWD/old$" data/Trash/info/old.trashinfo
+        \\
+    ,
+        \\error: old was changed during the copy; nothing was replaced
+        \\added file
+        \\error: old was changed during the copy; nothing was replaced
+        \\added file
+        \\done
+        \\new
+        \\old
+        \\1
+        \\
+    );
 }
 
 test "a folder that holds another disk is not deleted, replaced or moved elsewhere" {

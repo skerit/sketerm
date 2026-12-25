@@ -19,6 +19,7 @@ const common = @import("common.zig");
 const statOf = common.statOf;
 const hashPrefix = @import("hash.zig").hashPrefix;
 const tree = @import("tree.zig");
+const Trashed = @import("trash.zig").Trashed;
 
 // ── copy ────────────────────────────────────────────────────────
 
@@ -335,28 +336,25 @@ fn runCopyTree(job: *const Job, journal: Journal) u8 {
     const allocator = job.allocator;
     const spec = job.spec;
     var progress = Progress{};
-    var before_hash = Sha256.init(.{});
-    if (!sizeTree(allocator, spec.src, &progress.total, &progress.entries_total, &before_hash))
+    const before = stampTree(allocator, spec.src, &progress.total, &progress.entries_total) orelse
         return job.emitError("cannot size source tree (listing failed or truncated)");
-    var before: [Sha256.digest_length]u8 = undefined;
-    before_hash.final(&before);
 
     const opts = CopyOpts.fromSpec(spec);
     if (opts.no_replace and opts.replace)
         return job.emitError("no_replace conflicts with dir_mode=replace");
     if (opts.replace) {
         var old: c.struct_stat = undefined;
-        if (statOf(spec.dst, &old, false)) return replaceTree(job, journal, &old, &before, &progress);
+        if (statOf(spec.dst, &old, false)) return replaceTree(job, journal, &old, before, &progress);
         if (std.posix.errno(@as(c_int, -1)) != .NOENT) return job.emitErrno("stat destination");
     }
-    if (copyWholeTree(job, spec.dst, opts, &before, &progress)) |failed| return failed;
+    if (copyWholeTree(job, spec.dst, opts, before, &progress)) |failed| return failed;
     job.emitCopyDone(&progress);
     return 0;
 }
 
 /// Copy the source tree to `dst` and prove it did not change meanwhile.
 /// A failure is reported, and is the job's exit status.
-fn copyWholeTree(job: *const Job, dst: []const u8, opts: CopyOpts, before: *const [Sha256.digest_length]u8, progress: *Progress) ?u8 {
+fn copyWholeTree(job: *const Job, dst: []const u8, opts: CopyOpts, before: Stamp, progress: *Progress) ?u8 {
     const spec = job.spec;
     switch (copyTreeDir(job.allocator, spec.src, dst, opts, progress, true)) {
         .ok => {},
@@ -367,13 +365,10 @@ fn copyWholeTree(job: *const Job, dst: []const u8, opts: CopyOpts, before: *cons
         return job.emitError("source tree changed while it was copied; progress manifest drifted");
     var after_total: u64 = 0;
     var after_files: u64 = 0;
-    var after_hash = Sha256.init(.{});
-    if (!sizeTree(job.allocator, spec.src, &after_total, &after_files, &after_hash))
+    const after = stampTree(job.allocator, spec.src, &after_total, &after_files) orelse
         return job.emitError("source tree changed while it was copied; final listing failed");
-    var after: [Sha256.digest_length]u8 = undefined;
-    after_hash.final(&after);
     if (after_total != progress.total or after_files != progress.entries_total or
-        !std.mem.eql(u8, before, &after))
+        !std.mem.eql(u8, &before, &after))
         return job.emitError("source tree changed while it was copied; source fingerprint drifted");
     return null;
 }
@@ -382,7 +377,11 @@ fn copyWholeTree(job: *const Job, dst: []const u8, opts: CopyOpts, before: *cons
 /// it and the two swap names once the copy is complete, so a Replace that
 /// fails, is canceled or gets killed leaves the old folder whole, and the
 /// source may lie inside the folder it replaces. Needs room for both.
-fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, before: *const [Sha256.digest_length]u8, progress: *Progress) u8 {
+///
+/// The user agreed to give up what was there when he was asked: if somebody
+/// wrote into the old folder since, nothing is replaced. It goes to the trash,
+/// so what is written into it at the very last moment is not lost either.
+fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, before: Stamp, progress: *Progress) u8 {
     const spec = job.spec;
     var src: c.struct_stat = undefined;
     if (!statOf(spec.src, &src, false)) return job.emitErrno("stat src");
@@ -393,6 +392,8 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
         var buf: [400]u8 = undefined;
         return job.emitErrorKind("permanent", std.fmt.bufPrint(&buf, "{s}, in the folder to replace, is a disk of its own; nothing was replaced", .{name}) catch "the folder to replace holds a disk of its own; nothing was replaced");
     }
+    const was = stampOf(job.allocator, spec.dst) orelse
+        return job.emitError("cannot list the folder to replace completely; nothing was replaced");
     var dst_buf: [4096]u8 = undefined;
     const dst = pathz.pathZ(&dst_buf, spec.dst) catch return job.emitError("path too long");
     var stage_buf: [4096]u8 = undefined;
@@ -416,8 +417,19 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
     var aside_buf: [4096]u8 = undefined;
     var replaced = stage;
     common.delayForTest("SKETERM_FSJOB_PRE_INSTALL_DELAY_MS");
+    if (!unchanged(was, stampOf(job.allocator, spec.dst))) {
+        const failed = changedMeanwhile(job);
+        dropTree(stage);
+        return failed;
+    }
+    common.delayForTest("SKETERM_FSJOB_PRE_SWAP_DELAY_MS");
     switch (platform.renameExchange(stage, dst)) {
-        .ok => {},
+        .ok => if (!unchanged(was, stampOf(job.allocator, stage))) {
+            _ = platform.renameExchange(stage, dst);
+            const failed = changedMeanwhile(job);
+            dropTree(stage);
+            return failed;
+        },
         .unsupported => {
             replaced = stages.asideOf(stage, &aside_buf) catch {
                 dropTree(stage);
@@ -442,13 +454,20 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
         },
     }
     if (!fsyncParent(spec.dst)) return job.emitErrno("fsync destination parent");
-    dropTree(replaced);
+    // Where there is no trash, what the user agreed to lose is deleted.
+    var trashed: Trashed = .{};
+    if (trashed.put(replaced, spec.dst) != null) dropTree(replaced);
     if (statOf(replaced, &owned, false)) {
         var msg: [180]u8 = undefined;
         return job.emitError(std.fmt.bufPrint(&msg, "replaced, but some of the old folder could not be deleted and is now {s}", .{std.fs.path.basename(replaced)}) catch "replaced, but some of the old folder could not be deleted");
     }
     job.emitCopyDone(progress);
     return 0;
+}
+
+fn changedMeanwhile(job: *const Job) u8 {
+    var buf: [400]u8 = undefined;
+    return job.emitErrorKind("conflict", std.fmt.bufPrint(&buf, "{s} was changed during the copy; nothing was replaced", .{std.fs.path.basename(job.spec.dst)}) catch "the folder was changed during the copy; nothing was replaced");
 }
 
 fn dropTree(path: [:0]const u8) void {
@@ -486,10 +505,32 @@ pub fn stampEntry(hash: *Sha256, path: []const u8, kind: []const u8, size: u64, 
     hash.update(target);
 }
 
-fn sizeTree(allocator: std.mem.Allocator, dir_path: []const u8, total: *u64, files: *u64, hash: *Sha256) bool {
+/// A folder with everything in it, by name, size, times and identity. Equal
+/// stamps mean that nobody wrote into it in between.
+const Stamp = [Sha256.digest_length]u8;
+
+fn stampTree(allocator: std.mem.Allocator, path: []const u8, total: *u64, files: *u64) ?Stamp {
+    var hash = Sha256.init(.{});
+    if (!sizeTree(allocator, path, path.len, total, files, &hash)) return null;
+    return hash.finalResult();
+}
+
+fn stampOf(allocator: std.mem.Allocator, path: []const u8) ?Stamp {
+    var total: u64 = 0;
+    var files: u64 = 0;
+    return stampTree(allocator, path, &total, &files);
+}
+
+fn unchanged(was: Stamp, is: ?Stamp) bool {
+    return if (is) |now| std.mem.eql(u8, &was, &now) else false;
+}
+
+/// `root` is how much of the paths names the folder itself. That and its own
+/// ctime stay out of the stamp: a rename of the folder changes both.
+fn sizeTree(allocator: std.mem.Allocator, dir_path: []const u8, root: usize, total: *u64, files: *u64, hash: *Sha256) bool {
     var dir_st: c.struct_stat = undefined;
     if (!statOf(dir_path, &dir_st, false)) return false;
-    stampEntry(hash, dir_path, "dir", 0, @intCast(dir_st.st_mode & 0o7777), fsserve.mtimeNs(&dir_st), fsserve.ctimeNs(&dir_st), @intCast(dir_st.st_dev), @intCast(dir_st.st_ino), "");
+    stampEntry(hash, dir_path[root..], "dir", 0, @intCast(dir_st.st_mode & 0o7777), fsserve.mtimeNs(&dir_st), if (dir_path.len == root) 0 else fsserve.ctimeNs(&dir_st), @intCast(dir_st.st_dev), @intCast(dir_st.st_ino), "");
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     for (fsserve.listWhole(arena_state.allocator(), dir_path) catch return false) |e| {
@@ -497,9 +538,9 @@ fn sizeTree(allocator: std.mem.Allocator, dir_path: []const u8, total: *u64, fil
         var w = std.Io.Writer.fixed(&buf);
         w.print("{s}/{s}", .{ dir_path, e.name }) catch return false;
         const child = w.buffered();
-        stampEntry(hash, child, e.kind, e.size, e.mode, e.mtime_ns, e.ctime_ns, e.dev, e.ino, e.target orelse "");
+        stampEntry(hash, child[root..], e.kind, e.size, e.mode, e.mtime_ns, e.ctime_ns, e.dev, e.ino, e.target orelse "");
         if (std.mem.eql(u8, e.kind, "dir")) {
-            if (!sizeTree(allocator, child, total, files, hash)) return false;
+            if (!sizeTree(allocator, child, root, total, files, hash)) return false;
         } else if (std.mem.eql(u8, e.kind, "file")) {
             total.* = std.math.add(u64, total.*, e.size) catch return false;
             files.* = std.math.add(u64, files.*, 1) catch return false;
@@ -1088,6 +1129,9 @@ test "a Replace keeps the old folder until the new one is complete" {
     const t = std.testing;
     const td = pathz.TempDir.make("copy-replace") orelse return error.SkipZigTest;
     defer td.remove();
+    var data_home: @import("../../util/env.zig").Saved = .{};
+    try data_home.override("XDG_DATA_HOME", td.pathZ());
+    defer data_home.restore();
     const Limit = struct {
         const Pair = extern struct { cur: u64, max: u64 };
         extern "c" fn setrlimit(resource: c_int, limit: *const Pair) c_int;
@@ -1160,6 +1204,7 @@ test "a Replace keeps the old folder until the new one is complete" {
     // The source may lie inside what it replaces.
     try t.expectEqual(@as(u8, 0), rig.replace("old/new", "old"));
     try t.expect(rig.has("old/inner", "inner") and !rig.has("old/mine", "kept"));
+    try t.expect(rig.has("Trash/files/old/mine", "kept") and rig.has("Trash/files/old/new/inner", "inner"));
     try t.expectEqual(@as(u8, 0), rig.replace("new", "old"));
     try t.expect(rig.has("old/big", big) and rig.has("old/a", "fits") and !rig.has("old/inner", "inner"));
     try t.expectEqual(@as(usize, 0), try countStages(td.path()));

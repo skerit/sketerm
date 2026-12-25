@@ -634,7 +634,7 @@ pub fn uniqueDstNameIn(tab: *BTab, dir_path: []const u8, base: []const u8, is_di
 /// Per-item paste modifiers. `dir_mode` reaches the daemon copy verb
 /// verbatim; `undoable` is false for merge and replace, which cannot
 /// be reversed by deleting what was created (a merge leaves the
-/// destination's own files in place, a replace destroyed them).
+/// destination's own files in place, a replace threw them out).
 pub const PasteOpts = struct {
     dir_mode: []const u8 = "",
     undoable: bool = true,

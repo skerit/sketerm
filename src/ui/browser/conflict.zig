@@ -502,7 +502,7 @@ fn refreshButtons(self: *BrowserView, item: *Item) void {
     if (item.mergeable()) {
         choiceButton(self, buttons, "Merge (files only in the destination stay)", .merge, false);
         if (item.canReplaceFolder())
-            choiceButton(self, buttons, "Replace (the folder in the destination is deleted)", .replace, true);
+            choiceButton(self, buttons, "Replace (the folder in the destination goes to the trash, or is deleted on a disk without one)", .replace, true);
     } else {
         choiceButton(self, buttons, "Replace", .overwrite, true);
     }
@@ -659,7 +659,7 @@ fn applyOne(self: *BrowserView, item: *Item, choice_in: Choice) bool {
         },
         .replace => {
             if (!self.resolvePasteConflict(item.tab, item.src_host, item.src, item.dst, item.cut, .{ .dir_mode = "replace", .undoable = false, .batch_id = item.batch_id, .batch_total = item.batch_total }, item.manifest_token, item.manifest_index, false)) return false;
-            self.setStatusFmt("replacing {s} (a replace cannot be undone)", .{item.name()});
+            self.setStatusFmt("replacing {s}; the old folder goes to the trash", .{item.name()});
         },
     }
     return true;

@@ -2175,6 +2175,8 @@ fn policyStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime tag
         expectText(dst_shared, "NEW", "replace did not write the source file");
         if (exists(dst_only)) fail("replace kept a destination-only file");
         expectText(dst_leaf, "LEAF", "replace did not recurse");
+        var tb: [4096]u8 = undefined;
+        expectText(std.fmt.bufPrint(&tb, "{s}/Trash/files/tree/only-here.txt", .{std.mem.span(c.getenv("XDG_DATA_HOME"))}) catch unreachable, "KEEP", "the replaced folder is not in the trash");
     }
 
     // ── delete_tree: pre-counted entries and named files ────────
@@ -5200,6 +5202,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var state_buf: [128:0]u8 = undefined;
     const state_dir = std.fmt.bufPrintSentinel(&state_buf, "/tmp/sketerm-smoke-fs-state-{d}", .{c.getpid()}, 0) catch unreachable;
     _ = c.setenv("XDG_STATE_HOME", state_dir.ptr, 1);
+    // A Replace puts the old folder in the trash, which is not the user's.
+    _ = c.setenv("XDG_DATA_HOME", state_dir.ptr, 1);
     registerTmpRoot(state_dir);
     var gpa_state: std.heap.DebugAllocator(.{ .safety = true }) = .{};
     defer if (gpa_state.deinit() == .leak) {
