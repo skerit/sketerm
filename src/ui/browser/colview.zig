@@ -1083,7 +1083,8 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
         .selected = tab.selected.items,
         .rows = out[0..0],
     };
-    if (c.gtk_widget_get_frame_clock(tab.scroller)) |clock| {
+    // The list has no clock before it was shown, which it never is under icons.
+    if (c.gtk_widget_get_frame_clock(@ptrCast(@alignCast(tab.view.notebook)))) |clock| {
         rep.frame = c.gdk_frame_clock_get_frame_counter(clock);
         c.gdk_frame_clock_request_phase(clock, c.GDK_FRAME_CLOCK_PHASE_LAYOUT);
     }
