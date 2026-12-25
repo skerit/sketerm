@@ -167,11 +167,24 @@ fn reap(pid: c.pid_t, sig: c_int, grace_ms: u32) void {
     var status: c_int = 0;
     var waited: u32 = 0;
     while (waited < grace_ms) : (waited += 20) {
-        if (c.waitpid(pid, &status, c.WNOHANG) == pid) return;
+        if (c.waitpid(pid, &status, c.WNOHANG) == pid) return noteCrash(pid, status);
         _ = c.usleep(20_000);
     }
     _ = c.kill(pid, c.SIGKILL);
     _ = c.waitpid(pid, &status, 0);
+    noteCrash(pid, status);
+}
+
+/// A child of this run died of a fault of its own; `teardown` then ends the run red.
+var child_crashed = false;
+
+fn noteCrash(pid: c.pid_t, status: c_int) void {
+    const signal = status & 0x7f;
+    for ([_]c_int{ c.SIGILL, c.SIGTRAP, c.SIGABRT, c.SIGBUS, c.SIGFPE, c.SIGSEGV }) |fault| {
+        if (signal != fault) continue;
+        child_crashed = true;
+        _ = c.fprintf(platform.stderr(), "smoke-e2e: pid %d of this run died of signal %d; its own trace is above\n", @as(c_int, @intCast(pid)), signal);
+    }
 }
 
 /// Tear down everything this process created, in dependency order and
@@ -270,6 +283,7 @@ fn teardown() void {
             );
         }
     }
+    if (child_crashed) c._exit(1);
 }
 
 /// True when `hay` contains `needle` as a whole path token: the byte
@@ -594,6 +608,20 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     _ = c.setenv("XDG_CACHE_HOME", rt.ptr, 1);
     _ = c.setenv("XDG_DATA_HOME", rt.ptr, 1);
     _ = unsetEnv("SKETERM_SOCKET");
+    // A GLib critical ends the window it happens in, whichever this run
+    // starts: the crash that follows one later says nothing about its cause.
+    _ = c.setenv("G_DEBUG", "fatal-criticals", 1);
+    // Every toplevel must reach Window.beginDestroy before GTK destroys
+    // it, and nothing of a window may run after its widgets are gone; the
+    // shipped binary recovers, the rig aborts.
+    _ = c.setenv("SKETERM_VERIFY_WINDOW_TEARDOWN", "1", 1);
+    // A shell can leave the memory out of its programs' core dumps, and
+    // the one crash in fifty runs then says nothing.
+    const filter = c.open("/proc/self/coredump_filter", c.O_WRONLY);
+    if (filter >= 0) {
+        _ = c.write(filter, "0x33", 4);
+        _ = c.close(filter);
+    }
     // Run from inside a sketerm pane, the rig inherits that pane's
     // identity, and the GUI child then took `SKETERM_MUX_SOCKET` as its
     // web store's daemon: every page the rig loaded was recorded in the
@@ -910,9 +938,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // before its area signals, frame tick, and live GL state were
         // synchronously severed.
         _ = c.setenv("SKETERM_VERIFY_SURFACE_TEARDOWN", "1", 1);
-        // Every toplevel must reach Window.beginDestroy before GTK
-        // destroys it; the shipped binary recovers, the rig aborts.
-        _ = c.setenv("SKETERM_VERIFY_WINDOW_TEARDOWN", "1", 1);
         // Arm editor-local atlas texture accounting. The focused stage
         // queries it after zoom/config rebuilds and reparenting; closing
         // that editor aborts if final create/delete totals do not match.
@@ -960,16 +985,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (icon_tee >= 0) {
             _ = c.dup2(icon_tee, 2);
             _ = c.close(icon_tee);
-        }
-        // A GLib critical ends the window where it happens: the crash that
-        // follows one later says nothing about its cause.
-        _ = c.setenv("G_DEBUG", "fatal-criticals", 1);
-        // A shell can leave the memory out of its programs' core dumps, and
-        // the one crash in fifty runs then says nothing.
-        const filter = c.open("/proc/self/coredump_filter", c.O_WRONLY);
-        if (filter >= 0) {
-            _ = c.write(filter, "0x33", 4);
-            _ = c.close(filter);
         }
         const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "--no-save", if (debug_events) "--debug-events" else null, null };
         _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
@@ -8510,10 +8525,6 @@ fn castPlaybackStage(
         _ = unsetEnv("DISPLAY");
         _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
         _ = c.setenv("GTK_A11Y", "none", 1);
-        // A GLib/GTK critical (e.g. severing a finalized surface at
-        // teardown) aborts the child; the clean-exit assertion below
-        // then turns log noise into a red stage.
-        _ = c.setenv("G_DEBUG", "fatal-criticals", 1);
         const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "play", cast_path.ptr, null };
         _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
         c._exit(127);
@@ -9624,9 +9635,6 @@ fn viewerCastStage(
         _ = unsetEnv("DISPLAY");
         _ = c.setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
         _ = c.setenv("GTK_A11Y", "none", 1);
-        // Same guard as the sketerm-play child: criticals abort, and
-        // the WIFEXITED(0) check at window close makes that a failure.
-        _ = c.setenv("G_DEBUG", "fatal-criticals", 1);
         if (have_video) {
             const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "view", img_path.ptr, cast_path.ptr, txt_path.ptr, bin_path.ptr, vid_path.ptr, null };
             _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
@@ -10197,8 +10205,9 @@ fn closeBrowserWindows(app: *appdrive.App) bool {
     while (clock.nowMs() < deadline) : (pumpFor(app, 100)) {
         var status: c_int = 0;
         if (c.waitpid(web2_pid, &status, c.WNOHANG) != web2_pid) continue;
+        noteCrash(web2_pid, status);
         web2_pid = -1;
-        return true;
+        return status == 0;
     }
     return false;
 }
@@ -16688,10 +16697,9 @@ fn themeSingletonStage(
         _ = c.setenv("SKETERM_THEME_FLIP_MS", "200", 1);
         // The AI-badge watcher's roster tick, every 100ms instead of 3s,
         // so ticks land between a closed window's destroy and its
-        // deferred free (which a pending page detach delays).
+        // deferred free (which a pending page detach delays); one that
+        // walks a window past beginDestroy aborts.
         _ = c.setenv("SKETERM_ASSISTANTS_TICK_MS", "100", 1);
-        // ...and a tick that walks a window past beginDestroy aborts.
-        _ = c.setenv("SKETERM_VERIFY_WINDOW_TEARDOWN", "1", 1);
         const argv = [_:null]?[*:0]const u8{ bindir.path(.sketerm), "--no-save", null };
         _ = c.execv(bindir.path(.sketerm), @ptrCast(@constCast(&argv)));
         c._exit(127);
