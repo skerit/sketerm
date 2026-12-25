@@ -234,111 +234,54 @@ fn cwdSeparator(text: []const u8) ParseError!?usize {
     return null;
 }
 
-test "parses single-pane tabs" {
-    const src =
-        \\Dev
-        \\  pane bash @ /tmp
-        \\
-        \\Logs
-        \\  pane less /var/log
-    ;
-    var parsed = try parse(std.testing.allocator, src);
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 2), parsed.value.tabs.len);
-    try std.testing.expectEqualStrings("Dev", parsed.value.tabs[0].title);
-    try std.testing.expectEqualStrings("/tmp", parsed.value.tabs[0].tree.pane.cwd);
-    try std.testing.expectEqualStrings("bash", parsed.value.tabs[0].tree.pane.command[0]);
-    try std.testing.expectEqualStrings("less", parsed.value.tabs[1].tree.pane.command[0]);
-    try std.testing.expectEqualStrings("/var/log", parsed.value.tabs[1].tree.pane.command[1]);
+fn show(w: *std.Io.Writer, tree: layout.Tree) std.Io.Writer.Error!void {
+    switch (tree) {
+        .pane => |p| {
+            try w.writeAll(p.cwd);
+            for (p.command) |arg| try w.print(" [{s}]", .{arg});
+        },
+        .split => |s| {
+            try w.print("{t} {d} (", .{ s.orientation, s.ratio });
+            for (s.children, 0..) |child, i| {
+                if (i > 0) try w.writeAll(" | ");
+                try show(w, child);
+            }
+            try w.writeByte(')');
+        },
+    }
 }
 
-test "parses hsplit" {
-    const src =
-        \\Stack
-        \\  hsplit
-        \\    pane bash @ /tmp
-        \\    pane fish @ /home
-    ;
-    var parsed = try parse(std.testing.allocator, src);
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 1), parsed.value.tabs.len);
-    const tree = parsed.value.tabs[0].tree;
-    try std.testing.expectEqual(layout.Orient.horizontal, tree.split.orientation);
-    try std.testing.expectEqual(@as(usize, 2), tree.split.children.len);
-    try std.testing.expectEqualStrings("/tmp", tree.split.children[0].pane.cwd);
-    try std.testing.expectEqualStrings("/home", tree.split.children[1].pane.cwd);
+test "a layout file becomes its tabs, their splits and commands" {
+    const cases = [_][2][]const u8{
+        .{ "Dev\n  pane bash @ /tmp\n\nLogs\n  pane less /var/log", "Dev: /tmp [bash]\nLogs: / [less] [/var/log]\n" },
+        // Comments and blank lines, whatever their indent.
+        .{ "# one\n # odd\n \nDev\n  # nested\n  pane bash @ /", "Dev: / [bash]\n" },
+        .{
+            "Big\n  hsplit\n    pane bash @ /tmp\n    vsplit\n      pane fish @ /home\n      pane htop @ /",
+            "Big: horizontal 0.5 (/tmp [bash] | vertical 0.5 (/home [fish] | / [htop]))\n",
+        },
+        .{ "R\n  hsplit @ 0.7\n    pane a\n    pane b", "R: horizontal 0.7 (/ [a] | / [b])\n" },
+        .{ "R\n  hsplit @ nan\n    pane a\n    pane b", "R: horizontal 0.5 (/ [a] | / [b])\n" },
+        // Quotes: spaces, a ` @ ` that is no directory, fragments of one argument, an empty one.
+        .{ "Q\n  pane bash -c \"echo hello world\" @ /", "Q: / [bash] [-c] [echo hello world]\n" },
+        .{ "Q\n  pane sh -c 'echo a @ b; sleep 1' @ /tmp", "Q: /tmp [sh] [-c] [echo a @ b; sleep 1]\n" },
+        .{ "Q\n  pane cmd --name=\"a @ b\"'!' \"\" @ /tmp", "Q: /tmp [cmd] [--name=a @ b!] []\n" },
+    };
+    for (cases) |case| {
+        var parsed = try parse(std.testing.allocator, case[0]);
+        defer parsed.deinit();
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        for (parsed.value.tabs) |tab| {
+            try w.print("{s}: ", .{tab.title});
+            try show(&w, tab.tree);
+            try w.writeByte('\n');
+        }
+        try std.testing.expectEqualStrings(case[1], w.buffered());
+    }
 }
 
-test "ignores comments and blanks" {
-    const src =
-        \\# A comment
-        \\
-        \\Dev
-        \\  # nested comment
-        \\  pane bash @ /
-    ;
-    var parsed = try parse(std.testing.allocator, src);
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 1), parsed.value.tabs.len);
-}
-
-test "nested splits" {
-    const src =
-        \\Big
-        \\  hsplit
-        \\    pane bash @ /tmp
-        \\    vsplit
-        \\      pane fish @ /home
-        \\      pane htop @ /
-    ;
-    var parsed = try parse(std.testing.allocator, src);
-    defer parsed.deinit();
-    const tree = parsed.value.tabs[0].tree;
-    try std.testing.expectEqual(layout.Orient.horizontal, tree.split.orientation);
-    const right = tree.split.children[1].split;
-    try std.testing.expectEqual(layout.Orient.vertical, right.orientation);
-    try std.testing.expectEqualStrings("htop", right.children[1].pane.command[0]);
-}
-
-test "split with custom ratio" {
-    const src =
-        \\Stack
-        \\  hsplit @ 0.7
-        \\    pane bash @ /tmp
-        \\    pane htop @ /
-    ;
-    var parsed = try parse(std.testing.allocator, src);
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(f32, 0.7), parsed.value.tabs[0].tree.split.ratio);
-}
-
-test "quoted command preserves spaces" {
-    const src =
-        \\Run
-        \\  pane bash -c "echo hello world" @ /
-    ;
-    var parsed = try parse(std.testing.allocator, src);
-    defer parsed.deinit();
-    const cmd = parsed.value.tabs[0].tree.pane.command;
-    try std.testing.expectEqual(@as(usize, 3), cmd.len);
-    try std.testing.expectEqualStrings("bash", cmd[0]);
-    try std.testing.expectEqualStrings("-c", cmd[1]);
-    try std.testing.expectEqualStrings("echo hello world", cmd[2]);
-}
-
-test "single-quoted args preserved" {
-    const src =
-        \\R
-        \\  pane sh -c 'while true; do echo x; sleep 1; done'
-    ;
-    var parsed = try parse(std.testing.allocator, src);
-    defer parsed.deinit();
-    const cmd = parsed.value.tabs[0].tree.pane.command;
-    try std.testing.expectEqual(@as(usize, 3), cmd.len);
-    try std.testing.expectEqualStrings("while true; do echo x; sleep 1; done", cmd[2]);
-}
-
-test "layout tree rejects extra roots, split children, and nested leaf nodes" {
+test "a layout file with extra roots, split children, nested leaves or an open quote is refused" {
     const cases = [_]struct { src: []const u8, err: ParseError }{
         .{ .src = "Tab\n  pane a\n  pane b", .err = error.BadIndent },
         .{ .src = "Tab\n  pane a\n    pane b", .err = error.BadIndent },
@@ -346,31 +289,7 @@ test "layout tree rejects extra roots, split children, and nested leaf nodes" {
         .{ .src = "Tab\n  hsplit\n      pane lost\n    pane a\n    pane b", .err = error.BadIndent },
         .{ .src = "Tab\n  panel sh", .err = error.UnknownNode },
         .{ .src = "Tab\n  hsplitter\n    pane a\n    pane b", .err = error.UnknownNode },
+        .{ .src = "Tab\n  pane sh -c 'echo a @ b", .err = error.UnclosedQuote },
     };
     for (cases) |case| try std.testing.expectError(case.err, parse(std.testing.allocator, case.src));
-}
-
-test "comments and blanks do not impose indentation and nonfinite ratios use the default" {
-    var parsed = try parse(std.testing.allocator, " # comment\n \nTab\n  hsplit @ nan\n    pane a\n    pane b");
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(f32, 0.5), parsed.value.tabs[0].tree.split.ratio);
-}
-
-test "quoted cwd separators stay in the command and unclosed quotes are refused" {
-    var parsed = try parse(std.testing.allocator, "Tab\n  pane sh -c 'echo a @ b' @ /tmp");
-    defer parsed.deinit();
-    const pane = parsed.value.tabs[0].tree.pane;
-    try std.testing.expectEqualStrings("echo a @ b", pane.command[2]);
-    try std.testing.expectEqualStrings("/tmp", pane.cwd);
-    try std.testing.expectError(error.UnclosedQuote, parse(std.testing.allocator, "Tab\n  pane sh -c 'echo a @ b"));
-}
-
-test "quoted fragments join their argument and preserve empty arguments" {
-    var parsed = try parse(std.testing.allocator, "Tab\n  pane cmd --name=\"a @ b\"'!' \"\" @ /tmp");
-    defer parsed.deinit();
-    const pane = parsed.value.tabs[0].tree.pane;
-    try std.testing.expectEqual(@as(usize, 3), pane.command.len);
-    try std.testing.expectEqualStrings("--name=a @ b!", pane.command[1]);
-    try std.testing.expectEqualStrings("", pane.command[2]);
-    try std.testing.expectEqualStrings("/tmp", pane.cwd);
 }
