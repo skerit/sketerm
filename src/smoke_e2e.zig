@@ -8732,6 +8732,7 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
     // daemon log showing a 13s pause across the key. Drain to the live
     // head before every capture, and OCR a frame only once.
     var last_frame: u64 = 0;
+    var hurried: u32 = 0;
     var popup = false;
     var last: [400]u8 = undefined;
     var last_len: usize = 0;
@@ -8761,6 +8762,14 @@ fn viewerWaitOcr(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, 
         var found = false;
         var recognized: []const u8 = "";
         outer: for (ocr_backs[0..if (popup) 2 else 1]) |back| for ([_]u32{ 1, 2 }) |scale| {
+            // Twice the size takes four times as long, too long for a picture
+            // that is no longer the newest; one that never rests gets it too.
+            if (scale == 2 and back == ocr_backs[0]) {
+                _ = app.drainLive(2_000);
+                const newer = if (app.winById(win_id)) |w| w.frames != last_frame else false;
+                hurried = if (newer and hurried < 2) hurried + 1 else 0;
+                if (hurried > 0) break :outer;
+            }
             const px = if (scale == 1)
                 shot.px
             else
@@ -8830,14 +8839,18 @@ fn waitOcrWordCenter(
     // A window full of text can take the whole budget to read once, and that picture is from before
     // the change that is waited for.
     var looks: u32 = 0;
+    var last_frame: u64 = 0;
     while (looks < 2 or clock.nowMs() < deadline) : (looks += 1) {
         // The live head, as `viewerWaitOcr` does: past the harness's
         // backlog cap frames arrive by resync only, and OCR of the last
         // replica frame kept reading a popover still fading in.
         _ = app.drainLive(2_000);
         pumpFor(app, 200);
+        const frame = if (app.winById(win_id)) |w| w.frames else 0;
+        if (frame == last_frame) continue;
         const shot = app.snapshotRgba(win_id, null) catch continue;
         defer allocator.free(shot.px);
+        last_frame = frame;
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const scale: u32 = 2;
