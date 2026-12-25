@@ -29,6 +29,7 @@ const client_mod = @import("mux/client.zig");
 const daemon_mod = @import("mux/daemon.zig");
 
 const RIG = "smoke-handover";
+const alive = muxrig.alive;
 
 fn fail(comptime msg: []const u8) noreturn {
     std.debug.print(RIG ++ ": FAIL: " ++ msg ++ "\n", .{});
@@ -36,8 +37,7 @@ fn fail(comptime msg: []const u8) noreturn {
 }
 
 fn connect(allocator: std.mem.Allocator, sock: []const u8) client_mod.Conn {
-    const conn = client_mod.Conn.connect(allocator, sock) catch fail("connect");
-    return client_mod.Conn.probe(allocator, conn) catch fail("probe");
+    return client_mod.Conn.connectProbed(allocator, sock) catch fail("connect");
 }
 
 const Viewer = muxrig.Viewer(RIG);
@@ -62,10 +62,7 @@ const SECOND_TYPED = "printf '\\033]133;C;cmdline_url=cat%%20-u\\007'; " ++ SECO
 fn listed(allocator: std.mem.Allocator, sock: []const u8, a: []const u8, b: []const u8) Found {
     var conn = connect(allocator, sock);
     defer conn.deinit();
-    conn.sendFrame(.list, "") catch fail("list send");
-    const f = conn.recvExpectFor(&.{.welcome}, 10_000) catch fail("list reply");
-    defer f.deinit(allocator);
-    const parsed = std.json.parseFromSlice(Listing, allocator, f.payload, .{ .ignore_unknown_fields = true }) catch fail("list parse");
+    const parsed = muxrig.list(Listing, RIG, &conn);
     defer parsed.deinit();
     var out = Found{ .daemon = parsed.value.daemon_pid, .boot_ms = parsed.value.machine.boot_ms };
     for (parsed.value.sessions) |s| {
@@ -93,10 +90,6 @@ fn listedRunning(allocator: std.mem.Allocator, sock: []const u8, comptime what: 
     }
 }
 
-fn alive(pid: i32) bool {
-    return pid > 0 and c.kill(pid, 0) == 0;
-}
-
 /// A fresh broker must list both sessions as `before` had them: the SAME
 /// child pids, command and start, on a computer that did not restart.
 fn expectAdopted(allocator: std.mem.Allocator, sock: []const u8, broker: c.pid_t, before: Found, comptime what: []const u8) void {
@@ -117,21 +110,19 @@ pub fn run(allocator: std.mem.Allocator) void {
         var conn = connect(allocator, sock);
         defer conn.deinit();
         if (!conn.caps.worker_handover) fail("broker does not advertise worker_handover");
-        conn.sendJson(.spawn, .{
+        muxrig.tell(RIG, &conn, .spawn, .{
             .name = "keep",
             .argv = [_][]const u8{ "sh", "-i" },
             .rows = @as(u16, 24),
             .cols = @as(u16, 100),
-        }) catch fail("spawn shell");
-        (conn.recvExpectFor(&.{.ok}, 10_000) catch fail("spawn shell ok")).deinit(allocator);
-        conn.sendJson(.spawn, .{
+        }, .ok, "first shell");
+        muxrig.tell(RIG, &conn, .spawn, .{
             .name = "second",
             .argv = [_][]const u8{ "sh", "-i" },
             .env = [_][]const u8{SECOND_PS1},
             .rows = @as(u16, 24),
             .cols = @as(u16, 80),
-        }) catch fail("spawn second shell");
-        (conn.recvExpectFor(&.{.ok}, 10_000) catch fail("spawn second shell ok")).deinit(allocator);
+        }, .ok, "second shell");
         const v = Viewer.attach(allocator, sock, "second");
         defer v.deinit();
         v.awaitPrompt("second shell");
@@ -188,21 +179,12 @@ pub fn run(allocator: std.mem.Allocator) void {
 
     // ── an adopted worker obeys kill; an explicit shutdown still ends
     // every session ──
-    {
-        var conn = connect(allocator, sock);
-        defer conn.deinit();
-        conn.sendJson(.kill, .{ .name = "second" }) catch fail("kill send");
-        (conn.recvExpectFor(&.{.ok}, 5_000) catch fail("kill ok")).deinit(allocator);
-    }
+    muxrig.once(RIG, allocator, sock, .kill, .{ .name = "second" }, .ok, "adopted worker");
     var waited: usize = 0;
     while (waited < 250 and (alive(second_pid) or listed(allocator, sock, "keep", "second").b != 0)) : (waited += 1) _ = c.usleep(20_000);
     if (alive(second_pid)) fail("kill: adopted worker's session survived kill");
     if (listed(allocator, sock, "keep", "second").b != 0) fail("kill: adopted worker still listed");
-    {
-        var conn = client_mod.Conn.connect(allocator, sock) catch fail("shutdown connect");
-        defer conn.deinit();
-        conn.sendFrame(.shutdown, "") catch fail("shutdown send");
-    }
+    muxrig.shutdown(RIG, allocator, sock);
     muxrig.waitBroker(RIG, c_pid, 10_000);
     waited = 0;
     while (waited < 250 and alive(shell_pid)) : (waited += 1) _ = c.usleep(20_000);

@@ -44,9 +44,9 @@ const client_mod = @import("mux/client.zig");
 const mux_cli = @import("ipc/mux_cli.zig");
 const wire = @import("mux/wire.zig");
 const attachprobe = @import("mux/attachprobe.zig");
-const Pool = @import("grid/style_pool.zig").Pool;
 
 const RIG = "test-skew";
+const alive = muxrig.alive;
 const SESSION = "skew";
 const STEP_MS: i64 = 10_000;
 
@@ -139,8 +139,7 @@ const World = struct {
 };
 
 fn connect(allocator: std.mem.Allocator, sock: []const u8) client_mod.Conn {
-    const raw = client_mod.Conn.connect(allocator, sock) catch |err| fail("connect: {s}", .{@errorName(err)});
-    return client_mod.Conn.probe(allocator, raw) catch |err| fail("hello/welcome: {s}", .{@errorName(err)});
+    return client_mod.Conn.connectProbed(allocator, sock) catch |err| fail("connect and hello: {s}", .{@errorName(err)});
 }
 
 const Listed = struct {
@@ -213,10 +212,6 @@ fn hostListed(allocator: std.mem.Allocator, sock: []const u8) bool {
     return std.mem.eql(u8, got.value.scope, wire.HOST_SCOPE);
 }
 
-fn alive(pid: i32) bool {
-    return pid > 0 and c.kill(pid, 0) == 0;
-}
-
 /// Reap broker `pid` (a child of this process) within `ms`, else SIGKILL it and fail.
 fn waitExit(pid: c.pid_t, ms: i64, comptime what: []const u8) void {
     const deadline = nowMs() + ms;
@@ -262,17 +257,12 @@ fn guiAttach(allocator: std.mem.Allocator, sock: []const u8, marker: []const u8,
         error.Timeout => fail("no snapshot within {d}ms", .{STEP_MS}),
         else => fail("attach: {s}", .{conn.attachFailure(err)}),
     };
-    var mirror = muxrig.Mirror{ .allocator = allocator, .pool = allocator.create(Pool) catch fail("oom", .{}) };
-    mirror.pool.* = Pool.init(allocator) catch fail("pool", .{});
-    defer {
-        if (mirror.screen) |s| s.deinit();
-        mirror.pool.deinit();
-        allocator.destroy(mirror.pool);
-    }
+    var mirror = muxrig.Mirror.init(allocator) catch fail("oom", .{});
+    defer mirror.deinit();
     mirror.applySnapshot(got.snapshot.payload) catch |err| fail("snapshot does not restore: {s}", .{@errorName(err)});
     got.snapshot.deinit(allocator);
     if (fresh) {
-        awaitText(allocator, &conn, &mirror, marker, "the session's marker");
+        awaitText(&conn, &mirror, marker, "the session's marker");
     } else {
         const txt = mirror.text() catch fail("snapshot text", .{});
         defer allocator.free(txt);
@@ -283,31 +273,14 @@ fn guiAttach(allocator: std.mem.Allocator, sock: []const u8, marker: []const u8,
     var want_buf: [32]u8 = undefined;
     const want = std.fmt.bufPrint(&want_buf, "SKEW-{d}-42", .{round}) catch unreachable;
     conn.sendFrame(.input, line) catch |err| fail("input send: {s}", .{@errorName(err)});
-    awaitText(allocator, &conn, &mirror, want, "the typed echo's output");
+    awaitText(&conn, &mirror, want, "the typed echo's output");
     conn.sendFrame(.detach, "") catch {};
 }
 
-/// Apply the stream to `mirror` until `want` shows on its screen (it may already).
-fn awaitText(allocator: std.mem.Allocator, conn: *client_mod.Conn, mirror: *muxrig.Mirror, want: []const u8, comptime what: []const u8) void {
-    const deadline = nowMs() + STEP_MS;
-    while (true) {
-        {
-            const txt = mirror.text() catch fail("screen text", .{});
-            defer allocator.free(txt);
-            if (std.mem.indexOf(u8, txt, want) != null) return;
-            if (nowMs() >= deadline)
-                fail(what ++ " ({s}) never appeared; screen:\n{s}", .{ want, std.mem.trimEnd(u8, txt, " \n") });
-        }
-        const f = conn.recvExpectFor(&.{ .events, .snapshot }, @max(deadline - nowMs(), 1)) catch |err| {
-            if (err == error.Timeout) continue;
-            fail("event stream: {s}", .{conn.attachFailure(err)});
-        };
-        defer f.deinit(allocator);
-        if (f.ftype == .snapshot)
-            mirror.applySnapshot(f.payload) catch |err| fail("resent snapshot does not restore: {s}", .{@errorName(err)})
-        else
-            mirror.applyEvents(f.payload) catch |err| fail("events do not apply: {s}", .{@errorName(err)});
-    }
+/// Follow the stream until `want` shows on the screen (it may already).
+fn awaitText(conn: *client_mod.Conn, mirror: *muxrig.Mirror, want: []const u8, comptime what: []const u8) void {
+    const seen = mirror.awaitText(conn, want, 1, STEP_MS) catch |err| fail("event stream: {s}", .{conn.attachFailure(err)});
+    if (!seen) fail(what ++ " ({s}) never appeared", .{want});
 }
 
 fn doctorProbe(allocator: std.mem.Allocator, sock: []const u8, l: Listed) void {

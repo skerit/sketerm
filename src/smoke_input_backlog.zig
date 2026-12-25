@@ -23,12 +23,14 @@
 
 const std = @import("std");
 const c = @import("c.zig").c;
-const client_mod = @import("mux/client.zig");
-const wire = @import("mux/wire.zig");
-const Pool = @import("grid/style_pool.zig").Pool;
+const clock = @import("util/clock.zig");
+const muxrig = @import("smoke/muxrig.zig");
+
+const RIG = "smoke input-backlog stage";
+const Viewer = muxrig.Viewer(RIG);
 
 fn fail(comptime msg: []const u8) noreturn {
-    std.debug.print("smoke input-backlog stage: FAIL: " ++ msg ++ "\n", .{});
+    std.debug.print(RIG ++ ": FAIL: " ++ msg ++ "\n", .{});
     std.process.exit(1);
 }
 
@@ -39,8 +41,6 @@ const LINE_LEN: usize = 64;
 /// One `.input` frame per chunk; several frames so the daemon's
 /// per-frame path is exercised with a non-empty queue already pending.
 const FRAME_BYTES: usize = 128 * 1024;
-
-const Mirror = @import("smoke/muxrig.zig").Mirror;
 
 /// Deterministic printable payload: 64-byte lines (canonical mode caps a
 /// single line at 4095 bytes; complete lines then throttle the master
@@ -57,86 +57,51 @@ pub fn fillPayload(buf: []u8) void {
     }
 }
 
-fn waitForText(allocator: std.mem.Allocator, conn: *client_mod.Conn, mirror: *Mirror, needle: []const u8, timeout_ms: i64) bool {
-    const deadline = @import("util/clock.zig").nowMs() + timeout_ms;
-    while (@import("util/clock.zig").nowMs() < deadline) {
-        const f = conn.recvFrameFor(500) catch |err| switch (err) {
-            error.Timeout => continue,
-            else => fail("stream read"),
-        };
-        defer f.deinit(allocator);
-        if (f.ftype == .events) mirror.applyEvents(f.payload) catch fail("events apply");
-        if (f.ftype == .snapshot) mirror.applySnapshot(f.payload) catch fail("snapshot apply");
-        const txt = mirror.text() catch fail("extract");
-        defer allocator.free(txt);
-        if (std.mem.indexOf(u8, txt, needle) != null) return true;
-    }
-    return false;
+/// A client that follows session `name`, which runs `script`.
+fn start(allocator: std.mem.Allocator, sock_path: []const u8, name: []const u8, script: []const u8) *Viewer {
+    muxrig.once(RIG, allocator, sock_path, .spawn, .{
+        .name = name,
+        .argv = [_][]const u8{ "/bin/sh", "-c", script },
+        .rows = @as(u16, 10),
+        .cols = @as(u16, 80),
+    }, .ok, "spawn");
+    return Viewer.attach(allocator, sock_path, name);
+}
+
+fn end(v: *Viewer, name: []const u8) void {
+    v.conn.sendJson(.kill, .{ .name = name }) catch fail("kill");
+    (v.conn.recvExpect(&.{ .ok, .gone }) catch fail("kill ok")).deinit(v.allocator);
 }
 
 pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
-    var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("connect");
-    defer conn.deinit();
-    conn.sendJson(.hello, .{ .proto = wire.PROTO_VERSION }) catch fail("hello");
-    (conn.recvExpect(&.{.welcome}) catch fail("welcome")).deinit(allocator);
-
     // Echo off so the payload does not scroll through the screen (and
     // the daemon's output path is not what we are measuring); canonical
-    // mode stays on so the trailing ^D is an EOF for md5sum.
-    conn.sendJson(.spawn, .{
-        .name = "inbacklog",
-        // Held open after DONE: a session that already exited answers the
-        // cleanup kill with `.err`, which read as a failed stage.
-        .argv = [_][]const u8{ "/bin/sh", "-c", "stty -echo; echo READY; sleep 3; md5sum; echo DONE; sleep 30" },
-        .rows = @as(u16, 10),
-        .cols = @as(u16, 80),
-    }) catch fail("spawn send");
-    (conn.recvExpect(&.{.ok}) catch fail("spawn ok")).deinit(allocator);
-
-    var mirror = Mirror{ .allocator = allocator, .pool = allocator.create(Pool) catch fail("pool") };
-    mirror.pool.* = Pool.init(allocator) catch fail("pool init");
-    defer {
-        if (mirror.screen) |s| s.deinit();
-        mirror.pool.deinit();
-        allocator.destroy(mirror.pool);
-    }
-    conn.sendJson(.attach, .{ .name = "inbacklog" }) catch fail("attach");
-    const snap = conn.recvExpect(&.{.snapshot}) catch fail("snapshot");
-    mirror.applySnapshot(snap.payload) catch fail("snapshot apply");
-    snap.deinit(allocator);
-
-    if (!waitForText(allocator, &conn, &mirror, "READY", 10_000)) fail("child never reported READY");
+    // mode stays on so the trailing ^D is an EOF for md5sum. Held open
+    // after DONE: a session that already exited answers the kill with
+    // `.err`, which read as a failed stage.
+    const v = start(allocator, sock_path, "inbacklog", "stty -echo; echo READY; sleep 3; md5sum; echo DONE; sleep 30");
+    defer v.deinit();
+    v.awaitText("READY", 10_000, "child never reported READY");
 
     const payload = allocator.alloc(u8, PAYLOAD_BYTES) catch fail("oom");
     defer allocator.free(payload);
     fillPayload(payload);
     var digest: [16]u8 = undefined;
     std.crypto.hash.Md5.hash(payload, &digest, .{});
-    var hex_buf: [32]u8 = undefined;
-    const hex = std.fmt.bufPrint(&hex_buf, "{x}", .{&digest}) catch unreachable;
+    const hex = std.fmt.bytesToHex(digest, .lower);
 
     // The child is asleep for the whole send: every byte past the
     // kernel's buffering has to be held by the daemon.
-    var off: usize = 0;
-    while (off < payload.len) {
-        const end = @min(payload.len, off + FRAME_BYTES);
-        conn.sendFrame(.input, payload[off..end]) catch fail("input send (daemon stopped reading its client?)");
-        off = end;
-    }
-    conn.sendFrame(.input, "\x04") catch fail("eof send");
-
-    if (!waitForText(allocator, &conn, &mirror, "DONE", 30_000)) {
-        fail("md5sum never finished: the daemon lost the EOF or bytes before it (truncated input)");
-    }
-    const txt = mirror.text() catch fail("extract");
-    defer allocator.free(txt);
-    if (std.mem.indexOf(u8, txt, hex) == null) {
-        std.debug.print("expected md5 {s}\nscreen:\n{s}\n", .{ hex, txt });
+    var frames = std.mem.window(u8, payload, FRAME_BYTES, FRAME_BYTES);
+    while (frames.next()) |part| v.input(part);
+    v.input("\x04");
+    v.awaitText("DONE", 30_000, "md5sum never finished: the daemon lost the EOF or bytes before it (truncated input)");
+    if ((v.mirror.count(&hex) catch fail("extract")) == 0) {
+        const txt = v.mirror.text() catch fail("extract");
+        std.debug.print("expected md5 {s}\nscreen:\n{s}\n", .{ &hex, txt });
         fail("md5 mismatch: client input was truncated or reordered on its way to the child");
     }
-
-    conn.sendJson(.kill, .{ .name = "inbacklog" }) catch fail("kill");
-    (conn.recvExpect(&.{ .ok, .gone }) catch fail("kill ok")).deinit(allocator);
+    end(v, "inbacklog");
     std.debug.print("smoke input-backlog stage: {d} KiB queued past a sleeping child arrived intact\n", .{PAYLOAD_BYTES / 1024});
 }
 
@@ -148,49 +113,24 @@ const FLOOD_INPUT_DEADLINE_MS: i64 = 5_000;
 /// slowly (a busy GUI) must still reach the child promptly: the flood only
 /// stops once the child has read one byte, so starved input fails here.
 pub fn runUnderFlood(allocator: std.mem.Allocator, sock_path: []const u8) void {
-    const clock = @import("util/clock.zig");
-    var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("flood: connect");
-    defer conn.deinit();
-    conn.sendJson(.hello, .{ .proto = wire.PROTO_VERSION }) catch fail("flood: hello");
-    (conn.recvExpect(&.{.welcome}) catch fail("flood: welcome")).deinit(allocator);
-    conn.sendJson(.spawn, .{
-        .name = "inflood",
-        .argv = [_][]const u8{ "/bin/sh", "-c", "stty -echo -icanon min 1; yes FLOODING-THE-TERMINAL & head -c 1 >/dev/null; kill $!; wait; echo; echo GOT-INPUT; sleep 30" },
-        .rows = @as(u16, 10),
-        .cols = @as(u16, 80),
-    }) catch fail("flood: spawn send");
-    (conn.recvExpect(&.{.ok}) catch fail("flood: spawn ok")).deinit(allocator);
-
-    var mirror = Mirror{ .allocator = allocator, .pool = allocator.create(Pool) catch fail("flood: pool") };
-    mirror.pool.* = Pool.init(allocator) catch fail("flood: pool init");
-    defer {
-        if (mirror.screen) |s| s.deinit();
-        mirror.pool.deinit();
-        allocator.destroy(mirror.pool);
-    }
-    conn.sendJson(.attach, .{ .name = "inflood" }) catch fail("flood: attach");
-    const snap = conn.recvExpect(&.{.snapshot}) catch fail("flood: snapshot");
-    mirror.applySnapshot(snap.payload) catch fail("flood: snapshot apply");
-    snap.deinit(allocator);
-    if (!waitForText(allocator, &conn, &mirror, "FLOODING-THE-TERMINAL", 10_000)) fail("flood: the child never started flooding");
+    const v = start(allocator, sock_path, "inflood", "stty -echo -icanon min 1; yes FLOODING-THE-TERMINAL & head -c 1 >/dev/null; kill $!; wait; echo; echo GOT-INPUT; sleep 30");
+    defer v.deinit();
+    v.awaitText("FLOODING-THE-TERMINAL", 10_000, "flood: the child never started flooding");
 
     // Let the flood build a backlog while this client reads slowly.
     const flood_until = clock.nowMs() + 1_000;
     while (clock.nowMs() < flood_until) {
-        const f = conn.recvFrameFor(100) catch |err| switch (err) {
+        const f = v.conn.recvFrameFor(100) catch |err| switch (err) {
             error.Timeout => continue,
             else => fail("flood: stream read"),
         };
         f.deinit(allocator);
         _ = c.usleep(2_000);
     }
-    conn.sendFrame(.input, "x") catch fail("flood: input send (the daemon stopped reading its client)");
+    v.input("x");
     const sent_at = clock.nowMs();
-    if (!waitForText(allocator, &conn, &mirror, "GOT-INPUT", FLOOD_INPUT_DEADLINE_MS))
-        fail("flood: a keystroke sent while the child flooded its terminal never reached it (input starved by output)");
+    v.awaitText("GOT-INPUT", FLOOD_INPUT_DEADLINE_MS, "flood: a keystroke sent while the child flooded its terminal never reached it (input starved by output)");
     const took = clock.nowMs() - sent_at;
-
-    conn.sendJson(.kill, .{ .name = "inflood" }) catch fail("flood: kill");
-    (conn.recvExpect(&.{ .ok, .gone }) catch fail("flood: kill ok")).deinit(allocator);
+    end(v, "inflood");
     std.debug.print("smoke input-backlog stage: a keystroke reached a flooding child in {d} ms\n", .{took});
 }

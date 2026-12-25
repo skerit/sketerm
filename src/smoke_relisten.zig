@@ -26,7 +26,6 @@ const client_mod = @import("mux/client.zig");
 const relisten = @import("mux/relisten.zig");
 const Daemon = @import("mux/daemon.zig").Daemon;
 const procinv = @import("procinv.zig");
-const Pool = @import("grid/style_pool.zig").Pool;
 
 const RIG = "smoke-relisten";
 const SESSION = "keep";
@@ -75,40 +74,24 @@ const Listing = struct {
     sessions: []struct { name: []const u8 = "" } = &.{},
 };
 
-/// The daemon that answers `conn`, and whether it lists the session.
-fn listOn(allocator: std.mem.Allocator, conn: *client_mod.Conn) struct { daemon: c.pid_t, has_session: bool } {
-    conn.sendFrame(.list, "") catch fail("list send");
-    const f = conn.recvExpectFor(&.{.welcome}, 10_000) catch fail("list reply");
-    defer f.deinit(allocator);
-    const parsed = std.json.parseFromSlice(Listing, allocator, f.payload, .{ .ignore_unknown_fields = true }) catch fail("list parse");
-    defer parsed.deinit();
-    var has = false;
-    for (parsed.value.sessions) |s| has = has or std.mem.eql(u8, s.name, SESSION);
-    return .{ .daemon = parsed.value.daemon_pid, .has_session = has };
-}
-
 /// The reconnect reached the original daemon, which still holds the session with the marker on screen.
 fn expectOriginal(allocator: std.mem.Allocator, conn: *client_mod.Conn, original: c.pid_t, comptime what: []const u8) void {
-    const l = listOn(allocator, conn);
-    if (l.daemon != original) {
-        std.debug.print(RIG ++ ": " ++ what ++ ": answered by pid {d}, original {d}\n", .{ l.daemon, original });
+    const l = muxrig.list(Listing, RIG, conn);
+    defer l.deinit();
+    if (l.value.daemon_pid != original) {
+        std.debug.print(RIG ++ ": " ++ what ++ ": answered by pid {d}, original {d}\n", .{ l.value.daemon_pid, original });
         fail(what ++ ": not the original daemon");
     }
-    if (!l.has_session) fail(what ++ ": the original session is not listed");
+    for (l.value.sessions) |s| {
+        if (std.mem.eql(u8, s.name, SESSION)) break;
+    } else fail(what ++ ": the original session is not listed");
     conn.sendJson(.attach, .{ .name = SESSION }) catch fail(what ++ ": attach send");
     const snap = conn.recvExpectFor(&.{.snapshot}, 10_000) catch fail(what ++ ": attach snapshot");
     defer snap.deinit(allocator);
-    var mirror = muxrig.Mirror{ .allocator = allocator, .pool = allocator.create(Pool) catch fail("oom") };
-    mirror.pool.* = Pool.init(allocator) catch fail("pool");
-    defer {
-        if (mirror.screen) |s| s.deinit();
-        mirror.pool.deinit();
-        allocator.destroy(mirror.pool);
-    }
-    mirror.applySnapshot(snap.payload) catch fail(what ++ ": snapshot apply");
-    const txt = mirror.text() catch fail(what ++ ": text");
-    defer allocator.free(txt);
-    if (std.mem.indexOf(u8, txt, MARKER) == null) fail(what ++ ": the marker is gone from the session's screen");
+    var mirror = muxrig.Mirror.init(allocator) catch fail("oom");
+    defer mirror.deinit();
+    mirror.apply(snap) catch fail(what ++ ": snapshot apply");
+    if ((mirror.count(MARKER) catch fail(what ++ ": text")) == 0) fail(what ++ ": the marker is gone from the session's screen");
 }
 
 /// Every daemon-role process whose own environment names `rt`; exactly `original` must be one.
@@ -162,8 +145,7 @@ fn waitServed(allocator: std.mem.Allocator, sock: []const u8, ms: i64, comptime 
     const deadline = clock.nowMs() + ms;
     while (clock.nowMs() < deadline) {
         if (relisten.socketPathState(sock) == .live) {
-            const raw = client_mod.Conn.connect(allocator, sock) catch fail(what ++ ": connect");
-            return client_mod.Conn.probe(allocator, raw) catch fail(what ++ ": probe");
+            return client_mod.Conn.connectProbed(allocator, sock) catch fail(what ++ ": connect");
         }
         _ = c.usleep(25_000);
     }
@@ -211,7 +193,9 @@ pub fn run(allocator: std.mem.Allocator) void {
     {
         var conn = client_mod.Conn.connectLocalAutostart(allocator) catch fail("first autostart");
         defer conn.deinit();
-        original = listOn(allocator, &conn).daemon;
+        const l = muxrig.list(Listing, RIG, &conn);
+        defer l.deinit();
+        original = l.value.daemon_pid;
         if (original <= 0) fail("daemon pid not listed");
         muxrig.spawnCat(RIG, allocator, &conn, SESSION);
         muxrig.attachAndEcho(RIG, allocator, &conn, SESSION, MARKER);

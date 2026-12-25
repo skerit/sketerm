@@ -19,66 +19,40 @@ const lifetime = @import("util/lifetime.zig");
 const clock = @import("util/clock.zig");
 const Daemon = @import("mux/daemon.zig").Daemon;
 const muxrig = @import("smoke/muxrig.zig");
-const client_mod = @import("mux/client.zig");
-const wire = @import("mux/wire.zig");
+const patience = @import("smoke/patience.zig");
+
+const RIG = "smoke-broker";
 
 fn fail(comptime msg: []const u8) noreturn {
     std.debug.print("smoke-broker: FAIL: " ++ msg ++ "\n", .{});
     std.process.exit(1);
 }
 
-fn helloOk(allocator: std.mem.Allocator, conn: *client_mod.Conn) void {
-    conn.sendJson(.hello, .{ .proto = wire.PROTO_VERSION }) catch fail("hello send");
-    (conn.recvExpect(&.{.welcome}) catch fail("welcome")).deinit(allocator);
-}
-
-fn spawnCat(allocator: std.mem.Allocator, conn: *client_mod.Conn, name: []const u8) void {
-    muxrig.spawnCat("smoke-broker", allocator, conn, name);
-}
-
 /// Attach, type `token`, and confirm it echoes back on the session's screen
 /// (cat echoes stdin; the PTY echoes too). Detaches when done.
 fn attachAndEcho(allocator: std.mem.Allocator, sock_path: []const u8, name: []const u8, token: []const u8) void {
-    var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("echo connect");
+    var conn = muxrig.connect(RIG, allocator, sock_path, "echo");
     defer conn.deinit();
-    helloOk(allocator, &conn);
-    muxrig.attachAndEcho("smoke-broker", allocator, &conn, name, token);
+    muxrig.attachAndEcho(RIG, allocator, &conn, name, token);
 }
 
 const SessList = struct {
-    proto: u32 = 0,
     daemon_pid: c.pid_t = 0,
-    sessions: []struct {
-        name: []const u8 = "",
-        rows: u16 = 0,
-        cols: u16 = 0,
-        clients: u32 = 0,
-        exited: bool = false,
-        /// Its program, a child of its worker.
-        pid: c.pid_t = 0,
-    } = &.{},
+    /// `pid` is the session's program, a child of its worker.
+    sessions: []struct { name: []const u8 = "", exited: bool = false, pid: c.pid_t = 0 } = &.{},
 };
 
 /// Fetch the broker's session list; caller must call `.deinit()`.
 fn listSessions(allocator: std.mem.Allocator, sock_path: []const u8) std.json.Parsed(SessList) {
-    var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("list connect");
+    var conn = muxrig.connect(RIG, allocator, sock_path, "list");
     defer conn.deinit();
-    helloOk(allocator, &conn);
-    conn.sendFrame(.list, "") catch fail("list send");
-    const f = conn.recvExpect(&.{.welcome}) catch fail("list welcome");
-    defer f.deinit(allocator);
-    // alloc_always: copy every string into the Parsed's arena so the result
-    // stays valid after we free `f` (the frame payload) below.
-    return std.json.parseFromSlice(SessList, allocator, f.payload, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    }) catch fail("list parse");
+    return muxrig.list(SessList, RIG, &conn);
 }
 
 const ListedState = enum { absent, live, exited };
 
 fn sessionState(sock_path: []const u8, allocator: std.mem.Allocator, name: []const u8) ListedState {
-    var lst = listSessions(allocator, sock_path);
+    const lst = listSessions(allocator, sock_path);
     defer lst.deinit();
     for (lst.value.sessions) |s| {
         if (std.mem.eql(u8, s.name, name)) return if (s.exited) .exited else .live;
@@ -86,19 +60,35 @@ fn sessionState(sock_path: []const u8, allocator: std.mem.Allocator, name: []con
     return .absent;
 }
 
-fn hasSession(sock_path: []const u8, allocator: std.mem.Allocator, name: []const u8) bool {
-    var lst = listSessions(allocator, sock_path);
-    defer lst.deinit();
-    for (lst.value.sessions) |s| {
-        if (std.mem.eql(u8, s.name, name)) return true;
+/// The program of a listed session; its worker tells the pid after the spawn.
+fn programOf(sock_path: []const u8, allocator: std.mem.Allocator, name: []const u8) c.pid_t {
+    const deadline = clock.nowMs() + patience.wait(5_000);
+    while (clock.nowMs() < deadline) : (_ = c.usleep(20_000)) {
+        const lst = listSessions(allocator, sock_path);
+        defer lst.deinit();
+        for (lst.value.sessions) |s| if (s.pid > 0 and std.mem.eql(u8, s.name, name)) return s.pid;
     }
-    return false;
+    fail("the broker lists no program of the session");
 }
 
-fn sessionCount(sock_path: []const u8, allocator: std.mem.Allocator) usize {
-    var lst = listSessions(allocator, sock_path);
-    defer lst.deinit();
-    return lst.value.sessions.len;
+/// Wait until the broker lists exactly `names`: its workers tell it by
+/// themselves, and it hears of one that ended by its socket.
+fn expectSessions(sock_path: []const u8, allocator: std.mem.Allocator, names: []const []const u8, comptime what: []const u8) void {
+    const deadline = clock.nowMs() + patience.wait(5_000);
+    while (true) {
+        const lst = listSessions(allocator, sock_path);
+        defer lst.deinit();
+        var found: usize = 0;
+        for (lst.value.sessions) |s| for (names) |n| {
+            if (std.mem.eql(u8, s.name, n)) found += 1;
+        };
+        if (found == names.len and lst.value.sessions.len == names.len) return;
+        if (clock.nowMs() > deadline) {
+            for (lst.value.sessions) |s| std.debug.print(RIG ++ ": listed: {s}\n", .{s.name});
+            fail(what);
+        }
+        _ = c.usleep(20_000);
+    }
 }
 
 /// ppid of `pid` from /proc/<pid>/stat, or -1. comm (field 2) is wrapped in
@@ -222,7 +212,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // SKETERM_SMOKE_BROKER_BIN, an exec'd daemon binary such as the
     // static-musl build). Its exit status at the end carries the
     // daemon-side leak verdict and any worker failure.
-    const bpid = muxrig.forkBroker("smoke-broker", sock_path);
+    const bpid = muxrig.forkBroker(RIG, sock_path);
     {
         var initial = listSessions(allocator, sock_path);
         defer initial.deinit();
@@ -248,29 +238,25 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     //    down and be reaped once its exit hold ends (no orphan, no stale
     //    `list` entry) — nobody kills it. Done first, on a clean slate, so the ephemeral worker is the
     //    broker's only child and `firstChildOf` finds it unambiguously. ──
-    {
-        var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("eph connect");
-        defer conn.deinit();
-        helloOk(allocator, &conn);
-        conn.sendJson(.spawn, .{
-            .name = "ephemeral",
-            .argv = [_][]const u8{ "sh", "-c", "sleep 0.4" },
-            .rows = @as(u16, 24),
-            .cols = @as(u16, 80),
-        }) catch fail("eph spawn send");
-        (conn.recvExpect(&.{.ok}) catch fail("eph spawn ok")).deinit(allocator);
-    }
-    _ = c.usleep(150_000); // still sleeping
+    var go_buf: [128]u8 = undefined;
+    const go = std.fmt.bufPrintSentinel(&go_buf, "{s}/go", .{std.fs.path.dirname(sock_path).?}, 0) catch unreachable;
+    muxrig.once(RIG, allocator, sock_path, .spawn, .{
+        .name = "ephemeral",
+        .argv = [_][]const u8{ "sh", "-c", "while [ ! -e $0 ]; do sleep 0.02; done", go },
+        .rows = @as(u16, 24),
+        .cols = @as(u16, 80),
+    }, .ok, "eph");
     const eph_pid = firstChildOf(bpid);
     if (eph_pid <= 0) fail("eph: no worker process while alive");
     if (sessionState(sock_path, allocator, "ephemeral") != .live) fail("eph: not listed as live while alive");
+    _ = c.close(c.open(go.ptr, c.O_WRONLY | c.O_CREAT, @as(c.mode_t, 0o600))); // it may end now
     // Nobody ever attached, so the worker holds the exited session for its
     // spawner's attach (`Daemon.exit_hold_ms`): listed as exited, worker
     // alive. Only once the hold ends is it dropped and the worker reaped.
     const hold_ms: i64 = comptime reflect.defaultValue(Daemon, "exit_hold_ms").?;
     var waited: usize = 0;
     while (sessionState(sock_path, allocator, "ephemeral") == .live) : (waited += 1) {
-        if (waited >= 40) fail("eph: clean exit never listed as exited");
+        if (waited >= 200) fail("eph: clean exit never listed as exited");
         _ = c.usleep(50_000);
     }
     const exited_seen_ms = clock.nowMs();
@@ -285,21 +271,19 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (clock.nowMs() - exited_seen_ms < hold_ms - 500) fail("eph: clean-exited session dropped before its hold ended");
     waited = 0;
     while (ppidOf(eph_pid) == bpid) : (waited += 1) {
-        if (waited >= 40) fail("eph: clean-exited worker not reaped (still a child of the broker)");
+        if (waited >= 200) fail("eph: clean-exited worker not reaped (still a child of the broker)");
         _ = c.usleep(50_000);
     }
     std.debug.print("smoke-broker: clean-exit hold + reaping ok\n", .{});
 
     // ── spawn two sessions; each forks a worker ──
     {
-        var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("spawn connect");
+        var conn = muxrig.connect(RIG, allocator, sock_path, "spawn");
         defer conn.deinit();
-        helloOk(allocator, &conn);
-        spawnCat(allocator, &conn, "alpha");
-        spawnCat(allocator, &conn, "beta");
+        muxrig.spawnCat(RIG, allocator, &conn, "alpha");
+        muxrig.spawnCat(RIG, allocator, &conn, "beta");
     }
-    _ = c.usleep(300_000); // let workers push their first metadata
-    if (sessionCount(sock_path, allocator) != 2) fail("list: expected 2 sessions after spawn");
+    expectSessions(sock_path, allocator, &.{ "alpha", "beta" }, "list: expected 2 sessions after spawn");
     std.debug.print("smoke-broker: spawn x2 + list ok\n", .{});
 
     // ── attach + input echo through the broker (fd-passing) ──
@@ -311,81 +295,58 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // forwards 'N' to the broker, which owns the name table and answers 'n';
     // the rename is broker-authoritative and single-step. ──
     {
-        var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("rename connect");
+        var conn = muxrig.connect(RIG, allocator, sock_path, "rename");
         defer conn.deinit();
-        helloOk(allocator, &conn);
-        conn.sendJson(.attach, .{ .name = "alpha", .kind = "gui" }) catch fail("rename attach");
-        (conn.recvExpect(&.{.snapshot}) catch fail("rename snapshot")).deinit(allocator);
-        conn.sendJson(.rename, .{ .name = "alpha", .new_name = "alpha2" }) catch fail("rename send");
-        (conn.recvExpect(&.{.ok}) catch fail("rename ok")).deinit(allocator);
-        conn.sendJson(.rename, .{ .name = "alpha2", .new_name = "beta" }) catch fail("duplicate rename send");
-        (conn.recvExpect(&.{.err}) catch fail("duplicate rename not refused")).deinit(allocator);
+        muxrig.tell(RIG, &conn, .attach, .{ .name = "alpha", .kind = "gui" }, .snapshot, "rename");
+        muxrig.tell(RIG, &conn, .rename, .{ .name = "alpha", .new_name = "alpha2" }, .ok, "attached client");
+        muxrig.tell(RIG, &conn, .rename, .{ .name = "alpha2", .new_name = "beta" }, .err, "attached client, to a taken name");
     }
-    if (hasSession(sock_path, allocator, "alpha")) fail("rename: old name still present");
-    if (!hasSession(sock_path, allocator, "alpha2")) fail("rename: new name missing");
-    if (!hasSession(sock_path, allocator, "beta")) fail("rename: duplicate refusal disturbed sibling");
+    expectSessions(sock_path, allocator, &.{ "alpha2", "beta" }, "rename: the list is not alpha2 and beta");
     attachAndEcho(allocator, sock_path, "alpha2", "RENAMED-RECONNECT-17");
     std.debug.print("smoke-broker: attached-client broker-authoritative rename + reconnect ok\n", .{});
 
     // ── graceful kill ──
-    {
-        var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("kill connect");
-        defer conn.deinit();
-        helloOk(allocator, &conn);
-        conn.sendJson(.kill, .{ .name = "beta" }) catch fail("kill send");
-        (conn.recvExpect(&.{.ok}) catch fail("kill ok")).deinit(allocator);
-    }
-    _ = c.usleep(300_000);
-    if (hasSession(sock_path, allocator, "beta")) fail("kill: session still listed");
-    if (sessionCount(sock_path, allocator) != 1) fail("kill: expected 1 session left");
+    muxrig.once(RIG, allocator, sock_path, .kill, .{ .name = "beta" }, .ok, "graceful");
+    expectSessions(sock_path, allocator, &.{"alpha2"}, "kill: expected 1 session left");
     std.debug.print("smoke-broker: graceful kill ok\n", .{});
 
     // ── crash isolation: spawn a victim, crash its worker, confirm the
     //    broker + the surviving session keep working and no zombie is left ──
     {
-        var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("victim connect");
+        var conn = muxrig.connect(RIG, allocator, sock_path, "victim");
         defer conn.deinit();
-        helloOk(allocator, &conn);
-        spawnCat(allocator, &conn, "victim");
+        muxrig.spawnCat(RIG, allocator, &conn, "victim");
     }
-    _ = c.usleep(300_000);
-    if (sessionCount(sock_path, allocator) != 2) fail("victim spawn: expected 2 sessions");
+    expectSessions(sock_path, allocator, &.{ "alpha2", "victim" }, "victim spawn: expected 2 sessions");
 
-    // Find its worker process (a child of the broker) and end it as a fault
-    // would: that also leaves a record, and nothing that it started may have
-    // inherited how.
-    const program = blk: {
-        var lst = listSessions(allocator, sock_path);
-        defer lst.deinit();
-        for (lst.value.sessions) |s| if (std.mem.eql(u8, s.name, "victim")) break :blk s.pid;
-        fail("the victim is not listed");
-    };
+    // End its worker (a child of the broker) as a fault would: that also
+    // leaves a record, and nothing that it started may have inherited how.
+    const program = programOf(sock_path, allocator, "victim");
     const victim_pid = ppidOf(program);
-    if (victim_pid <= 0 or ppidOf(victim_pid) != bpid) fail("could not find a worker process to kill");
+    if (victim_pid <= 0 or ppidOf(victim_pid) != bpid) fail("could not find a worker process to crash");
     defaultSignals(program);
     noCoreDumps(victim_pid);
     _ = c.kill(victim_pid, c.SIGSEGV);
-    var ending: usize = 0;
-    while (ppidOf(victim_pid) == bpid and ending < 300) : (ending += 1) _ = c.usleep(100_000);
 
-    // Broker still alive?
-    if (c.kill(bpid, 0) != 0) fail("broker died when a worker crashed");
-    // Down to one session (the killed worker dropped via control EOF).
-    if (sessionCount(sock_path, allocator) != 1) fail("isolation: dead worker not dropped from list");
-    // No zombie left behind (the broker's waitpid reaping ran). A reaped pid
-    // returns -1 from ppidOf (no /proc entry); a zombie would still be a child
-    // of the broker — so simply assert it's no longer the broker's child.
-    if (ppidOf(victim_pid) == bpid) fail("isolation: crashed worker still a live child of the broker");
+    // The crashed worker's session drops from the list (control EOF); the
+    // broker, still there to say so, keeps the other one.
+    const isolated_by = clock.nowMs() + patience.wait(5_000);
+    const survivor = while (true) {
+        const lst = listSessions(allocator, sock_path);
+        defer lst.deinit();
+        if (lst.value.sessions.len == 1) break allocator.dupe(u8, lst.value.sessions[0].name) catch fail("oom");
+        if (clock.nowMs() > isolated_by) fail("isolation: dead worker not dropped from list, or its sibling is");
+        _ = c.usleep(20_000);
+    };
+    defer allocator.free(survivor);
+    // No zombie left behind (the broker's waitpid reaping ran): a zombie
+    // would still be a child of the broker.
+    while (ppidOf(victim_pid) == bpid) : (_ = c.usleep(20_000)) {
+        if (clock.nowMs() > isolated_by) fail("isolation: crashed worker still a child of the broker");
+    }
     crashRecorded(victim_pid, "sketerm-mux session 'victim'");
 
     // The surviving session still echoes (proves it was unaffected).
-    const survivor = blk: {
-        var lst = listSessions(allocator, sock_path);
-        defer lst.deinit();
-        if (lst.value.sessions.len == 0) fail("isolation: no surviving session");
-        break :blk allocator.dupe(u8, lst.value.sessions[0].name) catch fail("oom");
-    };
-    defer allocator.free(survivor);
     attachAndEcho(allocator, sock_path, survivor, "SURVIVOR-OK-7");
     std.debug.print("smoke-broker: crash isolation (SIGSEGV worker) ok, with a record\n", .{});
 
@@ -432,18 +393,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     //    buffer, and the client sleeps past the old 8x50ms final flush —
     //    only the bounded worker linger gets the tail across. ──
     {
-        var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("pm connect");
+        var conn = muxrig.connect(RIG, allocator, sock_path, "pm");
         defer conn.deinit();
-        helloOk(allocator, &conn);
-        conn.sendJson(.spawn, .{
+        muxrig.tell(RIG, &conn, .spawn, .{
             .name = "pm",
             .argv = [_][]const u8{ "sh", "-c", "dd if=/dev/zero bs=1000 count=2000 2>/dev/null | tr '\\0' x; echo; echo SKLOG-SENTINEL; exit 7" },
             .rows = @as(u16, 24),
             .cols = @as(u16, 80),
-        }) catch fail("pm spawn send");
-        (conn.recvExpect(&.{.ok}) catch fail("pm spawn ok")).deinit(allocator);
-        conn.sendJson(.attach, .{ .name = "pm", .kind = "mcp" }) catch fail("pm attach");
-        (conn.recvExpect(&.{.snapshot}) catch fail("pm snapshot")).deinit(allocator);
+        }, .ok, "pm");
+        muxrig.tell(RIG, &conn, .attach, .{ .name = "pm", .kind = "mcp" }, .snapshot, "pm");
         // Do not read anything: the backlog piles up worker-side.
         _ = c.usleep(2_500_000);
         var got_log = false;
@@ -478,13 +436,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     //    broker answers from its worker table, so the race lives here).
     //    The survivor has proved its point; retire it so the stage
     //    starts from an idle broker. ──
-    {
-        var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("survivor kill connect");
-        defer conn.deinit();
-        helloOk(allocator, &conn);
-        conn.sendJson(.kill, .{ .name = survivor }) catch fail("survivor kill send");
-        (conn.recvExpect(&.{.ok}) catch fail("survivor kill ok")).deinit(allocator);
-    }
+    muxrig.once(RIG, allocator, sock_path, .kill, .{ .name = survivor }, .ok, "survivor");
     @import("smoke_quit_idle.zig").run(allocator, sock_path);
 
     // Peer messaging between real MCP servers (shared stage, also run by
@@ -502,13 +454,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // hanging the rig, but reaching it is itself a failure. The budget is
     // 10s: retiring means reaping every worker, and on a loaded CI host
     // that is slow, not wedged.
-    {
-        var conn = client_mod.Conn.connect(allocator, sock_path) catch fail("shutdown connect");
-        defer conn.deinit();
-        conn.sendFrame(.shutdown, "") catch fail("shutdown: the shutdown frame could not be sent");
-    }
-    muxrig.waitBroker("smoke-broker", bpid, 10_000);
-    muxrig.tidy("smoke-broker", std.fs.path.dirname(sock_path).?);
+    muxrig.shutdown(RIG, allocator, sock_path);
+    muxrig.waitBroker(RIG, bpid, 10_000);
+    muxrig.tidy(RIG, std.fs.path.dirname(sock_path).?);
     @import("smoke_peers.zig").tidy("smoke-broker");
 
     std.debug.print("smoke-broker: PASS\n", .{});
