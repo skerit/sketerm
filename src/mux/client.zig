@@ -2553,33 +2553,43 @@ pub fn connectPanelRequester(allocator: std.mem.Allocator, sock_path: []const u8
     return connectPanelRequesterUntil(allocator, sock_path, session, nowMs() + @max(timeout_ms, 0), &active);
 }
 
+/// Lets a peer that stalls on purpose go on once the test has what it waited for.
+const TestOver = struct {
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn set(self: *TestOver) void {
+        self.done.store(true, .release);
+    }
+
+    fn wait(self: *TestOver, max_ms: i64) void {
+        const until = nowMs() + max_ms;
+        while (!self.done.load(.acquire) and nowMs() < until) _ = c.usleep(2_000);
+    }
+};
+
 test "panel requester connect, hello, and attach share one absolute deadline" {
     const t = std.testing;
     var path_buf: [256:0]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-panel-connect-deadline-{d}.sock", .{c.getpid()}, 0);
     _ = c.unlink(path.ptr);
     defer _ = c.unlink(path.ptr);
-    const listener = @import("../util/platform.zig").socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
-    try t.expect(listener >= 0);
+    const listener = try panelAttachListener(path);
     defer _ = c.close(listener);
-    var addr: c.struct_sockaddr_un = undefined;
-    try sockpath.fillSockaddrUn(&addr, path);
-    try t.expectEqual(@as(c_int, 0), c.bind(listener, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)));
-    try t.expectEqual(@as(c_int, 0), c.listen(listener, 1));
 
     const Stall = struct {
-        fd: c_int,
-        fn run(self: @This()) void {
-            const accepted = c.accept(self.fd, null, null);
+        fn run(fd: c_int, over: *TestOver) void {
+            const accepted = c.accept(fd, null, null);
             if (accepted < 0) return;
             defer _ = c.close(accepted);
             var buf: [256]u8 = undefined;
             _ = c.read(accepted, &buf, buf.len);
-            _ = c.usleep(250_000);
+            over.wait(1_500);
         }
     };
-    const thread = try std.Thread.spawn(.{}, Stall.run, .{Stall{ .fd = listener }});
+    var over: TestOver = .{};
+    const thread = try std.Thread.spawn(.{}, Stall.run, .{ listener, &over });
     defer thread.join();
+    defer over.set();
     var active: FdCancel = .{};
     const start = nowMs();
     try t.expectError(
@@ -2614,14 +2624,16 @@ test "a bounded connect gives up on a daemon that stopped accepting" {
 
     // Makes room late, so an unbounded connect fails here instead of hanging.
     const Relief = struct {
-        fn run(fd: c_int) void {
-            _ = c.usleep(1_500_000);
+        fn run(fd: c_int, over: *TestOver) void {
+            over.wait(1_500);
             const accepted = c.accept(fd, null, null);
             if (accepted >= 0) _ = c.close(accepted);
         }
     };
-    const thread = try std.Thread.spawn(.{}, Relief.run, .{listener});
+    var over: TestOver = .{};
+    const thread = try std.Thread.spawn(.{}, Relief.run, .{ listener, &over });
     defer thread.join();
+    defer over.set();
     const start = nowMs();
     try t.expectError(error.DaemonBusy, Conn.connectProbedWithin(t.allocator, path, 100));
     try t.expect(nowMs() - start < 1_000);
@@ -2713,91 +2725,36 @@ fn panelAttachListener(path: [:0]const u8) !c_int {
     return listener;
 }
 
-test "panel-only attach rejects missing empty and truncated immutable origin metadata" {
+test "panel-only attach takes only a complete identity, and only the expected one" {
     const t = std.testing;
-    const replies = [_][]const u8{
-        "{\"ok\":true,\"panel_only\":true}",
-        "{\"ok\":true,\"panel_only\":true,\"origin_name\":\"valid\"}",
-        "{\"ok\":true,\"panel_only\":true,\"origin_name\":\"\",\"origin_id\":\"00000000000000000000000000000001\"}",
-        "{\"ok\":true,\"panel_only\":true,\"origin_name\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"origin_id\":\"00000000000000000000000000000001\"}",
-        "{\"ok\":true,\"panel_only\":false,\"origin_name\":\"valid\",\"origin_id\":\"00000000000000000000000000000001\"}",
-    };
-    for (replies, 0..) |reply, i| {
+    const origin = "10000000000000000000000000000001";
+    for ([_]struct { anyerror, wire.FrameType, []const u8 }{
+        .{ error.MalformedPanelAttachMetadata, .ok, "{\"ok\":true,\"panel_only\":true}" },
+        .{ error.MalformedPanelAttachMetadata, .ok, "{\"ok\":true,\"panel_only\":true,\"origin_name\":\"valid\"}" },
+        .{ error.MalformedPanelAttachMetadata, .ok, "{\"ok\":true,\"panel_only\":true,\"origin_name\":\"\",\"origin_id\":\"" ++ origin ++ "\"}" },
+        // A name of 65 bytes was cut somewhere.
+        .{ error.MalformedPanelAttachMetadata, .ok, "{\"ok\":true,\"panel_only\":true,\"origin_name\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"origin_id\":\"" ++ origin ++ "\"}" },
+        .{ error.MalformedPanelAttachMetadata, .ok, "{\"ok\":true,\"panel_only\":false,\"origin_name\":\"valid\",\"origin_id\":\"" ++ origin ++ "\"}" },
+        .{ error.SessionOriginMismatch, .ok, "{\"ok\":true,\"panel_only\":true,\"origin_name\":\"replacement\",\"origin_id\":\"20000000000000000000000000000002\"}" },
+        .{ error.PanelSessionNotFound, .err, "{\"error\":\"no such session\"}" },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("reply: {s}\n", .{case[2]});
         var path_buf: [256:0]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-panel-metadata-{d}-{d}.sock", .{ c.getpid(), i }, 0);
+        const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-panel-attach-{d}-{d}.sock", .{ c.getpid(), i }, 0);
         _ = c.unlink(path.ptr);
         defer _ = c.unlink(path.ptr);
         const listener = try panelAttachListener(path);
         defer _ = c.close(listener);
         const thread = try std.Thread.spawn(.{}, PanelAttachReplyScript.run, .{PanelAttachReplyScript{
             .listener = listener,
-            .reply = reply,
+            .reply = case[2],
+            .ftype = case[1],
         }});
+        defer thread.join();
         var active: FdCancel = .{};
-        try t.expectError(
-            error.MalformedPanelAttachMetadata,
-            connectPanelRequesterUntil(t.allocator, path, "requested-alias", nowMs() + 2_000, &active),
-        );
-        thread.join();
+        try t.expectError(case[0], connectPanelRequesterUntilExpected(t.allocator, path, "reused", origin, nowMs() + 2_000, &active));
         try t.expectEqual(@as(c_int, -1), active.fd.load(.acquire));
     }
-}
-
-test "panel-only attach reports a valid unexpected origin id as an identity mismatch" {
-    const t = std.testing;
-    var path_buf: [256:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-panel-id-mismatch-{d}.sock", .{c.getpid()}, 0);
-    _ = c.unlink(path.ptr);
-    defer _ = c.unlink(path.ptr);
-    const listener = try panelAttachListener(path);
-    defer _ = c.close(listener);
-    const thread = try std.Thread.spawn(.{}, PanelAttachReplyScript.run, .{PanelAttachReplyScript{
-        .listener = listener,
-        .reply = "{\"ok\":true,\"panel_only\":true,\"origin_name\":\"replacement\",\"origin_id\":\"20000000000000000000000000000002\"}",
-    }});
-    var active: FdCancel = .{};
-    try t.expectError(
-        error.SessionOriginMismatch,
-        connectPanelRequesterUntilExpected(
-            t.allocator,
-            path,
-            "reused",
-            "10000000000000000000000000000001",
-            nowMs() + 2_000,
-            &active,
-        ),
-    );
-    thread.join();
-    try t.expectEqual(@as(c_int, -1), active.fd.load(.acquire));
-}
-
-test "panel-only attach returns a typed no-such-session error" {
-    const t = std.testing;
-    var path_buf: [256:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-panel-no-session-{d}.sock", .{c.getpid()}, 0);
-    _ = c.unlink(path.ptr);
-    defer _ = c.unlink(path.ptr);
-    const listener = try panelAttachListener(path);
-    defer _ = c.close(listener);
-    const thread = try std.Thread.spawn(.{}, PanelAttachReplyScript.run, .{PanelAttachReplyScript{
-        .listener = listener,
-        .reply = "{\"error\":\"no such session\"}",
-        .ftype = .err,
-    }});
-    var active: FdCancel = .{};
-    try t.expectError(
-        error.PanelSessionNotFound,
-        connectPanelRequesterUntilExpected(
-            t.allocator,
-            path,
-            "gone",
-            "10000000000000000000000000000001",
-            nowMs() + 2_000,
-            &active,
-        ),
-    );
-    thread.join();
-    try t.expectEqual(@as(c_int, -1), active.fd.load(.acquire));
 }
 
 test "panel requester attach errors preserve daemon diagnostics and classify known absence" {
