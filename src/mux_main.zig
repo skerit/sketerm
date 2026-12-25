@@ -317,10 +317,6 @@ fn runProxy(allocator: std.mem.Allocator) u8 {
 fn pumpStdio(fd: c_int) u8 {
     const cc = @import("c.zig").c;
     defer _ = cc.close(fd);
-    var fds = [_]cc.struct_pollfd{
-        .{ .fd = 0, .events = cc.POLLIN, .revents = 0 },
-        .{ .fd = fd, .events = cc.POLLIN, .revents = 0 },
-    };
     // Test hook: SKETERM_MUX_DELAY_MS sleeps before forwarding each
     // chunk in both directions, simulating a high-latency link
     // (RTT ≈ 2 × value) for predictive-echo testing.
@@ -329,27 +325,9 @@ fn pumpStdio(fd: c_int) u8 {
         const span = std.mem.span(@as([*:0]const u8, @ptrCast(v)));
         if (std.fmt.parseInt(c_uint, span, 10)) |ms| delay_us = ms * 1000 else |_| {}
     }
-
-    var buf: [32768]u8 = undefined;
-    while (true) {
-        if (cc.poll(&fds, fds.len, -1) < 0) continue;
-        if (fds[0].revents & (cc.POLLIN | cc.POLLHUP) != 0) {
-            const n = cc.read(0, &buf, buf.len);
-            if (n <= 0) return 0;
-            if (delay_us != 0) _ = cc.usleep(delay_us);
-            if (!writeFull(fd, buf[0..@intCast(n)])) return 0;
-        }
-        if (fds[1].revents & (cc.POLLIN | cc.POLLHUP) != 0) {
-            const n = cc.read(fd, &buf, buf.len);
-            if (n <= 0) return 0;
-            if (delay_us != 0) _ = cc.usleep(delay_us);
-            if (!writeFull(1, buf[0..@intCast(n)])) return 0;
-        }
-        if (fds[0].revents & cc.POLLERR != 0 or fds[1].revents & cc.POLLERR != 0) return 0;
-    }
+    @import("util/fdio.zig").bridge(0, 1, fd, delay_us);
+    return 0;
 }
-
-const writeFull = @import("util/fdio.zig").writeAll;
 
 // ── UDP transport (mosh-style) ──────────────────────────────────
 
