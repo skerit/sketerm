@@ -2507,7 +2507,6 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     const open = roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"new_web_tab\"}\n") orelse
         return "new_web_tab action roundtrip failed";
     allocator.free(open);
-    _ = app.waitIdle(300, 5_000);
 
     var web_pane: u32 = 0;
     var tries: u32 = 0;
@@ -2611,17 +2610,17 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     };
 
     if (!told(allocator, sock_path, .{ .cmd = "action", .data = "new_tab" })) return "new_tab action roundtrip failed with the sidebar open";
-    _ = app.waitIdle(400, 8_000);
-
-    {
+    const paged_by = clock.nowMs() + patience.wait(8_000);
+    while (true) {
         const r = roundtrip(allocator, sock_path, "{\"cmd\":\"web-list\"}\n") orelse
             return "web-list roundtrip failed with the sidebar open";
         defer allocator.free(r);
-        const n = webViewsOnPane(r, web_pane);
-        if (n != 2) {
+        if (webViewsOnPane(r, web_pane) == 2) break;
+        if (clock.nowMs() > paged_by) {
             _ = c.fprintf(platform.stderr(), "smoke-e2e: web-list was: %.*s\n", @as(c_int, @intCast(@min(r.len, 1500))), r.ptr);
             return "with the tree sidebar open, new_tab did not open a second PAGE in the browser";
         }
+        pumpFor(app, 100);
     }
     {
         const r = roundtrip(allocator, sock_path, "{\"cmd\":\"list\"}\n") orelse
