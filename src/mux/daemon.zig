@@ -3840,7 +3840,9 @@ pub const Daemon = struct {
         // which is the handover's and a crash's path, not a stop's.
         if (!self.isWorker() and !self.handing_over) {
             for (self.workers.items) |w| {
-                if (!w.dead and !w.adopting) w.stop();
+                if (w.dead or w.adopting) continue;
+                w.stop();
+                @import("daemon_control.zig").controlDrain(w.control_fd);
             }
         }
         // The run loop exits the same tick `running` is cleared, so any frame

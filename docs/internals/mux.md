@@ -459,9 +459,12 @@ only broker-held work (jobs, transfers, channels) or a non-adoptable worker refu
 daemon without the flag is never bounced (its sessions are the user's work); the browser status
 line reports it serving an older build. **Workers outlive their broker**: control EOF orphans an
 adoptable worker instead of stopping it, so a broker stop that should END sessions must send
-`'K'` (the run loop does, unless handing over), and harness cleanup of orphans rests on the
-lifetime fence the workers keep. This is why "the fix didn't work on <host>": a 2-day-old daemon
-serves 2-day-old code to every new client until something restarts it.
+`'K'` (the run loop does, unless handing over) and empty the channel before it closes
+(`daemon_control.controlDrain`): on Linux, closing over an unread datagram fails the worker's
+next read before it sees the `'K'`, and an older worker then keeps its session. Harness cleanup
+of orphans rests on the lifetime fence the workers keep. This is why "the fix didn't work on
+<host>": a 2-day-old daemon serves 2-day-old code to every new client until something restarts
+it.
 
 ## The per-user daemon runs in its own systemd scope (`src/mux/ownunit.zig`, docs/lifecycle.md "Daemon processes")
 

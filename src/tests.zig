@@ -508,6 +508,7 @@ comptime {
     _ = @import("mux/dmabuf_egl.zig");
     _ = @import("mux/drmdev.zig");
     _ = @import("mux/snapshot.zig");
+    _ = @import("mux/stop_order_test.zig");
     _ = @import("mux/shell.zig");
     _ = @import("mux/desktop.zig");
     _ = @import("mux/icons.zig");

@@ -883,6 +883,16 @@ pub fn controlRecv(fd: c_int, buf: []u8, fd_out: *c_int) isize {
     return n;
 }
 
+/// After the last order to a worker, before the channel is closed: receive
+/// nothing more and drop what came. Closing over an unread datagram makes the
+/// worker's next read fail BEFORE the order, and one from before `controlRecv`
+/// read on takes that for a lost broker and keeps its session.
+pub fn controlDrain(fd: c_int) void {
+    _ = c.shutdown(fd, c.SHUT_RD);
+    var byte: [1]u8 = undefined;
+    while (c.recv(fd, &byte, byte.len, c.MSG_DONTWAIT) > 0) {}
+}
+
 /// Send one broker/worker control datagram (+ optional fd), waiting for
 /// room. Returns false if the kernel refused it. Only for a worker that is
 /// starting or ending, which has nothing else to do.
