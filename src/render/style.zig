@@ -324,27 +324,6 @@ pub fn decoPatternLit(kind: Deco, x_px: f32, ch: f32) bool {
     return @mod(@floor(x_px), pat.period) < pat.on;
 }
 
-/// A lit run of a decoration, in cell-local pixels.
-pub const Segment = struct { x: f32, w: f32 };
-
-/// The lit runs of `kind` across a `cell_w`-wide cell, left to right:
-/// one run spanning the cell for a solid kind, one per pattern period
-/// otherwise. `buf` bounds the count; a cell wider than
-/// `buf.len * period` is truncated.
-pub fn decoSegments(kind: Deco, ch: f32, cell_w: f32, buf: []Segment) []Segment {
-    const pat = decoPattern(kind, ch) orelse {
-        buf[0] = .{ .x = 0, .w = cell_w };
-        return buf[0..1];
-    };
-    var n: usize = 0;
-    var x: f32 = 0;
-    while (x < cell_w and n < buf.len) : (x += pat.period) {
-        buf[n] = .{ .x = x, .w = @min(pat.on, cell_w - x) };
-        n += 1;
-    }
-    return buf[0..n];
-}
-
 /// Round half away from zero. Spelled `@floor(x + 0.5)` rather than
 /// `@round` because GLSL's `round()` picks its .5 direction per
 /// implementation, and the GLSL mirror has to agree exactly.
@@ -706,38 +685,21 @@ test "only curly, dotted and dashed are shaded strips" {
     }
 }
 
-test "pattern segments stay inside the cell, in whole pixels, and match decoPatternLit" {
-    var buf: [64]Segment = undefined;
+test "a pattern is whole pixels, lit first and dark after, at every font size" {
     var ch: f32 = 8;
     while (ch <= 48) : (ch += 1) {
-        var cell_w: f32 = 4;
-        while (cell_w <= 30) : (cell_w += 1) {
-            for ([_]Deco{ .dotted, .dashed }) |kind| {
-                const segs = decoSegments(kind, ch, cell_w, &buf);
-                try std.testing.expect(segs.len >= 1);
-                var prev_end: f32 = -1;
-                for (segs) |s| {
-                    try std.testing.expect(s.x >= 0 and s.w > 0 and s.x + s.w <= cell_w);
-                    try std.testing.expect(s.x > prev_end); // a gap before every run
-                    try std.testing.expectEqual(s.x, @floor(s.x));
-                    try std.testing.expectEqual(s.w, @floor(s.w));
-                    prev_end = s.x + s.w;
-                }
-                // Pixel by pixel, the runs are exactly the lit columns.
-                var px: f32 = 0;
-                while (px < cell_w) : (px += 1) {
-                    var in_run = false;
-                    for (segs) |s| if (px >= s.x and px < s.x + s.w) {
-                        in_run = true;
-                    };
-                    try std.testing.expectEqual(in_run, decoPatternLit(kind, px + 0.5, ch));
-                }
+        for ([_]Deco{ .dotted, .dashed }) |kind| {
+            const pattern = decoPattern(kind, ch).?;
+            try std.testing.expect(pattern.on >= 1 and pattern.on < pattern.period);
+            try std.testing.expectEqual(pattern, Pattern{ .on = @floor(pattern.on), .period = @floor(pattern.period) });
+            // Two periods, pixel by pixel.
+            var px: f32 = 0;
+            while (px < 2 * pattern.period) : (px += 1) {
+                const in_period = if (px < pattern.period) px else px - pattern.period;
+                try std.testing.expectEqual(in_period < pattern.on, decoPatternLit(kind, px + 0.5, ch));
             }
-            // A solid kind is one run spanning the cell.
-            const solid = decoSegments(.underline, ch, cell_w, &buf);
-            try std.testing.expectEqual(@as(usize, 1), solid.len);
-            try std.testing.expectEqual(Segment{ .x = 0, .w = cell_w }, solid[0]);
         }
+        try std.testing.expect(decoPatternLit(.underline, ch, ch));
     }
 }
 

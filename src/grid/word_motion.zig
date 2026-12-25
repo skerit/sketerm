@@ -37,10 +37,6 @@ pub fn member(kind: Kind, word_chars: []const u8, cell: Cell) bool {
 
 /// Column of the next word start strictly after `col`, or null when
 /// no further word begins on this line.
-pub fn nextWordStart(cells: []const Cell, word_chars: []const u8, col: usize) ?usize {
-    return nextStart(cells, word_chars, col, .word);
-}
-
 pub fn nextStart(cells: []const Cell, word_chars: []const u8, col: usize, kind: Kind) ?usize {
     var i = col;
     // Skip the remainder of the current word (no-op on a separator).
@@ -53,10 +49,6 @@ pub fn nextStart(cells: []const Cell, word_chars: []const u8, col: usize, kind: 
 
 /// Column of the previous word start strictly before `col`, or null.
 /// A cursor mid-word lands on that word's own start first (vim `b`).
-pub fn prevWordStart(cells: []const Cell, word_chars: []const u8, col: usize) ?usize {
-    return prevStart(cells, word_chars, col, .word);
-}
-
 pub fn prevStart(cells: []const Cell, word_chars: []const u8, col: usize, kind: Kind) ?usize {
     if (cells.len == 0 or col == 0) return null;
     var i: usize = @min(col, cells.len) - 1;
@@ -110,10 +102,6 @@ pub fn prevEnd(cells: []const Cell, word_chars: []const u8, col: usize, kind: Ki
 }
 
 /// Start of the first word on the line (used when `w` wraps down).
-pub fn firstWordStart(cells: []const Cell, word_chars: []const u8) ?usize {
-    return firstStart(cells, word_chars, .word);
-}
-
 pub fn firstStart(cells: []const Cell, word_chars: []const u8, kind: Kind) ?usize {
     if (cells.len == 0) return null;
     if (member(kind, word_chars, cells[0])) return 0;
@@ -121,10 +109,6 @@ pub fn firstStart(cells: []const Cell, word_chars: []const u8, kind: Kind) ?usiz
 }
 
 /// Start of the last word on the line (used when `b` wraps up).
-pub fn lastWordStart(cells: []const Cell, word_chars: []const u8) ?usize {
-    return prevStart(cells, word_chars, cells.len, .word);
-}
-
 pub fn lastStart(cells: []const Cell, word_chars: []const u8, kind: Kind) ?usize {
     return prevStart(cells, word_chars, cells.len, kind);
 }
@@ -191,29 +175,29 @@ fn cellsFrom(comptime s: []const u8) [s.len]Cell {
     return out;
 }
 
-test "nextWordStart skips current word and separators" {
+test "nextStart skips current word and separators" {
     const cells = cellsFrom("foo  bar baz");
-    try std.testing.expectEqual(@as(?usize, 5), nextWordStart(&cells, test_word_chars, 0));
-    try std.testing.expectEqual(@as(?usize, 5), nextWordStart(&cells, test_word_chars, 2));
-    try std.testing.expectEqual(@as(?usize, 5), nextWordStart(&cells, test_word_chars, 3)); // on a space
-    try std.testing.expectEqual(@as(?usize, 9), nextWordStart(&cells, test_word_chars, 5));
-    try std.testing.expectEqual(@as(?usize, null), nextWordStart(&cells, test_word_chars, 9));
+    try std.testing.expectEqual(@as(?usize, 5), nextStart(&cells, test_word_chars, 0, .word));
+    try std.testing.expectEqual(@as(?usize, 5), nextStart(&cells, test_word_chars, 2, .word));
+    try std.testing.expectEqual(@as(?usize, 5), nextStart(&cells, test_word_chars, 3, .word)); // on a space
+    try std.testing.expectEqual(@as(?usize, 9), nextStart(&cells, test_word_chars, 5, .word));
+    try std.testing.expectEqual(@as(?usize, null), nextStart(&cells, test_word_chars, 9, .word));
 }
 
-test "prevWordStart lands on word starts walking left" {
+test "prevStart lands on word starts walking left" {
     const cells = cellsFrom("foo  bar baz");
-    try std.testing.expectEqual(@as(?usize, 9), prevWordStart(&cells, test_word_chars, 11));
-    try std.testing.expectEqual(@as(?usize, 5), prevWordStart(&cells, test_word_chars, 9));
-    try std.testing.expectEqual(@as(?usize, 5), prevWordStart(&cells, test_word_chars, 7)); // mid-word → own start
-    try std.testing.expectEqual(@as(?usize, 0), prevWordStart(&cells, test_word_chars, 5));
-    try std.testing.expectEqual(@as(?usize, null), prevWordStart(&cells, test_word_chars, 0));
+    try std.testing.expectEqual(@as(?usize, 9), prevStart(&cells, test_word_chars, 11, .word));
+    try std.testing.expectEqual(@as(?usize, 5), prevStart(&cells, test_word_chars, 9, .word));
+    try std.testing.expectEqual(@as(?usize, 5), prevStart(&cells, test_word_chars, 7, .word)); // mid-word → own start
+    try std.testing.expectEqual(@as(?usize, 0), prevStart(&cells, test_word_chars, 5, .word));
+    try std.testing.expectEqual(@as(?usize, null), prevStart(&cells, test_word_chars, 0, .word));
 }
 
 test "word_chars punctuation joins words" {
     const cells = cellsFrom("a/b.c x");
     // The path chars are word chars, so "a/b.c" is one word.
-    try std.testing.expectEqual(@as(?usize, 6), nextWordStart(&cells, test_word_chars, 0));
-    try std.testing.expectEqual(@as(?usize, 0), prevWordStart(&cells, test_word_chars, 4));
+    try std.testing.expectEqual(@as(?usize, 6), nextStart(&cells, test_word_chars, 0, .word));
+    try std.testing.expectEqual(@as(?usize, 0), prevStart(&cells, test_word_chars, 4, .word));
 }
 
 test "nextEnd lands on the last character of each word" {
@@ -278,10 +262,10 @@ test "find forward and backward, with and without till" {
 
 test "first/last word start, blank tails, empty line" {
     const cells = cellsFrom("  hi there  ");
-    try std.testing.expectEqual(@as(?usize, 2), firstWordStart(&cells, test_word_chars));
-    try std.testing.expectEqual(@as(?usize, 5), lastWordStart(&cells, test_word_chars));
+    try std.testing.expectEqual(@as(?usize, 2), firstStart(&cells, test_word_chars, .word));
+    try std.testing.expectEqual(@as(?usize, 5), lastStart(&cells, test_word_chars, .word));
     const blank = cellsFrom("    ");
-    try std.testing.expectEqual(@as(?usize, null), firstWordStart(&blank, test_word_chars));
-    try std.testing.expectEqual(@as(?usize, null), lastWordStart(&blank, test_word_chars));
-    try std.testing.expectEqual(@as(?usize, null), firstWordStart(&.{}, test_word_chars));
+    try std.testing.expectEqual(@as(?usize, null), firstStart(&blank, test_word_chars, .word));
+    try std.testing.expectEqual(@as(?usize, null), lastStart(&blank, test_word_chars, .word));
+    try std.testing.expectEqual(@as(?usize, null), firstStart(&.{}, test_word_chars, .word));
 }

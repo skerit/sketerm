@@ -62,7 +62,7 @@ placement. Fields that matter:
   (`evictForBudget`).
 
 API worth knowing: `addFull(AddOpts)` (every add path funnels here),
-`markByIdForDelete` / `markByPlacementForDelete` /
+`markByIdForDelete` /
 `markSelectedForDelete` / `markAllForDelete`, `replacePending` and
 `uploadFrame` for animation, `flushUploads` (the once-per-frame GL
 sync point), and `forgetGL` / `releaseGL` for context loss.

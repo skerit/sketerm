@@ -309,17 +309,6 @@ pub const Store = struct {
         });
     }
 
-    /// Mark images with a matching (image_id, placement_id) pair for
-    /// deletion. If placement_id == 0, matches any placement of the
-    /// given image_id.
-    pub fn markByPlacementForDelete(self: *Store, image_id: u32, placement_id: u32) void {
-        for (self.images.items) |*img| {
-            if (img.image_id != image_id) continue;
-            if (placement_id != 0 and img.placement_id != placement_id) continue;
-            self.markForDelete(img);
-        }
-    }
-
     /// Resolve positional selectors in terminal coordinates at event time, not render time.
     pub fn markSelectedForDelete(
         self: *Store,
@@ -445,15 +434,6 @@ pub const Store = struct {
         }
         for (self.sources.items) |*src| c.glDeleteTextures(1, &src.gl_tex);
         self.sources.clearRetainingCapacity();
-    }
-
-    /// Free all images and their pending buffers, ignoring GL
-    /// teardown — only safe to call after the GL context is gone
-    /// or was never established. Used by tests.
-    pub fn freeAllNoGL(self: *Store) void {
-        for (self.images.items) |*img| self.freePending(img);
-        self.images.clearRetainingCapacity();
-        self.reclaim_unuploaded = false;
     }
 
     /// Like flushUploads but skips the GL-side work — for tests.

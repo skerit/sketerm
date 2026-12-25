@@ -214,17 +214,6 @@ pub const Store = struct {
         }
         return out;
     }
-
-    /// Highest severity on `line` (for the gutter marker), or null.
-    pub fn severityOnLine(self: *const Store, line_start: usize, line_end: usize) ?Severity {
-        var best: ?Severity = null;
-        for (self.items.items) |d| {
-            const end = @max(d.end, d.start);
-            if (end < line_start or d.start > line_end) continue;
-            if (best == null or @intFromEnum(d.severity) < @intFromEnum(best.?)) best = d.severity;
-        }
-        return best;
-    }
 };
 
 // ======================================================================
@@ -346,7 +335,7 @@ test "diagnostics: replace sorts and owns its strings" {
     try testing.expectEqual(@as(usize, 1), s.items.items.len);
 }
 
-test "diagnostics: counts and severityOnLine pick the worst" {
+test "diagnostics: counts" {
     var s = Store.init(testing.allocator);
     defer s.deinit();
     try s.replace(1, &.{
@@ -358,9 +347,6 @@ test "diagnostics: counts and severityOnLine pick the worst" {
     try testing.expectEqual(@as(usize, 1), c.errors);
     try testing.expectEqual(@as(usize, 1), c.warnings);
     try testing.expectEqual(@as(usize, 1), c.other);
-    try testing.expectEqual(Severity.err, s.severityOnLine(0, 10).?);
-    try testing.expectEqual(Severity.hint, s.severityOnLine(70, 95).?);
-    try testing.expect(s.severityOnLine(20, 30) == null);
 }
 
 test "diagnostics: at picks the innermost range" {

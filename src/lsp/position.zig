@@ -26,14 +26,6 @@ pub const Encoding = enum {
     utf16,
     utf32,
 
-    pub fn wireName(self: Encoding) []const u8 {
-        return switch (self) {
-            .utf8 => "utf-8",
-            .utf16 => "utf-16",
-            .utf32 => "utf-32",
-        };
-    }
-
     /// Parse a `positionEncoding` string; unknown values fall back to
     /// the protocol default rather than failing the session.
     pub fn fromWire(s: []const u8) Encoding {
@@ -153,12 +145,6 @@ pub fn rangeToOffsets(rope: *const Rope, r: Range, enc: Encoding) struct { start
     const s = positionToOffset(rope, r.start, enc);
     const e = positionToOffset(rope, r.end, enc);
     return .{ .start = @min(s, e), .end = @max(s, e) };
-}
-
-/// Position one past the document's last character — the `end` of a
-/// whole-document range.
-pub fn endPosition(rope: *const Rope, enc: Encoding) Position {
-    return offsetToPosition(rope, rope.len(), enc);
 }
 
 /// Parse `{"line":N,"character":N}`; missing fields default to 0 so a
@@ -300,21 +286,12 @@ test "lsp position: random utf-8 round-trips at every codepoint boundary" {
     }
 }
 
-test "lsp position: endPosition sits past the last character" {
-    var rope = try ropeOf("one\ntwo");
-    defer rope.deinit();
-    const e = endPosition(&rope, .utf16);
-    try testing.expectEqual(@as(u32, 1), e.line);
-    try testing.expectEqual(@as(u32, 3), e.character);
-}
-
-test "lsp position: encoding wire names round-trip" {
+test "lsp position: encoding wire names" {
     try testing.expectEqual(Encoding.utf8, Encoding.fromWire("utf-8"));
     try testing.expectEqual(Encoding.utf16, Encoding.fromWire("utf-16"));
     try testing.expectEqual(Encoding.utf32, Encoding.fromWire("utf-32"));
     // Unknown falls back to the protocol default, never an error.
     try testing.expectEqual(Encoding.utf16, Encoding.fromWire("ebcdic"));
-    try testing.expectEqualStrings("utf-8", Encoding.utf8.wireName());
 }
 
 test "lsp position: json parse helpers clamp junk" {
