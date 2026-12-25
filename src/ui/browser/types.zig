@@ -1593,6 +1593,10 @@ pub const PendingHistory = struct {
     hc: *HostConn,
     op: *UndoOp,
     direction: HistoryDirection,
+    /// Undo of a link looks first whether the link is still what stands there.
+    look: enum { no, link, twin } = .no,
+    dev: u64 = 0,
+    ino: u64 = 0,
 };
 
 pub const HostAction = *const fn (ctx: *anyopaque, host: []const u8, path: []const u8) void;

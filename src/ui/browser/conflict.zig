@@ -652,7 +652,10 @@ fn applyOne(self: *BrowserView, item: *Item, choice_in: Choice) bool {
             }) catch return false;
             return self.resolvePasteConflict(item.tab, item.src_host, item.src, dst, item.cut, .{ .no_replace = true, .batch_id = item.batch_id, .batch_total = item.batch_total }, item.manifest_token, item.manifest_index, false);
         },
-        .overwrite => return self.resolvePasteConflict(item.tab, item.src_host, item.src, item.dst, item.cut, .{ .batch_id = item.batch_id, .batch_total = item.batch_total }, item.manifest_token, item.manifest_index, false),
+        .overwrite => {
+            if (!self.resolvePasteConflict(item.tab, item.src_host, item.src, item.dst, item.cut, .{ .undoable = false, .batch_id = item.batch_id, .batch_total = item.batch_total }, item.manifest_token, item.manifest_index, false)) return false;
+            self.setStatusFmt("replacing {s} (this cannot be undone)", .{item.name()});
+        },
         .merge => {
             if (!self.resolvePasteConflict(item.tab, item.src_host, item.src, item.dst, item.cut, .{ .dir_mode = "merge", .undoable = false, .batch_id = item.batch_id, .batch_total = item.batch_total }, item.manifest_token, item.manifest_index, false)) return false;
             self.setStatusFmt("merging into {s} (a merge cannot be undone)", .{item.name()});

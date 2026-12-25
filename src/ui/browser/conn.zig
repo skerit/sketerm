@@ -701,7 +701,7 @@ fn needsMutationFallback(op: []const u8) bool {
     for ([_][]const u8{
         "mkdir",      "create",   "rename", "delete", "hardlink",   "symlink",
         "tag_set",    "attr_set", "chmod",  "chown",  "job_cancel", "job_pause",
-        "job_resume",
+        "job_resume", "unlink",   "rmdir",
     }) |verb| if (std.mem.eql(u8, op, verb)) return true;
     return false;
 }
@@ -1661,7 +1661,9 @@ fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{Mutati
     for (self.pending_history.items, 0..) |ph, i| {
         if (ph.req != rep.req) continue;
         _ = self.pending_history.orderedRemove(i);
-        if (rep.ok) {
+        if (rep.ok and ph.look != .no) {
+            @import("ops.zig").undoLinkSeen(self, ph, if (rep.entry) |e| .{ .target = e.target, .dev = e.dev, .ino = e.ino } else .{});
+        } else if (rep.ok) {
             self.finishHistory(ph.op, ph.direction);
         } else {
             self.restoreHistory(ph.op, ph.direction);

@@ -16,6 +16,7 @@ const HistoryDirection = @import("types.zig").HistoryDirection;
 const HostConn = @import("types.zig").HostConn;
 const MenuCtx = @import("menu.zig").MenuCtx;
 const PendingJob = @import("types.zig").PendingJob;
+const PendingHistory = @import("types.zig").PendingHistory;
 const colview = @import("colview.zig");
 const UndoOp = @import("types.zig").UndoOp;
 const WireJobEv = @import("types.zig").WireJobEv;
@@ -633,8 +634,8 @@ pub fn uniqueDstNameIn(tab: *BTab, dir_path: []const u8, base: []const u8, is_di
 
 /// Per-item paste modifiers. `dir_mode` reaches the daemon copy verb
 /// verbatim; `undoable` is false for merge and replace, which cannot
-/// be reversed by deleting what was created (a merge leaves the
-/// destination's own files in place, a replace threw them out).
+/// be reversed by deleting what was created or by moving it back (a merge
+/// leaves the destination's own files in place, a replace threw them out).
 pub const PasteOpts = struct {
     dir_mode: []const u8 = "",
     undoable: bool = true,
@@ -1210,7 +1211,7 @@ fn pasteOneAdmittedOn(
         if (cut) {
             // Same-host move = one rename, undoable.
             const req = self.nextReq();
-            const undo = self.makeUndo(dst_hc.host, .rename_back, dst, src, "");
+            const undo = if (opts.undoable) self.makeUndo(dst_hc.host, .rename_back, dst, src, "") else null;
             if (!self.sendOpOk(dst_hc, .{ .req = req, .op = "rename", .path = src, .to = dst, .no_replace = opts.no_replace })) {
                 if (undo) |op| op.destroy(self.allocator);
                 return false;
@@ -2713,7 +2714,7 @@ pub fn beginHistory(self: *BrowserView, direction: HistoryDirection) void {
                 self.startHistoryJob(hc, "trash", op.b, "", "", label, op, direction, false);
         },
         .rmdir_created => {
-            sendHistory(self, hc, op, direction, .{ .req = self.nextReq(), .op = if (direction == .undo) "delete" else "mkdir", .path = op.a });
+            sendHistory(self, hc, op, direction, .{ .req = self.nextReq(), .op = if (direction == .undo) "rmdir" else "mkdir", .path = op.a });
         },
         .rename_batch => {
             if (!hc.io().caps.copy_no_replace) {
@@ -2723,10 +2724,12 @@ pub fn beginHistory(self: *BrowserView, direction: HistoryDirection) void {
             replayRenameBatch(self, hc, op, direction);
         },
         .link_created => {
-            // Undo unlinks the link (never its target); redo recreates
-            // it with the verb recorded in `p`.
+            // Undo unlinks the link (never its target), once it has seen
+            // that the link still has the name; redo recreates it with the
+            // verb recorded in `p`.
             if (direction == .undo) {
-                sendHistory(self, hc, op, direction, .{ .req = self.nextReq(), .op = "delete", .path = op.a });
+                const req = self.nextReq();
+                sendStep(self, .{ .req = req, .hc = hc, .op = op, .direction = direction, .look = .link }, .{ .req = req, .op = "stat", .path = op.a });
             } else {
                 sendHistory(self, hc, op, direction, .{ .req = self.nextReq(), .op = op.p, .path = op.a, .to = op.b });
             }
@@ -2734,11 +2737,34 @@ pub fn beginHistory(self: *BrowserView, direction: HistoryDirection) void {
     }
 }
 
-/// Reserve before sending so only an admitted request takes the history record.
+/// What stands where a link was made, or where that leads. A symbolic link is
+/// known by its target, a hard link by being the same file as the other name.
+pub fn undoLinkSeen(self: *BrowserView, ph: PendingHistory, seen: struct { target: ?[]const u8 = null, dev: u64 = 0, ino: u64 = 0 }) void {
+    const hard = std.mem.eql(u8, ph.op.p, "hardlink");
+    const same = if (!hard)
+        seen.target != null and std.mem.eql(u8, seen.target.?, ph.op.b)
+    else
+        seen.ino != 0 and (ph.look == .link or (seen.dev == ph.dev and seen.ino == ph.ino));
+    if (!same) {
+        self.setStatusFmt("nothing undone: {s} is not the link that was made any more", .{std.fs.path.basename(ph.op.a)});
+        self.history_busy = false;
+        return ph.op.destroy(self.allocator);
+    }
+    if (hard and ph.look == .link) {
+        const req = self.nextReq();
+        sendStep(self, .{ .req = req, .hc = ph.hc, .op = ph.op, .direction = ph.direction, .look = .twin, .dev = seen.dev, .ino = seen.ino }, .{ .req = req, .op = "stat", .path = ph.op.b });
+    } else sendHistory(self, ph.hc, ph.op, ph.direction, .{ .req = self.nextReq(), .op = "unlink", .path = ph.op.a });
+}
+
 fn sendHistory(self: *BrowserView, hc: *HostConn, op: *UndoOp, direction: HistoryDirection, args: anytype) void {
-    self.pending_history.ensureUnusedCapacity(self.allocator, 1) catch return self.restoreHistory(op, direction);
-    if (!self.sendOpOk(hc, args)) return self.restoreHistory(op, direction);
-    self.pending_history.appendAssumeCapacity(.{ .req = args.req, .hc = hc, .op = op, .direction = direction });
+    sendStep(self, .{ .req = args.req, .hc = hc, .op = op, .direction = direction }, args);
+}
+
+/// Reserve before sending so only an admitted request takes the history record.
+fn sendStep(self: *BrowserView, step: PendingHistory, args: anytype) void {
+    self.pending_history.ensureUnusedCapacity(self.allocator, 1) catch return self.restoreHistory(step.op, step.direction);
+    if (!self.sendOpOk(step.hc, args)) return self.restoreHistory(step.op, step.direction);
+    self.pending_history.appendAssumeCapacity(step);
 }
 
 test "queue refusal retains every undo and redo step without creating phantom undo records" {
@@ -2860,6 +2886,52 @@ test "undoing a creation trashes the item, and redo restores what it held" {
         try t.expectEqualStrings("/d/new.txt", op.a);
     }
     try t.expectEqualStrings("/t/files/new.2.txt", op.b);
+}
+
+test "undo removes only the link or the folder that was made" {
+    const t = std.testing;
+    const a = t.allocator;
+    var view = BrowserView{ .allocator = a, .widgets_dead = true };
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer _ = c.close(pair[1]);
+    var hc = HostConn{ .view = &view, .host = null, .state = .ready, .conn = .{ .allocator = a, .fd = pair[0] } };
+    defer hc.conn.deinit();
+    defer hc.pending_mutations.deinit(a);
+    try view.conns.append(a, &hc);
+    defer view.conns.deinit(a);
+    defer view.undo_stack.deinit(a);
+    defer view.redo_stack.deinit(a);
+    defer view.pending_history.deinit(a);
+
+    const Seen = struct { path: []const u8, entry: []const u8 };
+    const link = Seen{ .path = "/d/made", .entry = "\"kind\":\"link\",\"target\":\"/old\"" };
+    const twin = Seen{ .path = "/d/made", .entry = "\"kind\":\"file\",\"dev\":1,\"ino\":5" };
+    for ([_]struct { verb: []const u8, seen: []const Seen, removal: ?[]const u8 }{
+        .{ .verb = "", .seen = &.{}, .removal = "\"op\":\"rmdir\",\"path\":\"/d/made\"" },
+        .{ .verb = "symlink", .seen = &.{link}, .removal = "\"op\":\"unlink\",\"path\":\"/d/made\"" },
+        .{ .verb = "symlink", .seen = &.{twin}, .removal = null },
+        .{ .verb = "hardlink", .seen = &.{ twin, .{ .path = "/old", .entry = twin.entry } }, .removal = "\"op\":\"unlink\",\"path\":\"/d/made\"" },
+        .{ .verb = "hardlink", .seen = &.{ twin, .{ .path = "/old", .entry = "\"kind\":\"file\",\"dev\":1,\"ino\":6" } }, .removal = null },
+    }) |case| {
+        const op = view.makeUndo(null, if (case.verb.len == 0) .rmdir_created else .link_created, "/d/made", "/old", case.verb) orelse return error.OutOfMemory;
+        try view.undo_stack.append(a, op);
+        view.beginHistory(.undo);
+        var buf: [512]u8 = undefined;
+        var sent: [4096]u8 = undefined;
+        for (case.seen) |seen| {
+            const asked = sent[0..@intCast(c.read(pair[1], &sent, sent.len))];
+            try t.expect(std.mem.indexOf(u8, asked, try std.fmt.bufPrint(&buf, "\"op\":\"stat\",\"path\":\"{s}\"", .{seen.path})) != null);
+            _ = view.onReply(&hc, try std.fmt.bufPrint(&buf, "{{\"req\":{d},\"ok\":true,\"entry\":{{\"name\":\"x\",{s}}}}}", .{ view.pending_history.items[0].req, seen.entry }));
+        }
+        if (case.removal) |removal| {
+            try t.expect(std.mem.indexOf(u8, sent[0..@intCast(c.read(pair[1], &sent, sent.len))], removal) != null);
+            _ = view.onReply(&hc, try std.fmt.bufPrint(&buf, "{{\"req\":{d},\"ok\":true}}", .{view.pending_history.items[0].req}));
+            view.redo_stack.pop().?.destroy(a);
+        }
+        try t.expect(!view.history_busy and view.pending_history.items.len == 0);
+        try t.expect(view.undo_stack.items.len == 0 and view.redo_stack.items.len == 0);
+    }
 }
 
 pub fn finishHistory(self: *BrowserView, op: *UndoOp, direction: HistoryDirection) void {
