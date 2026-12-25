@@ -861,23 +861,23 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
             failf("display run --gpu inherited software GL: out={s} err={s}", .{ r.out, r.err });
     }
     { // Signals reach the command group, its status wins, then cleanup runs.
+        // The command says when it is ready: until the runner has started it, a
+        // signal ends the runner itself.
+        var ready_buf: [160]u8 = undefined;
+        const ready = std.fmt.bufPrintSentinel(&ready_buf, "{s}.trap", .{sock_path}, 0) catch fail("signal run: path");
         const runner_pid = c.fork();
         if (runner_pid < 0) fail("signal run: fork");
         if (runner_pid == 0) {
-            const code = display_cli.run(allocator, &.{ "run", "--name", "dsprun-signal", "--no-xwayland", "--socket", sock_path, "--", "/bin/sh", "-c", "trap 'exit 42' TERM; while :; do sleep 1; done" });
+            const code = display_cli.run(allocator, &.{ "run", "--name", "dsprun-signal", "--no-xwayland", "--socket", sock_path, "--", "/bin/sh", "-c", "trap 'exit 42' TERM; : > \"$0\"; while :; do sleep 1; done", ready });
             c._exit(code);
         }
-        var appeared = false;
         var tries: usize = 0;
-        while (tries < 100) : (tries += 1) {
-            if (hasDisplay(allocator, sock_path, "dsprun-signal")) {
-                appeared = true;
-                break;
-            }
+        while (c.access(ready.ptr, c.F_OK) != 0) : (tries += 1) {
+            if (tries == 400) fail("signal run: the command never started");
             _ = c.usleep(50_000);
         }
-        if (!appeared) fail("signal run: display never appeared");
-        _ = c.usleep(250_000);
+        _ = c.unlink(ready.ptr);
+        if (!hasDisplay(allocator, sock_path, "dsprun-signal")) fail("signal run: no display");
         _ = c.kill(runner_pid, c.SIGTERM);
         var status: c_int = 0;
         _ = c.waitpid(runner_pid, &status, 0);
