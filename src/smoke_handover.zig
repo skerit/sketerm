@@ -141,7 +141,7 @@ pub fn run(allocator: std.mem.Allocator) void {
     {
         var conn = connect(allocator, sock);
         defer conn.deinit();
-        conn.sendJson(.quit_idle, .{ .handover = true }) catch fail("handover send");
+        conn.sendJson(.quit_idle, .{ .handover = true, .version = "999.0.0" }) catch fail("handover send");
         const f = conn.recvExpectFor(&.{.ok}, 5_000) catch fail("handover reply");
         defer f.deinit(allocator);
         if (std.mem.indexOf(u8, f.payload, "\"ok\":true") == null) {

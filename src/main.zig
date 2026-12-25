@@ -384,7 +384,7 @@ var g_app: App = undefined;
 fn upgradeLocalDaemon(allocator: std.mem.Allocator) void {
     const muxclient = @import("mux/client.zig");
     var conn = muxclient.Conn.connectLocalAutostart(allocator) catch return;
-    const upgraded = conn.upgradeStaleIdle(allocator);
+    const upgraded = conn.upgradeStaleIdle(allocator, null);
     conn.deinit();
     if (!upgraded) return;
     var tries: u32 = 0;

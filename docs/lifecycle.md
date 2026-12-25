@@ -95,7 +95,10 @@ next broker on the same socket adopts the running workers
   (running jobs, transfers, debugger jobs, open channels) or while a
   worker is still starting or cannot be adopted. It then exits without
   the `'K'` stop byte, so its workers see control EOF and wait for the
-  replacement. `Conn.upgradeStaleIdle` sends it whenever the daemon
+  replacement. Only a client whose build is NEWER is heard
+  (`src/mux/upgrade.zig`), so windows of an older build that are still
+  open after an install cannot take the new daemon down.
+  `Conn.upgradeStaleIdle` sends it whenever the daemon is older and
   advertises the flag, so the GUI's startup upgrade and the browser's
   remote connect now replace a stale daemon that is busy with
   sessions instead of leaving it serving old code.
@@ -633,9 +636,9 @@ lost connection could otherwise leak fds.
    section). `SKETERM_APP_ID` overrides the base id so a test instance
    cannot coalesce into the user's running one.
 4. `upgradeLocalDaemon`: a leftover local daemon from before a binary
-   upgrade would keep serving old code forever, so a daemon that is both
-   STALE and IDLE (no sessions, no live jobs - `upgradeStaleIdle`) is
-   asked to exit, and startup then waits, bounded, for a fresh one to
+   upgrade would keep serving old code forever, so a daemon of an
+   OLDER build that nothing keeps busy (`upgradeStaleIdle`,
+   `src/mux/upgrade.zig`) is asked to exit, and startup then waits, bounded, for a fresh one to
    answer. A busy daemon is the user's running work and is never
    touched.
 5. `adw_application_new(app_id, G_APPLICATION_HANDLES_COMMAND_LINE)`,

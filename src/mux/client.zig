@@ -11,6 +11,7 @@ const EnvSave = @import("../util/env.zig").Saved;
 const wire = @import("wire.zig");
 const sockpath = @import("sockpath.zig");
 const relisten = @import("relisten.zig");
+const upgrade = @import("upgrade.zig");
 const deploy = @import("deploy.zig");
 const rudp = @import("rudp.zig");
 const sshroute = @import("sshroute.zig");
@@ -455,13 +456,15 @@ pub const Conn = struct {
     /// The host can render PDF previews (welcome `pdf_preview`);
     /// meaningful only with `caps.preview_tools`.
     pdf_preview: bool = false,
-    /// The daemon's announced build id (git describe). Empty = a
-    /// daemon that predates the announce — stale by definition.
+    /// The daemon's announced build id (git describe); empty from a
+    /// daemon that predates the announce. Names a build, orders nothing.
     server_build: [72]u8 = undefined,
     server_build_len: usize = 0,
     /// The daemon's semver as its welcome announced it ("" = none).
     server_version: [32]u8 = undefined,
     server_version_len: usize = 0,
+    /// The commit time of the daemon's build (`upgrade.Build.time`).
+    server_build_time: ?i64 = null,
     /// Independent panel relay capability advertised by the daemon.
     panel_rpc: u8 = 0,
     attach_identity_pending: bool = false,
@@ -760,6 +763,7 @@ pub const Conn = struct {
         self.attach_identity_pending = false;
         self.server_build_len = 0;
         self.server_version_len = 0;
+        self.server_build_time = null;
         const Probe = struct {
             proto: u32 = 1,
             server_proto: ?u32 = null,
@@ -768,6 +772,7 @@ pub const Conn = struct {
             panel_rpc: u8 = 0,
             build: []const u8 = "",
             version: []const u8 = "",
+            build_time: ?i64 = null,
             pdf_preview: bool = false,
         };
         if (std.json.parseFromSlice(Probe, allocator, payload, .{ .ignore_unknown_fields = true })) |parsed| {
@@ -786,6 +791,7 @@ pub const Conn = struct {
             @memcpy(self.server_build[0..self.server_build_len], parsed.value.build[0..self.server_build_len]);
             self.server_version_len = @min(parsed.value.version.len, self.server_version.len);
             @memcpy(self.server_version[0..self.server_version_len], parsed.value.version[0..self.server_version_len]);
+            self.server_build_time = parsed.value.build_time;
             self.snapshot_version = if (parsed.value.snapshot > 0)
                 @min(parsed.value.snapshot, @import("snapshot.zig").SNAPSHOT_VERSION)
             else if (self.proto >= 6)
@@ -803,34 +809,41 @@ pub const Conn = struct {
         return self.server_build[0..self.server_build_len];
     }
 
-    /// The daemon runs an older (or just different) build than this
-    /// client. "unknown" local builds (tarball, no git) never claim
-    /// staleness; a daemon announcing NO build predates the announce
-    /// and is stale by definition.
+    /// The daemon runs an OLDER build than this client. A different build
+    /// is not enough: see upgrade.zig for what two that replaced each
+    /// other did.
     pub fn buildStale(self: *const Conn) bool {
-        const mine = @import("build_options").commit;
-        if (std.mem.eql(u8, mine, "unknown")) return false;
-        return !std.mem.eql(u8, self.serverBuild(), mine);
+        return upgrade.Build.mine.newerThan(.{ .version = self.serverVersion(), .time = self.server_build_time });
     }
 
     /// Ask a STALE and IDLE daemon to shut down so the caller's
     /// reconnect autostarts the freshly deployed binary. True = the
     /// daemon agreed and this connection is spent; reconnect. Any
     /// refusal or uncertainty leaves the connection usable and returns
-    /// false. A daemon advertising `quit_idle` decides atomically
+    /// false, and so does a daemon that came back as the same old build
+    /// before (`upgrade.Budget`). `place` is the host dialed, null for the
+    /// local daemon. A daemon advertising `quit_idle` decides atomically
     /// (a session it holds at that instant refuses the request); one
     /// that predates the flag gets the old probe-then-`.shutdown`
     /// sequence, which is racy by construction and kept only for it.
     /// A daemon advertising `worker_handover` is asked to HAND OVER
     /// instead: it retires even while holding sessions, whose workers
     /// keep running and are adopted by the replacement broker.
-    pub fn upgradeStaleIdle(self: *Conn, allocator: std.mem.Allocator) bool {
-        if (!self.buildStale()) return false;
+    pub fn upgradeStaleIdle(self: *Conn, allocator: std.mem.Allocator, place: ?[]const u8) bool {
+        if (!self.buildStale() or !upgrade.budget.left(place, self.serverBuild())) return false;
+        if (!self.askRetire(allocator)) return false;
+        upgrade.budget.spend(place, self.serverBuild());
+        return true;
+    }
+
+    fn askRetire(self: *Conn, allocator: std.mem.Allocator) bool {
         if (self.caps.quit_idle) {
-            if (self.caps.worker_handover)
-                self.sendJson(.quit_idle, .{ .handover = true }) catch return false
-            else
-                self.sendJson(.quit_idle, .{}) catch return false;
+            const mine: upgrade.Build = .mine;
+            self.sendJson(.quit_idle, .{
+                .handover = self.caps.worker_handover,
+                .version = mine.version,
+                .build_time = mine.time,
+            }) catch return false;
             const f = self.recvExpectFor(&.{.ok}, 5_000) catch return false;
             defer f.deinit(allocator);
             const Reply = struct { ok: bool = false };
@@ -3283,43 +3296,57 @@ test "fenced kill refuses old daemons before sending bytes" {
 test "stale-idle upgrade asks quit_idle when advertised and probes old daemons otherwise" {
     const t = std.testing;
     const a = t.allocator;
-    if (std.mem.eql(u8, @import("build_options").commit, "unknown")) return error.SkipZigTest;
+    upgrade.budget = .{};
+    defer upgrade.budget = .{};
     var pair: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), @import("../util/platform.zig").socketpairCloexec(&pair));
     var conn = Conn{ .allocator = a, .fd = pair[0], .proto = wire.PROTO_VERSION };
     defer conn.deinit();
     var peer = Conn{ .allocator = a, .fd = pair[1], .proto = wire.PROTO_VERSION };
     defer peer.deinit();
-    // A daemon announcing a different build is stale by definition.
-    @memcpy(conn.server_build[0..5], "other");
-    conn.server_build_len = 5;
+    // A daemon of a newer version is not asked, whatever its build is called.
+    conn.caps.quit_idle = true;
+    conn.applyWelcome(a, "{\"proto\":6,\"version\":\"999.0.0\",\"build\":\"other\",\"build_time\":1}");
+    try t.expect(!conn.buildStale());
+    conn.caps.quit_idle = true;
+    try t.expect(!conn.upgradeStaleIdle(a, null));
+    // One that announces no build time is older than the announcement.
+    conn.applyWelcome(a, "{\"proto\":6,\"version\":\"0.2.6\",\"build\":\"other\"}");
+    try t.expectEqualStrings("other", conn.serverBuild());
     try t.expect(conn.buildStale());
 
     // Advertised: one atomic frame, and the daemon's answer is final.
     conn.caps.quit_idle = true;
     try peer.sendJson(.ok, .{ .ok = false, .@"error" = "busy: 1 session(s)" });
-    try t.expect(!conn.upgradeStaleIdle(a));
+    try t.expect(!conn.upgradeStaleIdle(a, null));
     var req = try peer.recvExpectFor(&.{.quit_idle}, 1_000);
     req.deinit(a);
     try peer.sendJson(.ok, .{ .ok = true });
-    try t.expect(conn.upgradeStaleIdle(a));
+    try t.expect(conn.upgradeStaleIdle(a, null));
     req = try peer.recvExpectFor(&.{.quit_idle}, 1_000);
-    try t.expect(std.mem.indexOf(u8, req.payload, "handover") == null);
+    try t.expect(std.mem.indexOf(u8, req.payload, "\"handover\":false") != null);
+    // The daemon only yields to a build that says it is the newer one.
+    try t.expect(std.mem.indexOf(u8, req.payload, "\"version\":\"") != null);
+    try t.expect(std.mem.indexOf(u8, req.payload, "\"build_time\":") != null);
     req.deinit(a);
     // A daemon that can hand its workers over is asked to.
     conn.caps.worker_handover = true;
     try peer.sendJson(.ok, .{ .ok = true, .handover = true });
-    try t.expect(conn.upgradeStaleIdle(a));
+    try t.expect(conn.upgradeStaleIdle(a, null));
     req = try peer.recvExpectFor(&.{.quit_idle}, 1_000);
     try t.expect(std.mem.indexOf(u8, req.payload, "\"handover\":true") != null);
     req.deinit(a);
     conn.caps.worker_handover = false;
+    // The same build keeps coming back: this process gives up on it.
+    upgrade.budget.spend(null, "other");
+    try t.expect(!conn.upgradeStaleIdle(a, null));
+    upgrade.budget = .{};
 
     // Not advertised (an older daemon): the probe sequence, and a
     // listed session stops it before any shutdown is sent.
     conn.caps.quit_idle = false;
     try peer.sendJson(.welcome, .{ .sessions = [_]struct { name: []const u8 }{.{ .name = "held" }} });
-    try t.expect(!conn.upgradeStaleIdle(a));
+    try t.expect(!conn.upgradeStaleIdle(a, null));
     req = try peer.recvExpectFor(&.{.list}, 1_000);
     req.deinit(a);
     var pfd = c.struct_pollfd{ .fd = peer.fd, .events = c.POLLIN, .revents = 0 };
@@ -3328,7 +3355,7 @@ test "stale-idle upgrade asks quit_idle when advertised and probes old daemons o
     try peer.sendJson(.welcome, .{ .sessions = [_]struct { name: []const u8 }{} });
     try peer.sendJson(.fs_reply, .{ .req = @as(u32, 0x5f757067), .ok = true, .jobs = [_]struct { state: []const u8 }{} });
     try peer.sendJson(.ok, .{ .ok = true });
-    try t.expect(conn.upgradeStaleIdle(a));
+    try t.expect(conn.upgradeStaleIdle(a, null));
     req = try peer.recvExpectFor(&.{.list}, 1_000);
     req.deinit(a);
     req = try peer.recvExpectFor(&.{.fs_op}, 1_000);

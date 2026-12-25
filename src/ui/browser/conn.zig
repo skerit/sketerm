@@ -119,13 +119,9 @@ fn onSharedReady(ctx: *anyopaque) void {
     const conn = hc.io();
     const remote = muxclient.RemoteSpec.parse(hc.host orelse return);
     if (conn.buildStale()) {
-        // Busy daemons cannot be bounced (their sessions are the
-        // user's running work) — but serving old code silently is
-        // how "the fix didn't work" happens. Say it.
-        view.setStatusFmt(
-            "{s}: daemon runs an older sketerm build (busy; upgrades when its sessions end)",
-            .{remote.host},
-        );
+        // It is busy, or no newer build is installed there. Serving old
+        // code silently is how "the fix didn't work" happens. Say it.
+        view.setStatusFmt("{s} runs an older build of sketerm than this one", .{remote.host});
     } else if (muxclient.udpUpgradeEligible(hc.host.?) and conn.transport == .ssh) {
         view.setStatusFmt("UDP unavailable; connected to {s} over SSH", .{remote.host});
     } else {
@@ -310,15 +306,20 @@ fn rebindTab(self: *BrowserView, tab: *BTab, hc: *HostConn) void {
 /// BrowserView.reconnects; the timer holds the pointer.
 pub const Reconnect = struct {
     view: *BrowserView,
-    host: []u8,
+    /// Null is this computer.
+    host: ?[]u8,
     /// Its `attempts` count the dials made.
     backoff: Backoff = RECONNECT,
     source: c.guint = 0,
 
     pub fn destroy(self: *Reconnect, allocator: std.mem.Allocator) void {
         if (self.source != 0) _ = c.g_source_remove(self.source);
-        allocator.free(self.host);
+        if (self.host) |h| allocator.free(h);
         allocator.destroy(self);
+    }
+
+    fn name(self: *const Reconnect) []const u8 {
+        return self.host orelse "local";
     }
 
     /// Re-arm the tick after the wait the dials so far impose.
@@ -332,32 +333,35 @@ pub const Reconnect = struct {
 /// ssh). The first is never earlier than the transfer retry floor.
 const RECONNECT = Backoff{ .min_ms = 5_000, .max_ms = 20_000, .limit = 3 };
 
+/// The daemon of this computer went away: mostly it made room for a newer
+/// build, which answers in well under a second.
+const RECONNECT_LOCAL = Backoff{ .min_ms = 300, .max_ms = 5_000, .limit = 4 };
+
 /// A connection dropped while tabs were on it: retry by timer so a
 /// rebooted host comes back without the user re-navigating.
-pub fn scheduleReconnect(self: *BrowserView, host: []const u8) void {
+pub fn scheduleReconnect(self: *BrowserView, host: ?[]const u8) void {
     for (self.reconnects.items) |r| {
-        if (std.mem.eql(u8, r.host, host)) return;
+        if (hostEq(r.host, host)) return;
     }
     const r = self.allocator.create(Reconnect) catch return;
     r.* = .{
         .view = self,
-        .host = self.allocator.dupe(u8, host) catch {
+        .host = if (host) |h| self.allocator.dupe(u8, h) catch {
             self.allocator.destroy(r);
             return;
-        },
+        } else null,
+        .backoff = if (host == null) RECONNECT_LOCAL else RECONNECT,
     };
     self.reconnects.append(self.allocator, r) catch {
-        self.allocator.free(r.host);
-        self.allocator.destroy(r);
+        r.destroy(self.allocator);
         return;
     };
     r.arm();
 }
 
 pub fn clearReconnect(self: *BrowserView, host: ?[]const u8) void {
-    const h = host orelse return;
     for (self.reconnects.items, 0..) |r, i| {
-        if (!std.mem.eql(u8, r.host, h)) continue;
+        if (!hostEq(r.host, host)) continue;
         _ = self.reconnects.orderedRemove(i);
         r.destroy(self.allocator);
         return;
@@ -401,15 +405,21 @@ fn onReconnectTick(user: ?*anyopaque) callconv(.c) c.gboolean {
         return 0;
     }
     if (r.backoff.exhausted()) {
-        self.setStatusFmt("gave up reconnecting to {s} -- refresh to retry", .{r.host});
+        self.setStatusFmt("gave up reconnecting to {s} -- refresh to retry", .{r.name()});
         self.clearReconnect(r.host);
         return 0;
     }
     _ = r.backoff.fail(clock.nowMs());
-    self.setStatusFmt("reconnecting to {s} (attempt {d})…", .{ r.host, r.backoff.attempts });
+    self.setStatusFmt("reconnecting to {s} (attempt {d})…", .{ r.name(), r.backoff.attempts });
     var host_buf: [512]u8 = undefined;
-    const n = @min(r.host.len, host_buf.len);
-    @memcpy(host_buf[0..n], r.host[0..n]);
+    const h = r.host orelse {
+        // Answered at once, and a success has retired `r` on the way.
+        const hc = self.hostConnFor(null);
+        if (hc != null and hc.?.state == .ready) self.setStatus("connected to local again") else r.arm();
+        return 0;
+    };
+    const n = @min(h.len, host_buf.len);
+    @memcpy(host_buf[0..n], h[0..n]);
     _ = self.hostConnFor(host_buf[0..n]);
     r.arm();
     return 0;
@@ -656,21 +666,19 @@ pub fn hostDied(self: *BrowserView, hc: *HostConn) void {
         for (redispatch_acks.items) |token| service.redispatchMediated(token);
     }
     self.renderJobs();
-    // A remote host with tabs still on it gets re-dialed by timer; a
-    // local daemon reconnects on the next op anyway.
-    if (hc.host) |host| {
-        var stranded = false;
-        for (self.tabs.items) |tab| {
-            if (tab.hc == hc) stranded = true;
-        }
-        for (self.deferred_transfers.items) |d| {
-            if (d.src_hc == hc or d.dst_hc == hc or d.coordinator == hc) stranded = true;
-        }
-        if (stranded) {
-            self.setStatusFmt("connection to {s} lost — reconnecting…", .{hc.label()});
-            self.scheduleReconnect(host);
-            return;
-        }
+    // A host with tabs still on it gets re-dialed by timer. So does this
+    // computer: without it a listing went on without news of its folder.
+    var stranded = false;
+    for (self.tabs.items) |tab| {
+        if (tab.hc == hc) stranded = true;
+    }
+    for (self.deferred_transfers.items) |d| {
+        if (d.src_hc == hc or d.dst_hc == hc or d.coordinator == hc) stranded = true;
+    }
+    if (stranded) {
+        self.setStatusFmt("connection to {s} lost — reconnecting…", .{hc.label()});
+        self.scheduleReconnect(hc.host);
+        return;
     }
     self.setStatusFmt("connection to {s} lost — navigate to reconnect", .{hc.label()});
 }

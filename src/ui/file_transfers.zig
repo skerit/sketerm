@@ -978,7 +978,7 @@ pub const Service = struct {
             self.scheduleRetry();
             return;
         };
-        if (conn.upgradeStaleIdle(self.allocator)) {
+        if (conn.upgradeStaleIdle(self.allocator, null)) {
             conn.deinit();
             conn = muxclient.Conn.connectLocalAutostart(self.allocator) catch {
                 self.scheduleRetry();

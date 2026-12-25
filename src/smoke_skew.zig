@@ -288,11 +288,25 @@ fn doctorProbe(allocator: std.mem.Allocator, sock: []const u8, l: Listed) void {
     if (!r.outcome.healthy()) fail("doctor attach probe: {s} ({s})", .{ @tagName(r.outcome), r.reason() });
 }
 
+/// What a client of 0.2.6 or before sends at every connect: it takes any
+/// other build for a stale one and does not say which it is itself.
+fn oldClientAsks(allocator: std.mem.Allocator, sock: []const u8, broker: c.pid_t) void {
+    for ([_]bool{ true, false }) |handover| {
+        var conn = connect(allocator, sock);
+        defer conn.deinit();
+        if (handover) conn.sendJson(.quit_idle, .{ .handover = true }) catch |err| fail("old client: {s}", .{@errorName(err)}) else conn.sendJson(.quit_idle, .{}) catch |err| fail("old client: {s}", .{@errorName(err)});
+        const f = conn.recvExpectFor(&.{.ok}, STEP_MS) catch |err| fail("old client's reply: {s}", .{conn.attachFailure(err)});
+        defer f.deinit(allocator);
+        if (std.mem.indexOf(u8, f.payload, "\"ok\":false") == null) fail("an old client replaced this build's broker: {s}", .{f.payload});
+    }
+    if (listed(allocator, sock).daemon != broker) fail("this build's broker is gone after an old client asked", .{});
+}
+
 fn handoverReply(allocator: std.mem.Allocator, sock: []const u8) void {
     var conn = connect(allocator, sock);
     defer conn.deinit();
     if (!conn.caps.worker_handover) fail("broker does not advertise worker_handover", .{});
-    conn.sendJson(.quit_idle, .{ .handover = true }) catch |err| fail("handover send: {s}", .{@errorName(err)});
+    conn.sendJson(.quit_idle, .{ .handover = true, .version = "999.0.0" }) catch |err| fail("handover send: {s}", .{@errorName(err)});
     const f = conn.recvExpectFor(&.{.ok}, STEP_MS) catch |err| fail("handover reply: {s}", .{conn.attachFailure(err)});
     defer f.deinit(allocator);
     if (std.mem.indexOf(u8, f.payload, "\"ok\":true") == null) fail("handover refused: {s}", .{f.payload});
@@ -350,7 +364,7 @@ fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
         var conn = connect(allocator, w.sock());
         defer conn.deinit();
         if (!conn.caps.worker_handover) fail("old broker does not advertise worker_handover", .{});
-        if (!conn.upgradeStaleIdle(allocator)) fail("upgradeStaleIdle did not retire the old broker (server build '{s}')", .{conn.serverBuild()});
+        if (!conn.upgradeStaleIdle(allocator, null)) fail("upgradeStaleIdle did not retire the old broker (server build '{s}')", .{conn.serverBuild()});
     }
     waitExit(old_pid, STEP_MS, "handover");
     if (!alive(before.pid)) fail("the session died with the old broker", .{});
@@ -382,6 +396,8 @@ fn reverse(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     const before = spawnShell(allocator, w.sock(), marker);
     if (!before.machine or before.argc != 3 or before.started_ms == 0) fail("this build does not list what its session was started with", .{});
     if (!hostListed(allocator, w.sock())) fail("this build's worker does not list the whole computer", .{});
+    step("{s} reverse: this build's broker stays when an old client asks", .{short});
+    oldClientAsks(allocator, w.sock(), head_pid);
     step("{s} reverse: this build's broker hands over", .{short});
     handoverReply(allocator, w.sock());
     waitExit(head_pid, STEP_MS, "handover");

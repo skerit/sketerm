@@ -78,7 +78,7 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
 
     // The upgrader's decision is taken against the daemon's state NOW,
     // not against its stale probe: refused, session intact, daemon up.
-    upgrader.sendJson(.quit_idle, .{}) catch fail("quit_idle send");
+    upgrader.sendJson(.quit_idle, .{ .version = "999.0.0" }) catch fail("quit_idle send");
     {
         const f = upgrader.recvExpectFor(&.{.ok}, 10_000) catch fail("quit_idle reply");
         defer f.deinit(allocator);
@@ -93,7 +93,7 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
     // The same path through the client helper: the connection stays
     // usable and reports "not upgraded".
     if (upgrader.buildStale()) {
-        if (upgrader.upgradeStaleIdle(allocator)) fail("upgradeStaleIdle bounced a busy daemon");
+        if (upgrader.upgradeStaleIdle(allocator, null)) fail("upgradeStaleIdle bounced a busy daemon");
     }
 
     spawner.sendJson(.kill, .{ .name = SESSION }) catch fail("kill send");
@@ -119,7 +119,7 @@ fn oldDaemonFallback(allocator: std.mem.Allocator, sock_path: []const u8, upgrad
         .cols = @as(u16, 80),
     }) catch fail("spawn send");
     (spawner.recvExpectFor(&.{.ok}, 10_000) catch fail("spawn ok")).deinit(allocator);
-    if (upgrader.upgradeStaleIdle(allocator)) fail("the probe fallback bounced a busy old daemon");
+    if (upgrader.upgradeStaleIdle(allocator, null)) fail("the probe fallback bounced a busy old daemon");
     if (!listed(allocator, &spawner, SESSION)) fail("the session did not survive the refused fallback upgrade");
     spawner.sendJson(.kill, .{ .name = SESSION }) catch fail("kill send");
     (spawner.recvExpectFor(&.{.ok}, 10_000) catch fail("kill ok")).deinit(allocator);

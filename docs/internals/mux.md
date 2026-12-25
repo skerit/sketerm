@@ -441,7 +441,19 @@ behind, process a batch and re-tick immediately.
 
 ## Stale daemons self-upgrade when idle
 
-The welcome announces `build` (git describe, in ALL binaries' build_options) and the `quit_idle`
+**Only a NEWER build replaces a daemon** (`src/mux/upgrade.zig`). The welcome announces `build`
+(git describe, a name), `version` and `build_time` (commit time; 0 = not stamped by git: a dev or
+tarball build, ordered by its version alone; absent = older than the announcement). A client asks
+only when `Build.mine` is newer, and puts its own version and time into `quit_idle`; the daemon
+refuses whoever does not prove to be newer. Both halves are needed: up to 0.2.6 "another build"
+meant "a stale build", so after an install the old windows and the new ones replaced each other's
+daemon about once a second (`file_transfers` asks at EVERY connect, and each handover made the
+other window connect again), and the old windows still ask today. A process asks one build at one
+place a bounded number of times (`upgrade.Budget`: a remote host whose installed binary is the old
+one comes back as the same build after every handover). `smoke_skew`'s reverse half sends what an
+old client sends and must find the broker still there.
+
+The welcome also announces the `quit_idle`
 capability; `Conn.upgradeStaleIdle` sends one `quit_idle` frame to a daemon that advertises it,
 and the daemon decides ATOMICALLY in that frame's dispatch
 (`daemon_serve.handleQuitIdle`/`busyReason`: a live worker or session, a running/paused fs job,

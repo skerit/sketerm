@@ -268,6 +268,7 @@ comptime {
     _ = @import("mux/daemon_control.zig");
     _ = @import("mux/daemon_adopt.zig");
     _ = @import("mux/relisten.zig");
+    _ = @import("mux/upgrade.zig");
     _ = @import("mux/ownunit.zig");
     _ = @import("filebrowser/rangecache.zig");
     _ = @import("mux/daemon_fsops.zig");

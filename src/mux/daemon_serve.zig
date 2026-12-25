@@ -27,6 +27,7 @@ const build_options = @import("build_options");
 const wsproto = @import("../winstream/proto.zig");
 const capabilities = @import("capabilities.zig");
 const daemon_adopt = @import("daemon_adopt.zig");
+const upgrade = @import("upgrade.zig");
 const wlvcodec = @import("../wlhost/vcodec.zig");
 const pathz = @import("../util/pathz.zig");
 
@@ -138,6 +139,7 @@ const WelcomeBase = struct {
     winstream: bool,
     version: []const u8,
     build: []const u8,
+    build_time: i64,
     audio_opus: bool,
     video: bool,
     video_codecs: []const []const u8,
@@ -263,10 +265,11 @@ pub fn handleFrame(self: *Daemon, cl: *Client, frame: wire.Frame) void {
                 .audio = cl.audio_channels,
                 .winstream = cl.winstream_channels,
                 .version = version.string,
-                // Build identity (git describe): a client whose own
-                // build differs may upgrade-restart this daemon when
-                // it is provably idle (Conn.upgradeStaleIdle).
+                // Build identity (git describe) and its place in the
+                // order of builds: a NEWER client may upgrade-restart
+                // this daemon when it is idle (Conn.upgradeStaleIdle).
                 .build = build_options.commit,
+                .build_time = build_options.commit_time,
                 .audio_opus = opuscodec.available(),
                 // Pre-negotiation meaning ("this daemon encodes H.264"),
                 // kept for old clients; `video_codecs` is the full
@@ -496,18 +499,27 @@ fn busyReason(self: *Daemon, buf: []u8) ?[]const u8 {
 /// that holds SESSIONS too: its workers are left running and the next
 /// broker adopts them (daemon_adopt.zig). Old daemons ignore the field
 /// and keep refusing a busy retire, which is the safe answer.
+/// Only a client of a newer build is heard: one of 0.2.6 or before asks at
+/// every connect and says nothing about itself.
 pub fn handleQuitIdle(self: *Daemon, cl: *Client, payload: []const u8) void {
     if (self.isWorker()) {
         cl.queueJson(.ok, .{ .ok = false, .@"error" = "a session worker never retires on request; ask the broker" });
         return;
     }
     var buf: [192]u8 = undefined;
-    const Req = struct { handover: bool = false };
-    const handover = if (payload.len == 0) false else blk: {
-        const parsed = std.json.parseFromSlice(Req, self.allocator, payload, .{ .ignore_unknown_fields = true }) catch break :blk false;
+    const Req = struct { handover: bool = false, version: []const u8 = "", build_time: ?i64 = null };
+    var handover = false;
+    var newer = false;
+    if (std.json.parseFromSlice(Req, self.allocator, payload, .{ .ignore_unknown_fields = true })) |parsed| {
         defer parsed.deinit();
-        break :blk parsed.value.handover;
-    };
+        handover = parsed.value.handover;
+        newer = (upgrade.Build{ .version = parsed.value.version, .time = parsed.value.build_time }).newerThan(.mine);
+    } else |_| {}
+    if (!newer) {
+        log.info("stays: asked to retire by a client that is not a newer build", .{});
+        cl.queueJson(.ok, .{ .ok = false, .@"error" = "not asked by a newer build" });
+        return;
+    }
     if (handover) {
         if (daemon_adopt.handoverBlocker(self, &buf)) |reason| {
             cl.queueJson(.ok, .{ .ok = false, .@"error" = reason });
@@ -531,6 +543,9 @@ pub fn handleQuitIdle(self: *Daemon, cl: *Client, payload: []const u8) void {
     cl.queueJson(.ok, .{ .ok = true });
 }
 
+/// `quit_idle` as a client of a newer build sends it.
+const TEST_NEWER = "{\"version\":\"999.0.0\"}";
+
 test "quit_idle retires an idle daemon in one step and refuses a busy one" {
     const t = std.testing;
     const d = try testdaemon.bare(.broker);
@@ -541,7 +556,7 @@ test "quit_idle retires an idle daemon in one step and refuses a busy one" {
     // A live worker (the broker's view of a session) is the race the
     // frame exists to close: refused, and the daemon keeps running.
     const worker = try testdaemon.hosted(d, "late", -1);
-    handleQuitIdle(d, requester, "");
+    handleQuitIdle(d, requester, TEST_NEWER);
     try t.expect(d.running);
     const refusal = try testdaemon.answer(requester, .ok);
     try testdaemon.expectWords("\"ok\":false", refusal);
@@ -550,7 +565,15 @@ test "quit_idle retires an idle daemon in one step and refuses a busy one" {
 
     // A dead worker is on its way out and holds nothing.
     worker.dead = true;
-    handleQuitIdle(d, requester, "");
+    // The clients of 0.2.6 and before say nothing about their build, this
+    // build itself is not newer, and nothing gives a daemon to an older one.
+    for ([_][]const u8{ "", "{}", "{\"handover\":true}", "{\"handover\":true,\"version\":\"0.0.1\",\"build_time\":9000000000}", "nonsense" }) |asked| {
+        handleQuitIdle(d, requester, asked);
+        try t.expect(d.running and !d.handing_over);
+        try testdaemon.expectAnswer(requester, .ok, "\"ok\":false");
+        try t.expectEqual(@as(usize, 0), bystander.wbuf.items.len);
+    }
+    handleQuitIdle(d, requester, TEST_NEWER);
     try t.expect(!d.running);
     try testdaemon.expectAnswer(requester, .ok, "\"ok\":true");
     // The other client learns the exit is intentional.
@@ -559,7 +582,7 @@ test "quit_idle retires an idle daemon in one step and refuses a busy one" {
     // A worker never answers for its broker.
     d.running = true;
     d.role = .worker;
-    handleQuitIdle(d, requester, "");
+    handleQuitIdle(d, requester, TEST_NEWER);
     try t.expect(d.running);
     try testdaemon.expectAnswer(requester, .ok, "\"ok\":false");
 }
@@ -583,7 +606,7 @@ test "a frame the peer sent before closing is still served after a write to it f
     // 1. The peer's last frame is in flight, and the peer is gone.
     var last: std.ArrayList(u8) = .empty;
     defer last.deinit(a);
-    try wire.appendFrame(&last, a, .quit_idle, "");
+    try wire.appendFrame(&last, a, .quit_idle, TEST_NEWER);
     try t.expectEqual(@as(isize, @intCast(last.items.len)), c.write(fds[1], last.items.ptr, last.items.len));
     _ = c.close(fds[1]);
 
@@ -625,7 +648,7 @@ test "a read of many small frames is served in order without losing a split fram
     var stream: std.ArrayList(u8) = .empty;
     defer stream.deinit(a);
     for (0..3000) |_| try wire.appendFrame(&stream, a, .input, "k");
-    try wire.appendFrame(&stream, a, .quit_idle, "");
+    try wire.appendFrame(&stream, a, .quit_idle, TEST_NEWER);
     const split = stream.items.len - 2;
     var off: usize = 0;
     while (off < split) {
@@ -638,8 +661,8 @@ test "a read of many small frames is served in order without losing a split fram
     }
     try t.expect(!cl.dead);
     try t.expect(d.running);
-    // Only the split frame's first 3 bytes are still buffered.
-    try t.expectEqual(@as(usize, 3), cl.rbuf.items.len - cl.rhead);
+    // Only the split frame is still buffered, without its last 2 bytes.
+    try t.expectEqual(@as(usize, wire.header_size + TEST_NEWER.len - 2), cl.rbuf.items.len - cl.rhead);
     try t.expectEqual(@as(isize, 2), c.write(fds[1], stream.items.ptr + split, 2));
     clientReadable(d, cl);
     try t.expect(!cl.dead);

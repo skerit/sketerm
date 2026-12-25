@@ -271,7 +271,7 @@ pub fn lease(host: ?[]const u8, lessee: *Lessee, opts: DialOptions) State {
         link.conn = muxclient.Conn.connectLocalAutostart(alloc) catch return failNow(link, lessee);
         if (!local_stale_checked) {
             local_stale_checked = true;
-            if (link.conn.upgradeStaleIdle(alloc)) {
+            if (link.conn.upgradeStaleIdle(alloc, null)) {
                 link.conn.deinit();
                 link.conn = .{ .allocator = alloc, .fd = -1 };
                 link.conn = muxclient.Conn.connectLocalAutostart(alloc) catch return failNow(link, lessee);
@@ -462,11 +462,11 @@ fn dialRemote(job: *DialJob) ?muxclient.Conn {
 }
 
 /// Stale-daemon upgrade, on the worker where blocking is cheap: an idle
-/// daemon of a different build is asked to exit and the reconnect
-/// autostarts the freshly deployed binary. One attempt per dial.
+/// daemon of an older build is asked to exit and the reconnect
+/// autostarts the freshly deployed binary.
 fn upgradeReconnect(job: *DialJob, conn: muxclient.Conn) ?muxclient.Conn {
     var live = conn;
-    if (!live.upgradeStaleIdle(alloc)) return live;
+    if (!live.upgradeStaleIdle(alloc, job.host)) return live;
     live.deinit();
     return muxclient.Conn.connectRemote(alloc, job.host, job.options()) catch null;
 }
