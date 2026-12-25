@@ -9,6 +9,7 @@ const std = @import("std");
 const cef = @import("cef");
 const clock = @import("../../util/clock.zig");
 const reflect = @import("../../util/reflect.zig");
+const strz = @import("../../util/strz.zig");
 const nowMs = clock.nowMs;
 const proto = @import("../protocol.zig");
 const semantic = @import("../semantic.zig");
@@ -1100,7 +1101,7 @@ pub fn onScriptMessage(self: *Host, v: *View, json: []const u8) void {
             .view = v.id,
             .id = p.sid,
             .off = t.value.off,
-            .text = t.value.text[0..@min(t.value.text.len, max_expand)],
+            .text = strz.clipUtf8(t.value.text, max_expand),
             .total = if (t.value.total) |n| @intCast(std.math.clamp(n, 0, proto.EXPAND_TOTAL_UNKNOWN - 1)) else proto.EXPAND_TOTAL_UNKNOWN,
         });
     } else if (std.mem.eql(u8, op, "markdown") and p.kind == .read_ids) {

@@ -2816,9 +2816,8 @@ fn evalText(drv: Driver, arena: std.mem.Allocator, handle: u32, off: u32, len: u
             const text = e.lastEval(handle) orelse
                 return .{ .err = fail(.not_found, "no eval result to expand on this view") };
             const o: usize = @min(off, text.len);
-            const l: usize = @min(len, text.len - o);
             return .{ .page = .{
-                .payload = try arena.dupe(u8, text[o .. o + l]),
+                .payload = try arena.dupe(u8, strz.sliceUtf8(text, o, len)),
                 .offset = @intCast(o),
                 .total = @intCast(text.len),
             } };
@@ -4340,7 +4339,7 @@ fn evalResult(
         // As a STRING, deliberately: a raw JSON value cut in half would
         // make the structured lane unparseable. `value` is ABSENT here,
         // so the flags below are the only structural sign of the cut.
-        const cut = payload[0..inline_limit];
+        const cut = strz.clipUtf8(payload, inline_limit);
         try res.fact("value_text", cut);
         try res.fact("truncated", true);
         try res.fact("total_chars", payload.len);
@@ -10919,6 +10918,11 @@ test "web_eval: a JSON value stays JSON in structuredContent, a long one is page
     const ctext = cp.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, ctext, "web_expand id=0") != null);
     try t.expect(std.mem.indexOf(u8, ctext, "TRUNCATED") != null);
+
+    // The prefix never ends inside a character.
+    const accents = try evalResult(arena, .headless, EXAMPLE, "\"\u{e9}\u{e9}\"", 2);
+    const asc = (try mcp.expectToolResultShape(arena, "web_eval", accents)).object.get("structuredContent").?.object;
+    try t.expectEqualStrings("\"", asc.get("value_text").?.string);
 
     // A raised max_chars keeps the same payload whole: real JSON again,
     // no truncation flags.

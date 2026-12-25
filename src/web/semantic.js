@@ -71,6 +71,18 @@
     reviewErrors[id] = { id: id, kind: kind, message: applyFn(strSlice, toStr(message || ""), [0, 400]) };
     delete reviewErrors[id - REVIEW_KEEP];
   }
+  // Where a piece of `s` that starts at `from` ends, so that a surrogate pair
+  // stays whole: one unit before `end`, or after it when the piece is no more
+  // than that pair. Half of one reaches the reader as U+FFFD.
+  var unitAt = String.prototype.charCodeAt;
+  function wholeEnd(s, from, end) {
+    var a = applyFn(unitAt, s, [end - 1]), b = applyFn(unitAt, s, [end]);
+    if (!(a >= 0xd800 && a <= 0xdbff && b >= 0xdc00 && b <= 0xdfff)) return end;
+    return end - 1 > from ? end - 1 : end + 1;
+  }
+  function clip(s, max) {
+    return applyFn(strSlice, s, [0, wholeEnd(s, 0, max)]);
+  }
   function reviewErrorsSince(since) {
     var out = [];
     for (var id = Math.max(since, reviewErrorId - REVIEW_KEEP) + 1; id <= reviewErrorId; id++) {
@@ -355,13 +367,13 @@
         var n = String(el.value || "").length;
         return n ? "(" + n + " chars)" : "";
       }
-      return String(el.value || "").slice(0, VALUE_CLAMP);
+      return clip(String(el.value || ""), VALUE_CLAMP);
     }
-    if (tag === "TEXTAREA") return String(el.value || "").slice(0, VALUE_CLAMP);
-    if (tag === "SELECT") return String(el.value || "").slice(0, VALUE_CLAMP);
+    if (tag === "TEXTAREA") return clip(String(el.value || ""), VALUE_CLAMP);
+    if (tag === "SELECT") return clip(String(el.value || ""), VALUE_CLAMP);
     if (tag === "PROGRESS" || tag === "METER") return String(el.value);
     var vn = el.getAttribute && el.getAttribute("aria-valuenow");
-    if (vn) return String(vn).slice(0, VALUE_CLAMP);
+    if (vn) return clip(String(vn), VALUE_CLAMP);
     return "";
   }
 
@@ -508,7 +520,7 @@
     function emit(el, role, parent) {
       var name = nameOf(el, role);
       var full = name.length;
-      if (full > clamp) name = name.slice(0, clamp);
+      if (full > clamp) name = clip(name, clamp);
       var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
       var id = idOf(el);
       byId.set(id, el);
@@ -1475,7 +1487,7 @@
       req: req,
       off: off,
       total: whole.length,
-      text: whole.slice(off, off + len)
+      text: whole.slice(off, wholeEnd(whole, off, off + len))
     });
   }
 
@@ -2213,7 +2225,7 @@
     // Only an id the CURRENT walk emitted can be fed back to web_act;
     // eid 0 tells the helper to answer semantic_id null.
     if (!known || !byId.has(known)) known = 0;
-    return { __kind: "node", eid: known, role: role, name: String(nameOf(el, role) || "").slice(0, 200) };
+    return { __kind: "node", eid: known, role: role, name: clip(String(nameOf(el, role) || ""), 200) };
   }
 
   function encodeVal(v, depth, seen, max) {
@@ -2224,7 +2236,7 @@
     if (t === "number") return isFinite(v) ? v : { __kind: "number", text: String(v) };
     if (t === "string")
       return v.length > max
-        ? { __kind: "string", text: v.slice(0, max), total_chars: v.length, truncated: true }
+        ? { __kind: "string", text: clip(v, max), total_chars: v.length, truncated: true }
         : v;
     if (t === "bigint") return { __kind: "bigint", text: String(v) };
     if (t === "symbol") return { __kind: "symbol", text: String(v) };
@@ -2234,7 +2246,7 @@
     if (depth >= EVAL_MAXDEPTH) return { __kind: "truncated", note: "max depth " + EVAL_MAXDEPTH };
     try {
       if (v.nodeType === 1) return nodeRef(v);
-      if (v.nodeType) return { __kind: "node", node_type: v.nodeType, text: String(v.nodeValue || "").slice(0, 200) };
+      if (v.nodeType) return { __kind: "node", node_type: v.nodeType, text: clip(String(v.nodeValue || ""), 200) };
       if (v instanceof Error) {
         return { __kind: "error", message: String(v.message || v), stack: String(v.stack || "") };
       }

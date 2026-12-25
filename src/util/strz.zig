@@ -18,6 +18,28 @@ pub fn clipUtf8(s: []const u8, max: usize) []const u8 {
     return s[0..end];
 }
 
+/// `len` bytes of `s` from `from`, both ends backed off to a UTF-8 boundary,
+/// so that the pieces at 0, len, 2*len... are whole and join into `s` again.
+pub fn sliceUtf8(s: []const u8, from: usize, len: usize) []const u8 {
+    return s[clipUtf8(s, from).len..clipUtf8(s, from +| len).len];
+}
+
+test "sliceUtf8 gives pieces that join, whatever character a cut falls in" {
+    const text = "a\u{e9}\u{20ac}\u{1d400}z";
+    for (4..text.len + 2) |len| {
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(std.testing.allocator);
+        var from: usize = 0;
+        while (from < text.len) : (from += len) {
+            const piece = sliceUtf8(text, from, len);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(piece));
+            try joined.appendSlice(std.testing.allocator, piece);
+        }
+        try std.testing.expectEqualStrings(text, joined.items);
+    }
+    try std.testing.expectEqualStrings("", sliceUtf8(text, 100, 5));
+}
+
 /// Copy `s` into `buf`, at most its length, with '?' for every byte that is
 /// not UTF-8: a file name may hold any byte, text on screen may not.
 pub fn displayText(buf: []u8, s: []const u8) []const u8 {

@@ -19,6 +19,7 @@ const muxtabs = @import("muxtabs.zig");
 const webwatch = @import("webwatch.zig");
 const webpresence = @import("../web/webpresence.zig");
 const cast = @import("../util/cast.zig");
+const strz = @import("../util/strz.zig");
 const Window = winmod.Window;
 
 // ── Remote control (sketerm cli) ─────────────────────────────
@@ -1672,9 +1673,8 @@ fn webCmd(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList(u8), all
         const text = face.lastEval() orelse
             return ipc_protocol.writeErr(out, allocator, .not_found, "no eval result to expand on this pane");
         const off: usize = @min(req.offset orelse 0, text.len);
-        const len: usize = @min(req.length orelse 60_000, text.len - off);
         return ipc_protocol.writeOkFlat(out, allocator, .{
-            .payload = text[off .. off + len],
+            .payload = strz.sliceUtf8(text, off, req.length orelse 60_000),
             .offset = off,
             .total = text.len,
         });
