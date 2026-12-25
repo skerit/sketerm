@@ -1208,7 +1208,7 @@ pub fn build(b: *std.Build) void {
     // step, the binary distribution is never downloaded unless the fetch
     // step is asked for by name, and the CEF headers are only translated
     // when that distribution is already on disk.
-    addCef(b, target, optimize, strip, use_lld, have_opus, core_cbindings_mod, dev, dev_mux_exe, dev_bins, smoke_mcp_run, &test_roots.step, &lint_errdefer.step, &env_removal.step, &zig16_builtins.step);
+    addCef(b, target, optimize, strip, use_lld, have_opus, core_cbindings_mod, dev, dev_mux_exe, dev_bins, smoke_mcp_run, &.{ smoke_e2e_run, smoke_dragout_run }, &test_roots.step, &lint_errdefer.step, &env_removal.step, &zig16_builtins.step);
 }
 
 /// How one family of artifacts compiles and links; `build` declares the
@@ -1448,6 +1448,9 @@ fn addCef(
     dev_mux_exe: *std.Build.Step.Compile,
     dev_bins: DevBins,
     smoke_mcp_run: *std.Build.Step.Run,
+    /// Rigs that run the helper out of `zig-out/bin`: they install a fresh
+    /// one first, or they silently test the last `zig build web`.
+    helper_runs: []const *std.Build.Step.Run,
     test_roots: *std.Build.Step,
     lint_errdefer: *std.Build.Step,
     env_removal: *std.Build.Step,
@@ -1886,7 +1889,9 @@ fn addCef(
     test_web_step.dependOn(&b.addRunArtifact(web_tests).step);
     // Installed by the `web` step only — never by `b.installArtifact`,
     // which would drag CEF into the default build.
-    web_step.dependOn(&b.addInstallArtifact(web_exe, .{}).step);
+    const web_install = b.addInstallArtifact(web_exe, .{});
+    web_step.dependOn(&web_install.step);
+    for (helper_runs) |run| run.step.dependOn(&web_install.step);
 
     if (native_untrusted_step) |step| {
         // Keep C assertions active even when the surrounding build is ReleaseFast.
