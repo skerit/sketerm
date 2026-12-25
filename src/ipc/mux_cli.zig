@@ -1264,8 +1264,11 @@ pub fn muxConnect(allocator: std.mem.Allocator, host: ?[]const u8) ?mux_client.C
     }
     const path = mux_daemon.defaultSocketPath(allocator) catch return null;
     defer allocator.free(path);
-    return mux_client.Conn.connectProbed(allocator, path) catch {
-        _ = c.fprintf(platform.stderr(), "sketerm mux: daemon not running (no durable sessions yet)\n");
+    return mux_client.Conn.connectRunning(allocator, path) catch |err| {
+        if (err == error.NoDaemon)
+            _ = c.fprintf(platform.stderr(), "sketerm mux: daemon not running (no durable sessions yet)\n")
+        else
+            _ = c.fprintf(platform.stderr(), "sketerm mux: the daemon does not answer (%s)\n", @as([*:0]const u8, @errorName(err)));
         return null;
     };
 }

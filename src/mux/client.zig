@@ -532,6 +532,38 @@ pub const Conn = struct {
         return probeWithin(allocator, conn, @max(deadline - nowMs(), 1));
     }
 
+    /// `connectProbed` for a person's command, which must not say that no
+    /// daemon runs while one hands its sessions over to the next: it waits
+    /// for that one, and starts none.
+    pub fn connectRunning(allocator: std.mem.Allocator, sock_path: []const u8) !Conn {
+        const deadline = nowMs() + LEAVING_MS;
+        while (true) {
+            return connectProbed(allocator, sock_path) catch |err| {
+                const between = switch (err) {
+                    error.Disconnected, error.WriteFailed => true,
+                    error.NoDaemon => workersWait(sock_path),
+                    else => false,
+                };
+                if (!between or nowMs() >= deadline) return err;
+                _ = c.usleep(50_000);
+                continue;
+            };
+        }
+    }
+
+    /// Sessions whose daemon has gone listen here for the next one.
+    fn workersWait(sock_path: []const u8) bool {
+        var buf: [512]u8 = undefined;
+        const dir = std.fmt.bufPrintSentinel(&buf, "{s}" ++ @import("daemon_adopt.zig").DIR_SUFFIX, .{sock_path}, 0) catch return false;
+        const d = c.opendir(dir.ptr) orelse return false;
+        defer _ = c.closedir(d);
+        while (c.readdir(d)) |entry| {
+            const name: [*:0]const u8 = @ptrCast(&entry.*.d_name);
+            if (name[0] != '.') return true;
+        }
+        return false;
+    }
+
     /// Connect to the local daemon, spawning it (sibling binary,
     /// $PATH fallback) and retrying for ~2s when it isn't running.
     /// Sends the hello/welcome probe like the remote transports do —
@@ -3608,11 +3640,21 @@ test "a daemon that is leaving hangs up, and the one after it is waited for" {
     };
     const old = "{\"proto\":6,\"version\":\"0.0.1\"}";
     const new = "{\"proto\":6,\"version\":\"999.0.0\"}";
-    const server = try std.Thread.spawn(.{}, Leaving.serve, .{ listener, @as([]const []const u8, &.{ "", old, "", "", new }) });
+    const server = try std.Thread.spawn(.{}, Leaving.serve, .{ listener, @as([]const []const u8, &.{ "", old, "", "", new, "", "", old }) });
     defer server.join();
     var conn = try Conn.connectSuccessor(t.allocator, path);
     defer conn.deinit();
     try t.expectEqualStrings("999.0.0", conn.serverVersion());
+    // A command that starts no daemon waits too, and takes any build.
+    var any = try Conn.connectRunning(t.allocator, path);
+    defer any.deinit();
+    try t.expectEqualStrings("0.0.1", any.serverVersion());
+    // Where none ran and no session waits, it says so at once.
+    var none_buf: [128:0]u8 = undefined;
+    const none = try std.fmt.bufPrintSentinel(&none_buf, "{s}/none.sock", .{td.path()}, 0);
+    const began = nowMs();
+    try t.expectError(error.NoDaemon, Conn.connectRunning(t.allocator, none));
+    try t.expect(nowMs() - began < Conn.LEAVING_MS);
 }
 
 test "a unit test never autostarts the per-user daemon, and its private daemon reads config and state beside its socket" {
