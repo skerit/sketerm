@@ -2562,14 +2562,17 @@ pub const Service = struct {
             return existing.token;
         }
         if (!skipped) {
-            // ADOPTION: a re-paste of the same endpoints is the same
-            // logical transfer. Reusing the existing intent keeps its
+            // ADOPTION: the same paste again is the same logical
+            // transfer. Reusing the existing intent keeps its
             // token — which is the transfer_token the daemon restarts
             // the old job by, staged data and all — instead of minting
-            // a sibling that races it to the same destination.
+            // a sibling that races it to the same destination. A paste
+            // that shares only the endpoints is another one: a copy must
+            // not inherit a failed move's deletion of the source.
             const dst_path = dst_override orelse item.dst_path;
             for (self.intents.items) |existing| {
-                if (existing.retired or existing.kind != .download) continue;
+                if (existing.retired or existing.kind != .download or !existing.user_copy) continue;
+                if (existing.delete_src_after != batch.move or existing.no_replace != (no_replace orelse batch.no_replace)) continue;
                 if (existing.state == .running or existing.state == .submitting or existing.state == .done) continue;
                 if (existing.cancel_requested or existing.ack_job != 0) continue;
                 if (!std.mem.eql(u8, existing.src_host, batch.src_host) or
@@ -2592,11 +2595,8 @@ pub const Service = struct {
                 existing.attempts = 0;
                 existing.job = 0;
                 existing.mediated = true;
-                existing.user_copy = true;
                 claimIntent(existing, owner);
                 existing.paused = false;
-                existing.delete_src_after = batch.move;
-                existing.no_replace = no_replace orelse batch.no_replace;
                 existing.coordinator_set = coordinator_host != null;
                 if (!self.replaceIntentString(&existing.coordinator_host, coordinator_host orelse ""))
                     existing.coordinator_set = false;
@@ -3547,6 +3547,38 @@ test "a durable batch materializes deterministic child records" {
     try t.expect(recovered.finishUserBatch(batch_token_copy));
     try t.expectEqual(@as(usize, 0), recovered.batches.items.len);
     try t.expectEqual(@as(usize, 0), recovered.intents.items.len);
+}
+
+test "only the same paste again continues an old transfer" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("xfer-adopt") orelse return error.SkipZigTest;
+    defer td.remove();
+    var saved_state: EnvSave = .{};
+    try saved_state.override("XDG_STATE_HOME", td.pathZ());
+    defer saved_state.restore();
+    var service = Service{ .allocator = t.allocator, .shutting_down = true };
+    defer {
+        while (service.batches.items.len > 0) _ = service.removeBatch(service.batches.items[0]);
+        while (service.intents.items.len > 0) service.removeIntent(service.intents.items[0]);
+        service.batches.deinit(t.allocator);
+        service.intents.deinit(t.allocator);
+    }
+    var owner: u8 = 0;
+    const Paste = struct {
+        fn run(s: *Service, who: *u8, move: bool, no_replace: bool) !*Intent {
+            const batch = s.newUserBatch("", "box", move, 1, 1, &.{.{ .src_path = "/a", .dst_path = "/b/a" }}, @ptrCast(who)) orelse return error.NoBatch;
+            return s.intentByToken(s.materializeUserBatchItem(batch, 0, "", null, no_replace, @ptrCast(who)) orelse return error.NoChild).?;
+        }
+    };
+    const cut = try Paste.run(&service, &owner, true, false);
+    service.setMediatedFailed(cut.token, "refused", true);
+    for ([_][2]bool{ .{ false, true }, .{ false, false }, .{ true, true } }) |asked| {
+        const other = try Paste.run(&service, &owner, asked[0], asked[1]);
+        try t.expect(other != cut and other.delete_src_after == asked[0] and other.no_replace == asked[1]);
+        try t.expect(cut.state == .failed and cut.delete_src_after and !cut.no_replace);
+    }
+    try t.expectEqual(cut, try Paste.run(&service, &owner, true, false));
+    try t.expectEqual(store.State.queued, cut.state);
 }
 
 test "automatic retry policy is transient-only and allows three retries" {

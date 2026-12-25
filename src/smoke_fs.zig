@@ -3598,6 +3598,44 @@ fn crossStage(
             failErr("cross: a taken name was not named as the cause", retry_res.messageText());
     }
 
+    // An older window hands the token of a failed move or Replace to a plain
+    // copy of the same file, which must not become one of those.
+    {
+        var paths: [4][256]u8 = undefined;
+        const src = std.fmt.bufPrint(&paths[0], "{s}/token.txt", .{src_dir}) catch unreachable;
+        const there = std.fmt.bufPrint(&paths[1], "{s}/token", .{dst_dir}) catch unreachable;
+        const dst = std.fmt.bufPrint(&paths[2], "{s}/token.txt", .{there}) catch unreachable;
+        const Ask = struct {
+            fn run(f: *fsdrive.Fs, from: []const u8, to: []const u8, token: []const u8, move: bool, no_replace: bool) JobOutcome {
+                const job = f.startCrossCopy("ssh:127.0.0.1", from, "", to, .{
+                    .resumable = true,
+                    .client_token = token,
+                    .transfer_token = token[0..5],
+                    .delete_src = move,
+                    .no_replace = no_replace,
+                }) catch failErr("cross: start a copy with a spent token", f.lastErr());
+                return collectJob(f, job, 120_000);
+            }
+        };
+        mkdirAt(there);
+        touch(src_dir, "token.txt", "mine");
+        touch(there, "token.txt", "THEIRS");
+        if (!Ask.run(&fs, src, dst, "move1-a", true, true).is("error")) fail("cross: a move onto a taken name succeeded");
+        if (!Ask.run(&fs, src, dst, "move1-b", false, true).is("error")) fail("cross: a copy onto a taken name succeeded");
+        fs.unlink(dst) catch failErr("cross: free the name", fs.lastErr());
+        if (!Ask.run(&fs, src, dst, "move1-c", false, true).is("done")) fail("cross: a copy after a failed move failed");
+        expectText(src, "mine", "cross: a copy after a failed move deleted its source");
+        expectText(dst, "mine", "cross: copy after a failed move");
+        // A folder in the way: replacing the file by this one fails.
+        fs.unlink(dst) catch failErr("cross: free the name again", fs.lastErr());
+        mkdirAt(dst);
+        if (!Ask.run(&fs, src, dst, "repl1-a", false, false).is("error")) fail("cross: a file replaced a folder");
+        fs.rmdir(dst) catch failErr("cross: remove the folder in the way", fs.lastErr());
+        touch(there, "token.txt", "THEIRS");
+        if (!Ask.run(&fs, src, dst, "repl1-b", false, true).is("error")) fail("cross: a copy after a failed Replace replaced a file");
+        expectText(dst, "THEIRS", "cross: a copy after a failed Replace replaced a file");
+    }
+
     // Two names can lead to one computer: a move onto itself changes nothing.
     {
         var paths: [2][256]u8 = undefined;

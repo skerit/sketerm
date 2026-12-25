@@ -99,13 +99,18 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
     // FRESH job whose randomized stage/quarantine can never adopt the
     // failed attempt's staged data (the `.sketerm-copy-47` / `-50`
     // orphan class). A failed transfer job is therefore RESTARTED from
-    // its own journal under its own id.
+    // its own journal under its own id, if it was asked for the same
+    // thing: windows up to 0.2.6 also send the token of a failed move or
+    // Replace with a plain copy of the same file.
     if (r.client_token.len > 0 or r.transfer_token.len > 0) {
         const matched: ?*FsJob = for (self.fs_jobs.items) |existing| {
             if (existing.ephemeral) continue;
             if (r.client_token.len > 0 and std.mem.eql(u8, existing.client_token, r.client_token)) break existing;
-            if (r.transfer_token.len > 0 and existing.op == op and
-                std.mem.eql(u8, existing.transfer_token, r.transfer_token)) break existing;
+            if (r.transfer_token.len == 0 or existing.op != op or
+                !std.mem.eql(u8, existing.transfer_token, r.transfer_token)) continue;
+            if (sameTransfer(existing, r)) break existing;
+            if (!existing.finished())
+                return fsReplyErr(cl, r.req, "an earlier transfer of this file is still running; cancel that one first");
         } else null;
         if (matched) |found| {
             var existing = found;
@@ -247,6 +252,14 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
     }
     self.next_fs_job_id = job.id +| 1;
     cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .job = job.id });
+}
+
+/// Whether `r` asks again for what `job` was started for. A cross-host job is
+/// restarted with the policy in its record, so the policy counts too.
+fn sameTransfer(job: *const FsJob, r: FsOpReq) bool {
+    return std.mem.eql(u8, job.src, r.path) and std.mem.eql(u8, job.dst, r.to) and
+        std.mem.eql(u8, job.src_host, r.src_host) and std.mem.eql(u8, job.dst_host, r.dst_host) and
+        (job.op != .cross_copy or (job.delete_src == r.delete_src and job.no_replace == r.no_replace));
 }
 
 /// The newest failed copy of exactly `src` to `dst` that left a stage, or 0.

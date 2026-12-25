@@ -485,6 +485,10 @@ test "a move, a merge and a delete of many leave behind only what they name" {
     try t.expect(row.state == .failed and std.mem.indexOf(u8, row.messageText(), "permission denied") != null);
     try t.expect(rig.holds("near/dst/b", "near/src/b"));
     try t.expectEqualStrings("", rig.list("far/dst", &names));
+    // Copied to the same place after that cut failed: a copy.
+    try pane.paste(Pane.far, Pane.near, &.{"near/dst/b"}, false);
+    try pane.settle();
+    try t.expect(rig.holds("far/dst/b", "near/src/b") and rig.holds("near/dst/b", "near/src/b"));
 }
 
 fn pathOf(rig: *const Rig, rel: []const u8) ![]u8 {
