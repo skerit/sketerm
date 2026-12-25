@@ -133,7 +133,7 @@ fn defaultSignals(pid: c.pid_t) void {
     var buf: [8192]u8 = undefined;
     const text = readFile(path, &buf);
     var deadly: u64 = 0;
-    for ([_]c_int{ c.SIGSEGV, c.SIGBUS, c.SIGILL, c.SIGFPE, c.SIGABRT, c.SIGTRAP, c.SIGPIPE }) |sig| deadly |= @as(u64, 1) << @intCast(sig - 1);
+    for ([_]c_int{ c.SIGSEGV, c.SIGBUS, c.SIGILL, c.SIGFPE, c.SIGABRT, c.SIGTRAP, c.SIGPIPE, c.SIGINT, c.SIGQUIT }) |sig| deadly |= @as(u64, 1) << @intCast(sig - 1);
     var seen: usize = 0;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| for ([_][]const u8{ "SigBlk:\t", "SigIgn:\t", "SigCgt:\t" }) |field| {

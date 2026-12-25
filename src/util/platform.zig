@@ -1221,6 +1221,13 @@ pub fn ignoreSigpipe() void {
     _ = c.signal(c.SIGPIPE, &sigpipeNoop);
 }
 
+/// For a child just before its exec, which itself resets only what is caught: a program started with `&` by a
+/// script has SIGINT and SIGQUIT ignored, and would hand that down to everything it starts.
+pub fn defaultSignals() void {
+    var sig: c_int = 1;
+    while (sig < 32) : (sig += 1) _ = c.signal(sig, null);
+}
+
 pub inline fn stdin() ?*c.FILE {
     return if (is_macos) c.stdin() else c.stdin;
 }

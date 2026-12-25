@@ -463,6 +463,7 @@ const TestTerminal = struct {
         const pid = c.forkpty(&master, null, null, null);
         if (pid < 0) return error.SkipZigTest;
         if (pid == 0) {
+            platform.defaultSignals();
             _ = c.execvp(args[0].?, @ptrCast(&args));
             c._exit(127);
         }

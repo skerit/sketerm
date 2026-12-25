@@ -214,6 +214,7 @@ pub const Pty = struct {
         // exec we no longer run.
         if (opts.debuggable) platform.allowAnyPtracer();
 
+        platform.defaultSignals();
         // Reset signal mask (parent may have blocked SIGCHLD around fork).
         var empty_mask: c.sigset_t = undefined;
         _ = c.sigemptyset(&empty_mask);
@@ -689,6 +690,22 @@ test "writeAll: refusal past WRITE_QUEUE_CAP is bounded and reported once per ep
     try std.testing.expect(total_dropped > 0);
     try std.testing.expectEqual(@as(usize, 1), first_drops);
     try std.testing.expectEqual(total_dropped, pty.dropped_since_full);
+}
+
+test "spawn: Ctrl+C ends a program also when the daemon was started by a script with `&`" {
+    const ignore = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var before: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.INT, &ignore, &before);
+    defer std.posix.sigaction(.INT, &before, null);
+    var pty = try Pty.spawn(.{ .argv = &.{ "/bin/sh", "-c", "exec sleep 30" } });
+    defer _ = pty.closeAndReap();
+    const status = for (0..1000) |_| {
+        // One that comes before the terminal is the child's reaches nobody.
+        _ = pty.writeAll("\x03");
+        _ = c.usleep(10_000);
+        if (pty.reap()) |status| break status;
+    } else return error.StillRunning;
+    try std.testing.expectEqual(@as(i32, -c.SIGINT), status);
 }
 
 test "writeAll reports hard failures without silently losing input" {
