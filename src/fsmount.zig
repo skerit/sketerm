@@ -1374,9 +1374,31 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) u8 {
 
 // ── tests (pure bookkeeping; the kernel loop needs /dev/fuse) ───
 
+/// A mount makes its cache folder at once; a test's is not the user's.
+const TestCache = struct {
+    const TempDir = @import("util/pathz.zig").TempDir;
+
+    dir: TempDir,
+    saved: @import("util/env.zig").Saved = .{},
+
+    fn start(self: *TestCache) !void {
+        self.* = .{ .dir = TempDir.make("fsmount") orelse return error.SkipZigTest };
+        errdefer self.dir.remove();
+        try self.saved.override("XDG_CACHE_HOME", self.dir.pathZ());
+    }
+
+    fn stop(self: *TestCache) void {
+        self.saved.restore();
+        self.dir.remove();
+    }
+};
+
 test "node table: ensure, lookup-count, forget, slot reuse" {
     const t = std.testing;
     if (comptime !is_linux) return error.SkipZigTest;
+    var cache: TestCache = undefined;
+    try cache.start();
+    defer cache.stop();
     var fs_dummy: fsdrive.Fs = undefined;
     const m = try Mount.init(t.allocator, &fs_dummy, "/root", "test-root", -1);
     defer m.deinit();
@@ -1400,6 +1422,9 @@ test "node table: ensure, lookup-count, forget, slot reuse" {
 test "renamePaths rewrites the subtree" {
     const t = std.testing;
     if (comptime !is_linux) return error.SkipZigTest;
+    var cache: TestCache = undefined;
+    try cache.start();
+    defer cache.stop();
     var fs_dummy: fsdrive.Fs = undefined;
     const m = try Mount.init(t.allocator, &fs_dummy, "/", "test-rename", -1);
     defer m.deinit();
@@ -1434,6 +1459,9 @@ test "errnoOf maps daemon errno names" {
 test "rename-over preserves the replacement node and its owned key after forget" {
     const t = std.testing;
     if (comptime !is_linux) return error.SkipZigTest;
+    var cache: TestCache = undefined;
+    try cache.start();
+    defer cache.stop();
     var fs_dummy: fsdrive.Fs = undefined;
     const m = try Mount.init(t.allocator, &fs_dummy, "/", "test-rename-over", -1);
     defer m.deinit();
@@ -1464,6 +1492,9 @@ test "rename-over preserves the replacement node and its owned key after forget"
 
 test "rename preparation leaves every old mapping intact on allocation failure" {
     if (comptime !is_linux) return error.SkipZigTest;
+    var cache: TestCache = undefined;
+    try cache.start();
+    defer cache.stop();
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(allocator: std.mem.Allocator) !void {
             const t = std.testing;
@@ -1548,6 +1579,9 @@ test "successful hardlink rename preserves both live node handles" {
             return self.target;
         }
     };
+    var cache: TestCache = undefined;
+    try cache.start();
+    defer cache.stop();
     var fs_dummy: fsdrive.Fs = undefined;
     const m = try Mount.init(t.allocator, &fs_dummy, "/", "test-rename-hardlinks", -1);
     defer m.deinit();

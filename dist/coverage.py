@@ -46,7 +46,7 @@ class Source:
 
     def counts(self, line):
         path, number = line
-        if path.startswith("smoke"):
+        if path.startswith(("smoke", "test_runner")):
             return False
         text, test, _ = self.file(path)
         return number <= len(text) and number not in test

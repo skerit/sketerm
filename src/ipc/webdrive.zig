@@ -5511,7 +5511,11 @@ test "presence updates and teardown leave broker and adopted owner records intac
 
 test "an offer for an asked-for download is DECIDED into the caller's path" {
     const gpa = std.testing.allocator;
-    var eng = try Engine.init(gpa, "/tmp/webdrive-test", null, null, .{});
+    const dir = pathz.TempDir.make("wd-offer") orelse return error.SkipZigTest;
+    defer dir.remove();
+    var asked_buf: [96]u8 = undefined;
+    const asked = try std.fmt.bufPrint(&asked_buf, "{s}/asked.bin", .{dir.path()});
+    var eng = try Engine.init(gpa, dir.path(), null, null, .{});
     defer {
         eng.state = .idle;
         eng.fd = -1;
@@ -5534,7 +5538,7 @@ test "an offer for an asked-for download is DECIDED into the caller's path" {
         .req = 5,
         .view = 1,
         .url = try gpa.dupe(u8, "https://x.test/f.bin"),
-        .path = try gpa.dupe(u8, "/tmp/webdrive-test/asked.bin"),
+        .path = try gpa.dupe(u8, asked),
     });
     eng.onDownloadOffer(.{
         .view = 1,
@@ -5557,7 +5561,7 @@ test "an offer for an asked-for download is DECIDED into the caller's path" {
     const frame = (try reader.next()).?;
     try std.testing.expectEqual(proto.Tag.download_decide, frame.tag);
     const decide = try proto.decode(proto.DownloadDecide, frame.payload);
-    try std.testing.expectEqualStrings("/tmp/webdrive-test/asked.bin", decide.path);
+    try std.testing.expectEqualStrings(asked, decide.path);
 
     // Progress, then a terminal frame: the state a poller reads.
     eng.onDownloadProgress(.{ .view = 1, .id = 9, .received = 4, .total = 10, .done = 0, .failed = 0, .req = 5 });

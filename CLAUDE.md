@@ -77,6 +77,8 @@ GUI system-package resolution is attached to reachable compile/TranslateC steps,
 
 `-Dtest-filter=TEXT` builds only the unit tests with TEXT in their name, `FILE.test.NAME` with dots for slashes: `zig build test -Dtest-filter=grid.screen` for one file, in seconds instead of minutes (the old-daemon check of `test-skew` is left out then).
 
+**`test` and `test-core` run as four processes side by side**, every fourth test each (`src/test_runner.zig` in front of the compiler's own runner; `-j` limits how many run at once). A test therefore has three others beside it, and the runs of other trees: a name in `/tmp` holds the pid or comes from `pathz.TempDir`. `XDG_RUNTIME_DIR` and `XDG_STATE_HOME` are a folder of the process's own, there is no session bus, and shells a test starts write no history. The `failed command` line of a failure names its `--share=2/4`; without `--listen=-` it runs that share again.
+
 ### Coverage: which lines the tests run
 
 `zig build coverage` (Linux x86-64 only) runs the unit tests and the window rig as they are, with a library in them that marks every line at its first run, and prints a table per folder with the largest files and functions nothing runs. It takes no special build and hardly more time than the tests themselves, and says below its tables what it leaves out. `dist/coverage.py` and `dist/coverage.c` are all of it; the output is in `zig-out/coverage/`.

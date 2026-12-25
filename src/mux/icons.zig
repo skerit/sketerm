@@ -235,7 +235,8 @@ test "resolve: absolute-path icon name reads the file" {
     // Write a fake PNG to a temp path, point an absolute Icon= at it
     // by resolving an app whose .desktop we synthesize is overkill —
     // exercise the absolute-path branch directly via a crafted name.
-    const path = "/tmp/sketerm-icons-test.png";
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-icons-test-{d}.png", .{c.getpid()}, 0);
     const f = c.fopen(path, "wb") orelse return error.SkipZigTest;
     const magic = [_]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
     _ = c.fwrite(&magic, 1, magic.len, f);

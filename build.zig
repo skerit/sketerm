@@ -1084,12 +1084,11 @@ pub fn build(b: *std.Build) void {
     const test_filter = b.option([]const []const u8, "test-filter", "Build only the unit tests with this in their name, FILE.test.NAME: grid.screen for one file (may repeat)") orelse &.{};
     const tests = b.addTest(.{
         .root_module = tests_mod,
+        .test_runner = sharedTestRunner(b, tests_mod, dev),
         .filters = test_filter,
         .use_llvm = dev.use_llvm,
         .use_lld = dev.use_lld,
     });
-    const run_tests = b.addRunArtifact(tests);
-    unitTestDaemon(run_tests, dev_bins);
     const test_roots = b.addSystemCommand(&.{"bash"});
     test_roots.addFileArg(b.path("dist/test-test-roots.sh"));
     test_roots.has_side_effects = true;
@@ -1148,7 +1147,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&env_removal.step);
     test_step.dependOn(&zig16_builtins.step);
     if (test_filter.len == 0) test_step.dependOn(&skew.step);
-    test_step.dependOn(&run_tests.step);
+    runUnitTests(b, test_step, tests, dev_bins, test_filter);
 
     addCoverage(b, tests, smoke_e2e, dev_bins);
 
@@ -1194,6 +1193,7 @@ pub fn build(b: *std.Build) void {
     addMcpToolsJson(b, coretests_mod);
     const coretests = b.addTest(.{
         .root_module = coretests_mod,
+        .test_runner = sharedTestRunner(b, coretests_mod, dev),
         .filters = test_filter,
         .use_llvm = dev.use_llvm,
         .use_lld = dev.use_lld,
@@ -1212,9 +1212,7 @@ pub fn build(b: *std.Build) void {
     check_core_step.dependOn(&env_removal.step);
     check_core_step.dependOn(&zig16_builtins.step);
     check_core_step.dependOn(&coretests.step);
-    const run_coretests = b.addRunArtifact(coretests);
-    unitTestDaemon(run_coretests, dev_bins);
-    core_test_step.dependOn(&run_coretests.step);
+    runUnitTests(b, core_test_step, coretests, dev_bins, test_filter);
 
     // Optional CEF browser helper — `zig build fetch-cef` / `zig build
     // web`. Strictly opt-in: nothing below is reachable from the default
@@ -1279,6 +1277,31 @@ const DevBins = struct {
 /// config as a peer hub.
 fn unitTestDaemon(run: *std.Build.Step.Run, d: DevBins) void {
     run.step.dependOn(d.mux);
+}
+
+/// src/test_runner.zig, which hands on to the compiler's own runner.
+fn sharedTestRunner(b: *std.Build, tests_mod: *std.Build.Module, p: Profile) std.Build.Step.Compile.TestRunner {
+    tests_mod.addAnonymousImport("standard_test_runner", .{ .root_source_file = compat.zigLibFile(b, "compiler/test_runner.zig") });
+    // Where Zig's own code generator is young, the compiler's runner does not
+    // speak to `zig build` (std.Build.addRunArtifact has the list).
+    const simple = p.use_llvm == false and tests_mod.resolved_target.?.result.cpu.arch != .x86_64;
+    return .{ .path = b.path("src/test_runner.zig"), .mode = if (simple) .simple else .server };
+}
+
+/// How many processes the unit tests are dealt over. Every fourth test goes to
+/// the same one, so slow neighbours in a file are spread and nothing has to be
+/// kept up to date; `-j` says how many of them run at a time.
+const TEST_SHARES = 4;
+
+fn runUnitTests(b: *std.Build, step: *std.Build.Step, tests: *std.Build.Step.Compile, d: DevBins, filter: []const []const u8) void {
+    const shares: usize = if (filter.len == 0) TEST_SHARES else 1;
+    for (1..shares + 1) |share| {
+        const run = b.addRunArtifact(tests);
+        if (tests.test_runner.?.mode == .simple) run.expectExitCode(0);
+        if (shares > 1) run.addArg(b.fmt("--share={d}/{d}", .{ share, shares }));
+        unitTestDaemon(run, d);
+        step.dependOn(&run.step);
+    }
 }
 
 /// `zig build coverage`: dist/coverage.py runs the unit tests and the window
@@ -2838,6 +2861,12 @@ const compat = struct {
     /// and a maker process running the steps; environment changes made
     /// here never reach the latter.
     const separate_maker = v017;
+
+    /// A file of the running compiler's own lib folder.
+    fn zigLibFile(b: *std.Build, sub_path: []const u8) std.Build.LazyPath {
+        if (comptime v017) return std.Build.LazyPath.zig_lib.path(b, sub_path);
+        return .{ .cwd_relative = b.pathJoin(&.{ b.graph.zig_lib_directory.path orelse ".", sub_path }) };
+    }
 
     /// The running compiler, for steps that build another tree with it.
     fn zigExe(b: *std.Build) []const u8 {
