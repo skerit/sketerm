@@ -22,7 +22,6 @@ const SpawnReq = dmod.SpawnReq;
 const nowMs = @import("../util/clock.zig").nowMs;
 const pathz = @import("../util/pathz.zig");
 const pathZ = pathz.pathZ;
-const unlinkPath = pathz.unlinkPath;
 const Pool = @import("../grid/style_pool.zig").Pool;
 const Screen = @import("../grid/screen.zig").Screen;
 const Parser = @import("../parser/vt.zig").Parser;
@@ -858,125 +857,160 @@ pub fn broadcastPlayState(self: *Daemon, s: *Session, cp: *CastPlayback, now: i6
 
 const testing = std.testing;
 const daemon_serve = @import("daemon_serve.zig");
+const testdaemon = @import("testdaemon.zig");
 
-/// A daemon shell with no sockets — the same shape a broker worker
-/// uses (listen_fd -1), enough for spawn/ingest/broadcast logic.
-fn newTestDaemon(a: std.mem.Allocator) !*Daemon {
-    const d = try a.create(Daemon);
-    d.* = .{ .allocator = a, .listen_fd = -1, .sock_path = try a.dupe(u8, ""), .role = .worker };
-    return d;
-}
+/// One client that watches a recording, on a clock the test moves: every
+/// time is in ms from the attach.
+const Viewing = struct {
+    const T0: i64 = 10_000;
+    const Frame = struct { ftype: wire.FrameType, payload: []const u8 };
 
-fn newTestClient(d: *Daemon, s: *Session) !*Client {
-    const cl = try d.allocator.create(Client);
-    cl.* = .{ .allocator = d.allocator, .fd = -1 };
-    try d.clients.append(d.allocator, cl);
-    cl.attached = s;
-    return cl;
-}
+    dir: pathz.TempDir,
+    /// Whatever a test reads out lives in here.
+    arena: std.heap.ArenaAllocator,
+    d: *Daemon,
+    s: *Session = undefined,
+    cp: *CastPlayback = undefined,
+    cl: *Client = undefined,
 
-/// Send one play_control through the encoder every client uses.
-fn control(d: *Daemon, cl: *Client, cmd: wire.PlayCommand, now: i64) void {
-    var buf: [96]u8 = undefined;
-    playControl(d, cl, cmd.encode(&buf).?, now);
-}
-
-fn writeTempCast(a: std.mem.Allocator, contents: []const u8) ![]u8 {
-    var tmpl = "/tmp/sketerm-castplay-XXXXXX".*;
-    const fd = c.mkstemp(&tmpl);
-    if (fd < 0) return error.TempFailed;
-    defer _ = c.close(fd);
-    if (c.write(fd, contents.ptr, contents.len) != @as(isize, @intCast(contents.len)))
-        return error.TempFailed;
-    return a.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(&tmpl))));
-}
-
-fn spawnCast(d: *Daemon, path: []const u8, name: []const u8) !*Session {
-    const s = try d.spawnSession(.{ .name = name, .cast_path = path });
-    try d.sessions.append(d.allocator, s);
-    return s;
-}
-
-const TFrame = struct { ftype: wire.FrameType, payload: []u8 };
-
-/// Drain a test client's queued frames into owned copies.
-fn takeFrames(a: std.mem.Allocator, cl: *Client, out: *std.ArrayList(TFrame)) !void {
-    var pos: usize = 0;
-    while (try wire.peelFrame(cl.wbuf.items[pos..])) |p| {
-        try out.append(a, .{
-            .ftype = p.frame.ftype,
-            .payload = try a.dupe(u8, p.frame.payload),
-        });
-        pos += p.consumed;
+    fn init(cast: []const u8) !Viewing {
+        const dir = pathz.TempDir.make("castplay") orelse return error.SkipZigTest;
+        var self = Viewing{ .dir = dir, .arena = .init(testing.allocator), .d = try testdaemon.bare(.worker) };
+        errdefer self.deinit();
+        try self.open(try self.file("a.cast", cast));
+        return self;
     }
-    cl.wbuf.clearRetainingCapacity();
-}
 
-fn freeFrames(a: std.mem.Allocator, list: *std.ArrayList(TFrame)) void {
-    for (list.items) |f| a.free(f.payload);
-    list.deinit(a);
-}
+    fn deinit(self: *Viewing) void {
+        self.d.deinit();
+        self.arena.deinit();
+        self.dir.remove();
+    }
 
-/// Printable text carried by one EVENTS frame payload, plus a count
-/// of APC events (kitty filter assertions).
-fn decodeEvents(a: std.mem.Allocator, payload: []const u8, text: *std.ArrayList(u8), apc_count: *usize) !void {
-    try testing.expect(payload.len >= 12);
-    var r = wire.Reader.init(payload[12..]);
-    while (!r.atEnd()) {
-        var ev = try r.getEvent(a);
-        defer ev.deinit(a);
-        switch (ev) {
+    fn file(self: *Viewing, name: []const u8, text: []const u8) ![]const u8 {
+        const path = try std.fmt.allocPrintSentinel(self.arena.allocator(), "{s}/{s}", .{ self.dir.path(), name }, 0);
+        const f = c.fopen(path.ptr, "w") orelse return error.TempFailed;
+        defer _ = c.fclose(f);
+        if (c.fwrite(text.ptr, 1, text.len, f) != text.len) return error.TempFailed;
+        return path;
+    }
+
+    /// Goes on with the recording at `path`, paused at 0, and a new client.
+    fn open(self: *Viewing, path: []const u8) !void {
+        self.s = try testdaemon.spawn(self.d, .{ .name = "c1", .cast_path = path });
+        self.cp = self.s.castPtr().?;
+        self.cl = try testdaemon.client(self.d, 1);
+        self.cl.attached = self.s;
+    }
+
+    /// The first attach plays; what that sent is dropped.
+    fn play(self: *Viewing) void {
+        castOnAttach(self.d, self.s, T0);
+        self.cl.wbuf.clearRetainingCapacity();
+    }
+
+    /// Sends one play_control through the encoder every client uses.
+    fn control(self: *Viewing, cmd: wire.PlayCommand, ms: i64) void {
+        var buf: [96]u8 = undefined;
+        playControl(self.d, self.cl, cmd.encode(&buf).?, T0 + ms);
+    }
+
+    /// One tick of the daemon at `ms`.
+    fn tick(self: *Viewing, ms: i64) void {
+        _ = castServiceAll(self.d, T0 + ms);
+    }
+
+    /// Ticks at one moment until a pending seek is through.
+    fn settle(self: *Viewing) !void {
+        for (0..10_000) |_| {
+            if (self.cp.seek == null) return;
+            self.tick(0);
+        }
+        return error.SeekNeverEnds;
+    }
+
+    fn playToEnd(self: *Viewing, from: i64) !void {
+        var ms = from;
+        while (ms < from + 10_000_000) : (ms += 1000) {
+            if (self.cp.state == .finished) return;
+            self.tick(ms);
+        }
+        return error.NeverFinished;
+    }
+
+    fn expectAt(self: *Viewing, state: CastPlayback.State, frame: u64, position_ms: u64) !void {
+        const At = struct { state: CastPlayback.State, frame: u64, position_ms: u64 };
+        try testing.expectEqual(
+            At{ .state = state, .frame = frame, .position_ms = position_ms },
+            At{ .state = self.cp.state, .frame = self.cp.frame, .position_ms = self.cp.position_ms },
+        );
+    }
+
+    fn expectSize(self: *Viewing, cols: u16, rows: u16) !void {
+        try testing.expectEqual([2]u16{ cols, rows }, [2]u16{ self.s.screen.cols, self.s.screen.rows });
+    }
+
+    fn grid(self: *Viewing) ![]const u8 {
+        return self.s.screen.extractScrollback(self.arena.allocator());
+    }
+
+    /// The grid of the same recording after plain playback up to `ms`.
+    fn gridPlayedTo(self: *Viewing, ms: i64) ![]const u8 {
+        const s = try testdaemon.spawn(self.d, .{ .name = "linear", .cast_path = self.cp.path });
+        const cp = s.castPtr().?;
+        cp.state = .playing;
+        cp.last_wall_ms = T0;
+        self.tick(ms);
+        try testing.expectEqual(@as(u64, @intCast(ms)), cp.position_ms);
+        return s.screen.extractScrollback(self.arena.allocator());
+    }
+
+    /// What a client was sent since the last look.
+    fn frames(self: *Viewing, cl: *Client) ![]const Frame {
+        const a = self.arena.allocator();
+        var out: std.ArrayList(Frame) = .empty;
+        var pos: usize = 0;
+        while (try wire.peelFrame(cl.wbuf.items[pos..])) |p| : (pos += p.consumed) {
+            try out.append(a, .{ .ftype = p.frame.ftype, .payload = try a.dupe(u8, p.frame.payload) });
+        }
+        cl.wbuf.clearRetainingCapacity();
+        return out.items;
+    }
+
+    /// The same for the watching client, whose events have to print `text`.
+    fn expectText(self: *Viewing, text: []const u8) ![]const Frame {
+        const got = try self.frames(self.cl);
+        const shown = try eventsText(self.arena.allocator(), got);
+        try testing.expectEqualStrings(text, shown.text);
+        return got;
+    }
+};
+
+/// What the EVENTS among `frames` print, and how many APCs they hold.
+fn eventsText(a: std.mem.Allocator, frames: []const Viewing.Frame) !struct { text: []const u8, apcs: usize } {
+    var text: std.ArrayList(u8) = .empty;
+    var apcs: usize = 0;
+    for (frames) |f| {
+        if (f.ftype != .events) continue;
+        var r = wire.Reader.init(f.payload[12..]);
+        while (!r.atEnd()) switch (try r.getEvent(a)) {
             .print => |cp| {
                 var buf: [4]u8 = undefined;
-                const n = std.unicode.utf8Encode(@intCast(cp), &buf) catch 0;
-                try text.appendSlice(a, buf[0..n]);
+                try text.appendSlice(a, buf[0..try std.unicode.utf8Encode(@intCast(cp), &buf)]);
             },
             .print_byte => |b| try text.append(a, b),
             .print_run => |run| try text.appendSlice(a, run.bytes[0..run.len]),
-            .apc => apc_count.* += 1,
+            .apc => apcs += 1,
             else => {},
-        }
+        };
     }
+    return .{ .text = text.items, .apcs = apcs };
 }
 
-/// All EVENTS-frame text a client received, in order.
-fn eventsText(a: std.mem.Allocator, frames: []const TFrame, apc_count: *usize) ![]u8 {
-    var text: std.ArrayList(u8) = .empty;
-    errdefer text.deinit(a);
-    for (frames) |f| {
-        if (f.ftype == .events) try decodeEvents(a, f.payload, &text, apc_count);
-    }
-    return text.toOwnedSlice(a);
-}
-
-fn countFrames(frames: []const TFrame, ftype: wire.FrameType) usize {
+fn countFrames(frames: []const Viewing.Frame, ftype: wire.FrameType) usize {
     var n: usize = 0;
-    for (frames) |f| {
-        if (f.ftype == ftype) n += 1;
-    }
+    for (frames) |f| n += @intFromBool(f.ftype == ftype);
     return n;
-}
-
-/// Drive playback with a synthetic clock until finished (bounded).
-fn playToEnd(d: *Daemon, s: *Session, from: i64) !void {
-    const cp = s.castPtr().?;
-    var now = from;
-    var guard: u32 = 0;
-    while (cp.state != .finished) : (guard += 1) {
-        try testing.expect(guard < 10_000);
-        _ = castServiceAll(d, now);
-        now += 1000;
-    }
-}
-
-/// Drive a pending seek to completion (bounded).
-fn seekSettle(d: *Daemon, s: *Session, now: i64) !void {
-    const cp = s.castPtr().?;
-    var guard: u32 = 0;
-    while (cp.seek != null) : (guard += 1) {
-        try testing.expect(guard < 10_000);
-        _ = castServiceAll(d, now);
-    }
 }
 
 const simple_cast =
@@ -985,440 +1019,6 @@ const simple_cast =
     \\[0.3, "o", " world"]
     \\
 ;
-
-test "cast spawn: header validated eagerly, screen sized from it, paused at 0" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a, simple_cast);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "c1");
-    const cp = s.castPtr().?;
-    try testing.expectEqual(@as(u16, 20), s.screen.cols);
-    try testing.expectEqual(@as(u16, 5), s.screen.rows);
-    try testing.expectEqual(CastPlayback.State.paused, cp.state);
-    try testing.expectEqual(@as(u64, 0), cp.position_ms);
-    try testing.expectEqual(@as(c_int, -1), s.masterFd());
-    try testing.expectEqual(@as(c.pid_t, -1), s.childPid());
-    try testing.expect(s.screen.last_title != null);
-
-    // Bad files are SPAWN errors, not dead sessions.
-    const bad = try writeTempCast(a, "not a cast at all\n");
-    defer {
-        unlinkPath(bad);
-        a.free(bad);
-    }
-    try testing.expectError(error.BadHeader, d.spawnSession(.{ .name = "b", .cast_path = bad }));
-    try testing.expectError(
-        error.CastFileUnreadable,
-        d.spawnSession(.{ .name = "b", .cast_path = "/nonexistent/sketerm.cast" }),
-    );
-    try testing.expectError(
-        error.CastPathNotAbsolute,
-        d.spawnSession(.{ .name = "b", .cast_path = "relative.cast" }),
-    );
-}
-
-test "cast creation and seek reset bound Kitty source retention" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a, simple_cast);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "kitty-budget");
-    const cl = try newTestClient(d, s);
-    for (0..3) |pass| {
-        if (pass > 0) {
-            control(d, cl, if (pass == 1) wire.PlayCommand{ .seek = 100 } else .restart, 10_000);
-            try seekSettle(d, s, 10_000);
-        }
-        const mgr = &s.screen.kitty_images;
-        try testing.expectEqual(@as(usize, 320 * 1024 * 1024), mgr.budget_bytes);
-        try testing.expectEqual(@as(usize, 0), mgr.store_bytes);
-        try testing.expect(s.screen.retain_images);
-        // Exercise the real daemon ingestion path at a small budget rather
-        // than allocating hundreds of MiB in a regression test.
-        mgr.budget_bytes = 4;
-        var col = d.ingestBegin(s);
-        dmod.ingestBytes(s, &col, "\x1b_Ga=t,f=32,s=1,v=1,i=1;AAAAAA==\x1b\\" ++
-            "\x1b_Ga=t,f=32,s=1,v=1,i=2;AAAAAA==\x1b\\");
-        d.ingestFinish(s, &col, false);
-        try testing.expect(mgr.get(1) == null);
-        try testing.expect(mgr.get(2) != null);
-        try testing.expectEqual(@as(usize, 4), mgr.store_bytes);
-    }
-}
-
-test "a cast cannot buy a grid no other entry point could ask for" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-
-    // 4096x4096 clears every per-axis bound and is ~134 MB of active grid.
-    // Cast playback is the one entry point that sizes a Screen from file
-    // contents, so it must pass the same gate as a spawn or a resize.
-    const huge = try writeTempCast(a,
-        \\{"version": 2, "width": 4096, "height": 4096}
-        \\[0.1, "o", "hi"]
-        \\
-    );
-    defer {
-        unlinkPath(huge);
-        a.free(huge);
-    }
-    try testing.expectError(
-        error.BadDimensions,
-        d.spawnSession(.{ .name = "huge", .cast_path = huge }),
-    );
-
-    // A recorded resize record is bounded the same way. Like any other
-    // corrupt line it ends playback and retains what already played.
-    const grow = try writeTempCast(a,
-        \\{"version": 2, "width": 20, "height": 5}
-        \\[0.1, "o", "before"]
-        \\[0.2, "r", "4096x4096"]
-        \\[0.3, "o", "after"]
-        \\
-    );
-    defer {
-        unlinkPath(grow);
-        a.free(grow);
-    }
-    const s = try spawnCast(d, grow, "grow");
-    const cl = try newTestClient(d, s);
-    const t0: i64 = 70_000;
-    castOnAttach(d, s, t0);
-    cl.wbuf.clearRetainingCapacity();
-
-    _ = castServiceAll(d, t0 + 5000);
-    try testing.expectEqual(@as(u16, 20), s.screen.cols);
-    try testing.expectEqual(@as(u16, 5), s.screen.rows);
-    var frames: std.ArrayList(TFrame) = .empty;
-    defer freeFrames(a, &frames);
-    try takeFrames(a, cl, &frames);
-    var apcs: usize = 0;
-    const all = try eventsText(a, frames.items, &apcs);
-    defer a.free(all);
-    try testing.expectEqualStrings("before", all);
-}
-
-test "identity-first attach is capability-gated and preserves legacy snapshot order" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a, simple_cast);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "identity-order");
-    const legacy = try newTestClient(d, s);
-    legacy.attached = null;
-    legacy.kind = .unknown;
-    legacy.panel_rpc_support = wire.PANEL_RPC_VERSION;
-    daemon_serve.handleFrame(d, legacy, .{
-        .ftype = .attach,
-        .payload = "{\"name\":\"identity-order\",\"kind\":\"gui\",\"panel_rpc\":2}",
-    });
-    var first = (try wire.peelFrame(legacy.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(wire.FrameType.snapshot, first.frame.ftype);
-
-    const current = try newTestClient(d, s);
-    current.attached = null;
-    current.kind = .unknown;
-    current.panel_rpc_support = wire.PANEL_RPC_VERSION;
-    daemon_serve.handleFrame(d, current, .{
-        .ftype = .attach,
-        .payload = "{\"name\":\"identity-order\",\"kind\":\"gui\",\"panel_rpc\":2,\"identity_first\":true}",
-    });
-    first = (try wire.peelFrame(current.wbuf.items)) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(wire.FrameType.session_meta, first.frame.ftype);
-    const second = (try wire.peelFrame(current.wbuf.items[first.consumed..])) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(wire.FrameType.snapshot, second.frame.ftype);
-    try testing.expect(std.mem.indexOf(u8, first.frame.payload, "\"origin_id\"") != null);
-}
-
-test "playback: timed events reach a subscribed client in order; EOF retains screen" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a, simple_cast);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "c1");
-    const cl = try newTestClient(d, s);
-    const cp = s.castPtr().?;
-
-    // Attach through the real path: auto-play on first attach.
-    cl.attached = null;
-    daemon_serve.handleFrame(d, cl, .{ .ftype = .attach, .payload = "{\"name\":\"c1\",\"kind\":\"cli\"}" });
-    try testing.expectEqual(CastPlayback.State.playing, cp.state);
-    {
-        var frames: std.ArrayList(TFrame) = .empty;
-        defer freeFrames(a, &frames);
-        try takeFrames(a, cl, &frames);
-        try testing.expect(countFrames(frames.items, .snapshot) == 1);
-        try testing.expect(countFrames(frames.items, .play_state) >= 1);
-    }
-    // Re-pin the clock so the test is deterministic.
-    const t0: i64 = 100_000;
-    cp.last_wall_ms = t0;
-    cp.last_push_ms = t0;
-    // The first tick finishes the duration scan and announces it.
-    _ = castServiceAll(d, t0);
-    try testing.expectEqual(@as(?u64, 300), cp.duration_ms);
-    cl.wbuf.clearRetainingCapacity();
-
-    // Before the first event is due: nothing but a scheduled wake.
-    const dl = castServiceAll(d, t0 + 50);
-    try testing.expectEqual(@as(?i64, t0 + 100), dl);
-    try testing.expectEqual(@as(usize, 0), cl.wbuf.items.len);
-
-    // First event due.
-    _ = castServiceAll(d, t0 + 150);
-    {
-        var frames: std.ArrayList(TFrame) = .empty;
-        defer freeFrames(a, &frames);
-        try takeFrames(a, cl, &frames);
-        var apcs: usize = 0;
-        const text = try eventsText(a, frames.items, &apcs);
-        defer a.free(text);
-        try testing.expectEqualStrings("hello", text);
-    }
-
-    // Rest of the cast + EOF.
-    _ = castServiceAll(d, t0 + 1000);
-    {
-        var frames: std.ArrayList(TFrame) = .empty;
-        defer freeFrames(a, &frames);
-        try takeFrames(a, cl, &frames);
-        var apcs: usize = 0;
-        const text = try eventsText(a, frames.items, &apcs);
-        defer a.free(text);
-        try testing.expectEqualStrings(" world", text);
-        try testing.expect(countFrames(frames.items, .play_state) >= 1);
-    }
-    try testing.expectEqual(CastPlayback.State.finished, cp.state);
-    try testing.expectEqual(@as(?u64, 300), cp.duration_ms);
-    try testing.expect(!s.exited);
-    const sb = try s.screen.extractScrollback(a);
-    defer a.free(sb);
-    try testing.expect(std.mem.indexOf(u8, sb, "hello world") != null);
-}
-
-test "recorded resize flushes output, resizes the grid and snapshots clients" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const text =
-        \\{"version": 2, "width": 20, "height": 5}
-        \\[0.1, "o", "before"]
-        \\[0.2, "r", "30x10"]
-        \\[0.3, "o", "after"]
-        \\
-    ;
-    const path = try writeTempCast(a, text);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "c1");
-    const cl = try newTestClient(d, s);
-    const cp = s.castPtr().?;
-    const t0: i64 = 50_000;
-    castOnAttach(d, s, t0);
-    cl.wbuf.clearRetainingCapacity();
-
-    _ = castServiceAll(d, t0 + 5000);
-    try testing.expectEqual(@as(u16, 30), s.screen.cols);
-    try testing.expectEqual(@as(u16, 10), s.screen.rows);
-    var frames: std.ArrayList(TFrame) = .empty;
-    defer freeFrames(a, &frames);
-    try takeFrames(a, cl, &frames);
-    try testing.expect(countFrames(frames.items, .snapshot) >= 1);
-    var apcs: usize = 0;
-    const all = try eventsText(a, frames.items, &apcs);
-    defer a.free(all);
-    try testing.expectEqualStrings("beforeafter", all);
-    // Events around the resize stay ordered across the snapshot.
-    var seen_snapshot = false;
-    var before_snapshot: usize = 0;
-    for (frames.items) |f| {
-        if (f.ftype == .snapshot) seen_snapshot = true;
-        if (f.ftype == .events and !seen_snapshot) before_snapshot += 1;
-    }
-    try testing.expect(before_snapshot >= 1);
-    _ = cp;
-}
-
-test "client input and resize frames are rejected on cast sessions" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a, simple_cast);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "c1");
-    const cl = try newTestClient(d, s);
-
-    // Input: silently dropped (no crash, no error frame).
-    daemon_serve.handleFrame(d, cl, .{ .ftype = .input, .payload = "rm -rf /\n" });
-    try testing.expectEqual(@as(usize, 0), cl.wbuf.items.len);
-
-    // Resize: recorded dimensions win; the request is ignored.
-    var rz: [4]u8 = undefined;
-    std.mem.writeInt(u16, rz[0..2], 40, .little);
-    std.mem.writeInt(u16, rz[2..4], 90, .little);
-    daemon_serve.handleFrame(d, cl, .{ .ftype = .resize, .payload = &rz });
-    try testing.expectEqual(@as(u16, 20), s.screen.cols);
-    try testing.expectEqual(@as(u16, 5), s.screen.rows);
-    try testing.expectEqual(@as(usize, 0), cl.wbuf.items.len);
-
-    // rec_start: recording a playback is refused.
-    daemon_serve.handleFrame(d, cl, .{ .ftype = .rec_start, .payload = "{\"path\":\"/tmp/x.cast\"}" });
-    var frames: std.ArrayList(TFrame) = .empty;
-    defer freeFrames(a, &frames);
-    try takeFrames(a, cl, &frames);
-    try testing.expectEqual(@as(usize, 1), countFrames(frames.items, .err));
-}
-
-test "kitty file/tempfile/shm APCs are neutralized; direct passes" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-
-    // A real file the hostile cast points at (t=t would DELETE it).
-    const victim = try writeTempCast(a, "SECRET");
-    defer {
-        unlinkPath(victim);
-        a.free(victim);
-    }
-    const enc = std.base64.standard.Encoder;
-    const vb64 = try a.alloc(u8, enc.calcSize(victim.len));
-    defer a.free(vb64);
-    _ = enc.encode(vb64, victim);
-
-    var cast_text: std.ArrayList(u8) = .empty;
-    defer cast_text.deinit(a);
-    try cast_text.appendSlice(a, "{\"version\": 2, \"width\": 20, \"height\": 5}\n");
-    const cast_mod = @import("cast.zig");
-    {
-        var apc_t: std.ArrayList(u8) = .empty;
-        defer apc_t.deinit(a);
-        try apc_t.appendSlice(a, "\x1b_Gf=100,t=t,a=T;");
-        try apc_t.appendSlice(a, vb64);
-        try apc_t.appendSlice(a, "\x1b\\");
-        try cast_mod.appendEvent(a, &cast_text, 100, 'o', apc_t.items);
-    }
-    {
-        var apc_f: std.ArrayList(u8) = .empty;
-        defer apc_f.deinit(a);
-        try apc_f.appendSlice(a, "\x1b_Gf=100,t=f,a=T;");
-        try apc_f.appendSlice(a, vb64);
-        try apc_f.appendSlice(a, "\x1b\\");
-        try cast_mod.appendEvent(a, &cast_text, 150, 'o', apc_f.items);
-    }
-    // A direct (t=d) transmission must survive the filter.
-    try cast_mod.appendEvent(a, &cast_text, 200, 'o', "\x1b_Gf=100,t=d,a=T;QUJD\x1b\\");
-
-    const path = try writeTempCast(a, cast_text.items);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "c1");
-    const cl = try newTestClient(d, s);
-    const t0: i64 = 50_000;
-    castOnAttach(d, s, t0);
-    cl.wbuf.clearRetainingCapacity();
-    try playToEnd(d, s, t0 + 5000);
-
-    var frames: std.ArrayList(TFrame) = .empty;
-    defer freeFrames(a, &frames);
-    try takeFrames(a, cl, &frames);
-    var apcs: usize = 0;
-    const text = try eventsText(a, frames.items, &apcs);
-    defer a.free(text);
-    // Only the t=d APC came through; t=t / t=f were dropped.
-    try testing.expectEqual(@as(usize, 1), apcs);
-    // The tempfile was neither read nor deleted.
-    var z: [4096]u8 = undefined;
-    try testing.expect(c.access(try pathZ(&z, victim), c.F_OK) == 0);
-}
-
-test "play_control: pause/play/speed clamp on a synthetic clock" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const text =
-        \\{"version": 2, "width": 20, "height": 5}
-        \\[1.0, "o", "A"]
-        \\[2.0, "o", "B"]
-        \\
-    ;
-    const path = try writeTempCast(a, text);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "c1");
-    const cl = try newTestClient(d, s);
-    const cp = s.castPtr().?;
-    const t0: i64 = 10_000;
-    castOnAttach(d, s, t0);
-    try testing.expectEqual(CastPlayback.State.playing, cp.state);
-
-    // Pause at +500: the clock stops there.
-    control(d, cl, .pause, t0 + 500);
-    try testing.expectEqual(CastPlayback.State.paused, cp.state);
-    try testing.expectEqual(@as(u64, 500), cp.position_ms);
-    _ = castServiceAll(d, t0 + 60_000);
-    try testing.expectEqual(@as(u64, 500), cp.position_ms);
-
-    // Resume much later: no cast time was lost while paused.
-    const t1: i64 = t0 + 100_000;
-    control(d, cl, .play, t1);
-    cl.wbuf.clearRetainingCapacity();
-    _ = castServiceAll(d, t1 + 600); // position 1100: "A" due, "B" not
-    {
-        var frames: std.ArrayList(TFrame) = .empty;
-        defer freeFrames(a, &frames);
-        try takeFrames(a, cl, &frames);
-        var apcs: usize = 0;
-        const got = try eventsText(a, frames.items, &apcs);
-        defer a.free(got);
-        try testing.expectEqualStrings("A", got);
-    }
-
-    // 4x speed: 250 wall ms covers the remaining 900 cast ms.
-    control(d, cl, .{ .speed = 4.0 }, t1 + 600);
-    _ = castServiceAll(d, t1 + 850);
-    {
-        var frames: std.ArrayList(TFrame) = .empty;
-        defer freeFrames(a, &frames);
-        try takeFrames(a, cl, &frames);
-        var apcs: usize = 0;
-        const got = try eventsText(a, frames.items, &apcs);
-        defer a.free(got);
-        try testing.expectEqualStrings("B", got);
-    }
-
-    // Speed clamps to [0.1, 10].
-    control(d, cl, .{ .speed = 100 }, t1 + 900);
-    try testing.expectEqual(@as(f64, 10.0), cp.speed);
-    control(d, cl, .{ .speed = 0.001 }, t1 + 900);
-    try testing.expectEqual(@as(f64, 0.1), cp.speed);
-}
 
 const rich_cast =
     \\{"version": 2, "width": 20, "height": 5}
@@ -1430,293 +1030,381 @@ const rich_cast =
     \\
 ;
 
+test "cast spawn: header validated eagerly, screen sized from it, paused at 0" {
+    var v = try Viewing.init(simple_cast);
+    defer v.deinit();
+    try v.expectSize(20, 5);
+    try v.expectAt(.paused, 0, 0);
+    try testing.expectEqual(@as(c_int, -1), v.s.masterFd());
+    try testing.expectEqual(@as(c.pid_t, -1), v.s.childPid());
+    try testing.expect(v.s.screen.last_title != null);
+
+    // Bad files are SPAWN errors, not dead sessions.
+    for ([_]struct { []const u8, anyerror }{
+        .{ try v.file("bad.cast", "not a cast at all\n"), error.BadHeader },
+        .{ "/nonexistent/sketerm.cast", error.CastFileUnreadable },
+        .{ "relative.cast", error.CastPathNotAbsolute },
+    }) |case| {
+        try testing.expectError(case[1], v.d.spawnSession(.{ .name = "b", .cast_path = case[0] }));
+    }
+}
+
+test "cast creation and seek reset bound Kitty source retention" {
+    var v = try Viewing.init(simple_cast);
+    defer v.deinit();
+    for ([_]?wire.PlayCommand{ null, .{ .seek = 100 }, .restart }) |reset| {
+        if (reset) |cmd| {
+            v.control(cmd, 0);
+            try v.settle();
+        }
+        const mgr = &v.s.screen.kitty_images;
+        try testing.expectEqual(@as(usize, 320 * 1024 * 1024), mgr.budget_bytes);
+        try testing.expectEqual(@as(usize, 0), mgr.store_bytes);
+        try testing.expect(v.s.screen.retain_images);
+        // Exercise the real daemon ingestion path at a small budget rather
+        // than allocating hundreds of MiB in a regression test.
+        mgr.budget_bytes = 4;
+        var col = v.d.ingestBegin(v.s);
+        dmod.ingestBytes(v.s, &col, "\x1b_Ga=t,f=32,s=1,v=1,i=1;AAAAAA==\x1b\\" ++
+            "\x1b_Ga=t,f=32,s=1,v=1,i=2;AAAAAA==\x1b\\");
+        v.d.ingestFinish(v.s, &col, false);
+        try testing.expect(mgr.get(1) == null);
+        try testing.expect(mgr.get(2) != null);
+        try testing.expectEqual(@as(usize, 4), mgr.store_bytes);
+    }
+}
+
+test "a cast cannot buy a grid no other entry point could ask for" {
+    // A recorded resize is bounded. Like any other corrupt line it ends
+    // playback and retains what already played.
+    var v = try Viewing.init(
+        \\{"version": 2, "width": 20, "height": 5}
+        \\[0.1, "o", "before"]
+        \\[0.2, "r", "4096x4096"]
+        \\[0.3, "o", "after"]
+        \\
+    );
+    defer v.deinit();
+    v.play();
+    v.tick(5000);
+    try v.expectSize(20, 5);
+    _ = try v.expectText("before");
+
+    // 4096x4096 clears every per-axis bound and is ~134 MB of active grid.
+    // Cast playback is the one entry point that sizes a Screen from file
+    // contents, so it must pass the same gate as a spawn or a resize.
+    const huge = try v.file("huge.cast",
+        \\{"version": 2, "width": 4096, "height": 4096}
+        \\[0.1, "o", "hi"]
+        \\
+    );
+    try testing.expectError(error.BadDimensions, v.d.spawnSession(.{ .name = "huge", .cast_path = huge }));
+}
+
+test "identity-first attach is capability-gated and preserves legacy snapshot order" {
+    var v = try Viewing.init(simple_cast);
+    defer v.deinit();
+    for ([_]struct { []const u8, []const wire.FrameType }{
+        .{ "{\"name\":\"c1\",\"kind\":\"gui\",\"panel_rpc\":2}", &.{.snapshot} },
+        .{ "{\"name\":\"c1\",\"kind\":\"gui\",\"panel_rpc\":2,\"identity_first\":true}", &.{ .session_meta, .snapshot } },
+    }) |case| {
+        const cl = try testdaemon.client(v.d, 2);
+        cl.panel_rpc_support = wire.PANEL_RPC_VERSION;
+        daemon_serve.handleFrame(v.d, cl, .{ .ftype = .attach, .payload = case[0] });
+        const got = try v.frames(cl);
+        for (case[1], got[0..case[1].len]) |want, f| {
+            try testing.expectEqual(want, f.ftype);
+            if (want == .session_meta) try testdaemon.expectWords("\"origin_id\"", f.payload);
+        }
+    }
+}
+
+test "playback: timed events reach a subscribed client in order; EOF retains screen" {
+    var v = try Viewing.init(simple_cast);
+    defer v.deinit();
+
+    // Attach through the real path: auto-play on first attach.
+    v.cl.attached = null;
+    daemon_serve.handleFrame(v.d, v.cl, .{ .ftype = .attach, .payload = "{\"name\":\"c1\",\"kind\":\"cli\"}" });
+    try testing.expectEqual(CastPlayback.State.playing, v.cp.state);
+    var got = try v.expectText("");
+    try testing.expectEqual(@as(usize, 1), countFrames(got, .snapshot));
+    try testing.expect(countFrames(got, .play_state) >= 1);
+    // Re-pin the clock so the test is deterministic.
+    v.cp.last_wall_ms = Viewing.T0;
+    v.cp.last_push_ms = Viewing.T0;
+    // The first tick finishes the duration scan and announces it.
+    v.tick(0);
+    try testing.expectEqual(@as(?u64, 300), v.cp.duration_ms);
+    v.cl.wbuf.clearRetainingCapacity();
+
+    // Before the first event is due: nothing but a scheduled wake.
+    try testing.expectEqual(@as(?i64, Viewing.T0 + 100), castServiceAll(v.d, Viewing.T0 + 50));
+    try testing.expectEqual(@as(usize, 0), v.cl.wbuf.items.len);
+
+    v.tick(150);
+    _ = try v.expectText("hello");
+
+    // Rest of the cast + EOF.
+    v.tick(1000);
+    got = try v.expectText(" world");
+    try testing.expect(countFrames(got, .play_state) >= 1);
+    try testing.expectEqual(CastPlayback.State.finished, v.cp.state);
+    try testing.expectEqual(@as(?u64, 300), v.cp.duration_ms);
+    try testing.expect(!v.s.exited);
+    try testdaemon.expectWords("hello world", try v.grid());
+}
+
+test "recorded resize flushes output, resizes the grid and snapshots clients" {
+    var v = try Viewing.init(
+        \\{"version": 2, "width": 20, "height": 5}
+        \\[0.1, "o", "before"]
+        \\[0.2, "r", "30x10"]
+        \\[0.3, "o", "after"]
+        \\
+    );
+    defer v.deinit();
+    v.play();
+    v.tick(5000);
+    try v.expectSize(30, 10);
+    const got = try v.expectText("beforeafter");
+    // Events around the resize stay ordered across the snapshot.
+    const snap = for (got, 0..) |f, i| {
+        if (f.ftype == .snapshot) break i;
+    } else return error.NoSnapshot;
+    try testing.expectEqualStrings("before", (try eventsText(v.arena.allocator(), got[0..snap])).text);
+}
+
+test "client input and resize frames are rejected on cast sessions" {
+    var v = try Viewing.init(simple_cast);
+    defer v.deinit();
+
+    // Input: silently dropped (no crash, no error frame).
+    daemon_serve.handleFrame(v.d, v.cl, .{ .ftype = .input, .payload = "rm -rf /\n" });
+    // Resize: recorded dimensions win; the request is ignored.
+    var rz: [4]u8 = undefined;
+    std.mem.writeInt(u16, rz[0..2], 40, .little);
+    std.mem.writeInt(u16, rz[2..4], 90, .little);
+    daemon_serve.handleFrame(v.d, v.cl, .{ .ftype = .resize, .payload = &rz });
+    try v.expectSize(20, 5);
+    try testing.expectEqual(@as(usize, 0), v.cl.wbuf.items.len);
+
+    // Recording a playback is refused.
+    daemon_serve.handleFrame(v.d, v.cl, .{ .ftype = .rec_start, .payload = "{\"path\":\"/tmp/x.cast\"}" });
+    _ = try testdaemon.answer(v.cl, .err);
+}
+
+test "kitty file/tempfile/shm APCs are neutralized; direct passes" {
+    var v = try Viewing.init(simple_cast);
+    defer v.deinit();
+    // A real file the hostile cast points at (t=t would DELETE it).
+    const victim = try v.file("victim", "SECRET");
+    try v.open(try v.file("hostile.cast", try std.fmt.allocPrint(v.arena.allocator(),
+        \\{{"version": 2, "width": 20, "height": 5}}
+        \\[0.1, "o", "\u001b_Gf=100,t=t,a=T;{[victim]b64}\u001b\\"]
+        \\[0.15, "o", "\u001b_Gf=100,t=f,a=T;{[victim]b64}\u001b\\"]
+        \\[0.2, "o", "\u001b_Gf=100,t=d,a=T;QUJD\u001b\\"]
+        \\
+    , .{ .victim = victim })));
+    v.play();
+    try v.playToEnd(5000);
+
+    // Only the t=d APC came through, and the file was not deleted.
+    try testing.expectEqual(@as(usize, 1), (try eventsText(v.arena.allocator(), try v.frames(v.cl))).apcs);
+    var z: [4096]u8 = undefined;
+    try testing.expect(c.access(try pathZ(&z, victim), c.F_OK) == 0);
+}
+
+test "play_control: pause/play/speed clamp on a synthetic clock" {
+    var v = try Viewing.init(
+        \\{"version": 2, "width": 20, "height": 5}
+        \\[1.0, "o", "A"]
+        \\[2.0, "o", "B"]
+        \\
+    );
+    defer v.deinit();
+    v.play();
+    try v.expectAt(.playing, 0, 0);
+
+    // Pause at +500: the clock stops there.
+    v.control(.pause, 500);
+    try v.expectAt(.paused, 0, 500);
+    v.tick(60_000);
+    try v.expectAt(.paused, 0, 500);
+
+    // Resume much later: no cast time was lost while paused.
+    v.control(.play, 100_000);
+    v.tick(100_600); // position 1100: "A" due, "B" not
+    _ = try v.expectText("A");
+
+    // 4x speed: 250 wall ms covers the remaining 900 cast ms.
+    v.control(.{ .speed = 4.0 }, 100_600);
+    v.tick(100_850);
+    _ = try v.expectText("B");
+
+    // Speed clamps to [0.1, 10].
+    v.control(.{ .speed = 100 }, 100_900);
+    try testing.expectEqual(@as(f64, 10.0), v.cp.speed);
+    v.control(.{ .speed = 0.001 }, 100_900);
+    try testing.expectEqual(@as(f64, 0.1), v.cp.speed);
+}
+
 test "seek replays deterministically: same grid as linear play" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a, rich_cast);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const t0: i64 = 10_000;
+    var v = try Viewing.init(rich_cast);
+    defer v.deinit();
 
-    // Linear reference: play to a mid position, capture the grid.
-    const s1 = try spawnCast(d, path, "lin");
-    {
-        const cp = s1.castPtr().?;
-        cp.state = .playing;
-        cp.last_wall_ms = t0;
-        _ = castServiceAll(d, t0 + 1200);
-        try testing.expectEqual(@as(u64, 1200), cp.position_ms);
-    }
-    const lin_mid = try s1.screen.extractScrollback(a);
-    defer a.free(lin_mid);
-    const lin_mid_cols = s1.screen.cols;
+    v.control(.{ .seek = 1200 }, 0);
+    try v.settle();
+    try v.expectAt(.paused, 3, 1200);
+    try v.expectSize(30, 8);
+    try testing.expectEqualStrings(try v.gridPlayedTo(1200), try v.grid());
+    // The marker at 1500ms is beyond the target: not seen yet.
+    try testing.expectEqual(@as(usize, 0), v.cp.markers.items.len);
 
-    // Seek session: jump straight to 1200.
-    const s2 = try spawnCast(d, path, "seek");
-    const cl2 = try newTestClient(d, s2);
-    control(d, cl2, .{ .seek = 1200 }, t0);
-    try seekSettle(d, s2, t0);
-    {
-        const cp = s2.castPtr().?;
-        try testing.expectEqual(@as(u64, 1200), cp.position_ms);
-        try testing.expectEqual(CastPlayback.State.paused, cp.state);
-        // The marker at 1500ms is beyond the target: not seen yet.
-        try testing.expectEqual(@as(usize, 0), cp.markers.items.len);
-    }
-    const seek_mid = try s2.screen.extractScrollback(a);
-    defer a.free(seek_mid);
-    try testing.expectEqualStrings(lin_mid, seek_mid);
-    try testing.expectEqual(lin_mid_cols, s2.screen.cols);
-
-    // And the full-length comparison: linear EOF vs seek-past-EOF.
-    try playToEnd(d, s1, t0 + 2000);
-    const lin_end = try s1.screen.extractScrollback(a);
-    defer a.free(lin_end);
-
-    control(d, cl2, .{ .seek = 99999 }, t0);
-    try seekSettle(d, s2, t0);
-    {
-        const cp = s2.castPtr().?;
-        try testing.expectEqual(CastPlayback.State.finished, cp.state);
-        try testing.expectEqual(@as(?u64, 2000), cp.duration_ms);
-        try testing.expectEqual(@as(u64, 2000), cp.position_ms);
-        try testing.expectEqual(@as(usize, 1), cp.markers.items.len);
-        try testing.expectEqual(@as(u64, 1500), cp.markers.items[0].ms);
-    }
-    const seek_end = try s2.screen.extractScrollback(a);
-    defer a.free(seek_end);
-    try testing.expectEqualStrings(lin_end, seek_end);
+    // A seek past the end is the end.
+    v.control(.{ .seek = 99999 }, 0);
+    try v.settle();
+    try v.expectAt(.finished, 4, 2000);
+    try testing.expectEqualStrings(try v.gridPlayedTo(2000), try v.grid());
+    try testing.expectEqual(@as(?u64, 2000), v.cp.duration_ms);
+    try testing.expectEqual(@as(usize, 1), v.cp.markers.items.len);
+    try testing.expectEqual(@as(u64, 1500), v.cp.markers.items[0].ms);
 
     // Restart = seek 0 and play from the top.
-    cl2.wbuf.clearRetainingCapacity();
-    control(d, cl2, .restart, t0);
-    try seekSettle(d, s2, t0);
-    {
-        const cp = s2.castPtr().?;
-        try testing.expectEqual(@as(u64, 0), cp.position_ms);
-        try testing.expectEqual(CastPlayback.State.playing, cp.state);
-        try testing.expectEqual(@as(u16, 20), s2.screen.cols); // header dims again
-        var frames: std.ArrayList(TFrame) = .empty;
-        defer freeFrames(a, &frames);
-        try takeFrames(a, cl2, &frames);
-        try testing.expect(countFrames(frames.items, .snapshot) >= 1);
-        try testing.expect(countFrames(frames.items, .play_state) >= 1);
-    }
+    v.cl.wbuf.clearRetainingCapacity();
+    v.control(.restart, 0);
+    try v.settle();
+    try v.expectAt(.playing, 0, 0);
+    try v.expectSize(20, 5); // header dims again
+    const got = try v.frames(v.cl);
+    try testing.expect(countFrames(got, .snapshot) >= 1);
+    try testing.expect(countFrames(got, .play_state) >= 1);
 }
 
 test "duration is known from the background scan before playback reaches EOF" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a, rich_cast);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "scan");
-    const cl = try newTestClient(d, s);
-    const cp = s.castPtr().?;
-    try testing.expect(cp.scan != null);
-    try testing.expectEqual(@as(?u64, null), cp.duration_ms);
+    var v = try Viewing.init(rich_cast);
+    defer v.deinit();
+    try testing.expect(v.cp.scan != null);
+    try testing.expectEqual(@as(?u64, null), v.cp.duration_ms);
 
     // One tick, still paused at 0: the scan alone finds the length and
     // announces it.
-    _ = castServiceAll(d, 1_000);
-    try testing.expect(cp.scan == null);
-    try testing.expectEqual(@as(?u64, 2000), cp.duration_ms);
-    try testing.expectEqual(@as(u64, 0), cp.position_ms);
-    try testing.expectEqual(CastPlayback.State.paused, cp.state);
-    var frames: std.ArrayList(TFrame) = .empty;
-    defer freeFrames(a, &frames);
-    try takeFrames(a, cl, &frames);
-    try testing.expectEqual(@as(usize, 1), countFrames(frames.items, .play_state));
-    try testing.expect(std.mem.indexOf(u8, frames.items[0].payload, "\"duration_ms\":2000") != null);
+    v.tick(0);
+    try testing.expect(v.cp.scan == null);
+    try testing.expectEqual(@as(?u64, 2000), v.cp.duration_ms);
+    try v.expectAt(.paused, 0, 0);
+    try testdaemon.expectAnswer(v.cl, .play_state, "\"duration_ms\":2000");
 }
 
 test "the duration scan honours idle_time_limit like playback does" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a,
+    var v = try Viewing.init(
         \\{"version": 2, "width": 20, "height": 5, "idle_time_limit": 1}
         \\[0.5, "o", "a"]
         \\[60.0, "o", "b"]
         \\
     );
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "idle");
-    _ = castServiceAll(d, 1_000);
-    castOnAttach(d, s, 1_000);
-    try testing.expectEqual(@as(?u64, 1500), s.castPtr().?.duration_ms);
-    try playToEnd(d, s, 2_000);
-    try testing.expectEqual(@as(?u64, 1500), s.castPtr().?.duration_ms);
+    defer v.deinit();
+    v.tick(0);
+    v.play();
+    try testing.expectEqual(@as(?u64, 1500), v.cp.duration_ms);
+    try v.playToEnd(1000);
+    try testing.expectEqual(@as(?u64, 1500), v.cp.duration_ms);
 }
 
 test "skip silence cuts long pauses without changing the duration" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a,
+    var v = try Viewing.init(
         \\{"version": 2, "width": 20, "height": 5}
         \\[0.1, "o", "A"]
         \\[0.4, "o", "B"]
         \\[20.0, "o", "C"]
         \\
     );
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "silence");
-    const cl = try newTestClient(d, s);
-    const cp = s.castPtr().?;
-    const t0: i64 = 10_000;
-    _ = castServiceAll(d, t0); // scan
-    try testing.expectEqual(@as(?u64, 20_000), cp.duration_ms);
-    control(d, cl, .{ .skip_silence = true }, t0);
-    try testing.expect(cp.skip_silence);
-    castOnAttach(d, s, t0);
-    cl.wbuf.clearRetainingCapacity();
+    defer v.deinit();
+    v.tick(0); // scan
+    try testing.expectEqual(@as(?u64, 20_000), v.cp.duration_ms);
+    v.control(.{ .skip_silence = true }, 0);
+    v.play();
 
     // A short gap (0.1 -> 0.4) plays in real time.
-    _ = castServiceAll(d, t0 + 150);
-    try testing.expectEqual(@as(u64, 150), cp.position_ms);
+    v.tick(150);
+    try v.expectAt(.playing, 1, 150);
     // "B" is due; the 19.6s pause that starts right after it is cut to
     // SILENCE_MS at once: the clock jumps to just before "C", which
     // lands SILENCE_MS of wall time later.
-    _ = castServiceAll(d, t0 + 400);
-    try testing.expectEqual(@as(u64, 20_000 - SILENCE_MS), cp.position_ms);
-    _ = castServiceAll(d, t0 + 400 + @as(i64, SILENCE_MS));
-    try testing.expectEqual(CastPlayback.State.finished, cp.state);
-    try testing.expectEqual(@as(u64, 20_000), cp.position_ms);
-    try testing.expectEqual(@as(?u64, 20_000), cp.duration_ms);
-    var frames: std.ArrayList(TFrame) = .empty;
-    defer freeFrames(a, &frames);
-    try takeFrames(a, cl, &frames);
-    var apcs: usize = 0;
-    const text = try eventsText(a, frames.items, &apcs);
-    defer a.free(text);
-    try testing.expectEqualStrings("ABC", text);
+    v.tick(400);
+    try v.expectAt(.playing, 2, 20_000 - SILENCE_MS);
+    v.tick(400 + @as(i64, SILENCE_MS));
+    try v.expectAt(.finished, 3, 20_000);
+    try testing.expectEqual(@as(?u64, 20_000), v.cp.duration_ms);
     // The state carries the toggle so every viewer shows it.
-    try testing.expect(std.mem.indexOf(u8, frames.items[frames.items.len - 1].payload, "\"skip_silence\":true") != null);
+    const got = try v.expectText("ABC");
+    try testdaemon.expectWords("\"skip_silence\":true", got[got.len - 1].payload);
 
     // Off again: a restart plays the pause at full length.
-    control(d, cl, .{ .skip_silence = false }, t0);
-    control(d, cl, .restart, t0);
-    try seekSettle(d, s, t0);
-    _ = castServiceAll(d, t0 + 1_000);
-    try testing.expectEqual(@as(u64, 1_000), cp.position_ms);
-    try testing.expectEqual(CastPlayback.State.playing, cp.state);
-}
-
-/// Linear-play reference grid at cast time `ms`.
-fn gridAt(d: *Daemon, path: []const u8, name: []const u8, ms: i64) ![]u8 {
-    const s = try spawnCast(d, path, name);
-    const cp = s.castPtr().?;
-    cp.state = .playing;
-    cp.last_wall_ms = 0;
-    _ = castServiceAll(d, ms);
-    return s.screen.extractScrollback(d.allocator);
+    v.control(.{ .skip_silence = false }, 0);
+    v.control(.restart, 0);
+    try v.settle();
+    v.tick(1_000);
+    try v.expectAt(.playing, 2, 1_000);
 }
 
 test "step_forward/step_back move one screen-changing frame at a time" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a, rich_cast);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "step");
-    const cl = try newTestClient(d, s);
-    const cp = s.castPtr().?;
-    const t0: i64 = 10_000;
+    var v = try Viewing.init(rich_cast);
+    defer v.deinit();
 
     // Paused at 0: a forward step applies "one " and lands on its time.
-    control(d, cl, .step_forward, t0);
-    _ = castServiceAll(d, t0);
-    try testing.expectEqual(CastPlayback.State.paused, cp.state);
-    try testing.expectEqual(@as(u64, 1), cp.frame);
-    try testing.expectEqual(@as(u64, 100), cp.position_ms);
-    {
-        const want = try gridAt(d, path, "ref1", 100);
-        defer a.free(want);
-        const got = try s.screen.extractScrollback(a);
-        defer a.free(got);
-        try testing.expectEqualStrings(want, got);
-    }
+    v.control(.step_forward, 0);
+    v.tick(0);
+    try v.expectAt(.paused, 1, 100);
+    try testing.expectEqualStrings(try v.gridPlayedTo(100), try v.grid());
 
     // Two presses before the daemon services either: both count. The
     // resize is a frame; the marker at 1.5s is not.
-    control(d, cl, .step_forward, t0);
-    control(d, cl, .step_forward, t0);
-    _ = castServiceAll(d, t0);
-    try testing.expectEqual(@as(u64, 3), cp.frame);
-    try testing.expectEqual(@as(u64, 1000), cp.position_ms);
-    try testing.expectEqual(@as(u16, 30), s.screen.cols);
-    control(d, cl, .step_forward, t0);
-    _ = castServiceAll(d, t0);
-    try testing.expectEqual(@as(u64, 4), cp.frame);
-    try testing.expectEqual(@as(u64, 2000), cp.position_ms);
-    try testing.expectEqual(@as(usize, 1), cp.markers.items.len);
+    v.control(.step_forward, 0);
+    v.control(.step_forward, 0);
+    v.tick(0);
+    try v.expectAt(.paused, 3, 1000);
+    try v.expectSize(30, 8);
+    v.control(.step_forward, 0);
+    v.tick(0);
+    try testing.expectEqual(@as(usize, 1), v.cp.markers.items.len);
 
-    // Past the last frame: finished, with the full duration.
-    control(d, cl, .step_forward, t0);
-    _ = castServiceAll(d, t0);
-    try testing.expectEqual(CastPlayback.State.finished, cp.state);
-    try testing.expectEqual(@as(u64, 2000), cp.position_ms);
+    // The last frame finishes it, and a step past that changes nothing.
+    try v.expectAt(.finished, 4, 2000);
+    v.control(.step_forward, 0);
+    v.tick(0);
+    try v.expectAt(.finished, 4, 2000);
 
     // Back from the end replays to just after frame 3 ("two"), paused.
-    control(d, cl, .step_back, t0);
-    try seekSettle(d, s, t0);
-    try testing.expectEqual(CastPlayback.State.paused, cp.state);
-    try testing.expectEqual(@as(u64, 3), cp.frame);
-    try testing.expectEqual(@as(u64, 1000), cp.position_ms);
-    {
-        const want = try gridAt(d, path, "ref3", 1000);
-        defer a.free(want);
-        const got = try s.screen.extractScrollback(a);
-        defer a.free(got);
-        try testing.expectEqualStrings(want, got);
-    }
+    v.control(.step_back, 0);
+    try v.settle();
+    try v.expectAt(.paused, 3, 1000);
+    try testing.expectEqualStrings(try v.gridPlayedTo(1000), try v.grid());
 
     // Two back steps in flight accumulate, landing after the first frame.
-    control(d, cl, .step_back, t0);
-    control(d, cl, .step_back, t0);
-    try seekSettle(d, s, t0);
-    try testing.expectEqual(@as(u64, 1), cp.frame);
-    try testing.expectEqual(@as(u64, 100), cp.position_ms);
-    try testing.expectEqual(@as(u16, 20), s.screen.cols);
+    v.control(.step_back, 0);
+    v.control(.step_back, 0);
+    try v.settle();
+    try v.expectAt(.paused, 1, 100);
+    try v.expectSize(20, 5);
 
     // Down to frame 0, where a back step is a no-op.
-    control(d, cl, .step_back, t0);
-    try seekSettle(d, s, t0);
-    try testing.expectEqual(@as(u64, 0), cp.frame);
-    try testing.expectEqual(@as(u64, 0), cp.position_ms);
-    control(d, cl, .step_back, t0);
-    try testing.expect(cp.seek == null);
+    v.control(.step_back, 0);
+    try v.settle();
+    try v.expectAt(.paused, 0, 0);
+    v.control(.step_back, 0);
+    try testing.expect(v.cp.seek == null);
 
     // Play resumes normal timing from the stepped-to point.
-    control(d, cl, .step_forward, t0);
-    _ = castServiceAll(d, t0);
-    control(d, cl, .play, t0);
-    _ = castServiceAll(d, t0 + 450);
-    try testing.expectEqual(@as(u64, 2), cp.frame); // the resize at 500
-    try testing.expectEqual(@as(u64, 550), cp.position_ms);
+    v.control(.step_forward, 0);
+    v.tick(0);
+    v.control(.play, 0);
+    v.tick(450);
+    try v.expectAt(.playing, 2, 550); // the resize at 500
 }
 
 test "frames sharing one timestamp are still stepped one by one" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a,
+    var v = try Viewing.init(
         \\{"version": 2, "width": 20, "height": 5}
         \\[0.5, "o", "one"]
         \\[0.5, "i", "x"]
@@ -1724,91 +1412,50 @@ test "frames sharing one timestamp are still stepped one by one" {
         \\[0.5, "o", "three"]
         \\
     );
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "same");
-    const cl = try newTestClient(d, s);
-    const cp = s.castPtr().?;
-    control(d, cl, .step_forward, 1_000);
-    _ = castServiceAll(d, 1_000);
-    control(d, cl, .step_forward, 1_000);
-    _ = castServiceAll(d, 1_000);
-    {
-        const got = try s.screen.extractScrollback(a);
-        defer a.free(got);
-        try testing.expect(std.mem.indexOf(u8, got, "onetwo") != null);
-        try testing.expect(std.mem.indexOf(u8, got, "three") == null);
+    defer v.deinit();
+    for ([_][]const u8{ "one", "onetwo" }) |shown| {
+        v.control(.step_forward, 0);
+        v.tick(0);
+        try testing.expectEqualStrings(shown, std.mem.trim(u8, try v.grid(), " \n"));
     }
     // Back one frame lands between two events of the SAME time.
-    control(d, cl, .step_back, 1_000);
-    try seekSettle(d, s, 1_000);
-    try testing.expectEqual(@as(u64, 1), cp.frame);
-    const got = try s.screen.extractScrollback(a);
-    defer a.free(got);
-    try testing.expect(std.mem.indexOf(u8, got, "one") != null);
-    try testing.expect(std.mem.indexOf(u8, got, "two") == null);
+    v.control(.step_back, 0);
+    try v.settle();
+    try v.expectAt(.paused, 1, 500);
+    try testing.expectEqualStrings("one", std.mem.trim(u8, try v.grid(), " \n"));
 }
 
 test "frame steps pressed during a time seek apply from where it lands" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a, rich_cast);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "queued");
-    const cl = try newTestClient(d, s);
-    const cp = s.castPtr().?;
-    const t0: i64 = 10_000;
+    var v = try Viewing.init(rich_cast);
+    defer v.deinit();
 
     // Seek to 700 (after "one " and the resize: frame 2), then two
     // forward steps before the replay has run at all.
-    control(d, cl, .{ .seek = 700 }, t0);
-    control(d, cl, .step_forward, t0);
-    control(d, cl, .step_forward, t0);
-    try seekSettle(d, s, t0);
-    _ = castServiceAll(d, t0);
-    try testing.expectEqual(@as(u64, 4), cp.frame);
-    try testing.expectEqual(@as(u64, 2000), cp.position_ms);
+    v.control(.{ .seek = 700 }, 0);
+    v.control(.step_forward, 0);
+    v.control(.step_forward, 0);
+    try v.settle();
+    v.tick(0);
+    try v.expectAt(.finished, 4, 2000);
 
     // A back step queued behind a time seek replays once more from where
     // that seek landed: 1200 is frame 3, so it ends on frame 2.
-    control(d, cl, .{ .seek = 1200 }, t0);
-    control(d, cl, .step_back, t0);
-    try seekSettle(d, s, t0); // both replays: the seek, then the step's
-    try testing.expectEqual(@as(u64, 2), cp.frame);
-    try testing.expectEqual(@as(u64, 500), cp.position_ms);
-    try testing.expectEqual(CastPlayback.State.paused, cp.state);
+    v.control(.{ .seek = 1200 }, 0);
+    v.control(.step_back, 0);
+    try v.settle(); // both replays: the seek, then the step's
+    try v.expectAt(.paused, 2, 500);
 
     // The frame is a play_state fact, so a client can tell frame 0.
-    cl.wbuf.clearRetainingCapacity();
-    queuePlayState(cl, cp);
-    var frames: std.ArrayList(TFrame) = .empty;
-    defer freeFrames(a, &frames);
-    try takeFrames(a, cl, &frames);
-    try testing.expect(std.mem.indexOf(u8, frames.items[0].payload, "\"frame\":2") != null);
+    v.cl.wbuf.clearRetainingCapacity();
+    queuePlayState(v.cl, v.cp);
+    try testdaemon.expectAnswer(v.cl, .play_state, "\"frame\":2");
 }
 
 test "play_control ignores unknown ops and rejects malformed payloads" {
-    const a = testing.allocator;
-    const d = try newTestDaemon(a);
-    defer d.deinit();
-    const path = try writeTempCast(a, simple_cast);
-    defer {
-        unlinkPath(path);
-        a.free(path);
-    }
-    const s = try spawnCast(d, path, "ops");
-    const cl = try newTestClient(d, s);
-    playControl(d, cl, "{\"op\":\"warp\"}", 1_000);
-    try testing.expectEqual(@as(usize, 0), cl.wbuf.items.len);
-    playControl(d, cl, "not json", 1_000);
-    var frames: std.ArrayList(TFrame) = .empty;
-    defer freeFrames(a, &frames);
-    try takeFrames(a, cl, &frames);
-    try testing.expectEqual(@as(usize, 1), countFrames(frames.items, .err));
+    var v = try Viewing.init(simple_cast);
+    defer v.deinit();
+    playControl(v.d, v.cl, "{\"op\":\"warp\"}", 1_000);
+    try testing.expectEqual(@as(usize, 0), v.cl.wbuf.items.len);
+    playControl(v.d, v.cl, "not json", 1_000);
+    _ = try testdaemon.answer(v.cl, .err);
 }
