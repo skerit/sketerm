@@ -43,6 +43,7 @@ const muxrig = @import("smoke/muxrig.zig");
 const client_mod = @import("mux/client.zig");
 const mux_cli = @import("ipc/mux_cli.zig");
 const wire = @import("mux/wire.zig");
+const upgrade = @import("mux/upgrade.zig");
 const attachprobe = @import("mux/attachprobe.zig");
 
 const RIG = "test-skew";
@@ -364,6 +365,8 @@ fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
         var conn = connect(allocator, w.sock());
         defer conn.deinit();
         if (!conn.caps.worker_handover) fail("old broker does not advertise worker_handover", .{});
+        // Every baseline calls its build "unknown", and a process asks one build only so often.
+        upgrade.budget = .{};
         if (!conn.upgradeStaleIdle(allocator, null)) fail("upgradeStaleIdle did not retire the old broker (server build '{s}')", .{conn.serverBuild()});
     }
     waitExit(old_pid, STEP_MS, "handover");
@@ -372,7 +375,9 @@ fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     step("{s} forward: this build's broker adopts the old worker", .{short});
     const head_pid = muxrig.execBroker(RIG, head_bin, w.sock());
     const l = adopted(allocator, w.sock(), head_pid, before);
-    if (!l.machine or l.argc != 0 or l.started_ms != 0 or l.command) fail("this build's broker invents facts for an old worker, or tells none of its computer", .{});
+    if (!l.machine) fail("this build's broker tells nothing of its computer", .{});
+    if (!before.machine and (l.argc != 0 or l.started_ms != 0 or l.command)) fail("this build's broker invents facts for an old worker", .{});
+    if (l.argc != before.argc or l.started_ms != before.started_ms) fail("what the old worker was started with, and when, did not survive the handover", .{});
     awaitMeta(allocator, w.sock());
     step("{s} forward: GUI attach to the adopted old worker", .{short});
     guiAttach(allocator, w.sock(), marker, 2, false);

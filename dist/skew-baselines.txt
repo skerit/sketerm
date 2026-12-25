@@ -4,3 +4,5 @@
 e991f1b0cd71c84858754bcc36c5013e0e6c62bc adoption introduced: the oldest worker a broker can ever adopt
 4e95f488631f24c9970a970153aa1698ca97e563 a build running in the wild (2026-10-21)
 8bc57f22e62b8e0049126ed9830b50b291f722ec a build running in the wild (2026-11-10)
+7ea2365db0df211c77165c12744a4df245b884db 0.2.6, the newest release (2026-12-10)
+f1680fb83d67d25e636300671eac8d4a8673fff6 a build running in the wild (2026-12-23)
