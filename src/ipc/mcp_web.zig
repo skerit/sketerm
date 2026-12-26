@@ -537,8 +537,7 @@ test "treeSection bounds a tree at a line boundary and says so" {
     const out = try res.finish();
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, out, .{});
     const sc = parsed.object.get("structuredContent").?.object;
-    try std.testing.expect(sc.get("delta_truncated").?.bool);
-    try std.testing.expectEqual(@as(i64, 3000), sc.get("delta_total_lines").?.integer);
+    try mcp.expectFacts(sc, .{ .delta_truncated = true, .delta_total_lines = 3000 });
     const d = sc.get("delta").?.string;
     try std.testing.expect(d.len < TREE_INLINE_CHARS + 400);
     try std.testing.expect(std.mem.indexOf(u8, d, "... truncated:") != null);
@@ -9940,11 +9939,7 @@ test "every web result opens with the view header and names its backend" {
     const headless = try navigateResult(arena, .headless, EXAMPLE, null, "", null, .{});
     const hp = try mcp.expectToolResultShape(arena, "web_navigate", headless);
     const hsc = hp.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("headless", hsc.get("backend").?.string);
-    try t.expectEqual(@as(i64, 12), hsc.get("view").?.integer);
-    try t.expect(hsc.get("pane") == null);
-    try t.expectEqualStrings("https://example.com", hsc.get("origin").?.string);
-    try t.expect(hsc.get("settled").?.bool);
+    try mcp.expectFacts(hsc, .{ .backend = "headless", .view = 12, .pane = null, .origin = "https://example.com", .settled = true });
     const htext = hp.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expectEqualStrings(
         "view 12: \"Example Domain\" - https://example.com/a?b=1\nsettled: true, can_back: true, can_fwd: false",
@@ -9953,10 +9948,7 @@ test "every web result opens with the view header and names its backend" {
 
     // GUI mode names the handle for what it IS there.
     const gui = try navigateResult(arena, .gui, EXAMPLE, null, "", null, .{});
-    const gsc = (try mcp.expectToolResultShape(arena, "web_navigate", gui)).object.get("structuredContent").?.object;
-    try t.expectEqualStrings("gui", gsc.get("backend").?.string);
-    try t.expectEqual(@as(i64, 12), gsc.get("pane").?.integer);
-    try t.expect(gsc.get("view") == null);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_navigate", gui), .{ .backend = "gui", .pane = 12, .view = null });
 
     // A blank view says so instead of rendering an empty header.
     const blank = try navigateResult(arena, .headless, .{ .pane = 3 }, null, "", null, .{});
@@ -9980,10 +9972,7 @@ test "web_tabs: views are structured; with two tabs none is current and a target
     });
     const parsed = try mcp.expectToolResultShape(arena, "web_tabs", out);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("headless", sc.get("backend").?.string);
-    try t.expectEqual(@as(i64, 2), sc.get("count").?.integer);
-    try t.expectEqualStrings("ready", sc.get("helper").?.string);
-    try t.expect(sc.get("target_required").?.bool);
+    try mcp.expectFacts(sc, .{ .backend = "headless", .count = 2, .helper = "ready", .target_required = true });
     const views = sc.get("views").?.array.items;
     try t.expectEqual(@as(i64, 12), views[0].object.get("view").?.integer);
     // Several tabs: no tab is what a handle-less call means.
@@ -10010,11 +9999,10 @@ test "web_tabs: views are structured; with two tabs none is current and a target
         .views = &.{.{ .pane = 2, .url = "https://other.test/", .focused = true, .watched = false, .idle = .{ .closes_in_ms = 4200 } }},
         .helper = "ready",
     });
-    const osc = (try mcp.expectToolResultShape(arena, "web_tabs", one)).object.get("structuredContent").?.object;
+    const osc = try mcp.resultFacts(arena, "web_tabs", one);
     try t.expect(!osc.get("target_required").?.bool);
     const ov = osc.get("views").?.array.items[0].object;
-    try t.expect(ov.get("current").?.bool);
-    try t.expectEqual(@as(i64, 4200), ov.get("closes_in_ms").?.integer);
+    try mcp.expectFacts(ov, .{ .current = true, .closes_in_ms = 4200 });
 
     // GUI mode reports the helper view id beside the pane handle.
     const gui = try tabsResult(arena, .gui, .{ .views = &.{EXAMPLE}, .helper = "ready" });
@@ -10048,8 +10036,7 @@ test "a call naming no tab is refused while several are open, listing them" {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, refused.err, .{});
     try t.expect(parsed.object.get("isError").?.bool);
     const err = parsed.object.get("structuredContent").?.object.get("error").?.object;
-    try t.expectEqualStrings("target_required", err.get("code").?.string);
-    try t.expect(!err.get("retryable").?.bool);
+    try mcp.expectFacts(err, .{ .code = "target_required", .retryable = false });
     const tabs = err.get("details").?.object.get("tabs").?.array.items;
     try t.expectEqual(@as(usize, 2), tabs.len);
     try t.expectEqual(@as(i64, 5), tabs[0].object.get("pane").?.integer);
@@ -10189,15 +10176,11 @@ test "web_navigate to a refused document answers at once, and never with the pag
     ));
     try t.expect(Clock.now < 1000);
     try t.expectEqual(fake.responses.len, fake.requests.items.len);
-    const sc = (try mcp.expectToolResultShape(arena, "web_navigate", out)).object.get("structuredContent").?.object;
+    const sc = try mcp.resultFacts(arena, "web_navigate", out);
     const nav = sc.get("navigation").?.object;
-    try t.expectEqualStrings("blocked", nav.get("outcome").?.string);
-    try t.expectEqualStrings("filter_list", nav.get("blocked_reason").?.string);
-    try t.expectEqualStrings("https://refused.test/", nav.get("url").?.string);
+    try mcp.expectFacts(nav, .{ .outcome = "blocked", .blocked_reason = "filter_list", .url = "https://refused.test/" });
     try t.expectEqual(@as(usize, 1), nav.get("redirects").?.array.items.len);
-    try t.expect(!sc.get("wait").?.object.get("met").?.bool);
-    try t.expectEqualStrings(NOT_SNAPSHOTTED, sc.get("snapshot_error").?.string);
-    try t.expect(sc.get("document") == null);
+    try mcp.expectFacts(sc, .{ .wait = .{ .met = false }, .snapshot_error = NOT_SNAPSHOTTED, .document = null });
 }
 
 test "a waiting call whose helper died answers at once, also when another call already started the next one" {
@@ -10508,11 +10491,9 @@ test "a network-change retry is a fact and a sentence, and does not block the lo
     const opened = try openResult(arena, .headless, v, true, false, null, "", null, "none", null, 1, .{});
     const parsed = try mcp.expectToolResultShape(arena, "web_open", opened);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expect(sc.get("settled").?.bool);
-    try t.expect(sc.get("load_error") == null);
+    try mcp.expectFacts(sc, .{ .settled = true, .load_error = null });
     const retry = sc.get("load_retry").?.object;
-    try t.expectEqual(@as(i64, -21), retry.get("code").?.integer);
-    try t.expectEqualStrings("ERR_NETWORK_CHANGED", retry.get("msg").?.string);
+    try mcp.expectFacts(retry, .{ .code = -21, .msg = "ERR_NETWORK_CHANGED" });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, text, "reloaded https://planet.test/ once after ERR_NETWORK_CHANGED (-21)") != null);
     try t.expect(std.mem.indexOf(u8, text, "load failed") == null);
@@ -10520,8 +10501,7 @@ test "a network-change retry is a fact and a sentence, and does not block the lo
     const tabs = try tabsResult(arena, .headless, .{ .views = &.{v}, .helper = "ready" });
     const tp = try mcp.expectToolResultShape(arena, "web_tabs", tabs);
     const row = tp.object.get("structuredContent").?.object.get("views").?.array.items[0].object;
-    try t.expectEqual(@as(i64, -21), row.get("load_retry").?.object.get("code").?.integer);
-    try t.expect(row.get("load_error") == null);
+    try mcp.expectFacts(row, .{ .load_retry = .{ .code = -21 }, .load_error = null });
 }
 
 test "web_open: the snapshot rides both lanes, situational notes only in text" {
@@ -10538,14 +10518,10 @@ test "web_open: the snapshot rides both lanes, situational notes only in text" {
     }, null, null, "none", null, 1, .{});
     const parsed = try mcp.expectToolResultShape(arena, "web_open", settled);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expect(sc.get("settled").?.bool);
-    try t.expectEqual(@as(i64, 1), sc.get("open_views").?.integer);
-    try t.expectEqual(@as(i64, 1), sc.get("document").?.integer);
-    try t.expectEqual(@as(i64, 4), sc.get("revision").?.integer);
+    try mcp.expectFacts(sc, .{ .settled = true, .open_views = 1, .document = 1, .revision = 4 });
     // Same both-lanes rule as term output: programmatic clients get the
     // tree without re-parsing the prose.
-    try t.expectEqualStrings(tree, sc.get("snapshot").?.string);
-    try t.expect(sc.get("where_ignored") == null);
+    try mcp.expectFacts(sc, .{ .snapshot = tree, .where_ignored = null });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, text, "document 1, revision 4") != null);
     try t.expect(std.mem.indexOf(u8, text, "<snapshot>\n[1] document") != null);
@@ -10559,10 +10535,7 @@ test "web_open: the snapshot rides both lanes, situational notes only in text" {
     const rough = try openResult(arena, .headless, EXAMPLE, false, true, null, "the page did not answer a first snapshot in time", null, "none", null, 3, .{});
     const rp = try mcp.expectToolResultShape(arena, "web_open", rough);
     const rsc = rp.object.get("structuredContent").?.object;
-    try t.expect(!rsc.get("settled").?.bool);
-    try t.expectEqual(@as(i64, 3), rsc.get("open_views").?.integer);
-    try t.expect(rsc.get("where_ignored").?.bool);
-    try t.expect(rsc.get("snapshot") == null);
+    try mcp.expectFacts(rsc, .{ .settled = false, .open_views = 3, .where_ignored = true, .snapshot = null });
     const rtext = rp.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, rtext, "had not finished loading inside the timeout") != null);
     try t.expect(std.mem.indexOf(u8, rtext, "does not open a viewer") != null);
@@ -10587,8 +10560,7 @@ test "assistant-owned browser handoff is independent of headless backend" {
     const sc = parsed.object.get("structuredContent").?.object;
     try std.testing.expectEqualStrings("headless", sc.get("backend").?.string);
     const handoff = sc.get("handoff").?.object;
-    try std.testing.expect(handoff.get("available").?.bool);
-    try std.testing.expectEqualStrings("Account login", handoff.get("name").?.string);
+    try mcp.expectFacts(handoff, .{ .available = true, .name = "Account login" });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try std.testing.expect(std.mem.indexOf(u8, text, "Watch or Take control of this assistant-owned tab from Sketerm's orange AI badge") != null);
 }
@@ -10604,12 +10576,8 @@ test "web_snapshot: kind/document/revision structured, unchanged said once" {
         .revision = 9,
         .tree = "[1] document",
     }, null, false, TREE_INLINE_CHARS);
-    const fsc = (try mcp.expectToolResultShape(arena, "web_snapshot", full)).object.get("structuredContent").?.object;
-    try t.expectEqualStrings("full", fsc.get("kind").?.string);
-    try t.expectEqual(@as(i64, 2), fsc.get("document").?.integer);
-    try t.expectEqual(@as(i64, 9), fsc.get("revision").?.integer);
-    try t.expect(fsc.get("unchanged") == null);
-    try t.expect(fsc.get("detail") == null);
+    const fsc = try mcp.resultFacts(arena, "web_snapshot", full);
+    try mcp.expectFacts(fsc, .{ .kind = "full", .document = 2, .revision = 9, .unchanged = null, .detail = null });
 
     const delta = try snapshotResult(arena, .headless, EXAMPLE, "delta", .{
         .document = 2,
@@ -10618,8 +10586,7 @@ test "web_snapshot: kind/document/revision structured, unchanged said once" {
     }, 2, true, TREE_INLINE_CHARS);
     const dp = try mcp.expectToolResultShape(arena, "web_snapshot", delta);
     const dsc = dp.object.get("structuredContent").?.object;
-    try t.expect(dsc.get("unchanged").?.bool);
-    try t.expectEqual(@as(i64, 2), dsc.get("detail").?.integer);
+    try mcp.expectFacts(dsc, .{ .unchanged = true, .detail = 2 });
     const dtext = dp.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, dtext, "delta snapshot, document 2, revision 10") != null);
     try t.expect(std.mem.indexOf(u8, dtext, "detail: 2 (this call only)") != null);
@@ -10640,25 +10607,19 @@ test "web_act: what was acted on, then the delta" {
     });
     const parsed = try mcp.expectToolResultShape(arena, "web_act", out);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqual(@as(i64, 7), sc.get("id").?.integer);
-    try t.expectEqualStrings("click", sc.get("action").?.string);
-    try t.expect(sc.get("acted").?.bool);
-    try t.expectEqualStrings("[9] paragraph AFTERCLICK", sc.get("delta").?.string);
-    try t.expectEqualStrings("https://example.com/next", sc.get("navigated_to").?.string);
-    try t.expect(sc.get("loading_after").?.bool);
+    try mcp.expectFacts(sc, .{ .id = 7, .action = "click", .acted = true, .delta = "[9] paragraph AFTERCLICK" });
+    try mcp.expectFacts(sc, .{ .navigated_to = "https://example.com/next", .loading_after = true });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, text, "click on 7: clicked button PressMe") != null);
     try t.expect(std.mem.indexOf(u8, text, "navigated to https://example.com/next") != null);
     try t.expect(std.mem.indexOf(u8, text, "<delta>\n[9] paragraph AFTERCLICK") != null);
-    try t.expectEqualStrings("direct", sc.get("motion").?.string);
-    try t.expect(sc.get("motion_ms") == null);
+    try mcp.expectFacts(sc, .{ .motion = "direct", .motion_ms = null });
 
     // A replayed act reports it, with the duration, in both lanes.
     const replayed = try actResult(arena, .headless, EXAMPLE, 7, "click", "clicked", 640, .{});
     const rp = try mcp.expectToolResultShape(arena, "web_act", replayed);
     const rsc = rp.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("replayed", rsc.get("motion").?.string);
-    try t.expectEqual(@as(i64, 640), rsc.get("motion_ms").?.integer);
+    try mcp.expectFacts(rsc, .{ .motion = "replayed", .motion_ms = 640 });
     try t.expect(std.mem.indexOf(u8, rp.object.get("content").?.array.items[0].object.get("text").?.string, "replayed recorded motion (640 ms)") != null);
 }
 
@@ -10793,11 +10754,7 @@ test "web_read: rich model and old-helper fallback both satisfy the schema" {
     });
     const rp = try mcp.expectToolResultShape(arena, "web_read", rich);
     const rsc = rp.object.get("structuredContent").?.object;
-    try t.expect(rsc.get("reader_ids").?.bool);
-    try t.expectEqual(@as(i64, 3), rsc.get("document").?.integer);
-    try t.expectEqual(@as(i64, 11), rsc.get("revision").?.integer);
-    try t.expectEqualStrings("# Heading\n\nprose", rsc.get("markdown").?.string);
-    try t.expect(!rsc.get("more").?.bool);
+    try mcp.expectFacts(rsc, .{ .reader_ids = true, .document = 3, .revision = 11, .markdown = "# Heading\n\nprose", .more = false });
     try t.expect(rsc.get("next_offset").? == .null);
     try t.expectEqualStrings("reader", rsc.get("body_source").?.string);
     const rtext = rp.object.get("content").?.array.items[0].object.get("text").?.string;
@@ -10830,7 +10787,7 @@ test "web_read: pages walk the body with no gap or overlap and name where to go 
     var sha: []const u8 = "";
     while (true) : (pages += 1) {
         const out = try readResult(arena, .headless, EXAMPLE, .{ .mode = .raw, .body = body, .body_source = .dom, .offset = offset, .max_chars = 7 });
-        const sc = (try mcp.expectToolResultShape(arena, "web_read", out)).object.get("structuredContent").?.object;
+        const sc = try mcp.resultFacts(arena, "web_read", out);
         try t.expectEqual(@as(i64, @intCast(offset)), sc.get("offset").?.integer);
         try t.expectEqual(@as(i64, body.len), sc.get("total_chars").?.integer);
         if (sha.len == 0) sha = sc.get("content_sha256").?.string;
@@ -10860,7 +10817,7 @@ test "web_read: regex, links and resources results satisfy the schema" {
         .body_source = .response,
         .regex = .{ .pattern = "id=\\d+", .in = .raw, .context = 2 },
     });
-    const rsc = (try mcp.expectToolResultShape(arena, "web_read", rx)).object.get("structuredContent").?.object;
+    const rsc = try mcp.resultFacts(arena, "web_read", rx);
     try t.expectEqual(@as(i64, 2), rsc.get("match_count").?.integer);
     try t.expectEqualStrings("id=22", rsc.get("matches").?.array.items[1].object.get("match").?.string);
     try t.expectEqualStrings("raw", rsc.get("regex_in").?.string);
@@ -10881,9 +10838,7 @@ test "web_read: regex, links and resources results satisfy the schema" {
     const lsc = lp.object.get("structuredContent").?.object;
     try t.expectEqual(@as(usize, 2), lsc.get("links").?.array.items.len);
     try t.expectEqualStrings("nav", lsc.get("links").?.array.items[0].object.get("area").?.string);
-    try t.expectEqual(@as(i64, 2), lsc.get("next_offset").?.integer);
-    try t.expectEqual(@as(i64, 1), lsc.get("areas").?.object.get("footer").?.integer);
-    try t.expectEqual(@as(i64, 0), lsc.get("areas").?.object.get("aside").?.integer);
+    try mcp.expectFacts(lsc, .{ .next_offset = 2, .areas = .{ .footer = 1, .aside = 0 } });
     const ltext = lp.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, ltext, "[nav] Home -> https://example.com/") != null);
 
@@ -10898,7 +10853,7 @@ test "web_read: regex, links and resources results satisfy the schema" {
         .offset = 1,
         .page = .{ .what = .resources, .scripts = &scripts, .scripts_total = 2, .iframes = &frames, .iframes_total = 1 },
     });
-    const xsc = (try mcp.expectToolResultShape(arena, "web_read", res_out)).object.get("structuredContent").?.object;
+    const xsc = try mcp.resultFacts(arena, "web_read", res_out);
     try t.expectEqual(@as(usize, 1), xsc.get("scripts").?.array.items.len);
     try t.expect(xsc.get("scripts").?.array.items[0].object.get("inline").?.bool);
     try t.expect(xsc.get("scripts").?.array.items[0].object.get("src").? == .null);
@@ -10926,9 +10881,7 @@ test "web_eval: a JSON value stays JSON in structuredContent, a long one is page
     const num = try evalResult(arena, .headless, EXAMPLE, "42", EVAL_INLINE_CHARS);
     const np = try mcp.expectToolResultShape(arena, "web_eval", num);
     const nsc = np.object.get("structuredContent").?.object;
-    try t.expect(nsc.get("evaluated").?.bool);
-    try t.expectEqual(@as(i64, 42), nsc.get("value").?.integer);
-    try t.expect(nsc.get("value_text") == null);
+    try mcp.expectFacts(nsc, .{ .evaluated = true, .value = 42, .value_text = null });
     try t.expect(std.mem.indexOf(
         u8,
         np.object.get("content").?.array.items[0].object.get("text").?.string,
@@ -10945,8 +10898,7 @@ test "web_eval: a JSON value stays JSON in structuredContent, a long one is page
     const csc = cp.object.get("structuredContent").?.object;
     try t.expect(csc.get("truncated").?.bool);
     try t.expectEqual(@as(i64, EVAL_INLINE_CHARS + 100), csc.get("total_chars").?.integer);
-    try t.expectEqual(@as(i64, EVAL_INLINE_CHARS), csc.get("inline_limit").?.integer);
-    try t.expectEqual(@as(i64, 1), csc.get("pages").?.integer);
+    try mcp.expectFacts(csc, .{ .inline_limit = EVAL_INLINE_CHARS, .pages = 1 });
     try t.expectEqual(@as(usize, EVAL_INLINE_CHARS), csc.get("value_text").?.string.len);
     try t.expect(csc.get("value") == null);
     const ctext = cp.object.get("content").?.array.items[0].object.get("text").?.string;
@@ -10955,15 +10907,13 @@ test "web_eval: a JSON value stays JSON in structuredContent, a long one is page
 
     // The prefix never ends inside a character.
     const accents = try evalResult(arena, .headless, EXAMPLE, "\"\u{e9}\u{e9}\"", 2);
-    const asc = (try mcp.expectToolResultShape(arena, "web_eval", accents)).object.get("structuredContent").?.object;
-    try t.expectEqualStrings("\"", asc.get("value_text").?.string);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_eval", accents), .{ .value_text = "\"" });
 
     // A raised max_chars keeps the same payload whole: real JSON again,
     // no truncation flags.
     const whole = try evalResult(arena, .headless, EXAMPLE, try std.fmt.allocPrint(arena, "\"{s}\"", .{big}), EVAL_INLINE_CHARS + 200);
-    const wsc = (try mcp.expectToolResultShape(arena, "web_eval", whole)).object.get("structuredContent").?.object;
-    try t.expect(wsc.get("truncated") == null);
-    try t.expect(wsc.get("value_text") == null);
+    const wsc = try mcp.resultFacts(arena, "web_eval", whole);
+    try mcp.expectFacts(wsc, .{ .truncated = null, .value_text = null });
     try t.expectEqual(@as(usize, EVAL_INLINE_CHARS + 100), wsc.get("value").?.string.len);
     try t.expectEqual(@as(i64, EVAL_INLINE_CHARS + 200), wsc.get("inline_limit").?.integer);
     try t.expectEqual(@as(i64, 0), wsc.get("cut_strings").?.integer);
@@ -10979,8 +10929,7 @@ test "web_eval: a JSON value stays JSON in structuredContent, a long one is page
     );
     const xp = try mcp.expectToolResultShape(arena, "web_eval", nested);
     const xsc = xp.object.get("structuredContent").?.object;
-    try t.expectEqual(@as(i64, 1), xsc.get("cut_strings").?.integer);
-    try t.expect(xsc.get("truncated") == null);
+    try mcp.expectFacts(xsc, .{ .cut_strings = 1, .truncated = null });
     const xtext = xp.object.get("content").?.array.items[0].object.get("text").?.string;
     try expectText(xtext, "NOT the whole value: 1 string(s) cut (8998 characters missing);");
 
@@ -10989,11 +10938,8 @@ test "web_eval: a JSON value stays JSON in structuredContent, a long one is page
     const sp = try mcp.expectToolResultShape(arena, "web_eval", short);
     const ssc = sp.object.get("structuredContent").?.object;
     const cuts = ssc.get("cuts").?.object;
-    try t.expectEqual(@as(i64, 100), cuts.get("missing_items").?.integer);
-    try t.expectEqual(@as(i64, 7), cuts.get("missing_keys").?.integer);
-    try t.expectEqual(@as(i64, 1), cuts.get("too_deep").?.integer);
-    try t.expectEqual(@as(i64, 0), ssc.get("cut_strings").?.integer);
-    try t.expect(ssc.get("truncated") == null);
+    try mcp.expectFacts(cuts, .{ .missing_items = 100, .missing_keys = 7, .too_deep = 1 });
+    try mcp.expectFacts(ssc, .{ .cut_strings = 0, .truncated = null });
     try expectText(sp.object.get("content").?.array.items[0].object.get("text").?.string, "Pass out_file for the whole value");
 }
 
@@ -11215,19 +11161,11 @@ test "web_capture list: exchanges are facts, truncation and drops are said, urls
     const out = try captureListResult(arena, EXAMPLE, .{ .mime_prefixes = &.{"application/json"} }, list, 0, &written);
     const parsed = try mcp.expectToolResultShape(arena, "web_capture", out);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("active", sc.get("capture_state").?.string);
-    try t.expect(sc.get("more").?.bool);
-    try t.expectEqual(@as(i64, 3), sc.get("next_since").?.integer);
-    try t.expectEqual(@as(i64, 7), sc.get("head_cursor").?.integer);
-    try t.expectEqual(@as(i64, 5), sc.get("dropped_total").?.integer);
-    try t.expectEqual(@as(i64, 5), sc.get("dropped").?.object.get("total_full").?.integer);
+    try mcp.expectFacts(sc, .{ .capture_state = "active", .more = true, .next_since = 3, .head_cursor = 7, .dropped_total = 5 });
+    try mcp.expectFacts(sc, .{ .dropped = .{ .total_full = 5 } });
     const ex = sc.get("exchanges").?.array.items[0].object;
-    try t.expectEqual(@as(i64, 41), ex.get("seq").?.integer);
-    try t.expectEqualStrings("xhr", ex.get("type").?.string);
-    try t.expect(ex.get("body_truncated").?.bool);
-    try t.expectEqualStrings("body_cap", ex.get("body_truncated_reason").?.string);
-    try t.expectEqual(@as(i64, 4096), ex.get("body_delivered_bytes").?.integer);
-    try t.expectEqualStrings("/tmp/x/41.json", ex.get("path").?.string);
+    try mcp.expectFacts(ex, .{ .seq = 41, .type = "xhr", .body_truncated = true, .body_truncated_reason = "body_cap" });
+    try mcp.expectFacts(ex, .{ .body_delivered_bytes = 4096, .path = "/tmp/x/41.json" });
     try t.expectEqualStrings("application/json", sc.get("capture").?.object.get("mime_prefixes").?.array.items[0].string);
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, text, "TRUNCATED at a cap") != null);
@@ -11254,15 +11192,13 @@ test "web_capture body: text inline with a flagged prefix, binary as whole base6
     };
     const text = try present(arena, body.mime, body.charset, body.data);
     const whole = try captureBodyResult(arena, EXAMPLE, 41, "response", body, text, null, 1024);
-    var sc = (try mcp.expectToolResultShape(arena, "web_capture", whole)).object.get("structuredContent").?.object;
-    try t.expectEqualStrings("utf8", sc.get("encoding").?.string);
-    try t.expectEqualStrings(body.data, sc.get("body").?.string);
-    try t.expect(!sc.get("inline_truncated").?.bool);
+    var sc = try mcp.resultFacts(arena, "web_capture", whole);
+    try mcp.expectFacts(sc, .{ .encoding = "utf8", .body = body.data, .inline_truncated = false });
     try t.expectEqualStrings("content-type", sc.get("headers").?.array.items[0].object.get("name").?.string);
 
     // A prefix is cut on a UTF-8 boundary and says so.
     const cut = try captureBodyResult(arena, EXAMPLE, 41, "response", body, text, null, 12);
-    sc = (try mcp.expectToolResultShape(arena, "web_capture", cut)).object.get("structuredContent").?.object;
+    sc = try mcp.resultFacts(arena, "web_capture", cut);
     try t.expect(sc.get("inline_truncated").?.bool);
     try t.expect(std.unicode.utf8ValidateSlice(sc.get("body").?.string));
     try t.expect(sc.get("body").?.string.len <= 12);
@@ -11273,10 +11209,8 @@ test "web_capture body: text inline with a flagged prefix, binary as whole base6
     png.data = "\x89PNG\r\n\x1a\n\x00\x00";
     const bin = try present(arena, png.mime, png.charset, png.data);
     const b64 = try captureBodyResult(arena, EXAMPLE, 42, "response", png, bin, null, 8);
-    sc = (try mcp.expectToolResultShape(arena, "web_capture", b64)).object.get("structuredContent").?.object;
-    try t.expectEqualStrings("base64", sc.get("encoding").?.string);
-    try t.expectEqualStrings("iVBORw0K", sc.get("body").?.string);
-    try t.expect(sc.get("inline_truncated").?.bool);
+    sc = try mcp.resultFacts(arena, "web_capture", b64);
+    try mcp.expectFacts(sc, .{ .encoding = "base64", .body = "iVBORw0K", .inline_truncated = true });
 
     // Latin-1 text is transcoded and says from what.
     var lat = body;
@@ -11285,27 +11219,22 @@ test "web_capture body: text inline with a flagged prefix, binary as whole base6
     lat.data = "caf\xe9";
     const shown = try present(arena, lat.mime, lat.charset, lat.data);
     const l = try captureBodyResult(arena, EXAMPLE, 43, "response", lat, shown, null, 1024);
-    sc = (try mcp.expectToolResultShape(arena, "web_capture", l)).object.get("structuredContent").?.object;
-    try t.expectEqualStrings("caf\u{00e9}", sc.get("body").?.string);
-    try t.expectEqualStrings("iso-8859-1", sc.get("transcoded_from").?.string);
+    sc = try mcp.resultFacts(arena, "web_capture", l);
+    try mcp.expectFacts(sc, .{ .body = "caf\u{00e9}", .transcoded_from = "iso-8859-1" });
 
     // out_file: identity only, no body.
     const f = try captureBodyResult(arena, EXAMPLE, 41, "response", body, text, .{ .path = "/tmp/b.json", .bytes = 15, .sha256 = repeat("cd", 32), .encoding = "utf8" }, 1024);
-    sc = (try mcp.expectToolResultShape(arena, "web_capture", f)).object.get("structuredContent").?.object;
-    try t.expect(sc.get("body") == null);
-    try t.expectEqualStrings("/tmp/b.json", sc.get("out_file").?.string);
+    sc = try mcp.resultFacts(arena, "web_capture", f);
+    try mcp.expectFacts(sc, .{ .body = null, .out_file = "/tmp/b.json" });
 }
 
 test "web_wait for:response reports the exchange and the cursor to wait on next" {
     var arena_state = testArena();
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const t = std.testing;
     const out = try waitResponseResult(arena, EXAMPLE, CAP_ENTRY, 3);
-    const sc = (try mcp.expectToolResultShape(arena, "web_wait", out)).object.get("structuredContent").?.object;
-    try t.expectEqualStrings("response", sc.get("waited_for").?.string);
-    try t.expectEqual(@as(i64, 41), sc.get("response").?.object.get("seq").?.integer);
-    try t.expectEqual(@as(i64, 3), sc.get("next_since").?.integer);
+    const sc = try mcp.resultFacts(arena, "web_wait", out);
+    try mcp.expectFacts(sc, .{ .waited_for = "response", .response = .{ .seq = 41 }, .next_since = 3 });
 }
 
 test "web_open echoes the installed capture" {
@@ -11315,7 +11244,7 @@ test "web_open echoes the installed capture" {
     const t = std.testing;
     const f = webdrive.CaptureFilter{ .mime_prefixes = &.{"application/json"}, .types = 0 };
     const out = try openResult(arena, .headless, EXAMPLE, true, false, null, null, null, "none", &f, 1, .{});
-    const sc = (try mcp.expectToolResultShape(arena, "web_open", out)).object.get("structuredContent").?.object;
+    const sc = try mcp.resultFacts(arena, "web_open", out);
     try t.expect(sc.get("capture_active").?.bool);
     const cap = sc.get("capture").?.object;
     // types 0 = every class, spelled out.
@@ -11338,20 +11267,15 @@ test "web_eval out_file writes the whole result and keeps it out of the reply" {
     // A STRING value lands as itself: a CSV stays a CSV, not a
     // JSON-quoted copy of one.
     const text = try evalToFile(arena, .headless, EXAMPLE, "{\"value\":\"a,b\\nc,d\\n\"}", path);
-    const tp = try mcp.expectToolResultShape(arena, "web_eval", text);
-    const tsc = tp.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("text", tsc.get("format").?.string);
-    try t.expectEqual(@as(i64, 8), tsc.get("bytes").?.integer);
-    try t.expectEqualStrings(path, tsc.get("out_file").?.string);
-    try t.expect(tsc.get("value") == null);
+    const tsc = try mcp.resultFacts(arena, "web_eval", text);
+    try mcp.expectFacts(tsc, .{ .format = "text", .bytes = 8, .out_file = path, .value = null });
     try t.expectEqual(@as(usize, 64), tsc.get("sha256").?.string.len);
     var read_buf: [64]u8 = undefined;
     try t.expectEqualStrings("a,b\nc,d\n", readBackForTest(path, &read_buf));
 
     // Anything else lands as JSON.
     const json = try evalToFile(arena, .headless, EXAMPLE, "{\"value\":[1,2,3]}", path);
-    const jsc = (try mcp.expectToolResultShape(arena, "web_eval", json)).object.get("structuredContent").?.object;
-    try t.expectEqualStrings("json", jsc.get("format").?.string);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_eval", json), .{ .format = "json" });
     try t.expectEqualStrings("[1,2,3]", readBackForTest(path, &read_buf));
 
     // A page-side cut is reported, not hidden: the prefix is written
@@ -11363,10 +11287,8 @@ test "web_eval out_file writes the whole result and keeps it out of the reply" {
         "{\"value\":{\"__kind\":\"string\",\"text\":\"abc\",\"total_chars\":9000,\"truncated\":true}}",
         path,
     );
-    const msc = (try mcp.expectToolResultShape(arena, "web_eval", marked)).object.get("structuredContent").?.object;
-    try t.expect(msc.get("truncated").?.bool);
-    try t.expectEqual(@as(i64, 9000), msc.get("total_chars").?.integer);
-    try t.expectEqual(@as(i64, 8997), msc.get("cuts").?.object.get("missing_chars").?.integer);
+    const msc = try mcp.resultFacts(arena, "web_eval", marked);
+    try mcp.expectFacts(msc, .{ .truncated = true, .total_chars = 9000, .cuts = .{ .missing_chars = 8997 } });
     try t.expectEqualStrings("abc", readBackForTest(path, &read_buf));
 
     // The page's own object in that shape is a value like any other.
@@ -11382,16 +11304,13 @@ test "web_eval out_file writes the whole result and keeps it out of the reply" {
         "{\"value\":[{\"__kind\":\"string\",\"text\":\"ab\",\"total_chars\":9000,\"truncated\":true}]}",
         path,
     );
-    const dsc = (try mcp.expectToolResultShape(arena, "web_eval", deep)).object.get("structuredContent").?.object;
-    try t.expect(dsc.get("truncated").?.bool);
-    try t.expectEqualStrings("json", dsc.get("format").?.string);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_eval", deep), .{ .truncated = true, .format = "json" });
 
     // So does a list that lost items, with how many.
     const lost = try evalToFile(arena, .headless, EXAMPLE, "{\"value\":[1,{\"__kind\":\"truncated\",\"note\":\"100 more items\"}]}", path);
     const lp = try mcp.expectToolResultShape(arena, "web_eval", lost);
     const lsc = lp.object.get("structuredContent").?.object;
-    try t.expect(lsc.get("truncated").?.bool);
-    try t.expectEqual(@as(i64, 100), lsc.get("cuts").?.object.get("missing_items").?.integer);
+    try mcp.expectFacts(lsc, .{ .truncated = true, .cuts = .{ .missing_items = 100 } });
     try expectText(lp.object.get("content").?.array.items[0].object.get("text").?.string, "1 list(s) cut (100 items missing)");
 }
 
@@ -11460,11 +11379,8 @@ test "web_download: one url, started and polled to completion" {
     const args = try std.fmt.allocPrint(arena, "{{\"pane\":7,\"url\":\"https://x.test/f.bin\",\"path\":\"{s}\"}}", .{path});
     const out = try webTool(arena, fake.backend(), "web_download", try jsonArgs(arena, args));
     try t.expect(std.mem.indexOf(u8, out, "\"isError\":true") == null);
-    const parsed = try mcp.expectToolResultShape(arena, "web_download", out);
-    const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("done", sc.get("state").?.string);
-    try t.expectEqual(@as(i64, 10), sc.get("bytes").?.integer);
-    try t.expectEqual(@as(i64, 1), sc.get("completed").?.integer);
+    const sc = try mcp.resultFacts(arena, "web_download", out);
+    try mcp.expectFacts(sc, .{ .state = "done", .bytes = 10, .completed = 1 });
     try t.expectEqual(@as(usize, 64), sc.get("sha256").?.string.len);
     // The request that reached the GUI carried the url AND the path:
     // where the bytes land is never the browser's choice here.
@@ -11492,9 +11408,7 @@ test "web_download: a failed transfer reports the engine's reason, not a timeout
         arena,
         "{\"pane\":7,\"url\":\"https://x.test/f.bin\",\"path\":\"/tmp/x/f.bin\"}",
     ));
-    const sc = (try mcp.expectToolResultShape(arena, "web_download", out)).object.get("structuredContent").?.object;
-    try t.expectEqualStrings("failed", sc.get("state").?.string);
-    try t.expectEqual(@as(i64, 1), sc.get("failed").?.integer);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_download", out), .{ .state = "failed", .failed = 1 });
     try t.expect(std.mem.indexOf(u8, out, "did not start a download") != null);
 }
 
@@ -11541,9 +11455,7 @@ test "web_scroll: before/after are structured positions and 'moved' is derived" 
     const out = try scrollResult(arena, .headless, EXAMPLE, "page_down", before, after, null);
     const parsed = try mcp.expectToolResultShape(arena, "web_scroll", out);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("page_down", sc.get("how").?.string);
-    try t.expectEqual(@as(i64, 720), sc.get("after").?.object.get("y").?.integer);
-    try t.expect(sc.get("moved").?.bool);
+    try mcp.expectFacts(sc, .{ .how = "page_down", .after = .{ .y = 720 }, .moved = true });
     try t.expect(std.mem.indexOf(
         u8,
         parsed.object.get("content").?.array.items[0].object.get("text").?.string,
@@ -11553,8 +11465,7 @@ test "web_scroll: before/after are structured positions and 'moved' is derived" 
     // The probe answers "null" on a page that never ran it.
     try t.expect(parsePos(arena, "null") == null);
     const blind = try scrollResult(arena, .headless, EXAMPLE, "wheel", null, null, 420);
-    const bsc = (try mcp.expectToolResultShape(arena, "web_scroll", blind)).object.get("structuredContent").?.object;
-    try t.expect(bsc.get("moved") == null);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_scroll", blind), .{ .moved = null });
 
     // Equal positions: the "nothing moved" reading is stated, not left
     // to be derived from two coordinate pairs.
@@ -11574,11 +11485,8 @@ test "web_network: counters plus a compact request table" {
 
     const counters = NetCounters{ .enabled = true, .blocked = 3, .total = 11, .rules = 4200 };
     const status = try networkResult(arena, .headless, EXAMPLE, counters, null, .{});
-    const ssc = (try mcp.expectToolResultShape(arena, "web_network", status)).object.get("structuredContent").?.object;
-    try t.expect(ssc.get("blocking_enabled").?.bool);
-    try t.expectEqual(@as(i64, 3), ssc.get("blocked").?.integer);
-    try t.expectEqual(@as(i64, 4200), ssc.get("rules_loaded").?.integer);
-    try t.expect(ssc.get("requests") == null);
+    const ssc = try mcp.resultFacts(arena, "web_network", status);
+    try mcp.expectFacts(ssc, .{ .blocking_enabled = true, .blocked = 3, .rules_loaded = 4200, .requests = null });
 
     const log =
         "{\"next_seq\":7,\"entries\":[" ++
@@ -11625,7 +11533,7 @@ test "web_network cursor: since=next_seq lists exactly the rows logged after the
     };
     const seqs = struct {
         fn of(ar: std.mem.Allocator, reply: []const u8) !struct { next: i64, more: bool, rows: []const i64 } {
-            const sc = (try mcp.expectToolResultShape(ar, "web_network", reply)).object.get("structuredContent").?.object;
+            const sc = try mcp.resultFacts(ar, "web_network", reply);
             var out: std.ArrayList(i64) = .empty;
             for (sc.get("requests").?.array.items) |r| try out.append(ar, r.object.get("seq").?.integer);
             return .{ .next = sc.get("next_seq").?.integer, .more = sc.get("more").?.bool, .rows = out.items };
@@ -11648,7 +11556,7 @@ test "web_network cursor: since=next_seq lists exactly the rows logged after the
     try t.expectEqual(@as(usize, 0), p4.rows.len);
     try t.expectEqual(@as(i64, 6), p4.next);
     // Rows the ring overwrote are counted, not silently skipped.
-    const sc = (try mcp.expectToolResultShape(arena, "web_network", try networkResult(arena, .headless, EXAMPLE, counters, try Log.of(arena, 9, 10), .{ .since = 6 }))).object.get("structuredContent").?.object;
+    const sc = try mcp.resultFacts(arena, "web_network", try networkResult(arena, .headless, EXAMPLE, counters, try Log.of(arena, 9, 10), .{ .since = 6 }));
     try t.expectEqual(@as(i64, 2), sc.get("dropped").?.integer);
 }
 
@@ -11668,9 +11576,7 @@ test "web_screenshot: image block plus structured pixel facts" {
     const out = try screenshotResult(arena, .headless, EXAMPLE, &png, true);
     const parsed = try mcp.expectToolResultShape(arena, "web_screenshot", out);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqual(@as(i64, 1280), sc.get("width").?.integer);
-    try t.expectEqual(@as(i64, 800), sc.get("height").?.integer);
-    try t.expectEqual(@as(i64, 32), sc.get("bytes").?.integer);
+    try mcp.expectFacts(sc, .{ .width = 1280, .height = 800, .bytes = 32 });
     // The image rides as a real MCP image block after the text one.
     const content = parsed.object.get("content").?.array.items;
     try t.expectEqual(@as(usize, 2), content.len);
@@ -11686,9 +11592,7 @@ test "web_screenshot: image block plus structured pixel facts" {
 
     // Something that is not a PNG costs the dimensions, not the result.
     const opaque_shot = try screenshotResult(arena, .gui, EXAMPLE, "not a png at all", null);
-    const osc = (try mcp.expectToolResultShape(arena, "web_screenshot", opaque_shot)).object.get("structuredContent").?.object;
-    try t.expect(osc.get("width") == null);
-    try t.expect(osc.get("repainted") == null);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_screenshot", opaque_shot), .{ .width = null, .repainted = null });
     try t.expect(mcp.pngSize("short") == null);
 }
 
@@ -11759,11 +11663,7 @@ test "web_input parses a hand-driven batch whole, and refuses it whole" {
 
     // 3. The result counts what went out, per kind, against its declared schema.
     const out = try inputResult(arena, .headless, EXAMPLE, events);
-    const sc = (try mcp.expectToolResultShape(arena, "web_input", out)).object.get("structuredContent").?.object;
-    try t.expectEqual(@as(i64, 9), sc.get("sent").?.integer);
-    try t.expectEqual(@as(i64, 3), sc.get("pointer").?.integer);
-    try t.expectEqual(@as(i64, 4), sc.get("key").?.integer);
-    try t.expectEqual(@as(i64, 1), sc.get("text").?.integer);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_input", out), .{ .sent = 9, .pointer = 3, .key = 4, .text = 1 });
 }
 
 test "web_frame: a frame rides as a JPEG block with both coordinate spaces, an unchanged answer carries none" {
@@ -11785,19 +11685,13 @@ test "web_frame: a frame rides as a JPEG block with both coordinate spaces, an u
     });
     const parsed = try mcp.expectToolResultShape(arena, "web_frame", out);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqual(@as(i64, 7), sc.get("frame").?.integer);
-    try t.expect(!sc.get("unchanged").?.bool);
-    try t.expectEqual(@as(i64, 640), sc.get("width").?.integer);
-    try t.expectEqual(@as(i64, 1280), sc.get("viewport_width").?.integer);
+    try mcp.expectFacts(sc, .{ .frame = 7, .unchanged = false, .width = 640, .viewport_width = 1280 });
     const content = parsed.object.get("content").?.array.items;
     try t.expectEqual(@as(usize, 2), content.len);
     try t.expectEqualStrings("image/jpeg", content[1].object.get("mimeType").?.string);
 
     const still = try frameResult(arena, .headless, EXAMPLE, .{ .serial = 7, .unchanged = true });
-    const ssc = (try mcp.expectToolResultShape(arena, "web_frame", still)).object.get("structuredContent").?.object;
-    try t.expect(ssc.get("unchanged").?.bool);
-    try t.expectEqual(@as(i64, 7), ssc.get("frame").?.integer);
-    try t.expect(ssc.get("width") == null);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_frame", still), .{ .unchanged = true, .frame = 7, .width = null });
 }
 
 test "web_wait / web_expand / web_query shapes" {
@@ -11807,18 +11701,13 @@ test "web_wait / web_expand / web_query shapes" {
     const t = std.testing;
 
     const waited = try waitResult(arena, .headless, EXAMPLE, "title", "Example", "the title contains the text");
-    const wsc = (try mcp.expectToolResultShape(arena, "web_wait", waited)).object.get("structuredContent").?.object;
-    try t.expectEqualStrings("title", wsc.get("waited_for").?.string);
-    try t.expectEqualStrings("Example", wsc.get("arg").?.string);
-    try t.expect(wsc.get("settled").?.bool);
+    const wsc = try mcp.resultFacts(arena, "web_wait", waited);
+    try mcp.expectFacts(wsc, .{ .waited_for = "title", .arg = "Example", .settled = true });
 
     const expanded = try expandResult(arena, .headless, EXAMPLE, 0, 100, 9000, 8000, "the tail of an eval result");
     const ep = try mcp.expectToolResultShape(arena, "web_expand", expanded);
     const esc = ep.object.get("structuredContent").?.object;
-    try t.expectEqual(@as(i64, 0), esc.get("id").?.integer);
-    try t.expectEqual(@as(i64, 100), esc.get("offset").?.integer);
-    try t.expectEqual(@as(i64, 9000), esc.get("total_chars").?.integer);
-    try t.expectEqualStrings("eval", esc.get("source").?.string);
+    try mcp.expectFacts(esc, .{ .id = 0, .offset = 100, .total_chars = 9000, .source = "eval" });
     try t.expect(std.mem.indexOf(
         u8,
         ep.object.get("content").?.array.items[0].object.get("text").?.string,
@@ -11975,14 +11864,9 @@ test "web_stream returns common view facts and refuses GUI and malformed audio w
         .token = "0123456789abcdef0123456789abcdef",
         .err = "",
     }, false, false);
-    const sc = (try mcp.expectToolResultShape(arena, "web_stream", out)).object.get("structuredContent").?.object;
-    try std.testing.expectEqualStrings("headless", sc.get("backend").?.string);
-    try std.testing.expectEqualStrings("via:box", sc.get("route").?.string);
-    try std.testing.expectEqual(@as(i64, 7), sc.get("pane").?.integer);
-    try std.testing.expectEqual(@as(i64, 7), sc.get("view").?.integer);
-    try std.testing.expect(!sc.get("audio").?.bool);
-    try std.testing.expectEqualStrings("raw", sc.get("encoding").?.string);
-    try std.testing.expect(sc.get("video_codec") == null);
+    const sc = try mcp.resultFacts(arena, "web_stream", out);
+    try mcp.expectFacts(sc, .{ .backend = "headless", .route = "via:box", .pane = 7, .view = 7, .audio = false });
+    try mcp.expectFacts(sc, .{ .encoding = "raw", .video_codec = null });
     // An encoded stream names its codec (null = lossless regions only).
     for ([_]u8{ 0, @intFromEnum(vcodec.Codec.h264) }) |codec| {
         const enc_out = try streamResult(arena, .{ .pane = 7, .view = 7, .url = "https://example.com/", .route = "direct" }, .{
@@ -11994,7 +11878,7 @@ test "web_stream returns common view facts and refuses GUI and malformed audio w
             .encoding = .encoded,
             .codec = codec,
         }, true, false);
-        const esc = (try mcp.expectToolResultShape(arena, "web_stream", enc_out)).object.get("structuredContent").?.object;
+        const esc = try mcp.resultFacts(arena, "web_stream", enc_out);
         try std.testing.expectEqualStrings("encoded", esc.get("encoding").?.string);
         if (codec == 0) try std.testing.expect(esc.get("video_codec").? == .null) else try std.testing.expectEqualStrings("h264", esc.get("video_codec").?.string);
     }
@@ -12006,8 +11890,7 @@ test "web_stream returns common view facts and refuses GUI and malformed audio w
         .token = "0123456789abcdef0123456789abcdef",
         .err = "",
     }, true, false);
-    const fsc = (try mcp.expectToolResultShape(arena, "web_stream", fell_back)).object.get("structuredContent").?.object;
-    try std.testing.expectEqualStrings("raw", fsc.get("encoding").?.string);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_stream", fell_back), .{ .encoding = "raw" });
     try std.testing.expect(std.mem.indexOf(u8, fell_back, "RAW BGRA") != null);
     // The encoding choice is validated before anything is asked of a helper.
     var no_ipc = ScriptedBackend{ .allocator = std.testing.allocator, .responses = &.{} };
@@ -12550,10 +12433,7 @@ test "web_close with a GUI closes one PAGE of the pane, and falls back to the pa
     const out = try webTool(arena, page.backend(), "web_close", try jsonArgs(arena, "{\"pane\":7}"));
     try t.expect(std.mem.indexOf(u8, page.requests.items[1], "\"cmd\":\"web-close\"") != null);
     try t.expect(std.mem.indexOf(u8, page.requests.items[1], "\"view\":12") != null);
-    const parsed = try mcp.expectToolResultShape(arena, "web_close", out);
-    const sc = parsed.object.get("structuredContent").?.object;
-    try t.expect(!sc.get("pane_closed").?.bool);
-    try t.expectEqual(@as(i64, 7), sc.get("closed").?.integer);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_close", out), .{ .pane_closed = false, .closed = 7 });
     try t.expectEqual(@as(usize, 2), page.requests.items.len);
 
     // A GUI that predates the verb: the old whole-pane close, and the
@@ -12638,21 +12518,14 @@ test "web_profile_save result shapes: a live flush and a no-engine answer" {
     const live = try profileSaveResult(arena, "liantis-main", &rows, .flushed, "/state/sketerm/web-profiles/anon", durable_default);
     const lp = try mcp.expectToolResultShape(arena, "web_profile_save", live);
     const lsc = lp.object.get("structuredContent").?.object;
-    try t.expect(lsc.get("saved").?.bool);
-    try t.expect(lsc.get("engine_running").?.bool);
-    try t.expectEqualStrings("liantis-main", lsc.get("profile").?.string);
+    try mcp.expectFacts(lsc, .{ .saved = true, .engine_running = true, .profile = "liantis-main" });
     try t.expectEqual(@as(usize, 2), lsc.get("profiles").?.array.items.len);
     try t.expect(std.mem.indexOf(u8, lp.object.get("content").?.array.items[0].object.get("text").?.string, "committed to disk") != null);
-    try t.expectEqualStrings("/state/sketerm/web-profiles/anon", lsc.get("store").?.string);
-    try t.expect(lsc.get("outlives_instance").?.bool);
-    try t.expect(lsc.get("default_persistence").?.object.get("durable").?.bool);
+    try mcp.expectFacts(lsc, .{ .store = "/state/sketerm/web-profiles/anon", .outlives_instance = true, .default_persistence = .{ .durable = true } });
     // 2. No engine: nothing was in memory, and the reply says the disk
     // store is already complete instead of pretending a flush ran.
     const idle = try profileSaveResult(arena, null, &.{}, .nothing_live, null, try webpersist.derive(arena, .{ .identity = .default, .root = .{ .unknown = "no engine" } }));
-    const ip = try mcp.expectToolResultShape(arena, "web_profile_save", idle);
-    const isc = ip.object.get("structuredContent").?.object;
-    try t.expect(!isc.get("engine_running").?.bool);
-    try t.expect(isc.get("profile") == null);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_profile_save", idle), .{ .engine_running = false, .profile = null });
 }
 
 test "web_close / web_profiles / web_profile_reset result shapes" {
@@ -12666,14 +12539,8 @@ test "web_close / web_profiles / web_profile_reset result shapes" {
     const named = try closeResult(arena, .{ .pane = 3, .view = 3, .url = "https://a.test/x", .label = "scan-a", .profile = "work", .identity = .named }, 1, 2, false);
     const np = try mcp.expectToolResultShape(arena, "web_close", named);
     const nsc = np.object.get("structuredContent").?.object;
-    try t.expectEqual(@as(i64, 3), nsc.get("closed").?.integer);
-    try t.expectEqual(@as(i64, 3), nsc.get("view").?.integer);
-    try t.expectEqualStrings("https://a.test/x", nsc.get("url").?.string);
-    try t.expectEqualStrings("scan-a", nsc.get("label").?.string);
-    try t.expectEqual(@as(i64, 1), nsc.get("remaining").?.integer);
-    try t.expectEqual(@as(i64, 2), nsc.get("current").?.integer);
-    try t.expectEqualStrings("work", nsc.get("profile").?.string);
-    try t.expect(!nsc.get("profile_released").?.bool);
+    try mcp.expectFacts(nsc, .{ .closed = 3, .view = 3, .url = "https://a.test/x", .label = "scan-a", .remaining = 1 });
+    try mcp.expectFacts(nsc, .{ .current = 2, .profile = "work", .profile_released = false });
     const ntext = np.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, ntext, "closed view 3 (https://a.test/x); 1 left") != null);
     try t.expect(std.mem.indexOf(u8, ntext, "keeps its storage") != null);
@@ -12700,10 +12567,8 @@ test "web_close / web_profiles / web_profile_reset result shapes" {
         .{ .name = "work", .context = 3, .views = 1, .last_used_ms = 1700, .live = true, .persistence = try webpersist.derive(arena, .{ .identity = .named, .profile = "work", .context = 3, .root = root, .flush_on_request = true }) },
         .{ .name = "shop", .context = 4, .views = 0, .last_used_ms = 1600, .live = false, .persistence = try webpersist.derive(arena, .{ .identity = .named, .profile = "shop", .context = 4, .root = root, .flush_on_request = true }) },
     }, "/state/sketerm/web-profiles/anon", true, "", try webpersist.derive(arena, .{ .identity = .default, .root = root, .flush_on_request = true }));
-    const pp = try mcp.expectToolResultShape(arena, "web_profiles", listed);
-    const psc = pp.object.get("structuredContent").?.object;
-    try t.expect(psc.get("contexts_supported").?.bool);
-    try t.expectEqualStrings("/state/sketerm/web-profiles/anon", psc.get("store").?.string);
+    const psc = try mcp.resultFacts(arena, "web_profiles", listed);
+    try mcp.expectFacts(psc, .{ .contexts_supported = true, .store = "/state/sketerm/web-profiles/anon" });
     const rows = psc.get("profiles").?.array.items;
     try t.expectEqual(@as(usize, 2), rows.len);
     try t.expectEqualStrings("work", rows[0].object.get("name").?.string);
@@ -12712,9 +12577,7 @@ test "web_close / web_profiles / web_profile_reset result shapes" {
     try t.expect(!rows[1].object.get("live").?.bool);
     try t.expect(psc.get("unavailable_reason") == null);
     const wp = rows[0].object.get("persistence").?.object;
-    try t.expect(wp.get("durable").?.bool);
-    try t.expectEqualStrings("/state/sketerm/web-profiles/anon/profile-work-3", wp.get("store").?.string);
-    try t.expectEqualStrings("periodic", wp.get("flushed").?.string);
+    try mcp.expectFacts(wp, .{ .durable = true, .store = "/state/sketerm/web-profiles/anon/profile-work-3", .flushed = "periodic" });
     try t.expect(psc.get("default_persistence").?.object.get("durable").?.bool);
 
     // Unavailable is not an ERROR here: listing what exists still works,
@@ -12731,12 +12594,9 @@ test "web_close / web_profiles / web_profile_reset result shapes" {
     const reset = try profileResetResult(arena, "work", 3, .{ .profile = "work", .store = "/state/sketerm/web-profiles/anon/profile-work-3", .store_removed = true });
     const rp = try mcp.expectToolResultShape(arena, "web_profile_reset", reset);
     const rsc = rp.object.get("structuredContent").?.object;
-    try t.expect(rsc.get("deleted").?.bool);
-    try t.expectEqual(@as(i64, 3), rsc.get("retired_context").?.integer);
+    try mcp.expectFacts(rsc, .{ .deleted = true, .retired_context = 3 });
     const er = rsc.get("erased").?.object;
-    try t.expectEqualStrings("named", er.get("identity").?.string);
-    try t.expectEqualStrings("/state/sketerm/web-profiles/anon/profile-work-3", er.get("store").?.string);
-    try t.expect(er.get("store_removed").?.bool);
+    try mcp.expectFacts(er, .{ .identity = "named", .store = "/state/sketerm/web-profiles/anon/profile-work-3", .store_removed = true });
     try t.expect(std.mem.indexOf(
         u8,
         rp.object.get("content").?.array.items[0].object.get("text").?.string,
@@ -12759,24 +12619,18 @@ test "web_open and web_tabs carry the identity a view lives in" {
     const opened = try openResult(arena, .headless, in_profile, true, false, null, null, null, "none", null, 1, .{});
     const op = try mcp.expectToolResultShape(arena, "web_open", opened);
     const osc = op.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("work", osc.get("profile").?.string);
-    try t.expectEqualStrings("named", osc.get("profile_kind").?.string);
-    try t.expectEqual(@as(i64, 3), osc.get("context").?.integer);
+    try mcp.expectFacts(osc, .{ .profile = "work", .profile_kind = "named", .context = 3 });
     try t.expect(std.mem.indexOf(
         u8,
         op.object.get("content").?.array.items[0].object.get("text").?.string,
         "profile 'work' is DURABLE",
     ) != null);
     const opp = osc.get("persistence").?.object;
-    try t.expect(opp.get("durable").?.bool);
-    try t.expectEqualStrings("/state/sketerm/web-profiles/anon/profile-work-3", opp.get("store").?.string);
+    try mcp.expectFacts(opp, .{ .durable = true, .store = "/state/sketerm/web-profiles/anon/profile-work-3" });
 
     // The default jar spends no words and no keys beyond the honest ones.
     const plain = try openResult(arena, .headless, EXAMPLE, true, false, null, null, null, "none", null, 1, .{});
-    const psc = (try mcp.expectToolResultShape(arena, "web_open", plain)).object.get("structuredContent").?.object;
-    try t.expectEqualStrings("", psc.get("profile").?.string);
-    try t.expectEqualStrings("default", psc.get("profile_kind").?.string);
-    try t.expectEqual(@as(i64, 0), psc.get("context").?.integer);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_open", plain), .{ .profile = "", .profile_kind = "default", .context = 0 });
 
     const eph = View{ .pane = 5, .url = "https://x.test/", .identity = .ephemeral, .context = 0x4000_0000 };
     const tabs = try tabsResult(arena, .headless, .{ .views = &.{ in_profile, eph }, .helper = "ready" });
@@ -12953,10 +12807,8 @@ test "an exhausted view refuses new traffic while its reads stay loud" {
 
     // A read result still answers, carrying the facts and one line.
     const shot = try snapshotResult(arena, .headless, v, "full", .{ .document = 1, .revision = 2, .tree = "[1] document" }, null, false, TREE_INLINE_CHARS);
-    const parsed = try mcp.expectToolResultShape(arena, "web_snapshot", shot);
-    const sc = parsed.object.get("structuredContent").?.object;
-    try t.expect(sc.get("policy_exhausted").?.bool);
-    try t.expectEqualStrings("request_cap", sc.get("policy_exhausted_reason").?.string);
+    const sc = try mcp.resultFacts(arena, "web_snapshot", shot);
+    try mcp.expectFacts(sc, .{ .policy_exhausted = true, .policy_exhausted_reason = "request_cap" });
 }
 
 test "web_policy reports the live accounting against its declared schema" {
@@ -12976,18 +12828,12 @@ test "web_policy reports the live accounting against its declared schema" {
     fresh.pol_denied[@intFromEnum(web_proto.NetReason.sub_host)] = 5;
 
     const out = try policyViewResult(arena, EXAMPLE, &fresh, .{});
-    const parsed = try mcp.expectToolResultShape(arena, "web_policy", out);
-    const sc = parsed.object.get("structuredContent").?.object;
-    try t.expect(sc.get("policy_active").?.bool);
-    try t.expectEqual(@as(i64, 42), sc.get("requests").?.integer);
-    try t.expect(sc.get("exhausted").?.bool);
-    try t.expectEqualStrings("request_cap", sc.get("exhausted_reason").?.string);
-    try t.expectEqual(@as(i64, 5), sc.get("denied").?.object.get("sub_host").?.integer);
-    try t.expectEqualStrings("call", sc.get("policy_source").?.string);
+    const sc = try mcp.resultFacts(arena, "web_policy", out);
+    try mcp.expectFacts(sc, .{ .policy_active = true, .requests = 42, .exhausted = true, .exhausted_reason = "request_cap" });
+    try mcp.expectFacts(sc, .{ .denied = .{ .sub_host = 5 }, .policy_source = "call" });
     const pol = sc.get("policy").?.object;
     try t.expectEqualStrings("example.com", pol.get("allow_hosts").?.array.items[0].string);
-    try t.expect(!sc.get("durable").?.bool);
-    try t.expect(sc.get("address_check") == null);
+    try mcp.expectFacts(sc, .{ .durable = false, .address_check = null });
 }
 
 test "web_policy says who checks addresses and never claims a check nobody made" {
@@ -13012,15 +12858,12 @@ test "web_policy says who checks addresses and never claims a check nobody made"
         listed.route = case.route;
         const parsed = try mcp.expectToolResultShape(arena, "web_policy", try policyViewResult(arena, listed, &fresh, case.check));
         const sc = parsed.object.get("structuredContent").?.object;
-        try t.expect(sc.get("policy").?.object.get("public_subresources").?.bool);
-        try t.expectEqual(@as(i64, 3), sc.get("denied").?.object.get("resolved_private_address").?.integer);
+        try mcp.expectFacts(sc, .{ .policy = .{ .public_subresources = true }, .denied = .{ .resolved_private_address = 3 } });
         const got = sc.get("address_check").?.object;
         try t.expectEqual(case.check.on, got.get("checked").?.bool);
-        try t.expectEqualStrings(case.by, got.get("checked_by").?.string);
-        try t.expectEqualStrings(case.resolver, got.get("names_resolved_by").?.string);
+        try mcp.expectFacts(got, .{ .checked_by = case.by, .names_resolved_by = case.resolver });
         if (case.check.on) {
-            try t.expectEqual(@as(i64, 40), got.get("connections").?.integer);
-            try t.expectEqual(@as(i64, 4), got.get("refused").?.integer);
+            try mcp.expectFacts(got, .{ .connections = 40, .refused = 4 });
         } else try t.expect(got.get("refused").? == .null);
         const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
         try t.expectEqual(!case.check.on, std.mem.indexOf(u8, text, "NOT checked") != null);
@@ -13169,9 +13012,8 @@ test "emulation parser accepts only specified media values and bounded numeric s
     for ([_][]const u8{ "{\"color_scheme\":\"auto\"}", "{\"reduced_motion\":null}", "{\"device_scale_factor\":0.49}", "{\"device_scale_factor\":4.01}", "{\"device_scale_factor\":\"2\"}" }) |text|
         try std.testing.expect((try parseEmulation(arena, try jsonArgs(arena, text))) == .err);
     const out = try openResult(arena, .headless, .{ .pane = 1, .untrusted = true, .emulation = parsed.value }, true, false, null, null, null, "none", null, 1, .{});
-    const sc = (try mcp.expectToolResultShape(arena, "web_open", out)).object.get("structuredContent").?.object;
-    try std.testing.expect(sc.get("untrusted").?.bool);
-    try std.testing.expectEqualStrings("dark", sc.get("color_scheme").?.string);
+    const sc = try mcp.resultFacts(arena, "web_open", out);
+    try mcp.expectFacts(sc, .{ .untrusted = true, .color_scheme = "dark" });
     try std.testing.expectEqual(@as(f64, 1.25), sc.get("device_scale_factor").?.float);
     try std.testing.expect(sc.get("hide_scrollbars") == null);
     const hidden = try parseEmulation(arena, try jsonArgs(arena, "{\"hide_scrollbars\":true}"));
@@ -13179,8 +13021,7 @@ test "emulation parser accepts only specified media values and bounded numeric s
     try std.testing.expect(!(try parseEmulation(arena, try jsonArgs(arena, "{\"hide_scrollbars\":false}"))).value.present());
     try std.testing.expect((try parseEmulation(arena, try jsonArgs(arena, "{\"hide_scrollbars\":\"yes\"}"))) == .err);
     const hidden_out = try openResult(arena, .headless, .{ .pane = 1, .emulation = hidden.value }, true, false, null, null, null, "none", null, 1, .{});
-    const hidden_sc = (try mcp.expectToolResultShape(arena, "web_open", hidden_out)).object.get("structuredContent").?.object;
-    try std.testing.expect(hidden_sc.get("hide_scrollbars").?.bool);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "web_open", hidden_out), .{ .hide_scrollbars = true });
 }
 
 test "ordinary and untrusted engine addresses remain stable across route table growth" {
