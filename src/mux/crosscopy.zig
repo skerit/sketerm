@@ -781,6 +781,9 @@ const CrossCopy = struct {
         const sh = self.hashCached(.src, src_path) orelse return false;
         const dh = (if (resumed_from > 0) self.hashFound(part) else self.hashCached(.dst, part)) orelse return false;
         if (!std.mem.eql(u8, &sh, &dh)) {
+            // A network mount says nothing when its server is full, or only later.
+            const room = self.dst.statFs(parentOf(part)) catch null;
+            const full = room != null and room.?.bavail *| room.?.frsize < size;
             self.dst.deletePath(part) catch {};
             if (resumed_from > 0 or (allow_resume and self.begun > 0 and self.doubt == self.begun)) {
                 // The staged prefix did not belong to this source after
@@ -791,7 +794,9 @@ const CrossCopy = struct {
                 self.notice("staged partial for {s} did not verify -- restarting the file", .{tailOf(dst_path)});
                 return self.copyFile(src_path, dst_path, size, false, no_replace, false);
             }
-            self.fail("{s}: checksum mismatch after transfer", .{tailOf(dst_path)});
+            if (full) {
+                self.fail("{s}: no space left at the destination", .{tailOf(src_path)});
+            } else self.fail("{s}: checksum mismatch after transfer", .{tailOf(dst_path)});
             return false;
         }
         if (!self.mayReplace(src_path, dst_path)) {

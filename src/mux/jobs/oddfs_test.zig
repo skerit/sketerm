@@ -422,6 +422,26 @@ test "a copy to a computer that restarts meanwhile says done only if everything 
     );
 }
 
+test "a disk that is full says so" {
+    try expect(other_box ++ mount_box ++
+        \\umount mnt; mount -t tmpfs -o size=1m none box; sshfs box:$PWD/box mnt -o ssh_command=$PWD/sftp
+        \\head -c 3000000 /dev/urandom > big; head -c 1040000 /dev/urandom > most; mkdir small; for i in 1 2 3 4 5; do head -c 9000 /dev/urandom > small/$i; done
+        \\try() { rm -rf box/*; [ -z "${3-}" ] || job copy $3 box/$3 >/dev/null; job cross_copy $1 $2/$1 '"delete_src":true,"resume":true,"no_replace":true' | sed -E 's,[^ ]*/,,g; s/-[0-9a-f]{32}//'; ls -d $1; }
+        \\try big mnt; try big box; try small mnt most; job copy big mnt/big; job copy big box/big
+        \\
+    ,
+        \\error: big: no space left at the destination
+        \\big
+        \\error: write .sketerm-copy-1.skpart on local: no space left on device
+        \\big
+        \\error: 1: no space left at the destination
+        \\small
+        \\error: no space left at the destination
+        \\error: no space left at the destination
+        \\
+    );
+}
+
 test "Replace on a network mount, which cannot swap two names" {
     try expect(other_box ++ mount_box ++
         \\mkdir new box/old; echo new > new/file; echo old > box/old/file
@@ -1045,7 +1065,7 @@ test "what a copy cannot take along is named, and two names never become one fil
         \\twin
         \\done
         \\done
-        \\error: write dst tree/sub/big: NOSPC
+        \\error: tree/sub/big: no space left at the destination
         \\
     );
 }

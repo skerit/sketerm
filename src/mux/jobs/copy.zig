@@ -88,6 +88,18 @@ fn runCopyRootLink(job: *const Job, journal: Journal) u8 {
 
 const CopyResult = union(enum) { ok, err: []const u8, errno: []const u8 };
 
+/// Why a write failed. A network mount does not say it when its server is full.
+fn notWritten(what: []const u8, dst: []const u8) CopyResult {
+    const why = std.posix.errno(@as(c_int, -1));
+    if (why == .NOSPC or why == .DQUOT) return .{ .err = NO_SPACE };
+    var z: [4096]u8 = undefined;
+    const room = platform.statvfs(pathz.pathZ(&z, std.fs.path.dirname(dst) orelse "/") catch return .{ .errno = what });
+    std.c._errno().* = @intFromEnum(why);
+    return if (room != null and room.?.bavail *| room.?.frsize < CHUNK) .{ .err = NO_SPACE } else .{ .errno = what };
+}
+
+const NO_SPACE = "no space left at the destination";
+
 /// What a tree copy does about names that already exist at the
 /// destination. `replace` is a property of the TOP-level directory
 /// only; nested collisions are always resolved per entry.
@@ -362,7 +374,7 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
             if (n < 0 and std.posix.errno(n) == .INTR) continue;
             if (n < 0) return .{ .errno = "read src" };
             if (n == 0) break :copying;
-            if (!writeChunk(dfd, buf[0..@intCast(n)])) return .{ .errno = "write dst" };
+            if (!writeChunk(dfd, buf[0..@intCast(n)])) return notWritten("write dst", dst);
             if (!progress.add(@intCast(n))) return .{ .err = "copy progress overflow" };
             pos += @intCast(n);
         }
@@ -380,7 +392,7 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
     // The text of a file that is replaced must not be lost to a power cut
     // before the new one is on the disk.
     var old: c.struct_stat = undefined;
-    if ((settle == null or statOf(dst, &old, false)) and c.fsync(dfd) != 0) return .{ .errno = "fsync" };
+    if ((settle == null or statOf(dst, &old, false)) and c.fsync(dfd) != 0) return notWritten("fsync", dst);
     // Verify-after-copy: the staged bytes must hash like the source
     // BEFORE the rename installs them; a mismatch leaves the
     // destination untouched and discards the stage.
