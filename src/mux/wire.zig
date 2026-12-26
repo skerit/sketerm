@@ -341,6 +341,11 @@ pub const FrameType = enum(u8) {
     /// Only sent to a session whose `control_state` said `resets:true`,
     /// never on the welcome's word: a newer broker keeps older workers.
     reset_terminal = 48,
+    /// Take the scrollback of the ATTACHED session away, or its screen too,
+    /// from all who watch it, from snapshots to come and from its log. Body:
+    /// one byte, `Screen.ClearWhat`. No reply; dropped and offered
+    /// (`control_state` `clears:true`) as `reset_terminal` is.
+    clear_text = 49,
     // daemon → client
     welcome = 64,
     snapshot = 65,
@@ -430,7 +435,8 @@ pub const FrameType = enum(u8) {
     /// control and did not get it learns so without polling. `view_only`
     /// is present only from a daemon that ENFORCES it (capability
     /// `view_only`); its absence means an old process holds the session.
-    /// `resets` says that process takes `reset_terminal`.
+    /// `resets` says that process takes `reset_terminal`, `clears` that it
+    /// takes `clear_text`.
     control_state = 89,
     /// Daemon-authoritative metadata for the attached session. JSON
     /// `{cwd}` follows every snapshot so a newly attached GUI does not

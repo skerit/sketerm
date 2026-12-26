@@ -117,6 +117,10 @@ pub const Harness = struct {
         call(ctx, "pointer {s}", .{name});
     }
 
+    fn callTextCleared(ctx: ?*anyopaque) void {
+        call(ctx, "text cleared", .{});
+    }
+
     fn callCwd(ctx: ?*anyopaque, path: []const u8) void {
         call(ctx, "cwd {s}", .{path});
     }
@@ -196,6 +200,7 @@ pub const Harness = struct {
             .on_bell = callBell,
             .on_pointer_shape = callPointer,
             .on_cwd = callCwd,
+            .on_text_cleared = callTextCleared,
             .on_set_profile = callProfile,
             .on_progress = callProgress,
             .on_decanm = callDecanm,

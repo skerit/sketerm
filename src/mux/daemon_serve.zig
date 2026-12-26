@@ -13,6 +13,7 @@ const wire = @import("wire.zig");
 const platform = @import("../util/platform.zig");
 const testdaemon = @import("testdaemon.zig");
 const daemon_peers = @import("daemon_peers.zig");
+const Screen = @import("../grid/screen.zig").Screen;
 const snapshot = @import("snapshot.zig");
 const dmod = @import("daemon.zig");
 const Daemon = dmod.Daemon;
@@ -375,6 +376,10 @@ pub fn handleFrame(self: *Daemon, cl: *Client, frame: wire.Frame) void {
         .reset_terminal => {
             if (cl.drivesTerminal()) if (cl.attached) |s| self.resetTerminal(s);
         },
+        .clear_text => if (cl.drivesTerminal() and frame.payload.len == 1) {
+            const what = std.enums.fromInt(Screen.ClearWhat, frame.payload[0]) orelse return;
+            if (cl.attached) |s| self.clearText(s, what);
+        },
         // NOT attach-scoped: the broker keeps the peer table; a worker
         // refuses these, naming why.
         .peer_register => daemon_peers.handleRegister(self, cl, frame.payload),
@@ -719,6 +724,8 @@ fn testViewOnlyEcho(cl: *Client) !?bool {
 
 /// A window's attachment.
 const WINDOW: @import("daemon_sessions.zig").AttachSpec = .{ .kind = .gui, .read_only = false, .want_control = false, .panel_only = false, .panel_rpc = 0, .identity_first = false };
+/// The same of one that only watches.
+const WATCHING: @import("daemon_sessions.zig").AttachSpec = .{ .kind = .gui, .read_only = true, .want_control = false, .view_only = true, .panel_only = false, .panel_rpc = 0, .identity_first = false };
 
 test "attach after a fast exit preserves negotiated identity and final screen ordering" {
     const t = std.testing;
@@ -821,11 +828,8 @@ test "reset_terminal resets the session for all who watch it and its program hea
     const s = try testdaemon.spawn(d, .{ .name = "mess", .argv = &.{"/bin/cat"}, .local = true, .rows = 24, .cols = 80 });
     const owner = try testdaemon.client(d, 1);
     const watcher = try testdaemon.client(d, 2);
-    var watching = WINDOW;
-    watching.read_only = true;
-    watching.view_only = true;
     d.attachClientToSession(owner, s, WINDOW, "test");
-    d.attachClientToSession(watcher, s, watching, "test");
+    d.attachClientToSession(watcher, s, WATCHING, "test");
 
     // What a program that died left on, and a title it never finished.
     var batch = d.ingestBegin(s);
@@ -865,6 +869,72 @@ test "reset_terminal resets the session for all who watch it and its program hea
     try testEchoes(s, "typed");
 }
 
+/// How often the test's key or its link is in what an attach would send.
+fn keysSent(screen: *const Screen) !usize {
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try snapshot.serialize(screen, &out, a);
+    const rune: [4]u8 = @bitCast(@as(u32, '\u{1F511}'));
+    return std.mem.count(u8, out.items, &rune) + std.mem.count(u8, out.items, "https://key");
+}
+
+test "clear_text takes text from the session, its log and all who watch, and its program hears nothing" {
+    const t = std.testing;
+    const Harness = @import("../parser/test_harness.zig").Harness;
+    const d = try testdaemon.bare(.worker);
+    defer d.deinit();
+    const s = try testdaemon.spawn(d, .{ .name = "key", .argv = &.{"/bin/cat"}, .local = true, .rows = 2, .cols = 20 });
+    const owner = try testdaemon.client(d, 1);
+    const watcher = try testdaemon.client(d, 2);
+    d.attachClientToSession(owner, s, WINDOW, "test");
+    d.attachClientToSession(watcher, s, WATCHING, "test");
+
+    // Left on the alternate screen, scrolled away with a link, and shown.
+    const text = "\x1b[?1049h\u{1F511}\x1b[?1049l\x1b]8;;https://key\x07\u{1F511}\x1b]8;;\x07\r\n\r\n\u{1F511}!";
+    for ([_]struct { Screen.ClearWhat, usize }{ .{ .scrollback, 1 }, .{ .all, 0 } }) |case| {
+        const what, const left = case;
+        var batch = d.ingestBegin(s);
+        dmod.ingestBytes(s, &batch, text);
+        d.ingestFinish(s, &batch, true);
+        const seq = s.seq;
+        const sent = try keysSent(s.screen);
+        try t.expect(sent >= 4);
+
+        // A watcher may not, and an unknown byte asks for nothing.
+        handleFrame(d, watcher, .{ .ftype = .clear_text, .payload = &.{@intFromEnum(what)} });
+        for ([_][]const u8{ "", "\x09" }) |bad| handleFrame(d, owner, .{ .ftype = .clear_text, .payload = bad });
+        try t.expectEqual(seq, s.seq);
+        try t.expectEqual(sent, try keysSent(s.screen));
+
+        for ([_]*Client{ owner, watcher }) |cl| cl.wbuf.clearRetainingCapacity();
+        handleFrame(d, owner, .{ .ftype = .clear_text, .payload = &.{@intFromEnum(what)} });
+        try t.expectEqual(left, try keysSent(s.screen));
+        try t.expectEqual(0, s.log.lines.items.len + s.log.cur.items.len);
+        for ([_]*Client{ owner, watcher }) |cl| {
+            const window = try Harness.open(20, 2);
+            defer window.close();
+            window.feed(text);
+            const p = (try wire.peelFrame(cl.wbuf.items)) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(seq + 1, try wire.applyEventFrame(p.frame.payload, seq, t.allocator, window.screen, Screen.apply));
+            try t.expectEqual(left, try keysSent(window.screen));
+        }
+    }
+
+    // `clear` typed at a prompt empties the log too; a server that clears
+    // its screen at every build keeps the log an assistant reads.
+    for ([_]bool{ true, false }) |app| {
+        s.app = app;
+        var batch = d.ingestBegin(s);
+        dmod.ingestBytes(s, &batch, "built\r\n\x1b[3J");
+        d.ingestFinish(s, &batch, true);
+        try t.expectEqual(@as(usize, if (app) 1 else 0), s.log.lines.items.len);
+    }
+    // It gives back what is typed now, and heard nothing before it.
+    handleFrame(d, owner, .{ .ftype = .input, .payload = "typed\n" });
+    try testEchoes(s, "typed");
+}
+
 test "a view-only client cannot type into, paste into or resize a terminal session" {
     const t = std.testing;
     const d = try testdaemon.bare(.worker);
@@ -872,7 +942,7 @@ test "a view-only client cannot type into, paste into or resize a terminal sessi
     const s = try testdaemon.spawn(d, .{ .name = "agent", .argv = &.{"/bin/cat"}, .local = true, .rows = 24, .cols = 80 });
 
     const watcher = try testdaemon.client(d, 1);
-    d.attachClientToSession(watcher, s, .{ .kind = .gui, .read_only = true, .want_control = false, .view_only = true, .panel_only = false, .panel_rpc = 0, .identity_first = false }, "test");
+    d.attachClientToSession(watcher, s, WATCHING, "test");
     try t.expect(watcher.view_only and watcher.read_only);
     try t.expectEqual(@as(?bool, true), try testViewOnlyEcho(watcher));
 

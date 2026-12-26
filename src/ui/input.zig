@@ -65,6 +65,8 @@ pub const Ctx = struct {
     /// A verb changed the selection host-side (no daemon event will
     /// announce it), so assistive technology must be told.
     selection_changed: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// Tell the person something about what they just asked for.
+    notice: ?*const fn (ctx: ?*anyopaque, text: []const u8) void = null,
     /// Optional shortcut sink for tab/split/etc actions. May be null
     /// for top-level shortcuts handled elsewhere.
     shortcut_sink: ?*const fn (ctx: ?*anyopaque, action: Action) void = null,
@@ -1109,12 +1111,9 @@ pub fn runAction(ctx: *Ctx, action: Action) c.gboolean {
             copySelection(ctx);
             return 1;
         },
-        .clear_and_scrollback => {
-            ctx.terminal.screen.clearAndScrollback();
-            return 1;
-        },
-        .clear_scrollback => {
-            ctx.terminal.screen.clearScrollbackOnly();
+        .clear_and_scrollback, .clear_scrollback => {
+            const short = ctx.terminal.clearText(if (action == .clear_scrollback) .scrollback else .all) orelse return 1;
+            if (ctx.notice) |f| f(ctx.pane_ctx, short.notice());
             return 1;
         },
         .scrollback_page_up => {

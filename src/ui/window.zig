@@ -1899,6 +1899,7 @@ pub const Window = struct {
             .on_title = termsinks_mod.onTermTitleChanged,
             .on_program = termsinks_mod.onTermProgramChanged,
             .on_geometry = termsinks_mod.onPaneGeometryChanged,
+            .on_notice = termsinks_mod.onPaneNotice,
             .on_session_renamed = termsinks_mod.onTermSessionRenamed,
         };
     }

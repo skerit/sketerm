@@ -1,4 +1,4 @@
-//! What RIS, DECSTR and DECRC leave of a screen, over every field of
+//! What RIS, DECSTR, DECRC and a clear leave of a screen, over every field of
 //! `Screen`: the lists below name what stays, everything else must be as on
 //! a new screen. A field nobody listed and `uses` never sets fails too, so a
 //! new one has to be reset, or listed here with the reason.
@@ -51,6 +51,14 @@ const decstr_keeps = [_]Fields{
 /// What DECRC brings back: one per field of `SavedCursor`, but `explicit`.
 const decrc_restores = [_]Fields{
     .{ "", "row col pending_wrap cur_style overstrike current_link_id origin_mode autowrap charset_g0 charset_g1 active_charset" },
+};
+
+/// What `clearText(.all)` takes; no mode and no setting goes with it.
+const clear_takes = [_]Fields{
+    .{ "text", "active scrollback scrollback_head clusters" },
+    .{ "where it went on", "row col pending_wrap last_print_cp" },
+    .{ "prompts and commands in it", "prompt_marks_len prompt_marks_head cmd_zones_len cmd_zones_head last_output_start_id last_output_end_id" },
+    .{ "images", "kitty_images retained_images retained_image_bytes virtual_placements ph_tiles ph_pending ph_last" },
 };
 
 /// Text over the screen's height with marked commands, and one of all that
@@ -183,6 +191,31 @@ test "RIS leaves a new screen but for its list, DECSTR but for its own" {
             std.debug.print("`uses` never sets `{s}`: use it, or list it with a reason\n", .{f.name});
             wrong += 1;
         }
+    }
+    try testing.expectEqual(0, wrong);
+}
+
+test "clearText takes the text of both screens and what belongs to it, nothing else" {
+    var wrong: usize = 0;
+    const new = try screenAfter("", "");
+    defer new.close();
+    for (uses, 0..) |use, i| {
+        const used = try screenAfter(use, "");
+        defer used.close();
+        const cleared = try screenAfter(use, "");
+        defer cleared.close();
+        cleared.screen.clearText(.all);
+        inline for (reflect.fields(Screen)) |f| {
+            if (comptime listed(&no_terminal_state, f.name)) continue;
+            // Compared below, tested with the links, and what is past a length.
+            if (comptime listed(&.{.{ "", "alt links last_print_key prompt_marks cmd_zones" }}, f.name)) continue;
+            const taken = comptime listed(&clear_takes, f.name);
+            if (!same(@field(cleared.screen, f.name), @field(if (taken) new.screen else used.screen, f.name))) {
+                std.debug.print("use {d}: a clear should have {s} `{s}`\n", .{ i, if (taken) "taken" else "kept", f.name });
+                wrong += 1;
+            }
+        }
+        if (cleared.screen.alt) |alt| try testing.expect(same(alt, new.screen.active));
     }
     try testing.expectEqual(0, wrong);
 }

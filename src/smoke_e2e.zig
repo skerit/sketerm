@@ -17484,6 +17484,66 @@ fn wsResetTerminal(allocator: std.mem.Allocator, _: *appdrive.App, _: u32, sock_
     return null;
 }
 
+/// Show the session `name` in one more tab and return its pane.
+fn wsAttach(allocator: std.mem.Allocator, sock_path: [:0]const u8, name: []const u8, read_only: bool) ?u32 {
+    const before = listedPaneIds(allocator, sock_path) orelse return null;
+    defer allocator.free(before);
+    var buf: [160]u8 = undefined;
+    const req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"attach-session\",\"data\":\"{s}\",\"read_only\":{}}}\n", .{ name, read_only }) catch return null;
+    const resp = roundtrip(allocator, sock_path, req) orelse return null;
+    defer allocator.free(resp);
+    if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return null;
+    return newPaneId(allocator, sock_path, before, 10_000 * PATIENCE);
+}
+
+/// Poll until `gone` left the pane's text and scrollback while `kept` is there.
+fn wsWaitText(allocator: std.mem.Allocator, sock_path: [:0]const u8, pane: u32, kept: []const []const u8, gone: []const []const u8) bool {
+    var waited: u32 = 0;
+    while (waited < patience.wait(8_000)) : (waited += 100) {
+        const settled = for (kept) |text| {
+            if (wsCountText(allocator, sock_path, pane, text, true) == 0) break false;
+        } else for (gone) |text| {
+            if (wsCountText(allocator, sock_path, pane, text, true) != 0) break false;
+        } else true;
+        if (settled) return true;
+        _ = c.usleep(100_000);
+    }
+    return false;
+}
+
+/// What Clear Scrollback and Clear Screen and Scrollback take away does not
+/// come back when the session is attached again, and who watches loses it too.
+fn wsClearText(allocator: std.mem.Allocator, app: *appdrive.App, _: u32, sock_path: [:0]const u8) ?[]const u8 {
+    const mux_cli = @import("ipc/mux_cli.zig");
+    const name = "e2e-clear";
+    const keep = listedPaneIds(allocator, sock_path) orelse return "clear: list";
+    defer allocator.free(keep);
+    // `cat -v` shows whatever a clear would send to the program.
+    const script = "echo ZWaway; i=0; while [ $i -lt 200 ]; do echo $i; i=$((i+1)); done; echo ZWshown; exec cat -v";
+    if (mux_cli.run(allocator, &.{ "spawn", name, "sh", "-c", script }) != 0) return "clear: could not spawn the session";
+    defer _ = mux_cli.run(allocator, &.{ "kill", name });
+    defer closeAddedPanes(allocator, sock_path, app, keep);
+    const watching = wsAttach(allocator, sock_path, name, true) orelse return "clear: could not watch the session";
+    var pane = wsAttach(allocator, sock_path, name, false) orelse return "clear: could not attach";
+    if (!wsWaitText(allocator, sock_path, pane, &.{ "ZWaway", "ZWshown" }, &.{})) return "clear: the session's text never showed";
+
+    for ([_]struct { action: []const u8, typed: []const u8, kept: []const []const u8, gone: []const []const u8 }{
+        .{ .action = "clear_scrollback", .typed = "ZWone", .kept = &.{ "ZWshown", "ZWone" }, .gone = &.{"ZWaway"} },
+        .{ .action = "clear_and_scrollback", .typed = "ZWtwo", .kept = &.{"ZWtwo"}, .gone = &.{ "ZWaway", "ZWshown", "ZWone", "^[" } },
+    }) |round| {
+        if (!wsAction(allocator, sock_path, round.action, pane)) return whyf("clear: {s} action", .{round.action});
+        var buf: [16]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "{s}\\n", .{round.typed}) catch return "clear: fmt";
+        if (!wsSendText(allocator, sock_path, pane, line)) return "clear: send-text";
+        if (!wsWaitText(allocator, sock_path, pane, round.kept, round.gone)) return whyf("clear: {s} left the text in its own pane", .{round.action});
+        if (!wsAction(allocator, sock_path, "mux_detach", pane)) return "clear: mux_detach action";
+        pane = wsAttach(allocator, sock_path, name, false) orelse return "clear: could not attach again";
+        if (!wsWaitText(allocator, sock_path, pane, round.kept, round.gone)) return whyf("clear: what {s} took away came back with the next attach", .{round.action});
+        if (!wsWaitText(allocator, sock_path, watching, round.kept, round.gone)) return whyf("clear: what {s} took away is still in the pane that watches", .{round.action});
+    }
+    return null;
+}
+
 fn wsBroadcast(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock_path: [:0]const u8) ?[]const u8 {
     const extra = wsSplit(allocator, sock_path, 1) orelse return "broadcast: split failed";
     defer _ = wsClosePane(allocator, sock_path, extra);
@@ -18034,6 +18094,7 @@ fn workspaceStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [
         .{ "copy/paste keybinds", wsCopyPasteKeybinds },
         .{ "zoom + close_pane chord", wsZoomAndClosePane },
         .{ "reset_terminal", wsResetTerminal },
+        .{ "clear scrollback and screen", wsClearText },
         .{ "broadcast typing", wsBroadcast },
         .{ "find bar", wsFindBar },
         .{ "cross-session search", wsCrossSearch },

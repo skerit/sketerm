@@ -675,14 +675,7 @@ pub fn fullReset(self: *Screen) void {
     if (self.preedit_text) |t| self.allocator.free(t);
     self.preedit_text = null;
     self.clearAllClusters();
-    self.ph_pending = null;
-    self.ph_last = null;
-    self.ph_tiles.clearRetainingCapacity();
-    self.virtual_placements.clearRetainingCapacity();
-    self.kitty_images.dropAll();
-    self.clearRetainedImages();
-    if (self.sink.on_image_delete_full) |f| f(self.sink.ctx, .{ .what = 'A' });
-    if (self.sink.on_image_animation) |f| f(self.sink.ctx);
+    self.dropImages();
     if (self.sink.on_pointer_shape) |f| f(self.sink.ctx, "");
     if (self.sink.on_progress) |f| f(self.sink.ctx, 0, 0);
     self.resetTabStops() catch |e| std.debug.print("sketerm: resetTabStops failed: {s}\n", .{@errorName(e)});
@@ -815,7 +808,7 @@ pub fn eraseDisplay(self: *Screen, mode: u32) void {
             self.viewport_epoch +%= 1;
         },
         // xterm ED 3 erases saved lines only, unlike ED 2.
-        3 => self.clearScrollbackOnly(),
+        3 => self.clearText(.scrollback),
         else => {},
     }
 }

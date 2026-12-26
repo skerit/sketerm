@@ -147,6 +147,18 @@ pub const LogRing = struct {
         return id;
     }
 
+    /// Forget every line and the one being written; a reader sees them as
+    /// dropped, and the ids go on.
+    pub fn clear(self: *LogRing) void {
+        for (self.lines.items) |l| self.allocator.free(l.bytes);
+        self.dropped += self.lines.items.len;
+        self.lines.clearRetainingCapacity();
+        self.total_bytes = 0;
+        self.cur.clearRetainingCapacity();
+        self.cur_truncated = false;
+        self.cur_cr = false;
+    }
+
     /// Flush a pending partial line (child exited mid-line).
     pub fn flush(self: *LogRing, t_ms: i64) void {
         if (self.cur.items.len > 0) self.commit(false, t_ms);
@@ -246,6 +258,23 @@ pub const LogRing = struct {
         return if (l.id == id) l else null;
     }
 };
+
+test "a cleared log counts its lines as dropped and goes on with new ids" {
+    var r = LogRing.init(std.testing.allocator);
+    defer r.deinit();
+    r.feedBytes("token");
+    r.feedControl('\n', 100);
+    r.feedBytes("half a tok");
+    r.feedControl('\r', 100);
+    r.clear();
+    r.feedBytes("next");
+    r.feedControl('\n', 200);
+    try std.testing.expectEqual(1, r.dropped);
+    try std.testing.expectEqual(1, r.lines.items.len);
+    try std.testing.expectEqual(4, r.total_bytes);
+    try std.testing.expectEqual(2, r.lines.items[0].id);
+    try std.testing.expectEqualStrings("next", r.lines.items[0].bytes);
+}
 
 test "lines get increasing ids and LF commits" {
     var r = LogRing.init(std.testing.allocator);

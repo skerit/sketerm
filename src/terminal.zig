@@ -133,6 +133,9 @@ pub const Terminal = struct {
     /// A snapshot replaced `screen`: whatever was worked out from its text
     /// or its rows is out of date.
     on_snapshot: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// Text was cleared (`Screen.clearText`), by a program or by a person:
+    /// what holds rows of it is to be found again.
+    on_text_cleared: ?*const fn (ctx: ?*anyopaque) void = null,
     /// Fired when the session died UNEXPECTEDLY (worker/daemon crash — the
     /// conn dropped without a clean .exit/.gone). The GUI shows a crashed-tab
     /// overlay (sad face + "Start new session"). Distinct from a clean exit,
@@ -359,6 +362,8 @@ pub const Terminal = struct {
         /// `resets` of the newest control_state: the session's process takes
         /// `reset_terminal`.
         daemon_resets: bool = false,
+        /// Its `clears`: it takes `clear_text`.
+        daemon_clears: bool = false,
         /// Preserve an acquired/requested controller lease across transport
         /// replacement; a replacement attach may need to evict the stale fd.
         force_control: bool = false,
@@ -1380,6 +1385,7 @@ pub const Terminal = struct {
             .on_set_profile = sinkSetProfile,
             .on_cmd_start = sinkCmdStart,
             .on_cmd_end = sinkCmdEnd,
+            .on_text_cleared = sinkTextCleared,
         };
     }
 
@@ -2647,6 +2653,7 @@ pub const Terminal = struct {
             viewers: u32 = 0,
             view_only: ?bool = null,
             resets: bool = false,
+            clears: bool = false,
         };
         const parsed = std.json.parseFromSlice(Msg, self.allocator, payload, .{
             .ignore_unknown_fields = true,
@@ -2660,6 +2667,7 @@ pub const Terminal = struct {
             remote.view_only = nextViewOnly(remote.view_only, parsed.value.read_only, parsed.value.view_only);
             remote.view_only_echo = parsed.value.view_only;
             remote.daemon_resets = parsed.value.resets;
+            remote.daemon_clears = parsed.value.clears;
             watch_changed = was_watching != remote.view_only;
             remote.read_only = parsed.value.read_only;
             remote.force_control = parsed.value.controller;
@@ -3108,6 +3116,42 @@ pub const Terminal = struct {
         r.conn.sendFrame(.reset_terminal, "") catch self.writeFailed("reset write failed");
     }
 
+    /// Why `clearText` reached this window's copy only, so that the text
+    /// comes back with the next snapshot.
+    pub const ClearedHere = enum {
+        older_daemon,
+        watching,
+        not_connected,
+
+        pub fn notice(self: ClearedHere) []const u8 {
+            return switch (self) {
+                .older_daemon => "Cleared here only: the session runs in an older sketerm-mux, so the text can come back.",
+                .watching => "Cleared here only: you are watching this session, so the text can come back.",
+                .not_connected => "Cleared here only: there is no connection to the session, so the text can come back.",
+            };
+        }
+    };
+
+    /// Take text away as `Screen.clearText` does: in the session's daemon,
+    /// for every window and every later attach. @return null when nothing
+    /// brings it back, else why only this window's copy was cleared.
+    pub fn clearText(self: *Terminal, what: Screen.ClearWhat) ?ClearedHere {
+        const why: ?ClearedHere = if (self.remote) |r| why: {
+            // Ended: this window has the only copy.
+            if (r.closed) break :why null;
+            if (r.view_only) break :why .watching;
+            if (!r.connected) break :why .not_connected;
+            if (!r.daemon_clears) break :why .older_daemon;
+            r.conn.sendFrame(.clear_text, &.{@intFromEnum(what)}) catch {
+                self.writeFailed("clear write failed");
+                break :why .not_connected;
+            };
+            return null;
+        } else null;
+        self.screen.clearText(what);
+        return why;
+    }
+
     /// Resize, routed to the mux daemon. The daemon answers with a fresh
     /// snapshot, so the pane skips a local screen.resize (the snapshot
     /// replaces the grid wholesale).
@@ -3280,6 +3324,11 @@ pub const Terminal = struct {
         self.screen.dirty = true;
     }
 
+    fn sinkTextCleared(ctx: ?*anyopaque) void {
+        const self: *Terminal = @ptrCast(@alignCast(ctx.?));
+        if (self.on_text_cleared) |f| f(self.user_ctx);
+    }
+
     fn sinkImage(ctx: ?*anyopaque, img: Screen.ImageEvent) void {
         const self: *Terminal = @ptrCast(@alignCast(ctx.?));
         if (self.on_image) |f| f(self.user_ctx, img);
@@ -3352,6 +3401,7 @@ pub const Terminal = struct {
         self.on_glyph_coverage = null;
         self.on_render_request = null;
         self.on_snapshot = null;
+        self.on_text_cleared = null;
         self.on_crashed = null;
         self.on_connection_state = null;
         self.on_activity = null;
@@ -4021,7 +4071,7 @@ test "panel request dispatch returns a correlated reply on the same connection" 
     try std.testing.expectEqualStrings("{\"ok\":true,\"panels\":[]}", envelope.json);
 }
 
-test "Reset Terminal asks the session's daemon, or resets this window where it cannot" {
+test "a reset and a clear ask the session's daemon, or do this window where they cannot" {
     const a = std.testing.allocator;
     var pair: [2]c_int = undefined;
     try std.testing.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
@@ -4049,12 +4099,13 @@ test "Reset Terminal asks the session's daemon, or resets this window where it c
     term.on_peers = null;
     term.user_ctx = null;
 
-    for ([_]struct { []const u8, bool }{
-        .{ "{\"controller\":true,\"viewers\":1}", false }, // an older daemon
-        .{ "{\"controller\":true,\"viewers\":1,\"resets\":true}", true },
-        .{ "{\"controller\":false,\"read_only\":true,\"view_only\":true,\"viewers\":2,\"resets\":true}", false }, // a watcher
+    for ([_]struct { []const u8, ?Terminal.ClearedHere }{
+        .{ "{\"controller\":true,\"viewers\":1}", .older_daemon },
+        .{ "{\"controller\":true,\"viewers\":1,\"resets\":true,\"clears\":true}", null },
+        .{ "{\"controller\":false,\"read_only\":true,\"view_only\":true,\"viewers\":2,\"resets\":true,\"clears\":true}", .watching },
     }) |case| {
-        const control_state, const asks = case;
+        const control_state, const here = case;
+        const asks = here == null;
         term.handleRemoteFrame(.{ .ftype = .control_state, .payload = control_state });
         h.screen.mouse_mode = 1003;
         h.screen.dirty = false;
@@ -4066,7 +4117,23 @@ test "Reset Terminal asks the session's daemon, or resets this window where it c
             const frame = try peer.recvExpectFor(&.{.reset_terminal}, 1_000);
             frame.deinit(a);
         } else try std.testing.expectError(error.Timeout, peer.recvExpectFor(&.{.reset_terminal}, 50));
+
+        h.feed("\x1b[H\x1b[2Jkey");
+        try std.testing.expectEqual(here, term.clearText(.all));
+        try h.expectScreen(if (asks) "key" else "");
+        if (asks) {
+            const frame = try peer.recvExpectFor(&.{.clear_text}, 1_000);
+            defer frame.deinit(a);
+            try std.testing.expectEqualSlices(u8, &.{@intFromEnum(Screen.ClearWhat.all)}, frame.payload);
+        }
     }
+    // Reconnecting brings the text back; a session that ended does not.
+    remote.view_only = false;
+    remote.daemon_clears = true;
+    remote.connected = false;
+    try std.testing.expectEqual(.not_connected, term.clearText(.scrollback));
+    remote.closed = true;
+    try std.testing.expectEqual(null, term.clearText(.scrollback));
 }
 
 test "a watcher withholds input and resize itself when the daemon does not enforce it" {

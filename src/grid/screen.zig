@@ -686,6 +686,9 @@ pub const Screen = struct {
         /// fires when a matching `C` opened a zone (a bare `D` after
         /// attach mid-command is dropped, like the zone itself).
         on_cmd_end: ?*const fn (ctx: ?*anyopaque, exit: i32) void = null,
+        /// `clearText` took text away: a copy kept elsewhere goes too, and
+        /// rows held elsewhere are to be found again.
+        on_text_cleared: ?*const fn (ctx: ?*anyopaque) void = null,
     };
 
     /// Desktop-notification request flowing out of the screen. All
@@ -1583,35 +1586,152 @@ pub const Screen = struct {
         return null;
     }
 
-    /// Clear the visible screen + the scrollback ring + send cursor
-    /// home. Used by Ctrl+Shift+K (GNOME convention).
-    pub fn clearAndScrollback(self: *Screen) void {
-        for (self.buf()) |*l| l.clear();
+    /// What `clearText` takes away; one byte of the `clear_text` frame.
+    pub const ClearWhat = enum(u8) {
+        /// All that scrolled away. What is on screen stays, and the cursor.
+        scrollback = 0,
+        /// The screen as well, with its pictures and what an open full
+        /// screen program covers. The cursor goes home.
+        all = 1,
+    };
+
+    /// Take text away for good with all that pointed into it: a password
+    /// must not come back with the next snapshot. `CSI 3 J` is `.scrollback`,
+    /// iTerm2's `OSC 1337 ; ClearScrollback` is `.all`.
+    pub fn clearText(self: *Screen, what: ClearWhat) void {
         for (self.scrollback.items) |*l| l.deinit(self.allocator);
         self.scrollback.clearRetainingCapacity();
         self.scrollback_head = 0;
-        self.clearAllClusters();
-        self.movePrintBase(null);
-        self.ph_last = null;
-        self.ph_tiles.clearRetainingCapacity();
-        self.row = 0;
-        self.col = 0;
         self.view_offset = 0;
-        self.pending_wrap = false;
+        // What a full screen program left behind is shown nowhere, but
+        // snapshots carry it.
+        if (self.alt) |alt| if (what == .all or !self.use_alt) for (alt) |*l| l.clear();
+        switch (what) {
+            .scrollback => {
+                self.selection.scrolled(0, self.rows - 1, 0);
+                if (self.ph_tiles.count() > 0) self.prunePlaceholderTiles();
+                self.dropImagesOfGoneLines();
+            },
+            .all => {
+                for (self.active) |*l| l.clear();
+                self.selection.clear();
+                self.clearAllClusters();
+                self.last_print_cp = 0;
+                self.movePrintBase(null);
+                self.dropImages();
+                self.row = 0;
+                self.col = 0;
+                self.pending_wrap = false;
+                self.viewport_epoch +%= 1;
+            },
+        }
+        if (self.copy_cursor) |*cc| cc.row = @max(cc.row, 0);
+        self.dropSearchMatches(what);
+        self.dropShellMarks(what);
+        if (self.links.count() > 0) links_mod.recycle(self);
         self.dirty = true;
+        if (self.sink.on_text_cleared) |f| f(self.sink.ctx);
     }
 
-    /// Wipe only the scrollback ring — visible screen + cursor stay
-    /// where they are. Useful when scrollback gets noisy but you
-    /// don't want to lose the current screen contents.
-    pub fn clearScrollbackOnly(self: *Screen) void {
-        for (self.scrollback.items) |*l| l.deinit(self.allocator);
-        self.scrollback.clearRetainingCapacity();
-        self.scrollback_head = 0;
-        // Snap view back to the live screen — the scrollback we were
-        // looking at is gone.
-        self.view_offset = 0;
-        self.dirty = true;
+    fn dropSearchMatches(self: *Screen, what: ClearWhat) void {
+        self.settleSearchRows();
+        const matches = self.search_highlights;
+        var gone: usize = if (what == .all) matches.len else 0;
+        while (gone < matches.len and matches[gone].row < 0) gone += 1;
+        self.search_highlights = matches[gone..];
+        self.search_active_idx = @max(self.search_active_idx - @as(i32, @intCast(gone)), -1);
+    }
+
+    /// Prompts and command outputs, for a screen that has no scrollback any
+    /// more: those of lines that are gone go too, and an output that began
+    /// there begins at the top now.
+    fn dropShellMarks(self: *Screen, what: ClearWhat) void {
+        const top = self.active[0].id;
+        if (self.pending_output_start_id != 0 and (what == .all or !hasLine(self.active, self.pending_output_start_id)))
+            self.pending_output_start_id = top;
+        if (what == .all) {
+            self.last_output_start_id = 0;
+            self.last_output_end_id = 0;
+            self.prompt_marks_len = 0;
+            self.prompt_marks_head = 0;
+            self.cmd_zones_len = 0;
+            self.cmd_zones_head = 0;
+            return;
+        }
+        if (self.outputLeft(self.last_output_start_id, self.last_output_end_id)) |start| {
+            self.last_output_start_id = start;
+        } else {
+            self.last_output_start_id = 0;
+            self.last_output_end_id = 0;
+        }
+        const marks = self.prompt_marks;
+        const oldest = self.prompt_marks_head + PROMPT_MARK_CAP - self.prompt_marks_len;
+        var n: u16 = 0;
+        for (0..self.prompt_marks_len) |i| {
+            const id = marks[(oldest + i) % PROMPT_MARK_CAP];
+            if (!hasLine(self.active, id)) continue;
+            self.prompt_marks[n] = id;
+            n += 1;
+        }
+        self.prompt_marks_len = n;
+        self.prompt_marks_head = n % PROMPT_MARK_CAP;
+
+        var zones: [CMD_ZONE_CAP]CmdZone = @splat(.{});
+        n = 0;
+        var newer = self.cmd_zones_len;
+        while (newer > 0) {
+            newer -= 1;
+            var zone = self.cmdZone(newer).?;
+            zone.start_id = self.outputLeft(zone.start_id, zone.end_id) orelse continue;
+            zones[n] = zone;
+            n += 1;
+        }
+        self.cmd_zones = zones;
+        self.cmd_zones_len = n;
+        self.cmd_zones_head = n % CMD_ZONE_CAP;
+    }
+
+    /// The first line an output of the lines [`start`, `end`) has left on
+    /// the main screen, or null when it has none.
+    fn outputLeft(self: *const Screen, start: u64, end: u64) ?u64 {
+        if (!hasLine(self.active, end)) return null;
+        if (hasLine(self.active, start)) return start;
+        const top = self.active[0].id;
+        return if (end == top) null else top;
+    }
+
+    fn hasLine(lines: []const Line, id: u64) bool {
+        for (lines) |*l| if (l.id == id) return id != 0;
+        return false;
+    }
+
+    /// Retained placements on lines that are gone, for a screen that has no
+    /// scrollback any more.
+    fn dropImagesOfGoneLines(self: *Screen) void {
+        var kept: usize = 0;
+        for (self.retained_images.items) |ri| {
+            const id = ri.ev.anchor_id;
+            if (id == 0 or hasLine(self.active, id) or hasLine(self.alt orelse &.{}, id)) {
+                self.retained_images.items[kept] = ri;
+                kept += 1;
+            } else {
+                self.retained_image_bytes -= ri.owned.len;
+                self.allocator.free(ri.owned);
+            }
+        }
+        self.retained_images.items.len = kept;
+    }
+
+    /// Every picture, shown or only sent, here and in the window.
+    pub fn dropImages(self: *Screen) void {
+        self.ph_pending = null;
+        self.ph_last = null;
+        self.ph_tiles.clearRetainingCapacity();
+        self.virtual_placements.clearRetainingCapacity();
+        self.kitty_images.dropAll();
+        self.clearRetainedImages();
+        if (self.sink.on_image_delete_full) |f| f(self.sink.ctx, .{ .what = 'A' });
+        if (self.sink.on_image_animation) |f| f(self.sink.ctx);
     }
 
     /// Resize the screen to new dimensions while preserving as much
@@ -3459,7 +3579,7 @@ pub const Screen = struct {
             return;
         }
         if (std.mem.eql(u8, key, "ClearScrollback")) {
-            self.clearAndScrollback();
+            self.clearText(.all);
             return;
         }
         if (std.mem.eql(u8, key, "SetMark")) {
@@ -6503,17 +6623,82 @@ test "tab_stops resize keeps existing on shrink, pads on grow" {
     try std.testing.expect(s.tab_stops.items[16]);
 }
 
-test "clearAndScrollback wipes screen + ring + cursor home" {
-    const h = try Harness.open(5, 2);
+test "CSI 3 J takes what scrolled away, and what pointed into it goes or moves" {
+    const h = try Harness.open(8, 3);
     defer h.close();
     const s = h.screen;
-    h.feed("hello\r\nworld\r\nx");
-    try std.testing.expect(s.scrollbackCount() > 0);
-    s.clearAndScrollback();
-    try std.testing.expectEqual(@as(u32, 0), s.scrollbackCount());
-    try std.testing.expectEqual(@as(u16, 0), s.row);
-    try std.testing.expectEqual(@as(u16, 0), s.col);
-    try std.testing.expectEqual(@as(u32, 0), s.cellAt(0, 0).rune);
+    s.retain_images = true;
+    const pixel = "\x1b_Ga=T,f=24,s=1,v=1,C=1;AAAA\x1b\\";
+    h.feed("\x1b[?1049hleft\x1b[?1049l" ++
+        "\x1b]133;A\x07$ a\r\n\x1b]133;C\x07" ++ pixel ++ "\x1b]8;;https://gone\x07a1\x1b]8;;\x07\r\n\x1b]133;D\x07" ++
+        "\x1b]133;A\x07$ b\r\n\x1b]133;C\x07b1\r\nb2\r\n" ++ pixel ++ "\x1b]8;;https://left\x07b3\x1b]8;;\x07\r\n\x1b]133;D;1\x07" ++
+        "\x1b]133;A\x07$ c");
+    try std.testing.expectEqual(4, s.scrollbackCount());
+    var matches = [_]Screen.SearchMatch{ .{ .row = -4, .col = 0, .len = 1 }, .{ .row = -1, .col = 0, .len = 1 }, .{ .row = 0, .col = 0, .len = 1 } };
+    s.setSearchHighlights(&matches);
+    s.search_active_idx = 2;
+    s.selection.start(-2, 3, .normal);
+    s.selection.extend(1, 2);
+    s.copy_cursor = .{ .row = -3, .col = 1 };
+    s.view_offset = 3;
+
+    h.feed("\x1b[3J");
+    try h.expectScreen("b2\nb3\n$ c");
+    try std.testing.expectEqual(3, s.col);
+    try std.testing.expectEqual(0, s.scrollbackCount());
+    try std.testing.expectEqual(0, s.alt.?[0].cells[0].rune);
+    try std.testing.expectEqual(0, s.view_offset);
+    try std.testing.expectEqual(@import("selection.zig").Selection.Rect{ .top_row = 0, .top_col = 0, .bot_row = 1, .bot_col = 2 }, s.selection.rect().?);
+    try std.testing.expectEqual(Screen.CopyCursor{ .row = 0, .col = 1 }, s.copy_cursor.?);
+    try std.testing.expectEqualSlices(Screen.SearchMatch, matches[2..], s.search_highlights);
+    try std.testing.expectEqual(0, s.search_active_idx);
+    try std.testing.expectEqual(1, s.retained_images.items.len);
+    try std.testing.expectEqual(1, s.links.count());
+    try std.testing.expectEqualStrings("https://left", s.linkUri(s.active[1].cells[0].linkId()).?);
+    // One prompt, and the output of `b` from its first line left.
+    try std.testing.expectEqual(1, s.prompt_marks_len);
+    try std.testing.expectEqual(2, s.rowForLineId(s.prompt_marks[0]));
+    try std.testing.expectEqual(1, s.cmd_zones_len);
+    try std.testing.expectEqual(CmdZoneRows{ .start_row = 0, .end_row = 2, .exit = 1 }, s.cmdZoneContainingDisplayRow(1).?);
+    try expectLastOutput(h, "b2\nb3");
+
+    // All of it but the last prompt was above.
+    s.selection.start(-2, 0, .normal);
+    s.selection.extend(-1, 2);
+    s.search_active_idx = 0;
+    h.feed("\r\n\r\n\x1b[3J");
+    try h.expectScreen("$ c");
+    try std.testing.expect(!s.selection.isActive());
+    try std.testing.expectEqual(0, s.search_highlights.len);
+    try std.testing.expectEqual(-1, s.search_active_idx);
+    try std.testing.expectEqual(1, s.prompt_marks_len);
+    try std.testing.expectEqual(0, s.cmd_zones_len);
+    try std.testing.expect(!s.lastCommandOutputAvailable());
+    try std.testing.expectEqual(0, s.retained_images.items.len);
+
+    // A picture on the alternate screen did not scroll away.
+    h.feed("\x1b[?1049h" ++ pixel ++ "\x1b[3J");
+    try std.testing.expectEqual(1, s.retained_images.items.len);
+}
+
+fn expectLastOutput(h: *Harness, want: []const u8) !void {
+    const got = try h.screen.extractLastCommandOutput(std.testing.allocator) orelse return error.NoOutput;
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, got, "\n"));
+}
+
+test "the output of a command that runs begins at the top when the text above is cleared" {
+    for ([_][3][]const u8{
+        .{ "one\r\ntwo\r\nthree\r\n", "\x1b[3J", "two\nthree\nfour" },
+        .{ "one\r\ntwo\r\nthree\r\n", "\x1b]1337;ClearScrollback\x07", "four" },
+        .{ "one\r\n", "\x1b]1337;ClearScrollback\x07", "four" },
+    }) |case| {
+        const printed, const clear, const output = case;
+        const h = try Harness.open(8, 3);
+        defer h.close();
+        for ([_][]const u8{ "$ run\r\n\x1b]133;C\x07", printed, clear, "four\r\n\x1b]133;D\x07" }) |bytes| h.feed(bytes);
+        try expectLastOutput(h, output);
+    }
 }
 
 test "what a sequence tells the window" {
@@ -6524,6 +6709,7 @@ test "what a sequence tells the window" {
         .{ "\x1b]22;hand2\x07", "pointer hand2" },
         .{ "\x1b]9;9;/home/user/project\x07", "cwd /home/user/project" },
         .{ "\x1b]1337;SetProfile=Solarized\x07", "profile Solarized" },
+        .{ "\x1b[3J", "text cleared" },
         .{ "\x1b[?2l", "decanm false" },
         // RIS: the pointer's shape and a progress bar go too.
         .{ "\x1bc", "pointer \nprogress 0 0%\ndecanm true" },
@@ -6928,26 +7114,6 @@ test "XTMODKEYS sets modify_other_keys level" {
     try std.testing.expectEqual(@as(u8, 1), s.modify_other_keys);
     h.feed("\x1b[>4;2m");
     try std.testing.expectEqual(@as(u8, 2), s.modify_other_keys);
-}
-
-test "clearScrollbackOnly wipes ring without disturbing visible screen" {
-    const h = try Harness.open(5, 2);
-    defer h.close();
-    const s = h.screen;
-
-    // Push enough content to populate scrollback + leave content
-    // visible: rows=2, so 4 lines of input → 2 in scrollback, 2 visible.
-    h.feed("aaa\n\rbbb\n\rccc\n\rddd");
-
-    try std.testing.expect(s.scrollbackCount() > 0);
-    s.clearScrollbackOnly();
-    try std.testing.expectEqual(@as(u32, 0), s.scrollbackCount());
-
-    // Visible content + cursor should be intact — extractScreen
-    // should still see "ccc" and "ddd".
-    const text = try s.extractScreen(std.testing.allocator);
-    defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("ccc\nddd\n", text);
 }
 
 test "OSC 11 sets default_bg, OSC 111 resets" {

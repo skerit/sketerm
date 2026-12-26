@@ -408,8 +408,8 @@ fn findMatches(self: *Window, pane: *Pane, query: []const u8) !void {
     screen.setSearchHighlights(self.search.matches.items);
 }
 
-/// The grid of `pane` was laid out anew, by a resize or a snapshot. What a
-/// mode holds in rows of the old layout is found again, or given up.
+/// The grid of `pane` was laid out anew, by a resize or a snapshot, or
+/// cleared. What a mode holds in its old rows is found again, or given up.
 pub fn relayout(self: *Window, pane: *Pane) void {
     // The labels are placed for the old rows, and a snapshot drops them.
     if (self.hints.pane == pane) exitHints(self);

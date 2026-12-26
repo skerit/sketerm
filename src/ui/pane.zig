@@ -86,9 +86,11 @@ pub const WindowSinks = struct {
     /// `{{ PROGRAM }}` title template.
     on_program: ?*const fn (ctx: ?*anyopaque, pane: *Pane, program: []const u8) void = null,
     /// The grid was laid out anew, by a resize that changed the column/row
-    /// COUNT or by a snapshot: a `{{ COLUMNS }}` / `{{ LINES }}` title and
+    /// COUNT or by a snapshot, or its text was cleared: a `{{ COLUMNS }}` / `{{ LINES }}` title and
     /// whatever holds rows of the old layout can follow.
     on_geometry: ?*const fn (ctx: ?*anyopaque, pane: *Pane) void = null,
+    /// A sentence for the person who used this pane (a toast).
+    on_notice: ?*const fn (ctx: ?*anyopaque, text: []const u8) void = null,
     /// OSC 1337 ; SetProfile, so Window can restyle this pane.
     on_set_profile: ?*const fn (ctx: ?*anyopaque, pane: *Pane, name: []const u8) void = null,
     /// The titlebar lease chip was clicked (Window opens the assistant
@@ -508,6 +510,7 @@ pub const Pane = struct {
         terminal.on_glyph_coverage = onGlyphCoverageEvent;
         terminal.on_render_request = onRenderRequest;
         terminal.on_snapshot = onGridGeometry;
+        terminal.on_text_cleared = onGridGeometry;
         terminal.on_crashed = onCrashEvent;
         terminal.on_connection_state = onConnectionStateEvent;
         terminal.on_activity = onActivityEvent;
@@ -535,6 +538,7 @@ pub const Pane = struct {
             ictx.panel_toggle = togglePanelFaceSink;
             ictx.link_verb = linkVerbSink;
             ictx.selection_changed = selectionChangedSink;
+            ictx.notice = noticeSink;
             ictx.context_menu = contextMenuAtCursorSink;
         }
 
@@ -1680,7 +1684,12 @@ fn onSurfaceBeforeRedraw(ctx: ?*anyopaque) void {
     };
 }
 
-/// The surface resized the grid, or a snapshot replaced it.
+fn noticeSink(ctx: ?*anyopaque, text: []const u8) void {
+    const self = cast.userData(Pane, ctx);
+    if (self.sinks.on_notice) |f| f(self.sinks.ctx, text);
+}
+
+/// The surface resized the grid, a snapshot replaced it or it was cleared.
 fn onGridGeometry(ctx: ?*anyopaque) void {
     const self = cast.userData(Pane, ctx);
     if (self.sinks.on_geometry) |f| f(self.sinks.ctx, self);

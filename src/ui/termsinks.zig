@@ -457,12 +457,18 @@ pub fn onTermProgramChanged(ctx: ?*anyopaque, pane: *Pane, _: []const u8) void {
     titleFactChanged(self, pane, .program);
 }
 
-/// Wired from `Pane.sinks.on_geometry`: the pane's grid was laid out anew.
+/// Wired from `Pane.sinks.on_geometry`: the pane's grid was laid out anew,
+/// or its text was cleared.
 pub fn onPaneGeometryChanged(ctx: ?*anyopaque, pane: *Pane) void {
     const self = cast.userData(Window, ctx);
     @import("modes.zig").relayout(self, pane);
     titleFactChanged(self, pane, .columns);
     titleFactChanged(self, pane, .lines);
+}
+
+/// Wired from `Pane.sinks.on_notice`.
+pub fn onPaneNotice(ctx: ?*anyopaque, text: []const u8) void {
+    showToast(cast.userData(Window, ctx), text);
 }
 
 pub fn setTabPageTitleFromUtf8(allocator: std.mem.Allocator, page: *c.AdwTabPage, title: []const u8) void {

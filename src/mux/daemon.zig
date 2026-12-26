@@ -412,6 +412,7 @@ pub const Session = struct {
             .ctx = @ptrCast(self),
             .on_write_pty = sinkWritePty,
             .on_decanm = sinkDecanm,
+            .on_text_cleared = sinkTextCleared,
         };
     }
 
@@ -429,6 +430,14 @@ pub const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx.?));
         self.parser.vt52_mode = !ansi;
         if (ansi) self.parser.vt52_y_state = 0;
+    }
+
+    /// Screen sink: the log holds the same text. An app's own clear leaves
+    /// it, because a dev server clears its screen at every build and an
+    /// assistant reads that log; a person's clears it (`Daemon.clearText`).
+    fn sinkTextCleared(ctx: ?*anyopaque) void {
+        const self: *Session = @ptrCast(@alignCast(ctx.?));
+        if (!self.app) self.log.clear();
     }
 
     /// Input from a client: keys, a paste, a mouse report.
@@ -5160,6 +5169,7 @@ pub const Daemon = struct {
                 .viewers = viewers,
                 .view_only = cl.view_only,
                 .resets = s.ptyPtr() != null,
+                .clears = true,
             });
         }
     }
@@ -7164,9 +7174,33 @@ pub const Daemon = struct {
     pub fn resetTerminal(self: *Daemon, s: *Session) void {
         if (s.ptyPtr() == null) return;
         s.parser.abort();
-        if (s.cast_recorder) |*rec| rec.output(nowMs(), "\x18\x1bc");
+        self.printEvent(s, "\x18\x1bc", .{ .esc_final = .{ .final = 'c' } });
+    }
+
+    /// Take text away for all who watch and for good, with the event a
+    /// program would print for it: every viewer knows those, older ones too.
+    pub fn clearText(self: *Daemon, s: *Session, what: Screen.ClearWhat) void {
+        switch (what) {
+            .scrollback => {
+                var erase: Event.Csi = .{ .final = 'J', .n_params = 1 };
+                erase.params[0] = 3;
+                self.printEvent(s, "\x1b[3J", .{ .csi = erase });
+            },
+            .all => {
+                const osc = "1337;ClearScrollback";
+                const bytes = self.allocator.dupe(u8, osc) catch return;
+                self.printEvent(s, "\x1b]" ++ osc ++ "\x07", .{ .osc = .{ .bytes = bytes } });
+            },
+        }
+        s.log.clear();
+    }
+
+    /// Apply and send `ev` as if the program had printed it; `bytes` is how
+    /// a recording writes it down.
+    fn printEvent(self: *Daemon, s: *Session, bytes: []const u8, ev: Event) void {
+        if (s.cast_recorder) |*rec| rec.output(nowMs(), bytes);
         var batch = self.ingestBegin(s);
-        EventCollector.emit(@ptrCast(&batch), .{ .esc_final = .{ .final = 'c' } });
+        EventCollector.emit(@ptrCast(&batch), ev);
         self.ingestFinish(s, &batch, true);
     }
 
