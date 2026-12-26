@@ -88,14 +88,14 @@ pub fn exportLine(allocator: std.mem.Allocator, shell: shellquote.Shell, paths: 
     return out.toOwnedSlice(allocator);
 }
 
-/// `"${EDITOR:-vi}" '<list>' && touch '<done>'`.
-pub fn editorLine(allocator: std.mem.Allocator, list: []const u8, done: []const u8) ![]u8 {
+/// `"${EDITOR:-vi}" '<list>' && touch '<done>'`, through sh where `shell` has no `${:-}`.
+pub fn editorLine(allocator: std.mem.Allocator, shell: shellquote.Shell, list: []const u8, done: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, KILL_LINE ++ "\"${EDITOR:-vi}\" ");
-    try shellquote.appendAlwaysQuoted(&out, allocator, list);
-    try out.appendSlice(allocator, " && touch ");
-    try shellquote.appendAlwaysQuoted(&out, allocator, done);
+    try out.appendSlice(allocator, if (shell == .posix) KILL_LINE ++ "\"${EDITOR:-vi}\" " else KILL_LINE ++ "sh -c '\"${EDITOR:-vi}\" \"$1\" && touch \"$2\"' sh ");
+    try shell.appendWord(&out, allocator, list);
+    try out.appendSlice(allocator, if (shell == .posix) " && touch " else " ");
+    try shell.appendWord(&out, allocator, done);
     try out.append(allocator, '\n');
     return out.toOwnedSlice(allocator);
 }
@@ -135,9 +135,34 @@ test "typed lines clear the prompt and quote every path" {
         defer a.free(ex);
         try tst.expectEqualStrings(want, ex);
     }
-    const ed = try editorLine(a, "/t/l.txt", "/t/l.done");
+    const ed = try editorLine(a, .posix, "/t/l.txt", "/t/l.done");
     defer a.free(ed);
     try tst.expectEqualStrings("\x15\"${EDITOR:-vi}\" '/t/l.txt' && touch '/t/l.done'\n", ed);
+}
+
+test "the editor of a batch rename runs in every shell here, and says when it is done" {
+    const a = tst.allocator;
+    const td = @import("../util/pathz.zig").TempDir.make("edline") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [2][256]u8 = undefined;
+    const list = try std.fmt.bufPrintSentinel(&buf[0], "{s}/it's.txt", .{td.path()}, 0);
+    const done = try std.fmt.bufPrintSentinel(&buf[1], "{s}/done", .{td.path()}, 0);
+    for ([_][]const u8{ "sh", "bash", "zsh", "fish", "tcsh" }) |name| {
+        const line = try editorLine(a, .of(name), list, done);
+        defer a.free(line);
+        var run: std.ArrayList(u8) = .empty;
+        defer run.deinit(a);
+        // A home of its own: the user's settings may name another editor.
+        try run.print(a, "command -v {s} >/dev/null || exit 9; HOME='{s}' XDG_CONFIG_HOME='{s}' EDITOR=touch exec {s} -c ", .{ name, td.path(), td.path(), name });
+        try shellquote.appendAlwaysQuoted(&run, a, line[1..]);
+        try run.append(a, 0);
+        const status = c.system(run.items[0 .. run.items.len - 1 :0].ptr);
+        if ((status >> 8) & 0xff == 9) continue; // that shell is not here
+        errdefer std.debug.print("{s} on: {s}\n", .{ name, line[1..] });
+        try tst.expectEqual(0, status);
+        try tst.expectEqual(0, c.unlink(list.ptr));
+        try tst.expectEqual(0, c.unlink(done.ptr));
+    }
 }
 
 test "a name that is no text reaches the program as the bytes it has" {

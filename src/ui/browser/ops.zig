@@ -1497,7 +1497,7 @@ pub fn onMenuEditorRename(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void 
 
     // Run $EDITOR in the pane's shell; touching the done file
     // fires the monitor.
-    const line = shellverb.editorLine(self.allocator, tmp, done) catch return menuDone(ctx);
+    const line = shellverb.editorLine(self.allocator, .of(program(self)), tmp, done) catch return menuDone(ctx);
     defer self.allocator.free(line);
     if (typeIntoShell(self, tab, line))
         self.setStatus("edit the names, save, and quit the editor to apply");
