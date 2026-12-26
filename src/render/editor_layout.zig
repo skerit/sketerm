@@ -1591,40 +1591,54 @@ pub const Layout = struct {
 
 const testing = std.testing;
 
+/// A document with one font and one layout. The test is skipped where the
+/// machine has no font at all.
 const TestRig = struct {
     atlas: *Atlas,
     book: FontBook,
     layout: Layout,
+    doc: Document,
 
-    fn open(alloc: std.mem.Allocator) ?*TestRig {
-        const path = atlas_mod.resolveFamilyPath(alloc, "DejaVu Sans") orelse
-            atlas_mod.resolveFamilyPath(alloc, "Sans") orelse return null;
-        defer alloc.free(path);
-        const atlas = Atlas.init(alloc, path.ptr, 16) catch return null;
-        const rig = alloc.create(TestRig) catch {
-            atlas.deinit();
-            return null;
-        };
-        rig.* = .{ .atlas = atlas, .book = FontBook.init(atlas), .layout = undefined };
-        rig.layout = Layout.init(alloc, &rig.book);
+    fn open(text: []const u8) !*TestRig {
+        const path = atlas_mod.resolveFamilyPath(testing.allocator, "DejaVu Sans") orelse
+            atlas_mod.resolveFamilyPath(testing.allocator, "Sans") orelse return error.SkipZigTest;
+        defer testing.allocator.free(path);
+        const rig = try testing.allocator.create(TestRig);
+        errdefer testing.allocator.destroy(rig);
+        rig.atlas = Atlas.init(testing.allocator, path.ptr, 16) catch return error.SkipZigTest;
+        errdefer rig.atlas.deinit();
+        rig.doc = try .initFromBytes(testing.allocator, text);
+        rig.book = .init(rig.atlas);
+        rig.layout = .init(testing.allocator, &rig.book);
         return rig;
     }
 
-    fn close(self: *TestRig, alloc: std.mem.Allocator) void {
+    fn close(self: *TestRig) void {
         self.layout.deinit();
+        self.doc.deinit();
         self.atlas.deinit();
-        alloc.destroy(self);
+        testing.allocator.destroy(self);
+    }
+
+    fn line(self: *TestRig, n: usize) !*const LaidLine {
+        return self.layout.line(&self.doc, n);
+    }
+
+    /// Room for `text` and nothing more is where lines wrap from now on.
+    fn wrapAt(self: *TestRig, text: []const u8) !void {
+        var probe = try Document.initFromBytes(testing.allocator, text);
+        defer probe.deinit();
+        self.layout.wrap_width = null;
+        self.layout.invalidateAll();
+        self.layout.wrap_width = (try self.layout.line(&probe, 0)).width + 1.0;
+        self.layout.invalidateAll();
     }
 };
 
 test "layout: tab advances to the next tab stop" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "a\tb\tc");
-    defer doc.deinit();
-    const ll = try rig.layout.line(&doc, 0);
+    const rig = try TestRig.open("a\tb\tc");
+    defer rig.close();
+    const ll = try rig.line(0);
 
     const space_g = try rig.atlas.lookupOrLoad(' ', false, false);
     const tab_px = space_g.advance * 4.0;
@@ -1644,13 +1658,9 @@ test "layout: tab advances to the next tab stop" {
 }
 
 test "layout: ASCII cluster map is monotone in bytes and x" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "The quick brown fox");
-    defer doc.deinit();
-    const ll = try rig.layout.line(&doc, 0);
+    const rig = try TestRig.open("The quick brown fox");
+    defer rig.close();
+    const ll = try rig.line(0);
     try testing.expect(ll.parts[0].clusters.len > 10);
     var prev_byte: u32 = 0;
     var prev_x: f32 = -1;
@@ -1672,14 +1682,10 @@ test "layout: ASCII cluster map is monotone in bytes and x" {
 }
 
 test "layout: grapheme merge keeps carets out of combining clusters" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
+    const rig = try TestRig.open("e\u{301}x");
+    defer rig.close();
     // e + COMBINING ACUTE + x: byte 1 is inside a grapheme.
-    var doc = try Document.initFromBytes(a, "e\u{301}x");
-    defer doc.deinit();
-    const ll = try rig.layout.line(&doc, 0);
+    const ll = try rig.line(0);
     for (ll.parts[0].clusters) |cl| {
         try testing.expect(unicode.isGraphemeBoundary(ll.text, cl.byte_start));
     }
@@ -1694,39 +1700,32 @@ test "layout: grapheme merge keeps carets out of combining clusters" {
 
 test "layout: cache invalidates on revision bump" {
     const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "hello");
-    defer doc.deinit();
-    const ll1 = try rig.layout.line(&doc, 0);
+    const rig = try TestRig.open("hello");
+    defer rig.close();
+    const ll1 = try rig.line(0);
     const n1 = ll1.parts[0].clusters.len;
     const w1 = ll1.width;
     // Cached: identical pointer while the revision holds.
-    try testing.expectEqual(@intFromPtr(ll1), @intFromPtr(try rig.layout.line(&doc, 0)));
+    try testing.expectEqual(@intFromPtr(ll1), @intFromPtr(try rig.line(0)));
 
     const tr = @import("../editor/transaction.zig");
-    var tx = tr.Transaction.init(doc.revision);
+    var tx = tr.Transaction.init(rig.doc.revision);
     defer tx.deinit(a);
     try tx.addInsert(a, 5, " world");
-    _ = try doc.applyTransaction(&tx);
+    _ = try rig.doc.applyTransaction(&tx);
 
-    const ll2 = try rig.layout.line(&doc, 0);
+    const ll2 = try rig.line(0);
     try testing.expectEqualStrings("hello world", ll2.text);
     try testing.expect(ll2.parts[0].clusters.len > n1);
     try testing.expect(ll2.width > w1);
-    try testing.expectEqual(doc.revision, ll2.revision);
+    try testing.expectEqual(rig.doc.revision, ll2.revision);
 }
 
 test "layout: wrap segmentation covers the line and fits the width" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "abcdefghijklmnopqrstuvwxyz0123456789");
-    defer doc.deinit();
+    const rig = try TestRig.open("abcdefghijklmnopqrstuvwxyz0123456789");
+    defer rig.close();
     rig.layout.wrap_width = 80;
-    const ll = try rig.layout.line(&doc, 0);
+    const ll = try rig.line(0);
     try testing.expect(ll.rows.len >= 2);
     // Rows tile the unwrapped x space and (except single-cluster rows)
     // fit the wrap width.
@@ -1759,17 +1758,14 @@ fn firstClusterOfRow(ll: *const LaidLine, row: u32) ?Cluster {
 }
 
 test "layout: wrapped rows start under the line's own text" {
-    const alloc = testing.allocator;
-    var rig = TestRig.open(alloc) orelse return error.SkipZigTest;
-    defer rig.close(alloc);
-    var doc = try Document.initFromBytes(alloc, "    - one two three four five six seven\n                    deep\n");
-    defer doc.deinit();
-    const ll0 = try rig.layout.line(&doc, 0);
+    const rig = try TestRig.open("    - one two three four five six seven\n                    deep\n");
+    defer rig.close();
+    const ll0 = try rig.line(0);
     const indent = ll0.parts[0].clusters[4].x0;
     const total = ll0.width;
     rig.layout.wrap_width = total / 2;
     rig.layout.invalidateAll();
-    const ll = try rig.layout.line(&doc, 0);
+    const ll = try rig.line(0);
     try testing.expect(ll.rows.len > 1);
     for (0..ll.rows.len) |row| {
         const span = Layout.rowSpan(ll, @intCast(row));
@@ -1783,26 +1779,17 @@ test "layout: wrapped rows start under the line's own text" {
         try testing.expect(ll.rows[row].x1 - ll.rows[row].x0 <= total / 2 + ll.parts[0].clusters[0].x1);
     }
     // White space that fills the width moves nothing in.
-    rig.layout.wrap_width = (try rig.layout.line(&doc, 1)).parts[0].clusters[20].x0 * 1.1;
+    rig.layout.wrap_width = (try rig.line(1)).parts[0].clusters[20].x0 * 1.1;
     rig.layout.invalidateAll();
-    const deep = try rig.layout.line(&doc, 1);
+    const deep = try rig.line(1);
     if (deep.rows.len > 1) try testing.expectApproxEqAbs(@as(f32, 0), Layout.caretPos(deep, Layout.rowSpan(deep, 1).start).x, 0.01);
 }
 
 test "layout: word wrap breaks after spaces, not mid-word" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var probe = try Document.initFromBytes(a, "alpha beta");
-    defer probe.deinit();
-    const w2 = (try rig.layout.line(&probe, 0)).width;
-
-    var doc = try Document.initFromBytes(a, "alpha beta gamma delta epsilon zeta");
-    defer doc.deinit();
-    rig.layout.wrap_width = w2 + 1.0; // two words per row
-    rig.layout.invalidateAll();
-    const ll = try rig.layout.line(&doc, 0);
+    const rig = try TestRig.open("alpha beta gamma delta epsilon zeta");
+    defer rig.close();
+    try rig.wrapAt("alpha beta");
+    const ll = try rig.line(0);
     try testing.expect(ll.rows.len >= 2);
     // Every continuation row starts right after a space — a permitted
     // break — never inside a word.
@@ -1816,20 +1803,11 @@ test "layout: word wrap breaks after spaces, not mid-word" {
 }
 
 test "layout: anywhere-wrap mode restores the cluster-boundary break" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var probe = try Document.initFromBytes(a, "alpha beta");
-    defer probe.deinit();
-    const w2 = (try rig.layout.line(&probe, 0)).width;
-
-    var doc = try Document.initFromBytes(a, "alpha beta gamma delta epsilon zeta");
-    defer doc.deinit();
-    rig.layout.wrap_width = w2 + 1.0;
+    const rig = try TestRig.open("alpha beta gamma delta epsilon zeta");
+    defer rig.close();
     rig.layout.wrap_words = false;
-    rig.layout.invalidateAll();
-    const ll = try rig.layout.line(&doc, 0);
+    try rig.wrapAt("alpha beta");
+    const ll = try rig.line(0);
     try testing.expect(ll.rows.len >= 2);
     // Anywhere-wrap fills every row to the width: no non-space cluster
     // may overflow, and at least one continuation row starts mid-word.
@@ -1844,18 +1822,10 @@ test "layout: anywhere-wrap mode restores the cluster-boundary break" {
 
 test "layout: trailing spaces hang past the wrap column" {
     const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var bare = try Document.initFromBytes(a, "abcd");
-    defer bare.deinit();
-    const w_bare = (try rig.layout.line(&bare, 0)).width;
-
-    rig.layout.wrap_width = w_bare + 2.0;
-    rig.layout.invalidateAll();
-    var doc = try Document.initFromBytes(a, "abcd        ");
-    defer doc.deinit();
-    const ll = try rig.layout.line(&doc, 0);
+    const rig = try TestRig.open("abcd        ");
+    defer rig.close();
+    try rig.wrapAt("abcd");
+    const ll = try rig.line(0);
     // The spaces extend far past the wrap width yet force no wrap.
     try testing.expectEqual(@as(usize, 1), ll.rows.len);
     try testing.expect(ll.parts[0].clusters[ll.parts[0].clusters.len - 1].x1 > rig.layout.wrap_width.?);
@@ -1871,33 +1841,21 @@ test "layout: trailing spaces hang past the wrap column" {
 }
 
 test "layout: a break is taken after a hyphen" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "aaaaaa-bbbbbb");
-    defer doc.deinit();
+    const rig = try TestRig.open("aaaaaa-bbbbbb");
+    defer rig.close();
     // Wide enough for "aaaaaa-" but not the whole token.
-    var probe = try Document.initFromBytes(a, "aaaaaa-b");
-    defer probe.deinit();
-    const w_probe = (try rig.layout.line(&probe, 0)).width;
-    rig.layout.wrap_width = w_probe;
-    rig.layout.invalidateAll();
-    const ll = try rig.layout.line(&doc, 0);
+    try rig.wrapAt("aaaaaa-b");
+    const ll = try rig.line(0);
     try testing.expectEqual(@as(usize, 2), ll.rows.len);
     // The second row starts at the 'b' after the hyphen, not mid-run.
     try testing.expectEqual(@as(u32, 7), firstClusterOfRow(ll, 1).?.byte_start);
 }
 
 test "layout: an unbreakable token falls back to a cluster break" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "ab supercalifragilisticexpialidocious");
-    defer doc.deinit();
+    const rig = try TestRig.open("ab supercalifragilisticexpialidocious");
+    defer rig.close();
     rig.layout.wrap_width = 70;
-    const ll = try rig.layout.line(&doc, 0);
+    const ll = try rig.line(0);
     try testing.expect(ll.rows.len >= 3);
     // Row 1 starts at the word (the permitted break)…
     try testing.expectEqual(@as(u32, 3), firstClusterOfRow(ll, 1).?.byte_start);
@@ -1913,20 +1871,16 @@ test "layout: an unbreakable token falls back to a cluster break" {
 }
 
 test "layout: CJK wraps between ideographs and fills the width" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
+    const rig = try TestRig.open("\u{65E5}\u{672C}\u{8A9E}\u{306E}\u{6587}\u{7AE0}\u{65E5}\u{672C}\u{8A9E}\u{306E}\u{6587}\u{7AE0}");
+    defer rig.close();
     // 12 ideographs, no spaces anywhere.
-    var doc = try Document.initFromBytes(a, "\u{65E5}\u{672C}\u{8A9E}\u{306E}\u{6587}\u{7AE0}\u{65E5}\u{672C}\u{8A9E}\u{306E}\u{6587}\u{7AE0}");
-    defer doc.deinit();
-    const one = try rig.layout.line(&doc, 0);
+    const one = try rig.line(0);
     const cjk_w = one.parts[0].clusters[0].x1 - one.parts[0].clusters[0].x0;
     if (cjk_w <= 0.5) return error.SkipZigTest; // no CJK-capable font
     // Room for 4 characters per row.
     rig.layout.wrap_width = cjk_w * 4.0 + 1.0;
     rig.layout.invalidateAll();
-    const ll = try rig.layout.line(&doc, 0);
+    const ll = try rig.line(0);
     // Neither one character per row nor a line that never wraps: the
     // scriptless text still fills each row.
     try testing.expectEqual(@as(usize, 3), ll.rows.len);
@@ -1940,14 +1894,10 @@ test "layout: CJK wraps between ideographs and fills the width" {
 }
 
 test "layout: an inlay hint moves the wrap break" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "alpha beta gamma delta");
-    defer doc.deinit();
+    const rig = try TestRig.open("alpha beta gamma delta");
+    defer rig.close();
     rig.layout.wrap_width = 110;
-    const plain = try rig.layout.line(&doc, 0);
+    const plain = try rig.line(0);
     const plain_rows = plain.rows.len;
     // `line` hands out its cache entry, which the hinted relayout below
     // frees: keep what the assertions need before that.
@@ -1963,7 +1913,7 @@ test "layout: an inlay hint moves the wrap break" {
         rig.layout.hints = &.{};
         rig.layout.hints_gen = 0;
     }
-    const hinted = try rig.layout.line(&doc, 0);
+    const hinted = try rig.line(0);
     try testing.expect(hinted.rows.len >= plain_rows);
     const hinted_break = firstClusterOfRow(hinted, 1).?.byte_start;
     try testing.expect(hinted.rows.len > plain_rows or hinted_break < plain_break);
@@ -1975,28 +1925,25 @@ test "layout: an inlay hint moves the wrap break" {
 
 test "layout: highlighted glyphs carry kinds and re-lay out on parse" {
     const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
     const src = "const x = 42;\n";
-    var doc = try Document.initFromBytes(a, src);
-    defer doc.deinit();
+    const rig = try TestRig.open(src);
+    defer rig.close();
     var hl = try syntax.Highlighter.init(a, .zig);
     defer hl.deinit();
 
     // Attached but NOT yet parsed: the line lays out unhighlighted
     // rather than being blocked or mispainted.
     rig.layout.hl = &hl;
-    const plain = try rig.layout.line(&doc, 0);
+    const plain = try rig.line(0);
     try testing.expectEqual(@as(u64, 0), plain.hl_gen);
     for (plain.parts[0].glyphs) |g| try testing.expectEqual(@as(u8, 0), g.kind);
 
     // The parse lands at the SAME revision — only its generation can say
     // that the cached line has to be looked at again.
-    try hl.parse(&doc);
-    const lit = try rig.layout.line(&doc, 0);
+    try hl.parse(&rig.doc);
+    const lit = try rig.line(0);
     try testing.expect(lit.hl_gen != 0);
-    try testing.expectEqual(doc.revision, lit.revision);
+    try testing.expectEqual(rig.doc.revision, lit.revision);
 
     var kw: usize = 0;
     var num: usize = 0;
@@ -2011,9 +1958,8 @@ test "layout: highlighted glyphs carry kinds and re-lay out on parse" {
 
 test "layout: theme faces become itemization style spans" {
     const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
+    const rig = try TestRig.open("");
+    defer rig.close();
     // `const` is bold in the theme, the identifier after it is not, so
     // the piece must split into at least two shaping runs.
     const kinds = @as([5]u8, @splat(@intFromEnum(syntax.Kind.keyword))) ++
@@ -2037,12 +1983,9 @@ test "layout: theme faces become itemization style spans" {
 
 test "layout: an inlay hint shifts glyphs but adds no cluster" {
     const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "let x = 1;");
-    defer doc.deinit();
-    const plain = try rig.layout.line(&doc, 0);
+    const rig = try TestRig.open("let x = 1;");
+    defer rig.close();
+    const plain = try rig.line(0);
     const n_clusters = plain.parts[0].clusters.len;
     const x_after = Layout.caretPos(plain, 8).x;
     const plain_width = plain.width;
@@ -2055,7 +1998,7 @@ test "layout: an inlay hint shifts glyphs but adds no cluster" {
     const hints = [_]InlayHint{.{ .offset = 5, .text = ": i32" }};
     rig.layout.hints = &hints;
     rig.layout.hints_gen = 1;
-    const hinted = try rig.layout.line(&doc, 0);
+    const hinted = try rig.line(0);
 
     // The document's byte space is untouched: same clusters, same
     // byte ranges, so hit testing and caret movement cannot move.
@@ -2084,21 +2027,17 @@ test "layout: an inlay hint shifts glyphs but adds no cluster" {
     // Dropping the hints restores the original layout exactly.
     rig.layout.hints = &.{};
     rig.layout.hints_gen = 0;
-    const back = try rig.layout.line(&doc, 0);
+    const back = try rig.line(0);
     try testing.expectApproxEqAbs(plain_width, back.width, 0.01);
 }
 
 test "layout: a hint at the line end lays out on an empty line too" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "\nsecond");
-    defer doc.deinit();
+    const rig = try TestRig.open("\nsecond");
+    defer rig.close();
     const hints = [_]InlayHint{.{ .offset = 0, .text = "//" }};
     rig.layout.hints = &hints;
     rig.layout.hints_gen = 3;
-    const ll = try rig.layout.line(&doc, 0);
+    const ll = try rig.line(0);
     try testing.expectEqual(@as(usize, 0), ll.parts[0].clusters.len);
     try testing.expectEqual(@as(usize, 1), ll.rows.len);
     try testing.expect(ll.parts[0].glyphs.len > 0);
@@ -2111,22 +2050,19 @@ test "layout: a hint at the line end lays out on an empty line too" {
 
 test "layout: semantic tokens override tree-sitter but only where they land" {
     const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
     const src = "const x = 42;\n";
-    var doc = try Document.initFromBytes(a, src);
-    defer doc.deinit();
+    const rig = try TestRig.open(src);
+    defer rig.close();
     var hl = try syntax.Highlighter.init(a, .zig);
     defer hl.deinit();
     rig.layout.hl = &hl;
-    try hl.parse(&doc);
+    try hl.parse(&rig.doc);
 
     // Claim bytes 6..7 (`x`) as a `type`; leave `const` alone.
     const spans = [_]SemSpan{.{ .start = 6, .end = 7, .kind = @intFromEnum(syntax.Kind.type) }};
     rig.layout.sem = &spans;
     rig.layout.sem_gen = 5;
-    const ll = try rig.layout.line(&doc, 0);
+    const ll = try rig.line(0);
     try testing.expectEqual(@as(u64, 5), ll.sem_gen);
     var saw_type = false;
     var saw_keyword = false;
@@ -2144,16 +2080,12 @@ test "layout: semantic tokens override tree-sitter but only where they land" {
 }
 
 test "layout: semantic tokens colour a document with no highlighter at all" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "alpha beta\n");
-    defer doc.deinit();
+    const rig = try TestRig.open("alpha beta\n");
+    defer rig.close();
     const spans = [_]SemSpan{.{ .start = 0, .end = 5, .kind = @intFromEnum(syntax.Kind.function) }};
     rig.layout.sem = &spans;
     rig.layout.sem_gen = 2;
-    const ll = try rig.layout.line(&doc, 0);
+    const ll = try rig.line(0);
     try testing.expectEqual(@as(u64, 0), ll.hl_gen);
     var lit: usize = 0;
     for (ll.parts[0].glyphs) |g| {
@@ -2168,13 +2100,9 @@ test "layout: semantic tokens colour a document with no highlighter at all" {
 }
 
 test "layout: empty line yields one empty row and caret at 0" {
-    const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "\nx");
-    defer doc.deinit();
-    const ll = try rig.layout.line(&doc, 0);
+    const rig = try TestRig.open("\nx");
+    defer rig.close();
+    const ll = try rig.line(0);
     try testing.expectEqual(@as(usize, 0), ll.parts[0].clusters.len);
     try testing.expectEqual(@as(usize, 1), ll.rows.len);
     const cp = Layout.caretPos(ll, 0);
@@ -2184,41 +2112,38 @@ test "layout: empty line yields one empty row and caret at 0" {
 
 test "layout: an edit lays out the lines it changed and keeps the rest" {
     const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-
-    var doc = try Document.initFromBytes(a, "# one\n\n**two** words\nthree\nfour\n");
-    defer doc.deinit();
+    const rig = try TestRig.open("# one\n\n**two** words\nthree\nfour\n");
+    defer rig.close();
     var hl = try syntax.Highlighter.init(a, .markdown);
     defer hl.deinit();
-    hl.attach(&doc);
-    try hl.parse(&doc);
+    hl.attach(&rig.doc);
+    try hl.parse(&rig.doc);
     rig.layout.hl = &hl;
-    for (0..5) |i| _ = try rig.layout.line(&doc, i);
+    for (0..5) |i| _ = try rig.line(i);
     try testing.expectEqual(@as(usize, 5), rig.layout.built);
 
     // A letter in "three": one line is shaped, the ones below it only get
     // their new place.
-    const at = doc.rope.lineToOffset(3);
-    try editAt(&doc, at, 0, "x");
-    try hl.parse(&doc);
-    for (0..5) |i| _ = try rig.layout.line(&doc, i);
+    const at = rig.doc.rope.lineToOffset(3);
+    try editAt(&rig.doc, at, 0, "x");
+    try hl.parse(&rig.doc);
+    for (0..5) |i| _ = try rig.line(i);
     try testing.expectEqual(@as(usize, 6), rig.layout.built);
-    try testing.expectEqual(doc.rope.lineToOffset(4), (try rig.layout.line(&doc, 4)).byte_start);
+    try testing.expectEqual(rig.doc.rope.lineToOffset(4), (try rig.line(4)).byte_start);
 
     // A line break above them: they keep their glyphs under a new number.
     rig.layout.moveLines(1, 0, 1);
-    try editAt(&doc, doc.rope.lineToOffset(1), 0, "\n");
-    try hl.parse(&doc);
-    for (0..6) |i| _ = try rig.layout.line(&doc, i);
+    try editAt(&rig.doc, rig.doc.rope.lineToOffset(1), 0, "\n");
+    try hl.parse(&rig.doc);
+    for (0..6) |i| _ = try rig.line(i);
     try testing.expectEqual(@as(usize, 7), rig.layout.built);
-    try testing.expectEqualStrings("four", (try rig.layout.line(&doc, 5)).text);
+    try testing.expectEqualStrings("four", (try rig.line(5)).text);
 
     // Colours alone are a reason too: the words turn into code.
-    try editAt(&doc, 0, 0, "```\n");
+    try editAt(&rig.doc, 0, 0, "```\n");
     rig.layout.moveLines(0, 0, 1);
-    try hl.parse(&doc);
-    const ll = try rig.layout.line(&doc, 4);
+    try hl.parse(&rig.doc);
+    const ll = try rig.line(4);
     try testing.expectEqualStrings("**two** words", ll.text);
     for (ll.parts[0].glyphs) |g| try testing.expectEqual(@intFromEnum(syntax.Kind.string), g.kind);
 }
@@ -2232,19 +2157,17 @@ fn editAt(doc: *Document, at: usize, gone: usize, text: []const u8) !void {
 
 test "layout: another wrap width cuts new rows without shaping" {
     const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
-    var doc = try Document.initFromBytes(a, "some words that take several rows once the window is narrow enough");
-    defer doc.deinit();
+    const rig = try TestRig.open("some words that take several rows once the window is narrow enough");
+    defer rig.close();
     rig.layout.setWrapWidth(300);
-    _ = try rig.layout.line(&doc, 0);
+    _ = try rig.line(0);
     for ([_]f32{ 200, 90, 400 }) |w| {
         rig.layout.setWrapWidth(w);
-        const kept = try rig.layout.line(&doc, 0);
+        const kept = try rig.line(0);
         var fresh = Layout.init(a, &rig.book);
         defer fresh.deinit();
         fresh.setWrapWidth(w);
-        const want = try fresh.line(&doc, 0);
+        const want = try fresh.line(&rig.doc, 0);
         try testing.expectEqualSlices(WrapRow, want.rows, kept.rows);
         try testing.expectEqual(want.width, kept.width);
     }
@@ -2253,16 +2176,14 @@ test "layout: another wrap width cuts new rows without shaping" {
 
 test "layout: lines out of sight are let go once there are many" {
     const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(a);
     for (0..400) |_| try text.appendSlice(a, &@as([401:'\n']u8, @splat('m')) ++ "\n");
-    var doc = try Document.initFromBytes(a, text.items);
-    defer doc.deinit();
+    const rig = try TestRig.open(text.items);
+    defer rig.close();
     for (0..400) |i| {
         rig.layout.frame();
-        _ = try rig.layout.line(&doc, i);
+        _ = try rig.line(i);
         try testing.expect(rig.layout.cached_bytes < 2 * Layout.CACHE_BYTES);
     }
     try testing.expect(rig.layout.cache.count() < 200);
@@ -2295,66 +2216,62 @@ fn expectAlike(want: *const LaidLine, got: *const LaidLine) !void {
 
 test "layout: a very long line is laid out in parts, and a key shapes one of them" {
     const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(a);
     var i: usize = 0;
     var buf: [96]u8 = undefined;
     while (text.items.len < 3 * Layout.LONG_LINE) : (i += 1)
         try text.appendSlice(a, try std.fmt.bufPrint(&buf, "{{\"n\":{d},\"caf\u{e9}\":\"two words\",\t\"\u{5b57}\u{5b57}\":[1,2]}},", .{i}));
-    var doc = try Document.initFromBytes(a, text.items);
-    defer doc.deinit();
+    const rig = try TestRig.open(text.items);
+    defer rig.close();
     for ([_]?f32{ null, 700 }) |width| {
         rig.layout.setWrapWidth(width);
-        var ll = try rig.layout.line(&doc, 0);
+        var ll = try rig.line(0);
         try testing.expect(ll.long and ll.parts.len > 10);
         // Edits in the middle, at both ends, across parts, and one that
         // leaves a mark without the letter it stood on.
         const cuts = [_]struct { at: usize, gone: usize, text: []const u8 }{
-            .{ .at = doc.rope.len() / 2, .gone = 0, .text = "x" },
+            .{ .at = rig.doc.rope.len() / 2, .gone = 0, .text = "x" },
             .{ .at = ll.parts[3].byte, .gone = 0, .text = "y" },
             .{ .at = 0, .gone = 1, .text = "" },
             .{ .at = ll.parts[4].byte + 100, .gone = 5000, .text = "one \u{301}two" },
-            .{ .at = doc.rope.len() - 5007, .gone = 3, .text = "end" },
+            .{ .at = rig.doc.rope.len() - 5007, .gone = 3, .text = "end" },
             .{ .at = ll.parts[2].byte, .gone = 0, .text = "\u{301}" },
         };
         for (cuts, 0..) |cut, n| {
             errdefer std.debug.print("edit {d}, wrapped at {?d}\n", .{ n, width });
             var at = cut.at;
-            while (at > 0 and @import("../editor/structure.zig").byteAt(&doc.rope, at).? & 0xC0 == 0x80) at -= 1;
+            while (at > 0 and @import("../editor/structure.zig").byteAt(&rig.doc.rope, at).? & 0xC0 == 0x80) at -= 1;
             const shaped = rig.layout.built_parts;
-            try editAt(&doc, at, cut.gone, cut.text);
-            ll = try rig.layout.line(&doc, 0);
+            try editAt(&rig.doc, at, cut.gone, cut.text);
+            ll = try rig.line(0);
             try testing.expect(ll.long);
             try testing.expect(rig.layout.built_parts - shaped <= 4);
             var fresh = Layout.init(a, &rig.book);
             defer fresh.deinit();
             fresh.setWrapWidth(width);
-            try expectAlike(try fresh.line(&doc, 0), ll);
+            try expectAlike(try fresh.line(&rig.doc, 0), ll);
         }
     }
 }
 
 test "layout: the parts of a long line get glyphs and colours when they are shown" {
     const a = testing.allocator;
-    const rig = TestRig.open(a) orelse return error.SkipZigTest;
-    defer rig.close(a);
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(a);
     try text.append(a, '[');
     while (text.items.len < 20 * Layout.LONG_LINE) try text.appendSlice(a, "{\"name\":\"words\",\"on\":true},");
     try text.appendSlice(a, "0]");
-    var doc = try Document.initFromBytes(a, text.items);
-    defer doc.deinit();
+    const rig = try TestRig.open(text.items);
+    defer rig.close();
     var hl = try syntax.Highlighter.init(a, .json);
     defer hl.deinit();
-    hl.attach(&doc);
-    try hl.parse(&doc);
+    hl.attach(&rig.doc);
+    try hl.parse(&rig.doc);
     rig.layout.hl = &hl;
-    var ll = try rig.layout.line(&doc, 0);
+    var ll = try rig.line(0);
     try testing.expect(ll.parts[7].bare);
-    const p = try rig.layout.shown(&doc, ll, 7);
+    const p = try rig.layout.shown(&rig.doc, ll, 7);
     try testing.expect(p.glyphs.len > 1000);
     const gone = std.mem.indexOf(u8, ll.text[p.byte..], "true").?;
     var seen: usize = 0;
@@ -2366,14 +2283,14 @@ test "layout: the parts of a long line get glyphs and colours when they are show
     // Out of sight for some frames: the glyphs go, the places stay.
     for (0..4) |_| {
         rig.layout.frame();
-        ll = try rig.layout.line(&doc, 0);
-        _ = try rig.layout.shown(&doc, ll, 9);
+        ll = try rig.line(0);
+        _ = try rig.layout.shown(&rig.doc, ll, 9);
     }
     try testing.expect(ll.parts[7].bare and !ll.parts[9].bare);
     // A letter from right to left asks for the whole line at once.
-    try editAt(&doc, 100, 0, "\u{5d0}\u{5d1}");
-    ll = try rig.layout.line(&doc, 0);
+    try editAt(&rig.doc, 100, 0, "\u{5d0}\u{5d1}");
+    ll = try rig.line(0);
     try testing.expect(!ll.long and ll.parts.len == 1);
-    try editAt(&doc, 100, 4, "");
-    try testing.expect((try rig.layout.line(&doc, 0)).long);
+    try editAt(&rig.doc, 100, 4, "");
+    try testing.expect((try rig.line(0)).long);
 }
