@@ -10,6 +10,9 @@ const cast = @import("../util/cast.zig");
 const keyhold = @import("keyhold.zig");
 const listdialog = @import("listdialog.zig");
 const mux_cli = @import("../ipc/mux_cli.zig");
+const memory = @import("../machines/memory.zig");
+const view = @import("../machines/view.zig");
+const machinewatch = @import("machinewatch.zig");
 const window_mod = @import("window.zig");
 const Window = window_mod.Window;
 
@@ -113,7 +116,7 @@ fn onActivate(_: *c.GtkSearchEntry, user: ?*anyopaque) callconv(.c) void {
 
     // An allocation failure shows the rows found so far and no verdict.
     var hits: std.ArrayList(Hit) = .empty;
-    const complete = if (collectHits(arena, ctx.allocator, sessions.value.sessions, pattern, DaemonSearch{}, &hits)) true else |_| false;
+    const complete = if (collectHits(arena, ctx.allocator, &sessions.value, machinewatch.remembered(""), pattern, DaemonSearch{}, &hits)) true else |_| false;
     for (hits.items) |h| {
         const rctx = arena.create(RowCtx) catch return;
         rctx.* = .{ .ctx = ctx, .session = h.session };
@@ -135,31 +138,35 @@ pub const Hit = struct {
     session: []const u8,
     /// The matching line, verbatim.
     title: [:0]const u8,
-    /// Which session, and how many lines back from the live bottom.
+    /// Which session, by the name "Computers and Sessions" shows, and how
+    /// many lines back from the live bottom.
     subtitle: [:0]const u8,
 };
 
-/// Search every live session of `sessions` and append a row per hit,
+/// Search every live session of `listing` and append a row per hit,
 /// in session order and then the daemon's own hit order. `searcher`
 /// answers `search(gpa, name, pattern, max)` like
 /// `mux_cli.searchSession`; a session it cannot answer for is skipped.
 pub fn collectHits(
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
-    sessions: []const mux_cli.SessionInfo,
+    listing: *const mux_cli.Welcome,
+    known: ?*const memory.Machine,
     pattern: []const u8,
     searcher: anytype,
     out: *std.ArrayList(Hit),
 ) !void {
-    for (sessions) |s| {
+    for (listing.sessions) |*s| {
         if (s.exited) continue;
         const reply = searcher.search(gpa, s.name, pattern, MAX_PER_SESSION) orelse continue;
         defer reply.deinit();
+        if (reply.value.hits.len == 0) continue;
+        const name = try view.nameHere(arena, listing, known, s);
         for (reply.value.hits) |h| {
             const hit = Hit{
                 .session = try arena.dupe(u8, s.name),
                 .title = try arena.dupeSentinel(u8, h.text, 0),
-                .subtitle = try std.fmt.allocPrintSentinel(arena, "{s}  (line -{d})", .{ s.name, h.back }, 0),
+                .subtitle = try std.fmt.allocPrintSentinel(arena, "{s}  (line -{d})", .{ name, h.back }, 0),
             };
             try out.append(arena, hit);
         }
@@ -237,7 +244,7 @@ const FakeDaemon = struct {
 test "hits come in session order, then the daemon's order, and exited sessions are not asked" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const sessions = [_]mux_cli.SessionInfo{
+    var sessions = [_]mux_cli.SessionInfo{
         .{ .name = "build" },
         .{ .name = "gone", .exited = true },
         .{ .name = "logs" },
@@ -250,7 +257,7 @@ test "hits come in session order, then the daemon's order, and exited sessions a
     defer daemon.deinit();
 
     var hits: std.ArrayList(Hit) = .empty;
-    try collectHits(arena.allocator(), testing.allocator, &sessions, "error", &daemon, &hits);
+    try collectHits(arena.allocator(), testing.allocator, &.{ .sessions = &sessions }, null, "error", &daemon, &hits);
 
     try testing.expectEqual(@as(usize, 3), hits.items.len);
     try testing.expectEqualStrings("build", hits.items[0].session);
@@ -274,7 +281,7 @@ test "hits come in session order, then the daemon's order, and exited sessions a
 test "a session that cannot be searched is skipped and the rest still answer" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const sessions = [_]mux_cli.SessionInfo{ .{ .name = "detached-host" }, .{ .name = "local" } };
+    var sessions = [_]mux_cli.SessionInfo{ .{ .name = "detached-host" }, .{ .name = "local" } };
     var daemon = FakeDaemon{
         .replies = &.{
             // A malformed reply is as good as no reply.
@@ -285,7 +292,7 @@ test "a session that cannot be searched is skipped and the rest still answer" {
     defer daemon.deinit();
 
     var hits: std.ArrayList(Hit) = .empty;
-    try collectHits(arena.allocator(), testing.allocator, &sessions, "found", &daemon, &hits);
+    try collectHits(arena.allocator(), testing.allocator, &.{ .sessions = &sessions }, null, "found", &daemon, &hits);
     try testing.expectEqual(@as(usize, 1), hits.items.len);
     try testing.expectEqualStrings("local", hits.items[0].session);
     try testing.expectEqual(@as(usize, 2), daemon.asked.items.len);
@@ -294,7 +301,7 @@ test "a session that cannot be searched is skipped and the rest still answer" {
 test "no hits anywhere yields no rows at all" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const sessions = [_]mux_cli.SessionInfo{ .{ .name = "a" }, .{ .name = "b" } };
+    var sessions = [_]mux_cli.SessionInfo{ .{ .name = "a" }, .{ .name = "b" } };
     var daemon = FakeDaemon{ .replies = &.{
         .{ .name = "a", .json = "{\"hits\":[],\"total\":0}" },
         .{ .name = "b", .json = "{}" },
@@ -302,11 +309,34 @@ test "no hits anywhere yields no rows at all" {
     defer daemon.deinit();
 
     var hits: std.ArrayList(Hit) = .empty;
-    try collectHits(arena.allocator(), testing.allocator, &sessions, "zzz", &daemon, &hits);
+    try collectHits(arena.allocator(), testing.allocator, &.{ .sessions = &sessions }, null, "zzz", &daemon, &hits);
     try testing.expectEqual(@as(usize, 0), hits.items.len);
 
     // No live session at all asks nobody.
-    const dead = [_]mux_cli.SessionInfo{.{ .name = "a", .exited = true }};
-    try collectHits(arena.allocator(), testing.allocator, &dead, "zzz", &daemon, &hits);
+    var dead = [_]mux_cli.SessionInfo{.{ .name = "a", .exited = true }};
+    try collectHits(arena.allocator(), testing.allocator, &.{ .sessions = &dead }, null, "zzz", &daemon, &hits);
     try testing.expectEqual(@as(usize, 2), daemon.asked.items.len);
+}
+
+test "a hit names its session as the list of all sessions does" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var sessions = [_]mux_cli.SessionInfo{
+        .{ .name = "s77-1", .cwd = "/home/me/shop" },
+        .{ .name = "s77-2", .cwd = "/home/me/shop", .user_title = "Weekly blog" },
+        .{ .name = "s77-3", .cwd = "/home/me", .program = "claude", .assistant = .{ .app = "claude", .subject = "Checkout" } },
+    };
+    var daemon = FakeDaemon{ .replies = &.{
+        .{ .name = "s77-1", .json = "{\"hits\":[{\"back\":1,\"text\":\"total\"}]}" },
+        .{ .name = "s77-2", .json = "{\"hits\":[{\"back\":2,\"text\":\"total\"}]}" },
+        .{ .name = "s77-3", .json = "{\"hits\":[{\"back\":3,\"text\":\"total\"}]}" },
+    } };
+    defer daemon.deinit();
+    var hits: std.ArrayList(Hit) = .empty;
+    try collectHits(arena.allocator(), testing.allocator, &.{ .sessions = &sessions }, null, "total", &daemon, &hits);
+    try testing.expectEqual(@as(usize, 3), hits.items.len);
+    for (hits.items, [_][]const u8{ "shop  (line -1)", "Weekly blog  (line -2)", "Checkout  (line -3)" }, &sessions) |hit, says, *s| {
+        try testing.expectEqualStrings(says, hit.subtitle);
+        try testing.expectEqualStrings(s.name, hit.session);
+    }
 }

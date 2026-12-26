@@ -200,6 +200,11 @@ pub fn hurry() void {
     tick(w);
 }
 
+/// What is remembered of a computer, until the next turn of the main loop.
+pub fn remembered(spec: []const u8) ?*const memory.Machine {
+    return (watch orelse return null).mem.machine(spec);
+}
+
 /// Everything there is to show, all of it in the arena.
 pub fn build(arena: std.mem.Allocator) error{OutOfMemory}![]const view.Machine {
     const w = watch orelse return &.{};

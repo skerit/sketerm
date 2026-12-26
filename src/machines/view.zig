@@ -364,6 +364,14 @@ fn liveRow(arena: std.mem.Allocator, s: *const mux_cli.SessionInfo, names: *cons
     };
 }
 
+/// What a row calls session `s` of this computer, whose daemon said
+/// `listing`, for another list that names it.
+pub fn nameHere(arena: std.mem.Allocator, listing: *const mux_cli.Welcome, known: ?*const memory.Machine, s: *const mux_cli.SessionInfo) error{OutOfMemory}![]const u8 {
+    if (s.app) return appName(s);
+    const names: Names = .{ .label = "", .host = "", .hostname = if (listing.machine) |f| f.hostname else "" };
+    return (try liveRow(arena, s, &names, true, known, listing.machine != null)).name;
+}
+
 fn rememberedRow(arena: std.mem.Allocator, s: *const memory.Session, names: *const Names) error{OutOfMemory}!Row {
     const program = if (s.assistant.len > 0) s.assistant else s.program;
     const text = describe(.{
