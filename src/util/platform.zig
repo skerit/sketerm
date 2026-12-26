@@ -518,6 +518,27 @@ pub fn lremovexattr(path: [*:0]const u8, name: [*:0]const u8) void {
     _ = c.removexattr(path, name, c.XATTR_NOFOLLOW);
 }
 
+/// Whether `fd` is on an ordinary disk of this computer: two different (dev,
+/// ino) are two files there, and one `syncfs` puts down everything written.
+/// False when in doubt, as for a network mount, FUSE or an overlay.
+pub fn onOwnDisk(fd: c_int) bool {
+    if (!is_linux) return false;
+    var st: [32]u64 = @splat(0); // struct statfs, which begins with the type
+    const rc = std.os.linux.syscall2(.fstatfs, @as(usize, @bitCast(@as(isize, fd))), @intFromPtr(&st));
+    if (rc != 0) return false;
+    return switch (st[0]) {
+        0xEF53, 0x9123683E, 0x58465342, 0xF2F52010, 0x01021994, 0xCA451A4E, 0x2FC12FC1, 0x7366746E, 0x2011BAB0, 0x4D44 => true, // ext, btrfs, xfs, f2fs, tmpfs, bcachefs, zfs, ntfs3, exfat, fat
+        else => false,
+    };
+}
+
+pub fn pathOnOwnDisk(path: [*:0]const u8) bool {
+    const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NONBLOCK | c.O_NOFOLLOW);
+    if (fd < 0) return false;
+    defer _ = c.close(fd);
+    return onOwnDisk(fd);
+}
+
 /// The next stretch of `fd` from `from` on that is not a hole, null when only a
 /// hole or the end is left. Where the disk cannot tell, everything is a stretch
 /// without an end. The next read of `fd` begins with it.

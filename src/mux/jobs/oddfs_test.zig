@@ -242,7 +242,7 @@ test "a move onto itself through a network mount moves and deletes nothing" {
         \\error: nothing was moved: file is the source itself, reached another way
         \\error: nothing was moved: tree is the source itself, reached another way
         \\error: nothing was moved: tree may be the source itself, reached another way
-        \\error: nothing was moved: sub may be a part of the source itself, reached another way
+        \\error: nothing was moved: sub/file is a part of the source itself, reached another way
         \\error: nothing was moved: sub is a part of the source itself, reached another way
         \\error: sub is a disk of its own; copy the folder instead, nothing was moved
         \\done
@@ -265,6 +265,13 @@ test "a folder moved into one that holds a part of it, mounted there, deletes no
         \\onto s d/p/sub
         \\touch d/p/x; onto s/p/x d/p/x
         \\ln s/p/x twin; onto s/p/x d/p/x
+        \\# Other names of the source's files are no part of it, on the same disk or another mount of it.
+        \\cp -al s/p s/links; ln s/links/x s/links/z; mkdir -p l l2/links; cp -al s/links l; mount --bind l l2
+        \\job cross_copy s/links l2/links '"resume":true,"delete_src":true'; umount l2; ls -A s; stat -c '%h %n' l/links/x l/links/z
+        \\# A folder of its own name in the source, and another disk in the target.
+        \\mkdir -p n/s/p/cache/p n/d/p/cache; echo c > n/s/p/cache/p/c; mount -t tmpfs none n/d/p/cache
+        \\job cross_copy n/s/p n/d/p '"resume":true,"delete_src":true'; cat n/d/p/cache/p/c; umount n/d/p/cache
+        \\mkdir disk; mount -t tmpfs none disk; ln -s disk to-disk; job cross_copy to-disk disk/to-disk '"delete_src":true'; readlink disk/to-disk
         \\mkdir -p d/p/in; onto d/p/in d/p/in 2>/dev/null
         \\cat d/p/x d/p/sub/p/x d/p/sub/y d/p/in/y
         \\
@@ -280,11 +287,57 @@ test "a folder moved into one that holds a part of it, mounted there, deletes no
         \\error: rename d/p/x on local: BUSY
         \\./in/y ./sub/p/x ./sub/y ./x
         \\done
+        \\p
+        \\1 l/links/x
+        \\1 l/links/z
+        \\done
+        \\c
+        \\done
+        \\disk
+        \\done
         \\
         \\x
         \\x
         \\y
         \\y
+        \\
+    );
+}
+
+test "a cut into a network mount whose server shows parts of the source there deletes nothing" {
+    try expect(other_box ++ mount_box ++
+        \\mkdir -p box/s/p/e box/d/p/e links; echo g > box/s/p/e/g; echo h > box/s/p/h
+        \\cut() { job cross_copy $1/s/p $2/d/p '"delete_src":true,"resume":true' | sed "s,$PWD/,,"; echo $(cd box/s/p && find . -type f | sort); }
+        \\mount --bind box/s/p/e box/d/p/e; cut box mnt; cut mnt box; umount box/d/p/e
+        \\linked() { sshfs box:$PWD/box links -o ssh_command=$PWD/sftp,follow_symlinks; cut box links; umount links; }
+        \\rm -r box/d/p/e; ln -s ../../s/p/e box/d/p/e; linked
+        \\rm box/d/p/*; ln -s ../../s/p/h box/d/p/h; linked
+        \\rm -r box/d/p; mkdir box/d/p; mount --bind box/s/p box/d/p; cut box mnt; cut mnt box; umount box/d/p
+        \\mkdir box/d/p/e; cp box/s/p/e/g box/d/p/e; touch -d @1700000000 box/d/p/e/g; job cross_copy box/s/p mnt/d/p '"delete_src":true,"resume":true'
+        \\cat box/d/p/e/g box/d/p/h; stat -c %Y box/d/p/e/g; ls -A box/s box/d/p
+        \\
+    ,
+        \\error: nothing was moved: e is a part of the source itself, reached another way
+        \\./e/g ./h
+        \\error: nothing was moved: e is a part of the source itself, reached another way
+        \\./e/g ./h
+        \\error: nothing was moved: e/g is a part of the source itself, reached another way
+        \\./e/g ./h
+        \\error: nothing was moved: h is a part of the source itself, reached another way
+        \\./e/g ./h
+        \\error: nothing was moved: p is the source itself, reached another way
+        \\./e/g ./h
+        \\error: nothing was moved: p is the source itself, reached another way
+        \\./e/g ./h
+        \\done
+        \\g
+        \\h
+        \\1700000000
+        \\box/d/p:
+        \\e
+        \\h
+        \\
+        \\box/s:
         \\
     );
 }
