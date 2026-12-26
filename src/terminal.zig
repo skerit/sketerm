@@ -2173,7 +2173,9 @@ pub const Terminal = struct {
         }
         var st: c.struct_stat = undefined;
         var size: u64 = 0;
+        var mode: ?u32 = null;
         if (c.fstat(fd, &st) == 0) {
+            mode = @intCast(st.st_mode & 0o777);
             if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) {
                 _ = c.close(fd);
                 self.emitUploadFail(base, "directories can't be uploaded");
@@ -2194,7 +2196,7 @@ pub const Terminal = struct {
         remote.upload_next_id += 1;
         remote.upload = up;
         // Ask the daemon to create the destination; we stream on "ready".
-        remote.conn.sendJson(.file_open, .{ .xfer = up.xfer, .name = base, .size = size }) catch {
+        remote.conn.sendJson(.file_open, .{ .xfer = up.xfer, .name = base, .size = size, .mode = mode }) catch {
             self.finishUpload(.failed, "connection lost");
             self.writeFailed("upload request write failed");
             return;

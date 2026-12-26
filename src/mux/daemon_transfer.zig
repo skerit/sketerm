@@ -90,7 +90,7 @@ pub fn openUploadDest(cwd: []const u8, base: []const u8, out: *[4096]u8) !struct
             std.fmt.bufPrintSentinel(out, "{s}/{s} ({d}){s}", .{ cwd, stem, n, ext }, 0) catch return error.NameTooLong;
         // O_CLOEXEC: an upload fd lives across poll-loop ticks while the
         // daemon forks and execs children (PTY spawns, display keepers).
-        const fd = c.open(path.ptr, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC, @as(c_uint, 0o644));
+        const fd = c.open(path.ptr, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC, @as(c_uint, 0o600));
         if (fd >= 0) return .{ .fd = fd, .path = path };
         if (std.posix.errno(fd) != .EXIST) return error.OpenFailed;
     }
@@ -135,7 +135,7 @@ test "a file reply carries the transfer id, status and path the client keys on" 
 }
 
 pub fn handleFileOpen(self: *Daemon, cl: *Client, payload: []const u8) void {
-    const Req = struct { xfer: u32 = 0, name: []const u8 = "", size: u64 = 0 };
+    const Req = struct { xfer: u32 = 0, name: []const u8 = "", size: u64 = 0, mode: ?u32 = null };
     const parsed = std.json.parseFromSlice(Req, self.allocator, payload, .{ .ignore_unknown_fields = true }) catch {
         cl.queueErr("bad file_open");
         return;
@@ -192,7 +192,7 @@ pub fn handleFileOpen(self: *Daemon, cl: *Client, payload: []const u8) void {
         cl.queueErr("oom");
         return;
     };
-    up.* = .{ .allocator = self.allocator, .client = cl, .xfer = xfer, .fd = dest.fd, .path = owned_path };
+    up.* = .{ .allocator = self.allocator, .client = cl, .xfer = xfer, .fd = dest.fd, .path = owned_path, .mode = parsed.value.mode orelse 0o644 };
     self.uploads.append(self.allocator, up) catch {
         up.deinit();
         cl.queueErr("oom");
@@ -228,6 +228,9 @@ pub fn handleFileData(self: *Daemon, cl: *Client, payload: []const u8) void {
 pub fn handleFileClose(self: *Daemon, cl: *Client, payload: []const u8) void {
     const xfer = wire.decodeChanId(payload) orelse return;
     const up = findUpload(self, cl, xfer) orelse return;
+    const mask = c.umask(0);
+    _ = c.umask(mask);
+    _ = c.fchmod(up.fd, @intCast(up.mode & 0o777 & ~@as(u32, @intCast(mask))));
     _ = c.fsync(up.fd);
     _ = c.close(up.fd);
     up.fd = -1;

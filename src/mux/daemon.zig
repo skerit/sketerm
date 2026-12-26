@@ -2741,6 +2741,8 @@ pub const Upload = struct {
     written: u64 = 0,
     /// Resolved absolute destination path (owned), reported to the client.
     path: []u8,
+    /// Its permissions once it is whole; until then it is its owner's alone.
+    mode: u32 = 0o644,
 
     pub fn deinit(self: *Upload) void {
         if (self.fd >= 0) _ = c.close(self.fd);

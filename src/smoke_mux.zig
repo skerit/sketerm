@@ -976,6 +976,14 @@ fn isolatedStage(allocator: std.mem.Allocator, sock_path: []const u8) void {
     std.debug.print("smoke-mux: isolated session env + recursive dir cleanup ok\n", .{});
 }
 
+fn uploadMode(dir: []const u8) u32 {
+    var buf: [256]u8 = undefined;
+    var st: c.struct_stat = undefined;
+    const path = std.fmt.bufPrintSentinel(&buf, "{s}/up.txt", .{dir}, 0) catch unreachable;
+    if (c.stat(path, &st) != 0) fail("up: no uploaded file");
+    return @intCast(st.st_mode & 0o7777);
+}
+
 /// Stream a file to the attached "smoke" session over the file_*
 /// frames and verify it lands on disk in the shell's cwd — plus the
 /// daemon's non-clobber rename on a repeated name.
@@ -993,10 +1001,11 @@ fn uploadStage(allocator: std.mem.Allocator, conn: *client_mod.Conn, mirror: *mu
     typeUntil(conn, mirror, cmd, "UPCWDOK", 2, "up: cd confirmation never appeared");
 
     const contents = "hello sketerm upload\n";
-    conn.sendJson(.file_open, .{ .xfer = @as(u32, 1), .name = "up.txt", .size = @as(u32, contents.len) }) catch fail("up file_open");
+    conn.sendJson(.file_open, .{ .xfer = @as(u32, 1), .name = "up.txt", .size = @as(u32, contents.len), .mode = @as(u32, 0o640) }) catch fail("up file_open");
     expectReply(conn, .file_reply, "\"status\":\"ready\"", "up: open not ready");
     conn.sendFrame(.file_data, "\x01\x00\x00\x00" ++ contents) catch fail("up file_data");
     expectReply(conn, .file_reply, "\"status\":\"progress\"", "up: data not progress");
+    if (uploadMode(dir) != 0o600) fail("up: others can read the file before it is whole");
     conn.sendFrame(.file_close, "\x01\x00\x00\x00") catch fail("up file_close");
     expectReply(conn, .file_reply, "\"status\":\"done\"", "up: close not done");
 
@@ -1010,6 +1019,7 @@ fn uploadStage(allocator: std.mem.Allocator, conn: *client_mod.Conn, mirror: *mu
         var rd: [64]u8 = undefined;
         const n = c.read(fd, &rd, rd.len);
         if (n != contents.len or !std.mem.eql(u8, rd[0..@intCast(n)], contents)) fail("up: contents mismatch");
+        if (uploadMode(dir) & ~@as(u32, 0o640) != 0) fail("up: the file gives more rights than its source did");
     }
 
     // A second upload of the same name must NOT clobber: the daemon
