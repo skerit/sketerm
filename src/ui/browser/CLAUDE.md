@@ -29,7 +29,7 @@ An edit sync-back carries the version it was opened from (`transfer.OnlyIf`, in 
 `copy_only_if`; with an older daemon the window looks first, `file_transfers.Look`): a file changed there meanwhile
 fails with kind `"conflict:SIZE:MTIME"`, and the Retry of a user who was told that is against this version
 (`OnlyIf.asConflict`): a still later one is reported again.
-Four more rules keep the only copy of something, each with a test in `mux/jobs/oddfs_test.zig` or `smoke_fs`:
+More rules keep the only copy of something, each with a test in `mux/jobs/oddfs_test.zig` or `smoke_fs`:
 - A failed transfer is continued only by a command that asks the same, move and no-replace included
   (`sameTransfer` in the daemon, `materializeUserBatchItemState` here).
 - Nothing that deletes a folder enters a mount in it (`tree.Obstacle`, from the mount table): refused by name
@@ -37,9 +37,18 @@ Four more rules keep the only copy of something, each with a test in `mux/jobs/o
   rest; its device number differs, so never tell a mount by that alone.
 - A move looks for the source's temporary name in the copy before it deletes (`CrossCopy.isSource`, and
   `sourceWithin` for a part of the source mounted deeper down): a network mount answers from memory, so a copy
-  that "checks out" may be the source itself.
+  that "checks out" may be the source itself. It looks in every folder on another disk and in every one where a
+  file was there already instead of written (`trusted`), and opens such a file again after the source left.
 - A resumed copy drops nothing because its source is suddenly empty or another folder (`pruneStage`): that is what
   an unmounted disk looks like.
+- From 20 files on nothing is synced by itself: one sync of the disk (`mux/jobs/settle.zig`; for a daemon the
+  capability `fs_settle` and `lazy` requests) comes before the copy is called done, before a Replace swaps and
+  before a source is deleted. A file that replaces another is synced before its rename all the same, and so is
+  everything on another disk below the target. `skip` and `keep_both` sync each file: a later attempt trusts names.
+- A copy is its owner's alone until it is whole: the partial is 0600, a folder 0700, and the rights of the source
+  come before the final name (`Fs.privateFlags`, which also knows what an older daemon needs).
+A cut into a folder that is there copies nothing on one disk: `mux/jobs/movetree.zig` moves the names, whole folders
+at once, and leaves to the copy what cannot be moved so. A cancel leaves on each side what is there then.
 A copy that succeeds but left something behind says so in the `text` of its `done` event (`Progress.lose`). What
 was in the target of a merge keeps its rights and attributes; only tags are joined (`CrossCopy.carryAttrs`).
 
