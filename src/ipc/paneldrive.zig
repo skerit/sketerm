@@ -696,31 +696,16 @@ test "paneldrive keeps immutable origin identity while refreshing a renamed alia
     }
 }
 
-const AttachMetadataScript = struct {
+/// The daemon's side of one identify: it answers the attach with `answer` and
+/// keeps the connection until `done`.
+const AttachScript = struct {
     listener: c_int,
-    reply: []const u8,
-    linger_us: u32 = 0,
+    answer: struct { wire.FrameType, []const u8 },
+    /// The lifetime id the attach asked for, "" without one.
+    fence: [32]u8 = @splat(0),
+    done: std.atomic.Value(bool) = .init(false),
 
-    fn run(self: AttachMetadataScript) void {
-        const accepted = c.accept(self.listener, null, null);
-        if (accepted < 0) return;
-        var peer = muxclient.Conn{ .allocator = std.heap.c_allocator, .fd = accepted };
-        defer peer.deinit();
-        const hello = peer.recvExpect(&.{.hello}) catch return;
-        hello.deinit(peer.allocator);
-        peer.sendFrame(.welcome, "{\"proto\":0,\"server_proto\":6,\"negotiation\":1,\"panel_rpc\":2}") catch return;
-        const attach = peer.recvExpect(&.{.attach}) catch return;
-        attach.deinit(peer.allocator);
-        peer.sendFrame(.ok, self.reply) catch return;
-        if (self.linger_us > 0) _ = c.usleep(self.linger_us);
-    }
-};
-
-const IdentityRefusalScript = struct {
-    listener: c_int,
-    saw_fence: *std.atomic.Value(bool),
-
-    fn run(self: IdentityRefusalScript) void {
+    fn run(self: *AttachScript) void {
         const accepted = c.accept(self.listener, null, null);
         if (accepted < 0) return;
         var peer = muxclient.Conn{ .allocator = std.heap.c_allocator, .fd = accepted };
@@ -731,34 +716,37 @@ const IdentityRefusalScript = struct {
         const attach = peer.recvExpect(&.{.attach}) catch return;
         defer attach.deinit(peer.allocator);
         const Attach = struct { origin_id: []const u8 = "" };
-        var parsed = std.json.parseFromSlice(Attach, peer.allocator, attach.payload, .{
-            .ignore_unknown_fields = true,
-        }) catch return;
+        var parsed = std.json.parseFromSlice(Attach, peer.allocator, attach.payload, .{ .ignore_unknown_fields = true }) catch return;
         defer parsed.deinit();
-        self.saw_fence.store(std.mem.eql(u8, parsed.value.origin_id, "00000000000000000000000000000001"), .release);
-        peer.sendFrame(.err, "{\"error\":\"session origin identity changed\"}") catch return;
+        @memcpy(self.fence[0..parsed.value.origin_id.len], parsed.value.origin_id);
+        peer.sendFrame(self.answer[0], self.answer[1]) catch return;
+        while (!self.done.load(.acquire)) _ = c.usleep(1_000);
+    }
+
+    /// What `pool` makes of the answer to its attach to `session`.
+    fn identify(self: *AttachScript, pool: *Pool, path: [:0]const u8, session: []const u8) !IdentityOutcome {
+        self.listener = @import("../util/platform.zig").socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
+        if (self.listener < 0) return error.SocketFailed;
+        defer _ = c.close(self.listener);
+        var addr: c.struct_sockaddr_un = undefined;
+        try muxdaemon.fillSockaddrUn(&addr, path);
+        if (c.bind(self.listener, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) != 0) return error.BindFailed;
+        defer _ = c.unlink(path.ptr);
+        if (c.listen(self.listener, 1) != 0) return error.ListenFailed;
+        const thread = try std.Thread.spawn(.{}, run, .{self});
+        defer thread.join();
+        defer self.done.store(true, .release);
+        return pool.identifyUntil(pool.allocator, .{ .socket = @constCast(path), .session = @constCast(session), .source = .environment }, clock.nowMs() + 2_000);
     }
 };
 
-fn attachMetadataListener(path: [:0]const u8) !c_int {
-    const listener = @import("../util/platform.zig").socketCloexec(c.AF_UNIX, c.SOCK_STREAM, 0);
-    if (listener < 0) return error.SocketFailed;
-    errdefer _ = c.close(listener);
-    var addr: c.struct_sockaddr_un = undefined;
-    try muxdaemon.fillSockaddrUn(&addr, path);
-    if (c.bind(listener, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) != 0)
-        return error.BindFailed;
-    if (c.listen(listener, 1) != 0) return error.ListenFailed;
-    return listener;
-}
+const OLD_LIFETIME = "00000000000000000000000000000001";
+const NEW_LIFETIME = "00000000000000000000000000000002";
 
 test "paneldrive evicts gone cached identity before a session alias is reused" {
     const t = std.testing;
     var path_buf: [256:0]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-panel-reuse-{d}.sock", .{c.getpid()}, 0);
-    _ = c.unlink(path.ptr);
-    defer _ = c.unlink(path.ptr);
-
     var old_pair: [2]c_int = undefined;
     try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &old_pair));
     var old_peer = muxclient.Conn{ .allocator = t.allocator, .fd = old_pair[1] };
@@ -768,96 +756,40 @@ test "paneldrive evicts gone cached identity before a session alias is reused" {
     try addTestEntry(&pool, path, "reused", old_pair[0]);
     try old_peer.sendFrame(.gone, "{\"reason\":\"session exited\"}");
 
-    const listener = try attachMetadataListener(path);
-    defer _ = c.close(listener);
-    const thread = try std.Thread.spawn(.{}, AttachMetadataScript.run, .{AttachMetadataScript{
-        .listener = listener,
-        .reply = "{\"ok\":true,\"panel_only\":true,\"origin_name\":\"new-origin\",\"origin_id\":\"00000000000000000000000000000002\"}",
-        .linger_us = 250_000,
-    }});
-    const origin = Origin{ .socket = @constCast(path), .session = "reused", .source = .environment };
-    const outcome = try pool.identifyUntil(t.allocator, origin, clock.nowMs() + 2_000);
-    switch (outcome) {
-        .identity => |identity_value| {
-            var identity = identity_value;
-            defer identity.deinit(t.allocator);
-            // The cached entry's lifetime id (…0001) was evicted, not reused.
-            try t.expectEqualStrings("00000000000000000000000000000002", identity.origin_id);
-        },
-        .failure => return error.UnexpectedFailure,
-    }
-    thread.join();
+    var script = AttachScript{ .listener = -1, .answer = .{ .ok, "{\"ok\":true,\"panel_only\":true,\"origin_name\":\"new-origin\",\"origin_id\":\"" ++ NEW_LIFETIME ++ "\"}" } };
+    var outcome = try script.identify(&pool, path, "reused");
+    if (outcome != .identity) return error.UnexpectedFailure;
+    defer outcome.identity.deinit(t.allocator);
+    // The cached entry's lifetime id was evicted, not reused.
+    try t.expectEqualStrings(NEW_LIFETIME, outcome.identity.origin_id);
     try t.expectEqual(@as(usize, 1), pool.entries.items.len);
-    try t.expectEqualStrings("00000000000000000000000000000002", pool.entries.items[0].origin_id);
+    try t.expectEqualStrings(NEW_LIFETIME, pool.entries.items[0].origin_id);
 }
 
-test "paneldrive reports stale inherited identity and never adopts a replacement" {
+test "paneldrive caches nothing for a stale inherited identity or an attach reply without one" {
     const t = std.testing;
     var saved_session: EnvSave = .{};
     try saved_session.override("SKETERM_SESSION", "reused");
     defer saved_session.restore();
     var saved_id: EnvSave = .{};
-    try saved_id.override("SKETERM_SESSION_ORIGIN_ID", "00000000000000000000000000000001");
+    try saved_id.override("SKETERM_SESSION_ORIGIN_ID", OLD_LIFETIME);
     defer saved_id.restore();
-
     var path_buf: [256:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-panel-stale-{d}.sock", .{c.getpid()}, 0);
-    _ = c.unlink(path.ptr);
-    defer _ = c.unlink(path.ptr);
-    const listener = try attachMetadataListener(path);
-    defer _ = c.close(listener);
-    var saw_fence: std.atomic.Value(bool) = .init(false);
-    const thread = try std.Thread.spawn(.{}, IdentityRefusalScript.run, .{IdentityRefusalScript{
-        .listener = listener,
-        .saw_fence = &saw_fence,
-    }});
-    defer thread.join();
-
-    var pool = Pool.init(t.allocator);
-    defer pool.deinit();
-    const outcome = try pool.identifyUntil(t.allocator, .{
-        .socket = @constCast(path),
-        .session = "reused",
-        .source = .environment,
-    }, clock.nowMs() + 2_000);
-    switch (outcome) {
-        .failure => |failure| try t.expectEqual(FailureKind.identity_mismatch, failure.kind),
-        .identity => |identity_value| {
-            var identity = identity_value;
-            identity.deinit(t.allocator);
-            return error.UnexpectedIdentity;
-        },
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-panel-refused-{d}.sock", .{c.getpid()}, 0);
+    inline for (.{
+        // A replacement session under the same name is never adopted.
+        .{ "reused", OLD_LIFETIME, .{ .err, "{\"error\":\"session origin identity changed\"}" }, FailureKind.identity_mismatch },
+        .{ "requested-alias", "", .{ .ok, "{\"ok\":true,\"panel_only\":true}" }, FailureKind.malformed_attach },
+    }) |case| {
+        var pool = Pool.init(t.allocator);
+        defer pool.deinit();
+        var script = AttachScript{ .listener = -1, .answer = case[2] };
+        const outcome = try script.identify(&pool, path, case[0]);
+        if (outcome != .failure) return error.UnexpectedIdentity;
+        try t.expectEqual(case[3], outcome.failure.kind);
+        try t.expectEqualStrings(case[1], std.mem.sliceTo(&script.fence, 0));
+        try t.expectEqual(@as(usize, 0), pool.entries.items.len);
     }
-    try t.expect(saw_fence.load(.acquire));
-    try t.expectEqual(@as(usize, 0), pool.entries.items.len);
-}
-
-test "paneldrive classifies missing attach identity as malformed and caches nothing" {
-    const t = std.testing;
-    var path_buf: [256:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/sketerm-panel-malformed-{d}.sock", .{c.getpid()}, 0);
-    _ = c.unlink(path.ptr);
-    defer _ = c.unlink(path.ptr);
-    const listener = try attachMetadataListener(path);
-    defer _ = c.close(listener);
-    const thread = try std.Thread.spawn(.{}, AttachMetadataScript.run, .{AttachMetadataScript{
-        .listener = listener,
-        .reply = "{\"ok\":true,\"panel_only\":true}",
-    }});
-    var pool = Pool.init(t.allocator);
-    defer pool.deinit();
-    const origin = Origin{ .socket = @constCast(path), .session = "requested-alias", .source = .environment };
-    const outcome = try pool.identifyUntil(t.allocator, origin, clock.nowMs() + 2_000);
-    switch (outcome) {
-        .failure => |failure| try t.expectEqual(FailureKind.malformed_attach, failure.kind),
-        .identity => |identity_value| {
-            var identity = identity_value;
-            identity.deinit(t.allocator);
-            return error.UnexpectedIdentity;
-        },
-    }
-    thread.join();
-    try t.expectEqual(@as(usize, 0), pool.entries.items.len);
 }
 
 const TimeoutScript = struct {
@@ -937,95 +869,48 @@ const SingleReplyScript = struct {
     }
 };
 
-test "paneldrive rejects malformed valid-JSON response shapes and missing panel ids" {
+test "paneldrive reads what a reply says of the delivery, and drops a connection whose reply it cannot read" {
     const t = std.testing;
-    for ([_][]const u8{
-        "[]",
-        "{}",
-        "{\"ok\":\"yes\"}",
-        "{\"ok\":true}",
-        "{\"ok\":true,\"panel_id\":0}",
-        "{\"ok\":false}",
-    }) |bad_reply| {
+    const Case = struct { reply: []const u8, op: panelrpc.Op = .show, failure: ?FailureKind = .malformed_reply, detail: []const u8 = "", kept: usize = 0 };
+    for ([_]Case{
+        .{ .reply = "[]" },
+        .{ .reply = "{}" },
+        .{ .reply = "{\"ok\":\"yes\"}" },
+        .{ .reply = "{\"ok\":true}" },
+        .{ .reply = "{\"ok\":true,\"panel_id\":0}" },
+        .{ .reply = "{\"ok\":false}" },
+        .{
+            .reply = "{\"ok\":false,\"error\":\"presenter disconnected\",\"failure_class\":\"uncertain_delivery\",\"mutation_may_have_applied\":true,\"resend_safe\":false}",
+            .op = .patch,
+            .failure = .delivery_uncertain,
+            .detail = "failure_class=uncertain_delivery",
+            .kept = 1,
+        },
+        .{ .reply = "{\"ok\":false,\"error\":\"queue full\",\"failure_class\":\"pre_delivery\",\"mutation_may_have_applied\":false,\"resend_safe\":true}", .failure = null, .kept = 1 },
+    }) |case| {
+        errdefer std.debug.print("reply: {s}\n", .{case.reply});
         var pair: [2]c_int = undefined;
         try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
         var pool = Pool.init(t.allocator);
         defer pool.deinit();
-        try addTestEntry(&pool, "/tmp/shape.sock", "s", pair[0]);
-        const thread = try std.Thread.spawn(.{}, SingleReplyScript.run, .{SingleReplyScript{
-            .fd = pair[1],
-            .json = bad_reply,
-        }});
-
-        const origin = Origin{ .socket = @constCast("/tmp/shape.sock"), .session = "s", .source = .environment };
-        const outcome = try pool.callAt(t.allocator, origin, .show, "{\"cmd\":\"panel-show\"}", 2_000);
+        try addTestEntry(&pool, "/tmp/reply.sock", "s", pair[0]);
+        const thread = try std.Thread.spawn(.{}, SingleReplyScript.run, .{SingleReplyScript{ .fd = pair[1], .json = case.reply }});
+        const origin = Origin{ .socket = @constCast("/tmp/reply.sock"), .session = "s", .source = .environment };
+        const outcome = try pool.callAt(t.allocator, origin, case.op, if (case.op == .patch) "{\"cmd\":\"panel-patch\"}" else "{\"cmd\":\"panel-show\"}", 2_000);
+        thread.join();
         switch (outcome) {
             .failure => |failure| {
-                try t.expectEqual(FailureKind.malformed_reply, failure.kind);
+                try t.expectEqual(case.failure, failure.kind);
                 try t.expect(failure.uncertain());
+                try t.expect(std.mem.indexOf(u8, failure.detail, case.detail) != null);
             },
             .reply => |reply| {
-                t.allocator.free(reply.json);
-                return error.UnexpectedReply;
+                defer t.allocator.free(reply.json);
+                try t.expect(case.failure == null and reply.pre_delivery);
             },
         }
-        thread.join();
-        try t.expectEqual(@as(usize, 0), pool.entries.items.len);
+        try t.expectEqual(case.kept, pool.entries.items.len);
     }
-}
-
-test "paneldrive consumes daemon uncertain-delivery failures without retiring the connection" {
-    const t = std.testing;
-    var pair: [2]c_int = undefined;
-    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
-    var pool = Pool.init(t.allocator);
-    defer pool.deinit();
-    try addTestEntry(&pool, "/tmp/uncertain.sock", "s", pair[0]);
-    const thread = try std.Thread.spawn(.{}, SingleReplyScript.run, .{SingleReplyScript{
-        .fd = pair[1],
-        .json = "{\"ok\":false,\"error\":\"presenter disconnected\",\"failure_class\":\"uncertain_delivery\",\"mutation_may_have_applied\":true,\"resend_safe\":false}",
-    }});
-
-    const origin = Origin{ .socket = @constCast("/tmp/uncertain.sock"), .session = "s", .source = .environment };
-    const outcome = try pool.callAt(t.allocator, origin, .patch, "{\"cmd\":\"panel-patch\"}", 2_000);
-    switch (outcome) {
-        .failure => |failure| {
-            try t.expectEqual(FailureKind.delivery_uncertain, failure.kind);
-            try t.expect(failure.uncertain());
-            try t.expect(std.mem.indexOf(u8, failure.detail, "failure_class=uncertain_delivery") != null);
-        },
-        .reply => |reply| {
-            t.allocator.free(reply.json);
-            return error.UnexpectedReply;
-        },
-    }
-    thread.join();
-    try t.expectEqual(@as(usize, 1), pool.entries.items.len);
-}
-
-test "paneldrive reports a validated pre-delivery reply without retiring the connection" {
-    const t = std.testing;
-    var pair: [2]c_int = undefined;
-    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
-    var pool = Pool.init(t.allocator);
-    defer pool.deinit();
-    try addTestEntry(&pool, "/tmp/predelivery.sock", "s", pair[0]);
-    const thread = try std.Thread.spawn(.{}, SingleReplyScript.run, .{SingleReplyScript{
-        .fd = pair[1],
-        .json = "{\"ok\":false,\"error\":\"queue full\",\"failure_class\":\"pre_delivery\",\"mutation_may_have_applied\":false,\"resend_safe\":true}",
-    }});
-
-    const origin = Origin{ .socket = @constCast("/tmp/predelivery.sock"), .session = "s", .source = .environment };
-    const outcome = try pool.callAt(t.allocator, origin, .show, "{\"cmd\":\"panel-show\"}", 2_000);
-    switch (outcome) {
-        .reply => |reply| {
-            defer t.allocator.free(reply.json);
-            try t.expect(reply.pre_delivery);
-        },
-        .failure => return error.UnexpectedFailure,
-    }
-    thread.join();
-    try t.expectEqual(@as(usize, 1), pool.entries.items.len);
 }
 
 fn maxPanelDocument(allocator: std.mem.Allocator) ![]u8 {
