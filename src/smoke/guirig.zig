@@ -27,6 +27,7 @@ const clock = @import("../util/clock.zig");
 const ctlsock = @import("ctlsock.zig");
 const displaycli = @import("displaycli.zig");
 const lifetime = @import("../util/lifetime.zig");
+const mounts = @import("../util/mounts.zig");
 const pathz = @import("../util/pathz.zig");
 const patience = @import("patience.zig");
 const platform = @import("../util/platform.zig");
@@ -144,13 +145,19 @@ fn reap(child: c.pid_t, signal: c_int) void {
 }
 
 /// A helper the program left behind keeps a mount below the folder (a fake
-/// host's files, which are this machine's own), or still writes there, until
-/// it notices: never look into the folder before the mount is gone.
+/// host's files, which are this machine's own) and tries a lost connection
+/// for ever: unmounting ends it. Never look into the folder before the mount
+/// is gone.
 fn removeDir() void {
     var absent: u8 = 0;
     const until = clock.nowMs() + 10_000;
     while (absent < 2 and clock.nowMs() < until) : (_ = c.usleep(50_000)) {
-        if (std.mem.indexOf(u8, read("/proc/mounts") orelse continue, dir) != null) continue;
+        if (std.mem.indexOf(u8, read("/proc/mounts") orelse continue, dir) != null) {
+            var at: [1024]u8 = undefined;
+            if (mounts.within(dir, &at)) |mount|
+                _ = c.system((std.fmt.allocPrintSentinel(arena, "fusermount3 -u -z -- '{s}'", .{mount}, 0) catch continue).ptr);
+            continue;
+        }
         pathz.removeTree(dir);
         absent = if (c.access(dir, c.F_OK) == 0) 0 else absent + 1;
     }
