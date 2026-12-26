@@ -42,8 +42,9 @@ More rules keep the only copy of something, each with a test in `mux/jobs/oddfs_
   such a file is the source's is asked when it is found (`CrossCopy.oneFile`): behind a mount it gets its own times
   again, and the source, looked at on its own disk, changes with it if the two are one (`tellBy`; never look through
   the mount). Where that says nothing, or the mount refuses, a copy takes its place, unless its folder is the
-  source's (`mayCopyAgain`). What is in the job's own hidden folder is not asked about: this job wrote it. A merge
-  that was killed after its copy asks again, by copying again (`copyAll`), since no record says what was there.
+  source's (`mayCopyAgain`). What this job wrote is not asked about: its own hidden folder, and the files of a merge
+  in `<id>.wrote` beside the record (`rememberWritten`), which is kept only where a mount is in play. A merge that
+  was killed after its copy asks again, by copying again (`copyAll`), since no record says what was there.
 - A resumed copy drops nothing because its source is suddenly empty or another folder (`pruneStage`): that is what
   an unmounted disk looks like.
 - A record that says `destination_staged` is believed only while the hidden folder, or the copy that became of it, is

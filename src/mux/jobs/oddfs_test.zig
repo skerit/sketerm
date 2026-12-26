@@ -747,9 +747,9 @@ test "a cut between network mounts that was killed can go on, wherever that was"
         \\QUARANTINE: done
         \\24 there, 0 left, 24 kept
         \\PRE_SYNC: done
-        \\24 there, 0 left, 0 kept
+        \\24 there, 0 left, 24 kept
         \\QUARANTINE: done
-        \\24 there, 0 left, 0 kept
+        \\24 there, 0 left, 24 kept
         \\
     );
 }

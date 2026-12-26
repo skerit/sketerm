@@ -163,6 +163,11 @@ const CrossCopy = struct {
     /// The last folder that `mayCopyAgain` found to be none of the source's.
     apart_buf: [4096]u8 = undefined,
     apart_len: usize = 0,
+    /// The files that this job wrote into a folder which was there, also in earlier attempts (`fsjournal.wrotePath`):
+    /// they are not the source, where nobody could tell that of a file found there.
+    wrote: std.StringHashMapUnmanaged(void) = .empty,
+    wrote_names: std.ArrayListUnmanaged(u8) = .empty,
+    wrote_fd: c_int = -1,
     /// Whether something left the source without a copy.
     moved_by_name: bool = false,
     /// Set while a reconnect is being reported, so the notice reaches
@@ -237,6 +242,9 @@ const CrossCopy = struct {
         self.hash_seen.deinit(self.allocator);
         self.folders.deinit(self.allocator);
         if (self.trusted) |*set| set.deinit(self.allocator);
+        if (self.wrote_fd >= 0) _ = c.close(self.wrote_fd);
+        self.wrote.deinit(self.allocator);
+        self.wrote_names.deinit(self.allocator);
     }
 
     fn canceled(self: *CrossCopy) bool {
@@ -706,7 +714,8 @@ const CrossCopy = struct {
                             if (one) return self.ownFound(src_path, dst_path, self.surely(self.oneFolder(parentOf(src_path), parentOf(dst_path))));
                         } else {
                             if (self.retryable_transport or !self.mayCopyAgain(src_path, dst_path)) return false;
-                            self.replaced_own = true;
+                            const tree = self.tree;
+                            self.replaced_own = tree == null or !self.wrote.contains(src_path[tree.?.src.len + 1 ..]);
                         }
                     }
                     if (same and !self.replaced_own) {
@@ -919,6 +928,25 @@ const CrossCopy = struct {
     fn surely(self: *CrossCopy, answer: ?bool) bool {
         if (answer == null and !self.retryable_transport) self.fail_len = 0;
         return answer orelse false;
+    }
+
+    /// Read what earlier attempts wrote, and let this one add to it. Without it more is copied again, no less asked.
+    fn rememberWritten(self: *CrossCopy) void {
+        if (self.job_id == 0 or self.journal_dir.len == 0 or self.wrote_fd >= 0) return;
+        var z: [4096]u8 = undefined;
+        const path = fsjournal.wrotePath(&z, self.journal_dir, self.job_id) catch return;
+        self.wrote_fd = c.open(path, c.O_RDWR | c.O_CREAT | c.O_APPEND | c.O_CLOEXEC, @as(c.mode_t, 0o600));
+        if (self.wrote_fd < 0) return;
+        var chunk: [16384]u8 = undefined;
+        while (true) {
+            const n = c.read(self.wrote_fd, &chunk, chunk.len);
+            if (n <= 0) break;
+            self.wrote_names.appendSlice(self.allocator, chunk[0..@intCast(n)]) catch return;
+        }
+        // The last one may be a part of a name after a power cut. With a slash it is that of no file.
+        var rest: []const u8 = self.wrote_names.items;
+        while (std.mem.indexOfScalar(u8, rest, 0)) |end| : (rest = rest[end + 1 ..]) self.wrote.put(self.allocator, rest[0..end], {}) catch return;
+        if (rest.len > 0) _ = c.write(self.wrote_fd, "/\x00", 2);
     }
 
     /// Whether a copy may take the place of the file found at `dst_path`, of which nobody can tell whether it is
@@ -1714,9 +1742,10 @@ const CrossCopy = struct {
         if (self.trusted) |*set| set.deinit(self.allocator);
         self.trusted = std.DynamicBitSetUnmanaged.initEmpty(self.allocator, root_at + 1) catch null;
         self.tree = .{ .manifest = manifest, .src = src_root, .dst = dst_root };
-        if (self.move and !root_ours and !self.staged and self.tellBy(src_root, dst_root) != .numbers) {
-            if (self.surely(self.oneFolder(src_root, dst_root))) return self.nothingMoved("the source", dst_root, true);
+        if (self.move and !self.staged and self.tellBy(src_root, dst_root) != .numbers) {
+            if (!root_ours and self.surely(self.oneFolder(src_root, dst_root))) return self.nothingMoved("the source", dst_root, true);
             if (self.retryable_transport) return false;
+            self.rememberWritten();
         }
         for (manifest.items.items, 0..) |*item, at| {
             self.begun = at + 1;
@@ -1755,6 +1784,11 @@ const CrossCopy = struct {
                 .file => {
                     const fresh = if (std.fs.path.dirname(item.rel)) |rel| if (manifest.indexOf(rel)) |i| ours.isSet(i) else false else root_ours;
                     if (!self.copyFile(sp, dp, item.size, allow_resume, false, fresh)) return false;
+                    if (self.wrote_fd >= 0 and !self.found_file) {
+                        var name_buf: [4096]u8 = undefined;
+                        const line = std.fmt.bufPrint(&name_buf, "{s}\x00", .{item.rel}) catch "";
+                        _ = c.write(self.wrote_fd, line.ptr, line.len);
+                    }
                     if (!self.staged and (self.found_file or self.replaced_own)) if (self.trusted) |*set| {
                         if (self.found_file) set.set(at);
                         set.set(if (std.fs.path.dirname(item.rel)) |rel| manifest.indexOf(rel) orelse root_at else root_at);
@@ -3405,6 +3439,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     }
     if (!persistCrossPhase(spec, "source_deleted", &cc.progress, durable))
         return emitError("source was deleted but the durable move phase could not be saved");
+    if (cc.wrote_fd >= 0) fsjournal.clearWrote(spec.journal_dir, spec.job_id);
     emitCopyDone(&cc.progress);
     return 0;
 }
