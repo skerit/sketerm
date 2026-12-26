@@ -7,8 +7,9 @@ it.** Only Claude Code's own Read shows them by itself: nib's tools, grep and th
 These folders have one: `src/filebrowser`, `src/grid`, `src/ipc`, `src/lsp`, `src/mux`,
 `src/render`, `src/ui`, `src/ui/browser`, `src/web`.
 
-This file holds what is expensive to break. The detail behind it is in those files and in
-`docs/`; new detail goes there, wrapped under 100 columns (tools cut long lines).
+This file holds what is expensive to break. A new rule for one folder goes in that folder's file,
+new detail in `docs/` (for ipc, mux and web in `docs/internals/`): a `CLAUDE.md` is read in full
+every time. Wrap both under 100 columns (tools cut long lines).
 
 ## Project
 
@@ -22,10 +23,10 @@ without GTK (`zig build mcp-standalone`). `sketerm-web` and `sketerm-files` are 
 argv0 identity hardlinks to the GUI.
 
 - **`sketerm-mux` links libc only.** Never hard-link GTK/GLib/freetype, EGL/GLES/libdrm,
-  gdk-pixbuf, libopus or a video codec (x264, SVT-AV1, libavcodec: all dlopen'd) into it. What it
-  imports (`src/mux`, `src/parser`, `src/grid`, `src/config.zig`, `src/lsp/servers.zig`) stays
-  free of GTK and GLib. Run `ldd` on it after touching its dependency graph;
-  `zig build mux-portable` is the musl check.
+  gdk-pixbuf, libopus or a video codec (x264, SVT-AV1, libavcodec: all dlopen'd) into it. All it
+  imports stays free of GTK and GLib: `src/mux`, `src/parser`, `src/grid`, `src/config.zig`, and
+  parts of `src/ipc`, `src/web`, `src/editor` and `src/lsp`. Run `ldd` on it after touching its
+  dependency graph; `zig build mux-portable` is the musl check.
 - Tree-sitter grammars are downloaded by the build and never committed. What links what:
   `docs/building.md`.
 
@@ -71,8 +72,8 @@ a rig runs once, before a branch lands. **Before landing, `zig build test check-
 for the unit tests.
 
 - **A new test file belongs in BOTH roots**, `src/tests.zig` and `src/tests_core.zig`. Only what
-  reaches `ui/` or `render/` is in `tests.zig` alone, and CEF-typed code in `src/webengine.zig`
-  alone. A gate fails the build otherwise.
+  needs the GUI (`ui/`, `render/` and a few listed files) is in `tests.zig` alone, and CEF-typed
+  code in `src/webengine.zig` alone. A gate fails the build otherwise.
 - Tests run beside each other and beside other trees: a name in `/tmp` holds the pid or comes
   from `pathz.TempDir`.
 - A new rig stage gets a part, or a place in one. Its waits go through `src/smoke/patience.zig`:
@@ -85,8 +86,9 @@ for the unit tests.
 - **The GUI is always a mux client.** Every terminal, local OR remote, is a session owned by the
   `sketerm-mux` daemon, which does the PTY read and the parse. The GUI owns no PTY and has no
   parser or worker thread per pane: `Terminal` is `initRemote` only, applies parsed EVENTS to
-  `Screen` and swaps the grid on a SNAPSHOT. The old in-process path (worker thread, ring,
-  cross-thread wakeup) was removed; don't reintroduce it.
+  `Screen` and swaps the grid on a SNAPSHOT. Closing a tab kills its session; a crashed GUI
+  leaves it running. The old in-process path (worker thread, ring, cross-thread wakeup) was
+  removed; don't reintroduce it.
 - **Threading rule: never block the GLib main loop.** All GTK/GDK/GL/Screen/ImageStore state
   lives on the main thread; the daemon socket is non-blocking and watched. The one exception is a
   short-lived **detached** worker for blocking IO or a long parse that touches none of that
@@ -148,7 +150,8 @@ of the folder's file: read the sections that cover the code you are about to cha
   - Any process hosting a `Daemon` must answer `--keep` (display keepers are spawned as its own
     `/proc/self/exe`).
   - The broker↔worker channel is `platform.controlSocketpair`, NOT a raw `socketpair` (Darwin has
-    no AF_UNIX SEQPACKET). "Channel gone" is `n <= 0`, never `n == 0`.
+    no AF_UNIX SEQPACKET). A closed peer reads as -1 there, so "channel gone" is `n <= 0`, never
+    `n == 0`.
   - Every autostart path runs `relisten.reclaim` first. It signals ONLY a daemon holding a live
     `mux-daemons/<pid>.json` record: an older orphan holds the user's shells and must never be
     signalled or killed.
@@ -158,8 +161,8 @@ of the folder's file: read the sections that cover the code you are about to cha
     execute AND initialize.
   - Only `--ozone-platform=wayland` gives dma-buf frames; a headless run proves nothing about the
     GPU path.
-  - CEF paces itself; external begin frames cost input latency and must not become the default
-    again.
+  - CEF paces itself; external begin frames cost a constant ~30 ms of input latency and must not
+    become the default again.
   - Frames are `GdkTexture`s in GTK's scene graph, never a `GtkGLArea` (its integer scale factor
     resamples twice on fractional displays).
   - A blocking-webRequest decision is answered by the extension's background page INSIDE the
@@ -177,9 +180,9 @@ of the folder's file: read the sections that cover the code you are about to cha
     `lsp/position.zig`.
   - `didChange` ranges are captured PRE-edit and queued DESCENDING by offset. Responses are
     revision-stamped and dropped when stale; a missing server degrades silently.
-- **`src/machines`** and its windows (`docs/computers.md`): looking at other computers must never
-  cost a login, and closing a WINDOW must not forget a session: a logout closes every window
-  first.
+- **`src/machines`** and its windows (`docs/computers.md`; rules in `src/ui/CLAUDE.md`): looking
+  at other computers must never cost a login, and closing a WINDOW must not forget a session: a
+  logout closes every window first.
 
 ## Memory ownership
 
@@ -199,7 +202,8 @@ Widget lifetimes in full, with worked examples: `src/ui/CLAUDE.md`.
   2. disconnect at teardown, only where a single choke point reaches it on EVERY path;
   3. a liveness fence, for idles, timers, socket replies and cross-thread handbacks.
 
-  Never 1 and 2 on one signal connection: the disconnect IS the free.
+  Don't combine 1 and 2 on one signal connection: the disconnect IS the free, and data meant to
+  survive it is gone. Disconnecting in order to free is fine.
 - **`Pane.severFaces()` is the single entry point before a pane's widgets are destroyed**, called
   by every path that does so. A new face is a `paneface.Faces` slot plus a line in `severFaces`,
   never code at the call sites.
@@ -208,8 +212,8 @@ Widget lifetimes in full, with worked examples: `src/ui/CLAUDE.md`.
 - A heap context of a GTK signal carries its own `allocator` and passes a destroy callback:
   `cast.destroyCtx(T)` when it owns nothing else.
 - **Unsaved editor text is dropped only after somebody was asked.** A new path that destroys an
-  editor face uses `deferPaneDiscard`, `winfaces.paneDirtyCount` or `winfaces.closeToll`. The
-  editor's own window asks nothing because it keeps everything.
+  editor face uses `deferPaneDiscard`, `winfaces.paneDirtyCount` or `winfaces.closeToll`. With
+  `editor_restore_session` the editor's own window asks only about what it could not write.
 - **A file the USER owns is replaced through `pathz.resolveLinks`**, so a link
   (`~/.zshrc -> dotfiles/zshrc`) stays a link and its target gets the text. App-owned state keeps
   replacing whatever is at the path.
@@ -221,17 +225,21 @@ The user's real daemon and shells run on this machine. The first four rules prot
 - **NEVER `pkill`/`killall`/`pgrep -f` on ANY "sketerm" name, including `pkill -x sketerm-mux`.**
   A by-name kill destroys the USER's real daemon and durable sessions (their running work). There
   is no safe `pkill` here. End a test instance by exact PID only: launch it under an isolated
-  `XDG_RUNTIME_DIR` and keep the GUI's pid; for its daemon, list read-only with
-  `pgrep -x sketerm-mux` and kill ONLY the pid whose `/proc/<pid>/environ` contains YOUR isolated
-  `XDG_RUNTIME_DIR=`. When unsure, leave it running.
-- **ALWAYS isolate `XDG_CONFIG_HOME`/`XDG_STATE_HOME`** (Preferences saves by itself and would
-  overwrite the real config.conf) **and set `SKETERM_APP_ID`**, or GApplication uniqueness reuses
-  a live instance.
+  `XDG_RUNTIME_DIR`, note the GUI's pid at launch and kill just that; for its daemon, list
+  read-only with `pgrep -x sketerm-mux` and kill ONLY the pid whose `/proc/<pid>/environ` contains
+  YOUR isolated `XDG_RUNTIME_DIR=`. A daemon that looks abandoned may hold the user's shells. When
+  unsure, leave it running.
+- **ALWAYS isolate `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`** (Preferences saves
+  by itself and would overwrite the real config.conf) **and set `SKETERM_APP_ID`**, or
+  GApplication uniqueness reuses a live instance. Do it before `display create`: that hands back
+  the caller's `XDG_RUNTIME_DIR`, and with the real one the GUI joins the user's daemon. Unset a
+  pane's `SKETERM_SOCKET`, `SKETERM_MUX_SOCKET`, `SKETERM_SESSION` and `SKETERM_PANE_ID`: they
+  name the user's own.
 - **Keep an isolated socket path SHORT**, like `/tmp/<short>/sketerm/mux.sock`. `sockaddr_un`
   caps at ~108 bytes; a daemon under a deep path fails to bind (`BadPath`) and the GUI then
   silently autostarts the INSTALLED daemon instead.
 - **On macOS pass an explicit short `--socket`** and point the GUI at it: the runtime dir derives
-  from `TMPDIR` there, so the XDG variables alone reach the user's REAL daemon.
+  from the user's temp folder there, so isolated config and state alone reach the REAL daemon.
 - **Headless GUI testing: sketerm is its own display. NEVER Xvfb, never `GDK_BACKEND=x11`, never
   xdotool.** X11 changes the code under test: GTK picks another input method there, and a run
   went green while dead keys were broken everywhere real. Use `sketerm-mux display create --name
