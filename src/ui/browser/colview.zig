@@ -1221,28 +1221,11 @@ pub fn anchorRow(tab: *BTab, path: []const u8) void {
     var it = boundRows(tab);
     while (it.next()) |br| {
         if (br.data.kind != .entry or !std.mem.eql(u8, br.data.path, path)) continue;
-        return anchorBound(tab, br);
-    }
-}
-
-fn anchorBound(tab: *BTab, br: BoundRow) void {
-    const cellobj = c.g_object_get_data(@ptrCast(@alignCast(br.root)), "sketerm-cellobj") orelse return;
-    const pos = c.gtk_column_view_cell_get_position(@ptrCast(@alignCast(cellobj)));
-    if (pos != c.GTK_INVALID_LIST_POSITION) scrollToFixed(tab, pos, c.GTK_LIST_SCROLL_NONE);
-}
-
-/// Undo the scrolling that GTK planned for the next layout: a list that gets
-/// the focus for the first time takes it on the first row it has a widget
-/// for, above the ones on screen, and goes there.
-pub fn holdPlace(tab: *BTab) void {
-    if (scrollToKeep(tab) == null) return;
-    var it = boundRows(tab);
-    while (it.next()) |br| {
-        const list = c.gtk_widget_get_parent(br.row) orelse continue;
-        const middle = @as(f32, @floatFromInt(c.gtk_widget_get_height(list))) / 2;
-        var at: c.graphene_rect_t = undefined;
-        if (c.gtk_widget_compute_bounds(br.row, list, &at) == 0) continue;
-        if (at.origin.y <= middle and at.origin.y + at.size.height > middle) return anchorBound(tab, br);
+        const cellobj = c.g_object_get_data(@ptrCast(@alignCast(br.root)), "sketerm-cellobj") orelse return;
+        const pos = c.gtk_column_view_cell_get_position(@ptrCast(@alignCast(cellobj)));
+        if (pos == c.GTK_INVALID_LIST_POSITION) return;
+        scrollToFixed(tab, pos, c.GTK_LIST_SCROLL_NONE);
+        return;
     }
 }
 
@@ -2351,6 +2334,48 @@ fn scrollToKeep(tab: *BTab) ?f64 {
     return if (value > 0) value else null;
 }
 
+/// The scroller of what `tab` shows, rows or tiles.
+fn shownScroller(tab: *const BTab) *c.GtkWidget {
+    return if (tab.view_mode == .icons) tab.flow_scroller orelse tab.scroller else tab.scroller;
+}
+
+/// Where `tab` is scrolled to, for `holdPlace`: past every value at the end,
+/// which is the end in a lower window as well.
+pub fn placeOf(tab: *const BTab) f64 {
+    const vadj = c.gtk_scrolled_window_get_vadjustment(@ptrCast(@alignCast(shownScroller(tab)))) orelse return 0;
+    const value = c.gtk_adjustment_get_value(vadj);
+    const end = c.gtk_adjustment_get_upper(vadj) - c.gtk_adjustment_get_page_size(vadj);
+    return if (value > 0 and value > end - 1) std.math.floatMax(f64) else value;
+}
+
+/// Keep `tab` at `value`, its `placeOf` before it went to another window,
+/// through its first frames there. GTK moves the list in them: its
+/// anchor row keeps its share of a height that is another now, the row that
+/// gets the focus is brought on screen, and of the rows that the first render
+/// replaced it only guesses the places.
+pub fn holdPlace(tab: *BTab, value: f64) void {
+    const held = tab.view.allocator.create(HeldPlace) catch return;
+    held.* = .{ .allocator = tab.view.allocator, .value = value };
+    _ = c.gtk_widget_add_tick_callback(shownScroller(tab), @ptrCast(&onHeldTick), @ptrCast(held), cast.destroyCtx(HeldPlace));
+}
+
+/// Owned by its tick callback, which goes with the scroller.
+const HeldPlace = struct {
+    allocator: std.mem.Allocator,
+    value: f64,
+    /// Enough for the layout and the render after a move, and over before
+    /// anybody turns a wheel there.
+    frames: u8 = 8,
+};
+
+fn onHeldTick(scroller: *c.GtkWidget, _: ?*c.GdkFrameClock, user: ?*anyopaque) callconv(.c) c.gboolean {
+    const held = cast.userData(HeldPlace, user);
+    const vadj = c.gtk_scrolled_window_get_vadjustment(@ptrCast(@alignCast(scroller))) orelse return 0;
+    c.gtk_adjustment_set_value(vadj, held.value);
+    held.frames -= 1;
+    return @intFromBool(held.frames > 0);
+}
+
 // ── keyboard cursor preservation ─────────────────────────────────
 
 /// GTK's keyboard cursor across a splice that replaces or removes the
@@ -2380,6 +2405,20 @@ pub const FocusKeep = struct {
             @memcpy(k.buf[0..f.data.path.len], f.data.path);
             k.len = f.data.path.len;
         }
+        return k;
+    }
+
+    /// The cursor of a listing that goes to another window. Pressing the tab
+    /// to drag it took the focus out of the rows, so the row that was
+    /// selected last stands in for it then.
+    pub fn captureForMove(tab: *BTab) ?FocusKeep {
+        if (tab.view_mode == .icons) return null;
+        if (capture(tab, 0, itemCount(tab))) |k| return k;
+        const path = tab.selected.last() orelse return null;
+        var k: FocusKeep = .{ .pos = positionForPath(tab, path) orelse return null };
+        if (path.len > k.buf.len) return null;
+        @memcpy(k.buf[0..path.len], path);
+        k.len = path.len;
         return k;
     }
 

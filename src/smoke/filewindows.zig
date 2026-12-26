@@ -89,6 +89,12 @@ fn select(rig: *Rig, files: FilesPane, name: []const u8) error{Failed}!void {
     if (!files.selectedIs(name, 10_000)) return rig.fail("a click did not select {s}", .{name});
 }
 
+/// Press an arrow key in `files`; the cursor has to be next to the row called `name`.
+fn cursorGoes(rig: *Rig, files: FilesPane, key: []const u8, name: []const u8) error{Failed}!void {
+    rig.app.pressKey(files.win, key) catch return rig.fail("no key reached the file manager", .{});
+    if (!files.selectedIs(name, 5_000)) return rig.fail("{s} did not go to {s}", .{ key, name });
+}
+
 /// Somewhere below the few rows of `files`.
 fn space(rig: *Rig, files: FilesPane) error{Failed}!struct { x: f64, y: f64 } {
     const w = rig.app.winById(files.win) orelse return rig.fail("a window of the file manager is gone", .{});
@@ -105,8 +111,10 @@ pub fn folders(rig: *Rig) error{Failed}!void {
     const top = rig.text("{s}/moves", .{rig.rt});
     for ([_][]const u8{ "", "/MEADOW", "/HARBOR", "/HARBOR/INNER" }) |dir|
         if (c.mkdir(rig.text("{s}{s}", .{ top, dir }), 0o700) != 0) return rig.fail("the folders could not be made", .{});
-    for ([_][]const u8{ "MEADOW/FIRST.txt", "HARBOR/INNER/THIRD.txt", "HARBOR/INNER/FOURTH.txt" }) |file|
+    for ([_][]const u8{ "MEADOW/FIRST.txt", "MEADOW/OTTER.txt", "MEADOW/PLANT.txt", "HARBOR/INNER/SECOND.txt", "HARBOR/INNER/THIRD.txt", "HARBOR/INNER/FOURTH.txt" }) |file|
         writeFile(rig.text("{s}/{s}", .{ top, file }), "text\n", 0o600) catch return rig.fail("the folders could not be filled", .{});
+    // More than a window shows.
+    for (10..70) |n| writeFile(rig.text("{s}/MEADOW/NOTE{d}.txt", .{ top, n }), "text\n", 0o600) catch return rig.fail("the folders could not be filled", .{});
 
     // Out of a terminal: the second folder joins the window of the first, unless it is asked for in one of its own.
     _ = try rig.launch(&.{});
@@ -146,6 +154,7 @@ pub fn folders(rig: *Rig) error{Failed}!void {
     try manager.shows(two, "INNER", 1, 2);
     try manager.shows(one, "MEADOW", 0, 1);
     if (!two.selectedIs("THIRD.txt", 5_000)) return rig.fail("the folder tab lost its selection on the way", .{});
+    try cursorGoes(rig, two, "Up", "SECOND.txt");
     rig.app.pressKey(two.win, "alt+Left") catch return rig.fail("no key reached the second window", .{});
     try manager.shows(two, "HARBOR", 1, 2);
     rig.app.pressKey(two.win, "alt+Right") catch return rig.fail("no key reached the second window", .{});
@@ -162,7 +171,10 @@ pub fn folders(rig: *Rig) error{Failed}!void {
     rig.app.dragDnd(two.win, tab.x, tab.y, first.x - 10, first.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
     try manager.shows(two, "INNER", 0, 2);
 
-    // The last folder of a window goes by the palette, and the window with it.
+    // The last folder of a window goes by the palette, and the window with it. The folder stays where it was
+    // scrolled to, and its keyboard cursor on its row.
+    try select(rig, one, "FIRST.txt");
+    try cursorGoes(rig, one, "End", "PLANT.txt");
     for (0..3) |_| {
         rig.app.focusWindow(one.win) catch return rig.fail("the first window could not be activated", .{});
         try manager.action("command_palette", one.pane);
@@ -179,12 +191,18 @@ pub fn folders(rig: *Rig) error{Failed}!void {
     }
     try rig.gone(one.win, "a window without a folder");
     try manager.shows(two, "MEADOW", 2, 3);
+    if (two.row("PLANT.txt", 15_000) == null) return rig.fail("the folder that moved was scrolled", .{});
+    try cursorGoes(rig, two, "Up", "OTTER.txt");
 
-    // Out of every window it gets one of its own.
+    // Out of every window it gets one of its own, and there it stays at the top.
+    try cursorGoes(rig, two, "Home", "FIRST.txt");
+    try select(rig, two, "NOTE13.txt");
     tab = two.control(.folder_tab, 10_000) orelse return rig.fail("three folders have no row of tabs", .{});
     rig.app.dragDndOut(two.win, tab.x, tab.y, 1) catch return rig.fail("the folder tab could not be dragged out", .{});
     const three = try manager.window("the dragged folder's", "MEADOW");
     try manager.shows(two, "HARBOR", 1, 2);
+    if (three.row("FIRST.txt", 15_000) == null) return rig.fail("the folder that was dragged was scrolled", .{});
+    try cursorGoes(rig, three, "Down", "NOTE14.txt");
 
     // A folder of another computer takes its connection along: nothing is dialled, and what changes there is seen.
     rig.app.focusWindow(three.win) catch return rig.fail("the third window could not be activated", .{});

@@ -112,7 +112,9 @@ Gotchas that bite:
   dialog or timer that belongs to a tab has the TAB as its user data and asks it for its view, never the view
   itself. And a new `BrowserView` field that leads to a tab or a `HostConn` gets an answer in `tabmove.zig`: what
   goes along, or why it stays; a test there names the field that has none. Work without a tab of its own (jobs,
-  undo, transfers) goes with the nearest folder (`filebrowser/tabmoves.zig` `takes`).
+  undo, transfers) goes with the nearest folder (`filebrowser/tabmoves.zig` `takes`). GTK keeps neither the
+  scroll place nor the keyboard cursor on the way: `carry` puts both back (`colview.holdPlace`,
+  `FocusKeep.captureForMove`). The e2e rig shows a lost place, a lost cursor only a real KWin.
 - **What a drag's end means differs per desktop** (`tabdrag.zig`, `tabmoves.becomesWindow`): KWin sends
   drop-performed and cancelled together for a drop that nobody wanted and only cancelled for Escape, Plasma's
   desktop takes every drag that is not called a Firefox tab, and every GTK window takes a root window drop, our own

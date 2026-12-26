@@ -26,6 +26,7 @@ const opbatch = @import("opbatch.zig");
 const conflict = @import("conflict.zig");
 const classicmenu = @import("classicmenu.zig");
 const mountbypass = @import("mountbypass.zig");
+const colview = @import("colview.zig");
 const CompareCtx = @import("compare.zig").CompareCtx;
 const winfaces = @import("../winfaces.zig");
 const remotectl = @import("../remotectl.zig");
@@ -122,6 +123,8 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     conflict.closeDialog(from);
     ops.cancelInlineRename(from, tab);
     const lost = tab.hc.state == .dead;
+    const place = colview.placeOf(tab);
+    const cursor = colview.FocusKeep.captureForMove(tab);
 
     m.all(.commit) catch unreachable;
     for (from.tabs.items, 0..) |t, i| if (t == tab) {
@@ -148,7 +151,8 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     m.resume_(to);
     m.resume_(from);
     winfaces.showBrowser(to);
-    @import("colview.zig").holdPlace(tab);
+    if (cursor) |*row| row.restore(tab);
+    colview.holdPlace(tab, place);
     if (unnamed) |file| say(to, "{s} keeps its name: Enter finishes a rename", .{file});
     if (m.stopped) |what| say(to, "{s} was stopped: this window is doing one already", .{what});
     if (from.tabs.items.len == 0) leaveEmpty(from);
