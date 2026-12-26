@@ -334,7 +334,7 @@ pub const Document = struct {
     }
 
     /// Install (or replace, matching on `ctx`) a pre-edit hook. Silent
-    /// no-op when both slots are taken by other contexts — that would
+    /// no-op when all four slots are taken by other contexts — that would
     /// be a programming error, and losing highlighting is preferable
     /// to aborting the editor.
     pub fn addObserver(self: *Document, ob: EditObserver) void {

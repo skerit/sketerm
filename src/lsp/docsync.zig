@@ -9,7 +9,7 @@
 //! problem the incremental highlighter has with Tree-sitter's
 //! `old_end_point`. So the queue is filled from
 //! `Document.EditObserver.before_apply`, the same hook and the same
-//! moment, and the editor's third observer slot exists for it.
+//! moment, through an observer of its own (`Document.addObserver`).
 //!
 //! ## Why a transaction's edits are queued in DESCENDING offset order
 //!
