@@ -776,7 +776,6 @@ const CrossCopy = struct {
             // A network mount says nothing when its server is full, or only later.
             const room = self.dst.statFs(parentOf(part)) catch null;
             const full = room != null and room.?.bavail *| room.?.frsize < size;
-            self.dst.deletePath(part) catch {};
             if (resumed_from > 0 or (allow_resume and self.begun > 0 and self.doubt == self.begun)) {
                 // The staged prefix did not belong to this source after
                 // all, or its computer lost what it got before a restart.
@@ -1609,6 +1608,8 @@ const CrossCopy = struct {
                 self.fail("source changed while copying: {s}", .{tailOf(sp)});
                 return false;
             }
+            // It was there. Copied again it could end below a disk that is not mounted.
+            if (self.again != .no and !(self.present(.dst, dp) orelse false)) return self.copyGone("{s} is missing", dp);
             const name = std.fs.path.basename(item.rel);
             if (twins.isSet(at)) if (self.statProbe(.dst, stat_arena.allocator(), dp)) |there| {
                 const alone = there.nlink == 1 or manifestKind(there.kind) == .dir;
@@ -1918,6 +1919,51 @@ const CrossCopy = struct {
             };
             return true;
         }
+    }
+
+    /// Whether the destination has what the record says that an earlier attempt put there. Where it has not, its disk
+    /// is not mounted, and what goes on would end in the folder below it.
+    fn stillThere(self: *CrossCopy, spec: Spec) bool {
+        const phase = fsjournal.phaseRank(spec.phase);
+        const hidden = spec.no_replace and phase < fsjournal.phaseRank("copied");
+        // Without a record of a step, only the bytes tell that it is not the first attempt.
+        if (if (hidden) spec.destination_stage.len == 0 else phase == 0 and spec.done == 0) return true;
+        const at = if (hidden) spec.destination_stage else spec.dst;
+        if (self.present(.dst, at) orelse false) {
+            if (hidden or phase >= fsjournal.phaseRank("copied")) return true;
+            // The place itself may be where a disk belongs.
+            var listing = self.dst.listRaw(at) catch return true;
+            defer listing.deinit();
+            if (listing.entries.len > 0) return true;
+        }
+        if (phase == fsjournal.phaseRank("destination_staged") and self.present(.dst, spec.dst) orelse false) return true;
+        var buf: [4096]u8 = undefined;
+        const part = std.fmt.bufPrint(&buf, "{s}" ++ PART_SUFFIX, .{at}) catch at;
+        if (phase < fsjournal.phaseRank("copied") and self.present(.dst, part) orelse false) return true;
+        return if (hidden) self.copyGone("what was copied to {s} is gone", parentOf(spec.dst)) else self.copyGone("{s} is missing", spec.dst);
+    }
+
+    fn copyGone(self: *CrossCopy, comptime what: []const u8, path: []const u8) bool {
+        self.unproven = true;
+        self.fail(what ++ "; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and {s} it again", .{
+            tailOf(path), if (self.move) "cut" else "copy",
+        });
+        return false;
+    }
+
+    /// Whether the folder that the source was in still is on the disk of the record.
+    fn sourceDiskThere(self: *CrossCopy, durable: CrossDurable, src_path: []const u8) bool {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const beside = self.statProbe(.src, arena.allocator(), parentOf(src_path)) orelse return false;
+        return beside.dev == durable.source_dev;
+    }
+
+    /// Whether the name is taken where nothing may be replaced.
+    fn taken(self: *CrossCopy, path: []const u8) bool {
+        if (!(self.present(.dst, path) orelse false)) return false;
+        self.failKind("exists", "destination exists: {s}", .{tailOf(path)});
+        return true;
     }
 
     /// Whether something is at `path`; null when that cannot be told.
@@ -3016,6 +3062,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     }
     if (spec.delete_src and journal_phase != 0 and journal_phase <= fsjournal.phaseRank("destination_staged") and !cc.adoptSaved(spec, &move_durable))
         return emitError("move could not persist its source identity");
+    if (journal_phase < fsjournal.phaseRank("copied") and !cc.stillThere(spec)) return cc.emitFailure();
     if (spec.delete_src and std.mem.eql(u8, spec.src_host, spec.dst_host) and
         (journal_phase == 0 or std.mem.eql(u8, spec.phase, "rename_planned")))
     {
@@ -3078,6 +3125,11 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         } else if (resume_phase >= fsjournal.phaseRank("quarantined") and CrossCopy.isNoEnt(cc.src)) {
             // Cleanup completed before its final phase write. What
             // is at the original path is what was left, or something new.
+            if (!cc.sourceDiskThere(durable, spec.src)) {
+                cc.unproven = true;
+                cc.fail("what is left of {s} is not there; is its disk mounted? If it is, all of it was moved: dismiss this", .{cc.name});
+                return cc.emitFailure();
+            }
             if (cc.present(.src, spec.src) orelse false) cc.progress.tell("what is in {s} now was not moved", .{cc.name});
             if (!persistCrossPhase(spec, "source_deleted", &cc.progress, durable))
                 return emitError("move completed but its durable phase could not be saved");
@@ -3087,6 +3139,17 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             cc.fail("cannot confirm quarantined source cleanup: {s}", .{tailOf(durable.quarantine)});
             return cc.emitFailure();
         }
+    }
+    if (spec.delete_src and resume_phase >= fsjournal.phaseRank("copied") and !cc.stillThere(spec)) {
+        if (cc.retryable_transport or !captured) return cc.emitFailure();
+        if (!cc.restoreQuarantine(spec.src, durable.quarantine)) return cc.emitFailure();
+        if (resume_phase == fsjournal.phaseRank("copied")) return cc.emitFailure();
+        // A part of it may be deleted, and nobody can say of what is left whether that has a copy.
+        cc.progress.tell("the rest of {s} was not moved: its copy is gone; is its disk mounted?", .{cc.name});
+        if (!persistCrossPhase(spec, "source_deleted", &cc.progress, durable))
+            return emitError("move stopped but its durable phase could not be saved");
+        emitCopyDone(&cc.progress);
+        return 0;
     }
     var root = cc.statProbe(.src, arena.allocator(), active_src) orelse {
         // Version-3 journals had no quarantine identity. Preserve their
@@ -3121,6 +3184,12 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         return cc.emitFailure();
     }
     const tree = std.mem.eql(u8, root.kind, "dir");
+    // A file may have been saved anew meanwhile, and is compared.
+    if (spec.delete_src and tree and !captured and resume_phase == fsjournal.phaseRank("copied") and !cc.isTheSource(durable, active_src, root)) {
+        cc.unproven = true;
+        _ = cc.sourceGone(active_src, false);
+        return cc.emitFailure();
+    }
     if (spec.delete_src and journal_phase >= fsjournal.phaseRank(if (spec.no_replace) "destination_staged" else "rename_planned") and
         !cc.tidy(&manifest, spec.dst, tree)) return cc.emitFailure();
     // Everything had its final name: what was changed since is copied again there, and the rest only looked at.
@@ -3130,6 +3199,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         .final => again = true,
         .nowhere => {
             if (cancelRequested(spec)) return finishMoveCancellation(allocator, spec);
+            if (cc.taken(spec.dst)) return cc.emitFailure();
             // Copied again, over what is still good in the hidden folder. The record keeps its phase, and says without
             // a fingerprint that the folder is not whole.
             resume_phase = 0;
@@ -3183,6 +3253,9 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     // retry, so an interrupted no-replace copy could never resume.
     const staged_root = spec.no_replace and !again and
         resume_phase < fsjournal.phaseRank("copied");
+    // What an earlier attempt installed was recognized above (`stageHolds`). Anything else at that name is somebody
+    // else's, also when it is the same: an identical file is no proof that this job put it there.
+    if (spec.no_replace and resume_phase == 0 and cc.taken(spec.dst)) return cc.emitFailure();
     cc.staged = staged_root;
     var copy_dst = spec.dst;
     if (staged_root) {
@@ -3201,13 +3274,6 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         if (resume_phase == 0 and spec.destination_stage.len != 0 and tree and
             !cc.pruneStage(&manifest, spec.src, copy_dst, cc.isTheSource(durable, spec.src, root))) return cc.emitFailure();
     }
-    // What an earlier attempt installed was recognized above (`stageHolds`). Anything else at that name is somebody
-    // else's, also when it is the same: an identical file is no proof that this job put it there.
-    if (spec.no_replace and resume_phase == 0 and cc.present(.dst, spec.dst) orelse false) {
-        cc.failKind("exists", "destination exists: {s}", .{tailOf(spec.dst)});
-        return cc.emitFailure();
-    }
-
     // A few files are synced one by one: a sync of the disk also waits for others.
     const many = tree and manifest.files >= settling.FROM_FILES;
     if (again) {
@@ -3218,7 +3284,16 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             if (captured and !cc.retryable_transport and !cc.canceled()) _ = cc.restoreQuarantine(spec.src, durable.quarantine);
             return cc.emitFailure();
         }
-    } else if (resume_phase == 0 and !cc.copyAll(spec.@"resume", &manifest, root, active_src, copy_dst, many)) return cc.emitFailure();
+    } else if (resume_phase == 0 and !cc.copyAll(spec.@"resume", &manifest, root, active_src, copy_dst, many)) {
+        // Nothing arrived, so the next attempt has nothing to find there (`stillThere`).
+        if (staged_root and spec.destination_stage.len == 0 and cc.progress.done == 0 and !cc.retryable_transport and !cc.canceled() and
+            cc.removeDestinationStage(copy_dst))
+        {
+            durable.destination_stage = "";
+            _ = persistCrossPhase(spec, "rename_planned", &cc.progress, durable);
+        }
+        return cc.emitFailure();
+    }
     if (staged_root and many and cc.settle_at.len == 0) cc.settleLater(cc.home[1]);
     if (staged_root) {
         stage_fingerprint_buf = CrossCopy.fingerprint(&manifest);

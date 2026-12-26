@@ -761,7 +761,7 @@ test "a cut of a folder into the one it is in replaces nothing before it is refu
 const broken_off =
     \\move='"delete_src":true,"resume":true'; new="$move,\"no_replace\":true"
     \\killjob() { for p in /proc/[0-9]*; do ! grep -qs -- --job $p/cmdline || kill -9 ${p#/proc/}; done; }
-    \\again() { job "$1" "$2" "$3" "$4$(grep -oE '"(phase|destination_stage|source_(quarantine|fingerprint|kind|dev|ino))":[^,}]*' jobs/1.json | sed 's/^/,/' | tr -d '\n')"; }
+    \\again() { job "$1" "$2" "$3" "$4$(grep -oE '"(phase|done|destination_stage|source_(quarantine|fingerprint|kind|dev|ino))":[^,}]*' jobs/1.json | sed 's/^/,/' | tr -d '\n')"; }
     \\broken() { rm -rf jobs; held "$@"; killjob; rm hold; wait; shift; eval "$between"; again "$@" | sed "s,$PWD/,,g"; }
     \\between=
     \\
@@ -1011,49 +1011,178 @@ test "a cut from a network mount that is mounted anew can go on, wherever it was
     );
 }
 
+/// `rounds HOW...` breaks a job off everywhere, starts it again after `$gone`, and once more after `$back`.
+const everywhere =
+    \\copy='"resume":true'; k=0
+    \\rounds() {
+    \\  for how in "$@"; do for at in PRE_SYNC PRE_INSTALL POST_INSTALL QUARANTINE DELETE; do
+    \\    case $how$at in *no_replace*) ;; *INSTALL) continue; esac
+    \\    case $how$at in *delete_src*) ;; *QUARANTINE|*DELETE) continue; esac
+    \\    k=$((k+1)); many $from/$k; case $how in *no_replace*) ;; *) mkdir $to/$k; echo old > $to/$k/old; esac
+    \\    between=$gone; echo "$k $at: $(broken SKETERM_FSJOB_${at}_DELAY_MS cross_copy $from/$k $to/$k "$how"), $(after)"
+    \\    eval "$back"; echo "  $(again cross_copy $from/$k $to/$k "$how" | sed "s,$PWD/,,g"), $(find $from -type f | wc -l) left, $(cat $to/$k/* | wc -l) there"; rm -rf $from/* $from/.sk*
+    \\  done; done
+    \\}
+    \\
+;
+
+test "a job goes on only where its copy is, not in the folder below a disk that is not mounted" {
+    try expect(broken_off ++ everywhere ++
+        \\mkdir s nas real; mount -t tmpfs none real; mount --bind real nas; from=s to=nas gone='umount nas' back='mount --bind real nas'
+        \\after() { echo $(find s/$k | wc -l) here, $(ls -A nas | wc -l) below; }
+        \\rounds "$new" "$move" "$copy,\"no_replace\":true"
+        \\# An attempt that wrote nothing left nothing to look for.
+        \\for what in "$new" "$copy,\"no_replace\":true"; do
+        \\  rm -rf jobs; many s/x; mount -o remount,ro,bind nas; job cross_copy s/x nas/x "$what" | sed 's/.*: //'; mount -o remount,rw,bind nas
+        \\  again cross_copy s/x nas/x "$what"; cat nas/x/* | wc -l; rm -r nas/x
+        \\done
+        \\# Another folder of that name is below.
+        \\rm -rf s real/*; mkdir s; gone='umount nas; mkdir nas/$k; echo mine > nas/$k/mine; echo old > nas/$k/3'; back='rm -r nas/*; mount --bind real nas'
+        \\after() { echo $(ls s/$k | wc -l) here, $(cat nas/$k/*); }
+        \\rounds "$new"
+        \\
+    ,
+        \\1 PRE_SYNC: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\  done, 0 left, 24 there
+        \\2 PRE_INSTALL: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\  done, 0 left, 24 there
+        \\3 POST_INSTALL: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\  done, 0 left, 24 there
+        \\4 QUARANTINE: error: nas/4 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\  done, 0 left, 24 there
+        \\5 DELETE: done, but the rest of 5 was not moved: its copy is gone; is its disk mounted?, 25 here, 0 below
+        \\  done, 24 left, 24 there
+        \\6 PRE_SYNC: error: nas/6 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\  done, 0 left, 25 there
+        \\7 QUARANTINE: error: nas/7 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\  done, 0 left, 25 there
+        \\8 DELETE: done, but the rest of 8 was not moved: its copy is gone; is its disk mounted?, 25 here, 0 below
+        \\  done, 24 left, 25 there
+        \\9 PRE_SYNC: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
+        \\  done, 24 left, 24 there
+        \\10 PRE_INSTALL: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
+        \\  done, 24 left, 24 there
+        \\11 POST_INSTALL: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
+        \\  done, 24 left, 24 there
+        \\read-only filesystem
+        \\done
+        \\24
+        \\read-only filesystem
+        \\done
+        \\24
+        \\12 PRE_SYNC: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
+        \\  done, 0 left, 24 there
+        \\13 PRE_INSTALL: error: destination exists: nas/13, 24 here, old mine
+        \\  done, 0 left, 24 there
+        \\14 POST_INSTALL: error: destination exists: nas/14, 24 here, old mine
+        \\  done, 0 left, 24 there
+        \\15 QUARANTINE: error: nas/15/1 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
+        \\  done, 0 left, 24 there
+        \\16 DELETE: done, but 9 was not moved: it or its copy was changed meanwhile, and 23 more like it, 24 here, old mine
+        \\  done, 24 left, 24 there
+        \\
+    );
+}
+
+test "a job goes on only with its own source, not with what is below a disk that is not mounted" {
+    try expect(broken_off ++ everywhere ++
+        \\mkdir stick to real; mount -t tmpfs none real; mount --bind real stick; from=stick to=to gone='umount stick' back='mount --bind real stick'
+        \\after() { echo $(ls -A stick | wc -l) below; }
+        \\rounds "$new" "$move"
+        \\rm -rf real/* to/*; gone='umount stick; mkdir stick/$k; echo mine > stick/$k/mine; echo $k > stick/$k/3'; back='rm -r stick/*; mount --bind real stick'
+        \\after() { echo $(cat stick/$k/*) below; }
+        \\rounds "$new" "$move" "$copy,\"no_replace\":true"
+        \\
+    ,
+        \\1 PRE_SYNC: error: cannot resolve same-host move source identity: stick/1, 0 below
+        \\  done, 0 left, 24 there
+        \\2 PRE_INSTALL: error: stat stick/2 on local: NOENT, 0 below
+        \\  done, 0 left, 24 there
+        \\3 POST_INSTALL: error: stat stick/3 on local: NOENT, 0 below
+        \\  done, 0 left, 24 there
+        \\4 QUARANTINE: error: the copy is complete and installed; stat stick/4 on local: NOENT, 0 below
+        \\  done, 0 left, 24 there
+        \\5 DELETE: error: what is left of 5 is not there; is its disk mounted? If it is, all of it was moved: dismiss this, 0 below
+        \\  done, 0 left, 24 there
+        \\6 PRE_SYNC: error: cannot resolve same-host move source identity: stick/6, 0 below
+        \\  done, 0 left, 25 there
+        \\7 QUARANTINE: error: the copy is complete and installed; stat stick/7 on local: NOENT, 0 below
+        \\  done, 0 left, 25 there
+        \\8 DELETE: error: what is left of 8 is not there; is its disk mounted? If it is, all of it was moved: dismiss this, 0 below
+        \\  done, 0 left, 25 there
+        \\9 PRE_SYNC: error: same-host move source was replaced; retained it: stick/9, 9 mine below
+        \\  done, 0 left, 24 there
+        \\10 PRE_INSTALL: error: move source was replaced before copy fallback; retained it: stick/10, 10 mine below
+        \\  done, 0 left, 24 there
+        \\11 POST_INSTALL: error: destination exists: to/11, 11 mine below
+        \\  done, 0 left, 24 there
+        \\12 QUARANTINE: error: 12 is not the folder this copy began with; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again, 12 mine below
+        \\  done, 0 left, 24 there
+        \\13 DELETE: error: what is left of 13 is not there; is its disk mounted? If it is, all of it was moved: dismiss this, 13 mine below
+        \\  done, 0 left, 24 there
+        \\14 PRE_SYNC: error: same-host move source was replaced; retained it: stick/14, 14 mine below
+        \\  done, 0 left, 25 there
+        \\15 QUARANTINE: error: 15 is not the folder this copy began with; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again, 15 mine below
+        \\  done, 0 left, 25 there
+        \\16 DELETE: error: what is left of 16 is not there; is its disk mounted? If it is, all of it was moved: dismiss this, 16 mine below
+        \\  done, 0 left, 25 there
+        \\17 PRE_SYNC: error: 17 is not the folder this copy began with; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again, 17 mine below
+        \\  done, 24 left, 24 there
+        \\18 PRE_INSTALL: error: 18 is not the folder this copy began with; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again, 18 mine below
+        \\  done, 24 left, 24 there
+        \\19 POST_INSTALL: error: destination exists: to/19, 19 mine below
+        \\  done, 24 left, 24 there
+        \\
+    );
+}
+
 test "a cut whose source or copy was changed after the copy takes the source along, and no other version" {
     try expect(broken_off ++
         \\mkdir s to; mount -t tmpfs none to; named="mv s/.sketerm-move-* s/p;"
         \\for how in "$new" "$move"; do for aside in "$named" ""; do
         \\  try() { rm -rf s/* to/*; many s/p; [ "$how" = "$new" ] || mkdir to/p; between="$aside cd s/*p* 2>/dev/null || cd s/.sk*; $1; cd ../.."; broken SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy s/p to/p "$how"; }
-        \\  try "echo more >> 3; echo x > new; rm 4; echo saved > 5~; mv 5~ 5"; ls -A s; cat to/p/3 to/p/new to/p/5 to/p/* | wc -l
-        \\  try "sleep .02; echo mine > ../../to/p/3; rm ../../to/p/4"; echo $(find s -type f); cat to/p/3 to/p/4
+        \\  try "echo more >> 3; rm 4; echo saved > 5~; mv 5~ 5"; ls -A s; cat to/p/3 to/p/5 to/p/* | wc -l
+        \\  try "sleep .02; echo mine > ../../to/p/3"; echo $(find s -type f); cat to/p/3
         \\done; done
-        \\# Both sides, and what was there is somebody else's now.
-        \\how=$new; try "echo more >> 3; rm -r ../../to/p; mkdir ../../to/p; echo old > ../../to/p/3; touch -d @1 ../../to/p/3"; echo $(find s -type f); cat to/p/3; ls to/p | wc -l
+        \\# What is on one side only stops it, and everything has its name back.
+        \\for what in "echo x > new" "rm ../../to/p/4" "rm -r ../../to/p; mkdir ../../to/p; echo old > ../../to/p/3"; do try "$what" | sed 's/;.*//'; ls -A s; cat s/p/* | wc -l; cat to/p/* | wc -l; done
         \\# Too late to begin again: what differs gets its name back.
         \\try() { rm -rf s/* to/*; many s/p; between="cd s/.sk*; $1; cd ../.."; broken SKETERM_FSJOB_DELETE_DELAY_MS cross_copy s/p to/p "$how"; echo $(cd s && find . -type f | sort); }
-        \\try "echo more >> 3; echo x > new; rm ../../to/p/7"; try "rm -r ../../to/p" | tail -1 | wc -w
+        \\how=$new; try "echo more >> 3; echo x > new; rm ../../to/p/7"; try "rm -r ../../to/p" | tail -1 | wc -w
         \\
     ,
         \\done
-        \\30
+        \\28
         \\done, but 3 was not moved: it or its copy was changed meanwhile
         \\s/p/3
         \\mine
-        \\s/p4
         \\done
-        \\30
+        \\28
         \\done, but 3 was not moved: it or its copy was changed meanwhile
         \\s/p/3
         \\mine
-        \\s/p4
         \\done
-        \\30
+        \\28
         \\done, but 3 was not moved: it or its copy was changed meanwhile
         \\s/p/3
         \\mine
-        \\s/p4
         \\done
-        \\30
+        \\28
         \\done, but 3 was not moved: it or its copy was changed meanwhile
         \\s/p/3
         \\mine
-        \\s/p4
-        \\done, but 3 was not moved: it or its copy was changed meanwhile
-        \\s/p/3
-        \\old
+        \\error: to/p/new is missing
+        \\p
+        \\25
         \\24
+        \\error: to/p/4 is missing
+        \\p
+        \\24
+        \\23
+        \\error: to/p/1 is missing
+        \\p
+        \\24
+        \\1
         \\done, but new was not moved: it or its copy was changed meanwhile, and 2 more like it
         \\./p/3 ./p/7 ./p/new
         \\24
@@ -1093,24 +1222,26 @@ test "a cut into a mounted folder whose path has no room for another name moves 
     );
 }
 
-test "a copy begins again when its hidden folder is gone or its source was edited meanwhile" {
+test "a copy stops when its hidden folder is gone, and begins again when that or the source was edited meanwhile" {
     try expect(broken_off ++
         \\mkdir to; mount -t tmpfs none to; stage="rm -r to/.sketerm-copy-*"
         \\for how in "$new" '"resume":true,"no_replace":true'; do
         \\  try() { between=$2; echo $(broken SKETERM_FSJOB_PRE_INSTALL_DELAY_MS cross_copy $1 to/$1 "$how"); ls -A to; }
-        \\  many p; try p "$stage"; cat to/p/* | wc -l; rm -r to/p; ls -d p 2>/dev/null || :
+        \\  many p; try p "$stage" | sed 's/;.*//'; ls -d p; try p 'echo x | tee to/.sketerm-copy-*/7'; cat to/p/* | wc -l; rm -r to/p; ls -d p 2>/dev/null || :
         \\  many p; try p "echo more >> p/3; echo x > p/new; rm p/4"; cat to/p/3 to/p/* | wc -l; rm -r to/p
         \\  # A program that saves a file puts a new one in its place.
         \\  echo one > one; try one "echo two > saved; mv saved one"; cat to/one; rm to/one
         \\  many p; try p "$stage; mkdir to/p; echo mine > to/p/x"; cat to/p/x; ls p | wc -l; rm -r to/p
         \\done
         \\# Begun again, the record says no longer that a copy was whole.
-        \\many p; rm -r jobs; held SKETERM_FSJOB_PRE_INSTALL_DELAY_MS cross_copy p to/p "$new"; killjob; rm hold; wait; $stage
+        \\many p; rm -r jobs; held SKETERM_FSJOB_PRE_INSTALL_DELAY_MS cross_copy p to/p "$new"; killjob; rm hold; wait; echo x > p/7
         \\: > hold; (export SKETERM_FSJOB_PRE_SYNC_DELAY_MS=$PWD/hold; again cross_copy p to/p "$new") > said & until [ -s hold ]; do sleep .01; done
         \\killjob; rm hold; wait; $stage; cp -r p to/p; again cross_copy p to/p "$new" | sed "s,$PWD/,,"; ls p | wc -l
         \\
     ,
-        \\done
+        \\error: what was copied to to is gone
+        \\p
+        \\x done
         \\p
         \\24
         \\done
@@ -1123,7 +1254,9 @@ test "a copy begins again when its hidden folder is gone or its source was edite
         \\p
         \\mine
         \\24
-        \\done
+        \\error: what was copied to to is gone
+        \\p
+        \\x done
         \\p
         \\24
         \\p
