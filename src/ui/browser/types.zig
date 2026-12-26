@@ -1034,6 +1034,7 @@ pub const BTab = struct {
 
     pub fn deinit(self: *BTab) void {
         const a = self.view.allocator;
+        @import("tabdrag.zig").forget(self);
         self.releaseSorter();
         // Before anything else: a running query holds a host-side
         // recursive watcher, which must not outlive this tab.

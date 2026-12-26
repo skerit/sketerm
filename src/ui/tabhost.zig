@@ -173,10 +173,10 @@ pub const TabHost = struct {
     /// Right-click on the strip's empty area, at notebook-space
     /// coordinates; the consumer builds and pops its own menu.
     on_strip_menu: ?*const fn (ctx: ?*anyopaque, x: f64, y: f64) void = null,
-    /// A page was drag-reordered to `new_index` (its new notebook
-    /// position). The consumer MUST resync its model list here, or
-    /// every "model index == page index" assumption (persistence
-    /// order, active-tab index) silently breaks after a drag.
+    /// A page was moved to `new_index` (its new notebook position), by
+    /// a drag or by `movePage`. The consumer MUST resync its model list
+    /// here, or every "model index == page index" assumption
+    /// (persistence order, active-tab index) silently breaks.
     on_reordered: ?*const fn (ctx: ?*anyopaque, page: *c.GtkWidget, new_index: usize) void = null,
     // Only a `strip` asks these. A notebook has "switch-page" for the first.
     on_switch: ?*const fn (ctx: ?*anyopaque, page: *c.GtkWidget) void = null,
@@ -326,7 +326,6 @@ pub const TabHost = struct {
         // to append_page, even after removal. The setter parents it once.
         _ = c.gtk_notebook_append_page(self.notebook, content, null);
         c.gtk_notebook_set_tab_label(self.notebook, content, label_box);
-        c.gtk_notebook_set_tab_reorderable(self.notebook, content, 1);
         handle.nameTab();
         return handle;
     }
@@ -344,8 +343,18 @@ pub const TabHost = struct {
         handle.host = self;
         _ = c.gtk_notebook_insert_page(self.notebook, page, null, @intCast(index));
         c.gtk_notebook_set_tab_label(self.notebook, page, box);
-        c.gtk_notebook_set_tab_reorderable(self.notebook, page, 1);
         handle.nameTab();
+    }
+
+    /// Put `page` at `index` of the row; `on_reordered` hears of it.
+    pub fn movePage(self: *TabHost, page: *c.GtkWidget, index: usize) void {
+        if (self.strip) |*strip| return strip.move(page, index);
+        c.gtk_notebook_reorder_child(self.notebook, page, @intCast(index));
+    }
+
+    /// The whole tab of `page` in a notebook's row, padding and all.
+    pub fn tabOf(self: *TabHost, page: *c.GtkWidget) ?*c.GtkWidget {
+        return c.gtk_widget_get_parent(self.labelOf(page) orelse return null);
     }
 
     /// Remove a page (its handle is freed with the label widgets).

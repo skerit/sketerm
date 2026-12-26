@@ -21,6 +21,7 @@ const jobs = @import("jobs.zig");
 const conn = @import("conn.zig");
 const props = @import("props.zig");
 const tabs = @import("tabs.zig");
+const tabdrag = @import("tabdrag.zig");
 const opbatch = @import("opbatch.zig");
 const conflict = @import("conflict.zig");
 const classicmenu = @import("classicmenu.zig");
@@ -130,6 +131,7 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     const at = @min(index, to.tabs.items.len);
     to.tabs.insertAssumeCapacity(at, tab);
     to.tabhost.adopt(&from.tabhost, tab.page, at);
+    tabdrag.install(tab);
     to.refreshStrip();
     from.refreshStrip();
     to.tabhost.setCurrentPage(tab.page);
@@ -605,12 +607,14 @@ fn leaveEmpty(self: *BrowserView) void {
     // Nothing is left to see in it.
     const win = self.ownerWindow() orelse return;
     const pane = self.pane orelse return;
-    if (win.panes.items.len == 1 and !pane.shellKnown())
+    if (win.panes.items.len == 1 and !pane.shellKnown() and !tabdrag.underway())
         c.gtk_widget_set_visible(win.app_window, 0);
 }
 
 fn onEmpty(user: ?*anyopaque) callconv(.c) c.gboolean {
     const self = cast.userData(BrowserView, user);
+    // A drag keeps the window it began in until it ends.
+    if (tabdrag.underway()) return 1;
     self.close_pane_src = 0;
     if (self.widgets_dead) return 0;
     const win = self.ownerWindow() orelse return 0;

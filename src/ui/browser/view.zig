@@ -1942,6 +1942,7 @@ pub const BrowserView = struct {
         _ = c.g_signal_connect_data(vbox, "map", @ptrCast(&onRootMapped), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
 
         self.root_box = vbox;
+        if (self.picker == null) @import("tabdrag.zig").installTarget(self);
         self.notebook = self.tabhost.notebook;
         self.path_entry = @ptrCast(@alignCast(entry));
         self.back_button = back;
