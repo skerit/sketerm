@@ -1528,7 +1528,8 @@ pub const Fs = struct {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         var dest_buf: [4096]u8 = undefined;
-        const dest = (try self.followLinks(scratch.allocator(), &dest_buf, path)).path;
+        const found = try self.followLinks(scratch.allocator(), &dest_buf, path);
+        const dest = found.path;
         const base = std.fs.path.basename(dest);
         if (base.len == 0) return Error.BadRequest;
         const dir = std.fs.path.dirname(dest) orelse "/";
@@ -1546,15 +1547,16 @@ pub const Fs = struct {
         // must not leave staged litter next to the user's file.
         errdefer self.unlink(tmp) catch {};
 
+        // `install` gives it the permissions of what it replaces; a new file has
+        // those of any new file.
+        const new = WriteFlags{ .create = true, .exclusive = true };
+        const create = if (found.entry != null) try self.privateFlags(tmp, new) else new;
         var off: usize = 0;
         var first = true;
         while (first or off < bytes.len) {
             first = false;
             const end = @min(bytes.len, off + SAVE_CHUNK);
-            const n = try self.write(tmp, off, bytes[off..end], .{
-                .create = off == 0,
-                .exclusive = off == 0,
-            });
+            const n = try self.write(tmp, off, bytes[off..end], if (off == 0) create else .{});
             if (n == 0 and end > off) return Error.BadReply;
             off += @intCast(n);
         }
