@@ -1969,7 +1969,11 @@ fn closeEachWindowStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []
 
 /// Folders that join the file manager's open window, and go from one to another (`smoke/filewindows.zig`).
 fn filesWindowsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
-    return windows_stage.stage(allocator, app, rt, wl, childAppId("e2efwindows"), &filewindows_stage.folders);
+    return windows_stage.stage(allocator, app, rt, wl, childAppId("e2efwindows"), &struct {
+        fn run(rig: *windows_stage.Rig) error{Failed}!void {
+            return filewindows_stage.folders(rig, ocrWordCenter);
+        }
+    }.run);
 }
 
 /// "Restart Sketerm" brings all of it back (`smoke/windows.zig`).

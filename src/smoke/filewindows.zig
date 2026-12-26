@@ -98,13 +98,14 @@ fn cursorGoes(rig: *Rig, files: FilesPane, key: []const u8, name: []const u8) er
 /// Wait until a popup is there, or none.
 fn popup(rig: *Rig, wanted: bool, otherwise: []const u8) error{Failed}!void {
     const by = clock.nowMs() + patience.wait(10_000);
-    while (clock.nowMs() < by) : (rig.pump(100)) {
-        const there = for (rig.app.windows.items) |w| {
-            if (w.popup and w.frames > 0) break true;
-        } else false;
-        if (there == wanted) return;
-    }
+    while (clock.nowMs() < by) : (rig.pump(100)) if ((popupBut(rig, 0) != null) == wanted) return;
     return rig.fail("{s}", .{otherwise});
+}
+
+/// A popup that is not the one called `old`.
+fn popupBut(rig: *Rig, old: u32) ?u32 {
+    for (rig.app.windows.items) |w| if (w.popup and w.frames > 0 and w.id != old) return w.id;
+    return null;
 }
 
 /// Somewhere below the few rows of `files`.
@@ -119,7 +120,8 @@ fn dialled(rig: *Rig) usize {
     return std.mem.count(u8, log, "dial ");
 }
 
-pub fn folders(rig: *Rig) error{Failed}!void {
+/// `findWord` is the rig's OCR: the centre of a word on a window.
+pub fn folders(rig: *Rig, findWord: anytype) error{Failed}!void {
     const top = rig.text("{s}/moves", .{rig.rt});
     for ([_][]const u8{ "", "/MEADOW", "/HARBOR", "/HARBOR/INNER" }) |dir|
         if (c.mkdir(rig.text("{s}{s}", .{ top, dir }), 0o700) != 0) return rig.fail("the folders could not be made", .{});
@@ -258,13 +260,53 @@ pub fn folders(rig: *Rig) error{Failed}!void {
     if (two.row("LATER.txt", 15_000) == null) return rig.fail("the folder that moved does not see a new file", .{});
     if (dials == 0 or dialled(rig) != dials) return rig.fail("the other computer was dialled {d} times before the move, {d} times after it", .{ dials, dialled(rig) });
 
+    // A cut that waits for an answer takes its question along, and is carried out where it is answered.
+    const kept = rig.text("{s}/HARBOR/INNER/OTTER (copy).txt", .{top});
+    writeFile(rig.text("{s}/HARBOR/INNER/OTTER.txt", .{top}), "theirs\n", 0o600) catch return rig.fail("a file could not be written", .{});
+    if (two.row("OTTER.txt", 15_000) == null) return rig.fail("the folder that moved does not see the second new file", .{});
+    try select(rig, three, "NOTE14.txt");
+    rig.app.typeText(three.win, "ott") catch return rig.fail("no letter reached the third window", .{});
+    if (!three.selectedIs("OTTER.txt", 5_000)) return rig.fail("typing its name did not select OTTER.txt", .{});
+    rig.app.pressKey(three.win, "ctrl+x") catch return rig.fail("no key reached the third window", .{});
+    rig.pump(500);
+    rig.app.focusWindow(two.win) catch return rig.fail("the second window could not be activated", .{});
+    rig.pump(300);
+    rig.app.pressKey(two.win, "ctrl+v") catch return rig.fail("no key reached the second window", .{});
+    try popup(rig, true, "nobody was asked about the name that is taken");
+    const asked = popupBut(rig, 0) orelse return rig.fail("the question did not stay", .{});
+    const beside = try space(rig, three);
+    tab = two.control(.folder_tab, 10_000) orelse return rig.fail("the folder of the other computer has no tab", .{});
+    rig.app.dragDndBetween(two.win, tab.x, tab.y, three.win, beside.x, beside.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
+    try manager.shows(three, "INNER", 1, 2);
+    var by = clock.nowMs() + patience.wait(15_000);
+    while (popupBut(rig, asked) == null and clock.nowMs() < by) rig.pump(100);
+    const question = popupBut(rig, asked) orelse return rig.fail("the question did not come along", .{});
+    _ = rig.app.waitVisualSettle(question, 800, 8_000, 0.002, null);
+    by = clock.nowMs() + patience.wait(30_000);
+    while (c.access(kept, c.F_OK) != 0) {
+        if (clock.nowMs() >= by) return rig.fail("Keep Both kept nothing", .{});
+        const at = findWord(rig.arena, rig.app, question, "Keep") orelse {
+            rig.pump(300);
+            continue;
+        };
+        rig.app.click(question, at.x, at.y, 1) catch {};
+        rig.pump(2_000);
+    }
+    // Its name is too long for an icon to be read there.
+    if (!three.selectedIs("OTTER (copy).txt", 15_000)) return rig.fail("the window that was answered in did not select the file", .{});
+    by = clock.nowMs() + patience.wait(15_000);
+    while (c.access(rig.text("{s}/MEADOW/OTTER.txt", .{top}), c.F_OK) == 0) : (rig.pump(200))
+        if (clock.nowMs() >= by) return rig.fail("the file that was cut is still there", .{});
+    const theirs = readfile.sized(rig.arena, rig.text("{s}/HARBOR/INNER/OTTER.txt", .{top}), 64) catch null orelse "";
+    if (!std.mem.eql(u8, theirs, "theirs\n")) return rig.fail("the file that was there already is now \"{s}\"", .{theirs});
+
     // Started anew, both windows have what they had last.
     try manager.action("restart", two.pane);
     try rig.gone(two.win, "the second window of the old program");
     try rig.gone(three.win, "the third window of the old program");
     _ = try rig.newWindow("the first restarted");
     _ = try rig.newWindow("the second restarted");
-    try manager.shows(two, "INNER", 2, 3);
-    try manager.shows(three, "MEADOW", 0, 1);
+    try manager.shows(two, "HARBOR", 1, 2);
+    try manager.shows(three, "INNER", 1, 2);
     if (manager.tabs().len != 2) return rig.fail("the restart made {d} windows of two", .{manager.tabs().len});
 }
