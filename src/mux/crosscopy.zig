@@ -24,6 +24,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const Spec = fsjob.Spec;
 const CrossDurable = fsjob.CrossDurable;
 const Progress = fsjob.Progress;
+const Name = fsjob.Name;
 const PART_SUFFIX = fsjob.PART_SUFFIX;
 const LINK_PART_SUFFIX = fsjob.LINK_PART_SUFFIX;
 const emit = fsjob.emit;
@@ -1128,7 +1129,7 @@ const CrossCopy = struct {
     /// Say it when a copy is open to more people than its source, as on a disk
     /// that knows no permissions.
     fn checkRights(self: *CrossCopy, src_path: []const u8, asked: u32, got: u32) void {
-        if (fsjob.opensMore(asked, got)) self.progress.lose("the permissions of {s} were not kept", .{std.fs.path.basename(src_path)});
+        if (fsjob.opensMore(asked, got)) self.progress.lose("the permissions of {f} were not kept", .{Name{ .path = src_path }});
     }
 
     /// The flags for a write to the partial at `off`, which nobody else can read
@@ -1144,7 +1145,7 @@ const CrossCopy = struct {
     }
 
     fn loseAccess(self: *CrossCopy, src_path: []const u8) void {
-        self.progress.lose("the access list of {s} was not kept", .{std.fs.path.basename(src_path)});
+        self.progress.lose("the access list of {f} was not kept", .{Name{ .path = src_path }});
     }
 
     fn here(self: *const CrossCopy) bool {
@@ -1201,7 +1202,7 @@ const CrossCopy = struct {
                 };
                 break true;
             } else false;
-            if (!kept) self.progress.lose("{s} of {s} was not kept", .{ if (tags) "a tag" else attr.name, std.fs.path.basename(src_path) });
+            if (!kept) self.progress.lose("{f} of {f} was not kept", .{ Name{ .path = if (tags) "a tag" else attr.name }, Name{ .path = src_path } });
         }
         return true;
     }
@@ -2137,7 +2138,10 @@ const CrossCopy = struct {
                 self.progress.setFile(there);
                 if (self.canceled()) return maybe;
                 if (self.ownEntry(there, if (item.rel.len == 0) null else placeOf(&src_buf, src_root, std.fs.path.dirname(item.rel) orelse "")) orelse return maybe) continue;
-            } else if (self.retryable_transport) return maybe;
+            } else if (self.retryable_transport) return maybe else if (isNoEnt(self.dst) and item.rel.len > 0) {
+                if (!self.leave(manifest, at, CHANGED)) return maybe;
+                continue;
+            }
             if (item.rel.len == 0) return maybe;
             if (!self.leave(manifest, at, SAME)) return maybe;
         }
@@ -2206,7 +2210,7 @@ const CrossCopy = struct {
             self.failOp(.dst, "rename", hidden, err);
             return false;
         };
-        self.progress.tell("{s} was saved by somebody meanwhile; the older one is now {s}", .{ std.fs.path.basename(path), std.fs.path.basename(shown) });
+        self.progress.tell("{f} was saved by somebody meanwhile; the older one is now {f}", .{ Name{ .path = path }, Name{ .path = shown } });
         return true;
     }
 
@@ -2252,7 +2256,7 @@ const CrossCopy = struct {
         self.left.set(at);
         self.left.set(items.len);
         const rel = if (at == items.len) "" else items[at].rel;
-        self.progress.lose("{s} was not moved: {s}", .{ if (rel.len == 0) self.name else std.fs.path.basename(rel), why });
+        self.progress.stay(if (rel.len == 0) self.name else rel, why);
         var up = rel;
         while (std.fs.path.dirname(up)) |folder| : (up = folder) self.left.set(manifest.indexOf(folder) orelse continue);
         return true;
@@ -2855,14 +2859,7 @@ fn finishMoveCancellation(allocator: std.mem.Allocator, spec: Spec) u8 {
         );
     }
     if (phase >= fsjournal.phaseRank("source_deleted")) {
-        fsjob.durable_state.progress.phase.set("source_deleted");
-        emitCopyDone(&.{
-            .done = spec.done,
-            .total = spec.total,
-            .resumed = spec.resumed_from,
-            .entries_done = spec.files_done,
-            .entries_total = spec.files_total,
-        });
+        fsjob.emitMoveDone(allocator, spec);
         return 0;
     }
 
@@ -2979,15 +2976,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     if (emptied) spec.phase = "rename_planned";
     if (spec.dst.len == 0) return emitError("cross_copy needs destination");
     if (spec.delete_src and spec.@"resume" and std.mem.eql(u8, spec.phase, "source_deleted")) {
-        emit(.{
-            .ev = "done",
-            .done = spec.done,
-            .total = spec.total,
-            .resumed_from = spec.resumed_from,
-            .files_done = spec.files_done,
-            .files_total = spec.files_total,
-            .phase = "source_deleted",
-        });
+        fsjob.emitMoveDone(allocator, spec);
         return 0;
     }
     fsjob.durable_state.delete_started = moveDeletionStarted(spec.delete_src, spec.phase);
@@ -3127,7 +3116,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
                 cc.fail("what is left of {s} is not there; is its disk mounted? If it is, all of it was moved: dismiss this", .{cc.name});
                 return cc.emitFailure();
             }
-            if (cc.present(.src, spec.src) orelse false) cc.progress.tell("what is in {s} now was not moved", .{cc.name});
+            if (cc.present(.src, spec.src) orelse false) cc.progress.tell("what is in {f} now was not moved", .{Name{ .path = cc.name }});
             if (!persistCrossPhase(spec, "source_deleted", &cc.progress, durable))
                 return emitError("move completed but its durable phase could not be saved");
             emitCopyDone(&cc.progress);
@@ -3141,7 +3130,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         if (cc.retryable_transport or !captured or resume_phase == fsjournal.phaseRank("copied")) return cc.emitFailure();
         if (!cc.restoreQuarantine(spec.src, durable.quarantine)) return cc.emitFailure();
         // A part of it may be deleted, and nobody can say of what is left whether that has a copy.
-        cc.progress.tell("the rest of {s} was not moved: its copy is gone; is its disk mounted?", .{cc.name});
+        cc.progress.tell("the rest of {f} was not moved: its copy is gone; is its disk mounted?", .{Name{ .path = cc.name }});
         if (!persistCrossPhase(spec, "source_deleted", &cc.progress, durable))
             return emitError("move stopped but its durable phase could not be saved");
         emitCopyDone(&cc.progress);
@@ -3409,6 +3398,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     if (src.lazy) _ = cc.syncHeld(.src);
     if (!persistCrossPhase(spec, "source_deleted", &cc.progress, durable))
         return emitError("source was deleted but the durable move phase could not be saved");
+    delayForTest("SKETERM_FSJOB_DONE_DELAY_MS");
     emitCopyDone(&cc.progress);
     return 0;
 }

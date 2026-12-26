@@ -11,6 +11,7 @@ const fsjob = @import("../fsjob.zig");
 const Job = fsjob.Job;
 const Spec = fsjob.Spec;
 const Progress = fsjob.Progress;
+const Name = fsjob.Name;
 const CHUNK = fsjob.CHUNK;
 const PART_SUFFIX = fsjob.PART_SUFFIX;
 const stages = @import("copy_stage.zig");
@@ -251,7 +252,7 @@ fn copyAttrs(from: [*:0]const u8, to: [*:0]const u8, progress: *Progress) void {
         var value: [64 * 1024]u8 = undefined;
         const len = platform.lgetxattr(from, name_z, &value);
         if (len >= 0 and platform.lsetxattr(to, name_z, value[0..@intCast(len)])) continue;
-        progress.lose("{s} of {s} was not kept", .{ name, std.fs.path.basename(std.mem.span(from)) });
+        progress.lose("{f} of {f} was not kept", .{ Name{ .path = name }, Name{ .path = std.mem.span(from) } });
     }
 }
 
@@ -259,7 +260,7 @@ fn copyAttrs(from: [*:0]const u8, to: [*:0]const u8, progress: *Progress) void {
 fn copyAccessLists(from: [*:0]const u8, to: [*:0]const u8, mode: c.mode_t, progress: *Progress) c.mode_t {
     const plain = mode & 0o7777;
     if (fsserve.copyAccessLists(from, to)) return plain;
-    progress.lose("the access list of {s} was not kept", .{std.fs.path.basename(std.mem.span(from))});
+    progress.lose("the access list of {f} was not kept", .{Name{ .path = std.mem.span(from) }});
     return @intCast(fsserve.modeAlone(from, @intCast(plain)) orelse return plain);
 }
 
@@ -416,7 +417,7 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
     const mode = copyAccessLists(sp, part, src_st.st_mode, progress);
     if (c.fchmod(dfd, mode) != 0) return .{ .errno = "set copy mode" };
     if (c.fstat(dfd, &end) == 0 and fsjob.opensMore(@intCast(src_st.st_mode), @intCast(end.st_mode)))
-        progress.lose("the permissions of {s} were not kept", .{std.fs.path.basename(src)});
+        progress.lose("the permissions of {f} were not kept", .{Name{ .path = src }});
     const result = installStage(part, dst, no_replace, settle == null, if (mark) &pst else null);
     installed = result == .ok;
     if (installed) if (settle) |disk| if (!disk.step(progress.done)) return .{ .errno = "sync" };
@@ -830,7 +831,7 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
             }
         } else {
             // Nothing in a pipe, a socket or a device can be copied.
-            progress.lose("{s} is not a file and was left out", .{e.name});
+            progress.lose("{f} is not a file and was left out", .{Name{ .path = e.name }});
             continue;
         }
         if (statOf(dpath, &there, false))

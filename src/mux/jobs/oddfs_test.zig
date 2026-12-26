@@ -936,6 +936,22 @@ test "a file gets its name back where a server allows no second name for one" {
     );
 }
 
+test "a cut names what stays in the source and what got lost, also when its helper died after the last step" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\command -v setfattr >/dev/null || { echo skip; exit; }
+        \\long=$(printf %0230d 7); mkdir -p s/p box/d/p; for f in $long b c; do echo $f > s/p/$f; done; cp s/p/* box/d/p; echo n > s/p/new
+        \\setfattr -n user.note -v x s/p/new 2>/dev/null || { echo skip; exit; }
+        \\ln -sf ../../../s/p/b box/d/p/b; ln -sf ../../../s/p/c box/d/p/c; umount mnt; sshfs box:$PWD/box mnt -o ssh_command=$PWD/sftp,follow_symlinks
+        \\broken SKETERM_FSJOB_DONE_DELAY_MS cross_copy s/p mnt/d/p "$move" | sed 's/00*/0/g'; again cross_copy s/p mnt/d/p "$move" | sed 's/00*/0/g'; ls s/p | wc -l
+        \\
+    ,
+        \\done, but b was not moved: it may be the same file as the one there, and 1 more like it; user.note of new was not kept
+        \\done, but b was not moved: it may be the same file as the one there, and 1 more like it; user.note of new was not kept
+        \\2
+        \\
+    );
+}
+
 test "a cut that cannot go on after the copy leaves the source its name, or says which one it has" {
     try expect(other_box ++ mount_box ++ broken_off ++
         \\hidden() { sed 's/-1-[0-9a-f]*/-1/g'; }
@@ -1114,13 +1130,13 @@ test "a job goes on only where its copy is, not in the folder below a disk that 
         \\4 QUARANTINE: error: nas/4 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 24 there
         \\5 DELETE: done, but the rest of 5 was not moved: its copy is gone; is its disk mounted?, 25 here, 0 below
-        \\  done, 24 left, 24 there
+        \\  done, but the rest of 5 was not moved: its copy is gone; is its disk mounted?, 24 left, 24 there
         \\6 PRE_SYNC: error: nas/6 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 25 there
         \\7 QUARANTINE: error: nas/7 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 25 there
         \\8 DELETE: done, but the rest of 8 was not moved: its copy is gone; is its disk mounted?, 25 here, 0 below
-        \\  done, 24 left, 25 there
+        \\  done, but the rest of 8 was not moved: its copy is gone; is its disk mounted?, 24 left, 25 there
         \\9 PRE_SYNC: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
         \\  done, 24 left, 24 there
         \\10 PRE_INSTALL: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
@@ -1142,7 +1158,7 @@ test "a job goes on only where its copy is, not in the folder below a disk that 
         \\15 QUARANTINE: error: nas/15/1 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
         \\  done, 0 left, 24 there
         \\16 DELETE: done, but 9 was not moved: it or its copy was changed meanwhile, and 23 more like it, 24 here, old mine
-        \\  done, 24 left, 24 there
+        \\  done, but 9 was not moved: it or its copy was changed meanwhile, and 23 more like it, 24 left, 24 there
         \\
     );
 }

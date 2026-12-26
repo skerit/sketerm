@@ -312,8 +312,25 @@ pub fn emit(value: anytype) void {
 
 /// The longest message a job reports; it may quote a file name.
 pub const MESSAGE_MAX = 512;
+const NOTE_MAX = 512;
 /// The longest `Progress.lostText`.
-const LOST_MAX = 900;
+const LOST_MAX = 3 * (NOTE_MAX + 32);
+
+/// `{f}` writes the name of what is at `path`, and of a very long one its beginning and its end, so that what is said
+/// about it has room too.
+pub const Name = struct {
+    path: []const u8,
+
+    pub fn format(self: Name, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const name = std.fs.path.basename(self.path);
+        if (name.len <= 90) return w.writeAll(name);
+        var head: usize = 50;
+        while (head > 40 and name[head] & 0xc0 == 0x80) head -= 1;
+        var tail = name.len - 30;
+        while (tail < name.len - 20 and name[tail] & 0xc0 == 0x80) tail += 1;
+        try w.print("{s}\u{2026}{s}", .{ name[0..head], name[tail..] });
+    }
+};
 
 pub fn emitError(raw: []const u8) u8 {
     var buf: [MESSAGE_MAX]u8 = undefined;
@@ -414,14 +431,11 @@ pub const Progress = struct {
     /// stream at high frequency, and a 4 KiB path on every one of them
     /// would cost more than the transfer it describes.
     file_dirty: bool = false,
-    /// What did not come along although the job succeeds: how much, and the
-    /// first of it in words.
-    lost: u32 = 0,
-    lost_buf: [240]u8 = undefined,
-    lost_len: usize = 0,
-    /// What the user has to know in any case, before what was lost.
-    told_buf: [512]u8 = undefined,
-    told_len: usize = 0,
+    /// What the user has to know although the job succeeds: what it did besides, what stays in the source of a move,
+    /// and what did not come along.
+    told: Note = .{},
+    stayed: Note = .{},
+    lost: Note = .{},
     reason_buf: [600]u8 = undefined,
 
     /// Words for a failure that have to outlive the one who finds them.
@@ -429,27 +443,41 @@ pub const Progress = struct {
         return std.fmt.bufPrint(&self.reason_buf, fmt, args) catch fmt;
     }
 
+    /// How often something happened, and the first time in words.
+    const Note = struct {
+        count: u32 = 0,
+        buf: [NOTE_MAX]u8 = undefined,
+        len: usize = 0,
+
+        fn add(self: *Note, comptime fmt: []const u8, args: anytype) void {
+            self.count +|= 1;
+            if (self.count > 1) return;
+            var raw: [NOTE_MAX]u8 = undefined;
+            var w = std.Io.Writer.fixed(&raw);
+            w.print(fmt, args) catch {};
+            self.len = strz.displayText(&self.buf, w.buffered()).len;
+        }
+    };
+
     pub fn lose(self: *Progress, comptime fmt: []const u8, args: anytype) void {
-        self.lost +|= 1;
-        if (self.lost > 1) return;
-        var raw: [240]u8 = undefined;
-        var w = std.Io.Writer.fixed(&raw);
-        w.print(fmt, args) catch {};
-        self.lost_len = strz.displayText(&self.lost_buf, w.buffered()).len;
+        self.lost.add(fmt, args);
+    }
+
+    pub fn stay(self: *Progress, path: []const u8, why: []const u8) void {
+        self.stayed.add("{f} was not moved: {s}", .{ Name{ .path = path }, why });
     }
 
     pub fn tell(self: *Progress, comptime fmt: []const u8, args: anytype) void {
-        var raw: [512]u8 = undefined;
-        var w = std.Io.Writer.fixed(&raw);
-        w.print(fmt, args) catch {};
-        self.told_len = strz.displayText(&self.told_buf, w.buffered()).len;
+        self.told.add(fmt, args);
     }
 
-    fn lostText(self: *const Progress, buf: []u8) []const u8 {
-        const told = self.told_buf[0..self.told_len];
+    fn lostText(self: *const Progress, buf: *[LOST_MAX]u8) []const u8 {
         var w = std.Io.Writer.fixed(buf);
-        w.print("{s}{s}{s}", .{ told, if (told.len > 0 and self.lost > 0) "; " else "", self.lost_buf[0..self.lost_len] }) catch return told;
-        if (self.lost > 1) w.print(", and {d} more like it", .{self.lost - 1}) catch {};
+        for ([_]*const Note{ &self.told, &self.stayed, &self.lost }) |note| {
+            if (note.count == 0) continue;
+            w.print("{s}{s}", .{ if (w.end > 0) "; " else "", note.buf[0..note.len] }) catch {};
+            if (note.count > 1) w.print(", and {d} more like it", .{note.count - 1}) catch {};
+        }
         return w.buffered();
     }
 
@@ -724,6 +752,7 @@ pub fn saveCrossPhase(spec: Spec, phase: []const u8, progress: *const Progress, 
         durable_state.progress.phase.set(phase);
         return true;
     }
+    var lost: [LOST_MAX]u8 = undefined;
     fsjournal.save(spec.journal_dir, .{
         .id = spec.job_id,
         .op = spec.op,
@@ -752,6 +781,8 @@ pub fn saveCrossPhase(spec: Spec, phase: []const u8, progress: *const Progress, 
         .resumed_from = progress.resumed,
         .files_done = progress.entries_done,
         .files_total = progress.entries_total,
+        // Nothing follows that would say it once more.
+        .text = if (std.mem.eql(u8, phase, "source_deleted")) progress.lostText(&lost) else "",
         .error_kind = "",
         .client_token = spec.client_token,
         .transfer_token = spec.transfer_token,
@@ -796,7 +827,38 @@ pub fn emitCopyDone(progress: *const Progress) void {
     });
 }
 
+/// The end of a move whose helper died after its last step, with what that wrote down.
+pub fn emitMoveDone(allocator: std.mem.Allocator, spec: Spec) void {
+    var path_buf: [4096]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{d}.json", .{ spec.journal_dir, spec.job_id }) catch "";
+    const record = if (path.len > 0) fsjournal.load(allocator, path) catch null else null;
+    defer if (record) |r| r.deinit();
+    durable_state.text.set(if (record) |r| r.value.text else "");
+    emit(.{
+        .ev = "done",
+        .done = spec.done,
+        .total = spec.total,
+        .resumed_from = spec.resumed_from,
+        .files_done = spec.files_done,
+        .files_total = spec.files_total,
+        .phase = "source_deleted",
+        .text = durable_state.text.slice(),
+    });
+}
+
 // ── tests ───────────────────────────────────────────────────────
+
+test "a note counts what stays apart from what got lost, and a long name leaves room for the reason" {
+    var progress = Progress{};
+    const long = "/d/" ++ "\u{e9}" ++ @as([200]u8, @splat('n')) ++ "\u{e9}.txt";
+    progress.lose("the tags of {f} were not kept", .{Name{ .path = "/s/a" }});
+    progress.stay(long, "it was changed meanwhile");
+    progress.stay("/s/b", "never told");
+    progress.stay("/s/c", "never told");
+    var buf: [LOST_MAX]u8 = undefined;
+    try std.testing.expectEqualStrings("\u{e9}" ++ @as([48]u8, @splat('n')) ++ "\u{2026}" ++ @as([24]u8, @splat('n')) ++
+        "\u{e9}.txt was not moved: it was changed meanwhile, and 2 more like it; the tags of a were not kept", progress.lostText(&buf));
+}
 
 test "preview event carries a fully escaped 4 KiB text head" {
     var text: [4096]u8 = undefined;
