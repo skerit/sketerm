@@ -347,8 +347,8 @@ test "fs_reply errors classify transient link failures as transport" {
 fn twoNamesOfOneFile(from_z: [*:0]const u8, to_z: [*:0]const u8) bool {
     var a: c.struct_stat = undefined;
     var b: c.struct_stat = undefined;
-    if (c.lstat(from_z, &a) != 0 or c.lstat(to_z, &b) != 0) return false;
-    if (a.st_dev != b.st_dev or a.st_ino != b.st_ino or a.st_nlink < 2 or a.st_mode & c.S_IFMT == c.S_IFDIR) return false;
+    if (c.lstat(from_z, &a) != 0 or a.st_nlink < 2 or a.st_mode & c.S_IFMT == c.S_IFDIR) return false;
+    if (c.lstat(to_z, &b) != 0 or a.st_dev != b.st_dev or a.st_ino != b.st_ino) return false;
     const path = std.fs.path;
     const from = std.mem.span(from_z);
     const to = std.mem.span(to_z);

@@ -724,7 +724,8 @@ const CrossCopy = struct {
             if (self.retryable_transport) return false;
             self.other_version = self.again and !self.found_file;
             if (self.found_file or self.other_version) {
-                if (self.move and self.found_file and !waiting and !self.simpleDst("fsync", dst_path, fsdrive.Fs.fsync)) return false;
+                // Read here it was synced for that already (`hashFound`). An older daemon does not do so.
+                if (self.move and self.found_file and !waiting and self.dst_host.len > 0 and !self.simpleDst("fsync", dst_path, fsdrive.Fs.fsync)) return false;
                 self.progress.resumed = std.math.add(u64, self.progress.resumed, size) catch {
                     self.fail("progress overflow while copying {s}", .{tailOf(dst_path)});
                     return false;
@@ -839,6 +840,19 @@ const CrossCopy = struct {
         const e = self.statProbe(side, arena.allocator(), path) orelse return .{};
         return if (e.dev == held.dev) .{ .kind = held.kind } else .{};
     }
+
+    /// Whether the numbers of files at the destination tell what they are. Asked once for all in a row that are on one
+    /// disk: over a network the answer takes as long as a small file.
+    const Numbers = struct {
+        cc: *CrossCopy,
+        dev: ?u64 = null,
+        tell: bool = false,
+
+        fn told(self: *Numbers, path: []const u8, dev: u64) bool {
+            if (self.dev != dev) self.* = .{ .cc = self.cc, .dev = dev, .tell = self.cc.diskOf(.dst, path).kind != .other };
+            return self.tell;
+        }
+    };
 
     fn oneHost(self: *const CrossCopy) bool {
         return std.mem.eql(u8, self.src_host, self.dst_host);
@@ -2069,6 +2083,7 @@ const CrossCopy = struct {
             self.dst.utimens(folder, mark.atime_ms, mark.mtime_ms) catch {};
         };
         const told = self.diskOf(.src, src_root).kind != .other;
+        var numbers = Numbers{ .cc = self };
         var main: u64 = 0;
         var absent: ?[]const u8 = null;
         for (0..items.len + 1) |n| {
@@ -2091,7 +2106,7 @@ const CrossCopy = struct {
             if (!self.noteDisk(folder, there.dev, main)) return maybe;
             const mine = own.contains(.{ there.dev, there.ino });
             if (mine and self.oneHost()) return .{ .rel = rel, .sure = true };
-            if (!mine and told and self.diskOf(.dst, folder).kind != .other) continue;
+            if (!mine and told and numbers.told(folder, there.dev)) continue;
             marked.append(self.allocator, .{ .rel = rel, .atime_ms = there.atime_ms, .mtime_ms = there.mtime_ms }) catch return maybe;
             if (self.putMark(placeOf(&bufs[1], folder, name) orelse return maybe)) continue;
             if (self.retryable_transport) return maybe;
@@ -2125,6 +2140,7 @@ const CrossCopy = struct {
 
     /// `leave` each file that was at the destination and may go with the source.
     fn askFiles(self: *CrossCopy, manifest: *const Manifest, src_root: []const u8, dst_root: []const u8, told: bool) ?Overlap {
+        var numbers = Numbers{ .cc = self };
         for (manifest.items.items, 0..) |*item, at| {
             if (item.kind != .file or !self.wasThere(at) or self.isLeft(at)) continue;
             const maybe = Overlap{ .rel = item.rel, .sure = false };
@@ -2134,7 +2150,7 @@ const CrossCopy = struct {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
             if (self.statProbe(.dst, arena.allocator(), there)) |e| {
-                if ((e.dev != item.dev or e.ino != item.ino) and told and self.diskOf(.dst, there).kind != .other) continue;
+                if ((e.dev != item.dev or e.ino != item.ino) and told and numbers.told(there, e.dev)) continue;
                 self.progress.setFile(there);
                 if (self.canceled()) return maybe;
                 if (self.ownEntry(there, if (item.rel.len == 0) null else placeOf(&src_buf, src_root, std.fs.path.dirname(item.rel) orelse "")) orelse return maybe) continue;
