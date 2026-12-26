@@ -54,10 +54,9 @@ backend and linker: the monolithic roots then compile in seconds
 instead of minutes. `-Dtest-llvm=true` switches to LLVM, for
 production-codegen parity or a suspected compiler-specific failure.
 
-There is no `--test-filter` wired through `build.zig`. To run a
-single test, either invoke `zig test` on the file directly with the
-same `linkSystemLibrary` flags, or add a temporary `b.option(...)`
-filter to the `tests` step.
+`-Dtest-filter=TEXT` builds only the tests with TEXT in their name,
+which is `FILE.test.NAME` with dots for slashes:
+`zig build test -Dtest-filter=grid.screen` runs one file's.
 
 ## Conformance suites
 
@@ -66,8 +65,7 @@ Ported suites, all reachable from both roots unless noted:
 | File                                        | Covers                                    |
 |---------------------------------------------|-------------------------------------------|
 | `src/parser/conformance_test.zig`           | VT parsing, CSI/OSC dispatch              |
-| `src/parser/screen_conformance_test.zig`    | Screen state after real sequences         |
-| `src/parser/wezterm_conformance_test.zig`   | wezterm's CSI corpus                      |
+| `src/parser/screen_conformance_test.zig`    | Screen state after real sequences, wezterm's CSI corpus among them |
 | `src/parser/multicell_conformance_test.zig` | wide chars, clusters                      |
 | `src/parser/graphics_conformance_test.zig`  | Kitty/sixel/iTerm2 image protocols        |
 | `src/parser/clipboard_conformance_test.zig` | OSC 52 paths                              |
@@ -174,8 +172,9 @@ sketerm-mux display create --name <n> --ttl <secs> --json \
 which returns `{session, environment:{WAYLAND_DISPLAY,
 XDG_RUNTIME_DIR, PULSE_SERVER, LIBGL_ALWAYS_SOFTWARE}}`. Export
 that to the GUI, set `GDK_BACKEND=wayland`, unset `DISPLAY`, and
-never derive `wl-*` paths yourself. `src/smoke_e2e.zig` is the
-worked example, and `src/ipc/appdrive.zig` gives clicks, keys,
+never derive `wl-*` paths yourself. `src/smoke/guirig.zig` does all
+of this for a small rig (`src/smoke_columns.zig` is a short one that
+starts from it), and `src/ipc/appdrive.zig` gives clicks, keys,
 screenshots and pixel diffs from Zig; `sketerm mcp`'s app tools give
 the same interactively.
 

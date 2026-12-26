@@ -1232,7 +1232,7 @@ headless ozone here).
 Skew: the GUI sends the frame only to a helper that advertises the
 capability, and a helper keeps view == screen for a client that never
 sends it. `SKETERM_WEB_DISABLE_VIEW_SCREEN` makes a new helper look old.
-smoke-e2e `webScreenStage` (`SKETERM_SMOKE_E2E_WEB_SCREEN_ONLY=1`)
+smoke-e2e `webScreenStage` (`SKETERM_SMOKE_E2E=WEB_SCREEN`)
 asserts the real values on sketerm's own display, and with that
 variable set asserts the old ones. A monitor's own geometry changing
 under a window that stays on it (a mode change) is not watched.
