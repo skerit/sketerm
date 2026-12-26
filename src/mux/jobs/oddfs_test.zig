@@ -808,6 +808,20 @@ test "a cut to a mount that refuses to set times can go on, and onto the same te
     );
 }
 
+test "a cut that only gives a name puts the new one on the disk before the old one goes" {
+    try expect(traced ++
+        \\sed -i 's/strace -f/strace -D -f/' traced; job cross_copy traced twin; mkdir a b; echo x > a/f; : > log; job cross_copy a/f b/f '"delete_src":true,"no_replace":true'
+        \\grep -oE 'fsync\(.*/[ab]>' log | sed 's,.*/,,'
+        \\
+    ,
+        \\done
+        \\done
+        \\b>
+        \\a>
+        \\
+    );
+}
+
 test "a copy begins again when its hidden folder is gone or its source was edited meanwhile" {
     try expect(broken_off ++
         \\mkdir to; mount -t tmpfs none to; stage="rm -r to/.sketerm-copy-*"

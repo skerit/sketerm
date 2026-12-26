@@ -511,9 +511,10 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
             if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
         }
         if (!r.lazy) {
-            syncParentDir(r.path, "rename source");
+            // The new name first: until both are down a disk without a journal, like FAT, may keep only the first one.
             syncParentDir(r.to, "rename destination");
             if (!platform.syncRenamedOnFat(to)) log.info("fs rename: fsync of '{s}' refused; the change stands but is not yet durable", .{r.to});
+            syncParentDir(r.path, "rename source");
         }
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
     } else if (std.mem.eql(u8, r.op, "delete")) {
