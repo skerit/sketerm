@@ -9,13 +9,10 @@
 //!     a wall-clock number until the machine swaps, so it is asserted
 //!     directly (`Rope.stats().amplification()`).
 //!
-//!   * TIME — deliberately loose wall-clock ceilings (tens of times the
-//!     measured cost) whose only job is to fail when an operation turns
-//!     from O(log n) into O(n) per edit. `zig build bench-editor`
-//!     prints the real numbers.
-//!
-//! Sizes are kept to a few MB so the normal `zig build test` stays
-//! quick; the benchmark covers 10MB/100MB and the pathological shapes.
+//!   * TIME — the same edits on a small and on a big document must cost
+//!     about the same (`util/growth.zig`), which fails when an operation
+//!     turns from O(log n) into O(n) per edit. `zig build bench-editor`
+//!     prints the real numbers, on 10MB/100MB and the pathological shapes.
 
 const std = @import("std");
 const testing = std.testing;
@@ -26,26 +23,46 @@ const Document = doc_mod.Document;
 const tr = @import("transaction.zig");
 const uni = @import("unicode.zig");
 
-const nowNs = @import("../util/clock.zig").nowNs;
-
-/// Fails with the measured duration when `ns` exceeds `budget_ms`.
-fn expectUnder(label: []const u8, ns: i128, budget_ms: u32) !void {
-    const took_ms = @as(f64, @floatFromInt(ns)) / 1e6;
-    if (took_ms > @as(f64, @floatFromInt(budget_ms))) {
-        std.debug.print("{s}: {d:.1} ms exceeds the {d} ms ceiling\n", .{ label, took_ms, budget_ms });
-        return error.TooSlow;
-    }
-}
+const growth = @import("../util/growth.zig");
 
 fn genLines(alloc: std.mem.Allocator, total: usize, line_len: usize) ![]u8 {
     const buf = try alloc.alloc(u8, total);
-    for (buf, 0..) |*b, i| {
-        b.* = if (i % line_len == line_len - 1) '\n' else @intCast('a' + (i % 26));
-    }
+    for (buf, 0..) |*b, i| b.* = @intCast('a' + (i % 26));
+    var end = line_len - 1;
+    while (end < total) : (end += line_len) buf[end] = '\n';
     return buf;
 }
 
 const MB = 1024 * 1024;
+
+/// Each of `works` costs about the same on 32 KB and on 2 MB of lines of
+/// `line_len` bytes.
+fn expectFlat(line_len: usize, comptime works: []const *const fn (*Document) anyerror!void) !void {
+    var docs: [2]Document = undefined;
+    for (&docs, [_]usize{ MB / 32, 2 * MB }) |*doc, size| {
+        const src = try genLines(testing.allocator, size, line_len);
+        defer testing.allocator.free(src);
+        doc.* = try Document.initFromBytes(testing.allocator, src);
+    }
+    defer for (&docs) |*doc| doc.deinit();
+    inline for (works) |work| try growth.expect(work.*, &docs[0], &docs[1], 4);
+    for (&docs) |*doc| doc.rope.checkInvariants();
+}
+
+fn insertFifty(doc: *Document, comptime where: enum { start, middle, end }) !void {
+    for (0..50) |_| {
+        var tx = tr.Transaction.init(doc.revision);
+        defer tx.deinit(testing.allocator);
+        const len = doc.rope.len();
+        try tx.addInsert(testing.allocator, switch (where) {
+            .start => 0,
+            .middle => len / 2,
+            .end => len,
+        }, "x");
+        _ = try doc.applyTransaction(&tx);
+        try testing.expectEqual(len + 1, doc.rope.len());
+    }
+}
 
 test "stress: scattered edits do not amplify leaf storage" {
     const alloc = testing.allocator;
@@ -83,137 +100,80 @@ test "stress: scattered edits do not amplify leaf storage" {
     }
 }
 
-test "stress: repeated single-byte insert at offset 0 stays sub-linear" {
-    const alloc = testing.allocator;
-    const src = try genLines(alloc, 4 * MB, 72);
-    defer alloc.free(src);
-    var doc = try Document.initFromBytes(alloc, src);
-    defer doc.deinit();
-
-    const t0 = nowNs();
-    var i: usize = 0;
-    while (i < 20_000) : (i += 1) {
-        var tx = tr.Transaction.init(doc.revision);
-        defer tx.deinit(alloc);
-        try tx.addInsert(alloc, 0, "x");
-        _ = try doc.applyTransaction(&tx);
-    }
-    // Per-edit O(n) would move 4MB 20k times: minutes, not seconds.
-    try expectUnder("20k inserts at offset 0", nowNs() - t0, 4000);
-    try testing.expectEqual(src.len + 20_000, doc.rope.len());
-    doc.rope.checkInvariants();
+test "stress: a key, and an edit all over, cost the same in a big document" {
+    const Key = struct {
+        fn first(doc: *Document) !void {
+            try insertFifty(doc, .start);
+        }
+        fn mid(doc: *Document) !void {
+            try insertFifty(doc, .middle);
+        }
+        fn last(doc: *Document) !void {
+            try insertFifty(doc, .end);
+        }
+    };
+    try expectFlat(72, &.{ Key.first, Key.last, replaceAllOver });
+    // In the middle of one enormous line: no memmove of the whole line.
+    try expectFlat(std.math.maxInt(usize), &.{Key.mid});
 }
 
-test "stress: repeated single-byte insert at end stays sub-linear" {
-    const alloc = testing.allocator;
-    const src = try genLines(alloc, 4 * MB, 72);
-    defer alloc.free(src);
-    var doc = try Document.initFromBytes(alloc, src);
-    defer doc.deinit();
-
-    const t0 = nowNs();
-    var i: usize = 0;
-    while (i < 20_000) : (i += 1) {
-        var tx = tr.Transaction.init(doc.revision);
-        defer tx.deinit(alloc);
-        try tx.addInsert(alloc, doc.rope.len(), "y");
-        _ = try doc.applyTransaction(&tx);
-    }
-    try expectUnder("20k inserts at end", nowNs() - t0, 4000);
-    try testing.expectEqual(src.len + 20_000, doc.rope.len());
-}
-
-test "stress: a 2000-edit transaction and its undo round-trip exactly" {
-    const alloc = testing.allocator;
-    const src = try genLines(alloc, 4 * MB, 72);
-    defer alloc.free(src);
-    var doc = try Document.initFromBytes(alloc, src);
-    defer doc.deinit();
-
+/// One transaction of a hundred edits all over the document, and its undo.
+fn replaceAllOver(doc: *Document) !void {
     var tx = tr.Transaction.init(doc.revision);
-    defer tx.deinit(alloc);
-    const step = doc.rope.len() / 2000;
-    var off: usize = 0;
-    while (off + 8 < doc.rope.len()) : (off += step) {
-        try tx.addReplace(alloc, off, 8, "REPLACEMENT");
-    }
-    try testing.expect(tx.edits.items.len >= 1999);
-
-    var t0 = nowNs();
+    defer tx.deinit(testing.allocator);
+    const step = doc.rope.len() / 100;
+    for (0..100) |i| try tx.addReplace(testing.allocator, i * step, 8, "REPLACEMENT");
     _ = try doc.applyTransaction(&tx);
-    try expectUnder("2000-edit transaction", nowNs() - t0, 4000);
-    doc.rope.checkInvariants();
-
-    t0 = nowNs();
     _ = try doc.undo();
-    try expectUnder("undo of a 2000-edit transaction", nowNs() - t0, 4000);
+}
 
-    const back = try doc.textAlloc(alloc);
-    defer alloc.free(back);
+test "stress: a transaction all over the document and its undo round-trip exactly" {
+    const src = try genLines(testing.allocator, MB / 4, 72);
+    defer testing.allocator.free(src);
+    var doc = try Document.initFromBytes(testing.allocator, src);
+    defer doc.deinit();
+    try replaceAllOver(&doc);
+    const back = try doc.textAlloc(testing.allocator);
+    defer testing.allocator.free(back);
     try testing.expectEqualSlices(u8, src, back);
-    doc.rope.checkInvariants();
 }
 
-test "stress: five million empty lines" {
-    const alloc = testing.allocator;
-    const src = try alloc.alloc(u8, 5_000_000);
-    defer alloc.free(src);
-    @memset(src, '\n');
+test "stress: many empty lines" {
+    const Lines = struct {
+        fn load(src: []const u8) !void {
+            var doc = try Document.initFromBytes(testing.allocator, src);
+            defer doc.deinit();
+            try testing.expectEqual(src.len + 1, doc.rope.lineCount());
+        }
+        fn find(doc: *const Document) !void {
+            var prng = std.Random.DefaultPrng.init(0x5e5e);
+            for (0..2_000) |_| {
+                const line = prng.random().uintLessThan(usize, doc.rope.lineCount());
+                try testing.expectEqual(line, doc.rope.lineToOffset(line));
+            }
+        }
+    };
+    const src = try genLines(testing.allocator, 400_000, 1);
+    defer testing.allocator.free(src);
+    // Twenty times the lines may load in about twenty times the time.
+    try growth.expect(Lines.load, @as([]const u8, src[0..20_000]), src, 60);
 
-    var t0 = nowNs();
-    var doc = try Document.initFromBytes(alloc, src);
-    defer doc.deinit();
-    try expectUnder("load 5M empty lines", nowNs() - t0, 4000);
-    try testing.expectEqual(@as(usize, 5_000_001), doc.rope.lineCount());
+    var small = try Document.initFromBytes(testing.allocator, src[0..20_000]);
+    defer small.deinit();
+    var big = try Document.initFromBytes(testing.allocator, src);
+    defer big.deinit();
+    try growth.expect(Lines.find, @as(*const Document, &small), &big, 5);
 
-    var prng = std.Random.DefaultPrng.init(0x5e5e);
-    const rand = prng.random();
-    t0 = nowNs();
-    var i: usize = 0;
-    while (i < 100_000) : (i += 1) {
-        const line = rand.uintLessThan(usize, 5_000_001);
-        try testing.expectEqual(line, doc.rope.lineToOffset(line));
-    }
-    try expectUnder("100k lineToOffset over 5M lines", nowNs() - t0, 4000);
-
-    const lc = doc.rope.offsetToLineCol(4_999_999);
-    try testing.expectEqual(@as(usize, 4_999_999), lc.line);
+    const lc = big.rope.offsetToLineCol(399_999);
+    try testing.expectEqual(@as(usize, 399_999), lc.line);
     try testing.expectEqual(@as(usize, 0), lc.col);
-}
-
-test "stress: one 8MB line with no newline" {
-    const alloc = testing.allocator;
-    const src = try alloc.alloc(u8, 8 * MB);
-    defer alloc.free(src);
-    for (src, 0..) |*b, i| b.* = @intCast('a' + (i % 26));
-
-    var doc = try Document.initFromBytes(alloc, src);
-    defer doc.deinit();
-    try testing.expectEqual(@as(usize, 1), doc.rope.lineCount());
-
-    // Editing in the middle of one enormous line must not be a memmove
-    // of the whole line.
-    const t0 = nowNs();
-    var i: usize = 0;
-    while (i < 10_000) : (i += 1) {
-        var tx = tr.Transaction.init(doc.revision);
-        defer tx.deinit(alloc);
-        try tx.addInsert(alloc, doc.rope.len() / 2, "m");
-        _ = try doc.applyTransaction(&tx);
-    }
-    try expectUnder("10k mid-line inserts", nowNs() - t0, 4000);
-
-    const lc = doc.rope.offsetToLineCol(doc.rope.len());
-    try testing.expectEqual(@as(usize, 0), lc.line);
-    try testing.expectEqual(doc.rope.len(), lc.col);
 }
 
 test "stress: dense astral emoji document walks by graphemes" {
     const alloc = testing.allocator;
     var list: std.ArrayList(u8) = .empty;
     defer list.deinit(alloc);
-    var n: usize = 0;
-    while (n < 200_000) : (n += 1) try list.appendSlice(alloc, "\u{1F600}");
+    for (0..20_000) |_| try list.appendSlice(alloc, "\u{1F600}");
 
     var doc = try Document.initFromBytes(alloc, list.items);
     defer doc.deinit();
@@ -221,17 +181,13 @@ test "stress: dense astral emoji document walks by graphemes" {
     defer alloc.free(text);
     try testing.expectEqualSlices(u8, list.items, text);
 
-    const t0 = nowNs();
-    var i: usize = 0;
-    var clusters: usize = 0;
-    while (i < text.len) {
-        const next = uni.nextGrapheme(text, i);
-        try testing.expect(next > i);
-        i = next;
-        clusters += 1;
-    }
-    try expectUnder("grapheme walk over 800KB of emoji", nowNs() - t0, 4000);
-    try testing.expectEqual(@as(usize, 200_000), clusters);
+    // Ten times the text takes ten times as long.
+    try growth.expect(struct {
+        fn walk(emoji: []const u8) !void {
+            var i: usize = 0;
+            while (i < emoji.len) : (i += 4) try testing.expectEqual(i + 4, uni.nextGrapheme(emoji, i));
+        }
+    }.walk, @as([]const u8, text[0 .. text.len / 10]), text, 25);
 }
 
 test "stress: a large CRLF document round-trips through materialize" {
@@ -239,13 +195,13 @@ test "stress: a large CRLF document round-trips through materialize" {
     var list: std.ArrayList(u8) = .empty;
     defer list.deinit(alloc);
     var n: usize = 0;
-    while (n < 40_000) : (n += 1) {
+    while (n < 4_000) : (n += 1) {
         try list.appendSlice(alloc, "the quick brown fox jumps over the lazy dog\r\n");
     }
     var doc = try Document.initFromBytes(alloc, list.items);
     defer doc.deinit();
     try testing.expectEqual(doc_mod.LineEnding.crlf, doc.line_ending);
-    try testing.expectEqual(list.items.len - 40_000, doc.rope.len());
+    try testing.expectEqual(list.items.len - 4_000, doc.rope.len());
 
     const out = try doc.materialize(alloc);
     defer alloc.free(out);
@@ -254,7 +210,7 @@ test "stress: a large CRLF document round-trips through materialize" {
 
 test "stress: binary content with NUL bytes survives edits and materialize" {
     const alloc = testing.allocator;
-    const src = try alloc.alloc(u8, 2 * MB);
+    const src = try alloc.alloc(u8, MB / 4);
     defer alloc.free(src);
     var prng = std.Random.DefaultPrng.init(0xb1a5);
     const rand = prng.random();

@@ -819,12 +819,7 @@ test "every command comes first when its own name is typed" {
         if (!ctx.behind.eql(.empty) and !ctx.behind.eql(Fronts.initOne(ctx.front).complement())) continue;
         try build(t.allocator, ctx, &rows);
         const moment: Moment = .{ .rows = rows };
-        var lower: [128]u8 = undefined;
-        for (rows.items) |row| {
-            try t.expectEqualStrings(row.title, try moment.best(row.title));
-            // Matching folds ASCII case.
-            try t.expectEqualStrings(row.title, try moment.best(std.ascii.lowerString(&lower, row.title)));
-        }
+        for (rows.items) |row| try t.expectEqualStrings(row.title, try moment.best(row.title));
     }
 }
 

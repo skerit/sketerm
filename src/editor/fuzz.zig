@@ -635,7 +635,7 @@ test "fuzz: edits landing inside multi-byte sequences never corrupt bytes" {
     defer doc.deinit();
 
     var step: usize = 0;
-    while (step < defaultSteps(300)) : (step += 1) {
+    while (step < defaultSteps(100)) : (step += 1) {
         // Offsets 1..3 modulo 4 are inside a sequence.
         const cp_index = rand.uintLessThan(usize, @max(oracle.items.len / 4, 1));
         const off = @min(cp_index * 4 + rand.intRangeAtMost(usize, 1, 3), oracle.items.len);

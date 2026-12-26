@@ -385,6 +385,8 @@ pub const Layout = struct {
     cache: std.AutoHashMap(usize, *LaidLine),
     /// What the cache holds, and the frames since it was made (`frame`).
     cached_bytes: usize = 0,
+    /// Lines nobody looks at are dropped above this.
+    cache_room: usize = 4 * 1024 * 1024,
     tick: u64 = 0,
     /// Bumped by every change from one wrap width to another.
     wrap_gen: u64 = 0,
@@ -396,9 +398,6 @@ pub const Layout = struct {
     built_parts: usize = 0,
     text_buf: std.ArrayList(u8) = .empty,
     kind_buf: std.ArrayList(u8) = .empty,
-
-    /// Lines nobody looks at are dropped above this.
-    const CACHE_BYTES = 4 * 1024 * 1024;
 
     /// A line of more bytes than this is laid out in parts, so that a key
     /// typed in it costs no more than in any other. It has its colours but
@@ -449,7 +448,7 @@ pub const Layout = struct {
     /// glyphs in the parts of a long line that are out of sight.
     pub fn frame(self: *Layout) void {
         self.tick += 1;
-        if (self.cached_bytes <= CACHE_BYTES) return;
+        if (self.cached_bytes <= self.cache_room) return;
         var it = self.cache.iterator();
         while (it.next()) |e| {
             const ll = e.value_ptr.*;
@@ -2178,15 +2177,16 @@ test "layout: lines out of sight are let go once there are many" {
     const a = testing.allocator;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(a);
-    for (0..400) |_| try text.appendSlice(a, &@as([401:'\n']u8, @splat('m')) ++ "\n");
+    for (0..60) |_| try text.appendSlice(a, &@as([401:'\n']u8, @splat('m')) ++ "\n");
     const rig = try TestRig.open(text.items);
     defer rig.close();
-    for (0..400) |i| {
+    rig.layout.cache_room = 256 * 1024;
+    for (0..60) |i| {
         rig.layout.frame();
         _ = try rig.line(i);
-        try testing.expect(rig.layout.cached_bytes < 2 * Layout.CACHE_BYTES);
+        try testing.expect(rig.layout.cached_bytes < 2 * rig.layout.cache_room);
     }
-    try testing.expect(rig.layout.cache.count() < 200);
+    try testing.expect(rig.layout.cache.count() < 30);
 }
 
 /// What a line in parts looks like from outside, against the same text laid
@@ -2220,7 +2220,7 @@ test "layout: a very long line is laid out in parts, and a key shapes one of the
     defer text.deinit(a);
     var i: usize = 0;
     var buf: [96]u8 = undefined;
-    while (text.items.len < 3 * Layout.LONG_LINE) : (i += 1)
+    while (text.items.len < 2 * Layout.LONG_LINE) : (i += 1)
         try text.appendSlice(a, try std.fmt.bufPrint(&buf, "{{\"n\":{d},\"caf\u{e9}\":\"two words\",\t\"\u{5b57}\u{5b57}\":[1,2]}},", .{i}));
     const rig = try TestRig.open(text.items);
     defer rig.close();
@@ -2260,7 +2260,7 @@ test "layout: the parts of a long line get glyphs and colours when they are show
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(a);
     try text.append(a, '[');
-    while (text.items.len < 20 * Layout.LONG_LINE) try text.appendSlice(a, "{\"name\":\"words\",\"on\":true},");
+    while (text.items.len < 3 * Layout.LONG_LINE) try text.appendSlice(a, "{\"name\":\"words\",\"on\":true},");
     try text.appendSlice(a, "0]");
     const rig = try TestRig.open(text.items);
     defer rig.close();
@@ -2269,6 +2269,7 @@ test "layout: the parts of a long line get glyphs and colours when they are show
     hl.attach(&rig.doc);
     try hl.parse(&rig.doc);
     rig.layout.hl = &hl;
+    rig.layout.cache_room = 0;
     var ll = try rig.line(0);
     try testing.expect(ll.parts[7].bare);
     const p = try rig.layout.shown(&rig.doc, ll, 7);

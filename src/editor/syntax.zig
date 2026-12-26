@@ -1584,6 +1584,7 @@ fn advancePoint(start: ts.TSPoint, inserted: []const u8) ts.TSPoint {
 // ======================================================================
 
 const testing = std.testing;
+const growth = @import("../util/growth.zig");
 
 test "syntax: every pinned grammar loads and every capture has a palette home" {
     const a = testing.allocator;
@@ -1948,35 +1949,36 @@ test "syntax: a parse on another thread lands, with the edits made meanwhile" {
     late.destroy();
 }
 
-test "syntax: many big Markdown documents cost little time and memory" {
+test "syntax: a big Markdown document costs little time and memory" {
     // His notes: 95 of 100 to 480 KB. The grammar this scanner replaced
     // took 23 MB and 140 ms for one, and its inline half five times that.
     const a = testing.allocator;
     const words = "Some **bold** words, `code` and a [link](http://a.b). ";
     const part = "## Part\n\n" ++ words ++ words ++ words ++ "\n- item one, " ++ words ++ "\n\n```\ncode\n```\n\n";
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(a);
-    while (text.items.len < 480 * 1024) try text.appendSlice(a, part);
-    var doc = try openDoc(text.items);
-    defer doc.deinit();
-    var hls: [95]Highlighter = undefined;
-    var made: usize = 0;
-    defer for (hls[0..made]) |*h| h.deinit();
-    var screen: [8 * 1024]u8 = undefined;
-    const t0 = clock.nowMs();
-    for (&hls) |*h| {
-        h.* = try Highlighter.init(a, .markdown);
-        made += 1;
-        try h.parse(&doc);
-        try h.fillKinds(&doc, 0, screen.len, &screen);
-        const md = &h.md.?;
-        const bytes = md.lines.capacity * @sizeOf(markdown.Line) + md.buf.capacity + h.windows[0].kinds.capacity;
-        try testing.expect(bytes < 2 * doc.rope.len());
+    const Read = struct {
+        fn read(doc: *const Document) !void {
+            var hl = try Highlighter.init(a, .markdown);
+            defer hl.deinit();
+            var screen: [8 * 1024]u8 = undefined;
+            try hl.parse(doc);
+            try hl.fillKinds(doc, 0, screen.len, &screen);
+            const md = &hl.md.?;
+            const bytes = md.lines.capacity * @sizeOf(markdown.Line) + md.buf.capacity;
+            try testing.expect(bytes < 2 * doc.rope.len());
+            // Colours are made for the window asked for and no further.
+            try testing.expect(hl.windows[0].kinds.items.len <= WINDOW_BYTES + screen.len);
+        }
+    };
+    var docs: [2]Document = undefined;
+    for (&docs, [_]usize{ 48, 480 }) |*doc, kb| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(a);
+        while (text.items.len < kb * 1024) try text.appendSlice(a, part);
+        doc.* = try openDoc(text.items);
     }
-    // 45 MB of text, about 0.2 s in a release build.
-    try testing.expect(clock.nowMs() - t0 < 20_000);
-    // Colours are made for the window asked for and no further.
-    try testing.expect(hls[0].windows[0].kinds.items.len <= WINDOW_BYTES + screen.len);
+    defer for (&docs) |*doc| doc.deinit();
+    // Ten times the text takes ten times as long.
+    try growth.expect(Read.read, @as(*const Document, &docs[0]), &docs[1], 25);
 }
 
 test "syntax: incremental re-parse moves spans and rejects stale reads" {

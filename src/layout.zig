@@ -250,9 +250,10 @@ test "layout save accepts the load limit and preserves the old file on rejection
         try t.expectEqual(target, @as(usize, @intCast(st.st_size)));
         const parsed = try load(t.allocator, path);
         defer parsed.deinit();
-        try t.expectEqual(title.len, parsed.value.tabs[0].title.len);
-        try t.expect(std.mem.allEqual(u8, parsed.value.tabs[0].title, 'x'));
+        try t.expect(std.mem.eql(u8, title, parsed.value.tabs[0].title));
     }
+    var before: c.struct_stat = undefined;
+    try t.expect(c.stat(path.ptr, &before) == 0);
 
     const too_large_title = try t.allocator.alloc(u8, MAX_FILE_BYTES + 1 - overhead);
     defer t.allocator.free(too_large_title);
@@ -266,10 +267,11 @@ test "layout save accepts the load limit and preserves the old file on rejection
     try t.expectError(error.OutOfMemory, save(failing.allocator(), .{ .tabs = &tabs }, path));
     try t.expect(failing.has_induced_failure);
 
-    const preserved = try load(t.allocator, path);
-    defer preserved.deinit();
-    try t.expectEqual(MAX_FILE_BYTES - overhead, preserved.value.tabs[0].title.len);
-    try t.expect(std.mem.allEqual(u8, preserved.value.tabs[0].title, 'x'));
+    // Still the same file: a save puts a new one in its place.
+    var after: c.struct_stat = undefined;
+    try t.expect(c.stat(path.ptr, &after) == 0);
+    try t.expectEqual(before.st_ino, after.st_ino);
+    try t.expectEqual(before.st_size, after.st_size);
 }
 
 test "a session far larger than any real one stays inside the size ceiling" {

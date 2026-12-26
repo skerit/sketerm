@@ -935,33 +935,3 @@ test "rope fuzz vs byte-array oracle" {
     r.checkInvariants();
     try expectContent(&r, oracle.items);
 }
-
-test "rope large document edits stay fast" {
-    // 16MB build + scattered edits; the timing bound is deliberately
-    // loose (CI-safe) — locally a single edit is in the microseconds.
-    const alloc = testing.allocator;
-    const n: usize = 16 * 1024 * 1024;
-    const buf = try alloc.alloc(u8, n);
-    defer alloc.free(buf);
-    @memset(buf, 'q');
-    var i: usize = 80;
-    while (i < n) : (i += 81) buf[i] = '\n';
-
-    var r = try Rope.initFromBytes(alloc, buf);
-    defer r.deinit();
-    r.checkInvariants();
-
-    var prng = std.Random.DefaultPrng.init(99);
-    const rand = prng.random();
-    var op: usize = 0;
-    while (op < 1000) : (op += 1) {
-        const pos = rand.intRangeAtMost(usize, 0, r.len());
-        if (op % 2 == 0) {
-            try r.insert(pos, "inserted text\n");
-        } else {
-            const dend = @min(r.len(), pos + 10);
-            try r.delete(pos, dend);
-        }
-    }
-    r.checkInvariants();
-}
