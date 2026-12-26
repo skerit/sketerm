@@ -516,6 +516,9 @@ test "a folder moved into one that holds a part of it, mounted there, deletes no
         \\mkdir -p n/s/p/cache/p n/d/p/cache; echo c > n/s/p/cache/p/c; mount -t tmpfs none n/d/p/cache
         \\job cross_copy n/s/p n/d/p '"resume":true,"delete_src":true'; cat n/d/p/cache/p/c; umount n/d/p/cache
         \\mkdir disk; mount -t tmpfs none disk; ln -s disk to-disk; job cross_copy to-disk disk/to-disk '"delete_src":true'; readlink disk/to-disk
+        \\# A folder that the target lacks says nothing about one whose name begins with the same letter.
+        \\mkdir -p a/s/p/i a/s/p/in a/s/p/w a/d/p/in; for f in i in w; do echo $f > a/s/p/$f/f; done; mount --bind a/s/p/w a/d/p/in
+        \\job cross_copy a/s/p a/d/p '"resume":true,"delete_src":true'; umount a/d/p/in; cat a/s/p/i/f a/s/p/in/f a/s/p/w/f; ls a/d/p
         \\mkdir -p d/p/in; onto d/p/in d/p/in 2>/dev/null
         \\cat d/p/x d/p/sub/p/x d/p/sub/y d/p/in/y
         \\
@@ -538,6 +541,11 @@ test "a folder moved into one that holds a part of it, mounted there, deletes no
         \\c
         \\done
         \\disk
+        \\error: nothing was moved: in is a part of the source itself, reached another way
+        \\i
+        \\in
+        \\w
+        \\in
         \\done
         \\
         \\x

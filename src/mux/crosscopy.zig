@@ -2593,8 +2593,9 @@ fn placeOf(buf: []u8, root: []const u8, rel: []const u8) ?[]const u8 {
     return if (rel.len == 0) root else CrossCopy.treePath(buf, root, rel);
 }
 
+/// Whether `path` is `folder` or lies in it. Both may be names relative to one folder, so only "/" ends in a slash.
 fn isWithin(path: []const u8, folder: []const u8) bool {
-    return std.mem.startsWith(u8, path, folder) and (path.len == folder.len or folder.len <= 1 or path[folder.len] == '/');
+    return std.mem.startsWith(u8, path, folder) and (path.len == folder.len or std.mem.endsWith(u8, folder, "/") or path[folder.len] == '/');
 }
 
 fn parentOf(path: []const u8) []const u8 {
