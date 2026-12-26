@@ -627,7 +627,7 @@ const CrossCopy = struct {
                 if (!self.recoverOrFail(side, "hash", path, err)) return null;
                 continue;
             };
-            const end = fs.waitJobEnd(job, 120_000) catch |err| {
+            const end = fs.waitJobAlive(job, 120_000) catch |err| {
                 if (!self.recoverOrFail(side, "hash", path, err)) return null;
                 continue;
             };
@@ -3161,7 +3161,13 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     }
     if (staged_root) {
         // Until its name is on the disk too, a power cut leaves the copy under a hidden one.
+        const lost = cc.lost;
         if (!cc.settle()) return cc.emitFailure();
+        if (lost != cc.lost and !(cc.present(.dst, spec.dst) orelse false)) {
+            cc.retryable_transport = true;
+            cc.fail("{s} got lost on {s} together with the connection", .{ tailOf(spec.dst), cc.hostLabel(.dst) });
+            return cc.emitFailure();
+        }
         if (already_installed and cc.settle_at.len == 0) for ([_][]const u8{ spec.dst, cc.home[1] }) |path| cc.dst.fsync(path) catch {};
     }
     if (!spec.delete_src) {

@@ -2031,7 +2031,16 @@ pub const Fs = struct {
     /// progress events along the way. Progress events for OTHER jobs
     /// stay stashed.
     pub fn waitJobEnd(self: *Fs, job: u64, timeout_ms: i64) Error!JobEnd {
-        const deadline = nowMs() + timeout_ms;
+        return self.waitJob(job, timeout_ms, false);
+    }
+
+    /// The same for a job of unknown length: gives up only `quiet_ms` after the last word from it.
+    pub fn waitJobAlive(self: *Fs, job: u64, quiet_ms: i64) Error!JobEnd {
+        return self.waitJob(job, quiet_ms, true);
+    }
+
+    fn waitJob(self: *Fs, job: u64, timeout_ms: i64, extend: bool) Error!JobEnd {
+        var deadline = nowMs() + timeout_ms;
         while (true) {
             // Scan the stash for this job; keep other jobs' events.
             var i: usize = 0;
@@ -2043,7 +2052,10 @@ pub const Fs = struct {
                 }
                 var ev = self.job_events.orderedRemove(i);
                 defer ev.deinit();
-                if (!ev.terminal()) continue; // progress: consumed
+                if (!ev.terminal()) { // progress: consumed
+                    if (extend) deadline = nowMs() + timeout_ms;
+                    continue;
+                }
                 var end = JobEnd{
                     .ok = std.mem.eql(u8, ev.ev, "done"),
                     .canceled = std.mem.eql(u8, ev.ev, "canceled"),
