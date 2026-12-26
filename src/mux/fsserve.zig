@@ -71,7 +71,7 @@ pub const Entry = struct {
     /// request order; "" means absent. Only present when requested,
     /// so an ordinary listing still costs one lgetxattr per entry.
     attrs: []const []const u8 = &.{},
-    /// Only in a `stat` reply, for an entry with an access list: its permissions
+    /// For an entry with an access list, a file only in a `stat` reply: its permissions
     /// without that. `mode` names the most that anybody in the list may as the
     /// rights of the group, so a copy without the list takes these.
     mode_alone: ?u32 = null,
@@ -308,6 +308,8 @@ pub fn statEntryAttrs(arena: std.mem.Allocator, dir: []const u8, name: []const u
         .ino = @intCast(st.st_ino),
         .tdir = (st.st_mode & c.S_IFMT) == c.S_IFDIR,
     };
+    // A client that copies a folder has only this for the folders in it.
+    if (e.tdir) e.mode_alone = modeAlone(full, e.mode);
     if ((st.st_mode & c.S_IFMT) == c.S_IFLNK) {
         var tgt_buf: [4096]u8 = undefined;
         const n = c.readlink(full, &tgt_buf, tgt_buf.len - 1);

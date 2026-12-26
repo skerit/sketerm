@@ -105,6 +105,8 @@ pub const Transfer = struct {
 
     state: State = .idle,
     size: u64 = 0,
+    /// The source's permissions.
+    mode: u32 = 0o600,
     off: u64 = 0,
     resumed_from: u64 = 0,
     chunk: std.ArrayList(u8) = .empty,
@@ -120,6 +122,8 @@ pub const Transfer = struct {
     have_hash_dst: bool = false,
     /// Same-size tree entries are hash-verified before being skipped.
     verifying_skip: bool = false,
+    /// Making the staged file for a daemon that cannot make it private.
+    making: bool = false,
     /// A corrupt resumed partial is discarded and copied once from zero.
     verify_retried: bool = false,
     /// User-held. Honored at the chunk boundary in `requestRead`, the
@@ -137,9 +141,13 @@ pub const Transfer = struct {
         stat_src,
         stat_final,
         stat_staged,
+        /// Making the staged file private, before anything is in it.
+        narrow,
         paused,
         read,
         write,
+        /// Giving it the source's permissions, now that it is whole.
+        rights,
         rename,
         hash_start_dst,
         hash_start_src,
@@ -254,7 +262,11 @@ pub const Transfer = struct {
     /// is off (a resumable partial is worth keeping for later).
     pub fn cancel(self: *Transfer) void {
         if (self.isTerminal()) return;
-        if (!self.resumable and (self.state == .read or self.state == .write)) {
+        const staging = switch (self.state) {
+            .narrow, .read, .write, .rights, .rename => true,
+            else => false,
+        };
+        if (!self.resumable and staging) {
             _ = self.sendDstOp(.{ .req = self.nr(), .op = "delete", .path = self.staged });
         }
         self.state = .canceled;
@@ -307,6 +319,7 @@ pub const Transfer = struct {
                 if (!std.mem.eql(u8, e.kind, "file"))
                     return self.fail("source is not a regular file");
                 self.size = e.size;
+                self.mode = e.mode_alone orelse e.mode;
                 if (self.skip_if_same_size) {
                     self.req_dst = self.nr();
                     self.state = .stat_final;
@@ -332,11 +345,27 @@ pub const Transfer = struct {
             .stat_staged => {
                 if (rep.ok) {
                     if (rep.entry) |e| {
-                        if (std.mem.eql(u8, e.kind, "file") and e.size <= self.size) {
+                        if (self.resumable and std.mem.eql(u8, e.kind, "file") and e.size <= self.size) {
                             self.off = e.size;
                             self.resumed_from = e.size;
                         }
                     }
+                    self.narrow();
+                } else if (self.dst.caps.fs_create_mode) {
+                    self.beginData();
+                } else {
+                    // Its daemon makes a file only as any other, so an empty one first.
+                    self.req_dst = self.nr();
+                    self.state = .narrow;
+                    self.making = true;
+                    self.sendWriteFrame(&.{}) catch |err| return failQueue(self, .dst, err);
+                }
+            },
+            .narrow => {
+                if (self.making) {
+                    self.making = false;
+                    if (!rep.ok) return self.failFmt("write: {s}", .{errorPhrase(rep.@"error")});
+                    return self.narrow();
                 }
                 self.beginData();
             },
@@ -355,17 +384,23 @@ pub const Transfer = struct {
                 self.chunk.clearRetainingCapacity();
                 if (self.off >= self.size) {
                     self.req_dst = self.nr();
-                    self.state = .rename;
-                    _ = self.sendDstOp(.{
-                        .req = self.req_dst,
-                        .op = "rename",
-                        .path = self.staged,
-                        .to = self.dst_path,
-                        .no_replace = self.no_replace,
-                    });
+                    self.state = .rights;
+                    _ = self.sendDstOp(.{ .req = self.req_dst, .op = "chmod", .path = self.staged, .mode = self.mode, .exact = true });
                     return;
                 }
                 self.requestRead();
+            },
+            .rights => {
+                // Refused, it stays its owner's alone, or the disk has none.
+                self.req_dst = self.nr();
+                self.state = .rename;
+                _ = self.sendDstOp(.{
+                    .req = self.req_dst,
+                    .op = "rename",
+                    .path = self.staged,
+                    .to = self.dst_path,
+                    .no_replace = self.no_replace,
+                });
             },
             .rename => {
                 if (!rep.ok) {
@@ -458,13 +493,15 @@ pub const Transfer = struct {
     }
 
     fn afterFinalStat(self: *Transfer) void {
-        if (self.resumable) {
-            self.req_dst = self.nr();
-            self.state = .stat_staged;
-            _ = self.sendDstOp(.{ .req = self.req_dst, .op = "stat", .path = self.staged });
-            return;
-        }
-        self.beginData();
+        self.req_dst = self.nr();
+        self.state = .stat_staged;
+        _ = self.sendDstOp(.{ .req = self.req_dst, .op = "stat", .path = self.staged });
+    }
+
+    fn narrow(self: *Transfer) void {
+        self.req_dst = self.nr();
+        self.state = .narrow;
+        _ = self.sendDstOp(.{ .req = self.req_dst, .op = "chmod", .path = self.staged, .mode = @as(u32, 0o600) });
     }
 
     fn beginData(self: *Transfer) void {
@@ -529,9 +566,12 @@ pub const Transfer = struct {
         // create always; truncate only on a from-scratch first chunk
         // (a resumed partial must keep its bytes).
         hdr[12] = if (self.off == 0 and self.resumed_from == 0) 0b011 else 0b001;
+        const private = self.dst.caps.fs_create_mode;
+        if (private) hdr[12] |= 0b10000;
         std.mem.writeInt(u16, hdr[13..15], @intCast(self.staged.len), .little);
         try payload.appendSlice(self.allocator, &hdr);
         try payload.appendSlice(self.allocator, self.staged);
+        if (private) try payload.appendSlice(self.allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, 0o600)));
         try payload.appendSlice(self.allocator, data);
         try self.dst.queueFrame(.fs_write, payload.items);
     }
@@ -555,7 +595,7 @@ pub const Xfer = struct {
     /// Relative dir paths ("" = root) still to list during the walk.
     walk_queue: std.ArrayList([]u8) = .empty,
     /// All discovered relative dir paths, walk order (parents first).
-    dirs: std.ArrayList([]u8) = .empty,
+    dirs: std.ArrayList(Dir) = .empty,
     files: std.ArrayList(Item) = .empty,
     links: std.ArrayList(Link) = .empty,
     list_req: u32 = 0,
@@ -563,6 +603,8 @@ pub const Xfer = struct {
     listing_rel: ?[]u8 = null,
     setup_req: u32 = 0,
     setup_idx: usize = 0,
+    /// Whether the current folder was made and gets its permissions now.
+    dir_made: bool = false,
     /// Whether the current symlink's destination name has been cleared
     /// (the unlink half of the replace).
     link_cleared: bool = false,
@@ -584,6 +626,7 @@ pub const Xfer = struct {
     transient_failure: bool = false,
 
     const Item = struct { rel: []u8, size: u64 };
+    const Dir = struct { rel: []u8, mode: u32 };
     const Link = struct { rel: []u8, target: []u8 };
 
     pub const State = enum { idle, stat_root, walking, mkdirs, symlinks, copying, done, failed, canceled };
@@ -618,7 +661,7 @@ pub const Xfer = struct {
         const a = self.allocator;
         for (self.walk_queue.items) |p| a.free(p);
         self.walk_queue.deinit(a);
-        for (self.dirs.items) |p| a.free(p);
+        for (self.dirs.items) |d| a.free(d.rel);
         self.dirs.deinit(a);
         for (self.files.items) |f| a.free(f.rel);
         self.files.deinit(a);
@@ -810,7 +853,7 @@ pub const Xfer = struct {
                     return;
                 }
                 if (!std.mem.eql(u8, e.kind, "dir")) return self.fail("source is neither file, link, nor directory");
-                self.enqueueDir("") catch return self.fail("out of memory");
+                self.enqueueDir("", e.mode_alone orelse e.mode) catch return self.fail("out of memory");
                 self.state = .walking;
                 self.listNext();
             },
@@ -825,7 +868,7 @@ pub const Xfer = struct {
                     else
                         std.fmt.bufPrint(&relbuf, "{s}/{s}", .{ rel, e.name }) catch continue;
                     if (std.mem.eql(u8, e.kind, "dir")) {
-                        self.enqueueDir(crel) catch return self.fail("out of memory");
+                        self.enqueueDir(crel, e.mode_alone orelse e.mode) catch return self.fail("out of memory");
                     } else if (std.mem.eql(u8, e.kind, "file")) {
                         const owned = self.allocator.dupe(u8, crel) catch return self.fail("out of memory");
                         self.files.append(self.allocator, .{ .rel = owned, .size = e.size }) catch {
@@ -853,11 +896,17 @@ pub const Xfer = struct {
             .mkdirs => {
                 // An existing directory is the whole point of a merge
                 // copy; every other error is fatal.
-                if (!rep.ok) {
-                    const root = self.dirs.items[self.setup_idx].len == 0;
+                if (rep.ok and !self.dir_made) {
+                    // What was there keeps its own permissions.
+                    self.dir_made = true;
+                    return self.setupNext();
+                }
+                if (!rep.ok and !self.dir_made) {
+                    const root = self.dirs.items[self.setup_idx].rel.len == 0;
                     if ((self.no_replace and root) or std.mem.indexOf(u8, rep.@"error", "EXIST") == null)
                         return self.failFmt("destination setup: {s}", .{errorPhrase(rep.@"error")});
                 }
+                self.dir_made = false;
                 self.setup_idx += 1;
                 self.setupNext();
             },
@@ -882,13 +931,13 @@ pub const Xfer = struct {
         }
     }
 
-    fn enqueueDir(self: *Xfer, rel: []const u8) !void {
+    fn enqueueDir(self: *Xfer, rel: []const u8, mode: u32) !void {
         const q = try self.allocator.dupe(u8, rel);
         errdefer self.allocator.free(q);
         try self.walk_queue.append(self.allocator, q);
         const d = try self.allocator.dupe(u8, rel);
         errdefer self.allocator.free(d);
-        try self.dirs.append(self.allocator, d);
+        try self.dirs.append(self.allocator, .{ .rel = d, .mode = mode });
     }
 
     fn listNext(self: *Xfer) void {
@@ -916,10 +965,14 @@ pub const Xfer = struct {
                     return self.setupNext();
                 }
                 var buf: [4096]u8 = undefined;
-                const abs = self.dstAbs(&buf, self.dirs.items[self.setup_idx]) orelse
+                const dir = self.dirs.items[self.setup_idx];
+                const abs = self.dstAbs(&buf, dir.rel) orelse
                     return self.fail("path too long");
                 self.setup_req = self.nr();
-                self.dst.queueJson(.fs_op, .{ .req = self.setup_req, .op = "mkdir", .path = abs }) catch |err|
+                (if (self.dir_made)
+                    self.dst.queueJson(.fs_op, .{ .req = self.setup_req, .op = "chmod", .path = abs, .mode = dir.mode | 0o700, .exact = true })
+                else
+                    self.dst.queueJson(.fs_op, .{ .req = self.setup_req, .op = "mkdir", .path = abs, .create_mode = @as(u32, 0o700) })) catch |err|
                     failQueue(self, .dst, err);
             },
             .symlinks => {

@@ -2925,20 +2925,26 @@ fn xferStage(allocator: std.mem.Allocator, sock_a: []const u8, sock_b: []const u
     const src2 = std.fmt.bufPrint(&pb[2], "{s}/big.bin", .{dir_a}) catch unreachable;
     const dst2 = std.fmt.bufPrint(&pb[3], "{s}/big.copy", .{dir_b}) catch unreachable;
     writePattern(src2, 12 << 20, 23);
-    {
+    chmodPath(src2, 0o640);
+    // Once more with a daemon that cannot make a file private.
+    for ([_]bool{ true, false }) |modes| {
         // First attempt: kill both connections after ~3MB.
         var conns = XferConns.open(allocator, sock_a, sock_b);
+        if (!modes) conns.dst.caps.fs_create_mode = false;
         const x = fstransfer.Xfer.init(allocator, &conns.src, &conns.dst, &req, src2, dst2, true) catch fail("xfer2 init");
         x.start();
         if (pumpXfer(allocator, x, &conns, 30_000, 3 << 20)) fail("xfer2 finished before the induced disconnect");
         x.deinit();
         conns.close(); // abrupt client death; staged partial stays on B
-    }
-    {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         var partp: [4096]u8 = undefined;
         const staged = std.fmt.bufPrint(&partp, "{s}" ++ fsjob.PART_SUFFIX, .{dst2}) catch unreachable;
+        if (modeOf(staged) != 0o600) fail("others can read a file that is not whole yet");
+        if (modes) fsb.deletePath(staged) catch failErr("remove staged partial", fsb.lastErr());
+        if (modes) continue;
+        // As left behind by an earlier version.
+        chmodPath(staged, 0o644);
         const st = fsb.statPath(arena.allocator(), staged) catch failErr("no staged partial after disconnect", fsb.lastErr());
         if (st.size == 0) fail("staged partial is empty");
     }
@@ -2954,6 +2960,7 @@ fn xferStage(allocator: std.mem.Allocator, sock_a: []const u8, sock_b: []const u
         if (x.resumed_bytes == 0) fail("resume xfer did not resume");
         if (!std.mem.eql(u8, &(fileSha(dst2) orelse fail("dst2 sha")), &(fileSha(src2) orelse fail("src2 sha"))))
             fail("resumed xfer content mismatch");
+        if (modeOf(dst2) != 0o640) fail("a copied file has other permissions than its source");
     }
 
     // ── pause holds the transfer at a chunk boundary; resume in
@@ -3050,6 +3057,8 @@ fn xferStage(allocator: std.mem.Allocator, sock_a: []const u8, sock_b: []const u
         var lz: [4096]u8 = undefined;
         const lp = std.fmt.bufPrint(&fp2, "{s}/ln", .{tsrc}) catch unreachable;
         _ = c.symlink("top.dat", pathz.pathZ(&lz, lp) catch unreachable);
+        chmodPath(subp, 0o750);
+        chmodPath(std.fmt.bufPrint(&fp2, "{s}/top.dat", .{tsrc}) catch unreachable, 0o400);
     }
     {
         var conns = XferConns.open(allocator, sock_a, sock_b);
@@ -3066,6 +3075,10 @@ fn xferStage(allocator: std.mem.Allocator, sock_a: []const u8, sock_b: []const u
         const leaf = std.fmt.bufPrint(&fp, "{s}/sub/leaf.dat", .{tdst}) catch unreachable;
         const lst = fsb.statPath(arena.allocator(), leaf) catch failErr("tree leaf stat", fsb.lastErr());
         if (lst.size != 200_000) fail("tree leaf size");
+        const read_only = std.fmt.bufPrint(&fp, "{s}/top.dat", .{tdst}) catch unreachable;
+        if (modeOf(read_only) != 0o400) fail("a copied read-only file is not read-only");
+        const sub = std.fmt.bufPrint(&fp, "{s}/sub", .{tdst}) catch unreachable;
+        if (modeOf(sub) != 0o750) fail("a copied folder has other permissions than its source");
         const lnp = std.fmt.bufPrint(&fp, "{s}/ln", .{tdst}) catch unreachable;
         const lnst = fsb.statPath(arena.allocator(), lnp) catch failErr("tree link stat", fsb.lastErr());
         if (!std.mem.eql(u8, lnst.kind, "link")) fail("tree link kind");
