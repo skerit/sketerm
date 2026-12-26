@@ -1741,10 +1741,9 @@ fn addCef(
     else
         null;
     if (target.result.os.tag == .linux) {
-        const rig = b.addSystemCommand(&.{"python3"});
+        const rig = b.addSystemCommand(&.{ "python3", "-B" });
         rig.addFileArg(b.path("dist/test-web-untrusted.py"));
         rig.addArg("--rig-only");
-        rig.setEnvironmentVariable("PYTHONDONTWRITEBYTECODE", "1");
         rig.has_side_effects = true;
         const rig_step = b.step("test-web-untrusted-rig", "Run restricted-browser fixture/RPC/PID rig tests only (Linux, no browser)");
         rig_step.dependOn(&rig.step);
@@ -2015,12 +2014,13 @@ fn addCef(
         test_web_step.dependOn(step);
     }
     if (smoke_untrusted_step) |step| {
+        // No setEnvironmentVariable here: Zig 0.17 keeps the whole environment of the run that
+        // configured the build with it, so a test picked once stayed picked in every later run.
         const smoke = b.addSystemCommand(&.{"bash"});
         smoke.addFileArg(b.path("dist/test-web-untrusted-netns.sh"));
         dev_bins.drive(smoke, &.{ dev_bins.mcp, dev_bins.mux });
         smoke.addArg("--helper");
         smoke.addArtifactArg(web_exe);
-        smoke.setEnvironmentVariable("PYTHONDONTWRITEBYTECODE", "1");
         smoke.has_side_effects = true;
         const acks = b.addSystemCommand(&.{ "python3", "-B" });
         acks.addFileArg(b.path("dist/test-web-untrusted-acks.py"));
