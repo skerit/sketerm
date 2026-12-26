@@ -89,23 +89,34 @@ pub fn frontBrowser(win: *Window) ?*BrowserView {
     return null;
 }
 
-/// A folder another program hands to the running file manager: a tab of the
-/// window used last, the one that shows it already if there is one. That window
-/// comes forward.
+/// A folder another program hands to the running file manager: the tab that
+/// shows it already, whichever window has that, else a new one in the window
+/// used last. The window comes forward.
 pub fn openFolder(self: *Window, spec: []const u8, reveal: ?[]const u8) !void {
     const wins = try remotectl.liveWindows(self.allocator, c.gtk_window_get_application(@ptrCast(self.app_window)));
     defer self.allocator.free(wins);
-    const bv = for (wins) |win| {
+    var spec_buf: [@import("browser.zig").SPEC_BUF_LEN]u8 = undefined;
+    const folder = files_entry.parentIfFile(&spec_buf, spec);
+    const bv = browserOn(wins, folder) orelse for (wins) |win| {
         if (win.destroying) continue;
         if (frontBrowser(win)) |bv| break bv;
     } else {
         _ = try self.openFilesWindow(spec, reveal);
         return;
     };
-    var spec_buf: [@import("browser.zig").SPEC_BUF_LEN]u8 = undefined;
-    try bv.showFolder(files_entry.parentIfFile(&spec_buf, spec));
+    try bv.showFolder(folder);
     if (reveal) |target| bv.queueReveal(target);
     showBrowser(bv);
+}
+
+/// The browser with a tab on `folder`, in the window used last if there are more.
+fn browserOn(wins: []const *Window, folder: []const u8) ?*BrowserView {
+    for (wins) |win| {
+        if (win.destroying) continue;
+        if (frontBrowser(win)) |bv| if (bv.tabOn(folder) != null) return bv;
+        for (win.panes.items) |pane| if (BrowserView.fromPane(pane)) |bv| if (bv.tabOn(folder) != null) return bv;
+    }
+    return null;
 }
 
 /// Bring `bv` to the front: its face in the pane, the pane's tab, the window.

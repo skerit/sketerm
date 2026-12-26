@@ -982,12 +982,19 @@ pub const BrowserView = struct {
 
     /// Show the tab that is on the folder `spec` names, or open one there.
     pub fn showFolder(self: *BrowserView, spec: []const u8) !void {
+        if (self.tabOn(spec)) |index| return tabsmod.showTabAt(self, index);
         const place = files_entry.placeOf(spec) orelse return error.NoPath;
+        if (self.newTab(place.host, place.path) == null) return error.OutOfMemory;
+    }
+
+    /// The index of the tab that lists the folder `spec` names.
+    pub fn tabOn(self: *const BrowserView, spec: []const u8) ?usize {
+        const place = files_entry.placeOf(spec) orelse return null;
         for (self.tabs.items, 0..) |tab, i| {
             if (!tabsmod.snapshotable(tab) or tab.root.gone or tab.usage != null) continue;
-            if (hostEq(tab.hc.host, place.host) and std.mem.eql(u8, tab.root.path, place.path)) return tabsmod.showTabAt(self, i);
+            if (hostEq(tab.hc.host, place.host) and std.mem.eql(u8, tab.root.path, place.path)) return i;
         }
-        if (self.newTab(place.host, place.path) == null) return error.OutOfMemory;
+        return null;
     }
 
     /// Allocate the view and load its persisted user state (places,

@@ -135,6 +135,12 @@ pub fn folders(rig: *Rig) error{Failed}!void {
     try rig.action("files_open_window", shell);
     const two = try manager.window("the file manager's second", "HARBOR");
     try manager.shows(one, "HARBOR", 1, 2);
+    // So is one that is open in another window than the one used last.
+    try rig.again(&.{ "files", rig.text("{s}/MEADOW", .{top}) });
+    try manager.shows(one, "MEADOW", 0, 2);
+    try manager.shows(two, "HARBOR", 0, 1);
+    rig.app.pressKey(one.win, "alt+2") catch return rig.fail("no key reached the first window", .{});
+    try manager.shows(one, "HARBOR", 1, 2);
 
     // A history of two folders and a selection. A file still goes from window to window.
     const inner = one.row("INNER", 15_000) orelse return rig.fail("INNER is not on screen", .{});
