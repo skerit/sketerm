@@ -27,6 +27,8 @@ const mux_client = @import("../mux/client.zig");
 const remotectl = @import("remotectl.zig");
 const terminal_mod = @import("../terminal.zig");
 const Terminal = terminal_mod.Terminal;
+const peerclient = @import("../mux/peerclient.zig");
+const peers_mod = @import("../machines/peers.zig");
 const view = @import("../machines/view.zig");
 const Pane = @import("pane.zig").Pane;
 const Window = @import("window.zig").Window;
@@ -42,12 +44,15 @@ const RELAY_AGAIN_MS: i64 = 5 * 60_000;
 const OP_MS: i64 = 10_000;
 
 const Listing = std.json.Parsed(mux_cli.Welcome);
+const Peers = std.json.Parsed(peerclient.peermail.ListReply);
 
 const Host = struct {
     /// As it is dialled; "" = this computer.
     spec: []u8,
     label: []u8,
     listing: ?Listing = null,
+    /// What `Watch.peers` call it, and theirs to free; "" = not known.
+    called: []const u8 = "",
     /// The last try got no answer.
     failed: bool = false,
     /// A worker is asking it.
@@ -88,6 +93,12 @@ const Watch = struct {
     /// Null when there is no place to keep a file.
     path: ?[]u8,
     hosts: std.ArrayList(*Host) = .empty,
+    /// The assistants the daemon of this computer knows, for the lists of
+    /// older ones (`peers_mod`), which borrow their texts from it.
+    peers: ?Peers = null,
+    peers_busy: bool = false,
+    peers_next_ms: i64 = 0,
+    peers_heard_ms: i64 = 0,
     source: c.guint = 0,
     viewer: ?Viewer = null,
     /// Since when it looks.
@@ -133,6 +144,7 @@ pub fn stop() void {
     watch = null;
     for (w.hosts.items) |h| h.deinit(w.gpa);
     w.hosts.deinit(w.gpa);
+    if (w.peers) |*p| p.deinit();
     var it = w.ending.keyIterator();
     while (it.next()) |k| w.gpa.free(k.*);
     w.ending.deinit(w.gpa);
@@ -171,6 +183,7 @@ pub fn refresh() void {
         h.next_ms = 0;
         h.retry.reset();
     }
+    w.peers_next_ms = 0;
     tick(w);
 }
 
@@ -183,6 +196,7 @@ pub fn hurry() void {
     for (w.hosts.items) |h| if (now - h.heard_ms >= LOOK_MS) {
         h.next_ms = 0;
     };
+    if (now - w.peers_heard_ms >= LOOK_MS) w.peers_next_ms = 0;
     tick(w);
 }
 
@@ -191,7 +205,7 @@ pub fn build(arena: std.mem.Allocator) error{OutOfMemory}![]const view.Machine {
     const w = watch orelse return &.{};
     var asked: std.ArrayList(view.Asked) = .empty;
     for (w.hosts.items) |h| {
-        try asked.append(arena, .{ .host = h.spec, .label = h.label, .listing = if (h.listing) |*l| &l.value else null, .failed = h.failed });
+        try asked.append(arena, .{ .host = h.spec, .label = h.label, .listing = if (h.listing) |*l| &l.value else null, .failed = h.failed, .called = h.called });
     }
     var open: std.ArrayList(view.Open) = .empty;
     for (Window.liveWindows(arena, w.app) catch return error.OutOfMemory) |win| {
@@ -357,6 +371,7 @@ fn tick(w: *Watch) void {
         w.record_ms = now + RECORD_MS;
     }
     for (w.hosts.items) |h| ask(w, h, now);
+    askPeers(w, now);
     if (w.mem.unsaved()) save(w);
     arm(w, untilNext(w, now));
 }
@@ -368,6 +383,7 @@ fn untilNext(w: *Watch, now: i64) i64 {
         if (h.asked != null) return 150;
         if (!h.busy) wait = @min(wait, @max(h.next_ms, h.retry.retry_at_ms, dialDue(w, h)) - now);
     }
+    if (wantsPeers(w)) wait = @min(wait, w.peers_next_ms - now);
     return std.math.clamp(wait, 150, RECORD_MS);
 }
 
@@ -469,6 +485,35 @@ fn ask(w: *Watch, h: *Host, now: i64) void {
     op.run(w);
 }
 
+/// Whether a computer's list leaves out the assistants in it.
+fn wantsPeers(w: *const Watch) bool {
+    if (w.peers_busy) return false;
+    for (w.hosts.items) |h| if (h.listing) |*l| if (peers_mod.wants(&l.value)) return true;
+    return false;
+}
+
+/// Ask the daemon of this computer, which costs no login anywhere.
+fn askPeers(w: *Watch, now: i64) void {
+    if (now < w.peers_next_ms or !wantsPeers(w)) return;
+    const op = Op.create("", null) orelse return;
+    op.for_peers = true;
+    w.peers_busy = true;
+    op.run(w);
+}
+
+fn learnPeers(w: *Watch, news: ?Peers, now: i64) void {
+    w.peers_busy = false;
+    w.peers_heard_ms = now;
+    w.peers_next_ms = now + if (w.viewer != null) LOOK_MS else RECORD_MS;
+    const peers = news orelse return;
+    for (w.hosts.items) |h| if (h.listing) |*l| {
+        h.called = peers_mod.fill(&l.value, peers.value.peers);
+    };
+    if (w.peers) |*old| old.deinit();
+    w.peers = peers;
+    if (w.viewer) |v| v.changed();
+}
+
 /// Take the answer that came over a session's connection.
 fn collect(w: *Watch, h: *Host, now: i64) void {
     const asked = h.asked orelse return;
@@ -511,6 +556,7 @@ fn answered(w: *Watch, h: *Host, listing: Listing, now: i64) void {
     h.next_ms = now + if (w.viewer != null) LOOK_MS else RECORD_MS;
     if (h.listing) |*old| old.deinit();
     h.listing = listing;
+    h.called = if (w.peers) |*p| peers_mod.fill(&h.listing.?.value, p.value.peers) else "";
     const news = w.mem.learn(h.spec, &listing.value, clock.wallMs()) catch memory.News{};
     if (news.lost > 0 and news.restart == .computer) announce(w, h, news.lost);
     if (w.viewer) |v| v.changed();
@@ -621,9 +667,12 @@ const Op = struct {
     generation: usize,
     spec: []u8,
     end: ?End = null,
+    /// The question is which assistants it knows, not which sessions.
+    for_peers: bool = false,
     conn: ?mux_client.Conn = null,
     ticket: ?mux_client.UdpTicket = null,
     listing: ?Listing = null,
+    peers: ?Peers = null,
     ok: bool = false,
 
     const End = struct { session: []const u8, origin_id: []const u8 };
@@ -652,6 +701,7 @@ const Op = struct {
     fn destroy(op: *Op) void {
         if (op.conn) |*conn| conn.deinit();
         if (op.listing) |*l| l.deinit();
+        if (op.peers) |*p| p.deinit();
         if (op.end) |e| {
             gpa.free(e.session);
             gpa.free(e.origin_id);
@@ -722,6 +772,12 @@ const Op = struct {
             f.deinit(gpa);
             return true;
         }
+        if (op.for_peers) {
+            var peer: peerclient.Peer = .init(conn);
+            defer peer.deinit();
+            if (peer.available()) op.peers = peer.list(gpa, OP_MS) catch return false;
+            return true;
+        }
         conn.sendFrame(.list, "") catch return false;
         const f = conn.recvExpectFor(&.{.welcome}, OP_MS) catch return false;
         defer f.deinit(gpa);
@@ -739,6 +795,10 @@ const Op = struct {
         };
         if (op.end) |e| {
             ended(w, op.spec, e.session, op.ok);
+        } else if (op.for_peers) {
+            const peers = op.peers;
+            op.peers = null;
+            learnPeers(w, peers, clock.nowMs());
         } else if (w.hostFor(op.spec)) |h| {
             h.busy = false;
             const now = clock.nowMs();
