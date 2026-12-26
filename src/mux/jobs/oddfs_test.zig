@@ -353,7 +353,7 @@ test "a copy whose source disk went away keeps what arrived and goes on when it 
         \\for where in usb tree/disk; do
         \\  from=${where%/disk}
         \\  mount --bind stick $where; head -c 4000000 /dev/zero > to/full
-        \\  copy $from | sed 's/:.*//'
+        \\  copy $from | sed 's/:.*//'; find to -name '*.skpart' -printf '%m %f\n'
         \\  umount $where; rm to/full
         \\  copy $from; cat $(find to -name a)
         \\  mount --bind stick $where; copy $from
@@ -363,11 +363,13 @@ test "a copy whose source disk went away keeps what arrived and goes on when it 
         \\
     ,
         \\error
+        \\600 b.skpart
         \\error: usb is not the folder this copy began with; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again
         \\two
         \\done
         \\usb
         \\error
+        \\600 b.skpart
         \\error: disk is empty now; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again
         \\two
         \\done

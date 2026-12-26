@@ -1535,6 +1535,16 @@ test "a file and a folder get the permissions that were asked for, whatever our 
         try t.expectEqual(mode, try modeAt(key));
         try fs.rmdir(key);
     }
+    // Nor may others read what a caller fills, whatever its daemon can.
+    for ([_]bool{ false, true }) |modes| {
+        fs.conn.caps.fs_create_mode = modes;
+        _ = try fs.write(key, 0, "secret", try fs.privateFlags(key, .{ .create = true, .exclusive = true }));
+        try t.expectEqual(@as(c_uint, 0o600), try modeAt(key));
+        try fs.unlink(key);
+        try fs.mkdirPrivate(key);
+        try t.expectEqual(@as(c_uint, 0o700), try modeAt(key));
+        try fs.rmdir(key);
+    }
     // Our umask is back for everybody who does not choose.
     _ = try fs.write(key, 0, "", .{ .create = true });
     try t.expectEqual(@as(c_uint, 0o640), try modeAt(key));

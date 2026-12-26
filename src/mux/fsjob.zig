@@ -235,6 +235,13 @@ fn Str(comptime cap: usize) type {
     };
 }
 
+/// Whether permissions `got` let the group or others do what `asked` did not.
+/// A disk that knows no permissions shows everything as executable, which says
+/// nothing about who may read it.
+pub fn opensMore(asked: u32, got: u32) bool {
+    return got & ~asked & 0o066 != 0;
+}
+
 const DurableProgress = struct {
     done: u64 = 0,
     total: u64 = 0,

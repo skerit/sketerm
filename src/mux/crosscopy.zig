@@ -527,8 +527,10 @@ const CrossCopy = struct {
             defer arena_part.deinit();
             if (self.statProbe(.dst, arena_part.allocator(), part)) |e| {
                 if (std.mem.eql(u8, e.kind, "file") and e.size <= size) off = e.size;
+                // One that got its final permissions already may be read-only.
+                if (e.mode != 0o600) self.dst.chmod(part, 0o600) catch {};
             }
-        }
+        } else self.dst.deletePath(part) catch {};
         const resumed_from = off;
         self.progress.done = std.math.add(u64, self.progress.done, off) catch {
             self.fail("progress overflow while copying {s}", .{tailOf(dst_path)});
@@ -541,7 +543,8 @@ const CrossCopy = struct {
         self.progress.emitNow();
         if (size > 0 and !self.transferBytes(src_path, part, size, off)) return false;
         if (size == 0) {
-            if (!self.writeChunk(part, 0, &.{}, .{ .create = true, .truncate = true })) return false;
+            const flags = self.partFlags(part, 0) orelse return false;
+            if (!self.writeChunk(part, 0, &.{}, flags)) return false;
         }
         // The version whose text was just sent, if the two hashes agree. Asked
         // later, a source saved again would lend its time to the older text.
@@ -570,20 +573,20 @@ const CrossCopy = struct {
             return false;
         }
         if (!self.carryAttrs(src_path, part, false)) return false;
+        if (sent) |e| if (!self.giveRights(src_path, part, e.mode, e.mode_alone)) self.loseAccess(src_path);
         // Verification precedes replacement: a corrupt transfer can
         // never destroy the destination that existed before this job.
         if (!self.renameDstClaimed(part, dst_path, no_replace, &dh, size)) {
             if (no_replace) self.dst.deletePath(part) catch {};
             return false;
         }
-        // Not on the partial: a read-only one could not be resumed.
-        if (sent) |e| if (!self.giveRights(src_path, dst_path, e.mode, e.mode_alone)) self.loseAccess(src_path);
         // Rebind the proven digest to what a later verify pass will stat
         // under the final name, so it does not reread the whole file.
         _ = arena_meta.reset(.retain_capacity);
         if (self.statProbe(.dst, arena_meta.allocator(), dst_path)) |e| {
             if (std.mem.eql(u8, e.kind, "file") and e.size == size)
                 self.hashRemember(.dst, e, &dh);
+            if (sent) |from| self.checkRights(src_path, from.mode, e.mode);
         }
         if (!self.progress.entryDone()) {
             self.fail("file-count overflow while copying {s}", .{tailOf(dst_path)});
@@ -664,6 +667,7 @@ const CrossCopy = struct {
     fn transferBytes(self: *CrossCopy, src_path: []const u8, part: []const u8, size: u64, resume_off: u64) bool {
         const InFlightWrite = struct { req: u32, len: u32, end: u64 };
         var off = resume_off;
+        const create = self.partFlags(part, resume_off) orelse return false;
         restart: while (true) {
             var next = off;
             var reads: std.ArrayList(Chunk) = .empty;
@@ -732,10 +736,9 @@ const CrossCopy = struct {
                             };
                         }
                     }
-                    const wreq = self.dst.writeSubmit(part, chunk.start, chunk.buf.items, .{
-                        .create = true,
-                        .truncate = chunk.start == 0 and resume_off == 0,
-                    }) catch |err| {
+                    var flags = create;
+                    flags.truncate = chunk.start == 0 and resume_off == 0;
+                    const wreq = self.dst.writeSubmit(part, chunk.start, chunk.buf.items, flags) catch |err| {
                         if (!isTransportError(err)) {
                             self.failOp(.dst, "write", part, err);
                             return false;
@@ -883,6 +886,24 @@ const CrossCopy = struct {
         return kept;
     }
 
+    /// Say it when a copy is open to more people than its source, as on a disk
+    /// that knows no permissions.
+    fn checkRights(self: *CrossCopy, src_path: []const u8, asked: u32, got: u32) void {
+        if (fsjob.opensMore(asked, got)) self.progress.lose("the permissions of {s} were not kept", .{std.fs.path.basename(src_path)});
+    }
+
+    /// The flags for a write to the partial at `off`, which nobody else can read
+    /// until it is whole. Null when it failed.
+    fn partFlags(self: *CrossCopy, part: []const u8, off: u64) ?fsdrive.WriteFlags {
+        const flags = fsdrive.WriteFlags{ .create = true, .truncate = off == 0 };
+        while (true) {
+            return self.dst.privateFlags(part, flags) catch |err| {
+                if (!self.recoverOrFail(.dst, "write", part, err)) return null;
+                continue;
+            };
+        }
+    }
+
     fn loseAccess(self: *CrossCopy, src_path: []const u8) void {
         self.progress.lose("the access list of {s} was not kept", .{std.fs.path.basename(src_path)});
     }
@@ -944,7 +965,7 @@ const CrossCopy = struct {
     fn mkdirDst(self: *CrossCopy, path: []const u8) bool {
         self.made = false;
         while (true) {
-            self.dst.mkdir(path) catch |err| {
+            self.dst.mkdirPrivate(path) catch |err| {
                 if (err == fsdrive.Error.FsOpFailed and
                     std.mem.indexOf(u8, self.dst.lastErr(), "EXIST") != null)
                 {
@@ -1261,7 +1282,7 @@ const CrossCopy = struct {
         if (self.move and self.oneHost() and !self.ownFolders(&own, manifest, root)) return false;
         var root_ours = true;
         if (claim_root) {
-            self.dst.mkdir(dst_root) catch |err| {
+            self.dst.mkdirPrivate(dst_root) catch |err| {
                 self.fail("create destination {s}: {s}", .{ tailOf(dst_root), if (err == fsdrive.Error.FsOpFailed) self.dst.lastErr() else @errorName(err) });
                 return false;
             };

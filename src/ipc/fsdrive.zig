@@ -1071,6 +1071,13 @@ pub const Fs = struct {
         try self.simpleOp("mkdir", .{ .path = path, .create_mode = mode });
     }
 
+    /// Make a folder that nobody else can enter, until `chmod` says who may.
+    pub fn mkdirPrivate(self: *Fs, path: []const u8) Error!void {
+        if (self.conn.caps.fs_create_mode) return self.mkdirMode(path, 0o700);
+        try self.mkdir(path);
+        self.chmod(path, 0o700) catch {};
+    }
+
     pub fn rename(self: *Fs, from: []const u8, to: []const u8) Error!void {
         try self.simpleOp("rename", .{ .path = from, .to = to });
     }
@@ -1441,6 +1448,20 @@ pub const Fs = struct {
         }
         payload.appendSlice(self.allocator, data) catch return Error.OutOfMemory;
         try self.sendFrameFor(.fs_write, payload.items, timeout_ms);
+    }
+
+    /// What to write a new file with so that nobody else can read it while it
+    /// fills. An older daemon cannot make it so: there it is made empty first.
+    pub fn privateFlags(self: *Fs, path: []const u8, flags: WriteFlags) Error!WriteFlags {
+        var private = flags;
+        if (self.conn.caps.fs_create_mode) {
+            private.mode = 0o600;
+            return private;
+        }
+        _ = try self.write(path, 0, "", flags);
+        self.chmod(path, 0o600) catch {};
+        private.exclusive = false;
+        return private;
     }
 
     // ── atomic save ─────────────────────────────────────────────

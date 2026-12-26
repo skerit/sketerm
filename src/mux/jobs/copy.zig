@@ -381,7 +381,10 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
     var read: c.struct_stat = undefined;
     if (c.fstat(sfd, &read) == 0 and fsserve.mtimeNs(&read) == fsserve.mtimeNs(&source))
         _ = c.futimens(dfd, &timesOf(&source));
-    if (c.fchmod(dfd, copyAccessLists(sp, part, src_st.st_mode, progress)) != 0) return .{ .errno = "set copy mode" };
+    const mode = copyAccessLists(sp, part, src_st.st_mode, progress);
+    if (c.fchmod(dfd, mode) != 0) return .{ .errno = "set copy mode" };
+    if (c.fstat(dfd, &end) == 0 and fsjob.opensMore(@intCast(src_st.st_mode), @intCast(end.st_mode)))
+        progress.lose("the permissions of {s} were not kept", .{std.fs.path.basename(src)});
     const result = installStage(part, dst, no_replace, if (mark) &pst else null);
     installed = result == .ok;
     return result;
@@ -470,7 +473,7 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
     const dst = pathz.pathZ(&dst_buf, spec.dst) catch return job.emitError("path too long");
     var stage_buf: [4096]u8 = undefined;
     const stage = stages.fresh(spec.dst, &stage_buf) orelse return job.emitError("cannot name copy stage");
-    if (c.mkdir(stage, @intCast(src.st_mode & 0o7777 | 0o700)) != 0) return job.emitErrno("create copy stage");
+    if (c.mkdir(stage, 0o700) != 0) return job.emitErrno("create copy stage");
     var owned: c.struct_stat = undefined;
     if (!statOf(stage, &owned, false)) return job.emitErrno("stat copy stage");
     journal.recordTree(spec.dst, stage, &owned) catch {
@@ -652,9 +655,14 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
     {
         var z: [4096]u8 = undefined;
         const dp = pathz.pathZ(&z, dst_dir) catch return .{ .err = "path too long" };
-        const rc = c.mkdir(dp, src_st.st_mode & 0o7777 | 0o700);
+        const rc = c.mkdir(dp, 0o700);
         if (rc == 0) {
             made = true;
+            // At once, since a later attempt no longer knows whose folder it is.
+            var from: [4096]u8 = undefined;
+            var quiet = Progress{ .quiet = true };
+            const sp = pathz.pathZ(&from, src_dir) catch return .{ .err = "path too long" };
+            _ = c.chmod(dp, copyAccessLists(sp, dp, src_st.st_mode, &quiet) | 0o700);
             if (!fsyncParent(dst_dir)) return .{ .errno = "fsync directory parent" };
         } else if (std.posix.errno(@as(c_int, -1)) == .EXIST) {
             if (root and opts.no_replace) return .{ .err = "destination exists" };
