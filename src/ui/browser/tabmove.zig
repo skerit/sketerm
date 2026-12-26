@@ -157,6 +157,7 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     winfaces.showBrowser(to);
     colview.holdPlace(tab, place);
     if (unnamed) |file| say(to, "{s} keeps its name: Enter finishes a rename", .{file});
+    if (tab.hc.state == .dead) say(to, "{s} is not connected; trying again", .{tab.hc.label()});
     if (m.stopped) |what| say(to, "{s} was stopped: this window is doing one already", .{what});
     if (from.tabs.items.len == 0) leaveEmpty(from);
 }
@@ -620,7 +621,8 @@ const MENU_GONE_MS = 250;
 fn leaveEmpty(self: *BrowserView) void {
     if (self.close_pane_src != 0) _ = c.g_source_remove(self.close_pane_src);
     self.close_pane_src = c.g_timeout_add(MENU_GONE_MS, @ptrCast(&onEmpty), @ptrCast(self));
-    // Nothing is left to see in it.
+    // Nothing is left to see in it, nor to count.
+    self.setStatus("");
     const win = self.ownerWindow() orelse return;
     const pane = self.pane orelse return;
     if (win.panes.items.len == 1 and !pane.shellKnown() and !tabdrag.underway())
