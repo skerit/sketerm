@@ -822,6 +822,7 @@ test "a list blocks what its rules name and nothing beside it" {
             .{ "http://wide.test/x.js", "news.example", .script, true },
             .{ "http://wide.test/x.js", "www.news.example", .script, true },
             .{ "http://wide.test/x.js", "sports.news.example", .script, false },
+            .{ "http://wide.test/x.js", "live.sports.news.example", .script, false },
             .{ "http://wide.test/x.js", "other.example", .script, false },
         } },
         .{ .list = "||ads.test^\n@@||ads.test/allowed/*", .requests = &.{

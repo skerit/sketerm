@@ -250,7 +250,7 @@ test "a policy's terms decide which tools are allowed" {
         .{ "", &.{ "run_command", "file_delete" }, &.{} },
         // One allow term flips the baseline to deny; only blocks leave it.
         .{ "app", &.{ "app_click", "screenshot_app", "capabilities" }, &.{ "run_command", "file_delete" } },
-        .{ "-run_command, -file_delete", &.{ "file_read", "app_click" }, &.{ "run_command", "file_delete" } },
+        .{ "-run_command, -file_delete", &.{ "file_delete_tree", "file_read", "app_click" }, &.{ "run_command", "file_delete" } },
         .{ "app:ro", &.{ "screenshot_app", "app_a11y_tree" }, &.{ "app_click", "app_type", "launch_app" } },
         .{ "app:ro, file_read", &.{ "file_read", "screenshot_app" }, &.{"file_write"} },
         // The read-only half of everything: a block of it leaves the rest.

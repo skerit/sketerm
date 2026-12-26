@@ -3727,6 +3727,14 @@ test "api: a prompt answered too late is looked up by its id: found is sent once
     try t.expect(!api.last_submit.already and !api.last_submit.confirmed_late);
     const sent = srv.lastRequest("POST /session/ses_root/prompt_async").?;
     try t.expectEqualStrings(id, LateCtx.idOf(sent).?);
+
+    // The session does not show it, but the late answer itself comes.
+    srv.route("POST /session/ses_root/prompt_async", .{ .status = 204, .delay_ms = 100 });
+    api.prompt_timeout_ms = 20;
+    api.lookup_ms = 5_000;
+    try api.submit("once more", null, null);
+    try t.expect(api.last_submit.confirmed_late);
+
     // The first answer still comes; nobody asks for it any more.
     const until = clock.nowMs() + 5_000;
     while (api.client.completions.items.len == 0 and clock.nowMs() < until) : (_ = c.usleep(5_000)) try api.client.service(clock.nowMs());

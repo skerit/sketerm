@@ -351,8 +351,9 @@ test "node_id_to_clear drops a subtree before the update lands" {
     });
     try t.expectEqual(@as(usize, 4), tree.count());
 
+    // 3 is listed again but not sent again: what was known of it is gone.
     try show(&tree, .{ .clear = 2 }, &.{
-        .{ .id = 2, .role = "list", .children = &.{5} },
+        .{ .id = 2, .role = "list", .children = &.{ 3, 5 } },
         .{ .id = 5, .role = "listitem", .name = "c" },
     });
     try t.expectEqual(@as(usize, 3), tree.count());

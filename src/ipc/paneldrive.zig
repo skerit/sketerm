@@ -547,6 +547,7 @@ test "paneldrive origin prefers exact environment and otherwise names only the d
     defer t.allocator.free(want_compat);
     try t.expectEqualStrings(want_compat, compat.socket);
     try t.expectError(error.MissingSession, Origin.resolve(t.allocator, null));
+    try t.expectError(error.MissingSession, Origin.resolve(t.allocator, ""));
 }
 
 const ReplyScript = struct {
@@ -764,6 +765,30 @@ test "paneldrive evicts gone cached identity before a session alias is reused" {
     try t.expectEqualStrings(NEW_LIFETIME, outcome.identity.origin_id);
     try t.expectEqual(@as(usize, 1), pool.entries.items.len);
     try t.expectEqualStrings(NEW_LIFETIME, pool.entries.items[0].origin_id);
+}
+
+test "paneldrive drops a live connection to an earlier session of the inherited name" {
+    const t = std.testing;
+    var saved_session: EnvSave = .{};
+    try saved_session.override("SKETERM_SESSION", "reused");
+    defer saved_session.restore();
+    var saved_id: EnvSave = .{};
+    try saved_id.override("SKETERM_SESSION_ORIGIN_ID", NEW_LIFETIME);
+    defer saved_id.restore();
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer _ = c.close(pair[1]);
+    var pool = Pool.init(t.allocator);
+    defer pool.deinit();
+    // Its lifetime is OLD_LIFETIME, and nobody listens at the path.
+    try addTestEntry(&pool, "/tmp/sketerm-panel-nobody.sock", "reused", pair[0]);
+    const outcome = try pool.identifyUntil(t.allocator, .{
+        .socket = @constCast("/tmp/sketerm-panel-nobody.sock"),
+        .session = @constCast("reused"),
+        .source = .environment,
+    }, clock.nowMs() + 200);
+    try t.expect(outcome == .failure);
+    try t.expectEqual(@as(usize, 0), pool.entries.items.len);
 }
 
 test "paneldrive caches nothing for a stale inherited identity or an attach reply without one" {

@@ -461,10 +461,11 @@ test "screen: a plan is the adapter's recipe with placeholders filled, picks res
         .title = "Select model",
         .detail = "",
         .hint = "",
-        .options = &.{ .{ .label = "Default (Sonnet)", .selected = true }, .{ .label = "Opus", .selected = false } },
+        .options = &.{ .{ .label = "Default (Sonnet)", .selected = true }, .{ .label = "Opus", .selected = false }, .{ .label = "Other", .selected = false, .key = "o" } },
     };
     try t.expectEqualStrings("2", try d.pickKeys("opus", &buf));
     try t.expectEqualStrings("1", try d.pickKeys("1", &buf));
+    try t.expectEqualStrings("o", try d.pickKeys("other", &buf));
     try t.expectError(error.NoSuchOption, d.pickKeys("haiku", &buf));
     d.engine.interaction = null;
 }
