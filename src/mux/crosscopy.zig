@@ -1920,10 +1920,17 @@ const CrossCopy = struct {
         const trusted = if (self.trusted) |set| set.isSet(set.bit_length - 1) else true;
         if (root.dev == above.dev and !trusted) return false;
         const mark = treePath(&buf, dst_path, hidden) orelse return null;
-        self.dst.mkdir(mark) catch return null;
+        if (!self.putMark(mark)) return null;
         defer self.dst.rmdir(mark) catch {};
         var there: [4096]u8 = undefined;
         return self.present(.src, treePath(&there, quarantine, hidden) orelse return null);
+    }
+
+    /// Make the folder `mark`. One that a killed attempt left there does as well.
+    fn putMark(self: *CrossCopy, mark: []const u8) bool {
+        self.dst.mkdir(mark) catch |err|
+            return err == fsdrive.Error.FsOpFailed and std.mem.indexOf(u8, self.dst.lastErr(), "EXIST") != null;
+        return true;
     }
 
     /// Whether the source can be deleted after the copy. A disk mounted in it
@@ -2029,7 +2036,10 @@ const CrossCopy = struct {
             if (item.kind != .dir or !std.ascii.eqlIgnoreCase(std.fs.path.basename(item.rel), name)) continue;
             const maybe = Overlap{ .rel = item.rel, .sure = false };
             const beside = if (std.fs.path.dirname(item.rel)) |parent| treePath(&sub, dst_path, parent) orelse return maybe else dst_path;
-            if (self.present(.dst, treePath(&buf, beside, hidden) orelse return maybe) orelse return maybe) return .{ .rel = item.rel, .sure = true };
+            const seen = treePath(&buf, beside, hidden) orelse return maybe;
+            // An empty one is a mark that a killed attempt left; the source has at least this folder in it.
+            self.dst.rmdir(seen) catch {};
+            if (self.present(.dst, seen) orelse return maybe) return .{ .rel = item.rel, .sure = true };
         }
         for (manifest.items.items, self.folders.items, 0..) |*item, folder, i| {
             if (item.kind != .dir) continue;
@@ -2039,9 +2049,7 @@ const CrossCopy = struct {
             const trusted = if (self.trusted) |set| set.isSet(i) else true;
             if (folder.id[0] == above and !own.contains(folder.id) and !trusted) continue;
             marked.append(a, i) catch return maybe;
-            self.dst.mkdir(treePath(&buf, treePath(&sub, dst_path, item.rel) orelse return maybe, hidden) orelse return maybe) catch |err| {
-                if (err != fsdrive.Error.FsOpFailed or std.mem.indexOf(u8, self.dst.lastErr(), "EXIST") == null) return maybe;
-            };
+            if (!self.putMark(treePath(&buf, treePath(&sub, dst_path, item.rel) orelse return maybe, hidden) orelse return maybe)) return maybe;
         }
         if (marked.items.len == 0) return null;
         const first = manifest.items.items[marked.items[0]].rel;

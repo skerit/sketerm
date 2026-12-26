@@ -601,6 +601,28 @@ test "a cut of a folder into the one it is in replaces nothing before it is refu
     );
 }
 
+test "a cut that was killed while it looked for its source in the copy can go on" {
+    try expect(
+        \\killjob() { for p in /proc/[0-9]*; do ! grep -qs -- --job $p/cmdline || kill -9 ${p#/proc/}; done; }
+        \\move='"delete_src":true,"resume":true'; mkdir -p s/p/e/p to; mount -t tmpfs none to; mkdir -p to/p/e
+        \\echo a > s/p/e/p/a; echo b > s/p/b; cp -p s/p/b to/p/b
+        \\held SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy s/p to/p "$move"; killjob; rm hold; wait
+        \\hidden=$(ls -A s); echo ${hidden%-*}; mkdir to/p/$hidden to/p/e/$hidden # as they are during that look
+        \\job cross_copy s/p to/p "$move$(grep -oE '"(phase|source_(quarantine|fingerprint|kind|dev|ino))":[^,}]*' jobs/1.json | sed 's/^/,/' | tr -d '\n')"
+        \\ls -A s; find to -mindepth 1 | sort
+        \\
+    ,
+        \\.sketerm-move-1
+        \\done
+        \\to/p
+        \\to/p/b
+        \\to/p/e
+        \\to/p/e/p
+        \\to/p/e/p/a
+        \\
+    );
+}
+
 test "a copy whose source disk went away keeps what arrived and goes on when it is back" {
     try expect(
         \\mkdir -p tree/disk usb stick to; mount -t tmpfs none stick; mount -t tmpfs -o size=5m none to
