@@ -152,7 +152,10 @@ pub const FrameType = enum(u8) {
     /// File write (fsserve), binary — the one fs verb whose payload
     /// is bulk bytes: [u32 req][u64 off][u8 flags][u16 path_len]
     /// [path][data]. flags bit0=create bit1=truncate bit2=append
-    /// bit3=exclusive. Answered with `fs_reply` { req, written }.
+    /// bit3=exclusive. With capability `fs_create_mode` also bit4=a u32
+    /// with the permissions of a file it creates stands before the data,
+    /// bit5=the writer opened the file before it became read-only.
+    /// Answered with `fs_reply` { req, written }.
     fs_write = 24,
     /// Controller-lease request for the ATTACHED session's Wayland
     /// seat: JSON { op } where op ∈ acquire|release|takeover.

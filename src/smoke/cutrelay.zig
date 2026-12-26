@@ -14,7 +14,8 @@ const sockpath = @import("../mux/sockpath.zig");
 const wire = @import("../mux/wire.zig");
 const nowMs = @import("../util/clock.zig").nowMs;
 
-pub const Cut = enum(u8) { none, lose_answer, lose_request, hold };
+/// `refuse` cuts nothing: the daemon gets a verb it does not know, and says so.
+pub const Cut = enum(u8) { none, lose_answer, lose_request, hold, refuse };
 
 const Control = struct {
     cut: std.atomic.Value(u8) = .init(0),
@@ -27,6 +28,8 @@ const Control = struct {
     left: std.atomic.Value(u32) = .init(0),
     /// Deliver what `hold` kept back.
     release: std.atomic.Value(bool) = .init(false),
+    /// The next connections lead to a daemon that does not know `fs_create_mode`.
+    old: std.atomic.Value(bool) = .init(false),
     op: [32]u8 = undefined,
     op_len: usize = 0,
 };
@@ -90,6 +93,10 @@ pub const Relay = struct {
         self.control.release.store(true, .release);
     }
 
+    pub fn setOld(self: Relay, old: bool) void {
+        self.control.old.store(old, .release);
+    }
+
     pub fn open(self: Relay) void {
         self.control.closed.store(false, .release);
     }
@@ -133,12 +140,21 @@ fn asks(control: *Control, frame: wire.Frame) bool {
     return std.mem.indexOf(u8, frame.payload, want) != null;
 }
 
+/// Whether a frame uses what only a daemon with `fs_create_mode` understands.
+fn needsMode(frame: wire.Frame) bool {
+    if (frame.ftype == .fs_write) return frame.payload[12] & ~@as(u8, 15) != 0;
+    if (frame.ftype != .fs_op) return false;
+    return std.mem.indexOf(u8, frame.payload, "\"create_mode\":null") == null or std.mem.indexOf(u8, frame.payload, "\"held\":true") != null;
+}
+
 fn serve(control: *Control, front: []const u8, back: []const u8) !void {
     const a = std.heap.page_allocator;
     var listener: c_int = -1;
     var client: c_int = -1;
     var daemon: c_int = -1;
     var asked: std.ArrayList(u8) = .empty;
+    var old = false;
+    var welcomed = false;
     // A connection that fell silent, and the request it still owes its daemon.
     var held: struct { client: c_int = -1, daemon: c_int = -1, frame: []const u8 = "" } = .{};
     var buf: [256 * 1024]u8 = undefined;
@@ -175,10 +191,17 @@ fn serve(control: *Control, front: []const u8, back: []const u8) !void {
             client = c.accept(listener, null, null);
             daemon = dial(back);
             asked.clearRetainingCapacity();
+            old = control.old.load(.acquire);
+            welcomed = false;
             over = daemon < 0;
         }
         if (fds[2].revents != 0) {
             const n = c.read(daemon, &buf, buf.len);
+            if (n > 0 and old and !welcomed) {
+                const flag = std.mem.indexOf(u8, buf[0..@intCast(n)], "\"fs_create_mode\"") orelse return error.NoFlagToHide;
+                buf[flag + 1] = 'x';
+            }
+            welcomed = true;
             over = n <= 0 or !sendAll(client, buf[0..@intCast(n)]);
         }
         if (!over and fds[1].revents != 0) {
@@ -189,7 +212,12 @@ fn serve(control: *Control, front: []const u8, back: []const u8) !void {
                 const peeled = (wire.peelFrame(asked.items[taken..]) catch return error.Framing) orelse break;
                 const cut: Cut = @enumFromInt(control.cut.load(.acquire));
                 const here = cut != .none and asks(control, peeled.frame);
-                if (!here or cut == .lose_answer) over = !sendAll(daemon, asked.items[taken..][0..peeled.consumed]);
+                if (old and needsMode(peeled.frame)) return error.TooNewForThisDaemon;
+                if (here and cut == .refuse) {
+                    const frame = asked.items[taken..][0..peeled.consumed];
+                    frame[std.mem.indexOf(u8, frame, "\"op\":\"").? + 6] = 'x';
+                }
+                if (!here or cut == .lose_answer or cut == .refuse) over = !sendAll(daemon, asked.items[taken..][0..peeled.consumed]);
                 taken += peeled.consumed;
                 if (!here) continue;
                 if (cut == .hold) {
@@ -207,6 +235,10 @@ fn serve(control: *Control, front: []const u8, back: []const u8) !void {
                     if (c.poll(&pfd, 1, 10_000) <= 0) return error.NoAnswer;
                 }
                 if (control.left.fetchSub(1, .acq_rel) == 1) control.cut.store(@intFromEnum(Cut.none), .release);
+                if (cut == .refuse) {
+                    _ = control.cuts.fetchAdd(1, .acq_rel);
+                    continue;
+                }
                 if (control.closed.load(.acquire)) {
                     control.listening.store(false, .release);
                     _ = c.close(listener);

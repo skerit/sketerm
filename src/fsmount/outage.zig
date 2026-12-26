@@ -97,6 +97,8 @@ pub const Ident = struct {
     ctime_ns: i64,
     btime_ms: i64,
     dir: bool,
+    /// Proves nothing: what the file gets back when a write has to make it again.
+    mode: u32 = 0o600,
 
     pub fn of(e: Entry) Ident {
         return .{
@@ -109,6 +111,7 @@ pub const Ident = struct {
             .ctime_ns = e.ctime_ns,
             .btime_ms = e.btime_ms,
             .dir = std.mem.eql(u8, e.kind, "dir"),
+            .mode = e.mode,
         };
     }
 
@@ -182,6 +185,18 @@ pub fn judgeCreate(now: ?Entry, exclusive: bool) Verdict {
     return if (std.mem.eql(u8, is.kind, "file") and is.size == 0) .done else .unsure;
 }
 
+/// The permissions for what an older daemon made with its own.
+/// @param now what they are; @param asked what the program asked for, its umask taken off.
+/// @param mine this program made it. Otherwise it may be somebody else's, who gets nothing taken away but what the
+/// program did not want open.
+pub fn narrowed(now: u32, asked: u32, mine: bool, folder: bool) u32 {
+    // Such a daemon opens a file anew for each write, so its owner keeps the right to.
+    const want = if (folder) asked else asked | 0o600;
+    // What a folder hands down to a new one is not ours to say.
+    const ours: u32 = if (folder) 0o1777 else 0o7777;
+    return (now & ~ours) | (ours & want & if (mine) ours else now);
+}
+
 pub fn judgeMkdir(now: ?Entry) Verdict {
     return if (now == null) .again else .taken;
 }
@@ -250,6 +265,18 @@ test "dialing starts without a pause, slows down, and stops knocking where the k
     try t.expect(loginRefused("me@box: Permission denied (publickey)."));
     try t.expect(!loginRefused("ssh: connect to host box port 22: No route to host"));
     try t.expect(!loginRefused(""));
+}
+
+test "what an older daemon made is narrowed to what was asked for, and never widened for somebody else" {
+    try t.expectEqual(@as(u32, 0o600), narrowed(0o644, 0o600, true, false));
+    try t.expectEqual(@as(u32, 0o755), narrowed(0o644, 0o755, true, false));
+    // Its program still has to write to it, and each write opens the file anew.
+    try t.expectEqual(@as(u32, 0o644), narrowed(0o644, 0o444, true, false));
+    try t.expectEqual(@as(u32, 0o600), narrowed(0o600, 0o666, false, false));
+    try t.expectEqual(@as(u32, 0o600), narrowed(0o644, 0o600, false, false));
+    try t.expectEqual(@as(u32, 0o700), narrowed(0o755, 0o700, false, true));
+    try t.expectEqual(@as(u32, 0o2770), narrowed(0o2755, 0o770, true, true));
+    try t.expectEqual(@as(u32, 0o2700), narrowed(0o2755, 0o700, false, true));
 }
 
 test "only a signal that means to end the program breaks off its wait" {

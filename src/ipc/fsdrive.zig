@@ -123,6 +123,10 @@ pub const WriteFlags = struct {
     truncate: bool = false,
     append: bool = false,
     exclusive: bool = false,
+    /// The permissions of a file this creates, the umask taken off. Needs `caps.fs_create_mode`, as `held` does.
+    mode: ?u32 = null,
+    /// The program opened the file before it became read-only.
+    held: bool = false,
 
     fn byte(self: WriteFlags) u8 {
         var b: u8 = 0;
@@ -130,6 +134,8 @@ pub const WriteFlags = struct {
         if (self.truncate) b |= 2;
         if (self.append) b |= 4;
         if (self.exclusive) b |= 8;
+        if (self.mode != null) b |= 16;
+        if (self.held) b |= 32;
         return b;
     }
 };
@@ -825,6 +831,8 @@ pub const Fs = struct {
             start_ms: u64 = 0,
             max_matches: u64 = 0,
             mode: u32 = 0,
+            create_mode: ?u32 = null,
+            held: bool = false,
             uid: ?u32 = null,
             gid: ?u32 = null,
             size: u64 = 0,
@@ -1040,6 +1048,12 @@ pub const Fs = struct {
         try self.simpleOp("mkdir", .{ .path = path });
     }
 
+    /// @param mode the permissions, the umask taken off. @throws BadRequest without `caps.fs_create_mode`.
+    pub fn mkdirMode(self: *Fs, path: []const u8, mode: u32) Error!void {
+        if (!self.conn.caps.fs_create_mode) return Error.BadRequest;
+        try self.simpleOp("mkdir", .{ .path = path, .create_mode = mode });
+    }
+
     pub fn rename(self: *Fs, from: []const u8, to: []const u8) Error!void {
         try self.simpleOp("rename", .{ .path = from, .to = to });
     }
@@ -1100,6 +1114,12 @@ pub const Fs = struct {
 
     pub fn truncate(self: *Fs, path: []const u8, size: u64) Error!void {
         try self.simpleOp("truncate", .{ .path = path, .size = size });
+    }
+
+    /// For a program that opened the file before it became read-only. @throws BadRequest without `caps.fs_create_mode`.
+    pub fn truncateHeld(self: *Fs, path: []const u8, size: u64) Error!void {
+        if (!self.conn.caps.fs_create_mode) return Error.BadRequest;
+        try self.simpleOp("truncate", .{ .path = path, .size = size, .held = true });
     }
 
     pub fn utimens(self: *Fs, path: []const u8, atime_ms: ?i64, mtime_ms: ?i64) Error!void {
@@ -1378,6 +1398,7 @@ pub const Fs = struct {
     }
 
     fn sendWriteFor(self: *Fs, req: u32, path_: []const u8, off: u64, data: []const u8, flags: WriteFlags, timeout_ms: i64) Error!void {
+        if ((flags.mode != null or flags.held) and !self.conn.caps.fs_create_mode) return Error.BadRequest;
         const bytes: ?[]u8 = if (self.text_names and rawname.isMarked(path_)) try rawname.toBytes(self.allocator, path_) else null;
         defer if (bytes) |b| self.allocator.free(b);
         const path = bytes orelse path_;
@@ -1390,6 +1411,11 @@ pub const Fs = struct {
         std.mem.writeInt(u16, hdr[13..15], @intCast(path.len), .little);
         payload.appendSlice(self.allocator, &hdr) catch return Error.OutOfMemory;
         payload.appendSlice(self.allocator, path) catch return Error.OutOfMemory;
+        if (flags.mode) |mode| {
+            var bits: [4]u8 = undefined;
+            std.mem.writeInt(u32, &bits, mode, .little);
+            payload.appendSlice(self.allocator, &bits) catch return Error.OutOfMemory;
+        }
         payload.appendSlice(self.allocator, data) catch return Error.OutOfMemory;
         try self.sendFrameFor(.fs_write, payload.items, timeout_ms);
     }

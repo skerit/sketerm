@@ -28,6 +28,10 @@
 //! Silence is not a lost connection: a change that was sent waits for its answer on the
 //! connection that carried it, because that connection may still deliver it. One that stays
 //! silent for the two minutes is set aside, and until it ends its file takes no other change.
+//!
+//! A new file or folder has the permissions the program asked for from its first moment. A
+//! daemon without `fs_create_mode` makes it with its own, so there it is made empty, narrowed,
+//! and taken away again with an error when that fails, before the program can write to it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -110,6 +114,8 @@ const File = struct {
     wrote: bool = false,
     /// Nobody can prove any more that this is the file the program opened.
     lost: bool = false,
+    /// This descriptor made the file, so it writes even when the file was made read-only.
+    made: bool = false,
 };
 
 const DirH = struct {
@@ -814,6 +820,50 @@ pub const Mount = struct {
         return if (linkGone(waited)) m.lost(waited) else m.refuse(req, waited);
     }
 
+    /// The other side makes files and folders with the permissions we name.
+    fn takesModes(m: *Mount) bool {
+        return m.fs.conn.caps.fs_create_mode;
+    }
+
+    /// Take from what an older daemon just made at `path` the permissions nobody asked for.
+    /// @return false when that failed, and the program told: what it made is gone then.
+    fn narrow(m: *Mount, req: *Request, a: std.mem.Allocator, path: []const u8, asked: u32, folder: bool) Lost!bool {
+        if (!req.wide) return true;
+        const e = (try m.look(a, path)).entry() orelse {
+            m.deny(req, c.EIO);
+            return false;
+        };
+        const now = Ident.of(e);
+        const mine = req.made_gen == m.gen or if (req.before) |made| made.sameInode(now) else false;
+        if (mine) req.before = now;
+        const mode = outage.narrowed(e.mode, asked, mine, folder);
+        if (mode != e.mode) {
+            const set = m.fs.chmod(path, mode);
+            if (set) |_| {} else |err| if (!linkGone(err)) {
+                const errno = errnoOf(err, m.fs.lastErr());
+                if (mine) m.unmake(path, folder);
+                m.deny(req, errno);
+                return false;
+            }
+            // How far the create came stays as it was, when this is asked again over the next connection.
+            const phase = req.phase;
+            const narrowed = m.settle(req, &.{path}, set) catch |err| {
+                req.phase = phase;
+                return err;
+            };
+            if (!narrowed) {
+                if (mine) m.unmake(path, folder);
+                return false;
+            }
+        }
+        req.wide = false;
+        return true;
+    }
+
+    fn unmake(m: *Mount, path: []const u8, folder: bool) void {
+        (if (folder) m.fs.rmdir(path) else m.fs.unlink(path)) catch |err| if (linkGone(err)) m.linkDown(err);
+    }
+
     fn refuse(m: *Mount, req: *Request, err: fsdrive.Error) bool {
         req.phase = .fresh;
         m.deny(req, errnoOf(err, m.fs.lastErr()));
@@ -1421,16 +1471,23 @@ fn handle(m: *Mount, req: *Request) Lost!void {
         c.FUSE_SETATTR => return serveSetattr(m, req, a),
         c.FUSE_CREATE => return serveCreate(m, req, a),
         c.FUSE_MKDIR => {
+            const in: *const c.struct_fuse_mkdir_in = @ptrCast(body.ptr);
             const full = m.childFor(req, &pbuf, hdr.nodeid, std.mem.sliceTo(body[@sizeOf(c.struct_fuse_mkdir_in)..], 0)) orelse return;
             if (req.phase == .sent) {
                 const now = try m.look(a, full);
-                if (!m.resolve(req, if (now == .unknown) .unsure else outage.judgeMkdir(now.entry()))) return;
+                const verdict = if (now == .unknown) .unsure else outage.judgeMkdir(now.entry());
+                // The program may use the folder all the same, and it may be the one we asked for.
+                if (verdict == .taken and now.ident().?.dir and !try m.narrow(req, a, full, in.mode, true)) return;
+                if (!m.resolve(req, verdict)) return;
             }
             if (req.phase == .fresh) {
+                req.wide = !m.takesModes();
                 if (!m.begin(req, &.{full})) return;
-                if (!try m.settle(req, &.{full}, m.fs.mkdir(full))) return;
+                if (!try m.settle(req, &.{full}, if (req.wide) m.fs.mkdir(full) else m.fs.mkdirMode(full, in.mode & 0o7777))) return;
                 req.phase = .made;
+                req.made_gen = m.gen;
             }
+            if (!try m.narrow(req, a, full, in.mode, true)) return;
             return m.replyEntry(req, full);
         },
         c.FUSE_SYMLINK => {
@@ -1663,10 +1720,11 @@ fn serveWrite(m: *Mount, req: *Request, a: std.mem.Allocator) Lost!void {
         if (!m.resolve(req, verdict)) return;
     }
     if (req.phase == .fresh) {
-        if (m.files.getPtr(in.fh)) |file| file.wrote = true;
+        const file = m.files.getPtr(in.fh);
+        if (file) |f| f.wrote = true;
         req.before = m.nodeAt(id).?.seen;
         if (!m.begin(req, &.{path})) return;
-        if (!try sendWrite(m, req, a, path, in.offset, data)) return;
+        if (!try sendWrite(m, req, a, path, in.offset, data, file != null and file.?.made)) return;
         req.phase = .made;
     }
     var out = std.mem.zeroes(c.struct_fuse_write_out);
@@ -1678,16 +1736,22 @@ fn serveWrite(m: *Mount, req: *Request, a: std.mem.Allocator) Lost!void {
 
 /// Write, and ask in the same round trip what the file is now: that is what an outage is judged by.
 /// @return false when the write was refused, and the program told.
-fn sendWrite(m: *Mount, req: *Request, a: std.mem.Allocator, path: []const u8, off: u64, data: []const u8) Lost!bool {
+fn sendWrite(m: *Mount, req: *Request, a: std.mem.Allocator, path: []const u8, off: u64, data: []const u8, held: bool) Lost!bool {
     const id = req.head().nodeid;
-    const submitted = m.fs.writeSubmit(path, off, data, .{ .create = true }) catch |err| {
+    // A file that was deleted meanwhile comes back, but only with the permissions it had.
+    const flags: fsdrive.WriteFlags = if (m.takesModes()) .{
+        .create = true,
+        .mode = if (req.before) |seen| seen.mode else 0o600,
+        .held = held,
+    } else .{};
+    const submitted = m.fs.writeSubmit(path, off, data, flags) catch |err| {
         req.phase = .fresh;
         return if (linkGone(err)) m.lost(err) else m.refuse(req, err);
     };
     // The daemon answers in order: when this reply is here, the write's is too.
     if (statBehind(m, a, path)) |e| m.note(id, e) else |err| {
         if (linkGone(err)) return m.lost(err);
-        if (m.nodeAt(id)) |held| held.seen = null;
+        if (m.nodeAt(id)) |node| node.seen = null;
     }
     _ = m.fs.awaitSubmitted(submitted, fsdrive.OP_TIMEOUT_MS) catch |err|
         return if (linkGone(err)) m.lost(err) else m.refuse(req, err);
@@ -1744,10 +1808,10 @@ fn serveSetattr(m: *Mount, req: *Request, a: std.mem.Allocator) Lost!void {
         const paths = [_][]const u8{path};
         if (!m.begin(req, &paths)) return;
         if (sizes) {
-            if (m.files.getPtr(in.fh)) |file| if (in.valid & c.FATTR_FH != 0) {
-                file.wrote = true;
-            };
-            if (!try m.settle(req, &paths, m.fs.truncate(path, in.size))) return;
+            const file = if (in.valid & c.FATTR_FH != 0) m.files.getPtr(in.fh) else null;
+            if (file) |f| f.wrote = true;
+            const held = file != null and file.?.made and m.takesModes();
+            if (!try m.settle(req, &paths, if (held) m.fs.truncateHeld(path, in.size) else m.fs.truncate(path, in.size))) return;
             invalidateCached(m, path);
             queueInvalInode(m, id);
         }
@@ -1791,21 +1855,32 @@ fn serveCreate(m: *Mount, req: *Request, a: std.mem.Allocator) Lost!void {
         if (!m.resolve(req, if (now == .unknown) .unsure else outage.judgeCreate(now.entry(), exclusive))) return;
     }
     if (req.phase == .fresh) {
+        req.wide = !m.takesModes();
         if (!m.begin(req, &.{full})) return;
         // A file that another program made since the lookup is emptied only for a program that asks for it.
-        const made = m.fs.write(full, 0, &.{}, .{
+        const truncate = in.flags & @as(u32, @intCast(c.O_TRUNC)) != 0;
+        var made = m.fs.write(full, 0, &.{}, .{
             .create = true,
-            .truncate = in.flags & @as(u32, @intCast(c.O_TRUNC)) != 0,
-            .exclusive = exclusive,
+            .truncate = truncate,
+            // An older daemon must say whether it made the file, or somebody else's would be narrowed.
+            .exclusive = exclusive or req.wide,
+            .mode = if (req.wide) null else in.mode & 0o7777,
         });
+        if (made) |_| {} else |err| if (!exclusive and req.wide and err == error.FsOpFailed and errnoOf(err, m.fs.lastErr()) == c.EEXIST) {
+            req.wide = false;
+            made = m.fs.write(full, 0, &.{}, .{ .truncate = truncate });
+        }
         if (!try m.settle(req, &.{full}, unit(made))) return;
         req.phase = .made;
+        req.made_gen = m.gen;
     }
+    if (!try m.narrow(req, a, full, in.mode, false)) return;
     // entry_out + open_out in one payload.
     const e = m.fs.statPath(a, full) catch |err| return m.failed(req, err);
     const id = m.ensureNode(full) catch return m.deny(req, c.ENOMEM);
     m.note(id, e);
     const fh = m.openFile(id) catch return m.deny(req, c.ENOMEM);
+    m.files.getPtr(fh).?.made = true;
     if (!m.desk.claim(req)) {
         m.closeFile(fh);
         return m.forget(id, 0);

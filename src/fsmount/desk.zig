@@ -44,6 +44,10 @@ pub const Request = struct {
     asked: u8 = 0,
     phase: enum { fresh, sent, made } = .fresh,
     before: ?outage.Ident = null,
+    /// A create or mkdir went to a daemon that takes no permissions with it.
+    wide: bool = false,
+    /// The connection on which the other side said that it was made (`Mount.gen`).
+    made_gen: u32 = 0,
 
     pub fn head(self: *const Request) *const c.struct_fuse_in_header {
         return @ptrCast(self.bytes.ptr);

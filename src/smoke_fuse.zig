@@ -553,6 +553,141 @@ fn poison(r: *Rig, relay: cutrelay.Relay) void {
     if (c.stat(at(r.mnt, "odd").ptr, &st) != 0 or st.st_mode & 0o777 != 0o644) fail("the mount after a request that is never answered");
 }
 
+fn modeOf(dir: []const u8, name: []const u8) c_uint {
+    var st: c.struct_stat = undefined;
+    if (c.lstat(at(dir, name).ptr, &st) != 0) fail("stat for the permissions");
+    return @intCast(st.st_mode & 0o7777);
+}
+
+fn expectMode(r: *Rig, name: []const u8, want: c_uint, comptime what: []const u8) void {
+    const got = modeOf(r.src, name);
+    if (got == want) return;
+    std.debug.print(RIG ++ ": {s} is {o} instead of {o}\n", .{ name, got, want });
+    fail(what);
+}
+
+const FRESH = c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC;
+
+/// A new file is never open to more people than the program asked for, not even while it is empty.
+/// @param old over a daemon that cannot make a file with given permissions.
+fn permissions(r: *Rig, relay: cutrelay.Relay, old: bool) void {
+    relay.setOld(old);
+    var before = relay.cuts();
+    relay.arm(.lose_request, "statfs", false);
+    if (oneStatfs(r.mnt) != 0) fail("statfs for a new connection");
+    awaitCut(relay, before);
+    defer _ = c.umask(0o022);
+
+    const Made = struct { name: []const u8, mask: c.mode_t, ask: c_uint, want: c_uint };
+    for ([_]Made{
+        .{ .name = "secret", .mask = 0o022, .ask = 0o600, .want = 0o600 },
+        .{ .name = "group", .mask = 0o007, .ask = 0o666, .want = 0o660 },
+        .{ .name = "script", .mask = 0o022, .ask = 0o777, .want = 0o755 },
+        // Its own program still writes to it. An older daemon would not let it, so the owner's part stays.
+        .{ .name = "object", .mask = 0o022, .ask = 0o444, .want = if (old) 0o644 else 0o444 },
+    }) |m| {
+        _ = c.umask(m.mask);
+        const fd = c.open(at(r.mnt, m.name).ptr, FRESH, m.ask);
+        if (fd < 0) fail("create a file with permissions");
+        expectMode(r, m.name, m.want, "a new file, still empty");
+        if (c.write(fd, "text", 4) != 4 or c.ftruncate(fd, 3) != 0 or c.close(fd) != 0) fail("write to a file made with permissions");
+        expectMode(r, m.name, m.want, "a new file with its text");
+        expectFile(r, m.name, "tex", "the text of a file made with permissions");
+        if (c.unlink(at(r.mnt, m.name).ptr) != 0) fail("unlink a file made with permissions");
+    }
+    if (c.mkdir(at(r.src, "team").ptr, 0o755) != 0 or c.chmod(at(r.src, "team").ptr, 0o2775) != 0) fail("make the shared folder");
+    for ([_]Made{
+        .{ .name = "private", .mask = 0o022, .ask = 0o700, .want = 0o700 },
+        .{ .name = "common", .mask = 0, .ask = 0o1777, .want = 0o1777 },
+        // The group of a shared folder is handed down by the other computer.
+        .{ .name = "team/part", .mask = 0o007, .ask = 0o777, .want = 0o2770 },
+    }) |m| {
+        _ = c.umask(m.mask);
+        if (c.mkdir(at(r.mnt, m.name).ptr, m.ask) != 0) fail("make a folder with permissions");
+        expectMode(r, m.name, m.want, "a new folder");
+        if (c.rmdir(at(r.mnt, m.name).ptr) != 0) fail("remove a folder made with permissions");
+    }
+    if (c.rmdir(at(r.mnt, "team").ptr) != 0) fail("remove the shared folder");
+    _ = c.umask(0o022);
+
+    // The daemon made the file, and the helper has not heard of it: what does everybody else see?
+    before = relay.cuts();
+    relay.arm(.lose_answer, "write", true);
+    var maker = program(oneWrite, .{ at(r.mnt, "key"), c.O_WRONLY | c.O_CREAT, "secret", 0 });
+    awaitCut(relay, before);
+    if (!old) expectMode(r, "key", 0o600, "a new file nobody has heard of");
+    expectFile(r, "key", "", "a new file nobody has heard of");
+    relay.open();
+    if (!exited(awaitExit(maker, "the maker of a key hangs"), 0)) fail("create a key with a lost answer");
+    expectMode(r, "key", 0o600, "a key whose create had no answer");
+    expectFile(r, "key", "secret", "the key");
+
+    // Another program made it meanwhile, for itself.
+    if (c.unlink(at(r.mnt, "key").ptr) != 0) fail("unlink the key");
+    before = relay.cuts();
+    relay.arm(.lose_request, "write", true);
+    maker = program(oneWrite, .{ at(r.mnt, "key"), c.O_WRONLY | c.O_CREAT, "secret", 0 });
+    awaitCut(relay, before);
+    writeFile(r.src, "key", "");
+    if (c.chmod(at(r.src, "key").ptr, 0o640) != 0) fail("chmod the other key");
+    relay.open();
+    if (!exited(awaitExit(maker, "the second maker hangs"), 0)) fail("open the other program's empty key");
+    // Over an older daemon nobody can tell who made it, so it is narrowed. It is never widened.
+    expectMode(r, "key", if (old) 0o600 else 0o640, "the other program's key");
+
+    // Deleted on the other side while a program has it open.
+    const fd = c.open(at(r.mnt, "key").ptr, c.O_WRONLY | c.O_CLOEXEC);
+    if (fd < 0) fail("open the key");
+    if (c.unlink(at(r.src, "key").ptr) != 0) fail("unlink the open key");
+    const wrote = c.pwrite(fd, "again", 5, 0);
+    if (old) {
+        if (wrote != -1 or errno() != c.ENOENT or exists(r.src, "key")) fail("a deleted key came back over an older daemon");
+    } else {
+        if (wrote != 5) fail("write to the deleted key");
+        expectMode(r, "key", 0o640, "a deleted key that was written again");
+    }
+    _ = c.close(fd);
+    // The kernel here still knows the name, until it hears otherwise.
+    _ = c.unlink(at(r.mnt, "key").ptr);
+
+    before = relay.cuts();
+    relay.arm(.lose_answer, "mkdir", false);
+    if (c.mkdir(at(r.mnt, "drawer").ptr, 0o700) == 0 or errno() != c.EEXIST or relay.cuts() != before + 1) fail("mkdir without an answer");
+    expectMode(r, "drawer", 0o700, "a folder whose mkdir had no answer");
+    if (c.rmdir(at(r.mnt, "drawer").ptr) != 0) fail("remove the drawer");
+}
+
+/// The daemon cannot make a file private, so the helper narrows it before the program gets to write.
+fn narrowing(r: *Rig, relay: cutrelay.Relay) void {
+    for ([_]cutrelay.Cut{ .lose_answer, .lose_request }) |cut| {
+        const before = relay.cuts();
+        relay.arm(cut, "chmod", false);
+        if (oneWrite(at(r.mnt, "key"), FRESH, "secret", 0) != 0 or relay.cuts() != before + 1) fail("create, with an outage while it is narrowed");
+        expectMode(r, "key", 0o600, "a file narrowed over an outage");
+        expectFile(r, "key", "secret", "the text of a file narrowed over an outage");
+        if (c.unlink(at(r.mnt, "key").ptr) != 0) fail("unlink the narrowed key");
+    }
+    var before = relay.cuts();
+    relay.arm(.refuse, "chmod", false);
+    if (oneWrite(at(r.mnt, "key"), FRESH, "secret", 0) == 0) fail("a file that cannot be private was written");
+    if (relay.cuts() != before + 1 or exists(r.src, "key")) fail("a file that cannot be private was left");
+    before = relay.cuts();
+    relay.arm(.refuse, "chmod", false);
+    if (c.mkdir(at(r.mnt, "drawer").ptr, 0o700) == 0) fail("a folder that cannot be private was made");
+    if (relay.cuts() != before + 1 or exists(r.src, "drawer")) fail("a folder that cannot be private was left");
+
+    // The update comes between the create and its answer: the new daemon finds what the old one made.
+    before = relay.cuts();
+    relay.arm(.lose_answer, "write", true);
+    const maker = program(oneWrite, .{ at(r.mnt, "key"), c.O_WRONLY | c.O_CREAT, "secret", 0 });
+    awaitCut(relay, before);
+    relay.setOld(false);
+    relay.open();
+    if (!exited(awaitExit(maker, "the maker hangs over an update"), 0)) fail("create a key over an update");
+    expectMode(r, "key", 0o600, "a key made during an update");
+    expectFile(r, "key", "secret", "the key made during an update");
+}
+
 /// While the connection is away somebody else changes the files.
 fn meanwhile(r: *Rig, relay: cutrelay.Relay) void {
     // A write whose answer is lost, on a file that is another one now.
@@ -1007,6 +1142,7 @@ pub fn main() u8 {
         .src = std.fmt.bufPrintSentinel(&bufs[1], "{s}/src", .{dir}, 0) catch unreachable,
         .mnt = std.fmt.bufPrintSentinel(&bufs[2], "{s}/mnt", .{dir}, 0) catch unreachable,
     };
+    _ = c.umask(0o022);
     if (c.mkdir(at(dir, "").ptr, 0o700) != 0) fail("make the folder");
     for ([_][]const u8{ "src", "src/subdir", "mnt" }) |name| if (c.mkdir(at(dir, name).ptr, 0o755) != 0) fail("make a folder");
     g_mnt = r.mnt;
@@ -1051,6 +1187,11 @@ pub fn main() u8 {
     if (!r.mount(front, .{})) fail("mount over the relay");
     lostAnswers(&r, relay);
     poison(&r, relay);
+    stage("permissions of new files");
+    permissions(&r, relay, false);
+    stage("permissions of new files, older daemon");
+    permissions(&r, relay, true);
+    narrowing(&r, relay);
     stage("files changed meanwhile");
     meanwhile(&r, relay);
     r.unmount();

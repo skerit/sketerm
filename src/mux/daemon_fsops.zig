@@ -126,6 +126,10 @@ pub const FsOpReq = struct {
     /// find: raise the match cap (0 = default 2000; hard 200k).
     max_matches: u64 = 0,
     mode: u32 = 0,
+    /// mkdir: the permissions, the client's umask taken off (`fs_create_mode`).
+    create_mode: ?u32 = null,
+    /// truncate: the program opened the file before it became read-only (`fs_create_mode`).
+    held: bool = false,
     uid: ?u32 = null,
     gid: ?u32 = null,
     size: u64 = 0,
@@ -223,6 +227,43 @@ fn hasErrnoToken(msg: []const u8, tag: []const u8) bool {
 
 pub fn fsReplyErr(cl: *Client, req: u32, msg: []const u8) void {
     cl.queueJson(.fs_reply, .{ .req = req, .ok = false, .@"error" = msg, .kind = fsErrKind(msg) });
+}
+
+/// Open or make something with the permissions a client chose, whose own umask is in them already. Without one,
+/// ours applies as always. Taking it away around the call keeps what the folder hands down (its group, an ACL),
+/// which a chmod afterwards would undo.
+const Unmasked = struct {
+    ours: ?c.mode_t,
+
+    fn begin(chosen: ?u32) Unmasked {
+        return .{ .ours = if (chosen != null) c.umask(0) else null };
+    }
+
+    fn end(self: Unmasked) void {
+        if (self.ours) |mask| _ = c.umask(mask);
+    }
+};
+
+/// A descriptor for a program that opened `path` when it could still write to it: a file may be created
+/// read-only and filled through the descriptor that made it, and every request here opens anew.
+/// @return null when the file is not our own, or is refused for another reason.
+fn openHeld(path: [*:0]const u8, oflags: c_int) ?c_int {
+    const own = c.open(path, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC);
+    if (own < 0) return null;
+    defer _ = c.close(own);
+    var st: c.struct_stat = undefined;
+    if (c.fstat(own, &st) != 0 or !OpenKind.file.admits(st.st_mode) or st.st_uid != c.geteuid() or st.st_mode & 0o200 != 0) return null;
+    const mode: c.mode_t = @intCast(st.st_mode & 0o7777);
+    if (c.fchmod(own, mode | 0o200) != 0) return null;
+    defer _ = c.fchmod(own, mode);
+    const fd = switch (openChecked(path, oflags, 0, .file)) {
+        .fd => |fd| fd,
+        else => return null,
+    };
+    var now: c.struct_stat = undefined;
+    if (c.fstat(fd, &now) == 0 and now.st_dev == st.st_dev and now.st_ino == st.st_ino) return fd;
+    _ = c.close(fd);
+    return null;
 }
 
 test "openChecked refuses a FIFO and a device node without opening them" {
@@ -421,7 +462,9 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
     } else if (std.mem.eql(u8, r.op, "mkdir")) {
         var z: [4096]u8 = undefined;
         const p = pathZ(&z, r.path) catch return fsReplyErr(cl, r.req, "path too long");
-        const rc = c.mkdir(p, 0o755);
+        const mask: Unmasked = .begin(r.create_mode);
+        const rc = c.mkdir(p, @intCast((r.create_mode orelse 0o755) & 0o7777));
+        mask.end();
         if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
         syncParentDir(r.path, "mkdir");
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
@@ -597,7 +640,12 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
     } else if (std.mem.eql(u8, r.op, "truncate")) {
         var z: [4096]u8 = undefined;
         const p = pathZ(&z, r.path) catch return fsReplyErr(cl, r.req, "path too long");
-        const rc = c.truncate(p, @intCast(r.size));
+        var rc = c.truncate(p, @intCast(r.size));
+        if (rc != 0 and r.held and std.posix.errno(rc) == .ACCES) {
+            const fd = openHeld(p, c.O_WRONLY) orelse return fsReplyErr(cl, r.req, "ACCES");
+            defer _ = c.close(fd);
+            rc = c.ftruncate(fd, @intCast(r.size));
+        }
         if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
     } else if (std.mem.eql(u8, r.op, "utimens")) {
@@ -1428,6 +1476,61 @@ fn testIsLink(path: [:0]const u8) bool {
     return c.lstat(path.ptr, &st) == 0 and (st.st_mode & c.S_IFMT) == c.S_IFLNK;
 }
 
+test "a file and a folder get the permissions that were asked for, whatever our umask" {
+    const t = std.testing;
+    var td = pathz.TempDir.make("askmode") orelse return error.SkipZigTest;
+    defer td.remove();
+    const ours = c.umask(0o027);
+    defer _ = c.umask(ours);
+    var svc: TestService = undefined;
+    try svc.start(t.allocator);
+    defer svc.stop();
+    const fs = &svc.fs;
+    var f: TestFile = .{};
+    const modeAt = struct {
+        fn get(path: [:0]const u8) !c_uint {
+            var st: c.struct_stat = undefined;
+            try t.expectEqual(@as(c_int, 0), c.stat(path.ptr, &st));
+            return @intCast(st.st_mode & 0o7777);
+        }
+    }.get;
+
+    // A daemon that did not say it can must never get the mode: it would write it into the file.
+    const key = try f.at(td.path(), "key");
+    try t.expectError(error.BadRequest, fs.write(key, 0, "x", .{ .create = true, .mode = 0o600 }));
+    try t.expectError(error.BadRequest, fs.mkdirMode(key, 0o700));
+    fs.conn.caps.fs_create_mode = true;
+
+    for ([_]c_uint{ 0o600, 0o666, 0o755, 0o444 }) |mode| {
+        try t.expectEqual(@as(u64, 6), try fs.write(key, 0, "secret", .{ .create = true, .exclusive = true, .mode = mode }));
+        try t.expectEqual(mode, try modeAt(key));
+        try testExpectFile(key, "secret");
+        try fs.unlink(key);
+    }
+    for ([_]c_uint{ 0o700, 0o777, 0o1777 }) |mode| {
+        try fs.mkdirMode(key, mode);
+        try t.expectEqual(mode, try modeAt(key));
+        try fs.rmdir(key);
+    }
+    // Our umask is back for everybody who does not choose.
+    _ = try fs.write(key, 0, "", .{ .create = true });
+    try t.expectEqual(@as(c_uint, 0o640), try modeAt(key));
+    // A file that is there keeps its own.
+    _ = try fs.write(key, 0, "more", .{ .create = true, .mode = 0o666 });
+    try t.expectEqual(@as(c_uint, 0o640), try modeAt(key));
+
+    // A read-only file takes only what comes through a descriptor from before.
+    if (c.geteuid() == 0) return;
+    try fs.chmod(key, 0o400);
+    try t.expectError(error.FsOpFailed, fs.write(key, 0, "no", .{ .create = true, .mode = 0o666 }));
+    try t.expectError(error.FsOpFailed, fs.truncate(key, 1));
+    _ = try fs.write(key, 4, " text", .{ .held = true });
+    try testExpectFile(key, "more text");
+    try fs.truncateHeld(key, 4);
+    try testExpectFile(key, "more");
+    try t.expectEqual(@as(c_uint, 0o400), try modeAt(key));
+}
+
 test "an atomic save through a symlink writes its target and keeps the link" {
     const t = std.testing;
     var td = pathz.TempDir.make("savelink") orelse return error.SkipZigTest;
@@ -1589,7 +1692,7 @@ pub fn fsApps(self: *Daemon, cl: *Client, r: FsOpReq) void {
 
 /// fs_write payload: [u32 req][u64 off][u8 flags][u16 path_len]
 /// [path][data]. flags bit0=create bit1=truncate bit2=append
-/// bit3=exclusive.
+/// bit3=exclusive bit4=[u32 mode] before the data bit5=held.
 pub fn handleFsWrite(self: *Daemon, cl: *Client, payload: []const u8) void {
     _ = self;
     if (payload.len < 15) {
@@ -1602,7 +1705,13 @@ pub fn handleFsWrite(self: *Daemon, cl: *Client, payload: []const u8) void {
     const plen = std.mem.readInt(u16, payload[13..15], .little);
     if (payload.len < 15 + @as(usize, plen)) return fsReplyErr(cl, req, "bad fs_write");
     const path = payload[15 .. 15 + plen];
-    const data = payload[15 + plen ..];
+    var data = payload[15 + plen ..];
+    var mode: ?u32 = null;
+    if (flags & 16 != 0) {
+        if (data.len < 4) return fsReplyErr(cl, req, "bad fs_write");
+        mode = std.mem.readInt(u32, data[0..4], .little) & 0o7777;
+        data = data[4..];
+    }
     if (path.len == 0 or path[0] != '/') return fsReplyErr(cl, req, "path must be absolute");
 
     // Client-controlled path, refused by kind BEFORE open (see openChecked):
@@ -1619,10 +1728,17 @@ pub fn handleFsWrite(self: *Daemon, cl: *Client, payload: []const u8) void {
     if (flags & 8 != 0) oflags |= c.O_EXCL;
     var z: [4096]u8 = undefined;
     const p = pathZ(&z, path) catch return fsReplyErr(cl, req, "path too long");
-    const fd = switch (openChecked(p, oflags, @as(c.mode_t, 0o644), .file)) {
+    const mask: Unmasked = .begin(mode);
+    const opened = openChecked(p, oflags, @intCast(mode orelse 0o644), .file);
+    mask.end();
+    const fd = switch (opened) {
         .fd => |fd| fd,
         .refused => |why| return fsReplyErr(cl, req, why),
-        .failed => |rc| return fsReplyErr(cl, req, fsserve.errnoName(rc)),
+        .failed => |rc| blk: {
+            const why = std.posix.errno(rc);
+            if (flags & 32 != 0 and why == .ACCES) if (openHeld(p, oflags & (c.O_WRONLY | c.O_APPEND))) |fd| break :blk fd;
+            return fsReplyErr(cl, req, @tagName(why));
+        },
     };
     defer _ = c.close(fd);
 

@@ -239,6 +239,14 @@ pub const Flag = enum {
     /// Absent = the payload is ignored: only an unattached connection gets
     /// the whole computer.
     host_list,
+    /// `fs_write` takes the permissions of a file it creates (flag bit4)
+    /// and writes for a program that opened the file before it was made
+    /// read-only (bit5, `held` for the truncate op); `mkdir` takes
+    /// `create_mode`. The mode is used as it is: the client's umask is in
+    /// it. Absent = never send them (the mode would land in the file):
+    /// what the daemon makes is 0644 or 0755 less its own umask, and a
+    /// client that needs it private changes it before it writes.
+    fs_create_mode,
 };
 
 /// One bool per flag, keyed by wire name; the parsed form on the
