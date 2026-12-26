@@ -1409,7 +1409,7 @@ pub fn typeaheadJump(self: *BrowserView) bool {
             if (!typeaheadMatches(row.path, prefix)) continue;
             c.gtk_flow_box_unselect_all(fb);
             c.gtk_flow_box_select_child(fb, child);
-            _ = c.gtk_widget_grab_focus(@ptrCast(@alignCast(child)));
+            _ = @import("render.zig").focusTile(tab, @ptrCast(@alignCast(child)));
             self.setStatusFmt("jump: {s}", .{prefix});
             return true;
         }

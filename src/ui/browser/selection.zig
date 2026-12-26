@@ -257,7 +257,7 @@ pub fn onGridStickyPressed(gesture: *c.GtkGestureClick, n_press: c_int, x: f64, 
     } else {
         c.gtk_flow_box_select_child(fb, child);
     }
-    _ = c.gtk_widget_grab_focus(@ptrCast(child));
+    _ = render_mod.focusTile(tab, @ptrCast(child));
     tab.view.setStatusFmt("{d} selected (sticky)", .{tab.selected.items.len});
 }
 
@@ -290,7 +290,7 @@ pub fn toggleMarkFocused(self: *BrowserView) bool {
             c.gtk_flow_box_select_child(fb, fbc);
         }
         const next = c.gtk_flow_box_get_child_at_index(fb, c.gtk_flow_box_child_get_index(fbc) + 1) orelse fbc;
-        _ = c.gtk_widget_grab_focus(@ptrCast(next));
+        _ = render_mod.focusTile(tab, @ptrCast(next));
         self.setStatusFmt("{d} selected", .{tab.selected.items.len});
         return true;
     }

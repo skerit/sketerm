@@ -286,7 +286,7 @@ fn applyPendingReveal(self: *BrowserView, tab: *BTab) void {
                 if (!std.mem.eql(u8, row.path, path)) continue;
                 c.gtk_flow_box_unselect_all(flowbox);
                 c.gtk_flow_box_select_child(flowbox, child);
-                _ = c.gtk_widget_grab_focus(@ptrCast(child));
+                _ = focusTile(tab, @ptrCast(child));
                 break;
             } else return revealMissing(self, tab, path);
         },
@@ -1052,6 +1052,9 @@ pub fn ensureFlowbox(self: *BrowserView, tab: *BTab) *c.GtkFlowBox {
     c.gtk_box_append(@ptrCast(content), fs);
     _ = c.g_signal_connect_data(fb, "child-activated", @ptrCast(&onGridChildActivated), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
     _ = c.g_signal_connect_data(fb, "selected-children-changed", @ptrCast(&onGridSelectionChanged), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
+    _ = c.g_signal_connect_data(fb, "move-cursor", @ptrCast(&onGridMoveCursor), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
+    for ([_][*:0]const u8{ "activate-cursor-child", "toggle-cursor-child" }) |name|
+        _ = c.g_signal_connect_data(fb, name, @ptrCast(&onGridCursorKey), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
     // Capture phase for the same reason as the list view: GtkFlowBox
     // selects on any button, which would collapse a multi-selection
     // the context menu is about to act on (see menu.onRightClick).
@@ -1070,6 +1073,51 @@ pub fn ensureFlowbox(self: *BrowserView, tab: *BTab) *c.GtkFlowBox {
     _ = c.g_signal_connect_data(dropt, "drop", @ptrCast(&onGridDrop), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
     c.gtk_widget_add_controller(fb, @ptrCast(dropt));
     return tab.flowbox.?;
+}
+
+/// Give the keyboard to a tile. GTK's own cursor stays where it was until `settleGridCursor`.
+pub fn focusTile(tab: *BTab, tile: *c.GtkWidget) bool {
+    tab.flow_cursor_stale = true;
+    return c.gtk_widget_grab_focus(tile) != 0;
+}
+
+/// Put GTK's cursor on the tile that has the keyboard. False: there is no tile.
+/// GtkFlowBox (4.24) goes on using the tile its cursor was on after that tile was taken out and freed, and crashes.
+/// Only its own `move-cursor` sets the cursor without selecting anything, and that can only start from an end.
+fn settleGridCursor(tab: *BTab) bool {
+    const fb = tab.flowbox orelse return false;
+    const box: *c.GtkWidget = @ptrCast(@alignCast(fb));
+    const tile = c.gtk_widget_get_focus_child(box) orelse @import("colview.zig").keyboardTile(tab) orelse return false;
+    const at = c.gtk_flow_box_child_get_index(@ptrCast(tile));
+    if (at < 0) return false;
+    tab.flow_cursor_stale = false;
+    const viewport: *c.GtkViewport = @ptrCast(@alignCast(c.gtk_widget_get_parent(box)));
+    c.gtk_viewport_set_scroll_to_focus(viewport, 0);
+    moveGridCursor(fb, c.GTK_MOVEMENT_BUFFER_ENDS, -1);
+    c.gtk_viewport_set_scroll_to_focus(viewport, 1);
+    const rtl = c.gtk_widget_get_direction(box) == c.GTK_TEXT_DIR_RTL;
+    if (at > 0) moveGridCursor(fb, c.GTK_MOVEMENT_VISUAL_POSITIONS, if (rtl) -at else at);
+    return true;
+}
+
+fn moveGridCursor(fb: *c.GtkFlowBox, step: c_uint, count: c_int) void {
+    const extend: c.gboolean = 0;
+    const keep_selection: c.gboolean = 1;
+    var handled: c.gboolean = 0;
+    c.g_signal_emit_by_name(fb, "move-cursor", step, count, extend, keep_selection, &handled);
+}
+
+/// A key that GTK answers from its cursor, before it does.
+fn onGridCursorKey(fb: *c.GtkFlowBox, user: ?*anyopaque) callconv(.c) void {
+    const tab = cast.userData(BTab, user);
+    if (!tab.flow_cursor_stale or settleGridCursor(tab)) return;
+    const hint: *c.GSignalInvocationHint = c.g_signal_get_invocation_hint(fb) orelse return;
+    c.g_signal_stop_emission(fb, hint.signal_id, 0);
+}
+
+fn onGridMoveCursor(fb: *c.GtkFlowBox, _: c_uint, _: c_int, _: c.gboolean, _: c.gboolean, user: ?*anyopaque) callconv(.c) c.gboolean {
+    onGridCursorKey(fb, user);
+    return 0;
 }
 
 pub fn renderGrid(self: *BrowserView, tab: *BTab) void {
@@ -1111,6 +1159,7 @@ pub fn renderGrid(self: *BrowserView, tab: *BTab) void {
             }
         }
         c.gtk_flow_box_remove(fb, widget);
+        tab.flow_cursor_stale = true;
     }
     var position: c_int = 0;
     for (tab.root.entries.items) |e| {

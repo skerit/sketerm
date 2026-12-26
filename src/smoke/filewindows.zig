@@ -95,6 +95,18 @@ fn cursorGoes(rig: *Rig, files: FilesPane, key: []const u8, name: []const u8) er
     if (!files.selectedIs(name, 5_000)) return rig.fail("{s} did not go to {s}", .{ key, name });
 }
 
+/// Wait until a popup is there, or none.
+fn popup(rig: *Rig, wanted: bool, otherwise: []const u8) error{Failed}!void {
+    const by = clock.nowMs() + patience.wait(10_000);
+    while (clock.nowMs() < by) : (rig.pump(100)) {
+        const there = for (rig.app.windows.items) |w| {
+            if (w.popup and w.frames > 0) break true;
+        } else false;
+        if (there == wanted) return;
+    }
+    return rig.fail("{s}", .{otherwise});
+}
+
 /// Somewhere below the few rows of `files`.
 fn space(rig: *Rig, files: FilesPane) error{Failed}!struct { x: f64, y: f64 } {
     const w = rig.app.winById(files.win) orelse return rig.fail("a window of the file manager is gone", .{});
@@ -223,13 +235,17 @@ pub fn folders(rig: *Rig) error{Failed}!void {
     for ([_][]const u8{ "ctrl+l", "Escape" }) |key| rig.app.pressKey(three.win, key) catch return rig.fail("no key reached the third window", .{});
     try cursorGoes(rig, three, "Right", "THIRD.txt");
     // And so it is after a rename, which makes the tile anew.
-    for ([_][]const u8{ "F2", "ctrl+a" }) |key| {
-        rig.app.pressKey(three.win, key) catch return rig.fail("no key reached the third window", .{});
-        rig.pump(500);
-    }
-    rig.app.typeText(three.win, "TULIP.txt") catch return rig.fail("no name could be typed", .{});
-    rig.app.pressKey(three.win, "Return") catch return rig.fail("no key reached the third window", .{});
+    rig.app.pressKey(three.win, "F2") catch return rig.fail("no key reached the third window", .{});
+    try popup(rig, true, "F2 asked for no name");
+    // To the popup, which has the keyboard.
+    rig.app.typeText(null, "TULIP.txt") catch return rig.fail("no name could be typed", .{});
+    rig.app.pressKey(null, "Return") catch return rig.fail("no key reached the name", .{});
+    try popup(rig, false, "the new name was not taken");
     if (three.row("TULIP.txt", 15_000) == null or !three.selectedIs("TULIP.txt", 5_000)) return rig.fail("THIRD.txt did not get its new name", .{});
+    try cursorGoes(rig, three, "Left", "SECOND.txt");
+    // A name that is typed takes the cursor along.
+    rig.app.typeText(three.win, "tul") catch return rig.fail("no letter reached the third window", .{});
+    if (!three.selectedIs("TULIP.txt", 5_000)) return rig.fail("typing its name did not select TULIP.txt", .{});
     try cursorGoes(rig, three, "Left", "SECOND.txt");
     const dials = dialled(rig);
     tab = three.control(.folder_tab, 10_000) orelse return rig.fail("the folder of the other computer has no tab", .{});

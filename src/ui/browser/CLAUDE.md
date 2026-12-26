@@ -142,5 +142,8 @@ Gotchas that bite:
   completion of a typed address, the look behind a mount, a late acknowledgement) asks `mayAskHost` first: a host
   that failed rests for 10 seconds, doubling to 5 minutes (`hostlink.resting`). Refresh and navigation always dial.
 - **The keyboard goes back to the files through `focusListing`**, never by a grab on `tab.colview`: icons hide it.
+- **A tile gets the keyboard through `render.focusTile`.** GtkFlowBox (4.24) has a cursor of its own that a
+  plain grab leaves behind and that goes on pointing at a tile that was taken out: the next arrow key read
+  freed memory and crashed. `settleGridCursor` puts it right before GTK answers such a key.
 - `BrowserView.ownerWindow()` is the route to `Window`/`Config` (browser code must not cache Window pointers).
 - Informational windows such as Preferences and About are separate, transient, non-modal toplevels (`AdwPreferencesWindow` / `AdwAboutWindow`), never attached `AdwDialog` sheets.

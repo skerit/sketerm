@@ -1293,13 +1293,15 @@ pub const BrowserView = struct {
             // The rows are HIDDEN whenever the empty/failed message
             // shows, and a hidden widget cannot take focus -- so the
             // message itself is the target in that state.
-            const target: *c.GtkWidget = if (c.gtk_widget_get_visible(tab.empty_box) != 0)
-                tab.empty_box
-            else if (tab.view_mode == .icons and tab.flowbox != null)
-                @import("colview.zig").keyboardTile(tab) orelse tab.empty_box
+            const took = if (c.gtk_widget_get_visible(tab.empty_box) != 0)
+                c.gtk_widget_grab_focus(tab.empty_box) != 0
+            else if (tab.view_mode != .icons)
+                c.gtk_widget_grab_focus(@ptrCast(@alignCast(tab.colview))) != 0
+            else if (@import("colview.zig").keyboardTile(tab)) |tile|
+                @import("render.zig").focusTile(tab, tile)
             else
-                @ptrCast(@alignCast(tab.colview));
-            if (c.gtk_widget_grab_focus(target) != 0) return;
+                false;
+            if (took) return;
         }
         _ = c.gtk_widget_child_focus(self.root_box, c.GTK_DIR_TAB_FORWARD);
     }

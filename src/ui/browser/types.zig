@@ -840,6 +840,8 @@ pub const BTab = struct {
     scroller: *c.GtkWidget = undefined,
     /// Icon-grid view (lazily created).
     flowbox: ?*c.GtkFlowBox = null,
+    /// The icon grid's own cursor may be on another tile than the keyboard, or on one that is gone (`render.settleGridCursor`).
+    flow_cursor_stale: bool = false,
     /// Miller mode: ancestor columns to the LEFT of the listbox.
     /// Each column subscribes its directory like a subdir does.
     miller_box: *c.GtkWidget = undefined,
