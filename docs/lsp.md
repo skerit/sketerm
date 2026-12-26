@@ -209,7 +209,7 @@ The incremental ranges are captured in a **pre-edit document observer**
 (one of `Document.observers` — see the array's doc comment). They have to
 be: a range is in the coordinates the server still holds, and once the
 rope has been mutated those positions are gone. This is the same reason
-the Tree-sitter highlighter has slot 0.
+the Tree-sitter highlighter has an observer of its own.
 
 A transaction's edits are queued in **descending** offset order.
 `Transaction.edits` are ascending in pre-transaction coordinates and the

@@ -7,8 +7,8 @@
 
 `docs/lsp.md` is the reference. These are the rules:
 
-- **Everything here is GTK-free and lives in BOTH test roots.** The only
-  GTK in the client is `src/ui/editorlsp.zig`. `config.zig` imports
+- **Everything here is GTK-free and lives in BOTH test roots.** The GTK
+  and GLib side is `src/ui/editorlsp*.zig`. `config.zig` imports
   `servers.zig`, and `config.zig` is compiled into `sketerm-mux` — so a
   GLib or GTK import in this directory breaks the daemon's dependency
   invariant. `zig build mux-portable` + `ldd zig-out/bin/sketerm-mux`
@@ -22,8 +22,8 @@
   1 codepoint, **2** characters. Every conversion goes through
   `position.zig` — never index a rope with an LSP `character`.
 
-- **didChange ranges are captured PRE-edit**, in `Document`'s observer
-  slot 2, and queued **descending** by offset. Ascending would need each
+- **didChange ranges are captured PRE-edit**, by a `Document` observer
+  (`addObserver`), and queued **descending** by offset. Ascending would need each
   range adjusted for its predecessors, because LSP applies
   `contentChanges` in array order. Losing a capture sets `needs_full`;
   never drop one silently, or the server is wrong for the rest of the

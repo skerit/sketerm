@@ -527,7 +527,8 @@ mechanism.
 ## Threads
 
 The GUI's only threads are short-lived DETACHED workers doing blocking
-IO that touches no GTK, GL, `Screen` or `ImageStore` state:
+IO, or a long parse, that touches no GTK, GL, `Screen` or `ImageStore`
+state:
 
 - reconnect / transport upgrade (`src/terminal.zig`),
 - panel transport setup, panel asset reads and cache jobs, panel
@@ -535,19 +536,28 @@ IO that touches no GTK, GL, `Screen` or `ImageStore` state:
   (`src/ui/panelpicker.zig`),
 - gdk-pixbuf decode and file-browser thumbnailing
   (`src/ui/browser/preview.zig`),
-- browser-connection setup (`src/ui/browser/conn.zig`),
-- the LSP link thread (`src/ui/editorlsp.zig`),
-- editor file load, save and remote-host probes (`src/ui/editorview.zig`),
+- dialling the host of a file browser, a language server or a picker
+  (`src/ui/hostlink.zig`), and the look at a remote file before an edit
+  goes back to it (`src/ui/file_transfers.zig`),
+- sweeping old staging folders of files dragged out
+  (`src/ui/browser/dragout.zig`),
+- editor file load, save and remote-host probes (`src/ui/editorio.zig`),
+  a syntax parse over its time budget (`src/ui/editorview.zig`), recovery
+  records (`src/ui/editorjournal.zig`) and the list of open tabs
+  (`src/ui/editorsession.zig`),
 - viewer file loads (`src/ui/viewer.zig`),
 - durable-tab restore and mux tab listing (`src/ui/muxtabs.zig`),
 - asking other computers what runs there, and ending a session
   (`src/ui/machinewatch.zig`),
 - assistant roster fetches (`src/ui/assistants.zig`),
-- the remote-browser bridge worker (`src/ui/webremote.zig`) and the
-  web face's AT-SPI connect (`src/ui/webface.zig`).
+- asking a leftover local daemon (`src/ui/daemonnotice.zig`),
+- the remote-browser bridge worker (`src/ui/webremote.zig`), the web
+  face's AT-SPI connect (`src/ui/webface/a11y.zig`), removing a
+  download's remote copy (`src/ui/webface/downloads.zig`) and reading a
+  Firefox profile (`src/ui/webimport.zig`).
 
-Every one of them hands back through `g_idle_add`, and **only the idle
-handback frees the job**, so a cancelled worker can never race its own
+One with something to report hands back through `g_idle_add`, and **only
+the idle handback frees the job**, so a cancelled worker can never race its own
 teardown. A worker that needs GTK is a bug, not a pattern to copy. The
 list above is what a grep for `std.Thread.spawn` outside tests finds;
 add to it when adding a worker.

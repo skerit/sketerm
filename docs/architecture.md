@@ -105,9 +105,9 @@ reintroduce it.
 
 Terminal rendering has no worker thread at all; the off-thread parsing
 happens in another process. The one exception is short-lived **detached**
-workers for blocking IO that touches no widget, render or Screen state:
-panel transport setup, panel asset file reads, gdk-pixbuf decode (see
-`src/ui/panelhost.zig`). They hand back through `g_idle_add`, and ONLY
+workers for blocking IO or a long parse that touches no widget, render or
+Screen state (all of them are listed in `docs/lifecycle.md`, "Threads").
+They hand back through `g_idle_add`, and ONLY
 the idle handback frees the job, so a cancelled worker can never race
 its own teardown. A worker that needs GTK is a bug, not a pattern to
 copy.

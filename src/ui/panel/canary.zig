@@ -22,9 +22,9 @@
 //! Cost: one load and one compare against a constant, on paths that
 //! run a handful of times per user interaction (a click, a drag tick,
 //! a draw). It is not measurable and must not be "optimised" away —
-//! `std.debug.assert` is NOT an option here because this project
-//! builds ReleaseFast only (Debug fails to link on Arch + gcc 15),
-//! where assertions compile to nothing. The branch is explicit on
+//! `std.debug.assert` is NOT an option here because what ships is
+//! ReleaseFast (Debug fails to link on Arch + gcc 15), where
+//! assertions compile to nothing. The branch is explicit on
 //! purpose.
 
 const std = @import("std");
