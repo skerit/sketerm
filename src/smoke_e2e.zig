@@ -2585,8 +2585,11 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
         pumpFor(app, 100);
     } else return "no web view appeared after new_web_tab";
     if (web_pane == 0) return "web-list reported no pane id for the new browser";
+    var doc = HttpDoc{ .body = "<html><body><a href=\"/link\" style=\"position:fixed;inset:0\">tree-key-smoke</a></body></html>" };
+    if (!doc.start()) return "the document server of the tree keys did not start";
+    defer doc.stop();
     var web_nav_buf: [192]u8 = undefined;
-    const web_nav = std.fmt.bufPrint(&web_nav_buf, "{{\"cmd\":\"web-navigate\",\"pane\":{d},\"data\":\"data:text/html,tree-key-smoke\"}}\n", .{web_pane}) catch
+    const web_nav = std.fmt.bufPrint(&web_nav_buf, "{{\"cmd\":\"web-navigate\",\"pane\":{d},\"data\":\"http://127.0.0.1:{d}/\"}}\n", .{ web_pane, doc.lis.port }) catch
         return "building the initial web navigation command failed";
     if (roundtrip(allocator, sock_path, web_nav)) |r| allocator.free(r) else return "initial web navigation roundtrip failed";
     var initial_web_focus_buf: [96]u8 = undefined;
@@ -2692,8 +2695,8 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
         if (countTabs(r) != tabs_with_sidebar)
             return "with the tree sidebar open, new_tab ALSO opened a window tab";
     }
-    if (roundtrip(allocator, sock_path, web_nav)) |r| allocator.free(r) else return "child web navigation roundtrip failed";
-    if (roundtrip(allocator, sock_path, focus_cmd)) |r| allocator.free(r) else return "child web focus roundtrip failed";
+    if (roundtrip(allocator, sock_path, web_nav)) |r| allocator.free(r) else return "second web navigation roundtrip failed";
+    if (roundtrip(allocator, sock_path, focus_cmd)) |r| allocator.free(r) else return "second web focus roundtrip failed";
     _ = app.waitIdle(300, 5_000);
 
     // ── the tree ACTIONS follow the sidebar, not the window ────
@@ -2701,15 +2704,15 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     // unconditionally, so in a browser they moved something invisible.
     var ids: [8]u32 = undefined;
     var parent_view: u32 = 0;
-    var child_view: u32 = 0;
+    var root_view: u32 = 0;
     {
         const r = roundtrip(allocator, sock_path, "{\"cmd\":\"web-list\"}\n") orelse
             return "web-list roundtrip failed before the tree-action checks";
         defer allocator.free(r);
         if (webViewIds(r, web_pane, &ids) < 2) return "the browser did not report two pages";
         parent_view = ids[0];
-        child_view = ids[1];
-        if (activeWebView(r, web_pane) != child_view)
+        root_view = ids[1];
+        if (activeWebView(r, web_pane) != root_view)
             return "the newly opened page did not become the visible one";
     }
     const tab_before = blk: {
@@ -2732,19 +2735,33 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
             return "tab_tree_prev moved the WINDOW tab selection instead of the browser's pages";
     }
 
-    // Collapsing the parent hides its child, so a step can no longer
-    // reach it and the active page stays put.
+    // A page the parent opened is its child. Collapsing the parent hides
+    // it, so a step goes past it to the next root.
+    var nested_view: u32 = 0;
+    {
+        const win = mainWin(app);
+        const x: f64 = @as(f64, @floatFromInt(win.w)) * 0.7;
+        const y: f64 = @as(f64, @floatFromInt(win.h)) * 0.6;
+        app.click(win_id, x, y, 2) catch return "the middle click on the parent page's link failed";
+        const nested_by = clock.nowMs() + patience.wait(10_000);
+        while (nested_view == 0) {
+            if (clock.nowMs() > nested_by) return "a middle click on a link opened no page behind the parent";
+            pumpFor(app, 100);
+            const r = roundtrip(allocator, sock_path, "{\"cmd\":\"web-list\"}\n") orelse continue;
+            defer allocator.free(r);
+            for (ids[0..webViewIds(r, web_pane, &ids)]) |id| {
+                if (id != parent_view and id != root_view) nested_view = id;
+            }
+        }
+    }
     app.pressKey(null, tree_collapse_key) catch return "injecting tab_collapse failed";
     _ = app.waitIdle(300, 5_000);
     app.pressKey(null, tree_next_key) catch return "injecting tab_tree_next failed";
-    _ = app.waitIdle(300, 5_000);
-    {
-        const r = roundtrip(allocator, sock_path, "{\"cmd\":\"web-list\"}\n") orelse
-            return "web-list roundtrip failed after collapse";
-        defer allocator.free(r);
-        if (activeWebView(r, web_pane) != parent_view)
-            return "a collapsed page subtree was still reachable by tab_tree_next";
-    }
+    if (!waitActiveWebView(allocator, app, sock_path, web_pane, root_view, 10_000))
+        return "a step from a collapsed page did not go past its hidden child to the next root";
+    app.pressKey(null, tree_prev_key) catch return "injecting tab_tree_prev failed beside a collapsed page";
+    if (!waitActiveWebView(allocator, app, sock_path, web_pane, parent_view, 10_000))
+        return "a step back from the next root did not go to the collapsed page";
     app.pressKey(null, tree_expand_key) catch return "injecting tab_expand failed";
     _ = app.waitIdle(300, 5_000);
     {
@@ -2752,7 +2769,7 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
         app.click(win_id, chip.x, chip.y, 1) catch return "clicking the selected sidebar row failed";
         _ = app.waitIdle(200, 4_000);
         app.pressKey(null, tree_next_key) catch return "injecting tab_tree_next from a focused sidebar row failed";
-        if (!waitActiveWebView(allocator, app, sock_path, web_pane, child_view, 10_000))
+        if (!waitActiveWebView(allocator, app, sock_path, web_pane, nested_view, 10_000))
             return "expanding did not make the child page reachable again";
     }
 
