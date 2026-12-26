@@ -180,8 +180,13 @@ const CrossCopy = struct {
     /// tells of a write that failed only to who had the disk open when it did.
     disk: ?settling.Settle = null,
     held: [2]Held = .{ .{}, .{} },
-    /// That was lost with a connection after something was written, so nobody can say whether it is on the disk.
-    unheard: bool = false,
+    /// The folder being copied and how many of its entries are begun, how many a sync vouched for, and how many
+    /// were begun when a connection was lost, and with it `held`: nobody heard whether those got to the disk.
+    tree: ?Tree = null,
+    begun: usize = 0,
+    sure: usize = 0,
+    doubt: usize = 0,
+    lost: u32 = 0,
     /// How much of the copy was on the disk at the last sync, and when that was.
     settled: u64 = 0,
     settled_ms: i64 = 0,
@@ -189,6 +194,7 @@ const CrossCopy = struct {
     far: std.ArrayListUnmanaged([]const u8) = .empty,
 
     const Held = struct { at: []const u8 = "", id: u32 = 0 };
+    const Tree = struct { manifest: *const Manifest, src: []const u8, dst: []const u8 };
     const Folder = struct { id: [2]u64 = .{ 0, 0 }, atime_ms: i64 = 0, mtime_ms: i64 = 0 };
 
     const HashSeen = struct {
@@ -414,10 +420,17 @@ const CrossCopy = struct {
             fs.lazy = lazy;
             const held = &self.held[@intFromEnum(side)];
             if (held.id != 0) {
-                self.unheard = self.unheard or side == .dst;
+                if (side == .dst) {
+                    self.doubt = self.begun;
+                    self.lost += 1;
+                }
                 const again = fs.holdDisk(held.at) catch continue;
                 held.id = if (again) |disk| disk.id else 0;
-                if (side == .dst) self.settle_dev = if (again) |disk| disk.dev else 0;
+                if (side == .dst) self.settle_dev = if (again) |disk| disk.dev else {
+                    self.retryable_transport = true;
+                    self.fail("{s} is back, but not the disk of {s}", .{ self.hostLabel(side), tailOf(held.at) });
+                    return false;
+                };
             }
             self.notice("reconnected to {s}; resuming at {d} MB", .{
                 self.hostLabel(side), self.progress.done >> 20,
@@ -523,16 +536,37 @@ const CrossCopy = struct {
                 self.fail("sync {s} on local: {s}", .{ tailOf(self.settle_at), fsserve.errnoName(@as(c_int, -1)) });
                 return false;
             }
-        } else {
-            const synced = !self.unheard and self.syncHeld(.dst);
-            if (self.unheard) {
-                self.retryable_transport = true;
-                self.fail("the connection to {s} was lost before the copy was on its disk", .{self.hostLabel(.dst)});
-            }
-            if (!synced or self.unheard) return false;
+        } else while (true) {
+            const lost = self.lost;
+            if (!self.syncHeld(.dst) or !self.readBack()) return false;
+            if (lost == self.lost) break;
         }
+        self.sure = self.begun;
         self.settled = self.progress.done;
         self.settled_ms = nowMs();
+        return true;
+    }
+
+    /// A daemon that is back may have lost what it wrote before, if its computer restarted, and no longer knows
+    /// of a write that failed. What no sync vouched for by then has to be on the disk now.
+    fn readBack(self: *CrossCopy) bool {
+        const tree = self.tree orelse return true;
+        if (self.sure >= self.doubt) return true;
+        self.notice("checking what {s} has after the lost connection", .{self.hostLabel(.dst)});
+        for (tree.manifest.items.items[self.sure..self.doubt]) |*item| {
+            if (self.canceled()) return false;
+            var sbuf: [4096]u8 = undefined;
+            var dbuf: [4096]u8 = undefined;
+            var folder: Folder = .{};
+            const sp = treePath(&sbuf, tree.src, item.rel) orelse return false;
+            const dp = treePath(&dbuf, tree.dst, item.rel) orelse return false;
+            if (self.verifyEntry(item, sp, dp, true, &folder)) continue;
+            if (self.retryable_transport) return false;
+            self.retryable_transport = true;
+            self.fail_len = 0;
+            self.fail("{s} got lost on {s} together with the connection", .{ tailOf(dp), self.hostLabel(.dst) });
+            return false;
+        }
         return true;
     }
 
@@ -713,9 +747,10 @@ const CrossCopy = struct {
         const dh = (if (resumed_from > 0) self.hashFound(part) else self.hashCached(.dst, part)) orelse return false;
         if (!std.mem.eql(u8, &sh, &dh)) {
             self.dst.deletePath(part) catch {};
-            if (resumed_from > 0) {
+            if (resumed_from > 0 or (allow_resume and self.begun > 0 and self.doubt == self.begun)) {
                 // The staged prefix did not belong to this source after
-                // all. Start it over from zero rather than fail.
+                // all, or its computer lost what it got before a restart.
+                // Start it over from zero rather than fail.
                 self.progress.done -|= size;
                 self.progress.resumed -|= resumed_from;
                 self.notice("staged partial for {s} did not verify -- restarting the file", .{tailOf(dst_path)});
@@ -1520,7 +1555,9 @@ const CrossCopy = struct {
         defer unlinked.deinit(self.allocator);
         const root_at = manifest.items.items.len;
         self.trusted = std.DynamicBitSetUnmanaged.initEmpty(self.allocator, root_at + 1) catch null;
+        self.tree = .{ .manifest = manifest, .src = src_root, .dst = dst_root };
         for (manifest.items.items, 0..) |*item, at| {
+            self.begun = at + 1;
             var sbuf: [4096]u8 = undefined;
             var dbuf: [4096]u8 = undefined;
             const sp = treePath(&sbuf, src_root, item.rel) orelse {
@@ -1723,38 +1760,42 @@ const CrossCopy = struct {
             const dp = treePath(&dbuf, dst_root, item.rel) orelse return false;
             const folder = self.folders.addOne(self.allocator) catch return false;
             folder.* = .{};
-            switch (item.kind) {
-                .file => {
-                    const sh = self.hashCached(.src, sp) orelse return false;
-                    const dh = self.hashCached(.dst, dp) orelse return false;
-                    if (!std.mem.eql(u8, &sh, &dh)) {
-                        self.fail("destination no longer proves copied file {s}", .{tailOf(dp)});
-                        return false;
-                    }
-                },
-                .link => {
-                    var arena = std.heap.ArenaAllocator.init(self.allocator);
-                    defer arena.deinit();
-                    const dest = self.statRequired(.dst, arena.allocator(), dp) orelse return false;
-                    if (!std.mem.eql(u8, dest.kind, "link") or
-                        !std.mem.eql(u8, dest.target orelse "", item.target))
-                    {
-                        self.fail("destination no longer proves copied link {s}", .{tailOf(dp)});
-                        return false;
-                    }
-                },
-                .dir => {
-                    var arena = std.heap.ArenaAllocator.init(self.allocator);
-                    defer arena.deinit();
-                    const dest = self.statRequired(.dst, arena.allocator(), dp) orelse return false;
-                    if (!std.mem.eql(u8, dest.kind, "dir")) {
-                        self.fail("destination no longer proves copied directory {s}", .{tailOf(dp)});
-                        return false;
-                    }
-                    folder.* = .{ .id = .{ dest.dev, dest.ino }, .atime_ms = dest.atime_ms, .mtime_ms = dest.mtime_ms };
-                },
-                .other => return false,
-            }
+            if (!self.verifyEntry(item, sp, dp, false, folder)) return false;
+        }
+        return true;
+    }
+
+    /// One entry of `verifyDestination`; `from_disk` does not believe what is only in memory there.
+    fn verifyEntry(self: *CrossCopy, item: *const ManifestItem, sp: []const u8, dp: []const u8, from_disk: bool, folder: *Folder) bool {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        switch (item.kind) {
+            .file => {
+                const sh = self.hashCached(.src, sp) orelse return false;
+                const dh = (if (from_disk) self.hashFound(dp) else self.hashCached(.dst, dp)) orelse return false;
+                if (!std.mem.eql(u8, &sh, &dh)) {
+                    self.fail("destination no longer proves copied file {s}", .{tailOf(dp)});
+                    return false;
+                }
+            },
+            .link => {
+                const dest = self.statRequired(.dst, arena.allocator(), dp) orelse return false;
+                if (!std.mem.eql(u8, dest.kind, "link") or
+                    !std.mem.eql(u8, dest.target orelse "", item.target))
+                {
+                    self.fail("destination no longer proves copied link {s}", .{tailOf(dp)});
+                    return false;
+                }
+            },
+            .dir => {
+                const dest = self.statRequired(.dst, arena.allocator(), dp) orelse return false;
+                if (!std.mem.eql(u8, dest.kind, "dir")) {
+                    self.fail("destination no longer proves copied directory {s}", .{tailOf(dp)});
+                    return false;
+                }
+                folder.* = .{ .id = .{ dest.dev, dest.ino }, .atime_ms = dest.atime_ms, .mtime_ms = dest.mtime_ms };
+            },
+            .other => return false,
         }
         return true;
     }

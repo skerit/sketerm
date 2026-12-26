@@ -45,7 +45,8 @@ More rules keep the only copy of something, each with a test in `mux/jobs/oddfs_
   capability `fs_settle` and `lazy` requests) comes before the copy is called done, before a Replace swaps and
   before a source is deleted. Whoever syncs must have had the disk open since before the first write (`Settle.begin`,
   `hold_disk` at a daemon, which keeps it for that one connection): to anybody else Linux does not tell that a write
-  failed, if another program heard of it first. A file that replaces another is synced before its rename all the same, and so is
+  failed, if another program heard of it first. What was written before a connection was lost is read back from the
+  disk (`CrossCopy.readBack`): the other computer may have restarted without it. A file that replaces another is synced before its rename all the same, and so is
   everything on another disk below the target. `skip` and `keep_both` sync each file: a later attempt trusts names.
 - A copy is its owner's alone until it is whole: the partial is 0600, a folder 0700, and the rights of the source
   come before the final name (`Fs.privateFlags`, which also knows what an older daemon needs).

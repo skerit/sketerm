@@ -260,6 +260,7 @@ const other_box =
     \\mkdir -m 700 away
     \\printf '#!/bin/sh\n[ "$1" != -G ] || { echo hostname box; exit; }\nXDG_RUNTIME_DIR=%s XDG_STATE_HOME=%s exec %s --proxy\n' "$PWD/away" "$PWD/away" "$mux" > ssh
     \\chmod +x ssh; export SKETERM_SSH=$PWD/ssh
+    \\killbox() { kill -9 $(basename away/sketerm/mux-daemons/*.json .json); rm away/sketerm/mux-daemons/*; }
     \\
 ;
 
@@ -281,10 +282,11 @@ const late_disk =
     \\command -v python3 >/dev/null && strace -qq -o log -e inject=$inject true 2>/dev/null || { echo skip; exit; }
     \\printf '#!/bin/sh\nexec strace -f -qq -o /dev/null -e trace=fstatfs -e inject=%s "%s" "$@"\n' "$inject" "$mux" > poked
     \\chmod +x poked; mux=$PWD/poked; mkdir late; python3 latefs.py late $PWD/bad 2>/dev/null || { echo skip; exit; }
-    \\(for at in run away; do
-    \\  XDG_RUNTIME_DIR=$PWD/$at XDG_STATE_HOME=$PWD/$at $mux --proxy </dev/null >/dev/null 2>&1 &
-    \\  until [ -S $at/sketerm/mux.sock ]; do sleep .01; done
-    \\done)
+    \\serve() {
+    \\  (XDG_RUNTIME_DIR=$PWD/$1 XDG_STATE_HOME=$PWD/$1 $mux --proxy </dev/null >/dev/null 2>&1 &)
+    \\  until ls $1/sketerm/mux-daemons/*.json >/dev/null 2>&1; do sleep .01; done
+    \\}
+    \\serve run; serve away
     \\
 ;
 
@@ -297,6 +299,10 @@ test "a cut deletes nothing after a write that failed late, also when another pr
         \\  rm hold; wait; sed "s,$PWD/,," said; ls s/p | wc -l
         \\  job cross_copy s/p late/$k "$cross,$how"; ls -A s; cat late/$k/* | wc -l; k=$((k+1))
         \\done
+        \\# The daemon that had the disk open is gone, and what is in memory looks right.
+        \\many s/p; : > bad; held SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy s/p late/$k "$cross,\"dst_host\":\"ssh:box\""
+        \\sync -f late 2>/dev/null || echo heard; rm bad; killbox; serve away; cat late/$k/7
+        \\rm hold; wait; sed "s,$PWD/,," said; ls s/p | wc -l
         \\
     ,
         \\heard
@@ -313,6 +319,31 @@ test "a cut deletes nothing after a write that failed late, also when another pr
         \\24
         \\done
         \\24
+        \\heard
+        \\s/p7
+        \\error: late/2/1 got lost on ssh:box together with the connection
+        \\24
+        \\
+    );
+}
+
+test "a copy to a computer that restarts meanwhile says done only if everything is there" {
+    try expect(other_box ++
+        \\many new; ln -s 1 new/link; mkdir to
+        \\for lose in ": > to/new/7" "rm to/new/24" "rm to/new/link" "rm -r to/new" :; do
+        \\  rm -rf to/new; held SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy new to/new '"dst_host":"ssh:box","resume":true'
+        \\  killbox; eval "$lose"; rm hold; wait; sed "s,$PWD/,," said
+        \\done
+        \\rm to/new/7; job cross_copy new to/new '"dst_host":"ssh:box","resume":true'; diff -r new to/new && echo whole
+        \\
+    ,
+        \\error: to/new/7 got lost on ssh:box together with the connection
+        \\error: to/new/24 got lost on ssh:box together with the connection
+        \\error: to/new/link got lost on ssh:box together with the connection
+        \\error: to/new/1 got lost on ssh:box together with the connection
+        \\done
+        \\done
+        \\whole
         \\
     );
 }
