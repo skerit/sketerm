@@ -382,10 +382,8 @@ pub const Terminal = struct {
         /// control_state; null = never echoed (an old daemon or worker
         /// that does not enforce it).
         view_only_echo: ?bool = null,
-        /// `resets` of the newest control_state: the session's process takes
-        /// `reset_terminal`.
-        daemon_resets: bool = false,
-        /// Its `clears`: it takes `clear_text`.
+        /// `clears` of the newest control_state: the session's process takes
+        /// `reset_terminal` and `clear_text`.
         daemon_clears: bool = false,
         /// Preserve an acquired/requested controller lease across transport
         /// replacement; a replacement attach may need to evict the stale fd.
@@ -2674,7 +2672,6 @@ pub const Terminal = struct {
             controller_label: []const u8 = "",
             viewers: u32 = 0,
             view_only: ?bool = null,
-            resets: bool = false,
             clears: bool = false,
         };
         const parsed = std.json.parseFromSlice(Msg, self.allocator, payload, .{
@@ -2688,7 +2685,6 @@ pub const Terminal = struct {
             const was_watching = remote.view_only;
             remote.view_only = nextViewOnly(remote.view_only, parsed.value.read_only, parsed.value.view_only);
             remote.view_only_echo = parsed.value.view_only;
-            remote.daemon_resets = parsed.value.resets;
             remote.daemon_clears = parsed.value.clears;
             watch_changed = was_watching != remote.view_only;
             remote.read_only = parsed.value.read_only;
@@ -3134,7 +3130,7 @@ pub const Terminal = struct {
     /// connection) only this window's picture is, until the next snapshot.
     pub fn resetTerminal(self: *Terminal) void {
         const r = self.remote orelse return self.screen.fullReset();
-        if (!r.daemon_resets or r.view_only or !r.canSend()) return self.screen.fullReset();
+        if (!r.daemon_clears or r.view_only or !r.canSend() or self.last_play_state != null) return self.screen.fullReset();
         r.conn.sendFrame(.reset_terminal, "") catch self.writeFailed("reset write failed");
     }
 
@@ -4120,11 +4116,12 @@ test "a reset and a clear ask the session's daemon, or do this window where they
     term.peer_viewers = 0;
     term.on_peers = null;
     term.user_ctx = null;
+    term.last_play_state = null;
 
     for ([_]struct { []const u8, ?Terminal.ClearedHere }{
         .{ "{\"controller\":true,\"viewers\":1}", .older_daemon },
-        .{ "{\"controller\":true,\"viewers\":1,\"resets\":true,\"clears\":true}", null },
-        .{ "{\"controller\":false,\"read_only\":true,\"view_only\":true,\"viewers\":2,\"resets\":true,\"clears\":true}", .watching },
+        .{ "{\"controller\":true,\"viewers\":1,\"clears\":true}", null },
+        .{ "{\"controller\":false,\"read_only\":true,\"view_only\":true,\"viewers\":2,\"clears\":true}", .watching },
     }) |case| {
         const control_state, const here = case;
         const asks = here == null;
@@ -4149,8 +4146,14 @@ test "a reset and a clear ask the session's daemon, or do this window where they
             try std.testing.expectEqualSlices(u8, &.{@intFromEnum(Screen.ClearWhat.all)}, frame.payload);
         }
     }
-    // Reconnecting brings the text back; a session that is gone or ended does not.
     remote.view_only = false;
+    // A recording's daemon passes a reset over, so the window's own picture is reset.
+    term.last_play_state = .{ .state = .paused };
+    h.screen.mouse_mode = 1003;
+    term.resetTerminal();
+    try std.testing.expectEqual(0, h.screen.mouse_mode);
+    try std.testing.expectError(error.Timeout, peer.recvExpectFor(&.{.reset_terminal}, 50));
+    // Reconnecting brings the text back; a session that is gone or ended does not.
     remote.daemon_clears = true;
     remote.connected = false;
     try std.testing.expectEqual(.not_connected, term.clearText(.scrollback));

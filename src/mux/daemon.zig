@@ -5180,7 +5180,6 @@ pub const Daemon = struct {
                 .controller_label = label,
                 .viewers = viewers,
                 .view_only = cl.view_only,
-                .resets = s.ptyPtr() != null,
                 .clears = true,
             });
         }

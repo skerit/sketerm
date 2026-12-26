@@ -395,17 +395,17 @@ a window that reset only its own copy got them back with the next snapshot (a ne
 attachment). `Daemon.resetTerminal` ends a half-read sequence and applies the event of `ESC c`,
 which every viewer receives like any other: `Screen.fullReset` is the one list of what a reset is.
 The program gets no byte and no signal. A `view_only` frame is dropped, a recording has nothing to
-reset, and `control_state` says `resets:true` when the process that holds the session takes the
-frame; without it, and for a watcher, the window resets its own copy.
+reset, and `control_state` says `clears:true` when the process that holds the session takes this frame
+and the next; without it, for a watcher and for a recording, the window resets its own copy.
 
 **Clearing text (`clear_text`, 49) is too.** People clear the screen to be rid of a token, so the
 daemon takes it from its own screen, from the session's log (`log_get`) and from every viewer, by
 applying the event a program would print: `CSI 3 J` for the scrollback, `OSC 1337;ClearScrollback`
 for the screen as well, which windows without this frame know too. `Screen.clearText` is the one
 list of what goes, for people and programs: links, pictures, the hidden buffer, prompts, matches.
-A program's own clear leaves an APP session's log alone. `control_state` says `clears:true`;
-without it, for a watcher and with no connection, the window clears its own copy and says that the
-text can come back (`Terminal.ClearedHere`). Not reached: a recording, which is the user's file, a
+A program's own clear leaves an APP session's log alone. Without `clears`, for a watcher and with no
+connection, the window clears its own copy and says that the text can come back
+(`Terminal.ClearedHere`). Not reached: a recording, which is the user's file, a
 pager opened on the scrollback before, results in an open Search All Sessions window, and what an
 assistant has read already.
 
