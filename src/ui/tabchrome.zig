@@ -594,30 +594,7 @@ pub fn onSelectedPageChanged(view: *c.AdwTabView, _: ?*anyopaque, user: ?*anyopa
     // period after you leave) — but only after a short dwell so a quick
     // scroll across the tabs doesn't reset every tab's clock.
     self.scheduleTabAck(page.?);
-    const child = c.adw_tab_page_get_child(page);
-    if (child == null) return;
-
-    // Restore the tab's last-focused pane. Validate the stored pointer is
-    // still a live pane in THIS tab (guards against a closed pane whose
-    // address was reused) before grabbing focus.
-    if (Window.tabTreeOf(page.?)) |t| {
-        if (t.last_focused) |lf| {
-            for (self.panes.items) |p| {
-                if (p == lf and winmod.widgetIsAncestor(@ptrCast(child), p.widget())) {
-                    p.grabFocus();
-                    return;
-                }
-            }
-        }
-    }
-
-    // No (valid) last-focused pane — fall back to the first pane.
-    for (self.panes.items) |p| {
-        if (winmod.widgetIsAncestor(@ptrCast(child), p.widget())) {
-            p.grabFocus();
-            return;
-        }
-    }
+    if (self.selectedTabPane()) |pane| pane.grabFocus();
 }
 
 /// The dwell timer elapsed: acknowledge the tab only if it is STILL the

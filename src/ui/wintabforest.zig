@@ -191,16 +191,14 @@ pub fn selectedTabPane(self: *Window) ?*Pane {
     return tabPane(self, c.adw_tab_view_get_selected_page(self.tab_view) orelse return null);
 }
 
-/// The pane `page` is focused on. `last_focused` is validated the way
-/// tabchrome does it: a closed pane's address can be reused, so the
-/// pointer must still be a live pane of THIS tab.
+/// The pane `page` is focused on. Only a live pane of this tab: one that is
+/// being closed still names the panes it had.
 fn tabPane(self: *Window, page: *c.AdwTabPage) ?*Pane {
     const child = c.adw_tab_page_get_child(page) orelse return null;
     if (Window.tabTreeOf(page)) |t| {
-        if (t.last_focused) |lf| {
-            for (self.panes.items) |p| {
-                if (p == lf and widgetIsAncestor(@ptrCast(child), p.widget())) return p;
-            }
+        const want = t.focused();
+        for (self.panes.items) |p| {
+            if (p == want and widgetIsAncestor(@ptrCast(child), p.widget())) return p;
         }
     }
     for (self.panes.items) |p| {

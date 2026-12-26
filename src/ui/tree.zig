@@ -41,9 +41,9 @@ pub fn Tree(comptime Leaf: type) type {
 
         allocator: std.mem.Allocator,
         root: Node,
-        /// Leaf that last held keyboard focus in this tab. Restored when
-        /// the tab is re-selected (null → fall back to the first leaf).
-        /// Travels with the tree across cross-window tab drags.
+        /// Leaf that last held keyboard focus in this tab; `focused` is the
+        /// one to give it to. Travels with the tree across cross-window tab
+        /// drags.
         last_focused: ?Leaf = null,
 
         pub fn initLeaf(allocator: std.mem.Allocator, leaf: Leaf) Self {
@@ -90,6 +90,13 @@ pub fn Tree(comptime Leaf: type) type {
 
         pub fn firstLeaf(self: *const Self) Leaf {
             return nodeFirstLeaf(self.root);
+        }
+
+        /// The leaf that gets the keyboard when the tab is chosen: the last
+        /// that had it, or else the first on screen.
+        pub fn focused(self: *const Self) Leaf {
+            const last = self.last_focused orelse return self.firstLeaf();
+            return if (self.contains(last)) last else self.firstLeaf();
         }
 
         fn nodeFirstLeaf(node: Node) Leaf {
@@ -297,6 +304,18 @@ test "remembered focus follows takeover and collapse, even if a leaf id is reuse
     _ = try t.removeLeaf(3);
     try t.splitLeaf(1, 3, .horizontal, 0.5, null);
     try std.testing.expectEqual(@as(?u32, 1), t.last_focused);
+}
+
+test "a tab that never had the keyboard gives it to its first pane on screen, old or new" {
+    var t = TestTree.initLeaf(std.testing.allocator, 1);
+    defer t.deinit();
+    try t.splitLeaf(1, 2, .horizontal, 0.5, null);
+    try t.replaceLeaf(1, 3);
+    try std.testing.expectEqual(@as(u32, 3), t.focused());
+    t.last_focused = 2;
+    try std.testing.expectEqual(@as(u32, 2), t.focused());
+    t.last_focused = 1; // gone from this tab
+    try std.testing.expectEqual(@as(u32, 3), t.focused());
 }
 
 test "replaceLeaf swaps in place" {

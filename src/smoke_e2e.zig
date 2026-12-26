@@ -772,6 +772,7 @@ const PARTS = [_]Part{
         stage(projectStage, .{ .drive, .sock, .rt }, "project layer: git gutter painted, project search navigated, outline listed symbols"),
         stage(remoteProjectStage, .{ .drive, .sock, .rt }, null),
         stage(restoreStage, .{ .drive, .rt, .wl }, null),
+        stage(restoredFocusStage, .{ .app, .rt, .wl }, "restored split: its first pane, whose session came late, has the keys when the tab is chosen"),
     } },
     .{ .name = "FILES_SELECTION", .own_windows = true, .stages = &.{
         stage(filesSelectionBugsStage, .{ .app, .rt, .wl }, "files selection: Select All, the narrowed mirror, a link's permissions and a folder dropped into itself all held"),
@@ -1914,6 +1915,50 @@ fn projectStage(allocator: std.mem.Allocator, maybe_app: ?*appdrive.App, sock_pa
         if (!fileContains(lay, "\"top_line\":")) return "the saved layout carries no scroll anchor";
     }
     return null;
+}
+
+/// A restored tab that was never in front. Its first pane waited for a
+/// session, so it is the newest in the window's list, and still the one that
+/// has the keys when the tab is chosen.
+fn restoredFocusStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
+    var path_buf: [300:0]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/focus.json", .{rt}, 0) catch return "layout path";
+    if (!writeFile(path,
+        \\{"version":2,"selected_tab":0,"tabs":[
+        \\{"title":"front","tree":{"pane":{"cwd":"/","command":["sh"]}}},
+        \\{"title":"behind","tree":{"split":{"orientation":"horizontal","ratio":0.5,"children":[
+        \\{"pane":{"cwd":"/","command":["sh"],"mux_session":"e2efocus","mux_host":"ssh:localhost"}},
+        \\{"pane":{"cwd":"/","command":["sh"]}}]}}}]}
+    )) return "could not write the layout";
+    const pid = startProgram("dev.sker.sketerm.e2e.focus", wl, &.{ "--layout", path, "--no-save" }, &.{.{ "SKETERM_WELCOME", "0" }}) orelse return "fork for the GUI with a layout failed";
+    defer {
+        _ = c.kill(pid, c.SIGTERM);
+        var st: c_int = 0;
+        _ = c.waitpid(pid, &st, 0);
+    }
+    var sock_buf: [300:0]u8 = undefined;
+    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/sketerm/{d}.sock", .{ rt, pid }, 0) catch return "socket path";
+
+    // Panes 1, 2 and 3 are the layout's; 4 takes the place of 2.
+    if (!waitListed(allocator, app, sock, "{\"id\":4,", true)) return "the split with a session was not restored";
+    // From inside a tab GTK itself goes to the next one's first pane. Not
+    // from a name being typed, or the tab sidebar.
+    if (!wsAction(allocator, sock, "rename_tab", null)) return "rename_tab failed";
+    if (!waitListed(allocator, app, sock, "\"focused\":true", false)) return "the entry for the tab's name did not get the keys";
+    if (!wsAction(allocator, sock, "next_tab", null)) return "next_tab failed";
+    if (!waitListed(allocator, app, sock, "\"focused\":true", true)) return "no pane of the restored tab got the keys";
+    return if (wsFocusedPane(allocator, sock) == 4) null else "a restored tab gave the keys to its second pane";
+}
+
+/// Wait until `list` has `needle`, or has it no more.
+fn waitListed(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u8, needle: []const u8, there: bool) bool {
+    const by = clock.nowMs() + patience.wait(20_000);
+    while (clock.nowMs() < by) : (pumpFor(app, 100)) {
+        const r = roundtrip(allocator, sock, "{\"cmd\":\"list\"}\n") orelse continue;
+        defer allocator.free(r);
+        if ((std.mem.indexOf(u8, r, needle) != null) == there) return true;
+    }
+    return false;
 }
 
 /// True when `path` exists and contains `needle` (bounded read).
