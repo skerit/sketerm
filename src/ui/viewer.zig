@@ -1027,6 +1027,48 @@ pub const ViewerWindow = struct {
     drops: ?*filedrop.Owner,
     settings: OwnSettings,
 
+    /// A window as a restart writes it down (`restart.zig`).
+    pub const Saved = struct {
+        files: []const []const u8,
+        shown: u64 = 0,
+        width: u32 = 0,
+        height: u32 = 0,
+        maximized: bool = false,
+    };
+
+    /// The viewer window that `window` is, if it is one.
+    pub fn of(window: *c.GtkWidget) ?*ViewerWindow {
+        return @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(window), VIEWER_QDATA) orelse return null));
+    }
+
+    pub fn saved(self: *ViewerWindow, arena: std.mem.Allocator) !Saved {
+        const files = try arena.alloc([]const u8, self.batch.specs.len);
+        for (files, self.batch.specs) |*file, spec| file.* = try arena.dupe(u8, spec);
+        var w: c_int = 0;
+        var h: c_int = 0;
+        c.gtk_window_get_default_size(@ptrCast(self.window), &w, &h);
+        return .{
+            .files = files,
+            .shown = self.index,
+            .width = @intCast(@max(w, 0)),
+            .height = @intCast(@max(h, 0)),
+            .maximized = c.gtk_window_is_maximized(@ptrCast(self.window)) != 0,
+        };
+    }
+
+    pub fn openSaved(allocator: std.mem.Allocator, app: ?*c.GtkApplication, was: Saved) !void {
+        var batch: model.Batch = .empty(allocator);
+        errdefer batch.deinit();
+        batch.specs = try allocator.alloc([]u8, was.files.len);
+        for (batch.specs) |*spec| spec.* = &.{};
+        for (batch.specs, was.files) |*spec, file| spec.* = try allocator.dupe(u8, file);
+        batch.initial_index = @intCast(@min(was.shown, was.files.len -| 1));
+        const self = try open(allocator, app, batch, .{});
+        if (was.width >= 200 and was.height >= 150)
+            c.gtk_window_set_default_size(@ptrCast(self.window), @intCast(@min(was.width, 16384)), @intCast(@min(was.height, 16384)));
+        if (was.maximized) c.gtk_window_maximize(@ptrCast(self.window));
+    }
+
     pub fn open(allocator: std.mem.Allocator, app: ?*c.GtkApplication, batch: model.Batch, options: Options) !*ViewerWindow {
         const self = try allocator.create(ViewerWindow);
         errdefer allocator.destroy(self);
@@ -2316,6 +2358,10 @@ fn onKey(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, state: c.GdkMod
     const action = self.settings.action(keyval, state);
     if (action == .prefs_open) {
         self.settings.openPrefs(.files);
+        return 1;
+    }
+    if (action == .restart) {
+        @import("restart.zig").ask();
         return 1;
     }
     // A plain key is the viewer's, whatever a terminal window does with it.

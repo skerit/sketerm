@@ -431,7 +431,7 @@ fn listOnly(alloc: std.mem.Allocator, which: Which) ![]journal.Entry {
 /// Open every unsaved text of the editor's own windows that no window has, oldest first. Answers the last tab,
 /// null when there was none; the caller shows one.
 pub fn claimKept(view: *EditorView) ?*ETab {
-    if (!view.keeps_text) return null;
+    if (!view.keeps_text or hold_offer) return null;
     const entries = listOnly(view.allocator, .kept) catch return null;
     defer journal.freeEntries(view.allocator, entries);
     var last: ?*ETab = null;

@@ -15,6 +15,7 @@ const c = @import("../c.zig").c;
 const clock = @import("../util/clock.zig");
 const pathz = @import("../util/pathz.zig");
 const platform = @import("../util/platform.zig");
+const readfile = @import("../util/readfile.zig");
 const layout_mod = @import("../layout.zig");
 const confirm = @import("confirm.zig");
 const editorjournal = @import("editorjournal.zig");
@@ -24,6 +25,8 @@ const webface = @import("webface.zig");
 const WebGroup = @import("webgroup.zig").Group;
 const winsession = @import("winsession.zig");
 const Window = @import("window.zig").Window;
+const EditorWindow = @import("editorwin.zig").EditorWindow;
+const ViewerWindow = @import("viewer.zig").ViewerWindow;
 
 const gpa = std.heap.c_allocator;
 /// How long the installed program may take to say its version.
@@ -179,6 +182,8 @@ const Lost = struct {
 /// Also writes every unsaved text to its record.
 fn tally() Lost {
     var lost: Lost = .{};
+    var own = Own(EditorWindow).all();
+    while (own.next()) |win| lost.texts += win.storeTexts();
     const wins = windows() orelse return lost;
     defer gpa.free(wins);
     for (wins) |win| {
@@ -230,9 +235,84 @@ fn go() void {
 fn write() !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const shown = try winsession.collect(arena.allocator(), .running);
-    if (shown.len == 0) return error.NoWindow;
-    try layout_mod.writeBytes(try path(arena.allocator()), try layout_mod.sessionBytes(arena.allocator(), shown));
+    const a = arena.allocator();
+    const shown = try winsession.collect(a, .running);
+    const bytes = if (shown.len > 0)
+        try layout_mod.sessionBytes(a, shown)
+    else
+        try Own(EditorWindow).write(a) orelse try Own(ViewerWindow).write(a) orelse return error.NoWindow;
+    try layout_mod.writeBytes(try path(a), bytes);
+}
+
+/// The windows of the editor's and the viewer's own programs, which have no panes: `W` says with `saved` what one
+/// shows, and `openSaved` opens it again.
+fn Own(comptime W: type) type {
+    return struct {
+        /// Front to back.
+        const File = struct { windows: []const W.Saved };
+
+        const All = struct {
+            at: ?*c.GList,
+
+            fn next(self: *All) ?*W {
+                while (self.at) |node| {
+                    self.at = node.next;
+                    if (W.of(@ptrCast(@alignCast(node.data orelse continue)))) |win| return win;
+                }
+                return null;
+            }
+        };
+
+        fn all() All {
+            const app = c.g_application_get_default() orelse return .{ .at = null };
+            return .{ .at = c.gtk_application_get_windows(@ptrCast(@alignCast(app))) };
+        }
+
+        fn write(arena: std.mem.Allocator) !?[]u8 {
+            var list: std.ArrayList(W.Saved) = .empty;
+            var it = all();
+            while (it.next()) |win| try list.append(arena, try win.saved(arena));
+            if (list.items.len == 0) return null;
+            return try std.json.Stringify.valueAlloc(arena, File{ .windows = list.items }, .{ .whitespace = .indent_2 });
+        }
+
+        fn open(allocator: std.mem.Allocator, app: ?*c.GtkApplication) bool {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const file = path(arena.allocator()) catch return false;
+            const bytes = (readfile.sized(arena.allocator(), file, layout_mod.MAX_FILE_BYTES) catch null) orelse return false;
+            forget(file);
+            const list = (std.json.parseFromSliceLeaky(File, arena.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch |err| {
+                std.debug.print("sketerm: restart: cannot read {s}: {s}\n", .{ file, @errorName(err) });
+                return false;
+            }).windows;
+            var opened = false;
+            var i = list.len;
+            while (i > 0) {
+                i -= 1;
+                if (W.openSaved(allocator, app, list[i])) |_| {
+                    opened = true;
+                } else |err| std.debug.print("sketerm: restart: a window failed: {s}\n", .{@errorName(err)});
+            }
+            return opened;
+        }
+    };
+}
+
+/// The editor's windows as a restart left them. False when there are none.
+pub fn openEditors(allocator: std.mem.Allocator, app: ?*c.GtkApplication) bool {
+    editorjournal.hold_offer = true;
+    const opened = Own(EditorWindow).open(allocator, app);
+    editorjournal.hold_offer = false;
+    if (!opened) return false;
+    var it = Own(EditorWindow).all();
+    while (it.next()) |win| for (win.split.views()) |view| editorjournal.offerRecovery(view);
+    editorsession.claimStrays("Unsaved text that was in no window is here now.");
+    return true;
+}
+
+pub fn openViewers(allocator: std.mem.Allocator, app: ?*c.GtkApplication) bool {
+    return Own(ViewerWindow).open(allocator, app);
 }
 
 /// The compositor gives the keys to a new window only for a token, which only a program that has them can get.

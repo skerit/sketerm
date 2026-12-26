@@ -30,7 +30,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
 }
 
 fn run() !void {
-    _ = try rig.file("sketerm/config.conf", "editor_keybind.list_tabs = " ++ LIST_KEY[0] ++ "\n");
+    _ = try rig.file("sketerm/config.conf", "editor_keybind.list_tabs = " ++ LIST_KEY[0] ++ "\nkeybind.restart = " ++ RESTART_KEY[0] ++ "\n");
     try rig.open("1600x1000");
     const one = try fill();
     try comesBack(one, "*Untitled");
@@ -279,6 +279,8 @@ fn comesBack(want: session.State, front: []const u8) !void {
 
 /// The list of open documents has no key of its own; as config and as `press` spells it.
 const LIST_KEY = [2][]const u8{ "<Control><Alt>j", "ctrl+alt+j" };
+/// Neither has Restart.
+const RESTART_KEY = [2][]const u8{ "<Control><Alt>k", "ctrl+alt+k" };
 
 /// The row of tabs by keyboard. It starts and ends at the note, and the order of use survived the restarts.
 fn alongTheRow() !void {
@@ -427,7 +429,7 @@ fn noBus(what: []const u8) bool {
 /// session's, and what is typed there goes to the first window when it closes.
 fn windowBeside() !void {
     if (noBus("a second window of one program")) return;
-    const first = rig.win;
+    var first = rig.win;
     const before = rig.newestWindow();
     const launch = try startAgain("--new-window");
     var status: c_int = -1;
@@ -441,6 +443,7 @@ fn windowBeside() !void {
     try rig.app.focusWindow(rig.win);
     try titleHas("Untitled");
     try typed("typed in the window beside");
+    first = try restarted("*Untitled (typed in the window beside)");
     try press("ctrl+q");
     rig.win = first;
     try titleHas("*Untitled (typed in the window beside)");
@@ -451,6 +454,32 @@ fn windowBeside() !void {
         }
     }.ok);
     rig.say("text of a second window goes to the first", .{});
+}
+
+/// Restart the program from the window beside, whose title is `beside`: it is there again as `rig.win`, and the
+/// answer is the window that has the session.
+fn restarted(beside: []const u8) !u32 {
+    const had = load() orelse return rig.fail("no session", .{});
+    const before = rig.newestWindow();
+    const wrote = inode();
+    try press(RESTART_KEY[1]);
+    var both: [2]u32 = .{ 0, 0 };
+    var wait = rig.within(STEP_MS);
+    while (wait.more()) {
+        both = .{ 0, 0 };
+        for (rig.app.windows.items) |w| if (!w.popup and w.id > before and w.frames > 0) {
+            const its = w.title orelse continue;
+            both[@intFromBool(std.mem.eql(u8, its[0..@min(its.len, beside.len)], beside))] = w.id;
+        };
+        if (both[0] != 0 and both[1] != 0) break;
+    } else return rig.fail("a restart brought back {s}", .{if (both[0] != 0) "one window" else "nothing"});
+    var status: c_int = 0;
+    if (rig.isOver(rig.pid, &status)) return rig.fail("the program ended (status {x})", .{@as(c_uint, @bitCast(status))});
+    try same(had, try savedAgain(wrote), "a restart");
+    rig.win = both[1];
+    try rig.app.focusWindow(rig.win);
+    rig.say("both windows are back after a restart", .{});
+    return both[0];
 }
 
 /// A second program: it starts empty, keeps what is typed, and the first gets it at its next start.

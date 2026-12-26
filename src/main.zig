@@ -1193,6 +1193,8 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         var req = takeEditorRequest();
         defer req.deinit();
         const EditorWindow = @import("ui/editorwin.zig").EditorWindow;
+        const first = EditorWindow.find(app) == null;
+        if (first and restart.openEditors(g_app.allocator, app) and req.specs.len == 0) return;
         // Documents named on a repeat launch join the window that is
         // already open, the way one editor behaves; only a bare launch
         // or an explicit --new-window makes another.
@@ -1209,6 +1211,8 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
 
     if (g_app.mode == .viewer) {
         var batch = takeViewerBatch();
+        const first = c.gtk_application_get_windows(app) == null;
+        if (first and restart.openViewers(g_app.allocator, app) and batch.specs.len == 0) return batch.deinit();
         if (@import("ui/viewer.zig").ViewerWindow.open(g_app.allocator, app, batch, .{})) |_| {
             // Ownership moved into the window.
         } else |err| {

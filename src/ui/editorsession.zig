@@ -91,11 +91,11 @@ pub const Keeper = struct {
         return opened > 0;
     }
 
-    fn applySize(self: *Keeper, state: session.State) void {
+    pub fn applySize(self: *Keeper, was: session.State) void {
         const window: *c.GtkWindow = @ptrCast(@alignCast(self.win.window));
-        if (state.width >= 200 and state.height >= 150)
-            c.gtk_window_set_default_size(window, @intCast(@min(state.width, 16384)), @intCast(@min(state.height, 16384)));
-        if (state.maximized) c.gtk_window_maximize(window);
+        if (was.width >= 200 and was.height >= 150)
+            c.gtk_window_set_default_size(window, @intCast(@min(was.width, 16384)), @intCast(@min(was.height, 16384)));
+        if (was.maximized) c.gtk_window_maximize(window);
     }
 
     /// Something changed: write the session soon.
@@ -130,7 +130,7 @@ pub const Keeper = struct {
         return 0;
     }
 
-    fn noteSize(self: *Keeper) void {
+    pub fn noteSize(self: *Keeper) void {
         const window: *c.GtkWindow = @ptrCast(@alignCast(self.win.window));
         var w: c_int = 0;
         var h: c_int = 0;
@@ -142,15 +142,20 @@ pub const Keeper = struct {
         self.maximized = c.gtk_window_is_maximized(window) != 0;
     }
 
+    /// The documents, with the size of the last `noteSize`.
+    pub fn state(self: *Keeper, arena: std.mem.Allocator) !session.State {
+        var now = try self.win.halvesState(arena);
+        now.width = self.width;
+        now.height = self.height;
+        now.maximized = self.maximized;
+        return now;
+    }
+
     /// The session as JSON (c_allocator), null when it is what was written last.
     fn encoded(self: *Keeper) ?[]u8 {
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer arena.deinit();
-        var state = self.win.halvesState(arena.allocator()) catch return null;
-        state.width = self.width;
-        state.height = self.height;
-        state.maximized = self.maximized;
-        const bytes = session.encode(std.heap.c_allocator, state) catch return null;
+        const bytes = session.encode(std.heap.c_allocator, self.state(arena.allocator()) catch return null) catch return null;
         const hash = std.hash.Wyhash.hash(0, bytes);
         if (hash == self.written) {
             std.heap.c_allocator.free(bytes);
@@ -212,13 +217,18 @@ pub const Keeper = struct {
 
     /// A window beside the owner closed: its unsaved text goes on in the owner.
     fn onOtherClosed(_: ?*anyopaque) callconv(.c) c.gboolean {
-        const win = owner orelse return 0;
-        const tab = editorjournal.claimKept(win.view) orelse return 0;
-        win.view.goTo(tab);
-        win.view.setStatusText("Unsaved text of the window that closed is here now.");
+        claimStrays("Unsaved text of the window that closed is here now.");
         return 0;
     }
 };
+
+/// Unsaved text that no window has goes on in the owner, which says `why`.
+pub fn claimStrays(why: [:0]const u8) void {
+    const win = owner orelse return;
+    const tab = editorjournal.claimKept(win.view) orelse return;
+    win.view.goTo(tab);
+    win.view.setStatusText(why);
+}
 
 /// Every unsaved document of `view` is written to the journal. The number that could not be.
 pub fn storeAll(view: *EditorView) usize {

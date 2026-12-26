@@ -82,6 +82,14 @@ pub const EditorWindow = struct {
     /// Down while there are two halves.
     split_button: *c.GtkWidget = undefined,
 
+    /// A window as a restart writes it down (`restart.zig`).
+    pub const Saved = struct {
+        state: session.State,
+        separate: bool = false,
+        /// It had the session, which is newer than `state` and comes first.
+        owner: bool = false,
+    };
+
     /// Open the standalone editor on `req`'s documents. `req` is
     /// borrowed: every spec is copied into the view's own tabs.
     pub fn open(
@@ -89,6 +97,14 @@ pub const EditorWindow = struct {
         app: ?*c.GtkApplication,
         req: model.Request,
     ) !*EditorWindow {
+        return openWith(allocator, app, req, null);
+    }
+
+    pub fn openSaved(allocator: std.mem.Allocator, app: ?*c.GtkApplication, was: Saved) !void {
+        _ = try openWith(allocator, app, .empty(allocator), was);
+    }
+
+    fn openWith(allocator: std.mem.Allocator, app: ?*c.GtkApplication, req: model.Request, was: ?Saved) !*EditorWindow {
         const self = try allocator.create(EditorWindow);
         errdefer allocator.destroy(self);
         const window = c.adw_application_window_new(app) orelse return error.OutOfMemory;
@@ -103,7 +119,7 @@ pub const EditorWindow = struct {
                 .say = &onSettingsSay,
             }),
             .view = undefined,
-            .separate = req.new_window,
+            .separate = if (was) |w| w.separate else req.new_window,
         };
         errdefer self.settings.deinit();
         self.keeper = .{ .win = self };
@@ -139,7 +155,9 @@ pub const EditorWindow = struct {
         _ = c.g_signal_connect_data(keys, "key-released", @ptrCast(&onKeyReleased), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(window, @ptrCast(keys));
 
-        const came_back = self.settings.config.editor_restore_session and !self.separate and self.keeper.restore();
+        const has_session = if (was) |w| w.owner else !self.separate;
+        const came_back = self.settings.config.editor_restore_session and has_session and self.keeper.restore() or
+            if (was) |w| self.comeBack(w.state) else false;
         self.view.openSpecs(req.specs);
         if (!came_back and req.specs.len == 0) _ = self.view.newTab(null);
         if (req.position) |pos| self.armGoto(pos);
@@ -150,6 +168,30 @@ pub const EditorWindow = struct {
         return self;
     }
 
+    fn comeBack(self: *EditorWindow, state: session.State) bool {
+        self.keeper.applySize(state);
+        return self.openHalves(state) > 0;
+    }
+
+    /// The live editor window that `window` is, if it is one.
+    pub fn of(window: *c.GtkWidget) ?*EditorWindow {
+        const data = c.g_object_get_data(@ptrCast(window), EDITOR_QDATA) orelse return null;
+        const self: *EditorWindow = @ptrCast(@alignCast(data));
+        return if (self.destroyed or self.closing) null else self;
+    }
+
+    pub fn saved(self: *EditorWindow, arena: std.mem.Allocator) !Saved {
+        self.keeper.noteSize();
+        return .{ .state = try self.keeper.state(arena), .separate = self.separate, .owner = self.keeper.lock != null };
+    }
+
+    /// Every unsaved text goes to the journal. The number that is not kept.
+    pub fn storeTexts(self: *EditorWindow) usize {
+        var left: usize = 0;
+        for (self.split.views()) |v| left += if (v.crash_recovery) editorsession.storeAll(v) else v.dirtyCount();
+        return left;
+    }
+
     /// The editor window a repeat launch should add its documents to:
     /// the one in front (GTK keeps `gtk_application_get_windows` most
     /// recently focused first), skipping windows already on their way
@@ -157,11 +199,7 @@ pub const EditorWindow = struct {
     pub fn find(app: ?*c.GtkApplication) ?*EditorWindow {
         var it = c.gtk_application_get_windows(app);
         while (it != null) : (it = it.*.next) {
-            const window: *c.GtkWidget = @ptrCast(@alignCast(it.*.data orelse continue));
-            const data = c.g_object_get_data(@ptrCast(window), EDITOR_QDATA) orelse continue;
-            const self: *EditorWindow = @ptrCast(@alignCast(data));
-            if (self.destroyed or self.closing) continue;
-            return self;
+            return of(@ptrCast(@alignCast(it.*.data orelse continue))) orelse continue;
         }
         return null;
     }
@@ -573,10 +611,17 @@ pub const EditorWindow = struct {
             // The row of tabs answers wherever the keyboard is.
             return @intFromBool(editortabs.run(self.view, cmd));
         }
-        if (self.settings.action(keyval, state) == .prefs_open) {
-            self.settings.openPrefs(.editor);
-            return 1;
-        }
+        if (self.settings.action(keyval, state)) |action| switch (action) {
+            .prefs_open => {
+                self.settings.openPrefs(.editor);
+                return 1;
+            },
+            .restart => {
+                @import("restart.zig").ask();
+                return 1;
+            },
+            else => {},
+        };
         for (KEYS) |k| {
             const accel = input.parseAccel(k.accel) orelse continue;
             if (accel.keyval != lower or accel.mods != mods) continue;

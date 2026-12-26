@@ -58,6 +58,7 @@ pub const Rig = struct {
             .{ "LIBGL_ALWAYS_SOFTWARE", "1" },
             .{ "GTK_A11Y", "none" },
             .{ "SKETERM_WELCOME", "0" },
+            .{ "SKETERM_VERIFY_TREE", "1" },
             .{ "SHELL", "/bin/sh" },
         }) |entry| _ = c.setenv(entry[0], entry[1], 1);
         _ = @import("../util/env.zig").unset("DISPLAY");
@@ -367,14 +368,18 @@ pub fn restart(rig: *Rig) error{Failed}!void {
 
     const doc = rig.text("{s}/restart.txt", .{rig.rt});
     writeFile(doc, "saved\n", 0o600) catch return rig.fail("the document could not be written", .{});
+    // A folder is open in the tab "right".
+    const folder = rig.text("{s}/restart-folder", .{rig.rt});
+    _ = c.mkdir(folder, 0o700);
+    writeFile(rig.text("{s}/one-file", .{folder}), "", 0o600) catch return rig.fail("the folder could not be filled", .{});
     const layout = rig.text("{s}/restart-layout.json", .{rig.rt});
-    writeFile(layout,
-        \\{"version":2,"selected_tab":1,"tabs":[
-        \\{"title":"left","title_locked":true,"tree":{"split":{"orientation":"horizontal","ratio":0.3,"children":[
-        \\{"pane":{"cwd":"/","command":["/bin/sh"]}},{"pane":{"cwd":"/","command":["/bin/sh"]}}]}}},
-        \\{"title":"far","title_locked":true,"tree":{"pane":{"cwd":"/","command":["/bin/sh"],"mux_session":"e2erestart","mux_host":"ssh:localhost"}}},
-        \\{"title":"right","title_locked":true,"tree":{"pane":{"cwd":"/","command":["/bin/sh"]}}}]}
-    , 0o600) catch return rig.fail("the layout could not be written", .{});
+    writeFile(layout, rig.text(
+        \\{{"version":2,"selected_tab":1,"tabs":[
+        \\{{"title":"left","title_locked":true,"tree":{{"split":{{"orientation":"horizontal","ratio":0.3,"children":[
+        \\{{"pane":{{"cwd":"/","command":["/bin/sh"]}}}},{{"pane":{{"cwd":"/","command":["/bin/sh"]}}}}]}}}}}},
+        \\{{"title":"far","title_locked":true,"tree":{{"pane":{{"cwd":"/","command":["/bin/sh"],"mux_session":"e2erestart","mux_host":"ssh:localhost"}}}}}},
+        \\{{"title":"right","title_locked":true,"tree":{{"pane":{{"cwd":"/","command":["/bin/sh"],"browser_tabs":["local:{s}"]}}}}}}]}}
+    , .{folder}), 0o600) catch return rig.fail("the layout could not be written", .{});
     const first = try rig.launch(&.{ "--layout", layout });
     try rig.again(&.{});
     const second = try rig.newWindow("the second");
@@ -388,8 +393,11 @@ pub fn restart(rig: *Rig) error{Failed}!void {
     var listed = try rig.panes(5);
     const own = listed[if (std.mem.eql(u8, listed[0].title, "left") or std.mem.eql(u8, listed[0].title, "far") or std.mem.eql(u8, listed[0].title, "right")) listed.len - 1 else 0].panes[0].id;
     var left: []const Pane = &.{};
+    var files: u32 = 0;
     for (listed) |tab| if (std.mem.eql(u8, tab.title, "left")) {
         left = tab.panes;
+    } else if (std.mem.eql(u8, tab.title, "right")) {
+        files = tab.panes[0].id;
     };
     if (left.len != 2) return rig.fail("the split of the layout is not there", .{});
     try rig.tell(.{ .cmd = "split", .pane = own, .dir = "v" });
@@ -408,7 +416,7 @@ pub fn restart(rig: *Rig) error{Failed}!void {
 
     // A program that runs in one of the shells, and what the others know of themselves.
     const before = @constCast(try note(rig, try rig.panes(6)));
-    for (before) |*was| if (was.pane != words) {
+    for (before) |*was| if (was.pane != words and was.pane != files) {
         was.shell = try rig.shellPid(was.pane);
     };
     const busy = left[1].id;
@@ -452,7 +460,7 @@ pub fn restart(rig: *Rig) error{Failed}!void {
             if ((was.tab == was2.tab) != (is.tab == is2.tab)) return rig.fail("the panes are spread over the tabs differently", .{});
             if (was.window == was2.window and (was.tab < was2.tab) != (is.tab < is2.tab)) return rig.fail("the tabs are in another order", .{});
         }
-        if (was.pane != words and was.pane != busy and try rig.shellPid(was.pane) != was.shell)
+        if (was.shell != 0 and was.pane != busy and try rig.shellPid(was.pane) != was.shell)
             return rig.fail("pane {d} has another shell", .{was.pane});
     }
     if (far == own) return rig.fail("two panes have one number", .{});
@@ -467,6 +475,9 @@ pub fn restart(rig: *Rig) error{Failed}!void {
     if (std.mem.indexOf(u8, said, UNSAVED ++ "saved") == null) return rig.fail("the unsaved text did not come back: {s}", .{said});
     const disk = readfile.sized(rig.arena, doc, 4096) catch null orelse "";
     if (!std.mem.eql(u8, disk, "saved\n")) return rig.fail("the restart saved a document nobody saved", .{});
+
+    const rows = rig.ask(.{ .cmd = "browser-rows", .pane = files }) orelse return rig.fail("the files did not answer", .{});
+    if (std.mem.indexOf(u8, rows, rig.text("\"path\":\"{s}\"", .{folder})) == null or std.mem.indexOf(u8, rows, "\"n_items\":1,") == null) return rig.fail("the folder did not come back: {s}", .{rows});
 
     // A new shell gets a name of its own beside them.
     try rig.tell(.{ .cmd = "new-tab" });
