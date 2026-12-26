@@ -48,10 +48,11 @@ More rules keep the only copy of something, each with a test in `mux/jobs/oddfs_
   before a source is deleted. Whoever syncs must have had the disk open since before the first write (`Settle.begin`,
   `hold_disk` at a daemon, which keeps it for that one connection): to anybody else Linux does not tell that a write
   failed, if another program heard of it first. What was written before a connection was lost is read back from the
-  disk (`CrossCopy.readBack`): the other computer may have restarted without it. A file that replaces another is synced before its rename all the same, and so is
-  everything on another disk below the target. `skip` and `keep_both` sync each file: a later attempt trusts names.
-  The other files have their final names before that sync, so a power cut can leave them empty; `skip` knows those
-  by the time of the source (`copy.unfinished`), and a Retry compares contents.
+  disk (`CrossCopy.readBack`): the other computer may have restarted without it. A file that replaces another is
+  synced before its rename all the same, and so is everything on another disk below the target. `skip` and
+  `keep_both` sync each file: a later attempt trusts names. The other files have their final names before that
+  sync, so a power cut can leave them empty; `skip` knows those by the time of the source (`copy.unfinished`),
+  and a Retry compares contents.
 - A copy is its owner's alone until it is whole: the partial is 0600, a folder 0700, and the rights of the source
   come before the final name (`Fs.privateFlags`, which also knows what an older daemon needs).
 A cut into a folder that is there copies nothing on one disk: `mux/jobs/movetree.zig` moves the names, whole folders

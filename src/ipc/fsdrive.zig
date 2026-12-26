@@ -544,8 +544,8 @@ pub const Fs = struct {
     /// The caller is a window, whose names are text: they are converted on
     /// the way in and out (`util/rawname.zig`).
     text_names: bool = false,
-    /// `rename`, `mkdir` and `deletePath` do not wait for the disk. For a caller that found `canSettle`
-    /// true for everything it changes, and counts on nothing before `startSettle` ended well.
+    /// `rename`, `mkdir` and `deletePath` do not wait for the disk. For a caller that got a `holdDisk` for
+    /// everything it changes, and counts on nothing before `startSettle` ended well.
     lazy: bool = false,
 
     /// Adopt an already hello-probed connection (ownership moves).
