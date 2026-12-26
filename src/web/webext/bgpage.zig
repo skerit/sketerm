@@ -224,57 +224,35 @@ fn isSpace(ch: u8) bool {
 
 const t = std.testing;
 
-test "bootstrapOffset lands right after <head>" {
-    const html = "<!DOCTYPE html><html><head><script src=\"a.js\"></script></head></html>";
-    const off = bootstrapOffset(html);
-    try t.expectEqualStrings("<script src=\"a.js\">", html[off .. off + 19]);
+test "bootstrapOffset lands right after <head>, else <html>, else a doctype, else at the top" {
+    // The document, and what the bootstrap goes in front of.
+    const cases = [_][2][]const u8{
+        .{ "<!DOCTYPE html><html><head><script src=\"a.js\"></script></head></html>", "<script src=\"a.js\">" },
+        .{ "<html><body><script src=\"a.js\"></script></body></html>", "<body>" },
+        .{ "<!doctype html><script src=\"a.js\"></script>", "<script" },
+        // A <head> in a comment, and <header>, are neither.
+        .{ "<!-- <head> --><html><head><script></script></head></html>", "<script>" },
+        .{ "<html><header>hi</header><head><b></b></head></html>", "<b>" },
+    };
+    for (cases) |case| try t.expectStringStartsWith(case[0][bootstrapOffset(case[0])..], case[1]);
+    try t.expectEqual(@as(usize, 0), bootstrapOffset("<script src=\"a.js\"></script>"));
 }
 
-test "bootstrapOffset falls back to <html>, then a doctype, then the top" {
-    const no_head = "<html><body><script src=\"a.js\"></script></body></html>";
-    try t.expectEqualStrings("<body>", no_head[bootstrapOffset(no_head)..][0..6]);
-    const only_doctype = "<!doctype html><script src=\"a.js\"></script>";
-    try t.expectEqualStrings("<script", only_doctype[bootstrapOffset(only_doctype)..][0..7]);
-    const bare = "<script src=\"a.js\"></script>";
-    try t.expectEqual(@as(usize, 0), bootstrapOffset(bare));
-}
-
-test "bootstrapOffset ignores a <head> that only appears in a comment" {
-    const html = "<!-- <head> --><html><head><script></script></head></html>";
-    const off = bootstrapOffset(html);
-    try t.expectEqualStrings("<script>", html[off..][0..8]);
-}
-
-test "bootstrapOffset does not mistake <header> for <head>" {
-    const html = "<html><header>hi</header><head><b></b></head></html>";
-    const off = bootstrapOffset(html);
-    try t.expectEqualStrings("<b>", html[off..][0..3]);
-}
-
-test "scan: uBlock Origin's background.html shape" {
-    // The real 1.73.0 document, reduced to its script elements.
-    const html =
-        \\<!DOCTYPE html>
-        \\<html><head><meta charset="utf-8">
-        \\<title>uBlock Origin</title>
-        \\<script src="lib/lz4/lz4-block-codec-any.js"></script>
-        \\<script src="js/vapi.js"></script>
-        \\<script type="module" src="js/start.js"></script>
-        \\</head><body></body></html>
-    ;
+/// `html` holds exactly these scripts, in this order.
+fn expectScripts(want: []const Script, html: []const u8) !void {
+    errdefer std.debug.print("in {s}\n", .{html});
     var buf: [8]Script = undefined;
     const got = scan(html, &buf);
-    try t.expectEqual(@as(usize, 3), got.len);
-    try t.expectEqualStrings("lib/lz4/lz4-block-codec-any.js", got[0].src);
-    try t.expect(!got[0].is_module);
-    try t.expectEqualStrings("js/vapi.js", got[1].src);
-    try t.expectEqualStrings("js/start.js", got[2].src);
-    try t.expect(got[2].is_module);
+    try t.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try t.expectEqualStrings(w.src, g.src);
+        try t.expectEqualStrings(w.body, g.body);
+        try t.expectEqual(w.is_module, g.is_module);
+        try t.expectEqual(w.deferred, g.deferred);
+    }
 }
 
 test "scan: the three real tier-1 background documents, verbatim" {
-    var buf: [8]Script = undefined;
-
     // uBlock Origin 1.73.0 background.html, byte for byte. Note the
     // scripts live in <body> while the bootstrap goes in <head>, and
     // `type="module"` follows `src` rather than preceding it.
@@ -284,12 +262,11 @@ test "scan: the three real tier-1 background documents, verbatim" {
         "<script src=\"lib/lz4/lz4-block-codec-any.js\"></script>\n" ++
         "<script src=\"js/vapi.js\"></script>\n" ++
         "<script src=\"js/start.js\" type=\"module\"></script>\n</body>\n</html>";
-    const u = scan(ubo, &buf);
-    try t.expectEqual(@as(usize, 3), u.len);
-    try t.expectEqualStrings("lib/lz4/lz4-block-codec-any.js", u[0].src);
-    try t.expectEqualStrings("js/vapi.js", u[1].src);
-    try t.expectEqualStrings("js/start.js", u[2].src);
-    try t.expect(u[2].is_module);
+    try expectScripts(&.{
+        .{ .src = "lib/lz4/lz4-block-codec-any.js" },
+        .{ .src = "js/vapi.js" },
+        .{ .src = "js/start.js", .is_module = true },
+    }, ubo);
     try t.expect(bootstrapOffset(ubo) < std.mem.indexOf(u8, ubo, "<body>").?);
 
     // Dark Reader 4.9.129 background/index.html — one deferred script.
@@ -297,11 +274,7 @@ test "scan: the three real tier-1 background documents, verbatim" {
         "<!doctype html>\n<html>\n    <head>\n        <meta charset=\"utf-8\" />\n" ++
         "        <title>Dark Reader background</title>\n" ++
         "        <script src=\"index.js\" defer></script>\n    </head>\n\n    <body></body>\n</html>\n";
-    const d = scan(dr, &buf);
-    try t.expectEqual(@as(usize, 1), d.len);
-    try t.expectEqualStrings("index.js", d[0].src);
-    try t.expect(d[0].deferred);
-    try t.expect(!d[0].is_module);
+    try expectScripts(&.{.{ .src = "index.js", .deferred = true }}, dr);
 
     // Stylus 2.4.10 background.html — no <head>, no <html>, a <link>
     // first. The bootstrap must land at offset 0, before everything.
@@ -309,63 +282,38 @@ test "scan: the three real tier-1 background documents, verbatim" {
         "<link href=\"/css/common.css\" rel=\"stylesheet\"><script src=\"/js/common.js\"></script>" ++
         "<script src=\"/js/vendors-node_modules_pnpm_db-to-cloud_0_8_1.js\"></script>" ++
         "<script src=\"/js/background.js\"></script>";
-    const s = scan(st, &buf);
-    try t.expectEqual(@as(usize, 3), s.len);
-    try t.expectEqualStrings("/js/common.js", s[0].src);
-    try t.expectEqualStrings("/js/background.js", s[2].src);
+    try expectScripts(&.{
+        .{ .src = "/js/common.js" },
+        .{ .src = "/js/vendors-node_modules_pnpm_db-to-cloud_0_8_1.js" },
+        .{ .src = "/js/background.js" },
+    }, st);
     try t.expectEqual(@as(usize, 0), bootstrapOffset(st));
 }
 
-test "scan: inline scripts, single quotes, unquoted, defer" {
-    const html =
+test "scan: how a script may be written, and what is none" {
+    try expectScripts(&.{
+        .{ .body = "var a = 1;" },
+        .{ .src = "b.js", .deferred = true },
+        .{ .src = "c.js", .deferred = true },
+        .{ .src = "d.js", .is_module = true },
+    },
         \\<head>
         \\<script>var a = 1;</script>
         \\<script src='b.js' defer></script>
-        \\<script src=c.js async></script>
-        \\<script type="application/json">{"not":"code"}</script>
-        \\</head>
-    ;
-    var buf: [8]Script = undefined;
-    const got = scan(html, &buf);
-    try t.expectEqual(@as(usize, 3), got.len);
-    try t.expectEqualStrings("var a = 1;", got[0].body);
-    try t.expectEqualStrings("", got[0].src);
-    try t.expectEqualStrings("b.js", got[1].src);
-    try t.expect(got[1].deferred);
-    try t.expectEqualStrings("c.js", got[2].src);
-    try t.expect(got[2].deferred);
-}
-
-test "scan: comments and empty scripts are skipped, order is source order" {
-    const html =
-        \\<head>
         \\<!-- <script src="never.js"></script> -->
-        \\<script src="one.js"></script>
+        \\<script src=c.js async></script>
         \\<script>   </script>
-        \\<script src="two.js"></script>
+        \\<script type="application/json">{"not":"code"}</script>
+        \\<script type="module" src="d.js"></script>
         \\</head>
-    ;
-    var buf: [8]Script = undefined;
-    const got = scan(html, &buf);
-    try t.expectEqual(@as(usize, 2), got.len);
-    try t.expectEqualStrings("one.js", got[0].src);
-    try t.expectEqualStrings("two.js", got[1].src);
-}
-
-test "scan: an unterminated script takes the rest of the document" {
-    const html = "<head><script>var a=1;";
-    var buf: [4]Script = undefined;
-    const got = scan(html, &buf);
-    try t.expectEqual(@as(usize, 1), got.len);
-    try t.expectEqualStrings("var a=1;", got[0].body);
+    );
+    // An unterminated script takes the rest of the document.
+    try expectScripts(&.{.{ .body = "var a=1;" }}, "<head><script>var a=1;");
 }
 
 test "scan: overflow drops rather than overruns" {
-    const html =
-        \\<script src="a.js"></script><script src="b.js"></script><script src="c.js"></script>
-    ;
     var buf: [2]Script = undefined;
-    const got = scan(html, &buf);
+    const got = scan("<script src=a.js></script><script src=b.js></script><script src=c.js></script>", &buf);
     try t.expectEqual(@as(usize, 2), got.len);
     try t.expectEqualStrings("b.js", got[1].src);
 }
