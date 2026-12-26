@@ -19,6 +19,7 @@ const conn = @import("conn.zig");
 const conflict = @import("conflict.zig");
 const jobs = @import("jobs.zig");
 const ops = @import("ops.zig");
+const tabmove = @import("tabmove.zig");
 const BrowserView = @import("view.zig").BrowserView;
 
 const FAR = "ssh:far";
@@ -204,6 +205,9 @@ const Pane = struct {
     rig: *Rig,
     view: BrowserView,
     tabs: [2]types.BTab = undefined,
+    /// A second window: like the process's one link to a computer, `pump`
+    /// gives every frame to both.
+    other: ?*Pane = null,
 
     const near = 0;
     const far = 1;
@@ -302,18 +306,35 @@ const Pane = struct {
     }
 
     fn turn(self: *Pane) void {
+        self.pump();
+        if (self.other) |other| other.pump();
+        while (c.g_main_context_iteration(null, 0) != 0) {}
+    }
+
+    fn pump(self: *Pane) void {
         // Its own idle callback stops for a view without widgets.
         _ = ops.stepPaste(&self.view);
         for (self.view.conns.items) |hc| {
             hc.conn.flushQueued() catch {};
             _ = hc.conn.fillAvailable();
-            var effects: conn.FrameEffects = .{};
             while (hc.conn.takeFrame() catch null) |f| {
                 defer f.deinit(hc.conn.allocator);
+                var effects: conn.FrameEffects = .{};
                 conn.feedFrame(&self.view, hc, f.ftype, f.payload, &effects);
+                const other = self.other orelse continue;
+                conn.feedFrame(&other.view, other.view.hostConnFor(hc.host).?, f.ftype, f.payload, &effects);
             }
         }
-        while (c.g_main_context_iteration(null, 0) != 0) {}
+    }
+
+    /// Press a button of the one copy this pane shows.
+    fn press(self: *Pane, comptime op: []const u8) void {
+        const row = self.view.jobs.items[0];
+        self.view.sendOp(row.hc, .{ .req = self.view.nextReq(), .op = op, .job = row.job });
+    }
+
+    fn paused(want: bool, self: *Pane) bool {
+        return self.view.jobs.items.len == 1 and (self.view.jobs.items[0].state == .paused) == want;
     }
 
     fn idle(_: void, self: *Pane) bool {
@@ -424,6 +445,66 @@ test "a move to another computer survives a killed helper and a closed pane, and
     try pane.settle();
     try t.expectEqualStrings("late taken taken (copy) tree", rig.list("far/dst", &names));
     try t.expect(rig.holds("near/src/stays", big));
+    try t.expect(rig.ledgerEmpty());
+    try t.expectEqual(@as(u32, 0), rig.service.illegal_transitions);
+}
+
+test "a cut goes on in the window its folder moves to: running, paused, or waiting for an answer" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.mkdir("near/src/tree");
+    try rig.write("near/src/tree/one", "one");
+    try rig.write("near/src/taken", "mine");
+    try rig.write("far/dst/taken", "theirs");
+    var one: Pane = undefined;
+    try one.open(&rig);
+    defer one.close();
+    var two: Pane = undefined;
+    try two.open(&rig);
+    defer two.close();
+    one.other = &two;
+    two.other = &one;
+    // Else its own tab would be as near to the copy.
+    try two.show(&two.tabs[Pane.far], "far/src");
+    const moving = &one.tabs[Pane.far];
+
+    try rig.hold();
+    try one.paste(Pane.far, Pane.near, &.{ "near/src/tree", "near/src/taken" }, true);
+    try one.until("the copy to be staged", {}, &staged);
+    try one.until("both files of the name to be known", @as(usize, 1), &Pane.askedAbout);
+    try tabmove.carryWork(moving, &two.view);
+    try t.expect(moving.view == &two.view and one.view.tabs.items.len == 1);
+    try t.expectEqual(@as(usize, 0), one.view.jobs.items.len + one.view.conflicts.queue.items.len);
+    try t.expect(Pane.askedAbout(1, &two) and two.view.jobs.items.len == 1);
+    const row = two.view.jobs.items[0];
+    try t.expect(row.hc.view == &two.view and row.retry.?.dst_hc == moving.hc and moving.hc.view == &two.view);
+
+    // Paused by its new window, and still when it comes back.
+    two.press("job_pause");
+    try two.until("the copy to pause", true, &Pane.paused);
+    try tabmove.carryWork(moving, &one.view);
+    try t.expect(Pane.paused(true, &one) and two.view.jobs.items.len == 0);
+    rig.release();
+    for (0..200) |_| {
+        one.turn();
+        _ = c.usleep(1_000);
+    }
+    try t.expect(!rig.exists("far/dst/tree") and rig.holds("near/src/tree/one", "one"));
+    one.press("job_resume");
+    try one.settle();
+    try t.expect(rig.holds("far/dst/tree/one", "one") and !rig.exists("near/src/tree"));
+
+    // The question goes along too, and its answer is carried out there.
+    try t.expect(Pane.askedAbout(1, &one));
+    try tabmove.carryWork(moving, &two.view);
+    try t.expect(Pane.askedAbout(0, &one) and Pane.askedAbout(1, &two));
+    try t.expectEqual(@as(usize, 1), conflict.applyChoices(&two.view, .keep_both, false));
+    try two.settle();
+    var names: [1024]u8 = undefined;
+    try t.expectEqualStrings("taken taken (copy) tree", rig.list("far/dst", &names));
+    try t.expect(rig.holds("far/dst/taken", "theirs") and rig.holds("far/dst/taken (copy)", "mine"));
+    try t.expectEqualStrings("", rig.list("near/src", &names));
     try t.expect(rig.ledgerEmpty());
     try t.expectEqual(@as(u32, 0), rig.service.illegal_transitions);
 }

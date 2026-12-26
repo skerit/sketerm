@@ -109,12 +109,7 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     defer arena.deinit();
     var m: Move = .{ .from = from, .to = to, .tab = tab, .last = from.tabs.items.len == 1, .arena = arena.allocator() };
 
-    // Asking for the connections can start work in `to`, so room there is
-    // made after it, and from then on nothing can fail.
-    for (from.tabs.items) |other| if (other != tab) try m.staying.append(m.arena, placeOfTab(other));
-    try m.all(.weigh);
-    try m.all(.reserve);
-    try to.tabs.ensureUnusedCapacity(a, 1);
+    try m.prepare();
     const unnamed = if (ops.unfinishedRename(from, tab)) |file| try m.arena.dupe(u8, file) else null;
 
     if (from.preview_state.quick_look != null and from.currentTab() == tab) from.quickLookClose();
@@ -125,13 +120,7 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     const lost = tab.hc.state == .dead;
     const place = colview.placeOf(tab);
 
-    m.all(.commit) catch unreachable;
-    for (from.tabs.items, 0..) |t, i| if (t == tab) {
-        _ = from.tabs.orderedRemove(i);
-        break;
-    };
-    const at = @min(index, to.tabs.items.len);
-    to.tabs.insertAssumeCapacity(at, tab);
+    const at = m.hand(index);
     // A page that comes to the front gives the focus to the next widget in it:
     // that took the cursor along, and in the icon view the selection.
     c.gtk_widget_set_can_focus(tab.page, 0);
@@ -160,6 +149,18 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     if (tab.hc.state == .dead) say(to, "{s} is not connected; trying again", .{tab.hc.label()});
     if (m.stopped) |what| say(to, "{s} was stopped: this window is doing one already", .{what});
     if (from.tabs.items.len == 0) leaveEmpty(from);
+}
+
+/// `carry` without its widgets, for the tests of the work that goes along.
+pub fn carryWork(tab: *BTab, to: *BrowserView) Error!void {
+    var arena = std.heap.ArenaAllocator.init(to.allocator);
+    defer arena.deinit();
+    const from = tab.view;
+    var m: Move = .{ .from = from, .to = to, .tab = tab, .last = from.tabs.items.len == 1, .arena = arena.allocator() };
+    try m.prepare();
+    _ = m.hand(to.tabs.items.len);
+    m.resume_(to);
+    m.resume_(from);
 }
 
 /// In a toast, because the tab is drawn anew after the move and takes the
@@ -191,6 +192,28 @@ const Move = struct {
     going: std.AutoHashMapUnmanaged(usize, void) = .empty,
     /// Work the new window had no place for.
     stopped: ?[]const u8 = null,
+
+    /// Everything that can fail. Asking for the connections can start work in
+    /// `to`, so room there is made after it.
+    fn prepare(m: *Move) Error!void {
+        for (m.from.tabs.items) |other| if (other != m.tab) try m.staying.append(m.arena, placeOfTab(other));
+        try m.all(.weigh);
+        try m.all(.reserve);
+        try m.to.tabs.ensureUnusedCapacity(m.to.allocator, 1);
+    }
+
+    /// Hand over the tab and what goes along.
+    /// @return its place among the tabs of `to`
+    fn hand(m: *Move, index: usize) usize {
+        m.all(.commit) catch unreachable;
+        for (m.from.tabs.items, 0..) |t, i| if (t == m.tab) {
+            _ = m.from.tabs.orderedRemove(i);
+            break;
+        };
+        const at = @min(index, m.to.tabs.items.len);
+        m.to.tabs.insertAssumeCapacity(at, m.tab);
+        return at;
+    }
 
     /// Every field of a `BrowserView` that knows a tab or a connection, or
     /// that belongs to one; a test holds this list to the struct.
@@ -414,6 +437,9 @@ const Move = struct {
             *types.RenameRun => rec.pairs.items.len > 0 and m.takes(.{ .host = rec.hc.host, .path = rec.pairs.items[0][0] }),
             opbatch.Entry => m.tallyGoes(rec.tally),
             props.LabelProbe => m.inDialog(rec.label),
+            jobs.CopyAck => for (m.from.jobs.items) |row| {
+                if (row.retry) |copy| if (std.mem.eql(u8, copy.token, rec.token)) break m.goes(row);
+            } else false,
             else => false,
         };
     }
@@ -532,8 +558,10 @@ fn placeOfTab(tab: *const BTab) Place {
     return .{ .host = tab.hc.host, .path = tab.root.path };
 }
 
-/// Where a job works: what it makes, else what it takes away.
+/// Where a job works: what it makes, else what it takes away. A copy between
+/// two computers may run on either, or on a third.
 fn placeOfJob(job: anytype) Place {
+    if (job.retry) |copy| return .{ .host = copy.dst_hc.host, .path = copy.dst_path };
     return .{ .host = job.hc.host, .path = if (job.paths.dst_len > 0) job.paths.dstPath() else job.paths.srcPath() };
 }
 
