@@ -290,7 +290,6 @@ pub fn attachMuxApp(
     // Render requests only matter as the exit signal here
     // (remoteClosed sets child_exited, then fires this).
     term.on_render_request = appSessionRender;
-    term.on_crashed = appSessionCrashed;
     term.on_connection_state = appSessionConnectionState;
     term.on_peers = appSessionPeers;
     term.on_app_view = appSessionAppView;
@@ -931,11 +930,6 @@ pub fn appSessionRender(ctx: ?*anyopaque) void {
 }
 
 /// Protocol corruption remains fatal; ordinary transport loss reconnects.
-pub fn appSessionCrashed(ctx: ?*anyopaque) void {
-    const as = cast.userData(Window.AppSession, ctx);
-    appSessionExited(as.window, as);
-}
-
 pub fn appSessionConnectionState(ctx: ?*anyopaque, state: Terminal.ConnectionState, _: u32) void {
     const as = cast.userData(Window.AppSession, ctx);
     switch (state) {
@@ -945,8 +939,11 @@ pub fn appSessionConnectionState(ctx: ?*anyopaque, state: Terminal.ConnectionSta
             as.unavailable = true;
             appSessionExited(as.window, as);
         },
-        .crashed => {
-            winmod.showToast(as.window, "The app's session crashed, and the app is gone");
+        .crashed, .garbled, .unproven => {
+            winmod.showToast(as.window, if (state == .crashed)
+                "The app's session crashed, and the app is gone"
+            else
+                "The connection to the app broke; it may still be running");
             as.unavailable = true;
             appSessionExited(as.window, as);
         },

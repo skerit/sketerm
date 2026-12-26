@@ -254,8 +254,10 @@ fn ended(w: *Watch, spec: []const u8, session: []const u8, ok: bool) void {
 pub fn closed(terminal: *const Terminal) void {
     const w = watch orelse return;
     const remote = terminal.remote orelse return;
-    // Closing the tab of any other leaves it running, and nobody ended one that crashed.
-    if (!remote.ephemeral or remote.crash != null) return;
+    // Closing the tab of any other leaves it running, and so does one that this window let go of; nobody ended one
+    // that crashed.
+    if (!remote.ephemeral) return;
+    if (remote.over) |over| if (over != .unavailable) return;
     w.mem.forgetSession(remote.host orelse "", remote.session, clock.wallMs()) catch {};
 }
 
@@ -550,7 +552,7 @@ fn record(w: *Watch) void {
         for (wins) |win| for (win.panes.items) |pane| {
             const term = pane.terminal;
             const remote = term.remote orelse continue;
-            if (remote.is_app or remote.crash != null or term.screen.child_exited or !pane.shellKnown()) continue;
+            if (remote.is_app or remote.over == .crashed or term.screen.child_exited or !pane.shellKnown()) continue;
             if (!hosts_mod.same(remote.host orelse "", h.spec)) continue;
             open.append(arena, .{
                 .name = remote.session,

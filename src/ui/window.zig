@@ -1887,9 +1887,8 @@ pub const Window = struct {
             .on_agents = onPaneAgentsPopover,
             .on_child_exit = termsinks_mod.onTermChildExit,
             .on_continuous_frames = onPaneContinuousFrames,
-            .on_crashed = onPaneCrashed,
-            .on_session_crashed = onSessionCrashed,
-            .on_new_shell = onNewShellHere,
+            .on_session_lost = onSessionLost,
+            .on_begin_again = onBeginAgain,
             .on_cwd = termsinks_mod.onTermCwdChanged,
             .on_set_profile = termsinks_mod.onTermSetProfile,
             .on_focus_enter = termsinks_mod.onPaneFocused,
@@ -3084,20 +3083,20 @@ pub const Window = struct {
             c.adw_tab_page_set_needs_attention(page, 1);
     }
 
-    /// A crash of the daemon's side ended the session of `pane`, whose text stays until its user has read it.
-    fn onSessionCrashed(ctx: ?*anyopaque, pane: *Pane) void {
+    /// The session of `pane` is over in this window, whose text stays until its user has read it.
+    fn onSessionLost(ctx: ?*anyopaque, pane: *Pane) void {
         const self = cast.userData(Window, ctx);
         if (pane.terminal.remote) |r| @import("machinewatch.zig").askAgain(r.host orelse "");
         const page = tabPageForPane(self, pane) orelse return;
         if (page != c.adw_tab_view_get_selected_page(self.tab_view)) c.adw_tab_page_set_needs_attention(page, 1);
     }
 
-    /// Start a shell where the crashed session of `pane` was: on its computer, in its folder, and under its name when
-    /// that is one that was given.
-    fn onNewShellHere(ctx: ?*anyopaque, pane: *Pane) void {
+    /// Open the session of `pane` again when it still runs, else a shell where it was: on its computer, in its folder,
+    /// and under its name when that is one that was given.
+    fn onBeginAgain(ctx: ?*anyopaque, pane: *Pane) void {
         const self = cast.userData(Window, ctx);
         const remote = pane.terminal.remote orelse return;
-        if (remote.host == null and @import("../mux/sessname.zig").isMinted(remote.session)) {
+        if (remote.over == .crashed and remote.host == null and @import("../mux/sessname.zig").isMinted(remote.session)) {
             if (!deferPaneDiscard(self, pane, .new_shell)) self.newShellNow(pane);
             return;
         }
@@ -3107,59 +3106,34 @@ pub const Window = struct {
             .session = remote.session,
             .placement = .{ .takeover = pane.id },
             .fresh = muxtabs.FreshShell.of(self, pane.active_profile orelse "", remote.session, pane.terminal.cwd orelse ""),
-        }, onNewShellReady, null);
-        if (started) pane.setCrashBusy(true) else showToast(self, "A new shell could not be started: out of memory");
+        }, onBegunAgain, if (remote.ephemeral) @ptrCast(self) else null);
+        if (started) pane.setOverBusy(true) else showToast(self, "Out of memory");
     }
 
     fn newShellNow(self: *Window, pane: *Pane) void {
         self.shellInPlace(pane, pane.terminal.cwd, pane.active_profile);
     }
 
-    fn onNewShellReady(_: ?*anyopaque, job: *muxtabs.AttachJob) void {
+    /// `owned` is not null when the session ends with its tab: what is opened again does too.
+    fn onBegunAgain(owned: ?*anyopaque, job: *muxtabs.AttachJob) void {
         const win = job.targetWindow() orelse return;
-        if (job.finish()) return;
-        if (remotectl.livePaneById(job.placement.takeover)) |ref| ref.pane.setCrashBusy(false);
+        if (job.finish()) {
+            const ref = remotectl.livePaneById(job.pane_id orelse return) orelse return;
+            if (owned != null) if (ref.pane.terminal.remote) |r| {
+                r.ephemeral = true;
+            };
+            return;
+        }
+        const crashed = if (remotectl.livePaneById(job.placement.takeover)) |ref| over: {
+            ref.pane.setOverBusy(false);
+            break :over if (ref.pane.terminal.remote) |r| r.over == .crashed else false;
+        } else false;
         var buf: [320]u8 = undefined;
         const why = job.failureReason();
-        showToast(win, std.fmt.bufPrint(&buf, "A new shell could not be started: {s}", .{if (why.len > 0) why else "its computer did not answer"}) catch return);
-    }
-
-    const CrashBtnCtx = struct { allocator: std.mem.Allocator, window: *Window, pane: *Pane };
-
-    /// The pane's session died unexpectedly — replace the GL terminal with a
-    /// crashed-tab panel (sad face + "Start new session" button). The pane
-    /// stays so the crash is visible; the button spawns a fresh session into
-    /// the same slot (reusing the detach-to-shell swap).
-    fn onPaneCrashed(ctx: ?*anyopaque, pane: *Pane) void {
-        const self = cast.userData(Window, ctx);
-        const wrap = pane.widget();
-        // The GLArea sits inside a graphics-offload widget (black bg); hide
-        // that whole subtree, not just the GLArea, so the crash panel fills.
-        if (c.gtk_widget_get_parent(@ptrCast(pane.surface.area))) |offload| {
-            c.gtk_widget_set_visible(offload, 0);
-        } else {
-            c.gtk_widget_set_visible(@ptrCast(pane.surface.area), 0);
-        }
-        // Drop the per-pane titlebar too (if any): its stale session title
-        // above a "session crashed" panel reads as a contradiction.
-        if (pane.titlebar.box) |tb| c.gtk_widget_set_visible(tb, 0);
-        const box = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 12) orelse return;
-        c.gtk_widget_set_hexpand(box, 1);
-        c.gtk_widget_set_vexpand(box, 1);
-        c.gtk_widget_set_valign(box, c.GTK_ALIGN_CENTER);
-        c.gtk_widget_set_halign(box, c.GTK_ALIGN_CENTER);
-        const face = c.gtk_label_new(null);
-        c.gtk_label_set_markup(@ptrCast(face), "<span size=\"xx-large\">:(</span>");
-        const msg = c.gtk_label_new("This session crashed.");
-        const btn = c.gtk_button_new_with_label("Start new session");
-        c.gtk_widget_set_halign(btn, c.GTK_ALIGN_CENTER);
-        const cctx = self.allocator.create(CrashBtnCtx) catch return;
-        cctx.* = .{ .allocator = self.allocator, .window = self, .pane = pane };
-        _ = c.g_signal_connect_data(btn, "clicked", @ptrCast(&onCrashRestartClicked), @ptrCast(cctx), @ptrCast(cast.destroyCtx(Window.CrashBtnCtx)), c.G_CONNECT_DEFAULT);
-        c.gtk_box_append(@ptrCast(box), face);
-        c.gtk_box_append(@ptrCast(box), msg);
-        c.gtk_box_append(@ptrCast(box), btn);
-        c.gtk_box_append(@ptrCast(wrap), box);
+        showToast(win, std.fmt.bufPrint(&buf, "{s}: {s}", .{
+            if (crashed) "A new shell could not be started" else "The session could not be opened",
+            if (why.len > 0) why else "its computer did not answer",
+        }) catch return);
     }
 
     // ── Background layer (image / gradient) ─────────────────────
@@ -3811,12 +3785,6 @@ pub fn showToast(self: *Window, text: []const u8) void {
     const toast = c.adw_toast_new(z.ptr);
     c.adw_toast_set_timeout(toast, 4);
     c.adw_toast_overlay_add_toast(self.toast_overlay, toast);
-}
-
-fn onCrashRestartClicked(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
-    const cctx = cast.userData(Window.CrashBtnCtx, user);
-    // Reuse the detach-to-shell swap: spawn a fresh session into this slot.
-    cctx.window.detachPaneToShell(cctx.pane);
 }
 
 fn onRenameActivate(entry: *c.GtkEntry, user: ?*anyopaque) callconv(.c) void {

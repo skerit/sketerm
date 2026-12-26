@@ -95,8 +95,9 @@ pub const DrainHandle = enum(usize) {
 };
 
 pub const Terminal = struct {
-    /// `crashed` is `unavailable` with a known cause, `Remote.crash`.
-    pub const ConnectionState = enum { lost, reconnecting, retry_wait, unavailable, crashed, connected };
+    /// `crashed` is `unavailable` with a known cause, `Remote.crash`. After `garbled` (a frame that cannot be read)
+    /// and `unproven` (a daemon from before session ids) the session may still run, but is not looked for.
+    pub const ConnectionState = enum { lost, reconnecting, retry_wait, unavailable, crashed, garbled, unproven, connected };
 
     /// What ended the worker of a session, and the session with it.
     pub const Crash = struct {
@@ -159,11 +160,6 @@ pub const Terminal = struct {
     /// Text was cleared (`Screen.clearText`), by a program or by a person:
     /// what holds rows of it is to be found again.
     on_text_cleared: ?*const fn (ctx: ?*anyopaque) void = null,
-    /// Fired when the session died UNEXPECTEDLY (worker/daemon crash — the
-    /// conn dropped without a clean .exit/.gone). The GUI shows a crashed-tab
-    /// overlay (sad face + "Start new session"). Distinct from a clean exit,
-    /// which goes through the child-exit / exit_action path.
-    on_crashed: ?*const fn (ctx: ?*anyopaque) void = null,
     /// Durable mux transport state; always delivered on the main thread.
     on_connection_state: ?*const fn (ctx: ?*anyopaque, state: ConnectionState, retry_seconds: u32) void = null,
     /// Fired from the drain ONLY when the visible grid actually changed
@@ -369,7 +365,9 @@ pub const Terminal = struct {
         /// Transport host string (bare auto, forced "udp:"/"ssh:") or null for
         /// the local daemon. Owned for reconnect and layout persistence.
         host: ?[]u8 = null,
-        /// Set once its daemon has said that a crash ended it: there is nothing to connect to again.
+        /// The state in which this window stopped following the session: its picture is the only one that is left here.
+        over: ?ConnectionState = null,
+        /// What `over` = `crashed` is about.
         crash: ?Crash = null,
         /// UDP firewall range copied from Config for reconnect attempts.
         port_range: []u8 = &.{},
@@ -508,7 +506,7 @@ pub const Terminal = struct {
         /// Transport lost on a still-running session outside teardown —
         /// the reconnect machinery may run.
         fn awaitingReconnect(self: *const Remote) bool {
-            return !self.connected and !self.closed and !self.destroying and self.crash == null;
+            return !self.connected and !self.closed and !self.destroying and self.over != .crashed;
         }
 
         pub fn sendInput(self: *Remote, bytes: []const u8) bool {
@@ -855,6 +853,11 @@ pub const Terminal = struct {
     }
 
     fn notifyConnectionState(self: *Terminal, state: ConnectionState, retry_seconds: u32) void {
+        if (self.remote) |remote| switch (state) {
+            .unavailable, .crashed, .garbled, .unproven => remote.over = state,
+            .connected => remote.over = null,
+            .lost, .reconnecting, .retry_wait => {},
+        };
         if (self.on_connection_state) |f| f(self.user_ctx, state, retry_seconds);
     }
 
@@ -1038,6 +1041,28 @@ pub const Terminal = struct {
     fn transportLost(self: *Terminal, reason: []const u8) void {
         const remote = self.remote orelse return;
         if (!remote.isLive()) return;
+        self.dropTransport();
+        // Without a lifetime id there is no way to tell this session apart
+        // from a later one that reused its name, so reattaching could silently
+        // hand the pane a different shell. Only a daemon older than session
+        // identity omits it; say that, since restarting it is the fix.
+        if (!@import("mux/daemon.zig").validSessionOriginId(remote.origin_id)) {
+            diag.print(
+                "sketerm: mux session '{s}': {s}; this daemon reports no session lifetime id, " ++
+                    "so reattaching cannot prove it is the same session - restart sketerm-mux to reconnect\n",
+                .{ remote.session, reason },
+            );
+            self.remoteClosed("daemon predates session lifetime identity; reattach cannot be proven safe", .unproven);
+            return;
+        }
+        diag.print("sketerm: mux session '{s}': {s}; reconnecting\n", .{ remote.session, reason });
+        self.notifyConnectionState(.lost, 0);
+        self.startReconnectAttempt();
+    }
+
+    /// Close the connection and end what ran over it.
+    fn dropTransport(self: *Terminal) void {
+        const remote = self.remote orelse return;
         remote.connected = false;
         if (remote.watch_id != 0) {
             _ = c.g_source_remove(remote.watch_id);
@@ -1065,23 +1090,6 @@ pub const Terminal = struct {
         remote.predictor.pending.clearRetainingCapacity();
         remote.predictor.overlay.clearRetainingCapacity();
         self.syncPredictions();
-        // Without a lifetime id there is no way to tell this session apart
-        // from a later one that reused its name, so reattaching could silently
-        // hand the pane a different shell. Only a daemon older than session
-        // identity omits it; say that, since restarting it is the fix.
-        if (!@import("mux/daemon.zig").validSessionOriginId(remote.origin_id)) {
-            self.notifyConnectionState(.unavailable, 0);
-            diag.print(
-                "sketerm: mux session '{s}': {s}; this daemon reports no session lifetime id, " ++
-                    "so reattaching cannot prove it is the same session - restart sketerm-mux to reconnect\n",
-                .{ remote.session, reason },
-            );
-            self.remoteClosed("daemon predates session lifetime identity; reattach cannot be proven safe", true);
-            return;
-        }
-        diag.print("sketerm: mux session '{s}': {s}; reconnecting\n", .{ remote.session, reason });
-        self.notifyConnectionState(.lost, 0);
-        self.startReconnectAttempt();
     }
 
     fn startReconnectAttempt(self: *Terminal) void {
@@ -1444,8 +1452,8 @@ pub const Terminal = struct {
         // HUP/ERR arrive TOGETHER with the final readable data when the
         // daemon flushes .exit/.gone and closes right after (an app
         // session's worker exits the moment its session dies). Declaring
-        // the crash before draining threw the clean termination frame
-        // away and painted a false crash face on every app quit — so
+        // the loss before draining threw the clean termination frame
+        // away and called every app quit a crash — so
         // drain and peel first, close only after.
         _ = condition;
         var dead = false;
@@ -1471,8 +1479,9 @@ pub const Terminal = struct {
 
         while (true) {
             const owned = remote.conn.takeFrame() catch {
-                self.remoteClosed("protocol error", true);
-                finishRemoteWatch(remote, from_fd_watch);
+                // Its bytes make no sense from here on, so the connection goes with it.
+                self.dropTransport();
+                self.remoteClosed("protocol error", .garbled);
                 return 0;
             } orelse break;
             // Sinks reached while applying an EVENTS frame can write back to
@@ -1634,7 +1643,7 @@ pub const Terminal = struct {
                 if (frame.ftype == .exit and frame.payload.len >= 4) {
                     self.screen.child_exit_status = std.mem.readInt(i32, frame.payload[0..4], .little);
                 }
-                self.remoteClosed("session ended", false);
+                self.remoteClosed("session ended", null);
             },
             // OK/ERR answer renames and rec_start/rec_stop (resize
             // answers with a SNAPSHOT; detach is sent during
@@ -1991,8 +2000,8 @@ pub const Terminal = struct {
             self.writeFailed("rename write failed");
     }
 
-    /// End the session after a clean daemon frame or an unrecoverable protocol error.
-    fn remoteClosed(self: *Terminal, reason: []const u8, crashed: bool) void {
+    /// End the session after a clean daemon frame, or stop following it for good, in the state `let_go`.
+    fn remoteClosed(self: *Terminal, reason: []const u8, let_go: ?ConnectionState) void {
         const remote = self.remote orelse return;
         if (remote.closed) return;
         remote.closed = true;
@@ -2003,45 +2012,11 @@ pub const Terminal = struct {
         self.cancelUploads();
         self.cancelDownload();
         self.destroyAllChans();
-        if (crashed) {
-            // Prefer the GUI's crashed-tab overlay (sad face + recover button);
-            // fall back to painting the grid if no GUI is wired.
-            if (self.on_crashed) |f| f(self.user_ctx) else self.paintCrashFace();
-        } else {
-            self.screen.child_exited = true; // → pane fires exit_action
-        }
+        // A pane whose program ended runs its exit_action; any other keeps its text and says why.
+        if (let_go) |state| self.notifyConnectionState(state, 0) else self.screen.child_exited = true;
         self.screen.dirty = true;
-        diag.print("sketerm: mux session '{s}': {s}{s}\n", .{ remote.session, reason, if (crashed) " (crashed)" else "" });
+        diag.print("sketerm: mux session '{s}': {s}\n", .{ remote.session, reason });
         if (self.on_render_request) |f| f(self.user_ctx);
-    }
-
-    /// Replace the visible grid with a centred sad face — the pane's session
-    /// died unexpectedly. Reuses the normal cell renderer (no new draw path).
-    fn paintCrashFace(self: *Terminal) void {
-        const s = self.screen;
-        if (s.rows == 0 or s.cols == 0) return;
-        const grid = if (s.use_alt) (s.alt orelse s.active) else s.active;
-        for (grid) |*ln| {
-            for (ln.cells) |*cell| cell.* = .{};
-            ln.dirty = true;
-        }
-        const mid = s.rows / 2;
-        writeCentered(grid, s.cols, if (mid >= 1) mid - 1 else 0, ":(");
-        writeCentered(grid, s.cols, mid, "session crashed");
-        if (mid + 2 < s.rows) writeCentered(grid, s.cols, mid + 2, "this tab can be closed");
-    }
-
-    fn writeCentered(grid: []@import("grid/line.zig").Line, cols: u16, row: u16, text: []const u8) void {
-        if (row >= grid.len) return;
-        const ln = &grid[row];
-        const start: usize = if (text.len < cols) (cols - text.len) / 2 else 0;
-        var col = start;
-        for (text) |ch| {
-            if (col >= cols) break;
-            ln.cells[col] = .{ .rune = ch };
-            col += 1;
-        }
-        ln.dirty = true;
     }
 
     // ── Forwarded app channels ───────────────────────────────────
@@ -3449,7 +3424,6 @@ pub const Terminal = struct {
         self.on_render_request = null;
         self.on_snapshot = null;
         self.on_text_cleared = null;
-        self.on_crashed = null;
         self.on_connection_state = null;
         self.on_activity = null;
         self.on_bell = null;
@@ -4842,6 +4816,27 @@ const FrameRig = struct {
         }
     }
 };
+
+test "a frame that cannot be read ends the connection and leaves the text" {
+    const t = std.testing;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
+    defer _ = c.close(pair[1]);
+    var rig: FrameRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.remote.conn.fd = pair[0];
+    defer if (rig.remote.connected) rig.remote.conn.deinit();
+    rig.remote.conn.setNonBlocking();
+    try rig.feed(&.{.{ .print = 'x' }});
+    const garbage: [16]u8 = @splat(0xff);
+    try t.expectEqual(garbage.len, @as(usize, @intCast(c.write(pair[1], &garbage, garbage.len))));
+    _ = Terminal.remoteSocketCb(-1, c.G_IO_IN, @ptrCast(&rig.term));
+    try t.expect(rig.remote.closed);
+    try t.expect(rig.states.eql(.initOne(.garbled)));
+    try t.expectEqual(@as(u32, 'x'), rig.term.screen.cellAt(0, 0).rune);
+    try t.expect(!rig.term.screen.child_exited);
+}
 
 test "a snapshot swap keeps the viewer's own screen settings" {
     const a = std.testing.allocator;

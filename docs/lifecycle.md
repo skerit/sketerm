@@ -354,20 +354,22 @@ reaps.
 
 The daemon's `.exit` (clean child exit, carries the i32 status) and
 `.gone` (killed, or daemon shutting down) both land in
-`Terminal.handleRemoteFrame` -> `remoteClosed(reason, crashed=false)`,
-which sets `screen.child_exited`. A frame that cannot be read is fatal:
-`remoteClosed(..., crashed=true)` fires `on_crashed` so the GUI can show
-the sad-face overlay with a "Start new session" button, falling back to
-`paintCrashFace` (which paints the grid directly) when no GUI is wired.
+`Terminal.handleRemoteFrame` -> `remoteClosed(reason, null)`,
+which sets `screen.child_exited`. Two things end the connection for good
+while the session may run on, and neither is a crash: a frame that cannot
+be read (state `.garbled`), and a lost connection to a daemon from before
+session ids (`.unproven`), where a later session of that name could not be
+told from this one. The pane keeps its text below a strip that says which
+(`Pane.showOver`), and "Open Again" attaches to the session, or starts a
+shell under its name when it has ended.
 
 A transport that dies without either frame is `transportLost`, and the
 session is looked for again (below). When its daemon no longer has it, the
 reconnect worker asks why (`tombstone_get`): a `worker_signal` in the answer
 means that a crash of the session's worker, or a kill, ended it. The state is
-then `.crashed` instead of `.unavailable`: a strip above the pane's text,
-which stays, says so and names the crash log, and "New Shell Here" puts a
-shell of the same computer, in the same folder, in its place
-(`Window.onNewShellHere`). Closing such a pane does not take the session off
+then `.crashed` instead of `.unavailable`: the strip says so and names the
+crash log, and "New Shell Here" puts a shell of the same computer, in the
+same folder, in its place (`Window.onBeginAgain`). Closing such a pane does not take the session off
 the list of Computers and Sessions.
 
 `TerminalSurface`'s tick notices `child_exited`, and the pane forwards it
