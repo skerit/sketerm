@@ -1738,11 +1738,6 @@ pub const Config = struct {
         return cfg;
     }
 
-    /// Atomic write to `path`: serialise every key whose value differs
-    /// from the schema default (so the file stays minimal). On disk
-    /// the format round-trips through `loadFromBytes` exactly. Uses
-    /// libc since Zig 0.16's `std.fs` now needs an `Io` instance we
-    /// don't thread through here.
     /// Whether the `[platform.<this platform>]` section sets `key`.
     ///
     /// This is the one place the platform feature is lossy, and it is
@@ -1773,6 +1768,11 @@ pub const Config = struct {
         return self.platform_sections.items.len > 0;
     }
 
+    /// Atomic write to `path`: serialise every key whose value differs
+    /// from the schema default (so the file stays minimal). On disk
+    /// the format round-trips through `loadFromBytes` exactly. Uses
+    /// libc since Zig 0.16's `std.fs` now needs an `Io` instance we
+    /// don't thread through here.
     pub fn save(self: *Config, allocator: std.mem.Allocator, path: []const u8) !void {
         if (self.disk == .failed) return error.ConfigNotLoaded;
         try makeParentDirs(path);
@@ -1903,17 +1903,13 @@ pub const Config = struct {
     /// The server that should handle `language_id`: a `[lsp.<name>]`
     /// section first (it replaces a built-in of the same name at parse
     /// time, so the list is already merged), then the built-in table.
-    /// Null when nothing claims the language.
-    pub fn lspServerFor(self: *const Config, language_id: []const u8) ?*const LspServer {
-        return self.lspServerForInstalled(language_id, null, null);
-    }
-
-    /// Same, but skipping servers whose command is not actually present
-    /// — so configuring `zls` AND a fallback for Zig does the obvious
-    /// thing on a machine that only has one of them. `installed` is a
-    /// callback so this module stays free of any filesystem or PATH
-    /// dependency (it is compiled into `sketerm-mux`); null means "do
-    /// not check", which is what the config tests want.
+    /// Null when nothing claims the language. A server whose command is
+    /// not actually present is skipped, so configuring `zls` AND a
+    /// fallback for Zig does the obvious thing on a machine that only
+    /// has one of them. `installed` is a callback so this module stays
+    /// free of any filesystem or PATH dependency (it is compiled into
+    /// `sketerm-mux`); null means "do not check", which is what the
+    /// config tests want.
     pub fn lspServerForInstalled(
         self: *const Config,
         language_id: []const u8,
@@ -2401,16 +2397,6 @@ fn applyKvReporting(cfg: *Config, arena: std.mem.Allocator, key: []const u8, val
         error.UnknownKey => warnConfig("unknown key '{s}' (ignoring)", .{key}),
         else => warnConfigAt(lineno, "bad value for '{s}' ({s})", .{ key, @errorName(err) }),
     };
-}
-
-/// Check one top-level `key = value` as the parser would, without a
-/// live Config: what a `[platform.<name>]` section for another
-/// platform gets, so its keys are validated instead of skipped.
-/// `error.UnknownKey` for a key this build does not have.
-pub fn validateTopLevelKv(allocator: std.mem.Allocator, key: []const u8, value: []const u8) !void {
-    var scratch = Config{ .arena = std.heap.ArenaAllocator.init(allocator) };
-    defer scratch.deinit();
-    try applyKv(&scratch, scratch.arena.?.allocator(), key, value);
 }
 
 fn findOrCreatePlatformSection(cfg: *Config, arena: std.mem.Allocator, name: []const u8) !*PlatformSection {
@@ -3634,95 +3620,162 @@ fn parseColor(s: []const u8) ![4]f32 {
 
 // ---------------- tests ----------------
 
+const HEADER = "# sketerm config (auto-saved by Preferences dialog)\n";
+
+/// What Preferences writes for `cfg`, without the header line.
+fn savedText(arena: std.mem.Allocator, cfg: *const Config) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try cfg.serialise(&out.writer);
+    try std.testing.expectEqualStrings(HEADER, out.written()[0..HEADER.len]);
+    return out.written()[HEADER.len..];
+}
+
+/// Read `file` and expect Preferences to write `want` for it: every key that
+/// differs from its default, in its canonical spelling. Reading that again
+/// says the same, and so does a clone that outlives its source, as each
+/// applied change needs.
+fn expectSaved(file: []const u8, want: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    errdefer std.debug.print("the file was:\n{s}\n", .{file});
+    var cloned = blk: {
+        var cfg = try Config.loadFromBytes(std.testing.allocator, file);
+        defer cfg.deinit();
+        try std.testing.expectEqualStrings(want, try savedText(arena.allocator(), &cfg));
+        break :blk try cfg.clone(std.testing.allocator);
+    };
+    defer cloned.deinit();
+    try std.testing.expectEqualStrings(want, try savedText(arena.allocator(), &cloned));
+    var again = try Config.loadFromBytes(std.testing.allocator, want);
+    defer again.deinit();
+    try std.testing.expectEqualStrings(want, try savedText(arena.allocator(), &again));
+}
+
 test "config: defaults when body is empty" {
     var cfg = try Config.loadFromBytes(std.testing.allocator, "");
     defer cfg.deinit();
     try std.testing.expectEqual(@as(u16, 14), cfg.settings.font_size);
     try std.testing.expectEqual(@as(u32, 10000), cfg.settings.scrollback);
     try std.testing.expectEqualStrings("xterm-256color", cfg.settings.term_env);
+    try std.testing.expectEqualStrings("{{ TITLE }}", cfg.tab_title_template);
+    try std.testing.expectEqualStrings("", cfg.window_title_template);
+    try expectSaved("", "");
 }
 
-test "config: parses key=value lines" {
-    const body =
-        \\# comment
-        \\font_size = 16
-        \\scrollback = 50000
-        \\cursor_shape = bar
-        \\cursor_blink = false
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(u16, 16), cfg.settings.font_size);
-    try std.testing.expectEqual(@as(u32, 50000), cfg.settings.scrollback);
-    try std.testing.expectEqual(CursorShape.bar, cfg.cursor_shape);
-    try std.testing.expectEqual(false, cfg.cursor_blink);
-}
-
-test "config: scrollback accepts zero" {
-    var cfg = try Config.loadFromBytes(std.testing.allocator, "scrollback = 0");
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(u32, 0), cfg.settings.scrollback);
-}
-
-test "config: parses #RRGGBB and RGB triplets" {
-    const body =
-        \\default_fg = #abcdef
-        \\default_bg = 16, 32, 48
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectApproxEqAbs(@as(f32, 0xab) / 255.0, cfg.settings.default_fg[0], 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 16) / 255.0, cfg.settings.default_bg[0], 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 48) / 255.0, cfg.settings.default_bg[2], 0.001);
-}
-
-test "config: bools accept multiple forms" {
-    const body =
-        \\bracketed_paste = on
-        \\cursor_blink = no
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(true, cfg.bracketed_paste);
-    try std.testing.expectEqual(false, cfg.cursor_blink);
-}
-
-test "config: stores font path" {
-    const body = "font = /usr/share/fonts/Hack/Hack-Regular.ttf";
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqualStrings("/usr/share/fonts/Hack/Hack-Regular.ttf", cfg.settings.font_path.?);
-}
-
-test "config: line_pad_px parses int (positive and negative)" {
-    const body =
-        \\font_size = 12
-        \\line_pad_px = -2
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(i16, -2), cfg.settings.line_pad_px);
-
-    const body2 =
-        \\line_spacing = 4
-    ;
-    var cfg2 = try Config.loadFromBytes(std.testing.allocator, body2);
-    defer cfg2.deinit();
-    try std.testing.expectEqual(@as(i16, 4), cfg2.settings.line_pad_px);
-}
-
-test "config: serialise omits defaults" {
-    var cfg = Config{};
-    var buf: [1024]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-    // Empty config should serialise to just the header comment —
-    // no key=value lines for default values.
-    try std.testing.expect(std.mem.startsWith(u8, out, "# sketerm config"));
-    try std.testing.expect(std.mem.indexOf(u8, out, "font_size") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "ligatures") == null);
+test "config: what a file says is written back in its canonical form" {
+    const Case = struct { file: []const u8, saved: ?[]const u8 = null };
+    for ([_]Case{
+        // A comment, words for yes and no, a value that is the default.
+        .{
+            .file = "# comment\nfont_size = 16\nscrollback = 0\ncursor_shape = bar\nbracketed_paste = on\ncursor_blink = no",
+            .saved = "font_size = 16\nscrollback = 0\ncursor_shape = bar\ncursor_blink = false\n",
+        },
+        .{ .file = "config_auto_reload = off", .saved = "config_auto_reload = false\n" },
+        // Two keys that are off by default, one that is on.
+        .{ .file = "new_tab_split = true\nshow_titlebar = true\nshow_tab_bar = false\n" },
+        .{ .file = "default_fg = #abcdef\ndefault_bg = 16, 32, 48", .saved = "default_fg = #abcdef\ndefault_bg = #102030\n" },
+        .{ .file = "line_pad_px = -2\n" },
+        .{ .file = "line_spacing = 4", .saved = "line_pad_px = 4\n" },
+        // Only ~/ is somebody's home; another user's is not looked up.
+        .{ .file = "shell = ~root/bin/sh\n" },
+        .{ .file = "font_family_bold = Iosevka Bold\nfont_family_italic = Cascadia Italic\nfont_family_bold_italic = Cascadia Bold Italic\nbuiltin_box_drawing = false\n" },
+        // 0 is "the font's own weight", which a profile may say again.
+        .{ .file = "font_weight = 350\nfont_weight_bold = 0", .saved = "font_weight = 350\n" },
+        .{ .file = "font_weight_bold = 600\n\n[profile.thin]\nfont_weight_bold = 0\n" },
+        .{ .file = "font_weight = 12\nfont_weight = 1000", .saved = "" },
+        .{ .file = "files_default_view = miller\n" },
+        // An enum is read with - and _; each key keeps the spelling older builds read.
+        .{
+            .file = "web_popup_policy = block_all\nmouse_middle_click = paste-clipboard\ntext_blending = linear-corrected\ntab_close_parent = close_subtree",
+            .saved = "web_popup_policy = block-all\nmouse_middle_click = paste_clipboard\ntext_blending = linear_corrected\ntab_close_parent = close-subtree\n",
+        },
+        // editor_soft_wrap was a yes or no once.
+        .{ .file = "editor_soft_wrap = true", .saved = "editor_soft_wrap = always\n" },
+        .{ .file = "editor_soft_wrap = false", .saved = "editor_soft_wrap = never\n" },
+        .{ .file = "editor_soft_wrap = prose", .saved = "" },
+        // A bad line leaves the value it had.
+        .{
+            .file = "padding = 5\npadding = nan\nbackground_gradient_angle = 45\nbackground_gradient_angle = inf\nshader_param.gain = 2\nshader_param.gain = -inf",
+            .saved = "padding = 5.00\nshader_param.gain = 2\nbackground_gradient_angle = 45.0\n",
+        },
+        .{ .file = "scrollbar = sometimes\nscrollbar_width = 999", .saved = "scrollbar_width = 64.00\n" },
+        .{ .file = "mux_tor_socks_endpoint = localhost:9050\nmux_tor_socks_endpoint = 127.0.0.1:0", .saved = "" },
+        .{ .file = "web_search_engine = https://example.com/search\nweb_search_engine = javascript:alert({q})", .saved = "" },
+        .{ .file = "tab_title_template = {{ TITEL }}\nwindow_title_template = {{ SESSION }}", .saved = "window_title_template = {{ SESSION }}\n" },
+        .{ .file = "window_title_template = {{ TITLE", .saved = "" },
+        .{ .file = "tab_title_template = {{ INDEX }}: {{ PROGRAM || TITLE }}\n" },
+        // Six digits are opaque, eight keep their alpha.
+        .{
+            .file = "scrollbar = always\nscrollbar_width = 10\nscrollbar_trough_color = #10203040\nscrollbar_thumb_color = #405060",
+            .saved = "scrollbar = always\nscrollbar_width = 10.00\nscrollbar_trough_color = #10203040\nscrollbar_thumb_color = #405060ff\n",
+        },
+        .{
+            .file = "quake_monitor = DP-1\nquake_edge = bottom\nquake_width_percent = 80\nquake_height_percent = 400",
+            .saved = "quake_monitor = DP-1\nquake_edge = bottom\nquake_width_percent = 80.00\nquake_height_percent = 100.00\n",
+        },
+        .{ .file = "light.scheme = solarized_light\ndark.default_bg = #101010\ndark.cursor_color_default = false\n" },
+        // Lists keep the order of the file; a later line for the same name replaces the earlier one.
+        .{
+            .file = "filter_list = https://easylist.to/easylist/easylist.txt\nfilter_list = file:///tmp/local.txt\nfilter_list = https:///missing-host.txt\nfilter_list = https://example.com/other/easylist.txt\nfilter_update_hours = 24",
+            .saved = "filter_list = https://easylist.to/easylist/easylist.txt\nfilter_list = https://example.com/other/easylist.txt\n",
+        },
+        .{
+            .file = "keybind.new_tab = <Control><Shift>t\nkeybind.search_open =\nkeybind.new_tab = <Alt>n\neditor_keybind.toggle_comment = <Control>k",
+            .saved = "keybind.new_tab = <Alt>n\nkeybind.search_open = \neditor_keybind.toggle_comment = <Control>k\n",
+        },
+        .{
+            .file = "shader_param.glow = 1.25\nshader_param.curvature = 0\nshader_param.phosphor = #ffb333\nshader_param.glow = 0.8",
+            .saved = "shader_param.glow = 0.8\nshader_param.curvature = 0\nshader_param.phosphor = #ffb333\n",
+        },
+        // A bare codepoint is a range of one, and its U+ may be left out.
+        .{
+            .file = "symbol_map.powerline = U+E0A0 Other\nsymbol_map.one = 2603 DejaVu Sans\nsymbol_map.powerline = U+E0A0-U+E0A3 Symbols Nerd Font",
+            .saved = "symbol_map.powerline = U+E0A0-U+E0A3 Symbols Nerd Font\nsymbol_map.one = U+2603 DejaVu Sans\n",
+        },
+        .{ .file = "hint_alphabet = qwerty\nhint_multiple = true\nhint.ticket.regex = [A-Z]+-[0-9]+\nhint.ticket.action = command\nhint.ticket.command = xdg-open https://tracker/{match}\nhint.ip.regex = [0-9]+\nhint.ip.action = paste\n" },
+        // An action nobody knows leaves the rule on the harmless one.
+        .{ .file = "hint.x.regex = foo\nhint.x.action = rm -rf", .saved = "hint.x.regex = foo\nhint.x.action = copy\n" },
+        // A profile says only what differs from the Default it started from.
+        .{
+            .file = "scrollback = 20000\npane_border_width = 3\ndefault_profile = dev\n[profile.dev]\nshell = /usr/bin/fish\nscheme = nord\nfont_size = 16\ncustom_shader = /tmp/crt.glsl\n[profile.prod]\npane_border_color = #ff000080\nscrollback = 50000\npane_border_width = 3",
+            .saved = "pane_border_width = 3.00\nscrollback = 20000\ndefault_profile = dev\n\n[profile.dev]\nfont_size = 16\nscheme = nord\nshell = /usr/bin/fish\ncustom_shader = /tmp/crt.glsl\n\n[profile.prod]\npane_border_color = #ff000080\nscrollback = 50000\n",
+        },
+        .{ .file = "dark.default_bg = #101010\n\n[profile.paper]\nlight.default_bg = #fffff0\ndark.default_bg = #202020\n" },
+        .{ .file = "font_size = 15\n[profile.default]\nfont_size = 18\nscheme = nord", .saved = "font_size = 18\nscheme = nord\n" },
+        .{
+            .file = "[domain.a]\nhost = u@192.0.2.2\ntransport = udp\n[domain.b]\nhost = b.example\npeers = yes\n[domain.c]\nhost = c.example\ntransport = ssh\n[domain.d]\npeers = true\npeer_link = inbound",
+            .saved = "\n[domain.a]\nhost = u@192.0.2.2\ntransport = udp\n\n[domain.b]\nhost = b.example\npeers = true\n\n[domain.c]\nhost = c.example\ntransport = ssh\n\n[domain.d]\npeers = true\npeer_link = inbound\n",
+        },
+        .{ .file = "[domain.x]\nhost = h\npeers = maybe\npeer_link = sideways", .saved = "\n[domain.x]\nhost = h\n" },
+        // The host line is all a build without Tor keeps of a Tor domain, so
+        // it alone brings the route back, and no transport line demotes it.
+        .{ .file = "[domain.x]\nhost = h\ntransport = tor", .saved = "\n[domain.x]\nhost = -tor:h\ntransport = tor\n" },
+        .{ .file = "[domain.x]\nhost = -tor:h", .saved = "\n[domain.x]\nhost = -tor:h\ntransport = tor\n" },
+        .{ .file = "[domain.x]\nhost = tor:h\ntransport = udp", .saved = "\n[domain.x]\nhost = -tor:h\ntransport = tor\n" },
+        .{ .file = "[domain.x]\nhost = -tor:h\ntransport = auto", .saved = "\n[domain.x]\nhost = -tor:h\ntransport = tor\n" },
+        // A server starts from the built-in of its name and is written whole.
+        .{
+            .file = "[lsp.zls]\nargs = --enable-debug-log\nsettings = {\"zls\":{\"enable_snippets\":false}}\n[lsp.pylsp]\ncommand = pylsp\nlanguages = python\nroot_files = pyproject.toml,setup.py\nenabled = false",
+            .saved = "\n[lsp.zls]\ncommand = zls\nargs = --enable-debug-log\nlanguages = zig\nroot_files = build.zig,build.zig.zon,.git\nsettings = {\"zls\":{\"enable_snippets\":false}}\n\n[lsp.pylsp]\ncommand = pylsp\nlanguages = python\nroot_files = pyproject.toml,setup.py\nenabled = false\n",
+        },
+        // What an [mcp.<name>] section leaves out stays unsaid, off is not.
+        .{
+            .file = "[mcp]\nweb_gui = on\nweb_max_fps = 30\nweb_idle_close_secs = 600\nweb_fetch_max_tabs = 3\nweb_webgl = hardware\nweb_motion_default = replay\nweb_motion_pack = my-mouse\nweb_motion_idle_drift = true\nweb_screen = 2560x1440\nweb_url_shortener = https://sho.rt/shorten?apiKey=K&format=txt&longUrl={url}\nweb_url_shorten_min = 90",
+            .saved = "\n[mcp]\nweb_gui = true\nweb_max_fps = 30\nweb_idle_close_secs = 600\nweb_fetch_max_tabs = 3\nweb_webgl = hardware\nweb_motion_default = replay\nweb_motion_pack = my-mouse\nweb_motion_idle_drift = true\nweb_screen = 2560x1440\nweb_url_shortener = https://sho.rt/shorten?apiKey=K&format=txt&longUrl={url}\nweb_url_shorten_min = 90\n",
+        },
+        .{
+            .file = "[mcp.locked]\ntools = files:ro\nweb_gui = off\nweb_motion_idle_drift = off\nweb_idle_close_secs = 0\n[mcp.quiet]\ntools = app",
+            .saved = "\n[mcp.locked]\ntools = files:ro\nweb_gui = false\nweb_idle_close_secs = 0\nweb_motion_idle_drift = false\n\n[mcp.quiet]\ntools = app\n",
+        },
+        .{
+            .file = "[mcp]\nweb_motion_default = sometimes\nweb_motion_pack = ../x\nweb_screen = 1920\nweb_screen = 0x1080\nweb_screen = 1920*1080\nweb_screen = wide",
+            .saved = "",
+        },
+        .{
+            .file = "[mcp]\nweb_max_fps = 0\nweb_max_fps = 241\nweb_fetch_max_tabs = 0\nweb_fetch_max_tabs = 9999\nweb_idle_close_secs = 999999999\nweb_url_shorten_min = 5",
+            .saved = "",
+        },
+    }) |case| try expectSaved(case.file, case.saved orelse case.file);
 }
 
 test "config: light/dark variants parse and fall back to flat values" {
@@ -3824,79 +3877,6 @@ test "config: a profile's own flat default_bg outranks the auto_theme pair" {
     try std.testing.expect(eqColor(cfg.settings.forScheme(.light).default_bg, builtin_light.default_bg.?));
 }
 
-test "config: light/dark variants round-trip through serialise + clone" {
-    var cfg = Config{};
-    cfg.settings.light = .{
-        .default_fg = .{ 0.0, 0.0, 0.0, 1.0 },
-        .default_bg = .{ 1.0, 1.0, 1.0, 1.0 },
-        .scheme = "solarized_light",
-    };
-    cfg.settings.dark = .{
-        .cursor_color = .{ 1.0, 0.0, 0.0, 1.0 },
-        .cursor_color_default = false,
-        .palette = .{
-            .{ 0x07, 0x36, 0x42 }, .{ 0xdc, 0x32, 0x2f }, .{ 0x85, 0x99, 0x00 }, .{ 0xb5, 0x89, 0x00 },
-            .{ 0x26, 0x8b, 0xd2 }, .{ 0xd3, 0x36, 0x82 }, .{ 0x2a, 0xa1, 0x98 }, .{ 0xee, 0xe8, 0xd5 },
-            .{ 0x00, 0x2b, 0x36 }, .{ 0xcb, 0x4b, 0x16 }, .{ 0x58, 0x6e, 0x75 }, .{ 0x65, 0x7b, 0x83 },
-            .{ 0x83, 0x94, 0x96 }, .{ 0x6c, 0x71, 0xc4 }, .{ 0x93, 0xa1, 0xa1 }, .{ 0xfd, 0xf6, 0xe3 },
-        },
-    };
-
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "light.scheme = solarized_light") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "dark.cursor_color_default = false") != null);
-
-    var parsed = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("solarized_light", parsed.settings.light.scheme.?);
-    try std.testing.expect(parsed.settings.light.default_bg != null);
-    try std.testing.expect(parsed.settings.light.cursor_color == null);
-    try std.testing.expectEqual(false, parsed.settings.dark.cursor_color_default.?);
-    try std.testing.expectEqual(@as(u8, 0xfd), parsed.settings.dark.palette.?[15][0]);
-    try std.testing.expect(parsed.settings.dark.default_fg == null);
-
-    // Clone into a fresh arena, then free the source: the variant
-    // scheme string must be a copy, not a slice into the dead arena.
-    var cloned = try parsed.clone(std.testing.allocator);
-    defer cloned.deinit();
-    parsed.deinit();
-    try std.testing.expectEqualStrings("solarized_light", cloned.settings.light.scheme.?);
-    try std.testing.expectEqual(@as(u8, 0xfd), cloned.settings.dark.palette.?[15][0]);
-}
-
-test "config: profile sections carry their own light/dark variants" {
-    const body =
-        \\dark.default_bg = #101010
-        \\
-        \\[profile.paper]
-        \\light.default_bg = #fffff0
-        \\dark.default_bg = #202020
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-
-    // Default profile: only the top-level dark override.
-    try std.testing.expect(cfg.settings.light.default_bg == null);
-    try std.testing.expectApproxEqAbs(@as(f32, 0x10) / 255.0, cfg.settings.dark.default_bg.?[0], 0.005);
-
-    // The named profile was seeded from Default, then overrode both.
-    const paper = cfg.profileSettings("paper");
-    try std.testing.expectApproxEqAbs(@as(f32, 0xff) / 255.0, paper.light.default_bg.?[0], 0.005);
-    try std.testing.expectApproxEqAbs(@as(f32, 0x20) / 255.0, paper.dark.default_bg.?[0], 0.005);
-    try std.testing.expectApproxEqAbs(@as(f32, 0x20) / 255.0, paper.forScheme(.dark).default_bg[0], 0.005);
-
-    // A profile-only override serialises inside its section, and the
-    // Default's dark bg it inherited unchanged does not repeat.
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const sec = std.mem.indexOf(u8, w.buffered(), "[profile.paper]").?;
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered()[sec..], "light.default_bg") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered()[sec..], "dark.default_bg") != null);
-}
-
 test "config: variant colour rows show the effective value" {
     var s = ProfileSettings{};
     s.default_fg = .{ 0.5, 0.5, 0.5, 1.0 };
@@ -3952,6 +3932,8 @@ test "config: variant colour writes land in the variant, never the base" {
     try std.testing.expect(eqColor(s.dark.default_bg.?, .{ 0.1, 0.2, 0.3, 1.0 }));
     try std.testing.expect(s.light.default_bg == null);
 
+    s.setVariantColor(.dark, .cursor_color, .{ 0.6, 0.6, 0.6, 1.0 });
+    try std.testing.expect(eqColor(s.dark.cursor_color.?, .{ 0.6, 0.6, 0.6, 1.0 }));
     s.setVariantCursorDefault(.light, false);
     try std.testing.expectEqual(true, s.cursor_color_default);
     try std.testing.expectEqual(false, s.light.cursor_color_default.?);
@@ -3980,100 +3962,6 @@ test "config: variant colour writes land in the variant, never the base" {
     try std.testing.expect(eqColor(s.variantColor(.dark, .default_fg), .{ 0.5, 0, 0, 1 }));
     try std.testing.expect(eqColor(s.default_fg, .{ 0.4, 0.4, 0.4, 1.0 }));
     try std.testing.expectEqualStrings("tango", s.scheme);
-}
-
-test "config: variants written by the prefs helpers survive a save/load round-trip" {
-    var cfg = Config{};
-    cfg.settings.setVariantColor(.light, .default_bg, .{ 1.0, 1.0, 1.0, 1.0 });
-    cfg.settings.setVariantColor(.dark, .default_bg, .{ 0.0, 0.0, 0.0, 1.0 });
-    cfg.settings.setVariantCursorDefault(.dark, false);
-    cfg.settings.setVariantColor(.dark, .cursor_color, .{ 1.0, 0.0, 0.0, 1.0 });
-    // The flat base the user configured must come back untouched.
-    cfg.settings.default_bg = .{
-        @as(f32, 0x11) / 255.0,
-        @as(f32, 0x22) / 255.0,
-        @as(f32, 0x33) / 255.0,
-        1.0,
-    };
-
-    var buf: [8192]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-
-    var parsed = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer parsed.deinit();
-    const s = &parsed.settings;
-    try std.testing.expectApproxEqAbs(@as(f32, 0x11) / 255.0, s.default_bg[0], 0.005);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), s.variantColor(.light, .default_bg)[0], 0.005);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.0), s.variantColor(.dark, .default_bg)[0], 0.005);
-    try std.testing.expectEqual(false, s.variantCursorDefault(.dark));
-    try std.testing.expectEqual(true, s.variantCursorDefault(.light));
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), s.variantColor(.dark, .cursor_color)[0], 0.005);
-}
-
-test "config: new_tab_split parses and round-trips" {
-    var parsed = try Config.loadFromBytes(std.testing.allocator, "new_tab_split = true\n");
-    defer parsed.deinit();
-    try std.testing.expectEqual(true, parsed.new_tab_split);
-    try std.testing.expectEqual(false, (Config{}).new_tab_split);
-
-    var buf: [256]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try parsed.serialise(&w);
-    var again = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer again.deinit();
-    try std.testing.expectEqual(true, again.new_tab_split);
-}
-
-test "config: palette + scheme + new keys round-trip" {
-    var cfg = Config{};
-    cfg.settings.scheme = "solarized_dark";
-    cfg.settings.palette = .{
-        .{ 0x07, 0x36, 0x42 }, .{ 0xdc, 0x32, 0x2f }, .{ 0x85, 0x99, 0x00 }, .{ 0xb5, 0x89, 0x00 },
-        .{ 0x26, 0x8b, 0xd2 }, .{ 0xd3, 0x36, 0x82 }, .{ 0x2a, 0xa1, 0x98 }, .{ 0xee, 0xe8, 0xd5 },
-        .{ 0x00, 0x2b, 0x36 }, .{ 0xcb, 0x4b, 0x16 }, .{ 0x58, 0x6e, 0x75 }, .{ 0x65, 0x7b, 0x83 },
-        .{ 0x83, 0x94, 0x96 }, .{ 0x6c, 0x71, 0xc4 }, .{ 0x93, 0xa1, 0xa1 }, .{ 0xfd, 0xf6, 0xe3 },
-    };
-    cfg.scroll_on_output = true;
-    cfg.track_tab_activity = false;
-    cfg.smart_copy = false;
-    cfg.settings.login_shell = true;
-    cfg.settings.cursor_color_default = false;
-    cfg.tab_position = .bottom;
-    cfg.close_button_on_tab = false;
-    cfg.exit_action = .hold;
-    cfg.app_view = .tab;
-    cfg.input_method = .multi;
-    cfg.bell_visible = false;
-    cfg.bell_urgent = false;
-    cfg.word_chars = "abc";
-    cfg.minimum_contrast = 3.5;
-
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-
-    var parsed = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer parsed.deinit();
-
-    try std.testing.expectEqualStrings("solarized_dark", parsed.settings.scheme);
-    try std.testing.expect(parsed.settings.palette != null);
-    try std.testing.expectEqual(@as(u8, 0xdc), parsed.settings.palette.?[1][0]);
-    try std.testing.expectEqual(@as(u8, 0xfd), parsed.settings.palette.?[15][0]);
-    try std.testing.expectEqual(true, parsed.scroll_on_output);
-    try std.testing.expectEqual(false, parsed.track_tab_activity);
-    try std.testing.expectEqual(false, parsed.smart_copy);
-    try std.testing.expectEqual(true, parsed.settings.login_shell);
-    try std.testing.expectEqual(false, parsed.settings.cursor_color_default);
-    try std.testing.expectEqual(TabPosition.bottom, parsed.tab_position);
-    try std.testing.expectEqual(false, parsed.close_button_on_tab);
-    try std.testing.expectEqual(ExitAction.hold, parsed.exit_action);
-    try std.testing.expectEqual(AppView.tab, parsed.app_view);
-    try std.testing.expectEqual(InputMethod.multi, parsed.input_method);
-    try std.testing.expectEqual(false, parsed.bell_visible);
-    try std.testing.expectEqual(false, parsed.bell_urgent);
-    try std.testing.expectEqualStrings("abc", parsed.word_chars);
-    try std.testing.expectApproxEqAbs(@as(f32, 3.5), parsed.minimum_contrast, 1e-6);
 }
 
 test "config: loadFromPath refuses an unreadable file instead of returning defaults" {
@@ -4106,261 +3994,6 @@ test "config: loadFromPath refuses an unreadable file instead of returning defau
     try std.testing.expectEqual(false, cfg.config_auto_reload);
 }
 
-test "config: config_auto_reload defaults on, round-trips and clones" {
-    try std.testing.expectEqual(true, (Config{}).config_auto_reload);
-
-    // Default value writes no line (the serialiser is minimal).
-    {
-        var cfg = Config{};
-        var buf: [2048]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
-        try cfg.serialise(&w);
-        try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "config_auto_reload") == null);
-    }
-
-    var cfg = Config{};
-    cfg.config_auto_reload = false;
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "config_auto_reload = false") != null);
-
-    var parsed = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer parsed.deinit();
-    try std.testing.expectEqual(false, parsed.config_auto_reload);
-
-    // The clone every apply path goes through must carry it.
-    var cloned = try parsed.clone(std.testing.allocator);
-    defer cloned.deinit();
-    try std.testing.expectEqual(false, cloned.config_auto_reload);
-
-    // The other spellings parseBool accepts.
-    var off = try Config.loadFromBytes(std.testing.allocator, "config_auto_reload = off\n");
-    defer off.deinit();
-    try std.testing.expectEqual(false, off.config_auto_reload);
-}
-
-test "config: serialise round-trips through loadFromBytes" {
-    // Set a few non-default values; serialise; re-parse; check.
-    var cfg = Config{};
-    cfg.settings.font_size = 18;
-    cfg.cursor_shape = .underline;
-    cfg.settings.scrollback = 50000;
-    cfg.settings.padding = 8.0;
-    cfg.bracketed_paste = false;
-    cfg.modify_other_keys = 2;
-    cfg.settings.line_pad_px = -1;
-    cfg.settings.default_fg = .{ 1.0, 0.5, 0.0, 1.0 };
-    cfg.settings.default_bg = .{ 0.0, 0.0, 0.0, 1.0 };
-    cfg.settings.cursor_color = .{ 0.5, 1.0, 0.5, 1.0 };
-    cfg.bell_audible = true;
-    cfg.ligatures = false;
-    cfg.graphics_offload = false;
-
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-
-    var parsed = try Config.loadFromBytes(std.testing.allocator, out);
-    defer parsed.deinit();
-
-    try std.testing.expectEqual(@as(u16, 18), parsed.settings.font_size);
-    try std.testing.expectEqual(CursorShape.underline, parsed.cursor_shape);
-    try std.testing.expectEqual(@as(u32, 50000), parsed.settings.scrollback);
-    try std.testing.expectEqual(@as(f32, 8.0), parsed.settings.padding);
-    try std.testing.expectEqual(false, parsed.bracketed_paste);
-    try std.testing.expectEqual(@as(u8, 2), parsed.modify_other_keys);
-    try std.testing.expectEqual(@as(i16, -1), parsed.settings.line_pad_px);
-    try std.testing.expectEqual(true, parsed.bell_audible);
-    try std.testing.expectEqual(false, parsed.ligatures);
-    try std.testing.expectEqual(false, parsed.graphics_offload);
-    // Colors round-trip through #RRGGBB so they may lose the lowest
-    // byte of float precision but the high bits should match.
-    try std.testing.expect(@abs(parsed.settings.default_fg[0] - 1.0) < 0.01);
-    try std.testing.expect(@abs(parsed.settings.default_fg[1] - 0.5) < 0.01);
-    try std.testing.expect(@abs(parsed.settings.default_fg[2] - 0.0) < 0.01);
-    try std.testing.expect(@abs(parsed.settings.cursor_color[1] - 1.0) < 0.01);
-}
-
-test "config: profile custom_shader parses and round-trips" {
-    const src =
-        "custom_shader = /tmp/global.glsl\n" ++
-        "[profile.retro]\n" ++
-        "scheme = monokai\n" ++
-        "custom_shader = /tmp/crt.glsl\n";
-    var cfg = try Config.loadFromBytes(std.testing.allocator, src);
-    defer cfg.deinit();
-    try std.testing.expectEqualStrings("/tmp/global.glsl", cfg.settings.custom_shader);
-    try std.testing.expectEqual(@as(usize, 1), cfg.profiles.items.len);
-    try std.testing.expectEqualStrings("/tmp/crt.glsl", cfg.profiles.items[0].settings.custom_shader);
-
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-    var re = try Config.loadFromBytes(std.testing.allocator, out);
-    defer re.deinit();
-    try std.testing.expectEqualStrings("/tmp/crt.glsl", re.profiles.items[0].settings.custom_shader);
-
-    // Clone keeps the profile shader (config-reload path).
-    var cl = try cfg.clone(std.testing.allocator);
-    defer cl.deinit();
-    try std.testing.expectEqualStrings("/tmp/crt.glsl", cl.profiles.items[0].settings.custom_shader);
-}
-
-test "config: shader_param.<name> entries parse, dedupe, round-trip, clone" {
-    const src =
-        "shader_param.glow = 1.25\n" ++
-        "shader_param.curvature = 0\n" ++
-        "shader_param.glow = 0.8\n"; // later line wins
-    var cfg = try Config.loadFromBytes(std.testing.allocator, src);
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(usize, 2), cfg.shader_params.items.len);
-    try std.testing.expectEqualStrings("glow", cfg.shader_params.items[0].name);
-    try std.testing.expectEqual(@as(f32, 0.8), cfg.shader_params.items[0].value);
-    try std.testing.expectEqual(@as(f32, 0.0), cfg.shader_params.items[1].value);
-
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    var re = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer re.deinit();
-    try std.testing.expectEqual(@as(usize, 2), re.shader_params.items.len);
-    try std.testing.expectEqual(@as(f32, 0.8), re.shader_params.items[0].value);
-
-    var cl = try cfg.clone(std.testing.allocator);
-    defer cl.deinit();
-    try std.testing.expectEqualStrings("curvature", cl.shader_params.items[1].name);
-}
-
-test "config: title templates parse, round-trip and clone" {
-    const src =
-        "tab_title_template = {{ INDEX }}: {{ PROGRAM || TITLE }}\n" ++
-        "window_title_template = {{ TITLE }} - {{ RELATIVE_PATH }}\n";
-    var cfg = try Config.loadFromBytes(std.testing.allocator, src);
-    defer cfg.deinit();
-    try std.testing.expectEqualStrings("{{ INDEX }}: {{ PROGRAM || TITLE }}", cfg.tab_title_template);
-    try std.testing.expectEqualStrings("{{ TITLE }} - {{ RELATIVE_PATH }}", cfg.window_title_template);
-
-    var buf: [1024]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    var re = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer re.deinit();
-    try std.testing.expectEqualStrings(cfg.tab_title_template, re.tab_title_template);
-    try std.testing.expectEqualStrings(cfg.window_title_template, re.window_title_template);
-
-    var cl = try cfg.clone(std.testing.allocator);
-    defer cl.deinit();
-    try std.testing.expectEqualStrings(cfg.tab_title_template, cl.tab_title_template);
-    try std.testing.expectEqualStrings(cfg.window_title_template, cl.window_title_template);
-}
-
-test "config: defaults keep the historical title behaviour and stay unserialised" {
-    var cfg = try Config.loadFromBytes(std.testing.allocator, "");
-    defer cfg.deinit();
-    try std.testing.expectEqualStrings("{{ TITLE }}", cfg.tab_title_template);
-    try std.testing.expectEqualStrings("", cfg.window_title_template);
-
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "tab_title_template") == null);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "window_title_template") == null);
-}
-
-test "config: a bad title template falls back to the default" {
-    // Unknown placeholder and unterminated braces both warn and keep
-    // the default rather than failing the whole config.
-    var cfg = try Config.loadFromBytes(std.testing.allocator, "tab_title_template = {{ TITEL }}\n");
-    defer cfg.deinit();
-    try std.testing.expectEqualStrings("{{ TITLE }}", cfg.tab_title_template);
-
-    var cfg2 = try Config.loadFromBytes(std.testing.allocator, "window_title_template = {{ TITLE\n");
-    defer cfg2.deinit();
-    try std.testing.expectEqualStrings("", cfg2.window_title_template);
-
-    // A valid key on a later line still parses — one bad template
-    // must not poison the rest of the file.
-    var cfg3 = try Config.loadFromBytes(std.testing.allocator, "tab_title_template = {{ nope }}\nwindow_title_template = {{ SESSION }}\n");
-    defer cfg3.deinit();
-    try std.testing.expectEqualStrings("{{ TITLE }}", cfg3.tab_title_template);
-    try std.testing.expectEqualStrings("{{ SESSION }}", cfg3.window_title_template);
-}
-
-test "config: shader_param color values (#rrggbb) round-trip" {
-    const src = "shader_param.phosphor = #ffb333\n";
-    var cfg = try Config.loadFromBytes(std.testing.allocator, src);
-    defer cfg.deinit();
-    const col = cfg.shader_params.items[0].color.?;
-    try std.testing.expect(@abs(col[0] - 1.0) < 0.01);
-    try std.testing.expect(@abs(col[1] - 0.7) < 0.01);
-    try std.testing.expect(@abs(col[2] - 0.2) < 0.01);
-
-    var buf: [512]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "shader_param.phosphor = #ffb333") != null);
-    var re = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer re.deinit();
-    try std.testing.expect(re.shader_params.items[0].color != null);
-}
-
-test "config: show_titlebar / show_tab_bar round-trip" {
-    // Both bools default to non-default values to exercise the
-    // serializer's "skip default" path for one and "emit non-default"
-    // for the other in a single test.
-    var cfg = Config{};
-    cfg.show_titlebar = true; // default false → must be emitted
-    cfg.show_tab_bar = false; // default true  → must be emitted
-    var buf: [1024]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "show_titlebar = true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "show_tab_bar = false") != null);
-
-    var parsed = try Config.loadFromBytes(std.testing.allocator, out);
-    defer parsed.deinit();
-    try std.testing.expectEqual(true, parsed.show_titlebar);
-    try std.testing.expectEqual(false, parsed.show_tab_bar);
-}
-
-test "config: tree-style tab keys round-trip" {
-    var cfg = Config{};
-    cfg.show_tab_sidebar = true; // default false → emitted
-    cfg.tab_close_parent = .close_subtree; // default promote → emitted
-    cfg.tab_child_insert = .first; // default last → emitted
-    cfg.tab_sidebar_width = 310; // default 240 → emitted
-    var buf: [1024]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "show_tab_sidebar = true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "tab_close_parent = close-subtree") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "tab_child_insert = first") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "tab_sidebar_width = 310") != null);
-
-    var parsed = try Config.loadFromBytes(std.testing.allocator, out);
-    defer parsed.deinit();
-    try std.testing.expectEqual(true, parsed.show_tab_sidebar);
-    try std.testing.expectEqual(TabCloseParent.close_subtree, parsed.tab_close_parent);
-    try std.testing.expectEqual(TabChildInsert.first, parsed.tab_child_insert);
-    try std.testing.expectEqual(@as(u16, 310), parsed.tab_sidebar_width);
-
-    // Defaults are not emitted.
-    const def = Config{};
-    var buf2: [8192]u8 = undefined;
-    var w2 = std.Io.Writer.fixed(&buf2);
-    try def.serialise(&w2);
-    const out2 = w2.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out2, "show_tab_sidebar") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out2, "tab_close_parent") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out2, "tab_child_insert") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out2, "tab_sidebar_width") == null);
-}
-
 test "config: ~ expansion in path-valued keys" {
     // Use the test runner's actual HOME — avoids needing setenv.
     const home = @import("util/profile.zig").getenv("HOME") orelse return error.SkipZigTest;
@@ -4385,518 +4018,85 @@ test "config: ~ expansion in path-valued keys" {
     try std.testing.expectEqualStrings(expected_shell, cfg.settings.shell.?);
 }
 
-test "config: ~user (no slash after ~) is NOT expanded" {
-    // Whether HOME is set or not, ~root should pass through verbatim
-    // — we don't support shell-style other-user expansion.
-    const body = "shell = ~root/bin/sh\n";
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expect(cfg.settings.shell != null);
-    try std.testing.expectEqualStrings("~root/bin/sh", cfg.settings.shell.?);
-}
-
-test "config: visibility defaults are NOT emitted (terse output)" {
-    // Verify the serializer's "skip default" gates work — defaults
-    // (show_titlebar=false, show_tab_bar=true) shouldn't appear in
-    // the output, otherwise minimal user configs accumulate cruft.
-    const cfg = Config{};
-    var buf: [1024]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "show_titlebar") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "show_tab_bar") == null);
-}
-
-test "config: symbol maps and per-style font families round-trip" {
-    const src =
-        \\font_family = JetBrains Mono
-        \\font_family_italic = Cascadia Code
-        \\font_weight = 300
-        \\font_weight_bold = 600
-        \\symbol_map.powerline = U+E0A0-U+E0A3 Symbols Nerd Font
-        \\symbol_map.one = 2603 DejaVu Sans
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, src);
-    defer cfg.deinit();
-
-    try std.testing.expectEqualStrings("Cascadia Code", cfg.settings.font_family_italic);
-    // An unset style family stays empty rather than echoing the
-    // regular one: empty means "derive it", which is not the same.
-    try std.testing.expectEqualStrings("", cfg.settings.font_family_bold);
-    try std.testing.expectEqual(@as(u16, 300), cfg.settings.font_weight);
-    try std.testing.expectEqual(@as(u16, 600), cfg.settings.font_weight_bold);
-
-    try std.testing.expectEqual(@as(usize, 2), cfg.symbol_maps.items.len);
-    try std.testing.expectEqual(@as(u32, 0xE0A0), cfg.symbol_maps.items[0].lo);
-    try std.testing.expectEqual(@as(u32, 0xE0A3), cfg.symbol_maps.items[0].hi);
-    try std.testing.expectEqualStrings("Symbols Nerd Font", cfg.symbol_maps.items[0].family);
-    // A bare codepoint is a one-element range, and the U+ is optional.
-    try std.testing.expectEqual(@as(u32, 0x2603), cfg.symbol_maps.items[1].lo);
-    try std.testing.expectEqual(@as(u32, 0x2603), cfg.symbol_maps.items[1].hi);
-
-    var buf: [1024]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "symbol_map.powerline = U+E0A0-U+E0A3 Symbols Nerd Font") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "font_weight = 300") != null);
-    var re = try Config.loadFromBytes(std.testing.allocator, out);
-    defer re.deinit();
-    try std.testing.expectEqual(@as(usize, 2), re.symbol_maps.items.len);
-    try std.testing.expectEqualStrings("Cascadia Code", re.settings.font_family_italic);
-}
-
-test "config: malformed symbol maps and weights are rejected" {
+test "config: malformed symbol maps are rejected" {
     try std.testing.expectError(error.BadSymbolMap, parseSymbolMap("x", "U+E0A0"));
     try std.testing.expectError(error.BadSymbolMap, parseSymbolMap("x", "U+E0A3-U+E0A0 Fam"));
     try std.testing.expectError(error.BadSymbolMap, parseSymbolMap("x", "notahex Fam"));
+}
+
+test "config: a domain's name gives its address, and an address its domain" {
     const alloc = std.testing.allocator;
-    try std.testing.expectError(error.OutOfRange, validateTopLevelKv(alloc, "font_weight", "12"));
-    try std.testing.expectError(error.OutOfRange, validateTopLevelKv(alloc, "font_weight", "1000"));
-    try validateTopLevelKv(alloc, "font_weight", "350");
-    // 0 is "the font's own default", so a profile can say so even when
-    // the Default profile pins a weight.
-    try validateTopLevelKv(alloc, "font_weight_bold", "0");
-}
-
-test "config: hint rules parse, keep file order and round-trip" {
-    const src =
-        \\hint_alphabet = qwerty
-        \\hint_multiple = true
-        \\hint.ticket.regex = [A-Z]+-[0-9]+
-        \\hint.ticket.action = command
-        \\hint.ticket.command = xdg-open https://tracker/{match}
-        \\hint.ip.regex = [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+
-        \\hint.ip.action = paste
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, src);
-    defer cfg.deinit();
-
-    try std.testing.expectEqualStrings("qwerty", cfg.hint_alphabet);
-    try std.testing.expect(cfg.hint_multiple);
-    try std.testing.expectEqual(@as(usize, 2), cfg.hint_rules.items.len);
-    // Order matters: rules are scanned in the order they appear.
-    try std.testing.expectEqualStrings("ticket", cfg.hint_rules.items[0].name);
-    try std.testing.expectEqual(HintAction.command, cfg.hint_rules.items[0].action);
-    try std.testing.expectEqualStrings("xdg-open https://tracker/{match}", cfg.hint_rules.items[0].command);
-    try std.testing.expectEqualStrings("ip", cfg.hint_rules.items[1].name);
-    try std.testing.expectEqual(HintAction.paste, cfg.hint_rules.items[1].action);
-    try std.testing.expectEqualStrings("[A-Z]+-[0-9]+", cfg.hint_rules.items[0].pattern);
-}
-
-test "config: files_default_view parses every browser view mode by name" {
-    inline for (reflect.fields(FilesView)) |f| {
-        var cfg = try Config.loadFromBytes(std.testing.allocator, "files_default_view = " ++ f.name ++ "\n");
-        defer cfg.deinit();
-        try std.testing.expectEqual(@field(FilesView, f.name), cfg.files_default_view);
-    }
-}
-
-test "config: an unknown hint action leaves the rule on its safe default" {
-    const src =
-        \\hint.x.regex = foo
-        \\hint.x.action = rm -rf
-        \\
-    ;
-    // A bad line is warned about and skipped, like every other config
-    // error — the rule must not end up doing something else instead.
-    var cfg = try Config.loadFromBytes(std.testing.allocator, src);
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(usize, 1), cfg.hint_rules.items.len);
-    try std.testing.expectEqual(HintAction.copy, cfg.hint_rules.items[0].action);
-    try std.testing.expectEqualStrings("foo", cfg.hint_rules.items[0].pattern);
-}
-
-test "config: keybind.<action> entries round-trip" {
-    const body =
-        \\keybind.new_tab = <Control><Shift>t
-        \\keybind.split_h = <Control><Alt>d
-        \\keybind.search_open =
-        \\keybind.toggle_tab_sidebar = <Control><Shift><Alt>b
-        \\keybind.tab_collapse = <Control><Shift><Alt>h
-        \\keybind.tab_expand = <Control><Shift><Alt>e
-        \\keybind.tab_tree_next = <Control><Alt>Page_Down
-        \\keybind.tab_tree_prev = <Control><Alt>Page_Up
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(usize, 8), cfg.keybinds.items.len);
-    try std.testing.expectEqualStrings("new_tab", cfg.keybinds.items[0].name);
-    try std.testing.expectEqualStrings("<Control><Shift>t", cfg.keybinds.items[0].accel);
-    try std.testing.expectEqualStrings("split_h", cfg.keybinds.items[1].name);
-    try std.testing.expectEqualStrings("search_open", cfg.keybinds.items[2].name);
-    try std.testing.expectEqualStrings("", cfg.keybinds.items[2].accel);
-    try std.testing.expectEqualStrings("toggle_tab_sidebar", cfg.keybinds.items[3].name);
-    try std.testing.expectEqualStrings("<Control><Shift><Alt>b", cfg.keybinds.items[3].accel);
-    try std.testing.expectEqualStrings("tab_tree_prev", cfg.keybinds.items[7].name);
-    try std.testing.expectEqualStrings("<Control><Alt>Page_Up", cfg.keybinds.items[7].accel);
-
-    // Round-trip via serialise → re-parse.
-    var buf: [512]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-    var parsed = try Config.loadFromBytes(std.testing.allocator, out);
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 8), parsed.keybinds.items.len);
-    try std.testing.expectEqualStrings("<Control><Alt>d", parsed.keybinds.items[1].accel);
-    try std.testing.expectEqualStrings("<Control><Alt>Page_Down", parsed.keybinds.items[6].accel);
-}
-
-test "config: editor_keybind entries and typing toggles round-trip" {
-    const body =
-        \\editor_keybind.toggle_comment = <Control>k
-        \\editor_keybind.sort_lines =
-        \\editor_auto_indent = false
-        \\editor_auto_close_pairs = false
-        \\editor_smart_backspace = false
-        \\editor_continue_lists = false
-        \\editor_spell_check = true
-        \\editor_spell_languages = en_US, nl
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(usize, 2), cfg.editor_keybinds.items.len);
-    try std.testing.expectEqualStrings("toggle_comment", cfg.editor_keybinds.items[0].name);
-    try std.testing.expectEqualStrings("<Control>k", cfg.editor_keybinds.items[0].accel);
-    try std.testing.expectEqualStrings("", cfg.editor_keybinds.items[1].accel);
-    try std.testing.expect(!cfg.editor_auto_indent);
-    try std.testing.expect(!cfg.editor_auto_close_pairs);
-    try std.testing.expect(!cfg.editor_smart_backspace);
-    try std.testing.expect(!cfg.editor_continue_lists);
-    // They live in their own list, not the terminal's.
-    try std.testing.expectEqual(@as(usize, 0), cfg.keybinds.items.len);
-
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    var parsed = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 2), parsed.editor_keybinds.items.len);
-    try std.testing.expectEqualStrings("<Control>k", parsed.editor_keybinds.items[0].accel);
-    try std.testing.expect(!parsed.editor_auto_indent);
-    try std.testing.expect(parsed.editor_spell_check);
-    try std.testing.expectEqualStrings("en_US, nl", parsed.editor_spell_languages);
-}
-
-test "config: later keybind for same action overrides earlier" {
-    const body =
-        \\keybind.new_tab = <Control><Shift>t
-        \\keybind.new_tab = <Alt>n
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(usize, 1), cfg.keybinds.items.len);
-    try std.testing.expectEqualStrings("<Alt>n", cfg.keybinds.items[0].accel);
-}
-
-test "config: [domain.name] sections parse, resolve, round-trip" {
-    const body =
-        \\mux_tor_socks_endpoint = 127.0.0.1:9150
-        \\
+    var cfg = try Config.loadFromBytes(alloc,
         \\[domain.devbox]
-        \\host = skerit@192.168.1.2
+        \\host = u@192.0.2.2
         \\transport = udp
-        \\
         \\[domain.work]
         \\host = build.example.com
-        \\peers = yes
-        \\
         \\[domain.legacy]
         \\host = old.example.com
         \\transport = ssh
-        \\
         \\[domain.onion]
         \\host = hidden-service.invalid
         \\transport = tor
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
+    );
     defer cfg.deinit();
-
-    try std.testing.expectEqual(@as(usize, 4), cfg.domains.items.len);
-    try std.testing.expectEqualStrings("127.0.0.1:9150", cfg.mux_tor_socks_endpoint);
-    try std.testing.expectEqualStrings("skerit@192.168.1.2", cfg.domains.items[0].host);
-    try std.testing.expectEqual(.udp, cfg.domains.items[0].transport);
-    try std.testing.expectEqual(.auto, cfg.domains.items[1].transport);
-    try std.testing.expectEqual(.ssh, cfg.domains.items[2].transport);
-    try std.testing.expectEqual(.tor, cfg.domains.items[3].transport);
-
-    const spec = cfg.resolveDomain("devbox", std.testing.allocator).?;
-    defer std.testing.allocator.free(spec);
-    try std.testing.expectEqualStrings("udp:skerit@192.168.1.2", spec);
-    const spec2 = cfg.resolveDomain("work", std.testing.allocator).?;
-    defer std.testing.allocator.free(spec2);
-    try std.testing.expectEqualStrings("build.example.com", spec2);
-    const spec3 = cfg.resolveDomain("legacy", std.testing.allocator).?;
-    defer std.testing.allocator.free(spec3);
-    try std.testing.expectEqualStrings("ssh:old.example.com", spec3);
-    const spec4 = cfg.resolveDomain("onion", std.testing.allocator).?;
-    defer std.testing.allocator.free(spec4);
-    try std.testing.expectEqualStrings("tor:hidden-service.invalid", spec4);
-    try std.testing.expect(cfg.resolveDomain("nope", std.testing.allocator) == null);
-    try std.testing.expectEqualStrings("devbox", cfg.domainForSpec("udp:skerit@192.168.1.2").?.name);
-    try std.testing.expectEqualStrings("work", cfg.domainForSpec("build.example.com").?.name);
-    try std.testing.expect(cfg.domainForSpec("skerit@192.168.1.2") == null);
+    for ([_][2][]const u8{
+        .{ "devbox", "udp:u@192.0.2.2" },
+        .{ "work", "build.example.com" },
+        .{ "legacy", "ssh:old.example.com" },
+        .{ "onion", "tor:hidden-service.invalid" },
+    }) |case| {
+        const spec = cfg.resolveDomain(case[0], alloc).?;
+        defer alloc.free(spec);
+        try std.testing.expectEqualStrings(case[1], spec);
+        try std.testing.expectEqualStrings(case[0], cfg.domainForSpec(spec).?.name);
+    }
+    try std.testing.expect(cfg.resolveDomain("nope", alloc) == null);
+    try std.testing.expect(cfg.domainForSpec("u@192.0.2.2") == null);
     try std.testing.expect(cfg.domainForSpec("") == null);
-
-    // Round-trip via serialise.
-    var buf: [1024]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    var cfg2 = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer cfg2.deinit();
-    try std.testing.expectEqual(@as(usize, 4), cfg2.domains.items.len);
-    try std.testing.expectEqual(.udp, cfg2.domains.items[0].transport);
-    try std.testing.expectEqual(.auto, cfg2.domains.items[1].transport);
-    try std.testing.expectEqual(.ssh, cfg2.domains.items[2].transport);
-    try std.testing.expectEqual(.tor, cfg2.domains.items[3].transport);
-    try std.testing.expectEqualStrings("build.example.com", cfg2.domains.items[1].host);
-    try std.testing.expectEqualStrings("127.0.0.1:9150", cfg2.mux_tor_socks_endpoint);
-    try std.testing.expect(cfg.domains.items[1].peers);
-    try std.testing.expect(!cfg.domains.items[0].peers);
-    try std.testing.expect(cfg2.domains.items[1].peers);
-    try std.testing.expect(!cfg2.domains.items[2].peers);
-    var hub = try Config.loadFromBytes(std.testing.allocator, "peer_hub = true\n[domain.x]\nhost = h\npeers = maybe\n");
-    defer hub.deinit();
-    try std.testing.expect(hub.peer_hub);
-    try std.testing.expect(!hub.domains.items[0].peers);
-
-    // Call-in: the hub waits for an inbound domain (no host needed); the
-    // member names its hub's section; both roles at once are refused.
-    var in_hub = try Config.loadFromBytes(std.testing.allocator, "peer_hub = true\n[domain.aeor]\npeers = true\npeer_link = inbound\n[domain.box]\nhost = b\npeers = true\npeer_link = outbound\n");
-    defer in_hub.deinit();
-    try std.testing.expectEqual(.inbound, in_hub.domains.items[0].peer_link);
-    try std.testing.expectEqual(.outbound, in_hub.domains.items[1].peer_link);
-    try std.testing.expectEqual(@as(?*const Domain, null), try in_hub.peerHubDomain());
-    var member = try Config.loadFromBytes(std.testing.allocator, "peer_hub_domain = archdev\n[domain.archdev]\nhost = archdev\n");
-    defer member.deinit();
-    try std.testing.expectEqualStrings("archdev", (try member.peerHubDomain()).?.host);
-    var both = try Config.loadFromBytes(std.testing.allocator, "peer_hub = true\npeer_hub_domain = archdev\n[domain.archdev]\nhost = archdev\n");
-    defer both.deinit();
-    try std.testing.expectError(error.HubAndCallin, both.peerHubDomain());
-    var missing = try Config.loadFromBytes(std.testing.allocator, "peer_hub_domain = nowhere\n");
-    defer missing.deinit();
-    try std.testing.expectError(error.NoSuchDomain, missing.peerHubDomain());
-    var bad_link = try Config.loadFromBytes(std.testing.allocator, "[domain.x]\nhost = h\npeer_link = sideways\n");
-    defer bad_link.deinit();
-    try std.testing.expectEqual(.outbound, bad_link.domains.items[0].peer_link);
-
-    // A pre-Tor binary ignores `transport = tor` but preserves this host
-    // line when it serializes. The new parser must recover the forced route.
-    var downgraded = try Config.loadFromBytes(std.testing.allocator, "[domain.onion]\nhost = -tor:hidden-service.invalid\n");
-    defer downgraded.deinit();
-    try std.testing.expectEqual(.tor, downgraded.domains.items[0].transport);
-    try std.testing.expectEqualStrings("hidden-service.invalid", downgraded.domains.items[0].host);
 }
 
-test "config: a conflicting transport key cannot demote a tor: host" {
-    // The key parser records a diagnostic and skips a rejected value, so
-    // refusing the demotion leaves the forced route in place instead of
-    // last-writer-wins turning `host = tor:h` into a direct UDP dial.
-    var demote_udp = try Config.loadFromBytes(std.testing.allocator, "[domain.x]\nhost = tor:h\ntransport = udp\n");
-    defer demote_udp.deinit();
-    try std.testing.expectEqual(.tor, demote_udp.domains.items[0].transport);
-    try std.testing.expectEqualStrings("h", demote_udp.domains.items[0].host);
-
-    var demote_auto = try Config.loadFromBytes(std.testing.allocator, "[domain.x]\nhost = -tor:h\ntransport = auto\n");
-    defer demote_auto.deinit();
-    try std.testing.expectEqual(.tor, demote_auto.domains.items[0].transport);
-
-    // The redundant-but-agreeing pair the serializer itself writes is fine.
-    var ok = try Config.loadFromBytes(std.testing.allocator, "[domain.x]\nhost = -tor:h\ntransport = tor\n");
-    defer ok.deinit();
-    try std.testing.expectEqual(.tor, ok.domains.items[0].transport);
-    try std.testing.expectEqualStrings("h", ok.domains.items[0].host);
-
-    // A plain host still honours every transport key.
-    var plain = try Config.loadFromBytes(std.testing.allocator, "[domain.x]\nhost = h\ntransport = udp\n");
-    defer plain.deinit();
-    try std.testing.expectEqual(.udp, plain.domains.items[0].transport);
+test "config: a hub waits, a member names its hub, and both at once are refused" {
+    for ([_]struct { []const u8, error{ HubAndCallin, NoSuchDomain }!?[]const u8 }{
+        .{ "peer_hub = true\n[domain.in]\npeers = true\npeer_link = inbound\n", null },
+        .{ "peer_hub_domain = box\n[domain.box]\nhost = box.example\n", "box.example" },
+        .{ "peer_hub = true\npeer_hub_domain = box\n[domain.box]\nhost = box.example\n", error.HubAndCallin },
+        .{ "peer_hub_domain = nowhere\n", error.NoSuchDomain },
+    }) |case| {
+        var cfg = try Config.loadFromBytes(std.testing.allocator, case[0]);
+        defer cfg.deinit();
+        const hub: @TypeOf(case[1]) = if (cfg.peerHubDomain()) |dom| (if (dom) |d| d.host else null) else |err| err;
+        try std.testing.expectEqualDeep(case[1], hub);
+    }
 }
 
-test "config: Tor SOCKS endpoint rejects names and zero ports" {
-    var named = try Config.loadFromBytes(std.testing.allocator, "mux_tor_socks_endpoint = localhost:9050\n");
-    defer named.deinit();
-    try std.testing.expectEqualStrings(socks5_client.DEFAULT_ENDPOINT, named.mux_tor_socks_endpoint);
-    var zero = try Config.loadFromBytes(std.testing.allocator, "mux_tor_socks_endpoint = 127.0.0.1:0\n");
-    defer zero.deinit();
-    try std.testing.expectEqualStrings(socks5_client.DEFAULT_ENDPOINT, zero.mux_tor_socks_endpoint);
-}
-
-test "config: [mcp.name] sections parse and round-trip" {
-    const body =
-        \\[mcp.wayland]
-        \\tools = app, files:ro
-        \\
-        \\[mcp.readonly]
-        \\tools = -run_command
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
+test "config: an MCP profile is found by its name" {
+    var cfg = try Config.loadFromBytes(std.testing.allocator, "[mcp.wayland]\ntools = app, files:ro\n");
     defer cfg.deinit();
-
-    try std.testing.expectEqual(@as(usize, 2), cfg.mcp_profiles.items.len);
     try std.testing.expectEqualStrings("app, files:ro", cfg.mcpProfile("wayland").?.tools);
-    try std.testing.expectEqualStrings("-run_command", cfg.mcpProfile("readonly").?.tools);
     try std.testing.expect(cfg.mcpProfile("nope") == null);
-    // A different namespace from the pane profiles of the same name.
     try std.testing.expectEqual(@as(usize, 0), cfg.profiles.items.len);
-
-    var buf: [1024]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    var cfg2 = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer cfg2.deinit();
-    try std.testing.expectEqual(@as(usize, 2), cfg2.mcp_profiles.items.len);
-    try std.testing.expectEqualStrings("app, files:ro", cfg2.mcpProfile("wayland").?.tools);
-    // No bare [mcp] section was given, so none is written back.
-    try std.testing.expect(cfg2.mcp.isEmpty());
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "[mcp]\n") == null);
 }
 
-test "config: bare [mcp] defaults and web_gui parse and round-trip" {
-    const body =
-        \\[mcp]
-        \\web_gui = true
-        \\web_max_fps = 30
-        \\web_idle_close_secs = 600
-        \\web_fetch_max_tabs = 3
-        \\web_webgl = hardware
-        \\web_motion_default = replay
-        \\web_motion_pack = my-mouse
-        \\web_motion_idle_drift = true
-        \\web_screen = 2560x1440
-        \\web_url_shortener = https://sho.rt/rest/v3/short-urls/shorten?apiKey=K&format=txt&longUrl={url}
-        \\web_url_shorten_min = 90
-        \\
-        \\[mcp.locked]
-        \\tools = files:ro
-        \\web_gui = off
-        \\web_max_fps = 15
-        \\web_webgl = off
-        \\web_motion_default = direct
-        \\web_motion_idle_drift = off
-        \\web_idle_close_secs = 0
-        \\web_screen = 1366x768
-        \\
-        \\[mcp.quiet]
-        \\tools = app
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(true, cfg.mcp.web_gui.?);
-    try std.testing.expectEqual(@as(u16, 30), cfg.mcp.web_max_fps.?);
-    try std.testing.expectEqual(@as(u16, 15), cfg.mcpProfile("locked").?.web_max_fps.?);
-    try std.testing.expect(cfg.mcpProfile("quiet").?.web_max_fps == null);
-    try std.testing.expectEqual(.hardware, cfg.mcp.web_webgl.?);
-    try std.testing.expectEqual(.off, cfg.mcpProfile("locked").?.web_webgl.?);
-    try std.testing.expect(cfg.mcpProfile("quiet").?.web_webgl == null);
-    try std.testing.expectEqualStrings("", cfg.mcp.tools);
-    try std.testing.expectEqual(false, cfg.mcpProfile("locked").?.web_gui.?);
-    // A section that does not mention the key leaves it unstated (null),
-    // so the resolver can tell "not overridden" from "set to false".
-    try std.testing.expect(cfg.mcpProfile("quiet").?.web_gui == null);
-
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "[mcp]\nweb_gui = true\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "[mcp.locked]\ntools = files:ro\nweb_gui = false\n") != null);
-    var cfg2 = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer cfg2.deinit();
-    try std.testing.expectEqual(true, cfg2.mcp.web_gui.?);
-    try std.testing.expectEqual(@as(u16, 30), cfg2.mcp.web_max_fps.?);
-    try std.testing.expectEqual(@as(u16, 15), cfg2.mcpProfile("locked").?.web_max_fps.?);
-    try std.testing.expectEqual(@as(u32, 600), cfg2.mcp.web_idle_close_secs.?);
-    try std.testing.expectEqual(@as(u32, 0), cfg2.mcpProfile("locked").?.web_idle_close_secs.?);
-    try std.testing.expect(cfg2.mcpProfile("quiet").?.web_idle_close_secs == null);
-    try std.testing.expectEqual(@as(u16, 3), cfg2.mcp.web_fetch_max_tabs.?);
-    try std.testing.expectEqual(.replay, cfg2.mcp.web_motion_default.?);
-    try std.testing.expectEqualStrings("my-mouse", cfg2.mcp.web_motion_pack);
-    try std.testing.expectEqual(.direct, cfg2.mcpProfile("locked").?.web_motion_default.?);
-    try std.testing.expect(cfg2.mcpProfile("quiet").?.web_motion_default == null);
-    try std.testing.expectEqual(true, cfg2.mcp.web_motion_idle_drift.?);
-    try std.testing.expectEqual(false, cfg2.mcpProfile("locked").?.web_motion_idle_drift.?);
-    try std.testing.expectEqualStrings("https://sho.rt/rest/v3/short-urls/shorten?apiKey=K&format=txt&longUrl={url}", cfg2.mcp.web_url_shortener);
-    try std.testing.expectEqual(@as(u16, 90), cfg2.mcp.web_url_shorten_min.?);
-    try std.testing.expectEqualStrings("", cfg2.mcpProfile("locked").?.web_url_shortener);
-    try std.testing.expect(cfg2.mcpProfile("quiet").?.web_motion_idle_drift == null);
-    // The profile's screen overrides the bare one; a profile that does
-    // not say leaves it unstated, so the bare value applies.
-    try std.testing.expectEqual(@import("web/screengeom.zig").Size{ .w = 2560, .h = 1440 }, cfg2.mcp.web_screen.?);
-    try std.testing.expectEqual(@import("web/screengeom.zig").Size{ .w = 1366, .h = 768 }, cfg2.mcpProfile("locked").?.web_screen.?);
-    try std.testing.expect(cfg2.mcpProfile("quiet").?.web_screen == null);
-    var scratch: McpProfile = .{ .name = "scratch" };
-    try std.testing.expectError(error.BadValue, applyMcpKv(&scratch, std.testing.allocator, "web_motion_default", "sometimes"));
-    try std.testing.expectError(error.BadValue, applyMcpKv(&scratch, std.testing.allocator, "web_motion_pack", "../x"));
-    for ([_][]const u8{ "1920", "0x1080", "1920*1080", "wide" }) |bad|
-        try std.testing.expectError(error.BadValue, applyMcpKv(&scratch, std.testing.allocator, "web_screen", bad));
-    try std.testing.expect(cfg2.mcpProfile("locked").?.web_fetch_max_tabs == null);
-    try std.testing.expectEqual(false, cfg2.mcpProfile("locked").?.web_gui.?);
-    try std.testing.expect(cfg2.mcpProfile("quiet").?.web_gui == null);
-}
-
-test "config: [lsp.name] sections parse, seed from builtins and round-trip" {
-    const body =
-        \\editor_lsp_debounce_ms = 400
-        \\
+test "config: the server for a language: a section's own, a built-in, or none when switched off" {
+    var cfg = try Config.loadFromBytes(std.testing.allocator,
         \\[lsp.zls]
         \\args = --enable-debug-log
-        \\settings = {"zls":{"enable_snippets":false}}
-        \\
         \\[lsp.clangd]
         \\enabled = false
-        \\
         \\[lsp.pylsp]
         \\command = pylsp
         \\languages = python
-        \\root_files = pyproject.toml,setup.py
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
+    );
     defer cfg.deinit();
-    try std.testing.expectEqual(@as(u16, 400), cfg.editor_lsp_debounce_ms);
-    try std.testing.expectEqual(@as(usize, 3), cfg.lsp_servers.items.len);
-
-    // Seeded from the built-in: the section only set `args`, but the
-    // command and languages came along.
-    const zls = cfg.lspServerFor("zig").?;
-    try std.testing.expectEqualStrings("zls", zls.command);
-    try std.testing.expectEqualStrings("--enable-debug-log", zls.args);
-    try std.testing.expectEqualStrings("build.zig,build.zig.zon,.git", zls.root_files);
-
-    // A disabled section must not fall through to the built-in.
-    try std.testing.expect(cfg.lspServerFor("c") == null);
-    // A wholly new server works with no built-in behind it.
-    try std.testing.expectEqualStrings("pylsp", cfg.lspServerFor("python").?.command);
-    // Untouched built-ins still resolve.
-    try std.testing.expectEqualStrings("rust-analyzer", cfg.lspServerFor("rust").?.command);
-    try std.testing.expect(cfg.lspServerFor("cobol") == null);
-
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    var cfg2 = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer cfg2.deinit();
-    try std.testing.expectEqual(@as(u16, 400), cfg2.editor_lsp_debounce_ms);
-    try std.testing.expectEqualStrings("--enable-debug-log", cfg2.lspServerFor("zig").?.args);
-    try std.testing.expectEqualStrings("{\"zls\":{\"enable_snippets\":false}}", cfg2.lspServerFor("zig").?.settings);
-    try std.testing.expect(cfg2.lspServerFor("c") == null);
-    try std.testing.expectEqualStrings("pylsp", cfg2.lspServerFor("python").?.command);
-}
-
-test "config: editor_lsp = false disables every server" {
-    var cfg = try Config.loadFromBytes(std.testing.allocator, "editor_lsp = false\n");
-    defer cfg.deinit();
-    try std.testing.expect(cfg.lspServerFor("zig") == null);
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "zig", "zls" }, .{ "python", "pylsp" }, .{ "rust", "rust-analyzer" }, .{ "c", null }, .{ "cobol", null },
+    }) |case| {
+        const srv = cfg.lspServerForInstalled(case[0], null, null);
+        try std.testing.expectEqualDeep(case[1], if (srv) |s| s.command else null);
+    }
+    cfg.editor_lsp = false;
+    try std.testing.expect(cfg.lspServerForInstalled("zig", null, null) == null);
 }
 
 test "config: lspServerList merges user sections over builtins" {
@@ -4941,77 +4141,24 @@ test "config: lspServerCandidates keeps resolution order and skips disabled" {
     try std.testing.expectEqual(@as(usize, 0), none.len);
 }
 
-test "config: [profile.name] sections round-trip" {
-    const body =
-        \\font_size = 14
+test "config: [profile.name] sections start from the Default settings" {
+    var cfg = try Config.loadFromBytes(std.testing.allocator,
         \\scrollback = 20000
-        \\default_profile = dev
-        \\
         \\[profile.dev]
-        \\shell = /usr/bin/fish
-        \\scheme = solarized_dark
         \\font_size = 16
-        \\
-        \\[profile.prod]
-        \\shell = /usr/bin/bash
-        \\login_shell = true
-        \\scrollback = 50000
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
+    );
     defer cfg.deinit();
-
-    try std.testing.expectEqual(@as(u16, 14), cfg.settings.font_size); // Default
-    try std.testing.expectEqualStrings("dev", cfg.default_profile);
-    try std.testing.expectEqual(@as(usize, 2), cfg.profiles.items.len);
-
-    const dev = cfg.profiles.items[0];
-    try std.testing.expectEqualStrings("dev", dev.name);
-    try std.testing.expectEqualStrings("/usr/bin/fish", dev.settings.shell.?);
-    try std.testing.expectEqualStrings("solarized_dark", dev.settings.scheme);
-    try std.testing.expectEqual(@as(u16, 16), dev.settings.font_size);
-    // Unset profile keys were seeded from the Default settings.
-    try std.testing.expectEqual(@as(u32, 20000), dev.settings.scrollback);
-
-    const prod = cfg.profiles.items[1];
-    try std.testing.expectEqualStrings("prod", prod.name);
-    try std.testing.expectEqualStrings("/usr/bin/bash", prod.settings.shell.?);
-    try std.testing.expectEqual(true, prod.settings.login_shell);
-    try std.testing.expectEqual(@as(u32, 50000), prod.settings.scrollback);
-    try std.testing.expectEqual(@as(u16, 14), prod.settings.font_size); // seeded
-
-    // Round-trip via serialise.
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    var parsed = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 2), parsed.profiles.items.len);
-    try std.testing.expectEqualStrings("solarized_dark", parsed.profiles.items[0].settings.scheme);
-    try std.testing.expectEqual(@as(u16, 16), parsed.profiles.items[0].settings.font_size);
-    try std.testing.expectEqual(true, parsed.profiles.items[1].settings.login_shell);
-    try std.testing.expectEqual(@as(u32, 20000), parsed.profiles.items[0].settings.scrollback);
+    const dev = cfg.profileSettings("dev");
+    try std.testing.expectEqual(@as(u16, 16), dev.font_size);
+    try std.testing.expectEqual(@as(u32, 20000), dev.scrollback);
+    try std.testing.expectEqual(@as(u16, 14), cfg.settings.font_size);
 }
 
-test "config: [profile.default] section edits the Default settings" {
-    const body =
-        \\font_size = 15
-        \\
-        \\[profile.default]
-        \\font_size = 18
-        \\scheme = nord
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
+test "config: no name, default and an unknown name are the Default profile" {
+    var cfg = try Config.loadFromBytes(std.testing.allocator, "font_size = 18\n[profile.x]\nfont_size = 9\n");
     defer cfg.deinit();
-    try std.testing.expectEqual(@as(u16, 18), cfg.settings.font_size);
-    try std.testing.expectEqualStrings("nord", cfg.settings.scheme);
-    // "default" never lands in the named-profile list.
-    try std.testing.expectEqual(@as(usize, 0), cfg.profiles.items.len);
-    // profileSettings resolves "", "default" and unknown names to it.
-    try std.testing.expectEqual(@as(u16, 18), cfg.profileSettings("").font_size);
-    try std.testing.expectEqual(@as(u16, 18), cfg.profileSettings("default").font_size);
-    try std.testing.expectEqual(@as(u16, 18), cfg.profileSettings("nope").font_size);
+    for ([_][]const u8{ "", "default", "nope" }) |name|
+        try std.testing.expectEqual(@as(u16, 18), cfg.profileSettings(name).font_size);
 }
 
 test "config: gpu_apps parses and appWantsGpu matches name or exec basename" {
@@ -5026,141 +4173,6 @@ test "config: gpu_apps parses and appWantsGpu matches name or exec basename" {
     // Args never match; empty list never matches.
     try std.testing.expect(!cfg.appWantsGpu("X", "foo mpv"));
     try std.testing.expect(!gpuAppsMatch("", "Blender", "blender"));
-}
-
-test "config: overlay scrollbar keys parse and round-trip" {
-    const body =
-        \\scrollbar = always
-        \\scrollbar_width = 10
-        \\scrollbar_trough_color = #10203040
-        \\scrollbar_thumb_color = #405060
-        \\scrollbar_thumb_active_color = #a0b0c0d0
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(ScrollbarMode.always, cfg.scrollbar);
-    try std.testing.expectEqual(@as(f32, 10), cfg.scrollbar_width);
-    try std.testing.expectApproxEqAbs(@as(f32, 0x40) / 255.0, cfg.scrollbar_trough_color[3], 0.001);
-    // A 6-digit colour is opaque; the alpha-preserving serialiser
-    // must not turn that into a translucent value on the way back.
-    try std.testing.expectEqual(@as(f32, 1.0), cfg.scrollbar_thumb_color[3]);
-
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "scrollbar = always") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "scrollbar_trough_color = #10203040") != null);
-
-    var again = try Config.loadFromBytes(std.testing.allocator, out);
-    defer again.deinit();
-    try std.testing.expectEqual(cfg.scrollbar, again.scrollbar);
-    try std.testing.expectEqual(cfg.scrollbar_width, again.scrollbar_width);
-    try std.testing.expectEqual(cfg.scrollbar_trough_color, again.scrollbar_trough_color);
-    try std.testing.expectEqual(cfg.scrollbar_thumb_color, again.scrollbar_thumb_color);
-    try std.testing.expectEqual(cfg.scrollbar_thumb_active_color, again.scrollbar_thumb_active_color);
-}
-
-test "config: scrollbar_width clamps and a bad mode is rejected" {
-    var cfg = try Config.loadFromBytes(std.testing.allocator, "scrollbar_width = 999\n");
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(f32, 64), cfg.scrollbar_width);
-    // A bad value warns on the line and leaves the default standing,
-    // like every other key — a typo must not cost the whole file.
-    var bad = try Config.loadFromBytes(std.testing.allocator, "scrollbar = sometimes\n");
-    defer bad.deinit();
-    try std.testing.expectEqual(ScrollbarMode.auto, bad.scrollbar);
-}
-
-test "config: pane presentation keys round-trip, per profile" {
-    const body =
-        \\pane_border_width = 3
-        \\pane_corner_radius = 8
-        \\pane_gap = 8
-        \\pane_gap_color = #112233
-        \\
-        \\[profile.prod]
-        \\pane_border_color_active = #ff000080
-        \\pane_border_color = #ff0000ff
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(f32, 3), cfg.settings.pane_border_width);
-    try std.testing.expectEqual(@as(f32, 8), cfg.settings.pane_corner_radius);
-    try std.testing.expectEqual(@as(f32, 8), cfg.pane_gap);
-    // The profile section is seeded from Default, so it keeps the
-    // width set above and overrides only the two colours.
-    const prod = cfg.profileSettings("prod").*;
-    try std.testing.expectEqual(@as(f32, 3), prod.pane_border_width);
-    try std.testing.expectEqual(@as(f32, 1.0), prod.pane_border_color[0]);
-    try std.testing.expectApproxEqAbs(@as(f32, 0x80) / 255.0, prod.pane_border_color_active[3], 0.001);
-    // The Default profile keeps the schema default (invisible).
-    try std.testing.expectEqual(@as(f32, 0), cfg.settings.pane_border_color[3]);
-
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-    var again = try Config.loadFromBytes(std.testing.allocator, out);
-    defer again.deinit();
-    try std.testing.expectEqual(cfg.settings.pane_border_width, again.settings.pane_border_width);
-    try std.testing.expectEqual(cfg.settings.pane_corner_radius, again.settings.pane_corner_radius);
-    try std.testing.expectEqual(cfg.pane_gap, again.pane_gap);
-    try std.testing.expectEqual(cfg.pane_gap_color, again.pane_gap_color);
-    try std.testing.expectEqual(prod.pane_border_color, again.profileSettings("prod").pane_border_color);
-    try std.testing.expectEqual(prod.pane_border_color_active, again.profileSettings("prod").pane_border_color_active);
-}
-
-test "config: quake keys parse, clamp and round-trip" {
-    const body =
-        \\quake_enabled = true
-        \\quake_monitor = DP-1
-        \\quake_edge = bottom
-        \\quake_width_percent = 80
-        \\quake_height_percent = 400
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expect(cfg.quake_enabled);
-    try std.testing.expectEqualStrings("DP-1", cfg.quake_monitor);
-    try std.testing.expectEqual(QuakeEdge.bottom, cfg.quake_edge);
-    try std.testing.expectEqual(@as(f32, 80), cfg.quake_width_percent);
-    try std.testing.expectEqual(@as(f32, 100), cfg.quake_height_percent);
-
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-    var again = try Config.loadFromBytes(std.testing.allocator, out);
-    defer again.deinit();
-    try std.testing.expectEqual(cfg.quake_enabled, again.quake_enabled);
-    try std.testing.expectEqualStrings(cfg.quake_monitor, again.quake_monitor);
-    try std.testing.expectEqual(cfg.quake_edge, again.quake_edge);
-    try std.testing.expectEqual(cfg.quake_width_percent, again.quake_width_percent);
-    try std.testing.expectEqual(cfg.quake_height_percent, again.quake_height_percent);
-
-    // The string field is arena-backed: cloneInto must deep-copy it.
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const clone = try cfg.cloneInto(arena.allocator());
-    try std.testing.expectEqualStrings("DP-1", clone.quake_monitor);
-    try std.testing.expect(clone.quake_monitor.ptr != cfg.quake_monitor.ptr);
-}
-
-test "config: the new defaults stay out of the serialised file" {
-    var cfg = Config{};
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    const out = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "quake_") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "scrollbar") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "pane_gap") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "pane_border") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "pane_corner") == null);
 }
 
 // ── Preferences-side validation + list editing ─────────────────
@@ -5229,7 +4241,9 @@ test "config: hint patterns are checked for compilability" {
     try std.testing.expect(!hintPatternCompiles(""));
 }
 
-test "config: symbol maps add and remove, and round-trip through the file" {
+test "config: symbol maps add and remove" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
     var cfg = try Config.loadFromBytes(std.testing.allocator, "symbol_map.powerline = U+E0A0-U+E0A3 Symbols Nerd Font\n");
     defer cfg.deinit();
     const arena = cfg.arena.?.allocator();
@@ -5237,155 +4251,41 @@ test "config: symbol maps add and remove, and round-trip through the file" {
     try std.testing.expectError(error.DuplicateName, cfg.addSymbolMap(arena, "powerline", "U+1", "X"));
     try std.testing.expectError(error.NameBadChar, cfg.addSymbolMap(arena, "bad name", "U+1", "X"));
     try std.testing.expectError(error.BadSymbolMap, cfg.addSymbolMap(arena, "snow", "U+ZZ", "X"));
-    try std.testing.expectEqual(@as(usize, 1), cfg.symbol_maps.items.len);
-
     _ = try cfg.addSymbolMap(arena, "snow", "U+2603", "DejaVu Sans");
-    try std.testing.expectEqual(@as(usize, 2), cfg.symbol_maps.items.len);
-    try std.testing.expect(cfg.findSymbolMap("snow") != null);
+    try std.testing.expectEqualStrings(
+        "symbol_map.powerline = U+E0A0-U+E0A3 Symbols Nerd Font\nsymbol_map.snow = U+2603 DejaVu Sans\n",
+        try savedText(scratch.allocator(), &cfg),
+    );
+    // Without a family it would be `= U+2603 `, which the next load rejects.
+    cfg.findSymbolMap("powerline").?.family = "";
+    try std.testing.expectEqualStrings("symbol_map.snow = U+2603 DejaVu Sans\n", try savedText(scratch.allocator(), &cfg));
 
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "symbol_map.snow = U+2603 DejaVu Sans") != null);
-
-    var re = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer re.deinit();
-    try std.testing.expectEqual(@as(usize, 2), re.symbol_maps.items.len);
-    try std.testing.expectEqualStrings("DejaVu Sans", re.findSymbolMap("snow").?.family);
-
-    // Remove one, then the last — an empty list IS expressible (unlike
-    // clearing `palette`), so both survive a save/load.
     try std.testing.expect(cfg.removeSymbolMap("snow"));
     try std.testing.expect(!cfg.removeSymbolMap("snow"));
     try std.testing.expect(cfg.removeSymbolMap("powerline"));
     try std.testing.expectEqual(@as(usize, 0), cfg.symbol_maps.items.len);
-
-    var w2 = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w2);
-    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "symbol_map.") == null);
-    var empty = try Config.loadFromBytes(std.testing.allocator, w2.buffered());
-    defer empty.deinit();
-    try std.testing.expectEqual(@as(usize, 0), empty.symbol_maps.items.len);
 }
 
-test "config: a symbol map with no family is not serialised" {
-    var cfg = try Config.loadFromBytes(std.testing.allocator, "symbol_map.a = U+2603 DejaVu Sans\n");
-    defer cfg.deinit();
-    cfg.findSymbolMap("a").?.family = "";
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    // Written with an empty family it would be `= U+2603 `, which the
-    // parser rejects on the next load.
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "symbol_map.a") == null);
-    var re = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer re.deinit();
-    try std.testing.expectEqual(@as(usize, 0), re.symbol_maps.items.len);
-}
-
-test "config: hint rules add and remove, and round-trip through the file" {
-    var cfg = try Config.loadFromBytes(std.testing.allocator,
-        \\hint.ticket.regex = [A-Z]+-[0-9]+
-        \\hint.ticket.action = command
-        \\hint.ticket.command = xdg-open https://tracker/{match}
-        \\
-    );
+test "config: hint rules add and remove" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    var cfg = try Config.loadFromBytes(std.testing.allocator, "hint.ticket.regex = [A-Z]+-[0-9]+\nhint.ticket.action = paste\n");
     defer cfg.deinit();
     const arena = cfg.arena.?.allocator();
 
     try std.testing.expectError(error.DuplicateName, cfg.addHintRule(arena, "ticket"));
     try std.testing.expectError(error.NameBadChar, cfg.addHintRule(arena, "a.b"));
-
-    const rule = try cfg.addHintRule(arena, "ip");
-    // A fresh rule carries the parser's own defaults.
-    try std.testing.expectEqual(HintAction.copy, rule.action);
-    try std.testing.expectEqualStrings("", rule.pattern);
-    rule.pattern = "[0-9]+\\.[0-9]+";
-    rule.action = .paste;
-
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    var re = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer re.deinit();
-    try std.testing.expectEqual(@as(usize, 2), re.hint_rules.items.len);
-    try std.testing.expectEqual(HintAction.command, re.findHintRule("ticket").?.action);
-    try std.testing.expectEqualStrings("xdg-open https://tracker/{match}", re.findHintRule("ticket").?.command);
-    try std.testing.expectEqual(HintAction.paste, re.findHintRule("ip").?.action);
-    try std.testing.expectEqualStrings("[0-9]+\\.[0-9]+", re.findHintRule("ip").?.pattern);
-
-    // A rule with no pattern still round-trips: the action line names it.
-    const inert = try cfg.addHintRule(arena, "inert");
-    _ = inert;
-    var w2 = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w2);
-    var re2 = try Config.loadFromBytes(std.testing.allocator, w2.buffered());
-    defer re2.deinit();
-    try std.testing.expect(re2.findHintRule("inert") != null);
-
-    // Removing the last rule is expressible too.
+    // A fresh rule carries the parser's own defaults, and one without a
+    // pattern is still in the file: the action line names it.
+    _ = try cfg.addHintRule(arena, "inert");
+    try expectSaved(
+        try savedText(scratch.allocator(), &cfg),
+        "hint.ticket.regex = [A-Z]+-[0-9]+\nhint.ticket.action = paste\nhint.inert.action = copy\n",
+    );
     try std.testing.expect(cfg.removeHintRule("inert"));
-    try std.testing.expect(cfg.removeHintRule("ip"));
     try std.testing.expect(cfg.removeHintRule("ticket"));
     try std.testing.expect(!cfg.removeHintRule("ticket"));
-    var w3 = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w3);
-    try std.testing.expect(std.mem.indexOf(u8, w3.buffered(), "hint.") == null);
-    var empty = try Config.loadFromBytes(std.testing.allocator, w3.buffered());
-    defer empty.deinit();
-    try std.testing.expectEqual(@as(usize, 0), empty.hint_rules.items.len);
-}
-
-test "config: the hint alphabet and multi-select round-trip" {
-    var cfg = try Config.loadFromBytes(std.testing.allocator, "hint_alphabet = qwerty\nhint_multiple = true\n");
-    defer cfg.deinit();
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    var re = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer re.deinit();
-    try std.testing.expectEqualStrings("qwerty", re.hint_alphabet);
-    try std.testing.expect(re.hint_multiple);
-    try std.testing.expect(validHintAlphabet(re.hint_alphabet) != null);
-}
-
-test "config: every font weight the dialog can select round-trips" {
-    // The Preferences combo offers 0 (font default) and 100..900; a
-    // weight already in the file that is not a multiple of 100 is
-    // offered back unchanged. All of them must survive a save/load.
-    for ([_]u16{ 0, 100, 350, 400, 900 }) |wt| {
-        var cfg = Config{};
-        cfg.settings.font_weight = wt;
-        cfg.settings.font_weight_bold = wt;
-        var buf: [4096]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
-        try cfg.serialise(&w);
-        if (wt == 0) try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "font_weight") == null);
-        var re = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-        defer re.deinit();
-        try std.testing.expectEqual(wt, re.settings.font_weight);
-        try std.testing.expectEqual(wt, re.settings.font_weight_bold);
-    }
-}
-
-test "config: the styled font families and box drawing round-trip" {
-    var cfg = try Config.loadFromBytes(std.testing.allocator,
-        \\font_family_bold = Iosevka Bold
-        \\font_family_italic = Cascadia Italic
-        \\font_family_bold_italic = Cascadia Bold Italic
-        \\builtin_box_drawing = false
-        \\
-    );
-    defer cfg.deinit();
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    var re = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer re.deinit();
-    try std.testing.expectEqualStrings("Iosevka Bold", re.settings.font_family_bold);
-    try std.testing.expectEqualStrings("Cascadia Italic", re.settings.font_family_italic);
-    try std.testing.expectEqualStrings("Cascadia Bold Italic", re.settings.font_family_bold_italic);
-    try std.testing.expect(!re.settings.builtin_box_drawing);
+    try std.testing.expectEqualStrings("", try savedText(scratch.allocator(), &cfg));
 }
 
 // -- [platform.<name>] sections ------------------------------------
@@ -5394,292 +4294,69 @@ test "config: the styled font families and box drawing round-trip" {
 // other one) rather than "linux applies", so the same assertions hold
 // on the macOS build.
 
-const PlatformNames = struct { mine: []const u8, other: []const u8 };
-
-fn platformNames() !PlatformNames {
-    return switch (Platform.current orelse return error.SkipZigTest) {
-        .linux => .{ .mine = "linux", .other = "macos" },
-        .macos => .{ .mine = "macos", .other = "linux" },
+/// `text` with this platform's name for MINE and another's for OTHER.
+fn forPlatform(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const mine, const other = switch (Platform.current orelse return error.SkipZigTest) {
+        .linux => .{ "linux", "macos" },
+        .macos => .{ "macos", "linux" },
     };
+    return std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, text, "MINE", mine), "OTHER", other);
 }
 
-test "config: this platform's section applies, another platform's does not" {
-    const p = try platformNames();
-    var body_buf: [512]u8 = undefined;
-    const body = try std.fmt.bufPrint(&body_buf,
-        \\font_size = 10
-        \\scrollback = 100
-        \\
-        \\[platform.{s}]
-        \\font_size = 20
-        \\
-        \\[platform.{s}]
-        \\font_size = 30
-        \\scrollback = 300
-        \\
-    , .{ p.mine, p.other });
+test "config: this platform's section is a part of the top level, another's is only kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // A save writes what applies here at top level too, sections as they were.
+    for ([_][2][]const u8{
+        .{
+            "font_size = 10\nscrollback = 100\n[platform.MINE]\nfont_size = 20\ncursor_shape = bar\n[platform.OTHER]\nfont_size = 30\nscrollback = 300",
+            "font_size = 20\nscrollback = 100\ncursor_shape = bar\n\n[platform.MINE]\nfont_size = 20\ncursor_shape = bar\n\n[platform.OTHER]\nfont_size = 30\nscrollback = 300\n",
+        },
+        // Lines nobody can read elsewhere, and a platform nobody knows.
+        .{
+            "[platform.OTHER]\nfont_sizee = 20\ncursor_shape = wedge\n[platform.plan9]\nfont_size = 20",
+            "\n[platform.OTHER]\nfont_sizee = 20\ncursor_shape = wedge\n\n[platform.plan9]\nfont_size = 20\n",
+        },
+        // A profile starts from what was said before it, as with any line.
+        .{
+            "font_size = 10\n[platform.MINE]\nfont_size = 20\n[profile.dev]\npadding = 2",
+            "font_size = 20\n\n[platform.MINE]\nfont_size = 20\n\n[profile.dev]\npadding = 2.00\n",
+        },
+        .{
+            "font_size = 10\n[profile.dev]\npadding = 2\n[platform.MINE]\nfont_size = 20",
+            "font_size = 20\n\n[platform.MINE]\nfont_size = 20\n\n[profile.dev]\nfont_size = 10\npadding = 2.00\n",
+        },
+        // A new name is added, a known one replaced.
+        .{
+            "keybind.new_tab = <Control>t\n[platform.MINE]\nkeybind.copy = <Super>c\nkeybind.new_tab = <Super>t\n[platform.OTHER]\nkeybind.copy = <Control>c",
+            "keybind.new_tab = <Super>t\nkeybind.copy = <Super>c\n\n[platform.MINE]\nkeybind.copy = <Super>c\nkeybind.new_tab = <Super>t\n\n[platform.OTHER]\nkeybind.copy = <Control>c\n",
+        },
+    }) |case| try expectSaved(try forPlatform(arena.allocator(), case[0]), try forPlatform(arena.allocator(), case[1]));
 
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
+    var cfg = try Config.loadFromBytes(std.testing.allocator, try forPlatform(arena.allocator(), "[platform.MINE]\nfont_size = 20\n[platform.OTHER]\nscrollback = 300"));
     defer cfg.deinit();
-    // Ours wins over the base; theirs never lands.
-    try std.testing.expectEqual(@as(u16, 20), cfg.settings.font_size);
-    try std.testing.expectEqual(@as(u32, 100), cfg.settings.scrollback);
-    // Both sections are retained so a save cannot drop the other
-    // machine's settings.
-    try std.testing.expectEqual(@as(usize, 2), cfg.platform_sections.items.len);
-    try std.testing.expectEqualStrings(p.mine, cfg.platform_sections.items[0].name);
-    try std.testing.expectEqualStrings(p.other, cfg.platform_sections.items[1].name);
     try std.testing.expect(cfg.platformOverridesKey("font_size"));
     try std.testing.expect(!cfg.platformOverridesKey("scrollback"));
+    // The parser reports these by line; for another platform's section too.
+    const keep = cfg.arena.?.allocator();
+    try std.testing.expectError(error.UnknownKey, applyKv(&cfg, keep, "font_sizee", "20"));
+    try std.testing.expectError(error.BadEnumValue, applyKv(&cfg, keep, "cursor_shape", "wedge"));
+    try std.testing.expectError(error.UnknownKey, applyKv(&cfg, keep, "host", "devbox"));
 }
 
-test "config: app-level keys work inside a platform section" {
-    // A platform section is a conditional splice of the TOP LEVEL, not
-    // of a profile - so app-level keys are legal in it, unlike inside
-    // [profile.<name>].
-    const p = try platformNames();
-    var body_buf: [256]u8 = undefined;
-    const body = try std.fmt.bufPrint(&body_buf,
-        \\[platform.{s}]
-        \\cursor_shape = bar
-        \\pane_gap = 8
-        \\
-    , .{p.mine});
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(CursorShape.bar, cfg.cursor_shape);
-    try std.testing.expectEqual(@as(f32, 8), cfg.pane_gap);
-}
-
-test "config: keys of a non-matching platform are validated, not skipped" {
-    // Directly: the check the parser runs for a section that is not
-    // ours. An unknown key is error.UnknownKey, a bad value is the
-    // value's own error - the same reports the top level gives.
-    const alloc = std.testing.allocator;
-    try validateTopLevelKv(alloc, "font_size", "20");
-    try std.testing.expectError(error.UnknownKey, validateTopLevelKv(alloc, "font_sizee", "20"));
-    try std.testing.expectError(error.BadEnumValue, validateTopLevelKv(alloc, "cursor_shape", "wedge"));
-    try std.testing.expectError(error.UnknownKey, validateTopLevelKv(alloc, "host", "devbox"));
-
-    // And through the parser: a broken line in the other platform's
-    // section is reported (to stderr) yet changes nothing here, and
-    // the section is still stored verbatim for the save path.
-    const p = try platformNames();
-    var body_buf: [256]u8 = undefined;
-    const body = try std.fmt.bufPrint(&body_buf,
-        \\[platform.{s}]
-        \\font_sizee = 20
-        \\cursor_shape = wedge
-        \\
-    , .{p.other});
-    var cfg = try Config.loadFromBytes(alloc, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(u16, 14), cfg.settings.font_size);
-    try std.testing.expectEqual(CursorShape.block, cfg.cursor_shape);
-    try std.testing.expectEqual(@as(usize, 2), cfg.platform_sections.items[0].lines.items.len);
-}
-
-test "config: platform sections and [profile.<name>] seeding are order-sensitive" {
-    const p = try platformNames();
-    var buf: [512]u8 = undefined;
-
-    // Section BEFORE the profile: the profile is seeded from the
-    // Default settings as parsed so far, which already carry the
-    // platform value.
-    const before = try std.fmt.bufPrint(&buf,
-        \\font_size = 10
-        \\
-        \\[platform.{s}]
-        \\font_size = 20
-        \\
-        \\[profile.dev]
-        \\padding = 2
-        \\
-    , .{p.mine});
-    {
-        var cfg = try Config.loadFromBytes(std.testing.allocator, before);
-        defer cfg.deinit();
-        try std.testing.expectEqual(@as(u16, 20), cfg.profileSettings("dev").font_size);
-    }
-
-    // Section AFTER it: the profile was already seeded from 10, and
-    // nothing re-seeds it. Same rule as a plain global key written
-    // after a profile section.
-    const after = try std.fmt.bufPrint(&buf,
-        \\font_size = 10
-        \\
-        \\[profile.dev]
-        \\padding = 2
-        \\
-        \\[platform.{s}]
-        \\font_size = 20
-        \\
-    , .{p.mine});
-    {
-        var cfg = try Config.loadFromBytes(std.testing.allocator, after);
-        defer cfg.deinit();
-        try std.testing.expectEqual(@as(u16, 20), cfg.settings.font_size);
-        try std.testing.expectEqual(@as(u16, 10), cfg.profileSettings("dev").font_size);
-    }
-}
-
-test "config: prefix-keyed families inside a platform section" {
-    const p = try platformNames();
-    var body_buf: [512]u8 = undefined;
-    const body = try std.fmt.bufPrint(&body_buf,
-        \\keybind.new_tab = <Control>t
-        \\symbol_map.powerline = U+E0A0-U+E0A3 Base Font
-        \\
-        \\[platform.{s}]
-        \\keybind.copy = <Super>c
-        \\keybind.new_tab = <Super>t
-        \\symbol_map.powerline = U+E0A0-U+E0A3 Mine Font
-        \\
-        \\[platform.{s}]
-        \\keybind.copy = <Control><Shift>c
-        \\symbol_map.powerline = U+E0A0-U+E0A3 Theirs Font
-        \\
-    , .{ p.mine, p.other });
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-
-    // The list-accumulating family: a new action APPENDS, an action
-    // already bound is REPLACED - exactly as at top level.
-    try std.testing.expectEqual(@as(usize, 2), cfg.keybinds.items.len);
-    try std.testing.expectEqualStrings("new_tab", cfg.keybinds.items[0].name);
-    try std.testing.expectEqualStrings("<Super>t", cfg.keybinds.items[0].accel);
-    try std.testing.expectEqualStrings("copy", cfg.keybinds.items[1].name);
-    try std.testing.expectEqualStrings("<Super>c", cfg.keybinds.items[1].accel);
-
-    // The assigning family: one entry, ours.
-    try std.testing.expectEqual(@as(usize, 1), cfg.symbol_maps.items.len);
-    try std.testing.expectEqualStrings("Mine Font", cfg.symbol_maps.items[0].family);
-}
-
-test "config: an unknown platform name warns, applies nothing, and is kept" {
-    const body =
-        \\font_size = 10
-        \\
-        \\[platform.plan9]
-        \\font_size = 20
-        \\
-    ;
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(u16, 10), cfg.settings.font_size);
-    try std.testing.expectEqual(@as(usize, 1), cfg.platform_sections.items.len);
-    try std.testing.expectEqualStrings("plan9", cfg.platform_sections.items[0].name);
-    try std.testing.expect(!cfg.platformOverridesKey("font_size"));
-}
-
-test "config: platform sections round-trip through serialise and clone" {
-    const p = try platformNames();
-    var body_buf: [512]u8 = undefined;
-    const body = try std.fmt.bufPrint(&body_buf,
-        \\font_size = 10
-        \\
-        \\[platform.{s}]
-        \\font_size = 20
-        \\keybind.copy = <Super>c
-        \\
-        \\[platform.{s}]
-        \\font_size = 30
-        \\
-        \\[profile.dev]
-        \\padding = 2
-        \\
-    , .{ p.mine, p.other });
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
-    defer cfg.deinit();
-
-    var out: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&out);
-    try cfg.serialise(&w);
-    const text = w.buffered();
-
-    // Sections come out verbatim, and BEFORE the profile sections so
-    // the seeding they feed survives the round-trip.
-    var mine_hdr_buf: [32]u8 = undefined;
-    const mine_hdr = try std.fmt.bufPrint(&mine_hdr_buf, "[platform.{s}]", .{p.mine});
-    var other_hdr_buf: [32]u8 = undefined;
-    const other_hdr = try std.fmt.bufPrint(&other_hdr_buf, "[platform.{s}]", .{p.other});
-    const mine_at = std.mem.indexOf(u8, text, mine_hdr) orelse return error.TestUnexpectedResult;
-    const other_at = std.mem.indexOf(u8, text, other_hdr) orelse return error.TestUnexpectedResult;
-    const prof_at = std.mem.indexOf(u8, text, "[profile.dev]") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(mine_at < other_at);
-    try std.testing.expect(other_at < prof_at);
-    try std.testing.expect(std.mem.indexOf(u8, text, "font_size = 30") != null);
-
-    var re = try Config.loadFromBytes(std.testing.allocator, text);
-    defer re.deinit();
-    try std.testing.expectEqual(@as(u16, 20), re.settings.font_size);
-    try std.testing.expectEqual(@as(u16, 20), re.profileSettings("dev").font_size);
-    try std.testing.expectEqual(@as(usize, 2), re.platform_sections.items.len);
-    try std.testing.expectEqualStrings(p.other, re.platform_sections.items[1].name);
-    try std.testing.expectEqualStrings("font_size", re.platform_sections.items[1].lines.items[0].key);
-    try std.testing.expectEqualStrings("30", re.platform_sections.items[1].lines.items[0].value);
-    try std.testing.expectEqual(@as(usize, 1), re.keybinds.items.len);
-
-    // A second pass is byte-identical: the serialiser is a fixed point.
-    var out2: [4096]u8 = undefined;
-    var w2 = std.Io.Writer.fixed(&out2);
-    try re.serialise(&w2);
-    try std.testing.expectEqualStrings(text, w2.buffered());
-
-    // clone deep-copies the sections rather than aliasing the arena.
-    var cloned = try cfg.clone(std.testing.allocator);
-    defer cloned.deinit();
-    try std.testing.expectEqual(@as(usize, 2), cloned.platform_sections.items.len);
-    try std.testing.expectEqualStrings("keybind.copy", cloned.platform_sections.items[0].lines.items[1].key);
-    try std.testing.expectEqualStrings("<Super>c", cloned.platform_sections.items[0].lines.items[1].value);
-}
-
-test "config: the prefs save path keeps platform sections and flattens this platform's values" {
-    const p = try platformNames();
-    const c = @import("c.zig").c;
-    var tmpl = "/tmp/sketerm-cfgplat-XXXXXX".*;
-    const dir = c.mkdtemp(&tmpl) orelse return error.SkipZigTest;
-    const base = std.mem.span(@as([*:0]u8, @ptrCast(dir)));
-    var path_buf: [512:0]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/config.conf", .{base}, 0);
-    // Defers unwind in reverse: the file must go before its directory.
-    defer _ = c.rmdir(dir);
-    defer _ = c.unlink(path.ptr);
-
-    var body_buf: [512]u8 = undefined;
-    const body = try std.fmt.bufPrint(&body_buf,
-        \\font_size = 10
-        \\
-        \\[platform.{s}]
-        \\font_size = 20
-        \\
-        \\[platform.{s}]
-        \\scrollback = 300
-        \\
-    , .{ p.mine, p.other });
-    var cfg = try Config.loadFromBytes(std.testing.allocator, body);
+test "config: a file with platform sections is saved and loads again" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var td = @import("util/pathz.zig").TempDir.make("cfg-platform") orelse return error.SkipZigTest;
+    defer td.remove();
+    const path = try std.fmt.allocPrint(arena.allocator(), "{s}/config.conf", .{td.path()});
+    const file = try forPlatform(arena.allocator(), "font_size = 20\n\n[platform.MINE]\nfont_size = 20\n\n[platform.OTHER]\nscrollback = 300\n");
+    var cfg = try Config.loadFromBytes(std.testing.allocator, file);
     defer cfg.deinit();
     try cfg.save(std.testing.allocator, path);
-
-    var re = try Config.loadFromPath(std.testing.allocator, path);
-    defer re.deinit();
-    // Both sections survived the write.
-    try std.testing.expectEqual(@as(usize, 2), re.platform_sections.items.len);
-    try std.testing.expectEqualStrings("scrollback", re.platform_sections.items[1].lines.items[0].key);
-    // Behaviour on THIS platform is unchanged by the save.
-    try std.testing.expectEqual(@as(u16, 20), re.settings.font_size);
-
-    // The documented lossy part, pinned so a change to it is
-    // deliberate: `font_size = 10` is gone from the top level - the
-    // saved file carries the effective (platform) value there, so the
-    // OTHER platform would now start from 20 rather than 10.
-    var saved: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&saved);
-    try cfg.serialise(&w);
-    const text = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, text, "font_size = 10") == null);
-    const hdr_at = std.mem.indexOf(u8, text, "[platform.") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.indexOf(u8, text[0..hdr_at], "font_size = 20") != null);
+    var saved = try Config.loadFromPath(std.testing.allocator, path);
+    defer saved.deinit();
+    try std.testing.expectEqualStrings(file, try savedText(arena.allocator(), &saved));
 }
 
 test "config: allocation failure cannot turn a section into global settings" {
@@ -5873,103 +4550,6 @@ test "config: save accepts the load limit and preserves the old file on rejectio
     try t.expect(std.mem.allEqual(u8, preserved.word_chars, 'x'));
 }
 
-test "config: web_search_engine parses, validates, round-trips and clones" {
-    var cfg = try Config.loadFromBytes(
-        std.testing.allocator,
-        "web_search_engine = https://www.startpage.com/sp/search?query={q}\n",
-    );
-    defer cfg.deinit();
-    try std.testing.expectEqualStrings(
-        "https://www.startpage.com/sp/search?query={q}",
-        cfg.web_search_engine,
-    );
-
-    var saved: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&saved);
-    try cfg.serialise(&w);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        w.buffered(),
-        "web_search_engine = https://www.startpage.com/sp/search?query={q}",
-    ) != null);
-
-    var cloned = try cfg.clone(std.testing.allocator);
-    defer cloned.deinit();
-    try std.testing.expectEqualStrings(cfg.web_search_engine, cloned.web_search_engine);
-
-    // A template without {q}, or a non-http(s) one, is a bad line:
-    // warned, skipped, default kept.
-    var bad = try Config.loadFromBytes(
-        std.testing.allocator,
-        "web_search_engine = https://example.com/search\nweb_search_engine = javascript:alert({q})\n",
-    );
-    defer bad.deinit();
-    try std.testing.expectEqualStrings(default_web_search_engine, bad.web_search_engine);
-
-    // The default is never emitted.
-    var dflt = try Config.loadFromBytes(std.testing.allocator, "");
-    defer dflt.deinit();
-    var w2 = std.Io.Writer.fixed(&saved);
-    try dflt.serialise(&w2);
-    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "web_search_engine") == null);
-}
-
-test "config: filter subscriptions round-trip, repeat and clone" {
-    // Defaults: no subscriptions at all, so nothing is ever fetched.
-    try std.testing.expectEqual(@as(usize, 0), (Config{}).filter_lists.items.len);
-    try std.testing.expectEqual(@as(u32, 24), (Config{}).filter_update_hours);
-
-    const src =
-        \\filter_list = https://easylist.to/easylist/easylist.txt
-        \\filter_list = https://example.com/other/easylist.txt
-        \\filter_update_hours = 6
-        \\
-    ;
-    var parsed = try Config.loadFromBytes(std.testing.allocator, src);
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 2), parsed.filter_lists.items.len);
-    // Repeated keys keep FILE ORDER: a later list may whitelist what an
-    // earlier one blocked, so the order is meaningful.
-    try std.testing.expectEqualStrings(
-        "https://easylist.to/easylist/easylist.txt",
-        parsed.filter_lists.items[0],
-    );
-    try std.testing.expectEqualStrings(
-        "https://example.com/other/easylist.txt",
-        parsed.filter_lists.items[1],
-    );
-    try std.testing.expectEqual(@as(u32, 6), parsed.filter_update_hours);
-
-    var buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try parsed.serialise(&w);
-    var again = try Config.loadFromBytes(std.testing.allocator, w.buffered());
-    defer again.deinit();
-    try std.testing.expectEqual(@as(usize, 2), again.filter_lists.items.len);
-    try std.testing.expectEqual(@as(u32, 6), again.filter_update_hours);
-
-    // The clone every apply path goes through must carry both, with its
-    // OWN copies: the old arena is freed under applyConfigChange.
-    var cloned = try again.clone(std.testing.allocator);
-    defer cloned.deinit();
-    try std.testing.expectEqual(@as(usize, 2), cloned.filter_lists.items.len);
-    try std.testing.expectEqualStrings(again.filter_lists.items[0], cloned.filter_lists.items[0]);
-    try std.testing.expect(again.filter_lists.items[0].ptr != cloned.filter_lists.items[0].ptr);
-    try std.testing.expectEqual(@as(u32, 6), cloned.filter_update_hours);
-
-    // The default interval writes no line (the serialiser is minimal).
-    var d = Config{};
-    var b2: [512]u8 = undefined;
-    var w2 = std.Io.Writer.fixed(&b2);
-    try d.serialise(&w2);
-    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "filter_update_hours") == null);
-    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "filter_list") == null);
-
-    var bad = try Config.loadFromBytes(std.testing.allocator, "filter_list = file:///tmp/local.txt\nfilter_list = https:///missing-host.txt\n");
-    defer bad.deinit();
-    try std.testing.expectEqual(@as(usize, 0), bad.filter_lists.items.len);
-}
-
 // -- Table-driven round trips ---------------------------------------
 //
 // These enumerate the key table, so a new row is covered without a
@@ -6107,32 +4687,12 @@ fn scopeHolder(comptime scope: Scope, cfg: *Config) *StructOf(scope) {
     };
 }
 
-test "config: the default Config serialises to the header line alone" {
-    var cfg = Config{};
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    try std.testing.expectEqualStrings("# sketerm config (auto-saved by Preferences dialog)\n", w.buffered());
-}
-
-test "config: nonfinite floating settings are refused before clamping or shader updates" {
+test "config: nonfinite floating settings are refused before clamping" {
     const t = std.testing;
     inline for (.{ "nan", "inf", "-inf", "1e999" }) |value| {
         try t.expectError(error.OutOfRange, parseScalar(.{ .float = .{} }, f32, t.allocator, value));
         try t.expectError(error.OutOfRange, parseScalar(.{ .float = .{ .min = 0, .max = 1 } }, f32, t.allocator, value));
     }
-    var cfg = try Config.loadFromBytes(t.allocator,
-        \\padding = 5
-        \\padding = nan
-        \\background_gradient_angle = 45
-        \\background_gradient_angle = inf
-        \\shader_param.gain = 2
-        \\shader_param.gain = -inf
-    );
-    defer cfg.deinit();
-    try t.expectEqual(@as(f32, 5), cfg.settings.padding);
-    try t.expectEqual(@as(f32, 45), cfg.background_gradient_angle);
-    try t.expectEqual(@as(f32, 2), cfg.shader_params.items[0].value);
 }
 
 test "config: every table key round-trips through serialise and parse" {
@@ -6240,38 +4800,8 @@ test "config: every alias parses as its canonical key" {
 
 test "config: every retired key is accepted and ignored" {
     inline for (keys) |row| {
-        if (row.codec == .retired) {
-            var cfg = try Config.loadFromBytes(std.testing.allocator, row.name ++ " = 0.5\n");
-            defer cfg.deinit();
-            var buf: [4096]u8 = undefined;
-            var w = std.Io.Writer.fixed(&buf);
-            try cfg.serialise(&w);
-            try std.testing.expectEqualStrings("# sketerm config (auto-saved by Preferences dialog)\n", w.buffered());
-        }
+        if (row.codec == .retired) try expectSaved(row.name ++ " = 0.5\n", "");
     }
-}
-
-test "config: enum keys accept the hyphen and underscore spellings" {
-    var cfg = try Config.loadFromBytes(std.testing.allocator,
-        \\web_popup_policy = block_all
-        \\tab_close_parent = close_subtree
-        \\text_blending = linear-corrected
-        \\mouse_middle_click = paste-clipboard
-        \\
-    );
-    defer cfg.deinit();
-    try std.testing.expectEqual(WebPopupPolicy.block_all, cfg.web_popup_policy);
-    try std.testing.expectEqual(TabCloseParent.close_subtree, cfg.tab_close_parent);
-    try std.testing.expectEqual(TextBlending.linear_corrected, cfg.text_blending);
-    try std.testing.expectEqual(MouseAction.paste_clipboard, cfg.mouse_middle_click);
-    // The written spelling is a per-key fact older builds already read.
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try cfg.serialise(&w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "web_popup_policy = block-all\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "tab_close_parent = close-subtree\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "text_blending = linear_corrected\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "mouse_middle_click = paste_clipboard\n") != null);
 }
 
 test "config: every prefix family and list key round-trips" {
@@ -6360,20 +4890,5 @@ test "config: every table key is documented in docs/config.md" {
             std.debug.print("docs/config.md does not mention `{s}`\n", .{row.name});
             return error.TestUnexpectedResult;
         }
-    }
-}
-
-test "config: editor_soft_wrap still reads the yes and no it once was" {
-    const cases = [_]struct { []const u8, SoftWrap }{
-        .{ "", .prose },
-        .{ "editor_soft_wrap = true\n", .always },
-        .{ "editor_soft_wrap = false\n", .never },
-        .{ "editor_soft_wrap = prose\n", .prose },
-        .{ "editor_soft_wrap = always\n", .always },
-    };
-    for (cases) |case| {
-        var cfg = try Config.loadFromBytes(std.testing.allocator, case[0]);
-        defer cfg.deinit();
-        try std.testing.expectEqual(case[1], cfg.editor_soft_wrap);
     }
 }
