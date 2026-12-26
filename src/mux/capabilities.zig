@@ -252,6 +252,10 @@ pub const Flag = enum {
     /// link to it. Absent = the daemon ignores it and replaces whatever is
     /// there, so a client compares size and time itself before it asks.
     copy_only_if,
+    /// `copy` with `dir_mode=replace` puts the old folder in the trash, or
+    /// beside the new one if the trash refuses. Absent = it is deleted, which
+    /// a client has to say before it asks.
+    replace_keeps_old,
 };
 
 /// One bool per flag, keyed by wire name; the parsed form on the

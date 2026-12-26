@@ -85,6 +85,15 @@ pub const Item = struct {
         return self.src_hc == self.dst_hc and !self.cut;
     }
 
+    /// What becomes of the old folder is up to the daemon there.
+    fn replaceWords(self: *const Item, when: enum { offer, doing }) [:0]const u8 {
+        const kept = self.dst_hc.io().caps.replace_keeps_old;
+        return switch (when) {
+            .offer => if (kept) "Replace (the folder in the destination goes to the trash)" else "Replace (the folder in the destination is deleted)",
+            .doing => if (kept) "the old folder goes to the trash" else "a replace cannot be undone",
+        };
+    }
+
     /// Merging needs a directory on BOTH sides. `is_dir` is the live
     /// listing's answer for the destination; the source side only
     /// becomes known once its stat lands, so the buttons are rebuilt
@@ -502,7 +511,7 @@ fn refreshButtons(self: *BrowserView, item: *Item) void {
     if (item.mergeable()) {
         choiceButton(self, buttons, "Merge (files only in the destination stay)", .merge, false);
         if (item.canReplaceFolder())
-            choiceButton(self, buttons, "Replace (the folder in the destination goes to the trash, or is deleted on a disk without one)", .replace, true);
+            choiceButton(self, buttons, item.replaceWords(.offer), .replace, true);
     } else {
         choiceButton(self, buttons, "Replace", .overwrite, true);
     }
@@ -662,7 +671,7 @@ fn applyOne(self: *BrowserView, item: *Item, choice_in: Choice) bool {
         },
         .replace => {
             if (!self.resolvePasteConflict(item.tab, item.src_host, item.src, item.dst, item.cut, .{ .dir_mode = "replace", .undoable = false, .batch_id = item.batch_id, .batch_total = item.batch_total }, item.manifest_token, item.manifest_index, false)) return false;
-            self.setStatusFmt("replacing {s}; the old folder goes to the trash", .{item.name()});
+            self.setStatusFmt("replacing {s} ({s})", .{ item.name(), item.replaceWords(.doing) });
         },
     }
     return true;
@@ -707,7 +716,7 @@ test "verdictText names the newer side and compares sizes" {
 
 test "merge is offered only when BOTH sides are known directories" {
     const t = std.testing;
-    var hc: HostConn = undefined;
+    var hc = HostConn{ .view = undefined, .host = null, .conn = .{ .allocator = t.allocator, .fd = -1 } };
     var file = Item{
         .tab = undefined,
         .dst_hc = &hc,
@@ -728,6 +737,14 @@ test "merge is offered only when BOTH sides are known directories" {
     try t.expect(dir.mergeable());
     // A move never deletes the folder that is there.
     try t.expect(dir.canReplaceFolder());
+    // An older daemon deletes the old folder: no word of a trash then.
+    for ([_]bool{ false, true }) |kept| {
+        hc.conn.caps.replace_keeps_old = kept;
+        for ([_][]const u8{ dir.replaceWords(.offer), dir.replaceWords(.doing) }) |words| {
+            try t.expectEqual(kept, std.mem.indexOf(u8, words, "trash") != null);
+        }
+        try t.expectEqual(!kept, std.mem.indexOf(u8, dir.replaceWords(.offer), "is deleted") != null);
+    }
     dir.cut = true;
     try t.expect(!dir.canReplaceFolder());
     // Until the source stat lands, a destination directory is still
