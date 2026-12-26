@@ -3159,8 +3159,9 @@ pub const Terminal = struct {
     /// brings it back, else why only this window's copy was cleared.
     pub fn clearText(self: *Terminal, what: Screen.ClearWhat) ?ClearedHere {
         const why: ?ClearedHere = if (self.remote) |r| why: {
-            // Ended: this window has the only copy.
-            if (r.closed or r.crash != null) break :why null;
+            // Ended, or no longer there: this window has the only copy. "Open Again" brings the others' text back.
+            if (r.over) |state| break :why if (state == .garbled or state == .unproven) .not_connected else null;
+            if (r.closed) break :why null;
             if (r.view_only) break :why .watching;
             if (!r.connected) break :why .not_connected;
             if (!r.daemon_clears) break :why .older_daemon;
@@ -4148,14 +4149,14 @@ test "a reset and a clear ask the session's daemon, or do this window where they
             try std.testing.expectEqualSlices(u8, &.{@intFromEnum(Screen.ClearWhat.all)}, frame.payload);
         }
     }
-    // Reconnecting brings the text back; a session that ended or crashed does not.
+    // Reconnecting brings the text back; a session that is gone or ended does not.
     remote.view_only = false;
     remote.daemon_clears = true;
     remote.connected = false;
     try std.testing.expectEqual(.not_connected, term.clearText(.scrollback));
-    remote.crash = .{ .signal = 11 };
+    remote.over = .unavailable;
     try std.testing.expectEqual(null, term.clearText(.scrollback));
-    remote.crash = null;
+    remote.over = null;
     remote.closed = true;
     try std.testing.expectEqual(null, term.clearText(.scrollback));
 }
@@ -4345,6 +4346,9 @@ test "a session whose worker crashed is told apart from one that is gone, and is
         term.user_ctx = null;
         term.drain = try DrainHandle.registerTest(&term);
         defer term.drain.retire();
+        const h = try @import("parser/test_harness.zig").Harness.open(4, 2);
+        defer h.close();
+        term.screen = h.screen;
         Seen.states = .empty;
         const job = term.makeReconnectJob(false) orelse return error.NoJob;
         job.session_missing = true;
@@ -4357,6 +4361,8 @@ test "a session whose worker crashed is told apart from one that is gone, and is
         try t.expect(Seen.states.eql(.initOne(case.state)));
         try t.expectEqual(case.state != .crashed, remote.awaitingReconnect());
         if (case.state == .crashed) try t.expectEqualStrings("/st/crash.log", remote.crash.?.log());
+        // Nothing is left that could bring its text back.
+        try t.expectEqual(null, term.clearText(.scrollback));
     }
 }
 
@@ -4836,6 +4842,8 @@ test "a frame that cannot be read ends the connection and leaves the text" {
     try t.expect(rig.states.eql(.initOne(.garbled)));
     try t.expectEqual(@as(u32, 'x'), rig.term.screen.cellAt(0, 0).rune);
     try t.expect(!rig.term.screen.child_exited);
+    // The session may still run, and "Open Again" brings its text back.
+    try t.expectEqual(.not_connected, rig.term.clearText(.scrollback));
 }
 
 test "a snapshot swap keeps the viewer's own screen settings" {
