@@ -2305,7 +2305,9 @@ pub fn startInlineRename(self: *BrowserView, tab: *BTab, path: []const u8) void 
     cancelInlineRename(self, null);
     const base = std.fs.path.basename(path);
     if (base.len == 0 or base.len > 511) return self.entryDialog(tab, .rename, path);
-    const row = colview.nameCellForPath(tab, path) orelse return self.entryDialog(tab, .rename, path);
+    // The list that icons hide can still have the row.
+    const shown = if (tab.view_mode == .icons) null else colview.nameCellForPath(tab, path);
+    const row = shown orelse return self.entryDialog(tab, .rename, path);
     const label = colview.labelOfNameCellRoot(row) orelse
         return self.entryDialog(tab, .rename, path);
     const box = c.gtk_widget_get_parent(label) orelse
