@@ -99,6 +99,19 @@ pub fn Forest(comptime Ref: type) type {
             return n;
         }
 
+        /// Add `ref` as a root right after the whole tree `anchor_ref` is in.
+        pub fn addRootAfter(self: *Self, ref: Ref, anchor_ref: Ref) !*Node {
+            if (self.find(ref) != null) return error.AlreadyPresent;
+            var head = self.find(anchor_ref) orelse return error.NotFound;
+            while (head.parent) |p| head = p;
+            const at = (indexOf(self.roots.items, head) orelse return error.NotFound) + 1;
+            const n = try self.allocator.create(Node);
+            errdefer self.allocator.destroy(n);
+            n.* = .{ .ref = ref };
+            try self.roots.insert(self.allocator, at, n);
+            return n;
+        }
+
         /// Sibling list a node lives in (parent's children, or roots).
         fn siblingsOf(self: *Self, node: *Node) *std.ArrayList(*Node) {
             return if (node.parent) |p| &p.children else &self.roots;
@@ -314,6 +327,26 @@ pub fn Forest(comptime Ref: type) type {
 
 const TF = Forest(u32);
 const ta = std.testing.allocator;
+
+test "addRootAfter: a root behind the tree of the anchor, however deep that is" {
+    var f = TF.init(ta);
+    defer f.deinit();
+    for ([_]u32{ 1, 2 }) |r| _ = try f.add(r);
+    _ = try f.addChild(3, 1, .last);
+    _ = try f.addChild(4, 3, .last);
+    _ = try f.addChild(5, 1, .last);
+    _ = try f.addRootAfter(6, 4);
+    _ = try f.addRootAfter(7, 2);
+    _ = try f.addRootAfter(8, 6);
+    var flat: std.ArrayList(u32) = .empty;
+    defer flat.deinit(ta);
+    try f.flattenAll(ta, &flat);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 4, 5, 6, 8, 2, 7 }, flat.items);
+    for ([_]u32{ 6, 7, 8 }) |r| try std.testing.expectEqual(@as(?u32, null), f.parentOf(r));
+    try std.testing.expect(f.validate());
+    try std.testing.expectError(error.NotFound, f.addRootAfter(9, 99));
+    try std.testing.expectError(error.AlreadyPresent, f.addRootAfter(1, 2));
+}
 
 test "add roots + addChild first/last ordering" {
     var f = TF.init(ta);

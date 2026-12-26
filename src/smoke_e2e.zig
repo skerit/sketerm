@@ -739,6 +739,7 @@ const PARTS = [_]Part{
             stage(webViaRouteStage, .{ .app, .sock, .rt }, "via: route: the tab's instance ran behind the loopback SOCKS5 bridge and its page arrived through the fake-SSH host"),
             stage(webRemotePrintStage, .{ .app, .sock, .rt }, "remote print: Print to PDF on an on: tab staged the PDF on the remote host and delivered it to the local path picked"),
             remote_web_upload,
+            stage(webTreeStage, .{ .app, .rt, .sock, .wl }, "web tree: the sidebar's + and Ctrl+T opened roots beside a nested page, private ones in the private tab, and a link's page stayed a child"),
             // A separate Files process must be able to use the remote
             // profile after the terminal's last on:localhost page closed.
             stage(filesHtmlOpenCheck, .{ .app, .rt, .sock, .wl, true }, null),
@@ -2992,6 +2993,26 @@ fn sidebarDragStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     }
     if (!nested_seen)
         return "the dragged sidebar row never repainted below its new parent";
+
+    // A new tab is a root, also with a nested one in front.
+    {
+        const before = listedPaneIds(allocator, sock_path) orelse return "listing the panes beside the nested tab failed";
+        defer allocator.free(before);
+        if (roundtrip(allocator, sock_path, "{\"cmd\":\"action\",\"data\":\"new_tab\"}\n")) |r| allocator.free(r) else return "new_tab beside the nested tab failed";
+        const fresh = newPaneId(allocator, sock_path, before, 10_000) orelse return "new_tab beside the nested tab opened none";
+        if (waitTreeParent(allocator, app, sock_path, fresh, null, 3_000) == null)
+            return "a new tab became the child of the nested one in front";
+        var buf: [96]u8 = undefined;
+        for ([_][]const u8{ "close-pane", "focus" }, [_]u32{ fresh, extra[1] }) |cmd, pane| {
+            const req = std.fmt.bufPrint(&buf, "{{\"cmd\":\"{s}\",\"pane\":{d}}}\n", .{ cmd, pane }) catch unreachable;
+            if (roundtrip(allocator, sock_path, req)) |r| allocator.free(r) else return "going back from the new tab to the nested one failed";
+        }
+        nested = while (nwaited < 12_000 * PATIENCE) : (nwaited += 200) {
+            pumpFor(app, 200);
+            const b = sidebarChipBounds(app, win_id) orelse continue;
+            if (b.min_y == nested.min_y) break b;
+        } else return "the nested row was not the marked one again";
+    }
 
     // 2. Drop on the empty list below the rows -> back to the root level.
     const empty_y = @as(f64, @floatFromInt(mainWin(app).h)) * 0.75;
@@ -9388,6 +9409,20 @@ fn webSessionStage(
     defer stopWebGui();
     if (spawnWebGui(allocator, app, rt, sock_path, wl, null, &gui)) |why| return why;
     return webkeys_stage.sessionReturned(allocator, app, gui.sock);
+}
+
+/// The tree sidebar of a browser window (`smoke/webkeys.zig`).
+fn webTreeStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, sock_path: [:0]const u8, wl: [*:0]const u8) ?[]const u8 {
+    var doc = HttpDoc{ .body = webkeys_stage.PAGE };
+    if (!doc.start()) return "the web-tree document server did not start";
+    defer doc.stop();
+    var url_buf: [128:0]u8 = undefined;
+    const url = std.fmt.bufPrintSentinel(&url_buf, "http://127.0.0.1:{d}/one", .{doc.lis.port}, 0) catch return "web-tree url";
+    var gui: WebGui = .{};
+    defer stopWebGui();
+    if (spawnWebGui(allocator, app, rt, sock_path, wl, url, &gui)) |why| return why;
+    app.focusWindow(gui.win) catch return "the browser window could not be activated";
+    return webkeys_stage.treeWindow(allocator, app, gui.win, gui.sock, doc.lis.port, tree_toggle_key);
 }
 
 /// The login of a KeePassXC goes into the form of a page

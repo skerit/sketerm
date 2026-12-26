@@ -1428,6 +1428,8 @@ const navfault = @import("../web/navfault.zig");
 const WebViewInfo = struct {
     pane: u32,
     view: u32,
+    /// The view of the page it stands under in the tree; null for a root.
+    parent: ?u32,
     url: []const u8,
     title: []const u8,
     loading: bool,
@@ -1488,6 +1490,7 @@ fn webCmd(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList(u8), all
                     try views.append(arena, .{
                         .pane = p.id,
                         .view = face.view,
+                        .parent = if (g.forest.parentOf(face)) |up| up.view else null,
                         .url = try arena.dupe(u8, face.url orelse (if (face.asleep) face.pending_url else null) orelse ""),
                         .title = if (face.title) |t| try arena.dupe(u8, t) else "",
                         .loading = face.loading,

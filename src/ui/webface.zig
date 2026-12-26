@@ -1542,8 +1542,8 @@ pub const WebFace = struct {
         /// Add a PAGE to the pane's existing group instead of answering
         /// with the page already there. Set only by `attachPage`.
         as_page: bool = false,
-        /// Page this one was opened from, for the group's tree nesting.
-        opener: ?*WebFace = null,
+        /// Where it stands in the group's tree.
+        place: webgroup.Place = .last,
         /// Keep the address bar on an `existing_view` face. Set for a
         /// page popup, whose origin the user MUST be able to read.
         keep_address_bar: bool = false,
@@ -1586,33 +1586,36 @@ pub const WebFace = struct {
         });
     }
 
+    /// Whose cookies a new page uses and which way its traffic goes: what
+    /// it takes over from a page, whether or not it is nested under that.
+    pub const Identity = struct {
+        container: u32 = 0,
+        /// Null for the container's own route.
+        route: ?webroute.Spec = null,
+
+        /// The slices of `route` are the page's.
+        pub fn of(page: *const WebFace) Identity {
+            return .{ .container = page.container, .route = page.ownRoute() };
+        }
+    };
+
     /// Add a page to an existing group — the in-pane equivalent of
-    /// opening a new tab. `opener` nests it under the page that asked.
-    pub fn attachPage(
-        allocator: std.mem.Allocator,
-        g: *webgroup.Group,
-        url: ?[]const u8,
-        opener: ?*WebFace,
-    ) !*WebFace {
-        return attachOpts(allocator, g.pane, .{
-            .url = url,
-            .as_page = true,
-            .opener = opener,
-            // A per-site rule outranks the opener's container: following a
-            // link to a site assigned elsewhere lands in the assigned
-            // identity, not the one the link happened to be clicked in.
-            .container = containerForUrl(url, inheritedContainer(g, opener)),
-            .route = if (opener) |op| op.ownRoute() else null,
-        });
+    /// opening a new tab.
+    pub fn attachPage(allocator: std.mem.Allocator, g: *webgroup.Group, url: ?[]const u8, place: webgroup.Place, identity: Identity) !*WebFace {
+        return attachOpts(allocator, g.pane, pageOpts(url, place, identity));
     }
 
-    /// A new page inherits the container of the page it was opened
-    /// from: a link followed inside a container stays in that
-    /// container, which is the whole point of one.
-    fn inheritedContainer(g: *webgroup.Group, opener: ?*WebFace) u32 {
-        if (opener) |op| return op.container;
-        const cur = g.active() orelse return 0;
-        return cur.container;
+    fn pageOpts(url: ?[]const u8, place: webgroup.Place, identity: Identity) Opts {
+        return .{
+            .url = url,
+            .as_page = true,
+            .place = place,
+            // A per-site rule outranks the identity: following a link to a
+            // site assigned elsewhere lands in the assigned identity, not
+            // the one the link happened to be clicked in.
+            .container = containerForUrl(url, identity.container),
+            .route = identity.route,
+        };
     }
 
     /// A saved page on a fresh pane: in the container and on the route it
@@ -1623,7 +1626,11 @@ pub const WebFace = struct {
 
     /// `attachSaved` as a further page of `g`, nested under `parent`.
     pub fn attachPageSaved(allocator: std.mem.Allocator, g: *webgroup.Group, ps: web_model.PageState, parent: ?*WebFace) !*WebFace {
-        return attachSavedOpts(allocator, g.pane, ps, .{ .as_page = true, .opener = parent });
+        // In the order they were saved, whatever `tab_child_insert` says.
+        return attachSavedOpts(allocator, g.pane, ps, .{
+            .as_page = true,
+            .place = if (parent) |page| .{ .under = .{ .page = page, .pos = .last } } else .last,
+        });
     }
 
     fn attachSavedOpts(allocator: std.mem.Allocator, pane: *Pane, ps: web_model.PageState, base: Opts) !*WebFace {
@@ -1658,7 +1665,7 @@ pub const WebFace = struct {
     ) !*WebFace {
         var opts = popupOpts(view, opener);
         opts.as_page = true;
-        opts.opener = opener;
+        opts.place = .{ .under = .{ .page = opener, .pos = g.childInsertPos() } };
         return attachOpts(allocator, g.pane, opts);
     }
 
@@ -1720,7 +1727,7 @@ pub const WebFace = struct {
             c.gtk_editable_set_editable(@ptrCast(self.entry), 0);
         c.gtk_widget_set_vexpand(self.root_box, 1);
         c.gtk_widget_set_hexpand(self.root_box, 1);
-        grp.adopt(self, opts.opener, grp.childInsertPos()) catch {
+        grp.adopt(self, opts.place) catch {
             // The box never reached a parent, so its floating reference
             // is still the only one.
             _ = c.g_object_ref_sink(@ptrCast(self.root_box));
@@ -4741,6 +4748,28 @@ test "handshake rejection and remote idle release connection storage" {
 
 test "a failure already on its way when the page is asked for another document is not that one's" {
     try wf_client.testOlderFailure();
+}
+
+test "a new blank page is as private and as routed as the one beside it, nested or not" {
+    const t = std.testing;
+    var private = WebFace{ .allocator = t.allocator, .container = 0x7fff_ff10, .route_explicit = true };
+    try t.expect(private.storeRoute(.{ .kind = .tor, .endpoint = "127.0.0.1:9050" }));
+    var plain = WebFace{ .allocator = t.allocator };
+    // The route it has is only its container's: a new page asks that anew.
+    var home = WebFace{ .allocator = t.allocator, .container = 7 };
+    try t.expect(home.storeRoute(.{ .kind = .tor, .endpoint = "127.0.0.1:9050" }));
+    for ([_]*WebFace{ &private, &plain, &home }) |page| {
+        const places = [_]webgroup.Place{ .last, .{ .after = page }, .{ .under = .{ .page = page, .pos = .last } } };
+        for (places) |place| {
+            const opts = WebFace.pageOpts(null, place, .of(page));
+            try t.expectEqual(page.container, opts.container);
+            try t.expectEqual(page.route_explicit, opts.route != null);
+            if (opts.route) |route| {
+                try t.expectEqual(webroute.Kind.tor, route.kind);
+                try t.expectEqualStrings("127.0.0.1:9050", route.endpoint);
+            }
+        }
+    }
 }
 
 test "only detached observers can change identity" {

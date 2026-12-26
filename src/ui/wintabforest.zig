@@ -29,6 +29,20 @@ pub fn childInsertPos(self: *const Window) tabforest_mod.InsertPos {
     };
 }
 
+/// A tab nobody opened from another is a root: behind the tree of the tab
+/// in front when `new_tab_after_current` put it there, else the last one.
+pub fn addTabRoot(self: *Window, page: *c.AdwTabPage) void {
+    if (self.config.new_tab_after_current) {
+        if (c.adw_tab_view_get_selected_page(self.tab_view)) |front| {
+            const at = c.adw_tab_view_get_page_position(self.tab_view, front);
+            if (c.adw_tab_view_get_page_position(self.tab_view, page) == at + 1) {
+                if (self.tab_forest.addRootAfter(page, front)) |_| return else |_| {}
+            }
+        }
+    }
+    _ = self.tab_forest.add(page) catch null;
+}
+
 /// Refresh every view of the tab forest after a mutation: the
 /// strip's hidden state, the sidebar rows, and (under
 /// SKETERM_VERIFY_TREE) the model/view cross-check.
@@ -288,7 +302,7 @@ fn refreshWebGroupChrome(self: *Window) void {
 pub fn newTabInBrowser(self: *Window) bool {
     if (!self.browserPagesInSidebar()) return false;
     const g = self.sidebarGroup() orelse return false;
-    _ = g.newPage(null, g.active()) catch return false;
+    _ = g.newBlankPage(g.active()) catch return false;
     return true;
 }
 

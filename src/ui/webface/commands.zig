@@ -446,7 +446,7 @@ fn leaveAddress(self: *WebFace) void {
 /// else a tab of the window.
 fn newTab(self: *WebFace, win: *Window) void {
     if (win.browserPagesInSidebar()) if (self.group()) |g| {
-        _ = g.newPage(null, self) catch |err| logActionError("new_web_page", err);
+        _ = g.newBlankPage(self) catch |err| logActionError("new_web_page", err);
         return;
     };
     win.newWebTab() catch |err| logActionError("new_web_tab", err);

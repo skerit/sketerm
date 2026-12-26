@@ -36,6 +36,7 @@ const FAIL_SHOT = "zig-out/smoke-e2e-webkeys.png";
 const Row = struct {
     pane: u32 = 0,
     view: u32 = 0,
+    parent: ?u32 = null,
     url: []const u8 = "",
     title: []const u8 = "",
     focused: bool = false,
@@ -207,6 +208,20 @@ pub const Rig = struct {
         return null;
     }
 
+    /// Click the "+" under the last row of the tree sidebar, and wait for
+    /// its blank page among `n`. It is the lowest thing there: what is
+    /// below it does nothing, so the clicks go up from there.
+    fn plus(self: *Rig, n: usize) ?Row {
+        const win = self.app.winById(self.win) orelse return null;
+        const shadow = @max(@divTrunc(win.w - win.geo_w, 2), 0);
+        var y = @divTrunc(win.h, 2);
+        while (y > 60 and self.rows().len < n) : (y -= 10) {
+            self.app.clickEx(self.win, @floatFromInt(shadow + 120), @floatFromInt(y), 1, 100, 1) catch return null;
+            self.pump(400);
+        }
+        return self.wait(n, "", 0);
+    }
+
     /// Middle-click the link of the page at `path`, and wait for it to
     /// open behind that page as the last of `n`.
     fn openBehind(self: *Rig, n: usize, path: []const u8) ?Row {
@@ -371,6 +386,46 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
 
     rig.press("ctrl+n");
     if (!rig.count(3)) return "Ctrl+N opened no window with a page in it";
+    return null;
+}
+
+/// The tree sidebar of a `sketerm web` window that shows /one: a tab the
+/// user opens is a root whatever is in front, and is as private as that;
+/// one a page opens is its child.
+pub fn treeWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock: [:0]const u8, port: u16, sidebar_key: []const u8) ?[]const u8 {
+    var rig: Rig = .{ .arena = .init(allocator), .app = app, .sock = sock, .win = win };
+    defer rig.arena.deinit();
+    const one = rig.wait(1, "/one", 1) orelse return "the page of the browser window never had the keyboard";
+    rig.press(sidebar_key);
+    rig.pump(500);
+    const link = rig.openBehind(2, "/one") orelse return "a middle click on a link did not open it behind the page";
+    if (link.pane != one.pane or link.parent != one.view) return "a link's page is not the child of the page it is on";
+    _ = rig.after("ctrl+Tab", 2, "/link") orelse return "Ctrl+Tab did not go to the link's page";
+    const plus_page = rig.plus(3) orelse return "the sidebar's + opened no page";
+    if (plus_page.pane != one.pane) return "the sidebar's + opened a window tab instead of a page";
+    if (plus_page.parent != null) return "the sidebar's + opened its page as a child of the one in front";
+    _ = rig.after("ctrl+w", 2, "/link") orelse return "Ctrl+W on the new page did not go back to the link's";
+    const key_page = rig.after("ctrl+t", 3, "") orelse return "Ctrl+T beside the sidebar opened no page";
+    if (key_page.parent != null) return "Ctrl+T opened its page as a child of the one in front";
+    _ = rig.after("ctrl+w", 2, "/link") orelse return "Ctrl+W on the page of Ctrl+T did not go back to the link's";
+    const target = rig.openInFront(3) orelse return "a link for a new tab did not open one in front";
+    if (target.parent != link.view) return "the page a nested page opened is not its child";
+
+    const private = rig.after("ctrl+shift+n", 4, "") orelse return "Ctrl+Shift+N opened no incognito tab";
+    if (private.pane == one.pane) return "the incognito tab is a page of the ordinary browser";
+    _ = rig.go(4, port, "/secret") orelse return "the incognito tab did not load its page";
+    _ = rig.openBehind(5, "/secret") orelse return "a middle click in the incognito tab did not open the link";
+    _ = rig.after("ctrl+Tab", 5, "/link") orelse return "Ctrl+Tab did not go to the incognito link's page";
+    const secret = rig.plus(6) orelse return "the sidebar's + opened no page in the incognito tab";
+    if (secret.pane != private.pane or secret.parent != null) return "the sidebar's + in the incognito tab opened no root there";
+    if (!secret.private) return "the sidebar's + in an incognito tab opened an ordinary page";
+    for ([_]usize{ 5, 4, 3 }) |left| {
+        rig.press("ctrl+w");
+        if (!rig.count(left)) return "Ctrl+W did not close the incognito tab's pages one by one";
+    }
+    _ = rig.wait(3, "/blank", 0) orelse return "the ordinary browser's page did not come back with the keyboard";
+    const plain = rig.plus(4) orelse return "the sidebar's + opened no page after the incognito tab went";
+    if (plain.private or plain.parent != null) return "the page after the incognito tab is private or a child";
     return null;
 }
 

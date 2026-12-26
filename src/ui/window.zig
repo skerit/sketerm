@@ -4401,7 +4401,7 @@ fn onPageAttached(_: *c.AdwTabView, page: *c.AdwTabPage, _: c_int, user: ?*anyop
                 nested = self.tab_forest.find(page) != null;
             }
         }
-        if (!nested) _ = self.tab_forest.add(page) catch null;
+        if (!nested) @import("wintabforest.zig").addTabRoot(self, page);
         self.forestChanged();
     }
     const child = c.adw_tab_page_get_child(page) orelse return;

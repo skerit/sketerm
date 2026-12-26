@@ -57,6 +57,51 @@ const WebFace = webface.WebFace;
 
 pub const Forest = tabforest.Forest(*WebFace);
 
+/// Where a new page stands in the tree. It says nothing about whose
+/// cookies the page uses: that is `webface.Identity`.
+pub const Place = union(enum) {
+    /// A root, after every other page.
+    last,
+    /// A root, after the whole tree this page is in.
+    after: *WebFace,
+    /// A child of the page that opened it.
+    under: struct { page: *WebFace, pos: tabforest.InsertPos },
+
+    fn plant(self: Place, forest: *Forest, face: *WebFace) !void {
+        // A page that has gone meanwhile leaves the end of the list.
+        _ = switch (self) {
+            .last => try forest.add(face),
+            .after => |page| forest.addRootAfter(face, page) catch try forest.add(face),
+            .under => |u| forest.addChild(face, u.page, u.pos) catch try forest.add(face),
+        };
+    }
+};
+
+test "a page nobody opened is a root, one that a page opened is its child" {
+    const t = std.testing;
+    var pages: [5]WebFace = @splat(.{ .allocator = t.allocator });
+    const root, const nested, const other, const blank, const opened = .{ &pages[0], &pages[1], &pages[2], &pages[3], &pages[4] };
+    var forest = Forest.init(t.allocator);
+    defer forest.deinit();
+    try (Place{ .last = {} }).plant(&forest, root);
+    try (Place{ .under = .{ .page = root, .pos = .last } }).plant(&forest, nested);
+    try (Place{ .last = {} }).plant(&forest, other);
+    try (Place{ .after = nested }).plant(&forest, blank);
+    try (Place{ .under = .{ .page = nested, .pos = .last } }).plant(&forest, opened);
+    var order: std.ArrayList(*WebFace) = .empty;
+    defer order.deinit(t.allocator);
+    try forest.flattenAll(t.allocator, &order);
+    try t.expectEqualSlices(*WebFace, &.{ root, nested, opened, blank, other }, order.items);
+    try t.expectEqual(@as(?*WebFace, null), forest.parentOf(blank));
+    try t.expectEqual(@as(?*WebFace, nested), forest.parentOf(opened));
+
+    var alone = Forest.init(t.allocator);
+    defer alone.deinit();
+    try (Place{ .after = nested }).plant(&alone, blank);
+    try (Place{ .under = .{ .page = nested, .pos = .last } }).plant(&alone, opened);
+    try t.expectEqual(@as(usize, 2), alone.roots.items.len);
+}
+
 /// One page: its face plus the strip label that fronts it. The label
 /// is owned by its widgets (freed by the label box's qdata notify), so
 /// it is only ever borrowed here and dropped on removal.
@@ -138,29 +183,25 @@ pub const Group = struct {
         return self;
     }
 
-    /// Adopt a freshly built face as a page. `opener` nests it under an
-    /// existing page (the tree-style relationship); null makes it a
-    /// root. The new page is made current.
+    /// Adopt a freshly built face as a page, which is made current.
     /// Every fallible step runs BEFORE the widget gets a parent, so a
     /// failure leaves `face.root_box` still floating and the caller's
     /// ref_sink/unref is the correct disposal. Rolling the notebook
     /// page back instead would destroy the box and turn that disposal
     /// into a double free.
-    pub fn adopt(self: *Group, face: *WebFace, opener: ?*WebFace, pos: tabforest.InsertPos) !void {
+    pub fn adopt(self: *Group, face: *WebFace, place: Place) !void {
         try self.pages.ensureUnusedCapacity(self.allocator, 1);
-        if (opener) |op| {
-            if (self.forest.find(op) != null) {
-                _ = self.forest.addChild(face, op, pos) catch try self.forest.add(face);
-            } else {
-                _ = try self.forest.add(face);
-            }
-        } else {
-            _ = try self.forest.add(face);
-        }
+        try place.plant(&self.forest, face);
         errdefer self.forest.remove(face) catch {};
         const label = self.host.addPage(face.root_box, pageTitle(face)) orelse
             return error.OutOfMemory;
         self.pages.appendAssumeCapacity(.{ .face = face, .label = label });
+        switch (place) {
+            // The strip is a flat row: there it is the page beside it.
+            .after => |page| if (self.indexOf(page)) |i|
+                c.gtk_notebook_reorder_child(self.host.notebook, face.root_box, @intCast(i + 1)),
+            .last, .under => {},
+        }
         self.host.setCurrentPage(face.root_box);
         self.refreshChrome();
         self.notifyWindow();
@@ -306,9 +347,27 @@ pub const Group = struct {
         face.deinit();
     }
 
-    /// A new page in this group, nested under `opener`.
+    /// A page that `opener` opens: its child, in its identity and on its
+    /// route. Null for an address from outside sketerm, which is a root in
+    /// the identity on screen.
     pub fn newPage(self: *Group, url: ?[]const u8, opener: ?*WebFace) !*WebFace {
-        return webface.WebFace.attachPage(self.allocator, self, url, opener);
+        if (opener) |page|
+            return webface.WebFace.attachPage(self.allocator, self, url, .{ .under = .{ .page = page, .pos = self.childInsertPos() } }, .of(page));
+        const front = self.active();
+        return webface.WebFace.attachPage(self.allocator, self, url, self.rootPlace(front), .{ .container = if (front) |page| page.container else 0 });
+    }
+
+    /// The blank page of "New Tab". Nothing opened it, so it is a root, but
+    /// it is as private as the page `beside` it, and on the same route.
+    pub fn newBlankPage(self: *Group, beside: ?*WebFace) !*WebFace {
+        return webface.WebFace.attachPage(self.allocator, self, null, self.rootPlace(beside), if (beside) |page| .of(page) else .{});
+    }
+
+    /// Where `new_tab_after_current` puts a root.
+    fn rootPlace(self: *Group, beside: ?*WebFace) Place {
+        const page = beside orelse return .last;
+        const win = self.ownerWindow() orelse return .last;
+        return if (win.config.new_tab_after_current) .{ .after = page } else .last;
     }
 
     /// Show the in-pane strip only when the sidebar is not listing this
@@ -337,6 +396,14 @@ pub const Group = struct {
         if (self.ownerWindow()) |win| win.sidebarNoteWebIcon(face);
     }
 
+    /// Every page in the order the user sees: the tree's while the sidebar
+    /// lists pages, else the strip's.
+    fn appendSeen(self: *Group, allocator: std.mem.Allocator, out: *std.ArrayList(*WebFace)) !void {
+        const tree = if (self.ownerWindow()) |win| win.browserPagesInSidebar() else false;
+        if (tree) return self.forest.flattenAll(allocator, out);
+        for (self.pages.items) |p| try out.append(allocator, p.face);
+    }
+
     /// Snapshot every page for layout persistence, with the nesting
     /// expressed as parent INDICES into the same array (a pointer means
     /// nothing to the next process). Pages that present a view they did
@@ -349,11 +416,14 @@ pub const Group = struct {
         defer kept.deinit(arena);
         const cur = self.active();
         var active_idx: u32 = 0;
-        for (self.pages.items) |p| {
-            if (!p.face.isKept()) continue;
-            if (cur == p.face) active_idx = @intCast(out.items.len);
-            try out.append(arena, try p.face.pageState(arena));
-            try kept.append(arena, p.face);
+        var seen: std.ArrayList(*WebFace) = .empty;
+        defer seen.deinit(arena);
+        try self.appendSeen(arena, &seen);
+        for (seen.items) |face| {
+            if (!face.isKept()) continue;
+            if (cur == face) active_idx = @intCast(out.items.len);
+            try out.append(arena, try face.pageState(arena));
+            try kept.append(arena, face);
         }
         // Second pass: a parent is only referable once every kept page
         // has an index (Forest.parentIndices, shared with the window
@@ -483,7 +553,7 @@ pub const Group = struct {
 
     fn hostNewCb(ctx: ?*anyopaque) void {
         const self = cast.userData(Group, ctx);
-        _ = self.newPage(null, null) catch |err| @import("window.zig").logActionError("new_web_page", err);
+        _ = self.newBlankPage(self.active()) catch |err| @import("window.zig").logActionError("new_web_page", err);
     }
 
     /// A strip drag reordered the pages: keep the model list in the
@@ -589,7 +659,7 @@ pub const Group = struct {
 
     fn onPageMenuNewTab(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
         const cx = cast.userData(PageMenuCtx, user);
-        _ = cx.group.newPage(null, null) catch |err| @import("window.zig").logActionError("new_web_page", err);
+        _ = cx.group.newBlankPage(cx.group.active()) catch |err| @import("window.zig").logActionError("new_web_page", err);
     }
 
     fn onPageMenuReload(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
