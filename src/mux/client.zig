@@ -1089,6 +1089,7 @@ pub const Conn = struct {
         return switch (e) {
             error.UdpProxiedHost => "ssh reaches it through a ProxyJump/ProxyCommand hop, so it has no directly reachable address",
             error.UdpBridgeUnreachable => "the announced UDP port never answered and the NAT hole punch did not connect (filtered UDP, or symmetric NAT)",
+            error.UdpBridgeEnded => "this computer's sketerm-mux ended without connecting: it is an older one than this program, or cannot resolve the address",
             error.SshTransportFailed => "no UDP announcement came back over ssh (remote sketerm-mux too old, or the bootstrap failed)",
             error.UdpRecentlyUnavailable => "UDP failed for this host moments ago; the probe was skipped and will be retried in a few minutes",
             else => @errorName(e),
@@ -1408,6 +1409,8 @@ pub const Conn = struct {
     /// `udp_host:port` and complete the hello/welcome probe.
     /// `punch_fd >= 0` hands the pre-bound punch socket to the
     /// bridge (ssh-bootstrap path only; the ticket path has no punch).
+    /// A bridge from before `KEY_ON_STDIN` ends at once: no UDP then,
+    /// rather than the key among the arguments.
     fn connectUdpBridge(
         allocator: std.mem.Allocator,
         udp_host: []const u8,
@@ -1420,8 +1423,10 @@ pub const Conn = struct {
         const mux_bin = findMuxBinary(&mux_bin_buf);
         var port_z_buf: [16:0]u8 = undefined;
         const port_z = std.fmt.bufPrintSentinel(&port_z_buf, "{s}", .{port}, 0) catch return error.SshTransportFailed;
-        var key_z_buf: [128:0]u8 = undefined;
-        const key_z = std.fmt.bufPrintSentinel(&key_z_buf, "{s}", .{keyhex}, 0) catch return error.SshTransportFailed;
+        var key_line: [rudp.KEY_LEN * 2 + 1]u8 = undefined;
+        if (keyhex.len + 1 != key_line.len) return error.SshTransportFailed;
+        @memcpy(key_line[0..keyhex.len], keyhex);
+        key_line[keyhex.len] = '\n';
         var bh_z_buf: [256:0]u8 = undefined;
         const bh_z = std.fmt.bufPrintSentinel(&bh_z_buf, "{s}", .{udp_host}, 0) catch return error.BadPath;
 
@@ -1432,7 +1437,7 @@ pub const Conn = struct {
         // own socket, and merely loses the punch — never the connect.
         var fd_z_buf: [16:0]u8 = undefined;
         var argv2 = [_:null]?[*:0]const u8{
-            mux_bin, selfexec.Mode.udp_connect.flag().?.ptr, bh_z.ptr, port_z.ptr, key_z.ptr, null, null,
+            mux_bin, selfexec.Mode.udp_connect.flag().?.ptr, bh_z.ptr, port_z.ptr, rudp.KEY_ON_STDIN, null, null,
         };
         if (punch_fd >= 0) {
             if (std.fmt.bufPrintSentinel(&fd_z_buf, "{d}", .{punch_fd}, 0)) |fz| {
@@ -1448,10 +1453,14 @@ pub const Conn = struct {
         // distinct from "the remote never announced", and the only
         // thing that distinguishes filtered/NAT-mapped UDP for the
         // fallback message.
-        conn.sendHello() catch return error.UdpBridgeUnreachable;
+        const began = nowMs();
+        if (!@import("../util/fdio.zig").writeAll(conn.fd, &key_line)) return error.UdpBridgeEnded;
+        conn.sendHello() catch return error.UdpBridgeEnded;
         const remain = deadline - nowMs();
         if (remain <= 0) return error.UdpBridgeUnreachable;
-        const w = conn.recvExpectFor(&.{.welcome}, remain) catch return error.UdpBridgeUnreachable;
+        const w = conn.recvExpectFor(&.{.welcome}, remain) catch |err|
+            // A bridge that hears nothing holds out far longer than this.
+            return if (err == error.Disconnected and nowMs() - began < 3_000) error.UdpBridgeEnded else error.UdpBridgeUnreachable;
         defer w.deinit(allocator);
         conn.applyWelcome(allocator, w.payload);
         conn.transport = .udp;

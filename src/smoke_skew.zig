@@ -39,6 +39,7 @@ const lifetime = @import("util/lifetime.zig");
 const platform = @import("util/platform.zig");
 const pathz = @import("util/pathz.zig");
 const nowMs = @import("util/clock.zig").nowMs;
+const unsetEnv = @import("util/env.zig").unset;
 const muxrig = @import("smoke/muxrig.zig");
 const client_mod = @import("mux/client.zig");
 const mux_cli = @import("ipc/mux_cli.zig");
@@ -347,6 +348,55 @@ fn shutdown(allocator: std.mem.Allocator, sock: []const u8, broker: c.pid_t, chi
     }
 }
 
+fn writeScript(path: [:0]const u8, comptime body: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    @import("util/atomicwrite.zig").writeFile(path, std.fmt.bufPrint(&buf, body, args) catch unreachable, 0o700) catch
+        fail("cannot write {s}", .{path});
+}
+
+/// UDP to a computer whose sketerm-mux is `listener`, through `bridge` on this one.
+fn udp(allocator: std.mem.Allocator, w: *const World, listener: []const u8, bridge: []const u8) !void {
+    var buf: [128:0]u8 = undefined;
+    const ssh = std.fmt.bufPrintSentinel(&buf, "{s}/ssh", .{w.dir()}, 0) catch unreachable;
+    writeScript(ssh,
+        \\#!/bin/sh
+        \\[ "$1" = -G ] && {{ echo hostname 127.0.0.1; exit 0; }}
+        \\exec "{s}" --udp-listen --socket "{s}"
+        \\
+    , .{ listener, w.sock() });
+    setenvZ("SKETERM_SSH", ssh);
+    defer _ = unsetEnv("SKETERM_SSH");
+    setenvZ("SKETERM_MUX_BIN", bridge);
+    defer _ = unsetEnv("SKETERM_MUX_BIN");
+    var conn = try client_mod.Conn.connectUdp(allocator, "skew-host", null);
+    defer conn.deinit();
+    try conn.sendFrame(.list, "");
+    (try conn.recvExpectFor(&.{.welcome}, STEP_MS)).deinit(allocator);
+}
+
+/// `forward` and `reverse` of the UDP path: the key goes to the bridge over
+/// stdin, and was an argument before.
+fn udpForward(allocator: std.mem.Allocator, w: *const World, short: []const u8, old_bin: []const u8, head_bin: []const u8) void {
+    step("{s} forward: UDP to the old computer", .{short});
+    udp(allocator, w, old_bin, head_bin) catch |err| fail("{s}", .{@errorName(err)});
+    step("{s} forward: UDP with an old sketerm-mux beside this build's client says so at once", .{short});
+    const began = nowMs();
+    if (udp(allocator, w, old_bin, old_bin)) fail("an old bridge took the key from stdin", .{}) else |err| if (err != error.UdpBridgeEnded or nowMs() - began > 5_000) fail("{s} after {d} ms", .{ @errorName(err), nowMs() - began });
+}
+
+fn udpReverse(allocator: std.mem.Allocator, w: *const World, short: []const u8, old_bin: []const u8, head_bin: []const u8) void {
+    step("{s} reverse: UDP from an old computer", .{short});
+    var buf: [128:0]u8 = undefined;
+    const as_before = std.fmt.bufPrintSentinel(&buf, "{s}/key-in-args", .{w.dir()}, 0) catch unreachable;
+    writeScript(as_before,
+        \\#!/bin/sh
+        \\read -r key
+        \\exec "{s}" "$1" "$2" "$3" "$key"
+        \\
+    , .{old_bin});
+    udp(allocator, w, head_bin, as_before) catch |err| fail("{s}", .{@errorName(err)});
+}
+
 fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [:0]const u8, head_bin: [:0]const u8) void {
     var w: World = .{};
     w.init(n);
@@ -359,6 +409,8 @@ fn forward(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     const before = spawnShell(allocator, w.sock(), marker);
     step("{s} forward: this build's GUI attach through the old broker", .{short});
     guiAttach(allocator, w.sock(), marker, 1, true);
+
+    udpForward(allocator, &w, short, old_bin, head_bin);
 
     step("{s} forward: this build's client hands the old broker over", .{short});
     {
@@ -401,6 +453,7 @@ fn reverse(allocator: std.mem.Allocator, n: usize, short: []const u8, old_bin: [
     const before = spawnShell(allocator, w.sock(), marker);
     if (!before.machine or before.argc != 3 or before.started_ms == 0) fail("this build does not list what its session was started with", .{});
     if (!hostListed(allocator, w.sock())) fail("this build's worker does not list the whole computer", .{});
+    udpReverse(allocator, &w, short, old_bin, head_bin);
     step("{s} reverse: this build's broker stays when an old client asks", .{short});
     oldClientAsks(allocator, w.sock(), head_pid);
     step("{s} reverse: this build's broker hands over", .{short});

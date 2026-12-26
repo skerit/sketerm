@@ -210,7 +210,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 allocator,
                 std.mem.span(argv[i + 1]),
                 std.mem.span(argv[i + 2]),
-                std.mem.span(argv[i + 3]),
+                argv[i + 3],
                 if (i + 4 < argv.len) std.mem.span(argv[i + 4]) else null,
             );
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
@@ -468,16 +468,38 @@ fn runUdpListen(allocator: std.mem.Allocator, port_range: ?[2]u16, sock_path: ?[
     return bridgeUdp(allocator, &chan, &out, udp_fd, unix_fd, unix_fd, true, nowMs() + 60_000, null, 30_000);
 }
 
-/// `--udp-connect <ip> <port> <keyhex> [fd]`: run on the LOCAL side
+/// The key of `--udp-connect` as bytes: read from stdin and not a byte more,
+/// for the client's frames follow it, or taken from the argument a client
+/// from before that passes, which is blotted out for whoever lists processes.
+fn takeConnectKey(arg: [*:0]const u8) ?[rudp.KEY_LEN]u8 {
+    const cc = @import("c.zig").c;
+    const word = std.mem.span(arg);
+    if (!std.mem.eql(u8, word, rudp.KEY_ON_STDIN)) {
+        const key = rudp.keyFromHex(word);
+        @memset(@constCast(word), '-');
+        return key;
+    }
+    var line: [rudp.KEY_LEN * 2 + 1]u8 = undefined;
+    var len: usize = 0;
+    while (len < line.len) {
+        const n = cc.read(0, line[len..].ptr, line.len - len);
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        if (n <= 0) return null;
+        len += @intCast(n);
+    }
+    return if (line[line.len - 1] == '\n') rudp.keyFromHex(line[0 .. line.len - 1]) else null;
+}
+
+/// `--udp-connect <ip> <port> <keyhex or -> [fd]`: run on the LOCAL side
 /// as a transport child (socketpair on stdin/stdout, like --proxy).
 /// `fd` is an inherited pre-bound UDP socket — its port is what the
 /// client's punch line announced, so using it (instead of a fresh
 /// socket) is what makes the remote's punch target real.
-fn runUdpConnect(allocator: std.mem.Allocator, host: []const u8, port_s: []const u8, keyhex: []const u8, fd_s: ?[]const u8) u8 {
+fn runUdpConnect(allocator: std.mem.Allocator, host: []const u8, port_s: []const u8, key_arg: [*:0]const u8, fd_s: ?[]const u8) u8 {
     const cc = @import("c.zig").c;
     platform.ignoreSigpipe();
 
-    const key = rudp.keyFromHex(keyhex) orelse return 1;
+    const key = takeConnectKey(key_arg) orelse return 1;
     const port = std.fmt.parseInt(u16, port_s, 10) catch return 1;
 
     var host_z: [256:0]u8 = undefined;

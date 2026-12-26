@@ -55,6 +55,17 @@ fn connectStage(allocator: std.mem.Allocator, label: []const u8) void {
     std.debug.print("smoke-udp: {s} ok\n", .{label});
 }
 
+/// Whether `needle` is among the arguments of any process, as any user sees them.
+fn argsShow(needle: []const u8) bool {
+    const f = c.popen("ps -ww -A -o args=", "r") orelse fail("ps");
+    defer _ = c.pclose(f);
+    var line: [8192]u8 = undefined;
+    while (c.fgets(&line, line.len, f) != null) {
+        if (std.mem.indexOf(u8, std.mem.sliceTo(&line, 0), needle) != null) return true;
+    }
+    return false;
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     _ = c.signal(c.SIGPIPE, &sigNoop);
     // This binary hosts a daemon; answer the keeper re-exec like the
@@ -212,6 +223,26 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (conn2.transport != .udp) fail("ticket transport is not udp");
         conn2.sendFrame(.list, "") catch fail("ticket list send");
         (conn2.recvExpectFor(&.{.welcome}, 10_000) catch fail("ticket list reply")).deinit(allocator);
+        if (!argsShow("--udp-connect 127.0.0.1")) fail("the bridge is not in the process list this looks at");
+        if (argsShow(ticket.keyhex())) fail("the key of a live connection is in the process list");
+
+        // A client from before the key went over stdin passes it as an argument.
+        const again = conn.requestUdpTicket(null, 15_000) catch fail("second ticket");
+        var old_buf: [176:0]u8 = undefined;
+        const old = std.fmt.bufPrintSentinel(&old_buf, "{s}/mux-key-in-args", .{dir}, 0) catch unreachable;
+        var body_buf: [512]u8 = undefined;
+        writeScript(old, std.fmt.bufPrint(&body_buf,
+            \\#!/bin/sh
+            \\read -r key
+            \\exec "{s}" "$1" "$2" "$3" "$key"
+            \\
+        , .{argv[1]}) catch unreachable);
+        _ = c.setenv("SKETERM_MUX_BIN", old.ptr, 1);
+        var conn3 = client_mod.Conn.connectUdpTicket(allocator, "smoke-udp-host", again) catch fail("a bridge that gets its key as an argument");
+        defer conn3.deinit();
+        _ = c.setenv("SKETERM_MUX_BIN", argv[1], 1);
+        if (argsShow(again.keyhex())) fail("a key passed as an argument stays in the process list");
+        _ = c.unlink(old.ptr);
         _ = c.unlink(ssh4.ptr);
         std.debug.print("smoke-udp: brokered ticket connect (no ssh bootstrap) ok\n", .{});
     }

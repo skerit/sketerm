@@ -33,6 +33,14 @@ Transports, all speaking the same protocol:
   <port>` on ssh stdin, the remote pre-aims its channel at the `$SSH_CONNECTION` address so its
   sealed keepalives double as punch probes; old binaries on either end ignore all of it. `zig
   build smoke-udp` proves the traversal with a wrong-announced-port stage.
+- **The key of a UDP connection is never an argument.** Every user of a computer reads those. The
+  remote side makes the key and it travels on the bootstrap's stdout, inside ssh, or in a
+  `udp_ticket` frame. The local bridge gets `-` in its place (`rudp.KEY_ON_STDIN`) and reads
+  exactly one line of 64 hex digits from stdin before the first frame. An older client passes the
+  key itself: the bridge takes it and blots the argument out. An older bridge beside a newer
+  client ends at once, `UdpBridgeEnded`: a plain host goes on over ssh and says why, a `udp:` one
+  fails with that, and nothing puts the key back among the arguments. `smoke-udp` looks at `ps`,
+  `test-skew` runs real old bridges and listeners both ways.
 - **Routes** (`route:[tor:]<hop>[/<hop>...][#<instance>]`, `sshroute.RouteSpec`, the one grammar
   home; `/` and `#` cannot occur in a destination, so no bare host, `user@host`,
   `udp:`/`ssh:`/`tor:` or `sock:` spec parses as one, and a single hop without an instance is

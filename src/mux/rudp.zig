@@ -598,6 +598,10 @@ pub fn keyFromHex(s: []const u8) ?[KEY_LEN]u8 {
     return key;
 }
 
+/// In the key's place on the `--udp-connect` command line: it is the first
+/// line of the bridge's stdin, since every user can read a process's arguments.
+pub const KEY_ON_STDIN = "-";
+
 /// A parsed "SKETERM-UDP <port> <keyhex>" bootstrap announcement.
 /// `keyhex` points into the caller's line.
 pub const Announce = struct { port: u16, keyhex: []const u8 };
