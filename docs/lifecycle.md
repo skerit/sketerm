@@ -557,7 +557,8 @@ state:
   is open, and it and the stream share a counted `Fetch` that the last of
   the two frees,
 - durable-tab restore and mux tab listing (`src/ui/muxtabs.zig`),
-- asking other computers what runs there, and ending a session
+- asking other computers what runs there, asking the daemon here which
+  assistants it knows on them, and ending a session
   (`src/ui/machinewatch.zig`),
 - assistant roster fetches (`src/ui/assistants.zig`),
 - asking a leftover local daemon (`src/ui/daemonnotice.zig`),

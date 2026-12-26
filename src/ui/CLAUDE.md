@@ -165,6 +165,8 @@ flock; text of any other window goes to the owner or waits for it.
 
 - **Looking must never cost a login**: a computer with an open session is asked over that
   session's connection (`Terminal.requestHostList`).
+- A daemon from before 23 December 2026 does not tell which assistant is in a session. The daemon
+  of THIS computer is asked instead (`src/machines/peers.zig`), never the other one a second time.
 - An attached connection's plain `.list` answers for ITS SESSION ONLY (the worker does); only a
   reply with `scope: "host"` may replace what is remembered.
 - Closing a tab forgets its session, closing a WINDOW must not: a logout closes every window
