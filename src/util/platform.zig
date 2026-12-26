@@ -532,6 +532,37 @@ pub fn onOwnDisk(fd: c_int) bool {
     };
 }
 
+/// Whether `syncDisk` can take the place of an `fsync` for each file: on a disk
+/// of this computer, and only since Linux 5.8 does it tell that a write failed.
+pub fn syncsWholeDisk(fd: c_int) bool {
+    if (!is_linux) return false;
+    var uts: std.os.linux.utsname = undefined;
+    if (std.os.linux.errno(std.os.linux.uname(&uts)) != .SUCCESS) return false;
+    return releaseAtLeast(std.mem.sliceTo(&uts.release, 0), 5, 8) and onOwnDisk(fd);
+}
+
+fn releaseAtLeast(release: []const u8, major: u32, minor: u32) bool {
+    var it = std.mem.tokenizeAny(u8, release, ".-+");
+    const a = std.fmt.parseInt(u32, it.next() orelse return false, 10) catch return false;
+    const b = std.fmt.parseInt(u32, it.next() orelse return false, 10) catch return false;
+    return a > major or (a == major and b >= minor);
+}
+
+test "a kernel release is compared by its numbers" {
+    const t = std.testing;
+    for ([_][]const u8{ "5.8.0", "5.10.0-21-amd64", "6.1", "7.3.6-zen1-2-zen" }) |new| try t.expect(releaseAtLeast(new, 5, 8));
+    for ([_][]const u8{ "5.4.0-200-generic", "4.19.1", "5", "", "x.y" }) |old| try t.expect(!releaseAtLeast(old, 5, 8));
+}
+
+/// Put everything that was written to the disk of `fd` on it.
+/// @return false when that failed, also for a write since `fd` was opened.
+pub fn syncDisk(fd: c_int) bool {
+    if (!is_linux) return false;
+    const err = std.os.linux.errno(std.os.linux.syncfs(fd));
+    if (err != .SUCCESS) std.c._errno().* = @intFromEnum(err);
+    return err == .SUCCESS;
+}
+
 pub fn pathOnOwnDisk(path: [*:0]const u8) bool {
     const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NONBLOCK | c.O_NOFOLLOW);
     if (fd < 0) return false;

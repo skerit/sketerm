@@ -134,6 +134,44 @@ test "a folder that holds another disk is not deleted, replaced or moved elsewhe
     );
 }
 
+/// Runs jobs with a record of what they put on the disk: `order` is the renames and syncs of the last one,
+/// which ends with those of its record.
+const traced =
+    \\command -v strace >/dev/null && strace -qq -o log true 2>/dev/null || { echo skip; exit; }
+    \\printf '#!/bin/sh\nexec strace -f -qq -e trace=/rename,fsync,syncfs,ioctl -o "%s/log" "%s" "$@"\n' "$PWD" "$mux" > traced
+    \\chmod +x traced; mux=$PWD/traced
+    \\order() { echo $(sed -nE 's/.*RENAME_EXCHANGE.*/swap/p;t;s/^[0-9]* *(fsync|syncfs|rename)[a-z0-9]*\(.*/\1/p' log | uniq); }
+    \\many() { mkdir -p $1; for i in $(seq 24); do echo $1$i > $1/$i; done; }
+    \\
+;
+
+test "a copy of many files is on the disk before it counts, and each of a few is" {
+    try expect(traced ++
+        \\many new; mkdir few there on; echo a > few/a; echo old > there/7; mkdir there/far; mkdir new/far; echo b > new/far/b
+        \\job copy new to; order; job copy new there; order; cat there/7
+        \\job copy new there '"dir_mode":"replace"'; order | sed 's/swap.*/swap/'
+        \\job copy new on '"conflict":"skip"'; order | tr ' ' '\n' | sort -u
+        \\job copy few to2; order; mkdir to3 to3/far; mount -t tmpfs none to3/far; job copy new to3; order
+        \\
+    ,
+        \\done
+        \\rename syncfs fsync rename fsync
+        \\done
+        \\rename fsync rename syncfs fsync rename fsync
+        \\new7
+        \\done
+        \\rename syncfs swap
+        \\done
+        \\fsync
+        \\rename
+        \\done
+        \\fsync rename fsync rename fsync rename fsync
+        \\done
+        \\rename fsync rename fsync rename syncfs fsync rename fsync
+        \\
+    );
+}
+
 test "a btrfs volume inside a folder is a folder, and a read-only snapshot is named" {
     try expect(
         \\mkdir -p "$(dirname "$3")"; btrfs subvolume create "$3" >/dev/null 2>&1 || { echo skip; exit; }
