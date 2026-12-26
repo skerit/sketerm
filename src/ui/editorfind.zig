@@ -234,7 +234,7 @@ pub fn step(view: *EditorView, forward: bool) void {
     const m = tab.matches[idx];
     tab.sels.keepPrimaryOnly();
     tab.sels.sels.items[0] = .{ .anchor = m.start, .head = m.end };
-    tab.goal_x = null;
+    tab.sels.forgetGoals();
     // A match inside a folded region unfolds it, for the same reason
     // goto does.
     view.revealCaretLines(tab);

@@ -7,7 +7,9 @@
 //! longer on its default; the find bar's Replace All (Ctrl+H, Tab to the
 //! replace entry, Ctrl+Alt+Enter) is one undo step; Go to Line (Ctrl+G)
 //! puts the caret on the line typed; a fold (Ctrl+Shift+[) is stepped
-//! over by Down; and a project Replace (Ctrl+Shift+H, preview, Ctrl+Enter)
+//! over by Down; carets added below (Ctrl+Alt+Down) stand at the same column
+//! past a short line and on the next row of a wrapped one; and a project
+//! Replace (Ctrl+Shift+H, preview, Ctrl+Enter)
 //! edits BUFFERS, open and unopened files alike, writing nothing to disk
 //! until Save All. Ctrl+P opens the file whose name was typed in part, at
 //! the line typed after it, and Ctrl+P, Enter goes back. In Markdown Enter
@@ -185,6 +187,28 @@ pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]const u
         if (key(app, "down")) |e| return e;
         if (typed(app, "X")) |e| return e;
         if (waitText(&ctx, pane, "def f():\n    a = 1\n    b = 2\nXc = 3\n", "Down after Ctrl+Shift+[ did not step over the folded body")) |e| return e;
+    }
+
+    // ---- carets added below: past a short line, then on a wrapped line's next row
+    {
+        const path = std.fmt.allocPrint(a, "{s}/carets.md", .{dir}) catch return "fmt";
+        if (!el.writeFile(path, "abcd\nx\nabcd" ++ &@as([600]u8, @splat('a')) ++ "\n")) return "could not write carets.md";
+        const pane = ctx.open(path) orelse return "new-editor-tab for carets.md failed";
+        _ = ctx.waitInfo(pane, 0) orelse return "carets.md never finished loading";
+        if (!ctx.focus(pane)) return "could not focus carets.md";
+        for ([_][]const u8{ "right", "right", "right", "ctrl+alt+down", "ctrl+alt+down", "ctrl+alt+down" }) |k| app.pressKey(null, k) catch return "injecting a key failed";
+        app.typeText(null, "X") catch return "typing failed";
+        const by = clock.nowMs() + patience.wait(10_000);
+        while (true) {
+            const now = ctx.text(pane) orelse "";
+            // The fourth is on the last line too: a row down, not a line.
+            if (std.mem.startsWith(u8, now, "abcXd\nxX\nabcXd") and std.mem.count(u8, now, "X") == 4) break;
+            if (clock.nowMs() > by) {
+                std.debug.print("smoke-e2e editor-ops: the document is '{s}'\n", .{now});
+                return "Ctrl+Alt+Down three times did not add a caret on each of the next three rows, at the same column";
+            }
+            _ = app.pumpOnce(50);
+        }
     }
 
     // ---- project Replace: buffers only, until Save All

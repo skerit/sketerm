@@ -13,6 +13,9 @@ const tr = @import("transaction.zig");
 pub const Selection = struct {
     anchor: usize,
     head: usize,
+    /// Where up and down want the head to be on its row, in px. Kept over a row
+    /// that is too short; any other move or an edit forgets it (`forgetGoals`).
+    goal_x: ?f32 = null,
 
     pub fn caret(pos: usize) Selection {
         return .{ .anchor = pos, .head = pos };
@@ -86,6 +89,10 @@ pub const SelectionSet = struct {
         }
     }
 
+    pub fn forgetGoals(self: *SelectionSet) void {
+        for (self.sels.items) |*s| s.goal_x = null;
+    }
+
     /// Collapses to only the primary selection.
     pub fn keepPrimaryOnly(self: *SelectionSet) void {
         const p = self.primary();
@@ -124,10 +131,12 @@ pub const SelectionSet = struct {
                 const ns = @min(prev.start(), s.start());
                 const ne = @max(prev.end(), s.end());
                 const reversed = prev.anchor > prev.head;
-                items[w - 1] = if (reversed)
-                    .{ .anchor = ne, .head = ns }
-                else
-                    .{ .anchor = ns, .head = ne };
+                const head = if (reversed) ns else ne;
+                items[w - 1] = .{
+                    .anchor = if (reversed) ne else ns,
+                    .head = head,
+                    .goal_x = if (head == prev.head) prev.goal_x else s.goal_x,
+                };
                 if (is_primary) {
                     new_primary = w - 1;
                     primary_found = true;

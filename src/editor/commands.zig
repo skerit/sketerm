@@ -216,8 +216,8 @@ pub fn info(cmd: Command) Info {
             .describe = "Select every match of the selected text (or the word at the caret).",
             .accels = &.{"<Control><Shift>l"},
         },
-        .add_caret_above => .{ .label = "Add Caret Above", .describe = "Add a caret on the line above each caret, same column.", .accels = &.{"<Control><Alt>Up"} },
-        .add_caret_below => .{ .label = "Add Caret Below", .describe = "Add a caret on the line below each caret, same column.", .accels = &.{"<Control><Alt>Down"} },
+        .add_caret_above => .{ .label = "Add Caret Above", .describe = "Add a caret on the row above each caret, at the same column.", .accels = &.{"<Control><Alt>Up"} },
+        .add_caret_below => .{ .label = "Add Caret Below", .describe = "Add a caret on the row below each caret, at the same column.", .accels = &.{"<Control><Alt>Down"} },
         .split_selection_lines => .{
             .label = "Split Selection into Line Carets",
             .describe = "Replace each selection with one caret at the end of every line it covers.",
@@ -1108,27 +1108,6 @@ pub fn selectAllOccurrences(alloc: Allocator, doc: *Document, sels: *SelectionSe
     return matches.items.len;
 }
 
-/// Add a caret one line above/below each existing caret, same byte
-/// column (clamped to the target line, snapped to a UTF-8 boundary).
-/// Byte columns, not visual columns: a tab counts as one.
-pub fn addCaretVertical(alloc: Allocator, doc: *Document, sels: *SelectionSet, down: bool) !void {
-    const line_count = doc.rope.lineCount();
-    var to_add: std.ArrayList(Selection) = .empty;
-    defer to_add.deinit(alloc);
-    for (sels.sels.items) |s| {
-        const lc = doc.rope.offsetToLineCol(s.head);
-        if (!down and lc.line == 0) continue;
-        if (down and lc.line + 1 >= line_count) continue;
-        const target = if (down) lc.line + 1 else lc.line - 1;
-        const start = doc.rope.lineToOffset(target);
-        const end = lineEndOf(doc, target);
-        const col = s.head - doc.rope.lineToOffset(lc.line);
-        const off = snapBoundary(doc, @min(start + col, end));
-        try to_add.append(alloc, Selection.caret(off));
-    }
-    for (to_add.items) |s| try sels.add(alloc, s);
-}
-
 /// Shift+Alt+I: replace each range selection with one caret at the
 /// end of every line it covers. Carets pass through unchanged.
 pub fn splitSelectionIntoLines(alloc: Allocator, doc: *Document, sels: *SelectionSet) !void {
@@ -1597,19 +1576,6 @@ test "commands skip occurrence: the newest one moves on, and stays the primary" 
     try testing.expect(try skipOccurrence(testing.allocator, &s.doc, &s.sels));
     try s.expect("^x|1 x2 ^x|3");
     try testing.expectEqual(@as(usize, 6), s.sels.primary().start());
-}
-
-test "commands add caret below: a short line clamps it, and nothing is below the last one" {
-    var s = try Sheet.init("long li|ne\nab\nlonger line");
-    defer s.deinit();
-    for ([_][]const u8{
-        "long li|ne\nab|\nlonger line",
-        "long li|ne\nab|\nlo|nger line",
-        "long li|ne\nab|\nlo|nger line",
-    }) |want| {
-        try addCaretVertical(testing.allocator, &s.doc, &s.sels, true);
-        try s.expect(want);
-    }
 }
 
 test "commands split a selection into line ends, and select a block of columns" {

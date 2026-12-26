@@ -726,7 +726,7 @@ const PARTS = [_]Part{
         stage(offloadTraceStage, .{ .app, .win }, null),
     } },
     .{ .name = "EDITOR_OPS", .stages = &.{
-        stage(editorops_stage.stage, .{ .app, .sock, .rt }, "editor ops: rebound join_lines on its config chord, find-bar Replace All in one undo step, Go to Line, a fold stepped over, project Replace in buffers until Save All, a file picked by name, a Markdown list written and its link followed"),
+        stage(editorops_stage.stage, .{ .app, .sock, .rt }, "editor ops: rebound join_lines on its config chord, find-bar Replace All in one undo step, Go to Line, a fold stepped over, carets added below past a short line, project Replace in buffers until Save All, a file picked by name, a Markdown list written and its link followed"),
     } },
     .{
         .name = "WEB_PAGES",

@@ -46,7 +46,7 @@ key. Defaults follow VS Code / Sublime muscle memory where one exists.
 | `select_next_occurrence` | Ctrl+D | Caret grows to its word first; then adds the next literal match, wrapping |
 | `skip_occurrence` | Ctrl+Alt+D | Drops the newest occurrence and takes the next match (VS Code's Ctrl+K Ctrl+D is a chord sequence, which the binding table does not model) |
 | `select_all_occurrences` | Ctrl+Shift+L | Match count reported on the status line |
-| `add_caret_above` | Ctrl+Alt+Up | Byte column, clamped to the target line |
+| `add_caret_above` | Ctrl+Alt+Up | One screen row up from each caret, at the column that caret wants: a short line does not forget it (as with Up and Down) |
 | `add_caret_below` | Ctrl+Alt+Down | |
 | `split_selection_lines` | Shift+Alt+I | One caret at the end of each covered line |
 | `select_all` | Ctrl+A | |

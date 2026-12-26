@@ -314,7 +314,6 @@ pub const ETab = struct {
     /// language, until somebody chose (`wrap_chosen`).
     wrap: bool = false,
     wrap_chosen: bool = false,
-    goal_x: ?f32 = null,
     /// Find-bar state, per tab so switching tabs keeps each one's
     /// matches. Matches are owned.
     matches: []search.Match = &.{},
@@ -489,7 +488,7 @@ pub const ETab = struct {
             self.anchor.line = viewfollow.line(doc, edits, self.anchor.line);
             viewfollow.carets(&self.sels, doc, edits);
             self.sel_stack.clear();
-            self.goal_x = null;
+            self.sels.forgetGoals();
             // Not shown yet: the place it waits with is a place in this text all the same.
             if (self.want_cursor) |at| self.want_cursor = tr.mapOffset(edits, @min(at, doc.rope.len()), .other);
             if (self.want_top_line) |l| self.want_top_line = viewfollow.line(doc, edits, l);
@@ -1647,7 +1646,7 @@ pub const EditorView = struct {
             return;
         }
         tab.sels.normalize();
-        tab.goal_x = null;
+        tab.sels.forgetGoals();
         self.afterMove(tab);
     }
 
@@ -1911,7 +1910,7 @@ pub const EditorView = struct {
         if (tab.sels.sels.items.len == 0) {
             tab.sels.sels.append(self.allocator, Selection.caret(off)) catch return;
         } else tab.sels.sels.items[0] = Selection.caret(off);
-        tab.goal_x = null;
+        tab.sels.forgetGoals();
         // Jumping to a line inside a folded region opens it — a goto
         // that leaves the caret invisible is a bug, not a feature.
         self.revealCaretLines(tab);
@@ -3154,12 +3153,12 @@ pub const EditorView = struct {
     /// edit takes, so highlighting, folds, find results and the server
     /// itself all follow.
     pub fn afterExternalEdit(self: *EditorView, tab: *ETab) void {
-        tab.goal_x = null;
+        tab.sels.forgetGoals();
         self.afterDocEdit(tab);
     }
 
     pub fn afterExternalMove(self: *EditorView, tab: *ETab) void {
-        tab.goal_x = null;
+        tab.sels.forgetGoals();
         self.afterMove(tab);
     }
 
@@ -3201,7 +3200,7 @@ pub const EditorView = struct {
         if (tab.sels.sels.items.len == 0) {
             tab.sels.sels.append(self.allocator, Selection.caret(off)) catch return;
         } else tab.sels.sels.items[0] = Selection.caret(off);
-        tab.goal_x = null;
+        tab.sels.forgetGoals();
         self.revealCaretLines(tab);
         self.refresh(tab);
     }
@@ -4527,7 +4526,7 @@ pub const EditorView = struct {
     fn insertText(self: *EditorView, tab: *ETab, text: []const u8) void {
         if (self.hold(tab, .{ .pasted = text })) return;
         vm.insertText(self.allocator, tab.doc, &tab.sels, text) catch return;
-        tab.goal_x = null;
+        tab.sels.forgetGoals();
         self.afterDocEdit(tab);
     }
 
@@ -4554,12 +4553,12 @@ pub const EditorView = struct {
             switch (ecmd.autoClose(self.allocator, tab.doc, &tab.sels, text[0], gate) catch .not_handled) {
                 .not_handled => {},
                 .typed_over => {
-                    tab.goal_x = null;
+                    tab.sels.forgetGoals();
                     self.afterMove(tab);
                     return;
                 },
                 .inserted_pair, .surrounded => {
-                    tab.goal_x = null;
+                    tab.sels.forgetGoals();
                     self.afterDocEdit(tab);
                     if (self.lsp) |m| m.maybeTrigger(text);
                     return;
@@ -4649,30 +4648,25 @@ pub const EditorView = struct {
         return .{ .line = line, .row = @intCast(@max(0, row)) };
     }
 
-    /// Up/down by VISUAL row (a wrapped line is several rows),
-    /// preserving the goal column through the layout's caret x.
-    fn moveVertical(self: *EditorView, tab: *ETab, delta: isize, extend: bool) void {
-        var goal_set = tab.goal_x;
-        for (tab.sels.sels.items) |*s| {
-            const cv = self.caretVisual(tab, s.head);
-            const use_x = goal_set orelse cv.x;
-            if (goal_set == null) goal_set = cv.x;
-            var head: usize = undefined;
-            if (self.stepVisualRow(tab, .{ .line = cv.line, .row = cv.row }, delta)) |tp| {
-                const tstart = tab.doc.rope.lineToOffset(tp.line);
-                if (tab.layout.line(tab.doc, tp.line)) |tll| {
-                    head = tll.byte_start + Layout.xToByte(tll, tp.row, use_x);
-                } else |_| {
-                    head = tstart;
-                }
-            } else {
-                head = if (delta < 0) 0 else tab.doc.rope.len();
-            }
-            s.head = head;
-            if (!extend) s.anchor = head;
+    /// The screen rows of a tab, for `vm.moveVertical` and `vm.addCaretVertical`.
+    const TabRows = struct {
+        view: *EditorView,
+        tab: *ETab,
+
+        pub fn xOf(self: TabRows, offset: usize) f32 {
+            return self.view.caretVisual(self.tab, offset).x;
         }
-        tab.goal_x = goal_set;
-        tab.sels.normalize();
+
+        pub fn step(self: TabRows, offset: usize, delta: isize, x: f32) ?usize {
+            const from = self.view.caretVisual(self.tab, offset);
+            const to = self.view.stepVisualRow(self.tab, .{ .line = from.line, .row = from.row }, delta) orelse return null;
+            const ll = self.tab.layout.line(self.tab.doc, to.line) catch return self.tab.doc.rope.lineToOffset(to.line);
+            return ll.byte_start + Layout.xToByte(ll, to.row, x);
+        }
+    };
+
+    fn moveVertical(self: *EditorView, tab: *ETab, delta: isize, extend: bool) void {
+        vm.moveVertical(tab.doc, &tab.sels, TabRows{ .view = self, .tab = tab }, delta, extend);
         self.noteActivity();
         self.ensureCaretVisible(tab);
         self.updateStatus();
@@ -4836,13 +4830,13 @@ pub const EditorView = struct {
         switch (keyval) {
             c.GDK_KEY_Left, c.GDK_KEY_KP_Left => {
                 vm.moveHorizontal(a, tab.doc, &tab.sels, -1, shift, ctrl);
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterMove(tab);
                 return true;
             },
             c.GDK_KEY_Right, c.GDK_KEY_KP_Right => {
                 vm.moveHorizontal(a, tab.doc, &tab.sels, 1, shift, ctrl);
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterMove(tab);
                 return true;
             },
@@ -4858,13 +4852,13 @@ pub const EditorView = struct {
             },
             c.GDK_KEY_Home, c.GDK_KEY_KP_Home => {
                 if (ctrl) vm.moveDocEdge(tab.doc, &tab.sels, false, shift) else self.moveRowEdge(tab, false, shift);
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterMove(tab);
                 return true;
             },
             c.GDK_KEY_End, c.GDK_KEY_KP_End => {
                 if (ctrl) vm.moveDocEdge(tab.doc, &tab.sels, true, shift) else self.moveRowEdge(tab, true, shift);
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterMove(tab);
                 return true;
             },
@@ -4881,26 +4875,26 @@ pub const EditorView = struct {
                     // Pair delete, then indent-stop retreat; both are
                     // one transaction and decline cleanly.
                     if (self.auto_close and (ecmd.backspacePair(a, tab.doc, &tab.sels) catch false)) {
-                        tab.goal_x = null;
+                        tab.sels.forgetGoals();
                         self.afterDocEdit(tab);
                         return true;
                     }
                     if (self.smart_backspace and
                         (ecmd.smartBackspace(a, tab.doc, &tab.sels, tab.file.language.indent.size) catch false))
                     {
-                        tab.goal_x = null;
+                        tab.sels.forgetGoals();
                         self.afterDocEdit(tab);
                         return true;
                     }
                 }
                 vm.deleteBackward(a, tab.doc, &tab.sels, ctrl) catch {};
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterDocEdit(tab);
                 return true;
             },
             c.GDK_KEY_Delete, c.GDK_KEY_KP_Delete => {
                 vm.deleteForward(a, tab.doc, &tab.sels, ctrl) catch {};
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterDocEdit(tab);
                 return true;
             },
@@ -4915,7 +4909,7 @@ pub const EditorView = struct {
                 } else {
                     vm.insertNewlineIndent(a, tab.doc, &tab.sels) catch {};
                 }
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterDocEdit(tab);
                 return true;
             },
@@ -4940,7 +4934,7 @@ pub const EditorView = struct {
                 } else {
                     vm.insertTabStop(a, tab.doc, &tab.sels, tab.file.language.indent.size, tab.file.language.indent.useSpaces()) catch {};
                 }
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterDocEdit(tab);
                 return true;
             },
@@ -4992,17 +4986,17 @@ pub const EditorView = struct {
         switch (cmd) {
             .duplicate_line_up, .duplicate_line_down => {
                 ecmd.duplicate(a, tab.doc, &tab.sels, cmd == .duplicate_line_down) catch return;
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterDocEdit(tab);
             },
             .move_line_up, .move_line_down => {
                 ecmd.moveLines(a, tab.doc, &tab.sels, cmd == .move_line_down) catch return;
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterDocEdit(tab);
             },
             .join_lines => {
                 ecmd.joinLines(a, tab.doc, &tab.sels) catch return;
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterDocEdit(tab);
             },
             .sort_lines => {
@@ -5026,7 +5020,7 @@ pub const EditorView = struct {
                     },
                 };
                 _ = ecmd.toggleComment(a, tab.doc, &tab.sels, tokens) catch return;
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterDocEdit(tab);
             },
             .indent => {
@@ -5075,7 +5069,7 @@ pub const EditorView = struct {
                 }
             },
             .add_caret_above, .add_caret_below => {
-                ecmd.addCaretVertical(a, tab.doc, &tab.sels, cmd == .add_caret_below) catch return;
+                vm.addCaretVertical(a, &tab.sels, TabRows{ .view = self, .tab = tab }, cmd == .add_caret_below) catch return;
                 self.afterMove(tab);
             },
             .split_selection_lines => {
@@ -5085,7 +5079,7 @@ pub const EditorView = struct {
             .select_all => {
                 // Without a jump to the end, where the caret is now.
                 vm.selectAll(tab.doc, &tab.sels);
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.updateStatus();
                 self.queueRender();
             },
@@ -5293,7 +5287,7 @@ pub const EditorView = struct {
         if (!inside) {
             tab.sels.keepPrimaryOnly();
             tab.sels.sels.items[0] = Selection.caret(pos);
-            tab.goal_x = null;
+            tab.sels.forgetGoals();
             self.afterMove(tab);
         }
         var has_selection = false;
@@ -5411,7 +5405,7 @@ pub const EditorView = struct {
                 const at = tab.doc.rope.lineToOffset(@min(line, tab.doc.rope.lineCount() -| 1));
                 tab.sels.keepPrimaryOnly();
                 tab.sels.sels.items[0] = vm.lineRangeAt(tab.doc, at);
-                tab.goal_x = null;
+                tab.sels.forgetGoals();
                 self.afterMove(tab);
             },
         }
@@ -5465,7 +5459,7 @@ pub const EditorView = struct {
             }
         }
         const pos = self.hitTest(tab, x, y);
-        tab.goal_x = null;
+        tab.sels.forgetGoals();
         const alt = (mods & c.GDK_ALT_MASK) != 0;
         // Shift+Alt+drag: block (column) selection — one range per
         // line between the press corner and the pointer.

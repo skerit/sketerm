@@ -1,9 +1,9 @@
 //! GTK-free per-view editing operations: caret movement, multi-caret
 //! text edits, deletion, naive auto-indent, tab stops, word/line
 //! ranges — everything the GTK editor face does that is expressible
-//! over Document + SelectionSet alone. Visual-row concerns (up/down,
-//! goal column, hit testing) stay in the GTK layer, which owns the
-//! Layout.
+//! over Document + SelectionSet alone. The GTK layer owns the Layout:
+//! up/down ask it where the rows are (`moveVertical`), and hit testing
+//! stays there.
 //!
 //! All multi-selection edits build ONE transaction (sorted,
 //! overlap-clamped) and map the selections through with `.editor`
@@ -143,6 +143,32 @@ fn firstTextAt(doc: *const Document, lb: LineBounds) usize {
 pub fn moveLineEdge(doc: *const Document, sels: *SelectionSet, to_end: bool, extend: bool) void {
     for (sels.sels.items) |*s| moveHead(s, edgeTarget(doc, s.head, .ofLine(doc, s.head), to_end), extend);
     sels.normalize();
+}
+
+/// Up and down by screen row (a wrapped line has several). Every caret goes
+/// back to the x it wants (`Selection.goal_x`) as soon as a row is long enough.
+/// `rows` knows the layout: `xOf(offset)`, and `step(offset, delta, x)`, the
+/// place at `x` so many rows further, null where the text has no such row.
+pub fn moveVertical(doc: *const Document, sels: *SelectionSet, rows: anytype, delta: isize, extend: bool) void {
+    for (sels.sels.items) |*s| {
+        const x = s.goal_x orelse rows.xOf(s.head);
+        s.goal_x = x;
+        moveHead(s, rows.step(s.head, delta, x) orelse if (delta < 0) 0 else doc.rope.len(), extend);
+    }
+    sels.normalize();
+}
+
+/// A caret one screen row above or below each caret, at the x that one wants.
+/// The outermost is the primary.
+pub fn addCaretVertical(alloc: Allocator, sels: *SelectionSet, rows: anytype, down: bool) !void {
+    for (sels.sels.items) |*s| s.goal_x = s.goal_x orelse rows.xOf(s.head);
+    const old = try alloc.dupe(Selection, sels.sels.items);
+    defer alloc.free(old);
+    for (0..old.len) |i| {
+        const s = old[if (down) i else old.len - 1 - i];
+        const at = rows.step(s.head, if (down) 1 else -1, s.goal_x.?) orelse continue;
+        try sels.add(alloc, .{ .anchor = at, .head = at, .goal_x = s.goal_x });
+    }
 }
 
 /// Ctrl+Home / Ctrl+End: document edges (collapses to one caret when
@@ -434,6 +460,136 @@ test "view_model Home and End go to the screen row, then the line" {
     try testing.expectEqual(@as(usize, 15), edgeTarget(&doc, 9, first, true));
     try testing.expectEqual(@as(usize, 10), edgeTarget(&doc, 13, second, false));
     try testing.expectEqual(@as(usize, 2), edgeTarget(&doc, 10, second, false));
+}
+
+/// The rows of a text where every letter is 1 wide and `wrap` of them fill a row.
+const Grid = struct {
+    doc: *const Document,
+    wrap: usize,
+
+    const Row = struct { start: usize, end: usize };
+
+    fn rows(self: Grid, buf: *[16]Row) []Row {
+        var out: std.ArrayList(Row) = .initBuffer(buf);
+        for (0..self.doc.rope.lineCount()) |line| {
+            var at = self.doc.rope.lineToOffset(line);
+            const end = lineBoundsAt(self.doc, at).end;
+            while (at + self.wrap < end) : (at += self.wrap) {
+                out.appendAssumeCapacity(.{ .start = at, .end = at + self.wrap - 1 });
+            }
+            out.appendAssumeCapacity(.{ .start = at, .end = end });
+        }
+        return out.items;
+    }
+
+    fn rowAt(all: []const Row, offset: usize) usize {
+        var i = all.len - 1;
+        while (all[i].start > offset) i -= 1;
+        return i;
+    }
+
+    pub fn xOf(self: Grid, offset: usize) f32 {
+        var buf: [16]Row = undefined;
+        const all = self.rows(&buf);
+        return @floatFromInt(offset - all[rowAt(all, offset)].start);
+    }
+
+    pub fn step(self: Grid, offset: usize, delta: isize, x: f32) ?usize {
+        var buf: [16]Row = undefined;
+        const all = self.rows(&buf);
+        const to = @as(isize, @intCast(rowAt(all, offset))) + delta;
+        if (to < 0 or to >= all.len) return null;
+        const row = all[@intCast(to)];
+        return @min(row.start + @as(usize, @intFromFloat(x)), row.end);
+    }
+};
+
+const Vertical = enum { up, down, select_down, add_above, add_below, forget };
+
+/// The carets of `before` after each step, on rows of `wrap` letters.
+fn checkVertical(wrap: usize, before: []const u8, steps: []const struct { Vertical, []const u8 }) !void {
+    var s = try Sheet.init(before);
+    defer s.deinit();
+    const grid: Grid = .{ .doc = &s.doc, .wrap = wrap };
+    for (steps, 0..) |step, i| {
+        errdefer std.debug.print("step {d} on: {s}\n", .{ i, before });
+        switch (step[0]) {
+            .up => moveVertical(&s.doc, &s.sels, grid, -1, false),
+            .down => moveVertical(&s.doc, &s.sels, grid, 1, false),
+            .select_down => moveVertical(&s.doc, &s.sels, grid, 1, true),
+            .add_above, .add_below => |to| {
+                try addCaretVertical(testing.allocator, &s.sels, grid, to == .add_below);
+                // The view follows the primary: the outermost.
+                try testing.expectEqual(if (to == .add_below) s.sels.count() - 1 else 0, s.sels.primary_index);
+            },
+            .forget => s.sels.forgetGoals(),
+        }
+        try s.expect(step[1]);
+    }
+}
+
+test "view_model up and down go back to the wanted column after a short line" {
+    try checkVertical(99, "abcd|e\nx\n\nabcde", &.{
+        .{ .down, "abcde\nx|\n\nabcde" },
+        .{ .down, "abcde\nx\n|\nabcde" },
+        .{ .down, "abcde\nx\n\nabcd|e" },
+        .{ .down, "abcde\nx\n\nabcde|" },
+        .{ .up, "abcde\nx\n|\nabcde" },
+        .{ .up, "abcde\nx|\n\nabcde" },
+        .{ .up, "abcd|e\nx\n\nabcde" },
+        .{ .up, "|abcde\nx\n\nabcde" },
+        .{ .select_down, "^abcde\nx|\n\nabcde" },
+        .{ .forget, "^abcde\nx|\n\nabcde" },
+        .{ .select_down, "^abcde\nx\n|\nabcde" },
+        .{ .select_down, "^abcde\nx\n\na|bcde" },
+    });
+    // Each caret has its own.
+    try checkVertical(99, "a|bcde\nabcd|e\nx\n\nabcde\nabcde", &.{
+        .{ .down, "abcde\na|bcde\nx|\n\nabcde\nabcde" },
+        .{ .down, "abcde\nabcde\nx|\n|\nabcde\nabcde" },
+        .{ .down, "abcde\nabcde\nx\n|\nabcd|e\nabcde" },
+        .{ .down, "abcde\nabcde\nx\n\na|bcde\nabcd|e" },
+    });
+    // Row by row in a wrapped line.
+    try checkVertical(4, "abc|defghij\nab\nabcdef", &.{
+        .{ .down, "abcdefg|hij\nab\nabcdef" },
+        .{ .down, "abcdefghij|\nab\nabcdef" },
+        .{ .down, "abcdefghij\nab|\nabcdef" },
+        .{ .down, "abcdefghij\nab\nabc|def" },
+        .{ .up, "abcdefghij\nab|\nabcdef" },
+        .{ .up, "abcdefghij|\nab\nabcdef" },
+        .{ .up, "abcdefg|hij\nab\nabcdef" },
+    });
+}
+
+test "view_model added carets go back to the wanted column after a short line" {
+    try checkVertical(99, "abcd|e\nx\n\nabcde", &.{
+        .{ .add_below, "abcd|e\nx|\n\nabcde" },
+        .{ .add_below, "abcd|e\nx|\n|\nabcde" },
+        .{ .add_below, "abcd|e\nx|\n|\nabcd|e" },
+        .{ .add_below, "abcd|e\nx|\n|\nabcd|e" },
+        .{ .up, "|abcd|e\nx|\n|\nabcde" },
+        .{ .down, "abcde\nx|\n|\nabcd|e" },
+    });
+    try checkVertical(99, "abcde\n\nx\nabcd|e", &.{
+        .{ .add_above, "abcde\n\nx|\nabcd|e" },
+        .{ .add_above, "abcde\n|\nx|\nabcd|e" },
+        .{ .add_above, "abcd|e\n|\nx|\nabcd|e" },
+        .{ .add_above, "abcd|e\n|\nx|\nabcd|e" },
+    });
+    // Each caret has its own, also where a new one lands on an old one.
+    try checkVertical(99, "a|bcde\n\nabcd|e\nx\nabcde\nabcde", &.{
+        .{ .add_below, "a|bcde\n|\nabcd|e\nx|\nabcde\nabcde" },
+        .{ .add_below, "a|bcde\n|\na|bcd|e\nx|\nabcd|e\nabcde" },
+        .{ .add_below, "a|bcde\n|\na|bcd|e\nx|\nabcd|e\nabcd|e" },
+    });
+    // Row by row in a wrapped line.
+    try checkVertical(4, "abc|defghij\nab\nabcdef", &.{
+        .{ .add_below, "abc|defg|hij\nab\nabcdef" },
+        .{ .add_below, "abc|defg|hij|\nab\nabcdef" },
+        .{ .add_below, "abc|defg|hij|\nab|\nabcdef" },
+        .{ .add_below, "abc|defg|hij|\nab|\nabc|def" },
+    });
 }
 
 test "view_model typing and deleting at every caret, each one step back" {
