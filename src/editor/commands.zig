@@ -1497,16 +1497,8 @@ pub fn smartBackspace(alloc: Allocator, doc: *Document, sels: *SelectionSet, wid
 // ======================================================================
 
 const testing = std.testing;
-
-fn docOf(text: []const u8) !Document {
-    return try Document.initFromBytes(testing.allocator, text);
-}
-
-fn expectText(doc: *const Document, expected: []const u8) !void {
-    const got = try doc.textAlloc(testing.allocator);
-    defer testing.allocator.free(got);
-    try testing.expectEqualStrings(expected, got);
-}
+const Sheet = @import("testsheet.zig").Sheet;
+const check = @import("testsheet.zig").check;
 
 test "commands registry round trip" {
     inline for (reflect.fields(Command)) |f| {
@@ -1523,637 +1515,146 @@ test "commands registry round trip" {
     try testing.expect(indentOverrideOf(.join_lines) == null);
 }
 
-test "commands duplicate line down moves caret to the copy" {
-    const a = testing.allocator;
-    var doc = try docOf("aaa\nbbb\nccc");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(5)); // in bbb
-    defer sels.deinit(a);
-    try duplicate(a, &doc, &sels, true);
-    try expectText(&doc, "aaa\nbbb\nbbb\nccc");
-    try testing.expectEqual(@as(usize, 9), sels.primary().head); // lower copy
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "aaa\nbbb\nccc");
-    try testing.expectEqual(@as(usize, 5), sels.primary().head);
+test "commands duplicate: the caret goes to the copy below, or stays above it" {
+    try check("aaa\nb|bb\nccc", duplicate, .{true}, {}, "aaa\nbbb\nb|bb\nccc");
+    try check("a|aa\nbbb", duplicate, .{false}, {}, "a|aa\naaa\nbbb");
+    try check("|a\n|b\n|c", duplicate, .{true}, {}, "a\n|a\nb\n|b\nc\n|c");
+    // Two carets on one line are one line, and a selection is its text.
+    try check("h|el|lo", duplicate, .{true}, {}, "hello\nh|el|lo");
+    try check("^abc| def", duplicate, .{true}, {}, "abc^abc| def");
 }
 
-test "commands duplicate line up keeps caret on the upper copy" {
-    const a = testing.allocator;
-    var doc = try docOf("aaa\nbbb");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(1));
-    defer sels.deinit(a);
-    try duplicate(a, &doc, &sels, false);
-    try expectText(&doc, "aaa\naaa\nbbb");
-    try testing.expectEqual(@as(usize, 1), sels.primary().head);
+test "commands move lines down and up, a block of them as one" {
+    try check("o|ne\ntwo\nthree", moveLines, .{true}, {}, "two\no|ne\nthree");
+    try check("two\no|ne\nthree", moveLines, .{false}, {}, "o|ne\ntwo\nthree");
+    try check("|one\ntwo", moveLines, .{false}, {}, "|one\ntwo");
+    try check("a\n^b\nc|\nd", moveLines, .{true}, {}, "a\nd\n^b\nc|");
+    try check("|a\n|b\nc", moveLines, .{true}, {}, "c\n|a\n|b");
 }
 
-test "commands duplicate three carets on three lines is one undo unit" {
-    const a = testing.allocator;
-    var doc = try docOf("a\nb\nc");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try sels.add(a, Selection.caret(2));
-    try sels.add(a, Selection.caret(4));
-    try duplicate(a, &doc, &sels, true);
-    try expectText(&doc, "a\na\nb\nb\nc\nc");
-    try testing.expectEqual(@as(usize, 3), sels.count());
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "a\nb\nc");
-    try testing.expectEqual(@as(usize, 3), sels.count());
-}
-
-test "commands duplicate two carets on one line duplicates it once" {
-    const a = testing.allocator;
-    var doc = try docOf("hello");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(1));
-    defer sels.deinit(a);
-    try sels.add(a, Selection.caret(3));
-    try duplicate(a, &doc, &sels, true);
-    try expectText(&doc, "hello\nhello");
-}
-
-test "commands duplicate selection duplicates the text" {
-    const a = testing.allocator;
-    var doc = try docOf("abc def");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 3 });
-    defer sels.deinit(a);
-    try duplicate(a, &doc, &sels, true);
-    try expectText(&doc, "abcabc def");
-    // Selection rides the lower/second copy.
-    try testing.expectEqual(@as(usize, 3), sels.primary().start());
-    try testing.expectEqual(@as(usize, 6), sels.primary().end());
-}
-
-test "commands move line down and back up" {
-    const a = testing.allocator;
-    var doc = try docOf("one\ntwo\nthree");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(1)); // on "one"
-    defer sels.deinit(a);
-    try moveLines(a, &doc, &sels, true);
-    try expectText(&doc, "two\none\nthree");
-    try testing.expectEqual(@as(usize, 5), sels.primary().head); // still in "one"
-    try moveLines(a, &doc, &sels, false);
-    try expectText(&doc, "one\ntwo\nthree");
-    try testing.expectEqual(@as(usize, 1), sels.primary().head);
-}
-
-test "commands move line at the edge is a no-op" {
-    const a = testing.allocator;
-    var doc = try docOf("one\ntwo");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try moveLines(a, &doc, &sels, false);
-    try expectText(&doc, "one\ntwo");
-    try testing.expect(!doc.canUndo());
-}
-
-test "commands move multi-line selection block down over last line" {
-    const a = testing.allocator;
-    var doc = try docOf("a\nb\nc\nd");
-    defer doc.deinit();
-    // Select lines b and c.
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 2, .head = 5 });
-    defer sels.deinit(a);
-    try moveLines(a, &doc, &sels, true);
-    try expectText(&doc, "a\nd\nb\nc");
-    // One undo restores text and selection.
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "a\nb\nc\nd");
-    try testing.expectEqual(@as(usize, 2), sels.primary().start());
-}
-
-test "commands move two carets in adjacent lines merge into one block" {
-    const a = testing.allocator;
-    var doc = try docOf("a\nb\nc");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try sels.add(a, Selection.caret(2));
-    try moveLines(a, &doc, &sels, true);
-    try expectText(&doc, "c\na\nb");
-}
-
-test "commands join lines collapses next line's indent to one space" {
-    const a = testing.allocator;
-    var doc = try docOf("foo\n    bar\nbaz");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(1));
-    defer sels.deinit(a);
-    try joinLines(a, &doc, &sels);
-    try expectText(&doc, "foo bar\nbaz");
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "foo\n    bar\nbaz");
-}
-
-test "commands join range joins every covered newline" {
-    const a = testing.allocator;
-    var doc = try docOf("a\nb\nc\nd");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 5 }); // a..c
-    defer sels.deinit(a);
-    try joinLines(a, &doc, &sels);
-    try expectText(&doc, "a b c\nd");
-}
-
-test "commands join with empty neighbour adds no space" {
-    const a = testing.allocator;
-    var doc = try docOf("a\n\nb");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try joinLines(a, &doc, &sels);
-    try expectText(&doc, "a\nb");
+test "commands join lines with one space, and none next to an empty line" {
+    try check("f|oo\n    bar\nbaz", joinLines, .{}, {}, "f|oo bar\nbaz");
+    try check("^a\nb\nc|\nd", joinLines, .{}, {}, "^a b c|\nd");
+    try check("|a\n\nb", joinLines, .{}, {}, "|a\nb");
 }
 
 test "commands sort selected lines" {
-    const a = testing.allocator;
-    var doc = try docOf("pear\napple\nzebra\nmango");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 16 }); // pear..zebra
-    defer sels.deinit(a);
-    try sortLines(a, &doc, &sels);
-    try expectText(&doc, "apple\npear\nzebra\nmango");
-    // Selection covers the sorted block.
-    try testing.expectEqual(@as(usize, 0), sels.primary().start());
-    try testing.expectEqual(@as(usize, 16), sels.primary().end());
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "pear\napple\nzebra\nmango");
+    try check("^pear\napple\nzebra|\nmango", sortLines, .{}, {}, "^apple\npear\nzebra|\nmango");
 }
 
-test "commands toggle comment comments and uncomments" {
-    const a = testing.allocator;
-    var doc = try docOf("one\n  two\nthree");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 14 });
-    defer sels.deinit(a);
-    try testing.expectEqual(CommentResult.commented, try toggleComment(a, &doc, &sels, .{ .open = "//" }));
-    try expectText(&doc, "// one\n  // two\n// three");
-    try testing.expectEqual(CommentResult.uncommented, try toggleComment(a, &doc, &sels, .{ .open = "//" }));
-    try expectText(&doc, "one\n  two\nthree");
+test "commands toggle comment" {
+    const slashes: CommentTokens = .{ .open = "//" };
+    try check("^one\n  two\nthree|", toggleComment, .{slashes}, .commented, "// ^one\n  // two\n// three|");
+    try check("^// one\n  // two\n// three|", toggleComment, .{slashes}, .uncommented, "^one\n  two\nthree|");
+    // Whole lines end where the next one starts, and that one is not among them.
+    try check("^one\ntwo\n|three", toggleComment, .{slashes}, .commented, "// ^one\n// two\n|three");
+    // One line without: all of them get it.
+    try check("^// one\ntwo|", toggleComment, .{slashes}, .commented, "// ^// one\n// two|");
+    try check("|on|e\n\ntw|o", toggleComment, .{CommentTokens{ .open = "#" }}, .commented, "# |on|e\n\n# tw|o");
+    try check("\n|\n", toggleComment, .{slashes}, .no_lines, "\n|\n");
+    // A pair goes around each line.
+    const css: CommentTokens = .{ .open = "/*", .close = "*/" };
+    try check("^a { x: 1; }\n  b { }|\n", toggleComment, .{css}, .commented, "/* ^a { x: 1; } */\n  /* b { } */|\n");
+    try check("^/* a { x: 1; } */\n  /* b { } */|\n", toggleComment, .{css}, .uncommented, "^a { x: 1; }\n  b { }|\n");
+    try check("|<!--x-->", toggleComment, .{CommentTokens{ .open = "<!--", .close = "-->" }}, .uncommented, "|x");
 }
 
-test "commands toggle comment mixed selection comments everything" {
-    const a = testing.allocator;
-    var doc = try docOf("// one\ntwo");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 10 });
-    defer sels.deinit(a);
-    try testing.expectEqual(CommentResult.commented, try toggleComment(a, &doc, &sels, .{ .open = "//" }));
-    try expectText(&doc, "// // one\n// two");
-}
-
-test "commands toggle comment skips blank lines and multi-caret dedupes" {
-    const a = testing.allocator;
-    var doc = try docOf("one\n\ntwo");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try sels.add(a, Selection.caret(2)); // same line
-    try sels.add(a, Selection.caret(6)); // "two"
-    _ = try toggleComment(a, &doc, &sels, .{ .open = "#" });
-    try expectText(&doc, "# one\n\n# two");
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "one\n\ntwo");
-    try testing.expectEqual(@as(usize, 3), sels.count());
-}
-
-test "commands toggle comment wraps each line in a block pair" {
-    const a = testing.allocator;
-    var doc = try docOf("a { x: 1; }\n  b { }\n");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 17 });
-    defer sels.deinit(a);
-    const css = CommentTokens{ .open = "/*", .close = "*/" };
-    try testing.expectEqual(CommentResult.commented, try toggleComment(a, &doc, &sels, css));
-    try expectText(&doc, "/* a { x: 1; } */\n  /* b { } */\n");
-    try testing.expectEqual(CommentResult.uncommented, try toggleComment(a, &doc, &sels, css));
-    try expectText(&doc, "a { x: 1; }\n  b { }\n");
-    // A tight wrap without spaces uncomments too.
-    var tight = try docOf("<!--x-->");
-    defer tight.deinit();
-    var s2 = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer s2.deinit(a);
-    try testing.expectEqual(CommentResult.uncommented, try toggleComment(a, &tight, &s2, .{ .open = "<!--", .close = "-->" }));
-    try expectText(&tight, "x");
-}
-
-test "commands toggle comment on blank-only selection reports no_lines" {
-    const a = testing.allocator;
-    var doc = try docOf("\n\n");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try testing.expectEqual(CommentResult.no_lines, try toggleComment(a, &doc, &sels, .{ .open = "//" }));
-}
-
-test "commands indent and dedent respect width and spaces" {
-    const a = testing.allocator;
-    var doc = try docOf("one\ntwo");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 7 });
-    defer sels.deinit(a);
-    try indentLines(a, &doc, &sels, 2, true);
-    try expectText(&doc, "  one\n  two");
-    try dedentLines(a, &doc, &sels, 2);
-    try expectText(&doc, "one\ntwo");
-    try indentLines(a, &doc, &sels, 4, false);
-    try expectText(&doc, "\tone\n\ttwo");
-    try dedentLines(a, &doc, &sels, 4);
-    try expectText(&doc, "one\ntwo");
-}
-
-test "commands dedent removes partial indents" {
-    const a = testing.allocator;
-    var doc = try docOf("   x\n y");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 7 });
-    defer sels.deinit(a);
-    try dedentLines(a, &doc, &sels, 4);
-    try expectText(&doc, "x\ny");
-}
-
-test "commands indent multi-caret one undo unit" {
-    const a = testing.allocator;
-    var doc = try docOf("a\nb\nc");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try sels.add(a, Selection.caret(4));
-    try indentLines(a, &doc, &sels, 4, true);
-    try expectText(&doc, "    a\nb\n    c");
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "a\nb\nc");
+test "commands indent and dedent by the width, with spaces or a tab" {
+    try check("^one\ntwo|", indentLines, .{ 2, true }, {}, "  ^one\n  two|");
+    try check("^  one\n  two|", dedentLines, .{2}, {}, "^one\ntwo|");
+    try check("^one\ntwo|", indentLines, .{ 4, false }, {}, "\t^one\n\ttwo|");
+    try check("^\tone\n\ttwo|", dedentLines, .{4}, {}, "^one\ntwo|");
+    try check("^   x\n y|", dedentLines, .{4}, {}, "^x\ny|");
+    try check("|a\nb\n|c", indentLines, .{ 4, true }, {}, "    |a\nb\n    |c");
 }
 
 test "commands trim trailing whitespace" {
-    const a = testing.allocator;
-    var doc = try docOf("one  \ntwo\t\nthree");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(4));
-    defer sels.deinit(a);
-    try trimTrailingWhitespace(a, &doc, &sels);
-    try expectText(&doc, "one\ntwo\nthree");
-    try testing.expectEqual(@as(usize, 3), sels.primary().head);
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "one  \ntwo\t\nthree");
+    try check("one | \ntwo\t\nthree", trimTrailingWhitespace, .{}, {}, "one|\ntwo\nthree");
 }
 
-test "commands case conversion on selections and words" {
-    const a = testing.allocator;
-    var doc = try docOf("hello world");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 5 });
-    defer sels.deinit(a);
-    try changeCase(a, &doc, &sels, .upper);
-    try expectText(&doc, "HELLO world");
-    // Selection still covers the word.
-    try testing.expectEqual(@as(usize, 5), sels.primary().end());
-    try changeCase(a, &doc, &sels, .lower);
-    try expectText(&doc, "hello world");
-
-    // Caret only: acts on the word under it.
-    sels.sels.items[0] = Selection.caret(8);
-    try changeCase(a, &doc, &sels, .title);
-    try expectText(&doc, "hello World");
+test "commands change the case of the selection, or of the word at the caret" {
+    try check("^hello| world", changeCase, .{.upper}, {}, "^HELLO| world");
+    try check("^HELLO| world", changeCase, .{.lower}, {}, "^hello| world");
+    try check("hello wo|rld", changeCase, .{.title}, {}, "hello ^World|");
+    try check("^foo bar_baz qux|", changeCase, .{.title}, {}, "^Foo Bar_baz Qux|");
+    // Only ASCII letters have another case here.
+    try check("^caf\u{e9}| time", changeCase, .{.upper}, {}, "^CAF\u{e9}| time");
 }
 
-test "commands title case over multiple words" {
-    const a = testing.allocator;
-    var doc = try docOf("foo bar_baz qux");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 15 });
-    defer sels.deinit(a);
-    try changeCase(a, &doc, &sels, .title);
-    try expectText(&doc, "Foo Bar_baz Qux");
+test "commands select the word, then its next occurrences, until there are no more" {
+    try check("f|oo bar foo baz foo", selectNextOccurrence, .{}, true, "^foo| bar foo baz foo");
+    try check("^foo| bar foo baz foo", selectNextOccurrence, .{}, true, "^foo| bar ^foo| baz foo");
+    try check("^foo| bar ^foo| baz foo", selectNextOccurrence, .{}, true, "^foo| bar ^foo| baz ^foo|");
+    try check("^foo| bar ^foo| baz ^foo|", selectNextOccurrence, .{}, false, "^foo| bar ^foo| baz ^foo|");
+    // Past the end it goes on at the start.
+    try check("aa bb ^aa|", selectNextOccurrence, .{}, true, "^aa| bb ^aa|");
+    try check("|ab ab ab", selectAllOccurrences, .{}, 3, "^ab| ^ab| ^ab|");
 }
 
-test "commands case conversion keeps UTF-8 untouched" {
-    const a = testing.allocator;
-    var doc = try docOf("caf\u{e9} time");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 5 });
-    defer sels.deinit(a);
-    try changeCase(a, &doc, &sels, .upper);
-    try expectText(&doc, "CAF\u{e9} time");
+test "commands skip occurrence: the newest one moves on, and stays the primary" {
+    var s = try Sheet.init("^x|1 ^x|2 x3");
+    defer s.deinit();
+    try testing.expect(try skipOccurrence(testing.allocator, &s.doc, &s.sels));
+    try s.expect("^x|1 x2 ^x|3");
+    try testing.expectEqual(@as(usize, 6), s.sels.primary().start());
 }
 
-test "commands select next occurrence grows word then adds matches" {
-    const a = testing.allocator;
-    var doc = try docOf("foo bar foo baz foo");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(1));
-    defer sels.deinit(a);
-    try testing.expect(try selectNextOccurrence(a, &doc, &sels));
-    try testing.expectEqual(@as(usize, 1), sels.count());
-    try testing.expectEqual(@as(usize, 0), sels.primary().start());
-    try testing.expectEqual(@as(usize, 3), sels.primary().end());
-    try testing.expect(try selectNextOccurrence(a, &doc, &sels));
-    try testing.expectEqual(@as(usize, 2), sels.count());
-    try testing.expectEqual(@as(usize, 8), sels.primary().start());
-    try testing.expect(try selectNextOccurrence(a, &doc, &sels));
-    try testing.expectEqual(@as(usize, 3), sels.count());
-    // All matches taken: another call finds nothing new.
-    try testing.expect(!try selectNextOccurrence(a, &doc, &sels));
+test "commands add caret below: a short line clamps it, and nothing is below the last one" {
+    var s = try Sheet.init("long li|ne\nab\nlonger line");
+    defer s.deinit();
+    for ([_][]const u8{
+        "long li|ne\nab|\nlonger line",
+        "long li|ne\nab|\nlo|nger line",
+        "long li|ne\nab|\nlo|nger line",
+    }) |want| {
+        try addCaretVertical(testing.allocator, &s.doc, &s.sels, true);
+        try s.expect(want);
+    }
 }
 
-test "commands select next occurrence wraps" {
-    const a = testing.allocator;
-    var doc = try docOf("aa bb aa");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 6, .head = 8 });
-    defer sels.deinit(a);
-    try testing.expect(try selectNextOccurrence(a, &doc, &sels));
-    try testing.expectEqual(@as(usize, 2), sels.count());
-    try testing.expectEqual(@as(usize, 0), sels.sels.items[0].start());
+test "commands split a selection into line ends, and select a block of columns" {
+    try check("^one\ntwo\nthree|", splitSelectionIntoLines, .{}, {}, "one|\ntwo|\nthree|");
+    // Line 0 column 1 to line 2 column 4; "hi" has no more to give.
+    try check("|alpha\nhi\ngamma", blockSelection, .{ 0, 1, 2, 4 }, {}, "a^lph|a\nh^i|\ng^amm|a");
 }
 
-test "commands skip occurrence moves to the next match" {
-    const a = testing.allocator;
-    var doc = try docOf("x1 x2 x3");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 1 }); // "x"
-    defer sels.deinit(a);
-    try testing.expect(try selectNextOccurrence(a, &doc, &sels)); // adds x at 3
-    try testing.expect(try skipOccurrence(a, &doc, &sels)); // skip -> x at 6
-    try testing.expectEqual(@as(usize, 2), sels.count());
-    try testing.expectEqual(@as(usize, 6), sels.primary().start());
+test "commands newline copies the indent, deepens it after an opener and wraps the closer" {
+    const four: IndentOpts = .{ .width = 4, .spaces = true, .auto_indent = true };
+    try check("  code|", newlineAutoIndent, .{four}, {}, "  code\n  |");
+    try check("if {|", newlineAutoIndent, .{four}, {}, "if {\n    |");
+    try check("  f() {|}", newlineAutoIndent, .{four}, {}, "  f() {\n      |\n  }");
+    const two: IndentOpts = .{ .width = 2, .spaces = true, .auto_indent = true };
+    try check("a {|\nb {|", newlineAutoIndent, .{two}, {}, "a {\n  |\nb {\n  |");
 }
 
-test "commands select all occurrences" {
-    const a = testing.allocator;
-    var doc = try docOf("ab ab ab");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try testing.expectEqual(@as(usize, 3), try selectAllOccurrences(a, &doc, &sels));
-    try testing.expectEqual(@as(usize, 3), sels.count());
-    // Typing over all three edits all three (one undo).
-    try vm.insertText(a, &doc, &sels, "X");
-    try expectText(&doc, "X X X");
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "ab ab ab");
+test "commands auto-close" {
+    const code: Gate = .{};
+    try check("f|", autoClose, .{ '(', code }, .inserted_pair, "f(|)");
+    try check("f(|)", autoClose, .{ ')', code }, .typed_over, "f()|");
+    // Not in front of a word, and an apostrophe is no opening quote.
+    try check("|word", autoClose, .{ '(', code }, .not_handled, "|word");
+    try check("it|", autoClose, .{ '\'', code }, .not_handled, "it|");
+    try check("^hello| ^world|", autoClose, .{ '[', code }, .surrounded, "[^hello|] [^world|]");
+    // All carets or none, and no carets among selections.
+    try check("^ab| cd |", autoClose, .{ '(', code }, .not_handled, "^ab| cd |");
+    try check("| \n|word", autoClose, .{ '(', code }, .not_handled, "| \n|word");
+    try check("(|)\n(|x", autoClose, .{ ')', code }, .not_handled, "(|)\n(|x");
+    try check("x |\ny |", autoClose, .{ '{', code }, .inserted_pair, "x {|}\ny {|}");
+    // Inside a string or a comment a quote is only a quote.
+    const in_string: Gate = .{ .ctx = null, .is_code = struct {
+        fn f(_: ?*anyopaque, _: usize) bool {
+            return false;
+        }
+    }.f };
+    try check("x = |", autoClose, .{ '"', in_string }, .not_handled, "x = |");
+    try check("x = |", autoClose, .{ '"', code }, .inserted_pair, "x = \"|\"");
 }
 
-test "commands add caret above/below clamps to short lines" {
-    const a = testing.allocator;
-    var doc = try docOf("long line\nab\nlonger line");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(7)); // col 7 line 0
-    defer sels.deinit(a);
-    try addCaretVertical(a, &doc, &sels, true);
-    try testing.expectEqual(@as(usize, 2), sels.count());
-    try testing.expectEqual(@as(usize, 12), sels.sels.items[1].head); // clamped to "ab" end
-    try addCaretVertical(a, &doc, &sels, true);
-    try testing.expectEqual(@as(usize, 3), sels.count());
-    // At the last line, below adds nothing further.
-    try addCaretVertical(a, &doc, &sels, true);
-    try testing.expectEqual(@as(usize, 3), sels.count());
-}
-
-test "commands split selection into line carets" {
-    const a = testing.allocator;
-    var doc = try docOf("one\ntwo\nthree");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 13 });
-    defer sels.deinit(a);
-    try splitSelectionIntoLines(a, &doc, &sels);
-    try testing.expectEqual(@as(usize, 3), sels.count());
-    try testing.expectEqual(@as(usize, 3), sels.sels.items[0].head);
-    try testing.expectEqual(@as(usize, 7), sels.sels.items[1].head);
-    try testing.expectEqual(@as(usize, 13), sels.sels.items[2].head);
-    for (sels.sels.items) |s| try testing.expect(s.isCaret());
-}
-
-test "commands block selection clamps and skips virtual space" {
-    const a = testing.allocator;
-    var doc = try docOf("alpha\nhi\ngamma");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try blockSelection(a, &doc, &sels, 0, 1, 2, 4);
-    try testing.expectEqual(@as(usize, 3), sels.count());
-    // Line 0: cols 1..4.
-    try testing.expectEqual(@as(usize, 1), sels.sels.items[0].start());
-    try testing.expectEqual(@as(usize, 4), sels.sels.items[0].end());
-    // Line 1 ("hi", len 2): cols clamp to the content -> [7, 8).
-    try testing.expectEqual(@as(usize, 7), sels.sels.items[1].start());
-    try testing.expectEqual(@as(usize, 8), sels.sels.items[1].end());
-    // Line 2: cols 1..4 within "gamma".
-    try testing.expectEqual(@as(usize, 10), sels.sels.items[2].start());
-    try testing.expectEqual(@as(usize, 13), sels.sels.items[2].end());
-}
-
-test "commands newline auto-indent copies, deepens, and wraps closer" {
-    const a = testing.allocator;
-    const opts: IndentOpts = .{ .width = 4, .spaces = true, .auto_indent = true };
-
-    // Plain copy.
-    var doc = try docOf("  code");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(6));
-    defer sels.deinit(a);
-    try newlineAutoIndent(a, &doc, &sels, opts);
-    try expectText(&doc, "  code\n  ");
-    try testing.expectEqual(@as(usize, 9), sels.primary().head);
-
-    // Deepen after an opener.
-    var doc2 = try docOf("if {");
-    defer doc2.deinit();
-    var sels2 = try SelectionSet.initSingle(a, Selection.caret(4));
-    defer sels2.deinit(a);
-    try newlineAutoIndent(a, &doc2, &sels2, opts);
-    try expectText(&doc2, "if {\n    ");
-    try testing.expectEqual(@as(usize, 9), sels2.primary().head);
-
-    // Split "{|}" onto three lines, caret on the indented middle.
-    var doc3 = try docOf("  f() {}");
-    defer doc3.deinit();
-    var sels3 = try SelectionSet.initSingle(a, Selection.caret(7));
-    defer sels3.deinit(a);
-    try newlineAutoIndent(a, &doc3, &sels3, opts);
-    try expectText(&doc3, "  f() {\n      \n  }");
-    try testing.expectEqual(@as(usize, 14), sels3.primary().head);
-    // One undo restores everything.
-    try vm.undo(a, &doc3, &sels3);
-    try expectText(&doc3, "  f() {}");
-}
-
-test "commands newline auto-indent multi-caret" {
-    const a = testing.allocator;
-    const opts: IndentOpts = .{ .width = 2, .spaces = true, .auto_indent = true };
-    var doc = try docOf("a {\nb {");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(3));
-    defer sels.deinit(a);
-    try sels.add(a, Selection.caret(7));
-    try newlineAutoIndent(a, &doc, &sels, opts);
-    try expectText(&doc, "a {\n  \nb {\n  ");
-    try testing.expectEqual(@as(usize, 2), sels.count());
-    try testing.expectEqual(@as(usize, 6), sels.sels.items[0].head);
-    try testing.expectEqual(@as(usize, 13), sels.sels.items[1].head);
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "a {\nb {");
-}
-
-test "commands auto-close inserts pair with caret inside" {
-    const a = testing.allocator;
-    var doc = try docOf("f");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(1));
-    defer sels.deinit(a);
-    try testing.expectEqual(AutoCloseResult.inserted_pair, try autoClose(a, &doc, &sels, '(', .{}));
-    try expectText(&doc, "f()");
-    try testing.expectEqual(@as(usize, 2), sels.primary().head);
-    // Typing the closer types over instead of doubling.
-    try testing.expectEqual(AutoCloseResult.typed_over, try autoClose(a, &doc, &sels, ')', .{}));
-    try expectText(&doc, "f()");
-    try testing.expectEqual(@as(usize, 3), sels.primary().head);
-}
-
-test "commands auto-close declines before a word character" {
-    const a = testing.allocator;
-    var doc = try docOf("word");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try testing.expectEqual(AutoCloseResult.not_handled, try autoClose(a, &doc, &sels, '(', .{}));
-    try expectText(&doc, "word");
-}
-
-test "commands auto-close quote declines after a word character" {
-    const a = testing.allocator;
-    var doc = try docOf("it");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(2));
-    defer sels.deinit(a);
-    // Apostrophe after "it" must not become a pair.
-    try testing.expectEqual(AutoCloseResult.not_handled, try autoClose(a, &doc, &sels, '\'', .{}));
-}
-
-test "commands auto-close quote respects the syntax gate" {
-    const a = testing.allocator;
-    var doc = try docOf("x = ");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(4));
-    defer sels.deinit(a);
-    const gate = Gate{
-        .ctx = null,
-        .is_code = struct {
-            fn f(_: ?*anyopaque, _: usize) bool {
-                return false; // "inside a string/comment"
-            }
-        }.f,
-    };
-    try testing.expectEqual(AutoCloseResult.not_handled, try autoClose(a, &doc, &sels, '"', gate));
-    try testing.expectEqual(AutoCloseResult.inserted_pair, try autoClose(a, &doc, &sels, '"', .{}));
-    try expectText(&doc, "x = \"\"");
-}
-
-test "commands auto-close surrounds a selection" {
-    const a = testing.allocator;
-    var doc = try docOf("hello world");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 5 });
-    defer sels.deinit(a);
-    try sels.add(a, .{ .anchor = 6, .head = 11 });
-    try testing.expectEqual(AutoCloseResult.surrounded, try autoClose(a, &doc, &sels, '[', .{}));
-    try expectText(&doc, "[hello] [world]");
-    // Selections still cover the words.
-    try testing.expectEqual(@as(usize, 1), sels.sels.items[0].start());
-    try testing.expectEqual(@as(usize, 6), sels.sels.items[0].end());
-    try testing.expectEqual(@as(usize, 9), sels.sels.items[1].start());
-    try testing.expectEqual(@as(usize, 14), sels.sels.items[1].end());
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "hello world");
-}
-
-test "commands auto-close multi-caret all-or-nothing" {
-    const a = testing.allocator;
-    var doc = try docOf(" \nword");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try sels.add(a, Selection.caret(2)); // before "word": would fight
-    try testing.expectEqual(AutoCloseResult.not_handled, try autoClose(a, &doc, &sels, '(', .{}));
-    // Both in the clear: pair at every caret, carets inside.
-    var doc2 = try docOf("x \ny ");
-    defer doc2.deinit();
-    var sels2 = try SelectionSet.initSingle(a, Selection.caret(2));
-    defer sels2.deinit(a);
-    try sels2.add(a, Selection.caret(5));
-    try testing.expectEqual(AutoCloseResult.inserted_pair, try autoClose(a, &doc2, &sels2, '{', .{}));
-    try expectText(&doc2, "x {}\ny {}");
-    try testing.expectEqual(@as(usize, 3), sels2.sels.items[0].head);
-    try testing.expectEqual(@as(usize, 8), sels2.sels.items[1].head);
-    try vm.undo(a, &doc2, &sels2);
-    try expectText(&doc2, "x \ny ");
-}
-
-test "commands type-over multi-caret requires every caret to agree" {
-    const a = testing.allocator;
-    var doc = try docOf("()\n(x");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(1));
-    defer sels.deinit(a);
-    try sels.add(a, Selection.caret(4)); // next char is 'x', not ')'
-    try testing.expectEqual(AutoCloseResult.not_handled, try autoClose(a, &doc, &sels, ')', .{}));
-}
-
-test "commands backspace deletes an empty pair" {
-    const a = testing.allocator;
-    var doc = try docOf("f()");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(2));
-    defer sels.deinit(a);
-    try testing.expect(try backspacePair(a, &doc, &sels));
-    try expectText(&doc, "f");
-    try testing.expectEqual(@as(usize, 1), sels.primary().head);
-    // Not between a pair: declined.
-    var doc2 = try docOf("ab");
-    defer doc2.deinit();
-    var sels2 = try SelectionSet.initSingle(a, Selection.caret(1));
-    defer sels2.deinit(a);
-    try testing.expect(!try backspacePair(a, &doc2, &sels2));
-}
-
-test "commands smart backspace retreats one tab stop" {
-    const a = testing.allocator;
-    var doc = try docOf("      x");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(6));
-    defer sels.deinit(a);
-    try testing.expect(try smartBackspace(a, &doc, &sels, 4));
-    try expectText(&doc, "    x");
-    try testing.expectEqual(@as(usize, 4), sels.primary().head);
-    try testing.expect(try smartBackspace(a, &doc, &sels, 4));
-    try expectText(&doc, "x");
-}
-
-test "commands smart backspace declines outside leading whitespace" {
-    const a = testing.allocator;
-    var doc = try docOf("  ab");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(4));
-    defer sels.deinit(a);
-    try testing.expect(!try smartBackspace(a, &doc, &sels, 4));
-    try expectText(&doc, "  ab");
-}
-
-test "commands smart backspace mixed carets in one transaction" {
-    const a = testing.allocator;
-    var doc = try docOf("    a\nxy");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(4)); // leading ws
-    defer sels.deinit(a);
-    try sels.add(a, Selection.caret(8)); // after "xy"
-    try testing.expect(try smartBackspace(a, &doc, &sels, 4));
-    try expectText(&doc, "a\nx");
-    try vm.undo(a, &doc, &sels);
-    try expectText(&doc, "    a\nxy");
+test "commands backspace takes an empty pair, or one tab stop of the indent" {
+    try check("f(|)", backspacePair, .{}, true, "f|");
+    try check("a|b", backspacePair, .{}, false, "a|b");
+    try check("      |x", smartBackspace, .{4}, true, "    |x");
+    try check("    |x", smartBackspace, .{4}, true, "|x");
+    try check("  ab|", smartBackspace, .{4}, false, "  ab|");
+    try check("    |a\nxy|", smartBackspace, .{4}, true, "|a\nx|");
 }

@@ -737,48 +737,23 @@ fn expectText(doc: *const Document, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, got);
 }
 
-test "document CRLF detect, normalize, and round-trip" {
-    var doc = try Document.initFromBytes(testing.allocator, "one\r\ntwo\r\nthree");
-    defer doc.deinit();
-    try testing.expectEqual(LineEnding.crlf, doc.line_ending);
-    try expectText(&doc, "one\ntwo\nthree");
-
-    const out = try doc.materialize(testing.allocator);
-    defer testing.allocator.free(out);
-    try testing.expectEqualStrings("one\r\ntwo\r\nthree", out);
-}
-
-test "document LF input stays LF" {
-    var doc = try Document.initFromBytes(testing.allocator, "a\nb\n");
-    defer doc.deinit();
-    try testing.expectEqual(LineEnding.lf, doc.line_ending);
-    const out = try doc.materialize(testing.allocator);
-    defer testing.allocator.free(out);
-    try testing.expectEqualStrings("a\nb\n", out);
-}
-
-test "document LF-majority file keeps its stray CRLF bytes" {
-    // Two LF lines against one CRLF line: the style is LF, so the file
-    // must survive a load/save round trip unchanged.
-    const src = "a\nb\r\nc\nd\n";
-    var doc = try Document.initFromBytes(testing.allocator, src);
-    defer doc.deinit();
-    try testing.expectEqual(LineEnding.lf, doc.line_ending);
-    try expectText(&doc, src);
-    const out = try doc.materialize(testing.allocator);
-    defer testing.allocator.free(out);
-    try testing.expectEqualStrings(src, out);
-}
-
-test "document mixed endings pick the majority, lone CR preserved" {
-    var doc = try Document.initFromBytes(testing.allocator, "a\r\nb\r\nc\nd\rx");
-    defer doc.deinit();
-    try testing.expectEqual(LineEnding.crlf, doc.line_ending);
-    try expectText(&doc, "a\nb\nc\nd\rx");
-    const out = try doc.materialize(testing.allocator);
-    defer testing.allocator.free(out);
-    // Materialize normalizes every logical newline to the style.
-    try testing.expectEqualStrings("a\r\nb\r\nc\r\nd\rx", out);
+test "document line endings: the majority decides, and only CRLF is taken out and put back" {
+    for ([_]struct { file: []const u8, style: LineEnding, text: []const u8, saved: ?[]const u8 = null }{
+        .{ .file = "one\r\ntwo\r\nthree", .style = .crlf, .text = "one\ntwo\nthree" },
+        .{ .file = "a\nb\n", .style = .lf, .text = "a\nb\n" },
+        // A stray CRLF in an LF file is content: it must survive the save.
+        .{ .file = "a\nb\r\nc\nd\n", .style = .lf, .text = "a\nb\r\nc\nd\n" },
+        // A lone LF in a CRLF file is a line end; a lone CR is none.
+        .{ .file = "a\r\nb\r\nc\nd\rx", .style = .crlf, .text = "a\nb\nc\nd\rx", .saved = "a\r\nb\r\nc\r\nd\rx" },
+    }) |case| {
+        var doc = try Document.initFromBytes(testing.allocator, case.file);
+        defer doc.deinit();
+        try testing.expectEqual(case.style, doc.line_ending);
+        try expectText(&doc, case.text);
+        const out = try doc.materialize(testing.allocator);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings(case.saved orelse case.file, out);
+    }
 }
 
 test "document CRLF edits round-trip through materialize" {
@@ -859,62 +834,37 @@ fn typeChar(doc: *Document, offset: usize, ch: []const u8) !void {
     _ = try doc.applyTransaction(&tx);
 }
 
-test "document typing coalesces into one undo unit" {
-    var doc = Document.initEmpty(testing.allocator);
-    defer doc.deinit();
-    for ("hello", 0..) |_, i| try typeChar(&doc, i, "hello"[i .. i + 1]);
-    try expectText(&doc, "hello");
-    try testing.expectEqual(@as(usize, 1), doc.undo_stack.items.len);
-    _ = try doc.undo();
-    try expectText(&doc, "");
-    _ = try doc.redo();
-    try expectText(&doc, "hello");
-}
-
-test "document whitespace after word breaks the undo group" {
-    var doc = Document.initEmpty(testing.allocator);
-    defer doc.deinit();
-    const input = "hi there";
-    for (input, 0..) |_, i| try typeChar(&doc, i, input[i .. i + 1]);
-    // Groups: "hi", " there" (space after non-space starts a new group).
-    try testing.expectEqual(@as(usize, 2), doc.undo_stack.items.len);
-    _ = try doc.undo();
-    try expectText(&doc, "hi");
-    _ = try doc.undo();
-    try expectText(&doc, "");
-}
-
-test "document breakUndoGroup splits typing" {
-    var doc = Document.initEmpty(testing.allocator);
-    defer doc.deinit();
-    try typeChar(&doc, 0, "a");
-    try typeChar(&doc, 1, "b");
-    doc.breakUndoGroup();
-    try typeChar(&doc, 2, "c");
-    try testing.expectEqual(@as(usize, 2), doc.undo_stack.items.len);
-    _ = try doc.undo();
-    try expectText(&doc, "ab");
-}
-
-test "document non-contiguous typing does not coalesce" {
-    var doc = Document.initEmpty(testing.allocator);
-    defer doc.deinit();
-    try typeChar(&doc, 0, "a");
-    try typeChar(&doc, 1, "b");
-    try typeChar(&doc, 0, "z"); // typed elsewhere
-    try testing.expectEqual(@as(usize, 2), doc.undo_stack.items.len);
-    _ = try doc.undo();
-    try expectText(&doc, "ab");
-}
-
-test "document multibyte typed codepoints coalesce" {
-    var doc = Document.initEmpty(testing.allocator);
-    defer doc.deinit();
-    try typeChar(&doc, 0, "\u{e9}"); // é (2 bytes)
-    try typeChar(&doc, 2, "\u{e8}"); // è
-    try testing.expectEqual(@as(usize, 1), doc.undo_stack.items.len);
-    _ = try doc.undo();
-    try expectText(&doc, "");
+test "document typing is undone by the word" {
+    const Burst = struct { at: usize, text: []const u8, new_group: bool = false };
+    for ([_]struct { typed: []const Burst, undone: []const []const u8 }{
+        .{ .typed = &.{.{ .at = 0, .text = "hello" }}, .undone = &.{""} },
+        .{ .typed = &.{.{ .at = 0, .text = "\u{e9}\u{e8}" }}, .undone = &.{""} },
+        // A space after a word starts the next piece.
+        .{ .typed = &.{.{ .at = 0, .text = "hi there" }}, .undone = &.{ "hi", "" } },
+        .{ .typed = &.{ .{ .at = 0, .text = "ab" }, .{ .at = 2, .text = "c", .new_group = true } }, .undone = &.{ "ab", "" } },
+        // So does typing elsewhere.
+        .{ .typed = &.{ .{ .at = 0, .text = "ab" }, .{ .at = 0, .text = "z" } }, .undone = &.{ "ab", "" } },
+    }) |case| {
+        var doc = Document.initEmpty(testing.allocator);
+        defer doc.deinit();
+        for (case.typed) |burst| {
+            if (burst.new_group) doc.breakUndoGroup();
+            var it = std.unicode.Utf8View.initUnchecked(burst.text).iterator();
+            while (true) {
+                const at = burst.at + it.i;
+                try typeChar(&doc, at, it.nextCodepointSlice() orelse break);
+            }
+        }
+        const all = try doc.textAlloc(testing.allocator);
+        defer testing.allocator.free(all);
+        for (case.undone) |text| {
+            _ = try doc.undo();
+            try expectText(&doc, text);
+        }
+        try testing.expect(!doc.canUndo());
+        while (doc.canRedo()) _ = try doc.redo();
+        try expectText(&doc, all);
+    }
 }
 
 test "document applyTransaction clears redo and typing continues correctly after undo" {
@@ -995,69 +945,35 @@ test "document coalesced typing keeps the group's FIRST selection" {
     try testing.expectEqual(@as(usize, 0), restore.sels[0].head);
 }
 
-test "document markSaved clears dirty" {
-    var doc = try Document.initFromBytes(testing.allocator, "x");
-    defer doc.deinit();
-    try testing.expect(!doc.isDirty());
-    try typeChar(&doc, 1, "y");
-    try testing.expect(doc.isDirty());
-    doc.markSaved();
-    try testing.expect(!doc.isDirty());
-}
-
-test "document undoing back to the saved text reads clean" {
-    var doc = try Document.initFromBytes(testing.allocator, "base");
-    defer doc.deinit();
-    var tx = tr.Transaction.init(doc.revision);
-    defer tx.deinit(testing.allocator);
-    try tx.addReplace(testing.allocator, 0, 4, "saved");
-    _ = try doc.applyTransaction(&tx);
-    doc.markSaved();
-    try testing.expect(!doc.isDirty());
-
-    var tx2 = tr.Transaction.init(doc.revision);
-    defer tx2.deinit(testing.allocator);
-    try tx2.addInsert(testing.allocator, 5, " later");
-    _ = try doc.applyTransaction(&tx2);
-    try testing.expect(doc.isDirty());
-    _ = try doc.undo();
-    // Revisions only grow, but the history position is the saved one.
-    try testing.expect(!doc.isDirty());
-    _ = try doc.undo();
-    try testing.expect(doc.isDirty());
-    _ = try doc.redo();
-    try testing.expect(!doc.isDirty());
-    _ = try doc.redo();
-    try testing.expect(doc.isDirty());
-}
-
-test "document a save in the middle of a typed word stays exact" {
-    var doc = Document.initEmpty(testing.allocator);
-    defer doc.deinit();
-    try typeChar(&doc, 0, "a");
-    doc.markSaved();
-    // Coalesces into the SAME undo entry, yet the content moved on.
-    try typeChar(&doc, 1, "b");
-    try testing.expectEqual(@as(usize, 1), doc.undo_stack.items.len);
-    try testing.expect(doc.isDirty());
-    // Undo drops the whole group: "" is not what was saved either.
-    _ = try doc.undo();
-    try testing.expect(doc.isDirty());
-}
-
-test "document a new edit after undo never matches the saved state again" {
-    var doc = Document.initEmpty(testing.allocator);
-    defer doc.deinit();
-    try typeChar(&doc, 0, "x");
-    doc.markSaved();
-    _ = try doc.undo();
-    try testing.expect(doc.isDirty());
-    // Same TEXT as the save, but a different history branch: dirty is
-    // conservative there, never optimistic.
-    try typeChar(&doc, 0, "x");
-    try testing.expect(doc.isDirty());
-    doc.markSaved();
-    try testing.expect(!doc.isDirty());
+test "document is dirty unless it is where it was saved" {
+    // t: a letter is typed, /: a new undo group begins, u: undo, r: redo,
+    // s: save, m: marked unsaved, as recovered work is. After it - is clean,
+    // * is dirty.
+    for ([_][]const u8{
+        "t*s-",
+        // Undo and redo past the saved text, and back to it.
+        "t*s-/t*u-u*r-r*",
+        // Saved in the middle of a word: undo takes the whole word.
+        "t*s-t*u*",
+        // The same text again is another state.
+        "t*s-u*t*s-",
+        // Nothing undoes recovered work into a clean file.
+        "m*t*u*t*s-",
+    }) |script| {
+        errdefer std.debug.print("in {s}\n", .{script});
+        var doc = Document.initEmpty(testing.allocator);
+        defer doc.deinit();
+        try testing.expect(!doc.isDirty());
+        for (script) |step| switch (step) {
+            't' => try typeChar(&doc, doc.rope.len(), "x"),
+            '/' => doc.breakUndoGroup(),
+            'u' => _ = try doc.undo(),
+            'r' => _ = try doc.redo(),
+            's' => doc.markSaved(),
+            'm' => doc.markUnsaved(),
+            else => try testing.expectEqual(step == '*', doc.isDirty()),
+        };
+    }
 }
 
 test "document a save that raced an edit marks the snapshotted state" {
@@ -1074,16 +990,6 @@ test "document a save that raced an edit marks the snapshotted state" {
     try testing.expect(doc.revision != doc.saved_revision);
     _ = try doc.undo();
     try testing.expect(!doc.isDirty());
-}
-
-test "document a recovered buffer cannot be undone into a clean state" {
-    var doc = try Document.initFromBytes(testing.allocator, "recovered");
-    defer doc.deinit();
-    doc.markUnsaved();
-    try testing.expect(doc.isDirty());
-    try typeChar(&doc, 0, "!");
-    _ = try doc.undo();
-    try testing.expect(doc.isDirty());
 }
 
 test "document initVerbatim keeps every byte of a crash snapshot" {
@@ -1169,17 +1075,4 @@ test "document re-registering an observer replaces it instead of duplicating" {
 
     try typeChar(&doc, doc.revision, "z");
     try testing.expectEqual(@as(usize, 1), second.calls);
-}
-
-test "document markUnsaved makes a freshly built buffer dirty" {
-    var doc = try Document.initFromBytes(testing.allocator, "recovered text");
-    defer doc.deinit();
-    try testing.expect(!doc.isDirty());
-    doc.markUnsaved();
-    try testing.expect(doc.isDirty());
-    // Still editable, and a save afterwards clears it again.
-    try typeChar(&doc, doc.revision, "!");
-    try testing.expect(doc.isDirty());
-    doc.markSaved();
-    try testing.expect(!doc.isDirty());
 }

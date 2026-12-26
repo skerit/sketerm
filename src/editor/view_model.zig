@@ -388,59 +388,31 @@ pub fn lineRangeAt(doc: *const Document, offset: usize) Selection {
 // ======================================================================
 
 const testing = std.testing;
+const Sheet = @import("testsheet.zig").Sheet;
+const check = @import("testsheet.zig").check;
 
 fn docOf(text: []const u8) !Document {
     return try Document.initFromBytes(testing.allocator, text);
 }
 
-fn expectText(doc: *const Document, expected: []const u8) !void {
-    const got = try doc.textAlloc(testing.allocator);
-    defer testing.allocator.free(got);
-    try testing.expectEqualStrings(expected, got);
+test "view_model arrows cross lines and whole characters, and collapse a range" {
+    for ([_][2][]const u8{ .{ "ab|\ne\u{301}f", "ab\n|e\u{301}f" }, .{ "ab\n|e\u{301}f", "ab\ne\u{301}|f" } }) |case| {
+        try check(case[0], moveHorizontal, .{ 1, false, false }, {}, case[1]);
+        try check(case[1], moveHorizontal, .{ -1, false, false }, {}, case[0]);
+    }
+    try check("h^ell|o", moveHorizontal, .{ -1, false, false }, {}, "h|ello");
+    try check("|foo bar", moveHorizontal, .{ 1, false, true }, {}, "foo| bar");
 }
 
-test "view_model horizontal movement crosses lines and graphemes" {
-    const a = testing.allocator;
-    var doc = try docOf("ab\ne\u{301}f");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(2));
-    defer sels.deinit(a);
-
-    moveHorizontal(a, &doc, &sels, 1, false, false); // over the newline
-    try testing.expectEqual(@as(usize, 3), sels.primary().head);
-    moveHorizontal(a, &doc, &sels, 1, false, false); // over e-acute (3 bytes)
-    try testing.expectEqual(@as(usize, 6), sels.primary().head);
-    moveHorizontal(a, &doc, &sels, -1, false, false);
-    try testing.expectEqual(@as(usize, 3), sels.primary().head);
-    moveHorizontal(a, &doc, &sels, -1, false, false);
-    try testing.expectEqual(@as(usize, 2), sels.primary().head);
-}
-
-test "view_model plain arrow collapses a range to its edge" {
-    const a = testing.allocator;
-    var doc = try docOf("hello");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 1, .head = 4 });
-    defer sels.deinit(a);
-    moveHorizontal(a, &doc, &sels, -1, false, false);
-    try testing.expect(sels.primary().isCaret());
-    try testing.expectEqual(@as(usize, 1), sels.primary().head);
-}
-
-test "view_model word movement and line edges" {
-    const a = testing.allocator;
-    var doc = try docOf("foo bar\nbaz");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    moveHorizontal(a, &doc, &sels, 1, false, true);
-    try testing.expect(sels.primary().head >= 3);
-    moveLineEdge(&doc, &sels, true, false);
-    try testing.expectEqual(@as(usize, 7), sels.primary().head);
-    moveLineEdge(&doc, &sels, false, false);
-    try testing.expectEqual(@as(usize, 0), sels.primary().head);
-    moveDocEdge(&doc, &sels, true, false);
-    try testing.expectEqual(@as(usize, 11), sels.primary().head);
+test "view_model line and document edges" {
+    var s = try Sheet.init("foo| bar\nbaz");
+    defer s.deinit();
+    moveLineEdge(&s.doc, &s.sels, true, false);
+    try s.expect("foo bar|\nbaz");
+    moveLineEdge(&s.doc, &s.sels, false, false);
+    try s.expect("|foo bar\nbaz");
+    moveDocEdge(&s.doc, &s.sels, true, false);
+    try s.expect("foo bar\nbaz|");
 }
 
 test "view_model Home and End go to the screen row, then the line" {
@@ -464,138 +436,55 @@ test "view_model Home and End go to the screen row, then the line" {
     try testing.expectEqual(@as(usize, 2), edgeTarget(&doc, 10, second, false));
 }
 
-test "view_model multi-caret insert applies once per caret" {
-    const a = testing.allocator;
-    var doc = try docOf("one two three");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try sels.add(a, Selection.caret(4));
-    try sels.add(a, Selection.caret(8));
-    try insertText(a, &doc, &sels, "X");
-    try expectText(&doc, "Xone Xtwo Xthree");
-    // Carets landed after their inserts.
-    try testing.expectEqual(@as(usize, 3), sels.count());
-    try testing.expectEqual(@as(usize, 1), sels.sels.items[0].head);
-    try testing.expectEqual(@as(usize, 6), sels.sels.items[1].head);
-    try testing.expectEqual(@as(usize, 11), sels.sels.items[2].head);
-    // One undo unit for the whole multi-edit.
-    try undo(a, &doc, &sels);
-    try expectText(&doc, "one two three");
+test "view_model typing and deleting at every caret, each one step back" {
+    try check("|one |two |three", insertText, .{"X"}, {}, "X|one X|two X|three");
+    try check("^aaa| ^bbb|", insertText, .{"z"}, {}, "z| z|");
+    try check("one ^two| three", insertText, .{"TWENTY"}, {}, "one TWENTY| three");
+    try check("foo bar|", deleteBackward, .{false}, {}, "foo ba|");
+    try check("foo ba|", deleteBackward, .{true}, {}, "foo |");
+    try check("x\n|y", deleteBackward, .{false}, {}, "x|y");
+    try check("a^bc|def", deleteForward, .{false}, {}, "a|def");
+    try check("a|def", deleteForward, .{false}, {}, "a|ef");
+    // A new line gets the indent as far as the caret had come.
+    try check("    code|", insertNewlineIndent, .{}, {}, "    code\n    |");
+    try check(" | x", insertNewlineIndent, .{}, {}, " \n | x");
+    // A tab goes to the next multiple of the width.
+    try check("ab|", insertTabStop, .{ 4, true }, {}, "ab  |");
+    try check("ab  |", insertTabStop, .{ 4, true }, {}, "ab      |");
+    try check("ab|", insertTabStop, .{ 8, true }, {}, "ab      |");
+    try check("ab|", insertTabStop, .{ 8, false }, {}, "ab\t|");
 }
 
-test "view_model insert replaces selected ranges" {
+test "view_model redo leaves the caret behind what it brought back" {
     const a = testing.allocator;
-    var doc = try docOf("aaa bbb");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 3 });
-    defer sels.deinit(a);
-    try sels.add(a, .{ .anchor = 4, .head = 7 });
-    try insertText(a, &doc, &sels, "z");
-    try expectText(&doc, "z z");
-}
-
-test "view_model backspace variants" {
-    const a = testing.allocator;
-    var doc = try docOf("foo bar");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(7));
-    defer sels.deinit(a);
-    try deleteBackward(a, &doc, &sels, false);
-    try expectText(&doc, "foo ba");
-    try deleteBackward(a, &doc, &sels, true);
-    try expectText(&doc, "foo ");
-    // Backspace at line start joins lines.
-    var doc2 = try docOf("x\ny");
-    defer doc2.deinit();
-    var sels2 = try SelectionSet.initSingle(a, Selection.caret(2));
-    defer sels2.deinit(a);
-    try deleteBackward(a, &doc2, &sels2, false);
-    try expectText(&doc2, "xy");
-    try testing.expectEqual(@as(usize, 1), sels2.primary().head);
-}
-
-test "view_model delete forward and range delete" {
-    const a = testing.allocator;
-    var doc = try docOf("abcdef");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 1, .head = 3 });
-    defer sels.deinit(a);
-    try deleteForward(a, &doc, &sels, false);
-    try expectText(&doc, "adef");
-    try testing.expectEqual(@as(usize, 1), sels.primary().head);
-    try deleteForward(a, &doc, &sels, false);
-    try expectText(&doc, "aef");
-}
-
-test "view_model newline auto-indent copies leading whitespace" {
-    const a = testing.allocator;
-    var doc = try docOf("    code");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(8));
-    defer sels.deinit(a);
-    try insertNewlineIndent(a, &doc, &sels);
-    try expectText(&doc, "    code\n    ");
-    try testing.expectEqual(@as(usize, 13), sels.primary().head);
-    // Enter before the indent's end only copies up to the caret.
-    var doc2 = try docOf("  x");
-    defer doc2.deinit();
-    var sels2 = try SelectionSet.initSingle(a, Selection.caret(1));
-    defer sels2.deinit(a);
-    try insertNewlineIndent(a, &doc2, &sels2);
-    try expectText(&doc2, " \n  x");
-}
-
-test "view_model tab stops pad to the next multiple" {
-    const a = testing.allocator;
-    var doc = try docOf("ab");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(2));
-    defer sels.deinit(a);
-    try insertTabStop(a, &doc, &sels, TAB_WIDTH, true);
-    try expectText(&doc, "ab  ");
-    try insertTabStop(a, &doc, &sels, TAB_WIDTH, true);
-    try expectText(&doc, "ab      ");
-}
-
-test "view_model tab honours width and literal-tab mode" {
-    const a = testing.allocator;
-    var doc = try docOf("ab");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(2));
-    defer sels.deinit(a);
-    try insertTabStop(a, &doc, &sels, 8, true);
-    try expectText(&doc, "ab      "); // 6 spaces to column 8
-    try insertTabStop(a, &doc, &sels, 8, false);
-    try expectText(&doc, "ab      \t");
-    try testing.expectEqual(@as(usize, 9), sels.primary().head);
+    var s = try Sheet.init("one ^two| three");
+    defer s.deinit();
+    try insertText(a, &s.doc, &s.sels, "TWENTY");
+    try undo(a, &s.doc, &s.sels);
+    try redo(a, &s.doc, &s.sels);
+    try s.expect("one TWENTY| three");
 }
 
 test "view_model select all, collapse, clamp" {
-    const a = testing.allocator;
-    var doc = try docOf("hello");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(2));
-    defer sels.deinit(a);
-    selectAll(&doc, &sels);
-    try testing.expectEqual(@as(usize, 0), sels.primary().start());
-    try testing.expectEqual(@as(usize, 5), sels.primary().end());
-    collapseToPrimary(&sels);
-    try testing.expect(sels.primary().isCaret());
-    sels.sels.items[0] = Selection.caret(99);
-    clampSelections(&doc, &sels);
-    try testing.expectEqual(@as(usize, 5), sels.primary().head);
+    var s = try Sheet.init("he|llo");
+    defer s.deinit();
+    selectAll(&s.doc, &s.sels);
+    try s.expect("^hello|");
+    collapseToPrimary(&s.sels);
+    try s.expect("hello|");
+    // What pointed past the end is one caret at the end.
+    try s.sels.add(testing.allocator, .{ .anchor = 30, .head = 40 });
+    try s.sels.add(testing.allocator, Selection.caret(35));
+    s.sels.sels.items[0] = .{ .anchor = 1, .head = 3 };
+    clampSelections(&s.doc, &s.sels);
+    try s.expect("h^el|lo|");
 }
 
 test "view_model selected text joins ranges" {
-    const a = testing.allocator;
-    var doc = try docOf("one two three");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 0, .head = 3 });
-    defer sels.deinit(a);
-    try sels.add(a, .{ .anchor = 8, .head = 13 });
-    const text = try selectedText(a, &doc, &sels);
-    defer a.free(text);
+    var s = try Sheet.init("^one| two ^three|");
+    defer s.deinit();
+    const text = try selectedText(testing.allocator, &s.doc, &s.sels);
+    defer testing.allocator.free(text);
     try testing.expectEqualStrings("one\nthree", text);
 }
 
@@ -627,74 +516,14 @@ test "view_model prevPos clamps an offset past the end" {
     try testing.expectEqual(@as(usize, 2), nextPos(a, &doc, 5, false));
 }
 
-test "view_model undo restores the pre-edit selection, redo maps forward" {
-    const a = testing.allocator;
-    var doc = try docOf("one two three");
-    defer doc.deinit();
-    // Select "two" and type over it.
-    var sels = try SelectionSet.initSingle(a, .{ .anchor = 4, .head = 7 });
-    defer sels.deinit(a);
-    try insertText(a, &doc, &sels, "TWENTY");
-    try expectText(&doc, "one TWENTY three");
-    try testing.expectEqual(@as(usize, 10), sels.primary().head);
-
-    try undo(a, &doc, &sels);
-    try expectText(&doc, "one two three");
-    // The replaced RANGE is back, not a clamped caret.
-    try testing.expectEqual(@as(usize, 4), sels.primary().anchor);
-    try testing.expectEqual(@as(usize, 7), sels.primary().head);
-
-    try redo(a, &doc, &sels);
-    try expectText(&doc, "one TWENTY three");
-    try testing.expectEqual(@as(usize, 10), sels.primary().head);
-}
-
 test "view_model undo maps a selection that lies AFTER the undone edit" {
-    const a = testing.allocator;
-    var doc = try docOf("0123456789");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(2));
-    defer sels.deinit(a);
-    try insertText(a, &doc, &sels, "abcd");
-    // Move the caret far to the right of the insertion, then undo: a
-    // clamp would leave it at 14, mapping puts it back at 10.
-    sels.sels.items[0] = Selection.caret(14);
-    const change = try doc.undo();
-    sels.mapThrough(change.edits, .editor);
-    clampSelections(&doc, &sels);
-    try expectText(&doc, "0123456789");
-    try testing.expectEqual(@as(usize, 10), sels.primary().head);
-}
-
-test "view_model multi-caret undo restores every caret" {
-    const a = testing.allocator;
-    var doc = try docOf("a b c");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(0));
-    defer sels.deinit(a);
-    try sels.add(a, Selection.caret(2));
-    try sels.add(a, Selection.caret(4));
-    try insertText(a, &doc, &sels, "X");
-    try expectText(&doc, "Xa Xb Xc");
-    try undo(a, &doc, &sels);
-    try expectText(&doc, "a b c");
-    try testing.expectEqual(@as(usize, 3), sels.count());
-    try testing.expectEqual(@as(usize, 0), sels.sels.items[0].head);
-    try testing.expectEqual(@as(usize, 2), sels.sels.items[1].head);
-    try testing.expectEqual(@as(usize, 4), sels.sels.items[2].head);
-}
-
-test "view_model undo clamps selections" {
-    const a = testing.allocator;
-    var doc = try docOf("ab");
-    defer doc.deinit();
-    var sels = try SelectionSet.initSingle(a, Selection.caret(2));
-    defer sels.deinit(a);
-    try insertText(a, &doc, &sels, "cdefgh");
-    try testing.expectEqual(@as(usize, 8), sels.primary().head);
-    try undo(a, &doc, &sels);
-    try expectText(&doc, "ab");
-    try testing.expect(sels.primary().head <= 2);
-    try redo(a, &doc, &sels);
-    try expectText(&doc, "abcdefgh");
+    var s = try Sheet.init("01|23456789");
+    defer s.deinit();
+    try insertText(testing.allocator, &s.doc, &s.sels, "abcd");
+    // The caret goes to the end, then undo: a clamp would leave it at 14.
+    s.sels.sels.items[0] = Selection.caret(14);
+    const change = try s.doc.undo();
+    s.sels.mapThrough(change.edits, .editor);
+    clampSelections(&s.doc, &s.sels);
+    try s.expect("0123456789|");
 }
