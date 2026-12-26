@@ -871,7 +871,7 @@ const CrossCopy = struct {
     }
 
     /// Whether the file found at the destination is the source file. Null when nobody can tell: a mount may also
-    /// refuse to set times.
+    /// refuse to set times, and a file with more names than one may be there under another.
     fn oneFile(self: *CrossCopy, src_path: []const u8, dst_path: []const u8) ?bool {
         const touch: Side, const see: Side = switch (self.tellBy(src_path, dst_path)) {
             .numbers => return false, // compared when it was found
@@ -897,7 +897,7 @@ const CrossCopy = struct {
         if (after.mtime_ns <= before.mtime_ns and before.mtime_ns - after.mtime_ns < std.time.ns_per_s) {
             if (times) |*exact| _ = setTimes(seen, exact) else self.fsOf(see).utimens(seen, before.atime_ms, before.mtime_ms) catch {};
         }
-        return true;
+        return if (before.nlink > 1) null else true;
     }
 
     /// Whether two folders are one: a new one in that of the destination is then in the other too. No mount has seen
@@ -1463,8 +1463,10 @@ const CrossCopy = struct {
                     continue;
                 }
                 const detail = self.src.lastErr();
+                // Of a folder that is not empty sshfs says only that it could not be done.
+                const folder = if (dst_current) |dest| std.mem.eql(u8, dest.kind, "dir") else false;
                 if (err == fsdrive.Error.FsOpFailed and
-                    (std.mem.indexOf(u8, detail, "XDEV") != null or
+                    (folder or std.mem.indexOf(u8, detail, "XDEV") != null or
                         std.mem.indexOf(u8, detail, "EXIST") != null or
                         std.mem.indexOf(u8, detail, "NOTEMPTY") != null or
                         std.mem.indexOf(u8, detail, "ISDIR") != null))

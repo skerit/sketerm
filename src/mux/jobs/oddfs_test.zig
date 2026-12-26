@@ -633,7 +633,11 @@ test "a cut into a network mount knows a file there that is the source file" {
         \\mkdir mnt2; sshfs box:$PWD/box mnt2 -o ssh_command=$PWD/sftp
         \\cut box mnt p; cut mnt box p; cut mnt mnt2 p; cut box mnt one; cut mnt box one
         \\stat -c %.1Y box/s/p/f box/s/one # which such a mount cuts to whole seconds
-        \\umount box/d/p/f box/d/one mnt2; rm box/d/p/f.skpart
+        \\umount box/d/p/f box/d/one mnt2; rm mnt/d/p/f.skpart
+        \\# Of a file with two names one may go, and the other gets a copy. The rename of a folder onto one that is
+        \\# there fails on such a mount without a reason.
+        \\mkdir box/s/q box/d/q; echo q > box/s/q/f; ln box/s/q/f box/d/q/f; ln box/s/q/f third; cut box mnt q; stat -c %h box/d/q/f third
+        \\mkdir box/s/r box/d/r; echo r > box/s/r/f; cut mnt mnt r; cat box/d/r/f
         \\# The same text in a file of its own is a copy.
         \\echo same > box/d/p/f; echo one > box/d/one; cut box mnt p; cut mnt box one; cat box/d/p/* box/d/one
         \\
@@ -650,6 +654,13 @@ test "a cut into a network mount knows a file there that is the source file" {
         \\same g one
         \\1700000000.5
         \\1700000000.5
+        \\done
+        \\same g one
+        \\1
+        \\1
+        \\done
+        \\same g one
+        \\r
         \\done
         \\one
         \\done
