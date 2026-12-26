@@ -2034,8 +2034,8 @@ const CrossCopy = struct {
         var name_buf: [4096]u8 = undefined;
         const name = std.fs.path.basename(hiddenName(LOOK_PREFIX, "", self.job_id, &name_buf) orelse return .{ .rel = "", .sure = false });
         defer for (marked.items) |mark| {
-            const folder = placeOf(&bufs[0], dst_root, mark.rel) orelse unreachable;
-            self.dropMark(placeOf(&bufs[1], folder, name) orelse unreachable);
+            const folder = placeOf(&bufs[0], dst_root, mark.rel) orelse continue;
+            self.dropMark(placeOf(&bufs[1], folder, name) orelse continue); // no room for its name: never made
             self.dst.utimens(folder, mark.atime_ms, mark.mtime_ms) catch {};
         };
         const told = self.diskOf(.src, src_root).kind != .other;

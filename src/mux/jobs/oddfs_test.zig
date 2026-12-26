@@ -1076,6 +1076,21 @@ test "a cut into a folder where the source is mounted deeper down changes nothin
     );
 }
 
+test "a cut into a mounted folder whose path has no room for another name moves nothing and leaves nothing" {
+    try expect(other_box ++ mount_box ++
+        \\at=$PWD/mnt/d/p; long=; while n=$((4070 - ${#at} - ${#long})); [ $n -gt 202 ]; do long=$long/$(printf %0200d 0); done; long=$long/$(printf %0$((n - 1))d 0)
+        \\mkdir -p box/s/p$long box/d/p$long; echo f > box/s/p/f; job cross_copy box/s/p mnt/d/p '"delete_src":true,"resume":true' | tr -d 0/
+        \\find box -name '.*' | wc -l; cat box/s/p/f; ls -A box/d/p | tr -d 0; rm -r box/s box/d
+        \\
+    ,
+        \\error: nothing was moved:  may be a part of the source itself, reached another way
+        \\0
+        \\f
+        \\
+        \\
+    );
+}
+
 test "a copy begins again when its hidden folder is gone or its source was edited meanwhile" {
     try expect(broken_off ++
         \\mkdir to; mount -t tmpfs none to; stage="rm -r to/.sketerm-copy-*"
