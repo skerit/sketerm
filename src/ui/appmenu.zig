@@ -287,7 +287,7 @@ fn onAbout(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
 }
 
 /// Append the shared Help section (its own separator, then Keyboard
-/// Shortcuts and About) to a hamburger menu under construction.
+/// Shortcuts and About) to a menu under construction.
 pub fn appendHelp(
     m: classicmenu.Menu,
     allocator: std.mem.Allocator,
@@ -297,15 +297,33 @@ pub fn appendHelp(
     const ctx = allocator.create(HelpCtx) catch return;
     ctx.* = .{ .allocator = allocator, .parent = parent, .identity = identity };
     m.root.own(cast.destroyCtx(HelpCtx), @ptrCast(ctx));
-    const help = m.section();
+    appendHelpRows(m.section(), ctx);
+}
+
+/// The end of a program's main menu: Help as a submenu, which is returned for more rows, and Restart.
+pub fn appendHelpFolded(m: classicmenu.Menu, allocator: std.mem.Allocator, parent: ?*c.GtkWindow, identity: Identity) classicmenu.Menu {
+    const help = m.submenuIcon("Help", .{ .name = "help-about-symbolic" });
+    if (allocator.create(HelpCtx)) |ctx| {
+        ctx.* = .{ .allocator = allocator, .parent = parent, .identity = identity };
+        m.root.own(cast.destroyCtx(HelpCtx), @ptrCast(ctx));
+        appendHelpRows(help, ctx);
+    } else |_| {}
+    appendRestart(m);
+    return help;
+}
+
+fn appendHelpRows(help: classicmenu.Menu, ctx: *HelpCtx) void {
     help.itemIcon("Keyboard Shortcuts", .{ .name = "preferences-desktop-keyboard-shortcuts-symbolic" }, &onShortcuts, @ptrCast(ctx));
     var zbuf: [64:0]u8 = undefined;
-    const about = std.fmt.bufPrintSentinel(&zbuf, "About {s}", .{identity.appName()}, 0) catch "About";
+    const about = std.fmt.bufPrintSentinel(&zbuf, "About {s}", .{ctx.identity.appName()}, 0) catch "About";
     help.itemIcon(about.ptr, .{ .name = "help-about-symbolic" }, &onAbout, @ptrCast(ctx));
-    // The program's name, which is not that of an editor or a page in a tab.
-    const restart = @import("restart.zig");
-    const again = std.fmt.bufPrintSentinel(&zbuf, "Restart {s}", .{restart.name}, 0) catch "Restart";
-    help.itemIcon(again.ptr, .{ .name = "system-reboot-symbolic" }, &onRestart, null);
+}
+
+/// It names the program, which is not the editor or the page in a tab of it.
+pub fn appendRestart(m: classicmenu.Menu) void {
+    var zbuf: [64:0]u8 = undefined;
+    const label = std.fmt.bufPrintSentinel(&zbuf, "Restart {s}", .{@import("restart.zig").name}, 0) catch "Restart";
+    m.itemIcon(label.ptr, .{ .name = "system-reboot-symbolic" }, &onRestart, null);
 }
 
 fn onRestart(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
@@ -342,6 +360,11 @@ pub fn appendTail(
     identity: Identity,
     prefs: Prefs,
 ) void {
+    appendPreferences(m, allocator, prefs);
+    _ = appendHelpFolded(m, allocator, parent, identity);
+}
+
+pub fn appendPreferences(m: classicmenu.Menu, allocator: std.mem.Allocator, prefs: Prefs) void {
     const key = input.actionKey(allocator, prefs.bindings, .prefs_open);
     defer if (key) |k| allocator.free(k);
     m.row(.{
@@ -349,7 +372,6 @@ pub fn appendTail(
         .icon = .{ .name = menu.iconFor(.prefs_open) },
         .key = if (key) |k| k.ptr else null,
     }, prefs.open, prefs.ctx);
-    appendHelp(m, allocator, parent, identity);
 }
 
 test "appmenu: every identity names an app and an icon" {

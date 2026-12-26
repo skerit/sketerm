@@ -470,8 +470,7 @@ fn contextMenuStage(allocator: std.mem.Allocator, sock_path: [:0]const u8) ?[]co
 /// pixel: the a11y tree reports every rect at 0,0 on Wayland, so there
 /// is no honest coordinate for a headerbar button. The rows are then
 /// real accessible objects, which is what turns "a popup appeared"
-/// into "the menu lists the verbs it promises" — including the About
-/// and Keyboard Shortcuts rows every identity's hamburger carries.
+/// into "the menu lists the verbs it promises".
 fn hamburgerStage(allocator: std.mem.Allocator) ?[]const u8 {
     const app = rig.app;
     _ = app.drainLive(2_000);
@@ -494,8 +493,8 @@ fn hamburgerStage(allocator: std.mem.Allocator) ?[]const u8 {
         "Panels",
         "Browser",
         "Preferences\u{2026}",
-        "Keyboard Shortcuts",
-        "About Sketerm",
+        "Help",
+        "Restart Sketerm",
     }) |label| {
         if (findMenuRow(allocator, label, 5_000)) |n| {
             allocator.free(n.id);
@@ -506,7 +505,7 @@ fn hamburgerStage(allocator: std.mem.Allocator) ?[]const u8 {
     }
     if (dismissPopup(app)) |m| return m;
     _ = waitTabPopup(app, false, 5_000);
-    rig.say("window hamburger: opened over AT-SPI, every spec row and the shared Help tail present", .{});
+    rig.say("window hamburger: opened over AT-SPI, every spec row, Help and Restart present", .{});
     return null;
 }
 

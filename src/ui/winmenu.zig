@@ -116,12 +116,13 @@ pub fn show(win: *Window, anchor: *c.GtkWidget) void {
     row(browser, win, .web_filter_lists, true);
 
     const tail = m.section();
-    row(tail, win, .welcome_open, true);
-    appmenu.appendTail(tail, win.allocator, @ptrCast(@alignCast(win.app_window)), .terminal, .{
+    appmenu.appendPreferences(tail, win.allocator, .{
         .bindings = win.bindings.items,
         .open = &onPreferences,
         .ctx = @ptrCast(win),
     });
+    const help = appmenu.appendHelpFolded(tail, win.allocator, @ptrCast(@alignCast(win.app_window)), .terminal);
+    row(help, win, .welcome_open, true);
 
     _ = appmenu.popupUnder(root, anchor);
 }

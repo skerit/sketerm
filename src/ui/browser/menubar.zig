@@ -395,7 +395,10 @@ fn openMenu(btn: *c.GtkButton, ctx: *BarCtx) ?*c.GtkWidget {
     }
     switch (ctx.which) {
         .bookmarks => b.bookmarks(m),
-        .help => appmenu.appendHelp(m, ctx.allocator, @ptrCast(@alignCast(win.app_window)), .files),
+        .help => {
+            appmenu.appendHelp(m, ctx.allocator, @ptrCast(@alignCast(win.app_window)), .files);
+            appmenu.appendRestart(m);
+        },
         else => {},
     }
     // Under the button, classic menubar drop, but hanging from the bar: a

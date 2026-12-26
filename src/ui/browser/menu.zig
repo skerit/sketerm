@@ -347,20 +347,16 @@ pub fn showHamburgerMenu(self: *BrowserView, anchor: *c.GtkWidget) void {
     // Picker mode: no pane/tab/shell verbs -- the tab strip is
     // hidden and there is no pane, so every one of these rows would
     // be a dead end.
+    const appmenu = @import("../appmenu.zig");
+    const parent: ?*c.GtkWindow = if (self.ownerWindow()) |w| @ptrCast(@alignCast(w.app_window)) else null;
     if (self.picker == null) {
         commandRow(self, m.section(), .disk_usage);
         const panes = m.section();
         for ([_]Command{ .new_tab, .split_right, .split_down, .close_pane }) |cmd| commandRow(self, panes, cmd);
         const tail = m.section();
         for ([_]Command{ .shell_directory, .preferences }) |cmd| commandRow(self, tail, cmd);
-    }
-    // The shared tail every identity's hamburger ends with.
-    @import("../appmenu.zig").appendHelp(
-        m,
-        self.allocator,
-        if (self.ownerWindow()) |w| @ptrCast(@alignCast(w.app_window)) else null,
-        .files,
-    );
+        _ = appmenu.appendHelpFolded(tail, self.allocator, parent, .files);
+    } else appmenu.appendHelp(m, self.allocator, parent, .files);
 
     const popover = root.popup(anchor, @floatFromInt(@divTrunc(c.gtk_widget_get_width(anchor), 2)), @floatFromInt(c.gtk_widget_get_height(anchor)));
     ctx.popover = popover;
