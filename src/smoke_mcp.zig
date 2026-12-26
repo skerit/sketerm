@@ -458,6 +458,70 @@ const SUITE = rigparts.Suite{
     },
 };
 
+/// One part of the rig. BASE has no row: main itself is that part.
+const Part = struct {
+    name: []const u8,
+    stages: []const *const fn (std.mem.Allocator, [*:0]const u8, [:0]const u8) void,
+    /// What happens without a built sketerm-webengine; `.unused` for stages that
+    /// need no browser or bring a stand-in for it.
+    no_browser: enum { unused, skip, fails } = .fails,
+    /// Who starts that browser helper: the MCP server, or the daemon's broker as
+    /// in a default run.
+    helper_of: enum { server, broker } = .server,
+
+    fn run(comptime part: Part, allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+        if (part.no_browser != .unused) {
+            var bin_buf: [4096:0]u8 = undefined;
+            const web_bin = resolveWebBin(&bin_buf) orelse {
+                if (part.no_browser == .fails) fail(part.name ++ ": sketerm-webengine is not built");
+                return say("smoke-mcp: SKIP " ++ part.name ++ " (sketerm-webengine is not built: `zig build web`)");
+            };
+            _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
+        }
+        if (part.helper_of == .server) _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
+        for (part.stages) |stage| stage(allocator, exe, rt);
+        say("smoke-mcp: " ++ part.name ++ " ok");
+    }
+};
+
+const PARTS = [_]Part{
+    .{ .name = "WEBPAGE", .stages = &.{ webStage, webStreamStage, webglPolicyStage, webScreenStage, webScrollbarStage, webLocaleStage }, .no_browser = .skip },
+    .{ .name = "AGENT", .stages = &.{agentStage}, .no_browser = .unused, .helper_of = .broker },
+    .{ .name = "AGENTSSH", .stages = &.{agentSshStage}, .no_browser = .unused, .helper_of = .broker },
+    .{ .name = "APP", .stages = &.{appToolsStage}, .no_browser = .unused, .helper_of = .broker },
+    .{ .name = "WEBENGINE", .stages = &.{webEngineLifecycleStage}, .no_browser = .skip, .helper_of = .broker },
+    .{ .name = "WEBSHARED", .stages = &.{webSharedProfileStage}, .no_browser = .skip, .helper_of = .broker },
+    .{ .name = "WEBPOLICYREAL", .stages = &.{webPolicyStage}, .no_browser = .skip },
+    .{ .name = "WEBPRESENTER", .stages = &.{webPresenterStage}, .no_browser = .skip, .helper_of = .broker },
+    .{ .name = "WEBTABS", .stages = &.{webTabsStage} },
+    .{ .name = "WEBPERSIST", .stages = &.{webPersistStage} },
+    .{ .name = "WEBCAPTURE", .stages = &.{webCaptureStage} },
+    .{ .name = "WEBLOST", .stages = &.{webLostHelperStage} },
+    .{ .name = "HANGUP", .stages = &.{webHangupStage} },
+    .{ .name = "WEBPERF", .stages = &.{webPerfStage} },
+    .{ .name = "WEBTRACE", .stages = &.{webTraceStage} },
+    .{ .name = "WEBNAV", .stages = &.{webNavStage} },
+    .{ .name = "WEBREFUSED", .stages = &.{webRefusedStage} },
+    .{ .name = "WEBPREFETCH", .stages = &.{webPrefetchStage} },
+    .{ .name = "WEBFETCH", .stages = &.{webFetchStage} },
+    .{ .name = "WEBCONC", .stages = &.{webConcStage} },
+    .{ .name = "WEBREAD", .stages = &.{webReadStage} },
+    .{ .name = "WEBSCRIPTLESS", .stages = &.{webScriptlessStage} },
+    .{ .name = "HEADFUL", .stages = &.{headfulAuditStage}, .helper_of = .broker },
+    .{ .name = "ROUTE", .stages = &.{routeStage}, .no_browser = .unused, .helper_of = .broker },
+    .{ .name = "MOTION", .stages = &.{webMotionStage} },
+    .{ .name = "WEBSESSION", .stages = &.{webSessionFakeStage}, .no_browser = .unused },
+    .{ .name = "WEBPROFILE", .stages = &.{webProfileFakeStage}, .no_browser = .unused },
+    .{ .name = "WEBPOLICY", .stages = &.{webPolicyFakeStage}, .no_browser = .unused },
+    .{ .name = "WEBGUI", .stages = &.{webGuiGrantStage}, .no_browser = .unused, .helper_of = .broker },
+    .{ .name = "WEBSTARTUP", .stages = &.{webStartupStage} },
+    // Not in SUITE: stages of the parts above, alone.
+    .{ .name = "WEBSTREAM", .stages = &.{ webStreamStage, webglPolicyStage, webMotionStage }, .helper_of = .broker },
+    .{ .name = "WEBSCREEN", .stages = &.{webScreenStage} },
+    .{ .name = "WEBSCROLLBARS", .stages = &.{webScrollbarStage} },
+    .{ .name = "WEBLOCALE", .stages = &.{webLocaleStage} },
+};
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     var gpa = std.heap.DebugAllocator(.{}){};
     const allocator = gpa.allocator();
@@ -592,340 +656,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (c.access(exe, c.X_OK) != 0) fail("the sketerm under test is missing (build first)");
     _ = c.setenv("SKETERM_MUX_BIN", bindir.path(.@"sketerm-mux"), 1);
     defer _ = unsetEnv("SKETERM_MUX_BIN");
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBSTARTUP_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine missing for cold-start regression");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webStartupStage(allocator, exe);
-        say("smoke-mcp: focused fresh-cache browser startup ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_MOTION_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine missing for the motion stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        g_rt = rt;
-        webMotionStage(allocator, exe, rt);
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBSCREEN_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine missing for the screen stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        webScreenStage(allocator, exe, rt);
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBSCROLLBARS_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine missing for the scrollbar stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        webScrollbarStage(allocator, exe, rt);
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBLOCALE_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine missing for the page locale stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        webLocaleStage(allocator, exe, rt);
-        return 0;
-    }
-    // The headful audit alone, in the product's default MCP lane.
-    if (c.getenv("SKETERM_SMOKE_MCP_HEADFUL_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine missing for the headful audit");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        headfulAuditStage(allocator, exe, rt);
-        pathz.removeTree(rt);
-        return 0;
-    }
     // Refresh the audit's reference from a stock browser (no helper needed).
     if (c.getenv("SKETERM_SMOKE_MCP_HEADFUL_REFERENCE")) |out| {
         headfulReferenceCapture(allocator, exe, rt, c.getenv("SKETERM_SMOKE_MCP_HEADFUL_BROWSER") orelse "chromium", out);
         return 0;
     }
-    for ([_][*:0]const u8{ "SKETERM_SMOKE_MCP_WEBPAGE_ONLY", "SKETERM_SMOKE_MCP_WEBPOLICYREAL_ONLY" }, 0..) |only, which| {
-        if (c.getenv(only) == null) continue;
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse {
-            say("smoke-mcp: SKIP web stage (sketerm-webengine not built; `zig build web`)");
+    inline for (PARTS) |part| {
+        if (c.getenv("SKETERM_SMOKE_MCP_" ++ part.name ++ "_ONLY") != null) {
+            part.run(allocator, exe, rt);
             return 0;
-        };
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        if (which == 0) webStage(allocator, exe, rt) else webPolicyStage(allocator, exe, rt);
-        say("smoke-mcp: web part ok");
-        return 0;
+        }
     }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBSESSION_ONLY") != null) {
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webSessionFakeStage(allocator, exe, rt);
-        say("smoke-mcp: focused watchable web session ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBPROFILE_ONLY") != null) {
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webProfileFakeStage(allocator, exe, rt);
-        say("smoke-mcp: focused headless browsing profiles ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBGUI_ONLY") != null) {
-        webGuiGrantStage(allocator, exe, rt);
-        say("smoke-mcp: focused web_gui grant ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBPOLICY_ONLY") != null) {
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webPolicyFakeStage(allocator, exe, rt);
-        say("smoke-mcp: focused network policy (fake helper) ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBSHARED_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse {
-            say("smoke-mcp: SKIP focused shared-profile stage (sketerm-webengine not built)");
-            return 0;
-        };
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        webSharedProfileStage(allocator, exe, rt);
-        say("smoke-mcp: focused shared-profile stage ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBCAPTURE_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the capture stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webCaptureStage(allocator, exe, rt);
-        say("smoke-mcp: focused response-body capture ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBPERF_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the perf stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webPerfStage(allocator, exe, rt);
-        say("smoke-mcp: focused perf stage ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBTRACE_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the trace stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webTraceStage(allocator, exe, rt);
-        say("smoke-mcp: focused trace stage ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBTABS_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the tab-targeting stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webTabsStage(allocator, exe, rt);
-        say("smoke-mcp: focused shared-browser tab targeting ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBNAV_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the navigation-result stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webNavStage(allocator, exe, rt);
-        say("smoke-mcp: focused navigation results ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBREFUSED_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the refused-document stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webRefusedStage(allocator, exe, rt);
-        say("smoke-mcp: focused refused documents ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBPREFETCH_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the prefetch stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webPrefetchStage(allocator, exe);
-        say("smoke-mcp: focused pages fetched ahead of time ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBFETCH_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the web_fetch stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webFetchStage(allocator, exe, rt);
-        say("smoke-mcp: focused web_fetch ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBCONC_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the concurrent web calls stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webConcStage(allocator, exe);
-        say("smoke-mcp: focused concurrent web calls ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBLOST_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the lost browser helper stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webLostHelperStage(allocator, exe, rt);
-        say("smoke-mcp: focused lost browser helper ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_HANGUP_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the stdin hangup stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        // Both engine owners: the MCP server's own helper, then the
-        // broker-owned one a default run uses.
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        webHangupStage(allocator, exe, rt);
-        _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webHangupStage(allocator, exe, rt);
-        say("smoke-mcp: focused stdin hangup ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBREAD_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the reading stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webReadStage(allocator, exe, rt);
-        say("smoke-mcp: focused web reading ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBSCRIPTLESS_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the script-less stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webScriptlessStage(allocator, exe);
-        say("smoke-mcp: focused script-less page ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBPERSIST_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("sketerm-webengine not built for the persistence stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        _ = c.setenv("SKETERM_WEB_BROKER_ENGINE", "0", 1);
-        defer _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
-        webPersistStage(allocator, exe, rt);
-        say("smoke-mcp: focused web persistence facts ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBSTREAM_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse fail("built sketerm-webengine missing for the stream stage");
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        webStreamStage(allocator, exe, rt);
-        if (@import("builtin").os.tag == .linux) webglPolicyStage(allocator, exe, rt);
-        webMotionStage(allocator, exe, rt);
-        say("smoke-mcp: focused pushed web stream ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBPRESENTER_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse {
-            say("smoke-mcp: SKIP focused presenter stage (sketerm-webengine not built)");
-            return 0;
-        };
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        webPresenterStage(allocator, exe, rt);
-        say("smoke-mcp: focused watch-along presenter stage ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_APP_ONLY") != null) {
-        appToolsStage(allocator, exe, rt);
-        say("smoke-mcp: focused real windowed app stage ok");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_AGENTSSH_ONLY") != null) {
-        agentSshStage(allocator, exe, rt);
-        say("smoke-mcp: focused sub-agents over ssh stage ok");
-        killDaemonsUnderRt(rt, allocator);
-        _ = c.usleep(500_000);
-        g_rt = null;
-        pathz.removeTree(rt);
-        return 0;
-    }
-    // Focused only, by design: routes + the daemon's assistants report.
-    if (c.getenv("SKETERM_SMOKE_MCP_ROUTE_ONLY") != null) {
-        routeStage(allocator, exe, rt);
-        say("smoke-mcp: focused routes and assistants report stage ok");
-        killDaemonsUnderRt(rt, allocator);
-        _ = c.usleep(500_000);
-        g_rt = null;
-        pathz.removeTree(rt);
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_AGENT_ONLY") != null) {
-        agentStage(allocator, exe, rt);
-        say("smoke-mcp: focused sub-agent stage ok");
-        killDaemonsUnderRt(rt, allocator);
-        _ = c.usleep(500_000);
-        g_rt = null;
-        pathz.removeTree(rt);
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_MCP_WEBENGINE_ONLY") != null) {
-        var bin_buf: [4096:0]u8 = undefined;
-        const web_bin = resolveWebBin(&bin_buf) orelse {
-            say("smoke-mcp: SKIP focused engine-lifecycle stage (sketerm-webengine not built)");
-            return 0;
-        };
-        _ = c.setenv("SKETERM_WEB_BIN", web_bin, 1);
-        defer _ = unsetEnv("SKETERM_WEB_BIN");
-        webEngineLifecycleStage(allocator, exe, rt);
-        say("smoke-mcp: focused engine-lifecycle stage ok");
-        return 0;
-    }
+    if (c.getenv("SKETERM_SMOKE_MCP_BASE_ONLY") == null) fail("no part has the name that was asked for");
 
     // ── Stage 0: text results by default, facts with --structured ─
     {
@@ -4357,7 +4099,8 @@ fn webglProbe(m: *Mcp, arena: std.mem.Allocator) struct { have: bool, renderer: 
 /// `[mcp] web_webgl = off` gives pages no WebGL or WebGL2 context even
 /// where a GPU exists, and `hardware` none on a GPU-less host; the
 /// `web_webgl` fact reports what the helper really did.
-fn webglPolicyStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webglPolicyStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+    if (@import("builtin").os.tag != .linux) return;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4439,7 +4182,7 @@ fn expectScreenFacts(m: *Mcp, arena: std.mem.Allocator, screen: ?[]const u8, sou
 /// screen, a window that follows `web_resize` up the size ladder, the
 /// `web_screen` facts for every source, and the old view == screen with
 /// a helper that looks old (`SKETERM_WEB_DISABLE_VIEW_SCREEN`).
-fn webScreenStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webScreenStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4533,7 +4276,7 @@ fn expectLayoutWidths(m: *Mcp, arena: std.mem.Allocator, want: ?[]const u8, comp
 /// `web_open hide_scrollbars`: a page taller than its 640x360 viewport
 /// lays out over all 640 px with it and loses the scrollbar's width
 /// without it; a helper withholding hide-scrollbars refuses the open.
-fn webScrollbarStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webScrollbarStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4708,7 +4451,8 @@ fn localeSockets(rt: []const u8) usize {
 
 /// `web_open languages` and `timezone`: the header, the page, a frame of another site and the three kinds of worker
 /// say the same, a page that asks for nothing beside it sees what it always saw, and what cannot be kept is refused.
-fn webLocaleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webLocaleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+    if (@import("builtin").os.tag != .linux) return;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4827,7 +4571,7 @@ fn webLocaleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const 
 /// default, and every fail-closed refusal (no pack, a broken configured
 /// pack, a helper without motion-replay). The pack is GENERATED by the
 /// test (motion/synth.zig), never recorded from a person.
-fn webMotionStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webMotionStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5036,7 +4780,7 @@ fn auditJudge(arena: std.mem.Allocator, label: []const u8, round: headful_audit.
 /// a direct `web_act` click and a `motion:"replay"` click, each judged
 /// against headful Chromium. Fails on any `must_match` difference, after
 /// printing every table.
-fn headfulAuditStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn headfulAuditStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5451,7 +5195,7 @@ fn streamFpsStage(allocator: std.mem.Allocator, arena: std.mem.Allocator, m: *Mc
 }
 
 /// Real CEF streams keep painting and accepting trusted input while MCP itself is waiting.
-fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webStreamStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5891,7 +5635,7 @@ const Watcher = struct {
 /// close tabs; ids are random and never come back; every reply echoes
 /// the tab and its url; a rename or identity switch of the live browser
 /// is refused; an idle tab closes itself unless someone watches it.
-fn webTabsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webTabsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6021,7 +5765,7 @@ fn webTabsStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8
     m.closeStdinWait();
 }
 
-fn webStartupStage(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
+fn webStartupStage(allocator: std.mem.Allocator, exe: [*:0]const u8, _: [:0]const u8) void {
     defer _ = unsetEnv("SKETERM_WEB_SESSION");
     for ([_][*:0]const u8{ "cold-headless", "cold-session" }, 0..) |name, index| {
         _ = c.setenv("SKETERM_WEB_SESSION", if (index == 0) "0" else "1", 1);
@@ -6046,7 +5790,7 @@ fn webStartupStage(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
     }
 }
 
-fn webStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     // A local page with a button that mutates a paragraph: enough for
     // snapshot ids, a trusted click, the delta and reader extraction.
     var page_buf: [512]u8 = undefined;
@@ -6255,11 +5999,6 @@ fn webStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) vo
     webReviewStage(&m, rt);
     webHandStage(&m, rt);
     webUploadStage(&m, rt);
-    webStreamStage(allocator, exe, rt);
-    if (@import("builtin").os.tag == .linux) webglPolicyStage(allocator, exe, rt);
-    webScreenStage(allocator, exe, rt);
-    webScrollbarStage(allocator, exe, rt);
-    if (@import("builtin").os.tag == .linux) webLocaleStage(allocator, exe, rt);
 
     // ── named profiles against REAL CEF ─────────────────────────────
     //
@@ -6568,7 +6307,7 @@ fn busyMs(arena: std.mem.Allocator, m: *Mcp) f64 {
 /// Stage wp: web_perf, web_cpu_profile (with source maps) and cpu_throttle
 /// through the real MCP tools on the real helper; then the refusal of a
 /// helper that withholds web-perf.
-fn webPerfStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webPerfStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6735,7 +6474,7 @@ fn strEql(v: ?std.json.Value, want: []const u8) bool {
 /// Stage wt: web_trace through the real MCP tool on the real helper: forced reflows, long tasks,
 /// selector stats, user timing, the saved file, a concurrent CPU profile, the tab's renderer only,
 /// a cross-process navigation, one-shot, refusals, and a helper that withholds web-trace.
-fn webTraceStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webTraceStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6867,7 +6606,7 @@ fn webTraceStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u
 /// out_dir), web_wait for:"response", web_capture_set, the web_network
 /// join and the capabilities fact, against the real helper; then the
 /// fail-closed refusal against a helper that withholds the capability.
-fn webCaptureStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webCaptureStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7039,7 +6778,7 @@ fn readFileAlloc(arena: std.mem.Allocator, path: []const u8) ?[]u8 {
     return out.items;
 }
 
-fn webPolicyStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webPolicyStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     _ = rt;
     var http = PolicyHttp.start() orelse fail("could not bind the loopback policy fixture");
     defer http.deinit();
@@ -7273,7 +7012,7 @@ fn fakeFrameLog(comptime fmt: []const u8, args: anytype) void {
 /// named profile "shared"; client B — connected AT THE SAME TIME —
 /// reads it back from the SAME live context; A's exit costs B nothing;
 /// the store flock is held by the daemon, not by either client.
-fn webSharedProfileStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webSharedProfileStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     // The broker spawns the engine with this linger (Phase 3); the
     // stage's tail waits out the TTL reap rather than an
     // exit-with-last-client that no longer happens.
@@ -7403,7 +7142,7 @@ fn presenceField(json: []const u8, key: []const u8, buf: []u8) ?[]const u8 {
 /// toplevel titled after the page and painted in its colour; a click
 /// and a key injected through the viewer's seat reach the page (its
 /// title answers), and the assistant's own tools still work after.
-fn webPresenterStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webPresenterStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7473,7 +7212,7 @@ fn webPresenterStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []con
 /// client that starts after the first has fully exited (same live
 /// engine, warm start), and survives the engine's own TTL reap onto
 /// disk (read back by a third generation's fresh engine).
-fn webEngineLifecycleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webEngineLifecycleStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     _ = c.setenv("SKETERM_WEB_LINGER_MS", "4000", 1);
     defer _ = unsetEnv("SKETERM_WEB_LINGER_MS");
     var http: TinyHttp = .{};
@@ -7831,7 +7570,7 @@ fn fakeWebengine(allocator: std.mem.Allocator, sock_path: []const u8) u8 {
 /// the helper, that capabilities + web.json name it, that a
 /// helper-startup failure falls back headless WITHOUT leaking the
 /// session, and that SKETERM_WEB_SESSION=0 opts out.
-fn webSessionFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webSessionFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     // Resolve OUR OWN binary here: "/proc/self/exe" would resolve in
     // the MCP process and hand webdrive `sketerm` as its "helper".
     var self_buf: [4096:0]u8 = undefined;
@@ -7969,7 +7708,7 @@ fn webSessionFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []c
 ///
 /// Must run with the same `SKETERM_WEB_BIN`/`SKETERM_FAKE_WEBENGINE`
 /// setup `webSessionFakeStage` establishes.
-fn webProfileFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webProfileFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var self_buf: [4096:0]u8 = undefined;
     const self_len = c.readlink("/proc/self/exe", &self_buf, self_buf.len - 1);
     if (self_len <= 0) fail("cannot resolve the smoke binary path");
@@ -8175,7 +7914,7 @@ fn webProfileFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []c
 /// order, the capability-less fail-closed refusal, and the exhausted
 /// contract (traffic refused, reads loud). Same fake-helper setup as
 /// `webProfileFakeStage`.
-fn webPolicyFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webPolicyFakeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8528,7 +8267,7 @@ fn expectNull(o: std.json.ObjectMap, key: []const u8, comptime what: []const u8)
 /// against the real helper: a 200 page, a 301 -> 302 -> 200 chain, a 404
 /// with a body, a refused connection, a download, a data: url, and the
 /// `wait` option met (a selector that appears late) and not met.
-fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     _ = rt;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -8799,7 +8538,7 @@ fn webNavStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8)
 /// reported only when the call's whole budget had run out. The facts are
 /// the ones that budget ended with, a refused iframe or image ends no page
 /// load, and a refused link leaves the page it was on healthy.
-fn webRefusedStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webRefusedStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     const budget_ms = 10_000;
     const at_once_ms = 2_000;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -9042,7 +8781,7 @@ fn answeredRow(m: *Mcp, arena: std.mem.Allocator, pane: i64, since: i64, documen
 /// the page: a speculation rule's fetch comes typed as a main document, and
 /// the page that announced it was called blocked. Allowed, it is no visit.
 /// Opened after all, it is judged as a navigation although it is here already.
-fn webPrefetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
+fn webPrefetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, _: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -9178,7 +8917,7 @@ fn sayTiming(arena: std.mem.Allocator, what: []const u8, at: []const i64) void {
 /// concurrently (two 3s waits answer in about 3s, not 6s) for web_open,
 /// web_navigate, web_wait and web_eval; calls on ONE tab keep their
 /// order; a call that times out or is cancelled holds no other call up.
-fn webConcStage(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
+fn webConcStage(allocator: std.mem.Allocator, exe: [*:0]const u8, _: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -9371,7 +9110,7 @@ const HeldHttp = struct {
 /// loop, so nothing else is looked at while it lasts, and the web_open that
 /// starts the successor lies right behind it in the same write. The helper
 /// is killed once the download's request has reached the site.
-fn webLostHelperStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webLostHelperStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -9457,7 +9196,14 @@ fn webLostHelperStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []co
 /// promise, a blocked main thread, the 100ms floor), and a client that
 /// closes stdin during a call ends the server at once, the call's browser
 /// and instance dir with it — also while a call is blocked inside a step.
-fn webHangupStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webHangupStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
+    webHangup(allocator, exe, rt);
+    // Again with the engine the broker owns.
+    _ = unsetEnv("SKETERM_WEB_BROKER_ENGINE");
+    webHangup(allocator, exe, rt);
+}
+
+fn webHangup(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -9681,7 +9427,7 @@ fn expectContains(hay: []const u8, needle: []const u8, comptime what: []const u8
 /// meanwhile), every mode, a 404, a refused connection, an unfollowed
 /// redirect, a zip and robots.txt/sitemap.xml, to_dir, cancellation,
 /// and two concurrent calls held to a lowered instance-wide cap.
-fn webFetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webFetchStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10105,7 +9851,7 @@ fn evalTitle(arena: std.mem.Allocator, m: *Mcp) []const u8 {
 /// photographed, says why it has no tree, and every tool that needs a script
 /// in it refuses at once with `scripts_blocked`, never a timeout. The same
 /// tab, and an ordinary page with such documents in frames, work as before.
-fn webScriptlessStage(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
+fn webScriptlessStage(allocator: std.mem.Allocator, exe: [*:0]const u8, _: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10195,7 +9941,7 @@ fn webScriptlessStage(allocator: std.mem.Allocator, exe: [*:0]const u8) void {
 /// source, links with their areas, scripts and iframes, the source from
 /// the DOM and from a capture; an older helper's explicit refusal; and
 /// no page-visible global after all of it.
-fn webReadStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webReadStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10640,7 +10386,7 @@ fn findAfterNavigation(arena: std.mem.Allocator, m: *Mcp, port: u16, comptime wh
 /// restart, a file the reply called temporary is gone once its server
 /// exits, and a second server on the same instance key, whose store is
 /// flock'd, says its default identity is not durable.
-fn webPersistStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn webPersistStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -12418,7 +12164,7 @@ fn agentFactsCheck(m: *Mcp, arena: std.mem.Allocator, rt: []const u8, place: []c
     say("smoke-mcp: " ++ what ++ ": facts unknown before the first prompt, then 14% and the 7-day limit; the user's status command still ran ok");
 }
 
-fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var self_buf: [4096]u8 = undefined;
     const self_exe = platform.exePath(&self_buf) orelse fail("agent stage: own executable path");
     _ = c.setenv(FAKE_AGENT_ENV, "1", 1);
@@ -13602,7 +13348,7 @@ fn expectRouteRefused(allocator: std.mem.Allocator, route: []const u8, want_err:
 /// runs on hosta with one sub-agent there and one on hostb's daemon; from
 /// this side hosta's daemon reports both, and routes derived by
 /// `sshroute.watchSpec` list, attach and type into each.
-fn routeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn routeStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -14012,7 +13758,7 @@ fn fileSyncStage(m: *Mcp, arena: std.mem.Allocator, rt: []const u8) void {
     }
 }
 
-fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: []const u8) void {
+fn agentSshStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8) void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
