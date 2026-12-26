@@ -631,6 +631,8 @@ pub fn journalFsJob(self: *Daemon, job: *FsJob) void {
     // installed and until stdout closes. Two independent load/merge/save
     // writers can each be atomic yet still overwrite the stronger phase.
     if (moveHelperOwnsJournal(job)) return;
+    // The helper of an earlier daemon has ended, and how is in its record: `refreshDetachedFsJobs` reads it first.
+    if (job.out_fd < 0 and job.pid > 0 and !job.finished() and !helperAlive(job.pid)) return;
     saveFsJob(self, job) catch |err| {
         if (!job.journal_failed)
             log.warn("fs job {d}: journal write failed ({s}); a daemon restart resumes it from its last saved state", .{ job.id, @errorName(err) });
@@ -2153,7 +2155,10 @@ test "what a cut left in the source is told also when the daemon died before its
         rec.state = "done";
         rec.text = told;
         try fsjournal.save(td.path(), rec);
-        if (restart) restoreFsJobs(&d) else refreshDetachedFsJobs(&d);
+        if (restart) restoreFsJobs(&d) else {
+            journalFsJob(&d, d.fs_jobs.items[0]); // a window asked again before the daemon saw the end
+            refreshDetachedFsJobs(&d);
+        }
         const job = d.fs_jobs.items[0];
         try t.expectEqual(FsJob.State.done, job.state);
         try t.expectEqualStrings(told, job.done_text[0..job.done_text_len]);
