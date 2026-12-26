@@ -63,6 +63,9 @@ stage gets a part, or a place in one, and its waits go through `src/smoke/patien
 fixed pause followed by ONE look fails on a busy machine. The whole of a rig runs once,
 before a branch lands.
 
+A new small rig with a window starts from `src/smoke/guirig.zig`; `src/smoke_columns.zig` is a
+short example.
+
 Tests are discovered via `src/tests.zig`, which `_ = @import(...)`s every module containing `test` blocks. **When adding a new test file, add it to `src/tests.zig`** or `zig build test` won't pick it up.
 
 `src/tests_core.zig` is the GTK-free subset behind `zig build test-core`, built with the same lean `configureCoreDeps` set as `sketerm-mux`. It exists because `zig build test` compiles the GUI, so on a host whose GTK predates what the GUI calls into (Ubuntu 22.04 ships 4.6 vs the 4.16 required) the whole suite — daemon logic included — is unrunnable. **A new core-side test file belongs in BOTH roots**; anything reaching `ui/`/`render/` belongs only in `tests.zig`, and putting it in `tests_core.zig` breaks the build for `mux-portable` users.
