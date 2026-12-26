@@ -134,13 +134,14 @@ test "a folder that holds another disk is not deleted, replaced or moved elsewhe
     );
 }
 
-/// Runs jobs with a record of what they put on the disk: `order` is the renames and syncs of the last one,
-/// which ends with those of its record.
+/// `logged` runs a job with a record of what it and the daemon put on the disk, and `order` is what that
+/// did, without the notes they make for themselves.
 const traced =
-    \\command -v strace >/dev/null && strace -qq -o log true 2>/dev/null || { echo skip; exit; }
-    \\printf '#!/bin/sh\nexec strace -f -qq -e trace=/rename,fsync,syncfs,ioctl -o "%s/log" "%s" "$@"\n' "$PWD" "$mux" > traced
-    \\chmod +x traced; mux=$PWD/traced
-    \\order() { echo $(sed -nE 's/.*RENAME_EXCHANGE.*/swap/p;t;s/^[0-9]* *(fsync|syncfs|rename)[a-z0-9]*\(.*/\1/p' log | uniq); }
+    \\command -v strace >/dev/null && strace -qq -y -o log true 2>/dev/null || { echo skip; exit; }
+    \\printf '#!/bin/sh\nexec strace -f -qq -y -A -e trace=/rename,/unlink,rmdir,fsync,syncfs,ioctl,fadvise64 -o "%s/log" "%s" "$@"\n' "$PWD" "$mux" > traced
+    \\chmod +x traced; mux=$PWD/traced; export SKETERM_MUX_BIN=$mux
+    \\logged() { : > log; job "$@"; }
+    \\order() { echo $(grep -vE '/run[/>]|/jobs[/>]' log | sed -nE 's/.*RENAME_EXCHANGE.*/swap/p;t;s/^[0-9]* *(fsync|syncfs|rename|unlink|rmdir)[a-z0-9]*\(.*/\1/p' | uniq); }
     \\many() { mkdir -p $1; for i in $(seq 24); do echo $1$i > $1/$i; done; }
     \\
 ;
@@ -148,19 +149,21 @@ const traced =
 test "a copy of many files is on the disk before it counts, and each of a few is" {
     try expect(traced ++
         \\many new; mkdir few there on; echo a > few/a; echo old > there/7; mkdir there/far; mkdir new/far; echo b > new/far/b
-        \\job copy new to; order; job copy new there; order; cat there/7
-        \\job copy new there '"dir_mode":"replace"'; order | sed 's/swap.*/swap/'
-        \\job copy new on '"conflict":"skip"'; order | tr ' ' '\n' | sort -u
-        \\job copy few to2; order; mkdir to3 to3/far; mount -t tmpfs none to3/far; job copy new to3; order
+        \\logged copy new to; order; logged copy new there; order; cat there/7
+        \\logged copy new there '"dir_mode":"replace"'; order | sed 's/swap.*/swap/'
+        \\logged copy new on '"conflict":"skip"'; order | tr ' ' '\n' | sort -u
+        \\logged copy few to2; order; mkdir to3 to3/far; mount -t tmpfs none to3/far; logged copy new to3; order
+        \\# What is there already is believed only as the disk has it.
+        \\logged copy new to '"resume":true'; order; grep -c DONTNEED log
         \\cd "$(dirname "$3")"; mkdir "$3"; cd "$3"; trap 'cd /; rm -rf "$3"' EXIT
         \\echo 1 > a; cp --reflink=always a b 2>/dev/null || { echo done; echo 1; exit; }
         \\head -c 3000000 /dev/urandom > big; job copy big twin; grep -c 'CLONE.* = 0' "$1/log"; cmp big twin
         \\
     ,
         \\done
-        \\rename syncfs fsync rename fsync
+        \\rename syncfs
         \\done
-        \\rename fsync rename syncfs fsync rename fsync
+        \\rename fsync rename syncfs
         \\new7
         \\done
         \\rename syncfs swap
@@ -168,9 +171,12 @@ test "a copy of many files is on the disk before it counts, and each of a few is
         \\fsync
         \\rename
         \\done
-        \\fsync rename fsync rename fsync rename fsync
+        \\fsync rename fsync
         \\done
-        \\rename fsync rename fsync rename syncfs fsync rename fsync
+        \\fsync rename fsync rename syncfs
+        \\done
+        \\fsync syncfs
+        \\25
         \\done
         \\1
         \\
@@ -179,15 +185,14 @@ test "a copy of many files is on the disk before it counts, and each of a few is
 
 test "a cut of many files deletes nothing before the copy is on the disk" {
     try expect(traced ++
-        \\# What the daemon does, which the job asks for all of it.
-        \\sed 's/ioctl/unlink,rmdir/' traced > traced2; chmod +x traced2; mux=$2; export SKETERM_MUX_BIN=$PWD/traced2; n=1
-        \\since() { echo $(tail -n +$n log | grep -v /run/ | sed -nE 's/^[0-9]* *(fsync|syncfs|rename|unlink|rmdir)[a-z0-9]*\(.*/\1/p' | uniq); n=$(($(wc -l < log)+1)); }
+        \\(mux=$2; job cross_copy traced twin) # starts the daemon, which has a record of its own then
         \\move='"delete_src":true,"resume":true'
-        \\many s/p; mkdir disk; mount -t tmpfs none disk; job cross_copy s/p disk/p "$move,\"no_replace\":true"; since
+        \\many s/p; mkdir disk; mount -t tmpfs none disk; logged cross_copy s/p disk/p "$move,\"no_replace\":true"; order
         \\many s/p; echo old > disk/p/7; mkdir s/p/far disk/p/far; mount -t tmpfs none disk/p/far; echo f > s/p/far/f
-        \\job cross_copy s/p disk/p "$move"; since; ls -A s; cat disk/p/7 disk/p/far/f
+        \\logged cross_copy s/p disk/p "$move"; order; ls -A s; cat disk/p/7 disk/p/far/f
         \\
     ,
+        \\done
         \\done
         \\rename syncfs rename fsync rename fsync unlink rmdir syncfs
         \\done

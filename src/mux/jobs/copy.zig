@@ -18,6 +18,7 @@ const Journal = stages.Journal;
 const common = @import("common.zig");
 const statOf = common.statOf;
 const hashPrefix = @import("hash.zig").hashPrefix;
+const hashFile = @import("hash.zig").hashFile;
 const tree = @import("tree.zig");
 const mounts = @import("../../util/mounts.zig");
 const putAway = @import("trash.zig").putAway;
@@ -317,7 +318,7 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
     var buf: [CHUNK]u8 = undefined;
     var start: u64 = 0;
     if (prior != null) {
-        if (pst.st_size > 0 and pst.st_size <= src_st.st_size) {
+        if (pst.st_size > 0 and pst.st_size <= src_st.st_size and platform.readFromDisk(dfd)) {
             const len: u64 = @intCast(pst.st_size);
             const expected = hashOpenPrefix(sfd, len, &buf) orelse return .{ .err = "cannot verify source prefix" };
             const actual = hashOpenPrefix(dfd, len, &buf) orelse return .{ .err = "cannot verify copy prefix" };
@@ -773,7 +774,7 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
                     @as(u64, @intCast(dst_st.st_size)) == e.size)
                 {
                     const src_h = hashPrefix(spath, e.size, null);
-                    const dst_h = hashPrefix(dpath, e.size, null);
+                    const dst_h = hashFile(dpath, e.size, .disk, null);
                     if (src_h != null and dst_h != null and std.mem.eql(u8, &src_h.?, &dst_h.?)) {
                         progress.resumed = std.math.add(u64, progress.resumed, e.size) catch
                             return .{ .err = "copy progress overflow" };

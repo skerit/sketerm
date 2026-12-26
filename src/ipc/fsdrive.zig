@@ -846,6 +846,7 @@ pub const Fs = struct {
             create_mode: ?u32 = null,
             held: bool = false,
             lazy: bool = false,
+            verify: bool = false,
             uid: ?u32 = null,
             gid: ?u32 = null,
             size: u64 = 0,
@@ -1633,9 +1634,9 @@ pub const Fs = struct {
     }
 
     /// The same for a caller that waits for the end: the daemon keeps no record of it, which takes
-    /// longer than a small file.
-    pub fn startHashOnce(self: *Fs, path: []const u8) Error!u64 {
-        return self.startJob("hash", .{ .path = path, .lazy = true });
+    /// longer than a small file. `from_disk` does not believe what is only in memory there.
+    pub fn startHashOnce(self: *Fs, path: []const u8, from_disk: bool) Error!u64 {
+        return self.startJob("hash", .{ .path = path, .lazy = true, .verify = from_disk });
     }
 
     /// Put everything that was written to the disk of the folder `path` on it.

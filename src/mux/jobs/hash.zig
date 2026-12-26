@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("../../c.zig").c;
 const pathz = @import("../../util/pathz.zig");
+const platform = @import("../../util/platform.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const fsjob = @import("../fsjob.zig");
 const Job = fsjob.Job;
@@ -12,11 +13,17 @@ const CHUNK = fsjob.CHUNK;
 // ── hash ────────────────────────────────────────────────────────
 
 pub fn hashPrefix(path: []const u8, limit: u64, progress: ?*Progress) ?[Sha256.digest_length]u8 {
+    return hashFile(path, limit, .memory, progress);
+}
+
+/// `disk` is for a copy that was found instead of made: what is only in memory is no copy.
+pub fn hashFile(path: []const u8, limit: u64, from: enum { memory, disk }, progress: ?*Progress) ?[Sha256.digest_length]u8 {
     var z: [4096]u8 = undefined;
     const p = pathz.pathZ(&z, path) catch return null;
     const fd = c.open(p, c.O_RDONLY | c.O_CLOEXEC);
     if (fd < 0) return null;
     defer _ = c.close(fd);
+    if (from == .disk and !platform.readFromDisk(fd)) return null;
     var h = Sha256.init(.{});
     var buf: [CHUNK]u8 = undefined;
     var left = limit;
@@ -43,7 +50,7 @@ pub fn runHash(job: *const Job) u8 {
     if (c.stat(p, &st) != 0) return job.emitErrno("stat");
     const size: u64 = if (st.st_size > 0) @intCast(st.st_size) else 0;
     var progress = Progress{ .total = size };
-    const digest = hashPrefix(spec.src, size, &progress) orelse return job.emitErrno("read");
+    const digest = hashFile(spec.src, size, if (spec.verify) .disk else .memory, &progress) orelse return job.emitErrno("read");
     var hex: [Sha256.digest_length * 2]u8 = undefined;
     for (digest, 0..) |b, i| {
         _ = std.fmt.bufPrint(hex[i * 2 ..][0..2], "{x:0>2}", .{b}) catch unreachable;

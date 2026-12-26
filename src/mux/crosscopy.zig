@@ -37,7 +37,7 @@ const emitCopyDone = fsjob.emitCopyDone;
 const stampEntry = @import("jobs/copy.zig").stampEntry;
 const movetree = @import("jobs/movetree.zig");
 const settling = @import("jobs/settle.zig");
-const hashPrefix = @import("jobs/hash.zig").hashPrefix;
+const hashFile = @import("jobs/hash.zig").hashFile;
 const cancelRequested = fsjob.cancelRequested;
 const sleepMs = fsjob.sleepMs;
 const delayForTest = @import("jobs/common.zig").delayForTest;
@@ -176,6 +176,8 @@ const CrossCopy = struct {
     /// empty where each entry is synced by itself (`Settle`).
     settle_at: []const u8 = "",
     settle_dev: u64 = 0,
+    /// That disk, if it is one of this computer.
+    disk: ?settling.Settle = null,
     /// How much of the copy was on the disk at the last sync, and when that was.
     settled: u64 = 0,
     settled_ms: i64 = 0,
@@ -208,6 +210,7 @@ const CrossCopy = struct {
     fn deinitCaches(self: *CrossCopy) void {
         for (self.far.items) |path| self.allocator.free(path);
         self.far.deinit(self.allocator);
+        if (self.disk) |*disk| disk.end();
         self.hash_seen.deinit(self.allocator);
         self.folders.deinit(self.allocator);
         if (self.trusted) |*set| set.deinit(self.allocator);
@@ -225,11 +228,11 @@ const CrossCopy = struct {
         const before = self.fail_len;
         const e = self.statProbe(side, arena.allocator(), path) orelse {
             self.fail_len = before;
-            return self.hash(side, path);
+            return self.hash(side, path, false);
         };
-        if (!std.mem.eql(u8, e.kind, "file")) return self.hash(side, path);
+        if (!std.mem.eql(u8, e.kind, "file")) return self.hash(side, path, false);
         if (self.hash_seen.get(HashSeen.keyOf(side, e))) |seen| if (seen.matches(e)) return seen.digest;
-        const digest = self.hash(side, path) orelse return null;
+        const digest = self.hash(side, path, false) orelse return null;
         self.hashRemember(side, e, &digest);
         return digest;
     }
@@ -482,6 +485,10 @@ const CrossCopy = struct {
         defer arena.deinit();
         const e = self.statProbe(.dst, arena.allocator(), at) orelse return;
         if (!std.mem.eql(u8, e.kind, "dir") or !(self.dst.canSettle(at) catch false)) return;
+        if (self.dst_host.len == 0) {
+            var z: [4096]u8 = undefined;
+            self.disk = settling.Settle.begin(pathz.pathZ(&z, at) catch return) orelse return;
+        }
         self.settle_at = at;
         self.settle_dev = e.dev;
         self.settled = self.progress.done;
@@ -491,7 +498,12 @@ const CrossCopy = struct {
     /// Everything that was copied is on the disk of the destination.
     fn settle(self: *CrossCopy) bool {
         if (self.settle_at.len == 0) return true;
-        if (!self.syncAt(.dst, self.settle_at)) return false;
+        if (self.disk) |*disk| {
+            if (!disk.flush(self.progress.done)) {
+                self.fail("sync {s} on local: {s}", .{ tailOf(self.settle_at), fsserve.errnoName(@as(c_int, -1)) });
+                return false;
+            }
+        } else if (!self.syncAt(.dst, self.settle_at)) return false;
         self.settled = self.progress.done;
         self.settled_ms = nowMs();
         return true;
@@ -528,11 +540,22 @@ const CrossCopy = struct {
 
     const SYNC_TIMEOUT_MS: i64 = 15 * 60 * 1000;
 
-    fn hash(self: *CrossCopy, side: Side, path: []const u8) ?[64]u8 {
-        if (self.hostOf(side).len == 0) return self.hashHere(path);
+    /// The digest of a copy that an earlier attempt or somebody else made: read
+    /// from the disk, since after a failed write only the memory has it whole.
+    fn hashFound(self: *CrossCopy, path: []const u8) ?[64]u8 {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const e = self.statProbe(.dst, arena.allocator(), path) orelse return null;
+        const digest = self.hash(.dst, path, true) orelse return null;
+        if (std.mem.eql(u8, e.kind, "file")) self.hashRemember(.dst, e, &digest);
+        return digest;
+    }
+
+    fn hash(self: *CrossCopy, side: Side, path: []const u8, from_disk: bool) ?[64]u8 {
+        if (self.hostOf(side).len == 0) return self.hashHere(path, from_disk);
         while (true) {
             const fs = self.fsOf(side);
-            const job = fs.startHashOnce(path) catch |err| {
+            const job = fs.startHashOnce(path, from_disk) catch |err| {
                 if (!self.recoverOrFail(side, "hash", path, err)) return null;
                 continue;
             };
@@ -552,11 +575,11 @@ const CrossCopy = struct {
     }
 
     /// The files of this computer are read here: a job for each of thousands takes longer than the rest.
-    fn hashHere(self: *CrossCopy, path: []const u8) ?[64]u8 {
+    fn hashHere(self: *CrossCopy, path: []const u8, from_disk: bool) ?[64]u8 {
         var st: c.struct_stat = undefined;
         var z: [4096]u8 = undefined;
         const ok = if (pathz.pathZ(&z, path)) |p| c.stat(p, &st) == 0 else |_| false;
-        const digest = (if (ok) hashPrefix(path, @intCast(@max(st.st_size, 0)), null) else null) orelse {
+        const digest = (if (ok) hashFile(path, @intCast(@max(st.st_size, 0)), if (from_disk) .disk else .memory, null) else null) orelse {
             self.fail("hash {s} on local: {s}", .{ tailOf(path), fsserve.errnoName(@as(c_int, -1)) });
             return null;
         };
@@ -593,7 +616,7 @@ const CrossCopy = struct {
                     // just means "copy it again", never a job failure.
                     const before = self.fail_len;
                     const sh = self.hashCached(.src, src_path);
-                    const dh = self.hashCached(.dst, dst_path);
+                    const dh = self.hashFound(dst_path);
                     const same = sh != null and dh != null and std.mem.eql(u8, &sh.?, &dh.?);
                     const own = same and self.isOwnFile(src_path, dst_path, e);
                     if (own and e.nlink == 1 and self.oneHost()) return self.nothingMoved("the source", dst_path, true);
@@ -658,7 +681,7 @@ const CrossCopy = struct {
             if (!self.simpleDst("fsync", part, fsdrive.Fs.fsync)) return false;
         }
         const sh = self.hashCached(.src, src_path) orelse return false;
-        const dh = self.hashCached(.dst, part) orelse return false;
+        const dh = (if (resumed_from > 0) self.hashFound(part) else self.hashCached(.dst, part)) orelse return false;
         if (!std.mem.eql(u8, &sh, &dh)) {
             self.dst.deletePath(part) catch {};
             if (resumed_from > 0) {

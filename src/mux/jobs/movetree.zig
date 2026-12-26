@@ -174,6 +174,7 @@ fn Mover(comptime Owner: type) type {
             defer _ = c.close(a);
             const b = openFile(dp, there) orelse return false;
             defer _ = c.close(b);
+            if (!platform.readFromDisk(b)) return false;
             var bufs: [2][CHUNK]u8 = undefined;
             var at: u64 = 0;
             while (at < here.st_size) {

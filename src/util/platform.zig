@@ -563,6 +563,15 @@ pub fn syncDisk(fd: c_int) bool {
     return err == .SUCCESS;
 }
 
+/// Let the next read of `fd` come from the disk. After a write that failed the
+/// good text is still in memory, for everybody who asks, until a restart.
+/// @return false when `fd` cannot be put on the disk.
+pub fn readFromDisk(fd: c_int) bool {
+    if (c.fsync(fd) != 0) return false;
+    if (is_linux) _ = std.os.linux.fadvise(fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+    return true;
+}
+
 /// Give the empty file `to` the content of `from` without copying it, where the
 /// disk can let two files share one. @return false when nothing was done.
 pub fn cloneFile(to: c_int, from: c_int) bool {
