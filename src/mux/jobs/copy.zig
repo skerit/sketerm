@@ -234,7 +234,7 @@ fn seedPrefix(sfd: c_int, dst: []const u8, source: *const c.struct_stat, dfd: c_
     return if (std.mem.eql(u8, &hash.finalResult(), &expected)) len else 0;
 }
 
-pub fn timesOf(st: *const c.struct_stat) [2]c.struct_timespec {
+fn timesOf(st: *const c.struct_stat) [2]c.struct_timespec {
     return if (@hasField(c.struct_stat, "st_mtim")) .{ st.st_atim, st.st_mtim } else .{ st.st_atimespec, st.st_mtimespec };
 }
 
@@ -612,7 +612,7 @@ fn stampU64(hash: *Sha256, value: u64) void {
     hash.update(&buf);
 }
 
-pub fn stampEntry(hash: *Sha256, path: []const u8, kind: []const u8, size: u64, mode: u32, mtime_ns: i64, ctime_ns: i64, dev: u64, ino: u64, target: []const u8) void {
+fn stampEntry(hash: *Sha256, path: []const u8, kind: []const u8, size: u64, mode: u32, mtime_ns: i64, ctime_ns: i64, dev: u64, ino: u64, target: []const u8) void {
     stampU64(hash, path.len);
     hash.update(path);
     stampU64(hash, kind.len);

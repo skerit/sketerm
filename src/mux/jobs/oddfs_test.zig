@@ -203,7 +203,7 @@ test "a cut of many files deletes nothing before the copy is on the disk" {
         \\done
         \\rename syncfs fsync rename syncfs fsync rename fsync unlink rmdir syncfs fsync
         \\done
-        \\rename fsync rename fsync rename fsync syncfs fsync rename fsync rmdir fsync rmdir fsync syncfs fsync unlink rmdir unlink rmdir syncfs fsync
+        \\rename fsync rename fsync rename fsync syncfs fsync rename fsync unlink rmdir unlink rmdir syncfs fsync
         \\s/p7
         \\f
         \\
@@ -483,7 +483,7 @@ test "a move onto itself through a network mount moves and deletes nothing" {
         \\find box -type f | sort
         \\
     ,
-        \\error: nothing was moved: file is the source itself, reached another way
+        \\error: nothing was moved: file may be the source itself, reached another way
         \\error: nothing was moved: tree is the source itself, reached another way
         \\error: nothing was moved: tree is the source itself, reached another way
         \\error: nothing was moved: sub is a part of the source itself, reached another way
@@ -526,14 +526,14 @@ test "a folder moved into one that holds a part of it, mounted there, deletes no
         \\./in/y ./sub/p/x ./sub/y ./x
         \\error: nothing was moved: sub/p is a part of the source itself, reached another way
         \\./in/y ./sub/p/x ./sub/y ./x
-        \\error: nothing was moved: x is the source itself, reached another way
-        \\./in/y ./sub/p/x ./sub/y ./x
-        \\error: rename d/p/x on local: BUSY
-        \\./in/y ./sub/p/x ./sub/y ./x
+        \\done, but x was not moved: it may be the same file as the one there
+        \\./x
+        \\done, but x was not moved: it may be the same file as the one there
+        \\./x
         \\done
         \\p
-        \\1 l/links/x
-        \\1 l/links/z
+        \\4 l/links/x
+        \\4 l/links/z
         \\done
         \\c
         \\done
@@ -614,7 +614,7 @@ test "a cut into a network mount whose server shows parts of the source there de
         \\mount --bind box/s/p/e box/d/p/e; cut box mnt; cut mnt box; umount box/d/p/e
         \\linked() { sshfs box:$PWD/box links -o ssh_command=$PWD/sftp,follow_symlinks; cut box links; umount links; }
         \\rm -r box/d/p/e; ln -s ../../s/p/e box/d/p/e; linked
-        \\rm box/d/p/*; ln -s ../../s/p/h box/d/p/h; linked
+        \\rm box/d/p/*; ln -s ../../s/p/h box/d/p/h; linked; mkdir box/s/p/e; echo g > box/s/p/e/g
         \\rm -r box/d/p; mkdir box/d/p; mount --bind box/s/p box/d/p; cut box mnt; cut mnt box; umount box/d/p
         \\mkdir box/d/p/e; cp box/s/p/e/g box/d/p/e; touch -d @1700000000 box/d/p/e/g; job cross_copy box/s/p mnt/d/p '"delete_src":true,"resume":true'
         \\cat box/d/p/e/g box/d/p/h; stat -c %Y box/d/p/e/g; ls -A box/s box/d/p
@@ -626,8 +626,8 @@ test "a cut into a network mount whose server shows parts of the source there de
         \\./e/g ./h
         \\error: nothing was moved: e is a part of the source itself, reached another way
         \\./e/g ./h
-        \\error: nothing was moved: h is a part of the source itself, reached another way
-        \\./e/g ./h
+        \\done, but h was not moved: it may be the same file as the one there
+        \\./h
         \\error: nothing was moved: p is the source itself, reached another way
         \\./e/g ./h
         \\error: nothing was moved: p is the source itself, reached another way
@@ -653,8 +653,8 @@ test "a cut into a network mount knows a file there that is the source file" {
         \\mkdir mnt2; sshfs box:$PWD/box mnt2 -o ssh_command=$PWD/sftp
         \\cut box mnt p; cut mnt box p; cut mnt mnt2 p; cut box mnt one; cut mnt box one
         \\stat -c %.1Y box/s/p/f box/s/one # which such a mount cuts to whole seconds
-        \\umount box/d/p/f box/d/one mnt2; rm mnt/d/p/f.skpart
-        \\# Of a file with two names one may go, and the other gets a copy. The rename of a folder onto one that is
+        \\umount box/d/p/f box/d/one mnt2
+        \\# Of a file with two names one may go. The rename of a folder onto one that is
         \\# there fails on such a mount without a reason.
         \\mkdir box/s/q box/d/q; echo q > box/s/q/f; ln box/s/q/f box/d/q/f; ln box/s/q/f third; cut box mnt q; stat -c %h box/d/q/f third
         \\mkdir box/s/r box/d/r; echo r > box/s/r/f; cut mnt mnt r; cat box/d/r/f
@@ -662,24 +662,24 @@ test "a cut into a network mount knows a file there that is the source file" {
         \\echo same > box/d/p/f; echo one > box/d/one; cut box mnt p; cut mnt box one; cat box/d/p/* box/d/one
         \\
     ,
-        \\error: nothing was moved: f is a part of the source itself, reached another way
-        \\same g one
-        \\error: nothing was moved: f is a part of the source itself, reached another way
-        \\same g one
-        \\error: rename mnt2/d/p/f on local: operation not permitted
-        \\same g one
-        \\error: nothing was moved: one is the source itself, reached another way
-        \\same g one
-        \\error: nothing was moved: one is the source itself, reached another way
-        \\same g one
+        \\done, but f was not moved: it may be the same file as the one there
+        \\same one
+        \\done, but f was not moved: it may be the same file as the one there
+        \\same one
+        \\done, but f was not moved: it may be the same file as the one there
+        \\same one
+        \\error: nothing was moved: one may be the source itself, reached another way
+        \\same one
+        \\error: nothing was moved: one may be the source itself, reached another way
+        \\same one
         \\1700000000.5
         \\1700000000.5
         \\done
-        \\same g one
-        \\1
-        \\1
+        \\same one
+        \\2
+        \\2
         \\done
-        \\same g one
+        \\same one
         \\r
         \\done
         \\one
@@ -692,7 +692,7 @@ test "a cut into a network mount knows a file there that is the source file" {
     );
 }
 
-test "a cut to a mount asks nobody who could not tell that a file there is the source" {
+test "a cut leaves a file whose copy may be that file, also where no numbers can tell" {
     try expect(other_box ++ mount_box ++
         \\inject=fstatfs:poke_exit=@arg2=444d000000000000
         \\command -v python3 >/dev/null && strace -qq -o log -e inject=$inject true 2>/dev/null || { echo skip; exit; }
@@ -707,14 +707,14 @@ test "a cut to a mount asks nobody who could not tell that a file there is the s
         \\chmod +x poked; mux=$PWD/poked; cut s box/s/p mnt/d/p ""
         \\
     ,
-        \\error: rename mnt/b/p/f on ssh:box: operation not permitted
+        \\done, but f was not moved: it may be the same file as the one there
         \\box/a
-        \\error: rename box/b/p/f on local: BUSY
+        \\done, but f was not moved: it may be the same file as the one there
         \\box/a
         \\done
         \\gone
         \\box/a
-        \\error: rename mnt/d/p/f on local: operation not permitted
+        \\done, but f was not moved: it may be the same file as the one there
         \\box/s
         \\
     );
@@ -761,13 +761,13 @@ test "a cut between network mounts that was killed can go on, wherever that was"
     try expect(other_box ++ mount_box ++ broken_off ++
         \\mkdir box2 mnt2; sshfs box:$PWD/box2 mnt2 -o ssh_command=$PWD/sftp
         \\# What a look for the source leaves when it is killed goes too.
-        \\between='find box2 -type f -name "p*" -printf "%i\n" > were; [ $k = 4 ] || [ ! -d mnt2/$k ] || mkdir mnt2/$k/.sketerm-look-1-x'; k=0
+        \\between='find box2 -type f -name "p*" -printf "%i\n" > were; [ $k = 4 ] || [ ! -d mnt2/$k ] || mkdir mnt2/$k/.sketerm-look-1-x; [ "$how" = "$move" ] || : > mnt2/.sketerm-look-1-y'; k=0
         \\for how in "$new" "$move"; do for at in PRE_SYNC PRE_INSTALL POST_INSTALL QUARANTINE; do
         \\  [ "$how" = "$new" ] || case $at in *INSTALL) continue; esac
         \\  k=$((k+1)); mkdir box/$k; for i in $(seq 24); do echo $i > box/$k/p$i; done
         \\  echo $at: $(broken SKETERM_FSJOB_${at}_DELAY_MS cross_copy mnt/$k mnt2/$k "$how")
         \\  echo $(ls -A box2/$k | wc -l) there, $(ls -A box | wc -l) left, $(find box2/$k -type f -printf "%i\n" | grep -cxFf were) kept
-        \\done; done
+        \\done; done; ls -A box2 | grep sk
         \\
     ,
         \\PRE_SYNC: done
@@ -795,7 +795,7 @@ test "a cut to a mount that refuses to set times can go on, and onto the same te
         \\many q; broken SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy q there/q "$move"; gone q; cat far/q/* | wc -l
         \\many q; echo one > one; echo one > far/one; job cross_copy q there/q "$move"; job cross_copy one there/one "$move"
         \\gone q; gone one; cat far/one far/q/* | wc -l
-        \\# Nobody can tell that a file there is the source, but a folder can always be told.
+        \\# A folder there that is the source, and files that are its file or lead to it.
         \\mkdir -p far/s/p far/d/p far/d/q far/d/r; echo f > far/s/p/f; touch -d @1700000000.5 far/s/p/f; touch far/d/q/f
         \\mount --bind far/s/p far/d/p; mount --bind far/s/p/f far/d/q/f; ln -s ../../s/p/f far/d/r/f
         \\for to in p q r; do job cross_copy far/s/p there/d/$to "$move" | sed "s,$PWD/,,"; [ $to = r ] || { cat far/s/p/f; stat -c %.1Y far/s/p/f; ls -A far/s/p; }; done
@@ -817,13 +817,121 @@ test "a cut to a mount that refuses to set times can go on, and onto the same te
         \\f
         \\1700000000.5
         \\f
-        \\error: rename there/d/q/f on local: operation not permitted
+        \\done, but f was not moved: it may be the same file as the one there
         \\f
         \\1700000000.5
         \\f
-        \\done
-        \\far/s/p moved
+        \\done, but f was not moved: it may be the same file as the one there
         \\f
+        \\
+    );
+}
+
+test "a cut into a network mount leaves what is the same there as it is" {
+    try expect(other_box ++ mount_box ++
+        \\command -v setfattr >/dev/null || { echo skip; exit; }
+        \\cut() { job cross_copy $1 $2 '"delete_src":true,"resume":true'; }
+        \\is() { stat -c '%a %Y %h %i' $1/a $1/b; getfattr --only-values -n user.note $1/a; echo; stat -c %Y $1; }
+        \\mkdir -p s/p box/d/p; for f in a b c; do echo same > s/p/$f; echo same > box/d/p/$f; done; echo new > s/p/new; echo old > box/d/p/c
+        \\setfattr -n user.note -v mine box/d/p/a 2>/dev/null || { echo skip; exit; }
+        \\ln box/d/p/a twin; chmod 640 box/d/p/a; touch -d @1577836800.25 box/d/p/a box/d/p/b; is box/d/p | head -3 > before
+        \\cut s/p mnt/d/p; is box/d/p | head -3 | diff before - && echo as it was; ls -A s; cat box/d/p/c box/d/p/new; ls -A box/d/p
+        \\# A server that sets no times and replaces no file by a rename.
+        \\printf '#!/bin/sh\nexec %s -P setstat,fsetstat,posix-rename\n' "$sftp" > poor; chmod +x poor
+        \\mkdir -m 700 far there; sshfs box:$PWD/far there -o ssh_command=$PWD/poor
+        \\mkdir -p far/p; many q; for f in 1 2 3; do cp q/$f far/p; done; mv q p; cut p there/p; cat far/p/* | wc -l; ls -d p 2>/dev/null || :
+        \\# A folder that takes nothing: what is in it stays on both sides, and the rest goes.
+        \\mkdir -p s/r/ro box/d/r/ro; echo x > s/r/ro/x; echo x > box/d/r/ro/x; echo y > s/r/y; echo y > box/d/r/y
+        \\mount --bind box/d/r/ro box/d/r/ro; mount -o remount,ro,bind box/d/r/ro; cut s/r mnt/d/r; find s -type f; find box/d/r | sort; ls -A s
+        \\
+    ,
+        \\done
+        \\as it was
+        \\same
+        \\new
+        \\a
+        \\b
+        \\c
+        \\new
+        \\done
+        \\24
+        \\done, but x was not moved: it may be the same file as the one there
+        \\s/r/ro/x
+        \\box/d/r
+        \\box/d/r/ro
+        \\box/d/r/ro/x
+        \\box/d/r/y
+        \\r
+        \\
+    );
+}
+
+test "a file that has another name for a moment gets its own one back" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\new() { rm -rf jobs; mkdir -p s/$1/sub box/d/$1/sub; for f in a sub/b; do echo $f > s/$1/$f; echo $f > box/d/$1/$f; done; echo c > s/$1/c; }
+        \\seen() { echo $(cd box/d/$1 && find . -type f | sort | sed 's/skwas-.*/skwas/'), $(ls -A s) $([ ! -d s/$1 ] || (cd s/$1 && find . -type f | sort)); }
+        \\new p; between='echo $(cd box/d/p && find . -name "*skwas*" | sed "s/skwas-.*/skwas/")'
+        \\broken SKETERM_FSJOB_ASIDE_DELAY_MS cross_copy s/p mnt/d/p "$move"; seen p
+        \\# Dropped instead of tried again.
+        \\new q; between=': > jobs/1.cancel'; broken SKETERM_FSJOB_ASIDE_DELAY_MS cross_copy s/q mnt/d/q "$move"; seen q; cat box/d/q/a
+        \\# Killed between the two names, where a server makes the new one first.
+        \\new r; between='h=$(find box/d/r -name "*skwas*"); ln "$h" $(echo "$h" | sed "s,/\.\([^/]*\)\.skwas.*,/\1,")'
+        \\broken SKETERM_FSJOB_ASIDE_DELAY_MS cross_copy s/r mnt/d/r "$move"; seen r
+        \\# Somebody saves the file at that moment.
+        \\new t; held SKETERM_FSJOB_ASIDE_DELAY_MS cross_copy s/t mnt/d/t "$move"
+        \\echo saved > box/d/t/.new; mv box/d/t/.new box/d/t/a; rm hold; wait; sed 's/skwas-[0-9a-f]*/skwas/' said; seen t; cat box/d/t/a box/d/t/a.skwas-* s/t/a
+        \\
+    ,
+        \\./.a.skwas
+        \\done
+        \\./a ./c ./sub/b,
+        \\canceled
+        \\./a ./c ./sub/b, q ./a ./c ./sub/b
+        \\a
+        \\done
+        \\./a ./c ./sub/b, q
+        \\done, but a was saved by somebody meanwhile; the older one is now a.skwas; a was not moved: it or its copy was changed meanwhile
+        \\./a ./a.skwas ./c ./sub/b, q t ./a
+        \\saved
+        \\a
+        \\a
+        \\
+    );
+}
+
+test "a cut into an overlay whose own layer got lost begins again" {
+    try expect(broken_off ++
+        \\over() { mount -t tmpfs none up; mkdir up/up up/work; mount -t overlay -o lowerdir=low,upperdir=up/up,workdir=up/work,userxattr none d/p/e 2>/dev/null || { echo skip; exit; }; }
+        \\mkdir -p s/p/e d/p/e up low; between='umount d/p/e up; over'
+        \\for at in PRE_SYNC QUARANTINE ASIDE; do
+        \\  many s/p/e; mount --bind s/p/e low; over
+        \\  broken SKETERM_FSJOB_${at}_DELAY_MS cross_copy s/p d/p "$move"; cat up/up/* | wc -l; ls -A s d/p/e | grep sk || :
+        \\  umount d/p/e up low
+        \\done
+        \\
+    ,
+        \\done
+        \\24
+        \\done
+        \\24
+        \\done
+        \\24
+        \\
+    );
+}
+
+test "a cut that finds the same copy under its final name has it on the disk before the source goes" {
+    try expect(traced ++ broken_off ++
+        \\(mux=$2; job cross_copy traced twin) # starts the daemon, which has a record of its own then
+        \\mkdir d s; mount -t tmpfs none d; mkdir s/p; echo a > s/p/a; echo b > s/p/b
+        \\between='rm -r d/.sketerm-copy-*; cp -r s/p d/p; : > log'; broken SKETERM_FSJOB_PRE_INSTALL_DELAY_MS cross_copy s/p d/p "$new"
+        \\grep -oE 'fsync\(.*/d/p/[ab]' log | sed 's,.*/,,' | sort -u; ls -A s
+        \\
+    ,
+        \\done
+        \\done
+        \\a
+        \\b
         \\
     );
 }
@@ -838,6 +946,100 @@ test "a cut that only gives a name puts the new one on the disk before the old o
         \\done
         \\b>
         \\a>
+        \\
+    );
+}
+
+test "a cut from a network mount that is mounted anew can go on, wherever it was" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\mkdir to; between='umount mnt; echo $(ls -A box | sed "s/-1-.*//"); sshfs box:$PWD/box mnt -o ssh_command=$PWD/sftp; ls -l mnt > /dev/null'; k=0
+        \\for how in "$new" "$move"; do for at in PRE_SYNC PRE_INSTALL POST_INSTALL QUARANTINE DELETE; do
+        \\  [ "$how" = "$new" ] || case $at in *INSTALL) continue; esac
+        \\  k=$((k+1)); many box/$k; [ "$how" = "$new" ] || mkdir -p to/$k
+        \\  echo $at: $(broken SKETERM_FSJOB_${at}_DELAY_MS cross_copy mnt/$k to/$k "$how") $(cat to/$k/* | wc -l) there, $(ls -A box | wc -l) left
+        \\done; done
+        \\# Dropped: the source is under its own name again.
+        \\many box/x; between="$between; : > jobs/1.cancel"; broken SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy mnt/x to/x "$new"; ls -A box
+        \\
+    ,
+        \\PRE_SYNC: 1 done 24 there, 0 left
+        \\PRE_INSTALL: 2 done 24 there, 0 left
+        \\POST_INSTALL: 3 done 24 there, 0 left
+        \\QUARANTINE: .sketerm-move done 24 there, 0 left
+        \\DELETE: .sketerm-move done 24 there, 0 left
+        \\PRE_SYNC: 6 done 24 there, 0 left
+        \\QUARANTINE: .sketerm-move done 24 there, 0 left
+        \\DELETE: .sketerm-move done 24 there, 0 left
+        \\.sketerm-move
+        \\canceled
+        \\x
+        \\
+    );
+}
+
+test "a cut whose source or copy was changed after the copy takes the source along, and no other version" {
+    try expect(broken_off ++
+        \\mkdir s to; mount -t tmpfs none to; named="mv s/.sketerm-move-* s/p;"
+        \\for how in "$new" "$move"; do for aside in "$named" ""; do
+        \\  try() { rm -rf s/* to/*; many s/p; [ "$how" = "$new" ] || mkdir to/p; between="$aside cd s/*p* 2>/dev/null || cd s/.sk*; $1; cd ../.."; broken SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy s/p to/p "$how"; }
+        \\  try "echo more >> 3; echo x > new; rm 4; echo saved > 5~; mv 5~ 5"; ls -A s; cat to/p/3 to/p/new to/p/5 to/p/* | wc -l
+        \\  try "sleep .02; echo mine > ../../to/p/3; rm ../../to/p/4"; echo $(find s -type f); cat to/p/3 to/p/4
+        \\done; done
+        \\# Both sides, and what was there is somebody else's now.
+        \\how=$new; try "echo more >> 3; rm -r ../../to/p; mkdir ../../to/p; echo old > ../../to/p/3; touch -d @1 ../../to/p/3"; echo $(find s -type f); cat to/p/3; ls to/p | wc -l
+        \\# Too late to begin again: what differs gets its name back.
+        \\try() { rm -rf s/* to/*; many s/p; between="cd s/.sk*; $1; cd ../.."; broken SKETERM_FSJOB_DELETE_DELAY_MS cross_copy s/p to/p "$how"; echo $(cd s && find . -type f | sort); }
+        \\try "echo more >> 3; echo x > new; rm ../../to/p/7"; try "rm -r ../../to/p" | tail -1 | wc -w
+        \\
+    ,
+        \\done
+        \\30
+        \\done, but 3 was not moved: it or its copy was changed meanwhile
+        \\s/p/3
+        \\mine
+        \\s/p4
+        \\done
+        \\30
+        \\done, but 3 was not moved: it or its copy was changed meanwhile
+        \\s/p/3
+        \\mine
+        \\s/p4
+        \\done
+        \\30
+        \\done, but 3 was not moved: it or its copy was changed meanwhile
+        \\s/p/3
+        \\mine
+        \\s/p4
+        \\done
+        \\30
+        \\done, but 3 was not moved: it or its copy was changed meanwhile
+        \\s/p/3
+        \\mine
+        \\s/p4
+        \\done, but 3 was not moved: it or its copy was changed meanwhile
+        \\s/p/3
+        \\old
+        \\24
+        \\done, but new was not moved: it or its copy was changed meanwhile, and 2 more like it
+        \\./p/3 ./p/7 ./p/new
+        \\24
+        \\
+    );
+}
+
+test "a cut into a folder where the source is mounted deeper down changes nothing" {
+    try expect(other_box ++ mount_box ++
+        \\mkdir -p box/s/p/sub/x box/d/p/sub; echo f > box/s/p/f; echo other > box/s/p/sub/f; echo g > box/s/p/sub/x/g; (cd box/s; find . | sort; cat p/f p/sub/f) > before
+        \\cut() { job cross_copy $1/s/p $2/d/p '"delete_src":true,"resume":true'; (cd box/s; find . | sort; cat p/f p/sub/f) | diff before - || :; }
+        \\mount --bind box/s/p box/d/p/sub; cut box mnt; cut mnt box; umount box/d/p/sub
+        \\rmdir box/d/p/sub; ln -s ../../s/p box/d/p/sub; mkdir links; sshfs box:$PWD/box links -o ssh_command=$PWD/sftp,follow_symlinks; cut box links
+        \\rm box/d/p/sub; mkdir -p box/d/p/sub/x; mount --bind box/s/p box/d/p/sub/x; cut box mnt
+        \\
+    ,
+        \\error: nothing was moved: sub is a part of the source itself, reached another way
+        \\error: nothing was moved: sub is a part of the source itself, reached another way
+        \\error: nothing was moved: sub is a part of the source itself, reached another way
+        \\error: nothing was moved: sub/x is a part of the source itself, reached another way
         \\
     );
 }
@@ -898,7 +1100,7 @@ test "a cut that was killed while it looked for its source in the copy can go on
         \\move='"delete_src":true,"resume":true'; mkdir -p s/p/e/p to; mount -t tmpfs none to; mkdir -p to/p/e
         \\echo a > s/p/e/p/a; echo b > s/p/b; cp -p s/p/b to/p/b
         \\held SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy s/p to/p "$move"; killjob; rm hold; wait
-        \\hidden=$(ls -A s); echo ${hidden%-*}; mkdir to/p/$hidden to/p/e/$hidden # as they are during that look
+        \\hidden=$(ls -A s); echo ${hidden%-*}; mkdir to/p/.sketerm-look-1-x to/p/e/.sketerm-look-1-x # as they are during that look
         \\job cross_copy s/p to/p "$move$(grep -oE '"(phase|source_(quarantine|fingerprint|kind|dev|ino))":[^,}]*' jobs/1.json | sed 's/^/,/' | tr -d '\n')"
         \\ls -A s; find to -mindepth 1 | sort
         \\

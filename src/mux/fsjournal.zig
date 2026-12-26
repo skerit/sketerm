@@ -99,16 +99,6 @@ fn controlPath(buf: []u8, dir: []const u8, id: u64) ![:0]u8 {
     return std.fmt.bufPrintSentinel(buf, "{s}/{d}.control", .{ dir, id }, 0);
 }
 
-/// The names of the files that a merge wrote, each with a NUL after it, for a later attempt (`crosscopy.zig`).
-pub fn wrotePath(buf: []u8, dir: []const u8, id: u64) ![:0]u8 {
-    return std.fmt.bufPrintSentinel(buf, "{s}/{d}.wrote", .{ dir, id }, 0);
-}
-
-pub fn clearWrote(dir: []const u8, id: u64) void {
-    var buf: [4096]u8 = undefined;
-    _ = c.unlink(wrotePath(&buf, dir, id) catch return);
-}
-
 fn syncDir(dir: []const u8) bool {
     var z: [4096]u8 = undefined;
     const dfd = c.open(pathz.pathZ(&z, dir) catch return false, c.O_RDONLY | c.O_DIRECTORY);

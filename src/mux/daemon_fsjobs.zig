@@ -818,7 +818,6 @@ pub fn deleteFsJobJournal(self: *Daemon, id: u64) void {
         return;
     }
     _ = c.unlink(path.ptr);
-    fsjournal.clearWrote(self.fs_job_dir, id);
     guard.release();
     fsjournal.clearControl(self.fs_job_dir, id);
 }
