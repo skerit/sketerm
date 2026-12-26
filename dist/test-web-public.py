@@ -236,6 +236,14 @@ def run(*command):
     subprocess.run(command, check=True)
 
 
+def at_rest(enter, device):
+    """Whether the link has the IPv6 address the kernel gives it a second or two after it is up. That one settling is
+    a network change, for which Chromium drops what it is loading (ERR_NETWORK_CHANGED)."""
+    out = subprocess.run([*enter, "ip", "-6", "-o", "address", "show", "dev", device, "scope", "link"], check=True,
+                         capture_output=True, text=True).stdout
+    return "inet6" in out and "tentative" not in out
+
+
 def inside(root, uid, gid, args):
     """As root of a fresh user, mount, network and pid namespace: build the three machines, then test as the user."""
     run("mount", "--make-rprivate", "/")
@@ -296,9 +304,9 @@ def inside(root, uid, gid, args):
                                      stderr=Path(root, "far.log").open("w")))
     deadline = time.monotonic() + 15
     wanted = [Path(root, n + ".ready") for n in ("home", "via", "world")] + [far / "sketerm/mux.sock"]
-    while not all(p.exists() for p in wanted):
+    while not all(p.exists() for p in wanted) or not (at_rest([], "lan-home") and at_rest(in_via, "lan-via")):
         if time.monotonic() > deadline:
-            raise RuntimeError("not ready: %s" % [str(p) for p in wanted if not p.exists()])
+            raise RuntimeError("not ready: %s" % ([str(p) for p in wanted if not p.exists()] or "the network"))
         time.sleep(0.05)
     try:
         # This is the namespace's init: what the browser leaves behind is adopted here and must be reaped.
@@ -435,11 +443,17 @@ const p=done(e,kind==='media'?'oncanplaythrough':'onload');if(kind==='media')e.p
     def whole(self, route):
         pane, _ = self.open("http://app.test/whole.html", route)
         state = self.mcp.evaluate(pane, """
-await document.fonts.ready; await new Promise(r=>setTimeout(r,500));
+await document.fonts.ready;
+const media=document.getElementById('media');
+if(media.readyState<4&&!media.error)await new Promise(r=>{media.oncanplaythrough=media.onerror=r});
 const img=i=>document.getElementById(i).naturalWidth, css=getComputedStyle(document.getElementById('css'));
 return {script:window.farScript===true, color:css.color, font:document.fonts.check('12px far'),
- imgs:['img','six','mixed','moved'].map(img), media:document.getElementById('media').readyState,
+ imgs:['img','six','mixed','moved'].map(img), media:media.readyState,
  json:await (await fetch('http://api.test/data.json')).json()};""")
+        # A font is first looked for in the cache alone (ERR_CACHE_MISS); six.test has no address the via machine reaches.
+        failed = [r for r in self.mcp.tool("web_network", pane=pane, max=128)["requests"]
+                  if r.get("error_code") not in (None, 0, -400) and "six.test" not in r["url"]]
+        self.assertEqual(failed, [], "a file of the page failed to load")
         six = 0 if route.startswith("via") else 1  # The via machine has no IPv6.
         self.assertEqual(state, dict(script=True, color="rgb(1, 2, 3)", font=True, imgs=[1, six, 1, 1], media=4,
                                      json=dict(far=True)))
