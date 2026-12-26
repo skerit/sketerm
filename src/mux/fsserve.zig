@@ -365,6 +365,33 @@ pub fn setAttr(path: [*:0]const u8, name: []const u8, value: []const u8) bool {
     return platform.lsetxattr(path, &name_z, value);
 }
 
+/// Which users and groups besides the owner may do what, and what a folder
+/// gives to whatever is made in it.
+const access_lists: []const [:0]const u8 = if (platform.is_linux) &.{ "system.posix_acl_access", "system.posix_acl_default" } else &.{};
+
+pub fn hasAccessList(path: [*:0]const u8) bool {
+    for (access_lists) |name| {
+        var none: [0]u8 = undefined;
+        if (platform.lgetxattr(path, name, &none) > 0) return true;
+    }
+    return false;
+}
+
+/// Give `to` the access lists of `from`; false when its disk does not take them.
+/// `exact` also drops one that `to` got from the folder it was made in. Setting
+/// one sets the mode as well: `chmod` comes after it.
+pub fn copyAccessLists(from: [*:0]const u8, to: [*:0]const u8, exact: bool) bool {
+    var kept = true;
+    for (access_lists) |name| {
+        var value: [64 * 1024]u8 = undefined;
+        const n = platform.lgetxattr(from, name, &value);
+        if (n > 0) {
+            if (!platform.lsetxattr(to, name, value[0..@intCast(n)])) kept = false;
+        } else if (exact) platform.lremovexattr(to, name);
+    }
+    return kept;
+}
+
 /// Every `user.` attribute on one file, names and values.
 pub fn listAttrs(arena: std.mem.Allocator, path: [*:0]const u8) []const Attr {
     var names: [16 * 1024]u8 = undefined;

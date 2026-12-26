@@ -179,20 +179,27 @@ test "a btrfs volume inside a folder is a folder, and a read-only snapshot is na
     );
 }
 
-/// `box` is another computer, whose folder of that name is also mounted here, at `mnt`.
-const mounted_box =
+/// `box` is another computer: this one, with a daemon of its own.
+const other_box =
+    \\mkdir -m 700 away
+    \\printf '#!/bin/sh\n[ "$1" != -G ] || { echo hostname box; exit; }\nXDG_RUNTIME_DIR=%s XDG_STATE_HOME=%s exec %s --proxy\n' "$PWD/away" "$PWD/away" "$mux" > ssh
+    \\chmod +x ssh; export SKETERM_SSH=$PWD/ssh
+    \\
+;
+
+/// Its folder of that name is also mounted here, at `mnt`.
+const mount_box =
     \\sftp=$(ls /usr/lib/ssh/sftp-server /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server 2>/dev/null | head -1)
     \\[ -n "$sftp" ] && command -v sshfs >/dev/null || { echo skip; exit; }
-    \\mkdir -m 700 box mnt away
+    \\mkdir -m 700 box mnt
     \\printf '#!/bin/sh\nexec %s\n' "$sftp" > sftp
-    \\printf '#!/bin/sh\n[ "$1" != -G ] || { echo hostname box; exit; }\nXDG_RUNTIME_DIR=%s XDG_STATE_HOME=%s exec %s --proxy\n' "$PWD/away" "$PWD/away" "$mux" > ssh
-    \\chmod +x sftp ssh; export SKETERM_SSH=$PWD/ssh
+    \\chmod +x sftp
     \\sshfs box:$PWD/box mnt -o ssh_command=$PWD/sftp 2>/dev/null || { echo skip; exit; }
     \\
 ;
 
 test "Replace on a network mount, which cannot swap two names" {
-    try expect(mounted_box ++
+    try expect(other_box ++ mount_box ++
         \\mkdir new box/old; echo new > new/file; echo old > box/old/file
         \\during() {
         \\  held SKETERM_FSJOB_PRE_SWAP_DELAY_MS copy new mnt/old '"dir_mode":"replace"'
@@ -216,7 +223,7 @@ test "Replace on a network mount, which cannot swap two names" {
 }
 
 test "a move onto itself through a network mount moves and deletes nothing" {
-    try expect(mounted_box ++
+    try expect(other_box ++ mount_box ++
         \\move='"src_host":"ssh:box","delete_src":true,"resume":true'
         \\mkdir -p box/tree/sub mnt2/tree; echo one > box/file; echo two > box/tree/sub/file
         \\sshfs box:$PWD/box/tree mnt2/tree -o ssh_command=$PWD/sftp
@@ -317,29 +324,46 @@ test "a copy whose source disk went away keeps what arrived and goes on when it 
 }
 
 test "a folder moved into another one leaves the rights there and takes hard links and attributes along" {
-    try expect(
+    try expect(other_box ++
         \\command -v setfattr >/dev/null || { echo skip; exit; }
         \\mkdir -p tree/both tree/new disk plain; mount -t tmpfs none disk; mount -t ramfs none plain
         \\mkdir -p disk/tree/both; chmod 700 disk/tree/both; chmod 750 tree/new
         \\echo text > tree/a; ln tree/a tree/both/b; ln tree/a tree/new/c; echo two > two
         \\setfattr -n user.note -v kept tree/a 2>/dev/null || { echo skip; exit; }
         \\setfattr -n user.note -v kept tree/new; setfattr -n user.note -v lost two
+        \\command -v setfacl >/dev/null && setfacl -m u:0:rx tree/a tree/both two || { echo skip; exit; }
+        \\echo plain > tree/new/plain; setfacl -d -m u:0:rx tree/new
+        \\tags() { setfattr -n user.sketerm.tags -v "$1" $2; }
+        \\echo same > tree/same; echo same > disk/tree/same
+        \\tags red,blue tree/both; tags Blue,green disk/tree/both; tags one tree/same; tags two disk/tree/same
+        \\setfattr -n user.more -v more tree/same; setfattr -n user.note -v new tree/same; setfattr -n user.note -v there disk/tree/same
         \\job cross_copy tree disk/tree '"delete_src":true,"resume":true'
+        \\for at in both same; do getfattr --only-values -n user.sketerm.tags disk/tree/$at; echo; done
+        \\for of in note more; do getfattr --only-values -n user.$of disk/tree/same; done; echo
+        \\getfacl -cp disk/tree/a disk/tree/new disk/tree/new/c disk/tree/new/plain disk/tree/both | grep user:root
         \\cat disk/tree/a disk/tree/both/b disk/tree/new/c; stat -c '%a %n' disk/tree/both disk/tree/new
         \\for at in a new new/c; do getfattr --only-values -n user.note disk/tree/$at; done; echo
         \\job cross_copy two plain/two '"delete_src":true'
         \\ls -A | grep -E 'tree|two|sketerm' || cat plain/two
+        \\echo far > far; setfacl -m u:0:rx far; job cross_copy far disk/far '"src_host":"ssh:box","delete_src":true'
         \\
     ,
-        \\done
+        \\done, but user.note of same was not kept
+        \\Blue,green,red
+        \\two,one
+        \\theremore
+        \\user:root:r-x
+        \\default:user:root:r-x
+        \\user:root:r-x
         \\text
         \\text
         \\text
         \\700 disk/tree/both
         \\750 disk/tree/new
         \\keptkeptkept
-        \\done, but user.note of two was not kept
+        \\done, but user.note of two was not kept, and 1 more like it
         \\two
+        \\done, but the access list of far was not kept
         \\
     );
 }
@@ -356,6 +380,8 @@ test "what a copy cannot take along is named, and two names never become one fil
         \\setfattr -n user.note -v kept tree/sub/README; touch -d @1700000000 tree/sub/README tree/sub
         \\job copy tree disk/tree; stat -c '%Y %n' disk/tree/sub disk/tree/sub/README
         \\getfattr --only-values -n user.note disk/tree/sub/README; echo
+        \\truncate -s 40M holes; echo end >> holes; setfacl -m u:0:rx holes; job copy holes disk/holes
+        \\cmp holes disk/holes; echo $(($(stat -c %b disk/holes) / 1000)) $(getfacl -cp disk/holes | grep user:root)
         \\job cross_copy twin tree/sub/readme '"delete_src":true' | sed 's/.*: //'; ls twin
         \\mkdir -p two/a two/b on/a on/b small; mount -t tmpfs none on/a; mount -t tmpfs none on/b
         \\echo one > two/a/file; echo two > two/b/file; for op in copy cross_copy; do job $op two on '"resume":true'; done
@@ -369,6 +395,8 @@ test "what a copy cannot take along is named, and two names never become one fil
         \\1700000000 disk/tree/sub
         \\1700000000 disk/tree/sub/README
         \\kept
+        \\done
+        \\0 user:root:r-x
         \\both names are one file already
         \\twin
         \\done

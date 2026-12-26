@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("../c.zig").c;
 const fsserve = @import("fsserve.zig");
+const tagindex = @import("tagindex.zig");
 const fsjournal = @import("fsjournal.zig");
 const muxclient = @import("client.zig");
 const fsdrive = @import("../ipc/fsdrive.zig");
@@ -504,7 +505,7 @@ const CrossCopy = struct {
                             return false;
                         }
                         if (e.nlink == 1) self.placed.put(self.allocator, .{ e.dev, e.ino }, {}) catch {};
-                        return self.carryAttrs(src_path, dst_path);
+                        return self.carryAttrs(src_path, dst_path, true);
                     }
                     self.fail_len = before;
                 }
@@ -563,7 +564,7 @@ const CrossCopy = struct {
             self.dst.deletePath(part) catch {};
             return false;
         }
-        if (!self.carryAttrs(src_path, part)) return false;
+        if (!self.carryAttrs(src_path, part, false)) return false;
         // Verification precedes replacement: a corrupt transfer can
         // never destroy the destination that existed before this job.
         if (!self.renameDstClaimed(part, dst_path, no_replace, &dh, size)) {
@@ -571,6 +572,7 @@ const CrossCopy = struct {
             return false;
         }
         // Not on the partial: a read-only one could not be resumed.
+        self.carryAccess(src_path, dst_path);
         if (sent) |e| self.dst.chmod(dst_path, e.mode) catch {};
         // Rebind the proven digest to what a later verify pass will stat
         // under the final name, so it does not reread the whole file.
@@ -849,47 +851,86 @@ const CrossCopy = struct {
     }
 
     /// Make sure of a folder at the destination. One that this makes gets the
-    /// source's permissions and attributes; one that was there keeps its own.
+    /// source's permissions and attributes; one that was there keeps its own,
+    /// and its tags are joined with those of the source.
     /// Null when it failed, else whether it was made.
     fn folderDst(self: *CrossCopy, src_path: []const u8, path: []const u8, mode: u32) ?bool {
         if (!self.mkdirDst(path)) return null;
-        if (!self.made) return false;
         // At once, since a later attempt no longer knows whose folder it is.
-        self.dst.chmod(path, mode | 0o700) catch {};
-        return if (self.carryAttrs(src_path, path)) true else null;
+        if (self.made) {
+            self.carryAccess(src_path, path);
+            self.dst.chmod(path, mode | 0o700) catch {};
+        }
+        const made = self.made;
+        return if (self.carryAttrs(src_path, path, !made)) made else null;
+    }
+
+    /// Between two disks of this computer a move takes the access lists along;
+    /// `carryAttrs` names those that would go to another one.
+    fn carryAccess(self: *CrossCopy, src_path: []const u8, dst_path: []const u8) void {
+        if (!self.move or !self.here()) return;
+        var from: [4096]u8 = undefined;
+        var to: [4096]u8 = undefined;
+        const sp = pathz.pathZ(&from, src_path) catch return;
+        const dp = pathz.pathZ(&to, dst_path) catch return;
+        if (!fsserve.copyAccessLists(sp, dp, true)) self.loseAccess(src_path);
+    }
+
+    fn loseAccess(self: *CrossCopy, src_path: []const u8) void {
+        self.progress.lose("the access list of {s} was not kept", .{std.fs.path.basename(src_path)});
+    }
+
+    fn here(self: *const CrossCopy) bool {
+        return self.src_host.len == 0 and self.dst_host.len == 0;
+    }
+
+    /// The attributes of one entry, null when the link is gone.
+    fn attrsOf(self: *CrossCopy, side: Side, arena: std.mem.Allocator, path: []const u8) ?fsdrive.Reply {
+        while (true) {
+            return self.fsOf(side).attrList(arena, path) catch |err| {
+                if (!isTransportError(err)) return .{};
+                if (!self.reconnect(side)) return null;
+                continue;
+            };
+        }
     }
 
     /// A move takes the `user.` attributes of its source along (tags, where a
-    /// download came from): nothing else keeps them. What the destination
+    /// download came from): nothing else keeps them. An entry that was there
+    /// before keeps its own, and gets the tags of both. What the destination
     /// cannot hold is told when the move is done.
-    fn carryAttrs(self: *CrossCopy, src_path: []const u8, dst_path: []const u8) bool {
+    fn carryAttrs(self: *CrossCopy, src_path: []const u8, dst_path: []const u8, was_there: bool) bool {
         if (!self.move) return true;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const attrs = while (true) {
-            break self.src.attrList(arena.allocator(), src_path) catch |err| {
-                if (!isTransportError(err)) break &.{};
-                if (!self.reconnect(.src)) return false;
-                continue;
-            };
-        };
-        for (attrs) |attr| while (true) {
-            const text = !std.mem.eql(u8, attr.value, "(binary)");
-            const kept: (fsdrive.Error || error{NotText})!void = if (!text)
-                error.NotText
-            else if (std.mem.eql(u8, attr.name, @import("fsserve.zig").TAGS_XATTR))
-                self.dst.tagSet(dst_path, attr.value)
-            else
-                self.dst.attrSet(dst_path, attr.name, attr.value);
-            kept catch |err| {
-                if (err == fsdrive.Error.Timeout or err == fsdrive.Error.NotConnected) {
+        const from = self.attrsOf(.src, arena.allocator(), src_path) orelse return false;
+        if (from.acl and !was_there and !self.here()) self.loseAccess(src_path);
+        const own: fsdrive.Reply = if (was_there and from.attrs.len > 0)
+            self.attrsOf(.dst, arena.allocator(), dst_path) orelse return false
+        else
+            .{};
+        for (from.attrs) |attr| {
+            const tags = std.mem.eql(u8, attr.name, fsserve.TAGS_XATTR);
+            const binary = std.mem.eql(u8, attr.value, "(binary)");
+            const there: ?[]const u8 = for (own.attrs) |o| {
+                if (std.mem.eql(u8, o.name, attr.name)) break o.value;
+            } else null;
+            if (!binary and there != null and std.mem.eql(u8, there.?, attr.value)) continue;
+            const value: ?[]const u8 = if (binary)
+                null
+            else if (tags)
+                tagindex.joinTags(arena.allocator(), there orelse "", attr.value) catch null
+            else if (there == null) attr.value else null;
+            const kept = while (value) |text| {
+                (if (tags) self.dst.tagSet(dst_path, text) else self.dst.attrSet(dst_path, attr.name, text)) catch |err| {
+                    if (err != fsdrive.Error.Timeout and err != fsdrive.Error.NotConnected) break false;
                     if (!self.reconnect(.dst)) return false;
                     continue;
-                }
-                self.progress.lose("{s} of {s} was not kept", .{ attr.name, std.fs.path.basename(src_path) });
-            };
-            break;
-        };
+                };
+                break true;
+            } else false;
+            if (!kept) self.progress.lose("{s} of {s} was not kept", .{ if (tags) "a tag" else attr.name, std.fs.path.basename(src_path) });
+        }
         return true;
     }
 

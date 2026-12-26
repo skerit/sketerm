@@ -552,6 +552,7 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
             .req = r.req,
             .ok = true,
             .attrs = fsserve.listAttrs(arena_state.allocator(), p),
+            .acl = fsserve.hasAccessList(p),
         });
     } else if (std.mem.eql(u8, r.op, "attr_set")) {
         // `pattern` = attribute name (user.* only), `to` = value

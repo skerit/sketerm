@@ -33,6 +33,29 @@ pub fn hasTag(tags: []const u8, tag: []const u8) bool {
     return false;
 }
 
+/// The longest tag list that every reader takes.
+pub const MAX_TAGS = 256;
+
+/// `have` with the tags of `more` that it does not name yet, null when that
+/// would be too long.
+pub fn joinTags(allocator: std.mem.Allocator, have: []const u8, more: []const u8) error{OutOfMemory}!?[]const u8 {
+    var all: std.ArrayList(u8) = .empty;
+    errdefer all.deinit(allocator);
+    try all.appendSlice(allocator, have);
+    var it = std.mem.splitScalar(u8, more, ',');
+    while (it.next()) |raw| {
+        const tag = std.mem.trim(u8, raw, " \t");
+        if (tag.len == 0 or hasTag(all.items, tag)) continue;
+        if (all.items.len > 0) try all.append(allocator, ',');
+        try all.appendSlice(allocator, tag);
+    }
+    if (all.items.len > MAX_TAGS) {
+        all.deinit(allocator);
+        return null;
+    }
+    return try all.toOwnedSlice(allocator);
+}
+
 /// `old` with `path`'s line replaced by `tags` (removed when empty).
 pub fn update(allocator: std.mem.Allocator, old: []const u8, path: []const u8, tags: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -219,4 +242,10 @@ test "aggregate counts live tags and flags stale lines" {
     try tst.expectEqualStrings("blue", out2[0].name);
     try tst.expect(hasTag("a, Red ,b", "red"));
     try tst.expect(!hasTag("reddish", "red"));
+
+    const both = (try joinTags(tst.allocator, "Blue,green", "red, blue")).?;
+    defer tst.allocator.free(both);
+    try tst.expectEqualStrings("Blue,green,red", both);
+    // The readers would show no tag at all.
+    try tst.expectEqual(null, try joinTags(tst.allocator, &@as([250]u8, @splat('a')), "bcdefgh"));
 }

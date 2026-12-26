@@ -518,6 +518,24 @@ pub fn lremovexattr(path: [*:0]const u8, name: [*:0]const u8) void {
     _ = c.removexattr(path, name, c.XATTR_NOFOLLOW);
 }
 
+/// The next stretch of `fd` from `from` on that is not a hole, null when only a
+/// hole or the end is left. Where the disk cannot tell, everything is a stretch
+/// without an end. The next read of `fd` begins with it.
+pub fn nextData(fd: c_int, from: u64) ?struct { at: u64, end: u64 } {
+    const seek_data: c_int = if (is_linux) 3 else 4;
+    const seek_hole: c_int = if (is_linux) 4 else 3;
+    const all: u64 = std.math.maxInt(i64);
+    const at = c.lseek(fd, @intCast(from), seek_data);
+    if (at < 0) {
+        if (std.posix.errno(at) == .NXIO) return null;
+        _ = c.lseek(fd, @intCast(from), c.SEEK_SET);
+        return .{ .at = from, .end = all };
+    }
+    const end = c.lseek(fd, at, seek_hole);
+    _ = c.lseek(fd, at, c.SEEK_SET);
+    return .{ .at = @intCast(at), .end = if (end > at) @intCast(end) else all };
+}
+
 pub fn llistxattr(path: [*:0]const u8, buf: []u8) isize {
     if (is_linux) return c.llistxattr(path, buf.ptr, buf.len);
     return c.listxattr(path, buf.ptr, buf.len, c.XATTR_NOFOLLOW);

@@ -236,6 +236,11 @@ fn copyAttrs(from: [*:0]const u8, to: [*:0]const u8, progress: *Progress) void {
     }
 }
 
+fn copyAccessLists(from: [*:0]const u8, to: [*:0]const u8, progress: *Progress) void {
+    if (!fsserve.copyAccessLists(from, to, false))
+        progress.lose("the access list of {s} was not kept", .{std.fs.path.basename(std.mem.span(from))});
+}
+
 /// Give a folder that this job made the rights, attributes and times of its
 /// source, once everything is in it.
 fn finishFolder(src: []const u8, dst: []const u8, st: *const c.struct_stat, progress: *Progress) void {
@@ -244,6 +249,7 @@ fn finishFolder(src: []const u8, dst: []const u8, st: *const c.struct_stat, prog
     const sp = pathz.pathZ(&from, src) catch return;
     const dp = pathz.pathZ(&to, dst) catch return;
     copyAttrs(sp, dp, progress);
+    copyAccessLists(sp, dp, progress);
     _ = c.utimensat(c.AT_FDCWD, dp, &timesOf(st), c.AT_SYMLINK_NOFOLLOW);
     _ = c.chmod(dp, st.st_mode & 0o7777);
 }
@@ -317,20 +323,34 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
 
     if (start > 0) {
         if (c.lseek(dfd, @intCast(start), c.SEEK_SET) < 0) return .{ .errno = "seek dst" };
-        if (c.lseek(sfd, @intCast(start), c.SEEK_SET) < 0) return .{ .errno = "seek src" };
     } else if (allow_resume) {
         if (c.ftruncate(dfd, 0) != 0 or c.lseek(dfd, 0, c.SEEK_SET) < 0) return .{ .errno = "reset copy stage" };
     }
 
     const before = progress.done;
     copyAttrs(sp, part, progress);
-    while (true) {
-        const n = c.read(sfd, &buf, buf.len);
-        if (n < 0 and std.posix.errno(n) == .INTR) continue;
-        if (n < 0) return .{ .errno = "read src" };
-        if (n == 0) break;
-        if (!writeChunk(dfd, buf[0..@intCast(n)])) return .{ .errno = "write dst" };
-        if (!progress.add(@intCast(n))) return .{ .err = "copy progress overflow" };
+    // A hole stays one: a disk image may name far more bytes than it holds.
+    var pos = start;
+    copying: while (platform.nextData(sfd, pos)) |data| {
+        if (data.at > pos) {
+            if (c.lseek(dfd, @intCast(data.at), c.SEEK_SET) < 0) return .{ .errno = "seek dst" };
+            if (!progress.add(data.at - pos)) return .{ .err = "copy progress overflow" };
+            pos = data.at;
+        }
+        while (pos < data.end) {
+            const n = c.read(sfd, &buf, @intCast(@min(buf.len, data.end - pos)));
+            if (n < 0 and std.posix.errno(n) == .INTR) continue;
+            if (n < 0) return .{ .errno = "read src" };
+            if (n == 0) break :copying;
+            if (!writeChunk(dfd, buf[0..@intCast(n)])) return .{ .errno = "write dst" };
+            if (!progress.add(@intCast(n))) return .{ .err = "copy progress overflow" };
+            pos += @intCast(n);
+        }
+    }
+    var end: c.struct_stat = undefined;
+    if (c.fstat(sfd, &end) == 0 and end.st_size > pos) {
+        if (c.ftruncate(dfd, end.st_size) != 0) return .{ .errno = "write dst" };
+        if (!progress.add(@as(u64, @intCast(end.st_size)) - pos)) return .{ .err = "copy progress overflow" };
     }
 
     if (start > src_size or progress.done - before != src_size - start) {
@@ -358,6 +378,7 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
     var read: c.struct_stat = undefined;
     if (c.fstat(sfd, &read) == 0 and fsserve.mtimeNs(&read) == fsserve.mtimeNs(&source))
         _ = c.futimens(dfd, &timesOf(&source));
+    copyAccessLists(sp, part, progress);
     if (c.fchmod(dfd, src_st.st_mode & 0o7777) != 0) return .{ .errno = "set copy mode" };
     const result = installStage(part, dst, no_replace, if (mark) &pst else null);
     installed = result == .ok;
