@@ -262,6 +262,10 @@ fn finishFolder(src: []const u8, dst: []const u8, st: *const c.struct_stat, prog
     _ = c.chmod(dp, mode);
 }
 
+/// Two files share their content from this size on. Below it a copy is as fast,
+/// and does not wait for a source that is not on the disk yet.
+const CLONE_FROM = 256 * 1024;
+
 /// Install an exclusively created sibling after checking its identity and size.
 fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.struct_stat, allow_resume: bool, verify: bool, no_replace: bool, settle: ?*Settle, progress: *Progress) CopyResult {
     const src_size: u64 = if (src_st.st_size > 0) @intCast(src_st.st_size) else 0;
@@ -339,6 +343,12 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
     copyAttrs(sp, part, progress);
     // A hole stays one: a disk image may name far more bytes than it holds.
     var pos = start;
+    if (start == 0 and src_size >= CLONE_FROM and platform.cloneFile(dfd, sfd)) {
+        var got: c.struct_stat = undefined;
+        if (c.fstat(dfd, &got) != 0) return .{ .errno = "stat copy stage" };
+        pos = @intCast(got.st_size);
+        if (!progress.add(pos)) return .{ .err = "copy progress overflow" };
+    }
     copying: while (platform.nextData(sfd, pos)) |data| {
         if (data.at > pos) {
             if (c.lseek(dfd, @intCast(data.at), c.SEEK_SET) < 0) return .{ .errno = "seek dst" };

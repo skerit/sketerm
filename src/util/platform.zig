@@ -563,6 +563,14 @@ pub fn syncDisk(fd: c_int) bool {
     return err == .SUCCESS;
 }
 
+/// Give the empty file `to` the content of `from` without copying it, where the
+/// disk can let two files share one. @return false when nothing was done.
+pub fn cloneFile(to: c_int, from: c_int) bool {
+    if (!is_linux) return false;
+    const FICLONE = 0x40049409;
+    return std.os.linux.errno(std.os.linux.ioctl(to, FICLONE, @as(usize, @intCast(from)))) == .SUCCESS;
+}
+
 pub fn pathOnOwnDisk(path: [*:0]const u8) bool {
     const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NONBLOCK | c.O_NOFOLLOW);
     if (fd < 0) return false;

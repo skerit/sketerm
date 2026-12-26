@@ -152,6 +152,9 @@ test "a copy of many files is on the disk before it counts, and each of a few is
         \\job copy new there '"dir_mode":"replace"'; order | sed 's/swap.*/swap/'
         \\job copy new on '"conflict":"skip"'; order | tr ' ' '\n' | sort -u
         \\job copy few to2; order; mkdir to3 to3/far; mount -t tmpfs none to3/far; job copy new to3; order
+        \\cd "$(dirname "$3")"; mkdir "$3"; cd "$3"; trap 'cd /; rm -rf "$3"' EXIT
+        \\echo 1 > a; cp --reflink=always a b 2>/dev/null || { echo done; echo 1; exit; }
+        \\head -c 3000000 /dev/urandom > big; job copy big twin; grep -c 'CLONE.* = 0' "$1/log"; cmp big twin
         \\
     ,
         \\done
@@ -168,6 +171,8 @@ test "a copy of many files is on the disk before it counts, and each of a few is
         \\fsync rename fsync rename fsync rename fsync
         \\done
         \\rename fsync rename fsync rename syncfs fsync rename fsync
+        \\done
+        \\1
         \\
     );
 }
