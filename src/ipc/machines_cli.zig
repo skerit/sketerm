@@ -14,6 +14,7 @@ const mux_client = @import("../mux/client.zig");
 const peerclient = @import("../mux/peerclient.zig");
 const peers = @import("../machines/peers.zig");
 const reflect = @import("../util/reflect.zig");
+const strz = @import("../util/strz.zig");
 const view = @import("../machines/view.zig");
 const Config = @import("../config.zig").Config;
 
@@ -100,6 +101,9 @@ fn listAll(gpa: std.mem.Allocator, arena: std.mem.Allocator, json: bool) error{ 
     return if (fdio.writeAll(1, out.written())) 0 else 1;
 }
 
+/// Room for a name in the list a person reads; a subject may be a paragraph.
+const NAME_MAX = 60;
+
 /// A list a person reads: a computer and how it is doing, its sessions
 /// below it in columns.
 fn writeText(arena: std.mem.Allocator, w: *std.Io.Writer, machines: []const view.Machine, now: i64, bold: bool) !void {
@@ -125,7 +129,7 @@ fn writeText(arena: std.mem.Allocator, w: *std.Io.Writer, machines: []const view
                 try at.appendSlice(arena, text);
             }
             row.* = .{
-                r.name,
+                if (columns(r.name) > NAME_MAX) try std.fmt.allocPrint(arena, "{s}\u{2026}", .{strz.clipUtf8(r.name, NAME_MAX)}) else r.name,
                 try arena.dupe(u8, view.stateText(&buf, r, now)),
                 r.folder,
                 at.items,
@@ -253,6 +257,9 @@ test "the list reads in columns, and as JSON with what is known" {
         .{ .host = "", .label = "This computer", .here = true, .link = .answers, .rows = &rows, .facts = .{ .os = "Arch Linux", .boot_ms = NOW - 3 * HOUR, .cpu_pct = 12 } },
         .{ .host = "box", .label = "box", .here = false, .link = .silent },
         .{ .host = "lab", .label = "lab", .here = false, .link = .answers },
+        .{ .host = "den", .label = "den", .here = false, .link = .answers, .rows = &.{
+            .{ .name = &@as([70:0]u8, @splat('x')), .program = "vi", .state = .quiet, .session = "s1-3", .alive = true },
+        } },
     };
     var text: std.Io.Writer.Allocating = .init(arena);
     try writeText(arena, &text.writer, &machines, NOW, false);
@@ -266,6 +273,9 @@ test "the list reads in columns, and as JSON with what is known" {
         \\
         \\lab
         \\  nothing is running here
+        \\
+        \\den
+        \\  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…  quiet  vi
         \\
     , text.written());
 
