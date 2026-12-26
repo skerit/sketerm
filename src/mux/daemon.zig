@@ -2890,7 +2890,7 @@ pub const FsJob = struct {
     resumed_from: u64 = 0,
     hash_hex: [64]u8 = undefined,
     has_hash: bool = false,
-    message: [192]u8 = undefined,
+    message: [@import("fsjob.zig").MESSAGE_MAX]u8 = undefined,
     message_len: usize = 0,
     /// find/grep: total matches streamed + cap-truncation flag.
     matches: u64 = 0,

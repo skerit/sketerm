@@ -1314,7 +1314,7 @@ pub const JobRow = struct {
     /// Last thing the daemon said about this job: the failure reason on
     /// a terminal event, and on a running one the reason it is not
     /// advancing (a cross-host copy waiting on a reconnect).
-    message: [256]u8 = undefined,
+    message: [512]u8 = undefined,
     message_len: u16 = 0,
     /// Everything needed to run this job AGAIN. Only cross-host copies
     /// carry it: they are the ones that can die from a dropped link

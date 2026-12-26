@@ -497,7 +497,7 @@ pub const JobEnd = struct {
     resumed_from: u64 = 0,
     hash: [64]u8 = undefined,
     has_hash: bool = false,
-    message: [192]u8 = undefined,
+    message: [@import("../mux/fsjob.zig").MESSAGE_MAX]u8 = undefined,
     message_len: usize = 0,
 
     pub fn messageText(self: *const JobEnd) []const u8 {

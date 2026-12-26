@@ -2163,6 +2163,7 @@ test "what a cut left in the source is told also when the daemon died before its
         if (!restart) _ = restoredFsJob(&d, rec, .cross_copy, .running) orelse return error.OutOfMemory;
         rec.state = "done";
         rec.text = told;
+        rec.message = &@as([400:0]u8, @splat('m'));
         try fsjournal.save(td.path(), rec);
         if (restart) restoreFsJobs(&d) else {
             journalFsJob(&d, d.fs_jobs.items[0]); // a window asked again before the daemon saw the end
@@ -2171,6 +2172,7 @@ test "what a cut left in the source is told also when the daemon died before its
         const job = d.fs_jobs.items[0];
         try t.expectEqual(FsJob.State.done, job.state);
         try t.expectEqualStrings(told, job.done_text[0..job.done_text_len]);
+        try t.expectEqual(400, job.message_len);
         try saveFsJob(&d, job);
         var path_buf: [512]u8 = undefined;
         const saved = try fsjournal.load(t.allocator, try std.fmt.bufPrint(&path_buf, "{s}/9.json", .{td.path()}));
