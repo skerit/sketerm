@@ -46,6 +46,9 @@ More rules keep the only copy of something, each with a test in `mux/jobs/oddfs_
   that was killed after its copy asks again, by copying again (`copyAll`), since no record says what was there.
 - A resumed copy drops nothing because its source is suddenly empty or another folder (`pruneStage`): that is what
   an unmounted disk looks like.
+- A record that says `destination_staged` is believed only while the hidden folder, or the copy that became of it, is
+  the whole source as it is now (`CrossCopy.stageHolds`). Else the copy begins again over what is left there, and
+  the record loses its fingerprint: without one no later attempt may claim what stands at the target.
 - From 20 files on nothing is synced by itself: one sync of the disk (`mux/jobs/settle.zig`; for a daemon the
   capability `fs_settle` and `lazy` requests) comes before the copy is called done, before a Replace swaps and
   before a source is deleted. Whoever syncs must have had the disk open since before the first write (`Settle.begin`,

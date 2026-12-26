@@ -649,12 +649,13 @@ fn saveHelperJournal(allocator: std.mem.Allocator, spec: Spec, state: []const u8
             old_files_done = p.value.files_done;
             old_files_total = p.value.files_total;
             if (fsjournal.phaseRank(p.value.phase) > fsjournal.phaseRank(old_phase)) old_phase = p.value.phase;
-            if (old_quarantine.len == 0) old_quarantine = p.value.source_quarantine;
-            if (old_destination_stage.len == 0) old_destination_stage = p.value.destination_stage;
-            if (old_fingerprint.len == 0) old_fingerprint = p.value.source_fingerprint;
-            if (old_source_kind.len == 0) old_source_kind = p.value.source_kind;
-            if (old_source_dev == 0) old_source_dev = p.value.source_dev;
-            if (old_source_ino == 0) old_source_ino = p.value.source_ino;
+            // The spec came from an older version of this record.
+            old_quarantine = p.value.source_quarantine;
+            old_destination_stage = p.value.destination_stage;
+            old_fingerprint = p.value.source_fingerprint;
+            old_source_kind = p.value.source_kind;
+            old_source_dev = p.value.source_dev;
+            old_source_ino = p.value.source_ino;
         }
     } else |_| {}
     const reported_phase = durable_state.progress.phase.slice();

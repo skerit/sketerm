@@ -793,6 +793,56 @@ test "a cut to a mount that refuses to set times can go on, and onto the same te
     );
 }
 
+test "a copy begins again when its hidden folder is gone or its source was edited meanwhile" {
+    try expect(broken_off ++
+        \\mkdir to; mount -t tmpfs none to; stage="rm -r to/.sketerm-copy-*"
+        \\for how in "$new" '"resume":true,"no_replace":true'; do
+        \\  try() { between=$2; echo $(broken SKETERM_FSJOB_PRE_INSTALL_DELAY_MS cross_copy $1 to/$1 "$how"); ls -A to; }
+        \\  many p; try p "$stage"; cat to/p/* | wc -l; rm -r to/p; ls -d p 2>/dev/null || :
+        \\  many p; try p "echo more >> p/3; echo x > p/new; rm p/4"; cat to/p/3 to/p/* | wc -l; rm -r to/p
+        \\  # A program that saves a file puts a new one in its place.
+        \\  echo one > one; try one "echo two > saved; mv saved one"; cat to/one; rm to/one
+        \\  many p; try p "$stage; mkdir to/p; echo mine > to/p/x"; cat to/p/x; ls p | wc -l; rm -r to/p
+        \\done
+        \\# Begun again, the record says no longer that a copy was whole.
+        \\many p; rm -r jobs; held SKETERM_FSJOB_PRE_INSTALL_DELAY_MS cross_copy p to/p "$new"; killjob; rm hold; wait; $stage
+        \\: > hold; (export SKETERM_FSJOB_PRE_SYNC_DELAY_MS=$PWD/hold; again cross_copy p to/p "$new") > said & until [ -s hold ]; do sleep .01; done
+        \\killjob; rm hold; wait; $stage; cp -r p to/p; again cross_copy p to/p "$new" | sed "s,$PWD/,,"; ls p | wc -l
+        \\
+    ,
+        \\done
+        \\p
+        \\24
+        \\done
+        \\p
+        \\27
+        \\done
+        \\one
+        \\two
+        \\error: destination exists: to/p
+        \\p
+        \\mine
+        \\24
+        \\done
+        \\p
+        \\24
+        \\p
+        \\done
+        \\p
+        \\27
+        \\done
+        \\one
+        \\two
+        \\error: destination exists: to/p
+        \\p
+        \\mine
+        \\25
+        \\error: destination exists: to/p
+        \\25
+        \\
+    );
+}
+
 test "a cut that was killed while it looked for its source in the copy can go on" {
     try expect(
         \\killjob() { for p in /proc/[0-9]*; do ! grep -qs -- --job $p/cmdline || kill -9 ${p#/proc/}; done; }
