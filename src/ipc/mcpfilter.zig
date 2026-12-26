@@ -244,57 +244,49 @@ pub fn suppressedGroups(policy: Policy, buf: []Group) []Group {
 
 const testing = std.testing;
 
-test "an empty policy allows everything" {
-    const p: Policy = .unrestricted;
-    try testing.expect(p.allows("run_command"));
-    try testing.expect(p.allows("file_delete"));
-    try testing.expect(p.isUnrestricted());
+test "a policy's terms decide which tools are allowed" {
+    const cases = [_]struct { []const u8, []const []const u8, []const []const u8 }{
+        // The terms, tools they allow, tools they withhold.
+        .{ "", &.{ "run_command", "file_delete" }, &.{} },
+        // One allow term flips the baseline to deny; only blocks leave it.
+        .{ "app", &.{ "app_click", "screenshot_app", "capabilities" }, &.{ "run_command", "file_delete" } },
+        .{ "-run_command, -file_delete", &.{ "file_read", "app_click" }, &.{ "run_command", "file_delete" } },
+        .{ "app:ro", &.{ "screenshot_app", "app_a11y_tree" }, &.{ "app_click", "app_type", "launch_app" } },
+        .{ "app:ro, file_read", &.{ "file_read", "screenshot_app" }, &.{"file_write"} },
+        // The read-only half of everything: a block of it leaves the rest.
+        .{
+            "all:ro",
+            &.{ "screenshot_app", "list_terminals", "term_list", "file_read", "web_read", "ui_panels", "port_forward_list", "capabilities" },
+            &.{ "run_command", "file_delete", "app_click", "term_run", "web_act", "ui_show" },
+        },
+        .{ "-all:ro", &.{ "run_command", "app_click", "capabilities" }, &.{ "screenshot_app", "file_read" } },
+        // A deny wins in either order.
+        .{ "files, -file_delete_tree", &.{"file_read"}, &.{"file_delete_tree"} },
+        .{ "-file_delete_tree, files", &.{"file_read"}, &.{"file_delete_tree"} },
+        // capabilities survives every policy.
+        .{ "-all", &.{"capabilities"}, &.{"run_command"} },
+        .{ "-capabilities", &.{"capabilities"}, &.{} },
+        .{ "ui", &.{"ui_show"}, &.{"run_command"} },
+        .{ "ui:ro", &.{ "ui_wait_event", "ui_panels" }, &.{ "ui_delete", "ui_show" } },
+    };
+    for (cases) |case| {
+        const spec, const allowed, const withheld = case;
+        errdefer std.debug.print("policy \"{s}\"\n", .{spec});
+        const p: Policy = .{ .spec = spec };
+        try testing.expectEqual(spec.len == 0, p.isUnrestricted());
+        for (allowed) |name| testing.expect(p.allows(name)) catch |err| {
+            std.debug.print("{s} is withheld\n", .{name});
+            return err;
+        };
+        for (withheld) |name| testing.expect(!p.allows(name)) catch |err| {
+            std.debug.print("{s} is allowed\n", .{name});
+            return err;
+        };
+    }
 }
 
-test "one allow term flips the baseline to deny" {
-    const p: Policy = .{ .spec = "app" };
-    try testing.expect(p.allows("app_click"));
-    try testing.expect(p.allows("screenshot_app"));
-    try testing.expect(!p.allows("run_command"));
-    try testing.expect(!p.allows("file_delete"));
-}
-
-test "a pure blocklist keeps everything else" {
-    const p: Policy = .{ .spec = "-run_command, -file_delete" };
-    try testing.expect(!p.allows("run_command"));
-    try testing.expect(!p.allows("file_delete"));
-    try testing.expect(p.allows("file_read"));
-    try testing.expect(p.allows("app_click"));
-}
-
-test "the ro suffix drops a group's mutating tools" {
-    const p: Policy = .{ .spec = "app:ro" };
-    try testing.expect(p.allows("screenshot_app"));
-    try testing.expect(p.allows("app_a11y_tree"));
-    try testing.expect(!p.allows("app_click"));
-    try testing.expect(!p.allows("app_type"));
-    try testing.expect(!p.allows("launch_app"));
-}
-
-test "all:ro grants every non-mutating tool and nothing else" {
+test "all:ro lists every non-mutating tool and nothing else" {
     const p: Policy = .{ .spec = "all:ro" };
-    // Read-only reach across every group, not just one.
-    try testing.expect(p.allows("screenshot_app"));
-    try testing.expect(p.allows("list_terminals"));
-    try testing.expect(p.allows("term_list"));
-    try testing.expect(p.allows("file_read"));
-    try testing.expect(p.allows("web_read"));
-    try testing.expect(p.allows("ui_panels"));
-    try testing.expect(p.allows("port_forward_list"));
-    // The whole point: mutating tools stay withheld.
-    try testing.expect(!p.allows("run_command"));
-    try testing.expect(!p.allows("file_delete"));
-    try testing.expect(!p.allows("app_click"));
-    try testing.expect(!p.allows("term_run"));
-    try testing.expect(!p.allows("web_act"));
-    try testing.expect(!p.allows("ui_show"));
-    try testing.expect(p.allows("capabilities"));
-
     // Every group keeps a read-only half, so none is suppressed.
     var buf: [std.enums.values(Group).len]Group = undefined;
     try testing.expectEqual(@as(usize, 0), suppressedGroups(p, &buf).len);
@@ -315,39 +307,6 @@ test "all:ro grants every non-mutating tool and nothing else" {
         const m = lookup(nm).?;
         if (m.mutates and m.group != .core) return error.MutatingToolLeaked;
     }
-}
-
-test "-all:ro denies the read-only half and leaves the rest" {
-    const p: Policy = .{ .spec = "-all:ro" };
-    // A pure blocklist, so the mutating tools survive.
-    try testing.expect(p.allows("run_command"));
-    try testing.expect(p.allows("app_click"));
-    try testing.expect(!p.allows("screenshot_app"));
-    try testing.expect(!p.allows("file_read"));
-    try testing.expect(p.allows("capabilities"));
-}
-
-test "deny wins over an allow in either order" {
-    const a: Policy = .{ .spec = "files, -file_delete_tree" };
-    try testing.expect(a.allows("file_read"));
-    try testing.expect(!a.allows("file_delete_tree"));
-
-    const b: Policy = .{ .spec = "-file_delete_tree, files" };
-    try testing.expect(b.allows("file_read"));
-    try testing.expect(!b.allows("file_delete_tree"));
-}
-
-test "a single tool can be allowed out of an otherwise denied group" {
-    const p: Policy = .{ .spec = "app:ro, file_read" };
-    try testing.expect(p.allows("file_read"));
-    try testing.expect(!p.allows("file_write"));
-    try testing.expect(p.allows("screenshot_app"));
-}
-
-test "capabilities survives every policy" {
-    try testing.expect((Policy{ .spec = "app" }).allows("capabilities"));
-    try testing.expect((Policy{ .spec = "-all" }).allows("capabilities"));
-    try testing.expect((Policy{ .spec = "-capabilities" }).allows("capabilities"));
 }
 
 test "validate rejects a typo and names it" {
@@ -461,14 +420,6 @@ test "suppressedGroups names the groups an assistant cannot reach" {
     // then the ONLY group that survives.
     const only_ui = suppressedGroups(.{ .spec = "ui" }, &buf);
     try testing.expectEqualSlices(Group, &.{ .panes, .app, .term, .files, .net, .browser, .agent, .peer }, only_ui);
-    try testing.expect((Policy{ .spec = "ui" }).allows("ui_show"));
-    try testing.expect(!(Policy{ .spec = "ui" }).allows("run_command"));
-    // ui:ro keeps the two reads and drops the writes, including the
-    // destructive one.
-    try testing.expect((Policy{ .spec = "ui:ro" }).allows("ui_wait_event"));
-    try testing.expect((Policy{ .spec = "ui:ro" }).allows("ui_panels"));
-    try testing.expect(!(Policy{ .spec = "ui:ro" }).allows("ui_delete"));
-    try testing.expect(!(Policy{ .spec = "ui:ro" }).allows("ui_show"));
 
     const none = suppressedGroups(.unrestricted, &buf);
     try testing.expectEqual(@as(usize, 0), none.len);
