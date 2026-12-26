@@ -304,7 +304,7 @@ pub const ScreenDriver = struct {
 
     /// The adapter's recipe for `action` with `{text}`, `{choice}`,
     /// `{model}` and `{effort}` filled in. A `pick` step stays a label: the
-    /// caller resolves it with `pickNumber` when it reaches that step,
+    /// caller resolves it with `pickKeys` when it reaches that step,
     /// against the interaction showing then (a recipe waits for a picker
     /// before picking). A `clear_input` step applies only while
     /// `inputEmpty` is false.
@@ -358,16 +358,9 @@ pub const ScreenDriver = struct {
         return self.engine.sideOpen();
     }
 
-    /// The number to type for `choice` (label, 1-based index or a unique
-    /// part of a label) in the interaction showing now.
-    pub fn pickNumber(self: ScreenDriver, choice: []const u8) Error!u32 {
-        const it = self.engine.interaction orelse return error.NoPendingInteraction;
-        const i = it.pick(choice) orelse return error.NoSuchOption;
-        return @intCast(i + 1);
-    }
-
-    /// What to type to choose the option `choice` names: its key, else its
-    /// 1-based number (written into `buf`).
+    /// What to type to choose the option `choice` names (its label, a unique
+    /// part of it, or its 1-based number) in the interaction showing now: its
+    /// key, else its number (written into `buf`).
     pub fn pickKeys(self: ScreenDriver, choice: []const u8, buf: []u8) Error![]const u8 {
         const it = self.engine.interaction orelse return error.NoPendingInteraction;
         const i = it.pick(choice) orelse return error.NoSuchOption;
@@ -461,7 +454,8 @@ test "screen: a plan is the adapter's recipe with placeholders filled, picks res
     try t.expectEqual(adapter.WaitFor.choice, model.steps[3].wait);
     try t.expectEqualStrings("opus", model.steps[4].pick);
 
-    try t.expectError(error.NoPendingInteraction, d.pickNumber("opus"));
+    var buf: [8]u8 = undefined;
+    try t.expectError(error.NoPendingInteraction, d.pickKeys("opus", &buf));
     d.engine.interaction = .{
         .kind = .choice,
         .title = "Select model",
@@ -469,9 +463,9 @@ test "screen: a plan is the adapter's recipe with placeholders filled, picks res
         .hint = "",
         .options = &.{ .{ .label = "Default (Sonnet)", .selected = true }, .{ .label = "Opus", .selected = false } },
     };
-    try t.expectEqual(@as(u32, 2), try d.pickNumber("opus"));
-    try t.expectEqual(@as(u32, 1), try d.pickNumber("1"));
-    try t.expectError(error.NoSuchOption, d.pickNumber("haiku"));
+    try t.expectEqualStrings("2", try d.pickKeys("opus", &buf));
+    try t.expectEqualStrings("1", try d.pickKeys("1", &buf));
+    try t.expectError(error.NoSuchOption, d.pickKeys("haiku", &buf));
     d.engine.interaction = null;
 }
 

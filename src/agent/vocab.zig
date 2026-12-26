@@ -55,11 +55,6 @@ pub const Attention = enum {
             .idle => 3,
         };
     }
-
-    /// Ranks above `other` (needs it sooner).
-    pub fn moreUrgent(self: Attention, other: Attention) bool {
-        return @intFromEnum(self) < @intFromEnum(other);
-    }
 };
 
 /// How a peer (one MCP client session) is doing, as its own hooks and
@@ -633,10 +628,8 @@ test "attention: every state classified, urgency follows declaration order" {
     var seen = std.EnumSet(Attention).empty;
     for (std.enums.values(State)) |s| seen.insert(s.attention());
     try t.expectEqual(@as(usize, std.enums.values(Attention).len), seen.count());
-    try t.expect(Attention.needs_input.moreUrgent(.lost));
-    try t.expect(Attention.lost.moreUrgent(.working));
-    try t.expect(Attention.working.moreUrgent(.idle));
-    try t.expect(!Attention.idle.moreUrgent(.idle));
+    // Declared most urgent first.
+    try t.expectEqualSlices(Attention, &.{ .needs_input, .lost, .working, .idle }, std.enums.values(Attention));
     try t.expectEqualStrings("disconnected", Attention.lost.label());
     try t.expectEqualStrings("needs input", Attention.needs_input.label());
     // Summary ranks are a permutation.

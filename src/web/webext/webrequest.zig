@@ -174,14 +174,9 @@ pub const Listener = struct {
 pub const Summary = packed struct {
     /// Bit per Event: a listener exists at all (blocking or not).
     any: u8 = 0,
-    /// Bit per Event: a BLOCKING listener exists.
-    blocking: u8 = 0,
 
     pub fn hasAny(self: Summary, ev: Event) bool {
         return self.any & evBit(ev) != 0;
-    }
-    pub fn hasBlocking(self: Summary, ev: Event) bool {
-        return self.blocking & evBit(ev) != 0;
     }
     pub fn empty(self: Summary) bool {
         return self.any == 0;
@@ -232,11 +227,7 @@ pub const Registry = struct {
 
     fn recompute(self: *Registry) void {
         var s = Summary{};
-        for (self.listeners.items) |l| {
-            const b = evBit(l.event);
-            s.any |= b;
-            if (l.extra.blocking) s.blocking |= b;
-        }
+        for (self.listeners.items) |l| s.any |= evBit(l.event);
         self.summary = s;
     }
 
@@ -537,10 +528,6 @@ pub const Decision = struct {
     /// `responseHeaders` array. Null means "unchanged", which is NOT the
     /// same as an empty array (that would strip every header).
     headers: ?[]HeaderEdit = null,
-
-    pub fn isNoop(self: Decision) bool {
-        return !self.cancel and self.redirect == null and self.headers == null;
-    }
 };
 
 pub const DecisionParse = struct {
@@ -627,7 +614,7 @@ test "permission gate: webRequest and webRequestBlocking are both enforced" {
         var reg = Registry{};
         defer reg.deinit(gpa);
         try reg.add(gpa, &man, 1, .before_request, .{ .blocking = true }, ALL_TYPES, &.{"<all_urls>"});
-        try t.expect(reg.summary.hasBlocking(.before_request));
+        try t.expect(reg.summary.hasAny(.before_request));
     }
 }
 
@@ -773,7 +760,7 @@ test "decision parse: cancel, redirect, header edits, and garbage is a no-op" {
         // cancel anything.
         var d = try parseDecision(gpa, "null", "requestHeaders");
         defer d.deinit(gpa);
-        try t.expect(d.decision.isNoop());
+        try t.expect(!d.decision.cancel and d.decision.redirect == null and d.decision.headers == null);
     }
     {
         var d = try parseDecision(gpa, "{\"cancel\":\"yes-please\"}", "");

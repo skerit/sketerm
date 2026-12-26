@@ -220,15 +220,6 @@ pub const Persistent = struct {
     }
 };
 
-/// Connect, exchange one request line, close: the shape of every
-/// one-shot command.
-pub fn exchangeOnce(allocator: std.mem.Allocator, path: []const u8, line: []const u8, timeout_ms: i64) Result {
-    const deadline = clock.nowMs() + @max(timeout_ms, 0);
-    var conn = Conn.open(path, deadline) catch |err| return .{ .failure = failure(err, false) };
-    defer conn.close(allocator);
-    return conn.exchange(allocator, line, deadline);
-}
-
 /// True when `path` has a listener accepting connections; a stale file
 /// left by a crashed instance refuses the connect.
 pub fn alive(path: []const u8) bool {
@@ -364,8 +355,15 @@ test "one connection carries several exchanges, split replies included" {
     try expectReply("{\"ok\":true,\"n\":2}", conn.exchange(t.allocator, "{\"cmd\":\"b\"}", clock.nowMs() + 2_000));
 }
 
+/// One request on a connection of its own.
+fn exchangeOnce(path: []const u8, timeout_ms: i64) Result {
+    var client = Persistent.init(t.allocator);
+    defer client.deinit();
+    return client.exchange(t.allocator, path, "{}", timeout_ms);
+}
+
 test "a refused connect is pre-delivery and a lost reply is uncertain" {
-    const none = exchangeOnce(t.allocator, "/tmp/sk-ctl-no-such-listener.sock", "{}", 500);
+    const none = exchangeOnce("/tmp/sk-ctl-no-such-listener.sock", 500);
     try t.expectEqual(Delivery.pre_delivery, (try expectFailure(none)).delivery);
     try t.expect(!alive("/tmp/sk-ctl-no-such-listener.sock"));
 
@@ -377,7 +375,7 @@ test "a refused connect is pre-delivery and a lost reply is uncertain" {
     if (drain >= 0) _ = c.close(drain);
     const th = try std.Thread.spawn(.{}, Peer.serve, .{ l.fd, &[_][]const u8{""} });
     defer th.join();
-    const lost = exchangeOnce(t.allocator, l.path(), "{\"cmd\":\"x\"}", 2_000);
+    const lost = exchangeOnce(l.path(), 2_000);
     try t.expectEqual(Delivery.uncertain_delivery, (try expectFailure(lost)).delivery);
 }
 
@@ -461,7 +459,7 @@ test "a silent peer costs the deadline, not forever" {
     var l = try TestListener.init();
     defer l.deinit();
     const start = clock.nowMs();
-    const r = exchangeOnce(t.allocator, l.path(), "{}", 200);
+    const r = exchangeOnce(l.path(), 200);
     try t.expectEqual(error.Timeout, (try expectFailure(r)).err);
     try t.expect(clock.nowMs() - start < 1_500);
 }

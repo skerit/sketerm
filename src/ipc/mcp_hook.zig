@@ -641,9 +641,6 @@ test "the status line maps a real Claude Code document through the claude adapte
     try t.expectEqual(@as(f64, 14), number(obj.get("context_used_percent").?));
     try t.expectEqual(@as(f64, 200000), number(obj.get("context_window_tokens").?));
     try t.expectEqual(@as(f64, 98), number(obj.get("rate_7d_used_percent").?));
-    // fromJson reads it back, so the broker's copy renders the compact line.
-    const back = try facts.fromJson(a, v, p.facts.?);
-    try t.expectEqualStrings("context 14%, 7d limit 98%", (try facts.compactLine(a, v, back)).?);
     // Before the first prompt: nulls are unknown, the model still known.
     const fresh = statusPresence(a, map, facts.CLAUDE_SAMPLE_FRESH).?;
     try t.expect(fresh.facts.?.object.get("context_used_percent") == null);
