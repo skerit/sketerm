@@ -242,118 +242,32 @@ test "FileRef parses, formats, and keeps host identity explicit" {
     try std.testing.expectEqualStrings("archdev:/", try (FileRef{ .host = "archdev", .path = "" }).format(&buf));
 }
 
-test "PaneState JSON round-trip preserves future browser state" {
-    const refs = [_]FileRef{.{ .host = "box", .path = "/src" }};
-    const tabs = [_]TabState{.{
-        .location = .{ .host = "box", .path = "/work" },
-        .back = &refs,
-        .expanded = &refs,
-        .selected = &refs,
-        .view = .miller,
-        .sort = .mtime,
-        .descending = true,
-        .show_hidden = true,
-        .filter = "*.zig",
-    }};
-    const state = PaneState{ .active_tab = 0, .tabs = &tabs };
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    try std.json.Stringify.value(state, .{}, &out.writer);
-    const parsed = try std.json.parseFromSlice(PaneState, std.testing.allocator, out.written(), .{
-        .allocate = .alloc_always,
-    });
-    defer parsed.deinit();
-    try std.testing.expectEqual(ViewMode.miller, parsed.value.tabs[0].view);
-    try std.testing.expectEqualStrings("box", parsed.value.tabs[0].selected[0].host);
-    try std.testing.expectEqualStrings("*.zig", parsed.value.tabs[0].filter);
+test "PaneState keeps every field through JSON" {
+    try @import("../util/testjson.zig").expectKeepsAll(PaneState);
 }
 
-test "column choices survive a round-trip and old state keeps the defaults" {
-    const cols = [_]Column{ .kind, .owner, .mtime };
-    const tabs = [_]TabState{.{ .columns = &cols }};
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    try std.json.Stringify.value(PaneState{ .tabs = &tabs }, .{}, &out.writer);
-    const parsed = try std.json.parseFromSlice(PaneState, std.testing.allocator, out.written(), .{
-        .allocate = .alloc_always,
-    });
-    defer parsed.deinit();
-    try std.testing.expectEqualSlices(Column, &cols, parsed.value.tabs[0].columns);
-
-    // A pre-column state file has no "columns" key at all.
-    const old = try std.json.parseFromSlice(PaneState, std.testing.allocator,
-        \\{"version":1,"active_tab":0,"browser_visible":true,"tabs":[{"view":"details"}]}
-    , .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
-    defer old.deinit();
-    try std.testing.expectEqual(@as(usize, 0), old.value.tabs[0].columns.len);
-}
-
-test "grouping and zoom round-trip and old state files keep their defaults" {
-    const tabs = [_]TabState{.{ .grouped = true, .zoom = 4 }};
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    try std.json.Stringify.value(PaneState{ .tabs = &tabs }, .{}, &out.writer);
-    const parsed = try std.json.parseFromSlice(PaneState, std.testing.allocator, out.written(), .{
-        .allocate = .alloc_always,
-    });
-    defer parsed.deinit();
-    try std.testing.expect(parsed.value.tabs[0].grouped);
-    try std.testing.expectEqual(@as(u8, 4), parsed.value.tabs[0].zoom);
-
-    // A state file written before grouping/zoom existed still loads,
-    // with grouping off and the default zoom step.
-    const old = try std.json.parseFromSlice(PaneState, std.testing.allocator,
+test "an older state file gets the defaults of what came later" {
+    // Before grouping, zoom, extra columns and widths.
+    try @import("../util/testjson.zig").expectReads(PaneState,
         \\{"version":1,"active_tab":1,"browser_visible":true,"tabs":[
         \\{"kind":"directory","location":{"host":"box","path":"/work"},"view":"compact",
         \\ "columns":["size"],"sort":"size","descending":true,"dirs_first":false,
         \\ "show_hidden":true,"filter":"log","scroll":0,"virtual_spec":""}]}
-    , .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
-    defer old.deinit();
-    try std.testing.expect(!old.value.tabs[0].grouped);
-    try std.testing.expectEqual(@as(u8, 1), old.value.tabs[0].zoom);
-    try std.testing.expectEqual(ViewMode.compact, old.value.tabs[0].view);
-    try std.testing.expectEqualStrings("log", old.value.tabs[0].filter);
-    try std.testing.expectEqualStrings("box", old.value.tabs[0].location.host);
-}
-
-test "dragged column widths round-trip and old state files keep the defaults" {
-    const cols = [_]Column{ .permissions, .size };
-    const widths = [_]i32{ 0, 210 };
-    const attrs = [_][]const u8{"user.note"};
-    const attr_widths = [_]i32{240};
-    const tabs = [_]TabState{.{
-        .columns = &cols,
-        .col_widths = &widths,
-        .attr_columns = &attrs,
-        .attr_col_widths = &attr_widths,
-    }};
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    try std.json.Stringify.value(PaneState{ .tabs = &tabs }, .{}, &out.writer);
-    const parsed = try std.json.parseFromSlice(PaneState, std.testing.allocator, out.written(), .{
-        .allocate = .alloc_always,
-    });
-    defer parsed.deinit();
-    try std.testing.expectEqualSlices(i32, &widths, parsed.value.tabs[0].col_widths);
-    try std.testing.expectEqualSlices(i32, &attr_widths, parsed.value.tabs[0].attr_col_widths);
-
-    // A state file written before resizable columns existed still
-    // loads, with every column back at its default width.
-    const old = try std.json.parseFromSlice(PaneState, std.testing.allocator,
-        \\{"version":1,"active_tab":0,"browser_visible":true,"tabs":[
-        \\{"view":"details","columns":["size","mtime"],"attr_columns":["user.note"]}]}
-    , .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
-    defer old.deinit();
-    try std.testing.expectEqual(@as(usize, 0), old.value.tabs[0].col_widths.len);
-    try std.testing.expectEqual(@as(usize, 0), old.value.tabs[0].attr_col_widths.len);
-    // A width list SHORTER than the column list is legal: the
-    // remaining columns fall back to their defaults.
-    const short = try std.json.parseFromSlice(PaneState, std.testing.allocator,
-        \\{"tabs":[{"columns":["size","mtime"],"col_widths":[120]}]}
-    , .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
-    defer short.deinit();
-    try std.testing.expectEqual(@as(usize, 1), short.value.tabs[0].col_widths.len);
-    try std.testing.expectEqual(@as(i32, 120), short.value.tabs[0].col_widths[0]);
+    , .{ .active_tab = 1, .tabs = &.{.{
+        .location = .{ .host = "box", .path = "/work" },
+        .view = .compact,
+        .columns = &.{.size},
+        .sort = .size,
+        .descending = true,
+        .dirs_first = false,
+        .show_hidden = true,
+        .filter = "log",
+        .grouped = false,
+        .zoom = 1,
+        .col_widths = &.{},
+        .attr_columns = &.{},
+        .attr_col_widths = &.{},
+    }} });
 }
 
 test "column sort keys and widths stay in the header/row contract" {

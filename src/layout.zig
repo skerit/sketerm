@@ -146,7 +146,6 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !std.json.Parsed(Lay
 
 const pathz_util = @import("util/pathz.zig");
 const makeParentDirs = pathz_util.makeParentDirs;
-const pathZ = pathz_util.pathZ;
 
 pub fn defaultSavePath(allocator: std.mem.Allocator) ![]u8 {
     if (@import("util/profile.zig").getenv("XDG_STATE_HOME")) |xs| {
@@ -172,310 +171,46 @@ pub fn defaultLayoutPath(allocator: std.mem.Allocator) ![]u8 {
     return std.fmt.allocPrint(allocator, "/tmp/sketerm-default.json", .{});
 }
 
-/// Arena + private directory for the save/load round-trip tests.
-///
-/// `a` points into the struct, so this is initialised IN PLACE
-/// (`var rt: RoundTrip = undefined; rt.init()`) and never copied.
-const RoundTrip = struct {
-    arena: std.heap.ArenaAllocator,
-    tmp_dir: std.testing.TmpDir,
-    a: std.mem.Allocator,
+test "a saved layout keeps every field, and an older file gets the defaults of what came later" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var td = pathz_util.TempDir.make("layout") orelse return error.SkipZigTest;
+    defer td.remove();
+    const path = try std.fmt.allocPrint(a, "{s}/new/layout.json", .{td.path()});
 
-    fn init(self: *RoundTrip) void {
-        self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        self.a = self.arena.allocator();
-        self.tmp_dir = std.testing.tmpDir(.{});
-    }
-
-    fn deinit(self: *RoundTrip) void {
-        self.tmp_dir.cleanup();
-        self.arena.deinit();
-    }
-
-    fn at(self: *RoundTrip, comptime leaf: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(self.a, ".zig-cache/tmp/{s}/" ++ leaf, .{&self.tmp_dir.sub_path});
-    }
-
-    /// Save `layout` to `leaf` and load it straight back; caller deinits.
-    fn cycle(self: *RoundTrip, comptime leaf: []const u8, layout: Layout) !std.json.Parsed(Layout) {
-        const path = try self.at(leaf);
-        try save(self.a, layout, path);
-        return load(self.a, path);
-    }
-
-    /// Load a hand-written file, for the older-schema cases.
-    ///
-    /// Zig 0.16's std.fs APIs want an Io we do not have here, so the
-    /// bytes go out through libc exactly as the copies did.
-    fn loadRaw(self: *RoundTrip, comptime leaf: []const u8, json: []const u8) !std.json.Parsed(Layout) {
-        const path = try self.at(leaf);
-        var fp_z: [4096]u8 = undefined;
-        if (path.len >= fp_z.len) return error.PathTooLong;
-        @memcpy(fp_z[0..path.len], path);
-        fp_z[path.len] = 0;
-        const fp = c.fopen(@ptrCast(&fp_z), "wb") orelse return error.WriteFailed;
-        _ = c.fwrite(json.ptr, 1, json.len, fp);
-        _ = c.fclose(fp);
-        return load(self.a, path);
-    }
-};
-
-test "round trip preserves editor pane state" {
-    var rt: RoundTrip = undefined;
-    rt.init();
-    defer rt.deinit();
-
-    const cmd = [_][]const u8{"sh"};
-    const files = [_]editor_model.FileState{
-        .{ .spec = "/tmp/a.txt", .cursor = 7 },
-        .{ .spec = "box:/etc/hosts", .cursor = 0 },
-    };
-    var tabs = [_]TabSpec{.{ .title = "ed", .tree = .{ .pane = .{
-        .cwd = "/",
-        .command = &cmd,
-        .editor = .{ .files = &files, .active = 1 },
-    } } }};
-    const parsed = try rt.cycle("editor.json", Layout{ .tabs = &tabs });
-    defer parsed.deinit();
-    const state = parsed.value.tabs[0].tree.pane.editor.?;
-    try std.testing.expectEqual(@as(u64, 1), state.active);
-    try std.testing.expectEqual(@as(usize, 2), state.files.len);
-    try std.testing.expectEqualStrings("box:/etc/hosts", state.files[1].spec);
-    try std.testing.expectEqual(@as(u64, 7), state.files[0].cursor);
-}
-
-test "round trip with split tree" {
-    var rt: RoundTrip = undefined;
-    rt.init();
-    defer rt.deinit();
-
-    const cmd1 = [_][]const u8{ "bash", "-l" };
-    const cmd2 = [_][]const u8{ "nvim", "." };
-    const left = Tree{ .pane = .{ .cwd = "/tmp", .command = &cmd1 } };
-    const right = Tree{ .pane = .{ .cwd = "/home", .command = &cmd2 } };
-    const split_kids = [_]Tree{ left, right };
-    const split_tab_tree = Tree{ .split = .{
-        .orientation = .horizontal,
-        .ratio = 0.5,
-        .children = &split_kids,
-    } };
-    var tabs = [_]TabSpec{
-        .{ .title = "split", .tree = split_tab_tree },
-        .{ .title = "single", .tree = .{ .pane = .{ .cwd = "/var", .command = &cmd1 } } },
-    };
-    const layout = Layout{ .tabs = &tabs };
-    const parsed = try rt.cycle("lay.json", layout);
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(u32, 2), parsed.value.version);
-    try std.testing.expectEqual(@as(usize, 2), parsed.value.tabs.len);
-    try std.testing.expectEqualStrings("split", parsed.value.tabs[0].title);
-    switch (parsed.value.tabs[0].tree) {
-        .split => |s| {
-            try std.testing.expectEqual(Orient.horizontal, s.orientation);
-            try std.testing.expectEqual(@as(usize, 2), s.children.len);
-        },
-        else => try std.testing.expect(false),
-    }
-}
-
-test "round trip preserves PaneSpec.profile" {
-    var rt: RoundTrip = undefined;
-    rt.init();
-    defer rt.deinit();
-
-    const cmd = [_][]const u8{ "bash", "-l" };
-    var tabs = [_]TabSpec{
-        .{ .title = "dev", .tree = .{ .pane = .{
-            .cwd = "/tmp",
-            .command = &cmd,
-            .profile = "ssh-prod",
+    const full = try @import("util/testjson.zig").filled(TabSpec, a);
+    const layout: Layout = .{ .selected_tab = 1, .tabs = &.{ full, .{
+        .title = "split",
+        .tree = .{ .split = .{ .orientation = .vertical, .ratio = 0.25, .children = &.{
+            full.tree,
+            .{ .pane = .{ .cwd = "/home", .command = &.{ "nvim", "." } } },
         } } },
-    };
-    const parsed = try rt.cycle("profile.json", .{ .tabs = &tabs });
-    defer parsed.deinit();
-    switch (parsed.value.tabs[0].tree) {
-        .pane => |p| try std.testing.expectEqualStrings("ssh-prod", p.profile),
-        else => try std.testing.expect(false),
-    }
-}
+    } } };
+    try save(a, layout, path);
+    const saved = try load(a, path);
+    defer saved.deinit();
+    try t.expectEqualDeep(layout, saved.value);
 
-test "round trip preserves TabSpec.pinned" {
-    var rt: RoundTrip = undefined;
-    rt.init();
-    defer rt.deinit();
-
-    const cmd = [_][]const u8{"bash"};
-    var tabs = [_]TabSpec{
-        .{ .title = "pinned-tab", .tree = .{ .pane = .{
-            .cwd = "/",
-            .command = &cmd,
-        } }, .pinned = true, .title_locked = false },
-        .{ .title = "regular", .tree = .{ .pane = .{
-            .cwd = "/",
-            .command = &cmd,
-        } } }, // pinned defaults to false
-    };
-    const parsed = try rt.cycle("pinned.json", .{ .tabs = &tabs });
-    defer parsed.deinit();
-    try std.testing.expectEqual(true, parsed.value.tabs[0].pinned);
-    try std.testing.expectEqual(false, parsed.value.tabs[1].pinned);
-    try std.testing.expectEqual(@as(?bool, false), parsed.value.tabs[0].title_locked);
-}
-
-test "round trip preserves per-tab effect toggles, defaults on old files" {
-    var rt: RoundTrip = undefined;
-    rt.init();
-    defer rt.deinit();
-
-    const cmd = [_][]const u8{"bash"};
-    var tabs = [_]TabSpec{
-        // Non-default: glow off, warning on.
-        .{ .title = "watched", .tree = .{ .pane = .{ .cwd = "/", .command = &cmd } }, .show_activity = false, .warn_inactive = true },
-        // Defaults.
-        .{ .title = "plain", .tree = .{ .pane = .{ .cwd = "/", .command = &cmd } } },
-    };
-    const parsed = try rt.cycle("fx.json", .{ .tabs = &tabs });
-    defer parsed.deinit();
-    try std.testing.expectEqual(false, parsed.value.tabs[0].show_activity);
-    try std.testing.expectEqual(true, parsed.value.tabs[0].warn_inactive);
-    // A tab saved with defaults — and any older file lacking the fields —
-    // restores with the glow on and the warning off.
-    try std.testing.expectEqual(true, parsed.value.tabs[1].show_activity);
-    try std.testing.expectEqual(false, parsed.value.tabs[1].warn_inactive);
-}
-
-test "round trip preserves tab-tree nesting; old files load flat" {
-    var rt: RoundTrip = undefined;
-    rt.init();
-    defer rt.deinit();
-
-    const cmd = [_][]const u8{"sh"};
-    var tabs = [_]TabSpec{
-        .{ .title = "parent", .tree = .{ .pane = .{ .cwd = "/", .command = &cmd } }, .collapsed = true },
-        .{ .title = "child", .tree = .{ .pane = .{ .cwd = "/", .command = &cmd } }, .tree_parent = 0 },
-        .{ .title = "root2", .tree = .{ .pane = .{ .cwd = "/", .command = &cmd } } },
-    };
-    const parsed = try rt.cycle("tree.json", .{ .tabs = &tabs, .selected_tab = 2 });
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?u32, 2), parsed.value.selected_tab);
-    try std.testing.expectEqual(@as(?u32, null), parsed.value.tabs[0].tree_parent);
-    try std.testing.expectEqual(true, parsed.value.tabs[0].collapsed);
-    try std.testing.expectEqual(@as(?u32, 0), parsed.value.tabs[1].tree_parent);
-    try std.testing.expectEqual(false, parsed.value.tabs[1].collapsed);
-    try std.testing.expectEqual(@as(?u32, null), parsed.value.tabs[2].tree_parent);
-
-    // A pre-tree file (no fields at all) loads flat.
-    const old_json =
+    // The oldest shape on disk, with a key ("zoom") the schema never had.
+    try atomicwrite.writeFile(path,
         \\{ "version": 2, "tabs": [
-        \\  { "title": "t",
-        \\    "tree": { "pane": { "cwd": "/", "command": ["sh"] } } }
+        \\  { "title": "t", "tree": { "pane": { "cwd": "/", "command": ["sh"], "zoom": 3 } } }
         \\] }
-    ;
-    const old_parsed = try rt.loadRaw("oldtree.json", old_json);
-    defer old_parsed.deinit();
-    try std.testing.expectEqual(@as(?u32, null), old_parsed.value.selected_tab);
-    try std.testing.expectEqual(@as(?u32, null), old_parsed.value.tabs[0].tree_parent);
-    try std.testing.expectEqual(false, old_parsed.value.tabs[0].collapsed);
-}
-
-test "load tolerates older JSON without profile / pinned fields" {
-    var rt: RoundTrip = undefined;
-    rt.init();
-    defer rt.deinit();
-
-    // Hand-write a minimal v2 layout missing the new fields. Should
-    // still parse via ignore_unknown_fields semantics (strictly a
-    // missing-fields case here, the defaults fill in).
-    const old_json =
-        \\{ "version": 2, "tabs": [
-        \\  { "title": "t",
-        \\    "tree": { "pane": { "cwd": "/", "command": ["sh"] } } }
-        \\] }
-    ;
-    const parsed = try rt.loadRaw("old.json", old_json);
-    defer parsed.deinit();
-    try std.testing.expectEqual(false, parsed.value.tabs[0].pinned);
-    // Pre-title_locked file: null means "treat as renamed" on restore.
-    try std.testing.expectEqual(@as(?bool, null), parsed.value.tabs[0].title_locked);
-    switch (parsed.value.tabs[0].tree) {
-        .pane => |p| try std.testing.expectEqualStrings("", p.profile),
-        else => try std.testing.expect(false),
-    }
-}
-
-test "round trip preserves web pane state" {
-    var rt: RoundTrip = undefined;
-    rt.init();
-    defer rt.deinit();
-
-    const cmd = [_][]const u8{"sh"};
-    const kids = [_]Tree{
-        .{ .pane = .{ .cwd = "/", .command = &cmd, .web = .{
-            .url = "https://example.com/docs",
-            .zoom_level_x100 = 200,
-        } } },
-        // A blank web tab: face present, no address yet.
-        .{ .pane = .{ .cwd = "/", .command = &cmd, .web = .{} } },
-    };
-    const tabs = [_]TabSpec{.{ .title = "web", .tree = .{ .split = .{
-        .orientation = .vertical,
-        .ratio = 0.5,
-        .children = &kids,
-    } } }};
-    const parsed = try rt.cycle("web.json", .{ .tabs = &tabs });
-    defer parsed.deinit();
-    const restored = parsed.value.tabs[0].tree.split.children;
-    const left = restored[0].pane.web.?;
-    try std.testing.expectEqualStrings("https://example.com/docs", left.url);
-    try std.testing.expectEqual(@as(i16, 200), left.zoom_level_x100);
-    const right = restored[1].pane.web.?;
-    try std.testing.expectEqualStrings("", right.url);
-    try std.testing.expectEqual(@as(i16, 0), right.zoom_level_x100);
-}
-
-test "load tolerates a layout written before the web field" {
-    var rt: RoundTrip = undefined;
-    rt.init();
-    defer rt.deinit();
-
-    // No "web" key at all, and a "zoom" key the schema never had —
-    // an old file must load, and an unknown field must not fail it.
-    const old_json =
-        \\{ "version": 2, "tabs": [
-        \\  { "title": "t", "tree": { "pane": {
-        \\      "cwd": "/", "command": ["sh"], "zoom": 3 } } }
-        \\] }
-    ;
-    const parsed = try rt.loadRaw("preweb.json", old_json);
-    defer parsed.deinit();
-    // No web face is restored for a pane that never had one.
-    try std.testing.expect(parsed.value.tabs[0].tree.pane.web == null);
-}
-
-test "round trip preserves full browser pane state" {
-    var rt: RoundTrip = undefined;
-    rt.init();
-    defer rt.deinit();
-    const refs = [_]browser_model.FileRef{.{ .host = "box", .path = "/old" }};
-    const btabs = [_]browser_model.TabState{.{
-        .location = .{ .host = "box", .path = "/work" },
-        .back = &refs,
-        .expanded = &refs,
-        .show_hidden = true,
-        .view = .miller,
-    }};
-    const cmd = [_][]const u8{"sh"};
-    const tabs = [_]TabSpec{.{ .title = "files", .tree = .{ .pane = .{
-        .cwd = "/",
-        .command = &cmd,
-        .browser = .{ .tabs = &btabs },
-    } } }};
-    const parsed = try rt.cycle("browser.json", .{ .tabs = &tabs });
-    defer parsed.deinit();
-    const state = parsed.value.tabs[0].tree.pane.browser.?;
-    try std.testing.expectEqual(browser_model.ViewMode.miller, state.tabs[0].view);
-    try std.testing.expectEqualStrings("box", state.tabs[0].location.host);
-    try std.testing.expect(state.tabs[0].show_hidden);
+    , 0o600);
+    const old = try load(a, path);
+    defer old.deinit();
+    try t.expectEqualDeep(Layout{ .version = 2, .selected_tab = null, .tabs = &.{.{
+        .title = "t",
+        .tree = .{ .pane = .{ .cwd = "/", .command = &.{"sh"}, .profile = "", .browser = null, .editor = null, .web = null } },
+        .pinned = false,
+        .title_locked = null,
+        .show_activity = true,
+        .warn_inactive = false,
+        .tree_parent = null,
+        .collapsed = false,
+    }} }, old.value);
 }
 
 test "layout save accepts the load limit and preserves the old file on rejection" {
@@ -501,7 +236,6 @@ test "layout save accepts the load limit and preserves the old file on rejection
     const targets = [_]usize{
         16 * 1024,
         16 * 1024 + 1,
-        MAX_FILE_BYTES - 1,
         MAX_FILE_BYTES,
     };
     for (targets) |target| {

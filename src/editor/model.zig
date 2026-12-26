@@ -38,39 +38,11 @@ pub const PaneState = struct {
     active: u64 = 0,
 };
 
-test "editor PaneState round-trips through JSON" {
-    const a = std.testing.allocator;
-    const files = [_]FileState{
-        .{ .spec = "/tmp/a.txt", .cursor = 42, .top_line = 7, .project = "/tmp" },
-        .{ .spec = "box:/etc/hosts", .cursor = 0 },
-    };
-    const state = PaneState{ .files = &files, .active = 1 };
-    var aw: std.Io.Writer.Allocating = .init(a);
-    defer aw.deinit();
-    try std.json.Stringify.value(state, .{}, &aw.writer);
-    const parsed = try std.json.parseFromSlice(PaneState, a, aw.written(), .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
+test "editor PaneState keeps every field, and an older layout gets the defaults" {
+    const testjson = @import("../util/testjson.zig");
+    try testjson.expectKeepsAll(PaneState);
+    try testjson.expectReads(PaneState, "{\"files\":[{\"spec\":\"/x.txt\",\"cursor\":3}]}", .{
+        .files = &.{.{ .spec = "/x.txt", .cursor = 3, .top_line = 0, .project = "", .text = "", .used = 0 }},
+        .active = 0,
     });
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(u64, 1), parsed.value.active);
-    try std.testing.expectEqualStrings("/tmp/a.txt", parsed.value.files[0].spec);
-    try std.testing.expectEqual(@as(u64, 42), parsed.value.files[0].cursor);
-    try std.testing.expectEqual(@as(u64, 7), parsed.value.files[0].top_line);
-    try std.testing.expectEqualStrings("/tmp", parsed.value.files[0].project);
-    // Absent fields keep their defaults, so an OLD layout file restores.
-    try std.testing.expectEqual(@as(u64, 0), parsed.value.files[1].top_line);
-    try std.testing.expectEqualStrings("", parsed.value.files[1].project);
-}
-
-test "editor PaneState accepts a layout written before the session fields" {
-    const a = std.testing.allocator;
-    const old = "{\"files\":[{\"spec\":\"/x.txt\",\"cursor\":3}],\"active\":0}";
-    const parsed = try std.json.parseFromSlice(PaneState, a, old, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    });
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("/x.txt", parsed.value.files[0].spec);
-    try std.testing.expectEqual(@as(u64, 0), parsed.value.files[0].top_line);
 }

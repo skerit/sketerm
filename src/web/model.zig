@@ -66,148 +66,22 @@ pub const PaneState = struct {
     container: u32 = 0,
 };
 
-test "web PaneState round-trips through JSON" {
-    const a = std.testing.allocator;
-    const state = PaneState{ .url = "https://example.com/x", .zoom_level_x100 = 200 };
-    var aw: std.Io.Writer.Allocating = .init(a);
-    defer aw.deinit();
-    try std.json.Stringify.value(state, .{}, &aw.writer);
-    const parsed = try std.json.parseFromSlice(PaneState, a, aw.written(), .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    });
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("https://example.com/x", parsed.value.url);
-    try std.testing.expectEqual(@as(i16, 200), parsed.value.zoom_level_x100);
+test "web PaneState keeps every field through JSON" {
+    try @import("../util/testjson.zig").expectKeepsAll(PaneState);
 }
 
-test "web PaneState defaults fill in for a layout written without them" {
-    const a = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice(PaneState, a, "{}", .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
+test "an older layout restores its page: one url before there was a list, no scroll or container yet" {
+    const testjson = @import("../util/testjson.zig");
+    try testjson.expectReads(PaneState, "{\"url\":\"https://old.example/\",\"zoom_level_x100\":200}", .{
+        .url = "https://old.example/",
+        .zoom_level_x100 = 200,
+        .pages = &.{},
+        .active_page = 0,
+        .container = 0,
     });
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("", parsed.value.url);
-    try std.testing.expectEqual(@as(i16, 0), parsed.value.zoom_level_x100);
-    try std.testing.expectEqual(@as(usize, 0), parsed.value.pages.len);
-    try std.testing.expectEqual(@as(u32, 0), parsed.value.active_page);
-}
-
-test "web PaneState round-trips a nested page list" {
-    const a = std.testing.allocator;
-    const pages = [_]PageState{
-        .{ .url = "https://a.example/", .zoom_level_x100 = 0, .parent = -1 },
-        .{ .url = "https://b.example/", .zoom_level_x100 = 100, .parent = 0 },
-    };
-    const state = PaneState{
-        .url = "https://b.example/",
-        .zoom_level_x100 = 100,
-        .pages = &pages,
-        .active_page = 1,
-    };
-    var aw: std.Io.Writer.Allocating = .init(a);
-    defer aw.deinit();
-    try std.json.Stringify.value(state, .{}, &aw.writer);
-    const parsed = try std.json.parseFromSlice(PaneState, a, aw.written(), .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
+    // Container 0 is the shared default jar: never a stale id that might
+    // now name somebody else's identity.
+    try testjson.expectReads(PaneState, "{\"pages\":[{\"url\":\"https://a.example/\"}]}", .{
+        .pages = &.{.{ .url = "https://a.example/", .zoom_level_x100 = 0, .parent = -1, .scroll_x = 0, .scroll_y = 0, .container = 0 }},
     });
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 2), parsed.value.pages.len);
-    try std.testing.expectEqualStrings("https://a.example/", parsed.value.pages[0].url);
-    try std.testing.expectEqual(@as(i32, -1), parsed.value.pages[0].parent);
-    try std.testing.expectEqual(@as(i32, 0), parsed.value.pages[1].parent);
-    try std.testing.expectEqual(@as(u32, 1), parsed.value.active_page);
-}
-
-test "web PageState carries a scroll offset and defaults to the top" {
-    const a = std.testing.allocator;
-    const pages = [_]PageState{.{ .url = "https://a/", .scroll_x = 4, .scroll_y = 900 }};
-    const state = PaneState{ .url = "https://a/", .pages = &pages };
-    var aw: std.Io.Writer.Allocating = .init(a);
-    defer aw.deinit();
-    try std.json.Stringify.value(state, .{}, &aw.writer);
-    const parsed = try std.json.parseFromSlice(PaneState, a, aw.written(), .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    });
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(i32, 4), parsed.value.pages[0].scroll_x);
-    try std.testing.expectEqual(@as(i32, 900), parsed.value.pages[0].scroll_y);
-
-    // A page list written before scroll existed restores at the top.
-    const old_form = try std.json.parseFromSlice(
-        PaneState,
-        a,
-        "{\"pages\":[{\"url\":\"https://a/\"}]}",
-        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
-    );
-    defer old_form.deinit();
-    try std.testing.expectEqual(@as(i32, 0), old_form.value.pages[0].scroll_y);
-}
-
-// A layout written before pages existed must still restore its one
-// page — the fallback the GUI's restore path relies on.
-test "web PaneState from an older layout keeps its single url" {
-    const a = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice(
-        PaneState,
-        a,
-        "{\"url\":\"https://old.example/\",\"zoom_level_x100\":200}",
-        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
-    );
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 0), parsed.value.pages.len);
-    try std.testing.expectEqualStrings("https://old.example/", parsed.value.url);
-    try std.testing.expectEqual(@as(i16, 200), parsed.value.zoom_level_x100);
-}
-
-test "a page's container survives a layout round trip" {
-    const t = std.testing;
-    const pages = [_]PageState{
-        .{ .url = "https://work.example/", .parent = -1, .container = 7 },
-        .{ .url = "https://shop.example/", .parent = 0, .container = 12 },
-    };
-    const state: PaneState = .{
-        .url = "https://shop.example/",
-        .pages = &pages,
-        .active_page = 1,
-        .container = 12,
-    };
-    var aw: std.Io.Writer.Allocating = .init(t.allocator);
-    defer aw.deinit();
-    try std.json.Stringify.value(state, .{}, &aw.writer);
-
-    const parsed = try std.json.parseFromSlice(PaneState, t.allocator, aw.writer.buffered(), .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    });
-    defer parsed.deinit();
-    // A restored tree may MIX identities: the child must keep its own
-    // container rather than inherit the parent's.
-    try t.expectEqual(@as(u32, 7), parsed.value.pages[0].container);
-    try t.expectEqual(@as(u32, 12), parsed.value.pages[1].container);
-    try t.expectEqual(@as(i32, 0), parsed.value.pages[1].parent);
-    // The pane-level copy tracks the active page, so a build that only
-    // understands one page still restores into the right identity.
-    try t.expectEqual(@as(u32, 12), parsed.value.container);
-}
-
-test "a layout written before containers restores in the default jar" {
-    const t = std.testing;
-    const old =
-        \\{"url":"https://a.example/","zoom_level_x100":0,
-        \\ "pages":[{"url":"https://a.example/","zoom_level_x100":0,"parent":-1}],
-        \\ "active_page":0}
-    ;
-    const parsed = try std.json.parseFromSlice(PaneState, t.allocator, old, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    });
-    defer parsed.deinit();
-    // 0 is the shared default context — the safe direction. Never a
-    // stale id that might now name somebody else's identity.
-    try t.expectEqual(@as(u32, 0), parsed.value.container);
-    try t.expectEqual(@as(u32, 0), parsed.value.pages[0].container);
 }
