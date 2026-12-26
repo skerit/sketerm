@@ -74,6 +74,8 @@ pub const PaneSpec = struct {
     zoomed: bool = false,
     /// The one of its tab that had the keys last.
     focused: bool = false,
+    /// The daemon records the session, and tells nobody who attaches.
+    recording: bool = false,
 };
 
 /// Whether the panes' own sessions are over when this is read, as after a

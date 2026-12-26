@@ -734,6 +734,37 @@ which gets a fresh shell. The lists and managers opened from a window hold
 a pointer to it and close with it (`Window.closeTools`); a web popup is a
 window of its own and stays.
 
+### Restarting the program
+
+"Restart Sketerm" (`src/ui/restart.zig`) ends the program and starts the
+one that is installed now, so that an update costs no shell. It restarts
+the program it is used in: the terminal, the files, the web, the editor
+and the viewer are separate ones.
+
+1. The installed file is asked for its `--version`. When it is missing or
+   does not answer, nothing closes and a dialog says so.
+2. What would be lost is counted: incognito tabs, downloads of the
+   browser, files on their way from or to a terminal, running recordings
+   of windows, unsaved text that cannot be kept. Only then is there a
+   question. Copies of the file manager and the recording of a session are
+   the daemon's work and go on; pages load again.
+3. The windows are written to `$XDG_STATE_HOME/sketerm/restart-<app id>.json`
+   and every pane lets go of its session (`Remote.ephemeral = false`): the
+   teardown detaches instead of ending the shells.
+4. The program closes as at a logout, and the last thing `main` does is
+   `execv` the installed file **in the same process**. The old program is
+   gone by then, so there is no name on the session bus to wait for, and
+   the pid in `$SKETERM_SOCKET` stays right for the shells. The names of
+   new sessions have that pid in them too, which is why the count goes on
+   (`SKETERM_RESTART_SEQ`).
+5. The new program opens the file and removes it, attaches to the sessions
+   and owns them again. A daemon of an older build is handed over as at any
+   start (`daemonnotice.atStart`).
+
+When the new program does not come up, the file is still there and the
+sessions still run: the next start of that program brings all of it back,
+and Computers and Sessions lists the shells meanwhile.
+
 ## Crash posture
 
 - Fatal signals are recorded and re-raised, so core dumps still happen.
@@ -763,6 +794,7 @@ window of its own and stays.
 | Master has `FD_CLOEXEC` and `O_NONBLOCK` | `Pty.spawn`, plus a second `O_NONBLOCK` in `daemon_sessions.zig` |
 | `waitpid(-1)` is never reachable from a session | `child_pid <= 0` bail in `Pty.reap` and `Pty.closeAndReap` |
 | A closed GUI-owned tab kills its session; a crashed GUI does not | `closePanelOrigin` calls `retireAttachmentForTeardown` (kill on `ephemeral`, detach otherwise) |
+| A restart of the GUI ends no session | `restart.go` clears `ephemeral` on every pane before anything closes; smoke-e2e's RESTART compares the shells' pids |
 | No socket read ever blocks the main loop | `g_unix_fd_add` + `O_NONBLOCK` on the daemon conn and the web helper conn |
 | Every face is severed while its widgets are alive | `Pane.severFaces` from all five teardown paths |
 | Pane/Terminal are freed after the widget destroy chain | `schedulePaneTeardown` -> `g_idle_add` |

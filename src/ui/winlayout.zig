@@ -188,6 +188,9 @@ pub fn newTabFromSpec(self: *Window, spec: @import("../layout.zig").TabSpec, at_
     const page = self.appendOrInsertTab(wrapper, model_root, at_end);
     c.adw_tab_page_set_title(page, title_z.ptr);
     c.adw_tab_page_set_tooltip(page, title_z.ptr);
+    if (model_root == .leaf) if (muxtabs.muxRestoreJobFor(self, model_root.leaf.id)) |job| {
+        job.title = job.arena.allocator().dupeSentinel(u8, spec.title, 0) catch "";
+    };
     // Re-arm the user-rename lock so OSC titles can't stomp a
     // deliberately named tab.
     if (restoresTitleLocked(spec.title_locked)) {
@@ -822,6 +825,7 @@ pub fn paneSpec(self: *Window, arena: std.mem.Allocator, p: *Pane, kept: layout_
                 .pane_id = if (kept == .running) p.id else 0,
                 .zoomed = kept == .running and self.zoom.pane == p,
                 .focused = kept == .running and isTabFocus(self, p),
+                .recording = kept == .running and p.terminal.recording,
             };
         }
     }

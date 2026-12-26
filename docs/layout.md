@@ -208,6 +208,14 @@ Crash (uncaught signal) does not save. `--no-save` disables the
 auto-save entirely, and it is skipped for `files` and `web` mode
 windows.
 
+A fourth file lives for a moment only: "Restart Sketerm" writes
+`restart-<app id>.json`, and the next start of that program opens and
+removes it (`docs/lifecycle.md`). It has the form of `last.json`, and its
+panes also say `owned` (`mux_session` is the pane's own shell and still
+runs), `pane_id`, `zoomed`, `focused` and `recording`; `apps` names the
+sessions of application windows without a pane. The editor and the viewer
+have no panes and write `{"windows": [...]}` instead.
+
 ## Load triggers
 
 | Trigger                    | Behavior                                                        |

@@ -603,6 +603,7 @@ pub fn restoreMuxPane(self: *Window, spec: layout_mod.PaneSpec) !*Pane {
         pane.terminal.markLocalEcho();
         setSavedArgv(self, pane, spec.command);
     };
+    pane.terminal.recording = spec.recording;
     const profile = self.findProfile(spec.profile);
     pane.active_profile = if (profile) |p| p.name else null;
     self.applyPaneConfig(pane, .{ .profile = profile, .font_size_override = spec.font_size });
@@ -636,9 +637,12 @@ pub const MuxRestoreJob = struct {
     conn: ?mux_client.Conn = null,
     snap: ?mux_client.Conn.OwnedFrame = null,
     identity: mux_client.AttachIdentity = .{},
-    /// `PaneSpec.pane_id` and `.zoomed`.
+    /// `PaneSpec.pane_id`, `.zoomed` and `.recording`.
     saved_id: u32,
     zoomed: bool,
+    recording: bool,
+    /// The tab's, when it has no other pane: the stand-in's shell names itself there meanwhile.
+    title: [:0]const u8 = "",
     err_name: []const u8 = "unknown",
     /// Main-thread only: window torn down; idle must not touch it.
     canceled: bool = false,
@@ -656,7 +660,7 @@ pub const MuxRestoreJob = struct {
         options.tor_socks_endpoint = try a.dupe(u8, options.tor_socks_endpoint);
         const host = try a.dupe(u8, spec.mux_host);
         const session = try FreshShell.of(self, spec.profile, spec.mux_session, spec.cwd).clone(a);
-        job.* = .{ .arena = arena, .window = self, .pane_id = pane.id, .host = host, .options = options, .session = session, .saved_id = spec.pane_id, .zoomed = spec.zoomed };
+        job.* = .{ .arena = arena, .window = self, .pane_id = pane.id, .host = host, .options = options, .session = session, .saved_id = spec.pane_id, .zoomed = spec.zoomed, .recording = spec.recording };
         return job;
     }
 
@@ -810,12 +814,17 @@ pub fn onMuxRestoreDone(user: ?*anyopaque) callconv(.c) c_int {
     const kept_before = journal.keep_unsaved;
     journal.keep_unsaved = texts_kept;
     defer journal.keep_unsaved = kept_before;
-    _ = win.swapPaneInPlace(old, pane) catch {
+    const page = win.swapPaneInPlace(old, pane) catch {
         // No tab slot to land in (mid-teardown) — drop the new pane.
         win.unlistPane(pane);
         return 0;
     };
     if (worn) |spec| @import("winlayout.zig").restoreFaces(win, pane, spec);
+    if (job.title.len > 0 and c.g_object_get_data(@ptrCast(@alignCast(page)), "sketerm-title-locked") == null) {
+        c.adw_tab_page_set_title(page, job.title.ptr);
+        c.adw_tab_page_set_tooltip(page, job.title.ptr);
+    }
+    pane.terminal.recording = job.recording;
     if (job.zoomed) win.zoomPane(pane);
     if (used_ssh_fallback) {
         var msg: [256]u8 = undefined;

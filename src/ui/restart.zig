@@ -151,7 +151,7 @@ fn front() ?*c.GtkWidget {
 /// What a restart ends for good. All else is on disk or belongs to the daemon: copies of the file manager go on
 /// there, and its transfers from one computer to another go on when the program is back.
 const Lost = struct {
-    private_pages: usize = 0,
+    incognito: usize = 0,
     downloads: usize = 0,
     transfers: usize = 0,
     recordings: usize = 0,
@@ -160,10 +160,10 @@ const Lost = struct {
     /// Null when nothing is lost.
     fn write(self: Lost, buf: [:0]u8) ?[:0]const u8 {
         var w = std.Io.Writer.fixed(buf);
-        w.writeAll("Windows, tabs and running shells come back. This does not:\n") catch return null;
+        w.writeAll("Everything comes back, except:\n") catch return null;
         const before = w.end;
         for ([_]struct { usize, []const u8, []const u8 }{
-            .{ self.private_pages, "private web page", "private web pages" },
+            .{ self.incognito, "incognito tab", "incognito tabs" },
             .{ self.downloads, "download of the browser that is not finished", "downloads of the browser that are not finished" },
             .{ self.transfers, "file on its way from or to a terminal", "files on their way from or to a terminal" },
             .{ self.recordings, "running recording of a window", "running recordings of windows" },
@@ -194,7 +194,7 @@ fn tally() Lost {
             if (EditorView.fromPane(pane)) |view| lost.texts += if (view.crash_recovery) editorsession.storeAll(view) else view.dirtyCount();
             const group = WebGroup.fromPane(pane) orelse continue;
             for (group.pages.items) |page| {
-                if (page.face.isPrivate()) lost.private_pages += 1;
+                if (page.face.isPrivate() and !page.face.borrowed()) lost.incognito += 1;
                 for (page.face.downloads.items) |d| lost.downloads += @intFromBool(d.state == .downloading or d.state == .uploading);
             }
         }
@@ -386,6 +386,6 @@ const testing = std.testing;
 test "a restart asks about what it ends, and about nothing else" {
     var buf: [900:0]u8 = undefined;
     try testing.expect((Lost{}).write(&buf) == null);
-    const said = (Lost{ .private_pages = 1, .transfers = 2 }).write(&buf).?;
-    try testing.expect(std.mem.endsWith(u8, said, "\n1 private web page\n2 files on their way from or to a terminal"));
+    const said = (Lost{ .incognito = 1, .transfers = 2 }).write(&buf).?;
+    try testing.expect(std.mem.endsWith(u8, said, "\n1 incognito tab\n2 files on their way from or to a terminal"));
 }

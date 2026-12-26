@@ -700,7 +700,8 @@ unparseable accelerators warn on load and are skipped; an accelerator
 that shadows another binding warns too.
 
 On a web page the keys every browser has work as well (Ctrl+L, Ctrl+R,
-Alt+Left, Ctrl+T, ...; Keyboard Shortcuts in the main menu lists them). A
+Alt+Left, Ctrl+T, ...; Keyboard Shortcuts, under Help in the main menu,
+lists them). A
 key set here wins from them. One default does not: Ctrl+Shift+R, which
 splits a terminal, reloads a page without its cache.
 
@@ -719,7 +720,7 @@ cross_search attach_all save_layout save_layout_as save_default_layout
 load_layout prompt_prev prompt_next pane_next pane_prev prefs_open
 welcome_open broadcast_cycle restore_closed_tab toggle_pin_tab
 toggle_tab_bar toggle_tab_sidebar tab_collapse tab_expand tab_tree_next
-tab_tree_prev reload_config launch_app app_windows
+tab_tree_prev reload_config restart launch_app app_windows
 goto_tab_1 goto_tab_2 goto_tab_3 goto_tab_4 goto_tab_5
 goto_tab_6 goto_tab_7 goto_tab_8 goto_tab_9
 duplicate_tab detach_tab configure_shader shader_preset_pick
