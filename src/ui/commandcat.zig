@@ -267,7 +267,7 @@ pub const curated = [_]Row{
     .{ .group = .tabs, .icon = "sidebar-show-symbolic", .title = "Toggle Tab Tree Sidebar", .desc = "Show or hide the tabs as a tree at the side.", .action = .toggle_tab_sidebar, .in = not_files_app },
     .{ .group = .tabs, .icon = "pan-end-symbolic", .title = "Collapse Tab Subtree", .desc = "Fold the tabs that were opened from this one.", .action = .tab_collapse, .in = not_files_app },
     .{ .group = .tabs, .icon = "pan-down-symbolic", .title = "Expand Tab Subtree", .desc = "Unfold the tabs that were opened from this one.", .action = .tab_expand, .in = not_files_app },
-    .{ .group = .tabs, .icon = "view-grid-symbolic", .title = "Toggle Tab Bar", .desc = "Show or hide the row of tabs.", .action = .toggle_tab_bar, .in = terminal_app },
+    .{ .group = .tabs, .icon = "view-grid-symbolic", .title = "Toggle Tab Bar", .desc = "Show or hide the row of tabs.", .action = .toggle_tab_bar, .in = not_files_app },
 
     // Panes
     .{ .group = .panes, .icon = "sketerm-split-left-right-symbolic", .title = "Split Left / Right", .desc = "Put a terminal beside this pane.", .action = .split_h, .on = not_files, .in = terminal_app },

@@ -185,6 +185,7 @@ fn applyTabSidebarVisible(self: *Window, show: bool) void {
         sb.rebuild();
     }
     refreshWebGroupChrome(self);
+    self.refreshTabRow();
     @import("prefs.zig").noteTabSidebarVisibility(@ptrCast(self), show);
 }
 

@@ -195,17 +195,37 @@ pub const Rig = struct {
     fn menuButton(self: *Rig) ?[2]f64 {
         const win = self.app.winById(self.win) orelse return null;
         const w: usize = @intCast(@max(win.w, 0));
-        const h: usize = @intCast(@max(win.h, 0));
         const shadow: usize = @intCast(@max(@divTrunc(win.w - win.geo_w, 2), 0));
+        const y = self.pageTop() orelse return null;
+        if (y < 20 or w < shadow + 22) return null;
+        return .{ @floatFromInt(w - shadow - 22), @floatFromInt(y - 20) };
+    }
+
+    /// The first line of the window that is the page's green.
+    fn pageTop(self: *Rig) ?usize {
+        const win = self.app.winById(self.win) orelse return null;
+        const w: usize = @intCast(@max(win.w, 0));
+        const h: usize = @intCast(@max(win.h, 0));
         for (0..h) |y| {
             const at = (y * w + w / 2) * 4;
             if (at + 4 > win.pixels.items.len) return null;
             const px = win.pixels.items[at..][0..3];
-            if (px[1] <= px[0] +| 70 or px[1] <= px[2] +| 70) continue;
-            if (y < 20 or w < shadow + 22) return null;
-            return .{ @floatFromInt(w - shadow - 22), @floatFromInt(y - 20) };
+            if (px[1] > px[0] +| 70 and px[1] > px[2] +| 70) return y;
         }
         return null;
+    }
+
+    /// Wait until the page begins where it does with the window's row of
+    /// tabs above it, or without; `bare` is where it does without.
+    fn rowShown(self: *Rig, bare: usize, want: bool) bool {
+        const deadline = clock.nowMs() + WAIT_MS;
+        while (clock.nowMs() < deadline) : (self.pump(150)) {
+            const top = self.pageTop() orelse continue;
+            if (if (want) top > bare + 15 else top == bare) return true;
+        }
+        std.debug.print("smoke-e2e web keys: the page begins at {?d}, and at {d} without a row of tabs\n", .{ self.pageTop(), bare });
+        rigwin.savePng(self.app, self.win, FAIL_SHOT);
+        return false;
     }
 
     /// Click the "+" under the last row of the tree sidebar, and wait for
@@ -220,6 +240,11 @@ pub const Rig = struct {
             self.pump(400);
         }
         return self.wait(n, "", 0);
+    }
+
+    fn action(self: *Rig, comptime name: []const u8) void {
+        _ = ctlsock.roundtrip(self.arena.allocator(), self.app, self.sock, "{\"cmd\":\"action\",\"data\":\"" ++ name ++ "\"}\n");
+        self.pump(150);
     }
 
     /// Middle-click the link of the page at `path`, and wait for it to
@@ -391,11 +416,19 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
 
 /// The tree sidebar of a `sketerm web` window that shows /one: a tab the
 /// user opens is a root whatever is in front, and is as private as that;
-/// one a page opens is its child.
+/// one a page opens is its child. The window's own row of tabs is there
+/// from the second window tab on, or when it is asked for.
 pub fn treeWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock: [:0]const u8, port: u16, sidebar_key: []const u8) ?[]const u8 {
     var rig: Rig = .{ .arena = .init(allocator), .app = app, .sock = sock, .win = win };
     defer rig.arena.deinit();
     const one = rig.wait(1, "/one", 1) orelse return "the page of the browser window never had the keyboard";
+    rig.pump(500);
+    const bare = rig.pageTop() orelse return "the browser window never painted its page";
+    rig.action("toggle_tab_bar");
+    if (!rig.rowShown(bare, true)) return "toggle_tab_bar did not show the row of the only tab: is it there already?";
+    rig.action("toggle_tab_bar");
+    if (!rig.rowShown(bare, false)) return "a second toggle_tab_bar did not hide the row again";
+
     rig.press(sidebar_key);
     rig.pump(500);
     const link = rig.openBehind(2, "/one") orelse return "a middle click on a link did not open it behind the page";
@@ -410,10 +443,12 @@ pub fn treeWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, so
     _ = rig.after("ctrl+w", 2, "/link") orelse return "Ctrl+W on the page of Ctrl+T did not go back to the link's";
     const target = rig.openInFront(3) orelse return "a link for a new tab did not open one in front";
     if (target.parent != link.view) return "the page a nested page opened is not its child";
+    if (!rig.rowShown(bare, false)) return "the row of tabs is there with one window tab";
 
     const private = rig.after("ctrl+shift+n", 4, "") orelse return "Ctrl+Shift+N opened no incognito tab";
     if (private.pane == one.pane) return "the incognito tab is a page of the ordinary browser";
     _ = rig.go(4, port, "/secret") orelse return "the incognito tab did not load its page";
+    if (!rig.rowShown(bare, true)) return "the second window tab did not bring the row of tabs";
     _ = rig.openBehind(5, "/secret") orelse return "a middle click in the incognito tab did not open the link";
     _ = rig.after("ctrl+Tab", 5, "/link") orelse return "Ctrl+Tab did not go to the incognito link's page";
     const secret = rig.plus(6) orelse return "the sidebar's + opened no page in the incognito tab";
@@ -423,6 +458,7 @@ pub fn treeWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, so
         rig.press("ctrl+w");
         if (!rig.count(left)) return "Ctrl+W did not close the incognito tab's pages one by one";
     }
+    if (!rig.rowShown(bare, false)) return "the row of tabs stayed when one window tab was left";
     _ = rig.wait(3, "/blank", 0) orelse return "the ordinary browser's page did not come back with the keyboard";
     const plain = rig.plus(4) orelse return "the sidebar's + opened no page after the incognito tab went";
     if (plain.private or plain.parent != null) return "the page after the incognito tab is private or a child";

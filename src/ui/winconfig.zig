@@ -847,6 +847,7 @@ pub fn applyConfigChangeOpts(self: *Window, new_cfg: *const Config, opts: ApplyO
     // Compute diffs we need to react to BEFORE swapping config.
     const old_blink_ms = self.config.cursor_blink_ms;
     const old_tab_pos = self.config.tab_position;
+    const old_tab_row = self.config.show_tab_bar;
     // Replace config wholesale via a deep copy into a fresh
     // window-owned arena, then free the previous one. Never adopt
     // `new_cfg.arena` or alias its strings: the prefs dialog's
@@ -1047,6 +1048,7 @@ pub fn applyConfigChangeOpts(self: *Window, new_cfg: *const Config, opts: ApplyO
     self.setAlwaysOnTop(self.config.always_on_top);
     self.refreshOpaqueRegion();
     self.refreshBindings();
+    if (self.config.show_tab_bar != old_tab_row) self.tab_row_set = null;
     self.refreshTabRow();
     // The web store's daemon can move at reload; the client drops any
     // open connection when it does (src/ui/webstore.zig).

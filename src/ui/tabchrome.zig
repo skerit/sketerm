@@ -232,11 +232,11 @@ pub fn colorDisc(rgb: [3]u8) ?*c.GdkTexture {
 /// save and `cli list` can read it back. Marker bit 1<<24
 /// distinguishes "black" from "unset".
 pub fn setTabColor(self: *Window, page: *c.AdwTabPage, rgb: ?[3]u8) void {
-    _ = self;
     const packed_val: usize = if (rgb) |col| (1 << 24) |
         (@as(usize, col[0]) << 16) | (@as(usize, col[1]) << 8) | col[2] else 0;
     c.g_object_set_data(@ptrCast(@alignCast(page)), "sketerm-tab-color", @ptrFromInt(packed_val));
     showTabIcon(page);
+    self.refreshTabRow();
 }
 
 /// The icon of what the tab's pane shows, a page's site; null for none.

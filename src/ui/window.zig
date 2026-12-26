@@ -325,6 +325,9 @@ pub const Window = struct {
     /// can measure its chrome and drop the new-tab affordance.
     header_bar: *c.GtkWidget,
     new_tab_btn: *c.GtkWidget,
+    /// What `toggle_tab_bar` made of the tab row, while that is not what
+    /// `refreshTabRow` would do by itself.
+    tab_row_set: ?bool = null,
     /// The tab overview's button; see `refreshTabRow`.
     tab_btn: *c.GtkWidget,
     toolbar_view: *c.GtkWidget,
@@ -799,7 +802,7 @@ pub const Window = struct {
         }
 
         self.refreshTabRow();
-        if (files_identity) _ = c.g_signal_connect_data(tab_view_w, "notify::n-pages", @ptrCast(&onPageCount), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        if (files_identity or web_identity) _ = c.g_signal_connect_data(tab_view_w, "notify::n-pages", @ptrCast(&onPageCount), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
 
         // Which daemon holds history/bookmarks (empty = resolve at
         // connect time). Set before any face can issue a store request.
@@ -2437,14 +2440,28 @@ pub const Window = struct {
     }
 
     /// Show the window's tab row and its overview button: as
-    /// `show_tab_bar` says and, in the file manager, from the second
-    /// tab on. A tab is a folder there and the browser has its own row
-    /// for those; a window tab is a terminal opened beside them.
+    /// `show_tab_bar` says and, in the file manager and the browser, from
+    /// the second tab on. There the folders and the pages have a row or a
+    /// tree of their own, and a lone window tab holds all of them.
     pub fn refreshTabRow(self: *Window) void {
-        const needed = !self.popup_window and
-            (!files_identity or c.adw_tab_view_get_n_pages(self.tab_view) > 1);
-        c.gtk_widget_set_visible(self.tab_bar, @intFromBool(needed and self.config.show_tab_bar));
-        c.gtk_widget_set_visible(self.tab_btn, @intFromBool(needed));
+        c.gtk_widget_set_visible(self.tab_bar, @intFromBool(self.tab_row_set orelse self.tabRowByItself()));
+        c.gtk_widget_set_visible(self.tab_btn, @intFromBool(self.severalTabs()));
+        if (self.assistants) |watcher| watcher.placeChip();
+    }
+
+    fn severalTabs(self: *Window) bool {
+        if (self.popup_window) return false;
+        return !(files_identity or web_identity) or c.adw_tab_view_get_n_pages(self.tab_view) > 1;
+    }
+
+    fn tabRowByItself(self: *Window) bool {
+        if (self.popup_window or !self.config.show_tab_bar) return false;
+        if (self.severalTabs()) return true;
+        // Only the colour of a tab says that it is private, or of another
+        // identity. The tree sidebar has it too.
+        if (!web_identity or self.browserPagesInSidebar()) return false;
+        const only = c.adw_tab_view_get_selected_page(self.tab_view) orelse return false;
+        return tabchrome_mod.tabColorOf(only) != null;
     }
 
     fn onPageCount(_: *c.GObject, _: *c.GParamSpec, user: ?*anyopaque) callconv(.c) void {
@@ -3528,10 +3545,12 @@ pub const Window = struct {
 
     /// Show / hide the tab bar. Bound via keybind.toggle_tab_bar
     /// (no default — common terminator-style binding is Ctrl+Shift+B
-    /// but we leave it user-configurable).
+    /// but we leave it user-configurable). This window keeps it so while
+    /// tabs come and go, until it is toggled back or `show_tab_bar` changes.
     pub fn toggleTabBarVisibility(self: *Window) void {
-        const visible = c.gtk_widget_get_visible(self.tab_bar) != 0;
-        c.gtk_widget_set_visible(self.tab_bar, if (visible) 0 else 1);
+        const show = c.gtk_widget_get_visible(self.tab_bar) == 0;
+        self.tab_row_set = if (show == self.tabRowByItself()) null else show;
+        self.refreshTabRow();
     }
 
     /// Jump to a specific tab by 0-based index. No-op if the index

@@ -27,11 +27,12 @@
 //! empty session name, watched through the helper's direct socket.
 //!
 //! The result feeds four surfaces: the chip at the end of the tab bar
-//! with its popover, the per-pane "AI attached" chip's click, the
-//! assistants part of "Computers and Sessions" (`embed`), and the agent
-//! glance: each pane whose session an assistant runs in gets its
-//! agents' tally (titlebar chip + popover, `agentbadge.zig`), each tab
-//! the sum over its panes (`refreshGlances`, `ipc/agentglance.zig`).
+//! (in the header of a window without one) with its popover, the
+//! per-pane "AI attached" chip's click, the assistants part of
+//! "Computers and Sessions" (`embed`), and the agent glance: each
+//! pane whose session an assistant runs in gets its agents' tally
+//! (titlebar chip + popover, `agentbadge.zig`), each tab the sum over
+//! its panes (`refreshGlances`, `ipc/agentglance.zig`).
 //!
 //! Disappearance is normal, not an error: an isolated instance's
 //! daemon retires after 120 s idle and a web session has a 60 s
@@ -867,6 +868,8 @@ pub const Watcher = struct {
     pending_ops: usize = 0,
     dead: bool = false,
     chip: *c.GtkWidget,
+    /// See `placeChip`.
+    in_header: bool = false,
     chip_label: *c.GtkWidget,
     popover: *c.GtkWidget,
     /// The assistant (by `Assistant.host`) a pane chip asked for;
@@ -937,10 +940,29 @@ pub const Watcher = struct {
         // after the tab bar has disposed the chip, and the disconnect
         // there must target a live GObject, never a finalized one.
         _ = c.g_object_ref(@ptrCast(chip));
+        self.placeChip();
         self.arm();
         self.tick_id = c.g_timeout_add(tickMs(), @ptrCast(&onTick), @ptrCast(self));
         self.rescan();
         return self;
+    }
+
+    /// The chip stands at the end of the tab row, and in the header while
+    /// the window shows no row. A popup window has neither.
+    pub fn placeChip(self: *Watcher) void {
+        if (self.widgets_dead) return;
+        const header = c.gtk_widget_get_visible(self.win.tab_bar) == 0 and !self.win.popup_window;
+        if (header == self.in_header) return;
+        self.in_header = header;
+        c.gtk_popover_popdown(@ptrCast(self.popover));
+        // `chip` stays alive between the two: the watcher has a reference.
+        if (header) {
+            self.win.tabbar.removeEnd(self.chip);
+            c.adw_header_bar_pack_end(@ptrCast(self.win.header_bar), self.chip);
+        } else {
+            c.adw_header_bar_remove(@ptrCast(self.win.header_bar), self.chip);
+            self.win.tabbar.appendEnd(self.chip);
+        }
     }
 
     /// Stop every source that walks the window's widgets: called from

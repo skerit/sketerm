@@ -911,6 +911,10 @@ pub const TabBar = struct {
         c.gtk_box_append(@ptrCast(self.strip), widget);
     }
 
+    pub fn removeEnd(self: *TabBar, widget: *c.GtkWidget) void {
+        c.gtk_box_remove(@ptrCast(self.strip), widget);
+    }
+
     pub fn sever(self: *TabBar) void {
         if (self.callbacks_severed) return;
         self.callbacks_severed = true;

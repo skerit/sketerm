@@ -739,7 +739,7 @@ const PARTS = [_]Part{
             stage(webViaRouteStage, .{ .app, .sock, .rt }, "via: route: the tab's instance ran behind the loopback SOCKS5 bridge and its page arrived through the fake-SSH host"),
             stage(webRemotePrintStage, .{ .app, .sock, .rt }, "remote print: Print to PDF on an on: tab staged the PDF on the remote host and delivered it to the local path picked"),
             remote_web_upload,
-            stage(webTreeStage, .{ .app, .rt, .sock, .wl }, "web tree: the sidebar's + and Ctrl+T opened roots beside a nested page, private ones in the private tab, and a link's page stayed a child"),
+            stage(webTreeStage, .{ .app, .rt, .sock, .wl }, "web tree: the sidebar's + and Ctrl+T opened roots beside a nested page, private ones in the private tab, a link's page stayed a child, and the window's row of tabs came with the second one and went with it"),
             // A separate Files process must be able to use the remote
             // profile after the terminal's last on:localhost page closed.
             stage(filesHtmlOpenCheck, .{ .app, .rt, .sock, .wl, true }, null),
@@ -9411,7 +9411,8 @@ fn webSessionStage(
     return webkeys_stage.sessionReturned(allocator, app, gui.sock);
 }
 
-/// The tree sidebar of a browser window (`smoke/webkeys.zig`).
+/// The tree sidebar and the row of tabs of a browser window
+/// (`smoke/webkeys.zig`).
 fn webTreeStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, sock_path: [:0]const u8, wl: [*:0]const u8) ?[]const u8 {
     var doc = HttpDoc{ .body = webkeys_stage.PAGE };
     if (!doc.start()) return "the web-tree document server did not start";
