@@ -42,6 +42,7 @@ const webkeys_stage = @import("smoke/webkeys.zig");
 const weblogin_stage = @import("smoke/weblogin.zig");
 const extrows_stage = @import("smoke/extrows.zig");
 const windows_stage = @import("smoke/windows.zig");
+const filewindows_stage = @import("smoke/filewindows.zig");
 const rigwin = @import("smoke/rigwin.zig");
 const filespane = @import("smoke/filespane.zig");
 const FilesPane = filespane.FilesPane;
@@ -803,6 +804,9 @@ const PARTS = [_]Part{
     } },
     .{ .name = "FILES_FEATURES", .own_windows = true, .stages = &.{
         stage(filesFeaturesStage, .{ .app, .rt, .wl }, "files features: batch rename (preview, count, one undo), a conditioned user action and Open in Terminal all held"),
+    } },
+    .{ .name = "FILES_WINDOWS", .own_windows = true, .stages = &.{
+        stage(filesWindowsStage, .{ .app, .rt, .wl }, "files windows: a terminal's folder joined the open window or got its own, a folder tab went from window to window and out of them with its history and selection, a window without a folder closed, and a restart kept it all"),
     } },
     .{ .name = "WEB_SESSION", .needs_web = true, .stages = &.{
         stage(webSessionStage, .{ .app, .rt, .sock, .wl }, "web session: two browser windows closed one after the other came back with their tabs, without the private one, and a tab loaded when it was looked at"),
@@ -1961,6 +1965,11 @@ fn restoredFocusStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []co
 /// Each window closes on its own (`smoke/windows.zig`).
 fn closeEachWindowStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
     return windows_stage.stage(allocator, app, rt, wl, childAppId("e2ewindows"), &windows_stage.closeEach);
+}
+
+/// Folders that join the file manager's open window, and go from one to another (`smoke/filewindows.zig`).
+fn filesWindowsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
+    return windows_stage.stage(allocator, app, rt, wl, childAppId("e2efwindows"), &filewindows_stage.folders);
 }
 
 /// "Restart Sketerm" brings all of it back (`smoke/windows.zig`).

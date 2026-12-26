@@ -2372,14 +2372,14 @@ pub const App = struct {
     /// Press-move-release drag. Motions go out in small bursts with
     /// pumps between so the app sees a gesture, not one event blob.
     pub fn drag(self: *App, win_id: u32, x1: f64, y1: f64, x2: f64, y2: f64, button: u32) Error!void {
-        return self.dragInner(win_id, x1, y1, null, x2, y2, button, false, 0);
+        return self.dragInner(win_id, x1, y1, .here, x2, y2, button, false, 0);
     }
 
     /// drag() whose pointer rests at (x2,y2) for `hold_ms` before the
     /// release, as a hand that pauses does (GTK's edge autoscrolls run
     /// on exactly such a pause).
     pub fn dragHold(self: *App, win_id: u32, x1: f64, y1: f64, x2: f64, y2: f64, button: u32, hold_ms: i64) Error!void {
-        return self.dragInner(win_id, x1, y1, null, x2, y2, button, false, hold_ms);
+        return self.dragInner(win_id, x1, y1, .here, x2, y2, button, false, hold_ms);
     }
 
     /// drag() for a toolkit DRAG-AND-DROP destination. The release is
@@ -2393,7 +2393,7 @@ pub const App = struct {
     /// GtkDropTarget flows; pointer-grab drags (paned dividers) never
     /// flip the dnd state and should keep calling drag().
     pub fn dragDnd(self: *App, win_id: u32, x1: f64, y1: f64, x2: f64, y2: f64, button: u32) Error!void {
-        return self.dragInner(win_id, x1, y1, null, x2, y2, button, true, 0);
+        return self.dragInner(win_id, x1, y1, .here, x2, y2, button, true, 0);
     }
 
     /// dragDnd() from `src_win` to (x2,y2) on ANOTHER toplevel of the
@@ -2404,10 +2404,17 @@ pub const App = struct {
         const src = self.winById(src_win) orelse return Error.NoSuchWindow;
         const dst = self.winById(dst_win) orelse return Error.NoSuchWindow;
         if (src.chan != dst.chan) return Error.NoSuchWindow;
-        return self.dragInner(src_win, x1, y1, dst_win, x2, y2, button, true, 0);
+        return self.dragInner(src_win, x1, y1, .{ .window = dst_win }, x2, y2, button, true, 0);
     }
 
-    fn dragInner(self: *App, win_id: u32, x1: f64, y1: f64, dst_win: ?u32, x2: f64, y2: f64, button: u32, expect_dnd: bool, hold_ms: i64) Error!void {
+    /// dragDnd() that is let go beside every window of the client.
+    pub fn dragDndOut(self: *App, win_id: u32, x1: f64, y1: f64, button: u32) Error!void {
+        return self.dragInner(win_id, x1, y1, .outside, x1, y1, button, true, 0);
+    }
+
+    const DragEnd = union(enum) { here, window: u32, outside };
+
+    fn dragInner(self: *App, win_id: u32, x1: f64, y1: f64, to: DragEnd, x2: f64, y2: f64, button: u32, expect_dnd: bool, hold_ms: i64) Error!void {
         // `chan` is captured here and the `*Window` is never touched
         // again: every pump below can free it (native_sync prunes what
         // a resync replay did not re-announce, chan_close/toplevel_gone
@@ -2452,6 +2459,10 @@ pub const App = struct {
         // A stalled daemon still gets the gesture, release included.
         self.awaitIntentsApplied(10_000) catch |err| if (err != Error.Timeout) return err;
         self.pumpFor(if (expect_dnd) 160 else 40);
+        const dst_win: ?u32 = switch (to) {
+            .window => |id| id,
+            .here, .outside => null,
+        };
         // Between windows: lift the drag off the source first (GTK's
         // threshold must fire on the surface that was pressed), then
         // carry the pointer over to the destination surface.
@@ -2459,7 +2470,7 @@ pub const App = struct {
         var end_off_y = off_y;
         var start_x = x1;
         var start_y = y1;
-        if (dst_win) |dst_id| {
+        if (to != .here) {
             var k: u32 = 1;
             while (k <= 8) : (k += 1) {
                 units.clearRetainingCapacity();
@@ -2474,6 +2485,16 @@ pub const App = struct {
                 if (ch.comp.drag.active) break;
                 _ = self.pumpOnce(20);
             }
+            const dst_id = dst_win orelse {
+                units.clearRetainingCapacity();
+                wlpipe.appendUnit(&units, a, .seat_leave, "") catch return Error.OutOfMemory;
+                try self.sendIntents(chan, units.items);
+                // As long as a hand takes from the edge of a window.
+                self.pumpFor(400);
+                units.clearRetainingCapacity();
+                wlpipe.appendSeatButton(&units, a, evdevButton(button), false) catch return Error.OutOfMemory;
+                return self.sendIntents(chan, units.items);
+            };
             const dst = self.winById(dst_id) orelse return Error.NoSuchWindow;
             // Enter near the destination's top-left corner and travel
             // to the drop point from there.

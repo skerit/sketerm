@@ -48,6 +48,9 @@ const Listing = struct {
     path: []const u8 = "",
     rows: []const Row = &.{},
     selected: []const []const u8 = &.{},
+    /// How many folder tabs the pane has, and which one this is.
+    folders: usize = 0,
+    folder: usize = 0,
     frame: i64 = 0,
     controls: struct {
         info: ?Point = null,
@@ -143,6 +146,23 @@ pub const FilesPane = struct {
                 return std.mem.eql(u8, std.fs.path.basename(listing.path), wanted);
             }
         }.done);
+    }
+
+    /// Wait until the pane shows a folder called `name`, as tab `at` of `of`.
+    pub fn folderTabIs(self: *const FilesPane, name: []const u8, at: usize, of: usize, timeout_ms: i64) bool {
+        const deadline = clock.nowMs() + patience.wait(timeout_ms);
+        while (true) : (self.pump(200)) {
+            const rep = self.report() orelse {
+                if (clock.nowMs() >= deadline) return false;
+                continue;
+            };
+            defer rep.deinit();
+            const is = rep.value.listing;
+            if (is.folder == at and is.folders == of and std.mem.eql(u8, std.fs.path.basename(is.path), name)) return true;
+            if (clock.nowMs() < deadline) continue;
+            std.debug.print("smoke: pane {d} shows {s}, tab {d} of {d}, and not {s}, tab {d} of {d}\n", .{ self.pane, is.path, is.folder + 1, is.folders, name, at + 1, of });
+            return false;
+        }
     }
 
     /// Wait until `which` is on screen and at rest. @return its centre.

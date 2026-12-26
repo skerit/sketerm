@@ -1,0 +1,212 @@
+//! smoke-e2e stage about the windows of the file manager: a folder opened from a terminal joins the one that is open,
+//! and a folder tab goes from window to window with what it has.
+
+const std = @import("std");
+const c = @import("../c.zig").c;
+const clock = @import("../util/clock.zig");
+const ctlsock = @import("ctlsock.zig");
+const patience = @import("patience.zig");
+const windows = @import("windows.zig");
+const readfile = @import("../util/readfile.zig");
+const writeFile = @import("../util/atomicwrite.zig").writeFile;
+const FilesPane = @import("filespane.zig").FilesPane;
+const Rig = windows.Rig;
+
+/// The file manager that a terminal's menu started, a program of its own.
+const Manager = struct {
+    rig: *Rig,
+    pid: c.pid_t,
+    sock: [:0]const u8,
+    /// Its panes told of already.
+    known: std.ArrayList(u32) = .empty,
+
+    /// Its control socket says whose it is, `files-PID.sock`.
+    fn find(rig: *Rig) error{Failed}!Manager {
+        const dir = rig.text("{s}/sketerm", .{rig.rt});
+        const by = clock.nowMs() + patience.wait(20_000);
+        while (clock.nowMs() < by) : (rig.pump(100)) {
+            const d = c.opendir(dir) orelse continue;
+            defer _ = c.closedir(d);
+            while (c.readdir(d)) |entry| {
+                const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry.*.d_name)));
+                if (!std.mem.startsWith(u8, name, "files-") or !std.mem.endsWith(u8, name, ".sock")) continue;
+                const pid = std.fmt.parseInt(c.pid_t, name["files-".len .. name.len - ".sock".len], 10) catch continue;
+                if (windows.alive(pid)) return .{ .rig = rig, .pid = pid, .sock = rig.text("{s}/{s}", .{ dir, name }) };
+            }
+        }
+        return rig.fail("the file manager has no control socket", .{});
+    }
+
+    fn stop(self: *Manager) void {
+        _ = c.kill(self.pid, c.SIGTERM);
+        const by = clock.nowMs() + 5_000;
+        while (windows.alive(self.pid) and clock.nowMs() < by) self.rig.pump(50);
+        if (windows.alive(self.pid)) _ = c.kill(self.pid, c.SIGKILL);
+    }
+
+    fn tabs(self: *Manager) []const windows.Tab {
+        const said = ctlsock.roundtrip(self.rig.arena, self.rig.app, self.sock, "{\"cmd\":\"list\"}\n") orelse return &.{};
+        const got = std.json.parseFromSliceLeaky(windows.Listed, self.rig.arena, said, .{ .ignore_unknown_fields = true }) catch return &.{};
+        return got.tabs;
+    }
+
+    fn action(self: *Manager, name: []const u8, pane: u32) error{Failed}!void {
+        const said = ctlsock.roundtrip(self.rig.arena, self.rig.app, self.sock, self.rig.text("{{\"cmd\":\"action\",\"data\":\"{s}\",\"pane\":{d}}}\n", .{ name, pane })) orelse "";
+        if (std.mem.indexOf(u8, said, "\"ok\":true") == null) return self.rig.fail("the file manager refused {s}: {s}", .{ name, said });
+    }
+
+    /// Its next window, which shows one folder.
+    fn window(self: *Manager, what: []const u8, folder: []const u8) error{Failed}!FilesPane {
+        const win = try self.rig.newWindow(what);
+        const by = clock.nowMs() + patience.wait(20_000);
+        while (clock.nowMs() < by) : (self.rig.pump(100)) for (self.tabs()) |tab| for (tab.panes) |p| {
+            if (std.mem.indexOfScalar(u32, self.known.items, p.id) != null) continue;
+            self.known.append(self.rig.arena, p.id) catch return self.rig.fail("out of memory", .{});
+            const files: FilesPane = .init(self.rig.arena, self.rig.app, win, p.id, self.sock);
+            try self.shows(files, folder, 0, 1);
+            return files;
+        };
+        return self.rig.fail("{s} window is not listed", .{what});
+    }
+
+    fn shows(self: *Manager, files: FilesPane, folder: []const u8, at: usize, of: usize) error{Failed}!void {
+        if (!files.folderTabIs(folder, at, of, 15_000)) return self.rig.fail("no window has {s} as its folder {d} of {d}", .{ folder, at + 1, of });
+    }
+};
+
+/// Take the shell of `pane` to `dir`, and wait until its terminal knows: a plain sh has to say so itself.
+fn enter(rig: *Rig, pane: u32, dir: []const u8) error{Failed}!void {
+    _ = try rig.typed(pane, rig.text("cd {s} && printf '\\033]7;file://%s\\033\\134' \"$PWD\" >/dev/tty; pwd", .{dir}));
+    const by = clock.nowMs() + patience.wait(10_000);
+    while (clock.nowMs() < by) : (rig.pump(100))
+        for (try rig.panes(1)) |tab| if (std.mem.endsWith(u8, tab.panes[0].cwd, dir)) return;
+    return rig.fail("the terminal does not know that its shell went to {s}", .{dir});
+}
+
+fn select(rig: *Rig, files: FilesPane, name: []const u8) error{Failed}!void {
+    const at = files.row(name, 15_000) orelse return rig.fail("{s} is not on screen", .{name});
+    rig.app.click(files.win, at.x, at.y, 1) catch return rig.fail("{s} could not be clicked", .{name});
+    if (!files.selectedIs(name, 10_000)) return rig.fail("a click did not select {s}", .{name});
+}
+
+/// Somewhere below the few rows of `files`.
+fn space(rig: *Rig, files: FilesPane) error{Failed}!struct { x: f64, y: f64 } {
+    const w = rig.app.winById(files.win) orelse return rig.fail("a window of the file manager is gone", .{});
+    return .{ .x = @as(f64, @floatFromInt(w.w)) * 0.6, .y = @as(f64, @floatFromInt(w.h)) * 0.8 };
+}
+
+/// How often the rig's ssh was asked for a connection.
+fn dialled(rig: *Rig) usize {
+    const log = readfile.sized(rig.arena, rig.text("{s}/ssh-dials", .{rig.rt}), 1 << 20) catch null orelse return 0;
+    return std.mem.count(u8, log, "dial ");
+}
+
+pub fn folders(rig: *Rig) error{Failed}!void {
+    const top = rig.text("{s}/moves", .{rig.rt});
+    for ([_][]const u8{ "", "/MEADOW", "/HARBOR", "/HARBOR/INNER" }) |dir|
+        if (c.mkdir(rig.text("{s}{s}", .{ top, dir }), 0o700) != 0) return rig.fail("the folders could not be made", .{});
+    for ([_][]const u8{ "MEADOW/FIRST.txt", "HARBOR/INNER/THIRD.txt", "HARBOR/INNER/FOURTH.txt" }) |file|
+        writeFile(rig.text("{s}/{s}", .{ top, file }), "text\n", 0o600) catch return rig.fail("the folders could not be filled", .{});
+
+    // Out of a terminal: the second folder joins the window of the first, unless it is asked for in one of its own.
+    _ = try rig.launch(&.{});
+    const shell = (try rig.panes(1))[0].panes[0].id;
+    try enter(rig, shell, rig.text("{s}/MEADOW", .{top}));
+    try rig.action("files_open_app", shell);
+    var manager = try Manager.find(rig);
+    defer manager.stop();
+    const one = try manager.window("the file manager's first", "MEADOW");
+    try enter(rig, shell, rig.text("{s}/HARBOR", .{top}));
+    try rig.action("files_open_app", shell);
+    try manager.shows(one, "HARBOR", 1, 2);
+    try rig.noneMore("the second \"Open in Sketerm Files\"");
+    // A folder that is open already is shown, not opened again.
+    try rig.action("files_open_app", shell);
+    try rig.noneMore("the third \"Open in Sketerm Files\"");
+    try manager.shows(one, "HARBOR", 1, 2);
+    try rig.action("files_open_window", shell);
+    const two = try manager.window("the file manager's second", "HARBOR");
+    try manager.shows(one, "HARBOR", 1, 2);
+
+    // A history of two folders and a selection. A file still goes from window to window.
+    const inner = one.row("INNER", 15_000) orelse return rig.fail("INNER is not on screen", .{});
+    rig.app.clickEx(one.win, inner.x, inner.y, 1, 0, 2) catch return rig.fail("INNER could not be opened", .{});
+    try manager.shows(one, "INNER", 1, 2);
+    const file = one.row("FOURTH.txt", 15_000) orelse return rig.fail("FOURTH.txt is not on screen", .{});
+    const drop = try space(rig, two);
+    _ = rig.app.moveMouse(one.win, file.x, file.y) catch {};
+    _ = rig.app.waitVisualSettle(one.win, 300, 8_000, 0.01, null);
+    rig.app.dragDndBetween(one.win, file.x, file.y, two.win, drop.x, drop.y, 1) catch return rig.fail("the file could not be dragged", .{});
+    if (two.row("FOURTH.txt", 15_000) == null or !one.rowGone("FOURTH.txt", 10_000)) return rig.fail("a file dragged to the other window did not move there", .{});
+    try select(rig, one, "THIRD.txt");
+
+    // Its tab to the window that shows one folder, and so no row of tabs.
+    var tab = one.control(.folder_tab, 10_000) orelse return rig.fail("two folders have no row of tabs", .{});
+    rig.app.dragDndBetween(one.win, tab.x, tab.y, two.win, drop.x, drop.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
+    try manager.shows(two, "INNER", 1, 2);
+    try manager.shows(one, "MEADOW", 0, 1);
+    if (!two.selectedIs("THIRD.txt", 5_000)) return rig.fail("the folder tab lost its selection on the way", .{});
+    rig.app.pressKey(two.win, "alt+Left") catch return rig.fail("no key reached the second window", .{});
+    try manager.shows(two, "HARBOR", 1, 2);
+    rig.app.pressKey(two.win, "alt+Right") catch return rig.fail("no key reached the second window", .{});
+    try manager.shows(two, "INNER", 1, 2);
+
+    // Let go over its own files it stays, and left of the other tab it goes there.
+    tab = two.control(.folder_tab, 10_000) orelse return rig.fail("the folder that came has no tab", .{});
+    rig.app.dragDnd(two.win, tab.x, tab.y, drop.x, drop.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
+    try rig.noneMore("a folder tab let go in its own window");
+    try manager.shows(two, "INNER", 1, 2);
+    rig.app.pressKey(two.win, "ctrl+Tab") catch return rig.fail("no key reached the second window", .{});
+    try manager.shows(two, "HARBOR", 0, 2);
+    const first = two.control(.folder_tab, 10_000) orelse return rig.fail("the first folder has no tab", .{});
+    rig.app.dragDnd(two.win, tab.x, tab.y, first.x - 10, first.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
+    try manager.shows(two, "INNER", 0, 2);
+
+    // The last folder of a window goes by the palette, and the window with it.
+    for (0..3) |_| {
+        rig.app.focusWindow(one.win) catch return rig.fail("the first window could not be activated", .{});
+        try manager.action("command_palette", one.pane);
+        rig.pump(500);
+        _ = rig.app.waitVisualSettle(one.win, 600, 8_000, 0.0005, null);
+        rig.app.typeText(one.win, "move tab to window") catch return rig.fail("nothing could be typed in the palette", .{});
+        rig.pump(500);
+        rig.app.pressKey(one.win, "Return") catch return rig.fail("no key reached the palette", .{});
+        const by = clock.nowMs() + patience.wait(5_000);
+        while (rig.app.winById(one.win) != null and clock.nowMs() < by) rig.pump(50);
+        if (rig.app.winById(one.win) == null) break;
+        // A slow palette can lose what is typed.
+        rig.app.pressKey(one.win, "Escape") catch {};
+    }
+    try rig.gone(one.win, "a window without a folder");
+    try manager.shows(two, "MEADOW", 2, 3);
+
+    // Out of every window it gets one of its own.
+    tab = two.control(.folder_tab, 10_000) orelse return rig.fail("three folders have no row of tabs", .{});
+    rig.app.dragDndOut(two.win, tab.x, tab.y, 1) catch return rig.fail("the folder tab could not be dragged out", .{});
+    const three = try manager.window("the dragged folder's", "MEADOW");
+    try manager.shows(two, "HARBOR", 1, 2);
+
+    // A folder of another computer takes its connection along: nothing is dialled, and what changes there is seen.
+    rig.app.focusWindow(three.win) catch return rig.fail("the third window could not be activated", .{});
+    rig.pump(300);
+    try rig.again(&.{ "files", rig.text("localhost:{s}/HARBOR/INNER", .{top}) });
+    try manager.shows(three, "INNER", 1, 2);
+    if (three.row("THIRD.txt", 40_000) == null) return rig.fail("the folder of the other computer was never read", .{});
+    const dials = dialled(rig);
+    tab = three.control(.folder_tab, 10_000) orelse return rig.fail("the folder of the other computer has no tab", .{});
+    rig.app.dragDndBetween(three.win, tab.x, tab.y, two.win, drop.x, drop.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
+    try manager.shows(two, "INNER", 2, 3);
+    writeFile(rig.text("{s}/HARBOR/INNER/LATER.txt", .{top}), "text\n", 0o600) catch return rig.fail("a file could not be written", .{});
+    if (two.row("LATER.txt", 15_000) == null) return rig.fail("the folder that moved does not see a new file", .{});
+    if (dials == 0 or dialled(rig) != dials) return rig.fail("the other computer was dialled {d} times before the move, {d} times after it", .{ dials, dialled(rig) });
+
+    // Started anew, both windows have what they had last.
+    try manager.action("restart", two.pane);
+    try rig.gone(two.win, "the second window of the old program");
+    try rig.gone(three.win, "the third window of the old program");
+    _ = try rig.newWindow("the first restarted");
+    _ = try rig.newWindow("the second restarted");
+    try manager.shows(two, "INNER", 2, 3);
+    try manager.shows(three, "MEADOW", 0, 1);
+    if (manager.tabs().len != 2) return rig.fail("the restart made {d} windows of two", .{manager.tabs().len});
+}

@@ -13,9 +13,9 @@ const platform = @import("../util/platform.zig");
 const readfile = @import("../util/readfile.zig");
 const writeFile = @import("../util/atomicwrite.zig").writeFile;
 
-const Pane = struct { id: u32, title: []const u8 = "", cwd: []const u8 = "", focused: bool = false, zoomed: bool = false };
-const Tab = struct { id: u32, window: u32, title: []const u8 = "", selected: bool = false, panes: []const Pane = &.{} };
-const Listed = struct { ok: bool = false, tabs: []const Tab = &.{} };
+pub const Pane = struct { id: u32, title: []const u8 = "", cwd: []const u8 = "", focused: bool = false, zoomed: bool = false };
+pub const Tab = struct { id: u32, window: u32, title: []const u8 = "", selected: bool = false, panes: []const Pane = &.{} };
+pub const Listed = struct { ok: bool = false, tabs: []const Tab = &.{} };
 
 pub const Rig = struct {
     arena: std.mem.Allocator,
@@ -32,16 +32,16 @@ pub const Rig = struct {
     why: []const u8 = "",
     shells: u32 = 0,
 
-    fn fail(self: *Rig, comptime fmt: []const u8, args: anytype) error{Failed} {
+    pub fn fail(self: *Rig, comptime fmt: []const u8, args: anytype) error{Failed} {
         self.why = std.fmt.allocPrint(self.arena, fmt, args) catch "out of memory";
         return error.Failed;
     }
 
-    fn text(self: *Rig, comptime fmt: []const u8, args: anytype) [:0]const u8 {
+    pub fn text(self: *Rig, comptime fmt: []const u8, args: anytype) [:0]const u8 {
         return std.fmt.allocPrintSentinel(self.arena, fmt, args, 0) catch @panic("out of memory");
     }
 
-    fn pump(self: *Rig, ms: i64) void {
+    pub fn pump(self: *Rig, ms: i64) void {
         const until = clock.nowMs() + ms;
         while (clock.nowMs() < until) _ = self.app.pumpOnce(20);
     }
@@ -70,14 +70,14 @@ pub const Rig = struct {
     }
 
     /// Start the program, and wait for its first window. @return that window.
-    fn launch(self: *Rig, args: []const [*:0]const u8) !u32 {
+    pub fn launch(self: *Rig, args: []const [*:0]const u8) !u32 {
         self.pid = try self.start(args);
         self.sock = self.text("{s}/sketerm/{d}.sock", .{ self.rt, self.pid });
         return self.newWindow("the program's first");
     }
 
     /// Start it once more: the running one opens what is asked for.
-    fn again(self: *Rig, args: []const [*:0]const u8) !void {
+    pub fn again(self: *Rig, args: []const [*:0]const u8) !void {
         const pid = try self.start(args);
         const by = clock.nowMs() + patience.wait(20_000);
         while (clock.nowMs() < by) : (self.pump(50)) {
@@ -91,7 +91,7 @@ pub const Rig = struct {
     }
 
     /// The next toplevel that shows something. @return its id.
-    fn newWindow(self: *Rig, what: []const u8) !u32 {
+    pub fn newWindow(self: *Rig, what: []const u8) !u32 {
         const by = clock.nowMs() + patience.wait(20_000);
         while (clock.nowMs() < by) : (self.pump(50)) {
             for (self.app.windows.items) |w| {
@@ -103,19 +103,26 @@ pub const Rig = struct {
         return self.fail("{s} window never came", .{what});
     }
 
-    fn close(self: *Rig, win: u32) !void {
+    pub fn close(self: *Rig, win: u32) !void {
         self.app.closeWindow(win) catch return self.fail("window {d} could not be asked to close", .{win});
     }
 
-    fn gone(self: *Rig, win: u32, what: []const u8) !void {
+    pub fn gone(self: *Rig, win: u32, what: []const u8) !void {
         const by = clock.nowMs() + patience.wait(10_000);
         while (self.app.winById(win) != null) : (self.pump(50))
             if (clock.nowMs() >= by) return self.fail("{s} stayed on the screen", .{what});
     }
 
-    fn there(self: *Rig, win: u32, what: []const u8) !void {
+    pub fn there(self: *Rig, win: u32, what: []const u8) !void {
         self.pump(300);
         if (self.app.winById(win) == null) return self.fail("{s} was closed too", .{what});
+    }
+
+    /// No window came besides the ones told of.
+    pub fn noneMore(self: *Rig, what: []const u8) !void {
+        self.pump(700);
+        for (self.app.windows.items) |w| if (!w.popup and std.mem.indexOfScalar(u32, self.seen.items, w.id) == null)
+            return self.fail("{s} opened a window", .{what});
     }
 
     fn ask(self: *Rig, request: anytype) ?[]const u8 {
@@ -128,7 +135,7 @@ pub const Rig = struct {
         if (std.mem.indexOf(u8, said, "\"ok\":true") == null) return self.fail("a command was refused: {s}", .{said});
     }
 
-    fn action(self: *Rig, name: []const u8, pane: ?u32) !void {
+    pub fn action(self: *Rig, name: []const u8, pane: ?u32) !void {
         return self.tell(.{ .cmd = "action", .data = name, .pane = pane });
     }
 
@@ -140,7 +147,7 @@ pub const Rig = struct {
     }
 
     /// Wait until the program lists `want` panes.
-    fn panes(self: *Rig, want: usize) ![]const Tab {
+    pub fn panes(self: *Rig, want: usize) ![]const Tab {
         const by = clock.nowMs() + patience.wait(20_000);
         while (true) : (self.pump(100)) {
             const all = try self.tabs();
@@ -152,7 +159,7 @@ pub const Rig = struct {
     }
 
     /// Type `command` in a shell that writes a file, and wait for what it wrote.
-    fn typed(self: *Rig, pane: u32, command: []const u8) ![]const u8 {
+    pub fn typed(self: *Rig, pane: u32, command: []const u8) ![]const u8 {
         self.shells += 1;
         const path = self.text("{s}/said-{d}-{d}", .{ self.rt, self.pid, self.shells });
         const by = clock.nowMs() + patience.wait(20_000);
@@ -211,7 +218,7 @@ pub const Rig = struct {
     }
 };
 
-fn alive(pid: c.pid_t) bool {
+pub fn alive(pid: c.pid_t) bool {
     return c.kill(pid, 0) == 0;
 }
 
