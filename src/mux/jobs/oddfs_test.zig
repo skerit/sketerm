@@ -203,7 +203,7 @@ test "a cut of many files deletes nothing before the copy is on the disk" {
         \\done
         \\rename syncfs fsync rename syncfs fsync rename fsync unlink rmdir syncfs fsync
         \\done
-        \\rename fsync rename fsync rename fsync syncfs fsync rename fsync rmdir fsync rmdir unlink rmdir unlink rmdir syncfs fsync
+        \\rename fsync rename fsync rename fsync syncfs fsync rename fsync rmdir fsync rmdir fsync syncfs fsync unlink rmdir unlink rmdir syncfs fsync
         \\s/p7
         \\f
         \\

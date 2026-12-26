@@ -200,6 +200,8 @@ const CrossCopy = struct {
     /// How much of the copy was on the disk at the last sync, and when that was.
     settled: u64 = 0,
     settled_ms: i64 = 0,
+    /// Whether something was removed since that a sync has to make last.
+    unsettled: bool = false,
     /// Folders at the destination that are on another disk than `settle_at`.
     far: std.ArrayListUnmanaged([]const u8) = .empty,
 
@@ -555,6 +557,7 @@ const CrossCopy = struct {
             if (lost == self.lost) break;
         }
         self.sure = self.begun;
+        self.unsettled = false;
         self.settled = self.progress.done;
         self.settled_ms = nowMs();
         return true;
@@ -2078,7 +2081,7 @@ const CrossCopy = struct {
         if (root.dev == above.dev and !self.wasFound(null)) return false;
         const mark = treePath(&buf, dst_path, hidden) orelse return null;
         if (!self.putMark(mark)) return null;
-        defer self.dst.rmdir(mark) catch {};
+        defer self.dropMark(mark);
         var there: [4096]u8 = undefined;
         return self.present(.src, treePath(&there, quarantine, hidden) orelse return null);
     }
@@ -2092,9 +2095,19 @@ const CrossCopy = struct {
 
     /// Make the folder `mark`. One that a killed attempt left there does as well.
     fn putMark(self: *CrossCopy, mark: []const u8) bool {
+        self.dst.lazy = self.waits(mark);
+        defer self.dst.lazy = false;
         self.dst.mkdir(mark) catch |err|
             return err == fsdrive.Error.FsOpFailed and std.mem.indexOf(u8, self.dst.lastErr(), "EXIST") != null;
         return true;
+    }
+
+    /// Remove it, for good once the disk is synced: `rmdir` alone would let a power cut bring it back.
+    fn dropMark(self: *CrossCopy, mark: []const u8) void {
+        self.dst.lazy = self.waits(mark);
+        defer self.dst.lazy = false;
+        self.dst.deletePath(mark) catch {};
+        self.unsettled = self.unsettled or self.dst.lazy;
     }
 
     /// Whether the source can be deleted after the copy. A disk mounted in it
@@ -2191,7 +2204,7 @@ const CrossCopy = struct {
         // The folder is as old as before: a later look at it compares times.
         defer for (marked.items) |i| {
             const rel = manifest.items.items[i].rel;
-            self.dst.rmdir(treePath(&buf, treePath(&sub, dst_path, rel) orelse continue, hidden) orelse continue) catch {};
+            self.dropMark(treePath(&buf, treePath(&sub, dst_path, rel) orelse continue, hidden) orelse continue);
             self.dst.utimens(treePath(&buf, dst_path, rel) orelse continue, self.folders.items[i].atime_ms, self.folders.items[i].mtime_ms) catch {};
         };
         // All of these before the first mark, which has the same name.
@@ -2201,7 +2214,7 @@ const CrossCopy = struct {
             const beside = if (std.fs.path.dirname(item.rel)) |parent| treePath(&sub, dst_path, parent) orelse return maybe else dst_path;
             const seen = treePath(&buf, beside, hidden) orelse return maybe;
             // An empty one is a mark that a killed attempt left; the source has at least this folder in it.
-            self.dst.rmdir(seen) catch {};
+            self.dropMark(seen);
             if (self.present(.dst, seen) orelse return maybe) return .{ .rel = item.rel, .sure = true };
         }
         for (manifest.items.items, self.folders.items, 0..) |*item, folder, i| {
@@ -3348,6 +3361,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             return cc.emitFailure();
         }
     }
+    if (cc.unsettled and !cc.settle()) return cc.emitFailure();
     if (resume_phase < fsjournal.phaseRank("quarantined")) {
         if (!persistCrossPhase(spec, "quarantined", &cc.progress, durable)) {
             if (captured) _ = cc.restoreQuarantine(spec.src, durable.quarantine);
