@@ -533,11 +533,12 @@ const Disk = struct {
         bare,
     } = .other,
     fat: bool = false,
+    read_only: bool = false,
 };
 
 pub fn diskOf(fd: c_int) Disk {
     if (!is_linux) return .{};
-    var st: [32]u64 = @splat(0); // struct statfs, which begins with the type
+    var st: [32]u64 = @splat(0); // struct statfs: the type comes first, the mount flags eleventh
     const rc = std.os.linux.syscall2(.fstatfs, @as(usize, @bitCast(@as(isize, fd))), @intFromPtr(&st));
     if (rc != 0) return .{};
     return .{
@@ -547,16 +548,18 @@ pub fn diskOf(fd: c_int) Disk {
             else => .other,
         },
         .fat = st[0] == 0x4D44,
+        .read_only = st[10] & 1 != 0,
     };
 }
 
 /// Whether `syncDisk` can take the place of an `fsync` for each file: on a disk
-/// of this computer, and only since Linux 5.8 does it tell that a write failed.
+/// of this computer, and only since Linux 5.17 does it tell of everything that
+/// failed. Older ones that got this as a correction cannot be told by number.
 pub fn syncsWholeDisk(fd: c_int) bool {
     if (!is_linux) return false;
     var uts: std.os.linux.utsname = undefined;
     if (std.os.linux.errno(std.os.linux.uname(&uts)) != .SUCCESS) return false;
-    return releaseAtLeast(std.mem.sliceTo(&uts.release, 0), 5, 8) and onOwnDisk(fd);
+    return releaseAtLeast(std.mem.sliceTo(&uts.release, 0), 5, 17) and onOwnDisk(fd);
 }
 
 fn releaseAtLeast(release: []const u8, major: u32, minor: u32) bool {
@@ -568,8 +571,8 @@ fn releaseAtLeast(release: []const u8, major: u32, minor: u32) bool {
 
 test "a kernel release is compared by its numbers" {
     const t = std.testing;
-    for ([_][]const u8{ "5.8.0", "5.10.0-21-amd64", "6.1", "7.3.6-zen1-2-zen" }) |new| try t.expect(releaseAtLeast(new, 5, 8));
-    for ([_][]const u8{ "5.4.0-200-generic", "4.19.1", "5", "", "x.y" }) |old| try t.expect(!releaseAtLeast(old, 5, 8));
+    for ([_][]const u8{ "5.17.0", "5.19.0-21-amd64", "6.1", "7.3.6-zen1-2-zen" }) |new| try t.expect(releaseAtLeast(new, 5, 17));
+    for ([_][]const u8{ "5.4.0-200-generic", "4.19.1", "5", "", "x.y" }) |old| try t.expect(!releaseAtLeast(old, 5, 17));
 }
 
 /// Put everything that was written to the disk of `fd` on it.
@@ -579,7 +582,11 @@ pub fn syncDisk(fd: c_int) bool {
     const err = std.os.linux.errno(std.os.linux.syncfs(fd));
     if (err != .SUCCESS) std.c._errno().* = @intFromEnum(err);
     // FAT, exFAT and ntfs3 tell the disk to empty its cache only for an `fsync`.
-    return err == .SUCCESS and c.fsync(fd) == 0;
+    if (err != .SUCCESS or c.fsync(fd) != 0) return false;
+    // After an error a disk may only be read, and then there is nothing to sync.
+    if (!diskOf(fd).read_only) return true;
+    std.c._errno().* = c.EROFS;
+    return false;
 }
 
 /// FAT keeps the length of a file and where it begins beside its name, but

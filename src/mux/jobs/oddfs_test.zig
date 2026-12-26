@@ -234,6 +234,20 @@ test "on FAT a new name is synced with the file, and a cut into a folder copies"
     );
 }
 
+test "a disk that can only be read all at once has not got the copy" {
+    try expect(other_box ++
+        \\many new; for how in ssh:box ""; do
+        \\  mkdir -p to; mount -t tmpfs none to; held SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy new to/new "\"dst_host\":\"$how\""
+        \\  mount -o remount,ro,bind to; rm hold; wait; sed "s,$PWD/,," said; umount -l to
+        \\done
+        \\
+    ,
+        \\error: sync to on ssh:box: sync: ROFS
+        \\error: sync to on local: ROFS
+        \\
+    );
+}
+
 test "a btrfs volume inside a folder is a folder, and a read-only snapshot is named" {
     try expect(
         \\mkdir -p "$(dirname "$3")"; btrfs subvolume create "$3" >/dev/null 2>&1 || { echo skip; exit; }
