@@ -86,15 +86,20 @@ pub fn cdLine(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// `SK_SEL='<first>'; SK_SEL_ALL='<a> <b> ...'` -- the first path,
+/// `SK_SEL='<first>'; SK_SEL_ALL='<a> <b> ...'` in the words of `shell` -- the first path,
 /// and all of them space-joined inside ONE quoted word.
-pub fn exportLine(allocator: std.mem.Allocator, paths: []const []const u8) ![]u8 {
+pub fn exportLine(allocator: std.mem.Allocator, shell: shellquote.Shell, paths: []const []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, KILL_LINE ++ "SK_SEL=");
-    try appendNames(&out, allocator, if (paths.len > 0) paths[0..1] else &.{});
-    try out.appendSlice(allocator, "; SK_SEL_ALL=");
-    try appendNames(&out, allocator, paths);
+    try out.appendSlice(allocator, KILL_LINE);
+    for ([_][]const u8{ "SK_SEL", "SK_SEL_ALL" }, [_][]const []const u8{ paths[0..@min(1, paths.len)], paths }) |name, some| {
+        const joined = try std.mem.join(allocator, " ", some);
+        defer allocator.free(joined);
+        const bytes = try rawname.toBytes(allocator, joined);
+        defer allocator.free(bytes);
+        if (out.items.len > KILL_LINE.len) try out.appendSlice(allocator, "; ");
+        try shell.appendSet(&out, allocator, name, bytes);
+    }
     try out.append(allocator, '\n');
     return out.toOwnedSlice(allocator);
 }
@@ -128,9 +133,14 @@ test "typed lines clear the prompt and quote every path" {
     const cd = try cdLine(a, "/d/it's");
     defer a.free(cd);
     try tst.expectEqualStrings("\x15cd '/d/it'\\''s'\n", cd);
-    const ex = try exportLine(a, &.{ "/a b", "/c'd" });
-    defer a.free(ex);
-    try tst.expectEqualStrings("\x15SK_SEL='/a b'; SK_SEL_ALL='/a b /c'\\''d'\n", ex);
+    for ([_]shellquote.Shell{ .posix, .fish }, [_][]const u8{
+        "\x15SK_SEL='/a b'; SK_SEL_ALL='/a b /c'\\''d'\n",
+        "\x15set -gx SK_SEL '/a b'; set -gx SK_SEL_ALL '/a b /c\\'d'\n",
+    }) |shell, want| {
+        const ex = try exportLine(a, shell, &.{ "/a b", "/c'd" });
+        defer a.free(ex);
+        try tst.expectEqualStrings(want, ex);
+    }
     const ed = try editorLine(a, "/t/l.txt", "/t/l.done");
     defer a.free(ed);
     try tst.expectEqualStrings("\x15\"${EDITOR:-vi}\" '/t/l.txt' && touch '/t/l.done'\n", ed);
@@ -145,7 +155,7 @@ test "a name that is no text reaches the program as the bytes it has" {
     defer a.free(cd);
     try tst.expectEqualStrings("\x15cd \"$(printf '/d/it\\047s 5%%\\134 caf\\351 \u{e9}\\012.txt')\"\n", cd);
     // What a shell makes of it.
-    const ex = try exportLine(a, &.{ text, "/b" });
+    const ex = try exportLine(a, .posix, &.{ text, "/b" });
     defer a.free(ex);
     const script = try std.fmt.allocPrintSentinel(a, "{s}printf %s \"$SK_SEL_ALL\"", .{ex[1..]}, 0);
     defer a.free(script);

@@ -1368,7 +1368,8 @@ pub fn onMenuExportSel(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
         (&[_][]const u8{pp})[0..]
     else
         return menuDone(ctx);
-    const line = shellverb.exportLine(self.allocator, paths) catch {
+    const program = if (self.pane) |pane| pane.terminal.program() else "";
+    const line = shellverb.exportLine(self.allocator, .of(program), paths) catch {
         self.setStatus("a selected name cannot be typed into a shell");
         return menuDone(ctx);
     };
