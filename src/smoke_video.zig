@@ -30,6 +30,7 @@ const wlpipe = @import("wlhost/pipe.zig");
 const wlcomp = @import("wlhost/compositor.zig");
 const vcodec = @import("wlhost/vcodec.zig");
 const build_options = @import("build_options");
+const patience = @import("smoke/patience.zig");
 const clock = @import("util/clock.zig");
 
 const RIG = "smoke-video";
@@ -265,7 +266,7 @@ fn runStage(allocator: std.mem.Allocator, sock_path: []const u8, stage: Stage, m
     // deadline. Video: >= 20 tiles (well past the churn warm-up and the
     // first keyframe); lossless: >= 60 lossless updates and 3 s.
     const start = clock.nowMs();
-    const deadline_ms: i64 = 25_000;
+    const deadline_ms = patience.wait(25_000);
     var have_frame = false;
     while (true) {
         const elapsed = clock.nowMs() - start;
