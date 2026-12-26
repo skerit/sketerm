@@ -218,6 +218,8 @@ test "on FAT a new name is synced with the file, and a cut into a folder copies"
         \\logged copy two d/two; grep -c 'fsync([0-9]*<.*/d/two>)' log
         \\mkdir -p s/p d/p; touch d/p/x; echo c > s/p/c; before=$(stat -c %i s/p/c); logged cross_copy s/p d/p "$move"
         \\[ $before = $(stat -c %i d/p/c) ] || echo copied; ls s; cat d/one d/two d/p/c
+        \\# The time is not on the disk either where a power cut left a file empty.
+        \\mkdir n; echo n > n/one; echo n > n/empty; : > d/empty; logged copy n d '"conflict":"skip"'; cat d/one d/empty
         \\
     ,
         \\done
@@ -230,6 +232,9 @@ test "on FAT a new name is synced with the file, and a cut into a folder copies"
         \\a
         \\b
         \\c
+        \\done
+        \\a
+        \\n
         \\
     );
 }
@@ -253,6 +258,10 @@ test "a copy that skips what is there does not trust what a power cut left empty
         \\mkdir new to; for i in 1 2 3 5; do echo $i > new/$i; done; : > new/4; truncate -s 2 to/5; touch -d @1700000000 new/*
         \\for i in 1 2 4; do : > to/$i; done; echo mine > to/3; for i in 1 3 4 5; do touch -r new/$i to/$i; done
         \\job copy new to '"conflict":"skip"'; head to/*
+        \\# FAT keeps 2 s, exFAT 10 ms.
+        \\mkdir fat; for i in 1 2 3; do echo $i > new/$i; : > fat/$i; done; touch -d @1700000001.987 new/1 new/2 new/3
+        \\touch -d @1700000000 fat/1; touch -d @1700000001.98 fat/2; touch -d @1700000001.5 fat/3
+        \\job copy new fat '"conflict":"skip"'; cat fat/[123]
         \\
     ,
         \\done
@@ -268,6 +277,9 @@ test "a copy that skips what is there does not trust what a power cut left empty
         \\
         \\==> to/5 <==
         \\5
+        \\done
+        \\1
+        \\2
         \\
     );
 }

@@ -102,7 +102,7 @@ pub const OnlyIf = struct {
     }
 
     /// A filesystem that keeps whole seconds (or two) rounds what we set.
-    fn sameTime(ours: i64, theirs: i64) bool {
+    pub fn sameTime(ours: i64, theirs: i64) bool {
         return theirs == ours or (@mod(theirs, 1000) == 0 and @abs(theirs - ours) <= 2000);
     }
 };

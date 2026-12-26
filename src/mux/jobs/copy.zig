@@ -23,6 +23,7 @@ const tree = @import("tree.zig");
 const mounts = @import("../../util/mounts.zig");
 const putAway = @import("trash.zig").putAway;
 const settling = @import("settle.zig");
+const OnlyIf = @import("../../filebrowser/transfer.zig").OnlyIf;
 const Settle = settling.Settle;
 
 // ── copy ────────────────────────────────────────────────────────
@@ -663,16 +664,22 @@ fn sizeTree(allocator: std.mem.Allocator, dir_path: []const u8, root: usize, ino
 
 /// Whether the file at `path` is what a power cut left of a copy of `e`: files get their names before one sync
 /// puts down what is in them. It has the time of the source then, and is empty or, on ext4, one hole of the right
-/// size. Nobody loses anything if it is taken for one by mistake.
+/// size. FAT and exFAT write the time beside the name with the text, so there an empty one may have any time.
+/// Nobody loses anything if a file is taken for one by mistake.
 fn unfinished(e: *const fsserve.Entry, path: []const u8, there: *const c.struct_stat) bool {
-    if (there.st_mode & c.S_IFMT != c.S_IFREG or !std.mem.eql(u8, e.kind, "file")) return false;
-    if (e.size == 0 or fsserve.mtimeNs(there) != e.mtime_ns) return false;
-    if (there.st_size == 0) return true;
-    if (there.st_size != e.size) return false;
+    if (there.st_mode & c.S_IFMT != c.S_IFREG or !std.mem.eql(u8, e.kind, "file") or e.size == 0) return false;
+    if (there.st_size != 0 and there.st_size != e.size) return false;
+    const ours = @divFloor(e.mtime_ns, 1_000_000);
+    const theirs = @divFloor(fsserve.mtimeNs(there), 1_000_000);
+    // FAT keeps whole seconds, and exFAT 10 ms.
+    const same_time = OnlyIf.sameTime(ours, theirs) or theirs == ours - @mod(ours, 10);
+    if (there.st_size == 0 and same_time) return true;
+    if (there.st_size != 0 and !same_time) return false;
     var z: [4096]u8 = undefined;
     const fd = c.open(pathz.pathZ(&z, path) catch return false, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK);
     if (fd < 0) return false;
     defer _ = c.close(fd);
+    if (there.st_size == 0) return platform.diskOf(fd).kind == .bare;
     // A hole that somebody has read is in memory, and counts as data then.
     return platform.readFromDisk(fd) and platform.nextData(fd, 0) == null;
 }
