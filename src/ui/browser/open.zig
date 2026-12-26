@@ -347,7 +347,7 @@ pub fn launchViewer(self: *BrowserView, tab: *BTab, current: []const u8) void {
         _ = c.unlink(manifest_path.ptr);
         return;
     };
-    if (!siblingapp.start(.viewer, &.{manifest_arg}, null)) {
+    if (!siblingapp.start(.viewer, &.{manifest_arg}, .{})) {
         _ = c.unlink(manifest_path.ptr);
         self.setStatus("could not launch Sketerm Viewer");
     } else {
@@ -367,7 +367,7 @@ pub fn launchViewer(self: *BrowserView, tab: *BTab, current: []const u8) void {
 /// `spec` is host-qualified (`local:/path` or `host:/path`), so a
 /// recording on a remote tab plays from that host's daemon.
 pub fn launchCastPlayer(self: *BrowserView, spec: []const u8) void {
-    if (!siblingapp.start(.terminal, &.{ "play", spec }, null)) {
+    if (!siblingapp.start(.terminal, &.{ "play", spec }, .{})) {
         self.setStatus("could not launch the Sketerm cast player");
         return;
     }

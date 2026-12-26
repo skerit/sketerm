@@ -14,6 +14,8 @@ const file_transfers = @import("file_transfers.zig");
 const webgroup = @import("webgroup.zig");
 const Terminal = @import("../terminal.zig").Terminal;
 const files_entry = @import("../filebrowser/entry.zig");
+const BrowserView = @import("browser.zig").BrowserView;
+const remotectl = @import("remotectl.zig");
 const browser_commands = @import("browser/commands.zig");
 const input = @import("input.zig");
 const logActionError = winmod.logActionError;
@@ -63,6 +65,42 @@ pub fn newBrowserTabFromReveal(self: *Window, origin: ?*Pane, spec: ?[]const u8,
     };
     self.installBrowserHooks(bv);
     if (reveal) |target| bv.queueReveal(target);
+}
+
+/// The file browser `win` has in front, else one of its others.
+pub fn frontBrowser(win: *Window) ?*BrowserView {
+    if (win.selectedTabPane()) |pane| if (BrowserView.fromPane(pane)) |bv| return bv;
+    for (win.panes.items) |pane| if (BrowserView.fromPane(pane)) |bv| return bv;
+    return null;
+}
+
+/// A folder another program hands to the running file manager: a tab of the
+/// window used last, the one that shows it already if there is one. That window
+/// comes forward.
+pub fn openFolder(self: *Window, spec: []const u8, reveal: ?[]const u8) !void {
+    const wins = try remotectl.liveWindows(self.allocator, c.gtk_window_get_application(@ptrCast(self.app_window)));
+    defer self.allocator.free(wins);
+    const bv = for (wins) |win| {
+        if (win.destroying) continue;
+        if (frontBrowser(win)) |bv| break bv;
+    } else {
+        _ = try self.openFilesWindow(spec, reveal);
+        return;
+    };
+    var spec_buf: [@import("browser.zig").SPEC_BUF_LEN]u8 = undefined;
+    try bv.showFolder(files_entry.parentIfFile(&spec_buf, spec));
+    if (reveal) |target| bv.queueReveal(target);
+    showBrowser(bv);
+}
+
+/// Bring `bv` to the front: its face in the pane, the pane's tab, the window.
+pub fn showBrowser(bv: *BrowserView) void {
+    const win = bv.ownerWindow() orelse return;
+    const pane = bv.pane orelse return;
+    if (tabPageForPane(win, pane)) |page| c.adw_tab_view_set_selected_page(win.tab_view, page);
+    if (!pane.browserFaceVisible()) pane.setBrowserVisible(true);
+    win.present();
+    bv.focusListing();
 }
 
 /// In the file manager's windows a tab is a folder, so the tab keys and

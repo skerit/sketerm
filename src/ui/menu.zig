@@ -100,6 +100,7 @@ const MENU = [_]Item{
         .{ .label = "Browse Here in Pane", .icon = "folder-open-symbolic", .action = .files_browse_here },
         .{ .label = "Browse Here in New Tab", .icon = "folder-new-symbolic", .action = .new_browser_tab },
         .{ .label = "Open in Sketerm Files", .icon = "system-file-manager-symbolic", .action = .files_open_app },
+        .{ .label = "Open in New Sketerm Files Window", .icon = "window-new-symbolic", .action = .files_open_window },
     } } },
     .{ .submenu = .{ .label = "Pane", .icon = "view-grid-symbolic", .items = &.{
         .{ .label = "Zoom / Unzoom Pane", .icon = "view-fullscreen-symbolic", .action = .zoom_pane },

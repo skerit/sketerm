@@ -317,10 +317,7 @@ pub fn openViewers(allocator: std.mem.Allocator, app: ?*c.GtkApplication) bool {
 
 /// The compositor gives the keys to a new window only for a token, which only a program that has them can get.
 fn takeToken() void {
-    const display = c.gdk_display_get_default() orelse return;
-    const context = c.gdk_display_get_app_launch_context(display) orelse return;
-    defer c.g_object_unref(context);
-    const got = c.g_app_launch_context_get_startup_notify_id(@ptrCast(@alignCast(context)), null, null) orelse return;
+    const got = @import("siblingapp.zig").activationToken() orelse return;
     defer c.g_free(got);
     token = gpa.dupeSentinel(u8, std.mem.span(got), 0) catch null;
 }

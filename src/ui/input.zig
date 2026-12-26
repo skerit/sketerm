@@ -502,6 +502,7 @@ pub fn actionLabel(a: Action) []const u8 {
         .mux_kill => "Kill mux session",
         .files_browse_here => "Browse files here (this pane)",
         .files_open_app => "Open this directory in Sketerm Files",
+        .files_open_window => "Open this directory in a new Sketerm Files window",
         .show_scrollback => "Show scrollback in pager",
         .new_durable_tab => "New durable tab (mux)",
         .new_browser_tab => "New file browser tab",

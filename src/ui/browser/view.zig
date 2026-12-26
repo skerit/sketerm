@@ -75,6 +75,8 @@ const input = @import("../input.zig");
 const Window = @import("../window.zig").Window;
 const locbar = @import("locbar.zig");
 const mediacols = @import("mediacols.zig");
+const files_entry = @import("../../filebrowser/entry.zig");
+const hostEq = @import("../../filebrowser/paths.zig").hostEq;
 const parseSpec = @import("../../filebrowser/paths.zig").parseSpec;
 const selmod = @import("selection.zig");
 const tabsmod = @import("tabs.zig");
@@ -967,13 +969,20 @@ pub const BrowserView = struct {
 
     fn openStartSpec(self: *BrowserView, start_spec: ?[]const u8) void {
         const home = if (c.getenv("HOME")) |h| std.mem.span(@as([*:0]const u8, @ptrCast(h))) else "/";
-        if (start_spec) |sp| {
-            const loc = parseSpec(sp);
-            const path = if (loc.path.len > 0 and loc.path[0] == '/') loc.path else home;
-            _ = self.newTab(loc.host, path);
-        } else {
-            _ = self.newTab(null, home);
+        const place = files_entry.placeOf(start_spec orelse "") orelse return {
+            _ = self.newTab(if (start_spec) |sp| parseSpec(sp).host else null, home);
+        };
+        _ = self.newTab(place.host, place.path);
+    }
+
+    /// Show the tab that is on the folder `spec` names, or open one there.
+    pub fn showFolder(self: *BrowserView, spec: []const u8) !void {
+        const place = files_entry.placeOf(spec) orelse return error.NoPath;
+        for (self.tabs.items, 0..) |tab, i| {
+            if (!tabsmod.snapshotable(tab) or tab.root.gone or tab.usage != null) continue;
+            if (hostEq(tab.hc.host, place.host) and std.mem.eql(u8, tab.root.path, place.path)) return tabsmod.showTabAt(self, i);
         }
+        if (self.newTab(place.host, place.path) == null) return error.OutOfMemory;
     }
 
     /// Allocate the view and load its persisted user state (places,

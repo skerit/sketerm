@@ -46,10 +46,8 @@ const App = struct {
     /// dedicated file-manager identity. Says nothing about browser
     /// FACES: a browser pane inside a terminal window is unrelated.
     mode: Mode = .terminal,
-    /// Start location for the file-manager window (owned).
-    files_path: ?[]const u8 = null,
-    /// File selected after the next Files window's streamed listing arrives.
-    files_reveal: ?[]const u8 = null,
+    /// Where the file manager's next window or tab starts.
+    files_request: ?files_entry.Owned = null,
     /// Ordered resource batch for the next standalone Viewer window.
     viewer_batch: ?viewer.Batch = null,
     /// Cast files (`sketerm play`) to open on the next activate, each
@@ -82,12 +80,16 @@ else
 const FILES_HELP =
     \\  sketerm files [spec]   File browser as its OWN application
     \\                         ("Sketerm Files", own icon and taskbar
-    \\                         entry, id dev.sker.sketerm.files): each
-    \\                         invocation opens a browser window there,
-    \\                         never touching a running terminal.
+    \\                         entry, id dev.sker.sketerm.files), never
+    \\                         touching a running terminal. With a spec
+    \\                         the folder becomes a tab of the window
+    \\                         used last (or the tab that shows it
+    \\                         already comes forward); without one, and
+    \\                         with --new-window, a window opens.
     \\                         spec = /path, host:/path, udp:host:/path,
     \\                         local:/path or a file:// URI (a file
-    \\                         opens its parent directory).
+    \\                         opens its parent directory;
+    \\                         --select=<file> also selects it).
     \\  sketerm files --here [spec]
     \\                         Turn the pane you typed this in INTO a
     \\                         browser (its shell stays underneath, one
@@ -660,8 +662,7 @@ fn run(init: std.process.Init.Minimal) u8 {
             .window => {
                 g_app.mode = .files;
                 Window.setFilesIdentity();
-                if (req.spec) |s| g_app.files_path = files_entry.normalizeArgAlloc(allocator, s) catch null;
-                if (req.reveal) |s| g_app.files_reveal = files_entry.normalizeArgAlloc(allocator, s) catch null;
+                g_app.files_request = .of(allocator, req);
             },
         }
     }
@@ -1013,8 +1014,8 @@ fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _:
     }
 
     // A `sketerm files [spec]` forwarded into the running FILE-MANAGER
-    // instance: remember the requested location so activate opens a
-    // window there. Only this identity ever grows a browser window from
+    // instance: remember the requested location so activate opens it
+    // there. Only this identity ever grows a browser window from
     // the command line -- a terminal instance is left alone.
     if (g_app.mode == .files) {
         const args = g_app.allocator.alloc([]const u8, @intCast(argc)) catch return 1;
@@ -1023,11 +1024,8 @@ fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _:
             const raw = argv_raw[index] orelse break;
             args[index] = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
         }
-        const request = files_entry.parse(args);
-        if (g_app.files_path) |old| g_app.allocator.free(old);
-        if (g_app.files_reveal) |old| g_app.allocator.free(old);
-        g_app.files_path = if (request) |req| if (req.spec) |s| files_entry.normalizeArgAlloc(g_app.allocator, s) catch null else null else null;
-        g_app.files_reveal = if (request) |req| if (req.reveal) |s| files_entry.normalizeArgAlloc(g_app.allocator, s) catch null else null else null;
+        if (g_app.files_request) |*old| old.deinit();
+        g_app.files_request = if (files_entry.parse(args)) |req| .of(g_app.allocator, req) else null;
     } else if (g_app.mode == .editor) {
         const args = g_app.allocator.alloc([]const u8, @intCast(argc)) catch return 1;
         defer g_app.allocator.free(args);
@@ -1237,15 +1235,14 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
     }
 
     // Launching an already-running identity again = one more window,
-    // the normal GApplication behaviour.
+    // the normal GApplication behaviour. A folder or an address that
+    // comes along goes to the window that is open.
     if (Window.any()) |beside| {
         if (g_app.mode == .files) {
-            const spec = takeFilesPath();
-            defer if (spec) |s| g_app.allocator.free(s);
-            const reveal = takeFilesReveal();
-            defer if (reveal) |s| g_app.allocator.free(s);
-            _ = beside.openFilesWindow(spec, reveal) catch |err|
-                std.debug.print("sketerm: files window failed: {s}\n", .{@errorName(err)});
+            var req = takeFilesRequest();
+            defer req.deinit();
+            const opened = if (req.joins()) beside.openFolder(req.spec.?, req.reveal) else if (beside.openFilesWindow(req.spec, req.reveal)) |_| {} else |err| err;
+            opened catch |err| std.debug.print("sketerm: the file manager could not open it: {s}\n", .{@errorName(err)});
         } else if (g_app.mode == .web) {
             var req = takeWebRequest();
             defer req.deinit();
@@ -1311,11 +1308,10 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
 
     if (g_app.mode == .files) {
         // The browser tab IS the window's content: no stray shell tab.
-        const spec = takeFilesPath();
-        defer if (spec) |s| g_app.allocator.free(s);
-        const reveal = takeFilesReveal();
-        defer if (reveal) |s| g_app.allocator.free(s);
-        if (!loaded or spec != null) window.newBrowserTabFromReveal(null, spec, reveal) catch |err| {
+        var req = takeFilesRequest();
+        defer req.deinit();
+        const opened = if (!loaded) window.newBrowserTabFromReveal(null, req.spec, req.reveal) else if (req.spec) |spec| window.openFolder(spec, req.reveal) else {};
+        opened catch |err| {
             std.debug.print("sketerm: files tab failed: {s}\n", .{@errorName(err)});
             return;
         };
@@ -1344,19 +1340,13 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
     if (g_app.mode == .terminal) @import("ui/machinewatch.zig").start(g_app.allocator, app.?);
 }
 
-/// Take the pending `sketerm files [spec]` start location OUT of the
-/// app state: ownership moves to the caller (which frees it), so a
-/// later invocation with no spec cannot inherit this one's.
-fn takeFilesPath() ?[]const u8 {
-    const p = g_app.files_path;
-    g_app.files_path = null;
-    return p;
-}
-
-fn takeFilesReveal() ?[]const u8 {
-    const value = g_app.files_reveal;
-    g_app.files_reveal = null;
-    return value;
+/// Take the pending `sketerm files [spec]` request OUT of the app
+/// state: ownership moves to the caller (which frees it), so a later
+/// invocation with no spec cannot inherit this one's.
+fn takeFilesRequest() files_entry.Owned {
+    const req = g_app.files_request orelse return .{ .allocator = g_app.allocator };
+    g_app.files_request = null;
+    return req;
 }
 
 fn takeWebRequest() web_app.Request {
@@ -1412,8 +1402,8 @@ fn releaseRequests() void {
     g_app.editor_request = null;
     if (g_app.web_request) |*req| req.deinit();
     g_app.web_request = null;
-    if (takeFilesPath()) |path| g_app.allocator.free(path);
-    if (takeFilesReveal()) |path| g_app.allocator.free(path);
+    var files = takeFilesRequest();
+    files.deinit();
 }
 
 fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {

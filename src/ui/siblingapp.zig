@@ -60,15 +60,40 @@ fn argvOf(arena: std.mem.Allocator, exe: [:0]const u8, sibling: ?[:0]const u8, w
     return argv.toOwnedSliceSentinel(arena, null);
 }
 
+/// Leave to come to the front, for the program about to be started: a second
+/// start hands it on to the one that runs, which without it only blinks in the
+/// task bar. The compositor gives it for a click of ours that is just over, so
+/// ask before anything is waited for. Null where there is no such thing; else
+/// `g_free` it.
+pub fn activationToken() ?[*:0]u8 {
+    const display = c.gdk_display_get_default() orelse return null;
+    const context = c.gdk_display_get_app_launch_context(display) orelse return null;
+    defer c.g_object_unref(context);
+    return c.g_app_launch_context_get_startup_notify_id(@ptrCast(@alignCast(context)), null, null);
+}
+
+pub const How = struct {
+    /// A variable the program gets besides ours.
+    env: ?struct { name: [*:0]const u8, value: [*:0]const u8 } = null,
+    /// An `activationToken` asked for earlier; null asks for one now.
+    token: ?[*:0]const u8 = null,
+};
+
 /// Start `which` with `args`; a file name in them is in the text form.
-/// `envp` null inherits ours. @return false when the spawn itself failed.
-pub fn start(which: Identity, args: []const []const u8, envp: [*c][*c]u8) bool {
+/// @return false when the spawn itself failed.
+pub fn start(which: Identity, args: []const []const u8, how: How) bool {
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
     defer arena_state.deinit();
     var exe_buf: [4096:0]u8 = undefined;
     const exe = platform.exePathZ(&exe_buf) orelse return false;
     var sibling_buf: [4096:0]u8 = undefined;
     const argv = argvOf(arena_state.allocator(), exe, siblingBinary(which.binary(), exe, &sibling_buf), which, args) catch return false;
+    const asked = if (how.token == null) activationToken() else null;
+    defer if (asked) |token| c.g_free(token);
+    var envp = c.g_get_environ();
+    defer c.g_strfreev(envp);
+    if (how.token orelse asked) |token| envp = c.g_environ_setenv(envp, "XDG_ACTIVATION_TOKEN", token, 1);
+    if (how.env) |extra| envp = c.g_environ_setenv(envp, extra.name, extra.value, 1);
     var gerr: [*c]c.GError = null;
     if (c.g_spawn_async(null, @ptrCast(argv.ptr), envp, @intCast(c.G_SPAWN_DEFAULT), null, null, null, &gerr) == 0) {
         if (gerr != null) c.g_error_free(gerr);
@@ -100,10 +125,11 @@ pub fn openInEditor(spec: []const u8, line: ?usize, opts: EditorOpen) bool {
     }
     args[n] = spec;
     n += 1;
-    return start(.editor, args[0..n], null);
+    return start(.editor, args[0..n], .{});
 }
 
-/// Show `spec` (a file) selected inside a Sketerm Files window.
+/// Show `spec` (a file) selected in its folder in Sketerm Files: a tab of the
+/// window that is open, else a window.
 pub fn showInFiles(spec: []const u8) bool {
     const loc = paths.parseSpec(spec);
     if (loc.path.len >= 3800) return false;
@@ -112,7 +138,7 @@ pub fn showInFiles(spec: []const u8) bool {
     const parent_spec = paths.formatSpec(&parent_buf, loc.host, parent);
     var select_buf: [paths.SPEC_BUF_LEN]u8 = undefined;
     const select = std.fmt.bufPrint(&select_buf, "--select={s}", .{spec}) catch return false;
-    return start(.files, &.{ parent_spec, select }, null);
+    return start(.files, &.{ parent_spec, select }, .{});
 }
 
 test "a name leaves as the bytes of the file and is the same text at the other end" {

@@ -147,8 +147,11 @@ pub const Action = enum {
     mux_kill,
     /// Give the focused pane a file-browser face at its cwd.
     files_browse_here,
-    /// Open the focused pane's cwd in the Sketerm Files application.
+    /// Open the focused pane's cwd in the Sketerm Files application: a
+    /// tab of the window that is open there, else a window.
     files_open_app,
+    /// Like `files_open_app`, always as a window of its own.
+    files_open_window,
     /// Dump scrollback + visible screen to a temp file and open it
     /// in a pager (`less -R +G`, or `$PAGER`) in a new tab. Kitty's
     /// show_scrollback equivalent.

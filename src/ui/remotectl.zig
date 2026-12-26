@@ -1380,6 +1380,7 @@ fn paneRoute(action: input.Action) PaneRoute {
         .mux_kill,
         .files_browse_here,
         .files_open_app,
+        .files_open_window,
         => .focus_derived,
     };
 }

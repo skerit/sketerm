@@ -37,10 +37,53 @@ pub const Request = struct {
     spec: ?[]const u8 = null,
     /// Host-qualified file to select after the parent directory streams in.
     reveal: ?[]const u8 = null,
+    /// `--new-window`: a window of its own, also while one is open that
+    /// the folder would otherwise become a tab of.
+    new_window: bool = false,
     /// `--help` / `-h` after the subcommand: print the usage text and
     /// do nothing else, whatever the mode says.
     help: bool = false,
 };
+
+/// A request with texts of its own, kept until there is a window for it.
+pub const Owned = struct {
+    allocator: std.mem.Allocator,
+    spec: ?[]u8 = null,
+    reveal: ?[]u8 = null,
+    new_window: bool = false,
+
+    /// `req`'s locations came from outside: they become text here.
+    pub fn of(allocator: std.mem.Allocator, req: Request) Owned {
+        return .{
+            .allocator = allocator,
+            .spec = if (req.spec) |s| normalizeArgAlloc(allocator, s) catch null else null,
+            .reveal = if (req.reveal) |s| normalizeArgAlloc(allocator, s) catch null else null,
+            .new_window = req.new_window,
+        };
+    }
+
+    pub fn deinit(self: *Owned) void {
+        if (self.spec) |s| self.allocator.free(s);
+        if (self.reveal) |s| self.allocator.free(s);
+        self.* = undefined;
+    }
+
+    /// Whether it goes to the window that is open. Without a folder it is
+    /// the launcher that was clicked, which asks for another window.
+    pub fn joins(self: *const Owned) bool {
+        return self.spec != null and !self.new_window;
+    }
+};
+
+/// The folder a location from outside names: on the computer it says, else on
+/// this one, whatever the tab on screen shows. Null when it has no full path.
+pub fn placeOf(spec: []const u8) ?struct { host: ?[]const u8, path: []const u8 } {
+    if (spec.len == 0) return null;
+    const loc = paths.parseSpec(spec);
+    if (loc.path.len == 0 or loc.path[0] != '/') return null;
+    const trimmed = std.mem.trimEnd(u8, loc.path, "/");
+    return .{ .host = loc.host, .path = if (trimmed.len == 0) "/" else trimmed };
+}
 
 /// Parse a `sketerm files ...` invocation out of a full argv (argv[0]
 /// included). Returns null when this is not a files invocation. Tokens
@@ -70,6 +113,8 @@ pub fn parse(args: []const []const u8) ?Request {
             req.mode = .tab;
         } else if (std.mem.eql(u8, a, "--window")) {
             req.mode = .window;
+        } else if (std.mem.eql(u8, a, "--new-window")) {
+            req.new_window = true;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             req.help = true;
         } else if (std.mem.startsWith(u8, a, "--select=")) {
@@ -234,6 +279,35 @@ test "files entry: mode flags and spec" {
 
     // --window is the explicit spelling of the default.
     try std.testing.expectEqual(Mode.window, parse(&.{ "sketerm", "files", "--window" }).?.mode);
+}
+
+test "files entry: a folder joins the open window unless a window of its own is asked for" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { args: []const []const u8, joins: bool }{
+        .{ .args = &.{"sketerm-files"}, .joins = false },
+        .{ .args = &.{ "sketerm-files", "--new-window" }, .joins = false },
+        .{ .args = &.{ "sketerm-files", "/srv" }, .joins = true },
+        .{ .args = &.{ "sketerm-files", "--new-window", "/srv" }, .joins = false },
+        .{ .args = &.{ "sketerm", "files", "file:///srv/a%20b", "--select=file:///srv/a%20b/c" }, .joins = true },
+    };
+    for (cases) |case| {
+        var owned: Owned = .of(a, parse(case.args).?);
+        defer owned.deinit();
+        try std.testing.expectEqual(case.joins, owned.joins());
+    }
+    var owned: Owned = .of(a, parse(cases[4].args).?);
+    defer owned.deinit();
+    try std.testing.expectEqualStrings("local:/srv/a b", owned.spec.?);
+    try std.testing.expectEqualStrings("local:/srv/a b/c", owned.reveal.?);
+}
+
+test "files entry: a location without a computer is on this one" {
+    try std.testing.expectEqual(@as(?[]const u8, null), placeOf("/srv/").?.host);
+    try std.testing.expectEqualStrings("/srv", placeOf("/srv/").?.path);
+    try std.testing.expectEqualStrings("/", placeOf("local:/").?.path);
+    try std.testing.expectEqualStrings("box", placeOf("box:/var").?.host.?);
+    try std.testing.expect(placeOf("photos") == null);
+    try std.testing.expect(placeOf("") == null);
 }
 
 test "files entry: reveal target is independent of start directory" {

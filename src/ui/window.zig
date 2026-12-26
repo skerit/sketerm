@@ -17,6 +17,7 @@ const modes_mod = @import("modes.zig");
 const winlayout_mod = @import("winlayout.zig");
 const winconfig_mod = @import("winconfig.zig");
 const quake = @import("quake.zig");
+const siblingapp = @import("siblingapp.zig");
 const termsinks_mod = @import("termsinks.zig");
 const tabchrome_mod = @import("tabchrome.zig");
 const Config = @import("../config.zig").Config;
@@ -1473,6 +1474,7 @@ pub const Window = struct {
     pub const newBrowserTab = winfaces.newBrowserTab;
     pub const newBrowserTabFrom = winfaces.newBrowserTabFrom;
     pub const newBrowserTabFromReveal = winfaces.newBrowserTabFromReveal;
+    pub const openFolder = winfaces.openFolder;
     pub const newWebTab = winfaces.newWebTab;
     pub const newWebTabAt = winfaces.newWebTabAt;
     pub const newSavedWebTab = winfaces.newSavedWebTab;
@@ -1575,12 +1577,13 @@ pub const Window = struct {
     /// location to the SEPARATE file-manager application by spawning
     /// our own executable as `sketerm files <spec>`. GApplication
     /// uniqueness forwards a second invocation into an already-running
-    /// files instance, so this either starts it or reaches it. The
+    /// files instance, which shows the folder in the window it has
+    /// open, or with `new_window` in another one. The
     /// child inherits this process's environment (an isolated test rig
     /// keeps its own XDG dirs / app id); without G_SPAWN_DO_NOT_REAP_CHILD
     /// GLib reaps the child itself, so no zombie and nothing for us to
     /// waitpid.
-    fn openInFilesApp(self: *Window) void {
+    fn openInFilesApp(self: *Window, new_window: bool) void {
         var spec_buf: [@import("browser.zig").SPEC_BUF_LEN]u8 = undefined;
         const spec: ?[]const u8 = if (self.focusedPane()) |p|
             paneBrowserSpec(p, &spec_buf)
@@ -1601,26 +1604,12 @@ pub const Window = struct {
             // transport ride a ticket".
             if (!@import("../mux/client.zig").udpTicketEligible(remote.host orelse "")) break :blk;
             const bare = @import("../filebrowser/paths.zig").browserHost(remote.host) orelse break :blk;
-            const launch = self.allocator.create(FilesLaunch) catch break :blk;
-            launch.* = .{
-                .allocator = self.allocator,
-                .spec = self.allocator.dupe(u8, spec.?) catch {
-                    self.allocator.destroy(launch);
-                    break :blk;
-                },
-                .host = self.allocator.dupe(u8, bare) catch {
-                    self.allocator.free(launch.spec);
-                    self.allocator.destroy(launch);
-                    break :blk;
-                },
-            };
+            const launch = FilesLaunch.create(self.allocator, spec.?, bare, new_window) catch break :blk;
             if (self.mintUdpTicket(bare, @ptrCast(launch), onFilesLaunchTicket)) return;
-            self.allocator.free(launch.spec);
-            self.allocator.free(launch.host);
-            self.allocator.destroy(launch);
+            launch.destroy();
         }
 
-        if (!spawnFilesProcess(spec, null, null)) {
+        if (!spawnFilesProcess(spec, new_window, .{})) {
             showToast(self, "Sketerm Files: launch failed");
         }
     }
@@ -1632,43 +1621,64 @@ pub const Window = struct {
         allocator: std.mem.Allocator,
         spec: []u8,
         host: []u8,
+        new_window: bool,
+        /// Asked for at the click, which is over when the ticket is there.
+        token: ?[*:0]u8,
+
+        fn create(allocator: std.mem.Allocator, spec: []const u8, host: []const u8, new_window: bool) !*FilesLaunch {
+            const self = try allocator.create(FilesLaunch);
+            errdefer allocator.destroy(self);
+            const own_spec = try allocator.dupe(u8, spec);
+            errdefer allocator.free(own_spec);
+            self.* = .{
+                .allocator = allocator,
+                .spec = own_spec,
+                .host = try allocator.dupe(u8, host),
+                .new_window = new_window,
+                .token = siblingapp.activationToken(),
+            };
+            return self;
+        }
+
+        fn destroy(self: *FilesLaunch) void {
+            if (self.token) |token| c.g_free(token);
+            self.allocator.free(self.spec);
+            self.allocator.free(self.host);
+            self.allocator.destroy(self);
+        }
     };
 
     fn onFilesLaunchTicket(ctx: ?*anyopaque, ticket: ?@import("../mux/client.zig").UdpTicket) void {
         const l = cast.userData(FilesLaunch, ctx);
-        const host: ?[]const u8 = if (ticket != null) l.host else null;
-        if (!spawnFilesProcess(l.spec, host, ticket)) {
+        defer l.destroy();
+        var how: siblingapp.How = .{ .token = l.token };
+        // The ticket rides the child's environment.
+        var ticket_buf: [512:0]u8 = undefined;
+        if (ticket) |t| {
+            if (std.fmt.bufPrintSentinel(&ticket_buf, "{s} {d} {s}", .{ l.host, t.port, t.keyhex() }, 0)) |v|
+                how.env = .{ .name = "SKETERM_UDP_TICKET", .value = v.ptr }
+            else |_| {}
+        }
+        if (!spawnFilesProcess(l.spec, l.new_window, how)) {
             std.debug.print("sketerm: files launch failed (deferred spawn)\n", .{});
         }
-        l.allocator.free(l.spec);
-        l.allocator.free(l.host);
-        l.allocator.destroy(l);
     }
 
-    /// Spawn the files application. Window-independent (callable from
-    /// a deferred callback after the spawning Window closed). A
-    /// non-null ticket rides $SKETERM_UDP_TICKET in the child's env.
-    fn spawnFilesProcess(
-        spec: ?[]const u8,
-        ticket_host: ?[]const u8,
-        ticket: ?@import("../mux/client.zig").UdpTicket,
-    ) bool {
-        // The `sketerm-files` binary is preferred: taskbars that match
-        // windows by process see a distinct executable instead of
-        // `sketerm files`, which they merge with the terminal's entry.
-        // A ticket rides the child's env; envp == null keeps plain
-        // inheritance (isolated test rigs keep their XDG dirs / app id).
-        var envp: [*c][*c]c.gchar = null;
-        var ticket_buf: [512:0]u8 = undefined;
-        if (ticket) |t| if (ticket_host) |h| {
-            if (std.fmt.bufPrintSentinel(&ticket_buf, "{s} {d} {s}", .{ h, t.port, t.keyhex() }, 0)) |v| {
-                envp = c.g_environ_setenv(c.g_get_environ(), "SKETERM_UDP_TICKET", v.ptr, 1);
-            } else |_| {}
-        };
-        defer if (envp != null) c.g_strfreev(envp);
-
-        const start = @import("siblingapp.zig").start;
-        return if (spec) |s| start(.files, &.{s}, envp) else start(.files, &.{}, envp);
+    /// Start the files application on `spec`. Window-independent
+    /// (callable from a deferred callback after the spawning Window
+    /// closed).
+    fn spawnFilesProcess(spec: ?[]const u8, new_window: bool, how: siblingapp.How) bool {
+        var args: [2][]const u8 = undefined;
+        var n: usize = 0;
+        if (new_window) {
+            args[n] = "--new-window";
+            n += 1;
+        }
+        if (spec) |s| {
+            args[n] = s;
+            n += 1;
+        }
+        return siblingapp.start(.files, args[0..n], how);
     }
 
     /// Last-reported cwd of the focused pane (OSC 7), or null if no
@@ -2151,8 +2161,9 @@ pub const Window = struct {
         return win;
     }
 
-    /// A repeat launch of the file-manager identity (`sketerm files`
-    /// again): another browser window, the way a file manager behaves.
+    /// A repeat launch of the file-manager identity without a folder
+    /// (`sketerm files` again): another browser window, the way a file
+    /// manager behaves; one with a folder is `openFolder`.
     /// Inherits this window's config; wears the files title/icon because
     /// the whole PROCESS does.
     pub fn openFilesWindow(self: *Window, spec: ?[]const u8, reveal: ?[]const u8) !*Window {
@@ -3775,7 +3786,8 @@ fn onShortcut(ctx: ?*anyopaque, action: @import("input.zig").Action) void {
         .download_file => if (self.focusedPane()) |p| @import("remote_browser.zig").open(self, p),
         .files_browse_here => if (self.focusedPane()) |p| self.openBrowserHere(p, null) catch |err|
             logActionError("files_browse_here", err),
-        .files_open_app => self.openInFilesApp(),
+        .files_open_app => self.openInFilesApp(false),
+        .files_open_window => self.openInFilesApp(true),
         // Reached only when the pane holds no link captured by its
         // context menu: the verbs act on what the menu was raised on.
         .open_link, .copy_link => showToast(self, "No link here. Right-click a link to open or copy it."),

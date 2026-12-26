@@ -22,6 +22,7 @@ const commands = @import("commands.zig");
 const cssutil = @import("../cssutil.zig");
 const menu = @import("menu.zig");
 const places_ui = @import("places.zig");
+const winfaces = @import("../winfaces.zig");
 const cast = @import("../../util/cast.zig");
 
 const Which = enum { file, edit, view, go, bookmarks, help };
@@ -125,18 +126,6 @@ pub fn build(allocator: std.mem.Allocator, win: *Window, app_window: *c.GtkWidge
     _ = c.g_signal_connect_data(keys, "key-pressed", @ptrCast(&onBarKey), @ptrCast(state), null, c.G_CONNECT_DEFAULT);
     c.gtk_widget_add_controller(app_window, @ptrCast(keys));
     return bar;
-}
-
-/// The browser view menu verbs act on: the focused pane's, else the
-/// first pane that wears one.
-fn activeBrowser(win: *Window) ?*BrowserView {
-    if (win.focusedPane()) |pane| {
-        if (BrowserView.fromPane(pane)) |bv| return bv;
-    }
-    for (win.panes.items) |pane| {
-        if (BrowserView.fromPane(pane)) |bv| return bv;
-    }
-    return null;
 }
 
 fn browserPane(win: *Window, browser: ?*BrowserView) ?*Pane {
@@ -318,7 +307,7 @@ fn closeActive(state: *BarState, clear_target: bool) void {
 
 fn switchMenu(ctx: *BarCtx, button: *c.GtkWidget) void {
     const had_menu = ctx.state.active_popover != null;
-    if (!had_menu) ctx.state.target_pane = browserPane(ctx.win, activeBrowser(ctx.win));
+    if (!had_menu) ctx.state.target_pane = browserPane(ctx.win, winfaces.frontBrowser(ctx.win));
     closeActive(ctx.state, false);
     const pop = openMenu(@ptrCast(@alignCast(button)), ctx) orelse return;
     ctx.state.active_button = button;
