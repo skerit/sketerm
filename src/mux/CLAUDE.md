@@ -76,12 +76,11 @@ alone: pids are reused.
 
 GUI side: `Terminal.initRemote` has no PTY/worker — the socket is watched via `g_unix_fd_add`,
 EVENTS apply directly, SNAPSHOT swaps `terminal.screen` wholesale and re-wires the sink.
-`writeRaw`/`requestResize` abstract PTY-vs-socket; **nothing in `src/ui` touches
-`terminal.pty`**. Remote terminals have `child_pid = -1`; `Pty.reap`/`Pty.closeAndReap` guard on
-`child_pid <= 0` — do not remove, or the exit poller calls `waitpid(-1)` and reaps arbitrary GUI
-children. Host strings: `null` = local, `"user@box"` = automatic, `"ssh:box"` = SSH, `"udp:box"`
-= UDP, `"tor:box"` = forced Tor-routed SSH, `"route:a/b#key"` = a route (above), `"sock:/path"`
-= a local daemon socket.
+`writeRaw`/`requestResize` send frames; the GUI holds no `Pty` at all. In the daemon `Pty.reap`
+sets `child_pid = -1`, and `Pty.reap`/`Pty.closeAndReap` guard on `child_pid <= 0`: do not
+remove that, or a reaped pty calls `waitpid(-1)` and reaps another child. Host strings: `null`
+= local, `"user@box"` = automatic, `"ssh:box"` = SSH, `"udp:box"` = UDP, `"tor:box"` = forced
+Tor-routed SSH, `"route:a/b#key"` = a route (above), `"sock:/path"` = a local daemon socket.
 
 User entry points: `sketerm ssh [-u] <host>`, `sketerm mux [host] [list|attach <name>|new|kill
 <name>]`, bare `sketerm mux` = TUI picker, "New Durable Tab" in the palette.

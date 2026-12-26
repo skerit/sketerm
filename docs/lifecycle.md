@@ -189,12 +189,10 @@ remote `--proxy` bootstrap, and a foreign listener on the path.
 ## PTY spawn (worker side)
 
 `Pty.spawn` in `src/pty.zig` is called only from
-`src/mux/daemon_sessions.zig` when a session is created. `src/pty.zig`
-is compiled into both binaries, and `build_options.glib` gates the two
-places where it would otherwise need a main loop: the POLLOUT write
-watch (`queueBytes`) and the asynchronous child reaper
-(`closeAndReapAsync`). In the daemon both fall back to bounded blocking
-loops.
+`src/mux/daemon_sessions.zig` when a session is created: only daemons own
+PTYs, and `src/pty.zig` is free of GLib. Reaping a closed session's child
+(`closeAndReap`) is a bounded wait: about 300 ms after the hangup, 200 ms
+after SIGTERM, then SIGKILL, both to the whole process group.
 
 Sequence, in `Pty.spawn` order:
 
@@ -230,13 +228,13 @@ Gotchas that are easy to undo:
 - **The daemon sets `O_NONBLOCK` on the master a second time**, in
   `daemon_sessions.zig`, right after spawn. Its poll loop does bounded
   read rounds and cannot afford a blocking master.
-- **`writeAll` never blocks or spins.** `src/pty.zig` is GLib-free (only
-  daemons own PTYs): the per-Pty write queue (`WRITE_QUEUE_CAP`, 1 MiB) is
-  drained by `flushQueue` when the daemon's poll loop sees POLLOUT on the
-  session entry (`Daemon.tick` -> `flushSessionInput`). The only refusal is
-  the cap, reported through `WriteResult.first_drop` / `Flush.drained` so
-  the daemon logs it (a spin-then-drop fallback silently truncated pastes
-  into a slow child once).
+- **`writeAll` never blocks or spins.** The per-Pty write queue
+  (`WRITE_QUEUE_CAP`, 1 MiB) is drained by `flushQueue` when the
+  daemon's poll loop sees POLLOUT on the session entry (`Daemon.tick` ->
+  `flushSessionInput`). The only refusal is the cap, reported through
+  `WriteResult.first_drop` / `Flush.drained` so the daemon logs it (a
+  spin-then-drop fallback silently truncated pastes into a slow child
+  once).
 
 ## Window-size propagation
 
@@ -554,7 +552,10 @@ state:
   a syntax parse over its time budget (`src/ui/editorview.zig`), recovery
   records (`src/ui/editorjournal.zig`) and the list of open tabs
   (`src/ui/editorsession.zig`),
-- viewer file loads (`src/ui/viewer.zig`),
+- viewer file loads (`src/ui/viewer.zig`), and the read-ahead of a remote
+  video (`src/ui/remotestream.zig`): that one runs as long as the video
+  is open, and it and the stream share a counted `Fetch` that the last of
+  the two frees,
 - durable-tab restore and mux tab listing (`src/ui/muxtabs.zig`),
 - asking other computers what runs there, and ending a session
   (`src/ui/machinewatch.zig`),
