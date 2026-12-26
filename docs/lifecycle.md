@@ -387,6 +387,11 @@ blocking connect+attach and hands back through `g_idle_add`
 (`reconnectHandback` -> `reconnectDone`). Backoff doubles from 1 s and
 caps at 30 s (`RECONNECT`, a `util/backoff.zig` `Backoff`, unit-tested).
 
+A failed write says that the peer closed, not why. `writeFailed` reads what
+is still in the socket first: with an `.exit` or `.gone` among it the reader
+ends the session as it always does, and only without one is the transport
+lost.
+
 Three fences make that safe, and all three are needed:
 
 - The worker copies `drain: DrainHandle`. On the GUI thread, `reconnectDone`

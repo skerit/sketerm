@@ -809,8 +809,8 @@ pub const Terminal = struct {
         return self;
     }
 
-    /// One-shot idle: drain frames recvExpect buffered before the
-    /// fd watch existed. G_SOURCE_REMOVE either way.
+    /// One-shot idle: handle frames that were buffered outside the fd
+    /// watch (`recvExpect`, `writeFailed`). G_SOURCE_REMOVE either way.
     fn remoteIdleKick(user: ?*anyopaque) callconv(.c) c.gboolean {
         const term = DrainHandle.resolveUser(user) orelse return 0;
         const remote = term.remote orelse return 0;
@@ -852,7 +852,7 @@ pub const Terminal = struct {
         const remote = self.remote orelse return 0;
         remote.conn.flushQueued() catch {
             remote.write_watch_id = 0;
-            self.transportLost("queued mux write failed");
+            self.writeFailed("queued mux write failed");
             return 0;
         };
         if (remote.conn.wbuf.items.len == 0) {
@@ -985,6 +985,18 @@ pub const Terminal = struct {
         if (remote.fs_reads.items.len != 0 or remote.fs_read_timer == 0) return;
         _ = c.g_source_remove(remote.fs_read_timer);
         remote.fs_read_timer = 0;
+    }
+
+    /// A write that did not go out. The peer may have closed because the
+    /// session ended: a goodbye it left is read in its turn, from the main
+    /// loop (this can run inside the reader), and only without one is the
+    /// link broken and the session looked for again.
+    fn writeFailed(self: *Terminal, reason: []const u8) void {
+        const remote = self.remote orelse return;
+        if (!remote.isLive()) return;
+        if (!remote.conn.goodbyeArrived()) return self.transportLost(reason);
+        if (remote.idle_kick_id == 0)
+            remote.idle_kick_id = c.g_idle_add(@ptrCast(&remoteIdleKick), self.drain.userData());
     }
 
     /// Preserve the pane and frozen screen while reattaching its durable session.
@@ -1262,7 +1274,7 @@ pub const Terminal = struct {
     /// Shared reattach epilogue: install the job's connection, commit or
     /// resend the pending rename, re-arm the watch and replay the latest
     /// resize. Returns false when a replayed write already lost the NEW
-    /// transport (transportLost has then restarted the cycle).
+    /// transport (writeFailed has then restarted the cycle).
     fn installReattachedConn(self: *Terminal, remote: *Remote, job: *ReconnectJob) bool {
         remote.conn = job.conn orelse return false;
         job.conn = null;
@@ -1713,7 +1725,7 @@ pub const Terminal = struct {
         const json = std.mem.trimEnd(u8, response, "\r\n");
         if (json.len == 0) return;
         remote.conn.queuePanelReply(request_id, json) catch {
-            self.transportLost("panel reply write failed");
+            self.writeFailed("panel reply write failed");
             return;
         };
         self.armRemoteWriteWatch();
@@ -1921,7 +1933,7 @@ pub const Terminal = struct {
         if (!remote.canSend()) return;
         const pending = remote.pending_rename orelse return;
         remote.conn.sendJson(.rename, .{ .name = remote.session, .new_name = pending }) catch
-            self.transportLost("rename write failed");
+            self.writeFailed("rename write failed");
     }
 
     /// End the session after a clean daemon frame or an unrecoverable protocol error.
@@ -1984,7 +1996,7 @@ pub const Terminal = struct {
         if (!remote.canSend()) return;
         var hdr: [4]u8 = undefined;
         remote.conn.sendFrame(.chan_close, mux_wire.putChanHeader(&hdr, id)) catch
-            self.transportLost("channel-close write failed");
+            self.writeFailed("channel-close write failed");
     }
 
     fn chanOpen(self: *Terminal, payload: []const u8) void {
@@ -2043,7 +2055,7 @@ pub const Terminal = struct {
         payload.appendSlice(self.allocator, &idb) catch return;
         payload.appendSlice(self.allocator, units.items) catch return;
         remote.conn.sendFrame(.chan_data, payload.items) catch {
-            self.transportLost("audio transport write failed");
+            self.writeFailed("audio transport write failed");
         };
     }
 
@@ -2067,7 +2079,7 @@ pub const Terminal = struct {
         payload.appendSlice(self.allocator, out) catch return;
         aa.sink.clearOut();
         remote.conn.sendFrame(.chan_data, payload.items) catch {
-            self.transportLost("audio transport write failed");
+            self.writeFailed("audio transport write failed");
         };
     }
 
@@ -2156,7 +2168,7 @@ pub const Terminal = struct {
         // Ask the daemon to create the destination; we stream on "ready".
         remote.conn.sendJson(.file_open, .{ .xfer = up.xfer, .name = base, .size = size }) catch {
             self.finishUpload(.failed, "connection lost");
-            self.transportLost("upload request write failed");
+            self.writeFailed("upload request write failed");
             return;
         };
         self.emitUpload(.started, up, "");
@@ -2179,7 +2191,7 @@ pub const Terminal = struct {
         remote.conn.flushQueued() catch {
             up.idle_id = 0;
             self.finishUpload(.failed, "connection lost");
-            self.transportLost("upload write failed");
+            self.writeFailed("upload write failed");
             return 0;
         };
         if (remote.conn.wbuf.items.len > 0) {
@@ -2362,7 +2374,7 @@ pub const Terminal = struct {
         remote.download = dl;
         remote.conn.sendJson(.file_get, .{ .xfer = dl.xfer, .path = path }) catch {
             self.finishDownload(.failed, "connection lost");
-            self.transportLost("download request write failed");
+            self.writeFailed("download request write failed");
             return;
         };
         self.emitDownload(.started, dl, "");
@@ -2457,7 +2469,7 @@ pub const Terminal = struct {
         remote.list_xfer = remote.upload_next_id;
         remote.upload_next_id += 1;
         remote.conn.sendJson(.file_list, .{ .xfer = remote.list_xfer, .path = path }) catch
-            self.transportLost("directory request write failed");
+            self.writeFailed("directory request write failed");
     }
 
     fn handleFileListing(self: *Terminal, payload: []const u8) void {
@@ -2502,7 +2514,7 @@ pub const Terminal = struct {
         const now = clock.nowMs();
         if (remote.host_list_sent_ms != 0 and now - remote.host_list_sent_ms < HOST_LIST_TIMEOUT_MS) return false;
         remote.conn.sendJson(.list, mux_wire.ListReq{ .scope = mux_wire.HOST_SCOPE }) catch {
-            self.transportLost("list request write failed");
+            self.writeFailed("list request write failed");
             return false;
         };
         remote.host_list_sent_ms = now;
@@ -2522,7 +2534,7 @@ pub const Terminal = struct {
     pub fn requestApps(self: *Terminal) void {
         const remote = self.remote orelse return;
         if (!remote.canSend()) return;
-        remote.conn.sendFrame(.app_list, "") catch self.transportLost("app-list write failed");
+        remote.conn.sendFrame(.app_list, "") catch self.writeFailed("app-list write failed");
     }
 
     /// Start recording this session as an asciicast v2 file. The file
@@ -2534,7 +2546,7 @@ pub const Terminal = struct {
         self.cancelTransportUpgrade();
         if (remote.pending_rename != null or remote.pending_record != 0) return;
         remote.pending_record = 1;
-        remote.conn.sendJson(.rec_start, .{ .path = path }) catch self.transportLost("record request write failed");
+        remote.conn.sendJson(.rec_start, .{ .path = path }) catch self.writeFailed("record request write failed");
     }
 
     pub fn requestRecordStop(self: *Terminal) void {
@@ -2543,7 +2555,7 @@ pub const Terminal = struct {
         self.cancelTransportUpgrade();
         if (remote.pending_rename != null or remote.pending_record != 0) return;
         remote.pending_record = 2;
-        remote.conn.sendFrame(.rec_stop, "") catch self.transportLost("record request write failed");
+        remote.conn.sendFrame(.rec_stop, "") catch self.writeFailed("record request write failed");
     }
 
     /// Ask this terminal's daemon for a UDP connection ticket (a
@@ -2565,9 +2577,9 @@ pub const Terminal = struct {
         remote.pending_ticket_cb = cb;
         remote.pending_ticket_ctx = ctx;
         remote.conn.sendJson(.udp_ticket_req, .{ .range = range }) catch {
-            // transportLost fails the slot (fires cb with null), so
-            // the contract holds even on an immediate write failure.
-            self.transportLost("udp ticket request write failed");
+            // A lost link or an ended session fails the slot (fires cb
+            // with null), so the contract holds on a write failure too.
+            self.writeFailed("udp ticket request write failed");
         };
         return true;
     }
@@ -2706,7 +2718,7 @@ pub const Terminal = struct {
         var buf: [96]u8 = undefined;
         const payload = cmd.encode(&buf) orelse return;
         remote.conn.sendFrame(.play_control, payload) catch {
-            self.transportLost("play control write failed");
+            self.writeFailed("play control write failed");
         };
     }
 
@@ -2750,7 +2762,7 @@ pub const Terminal = struct {
             &aw.writer,
         ) catch return;
         remote.conn.sendFrame(.control_req, aw.written()) catch {
-            self.transportLost("control request write failed");
+            self.writeFailed("control request write failed");
         };
     }
 
@@ -2884,7 +2896,7 @@ pub const Terminal = struct {
         payload.appendSlice(self.allocator, out) catch return;
         wa.host.clearOut();
         remote.conn.sendFrame(.chan_data, payload.items) catch {
-            self.transportLost("window transport write failed");
+            self.writeFailed("window transport write failed");
         };
     }
 
@@ -3014,7 +3026,7 @@ pub const Terminal = struct {
         payload.appendSlice(self.allocator, out) catch return;
         na.host.clearOut();
         remote.conn.sendFrame(.chan_data, payload.items) catch {
-            self.transportLost("app transport write failed");
+            self.writeFailed("app transport write failed");
         };
     }
 
@@ -3079,7 +3091,7 @@ pub const Terminal = struct {
         // nothing, so an old daemon that would accept it never sees it.
         if (r.view_only) return;
         if (!r.sendInput(bytes) and r.canSend())
-            self.transportLost("input write failed");
+            self.writeFailed("input write failed");
     }
 
     /// Resize, routed to the mux daemon. The daemon answers with a fresh
@@ -3101,7 +3113,7 @@ pub const Terminal = struct {
         std.mem.writeInt(u16, payload[0..2], r.pending_rows, .little);
         std.mem.writeInt(u16, payload[2..4], r.pending_cols, .little);
         r.conn.sendFrame(.resize, &payload) catch {
-            self.transportLost("resize write failed");
+            self.writeFailed("resize write failed");
         };
     }
 
@@ -3208,7 +3220,7 @@ pub const Terminal = struct {
         if (!remote.canSend() or !remote.conn.caps.peer_subject or self.sessionPeer() == null) return false;
         peermail.checkSubject(text) catch return false;
         remote.conn.sendJson(.peer_subject, peermail.SubjectReq{ .subject = text }) catch {
-            self.transportLost("peer_subject write failed");
+            self.writeFailed("peer_subject write failed");
             return false;
         };
         return true;
@@ -3222,7 +3234,7 @@ pub const Terminal = struct {
         const remote = self.remote orelse return;
         if (!remote.canSend() or !remote.conn.caps.peer_alias or self.isViewOnly()) return;
         remote.conn.sendJson(.peer_subject, peermail.SubjectReq{ .title = peermail.utf8Prefix(text, peermail.SUBJECT_MAX) }) catch
-            self.transportLost("peer_subject write failed");
+            self.writeFailed("peer_subject write failed");
     }
 
     /// Replay snapshot-restored image placements into the image sink
@@ -4527,6 +4539,8 @@ const FrameRig = struct {
     remote: Terminal.Remote,
     term: Terminal,
     paints: u32 = 0,
+    /// Every state the connection was reported in.
+    states: std.EnumSet(Terminal.ConnectionState) = .empty,
 
     fn init(self: *FrameRig) !void {
         const a = std.testing.allocator;
@@ -4545,6 +4559,7 @@ const FrameRig = struct {
         self.term.remote = &self.remote;
         self.term.user_ctx = @ptrCast(self);
         self.term.on_render_request = countPaint;
+        self.term.on_connection_state = noteState;
     }
 
     fn deinit(self: *FrameRig) void {
@@ -4559,16 +4574,28 @@ const FrameRig = struct {
         self.paints += 1;
     }
 
+    fn noteState(ctx: ?*anyopaque, state: Terminal.ConnectionState, _: u32) void {
+        const self: *FrameRig = @ptrCast(@alignCast(ctx.?));
+        self.states.insert(state);
+    }
+
     fn feed(self: *FrameRig, evs: []const Event) !void {
+        var w = try self.events(evs);
+        defer w.deinit();
+        self.term.handleRemoteFrame(.{ .ftype = .events, .payload = w.buf.items });
+    }
+
+    /// The next EVENTS payload in `.buf`; the caller frees it.
+    fn events(self: *FrameRig, evs: []const Event) !mux_wire.Writer {
         const a = std.testing.allocator;
         var w = mux_wire.Writer.init(a);
-        defer w.deinit();
+        errdefer w.deinit();
         var head: [12]u8 = undefined;
         std.mem.writeInt(u64, head[0..8], self.remote.event_seq, .little);
         std.mem.writeInt(u32, head[8..12], @intCast(evs.len), .little);
         try w.buf.appendSlice(a, &head);
         for (evs) |ev| try w.putEvent(ev);
-        self.term.handleRemoteFrame(.{ .ftype = .events, .payload = w.buf.items });
+        return w;
     }
 
     fn sync(on: bool) Event {
@@ -4670,4 +4697,49 @@ test "a synchronized update has a timer only while it is open, and a new one sta
     try rig.term.applyRemoteSnapshot(payload.items);
     try std.testing.expect(rig.remote.sync_timer != 0 and rig.remote.sync_timer != held);
     try rig.feed(&.{FrameRig.sync(false)});
+}
+
+test "after a failed write a session that took leave ends, and one that did not is taken up again" {
+    const t = std.testing;
+    platform.ignoreSigpipe();
+    for ([_]bool{ true, false }) |took_leave| {
+        for ([_]bool{ false, true }) |queued| {
+            var pair: [2]c_int = undefined;
+            try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
+            var rig: FrameRig = undefined;
+            try rig.init();
+            defer rig.deinit();
+            rig.remote.conn.fd = pair[0];
+            defer if (rig.remote.connected) rig.remote.conn.deinit();
+            rig.remote.conn.setNonBlocking();
+            rig.remote.origin_id = @constCast("00000000000000000000000000000001");
+            // An attempt under way: no second one dials a daemon from here.
+            rig.remote.reconnect_job_active = true;
+            {
+                var peer = mux_client.Conn{ .allocator = t.allocator, .fd = pair[1], .proto = mux_wire.PROTO_VERSION };
+                defer peer.deinit();
+                rig.term.writeRaw("a"); // never read, so the close is a reset
+                var last = try rig.events(&.{.{ .print = 'x' }});
+                defer last.deinit();
+                try peer.sendFrame(.events, last.buf.items);
+                if (took_leave) try peer.sendFrame(.exit, &.{ 7, 0, 0, 0 });
+            }
+
+            // The order that lost the goodbye: a write before the next read.
+            if (queued) {
+                try mux_wire.appendFrame(&rig.remote.conn.wbuf, t.allocator, .input, "b");
+                _ = Terminal.remoteWriteCb(-1, 0, rig.term.drain.userData());
+            } else rig.term.writeRaw("b");
+            if (took_leave) rig.pump(2_000);
+
+            try t.expectEqual(took_leave, rig.remote.closed);
+            try t.expectEqual(took_leave, rig.term.screen.child_exited);
+            try t.expectEqual(!took_leave, rig.states.contains(.lost));
+            try t.expectEqual(!took_leave, rig.remote.awaitingReconnect());
+            if (took_leave) {
+                try t.expectEqual(@as(i32, 7), rig.term.screen.child_exit_status);
+                try t.expectEqual(@as(u32, 'x'), rig.term.screen.cellAt(0, 0).rune);
+            }
+        }
+    }
 }

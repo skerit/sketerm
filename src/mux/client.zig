@@ -2270,6 +2270,18 @@ pub const Conn = struct {
         }
     }
 
+    /// Whether the peer has said that the session ended (`.exit`, `.gone`)
+    /// in a frame not yet taken. Reads what has arrived, never blocks.
+    pub fn goodbyeArrived(self: *Conn) bool {
+        _ = self.fillAvailable();
+        var rest = self.unread();
+        while (wire.peelFrame(rest) catch null) |peeled| {
+            if (peeled.frame.ftype == .exit or peeled.frame.ftype == .gone) return true;
+            rest = rest[peeled.consumed..];
+        }
+        return false;
+    }
+
     /// Receive frames until one of `want` arrives; frames of other
     /// types are discarded (e.g. EVENTS noise while waiting for an
     /// OK). On an `err` frame (not in `want`) it stashes the daemon's
