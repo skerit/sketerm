@@ -143,8 +143,9 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     c.gtk_widget_set_can_focus(tab.page, 1);
 
     @import("preview.zig").shareThumbs(from, to, tab.root.path);
-    // Bound rows wait for pictures the old window asked for.
+    // Bound rows wait for pictures the old window asked for, and so do tiles.
     tab.changed_all = true;
+    @import("render.zig").renewWaitingTiles(tab);
     if (lost) {
         if (tab.hc.state == .dead) {
             to.scheduleReconnect(tab.hc.host);

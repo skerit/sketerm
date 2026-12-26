@@ -1542,6 +1542,18 @@ fn swapThumbWidget(row: *c.GObject, path: []const u8, tex: *c.GdkTexture) bool {
     return true;
 }
 
+/// The tiles that still wait for a picture asked for it in the window `tab`
+/// was in: the next render makes them anew, and they ask again.
+pub fn renewWaitingTiles(tab: *BTab) void {
+    const fb = tab.flowbox orelse return;
+    var i: c_int = 0;
+    while (c.gtk_flow_box_get_child_at_index(fb, i)) |child| : (i += 1) {
+        if (c.g_object_get_data(@ptrCast(child), "sketerm-thumb-img") == null) continue;
+        const row: *RowCtx = @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(child), "sketerm-row") orelse continue));
+        row.tile_stamp = 0;
+    }
+}
+
 pub const RowCtx = struct {
     allocator: std.mem.Allocator,
     tab: *BTab,
