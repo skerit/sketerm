@@ -3180,6 +3180,35 @@ test "a scoped follow-up re-resolves a region the server replaced" {
     // Neither the old region's removal nor the new one is owed again.
     const after = try f.keep(v.consume(.auto));
     try expectText(after.text, &.{}, &.{ "Checks", "posture" });
+
+    // A snapshot of the old region is of the new one, and is headed so.
+    var other: Reader = .{};
+    defer other.deinit();
+    _ = try other.show(&page);
+    try other.fold(&replaced);
+    const scoped = try other.v.consumeScoped(old_region);
+    defer std.testing.allocator.free(scoped);
+    try expectText(scoped, &.{ try std.fmt.bufPrint(&buf, "scope [{d}]\n", .{new_region}), "posture: passing" }, &.{"Servers"});
+}
+
+test "the history begins again at a page that kept little of the one before" {
+    var f: Reader = .{};
+    defer f.deinit();
+    const top = [_]InNode{
+        .{ .id = 1, .parent = 0, .role = "document", .name = "Shop" },
+        .{ .id = 2, .parent = 1, .role = "link", .name = "Home" },
+        .{ .id = 3, .parent = 1, .role = "link", .name = "Cart" },
+        .{ .id = 4, .parent = 1, .role = "link", .name = "Log in" },
+    };
+    _ = try f.show(top[0..3]);
+    try f.fold(&top);
+    // Four of the twenty things on the next page were on this one.
+    var list: [20]InNode = undefined;
+    list[0..4].* = top;
+    for (list[4..], 5..) |*node, id| node.* = .{ .id = @intCast(id), .parent = 1, .role = "button", .name = "Buy" };
+    try f.v.apply(tree(8, "http://x/list", &list));
+    const hist = try f.keep(f.v.consume(.history));
+    try expectText(hist.text, &.{ "http://x/list", "Home", "Buy" }, &.{"delta"});
 }
 
 test "a surviving scope answers its own delta plus live regions from outside it" {
