@@ -474,3 +474,11 @@ pub fn attachAndEcho(comptime rig: []const u8, allocator: std.mem.Allocator, con
     conn.sendJson(.detach, .{}) catch {};
     (conn.recvExpectFor(&.{.ok}, 5_000) catch fail(rig, "echo detach ok")).deinit(allocator);
 }
+
+/// Before a rig crashes `pid` on purpose. A limit of one byte: the kernel then does not start its dump program, which
+/// would keep the core of every run.
+pub fn noCoreDumps(pid: c.pid_t) void {
+    if (!platform.is_linux) return;
+    const one: std.os.linux.rlimit = .{ .cur = 1, .max = 1 };
+    _ = std.os.linux.prlimit(pid, .CORE, &one, null);
+}

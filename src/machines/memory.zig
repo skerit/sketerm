@@ -54,6 +54,8 @@ pub const Session = struct {
     lost_ms: i64 = 0,
     /// It ended with the window that showed it, and not by a restart.
     quit: bool = false,
+    /// A crash of its computer's daemon ended it, and no restart.
+    crashed: bool = false,
     /// The session is there again since, as an empty shell: what `lost_ms`
     /// ended is only what ran in it.
     back: bool = false,
@@ -63,7 +65,7 @@ pub const Session = struct {
     /// its own.
     fn endingAt(self: *const Session, ended_ms: i64) Ending {
         if (ended_ms != 0 and (self.lost_ms == 0 or self.quit)) return .{ .ms = ended_ms, .news = true };
-        return .{ .ms = self.lost_ms, .quit = self.quit };
+        return .{ .ms = self.lost_ms, .quit = self.quit, .crashed = self.crashed };
     }
 
     fn expired(self: *const Session, now_ms: i64) bool {
@@ -76,7 +78,7 @@ pub const Session = struct {
     }
 };
 
-const Ending = struct { ms: i64, quit: bool = false, news: bool = false };
+const Ending = struct { ms: i64, quit: bool = false, crashed: bool = false, news: bool = false };
 
 /// The text fields of a session, for whoever copies or compares one.
 const SESSION_TEXT = .{ "name", "origin_id", "title", "doing", "cwd", "program", "command", "assistant", "conversation" };
@@ -394,6 +396,39 @@ fn stands(b: *const Session, s: *const mux_cli.SessionInfo, here: bool) bool {
     return here and b.cwd.len > 0 and std.mem.eql(u8, b.cwd, s.cwd) and std.mem.eql(u8, b.title, s.user_title);
 }
 
+/// What `old` knows, with those of its sessions ended that crashed since. One that came and crashed between two looks
+/// is in it too.
+fn withCrashed(a: std.mem.Allocator, old: ?*const Machine, w: *const mux_cli.Welcome, here: bool, now_ms: i64) error{OutOfMemory}![]Session {
+    var out: std.ArrayList(Session) = .empty;
+    if (old) |o| try out.appendSlice(a, o.sessions);
+    for (w.crashed) |*x| {
+        const at_ms = now_ms - x.ago_ms;
+        const known: ?*Session = for (out.items) |*b| {
+            if (sameSession(b, x.name, x.origin_id)) break b;
+        } else null;
+        // The daemon goes on telling of it, also after its user took it off the list.
+        if (if (known) |b| b.lost_ms != 0 else if (old) |o| at_ms <= o.seen_ms else false) continue;
+        // An empty shell is not worth a place.
+        if (!worthKeeping(&.{ .name = x.name, .user_title = x.user_title, .program = x.program }, here, true)) continue;
+        const s = known orelse try out.addOne(a);
+        if (known == null) s.* = .{ .name = x.name, .origin_id = x.origin_id, .started_ms = x.started_ms };
+        if (!std.mem.eql(u8, s.program, x.program)) {
+            s.assistant = "";
+            s.conversation = "";
+        }
+        s.program = x.program;
+        s.command = x.command;
+        s.argv = x.argv;
+        if (x.user_title.len > 0) s.title = x.user_title;
+        if (x.title.len > 0) s.doing = plainTitle(x.title);
+        if (x.cwd.len > 0) s.cwd = x.cwd;
+        s.lost_ms = at_ms;
+        s.quit = false;
+        s.crashed = true;
+    }
+    return out.items;
+}
+
 /// Write into `m` what `w` says, completed with what `old` still knows.
 /// @return how many sessions a restart ended since `old`.
 fn merge(a: std.mem.Allocator, m: *Machine, host: []const u8, old: ?*const Machine, w: *const mux_cli.Welcome, restart: Restart, now_ms: i64) error{OutOfMemory}!usize {
@@ -405,7 +440,7 @@ fn merge(a: std.mem.Allocator, m: *Machine, host: []const u8, old: ?*const Machi
         m.boot_ms = facts.boot_ms orelse 0;
         m.daemon_ms = facts.daemon_ms orelse 0;
     }
-    const before: []const Session = if (old) |o| o.sessions else &.{};
+    const before = try withCrashed(a, old, w, here, now_ms);
     const ended_ms: i64 = switch (restart) {
         .none => 0,
         .computer => if (m.boot_ms != 0) m.boot_ms else now_ms,
@@ -460,6 +495,7 @@ fn merge(a: std.mem.Allocator, m: *Machine, host: []const u8, old: ?*const Machi
             next.back = true;
             next.lost_ms = ending.ms;
             next.quit = ending.quit;
+            next.crashed = ending.crashed;
             lost += @intFromBool(ending.news);
         } else {
             next.doing = try a.dupe(u8, plainTitle(s.title));
@@ -483,6 +519,7 @@ fn merge(a: std.mem.Allocator, m: *Machine, host: []const u8, old: ?*const Machi
         s.back = false;
         s.lost_ms = ending.ms;
         s.quit = ending.quit;
+        s.crashed = ending.crashed;
         if (s.expired(now_ms)) continue;
         lost += @intFromBool(ending.news);
         try gone.append(a, s);
@@ -512,7 +549,7 @@ fn change(x: *const Machine, y: *const Machine) Change {
                 kind = .small;
             }
         }
-        if (s.lost_ms != r.lost_ms or s.back != r.back or s.quit != r.quit) return .real;
+        if (s.lost_ms != r.lost_ms or s.back != r.back or s.quit != r.quit or s.crashed != r.crashed) return .real;
     }
     return kind;
 }
@@ -714,6 +751,50 @@ test "what ended with its window is offered for a while, and is a restart's when
     _ = try mem.learn("", &listing(&none, 3 * DAY, 3 * DAY), 5 * DAY + QUIT_KEEP_MS);
     try t.expect(named(mem.machine("").?, "s1-1") == null);
     try t.expect(named(mem.machine("").?, "work") != null);
+}
+
+test "a session that crashed is offered, one that was ended beside it is not" {
+    var mem = Memory.init(t.allocator);
+    defer mem.deinit();
+    var one = [_]mux_cli.SessionInfo{
+        .{ .name = "s1-1", .origin_id = "a", .program = "vim", .cwd = "/src" },
+        .{ .name = "s1-2", .origin_id = "b", .program = "top" },
+        .{ .name = "s1-3", .origin_id = "c", .program = "make" },
+    };
+    _ = try mem.learn("", &listing(&one, DAY, DAY), 2 * DAY);
+    var two = [_]mux_cli.SessionInfo{one[2]};
+    var after = listing(&two, DAY, DAY);
+    after.crashed = &.{
+        .{ .name = "s1-1", .origin_id = "a", .ago_ms = 5, .program = "node", .command = "npm start", .cwd = "/src/shop" },
+        // A name says nothing beside a lifetime: this is another "s1-2", from before the last look.
+        .{ .name = "s1-2", .origin_id = "z", .ago_ms = DAY, .program = "top" },
+        // Nobody looked while it was there.
+        .{ .name = "s1-4", .origin_id = "d", .ago_ms = 7, .program = "sleep", .command = "sleep 5" },
+        .{ .name = "s1-5", .origin_id = "e", .ago_ms = 7 },
+    };
+    const news = try mem.learn("", &after, 2 * DAY + 10);
+    try t.expect(news.changed and news.lost == 0);
+    const m = mem.machine("").?;
+    try t.expectEqual(@as(usize, 3), m.sessions.len);
+    const lost = named(m, "s1-1").?;
+    try t.expect(lost.crashed and !lost.quit and !lost.back);
+    try t.expectEqual(2 * DAY + 5, lost.lost_ms);
+    try t.expectEqualStrings("npm start", lost.command);
+    try t.expectEqualStrings("/src/shop", lost.cwd);
+    try t.expectEqual(2 * DAY + 3, named(m, "s1-4").?.lost_ms);
+    // The daemon forgets it, and restarts; how it ended stays.
+    _ = try mem.learn("", &listing(&two, DAY, DAY), 3 * DAY);
+    _ = try mem.learn("", &listing(&.{}, DAY, 4 * DAY), 4 * DAY);
+    const later = named(mem.machine("").?, "s1-1").?;
+    try t.expect(later.crashed and later.lost_ms == 2 * DAY + 5);
+    // Its user says that it can go, while a daemon still tells of it.
+    try mem.forgetSession("", "s1-1", 4 * DAY);
+    after.machine.?.daemon_ms = 4 * DAY;
+    for ([_]i64{ DAY, 2 * DAY }) |ago_ms| {
+        after.crashed = &.{.{ .name = "s1-1", .origin_id = "a", .ago_ms = ago_ms, .program = "node" }};
+        _ = try mem.learn("", &after, 4 * DAY + 1);
+        try t.expect(named(mem.machine("").?, "s1-1") == null);
+    }
 }
 
 test "what counts as a restart" {

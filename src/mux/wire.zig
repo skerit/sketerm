@@ -1759,6 +1759,22 @@ pub const ListReq = struct {
 /// session of the daemon. A reply without one is a worker's, of its own.
 pub const HOST_SCOPE = "host";
 
+/// One of `crashed` in a list of `HOST_SCOPE`: a session that ended because its worker did, by a signal. The
+/// texts say what `SessionInfo` said of it last.
+pub const CrashedSession = struct {
+    name: []const u8 = "",
+    origin_id: []const u8 = "",
+    /// Since it ended, by the daemon's clock.
+    ago_ms: i64 = 0,
+    title: []const u8 = "",
+    user_title: []const u8 = "",
+    cwd: []const u8 = "",
+    program: []const u8 = "",
+    command: []const u8 = "",
+    argv: []const []const u8 = &.{},
+    started_ms: i64 = 0,
+};
+
 /// The daemon's computer in the `.list` reply (`mux/machinefacts.zig`,
 /// capability `machine_facts`). Null = the system does not say.
 pub const Machine = struct {

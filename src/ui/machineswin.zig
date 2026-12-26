@@ -738,7 +738,7 @@ fn setTip(v: *RowView, r: *const view.Row) void {
     if (r.cwd.len > 0) w.print("\nFolder: {s}", .{r.cwd}) catch {};
     if (r.command.len > 0) w.print("\nCommand: {s}", .{r.command}) catch {};
     if (r.context_pct) |pct| w.print("\nIts context is {d}% full", .{pct}) catch {};
-    if (r.state == .lost) w.writeAll(if (r.quit) "\nIt ended with the window that showed it" else "\nA restart ended it") catch {};
+    if (r.state == .lost) w.writeAll(if (r.quit) "\nIt ended with the window that showed it" else if (r.crashed) "\nA crash of its program in the background ended it" else "\nA restart ended it") catch {};
     if (r.elsewhere) w.writeAll("\nShown in another program or on another computer") catch {};
     const n = w.buffered().len;
     buf[n] = 0;

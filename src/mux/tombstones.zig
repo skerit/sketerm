@@ -37,6 +37,7 @@ pub const Entry = struct {
     exit_status: ?i32 = null,
     /// `exited` by a signal: its number.
     signal: ?i32 = null,
+    worker_signal: ?i32 = null,
 
     pub fn name(self: *const Entry) []const u8 {
         return self.name_buf[0..self.name_len];
@@ -53,6 +54,9 @@ pub const End = struct {
     reason: Reason,
     exit_status: ?i32 = null,
     signal: ?i32 = null,
+    /// The signal that ended the session's WORKER, by a crash or from outside, and the session with it. Known to
+    /// the broker only; `reason` stays `unknown`, which a client from before this field can read.
+    worker_signal: ?i32 = null,
 
     /// From a `Pty.decodeStatus` value: negative = killed by that signal.
     pub fn exited(decoded: i32) End {
@@ -97,7 +101,7 @@ pub const Ring = struct {
 
 /// The record of a session that ended at `now_wall_ms`.
 pub fn entryOf(name: []const u8, title: []const u8, origin_id: wire.SessionOriginId, end: End, now_wall_ms: i64) Entry {
-    var e = Entry{ .ended_ms = now_wall_ms, .reason = end.reason, .exit_status = end.exit_status, .signal = end.signal, .origin_id = origin_id };
+    var e = Entry{ .ended_ms = now_wall_ms, .reason = end.reason, .exit_status = end.exit_status, .signal = end.signal, .worker_signal = end.worker_signal, .origin_id = origin_id };
     const n = @min(name.len, e.name_buf.len);
     @memcpy(e.name_buf[0..n], name[0..n]);
     e.name_len = @intCast(n);
@@ -125,6 +129,9 @@ pub const Reply = struct {
     reason: ?Reason = null,
     exit_status: ?i32 = null,
     signal: ?i32 = null,
+    worker_signal: ?i32 = null,
+    /// Where this computer has the record of that crash; "" = there is none.
+    crash_log: []const u8 = "",
 };
 
 const t = std.testing;
@@ -175,4 +182,18 @@ test "the reply round-trips its reason by wire name" {
     const back = try std.json.parseFromSlice(Reply, t.allocator, out, .{ .ignore_unknown_fields = true });
     defer back.deinit();
     try t.expectEqual(Reason.expired, back.value.reason.?);
+}
+
+test "a crashed worker is told apart, and an older client reads the same end as before" {
+    const end: End = .{ .reason = .unknown, .worker_signal = 11 };
+    const e = entryOf("build", "", oid('b'), end, 2000);
+    const json = try std.json.Stringify.valueAlloc(t.allocator, Reply{ .found = true, .reason = e.reason, .worker_signal = e.worker_signal, .crash_log = "/x/crash.log" }, .{});
+    defer t.allocator.free(json);
+    const now = try std.json.parseFromSlice(Reply, t.allocator, json, .{});
+    defer now.deinit();
+    try t.expectEqual(@as(?i32, 11), now.value.worker_signal);
+    const Older = struct { found: bool = false, reason: ?enum { expired, exited, closed, unknown } = null, signal: ?i32 = null };
+    const old = try std.json.parseFromSlice(Older, t.allocator, json, .{ .ignore_unknown_fields = true });
+    defer old.deinit();
+    try t.expect(old.value.found and old.value.reason.? == .unknown and old.value.signal == null);
 }

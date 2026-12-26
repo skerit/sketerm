@@ -33,7 +33,8 @@ all its sessions at once.
 Sessions on another computer survive a restart of yours: open the window and
 bring back the ones you want, or all of them.
 
-What a restart ended stays on the list as "ended 2 hours ago" with a button
+What a restart ended, or a crash of sketerm's own program in the background,
+stays on the list as "ended 2 hours ago" with a button
 **Start Again**. That opens a shell in the same folder, under the same name,
 and types the command you had typed there, without running it: press Enter, or
 change it first. For Claude Code the command names the very conversation that

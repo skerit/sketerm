@@ -81,6 +81,8 @@ pub const Row = struct {
     state: State,
     /// How long it has been quiet, or when it was lost; 0 = not known.
     ms: i64 = 0,
+    /// Lost to a crash of its computer's daemon, and not in a restart.
+    crashed: bool = false,
     /// Lost with the window that showed it, and not in a restart.
     quit: bool = false,
     /// Its tab here (`Open.token`), and that tab's title.
@@ -362,6 +364,7 @@ fn rememberedRow(arena: std.mem.Allocator, s: *const memory.Session, names: *con
         .state = if (s.lost_ms != 0) .lost else .unseen,
         .ms = s.lost_ms,
         .quit = s.quit,
+        .crashed = s.crashed,
         .session = s.name,
         .origin_id = s.origin_id,
         .cwd = s.cwd,

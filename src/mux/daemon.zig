@@ -75,6 +75,7 @@ const wallMs = @import("../util/clock.zig").wallMs;
 /// (never as a client-vs-daemon timestamp diff) so a remote client whose
 /// clock differs still sees the right age.
 const nowMs = @import("../util/clock.zig").nowMs;
+const crashlog = @import("../util/crashlog.zig");
 const Backoff = @import("../util/backoff.zig").Backoff;
 
 /// The working directory of a session's child via `/proc/<pid>/cwd`. The
@@ -507,6 +508,9 @@ pub const Session = struct {
     }
 };
 
+/// So many crashed sessions are told of, the newest.
+const MAX_CRASHED = 32;
+
 /// Broker-side record of a forked session worker. The broker holds no Screen;
 /// it tracks just enough to route clients (control_fd), answer `list` (cached
 /// metadata pushed by the worker, filled in B3), and reap (pid + dead).
@@ -560,6 +564,8 @@ pub const Worker = struct {
     /// record; the defaults for an adopted worker that sent none.
     argv: []const []const u8 = &.{},
     started_ms: i64 = 0,
+    /// Wall ms its end was noted, on one that crashed (`Daemon.crashed`).
+    ended_ms: i64 = 0,
     /// The list of the whole computer it asked for, while it is being sent.
     list_answer: ?daemon_hostlist.Answer = null,
     /// Owned; the session's `peerTitle` as its last metadata push said.
@@ -3239,6 +3245,8 @@ pub const Daemon = struct {
     started_ms: i64 = 0,
     /// Broker only: forked session workers, by session name.
     workers: std.ArrayList(*Worker) = .empty,
+    /// Broker: the records of the workers that crashed last, oldest first (`dropWorker`).
+    crashed: std.ArrayList(*Worker) = .empty,
     /// Worker only: an attached client's rename forwarded to the broker (the
     /// routing authority), awaiting its result.
     worker_rename_request: ?WorkerRenameRequest = null,
@@ -3475,6 +3483,8 @@ pub const Daemon = struct {
         self.sessions.deinit(self.allocator);
         for (self.workers.items) |w| w.deinit();
         self.workers.deinit(self.allocator);
+        for (self.crashed.items) |w| w.deinit();
+        self.crashed.deinit(self.allocator);
         // Hold the startup lock while closing and unlinking. Otherwise a new
         // daemon can replace the stale pathname between lstat and unlink.
         var lock_fd: c_int = -1;
@@ -6810,6 +6820,8 @@ pub const Daemon = struct {
         const origin: ?[]const u8 = if (q.origin_id.len > 0) q.origin_id else null;
         const found = if (self.isWorker()) null else self.tombstones.find(q.name, origin, wallMs()) orelse self.endingWorker(q.name, origin);
         const e = found orelse return cl.queueJson(.tombstone_reply, tombstones.Reply{ .req = q.req, .name = q.name, .origin_id = q.origin_id });
+        var path_buf: [4096]u8 = undefined;
+        const log_path: []const u8 = if (crashlog.isCrash(e.worker_signal orelse 0)) crashlog.defaultPath(&path_buf) orelse "" else "";
         cl.queueJson(.tombstone_reply, tombstones.Reply{
             .req = q.req,
             .found = true,
@@ -6819,6 +6831,8 @@ pub const Daemon = struct {
             .reason = e.reason,
             .exit_status = e.exit_status,
             .signal = e.signal,
+            .worker_signal = e.worker_signal,
+            .crash_log = log_path,
         });
     }
 
@@ -7624,9 +7638,12 @@ pub const Daemon = struct {
             if (w.dead and w.adopted) {
                 // Not our child: init reaps it; control EOF is all we get.
                 if (!w.adopting) log.info("adopted worker pid={d} session='{s}' gone", .{ w.pid, w.name });
+                if (w.end == null) if (self.recordedCrash(w.pid)) |sig| {
+                    w.end = .{ .reason = .unknown, .worker_signal = sig };
+                };
                 self.noteWorkerEnded(w);
                 _ = self.workers.swapRemove(i);
-                w.deinit();
+                self.dropWorker(w);
                 continue;
             }
             if (w.dead) {
@@ -7639,7 +7656,7 @@ pub const Daemon = struct {
                 if (r == w.pid) self.noteWorkerExit(w, status);
                 self.noteWorkerEnded(w);
                 _ = self.workers.swapRemove(i);
-                w.deinit();
+                self.dropWorker(w);
                 continue;
             }
             i += 1;
@@ -7658,7 +7675,31 @@ pub const Daemon = struct {
             log.warn("worker pid={d} session='{s}' exited with status {d}", .{ w.pid, w.name, code });
         } else if (c.WIFSIGNALED(status)) {
             log.warn("worker pid={d} session='{s}' killed by signal {d}", .{ w.pid, w.name, c.WTERMSIG(status) });
+            // Unless its session was ending anyway.
+            if (w.end == null) w.end = .{ .reason = .unknown, .worker_signal = c.WTERMSIG(status) };
         }
+    }
+
+    /// Free the record of a worker that is gone. That of a crashed one stays a while: a list says what ran in it.
+    fn dropWorker(self: *Daemon, w: *Worker) void {
+        const crashed = if (w.end) |end| end.worker_signal != null else false;
+        if (!crashed or !w.ready or w.app) return w.deinit();
+        if (w.control_fd >= 0) _ = c.close(w.control_fd);
+        w.control_fd = -1;
+        daemon_hostlist.drop(w);
+        w.ended_ms = wallMs();
+        if (self.crashed.items.len == MAX_CRASHED) self.crashed.orderedRemove(0).deinit();
+        self.crashed.append(self.allocator, w) catch w.deinit();
+    }
+
+    /// The signal an adopted worker crashed with. Its parent was the broker before this one, so its own record is
+    /// all there is; one that was killed from outside, or runs a build from before the records, has none.
+    fn recordedCrash(self: *Daemon, pid: c.pid_t) ?c_int {
+        var path_buf: [4096]u8 = undefined;
+        const path = crashlog.defaultPath(&path_buf) orelse return null;
+        const text = @import("../util/readfile.zig").tail(self.allocator, path, 64 << 10) catch return null;
+        defer self.allocator.free(text);
+        return crashlog.recordedSignal(text, pid, @divTrunc(wallMs(), 1000));
     }
 
     /// `--idle-exit`: retire a broker that has held nothing for anyone

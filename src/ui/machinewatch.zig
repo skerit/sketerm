@@ -254,8 +254,8 @@ fn ended(w: *Watch, spec: []const u8, session: []const u8, ok: bool) void {
 pub fn closed(terminal: *const Terminal) void {
     const w = watch orelse return;
     const remote = terminal.remote orelse return;
-    // Closing the tab of any other leaves it running.
-    if (!remote.ephemeral) return;
+    // Closing the tab of any other leaves it running, and nobody ended one that crashed.
+    if (!remote.ephemeral or remote.crash != null) return;
     w.mem.forgetSession(remote.host orelse "", remote.session, clock.wallMs()) catch {};
 }
 
@@ -288,6 +288,14 @@ pub fn opened(spec: []const u8, session: []const u8, only_shell: bool) void {
     const w = watch orelse return;
     if (only_shell) w.mem.forgetSession(spec, session, clock.wallMs()) catch {};
     if (w.hostFor(spec)) |h| h.next_ms = 0;
+    arm(w, 0);
+}
+
+/// Something changed on a computer: ask it again as soon as that costs no login.
+pub fn askAgain(spec: []const u8) void {
+    const w = watch orelse return;
+    const h = w.hostFor(spec) orelse return;
+    h.next_ms = 0;
     arm(w, 0);
 }
 
@@ -542,7 +550,7 @@ fn record(w: *Watch) void {
         for (wins) |win| for (win.panes.items) |pane| {
             const term = pane.terminal;
             const remote = term.remote orelse continue;
-            if (remote.is_app or term.screen.child_exited or !pane.shellKnown()) continue;
+            if (remote.is_app or remote.crash != null or term.screen.child_exited or !pane.shellKnown()) continue;
             if (!hosts_mod.same(remote.host orelse "", h.spec)) continue;
             open.append(arena, .{
                 .name = remote.session,

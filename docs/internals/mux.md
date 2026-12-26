@@ -543,6 +543,12 @@ itself, and the record is written when the worker record is retired (`noteWorker
 reason known = `unknown`). Until then a killed worker is `dead` (attach and list no longer see
 it) but not in the ring, so `tombstone_get` also answers from such a worker's `end`
 (`endingWorker`): a client reconnecting in that window used to hear "no record".
+A worker that a signal ended says nothing: `reason` stays `unknown`, which every client can read,
+and `worker_signal` has the signal, with `crash_log` naming the record of a crash. The broker has
+it from `waitpid`, or for an adopted worker, no child of its own, from that record
+(`crashlog.recordedSignal`). A list of the whole computer names those sessions in `crashed`, with
+what ran in them (`Daemon.crashed` keeps the worker records, 32 at most), so that one that is
+missing from it is not taken for one that somebody ended.
 `tombstone_get`/`tombstone_reply` (36/99, req-echoed, not attach-scoped) answer by lifetime id
 first, else name; a worker answers `found:false`. `SpawnReq.title` is a fixed `list` title (an
 MCP agent's name), ignored by older daemons.

@@ -157,10 +157,12 @@ pub fn writeJson(arena: std.mem.Allocator, w: *std.Io.Writer, machines: []const 
         state: []const u8,
         alive: bool,
         lost_ms: ?i64,
+        /// What ended it: "restart", "crash" or "window".
+        ended_by: ?[]const u8,
         idle_ms: ?i64,
         context_pct: ?u8,
         playing: ?[]const u8,
-        /// What would be typed to go on with what a restart ended.
+        /// What would be typed to go on with what ran in it.
         again: ?[]const u8,
     };
     const Computer = struct {
@@ -185,6 +187,7 @@ pub fn writeJson(arena: std.mem.Allocator, w: *std.Io.Writer, machines: []const 
             .state = @tagName(r.state),
             .alive = r.alive,
             .lost_ms = if (r.state == .lost) r.ms else null,
+            .ended_by = if (r.state != .lost) null else if (r.crashed) "crash" else if (r.quit) "window" else "restart",
             .idle_ms = if (r.state == .quiet) r.ms else null,
             .context_pct = r.context_pct,
             .playing = known(r.playing),
@@ -245,6 +248,7 @@ test "the list reads in columns, and as JSON with what is known" {
     const shop = back.array.items[0].object.get("sessions").?.array.items[1].object;
     try t.expectEqualStrings("npm run dev", shop.get("again").?.string);
     try t.expectEqual(@as(i64, NOW - 2 * HOUR), shop.get("lost_ms").?.integer);
+    try t.expectEqualStrings("restart", shop.get("ended_by").?.string);
     try t.expect(shop.get("about") == null);
     try t.expectEqualStrings("silent", back.array.items[1].object.get("link").?.string);
 }

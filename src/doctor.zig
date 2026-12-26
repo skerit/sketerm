@@ -713,10 +713,9 @@ const CRASH_DAYS = 7;
 
 /// The crashes of the last week, on this computer. A fact and no warning: nothing is wrong now because of one.
 fn showCrashes(allocator: std.mem.Allocator, palette: Palette) void {
-    var buf: [4096:0]u8 = undefined;
+    var buf: [4096]u8 = undefined;
     const path = crashlog.defaultPath(&buf) orelse return;
-    buf[path.len] = 0;
-    const text = tailOf(allocator, buf[0..path.len :0], 1 << 20) catch return;
+    const text = @import("util/readfile.zig").tail(allocator, path, 1 << 20) catch return;
     defer allocator.free(text);
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
@@ -724,19 +723,6 @@ fn showCrashes(allocator: std.mem.Allocator, palette: Palette) void {
     const out = aw.written();
     printLabel(palette, "crashes");
     _ = c.fwrite(out.ptr, 1, out.len, platform.stdout());
-}
-
-/// The end of a file, at most `max` bytes. Empty when there is none.
-fn tailOf(allocator: std.mem.Allocator, path: [:0]const u8, max: usize) ![]u8 {
-    const f = c.fopen(path.ptr, "rb") orelse return allocator.alloc(u8, 0);
-    defer _ = c.fclose(f);
-    _ = c.fseek(f, 0, c.SEEK_END);
-    const size: usize = @intCast(@max(0, c.ftell(f)));
-    const want = @min(size, max);
-    _ = c.fseek(f, @intCast(size - want), c.SEEK_SET);
-    const text = try allocator.alloc(u8, want);
-    errdefer allocator.free(text);
-    return allocator.realloc(text, c.fread(text.ptr, 1, want, f));
 }
 
 fn writeCrashes(writer: *std.Io.Writer, palette: Palette, path: []const u8, text: []const u8, now_s: i64) !void {

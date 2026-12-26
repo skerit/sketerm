@@ -4,7 +4,8 @@
 //!
 //! A session on another computer opens by name and Enter. After that
 //! computer restarted, the window says what ran there, and starts it again
-//! under its name, in its folder, with the command typed and not run. What
+//! under its name, in its folder, with the command typed and not run. After a
+//! crash of its worker the pane says so and starts a shell in its place. What
 //! ran here when the window closed is offered by the next start, a computer
 //! that does not answer is shown as it was last seen, and `sketerm mux list
 //! --all` tells the same.
@@ -19,6 +20,7 @@ const bindir = @import("smoke/bindir.zig");
 const c = @import("c.zig").c;
 const clock = @import("util/clock.zig");
 const mux_cli = @import("ipc/mux_cli.zig");
+const muxrig = @import("smoke/muxrig.zig");
 const platform = @import("util/platform.zig");
 const smokecli = @import("smoke/displaycli.zig");
 
@@ -73,6 +75,7 @@ const Known = struct {
     program: []const u8 = "",
     command: []const u8 = "",
     again: []const u8 = "",
+    ended_by: []const u8 = "",
 };
 
 const Listed = struct { host: []const u8 = "", label: []const u8 = "", link: []const u8 = "", sessions: []const Known = &.{} };
@@ -102,6 +105,9 @@ const wants = struct {
     }
     fn gone(s: *const Known) bool {
         return !s.alive and std.mem.eql(u8, s.state, "lost") and std.mem.eql(u8, s.again, "sleep 4711");
+    }
+    fn crashed(s: *const Known) bool {
+        return gone(s) and std.mem.eql(u8, s.ended_by, "crash");
     }
     fn waiting(s: *const Known) bool {
         return s.alive and std.mem.eql(u8, s.state, "lost") and std.mem.eql(u8, s.again, "sleep 4711");
@@ -199,6 +205,45 @@ fn startsAgain() !void {
     try rig.app.pressKey(rig.win, "Return");
     try reaches("running", "lab", "shop", wants.running);
 }
+
+/// Something in the other computer's daemon crashes, and takes a session with it. Its pane says so above its text,
+/// the list offers it, and one click puts a new shell in the same folder there.
+fn crashes() !void {
+    const pane = try selectedOf(2);
+    var kids: [4]c.pid_t = undefined;
+    const workers = platform.childrenOf(lab.pid, &kids);
+    if (workers.len != 1) return rig.fail("the first computer has {d} session workers, want 1", .{workers.len});
+    muxrig.noCoreDumps(workers[0]);
+    _ = c.kill(workers[0], c.SIGSEGV);
+    // Nobody looks at the list, so that computer is not dialled again before somebody does.
+    const window = try openWindow();
+    try reaches("crashed", "lab", "shop", wants.crashed);
+    rig.settle();
+    rig.shotOf(window, "crashed-list", .{});
+    try rig.app.pressKey(window, "Escape");
+    try closes(window, "Escape");
+    try rig.app.focusWindow(rig.win);
+    try typed(pane, "sleep 4711");
+    rig.settle();
+    rig.shot("crashed", .{});
+    // Only the strip above the text can be pressed there, and nothing else tells when it is there.
+    const size = rig.app.windowSize(rig.win) orelse return rig.fail("the window has no size", .{});
+    var wait = rig.within(10_000);
+    while (wait.more()) {
+        try rig.app.click(rig.win, @floatFromInt(size.w - BUTTON.x), BUTTON.y, 1);
+        rig.pump(500);
+        if (try selectedOf(2) != pane) break;
+    } else return rig.fail("no new shell took the place of the text: {s}", .{rig.answer});
+    try reaches("a new shell", "lab", "shop", wants.waiting);
+    for (try rig.tabs()) |tab| if (tab.selected) {
+        const cwd = if (tab.panes.len == 1) tab.panes[0].cwd orelse "" else "";
+        if (!std.mem.endsWith(u8, cwd, "/hosta/shop")) return rig.fail("the new shell is not in the same folder but in {s}", .{cwd});
+    };
+    rig.settle();
+    rig.shot("new-shell", .{});
+}
+/// The middle of "New Shell Here": from the right edge of the window, and from its top.
+const BUTTON = .{ .x = 77, .y = 111 };
 
 /// The program ends with a session of its own running. The next one offers
 /// it, and shows a computer that does not answer as it was.
@@ -325,6 +370,8 @@ fn run() !void {
     try opensByName();
     rig.stage = "after a restart";
     try startsAgain();
+    rig.stage = "after a crash";
+    try crashes();
     rig.stage = "the next start";
     try nextStart();
     rig.stage = "the command line";

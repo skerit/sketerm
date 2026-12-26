@@ -19,6 +19,7 @@ const lifetime = @import("util/lifetime.zig");
 const clock = @import("util/clock.zig");
 const Daemon = @import("mux/daemon.zig").Daemon;
 const muxrig = @import("smoke/muxrig.zig");
+const wire = @import("mux/wire.zig");
 const patience = @import("smoke/patience.zig");
 
 const RIG = "smoke-broker";
@@ -145,19 +146,40 @@ fn defaultSignals(pid: c.pid_t) void {
     if (seen != 3) fail("no signal masks in /proc");
 }
 
-/// A limit of one byte: the kernel then does not start its dump program, which would keep the core of every run.
-fn noCoreDumps(pid: c.pid_t) void {
-    if (!@import("util/platform.zig").is_linux) return;
-    const one: std.os.linux.rlimit = .{ .cur = 1, .max = 1 };
-    _ = std.os.linux.prlimit(pid, .CORE, &one, null);
-}
-
 fn readFile(path: [:0]const u8, buf: []u8) []const u8 {
     const fd = c.open(path.ptr, c.O_RDONLY);
     if (fd < 0) return "";
     defer _ = c.close(fd);
     const n = c.read(fd, buf.ptr, buf.len);
     return buf[0..@intCast(@max(0, n))];
+}
+
+/// The broker hears what runs in a session a moment after it started, and only then can tell it after a crash.
+fn knowsProgram(allocator: std.mem.Allocator, sock_path: []const u8) void {
+    const deadline = clock.nowMs() + patience.wait(5_000);
+    while (true) : (_ = c.usleep(20_000)) {
+        var conn = muxrig.connect(RIG, allocator, sock_path, "victim's program");
+        defer conn.deinit();
+        const lst = muxrig.list(struct { sessions: []const struct { name: []const u8, program: []const u8 = "" } }, RIG, &conn);
+        defer lst.deinit();
+        for (lst.value.sessions) |s| if (std.mem.eql(u8, s.name, "victim") and std.mem.eql(u8, s.program, "cat")) return;
+        if (clock.nowMs() > deadline) fail("the list does not say what runs in the victim");
+    }
+}
+
+/// Whoever finds the victim's session gone hears that it crashed, and where to read how.
+fn crashTold(allocator: std.mem.Allocator, sock_path: []const u8) void {
+    var conn = muxrig.connect(RIG, allocator, sock_path, "crash");
+    defer conn.deinit();
+    conn.caps.tombstones = true; // `connect` says hello as the plainest client, and reads no capabilities
+    const end = (conn.tombstone(allocator, "victim", "", 5_000) catch fail("no answer to why the victim ended")) orelse fail("no `tombstones` capability");
+    defer end.deinit();
+    if (!end.value.found or end.value.worker_signal != c.SIGSEGV) fail("the broker does not say that the victim crashed");
+    if (!std.mem.endsWith(u8, end.value.crash_log, "/sketerm/crash.log")) fail("the broker does not say where the crash is recorded");
+    const lst = muxrig.list(struct { crashed: []const wire.CrashedSession = &.{} }, RIG, &conn);
+    defer lst.deinit();
+    if (lst.value.crashed.len != 1 or !std.mem.eql(u8, lst.value.crashed[0].name, "victim")) fail("the list does not name the crashed session, and only that");
+    if (!std.mem.eql(u8, lst.value.crashed[0].program, "cat")) fail("the list does not say what ran in the crashed session");
 }
 
 /// crash.log names the process and what called what; mux.log has the line as well.
@@ -325,7 +347,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const victim_pid = ppidOf(program);
     if (victim_pid <= 0 or ppidOf(victim_pid) != bpid) fail("could not find a worker process to crash");
     defaultSignals(program);
-    noCoreDumps(victim_pid);
+    muxrig.noCoreDumps(victim_pid);
+    knowsProgram(allocator, sock_path);
     _ = c.kill(victim_pid, c.SIGSEGV);
 
     // The crashed worker's session drops from the list (control EOF); the
@@ -345,6 +368,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (clock.nowMs() > isolated_by) fail("isolation: crashed worker still a child of the broker");
     }
     crashRecorded(victim_pid, "sketerm-mux session 'victim'");
+    crashTold(allocator, sock_path);
 
     // The surviving session still echoes (proves it was unaffected).
     attachAndEcho(allocator, sock_path, survivor, "SURVIVOR-OK-7");

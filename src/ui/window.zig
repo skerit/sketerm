@@ -1888,6 +1888,8 @@ pub const Window = struct {
             .on_child_exit = termsinks_mod.onTermChildExit,
             .on_continuous_frames = onPaneContinuousFrames,
             .on_crashed = onPaneCrashed,
+            .on_session_crashed = onSessionCrashed,
+            .on_new_shell = onNewShellHere,
             .on_cwd = termsinks_mod.onTermCwdChanged,
             .on_set_profile = termsinks_mod.onTermSetProfile,
             .on_focus_enter = termsinks_mod.onPaneFocused,
@@ -3026,7 +3028,12 @@ pub const Window = struct {
 
     fn detachPaneToShellNow(self: *Window, pane: *Pane) void {
         if (pane.terminal.remote == null) return;
-        const fresh = self.spawnShellPaneOpts(null, null) catch {
+        self.shellInPlace(pane, null, null);
+    }
+
+    /// Put a new shell of this computer in the place of `pane`.
+    fn shellInPlace(self: *Window, pane: *Pane, cwd: ?[]const u8, profile: ?[]const u8) void {
+        const fresh = self.spawnShellPaneOpts(cwd, profile) catch {
             std.debug.print("sketerm: detach: local shell spawn failed — closing pane\n", .{});
             self.closePaneUnprompted(pane);
             return;
@@ -3075,6 +3082,46 @@ pub const Window = struct {
         c.adw_tab_page_set_tooltip(page, "The remote daemon no longer has this app session. Its last log remains in this tab.");
         if (page != c.adw_tab_view_get_selected_page(self.tab_view))
             c.adw_tab_page_set_needs_attention(page, 1);
+    }
+
+    /// A crash of the daemon's side ended the session of `pane`, whose text stays until its user has read it.
+    fn onSessionCrashed(ctx: ?*anyopaque, pane: *Pane) void {
+        const self = cast.userData(Window, ctx);
+        if (pane.terminal.remote) |r| @import("machinewatch.zig").askAgain(r.host orelse "");
+        const page = tabPageForPane(self, pane) orelse return;
+        if (page != c.adw_tab_view_get_selected_page(self.tab_view)) c.adw_tab_page_set_needs_attention(page, 1);
+    }
+
+    /// Start a shell where the crashed session of `pane` was: on its computer, in its folder, and under its name when
+    /// that is one that was given.
+    fn onNewShellHere(ctx: ?*anyopaque, pane: *Pane) void {
+        const self = cast.userData(Window, ctx);
+        const remote = pane.terminal.remote orelse return;
+        if (remote.host == null and @import("../mux/sessname.zig").isMinted(remote.session)) {
+            if (!deferPaneDiscard(self, pane, .new_shell)) self.newShellNow(pane);
+            return;
+        }
+        // Editor text that is not saved keeps its pane: the shell then gets a tab of its own.
+        const started = muxtabs.AttachJob.start(self, .{
+            .host = remote.host,
+            .session = remote.session,
+            .placement = .{ .takeover = pane.id },
+            .fresh = muxtabs.FreshShell.of(self, pane.active_profile orelse "", remote.session, pane.terminal.cwd orelse ""),
+        }, onNewShellReady, null);
+        if (started) pane.setCrashBusy(true) else showToast(self, "A new shell could not be started: out of memory");
+    }
+
+    fn newShellNow(self: *Window, pane: *Pane) void {
+        self.shellInPlace(pane, pane.terminal.cwd, pane.active_profile);
+    }
+
+    fn onNewShellReady(_: ?*anyopaque, job: *muxtabs.AttachJob) void {
+        const win = job.targetWindow() orelse return;
+        if (job.finish()) return;
+        if (remotectl.livePaneById(job.placement.takeover)) |ref| ref.pane.setCrashBusy(false);
+        var buf: [320]u8 = undefined;
+        const why = job.failureReason();
+        showToast(win, std.fmt.bufPrint(&buf, "A new shell could not be started: {s}", .{if (why.len > 0) why else "its computer did not answer"}) catch return);
     }
 
     const CrashBtnCtx = struct { allocator: std.mem.Allocator, window: *Window, pane: *Pane };
@@ -3953,7 +4000,7 @@ const PendingPaneDiscard = struct {
     pane_id: u32,
     then: Then,
 
-    const Then = enum { close, detach };
+    const Then = enum { close, detach, new_shell };
 };
 
 /// Whether removing `pane` waits for the user to give up its unsaved
@@ -3986,6 +4033,7 @@ fn onPaneDiscardResponse(user: ?*anyopaque, resp: []const u8) void {
     switch (pending.then) {
         .close => ref.win.closePaneUnprompted(ref.pane),
         .detach => ref.win.detachPaneToShellNow(ref.pane),
+        .new_shell => ref.win.newShellNow(ref.pane),
     }
 }
 

@@ -945,6 +945,11 @@ pub fn appSessionConnectionState(ctx: ?*anyopaque, state: Terminal.ConnectionSta
             as.unavailable = true;
             appSessionExited(as.window, as);
         },
+        .crashed => {
+            winmod.showToast(as.window, "The app's session crashed, and the app is gone");
+            as.unavailable = true;
+            appSessionExited(as.window, as);
+        },
         .connected => winmod.showToast(as.window, "Remote app reconnected"),
         else => {},
     }

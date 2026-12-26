@@ -996,6 +996,32 @@ pub fn hostListJson(self: *Daemon, arena: std.mem.Allocator, proto: u32) error{O
     return listJson(self, arena, proto, infos.items);
 }
 
+/// Every session that a crash of its worker ended lately: one that is missing from the list and named here was not
+/// ended by anybody.
+fn crashedSessions(self: *Daemon, arena: std.mem.Allocator) error{OutOfMemory}![]const wire.CrashedSession {
+    var out: std.ArrayList(wire.CrashedSession) = .empty;
+    const now = wallMs();
+    for (self.crashed.items) |w| if (now - w.ended_ms < dmod.tombstones.MAX_AGE_MS) try out.append(arena, crashedSession(w, now - w.ended_ms));
+    // It went without a word, and what ended it is known as soon as it is reaped.
+    for (self.workers.items) |w| if (w.dead and w.ready and !w.adopting and !w.app and w.end == null) try out.append(arena, crashedSession(w, 0));
+    return out.items;
+}
+
+fn crashedSession(w: *const Worker, ago_ms: i64) wire.CrashedSession {
+    return .{
+        .name = w.name,
+        .origin_id = &w.origin_id,
+        .ago_ms = @max(0, ago_ms),
+        .title = w.title orelse "",
+        .user_title = w.user_title orelse "",
+        .cwd = w.cwd orelse "",
+        .program = w.program orelse "",
+        .command = w.command orelse "",
+        .argv = w.argv,
+        .started_ms = w.started_ms,
+    };
+}
+
 /// The `.list` answer (a welcome-shaped frame) for both roles: the
 /// sessions plus `assistants`, this host's live MCP servers as its registry
 /// publishes them (capability `assistants`), and from a broker `machine`
@@ -1007,13 +1033,14 @@ pub fn listJson(self: *Daemon, arena: std.mem.Allocator, proto: u32, infos: []co
         const anchor = sockpath.defaultSocketPath(arena) catch break :blk &.{};
         break :blk mcp_registry.reports(arena, entries, anchor) catch &.{};
     };
+    const crashed: []const wire.CrashedSession = if (self.isWorker()) &.{} else try crashedSessions(self, arena);
     const machine: ?wire.Machine = if (self.isWorker()) null else self.machine.read(arena, self.sock_path, self.started_ms);
     var vnames: [wlvcodec.CodecList.cap][]const u8 = undefined;
     // Read per list: the engine outlives brokers and may be a predecessor's.
     const engine = @import("../web/webpresence.zig").sessionlessEngine(arena, self.sock_path);
     const engine_label: []const u8 = if (engine) |*m| std.mem.sliceTo(&m.label, 0) else "";
     const engine_domain: []const u8 = if (engine) |*m| std.mem.sliceTo(&m.domain, 0) else "";
-    const json = try std.json.Stringify.valueAlloc(arena, .{ .proto = proto, .daemon_pid = c.getpid(), .server_proto = wire.PROTO_VERSION, .min_proto = wire.MIN_SERVER_PROTO, .negotiation = @as(u8, 1), .version = version.string, .audio_opus = opuscodec.available(), .video = wlvcodec.canEncode(.h264), .video_codecs = wlvcodec.encodableHere().names(&vnames), .machine = machine, .sessions = infos, .assistants = assistants, .engine = engine != null, .engine_label = engine_label, .engine_domain = engine_domain }, .{});
+    const json = try std.json.Stringify.valueAlloc(arena, .{ .proto = proto, .daemon_pid = c.getpid(), .server_proto = wire.PROTO_VERSION, .min_proto = wire.MIN_SERVER_PROTO, .negotiation = @as(u8, 1), .version = version.string, .audio_opus = opuscodec.available(), .video = wlvcodec.canEncode(.h264), .video_codecs = wlvcodec.encodableHere().names(&vnames), .machine = machine, .sessions = infos, .crashed = crashed, .assistants = assistants, .engine = engine != null, .engine_label = engine_label, .engine_domain = engine_domain }, .{});
     // Only a broker's reply has a scope; a worker's must not even have a null one.
     return if (self.isWorker()) json else std.mem.concat(arena, u8, &.{ "{\"scope\":\"" ++ wire.HOST_SCOPE ++ "\",", json[1..] });
 }

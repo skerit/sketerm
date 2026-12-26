@@ -257,6 +257,8 @@ pub const Welcome = struct {
     scope: []const u8 = "",
     /// The daemon's computer; null from an older daemon.
     machine: ?Machine = null,
+    /// Sessions that ended because something in the daemon did, lately.
+    crashed: []const mux_wire.CrashedSession = &.{},
     /// This host's live MCP servers (capability `assistants`); absent from
     /// an older daemon, which reads as none.
     assistants: []const mcp_registry.Report = &.{},

@@ -498,6 +498,8 @@ pub const Seen = struct {
     who: []const u8,
     /// The signal and what follows it.
     what: []const u8,
+    pid: c_int,
+    sig: c_int,
 };
 
 /// A line of crash.log that starts a record. Null for the lines of its trace, and for records without a date, as
@@ -507,7 +509,36 @@ pub fn parseRecord(line: []const u8) ?Seen {
     const at_s = parseTime(line[0..date]) orelse return null;
     const pid = std.mem.indexOfPos(u8, line, date, "] ") orelse return null;
     const fatal = std.mem.indexOfPos(u8, line, pid, FATAL) orelse return null;
-    return .{ .at_s = at_s, .when = line[0..date], .who = line[pid + 2 .. fatal], .what = line[fatal + FATAL.len ..] };
+    const what = line[fatal + FATAL.len ..];
+    var words = std.mem.tokenizeAny(u8, what, "( )");
+    _ = words.next();
+    if (!std.mem.eql(u8, words.next() orelse "", "signal")) return null;
+    return .{
+        .at_s = at_s,
+        .when = line[0..date],
+        .who = line[pid + 2 .. fatal],
+        .what = what,
+        .pid = std.fmt.parseInt(c_int, std.mem.trimStart(u8, line[date..pid], " ["), 10) catch return null,
+        .sig = std.fmt.parseInt(c_int, words.next() orelse "", 10) catch return null,
+    };
+}
+
+/// The signal that ended process `pid` just now by its own record in `text`, the end of a crash log: for one that
+/// saw it end and is not its parent, whom `waitpid` would tell.
+pub fn recordedSignal(text: []const u8, pid: c_int, now_s: i64) ?c_int {
+    var lines = std.mem.splitBackwardsScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const seen = parseRecord(line) orelse continue;
+        // The core dump of a large process takes a while, and it only ends after that.
+        if (now_s - seen.at_s > 10 * 60) return null;
+        if (seen.pid == pid) return seen.sig;
+    }
+    return null;
+}
+
+/// Whether a process ended by `sig` crashed, and has a record of it (`install`).
+pub fn isCrash(sig: c_int) bool {
+    return std.mem.indexOfScalar(c_int, &fatal_signals, sig) != null;
 }
 
 pub fn signalName(sig: c_int) []const u8 {
@@ -695,12 +726,21 @@ test "crashlog: a record says who, when, where, which build and what was going o
         .uptime_ms = 1234,
         .crumb = "ipc attach-session 'Chess' @ attic: connecting transport",
     });
-    try t.expectEqualStrings("2026-12-25T21:14:03+01:00 [4242] sketerm-mux session 'Chess [2] @ attic': FATAL SIGSEGV (signal 11 code 1) at " ++
-        "0xdeadbeef after 1234ms, build " ++ build_options.commit ++ " while: ipc attach-session 'Chess' @ attic: connecting transport\n", rec);
+    const rec_text = "2026-12-25T21:14:03+01:00 [4242] sketerm-mux session 'Chess [2] @ attic': FATAL SIGSEGV (signal 11 code 1) at " ++
+        "0xdeadbeef after 1234ms, build " ++ build_options.commit ++ " while: ipc attach-session 'Chess' @ attic: connecting transport\n";
+    try t.expectEqualStrings(rec_text, rec);
     const seen = parseRecord(rec[0 .. rec.len - 1]).?;
     try t.expectEqual(@as(i64, 1798229643), seen.at_s);
     try t.expectEqualStrings("sketerm-mux session 'Chess [2] @ attic'", seen.who);
     try t.expect(std.mem.startsWith(u8, seen.what, "SIGSEGV (signal 11 code 1) at 0xdeadbeef after 1234ms"));
+    try t.expectEqual(@as(c_int, 4242), seen.pid);
+    // Between the lines of its trace and another's, and only while it is fresh: a pid is used again.
+    const log = "2026-12-25T21:14:01+01:00 [7] sketerm: FATAL SIGABRT (signal 6 code -6) from itself\n" ++ rec_text ++ "  #0 /usr/bin/x+0x1\n";
+    try t.expectEqual(@as(?c_int, 11), recordedSignal(log, 4242, 1798229643 + 5));
+    try t.expectEqual(@as(?c_int, 6), recordedSignal(log, 7, 1798229643 + 5));
+    try t.expectEqual(@as(?c_int, null), recordedSignal(log, 8, 1798229643 + 5));
+    try t.expectEqual(@as(?c_int, null), recordedSignal(log, 4242, 1798229643 + 3600));
+    try t.expect(isCrash(c.SIGSEGV) and !isCrash(c.SIGKILL));
     for ([_][]const u8{
         "",
         "  #0 /usr/lib/libc.so.6+0x27781",

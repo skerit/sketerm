@@ -52,6 +52,20 @@ pub fn capped(allocator: std.mem.Allocator, path: []const u8, cap: usize) ?[]u8 
     return cappedAlloc(allocator, path, cap) catch null;
 }
 
+/// The end of a file, at most `max` bytes. Empty when there is none.
+pub fn tail(allocator: std.mem.Allocator, path: []const u8, max: usize) ![]u8 {
+    var z: [4096]u8 = undefined;
+    const fp = c.fopen(try pathz.pathZ(&z, path), "rb") orelse return allocator.alloc(u8, 0);
+    defer _ = c.fclose(fp);
+    _ = c.fseek(fp, 0, c.SEEK_END);
+    const size: usize = @intCast(@max(0, c.ftell(fp)));
+    const want = @min(size, max);
+    _ = c.fseek(fp, @intCast(size - want), c.SEEK_SET);
+    const text = try allocator.alloc(u8, want);
+    errdefer allocator.free(text);
+    return allocator.realloc(text, c.fread(text.ptr, 1, want, fp));
+}
+
 /// A user config file `<xdg config dir>/<rel>`, read through `capped`.
 /// @return null when no config directory can be named, or the file is absent, unreadable or over `cap`.
 pub fn userConfig(allocator: std.mem.Allocator, rel: []const u8, cap: usize) ?[]u8 {

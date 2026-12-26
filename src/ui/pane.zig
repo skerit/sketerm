@@ -17,6 +17,8 @@ const scrollbar = @import("../render/scrollbar.zig");
 const Screen = @import("../grid/screen.zig").Screen;
 const Terminal = @import("../terminal.zig").Terminal;
 const DrainHandle = @import("../terminal.zig").DrainHandle;
+const mux_client = @import("../mux/client.zig");
+const pathz = @import("../util/pathz.zig");
 const input = @import("input.zig");
 const a11y = @import("../a11y/atspi.zig");
 const platform = @import("../util/platform.zig");
@@ -115,6 +117,10 @@ pub const WindowSinks = struct {
     on_continuous_frames: ?*const fn (ctx: ?*anyopaque, pane: *Pane) void = null,
     /// The session died unexpectedly (crash/OOM): crashed-tab overlay.
     on_crashed: ?*const fn (ctx: ?*anyopaque, pane: *Pane) void = null,
+    /// A crash of the daemon's side ended the session (`Remote.crash`). The pane says so and keeps its text.
+    on_session_crashed: ?*const fn (ctx: ?*anyopaque, pane: *Pane) void = null,
+    /// "New Shell Here" on a session that crashed.
+    on_new_shell: ?*const fn (ctx: ?*anyopaque, pane: *Pane) void = null,
     /// A mux session rename was confirmed; Window retitles the tab.
     on_session_renamed: ?*const fn (ctx: ?*anyopaque, pane: *Pane, name: []const u8) void = null,
 };
@@ -249,6 +255,8 @@ pub const Pane = struct {
     browser_banner: ?*c.GtkWidget = null,
     /// Persistent transport-loss status; click retries immediately.
     connection_banner: ?*c.GtkWidget = null,
+    /// The button of the strip that says the session crashed.
+    crash_button: ?*c.GtkWidget = null,
     /// The GraphicsOffload wrapping the GLArea — hidden while an app
     /// view (mirror of the session's forwarded windows) is shown.
     offload_widget: ?*c.GtkWidget = null,
@@ -1630,6 +1638,11 @@ pub const Pane = struct {
         return tab_title orelse "";
     }
 
+    /// While a new shell is on its way to this pane, a second click must not start another.
+    pub fn setCrashBusy(self: *Pane, busy: bool) void {
+        if (self.crash_button) |button| c.gtk_widget_set_sensitive(button, @intFromBool(!busy));
+    }
+
     /// Set the config-driven baseline for the per-pane title bar.
     /// Session activity (floating app windows, a view-only lease, an
     /// attached assistant) can still force the bar visible on top of
@@ -1837,15 +1850,20 @@ fn onConnectionStateEvent(ctx: ?*anyopaque, state: Terminal.ConnectionState, ret
         if (self.connection_banner) |banner| c.gtk_widget_set_visible(banner, 0);
         return;
     }
+    if (state == .crashed) return showCrash(self);
     if (self.connection_banner == null) {
         const btn = c.gtk_button_new_with_label("");
         c.gtk_widget_add_css_class(btn, "sketerm-app-banner");
         c.gtk_widget_set_hexpand(btn, 1);
-        c.gtk_widget_set_tooltip_text(btn, "The session is still running remotely. Click to retry now.");
         _ = c.g_signal_connect_data(btn, "clicked", @ptrCast(&onConnectionBannerClick), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
         if (self.wrapper_box) |wrap| c.gtk_box_prepend(@ptrCast(wrap), btn);
         self.connection_banner = btn;
     }
+    // Without the connection nobody knows whether it still runs.
+    c.gtk_widget_set_tooltip_text(self.connection_banner.?, if (state == .unavailable)
+        "Its computer answers and no longer has this session. The text below is what it showed last."
+    else
+        "The session goes on without this window, unless its computer was stopped. Click to try now.");
     var buf: [160:0]u8 = undefined;
     switch (state) {
         .lost, .reconnecting => c.gtk_button_set_label(@ptrCast(self.connection_banner.?), "Connection lost. Reconnecting..."),
@@ -1858,9 +1876,69 @@ fn onConnectionStateEvent(ctx: ?*anyopaque, state: Terminal.ConnectionState, ret
             c.gtk_button_set_label(@ptrCast(self.connection_banner.?), text.ptr);
         },
         .unavailable => c.gtk_button_set_label(@ptrCast(self.connection_banner.?), "Session is no longer available. Click to try again."),
-        .connected => unreachable,
+        .connected, .crashed => unreachable,
     }
     c.gtk_widget_set_visible(self.connection_banner.?, 1);
+}
+
+/// Say above the text, which stays, that a crash ended the session, and offer what is left to do.
+fn showCrash(self: *Pane) void {
+    if (self.connection_banner) |banner| c.gtk_widget_set_visible(banner, 0);
+    const remote = self.terminal.remote orelse return;
+    const crash = &(remote.crash orelse return);
+    if (self.crash_button != null) return;
+    const wrap = self.wrapper_box orelse return;
+    const home: ?[]const u8 = if (c.getenv("HOME")) |h| std.mem.span(h) else null;
+    var buf: [1024:0]u8 = undefined;
+    const label = c.gtk_label_new(crashText(&buf, crash, remote.host, home).ptr);
+    c.gtk_label_set_wrap(@ptrCast(label), 1);
+    c.gtk_label_set_wrap_mode(@ptrCast(label), c.PANGO_WRAP_WORD_CHAR);
+    c.gtk_label_set_xalign(@ptrCast(label), 0);
+    c.gtk_widget_set_hexpand(label, 1);
+    const button = c.gtk_button_new_with_label("New Shell Here").?;
+    c.gtk_widget_set_valign(button, c.GTK_ALIGN_CENTER);
+    var short_buf: [512]u8 = undefined;
+    const cwd = self.terminal.cwd orelse "";
+    const folder = if (remote.host == null) pathz.abbreviateHome(cwd, home, &short_buf) else cwd;
+    const tip = if (folder.len == 0)
+        std.fmt.bufPrintSentinel(&buf, "Start a new shell in this pane. It takes the place of the text.", .{}, 0)
+    else
+        std.fmt.bufPrintSentinel(&buf, "Start a new shell in this pane, in {s}. It takes the place of the text.", .{folder}, 0);
+    if (tip) |text| c.gtk_widget_set_tooltip_text(button, text.ptr) else |_| {}
+    _ = c.g_signal_connect_data(button, "clicked", @ptrCast(&onNewShellClick), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+    const box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8).?;
+    c.gtk_widget_add_css_class(box, "sketerm-app-banner");
+    c.gtk_box_append(@ptrCast(box), label);
+    c.gtk_box_append(@ptrCast(box), button);
+    c.gtk_box_prepend(@ptrCast(wrap), box);
+    self.crash_button = button;
+    if (self.sinks.on_session_crashed) |f| f(self.sinks.ctx, self);
+}
+
+fn onNewShellClick(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
+    const self = cast.userData(Pane, user);
+    if (self.sinks.on_new_shell) |f| f(self.sinks.ctx, self);
+}
+
+/// `host` as it is dialled, null = this computer.
+fn crashText(buf: *[1024:0]u8, crash: *const Terminal.Crash, host: ?[]const u8, home: ?[]const u8) [:0]const u8 {
+    var w: std.Io.Writer = .fixed(buf[0..buf.len]);
+    write: {
+        w.writeAll("This session's program in the background ") catch break :write;
+        if (@import("../util/crashlog.zig").isCrash(crash.signal))
+            w.writeAll("crashed") catch break :write
+        else
+            w.print("was ended from outside (signal {d})", .{crash.signal}) catch break :write;
+        w.writeAll("; its shell is gone. The text below stays readable.") catch break :write;
+        if (crash.log().len == 0) break :write;
+        var short_buf: [512]u8 = undefined;
+        w.print(" The details are in {s}", .{if (host == null) pathz.abbreviateHome(crash.log(), home, &short_buf) else crash.log()}) catch break :write;
+        if (host) |h| w.print(" on {s}", .{mux_client.RemoteSpec.parse(h).host}) catch break :write;
+        w.writeAll(".") catch break :write;
+    }
+    const n = w.buffered().len;
+    buf[n] = 0;
+    return buf[0..n :0];
 }
 
 fn onConnectionBannerClick(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
@@ -2420,6 +2498,21 @@ fn onFileDrop(_: *c.GtkDropTarget, value: [*c]const c.GValue, _: f64, _: f64, us
     }
 
     return 0;
+}
+
+test "a pane says how its session ended, and where the details are" {
+    const t = std.testing;
+    var crash: Terminal.Crash = .{ .signal = 11 };
+    const log = "/home/me/.local/state/sketerm/crash.log";
+    @memcpy(crash.log_buf[0..log.len], log);
+    crash.log_len = log.len;
+    var buf: [1024:0]u8 = undefined;
+    const start = "This session's program in the background ";
+    const rest = "; its shell is gone. The text below stays readable.";
+    try t.expectEqualStrings(start ++ "crashed" ++ rest ++ " The details are in ~/.local/state/sketerm/crash.log.", crashText(&buf, &crash, null, "/home/me"));
+    try t.expectEqualStrings(start ++ "crashed" ++ rest ++ " The details are in " ++ log ++ " on box.", crashText(&buf, &crash, "ssh:box", "/home/me"));
+    crash = .{ .signal = 9 };
+    try t.expectEqualStrings(start ++ "was ended from outside (signal 9)" ++ rest, crashText(&buf, &crash, null, null));
 }
 
 test "appendShellQuoted passes safe paths bare, quotes the rest" {

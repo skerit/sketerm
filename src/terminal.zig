@@ -95,7 +95,30 @@ pub const DrainHandle = enum(usize) {
 };
 
 pub const Terminal = struct {
-    pub const ConnectionState = enum { lost, reconnecting, retry_wait, unavailable, connected };
+    /// `crashed` is `unavailable` with a known cause, `Remote.crash`.
+    pub const ConnectionState = enum { lost, reconnecting, retry_wait, unavailable, crashed, connected };
+
+    /// What ended the worker of a session, and the session with it.
+    pub const Crash = struct {
+        signal: i32,
+        log_buf: [512]u8 = undefined,
+        log_len: usize = 0,
+
+        fn of(reply: *const mux_client.tombstones.Reply) ?Crash {
+            var self: Crash = .{ .signal = reply.worker_signal orelse return null };
+            // A path cut short names another file.
+            if (reply.crash_log.len <= self.log_buf.len) {
+                @memcpy(self.log_buf[0..reply.crash_log.len], reply.crash_log);
+                self.log_len = reply.crash_log.len;
+            }
+            return self;
+        }
+
+        /// The crash log on the session's computer; "" = that has no record of it.
+        pub fn log(self: *const Crash) []const u8 {
+            return self.log_buf[0..self.log_len];
+        }
+    };
 
     drain: DrainHandle,
     /// Permanent pane teardown retires direct hydration before terminal destruction.
@@ -346,6 +369,8 @@ pub const Terminal = struct {
         /// Transport host string (bare auto, forced "udp:"/"ssh:") or null for
         /// the local daemon. Owned for reconnect and layout persistence.
         host: ?[]u8 = null,
+        /// Set once its daemon has said that a crash ended it: there is nothing to connect to again.
+        crash: ?Crash = null,
         /// UDP firewall range copied from Config for reconnect attempts.
         port_range: []u8 = &.{},
         /// Numeric Tor SOCKS endpoint copied from Config for reconnects.
@@ -483,7 +508,7 @@ pub const Terminal = struct {
         /// Transport lost on a still-running session outside teardown —
         /// the reconnect machinery may run.
         fn awaitingReconnect(self: *const Remote) bool {
-            return !self.connected and !self.closed and !self.destroying;
+            return !self.connected and !self.closed and !self.destroying and self.crash == null;
         }
 
         pub fn sendInput(self: *Remote, bytes: []const u8) bool {
@@ -588,6 +613,8 @@ pub const Terminal = struct {
         conn: ?mux_client.Conn = null,
         snapshot: ?[]u8 = null,
         session_missing: bool = false,
+        /// Why it is missing, when that was a crash.
+        crash: ?Crash = null,
         identity_mismatch: bool = false,
         rename_applied: bool = false,
 
@@ -1170,8 +1197,10 @@ pub const Terminal = struct {
         defer if (conn_owned) conn.deinit();
         const attach_control = job.control and !job.upgrade;
         const snapshot = reconnectAttach(&conn, job, attach_control) catch |err| {
-            if (err == error.DaemonError and std.mem.eql(u8, conn.lastErr(), "no such session"))
+            if (err == error.DaemonError and std.mem.eql(u8, conn.lastErr(), "no such session")) {
                 job.session_missing = true;
+                job.crash = askCrash(&conn, job);
+            }
             if (err == error.DaemonError and std.mem.eql(u8, conn.lastErr(), "session origin identity changed"))
                 job.identity_mismatch = true;
             return reconnectHandback(job);
@@ -1180,6 +1209,18 @@ pub const Terminal = struct {
         job.conn = conn;
         conn_owned = false;
         reconnectHandback(job);
+    }
+
+    /// Whether a crash ended the session that `conn`'s daemon no longer has.
+    fn askCrash(conn: *mux_client.Conn, job: *const ReconnectJob) ?Crash {
+        // Asked at once, a daemon may still wait for the end of the process.
+        for (0..4) |_| {
+            const reply = (conn.tombstone(std.heap.c_allocator, job.origin_name, job.origin_id, 5_000) catch return null) orelse return null;
+            defer reply.deinit();
+            if (reply.value.found) return Crash.of(&reply.value);
+            _ = c.usleep(100_000);
+        }
+        return null;
     }
 
     fn reconnectConnect(a: std.mem.Allocator, job: *const ReconnectJob) !mux_client.Conn {
@@ -1237,6 +1278,12 @@ pub const Terminal = struct {
         if (job.upgrade) remote.upgrade_job_active = false else remote.reconnect_job_active = false;
         if (job.upgrade) return self.finishTransportUpgrade(job);
         if (!remote.awaitingReconnect()) return 0;
+        if (job.crash) |crash| {
+            remote.crash = crash;
+            diag.print("sketerm: mux session '{s}': signal {d} ended its worker\n", .{ remote.session, crash.signal });
+            self.notifyConnectionState(.crashed, 0);
+            return 0;
+        }
         if (job.session_missing or job.identity_mismatch) {
             self.notifyConnectionState(.unavailable, 0);
             diag.print("sketerm: mux session '{s}': {s}\n", .{
@@ -3138,7 +3185,7 @@ pub const Terminal = struct {
     pub fn clearText(self: *Terminal, what: Screen.ClearWhat) ?ClearedHere {
         const why: ?ClearedHere = if (self.remote) |r| why: {
             // Ended: this window has the only copy.
-            if (r.closed) break :why null;
+            if (r.closed or r.crash != null) break :why null;
             if (r.view_only) break :why .watching;
             if (!r.connected) break :why .not_connected;
             if (!r.daemon_clears) break :why .older_daemon;
@@ -4127,11 +4174,14 @@ test "a reset and a clear ask the session's daemon, or do this window where they
             try std.testing.expectEqualSlices(u8, &.{@intFromEnum(Screen.ClearWhat.all)}, frame.payload);
         }
     }
-    // Reconnecting brings the text back; a session that ended does not.
+    // Reconnecting brings the text back; a session that ended or crashed does not.
     remote.view_only = false;
     remote.daemon_clears = true;
     remote.connected = false;
     try std.testing.expectEqual(.not_connected, term.clearText(.scrollback));
+    remote.crash = .{ .signal = 11 };
+    try std.testing.expectEqual(null, term.clearText(.scrollback));
+    remote.crash = null;
     remote.closed = true;
     try std.testing.expectEqual(null, term.clearText(.scrollback));
 }
@@ -4283,6 +4333,57 @@ test "reconnect routes by immutable origin and verifies the returned lifetime af
     try peer.sendFrame(.snapshot, "unverified");
     try t.expectError(error.MalformedAttachIdentity, Terminal.reconnectAttach(&conn, job, false));
     try t.expect(job.identity_mismatch);
+}
+
+test "a session whose worker crashed is told apart from one that is gone, and is not looked for again" {
+    const t = std.testing;
+    const id = "00000000000000000000000000000001";
+    const Seen = struct {
+        var states: std.EnumSet(Terminal.ConnectionState) = .empty;
+        fn note(_: ?*anyopaque, state: Terminal.ConnectionState, _: u32) void {
+            states.insert(state);
+        }
+    };
+    const cases = [_]struct { reply: mux_client.tombstones.Reply, state: Terminal.ConnectionState }{
+        .{ .reply = .{ .req = 1, .found = true, .reason = .unknown, .worker_signal = 11, .crash_log = "/st/crash.log" }, .state = .crashed },
+        .{ .reply = .{ .req = 1, .found = true, .reason = .unknown }, .state = .unavailable },
+        .{ .reply = .{ .req = 1, .found = true, .reason = .exited, .exit_status = 0 }, .state = .unavailable },
+    };
+    for (cases) |case| {
+        var pair: [2]c_int = undefined;
+        try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
+        var conn = mux_client.Conn{ .allocator = t.allocator, .fd = pair[0], .caps = .{ .tombstones = true } };
+        defer conn.deinit();
+        var peer = mux_client.Conn{ .allocator = t.allocator, .fd = pair[1] };
+        defer peer.deinit();
+        var remote = Terminal.Remote{
+            .conn = .{ .allocator = t.allocator, .fd = -1 },
+            .session = @constCast("shown"),
+            .origin_name = @constCast("spawn"),
+            .origin_id = @constCast(id),
+            .connected = false,
+            .predictor = undefined,
+        };
+        var term: Terminal = undefined;
+        term.remote = &remote;
+        term.has_control = false;
+        term.on_connection_state = &Seen.note;
+        term.user_ctx = null;
+        term.drain = try DrainHandle.registerTest(&term);
+        defer term.drain.retire();
+        Seen.states = .empty;
+        const job = term.makeReconnectJob(false) orelse return error.NoJob;
+        job.session_missing = true;
+        try peer.sendJson(.tombstone_reply, case.reply);
+        job.crash = Terminal.askCrash(&conn, job);
+        const asked = try peer.recvExpectFor(&.{.tombstone_get}, 1000);
+        defer asked.deinit(t.allocator);
+        try t.expect(std.mem.indexOf(u8, asked.payload, id) != null);
+        _ = Terminal.reconnectDone(@ptrCast(job)); // frees the job
+        try t.expect(Seen.states.eql(.initOne(case.state)));
+        try t.expectEqual(case.state != .crashed, remote.awaitingReconnect());
+        if (case.state == .crashed) try t.expectEqualStrings("/st/crash.log", remote.crash.?.log());
+    }
 }
 
 test "known lifetime reconnect refuses reused A after A became B without identity negotiation" {
