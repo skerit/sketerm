@@ -138,6 +138,9 @@ Gotchas that bite:
 - **Verbs that type into the pane's shell** (Open in Terminal, Export Selection, Batch Rename in $EDITOR) go through `ops.typeIntoShell`, which asks `filebrowser/shellverb.zig`: a live session on the TAB'S host with no full-screen program up, else a status line and nothing typed. Never `pane.terminal.writeRaw` from a verb directly.
 - **Tags** live in the `user.sketerm.tags` xattr (the truth, travels with the file). `#tag` in the search bar is a `tag_find` job (a walk); the daemon's `tags.idx` (`mux/tagindex.zig`, updated by `tag_set`, verified and pruned on every `tag_list`) only answers "which tags are in use". An older daemon answers both verbs with an error, never wrong data.
 - **User actions** (`$XDG_CONFIG_HOME/sketerm/actions/*.action`) are parsed, matched and expanded by `filebrowser/useractions.zig` (Kind / Selection / Match / Ext / Hosts conditions, %f %F %n %d %h tokens, shell-quoted). A file without the new keys keeps its old meaning.
+- **Every dial is a login, and a server locks out who fails too often.** What dials without being asked (the
+  completion of a typed address, the look behind a mount, a late acknowledgement) asks `mayAskHost` first: a host
+  that failed rests for 10 seconds, doubling to 5 minutes (`hostlink.resting`). Refresh and navigation always dial.
 - **The keyboard goes back to the files through `focusListing`**, never by a grab on `tab.colview`: icons hide it.
 - `BrowserView.ownerWindow()` is the route to `Window`/`Config` (browser code must not cache Window pointers).
 - Informational windows such as Preferences and About are separate, transient, non-modal toplevels (`AdwPreferencesWindow` / `AdwAboutWindow`), never attached `AdwDialog` sheets.

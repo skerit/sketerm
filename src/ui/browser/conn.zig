@@ -47,13 +47,24 @@ const hostlink = @import("../hostlink.zig");
 /// picker or a reopened picker on the same host joins instead of
 /// dialing again.
 pub fn hostConnFor(self: *BrowserView, host: ?[]const u8) ?*HostConn {
-    for (self.conns.items) |hc| {
-        if (hc.state != .dead and hostEq(hc.host, host)) return hc;
-    }
+    if (liveConn(self, host)) |hc| return hc;
     if (self.lender) |lender| {
         if (hostEq(lender.host, host)) return leaseHostConn(self, lender.drain, host);
     }
     return sharedHostConn(self, host);
+}
+
+fn liveConn(self: *BrowserView, host: ?[]const u8) ?*HostConn {
+    for (self.conns.items) |hc| {
+        if (hc.state != .dead and hostEq(hc.host, host)) return hc;
+    }
+    return null;
+}
+
+/// Whether something nobody asked for by itself may use `hostConnFor`:
+/// not where that dials a host which just failed (`hostlink.resting`).
+pub fn mayAskHost(self: *BrowserView, host: ?[]const u8) bool {
+    return liveConn(self, host) != null or !hostlink.resting(host);
 }
 
 /// A HostConn with no connection yet, listed on the view.

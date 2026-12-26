@@ -1013,6 +1013,7 @@ pub fn renderPathCompletion(self: *BrowserView) void {
         self.showCompletionNames(raw[0 .. slash + 1], prefix, names.items);
         return;
     }
+    if (!self.mayAskHost(candidate_host)) return;
     const hc = self.hostConnFor(candidate_host) orelse return;
     if (hc.state != .ready) return;
     const request = self.allocator.create(PathCompletion) catch return;

@@ -734,7 +734,7 @@ pub fn onRetryTimer(user: ?*anyopaque) callconv(.c) c.gboolean {
     }
     for (self.copy_acks.items) |*ack| {
         if (ack.retry_due_ms > now) continue;
-        if (ack.hc.state == .dead)
+        if (ack.hc.state == .dead and self.mayAskHost(ack.hc.host))
             ack.hc = self.hostConnFor(ack.hc.host) orelse ack.hc;
         ack.retry_due_ms = 0;
     }

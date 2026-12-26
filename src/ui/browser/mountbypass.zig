@@ -250,7 +250,7 @@ pub fn begin(self: *BrowserView, tab: *BTab, hit: *const mounts.Hit, local_path:
     var known_buf: [32][]const u8 = undefined;
     var cands: [bypass.MAX_CANDIDATES][]const u8 = undefined;
     switch (bypass.resolve(probe.source, knownHosts(self, &known_buf), rememberedHost(self, probe.source), &cands)) {
-        .host => |h| proceed(self, probe, h),
+        .host => |h| if (self.mayAskHost(h)) proceed(self, probe, h) else dropProbe(self, probe),
         .ambiguous => |list| askHost(self, probe, list),
     }
 }
