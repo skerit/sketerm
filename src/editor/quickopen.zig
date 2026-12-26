@@ -350,21 +350,6 @@ fn maskOf(text: []const u8) u64 {
     return m;
 }
 
-/// What a document without a file is called in a list: its first line
-/// with text on it, without a heading's marks. Borrows from `text`.
-pub fn firstWords(text: []const u8) []const u8 {
-    var it = std.mem.tokenizeAny(u8, text, "\r\n");
-    while (it.next()) |line| {
-        const words = std.mem.trim(u8, line, " \t#*>-=");
-        if (words.len == 0) continue;
-        if (words.len <= 60) return words;
-        var end: usize = 60;
-        while (end > 0 and words[end] & 0xc0 == 0x80) end -= 1;
-        return std.mem.trimEnd(u8, words[0..end], " ");
-    }
-    return "";
-}
-
 // ---- tests -----------------------------------------------------------
 
 const t = std.testing;
@@ -453,13 +438,6 @@ test "quickopen: a number after the name is a line" {
     try t.expectEqualStrings("main", Query.parse("main:").text);
     try t.expectEqual(@as(?usize, null), Query.parse("a:b").line);
     try t.expectEqualStrings("a:b", Query.parse("a:b").text);
-}
-
-test "quickopen: an unsaved note is named after its first words" {
-    try t.expectEqualStrings("Call the garage", firstWords("\n\n  # Call the garage\nmore"));
-    try t.expectEqualStrings("", firstWords(" \n---\n"));
-    const long = firstWords("abcdefghijklmnopqrstuvwxyz abcdefghijklmnopqrstuvwxyz abcde\u{e9}\u{e9}\u{e9}\u{e9}");
-    try t.expect(long.len <= 60 and std.unicode.utf8ValidateSlice(long));
 }
 
 test "quickopen: folders tools fill are left out" {

@@ -79,15 +79,6 @@ pub fn validateEdits(edits: []const Edit, doc_len: usize) Error!void {
     }
 }
 
-/// Net byte-length change of a whole edit list.
-pub fn lengthDelta(edits: []const Edit) isize {
-    var delta: isize = 0;
-    for (edits) |e| {
-        delta += @as(isize, @intCast(e.inserted.len)) - @as(isize, @intCast(e.deleted_len));
-    }
-    return delta;
-}
-
 /// Maps a pre-transaction byte offset to its post-transaction position.
 /// `edits` must be sorted and non-overlapping (pre-transaction coords).
 pub fn mapOffset(edits: []const Edit, offset: usize, mode: MapMode) usize {
@@ -189,5 +180,4 @@ test "mapOffset accumulates deltas across multiple edits" {
     try testing.expectEqual(@as(usize, 3), mapOffset(&edits, 5, .other));
     try testing.expectEqual(@as(usize, 7), mapOffset(&edits, 5, .editor));
     try testing.expectEqual(@as(usize, 9), mapOffset(&edits, 7, .other));
-    try testing.expectEqual(@as(isize, 2), lengthDelta(&edits));
 }

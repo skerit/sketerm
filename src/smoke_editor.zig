@@ -1064,10 +1064,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         defer rows.deinit();
         const zlines = zdoc.rope.lineCount();
         rows.reset(true, zlines);
-        for (folds.hidden.items) |sp| {
-            var l = sp.start_line;
-            while (l <= sp.end_line and l < zlines) : (l += 1) rows.setHidden(l, true);
-        }
+        rows.hide(folds.hidden.items);
         if (rows.totalRows(zlines) != zlines - folds.hiddenLines()) {
             std.debug.print("smoke-editor: FAIL — row index disagrees with the hidden set\n", .{});
             return 11;

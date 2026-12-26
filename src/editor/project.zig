@@ -34,8 +34,7 @@
 //! subdirectory, and rust-analyzer wants the crate. The two normally
 //! coincide (both walk up to `.git`), and when they do not, the project
 //! is the user's unit and the LSP root is the server's. Nothing here
-//! feeds `attachTab`; `Project.lspRootHint` exists only so a UI can say
-//! which is which.
+//! feeds `attachTab`.
 //!
 //! GTK-free: pure data plus an injected `exists` predicate, so the
 //! whole thing is testable with a fake filesystem and lives in both
@@ -171,21 +170,6 @@ pub const Project = struct {
         if (loc.path.len <= self.root.len) return "";
         const skip: usize = if (self.root.len <= 1) 1 else self.root.len + 1;
         return loc.path[@min(skip, loc.path.len)..];
-    }
-
-    /// What the LSP client would pick for this document, for a UI that
-    /// wants to explain the difference. Never used to configure a
-    /// server — `editorlsp.Manager` resolves its own root.
-    pub fn lspRootHint(
-        self: *const Project,
-        doc_spec: []const u8,
-        root_files: []const u8,
-        exists: ExistsFn,
-        ctx: ?*anyopaque,
-    ) []const u8 {
-        const loc = paths.parseSpec(doc_spec);
-        if (loc.path.len == 0) return self.root;
-        return servers.findRoot(servers.dirnameOf(loc.path), root_files, exists, ctx);
     }
 };
 
@@ -399,18 +383,4 @@ test "project: rootSpec round-trips the host" {
     const p = set.acquire("box:/srv/x.c", FakeFs.exists, &fs).?;
     var buf: [paths.SPEC_BUF_LEN]u8 = undefined;
     try testing.expectEqualStrings("box:/srv", p.rootSpec(&buf));
-}
-
-test "project: lspRootHint answers the server's own walk" {
-    // ".clangd" is a server marker and NOT a project marker, so the two
-    // walks land in different places -- which is the whole point.
-    var fs = FakeFs{ .files = &.{ "/w/.git", "/w/build/.clangd" } };
-    var set = Set.init(testing.allocator);
-    defer set.deinit();
-    const p = set.acquire("/w/build/gen/x.c", FakeFs.exists, &fs).?;
-    try testing.expectEqualStrings("/w", p.root);
-    try testing.expectEqualStrings(
-        "/w/build",
-        p.lspRootHint("/w/build/gen/x.c", ".clangd,.git", FakeFs.exists, &fs),
-    );
 }

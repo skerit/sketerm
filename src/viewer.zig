@@ -250,10 +250,6 @@ pub const Viewport = struct {
         self.zoom = std.math.clamp(zoom, min_zoom, max_zoom);
     }
 
-    pub fn scaleBy(self: *Viewport, factor: f64) void {
-        self.setManual(self.zoom * factor);
-    }
-
     /// Scale used by the current mode for an image inside a viewport.
     pub fn effectiveScale(self: Viewport, viewport_width: f64, viewport_height: f64, image_width: f64, image_height: f64) f64 {
         if (image_width <= 0 or image_height <= 0 or viewport_width <= 0 or viewport_height <= 0)
@@ -326,12 +322,11 @@ test "viewer batch preserves a long remote resource" {
 
 test "viewer viewport clamps and preserves an anchored image point" {
     var viewport: Viewport = .{};
-    viewport.scaleBy(2);
+    viewport.setManual(2);
     try std.testing.expectEqual(Viewport.Mode.manual, viewport.mode);
     try std.testing.expectEqual(@as(f64, 2), viewport.zoom);
     try std.testing.expectEqual(@as(f64, 250), Viewport.anchoredScroll(100, 50, 1, 2));
-    viewport.zoom = Viewport.max_zoom;
-    viewport.scaleBy(2);
+    viewport.setManual(Viewport.max_zoom * 2);
     try std.testing.expectEqual(Viewport.max_zoom, viewport.zoom);
     viewport.actual();
     try std.testing.expectEqual(Viewport.Mode.actual, viewport.mode);

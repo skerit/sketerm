@@ -11,7 +11,6 @@
 //! wrong in both directions.
 
 const std = @import("std");
-const SelectionSet = @import("selection.zig").SelectionSet;
 
 /// One observation of a path on disk. `mtime_ns` is 0 on daemons/
 /// filesystems that cannot report nanoseconds — `mtime_ms` is then the
@@ -85,28 +84,6 @@ pub fn needsAttention(v: Verdict) bool {
         .unchanged, .permissions => false,
         .modified, .replaced, .deleted, .reappeared => true,
     };
-}
-
-// ---- position preservation across a reload ---------------------------
-
-pub fn clampOffset(offset: usize, new_len: usize) usize {
-    return @min(offset, new_len);
-}
-
-pub fn clampLine(line: usize, new_line_count: usize) usize {
-    if (new_line_count == 0) return 0;
-    return @min(line, new_line_count - 1);
-}
-
-/// Clamp every selection to a (possibly shorter) document and merge
-/// whatever collapsed onto the same offset. The reload path's
-/// "preserve the cursor as closely as possible" rule.
-pub fn clampSet(sels: *SelectionSet, new_len: usize) void {
-    for (sels.sels.items) |*s| {
-        s.anchor = clampOffset(s.anchor, new_len);
-        s.head = clampOffset(s.head, new_len);
-    }
-    sels.normalize();
 }
 
 // ======================================================================
@@ -184,31 +161,4 @@ test "reload sameState and needsAttention" {
     try testing.expect(needsAttention(.deleted));
     try testing.expect(!needsAttention(.unchanged));
     try testing.expect(!needsAttention(.permissions));
-}
-
-test "reload clamping keeps positions inside the new document" {
-    try testing.expectEqual(@as(usize, 5), clampOffset(5, 10));
-    try testing.expectEqual(@as(usize, 10), clampOffset(50, 10));
-    try testing.expectEqual(@as(usize, 0), clampOffset(3, 0));
-    try testing.expectEqual(@as(usize, 4), clampLine(9, 5));
-    try testing.expectEqual(@as(usize, 2), clampLine(2, 5));
-    try testing.expectEqual(@as(usize, 0), clampLine(7, 0));
-}
-
-test "reload clampSet clamps and merges collapsed selections" {
-    const Selection = @import("selection.zig").Selection;
-    var set = SelectionSet.init();
-    defer set.deinit(testing.allocator);
-    try set.sels.append(testing.allocator, .{ .anchor = 2, .head = 6 });
-    try set.sels.append(testing.allocator, .{ .anchor = 30, .head = 40 });
-    try set.sels.append(testing.allocator, Selection.caret(35));
-    set.primary_index = 1;
-
-    clampSet(&set, 8);
-    // The two tail selections both collapse onto offset 8 and merge.
-    try testing.expectEqual(@as(usize, 2), set.count());
-    try testing.expectEqual(@as(usize, 2), set.sels.items[0].anchor);
-    try testing.expectEqual(@as(usize, 6), set.sels.items[0].head);
-    try testing.expect(set.sels.items[1].isCaret());
-    try testing.expectEqual(@as(usize, 8), set.sels.items[1].head);
 }

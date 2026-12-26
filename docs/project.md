@@ -71,7 +71,6 @@ normally coincide (both walk up to `.git`); when they do not, the
 project is the USER's unit and the LSP root is the SERVER's.
 
 Nothing in `project.zig` feeds `editorlsp.Manager.attachTab`.
-`Project.lspRootHint` exists only so a UI can explain the difference.
 
 ### Resolution is asynchronous
 

@@ -259,30 +259,6 @@ pub const RowIndex = struct {
         self.total = @intCast(@as(i64, @intCast(self.total)) + (@as(i64, r) - @as(i64, old)));
     }
 
-    /// Fold/unfold one line. Idempotent.
-    pub fn setHidden(self: *RowIndex, line: usize, h: bool) void {
-        if (!self.enabled or line >= self.hidden.len) return;
-        if (self.hidden[line] == h) return;
-        self.hidden[line] = h;
-        const rows: i64 = self.counts[line];
-        const delta: i64 = if (h) -rows else rows;
-        self.add(line, delta);
-        self.total = @intCast(@as(i64, @intCast(self.total)) + delta);
-        if (h) self.hidden_lines += 1 else self.hidden_lines -= 1;
-    }
-
-    pub fn isHidden(self: *const RowIndex, line: usize) bool {
-        if (!self.enabled or line >= self.hidden.len) return false;
-        return self.hidden[line];
-    }
-
-    /// Unfold everything (the caller re-applies the fold set).
-    pub fn clearHidden(self: *RowIndex) void {
-        if (self.hidden_lines == 0) return;
-        var i: usize = 0;
-        while (i < self.hidden.len) : (i += 1) self.setHidden(i, false);
-    }
-
     /// EFFECTIVE rows of line `line`: 0 when folded away, 1 when
     /// unknown or wrap is off.
     pub fn rowsOf(self: *const RowIndex, line: usize) u32 {
@@ -383,6 +359,8 @@ test "viewport: wrap on estimates 1 row and refines" {
     try testing.expectEqual(@as(usize, 3), idx.rowsBefore(3));
 }
 
+const TestSpan = struct { start_line: usize, end_line: usize };
+
 test "viewport: hidden lines weigh zero rows and unfold exactly" {
     var idx = RowIndex.init(testing.allocator);
     defer idx.deinit();
@@ -392,9 +370,7 @@ test "viewport: hidden lines weigh zero rows and unfold exactly" {
     try testing.expectEqual(@as(usize, 12), idx.totalRows(10));
 
     // Fold lines 2..4 away (3 + 1 + 1 rows).
-    idx.setHidden(2, true);
-    idx.setHidden(3, true);
-    idx.setHidden(4, true);
+    idx.hide(&[_]TestSpan{.{ .start_line = 2, .end_line = 4 }});
     try testing.expectEqual(@as(usize, 7), idx.totalRows(10));
     try testing.expectEqual(@as(usize, 3), idx.hidden_lines);
     try testing.expectEqual(@as(u32, 0), idx.rowsOf(2));
@@ -411,10 +387,10 @@ test "viewport: hidden lines weigh zero rows and unfold exactly" {
     // Measuring a hidden line still records it for later.
     idx.note(3, 4);
     try testing.expectEqual(@as(usize, 7), idx.totalRows(10));
-    idx.setHidden(3, false);
+    idx.hide(&[_]TestSpan{ .{ .start_line = 2, .end_line = 2 }, .{ .start_line = 4, .end_line = 4 } });
     try testing.expectEqual(@as(usize, 11), idx.totalRows(10));
 
-    idx.clearHidden();
+    idx.hide(&[_]TestSpan{});
     try testing.expectEqual(@as(usize, 0), idx.hidden_lines);
     try testing.expectEqual(@as(usize, 15), idx.totalRows(10));
 }
@@ -423,11 +399,9 @@ test "viewport: a fold running to the end of the document clamps back" {
     var idx = RowIndex.init(testing.allocator);
     defer idx.deinit();
     idx.reset(true, 6);
-    var i: usize = 2;
-    while (i < 6) : (i += 1) idx.setHidden(i, true);
+    idx.hide(&[_]TestSpan{.{ .start_line = 2, .end_line = 9 }});
     try testing.expectEqual(@as(usize, 2), idx.totalRows(6));
     const a = idx.anchorAtRow(6, 5);
-    try testing.expect(!idx.isHidden(a.line));
     try testing.expectEqual(@as(usize, 1), a.line);
 }
 
