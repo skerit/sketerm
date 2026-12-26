@@ -44,9 +44,15 @@ More rules keep the only copy of something, each with a test in `mux/jobs/oddfs_
 - The name for that moment, `.NAME.skwas-XXXXXXXX`, says the real one. Every later attempt, a drop and the daemon's
   start give it back (`tidy`), and none deletes it.
 - Behind a mount no inode or device number is compared with one from before (`isTheSource`): a new mount deals new ones.
-- A cut that breaks off after its copy looks at everything again (`again`): equal files are only put on the disk, and
-  one that differs is renewed only if the source is the newer one (`mayRenew`). From the hidden name on, each file is
-  compared once more just before it goes (`deleteCopied`), and what differs stays.
+- A cut that breaks off after its copy looks at everything again and copies nothing (`again`): equal files are only
+  put on the disk, one that differs was changed by somebody since and stays on both sides, and one that is missing
+  stops the cut. From the hidden name on, each file is compared once more just before it goes (`deleteCopied`).
+- A job that goes on, maybe by itself while the daemon starts, has to find what its record says is at the target
+  (`stillThere`), and the folder of the source on its disk (`sourceDiskThere`). A disk that is not mounted leaves an
+  empty folder, or another one of that name: the copy would go below the mount and the source would be deleted.
+  Not told yet: a merge that broke off while it copied, with a folder of that name below the mount.
+- A cut that fails gives the source its name back, or once something may be deleted says its hidden one. That is
+  `CrossCopy.emitFailure`, so no exit after `quarantineSource` may go around it.
 - The last rename is not on a server's disk until something there is synced, and a network mount syncs no folder: a
   small new file is (`seal`), before the source goes. A plain rename syncs the new name before the old one, for FAT.
 - A resumed copy drops nothing because its source is suddenly empty or another folder (`pruneStage`): that is what
