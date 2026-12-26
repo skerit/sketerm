@@ -920,6 +920,30 @@ test "a cut into an overlay whose own layer got lost begins again" {
     );
 }
 
+test "a cut into a network mount has its last rename on the server's disk before the source goes" {
+    try expect(other_box ++ mount_box ++
+        \\command -v strace >/dev/null && strace -qq -o log true 2>/dev/null || { echo skip; exit; }
+        \\printf '#!/bin/sh\nexec strace -f -qq -y -e signal=none -e trace=/rename,/link,fsync -o %s/log %s\n' "$PWD" "$sftp" > noted; chmod +x noted
+        \\mkdir -m 700 far there; mkdir far/other far/m; sshfs box:$PWD/far there -o ssh_command=$PWD/noted
+        \\last() { : > log; job cross_copy "$@"; grep -avE 'link(at)?\(' log | sed -E 's/^[0-9]* *([a-z]*).*/\1/' | tail -${n:-2}; ls -A far/* | grep sk || :; }
+        \\echo x > one; last one there/one '"delete_src":true,"resume":true,"no_replace":true'
+        \\mkdir -p s/new s/m/sub; echo x > s/new/x; last s/new there/new '"delete_src":true,"resume":true,"no_replace":true'
+        \\echo x > s/m/a; echo y > s/m/sub/y; echo x > far/m/a; last s/m there/m '"delete_src":true,"resume":true'; ls s
+        \\
+    ,
+        \\done
+        \\rename
+        \\fsync
+        \\done
+        \\rename
+        \\fsync
+        \\done
+        \\rename
+        \\fsync
+        \\
+    );
+}
+
 test "a cut that finds the same copy under its final name has it on the disk before the source goes" {
     try expect(traced ++ broken_off ++
         \\(mux=$2; job cross_copy traced twin) # starts the daemon, which has a record of its own then

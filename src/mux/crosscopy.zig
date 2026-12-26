@@ -195,10 +195,13 @@ const CrossCopy = struct {
     /// How much of the copy was on the disk at the last sync, and when that was.
     settled: u64 = 0,
     settled_ms: i64 = 0,
-    /// Whether something was renamed or removed since that a sync has to make last.
+    /// Whether something was renamed or removed since that a sync has to make last (`seal`).
     unsettled: bool = false,
     /// Folders at the destination that are on another disk than the rest, and which disk.
     far: std.ArrayListUnmanaged(Far) = .empty,
+    /// The folder of the last rename on the disk of the rest.
+    last_buf: [4096]u8 = undefined,
+    last_len: usize = 0,
 
     const Held = struct { at: []const u8 = "", id: u32 = 0, dev: u64 = 0, kind: platform.Disk.Kind = .other, refused: bool = false };
     const Tree = struct { manifest: *const Manifest, src: []const u8, dst: []const u8 };
@@ -1043,6 +1046,7 @@ const CrossCopy = struct {
             };
             // No digest restamp here: copyFile rebinds the proven
             // digest to the final name anyway.
+            self.noteRename(to);
             return true;
         }
     }
@@ -1082,8 +1086,16 @@ const CrossCopy = struct {
                 if (!self.recoverOrFail(.dst, "rename", to, err)) return false;
                 continue;
             };
+            self.noteRename(to);
             return true;
         }
+    }
+
+    fn noteRename(self: *CrossCopy, to: []const u8) void {
+        if (self.farDisk(to) != null) return;
+        const folder = parentOf(to);
+        @memcpy(self.last_buf[0..folder.len], folder);
+        self.last_len = folder.len;
     }
 
     /// Make sure of a folder at the destination. One that this makes gets the
@@ -2124,6 +2136,7 @@ const CrossCopy = struct {
             };
             break;
         }
+        self.noteRename(path);
         const shown = if (folder) |at| self.present(.src, placeOf(&buf[1], at, std.fs.path.basename(hidden)) orelse "") orelse true else false;
         delayForTest("SKETERM_FSJOB_ASIDE_DELAY_MS");
         if (!self.putBack(hidden, path)) return null;
@@ -2213,6 +2226,32 @@ const CrossCopy = struct {
 
     fn isLeft(self: *const CrossCopy, at: usize) bool {
         return at < self.left.bit_length and self.left.isSet(at);
+    }
+
+    /// Make what was renamed at the destination outlast a power cut there, before the source goes. A network mount
+    /// syncs no folder, but its server syncs a new file, and with it all that was done on that disk before.
+    fn seal(self: *CrossCopy, folder: []const u8) bool {
+        if (self.unsettled and self.settle_at.len == 0) self.settleLater(folder);
+        if (self.settle_at.len > 0) {
+            if (self.unsettled and !self.settle()) return false;
+        } else if (self.unsettled or self.diskOf(.dst, folder).kind == .other) {
+            const written = self.last_len > 0;
+            if (!self.syncNew(if (written) self.last_buf[0..self.last_len] else folder) and (written or self.retryable_transport)) return false;
+        }
+        for (self.far.items) |far| {
+            if (self.diskOf(.dst, far.path).kind == .other and !self.syncNew(far.path) and self.retryable_transport) return false;
+        }
+        self.fail_len = 0; // of a folder that may not be written to
+        return true;
+    }
+
+    fn syncNew(self: *CrossCopy, folder: []const u8) bool {
+        var buf: [4096]u8 = undefined;
+        const path = hiddenName(LOOK_PREFIX, folder, self.job_id, &buf) orelse return false;
+        self.dst.lazy = true;
+        defer self.dst.lazy = false;
+        defer self.dst.deletePath(path) catch {};
+        return self.writeChunk(path, 0, "", .{ .create = true }) and self.simpleDst("sync", path, fsdrive.Fs.fsync);
     }
 
     fn deleteOwnedDestinationPath(self: *CrossCopy, path: []const u8) bool {
@@ -2389,6 +2428,7 @@ const CrossCopy = struct {
             self.failOp(.dst, "install", dst_root, err);
             return .failed;
         };
+        self.noteRename(dst_root);
         self.hashRefreshAfterRename(.dst, dst_root);
         return .installed;
     }
@@ -2606,7 +2646,7 @@ fn makeDestinationStage(dst: []const u8, job_id: u64, out: []u8) ?[]const u8 {
     return hiddenName(".sketerm-copy-", std.fs.path.dirname(dst) orelse return null, job_id, out);
 }
 
-/// What a move makes for a moment at the destination, to see where it appears.
+/// What a move makes for a moment at the destination, to see where it appears or to have it synced.
 const LOOK_PREFIX = ".sketerm-look-";
 const ASIDE = ".skwas-";
 
@@ -3268,8 +3308,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         // A part of it may be deleted already. What is left gets its name back.
         for (manifest.items.items, 0..) |*item, at| if (item.kind != .dir and !cc.leave(&manifest, at, CrossCopy.SAME)) return cc.emitFailure();
     }
-    if (cc.unsettled and cc.settle_at.len == 0) cc.settleLater(if (tree and !spec.no_replace) spec.dst else cc.home[1]);
-    if (cc.unsettled and !cc.settle()) return cc.emitFailure();
+    if (!cc.seal(if (tree and !spec.no_replace) spec.dst else cc.home[1])) return cc.emitFailure();
     if (!late) {
         if (!persistCrossPhase(spec, "quarantined", &cc.progress, durable)) {
             if (captured) _ = cc.restoreQuarantine(spec.src, durable.quarantine);
