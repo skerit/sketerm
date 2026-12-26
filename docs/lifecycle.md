@@ -418,6 +418,18 @@ The same machinery does the SSH -> UDP transport upgrade
 (`startTransportUpgrade` / `finishTransportUpgrade`), which is refused
 while an upload, download or recording is in flight.
 
+**A mount connects again on its own** (`sketerm mount`, also the ones the
+file browser starts). Its head comment in `src/fsmount.zig` says what a
+program sees meanwhile, `src/fsmount/outage.zig` holds the rules and their
+limits, and `getfattr -n user.sketerm.connection <mountpoint>` answers
+`connected` or how long it has been trying, at every moment. The process
+has two threads besides the notifier: the front reads the kernel's requests
+and never waits for the other computer, the worker owns the connection. A
+helper that finds its worker inside an attempt to connect when the mount
+ends exits without joining it. `zig build smoke-fuse` runs the outages: a
+handover and a killed daemon under load, single answers cut at a relay
+(`src/smoke/cutrelay.zig`), a stopped daemon and one that stays away.
+
 ## Pane teardown
 
 `Pane.severFaces()` is THE pre-teardown entry point. It severs, in
