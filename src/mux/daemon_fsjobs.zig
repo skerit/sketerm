@@ -9,7 +9,8 @@ const log = @import("log.zig");
 const wire = @import("wire.zig");
 const fsjournal = @import("fsjournal.zig");
 const fsjob = @import("fsjob.zig");
-const CopyJournal = @import("jobs/copy_stage.zig").Journal;
+const copy_stage = @import("jobs/copy_stage.zig");
+const CopyJournal = copy_stage.Journal;
 const platform = @import("../util/platform.zig");
 const selfexec = @import("selfexec.zig");
 const pathZ = @import("../util/pathz.zig").pathZ;
@@ -710,13 +711,34 @@ pub fn saveFsJob(self: *Daemon, job: *FsJob) !void {
         const journal = CopyJournal{ .dir = self.fs_job_dir, .id = job.id };
         const guard = try journal.lock();
         defer if (guard) |held| held.release();
-        // Killed after its last step: what was to be replaced is.
-        if (journal.installed(job.dst)) {
-            job.state = .done;
-            try saveFsJob(self, job);
-        }
+        if (settleInstalled(self, job)) try saveFsJob(self, job);
         try journal.cleanup();
     }
+}
+
+/// Whether a copy was killed after its last step, so that it is done: what was
+/// to be replaced is. Caller holds the job control lock.
+fn settleInstalled(self: *Daemon, job: *FsJob) bool {
+    const journal = CopyJournal{ .dir = self.fs_job_dir, .id = job.id };
+    if (job.op != .copy or job.ephemeral or !journal.installed(job.dst)) return false;
+    job.state = .done;
+    var buf: [4096]u8 = undefined;
+    var kept: copy_stage.Kept = .{};
+    // A half-built folder that is left is too much to delete here: `sweepCopyTrees`.
+    _ = journal.settleTree(&buf, &kept) catch null;
+    job.done_text_len = @min(kept.len, job.done_text.len);
+    @memcpy(job.done_text[0..job.done_text_len], kept.text()[0..job.done_text_len]);
+    job.setMessage(job.done_text[0..job.done_text_len]);
+    return true;
+}
+
+/// `settleInstalled` for a helper that died without a word, before or with the
+/// daemon that started it.
+fn finishedUnheard(self: *Daemon, job: *FsJob) bool {
+    if (job.op != .copy or job.ephemeral) return false;
+    const guard = (CopyJournal{ .dir = self.fs_job_dir, .id = job.id }).lock() catch return false;
+    defer if (guard) |held| held.release();
+    return settleInstalled(self, job);
 }
 
 fn cancelCopy(self: *Daemon, job: *FsJob) !void {
@@ -751,7 +773,7 @@ pub fn sweepCopyTrees(self: *Daemon) void {
         defer if (guard) |held| held.release();
         job.sweep_tree = false;
         var buf: [4096]u8 = undefined;
-        const left = journal.settleTree(&buf) catch |err| {
+        const left = journal.settleTree(&buf, null) catch |err| {
             log.warn("fs job {d}: the folder it was to replace is still beside {s} ({s})", .{ job.id, job.dst, @errorName(err) });
             continue;
         } orelse {
@@ -1032,8 +1054,10 @@ pub fn restoreFsJobs(self: *Daemon) void {
             const cleanup_recovery = safety_recovery;
             if (op != .live_find and !cleanup_recovery) {
                 const job = restoredFsJob(self, rec, op, .failed) orelse continue;
-                job.setMessage("transfer helper was interrupted; waiting for the durable retry policy");
-                setFsJobErrorKind(job, "transport");
+                if (!finishedUnheard(self, job)) {
+                    job.setMessage("transfer helper was interrupted; waiting for the durable retry policy");
+                    setFsJobErrorKind(job, "transport");
+                }
                 saveFsJob(self, job) catch {
                     job.terminal_pending = true;
                 };
@@ -1153,6 +1177,12 @@ pub fn refreshDetachedFsJobs(self: *Daemon) void {
             job.state = .failed;
             job.setMessage(parsed.value.message);
             fsJobEmit(self, job, "error");
+        } else if (finishedUnheard(self, job)) {
+            saveFsJob(self, job) catch {
+                job.terminal_pending = true;
+                continue;
+            };
+            fsJobEmit(self, job, "done");
         } else {
             job.state = .failed;
             if (job.op == .copy or job.op == .cross_copy) {
@@ -1836,12 +1866,7 @@ pub fn fsJobExited(self: *Daemon, job: *FsJob) void {
                 } else |_| {}
             } else |_| {}
         }
-        if (!job.finished() and job.op == .copy and !job.ephemeral and
-            (CopyJournal{ .dir = self.fs_job_dir, .id = job.id }).installed(job.dst))
-        {
-            job.state = .done;
-            emit_terminal = true;
-        }
+        if (!job.finished() and finishedUnheard(self, job)) emit_terminal = true;
         if (!job.finished()) {
             job.state = .failed;
             if (journal_failed) {
@@ -2052,6 +2077,50 @@ test "copy cancellation retries journal and cleanup failures before acknowledgin
     const saved = try fsjournal.load(t.allocator, path);
     defer saved.deinit();
     try t.expectEqualStrings("canceled", saved.value.state);
+}
+
+test "a Replace killed after its swap is done, and says where the old folder is" {
+    const t = std.testing;
+    if (c.geteuid() == 0) return error.SkipZigTest; // no trash refuses that one
+    const pathz = @import("../util/pathz.zig");
+    const td = pathz.TempDir.make("replace-killed") orelse return error.SkipZigTest;
+    defer td.remove();
+    var saved: @import("../util/env.zig").Saved = .{};
+    try saved.override("XDG_DATA_HOME", td.pathZ());
+    defer saved.restore();
+    var bufs: [4][256]u8 = undefined;
+    const old = try std.fmt.bufPrintSentinel(&bufs[0], "{s}/old", .{td.path()}, 0);
+    const trash = try std.fmt.bufPrintSentinel(&bufs[1], "{s}/Trash/files", .{td.path()}, 0);
+    const mine = try std.fmt.bufPrintSentinel(&bufs[2], "{s}/old (old)/mine", .{td.path()}, 0);
+    try pathz.makeParentDirs(trash);
+    try t.expect(c.mkdir(trash, 0o500) == 0 and c.mkdir(old, 0o700) == 0);
+    // The helper died alone, and with the daemon that started it.
+    for ([_]bool{ false, true }) |restart| {
+        const inside = try std.fmt.bufPrintSentinel(&bufs[3], "{s}/mine", .{old}, 0);
+        const fd = c.open(inside, c.O_CREAT | c.O_WRONLY, @as(c.mode_t, 0o600));
+        try t.expect(fd >= 0 and c.close(fd) == 0);
+        const journal = CopyJournal{ .dir = td.path(), .id = 9 };
+        var stage_buf: [4096]u8 = undefined;
+        const stage = copy_stage.fresh(old, &stage_buf) orelse return error.NoStage;
+        try t.expect(c.mkdir(stage, 0o700) == 0);
+        var st: c.struct_stat = undefined;
+        try t.expect(c.lstat(stage, &st) == 0);
+        try journal.recordTree(old, stage, &st);
+        if (platform.renameExchange(stage, old) != .ok) return error.SkipZigTest;
+
+        var empty: [0]u8 = .{};
+        var d = Daemon{ .allocator = t.allocator, .listen_fd = -1, .sock_path = &empty, .fs_job_dir = @constCast(td.path()) };
+        defer d.fs_jobs.deinit(t.allocator);
+        const rec = fsjournal.Record{ .id = 9, .op = "copy", .state = "running", .dst = old, .pid = std.math.maxInt(c.pid_t) };
+        try fsjournal.save(td.path(), rec);
+        if (restart) restoreFsJobs(&d) else fsJobExited(&d, restoredFsJob(&d, rec, .copy, .running) orelse return error.OutOfMemory);
+        const job = d.fs_jobs.items[0];
+        defer job.deinit(false);
+        try t.expectEqual(FsJob.State.done, job.state);
+        try t.expectEqualStrings("the trash did not take the old folder: it is kept as old (old)", job.done_text[0..job.done_text_len]);
+        try t.expect(c.unlink(mine) == 0 and c.rmdir(try std.fmt.bufPrintSentinel(&bufs[3], "{s} (old)", .{old}, 0)) == 0);
+    }
+    _ = c.chmod(trash, 0o700);
 }
 
 test "a restored job is adopted from its helper, never from a process that took the pid" {

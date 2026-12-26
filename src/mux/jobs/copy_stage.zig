@@ -6,11 +6,26 @@ const platform = @import("../../util/platform.zig");
 const atomicwrite = @import("../../util/atomicwrite.zig");
 const fsjournal = @import("../fsjournal.zig");
 const putAway = @import("trash.zig").putAway;
+const Away = @import("trash.zig").Away;
 pub const marker = "user.sketerm.copy-owner";
 /// How the hidden names of unfinished copies begin.
 pub const prefix = ".sketerm-copy-";
 const tree_receipt = "tree";
 const max_record = 32 * 1024;
+
+/// What to say about an old folder that the trash did not take.
+pub const Kept = struct {
+    buf: [600]u8 = undefined,
+    len: usize = 0,
+
+    pub fn set(self: *Kept, name: []const u8) void {
+        self.len = (std.fmt.bufPrint(&self.buf, "the trash did not take the old folder: it is kept as {s}", .{name}) catch return).len;
+    }
+
+    pub fn text(self: *const Kept) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
 
 pub const Journal = struct {
     dir: []const u8 = "",
@@ -82,7 +97,7 @@ pub const Journal = struct {
     ///
     /// The names hold 128 random bits, so what has one is from this Replace,
     /// also when its disk was mounted again and counts its files anew.
-    pub fn settleTree(self: Journal, out: []u8) !?[:0]const u8 {
+    pub fn settleTree(self: Journal, out: []u8, kept: ?*Kept) !?[:0]const u8 {
         if (!self.enabled()) return null;
         var buf: [4096]u8 = undefined;
         const p = try self.treePath(&buf);
@@ -96,12 +111,12 @@ pub const Journal = struct {
         const aside = try asideOf(stage, &aside_buf);
         if (try numbersOf(aside) != null) switch (platform.renameNoReplace(aside, dst)) {
             .ok => {},
-            .exists => _ = putAway(aside, dst, &name_buf) orelse return error.OldFolderKept,
+            .exists => tell(kept, putAway(aside, dst, &name_buf) orelse return error.OldFolderKept),
             else => return error.OldFolderKept,
         };
         if (try numbersOf(stage)) |numbers| {
             if (receipt.made(numbers)) return stage;
-            _ = putAway(stage, dst, &name_buf) orelse return error.OldFolderKept;
+            tell(kept, putAway(stage, dst, &name_buf) orelse return error.OldFolderKept);
         }
         if (try numbersOf(dst) == null) {
             const parent = try numbersOf(try arena.allocator().dupeSentinel(u8, std.fs.path.dirname(dst) orelse ".", 0));
@@ -109,6 +124,10 @@ pub const Journal = struct {
         }
         try removeReceipt(p);
         return null;
+    }
+
+    fn tell(kept: ?*Kept, away: Away) void {
+        if (kept) |it| if (away == .beside) it.set(away.beside);
     }
 
     /// Whether what a killed attempt made is at `dst` already. Then it was
@@ -180,7 +199,7 @@ pub const Journal = struct {
             if (std.mem.eql(u8, name, tree_receipt)) {
                 // What it names outlives this job, and so does the record then.
                 var tree_buf: [4096]u8 = undefined;
-                _ = self.settleTree(&tree_buf) catch null;
+                _ = self.settleTree(&tree_buf, null) catch null;
                 continue;
             }
             const link = std.mem.eql(u8, name, "link");

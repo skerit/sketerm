@@ -508,8 +508,11 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
     _ = fsyncParent(spec.dst);
     const away = putAway(replaced, spec.dst, &name_buf);
     if (away != null) journal.forgetTree();
-    if (away == null or away.? != .trash)
-        progress.tell("the trash did not take the old folder: it is kept as {s}", .{if (away) |it| it.beside else std.fs.path.basename(replaced)});
+    if (away == null or away.? != .trash) {
+        var kept = stages.Kept{};
+        kept.set(if (away) |it| it.beside else std.fs.path.basename(replaced));
+        progress.tell("{s}", .{kept.text()});
+    }
     job.emitCopyDone(progress);
     return 0;
 }
@@ -548,7 +551,7 @@ fn dropTree(path: [:0]const u8) void {
 /// Delete what a killed Replace of this job left behind.
 fn reclaimTree(journal: Journal) void {
     var buf: [4096]u8 = undefined;
-    dropTree((journal.settleTree(&buf) catch return) orelse return);
+    dropTree((journal.settleTree(&buf, null) catch return) orelse return);
     journal.forgetTree();
 }
 
@@ -1365,14 +1368,14 @@ test "a Replace keeps the old folder until the new one is complete" {
     const aside = try stages.asideOf(stage, &aside_buf);
     try t.expect(c.rename(old, aside) == 0);
     var left_buf: [4096]u8 = undefined;
-    try t.expectEqualStrings(stage, (try journal.settleTree(&left_buf)).?);
+    try t.expectEqualStrings(stage, (try journal.settleTree(&left_buf, null)).?);
     try t.expect(rig.has("old/a", "fits"));
 
     // Somebody else has the name by then: the old folder is in the trash.
     try t.expect(c.rename(old, aside) == 0);
     try rig.dir("old");
     try rig.put("old/theirs", "newer");
-    try t.expectEqualStrings(stage, (try journal.settleTree(&left_buf)).?);
+    try t.expectEqualStrings(stage, (try journal.settleTree(&left_buf, null)).?);
     try t.expect(rig.has("old/theirs", "newer") and rig.has("Trash/files/old.2/a", "fits"));
     reclaimTree(journal);
     try t.expectEqual(@as(usize, 0), try countStages(td.path()));
@@ -1380,11 +1383,11 @@ test "a Replace keeps the old folder until the new one is complete" {
     // The disk is away, or back with other numbers: the record waits.
     made.st_dev += 1;
     try journal.recordTree(rig.at(&bufs[1], "gone"), stage, &made);
-    try t.expectError(error.DiskAway, journal.settleTree(&left_buf));
+    try t.expectError(error.DiskAway, journal.settleTree(&left_buf, null));
     try journal.cleanup();
     try t.expect(journal.staged());
     try t.expect(c.mkdir(stage, 0o700) == 0 and c.rename(old, try stages.asideOf(stage, &aside_buf)) == 0);
-    try t.expectEqual(@as(?[:0]const u8, null), try journal.settleTree(&left_buf));
+    try t.expectEqual(@as(?[:0]const u8, null), try journal.settleTree(&left_buf, null));
     try journal.cleanup();
     try t.expect(rig.has("gone/theirs", "newer") and !journal.staged());
 }
