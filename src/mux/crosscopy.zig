@@ -1522,6 +1522,26 @@ const CrossCopy = struct {
         return true;
     }
 
+    /// Whether none of the source's own folders is where one of its folders goes. Asked before anything is
+    /// copied, or "nothing was moved" would not be true.
+    fn ownNotBelow(self: *CrossCopy, manifest: *const Manifest, own: *const Folders, dst_root: []const u8) bool {
+        var absent: []const u8 = "";
+        for (manifest.items.items) |*item| {
+            if (item.kind != .dir) continue;
+            if (absent.len > 0 and std.mem.startsWith(u8, item.rel, absent) and item.rel[absent.len] == '/') continue;
+            var buf: [4096]u8 = undefined;
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const there = self.statProbe(.dst, arena.allocator(), treePath(&buf, dst_root, item.rel) orelse continue) orelse {
+                if (self.retryable_transport) return false;
+                absent = item.rel;
+                continue;
+            };
+            if (own.contains(.{ there.dev, there.ino })) return self.nothingMoved("a part of the source", item.rel, true);
+        }
+        return true;
+    }
+
     fn copyManifest(self: *CrossCopy, manifest: *Manifest, src_root: []const u8, dst_root: []const u8, root: fsdrive.Entry, allow_resume: bool, claim_root: bool, private: bool) bool {
         var ours = std.DynamicBitSetUnmanaged.initFull(self.allocator, manifest.items.items.len) catch {
             self.fail("cannot list the folders of {s}", .{tailOf(src_root)});
@@ -1549,6 +1569,7 @@ const CrossCopy = struct {
             };
         } else root_ours = self.folderDst(src_root, dst_root, root) orelse return false;
         if (!root_ours and own.contains(self.found)) return self.nothingMoved("the source", dst_root, true);
+        if (!root_ours and own.count() > 0 and !self.ownNotBelow(manifest, &own, dst_root)) return false;
         // Files that lost a name to their own copy, with the time of that. All
         // names of one file change then, and nothing else about it.
         var unlinked: std.AutoHashMapUnmanaged([2]u64, i64) = .empty;

@@ -589,6 +589,18 @@ test "a cut into a network mount whose server shows parts of the source there de
     );
 }
 
+test "a cut of a folder into the one it is in replaces nothing before it is refused" {
+    try expect(
+        \\mkdir -p t/p/p; echo new > t/p/k; echo old > t/k; job cross_copy t/p t '"delete_src":true,"resume":true'; cat t/k t/p/k
+        \\
+    ,
+        \\error: nothing was moved: p is a part of the source itself, reached another way
+        \\old
+        \\new
+        \\
+    );
+}
+
 test "a copy whose source disk went away keeps what arrived and goes on when it is back" {
     try expect(
         \\mkdir -p tree/disk usb stick to; mount -t tmpfs none stick; mount -t tmpfs -o size=5m none to
