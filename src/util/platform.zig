@@ -533,6 +533,8 @@ pub const Disk = struct {
         bare,
     } = .other,
     fat: bool = false,
+    /// What it shows may still be a file of the disk below it.
+    overlay: bool = false,
     read_only: bool = false,
 };
 
@@ -548,6 +550,7 @@ pub fn diskOf(fd: c_int) Disk {
             else => .other,
         },
         .fat = st[0] == 0x4D44,
+        .overlay = st[0] == 0x794C7630,
         .read_only = st[10] & 1 != 0,
     };
 }

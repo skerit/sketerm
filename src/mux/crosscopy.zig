@@ -823,6 +823,8 @@ const CrossCopy = struct {
         const dst_mounted = dst != null and dst.?.kind == .other;
         if (!src_mounted and !dst_mounted) return .numbers;
         if (src_mounted and dst_mounted) return .nothing;
+        // Touched, a file in an overlay may become one of its own, but with the content of the other.
+        if (dst_mounted and dst.?.overlay) return .nothing;
         if (dst_mounted) return if (src != null or self.onDiskThere(.src, src_path)) .dst else .nothing;
         return if (dst != null or self.onDiskThere(.dst, dst_path)) .src else .nothing;
     }

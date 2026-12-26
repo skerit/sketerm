@@ -622,6 +622,21 @@ test "a cut into a network mount knows a file there that is the source file" {
     );
 }
 
+test "a cut into an overlay over the source leaves a copy there" {
+    try expect(
+        \\mkdir -p s/p/e d/p/e up work; echo f > s/p/e/f; many s/p/e
+        \\mount -t tmpfs none up; mkdir up/up up/work
+        \\mount -t overlay -o lowerdir=s/p/e,upperdir=up/up,workdir=up/work,userxattr none d/p/e 2>/dev/null || { echo skip; exit; }
+        \\job cross_copy s/p d/p '"delete_src":true,"resume":true'; ls s; cat up/up/f; cat up/up/* | wc -l
+        \\
+    ,
+        \\done
+        \\f
+        \\25
+        \\
+    );
+}
+
 test "a cut of a folder into the one it is in replaces nothing before it is refused" {
     try expect(
         \\mkdir -p t/p/p; echo new > t/p/k; echo old > t/k; job cross_copy t/p t '"delete_src":true,"resume":true'; cat t/k t/p/k
