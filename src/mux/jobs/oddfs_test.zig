@@ -165,10 +165,13 @@ test "a move onto itself through a network mount moves and deletes nothing" {
         \\move='"src_host":"ssh:box","delete_src":true,"resume":true'
         \\mkdir -p box/tree/sub mnt2/tree; echo one > box/file; echo two > box/tree/sub/file
         \\sshfs box:$PWD/box/tree mnt2/tree -o ssh_command=$PWD/sftp
-        \\seen() { find box -exec touch -d @1700000000 {} +; cat $(find mnt mnt2 -type f) > seen || :; ls -lR mnt mnt2 > seen || :; } 2>/dev/null
+        \\seen() { find box -exec touch -d @1700000000 {} +; cat $(find mnt mnt2 near -type f) > seen || :; ls -lR mnt mnt2 near > seen || :; } 2>/dev/null
         \\seen; job cross_copy box/file mnt/file "$move"
         \\seen; job cross_copy box/tree mnt/tree "$move"
         \\seen; job cross_copy box/tree mnt2/tree "$move"
+        \\mkdir -p near/tree/sub; sshfs box:$PWD/box/tree/sub near/tree/sub -o ssh_command=$PWD/sftp
+        \\seen; job cross_copy box/tree near/tree "$move"
+        \\umount near/tree/sub; mount --bind box/tree/sub near/tree/sub; job cross_copy box/tree near/tree "$move"
         \\job cross_copy box/tree mnt/other "$move,\"no_replace\":true"
         \\find box -type f | sort
         \\
@@ -176,9 +179,48 @@ test "a move onto itself through a network mount moves and deletes nothing" {
         \\error: nothing was moved: file is the source itself, reached another way
         \\error: nothing was moved: tree is the source itself, reached another way
         \\error: nothing was moved: tree may be the source itself, reached another way
+        \\error: nothing was moved: sub may be a part of the source itself, reached another way
+        \\error: nothing was moved: sub is a part of the source itself, reached another way
         \\done
         \\box/file
         \\box/other/sub/file
+        \\
+    );
+}
+
+test "a folder moved into one that holds a part of it, mounted there, deletes nothing" {
+    try expect(
+        \\mkdir -p s/p/sub/p s/p/in d/p/sub; echo x > s/p/x; echo x > s/p/sub/p/x; echo y > s/p/sub/y; echo y > s/p/in/y
+        \\onto() {
+        \\  mount --bind $1 $2
+        \\  job cross_copy s/p d/p '"resume":true,"delete_src":true' | sed "s,$PWD/,,"
+        \\  umount $2; echo $(cd s/p && find . -type f | sort) $(ls -A s d | grep sketerm)
+        \\}
+        \\onto s/p/sub d/p/sub
+        \\onto s/p/in d/p/sub
+        \\onto s d/p/sub
+        \\touch d/p/x; onto s/p/x d/p/x
+        \\ln s/p/x twin; onto s/p/x d/p/x
+        \\mkdir -p d/p/in; onto d/p/in d/p/in 2>/dev/null
+        \\cat d/p/x d/p/sub/p/x d/p/sub/y d/p/in/y
+        \\
+    ,
+        \\error: nothing was moved: sub is a part of the source itself, reached another way
+        \\./in/y ./sub/p/x ./sub/y ./x
+        \\error: nothing was moved: sub is a part of the source itself, reached another way
+        \\./in/y ./sub/p/x ./sub/y ./x
+        \\error: nothing was moved: sub/p is a part of the source itself, reached another way
+        \\./in/y ./sub/p/x ./sub/y ./x
+        \\error: nothing was moved: x is the source itself, reached another way
+        \\./in/y ./sub/p/x ./sub/y ./x
+        \\error: rename d/p/x on local: BUSY
+        \\./in/y ./sub/p/x ./sub/y ./x
+        \\done
+        \\
+        \\x
+        \\x
+        \\y
+        \\y
         \\
     );
 }
