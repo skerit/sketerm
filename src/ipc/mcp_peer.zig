@@ -1500,10 +1500,9 @@ test "late mail: an older daemon's word that a held message expired wakes the se
     const channel = FakeChannel.open();
     defer channel.close();
     const m = &link.mailbox.?;
-    const now = clock.nowMs() + PUSH_DELAY_MS;
     receive(m, .{ .message = .{ .id = "m-1", .from = .{ .address = "zenit" }, .text = "the build is green", .quiet = true } });
     receive(m, .{ .expired_away = .{ .id = "m-1", .from = "zenit", .sent_ms = 1, .expired_ms = 2 } });
-    flush(now);
+    flush(clock.nowMs() + PUSH_DELAY_MS);
     try t.expectEqual(@as(usize, 1), FakeChannel.got.items.len);
     try t.expect(std.mem.indexOf(u8, FakeChannel.got.items[0], "the build is green") != null);
     try t.expect(std.mem.indexOf(u8, FakeChannel.got.items[0], "expired") == null);
@@ -1511,7 +1510,7 @@ test "late mail: an older daemon's word that a held message expired wakes the se
     receive(m, .{ .expired_away = .{ .id = "m-1", .from = "zenit", .sent_ms = 1, .expired_ms = 2 } });
     // One this server never had: true, and told with the next turn.
     receive(m, .{ .expired_away = .{ .id = "m-2", .from = "zenit", .sent_ms = 1, .expired_ms = 2 } });
-    flush(now);
+    flush(clock.nowMs() + PUSH_DELAY_MS);
     try t.expectEqual(@as(usize, 1), FakeChannel.got.items.len);
     const turn = slowText(arena_state.allocator()) orelse return error.TestUnexpectedResult;
     try t.expect(std.mem.indexOf(u8, turn.text, "m-2") != null and std.mem.indexOf(u8, turn.text, "m-1") == null);
