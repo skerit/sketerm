@@ -1024,9 +1024,7 @@ test "wait_idle clamps its budget to the app-side wait cap" {
     const resp = handleMessage(arena, fake.backend(),
         \\{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"wait_idle","arguments":{"pane":1,"timeout_ms":600000,"quiet_ms":10}}}
     ).?;
-    const parsed = try expectToolResultShape(arena, "wait_idle", try rpcToolResult(arena, resp));
-    const sc = parsed.object.get("structuredContent").?.object;
-    try std.testing.expectEqual(WAIT_CAP_MS, sc.get("timeout_ms").?.integer);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "wait_idle", try rpcToolResult(arena, resp)), .{ .timeout_ms = WAIT_CAP_MS });
 }
 
 test "tools/call send_keys routes to IPC send-keys" {
@@ -1042,11 +1040,8 @@ test "tools/call send_keys routes to IPC send-keys" {
     const resp = handleMessage(arena, fake.backend(),
         \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send_keys","arguments":{"pane":4,"keys":"ctrl+c enter"}}}
     ).?;
-    const parsed = try expectToolResultShape(arena, "send_keys", try rpcToolResult(arena, resp));
-    const sc = parsed.object.get("structuredContent").?.object;
-    try std.testing.expectEqualStrings("ctrl+c enter", sc.get("keys").?.string);
-    try std.testing.expect(sc.get("sent").?.bool);
-    try std.testing.expectEqual(@as(i64, 4), sc.get("pane").?.integer);
+    const sc = try mcp.resultFacts(arena, "send_keys", try rpcToolResult(arena, resp));
+    try mcp.expectFacts(sc, .{ .keys = "ctrl+c enter", .sent = true, .pane = 4 });
     try std.testing.expectEqual(@as(usize, 1), fake.requests.items.len);
     try std.testing.expect(std.mem.indexOf(u8, fake.requests.items[0], "\"cmd\":\"send-keys\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, fake.requests.items[0], "\"pane\":4") != null);
@@ -1068,9 +1063,7 @@ test "read_screen last_command extracts the OSC 133 zone" {
     ).?;
     const parsed = try expectToolResultShape(arena, "read_screen", try rpcToolResult(arena, resp));
     const sc = parsed.object.get("structuredContent").?.object;
-    try std.testing.expectEqual(@as(i64, 3), sc.get("exit_status").?.integer);
-    try std.testing.expect(sc.get("last_command").?.bool);
-    try std.testing.expectEqualStrings("hi\n", sc.get("output").?.string);
+    try mcp.expectFacts(sc, .{ .exit_status = 3, .last_command = true, .output = "hi\n" });
     // The output rides the text lane in its payload block.
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try std.testing.expectEqualStrings("exit_status: 3\n<command>\nhi\n</command>", text);
@@ -1106,12 +1099,8 @@ test "run_command settles via seq polling" {
     ).?;
     const parsed = try expectToolResultShape(arena, "run_command", try rpcToolResult(arena, resp));
     const sc = parsed.object.get("structuredContent").?.object;
-    try std.testing.expectEqualStrings("echo hi", sc.get("command").?.string);
-    try std.testing.expectEqualStrings("screen", sc.get("output_kind").?.string);
-    try std.testing.expect(sc.get("settled").?.bool);
-    try std.testing.expect(!sc.get("timed_out").?.bool);
-    try std.testing.expect(!sc.get("headless").?.bool);
-    try std.testing.expectEqualStrings("$ echo hi\nhi\n", sc.get("output").?.string);
+    try mcp.expectFacts(sc, .{ .command = "echo hi", .output_kind = "screen", .settled = true, .timed_out = false });
+    try mcp.expectFacts(sc, .{ .headless = false, .output = "$ echo hi\nhi\n" });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try std.testing.expect(std.mem.indexOf(u8, text, "<screen>\n$ echo hi") != null);
     try std.testing.expect(std.mem.indexOf(u8, textProse(text), "timeout") == null);
@@ -1153,11 +1142,9 @@ test "run_command output_only reports only a zone that completed after the send"
     };
     defer stale.deinit();
     const s1 = try outputOnlyRun(arena, &stale);
-    try t.expectEqualStrings("screen", s1.get("output_kind").?.string);
-    try t.expect(s1.get("output_only_unavailable").?.bool);
+    try mcp.expectFacts(s1, .{ .output_kind = "screen", .output_only_unavailable = true });
     try t.expect(std.mem.indexOf(u8, s1.get("reason").?.string, "EARLIER") != null);
-    try t.expect(s1.get("exit_status") == null);
-    try t.expectEqualStrings("$ make\nbuilding...\n", s1.get("output").?.string);
+    try mcp.expectFacts(s1, .{ .exit_status = null, .output = "$ make\nbuilding...\n" });
 
     // A zone whose identity moved past the baseline is this command's.
     var fresh = FakeBackend{
@@ -1172,9 +1159,7 @@ test "run_command output_only reports only a zone that completed after the send"
     };
     defer fresh.deinit();
     const s2 = try outputOnlyRun(arena, &fresh);
-    try t.expectEqualStrings("command", s2.get("output_kind").?.string);
-    try t.expectEqual(@as(i64, 0), s2.get("exit_status").?.integer);
-    try t.expectEqualStrings("built\n", s2.get("output").?.string);
+    try mcp.expectFacts(s2, .{ .output_kind = "command", .exit_status = 0, .output = "built\n" });
 
     // A GUI too old to report zone identity cannot prove a zone is this
     // command's: the screen, and the reason, never a guess.
@@ -1207,10 +1192,8 @@ test "run_command refuses command mode on a GUI pane without typing anything" {
     const resp = handleMessage(arena, fake.backend(),
         \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"pane":1,"command":"true","wait_for":"command"}}}
     ).?;
-    const parsed = try expectToolResultShape(arena, "run_command", try rpcToolResult(arena, resp));
-    const sc = parsed.object.get("structuredContent").?.object;
-    try t.expect(!sc.get("command_sent").?.bool);
-    try t.expectEqualStrings("unsupported", sc.get("state").?.string);
+    const sc = try mcp.resultFacts(arena, "run_command", try rpcToolResult(arena, resp));
+    try mcp.expectFacts(sc, .{ .command_sent = false, .state = "unsupported" });
     try t.expectEqual(@as(usize, 0), fake.requests.items.len);
 }
 
@@ -1293,8 +1276,7 @@ test "list_terminals flattens the GUI's tabs into addressable panes" {
     const out = try listTerminalsResult(arena, reply);
     const parsed = try expectToolResultShape(arena, "list_terminals", out);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqual(@as(i64, 2), sc.get("count").?.integer);
-    try t.expectEqual(@as(i64, 2), sc.get("tabs").?.integer);
+    try mcp.expectFacts(sc, .{ .count = 2, .tabs = 2 });
     const terms = sc.get("terminals").?.array.items;
     try t.expectEqual(@as(usize, 2), terms.len);
     try t.expectEqual(@as(i64, 4), terms[0].object.get("pane").?.integer);

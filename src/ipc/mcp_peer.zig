@@ -1605,10 +1605,7 @@ test "an unavailable peer tool answers in its declared shape" {
         const tool = std.meta.stringToEnum(Tool, name).?;
         const args = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"to\":\"Qq\",\"text\":\"hi\"}", .{});
         const out = try peerTool(a, tool, args);
-        const parsed = try mcp.expectToolResultShape(a, name, out);
-        const sc = parsed.object.get("structuredContent").?.object;
-        try t.expect(!sc.get("available").?.bool);
-        try t.expectEqualStrings("daemon_without_peers", sc.get("reason").?.string);
+        try mcp.expectFacts(try mcp.resultFacts(a, name, out), .{ .available = false, .reason = "daemon_without_peers" });
     }
     // A bad address is the caller's mistake, whatever the link.
     const bad = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"to\":\"a b\",\"text\":\"hi\"}", .{});

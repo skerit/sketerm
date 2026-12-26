@@ -2305,10 +2305,7 @@ test "term_exec result: exec facts structured, exit header + output in the text 
     }, null, .{});
     const parsed = try mcp.expectToolResultShape(arena, "term_exec", out);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expect(sc.get("completed").?.bool);
-    try t.expectEqual(@as(i64, 1), sc.get("exit_status").?.integer);
-    try t.expect(!sc.get("pending").?.bool);
-    try t.expectEqualStrings("EXEC-STRUCT\n", sc.get("output").?.string);
+    try mcp.expectFacts(sc, .{ .completed = true, .exit_status = 1, .pending = false, .output = "EXEC-STRUCT\n" });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expectEqualStrings("exit 1\n<output>\nEXEC-STRUCT\n</output>", text);
 }
@@ -2329,11 +2326,8 @@ test "term_exec_wait result: a pending command shows tracker, screen and reason 
     }, "Continue? [y/N] ", .{});
     const parsed = try mcp.expectToolResultShape(arena, "term_exec_wait", out);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expect(sc.get("pending").?.bool);
-    try t.expect(sc.get("interactive_prompt").?.bool);
-    try t.expectEqualStrings("abcdef012345", sc.get("tracker").?.string);
-    try t.expectEqualStrings("Continue? [y/N] ", sc.get("screen").?.string);
-    try t.expectEqual(@as(i64, 900), sc.get("output_idle_ms").?.integer);
+    try mcp.expectFacts(sc, .{ .pending = true, .interactive_prompt = true, .tracker = "abcdef012345" });
+    try mcp.expectFacts(sc, .{ .screen = "Continue? [y/N] ", .output_idle_ms = 900 });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, text, "WAITING FOR INPUT") != null);
     try t.expect(std.mem.indexOf(u8, text, "<screen>") != null);
@@ -2362,10 +2356,7 @@ test "term_exec result: output_file writes the full output and reports it" {
         .exit_status = 0,
         .output = @constCast("payload"),
     }, null, .{ .output_file = path });
-    const parsed = try mcp.expectToolResultShape(arena, "term_exec", out);
-    const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings(path, sc.get("output_file").?.string);
-    try t.expectEqual(@as(i64, 7), sc.get("output_bytes").?.integer);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "term_exec", out), .{ .output_file = path, .output_bytes = 7 });
 
     // A relative output_file is refused in the reply, not silently dropped.
     const rel = try execResult(arena, .{
@@ -2392,12 +2383,8 @@ test "scp_put result: transfer facts structured, one prose line" {
     const up = try xferOk(arena, "upload", "/srv/app.service", 16, sha);
     const parsed = try mcp.expectToolResultShape(arena, "scp_put", up);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("upload", sc.get("direction").?.string);
-    try t.expectEqualStrings("/srv/app.service", sc.get("path").?.string);
-    try t.expectEqual(@as(i64, 16), sc.get("bytes").?.integer);
-    try t.expectEqualStrings(sha, sc.get("sha256").?.string);
-    try t.expect(sc.get("verified").?.bool);
-    try t.expect(sc.get("atomic").?.bool);
+    try mcp.expectFacts(sc, .{ .direction = "upload", .path = "/srv/app.service", .bytes = 16, .sha256 = sha, .verified = true });
+    try mcp.expectFacts(sc, .{ .atomic = true });
     // No "ok" field survives: isError carries success now.
     try t.expect(sc.get("ok") == null);
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
@@ -2519,9 +2506,7 @@ test "file_sync result: per-target facts, a failed target beside an ok one, pros
     const out = try syncResult(arena, "/src", &targets, true, true, false, false);
     const parsed = try mcp.expectToolResultShape(arena, "file_sync", out);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqual(@as(i64, 1), sc.get("succeeded").?.integer);
-    try t.expectEqual(@as(i64, 1), sc.get("failed").?.integer);
-    try t.expectEqual(@as(i64, 2), sc.get("files_sent").?.integer);
+    try mcp.expectFacts(sc, .{ .succeeded = 1, .failed = 1, .files_sent = 2 });
     const items = sc.get("targets").?.array.items;
     try t.expectEqualStrings("tar", items[0].object.get("method").?.string);
     try t.expectEqualStrings("refused", items[1].object.get("error").?.object.get("code").?.string);
@@ -2881,12 +2866,8 @@ test "commandCompletionResult: facts in structuredContent, compact prose in the 
     );
     const parsed = try expectToolResultShape(arena, "term_wait_command", done);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("completed", sc.get("state").?.string);
-    try t.expect(sc.get("command_sent").?.bool);
-    try t.expectEqual(@as(i64, 0), sc.get("exit_status").?.integer);
-    try t.expect(!sc.get("timed_out").?.bool);
-    try t.expectEqualStrings("shell_integration", sc.get("completion_source").?.string);
-    try t.expectEqualStrings("hello world", sc.get("output").?.string);
+    try mcp.expectFacts(sc, .{ .state = "completed", .command_sent = true, .exit_status = 0, .timed_out = false });
+    try mcp.expectFacts(sc, .{ .completion_source = "shell_integration", .output = "hello world" });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expectEqualStrings("completed: exit 0 (shell_integration)\n<command>\nhello world\n</command>", text);
     // Soft outcomes are facts, never tool errors.
@@ -2911,8 +2892,7 @@ test "commandCompletionResult: a refused send stays a soft failure" {
     const obj = parsed.object;
     try t.expect(obj.get("isError") == null);
     const sc = obj.get("structuredContent").?.object;
-    try t.expectEqualStrings("unsupported", sc.get("state").?.string);
-    try t.expect(!sc.get("command_sent").?.bool);
+    try mcp.expectFacts(sc, .{ .state = "unsupported", .command_sent = false });
     try t.expectEqual(std.json.Value{ .null = {} }, sc.get("exit_status").?);
     const text = obj.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, text, "the command was NOT sent") != null);

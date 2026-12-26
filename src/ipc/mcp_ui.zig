@@ -1568,11 +1568,8 @@ test "ui_show sends the document to the GUI, and ui_save reads the live one back
     ).?;
     try std.testing.expect(std.mem.indexOf(u8, resp, "isError") == null);
     {
-        const shape = try expectToolResultShape(arena, "ui_show", try rpcToolResult(arena, resp));
-        const sc = shape.object.get("structuredContent").?.object;
-        try std.testing.expectEqual(@as(i64, 7), sc.get("panel_id").?.integer);
-        try std.testing.expectEqualStrings("train", sc.get("name").?.string);
-        try std.testing.expect(sc.get("showing").?.bool);
+        const sc = try mcp.resultFacts(arena, "ui_show", try rpcToolResult(arena, resp));
+        try mcp.expectFacts(sc, .{ .panel_id = 7, .name = "train", .showing = true });
     }
     // The document travelled as the control socket's JSON string, and
     // the target defaulted to a tab.
@@ -1963,11 +1960,8 @@ test "ui_show_files shows an image set in one call, through the ui_show path" {
     const resp = handleMessage(arena, fake.backend(), req_cmp).?;
     try std.testing.expect(std.mem.indexOf(u8, resp, "isError") == null);
     {
-        const shape = try expectToolResultShape(arena, "ui_show_files", try rpcToolResult(arena, resp));
-        const sc = shape.object.get("structuredContent").?.object;
-        try std.testing.expectEqual(@as(i64, 9), sc.get("panel_id").?.integer);
-        try std.testing.expectEqualStrings("image_compare", sc.get("layout").?.string);
-        try std.testing.expectEqual(@as(i64, 2), sc.get("files").?.integer);
+        const sc = try mcp.resultFacts(arena, "ui_show_files", try rpcToolResult(arena, resp));
+        try mcp.expectFacts(sc, .{ .panel_id = 9, .layout = "image_compare", .files = 2 });
     }
     // It went out over the SAME panel-show the hand-authored path uses,
     // under the default name, as an image_compare document.
@@ -1988,8 +1982,7 @@ test "ui_show_files shows an image set in one call, through the ui_show path" {
     const resp2 = handleMessage(arena, fake.backend(), req_stack).?;
     try std.testing.expect(std.mem.indexOf(u8, resp2, "isError") == null);
     {
-        const shape = try expectToolResultShape(arena, "ui_show_files", try rpcToolResult(arena, resp2));
-        const sc = shape.object.get("structuredContent").?.object;
+        const sc = try mcp.resultFacts(arena, "ui_show_files", try rpcToolResult(arena, resp2));
         try std.testing.expectEqualStrings("stacked_images", sc.get("layout").?.string);
         const unreadable = sc.get("unreadable").?.array.items;
         try std.testing.expectEqual(@as(usize, 1), unreadable.len);
@@ -2662,8 +2655,7 @@ test "the reliable read acknowledges exactly what the previous wait returned" {
         \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ui_wait_event","arguments":{"panel_id":7,"timeout_ms":5000}}}
     ).?;
     {
-        const shape = try expectToolResultShape(arena, "ui_wait_event", try rpcToolResult(arena, first));
-        const sc = shape.object.get("structuredContent").?.object;
+        const sc = try mcp.resultFacts(arena, "ui_wait_event", try rpcToolResult(arena, first));
         try t.expectEqual(@as(usize, 2), sc.get("events").?.array.items.len);
         try t.expect(sc.get("reliable").?.bool);
     }
@@ -2678,8 +2670,7 @@ test "the reliable read acknowledges exactly what the previous wait returned" {
     try t.expect(std.mem.indexOf(u8, fake.requests.items[1], "10000000000000000000000000000001") != null);
     try t.expect(std.mem.indexOf(u8, fake.requests.items[2], "\"ack\":0") != null);
     {
-        const shape = try expectToolResultShape(arena, "ui_wait_event", try rpcToolResult(arena, second));
-        const sc = shape.object.get("structuredContent").?.object;
+        const sc = try mcp.resultFacts(arena, "ui_wait_event", try rpcToolResult(arena, second));
         const evs = sc.get("events").?.array.items;
         try t.expectEqual(@as(usize, 1), evs.len);
         try t.expectEqualStrings("x", evs[0].object.get("value").?.string);
@@ -2707,8 +2698,7 @@ test "ui_wait_event drains only for a GUI that predates the reliable read" {
     const resp = handleMessage(arena, fake.backend(),
         \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ui_wait_event","arguments":{"panel_id":3,"timeout_ms":5000}}}
     ).?;
-    const shape = try expectToolResultShape(arena, "ui_wait_event", try rpcToolResult(arena, resp));
-    const sc = shape.object.get("structuredContent").?.object;
+    const sc = try mcp.resultFacts(arena, "ui_wait_event", try rpcToolResult(arena, resp));
     try t.expect(!sc.get("reliable").?.bool);
     try t.expectEqualStrings("go", sc.get("events").?.array.items[0].object.get("value").?.string);
     try t.expect(std.mem.indexOf(u8, fake.requests.items[0], "\"cmd\":\"panel-events-reliable\"") != null);
@@ -2843,8 +2833,7 @@ test "ui_wait_event polls instead of blocking the GUI, and reports drops" {
         try std.testing.expectEqual(@as(usize, 1), evs.len);
         try std.testing.expectEqualStrings("approve", evs[0].object.get("value").?.string);
         // The drop counter seen on an earlier poll is not lost.
-        try std.testing.expectEqual(@as(i64, 2), sc.get("dropped").?.integer);
-        try std.testing.expect(!sc.get("timed_out").?.bool);
+        try mcp.expectFacts(sc, .{ .dropped = 2, .timed_out = false });
         const text = shape.object.get("content").?.array.items[0].object.get("text").?.string;
         try std.testing.expect(std.mem.indexOf(u8, text, "OLDER interaction(s) were discarded") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "click ok = approve") != null);
@@ -2970,8 +2959,7 @@ test "ui_* tools need live transport while store-only behavior remains" {
         \\{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ui_panels","arguments":{"session":"s2"}}}
     ).?;
     {
-        const shape = try expectToolResultShape(arena, "ui_panels", try rpcToolResult(arena, listed));
-        const sc = shape.object.get("structuredContent").?.object;
+        const sc = try mcp.resultFacts(arena, "ui_panels", try rpcToolResult(arena, listed));
         try std.testing.expectEqual(std.json.Value{ .null = {} }, sc.get("live").?);
         try std.testing.expect(std.mem.indexOf(u8, sc.get("live_error").?.string, "panel transport") != null);
         try std.testing.expectEqual(@as(usize, 1), sc.get("saved").?.array.items.len);
@@ -3130,9 +3118,7 @@ test "ui_wait_event's one result shape: timeout and events, both isError:false" 
     const got = try uiEventsResult(arena, 7, 90, evs, 3, 5000, .drain);
     const parsed = try expectToolResultShape(arena, "ui_wait_event", got);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expect(!sc.get("timed_out").?.bool);
-    try t.expectEqual(@as(i64, 1), sc.get("count").?.integer);
-    try t.expectEqual(@as(i64, 3), sc.get("dropped").?.integer);
+    try mcp.expectFacts(sc, .{ .timed_out = false, .count = 1, .dropped = 3 });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, text, "<events>\n4 change amount = 12.5") != null);
 }

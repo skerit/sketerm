@@ -3489,41 +3489,29 @@ test "a clipped step reports wait_clipped as a fact, not as prose only" {
     try t.expect(!plain.wait_clipped);
 }
 
+/// What `app_macros show` answers for a macro stored as `bytes`.
+fn showStoredMacro(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    const dir = @import("../util/pathz.zig").TempDir.make("macroshow") orelse return error.SkipZigTest;
+    defer dir.remove();
+    var saved: EnvSave = .{};
+    try saved.override("XDG_STATE_HOME", dir.pathZ());
+    defer saved.restore();
+    try mcpassets.save(std.testing.allocator, .macro, "m", bytes);
+    app_state.ready = true;
+    defer app_state.ready = false;
+    return appTool(arena, .app_macros, try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"show\":\"m\"}", .{}));
+}
+
 test "app_macros show re-serializes the stored macro, never echoes it" {
     const t = std.testing;
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    var dirbuf = "/tmp/sketerm-macroshow-XXXXXX".*;
-    const dir_z = c.mkdtemp(&dirbuf) orelse return error.SkipZigTest;
-    const dir = std.mem.span(@as([*:0]u8, @ptrCast(dir_z)));
-    var envbuf: [160]u8 = undefined;
-    const env = try std.fmt.bufPrintSentinel(&envbuf, "{s}", .{dir}, 0);
-    var saved: EnvSave = .{};
-    try saved.override("XDG_STATE_HOME", env);
-    var zbuf: [4096]u8 = undefined;
-    defer {
-        saved.restore();
-        if (std.fmt.bufPrintSentinel(&zbuf, "{s}/sketerm/macros/pretty.json", .{dir}, 0)) |f| {
-            _ = c.unlink(f.ptr);
-        } else |_| {}
-        if (std.fmt.bufPrintSentinel(&zbuf, "{s}/sketerm/macros", .{dir}, 0)) |d| _ = c.rmdir(d.ptr) else |_| {}
-        if (std.fmt.bufPrintSentinel(&zbuf, "{s}/sketerm", .{dir}, 0)) |d| _ = c.rmdir(d.ptr) else |_| {}
-        _ = c.rmdir(dir_z);
-    }
-
     // The macro store is an ordinary directory shared across instances,
     // so a stored document may be pretty-printed. Echoing its bytes put
     // raw newlines into structuredContent and split the NDJSON line.
-    try mcpassets.save(t.allocator, .macro, "pretty", "{\n  \"actions\": [\n    {\"wait\": 100}\n  ]\n}\n");
-
-    app_state.ready = true;
-    defer app_state.ready = false;
-    const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"show\":\"pretty\"}", .{});
-    const result = try appTool(arena, .app_macros, args);
-    const parsed = try mcp.expectToolResultShape(arena, "app_macros", result);
-    const sc = parsed.object.get("structuredContent").?.object;
+    const result = try showStoredMacro(arena, "{\n  \"actions\": [\n    {\"wait\": 100}\n  ]\n}\n");
+    const sc = try mcp.resultFacts(arena, "app_macros", result);
     try t.expectEqual(@as(i64, 1), sc.get("steps").?.integer);
     const actions = sc.get("actions").?.object.get("actions").?.array;
     try t.expectEqual(@as(usize, 1), actions.items.len);
@@ -3538,31 +3526,7 @@ test "app_macros show prints a malformed macro's stored bytes in text mode" {
     const saved_mode = mcp.result_mode;
     defer mcp.result_mode = saved_mode;
     mcp.result_mode = .text;
-
-    var dirbuf = "/tmp/sketerm-macrobad-XXXXXX".*;
-    const dir_z = c.mkdtemp(&dirbuf) orelse return error.SkipZigTest;
-    const dir = std.mem.span(@as([*:0]u8, @ptrCast(dir_z)));
-    var envbuf: [160]u8 = undefined;
-    const env = try std.fmt.bufPrintSentinel(&envbuf, "{s}", .{dir}, 0);
-    var saved: EnvSave = .{};
-    try saved.override("XDG_STATE_HOME", env);
-    var zbuf: [4096]u8 = undefined;
-    defer {
-        saved.restore();
-        if (std.fmt.bufPrintSentinel(&zbuf, "{s}/sketerm/macros/bad.json", .{dir}, 0)) |f| {
-            _ = c.unlink(f.ptr);
-        } else |_| {}
-        if (std.fmt.bufPrintSentinel(&zbuf, "{s}/sketerm/macros", .{dir}, 0)) |d| _ = c.rmdir(d.ptr) else |_| {}
-        if (std.fmt.bufPrintSentinel(&zbuf, "{s}/sketerm", .{dir}, 0)) |d| _ = c.rmdir(d.ptr) else |_| {}
-        _ = c.rmdir(dir_z);
-    }
-    try mcpassets.save(t.allocator, .macro, "bad", "{\"steps\":[1]}");
-
-    app_state.ready = true;
-    defer app_state.ready = false;
-    const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"show\":\"bad\"}", .{});
-    const result = try appTool(arena, .app_macros, args);
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result, .{});
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, try showStoredMacro(arena, "{\"steps\":[1]}"), .{});
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     // It used to say "inspect it with app_macros show", the call just made.
     try t.expect(std.mem.indexOf(u8, text, "inspect it with app_macros show") == null);
@@ -5439,10 +5403,8 @@ test "app_actions refuses invalid step integers before sending input" {
     }) |json| {
         const steps = (try parseTestValue(arena, json)).array.items;
         const result = try runActionSteps(arena, fixture.app, steps, 1, false, null);
-        const parsed = try expectToolResultShape(arena, "app_actions", result);
-        const sc = parsed.object.get("structuredContent").?.object;
-        try t.expectEqualStrings("failed", sc.get("status").?.string);
-        try t.expectEqual(@as(i64, 1), sc.get("step").?.integer);
+        const sc = try mcp.resultFacts(arena, "app_actions", result);
+        try mcp.expectFacts(sc, .{ .status = "failed", .step = 1 });
         try t.expect(std.mem.indexOf(u8, sc.get("reason").?.string, "whole number") != null);
         var pfd: c.struct_pollfd = .{ .fd = fixture.peer, .events = c.POLLIN, .revents = 0 };
         try t.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 0));
@@ -5511,9 +5473,8 @@ test "scroll tools and macro steps report overflow without sending input" {
             try runActionSteps(arena, fixture.app, actions.object.get("actions").?.array.items, 1, false, "bad-scroll")
         else
             try appTool(arena, .app_actions, actions);
-        const sc = (try expectToolResultShape(arena, if (macro) "app_macro_run" else "app_actions", output)).object.get("structuredContent").?.object;
-        try t.expectEqualStrings("failed", sc.get("status").?.string);
-        try t.expectEqual(@as(i64, 1), sc.get("step").?.integer);
+        const sc = try mcp.resultFacts(arena, if (macro) "app_macro_run" else "app_actions", output);
+        try mcp.expectFacts(sc, .{ .status = "failed", .step = 1 });
         try t.expect(std.mem.indexOf(u8, sc.get("reason").?.string, "value120") != null);
     }
     try t.expectEqual(@as(u32, 0), fixture.app.ptr_win);
@@ -5578,10 +5539,8 @@ test "both screenshot tools expose file-only capture options in their input sche
         var schema = try std.json.parseFromSlice(std.json.Value, t.allocator, tool.input_schema, .{});
         defer schema.deinit();
         const props = schema.value.object.get("properties").?.object;
-        try t.expectEqualStrings("string", props.get("path").?.object.get("type").?.string);
-        try t.expectEqualStrings("boolean", props.get("inline").?.object.get("type").?.string);
-        try t.expect(props.get("timeout_ms").?.object.get("path") == null);
-        try t.expect(props.get("timeout_ms").?.object.get("inline") == null);
+        try mcp.expectFacts(props, .{ .path = .{ .type = "string" }, .@"inline" = .{ .type = "boolean" } });
+        try mcp.expectFacts(props, .{ .timeout_ms = .{ .path = null, .@"inline" = null } });
     }
 }
 
@@ -5602,11 +5561,8 @@ test "app_actions stops structurally when a click crashes the app" {
     const result = try @import("mcp_app.zig").runActionSteps(arena, fixture.app, root.object.get("actions").?.array.items, 1, false, null);
     const parsed = try expectToolResultShape(arena, "app_actions", result);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("app_exited", sc.get("status").?.string);
-    try t.expectEqual(@as(i64, 1), sc.get("step").?.integer);
-    try t.expectEqual(@as(i64, 11), sc.get("signal").?.integer);
-    try t.expectEqualStrings("SIGSEGV", sc.get("signal_name").?.string);
-    try t.expect(sc.get("remaining_steps_skipped").?.bool);
+    try mcp.expectFacts(sc, .{ .status = "app_exited", .step = 1, .signal = 11, .signal_name = "SIGSEGV" });
+    try mcp.expectFacts(sc, .{ .remaining_steps_skipped = true });
     // A step failure is never a tool error, and the transcript still
     // tells the story in prose.
     try t.expect(parsed.object.get("isError") == null);
@@ -5634,9 +5590,7 @@ test "app_actions reports clean exit status and skips later steps" {
     const result = try @import("mcp_app.zig").runActionSteps(arena, fixture.app, root.object.get("actions").?.array.items, 1, false, null);
     const parsed = try expectToolResultShape(arena, "app_actions", result);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("app_exited", sc.get("status").?.string);
-    try t.expectEqual(@as(i64, 0), sc.get("exit_status").?.integer);
-    try t.expectEqual(@as(i64, 2), sc.get("steps_total").?.integer);
+    try mcp.expectFacts(sc, .{ .status = "app_exited", .exit_status = 0, .steps_total = 2 });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, text, "app exited during wait_idle (status 0)") != null);
     // The second step never ran.
@@ -5658,12 +5612,10 @@ test "app_actions keeps a live frozen app distinct from exit" {
     const result = try @import("mcp_app.zig").runActionSteps(arena, fixture.app, root.object.get("actions").?.array.items, 1, false, null);
     const parsed = try expectToolResultShape(arena, "app_actions", result);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("failed", sc.get("status").?.string);
-    try t.expectEqual(@as(i64, 1), sc.get("step").?.integer);
+    try mcp.expectFacts(sc, .{ .status = "failed", .step = 1 });
     // The failing step's own words are the reason — no exit is claimed.
     try t.expect(std.mem.indexOf(u8, sc.get("reason").?.string, "wait_idle did not settle") != null);
-    try t.expect(sc.get("exit_status") == null);
-    try t.expect(sc.get("signal") == null);
+    try mcp.expectFacts(sc, .{ .exit_status = null, .signal = null });
     // One outcome, marked not-ok.
     const steps_out = sc.get("steps").?.array.items;
     try t.expectEqual(@as(usize, 1), steps_out.len);
@@ -5688,9 +5640,7 @@ test "app_actions treats debugger client loss as inferior exit" {
     const result = try @import("mcp_app.zig").runActionSteps(arena, fixture.app, root.object.get("actions").?.array.items, null, false, null);
     const parsed = try expectToolResultShape(arena, "app_actions", result);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("app_exited", sc.get("status").?.string);
-    try t.expectEqualStrings("client_disconnected", sc.get("reason").?.string);
-    try t.expectEqual(@as(i64, 11), sc.get("signal").?.integer);
+    try mcp.expectFacts(sc, .{ .status = "app_exited", .reason = "client_disconnected", .signal = 11 });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, text, "SIGSEGV") != null);
     // The batch stopped at step 1, so the screenshot step never ran and
@@ -5805,10 +5755,7 @@ test "app_click reports a crash during its held click" {
     const sc = parsed.object.get("structuredContent").?.object;
     // The click's own facts survive the crash it triggered, and the
     // app's death is reported as app state, not as a click failure.
-    try t.expectEqual(@as(i64, 1), sc.get("window").?.integer);
-    try t.expect(sc.get("exited").?.bool);
-    try t.expectEqual(@as(i64, 11), sc.get("signal").?.integer);
-    try t.expect(sc.get("crashed").?.bool);
+    try mcp.expectFacts(sc, .{ .window = 1, .exited = true, .signal = 11, .crashed = true });
     const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
     try t.expect(std.mem.indexOf(u8, text, "app EXITED") != null);
     try t.expect(std.mem.indexOf(u8, text, "SIGSEGV") != null);
@@ -5888,8 +5835,7 @@ test "app tools speak both lanes: windows, wait, pointer and the roster" {
     const windows = try app_tools.appTool(arena, .app_windows, try parseTestValue(arena, "{\"app\":1}"));
     const wparsed = try expectToolResultShape(arena, "app_windows", windows);
     const wsc = wparsed.object.get("structuredContent").?.object;
-    try t.expectEqual(@as(i64, 1), wsc.get("app").?.integer);
-    try t.expect(!wsc.get("exited").?.bool);
+    try mcp.expectFacts(wsc, .{ .app = 1, .exited = false });
     try t.expectEqual(@as(usize, 1), wsc.get("windows").?.array.items.len);
     try t.expectEqual(@as(i64, 1), wsc.get("windows").?.array.items[0].object.get("window").?.integer);
     try t.expectEqual(@as(i64, 1), wsc.get("primary_window").?.integer);
@@ -5899,25 +5845,17 @@ test "app tools speak both lanes: windows, wait, pointer and the roster" {
     // 2. app_wait: the verdict is a fact (mode + settled), and the
     //    frame arithmetic that used to hide in prose is machine data.
     const waited = try app_tools.appTool(arena, .app_wait, try parseTestValue(arena, "{\"app\":1,\"quiet_ms\":10,\"timeout_ms\":200}"));
-    const waparsed = try expectToolResultShape(arena, "app_wait", waited);
-    const wasc = waparsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("idle", wasc.get("mode").?.string);
-    try t.expect(wasc.get("settled").?.bool);
-    try t.expectEqual(@as(i64, 0), wasc.get("frames_committed").?.integer);
-    try t.expectEqual(@as(i64, 1), wasc.get("window").?.integer);
+    const wasc = try mcp.resultFacts(arena, "app_wait", waited);
+    try mcp.expectFacts(wasc, .{ .mode = "idle", .settled = true, .frames_committed = 0, .window = 1 });
 
     // 3. app_mouse_move with no coordinates is a QUERY, and says so
     //    rather than pretending it moved anything.
     const ptr = try app_tools.appTool(arena, .app_mouse_move, try parseTestValue(arena, "{\"app\":1}"));
-    const pparsed = try expectToolResultShape(arena, "app_mouse_move", ptr);
-    const psc = pparsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings("query", psc.get("mode").?.string);
-    try t.expect(!psc.get("tracked").?.bool);
+    try mcp.expectFacts(try mcp.resultFacts(arena, "app_mouse_move", ptr), .{ .mode = "query", .tracked = false });
 
     // 4. list_apps: one entry per session, plus a count.
     const listed = try app_tools.appTool(arena, .list_apps, try parseTestValue(arena, "{}"));
-    const lparsed = try expectToolResultShape(arena, "list_apps", listed);
-    const lsc = lparsed.object.get("structuredContent").?.object;
+    const lsc = try mcp.resultFacts(arena, "list_apps", listed);
     try t.expectEqual(@as(i64, 1), lsc.get("count").?.integer);
     try t.expectEqual(@as(i64, 1), lsc.get("apps").?.array.items[0].object.get("app").?.integer);
 
@@ -5953,10 +5891,7 @@ test "app_wait with no window WAITS for one and reports first_window instead of 
         const waited = try app_tools.appTool(arena, .app_wait, try parseTestValue(arena, json));
         const parsed = try expectToolResultShape(arena, "app_wait", waited);
         const sc = parsed.object.get("structuredContent").?.object;
-        try t.expectEqualStrings("first_window", sc.get("mode").?.string);
-        try t.expect(!sc.get("settled").?.bool);
-        try t.expect(!sc.get("window_appeared").?.bool);
-        try t.expectEqual(@as(i64, 0), sc.get("window").?.integer);
+        try mcp.expectFacts(sc, .{ .mode = "first_window", .settled = false, .window_appeared = false, .window = 0 });
         try t.expect(clock.nowMs() - t0 >= 140);
         const text = parsed.object.get("content").?.array.items[0].object.get("text").?.string;
         try t.expect(std.mem.indexOf(u8, text, "NO WINDOW rendered within 150ms") != null);
@@ -5989,9 +5924,7 @@ test "screenshot_app path writes a full-resolution PNG and inline:false skips th
     const result = try app_tools.appTool(arena, .screenshot_app, try parseTestValue(arena, args));
     const parsed = try expectToolResultShape(arena, "screenshot_app", result);
     const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqualStrings(path, sc.get("path").?.string);
-    try t.expectEqual(@as(i64, 1), sc.get("file_w").?.integer);
-    try t.expectEqual(@as(i64, 1), sc.get("file_h").?.integer);
+    try mcp.expectFacts(sc, .{ .path = path, .file_w = 1, .file_h = 1 });
     // No image block inline, and the file holds exactly the reported bytes.
     for (parsed.object.get("content").?.array.items) |blk| try t.expectEqualStrings("text", blk.object.get("type").?.string);
     var st: c.struct_stat = undefined;
@@ -6037,11 +5970,8 @@ test "get_app_state stats_only still reports the app it describes" {
     // summary that the image and burst exits both emit.
     const args = try parseTestValue(arena, "{\"app\":1,\"window\":1,\"stats_only\":true}");
     const result = try @import("mcp_app.zig").appTool(arena, .get_app_state, args);
-    const parsed = try expectToolResultShape(arena, "get_app_state", result);
-    const sc = parsed.object.get("structuredContent").?.object;
-    try t.expectEqual(@as(i64, 1), sc.get("app").?.integer);
-    try t.expectEqual(@as(i64, 1), sc.get("window").?.integer);
-    try t.expect(!sc.get("exited").?.bool);
+    const sc = try mcp.resultFacts(arena, "get_app_state", result);
+    try mcp.expectFacts(sc, .{ .app = 1, .window = 1, .exited = false });
     try t.expect(sc.get("diff_scope") != null);
 }
 

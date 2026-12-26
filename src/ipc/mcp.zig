@@ -2885,10 +2885,7 @@ test "Res: two lanes — field auto-text, fact/raw quiet, textf, finish shape" {
     );
     try t.expect(std.mem.indexOfScalar(u8, text, '{') == null);
     const sc = obj.get("structuredContent").?.object;
-    try t.expectEqualStrings("https://example.com", sc.get("url").?.string);
-    try t.expect(sc.get("settled").?.bool);
-    try t.expectEqual(@as(i64, 7), sc.get("revision").?.integer);
-    try t.expectEqual(@as(i64, 1), sc.get("snapshot").?.object.get("k").?.integer);
+    try expectFacts(sc, .{ .url = "https://example.com", .settled = true, .revision = 7, .snapshot = .{ .k = 1 } });
     try t.expect(obj.get("isError") == null);
     // NDJSON: multi-line text lane never leaks a raw newline.
     try t.expect(std.mem.indexOfScalar(u8, out, '\n') == null);
@@ -2953,9 +2950,7 @@ test "errRes: uniform shape, code tag, retryable fact" {
         obj.get("content").?.array.items[0].object.get("text").?.string,
     );
     const e = obj.get("structuredContent").?.object.get("error").?.object;
-    try t.expectEqualStrings("not_found", e.get("code").?.string);
-    try t.expectEqualStrings("no web view with id 4", e.get("message").?.string);
-    try t.expect(!e.get("retryable").?.bool);
+    try expectFacts(e, .{ .code = "not_found", .message = "no web view with id 4", .retryable = false });
 
     const to = try errRes(arena, .timeout, "did not settle");
     try t.expect(std.mem.indexOf(u8, to, "\"code\":\"timeout\"") != null);
@@ -3017,8 +3012,7 @@ test "text mode: no structuredContent, no outputSchema, the error code in the te
     result_mode = .text;
 
     const nf = (try std.json.parseFromSliceLeaky(std.json.Value, arena, try errRes(arena, .not_found, "no web view with id 4"), .{})).object;
-    try t.expect(nf.get("isError").?.bool);
-    try t.expect(nf.get("structuredContent") == null);
+    try expectFacts(nf, .{ .isError = true, .structuredContent = null });
     try t.expectEqualStrings("error not_found: no web view with id 4", nf.get("content").?.array.items[0].object.get("text").?.string);
     const to = try errResDetails(arena, .timeout, "did not settle", @as(?struct { waited_ms: i64 }, .{ .waited_ms = 5 }));
     try t.expect(std.mem.indexOf(u8, to, "\"error timeout (retryable): did not settle\\ndetails: waited 5ms\"") != null);
@@ -3147,6 +3141,29 @@ pub fn expectToolResultShape(arena: std.mem.Allocator, tool: []const u8, result:
     return parsed;
 }
 
+/// The facts (structuredContent) of `tool`'s `result`, its shape checked.
+pub fn resultFacts(arena: std.mem.Allocator, tool: []const u8, result: []const u8) !std.json.ObjectMap {
+    return (try expectToolResultShape(arena, tool, result)).object.get("structuredContent").?.object;
+}
+
+/// `facts` say exactly this of the keys that `want` names: a string, a number,
+/// a bool, null (no such key) or a group of these for an object.
+pub fn expectFacts(facts: std.json.ObjectMap, want: anytype) !void {
+    const t = std.testing;
+    inline for (comptime reflect.fields(@TypeOf(want))) |f| {
+        errdefer std.debug.print("\"{s}\" is not as expected in {f}\n", .{ f.name, std.json.fmt(std.json.Value{ .object = facts }, .{}) });
+        const w = @field(want, f.name);
+        const got = facts.get(f.name);
+        switch (@typeInfo(@TypeOf(w))) {
+            .null => try t.expect(got == null),
+            .bool => try t.expectEqualDeep(std.json.Value{ .bool = w }, got orelse return error.NoSuchFact),
+            .int, .comptime_int => try t.expectEqualDeep(std.json.Value{ .integer = @intCast(w) }, got orelse return error.NoSuchFact),
+            .@"struct" => try expectFacts((got orelse return error.NoSuchFact).object, w),
+            else => try t.expectEqualStrings(w, (got orelse return error.NoSuchFact).string),
+        }
+    }
+}
+
 test "advertised tool results accept shared errors and evidence without weakening success" {
     const t = std.testing;
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
@@ -3169,8 +3186,7 @@ test "advertised tool results accept shared errors and evidence without weakenin
     }, .{ .id = "attempt-1", .stage = "hello" }));
     const failed = try expectToolResultShape(arena, "web_open", diagnostic);
     const details = failed.object.get("structuredContent").?.object.get("error").?.object.get("details").?.object;
-    try t.expectEqualStrings("attempt-1", details.get("id").?.string);
-    try t.expectEqualStrings("hello", details.get("stage").?.string);
+    try expectFacts(details, .{ .id = "attempt-1", .stage = "hello" });
 
     var cert = Res.init(arena);
     try cert.text("certificate refused");
