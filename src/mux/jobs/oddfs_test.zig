@@ -889,7 +889,10 @@ test "a file that has another name for a moment gets its own one back" {
         \\broken SKETERM_FSJOB_ASIDE_DELAY_MS cross_copy s/r mnt/d/r "$move"; seen r
         \\# Somebody saves the file at that moment.
         \\new t; held SKETERM_FSJOB_ASIDE_DELAY_MS cross_copy s/t mnt/d/t "$move"
-        \\echo saved > box/d/t/.new; mv box/d/t/.new box/d/t/a; rm hold; wait; sed 's/skwas-[0-9a-f]*/skwas/' said; seen t; cat box/d/t/a box/d/t/a.skwas-* s/t/a
+        \\echo saved > box/d/t/.new; mv box/d/t/.new box/d/t/a; rm hold; wait; sed 's/old-[0-9a-f]*/old/' said; ls box/d/t | sed 's/old-.*/old/'; cat box/d/t/a box/d/t/a.old-* s/t/a
+        \\# The name of the older one is no hidden one, also of a dotfile.
+        \\new u; for d in s box/d; do echo rc > $d/u/.rc; done; held SKETERM_FSJOB_ASIDE_DELAY_MS cross_copy s/u mnt/d/u "$move"
+        \\echo saved > box/d/u/.new; mv box/d/u/.new box/d/u/.rc; rm hold; wait; between=; broken SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy s/u mnt/d/u "$move"; ls -A box/d/u | sed 's/-.*//'
         \\
     ,
         \\./.a.skwas
@@ -900,11 +903,20 @@ test "a file that has another name for a moment gets its own one back" {
         \\a
         \\done
         \\./a ./c ./sub/b, q
-        \\done, but a was saved by somebody meanwhile; the older one is now a.skwas; a was not moved: it or its copy was changed meanwhile
-        \\./a ./a.skwas ./c ./sub/b, q t ./a
+        \\done, but a was saved by somebody meanwhile; the older one is now a.old; a was not moved: it or its copy was changed meanwhile
+        \\a
+        \\a.old
+        \\c
+        \\sub
         \\saved
         \\a
         \\a
+        \\done
+        \\.rc
+        \\.rc.old
+        \\a
+        \\c
+        \\sub
         \\
     );
 }

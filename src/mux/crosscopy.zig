@@ -2221,7 +2221,8 @@ const CrossCopy = struct {
         const other = self.hash(.dst, path, false) orelse return false;
         if (std.mem.eql(u8, &one, &other)) return self.deleteOwnedDestinationPath(hidden);
         var buf: [4096]u8 = undefined;
-        const shown = std.fmt.bufPrint(&buf, "{s}/{s}", .{ parentOf(path), std.fs.path.basename(hidden)[1..] }) catch return false;
+        // Not a name that `tidy` takes for a hidden one, as that of a dotfile would be.
+        const shown = std.fmt.bufPrint(&buf, "{s}.old-{s}", .{ path, hidden[hidden.len - 8 ..] }) catch return false;
         self.dst.renameNoReplace(hidden, shown) catch |err| {
             self.failOp(.dst, "rename", hidden, err);
             return false;
