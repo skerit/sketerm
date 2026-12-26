@@ -40,6 +40,8 @@ const delayForTest = @import("jobs/common.zig").delayForTest;
 const Backoff = @import("../util/backoff.zig").Backoff;
 const nowMs = @import("../util/clock.zig").nowMs;
 const strz = @import("../util/strz.zig");
+const pathz = @import("../util/pathz.zig");
+const mounts = @import("../util/mounts.zig");
 const OnlyIf = @import("../filebrowser/transfer.zig").OnlyIf;
 
 fn connectHostFs(allocator: std.mem.Allocator, host: []const u8) !fsdrive.Fs {
@@ -1493,6 +1495,42 @@ const CrossCopy = struct {
         return self.present(.src, treePath(&there, quarantine, hidden) orelse return null);
     }
 
+    /// Whether the source can be deleted after the copy. A disk mounted in it
+    /// would be emptied too; a read-only snapshot would stay, half moved. Of
+    /// another computer the mount table is not known, but a folder that begins
+    /// another device and is not the top of a btrfs volume is mounted.
+    fn mayMove(self: *CrossCopy, manifest: *const Manifest, root: fsdrive.Entry, src_root: []const u8) bool {
+        const name = std.fs.path.basename(src_root);
+        var buf: [4096]u8 = undefined;
+        if (self.src_host.len == 0) if (mounts.within(pathz.pathZ(&buf, src_root) catch return true, &buf)) |mounted|
+            return self.cannotMove(std.fs.path.basename(mounted), "a disk of its own");
+        if (std.mem.eql(u8, root.kind, "dir") and root.ino == fsserve.BTRFS_VOLUME_INO and self.readOnlySource(src_root))
+            return self.cannotMove(name, "a read-only snapshot");
+        if (self.readOnlySource(std.fs.path.dirname(src_root) orelse "/")) {
+            self.fail("{s} is in a read-only snapshot or disk; copy it instead, nothing was moved", .{name});
+            return false;
+        }
+        for (manifest.items.items) |*item| {
+            if (item.kind != .dir) continue;
+            const above = if (std.fs.path.dirname(item.rel)) |rel| manifest.items.items[manifest.indexOf(rel) orelse continue].dev else root.dev;
+            if (item.dev == above) continue;
+            if (self.src_host.len != 0 and item.ino != fsserve.BTRFS_VOLUME_INO) return self.cannotMove(tailOf(item.rel), "a disk of its own");
+            if (self.readOnlySource(treePath(&buf, src_root, item.rel) orelse continue)) return self.cannotMove(tailOf(item.rel), "a read-only snapshot");
+        }
+        return true;
+    }
+
+    fn cannotMove(self: *CrossCopy, name: []const u8, what: []const u8) bool {
+        self.fail("{s} is {s}; copy the folder instead, nothing was moved", .{ name, what });
+        return false;
+    }
+
+    fn readOnlySource(self: *CrossCopy, path: []const u8) bool {
+        self.src.access(path, @intCast(c.W_OK)) catch |err|
+            return err == fsdrive.Error.FsOpFailed and std.mem.indexOf(u8, self.src.lastErr(), "ROFS") != null;
+        return false;
+    }
+
     const Folders = std.AutoHashMapUnmanaged([2]u64, void);
 
     fn ownFolders(self: *CrossCopy, own: *Folders, manifest: *const Manifest, root: fsdrive.Entry) bool {
@@ -2401,12 +2439,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         cc.fail("unsupported source entry: {s}", .{tailOf(active_src)});
         return cc.emitFailure();
     }
-    // Moving a folder deletes what is in it, a disk mounted there included.
-    if (spec.delete_src and resume_phase == 0) for (manifest.items.items) |*item| {
-        if (item.kind != .dir or item.dev == root.dev) continue;
-        cc.fail("{s} is a disk of its own; copy the folder instead, nothing was moved", .{tailOf(item.rel)});
-        return cc.emitFailure();
-    };
+    if (spec.delete_src and resume_phase == 0 and !cc.mayMove(&manifest, root, active_src)) return cc.emitFailure();
 
     var destination_stage_buf: [4096]u8 = undefined;
     var stage_fingerprint_buf: [Sha256.digest_length * 2]u8 = undefined;

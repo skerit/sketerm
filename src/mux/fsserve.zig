@@ -92,6 +92,9 @@ pub fn kindOf(mode: c.mode_t) []const u8 {
     };
 }
 
+/// The inode number of the top folder of every btrfs volume and snapshot.
+pub const BTRFS_VOLUME_INO = 256;
+
 /// Modification time of a stat result in wall-clock milliseconds.
 /// Public because every stat-driven job event carries one.
 pub fn mtimeMs(st: *const c.struct_stat) i64 {

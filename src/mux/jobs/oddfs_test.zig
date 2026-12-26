@@ -43,7 +43,7 @@ fn expect(script: []const u8, want: []const u8) !void {
     const td = pathz.TempDir.make("odd") orelse return error.SkipZigTest;
     defer td.remove();
     var buf: [512]u8 = undefined;
-    var line: [8192]u8 = undefined;
+    var line: [16384]u8 = undefined;
     const file = try std.fmt.bufPrintSentinel(&buf, "{s}/script", .{td.path()}, 0);
     const out = c.fopen(file.ptr, "wb") orelse return error.CreateFailed;
     const wrote = c.fwrite(prelude, 1, prelude.len, out) + c.fwrite(script.ptr, 1, script.len, out);
@@ -51,7 +51,10 @@ fn expect(script: []const u8, want: []const u8) !void {
     // The script works in its own folder, and the build names the daemon from here.
     var real: [4096]u8 = undefined;
     const daemon = c.realpath(mux, &real) orelse return error.NoDaemon;
-    const run = try std.fmt.bufPrintSentinel(&line, "timeout 60 " ++ unshare ++ "sh {s}/script {s} {s} 2>&1 </dev/null", .{ td.path(), td.path(), std.mem.span(@as([*:0]const u8, @ptrCast(daemon))) }, 0);
+    // A second folder is on the disk of the sources, which may be btrfs.
+    var here: [4096]u8 = undefined;
+    const cwd = std.mem.span(@as([*:0]const u8, @ptrCast(c.getcwd(&here, here.len) orelse return error.NoFolder)));
+    const run = try std.fmt.bufPrintSentinel(&line, "timeout 60 " ++ unshare ++ "sh {s}/script {s} {s} {s}/.zig-cache/tmp/{s} 2>&1 </dev/null", .{ td.path(), td.path(), std.mem.span(@as([*:0]const u8, @ptrCast(daemon))), cwd, std.fs.path.basename(td.path()) }, 0);
     const pipe = c.popen(run.ptr, "r") orelse return error.PipeFailed;
     var got: [8192]u8 = undefined;
     const n = c.fread(&got, 1, got.len, pipe);
@@ -99,7 +102,6 @@ test "a folder that holds another disk is not deleted, replaced or moved elsewhe
         \\mount -t tmpfs none tree/disk
         \\for f in tree/sub tree/disk own; do echo "$f" > $f/file; done
         \\job delete_tree tree ""
-        \\(export SKETERM_MOUNT_TABLE=/dev/null; job delete_tree tree "") # a btrfs volume is in no mount table
         \\job copy new tree '"dir_mode":"replace"'
         \\job cross_copy tree away/tree '"delete_src":true,"no_replace":true'
         \\cat tree/sub/file tree/disk/file
@@ -109,11 +111,13 @@ test "a folder that holds another disk is not deleted, replaced or moved elsewhe
         \\job delete_tree tree/bound ""
         \\cat tree/sub/file own/file
         \\umount tree/bound
+        \\# A volume is in no mount table; this one refuses to go, though it is empty by then.
+        \\mkdir -p odd/disk; mount -t tmpfs none odd/disk; echo old > odd/disk/file
+        \\(export SKETERM_MOUNT_TABLE=/dev/null; job delete_tree odd ""); ls odd/disk; umount odd/disk
         \\job delete_tree tree ""
         \\ls away; ls -d tree 2>/dev/null || echo gone
         \\
     ,
-        \\error: disk is a disk of its own; nothing was deleted
         \\error: disk is a disk of its own; nothing was deleted
         \\error: disk, in the folder to replace, is a disk of its own; nothing was replaced
         \\error: disk is a disk of its own; copy the folder instead, nothing was moved
@@ -123,8 +127,54 @@ test "a folder that holds another disk is not deleted, replaced or moved elsewhe
         \\error: bound is a disk of its own; nothing was deleted
         \\tree/sub
         \\own
+        \\error: delete disk: BUSY
         \\done
         \\gone
+        \\
+    );
+}
+
+test "a btrfs volume inside a folder is a folder, and a read-only snapshot is named" {
+    try expect(
+        \\mkdir -p "$(dirname "$3")"; btrfs subvolume create "$3" >/dev/null 2>&1 || { echo skip; exit; }
+        \\cd "$3"; trap 'cd /; umount "$3/disk"; btrfs property set "$3/tree/snap" ro false 2>/dev/null || :; rm -rf "$3"' EXIT
+        \\volume() { for at; do btrfs subvolume create $at >/dev/null; echo $at > $at/file; done; }
+        \\move='"delete_src":true,"resume":true'
+        \\mkdir -p tree new disk; mount -t tmpfs none disk; echo new > new/file
+        \\volume tree/sub tree/sub/deep old old/sub source
+        \\job delete_tree tree ""; ls -d tree 2>/dev/null || echo gone
+        \\job copy new old '"dir_mode":"replace"'; cat old/file .Trash-0/files/old/sub/file
+        \\job delete_tree .Trash-0/files/old ""; ls -A .Trash-0/files
+        \\mkdir -p tree disk/tree/sub; volume tree/sub; job cross_copy tree disk/tree "$move"
+        \\volume whole; job cross_copy whole disk/whole "$move"
+        \\cat disk/tree/sub/file disk/whole/file; ls -d tree whole 2>/dev/null || echo gone
+        \\mkdir tree; echo one > tree/file; btrfs subvolume snapshot -r source tree/snap >/dev/null
+        \\job delete_tree tree ""; job delete_tree tree/snap ""
+        \\job cross_copy tree disk/other "$move"; job cross_copy tree/snap disk/other "$move"
+        \\job cross_copy tree/snap/file disk/other "$move"
+        \\cat tree/file tree/snap/file; ls -A disk
+        \\
+    ,
+        \\done
+        \\gone
+        \\done
+        \\new
+        \\old/sub
+        \\done
+        \\done
+        \\done
+        \\tree/sub
+        \\whole
+        \\gone
+        \\error: snap is a read-only snapshot; nothing was deleted
+        \\error: snap is a read-only snapshot; nothing was deleted
+        \\error: snap is a read-only snapshot; copy the folder instead, nothing was moved
+        \\error: snap is a read-only snapshot; copy the folder instead, nothing was moved
+        \\error: file is in a read-only snapshot or disk; copy it instead, nothing was moved
+        \\one
+        \\source
+        \\tree
+        \\whole
         \\
     );
 }
@@ -177,6 +227,7 @@ test "a move onto itself through a network mount moves and deletes nothing" {
         \\mkdir -p near/tree/sub; sshfs box:$PWD/box/tree/sub near/tree/sub -o ssh_command=$PWD/sftp
         \\seen; job cross_copy box/tree near/tree "$move"
         \\umount near/tree/sub; mount --bind box/tree/sub near/tree/sub; job cross_copy box/tree near/tree "$move"
+        \\mount -t tmpfs none box/tree/sub; job cross_copy box/tree near/other "$move"; umount box/tree/sub
         \\job cross_copy box/tree mnt/other "$move,\"no_replace\":true"
         \\find box -type f | sort
         \\
@@ -186,6 +237,7 @@ test "a move onto itself through a network mount moves and deletes nothing" {
         \\error: nothing was moved: tree may be the source itself, reached another way
         \\error: nothing was moved: sub may be a part of the source itself, reached another way
         \\error: nothing was moved: sub is a part of the source itself, reached another way
+        \\error: sub is a disk of its own; copy the folder instead, nothing was moved
         \\done
         \\box/file
         \\box/other/sub/file

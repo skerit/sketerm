@@ -210,10 +210,11 @@ fn trashInto(item: *Trashed, src: []const u8, original: []const u8, root: []cons
     return .ok;
 }
 
-/// The mountpoint holding `path`: walk parents until st_dev changes.
+/// The mountpoint holding `path`: walk parents until st_dev changes. Begins at
+/// its folder, since a btrfs volume has a number of its own.
 fn deviceMountpoint(path: []const u8, buf: []u8) ?[]const u8 {
     var st: c.struct_stat = undefined;
-    if (!statOf(path, &st, false)) return null;
+    if (!statOf(std.fs.path.dirname(path) orelse "/", &st, false)) return null;
     const dev = st.st_dev;
     var cur_buf: [4096]u8 = undefined;
     var cur: []const u8 = std.fs.path.dirname(path) orelse "/";

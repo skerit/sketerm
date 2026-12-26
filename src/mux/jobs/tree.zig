@@ -25,10 +25,10 @@ pub fn runDeleteTree(job: *const Job) u8 {
         // come) so the panel can show a fraction rather than a
         // number climbing toward an unknown ceiling.
         var count = Walk{};
-        var disk: OtherDisk = .{};
-        if (disk.find(spec.src, &count)) |name| {
-            var buf: [400]u8 = undefined;
-            return job.emitErrorKind("permanent", std.fmt.bufPrint(&buf, "{s} is a disk of its own; nothing was deleted", .{name}) catch "it holds a disk of its own; nothing was deleted");
+        var obstacle: Obstacle = .{};
+        if (obstacle.find(spec.src, &count)) |what| {
+            var buf: [500]u8 = undefined;
+            return job.emitErrorKind("permanent", std.fmt.bufPrint(&buf, "{s}; nothing was deleted", .{what}) catch what);
         }
         progress.total = count.entries + 1; // + the root directory itself
         progress.entries_total = progress.total;
@@ -66,27 +66,35 @@ fn deleteFailed(job: *const Job, progress: *const Progress) u8 {
     return job.emitError(std.fmt.bufPrint(&buf, "delete {s}: {s}", .{ std.fs.path.basename(at), why }) catch "delete failed");
 }
 
-/// A disk or volume mounted somewhere in a tree. Emptying the tree would empty
-/// that too, and it is rarely what somebody deletes a folder for.
-pub const OtherDisk = struct {
+/// What forbids emptying a tree, known before anything is deleted: something
+/// mounted in it, which would be emptied too, or a read-only btrfs snapshot. A
+/// btrfs volume that is not mounted is a folder like any other.
+pub const Obstacle = struct {
     path: [4096]u8 = undefined,
+    words: [400]u8 = undefined,
 
-    /// Its name, or null. Counts the tree on the way. The mount table knows a
-    /// folder bound here from the same disk; the device number, a btrfs volume.
-    pub fn find(self: *OtherDisk, root: []const u8, count: *Walk) ?[]const u8 {
+    /// In words with its name, or null. Counts the tree on the way.
+    pub fn find(self: *Obstacle, root: []const u8, count: *Walk) ?[]const u8 {
         var z: [4096]u8 = undefined;
-        const found = mounts.within(pathz.pathZ(&z, root) catch return null, &self.path) orelse blk: {
-            var st: c.struct_stat = undefined;
-            if (!statOf(root, &st, false)) return null;
-            count.dev = st.st_dev;
-            count.other = &self.path;
-            dirSizeWalk(root, count);
-            if (count.other_len == 0) return null;
-            break :blk self.path[0..count.other_len];
-        };
-        return std.fs.path.basename(found);
+        const rz = pathz.pathZ(&z, root) catch return null;
+        if (mounts.within(rz, &self.path)) |found|
+            return std.fmt.bufPrint(&self.words, "{s} is a disk of its own", .{std.fs.path.basename(found)}) catch "it holds a disk of its own";
+        var st: c.struct_stat = undefined;
+        if (!statOf(root, &st, false)) return null;
+        var snapshot = root;
+        if (st.st_ino != fsserve.BTRFS_VOLUME_INO or !readOnly(rz)) {
+            count.snapshot = &self.path;
+            dirSizeWalk(root, st.st_dev, count);
+            if (count.snapshot_len == 0) return null;
+            snapshot = self.path[0..count.snapshot_len];
+        }
+        return std.fmt.bufPrint(&self.words, "{s} is a read-only snapshot", .{std.fs.path.basename(snapshot)}) catch "it holds a read-only snapshot";
     }
 };
+
+fn readOnly(path: [*:0]const u8) bool {
+    return c.access(path, c.W_OK) != 0 and std.posix.errno(@as(c_int, -1)) == .ROFS;
+}
 
 /// Post-order removal. Progress counts ENTRIES (files + dirs), since
 /// byte totals mean nothing for deletion. Stack-recursive over path
@@ -99,8 +107,8 @@ pub const OtherDisk = struct {
 /// until the 64 KiB-per-frame buffer overflowed the stack and took the
 /// job helper down mid-delete. No progress in a pass is a failure.
 ///
-/// Never crosses onto another device: `OtherDisk` refuses such a tree before
-/// anything is deleted, this stops at one mounted since. Write-protected
+/// Never enters another disk: `Obstacle` refuses such a tree before anything
+/// is deleted, this stops at one mounted since. Write-protected
 /// folders stop the deletion too, except in the trash and in our own copies.
 pub fn deleteTreeDir(dir_path: []const u8, progress: *Progress) bool {
     var st: c.struct_stat = undefined;
@@ -149,12 +157,13 @@ fn deleteWithin(dev: c.dev_t, force: bool, dir_path: []const u8, progress: *Prog
             var st: c.struct_stat = undefined;
             if (c.lstat(fz, &st) != 0) continue;
             if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) {
-                if (st.st_dev != dev) {
+                var at: [4096]u8 = undefined;
+                if (st.st_dev != dev and mounts.within(fz, &at) != null) {
                     progress.setFile(full);
                     std.c._errno().* = @intFromEnum(std.posix.E.XDEV);
                     return false;
                 }
-                if (!deleteWithin(dev, force, full, progress)) return false;
+                if (!deleteWithin(st.st_dev, force, full, progress)) return false;
             } else {
                 progress.setFile(full);
                 if (c.unlink(fz) != 0) return false;
@@ -184,7 +193,7 @@ pub fn runDirSize(job: *const Job) u8 {
     if (!statOf(spec.src, &st, false)) return job.emitErrno("stat");
     var count = Walk{ .job = job };
     if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) {
-        dirSizeWalk(spec.src, &count);
+        dirSizeWalk(spec.src, st.st_dev, &count);
     } else {
         count.bytes = @intCast(st.st_size);
         count.entries = 1;
@@ -255,21 +264,19 @@ pub const Walk = struct {
     entries: u64 = 0,
     /// The dir_size job that reports as it goes; null for a silent count.
     job: ?*const Job = null,
-    /// Stop at the first folder on another device than this one, and keep
-    /// its path in `other`.
-    dev: ?c.dev_t = null,
-    other: []u8 = &.{},
-    other_len: usize = 0,
+    /// Stop at the first volume in the tree that is read-only, and keep its path.
+    snapshot: []u8 = &.{},
+    snapshot_len: usize = 0,
 };
 
-fn dirSizeWalk(dir_path: []const u8, walk: *Walk) void {
+fn dirSizeWalk(dir_path: []const u8, dev: c.dev_t, walk: *Walk) void {
     var z: [4096]u8 = undefined;
     const dz = pathz.pathZ(&z, dir_path) catch return;
     const dir = c.opendir(dz) orelse return;
     defer _ = c.closedir(dir);
     var since_emit: u64 = 0;
     while (c.readdir(dir)) |de| {
-        if (walk.other_len > 0) return;
+        if (walk.snapshot_len > 0) return;
         const name = std.mem.span(@as([*:0]const u8, @ptrCast(&de.*.d_name)));
         if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         var fbuf: [4096]u8 = undefined;
@@ -280,12 +287,13 @@ fn dirSizeWalk(dir_path: []const u8, walk: *Walk) void {
         if (!statOf(full, &st, false)) continue;
         walk.entries += 1;
         if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) {
-            if (walk.dev != null and walk.dev.? != st.st_dev) {
-                walk.other_len = @min(full.len, walk.other.len);
-                @memcpy(walk.other[0..walk.other_len], full[0..walk.other_len]);
+            var zf: [4096]u8 = undefined;
+            if (walk.snapshot.len > 0 and st.st_dev != dev and readOnly(pathz.pathZ(&zf, full) catch continue)) {
+                walk.snapshot_len = @min(full.len, walk.snapshot.len);
+                @memcpy(walk.snapshot[0..walk.snapshot_len], full[0..walk.snapshot_len]);
                 return;
             }
-            dirSizeWalk(full, walk);
+            dirSizeWalk(full, st.st_dev, walk);
         } else {
             walk.bytes += @intCast(st.st_size);
         }

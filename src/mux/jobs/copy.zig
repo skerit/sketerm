@@ -19,6 +19,7 @@ const common = @import("common.zig");
 const statOf = common.statOf;
 const hashPrefix = @import("hash.zig").hashPrefix;
 const tree = @import("tree.zig");
+const mounts = @import("../../util/mounts.zig");
 const putAway = @import("trash.zig").putAway;
 
 // ── copy ────────────────────────────────────────────────────────
@@ -434,11 +435,11 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
     var src: c.struct_stat = undefined;
     if (!statOf(spec.src, &src, false)) return job.emitErrno("stat src");
     if (sameFile(&src, old)) return job.emitError("source and destination are the same folder");
-    var disk: tree.OtherDisk = .{};
-    var count = tree.Walk{};
-    if (disk.find(spec.dst, &count)) |name| {
-        var buf: [400]u8 = undefined;
-        return job.emitErrorKind("permanent", std.fmt.bufPrint(&buf, "{s}, in the folder to replace, is a disk of its own; nothing was replaced", .{name}) catch "the folder to replace holds a disk of its own; nothing was replaced");
+    var at: [4096]u8 = undefined;
+    var name_buf: [512]u8 = undefined;
+    if (mounts.within(pathz.pathZ(&at, spec.dst) catch return job.emitError("path too long"), &at)) |mounted| {
+        var buf: [600]u8 = undefined;
+        return job.emitErrorKind("permanent", std.fmt.bufPrint(&buf, "{s}, in the folder to replace, is a disk of its own; nothing was replaced", .{std.fs.path.basename(mounted)}) catch "the folder to replace holds a disk of its own; nothing was replaced");
     }
     const was = stampOf(job.allocator, spec.dst) orelse
         return job.emitError("cannot list the folder to replace completely; nothing was replaced");
@@ -484,7 +485,6 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
     // would be told that nothing happened.
     common.delayForTest("SKETERM_FSJOB_POST_INSTALL_DELAY_MS");
     _ = fsyncParent(spec.dst);
-    var name_buf: [512]u8 = undefined;
     const away = putAway(replaced, spec.dst, &name_buf);
     if (away != null) journal.forgetTree();
     if (away == null or away.? != .trash)
