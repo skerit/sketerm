@@ -2924,7 +2924,7 @@ pub const FsJob = struct {
     /// Structural cause of a terminal error ("unreachable" = a
     /// cross_copy dial failed) — drives the client's coordinator
     /// fallback, so it must survive the forward.
-    err_kind: [32]u8 = undefined,
+    err_kind: [64]u8 = undefined,
     err_kind_len: usize = 0,
     src: []u8,
     dst: []u8,

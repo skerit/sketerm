@@ -73,9 +73,10 @@ pub const Intent = struct {
     /// may replace. No time = replace whatever is there.
     base_size: u64 = 0,
     base_mtime_ns: i64 = 0,
-    /// The user was told that the remote file is another one by now, so his
-    /// Retry means to replace that. Any other failure keeps the condition.
-    told_changed: bool = false,
+    /// The version the user was told is there by now: his Retry means to
+    /// replace that one, and a still later one is told again.
+    told_size: u64 = 0,
+    told_mtime_ns: i64 = 0,
     /// Sync-back: what the attempt before this one sent.
     sent_size: u64 = 0,
     sent_mtime_ns: i64 = 0,

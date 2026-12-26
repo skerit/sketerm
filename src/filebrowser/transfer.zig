@@ -84,6 +84,23 @@ pub const OnlyIf = struct {
         return self.sent_mtime_ms != 0 and size == self.sent_size and sameTime(self.sent_mtime_ms, mtime_ms);
     }
 
+    const conflict = "conflict";
+
+    /// The error kind of a copy that found this version instead, which a Retry
+    /// may then replace.
+    pub fn asConflict(self: OnlyIf, buf: *[max_len]u8) []const u8 {
+        return std.fmt.bufPrint(buf, conflict ++ ":{d}:{d}", .{ self.size, self.mtime_ms }) catch unreachable;
+    }
+
+    /// Null for any other error kind; no time when what was found is no file.
+    pub fn ofConflict(kind: []const u8) ?OnlyIf {
+        if (!std.mem.startsWith(u8, kind, conflict)) return null;
+        var it = std.mem.splitScalar(u8, kind[conflict.len..], ':');
+        _ = it.next();
+        const size = std.fmt.parseInt(u64, it.next() orelse "", 10) catch return .{};
+        return .{ .size = size, .mtime_ms = std.fmt.parseInt(i64, it.next() orelse "", 10) catch return .{} };
+    }
+
     /// A filesystem that keeps whole seconds (or two) rounds what we set.
     fn sameTime(ours: i64, theirs: i64) bool {
         return theirs == ours or (@mod(theirs, 1000) == 0 and @abs(theirs - ours) <= 2000);
@@ -108,6 +125,11 @@ test "a copy replaces only the version it names" {
     try t.expectEqual(base, OnlyIf.parse(base.format(&buf)).?);
     try t.expect(base.allows(13, base.mtime_ms + 5) and base.allows(12, base.mtime_ms));
     try t.expect(!base.allows(13, base.mtime_ms) and !base.allows(12, base.mtime_ms + 5));
+
+    const told = OnlyIf{ .size = 13, .mtime_ms = base.mtime_ms };
+    try t.expectEqual(told, OnlyIf.ofConflict(told.asConflict(&buf)).?);
+    try t.expectEqual(OnlyIf{}, OnlyIf.ofConflict("conflict").?);
+    try t.expectEqual(@as(?OnlyIf, null), OnlyIf.ofConflict("exists"));
 }
 
 /// What a record says about its own liveness, independent of any

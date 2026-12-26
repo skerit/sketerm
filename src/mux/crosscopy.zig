@@ -133,6 +133,7 @@ const CrossCopy = struct {
     retryable_transport: bool = false,
     /// What the failure is to a client that is no transport one (`failKind`).
     fail_kind: []const u8 = "permanent",
+    conflict_buf: [OnlyIf.max_len]u8 = undefined,
     /// The destination does not hold the copy, whatever phase was reached.
     unproven: bool = false,
     /// Replace the destination file only while it is this version.
@@ -292,7 +293,7 @@ const CrossCopy = struct {
     }
 
     /// `fail` with a cause a client can act on: "exists" (a no-replace
-    /// destination is taken) or "conflict" (`transfer.OnlyIf`).
+    /// destination is taken) or `OnlyIf.asConflict`.
     fn failKind(self: *CrossCopy, kind: []const u8, comptime fmt: []const u8, args: anytype) void {
         if (self.fail_len > 0) return;
         self.fail_kind = kind;
@@ -612,7 +613,9 @@ const CrossCopy = struct {
             self.fail("cannot inspect {s} on {s}", .{ tailOf(dst_path), self.hostLabel(.dst) });
             return false;
         };
+        var kind: []const u8 = "conflict";
         if (std.mem.eql(u8, e.kind, "file")) {
+            kind = (OnlyIf{ .size = e.size, .mtime_ms = e.mtime_ms }).asConflict(&self.conflict_buf);
             if (base.allows(e.size, e.mtime_ms)) return true;
             const sh = self.hashCached(.src, src_path);
             const dh = self.hashCached(.dst, dst_path);
@@ -620,7 +623,7 @@ const CrossCopy = struct {
             self.fail_len = before;
             if (sh != null and dh != null and std.mem.eql(u8, &sh.?, &dh.?)) return true;
         }
-        self.failKind("conflict", "{s} was changed on {s} meanwhile; nothing was overwritten", .{ tailOf(dst_path), self.hostLabel(.dst) });
+        self.failKind(kind, "{s} was changed on {s} meanwhile; nothing was overwritten", .{ tailOf(dst_path), self.hostLabel(.dst) });
         return false;
     }
 

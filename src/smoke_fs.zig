@@ -1193,7 +1193,7 @@ const JobOutcome = struct {
     resumed_at: u64 = 0,
     /// The terminal event's structural cause ("unreachable" on a
     /// failed dial), which drives the browser's coordinator fallback.
-    kind: [32]u8 = undefined,
+    kind: [64]u8 = undefined,
     kind_len: usize = 0,
 
     fn kindText(self: *const JobOutcome) []const u8 {
@@ -3704,12 +3704,13 @@ fn crossStage(
         touch(there, "notes.txt", "written there");
         touch(dst_dir, "notes.txt", "edited here again");
         const refused = Send.run(&fs, .{ "", ours }, .{ box, theirs }, "back2-a", opened);
-        if (!refused.is("error") or !std.mem.eql(u8, refused.kindText(), "conflict"))
+        const told = OnlyIf.ofConflict(refused.kindText()) orelse OnlyIf{};
+        if (!refused.is("error") or told.size != fileSize(theirs) or told.mtime_ms != @divFloor(mtimeNsOf(theirs), std.time.ns_per_ms))
             failErr("cross: a sync-back over a changed file was not refused as a conflict", refused.messageText());
         expectText(theirs, "written there", "cross: sync-back overwrote a change made there");
         expectOnly(&fs, there, "notes.txt");
-        // The user's Retry is the same transfer without the condition.
-        const agreed = Send.run(&fs, .{ "", ours }, .{ box, theirs }, "back2-b", "");
+        // The user's Retry is the same transfer against the version he was told of.
+        const agreed = Send.run(&fs, .{ "", ours }, .{ box, theirs }, "back2-b", told.format(&policy_buf));
         if (!agreed.is("done")) failErr("cross: agreed sync-back failed", agreed.messageText());
         expectText(theirs, "edited here again", "cross: agreed sync-back content");
     }
