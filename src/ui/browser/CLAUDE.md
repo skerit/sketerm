@@ -68,8 +68,9 @@ More rules keep the only copy of something, each with a test in `mux/jobs/oddfs_
   come before the final name (`Fs.privateFlags`, which also knows what an older daemon needs).
 A cut into a folder that is there copies nothing on one disk: `mux/jobs/movetree.zig` moves the names, whole folders
 at once, and leaves to the copy what cannot be moved so. A cancel leaves on each side what is there then.
-A copy that succeeds but left something behind says so in the `text` of its `done` event (`Progress.lose`). What
-was in the target of a merge keeps its rights and attributes; only tags are joined (`CrossCopy.carryAttrs`).
+A copy that succeeds but left something behind says so in the `text` of its `done` event (`Progress.lose`) and of its
+record, since a helper may outlive the daemon that listens. What was in the target of a merge keeps its rights and
+attributes; only tags are joined (`CrossCopy.carryAttrs`).
 
 **A command on many entries goes through `opbatch.zig`**, which says once which entries stayed behind and why; `transfer_test.zig` runs these rules against two real daemons without a window.
 
