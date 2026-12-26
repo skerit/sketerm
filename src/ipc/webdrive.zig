@@ -164,8 +164,6 @@ const UNTRUSTED_NAME_BYTES = 8;
 /// Deadline for one bounded send. The helper drains its socket in its
 /// poll loop; a peer that takes longer than this is wedged.
 const SEND_TIMEOUT_MS: i64 = 5_000;
-/// The answer to a page policy. A test that waits for none has it end sooner.
-const POLICY_ACK_MS: i64 = if (@import("builtin").is_test) 1_500 else SEND_TIMEOUT_MS;
 
 /// Mirrors the GUI face's install message; the helper is opt-in.
 pub const MISSING_MSG =
@@ -1357,6 +1355,8 @@ pub const Engine = struct {
     /// Stamps every `net_policy_set`; `ev_net_policy` echoes it so a
     /// stale event for a replaced policy is ignorable.
     next_policy_serial: u32 = 1,
+    /// How long the answer to one is waited for.
+    policy_ack_ms: i64 = SEND_TIMEOUT_MS,
     /// Stamps every capture install; a `refused` answer names it.
     next_capture_serial: u32 = 1,
     /// Session defaults per profile NAME, applied by `openViewIn` when
@@ -2942,7 +2942,7 @@ pub const Engine = struct {
             v.pol_wait_serial = if (self.has(.net_policy_ack)) serial else 0;
             self.send(self.policyFrame(new_id, serial, p)) catch return error.Unavailable;
             if (self.has(.net_policy_ack)) {
-                const ev = try self.awaitPolicyReply(new_id, serial, POLICY_ACK_MS);
+                const ev = try self.awaitPolicyReply(new_id, serial, self.policy_ack_ms);
                 if (ev.active != 1) return error.PolicyRefused;
                 applyPolicyAccounting(v, ev);
             } else v.pol_active = true;
@@ -3564,7 +3564,7 @@ pub const Engine = struct {
         v.pol_wait_serial = serial;
         errdefer self.closeView(view_id);
         self.send(self.policyFrame(view_id, serial, &next)) catch return error.Unavailable;
-        const ev = try self.awaitPolicyReply(view_id, serial, POLICY_ACK_MS);
+        const ev = try self.awaitPolicyReply(view_id, serial, self.policy_ack_ms);
         if (ev.active != 1) return error.PolicyRefused;
         if (incoming.block_ads == true)
             self.send(proto.InterceptSet{ .view = view_id, .enabled = 1 }) catch return error.Unavailable;
@@ -7080,6 +7080,7 @@ test "rejected lost and missing initial policy ACKs never create an unpoliced br
         defer pair.deinit();
         pair.eng.caps.insert(.net_policy);
         pair.eng.caps.insert(.net_policy_ack);
+        if (action == .timeout) pair.eng.policy_ack_ms = 120;
         var helper = PolicyPeer{ .peer = pair.peer, .serial = pair.eng.next_policy_serial, .action = action };
         const thread = try std.Thread.spawn(.{}, PolicyPeer.run, .{&helper});
         const opened = pair.eng.openViewIn("https://site.example/", 800, 600, .default, &.{ .allow_top = &.{"site.example"} });
@@ -7156,6 +7157,7 @@ test "rejected missing and disappearing update ACKs close only the affected view
         var buf: [16384]u8 = undefined;
         _ = pair.drain(&buf);
         pair.eng.caps.insert(.net_policy_ack);
+        if (action == .timeout) pair.eng.policy_ack_ms = 120;
         var helper = PolicyPeer{ .peer = pair.peer, .serial = pair.eng.next_policy_serial, .action = action };
         const thread = try std.Thread.spawn(.{}, PolicyPeer.run, .{&helper});
         const updated = pair.eng.tightenViewPolicy(id, &.{ .max_requests = 10 });
