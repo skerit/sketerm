@@ -5,7 +5,7 @@ const c = @import("../../c.zig").c;
 const platform = @import("../../util/platform.zig");
 const atomicwrite = @import("../../util/atomicwrite.zig");
 const fsjournal = @import("../fsjournal.zig");
-const Trashed = @import("trash.zig").Trashed;
+const putAway = @import("trash.zig").putAway;
 pub const marker = "user.sketerm.copy-owner";
 /// How the hidden names of unfinished copies begin.
 pub const prefix = ".sketerm-copy-";
@@ -75,11 +75,10 @@ pub const Journal = struct {
     }
 
     /// Settle what a killed Replace left beside its destination: an old folder
-    /// that lost its name gets it back, or goes to the trash once another has
-    /// it. A half-built new one is returned, for the caller to delete since it
-    /// can be large; an old one only where there is no trash and the new one
-    /// stands in its place. The record stays until nothing of this is left,
-    /// also while the disk is away. Caller holds the job control lock.
+    /// that lost its name gets it back, or is put away once another has it. A
+    /// half-built new one is returned, for the caller to delete since it can be
+    /// large. The record stays until nothing of this is left, also while the
+    /// disk is away. Caller holds the job control lock.
     ///
     /// The names hold 128 random bits, so what has one is from this Replace,
     /// also when its disk was mounted again and counts its files anew.
@@ -93,18 +92,16 @@ pub const Journal = struct {
         const dst = try arena.allocator().dupeSentinel(u8, receipt.dst, 0);
         const stage = try sibling(receipt.dst, receipt.nonce, out);
         var aside_buf: [4096]u8 = undefined;
+        var name_buf: [512]u8 = undefined;
         const aside = try asideOf(stage, &aside_buf);
         if (try numbersOf(aside) != null) switch (platform.renameNoReplace(aside, dst)) {
             .ok => {},
-            .exists => if (!trashed(aside, dst)) {
-                if (!receipt.made(try numbersOf(dst))) return error.OldFolderKept;
-                return try std.fmt.bufPrintSentinel(out, "{s}", .{aside}, 0);
-            },
+            .exists => _ = putAway(aside, dst, &name_buf) orelse return error.OldFolderKept,
             else => return error.OldFolderKept,
         };
         if (try numbersOf(stage)) |numbers| {
             if (receipt.made(numbers)) return stage;
-            if (!trashed(stage, dst)) return if (receipt.made(try numbersOf(dst))) stage else error.OldFolderKept;
+            _ = putAway(stage, dst, &name_buf) orelse return error.OldFolderKept;
         }
         if (try numbersOf(dst) == null) {
             const parent = try numbersOf(try arena.allocator().dupeSentinel(u8, std.fs.path.dirname(dst) orelse ".", 0));
@@ -112,11 +109,6 @@ pub const Journal = struct {
         }
         try removeReceipt(p);
         return null;
-    }
-
-    fn trashed(path_now: [:0]const u8, original: []const u8) bool {
-        var item: Trashed = .{};
-        return item.put(path_now, original) == null;
     }
 
     /// Whether what a killed attempt made is at `dst` already. Then it was

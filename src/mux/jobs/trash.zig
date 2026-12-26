@@ -106,6 +106,47 @@ pub const Trashed = struct {
     }
 };
 
+pub const Away = union(enum) { trash, beside: []const u8 };
+
+/// Move `path` out of the way, which stood at `original` until something else
+/// took its place: to the trash, or if that refuses beside it, under a name to
+/// read. Null when it could not be moved at all.
+pub fn putAway(path: [:0]const u8, original: []const u8, name_buf: *[512]u8) ?Away {
+    var item: Trashed = .{};
+    if (item.put(path, original) == null) return .trash;
+    const base = std.fs.path.basename(original);
+    var n: u32 = 1;
+    while (n < 1000) : (n += 1) {
+        const name = if (n == 1)
+            std.fmt.bufPrint(name_buf, "{s} (old)", .{base}) catch return null
+        else
+            std.fmt.bufPrint(name_buf, "{s} (old {d})", .{ base, n }) catch return null;
+        var buf: [4096]u8 = undefined;
+        const beside = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ std.mem.trimEnd(u8, std.fs.path.dirname(original) orelse ".", "/"), name }, 0) catch return null;
+        switch (platform.renameNoReplace(path, beside)) {
+            .ok => return .{ .beside = name },
+            .exists => {},
+            else => return null,
+        }
+    }
+    return null;
+}
+
+/// Let a write-protected folder be moved: a new parent changes its "..", which
+/// it refuses even its owner. The mode to give back, or null if that is not it.
+fn unlock(path: [*:0]const u8) ?c.mode_t {
+    var st: c.struct_stat = undefined;
+    if (c.lstat(path, &st) != 0 or st.st_mode & c.S_IFMT != c.S_IFDIR or st.st_mode & 0o200 != 0) return null;
+    return if (c.chmod(path, st.st_mode & 0o7777 | 0o200) == 0) st.st_mode & 0o7777 else null;
+}
+
+/// Whether `path` is in a trash, where only what somebody threw away is.
+pub fn inTrash(path: []const u8) bool {
+    const at = std.mem.indexOf(u8, path, "/files/") orelse return false;
+    const root = std.fs.path.basename(path[0..at]);
+    return std.mem.eql(u8, root, "Trash") or std.mem.startsWith(u8, root, ".Trash-");
+}
+
 const TrashResult = enum { ok, xdev, fail };
 
 /// One trash attempt into `root` (files/ + info/ created as needed).
@@ -149,8 +190,17 @@ fn trashInto(item: *Trashed, src: []const u8, original: []const u8, root: []cons
     }
     var sz: [4096]u8 = undefined;
     var tz: [4096]u8 = undefined;
-    if (c.rename(pathz.pathZ(&sz, src) catch return .fail, pathz.pathZ(&tz, trashed) catch return .fail) != 0) {
-        const failed_errno = std.posix.errno(@as(c_int, -1));
+    const from = pathz.pathZ(&sz, src) catch return .fail;
+    const to = pathz.pathZ(&tz, trashed) catch return .fail;
+    var rc = c.rename(from, to);
+    if (rc != 0 and std.posix.errno(rc) == .ACCES) if (unlock(from)) |mode| {
+        rc = c.rename(from, to);
+        const why = std.c._errno().*;
+        _ = c.chmod(if (rc == 0) to else from, mode);
+        std.c._errno().* = why;
+    };
+    if (rc != 0) {
+        const failed_errno = std.posix.errno(rc);
         _ = c.unlink(ip);
         std.c._errno().* = @intFromEnum(failed_errno);
         return if (failed_errno == .XDEV) .xdev else .fail;
@@ -192,7 +242,12 @@ pub fn runTrashRestore(job: *const Job) u8 {
     var dz: [4096]u8 = undefined;
     const src = pathz.pathZ(&sz, spec.src) catch return job.emitError("path too long");
     const dst = pathz.pathZ(&dz, spec.dst) catch return job.emitError("path too long");
-    switch (platform.renameNoReplace(src, dst)) {
+    var result = platform.renameNoReplace(src, dst);
+    if (result == .failed and result.failed == .ACCES) if (unlock(src)) |mode| {
+        result = platform.renameNoReplace(src, dst);
+        _ = c.chmod(if (result == .ok) dst else src, mode);
+    };
+    switch (result) {
         .ok => {},
         .exists => return job.emitErrorKind("permanent", "restore from trash: destination already exists; item remains in Trash"),
         .cross_device => return job.emitError("restore from trash: XDEV"),

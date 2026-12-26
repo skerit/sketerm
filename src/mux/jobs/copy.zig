@@ -19,7 +19,7 @@ const common = @import("common.zig");
 const statOf = common.statOf;
 const hashPrefix = @import("hash.zig").hashPrefix;
 const tree = @import("tree.zig");
-const Trashed = @import("trash.zig").Trashed;
+const putAway = @import("trash.zig").putAway;
 
 // ── copy ────────────────────────────────────────────────────────
 
@@ -426,8 +426,9 @@ fn failedAt(job: *const Job, progress: *const Progress, what: []const u8, why: [
 /// source may lie inside the folder it replaces. Needs room for both.
 ///
 /// The user agreed to give up what was there when he was asked: if somebody
-/// wrote into the old folder since, nothing is replaced. It goes to the trash,
-/// so what is written into it at the very last moment is not lost either.
+/// wrote into the old folder since, nothing is replaced. It goes to the trash
+/// or stays beside the new one, and is never deleted: what is written into it
+/// at the very last moment is not lost either.
 fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, before: Stamp, progress: *Progress) u8 {
     const spec = job.spec;
     var src: c.struct_stat = undefined;
@@ -463,8 +464,6 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
     switch (platform.renameExchange(stage, dst)) {
         .ok => if (!unchanged(was, stampOf(job.allocator, stage))) {
             if (platform.renameExchange(stage, dst) == .ok) return giveUp(journal, stage, notReplaced(job, changed, "nothing was replaced"));
-            // Nobody may delete it now, whatever becomes of this job.
-            journal.forgetTree();
             return stranded(job, journal, stage, changed);
         },
         .unsupported => {
@@ -482,12 +481,14 @@ fn replaceTree(job: *const Job, journal: Journal, old: *const c.struct_stat, bef
         .cross_device, .failed => return giveUp(journal, stage, job.emitError("cannot swap in the new folder; the old one is untouched")),
     }
     // Replaced: from here nothing may fail the job or take long, or a cancel
-    // would be told that nothing happened. Where there is no trash, what the
-    // user agreed to lose is deleted by the daemon afterwards, by its record.
+    // would be told that nothing happened.
     common.delayForTest("SKETERM_FSJOB_POST_INSTALL_DELAY_MS");
     _ = fsyncParent(spec.dst);
-    var trashed: Trashed = .{};
-    if (trashed.put(replaced, spec.dst) == null) journal.forgetTree() else if (!journal.enabled()) dropTree(replaced);
+    var name_buf: [512]u8 = undefined;
+    const away = putAway(replaced, spec.dst, &name_buf);
+    if (away != null) journal.forgetTree();
+    if (away == null or away.? != .trash)
+        progress.tell("the trash did not take the old folder: it is kept as {s}", .{if (away) |it| it.beside else std.fs.path.basename(replaced)});
     job.emitCopyDone(progress);
     return 0;
 }
@@ -502,19 +503,18 @@ fn giveUp(journal: Journal, stage: [:0]const u8, failed: u8) u8 {
 const changed = "was changed during the copy";
 
 fn notReplaced(job: *const Job, why: []const u8, outcome: []const u8) u8 {
-    var buf: [600]u8 = undefined;
+    var buf: [1200]u8 = undefined;
     return job.emitErrorKind("conflict", std.fmt.bufPrint(&buf, "{s} {s}; {s}", .{ std.fs.path.basename(job.spec.dst), why, outcome }) catch outcome);
 }
 
 /// The old folder is under the name `hidden` and cannot get its own back.
 fn stranded(job: *const Job, journal: Journal, hidden: [:0]const u8, why: []const u8) u8 {
-    var item: Trashed = .{};
-    if (item.put(hidden, job.spec.dst) == null) {
-        journal.forgetTree();
-        return notReplaced(job, why, "what was there is in the trash");
-    }
-    var buf: [200]u8 = undefined;
-    return notReplaced(job, why, std.fmt.bufPrint(&buf, "what was there is beside it as {s}", .{std.fs.path.basename(hidden)}) catch unreachable);
+    var name_buf: [512]u8 = undefined;
+    const away = putAway(hidden, job.spec.dst, &name_buf);
+    if (away != null) journal.forgetTree();
+    if (away) |it| if (it == .trash) return notReplaced(job, why, "what was there is in the trash");
+    var buf: [600]u8 = undefined;
+    return notReplaced(job, why, std.fmt.bufPrint(&buf, "what was there is kept as {s}", .{if (away) |it| it.beside else std.fs.path.basename(hidden)}) catch unreachable);
 }
 
 fn dropTree(path: [:0]const u8) void {
@@ -1291,6 +1291,43 @@ test "a Replace keeps the old folder until the new one is complete" {
     try t.expect(rig.has("old/big", big) and rig.has("old/a", "fits") and !rig.has("old/inner", "inner"));
     try t.expectEqual(@as(usize, 0), try countStages(td.path()));
     try t.expect(!journal.staged());
+
+    // A write-protected folder goes to the trash as it is. What the trash
+    // refuses stays beside the new one, under a name to read.
+    if (c.geteuid() != 0) {
+        var trash_buf: [256]u8 = undefined;
+        const files = rig.at(&trash_buf, "Trash/files");
+        try rig.dir("small");
+        try rig.put("small/a", "fits");
+        for ([_]c.mode_t{ 0o700, 0o500, 0o500 }) |trash_mode| {
+            try rig.dir("guarded");
+            try rig.put("guarded/mine", "kept");
+            var at_buf: [256]u8 = undefined;
+            try t.expect(c.chmod(rig.at(&at_buf, "guarded"), 0o555) == 0 and c.chmod(files, trash_mode) == 0);
+            defer _ = c.chmod(files, 0o700);
+            fsjob.durable_state = .{ .defer_terminal = true };
+            try t.expectEqual(@as(u8, 0), rig.replace("small", "guarded"));
+            try t.expect(rig.has("guarded/a", "fits"));
+            dropTree(rig.at(&at_buf, "guarded"));
+        }
+        var st: c.struct_stat = undefined;
+        for ([_][]const u8{ "Trash/files/guarded", "guarded (old)", "guarded (old 2)" }) |name| {
+            var at_buf: [256]u8 = undefined;
+            const kept = rig.at(&at_buf, name);
+            try t.expect(statOf(kept, &st, false) and st.st_mode & 0o7777 == 0o555);
+        }
+        try t.expect(rig.has("guarded (old 2)/mine", "kept"));
+        // Its space can be freed there, and nowhere else by this.
+        for ([_][]const u8{ "Trash/files/guarded", "guarded (old)", "guarded (old 2)" }, 0..) |name, i| {
+            var at_buf: [256]u8 = undefined;
+            const kept = rig.at(&at_buf, name);
+            dropTree(kept);
+            try t.expectEqual(i > 0, statOf(kept, &st, false));
+            _ = c.chmod(kept, 0o700);
+        }
+        try t.expect(std.mem.indexOf(u8, fsjob.durable_state.terminal_event.slice(), "it is kept as guarded (old 2)") != null);
+        try t.expect(!journal.staged());
+    }
 
     // Killed on a filesystem that cannot swap names: the old folder was only
     // moved aside, and gets its name back.

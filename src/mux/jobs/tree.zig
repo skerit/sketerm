@@ -100,19 +100,18 @@ pub const OtherDisk = struct {
 /// job helper down mid-delete. No progress in a pass is a failure.
 ///
 /// Never crosses onto another device: `OtherDisk` refuses such a tree before
-/// anything is deleted, this stops at one mounted since. An unfinished copy
-/// goes with the write-protected folders in it, which stop the deletion of a
-/// folder of the user's.
+/// anything is deleted, this stops at one mounted since. Write-protected
+/// folders stop the deletion too, except in the trash and in our own copies.
 pub fn deleteTreeDir(dir_path: []const u8, progress: *Progress) bool {
     var st: c.struct_stat = undefined;
-    const ours = std.mem.startsWith(u8, std.fs.path.basename(dir_path), stages.prefix);
-    return statOf(dir_path, &st, false) and deleteWithin(st.st_dev, ours, dir_path, progress);
+    const force = std.mem.startsWith(u8, std.fs.path.basename(dir_path), stages.prefix) or @import("trash.zig").inTrash(dir_path);
+    return statOf(dir_path, &st, false) and deleteWithin(st.st_dev, force, dir_path, progress);
 }
 
-fn deleteWithin(dev: c.dev_t, ours: bool, dir_path: []const u8, progress: *Progress) bool {
+fn deleteWithin(dev: c.dev_t, force: bool, dir_path: []const u8, progress: *Progress) bool {
     var z: [4096]u8 = undefined;
     const dz = pathz.pathZ(&z, dir_path) catch return false;
-    if (ours) _ = c.chmod(dz, 0o700);
+    if (force) _ = c.chmod(dz, 0o700);
     while (true) {
         const dir = c.opendir(dz) orelse {
             const why = std.c._errno().*;
@@ -155,7 +154,7 @@ fn deleteWithin(dev: c.dev_t, ours: bool, dir_path: []const u8, progress: *Progr
                     std.c._errno().* = @intFromEnum(std.posix.E.XDEV);
                     return false;
                 }
-                if (!deleteWithin(dev, ours, full, progress)) return false;
+                if (!deleteWithin(dev, force, full, progress)) return false;
             } else {
                 progress.setFile(full);
                 if (c.unlink(fz) != 0) return false;

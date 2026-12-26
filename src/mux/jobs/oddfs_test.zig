@@ -73,6 +73,9 @@ test "a Replace stops when somebody writes into the old folder, and leaves the o
         \\job copy new old '"dir_mode":"replace"'
         \\cat old/file data/Trash/files/old/file
         \\grep -c "Path=$PWD/old$" data/Trash/info/old.trashinfo
+        \\mkdir disk; mount -t tmpfs -o size=40k none disk; cp -r old disk/old
+        \\held SKETERM_FSJOB_PRE_SWAP_DELAY_MS copy new disk/old '"dir_mode":"replace"'
+        \\cat /dev/zero > disk/full 2>/dev/null || :; rm hold; wait; cat said; cat "disk/old (old)/file"
         \\
     ,
         \\error: old was changed during the copy; nothing was replaced
@@ -83,6 +86,8 @@ test "a Replace stops when somebody writes into the old folder, and leaves the o
         \\new
         \\old
         \\1
+        \\done, but the trash did not take the old folder: it is kept as old (old)
+        \\new
         \\
     );
 }

@@ -404,6 +404,9 @@ pub const Progress = struct {
     lost: u32 = 0,
     lost_buf: [240]u8 = undefined,
     lost_len: usize = 0,
+    /// What the user has to know in any case, before what was lost.
+    told_buf: [512]u8 = undefined,
+    told_len: usize = 0,
     reason_buf: [600]u8 = undefined,
 
     /// Words for a failure that have to outlive the one who finds them.
@@ -420,10 +423,19 @@ pub const Progress = struct {
         self.lost_len = strz.displayText(&self.lost_buf, w.buffered()).len;
     }
 
+    pub fn tell(self: *Progress, comptime fmt: []const u8, args: anytype) void {
+        var raw: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&raw);
+        w.print(fmt, args) catch {};
+        self.told_len = strz.displayText(&self.told_buf, w.buffered()).len;
+    }
+
     fn lostText(self: *const Progress, buf: []u8) []const u8 {
-        const first = self.lost_buf[0..self.lost_len];
-        if (self.lost < 2) return first;
-        return std.fmt.bufPrint(buf, "{s}, and {d} more like it", .{ first, self.lost - 1 }) catch first;
+        const told = self.told_buf[0..self.told_len];
+        var w = std.Io.Writer.fixed(buf);
+        w.print("{s}{s}{s}", .{ told, if (told.len > 0 and self.lost > 0) "; " else "", self.lost_buf[0..self.lost_len] }) catch return told;
+        if (self.lost > 1) w.print(", and {d} more like it", .{self.lost - 1}) catch {};
+        return w.buffered();
     }
 
     pub fn setFile(self: *Progress, path: []const u8) void {
@@ -750,7 +762,7 @@ pub fn persistCrossPhase(spec: Spec, phase: []const u8, progress: *const Progres
 /// Terminal event of a copy job. Its shape is shared by the file and
 /// the tree path so the two can never drift.
 pub fn emitCopyDone(progress: *const Progress) void {
-    var lost: [300]u8 = undefined;
+    var lost: [900]u8 = undefined;
     emit(.{
         .ev = "done",
         .done = progress.done,
