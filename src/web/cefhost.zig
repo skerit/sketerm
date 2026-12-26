@@ -3921,7 +3921,7 @@ pub const Host = struct {
             .up => withHostArgs(v, sendClick, .{ &ev, button, @as(c_int, 1), clicks }),
             _ => {},
         }
-        if (kind == .down or kind == .up) v.hung.touched = true;
+        if (kind == .down or kind == .up) host_hung.input(v);
     }
 
     pub fn scroll(self: *Host, req: proto.InputScroll) void {
@@ -3943,7 +3943,7 @@ pub const Host = struct {
         // The deltas live in view-rect space too, so they scale with it.
         const d = viewPoint(v, req.dx, req.dy);
         withHostArgs(v, sendWheel, .{ &ev, d.x, -d.y });
-        v.hung.touched = true;
+        host_hung.input(v);
     }
 
     pub fn key(self: *Host, req: proto.InputKey) void {
@@ -3958,7 +3958,7 @@ pub const Host = struct {
     pub fn keyTo(self: *Host, v: *View, req: proto.InputKey) void {
         const mapped = keymap.map(req.keyval);
         self.motionDriftYield(v);
-        v.hung.touched = true;
+        host_hung.input(v);
         host_login.typing(v);
         var ev = std.mem.zeroes(cef.cef_key_event_t);
         ev.size = @sizeOf(cef.cef_key_event_t);

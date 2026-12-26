@@ -22,12 +22,16 @@ const HUNG_MS: i64 = 10_000;
 const STOP_MS: i64 = 3_000;
 /// At most one question per this long.
 const ASK_EVERY_MS: i64 = 1_000;
+/// The question travels another way than the input and may get there first,
+/// so the page is asked again until one was sent this long after the input.
+const OVERTAKES_MS: i64 = 2_000;
 /// Longer than anybody looks at a hanging page.
 const ANSWER_MS: i64 = 3_600_000;
 
 pub const State = struct {
-    /// Input arrived that no question came after.
+    /// Input arrived that no question surely came after.
     touched: bool = false,
+    input_ms: i64 = 0,
     /// The DevTools id of the question the page has, 0 = none.
     question: c_int = 0,
     asked_ms: i64 = 0,
@@ -45,7 +49,13 @@ fn ask(v: *View, now: i64) void {
     const browser = v.browser orelse return;
     v.hung.question = session.send(browser, "Page.getLayoutMetrics", null, ANSWER_MS, .memory, "") catch return;
     v.hung.asked_ms = now;
-    v.hung.touched = false;
+    v.hung.touched = now - v.hung.input_ms < OVERTAKES_MS;
+}
+
+/// The page gets a click, a key or a scroll.
+pub fn input(v: *View) void {
+    v.hung.touched = true;
+    v.hung.input_ms = clock.nowMs();
 }
 
 pub fn pump(self: *Host, now: i64) void {
