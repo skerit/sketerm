@@ -2065,17 +2065,56 @@ fn tree(doc: u32, url: []const u8, nodes: []const InNode) InTree {
     return .{ .doc = doc, .url = url, .nodes = nodes };
 }
 
-/// Fold a walk and consume in one step, the way a solicited snapshot
-/// request behaves end to end.
-fn applyConsume(v: *View, in: InTree, mode: Mode) !Update {
-    try v.apply(in);
-    return v.consume(mode);
+/// A view and the answers read from it, which live as long as the test.
+const Reader = struct {
+    v: View = .init(std.testing.allocator),
+    texts: std.ArrayList([]const u8) = .empty,
+
+    fn deinit(f: *Reader) void {
+        for (f.texts.items) |text| std.testing.allocator.free(text);
+        f.texts.deinit(std.testing.allocator);
+        f.v.deinit();
+    }
+
+    fn keep(f: *Reader, answer: anytype) !@typeInfo(@TypeOf(answer)).error_union.payload {
+        const up = try answer;
+        try f.texts.append(std.testing.allocator, up.text);
+        return up;
+    }
+
+    /// The page walks as `nodes` now; nobody has read it yet.
+    fn fold(f: *Reader, nodes: []const InNode) !void {
+        try f.v.apply(tree(7, "http://x/", nodes));
+    }
+
+    /// `fold`, and what a client's next snapshot answers.
+    fn show(f: *Reader, nodes: []const InNode) !Update {
+        return f.navigate(7, "http://x/", nodes);
+    }
+
+    /// `show` of another document.
+    fn navigate(f: *Reader, doc: u32, url: []const u8, nodes: []const InNode) !Update {
+        try f.v.apply(tree(doc, url, nodes));
+        return f.keep(f.v.consume(.auto));
+    }
+};
+
+/// `text` has each of `has` and none of `hasnt`.
+fn expectText(text: []const u8, has: []const []const u8, hasnt: []const []const u8) !void {
+    errdefer std.debug.print("in: {s}\n", .{text});
+    for (has) |want| if (std.mem.indexOf(u8, text, want) == null) {
+        std.debug.print("missing: {s}\n", .{want});
+        return error.TestUnexpectedResult;
+    };
+    for (hasnt) |bad| if (std.mem.indexOf(u8, text, bad) != null) {
+        std.debug.print("should not be there: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    };
 }
 
 test "full snapshot renders the documented text format" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
 
     const nodes = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
@@ -2083,8 +2122,7 @@ test "full snapshot renders the documented text format" {
         .{ .id = 3, .parent = 1, .role = "button", .name = "Go", .states = "focused" },
         .{ .id = 4, .parent = 1, .role = "textbox", .name = "Name", .value = "abc" },
     };
-    const up = try applyConsume(&v, tree(7, "http://x/", &nodes), .auto);
-    defer gpa.free(up.text);
+    const up = try f.show(&nodes);
     try std.testing.expectEqual(Kind.full, up.kind);
     try std.testing.expectEqualStrings(
         \\doc 1 rev 1 url http://x/
@@ -2097,9 +2135,9 @@ test "full snapshot renders the documented text format" {
 }
 
 test "a listing leaves out names its neighbours already carry, and nothing else" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
 
     // The shape of a real sign-in page: every label, heading and button
     // holds a text node repeating its own name, and the textbox is named
@@ -2125,8 +2163,7 @@ test "a listing leaves out names its neighbours already carry, and nothing else"
         .{ .id = 18, .parent = 17, .role = "text", .name = "Need help?" },
         .{ .id = 19, .parent = 17, .role = "link", .name = "Ask" },
     };
-    const up = try applyConsume(&v, tree(7, "http://x/login", &nodes), .auto);
-    defer gpa.free(up.text);
+    const up = try f.navigate(7, "http://x/login", &nodes);
     // Kept: a label naming no control after it ("Remember me" precedes a
     // button), a text that is only PART of its parent's name, and every
     // control. Ids are the walk's, so web_act still reaches the hidden ones.
@@ -2152,9 +2189,10 @@ test "a listing leaves out names its neighbours already carry, and nothing else"
 }
 
 test "reader entities use live stable ids and carry an exact revision" {
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
     try v.apply(tree(55, "https://example.test/article", &.{
         .{ .id = 1, .role = "document", .name = "Article" },
         .{ .id = 8, .parent = 1, .role = "heading", .name = "Heading" },
@@ -2190,9 +2228,9 @@ test "reader entities use live stable ids and carry an exact revision" {
 }
 
 test "invalidating a document preserves id and document monotonicity" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     try v.apply(.{
         .doc = 1,
         .url = "https://old.test",
@@ -2212,9 +2250,9 @@ test "invalidating a document preserves id and document monotonicity" {
 }
 
 test "reader action guard notices a retargeted long link" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const shown = "data:text/html,shared-display-url";
     try v.apply(tree(7, "data:", &.{
         .{ .id = 1, .role = "document" },
@@ -2232,9 +2270,9 @@ test "reader action guard notices a retargeted long link" {
 }
 
 test "reader action guard notices an identical replacement element" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     try v.apply(tree(7, "data:", &.{
         .{ .id = 1, .role = "document" },
         .{ .id = 2, .parent = 1, .role = "button", .name = "Go" },
@@ -2252,60 +2290,43 @@ test "reader action guard notices an identical replacement element" {
 }
 
 test "ids are stable across a delta and a removal never reuses one" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
 
     const first = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "heading", .name = "Hello" },
         .{ .id = 3, .parent = 1, .role = "paragraph", .name = "before" },
     };
-    var up = try applyConsume(&v, tree(7, "http://x/", &first), .auto);
-    gpa.free(up.text);
+    var up = try f.show(&first);
     const heading = v.sidFor(2);
     const para = v.sidFor(3);
     try std.testing.expect(heading != 0 and para != 0);
 
     // A changed paragraph: same engine id, so the same stable id, and
     // the delta must mention nothing else.
-    const second = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
-        .{ .id = 2, .parent = 1, .role = "heading", .name = "Hello" },
-        .{ .id = 3, .parent = 1, .role = "paragraph", .name = "after" },
-    };
-    up = try applyConsume(&v, tree(7, "http://x/", &second), .auto);
-    defer gpa.free(up.text);
+    var second = first;
+    second[2].name = "after";
+    up = try f.show(&second);
     try std.testing.expectEqual(Kind.delta, up.kind);
     try std.testing.expectEqual(heading, v.sidFor(2));
     try std.testing.expectEqual(para, v.sidFor(3));
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "~ [") != null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "after") != null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "Hello") == null);
+    try expectText(up.text, &.{ "~ [", "after" }, &.{"Hello"});
 
     // Dropping the paragraph and adding an UNRELATED one back must mint
     // a new id (different content, so no intra-document carry either).
-    const third = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
-        .{ .id = 2, .parent = 1, .role = "heading", .name = "Hello" },
-    };
-    const up3 = try applyConsume(&v, tree(7, "http://x/", &third), .auto);
-    gpa.free(up3.text);
-    const fourth = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
-        .{ .id = 2, .parent = 1, .role = "heading", .name = "Hello" },
-        .{ .id = 9, .parent = 1, .role = "paragraph", .name = "fresh words" },
-    };
-    const up4 = try applyConsume(&v, tree(7, "http://x/", &fourth), .auto);
-    gpa.free(up4.text);
+    _ = try f.show(first[0..2]);
+    const fourth = first[0..2].* ++ [_]InNode{.{ .id = 9, .parent = 1, .role = "paragraph", .name = "fresh words" }};
+    _ = try f.show(&fourth);
     try std.testing.expect(v.sidFor(9) != para);
     try std.testing.expectEqual(@as(u32, 0), v.eidFor(para));
 }
 
 test "a truncation marker has no engine id to act on" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
 
     const nodes = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
@@ -2313,8 +2334,7 @@ test "a truncation marker has no engine id to act on" {
         .{ .id = 3, .parent = 2, .role = "listitem", .name = "one" },
         .{ .id = 4, .parent = 2, .role = "more", .name = "\u{2026} and 50 more" },
     };
-    const up = try applyConsume(&v, tree(7, "http://x/", &nodes), .auto);
-    gpa.free(up.text);
+    _ = try f.show(&nodes);
     const item = v.sidFor(3);
     const marker = v.sidFor(4);
     try std.testing.expect(item != 0 and marker != 0);
@@ -2325,9 +2345,9 @@ test "a truncation marker has no engine id to act on" {
 }
 
 test "a navigation carries ids for an identical subtree" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
 
     // A nav block plus one content node; the nav dominates, so the
     // overlap heuristic keeps the answer a delta.
@@ -2339,22 +2359,14 @@ test "a navigation carries ids for an identical subtree" {
         .{ .id = 5, .parent = 2, .role = "link", .name = "About" },
         .{ .id = 6, .parent = 1, .role = "paragraph", .name = "page one" },
     };
-    var up = try applyConsume(&v, tree(11, "http://x/1", &page1), .auto);
-    gpa.free(up.text);
+    var up = try f.navigate(11, "http://x/1", &page1);
     const nav = v.sidFor(2);
     const home = v.sidFor(3);
 
     // Same nav block, fresh engine ids (new V8 context), new content.
-    const page2 = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "One" },
-        .{ .id = 2, .parent = 1, .role = "navigation", .name = "Site" },
-        .{ .id = 3, .parent = 2, .role = "link", .name = "Home" },
-        .{ .id = 4, .parent = 2, .role = "link", .name = "Docs" },
-        .{ .id = 5, .parent = 2, .role = "link", .name = "About" },
-        .{ .id = 6, .parent = 1, .role = "paragraph", .name = "page two" },
-    };
-    up = try applyConsume(&v, tree(12, "http://x/2", &page2), .auto);
-    defer gpa.free(up.text);
+    var page2 = page1;
+    page2[5].name = "page two";
+    up = try f.navigate(12, "http://x/2", &page2);
     try std.testing.expectEqual(Kind.delta, up.kind);
     try std.testing.expectEqual(nav, v.sidFor(2));
     try std.testing.expectEqual(home, v.sidFor(3));
@@ -2364,9 +2376,8 @@ test "a navigation carries ids for an identical subtree" {
 }
 
 test "a navigation with no overlap falls back to a full snapshot" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
 
     const page1 = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "One" },
@@ -2374,8 +2385,7 @@ test "a navigation with no overlap falls back to a full snapshot" {
         .{ .id = 3, .parent = 1, .role = "paragraph", .name = "beta" },
         .{ .id = 4, .parent = 1, .role = "paragraph", .name = "gamma" },
     };
-    var up = try applyConsume(&v, tree(11, "http://x/1", &page1), .auto);
-    gpa.free(up.text);
+    var up = try f.navigate(11, "http://x/1", &page1);
 
     const page2 = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "article", .name = "Two" },
@@ -2383,23 +2393,21 @@ test "a navigation with no overlap falls back to a full snapshot" {
         .{ .id = 3, .parent = 1, .role = "link", .name = "epsilon" },
         .{ .id = 4, .parent = 1, .role = "button", .name = "zeta" },
     };
-    up = try applyConsume(&v, tree(12, "http://x/2", &page2), .auto);
-    defer gpa.free(up.text);
+    up = try f.navigate(12, "http://x/2", &page2);
     try std.testing.expectEqual(Kind.full, up.kind);
     try std.testing.expect(std.mem.startsWith(u8, up.text, "doc 2 rev 2 url http://x/2"));
 }
 
 test "truncation bookkeeping survives a detail-level change" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
 
     const clamped = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "paragraph", .name = "the beginning", .full = 513 },
     };
-    const up = try applyConsume(&v, tree(7, "http://x/", &clamped), .auto);
-    defer gpa.free(up.text);
+    const up = try f.show(&clamped);
     const sid = v.sidFor(2);
     var marker: [64]u8 = undefined;
     const want = try std.fmt.bufPrint(&marker, "(+500 chars, expand [{d}])", .{sid});
@@ -2407,21 +2415,19 @@ test "truncation bookkeeping survives a detail-level change" {
 
     // Re-sent at full-text detail: the marker goes and the delta says
     // the name changed, which is exactly the no-duplicates contract.
-    const whole = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
-        .{ .id = 2, .parent = 1, .role = "paragraph", .name = "the beginning and the rest" },
-    };
-    const up2 = try applyConsume(&v, tree(7, "http://x/", &whole), .auto);
-    defer gpa.free(up2.text);
+    var whole = clamped;
+    whole[1].name = "the beginning and the rest";
+    whole[1].full = 0;
+    const up2 = try f.show(&whole);
     try std.testing.expectEqual(Kind.delta, up2.kind);
-    try std.testing.expect(std.mem.indexOf(u8, up2.text, "chars, expand") == null);
-    try std.testing.expect(std.mem.indexOf(u8, up2.text, "name=\"the beginning and the rest\"") != null);
+    try expectText(up2.text, &.{"name=\"the beginning and the rest\""}, &.{"chars, expand"});
 }
 
 test "queries read the live tree" {
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
 
     const nodes = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
@@ -2429,7 +2435,7 @@ test "queries read the live tree" {
         .{ .id = 3, .parent = 2, .role = "link", .name = "Documentation" },
         .{ .id = 4, .parent = 1, .role = "textbox", .name = "Name", .states = "focused" },
     };
-    try v.apply(tree(7, "http://x/", &nodes));
+    try f.fold(&nodes);
 
     const find = try v.query(0, "docum");
     defer gpa.free(find);
@@ -2448,9 +2454,10 @@ test "queries read the live tree" {
 }
 
 test "within_text finds the control in the row that carries the text, or says why not" {
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
     try v.apply(tree(3, "http://x/", &.{
         .{ .id = 1, .role = "document", .name = "Devices" },
         .{ .id = 2, .parent = 1, .role = "heading", .name = "10.47.1.3 is the gateway" },
@@ -2504,9 +2511,10 @@ test "within_text finds the control in the row that carries the text, or says wh
 }
 
 test "the form query lists every control with its value, states and row" {
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
     try v.apply(tree(3, "http://x/", &.{
         .{ .id = 1, .role = "document", .name = "Edit device" },
         .{ .id = 2, .parent = 1, .role = "form", .name = "Device" },
@@ -2534,15 +2542,15 @@ test "the form query lists every control with its value, states and row" {
 }
 
 test "an element in an eval result gets its stable id, its row and nothing else changed" {
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
-    const up = try applyConsume(&v, tree(3, "http://x/", &.{
+    _ = try f.show(&.{
         .{ .id = 1, .role = "document", .name = "D" },
         .{ .id = 2, .parent = 1, .role = "row", .name = "PC \"one\"" },
         .{ .id = 5, .parent = 2, .role = "button", .name = "Edit" },
-    }), .auto);
-    gpa.free(up.text);
+    });
     try std.testing.expect(try v.rewriteNodeRefs(gpa, "{\"value\":[1.50,\"{\\\"__kind\\\":\\\"node\\\",\\\"eid\\\":5}\"]}") == null);
     const got = (try v.rewriteNodeRefs(gpa, "{\"value\":[1.50,{\"__kind\":\"node\",\"eid\":5,\"role\":\"button\",\"name\":\"Edit\"},{\"__kind\":\"node\",\"eid\":0,\"role\":\"text\",\"name\":\"\"},{\"__kind\":\"node\",\"node_type\":3}]}")).?;
     defer gpa.free(got);
@@ -2552,9 +2560,9 @@ test "an element in an eval result gets its stable id, its row and nothing else 
 }
 
 test "the live tree remembers which walk it came from" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     var walked = tree(3, "http://x/", &.{.{ .id = 1, .role = "document", .name = "D" }});
     walked.walk = 7;
     try v.apply(walked);
@@ -2564,23 +2572,21 @@ test "the live tree remembers which walk it came from" {
 }
 
 test "unknownReason tells a never-issued id from one the page dropped" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
-    const up = try applyConsume(&v, tree(3, "http://x/", &.{
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
+    _ = try f.show(&.{
         .{ .id = 1, .role = "document", .name = "D" },
         .{ .id = 2, .parent = 1, .role = "button", .name = "Edit" },
-    }), .auto);
-    gpa.free(up.text);
+    });
     const gone = v.sidFor(2);
     try std.testing.expect(std.mem.indexOf(u8, v.unknownReason(9999), "never issued") != null);
     // The page re-rendered the button as a NEW element: the old id is
     // no longer live, and the reason says it left.
-    const up2 = try applyConsume(&v, tree(3, "http://x/", &.{
+    _ = try f.show(&.{
         .{ .id = 1, .role = "document", .name = "D" },
         .{ .id = 5, .parent = 1, .role = "button", .name = "Save" },
-    }), .auto);
-    gpa.free(up2.text);
+    });
     try std.testing.expectEqual(@as(u32, 0), v.eidFor(gone));
     try std.testing.expect(std.mem.indexOf(u8, v.unknownReason(gone), "left the page") != null);
 }
@@ -2601,9 +2607,10 @@ test "a walk parses from the injected script's JSON" {
 }
 
 test "renderHints lists visible interactive nodes with rects and urls" {
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
 
     const nodes = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
@@ -2618,7 +2625,7 @@ test "renderHints lists visible interactive nodes with rects and urls" {
         // Plain text: never hinted.
         .{ .id = 7, .parent = 1, .role = "paragraph", .name = "words", .x = 0, .y = 100, .w = 100, .h = 20 },
     };
-    try v.apply(tree(7, "http://x/", &nodes));
+    try f.fold(&nodes);
 
     const text = try v.renderHints(800, 600);
     defer gpa.free(text);
@@ -2638,23 +2645,24 @@ test "renderHints lists visible interactive nodes with rects and urls" {
 }
 
 test "renderHints flattens framing bytes in page-authored fields" {
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
     const nodes = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "link", .name = "a\tb\nc", .url = "https://x/\ty", .x = 0, .y = 0, .w = 10, .h = 10 },
     };
-    try v.apply(tree(7, "http://x/", &nodes));
+    try f.fold(&nodes);
     const text = try v.renderHints(100, 100);
     defer gpa.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "https://x/ y\ta b c\n") != null);
 }
 
 test "spontaneous churn coalesces to one empty delta; history keeps the replay" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
 
     const quiet = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
@@ -2662,47 +2670,36 @@ test "spontaneous churn coalesces to one empty delta; history keeps the replay" 
         .{ .id = 3, .parent = 2, .role = "listitem", .name = "row one" },
         .{ .id = 4, .parent = 2, .role = "listitem", .name = "row two" },
     };
-    var up = try applyConsume(&v, tree(7, "http://x/", &quiet), .auto);
-    gpa.free(up.text);
+    var up = try f.show(&quiet);
     const rev0 = v.rev;
 
     // A popup appears (spontaneous fold, nothing consumed)...
-    const with_popup = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
-        .{ .id = 2, .parent = 1, .role = "list", .name = "" },
-        .{ .id = 3, .parent = 2, .role = "listitem", .name = "row one" },
-        .{ .id = 4, .parent = 2, .role = "listitem", .name = "row two" },
-        .{ .id = 5, .parent = 1, .role = "alert", .name = "Popup flash" },
-    };
-    try v.apply(tree(7, "http://x/", &with_popup));
+    const with_popup = quiet ++ [_]InNode{.{ .id = 5, .parent = 1, .role = "alert", .name = "Popup flash" }};
+    try f.fold(&with_popup);
     // ...and vanishes again.
-    try v.apply(tree(7, "http://x/", &quiet));
+    try f.fold(&quiet);
     try std.testing.expect(v.rev > rev0);
 
     // The replay knows about the popup; the coalesced answer does not.
-    const hist = try v.consume(.history);
-    defer gpa.free(hist.text);
+    const hist = try f.keep(v.consume(.history));
     try std.testing.expectEqual(Kind.delta, hist.kind);
     try std.testing.expect(std.mem.indexOf(u8, hist.text, "Popup flash") != null);
     try std.testing.expect(std.mem.count(u8, hist.text, "delta rev") >= 2);
 
     // Same churn again, consumed with the default mode: one delta,
     // nothing in it.
-    try v.apply(tree(7, "http://x/", &with_popup));
-    try v.apply(tree(7, "http://x/", &quiet));
-    up = try v.consume(.auto);
-    defer gpa.free(up.text);
+    try f.fold(&with_popup);
+    try f.fold(&quiet);
+    up = try f.keep(v.consume(.auto));
     try std.testing.expectEqual(Kind.delta, up.kind);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "Popup") == null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "+ [") == null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "- [") == null);
+    try expectText(up.text, &.{}, &.{ "Popup", "+ [", "- [" });
     try std.testing.expectEqual(@as(usize, 0), up.changes);
 }
 
 test "an intra-document re-render keeps ids and refreshes engine routing" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
 
     const before = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
@@ -2710,21 +2707,16 @@ test "an intra-document re-render keeps ids and refreshes engine routing" {
         .{ .id = 3, .parent = 2, .role = "listitem", .name = "row one" },
         .{ .id = 4, .parent = 2, .role = "listitem", .name = "row two" },
     };
-    var up = try applyConsume(&v, tree(7, "http://x/", &before), .auto);
-    gpa.free(up.text);
+    var up = try f.show(&before);
     const row1 = v.sidFor(3);
     const row2 = v.sidFor(4);
 
     // The page rebuilt the same rows: identical content, fresh engine
     // ids. The stable ids must survive and route to the NEW nodes.
-    const rebuilt = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
-        .{ .id = 2, .parent = 1, .role = "list", .name = "" },
-        .{ .id = 30, .parent = 2, .role = "listitem", .name = "row one" },
-        .{ .id = 40, .parent = 2, .role = "listitem", .name = "row two" },
-    };
-    up = try applyConsume(&v, tree(7, "http://x/", &rebuilt), .auto);
-    defer gpa.free(up.text);
+    var rebuilt = before;
+    rebuilt[2].id = 30;
+    rebuilt[3].id = 40;
+    up = try f.show(&rebuilt);
     try std.testing.expectEqual(Kind.delta, up.kind);
     try std.testing.expectEqual(@as(usize, 0), up.changes);
     try std.testing.expectEqual(row1, v.sidFor(30));
@@ -2734,9 +2726,9 @@ test "an intra-document re-render keeps ids and refreshes engine routing" {
 }
 
 test "intra-document carry cannot pair across different parents" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
 
     // Two identical "Delete" buttons under two DIFFERENT rows.
     const before = [_]InNode{
@@ -2746,8 +2738,7 @@ test "intra-document carry cannot pair across different parents" {
         .{ .id = 4, .parent = 1, .role = "listitem", .name = "invoice B" },
         .{ .id = 5, .parent = 4, .role = "button", .name = "Delete" },
     };
-    var up = try applyConsume(&v, tree(7, "http://x/", &before), .auto);
-    gpa.free(up.text);
+    var up = try f.show(&before);
     const del_a = v.sidFor(3);
     const del_b = v.sidFor(5);
 
@@ -2760,8 +2751,7 @@ test "intra-document carry cannot pair across different parents" {
         .{ .id = 4, .parent = 1, .role = "listitem", .name = "invoice B" },
         .{ .id = 5, .parent = 4, .role = "button", .name = "Delete" },
     };
-    up = try applyConsume(&v, tree(7, "http://x/", &rebuilt), .auto);
-    defer gpa.free(up.text);
+    up = try f.show(&rebuilt);
     try std.testing.expectEqual(@as(usize, 0), up.changes);
     try std.testing.expectEqual(del_a, v.sidFor(30));
     try std.testing.expectEqual(del_b, v.sidFor(5));
@@ -2770,17 +2760,16 @@ test "intra-document carry cannot pair across different parents" {
 }
 
 test "a document the client never consumed answers full, not a delta" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
 
     // The web_open field case: an about:blank tree is consumed, then
     // the real page arrives via spontaneous folds only.
     const blank = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "" },
     };
-    var up = try applyConsume(&v, tree(1, "about:blank", &blank), .auto);
-    gpa.free(up.text);
+    var up = try f.navigate(1, "about:blank", &blank);
 
     const page = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Real" },
@@ -2790,24 +2779,21 @@ test "a document the client never consumed answers full, not a delta" {
     };
     try v.apply(tree(2, "http://x/", &page));
 
-    up = try v.consume(.auto);
-    defer gpa.free(up.text);
+    up = try f.keep(v.consume(.auto));
     try std.testing.expectEqual(Kind.full, up.kind);
     try std.testing.expect(std.mem.indexOf(u8, up.text, "Welcome") != null);
 }
 
 test "a coalesced delta rivaling the tree restates it in full" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
 
     const before = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "paragraph", .name = "one" },
         .{ .id = 3, .parent = 1, .role = "paragraph", .name = "two" },
     };
-    var up = try applyConsume(&v, tree(7, "http://x/", &before), .auto);
-    gpa.free(up.text);
+    var up = try f.show(&before);
 
     // Everything changed: a delta would repeat the whole tree.
     const after = [_]InNode{
@@ -2815,15 +2801,14 @@ test "a coalesced delta rivaling the tree restates it in full" {
         .{ .id = 2, .parent = 1, .role = "paragraph", .name = "three" },
         .{ .id = 3, .parent = 1, .role = "paragraph", .name = "four" },
     };
-    up = try applyConsume(&v, tree(7, "http://x/", &after), .auto);
-    defer gpa.free(up.text);
+    up = try f.show(&after);
     try std.testing.expectEqual(Kind.full, up.kind);
 }
 
 test "the history buffer bounds itself with an overflow marker" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
 
     var name_buf: [600]u8 = undefined;
     @memset(&name_buf, 'x');
@@ -2831,8 +2816,7 @@ test "the history buffer bounds itself with an overflow marker" {
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "paragraph", .name = "seed" },
     };
-    const up = try applyConsume(&v, tree(7, "http://x/", &first), .auto);
-    gpa.free(up.text);
+    _ = try f.show(&first);
 
     // Each fold changes one long name; enough of them overflow 64KB.
     var i: u32 = 0;
@@ -2841,18 +2825,17 @@ test "the history buffer bounds itself with an overflow marker" {
             .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
             .{ .id = 2, .parent = 1, .role = "paragraph", .name = name_buf[0 .. 590 - (i % 2)] },
         };
-        try v.apply(tree(7, "http://x/", &nodes));
+        try f.fold(&nodes);
     }
-    const hist = try v.consume(.history);
-    defer gpa.free(hist.text);
+    const hist = try f.keep(v.consume(.history));
     try std.testing.expect(std.mem.endsWith(u8, hist.text, HISTORY_OVERFLOW));
     try std.testing.expect(hist.text.len <= MAX_HISTORY + HISTORY_OVERFLOW.len);
 }
 
 test "a modal hiding the page keeps ids; closing it restores them unlisted" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
 
     const page = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Hosts" },
@@ -2864,8 +2847,7 @@ test "a modal hiding the page keeps ids; closing it restores them unlisted" {
         .{ .id = 7, .parent = 1, .role = "main", .name = "" },
         .{ .id = 8, .parent = 7, .role = "button", .name = "Delete" },
     };
-    var up = try applyConsume(&v, tree(7, "http://x/", &page), .auto);
-    gpa.free(up.text);
+    var up = try f.show(&page);
     const nav = v.sidFor(4);
     const del = v.sidFor(8);
 
@@ -2878,71 +2860,56 @@ test "a modal hiding the page keeps ids; closing it restores them unlisted" {
         .{ .id = 10, .parent = 9, .role = "button", .name = "Cancel", .states = "focused" },
         .{ .id = 11, .parent = 9, .role = "button", .name = "Confirm" },
     };
-    up = try applyConsume(&v, tree(7, "http://x/", &modal), .auto);
-    gpa.free(up.text);
+    up = try f.show(&modal);
     try std.testing.expectEqual(Kind.full, up.kind);
     const dlg = v.sidFor(9);
 
     // Escape: the same elements come back under their old ids, and
     // the client is told so on one line instead of being re-sent the
     // whole page. The dialog's removal is folded to its root.
-    up = try applyConsume(&v, tree(7, "http://x/", &page), .auto);
-    defer gpa.free(up.text);
+    up = try f.show(&page);
     try std.testing.expectEqual(Kind.delta, up.kind);
     try std.testing.expectEqual(nav, v.sidFor(4));
     try std.testing.expectEqual(del, v.sidFor(8));
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "+ [") == null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "restored unchanged:") != null);
+    try expectText(up.text, &.{"restored unchanged:"}, &.{"+ ["});
     var buf: [64]u8 = undefined;
     const nav_line = try std.fmt.bufPrint(&buf, "[{d}] navigation \"Main\" (3 nodes)", .{nav});
     try std.testing.expect(std.mem.indexOf(u8, up.text, nav_line) != null);
     var buf2: [64]u8 = undefined;
     const gone_line = try std.fmt.bufPrint(&buf2, "- [{d}] alertdialog \"Confirm\" (+2 descendants)\n", .{dlg});
-    try std.testing.expect(std.mem.indexOf(u8, up.text, gone_line) != null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "Cancel") == null);
+    try expectText(up.text, &.{gone_line}, &.{"Cancel"});
     try std.testing.expectEqual(@as(usize, 1), up.changes);
 }
 
 test "a node that returns changed is reported as a restored change" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const page = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "region", .name = "panel" },
         .{ .id = 3, .parent = 2, .role = "textbox", .name = "Name", .value = "old" },
         .{ .id = 4, .parent = 2, .role = "button", .name = "Save" },
     };
-    var up = try applyConsume(&v, tree(7, "http://x/", &page), .auto);
-    gpa.free(up.text);
+    var up = try f.show(&page);
     const box = v.sidFor(3);
-    const hidden_page = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
-    };
-    up = try applyConsume(&v, tree(7, "http://x/", &hidden_page), .auto);
-    gpa.free(up.text);
-    const back = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
-        .{ .id = 2, .parent = 1, .role = "region", .name = "panel" },
-        .{ .id = 3, .parent = 2, .role = "textbox", .name = "Name", .value = "new" },
-        .{ .id = 4, .parent = 2, .role = "button", .name = "Save" },
-    };
-    up = try applyConsume(&v, tree(7, "http://x/", &back), .auto);
-    defer gpa.free(up.text);
+    up = try f.show(page[0..1]);
+    var back = page;
+    back[2].value = "new";
+    up = try f.show(&back);
     try std.testing.expectEqual(Kind.delta, up.kind);
     try std.testing.expectEqual(box, v.sidFor(3));
     var buf: [64]u8 = undefined;
     const line = try std.fmt.bufPrint(&buf, "~ [{d}] textbox \"Name\" value=\"new\" (restored)\n", .{box});
     try std.testing.expect(std.mem.indexOf(u8, up.text, line) != null);
     // The region and the Save button came back unchanged, as one line.
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "restored unchanged: [") != null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "+ [") == null);
+    try expectText(up.text, &.{"restored unchanged: ["}, &.{"+ ["});
 }
 
 test "a removed subtree is folded to its root" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const page = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "heading", .name = "keep" },
@@ -2953,16 +2920,14 @@ test "a removed subtree is folded to its root" {
         .{ .id = 7, .parent = 3, .role = "row", .name = "" },
         .{ .id = 8, .parent = 7, .role = "cell", .name = "c" },
     };
-    var up = try applyConsume(&v, tree(7, "http://x/", &page), .auto);
-    gpa.free(up.text);
+    var up = try f.show(&page);
     const table = v.sidFor(3);
     const smaller = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "heading", .name = "keep" },
         .{ .id = 9, .parent = 1, .role = "paragraph", .name = "empty" },
     };
-    up = try applyConsume(&v, tree(7, "http://x/", &smaller), .auto);
-    defer gpa.free(up.text);
+    up = try f.show(&smaller);
     try std.testing.expectEqual(Kind.delta, up.kind);
     var buf: [64]u8 = undefined;
     const line = try std.fmt.bufPrint(&buf, "- [{d}] table \"\" (+5 descendants)\n", .{table});
@@ -2972,9 +2937,9 @@ test "a removed subtree is folded to its root" {
 }
 
 test "a navigation summarises the superseded document and carries a late shell" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const page1 = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "One" },
         .{ .id = 2, .parent = 1, .role = "navigation", .name = "Site" },
@@ -2984,16 +2949,13 @@ test "a navigation summarises the superseded document and carries a late shell" 
         .{ .id = 6, .parent = 1, .role = "paragraph", .name = "page one" },
         .{ .id = 7, .parent = 1, .role = "paragraph", .name = "more one" },
     };
-    var up = try applyConsume(&v, tree(11, "http://x/1", &page1), .auto);
-    gpa.free(up.text);
+    var up = try f.navigate(11, "http://x/1", &page1);
     const nav = v.sidFor(2);
     const home = v.sidFor(3);
 
     // The new document's first walk is the bare shell (a client-side
     // app that has not rendered yet); nothing carries, nothing is sent.
-    const bare = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Two" },
-    };
+    const bare = [_]InNode{.{ .id = 1, .parent = 0, .role = "document", .name = "Two" }};
     try v.apply(tree(12, "http://x/2", &bare));
     // Its second walk renders the same nav plus new content: the nav
     // still carries from the previous document's pool.
@@ -3005,23 +2967,19 @@ test "a navigation summarises the superseded document and carries a late shell" 
         .{ .id = 5, .parent = 2, .role = "link", .name = "About" },
         .{ .id = 6, .parent = 1, .role = "paragraph", .name = "page two" },
     };
-    up = try applyConsume(&v, tree(12, "http://x/2", &page2), .auto);
-    defer gpa.free(up.text);
+    up = try f.navigate(12, "http://x/2", &page2);
     try std.testing.expectEqual(Kind.delta, up.kind);
     try std.testing.expectEqual(nav, v.sidFor(2));
     try std.testing.expectEqual(home, v.sidFor(3));
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "carried [") != null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "previous document dropped (3 nodes)\n") != null);
+    try expectText(up.text, &.{ "carried [", "previous document dropped (3 nodes)\n" }, &.{});
     // The old paragraphs are not itemised, the nav is not re-sent.
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "- [") == null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "Home") == null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "page two") != null);
+    try expectText(up.text, &.{"page two"}, &.{ "- [", "Home" });
 }
 
 test "a scoped consume advances the base for that subtree only" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const page = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "region", .name = "left" },
@@ -3029,8 +2987,7 @@ test "a scoped consume advances the base for that subtree only" {
         .{ .id = 4, .parent = 1, .role = "region", .name = "right" },
         .{ .id = 5, .parent = 4, .role = "button", .name = "R1" },
     };
-    var up = try applyConsume(&v, tree(7, "http://x/", &page), .auto);
-    gpa.free(up.text);
+    var up = try f.show(&page);
     const left = v.sidFor(2);
     // Both regions gain a child; only the left one is peeked at.
     const grown = [_]InNode{
@@ -3042,76 +2999,60 @@ test "a scoped consume advances the base for that subtree only" {
         .{ .id = 5, .parent = 4, .role = "button", .name = "R1" },
         .{ .id = 7, .parent = 4, .role = "button", .name = "R2" },
     };
-    try v.apply(tree(7, "http://x/", &grown));
+    try f.fold(&grown);
     const scoped = try v.consumeScoped(left);
-    defer gpa.free(scoped);
-    try std.testing.expect(std.mem.indexOf(u8, scoped, "L2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, scoped, "R2") == null);
+    defer std.testing.allocator.free(scoped);
+    try expectText(scoped, &.{"L2"}, &.{"R2"});
     // The next unscoped delta owes the caller R2 but not L2.
-    up = try v.consume(.auto);
-    defer gpa.free(up.text);
+    up = try f.keep(v.consume(.auto));
     try std.testing.expectEqual(Kind.delta, up.kind);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "R2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "L2") == null);
+    try expectText(up.text, &.{"R2"}, &.{"L2"});
 }
 
 test "a hidden element returning beside its carried look-alike keeps one id each" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const page = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "list", .name = "" },
         .{ .id = 3, .parent = 2, .role = "listitem", .name = "row" },
     };
-    const up = try applyConsume(&v, tree(7, "http://x/", &page), .auto);
-    gpa.free(up.text);
+    _ = try f.show(&page);
     const row = v.sidFor(3);
     // Row 3 hides while a re-rendered identical row 9 appears: 9
     // inherits the id through the anchored intra-document carry.
-    const swapped = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
-        .{ .id = 2, .parent = 1, .role = "list", .name = "" },
-        .{ .id = 9, .parent = 2, .role = "listitem", .name = "row" },
-    };
-    try v.apply(tree(7, "http://x/", &swapped));
+    var swapped = page;
+    swapped[2].id = 9;
+    try f.fold(&swapped);
     try std.testing.expectEqual(row, v.sidFor(9));
     // Then 3 comes back next to 9: both bind to the same id, so the
     // first in document order keeps it and the other is fresh.
-    const both = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
-        .{ .id = 2, .parent = 1, .role = "list", .name = "" },
-        .{ .id = 9, .parent = 2, .role = "listitem", .name = "row" },
-        .{ .id = 3, .parent = 2, .role = "listitem", .name = "row" },
-    };
-    try v.apply(tree(7, "http://x/", &both));
+    const both = swapped ++ [_]InNode{page[2]};
+    try f.fold(&both);
     try std.testing.expectEqual(row, v.sidFor(9));
     try std.testing.expect(v.sidFor(3) != 0 and v.sidFor(3) != row);
     try std.testing.expectEqual(@as(u32, 9), v.eidFor(row));
 }
 
 test "added subtrees nest by indentation instead of repeating under lines" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const page = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "main", .name = "" },
     };
-    var up = try applyConsume(&v, tree(7, "http://x/", &page), .auto);
-    gpa.free(up.text);
+    var up = try f.show(&page);
     const main_sid = v.sidFor(2);
-    const grown = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
-        .{ .id = 2, .parent = 1, .role = "main", .name = "" },
+    const grown = page ++ [_]InNode{
         .{ .id = 3, .parent = 2, .role = "table", .name = "" },
         .{ .id = 4, .parent = 3, .role = "row", .name = "" },
         .{ .id = 5, .parent = 4, .role = "cell", .name = "a" },
         .{ .id = 6, .parent = 3, .role = "row", .name = "" },
         .{ .id = 7, .parent = 6, .role = "cell", .name = "b" },
     };
-    up = try applyConsume(&v, tree(7, "http://x/", &grown), .auto);
-    defer gpa.free(up.text);
+    up = try f.show(&grown);
     try std.testing.expectEqual(Kind.delta, up.kind);
     var buf: [256]u8 = undefined;
     const want = try std.fmt.bufPrint(&buf,
@@ -3128,21 +3069,21 @@ test "added subtrees nest by indentation instead of repeating under lines" {
 }
 
 test "scoped consumes alone never make an unscoped delta claim unchanged" {
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
     const page = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Sign in" },
         .{ .id = 2, .parent = 1, .role = "form", .name = "" },
         .{ .id = 3, .parent = 2, .role = "textbox", .name = "Email" },
         .{ .id = 4, .parent = 2, .role = "button", .name = "Sign in" },
     };
-    try v.apply(tree(7, "http://x/", &page));
+    try f.fold(&page);
     const scoped = try v.consumeScoped(v.sidFor(3));
     defer gpa.free(scoped);
     try std.testing.expect(!v.base_ok);
-    const up = try v.consume(.auto);
-    defer gpa.free(up.text);
+    const up = try f.keep(v.consume(.auto));
     try std.testing.expectEqual(Kind.full, up.kind);
     try std.testing.expect(std.mem.indexOf(u8, up.text, "Sign in") != null);
 }
@@ -3176,17 +3117,15 @@ const confirmed_page = [_]InNode{
 };
 
 test "a scoped follow-up whose dialog closed names it and leads with the toast" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
-    const up = try applyConsume(&v, tree(7, "http://x/", &confirm_page), .auto);
-    gpa.free(up.text);
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
+    _ = try f.show(&confirm_page);
     const dialog = v.sidFor(8);
     const status = v.sidFor(11);
-    try v.apply(tree(7, "http://x/", &confirmed_page));
+    try f.fold(&confirmed_page);
 
-    const su = try v.consumeScopedDelta(dialog);
-    defer gpa.free(su.text);
+    const su = try f.keep(v.consumeScopedDelta(dialog));
     try std.testing.expectEqual(ScopeState.ancestor, su.state);
     try std.testing.expectEqual(Kind.delta, su.kind);
     var lines = std.mem.splitScalar(u8, su.text, '\n');
@@ -3201,19 +3140,16 @@ test "a scoped follow-up whose dialog closed names it and leads with the toast" 
         live_line,
     );
     // What changed, never the unchanged chrome.
-    try std.testing.expect(std.mem.indexOf(u8, su.text, "certificate: confirmed") != null);
-    try std.testing.expect(std.mem.indexOf(u8, su.text, "Servers") == null);
-    try std.testing.expect(std.mem.indexOf(u8, su.text, "Sidebar") == null);
+    try expectText(su.text, &.{"certificate: confirmed"}, &.{ "Servers", "Sidebar" });
     // The whole page was consumed: nothing is owed afterwards.
-    const after = try v.consume(.auto);
-    defer gpa.free(after.text);
+    const after = try f.keep(v.consume(.auto));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, std.mem.trimEnd(u8, after.text, "\n"), "\n"));
 }
 
 test "a scoped follow-up re-resolves a region the server replaced" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const page = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Overview" },
         .{ .id = 2, .parent = 1, .role = "navigation", .name = "Sidebar" },
@@ -3223,42 +3159,33 @@ test "a scoped follow-up re-resolves a region the server replaced" {
         .{ .id = 6, .parent = 5, .role = "cell", .name = "posture: failing" },
         .{ .id = 7, .parent = 5, .role = "button", .name = "Check again" },
     };
-    const up = try applyConsume(&v, tree(7, "http://x/", &page), .auto);
-    gpa.free(up.text);
+    _ = try f.show(&page);
     const old_region = v.sidFor(5);
     // Live-replaced: fresh elements, different content, same region.
-    const replaced = [_]InNode{
-        .{ .id = 1, .parent = 0, .role = "document", .name = "Overview" },
-        .{ .id = 2, .parent = 1, .role = "navigation", .name = "Sidebar" },
-        .{ .id = 3, .parent = 2, .role = "link", .name = "Servers" },
-        .{ .id = 4, .parent = 1, .role = "main", .name = "" },
+    const replaced = page[0..4].* ++ [_]InNode{
         .{ .id = 20, .parent = 4, .role = "region", .name = "Checks" },
         .{ .id = 21, .parent = 20, .role = "cell", .name = "posture: passing" },
         .{ .id = 22, .parent = 20, .role = "button", .name = "Check again" },
     };
-    try v.apply(tree(7, "http://x/", &replaced));
+    try f.fold(&replaced);
     const new_region = v.sidFor(20);
     try std.testing.expect(new_region != old_region);
 
-    const su = try v.consumeScopedDelta(old_region);
-    defer gpa.free(su.text);
+    const su = try f.keep(v.consumeScopedDelta(old_region));
     try std.testing.expectEqual(ScopeState.replaced, su.state);
     try std.testing.expectEqual(new_region, su.sid);
     var buf: [64]u8 = undefined;
     try std.testing.expect(std.mem.indexOf(u8, su.text, try std.fmt.bufPrint(&buf, SCOPE_REPLACED_FMT, .{ old_region, new_region })) != null);
-    try std.testing.expect(std.mem.indexOf(u8, su.text, "posture: passing") != null);
-    try std.testing.expect(std.mem.indexOf(u8, su.text, "Servers") == null);
+    try expectText(su.text, &.{"posture: passing"}, &.{"Servers"});
     // Neither the old region's removal nor the new one is owed again.
-    const after = try v.consume(.auto);
-    defer gpa.free(after.text);
-    try std.testing.expect(std.mem.indexOf(u8, after.text, "Checks") == null);
-    try std.testing.expect(std.mem.indexOf(u8, after.text, "posture") == null);
+    const after = try f.keep(v.consume(.auto));
+    try expectText(after.text, &.{}, &.{ "Checks", "posture" });
 }
 
 test "a surviving scope answers its own delta plus live regions from outside it" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const page = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
         .{ .id = 2, .parent = 1, .role = "region", .name = "left" },
@@ -3267,8 +3194,7 @@ test "a surviving scope answers its own delta plus live regions from outside it"
         .{ .id = 5, .parent = 4, .role = "button", .name = "R1" },
         .{ .id = 6, .parent = 1, .role = "status", .name = "" },
     };
-    var up = try applyConsume(&v, tree(7, "http://x/", &page), .auto);
-    gpa.free(up.text);
+    var up = try f.show(&page);
     const left = v.sidFor(2);
     const grown = [_]InNode{
         .{ .id = 1, .parent = 0, .role = "document", .name = "Demo" },
@@ -3281,53 +3207,41 @@ test "a surviving scope answers its own delta plus live regions from outside it"
         .{ .id = 6, .parent = 1, .role = "status", .name = "" },
         .{ .id = 9, .parent = 6, .role = "text", .name = "Saved" },
     };
-    try v.apply(tree(7, "http://x/", &grown));
-    const su = try v.consumeScopedDelta(left);
-    defer gpa.free(su.text);
+    try f.fold(&grown);
+    const su = try f.keep(v.consumeScopedDelta(left));
     try std.testing.expectEqual(ScopeState.live, su.state);
     try std.testing.expectEqual(Kind.delta, su.kind);
     var buf: [128]u8 = undefined;
     try std.testing.expect(std.mem.startsWith(u8, su.text, try std.fmt.bufPrint(&buf, "delta scope [{d}] rev ", .{left})));
-    try std.testing.expect(std.mem.indexOf(u8, su.text, "\"L2\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, su.text, "\"L1\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, su.text, "R2") == null);
-    try std.testing.expect(std.mem.indexOf(u8, su.text, "live: [") != null);
-    try std.testing.expect(std.mem.indexOf(u8, su.text, "\"Saved\"") != null);
+    try expectText(su.text, &.{ "\"L2\"", "live: [", "\"Saved\"" }, &.{ "\"L1\"", "R2" });
     // Outside the scope only R2 is still owed: L2 and the toast were seen.
-    up = try v.consume(.auto);
-    defer gpa.free(up.text);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "R2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "L2") == null);
-    try std.testing.expect(std.mem.indexOf(u8, up.text, "Saved") == null);
+    up = try f.keep(v.consume(.auto));
+    try expectText(up.text, &.{"R2"}, &.{ "L2", "Saved" });
 }
 
 test "an explicit scoped snapshot of a vanished root says so and consumes nothing" {
+    var f: Reader = .{};
+    defer f.deinit();
+    const v = &f.v;
     const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
-    const up = try applyConsume(&v, tree(7, "http://x/", &confirm_page), .auto);
-    gpa.free(up.text);
+    _ = try f.show(&confirm_page);
     const dialog = v.sidFor(8);
-    try v.apply(tree(7, "http://x/", &confirmed_page));
+    try f.fold(&confirmed_page);
     const scoped = try v.consumeScoped(dialog);
     defer gpa.free(scoped);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, scoped, "\n"));
     try std.testing.expect(std.mem.indexOf(u8, scoped, "nothing shown") != null);
     try std.testing.expect(std.mem.indexOf(u8, scoped, "Servers") == null);
     // The page's changes are still owed to the next delta.
-    const after = try v.consume(.auto);
-    defer gpa.free(after.text);
+    const after = try f.keep(v.consume(.auto));
     try std.testing.expect(std.mem.indexOf(u8, after.text, "certificate: confirmed") != null);
 }
 
 test "an unscoped delta leads with a changed live region too" {
-    const gpa = std.testing.allocator;
-    var v = View.init(gpa);
-    defer v.deinit();
-    var up = try applyConsume(&v, tree(7, "http://x/", &confirm_page), .auto);
-    gpa.free(up.text);
-    up = try applyConsume(&v, tree(7, "http://x/", &confirmed_page), .auto);
-    defer gpa.free(up.text);
+    var f: Reader = .{};
+    defer f.deinit();
+    var up = try f.show(&confirm_page);
+    up = try f.show(&confirmed_page);
     try std.testing.expectEqual(Kind.delta, up.kind);
     var lines = std.mem.splitScalar(u8, up.text, '\n');
     _ = lines.next();
