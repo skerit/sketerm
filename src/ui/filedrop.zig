@@ -236,6 +236,8 @@ fn onInfo(source: ?*c.GObject, result: ?*c.GAsyncResult, user: ?*anyopaque) call
 // Tests
 // ======================================================================
 
+const pathz = @import("../util/pathz.zig");
+
 test "Plan: drop order, folders skipped, failed queries still open" {
     var plan: Plan = .{ .len = 4, .mode = .all };
     var opened: [4]usize = undefined;
@@ -269,61 +271,49 @@ test "Plan: nothing but folders opens nothing" {
     try std.testing.expectEqual(@as(usize, 0), plan.opened);
 }
 
-const TestSink = struct {
-    got: std.ArrayList([]u8) = .empty,
-    bad_nth: bool = false,
+/// A face that only remembers what it got, and a folder with `b.txt`,
+/// `a.txt` and `folder/` to drop from.
+const Rig = struct {
+    dir: pathz.TempDir,
+    /// `nth:name ` for each file it was given.
+    got: std.ArrayList(u8) = .empty,
+    owner: ?*Owner,
+
+    fn init(self: *Rig, mode: Mode) !void {
+        self.* = .{ .dir = pathz.TempDir.make("filedrop") orelse return error.SkipZigTest, .owner = null };
+        errdefer self.dir.remove();
+        for ([_][]const u8{ "b.txt", "a.txt", "folder/x" }) |name| {
+            const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ self.dir.path(), name });
+            defer std.testing.allocator.free(path);
+            try pathz.makeParentDirs(path);
+            var z: [4096]u8 = undefined;
+            _ = c.fclose(c.fopen(try pathz.pathZ(&z, path), "wb") orelse return error.SkipZigTest);
+        }
+        self.owner = try Owner.create(std.testing.allocator, @ptrCast(self), onFile, mode);
+    }
+
+    fn deinit(self: *Rig) void {
+        Owner.sever(&self.owner);
+        self.got.deinit(std.testing.allocator);
+        self.dir.remove();
+    }
 
     fn onFile(ctx: *anyopaque, path: [:0]const u8, nth: usize) void {
-        const self = cast.userData(TestSink, ctx);
-        if (nth != self.got.items.len) self.bad_nth = true;
-        const base = std.fs.path.basename(path);
-        self.got.append(std.testing.allocator, std.testing.allocator.dupe(u8, base) catch return) catch {};
+        cast.userData(Rig, ctx).got.print(std.testing.allocator, "{d}:{s} ", .{ nth, std.fs.path.basename(path) }) catch {};
     }
 
-    fn deinit(self: *TestSink) void {
-        for (self.got.items) |s| std.testing.allocator.free(s);
-        self.got.deinit(std.testing.allocator);
+    fn drop(self: *Rig, names: []const []const u8) !void {
+        var list: std.ArrayList([:0]u8) = .empty;
+        for (names) |name|
+            try list.append(std.testing.allocator, try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/{s}", .{ self.dir.path(), name }, 0));
+        try std.testing.expect(startPaths(self.owner.?, &list));
+    }
+
+    fn expectGot(self: *Rig, want: []const u8) !void {
+        try settle();
+        try std.testing.expectEqualStrings(want, self.got.items);
     }
 };
-
-/// A scratch dir holding `b.txt`, `folder/` and `a.txt`; returns its path.
-fn makeTree(buf: *[64:0]u8) ![:0]const u8 {
-    const tmpl = "/tmp/sk-filedrop-XXXXXX";
-    @memcpy(buf[0..tmpl.len], tmpl);
-    buf[tmpl.len] = 0;
-    if (c.mkdtemp(buf[0..].ptr) == null) return error.SkipZigTest;
-    const dir = buf[0..tmpl.len :0];
-    var p: [128:0]u8 = undefined;
-    for ([_][]const u8{ "b.txt", "a.txt" }) |name| {
-        const z = try std.fmt.bufPrintSentinel(&p, "{s}/{s}", .{ dir, name }, 0);
-        const f = c.fopen(z.ptr, "wb") orelse return error.SkipZigTest;
-        _ = c.fclose(f);
-    }
-    const sub = try std.fmt.bufPrintSentinel(&p, "{s}/folder", .{dir}, 0);
-    if (c.mkdir(sub.ptr, 0o700) != 0) return error.SkipZigTest;
-    return dir;
-}
-
-fn removeTree(dir: [:0]const u8) void {
-    var p: [128:0]u8 = undefined;
-    for ([_][]const u8{ "b.txt", "a.txt" }) |name| {
-        const z = std.fmt.bufPrintSentinel(&p, "{s}/{s}", .{ dir, name }, 0) catch continue;
-        _ = c.unlink(z.ptr);
-    }
-    if (std.fmt.bufPrintSentinel(&p, "{s}/folder", .{dir}, 0)) |z| {
-        _ = c.rmdir(z.ptr);
-    } else |_| {}
-    _ = c.rmdir(dir.ptr);
-}
-
-fn listOf(dir: []const u8, names: []const []const u8) !std.ArrayList([:0]u8) {
-    var list: std.ArrayList([:0]u8) = .empty;
-    for (names) |name| {
-        const p = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/{s}", .{ dir, name }, 0);
-        try list.append(std.testing.allocator, p);
-    }
-    return list;
-}
 
 /// Run the default main context until every job freed itself.
 fn settle() !void {
@@ -335,87 +325,54 @@ fn settle() !void {
 }
 
 test "Owner.sever: repeated teardown without pending drops" {
-    var sink: TestSink = .{};
-    defer sink.deinit();
-    var owner: ?*Owner = try Owner.create(std.testing.allocator, @ptrCast(&sink), TestSink.onFile, .first);
-    Owner.sever(&owner);
-    try std.testing.expect(owner == null);
-    Owner.sever(&owner);
+    var rig: Rig = undefined;
+    try rig.init(.first);
+    defer rig.deinit();
+    Owner.sever(&rig.owner);
+    try std.testing.expect(rig.owner == null);
+    Owner.sever(&rig.owner);
 }
 
 test "start: opens files in drop order off the main loop, folders skipped" {
-    var dbuf: [64:0]u8 = undefined;
-    const dir = try makeTree(&dbuf);
-    defer removeTree(dir);
-    var sink: TestSink = .{};
-    defer sink.deinit();
-    var owner: ?*Owner = try Owner.create(std.testing.allocator, @ptrCast(&sink), TestSink.onFile, .all);
-    defer Owner.sever(&owner);
-    var list = try listOf(dir, &.{ "b.txt", "folder", "a.txt", "missing.txt" });
-    try std.testing.expect(startPaths(owner.?, &list));
+    var rig: Rig = undefined;
+    try rig.init(.all);
+    defer rig.deinit();
+    try rig.drop(&.{ "b.txt", "folder", "a.txt", "missing.txt" });
     // The drop handler returned without one type known: no stat ran on
     // the calling (main) thread.
-    try std.testing.expectEqual(@as(usize, 0), sink.got.items.len);
-    try settle();
-    try std.testing.expectEqual(@as(usize, 3), sink.got.items.len);
-    try std.testing.expectEqualStrings("b.txt", sink.got.items[0]);
-    try std.testing.expectEqualStrings("a.txt", sink.got.items[1]);
+    try std.testing.expectEqualStrings("", rig.got.items);
     // A path whose query fails opens anyway; its load reports why.
-    try std.testing.expectEqualStrings("missing.txt", sink.got.items[2]);
-    try std.testing.expect(!sink.bad_nth);
+    try rig.expectGot("0:b.txt 1:a.txt 2:missing.txt ");
 }
 
 test "start: a severed face gets nothing and every job frees itself" {
-    var dbuf: [64:0]u8 = undefined;
-    const dir = try makeTree(&dbuf);
-    defer removeTree(dir);
-    var sink: TestSink = .{};
-    defer sink.deinit();
-    var owner: ?*Owner = try Owner.create(std.testing.allocator, @ptrCast(&sink), TestSink.onFile, .all);
-    var list = try listOf(dir, &.{ "b.txt", "a.txt" });
-    try std.testing.expect(startPaths(owner.?, &list));
-    Owner.sever(&owner);
-    try std.testing.expect(owner == null);
-    Owner.sever(&owner);
-    try settle();
+    var rig: Rig = undefined;
+    try rig.init(.all);
     // GTK finalization can run after the last cancelled job freed the owner.
-    Owner.sever(&owner);
-    try std.testing.expectEqual(@as(usize, 0), sink.got.items.len);
+    defer rig.deinit();
+    try rig.drop(&.{ "b.txt", "a.txt" });
+    Owner.sever(&rig.owner);
+    try std.testing.expect(rig.owner == null);
+    try rig.expectGot("");
 }
 
 test "start: first mode opens one file and a newer drop supersedes" {
-    var dbuf: [64:0]u8 = undefined;
-    const dir = try makeTree(&dbuf);
-    defer removeTree(dir);
-    var sink: TestSink = .{};
-    defer sink.deinit();
-    var owner: ?*Owner = try Owner.create(std.testing.allocator, @ptrCast(&sink), TestSink.onFile, .first);
-    defer Owner.sever(&owner);
-    var older = try listOf(dir, &.{ "b.txt", "a.txt" });
-    try std.testing.expect(startPaths(owner.?, &older));
-    var newer = try listOf(dir, &.{ "folder", "a.txt", "b.txt" });
-    try std.testing.expect(startPaths(owner.?, &newer));
-    try settle();
-    try std.testing.expectEqual(@as(usize, 1), sink.got.items.len);
-    try std.testing.expectEqualStrings("a.txt", sink.got.items[0]);
+    var rig: Rig = undefined;
+    try rig.init(.first);
+    defer rig.deinit();
+    try rig.drop(&.{ "b.txt", "a.txt" });
+    try rig.drop(&.{ "folder", "a.txt", "b.txt" });
+    try rig.expectGot("0:a.txt ");
 }
 
 test "cancelPending: a batch replaced meanwhile wins over a pending drop" {
-    var dbuf: [64:0]u8 = undefined;
-    const dir = try makeTree(&dbuf);
-    defer removeTree(dir);
-    var sink: TestSink = .{};
-    defer sink.deinit();
-    var owner: ?*Owner = try Owner.create(std.testing.allocator, @ptrCast(&sink), TestSink.onFile, .first);
-    defer Owner.sever(&owner);
-    var list = try listOf(dir, &.{"a.txt"});
-    try std.testing.expect(startPaths(owner.?, &list));
-    try std.testing.expect(owner.?.cancelPending());
-    try settle();
-    try std.testing.expectEqual(@as(usize, 0), sink.got.items.len);
+    var rig: Rig = undefined;
+    try rig.init(.first);
+    defer rig.deinit();
+    try rig.drop(&.{"a.txt"});
+    try std.testing.expect(rig.owner.?.cancelPending());
+    try rig.expectGot("");
     // The owner still serves the next drop.
-    var next = try listOf(dir, &.{"b.txt"});
-    try std.testing.expect(startPaths(owner.?, &next));
-    try settle();
-    try std.testing.expectEqual(@as(usize, 1), sink.got.items.len);
+    try rig.drop(&.{"b.txt"});
+    try rig.expectGot("0:b.txt ");
 }

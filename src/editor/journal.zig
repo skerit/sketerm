@@ -1157,79 +1157,30 @@ test "journal: a symlink at the old fixed stage name cannot be written through" 
     try testing.expectEqualStrings("keep-me", got[0..7]);
 }
 
-test "journal: a record from a NEWER sketerm is left alone" {
+test "journal: a record of a NEWER sketerm is not offered and not deleted, debris is swept" {
     const alloc = testing.allocator;
     var scope = try ScopedDir.init(alloc, "future");
     defer scope.deinit();
-
     const dir = try dirPath(alloc);
     defer alloc.free(dir);
     try ensureDir(dir);
-    const rec_path = try std.fmt.allocPrint(alloc, "{s}/ffffffffffffffff-1.rec", .{dir});
-    defer alloc.free(rec_path);
-    try writeRecord(
-        rec_path,
-        &.{"{\"version\":999,\"spec\":\"/tmp/x\",\"revision\":2,\"saved_revision\":1}\nbody"},
-    );
+    for ([_]struct { record: []const u8, kept: bool }{
+        .{ .record = "{\"version\":999,\"spec\":\"/tmp/x\",\"revision\":2,\"saved_revision\":1}\nbody", .kept = true },
+        // The version is looked at first: this newer `cursor` cannot be read.
+        .{ .record = "{\"version\":999,\"spec\":\"/tmp/x\",\"cursor\":{\"line\":1,\"col\":2}}\nbody", .kept = true },
+        .{ .record = "not json at all\nbody", .kept = false },
+    }) |case| {
+        errdefer std.debug.print("record: {s}\n", .{case.record});
+        const rec_path = try std.fmt.allocPrint(alloc, "{s}/ffffffffffffffff-1.rec", .{dir});
+        defer alloc.free(rec_path);
+        try writeRecord(rec_path, &.{case.record});
 
-    const entries = try list(alloc);
-    defer freeEntries(alloc, entries);
-    try testing.expectEqual(@as(usize, 0), entries.len);
-
-    // Still on disk: an older binary must never destroy a newer one's
-    // unsaved work.
-    var z: [4096]u8 = undefined;
-    var st: c.struct_stat = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.stat(try pathz.pathZ(&z, rec_path), &st));
-}
-
-test "journal: a NEWER record whose header does not even parse is left alone" {
-    // The guard used to run AFTER the delete-on-parse-failure, so any
-    // future schema change that is not merely additive made an older
-    // binary destroy a newer one's unsaved work.
-    const alloc = testing.allocator;
-    var scope = try ScopedDir.init(alloc, "future2");
-    defer scope.deinit();
-
-    const dir = try dirPath(alloc);
-    defer alloc.free(dir);
-    try ensureDir(dir);
-    const rec_path = try std.fmt.allocPrint(alloc, "{s}/eeeeeeeeeeeeeeee-1.rec", .{dir});
-    defer alloc.free(rec_path);
-    // `cursor` became an object in this imaginary future version.
-    try writeRecord(
-        rec_path,
-        &.{"{\"version\":999,\"spec\":\"/tmp/x\",\"cursor\":{\"line\":1,\"col\":2}}\nbody"},
-    );
-
-    const entries = try list(alloc);
-    defer freeEntries(alloc, entries);
-    try testing.expectEqual(@as(usize, 0), entries.len);
-
-    var z: [4096]u8 = undefined;
-    var st: c.struct_stat = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.stat(try pathz.pathZ(&z, rec_path), &st));
-}
-
-test "journal: genuine debris is still swept" {
-    const alloc = testing.allocator;
-    var scope = try ScopedDir.init(alloc, "debris");
-    defer scope.deinit();
-
-    const dir = try dirPath(alloc);
-    defer alloc.free(dir);
-    try ensureDir(dir);
-    const rec_path = try std.fmt.allocPrint(alloc, "{s}/dddddddddddddddd-1.rec", .{dir});
-    defer alloc.free(rec_path);
-    try writeRecord(rec_path, &.{"not json at all\nbody"});
-
-    const entries = try list(alloc);
-    defer freeEntries(alloc, entries);
-    try testing.expectEqual(@as(usize, 0), entries.len);
-
-    var z: [4096]u8 = undefined;
-    var st: c.struct_stat = undefined;
-    try testing.expect(c.stat(try pathz.pathZ(&z, rec_path), &st) != 0);
+        const entries = try list(alloc);
+        defer freeEntries(alloc, entries);
+        try testing.expectEqual(@as(usize, 0), entries.len);
+        var z: [4096]u8 = undefined;
+        try testing.expectEqual(case.kept, c.access(try pathz.pathZ(&z, rec_path), c.F_OK) == 0);
+    }
 }
 
 test "journal: buffers over the size cap are refused" {

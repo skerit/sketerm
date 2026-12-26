@@ -1033,46 +1033,23 @@ test "regex: word boundaries" {
 }
 
 test "regex: groups and captures" {
-    const a = testing.allocator;
-    var prog = try compile(a, "(\\w+)@(\\w+)\\.com", .{});
-    defer prog.deinit();
-    var m = try Matcher.init(a, &prog);
-    defer m.deinit();
-    const bytes: []const u8 = "mail: jelle@example.com!";
-    const caps = (try m.search(sliceSource(&bytes), 0)).?;
-    try testing.expectEqual(@as(usize, 6), caps.start());
-    try testing.expectEqual(@as(usize, 23), caps.end());
-    const g1 = caps.group(1).?;
-    try testing.expectEqualStrings("jelle", bytes[g1.start..g1.end]);
-    const g2 = caps.group(2).?;
-    try testing.expectEqualStrings("example", bytes[g2.start..g2.end]);
-    try testing.expectEqual(@as(?usize, null), if (caps.group(3)) |_| @as(?usize, 0) else null);
-}
-
-test "regex: a group that repeats reports its LAST iteration" {
-    const a = testing.allocator;
-    var prog = try compile(a, "(?:(a)|(b))+", .{});
-    defer prog.deinit();
-    var m = try Matcher.init(a, &prog);
-    defer m.deinit();
-    const bytes: []const u8 = "abab";
-    const caps = (try m.search(sliceSource(&bytes), 0)).?;
-    try testing.expectEqual(@as(usize, 0), caps.start());
-    try testing.expectEqual(@as(usize, 4), caps.end());
-    const g2 = caps.group(2).?;
-    try testing.expectEqualStrings("b", bytes[g2.start..g2.end]);
-}
-
-test "regex: non-capturing groups do not consume a slot" {
-    const a = testing.allocator;
-    var prog = try compile(a, "(?:ab)+(c)", .{});
-    defer prog.deinit();
-    var m = try Matcher.init(a, &prog);
-    defer m.deinit();
-    const bytes: []const u8 = "ababc";
-    const caps = (try m.search(sliceSource(&bytes), 0)).?;
-    const g1 = caps.group(1).?;
-    try testing.expectEqualStrings("c", bytes[g1.start..g1.end]);
+    for ([_]struct { pattern: []const u8, hay: []const u8, groups: []const ?[]const u8 }{
+        .{ .pattern = "(\\w+)@(\\w+)\\.com", .hay = "mail: jelle@example.com!", .groups = &.{ "jelle@example.com", "jelle", "example", null } },
+        // A group that repeats has its LAST turn; one without a capture takes no number.
+        .{ .pattern = "(?:(a)|(b))+", .hay = "abab", .groups = &.{ "abab", "a", "b" } },
+        .{ .pattern = "(?:(\\w)-)+", .hay = "x-y-", .groups = &.{ "x-y-", "y" } },
+        .{ .pattern = "(?:ab)+(c)", .hay = "ababc", .groups = &.{ "ababc", "c", null } },
+    }) |case| {
+        var prog = try compile(testing.allocator, case.pattern, .{});
+        defer prog.deinit();
+        var m = try Matcher.init(testing.allocator, &prog);
+        defer m.deinit();
+        const caps = (try m.search(sliceSource(&case.hay), 0)).?;
+        for (case.groups, 0..) |want, n| {
+            const got = if (caps.group(n)) |g| case.hay[g.start..g.end] else null;
+            try testing.expectEqualDeep(want, got);
+        }
+    }
 }
 
 test "regex: case-insensitive folds ASCII only" {

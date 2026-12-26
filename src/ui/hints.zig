@@ -77,11 +77,7 @@ pub fn freeMatches(allocator: std.mem.Allocator, matches: []Match) void {
 /// Scan the visible rows of `screen` for hintable items, in reading
 /// order. Caller owns the returned slice AND each match's `text`
 /// (use `freeMatches`). Labels are already assigned.
-pub fn collectVisible(allocator: std.mem.Allocator, screen: *const Screen) ![]Match {
-    return collectVisibleWith(allocator, screen, &.{}, ALPHABET);
-}
-
-/// `collectVisible` with user-defined rules and a label alphabet.
+///
 /// Rules are tried first on every row, so one can claim text a
 /// built-in scanner would otherwise have taken.
 pub fn collectVisibleWith(
@@ -113,7 +109,7 @@ pub fn collectVisibleWith(
         if (out.items.len >= MAX_MATCHES) break;
     }
 
-    assignLabels2(out.items, alphabet);
+    assignLabels(out.items, alphabet);
     return try out.toOwnedSlice(allocator);
 }
 
@@ -372,11 +368,7 @@ fn extractCells(allocator: std.mem.Allocator, cells: []const Cell) ![]u8 {
 /// Assign labels in reading order. ≤26 matches get single-char
 /// labels; more get uniform two-char labels (uniform length keeps the
 /// set prefix-free).
-pub fn assignLabels(matches: []Match) void {
-    assignLabels2(matches, ALPHABET);
-}
-
-pub fn assignLabels2(matches: []Match, alphabet_in: []const u8) void {
+pub fn assignLabels(matches: []Match, alphabet_in: []const u8) void {
     const alphabet = validAlphabet(alphabet_in) orelse ALPHABET;
     if (matches.len <= alphabet.len) {
         for (matches, 0..) |*m, i| {
@@ -504,66 +496,42 @@ fn isWordChar(cp: u32) bool {
 
 const StylePool = @import("../grid/style_pool.zig").Pool;
 
-fn feedStr(s: *Screen, text: []const u8) void {
+const Want = struct { kind: Kind, text: []const u8, label: []const u8 = "", action: Action = .open, command: []const u8 = "" };
+
+/// The hints on a screen that shows `text`, in reading order.
+fn expectHints(text: []const u8, rules: []const Rule, want: []const Want) !void {
+    const t = std.testing;
+    var pool = try StylePool.init(t.allocator);
+    defer pool.deinit();
+    var s = try Screen.init(t.allocator, &pool, 80, 6);
+    defer s.deinit();
     for (text) |b| s.apply(.{ .print_byte = b });
+
+    const matches = try collectVisibleWith(t.allocator, s, rules, ALPHABET);
+    defer {
+        freeMatches(t.allocator, matches);
+        t.allocator.free(matches);
+    }
+    try t.expectEqual(want.len, matches.len);
+    for (want, matches) |w, m| {
+        try t.expectEqual(w.kind, m.kind);
+        try t.expectEqualStrings(w.text, m.text);
+        try t.expectEqual(w.action, m.action);
+        try t.expectEqualStrings(w.command, m.command);
+        if (w.label.len > 0) try t.expectEqualStrings(w.label, m.label[0..m.label_len]);
+    }
 }
 
-test "collectVisible finds URL, path, and hash with labels" {
-    var pool = try StylePool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 80, 6);
-    defer s.deinit();
-    feedStr(s, "see https://example.com/x and /etc/passwd plus deadbeef123");
-
-    const matches = try collectVisible(std.testing.allocator, s);
-    defer {
-        freeMatches(std.testing.allocator, matches);
-        std.testing.allocator.free(matches);
-    }
-    try std.testing.expectEqual(@as(usize, 3), matches.len);
-    try std.testing.expectEqual(Kind.url, matches[0].kind);
-    try std.testing.expectEqualStrings("https://example.com/x", matches[0].text);
-    try std.testing.expectEqual(Kind.path, matches[1].kind);
-    try std.testing.expectEqualStrings("/etc/passwd", matches[1].text);
-    try std.testing.expectEqual(Kind.hash, matches[2].kind);
-    try std.testing.expectEqualStrings("deadbeef123", matches[2].text);
-    // Labels: single char, home-row order.
-    try std.testing.expectEqual(@as(u8, 'a'), matches[0].label[0]);
-    try std.testing.expectEqual(@as(u8, 's'), matches[1].label[0]);
-    try std.testing.expectEqual(@as(u8, 'd'), matches[2].label[0]);
-}
-
-test "path with line suffix and relative path detected; identifiers not hashed" {
-    var pool = try StylePool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 80, 4);
-    defer s.deinit();
-    feedStr(s, "src/ui/pane.zig:123 abcdef12345ghi");
-
-    const matches = try collectVisible(std.testing.allocator, s);
-    defer {
-        freeMatches(std.testing.allocator, matches);
-        std.testing.allocator.free(matches);
-    }
-    try std.testing.expectEqual(@as(usize, 1), matches.len);
-    try std.testing.expectEqual(Kind.path, matches[0].kind);
-    try std.testing.expectEqualStrings("src/ui/pane.zig:123", matches[0].text);
-}
-
-test "URL is not double-reported as path" {
-    var pool = try StylePool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 80, 4);
-    defer s.deinit();
-    feedStr(s, "https://host/a/b.html");
-
-    const matches = try collectVisible(std.testing.allocator, s);
-    defer {
-        freeMatches(std.testing.allocator, matches);
-        std.testing.allocator.free(matches);
-    }
-    try std.testing.expectEqual(@as(usize, 1), matches.len);
-    try std.testing.expectEqual(Kind.url, matches[0].kind);
+test "the visible addresses, paths and hashes get hints, labelled from the home row" {
+    try expectHints("see https://example.com/x and /etc/passwd plus deadbeef123", &.{}, &.{
+        .{ .kind = .url, .text = "https://example.com/x", .label = "a" },
+        .{ .kind = .path, .text = "/etc/passwd", .label = "s" },
+        .{ .kind = .hash, .text = "deadbeef123", .label = "d", .action = .copy },
+    });
+    // A word that only begins like a hash is none.
+    try expectHints("src/ui/pane.zig:123 abcdef12345ghi", &.{}, &.{.{ .kind = .path, .text = "src/ui/pane.zig:123" }});
+    // The path in an address is no hint of its own.
+    try expectHints("https://host/a/b.html", &.{}, &.{.{ .kind = .url, .text = "https://host/a/b.html" }});
 }
 
 test "parseFileLine splits path / line / col" {
@@ -607,103 +575,38 @@ test "buildEditorCommand: bare editor, +line, template" {
     try std.testing.expectEqualStrings("hx /a/b:1", c4);
 }
 
-fn collectRules(s: *Screen, rules: []const Rule) ![]Match {
-    return collectVisibleWith(std.testing.allocator, s, rules, ALPHABET);
-}
-
-test "a custom rule matches, carries its action, and wins over the built-ins" {
-    var pool = try StylePool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 80, 4);
-    defer s.deinit();
-    feedStr(s, "fix PROJ-1234 in /etc/hosts");
-
-    const rules = [_]Rule{.{ .pattern = "[A-Z]+-[0-9]+", .action = .command, .command = "open {match}" }};
-    const matches = try collectRules(s, &rules);
-    defer {
-        freeMatches(std.testing.allocator, matches);
-        std.testing.allocator.free(matches);
-    }
-    try std.testing.expectEqual(@as(usize, 2), matches.len);
-    try std.testing.expectEqual(Kind.custom, matches[0].kind);
-    try std.testing.expectEqualStrings("PROJ-1234", matches[0].text);
-    try std.testing.expectEqual(Action.command, matches[0].action);
-    try std.testing.expectEqualStrings("open {match}", matches[0].command);
-    // The built-in path scanner still runs for what the rule left.
-    try std.testing.expectEqual(Kind.path, matches[1].kind);
-    try std.testing.expectEqualStrings("/etc/hosts", matches[1].text);
-}
-
-test "a rule claims text a built-in scanner would have taken" {
-    var pool = try StylePool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 80, 4);
-    defer s.deinit();
-    feedStr(s, "see /etc/hosts now");
-
-    const rules = [_]Rule{.{ .pattern = "/etc/[a-z]+", .action = .paste }};
-    const matches = try collectRules(s, &rules);
-    defer {
-        freeMatches(std.testing.allocator, matches);
-        std.testing.allocator.free(matches);
-    }
-    // One match, not two: the path scanner sees the columns taken.
-    try std.testing.expectEqual(@as(usize, 1), matches.len);
-    try std.testing.expectEqual(Kind.custom, matches[0].kind);
-    try std.testing.expectEqual(Action.paste, matches[0].action);
-}
-
-test "a rule matches repeatedly on one row without looping forever" {
-    var pool = try StylePool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 80, 4);
-    defer s.deinit();
-    feedStr(s, "10.0.0.1 10.0.0.2 10.0.0.3");
-
-    // A pattern that can also match empty would spin on a naive
-    // advance; the scanner steps past a zero-length match.
-    const rules = [_]Rule{.{ .pattern = "[0-9.]*", .action = .copy }};
-    const matches = try collectRules(s, &rules);
-    defer {
-        freeMatches(std.testing.allocator, matches);
-        std.testing.allocator.free(matches);
-    }
-    try std.testing.expectEqual(@as(usize, 3), matches.len);
-    try std.testing.expectEqualStrings("10.0.0.1", matches[0].text);
-    try std.testing.expectEqualStrings("10.0.0.3", matches[2].text);
-}
-
-test "an uncompilable pattern disables only its own rule" {
-    var pool = try StylePool.init(std.testing.allocator);
-    defer pool.deinit();
-    var s = try Screen.init(std.testing.allocator, &pool, 80, 4);
-    defer s.deinit();
-    feedStr(s, "abc 42");
-
-    const rules = [_]Rule{
+test "a custom rule carries its action and wins over the built-ins" {
+    try expectHints("fix PROJ-1234 in /etc/hosts", &.{.{ .pattern = "[A-Z]+-[0-9]+", .action = .command, .command = "open {match}" }}, &.{
+        .{ .kind = .custom, .text = "PROJ-1234", .action = .command, .command = "open {match}" },
+        .{ .kind = .path, .text = "/etc/hosts" },
+    });
+    // The path scanner does not find it a second time.
+    try expectHints("see /etc/hosts now", &.{.{ .pattern = "/etc/[a-z]+", .action = .paste }}, &.{
+        .{ .kind = .custom, .text = "/etc/hosts", .action = .paste },
+    });
+    // A pattern that can match nothing is stepped over, not tried for ever.
+    try expectHints("10.0.0.1 10.0.0.2 10.0.0.3", &.{.{ .pattern = "[0-9.]*", .action = .copy }}, &.{
+        .{ .kind = .custom, .text = "10.0.0.1", .action = .copy },
+        .{ .kind = .custom, .text = "10.0.0.2", .action = .copy },
+        .{ .kind = .custom, .text = "10.0.0.3", .action = .copy },
+    });
+    // One that cannot be compiled takes only its own rule away.
+    try expectHints("abc 42", &.{
         .{ .pattern = "[unterminated", .action = .copy },
         .{ .pattern = "[0-9]+", .action = .select },
-    };
-    const matches = try collectRules(s, &rules);
-    defer {
-        freeMatches(std.testing.allocator, matches);
-        std.testing.allocator.free(matches);
-    }
-    try std.testing.expectEqual(@as(usize, 1), matches.len);
-    try std.testing.expectEqualStrings("42", matches[0].text);
-    try std.testing.expectEqual(Action.select, matches[0].action);
+    }, &.{.{ .kind = .custom, .text = "42", .action = .select }});
 }
 
 test "custom label alphabet is used, and a broken one falls back" {
     var ms: [3]Match = undefined;
     for (&ms) |*m| m.* = .{ .row = 0, .col_start = 0, .col_end = 1, .kind = .hash, .text = &.{} };
 
-    assignLabels2(&ms, "xyz");
+    assignLabels(&ms, "xyz");
     try std.testing.expectEqual(@as(u8, 'x'), ms[0].label[0]);
     try std.testing.expectEqual(@as(u8, 'z'), ms[2].label[0]);
 
     // A repeated character would give two matches the same label.
-    assignLabels2(&ms, "xxz");
+    assignLabels(&ms, "xxz");
     try std.testing.expectEqual(@as(u8, 'a'), ms[0].label[0]);
     // As would one character, or whitespace in the set.
     try std.testing.expectEqual(@as(?[]const u8, null), validAlphabet("a"));
@@ -714,7 +617,7 @@ test "custom label alphabet is used, and a broken one falls back" {
 test "two-char labels are uniform when >26 matches" {
     var ms: [30]Match = undefined;
     for (&ms) |*m| m.* = .{ .row = 0, .col_start = 0, .col_end = 1, .kind = .hash, .text = &.{} };
-    assignLabels(&ms);
+    assignLabels(&ms, ALPHABET);
     for (ms) |m| try std.testing.expectEqual(@as(u8, 2), m.label_len);
     try std.testing.expectEqual(@as(u8, 'a'), ms[0].label[0]);
     try std.testing.expectEqual(@as(u8, 'a'), ms[0].label[1]);

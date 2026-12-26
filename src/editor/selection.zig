@@ -170,63 +170,35 @@ fn setOf(sels: []const Selection) !SelectionSet {
     return set;
 }
 
-test "selection normalize sorts and merges overlaps" {
-    var set = try setOf(&.{
-        .{ .anchor = 10, .head = 20 },
-        .{ .anchor = 0, .head = 5 },
-        .{ .anchor = 15, .head = 25 }, // overlaps [10,20)
-    });
-    defer set.deinit(testing.allocator);
-    set.primary_index = 2;
-    set.normalize();
-    try testing.expectEqual(@as(usize, 2), set.count());
-    try testing.expectEqual(@as(usize, 0), set.sels.items[0].start());
-    try testing.expectEqual(@as(usize, 5), set.sels.items[0].end());
-    try testing.expectEqual(@as(usize, 10), set.sels.items[1].start());
-    try testing.expectEqual(@as(usize, 25), set.sels.items[1].end());
-    // Primary followed its merged range.
-    try testing.expectEqual(@as(usize, 1), set.primary_index);
+fn span(anchor: usize, head: usize) Selection {
+    return .{ .anchor = anchor, .head = head };
 }
 
-test "selection adjacent ranges stay separate, coincident carets merge" {
-    var set = try setOf(&.{
-        .{ .anchor = 0, .head = 5 },
-        .{ .anchor = 5, .head = 9 },
-    });
+fn expectMapped(edit: tr.Edit, mode: tr.MapMode, before: []const Selection, after: []const Selection) !void {
+    var set = try setOf(before);
     defer set.deinit(testing.allocator);
-    set.normalize();
-    try testing.expectEqual(@as(usize, 2), set.count());
-
-    var carets = try setOf(&.{ Selection.caret(3), Selection.caret(3), Selection.caret(7) });
-    defer carets.deinit(testing.allocator);
-    carets.normalize();
-    try testing.expectEqual(@as(usize, 2), carets.count());
+    set.mapThrough(&.{edit}, mode);
+    try testing.expectEqualSlices(Selection, after, set.sels.items);
 }
 
-test "selection caret inside a range merges into it" {
-    var set = try setOf(&.{
-        .{ .anchor = 2, .head = 8 },
-        Selection.caret(5),
-    });
-    defer set.deinit(testing.allocator);
-    set.normalize();
-    try testing.expectEqual(@as(usize, 1), set.count());
-    try testing.expectEqual(@as(usize, 2), set.sels.items[0].start());
-    try testing.expectEqual(@as(usize, 8), set.sels.items[0].end());
-}
-
-test "selection reversed direction preserved through merge" {
-    var set = try setOf(&.{
-        .{ .anchor = 20, .head = 10 }, // reversed
-        .{ .anchor = 15, .head = 25 },
-    });
-    defer set.deinit(testing.allocator);
-    set.normalize();
-    try testing.expectEqual(@as(usize, 1), set.count());
-    const s = set.sels.items[0];
-    try testing.expect(s.anchor > s.head);
-    try testing.expectEqual(@as(usize, 10), s.start());
-    try testing.expectEqual(@as(usize, 25), s.end());
+test "selection normalize sorts and merges, and the primary follows its range" {
+    // The last one is the primary.
+    for ([_]struct { before: []const Selection, after: []const Selection, primary: usize }{
+        .{ .before = &.{ span(10, 20), span(0, 5), span(15, 25) }, .after = &.{ span(0, 5), span(10, 25) }, .primary = 1 },
+        // Ranges that only touch stay two; carets on one place are one.
+        .{ .before = &.{ span(0, 5), span(5, 9) }, .after = &.{ span(0, 5), span(5, 9) }, .primary = 1 },
+        .{ .before = &.{ span(3, 3), span(3, 3), span(7, 7) }, .after = &.{ span(3, 3), span(7, 7) }, .primary = 1 },
+        .{ .before = &.{ span(2, 8), span(5, 5) }, .after = &.{span(2, 8)}, .primary = 0 },
+        // The first one's direction is kept.
+        .{ .before = &.{ span(20, 10), span(15, 25) }, .after = &.{span(25, 10)}, .primary = 0 },
+    }) |case| {
+        var set = try setOf(case.before);
+        defer set.deinit(testing.allocator);
+        set.primary_index = case.before.len - 1;
+        set.normalize();
+        try testing.expectEqualSlices(Selection, case.after, set.sels.items);
+        try testing.expectEqual(case.primary, set.primary_index);
+    }
 }
 
 test "selection add and remove manage primary" {
@@ -245,58 +217,16 @@ test "selection add and remove manage primary" {
     try testing.expectEqual(@as(usize, 5), set.primary().head);
 }
 
-test "selection mapping across an insert before, at, and after" {
-    // Insert "XX" at offset 5.
-    const edits = [_]tr.Edit{.{ .offset = 5, .deleted_len = 0, .inserted = "XX" }};
-
-    var set = try setOf(&.{
-        .{ .anchor = 0, .head = 3 }, // before: unchanged
-        Selection.caret(5), // at the insert point
-        .{ .anchor = 7, .head = 9 }, // after: +2
-    });
-    defer set.deinit(testing.allocator);
-    set.mapThrough(&edits, .other);
-    try testing.expectEqual(@as(usize, 0), set.sels.items[0].anchor);
-    try testing.expectEqual(@as(usize, 3), set.sels.items[0].head);
-    try testing.expectEqual(@as(usize, 5), set.sels.items[1].head);
-    try testing.expectEqual(@as(usize, 9), set.sels.items[2].anchor);
-    try testing.expectEqual(@as(usize, 11), set.sels.items[2].head);
-
-    var set2 = try setOf(&.{Selection.caret(5)});
-    defer set2.deinit(testing.allocator);
-    set2.mapThrough(&edits, .editor);
-    try testing.expectEqual(@as(usize, 7), set2.sels.items[0].head);
-}
-
-test "selection mapping across a delete straddling ranges" {
-    // Delete [4, 10).
-    const edits = [_]tr.Edit{.{ .offset = 4, .deleted_len = 6, .inserted = "" }};
-    var set = try setOf(&.{
-        .{ .anchor = 2, .head = 6 }, // head inside deletion -> clamps to 4
-        .{ .anchor = 8, .head = 14 }, // anchor inside -> 4, head 14 -> 8
-        Selection.caret(20), // -6
-    });
-    defer set.deinit(testing.allocator);
-    set.mapThrough(&edits, .other);
-    try testing.expectEqual(@as(usize, 2), set.sels.items[0].anchor);
-    try testing.expectEqual(@as(usize, 4), set.sels.items[0].head);
-    try testing.expectEqual(@as(usize, 4), set.sels.items[1].anchor);
-    try testing.expectEqual(@as(usize, 8), set.sels.items[1].head);
-    try testing.expectEqual(@as(usize, 14), set.sels.items[2].head);
-}
-
-test "selection collapsed by a covering delete merges away" {
-    // Delete [0, 10) collapses both selections to caret 0.
-    const edits = [_]tr.Edit{.{ .offset = 0, .deleted_len = 10, .inserted = "" }};
-    var set = try setOf(&.{
-        .{ .anchor = 1, .head = 4 },
-        .{ .anchor = 6, .head = 9 },
-    });
-    defer set.deinit(testing.allocator);
-    set.mapThrough(&edits, .other);
-    try testing.expectEqual(@as(usize, 1), set.count());
-    try testing.expect(set.sels.items[0].isCaret());
-    try testing.expectEqual(@as(usize, 0), set.sels.items[0].head);
+test "selection mapping through an edit" {
+    const insert: tr.Edit = .{ .offset = 5, .deleted_len = 0, .inserted = "XX" };
+    try expectMapped(insert, .other, &.{ span(0, 3), span(5, 5), span(7, 9) }, &.{ span(0, 3), span(5, 5), span(9, 11) });
+    // The caret that typed goes along with what it typed.
+    try expectMapped(insert, .editor, &.{span(5, 5)}, &.{span(7, 7)});
+    // What lay in a deleted [4, 10) is at its start.
+    const delete: tr.Edit = .{ .offset = 4, .deleted_len = 6, .inserted = "" };
+    try expectMapped(delete, .other, &.{ span(2, 6), span(8, 14), span(20, 20) }, &.{ span(2, 4), span(4, 8), span(14, 14) });
+    const all: tr.Edit = .{ .offset = 0, .deleted_len = 10, .inserted = "" };
+    try expectMapped(all, .other, &.{ span(1, 4), span(6, 9) }, &.{span(0, 0)});
 }
 
 test "selection mapping through a multi-edit transaction" {
