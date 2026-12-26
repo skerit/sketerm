@@ -457,9 +457,15 @@ H.264/AAC) while the distro build enables them.
   - **`set_value`'s commit carries `want`, the typed text.** The keys
     are queued trusted input and the commit is a renderer IPC, so the
     commit script can run before the keys land; `commitValue` waits
-    (bounded, 1.5s) until the value contains `want`. Without it stage
-    3c failed about once in a hundred runs with a connected control
-    reading "".
+    (bounded, 1.5s) until the value contains `want`.
+  - **A click is answered when it was SENT, not when the page has it.**
+    The script of the next action overtakes it, so the press took the
+    focus from the field `set_value` had just focused and the text went
+    to the clicked link: `ok, value=""` about once in twenty fast pairs.
+    `locate` with `click` counts a press as due and `afterPress` holds
+    `setvalue` and `act` until the page saw its release (at most 1.5s).
+    When the text is not in the field, the result says where the focus
+    is (`focusElsewhere`).
 - **Repeated siblings are ROWS, without any role on the page.**
   A grid built from divs (FRITZ!OS: 688 divs, zero `<tr>`, no role)
   reached the walk as transparent containers and the reader as

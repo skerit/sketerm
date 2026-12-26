@@ -559,7 +559,7 @@ pub fn semAct(self: *Host, req: proto.SemAction) !void {
         .click, .hover => {
             const kind: Pending.Kind = if (req.action == @intFromEnum(proto.SemAct.click)) .click else .hover;
             const rid = try self.pushPending(v, .{ .req = nextReq(v), .kind = kind, .sid = req.id, .motion_conn = motion_conn });
-            const cmd = std.fmt.bufPrint(&buf, "{{\"op\":\"locate\",\"req\":{d},\"eid\":{d}}}", .{ rid, eid }) catch return;
+            const cmd = std.fmt.bufPrint(&buf, "{{\"op\":\"locate\",\"req\":{d},\"eid\":{d},\"click\":{d}}}", .{ rid, eid, @intFromBool(kind == .click) }) catch return;
             self.sendScript(v, cmd);
         },
         .focus, .scroll_into_view => {
@@ -1258,7 +1258,7 @@ pub fn semActAfterGuard(self: *Host, v: *View, p: Pending) void {
         .click, .hover => {
             const kind: Pending.Kind = if (p.mode == @intFromEnum(proto.SemAct.click)) .click else .hover;
             const rid = self.pushPending(v, .{ .req = nextReq(v), .kind = kind, .sid = p.sid, .guarded = true, .motion_conn = p.motion_conn }) catch return;
-            const cmd = std.fmt.bufPrint(&buf, "{{\"op\":\"locate\",\"req\":{d},\"eid\":{d}}}", .{ rid, eid }) catch return;
+            const cmd = std.fmt.bufPrint(&buf, "{{\"op\":\"locate\",\"req\":{d},\"eid\":{d},\"click\":{d}}}", .{ rid, eid, @intFromBool(kind == .click) }) catch return;
             self.sendScript(v, cmd);
         },
         .focus, .scroll_into_view => {

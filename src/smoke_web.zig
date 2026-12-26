@@ -10637,6 +10637,27 @@ const IN_BASE = [_]struct { only: [:0]const u8, stage: *const fn (*Client) void 
 };
 
 /// BASE is one helper through one long session.
+/// Fill the field of `csp_eval_page`, with `clicked` right behind a click on its
+/// link, and hold what the result says against `want`.
+fn cspFill(cl: *Client, clicked: bool, want: []const u8, comptime wrong: []const u8) void {
+    cl.resetSem();
+    cl.snapshot(@intFromEnum(proto.SnapMode.full), 1);
+    if (!cl.waitSem("link \"CSP Link\"", 20_000)) fail("stage 3c CSP: no snapshot of the fixture");
+    const link = cl.idOfLine("link \"CSP Link\"") orelse fail("stage 3c CSP: no id for the link");
+    const field = cl.idOfLine("textbox \"vfield\"") orelse fail("stage 3c CSP: no id for the input");
+    var seq = cl.act_seq;
+    if (clicked) {
+        cl.send(proto.SemAction{ .view = view_id, .id = link, .action = @intFromEnum(proto.SemAct.click), .arg = "" });
+        seq += 1;
+    }
+    cl.send(proto.SemAction{ .view = view_id, .id = field, .action = @intFromEnum(proto.SemAct.set_value), .arg = "abcdef" });
+    if (!cl.waitSeq(&cl.act_seq, seq, 20_000)) fail("stage 3c CSP: no set_value result");
+    const msg = cl.act_msg[0..cl.act_msg_len];
+    if (cl.act_ok == 1 and std.mem.indexOf(u8, msg, want) != null) return;
+    std.debug.print("smoke-web: set_value said \"{s}\"\n", .{msg});
+    fail(wrong);
+}
+
 const SUITE = rigparts.Suite{
     .rig = "smoke-web",
     .env = "SKETERM_SMOKE_WEB",
@@ -10811,22 +10832,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             }
         }
 
-        const field_id = cl.idOfLine("textbox \"vfield\"") orelse fail("stage 3c CSP: no id for the input");
-        {
-            const seq = cl.act_seq;
-            cl.send(proto.SemAction{
-                .view = view_id,
-                .id = field_id,
-                .action = @intFromEnum(proto.SemAct.set_value),
-                .arg = "abcdef",
-            });
-            if (!cl.waitSeq(&cl.act_seq, seq, 20_000)) fail("stage 3c CSP: no set_value result");
-            const msg = cl.act_msg[0..cl.act_msg_len];
-            if (cl.act_ok != 1 or std.mem.indexOf(u8, msg, "replaced while typing") == null) {
-                std.debug.print("smoke-web: set_value said \"{s}\"\n", .{msg});
-                fail("stage 3c CSP: a recreated input did not report the replacement with its landed value");
-            }
-        }
+        cspFill(&cl, false, "(the control was replaced while typing", "stage 3c CSP: a recreated input did not report the replacement with its landed value");
+
+        // The press of a click may land after the script of the action that
+        // follows it, and must not take the focus from the field then. Sent
+        // together, the click's place is asked for and the field focused
+        // before any press goes out.
+        cl.navigate(url);
+        cspFill(&cl, true, "(the control was replaced while typing", "stage 3c CSP: a click took the focus from the field that was filled after it");
+
+        cl.navigate(url);
+        _ = cl.evalWait("document.getElementById('f').addEventListener('focus',function(){document.querySelector('a').focus()})", false, 20_000);
+        cspFill(&cl, false, "value=\"\" (the focus is on link \"CSP Link\" now", "stage 3c CSP: a field that lost the focus did not say where it went");
         http.shutdown();
     }
     pass("stage 3c CSP spliced eval, act echoes, landed value");

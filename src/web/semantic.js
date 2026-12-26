@@ -785,10 +785,43 @@
     } catch (e) {}
   }
 
-  function rectReply(req, el) {
+  // A click is queued input and answered when it was sent, so the script of
+  // the action after it can run first; the press then takes the focus from
+  // the field that action went to. `pressesDue` counts the clicks the helper
+  // was told a place for and the page has not seen.
+  var pressesDue = 0;
+  var watchesPresses = false;
+
+  function expectPress() {
+    pressesDue++;
+    if (watchesPresses) return;
+    watchesPresses = true;
+    window.addEventListener(
+      "mouseup",
+      function (e) {
+        if (e.isTrusted && pressesDue > 0) pressesDue--;
+      },
+      true
+    );
+  }
+
+  // Bounded: a press can end where this window does not see it (a frame).
+  function afterPress(then) {
+    var until = Date.now() + 1500;
+    function look() {
+      if (pressesDue === 0) return then();
+      if (Date.now() < until) return setTimeout(look, 10);
+      pressesDue = 0;
+      then();
+    }
+    look();
+  }
+
+  function rectReply(req, el, click) {
     if (!el) return send({ op: "rect", req: req, ok: 0 });
     reveal(el);
     var r = el.getBoundingClientRect();
+    if (click && r.width > 0 && r.height > 0) expectPress();
     send({
       op: "rect",
       req: req,
@@ -1456,10 +1489,19 @@
     send({ op: "setvalue", req: req, ok: 1, typeable: 0, msg: "" });
   }
 
+  // Where the typed text may have gone when it is not in `el`; "" while
+  // `el` has the focus.
+  function focusElsewhere(el) {
+    var at = el.getRootNode().activeElement;
+    if (at === el || (at && (el.contains(at) || (at.isContentEditable && at.contains(el))))) return "";
+    if (!at || at === document.body) return "nothing holds the focus now, so what was typed may be lost";
+    var role = roleOf(at) || at.tagName.toLowerCase();
+    return "the focus is on " + role + ' "' + String(nameOf(at, role) || "").slice(0, 60) + '" now, so what was typed may have gone there';
+  }
+
   // The helper queues the keystrokes as trusted input and sends this
   // command right after; the two race, and this script can run BEFORE
-  // the keys land (a connected control reading "" and no note, seen
-  // once in a hundred smoke runs). `want` is what was typed: the read
+  // the keys land. `want` is what was typed: the read
   // waits, bounded, until it shows up in the value, then reports. Each
   // character is a whole key press (down/char/up, plus Shift), so the
   // budget grows with the text and every change to the value restarts
@@ -1495,6 +1537,7 @@
         deadline = Math.min(hard, Date.now() + quiet);
       }
       if (want && value.indexOf(want) < 0 && Date.now() < deadline) return setTimeout(attempt, 40);
+      if (!note && want && value.indexOf(want) < 0) note = focusElsewhere(el);
       try {
         read.dispatchEvent(new Event("change", { bubbles: true }));
       } catch (e) {}
@@ -3835,13 +3878,17 @@
         current(m.req, m.walk);
         break;
       case "locate":
-        rectReply(m.req, elFor(m.eid));
+        rectReply(m.req, elFor(m.eid), !!m.click);
         break;
       case "act":
-        act(m.req, m.eid, m.action);
+        afterPress(function () {
+          act(m.req, m.eid, m.action);
+        });
         break;
       case "setvalue":
-        setValue(m.req, m.eid, m.arg || "");
+        afterPress(function () {
+          setValue(m.req, m.eid, m.arg || "");
+        });
         break;
       case "commit":
         commitValue(m.req, m.eid, m.want || "");
