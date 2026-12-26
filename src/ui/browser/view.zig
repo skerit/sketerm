@@ -1263,6 +1263,8 @@ pub const BrowserView = struct {
     /// matters is that focus is INSIDE it, since the controller sits on
     /// the root and runs in the bubble phase.
     pub fn focusListing(self: *BrowserView) void {
+        // A restored pane gets its face before it is in a window.
+        if (c.gtk_widget_get_root(self.root_box) == null) return;
         if (self.currentTab()) |tab| {
             // The rows are HIDDEN whenever the empty/failed message
             // shows, and a hidden widget cannot take focus -- so the
