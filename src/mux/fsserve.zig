@@ -71,6 +71,10 @@ pub const Entry = struct {
     /// request order; "" means absent. Only present when requested,
     /// so an ordinary listing still costs one lgetxattr per entry.
     attrs: []const []const u8 = &.{},
+    /// Only in a `stat` reply, for an entry with an access list: its permissions
+    /// without that. `mode` names the most that anybody in the list may as the
+    /// rights of the group, so a copy without the list takes these.
+    mode_alone: ?u32 = null,
 };
 
 /// One extended attribute of a single file (attr_list replies).
@@ -381,17 +385,37 @@ pub fn hasAccessList(path: [*:0]const u8) bool {
     return false;
 }
 
+/// See `Entry.mode_alone`.
+pub fn modeAlone(path: [*:0]const u8, mode: u32) ?u32 {
+    if (!platform.is_linux or mode & 0o070 == 0) return null;
+    var list: [64 * 1024]u8 = undefined;
+    const n = platform.lgetxattr(path, access_lists[0], &list);
+    // A version, then for each entry a tag, its rights and an id.
+    var at: usize = 4;
+    while (n > 0 and at + 8 <= @as(usize, @intCast(n))) : (at += 8) {
+        const owning_group = 4;
+        if (std.mem.readInt(u16, list[at..][0..2], .little) != owning_group) continue;
+        const rights = std.mem.readInt(u16, list[at + 2 ..][0..2], .little) & 7;
+        return mode & ~@as(u32, 0o070) | (mode & @as(u32, rights) << 3);
+    }
+    return null;
+}
+
+pub fn dropAccessLists(path: [*:0]const u8) void {
+    for (access_lists) |name| platform.lremovexattr(path, name);
+}
+
 /// Give `to` the access lists of `from`; false when its disk does not take them.
-/// `exact` also drops one that `to` got from the folder it was made in. Setting
-/// one sets the mode as well: `chmod` comes after it.
-pub fn copyAccessLists(from: [*:0]const u8, to: [*:0]const u8, exact: bool) bool {
+/// One that `to` got from the folder it was made in goes. Setting one sets the
+/// mode as well: `chmod` comes after it, with `modeAlone` if this was refused.
+pub fn copyAccessLists(from: [*:0]const u8, to: [*:0]const u8) bool {
     var kept = true;
     for (access_lists) |name| {
         var value: [64 * 1024]u8 = undefined;
         const n = platform.lgetxattr(from, name, &value);
         if (n > 0) {
             if (!platform.lsetxattr(to, name, value[0..@intCast(n)])) kept = false;
-        } else if (exact) platform.lremovexattr(to, name);
+        } else platform.lremovexattr(to, name);
     }
     return kept;
 }

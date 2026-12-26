@@ -126,6 +126,9 @@ pub const FsOpReq = struct {
     /// find: raise the match cap (0 = default 2000; hard 200k).
     max_matches: u64 = 0,
     mode: u32 = 0,
+    /// chmod: these and no more, so an access list that the entry got from the
+    /// folder it was made in goes.
+    exact: bool = false,
     /// mkdir: the permissions, the client's umask taken off (`fs_create_mode`).
     create_mode: ?u32 = null,
     /// truncate: the program opened the file before it became read-only (`fs_create_mode`).
@@ -643,6 +646,7 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
         var lst: c.struct_stat = undefined;
         if (c.lstat(p, &lst) == 0 and (lst.st_mode & c.S_IFMT) == c.S_IFLNK)
             return fsReplyErr(cl, r.req, "a symbolic link has no permissions of its own");
+        if (r.exact) fsserve.dropAccessLists(p);
         const rc = c.chmod(p, @intCast(r.mode & 0o7777));
         if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
@@ -1289,8 +1293,10 @@ pub fn fsStat(self: *Daemon, cl: *Client, r: FsOpReq) void {
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .entry = e });
         return;
     }
-    const e = fsserve.statEntry(arena_state.allocator(), dir, base) orelse
+    var e = fsserve.statEntry(arena_state.allocator(), dir, base) orelse
         return fsReplyErr(cl, r.req, fsserve.errnoName(@as(c_int, -1)));
+    var z: [4096]u8 = undefined;
+    if (!std.mem.eql(u8, e.kind, "link")) e.mode_alone = fsserve.modeAlone(pathZ(&z, r.path) catch return fsReplyErr(cl, r.req, "path too long"), e.mode);
     cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .entry = e });
 }
 

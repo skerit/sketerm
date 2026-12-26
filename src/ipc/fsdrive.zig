@@ -857,6 +857,7 @@ pub const Fs = struct {
             /// cross_copy move + dial cap (see CrossOpts).
             delete_src: bool = false,
             dial_tries: u32 = 0,
+            exact: bool = false,
             attrs: []const u8 = "",
             raw_names: bool = false,
             image_codecs: []const u8 = "",
@@ -1122,6 +1123,12 @@ pub const Fs = struct {
 
     pub fn chmod(self: *Fs, path: []const u8, mode: u32) Error!void {
         try self.simpleOp("chmod", .{ .path = path, .mode = mode });
+    }
+
+    /// `chmod` for what this client made: also takes away what the folder it was
+    /// made in gave to others by an access list. An older daemon leaves that.
+    pub fn chmodExact(self: *Fs, path: []const u8, mode: u32) Error!void {
+        try self.simpleOp("chmod", .{ .path = path, .mode = mode, .exact = true });
     }
 
     pub fn chown(self: *Fs, path: []const u8, uid: ?u32, gid: ?u32) Error!void {

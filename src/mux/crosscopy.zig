@@ -577,8 +577,7 @@ const CrossCopy = struct {
             return false;
         }
         // Not on the partial: a read-only one could not be resumed.
-        self.carryAccess(src_path, dst_path);
-        if (sent) |e| self.dst.chmod(dst_path, e.mode) catch {};
+        if (sent) |e| if (!self.giveRights(src_path, dst_path, e.mode, e.mode_alone)) self.loseAccess(src_path);
         // Rebind the proven digest to what a later verify pass will stat
         // under the final name, so it does not reread the whole file.
         _ = arena_meta.reset(.retain_capacity);
@@ -860,26 +859,28 @@ const CrossCopy = struct {
     /// source's permissions and attributes; one that was there keeps its own,
     /// and its tags are joined with those of the source.
     /// Null when it failed, else whether it was made.
-    fn folderDst(self: *CrossCopy, src_path: []const u8, path: []const u8, mode: u32) ?bool {
+    fn folderDst(self: *CrossCopy, src_path: []const u8, path: []const u8, source: fsdrive.Entry) ?bool {
         if (!self.mkdirDst(path)) return null;
         // At once, since a later attempt no longer knows whose folder it is.
-        if (self.made) {
-            self.carryAccess(src_path, path);
-            self.dst.chmod(path, mode | 0o700) catch {};
-        }
+        if (self.made and !self.giveRights(src_path, path, source.mode | 0o700, if (source.mode_alone) |alone| alone | 0o700 else null)) self.loseAccess(src_path);
         const made = self.made;
         return if (self.carryAttrs(src_path, path, !made)) made else null;
     }
 
-    /// Between two disks of this computer a move takes the access lists along;
-    /// `carryAttrs` names those that would go to another one.
-    fn carryAccess(self: *CrossCopy, src_path: []const u8, dst_path: []const u8) void {
-        if (!self.move or !self.here()) return;
-        var from: [4096]u8 = undefined;
-        var to: [4096]u8 = undefined;
-        const sp = pathz.pathZ(&from, src_path) catch return;
-        const dp = pathz.pathZ(&to, dst_path) catch return;
-        if (!fsserve.copyAccessLists(sp, dp, true)) self.loseAccess(src_path);
+    /// Give what this made the rights of its source. Between two disks of this
+    /// computer a move takes the access lists along, and false says that one was
+    /// lost; `carryAttrs` names those that would go to another computer.
+    fn giveRights(self: *CrossCopy, src_path: []const u8, dst_path: []const u8, mode: u32, alone: ?u32) bool {
+        var buf: [2][4096]u8 = undefined;
+        const kept = !self.move or !self.here() or blk: {
+            const from = pathz.pathZ(&buf[0], src_path) catch break :blk false;
+            const to = pathz.pathZ(&buf[1], dst_path) catch break :blk false;
+            if (!fsserve.copyAccessLists(from, to)) break :blk false;
+            self.dst.chmod(dst_path, mode) catch {};
+            return true;
+        };
+        self.dst.chmodExact(dst_path, alone orelse mode) catch {};
+        return kept;
     }
 
     fn loseAccess(self: *CrossCopy, src_path: []const u8) void {
@@ -1038,6 +1039,7 @@ const CrossCopy = struct {
         kind: ManifestKind,
         size: u64,
         mode: u32,
+        mode_alone: ?u32 = null,
         mtime_ns: i64,
         ctime_ns: i64,
         dev: u64,
@@ -1263,7 +1265,7 @@ const CrossCopy = struct {
                 self.fail("create destination {s}: {s}", .{ tailOf(dst_root), if (err == fsdrive.Error.FsOpFailed) self.dst.lastErr() else @errorName(err) });
                 return false;
             };
-        } else root_ours = self.folderDst(src_root, dst_root, root.mode) orelse return false;
+        } else root_ours = self.folderDst(src_root, dst_root, root) orelse return false;
         if (!root_ours and own.contains(self.found)) return self.nothingMoved("the source", dst_root, true);
         // Files that lost a name to their own copy, with the time of that. All
         // names of one file change then, and nothing else about it.
@@ -1285,6 +1287,7 @@ const CrossCopy = struct {
             var stat_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer stat_arena.deinit();
             const current = self.statRequired(.src, stat_arena.allocator(), sp) orelse return false;
+            item.mode_alone = current.mode_alone;
             if (unlinked.get(.{ item.dev, item.ino })) |ctime| item.ctime_ns = ctime;
             if (!item.matches(current)) {
                 self.fail("source changed while copying: {s}", .{tailOf(sp)});
@@ -1299,7 +1302,7 @@ const CrossCopy = struct {
                 }
             };
             switch (item.kind) {
-                .dir => if (!(self.folderDst(sp, dp, item.mode) orelse return false)) {
+                .dir => if (!(self.folderDst(sp, dp, current) orelse return false)) {
                     if (own.contains(self.found)) return self.nothingMoved("a part of the source", item.rel, true);
                     ours.unset(at);
                 },
@@ -1344,13 +1347,15 @@ const CrossCopy = struct {
             i -= 1;
             const item = &manifest.items.items[i];
             if (item.kind != .dir or !(private or ours.isSet(i))) continue;
+            var sbuf: [4096]u8 = undefined;
             var dbuf: [4096]u8 = undefined;
+            const sp = treePath(&sbuf, src_root, item.rel) orelse continue;
             const dp = treePath(&dbuf, dst_root, item.rel) orelse continue;
-            self.dst.chmod(dp, item.mode) catch {};
+            _ = self.giveRights(sp, dp, item.mode, item.mode_alone);
             self.dst.utimens(dp, item.atime_ms, item.mtime_ms) catch {};
         }
         if (!private and !root_ours) return true;
-        self.dst.chmod(dst_root, root.mode) catch {};
+        _ = self.giveRights(src_root, dst_root, root.mode, root.mode_alone);
         self.dst.utimens(dst_root, root.atime_ms, root.mtime_ms) catch {};
         return true;
     }

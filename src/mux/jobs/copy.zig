@@ -236,9 +236,12 @@ fn copyAttrs(from: [*:0]const u8, to: [*:0]const u8, progress: *Progress) void {
     }
 }
 
-fn copyAccessLists(from: [*:0]const u8, to: [*:0]const u8, progress: *Progress) void {
-    if (!fsserve.copyAccessLists(from, to, false))
-        progress.lose("the access list of {s} was not kept", .{std.fs.path.basename(std.mem.span(from))});
+/// Returns the permissions that go with what `to` got.
+fn copyAccessLists(from: [*:0]const u8, to: [*:0]const u8, mode: c.mode_t, progress: *Progress) c.mode_t {
+    const plain = mode & 0o7777;
+    if (fsserve.copyAccessLists(from, to)) return plain;
+    progress.lose("the access list of {s} was not kept", .{std.fs.path.basename(std.mem.span(from))});
+    return @intCast(fsserve.modeAlone(from, @intCast(plain)) orelse return plain);
 }
 
 /// Give a folder that this job made the rights, attributes and times of its
@@ -249,9 +252,9 @@ fn finishFolder(src: []const u8, dst: []const u8, st: *const c.struct_stat, prog
     const sp = pathz.pathZ(&from, src) catch return;
     const dp = pathz.pathZ(&to, dst) catch return;
     copyAttrs(sp, dp, progress);
-    copyAccessLists(sp, dp, progress);
+    const mode = copyAccessLists(sp, dp, st.st_mode, progress);
     _ = c.utimensat(c.AT_FDCWD, dp, &timesOf(st), c.AT_SYMLINK_NOFOLLOW);
-    _ = c.chmod(dp, st.st_mode & 0o7777);
+    _ = c.chmod(dp, mode);
 }
 
 /// Install an exclusively created sibling after checking its identity and size.
@@ -378,8 +381,7 @@ fn copyOneFile(journal: Journal, src: []const u8, dst: []const u8, src_st: c.str
     var read: c.struct_stat = undefined;
     if (c.fstat(sfd, &read) == 0 and fsserve.mtimeNs(&read) == fsserve.mtimeNs(&source))
         _ = c.futimens(dfd, &timesOf(&source));
-    copyAccessLists(sp, part, progress);
-    if (c.fchmod(dfd, src_st.st_mode & 0o7777) != 0) return .{ .errno = "set copy mode" };
+    if (c.fchmod(dfd, copyAccessLists(sp, part, src_st.st_mode, progress)) != 0) return .{ .errno = "set copy mode" };
     const result = installStage(part, dst, no_replace, if (mark) &pst else null);
     installed = result == .ok;
     return result;

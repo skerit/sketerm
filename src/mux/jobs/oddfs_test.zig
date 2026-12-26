@@ -421,6 +421,38 @@ test "a folder moved into another one leaves the rights there and takes hard lin
     );
 }
 
+test "a copy gives nobody more rights than its source did" {
+    try expect(other_box ++
+        \\command -v setfacl >/dev/null || { echo skip; exit; }
+        \\mkdir -p to plain mine/in; mount -t ramfs none plain; setfacl -d -m u:0:rwx to 2>/dev/null || { echo skip; exit; }
+        \\echo k > mine/key; echo 4 > mine/four; chmod 750 mine mine/in; chmod 640 mine/key; chmod 600 mine/four
+        \\setfacl -m u:0:rw,g::- mine/four; cp -a mine mine2; far='"src_host":"ssh:box"'
+        \\job copy mine to/a; job copy mine/key to/key; job cross_copy mine to/b "$far"; job copy mine plain/a
+        \\job cross_copy mine plain/b "$far"; job cross_copy mine2 plain/c '"delete_src":true'
+        \\cd to; stat -c '%a %n' key *; getfacl -cp key a a/* b b/* | grep :root; cd ..
+        \\for at in to/a to/b plain/a plain/b plain/c; do echo $(cd $at && stat -c '%a %n' *); done
+        \\
+    ,
+        \\done
+        \\done
+        \\done
+        \\done, but the access list of four was not kept
+        \\done
+        \\done, but the access list of four was not kept
+        \\640 key
+        \\750 a
+        \\750 b
+        \\640 key
+        \\user:root:rw-
+        \\660 four 750 in 640 key
+        \\600 four 750 in 640 key
+        \\600 four 750 in 640 key
+        \\600 four 750 in 640 key
+        \\600 four 750 in 640 key
+        \\
+    );
+}
+
 test "what a copy cannot take along is named, and two names never become one file" {
     try expect(
         \\mkdir -p tree/sub flat disk; mount -t tmpfs none disk
