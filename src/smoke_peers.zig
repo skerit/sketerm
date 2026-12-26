@@ -18,6 +18,7 @@ const std = @import("std");
 const c = @import("c.zig").c;
 const mcpproc = @import("smoke/mcpproc.zig");
 const muxrig = @import("smoke/muxrig.zig");
+const patience = @import("smoke/patience.zig");
 const daemon_peers = @import("mux/daemon_peers.zig");
 const peeraddr = @import("ipc/peeraddr.zig");
 const peermail = @import("mux/peermail.zig");
@@ -434,6 +435,22 @@ fn awaitAssistant(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []const
         const s = listedSession(conn, arena, name, what);
         if (s.assistant) |it| if (std.mem.eql(u8, it.state, state)) return s;
         if (nowMs() > deadline) fail(what);
+        _ = c.usleep(50_000);
+    }
+}
+
+/// Poll the list until `title` is the title of `name` and the subject of its assistant, which learns it later than it
+/// is listed; its entry.
+fn awaitTitled(conn: *muxclient.Conn, arena: std.mem.Allocator, name: []const u8, title: []const u8, comptime what: []const u8) mux_cli.SessionInfo {
+    const deadline = nowMs() + patience.wait(10_000);
+    while (true) {
+        const s = listedSession(conn, arena, name, what);
+        const subject = if (s.assistant) |it| it.subject else "";
+        if (std.mem.eql(u8, s.user_title, title) and std.mem.eql(u8, subject, title)) return s;
+        if (nowMs() > deadline) {
+            std.debug.print("smoke peers stage: the title is '{s}' and the subject '{s}', wanted '{s}'\n", .{ s.user_title, subject, title });
+            fail(what);
+        }
         _ = c.usleep(50_000);
     }
 }
@@ -1171,10 +1188,10 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8, exe: [*:0]const 
         if (work.get("subagents").?.integer != 2 or work.get("shells").?.integer != 2 or work.get("monitors").?.integer != 1) fail("45. the counts read off the screen are wrong");
         contains(listText(&obs, arena, "45. text"), "  2 subagents, 2 shells, 1 monitor", "45. the text row names the work");
         // 46. The session list names it too, by the process tree it runs in.
-        const s = awaitAssistant(&conn, arena, "claude-work", "unknown", "46. the assistant in its session");
+        _ = awaitAssistant(&conn, arena, "claude-work", "unknown", "46. the assistant in its session");
+        const s = awaitTitled(&conn, arena, "claude-work", "TCG @ box", "46. the title is not the session's and its assistant's subject");
         const it = s.assistant.?;
         if (!std.mem.eql(u8, it.app, agentpush.CLAUDE_CODE_CLIENT)) fail("46. the app is not the one that registered");
-        if (!std.mem.eql(u8, s.user_title, "TCG @ box") or !std.mem.eql(u8, it.subject, "TCG @ box")) fail("46. the title is not the session's and its assistant's subject");
         if (!std.mem.eql(u8, it.alias, "tcg-box") or it.context_pct != null) fail("46. the alias, or a context nobody reported");
         // 46a. What its conversation is resumed by, as its hooks and status
         //      line report it: the newest one, also when the hook of a
