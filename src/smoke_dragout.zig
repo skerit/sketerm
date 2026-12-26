@@ -23,7 +23,9 @@
 //! zone, a staged copy with the original name and content for the
 //! external one); a remote directory, recursively; a re-drag reusing the
 //! finished copy; and an unreadable remote file failing the drop instead
-//! of hanging it. Clipboard stages: a local copy (CRLF URI list, GNOME
+//! of hanging it. A terminal pane is a receiver as well: what is dropped
+//! there arrives at its bash or fish as the bytes of the name.
+//! Clipboard stages: a local copy (CRLF URI list, GNOME
 //! copied-files, path text); a remote copy fetched only when its URI
 //! list is read; sketerm's own paste of it transferring host to host
 //! without staging anything; a remote cut announced as a copy whose
@@ -76,20 +78,23 @@ fn fetches() !u64 {
     return (try probe()).fetches;
 }
 
-/// Row geometry for the entry named `name` in pane 1's current tab.
+/// The pane whose file view is dragged from.
+var files_pane: u32 = 1;
+
+/// Row geometry for the entry named `name` in that pane's current tab.
 fn findRow(name: []const u8) !struct { x: f64, y: f64 } {
     const Listing = struct { listing: struct { rows: []const struct { path: []const u8, y: f64, label_x: f64 } = &.{} } = .{} };
     var wait = rig.within(15_000);
     while (wait.more()) {
-        const l = rig.ask(Listing, .{ .cmd = "browser-rows", .pane = 1 }) orelse continue;
+        const l = rig.ask(Listing, .{ .cmd = "browser-rows", .pane = files_pane }) orelse continue;
         for (l.listing.rows) |r| if (std.mem.eql(u8, std.fs.path.basename(r.path), name)) return .{ .x = r.label_x + 20, .y = r.y };
     }
     return rig.fail("no row named '{s}' in the listing", .{name});
 }
 
-/// Point pane 1's file view at `spec` and let it list.
+/// Point its file view at `spec` and let it list.
 fn browse(comptime prefix: []const u8, folder: []const u8) !void {
-    try rig.tell(.{ .cmd = "browser-here", .pane = 1, .data = try std.fmt.allocPrint(rig.arena, prefix ++ "{s}", .{folder}) });
+    try rig.tell(.{ .cmd = "browser-here", .pane = files_pane, .data = try std.fmt.allocPrint(rig.arena, prefix ++ "{s}", .{folder}) });
     rig.settle();
 }
 
@@ -434,14 +439,14 @@ fn editorTabs() ![]const u8 {
 }
 
 /// Drag the probe's source strip, offering `paths` as a foreign file manager
-/// does (a GdkFileList and nothing else), onto the middle of the main window.
-fn dropForeign(paths: []const []const u8) !void {
+/// does (a GdkFileList and nothing else), onto the main window, `fx` of its width from the left.
+fn dropForeign(paths: []const []const u8, fx: f64) !void {
     try rig.tell(.{ .cmd = "dnd-probe", .data = try std.mem.concat(rig.arena, u8, &.{ "source:", try std.mem.join(rig.arena, "\n", paths) }) });
     const from = rig.app.winById(probe_win) orelse return rig.fail("the probe window is gone", .{});
     const to = rig.app.winById(rig.win) orelse return rig.fail("the main window is gone", .{});
     const w: f64 = @floatFromInt(to.w);
     const h: f64 = @floatFromInt(to.h);
-    try rig.app.dragDndBetween(probe_win, @as(f64, @floatFromInt(from.w)) * 0.5, @as(f64, @floatFromInt(from.h)) - 25, rig.win, w * 0.5, h * 0.6, 1);
+    try rig.app.dragDndBetween(probe_win, @as(f64, @floatFromInt(from.w)) * 0.5, @as(f64, @floatFromInt(from.h)) - 25, rig.win, w * fx, h * 0.6, 1);
 }
 
 /// A file list from another application dropped on an editor opens its
@@ -457,7 +462,7 @@ fn onEditor() !void {
     var got: []const u8 = "";
     for ([_][]const u8{ "", " (again: nothing opened)" }) |again| {
         rig.say("dragging a foreign file list onto the editor (pane {d}){s}", .{ editor, again });
-        try dropForeign(&paths);
+        try dropForeign(&paths, 0.5);
         var wait = rig.within(5_000);
         while (wait.more()) {
             got = try editorTabs();
@@ -483,7 +488,7 @@ fn hung(host: c.pid_t) !void {
     rig.say("stopping the " ++ HOST ++ " daemon (pid {d}) and dropping a file on its mount", .{host});
     if (c.kill(host, c.SIGSTOP) != 0) return rig.fail("SIGSTOP of the remote daemon", .{});
     defer _ = c.kill(host, c.SIGCONT);
-    try dropForeign(&.{try std.mem.concat(rig.arena, u8, &.{ mount, late })});
+    try dropForeign(&.{try std.mem.concat(rig.arena, u8, &.{ mount, late })}, 0.5);
     var worst: i64 = 0;
     const t0 = clock.nowMs();
     while (clock.nowMs() - t0 < 4_000) {
@@ -501,6 +506,57 @@ fn hung(host: c.pid_t) !void {
     while (wait.more()) if (std.mem.indexOf(u8, try editorTabs(), "hung.txt") != null)
         return rig.say("PASS a drop whose type query hangs leaves the GUI responsive, and opens once it answers", .{});
     return rig.fail("the file never opened after the host came back", .{});
+}
+
+/// A name each shell reads something else into, and one that needs no quotes.
+const ODD = "it's \\\\two $HOME! 5%\\";
+const PLAIN = "plain.txt";
+
+/// Files dropped on a local shell are typed as its own words, from another application's list and from a file view
+/// beside it, and nothing is copied into its folder.
+fn onTerminal(program: []const u8, args: []const u8) !void {
+    const shell = std.fs.path.basename(program);
+    const from = try rig.folder("tdrop");
+    const plain = try rig.file("tdrop/" ++ PLAIN, "p\n");
+    const odd = try rig.file("tdrop/" ++ ODD, "o\n");
+    const here = try rig.folder(try std.mem.concat(rig.arena, u8, &.{ "in-", shell }));
+    const got = try std.mem.concatWithSentinel(rig.arena, u8, &.{ here, "/got" }, 0);
+
+    const made = rig.ask(struct { created: struct { pane: u32 = 0 } = .{} }, .{ .cmd = "new-tab", .cwd = here }) orelse return rig.fail("new-tab: {s}", .{rig.answer});
+    const term = made.created.pane;
+    try rig.tell(.{ .cmd = "send-text", .pane = term, .data = try std.mem.concat(rig.arena, u8, &.{ "exec ", program, args, "\n" }) });
+    try rig.tell(.{ .cmd = "split", .pane = term });
+    var wait = rig.within(10_000);
+    files_pane = find: while (wait.more()) {
+        for (try rig.tabs()) |tab| if (tab.selected) for (tab.panes) |p| if (p.id > term) break :find p.id;
+    } else return rig.fail("the split never came", .{});
+    try browse("", from);
+
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "another application", try std.mem.concat(rig.arena, u8, &.{ plain, "\n", odd, "\n" }) },
+        .{ "the file view", try std.mem.concat(rig.arena, u8, &.{ odd, "\n" }) },
+    }, 0..) |case, i| {
+        // The window hears a moment later which program runs in the pane, so the first look may be too early.
+        var bytes: []const u8 = "";
+        wait = rig.within(30_000);
+        while (wait.more()) {
+            _ = c.unlink(got);
+            try rig.tell(.{ .cmd = "send-text", .pane = term, .data = "\x15printf '%s\\n' >got " });
+            rig.pump(300);
+            if (i == 0) try dropForeign(&.{ plain, odd }, 0.25) else try dragRow(ODD, rig.win, 0.25, 0.6);
+            rig.pump(1_000);
+            if (c.access(try std.mem.concatWithSentinel(rig.arena, u8, &.{ here, "/" ++ PLAIN }, 0), c.F_OK) == 0)
+                return rig.fail("a file dropped on a local {s} was copied into its folder", .{shell});
+            try rig.tell(.{ .cmd = "send-text", .pane = term, .data = "\n" });
+            rig.pump(700);
+            bytes = rig.read(got) orelse "";
+            if (std.mem.eql(u8, bytes, case[1])) break;
+        } else return rig.fail("dropped from {s} on {s}: \"{s}\"", .{ case[0], shell, bytes });
+        rig.say("PASS dropped from {s} on {s}: every byte of the names, and no copy", .{ case[0], shell });
+    }
+    for ([_]u32{ files_pane, term }) |pane| try rig.tell(.{ .cmd = "close-pane", .pane = pane });
+    files_pane = 1;
+    _ = try rig.tabsReach(1);
 }
 
 fn run() !void {
@@ -535,6 +591,9 @@ fn run() !void {
     try drags();
     rig.stage = "copies";
     try copies();
+    rig.stage = "terminal drop";
+    for ([_][2][:0]const u8{ .{ "/usr/bin/bash", " --norc" }, .{ "/usr/bin/fish", " --no-config" } }) |shell|
+        if (c.access(shell[0], c.X_OK) == 0) try onTerminal(shell[0], shell[1]) else rig.say("SKIP the drop on {s} (not installed)", .{shell[0]});
     rig.stage = "web drop";
     if (web != null) try webPage() else rig.say("SKIP the web page drop stage (zig-out/bin/sketerm-webengine is not built: zig build web)", .{});
     rig.stage = "editor drop";

@@ -2446,10 +2446,10 @@ fn onFileDrop(_: *c.GtkDropTarget, value: [*c]const c.GValue, _: f64, _: f64, us
         const files = c.gdk_file_list_get_files(flist);
         defer c.g_slist_free(files);
 
-        // On a REMOTE pane, a dropped file is uploaded to the session's
-        // working directory instead of pasted as a path. (Local panes
-        // keep the paste-the-path behaviour — the file is already here.)
-        if (self.terminal.remote != null) {
+        // Another computer's session has no such path: the file is uploaded
+        // to its working directory. A local one is a `remote` as well.
+        const remote = self.terminal.remote;
+        if (remote != null and @import("../filebrowser/paths.zig").browserHost(remote.?.host) != null) {
             var paths: std.ArrayList([]const u8) = .empty;
             defer {
                 for (paths.items) |p| self.allocator.free(p);
