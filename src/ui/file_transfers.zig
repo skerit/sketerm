@@ -3341,7 +3341,7 @@ pub const Service = struct {
     fn fingerprint(path: []const u8) ?struct { size: u64, mtime_ns: i64 } {
         var z: [4096]u8 = undefined;
         var st: c.struct_stat = undefined;
-        if (c.stat(pathz.pathZ(&z, path) catch return null, &st) != 0) return null;
+        if (c.stat((rawname.bytesZ(&z, path) orelse return null).ptr, &st) != 0) return null;
         const ts = if (@hasField(c.struct_stat, "st_mtim")) st.st_mtim else st.st_mtimespec;
         return .{ .size = @intCast(st.st_size), .mtime_ns = @as(i64, ts.tv_sec) * 1_000_000_000 + @as(i64, @intCast(ts.tv_nsec)) };
     }
@@ -3380,8 +3380,8 @@ pub const Service = struct {
         _ = self;
         if (w.monitor != null) return;
         const parent = std.fs.path.dirname(w.cache_path) orelse return;
-        var z: [4096:0]u8 = undefined;
-        const pz = std.fmt.bufPrintSentinel(&z, "{s}", .{parent}, 0) catch return;
+        var z: [4096]u8 = undefined;
+        const pz = rawname.bytesZ(&z, parent) orelse return;
         const file = c.g_file_new_for_path(pz.ptr);
         defer c.g_object_unref(file);
         w.monitor = c.g_file_monitor_directory(file, c.G_FILE_MONITOR_NONE, null, null);
@@ -4014,6 +4014,20 @@ test "an edit goes back to its computer, one saved meanwhile too, and stops at a
     try events.until("the fifth edit to arrive after all", &Wait.fifth);
     var st: c.struct_stat = undefined;
     try t.expect(c.lstat(there.ptr, &st) == 0 and st.st_mode & c.S_IFMT == c.S_IFLNK and rig.holds("far/src/real", "fifth edit"));
+}
+
+test "a local copy whose name is not UTF-8 is found by the name a window shows" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("xfer-rawname") orelse return error.SkipZigTest;
+    defer td.remove();
+    var buf: [256:0]u8 = undefined;
+    const raw = try std.fmt.bufPrintSentinel(&buf, "{s}/caf\xe9.txt", .{td.path()}, 0);
+    const f = c.fopen(raw.ptr, "w") orelse return error.SkipZigTest;
+    _ = c.fwrite("five!", 1, 5, f);
+    _ = c.fclose(f);
+    const shown = try rawname.toText(t.allocator, raw);
+    defer t.allocator.free(shown);
+    try t.expectEqual(@as(?u64, 5), if (Service.fingerprint(shown)) |fp| fp.size else null);
 }
 
 test "a sync-back replaces only the version it was edited from, until the user says otherwise" {

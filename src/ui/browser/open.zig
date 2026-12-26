@@ -425,8 +425,8 @@ pub fn registerEditWatch(self: *BrowserView, host: []const u8, remote_path: []co
             return;
         },
     };
-    var z: [4600:0]u8 = undefined;
-    const pz = std.fmt.bufPrintSentinel(&z, "{s}", .{cache_path}, 0) catch {
+    var z: [4600]u8 = undefined;
+    const pz = rawname.bytesZ(&z, cache_path) orelse {
         wt.destroy(self.allocator);
         return;
     };
