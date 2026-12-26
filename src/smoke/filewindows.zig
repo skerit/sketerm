@@ -219,13 +219,25 @@ pub fn folders(rig: *Rig) error{Failed}!void {
     // As icons, where the keyboard has a tile and no row.
     rig.app.pressKey(three.win, "ctrl+1") catch return rig.fail("no key reached the third window", .{});
     try select(rig, three, "SECOND.txt");
+    // Out of the address and back it is there again.
+    for ([_][]const u8{ "ctrl+l", "Escape" }) |key| rig.app.pressKey(three.win, key) catch return rig.fail("no key reached the third window", .{});
+    try cursorGoes(rig, three, "Right", "THIRD.txt");
+    // And so it is after a rename, which makes the tile anew.
+    for ([_][]const u8{ "F2", "ctrl+a" }) |key| {
+        rig.app.pressKey(three.win, key) catch return rig.fail("no key reached the third window", .{});
+        rig.pump(500);
+    }
+    rig.app.typeText(three.win, "TULIP.txt") catch return rig.fail("no name could be typed", .{});
+    rig.app.pressKey(three.win, "Return") catch return rig.fail("no key reached the third window", .{});
+    if (three.row("TULIP.txt", 15_000) == null or !three.selectedIs("TULIP.txt", 5_000)) return rig.fail("THIRD.txt did not get its new name", .{});
+    try cursorGoes(rig, three, "Left", "SECOND.txt");
     const dials = dialled(rig);
     tab = three.control(.folder_tab, 10_000) orelse return rig.fail("the folder of the other computer has no tab", .{});
     rig.app.dragDndBetween(three.win, tab.x, tab.y, two.win, drop.x, drop.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
     try manager.shows(two, "INNER", 2, 3);
     if (two.row("SECOND.txt", 15_000) == null) return rig.fail("the folder that moved has no icons", .{});
     if (!two.selectedIs("SECOND.txt", 5_000)) return rig.fail("the icons that moved lost their selection", .{});
-    try cursorGoes(rig, two, "Right", "THIRD.txt");
+    try cursorGoes(rig, two, "Right", "TULIP.txt");
     writeFile(rig.text("{s}/HARBOR/INNER/LATER.txt", .{top}), "text\n", 0o600) catch return rig.fail("a file could not be written", .{});
     if (two.row("LATER.txt", 15_000) == null) return rig.fail("the folder that moved does not see a new file", .{});
     if (dials == 0 or dialled(rig) != dials) return rig.fail("the other computer was dialled {d} times before the move, {d} times after it", .{ dials, dialled(rig) });

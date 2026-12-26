@@ -541,7 +541,7 @@ pub fn showEntryFace(self: *BrowserView) void {
 /// @return false when the entry face was not showing.
 pub fn showCrumbFace(self: *BrowserView) bool {
     if (!foldLocationFace(self)) return false;
-    if (self.currentTab()) |tab| _ = c.gtk_widget_grab_focus(@ptrCast(@alignCast(tab.colview)));
+    self.focusListing();
     return true;
 }
 

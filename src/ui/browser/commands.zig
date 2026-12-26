@@ -464,7 +464,7 @@ fn split(self: *BrowserView, orient: c_uint) void {
     const win = self.ownerWindow() orelse return;
     // The window splits its FOCUSED pane, and a click in a menu or on
     // a toolbar button focuses nothing by itself.
-    self.focusOwnPane();
+    self.focusListing();
     win.newBrowserSplit(orient) catch |err| logActionError("new_browser_split", err);
 }
 

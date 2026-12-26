@@ -2470,7 +2470,7 @@ pub fn verifyInlineRenameTeardown(self: *BrowserView, tab: ?*BTab, scope: []cons
 
 fn disposeInlineRename(ctx: *InlineRename, refocus: bool) void {
     const self = ctx.view;
-    const tab = ctx.tab;
+    const left = ctx.left;
     if (ctx.idle_source != 0) {
         const source = ctx.idle_source;
         ctx.idle_source = 0;
@@ -2526,9 +2526,10 @@ fn disposeInlineRename(ctx: *InlineRename, refocus: bool) void {
     self.allocator.destroy(ctx);
 
     // Focus back into the listing so the browser's chords keep
-    // working after the edit (the cell root itself is not focusable).
-    if (refocus and !self.widgets_dead and tabAlive(self, tab))
-        _ = c.gtk_widget_grab_focus(@ptrCast(@alignCast(tab.colview)));
+    // working after the edit (the cell root itself is not focusable),
+    // unless it went elsewhere, which is what ended the edit.
+    if (!refocus or self.widgets_dead) return;
+    if (left) self.refocusListingIfLost() else self.focusListing();
 }
 
 /// Fetch the .trashinfo for a trashed entry, then restore it to

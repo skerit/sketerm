@@ -1163,8 +1163,9 @@ pub const BrowserView = struct {
             // focus, not focus that moved: hiding the scroller (the
             // empty/failed placeholder states) leaves the clicked row
             // as the window's focus widget while no key can ever reach
-            // it -- every chord went dead there.
-            if (c.gtk_widget_is_visible(focused) != 0) return;
+            // it -- every chord went dead there. A tile that was replaced
+            // has it until GTK's next layout, and looks visible.
+            if (c.gtk_widget_is_visible(focused) != 0 and c.gtk_widget_get_root(focused) == root) return;
         }
         self.focusListing();
     }
@@ -1278,8 +1279,9 @@ pub const BrowserView = struct {
         self.focusListing();
     }
 
-    /// Put GTK focus on the current tab's rows, so the browser's chords
-    /// (Ctrl+L, Ctrl+Shift+B, type-ahead) reach its key controller.
+    /// Put GTK focus on the current tab's rows or tiles, so the browser's
+    /// chords (Ctrl+L, Ctrl+Shift+B, type-ahead) reach its key controller,
+    /// and the window's split and close act on this pane.
     /// Falls back to the first focusable widget in the face -- what
     /// matters is that focus is INSIDE it, since the controller sits on
     /// the root and runs in the bubble phase.
@@ -1717,16 +1719,6 @@ pub const BrowserView = struct {
         self.refreshTab(tab);
     }
 
-    /// Point the window's focus at THIS pane, so pane-scoped window
-    /// actions (split, close) act on the pane whose control was
-    /// clicked rather than wherever focus happened to sit.
-    pub fn focusOwnPane(self: *BrowserView) void {
-        if (self.currentTab()) |tab| {
-            if (c.gtk_widget_grab_focus(@ptrCast(@alignCast(tab.colview))) != 0) return;
-        }
-        _ = c.gtk_widget_grab_focus(self.root_box);
-    }
-
     fn buildUi(self: *BrowserView) void {
         const vbox = facehost.newRootBox();
 
@@ -2110,7 +2102,7 @@ pub const BrowserView = struct {
         const ictx = pane.input_ctx orelse return 0;
         // closeFocusedPane closes the WINDOW's focused pane, so focus
         // is pointed here first.
-        self.focusOwnPane();
+        self.focusListing();
         _ = input.runAction(ictx, .close_pane);
         return 0;
     }
