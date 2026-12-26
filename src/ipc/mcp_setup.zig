@@ -741,9 +741,9 @@ test "setup writes through a settings symlink keeping its mode, registers once, 
     try t.expectEqual(@as(usize, 1), fake_calls);
     var st: c.struct_stat = undefined;
     try t.expectEqual(@as(c_int, 0), c.lstat((try a.dupeSentinel(u8, settings, 0)).ptr, &st));
-    try t.expectEqual(@as(c_uint, c.S_IFLNK), st.st_mode & c.S_IFMT);
+    try t.expectEqual(@as(c_uint, c.S_IFLNK), @as(c_uint, st.st_mode) & c.S_IFMT);
     try t.expectEqual(@as(c_int, 0), c.stat((try a.dupeSentinel(u8, real, 0)).ptr, &st));
-    try t.expectEqual(@as(c_uint, 0o600), st.st_mode & 0o777);
+    try t.expectEqual(@as(c_uint, 0o600), @as(c_uint, st.st_mode) & 0o777);
     const doc = try parse(a, try fileText(a, real));
     try t.expectEqualStrings("sketerm mcp statusline --user-command 'ccline'", doc.get("statusLine").?.object.get("command").?.string);
     var buf: [4096]u8 = undefined;

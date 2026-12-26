@@ -219,7 +219,7 @@ test "helper stderr reader teardown cannot kill a lingering helper" {
     if (pid == 0) {
         cap.child();
         // Prove default SIGPIPE behaviour, not an inherited ignored signal.
-        _ = c.signal(c.SIGPIPE, c.SIG_DFL);
+        _ = c.signal(c.SIGPIPE, @import("../util/platform.zig").sig_dfl);
         _ = c.usleep(50_000);
         _ = c.write(2, "after reader close\n", 19);
         c._exit(23);
