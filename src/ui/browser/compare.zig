@@ -37,22 +37,19 @@ const MirrorDelete = struct {
 const CONFIRM_LIST_MAX = 12;
 
 /// The Execute the confirmation dialog is holding back. The compare
-/// window can be closed while the dialog is up, so the window is
-/// re-resolved through the view by serial, never by pointer.
+/// window can be closed while the dialog is up, and clears `of` then.
 const PendingExecute = struct {
     allocator: std.mem.Allocator,
-    view: *BrowserView,
-    serial: u64,
+    of: ?*CompareCtx,
     deletes: []MirrorDelete,
 
     fn destroy(self: *PendingExecute) void {
+        if (self.of) |cmp| cmp.confirming = null;
         for (self.deletes) |d| self.allocator.free(d.path);
         self.allocator.free(self.deletes);
         self.allocator.destroy(self);
     }
 };
-
-var compare_serial: u64 = 0;
 
 /// The one open compare/sync window per view.
 pub const CompareCtx = struct {
@@ -60,8 +57,7 @@ pub const CompareCtx = struct {
     view: *BrowserView,
     left: CmpSide,
     right: CmpSide,
-    /// Identity across the deletion confirmation (see PendingExecute).
-    serial: u64 = 0,
+    confirming: ?*PendingExecute = null,
     window: ?*c.GtkWidget = null,
     listbox: *c.GtkListBox = undefined,
     info_label: *c.GtkLabel = undefined,
@@ -341,6 +337,8 @@ pub const CompareCtx = struct {
             self.runCopies(0);
             return;
         }
+        if (self.confirming) |old| old.of = null;
+        self.confirming = null;
         const pending = self.allocator.create(PendingExecute) catch {
             for (deletes.items) |d| self.allocator.free(d.path);
             deletes.deinit(self.allocator);
@@ -348,8 +346,7 @@ pub const CompareCtx = struct {
         };
         pending.* = .{
             .allocator = self.allocator,
-            .view = self.view,
-            .serial = self.serial,
+            .of = self,
             .deletes = deletes.toOwnedSlice(self.allocator) catch {
                 for (deletes.items) |d| self.allocator.free(d.path);
                 deletes.deinit(self.allocator);
@@ -357,6 +354,7 @@ pub const CompareCtx = struct {
                 return;
             },
         };
+        self.confirming = pending;
         var heading: [96:0]u8 = undefined;
         const head = std.fmt.bufPrintSentinel(&heading, "Move {d} item{s} to the Trash?", .{
             pending.deletes.len, if (pending.deletes.len == 1) "" else "s",
@@ -400,10 +398,9 @@ pub const CompareCtx = struct {
     fn onDeleteConfirmed(user: ?*anyopaque, resp: []const u8) void {
         const pending = cast.userData(PendingExecute, user);
         defer pending.destroy();
-        const view = pending.view;
+        const self = pending.of orelse return;
+        const view = self.view;
         if (view.widgets_dead) return;
-        const self = view.compare orelse return;
-        if (self.serial != pending.serial) return;
         if (!std.mem.eql(u8, resp, "trash")) return;
         for (pending.deletes) |d| {
             const hc = if (d.left) self.left.hc else self.right.hc;
@@ -469,6 +466,7 @@ pub const CompareCtx = struct {
     pub fn free(user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(CompareCtx, user);
         if (self.view.compare == self) self.view.compare = null;
+        if (self.confirming) |pending| pending.of = null;
         self.window = null;
         for (self.hpairs.items) |pp| self.allocator.destroy(pp);
         self.hpairs.deinit(self.allocator);
@@ -630,11 +628,9 @@ pub fn startCompare(self: *BrowserView, tab: *BTab, right_path: []const u8) void
     }
 
     const cmp = self.allocator.create(CompareCtx) catch return;
-    compare_serial += 1;
     cmp.* = .{
         .allocator = self.allocator,
         .view = self,
-        .serial = compare_serial,
         .left = .{ .hc = left_hc, .root = self.allocator.dupe(u8, src_path) catch {
             self.allocator.destroy(cmp);
             return;
