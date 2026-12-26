@@ -210,10 +210,15 @@ pub fn folders(rig: *Rig) error{Failed}!void {
     try rig.again(&.{ "files", rig.text("localhost:{s}/HARBOR/INNER", .{top}) });
     try manager.shows(three, "INNER", 1, 2);
     if (three.row("THIRD.txt", 40_000) == null) return rig.fail("the folder of the other computer was never read", .{});
+    // As icons, where the keyboard has a tile and no row.
+    rig.app.pressKey(three.win, "ctrl+1") catch return rig.fail("no key reached the third window", .{});
+    try select(rig, three, "SECOND.txt");
     const dials = dialled(rig);
     tab = three.control(.folder_tab, 10_000) orelse return rig.fail("the folder of the other computer has no tab", .{});
     rig.app.dragDndBetween(three.win, tab.x, tab.y, two.win, drop.x, drop.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
     try manager.shows(two, "INNER", 2, 3);
+    if (two.row("SECOND.txt", 15_000) == null) return rig.fail("the folder that moved has no icons", .{});
+    try cursorGoes(rig, two, "Right", "THIRD.txt");
     writeFile(rig.text("{s}/HARBOR/INNER/LATER.txt", .{top}), "text\n", 0o600) catch return rig.fail("a file could not be written", .{});
     if (two.row("LATER.txt", 15_000) == null) return rig.fail("the folder that moved does not see a new file", .{});
     if (dials == 0 or dialled(rig) != dials) return rig.fail("the other computer was dialled {d} times before the move, {d} times after it", .{ dials, dialled(rig) });

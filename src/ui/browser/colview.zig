@@ -1153,6 +1153,24 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
     return rep;
 }
 
+/// The tile that takes the keyboard in the icon view, where the grid itself
+/// cannot: the one that was selected last, else the first on screen.
+pub fn keyboardTile(tab: *const BTab) ?*c.GtkWidget {
+    const flow = tab.flowbox orelse return null;
+    const wanted = tab.selected.last() orelse "";
+    const top = scrolledTo(tab);
+    var first: ?*c.GtkWidget = null;
+    var i: c_int = 0;
+    while (c.gtk_flow_box_get_child_at_index(flow, i)) |child| : (i += 1) {
+        const tile: *c.GtkWidget = @ptrCast(@alignCast(child));
+        const ctx: *render_mod.RowCtx = @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(child), "sketerm-row") orelse continue));
+        if (std.mem.eql(u8, ctx.path, wanted)) return tile;
+        var at: c.graphene_rect_t = undefined;
+        if (first == null and c.gtk_widget_compute_bounds(tile, @ptrCast(@alignCast(flow)), &at) != 0 and at.origin.y >= top) first = tile;
+    }
+    return first orelse @ptrCast(@alignCast(c.gtk_flow_box_get_child_at_index(flow, 0)));
+}
+
 /// The icon view's visible tiles, for `rowsReport`.
 fn iconRows(tab: *BTab, out: []RowGeometry) []RowGeometry {
     const flow = tab.flowbox orelse return out[0..0];
@@ -2337,6 +2355,12 @@ fn scrollToKeep(tab: *BTab) ?f64 {
 /// The scroller of what `tab` shows, rows or tiles.
 fn shownScroller(tab: *const BTab) *c.GtkWidget {
     return if (tab.view_mode == .icons) tab.flow_scroller orelse tab.scroller else tab.scroller;
+}
+
+/// How far down `tab` is scrolled.
+fn scrolledTo(tab: *const BTab) f64 {
+    const vadj = c.gtk_scrolled_window_get_vadjustment(@ptrCast(@alignCast(shownScroller(tab)))) orelse return 0;
+    return c.gtk_adjustment_get_value(vadj);
 }
 
 /// Where `tab` is scrolled to, for `holdPlace`: past every value at the end,

@@ -1286,7 +1286,7 @@ pub const BrowserView = struct {
             const target: *c.GtkWidget = if (c.gtk_widget_get_visible(tab.empty_box) != 0)
                 tab.empty_box
             else if (tab.view_mode == .icons and tab.flowbox != null)
-                @ptrCast(@alignCast(tab.flowbox.?))
+                @import("colview.zig").keyboardTile(tab) orelse tab.empty_box
             else
                 @ptrCast(@alignCast(tab.colview));
             if (c.gtk_widget_grab_focus(target) != 0) return;
