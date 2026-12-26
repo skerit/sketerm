@@ -3699,7 +3699,7 @@ pub const WebFace = struct {
         if (!self.isActivePage()) return false;
         const pane = self.pane orelse return false;
         const win = self.ownerWindow() orelse return false;
-        const active_pane = win.focusedPane() orelse win.selectedTabPane();
+        const active_pane = win.currentPane();
         return active_pane == pane and windowFocused(win);
     }
 

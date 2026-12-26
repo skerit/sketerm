@@ -380,7 +380,7 @@ pub fn open(win: *Window, label: []const u8, target: Target, lease: muxtabs.Leas
 /// the observation is replaced: the assistant's pages and login state
 /// stay in its helper, and a moved watch keeps its lease.
 pub fn openBeside(win: *Window, label: []const u8, target: Target) bool {
-    const source = win.focusedPane() orelse win.selectedTabPane() orelse return false;
+    const source = win.currentPane() orelse return false;
     const source_id = source.id;
     var path_buf: [webpresence.MAX_PATH]u8 = undefined;
     var key_buf: [MAX_KEY]u8 = undefined;

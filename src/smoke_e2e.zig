@@ -17691,6 +17691,10 @@ fn wsFindBar(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, sock_pa
         wsShot(allocator, app, win, "find");
         return "find: searching the scrollback did not scroll back to the match";
     }
+    // The bar has the focus, and an action without a pane still means this one.
+    if (!wsAction(allocator, sock_path, "clear_scrollback", null)) return "find: clear_scrollback without a pane was refused";
+    if (!wsWaitText(allocator, sock_path, 1, &.{}, &.{"ZWfind42"})) return "find: clear_scrollback without a pane did nothing while the find bar had the focus";
+    if (wsAction(allocator, sock_path, "toggle_editor_face", null)) return "find: toggle_editor_face answered ok in a pane without an editor";
     // Wait for the Escape to CLOSE the bar, not for a quiet spell: the
     // key and the next step's control-socket requests reach the GUI on
     // different connections, and an Escape handled after the next

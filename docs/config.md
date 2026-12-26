@@ -707,8 +707,10 @@ splits a terminal, reloads a page without its cache.
 Action names (stable across versions; the one list is the `Action`
 enum in `src/ui/action.zig`, and a unit test fails when this block
 drifts from it). The same names drive the command palette, the pane and
-window menus and `sketerm cli action <name>`. `copy` and `paste` are
-accepted as older spellings of `copy_selection` and `paste_clipboard`.
+window menus and `sketerm cli action <name>`, which works on the pane
+that `--pane` names, else on the window's current one, and is refused
+when there is none. `copy` and `paste` are accepted as older spellings of
+`copy_selection` and `paste_clipboard`.
 
 ```
 new_tab new_tab_as_profile close_tab next_tab prev_tab rename_tab

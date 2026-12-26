@@ -361,7 +361,7 @@ pub fn publishTabs(cl: *Client) void {
             index += 1;
         };
         const pane = f.pane orelse continue;
-        const active_pane = win.focusedPane() orelse win.selectedTabPane();
+        const active_pane = win.currentPane();
         const active = active_pane == pane and pane.webFaceVisible() and f.isActivePage();
         rows.append(cl.gpa, .{
             // The view id is process-wide unique and stable for the

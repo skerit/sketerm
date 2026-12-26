@@ -119,7 +119,7 @@ pub fn open(window: *Window) !void {
     errdefer ctx.arena.deinit();
     const arena = ctx.arena.allocator();
 
-    const pane = window.focusedPane() orelse window.selectedTabPane();
+    const pane = window.currentPane();
     if (pane) |p| ctx.pane = p.id;
     const moment = try momentOf(arena, window, pane);
     ctx.front = moment.front;

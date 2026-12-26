@@ -2779,6 +2779,12 @@ pub const Window = struct {
         return self.paneForWidget(focus);
     }
 
+    /// The pane a person means in this window: the focused one, else, while a search bar or the sidebar has the focus,
+    /// the one the selected tab was last focused on. Null in a window without tabs.
+    pub fn currentPane(self: *Window) ?*Pane {
+        return self.focusedPane() orelse self.selectedTabPane();
+    }
+
     /// The pane owning `widget`. Matching the GLArea alone is not
     /// enough: a pane wearing the browser face has focus on a browser
     /// widget, so climb to the wrapper each pane owns.

@@ -398,14 +398,14 @@ fn onTicketTimeout(user: ?*anyopaque) callconv(.c) c.gboolean {
 }
 
 /// The pane that currently has keyboard focus anywhere — the active
-/// window's focused pane, else any focused pane, else the first pane
+/// window's current pane, else any focused pane, else the first pane
 /// in any window. The guaranteed floor for "the pane I'm in": as long
 /// as a single pane exists, this returns one.
 pub fn globallyFocusedPane(self: *Window) ?*Pane {
     const app = c.gtk_window_get_application(@ptrCast(self.app_window));
     if (app != null) {
         if (c.gtk_application_get_active_window(app)) |aw| {
-            if (windowFromGtk(@ptrCast(aw))) |w| if (w.focusedPane()) |p| return p;
+            if (windowFromGtk(@ptrCast(aw))) |w| if (w.currentPane()) |p| return p;
         }
         if (self.findPaneAcrossWindows({}, struct {
             fn f(_: void, w: *Window) ?*Pane {
@@ -1134,16 +1134,21 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
         const name = req.data orelse return ipc_protocol.writeErr(out, allocator, .invalid_request, "action needs data=<name>");
         const action = input.actionFromName(name) orelse
             return ipc_protocol.writeErr(out, allocator, .invalid_request, "unknown action");
-        if (req.pane != null or req.session != null) {
+        const win = activeOrSelf(self);
+        if (!reqHasAddress(req) and paneRoute(action) == .window) {
+            winmod.dispatchAction(win, action);
+        } else {
             // An address that does not resolve is an error here:
             // `reqPane`'s focused-pane fallback would run the action on
-            // a pane the caller never named. See `runPaneAction` for
-            // how the named pane is then reached.
-            const pane = reqPaneExact(self, req) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "no such pane");
+            // a pane the caller never named. Without an address it is the
+            // window's current pane, also while a search bar has the focus.
+            // See `runPaneAction` for how the pane is then reached.
+            const pane = if (reqHasAddress(req))
+                reqPaneExact(self, req) orelse return ipc_protocol.writeErr(out, allocator, .not_found, "no such pane")
+            else
+                win.currentPane() orelse return ipc_protocol.writeErr(out, allocator, .not_found, "there is no pane to act on");
             if (try runPaneAction(ownerWindow(self, pane), pane, action)) |msg|
                 return ipc_protocol.writeErr(out, allocator, .unsupported, msg);
-        } else {
-            winmod.dispatchAction(activeOrSelf(self), action);
         }
         try ipc_protocol.writeOk(out, allocator, null, {});
     } else if (std.mem.startsWith(u8, req.cmd, "web-")) {
@@ -1183,7 +1188,7 @@ fn onIpcAttachReady(_: ?*anyopaque, job: *muxtabs.AttachJob) void {
 
 const input = @import("input.zig");
 
-/// How the `action` command reaches a NAMED pane. The payload members
+/// How the `action` command reaches its pane. The payload members
 /// carry the argument their explicit-target `Window` entry point needs,
 /// so `paneRoute` stays the single exhaustive switch over `Action` and
 /// `runPaneAction` switches over routes rather than over the action a
@@ -1366,7 +1371,7 @@ fn paneRoute(action: input.Action) PaneRoute {
     };
 }
 
-/// Run `action` on the pane the request NAMED, in `win` (that pane's own
+/// Run `action` on the pane the request means, in `win` (that pane's own
 /// window). Returns null when it ran, else the refusal to answer with:
 /// a focus-derived action the addressed pane cannot receive is refused
 /// rather than run on whatever else holds focus.
@@ -1396,7 +1401,7 @@ fn runPaneAction(win: *Window, pane: *Pane, action: input.Action) !?[]const u8 {
             winmod.dispatchAction(win, action);
         },
         .focus_derived => {
-            pane.focusFace();
+            if (win.focusedPane() != pane) pane.focusFace();
             if (win.focusedPane() != pane)
                 return "this action acts on the focused pane and that pane cannot take focus (background tab, hidden behind a browser/editor/web face, or hidden by pane zoom); focus it first";
             winmod.dispatchAction(win, action);
