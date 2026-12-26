@@ -873,14 +873,22 @@ const CrossCopy = struct {
         const paths = [2][]const u8{ src_path, dst_path };
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const before = self.statProbe(see, arena.allocator(), paths[@intFromEnum(see)]) orelse return null;
+        const seen = paths[@intFromEnum(see)];
+        const times: ?[2]c.struct_timespec = if (self.hostOf(see).len == 0) timesAt(seen) else null;
+        const before = self.statProbe(see, arena.allocator(), seen) orelse return null;
         // Two changes within one tick of the kernel's clock have one time.
         if (@abs(wallMs() - @divFloor(before.ctime_ns, 1_000_000)) < 50) sleepMs(50);
-        if (!sameTimesAgain(paths[@intFromEnum(touch)])) return null;
+        const same = timesAt(paths[@intFromEnum(touch)]) orelse return null;
+        if (!setTimes(paths[@intFromEnum(touch)], &same)) return null;
         if (touch == .src) self.touched = true;
-        const after = self.statProbe(see, arena.allocator(), paths[@intFromEnum(see)]) orelse return null;
+        const after = self.statProbe(see, arena.allocator(), seen) orelse return null;
         for ([_]Side{ .src, .dst }, paths) |side, path| self.hashRefreshAfterRename(side, path);
-        return after.ctime_ns != before.ctime_ns;
+        if (after.ctime_ns == before.ctime_ns) return false;
+        // It may have shown whole seconds only, and those are the times of the source now.
+        if (after.mtime_ns <= before.mtime_ns and before.mtime_ns - after.mtime_ns < std.time.ns_per_s) {
+            if (times) |*exact| _ = setTimes(seen, exact) else self.fsOf(see).utimens(seen, before.atime_ms, before.mtime_ms) catch {};
+        }
+        return true;
     }
 
     /// Whether two folders are one: a new one in that of the destination is then in the other too. No mount has seen
@@ -2600,12 +2608,15 @@ const CrossCopy = struct {
     }
 };
 
-/// Set the times that the file at `path` has already, which changes only the time of its last change.
-fn sameTimesAgain(path: []const u8) bool {
+fn timesAt(path: []const u8) ?[2]c.struct_timespec {
     var z: [4096]u8 = undefined;
-    const p = pathz.pathZ(&z, path) catch return false;
     var st: c.struct_stat = undefined;
-    return c.lstat(p, &st) == 0 and c.utimensat(c.AT_FDCWD, p, &timesOf(&st), c.AT_SYMLINK_NOFOLLOW) == 0;
+    return if (c.lstat(pathz.pathZ(&z, path) catch return null, &st) == 0) timesOf(&st) else null;
+}
+
+fn setTimes(path: []const u8, times: *const [2]c.struct_timespec) bool {
+    var z: [4096]u8 = undefined;
+    return c.utimensat(c.AT_FDCWD, pathz.pathZ(&z, path) catch return false, times, c.AT_SYMLINK_NOFOLLOW) == 0;
 }
 
 fn parentOf(path: []const u8) []const u8 {

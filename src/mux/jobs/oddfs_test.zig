@@ -632,6 +632,7 @@ test "a cut into a network mount knows a file there that is the source file" {
         \\cut() { job cross_copy $1/s/$3 $2/d/$3 '"delete_src":true,"resume":true' | sed "s,$PWD/,,"; echo $(cd box/s && cat p/f p/g one 2>/dev/null); }
         \\mkdir mnt2; sshfs box:$PWD/box mnt2 -o ssh_command=$PWD/sftp
         \\cut box mnt p; cut mnt box p; cut mnt mnt2 p; cut box mnt one; cut mnt box one
+        \\stat -c %.1Y box/s/p/f box/s/one # which such a mount cuts to whole seconds
         \\umount box/d/p/f box/d/one mnt2; rm box/d/p/f.skpart
         \\# The same text in a file of its own is a copy.
         \\echo same > box/d/p/f; echo one > box/d/one; cut box mnt p; cut mnt box one; cat box/d/p/* box/d/one
@@ -647,6 +648,8 @@ test "a cut into a network mount knows a file there that is the source file" {
         \\same g one
         \\error: nothing was moved: one is the source itself, reached another way
         \\same g one
+        \\1700000000.5
+        \\1700000000.5
         \\done
         \\one
         \\done
