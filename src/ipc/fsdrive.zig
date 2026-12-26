@@ -275,6 +275,7 @@ pub const Reply = struct {
     files: u64 = 0,
     ffree: u64 = 0,
     namemax: u64 = 255,
+    settles: bool = false,
     home: []const u8 = "",
     cache: []const u8 = "",
     /// The HOST's freedesktop template directory (XDG_TEMPLATES_DIR),
@@ -542,6 +543,9 @@ pub const Fs = struct {
     /// The caller is a window, whose names are text: they are converted on
     /// the way in and out (`util/rawname.zig`).
     text_names: bool = false,
+    /// `rename`, `mkdir` and `deletePath` do not wait for the disk. For a caller that found `canSettle`
+    /// true for everything it changes, and counts on nothing before `startSettle` ended well.
+    lazy: bool = false,
 
     /// Adopt an already hello-probed connection (ownership moves).
     pub fn initConn(allocator: std.mem.Allocator, conn: client.Conn) Fs {
@@ -841,6 +845,7 @@ pub const Fs = struct {
             mode: u32 = 0,
             create_mode: ?u32 = null,
             held: bool = false,
+            lazy: bool = false,
             uid: ?u32 = null,
             gid: ?u32 = null,
             size: u64 = 0,
@@ -865,7 +870,7 @@ pub const Fs = struct {
             /// install: the destination mtime the caller last saw.
             expected_mtime_ns: ?i64 = null,
         };
-        var b: Base = .{ .req = req, .op = op };
+        var b: Base = .{ .req = req, .op = op, .lazy = self.lazy };
         inline for (reflect.fields(@TypeOf(args))) |fld| {
             @field(b, fld.name) = @field(args, fld.name);
         }
@@ -1180,6 +1185,16 @@ pub const Fs = struct {
             .ffree = rep.ffree,
             .namemax = rep.namemax,
         };
+    }
+
+    /// Whether changes below the folder `path` may wait for one `startSettle` (`lazy`).
+    pub fn canSettle(self: *Fs, path: []const u8) Error!bool {
+        if (!self.conn.caps.fs_settle) return false;
+        const req = self.nextReq();
+        try self.sendOp("statfs", req, .{ .path = path });
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        return (try self.awaitReply(scratch.allocator(), req, OP_TIMEOUT_MS)).settles;
     }
 
     fn simpleOp(self: *Fs, op: []const u8, args: anytype) Error!void {
@@ -1615,6 +1630,12 @@ pub const Fs = struct {
 
     pub fn startHash(self: *Fs, path: []const u8) Error!u64 {
         return self.startJob("hash", .{ .path = path });
+    }
+
+    /// Put everything that was written to the disk of the folder `path` on it.
+    pub fn startSettle(self: *Fs, path: []const u8) Error!u64 {
+        if (!self.conn.caps.fs_settle) return Error.BadRequest;
+        return self.startJob("settle", .{ .path = path });
     }
 
     /// `git status` overlay for `root`; one "match" event per record

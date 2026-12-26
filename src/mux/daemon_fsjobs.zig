@@ -339,7 +339,7 @@ fn restartFsJobFromJournal(self: *Daemon, cl: *Client, existing: *FsJob, r: FsOp
 /// with the requesting client. They report a view's decoration, not
 /// a mutation worth recovering.
 pub fn ephemeralOp(op: FsJob.Op) bool {
-    return FsJob.producesAsset(op) or op == .dir_size or op == .media_meta or op == .git_status or op == .diff or op == .git_diff or op == .disk_usage or op == .tree_files;
+    return FsJob.producesAsset(op) or op == .dir_size or op == .media_meta or op == .git_status or op == .diff or op == .git_diff or op == .disk_usage or op == .tree_files or op == .settle;
 }
 
 /// Recursive-permission arguments; -1 keeps the current owner or

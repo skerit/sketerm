@@ -51,6 +51,7 @@ pub const JobOp = enum {
             .combine,
             .git_diff,
             .disk_usage,
+            .settle,
             => .other,
         };
     }

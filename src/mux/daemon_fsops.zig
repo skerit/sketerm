@@ -20,6 +20,7 @@ const fsdrive = @import("../ipc/fsdrive.zig");
 const atomicwrite = @import("../util/atomicwrite.zig");
 const nowMs = @import("../util/clock.zig").nowMs;
 const pathz = @import("../util/pathz.zig");
+const settle = @import("jobs/settle.zig");
 const pathZ = pathz.pathZ;
 
 const OpenKind = enum {
@@ -133,6 +134,8 @@ pub const FsOpReq = struct {
     create_mode: ?u32 = null,
     /// truncate: the program opened the file before it became read-only (`fs_create_mode`).
     held: bool = false,
+    /// rename, mkdir, delete: the client asks for a sync of the disk later (`fs_settle`).
+    lazy: bool = false,
     uid: ?u32 = null,
     gid: ?u32 = null,
     size: u64 = 0,
@@ -483,7 +486,7 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
         const rc = c.mkdir(p, @intCast((r.create_mode orelse 0o755) & 0o7777));
         mask.end();
         if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
-        syncParentDir(r.path, "mkdir");
+        if (!r.lazy) syncParentDir(r.path, "mkdir");
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
     } else if (std.mem.eql(u8, r.op, "rename")) {
         if (r.to.len == 0 or r.to[0] != '/') return fsReplyErr(cl, r.req, "to must be absolute");
@@ -504,8 +507,10 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
             const rc = c.rename(from, to);
             if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
         }
-        syncParentDir(r.path, "rename source");
-        syncParentDir(r.to, "rename destination");
+        if (!r.lazy) {
+            syncParentDir(r.path, "rename source");
+            syncParentDir(r.to, "rename destination");
+        }
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
     } else if (std.mem.eql(u8, r.op, "delete")) {
         // Single entry only: files/links unlink, EMPTY dirs rmdir.
@@ -517,7 +522,7 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
         if (c.lstat(p, &st) != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(@as(c_int, -1)));
         const rc = if ((st.st_mode & c.S_IFMT) == c.S_IFDIR) c.rmdir(p) else c.unlink(p);
         if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
-        syncParentDir(r.path, "delete");
+        if (!r.lazy) syncParentDir(r.path, "delete");
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
     } else if (std.mem.eql(u8, r.op, "unlink") or std.mem.eql(u8, r.op, "rmdir")) {
         var z: [4096]u8 = undefined;
@@ -716,6 +721,7 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
             .files = st.files,
             .ffree = st.ffree,
             .namemax = st.namemax,
+            .settles = settle.works(p),
         });
     } else {
         fsReplyErr(cl, r.req, "unknown fs op");

@@ -36,6 +36,7 @@ const persistCrossPhase = fsjob.persistCrossPhase;
 const emitCopyDone = fsjob.emitCopyDone;
 const stampEntry = @import("jobs/copy.zig").stampEntry;
 const movetree = @import("jobs/movetree.zig");
+const settling = @import("jobs/settle.zig");
 const cancelRequested = fsjob.cancelRequested;
 const sleepMs = fsjob.sleepMs;
 const delayForTest = @import("jobs/common.zig").delayForTest;
@@ -169,30 +170,43 @@ const CrossCopy = struct {
     /// quarantine/install renames also bump ctime without touching
     /// content; hashRefreshAfterRename restamps the entry there, so
     /// the guard costs no multi-GB rehash at those boundaries.
-    hash_seen: std.ArrayList(HashSeen) = .empty,
+    hash_seen: HashSeen.Map = .empty,
+    /// The folder whose disk is synced as a whole when everything is copied,
+    /// empty where each entry is synced by itself (`Settle`).
+    settle_at: []const u8 = "",
+    settle_dev: u64 = 0,
+    /// How much of the copy was on the disk at the last sync, and when that was.
+    settled: u64 = 0,
+    settled_ms: i64 = 0,
+    /// Folders at the destination that are on another disk than `settle_at`.
+    far: std.ArrayListUnmanaged([]const u8) = .empty,
 
     const Folder = struct { id: [2]u64 = .{ 0, 0 }, atime_ms: i64 = 0, mtime_ms: i64 = 0 };
 
     const HashSeen = struct {
-        side: Side,
-        dev: u64,
-        ino: u64,
         size: u64,
         mtime_ns: i64,
         ctime_ns: i64,
         digest: [64]u8,
 
-        fn matches(self: HashSeen, side: Side, e: fsdrive.Entry) bool {
-            return self.side == side and self.dev == e.dev and self.ino == e.ino and
-                self.size == e.size and self.mtime_ns == e.mtime_ns and self.ctime_ns == e.ctime_ns;
+        const Key = struct { side: Side, dev: u64, ino: u64 };
+        const Map = std.AutoHashMapUnmanaged(Key, HashSeen);
+
+        fn keyOf(side: Side, e: fsdrive.Entry) Key {
+            return .{ .side = side, .dev = e.dev, .ino = e.ino };
+        }
+
+        fn matches(self: HashSeen, e: fsdrive.Entry) bool {
+            return self.size == e.size and self.mtime_ns == e.mtime_ns and self.ctime_ns == e.ctime_ns;
         }
     };
     /// Cache cap: a tree larger than this restarts the cache rather
-    /// than growing without bound (the verify passes walk in the same
-    /// order, so even a thrashing cache still covers the big files).
-    const HASH_SEEN_MAX: usize = 1024;
+    /// than growing without bound.
+    const HASH_SEEN_MAX: usize = 200_000;
 
     fn deinitCaches(self: *CrossCopy) void {
+        for (self.far.items) |path| self.allocator.free(path);
+        self.far.deinit(self.allocator);
         self.hash_seen.deinit(self.allocator);
         self.folders.deinit(self.allocator);
         if (self.trusted) |*set| set.deinit(self.allocator);
@@ -213,9 +227,7 @@ const CrossCopy = struct {
             return self.hash(side, path);
         };
         if (!std.mem.eql(u8, e.kind, "file")) return self.hash(side, path);
-        for (self.hash_seen.items) |*seen| {
-            if (seen.matches(side, e)) return seen.digest;
-        }
+        if (self.hash_seen.get(HashSeen.keyOf(side, e))) |seen| if (seen.matches(e)) return seen.digest;
         const digest = self.hash(side, path) orelse return null;
         self.hashRemember(side, e, &digest);
         return digest;
@@ -235,27 +247,17 @@ const CrossCopy = struct {
         hashRestampRenamed(&self.hash_seen, side, e);
     }
 
-    fn hashRestampRenamed(list: *std.ArrayList(HashSeen), side: Side, e: fsdrive.Entry) void {
-        var i: usize = 0;
-        while (i < list.items.len) {
-            const seen = &list.items[i];
-            if (seen.side != side or seen.dev != e.dev or seen.ino != e.ino) {
-                i += 1;
-            } else if (seen.size == e.size and seen.mtime_ns == e.mtime_ns) {
-                seen.ctime_ns = e.ctime_ns;
-                i += 1;
-            } else {
-                _ = list.swapRemove(i);
-            }
-        }
+    fn hashRestampRenamed(map: *HashSeen.Map, side: Side, e: fsdrive.Entry) void {
+        const seen = map.getPtr(HashSeen.keyOf(side, e)) orelse return;
+        if (seen.size == e.size and seen.mtime_ns == e.mtime_ns)
+            seen.ctime_ns = e.ctime_ns
+        else
+            _ = map.remove(HashSeen.keyOf(side, e));
     }
 
     fn hashRemember(self: *CrossCopy, side: Side, e: fsdrive.Entry, digest: *const [64]u8) void {
-        if (self.hash_seen.items.len >= HASH_SEEN_MAX) self.hash_seen.clearRetainingCapacity();
-        self.hash_seen.append(self.allocator, .{
-            .side = side,
-            .dev = e.dev,
-            .ino = e.ino,
+        if (self.hash_seen.count() >= HASH_SEEN_MAX) self.hash_seen.clearRetainingCapacity();
+        self.hash_seen.put(self.allocator, HashSeen.keyOf(side, e), .{
             .size = e.size,
             .mtime_ns = e.mtime_ns,
             .ctime_ns = e.ctime_ns,
@@ -397,8 +399,10 @@ const CrossCopy = struct {
             sleepMs(@intCast(wait_ms));
             const fresh = connectHostFs(self.allocator, self.hostOf(side)) catch continue;
             const fs = self.fsOf(side);
+            const lazy = fs.lazy;
             fs.deinit();
             fs.* = fresh;
+            fs.lazy = lazy;
             self.notice("reconnected to {s}; resuming at {d} MB", .{
                 self.hostLabel(side), self.progress.done >> 20,
             });
@@ -451,6 +455,67 @@ const CrossCopy = struct {
         }
     }
 
+    /// Whether what is made at `path` may wait for the one sync at the end.
+    fn waits(self: *const CrossCopy, path: []const u8) bool {
+        if (self.settle_at.len == 0) return false;
+        for (self.far.items) |far| {
+            if (std.mem.startsWith(u8, path, far) and (path.len == far.len or path[far.len] == '/')) return false;
+        }
+        return true;
+    }
+
+    /// Let everything below the folder `at` wait for one sync, where its disk can do that.
+    fn settleLater(self: *CrossCopy, at: []const u8) void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const e = self.statProbe(.dst, arena.allocator(), at) orelse return;
+        if (!std.mem.eql(u8, e.kind, "dir") or !(self.dst.canSettle(at) catch false)) return;
+        self.settle_at = at;
+        self.settle_dev = e.dev;
+        self.settled = self.progress.done;
+        self.settled_ms = nowMs();
+    }
+
+    /// Everything that was copied is on the disk of the destination.
+    fn settle(self: *CrossCopy) bool {
+        if (self.settle_at.len == 0) return true;
+        if (!self.syncAt(.dst, self.settle_at)) return false;
+        self.settled = self.progress.done;
+        self.settled_ms = nowMs();
+        return true;
+    }
+
+    /// `settle` once in a while (`Settle.step`).
+    fn settleStep(self: *CrossCopy) bool {
+        if (self.settle_at.len == 0) return true;
+        if (self.progress.done -| self.settled < settling.MAX_BYTES and nowMs() - self.settled_ms < settling.MAX_MS) return true;
+        return self.settle();
+    }
+
+    fn syncAt(self: *CrossCopy, side: Side, path: []const u8) bool {
+        again: while (true) {
+            const fs = self.fsOf(side);
+            const job = fs.startSettle(path) catch |err| {
+                if (!self.recoverOrFail(side, "sync", path, err)) return false;
+                continue;
+            };
+            // A slow stick may need minutes for what waits in memory.
+            const deadline = nowMs() + SYNC_TIMEOUT_MS;
+            const end = while (true) {
+                break fs.waitJobEnd(job, 1_000) catch |err| {
+                    if (self.canceled()) return false;
+                    if (err == fsdrive.Error.Timeout and nowMs() < deadline) continue;
+                    if (!self.recoverOrFail(side, "sync", path, err)) return false;
+                    continue :again;
+                };
+            };
+            if (!end.ok) self.fail("sync {s} on {s}: {s}", .{ tailOf(path), self.hostLabel(side), end.messageText() });
+            return end.ok;
+        }
+    }
+
+    const SYNC_TIMEOUT_MS: i64 = 15 * 60 * 1000;
+
     fn hash(self: *CrossCopy, side: Side, path: []const u8) ?[64]u8 {
         while (true) {
             const fs = self.fsOf(side);
@@ -487,10 +552,15 @@ const CrossCopy = struct {
             }).path;
         };
         if (!self.mayReplace(src_path, dst_path)) return false;
+        const waiting = self.waits(dst_path);
+        self.dst.lazy = waiting;
+        defer self.dst.lazy = false;
+        var replaces: ?bool = null;
         if (allow_resume and !no_replace) {
             var arena_final = std.heap.ArenaAllocator.init(self.allocator);
             defer arena_final.deinit();
             if (self.statProbe(.dst, arena_final.allocator(), dst_path)) |e| {
+                replaces = true;
                 if (std.mem.eql(u8, e.kind, "file") and e.size == size) {
                     // A destination that already matches is the whole
                     // point of resume; a digest that cannot be taken
@@ -505,6 +575,7 @@ const CrossCopy = struct {
                     if (same and !own) {
                         self.fail_len = before;
                         self.found_file = true;
+                        if (self.move and !waiting and !self.simpleDst("fsync", dst_path, fsdrive.Fs.fsync)) return false;
                         self.progress.resumed = std.math.add(u64, self.progress.resumed, size) catch {
                             self.fail("progress overflow while copying {s}", .{tailOf(dst_path)});
                             return false;
@@ -555,7 +626,11 @@ const CrossCopy = struct {
         defer arena_meta.deinit();
         const sent = self.statProbe(.src, arena_meta.allocator(), src_path);
         if (sent) |e| self.dst.utimens(part, e.atime_ms, e.mtime_ms) catch {};
-        if (!self.simpleDst("fsync", part, fsdrive.Fs.fsync)) return false;
+        // The text of a file that is replaced must not be lost to a power cut
+        // before the new one is on the disk.
+        if (!waiting or replaces orelse self.present(.dst, dst_path) orelse true) {
+            if (!self.simpleDst("fsync", part, fsdrive.Fs.fsync)) return false;
+        }
         const sh = self.hashCached(.src, src_path) orelse return false;
         const dh = self.hashCached(.dst, part) orelse return false;
         if (!std.mem.eql(u8, &sh, &dh)) {
@@ -595,7 +670,7 @@ const CrossCopy = struct {
             self.fail("file-count overflow while copying {s}", .{tailOf(dst_path)});
             return false;
         }
-        return true;
+        return self.settleStep();
     }
 
     /// Whether a move finds the source file itself at the destination, by a hard
@@ -866,7 +941,16 @@ const CrossCopy = struct {
     /// and its tags are joined with those of the source.
     /// Null when it failed, else whether it was made.
     fn folderDst(self: *CrossCopy, src_path: []const u8, path: []const u8, source: fsdrive.Entry) ?bool {
+        self.dst.lazy = self.waits(path);
+        defer self.dst.lazy = false;
         if (!self.mkdirDst(path)) return null;
+        if (!self.made and self.settle_at.len > 0 and self.found[0] != self.settle_dev) {
+            const far = self.allocator.dupe(u8, path) catch return null;
+            self.far.append(self.allocator, far) catch {
+                self.allocator.free(far);
+                return null;
+            };
+        }
         // At once, since a later attempt no longer knows whose folder it is.
         if (self.made and !self.giveRights(src_path, path, source.mode | 0o700, if (source.mode_alone) |alone| alone | 0o700 else null)) self.loseAccess(src_path);
         const made = self.made;
@@ -1305,6 +1389,8 @@ const CrossCopy = struct {
             self.fail("destination path too long: {s}", .{tailOf(dst_path)});
             return false;
         };
+        self.dst.lazy = self.waits(dst_path);
+        defer self.dst.lazy = false;
         self.dst.deletePath(temp) catch {};
         if (!self.symlinkDst(target, temp)) return false;
         if (!self.renameDst(temp, dst_path, no_replace)) {
@@ -2770,7 +2856,10 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         }
     }
 
+    // A few files are synced one by one: a sync of the disk also waits for others.
+    const many = std.mem.eql(u8, root.kind, "dir") and manifest.files >= settling.FROM_FILES;
     if (resume_phase == 0 and !already_installed) {
+        if (many) cc.settleLater(if (!staged_root and cc.present(.dst, spec.dst) orelse true) spec.dst else std.fs.path.dirname(spec.dst) orelse "/");
         // What was moved by name already is done.
         cc.progress.total = cc.progress.done + if (std.mem.eql(u8, root.kind, "file")) root.size else manifest.total;
         cc.progress.entries_total = cc.progress.entries_done + if (std.mem.eql(u8, root.kind, "dir")) manifest.files else 1;
@@ -2785,7 +2874,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             if (!cc.copyLink(target, copy_dst, spec.no_replace and !staged_root)) break :blk false;
             break :blk cc.progress.entryDone();
         } else cc.copyManifest(&manifest, active_src, copy_dst, root, spec.@"resume", spec.no_replace and !staged_root, staged_root);
-        if (!copied) return cc.emitFailure();
+        if (!copied or !cc.settle()) return cc.emitFailure();
         if (std.mem.eql(u8, root.kind, "dir")) {
             if (!cc.validateManifest(&manifest, active_src, root)) return cc.emitFailure();
         } else {
@@ -2928,9 +3017,13 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     fsjob.durable_state.delete_started = true;
     delayDeletingForTest();
     if (std.mem.eql(u8, root.kind, "dir")) {
+        const home = std.fs.path.dirname(spec.src) orelse "/";
+        src.lazy = many and src.canSettle(home) catch false;
         if (!cc.deleteManifest(&manifest, active_src, spec.dst, root)) {
             return cc.emitFailure();
         }
+        // Else a power cut could bring the source back under its hidden name.
+        if (src.lazy) _ = cc.syncAt(.src, home);
     } else if (!cc.deleteCopiedFile(&manifest.items.items[0], active_src, spec.dst)) {
         return cc.emitFailure();
     }
@@ -3017,9 +3110,6 @@ test "durable cancellation wins before deleting is committed" {
 
 test "digest cache rejects in-place changes with restored mtime" {
     const seen = CrossCopy.HashSeen{
-        .side = .src,
-        .dev = 1,
-        .ino = 2,
         .size = 3,
         .mtime_ns = 4,
         .ctime_ns = 5,
@@ -3034,26 +3124,24 @@ test "digest cache rejects in-place changes with restored mtime" {
         .mtime_ns = 4,
         .ctime_ns = 5,
     };
-    try std.testing.expect(seen.matches(.src, entry));
+    try std.testing.expect(seen.matches(entry));
     entry.ctime_ns += 1;
-    try std.testing.expect(!seen.matches(.src, entry));
+    try std.testing.expect(!seen.matches(entry));
 }
 
 test "digest cache survives our own rename but drops foreign changes" {
     const t = std.testing;
-    var list: std.ArrayList(CrossCopy.HashSeen) = .empty;
-    defer list.deinit(t.allocator);
-    try list.append(t.allocator, .{
-        .side = .dst,
-        .dev = 1,
-        .ino = 2,
+    var seen: CrossCopy.HashSeen.Map = .empty;
+    defer seen.deinit(t.allocator);
+    const key = CrossCopy.HashSeen.Key{ .side = .dst, .dev = 1, .ino = 2 };
+    try seen.put(t.allocator, key, .{
         .size = 3,
         .mtime_ns = 4,
         .ctime_ns = 5,
         .digest = @as([64]u8, @splat(0)),
     });
     // Our rename moved only ctime: the digest is restamped, not lost.
-    CrossCopy.hashRestampRenamed(&list, .dst, .{
+    CrossCopy.hashRestampRenamed(&seen, .dst, .{
         .name = "f",
         .kind = "file",
         .dev = 1,
@@ -3062,10 +3150,9 @@ test "digest cache survives our own rename but drops foreign changes" {
         .mtime_ns = 4,
         .ctime_ns = 9,
     });
-    try t.expectEqual(@as(usize, 1), list.items.len);
-    try t.expectEqual(@as(i64, 9), list.items[0].ctime_ns);
+    try t.expectEqual(@as(i64, 9), seen.get(key).?.ctime_ns);
     // Same inode, different size: replacement content forces a rehash.
-    CrossCopy.hashRestampRenamed(&list, .dst, .{
+    CrossCopy.hashRestampRenamed(&seen, .dst, .{
         .name = "f",
         .kind = "file",
         .dev = 1,
@@ -3074,5 +3161,5 @@ test "digest cache survives our own rename but drops foreign changes" {
         .mtime_ns = 4,
         .ctime_ns = 11,
     });
-    try t.expectEqual(@as(usize, 0), list.items.len);
+    try t.expectEqual(null, seen.get(key));
 }

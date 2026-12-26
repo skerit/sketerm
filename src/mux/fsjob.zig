@@ -35,6 +35,7 @@ const search = @import("jobs/search.zig");
 const trash = @import("jobs/trash.zig");
 const tree = @import("jobs/tree.zig");
 const treefiles = @import("jobs/treefiles.zig");
+const settle = @import("jobs/settle.zig");
 
 const nowMs = @import("../util/clock.zig").nowMs;
 
@@ -80,6 +81,8 @@ pub const Op = enum {
     tag_find,
     /// The names of the files below a folder that somebody works on.
     tree_files,
+    /// Put everything that was written to the disk of a folder on it.
+    settle,
 };
 
 /// The staged partial a copy writes beside its destination, and the
@@ -573,6 +576,7 @@ pub fn serve(allocator: std.mem.Allocator) u8 {
         .git_status => git.runGitStatus(&job),
         .git_diff => git.runGitDiff(&job),
         .tree_files => treefiles.run(&job),
+        .settle => settle.run(&job),
         .diff => filetools.runDiff(&job),
         .split => filetools.runSplit(&job),
         .combine => filetools.runCombine(&job),
@@ -605,7 +609,8 @@ pub fn serve(allocator: std.mem.Allocator) u8 {
     } else if (durable_state.terminal_event.len > 0) {
         emitRaw(durable_state.terminal_event.slice());
     }
-    if (std.mem.eql(u8, saved_state, "done") or std.mem.eql(u8, saved_state, "canceled"))
+    // Without a record there is no such file, and its name would be in "/".
+    if (spec.journal_dir.len > 0 and (std.mem.eql(u8, saved_state, "done") or std.mem.eql(u8, saved_state, "canceled")))
         _ = fsjournal.clearCancel(spec.journal_dir, spec.job_id);
     return rc;
 }
