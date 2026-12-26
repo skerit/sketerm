@@ -423,6 +423,20 @@ pub const Assistant = struct {
         }
     }
 
+    fn sessionOf(self: *const Assistant, key: RowKey) ?*const Session {
+        for (self.sessions.items) |*s| {
+            if (key.same(.{ .session = s.name, .attach_host = s.attachHost(self), .kind = s.kind })) return s;
+        }
+        return null;
+    }
+
+    /// What its own daemon said of `s` last.
+    fn listed(self: *const Assistant, s: *const Session) ?mux_cli.SessionInfo {
+        const l = if (s.host == null) self.listing orelse return null else return null;
+        for (l.parsed.value.sessions) |info| if (std.mem.eql(u8, info.name, s.name)) return info;
+        return null;
+    }
+
     fn hasRow(self: *const Assistant, name: []const u8, host: ?[]const u8) bool {
         for (self.sessions.items) |s| {
             if (std.mem.eql(u8, s.name, name) and strEqOpt(s.host, host)) return true;
@@ -879,8 +893,8 @@ pub const Watcher = struct {
     /// The part of the overview of computers that lists the assistants, while
     /// that window shows it (`embed`).
     embedded: ?*c.GtkWidget = null,
-    /// Called when something chosen there is on screen.
-    on_opened: ?*const fn () void = null,
+    /// What that window wants to hear.
+    host: Host = undefined,
     /// The window's widgets are being disposed (`sever`, or the chip's
     /// own destroy): no label, popover, tooltip or tab may be touched
     /// again. `Window.deinit` (and so `stop`) runs on a LATER idle than
@@ -1056,12 +1070,19 @@ pub const Watcher = struct {
         return !self.widgets_dead and (self.embedded != null or c.gtk_widget_get_visible(self.popover) != 0);
     }
 
+    pub const Host = struct {
+        /// Something chosen in the embedded part is on screen.
+        opened: *const fn () void,
+        /// Its rows are new ones, or say something else: `search` them again.
+        changed: *const fn () void,
+    };
+
     /// Keep `box` filled with every instance that has sessions, the way the
     /// popover shows them, until `unembed`; hidden while there is none.
-    pub fn embed(self: *Watcher, box: *c.GtkWidget, on_opened: *const fn () void) void {
+    pub fn embed(self: *Watcher, box: *c.GtkWidget, host: Host) void {
         if (self.dead or self.widgets_dead) return;
         self.embedded = box;
-        self.on_opened = on_opened;
+        self.host = host;
         self.syncSections(box);
         for (self.roster.items) |*a| if (a.reached != null) self.startFetch(a);
     }
@@ -1074,7 +1095,58 @@ pub const Watcher = struct {
     /// What was asked for is on screen: the surface it was asked in goes.
     fn opened(self: *Watcher) void {
         c.gtk_popover_popdown(@ptrCast(self.popover));
-        if (self.embedded != null) if (self.on_opened) |tell| tell();
+        if (self.embedded != null) self.host.opened();
+    }
+
+    /// Show of the embedded part what a search finds. `look` is a function
+    /// of `ctx`, the texts that can be read on a row and all that is known of
+    /// its session: null hides the row, else why it is there ("" = that can
+    /// be read on it).
+    /// @return how many rows are left.
+    pub fn search(self: *Watcher, ctx: anytype, comptime look: fn (@TypeOf(ctx), []const []const u8, []const Fact) ?[]const u8) usize {
+        const box = self.embedded orelse return 0;
+        const cfg = &self.win.config;
+        var total: usize = 0;
+        var child = c.gtk_widget_get_first_child(box);
+        while (child) |w| : (child = c.gtk_widget_get_next_sibling(w)) {
+            const section = cast.userData(SectionView, c.g_object_get_data(@ptrCast(w), SECTION_VIEW_KEY) orelse continue);
+            const a = self.findByHost(section.key) orelse continue;
+            var who_buf: [320]u8 = undefined;
+            const who = headerName(&who_buf, self.roster.items, a);
+            var left: usize = 0;
+            var index: c_int = 0;
+            while (c.gtk_list_box_get_row_at_index(@ptrCast(section.list), index)) |row| : (index += 1) {
+                const view = rowView(@ptrCast(row)) orelse continue;
+                const s = a.sessionOf(view.key() orelse continue) orelse continue;
+                var title_buf: [320]u8 = undefined;
+                var place_buf: [256]u8 = undefined;
+                const title = rowTitle(cfg, &title_buf, a, s);
+                const site = if (s.kind == .web) s.browser.subtitle() else "";
+                const info: mux_cli.SessionInfo = a.listed(s) orelse .{ .name = s.name };
+                const why = look(ctx, &.{
+                    if (isCut(view.title)) "" else title,
+                    if (view.sub) |label| (if (isCut(label)) "" else site) else "",
+                    who,
+                    s.kind.noun(false),
+                }, &.{
+                    .{ .what = "Title", .text = title },
+                    .{ .what = "Page", .text = site },
+                    .{ .what = "Title bar", .text = s.title },
+                    .{ .what = "Session", .text = s.name },
+                    .{ .what = "Command", .text = info.command },
+                    .{ .what = "Program", .text = info.program },
+                    .{ .what = "Folder", .text = info.cwd },
+                    .{ .what = "Computer", .text = placeLabel(cfg, &place_buf, s.attachHost(a)) },
+                });
+                c.gtk_widget_set_visible(view.row, @intFromBool(why != null));
+                view.tellFound(why orelse "");
+                left += @intFromBool(why != null);
+            }
+            c.gtk_widget_set_visible(section.box, @intFromBool(left > 0));
+            total += left;
+        }
+        c.gtk_widget_set_visible(box, @intFromBool(total > 0));
+        return total;
     }
 
     /// Re-list the registry: add newcomers, drop the departed, refresh
@@ -1568,6 +1640,7 @@ pub const Watcher = struct {
             prev = section.box;
         }
         c.gtk_widget_set_visible(box, @intFromBool(wanted.items.len > 0));
+        if (self.embedded == box) self.host.changed();
     }
 
     /// An instance's session rows in its order, keeping every shown row
@@ -2013,6 +2086,8 @@ const RowView = struct {
     /// Holds the title and subtitle; carries the row's tooltip.
     text: *c.GtkWidget,
     sub: ?*c.GtkWidget,
+    /// What a search found it by that cannot be read above; null until one does.
+    found: ?*c.GtkWidget = null,
     /// The attention class a pill subtitle carries now.
     pill_class: ?[*:0]const u8 = null,
     /// By `AttachAction`; null = the action does not apply.
@@ -2022,7 +2097,34 @@ const RowView = struct {
         const attach = self.attach orelse return null;
         return .{ .session = attach.session, .attach_host = attach.attach_host, .kind = self.kind };
     }
+
+    fn tellFound(self: *RowView, why: []const u8) void {
+        const label = self.found orelse made: {
+            if (why.len == 0) return;
+            const new = c.gtk_label_new("").?;
+            c.gtk_label_set_xalign(@ptrCast(new), 0);
+            c.gtk_label_set_wrap(@ptrCast(new), 1);
+            c.gtk_label_set_wrap_mode(@ptrCast(new), c.PANGO_WRAP_WORD_CHAR);
+            c.gtk_widget_add_css_class(new, "dim-label");
+            c.gtk_widget_add_css_class(new, "caption");
+            c.gtk_box_append(@ptrCast(self.text), new);
+            self.found = new;
+            break :made new;
+        };
+        var z: [600:0]u8 = undefined;
+        c.gtk_label_set_text(@ptrCast(label), strz.copyZ(&z, strz.clipUtf8(why, z.len - 1)));
+        c.gtk_widget_set_visible(label, @intFromBool(why.len > 0));
+    }
 };
+
+/// Whether a label has no room for all of its text. One that was never on
+/// the screen has no width to be cut by.
+pub fn isCut(label: *c.GtkWidget) bool {
+    return c.gtk_widget_get_width(label) > 0 and c.pango_layout_is_ellipsized(c.gtk_label_get_layout(@ptrCast(label))) != 0;
+}
+
+/// Something known of a session, for a search to look at and to tell.
+pub const Fact = struct { what: []const u8, text: []const u8 };
 
 const ROW_VIEW_KEY = "sketerm-row-view";
 

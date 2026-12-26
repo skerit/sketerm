@@ -28,7 +28,9 @@ Type to search. Every word has to match something of the session: its name,
 its subject, the alias or the note of its assistant, its title, folder,
 program or command, its computer, or its state ("waiting", "claude archdev").
 A row says what it was found by when you cannot read that on it, such as
-"Alias: shop-2". The small buttons under the search field are such searches.
+"Alias: shop-2". The sessions assistants opened are searched too, by the
+assistant, the title or web page, the folder, the program and the computer. The
+small buttons under the search field are such searches.
 
 The menu at the end of a row can also watch a session without typing into it,
 show its folder in the file manager, or end it. The menu of a computer opens

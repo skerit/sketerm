@@ -271,7 +271,11 @@ fn embedAssistants(self: *Overview) void {
     while (c.gtk_widget_get_first_child(self.assistants_box)) |child| c.gtk_box_remove(@ptrCast(self.assistants_box), child);
     c.gtk_widget_set_visible(self.assistants_box, 0);
     self.embedded_in = self.win_id;
-    if (target(self)) |win| if (win.assistants) |w| w.embed(self.assistants_box, &arrived);
+    if (target(self)) |win| if (win.assistants) |w| w.embed(self.assistants_box, .{ .opened = &arrived, .changed = &assistantsChanged });
+}
+
+fn assistantsChanged() void {
+    applySearch(overview orelse return);
 }
 
 fn connect(obj: anytype, signal: [*:0]const u8, handler: anytype, user: anytype) void {
@@ -768,8 +772,7 @@ const Cut = [1 + DETAILS]bool;
 fn cutOn(v: *const RowView) Cut {
     var cut: Cut = undefined;
     for (&cut, [_]*c.GtkWidget{v.name} ++ v.details) |*is, label| {
-        // One that was never on the screen has no width to be cut by.
-        is.* = c.gtk_widget_get_width(label) > 0 and c.pango_layout_is_ellipsized(c.gtk_label_get_layout(@ptrCast(label))) != 0;
+        is.* = assistants.isCut(label);
     }
     return cut;
 }
@@ -783,9 +786,7 @@ fn foundText(arena: std.mem.Allocator, m: *const view.Machine, r: *const view.Ro
     for (texts[0..cut.len], cut) |*text, is| if (is) {
         text.* = "";
     };
-    const shown = try folded(arena, try std.mem.join(arena, " ", &texts));
-    const Hidden = struct { what: []const u8, text: []const u8, told: bool = false };
-    var hidden = [_]Hidden{
+    return whyFound(arena, &texts, &.{
         .{ .what = "Subject", .text = r.subject },
         .{ .what = "Alias", .text = r.alias },
         .{ .what = "Title", .text = r.title },
@@ -798,20 +799,46 @@ fn foundText(arena: std.mem.Allocator, m: *const view.Machine, r: *const view.Ro
         .{ .what = "Folder", .text = r.cwd },
         .{ .what = "Computer", .text = m.hostname },
         .{ .what = "Address", .text = m.host },
-    };
+    }, query);
+}
+
+/// The facts that have the words of `query` which `shown` has not.
+fn whyFound(arena: std.mem.Allocator, shown: []const []const u8, facts: []const assistants.Fact, query: []const u8) error{OutOfMemory}![]const u8 {
+    const seen = try folded(arena, try std.mem.join(arena, " ", shown));
+    const told = try arena.alloc(bool, facts.len);
+    @memset(told, false);
     var out: std.ArrayList(u8) = .empty;
     var words = std.mem.tokenizeAny(u8, query, " \t");
     while (words.next()) |word| {
-        if (std.mem.indexOf(u8, shown, word) != null) continue;
-        for (&hidden) |*h| {
-            if (std.mem.indexOf(u8, try folded(arena, h.text), word) == null) continue;
-            if (!h.told) try out.print(arena, "{s}{s}: {s}", .{ if (out.items.len > 0) SEP else "", h.what, h.text });
-            h.told = true;
+        if (std.mem.indexOf(u8, seen, word) != null) continue;
+        for (facts, told) |f, *is| {
+            if (std.mem.indexOf(u8, try folded(arena, f.text), word) == null) continue;
+            if (!is.*) try out.print(arena, "{s}{s}: {s}", .{ if (out.items.len > 0) SEP else "", f.what, f.text });
+            is.* = true;
             break;
         }
     }
     return out.items;
 }
+
+const Search = struct {
+    arena: std.mem.Allocator,
+    query: []const u8,
+
+    /// For `assistants.Watcher.search`.
+    fn look(self: Search, shown: []const []const u8, facts: []const assistants.Fact) ?[]const u8 {
+        if (self.query.len == 0) return "";
+        return self.find(shown, facts) catch null;
+    }
+
+    fn find(self: Search, shown: []const []const u8, facts: []const assistants.Fact) error{OutOfMemory}!?[]const u8 {
+        var all: std.ArrayList([]const u8) = .empty;
+        try all.appendSlice(self.arena, shown);
+        for (facts) |f| try all.append(self.arena, f.text);
+        if (!hasAll(try folded(self.arena, try std.mem.join(self.arena, " ", all.items)), self.query)) return null;
+        return try whyFound(self.arena, shown, facts, self.query);
+    }
+};
 
 fn setTip(v: *RowView, r: *const view.Row) void {
     var buf: [1200:0]u8 = undefined;
@@ -1047,7 +1074,11 @@ fn applySearch(self: *Overview) void {
         apps += @intFromBool(match);
     }
     c.gtk_widget_set_visible(self.apps_part, @intFromBool(apps > 0));
-    c.gtk_widget_set_visible(self.nothing, @intFromBool(shown == 0 and apps == 0));
+    var others: usize = 0;
+    if (Window.windowById(self.app, self.embedded_in)) |win| if (win.assistants) |w| {
+        others = w.search(Search{ .arena = arena.allocator(), .query = query }, Search.look);
+    };
+    c.gtk_widget_set_visible(self.nothing, @intFromBool(shown == 0 and apps == 0 and others == 0));
     setText(self.nothing, "Nothing found. A search looks at names, subjects, folders, programs, computers and what a session is doing.");
 
     if (!self.settling) if (self.chosen) |v| if (v.matches) return choose(self, v, false);
@@ -1679,4 +1710,22 @@ test "a row says what a search found it by when it does not show that" {
     }) |case| try t.expectEqualStrings(case[1], try foundText(arena, &m, &r, 0, case[0], whole));
     // A name too long for its row is told in full.
     try t.expectEqualStrings("Subject: Front page", try foundText(arena, &m, &r, 0, "page claude", .{ true, false, false, false }));
+}
+
+test "an assistant's session is found by what is known of it, and says by what" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const shown = [_][]const u8{ "npm test", "shop-1", "terminal" };
+    const facts = [_]assistants.Fact{ .{ .what = "Title", .text = "npm test" }, .{ .what = "Session", .text = "s8-2" }, .{ .what = "Folder", .text = "/srv/\u{c9}tal" } };
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "", "" },
+        .{ "SHOP npm", "" },
+        .{ "\u{e9}tal shop", "Folder: /srv/\u{c9}tal" },
+        .{ "s8 srv", "Session: s8-2  \u{b7}  Folder: /srv/\u{c9}tal" },
+        .{ "npm blog", null },
+    }) |case| {
+        const why = (Search{ .arena = arena, .query = try folded(arena, case[0]) }).look(&shown, &facts);
+        if (case[1]) |says| try t.expectEqualStrings(says, why orelse return error.NotFound) else try t.expect(why == null);
+    }
 }
