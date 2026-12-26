@@ -210,13 +210,14 @@ test "a cut of many files deletes nothing before the copy is on the disk" {
     );
 }
 
-test "on FAT a new name is synced with the file" {
+test "on FAT a new name is synced with the file, and a cut into a folder copies" {
     try expect(traced ++
         \\export poke=444d000000000000; (mux=$2; job cross_copy traced twin)
         \\move='"delete_src":true,"resume":true'; mkdir d; echo a > one; echo b > two
         \\logged cross_copy one d/one "$move,\"no_replace\":true"; grep -c 'fsync([0-9]*<.*/d/one>)' log
         \\logged copy two d/two; grep -c 'fsync([0-9]*<.*/d/two>)' log
-        \\cat d/one d/two
+        \\mkdir -p s/p d/p; touch d/p/x; echo c > s/p/c; before=$(stat -c %i s/p/c); logged cross_copy s/p d/p "$move"
+        \\[ $before = $(stat -c %i d/p/c) ] || echo copied; ls s; cat d/one d/two d/p/c
         \\
     ,
         \\done
@@ -224,8 +225,11 @@ test "on FAT a new name is synced with the file" {
         \\1
         \\done
         \\1
+        \\done
+        \\copied
         \\a
         \\b
+        \\c
         \\
     );
 }

@@ -40,7 +40,8 @@ pub fn into(allocator: std.mem.Allocator, owner: anytype, own: *const Folders, s
     var z: [2][4096]u8 = undefined;
     const s = pathz.pathZ(&z[0], src) catch return .rest;
     const d = pathz.pathZ(&z[1], dst) catch return .rest;
-    if (!platform.pathOnOwnDisk(s) or !platform.pathOnOwnDisk(d)) return .rest;
+    // On any other a power cut could leave a file under neither name.
+    if (platform.diskAt(s).kind != .journaled or platform.diskAt(d).kind != .journaled) return .rest;
     var buf: [4096]u8 = undefined;
     if (mounts.within(s, &buf) != null or mounts.within(d, &buf) != null) return .rest;
     var mover = Mover(@TypeOf(owner)){ .allocator = allocator, .owner = owner, .own = own };
@@ -281,7 +282,7 @@ test "a cancel leaves every entry on one side, and a folder that may not change 
     for ([_][]const u8{ "b", "c" }) |name| try make.file(dst, name);
     try make.file(locked, "inside");
     const none: Folders = .empty;
-    if (!platform.pathOnOwnDisk(src)) return error.SkipZigTest;
+    if (platform.diskAt(src).kind != .journaled) return error.SkipZigTest;
 
     var fake = Fake{ .steps = 3 };
     try t.expectEqual(Outcome.canceled, into(t.allocator, &fake, &none, src, dst));
