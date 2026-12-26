@@ -5,6 +5,7 @@ const c = @import("cbindings");
 const manifest = @import("manifest.zig");
 const zip = @import("zip.zig");
 const pathz = @import("../../util/pathz.zig");
+const testalloc = @import("../../util/testalloc.zig");
 const platform = @import("../../util/platform.zig");
 
 pub const Error = error{
@@ -582,20 +583,25 @@ fn setupOld(base: []const u8) ![]u8 {
     const dest = try std.fmt.allocPrint(t.allocator, "{s}/{s}", .{ base, test_id });
     errdefer t.allocator.free(dest);
     try mkdirAll(dest);
-    const man_path = try std.fmt.allocPrint(t.allocator, "{s}/manifest.json", .{dest});
-    defer t.allocator.free(man_path);
-    try writeTestFile(man_path, manifest_v1);
-    const old_path = try std.fmt.allocPrint(t.allocator, "{s}/old.js", .{dest});
-    defer t.allocator.free(old_path);
-    try writeTestFile(old_path, "old-valid");
+    try put(dest, "manifest.json", manifest_v1);
+    try put(dest, "old.js", "old-valid");
     return dest;
 }
 
-fn expectOld(dest: []const u8) !void {
-    const old_path = try std.fmt.allocPrint(t.allocator, "{s}/old.js", .{dest});
-    defer t.allocator.free(old_path);
+fn put(dir: []const u8, name: []const u8, text: []const u8) !void {
+    var buf: [MAX_PATH]u8 = undefined;
+    try writeTestFile(try std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }), text);
+}
+
+/// `dest` holds the old tree or the new one, whole and with nothing of the other.
+fn expectTree(dest: []const u8, which: enum { old, new }) !void {
+    var path_buf: [MAX_PATH]u8 = undefined;
     var buf: [32]u8 = undefined;
-    try t.expectEqualStrings("old-valid", try readTestFile(old_path, &buf));
+    const js: [2][]const u8 = if (which == .old) .{ "old.js", "new.js" } else .{ "new.js", "old.js" };
+    const text = try readTestFile(try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dest, js[0] }), &buf);
+    try t.expectEqualStrings(if (which == .old) "old-valid" else "new-complete", text);
+    var st: c.struct_stat = undefined;
+    try t.expect(c.lstat(try std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}", .{ dest, js[1] }, 0), &st) != 0);
 }
 
 fn stageCount(base: []const u8) usize {
@@ -691,7 +697,7 @@ test "archive write ENOSPC permission flush and close failures preserve old vers
         defer t.allocator.free(dest);
         var ops: FaultWriteOps = .{ .failure = case.failure };
         try t.expectError(case.expected, beginV2WithOps(dir.path(), &ops));
-        try expectOld(dest);
+        try expectTree(dest, .old);
         try t.expectEqual(@as(usize, 0), stageCount(dir.path()));
     }
 }
@@ -723,20 +729,20 @@ test "archive install OOM leaves the old tree and no stage" {
     defer man.deinit();
     var ops: PosixWriteOps = .{};
 
-    var baseline = t.FailingAllocator.init(t.allocator, .{});
+    var baseline = t.FailingAllocator.init(testalloc.no_resize, .{});
     var baseline_tx = try beginWithOps(baseline.allocator(), dir.path(), &arc, &man, &ops);
     const allocation_count = baseline.alloc_index;
     baseline_tx.deinit();
     try t.expect(allocation_count > 6);
 
     for (0..allocation_count) |fail_index| {
-        var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = fail_index });
+        var failing = t.FailingAllocator.init(testalloc.no_resize, .{ .fail_index = fail_index });
         if (beginWithOps(failing.allocator(), dir.path(), &arc, &man, &ops)) |tx_value| {
             var tx = tx_value;
             tx.deinit();
         } else |_| {}
         try t.expect(failing.has_induced_failure);
-        try expectOld(dest);
+        try expectTree(dest, .old);
         try t.expectEqual(@as(usize, 0), stageCount(dir.path()));
     }
 }
@@ -749,21 +755,17 @@ test "helper refusal cleans only the staged candidate" {
     var tx = try beginV2(dir.path());
     try tx.rollback();
     defer tx.deinit();
-    try expectOld(dest);
+    try expectTree(dest, .old);
     try t.expectEqual(@as(usize, 0), stageCount(dir.path()));
 }
 
 test "helper candidate validation refuses missing assets identity and version" {
     var dir = try TestDir.init();
     defer dir.deinit();
-    const man_path = try std.fmt.allocPrint(t.allocator, "{s}/manifest.json", .{dir.path()});
-    defer t.allocator.free(man_path);
-    try writeTestFile(man_path, manifest_v2);
+    try put(dir.path(), "manifest.json", manifest_v2);
 
     try t.expectError(error.MissingAsset, validateDirectory(t.allocator, dir.path(), test_id, "2", "Transaction Test"));
-    const asset = try std.fmt.allocPrint(t.allocator, "{s}/new.js", .{dir.path()});
-    defer t.allocator.free(asset);
-    try writeTestFile(asset, "new");
+    try put(dir.path(), "new.js", "new");
     try t.expectError(error.IdentityMismatch, validateDirectory(t.allocator, dir.path(), "other@sketerm.test", "2", "Transaction Test"));
     try t.expectError(error.VersionMismatch, validateDirectory(t.allocator, dir.path(), test_id, "3", "Transaction Test"));
 }
@@ -771,14 +773,10 @@ test "helper candidate validation refuses missing assets identity and version" {
 test "helper candidate validation accepts an asset at the size limit and names an oversize one" {
     var dir = try TestDir.init();
     defer dir.deinit();
-    const man_path = try std.fmt.allocPrint(t.allocator, "{s}/manifest.json", .{dir.path()});
-    defer t.allocator.free(man_path);
-    try writeTestFile(man_path, manifest_v2);
-    const asset = try std.fmt.allocPrint(t.allocator, "{s}/new.js", .{dir.path()});
-    defer t.allocator.free(asset);
-    try writeTestFile(asset, "new");
+    try put(dir.path(), "manifest.json", manifest_v2);
+    try put(dir.path(), "new.js", "new");
     var asset_z_buf: [MAX_PATH]u8 = undefined;
-    const asset_z = try pathz.pathZ(&asset_z_buf, asset);
+    const asset_z = try std.fmt.bufPrintSentinel(&asset_z_buf, "{s}/new.js", .{dir.path()}, 0);
 
     // Sparse: only st_size matters to the check, so no bytes are written.
     try t.expectEqual(@as(c_int, 0), c.truncate(asset_z, @intCast(MAX_ASSET)));
@@ -796,9 +794,7 @@ test "crash leftovers are cleaned under the same-extension lock" {
     const stale = try std.fmt.allocPrint(t.allocator, "{s}/.{s}.sketerm-stage-crashed", .{ dir.path(), test_id });
     defer t.allocator.free(stale);
     try mkdirAll(stale);
-    const marker = try std.fmt.allocPrint(t.allocator, "{s}/partial", .{stale});
-    defer t.allocator.free(marker);
-    try writeTestFile(marker, "partial");
+    try put(stale, "partial", "partial");
 
     var tx = try beginV2(dir.path());
     defer tx.deinit();
@@ -806,7 +802,7 @@ test "crash leftovers are cleaned under the same-extension lock" {
     var st: c.struct_stat = undefined;
     try t.expect(c.lstat(try pathz.pathZ(&stale_z_buf, stale), &st) != 0);
     try t.expectEqual(@as(usize, 1), stageCount(dir.path()));
-    try expectOld(dest);
+    try expectTree(dest, .old);
 }
 
 test "same-extension concurrent installs do not share or delete a stage" {
@@ -818,93 +814,10 @@ test "same-extension concurrent installs do not share or delete a stage" {
     try t.expectEqual(@as(usize, 1), stageCount(dir.path()));
 }
 
-test "successful upgrade atomically replaces and then removes the old tree" {
-    var dir = try TestDir.init();
-    defer dir.deinit();
-    const dest = try setupOld(dir.path());
-    defer t.allocator.free(dest);
-    var tx = try beginV2(dir.path());
-    defer tx.deinit();
-    try tx.commit();
-    const new_path = try std.fmt.allocPrint(t.allocator, "{s}/new.js", .{dest});
-    defer t.allocator.free(new_path);
-    var buf: [32]u8 = undefined;
-    try t.expectEqualStrings("new-complete", try readTestFile(new_path, &buf));
-    try t.expectEqual(@as(usize, 1), stageCount(dir.path()));
-    try tx.finish();
-    try t.expectEqual(@as(usize, 0), stageCount(dir.path()));
-    const old_path = try std.fmt.allocPrint(t.allocator, "{s}/old.js", .{dest});
-    defer t.allocator.free(old_path);
-    var old_z_buf: [MAX_PATH]u8 = undefined;
-    var st: c.struct_stat = undefined;
-    try t.expect(c.lstat(try pathz.pathZ(&old_z_buf, old_path), &st) != 0);
-}
-
-test "rejected committed upgrade rolls back the old tree" {
-    var dir = try TestDir.init();
-    defer dir.deinit();
-    const dest = try setupOld(dir.path());
-    defer t.allocator.free(dest);
-    var tx = try beginV2(dir.path());
-    defer tx.deinit();
-    try tx.commit();
-    try tx.rollback();
-    try expectOld(dest);
-    try t.expectEqual(@as(usize, 0), stageCount(dir.path()));
-    const new_path = try std.fmt.allocPrint(t.allocator, "{s}/new.js", .{dest});
-    defer t.allocator.free(new_path);
-    var new_z_buf: [MAX_PATH]u8 = undefined;
-    var st: c.struct_stat = undefined;
-    try t.expect(c.lstat(try pathz.pathZ(&new_z_buf, new_path), &st) != 0);
-}
-
 /// A filesystem with no RENAME_EXCHANGE (NFS, CIFS, old overlayfs upper,
 /// HFS+): the syscall is refused, never attempted.
 fn testExchangeUnsupported(_: [*:0]const u8, _: [*:0]const u8) platform.RenameExchangeResult {
     return .unsupported;
-}
-
-test "an upgrade completes on a filesystem without RENAME_EXCHANGE" {
-    var dir = try TestDir.init();
-    defer dir.deinit();
-    const dest = try setupOld(dir.path());
-    defer t.allocator.free(dest);
-    var tx = try beginV2(dir.path());
-    tx.exchange = testExchangeUnsupported;
-    defer tx.deinit();
-    try tx.commit();
-    const new_path = try std.fmt.allocPrint(t.allocator, "{s}/new.js", .{dest});
-    defer t.allocator.free(new_path);
-    var buf: [32]u8 = undefined;
-    try t.expectEqualStrings("new-complete", try readTestFile(new_path, &buf));
-    // The old tree waits at the stage path, exactly as after an exchange.
-    try t.expectEqual(@as(usize, 1), stageCount(dir.path()));
-    try tx.finish();
-    try t.expectEqual(@as(usize, 0), stageCount(dir.path()));
-    const old_path = try std.fmt.allocPrint(t.allocator, "{s}/old.js", .{dest});
-    defer t.allocator.free(old_path);
-    var old_z_buf: [MAX_PATH]u8 = undefined;
-    var st: c.struct_stat = undefined;
-    try t.expect(c.lstat(try pathz.pathZ(&old_z_buf, old_path), &st) != 0);
-}
-
-test "a rejected upgrade rolls back without RENAME_EXCHANGE" {
-    var dir = try TestDir.init();
-    defer dir.deinit();
-    const dest = try setupOld(dir.path());
-    defer t.allocator.free(dest);
-    var tx = try beginV2(dir.path());
-    tx.exchange = testExchangeUnsupported;
-    defer tx.deinit();
-    try tx.commit();
-    try tx.rollback();
-    try expectOld(dest);
-    try t.expectEqual(@as(usize, 0), stageCount(dir.path()));
-    const new_path = try std.fmt.allocPrint(t.allocator, "{s}/new.js", .{dest});
-    defer t.allocator.free(new_path);
-    var new_z_buf: [MAX_PATH]u8 = undefined;
-    var st: c.struct_stat = undefined;
-    try t.expect(c.lstat(try pathz.pathZ(&new_z_buf, new_path), &st) != 0);
 }
 
 /// A home whose directory fsync is refused (FUSE, NFS, CIFS): EROFS is
@@ -914,28 +827,31 @@ fn testSyncDirRefused(_: [*:0]const u8) c_int {
     return -1;
 }
 
-test "an upgrade completes on a filesystem whose directory fsync fails" {
-    var dir = try TestDir.init();
-    defer dir.deinit();
-    const dest = try setupOld(dir.path());
-    defer t.allocator.free(dest);
-    var tx = try beginV2(dir.path());
-    tx.sync_dir = testSyncDirRefused;
-    defer tx.deinit();
-    // The rename has committed by the time the directory is synced, so a
-    // refused sync must not roll the new tree back out.
-    try tx.commit();
-    try tx.finish();
-    const new_path = try std.fmt.allocPrint(t.allocator, "{s}/new.js", .{dest});
-    defer t.allocator.free(new_path);
-    var buf: [32]u8 = undefined;
-    try t.expectEqualStrings("new-complete", try readTestFile(new_path, &buf));
-    try t.expectEqual(@as(usize, 0), stageCount(dir.path()));
-    const old_path = try std.fmt.allocPrint(t.allocator, "{s}/old.js", .{dest});
-    defer t.allocator.free(old_path);
-    var old_z_buf: [MAX_PATH]u8 = undefined;
-    var st: c.struct_stat = undefined;
-    try t.expect(c.lstat(try pathz.pathZ(&old_z_buf, old_path), &st) != 0);
+test "an upgrade ends with one whole tree and no stage, accepted or not, whatever the filesystem refuses" {
+    const Fs = struct { exchange: @FieldType(Transaction, "exchange") = platform.renameExchange, sync_dir: @FieldType(Transaction, "sync_dir") = posixSyncDir };
+    for ([_]Fs{
+        .{},
+        .{ .exchange = testExchangeUnsupported },
+        // The rename has committed by the time the directory is synced, so a
+        // refused sync must not roll the new tree back out.
+        .{ .sync_dir = testSyncDirRefused },
+    }) |fs| for ([_]bool{ true, false }) |accepted| {
+        var dir = try TestDir.init();
+        defer dir.deinit();
+        const dest = try setupOld(dir.path());
+        defer t.allocator.free(dest);
+        var tx = try beginV2(dir.path());
+        defer tx.deinit();
+        tx.exchange = fs.exchange;
+        tx.sync_dir = fs.sync_dir;
+        try tx.commit();
+        try expectTree(dest, .new);
+        // The old tree waits at the stage path.
+        try t.expectEqual(@as(usize, 1), stageCount(dir.path()));
+        if (accepted) try tx.finish() else try tx.rollback();
+        try expectTree(dest, if (accepted) .new else .old);
+        try t.expectEqual(@as(usize, 0), stageCount(dir.path()));
+    };
 }
 
 test "tree walks refuse a directory nested deeper than they will recurse" {
