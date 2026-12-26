@@ -38,7 +38,9 @@ More rules keep the only copy of something, each with a test in `mux/jobs/oddfs_
 - A move looks for the source's temporary name in the copy before it deletes (`CrossCopy.isSource`, and
   `sourceWithin` for a part of the source mounted deeper down): a network mount answers from memory, so a copy
   that "checks out" may be the source itself. It looks in every folder on another disk and in every one where a
-  file was there already instead of written (`trusted`), and opens such a file again after the source left.
+  file was there already instead of written (`trusted`), and opens such a file again after the source left. Behind
+  a mount such a file gets its own times again, and the source, looked at on its own disk, changes with it if the
+  two are one (`CrossCopy.tellBy`; never look through the mount). Where that says nothing it is copied anew.
 - A resumed copy drops nothing because its source is suddenly empty or another folder (`pruneStage`): that is what
   an unmounted disk looks like.
 - From 20 files on nothing is synced by itself: one sync of the disk (`mux/jobs/settle.zig`; for a daemon the

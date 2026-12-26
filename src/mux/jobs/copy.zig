@@ -221,7 +221,7 @@ fn seedPrefix(sfd: c_int, dst: []const u8, source: *const c.struct_stat, dfd: c_
     return if (std.mem.eql(u8, &hash.finalResult(), &expected)) len else 0;
 }
 
-fn timesOf(st: *const c.struct_stat) [2]c.struct_timespec {
+pub fn timesOf(st: *const c.struct_stat) [2]c.struct_timespec {
     return if (@hasField(c.struct_stat, "st_mtim")) .{ st.st_atim, st.st_mtim } else .{ st.st_atimespec, st.st_mtimespec };
 }
 

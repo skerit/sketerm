@@ -525,7 +525,7 @@ pub fn onOwnDisk(fd: c_int) bool {
     return diskOf(fd).kind != .other;
 }
 
-const Disk = struct {
+pub const Disk = struct {
     kind: enum {
         other,
         journaled,

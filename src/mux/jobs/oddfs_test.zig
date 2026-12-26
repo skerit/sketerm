@@ -589,6 +589,39 @@ test "a cut into a network mount whose server shows parts of the source there de
     );
 }
 
+test "a cut into a network mount knows a file there that is the source file" {
+    try expect(other_box ++ mount_box ++
+        \\mkdir -p box/s/p box/d/p; echo same > box/s/p/f; echo g > box/s/p/g; echo one > box/s/one; touch box/d/p/f box/d/one
+        \\mount --bind box/s/p/f box/d/p/f; mount --bind box/s/one box/d/one; touch -d @1700000000.5 box/s/p/f box/s/one
+        \\cut() { job cross_copy $1/s/$3 $2/d/$3 '"delete_src":true,"resume":true' | sed "s,$PWD/,,"; echo $(cd box/s && cat p/f p/g one 2>/dev/null); }
+        \\mkdir mnt2; sshfs box:$PWD/box mnt2 -o ssh_command=$PWD/sftp
+        \\cut box mnt p; cut mnt box p; cut mnt mnt2 p; cut box mnt one; cut mnt box one
+        \\umount box/d/p/f box/d/one mnt2; rm box/d/p/f.skpart
+        \\# The same text in a file of its own is a copy.
+        \\echo same > box/d/p/f; echo one > box/d/one; cut box mnt p; cut mnt box one; cat box/d/p/* box/d/one
+        \\
+    ,
+        \\error: nothing was moved: f is a part of the source itself, reached another way
+        \\same g one
+        \\error: nothing was moved: f is a part of the source itself, reached another way
+        \\same g one
+        \\error: rename mnt2/d/p/f on local: operation not permitted
+        \\same g one
+        \\error: nothing was moved: one is the source itself, reached another way
+        \\same g one
+        \\error: nothing was moved: one is the source itself, reached another way
+        \\same g one
+        \\done
+        \\one
+        \\done
+        \\
+        \\same
+        \\g
+        \\one
+        \\
+    );
+}
+
 test "a cut of a folder into the one it is in replaces nothing before it is refused" {
     try expect(
         \\mkdir -p t/p/p; echo new > t/p/k; echo old > t/k; job cross_copy t/p t '"delete_src":true,"resume":true'; cat t/k t/p/k
