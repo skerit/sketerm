@@ -1058,182 +1058,112 @@ fn testExpectEofFor(fd: c_int, timeout_ms: i64) !void {
     }
 }
 
-test "transport: old daemon capability fails SOCKS CONNECT without stream_open" {
-    const t = std.testing;
-    var mux = try TestMuxPair.init("{\"proto\":6,\"negotiation\":1}");
-    defer mux.deinit();
-    try t.expect(!mux.conn.caps.stream_open);
+/// A running bridge between a fake daemon and one local client.
+const TestRig = struct {
+    mux: TestMuxPair,
+    bridge: Bridge,
+    runner: std.Thread,
+    local: c_int,
 
-    var bridge = Bridge.init(t.allocator);
-    defer bridge.deinit();
-    try bridge.listen(0);
-    bridge.setConn(&mux.conn);
-    const runner = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
-    defer {
-        bridge.requestStop();
-        runner.join();
+    /// `caps` goes into the daemon's welcome.
+    fn init(self: *TestRig, comptime caps: []const u8, public: bool) !void {
+        self.mux = try TestMuxPair.init("{\"proto\":6,\"negotiation\":1" ++ caps ++ "}");
+        errdefer self.mux.deinit();
+        self.bridge = Bridge.init(std.testing.allocator);
+        errdefer self.bridge.deinit();
+        self.bridge.public = public;
+        try self.bridge.listen(0);
+        self.bridge.setConn(&self.mux.conn);
+        self.local = try testConnectBridge(self.bridge.port);
+        errdefer _ = c.close(self.local);
+        self.runner = try std.Thread.spawn(.{}, Bridge.run, .{&self.bridge});
     }
 
-    const local = try testConnectBridge(bridge.port);
-    defer _ = c.close(local);
-    const request = [_]u8{
-        0x05, 0x01, 0x00,
-        0x05, 0x01, 0x00,
-        0x01, 127,  0,
-        0,    1,    0x01,
-        0xbb,
-    };
-    try testWriteAll(local, &request);
-    var got: [12]u8 = undefined;
-    try testReadExactFor(local, &got, 1_000);
-    try t.expectEqualSlices(u8, &socks5.methodReply(true), got[0..2]);
-    try t.expectEqualSlices(u8, &socks5.connectReply(.host_unreachable), got[2..]);
-    try testExpectEofFor(local, 1_000);
+    fn deinit(self: *TestRig) void {
+        _ = c.close(self.local);
+        self.bridge.requestStop();
+        self.runner.join();
+        self.bridge.deinit();
+        self.mux.deinit();
+    }
 
-    var pfd = c.struct_pollfd{ .fd = mux.daemon.fd, .events = c.POLLIN, .revents = 0 };
-    try t.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 50));
-}
+    fn expectLocal(self: *TestRig, want: []const u8) !void {
+        var got: [64]u8 = undefined;
+        try testReadExactFor(self.local, got[0..want.len], 1_000);
+        try std.testing.expectEqualSlices(u8, want, got[0..want.len]);
+    }
 
-test "transport: a public bridge asks only a daemon that can judge, and passes its refusal on" {
-    const t = std.testing;
-    const request = [_]u8{ 5, 1, 0, 5, 1, 0, 3, 9 } ++ "box.local".* ++ [_]u8{ 0, 80 };
-    for ([_]bool{ false, true }) |judges| {
-        var mux = try TestMuxPair.init(if (judges)
-            "{\"proto\":6,\"negotiation\":1,\"stream_open\":true,\"stream_open_public\":true}"
-        else
-            "{\"proto\":6,\"negotiation\":1,\"stream_open\":true}");
-        defer mux.deinit();
-        var bridge = Bridge.init(t.allocator);
-        defer bridge.deinit();
-        bridge.public = true;
-        try bridge.listen(0);
-        bridge.setConn(&mux.conn);
-        const runner = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
-        defer {
-            bridge.requestStop();
-            runner.join();
+    fn expectDaemonHearsNothing(self: *TestRig) !void {
+        var pfd = c.struct_pollfd{ .fd = self.mux.daemon.fd, .events = c.POLLIN, .revents = 0 };
+        try std.testing.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 50));
+    }
+};
+
+const GREETING = [_]u8{ 5, 1, 0 };
+/// A greeting and a CONNECT to 127.0.0.1:443, sent as one.
+const CONNECT_443 = GREETING ++ [_]u8{ 5, 1, 0, 1, 127, 0, 0, 1, 1, 0xbb };
+const CONNECT_NAME = GREETING ++ [_]u8{ 5, 1, 0, 3, 9 } ++ "box.local".* ++ [_]u8{ 0, 80 };
+
+test "transport: a refused CONNECT says why, and only a daemon that can answer is asked" {
+    const Case = struct { caps: []const u8, public: bool = false, asked: bool = true, answer: ?struct { wire.FrameType, []const u8 } = null, reply: socks5.Rep };
+    inline for ([_]Case{
+        // Older daemons: asked for a public address only, one would have connected.
+        .{ .caps = "", .asked = false, .reply = .host_unreachable },
+        .{ .caps = ",\"stream_open\":true", .public = true, .asked = false, .reply = .host_unreachable },
+        .{ .caps = ",\"stream_open\":true,\"stream_open_public\":true", .public = true, .reply = .not_allowed, .answer = .{ .stream_reply, "{\"req\":1,\"ok\":false,\"why\":\"" ++ wire.STREAM_NOT_PUBLIC ++ "\"}" } },
+        .{ .caps = ",\"stream_open\":true", .reply = .host_unreachable, .answer = .{ .err, "{\"error\":\"unknown frame\"}" } },
+    }) |case| {
+        errdefer std.debug.print("the daemon's welcome has: {s}\n", .{case.caps});
+        var rig: TestRig = undefined;
+        try rig.init(case.caps, case.public);
+        defer rig.deinit();
+        try testWriteAll(rig.local, if (case.public) &CONNECT_NAME else &CONNECT_443);
+        if (case.answer) |answer| {
+            const open = try rig.mux.daemon.recvExpectFor(&.{.stream_open}, 1_000);
+            defer open.deinit(std.testing.allocator);
+            try std.testing.expectEqual(case.public, std.mem.indexOf(u8, open.payload, "\"public\":true") != null);
+            try rig.mux.daemon.sendFrame(answer[0], answer[1]);
         }
-        const local = try testConnectBridge(bridge.port);
-        defer _ = c.close(local);
-        try testWriteAll(local, &request);
-        if (judges) {
-            const open = try mux.daemon.recvExpectFor(&.{.stream_open}, 1_000);
-            defer open.deinit(t.allocator);
-            try t.expect(std.mem.indexOf(u8, open.payload, "\"public\":true") != null);
-            try mux.daemon.sendFrame(.stream_reply, "{\"req\":1,\"ok\":false,\"why\":\"" ++ wire.STREAM_NOT_PUBLIC ++ "\"}");
-        }
-        var got: [12]u8 = undefined;
-        try testReadExactFor(local, &got, 1_000);
-        try t.expectEqualSlices(u8, &socks5.connectReply(if (judges) .not_allowed else .host_unreachable), got[2..]);
-        // The older daemon was never asked: it would have connected.
-        var pfd = c.struct_pollfd{ .fd = mux.daemon.fd, .events = c.POLLIN, .revents = 0 };
-        try t.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 50));
+        try rig.expectLocal(&(socks5.methodReply(true) ++ socks5.connectReply(case.reply)));
+        try testExpectEofFor(rig.local, 1_000);
+        try rig.expectDaemonHearsNothing();
     }
-}
-
-test "transport: generic daemon error fails the pending SOCKS CONNECT" {
-    const t = std.testing;
-    var mux = try TestMuxPair.init("{\"proto\":6,\"negotiation\":1,\"stream_open\":true}");
-    defer mux.deinit();
-    try t.expect(mux.conn.caps.stream_open);
-
-    var bridge = Bridge.init(t.allocator);
-    defer bridge.deinit();
-    try bridge.listen(0);
-    bridge.setConn(&mux.conn);
-    const runner = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
-    defer {
-        bridge.requestStop();
-        runner.join();
-    }
-
-    const local = try testConnectBridge(bridge.port);
-    defer _ = c.close(local);
-    const request = [_]u8{
-        0x05, 0x01, 0x00,
-        0x05, 0x01, 0x00,
-        0x01, 127,  0,
-        0,    1,    0x01,
-        0xbb,
-    };
-    try testWriteAll(local, &request);
-    var greeting: [2]u8 = undefined;
-    try testReadExactFor(local, &greeting, 1_000);
-    try t.expectEqualSlices(u8, &socks5.methodReply(true), &greeting);
-    const open = try mux.daemon.recvExpectFor(&.{.stream_open}, 1_000);
-    open.deinit(t.allocator);
-    try mux.daemon.sendFrame(.err, "{\"error\":\"unknown frame\"}");
-
-    var failed: [10]u8 = undefined;
-    try testReadExactFor(local, &failed, 1_000);
-    try t.expectEqualSlices(u8, &socks5.connectReply(.host_unreachable), &failed);
-    try testExpectEofFor(local, 1_000);
 }
 
 test "transport: capable daemon opens a successful stream" {
     const t = std.testing;
-    var mux = try TestMuxPair.init("{\"proto\":6,\"negotiation\":1,\"stream_open\":true}");
-    defer mux.deinit();
-    try t.expect(mux.conn.caps.stream_open);
+    var rig: TestRig = undefined;
+    try rig.init(",\"stream_open\":true", false);
+    defer rig.deinit();
+    const daemon = &rig.mux.daemon;
+    try testWriteAll(rig.local, &(CONNECT_443 ++ "early".*));
+    try rig.expectLocal(&socks5.methodReply(true));
 
-    var bridge = Bridge.init(t.allocator);
-    defer bridge.deinit();
-    try bridge.listen(0);
-    bridge.setConn(&mux.conn);
-    const runner = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
-    defer {
-        bridge.requestStop();
-        runner.join();
-    }
-
-    const local = try testConnectBridge(bridge.port);
-    defer _ = c.close(local);
-    const request = [_]u8{
-        0x05, 0x01, 0x00,
-        0x05, 0x01, 0x00,
-        0x01, 127,  0,
-        0,    1,    0x01,
-        0xbb,
-    } ++ "early".*;
-    try testWriteAll(local, &request);
-    var greeting: [2]u8 = undefined;
-    try testReadExactFor(local, &greeting, 1_000);
-    try t.expectEqualSlices(u8, &socks5.methodReply(true), &greeting);
-
-    const open = try mux.daemon.recvExpectFor(&.{.stream_open}, 1_000);
+    const open = try daemon.recvExpectFor(&.{.stream_open}, 1_000);
     defer open.deinit(t.allocator);
     const Open = struct { req: u32, host: []const u8, port: u16 };
     var parsed = try std.json.parseFromSlice(Open, t.allocator, open.payload, .{});
     defer parsed.deinit();
     try t.expectEqualStrings("127.0.0.1", parsed.value.host);
     try t.expectEqual(@as(u16, 443), parsed.value.port);
-    const req_id = parsed.value.req;
 
     const chan: u32 = 17;
     var open_buf: [5]u8 = undefined;
-    try mux.daemon.sendFrame(.chan_open, wire.encodeChanOpen(&open_buf, chan, .tcp_forward));
+    try daemon.sendFrame(.chan_open, wire.encodeChanOpen(&open_buf, chan, .tcp_forward));
     var reply_buf: [96]u8 = undefined;
-    const reply = try std.fmt.bufPrint(&reply_buf, "{{\"req\":{d},\"ok\":true,\"chan\":{d}}}", .{ req_id, chan });
-    try mux.daemon.sendFrame(.stream_reply, reply);
+    try daemon.sendFrame(.stream_reply, try std.fmt.bufPrint(&reply_buf, "{{\"req\":{d},\"ok\":true,\"chan\":{d}}}", .{ parsed.value.req, chan }));
 
-    const early = try mux.daemon.recvExpectFor(&.{.chan_data}, 1_000);
+    const early = try daemon.recvExpectFor(&.{.chan_data}, 1_000);
     defer early.deinit(t.allocator);
     try t.expectEqual(chan, wire.decodeChanId(early.payload).?);
     try t.expectEqualStrings("early", early.payload[4..]);
 
-    var data: [4 + "remote".len]u8 = undefined;
-    var data_hdr: [4]u8 = undefined;
-    @memcpy(data[0..4], wire.putChanHeader(&data_hdr, chan));
-    @memcpy(data[4..], "remote");
-    try mux.daemon.sendFrame(.chan_data, &data);
-    var close_hdr: [4]u8 = undefined;
-    try mux.daemon.sendFrame(.chan_close, wire.putChanHeader(&close_hdr, chan));
-
-    var got: [10 + "remote".len]u8 = undefined;
-    try testReadExactFor(local, &got, 1_000);
-    try t.expectEqualSlices(u8, &socks5.connectReply(.ok), got[0..10]);
-    try t.expectEqualStrings("remote", got[10..]);
-    try testExpectEofFor(local, 1_000);
+    var hdr: [4]u8 = undefined;
+    const id = wire.putChanHeader(&hdr, chan)[0..4].*;
+    try daemon.sendFrame(.chan_data, &(id ++ "remote".*));
+    try daemon.sendFrame(.chan_close, &id);
+    try rig.expectLocal(&(socks5.connectReply(.ok) ++ "remote".*));
+    try testExpectEofFor(rig.local, 1_000);
 }
 
 test "transport: wakeup setup failure closes the listener" {
@@ -1309,33 +1239,19 @@ test "transport: a stream_reply with no req cannot hijack a session mid-handshak
     // `stream_reply` would otherwise mark it tunneled and write a
     // CONNECT success for a request the client never made.
     const t = std.testing;
-    var mux = try TestMuxPair.init("{\"proto\":6,\"negotiation\":1,\"stream_open\":true}");
-    defer mux.deinit();
-
-    var bridge = Bridge.init(t.allocator);
-    defer bridge.deinit();
-    try bridge.listen(0);
-    bridge.setConn(&mux.conn);
-    const runner = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
-    defer {
-        bridge.requestStop();
-        runner.join();
-    }
-
-    const local = try testConnectBridge(bridge.port);
-    defer _ = c.close(local);
+    var rig: TestRig = undefined;
+    try rig.init(",\"stream_open\":true", false);
+    defer rig.deinit();
     // Greeting only: the session is active, pre-CONNECT, req_id 0.
-    try testWriteAll(local, &.{ 0x05, 0x01, 0x00 });
-    var greeting: [2]u8 = undefined;
-    try testReadExactFor(local, &greeting, 1_000);
-    try t.expectEqualSlices(u8, &socks5.methodReply(true), &greeting);
+    try testWriteAll(rig.local, &GREETING);
+    try rig.expectLocal(&socks5.methodReply(true));
 
-    try mux.daemon.sendFrame(.stream_reply, "{\"ok\":true,\"chan\":9}");
+    try rig.mux.daemon.sendFrame(.stream_reply, "{\"ok\":true,\"chan\":9}");
 
-    var pfd = c.struct_pollfd{ .fd = local, .events = c.POLLIN, .revents = 0 };
+    var pfd = c.struct_pollfd{ .fd = rig.local, .events = c.POLLIN, .revents = 0 };
     try t.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 200));
     // Nobody waits for that connection, so the daemon is told to end it.
-    const close = try mux.daemon.recvExpectFor(&.{.chan_close}, 1_000);
+    const close = try rig.mux.daemon.recvExpectFor(&.{.chan_close}, 1_000);
     defer close.deinit(t.allocator);
     try t.expectEqual(@as(?u32, 9), wire.decodeChanId(close.payload));
 }
@@ -1417,31 +1333,35 @@ test "egress close interrupts the published mux endpoint" {
 
 /// A connect to a host that is not answering: it blocks, and nothing
 /// published to `cancel` can interrupt it.
-var test_connect_entered = std.atomic.Value(bool).init(false);
-var test_connect_until = std.atomic.Value(i64).init(0);
+const TestBlockedConnect = struct {
+    var entered: std.atomic.Value(bool) = .init(false);
+    var returned: std.atomic.Value(bool) = .init(false);
+    var until: std.atomic.Value(i64) = .init(0);
 
-fn testBlockingConnect(_: std.mem.Allocator, _: ?[]const u8) ?client.Conn {
-    test_connect_entered.store(true, .release);
-    while (clock.nowMs() < test_connect_until.load(.acquire)) _ = c.usleep(2_000);
-    return null;
-}
+    fn connect(_: std.mem.Allocator, _: ?[]const u8) ?client.Conn {
+        entered.store(true, .release);
+        while (clock.nowMs() < until.load(.acquire)) _ = c.usleep(2_000);
+        returned.store(true, .release);
+        return null;
+    }
+};
 
 test "closing an egress parked in its connect does not wait for the connect" {
     // Deleting an egress container while its host is unreachable used to
     // join a worker that had not published a cancellable fd yet, from the
     // GTK main thread: the whole GUI froze for the connect timeout.
     const t = std.testing;
-    const egress = Egress.create(t.allocator, "test", testBlockingConnect) orelse
+    const egress = Egress.create(t.allocator, "test", TestBlockedConnect.connect) orelse
         return error.TestUnexpectedResult;
-    test_connect_entered.store(false, .release);
-    test_connect_until.store(clock.nowMs() + 800, .release);
+    TestBlockedConnect.entered.store(false, .release);
+    TestBlockedConnect.returned.store(false, .release);
+    TestBlockedConnect.until.store(clock.nowMs() + 5_000, .release);
     const thread = try testSpawnJoinable(egress);
     defer thread.join();
-    while (!test_connect_entered.load(.acquire)) _ = c.usleep(1_000);
-
-    const start = clock.nowMs();
+    defer TestBlockedConnect.until.store(0, .release);
+    while (!TestBlockedConnect.entered.load(.acquire)) _ = c.usleep(1_000);
     egress.close();
-    try t.expect(clock.nowMs() - start < 300);
+    try t.expect(!TestBlockedConnect.returned.load(.acquire));
 }
 
 /// Hands out the near ends of two socketpairs, one per dial.
