@@ -710,6 +710,8 @@ pub fn saveFsJob(self: *Daemon, job: *FsJob) !void {
         .files_done = job.files_done,
         .files_total = job.files_total,
         .message = job.message[0..job.message_len],
+        // Of a preview it is what the file says, which no record keeps.
+        .text = if (job.op == .copy or job.op == .cross_copy) job.done_text[0..job.done_text_len] else "",
         .error_kind = job.err_kind[0..job.err_kind_len],
         .client_token = job.client_token,
         .transfer_token = job.transfer_token,
@@ -736,8 +738,7 @@ fn settleInstalled(self: *Daemon, job: *FsJob) bool {
     var kept: copy_stage.Kept = .{};
     // A half-built folder that is left is too much to delete here: `sweepCopyTrees`.
     _ = journal.settleTree(&buf, &kept) catch null;
-    job.done_text_len = @min(kept.len, job.done_text.len);
-    @memcpy(job.done_text[0..job.done_text_len], kept.text()[0..job.done_text_len]);
+    job.setDoneText(kept.text());
     job.setMessage(job.done_text[0..job.done_text_len]);
     return true;
 }
@@ -981,6 +982,7 @@ pub fn restoredFsJob(self: *Daemon, rec: fsjournal.Record, op: FsJob.Op, state: 
         .cancel_pending = fsjournal.cancelRequested(self.fs_job_dir, rec.id),
     };
     job.setMessage(rec.message);
+    job.setDoneText(rec.text);
     setFsJobErrorKind(job, rec.error_kind);
     job.setPhase(rec.phase);
     job.sweep_tree = hasStages(self, job);
@@ -1169,6 +1171,7 @@ pub fn refreshDetachedFsJobs(self: *Daemon) void {
             job.state = .done;
             job.cancel_pending = false;
             job.setMessage(parsed.value.message);
+            job.setDoneText(parsed.value.text);
             _ = fsjournal.clearCancel(self.fs_job_dir, job.id);
             fsJobEmit(self, job, "done");
         } else if (std.mem.eql(u8, state, "canceled")) {
@@ -1780,8 +1783,7 @@ pub fn fsJobLine(self: *Daemon, job: *FsJob, line: []const u8) void {
         job.done_path_len = @min(e.path.len, job.done_path.len);
         @memcpy(job.done_path[0..job.done_path_len], e.path[0..job.done_path_len]);
         job.done_kept = e.keep;
-        job.done_text_len = @min(e.text.len, job.done_text.len);
-        @memcpy(job.done_text[0..job.done_text_len], e.text[0..job.done_text_len]);
+        job.setDoneText(e.text);
         if (job.owns_dst or job.owns_src or FsJob.producesAsset(job.op)) armAssetCleanup(job);
         if (!moveHelperOwnsJournal(job)) {
             saveFsJob(self, job) catch {
@@ -1855,6 +1857,7 @@ pub fn fsJobExited(self: *Daemon, job: *FsJob) void {
                     job.files_total = @max(job.files_total, parsed.value.files_total);
                     job.setPhase(parsed.value.phase);
                     job.setMessage(parsed.value.message);
+                    job.setDoneText(parsed.value.text);
                     setFsJobErrorKind(job, parsed.value.error_kind);
                     if (std.mem.eql(u8, parsed.value.state, "done") or
                         std.mem.eql(u8, parsed.value.state, "canceled"))
@@ -2131,6 +2134,35 @@ test "a Replace killed after its swap is done, and says where the old folder is"
         try t.expect(c.unlink(mine) == 0 and c.rmdir(try std.fmt.bufPrintSentinel(&bufs[3], "{s} (old)", .{old}, 0)) == 0);
     }
     _ = c.chmod(trash, 0o700);
+}
+
+test "what a cut left in the source is told also when the daemon died before its end" {
+    const t = std.testing;
+    const td = @import("../util/pathz.zig").TempDir.make("job-text") orelse return error.SkipZigTest;
+    defer td.remove();
+    const told = "a was not moved: it may be the same file as the one there";
+    for ([_]bool{ true, false }) |restart| {
+        var empty: [0]u8 = .{};
+        var d = Daemon{ .allocator = t.allocator, .listen_fd = -1, .sock_path = &empty, .fs_job_dir = @constCast(td.path()) };
+        defer {
+            for (d.fs_jobs.items) |job| job.deinit(false);
+            d.fs_jobs.deinit(t.allocator);
+        }
+        var rec = fsjournal.Record{ .id = 9, .op = "cross_copy", .src = "/s", .dst = "/d", .delete_src = true, .pid = std.math.maxInt(c.pid_t) };
+        if (!restart) _ = restoredFsJob(&d, rec, .cross_copy, .running) orelse return error.OutOfMemory;
+        rec.state = "done";
+        rec.text = told;
+        try fsjournal.save(td.path(), rec);
+        if (restart) restoreFsJobs(&d) else refreshDetachedFsJobs(&d);
+        const job = d.fs_jobs.items[0];
+        try t.expectEqual(FsJob.State.done, job.state);
+        try t.expectEqualStrings(told, job.done_text[0..job.done_text_len]);
+        try saveFsJob(&d, job);
+        var path_buf: [512]u8 = undefined;
+        const saved = try fsjournal.load(t.allocator, try std.fmt.bufPrint(&path_buf, "{s}/9.json", .{td.path()}));
+        defer saved.deinit();
+        try t.expectEqualStrings(told, saved.value.text);
+    }
 }
 
 test "a restored job is adopted from its helper, never from a process that took the pid" {

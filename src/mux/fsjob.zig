@@ -277,6 +277,7 @@ const DurableState = struct {
     delete_started: bool = false,
     error_kind: Str(64) = .{},
     message: Str(MESSAGE_MAX) = .{},
+    text: Str(LOST_MAX) = .{},
     defer_terminal: bool = false,
     terminal_event: Str(32 * 1024) = .{},
 };
@@ -311,6 +312,8 @@ pub fn emit(value: anytype) void {
 
 /// The longest message a job reports; it may quote a file name.
 const MESSAGE_MAX = 512;
+/// The longest `Progress.lostText`.
+const LOST_MAX = 900;
 
 pub fn emitError(raw: []const u8) u8 {
     var buf: [MESSAGE_MAX]u8 = undefined;
@@ -702,6 +705,7 @@ fn saveHelperJournal(allocator: std.mem.Allocator, spec: Spec, state: []const u8
         .files_done = @max(old_files_done, durable_state.progress.files_done),
         .files_total = @max(old_files_total, durable_state.progress.files_total),
         .message = message,
+        .text = if (std.mem.eql(u8, saved_state, "done")) durable_state.text.slice() else "",
         .error_kind = error_kind,
         .client_token = spec.client_token,
         .transfer_token = spec.transfer_token,
@@ -777,7 +781,10 @@ pub fn persistCrossPhase(spec: Spec, phase: []const u8, progress: *const Progres
 /// Terminal event of a copy job. Its shape is shared by the file and
 /// the tree path so the two can never drift.
 pub fn emitCopyDone(progress: *const Progress) void {
-    var lost: [900]u8 = undefined;
+    var lost: [LOST_MAX]u8 = undefined;
+    const text = progress.lostText(&lost);
+    // Also for the record: nobody hears the event when the daemon is gone.
+    durable_state.text.set(text);
     emit(.{
         .ev = "done",
         .done = progress.done,
@@ -785,7 +792,7 @@ pub fn emitCopyDone(progress: *const Progress) void {
         .resumed_from = progress.resumed,
         .files_done = progress.entries_done,
         .files_total = progress.entries_total,
-        .text = progress.lostText(&lost),
+        .text = text,
     });
 }
 

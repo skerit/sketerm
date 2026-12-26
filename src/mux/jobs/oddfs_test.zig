@@ -509,6 +509,7 @@ test "a folder moved into one that holds a part of it, mounted there, deletes no
         \\onto s d/p/sub
         \\touch d/p/x; onto s/p/x d/p/x
         \\ln s/p/x twin; onto s/p/x d/p/x
+        \\grep -o '"text":"x was not moved' jobs/1.json # for whoever asks when the daemon is gone
         \\# Other names of the source's files are no part of it, on the same disk or another mount of it.
         \\cp -al s/p s/links; ln s/links/x s/links/z; mkdir -p l l2/links; cp -al s/links l; mount --bind l l2
         \\job cross_copy s/links l2/links '"resume":true,"delete_src":true'; umount l2; ls -A s; stat -c '%h %n' l/links/x l/links/z
@@ -533,6 +534,7 @@ test "a folder moved into one that holds a part of it, mounted there, deletes no
         \\./x
         \\done, but x was not moved: it may be the same file as the one there
         \\./x
+        \\"text":"x was not moved
         \\done
         \\p
         \\4 l/links/x

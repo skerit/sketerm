@@ -3062,6 +3062,12 @@ pub const FsJob = struct {
         self.message_len = n;
     }
 
+    /// What the `done` event says beside its numbers.
+    pub fn setDoneText(self: *FsJob, text: []const u8) void {
+        self.done_text_len = @min(text.len, self.done_text.len);
+        @memcpy(self.done_text[0..self.done_text_len], text[0..self.done_text_len]);
+    }
+
     pub fn setPhase(self: *FsJob, phase: []const u8) void {
         const n = @min(phase.len, self.phase.len);
         @memcpy(self.phase[0..n], phase[0..n]);

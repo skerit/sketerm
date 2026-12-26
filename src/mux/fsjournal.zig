@@ -62,6 +62,8 @@ pub const Record = struct {
     files_done: u64 = 0,
     files_total: u64 = 0,
     message: []const u8 = "",
+    /// What a copy that is done has to tell: what stayed behind or did not come along.
+    text: []const u8 = "",
     /// Structured terminal cause used by clients to decide whether an
     /// automatic retry is safe (for example "transport" or "permanent").
     error_kind: []const u8 = "",
