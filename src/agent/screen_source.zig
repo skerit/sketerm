@@ -1212,6 +1212,17 @@ const Rig = struct {
         try self.initWith(cols, rows, try grammar.testAdapter());
     }
 
+    /// With an app that has started and waits for a prompt, a second in.
+    fn open(self: *Rig, cols: u16, rows: u16) !void {
+        try self.init(cols, rows);
+        errdefer self.deinit();
+        self.write("\x1b]0;\xe2\x9c\xb3 Claude Code\x07banner\r\n" ++ live);
+        try self.feed(0);
+        try t.expectEqual(vocab.State.starting, self.engine.state);
+        try self.engine.tick(1000);
+        try t.expectEqual(vocab.State.idle, self.engine.state);
+    }
+
     /// With the shipped adapter `file` (its measured declarations).
     fn initShipped(self: *Rig, cols: u16, rows: u16, file: []const u8) !void {
         for (@import("agent_adapters").shipped) |f| if (std.mem.eql(u8, f.file, file)) {
@@ -1277,13 +1288,8 @@ fn countKind(e: *const Engine, k: vocab.EventKind) usize {
 
 test "a turn: prompt, streamed answer, OSC 133 end, footer; done once with the final message" {
     var rig: Rig = undefined;
-    try rig.init(80, 24);
+    try rig.open(80, 24);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 Claude Code\x07banner\r\n" ++ live);
-    try rig.feed(0);
-    try t.expectEqual(vocab.State.starting, rig.engine.state);
-    try rig.engine.tick(1000);
-    try t.expectEqual(vocab.State.idle, rig.engine.state);
 
     rig.write("\x1b]133;A\x07\x1b]0;\xe2\x97\x90 Working\x07" ++ erase ++ "you: say hi\r\nPuttering\xe2\x80\xa6\r\n" ++ live);
     try rig.feed(1100);
@@ -1312,12 +1318,8 @@ test "a turn: prompt, streamed answer, OSC 133 end, footer; done once with the f
 
 test "an app that hangs inside a synchronized update is read after a while" {
     var rig: Rig = undefined;
-    try rig.init(80, 24);
+    try rig.open(80, 24);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 Claude Code\x07banner\r\n" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
-    try t.expectEqual(vocab.State.idle, rig.engine.state);
 
     rig.write("\x1b[?2026h\x1b]133;A\x07\x1b]0;\xe2\x97\x90 Working\x07" ++ erase ++ "you: say hi\r\nPuttering\xe2\x80\xa6\r\n" ++ live);
     try rig.feed(1100);
@@ -1338,11 +1340,8 @@ test "an app that hangs inside a synchronized update is read after a while" {
 
 test "a backlog applied in one burst yields the same records and one done" {
     var rig: Rig = undefined;
-    try rig.init(80, 24);
+    try rig.open(80, 24);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 Claude Code\x07banner\r\n" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     // Two whole turns, one feed.
     rig.write("\x1b]133;A\x07" ++ erase ++ "you: first\r\nclaude: one\r\nBrewed for 1s \xc2\xb7 done\r\n" ++ live ++
         "\x1b]133;C\x07\x1b]133;D\x07\x07" ++
@@ -1361,11 +1360,8 @@ test "a backlog applied in one burst yields the same records and one done" {
 
 test "a permission prompt is a pending interaction with one needs_input" {
     var rig: Rig = undefined;
-    try rig.init(80, 24);
+    try rig.open(80, 24);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     rig.write("\x1b]133;A\x07" ++ erase ++ "you: delete it\r\n" ++ live);
     try rig.feed(1100);
     rig.write(erase ++ "tool: Bash (rm notes.md)\r\nPermission Required: Bash command\r\n> rm notes.md\r\n" ++
@@ -1387,11 +1383,8 @@ test "a permission prompt is a pending interaction with one needs_input" {
 
 test "a subagent wait is not done; the continuation turn extends the same turn" {
     var rig: Rig = undefined;
-    try rig.init(80, 24);
+    try rig.open(80, 24);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     rig.write("\x1b]133;A\x07\x1b]0;\xe2\x97\x90 C\x07" ++ erase ++ "you: use a subagent\r\ntool: Explore (find it)\r\nclaude: searching\r\n" ++ live ++
         "\x1b]133;C\x07\x1b]133;D\x07\x07" ++ erase ++ "Waiting for 1 background agent to finish\r\n" ++ live);
     try rig.feed(1100);
@@ -1418,11 +1411,8 @@ test "a subagent wait is not done; the continuation turn extends the same turn" 
 
 test "a turn the app starts on its own extends the job; only a substantive reply wakes again" {
     var rig: Rig = undefined;
-    try rig.init(100, 30);
+    try rig.open(100, 30);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     const line = &@as([90:0]u8, @splat('s'));
     const summary = line ++ "\n" ++ line ++ "\n" ++ line ++ "\n" ++ line;
     rig.write("\x1b]133;A\x07\x1b]0;\xe2\x97\x90 C\x07" ++ erase ++ "you: summarize, ignore wakeups\r\ntool: Bash (sleep 20)\r\nclaude: " ++
@@ -1473,11 +1463,8 @@ test "a turn the app starts on its own extends the job; only a substantive reply
 
 test "a prompt queued while the app works: a preview until taken, then its own job; one done covers both" {
     var rig: Rig = undefined;
-    try rig.init(100, 30);
+    try rig.open(100, 30);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     rig.write("\x1b]133;A\x07\x1b]0;\xe2\x97\x90 C\x07" ++ erase ++ "you: write an essay\r\nclaude: The essay begins\r\n" ++ live);
     try rig.feed(1100);
     // As Claude Code 2.1.287 draws a prompt queued while it works: the
@@ -1625,11 +1612,8 @@ const live_agent_only = status_rows ++ "manual mode on\r\n  \xe2\x97\x8f main\r\
 
 test "every kind of background work holds the done: shells, a monitor, a background subagent" {
     var rig: Rig = undefined;
-    try rig.init(120, 40);
+    try rig.open(120, 40);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     rig.write("\x1b]133;A\x07\x1b]0;\xe2\x97\x90 C\x07" ++ erase ++ "you: start them, do not wait\r\n" ++ live);
     try rig.feed(1100);
     rig.write(erase ++ "tool: Bash (sleep 75; echo BG-SHELL-DONE)\r\nclaude: Started a shell, a monitor and a subagent.\r\n" ++ live_all);
@@ -1678,11 +1662,8 @@ test "the background count does not depend on the terminal's width" {
         .{ .cols = 200, .line = "manual mode on  \xc2\xb7  2 shells  \xc2\xb7  \xe2\x86\x93 to manage", .n = 2 },
     }) |c| {
         var rig: Rig = undefined;
-        try rig.init(c.cols, 30);
+        try rig.open(c.cols, 30);
         defer rig.deinit();
-        rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-        try rig.feed(0);
-        try rig.engine.tick(1000);
         rig.write("\x1b]133;A\x07\x1b]0;\xe2\x97\x90 C\x07" ++ erase ++ "you: run them in the background\r\nclaude: Both started.\r\n" ++ live ++
             "\x1b]133;C\x07\x1b]133;D\x07\x07\x1b]0;\xe2\x9c\xb3 C\x07" ++ erase ++ "Brewed for 3s \xc2\xb7 done\r\n" ++ status_rows);
         rig.write(c.line);
@@ -1697,11 +1678,8 @@ test "the background count does not depend on the terminal's width" {
 
 test "a background subagent alone holds the done, its row wrapped on a narrow terminal" {
     var rig: Rig = undefined;
-    try rig.init(48, 30);
+    try rig.open(48, 30);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     rig.write("\x1b]133;A\x07\x1b]0;\xe2\x97\x90 C\x07" ++ erase ++ "you: start a subagent\r\nclaude: Started.\r\n" ++ live_agent_only ++
         "\x1b]133;C\x07\x1b]133;D\x07\x07\x1b]0;\xe2\x9c\xb3 C\x07" ++ erase_7 ++ "Brewed for 3s \xc2\xb7 done\r\n" ++ live_agent_only);
     try rig.feed(1100);
@@ -1720,11 +1698,8 @@ test "a background subagent alone holds the done, its row wrapped on a narrow te
 
 test "claude /compact: a notice, never the summary, and only the command's own done" {
     var rig: Rig = undefined;
-    try rig.init(100, 30);
+    try rig.open(100, 30);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     rig.write("\x1b]133;A\x07\x1b]0;\xe2\x97\x90 C\x07" ++ erase ++ "you: summarize it\r\nclaude: " ++ summary_lines ++ "\r\nclaude: and that is all.\r\n" ++ live ++
         "\x1b]133;C\x07\x1b]133;D\x07\x07\x1b]0;\xe2\x9c\xb3 C\x07" ++ erase ++ "Cogitated for 10s \xc2\xb7 done\r\n" ++ live);
     try rig.feed(1100);
@@ -1758,11 +1733,8 @@ test "claude /compact: a notice, never the summary, and only the command's own d
 
 test "a clear-and-reprint never duplicates, shrinks or re-adds a turn" {
     var rig: Rig = undefined;
-    try rig.init(60, 6);
+    try rig.open(60, 6);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     rig.write("\x1b]133;A\x07" ++ erase ++ "you: old question\r\nclaude: old answer\r\nBrewed for 1s \xc2\xb7 done\r\n" ++ live ++
         "\x1b]133;C\x07\x1b]133;D\x07\x07");
     try rig.feed(1100);
@@ -1798,11 +1770,8 @@ test "a clear-and-reprint never duplicates, shrinks or re-adds a turn" {
 
 test "same prompt: a new answer is a new turn, a reprint without an erase is not" {
     var rig: Rig = undefined;
-    try rig.init(80, 40);
+    try rig.open(80, 40);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     rig.write("\x1b]133;A\x07" ++ erase ++ "you: continue\r\nclaude: step one\r\nBrewed for 1s \xc2\xb7 done\r\n" ++ live ++ "\x1b]133;C\x07\x1b]133;D\x07\x07");
     try rig.feed(2000);
     // The app prints the whole transcript again below itself (no erase).
@@ -1822,11 +1791,8 @@ test "a reprint of older turns below the transcript folds into them: no new job,
     // (no erase) whenever it redraws: the reprinted older turns have new,
     // higher line ids, and the first one's old copy is trimmed from history.
     var rig: Rig = undefined;
-    try rig.init(80, 12);
+    try rig.open(80, 12);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     const a1 = "claude: The parser module splits records at every user prompt line.";
     const a2 = "claude: The screen engine folds each parsed turn into the captured jobs.";
     const t1 = "you: explain the parser\r\n" ++ a1 ++ "\r\nBrewed for 1s \xc2\xb7 done\r\n";
@@ -1864,11 +1830,8 @@ test "a reprint of older turns below the transcript folds into them: no new job,
 
 test "a rendering that opens like a captured turn is that turn, whatever it draws after" {
     var rig: Rig = undefined;
-    try rig.init(100, 40);
+    try rig.open(100, 40);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     const opening = "claude: Reading the screen engine to see where turns fold.\r\n" ++
         "tool: Bash (zig build test-core --summary all, filtered to the agent)\r\n" ++
         "claude: The fold misses reprints of older turns; writing a test first.\r\n";
@@ -1901,11 +1864,8 @@ test "a rendering that opens like a captured turn is that turn, whatever it draw
 
 test "a job's rendering that repeats the previous job's records leaves them there" {
     var rig: Rig = undefined;
-    try rig.init(100, 40);
+    try rig.open(100, 40);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     const work = "tool: Bash (zig build test --summary all in the worktree)\r\n" ++
         "claude: The first test run shows two failures in the screen engine.\r\n" ++
         "tool: Bash (zig test src/agent/screen_source.zig with the filter)\r\n" ++
@@ -1931,11 +1891,8 @@ test "a job's rendering that repeats the previous job's records leaves them ther
 
 test "a picker is live state: it never lands in the transcript" {
     var rig: Rig = undefined;
-    try rig.init(80, 24);
+    try rig.open(80, 24);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     // A chrome line right below a record, above the status block, teaches
     // the block's height.
     rig.write("\x1b]133;A\x07\x1b]0;\xe2\x97\x90 C\x07" ++ erase ++ "you: hi\r\nclaude: hello\r\nBrewed for 1s \xc2\xb7 done\r\n" ++ live ++
@@ -1965,11 +1922,8 @@ test "a picker is live state: it never lands in the transcript" {
 
 test "errors, exit and synthetic notices" {
     var rig: Rig = undefined;
-    try rig.init(80, 24);
+    try rig.open(80, 24);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     rig.write("\x1b]133;A\x07" ++ erase ++ "you: hi\r\nclaude: Usage limit reached \xc2\xb7 resets 5pm\r\n" ++ live);
     try rig.feed(1100);
     try rig.feed(1200);
@@ -2001,11 +1955,8 @@ test "errors, exit and synthetic notices" {
 
 test "an adapter command: hidden turn, adopted picker, confirmation below it, no events" {
     var rig: Rig = undefined;
-    try rig.init(80, 24);
+    try rig.open(80, 24);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     // An earlier confirmation must not count for this command.
     rig.write(erase ++ "Set model to Sonnet for this session only\r\n" ++ live);
     try rig.feed(1050);
@@ -2053,11 +2004,8 @@ test "an adapter command: hidden turn, adopted picker, confirmation below it, no
 
 test "a command picker still showing when the recipe ends is announced then" {
     var rig: Rig = undefined;
-    try rig.init(80, 24);
+    try rig.open(80, 24);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     try rig.engine.beginCommand("/model");
     rig.write(erase ++ "you: /model\r\nSelect model\r\n1. Sonnet\r\n2. Haiku (selected)\r\n" ++
         "Select with numbers [1-2]. Then Enter to submit or Escape to cancel:");
@@ -2072,11 +2020,8 @@ test "a command picker still showing when the recipe ends is announced then" {
 
 test "a restart in place re-arms readiness without an event" {
     var rig: Rig = undefined;
-    try rig.init(80, 24);
+    try rig.open(80, 24);
     defer rig.deinit();
-    rig.write("\x1b]0;\xe2\x9c\xb3 C\x07" ++ live);
-    try rig.feed(0);
-    try rig.engine.tick(1000);
     try t.expect(rig.engine.ready);
     rig.engine.noteRestart();
     try t.expect(!rig.engine.ready);
