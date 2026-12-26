@@ -7455,7 +7455,9 @@ fn policyViewResult(arena: std.mem.Allocator, listed: View, fresh: *const webdri
         // The broker's own limits (`vendor/web_untrusted.h`), via the one
         // Zig mirror the helper's test root drift-tests against the header.
         .max_active_jobs = @as(u32, web_proto.UNTRUSTED_MAX_JOBS),
-        .max_queued_jobs = @as(u32, web_proto.UNTRUSTED_QUEUE_CAP),
+        .max_queued_jobs = web_proto.untrustedQueueCap(if (fresh.pol) |p| p.max_requests else 0),
+        .max_queued_bytes = @as(u32, web_proto.UNTRUSTED_QUEUE_BYTES),
+        .queue_timeout_ms = @as(u32, web_proto.UNTRUSTED_QUEUE_WAIT_MS),
         .max_url_bytes = @as(u32, web_proto.UNTRUSTED_URL_CAP),
         .max_upload_bytes = @as(u32, web_proto.UNTRUSTED_UPLOAD_CAP),
         .max_response_bytes = @as(u32, web_proto.UNTRUSTED_BODY_CAP),

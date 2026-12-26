@@ -15,15 +15,19 @@ enum sk_web_untrusted_reason {
     SK_WEB_UNTRUSTED_PRIVATE = 1,
     SK_WEB_UNTRUSTED_UNSUPPORTED = 2,
     SK_WEB_UNTRUSTED_BROKER_FAILURE = 3,
-    /* The per-request deadline passed, time spent queued included. */
+    /* The load took longer than TIMEOUT_MS, or its wait for a slot longer than it may. */
     SK_WEB_UNTRUSTED_TIMEOUT = 4,
-    /* MAX_JOBS loads were active and QUEUE_CAP more were already waiting. */
+    /* MAX_JOBS loads were active and too many of this browser's were already waiting. */
     SK_WEB_UNTRUSTED_QUEUE_FULL = 5
 };
 
 /* Plain decimal so translate-c yields integer constants for the Zig side. */
 #define SK_WEB_UNTRUSTED_MAX_JOBS 16
-#define SK_WEB_UNTRUSTED_QUEUE_CAP 256
+/* Loads of one browser that may wait, for a caller without a budget of its own. */
+#define SK_WEB_UNTRUSTED_QUEUE_CAP 2048
+/* Memory one browser's waiting requests may hold, whatever their number. */
+#define SK_WEB_UNTRUSTED_QUEUE_BYTES 268435456
+#define SK_WEB_UNTRUSTED_QUEUE_WAIT_MS 60000
 #define SK_WEB_UNTRUSTED_TIMEOUT_MS 15000
 #define SK_WEB_UNTRUSTED_URL_CAP 8192
 #define SK_WEB_UNTRUSTED_HEADER_CAP 65536
@@ -84,9 +88,12 @@ typedef void (*sk_web_untrusted_denied_fn)(int cef_browser_id, uint64_t request_
  * The caller must gate every request, service worker, prefetch and redirect,
  * disable CEF DNS, and use a separate helper process from trusted views.
  * This confines hostile page JS, not compromised native code or AF_UNIX IPC.
- * Limits (constants above): 16 active loads, then a FIFO of 256 waiting ones; 15s
- * per request from open, queueing included; 8KiB URL, 64KiB/256 request header
- * fields, 64KiB response headers, 1MiB upload, 16MiB decoded response, buffered.
+ * Limits (constants above): 16 active loads; 15s for each from when it leaves the
+ * queue; 8KiB URL, 64KiB/256 request header fields, 64KiB response headers, 1MiB
+ * upload, 16MiB decoded response, buffered. More loads wait, per browser: at most
+ * queue_cap of them holding at most QUEUE_BYTES, each for wait_ms and then until the
+ * next slot is free. A free slot goes to the browser with the fewest active loads,
+ * and there to the load that waited longest.
  * Authority comes only from sk_web_untrusted_request_handler's CEF metadata.
  * GET/HEAD navigation and same-origin GET/HEAD/POST are supported. Cross-origin
  * GET scripts/styles/fonts require credential-free transport, matching MIME
@@ -102,7 +109,11 @@ typedef void (*sk_web_untrusted_denied_fn)(int cef_browser_id, uint64_t request_
  */
 cef_resource_handler_t *sk_web_untrusted_resource(
     cef_request_t *request, const cef_resource_request_handler_t *metadata, int allow_private,
-    sk_web_untrusted_denied_fn denied, int cef_browser_id);
+    unsigned queue_cap, unsigned wait_ms, sk_web_untrusted_denied_fn denied, int cef_browser_id);
+
+/* Cancel the loads of a browser (> 0) that still wait, without a denial; call when it
+ * closes or may load nothing more, outside any lock a CEF callback takes. */
+void sk_web_untrusted_cancel_waiting(int cef_browser_id);
 
 #ifdef __cplusplus
 }

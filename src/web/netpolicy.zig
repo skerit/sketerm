@@ -240,6 +240,12 @@ pub fn budgetReason(p: *const Policy, c: *const Counters, is_top: bool, scheme: 
     return .none;
 }
 
+/// Milliseconds left of a policy's deadline; null without one.
+pub fn msLeft(p: *const Policy, c: *const Counters, now_ms: i64) ?u32 {
+    if (p.deadline_ms == 0) return null;
+    return @intCast(std.math.clamp(@as(i64, p.deadline_ms) - (now_ms - c.started_ms), 0, std.math.maxInt(u32)));
+}
+
 /// First refusal wins; callers count allowed requests with `commit` and latch refusals with `deny`.
 pub fn decide(p: *const Policy, c: *const Counters, r: Req, now_ms: i64) proto.NetReason {
     const budget = budgetReason(p, c, r.is_top, r.scheme, now_ms);

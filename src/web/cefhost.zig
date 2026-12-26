@@ -3154,6 +3154,7 @@ pub const Host = struct {
         // for this browser after it returns. Clearing the id is what
         // stops `viewOf` resolving them onto a view whose buffer is
         // gone (browser ids start at 1, so 0 matches nothing).
+        host_icpt.cancelWaitingLoads(v.cef_id);
         v.cef_id = 0;
         if (v.map.len != 0) {
             _ = c.munmap(v.map.ptr, v.map.len);
@@ -7781,8 +7782,8 @@ fn onGetResourceHandler(
         const req: *cef.cef_request_t = request orelse return null;
         const b: *cef.cef_browser_t = browser orelse return null;
         const id = (b.get_identifier orelse return null)(b);
-        const allow_private = host_icpt.untrustedPrivateAllowed(id) orelse return null;
-        return cef.sk_web_untrusted_resource(req, self, @intFromBool(allow_private), host_icpt.untrustedDenied, id);
+        const load = host_icpt.untrustedLoad(id) orelse return null;
+        return cef.sk_web_untrusted_resource(req, self, @intFromBool(load.allow_private), load.queue_cap, load.wait_ms, host_icpt.untrustedDenied, id);
     }
     if (g_fault_net_changed.load(.acquire) == 0) return null;
     const req: *cef.cef_request_t = request orelse return null;

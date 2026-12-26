@@ -34,8 +34,9 @@ int main(void) {
     assert(!sk_web_untrusted_core_limit() && !sk_web_untrusted_nondumpable());
     assert(!sk_web_untrusted_start("/unused", NULL) && !sk_web_untrusted_confine());
     assert(!sk_web_untrusted_request_handler(NULL, NULL, 0, 0, NULL));
-    assert(!sk_web_untrusted_resource(NULL, NULL, 1, stub_denied, 17));
+    assert(!sk_web_untrusted_resource(NULL, NULL, 1, 1, 1, stub_denied, 17));
     assert(stub_reason == SK_WEB_UNTRUSTED_BROKER_FAILURE);
+    sk_web_untrusted_cancel_waiting(17);
     sk_web_untrusted_stop();
     puts("PASS portable stubs fail closed");
     return 0;
@@ -503,6 +504,7 @@ static void server(int listener, pid_t parent) {
         if (strstr(input, "Cookie: a=one")) atomic_fetch_add(&stats->cookies, 1);
         if (strstr(input, "Origin: http://other.example")) atomic_fetch_add(&stats->origins, 1);
         if (!strncmp(input, "POST ", 5)) atomic_fetch_add(&stats->posts, 1);
+        if (strstr(input, " /late ")) pause_ms(3000);
         int64_t deadline = sk_now_ms() + 2000;
         if (strstr(input, " /slow ")) {
             /* Keep independent sockets open without delaying later accepts. */
@@ -797,8 +799,11 @@ static void request_init(struct fake_request *r, const char *url, const char *me
 
 static void denied(int id, uint64_t request_id, int reason, int unsent);
 
-static cef_resource_handler_t *resource_as(struct fake_request *req, int allow,
-                                         const char *initiator, int navigation) {
+#define QUEUE_CAP SK_WEB_UNTRUSTED_QUEUE_CAP
+#define QUEUE_WAIT_MS SK_WEB_UNTRUSTED_QUEUE_WAIT_MS
+
+static cef_resource_handler_t *resource_of(int view, unsigned queue_cap, unsigned wait_ms, struct fake_request *req,
+                                         int allow, const char *initiator, int navigation) {
     cef_string_t source = {0};
     assert(sk_cef_string(initiator, strlen(initiator), &source));
     cef_resource_request_handler_t callbacks = {0};
@@ -806,9 +811,14 @@ static cef_resource_handler_t *resource_as(struct fake_request *req, int allow,
     cef_string_clear(&source);
     assert(metadata && metadata->base.has_one_ref(&metadata->base));
     assert(atomic_load(&req->refs) == 1);
-    cef_resource_handler_t *result = sk_web_untrusted_resource(&req->cef, metadata, allow, denied, 17);
+    cef_resource_handler_t *result = sk_web_untrusted_resource(&req->cef, metadata, allow, queue_cap, wait_ms, denied, view);
     assert(metadata->base.release(&metadata->base));
     return result;
+}
+
+static cef_resource_handler_t *resource_as(struct fake_request *req, int allow,
+                                         const char *initiator, int navigation) {
+    return resource_of(17, QUEUE_CAP, QUEUE_WAIT_MS, req, allow, initiator, navigation);
 }
 
 static cef_resource_handler_t *resource(struct fake_request *req, int allow) {
@@ -874,9 +884,10 @@ static void wait_workers(void) {
     while (sk_worker_count) pthread_cond_wait(&sk_workers_done, &sk_workers_lock);
     pthread_mutex_unlock(&sk_workers_lock);
 }
-static atomic_int denial_count, denial_reason, denial_unsent;
+static atomic_int denial_count, denial_reason, denial_unsent, denial_view, unsent_count;
 static void denied(int id, uint64_t request_id, int reason, int unsent) {
-    assert(id == 17 && request_id == FAKE_REQUEST_ID);
+    assert(request_id == FAKE_REQUEST_ID);
+    atomic_store(&denial_view, id); atomic_fetch_add(&unsent_count, unsent);
     atomic_store(&denial_reason, reason); atomic_store(&denial_unsent, unsent); atomic_fetch_add(&denial_count, 1);
 }
 
@@ -1051,28 +1062,28 @@ static void trusted_metadata(const char *url) {
     assert(!metadata->base.has_one_ref(&metadata->base) && !metadata->base.release(&metadata->base));
     assert(metadata->base.has_one_ref(&metadata->base));
     unsigned baseline = atomic_load(&stats->hits);
-    h = sk_web_untrusted_resource(&req.cef, metadata, 1, denied, 17); assert(h);
+    h = sk_web_untrusted_resource(&req.cef, metadata, 1, QUEUE_CAP, QUEUE_WAIT_MS, denied, 17); assert(h);
     assert(((struct sk_handler *)h)->response.reason == SK_WEB_UNTRUSTED_UNSUPPORTED);
     callback_init(&cb); req_add(&req.cef.base);
     assert(!h->open(h, &req.cef, &handle, &cb.cef) && handle);
     assert(!atomic_load(&cb.refs) && !atomic_load(&cb.continued) && h->base.release(&h->base));
     const char author_upgrade[] = "Origin\0http://other.example\0Upgrade-Insecure-Requests\0" "1\0";
     req.headers = author_upgrade; req.header_len = sizeof(author_upgrade) - 1;
-    h = sk_web_untrusted_resource(&req.cef, metadata, 1, denied, 17); assert(h);
+    h = sk_web_untrusted_resource(&req.cef, metadata, 1, QUEUE_CAP, QUEUE_WAIT_MS, denied, 17); assert(h);
     assert(((struct sk_handler *)h)->response.reason == SK_WEB_UNTRUSTED_UNSUPPORTED && h->base.release(&h->base));
     req.headers = "Origin\0http://127.0.0.1\0X-Test\0yes\0";
     req.header_len = sizeof("Origin\0http://127.0.0.1\0X-Test\0yes\0") - 1;
     req.type = RT_XHR;
-    h = sk_web_untrusted_resource(&req.cef, metadata, 1, denied, 17); assert(h);
+    h = sk_web_untrusted_resource(&req.cef, metadata, 1, QUEUE_CAP, QUEUE_WAIT_MS, denied, 17); assert(h);
     assert(((struct sk_handler *)h)->response.reason == SK_WEB_UNTRUSTED_UNSUPPORTED && h->base.release(&h->base));
     assert(metadata->base.release(&metadata->base));
-    h = sk_web_untrusted_resource(&req.cef, &callbacks, 1, denied, 17); assert(h);
+    h = sk_web_untrusted_resource(&req.cef, &callbacks, 1, QUEUE_CAP, QUEUE_WAIT_MS, denied, 17); assert(h);
     assert(((struct sk_handler *)h)->response.reason == SK_WEB_UNTRUSTED_UNSUPPORTED && h->base.release(&h->base));
-    h = sk_web_untrusted_resource(&req.cef, NULL, 1, denied, 17); assert(h);
+    h = sk_web_untrusted_resource(&req.cef, NULL, 1, QUEUE_CAP, QUEUE_WAIT_MS, denied, 17); assert(h);
     assert(((struct sk_handler *)h)->response.reason == SK_WEB_UNTRUSTED_UNSUPPORTED && h->base.release(&h->base));
     req.type = RT_MAIN_FRAME;
     metadata = sk_web_untrusted_request_handler(&callbacks, &req.cef, 1, 1, NULL); assert(metadata);
-    h = sk_web_untrusted_resource(&req.cef, metadata, 1, denied, 17); assert(h);
+    h = sk_web_untrusted_resource(&req.cef, metadata, 1, QUEUE_CAP, QUEUE_WAIT_MS, denied, 17); assert(h);
     assert(((struct sk_handler *)h)->response.reason == SK_WEB_UNTRUSTED_UNSUPPORTED && h->base.release(&h->base));
     assert(metadata->base.release(&metadata->base) && atomic_load(&req.refs) == 1);
     assert(atomic_load(&stats->hits) == baseline);
@@ -1229,12 +1240,37 @@ static int handler_queued(cef_resource_handler_t *h) {
     return queued;
 }
 
-static void open_handler(struct fake_request *req, struct fake_callback *cb, cef_resource_handler_t **h,
-                         const char *url) {
+static void open_of(int view, unsigned queue_cap, unsigned wait_ms, struct fake_request *req, struct fake_callback *cb,
+                    cef_resource_handler_t **h, const char *url) {
     request_init(req, url, "GET"); callback_init(cb);
-    *h = resource(req, 1); assert(*h);
+    *h = resource_of(view, queue_cap, wait_ms, req, 1, "", 1); assert(*h);
     req_add(&req->cef.base); int handle;
     assert((*h)->open(*h, &req->cef, &handle, &cb->cef) && !handle);
+}
+
+static void open_handler(struct fake_request *req, struct fake_callback *cb, cef_resource_handler_t **h,
+                         const char *url) {
+    open_of(17, QUEUE_CAP, QUEUE_WAIT_MS, req, cb, h, url);
+}
+
+/* The load must be refused at once for the state of its view's queue. */
+static void refuse_full(int view, unsigned queue_cap, const char *url) {
+    struct fake_request req; struct fake_callback cb;
+    int denials = atomic_load(&denial_count), handle;
+    request_init(&req, url, "GET"); callback_init(&cb);
+    cef_resource_handler_t *h = resource_of(view, queue_cap, QUEUE_WAIT_MS, &req, 1, "", 1); assert(h);
+    req_add(&req.cef.base);
+    assert(!h->open(h, &req.cef, &handle, &cb.cef) && handle);
+    assert(((struct sk_handler *)h)->response.reason == SK_WEB_UNTRUSTED_QUEUE_FULL);
+    assert(atomic_load(&denial_reason) == SK_WEB_UNTRUSTED_QUEUE_FULL && atomic_load(&denial_count) == denials + 1);
+    assert(atomic_load(&denial_unsent) == 1 && atomic_load(&denial_view) == view);
+    assert(!atomic_load(&cb.refs) && !atomic_load(&cb.continued) && h->base.release(&h->base));
+}
+
+static void wait_continued(struct fake_callback *cb) {
+    int64_t deadline = sk_now_ms() + 3000;
+    while (!atomic_load(&cb->continued) && sk_now_ms() < deadline) pause_ms(1);
+    assert(atomic_load(&cb->continued) == 1);
 }
 
 static void wait_hits(unsigned want) {
@@ -1243,11 +1279,14 @@ static void wait_hits(unsigned want) {
     assert(atomic_load(&stats->hits) == want);
 }
 
+/* Three views: 17 holds every slot and has one load waiting, 19 fills its own
+ * queue, and 18 asks last of all. */
 static void queueing(const char *url) {
+    enum { FILL = 40 };
     char slow[512]; snprintf(slow, sizeof(slow), "%sslow", url);
-    struct fake_request req[SK_JOBS], waiting_req, canceled_req;
-    struct fake_callback cb[SK_JOBS], waiting_cb, canceled_cb;
-    cef_resource_handler_t *h[SK_JOBS], *waiting, *canceled;
+    struct fake_request req[SK_JOBS], fill_req[FILL], waiting_req, canceled_req, other_req;
+    struct fake_callback cb[SK_JOBS], fill_cb[FILL], waiting_cb, canceled_cb, other_cb;
+    cef_resource_handler_t *h[SK_JOBS], *fill[FILL], *waiting, *canceled, *other;
     unsigned baseline = atomic_load(&stats->hits);
     int denials = atomic_load(&denial_count);
     for (unsigned i = 0; i < SK_JOBS; ++i) open_handler(&req[i], &cb[i], &h[i], slow);
@@ -1260,75 +1299,93 @@ static void queueing(const char *url) {
     canceled->cancel(canceled);
     assert(!handler_queued(canceled) && !atomic_load(&canceled_cb.refs) && !atomic_load(&canceled_cb.continued));
     assert(canceled->base.release(&canceled->base));
-    /* Fill the bounded queue; the next open is refused with a precise reason. */
-    struct fake_request *fill_req = calloc(SK_QUEUE_CAP, sizeof(*fill_req));
-    struct fake_callback *fill_cb = calloc(SK_QUEUE_CAP, sizeof(*fill_cb));
-    cef_resource_handler_t **fill = calloc(SK_QUEUE_CAP, sizeof(*fill));
-    assert(fill_req && fill_cb && fill);
-    for (unsigned i = 0; i + 1 < SK_QUEUE_CAP; ++i) open_handler(&fill_req[i], &fill_cb[i], &fill[i], url);
+    /* A view's queue is full at its own cap, and full for no other view. */
+    for (unsigned i = 0; i < FILL; ++i) open_of(19, FILL, QUEUE_WAIT_MS, &fill_req[i], &fill_cb[i], &fill[i], url);
+    refuse_full(19, FILL, url);
+    open_of(18, 1, QUEUE_WAIT_MS, &other_req, &other_cb, &other, slow);
+    /* So it is when its requests hold too much memory, whatever their number. */
     pthread_mutex_lock(&sk_workers_lock);
-    assert(sk_queue_count == SK_QUEUE_CAP && sk_worker_count == SK_JOBS);
+    assert(sk_queue_count == FILL + 2 && sk_worker_count == SK_JOBS);
+    struct sk_view *view = sk_view_of(19);
+    size_t held = view->waiting_bytes;
+    assert(view->waiting == FILL && held >= FILL * sizeof(struct sk_handler) && held < SK_QUEUE_BYTES);
+    view->waiting_bytes = SK_QUEUE_BYTES;
     pthread_mutex_unlock(&sk_workers_lock);
-    struct fake_request full_req; struct fake_callback full_cb;
-    request_init(&full_req, url, "GET"); callback_init(&full_cb);
-    cef_resource_handler_t *full = resource(&full_req, 1); assert(full);
-    req_add(&full_req.cef.base); int handle;
-    assert(!full->open(full, &full_req.cef, &handle, &full_cb.cef) && handle);
-    assert(((struct sk_handler *)full)->response.reason == SK_WEB_UNTRUSTED_QUEUE_FULL);
-    assert(atomic_load(&denial_reason) == SK_WEB_UNTRUSTED_QUEUE_FULL && atomic_load(&denial_count) == denials + 1);
-    assert(atomic_load(&denial_unsent) == 1);
-    assert(!atomic_load(&full_cb.refs) && !atomic_load(&full_cb.continued) && full->base.release(&full->base));
-    for (unsigned i = 0; i + 1 < SK_QUEUE_CAP; ++i) {
-        fill[i]->cancel(fill[i]);
-        assert(!atomic_load(&fill_cb[i].refs) && !atomic_load(&fill_cb[i].continued));
+    refuse_full(19, QUEUE_CAP, url);
+    pthread_mutex_lock(&sk_workers_lock);
+    view->waiting_bytes = held;
+    pthread_mutex_unlock(&sk_workers_lock);
+    /* A view that ends takes its waiting loads out, and only those. */
+    sk_web_untrusted_cancel_waiting(19);
+    for (unsigned i = 0; i < FILL; ++i) {
+        assert(!handler_queued(fill[i]) && !atomic_load(&fill_cb[i].refs) && !atomic_load(&fill_cb[i].continued));
+        fill[i]->cancel(fill[i]); /* CEF's own, which comes later. */
         assert(fill[i]->base.release(&fill[i]->base));
     }
-    free(fill_req); free(fill_cb); free(fill);
-    assert(atomic_load(&stats->hits) == baseline + SK_JOBS && handler_queued(waiting));
-    /* Freeing one slot starts the waiting request, which then completes. */
-    int64_t before = sk_now_ms();
+    pthread_mutex_lock(&sk_workers_lock);
+    assert(sk_queue_count == 2 && sk_view_of(19)->waiting_bytes == 0);
+    sk_view_drop_idle(sk_view_of(19));
+    pthread_mutex_unlock(&sk_workers_lock);
+    assert(atomic_load(&stats->hits) == baseline + SK_JOBS && handler_queued(waiting) && handler_queued(other));
+    /* The first free slot goes to the view that has none, though 17 asked first. */
     h[0]->cancel(h[0]);
-    while (!atomic_load(&waiting_cb.continued) && sk_now_ms() - before < 3000) pause_ms(1);
+    wait_hits(baseline + SK_JOBS + 1);
+    assert(!handler_queued(other) && handler_queued(waiting));
+    /* The next one starts the waiting request, which then completes. */
+    int64_t before = sk_now_ms();
+    h[1]->cancel(h[1]);
+    wait_continued(&waiting_cb);
     int64_t started_ms = sk_now_ms() - before;
-    assert(atomic_load(&waiting_cb.continued) == 1);
-    for (unsigned i = 1; i < SK_JOBS; ++i) h[i]->cancel(h[i]);
+    for (unsigned i = 2; i < SK_JOBS; ++i) h[i]->cancel(h[i]);
+    other->cancel(other);
     wait_workers();
     struct sk_handler *done = (struct sk_handler *)waiting;
     assert(!done->response.reason && done->response.status == 200 && done->response.body_len == 5);
     assert(!atomic_load(&waiting_cb.refs) && waiting->base.release(&waiting->base));
+    assert(!atomic_load(&other_cb.refs) && other->base.release(&other->base));
     for (unsigned i = 0; i < SK_JOBS; ++i) {
         assert(!atomic_load(&cb[i].refs) && !atomic_load(&cb[i].continued) && h[i]->base.release(&h[i]->base));
     }
-    assert(atomic_load(&stats->hits) == baseline + SK_JOBS + 1 && atomic_load(&denial_count) == denials + 1);
-    printf("PASS 17th load queues and completes %lldms after a slot frees; queued cancel; %u-deep queue refuses QUEUE_FULL\n",
-        (long long)started_ms, SK_QUEUE_CAP);
+    assert(atomic_load(&stats->hits) == baseline + SK_JOBS + 2 && atomic_load(&denial_count) == denials + 2);
+    assert(!sk_views && !sk_queue_count);
+    printf("PASS 17th load queues and completes %lldms after a slot frees; queued cancel; a view's queue is its own, "
+           "bounded in number and bytes, and leaves the others their turn\n", (long long)started_ms);
 }
 
+/* A load has its full time from when it leaves the queue, and its wait an end of its own. */
 static void queue_deadline(const char *url) {
-    char slow[512]; snprintf(slow, sizeof(slow), "%sslow", url);
-    struct fake_request req[SK_JOBS + 1];
-    struct fake_callback cb[SK_JOBS + 1];
-    cef_resource_handler_t *h[SK_JOBS + 1];
+    char slow[512], pausing[512];
+    snprintf(slow, sizeof(slow), "%sslow", url); snprintf(pausing, sizeof(pausing), "%slate", url);
+    struct fake_request req[SK_JOBS], late_req, expired_req;
+    struct fake_callback cb[SK_JOBS], late_cb, expired_cb;
+    cef_resource_handler_t *h[SK_JOBS], *late, *expired;
     unsigned baseline = atomic_load(&stats->hits);
-    int denials = atomic_load(&denial_count);
+    int denials = atomic_load(&denial_count), unsent = atomic_load(&unsent_count);
     for (unsigned i = 0; i < SK_JOBS; ++i) open_handler(&req[i], &cb[i], &h[i], slow);
     wait_hits(baseline + SK_JOBS);
     int64_t queued_at = sk_now_ms();
-    open_handler(&req[SK_JOBS], &cb[SK_JOBS], &h[SK_JOBS], slow);
-    assert(handler_queued(h[SK_JOBS]));
+    open_handler(&late_req, &late_cb, &late, pausing);
+    open_of(17, QUEUE_CAP, 200, &expired_req, &expired_cb, &expired, url);
+    assert(handler_queued(late) && handler_queued(expired));
     wait_workers();
     int64_t queued_ms = sk_now_ms() - queued_at;
-    /* Every slow load and the queued one end with TIMEOUT, the queued one by
-     * its own deadline: time spent waiting for a slot counted against it. */
-    for (unsigned i = 0; i <= SK_JOBS; ++i) {
+    for (unsigned i = 0; i < SK_JOBS; ++i) {
         struct sk_handler *x = (struct sk_handler *)h[i];
         assert(x->response.reason == SK_WEB_UNTRUSTED_TIMEOUT && atomic_load(&cb[i].continued) == 1);
         assert(!atomic_load(&cb[i].refs) && h[i]->base.release(&h[i]->base));
     }
-    assert(queued_ms < SK_TIMEOUT_MS + 1000);
-    assert(atomic_load(&denial_count) == denials + (int)SK_JOBS + 1 && atomic_load(&denial_reason) == SK_WEB_UNTRUSTED_TIMEOUT);
-    assert(atomic_load(&stats->hits) <= baseline + SK_JOBS + 1);
-    printf("PASS 16 slow loads report TIMEOUT; the queued one too, %lldms after it was opened\n", (long long)queued_ms);
+    struct sk_handler *x = (struct sk_handler *)late;
+    assert(!x->response.reason && x->response.status == 200 && atomic_load(&late_cb.continued) == 1);
+    assert(!atomic_load(&late_cb.refs) && late->base.release(&late->base));
+    /* Nothing of the one that waited too long was sent, and its denial says so. */
+    x = (struct sk_handler *)expired;
+    assert(x->response.reason == SK_WEB_UNTRUSTED_TIMEOUT && atomic_load(&expired_cb.continued) == 1);
+    assert(!atomic_load(&expired_cb.refs) && expired->base.release(&expired->base));
+    assert(queued_ms > SK_TIMEOUT_MS && queued_ms < SK_TIMEOUT_MS + 6000);
+    assert(atomic_load(&denial_count) == denials + (int)SK_JOBS + 1 && atomic_load(&unsent_count) == unsent + 1);
+    assert(atomic_load(&stats->hits) == baseline + SK_JOBS + 1);
+    printf("PASS 16 slow loads report TIMEOUT; the one behind them completes %lldms after it was opened, "
+           "the one that might wait 200ms was never sent\n", (long long)queued_ms);
 }
 
 static void stdio_null(void) {
@@ -1534,7 +1591,15 @@ static void broker_tests(void) {
         if (!connected) pause_ms(1);
     }
     assert(connected);
+    struct fake_request more_req[SK_JOBS + 8]; struct fake_callback more_cb[SK_JOBS + 8];
+    cef_resource_handler_t *more[SK_JOBS + 8];
+    for (unsigned i = 0; i < SK_JOBS + 8; ++i)
+        open_of(20 + (int)(i % 3), QUEUE_CAP, QUEUE_WAIT_MS, &more_req[i], &more_cb[i], &more[i], path);
+    assert(handler_queued(more[SK_JOBS + 7]));
     sk_web_untrusted_stop();
+    for (unsigned i = 0; i < SK_JOBS + 8; ++i)
+        assert(!atomic_load(&more_cb[i].refs) && !atomic_load(&more_cb[i].continued) && more[i]->base.release(&more[i]->base));
+    assert(!sk_views && !sk_queue_count);
     assert(!atomic_load(&cb.refs) && !atomic_load(&cb.continued));
     assert(atomic_load(&denial_count) == (int)prior_denials);
     assert(h->base.release(&h->base));

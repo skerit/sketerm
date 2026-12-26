@@ -51,7 +51,9 @@
 #define SK_UPLOAD_CAP ((unsigned)SK_WEB_UNTRUSTED_UPLOAD_CAP)
 #define SK_BODY_CAP ((unsigned)SK_WEB_UNTRUSTED_BODY_CAP)
 #define SK_JOBS ((unsigned)SK_WEB_UNTRUSTED_MAX_JOBS)
-#define SK_QUEUE_CAP ((unsigned)SK_WEB_UNTRUSTED_QUEUE_CAP)
+#define SK_QUEUE_BYTES ((size_t)SK_WEB_UNTRUSTED_QUEUE_BYTES)
+/* Navigations announced on the UI thread whose load has not been asked for yet. */
+#define SK_NAVIGATIONS 256u
 #define SK_TIMEOUT_MS ((int64_t)SK_WEB_UNTRUSTED_TIMEOUT_MS)
 /* alarm() backstop in whole seconds, rounded up so it never fires before the
  * millisecond deadline that should have produced a TIMEOUT reply first. */
@@ -1162,18 +1164,30 @@ struct sk_handler {
     struct sk_response response;
     cef_callback_t *callback;
     int fd, canceled, started;
-    int queued; /* Guarded by sk_workers_lock, like next. */
     int browser_id;
-    int64_t deadline;
+    unsigned queue_cap, wait_ms;
+    int64_t wait_until;
     sk_web_untrusted_denied_fn denied;
     uint64_t request_id;
-    struct sk_handler *next;
+    /* The rest is guarded by sk_workers_lock. */
+    int queued;
+    struct sk_view *view; /* While queued or active. */
+    struct sk_handler *next, *prev; /* prev only in a view's queue. */
+};
+/* A browser with loads queued or active, and its queue, oldest first. */
+struct sk_view {
+    int browser_id;
+    unsigned active, waiting;
+    size_t waiting_bytes;
+    struct sk_handler *head, *tail;
+    struct sk_view *next;
 };
 static pthread_mutex_t sk_workers_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sk_workers_done = PTHREAD_COND_INITIALIZER;
-/* Active handlers each own a worker thread; a nonempty queue implies all
- * SK_JOBS slots are busy, and finishing workers adopt the queue head. */
-static struct sk_handler *sk_workers, *sk_queue_head, *sk_queue_tail;
+/* Active handlers each own a worker thread; a waiting load implies all
+ * SK_JOBS slots are busy, and finishing workers adopt the next one. */
+static struct sk_handler *sk_workers;
+static struct sk_view *sk_views; /* The one served last is last. */
 static unsigned sk_worker_count, sk_queue_count;
 static int sk_stopping;
 
@@ -1196,16 +1210,55 @@ static int CEF_CALLBACK sk_has_ref(cef_base_ref_counted_t *base) {
     return atomic_load_explicit(&((struct sk_handler *)base)->refs, memory_order_acquire) != 0;
 }
 
-/* Caller holds sk_workers_lock. */
+/* What a waiting load holds of its browser's SK_QUEUE_BYTES. */
+static size_t sk_waiting_bytes(const struct sk_handler *h) {
+    const struct sk_request *r = &h->request;
+    return sizeof(*h) + strlen(r->url) + strlen(r->initiator) + strlen(r->fetch_initiator) + h->header_len + r->body_len;
+}
+
+/* The caller of these five holds sk_workers_lock. */
+static struct sk_view *sk_view_of(int browser_id) {
+    struct sk_view **link = &sk_views;
+    for (; *link; link = &(*link)->next) if ((*link)->browser_id == browser_id) return *link;
+    if ((*link = calloc(1, sizeof(**link)))) (*link)->browser_id = browser_id;
+    return *link;
+}
+static void sk_view_unlink(struct sk_view *view) {
+    struct sk_view **link = &sk_views;
+    while (*link != view) link = &(*link)->next;
+    *link = view->next; view->next = NULL;
+}
+static void sk_view_drop_idle(struct sk_view *view) {
+    if (!view || view->active || view->waiting) return;
+    sk_view_unlink(view); free(view);
+}
 static void sk_unqueue(struct sk_handler *h) {
-    struct sk_handler *prev = NULL;
-    for (struct sk_handler *i = sk_queue_head; i; prev = i, i = i->next) {
-        if (i != h) continue;
-        if (prev) prev->next = h->next; else sk_queue_head = h->next;
-        if (sk_queue_tail == h) sk_queue_tail = prev;
-        break;
+    struct sk_view *view = h->view;
+    if (h->prev) h->prev->next = h->next; else view->head = h->next;
+    if (h->next) h->next->prev = h->prev; else view->tail = h->prev;
+    h->next = h->prev = NULL; h->queued = 0;
+    --view->waiting; view->waiting_bytes -= sk_waiting_bytes(h); --sk_queue_count;
+}
+/* The load a free slot goes to, now active: one that waited too long already, which
+ * its worker only has to answer, or the oldest of the browser with the fewest active
+ * ones, so that hundreds of loads or a slow host never keep the others out. */
+static struct sk_handler *sk_adopt(void) {
+    struct sk_view *best = NULL;
+    int64_t now = sk_now_ms();
+    for (struct sk_view *view = sk_views; view; view = view->next) {
+        if (!view->head) continue;
+        if (view->head->wait_until <= now) { best = view; break; }
+        if (!best || view->active < best->active) best = view;
     }
-    h->next = NULL; h->queued = 0; --sk_queue_count;
+    if (!best) return NULL;
+    struct sk_handler *h = best->head;
+    sk_unqueue(h);
+    h->next = sk_workers; sk_workers = h; ++best->active;
+    sk_view_unlink(best);
+    struct sk_view **link = &sk_views;
+    while (*link) link = &(*link)->next;
+    *link = best;
+    return h;
 }
 
 static void CEF_CALLBACK sk_cancel(cef_resource_handler_t *self) {
@@ -1213,7 +1266,7 @@ static void CEF_CALLBACK sk_cancel(cef_resource_handler_t *self) {
     pthread_mutex_lock(&sk_workers_lock);
     /* A queued request has no worker yet, so its queue reference ends here. */
     int dequeued = h->queued;
-    if (dequeued) sk_unqueue(h);
+    if (dequeued) { sk_unqueue(h); sk_view_drop_idle(h->view); h->view = NULL; }
     pthread_mutex_lock(&h->lock);
     h->canceled = 1;
     /* The worker owns close(), avoiding fd reuse while its poll is in flight. */
@@ -1224,6 +1277,24 @@ static void CEF_CALLBACK sk_cancel(cef_resource_handler_t *self) {
     pthread_mutex_unlock(&sk_workers_lock);
     if (callback) sk_release_arg(&callback->base);
     if (dequeued) sk_release(&h->cef.base);
+}
+
+/* Of every browser with 0. */
+static void sk_cancel_waiting(int browser_id) {
+    for (;;) {
+        /* One at a time and outside the lock: releasing a callback may re-enter CEF. */
+        struct sk_handler *h = NULL;
+        pthread_mutex_lock(&sk_workers_lock);
+        for (struct sk_view *view = sk_views; view && !h; view = view->next)
+            if (!browser_id || view->browser_id == browser_id) h = view->head;
+        if (h) sk_add_ref(&h->cef.base);
+        pthread_mutex_unlock(&sk_workers_lock);
+        if (!h) return;
+        sk_cancel(&h->cef); sk_release(&h->cef.base);
+    }
+}
+void sk_web_untrusted_cancel_waiting(int browser_id) {
+    if (browser_id > 0) sk_cancel_waiting(browser_id);
 }
 
 static int sk_send_request(int fd, struct sk_handler *h, uint32_t budget_ms, int64_t deadline) {
@@ -1255,10 +1326,9 @@ static int sk_response_headers_valid(struct sk_response *r) {
 
 static void sk_serve(struct sk_handler *h) {
     struct sk_response r = {.reason = SK_WEB_UNTRUSTED_BROKER_FAILURE};
-    int64_t deadline = h->deadline, now = sk_now_ms();
-    int fd = -1, canceled;
-    /* Too little budget left after queueing for the job to answer in time. */
-    if (now < 0 || deadline - now <= SK_REPLY_MARGIN_MS) { r.reason = SK_WEB_UNTRUSTED_TIMEOUT; goto done; }
+    int64_t now = sk_now_ms(), deadline = now + SK_TIMEOUT_MS;
+    int fd = -1, canceled, unsent = now < 0 || now >= h->wait_until;
+    if (unsent) { r.reason = SK_WEB_UNTRUSTED_TIMEOUT; goto done; }
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) goto done;
     struct sockaddr_un address = {.sun_family = AF_UNIX};
@@ -1303,16 +1373,16 @@ done:
     cef_callback_t *callback = h->callback; h->callback = NULL;
     canceled = h->canceled;
     pthread_mutex_unlock(&h->lock);
-    if (!canceled && r.reason && h->denied) h->denied(h->browser_id, h->request_id, r.reason, 0);
+    if (!canceled && r.reason && h->denied) h->denied(h->browser_id, h->request_id, r.reason, unsent);
     if (callback) {
         if (!canceled) callback->cont(callback);
         sk_release_arg(&callback->base);
     }
 }
 
-/* Serves its handler, then adopts queued ones FIFO. Every active deadline
- * precedes every queued one, and serving ends by its deadline, so a queued
- * request is reached no later than about its own deadline. */
+/* Serves its handler, then adopts waiting ones. Serving ends by its deadline, so
+ * a slot comes free within SK_TIMEOUT_MS and no wait ends later than that after
+ * its own end. */
 static void *sk_worker(void *user) {
     struct sk_handler *h = user;
     for (;;) {
@@ -1321,11 +1391,11 @@ static void *sk_worker(void *user) {
         struct sk_handler **link = &sk_workers;
         while (*link != h) link = &(*link)->next;
         *link = h->next;
-        struct sk_handler *next = sk_queue_head;
-        if (next) {
-            sk_unqueue(next);
-            next->next = sk_workers; sk_workers = next;
-        } else --sk_worker_count;
+        struct sk_view *view = h->view;
+        h->view = NULL; --view->active;
+        struct sk_handler *next = sk_adopt();
+        if (!next) --sk_worker_count;
+        sk_view_drop_idle(view);
         sk_release(&h->cef.base);
         pthread_cond_broadcast(&sk_workers_done);
         pthread_mutex_unlock(&sk_workers_lock);
@@ -1343,29 +1413,32 @@ static int CEF_CALLBACK sk_open(cef_resource_handler_t *self, cef_request_t *req
     pthread_mutex_lock(&h->lock);
     int reason = h->response.reason;
     int canceled = h->canceled;
-    int refused = h->started || canceled || reason || sk_stopping || !sk_broker_pid ?
-        SK_WEB_UNTRUSTED_BROKER_FAILURE :
-        sk_worker_count >= SK_JOBS && sk_queue_count >= SK_QUEUE_CAP ? SK_WEB_UNTRUSTED_QUEUE_FULL : 0;
+    struct sk_view *view = h->started || canceled || reason || sk_stopping || !sk_broker_pid || !callback ?
+        NULL : sk_view_of(h->browser_id);
+    int busy = sk_worker_count >= SK_JOBS;
+    int refused = !view ? SK_WEB_UNTRUSTED_BROKER_FAILURE :
+        busy && (view->waiting >= h->queue_cap || sk_waiting_bytes(h) > SK_QUEUE_BYTES - view->waiting_bytes) ?
+        SK_WEB_UNTRUSTED_QUEUE_FULL : 0;
     if (refused == SK_WEB_UNTRUSTED_QUEUE_FULL) h->response.reason = refused;
     if (refused) {
+        sk_view_drop_idle(view);
         pthread_mutex_unlock(&h->lock); pthread_mutex_unlock(&sk_workers_lock);
         sk_release_arg(callback ? &callback->base : NULL);
         if (!reason && !canceled && h->denied) h->denied(h->browser_id, h->request_id, refused, 1);
         return 0;
     }
-    if (!callback) { pthread_mutex_unlock(&h->lock); pthread_mutex_unlock(&sk_workers_lock); return 0; }
-    h->started = 1; h->callback = callback;
-    h->deadline = sk_now_ms() + SK_TIMEOUT_MS;
+    h->started = 1; h->callback = callback; h->view = view;
+    h->wait_until = sk_now_ms() + h->wait_ms;
     sk_add_ref(&h->cef.base);
-    if (sk_worker_count >= SK_JOBS) {
-        h->queued = 1; h->next = NULL;
-        if (sk_queue_tail) sk_queue_tail->next = h; else sk_queue_head = h;
-        sk_queue_tail = h; ++sk_queue_count;
+    if (busy) {
+        h->queued = 1; h->next = NULL; h->prev = view->tail;
+        if (view->tail) view->tail->next = h; else view->head = h;
+        view->tail = h; ++view->waiting; view->waiting_bytes += sk_waiting_bytes(h); ++sk_queue_count;
         *handle_request = 0;
         pthread_mutex_unlock(&h->lock); pthread_mutex_unlock(&sk_workers_lock);
         return 1;
     }
-    h->next = sk_workers; sk_workers = h; ++sk_worker_count;
+    h->next = sk_workers; sk_workers = h; ++sk_worker_count; ++view->active;
     pthread_t thread;
     pthread_attr_t attr;
     int attr_ok = pthread_attr_init(&attr) == 0;
@@ -1374,6 +1447,7 @@ static int CEF_CALLBACK sk_open(cef_resource_handler_t *self, cef_request_t *req
     if (attr_ok) pthread_attr_destroy(&attr);
     if (!ok) {
         sk_workers = h->next; --sk_worker_count; h->callback = NULL;
+        --view->active; sk_view_drop_idle(view); h->view = NULL;
         pthread_mutex_unlock(&h->lock); pthread_mutex_unlock(&sk_workers_lock);
         sk_release_arg(&callback->base);
         if (h->denied) h->denied(h->browser_id, h->request_id, SK_WEB_UNTRUSTED_BROKER_FAILURE, 1);
@@ -1503,7 +1577,7 @@ static struct {
     char url[SK_URL_CAP + 1], initiator[512];
     int browser_id, resource_type, user_gesture;
     int64_t deadline;
-} sk_navigations[SK_QUEUE_CAP];
+} sk_navigations[SK_NAVIGATIONS];
 
 void sk_web_untrusted_navigation(cef_request_t *request, cef_frame_t *frame, int browser_id, int user_gesture) {
     if (!request || !request->get_url || !request->get_resource_type || browser_id <= 0) return;
@@ -1540,7 +1614,7 @@ void sk_web_untrusted_navigation(cef_request_t *request, cef_frame_t *frame, int
     int64_t now = sk_now_ms();
     pthread_mutex_lock(&sk_navigation_lock);
     unsigned slot = 0;
-    for (unsigned i = 0; i < SK_QUEUE_CAP; ++i) {
+    for (unsigned i = 0; i < SK_NAVIGATIONS; ++i) {
         if (sk_navigations[i].browser_id == browser_id && sk_navigations[i].resource_type == type &&
             !strcmp(sk_navigations[i].url, url)) { slot = i; break; }
         if (sk_navigations[i].deadline < sk_navigations[slot].deadline) slot = i;
@@ -1564,7 +1638,7 @@ static int sk_navigation_metadata(struct sk_request *r, int browser_id) {
     int active = 0, found = 0;
     int64_t now = sk_now_ms();
     pthread_mutex_lock(&sk_navigation_lock);
-    for (unsigned i = 0; i < SK_QUEUE_CAP; ++i) {
+    for (unsigned i = 0; i < SK_NAVIGATIONS; ++i) {
         if (sk_navigations[i].browser_id == browser_id && sk_navigations[i].deadline > now &&
             sk_navigations[i].resource_type == r->resource_type && !strcmp(sk_navigations[i].url, r->url)) {
             active = sk_navigations[i].user_gesture;
@@ -1647,6 +1721,8 @@ static int sk_copy_request(struct sk_handler *h, cef_request_t *request) {
     }
     cef_string_multimap_free(map);
     if (!ok) return 0;
+    char *fitted = realloc(r->headers, h->header_len + 1); /* Thousands may wait. */
+    if (fitted) r->headers = fitted;
     cef_post_data_t *post = request->get_post_data(request);
     if (post) {
         size_t count = post->get_element_count(post);
@@ -1687,6 +1763,7 @@ static int sk_copy_request(struct sk_handler *h, cef_request_t *request) {
 
 cef_resource_handler_t *sk_web_untrusted_resource(cef_request_t *request,
                                                 const cef_resource_request_handler_t *metadata, int allow_private,
+                                                unsigned queue_cap, unsigned wait_ms,
                                                 sk_web_untrusted_denied_fn denied, int browser_id) {
     uint64_t request_id = request && request->get_identifier ? request->get_identifier(request) : 0;
     struct sk_handler *h = calloc(1, sizeof(*h));
@@ -1696,6 +1773,7 @@ cef_resource_handler_t *sk_web_untrusted_resource(cef_request_t *request,
     atomic_init(&h->refs, 1); h->fd = -1; h->request_id = request_id;
     h->request.allow_private = allow_private;
     h->denied = denied; h->browser_id = browser_id;
+    h->queue_cap = queue_cap; h->wait_ms = wait_ms;
     h->cef.base.size = sizeof(h->cef);
     h->cef.base.add_ref = sk_add_ref; h->cef.base.release = sk_release;
     h->cef.base.has_one_ref = sk_has_one_ref; h->cef.base.has_at_least_one_ref = sk_has_ref;
@@ -1718,17 +1796,17 @@ cef_resource_handler_t *sk_web_untrusted_resource(cef_request_t *request,
 void sk_web_untrusted_stop(void) {
     pthread_mutex_lock(&sk_workers_lock);
     sk_stopping = 1;
-    /* Keep callbacks outside the list lock: releasing one may re-enter CEF. */
-    struct sk_handler *pending[SK_JOBS + SK_QUEUE_CAP];
+    pthread_mutex_unlock(&sk_workers_lock);
+    /* Nothing opens any more, and with no load waiting no worker adopts one. */
+    sk_cancel_waiting(0);
+    struct sk_handler *active[SK_JOBS];
     unsigned count = 0;
+    pthread_mutex_lock(&sk_workers_lock);
     for (struct sk_handler *h = sk_workers; h; h = h->next) {
-        sk_add_ref(&h->cef.base); pending[count++] = h;
-    }
-    for (struct sk_handler *h = sk_queue_head; h; h = h->next) {
-        sk_add_ref(&h->cef.base); pending[count++] = h;
+        sk_add_ref(&h->cef.base); active[count++] = h;
     }
     pthread_mutex_unlock(&sk_workers_lock);
-    for (unsigned i = 0; i < count; ++i) { sk_cancel(&pending[i]->cef); sk_release(&pending[i]->cef.base); }
+    for (unsigned i = 0; i < count; ++i) { sk_cancel(&active[i]->cef); sk_release(&active[i]->cef.base); }
     if (sk_lifetime_fd >= 0) { close(sk_lifetime_fd); sk_lifetime_fd = -1; }
     if (sk_broker_pid > 0) {
         kill(sk_broker_pid, SIGTERM);
@@ -1770,6 +1848,7 @@ int sk_web_untrusted_no_core(void) { return 0; }
 int sk_web_untrusted_start(const char *private_dir, const char *proxy) { (void)private_dir; (void)proxy; return 0; }
 int sk_web_untrusted_confine(void) { return 0; }
 void sk_web_untrusted_stop(void) {}
+void sk_web_untrusted_cancel_waiting(int browser_id) { (void)browser_id; }
 void sk_web_untrusted_navigation(cef_request_t *request, cef_frame_t *frame, int browser_id, int user_gesture) {
     (void)request; (void)frame; (void)browser_id; (void)user_gesture;
 }
@@ -1781,8 +1860,9 @@ cef_resource_request_handler_t *sk_web_untrusted_request_handler(
 }
 cef_resource_handler_t *sk_web_untrusted_resource(cef_request_t *request,
                                                 const cef_resource_request_handler_t *metadata, int allow_private,
+                                                unsigned queue_cap, unsigned wait_ms,
                                                 sk_web_untrusted_denied_fn denied, int browser_id) {
-    (void)request; (void)metadata; (void)allow_private;
+    (void)request; (void)metadata; (void)allow_private; (void)queue_cap; (void)wait_ms;
     if (denied) denied(browser_id, 0, SK_WEB_UNTRUSTED_BROKER_FAILURE, 1);
     return NULL;
 }

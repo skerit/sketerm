@@ -4095,9 +4095,10 @@ pub const NetReason = enum(u8) {
     url_too_long = 17,
     /// The url's authority could not be parsed (e.g. a malformed port).
     malformed_url = 18,
-    /// The untrusted broker's per-request deadline passed, time queued included.
+    /// The untrusted broker's deadline for one load passed, or the load waited
+    /// too long for a free job (then nothing was sent, and its row is blocked).
     untrusted_timeout = 19,
-    /// Every untrusted broker job was busy and its wait queue was full.
+    /// Every untrusted broker job was busy and the view's wait queue was full.
     untrusted_queue_full = 20,
     /// A `FLAG_NO_REDIRECT` view's main frame was redirected; the
     /// re-issued hop (its url is where the redirect pointed) is refused.
@@ -4124,11 +4125,19 @@ pub fn reasonName(r: NetReason) []const u8 {
 // cannot include a CEF header; the helper's test root drift-tests the
 // pair, so neither side can change alone.
 pub const UNTRUSTED_MAX_JOBS = 16;
-pub const UNTRUSTED_QUEUE_CAP = 256;
+pub const UNTRUSTED_QUEUE_CAP = 2048;
+pub const UNTRUSTED_QUEUE_BYTES = 256 * 1024 * 1024;
+pub const UNTRUSTED_QUEUE_WAIT_MS = 60_000;
 pub const UNTRUSTED_TIMEOUT_MS = 15_000;
 pub const UNTRUSTED_URL_CAP = 8192;
 pub const UNTRUSTED_UPLOAD_CAP = 1024 * 1024;
 pub const UNTRUSTED_BODY_CAP = 16 * 1024 * 1024;
+
+/// How many loads of one untrusted view may wait for a job: never fewer than
+/// its policy lets it make, so that the queue is not what refuses them.
+pub fn untrustedQueueCap(max_requests: u32) u32 {
+    return @max(UNTRUSTED_QUEUE_CAP, max_requests);
+}
 
 /// Helper slots that can hold a policy (and a log ring). A client must
 /// refuse a POLICIED open past this many concurrent views rather than

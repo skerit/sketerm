@@ -521,13 +521,57 @@ pub fn untrustedPolicyPresent(view: u32) bool {
     return false;
 }
 
-pub fn untrustedPrivateAllowed(cef_id: c_int) ?bool {
+/// What the policy of an untrusted view gives one load; null refuses it.
+pub const UntrustedLoad = struct { allow_private: bool, queue_cap: u32, wait_ms: u32 };
+
+pub fn untrustedLoad(cef_id: c_int) ?UntrustedLoad {
     g_int.acquire();
     defer g_int.release();
     const s = g_int.slotByCef(cef_id) orelse return null;
     if (g_int.policy_failed or s.pc.exhausted == .policy_refused) return null;
     const pol = s.pol orelse return null;
-    return if (pol.untrusted) pol.allow_private else null;
+    if (!pol.untrusted) return null;
+    return .{
+        .allow_private = pol.allow_private,
+        .queue_cap = proto.untrustedQueueCap(pol.max_requests),
+        .wait_ms = @min(proto.UNTRUSTED_QUEUE_WAIT_MS, netpolicy.msLeft(pol, &s.pc, nowMs()) orelse proto.UNTRUSTED_QUEUE_WAIT_MS),
+    };
+}
+
+/// A browser that closes or ran out of time takes its waiting loads out at
+/// once: CEF cancels them too, but only when the renderer gets round to it.
+pub fn cancelWaitingLoads(cef_id: c_int) void {
+    if (host_mod.untrusted.enabled) cef.sk_web_untrusted_cancel_waiting(cef_id);
+}
+
+test "an untrusted view's queue holds what its budget allows and waits no longer than its deadline" {
+    const gpa = std.testing.allocator;
+    var out = proto.Outbox.init(gpa);
+    defer out.deinit();
+    var host = Host.init(gpa, &out);
+    defer host.deinit();
+    defer interceptUnregister(gpa, 96);
+    for ([_]struct { requests: u32, deadline: u32, cap: u32, wait: u32 }{
+        .{ .requests = 0, .deadline = 0, .cap = proto.UNTRUSTED_QUEUE_CAP, .wait = proto.UNTRUSTED_QUEUE_WAIT_MS },
+        .{ .requests = 800, .deadline = 100_000, .cap = proto.UNTRUSTED_QUEUE_CAP, .wait = proto.UNTRUSTED_QUEUE_WAIT_MS },
+        .{ .requests = 5000, .deadline = 30_000, .cap = 5000, .wait = 20_000 },
+        .{ .requests = 1, .deadline = 9_000, .cap = proto.UNTRUSTED_QUEUE_CAP, .wait = 0 },
+    }) |case| {
+        interceptUnregister(gpa, 96);
+        var req = policyTestSet(96, 1);
+        req.max_requests = case.requests;
+        req.deadline_ms = case.deadline;
+        req.flags = proto.NetPolicySet.flag_untrusted;
+        netPolicySet(&host, req);
+        try std.testing.expectEqual(@as(u8, 1), (try policyTestAck(&out)).active);
+        const s = policySlotFor(96).?;
+        s.cef_id = 9600;
+        s.pc.started_ms = nowMs() - 10_000;
+        const load = untrustedLoad(9600).?;
+        try std.testing.expectEqual(case.cap, load.queue_cap);
+        try std.testing.expect(load.wait_ms <= case.wait and load.wait_ms + 1000 >= case.wait);
+    }
+    try std.testing.expect(untrustedLoad(9601) == null);
 }
 
 /// The broker's `enum sk_web_untrusted_reason` as a wire reason; an unknown (newer) value is a broker failure, never an allowance.
@@ -602,6 +646,8 @@ test "broker reasons map by the header's enum and unknown values fail closed" {
 test "untrusted broker limits mirrored for the MCP server match the header" {
     try std.testing.expectEqual(cef.SK_WEB_UNTRUSTED_MAX_JOBS, proto.UNTRUSTED_MAX_JOBS);
     try std.testing.expectEqual(cef.SK_WEB_UNTRUSTED_QUEUE_CAP, proto.UNTRUSTED_QUEUE_CAP);
+    try std.testing.expectEqual(cef.SK_WEB_UNTRUSTED_QUEUE_BYTES, proto.UNTRUSTED_QUEUE_BYTES);
+    try std.testing.expectEqual(cef.SK_WEB_UNTRUSTED_QUEUE_WAIT_MS, proto.UNTRUSTED_QUEUE_WAIT_MS);
     try std.testing.expectEqual(cef.SK_WEB_UNTRUSTED_TIMEOUT_MS, proto.UNTRUSTED_TIMEOUT_MS);
     try std.testing.expectEqual(cef.SK_WEB_UNTRUSTED_URL_CAP, proto.UNTRUSTED_URL_CAP);
     try std.testing.expectEqual(cef.SK_WEB_UNTRUSTED_UPLOAD_CAP, proto.UNTRUSTED_UPLOAD_CAP);
@@ -899,12 +945,7 @@ pub fn netPolicyFrame(view_id: u32) proto.EvNetPolicy {
         out.requests = s.pc.requests;
         out.bytes = s.pc.bytes;
         out.navigations = s.pc.navigations;
-        if (s.pol) |pol| {
-            out.ms_left = if (pol.deadline_ms == 0)
-                0
-            else
-                @intCast(std.math.clamp(@as(i64, pol.deadline_ms) - (nowMs() - s.pc.started_ms), 0, std.math.maxInt(u32)));
-        }
+        if (s.pol) |pol| out.ms_left = netpolicy.msLeft(pol, &s.pc, nowMs()) orelse 0;
         out.denied = s.pc.denied;
         break;
     }
@@ -948,10 +989,7 @@ pub fn flushNetPolicy(self: *Host) void {
                 .requests = s.pc.requests,
                 .bytes = s.pc.bytes,
                 .navigations = s.pc.navigations,
-                .ms_left = if (pol.deadline_ms == 0)
-                    0
-                else
-                    @intCast(std.math.clamp(@as(i64, pol.deadline_ms) - (now - s.pc.started_ms), 0, std.math.maxInt(u32))),
+                .ms_left = netpolicy.msLeft(pol, &s.pc, now) orelse 0,
                 .denied = s.pc.denied,
             };
             n += 1;
@@ -961,6 +999,7 @@ pub fn flushNetPolicy(self: *Host) void {
         const v = self.find(view_id) orelse continue;
         const b = v.browser orelse continue;
         if (b.stop_load) |f| f(b);
+        cancelWaitingLoads(v.cef_id);
     }
     for (pending[0..n]) |ev| self.post(ev);
 }
@@ -2472,7 +2511,7 @@ fn gate(
         const raw_rt: cef.cef_resource_type_t = if (ahead) cef.RT_PREFETCH else if (req.get_resource_type) |rt| rt(req) else cef.RT_SUB_RESOURCE;
         const refusal: proto.NetReason = if (url_unf.len > URL_MAX)
             .url_too_long
-        else if (untrustedPrivateAllowed(cef_id) == null)
+        else if (untrustedLoad(cef_id) == null)
             .policy_refused
         else if (host_mod.untrusted.restrictedRequest(raw_rt, url_unf, true) != null)
             .untrusted_transport

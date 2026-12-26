@@ -657,6 +657,7 @@ put new detail there rather than here.
 - Uploads and file choosers (0x7D-0x7F and 0xED-0xEE, capabilities "upload" and "upload-staging")
 - ERR_NETWORK_CHANGED: retried once, reported as a retry (capability "load-retry")
 - Response-body capture (0x8B-0x8F, capability "capture")
+- The untrusted loader's queue: 16 jobs, and a queue per view
 - Eval result size: the cut must be visible
 - A query answers for the page as it is (capability "query-current")
 - Half of a surrogate pair in a page's strings (capability "lone-surrogates")

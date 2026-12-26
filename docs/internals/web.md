@@ -2274,6 +2274,36 @@ Entries and chunks are freed only on the main thread, which is what lets it
 read immutable parts outside the lock. A `RespFilter` owns a store reference,
 so a reinstall or view destroy never frees memory under a streaming body.
 
+## The untrusted loader's queue: 16 jobs, and a queue per view
+
+`vendor/web_untrusted.c` runs 16 broker jobs for the whole helper. What does
+not fit waited in one queue of 256 for all views, and its 15 s ran from the
+moment it was opened. A page of 16 frames asks for some 580 files at once:
+those past 272 were refused `untrusted_queue_full` with the view's own budget
+hardly touched, and a longer queue alone would have turned them into
+`untrusted_timeout`. Since 2026-12-26:
+
+- **A queue belongs to a view** (`struct sk_view`), and holds what its policy
+  lets it ask for (`proto.untrustedQueueCap`). What bounds an evil page is
+  `UNTRUSTED_QUEUE_BYTES`: a waiting load is a few KB, but a POST carries up to
+  1 MiB. The buffer for request headers is cut to size for the same reason.
+- **A free job goes to the view with the fewest active ones** (`sk_adopt`), the
+  one served longest ago among equals. One queue in order of arrival would let a
+  page with hundreds of slow loads keep every other view out for minutes.
+- **The 15 s start with the job.** The wait has its own end (`wait_ms`: 60 s, or
+  what is left of the policy's deadline). No timer watches it: a worker looks when
+  its job ends, which is within 15 s, and answers those that waited too long first.
+  Such a load was never sent, so its denial says `unsent` and its row is blocked.
+- **`cancelWaitingLoads`** empties the queue of a view that closes
+  (`dropBrowser`) or runs out of time (`flushNetPolicy`). CEF cancels those loads
+  as well, but by way of the renderer, which may be busy. Callbacks are released
+  one at a time and outside the lock, since that may re-enter CEF.
+- The table of announced navigations (`sk_navigations`, 8 KB each) has a size
+  of its own.
+
+Tests: `queueing` and `queue_deadline` in `dist/test-web-untrusted.c`;
+`SKETERM_SMOKE_WEB_UNTRUSTED_QUEUE_ONLY` for a page of 608 images.
+
 ## Eval result size: the cut must be visible
 
 `semantic.js`'s serializer cut every STRING at `EVAL_MAXSTR` (4000)

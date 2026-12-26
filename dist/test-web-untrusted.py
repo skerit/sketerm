@@ -43,6 +43,8 @@ FOCUS_GATES = {
         "test_31_tor_route_untrusted"),
     "SKETERM_SMOKE_WEB_UNTRUSTED_PRINT_ONLY": ("test_32_print_pdf",),
     "SKETERM_SMOKE_WEB_UNTRUSTED_LOCALE_ONLY": ("test_33_page_languages_and_time_zone",),
+    "SKETERM_SMOKE_WEB_UNTRUSTED_QUEUE_ONLY": (
+        "test_34_a_page_of_600_images_loads_them_all", "test_35_waiting_loads_belong_to_their_view"),
 }
 
 
@@ -88,6 +90,7 @@ def png_first_pixel(image):
 
 class HTTPFixture(http.server.ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 64
 
     def __init__(self):
         super().__init__(("0.0.0.0", 0), HTTPHandler)
@@ -159,6 +162,7 @@ class HTTPHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
         query = parse_qs(parsed.query)
+        time.sleep(float(query.get("delay", ["0"])[0]))
         content_type = "text/plain; charset=utf-8"
         payload = b"fixture-ok"
         if parsed.path.endswith(".js"):
@@ -2370,6 +2374,77 @@ section:last-child{break-after:auto}
                     self.assertEqual(headers["accept-language"], "nl-BE,nl;q=0.9")
                 self.mcp.tool("web_close", pane=pane)
                 self.assertEqual(list(self.root.glob("r/sketerm/untrusted/*")), [])
+
+    def framed_images(self, pane, name, delay):
+        """Ask for 608 images at once, from 16 frames; the server holds each for `delay` seconds. Gives their path."""
+        frame, image = self.path(name + "-frame"), self.path(name + ".png")
+        self.p1.asset(frame, ("""<!doctype html><body><script>
+const frame = new URLSearchParams(location.search).get('frame'), tally = parent.tally;
+for (let i = 0; i < 38; i++) {
+  const img = new Image();
+  img.onload = () => tally.loaded++; img.onerror = () => tally.failed++;
+  img.src = `%s?delay=%s&n=${frame}-${i}`; document.body.append(img); tally.asked++;
+}
+</script>""" % (image, delay)).encode(), "text/html")
+        self.mcp.evaluate(pane, """
+window.tally = {asked:0, loaded:0, failed:0};
+for (let i = 0; i < 16; i++) {
+  const f = document.createElement('iframe'); f.src = %s + '?frame=' + i; document.body.append(f);
+}
+return true;""" % json.dumps(frame))
+        return image
+
+    def tally(self, pane):
+        return self.mcp.evaluate(pane, "return window.tally;")
+
+    def test_34_a_page_of_600_images_loads_them_all(self):
+        pane = self.open(untrusted=True, policy_patch={"max_requests": 800})
+        started = time.monotonic()
+        # 38 rounds of 16 loads: the last ones wait longer than one load may take.
+        image = self.framed_images(pane, "gallery", 0.5)
+        try:
+            tally = eventually(lambda: (lambda t: t if t["loaded"] + t["failed"] == 608 else None)(self.tally(pane)),
+                               100, "608 images come to an end")
+        finally:
+            policy = self.mcp.tool("web_policy", pane=pane)
+            print("\n608 images after %.1f s: %s, requests %d of 800, denied %s" % (
+                time.monotonic() - started, json.dumps(self.tally(pane)), policy["requests"], json.dumps(policy["denied"])), flush=True)
+        self.assertEqual(tally, {"asked": 608, "loaded": 608, "failed": 0})
+        self.assertGreater(time.monotonic() - started, 15, "The page was too quick to say anything about waiting")
+        self.assertEqual(len(self.p1.matching(image)), 608)
+        self.assertFalse({"untrusted_queue_full", "untrusted_timeout", "untrusted_broker"} & set(policy["denied"]), policy)
+        enforced = policy["enforced"]
+        self.assertEqual((enforced["max_queued_jobs"], enforced["queue_timeout_ms"]), (2048, 60000))
+
+    def test_35_waiting_loads_belong_to_their_view(self):
+        for end in ("deadline", "close"):
+            with self.subTest(end=end):
+                greedy = self.open(untrusted=True, policy_patch={"max_requests": 800})
+                other = self.open(untrusted=True)
+                image = self.framed_images(greedy, "greedy-" + end, 4)
+                eventually(lambda: len(self.p1.matching(image)) >= 16 and self.tally(greedy)["asked"] == 608, 30,
+                           "the greedy page holds every slot")
+                started = time.monotonic()
+                path = self.path("patient-" + end)
+                answer = self.mcp.evaluate(other, "return await fetch(%s).then(r => r.text(), e => e.name);" % json.dumps(self.p1.url(path)))
+                waited = time.monotonic() - started
+                print("\nanother view's load beside 608 waiting ones: %r after %.1f s" % (answer, waited), flush=True)
+                self.assertEqual(answer, "fixture-ok")
+                self.assertGreater(608 - len(self.p1.matching(image)), 300, "The greedy page was done already")
+                if end == "deadline":
+                    self.mcp.tool("web_policy_set", pane=greedy, policy={"deadline_ms": 1})
+                    eventually(lambda: self.mcp.tool("web_policy", pane=greedy)["exhausted"], 5, "the deadline latches")
+                else:
+                    self.mcp.tool("web_close", pane=greedy)
+                # The loads under way end with their view as well, so nothing is left in the other's way.
+                hits = len(self.p1.matching(image))
+                started = time.monotonic()
+                self.assertTrue(self.fetch(other, self.p1.url(path))["ok"])
+                self.assertLess(time.monotonic() - started, 3)
+                time.sleep(OPTIONS.observe)
+                self.assertLessEqual(len(self.p1.matching(image)), hits + 16, "Waiting loads outlived their view")
+                for pane in (other,) if end == "close" else (other, greedy):
+                    self.mcp.tool("web_close", pane=pane)
 
 
 class PacketContext(PacketFixture):
