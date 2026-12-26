@@ -154,9 +154,15 @@ const CrossCopy = struct {
     found_file: bool = false,
     /// Whether it wrote it in the place of another name of the source file.
     replaced_own: bool = false,
-    /// Those files and the folders they are in, by their place in the manifest,
-    /// the root last. Null when an earlier attempt copied: all of them then.
+    /// Those files and the folders they are in, by their place in the manifest, the root last (`wasFound`).
     trusted: ?std.DynamicBitSetUnmanaged = null,
+    /// The files go to a hidden folder of this job, where it wrote whatever is there.
+    staged: bool = false,
+    /// Whether `oneFile` changed the entry of the last source file, to see whether another one changes with it.
+    touched: bool = false,
+    /// The last folder that `mayCopyAgain` found to be none of the source's.
+    apart_buf: [4096]u8 = undefined,
+    apart_len: usize = 0,
     /// Whether something left the source without a copy.
     moved_by_name: bool = false,
     /// Set while a reconnect is being reported, so the notice reaches
@@ -659,6 +665,7 @@ const CrossCopy = struct {
         self.progress.setFile(src_path);
         self.found_file = false;
         self.replaced_own = false;
+        self.touched = false;
         var arena_links = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_links.deinit();
         var real_buf: [4096]u8 = undefined;
@@ -688,8 +695,15 @@ const CrossCopy = struct {
                     const same = sh != null and dh != null and std.mem.eql(u8, &sh.?, &dh.?);
                     const own = same and self.isOwnFile(src_path, dst_path, e);
                     if (own and e.nlink == 1 and self.oneHost()) return self.nothingMoved("the source", dst_path, true);
-                    // Nobody could tell later that this is not the source, so a copy takes its place.
-                    self.replaced_own = own or (same and self.move and self.tellBy(src_path, dst_path) == .nothing);
+                    self.replaced_own = own;
+                    if (same and !own and self.move and !self.staged) {
+                        if (self.oneFile(src_path, dst_path)) |one| {
+                            if (one) return self.ownFound(src_path, dst_path, self.surely(self.oneFolder(parentOf(src_path), parentOf(dst_path))));
+                        } else {
+                            if (self.retryable_transport or !self.mayCopyAgain(src_path, dst_path)) return false;
+                            self.replaced_own = true;
+                        }
+                    }
                     if (same and !self.replaced_own) {
                         self.fail_len = before;
                         self.found_file = true;
@@ -844,7 +858,8 @@ const CrossCopy = struct {
         return e.dev == held.dev;
     }
 
-    /// Whether the file found at the destination is the source file. Null when nobody can tell.
+    /// Whether the file found at the destination is the source file. Null when nobody can tell: a mount may also
+    /// refuse to set times.
     fn oneFile(self: *CrossCopy, src_path: []const u8, dst_path: []const u8) ?bool {
         const touch: Side, const see: Side = switch (self.tellBy(src_path, dst_path)) {
             .numbers => return false, // compared when it was found
@@ -859,9 +874,59 @@ const CrossCopy = struct {
         // Two changes within one tick of the kernel's clock have one time.
         if (@abs(wallMs() - @divFloor(before.ctime_ns, 1_000_000)) < 50) sleepMs(50);
         if (!sameTimesAgain(paths[@intFromEnum(touch)])) return null;
+        if (touch == .src) self.touched = true;
         const after = self.statProbe(see, arena.allocator(), paths[@intFromEnum(see)]) orelse return null;
         for ([_]Side{ .src, .dst }, paths) |side, path| self.hashRefreshAfterRename(side, path);
         return after.ctime_ns != before.ctime_ns;
+    }
+
+    /// Whether two folders are one: a new one in that of the destination is then in the other too. No mount has seen
+    /// its name before, so none answers from memory. Null, with the reason, when nobody can tell.
+    fn oneFolder(self: *CrossCopy, src_dir: []const u8, dst_dir: []const u8) ?bool {
+        var buf: [2][4096]u8 = undefined;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const was = self.statRequired(.dst, arena.allocator(), dst_dir) orelse return null;
+        const mark = hiddenName(".sketerm-move-", dst_dir, self.job_id, &buf[0]) orelse return null;
+        while (true) {
+            break self.dst.mkdir(mark) catch |err| {
+                if (!self.recoverOrFail(.dst, "write", dst_dir, err)) return null;
+                continue;
+            };
+        }
+        defer {
+            self.dst.deletePath(mark) catch {};
+            self.dst.utimens(dst_dir, was.atime_ms, was.mtime_ms) catch {};
+        }
+        const there = treePath(&buf[1], src_dir, std.fs.path.basename(mark)) orelse return null;
+        const one = self.present(.src, there);
+        if (one == null) self.fail("cannot look into {s} on {s}", .{ tailOf(src_dir), self.hostLabel(.src) });
+        return one;
+    }
+
+    /// An answer where a clear yes is all that counts: without one the copy goes on.
+    fn surely(self: *CrossCopy, answer: ?bool) bool {
+        if (answer == null and !self.retryable_transport) self.fail_len = 0;
+        return answer orelse false;
+    }
+
+    /// Whether a copy may take the place of the file found at `dst_path`, of which nobody can tell whether it is
+    /// the source: not where that folder is the source's own, since the source would be replaced.
+    fn mayCopyAgain(self: *CrossCopy, src_path: []const u8, dst_path: []const u8) bool {
+        const folder = parentOf(dst_path);
+        if (std.mem.eql(u8, folder, self.apart_buf[0..self.apart_len])) return true;
+        if (self.oneFolder(parentOf(src_path), folder) orelse return false) return self.ownFound(src_path, dst_path, true);
+        @memcpy(self.apart_buf[0..folder.len], folder);
+        self.apart_len = folder.len;
+        return true;
+    }
+
+    /// Refuse because the file found at `dst_path` is the source file, or its `folder` that of the source.
+    fn ownFound(self: *CrossCopy, src_path: []const u8, dst_path: []const u8, folder: bool) bool {
+        const tree = self.tree orelse return self.nothingMoved("the source", dst_path, true);
+        const own = if (folder) parentOf(src_path) else src_path;
+        if (own.len <= tree.src.len) return self.nothingMoved("the source", tree.dst, true);
+        return self.nothingMoved("a part of the source", own[tree.src.len + 1 ..], true);
     }
 
     fn oneHost(self: *const CrossCopy) bool {
@@ -1635,8 +1700,13 @@ const CrossCopy = struct {
         var unlinked: std.AutoHashMapUnmanaged([2]u64, i64) = .empty;
         defer unlinked.deinit(self.allocator);
         const root_at = manifest.items.items.len;
+        if (self.trusted) |*set| set.deinit(self.allocator);
         self.trusted = std.DynamicBitSetUnmanaged.initEmpty(self.allocator, root_at + 1) catch null;
         self.tree = .{ .manifest = manifest, .src = src_root, .dst = dst_root };
+        if (self.move and !root_ours and !self.staged and self.tellBy(src_root, dst_root) != .numbers) {
+            if (self.surely(self.oneFolder(src_root, dst_root))) return self.nothingMoved("the source", dst_root, true);
+            if (self.retryable_transport) return false;
+        }
         for (manifest.items.items, 0..) |*item, at| {
             self.begun = at + 1;
             var sbuf: [4096]u8 = undefined;
@@ -1674,13 +1744,13 @@ const CrossCopy = struct {
                 .file => {
                     const fresh = if (std.fs.path.dirname(item.rel)) |rel| if (manifest.indexOf(rel)) |i| ours.isSet(i) else false else root_ours;
                     if (!self.copyFile(sp, dp, item.size, allow_resume, false, fresh)) return false;
-                    if (self.found_file or self.replaced_own) if (self.trusted) |*set| {
+                    if (!self.staged and (self.found_file or self.replaced_own)) if (self.trusted) |*set| {
                         if (self.found_file) set.set(at);
                         set.set(if (std.fs.path.dirname(item.rel)) |rel| manifest.indexOf(rel) orelse root_at else root_at);
                     };
                     _ = stat_arena.reset(.retain_capacity);
                     const after = self.statRequired(.src, stat_arena.allocator(), sp) orelse return false;
-                    if (self.replaced_own and item.matchesTwin(after)) {
+                    if ((self.replaced_own or self.touched) and item.matchesTwin(after)) {
                         item.ctime_ns = after.ctime_ns;
                         unlinked.put(self.allocator, .{ item.dev, item.ino }, after.ctime_ns) catch {
                             self.fail("cannot list the files of the source", .{});
@@ -1724,6 +1794,34 @@ const CrossCopy = struct {
         _ = self.giveRights(src_root, dst_root, root.mode, root.mode_alone);
         self.dst.utimens(dst_root, root.atime_ms, root.mtime_ms) catch {};
         return true;
+    }
+
+    /// Copy everything, have it on the disk, and see that the source is still what was copied.
+    fn copyAll(self: *CrossCopy, spec: Spec, manifest: *Manifest, root: *fsdrive.Entry, src_root: []const u8, dst_root: []const u8, many: bool) bool {
+        if (many) self.settleLater(if (!self.staged and self.present(.dst, dst_root) orelse true) dst_root else self.home[1]);
+        // What was moved by name already is done.
+        self.progress.total = self.progress.done + if (std.mem.eql(u8, root.kind, "file")) root.size else manifest.total;
+        self.progress.entries_total = self.progress.entries_done + if (std.mem.eql(u8, root.kind, "dir")) manifest.files else 1;
+        self.progress.emitNow();
+        const no_replace = spec.no_replace and !self.staged;
+        const copied = switch (manifestKind(root.kind)) {
+            .file => self.copyFile(src_root, dst_root, root.size, spec.@"resume", no_replace, false),
+            .link => self.copyLink(root.target orelse {
+                self.fail("source symlink has no readable target: {s}", .{tailOf(src_root)});
+                return false;
+            }, dst_root, no_replace) and self.progress.entryDone(),
+            else => self.copyManifest(manifest, src_root, dst_root, root.*, spec.@"resume", no_replace, self.staged),
+        };
+        if (copied) delayForTest("SKETERM_FSJOB_PRE_SYNC_DELAY_MS");
+        if (!copied or !self.settle()) return false;
+        if (std.mem.eql(u8, root.kind, "dir")) return self.validateManifest(manifest, src_root, root.*);
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const current = self.statRequired(.src, arena.allocator(), src_root) orelse return false;
+        if ((self.replaced_own or self.touched) and manifest.items.items[0].matchesTwin(current)) root.ctime_ns = current.ctime_ns;
+        if (rootMatches(root.*, current)) return true;
+        self.fail("source changed while it was copied: {s}", .{tailOf(src_root)});
+        return false;
     }
 
     fn rootMatches(expected: fsdrive.Entry, current: fsdrive.Entry) bool {
@@ -1977,13 +2075,19 @@ const CrossCopy = struct {
         const root = self.statProbe(.dst, arena.allocator(), dst_path) orelse return null;
         const above = self.statProbe(.dst, arena.allocator(), parent) orelse return null;
         if (!std.mem.eql(u8, root.kind, "dir")) return false;
-        const trusted = if (self.trusted) |set| set.isSet(set.bit_length - 1) else true;
-        if (root.dev == above.dev and !trusted) return false;
+        if (root.dev == above.dev and !self.wasFound(null)) return false;
         const mark = treePath(&buf, dst_path, hidden) orelse return null;
         if (!self.putMark(mark)) return null;
         defer self.dst.rmdir(mark) catch {};
         var there: [4096]u8 = undefined;
         return self.present(.src, treePath(&there, quarantine, hidden) orelse return null);
+    }
+
+    /// Whether the entry `at` of the manifest (null: the root) was at the destination already, or is a folder with a
+    /// file that was. Without `trusted` an earlier attempt copied, and nothing can have been where none may be replaced.
+    fn wasFound(self: *const CrossCopy, at: ?usize) bool {
+        const set = self.trusted orelse return !self.no_replace;
+        return set.isSet(at orelse set.bit_length - 1);
     }
 
     /// Make the folder `mark`. One that a killed attempt left there does as well.
@@ -2050,24 +2154,10 @@ const CrossCopy = struct {
 
     const Overlap = struct { rel: []const u8, sure: bool };
 
-    /// Something in the destination that is a part of the source, so that deleting the source would delete it.
-    fn sourceWithin(self: *CrossCopy, manifest: *const Manifest, root: fsdrive.Entry, src_path: []const u8, quarantine: []const u8, dst_path: []const u8) ?Overlap {
-        if (self.folderWithin(manifest, root, src_path, quarantine, dst_path)) |overlap| return overlap;
-        for (manifest.items.items, 0..) |*item, i| {
-            if (item.kind != .file or !(if (self.trusted) |set| set.isSet(i) else true)) continue;
-            var buf: [2][4096]u8 = undefined;
-            const maybe = Overlap{ .rel = item.rel, .sure = false };
-            const one = self.oneFile(treePath(&buf[0], quarantine, item.rel) orelse return maybe, treePath(&buf[1], dst_path, item.rel) orelse return maybe);
-            if (one orelse return maybe) return .{ .rel = item.rel, .sure = true };
-        }
-        return null;
-    }
-
-    /// A folder below the destination that is one of the source's own folders:
-    /// mounted there, or the source seen from above. Deleting the source would
-    /// empty it. Asks only about folders that begin another disk, have the number
-    /// of a source folder or hold a file this did not write, since a server can
-    /// show a folder twice; and by names that no mount has seen before.
+    /// Something in the destination that is a part of the source, so that deleting the source would delete it: a
+    /// folder mounted there, or the source seen from above. Of a file `copyFile` asked when it found it. This asks
+    /// only about folders that begin another disk, have the number of a source folder or hold a file that this did
+    /// not write, since a server can show a folder twice; and by names that no mount has seen before.
     fn folderWithin(self: *CrossCopy, manifest: *const Manifest, root: fsdrive.Entry, src_path: []const u8, quarantine: []const u8, dst_path: []const u8) ?Overlap {
         const hidden = std.fs.path.basename(quarantine);
         const name = std.fs.path.basename(src_path);
@@ -2078,7 +2168,7 @@ const CrossCopy = struct {
         // A server may show the file that a link leads to. Whether that is the source
         // shows when it is opened; what it was before is only remembered.
         for (manifest.items.items, 0..) |*item, i| {
-            if (item.kind != .file or !(if (self.trusted) |set| set.isSet(i) else true)) continue;
+            if (item.kind != .file or !self.wasFound(i)) continue;
             var path: [2][4096]u8 = undefined;
             const there = treePath(&path[0], dst_path, item.rel) orelse continue;
             if (self.here() and platform.pathOnOwnDisk(pathz.pathZ(&path[1], there) catch continue)) continue;
@@ -2119,8 +2209,7 @@ const CrossCopy = struct {
             const maybe = Overlap{ .rel = item.rel, .sure = false };
             const parent = std.fs.path.dirname(item.rel) orelse "";
             const above = if (parent.len == 0) top.dev else self.folders.items[manifest.indexOf(parent) orelse return maybe].id[0];
-            const trusted = if (self.trusted) |set| set.isSet(i) else true;
-            if (folder.id[0] == above and !own.contains(folder.id) and !trusted) continue;
+            if (folder.id[0] == above and !own.contains(folder.id) and !self.wasFound(i)) continue;
             marked.append(a, i) catch return maybe;
             if (!self.putMark(treePath(&buf, treePath(&sub, dst_path, item.rel) orelse return maybe, hidden) orelse return maybe)) return maybe;
         }
@@ -2347,10 +2436,22 @@ const CrossCopy = struct {
             }
             if (final != null and
                 (!std.mem.eql(u8, root.kind, "dir") or self.destinationShapeMatches(manifest, dst_root)) and
-                self.verifyDestination(manifest, src_root, dst_root, root)) return true;
+                self.verifyDestination(manifest, src_root, dst_root, root)) return self.installedApart(src_root, dst_root, root);
             self.fail("staged destination vanished before install: {s}", .{tailOf(stage)});
             return false;
         }
+    }
+
+    /// Whether the copy found at its final name, with the stage gone, is not the source reached another way. The
+    /// rename of this job left it so, which is why only a clear yes counts against it.
+    fn installedApart(self: *CrossCopy, src_root: []const u8, dst_root: []const u8, root: fsdrive.Entry) bool {
+        if (!self.move) return true;
+        if (self.surely(switch (manifestKind(root.kind)) {
+            .dir => self.oneFolder(src_root, dst_root),
+            .file => self.oneFile(src_root, dst_root),
+            else => false,
+        })) return self.nothingMoved("the source", dst_root, true);
+        return !self.retryable_transport;
     }
 
     fn isNoEnt(fs: *const fsdrive.Fs) bool {
@@ -2462,6 +2563,10 @@ fn sameTimesAgain(path: []const u8) bool {
     return c.lstat(p, &st) == 0 and c.utimensat(c.AT_FDCWD, p, &timesOf(&st), c.AT_SYMLINK_NOFOLLOW) == 0;
 }
 
+fn parentOf(path: []const u8) []const u8 {
+    return std.fs.path.dirname(path) orelse "/";
+}
+
 /// Last path component plus enough parent to identify it, for error
 /// text that has to fit on one line.
 fn tailOf(path: []const u8) []const u8 {
@@ -2500,30 +2605,19 @@ fn connectHostFsRetrying(allocator: std.mem.Allocator, host: []const u8, side: S
 }
 
 fn makeSourceQuarantine(src: []const u8, job_id: u64, out: []u8) ?[]const u8 {
-    const parent = std.fs.path.dirname(src) orelse return null;
-    var random: [16]u8 = undefined;
-    if (c.getentropy(&random, random.len) != 0) return null;
-    var nonce: [32]u8 = undefined;
-    for (random, 0..) |b, i|
-        _ = std.fmt.bufPrint(nonce[i * 2 ..][0..2], "{x:0>2}", .{b}) catch unreachable;
-    return std.fmt.bufPrint(out, "{s}/.sketerm-move-{d}-{s}", .{
-        if (parent.len == 1) "" else parent,
-        job_id,
-        nonce,
-    }) catch null;
+    return hiddenName(".sketerm-move-", std.fs.path.dirname(src) orelse return null, job_id, out);
 }
 
 fn makeDestinationStage(dst: []const u8, job_id: u64, out: []u8) ?[]const u8 {
-    const parent = std.fs.path.dirname(dst) orelse return null;
+    return hiddenName(".sketerm-copy-", std.fs.path.dirname(dst) orelse return null, job_id, out);
+}
+
+/// A name in `folder` that nothing had before.
+fn hiddenName(prefix: []const u8, folder: []const u8, job_id: u64, out: []u8) ?[]const u8 {
     var random: [16]u8 = undefined;
     if (c.getentropy(&random, random.len) != 0) return null;
-    var nonce: [32]u8 = undefined;
-    for (random, 0..) |b, i|
-        _ = std.fmt.bufPrint(nonce[i * 2 ..][0..2], "{x:0>2}", .{b}) catch unreachable;
-    return std.fmt.bufPrint(out, "{s}/.sketerm-copy-{d}-{s}", .{
-        if (parent.len == 1) "" else parent,
-        job_id,
-        nonce,
+    return std.fmt.bufPrint(out, "{s}/{s}{d}-{s}", .{
+        if (folder.len == 1) "" else folder, prefix, job_id, &std.fmt.bytesToHex(random, .lower),
     }) catch null;
 }
 
@@ -3041,6 +3135,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     // retry, so an interrupted no-replace copy could never resume.
     const staged_root = spec.no_replace and
         resume_phase < fsjournal.phaseRank("copied");
+    cc.staged = staged_root;
     var copy_dst = spec.dst;
     if (staged_root) {
         if (durable.destination_stage.len == 0) {
@@ -3101,35 +3196,33 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     // A few files are synced one by one: a sync of the disk also waits for others.
     const many = std.mem.eql(u8, root.kind, "dir") and manifest.files >= settling.FROM_FILES;
     if (resume_phase == 0 and !already_installed) {
-        if (many) cc.settleLater(if (!staged_root and cc.present(.dst, spec.dst) orelse true) spec.dst else cc.home[1]);
-        // What was moved by name already is done.
-        cc.progress.total = cc.progress.done + if (std.mem.eql(u8, root.kind, "file")) root.size else manifest.total;
-        cc.progress.entries_total = cc.progress.entries_done + if (std.mem.eql(u8, root.kind, "dir")) manifest.files else 1;
-        cc.progress.emitNow();
-        const copied = if (std.mem.eql(u8, root.kind, "file"))
-            cc.copyFile(active_src, copy_dst, root.size, spec.@"resume", spec.no_replace and !staged_root, false)
-        else if (std.mem.eql(u8, root.kind, "link")) blk: {
-            const target = root.target orelse {
-                cc.fail("source symlink has no readable target: {s}", .{tailOf(active_src)});
-                break :blk false;
-            };
-            if (!cc.copyLink(target, copy_dst, spec.no_replace and !staged_root)) break :blk false;
-            break :blk cc.progress.entryDone();
-        } else cc.copyManifest(&manifest, active_src, copy_dst, root, spec.@"resume", spec.no_replace and !staged_root, staged_root);
-        if (copied) delayForTest("SKETERM_FSJOB_PRE_SYNC_DELAY_MS");
-        if (!copied or !cc.settle()) return cc.emitFailure();
-        if (std.mem.eql(u8, root.kind, "dir")) {
-            if (!cc.validateManifest(&manifest, active_src, root)) return cc.emitFailure();
-        } else {
-            var verify_arena = std.heap.ArenaAllocator.init(allocator);
-            defer verify_arena.deinit();
-            const current = cc.statRequired(.src, verify_arena.allocator(), active_src) orelse
-                return cc.emitFailure();
-            if (!CrossCopy.rootMatches(root, current)) {
-                cc.fail("source changed while it was copied: {s}", .{tailOf(active_src)});
+        if (!cc.copyAll(spec, &manifest, &root, active_src, copy_dst, many)) return cc.emitFailure();
+    } else if (spec.delete_src and !spec.no_replace and resume_phase == fsjournal.phaseRank("copied")) {
+        // The record does not say which files a merge found there, and only then was asked whether one is the source.
+        // The copy finds them again; it is whole, so at most each is replaced by the same text.
+        if (cc.verifyDestination(&manifest, active_src, spec.dst, root)) {
+            if (!CrossCopy.durableMatchesRoot(durable, root)) {
+                cc.fail("source changed after its copy completed; left in place: {s}", .{tailOf(active_src)});
                 return cc.emitFailure();
             }
-        }
+            cc.progress = .{};
+            const asked = cc.copyAll(spec, &manifest, &root, active_src, spec.dst, many);
+            // Asking changes the entries of some source files, and a cancel compares them.
+            var now = CrossCopy.Manifest{ .allocator = allocator };
+            defer now.deinit();
+            if (std.mem.eql(u8, root.kind, "dir") and cc.buildManifest(&now, active_src, "")) {
+                now.sort();
+                stage_fingerprint_buf = CrossCopy.fingerprint(root, &now);
+                durable.fingerprint = &stage_fingerprint_buf;
+                if (!persistCrossPhase(spec, "copied", &cc.progress, durable))
+                    return emitError("copy completed but its durable move phase could not be saved");
+            }
+            if (!asked) {
+                cc.unproven = true;
+                if (captured and !cc.retryable_transport and !cc.canceled()) _ = cc.restoreQuarantine(spec.src, durable.quarantine);
+                return cc.emitFailure();
+            }
+        } else if (cc.retryable_transport) return cc.emitFailure();
     }
     if (staged_root and many and cc.settle_at.len == 0) cc.settleLater(cc.home[1]);
     if (staged_root and !already_installed) {
@@ -3218,9 +3311,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         captured = true;
     }
     if (resume_phase < fsjournal.phaseRank("quarantined")) {
-        var same = cc.isSource(spec.src, durable.quarantine, spec.dst);
-        if (!(same orelse true) and std.mem.eql(u8, root.kind, "file") and (cc.found_file or resume_phase > 0))
-            same = cc.oneFile(durable.quarantine, spec.dst);
+        const same = cc.isSource(spec.src, durable.quarantine, spec.dst);
         if (same orelse true) {
             cc.unproven = true;
             if (!cc.retryable_transport and cc.restoreQuarantine(spec.src, durable.quarantine))
@@ -3246,7 +3337,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         return cc.emitFailure();
     }
     if (resume_phase < fsjournal.phaseRank("quarantined") and std.mem.eql(u8, root.kind, "dir")) {
-        if (cc.sourceWithin(&manifest, root, spec.src, durable.quarantine, spec.dst)) |overlap| {
+        if (cc.folderWithin(&manifest, root, spec.src, durable.quarantine, spec.dst)) |overlap| {
             cc.unproven = true;
             if (!cc.retryable_transport and cc.restoreQuarantine(spec.src, durable.quarantine))
                 _ = cc.nothingMoved("a part of the source", overlap.rel, overlap.sure);

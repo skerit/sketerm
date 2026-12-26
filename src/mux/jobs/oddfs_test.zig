@@ -453,8 +453,8 @@ test "a move onto itself through a network mount moves and deletes nothing" {
     ,
         \\error: nothing was moved: file is the source itself, reached another way
         \\error: nothing was moved: tree is the source itself, reached another way
-        \\error: nothing was moved: tree may be the source itself, reached another way
-        \\error: nothing was moved: sub/file is a part of the source itself, reached another way
+        \\error: nothing was moved: tree is the source itself, reached another way
+        \\error: nothing was moved: sub is a part of the source itself, reached another way
         \\error: nothing was moved: sub is a part of the source itself, reached another way
         \\error: sub is a disk of its own; copy the folder instead, nothing was moved
         \\done
@@ -592,7 +592,7 @@ test "a cut into a network mount whose server shows parts of the source there de
         \\./e/g ./h
         \\error: nothing was moved: e is a part of the source itself, reached another way
         \\./e/g ./h
-        \\error: nothing was moved: e/g is a part of the source itself, reached another way
+        \\error: nothing was moved: e is a part of the source itself, reached another way
         \\./e/g ./h
         \\error: nothing was moved: h is a part of the source itself, reached another way
         \\./e/g ./h
@@ -669,6 +669,86 @@ test "a cut of a folder into the one it is in replaces nothing before it is refu
         \\error: nothing was moved: p is a part of the source itself, reached another way
         \\old
         \\new
+        \\
+    );
+}
+
+/// broken VARIABLE JOB...: kill a job where the variable holds it, then start it again from its record, as Retry does.
+const broken_off =
+    \\move='"delete_src":true,"resume":true'; new="$move,\"no_replace\":true"
+    \\killjob() { for p in /proc/[0-9]*; do ! grep -qs -- --job $p/cmdline || kill -9 ${p#/proc/}; done; }
+    \\again() { job "$1" "$2" "$3" "$4$(grep -oE '"(phase|destination_stage|source_(quarantine|fingerprint|kind|dev|ino))":[^,}]*' jobs/1.json | sed 's/^/,/' | tr -d '\n')"; }
+    \\broken() { rm -rf jobs; held "$@"; killjob; rm hold; wait; shift; eval "$between"; again "$@" | sed "s,$PWD/,,g"; }
+    \\between=
+    \\
+;
+
+test "a cut between network mounts that was killed can go on, wherever that was" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\mkdir box2 mnt2; sshfs box:$PWD/box2 mnt2 -o ssh_command=$PWD/sftp
+        \\between='find box2 -type f -name "p*" -printf "%i\n" > were'; k=0
+        \\for how in "$new" "$move"; do for at in PRE_SYNC PRE_INSTALL POST_INSTALL QUARANTINE; do
+        \\  [ "$how" = "$new" ] || case $at in *INSTALL) continue; esac
+        \\  k=$((k+1)); mkdir box/$k; for i in $(seq 24); do echo $i > box/$k/p$i; done
+        \\  echo $at: $(broken SKETERM_FSJOB_${at}_DELAY_MS cross_copy mnt/$k mnt2/$k "$how")
+        \\  echo $(cat box2/$k/* | wc -l) there, $(ls -A box | wc -l) left, $(find box2/$k -type f -printf "%i\n" | grep -cxFf were) kept
+        \\done; done
+        \\
+    ,
+        \\PRE_SYNC: done
+        \\24 there, 0 left, 24 kept
+        \\PRE_INSTALL: done
+        \\24 there, 0 left, 24 kept
+        \\POST_INSTALL: done
+        \\24 there, 0 left, 24 kept
+        \\QUARANTINE: done
+        \\24 there, 0 left, 24 kept
+        \\PRE_SYNC: done
+        \\24 there, 0 left, 0 kept
+        \\QUARANTINE: done
+        \\24 there, 0 left, 0 kept
+        \\
+    );
+}
+
+test "a cut to a mount that refuses to set times can go on, and onto the same text" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\printf '#!/bin/sh\nexec %s -P setstat,fsetstat\n' "$sftp" > stubborn; chmod +x stubborn
+        \\mkdir -m 700 far there; sshfs box:$PWD/far there -o ssh_command=$PWD/stubborn,follow_symlinks
+        \\gone() { [ -e $1 ] || echo $1 moved; }
+        \\many p; broken SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy p there/p "$new"; gone p; cat far/p/* | wc -l
+        \\many q; broken SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy q there/q "$move"; gone q; cat far/q/* | wc -l
+        \\many q; echo one > one; echo one > far/one; job cross_copy q there/q "$move"; job cross_copy one there/one "$move"
+        \\gone q; gone one; cat far/one far/q/* | wc -l
+        \\# Nobody can tell that a file there is the source, but a folder can always be told.
+        \\mkdir -p far/s/p far/d/p far/d/q far/d/r; echo f > far/s/p/f; touch -d @1700000000.5 far/s/p/f; touch far/d/q/f
+        \\mount --bind far/s/p far/d/p; mount --bind far/s/p/f far/d/q/f; ln -s ../../s/p/f far/d/r/f
+        \\for to in p q r; do job cross_copy far/s/p there/d/$to "$move" | sed "s,$PWD/,,"; [ $to = r ] || { cat far/s/p/f; stat -c %.1Y far/s/p/f; ls -A far/s/p; }; done
+        \\gone far/s/p; cat far/d/r/f
+        \\
+    ,
+        \\done
+        \\p moved
+        \\24
+        \\done
+        \\q moved
+        \\24
+        \\done
+        \\done
+        \\q moved
+        \\one moved
+        \\25
+        \\error: nothing was moved: p is the source itself, reached another way
+        \\f
+        \\1700000000.5
+        \\f
+        \\error: rename there/d/q/f on local: operation not permitted
+        \\f
+        \\1700000000.5
+        \\f
+        \\done
+        \\far/s/p moved
+        \\f
         \\
     );
 }
