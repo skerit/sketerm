@@ -764,9 +764,10 @@ pub const Sidebar = struct {
         const win = self.win orelse return;
         // A different tab may well be a different SOURCE (a browser tab
         // lists its pages, anything else the window tree), so the whole
-        // list is re-resolved rather than just the highlight.
+        // list is re-resolved rather than just the highlight, and with it
+        // which browser draws a row of its own.
         if (win.sidebarGroup() != self.group) {
-            self.rebuild();
+            win.sidebarRefresh();
             return;
         }
         if (self.liveGroup() != null) {
