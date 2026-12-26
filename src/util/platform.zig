@@ -526,12 +526,15 @@ pub fn onOwnDisk(fd: c_int) bool {
 }
 
 pub const Disk = struct {
-    kind: enum {
+    pub const Kind = enum {
         other,
         journaled,
-        /// FAT, exFAT and ntfs3: a power cut can undo one half of a rename, and lose the file.
+        /// FAT, exFAT and ntfs3: a power cut can undo one half of a rename, and lose the file. FAT has one time for
+        /// the text of a file and the last change of its entry.
         bare,
-    } = .other,
+    };
+
+    kind: Kind = .other,
     fat: bool = false,
     /// What it shows may still be a file of the disk below it.
     overlay: bool = false,

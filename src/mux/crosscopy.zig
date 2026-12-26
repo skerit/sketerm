@@ -203,7 +203,7 @@ const CrossCopy = struct {
     /// Folders at the destination that are on another disk than `settle_at`.
     far: std.ArrayListUnmanaged([]const u8) = .empty,
 
-    const Held = struct { at: []const u8 = "", id: u32 = 0, dev: u64 = 0 };
+    const Held = struct { at: []const u8 = "", id: u32 = 0, dev: u64 = 0, kind: platform.Disk.Kind = .other, refused: bool = false };
     const Tree = struct { manifest: *const Manifest, src: []const u8, dst: []const u8 };
     const Folder = struct { id: [2]u64 = .{ 0, 0 }, atime_ms: i64 = 0, mtime_ms: i64 = 0 };
 
@@ -435,8 +435,7 @@ const CrossCopy = struct {
                     self.lost += 1;
                 }
                 const again = fs.holdDisk(held.at) catch continue;
-                held.id = if (again) |disk| disk.id else 0;
-                held.dev = if (again) |disk| disk.dev else 0;
+                held.* = if (again) |disk| .{ .at = held.at, .id = disk.id, .dev = disk.dev, .kind = disk.kind } else .{ .at = held.at };
                 if (side == .dst) self.settle_dev = if (again) |disk| disk.dev else {
                     self.retryable_transport = true;
                     self.fail("{s} is back, but not the disk of {s}", .{ self.hostLabel(side), tailOf(held.at) });
@@ -533,8 +532,11 @@ const CrossCopy = struct {
             const disk = (self.fsOf(side).holdDisk(at) catch |err| {
                 if (!isTransportError(err) or !self.reconnect(side)) return null;
                 continue;
-            }) orelse return null;
-            self.held[@intFromEnum(side)] = .{ .at = at, .id = disk.id, .dev = disk.dev };
+            }) orelse {
+                self.held[@intFromEnum(side)].refused = true;
+                return null;
+            };
+            self.held[@intFromEnum(side)] = .{ .at = at, .id = disk.id, .dev = disk.dev, .kind = disk.kind };
             return disk.dev;
         }
     }
@@ -828,34 +830,32 @@ const CrossCopy = struct {
     const Tell = enum { numbers, src, dst, nothing };
 
     /// How to tell whether a file found at the destination is the source file. The numbers of both do, unless a
-    /// mount of this computer shows one of them: that side is touched then, and the other one looked at. Only a
-    /// disk of its own can be looked at, since a mount answers from memory.
+    /// mount shows one of them: that side is touched then, and the other one looked at. Only a disk of its own that
+    /// notes when an entry changed can be looked at, since a mount answers from memory.
     fn tellBy(self: *CrossCopy, src_path: []const u8, dst_path: []const u8) Tell {
-        const src = self.diskHere(.src, src_path);
-        const dst = self.diskHere(.dst, dst_path);
-        const src_mounted = src != null and src.?.kind == .other;
-        const dst_mounted = dst != null and dst.?.kind == .other;
-        if (!src_mounted and !dst_mounted) return .numbers;
-        if (src_mounted and dst_mounted) return .nothing;
+        const src = self.diskOf(.src, src_path);
+        const dst = self.diskOf(.dst, dst_path);
+        if (src.kind != .other and dst.kind != .other) return .numbers;
+        const touch: Side = if (dst.kind == .other) .dst else .src;
+        // Another computer sets times in whole milliseconds only.
+        if ((if (touch == .dst) src else dst).kind != .journaled or self.hostOf(touch).len != 0) return .nothing;
         // Touched, a file in an overlay may become one of its own, but with the content of the other.
-        if (dst_mounted and dst.?.overlay) return .nothing;
-        if (dst_mounted) return if (src != null or self.onDiskThere(.src, src_path)) .dst else .nothing;
-        return if (dst != null or self.onDiskThere(.dst, dst_path)) .src else .nothing;
+        if (touch == .dst and dst.overlay) return .nothing;
+        return if (touch == .dst) .dst else .src;
     }
 
-    fn diskHere(self: *CrossCopy, side: Side, path: []const u8) ?platform.Disk {
-        if (self.hostOf(side).len != 0) return null;
-        var z: [4096]u8 = undefined;
-        return platform.diskAt(pathz.pathZ(&z, path) catch return .{});
-    }
-
-    fn onDiskThere(self: *CrossCopy, side: Side, path: []const u8) bool {
+    /// The disk that `path` is on. One of another computer is `other` unless its daemon says what it is.
+    fn diskOf(self: *CrossCopy, side: Side, path: []const u8) platform.Disk {
+        if (self.hostOf(side).len == 0) {
+            var z: [4096]u8 = undefined;
+            return platform.diskAt(pathz.pathZ(&z, path) catch return .{});
+        }
         const held = &self.held[@intFromEnum(side)];
-        if (held.id == 0 and self.hold(side, self.home[@intFromEnum(side)]) == null) return false;
+        if (held.id == 0 and (held.refused or self.hold(side, self.home[@intFromEnum(side)]) == null)) return .{};
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const e = self.statProbe(side, arena.allocator(), path) orelse return false;
-        return e.dev == held.dev;
+        const e = self.statProbe(side, arena.allocator(), path) orelse return .{};
+        return if (e.dev == held.dev) .{ .kind = held.kind } else .{};
     }
 
     /// Whether the file found at the destination is the source file. Null when nobody can tell: a mount may also

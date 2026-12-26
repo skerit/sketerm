@@ -1,9 +1,11 @@
 # A disk in memory at argv[1] that takes writes from the kernel's page cache, late, as a real one does, for
 # `oddfs_test.zig`. While the file argv[2] exists it refuses them, and appends the names to argv[2].refused.
+# With a third argument it takes them at once, and has one time for the text of a file and the last change, like FAT.
 # Speaks the protocol of <linux/fuse.h> itself, since no library for it can be counted on.
 import ctypes, errno, os, stat, struct, sys
 
 point, bad = sys.argv[1:3]
+late = 1 << 16 if len(sys.argv) == 3 else 0
 dev = os.open("/dev/fuse", os.O_RDWR)
 libc = ctypes.CDLL(None, use_errno=True)
 options = "fd=%d,rootmode=40000,user_id=%d,group_id=%d" % (dev, os.getuid(), os.getgid())
@@ -136,7 +138,7 @@ answers = {
     18: lambda n, b: b"",
     20: lambda n, b: b"",
     25: lambda n, b: b"",
-    26: lambda n, b: struct.pack("<IIIIHHIIHHIIHH", 7, 31, 1 << 17, 1 << 16 | 1 << 5 | 1, 16, 12, 1 << 17, 1, 0, 0, 0, 0, 0, 0) + bytes(20),
+    26: lambda n, b: struct.pack("<IIIIHHIIHHIIHH", 7, 31, 1 << 17, late | 1 << 5 | 1, 16, 12, 1 << 17, 1, 0, 0, 0, 0, 0, 0) + bytes(20),
     27: lambda n, b: bytes(16),
     28: listing,
     29: lambda n, b: b"",

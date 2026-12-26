@@ -25,6 +25,7 @@ pub const gitdiff = @import("../editor/gitdiff.zig");
 
 const nowMs = @import("../util/clock.zig").nowMs;
 const pathz = @import("../util/pathz.zig");
+const platform = @import("../util/platform.zig");
 
 pub const Entry = fsserve.Entry;
 
@@ -277,6 +278,8 @@ pub const Reply = struct {
     namemax: u64 = 255,
     /// hold_disk: the name to ask a sync by, 0 when that disk cannot be synced as a whole; `dev` is its number.
     disk: u32 = 0,
+    /// hold_disk: whether that disk has a journal (`platform.Disk`).
+    journaled: bool = false,
     home: []const u8 = "",
     cache: []const u8 = "",
     /// The HOST's freedesktop template directory (XDG_TEMPLATES_DIR),
@@ -1191,7 +1194,7 @@ pub const Fs = struct {
     }
 
     /// A disk that the daemon has open for this connection, and for no other.
-    pub const Held = struct { id: u32, dev: u64 };
+    pub const Held = struct { id: u32, dev: u64, kind: platform.Disk.Kind };
 
     /// Let changes below the folder `path` wait for one `startSettle` (`lazy`). Asked before the first of them,
     /// since Linux tells only those who had the disk open already that a write failed. Null when it must not be.
@@ -1203,7 +1206,7 @@ pub const Fs = struct {
         defer scratch.deinit();
         const got = self.awaitReply(scratch.allocator(), req, OP_TIMEOUT_MS) catch |err|
             return if (err == Error.FsOpFailed) null else err;
-        return if (got.disk == 0) null else .{ .id = got.disk, .dev = got.dev };
+        return if (got.disk == 0) null else .{ .id = got.disk, .dev = got.dev, .kind = if (got.journaled) .journaled else .bare };
     }
 
     fn simpleOp(self: *Fs, op: []const u8, args: anytype) Error!void {

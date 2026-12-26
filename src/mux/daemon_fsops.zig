@@ -736,7 +736,7 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
             disk.end();
             return fsReplyErr(cl, r.req, "out of memory");
         };
-        cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .disk = cl.disks.items.len, .dev = @as(u64, @intCast(disk.dev)) });
+        cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .disk = cl.disks.items.len, .dev = @as(u64, @intCast(disk.dev)), .journaled = platform.diskOf(disk.fd).kind == .journaled });
     } else {
         fsReplyErr(cl, r.req, "unknown fs op");
     }

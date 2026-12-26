@@ -646,6 +646,34 @@ test "a cut into a network mount knows a file there that is the source file" {
     );
 }
 
+test "a cut to a mount asks nobody who could not tell that a file there is the source" {
+    try expect(other_box ++ mount_box ++
+        \\inject=fstatfs:poke_exit=@arg2=444d000000000000
+        \\command -v python3 >/dev/null && strace -qq -o log -e inject=$inject true 2>/dev/null || { echo skip; exit; }
+        \\bound() { mkdir -p $1/p $2/p; echo $1 > $1/p/f; touch $2/p/f; mount --bind $1/p/f $2/p/f; }
+        \\cut() { job cross_copy $2 $3 "\"delete_src\":true,\"resume\":true$4" | sed "s,$PWD/,,"; cat box/$1/p/f 2>/dev/null || echo gone; }
+        \\# What is mounted on the other computer is not known here.
+        \\bound box/a box/b; cut a box/a/p mnt/b/p ',"dst_host":"ssh:box"'; cut a mnt/a/p box/b/p ',"src_host":"ssh:box"'
+        \\umount box/b/p/f; cp box/a/p/f box/b/p/f; cut a box/a/p mnt/b/p ',"dst_host":"ssh:box"'; cat box/b/p/f
+        \\# FAT has one time for the text and for the last change.
+        \\mkdir box/s; python3 latefs.py box/s $PWD/bad fat; bound box/s box/d
+        \\printf '#!/bin/sh\nexec strace -f -qq -o /dev/null -P %s -e trace=fstatfs -e inject=%s "%s" "$@"\n' $PWD/box/s/p/f "$inject" "$mux" > poked
+        \\chmod +x poked; mux=$PWD/poked; cut s box/s/p mnt/d/p ""
+        \\
+    ,
+        \\error: rename mnt/b/p/f on ssh:box: operation not permitted
+        \\box/a
+        \\error: rename box/b/p/f on local: BUSY
+        \\box/a
+        \\done
+        \\gone
+        \\box/a
+        \\error: rename mnt/d/p/f on local: operation not permitted
+        \\box/s
+        \\
+    );
+}
+
 test "a cut into an overlay over the source leaves a copy there" {
     try expect(
         \\mkdir -p s/p/e d/p/e up work; echo f > s/p/e/f; many s/p/e
