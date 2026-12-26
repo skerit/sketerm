@@ -1199,13 +1199,13 @@ test "a job goes on only with its own source, not with what is below a disk that
     );
 }
 
-test "a cut whose source or copy was changed after the copy takes the source along, and no other version" {
+test "a cut whose source or copy was changed after the copy leaves both as they are" {
     try expect(broken_off ++
         \\mkdir s to; mount -t tmpfs none to; named="mv s/.sketerm-move-* s/p;"
         \\for how in "$new" "$move"; do for aside in "$named" ""; do
         \\  try() { rm -rf s/* to/*; many s/p; [ "$how" = "$new" ] || mkdir to/p; between="$aside cd s/*p* 2>/dev/null || cd s/.sk*; $1; cd ../.."; broken SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy s/p to/p "$how"; }
-        \\  try "echo more >> 3; rm 4; echo saved > 5~; mv 5~ 5"; ls -A s; cat to/p/3 to/p/5 to/p/* | wc -l
-        \\  try "sleep .02; echo mine > ../../to/p/3"; echo $(find s -type f); cat to/p/3
+        \\  try "echo more >> 3; rm 4; echo saved > 5~; mv 5~ 5"; echo $(find s -type f | sort); cat s/p/* to/p/3 to/p/* | wc -l
+        \\  try "echo mine > ../../to/p/3; touch -d @1 ../../to/p/3"; echo $(find s -type f); cat to/p/3
         \\done; done
         \\# What is on one side only stops it, and everything has its name back.
         \\for what in "echo x > new" "rm ../../to/p/4" "rm -r ../../to/p; mkdir ../../to/p; echo old > ../../to/p/3"; do try "$what" | sed 's/;.*//'; ls -A s; cat s/p/* | wc -l; cat to/p/* | wc -l; done
@@ -1214,22 +1214,26 @@ test "a cut whose source or copy was changed after the copy takes the source alo
         \\how=$new; try "echo more >> 3; echo x > new; rm ../../to/p/7"; try "rm -r ../../to/p" | tail -1 | wc -w
         \\
     ,
-        \\done
+        \\done, but 3 was not moved: it or its copy was changed meanwhile, and 1 more like it
+        \\s/p/3 s/p/5
         \\28
         \\done, but 3 was not moved: it or its copy was changed meanwhile
         \\s/p/3
         \\mine
-        \\done
+        \\done, but 3 was not moved: it or its copy was changed meanwhile, and 1 more like it
+        \\s/p/3 s/p/5
         \\28
         \\done, but 3 was not moved: it or its copy was changed meanwhile
         \\s/p/3
         \\mine
-        \\done
+        \\done, but 3 was not moved: it or its copy was changed meanwhile, and 1 more like it
+        \\s/p/3 s/p/5
         \\28
         \\done, but 3 was not moved: it or its copy was changed meanwhile
         \\s/p/3
         \\mine
-        \\done
+        \\done, but 3 was not moved: it or its copy was changed meanwhile, and 1 more like it
+        \\s/p/3 s/p/5
         \\28
         \\done, but 3 was not moved: it or its copy was changed meanwhile
         \\s/p/3
