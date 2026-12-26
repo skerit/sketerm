@@ -1941,6 +1941,15 @@ const CrossCopy = struct {
         return if (hidden) self.copyGone("nothing of the copy is in {s}", parentOf(spec.dst)) else self.copyGone("{s} is missing", spec.dst);
     }
 
+    /// End a first attempt before anything is at the destination: the next one need not find its hidden folder there.
+    fn endEarly(self: *CrossCopy, spec: Spec, durable: *CrossDurable) u8 {
+        if (spec.destination_stage.len == 0 and durable.destination_stage.len > 0 and self.progress.done == 0 and !self.canceled()) {
+            durable.destination_stage = "";
+            _ = persistCrossPhase(spec, "rename_planned", &self.progress, durable.*);
+        }
+        return self.emitFailure();
+    }
+
     fn copyGone(self: *CrossCopy, comptime what: []const u8, path: []const u8) bool {
         self.unproven = true;
         self.fail(what ++ "; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and {s} it again", .{
@@ -3173,6 +3182,24 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         cc.fail("stat {s} on {s}: {s}", .{ tailOf(active_src), cc.hostLabel(.src), if (detail.len > 0) detail else "source is unavailable" });
         return cc.emitFailure();
     };
+    var destination_stage_buf: [4096]u8 = undefined;
+    if (spec.no_replace and resume_phase == 0) {
+        // What an earlier attempt installed is recognized below (`stageHolds`). Anything else at that name is somebody
+        // else's, also when it is the same: an identical file is no proof that this job put it there.
+        if (cc.taken(spec.dst)) return cc.emitFailure();
+        // Written down before anything takes long, since the next attempt looks for it (`stillThere`).
+        if (durable.destination_stage.len == 0) {
+            durable.destination_stage = makeDestinationStage(spec.dst, spec.job_id, &destination_stage_buf) orelse
+                return emitError("cannot create destination staging path");
+            if (!spec.delete_src) {
+                durable.source_kind = root.kind;
+                durable.source_dev = root.dev;
+                durable.source_ino = root.ino;
+            }
+            if (!persistCrossPhase(spec, "rename_planned", &cc.progress, durable))
+                return emitError("transfer could not persist its destination staging path");
+        }
+    }
     var manifest = CrossCopy.Manifest{ .allocator = allocator };
     defer manifest.deinit();
     if (std.mem.eql(u8, root.kind, "file") or std.mem.eql(u8, root.kind, "link")) {
@@ -3182,12 +3209,13 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         };
     } else if (std.mem.eql(u8, root.kind, "dir")) {
         cc.notice("counting files in {s}", .{tailOf(active_src)});
-        if (!cc.buildManifest(&manifest, active_src, "")) return cc.emitFailure();
+        if (!cc.buildManifest(&manifest, active_src, "")) return cc.endEarly(spec, &durable);
         manifest.sort();
     } else {
         cc.fail("unsupported source entry: {s}", .{tailOf(active_src)});
         return cc.emitFailure();
     }
+    delayForTest("SKETERM_FSJOB_COUNTED_DELAY_MS");
     const tree = std.mem.eql(u8, root.kind, "dir");
     // A file may have been saved anew meanwhile, and is compared.
     if (spec.delete_src and tree and !captured and resume_phase == fsjournal.phaseRank("copied") and !cc.isTheSource(durable, active_src, root)) {
@@ -3218,7 +3246,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         cc.fail("move source was replaced before copy fallback; retained it: {s}", .{tailOf(active_src)});
         return cc.emitFailure();
     }
-    if (spec.delete_src and resume_phase == 0 and !cc.mayMove(&manifest, root, active_src)) return cc.emitFailure();
+    if (spec.delete_src and resume_phase == 0 and !cc.mayMove(&manifest, root, active_src)) return cc.endEarly(spec, &durable);
     if (spec.delete_src and resume_phase == 0 and !spec.no_replace and cc.here() and tree) {
         cc.progress.total = manifest.total;
         cc.progress.entries_total = manifest.files;
@@ -3251,30 +3279,15 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         }
     }
 
-    var destination_stage_buf: [4096]u8 = undefined;
     var stage_fingerprint_buf: [Sha256.digest_length * 2]u8 = undefined;
     // EVERY no_replace transfer stages: the exclusive final-name claim
     // otherwise makes the job's own partial root read as a collision on
     // retry, so an interrupted no-replace copy could never resume.
     const staged_root = spec.no_replace and !again and
         resume_phase < fsjournal.phaseRank("copied");
-    // What an earlier attempt installed was recognized above (`stageHolds`). Anything else at that name is somebody
-    // else's, also when it is the same: an identical file is no proof that this job put it there.
-    if (spec.no_replace and resume_phase == 0 and cc.taken(spec.dst)) return cc.emitFailure();
     cc.staged = staged_root;
     var copy_dst = spec.dst;
     if (staged_root) {
-        if (durable.destination_stage.len == 0) {
-            durable.destination_stage = makeDestinationStage(spec.dst, spec.job_id, &destination_stage_buf) orelse
-                return emitError("cannot create destination staging path");
-            if (!spec.delete_src) {
-                durable.source_kind = root.kind;
-                durable.source_dev = root.dev;
-                durable.source_ino = root.ino;
-            }
-            if (!persistCrossPhase(spec, "rename_planned", &cc.progress, durable))
-                return emitError("transfer could not persist its destination staging path");
-        }
         copy_dst = durable.destination_stage;
         if (resume_phase == 0 and spec.destination_stage.len != 0 and tree and
             !cc.pruneStage(&manifest, spec.src, copy_dst, cc.isTheSource(durable, spec.src, root))) return cc.emitFailure();
@@ -3289,14 +3302,9 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             return cc.emitFailure();
         }
     } else if (resume_phase == 0 and !cc.copyAll(spec.@"resume", &manifest, root, active_src, copy_dst, many)) {
-        // Nothing arrived, so the next attempt has nothing to find there (`stillThere`).
-        if (staged_root and spec.destination_stage.len == 0 and cc.progress.done == 0 and !cc.retryable_transport and !cc.canceled() and
-            cc.removeDestinationStage(copy_dst))
-        {
-            durable.destination_stage = "";
-            _ = persistCrossPhase(spec, "rename_planned", &cc.progress, durable);
-        }
-        return cc.emitFailure();
+        const nothing = staged_root and spec.destination_stage.len == 0 and cc.progress.done == 0 and !cc.retryable_transport and
+            !cc.canceled() and cc.removeDestinationStage(copy_dst);
+        return if (nothing) cc.endEarly(spec, &durable) else cc.emitFailure();
     }
     if (staged_root and many and cc.settle_at.len == 0) cc.settleLater(cc.home[1]);
     if (staged_root) {

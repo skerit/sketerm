@@ -50,6 +50,7 @@ More rules keep the only copy of something, each with a test in `mux/jobs/oddfs_
 - A job that goes on, maybe by itself while the daemon starts, has to find what its record says is at the target
   (`stillThere`), and the folder of the source on its disk (`sourceDiskThere`). A disk that is not mounted leaves an
   empty folder, or another one of that name: the copy would go below the mount and the source would be deleted.
+  So the hidden folder is in the record before the source is counted, and out again when nothing arrived (`endEarly`).
   Not told yet: a merge that broke off while it copied, with a folder of that name below the mount.
 - A cut that fails gives the source its name back, or once something may be deleted says its hidden one. That is
   `CrossCopy.emitFailure`, so no exit after `quarantineSource` may go around it.
