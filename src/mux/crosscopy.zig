@@ -37,6 +37,7 @@ const emitCopyDone = fsjob.emitCopyDone;
 const stampEntry = @import("jobs/copy.zig").stampEntry;
 const movetree = @import("jobs/movetree.zig");
 const settling = @import("jobs/settle.zig");
+const hashPrefix = @import("jobs/hash.zig").hashPrefix;
 const cancelRequested = fsjob.cancelRequested;
 const sleepMs = fsjob.sleepMs;
 const delayForTest = @import("jobs/common.zig").delayForTest;
@@ -242,7 +243,7 @@ const CrossCopy = struct {
     fn hashRefreshAfterRename(self: *CrossCopy, side: Side, path: []const u8) void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const e = self.fsOf(side).statPath(arena.allocator(), path) catch return;
+        const e = self.look(side, arena.allocator(), path) catch return;
         if (!std.mem.eql(u8, e.kind, "file")) return;
         hashRestampRenamed(&self.hash_seen, side, e);
     }
@@ -432,12 +433,23 @@ const CrossCopy = struct {
         }
     }
 
+    /// The entry at `path`, asked of its daemon or, on this computer, looked at
+    /// here: dozens of looks for each small file add up.
+    fn look(self: *CrossCopy, side: Side, arena: std.mem.Allocator, path: []const u8) fsdrive.Error!fsdrive.Entry {
+        const fs = self.fsOf(side);
+        if (self.hostOf(side).len != 0) return fs.statPath(arena, path);
+        return fsserve.statPath(arena, path, false) orelse {
+            fs.setErr(fsserve.errnoName(@as(c_int, -1)));
+            return fsdrive.Error.FsOpFailed;
+        };
+    }
+
     /// stat whose "not there" is an ordinary answer (the resume probes
     /// and the metadata copy), so it records no failure reason. A dead
     /// link still reconnects rather than reading as absence.
     fn statProbe(self: *CrossCopy, side: Side, arena: std.mem.Allocator, path: []const u8) ?fsdrive.Entry {
         while (true) {
-            return self.fsOf(side).statPath(arena, path) catch |err| {
+            return self.look(side, arena, path) catch |err| {
                 if (!isTransportError(err)) return null;
                 if (!self.reconnect(side)) return null;
                 continue;
@@ -448,7 +460,7 @@ const CrossCopy = struct {
     /// stat the job cannot continue without: its failure IS the job's.
     fn statRequired(self: *CrossCopy, side: Side, arena: std.mem.Allocator, path: []const u8) ?fsdrive.Entry {
         while (true) {
-            return self.fsOf(side).statPath(arena, path) catch |err| {
+            return self.look(side, arena, path) catch |err| {
                 if (!self.recoverOrFail(side, "stat", path, err)) return null;
                 continue;
             };
@@ -517,9 +529,10 @@ const CrossCopy = struct {
     const SYNC_TIMEOUT_MS: i64 = 15 * 60 * 1000;
 
     fn hash(self: *CrossCopy, side: Side, path: []const u8) ?[64]u8 {
+        if (self.hostOf(side).len == 0) return self.hashHere(path);
         while (true) {
             const fs = self.fsOf(side);
-            const job = fs.startHash(path) catch |err| {
+            const job = fs.startHashOnce(path) catch |err| {
                 if (!self.recoverOrFail(side, "hash", path, err)) return null;
                 continue;
             };
@@ -538,7 +551,20 @@ const CrossCopy = struct {
         }
     }
 
-    fn copyFile(self: *CrossCopy, src_path: []const u8, wanted: []const u8, size: u64, allow_resume: bool, no_replace: bool) bool {
+    /// The files of this computer are read here: a job for each of thousands takes longer than the rest.
+    fn hashHere(self: *CrossCopy, path: []const u8) ?[64]u8 {
+        var st: c.struct_stat = undefined;
+        var z: [4096]u8 = undefined;
+        const ok = if (pathz.pathZ(&z, path)) |p| c.stat(p, &st) == 0 else |_| false;
+        const digest = (if (ok) hashPrefix(path, @intCast(@max(st.st_size, 0)), null) else null) orelse {
+            self.fail("hash {s} on local: {s}", .{ tailOf(path), fsserve.errnoName(@as(c_int, -1)) });
+            return null;
+        };
+        return std.fmt.bytesToHex(digest, .lower);
+    }
+
+    /// `fresh` is for a folder that this attempt made: nothing is at the destination, and nobody is asked.
+    fn copyFile(self: *CrossCopy, src_path: []const u8, wanted: []const u8, size: u64, allow_resume: bool, no_replace: bool, fresh: bool) bool {
         self.progress.setFile(src_path);
         self.found_file = false;
         self.replaced_own = false;
@@ -555,8 +581,8 @@ const CrossCopy = struct {
         const waiting = self.waits(dst_path);
         self.dst.lazy = waiting;
         defer self.dst.lazy = false;
-        var replaces: ?bool = null;
-        if (allow_resume and !no_replace) {
+        var replaces: ?bool = if (fresh) false else null;
+        if (allow_resume and !no_replace and !fresh) {
             var arena_final = std.heap.ArenaAllocator.init(self.allocator);
             defer arena_final.deinit();
             if (self.statProbe(.dst, arena_final.allocator(), dst_path)) |e| {
@@ -596,7 +622,7 @@ const CrossCopy = struct {
             return false;
         };
         var off: u64 = 0;
-        if (allow_resume) {
+        if (allow_resume and !fresh) {
             var arena_part = std.heap.ArenaAllocator.init(self.allocator);
             defer arena_part.deinit();
             if (self.statProbe(.dst, arena_part.allocator(), part)) |e| {
@@ -604,7 +630,7 @@ const CrossCopy = struct {
                 // One that got its final permissions already may be read-only.
                 if (e.mode != 0o600) self.dst.chmod(part, 0o600) catch {};
             }
-        } else self.dst.deletePath(part) catch {};
+        } else if (!fresh) self.dst.deletePath(part) catch {};
         const resumed_from = off;
         self.progress.done = std.math.add(u64, self.progress.done, off) catch {
             self.fail("progress overflow while copying {s}", .{tailOf(dst_path)});
@@ -641,7 +667,7 @@ const CrossCopy = struct {
                 self.progress.done -|= size;
                 self.progress.resumed -|= resumed_from;
                 self.notice("staged partial for {s} did not verify -- restarting the file", .{tailOf(dst_path)});
-                return self.copyFile(src_path, dst_path, size, false, no_replace);
+                return self.copyFile(src_path, dst_path, size, false, no_replace, false);
             }
             self.fail("{s}: checksum mismatch after transfer", .{tailOf(dst_path)});
             return false;
@@ -1002,6 +1028,11 @@ const CrossCopy = struct {
     /// The attributes of one entry, null when the link is gone.
     fn attrsOf(self: *CrossCopy, side: Side, arena: std.mem.Allocator, path: []const u8) ?fsdrive.Reply {
         while (true) {
+            if (self.hostOf(side).len == 0) {
+                var z: [4096]u8 = undefined;
+                const p = pathz.pathZ(&z, path) catch return .{};
+                return .{ .attrs = @constCast(fsserve.listAttrs(arena, p)), .acl = fsserve.hasAccessList(p) };
+            }
             return self.fsOf(side).attrList(arena, path) catch |err| {
                 if (!isTransportError(err)) return .{};
                 if (!self.reconnect(side)) return null;
@@ -1467,7 +1498,8 @@ const CrossCopy = struct {
                     ours.unset(at);
                 },
                 .file => {
-                    if (!self.copyFile(sp, dp, item.size, allow_resume, false)) return false;
+                    const fresh = if (std.fs.path.dirname(item.rel)) |rel| if (manifest.indexOf(rel)) |i| ours.isSet(i) else false else root_ours;
+                    if (!self.copyFile(sp, dp, item.size, allow_resume, false, fresh)) return false;
                     if (self.found_file) if (self.trusted) |*set| {
                         set.set(at);
                         set.set(if (std.fs.path.dirname(item.rel)) |rel| manifest.indexOf(rel) orelse root_at else root_at);
@@ -2865,7 +2897,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         cc.progress.entries_total = cc.progress.entries_done + if (std.mem.eql(u8, root.kind, "dir")) manifest.files else 1;
         cc.progress.emitNow();
         const copied = if (std.mem.eql(u8, root.kind, "file"))
-            cc.copyFile(active_src, copy_dst, root.size, spec.@"resume", spec.no_replace and !staged_root)
+            cc.copyFile(active_src, copy_dst, root.size, spec.@"resume", spec.no_replace and !staged_root, false)
         else if (std.mem.eql(u8, root.kind, "link")) blk: {
             const target = root.target orelse {
                 cc.fail("source symlink has no readable target: {s}", .{tailOf(active_src)});

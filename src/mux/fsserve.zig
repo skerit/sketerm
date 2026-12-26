@@ -79,8 +79,8 @@ pub const Entry = struct {
 
 /// One extended attribute of a single file (attr_list replies).
 pub const Attr = struct {
-    name: []const u8,
-    value: []const u8,
+    name: []const u8 = "",
+    value: []const u8 = "",
 };
 
 /// Cap on a single attribute value; anything larger is reported
@@ -277,6 +277,22 @@ pub fn countChildren(path: [*:0]const u8) i64 {
 /// listings must not (see countChildren).
 pub fn statEntry(arena: std.mem.Allocator, dir: []const u8, name: []const u8) ?Entry {
     return statEntryAttrs(arena, dir, name, &.{}, true);
+}
+
+/// The entry at `path` with all that a copy needs to know of it. Null with
+/// errno set, which is NOENT only when nothing is there.
+pub fn statPath(arena: std.mem.Allocator, path: []const u8, count_children: bool) ?Entry {
+    var z: [4096]u8 = undefined;
+    const p = pathz.pathZ(&z, path) catch {
+        std.c._errno().* = c.ENAMETOOLONG;
+        return null;
+    };
+    std.c._errno().* = c.EIO;
+    const base = std.fs.path.basename(path);
+    if (base.len == 0) return statEntryAttrs(arena, "/", ".", &.{}, count_children);
+    var e = statEntryAttrs(arena, std.fs.path.dirname(path) orelse "/", base, &.{}, count_children) orelse return null;
+    if (!std.mem.eql(u8, e.kind, "link")) e.mode_alone = modeAlone(p, e.mode);
+    return e;
 }
 
 /// statEntry plus the values of `attrs` (client-requested extended

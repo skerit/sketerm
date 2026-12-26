@@ -258,8 +258,9 @@ pub const Flag = enum {
     replace_keeps_old,
     /// `rename`, `mkdir` and `delete` with `lazy` leave out the sync of the
     /// folder, for a client that asks for the job `settle` afterwards: one sync
-    /// of the whole disk, which `statfs` promises with `settles`. Absent = every
-    /// change is synced by itself, and a file by `fsync`.
+    /// of the whole disk, which `statfs` promises with `settles`. `hash` with
+    /// `lazy` is not in the job list afterwards. Absent = every change is synced
+    /// by itself, and a file by `fsync`.
     fs_settle,
 };
 

@@ -177,6 +177,27 @@ test "a copy of many files is on the disk before it counts, and each of a few is
     );
 }
 
+test "a cut of many files deletes nothing before the copy is on the disk" {
+    try expect(traced ++
+        \\# What the daemon does, which the job asks for all of it.
+        \\sed 's/ioctl/unlink,rmdir/' traced > traced2; chmod +x traced2; mux=$2; export SKETERM_MUX_BIN=$PWD/traced2; n=1
+        \\since() { echo $(tail -n +$n log | grep -v /run/ | sed -nE 's/^[0-9]* *(fsync|syncfs|rename|unlink|rmdir)[a-z0-9]*\(.*/\1/p' | uniq); n=$(($(wc -l < log)+1)); }
+        \\move='"delete_src":true,"resume":true'
+        \\many s/p; mkdir disk; mount -t tmpfs none disk; job cross_copy s/p disk/p "$move,\"no_replace\":true"; since
+        \\many s/p; echo old > disk/p/7; mkdir s/p/far disk/p/far; mount -t tmpfs none disk/p/far; echo f > s/p/far/f
+        \\job cross_copy s/p disk/p "$move"; since; ls -A s; cat disk/p/7 disk/p/far/f
+        \\
+    ,
+        \\done
+        \\rename syncfs rename fsync rename fsync unlink rmdir syncfs
+        \\done
+        \\rename fsync rename fsync rename fsync syncfs rename fsync rmdir fsync rmdir unlink rmdir unlink rmdir syncfs
+        \\s/p7
+        \\f
+        \\
+    );
+}
+
 test "a btrfs volume inside a folder is a folder, and a read-only snapshot is named" {
     try expect(
         \\mkdir -p "$(dirname "$3")"; btrfs subvolume create "$3" >/dev/null 2>&1 || { echo skip; exit; }

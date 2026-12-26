@@ -242,6 +242,7 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
         .wire_cache = r.wire_cache,
         .owns_dst = op == .panelize and r.delete_destination,
         .owns_src = op == .preview_transport and r.delete_source,
+        .unrecorded = op == .hash and r.lazy,
         .delete_src = op == .cross_copy and r.delete_src,
         .dial_tries = r.dial_tries,
         .verify = r.verify,
@@ -373,6 +374,8 @@ pub const FsJobArgs = struct {
     wire_cache: bool = false,
     owns_dst: bool = false,
     owns_src: bool = false,
+    /// Its client waits for the end and asks no more.
+    unrecorded: bool = false,
     /// cross_copy move semantics: journaled, so a daemon-restart
     /// respawn still deletes the source instead of degrading to a copy.
     delete_src: bool = false,
@@ -412,7 +415,7 @@ pub fn spawnFsJob(self: *Daemon, owner: ?*Client, op: FsJob.Op, id: u64, args: F
     const perm = args.perm;
     const copy = args.copy;
     const image_codecs = args.image_codecs;
-    const ephemeral = ephemeralOp(op) or args.owns_dst or args.owns_src;
+    const ephemeral = ephemeralOp(op) or args.owns_dst or args.owns_src or args.unrecorded;
     var exe_buf: [4096:0]u8 = undefined;
     const exe = platform.selfExecPathZ(&exe_buf) orelse return error.NoExecutable;
     var spec_aw: std.Io.Writer.Allocating = .init(self.allocator);

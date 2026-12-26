@@ -134,7 +134,8 @@ pub const FsOpReq = struct {
     create_mode: ?u32 = null,
     /// truncate: the program opened the file before it became read-only (`fs_create_mode`).
     held: bool = false,
-    /// rename, mkdir, delete: the client asks for a sync of the disk later (`fs_settle`).
+    /// rename, mkdir, delete: the client asks for a sync of the disk later; hash:
+    /// it waits for the answer, so no record is kept (`fs_settle`).
     lazy: bool = false,
     uid: ?u32 = null,
     gid: ?u32 = null,
@@ -1290,19 +1291,8 @@ fn flushFsViewBoundary(view: *FsView) void {
 pub fn fsStat(self: *Daemon, cl: *Client, r: FsOpReq) void {
     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
     defer arena_state.deinit();
-    const dir = std.fs.path.dirname(r.path) orelse "/";
-    const base = std.fs.path.basename(r.path);
-    if (base.len == 0) {
-        // Stat of "/" itself.
-        const e = fsserve.statEntry(arena_state.allocator(), "/", ".") orelse
-            return fsReplyErr(cl, r.req, "stat failed");
-        cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .entry = e });
-        return;
-    }
-    var e = fsserve.statEntry(arena_state.allocator(), dir, base) orelse
+    const e = fsserve.statPath(arena_state.allocator(), r.path, true) orelse
         return fsReplyErr(cl, r.req, fsserve.errnoName(@as(c_int, -1)));
-    var z: [4096]u8 = undefined;
-    if (!std.mem.eql(u8, e.kind, "link")) e.mode_alone = fsserve.modeAlone(pathZ(&z, r.path) catch return fsReplyErr(cl, r.req, "path too long"), e.mode);
     cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .entry = e });
 }
 

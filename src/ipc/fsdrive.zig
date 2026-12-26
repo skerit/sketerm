@@ -198,7 +198,7 @@ pub const JobRow = struct {
 };
 
 /// One attribute of an `attr_list` reply.
-pub const WireAttr = struct { name: []const u8 = "", value: []const u8 = "" };
+pub const WireAttr = fsserve.Attr;
 
 /// Superset JSON shape of every fs_reply; absent fields keep their
 /// defaults, unknown (future) fields are ignored.
@@ -597,7 +597,7 @@ pub const Fs = struct {
         return !self.send_broken;
     }
 
-    fn setErr(self: *Fs, msg: []const u8) void {
+    pub fn setErr(self: *Fs, msg: []const u8) void {
         const n = @min(msg.len, self.last_err.len);
         @memcpy(self.last_err[0..n], msg[0..n]);
         self.last_err_len = n;
@@ -1630,6 +1630,12 @@ pub const Fs = struct {
 
     pub fn startHash(self: *Fs, path: []const u8) Error!u64 {
         return self.startJob("hash", .{ .path = path });
+    }
+
+    /// The same for a caller that waits for the end: the daemon keeps no record of it, which takes
+    /// longer than a small file.
+    pub fn startHashOnce(self: *Fs, path: []const u8) Error!u64 {
+        return self.startJob("hash", .{ .path = path, .lazy = true });
     }
 
     /// Put everything that was written to the disk of the folder `path` on it.
