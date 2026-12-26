@@ -19,6 +19,8 @@
 const std = @import("std");
 const c = @import("c.zig").c;
 const unsetEnv = @import("util/env.zig").unset;
+const platform = @import("util/platform.zig");
+const patience = @import("smoke/patience.zig");
 const client_mod = @import("mux/client.zig");
 const wire = @import("mux/wire.zig");
 const display_cli = @import("mux/display.zig");
@@ -658,6 +660,32 @@ fn listJson(allocator: std.mem.Allocator, sock_path: []const u8) CliResult {
     return runCli(allocator, &.{ "list", "--json", "--socket", sock_path });
 }
 
+/// The bus and the accessibility registry of a display session do not outlive a worker that had no time to end them.
+fn helpersEndWithWorker(allocator: std.mem.Allocator, sock_path: []const u8) void {
+    if (!platform.is_linux) return;
+    const r = runCli(allocator, &.{ "create", "--name", "dspkill", "--ttl", "60", "--no-xwayland", "--json", "--socket", sock_path });
+    defer r.deinit(allocator);
+    if (r.code != 0) failf("killed worker: create failed: {s}", .{r.err});
+    const parsed = std.json.parseFromSlice(CreateReply, allocator, r.out, .{ .ignore_unknown_fields = true }) catch fail("killed worker: create reply");
+    defer parsed.deinit();
+    const wl = std.mem.trimStart(u8, std.fs.path.basename(parsed.value.environment.WAYLAND_DISPLAY), "wl-");
+    const worker = std.fmt.parseInt(c.pid_t, wl, 10) catch return; // no process of its own
+    if (worker == c.getpid()) return;
+    var kids_buf: [16]c.pid_t = undefined;
+    const kids = platform.childrenOf(worker, &kids_buf);
+    if (kids.len < 2) failf("killed worker: {d} helpers, want a bus and a registry", .{kids.len});
+    _ = c.kill(worker, c.SIGKILL);
+    const until = nowMs() + patience.wait(5_000);
+    for (kids) |kid| while (c.kill(kid, 0) == 0) : (_ = c.usleep(20_000)) {
+        if (nowMs() > until) failf("helper {d} outlived its killed worker", .{kid});
+    };
+    // The folder stays behind: nothing was left to take it away.
+    var dir_buf: [4096]u8 = undefined;
+    const dir = std.fmt.bufPrint(&dir_buf, "{s}/a11y-w{d}", .{ std.fs.path.dirname(sock_path) orelse ".", worker }) catch fail("killed worker: path too long");
+    @import("mux/a11yhub.zig").Hub.removeFolder(dir);
+    std.debug.print("smoke-display: {d} helpers ended with their killed worker ok\n", .{kids.len});
+}
+
 fn hasDisplay(allocator: std.mem.Allocator, sock_path: []const u8, name: []const u8) bool {
     const r = listJson(allocator, sock_path);
     defer r.deinit(allocator);
@@ -884,6 +912,8 @@ pub fn run(allocator: std.mem.Allocator, sock_path: []const u8) void {
         if (hasDisplay(allocator, sock_path, "dsprun-killed")) fail("killed run: lease stayed alive after runner death");
     }
     std.debug.print("smoke-display: scoped run environment + status + cleanup ok\n", .{});
+
+    helpersEndWithWorker(allocator, sock_path);
 
     // The display namespace shares ordinary mux session names. Guarded kill
     // must reject a shell rather than turning a typo into data loss.

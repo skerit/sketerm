@@ -15,6 +15,7 @@ const dbus = @import("dbus.zig");
 const dbusconn = @import("dbusconn.zig");
 const env = @import("../util/env.zig");
 const pathz = @import("../util/pathz.zig");
+const platform = @import("../util/platform.zig");
 
 const nowMs = @import("../util/clock.zig").nowMs;
 const appendJsonString = @import("../util/jsonstr.zig").append;
@@ -91,6 +92,9 @@ pub const Hub = struct {
         const pid = c.fork();
         if (pid < 0) return null;
         if (pid == 0) {
+            // `deinit` ends it, unless this process crashes or is killed. What the
+            // bus started goes when the bus does.
+            platform.dieWithParent();
             // Child: silence output, exec the bus.
             const devnull = c.open("/dev/null", c.O_WRONLY);
             if (devnull >= 0) {
@@ -226,6 +230,7 @@ pub const Hub = struct {
         const pid = c.fork();
         if (pid < 0) return -1;
         if (pid == 0) {
+            platform.dieWithParent(); // it does not notice that its bus is gone
             const devnull = c.open("/dev/null", c.O_WRONLY);
             if (devnull >= 0) {
                 _ = c.dup2(devnull, 1);
@@ -258,12 +263,17 @@ pub const Hub = struct {
             _ = c.unlink(@ptrCast(&zbuf));
         }
         if (self.rt_dir) |dir| {
-            waitGvfsGone(dir);
-            pathz.removeTree(dir);
+            removeFolder(dir);
             self.allocator.free(dir);
         }
         self.allocator.free(self.bus_path);
         self.allocator.free(self.bus_addr_z);
+    }
+
+    /// Take away the bus's runtime folder, once the bus has ended.
+    pub fn removeFolder(dir: []const u8) void {
+        waitGvfsGone(dir);
+        pathz.removeTree(dir);
     }
 
     /// gvfsd mounts `gvfs` in the bus's runtime folder and takes it away
