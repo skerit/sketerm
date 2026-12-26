@@ -11,18 +11,24 @@ The key is the action `app_windows` in `config.conf`.
   gauges: processor, memory and disk. They turn orange, then red, when it gets
   tight.
 - **Its sessions**, under the name you gave their tab, else the name you gave
-  the session, else what they work on, else their folder. Beside it: what a
-  coding assistant or a program there is at, the folder, and the state. A
-  session that waits for you comes first, then those that work.
+  the session, else the subject you set for the assistant in it, else what the
+  program there writes in the title bar, else their folder. Below it: the
+  subject when the name is another one, what the assistant noted that it is
+  doing (or that title), the folder and the program. A session that waits for
+  you comes first, then those that work. Point at a row to read what does not
+  fit on it.
 - **Shells with nothing in them** and no name are folded into one line.
 - **Windows of forwarded applications**, and the sessions assistants opened for
   themselves (terminals, applications, browsers), below the computers.
 
-Enter or a click goes to a session: to the tab it has, or into a new one. Type
-to search; every word has to match the name, the folder, the program, the
-computer or the state ("waiting", "claude archdev"). The small buttons under
-the search field are such searches. The window closes when you have chosen
-something, unless you press its pin.
+Enter or a click goes to a session: to the tab it has, or into a new one. The
+window closes when you have chosen something, unless you press its pin.
+
+Type to search. Every word has to match something of the session: its name,
+its subject, the alias or the note of its assistant, its title, folder,
+program or command, its computer, or its state ("waiting", "claude archdev").
+A row says what it was found by when you cannot read that on it, such as
+"Alias: shop-2". The small buttons under the search field are such searches.
 
 The menu at the end of a row can also watch a session without typing into it,
 show its folder in the file manager, or end it. The menu of a computer opens
@@ -60,8 +66,9 @@ only brings back the shell in its folder.
 - those you worked on before.
 
 The last ones are remembered in `~/.local/state/sketerm/machines.json`,
-with the sessions they had when they last answered. Nothing else is stored
-there and nothing leaves your computers. "Forget This Computer" removes one.
+with the sessions they had when they last answered and the subjects of the
+assistants in them. Nothing else is stored there and nothing leaves your
+computers. "Forget This Computer" removes one.
 
 A computer with an open session is followed all the time, over the connection
 that session has anyway. The others are asked only while the window is open,
@@ -74,16 +81,21 @@ computer_check_minutes = 15
 
 or use "Other computers" in the Preferences.
 
-From a computer with an older `sketerm-mux` you see its sessions, their folders
-and their names, but no gauges, programs or assistants. `docs/REMOTE.md` tells
-how a new one gets there.
+A computer with a `sketerm-mux` from before 23 December 2026 tells its
+sessions, their folders and their names, but no gauges and no programs, and
+not which assistant works in which session. When its assistants are linked
+with those of this computer (`docs/mcp.md`, "Federation"), the `sketerm-mux`
+here knows them, and the window gets their subject, alias, note and state from
+there. It asks only this computer for that, so it costs no login. While that
+link is down you see the subject, but not what the assistant is at.
+`docs/REMOTE.md` tells how a new `sketerm-mux` gets there.
 
 ## From a terminal
 
 ```
 sketerm mux list --all            the same list, as text
-sketerm mux list --all --json     for a script; "again" is the command that
-                                  would be typed
+sketerm mux list --all --json     for a script, with "subject" and "alias";
+                                  "again" is the command that would be typed
 ```
 
 Both ask every computer at once and update the memory, so a cron job can keep
@@ -95,13 +107,15 @@ it current without a window.
 | --- | --- |
 | which computers there are, and their names | `src/machines/hosts.zig` |
 | the memory: what ran where, what a restart ended | `src/machines/memory.zig` |
+| the assistants of an older computer, from those this one knows | `src/machines/peers.zig` |
 | what is shown and in which words, the command that is typed | `src/machines/view.zig` |
 | asking the daemons, saving the memory, the message after a restart | `src/ui/machinewatch.zig` |
 | the window | `src/ui/machineswin.zig` |
 | tabs for sessions: go to, attach, start again | `src/ui/sessionopen.zig` |
 | `mux list --all` | `src/ipc/machines_cli.zig` |
 
-The first three are free of GTK. What a daemon reports is described in
+The first four are free of GTK. What a daemon reports is described in
 `docs/internals/mux.md`, "The computer and its sessions in the `.list` reply".
 `zig build smoke-machines` drives the window against two pretend computers
-behind a fake ssh.
+behind a fake ssh. One of them runs the real daemon of 0.2.6 when
+`zig build test-skew` has built that before.
