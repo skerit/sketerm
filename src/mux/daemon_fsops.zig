@@ -497,7 +497,7 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
             }
         } else {
             // rename(2) does nothing then, and says that it worked.
-            if (twoNamesOfOneFile(from, to)) return fsReplyErr(cl, r.req, "both names are one file already");
+            if (twoNamesOfOneFile(from, to)) return fsReplyErr(cl, r.req, fsserve.ONE_FILE);
             const rc = c.rename(from, to);
             if (rc != 0) return fsReplyErr(cl, r.req, fsserve.errnoName(rc));
         }

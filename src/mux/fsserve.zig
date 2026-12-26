@@ -92,6 +92,10 @@ pub fn kindOf(mode: c.mode_t) []const u8 {
     };
 }
 
+/// The refusal to rename one name of a file to another name of it. rename(2)
+/// does nothing then and says that it worked, which a mount has to say too.
+pub const ONE_FILE = "both names are one file already";
+
 /// The inode number of the top folder of every btrfs volume and snapshot.
 pub const BTRFS_VOLUME_INO = 256;
 

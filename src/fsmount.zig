@@ -809,7 +809,7 @@ pub const Mount = struct {
     /// Take the answer to a change. @return false when it was refused, and the program told.
     fn settle(m: *Mount, req: *Request, paths: []const []const u8, result: fsdrive.Error!void) Lost!bool {
         const err = if (result) |_| return true else |e| e;
-        if (!linkGone(err)) return m.refuse(req, err);
+        if (!linkGone(err)) return m.nothingToDo(err) or m.refuse(req, err);
         if (!m.fs.usable()) {
             // Half a frame is never carried out.
             req.phase = .fresh;
@@ -817,7 +817,12 @@ pub const Mount = struct {
         }
         if (err != error.Timeout) return m.lost(err);
         const waited = if (m.waitOut(paths)) |_| return true else |e| e;
-        return if (linkGone(waited)) m.lost(waited) else m.refuse(req, waited);
+        return if (linkGone(waited)) m.lost(waited) else m.nothingToDo(waited) or m.refuse(req, waited);
+    }
+
+    /// A program may rename one name of a file to another; the daemon refuses, since a person has to know.
+    fn nothingToDo(m: *Mount, err: fsdrive.Error) bool {
+        return err == error.FsOpFailed and std.mem.eql(u8, m.fs.lastErr(), fsdrive.fsserve.ONE_FILE);
     }
 
     /// The other side makes files and folders with the permissions we name.
