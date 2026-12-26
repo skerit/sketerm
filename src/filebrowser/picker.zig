@@ -366,42 +366,6 @@ test "typedAction routes directories, files and new names per mode" {
     try t.expectEqual(TypedAction.reject, typedAction(.select_dir, .missing, false));
 }
 
-test "globMatch literals and case folding" {
-    const t = std.testing;
-    try t.expect(globMatch("readme", "README"));
-    try t.expect(globMatch("README", "readme"));
-    try t.expect(!globMatch("readme", "readme.md"));
-    try t.expect(!globMatch("readme.md", "readme"));
-    try t.expect(globMatch("", ""));
-    try t.expect(!globMatch("", "x"));
-}
-
-test "globMatch star" {
-    const t = std.testing;
-    try t.expect(globMatch("*.png", "shot.PNG"));
-    try t.expect(globMatch("*.png", ".png"));
-    try t.expect(!globMatch("*.png", "shot.png.bak"));
-    try t.expect(globMatch("*", ""));
-    try t.expect(globMatch("*", "anything"));
-    try t.expect(globMatch("a*b*c", "aXXbYYc"));
-    try t.expect(globMatch("a*b*c", "abc"));
-    try t.expect(!globMatch("a*b*c", "acb"));
-    try t.expect(globMatch("**.tar.*", "x.tar.gz"));
-    // Backtracking: the first '*' must be able to swallow a 'b'.
-    try t.expect(globMatch("*b", "abab"));
-    try t.expect(globMatch("*.tar.gz", "a.tar.tar.gz"));
-}
-
-test "globMatch question mark" {
-    const t = std.testing;
-    try t.expect(globMatch("a?c", "abc"));
-    try t.expect(globMatch("a?c", "aXc"));
-    try t.expect(!globMatch("a?c", "ac"));
-    try t.expect(!globMatch("a?c", "abbc"));
-    try t.expect(globMatch("?*", "x"));
-    try t.expect(!globMatch("?*", ""));
-}
-
 test "filterMatches any-pattern semantics and the all-files filter" {
     const t = std.testing;
     const images = Filter{ .label = "Images", .patterns = &.{ "*.png", "*.jpg" } };

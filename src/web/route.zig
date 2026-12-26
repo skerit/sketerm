@@ -676,6 +676,7 @@ test "slugs are stable, distinct, and short enough for a unix socket path" {
     const other = Spec{ .kind = .tor, .endpoint = "127.0.0.1:9150" };
     try t.expect(!std.mem.eql(u8, tor.slug(&a).?, other.slug(&b).?));
     const mux = Spec{ .kind = .mux, .host = "box" };
+    try t.expect(!std.mem.eql(u8, tor.slug(&a).?, mux.slug(&b).?));
     try t.expect(!std.mem.eql(u8, mux.slug(&a).?, (Spec{ .kind = .remote_browser, .host = "box" }).slug(&b).?));
 
     // Long inputs must not grow the slug: it lives inside a sun_path.

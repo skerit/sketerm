@@ -4822,14 +4822,3 @@ test "one helper instance per route, keyed on the whole spec" {
     try t.expect(clientForRoute(gpa, .{ .kind = .tor }) == null);
     try t.expect(clientForRoute(gpa, .{ .kind = .mux }) == null);
 }
-
-test "routes that differ get different profile directories" {
-    const t = std.testing;
-    // Two CEF processes sharing a root_cache_path is measured-fatal, so
-    // distinct routes must never derive the same slug.
-    var a: [64]u8 = undefined;
-    var b: [64]u8 = undefined;
-    const tor = (webroute.Spec{ .kind = .tor, .endpoint = "127.0.0.1:9050" }).slug(&a).?;
-    const mux = (webroute.Spec{ .kind = .mux, .host = "box" }).slug(&b).?;
-    try t.expect(!std.mem.eql(u8, tor, mux));
-}
