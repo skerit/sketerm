@@ -54,6 +54,12 @@ desktop application.
 typing in into that view, or `--tab` to open it as a tab. Browser tabs and
 splits are in the command palette.
 
+A folder given to `sketerm files` joins the file manager window you used last,
+as a tab; `--new-window` gives it a window of its own. A tab can be dragged
+from one window to another, or out of them all to get its own window, and it
+keeps its history, its selection and the copies that run in it. *Move Tab to
+Window* in the File menu does the same.
+
 ![The built-in browser as a tab next to terminal tabs](docs/screenshots/browser.png)
 
 ## Scripting and AI assistants
