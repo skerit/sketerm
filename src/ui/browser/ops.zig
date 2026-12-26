@@ -2407,7 +2407,7 @@ fn inlineRenameIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     const txt = c.gtk_editable_get_text(@ptrCast(ctx.text));
     const name = std.mem.span(@as([*:0]const u8, @ptrCast(txt)));
     const base = std.fs.path.basename(ctx.path);
-    if (ctx.left) if (unfinishedRename(self, tab)) |file| sayUnfinishedRename(self, file);
+    if (ctx.left) if (unfinishedRename(self, tab)) |file| self.setStatusFmt("{s} keeps its name: Enter finishes a rename", .{file});
     if (ctx.commit) {
         if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) {
             self.setStatus("invalid name");
@@ -2426,10 +2426,6 @@ pub fn unfinishedRename(self: *BrowserView, tab: *BTab) ?[]const u8 {
     const typed = std.mem.span(@as([*:0]const u8, @ptrCast(c.gtk_editable_get_text(@ptrCast(ctx.text)))));
     const base = std.fs.path.basename(ctx.path);
     return if (std.mem.eql(u8, typed, base)) null else base;
-}
-
-pub fn sayUnfinishedRename(self: *BrowserView, file: []const u8) void {
-    self.setStatusFmt("{s} keeps its name: Enter finishes a rename", .{file});
 }
 
 /// Cancel and synchronously dispose the active edit, optionally only for `tab`.

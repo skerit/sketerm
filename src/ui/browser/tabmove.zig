@@ -149,9 +149,17 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     m.resume_(from);
     winfaces.showBrowser(to);
     @import("colview.zig").holdPlace(tab);
-    if (unnamed) |file| ops.sayUnfinishedRename(to, file);
-    if (m.stopped) |what| to.setStatusFmt("{s} was stopped: this window is doing one already", .{what});
+    if (unnamed) |file| say(to, "{s} keeps its name: Enter finishes a rename", .{file});
+    if (m.stopped) |what| say(to, "{s} was stopped: this window is doing one already", .{what});
     if (from.tabs.items.len == 0) leaveEmpty(from);
+}
+
+/// In a toast, because the tab is drawn anew after the move and takes the
+/// status line for its count.
+fn say(self: *BrowserView, comptime fmt: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    const text = std.fmt.bufPrintSentinel(&buf, fmt, args, 0) catch return;
+    if (self.ownerWindow()) |win| @import("../window.zig").showToast(win, text);
 }
 
 const Error = std.mem.Allocator.Error;

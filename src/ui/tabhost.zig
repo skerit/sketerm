@@ -339,6 +339,11 @@ pub const TabHost = struct {
         defer c.g_object_unref(@ptrCast(page));
         _ = c.g_object_ref(@ptrCast(box));
         defer c.g_object_unref(@ptrCast(box));
+        // GTK has the parent of what went with the focus take it, but only
+        // after the next layout, and by then that is this notebook.
+        if (c.gtk_widget_get_root(page)) |root| if (c.gtk_root_get_focus(root)) |focused| {
+            if (c.gtk_widget_is_ancestor(focused, page) != 0) c.gtk_root_set_focus(root, null);
+        };
         from.removePage(page);
         handle.host = self;
         _ = c.gtk_notebook_insert_page(self.notebook, page, null, @intCast(index));
