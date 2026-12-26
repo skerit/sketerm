@@ -164,18 +164,12 @@ pub const Rig = struct {
 
     /// Click the last button of the page's toolbar, and wait for the menu
     /// below it.
-    fn openMenu(self: *Rig) bool {
-        // The page answers before its window has painted it.
-        const painted = clock.nowMs() + WAIT_MS;
-        const at = while (true) {
-            if (self.menuButton()) |at| break at;
-            if (clock.nowMs() >= painted) {
-                std.debug.print("smoke-e2e web keys: no green page below a toolbar\n", .{});
-                rigwin.savePng(self.app, self.win, FAIL_SHOT);
-                return false;
-            }
-            self.pump(150);
-        };
+    /// `bare` is where the page begins without a row of tabs: the row goes a
+    /// moment after its second tab, and a click aimed before that lands on
+    /// the page.
+    fn openMenu(self: *Rig, bare: usize) bool {
+        if (!self.rowShown(bare, false)) return false;
+        const at = self.menuButton() orelse return false;
         self.app.clickEx(self.win, at[0], at[1], 1, 100, 1) catch |err| {
             std.debug.print("smoke-e2e web keys: the click on the menu button: {s}\n", .{@errorName(err)});
             return false;
@@ -322,6 +316,7 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
 
     // Full screen, first the page's and then the browser's: the page is as
     // wide as the screen, and a second one right after the first ends too.
+    const bare = rig.pageTop() orelse return "the browser window never painted its page";
     const screen = 1920;
     // A driver attached to a display was not told how large it is.
     app.output_width = screen;
@@ -359,7 +354,7 @@ pub fn ownWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, soc
     _ = rig.after("ctrl+w", 1, "/two") orelse return "Ctrl+W did not close the reopened tab";
 
     // The menu has the keyboard once it is open, on its first row: New Tab.
-    if (!rig.openMenu()) return "the browser's main menu did not open";
+    if (!rig.openMenu(bare)) return "the browser's main menu did not open";
     _ = rig.after("Enter", 2, "") orelse return "Enter in the browser's main menu did not open a tab";
     const two = rig.after("ctrl+w", 1, "/two") orelse return "Ctrl+W did not close the tab of the main menu";
 
@@ -462,7 +457,12 @@ pub fn treeWindow(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, so
     _ = rig.wait(3, "/blank", 0) orelse return "the ordinary browser's page did not come back with the keyboard";
     const plain = rig.plus(4) orelse return "the sidebar's + opened no page after the incognito tab went";
     if (plain.private or plain.parent != null) return "the page after the incognito tab is private or a child";
-    return null;
+
+    // The browser quits with a page on full screen.
+    app.output_width = 1920;
+    app.output_height = 1080;
+    rig.press("F11");
+    return if (rig.windowIs(1920)) null else "F11 did not give a page beside the sidebar the whole screen";
 }
 
 /// Fill a browser that shows /one: a tab /link nobody looked at, a private

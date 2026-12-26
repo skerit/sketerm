@@ -180,10 +180,12 @@ fn end(win: *Window) void {
 }
 
 /// The window goes away, maybe with a page on the screen: there is nothing
-/// to put back. While its widgets still live.
+/// to put back. While its widgets still live, but when the program quits
+/// `detachWindowSignals` has been here first.
 pub fn sever(win: *Window) void {
     const s = &win.page_full;
-    if (s.notify_id != 0) c.g_signal_handler_disconnect(@ptrCast(win.app_window), s.notify_id);
+    if (s.notify_id != 0 and c.g_signal_handler_is_connected(@ptrCast(win.app_window), s.notify_id) != 0)
+        c.g_signal_handler_disconnect(@ptrCast(win.app_window), s.notify_id);
     for (s.hidden.items) |w| c.g_object_unref(w);
     s.hidden.deinit(win.allocator);
     s.* = .{};
