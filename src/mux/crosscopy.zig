@@ -726,7 +726,8 @@ const CrossCopy = struct {
             self.fail("progress overflow while copying {s}", .{tailOf(dst_path)});
             return false;
         };
-        self.progress.emitNow();
+        // The daemon saves its record of the job with every report: not one for each file.
+        if (off > 0) self.progress.emitNow();
         if (size > 0 and !self.transferBytes(src_path, part, size, off)) return false;
         if (size == 0) {
             const flags = self.partFlags(part, 0) orelse return false;
