@@ -661,6 +661,22 @@ fn sizeTree(allocator: std.mem.Allocator, dir_path: []const u8, root: usize, ino
     return true;
 }
 
+/// Whether the file at `path` is what a power cut left of a copy of `e`: files get their names before one sync
+/// puts down what is in them. It has the time of the source then, and is empty or, on ext4, one hole of the right
+/// size. Nobody loses anything if it is taken for one by mistake.
+fn unfinished(e: *const fsserve.Entry, path: []const u8, there: *const c.struct_stat) bool {
+    if (there.st_mode & c.S_IFMT != c.S_IFREG or !std.mem.eql(u8, e.kind, "file")) return false;
+    if (e.size == 0 or fsserve.mtimeNs(there) != e.mtime_ns) return false;
+    if (there.st_size == 0) return true;
+    if (there.st_size != e.size) return false;
+    var z: [4096]u8 = undefined;
+    const fd = c.open(pathz.pathZ(&z, path) catch return false, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK);
+    if (fd < 0) return false;
+    defer _ = c.close(fd);
+    // A hole that somebody has read is in memory, and counts as data then.
+    return platform.readFromDisk(fd) and platform.nextData(fd, 0) == null;
+}
+
 /// A destination name that is free in `dir`, "name (copy).ext" first —
 /// the same scheme the browser's own Keep Both uses.
 fn uniqueInDir(dir: []const u8, base: []const u8, is_dir: bool, buf: []u8) ?[]const u8 {
@@ -740,7 +756,7 @@ fn copyTreeDir(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []con
         var unique_buf: [4096]u8 = undefined;
         if (opts.conflict != .overwrite and !std.mem.eql(u8, e.kind, "dir")) {
             var exist_st: c.struct_stat = undefined;
-            if (statOf(dpath, &exist_st, false)) {
+            if (statOf(dpath, &exist_st, false) and !(opts.conflict == .skip and unfinished(&e, dpath, &exist_st))) {
                 if (opts.conflict == .skip) {
                     // Counted as handled: `total` already includes it,
                     // so not counting it would strand the bar short.

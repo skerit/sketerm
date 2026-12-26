@@ -248,6 +248,30 @@ test "a disk that can only be read all at once has not got the copy" {
     );
 }
 
+test "a copy that skips what is there does not trust what a power cut left empty" {
+    try expect(
+        \\mkdir new to; for i in 1 2 3 5; do echo $i > new/$i; done; : > new/4; truncate -s 2 to/5; touch -d @1700000000 new/*
+        \\for i in 1 2 4; do : > to/$i; done; echo mine > to/3; for i in 1 3 4 5; do touch -r new/$i to/$i; done
+        \\job copy new to '"conflict":"skip"'; head to/*
+        \\
+    ,
+        \\done
+        \\==> to/1 <==
+        \\1
+        \\
+        \\==> to/2 <==
+        \\
+        \\==> to/3 <==
+        \\mine
+        \\
+        \\==> to/4 <==
+        \\
+        \\==> to/5 <==
+        \\5
+        \\
+    );
+}
+
 test "a btrfs volume inside a folder is a folder, and a read-only snapshot is named" {
     try expect(
         \\mkdir -p "$(dirname "$3")"; btrfs subvolume create "$3" >/dev/null 2>&1 || { echo skip; exit; }
