@@ -701,7 +701,15 @@ fn onIoDone(file: *OpenFile, job: *IoJob) void {
             const f = openfile.find(id) orelse return;
             for (f.tabs()) |t| t.view.doAhead(t, .file);
         },
-        .save => onSaveDone(view, tab, job),
+        .save => {
+            const id = file.id;
+            onSaveDone(view, tab, job);
+            // It may have closed with the save.
+            const f = openfile.find(id) orelse return;
+            // A refused save has just said what is there.
+            if (f.look_again and !job.conflict) lookAgain(f);
+            f.look_again = false;
+        },
     }
 }
 
@@ -1047,9 +1055,13 @@ fn probeIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
 const PROBE_MIN_INTERVAL_MS: i64 = 400;
 
 /// Probe every open document's file for external changes. Cheap,
-/// idempotent and safe to call from any user-facing event.
+/// idempotent and safe to call from any user-facing event. A file that is
+/// being saved is looked at when the save ends.
 pub fn checkDisk(view: *EditorView) void {
     if (view.widgets_dead) return;
+    for (view.tabs.items) |t| {
+        if (t.file.saving()) t.file.look_again = true;
+    }
     if (view.probes_in_flight > 0) return;
     const now = clock.nowMs();
     if (now - view.last_probe_ms < PROBE_MIN_INTERVAL_MS) return;
@@ -1068,16 +1080,26 @@ pub fn checkDisk(view: *EditorView) void {
         }
         if (!seen) hosts.append(a, host) catch return;
     }
-    for (hosts.items) |host| probeHost(view, host);
+    for (hosts.items) |host| probeHost(view, host, null);
 }
 
-/// One probe job for every document on `host` — one connection, one
-/// thread, N stats.
-fn probeHost(view: *EditorView, host: []const u8) void {
+/// The look a save put off, at this one file and whatever the rate limit says.
+fn lookAgain(file: *OpenFile) void {
+    const spec = file.spec orelse return;
+    probeHost(file.front().view, paths.parseSpec(spec).host orelse "", file);
+}
+
+/// Only a test sets it: takes over the job in place of a worker.
+var probe_for_test: ?*const fn (*ProbeJob) void = null;
+
+/// One probe job for every document on `host`, or for `only` — one
+/// connection, one thread, N stats.
+fn probeHost(view: *EditorView, host: []const u8, only: ?*const OpenFile) void {
     const a = std.heap.c_allocator;
     var items: std.ArrayList(ProbeItem) = .empty;
     defer items.deinit(a);
     for (view.tabs.items) |t| {
+        if (only != null and t.file != only.?) continue;
         const spec = t.file.spec orelse continue;
         if (t.file.io_gen != 0 or t.file.loading or t.file.unread) continue;
         const loc = paths.parseSpec(spec);
@@ -1104,6 +1126,7 @@ fn probeHost(view: *EditorView, host: []const u8) void {
     view.fence.ref();
     job.* = .{ .fence = view.fence, .host = owned_host, .items = owned_items };
     view.probes_in_flight += 1;
+    if (probe_for_test) |take| return take(job);
     const thread = std.Thread.spawn(.{}, probeThread, .{job}) catch {
         view.probes_in_flight -= 1;
         job.destroy();
@@ -1121,7 +1144,10 @@ fn onProbeDone(view: *EditorView, job: *ProbeJob) void {
         if (!it.ok) continue;
         const tab = view.findTabById(it.tab_id) orelse continue;
         // A load/save started after the probe owns the baseline.
-        if (!it.current(tab)) continue;
+        if (!it.current(tab)) {
+            if (tab.file.saving()) tab.file.look_again = true else if (!tab.file.loading) lookAgain(tab.file);
+            continue;
+        }
         applyDiskState(view, tab, it.state);
         showAlert(tab.file);
     }
@@ -1449,6 +1475,102 @@ test "editorio: lost install reply after undo keeps recovery and rejects automat
     try testing.expect(tab.isDirty());
     tab.doc.markSaved();
     try testing.expect(!tab.isDirty());
+}
+
+test "editorio: a look at the disk that a save put off is taken when it ends" {
+    const a = testing.allocator;
+    var td = @import("../util/pathz.zig").TempDir.make("lookagain") orelse return error.SkipZigTest;
+    defer td.remove();
+    var env: @import("../util/env.zig").Saved = .{};
+    try env.override("XDG_STATE_HOME", td.pathZ());
+    defer env.restore();
+    var svc: @import("../mux/daemon_fsops.zig").TestService = undefined;
+    try svc.start(a);
+    defer svc.stop();
+    var buf: [160]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/note", .{td.path()});
+    const old = try svc.fs.writeFileAtomic(path, "old", null);
+
+    const Kept = struct {
+        var probe: ?*ProbeJob = null;
+        fn take(job: *ProbeJob) void {
+            testing.expect(probe == null) catch @panic("two looks for one save");
+            probe = job;
+        }
+    };
+    probe_for_test = &Kept.take;
+    defer probe_for_test = null;
+
+    var view: EditorView = .{ .allocator = a, .pass = undefined, .widgets_dead = true };
+    var fence: Fence = .{ .view = &view };
+    try testing.expect(c.pthread_mutex_init(&fence.mutex, null) == 0);
+    defer _ = c.pthread_mutex_destroy(&fence.mutex);
+    view.fence = &fence;
+    const file = try OpenFile.create(a, path);
+    file.unloaded = false;
+    file.loading = false;
+    file.doc.frozen = false;
+    const tab = try a.create(ETab);
+    tab.* = try .init(&view, file);
+    tab.asleep = false;
+    file.join(tab);
+    try view.tabs.append(a, tab);
+    defer {
+        view.closeTabForce(tab);
+        editorjournal.stopTimer(&view);
+        view.tabs.deinit(a);
+        for (view.closed_docs.items) |d| {
+            a.free(d.spec);
+            a.free(d.project);
+        }
+        view.closed_docs.deinit(a);
+    }
+    tab.doc.markSaved();
+    file.disk = .{ .known = true, .present = true, .mtime_ns = old.mtime_ns };
+
+    // Nobody looked during this one, so nothing is owed.
+    for ([_]enum { nobody, event, probe }{ .nobody, .event, .probe }) |look| {
+        beginIo(file);
+        file.saving_state = file.doc.state();
+        var job: IoJob = .{ .gen = file.io_gen, .file = file.id, .kind = .save, .spec = @constCast(path), .save_bytes = @constCast("ours"), .state = file.doc.state(), .revision = file.doc.revision };
+        const before = file.disk_epoch;
+        job.save(&svc.fs);
+        try testing.expect(job.ok);
+        _ = try svc.fs.writeFileAtomic(path, "their longer version", null);
+        switch (look) {
+            .nobody => {},
+            .event => {
+                view.widgets_dead = false;
+                checkDisk(&view);
+                view.widgets_dead = true;
+                try testing.expect(Kept.probe == null);
+            },
+            // One that was on its way when the save began.
+            .probe => {
+                var items = [_]ProbeItem{.{ .tab_id = tab.id, .path = &.{}, .disk_epoch = before, .ok = true }};
+                var late: ProbeJob = .{ .fence = &fence, .host = &.{}, .items = &items };
+                view.widgets_dead = false;
+                onProbeDone(&view, &late);
+                view.widgets_dead = true;
+            },
+        }
+        // Typed meanwhile: the text is not the saved one, so it is not simply read again.
+        try @import("../editor/view_model.zig").insertText(a, &file.doc, &tab.sels, "x");
+        onIoDone(file, &job);
+        try testing.expectEqual(job.disk.mtime_ns, file.disk.mtime_ns);
+        const probe = Kept.probe orelse {
+            try testing.expect(look == .nobody);
+            continue;
+        };
+        try testing.expect(look != .nobody);
+        Kept.probe = null;
+        defer probe.destroy();
+        view.probes_in_flight -= 1;
+        try probe.run(&svc.fs);
+        try testing.expect(probe.items.len == 1 and probe.items[0].ok and probe.items[0].current(tab));
+        applyDiskState(&view, tab, probe.items[0].state);
+        try testing.expect(file.alert == .changed and !file.look_again);
+    }
 }
 
 test "editorio: only a successful reload supersedes pending didSave, even with no text diff" {

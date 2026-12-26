@@ -90,6 +90,9 @@ pub const OpenFile = struct {
     next_io_gen: u64 = 1,
     /// Invalidates probes even when a load or save finished before they returned.
     disk_epoch: u64 = 0,
+    /// A look at the file on disk came to nothing because of a save; it is
+    /// taken when that ends.
+    look_again: bool = false,
     /// Undoing to the old disk state while a different write is pending still needs protection.
     saving_state: ?u64 = null,
     save_as_spec: ?[]u8 = null,
@@ -164,6 +167,10 @@ pub const OpenFile = struct {
 
     pub fn tabs(self: *const OpenFile) []const *ETab {
         return self.views[0..self.n];
+    }
+
+    pub fn saving(self: *const OpenFile) bool {
+        return self.io_gen != 0 and !self.loading;
     }
 
     pub fn join(self: *OpenFile, tab: *ETab) void {
