@@ -2198,9 +2198,14 @@ const CrossCopy = struct {
                     if (!self.reconnect(.dst)) return false;
                     continue;
                 }
-                // Another job, or this one before its connection was lost, was faster.
-                if (isNoEnt(self.dst)) return true;
-                if (std.mem.indexOf(u8, self.dst.lastErr(), "EXIST") != null) return self.keepBoth(hidden, path);
+                const gone = isNoEnt(self.dst);
+                if (self.present(.dst, path)) |there| {
+                    // Another job, or this one before its connection was lost, was faster.
+                    if (gone) return there or self.copyGone("{s} is missing", path);
+                    if (there) return self.keepBoth(hidden, path);
+                    // sshfs gives the new name first and then takes the old one. Not every server allows that.
+                    if (self.dst.rename(hidden, path)) |_| return true else |_| {}
+                }
                 self.fail("{s} could not get its name back, and is called {s} now: {s}", .{ tailOf(path), std.fs.path.basename(hidden), self.dst.lastErr() });
                 return false;
             };

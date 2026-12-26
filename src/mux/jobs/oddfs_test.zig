@@ -909,6 +909,33 @@ test "a file that has another name for a moment gets its own one back" {
     );
 }
 
+test "a file gets its name back where a server allows no second name for one" {
+    try expect(other_box ++ mount_box ++
+        \\command -v strace >/dev/null && strace -qq -o log -e inject=link,linkat:error=EACCES true 2>/dev/null || { echo skip; exit; }
+        \\for e in EACCES ENOSPC; do
+        \\  printf '#!/bin/sh\nexec strace -f -qq -o /dev/null -e trace=link,linkat -e inject=link,linkat:error=%s %s\n' $e "$sftp" > no$e; chmod +x no$e
+        \\  mkdir -m 700 far$e; mkdir there$e; sshfs box:$PWD/far$e there$e -o ssh_command=$PWD/no$e
+        \\  mkdir -p s/p far$e/p; for f in a b; do echo $f > s/p/$f; echo $f > far$e/p/$f; done
+        \\  job cross_copy s/p there$e/p '"delete_src":true,"resume":true'; ls -A far$e/p s
+        \\done
+        \\
+    ,
+        \\done
+        \\farEACCES/p:
+        \\a
+        \\b
+        \\
+        \\s:
+        \\done
+        \\farENOSPC/p:
+        \\a
+        \\b
+        \\
+        \\s:
+        \\
+    );
+}
+
 test "a cut into an overlay whose own layer got lost begins again" {
     try expect(broken_off ++
         \\over() { mount -t tmpfs none up; mkdir up/up up/work; mount -t overlay -o lowerdir=low,upperdir=up/up,workdir=up/work,userxattr none d/p/e 2>/dev/null || { echo skip; exit; }; }
