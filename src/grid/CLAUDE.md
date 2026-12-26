@@ -22,6 +22,8 @@ tables on `Screen` (`pool`, `links`, `clusters`, `glyphs`); image placements liv
   row.
 - A config value pushed into a `Screen` that snapshots do not carry goes in
   `snapshot.keepViewerSettings`, or the next snapshot resets it.
+- New state that is drawn over the text (hints, a cursor) also needs a field in GridPass's
+  `Snapshot`, or the screen is not redrawn (`src/render/CLAUDE.md`).
 - A synchronized update (`?2026h`) holds painting for at most 150 ms (`Terminal.capSyncHold`).
 
 ## CSI handling is split

@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Rules for Claude Code (claude.ai/code) and other assistants in this repository.
+Rules for Claude Code and other assistants in this repository.
 
 **Before you change anything in a folder, read its `CLAUDE.md` and those of the folders above
 it.** Only Claude Code's own Read shows them by itself: nib's tools, grep and the shell do not.
@@ -269,8 +269,7 @@ refactor · `✅` tests · `📝` docs/SESSION. `docs/SESSION.md` is a running l
   and `git config merge.ff only`.
 - **Commit messages carry no assistant trailers.** No `Co-Authored-By:` line for Claude or any
   other model, and no `Claude-Session:` URL, even when a tool's own instructions say to append
-  one. The message ends at the last real sentence of the body. These were rewritten out of every
-  branch once too.
+  one. The message ends at the last real sentence of the body.
 
 ## Packaging
 

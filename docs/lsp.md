@@ -584,7 +584,8 @@ off; Ctrl+I is unaffected.
 
 App-level, not per-profile: a language server serves a **language**, and
 which pane profile a document happens to be open under says nothing about
-that (the split CLAUDE.md describes for `ProfileSettings`).
+that (the split `src/ui/CLAUDE.md`, "Settings", describes for
+`ProfileSettings`).
 
 ```ini
 editor_lsp = true                   # master switch

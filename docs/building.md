@@ -8,7 +8,7 @@
 System C libraries of the GUI: `gtk4`, `libadwaita-1`, `freetype2`, `harfbuzz`, `epoxy`,
 `fribidi`, `fontconfig`, `libvpx` (VP9/WebM app-window recording); on Linux also
 `gtk4-layer-shell` for the drop-down window, `libpulse` for remote audio and X11 for `WM_CLASS`.
-None of the last four may reach the daemon.
+None of all these may reach the daemon, which links libc only.
 
 - Vendored: `stb_image.h`/`stb_image_write.h`/`msf_gif.h` for image + GIF encode and a
   Tree-sitter runtime (`vendor/tree-sitter/`). The upstream grammars are downloaded by the build

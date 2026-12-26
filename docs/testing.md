@@ -213,7 +213,10 @@ sketerm-mux display create --name <n> --ttl <secs> --json \
 which returns `{session, environment:{WAYLAND_DISPLAY,
 XDG_RUNTIME_DIR, PULSE_SERVER, LIBGL_ALWAYS_SOFTWARE}}`. Export
 that to the GUI, set `GDK_BACKEND=wayland`, unset `DISPLAY`, and
-never derive `wl-*` paths yourself. `src/smoke/guirig.zig` does all
+never derive `wl-*` paths yourself. The `XDG_RUNTIME_DIR` in it is
+the caller's own (unless `--isolated`), so isolate that BEFORE
+`display create`: with the real one the GUI joins the user's daemon.
+`src/smoke/guirig.zig` does all
 of this for a small rig (`src/smoke_columns.zig` is a short one that
 starts from it), and `src/ipc/appdrive.zig` gives clicks, keys,
 screenshots and pixel diffs from Zig; `sketerm mcp`'s app tools give
@@ -226,10 +229,14 @@ Rig rules that cost real debugging time:
 - **Attach a viewer BEFORE starting the GUI.** The compositor brain
   is client-side, so an unattended hub never configures the toplevel
   it is handed and nothing ever paints.
-- **Isolate `XDG_CONFIG_HOME` / `XDG_STATE_HOME` and set
-  `SKETERM_APP_ID`.** Otherwise prefs auto-save clobbers the real
-  `config.conf` and GApplication uniqueness hands your test to a
-  live instance.
+- **Isolate `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`
+  and set `SKETERM_APP_ID`.** Otherwise the GUI takes the user's
+  daemon, prefs auto-save clobbers the real `config.conf` and
+  GApplication uniqueness hands your test to a live instance.
+- **Unset `SKETERM_SOCKET`, `SKETERM_MUX_SOCKET`, `SKETERM_SESSION`,
+  `SKETERM_SESSION_ORIGIN_ID` and `SKETERM_PANE_ID`.** A shell in a
+  sketerm pane hands them on, and they name the user's GUI, daemon and
+  pane: a rig's pages once landed in the user's browsing history.
 - **End the session by name and kill pids exactly.** `--ttl` is the backstop for what a crashed
   rig leaves behind.
 

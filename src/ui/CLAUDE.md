@@ -1,7 +1,8 @@
 # src/ui: windows, panes, faces, widgets
 
 Everything GTK. The file browser has its own rules on top of these (`src/ui/browser/CLAUDE.md`),
-GL contexts and shaders theirs (`src/render/CLAUDE.md`). Start, stop and teardown in full:
+GL areas, their contexts and shaders theirs (`src/render/CLAUDE.md`: read it before
+touching `terminal_surface.zig` or any `GtkGLArea`). Start, stop and teardown in full:
 `docs/lifecycle.md`.
 
 ## Pane and TerminalSurface
