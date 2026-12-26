@@ -413,7 +413,15 @@ fn saveProgram(mnt: []const u8, board: *Board) u8 {
 
 /// Four programs work on, and the daemon goes and comes back three times.
 fn underLoad(r: *Rig, comptime how: enum { handover, kill }) void {
-    for ([_][]const u8{ "log", "ring", "saved" }) |name| _ = c.unlink(at(r.src, name).ptr);
+    for ([_][]const u8{ "log", "ring", "saved" }) |name| {
+        _ = c.unlink(at(r.src, name).ptr);
+        // For up to a second the kernel still opens the old file by that name, which is gone.
+        const until = nowMs() + WAIT_MS;
+        while (exists(r.mnt, name)) {
+            if (nowMs() > until) fail("a deleted file is still there");
+            _ = c.usleep(10_000);
+        }
+    }
     const board = cutrelay.shared(Board) orelse fail("shared memory");
     board.* = .{};
     const programs = [_]c.pid_t{
