@@ -140,9 +140,6 @@ const CrossCopy = struct {
     /// Whether the last `mkdirDst` made the folder, else which one it found.
     made: bool = false,
     found: [2]u64 = .{ 0, 0 },
-    /// The files put in place so far. A disk that ignores case gives two names
-    /// one place, and the second would silently replace the first.
-    placed: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
     /// The destination's folders as `verifyDestination` last saw them, by
     /// their place in the manifest.
     folders: std.ArrayListUnmanaged(Folder) = .empty,
@@ -185,7 +182,6 @@ const CrossCopy = struct {
 
     fn deinitCaches(self: *CrossCopy) void {
         self.hash_seen.deinit(self.allocator);
-        self.placed.deinit(self.allocator);
         self.folders.deinit(self.allocator);
     }
 
@@ -480,10 +476,6 @@ const CrossCopy = struct {
             var arena_final = std.heap.ArenaAllocator.init(self.allocator);
             defer arena_final.deinit();
             if (self.statProbe(.dst, arena_final.allocator(), dst_path)) |e| {
-                if (e.nlink == 1 and self.placed.contains(.{ e.dev, e.ino })) {
-                    self.fail("{s} has the name of another file that was just copied: that disk does not tell upper from lower case", .{std.fs.path.basename(src_path)});
-                    return false;
-                }
                 if (std.mem.eql(u8, e.kind, "file") and e.size == size) {
                     // A destination that already matches is the whole
                     // point of resume; a digest that cannot be taken
@@ -504,7 +496,6 @@ const CrossCopy = struct {
                             self.fail("progress overflow while copying {s}", .{tailOf(dst_path)});
                             return false;
                         }
-                        if (e.nlink == 1) self.placed.put(self.allocator, .{ e.dev, e.ino }, {}) catch {};
                         return self.carryAttrs(src_path, dst_path, true);
                     }
                     self.fail_len = before;
@@ -580,7 +571,6 @@ const CrossCopy = struct {
         if (self.statProbe(.dst, arena_meta.allocator(), dst_path)) |e| {
             if (std.mem.eql(u8, e.kind, "file") and e.size == size)
                 self.hashRemember(.dst, e, &dh);
-            self.placed.put(self.allocator, .{ e.dev, e.ino }, {}) catch {};
         }
         if (!self.progress.entryDone()) {
             self.fail("file-count overflow while copying {s}", .{tailOf(dst_path)});
@@ -1096,6 +1086,29 @@ const CrossCopy = struct {
             }.order);
         }
 
+        /// The entries that may have one place with another on a disk that
+        /// ignores case. What such a disk makes of other letters than ASCII is
+        /// its own matter: they all count.
+        fn twins(self: *const Manifest) error{OutOfMemory}!std.DynamicBitSetUnmanaged {
+            const items = self.items.items;
+            const order = try self.allocator.alloc(usize, items.len);
+            defer self.allocator.free(order);
+            for (order, 0..) |*o, i| o.* = i;
+            std.mem.sort(usize, order, items, struct {
+                fn lessThan(all: []const ManifestItem, a: usize, b: usize) bool {
+                    return std.ascii.lessThanIgnoreCase(all[a].rel, all[b].rel);
+                }
+            }.lessThan);
+            var found = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, items.len);
+            for (order, 0..) |o, i| {
+                for (items[o].rel) |byte| if (byte >= 0x80) found.set(o);
+                if (i == 0 or !std.ascii.eqlIgnoreCase(items[o].rel, items[order[i - 1]].rel)) continue;
+                found.set(o);
+                found.set(order[i - 1]);
+            }
+            return found;
+        }
+
         fn kindOf(self: *const Manifest, rel: []const u8) ?ManifestKind {
             return self.items.items[self.indexOf(rel) orelse return null].kind;
         }
@@ -1215,6 +1228,15 @@ const CrossCopy = struct {
             return false;
         };
         defer ours.deinit(self.allocator);
+        var twins = manifest.twins() catch {
+            self.fail("cannot compare the names in {s}", .{tailOf(src_root)});
+            return false;
+        };
+        defer twins.deinit(self.allocator);
+        // What stands where so far: the second of two names with one place would
+        // silently replace the first.
+        var placed: std.AutoHashMapUnmanaged([2]u64, []const u8) = .empty;
+        defer placed.deinit(self.allocator);
         // Numbers of folders say something only on one computer.
         var own: Folders = .empty;
         defer own.deinit(self.allocator);
@@ -1245,6 +1267,14 @@ const CrossCopy = struct {
                 self.fail("source changed while copying: {s}", .{tailOf(sp)});
                 return false;
             }
+            const name = std.fs.path.basename(item.rel);
+            if (twins.isSet(at)) if (self.statProbe(.dst, stat_arena.allocator(), dp)) |there| {
+                const alone = there.nlink == 1 or manifestKind(there.kind) == .dir;
+                if (if (alone) placed.get(.{ there.dev, there.ino }) else null) |other| {
+                    self.fail("{s} and {s} are the same name on that disk, nothing more was copied", .{ other, name });
+                    return false;
+                }
+            };
             switch (item.kind) {
                 .dir => if (!(self.folderDst(sp, dp, item.mode) orelse return false)) {
                     if (own.contains(self.found)) return self.nothingMoved("a part of the source", item.rel, true);
@@ -1265,6 +1295,12 @@ const CrossCopy = struct {
                     return false;
                 },
             }
+            if (twins.isSet(at)) if (self.statProbe(.dst, stat_arena.allocator(), dp)) |there| {
+                placed.put(self.allocator, .{ there.dev, there.ino }, name) catch {
+                    self.fail("cannot compare the names in {s}", .{tailOf(src_root)});
+                    return false;
+                };
+            };
         }
         var i = manifest.items.items.len;
         while (i > 0) {

@@ -373,8 +373,9 @@ test "what a copy cannot take along is named, and two names never become one fil
         \\mkdir -p tree/sub flat disk; mount -t tmpfs none disk
         \\{ mount -t tmpfs -o casefold none flat && mkdir flat/any && chattr +F flat/any; } 2>/dev/null || { echo skip; exit; }
         \\echo one > tree/sub/README; echo two > tree/sub/readme
+        \\mkdir -p link dirs/Name dirs/name; echo one > link/Name; ln -s two link/name; echo one > dirs/Name/a; echo two > dirs/name/b
         \\for op in copy cross_copy; do
-        \\  job $op tree flat/any/$op '"resume":true' | grep -cE 'error: .*(are the same name|has the name of another)'
+        \\  for from in tree link dirs; do job $op $from flat/any/$op-$from '"resume":true' | grep -o 'are the same name' || echo $op $from; done
         \\done
         \\mkfifo tree/pipe; ln tree/sub/readme twin
         \\setfattr -n user.note -v kept tree/sub/README; touch -d @1700000000 tree/sub/README tree/sub
@@ -389,8 +390,12 @@ test "what a copy cannot take along is named, and two names never become one fil
         \\job copy tree small/tree | sed "s,$PWD/,,"
         \\
     ,
-        \\1
-        \\1
+        \\are the same name
+        \\are the same name
+        \\are the same name
+        \\are the same name
+        \\are the same name
+        \\are the same name
         \\done, but pipe is not a file and was left out
         \\1700000000 disk/tree/sub
         \\1700000000 disk/tree/sub/README
