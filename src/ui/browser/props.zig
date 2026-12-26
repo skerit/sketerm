@@ -19,6 +19,7 @@ const MenuCtx = @import("menu.zig").MenuCtx;
 const PendingJob = @import("types.zig").PendingJob;
 const WireJobEv = @import("types.zig").WireJobEv;
 const copyZ = @import("../../filebrowser/format.zig").copyZ;
+const hostEq = @import("../../filebrowser/paths.zig").hostEq;
 const entryForPath = @import("nav.zig").entryForPath;
 const fmtSize = @import("../../filebrowser/format.zig").fmtSize;
 const fmtTimeZ = @import("../../filebrowser/format.zig").fmtTimeZ;
@@ -218,6 +219,9 @@ pub const PropsCtx = struct {
     allocator: std.mem.Allocator,
     view: *BrowserView,
     tab: *BTab,
+    /// Whose file this is. The tab can go on to another computer while the
+    /// dialog is open, and the same path may exist there.
+    hc: *HostConn,
     path: []u8,
     is_dir: bool,
     /// u/g/o x r/w/x, then setuid/setgid/sticky.
@@ -262,12 +266,14 @@ pub const PropsCtx = struct {
 
     /// The host connection this dialog acts through, or null (with a
     /// status note) once its tab is gone.
-    fn liveHost(self: *const PropsCtx) ?*HostConn {
+    fn liveHost(self: *PropsCtx) ?*HostConn {
         if (!self.tabAlive()) {
             self.view.setStatus("properties: that tab was closed");
             return null;
         }
-        return self.tab.hc;
+        // A new connection to the same computer took the lost one's place.
+        if (self.hc.state == .dead and hostEq(self.hc.host, self.tab.hc.host)) self.hc = self.tab.hc;
+        return self.hc;
     }
 
     /// Bit weight of perm_bits[i]: 0o400 down to 0o1, then the
@@ -313,7 +319,13 @@ pub const PropsCtx = struct {
 /// entry names its view; lookups are by view pointer, so two views --
 /// or two files -- never see each other's dialogs.
 const OpenProps = struct { view: *BrowserView, window: *c.GtkWidget };
-var open_props: std.ArrayList(OpenProps) = .empty;
+pub var open_props: std.ArrayList(OpenProps) = .empty;
+
+/// The dialog `widget` is a part of, null once it is closed.
+pub fn dialogOf(widget: *c.GtkWidget) ?*PropsCtx {
+    const root = c.gtk_widget_get_root(widget) orelse return null;
+    return cast.userData(PropsCtx, c.g_object_get_data(@ptrCast(@alignCast(root)), "sketerm-props") orelse return null);
+}
 
 fn rememberPropsWindow(alloc: std.mem.Allocator, view: *BrowserView, window: *c.GtkWidget) void {
     open_props.append(alloc, .{ .view = view, .window = window }) catch {};
@@ -395,6 +407,7 @@ pub fn showProperties(self: *BrowserView, tab: *BTab, path: []const u8, e: *cons
         .allocator = self.allocator,
         .view = self,
         .tab = tab,
+        .hc = tab.hc,
         .path = self.allocator.dupe(u8, path) catch {
             self.allocator.destroy(ctx);
             c.gtk_window_destroy(@ptrCast(window));
@@ -748,8 +761,6 @@ pub fn requestAttrs(self: *BrowserView, ctx: *PropsCtx) void {
 /// Heap context for one attribute row's Set button.
 pub const AttrRowCtx = struct {
     allocator: std.mem.Allocator,
-    view: *BrowserView,
-    hc: *HostConn,
     path: []u8,
     name: []u8,
     entry: *c.GtkWidget,
@@ -802,8 +813,6 @@ pub fn feedAttrRequest(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType,
         const rctx = self.allocator.create(AttrRowCtx) catch continue;
         rctx.* = .{
             .allocator = self.allocator,
-            .view = self,
-            .hc = hc,
             .path = self.allocator.dupe(u8, request.path) catch {
                 self.allocator.destroy(rctx);
                 continue;
@@ -827,8 +836,10 @@ pub fn feedAttrRequest(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType,
 pub fn onAttrRowSet(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(AttrRowCtx, user);
     const value = std.mem.span(@as([*:0]const u8, @ptrCast(c.gtk_editable_get_text(@ptrCast(ctx.entry)))));
-    const self = ctx.view;
-    self.sendOp(ctx.hc, .{ .req = self.nextReq(), .op = "attr_set", .path = ctx.path, .pattern = ctx.name, .to = value });
+    const props = dialogOf(ctx.entry) orelse return;
+    const hc = props.liveHost() orelse return;
+    const self = props.view;
+    self.sendOp(hc, .{ .req = self.nextReq(), .op = "attr_set", .path = ctx.path, .pattern = ctx.name, .to = value });
     if (value.len == 0)
         self.setStatusFmt("cleared {s}", .{colkeys.label(ctx.name)})
     else
@@ -1208,8 +1219,6 @@ fn appendSnapRow(self: *BrowserView, sr: *SnapRequest, vpath: []const u8, v: sna
 /// Heap context for one version row button.
 pub const SnapRowCtx = struct {
     allocator: std.mem.Allocator,
-    view: *BrowserView,
-    hc: *HostConn,
     /// The versioned file inside the snapshot (owned).
     vpath: []u8,
     /// The original file the dialog describes (owned).
@@ -1228,8 +1237,6 @@ fn makeSnapRowCtx(self: *BrowserView, sr: *SnapRequest, vpath: []const u8, mtime
     const ctx = self.allocator.create(SnapRowCtx) catch return null;
     ctx.* = .{
         .allocator = self.allocator,
-        .view = self,
-        .hc = sr.hc,
         .vpath = self.allocator.dupe(u8, vpath) catch {
             self.allocator.destroy(ctx);
             return null;
@@ -1246,22 +1253,26 @@ fn makeSnapRowCtx(self: *BrowserView, sr: *SnapRequest, vpath: []const u8, mtime
 
 /// Open the snapshot's copy read-only-in-effect: the snapshot subvol
 /// is mounted read-only, so opening the path directly is safe.
-pub fn onSnapOpen(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
+pub fn onSnapOpen(btn: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(SnapRowCtx, user);
-    const self = ctx.view;
-    if (ctx.hc.host != null and ctx.hc.state != .ready)
-        return self.setStatusFmt("not connected to {s}", .{ctx.hc.label()});
-    self.openPathOnHost(ctx.hc, ctx.vpath);
+    const props = dialogOf(@ptrCast(@alignCast(btn))) orelse return;
+    const hc = props.liveHost() orelse return;
+    const self = props.view;
+    if (hc.host != null and hc.state != .ready)
+        return self.setStatusFmt("not connected to {s}", .{hc.label()});
+    self.openPathOnHost(hc, ctx.vpath);
 }
 
 /// Copy the version NEXT TO the original as "<name> (from
 /// YYYY-MM-DD)" through the normal daemon copy job -- the original
 /// is never overwritten.
-pub fn onSnapRestore(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
+pub fn onSnapRestore(btn: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(SnapRowCtx, user);
-    const self = ctx.view;
-    if (ctx.hc.state != .ready)
-        return self.setStatusFmt("not connected to {s}", .{ctx.hc.label()});
+    const props = dialogOf(@ptrCast(@alignCast(btn))) orelse return;
+    const hc = props.liveHost() orelse return;
+    const self = props.view;
+    if (hc.state != .ready)
+        return self.setStatusFmt("not connected to {s}", .{hc.label()});
     var t: c.time_t = @intCast(@divTrunc(ctx.mtime_ms, 1000));
     var tm: c.struct_tm = undefined;
     if (c.localtime_r(&t, &tm) == null) return;
@@ -1271,7 +1282,7 @@ pub fn onSnapRestore(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const dst = snapshots.restoreCopyPath(&dst_buf, ctx.orig, datez[0..n]) orelse return;
     var lblbuf: [128]u8 = undefined;
     const label = std.fmt.bufPrint(&lblbuf, "restore {s}", .{std.fs.path.basename(ctx.orig)}) catch "restore";
-    _ = self.startDaemonJobUndo(ctx.hc, "copy", ctx.vpath, dst, label, null, .{ .no_replace = true });
+    _ = self.startDaemonJobUndo(hc, "copy", ctx.vpath, dst, label, null, .{ .no_replace = true });
     self.setStatusFmt("restoring a copy of {s}", .{std.fs.path.basename(ctx.orig)});
 }
 
