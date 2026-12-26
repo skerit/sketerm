@@ -298,20 +298,28 @@ fn encodeNodes(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), specs: []const p
     for (specs) |s| try w.put(s);
 }
 
-test "a full update builds the tree; an incremental one reshapes and prunes it" {
-    const gpa = t.allocator;
-    var tree = Tree.init(gpa);
-    defer tree.deinit();
-
+/// Apply one frame of nodes below root 1.
+fn show(tree: *Tree, o: struct { clear: u32 = 0, focus: u32 = 0 }, nodes: []const proto.A11yNodeSpec) !void {
     var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(gpa);
-    try encodeNodes(gpa, &buf, &.{
+    defer buf.deinit(t.allocator);
+    try encodeNodes(t.allocator, &buf, nodes);
+    try tree.applyTree(.{ .view = 1, .root_id = 1, .node_id_to_clear = o.clear, .focus_id = o.focus, .nodes = .{ .s = buf.items } });
+}
+
+/// Move the caret: {node, offset} of its anchor and of its focus.
+fn caret(tree: *Tree, anchor: struct { u32, i32 }, focus: struct { u32, i32 }) void {
+    tree.applyCaret(.{ .view = 1, .anchor_id = anchor[0], .anchor_offset = anchor[1], .focus_id = focus[0], .focus_offset = focus[1] });
+}
+
+test "a full update builds the tree; an incremental one reshapes and prunes it" {
+    var tree = Tree.init(t.allocator);
+    defer tree.deinit();
+    try show(&tree, .{ .focus = 4 }, &.{
         .{ .id = 1, .role = "document", .name = "Page", .children = &.{ 2, 3 } },
         .{ .id = 2, .role = "heading", .name = "Hello", .attributes = &.{.{ .key = "level", .value = "1" }} },
         .{ .id = 3, .role = "generic", .children = &.{4} },
         .{ .id = 4, .role = "button", .name = "Go", .state = proto.ax_focusable },
     });
-    try tree.applyTree(.{ .view = 1, .root_id = 1, .node_id_to_clear = 0, .focus_id = 4, .nodes = .{ .s = buf.items } });
 
     try t.expectEqual(@as(usize, 4), tree.count());
     try t.expectEqual(@as(u32, 1), tree.root_id);
@@ -322,11 +330,9 @@ test "a full update builds the tree; an incremental one reshapes and prunes it" 
 
     // The engine drops the container: the root now lists only the
     // heading, so the container AND its button must be pruned.
-    buf.clearRetainingCapacity();
-    try encodeNodes(gpa, &buf, &.{
+    try show(&tree, .{}, &.{
         .{ .id = 1, .role = "document", .name = "Page", .children = &.{2} },
     });
-    try tree.applyTree(.{ .view = 1, .root_id = 1, .node_id_to_clear = 0, .focus_id = 0, .nodes = .{ .s = buf.items } });
     try t.expectEqual(@as(usize, 2), tree.count());
     try t.expectEqual(@as(?*const Node, null), tree.get(3));
     try t.expectEqual(@as(?*const Node, null), tree.get(4));
@@ -335,47 +341,37 @@ test "a full update builds the tree; an incremental one reshapes and prunes it" 
 }
 
 test "node_id_to_clear drops a subtree before the update lands" {
-    const gpa = t.allocator;
-    var tree = Tree.init(gpa);
+    var tree = Tree.init(t.allocator);
     defer tree.deinit();
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(gpa);
-    try encodeNodes(gpa, &buf, &.{
+    try show(&tree, .{}, &.{
         .{ .id = 1, .role = "document", .children = &.{2} },
         .{ .id = 2, .role = "list", .children = &.{ 3, 4 } },
         .{ .id = 3, .role = "listitem", .name = "a" },
         .{ .id = 4, .role = "listitem", .name = "b" },
     });
-    try tree.applyTree(.{ .view = 1, .root_id = 1, .node_id_to_clear = 0, .focus_id = 0, .nodes = .{ .s = buf.items } });
     try t.expectEqual(@as(usize, 4), tree.count());
 
-    buf.clearRetainingCapacity();
-    try encodeNodes(gpa, &buf, &.{
+    try show(&tree, .{ .clear = 2 }, &.{
         .{ .id = 2, .role = "list", .children = &.{5} },
         .{ .id = 5, .role = "listitem", .name = "c" },
     });
-    try tree.applyTree(.{ .view = 1, .root_id = 1, .node_id_to_clear = 2, .focus_id = 0, .nodes = .{ .s = buf.items } });
     try t.expectEqual(@as(usize, 3), tree.count());
     try t.expectEqualStrings("c", tree.get(5).?.name);
     try t.expectEqual(@as(?*const Node, null), tree.get(3));
 }
 
 test "location deltas move geometry without touching structure" {
-    const gpa = t.allocator;
-    var tree = Tree.init(gpa);
+    var tree = Tree.init(t.allocator);
     defer tree.deinit();
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(gpa);
-    try encodeNodes(gpa, &buf, &.{
+    try show(&tree, .{}, &.{
         .{ .id = 1, .role = "document", .children = &.{2} },
         .{ .id = 2, .role = "button", .name = "Go", .x = 10, .y = 10, .w = 50, .h = 20 },
     });
-    try tree.applyTree(.{ .view = 1, .root_id = 1, .node_id_to_clear = 0, .focus_id = 0, .nodes = .{ .s = buf.items } });
 
     var locs: std.ArrayList(u8) = .empty;
-    defer locs.deinit(gpa);
-    try proto.putA11yLoc(gpa, &locs, .{ .id = 2, .offset_container = 1, .x = 10, .y = 300, .w = 50, .h = 20 });
-    try proto.putA11yLoc(gpa, &locs, .{ .id = 99, .offset_container = 0, .x = 0, .y = 0, .w = 0, .h = 0 });
+    defer locs.deinit(t.allocator);
+    try proto.putA11yLoc(t.allocator, &locs, .{ .id = 2, .offset_container = 1, .x = 10, .y = 300, .w = 50, .h = 20 });
+    try proto.putA11yLoc(t.allocator, &locs, .{ .id = 99, .offset_container = 0, .x = 0, .y = 0, .w = 0, .h = 0 });
     try tree.applyLoc(.{ .view = 1, .locs = .{ .s = locs.items } });
     try t.expectEqual(@as(i32, 300), tree.get(2).?.y);
     try t.expectEqualStrings("Go", tree.get(2).?.name);
@@ -383,113 +379,97 @@ test "location deltas move geometry without touching structure" {
 }
 
 test "caret and selection resolve per node, clamped to its text" {
-    const gpa = t.allocator;
-    var tree = Tree.init(gpa);
+    var tree = Tree.init(t.allocator);
     defer tree.deinit();
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(gpa);
-    try encodeNodes(gpa, &buf, &.{
+    try show(&tree, .{ .focus = 2 }, &.{
         .{ .id = 1, .role = "document", .children = &.{ 2, 3 } },
         // A field: `value` is the content, `name` the label. The caret
         // must be reported against the content.
         .{ .id = 2, .role = "textbox", .name = "Search", .value = "hello", .state = proto.ax_editable },
         .{ .id = 3, .role = "text", .name = "static" },
     });
-    try tree.applyTree(.{ .view = 1, .root_id = 1, .node_id_to_clear = 0, .focus_id = 2, .nodes = .{ .s = buf.items } });
 
     try t.expectEqualStrings("hello", tree.get(2).?.text());
     try t.expectEqualStrings("static", tree.get(3).?.text());
 
     // Collapsed caret at offset 3 of node 2.
-    tree.applyCaret(.{ .view = 1, .anchor_id = 2, .anchor_offset = 3, .focus_id = 2, .focus_offset = 3 });
+    caret(&tree, .{ 2, 3 }, .{ 2, 3 });
     try t.expectEqual(@as(?i32, 3), tree.caretOffsetFor(2));
     try t.expectEqual(@as(?i32, null), tree.caretOffsetFor(3));
     try t.expectEqual(@as(?[2]i32, null), tree.selectionFor(2));
 
     // A real selection, dragged BACKWARD: reported ordered.
-    tree.applyCaret(.{ .view = 1, .anchor_id = 2, .anchor_offset = 4, .focus_id = 2, .focus_offset = 1 });
+    caret(&tree, .{ 2, 4 }, .{ 2, 1 });
     try t.expectEqual(@as(?[2]i32, .{ 1, 4 }), tree.selectionFor(2));
     try t.expectEqual(@as(?i32, 1), tree.caretOffsetFor(2));
 
     // An offset past the end of the text is clamped, never trusted.
-    tree.applyCaret(.{ .view = 1, .anchor_id = 2, .anchor_offset = 99, .focus_id = 2, .focus_offset = 99 });
+    caret(&tree, .{ 2, 99 }, .{ 2, 99 });
     try t.expectEqual(@as(?i32, 5), tree.caretOffsetFor(2));
 
     // A negative offset is not an index into anything.
-    tree.applyCaret(.{ .view = 1, .anchor_id = 2, .anchor_offset = -3, .focus_id = 2, .focus_offset = -3 });
+    caret(&tree, .{ 2, -3 }, .{ 2, -3 });
     try t.expectEqual(@as(?i32, 0), tree.caretOffsetFor(2));
 
     // A selection straddling two nodes is NOT claimed by either.
-    tree.applyCaret(.{ .view = 1, .anchor_id = 2, .anchor_offset = 1, .focus_id = 3, .focus_offset = 2 });
+    caret(&tree, .{ 2, 1 }, .{ 3, 2 });
     try t.expectEqual(@as(?[2]i32, null), tree.selectionFor(2));
     try t.expectEqual(@as(?[2]i32, null), tree.selectionFor(3));
     try t.expectEqual(@as(?i32, 2), tree.caretOffsetFor(3));
 
     // A caret naming a node that has not arrived degrades to null
     // rather than reporting an offset into nothing.
-    tree.applyCaret(.{ .view = 1, .anchor_id = 77, .anchor_offset = 0, .focus_id = 77, .focus_offset = 4 });
+    caret(&tree, .{ 77, 0 }, .{ 77, 4 });
     try t.expectEqual(@as(?i32, null), tree.caretOffsetFor(77));
 }
 
 test "a UTF-16 caret offset lands on the right character past an emoji" {
-    const gpa = t.allocator;
-    var tree = Tree.init(gpa);
+    var tree = Tree.init(t.allocator);
     defer tree.deinit();
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(gpa);
     // "a<PILE OF POO>b": 3 characters, but 4 UTF-16 code units — the
     // emoji is a surrogate PAIR. An engine offset of 3 is therefore
     // the 'b', i.e. character 2.
-    try encodeNodes(gpa, &buf, &.{
+    try show(&tree, .{ .focus = 2 }, &.{
         .{ .id = 1, .role = "document", .children = &.{2} },
         .{ .id = 2, .role = "text", .name = "a\u{1F4A9}b" },
     });
-    try tree.applyTree(.{ .view = 1, .root_id = 1, .node_id_to_clear = 0, .focus_id = 2, .nodes = .{ .s = buf.items } });
 
-    tree.applyCaret(.{ .view = 1, .anchor_id = 2, .anchor_offset = 3, .focus_id = 2, .focus_offset = 3 });
+    caret(&tree, .{ 2, 3 }, .{ 2, 3 });
     try t.expectEqual(@as(?i32, 2), tree.caretOffsetFor(2));
     // Offset 1 is still just after the 'a'; a naive byte or unit count
     // would disagree with one of these two.
-    tree.applyCaret(.{ .view = 1, .anchor_id = 2, .anchor_offset = 1, .focus_id = 2, .focus_offset = 1 });
+    caret(&tree, .{ 2, 1 }, .{ 2, 1 });
     try t.expectEqual(@as(?i32, 1), tree.caretOffsetFor(2));
     // Selecting across the emoji: units 1..4 are characters 1..3.
-    tree.applyCaret(.{ .view = 1, .anchor_id = 2, .anchor_offset = 1, .focus_id = 2, .focus_offset = 4 });
+    caret(&tree, .{ 2, 1 }, .{ 2, 4 });
     try t.expectEqual(@as(?[2]i32, .{ 1, 3 }), tree.selectionFor(2));
 }
 
 test "an empty editable still offers text; an empty static does not" {
-    const gpa = t.allocator;
-    var tree = Tree.init(gpa);
+    var tree = Tree.init(t.allocator);
     defer tree.deinit();
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(gpa);
-    try encodeNodes(gpa, &buf, &.{
+    try show(&tree, .{}, &.{
         .{ .id = 1, .role = "document", .children = &.{ 2, 3 } },
         .{ .id = 2, .role = "textbox", .state = proto.ax_editable },
         .{ .id = 3, .role = "generic" },
     });
-    try tree.applyTree(.{ .view = 1, .root_id = 1, .node_id_to_clear = 0, .focus_id = 0, .nodes = .{ .s = buf.items } });
     try t.expect(tree.get(2).?.hasText());
     try t.expect(!tree.get(3).?.hasText());
 }
 
 test "a truncated node payload leaves the store exactly as it was" {
-    const gpa = t.allocator;
-    var tree = Tree.init(gpa);
+    var tree = Tree.init(t.allocator);
     defer tree.deinit();
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(gpa);
-    try encodeNodes(gpa, &buf, &.{
+    try show(&tree, .{}, &.{
         .{ .id = 1, .role = "document", .children = &.{2} },
         .{ .id = 2, .role = "button", .name = "Go" },
     });
-    try tree.applyTree(.{ .view = 1, .root_id = 1, .node_id_to_clear = 0, .focus_id = 0, .nodes = .{ .s = buf.items } });
 
     // A frame that renames node 2 and adds node 3, cut short: the
     // rename decoded fine, the addition did not, and neither may land.
     var bad: std.ArrayList(u8) = .empty;
-    defer bad.deinit(gpa);
-    try encodeNodes(gpa, &bad, &.{
+    defer bad.deinit(t.allocator);
+    try encodeNodes(t.allocator, &bad, &.{
         .{ .id = 2, .role = "button", .name = "Changed" },
         .{ .id = 3, .role = "generic" },
     });
