@@ -342,24 +342,24 @@ fn rememberQueued(e: *Entry, p: Prompt, id: ?[]const u8) void {
 /// a screen app's uptake, or an API source's lookup of an unanswered POST.
 pub fn deliveryBoundOf(e: *const Entry) i64 {
     return switch (e.agent.kind()) {
-        .screen => DELIVERY_CONFIRM_MS,
+        .screen => state.confirm_ms,
         .opencode_api => opencode.DELIVERY_LOOKUP_MS,
     };
 }
 
 /// A screen app showed it took the prompt typed at `before`
 /// (`agent_mod.Uptake.tookBy`); `not_delivered`, with its state and screen,
-/// when nothing shows within `DELIVERY_CONFIRM_MS`. Never retyped: a late
+/// when nothing shows within `deliveryBoundOf`. Never retyped: a late
 /// uptake would submit it twice. An API source's evidence is its HTTP
 /// acceptance, or a lookup that finds the prompt's message id when that
 /// answer never came (`opencode.Api.submit`); else `act` failed.
 fn confirmDelivery(arena: std.mem.Allocator, e: *Entry, before: agent_mod.Uptake, queued: bool) !?Fail {
     if (e.agent.kind() != .screen) return null;
-    const until = clock.nowMs() + DELIVERY_CONFIRM_MS;
+    const until = clock.nowMs() + deliveryBoundOf(e);
     service(clock.nowMs());
     while (!before.tookBy(e.agent.uptake(), e.agent.state(), queued)) {
         if (gone(e) or clock.nowMs() >= until) return Fail{ .code = .not_delivered, .msg = try std.fmt.allocPrint(arena, "agent {s} did not take the prompt: no turn started, no user record{s} within {d} ms after it was typed (state {s}); it is NOT delivered and was not typed again (a late uptake would submit it twice): look at the agent (agent_list, or watch its session) before sending again; the screen shows:\n{s}", .{
-            e.id, if (queued) " and no queue preview" else "", DELIVERY_CONFIRM_MS, @tagName(e.agent.state()), try screenTail(arena, e),
+            e.id, if (queued) " and no queue preview" else "", deliveryBoundOf(e), @tagName(e.agent.state()), try screenTail(arena, e),
         }) };
         pump(until - clock.nowMs());
     }

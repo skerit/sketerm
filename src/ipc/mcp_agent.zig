@@ -461,6 +461,8 @@ const State = struct {
     min_free_mb: u32 = 0,
     /// Each host's last memory and load reading (`HostProbe`).
     hosts: std.ArrayList(*HostProbe) = .empty,
+    /// How long a screen app gets to show that it took a prompt.
+    confirm_ms: i64 = DELIVERY_CONFIRM_MS,
 };
 
 /// Agents one agent_wait or waiter watches at most.
@@ -883,8 +885,7 @@ test "agent_adapters and agent_list speak both lanes" {
     try rig.init();
     defer rig.deinit();
     const a = rig.arena.allocator();
-    const ad = try mcp.expectToolResultShape(a, "agent_adapters", try rig.call(.agent_adapters, "{}"));
-    const sc = ad.object.get("structuredContent").?.object;
+    const sc = try mcp.resultFacts(a, "agent_adapters", try rig.call(.agent_adapters, "{}"));
     try testing.expect(sc.get("count").?.integer >= 2);
     var saw_opencode = false;
     for (sc.get("adapters").?.array.items) |item| {
@@ -905,7 +906,7 @@ test "agent_adapters and agent_list speak both lanes" {
     try testing.expect(std.mem.endsWith(u8, tmpl, " AGENT"));
 }
 
-test "agent_templates shows the stored files that do not load in a problems block" {
+test "agent templates: files that do not load are a problems block, a prompt they cannot make is refused" {
     var rig: ToolRig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -920,6 +921,25 @@ test "agent_templates shows the stored files that do not load in a problems bloc
     try testing.expect(std.mem.startsWith(u8, listed, "1 template(s), and 1 stored file(s) that do not load (problems below)\ngood: variables task\n"));
     try testing.expect(std.mem.indexOf(u8, listed, "\n<problems>\n") != null);
     try testing.expect(std.mem.indexOf(u8, listed, "broken") != null);
+
+    // A prompt the templates cannot make is refused, saying what is wrong.
+    const refusals = [_]struct { []const u8, mcp.ErrCode, []const u8 }{
+        .{ "{\"template\":\"a b\"}", .invalid_args, "template names are" },
+        .{ "{\"template\":\"no-such\",\"vars\":{\"task\":\"x\"}}", .not_found, "no template 'no-such'" },
+        .{ "{\"template\":\"good\"}", .invalid_args, "'task'" },
+        .{ "{\"template\":\"good\",\"vars\":{\"task\":\"x\",\"bogus\":\"y\"}}", .invalid_args, "'bogus'" },
+        .{ "{\"vars\":{\"task\":\"x\"}}", .invalid_args, "pass 'template' with it" },
+    };
+    for (refusals) |case| {
+        errdefer std.debug.print("for {s}\n", .{case[0]});
+        var why: Fail = undefined;
+        const args = try std.json.parseFromSliceLeaky(std.json.Value, a, case[0], .{});
+        try testing.expectError(error.Refused, mcp_agent_act.promptFrom(a, args, "text", &why));
+        try testing.expectEqual(case[1], why.code);
+        try testing.expect(std.mem.indexOf(u8, why.msg, case[2]) != null);
+    }
+    for ([_][]const u8{ "{\"name\":\"a b\",\"text\":\"x\"}", "{\"name\":\"t\",\"text\":\"close } alone\"}" }) |args|
+        try expectError(a, "agent_template_save", try rig.call(.agent_template_save, args), "invalid_args");
 }
 
 test "selectors name agents by host and state; agent_close takes several, and exited:true the gone ones" {
@@ -927,18 +947,9 @@ test "selectors name agents by host and state; agent_close takes several, and ex
     try rig.init();
     defer rig.deinit();
     const a = rig.arena.allocator();
-    const set = try adapters();
     var ags: [3]*agent_mod.Agent = undefined;
-    for ([_][]const u8{ "claude-1", "claude-2", "claude-3" }, 0..) |id, i| {
-        const e = try newEntry(set.get("claude").?, id, id, "/bin/claude", "/");
-        const ag = try state.allocator.create(agent_mod.Agent);
-        ag.* = try agent_mod.Agent.initScreen(state.allocator, set.get("claude").?, .{});
-        e.agent = ag;
-        e.visible = .{ .borrowed = 4242 };
-        if (i == 1) e.host = try state.allocator.dupe(u8, "box.invalid");
-        try state.entries.append(state.allocator, e);
-        ags[i] = ag;
-    }
+    for (&ags, [_][]const u8{ "claude-1", "claude-2", "claude-3" }) |*ag, id| ag.* = (try rig.agent(id)).agent;
+    state.entries.items[1].host = try state.allocator.dupe(u8, "box.invalid");
     service(clock.nowMs());
     // Already read, so that no agent_list waits for an ssh to nowhere.
     const box = try mcp_agent_hosts.hostProbe("box.invalid");
@@ -961,8 +972,7 @@ test "selectors name agents by host and state; agent_close takes several, and ex
     // state and host filter through the same grammar.
     const plain_raw = try rig.call(.agent_list, "{}");
     const plain = try shaped(a, "agent_list", plain_raw);
-    try testing.expectEqual(@as(i64, 2), plain.get("count").?.integer);
-    try testing.expectEqual(@as(i64, 1), plain.get("exited_hidden").?.integer);
+    try mcp.expectFacts(plain, .{ .count = 2, .exited_hidden = 1 });
     try testing.expectEqual(@as(usize, 0), plain.get("gone").?.array.items.len);
     const with_gone = try shaped(a, "agent_list", try rig.call(.agent_list, "{\"include_exited\":true}"));
     try testing.expectEqual(@as(i64, 3), with_gone.get("count").?.integer);
@@ -993,8 +1003,7 @@ test "selectors name agents by host and state; agent_close takes several, and ex
     try testing.expectEqualStrings("claude-3", sr[0].object.get("agent").?.string);
     // A list: one closed, an unknown one fails alone.
     const listed = try shaped(a, "agent_close", try rig.call(.agent_close, "{\"agents\":[\"claude-1\",\"nope-9\"]}"));
-    try testing.expectEqual(@as(i64, 2), listed.get("count").?.integer);
-    try testing.expectEqual(@as(i64, 1), listed.get("failed").?.integer);
+    try mcp.expectFacts(listed, .{ .count = 2, .failed = 1 });
     try testing.expectEqualStrings("not_found", listed.get("results").?.array.items[1].object.get("error").?.object.get("code").?.string);
     try testing.expectEqual(@as(usize, 0), state.entries.items.len);
 }
@@ -1017,17 +1026,9 @@ test "every per-agent result shape is declared: a live agent on a scripted scree
     try rig.init();
     defer rig.deinit();
     const a = rig.arena.allocator();
-    // An entry whose terminal is a borrowed id nobody holds: the adapter
-    // reads nothing, and every read-side tool still answers in shape.
-    const set = try adapters();
-    const e = try newEntry(set.get("claude").?, "claude-1", "agent-claude-1", "/bin/claude", "/");
-    const ag = try state.allocator.create(agent_mod.Agent);
-    ag.* = try agent_mod.Agent.initScreen(state.allocator, set.get("claude").?, .{});
-    e.agent = ag;
-    e.visible = .{ .borrowed = 4242 };
+    const e = try rig.agent("claude-1");
     e.conversation = try state.allocator.dupe(u8, "0b5d4c1e-8f7a-4d2b-9c3e-1a2b3c4d5e6f");
-    try state.entries.append(state.allocator, e);
-    const eng = &ag.source.screen;
+    const eng = &e.agent.source.screen;
     _ = try eng.queue.push(clock.nowMs(), .needs_input, null, "permission: Bash", "1. Yes\n2. No");
 
     // Listing services the agent first: its terminal id names nothing, so
@@ -1038,8 +1039,7 @@ test "every per-agent result shape is declared: a live agent on a scripted scree
     // The conversation a restarted orchestrator resumes it by.
     try testing.expectEqualStrings(e.conversation.?, item.get("conversation").?.string);
 
-    const read = try mcp.expectToolResultShape(a, "agent_read", try rig.call(.agent_read, "{\"agent\":\"claude-1\"}"));
-    const rsc = read.object.get("structuredContent").?.object;
+    const rsc = try mcp.resultFacts(a, "agent_read", try rig.call(.agent_read, "{\"agent\":\"claude-1\"}"));
     try testing.expectEqualStrings(e.conversation.?, rsc.get("conversation").?.string);
     // The pending event rode along; the terminal is gone, so the state says so.
     try testing.expectEqual(@as(usize, 2), rsc.get("events").?.array.items.len);
@@ -1087,6 +1087,42 @@ test "every per-agent result shape is declared: a live agent on a scripted scree
     try testing.expectEqual(@as(usize, 0), state.entries.items.len);
 }
 
+/// Until agent_list says that the (only) agent works.
+fn waitWorking(rig: *ToolRig, a: std.mem.Allocator) !void {
+    const until = clock.nowMs() + 5_000;
+    while (clock.nowMs() < until) : (_ = c.usleep(20_000)) {
+        const l = try shaped(a, "agent_list", try rig.call(.agent_list, "{}"));
+        if (std.mem.eql(u8, l.get("agents").?.array.items[0].object.get("state").?.string, "working")) return;
+    } else return error.NeverWorked;
+}
+
+/// Send `texts` to an agent that works: each goes into its queue.
+fn sendQueued(rig: *ToolRig, a: std.mem.Allocator, texts: []const []const u8) !void {
+    for (texts) |text| {
+        const h = try shaped(a, "agent_send", try rig.call(.agent_send, try std.fmt.allocPrint(a, "{{\"text\":\"{s}\",\"timeout_ms\":50}}", .{text})));
+        try testing.expect(h.get("queued").?.bool);
+    }
+}
+
+/// `result` says that exactly `texts` were typed again after an interrupt.
+fn expectRequeued(result: std.json.ObjectMap, texts: []const []const u8) !void {
+    try testing.expectEqual(@as(i64, @intCast(texts.len)), result.get("queued_dropped").?.integer);
+    const again = result.get("requeued").?.array.items;
+    try testing.expectEqual(texts.len, again.len);
+    for (texts, again) |want, got| try testing.expectEqualStrings(want, got.object.get("text").?.string);
+}
+
+/// The transcript has `texts`, in this order.
+fn expectOrder(rig: *ToolRig, a: std.mem.Allocator, texts: []const []const u8) !void {
+    const all = try shaped(a, "agent_read", try rig.call(.agent_read, "{\"detail\":\"all\",\"since\":0}"));
+    var next: usize = 0;
+    for (all.get("records").?.array.items) |r| {
+        if (next < texts.len and std.mem.eql(u8, r.object.get("text").?.string, texts[next])) next += 1;
+    }
+    errdefer std.debug.print("not in its place: {s}\n", .{texts[@min(next, texts.len - 1)]});
+    try testing.expectEqual(texts.len, next);
+}
+
 /// Until the agent has given the answer `last` and is idle; its events are
 /// then handed out, as an agent_wait of any length would have done.
 fn waitAnswered(rig: *ToolRig, a: std.mem.Allocator, last: []const u8) !void {
@@ -1107,6 +1143,7 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     var rig: ToolRig = undefined;
     try rig.init();
     defer rig.deinit();
+    state.hosts.items[0].stats = null; // this test reads the machine
     const a = rig.arena.allocator();
 
     var app: FakeApp = undefined;
@@ -1132,8 +1169,7 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     try testing.expectEqualStrings("adapter", attached.get("attach").?.string);
 
     const sent = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"hello\",\"timeout_ms\":10000}"));
-    try testing.expectEqualStrings("done", sent.get("outcome").?.string);
-    try testing.expectEqualStrings("echo: hello", sent.get("message").?.string);
+    try mcp.expectFacts(sent, .{ .outcome = "done", .message = "echo: hello" });
     // The done carries its job's selection: the answer, never the prompt.
     const sent_recs = sent.get("records").?.array.items;
     try testing.expectEqual(@as(usize, 1), sent_recs.len);
@@ -1163,8 +1199,7 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     try expectError(a, "agent_read", try rig.call(.agent_read, "{\"detail\":\"everything\"}"), "invalid_args");
 
     const asked = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"please ask permission\",\"timeout_ms\":10000}"));
-    try testing.expectEqualStrings("needs_input", asked.get("outcome").?.string);
-    try testing.expectEqualStrings("permission", asked.get("interaction").?.object.get("kind").?.string);
+    try mcp.expectFacts(asked, .{ .outcome = "needs_input", .interaction = .{ .kind = "permission" } });
     // Text mode: the pending prompt and its options reach agent_wait all
     // and agent_list detail, which also says how long ago in words.
     const asked_id = attached.get("agent").?.string;
@@ -1190,26 +1225,20 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     // A free-text answer: No, then the text as the next prompt. The wait is
     // for the text's turn; the refused job's done rides along.
     const texted = try shaped(a, "agent_answer", try rig.call(.agent_answer, "{\"text\":\"do it differently\",\"timeout_ms\":10000}"));
-    try testing.expectEqualStrings("No", texted.get("answered").?.string);
-    try testing.expect(texted.get("free_text").?.bool);
-    try testing.expectEqualStrings("done", texted.get("outcome").?.string);
-    try testing.expectEqualStrings("echo: do it differently", texted.get("message").?.string);
+    try mcp.expectFacts(texted, .{ .answered = "No", .free_text = true, .outcome = "done", .message = "echo: do it differently" });
     try expectError(a, "agent_answer", try rig.call(.agent_answer, "{\"text\":\"nothing asked\"}"), "conflict");
 
     const asked2 = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"please ask permission again\",\"timeout_ms\":10000}"));
     try testing.expectEqualStrings("needs_input", asked2.get("outcome").?.string);
 
     const answered = try shaped(a, "agent_answer", try rig.call(.agent_answer, "{\"choice\":\"no\",\"timeout_ms\":10000}"));
-    try testing.expectEqualStrings("No", answered.get("answered").?.string);
-    try testing.expectEqualStrings("done", answered.get("outcome").?.string);
-    try testing.expectEqualStrings("permission answered No", answered.get("message").?.string);
+    try mcp.expectFacts(answered, .{ .answered = "No", .outcome = "done", .message = "permission answered No" });
 
     // The activity glance: state, last activity, the tool calls by name
     // and time; small, and it hands nothing out.
     const glance_raw = try rig.call(.agent_read, "{\"detail\":\"activity\"}");
     const glance = try shaped(a, "agent_read", glance_raw);
-    try testing.expectEqualStrings("activity", glance.get("detail").?.string);
-    try testing.expectEqualStrings("idle", glance.get("state").?.string);
+    try mcp.expectFacts(glance, .{ .detail = "activity", .state = "idle" });
     try testing.expectEqual(@as(usize, 0), glance.get("records").?.array.items.len);
     const gtools = glance.get("tools").?.array.items;
     try testing.expect(gtools.len >= 1);
@@ -1226,10 +1255,8 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     // change (it does so 400 ms after `s`), so the next call finds it idle.
     const before_set = (try shaped(a, "agent_read", try rig.call(.agent_read, "{}"))).get("next_since").?.integer;
     const set = try shaped(a, "agent_set", try rig.call(.agent_set, "{\"model\":\"haiku\",\"timeout_ms\":10000}"));
-    try testing.expectEqualStrings("haiku", set.get("model").?.string);
-    try testing.expectEqualStrings("Set model to Haiku 4.5 for this session only", set.get("confirmation").?.string);
-    try testing.expect(!set.get("relaunched").?.bool);
-    try testing.expectEqualStrings("idle", set.get("state").?.string);
+    try mcp.expectFacts(set, .{ .model = "haiku", .confirmation = "Set model to Haiku 4.5 for this session only" });
+    try mcp.expectFacts(set, .{ .relaunched = false, .state = "idle" });
     // The adapter's own picker raised nothing for the assistant.
     for (set.get("events").?.array.items) |ev| try testing.expect(!std.mem.eql(u8, ev.object.get("kind").?.string, "needs_input"));
     const after_set = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"right after\",\"timeout_ms\":10000}"));
@@ -1251,21 +1278,14 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
 
     // A prompt sent while the agent works goes into the app's queue; the
     // wait is for its turn, and the turn it waited behind is not lost.
-    const slow = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"a slow one\",\"timeout_ms\":300}"));
-    // The recipe outlasts the 300 ms: the call may return before it saw the turn start.
+    const slow = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"a slow one\",\"timeout_ms\":50}"));
+    // The recipe outlasts the 50 ms: the call may return before it saw the turn start.
     const slow_outcome = slow.get("outcome").?.string;
     try testing.expect(std.mem.eql(u8, slow_outcome, "still_working") or std.mem.eql(u8, slow_outcome, "sent"));
     try testing.expect(!slow.get("queued").?.bool);
-    var polls: usize = 0;
-    while (polls < 50) : (polls += 1) {
-        const l = try shaped(a, "agent_list", try rig.call(.agent_list, "{}"));
-        if (std.mem.eql(u8, l.get("agents").?.array.items[0].object.get("state").?.string, "working")) break;
-        _ = c.usleep(50_000);
-    }
+    try waitWorking(&rig, a);
     const queued = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"queued one\",\"timeout_ms\":10000}"));
-    try testing.expect(queued.get("queued").?.bool);
-    try testing.expectEqualStrings("done", queued.get("outcome").?.string);
-    try testing.expectEqualStrings("echo: queued one", queued.get("message").?.string);
+    try mcp.expectFacts(queued, .{ .queued = true, .outcome = "done", .message = "echo: queued one" });
     const q_recs = queued.get("records").?.array.items;
     try testing.expectEqual(@as(usize, 2), q_recs.len);
     try testing.expectEqualStrings("started the slow one", q_recs[0].object.get("text").?.string);
@@ -1276,10 +1296,9 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     try expectError(a, "agent_set", try rig.call(.agent_set, "{\"effort\":\"turbo\"}"), "invalid_args");
     const stopped = try shaped(a, "agent_interrupt", try rig.call(.agent_interrupt, "{}"));
     try testing.expect(stopped.get("interrupted").?.bool);
-    _ = try shaped(a, "agent_wait", try rig.call(.agent_wait, "{\"timeout_ms\":300}"));
+    _ = try shaped(a, "agent_wait", try rig.call(.agent_wait, "{\"timeout_ms\":50}"));
     const listed = try shaped(a, "agent_list", try rig.call(.agent_list, "{\"detail\":true}"));
-    try testing.expectEqual(@as(i64, 1), listed.get("count").?.integer);
-    try testing.expect(listed.get("detail").?.bool);
+    try mcp.expectFacts(listed, .{ .count = 1, .detail = true });
     const item = listed.get("agents").?.array.items[0].object;
     try testing.expectEqualStrings("fake-claude", item.get("sessions").?.array.items[0].string);
     try testing.expect(item.get("started_ms").?.integer > 0);
@@ -1290,8 +1309,7 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     const compact = try shaped(a, "agent_list", try rig.call(.agent_list, "{}"));
     try testing.expect(!compact.get("detail").?.bool);
     const citem = compact.get("agents").?.array.items[0].object;
-    try testing.expectEqualStrings("local", citem.get("host").?.string);
-    try testing.expectEqual(@as(i64, 0), citem.get("queued").?.integer);
+    try mcp.expectFacts(citem, .{ .host = "local", .queued = 0 });
     try testing.expect(citem.get("idle_s").?.integer >= 0);
     try testing.expectEqual(@as(u8, 0x3a), citem.get("active_at").?.string[2]);
     try testing.expect(citem.get("sessions") == null and citem.get("recordings") == null and citem.get("pending") == null);
@@ -1308,67 +1326,25 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
 
     // An interrupt throws the app's queue away: the urgent prompt goes in
     // first, then the prompts THIS server had queued, in their order.
-    const glacial = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"a glacial one\",\"timeout_ms\":300}"));
+    const glacial = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"a glacial one\",\"timeout_ms\":50}"));
     try testing.expect(!glacial.get("queued").?.bool);
-    var glacial_polls: usize = 0;
-    while (glacial_polls < 50) : (glacial_polls += 1) {
-        const l = try shaped(a, "agent_list", try rig.call(.agent_list, "{}"));
-        if (std.mem.eql(u8, l.get("agents").?.array.items[0].object.get("state").?.string, "working")) break;
-        _ = c.usleep(50_000);
-    }
-    for ([_][]const u8{ "held one", "held two" }) |t| {
-        const h = try shaped(a, "agent_send", try rig.call(.agent_send, try std.fmt.allocPrint(a, "{{\"text\":\"{s}\",\"timeout_ms\":300}}", .{t})));
-        try testing.expect(h.get("queued").?.bool);
-    }
+    try waitWorking(&rig, a);
+    try sendQueued(&rig, a, &.{ "held one", "held two" });
     const urgent = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"urgent\",\"interrupt\":true,\"timeout_ms\":10000}"));
     try testing.expect(urgent.get("interrupted").?.bool);
-    try testing.expectEqual(@as(i64, 2), urgent.get("queued_dropped").?.integer);
-    const rq = urgent.get("requeued").?.array.items;
-    try testing.expectEqual(@as(usize, 2), rq.len);
-    try testing.expectEqualStrings("held one", rq[0].object.get("text").?.string);
-    try testing.expectEqualStrings("held two", rq[1].object.get("text").?.string);
+    try expectRequeued(urgent, &.{ "held one", "held two" });
     try testing.expect(urgent.get("requeue_failed") == null);
     // All three answered, the urgent one first.
     try waitAnswered(&rig, a, "echo: held two");
-    const after_rq = try shaped(a, "agent_read", try rig.call(.agent_read, "{\"detail\":\"all\",\"since\":0}"));
-    var order: [3]?usize = .{ null, null, null };
-    for (after_rq.get("records").?.array.items, 0..) |r, i| {
-        const txt = r.object.get("text").?.string;
-        for ([_][]const u8{ "echo: urgent", "echo: held one", "echo: held two" }, 0..) |want, k| {
-            if (std.mem.eql(u8, txt, want)) order[k] = i;
-        }
-    }
-    try testing.expect(order[0] != null and order[1] != null and order[2] != null);
-    try testing.expect(order[0].? < order[1].? and order[1].? < order[2].?);
+    try expectOrder(&rig, a, &.{ "echo: urgent", "echo: held one", "echo: held two" });
 
     // A plain agent_interrupt types this server's dropped prompts again too.
-    _ = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"another glacial one\",\"timeout_ms\":300}"));
-    glacial_polls = 0;
-    while (glacial_polls < 50) : (glacial_polls += 1) {
-        const l = try shaped(a, "agent_list", try rig.call(.agent_list, "{}"));
-        if (std.mem.eql(u8, l.get("agents").?.array.items[0].object.get("state").?.string, "working")) break;
-        _ = c.usleep(50_000);
-    }
-    for ([_][]const u8{ "held three", "held four" }) |t| {
-        const h = try shaped(a, "agent_send", try rig.call(.agent_send, try std.fmt.allocPrint(a, "{{\"text\":\"{s}\",\"timeout_ms\":300}}", .{t})));
-        try testing.expect(h.get("queued").?.bool);
-    }
-    const halted = try shaped(a, "agent_interrupt", try rig.call(.agent_interrupt, "{}"));
-    try testing.expectEqual(@as(i64, 2), halted.get("queued_dropped").?.integer);
-    const hrq = halted.get("requeued").?.array.items;
-    try testing.expectEqual(@as(usize, 2), hrq.len);
-    try testing.expectEqualStrings("held three", hrq[0].object.get("text").?.string);
-    try testing.expectEqualStrings("held four", hrq[1].object.get("text").?.string);
+    _ = try shaped(a, "agent_send", try rig.call(.agent_send, "{\"text\":\"another glacial one\",\"timeout_ms\":50}"));
+    try waitWorking(&rig, a);
+    try sendQueued(&rig, a, &.{ "held three", "held four" });
+    try expectRequeued(try shaped(a, "agent_interrupt", try rig.call(.agent_interrupt, "{}")), &.{ "held three", "held four" });
     try waitAnswered(&rig, a, "echo: held four");
-    const after_halt = try shaped(a, "agent_read", try rig.call(.agent_read, "{\"detail\":\"all\",\"since\":0}"));
-    var halt_order: [2]?usize = .{ null, null };
-    for (after_halt.get("records").?.array.items, 0..) |r, i| {
-        const txt = r.object.get("text").?.string;
-        for ([_][]const u8{ "echo: held three", "echo: held four" }, 0..) |want, k| {
-            if (std.mem.eql(u8, txt, want)) halt_order[k] = i;
-        }
-    }
-    try testing.expect(halt_order[0] != null and halt_order[1] != null and halt_order[0].? < halt_order[1].?);
+    try expectOrder(&rig, a, &.{ "echo: held three", "echo: held four" });
 
     // One text to several (an unknown one fails alone), then a wait for all.
     const id = try a.dupe(u8, attached.get("agent").?.string);
@@ -1385,11 +1361,9 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     try testing.expect(std.mem.indexOf(u8, all_text, try std.fmt.allocPrint(a, "<events agent=\"{s}\">\n", .{id})) != null);
     try testing.expect(std.mem.indexOf(u8, all_text, " done") != null);
     const all_done = try shaped(a, "agent_wait", try rig.call(.agent_wait, try std.fmt.allocPrint(a, "{{\"agents\":[\"{s}\"],\"all\":true,\"timeout_ms\":10000}}", .{id})));
-    try testing.expectEqualStrings("all_settled", all_done.get("outcome").?.string);
-    try testing.expect(!all_done.get("timed_out").?.bool);
+    try mcp.expectFacts(all_done, .{ .outcome = "all_settled", .timed_out = false });
     const ar = all_done.get("results").?.array.items[0].object;
-    try testing.expectEqualStrings("done", ar.get("outcome").?.string);
-    try testing.expectEqualStrings("echo: fanned", ar.get("text").?.string);
+    try mcp.expectFacts(ar, .{ .outcome = "done", .text = "echo: fanned" });
     try testing.expect(std.mem.indexOf(u8, all_done.get("watch_command").?.string, " --all ") != null);
     // It marked no record: final returns the answer.
     const fin2 = try shaped(a, "agent_read", try rig.call(.agent_read, "{\"final\":true}"));
@@ -1401,8 +1375,7 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     const e = state.entries.items[0];
     const dv = try combine(a, null, null, true, true);
     const opened = try shaped(a, "agent_open", try openResult(a, e, true, false, &.{"a note"}, dv, .{ .filter = .{ .match = "x" } }, &.{ .version = "9.9 (x)" }));
-    try testing.expect(!opened.get("prompt_sent").?.bool);
-    try testing.expectEqualStrings("9.9 (x)", opened.get("binary_version").?.string);
+    try mcp.expectFacts(opened, .{ .prompt_sent = false, .binary_version = "9.9 (x)" });
     try testing.expectEqual(@as(usize, 0), opened.get("path_prepend").?.array.items.len);
     // A remote launch's login and ControlMaster facts match the schema too.
     var m: @import("../mux/sshmaster.zig").Report = .{ .kind = .sketerm, .reused = true, .age_s = 42 };
@@ -1414,10 +1387,15 @@ test "every agent tool answers in its declared shape: a scripted Claude Code on 
     const remote_out = openResult(a, e, true, false, &.{}, dv, .{}, &.{ .login = true, .shell = "/bin/bash", .master = m });
     e.host = was_host;
     const remote = try shaped(a, "agent_open", try remote_out);
-    try testing.expect(remote.get("login_shell").?.bool);
-    try testing.expectEqual(@as(i64, 42), remote.get("ssh_master_age_s").?.integer);
-    try testing.expectEqualStrings("sketerm", remote.get("ssh_master").?.string);
+    try mcp.expectFacts(remote, .{ .login_shell = true, .ssh_master_age_s = 42, .ssh_master = "sketerm" });
     try testing.expect(std.mem.indexOf(u8, opened.get("watch_command").?.string, "--match x") != null);
+
+    // An app that takes nothing any more: the failed send is that agent's
+    // own result, the call itself succeeds.
+    app.deaf.store(true, .release);
+    state.confirm_ms = 100;
+    const lost = try shaped(a, "agent_send", try rig.call(.agent_send, try std.fmt.allocPrint(a, "{{\"agents\":[\"{s}\"],\"text\":\"still there\"}}", .{id})));
+    try mcp.expectFacts(lost.get("results").?.array.items[0].object, .{ .outcome = "failed", .@"error" = .{ .code = "not_delivered" } });
 
     const closed = try shaped(a, "agent_close", try rig.call(.agent_close, "{}"));
     // An attached terminal belongs to term_open: nothing was killed.

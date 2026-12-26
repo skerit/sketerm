@@ -532,35 +532,13 @@ test "the waiter socket: subscribe, wake once, and end when the agent closes" {
     var rig: ToolRig = undefined;
     try rig.init();
     defer rig.deinit();
-    const set = try adapters();
-    const e = try newEntry(set.get("claude").?, "claude-1", "agent-claude-1", "/bin/claude", "/");
-    const ag = try state.allocator.create(agent_mod.Agent);
-    ag.* = try agent_mod.Agent.initScreen(state.allocator, set.get("claude").?, .{});
-    e.agent = ag;
-    e.visible = .{ .borrowed = 4242 };
-    try state.entries.append(state.allocator, e);
-
-    const connectSub = struct {
-        fn f(line: []const u8) !c_int {
-            const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM, 0);
-            var addr: c.struct_sockaddr_un = undefined;
-            try @import("../mux/sockpath.zig").fillSockaddrUn(&addr, state.waiter.path.?);
-            if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) != 0) return error.ConnectFailed;
-            _ = c.write(fd, line.ptr, line.len);
-            return fd;
-        }
-    }.f;
-    const readLine = struct {
-        fn f(fd: c_int, buf: []u8) ![]const u8 {
-            return readLineFor(fd, buf, 3000);
-        }
-    }.f;
+    const e = try rig.agent("claude-1");
 
     // Unknown agent: an end line at once.
-    const bad = try connectSub("{\"agent\":\"nope-1\"}\n");
+    const bad = try subscribe("{\"agent\":\"nope-1\"}\n");
     defer _ = c.close(bad);
     var buf: [4096]u8 = undefined;
-    try testing.expect(std.mem.indexOf(u8, try readLine(bad, &buf), "\"type\":\"end\"") != null);
+    try testing.expect(std.mem.indexOf(u8, try readLineFor(bad, &buf, 3000), "\"type\":\"end\"") != null);
 
     // The terminal id names nothing, so the first service reports the
     // connection lost; the assistant takes that, and a subscriber without
@@ -571,11 +549,11 @@ test "the waiter socket: subscribe, wake once, and end when the agent closes" {
     try testing.expect((try e.cursor.take(e.agent.queue(), .{}, clock.nowMs(), arena_state.allocator())) != null);
 
     // A one-shot subscriber wakes on done, then is let go.
-    const one = try connectSub("{\"agent\":\"claude-1\"}\n");
+    const one = try subscribe("{\"agent\":\"claude-1\"}\n");
     defer _ = c.close(one);
     service(clock.nowMs());
-    _ = try ag.source.screen.queue.push(clock.nowMs(), .done, null, "all done", "");
-    const woke = try readLine(one, &buf);
+    _ = try e.agent.source.screen.queue.push(clock.nowMs(), .done, null, "all done", "");
+    const woke = try readLineFor(one, &buf, 3000);
     try testing.expect(std.mem.indexOf(u8, woke, "\"kind\":\"done\"") != null);
     try testing.expect(std.mem.indexOf(u8, woke, "connection_lost") == null);
     try testing.expect(std.mem.indexOf(u8, woke, "all done") != null);
@@ -591,16 +569,16 @@ test "the waiter socket: subscribe, wake once, and end when the agent closes" {
     // other keeps waiting.
     const tmpl = (try waiterTemplate(arena_state.allocator())).?;
     try testing.expect(std.mem.indexOf(u8, tmpl, "--since") == null);
-    const again = try connectSub("{\"agent\":\"claude-1\"}\n");
+    const again = try subscribe("{\"agent\":\"claude-1\"}\n");
     defer _ = c.close(again);
-    const twin = try connectSub("{\"agent\":\"claude-1\"}\n");
+    const twin = try subscribe("{\"agent\":\"claude-1\"}\n");
     defer _ = c.close(twin);
-    try testing.expectError(error.Timeout, readLineFor(again, &buf, 400));
-    _ = try ag.source.screen.queue.push(clock.nowMs(), .done, null, "second turn", "");
+    try testing.expectError(error.Timeout, readLineFor(again, &buf, NOTHING_MS));
+    _ = try e.agent.source.screen.queue.push(clock.nowMs(), .done, null, "second turn", "");
     service(clock.nowMs());
     var woken: usize = 0;
     for ([_]c_int{ again, twin }) |fd| {
-        if (readLineFor(fd, &buf, 300)) |line| {
+        if (readLineFor(fd, &buf, NOTHING_MS)) |line| {
             woken += 1;
             try testing.expect(std.mem.indexOf(u8, line, "second turn") != null);
             try testing.expect(std.mem.indexOf(u8, line, "all done") == null);
@@ -611,16 +589,16 @@ test "the waiter socket: subscribe, wake once, and end when the agent closes" {
     // A tool call on the agent holds its waiters: the call's own result
     // gets what happens meanwhile, never both.
     hold(e);
-    _ = try ag.source.screen.queue.push(clock.nowMs(), .needs_input, null, "permission: rm", "");
+    _ = try e.agent.source.screen.queue.push(clock.nowMs(), .needs_input, null, "permission: rm", "");
     service(clock.nowMs());
     try testing.expect((try e.cursor.take(e.agent.queue(), .{}, clock.nowMs(), arena_state.allocator())) != null);
     state.held_len = 0;
 
     // A follower from seq 0 re-reads everything, delivered or not, then
     // gets the end on close.
-    const follow = try connectSub("{\"agent\":\"agent-claude-1\",\"follow\":true,\"since\":0}\n");
+    const follow = try subscribe("{\"agent\":\"agent-claude-1\",\"follow\":true,\"since\":0}\n");
     defer _ = c.close(follow);
-    const all = try readLine(follow, &buf);
+    const all = try readLineFor(follow, &buf, 3000);
     try testing.expect(std.mem.indexOf(u8, all, "connection_lost") != null);
     try testing.expect(std.mem.indexOf(u8, all, "all done") != null);
     try testing.expect(std.mem.indexOf(u8, all, "second turn") != null);
@@ -645,16 +623,10 @@ test "an event announcing a record carries its id and a one-line preview, never 
     try rig.init();
     defer rig.deinit();
     const a = rig.arena.allocator();
-    const set = try adapters();
-    const e = try newEntry(set.get("claude").?, "claude-1", "agent-claude-1", "/bin/claude", "/");
-    const ag = try state.allocator.create(agent_mod.Agent);
-    ag.* = try agent_mod.Agent.initScreen(state.allocator, set.get("claude").?, .{});
-    e.agent = ag;
-    e.visible = .{ .borrowed = 4242 };
-    try state.entries.append(state.allocator, e);
+    const e = try rig.agent("claude-1");
     const long = "first line of a long report\n" ++ &@as([3000:0]u8, @splat('x'));
-    _ = try ag.source.screen.queue.pushDone(clock.nowMs(), 0, 0, long, 42, null);
-    _ = try ag.source.screen.queue.push(clock.nowMs(), .needs_input, null, "permission: rm", "1. Yes");
+    _ = try e.agent.source.screen.queue.pushDone(clock.nowMs(), 0, 0, long, 42, null);
+    _ = try e.agent.source.screen.queue.push(clock.nowMs(), .needs_input, null, "permission: rm", "1. Yes");
     const read = try mcp.expectToolResultShape(a, "agent_read", try rig.call(.agent_read, "{}"));
     const sc = read.object.get("structuredContent").?.object;
     var saw_done = false;
@@ -676,16 +648,10 @@ test "the plain waiter prints the push text: a done's answer in full, then hande
     try rig.init();
     defer rig.deinit();
     const a = rig.arena.allocator();
-    const set = try adapters();
-    const e = try newEntry(set.get("claude").?, "claude-1", "agent-claude-1", "/bin/claude", "/");
-    const ag = try state.allocator.create(agent_mod.Agent);
-    ag.* = try agent_mod.Agent.initScreen(state.allocator, set.get("claude").?, .{});
-    e.agent = ag;
-    e.visible = .{ .borrowed = 4242 };
-    try state.entries.append(state.allocator, e);
+    const e = try rig.agent("claude-1");
     service(clock.nowMs());
     _ = try e.cursor.take(e.agent.queue(), .{}, clock.nowMs(), a);
-    const eng = &ag.source.screen;
+    const eng = &e.agent.source.screen;
     const answer = "Both fixes are in and the suite is green; the flaky socket test was a real ordering bug.";
     try eng.records.append(state.allocator, .{ .id = 7, .kind = .assistant, .text = try state.allocator.dupe(u8, answer), .job = 0 });
     // The compact list's preview is a glance: it hands nothing out.
@@ -693,15 +659,10 @@ test "the plain waiter prints the push text: a done's answer in full, then hande
     try testing.expectEqualStrings(answer, listed.get("agents").?.array.items[0].object.get("preview").?.string);
     try testing.expect(!e.handed.has(eng.records.items[0]));
 
-    const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM, 0);
+    const fd = try subscribe("{\"agent\":\"claude-1\",\"content\":true}\n");
     defer _ = c.close(fd);
-    var addr: c.struct_sockaddr_un = undefined;
-    try @import("../mux/sockpath.zig").fillSockaddrUn(&addr, state.waiter.path.?);
-    try testing.expect(c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) == 0);
-    const line = "{\"agent\":\"claude-1\",\"content\":true}\n";
-    _ = c.write(fd, line, line.len);
     var buf: [8192]u8 = undefined;
-    try testing.expectError(error.Timeout, readLineFor(fd, &buf, 200));
+    try testing.expectError(error.Timeout, readLineFor(fd, &buf, NOTHING_MS));
     _ = try eng.queue.pushDone(clock.nowMs(), 0, 0, answer, 7, null);
     const woke = try readLineFor(fd, &buf, 3000);
     const m = try std.json.parseFromSliceLeaky(agentwait.Message, a, std.mem.trimEnd(u8, woke, "\n"), .{ .ignore_unknown_fields = true });
@@ -720,23 +681,17 @@ test "the background cap's done is quiet: only background:true gets it, and its 
     try rig.init();
     defer rig.deinit();
     const a = rig.arena.allocator();
-    const set = try adapters();
-    const e = try newEntry(set.get("claude").?, "claude-1", "agent-claude-1", "/bin/claude", "/");
-    const ag = try state.allocator.create(agent_mod.Agent);
-    ag.* = try agent_mod.Agent.initScreen(state.allocator, set.get("claude").?, .{});
-    e.agent = ag;
-    e.visible = .{ .borrowed = 4242 };
-    try state.entries.append(state.allocator, e);
+    const e = try rig.agent("claude-1");
     // The terminal names nothing: take the connection_lost first.
     service(clock.nowMs());
     _ = try e.cursor.take(e.agent.queue(), .{}, clock.nowMs(), a);
-    _ = try ag.source.screen.queue.pushDone(clock.nowMs(), 0, 0, "the build runs in the background", null, 2);
+    _ = try e.agent.source.screen.queue.pushDone(clock.nowMs(), 0, 0, "the build runs in the background", null, 2);
     const plain = try shaped(a, "agent_wait", try rig.call(.agent_wait, "{\"timeout_ms\":0}"));
     try testing.expectEqualStrings("still_working", plain.get("outcome").?.string);
     try testing.expectEqual(@as(usize, 0), plain.get("events").?.array.items.len);
     // The results' cursor examined that one without wanting it (as for a
     // retrying error); the next quiet done reaches a call that opts in.
-    _ = try ag.source.screen.queue.pushDone(clock.nowMs(), 0, 0, "the build runs in the background", null, 2);
+    _ = try e.agent.source.screen.queue.pushDone(clock.nowMs(), 0, 0, "the build runs in the background", null, 2);
     const opted = try shaped(a, "agent_wait", try rig.call(.agent_wait, "{\"background\":true,\"timeout_ms\":0}"));
     try testing.expectEqualStrings("done", opted.get("outcome").?.string);
     try testing.expectEqual(@as(i64, 2), opted.get("events").?.array.items[0].object.get("background_tasks").?.integer);
@@ -748,30 +703,15 @@ test "the waiter --any: the first wake-up of several agents names its agent; a c
     var rig: ToolRig = undefined;
     try rig.init();
     defer rig.deinit();
-    const set = try adapters();
-    var ags: [2]*agent_mod.Agent = undefined;
-    for ([_][]const u8{ "claude-1", "claude-2" }, 0..) |id, i| {
-        const e = try newEntry(set.get("claude").?, id, id, "/bin/claude", "/");
-        const ag = try state.allocator.create(agent_mod.Agent);
-        ag.* = try agent_mod.Agent.initScreen(state.allocator, set.get("claude").?, .{});
-        e.agent = ag;
-        e.visible = .{ .borrowed = 4242 };
-        try state.entries.append(state.allocator, e);
-        ags[i] = ag;
-    }
+    const ags = [_]*agent_mod.Agent{ (try rig.agent("claude-1")).agent, (try rig.agent("claude-2")).agent };
     // The terminals name nothing: take the connection_lost both report.
     service(clock.nowMs());
     for (state.entries.items) |e| _ = try e.cursor.take(e.agent.queue(), .{}, clock.nowMs(), rig.arena.allocator());
 
-    const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM, 0);
+    const fd = try subscribe("{\"agent\":\"claude-1\",\"agents\":[\"claude-1\",\"claude-2\"],\"follow\":true}\n");
     defer _ = c.close(fd);
-    var addr: c.struct_sockaddr_un = undefined;
-    try @import("../mux/sockpath.zig").fillSockaddrUn(&addr, state.waiter.path.?);
-    try testing.expect(c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) == 0);
-    const line = "{\"agent\":\"claude-1\",\"agents\":[\"claude-1\",\"claude-2\"],\"follow\":true}\n";
-    _ = c.write(fd, line, line.len);
     var buf: [4096]u8 = undefined;
-    try testing.expectError(error.Timeout, readLineFor(fd, &buf, 300));
+    try testing.expectError(error.Timeout, readLineFor(fd, &buf, NOTHING_MS));
     _ = try ags[1].source.screen.queue.push(clock.nowMs(), .done, null, "two finished", "");
     const woke = try readLineFor(fd, &buf, 3000);
     try testing.expect(std.mem.indexOf(u8, woke, "\"agent\":\"claude-2\"") != null);
@@ -795,6 +735,21 @@ test "the waiter --any: the first wake-up of several agents names its agent; a c
     try testing.expectEqualStrings("claude-1", star.get("agents").?.array.items[0].string);
     try testing.expectEqualStrings("needs_input", star.get("outcome").?.string);
 }
+
+/// A waiter that subscribed with `line`.
+fn subscribe(line: []const u8) !c_int {
+    const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM, 0);
+    errdefer _ = c.close(fd);
+    var addr: c.struct_sockaddr_un = undefined;
+    try @import("../mux/sockpath.zig").fillSockaddrUn(&addr, state.waiter.path.?);
+    if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_un)) != 0) return error.ConnectFailed;
+    _ = c.write(fd, line.ptr, line.len);
+    return fd;
+}
+
+/// Several rounds of the server's loop: what a waiter has not got by then
+/// is not on its way.
+const NOTHING_MS = 80;
 
 /// Read one waiter line within `ms`, servicing the server meanwhile.
 fn readLineFor(fd: c_int, buf: []u8, ms: i64) ![]const u8 {

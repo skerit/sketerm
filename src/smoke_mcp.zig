@@ -11054,8 +11054,8 @@ const FC_PERMISSION = FC_ERASE ++ "tool: Bash (rm notes.md)\r\nPermission Requir
 /// once a prompt is typed (the real one reprints before its first turn).
 /// `side`: a step of the `/btw` panel, which fires while the panel holds
 /// back the turn's own steps; `side_erase` is the panel's erase count once
-/// it fired (`FcSide.erase`).
-const FcStep = struct { at_ms: i64, bytes: []u8, picker: bool = false, history: bool = false, side: bool = false, side_erase: ?usize = null };
+/// it fired (`FcSide.erase`). `told`: it waits for the stage's `FC_TOLD` too.
+const FcStep = struct { at_ms: i64, bytes: []u8, picker: bool = false, history: bool = false, side: bool = false, side_erase: ?usize = null, told: bool = false };
 
 /// The `/btw` panel the fake shows, as Claude Code 2.1.288 draws it in ax
 /// mode (measured): below a running turn, above its live block (busy); or
@@ -11114,6 +11114,13 @@ fn fcScheduleSide(allocator: std.mem.Allocator, steps: *std.ArrayList(FcStep), d
 const FC_DIR = ".fake-claude";
 const FC_LAUNCHES = "launches";
 const FC_SETTINGS_WRITTEN = "settings-written";
+/// Its presence ends the turns that work "until told".
+const FC_TOLD = "told";
+
+fn fcTold() bool {
+    var buf: [1024]u8 = undefined;
+    return fileExists(fcPath(&buf, FC_TOLD));
+}
 
 /// `$HOME/.fake-claude/<name>`.
 fn fcPath(buf: []u8, name: []const u8) [:0]const u8 {
@@ -11300,7 +11307,7 @@ fn fakeClaude(allocator: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         while (i < steps.items.len) {
             // The turn goes on behind the panel and draws once it closed.
             const held = side != null and !steps.items[i].side and !steps.items[i].history;
-            if (steps.items[i].at_ms > now or held) {
+            if (steps.items[i].at_ms > now or held or (steps.items[i].told and !fcTold())) {
                 i += 1;
                 continue;
             }
@@ -11517,6 +11524,9 @@ fn fcTurn(allocator: std.mem.Allocator, steps: *std.ArrayList(FcStep), text: []c
         const answer = std.fmt.allocPrint(a, FC_ERASE ++ "claude: {s}\r\n" ++ FC_LIVE, .{reply}) catch return;
         fcSchedule(allocator, steps, delay, answer, false);
         fcSchedule(allocator, steps, delay + 100, FC_END, false);
+        if (has(text, "until told")) for (steps.items[steps.items.len - 2 ..]) |*step| {
+            step.told = true;
+        };
     }
 }
 
@@ -11668,7 +11678,7 @@ const FakeOc = struct {
     }
 };
 
-/// Milliseconds a fake `opencode serve` stays deaf after it listens.
+/// Milliseconds the first fake `opencode serve` stays deaf after it listens.
 const FAKE_OC_DEAF_ENV = "SKETERM_SMOKE_OC_DEAF_MS";
 /// Every password a fake server was started with, one per line.
 const FAKE_OC_PASSWORDS = "oc-passwords";
@@ -11716,6 +11726,8 @@ fn fakeOpencodeServe(allocator: std.mem.Allocator, args: []const [*:0]const u8) 
     const b64 = allocator.alloc(u8, enc.calcSize(pair.len)) catch return 1;
     _ = enc.encode(b64, pair);
     const auth = std.fmt.allocPrint(allocator, "Basic {s}", .{b64}) catch return 1;
+    var log_buf: [1024]u8 = undefined;
+    const first = !fileExists(fcPath(&log_buf, FAKE_OC_PASSWORDS));
     // Where the stage reads the password back, to prove no process of the
     // run ever carried it on its argv (a test fake writes it; opencode
     // never would).
@@ -11731,11 +11743,11 @@ fn fakeOpencodeServe(allocator: std.mem.Allocator, args: []const [*:0]const u8) 
     var srv: testserver.Server = .{};
     srv.auth = auth;
     // A starting opencode accepts connections seconds before it answers,
-    // and never answers what it got in between.
-    if (c.getenv(FAKE_OC_DEAF_ENV)) |ms| {
+    // and never answers what it got in between. Once is enough to see it.
+    if (first) if (c.getenv(FAKE_OC_DEAF_ENV)) |ms| {
         const deaf = std.fmt.parseInt(i64, std.mem.span(@as([*:0]const u8, @ptrCast(ms))), 10) catch 0;
         srv.deaf_until_ms = nowMs() + deaf;
-    }
+    };
     srv.route("GET /global/health", .{ .body = "{\"healthy\":true,\"version\":\"smoke\"}" });
     srv.hook = FakeOc.hook;
     srv.hook_ctx = &oc;
@@ -11809,15 +11821,16 @@ fn sideQuestions(m: *Mcp, arena: std.mem.Allocator, caps: std.json.ObjectMap) vo
 
     // Busy: a long turn runs; the question does not interrupt it, the
     // agent stays working, and the turn ends with its own done.
-    const glacial = agentCall(m, arena, "agent_send", "{\"agent\":\"claude-1\",\"text\":\"glacial side work\",\"timeout_ms\":0}", "agent_send glacial", false, 15_000);
-    expectSentOrWorking(glacial, "agent_send glacial: outcome");
+    const long = agentCall(m, arena, "agent_send", "{\"agent\":\"claude-1\",\"text\":\"work until told\",\"timeout_ms\":0}", "agent_send until told", false, 15_000);
+    expectSentOrWorking(long, "agent_send until told: outcome");
     const busy = agentCall(m, arena, "agent_ask", "{\"agent\":\"claude-1\",\"text\":\"what are you doing right now?\",\"timeout_ms\":20000}", "agent_ask busy", false, 45_000);
     expectFact(busy, "answer", "side answer to: what are you doing right now?\nwhile working on the current turn", "agent_ask busy: answer");
     expectFact(busy, "state", "working", "agent_ask busy: the agent did not stay working");
     if (!busy.get("panel_closed").?.bool) fail("agent_ask busy: the panel was not closed");
-    const fin = agentCall(m, arena, "agent_wait", "{\"agent\":\"claude-1\",\"timeout_ms\":30000}", "agent_wait glacial", false, 45_000);
-    expectFact(fin, "outcome", "done", "agent_wait glacial: the turn behind the side question did not finish");
-    expectFact(fin, "message", "echo: glacial side work", "agent_wait glacial: final message");
+    fcAppend(FC_TOLD, "");
+    const fin = agentCall(m, arena, "agent_wait", "{\"agent\":\"claude-1\",\"timeout_ms\":30000}", "agent_wait told", false, 45_000);
+    expectFact(fin, "outcome", "done", "agent_wait told: the turn behind the side question did not finish");
+    expectFact(fin, "message", "echo: work until told", "agent_wait told: final message");
     const all = agentCall(m, arena, "agent_read", "{\"agent\":\"claude-1\",\"since\":0,\"detail\":\"all\",\"limit\":500}", "agent_read after agent_ask", false, 15_000);
     for (all.get("records").?.array.items) |r| {
         const tx = r.object.get("text").?.string;
@@ -12346,26 +12359,9 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         }
         _ = agentCall(&m, arena, "term_close", std.fmt.allocPrint(arena, "{{\"term\":{d}}}", .{term_id}) catch fail("oom"), "term_close", false, 15_000);
 
-        // Two waiters armed on one agent: the first delivers, the other
-        // keeps waiting.
-        const lone_cmd = scStr(slow_done, "watch_command", "agent_wait slow");
-        var twin_a = Waiter.start(lone_cmd);
-        var twin_b = Waiter.start(lone_cmd);
-        _ = c.usleep(300_000);
-        _ = agentCall(&m, arena, "agent_send", "{\"agent\":\"claude-1\",\"text\":\"slow twins\",\"timeout_ms\":0}", "agent_send twins", false, 15_000);
-        const c1_done = std.fmt.allocPrint(arena, "{s} done", .{c1}) catch fail("oom");
-        const a_woke = twin_a.waitFor(arena, c1_done, 1, 8_000);
-        const b_woke = twin_b.waitFor(arena, c1_done, 1, if (a_woke) 2_000 else 8_000);
-        if (a_woke == b_woke) {
-            say(twin_a.out.items);
-            say(twin_b.out.items);
-            fail("two waiters on one agent: expected exactly one to wake");
-        }
-        twin_a.stop();
-        twin_b.stop();
-
         // --follow: one line per wake-up (turns that end between calls; a
         // call on the agent gets its own), then `watch ended` on close.
+        const c1_done = std.fmt.allocPrint(arena, "{s} done", .{c1}) catch fail("oom");
         const follow_cmd = std.fmt.allocPrint(arena, "{s} --follow", .{scStr(slow_done, "watch_command", "agent_wait slow")}) catch fail("oom");
         var follower = Waiter.start(follow_cmd);
         _ = c.usleep(300_000);
@@ -12485,10 +12481,6 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
             const details = (err.get("details") orelse fail("agent_send to a deaf app: no details")).object;
             expectFact(details, "state", "idle", "agent_send to a deaf app: the state it was left in");
             if (nowMs() - t0 < deliv.get("confirm_ms").?.integer) fail("agent_send to a deaf app: failed before the confirmation bound");
-            const many_lost = agentCall(&m, arena, "agent_send", "{\"agents\":[\"claude-2\"],\"text\":\"still there\"}", "agent_send agents to a deaf app", false, 45_000);
-            const r0 = many_lost.get("results").?.array.items[0].object;
-            expectFact(r0, "outcome", "failed", "agent_send agents to a deaf app: outcome");
-            expectFact(r0.get("error").?.object, "code", "not_delivered", "agent_send agents to a deaf app: code");
         }
         _ = agentCall(&m, arena, "agent_close", "{\"agent\":\"claude-2\"}", "agent_close claude-2", false, 15_000);
 
@@ -12545,7 +12537,7 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         }
         waitUnlisted(allocator, mux_sock, c1_session, "agent_close claude");
         if (!fileExists(claude_cast)) fail("the agent's recording does not exist");
-        say("smoke-mcp: agents: fake Claude Code (open, send, read once per record, permission, match, flood, shared waiter delivery, two waiters, --any, late backlog, model, effort relaunch, recording, close) ok");
+        say("smoke-mcp: agents: fake Claude Code (open, send, read once per record, permission, match, flood, shared waiter delivery, --any, late backlog, model, effort relaunch, recording, close) ok");
 
         // The channel push route: a Claude Code session started with this
         // server's channel gets every wake-up as a notification line, a
@@ -13051,16 +13043,12 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
                 fail("retry on overload: no notice records of the retry");
             }
         }
-        // More overloads than retries: it gives up and every error wakes.
-        const many = agentCall(&m, arena, "agent_send", "{\"agent\":\"retry-oc\",\"text\":\"overload 5\",\"timeout_ms\":30000}", "agent_send overload many", false, 45_000);
-        expectFact(many, "outcome", "error", "retry on overload: giving up wakes with the error");
-        if (eventKinds(many, "error") != 3) fail("retry on overload: not the first error and both retries' errors");
         // agent_set turns it off.
         const off = agentCall(&m, arena, "agent_set", "{\"agent\":\"retry-oc\",\"retry_on_overload\":null}", "agent_set retry off", false, 15_000);
         if (off.get("retry_on_overload") != null) fail("agent_set retry_on_overload null: still on");
         _ = agentCall(&m, arena, "agent_close", "{\"agent\":\"retry-oc\"}", "agent_close retry-oc", false, 15_000);
         m.closeStdinWait();
-        say("smoke-mcp: agents: permissions (claude --settings, opencode config merged, refusals) and retry on overload (recovered, gave up, off) ok");
+        say("smoke-mcp: agents: permissions (claude --settings, opencode config merged, refusals) and retry on overload (recovered, off) ok");
     }
 
     // ── brief templates ───────────────────────────────────────────────
@@ -13069,11 +13057,6 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         m.initialize();
         const caps = agentCall(&m, arena, "capabilities", "{}", "capabilities templates", false, 15_000);
         if (!caps.get("agent_templates").?.bool) fail("capabilities: agent_templates is false");
-
-        // Refusals: a name is refused, never cleaned up; a lone brace is
-        // refused with what is wrong.
-        _ = agentCall(&m, arena, "agent_template_save", "{\"name\":\"a b\",\"text\":\"x\"}", "template bad name", true, 15_000);
-        _ = agentCall(&m, arena, "agent_template_save", "{\"name\":\"t\",\"text\":\"json {\\\"a\\\":1}\"}", "template lone brace", true, 15_000);
 
         const saved = agentCall(&m, arena, "agent_template_save", "{\"name\":\"smoke-brief\",\"description\":\"smoke brief\",\"text\":\"" ++ BRIEF_MARK ++ "for {target}: {task} {{literal}}\",\"vars\":{\"target\":\"the repo\"}}", "template save", false, 15_000);
         if (saved.get("vars").?.array.items.len != 2 or saved.get("replaced").?.bool) fail("template save: wrong facts");
@@ -13090,10 +13073,6 @@ fn agentStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const u8
         _ = agentCall(&m, arena, "agent_open", std.fmt.allocPrint(arena, "{{\"app\":\"claude\",\"name\":\"brief-claude\",\"binary\":{s},\"timeout_ms\":30000}}", .{bin_json}) catch fail("oom"), "agent_open brief-claude", false, 45_000);
         const missing = agentCall(&m, arena, "agent_send", "{\"agent\":\"brief-claude\",\"template\":\"smoke-brief\"}", "template missing var", true, 15_000);
         if (std.mem.indexOf(u8, missing.get("error").?.object.get("message").?.string, "'task'") == null) fail("template send: the refusal does not name the missing variable");
-        const unknown = agentCall(&m, arena, "agent_send", "{\"agent\":\"brief-claude\",\"template\":\"smoke-brief\",\"vars\":{\"task\":\"x\",\"bogus\":\"y\"}}", "template unknown var", true, 15_000);
-        if (std.mem.indexOf(u8, unknown.get("error").?.object.get("message").?.string, "'bogus'") == null) fail("template send: the refusal does not name the unknown variable");
-        _ = agentCall(&m, arena, "agent_send", "{\"agent\":\"brief-claude\",\"template\":\"no-such\",\"vars\":{\"task\":\"x\"}}", "template not found", true, 15_000);
-        _ = agentCall(&m, arena, "agent_send", "{\"agent\":\"brief-claude\",\"vars\":{\"task\":\"x\"}}", "vars without template", true, 15_000);
 
         const good = agentCall(&m, arena, "agent_send", "{\"agent\":\"brief-claude\",\"template\":\"smoke-brief\",\"vars\":{\"task\":\"fix-it\"},\"timeout_ms\":20000}", "claude brief", false, 45_000);
         expectBrief(arena, good, "brief: for the repo: fix-it {literal}", "claude brief");

@@ -14,6 +14,9 @@ const clock = @import("../util/clock.zig");
 const muxclient = @import("../mux/client.zig");
 
 const mcp_agent = @import("mcp_agent.zig");
+const mcp_agent_hosts = @import("mcp_agent_hosts.zig");
+const mcp_agent_open = @import("mcp_agent_open.zig");
+const agent_mod = @import("../agent/agent.zig");
 
 const Tool = mcp_agent.Tool;
 const state = &mcp_agent.state;
@@ -46,6 +49,23 @@ pub const ToolRig = struct {
         if (state.user_sock) |u| testing.allocator.free(u);
         state.user_sock = try std.fmt.allocPrint(testing.allocator, "{s}/user.sock", .{self.dir.path()});
         self.arena = std.heap.ArenaAllocator.init(testing.allocator);
+        // Read just now, or every agent_list would start a daemon to read it.
+        const here = try mcp_agent_hosts.hostProbe(null);
+        here.stats = .{};
+        here.read_ms = clock.nowMs();
+    }
+
+    /// An agent on a screen only the test feeds: its terminal is a borrowed
+    /// id nobody holds, so the first service reports its connection lost.
+    pub fn agent(_: *ToolRig, id: []const u8) !*mcp_agent.Entry {
+        const claude = (try mcp_agent.adapters()).get("claude").?;
+        var session_buf: [64]u8 = undefined;
+        const e = try mcp_agent_open.newEntry(claude, id, try std.fmt.bufPrint(&session_buf, "agent-{s}", .{id}), "/bin/claude", "/");
+        e.agent = try state.allocator.create(agent_mod.Agent);
+        e.agent.* = try agent_mod.Agent.initScreen(state.allocator, claude, .{});
+        e.visible = .{ .borrowed = 4242 };
+        try state.entries.append(state.allocator, e);
+        return e;
     }
 
     pub fn deinit(self: *ToolRig) void {
@@ -142,6 +162,8 @@ pub const FakeApp = struct {
     held: std.ArrayList([]u8) = .empty,
     holding: bool = false,
     stop: std.atomic.Value(bool) = .init(false),
+    /// What is typed goes nowhere, as in a wedged app.
+    deaf: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
 
@@ -205,6 +227,7 @@ pub const FakeApp = struct {
         while (!self.stop.load(.acquire)) {
             const f = self.daemon.primary_peer.recvExpectFor(&.{.input}, 50) catch continue;
             defer f.deinit(testing.allocator);
+            if (self.deaf.load(.acquire)) continue;
             for (f.payload) |b| {
                 if (picker) {
                     switch (b) {
