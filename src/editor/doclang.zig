@@ -31,8 +31,8 @@ pub const DocLang = struct {
     detected: ?indentation.Detected = null,
     override: indentation.Override = .{},
     config_spaces: bool = true,
-    config_width: u16 = 4,
-    indent: indentation.Settings = .{ .style = .spaces, .size = 4, .tab_width = 4, .source = .config },
+    config_width: ?u16 = null,
+    indent: indentation.Settings = .{ .style = .spaces, .size = indentation.DEFAULT_WIDTH, .tab_width = indentation.DEFAULT_WIDTH, .source = .config },
     folds: lexical.FoldIndex,
 
     pub fn init(alloc: Allocator) DocLang {
@@ -107,8 +107,9 @@ pub const DocLang = struct {
         self.resolveIndent();
     }
 
-    /// Adopt the global defaults (on open and on every config reload).
-    pub fn setConfig(self: *DocLang, spaces: bool, width: u16) void {
+    /// Adopt the global defaults (on open and on every config reload);
+    /// `width` null when the user set none.
+    pub fn setConfig(self: *DocLang, spaces: bool, width: ?u16) void {
         self.config_spaces = spaces;
         self.config_width = width;
         self.resolveIndent();
@@ -137,6 +138,7 @@ pub const DocLang = struct {
             .detected = self.detected,
             .config_spaces = self.config_spaces,
             .config_width = self.config_width,
+            .usual_width = if (self.lang) |l| l.spec().usual_width else null,
         });
     }
 
@@ -296,6 +298,26 @@ test "doclang: .editorconfig beats content and sets the line ending" {
     try testing.expectEqual(@as(u16, 4), dl.indent.size);
     try testing.expectEqual(indentation.Source.editorconfig, dl.indent.source);
     try testing.expectEqual(@import("document.zig").LineEnding.crlf, doc.line_ending);
+}
+
+test "doclang: Markdown is indented by two unless the file or the user says otherwise" {
+    var doc = try docOf("# Notes\n\n1. one\n2. two\n");
+    defer doc.deinit();
+    var dl = DocLang.init(testing.allocator);
+    defer dl.deinit();
+    dl.setConfig(true, null);
+    _ = dl.detectLanguage("/p/notes.txt", &doc);
+    dl.loaded(&doc, .{});
+    try testing.expectEqual(@as(u16, 4), dl.indent.size);
+    _ = dl.detectLanguage("/p/notes.md", &doc);
+    try testing.expectEqual(@as(u16, 2), dl.indent.size);
+    dl.setConfig(true, 4);
+    try testing.expectEqual(@as(u16, 4), dl.indent.size);
+    dl.setConfig(true, null);
+    var wide = try docOf("- a\n    - b\n        - c\n");
+    defer wide.deinit();
+    dl.loaded(&wide, .{});
+    try testing.expectEqual(@as(u16, 4), dl.indent.size);
 }
 
 test "doclang: block-only languages toggle with their block pair" {

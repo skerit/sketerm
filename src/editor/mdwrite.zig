@@ -19,6 +19,7 @@ const SelectionSet = sel_mod.SelectionSet;
 const markdown = @import("markdown.zig");
 const Blocks = markdown.Blocks;
 const Kind = @import("kind.zig").Kind;
+const commands = @import("commands.zig");
 const vm = @import("view_model.zig");
 const unicode = @import("unicode.zig");
 
@@ -355,8 +356,10 @@ fn leave(job: *Job, sels: *SelectionSet, it: Item) !bool {
 }
 
 /// Tab and Shift+Tab: put the item the caret is in below the one before
-/// it, or beside the one it is in. Its own lines go along.
-pub fn nest(alloc: Allocator, doc: *Document, sels: *SelectionSet, md: *const Blocks, deeper: bool) !bool {
+/// it, or beside the one it is in. Its own lines go along. Tab before a
+/// line without a marker takes it into the item above, where `width`, the
+/// document's own level, does not reach that far.
+pub fn nest(alloc: Allocator, doc: *Document, sels: *SelectionSet, md: *const Blocks, deeper: bool, width: usize) !bool {
     if (sels.count() != 1 or !sels.primary().isCaret()) return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -365,7 +368,17 @@ pub fn nest(alloc: Allocator, doc: *Document, sels: *SelectionSet, md: *const Bl
 
     const caret = sels.primary().head;
     const it = try job.item(doc.rope.newlinesBefore(caret));
-    if (it.marker == 0 or !job.isWords(it.line)) return false;
+    if (!job.isWords(it.line)) return false;
+    if (it.marker == 0) {
+        if (!deeper or it.quotes > 0 or caret > it.start + it.at) return false;
+        const over = try job.above(it, false) orelse return false;
+        const n = over.content_col - it.col;
+        if (n <= width - it.col % width) return false;
+        try job.replace(caret, 0, try job.spaces(n));
+        try job.apply(sels);
+        caretAt(sels, caret + n);
+        return true;
+    }
     if (std.mem.indexOfScalar(u8, it.text[it.body..it.at], '\t') != null) return false;
     if (!deeper) return shiftOut(&job, sels, it, try job.above(it, true) orelse return false);
     // Further on a Tab is a tab.
@@ -387,6 +400,21 @@ pub fn nest(alloc: Allocator, doc: *Document, sels: *SelectionSet, md: *const Bl
     if (it.number) |n| try job.renumber(it, n + 1, -1);
     try finish(&job, sels, it, over.content_col, mark);
     return true;
+}
+
+/// How many columns a level is at the first of the selected lines: to
+/// stand in the item above it (below `1. ` that is three), or, with
+/// `deeper` false, beside the item it is in. Null where no list says.
+pub fn level(alloc: Allocator, doc: *Document, sels: *const SelectionSet, md: *const Blocks, deeper: bool) !?usize {
+    if (sels.sels.items.len == 0) return null;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var job = Job{ .a = arena.allocator(), .alloc = alloc, .doc = doc, .md = md, .tx = tr.Transaction.init(doc.revision) };
+    defer job.tx.deinit(alloc);
+    const it = try job.item(doc.rope.newlinesBefore(sels.sels.items[0].start()));
+    if (it.quotes > 0 or !job.isWords(it.line)) return null;
+    const other = try job.above(it, !deeper) orelse return null;
+    return if (deeper) other.content_col - it.col else it.col - other.col;
 }
 
 /// The marker of an item after `it`.
@@ -675,22 +703,28 @@ const Desk = struct {
     }
 };
 
-const Key = enum { enter, shift_enter, tab, shift_tab, bold, slanted };
+const Key = enum { enter, shift_enter, tab, shift_tab, tab_lines, shift_tab_lines, bold, slanted };
+
+/// @return false when the key is not for that place.
+fn press(d: *Desk, key: Key) !bool {
+    const a = testing.allocator;
+    switch (key) {
+        .enter, .shift_enter => return newline(a, &d.doc, &d.sels, &d.md, if (key == .enter) .item else .line),
+        .tab, .shift_tab => return nest(a, &d.doc, &d.sels, &d.md, key == .tab, 2),
+        // What the view does with any other Tab, here on whole lines.
+        .tab_lines => try commands.indentLines(a, &d.doc, &d.sels, @max(2, try level(a, &d.doc, &d.sels, &d.md, true) orelse 0), true),
+        .shift_tab_lines => try commands.dedentLines(a, &d.doc, &d.sels, try level(a, &d.doc, &d.sels, &d.md, false) orelse 2),
+        .bold, .slanted => return toggleMark(a, &d.doc, &d.sels, &d.md, if (key == .bold) .strong else .emphasis),
+    }
+    return true;
+}
 
 /// `after` null: the key is not for this place, and nothing changed.
 fn expectKey(key: Key, before: []const u8, after: ?[]const u8) !void {
     errdefer std.debug.print("{s} on:\n{s}\n", .{ @tagName(key), before });
     var d = try Desk.init(before);
     defer d.deinit();
-    const a = testing.allocator;
-    const done = switch (key) {
-        .enter => try newline(a, &d.doc, &d.sels, &d.md, .item),
-        .shift_enter => try newline(a, &d.doc, &d.sels, &d.md, .line),
-        .tab, .shift_tab => try nest(a, &d.doc, &d.sels, &d.md, key == .tab),
-        .bold => try toggleMark(a, &d.doc, &d.sels, &d.md, .strong),
-        .slanted => try toggleMark(a, &d.doc, &d.sels, &d.md, .emphasis),
-    };
-    try testing.expectEqual(after != null, done);
+    try testing.expectEqual(after != null, try press(&d, key));
     try d.expect(after orelse before);
     if (d.doc.revision > 0) {
         try d.undo();
@@ -758,6 +792,25 @@ test "mdwrite: Tab and Shift+Tab move an item" {
     try expectKey(.shift_tab, "- a|", null);
 }
 
+test "mdwrite: a level of two columns reaches into a numbered item" {
+    // Lines without a marker: below a bullet the width does it.
+    try expectKey(.tab, "1. a\n\n|", "1. a\n\n   |");
+    try expectKey(.tab, "1. a\n\n |b", "1. a\n\n   |b");
+    try expectKey(.tab, "10. a\n\n|b", "10. a\n\n    |b");
+    for ([_][]const u8{ "- a\n\n|", "text\n|", "1. a\n\nb|", "1. a\n\n   |", "1. a\n\nend\n\n|", "```\n1. a\n|\n```" }) |t|
+        try expectKey(.tab, t, null);
+    // Selected lines, in and out again.
+    try expectKey(.tab_lines, "1. a\n|2. b\n3. c|", "1. a\n   |2. b\n   3. c|");
+    try expectKey(.shift_tab_lines, "1. a\n   |2. b\n   3. c|", "1. a\n|2. b\n3. c|");
+    try expectKey(.tab_lines, "- a\n|- b\n- c|", "- a\n  |- b\n  - c|");
+    try expectKey(.shift_tab_lines, "- a\n  |- b\n    - c|", "- a\n|- b\n  - c|");
+    try expectKey(.shift_tab_lines, "- a\n    |- b\n    - c|", "- a\n|- b\n- c|");
+    try expectKey(.shift_tab_lines, "1. a\n\n   b|", "1. a\n\nb|");
+    // The first item has nothing to go into.
+    try expectKey(.tab_lines, "|1. a\n2. b|", "  |1. a\n  2. b|");
+    try expectKey(.tab_lines, "|a\nb|", "  |a\n  b|");
+}
+
 test "mdwrite: bold and slanted, on and off" {
     try expectKey(.bold, "a |word| b", "a **|word|** b");
     try expectKey(.bold, "a **|word|** b", "a |word| b");
@@ -810,14 +863,7 @@ test "mdwrite: any key on any text leaves a text that undo gives back" {
         if (rnd.boolean()) ends[1] = ends[0];
         try d.sels.sels.append(a, .{ .anchor = ends[0], .head = ends[1] });
         errdefer std.debug.print("on {d}..{d} of:\n{s}\n", .{ ends[0], ends[1], text.items });
-        _ = switch (rnd.enumValue(Key)) {
-            .enter => try newline(a, &d.doc, &d.sels, &d.md, .item),
-            .shift_enter => try newline(a, &d.doc, &d.sels, &d.md, .line),
-            .tab => try nest(a, &d.doc, &d.sels, &d.md, true),
-            .shift_tab => try nest(a, &d.doc, &d.sels, &d.md, false),
-            .bold => try toggleMark(a, &d.doc, &d.sels, &d.md, .strong),
-            .slanted => try toggleMark(a, &d.doc, &d.sels, &d.md, .emphasis),
-        };
+        _ = try press(&d, rnd.enumValue(Key));
         for (d.sels.sels.items) |s| try testing.expect(s.end() <= d.doc.rope.len());
         if (d.doc.revision > 0) try d.undo();
         const got = try d.doc.textAlloc(a);

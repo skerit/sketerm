@@ -1062,8 +1062,10 @@ pub const Config = struct {
     // another profile. (The editor FONT is per-profile — see
     // ProfileSettings.editor_font_*.)
     /// Columns one Tab advances (and one Backspace-over-indent
-    /// retreats).
-    editor_tab_width: u16 = 4,
+    /// retreats). 0 = what is usual for the kind of file
+    /// (`editor/indentation.zig`); a width somebody sets, 4 included,
+    /// holds for every kind.
+    editor_tab_width: u16 = 0,
     /// Tab inserts spaces to the next stop. False inserts a real \t.
     editor_insert_spaces: bool = true,
     /// Which documents start with soft wrap on (per-tab from there).
@@ -2881,7 +2883,7 @@ pub const keys = [_]Key{
     .{ .name = "files_verify_copy", .codec = .bool },
     .{ .name = "files_remote_video", .codec = .{ .enum_ = .{} } },
     // Text editor.
-    .{ .name = "editor_tab_width", .codec = .{ .int = .{ .min = 1, .max = 16 } } },
+    .{ .name = "editor_tab_width", .codec = .{ .int = .{ .min = 0, .max = 16 } } },
     .{ .name = "editor_insert_spaces", .codec = .bool },
     .{ .name = "editor_soft_wrap", .codec = .{ .enum_ = .{ .was_bool = .{ .yes = "always", .no = "never" } } } },
     .{ .name = "editor_path_bar", .codec = .bool },

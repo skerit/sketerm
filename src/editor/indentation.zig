@@ -9,7 +9,8 @@
 //!   3. `.editorconfig`,
 //!   4. the document's own content (`detect`),
 //!   5. a language that PREFERS tabs (gofmt),
-//!   6. the global `editor_insert_spaces` / `editor_tab_width`.
+//!   6. the global `editor_insert_spaces` / `editor_tab_width`,
+//!   7. what is usual in the language (Markdown: 2), else `DEFAULT_WIDTH`.
 //!
 //! GTK-free and allocation-free.
 
@@ -19,6 +20,9 @@ const languages = @import("languages.zig");
 const editorconfig = @import("editorconfig.zig");
 
 pub const Style = enum { tabs, spaces };
+
+/// The width of a level, and of a tab character, when nothing says one.
+pub const DEFAULT_WIDTH: u16 = 4;
 
 /// Where the effective style came from, for the status line.
 pub const Source = enum {
@@ -84,7 +88,10 @@ pub const Inputs = struct {
     ec: editorconfig.Props = .{},
     detected: ?Detected = null,
     config_spaces: bool = true,
-    config_width: u16 = 4,
+    /// Null when the user set none: only then may `usual_width` answer.
+    config_width: ?u16 = null,
+    /// Of the language, for a level made of spaces.
+    usual_width: ?u16 = null,
 };
 
 pub fn resolve(in: Inputs) Settings {
@@ -107,9 +114,10 @@ pub fn resolve(in: Inputs) Settings {
         source = .language;
     }
 
-    const config_w = clampWidth(in.config_width);
+    const config_w = clampWidth(in.config_width orelse DEFAULT_WIDTH);
+    const level_w = in.config_width orelse (if (style == .spaces) in.usual_width else null) orelse config_w;
     const detected_size: ?u16 = if (in.detected) |d| (if (d.style == .spaces) d.size else null) else null;
-    const size: u16 = in.override.width orelse in.ec.indentCols() orelse detected_size orelse in.ec.tab_width orelse config_w;
+    const size: u16 = in.override.width orelse in.ec.indentCols() orelse detected_size orelse in.ec.tab_width orelse level_w;
     const tab_width: u16 = (if (style == .tabs) in.override.width else null) orelse in.ec.tab_width orelse in.ec.indentCols() orelse config_w;
     return .{ .style = style, .size = clampWidth(size), .tab_width = clampWidth(tab_width), .source = source };
 }
@@ -379,6 +387,19 @@ test "indentation: precedence, property by property" {
     const wo = resolve(.{ .override = .{ .width = 2 }, .detected = .{ .style = .spaces, .size = 4 } });
     try testing.expectEqual(Style.spaces, wo.style);
     try testing.expectEqual(@as(u16, 2), wo.size);
+}
+
+test "indentation: the language's usual width answers last" {
+    try testing.expectEqual(@as(u16, 2), resolve(.{ .usual_width = 2 }).size);
+    // A tab character is as wide as anywhere, and a level of tabs is one.
+    try testing.expectEqual(@as(u16, 4), resolve(.{ .usual_width = 2 }).tab_width);
+    try testing.expectEqual(@as(u16, 4), resolve(.{ .usual_width = 2, .config_spaces = false }).size);
+    // Somebody chose it, be it the width everything has anyway.
+    try testing.expectEqual(@as(u16, 4), resolve(.{ .usual_width = 2, .config_width = 4 }).size);
+    try testing.expectEqual(@as(u16, 3), resolve(.{ .usual_width = 2, .detected = .{ .style = .spaces, .size = 3 } }).size);
+    try testing.expectEqual(@as(u16, 8), resolve(.{ .usual_width = 2, .ec = .{ .indent_size = .{ .cols = 8 } } }).size);
+    // Spaces, but the file does not tell how many.
+    try testing.expectEqual(@as(u16, 2), resolve(.{ .usual_width = 2, .detected = .{ .style = .spaces } }).size);
 }
 
 test "indentation: describe reads naturally" {

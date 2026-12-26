@@ -150,6 +150,7 @@ const editorproj = @import("editorproj.zig");
 const editoroutline = @import("editoroutline.zig");
 const editorlang = @import("editorlang.zig");
 const doclang = @import("../editor/doclang.zig");
+const indentation = @import("../editor/indentation.zig");
 const editorfind = @import("editorfind.zig");
 const editorkeys = @import("editorkeys.zig");
 const editorio = @import("editorio.zig");
@@ -820,7 +821,8 @@ pub const EditorView = struct {
     /// Editor settings, OWNED copies re-resolved through
     /// `ownerWindow().config` (never slices into the config arena —
     /// applyConfigChange frees it under us).
-    tab_width: u16 = 4,
+    /// Null when the user set none.
+    tab_width: ?u16 = null,
     insert_spaces: bool = true,
     soft_wrap: config_mod.SoftWrap = .prose,
     /// Soft wrap prefers UAX #14 break opportunities (config
@@ -1018,7 +1020,7 @@ pub const EditorView = struct {
         self.config_syncs += 1;
         const profile_name = if (self.pane) |pane| pane.active_profile else null;
         const font_changed = self.font.sync(self.allocator, cfg, profile_name) catch return;
-        self.tab_width = @max(1, cfg.editor_tab_width);
+        self.tab_width = if (cfg.editor_tab_width == 0) null else cfg.editor_tab_width;
         self.insert_spaces = cfg.editor_insert_spaces;
         self.soft_wrap = cfg.editor_soft_wrap;
         if (self.wrap_words != cfg.editor_wrap_words) {
@@ -4042,7 +4044,7 @@ pub const EditorView = struct {
         self.preedit_doc = doc;
         doc = undefined;
         self.preedit_layout = Layout.init(self.allocator, &self.book);
-        self.preedit_layout.?.tab_cols = if (self.active) |t| t.file.language.indent.tab_width else self.tab_width;
+        self.preedit_layout.?.tab_cols = if (self.active) |t| t.file.language.indent.tab_width else self.tab_width orelse indentation.DEFAULT_WIDTH;
         var byte: usize = 0;
         var seen: usize = 0;
         while (byte < span.len and seen < cursor_chars) : (seen += 1) {
@@ -4920,7 +4922,7 @@ pub const EditorView = struct {
                 const back = shift or keyval == c.GDK_KEY_ISO_Left_Tab;
                 if (editormarkdown.nest(self, tab, !back)) return true;
                 if (back) {
-                    ecmd.dedentLines(a, tab.doc, &tab.sels, tab.file.language.indent.size) catch {};
+                    ecmd.dedentLines(a, tab.doc, &tab.sels, editormarkdown.levelWidth(self, tab, false)) catch {};
                     self.afterDocEdit(tab);
                     return true;
                 }
@@ -4932,7 +4934,7 @@ pub const EditorView = struct {
                     if (!s.isCaret()) any_range = true;
                 }
                 if (any_range) {
-                    ecmd.indentLines(a, tab.doc, &tab.sels, tab.file.language.indent.size, tab.file.language.indent.useSpaces()) catch {};
+                    ecmd.indentLines(a, tab.doc, &tab.sels, editormarkdown.levelWidth(self, tab, true), tab.file.language.indent.useSpaces()) catch {};
                 } else {
                     vm.insertTabStop(a, tab.doc, &tab.sels, tab.file.language.indent.size, tab.file.language.indent.useSpaces()) catch {};
                 }
@@ -5026,11 +5028,11 @@ pub const EditorView = struct {
                 self.afterDocEdit(tab);
             },
             .indent => {
-                ecmd.indentLines(a, tab.doc, &tab.sels, tab.file.language.indent.size, tab.file.language.indent.useSpaces()) catch return;
+                ecmd.indentLines(a, tab.doc, &tab.sels, editormarkdown.levelWidth(self, tab, true), tab.file.language.indent.useSpaces()) catch return;
                 self.afterDocEdit(tab);
             },
             .dedent => {
-                ecmd.dedentLines(a, tab.doc, &tab.sels, tab.file.language.indent.size) catch return;
+                ecmd.dedentLines(a, tab.doc, &tab.sels, editormarkdown.levelWidth(self, tab, false)) catch return;
                 self.afterDocEdit(tab);
             },
             .trim_trailing_ws => {

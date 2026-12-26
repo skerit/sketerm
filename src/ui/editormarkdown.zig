@@ -43,9 +43,18 @@ pub fn enter(view: *EditorView, tab: *ETab, shift: bool) bool {
 pub fn nest(view: *EditorView, tab: *ETab, deeper: bool) bool {
     if (!view.continue_lists) return false;
     const md = blocks(tab) orelse return false;
-    if (!(mdwrite.nest(view.allocator, tab.doc, &tab.sels, md, deeper) catch false)) return false;
+    if (!(mdwrite.nest(view.allocator, tab.doc, &tab.sels, md, deeper, tab.file.language.indent.size) catch false)) return false;
     view.afterExternalEdit(tab);
     return true;
+}
+
+/// Columns the selected lines move to be a level deeper, or one out.
+pub fn levelWidth(view: *EditorView, tab: *ETab, deeper: bool) usize {
+    const size: usize = tab.file.language.indent.size;
+    if (!view.continue_lists) return size;
+    const md = blocks(tab) orelse return size;
+    const n = (mdwrite.level(view.allocator, tab.doc, &tab.sels, md, deeper) catch null) orelse return size;
+    return if (deeper) @max(size, n) else n;
 }
 
 pub fn toggleMark(view: *EditorView, tab: *ETab, kind: Kind) void {

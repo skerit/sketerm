@@ -93,6 +93,9 @@ pub const Spec = struct {
     grammars: []const Grammar = &.{},
     fold: Fold = .brackets,
     tabs: TabPolicy = .none,
+    /// Columns of one indent level where neither the file nor the settings
+    /// say; null = as in any text.
+    usual_width: ?u16 = null,
     /// Paragraphs, whose lines are as long as they happen to be: wrapped
     /// on screen unless the settings say otherwise.
     prose: bool = false,
@@ -331,6 +334,7 @@ pub const specs = std.enums.EnumArray(Lang, Spec).init(.{
     .markdown = .{
         .name = "Markdown",
         .prose = true,
+        .usual_width = 2,
         .lsp_id = "markdown",
         .extensions = &.{ "md", "markdown", "mdown", "mkd", "mkdn" },
         .filenames = &.{"README"},

@@ -285,6 +285,9 @@ line, so nothing of this happens in a code block. Each is one undo step.
 * Tab with the caret at the start of an item puts it below the item
   before it, Shift+Tab anywhere in it beside the one it is in. Its own
   lines go along, and the numbers of both levels are right again.
+  Selected lines move together, by as much as the first of them needs:
+  into a numbered item that is three columns, and out of it the same.
+  Tab before a line without a marker takes it into a numbered item too.
 * Ctrl+B and Ctrl+I put `**` or `*` around the selected words, item by
   item and paragraph by paragraph, or around the word at the caret, and
   take them away when all of it is marked. Without a word the caret
@@ -329,7 +332,10 @@ property by property, from the highest source that says anything:
 3. `.editorconfig`,
 4. the document's own content,
 5. a language that PREFERS tabs (Go, as gofmt writes),
-6. the global `editor_insert_spaces` / `editor_tab_width`.
+6. the global `editor_insert_spaces` / `editor_tab_width`,
+7. with `editor_tab_width = 0`, the default, what is usual in the
+   language: a level of 2 spaces in Markdown, of 4 in everything else.
+   A tab character is 4 wide in both.
 
 The status line shows the result and its source, e.g.
 `Python, Spaces: 4 (detected)` or `Makefile, Tabs: 4 (language)`.

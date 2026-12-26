@@ -2043,7 +2043,7 @@ fn editorPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     // profile.
     const indent_group = c.adw_preferences_group_new();
     c.adw_preferences_group_set_title(@ptrCast(@alignCast(indent_group)), "Indentation");
-    addSpinRowU16(@ptrCast(@alignCast(indent_group)), ctx, "Tab width", "Columns one Tab advances.", 1, 16, &ctx.cfg.editor_tab_width, applyOnly);
+    addSpinRowU16(@ptrCast(@alignCast(indent_group)), ctx, "Tab width", "Columns one Tab advances. 0 = 2 in Markdown, 4 in everything else.", 0, 16, &ctx.cfg.editor_tab_width, applyOnly);
     addSwitchRow(@ptrCast(@alignCast(indent_group)), ctx, "Insert spaces", "Tab inserts spaces to the next stop. Off inserts a literal tab character.", &ctx.cfg.editor_insert_spaces, applyOnly);
     c.adw_preferences_page_add(page, @ptrCast(@alignCast(indent_group)));
 
