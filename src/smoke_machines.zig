@@ -10,6 +10,11 @@
 //! that does not answer is shown as it was last seen, and `sketerm mux list
 //! --all` tells the same.
 //!
+//! The second computer runs the real daemon of 0.2.6 when `zig build
+//! test-skew` has built that here: too old to tell which assistant works in a
+//! session. This computer's own daemon knows it, over the link between their
+//! assistants.
+//!
 //! State is read back with the `computers` control command. Screenshots land
 //! in zig-out/smoke-machines-*.png. Everything created here is destroyed by
 //! exact pid / session name.
@@ -33,6 +38,12 @@ const Computer = struct {
     name: []const u8,
     dir: [:0]const u8 = "",
     pid: c.pid_t = 0,
+    /// Another program than the one under test; "" = that.
+    daemon: [:0]const u8 = "",
+
+    fn program(self: *const Computer) [*:0]const u8 {
+        return if (self.daemon.len > 0) self.daemon else bindir.path(.@"sketerm-mux");
+    }
 
     fn path(self: *const Computer, rel: []const u8) [:0]const u8 {
         return rig.path("{s}/{s}", .{ self.name, rel });
@@ -42,7 +53,7 @@ const Computer = struct {
         const sock = self.path("sketerm/mux.sock");
         _ = c.unlink(sock);
         const dir = self.path("");
-        self.pid = try rig.spawn(&.{ bindir.path(.@"sketerm-mux"), "--broker" }, &.{
+        self.pid = try rig.spawn(&.{ self.program(), "--broker" }, &.{
             .{ "XDG_RUNTIME_DIR", dir }, .{ "XDG_STATE_HOME", dir }, .{ "XDG_CONFIG_HOME", dir }, .{ "HOME", dir },
         });
         try rig.waitFile(sock, "a pretend computer's daemon");
@@ -69,6 +80,8 @@ var attic: Computer = .{ .name = "hostb" };
 const Known = struct {
     session: []const u8 = "",
     name: []const u8 = "",
+    subject: []const u8 = "",
+    alias: []const u8 = "",
     state: []const u8 = "",
     alive: bool = false,
     cwd: []const u8 = "",
@@ -124,6 +137,15 @@ const wants = struct {
     fn there(s: *const Known) bool {
         return s.alive;
     }
+    fn blog(s: *const Known) bool {
+        return s.alive and assistantOn(s);
+    }
+    fn blogUnseen(s: *const Known) bool {
+        return unseen(s) and assistantOn(s);
+    }
+    fn assistantOn(s: *const Known) bool {
+        return std.mem.eql(u8, s.subject, BLOG) and std.mem.eql(u8, s.alias, ALIAS) and std.mem.eql(u8, s.program, "claude");
+    }
     fn endedHere(s: *const Known) bool {
         return !s.alive and std.mem.eql(u8, s.state, "lost") and std.mem.eql(u8, s.again, "sleep 815");
     }
@@ -177,6 +199,57 @@ fn opensByName() !void {
     try rig.app.pressKey(window, "Return");
     try closes(window, "a session was chosen");
     _ = try selectedOf(2);
+}
+
+/// An assistant's session goes by what its person said it works on, and is
+/// found by its alias, also where the daemon cannot tell.
+fn opensBySubject() !void {
+    const listing = mux_cli.fetchSessions(rig.allocator, "ssh:hostb") orelse return rig.fail("the second computer does not list its sessions", .{});
+    defer listing.deinit();
+    if (listing.value.machine != null) return rig.fail("the daemon of 0.2.6 is not an old one", .{});
+    for (listing.value.sessions) |*s| if (s.assistant != null) return rig.fail("the daemon of 0.2.6 tells of an assistant in {s} itself", .{s.name});
+
+    const window = try openWindow();
+    try reaches("by its subject", "attic", BLOG, wants.blog);
+    rig.settle();
+    rig.shotOf(window, "subject", .{});
+    try rig.app.typeText(window, "weekly blog");
+    rig.settle();
+    rig.shotOf(window, "subject-found", .{});
+    try rig.app.pressKey(window, "ctrl+a");
+    try rig.app.typeText(window, ALIAS);
+    rig.settle();
+    rig.shotOf(window, "alias-found", .{});
+    try rig.app.pressKey(window, "Return");
+    try closes(window, "an alias was typed");
+    const pane = try selectedOf(3);
+    var wait = rig.within(10_000);
+    while (wait.more()) {
+        const there = for (try rig.tabs()) |tab| {
+            if (tab.selected and tab.panes.len > 0) break std.mem.endsWith(u8, tab.panes[0].cwd orelse "", "/hostb/pages");
+        } else false;
+        if (there) break;
+    } else return rig.fail("the alias opened another session: {s}", .{rig.answer});
+    try rig.tell(.{ .cmd = "action", .data = "close_tab", .pane = pane });
+    _ = try rig.tabsReach(2);
+}
+
+/// A nameless session on the second computer with an assistant's server in
+/// it, which gets its alias from its own folder.
+fn startAssistant() !void {
+    const letters = try rig.folder("hostb/" ++ ALIAS);
+    const pages = try rig.folder("hostb/pages");
+    try mux("spawning a nameless session there", &.{ "ssh:hostb", "spawn", BLOG_SESSION, "--cwd", pages });
+    const origin = attic.path("origin-" ++ BLOG_SESSION);
+    try rig.waitFile(origin, "the nameless session's shell");
+    const id = std.mem.trim(u8, rig.read(origin) orelse "", " \n");
+    if (id.len < 8) return rig.fail("the nameless session has no identity: \"{s}\"", .{id});
+    try mux("starting the assistant's server", &.{
+        "ssh:hostb", "send", BLOG_SESSION, "--enter",
+        try std.fmt.allocPrint(rig.arena,
+            \\{{ echo '{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"claude-code","version":"0"}}}}}}'; until {0s} peer subject --name p-{1s} "{2s}"; do sleep 0.3; done; sleep 600; }} 2>/dev/null | (cd {3s} && {0s} mcp --shared --no-record) >/dev/null 2>&1
+        , .{ bindir.path(.sketerm), id[0..8], BLOG, letters }),
+    });
 }
 
 /// The computer restarted: what ran there is known, and one Enter brings it
@@ -276,6 +349,7 @@ fn nextStart() !void {
     const again = try openWindow();
     try reaches("next start", "This computer", "hosthere", wants.endedHere);
     try reaches("off the network", "attic", "notes", wants.unseen);
+    if (attic.daemon.len > 0) try reaches("off the network", "attic", BLOG, wants.blogUnseen);
     rig.settle();
     rig.shotOf(again, "next-start", .{});
 }
@@ -306,12 +380,12 @@ fn setUp() !void {
     _ = c.setenv("SKETERM_SHELL_INTEGRATION_DIR", scripts, 1);
     // The file says that a prompt has been shown: a line typed before that
     // is one sketerm does not vouch for.
-    const rc = try std.fmt.allocPrint(rig.arena, ". {s}/sketerm.bash\nPROMPT_COMMAND=\"$PROMPT_COMMAND\n: > ~/prompted\"\n", .{std.mem.span(@as([*:0]const u8, @ptrCast(scripts)))});
+    const rc = try std.fmt.allocPrint(rig.arena, ". {s}/sketerm.bash\nPROMPT_COMMAND=\"$PROMPT_COMMAND\n: > ~/prompted\"\necho \"$SKETERM_SESSION_ORIGIN_ID\" > ~/origin-$SKETERM_SESSION\n", .{std.mem.span(@as([*:0]const u8, @ptrCast(scripts)))});
     for ([_]*Computer{ &lab, &attic }) |m| {
         _ = try rig.folder(try std.fmt.allocPrint(rig.arena, "{s}/shop", .{m.name}));
         _ = try rig.folder(try std.fmt.allocPrint(rig.arena, "{s}/bin", .{m.name}));
         for ([_][]const u8{ ".bashrc", ".bash_profile" }) |name| _ = try rig.file(try std.fmt.allocPrint(rig.arena, "{s}/{s}", .{ m.name, name }), rc);
-        if (c.symlink(bindir.path(.@"sketerm-mux"), m.path("bin/sketerm-mux")) != 0) return rig.fail("linking sketerm-mux", .{});
+        if (c.symlink(m.program(), m.path("bin/sketerm-mux")) != 0) return rig.fail("linking sketerm-mux", .{});
         try m.start();
     }
     const ssh = try rig.file("ssh", try std.fmt.allocPrint(rig.arena,
@@ -334,20 +408,24 @@ fn setUp() !void {
     if (c.chmod(ssh, 0o755) != 0) return rig.fail("making the fake ssh executable", .{});
     _ = c.setenv("SKETERM_SSH", ssh, 1);
 
-    // One shell everywhere, and one that tells what is typed in it.
+    // One shell everywhere, and one that tells what is typed in it. The
+    // assistants of the second computer are peers of those here.
     _ = try rig.file("sketerm/config.conf",
         \\shell = /bin/bash
+        \\peer_hub = true
         \\[domain.lab]
         \\host = hosta
         \\transport = ssh
         \\[domain.attic]
         \\host = hostb
         \\transport = ssh
+        \\peers = true
         \\
     );
 
     try mux("spawning a session on the first computer", &.{ "ssh:hosta", "spawn", "shop", "--cwd", lab.path("shop") });
     try mux("spawning a session on the second computer", &.{ "ssh:hostb", "spawn", "notes" });
+    if (attic.daemon.len > 0) try startAssistant();
     try rig.waitFile(lab.path("prompted"), "the session's prompt");
     _ = c.usleep(500_000);
     try mux("typing into the session", &.{ "ssh:hosta", "send", "shop", "--enter", "sleep 4711" });
@@ -355,11 +433,22 @@ fn setUp() !void {
 
 const PROGRAM: rig.Start = .{ .args = &.{"--no-save"} };
 
+/// 0.2.6, as dist/skew-baselines.txt has it.
+const OLD = "7ea2365db0df211c77165c12744a4df245b884db";
+/// A name as sketerm gives one itself.
+const BLOG_SESSION = "s77-1";
+const BLOG = "Weekly blog";
+const ALIAS = "letters";
+
 fn run() !void {
+    const home = @import("util/env.zig").nonEmpty("HOME") orelse "";
+    const old = try std.fmt.allocPrintSentinel(rig.arena, "{s}/.cache/sketerm/skew/{s}/sketerm-mux", .{ home, OLD }, 0);
+    if (c.access(old, c.X_OK) == 0) attic.daemon = old else rig.say("no daemon of 0.2.6 here (`zig build test-skew` builds one): what an older one leaves out is not tried", .{});
     _ = c.setenv("HOME", rig.dir, 1);
     _ = c.setenv("SHELL", "/bin/bash", 1);
-    try rig.startDaemon();
     try setUp();
+    // It links to the second computer when it starts.
+    try rig.startDaemon();
     try rig.open("1600x1000");
     // The local session under test is known by its folder.
     _ = c.chdir(try rig.folder("hosthere"));
@@ -368,6 +457,10 @@ fn run() !void {
 
     rig.stage = "a session elsewhere";
     try opensByName();
+    if (attic.daemon.len > 0) {
+        rig.stage = "a session elsewhere, by its subject";
+        try opensBySubject();
+    }
     rig.stage = "after a restart";
     try startsAgain();
     rig.stage = "after a crash";
