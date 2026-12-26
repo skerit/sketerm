@@ -19,8 +19,26 @@ pub const BINARY = "sketerm-mux";
 pub fn binOverride() ?[*:0]const u8 {
     if (std.c.getenv("SKETERM_MUX_BIN")) |p| return p;
     const opts = @import("build_options");
-    if (comptime @hasDecl(opts, "test_mux_bin")) return std.fmt.comptimePrint("{s}", .{opts.test_mux_bin});
+    if (comptime @hasDecl(opts, "test_mux_bin")) return fromAnywhere(std.fmt.comptimePrint("{s}", .{opts.test_mux_bin}));
     return null;
+}
+
+/// Zig 0.17's build knows this path only as seen from its own folder, where the test program starts: a child or a link
+/// in another folder would miss it, and `$PATH` then has the installed one. Settled at the first call, before a test
+/// changes folder.
+fn fromAnywhere(comptime path: [:0]const u8) [*:0]const u8 {
+    if (path[0] == '/') return path;
+    const S = struct {
+        var buf: [4096:0]u8 = undefined;
+        var settled: std.atomic.Value(bool) = .init(false);
+    };
+    if (!S.settled.load(.acquire)) {
+        var cwd_buf: [4096]u8 = undefined;
+        const cwd = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return path;
+        _ = std.fmt.bufPrintSentinel(&S.buf, "{s}/{s}", .{ std.mem.sliceTo(cwd, 0), path }, 0) catch return path;
+        S.settled.store(true, .release);
+    }
+    return &S.buf;
 }
 
 /// Daemon-mode flag selecting process isolation (one worker process per session).
@@ -131,6 +149,18 @@ test "modeOf skips leading options and defaults to the daemon" {
     try t.expectEqual(Mode.display, modeOf(&.{ BINARY, "--socket", "/x", "display", "list" }));
     // argv[0] is never a mode, even when a file is named like one.
     try t.expectEqual(Mode.daemon, modeOf(&.{"--proxy"}));
+}
+
+test "the daemon of a test run is found from any folder" {
+    const pathz = @import("../util/pathz.zig");
+    const bin = binOverride() orelse return error.SkipZigTest;
+    var td = pathz.TempDir.make("bin") orelse return error.SkipZigTest;
+    defer td.remove();
+    // A pretend computer's folder: a link that leads nowhere is passed over for the installed program.
+    var buf: [128]u8 = undefined;
+    const link = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ td.path(), BINARY }, 0);
+    try t.expectEqual(0, std.c.symlink(bin, link.ptr));
+    try t.expectEqual(0, std.c.access(link.ptr, std.c.X_OK));
 }
 
 test "an argv block splits on NUL; an empty block has no arguments" {
