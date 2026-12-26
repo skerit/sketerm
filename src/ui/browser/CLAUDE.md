@@ -21,20 +21,27 @@ UI in `src/ui/browser/` (BrowserView per pane, `BTab` tabs on a GtkNotebook), pu
 
 **Transfer phases have one table**: a ledger intent (`ui/file_transfers.zig` `Intent`, keyed by its token) IS the transfer; every phase change goes through `Service.setState`, checked against `filebrowser/transfer.zig` `legal` (an illegal one is counted in `illegal_transitions`, logged, and still applied). A claim records its driver view (`Intent.claimant`), and admission is process-wide: `jobs.pumpCopyQueue` admits against `Service.foreignRunningDests` (other windows' submitted copies plus the service's own downloads), and `Service.pump` counts claimed mediated copies, so two windows pasting onto one disk take turns.
 
-**What is there stays until its successor is complete.** Replacing a folder (`dir_mode=replace`, on one host, never for a cut: that merges) builds the new one beside it and swaps the names (`mux/jobs/copy.zig` `replaceTree`); the old one goes to the trash, and what a killed one left the daemon settles (`sweepCopyTrees`, `Journal.settleTree`). Somebody who writes into the old folder meanwhile stops it: its listing is compared before and after the swap.
+**What is there stays until its successor is complete.** Replacing a folder (`dir_mode=replace`, on one host, never for a cut: that merges) builds the new one beside it and swaps the names (`mux/jobs/copy.zig` `replaceTree`); what a killed one left the daemon settles (`sweepCopyTrees`, `Journal.settleTree`). Somebody who writes into the old folder meanwhile stops it: its listing is compared before and after the swap.
+The old folder is never deleted: it goes to the trash, or, where the trash refuses it, stays beside the new one as
+"name (old)" and the result says so (`trash.putAway`). A daemon without the capability `replace_keeps_old` does
+delete it, and the conflict dialog says that instead (`conflict.Item.replaceWords`).
 An edit sync-back carries the version it was opened from (`transfer.OnlyIf`, in the job's `conflict`, capability
 `copy_only_if`; with an older daemon the window looks first, `file_transfers.Look`): a file changed there meanwhile
-fails with kind `"conflict"`, and only the Retry of a user who was told that drops the condition.
+fails with kind `"conflict:SIZE:MTIME"`, and the Retry of a user who was told that is against this version
+(`OnlyIf.asConflict`): a still later one is reported again.
 Four more rules keep the only copy of something, each with a test in `mux/jobs/oddfs_test.zig` or `smoke_fs`:
 - A failed transfer is continued only by a command that asks the same, move and no-replace included
   (`sameTransfer` in the daemon, `materializeUserBatchItemState` here).
-- Nothing that deletes a folder enters another disk in it (`tree.OtherDisk`); mounts, bind mounts and btrfs
-  subvolumes are refused by name before anything is deleted.
-- A move looks for the source's temporary name beside the copy before it deletes (`CrossCopy.isSource`): a network
-  mount answers from memory, so a copy that "checks out" may be the source itself.
+- Nothing that deletes a folder enters a mount in it (`tree.Obstacle`, from the mount table): refused by name
+  before anything is deleted, as a read-only btrfs snapshot is. Any other btrfs subvolume is a folder like the
+  rest; its device number differs, so never tell a mount by that alone.
+- A move looks for the source's temporary name in the copy before it deletes (`CrossCopy.isSource`, and
+  `sourceWithin` for a part of the source mounted deeper down): a network mount answers from memory, so a copy
+  that "checks out" may be the source itself.
 - A resumed copy drops nothing because its source is suddenly empty or another folder (`pruneStage`): that is what
   an unmounted disk looks like.
-A copy that succeeds but left something behind says so in the `text` of its `done` event (`Progress.lose`).
+A copy that succeeds but left something behind says so in the `text` of its `done` event (`Progress.lose`). What
+was in the target of a merge keeps its rights and attributes; only tags are joined (`CrossCopy.carryAttrs`).
 
 **A command on many entries goes through `opbatch.zig`**, which says once which entries stayed behind and why; `transfer_test.zig` runs these rules against two real daemons without a window.
 
