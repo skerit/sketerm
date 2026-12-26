@@ -936,6 +936,42 @@ test "a file gets its name back where a server allows no second name for one" {
     );
 }
 
+test "a cut that cannot go on after the copy leaves the source its name, or says which one it has" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\hidden() { sed 's/-1-[0-9a-f]*/-1/g'; }
+        \\# The server has room for the last file, and for nothing after it.
+        \\mkdir s small nas; k=0; for how in "$new" "$move"; do
+        \\  k=$((k+1)); mount -t tmpfs -o nr_inodes=90 none small; sshfs box:$PWD/small nas -o ssh_command=$PWD/sftp
+        \\  many s/$k; [ "$how" = "$new" ] || { mkdir small/$k; echo s/${k}4 > small/$k/4; }; rm -rf jobs
+        \\  held SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy s/$k nas/$k "$how"; i=0; while touch small/x$i 2>/dev/null; do i=$((i+1)); done
+        \\  rm hold; wait; sed "s,write .*/nas/,write ,;s,$PWD/,," said | hidden; echo $(ls s/$k | wc -l) here; rm small/x*; again cross_copy s/$k nas/$k "$how"; ls -A s; cat small/$k/* | wc -l
+        \\  umount nas; umount small
+        \\done
+        \\# The record cannot be saved.
+        \\mount -t tmpfs none small; many s/p; rm -rf jobs; mkdir jobs; mount -t tmpfs -o size=8k none jobs
+        \\held SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy s/p small/p "$new"; ls -A s | hidden; cat /dev/zero > jobs/full 2>/dev/null || :; rm hold; wait; ls -A s; umount jobs
+        \\# The source may not be deleted.
+        \\printf '#!/bin/sh\nexec %s -P remove\n' "$sftp" > kept; chmod +x kept; mkdir -p src far/q; echo f > far/q/f; sshfs box:$PWD/far src -o ssh_command=$PWD/kept
+        \\rm -rf jobs; job cross_copy src/q small/q "$new" | sed "s,delete .*/src/,delete src/," | hidden; ls -A far | hidden; umount src; sshfs box:$PWD/far src -o ssh_command=$PWD/sftp; again cross_copy src/q small/q "$new"; ls -A far
+        \\
+    ,
+        \\error: the copy is complete and installed; write .sketerm-look-1 on local: operation not permitted
+        \\24 here
+        \\done
+        \\24
+        \\error: the copy is complete and installed; write 2/.sketerm-look-1 on local: operation not permitted
+        \\24 here
+        \\done
+        \\24
+        \\.sketerm-move-1
+        \\p
+        \\error: the copy is complete and installed; delete src/.sketerm-move-1/f on local: permission denied; the source is called .sketerm-move-1 until this is tried again
+        \\.sketerm-move-1
+        \\done
+        \\
+    );
+}
+
 test "a cut into an overlay whose own layer got lost begins again" {
     try expect(broken_off ++
         \\over() { mount -t tmpfs none up; mkdir up/up up/work; mount -t overlay -o lowerdir=low,upperdir=up/up,workdir=up/work,userxattr none d/p/e 2>/dev/null || { echo skip; exit; }; }

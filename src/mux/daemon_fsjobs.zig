@@ -1001,6 +1001,13 @@ fn phaseNeedsSafetyRecovery(rec: fsjournal.Record) bool {
     return phase >= fsjournal.phaseRank("copied") and phase < fsjournal.phaseRank("source_deleted");
 }
 
+fn sayBrokenOff(job: *FsJob, rec: fsjournal.Record) void {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    w.print("this broke off three times; the source may be called {s} until it is tried again", .{std.fs.path.basename(rec.source_quarantine)}) catch {};
+    job.setMessage(w.buffered());
+}
+
 fn needsSafetyRecovery(fs_job_dir: []const u8, rec: fsjournal.Record) bool {
     if (!std.mem.eql(u8, rec.op, "cross_copy")) return false;
     if (rec.delete_src) return fsjournal.cancelRequested(fs_job_dir, rec.id) or phaseNeedsSafetyRecovery(rec);
@@ -1079,7 +1086,9 @@ pub fn restoreFsJobs(self: *Daemon) void {
             }
             if (cleanup_recovery and rec.recovery_attempts >= 3) {
                 const job = restoredFsJob(self, rec, op, .failed) orelse continue;
-                job.setMessage("source cleanup repeatedly crashed; quarantine retained");
+                // One that came to its end said itself why it stopped.
+                if (state == .failed) continue;
+                sayBrokenOff(job, rec);
                 setFsJobErrorKind(job, "permanent");
                 saveFsJob(self, job) catch {
                     job.terminal_pending = true;
@@ -1242,7 +1251,7 @@ pub fn restartCrashedFsJobs(self: *Daemon) void {
         if (rec.recovery_attempts >= 3) {
             old.restart_pending = false;
             old.state = .failed;
-            old.setMessage("source cleanup repeatedly crashed; quarantine retained");
+            sayBrokenOff(old, rec);
             setFsJobErrorKind(old, "permanent");
             old.terminal_pending = true;
             continue;

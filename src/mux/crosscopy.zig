@@ -185,6 +185,9 @@ const CrossCopy = struct {
     /// The folders that the source and the copy are in, by side, and the name of the source.
     home: [2][]const u8 = .{ "/", "/" },
     name: []const u8 = "",
+    /// The path of the source, and the one it has while its own name is taken away.
+    src_path: []const u8 = "",
+    hidden: []const u8 = "",
     /// The folder being copied and how many of its entries are begun, how many a sync vouched for, and how many
     /// were begun when a connection was lost, and with it `held`: nobody heard whether those got to the disk.
     tree: ?Tree = null,
@@ -344,26 +347,29 @@ const CrossCopy = struct {
         return self.fail_buf[0..self.fail_len];
     }
 
-    fn emitFailure(self: *const CrossCopy) u8 {
+    /// End the job with the reason. A source of which nothing is deleted has its own name again then, and of another
+    /// the message says which one it has: the next attempt looks for it there.
+    fn emitFailure(self: *CrossCopy) u8 {
         const phase = fsjob.durable_state.progress.phase.slice();
         _ = durableCancelRequested(self.journal_dir, self.job_id);
         if (fsjob.durable_state.cancel_requested and fsjournal.phaseRank(phase) < fsjournal.phaseRank("deleting")) {
             return cancelCleanupRetry("cancel requested; resolving the durable source state");
         }
+        const deleting = fsjournal.phaseRank(phase) >= fsjournal.phaseRank("quarantined");
+        const hidden = self.hidden.len > 0 and !self.retryable_transport and
+            (deleting or !self.restoreQuarantine(self.src_path, self.hidden)) and self.present(.src, self.hidden) orelse true;
         if (needsCleanupRetry(self.move, self.retryable_transport, phase)) {
             return cancelCleanupRetry(self.failedReason());
         }
-        if (self.move and !self.unproven and fsjournal.phaseRank(phase) >= fsjournal.phaseRank("copied")) {
-            // Past "copied" the destination is verified and installed
-            // under its final name; only source cleanup remains. A bare
-            // "failed" here reads as data loss, which it is not.
-            var buf: [400]u8 = undefined;
-            var w = std.Io.Writer.fixed(&buf);
-            w.print("the copy is complete and installed; {s}", .{self.failedReason()}) catch
-                return emitError(self.failedReason());
-            return emitErrorKind(if (self.retryable_transport) "transport" else "permanent", w.buffered());
-        }
-        return emitErrorKind(if (self.retryable_transport) "transport" else self.fail_kind, self.failedReason());
+        // Past "copied" the destination is verified and installed
+        // under its final name; only source cleanup remains. A bare
+        // "failed" here reads as data loss, which it is not.
+        const installed = self.move and !self.unproven and fsjournal.phaseRank(phase) >= fsjournal.phaseRank("copied");
+        var buf: [fsjob.MESSAGE_MAX]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        w.print("{s}{s}", .{ if (installed) "the copy is complete and installed; " else "", self.failedReason() }) catch {};
+        if (hidden) w.print("; the source is called {s} until this is tried again", .{std.fs.path.basename(self.hidden)}) catch {};
+        return emitErrorKind(if (self.retryable_transport) "transport" else if (installed) "permanent" else self.fail_kind, w.buffered());
     }
 
     /// Emit a progress line carrying a human note. The daemon keeps the
@@ -2287,7 +2293,14 @@ const CrossCopy = struct {
             if (self.unsettled and !self.settle()) return false;
         } else if (self.unsettled or self.diskOf(.dst, folder).kind == .other) {
             const written = self.last_len > 0;
-            if (!self.syncNew(if (written) self.last_buf[0..self.last_len] else folder) and (written or self.retryable_transport)) return false;
+            if (!self.syncNew(if (written) self.last_buf[0..self.last_len] else folder) and (written or self.retryable_transport)) {
+                const room = if (self.retryable_transport) null else self.dst.statFs(folder) catch null;
+                if (room != null and room.?.bavail == 0) {
+                    self.fail_len = 0;
+                    self.fail("{s}: no space left at the destination", .{tailOf(folder)});
+                }
+                return false;
+            }
         }
         for (self.far.items) |far| {
             if (self.diskOf(.dst, far.path).kind == .other and !self.syncNew(far.path) and self.retryable_transport) return false;
@@ -3032,6 +3045,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         .only_if = OnlyIf.parse(spec.conflict),
         .home = .{ parentOf(spec.src), parentOf(spec.dst) },
         .name = std.fs.path.basename(spec.src),
+        .src_path = spec.src,
         .progress = .{
             // Seed the journaled counters ONLY when the byte copy is
             // being skipped (resume_phase > 0: cleanup-phase recovery).
@@ -3125,6 +3139,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     if (spec.delete_src and resume_phase >= fsjournal.phaseRank("copied") and durable.quarantine.len > 0) {
         if (cc.statProbe(.src, arena.allocator(), durable.quarantine) != null) {
             active_src = durable.quarantine;
+            cc.hidden = durable.quarantine;
             captured = true;
             _ = arena.reset(.retain_capacity);
         } else if (resume_phase >= fsjournal.phaseRank("quarantined") and CrossCopy.isNoEnt(cc.src)) {
@@ -3146,9 +3161,8 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         }
     }
     if (spec.delete_src and resume_phase >= fsjournal.phaseRank("copied") and !cc.stillThere(spec)) {
-        if (cc.retryable_transport or !captured) return cc.emitFailure();
+        if (cc.retryable_transport or !captured or resume_phase == fsjournal.phaseRank("copied")) return cc.emitFailure();
         if (!cc.restoreQuarantine(spec.src, durable.quarantine)) return cc.emitFailure();
-        if (resume_phase == fsjournal.phaseRank("copied")) return cc.emitFailure();
         // A part of it may be deleted, and nobody can say of what is left whether that has a copy.
         cc.progress.tell("the rest of {s} was not moved: its copy is gone; is its disk mounted?", .{cc.name});
         if (!persistCrossPhase(spec, "source_deleted", &cc.progress, durable))
@@ -3286,7 +3300,6 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         cc.again = if (spec.no_replace and cc.asCopied(spec.dst, durable)) .ours else .theirs;
         if (!cc.copyAll(true, &manifest, root, active_src, spec.dst, many)) {
             cc.unproven = true;
-            if (captured and !cc.retryable_transport and !cc.canceled()) _ = cc.restoreQuarantine(spec.src, durable.quarantine);
             return cc.emitFailure();
         }
     } else if (resume_phase == 0 and !cc.copyAll(spec.@"resume", &manifest, root, active_src, copy_dst, many)) {
@@ -3360,7 +3373,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             return emitError("copy completed but its durable move phase could not be saved");
         if (!cc.quarantineSource(spec.src, durable)) return cc.emitFailure();
         active_src = durable.quarantine;
-        captured = true;
+        cc.hidden = durable.quarantine;
     }
     // Test hook: hold the captured quarantine observable (journal still
     // "copied") so a rig can land a durable cancel deterministically
@@ -3374,8 +3387,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         // source away took the copy too. Nothing is deleted yet: give it back.
         if (!cc.retryable_transport) {
             cc.fail_len = 0;
-            if (cc.restoreQuarantine(spec.src, durable.quarantine))
-                cc.fail("nothing was moved: {s} does not keep the copy; is it the source under another name?", .{tailOf(spec.dst)});
+            cc.fail("nothing was moved: {s} does not keep the copy; is it the source under another name?", .{tailOf(spec.dst)});
         }
         return cc.emitFailure();
     }
@@ -3383,7 +3395,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         cc.unproven = true;
         if (cc.retryable_transport) return cc.emitFailure();
         if (!late) {
-            if (cc.restoreQuarantine(spec.src, durable.quarantine)) _ = cc.nothingMoved(overlap, spec.dst);
+            _ = cc.nothingMoved(overlap, spec.dst);
             return cc.emitFailure();
         }
         // A part of it may be deleted already. What is left gets its name back.
@@ -3392,8 +3404,8 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     if (!cc.seal(if (tree and !spec.no_replace) spec.dst else cc.home[1])) return cc.emitFailure();
     if (!late) {
         if (!persistCrossPhase(spec, "quarantined", &cc.progress, durable)) {
-            if (captured) _ = cc.restoreQuarantine(spec.src, durable.quarantine);
-            return emitError("source quarantined but its durable phase could not be saved");
+            cc.fail("the record of the job could not be saved", .{});
+            return cc.emitFailure();
         }
     }
     if (cc.canceled())
@@ -3402,7 +3414,10 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         switch (commitDeleting(spec, &cc.progress, durable)) {
             .committed => {},
             .canceled => return finishMoveCancellation(allocator, cancellationSpec(spec, "quarantined", durable, &cc.progress)),
-            .failed => return emitError("source cleanup could not persist its cancellation boundary"),
+            .failed => {
+                cc.fail("the record of the job could not be saved", .{});
+                return cc.emitFailure();
+            },
         }
     }
     // Past this durable boundary a tree may be partially removed. A

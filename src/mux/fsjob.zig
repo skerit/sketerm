@@ -311,7 +311,7 @@ pub fn emit(value: anytype) void {
 }
 
 /// The longest message a job reports; it may quote a file name.
-const MESSAGE_MAX = 512;
+pub const MESSAGE_MAX = 512;
 /// The longest `Progress.lostText`.
 const LOST_MAX = 900;
 
