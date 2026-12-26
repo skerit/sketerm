@@ -966,7 +966,7 @@ const OwnRequestProbe = struct {
 /// A helper started with these arguments must refuse to start (exit 2)
 /// without ever binding its socket: a malformed route never browses.
 fn expectHelperRefuses(exe: [*:0]const u8, sock: [*:0]const u8, cache: [*:0]const u8, tail: []const [*:0]const u8, comptime what: []const u8) void {
-    const pid = spawnHelperArgs(exe, sock, cache, tail);
+    const pid = spawnHelper(exe, sock, cache, tail, true);
     g_pid = pid;
     const deadline = nowMs() + 20_000;
     var status: c_int = 0;
@@ -1356,6 +1356,9 @@ const CkState = struct {
 const Client = struct {
     gpa: std.mem.Allocator,
     fd: c_int,
+    /// Where its helper listens, and that helper.
+    sock: [96:0]u8 = @splat(0),
+    helper: c.pid_t = -1,
     in: std.ArrayList(u8) = .empty,
 
     /// Stage fc: the last `ev_fedcm_dialog` and `ev_fedcm_closed`.
@@ -1834,6 +1837,65 @@ const Client = struct {
     cap_body_seq: u32 = 0,
     net_log_raw: std.ArrayList(u8) = .empty,
     net_log_seq: u32 = 0,
+
+    const Launch = struct {
+        /// What its hello_ack must offer.
+        needs: []const proto.Cap = &.{},
+        /// The data folder, when it was prepared or is shared by two helpers.
+        cache: ?[:0]const u8 = null,
+        args: []const [*:0]const u8 = &.{"--ozone-platform=headless"},
+        no_gpu: bool = false,
+    };
+
+    /// A helper of the stage's own and its first client, which said hello:
+    /// `name`.sock and `name`-cache in `dir`. End with `stop` or `leave`.
+    fn launch(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8, name: []const u8, o: Launch) Client {
+        var cl = Client{ .gpa = gpa, .fd = -1 };
+        const sock = std.fmt.bufPrintSentinel(&cl.sock, "{s}/{s}.sock", .{ dir, name }, 0) catch fail("socket path");
+        var cache_buf: [96]u8 = undefined;
+        const cache = o.cache orelse std.fmt.bufPrintSentinel(&cache_buf, "{s}/{s}-cache", .{ dir, name }, 0) catch fail("cache path");
+        mkdirZ(cache);
+        cl.helper = spawnHelper(exe, sock.ptr, cache.ptr, o.args, o.no_gpu);
+        g_pid = cl.helper;
+        cl.hello(name);
+        for (o.needs) |cap| if (!cl.acks(cap)) {
+            std.debug.print("smoke-web: {s}: hello_ack lacks {t}\n", .{ name, cap });
+            fail("a capability the stage needs is missing");
+        };
+        return cl;
+    }
+
+    /// One more client of the same helper.
+    fn join(self: *const Client, name: []const u8) Client {
+        var cl = Client{ .gpa = self.gpa, .fd = -1, .sock = self.sock, .helper = self.helper };
+        cl.hello(name);
+        return cl;
+    }
+
+    fn hello(self: *Client, name: []const u8) void {
+        self.fd = connectWithRetry(&self.sock, std.mem.sliceTo(&self.sock, 0).len);
+        self.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = name });
+        if (self.waitSeq(&self.ack_proto, 0, 20_000) and self.ack_proto == proto.PROTO_VERSION) return;
+        say(name);
+        fail("no hello_ack");
+    }
+
+    /// `view_id`, with its first buffer.
+    fn openView(self: *Client, w: u16, h: u16) void {
+        self.send(proto.ViewCreate{ .view = view_id, .w = w, .h = h, .scale_x1000 = 1000, .context = 0 });
+        if (!self.waitBufferAfter(0, 20_000)) fail("no frame_buffer for the new view");
+    }
+
+    /// Close the view and go: the helper must end by itself, cleanly.
+    fn stop(self: *Client, what: []const u8) void {
+        self.send(proto.ViewDestroy{ .view = view_id });
+        self.leave(what);
+    }
+
+    fn leave(self: *Client, what: []const u8) void {
+        self.deinit();
+        reapHelperTimeout(self.helper, what, 30_000);
+    }
 
     fn deinit(self: *Client) void {
         self.cap_list_raw.deinit(self.gpa);
@@ -3251,23 +3313,13 @@ fn connectWithRetry(path: [*:0]const u8, path_len: usize) c_int {
     };
 }
 
-/// Fork+exec one helper. `extra` is a single additional argv entry (the
-/// ozone pin, or "--disable-gpu"), and `no_gpu` sets the environment
-/// switch that makes the helper refuse the GPU path outright.
-///
-/// Stripping the inherited proxy environment is not optional: every
-/// fixture this rig serves is on loopback, and a developer environment
-/// that exports `HTTP_PROXY` / `HTTPS_PROXY` sends them through it.
-/// Chromium's implicit bypass covers a literal `127.0.0.1` url but NOT a
-/// named host mapped there by `--host-resolver-rules`, so the https
-/// fixtures lose their TLS handshake to a CONNECT the proxy cannot
-/// complete and no certificate error ever reaches the client (stage 40).
-/// It is done by environment rather than with `--no-proxy-server`
-/// because that switch also disables the INSTANCE proxy (`--proxy`)
-/// stage 26 configures, and this rig has to test proxying while not
-/// being proxied itself.
-/// Drop an inherited proxy environment in the forked child (see the
-/// docblock above); one home for both spawners.
+/// Drop an inherited proxy environment in the forked child: every fixture
+/// this rig serves is on loopback, and Chromium's implicit bypass covers a
+/// literal `127.0.0.1` url but NOT a named host mapped there by
+/// `--host-resolver-rules`, so the https fixtures lose their TLS handshake
+/// to a CONNECT the proxy cannot complete and no certificate error ever
+/// reaches the client (stage 40). Not `--no-proxy-server`: that switch also
+/// disables the INSTANCE proxy (`--proxy`) stage 26 configures.
 fn scrubProxyEnv() void {
     for ([_][*:0]const u8{
         "http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy",
@@ -3275,27 +3327,17 @@ fn scrubProxyEnv() void {
     }) |name| _ = unsetEnv(name);
 }
 
-fn spawnHelper(
-    exe: [*:0]const u8,
-    sock: [*:0]const u8,
-    cache: [*:0]const u8,
-    extra: ?[*:0]const u8,
-    extra2: ?[*:0]const u8,
-    no_gpu: bool,
-) c.pid_t {
+/// Fork+exec one helper with `args` after its socket and data folder.
+/// `no_gpu` sets the switch that makes it refuse the GPU path outright.
+fn spawnHelper(exe: [*:0]const u8, sock: [*:0]const u8, cache: [*:0]const u8, args: []const [*:0]const u8, no_gpu: bool) c.pid_t {
     const pid = c.fork();
     if (pid < 0) fail("fork");
     if (pid != 0) return pid;
     if (no_gpu) _ = c.setenv("SKETERM_WEB_GPU", "0", 1);
     scrubProxyEnv();
-    var vec: [10:null]?[*:0]const u8 = @splat(null);
-    var n: usize = 0;
-    for ([_]?[*:0]const u8{ exe, "--socket", sock, "--cache-dir", cache, extra, extra2 }) |a| {
-        if (a) |arg| {
-            vec[n] = arg;
-            n += 1;
-        }
-    }
+    var vec: [12:null]?[*:0]const u8 = @splat(null);
+    for ([_][*:0]const u8{ exe, "--socket", sock, "--cache-dir", cache }, 0..) |arg, i| vec[i] = arg;
+    for (args, 5..) |arg, i| vec[i] = arg;
     _ = c.execv(exe, @ptrCast(@constCast(&vec)));
     c._exit(127);
     unreachable;
@@ -3316,11 +3358,6 @@ fn waitProbeHost(probe: *ProxyProbe, cl: *Client, expected: []const u8, timeout_
         cl.pump(100);
     }
     return false;
-}
-
-/// Bring a helper down by EXACT pid after its client disconnected.
-fn reapHelper(pid: c.pid_t, what: []const u8) void {
-    reapHelperTimeout(pid, what, 10_000);
 }
 
 /// Reap by exact pid and demand a CLEAN death: neither a signal nor a
@@ -4115,21 +4152,8 @@ fn runNetChangeStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8
     {
         _ = c.setenv("SKETERM_WEB_FAULT_NET_CHANGED", "1", 1);
         defer _ = unsetEnv("SKETERM_WEB_FAULT_NET_CHANGED");
-        var cache_buf: [4096]u8 = undefined;
-        const cache_dir = std.fmt.bufPrintSentinel(&cache_buf, "{s}/nc1-cache", .{dir}, 0) catch fail("stage nc cache path");
-        mkdirZ(cache_dir);
-        var sock_buf: [96]u8 = undefined;
-        const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/nc1.sock", .{dir}, 0) catch fail("stage nc sock");
-        const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-        var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-        {
-            const d = nowMs() + 15_000;
-            while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-        }
-        if (!cl.acks(.load_retry)) fail("stage nc: hello_ack lacks the load-retry capability");
-        cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-        if (!cl.waitBufferAfter(0, 20_000)) fail("stage nc: no frame_buffer for the view");
+        var cl = Client.launch(gpa, exe, dir, "nc1", .{ .needs = &.{.load_retry} });
+        cl.openView(640, 480);
 
         const errs0 = cl.load_err_seq;
         const retry0 = cl.load_retry_seq;
@@ -4148,30 +4172,15 @@ fn runNetChangeStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8
         if (cl.load_retry_seq != retry0 + 1) fail("stage nc: a plain load reported a retry");
         pass("stage nc a network change under a main-frame load is retried once and reported as a retry, not a failure");
 
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        cl.pump(500);
-        cl.deinit();
-        reapHelper(pid, "stage nc (one blink)");
+        cl.stop("stage nc (one blink)");
     }
 
     // -- consecutive failures: bounded retry, then a fresh hard reload --
     {
         _ = c.setenv("SKETERM_WEB_FAULT_NET_CHANGED", "3", 1);
         defer _ = unsetEnv("SKETERM_WEB_FAULT_NET_CHANGED");
-        var cache_buf: [4096]u8 = undefined;
-        const cache_dir = std.fmt.bufPrintSentinel(&cache_buf, "{s}/nc2-cache", .{dir}, 0) catch fail("stage nc cache path");
-        mkdirZ(cache_dir);
-        var sock_buf: [96]u8 = undefined;
-        const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/nc2.sock", .{dir}, 0) catch fail("stage nc sock");
-        const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-        var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-        {
-            const d = nowMs() + 15_000;
-            while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-        }
-        cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-        if (!cl.waitBufferAfter(0, 20_000)) fail("stage nc: no frame_buffer for the second view");
+        var cl = Client.launch(gpa, exe, dir, "nc2", .{});
+        cl.openView(640, 480);
 
         const served0 = srv.path_hits.load(.acquire);
         const errs0 = cl.load_err_seq;
@@ -4190,10 +4199,7 @@ fn runNetChangeStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8
         if (cl.load_retry_seq != retry0 + 2 or cl.load_err_seq != errs0 + 1) fail("stage nc: hard reload did not renew the retry budget");
         pass("stage nc retry is bounded and hard reload restores its one-shot budget");
 
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        cl.pump(500);
-        cl.deinit();
-        reapHelper(pid, "stage nc (two blinks)");
+        cl.stop("stage nc (two blinks)");
     }
 }
 
@@ -4212,16 +4218,7 @@ fn runRefusedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     const refused = std.fmt.bufPrint(&refused_buf, "http://localhost:{d}/refused", .{srv.lis.port}) catch unreachable;
     var page_buf: [96]u8 = undefined;
     const page = std.fmt.bufPrint(&page_buf, "http://127.0.0.1:{d}/page", .{srv.lis.port}) catch unreachable;
-    var cache_buf: [4096]u8 = undefined;
-    const cache_dir = std.fmt.bufPrintSentinel(&cache_buf, "{s}/rd-cache", .{dir}, 0) catch fail("stage rd cache path");
-    mkdirZ(cache_dir);
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/rd.sock", .{dir}, 0) catch fail("stage rd sock");
-    const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-    if (!cl.waitSeq(&cl.ack_proto, 0, 15_000)) fail("stage rd: handshake");
+    var cl = Client.launch(gpa, exe, dir, "rd", .{});
 
     const Rig = struct {
         fn open(client: *Client, view: u32, url: []const u8) void {
@@ -4279,10 +4276,7 @@ fn runRefusedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     if (srv.path_hits.load(.acquire) != 0) fail("stage rd: a refused document was requested all the same");
     pass("stage rd a refused document is told at once to the client that asked for it, and only then");
 
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    cl.pump(500);
-    cl.deinit();
-    reapHelper(pid, "stage rd");
+    cl.stop("stage rd");
 }
 
 /// Forty decoded pictures of 2000x1500 scrolled past: more shared memory than a container's /dev/shm holds.
@@ -4309,8 +4303,8 @@ fn runSmallShmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8)
     defer http.shutdown();
     var url_buf: [128]u8 = undefined;
     const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{http.lis.port}) catch fail("small /dev/shm: url");
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/shm.sock", .{dir}, 0) catch fail("small /dev/shm: socket path");
+    var cl = Client{ .gpa = gpa, .fd = -1 };
+    const sock = std.fmt.bufPrintSentinel(&cl.sock, "{s}/shm.sock", .{dir}, 0) catch fail("small /dev/shm: socket path");
     var cache_buf: [96]u8 = undefined;
     const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/shm-cache", .{dir}, 0) catch fail("small /dev/shm: cache path");
 
@@ -4320,7 +4314,7 @@ fn runSmallShmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8)
     if (pid == 0) {
         if (!userns.enter() or !userns.tmpfs("/dev/shm", "size=64m")) c._exit(NO_NAMESPACE);
         // `spawnHelper` forks, so this process only waits for its result.
-        const helper = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, true);
+        const helper = spawnHelper(exe, sock.ptr, cache.ptr, &.{"--ozone-platform=headless"}, true);
         var status: c_int = 0;
         while (c.waitpid(helper, &status, 0) != helper) {}
         c._exit(if (status == 0) 0 else 1);
@@ -4333,17 +4327,14 @@ fn runSmallShmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8)
         say("smoke-web: NOTE small /dev/shm stage skipped (no unprivileged user namespaces)");
         return;
     }
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-shm" });
-    if (!cl.waitSeq(&cl.ack_proto, 0, 15_000)) fail("small /dev/shm: handshake");
+    cl.helper = pid;
+    cl.hello("shm");
     cl.send(proto.ViewCreateUrl{ .view = view_id, .w = 1280, .h = 800, .scale_x1000 = 1000, .context = 0, .url = url });
     const deadline = nowMs() + 90_000;
     while (!cl.crashed and nowMs() < deadline and !std.mem.eql(u8, cl.titleSlice(), "heavy:done")) cl.pump(50);
     if (cl.crashed) fail("small /dev/shm: the page's renderer died");
     if (!std.mem.eql(u8, cl.titleSlice(), "heavy:done")) fail("small /dev/shm: the page never finished");
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    cl.deinit();
-    reapHelperTimeout(pid, "small /dev/shm", 15_000);
+    cl.stop("small /dev/shm");
     pass("a page heavier than a container's /dev/shm of 64 MB lives");
 }
 
@@ -4360,15 +4351,7 @@ fn runLifecycleStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8
     defer opener.shutdown();
     var url_buf: [128]u8 = undefined;
     const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{opener.lis.port}) catch fail("lifecycle: opener URL");
-    var cache_buf: [4096]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/lifecycle-cache", .{dir}, 0) catch fail("lifecycle: cache path");
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/lifecycle.sock", .{dir}, 0) catch fail("lifecycle: socket path");
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-lifecycle" });
-    if (!cl.waitSeq(&cl.ack_proto, 0, 15_000)) fail("lifecycle: handshake");
+    var cl = Client.launch(gpa, exe, dir, "lifecycle", .{});
     var policy = proto.NetPolicySet{
         .view = view_id,
         .serial = 1,
@@ -4424,9 +4407,7 @@ fn runLifecycleStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8
     if (!cl.waitSeq(&cl.stream_open_seq, 0, 15_000) or !cl.stream_open_ok) fail("lifecycle: popup stream did not open");
     // Exercise accepts while the poll set also contains a stream socket.
     for (0..8) |_| {
-        var joined = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        joined.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "lifecycle-join" });
-        if (!joined.waitSeq(&joined.ack_proto, 0, 15_000)) fail("lifecycle: joining connection was lost");
+        var joined = cl.join("lifecycle-join");
         joined.deinit();
     }
     _ = cl.evalWaitView(popup, "setTimeout(()=>window.close(),50);1", false, 15_000);
@@ -4460,9 +4441,7 @@ fn runLifecycleStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8
     if (!std.mem.eql(u8, bytes[0..n], download_bytes)) fail("lifecycle: preserved download content differs");
     pass("lifecycle discard preserves held downloads and remaps their live browser");
     cl.send(proto.ViewDestroy{ .view = dl_view });
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    cl.deinit();
-    reapHelper(pid, "lifecycle");
+    cl.stop("lifecycle");
 }
 
 // ---------------------------------------------------------------------
@@ -4678,19 +4657,7 @@ fn runCaptureStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     if (!srv.start()) fail("stage cap: loopback HTTP server would not start");
     defer srv.deinit(gpa);
 
-    var cache_buf: [4096]u8 = undefined;
-    const cache_dir = std.fmt.bufPrintSentinel(&cache_buf, "{s}/cap-cache", .{dir}, 0) catch fail("stage cap cache path");
-    mkdirZ(cache_dir);
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/cap.sock", .{dir}, 0) catch fail("stage cap sock");
-    const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-    {
-        const d = nowMs() + 15_000;
-        while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-    }
-    if (!cl.acks(.capture)) fail("stage cap: hello_ack lacks the capture capability");
+    var cl = Client.launch(gpa, exe, dir, "cap", .{ .needs = &.{.capture} });
 
     var page_buf: [96]u8 = undefined;
     const page_url = std.fmt.bufPrint(&page_buf, "http://127.0.0.1:{d}/cap", .{srv.lis.port}) catch fail("stage cap url");
@@ -4915,10 +4882,7 @@ fn runCaptureStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     }
     pass("stage cap-g clear frees up to a cursor and gives the bytes back; disable keeps what is held and records nothing new");
 
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    cl.pump(500);
-    cl.deinit();
-    reapHelper(pid, "stage cap");
+    cl.stop("stage cap");
 }
 
 /// Stage 22j3: an offer nobody answers expires (`download_hold_ms`,
@@ -4934,21 +4898,8 @@ fn runDownloadHoldStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const
     const HOLD_MS: i64 = 1_500;
     _ = c.setenv("SKETERM_WEB_DOWNLOAD_HOLD_MS", "1500", 1);
     defer _ = unsetEnv("SKETERM_WEB_DOWNLOAD_HOLD_MS");
-    var cache_buf: [4096]u8 = undefined;
-    const cache_dir = std.fmt.bufPrintSentinel(&cache_buf, "{s}/dlhold-cache", .{dir}, 0) catch fail("stage 22j3 cache path");
-    mkdirZ(cache_dir);
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/dlhold.sock", .{dir}, 0) catch fail("stage 22j3 sock");
-    const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-    {
-        const d = nowMs() + 15_000;
-        while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-    }
-    if (!cl.acks(.downloads)) fail("stage 22j3: hello_ack lacks the downloads capability");
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-    if (!cl.waitBufferAfter(0, 20_000)) fail("stage 22j3: no frame_buffer for the view");
+    var cl = Client.launch(gpa, exe, dir, "dlhold", .{ .needs = &.{.downloads} });
+    cl.openView(640, 480);
 
     cl.navigate(download_page);
     const offer0 = cl.dl_offer_seq;
@@ -4975,7 +4926,7 @@ fn runDownloadHoldStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const
     // filesystem a moment and then insist nothing is left.
     cl.pump(1_000);
     var trash_buf: [128:0]u8 = undefined;
-    const trash = std.fmt.bufPrintSentinel(&trash_buf, "/tmp/sketerm-webdl-cancel-{d}-{d}.part", .{ pid, id }, 0) catch fail("stage 22j3 path");
+    const trash = std.fmt.bufPrintSentinel(&trash_buf, "/tmp/sketerm-webdl-cancel-{d}-{d}.part", .{ cl.helper, id }, 0) catch fail("stage 22j3 path");
     if (c.access(trash.ptr, c.F_OK) == 0) {
         _ = c.unlink(trash.ptr);
         fail("stage 22j3: the expiry left its throwaway download file in /tmp");
@@ -4987,13 +4938,7 @@ fn runDownloadHoldStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const
     if (!cl.waitDamageAfter(dmg, 20_000)) fail("stage 22j3: the helper stopped serving after the hold expiry");
     pass("stage 22j3 an unanswered download offer expires into a failed frame and leaves no file behind");
 
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    {
-        const d = nowMs() + 1_500;
-        while (nowMs() < d) cl.pump(50);
-    }
-    cl.deinit();
-    reapHelperTimeout(pid, "stage 22j3 helper", 30_000);
+    cl.stop("stage 22j3 helper");
 }
 
 fn runWebrequestStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
@@ -5035,16 +4980,7 @@ fn runWebrequestStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
     // released the held request.
     {
         _ = c.setenv("SKETERM_WEB_WREQ_TIMEOUT_MS", "20000", 1);
-        var sock_buf: [96]u8 = undefined;
-        const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/wq1.sock", .{dir}, 0) catch fail("stage 34 sock");
-        const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-        var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-        {
-            const d = nowMs() + 15_000;
-            while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-        }
-        if (!cl.acks(.webext)) fail("stage 34: hello_ack lacks the webext capability");
+        var cl = Client.launch(gpa, exe, dir, "wq1", .{ .cache = cache_dir, .needs = &.{.webext} });
 
         cl.send(proto.WebextSet{ .id = ext_id, .dir = ext_dir, .enabled = 1 });
         {
@@ -5063,8 +4999,7 @@ fn runWebrequestStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
             while (nowMs() < d) cl.pump(50);
         }
 
-        cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-        if (!cl.waitBufferAfter(0, 20_000)) fail("stage 34: no frame_buffer for the page view");
+        cl.openView(640, 480);
 
         // -- 34a: cancel, redirect, header modification ---------------
         cl.resetTitle();
@@ -5126,28 +5061,14 @@ fn runWebrequestStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
         }
         pass("stage 34b held request released when the extension is removed mid-flight");
 
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        {
-            const d = nowMs() + 2500;
-            while (nowMs() < d) cl.pump(50);
-        }
-        cl.deinit();
-        reapHelperTimeout(pid, "stage 34 helper 1", 30_000);
+        cl.stop("stage 34 helper 1");
     }
 
     // ── Helper 2: a SHORT fail-open deadline, so the timeout itself is
     // what releases the request — and releases it open.
     {
         _ = c.setenv("SKETERM_WEB_WREQ_TIMEOUT_MS", "400", 1);
-        var sock_buf: [96]u8 = undefined;
-        const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/wq2.sock", .{dir}, 0) catch fail("stage 34 sock2");
-        const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-        var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-        {
-            const d = nowMs() + 15_000;
-            while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-        }
+        var cl = Client.launch(gpa, exe, dir, "wq2", .{ .cache = cache_dir });
         cl.send(proto.WebextSet{ .id = ext_id, .dir = ext_dir, .enabled = 1 });
         {
             const d = nowMs() + 5_000;
@@ -5159,8 +5080,7 @@ fn runWebrequestStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
             while (nowMs() < d) cl.pump(50);
         }
 
-        cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-        if (!cl.waitBufferAfter(0, 20_000)) fail("stage 34c: no frame_buffer");
+        cl.openView(640, 480);
         cl.resetTitle();
         cl.send(proto.Navigate{ .view = view_id, .url = page_c });
         // The extension is untouched: only the deadline can answer, and
@@ -5184,13 +5104,7 @@ fn runWebrequestStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
         pass("stage 34c a never-answering listener times out and fails OPEN, never cancels");
 
         cl.send(proto.WebextRemove{ .id = ext_id });
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        {
-            const d = nowMs() + 2500;
-            while (nowMs() < d) cl.pump(50);
-        }
-        cl.deinit();
-        reapHelperTimeout(pid, "stage 34 helper 2", 30_000);
+        cl.stop("stage 34 helper 2");
     }
     _ = unsetEnv("SKETERM_WEB_WREQ_TIMEOUT_MS");
 }
@@ -5417,17 +5331,7 @@ fn runExtApiStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
     var url_buf: [96]u8 = undefined;
     const page = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/x/page", .{srv.lis.port}) catch fail("url");
 
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/xa.sock", .{dir}, 0) catch fail("stage 43 sock");
-    const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-    {
-        const d = nowMs() + 15_000;
-        while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-    }
-    if (!cl.acks(.webext)) fail("stage 43: hello_ack lacks the webext capability");
-    if (!cl.acks(.webext_events)) fail("stage 43: hello_ack lacks the webext-events capability");
+    var cl = Client.launch(gpa, exe, dir, "xa", .{ .cache = cache_dir, .needs = &.{ .webext, .webext_events } });
     inline for (.{ .{ "xafixturea", "a" }, .{ "xafixtureb", "b" } }) |ext| {
         cl.we_ok = 0xff;
         cl.send(proto.WebextSet{ .id = ext[0], .dir = if (std.mem.eql(u8, ext[1], "a")) a_dir else b_dir, .enabled = 1 });
@@ -5443,8 +5347,7 @@ fn runExtApiStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         const d = nowMs() + 2500;
         while (nowMs() < d) cl.pump(50);
     }
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-    if (!cl.waitBufferAfter(0, 20_000)) fail("stage 43: no frame_buffer for the page view");
+    cl.openView(640, 480);
     cl.sendTabs(&.{.{ .id = 1, .view = view_id, .active = true, .url = page, .title = "xa" }});
     cl.resetTitle();
     cl.send(proto.Navigate{ .view = view_id, .url = page });
@@ -5481,13 +5384,7 @@ fn runExtApiStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
 
     cl.send(proto.WebextRemove{ .id = "xafixturea" });
     cl.send(proto.WebextRemove{ .id = "xafixtureb" });
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    {
-        const d = nowMs() + 2500;
-        while (nowMs() < d) cl.pump(50);
-    }
-    cl.deinit();
-    reapHelperTimeout(pid, "stage 43 helper", 30_000);
+    cl.stop("stage 43 helper");
 }
 
 // ---------------------------------------------------------------------
@@ -5556,9 +5453,6 @@ fn runGmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void 
     const data_dir = std.fmt.bufPrintSentinel(&data_buf, "{s}/gmdata", .{dir}, 0) catch fail("stage 44 data path");
     mkdirZ(data_dir);
     _ = c.setenv("XDG_DATA_HOME", data_dir.ptr, 1);
-    var cache_buf: [4096]u8 = undefined;
-    const cache_dir = std.fmt.bufPrintSentinel(&cache_buf, "{s}/gmcache", .{dir}, 0) catch fail("stage 44 cache path");
-    mkdirZ(cache_dir);
     var srv = GmServer{};
     if (!srv.start()) fail("stage 44: loopback HTTP server would not start");
     defer srv.deinit();
@@ -5568,21 +5462,11 @@ fn runGmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void 
     // Two helper runs over one data dir: values survive a reload in one
     // helper AND a helper restart.
     var runs: u32 = 0;
-    for ([_][]const u8{ "gm1.sock", "gm2.sock" }) |sock_name| {
-        var sock_buf: [96]u8 = undefined;
-        const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/{s}", .{ dir, sock_name }, 0) catch fail("stage 44 sock");
-        const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-        var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-        {
-            const d = nowMs() + 15_000;
-            while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-        }
-        if (!cl.acks(.userscripts_gm)) fail("stage 44: hello_ack lacks the userscripts-gm capability");
+    for ([_][]const u8{ "gm1", "gm2" }) |name| {
+        var cl = Client.launch(gpa, exe, dir, name, .{ .needs = &.{.userscripts_gm} });
         const scripts = [_]proto.UsScript{.{ .id = 7, .source = .{ .s = gm_script } }};
         cl.send(proto.UsScriptSet{ .scripts = &scripts });
-        cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-        if (!cl.waitBufferAfter(0, 20_000)) fail("stage 44: no frame_buffer for the page view");
+        cl.openView(640, 480);
         const loads: u32 = if (runs == 0) 2 else 1;
         var i: u32 = 0;
         while (i < loads) : (i += 1) {
@@ -5612,13 +5496,7 @@ fn runGmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void 
             const d = nowMs() + 800;
             while (nowMs() < d) cl.pump(50);
         }
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        {
-            const d = nowMs() + 1500;
-            while (nowMs() < d) cl.pump(50);
-        }
-        cl.deinit();
-        reapHelperTimeout(pid, "stage 44 helper", 30_000);
+        cl.stop("stage 44 helper");
     }
     pass("stage 44 userscripts: GM values persist across reload and helper restart, GM_addStyle/GM_info/@grant gate, GM_xmlhttpRequest with @connect enforced, all under script-src 'none'");
 }
@@ -5657,17 +5535,7 @@ fn runWebextStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
 
     // ── Run 1: injection + messaging ──────────────────────────────
     {
-        var sock_buf: [96]u8 = undefined;
-        const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/we1.sock", .{dir}, 0) catch fail("webext sock");
-        const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-        var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-        {
-            const d = nowMs() + 15_000;
-            while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-        }
-        if (!cl.acks(.webext)) fail("stage 33 webext: hello_ack lacks the webext capability");
-        if (!cl.acks(.webext_transaction)) fail("stage 33 webext: hello_ack lacks the webext transaction capability");
+        var cl = Client.launch(gpa, exe, dir, "we1", .{ .cache = cache_dir, .needs = &.{ .webext, .webext_transaction } });
 
         cl.send(proto.WebextSet{ .id = ext_id, .dir = ext_dir, .enabled = 1 });
         {
@@ -5717,8 +5585,7 @@ fn runWebextStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
             while (nowMs() < d) cl.pump(50);
         }
 
-        cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-        if (!cl.waitBufferAfter(0, 20_000)) fail("stage 33 webext: no frame_buffer for the page view");
+        cl.openView(640, 480);
         cl.resetTitle();
         cl.send(proto.Navigate{ .view = view_id, .url = page_url });
         // "reply:42:hello" proves: content script injected (it set the
@@ -5733,26 +5600,12 @@ fn runWebextStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         // Tear the extension down first so its hidden background browser
         // is closed during the normal loop, not left for cef_shutdown.
         cl.send(proto.WebextRemove{ .id = ext_id });
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        {
-            const d = nowMs() + 2500;
-            while (nowMs() < d) cl.pump(50);
-        }
-        cl.deinit(); // close the socket so the helper disconnects and exits
-        reapHelperTimeout(pid, "stage 33 webext run 1", 30_000);
+        cl.stop("stage 33 webext run 1");
     }
 
     // ── Run 2: storage.local persisted across the restart ─────────
     {
-        var sock_buf: [96]u8 = undefined;
-        const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/we2.sock", .{dir}, 0) catch fail("webext sock2");
-        const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-        var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-        {
-            const d = nowMs() + 15_000;
-            while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-        }
+        var cl = Client.launch(gpa, exe, dir, "we2", .{ .cache = cache_dir });
         cl.send(proto.WebextSet{ .id = ext_id, .dir = ext_dir, .enabled = 1 });
         {
             const d = nowMs() + 5_000;
@@ -5760,8 +5613,7 @@ fn runWebextStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         }
         if (cl.we_ok != 1) fail("stage 33 webext: extension failed to load on restart");
 
-        cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-        if (!cl.waitBufferAfter(0, 20_000)) fail("stage 33 webext: no frame_buffer on restart");
+        cl.openView(640, 480);
         cl.resetTitle();
         cl.send(proto.Navigate{ .view = view_id, .url = page_url });
         // "stored:v1" proves the value the FIRST helper wrote to
@@ -5773,13 +5625,7 @@ fn runWebextStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         pass("stage 33 webext run 2 (storage.local persisted and capability rotated across helper restart)");
 
         cl.send(proto.WebextRemove{ .id = ext_id });
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        {
-            const d = nowMs() + 2500;
-            while (nowMs() < d) cl.pump(50);
-        }
-        cl.deinit(); // close the socket so the helper disconnects and exits
-        reapHelperTimeout(pid, "stage 33 webext run 2", 30_000);
+        cl.stop("stage 33 webext run 2");
     }
 }
 
@@ -5987,9 +5833,6 @@ fn runActionStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
     const data_dir = std.fmt.bufPrintSentinel(&data_buf, "{s}/acdata", .{dir}, 0) catch fail("stage 40 data path");
     mkdirZ(data_dir);
     _ = c.setenv("XDG_DATA_HOME", data_dir.ptr, 1);
-    var cache_buf: [4096]u8 = undefined;
-    const cache_dir = std.fmt.bufPrintSentinel(&cache_buf, "{s}/accache", .{dir}, 0) catch fail("stage 40 cache path");
-    mkdirZ(cache_dir);
 
     var popup_dir_buf: [4096]u8 = undefined;
     var click_dir_buf: [4096]u8 = undefined;
@@ -6020,19 +5863,9 @@ fn runActionStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
     var page_buf: [96]u8 = undefined;
     const page_url = std.fmt.bufPrint(&page_buf, "http://127.0.0.1:{d}/p", .{srv.lis.port}) catch fail("stage 40 page url");
 
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/ac.sock", .{dir}, 0) catch fail("stage 40 socket path");
     var resolver_buf: [128:0]u8 = undefined;
     const resolver = std.fmt.bufPrintSentinel(&resolver_buf, "--host-resolver-rules=MAP * 127.0.0.1", .{}, 0) catch fail("stage 40 resolver rule");
-    const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", resolver.ptr, false);
-    g_pid = pid;
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-    {
-        const deadline = nowMs() + 15_000;
-        while (cl.ack_proto == 0 and nowMs() < deadline) cl.pump(100);
-    }
-    if (!cl.acks(.webext_action)) fail("stage 40: hello_ack lacks the webext-action capability");
+    var cl = Client.launch(gpa, exe, dir, "ac", .{ .args = &.{ "--ozone-platform=headless", resolver.ptr }, .needs = &.{.webext_action} });
 
     const bad_set_before = cl.we_seq;
     cl.send(proto.WebextSet{ .id = "../bad", .dir = popup_dir, .enabled = 1 });
@@ -6053,8 +5886,7 @@ fn runActionStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         std.mem.indexOf(u8, cl.we_err[0..cl.we_err_len], "invalid extension id") == null)
         fail("stage 40: overlong wire extension id was not rejected");
 
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-    if (!cl.waitBufferAfter(0, 20_000)) fail("stage 40: no frame_buffer for the page view");
+    cl.openView(640, 480);
     cl.send(proto.Navigate{ .view = view_id, .url = page_url });
     cl.sendTabs(&.{.{ .id = 40, .view = view_id, .active = true, .url = page_url, .title = "action" }});
 
@@ -6452,13 +6284,7 @@ fn runActionStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
     cl.send(proto.WebextRemove{ .id = "click@sketerm.test" });
     cl.send(proto.WebextRemove{ .id = "missing@sketerm.test" });
     cl.send(proto.WebextRemove{ .id = "page@sketerm.test" });
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    {
-        const deadline = nowMs() + 2500;
-        while (nowMs() < deadline) cl.pump(50);
-    }
-    cl.deinit();
-    reapHelperTimeout(pid, "stage 40", 30_000);
+    cl.stop("stage 40");
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -6747,17 +6573,7 @@ fn runShapeStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
     var url_buf: [96]u8 = undefined;
     const page_url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/p", .{srv.lis.port}) catch fail("url");
 
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/sh.sock", .{dir}, 0) catch fail("stage 35a sock");
-    const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-    {
-        const d = nowMs() + 15_000;
-        while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-    }
-    if (!cl.acks(.webext)) fail("stage 35a: hello_ack lacks the webext capability");
-    if (!cl.acks(.webext_tabs)) fail("stage 35a: hello_ack lacks the webext-tabs capability");
+    var cl = Client.launch(gpa, exe, dir, "sh", .{ .cache = cache_dir, .needs = &.{ .webext, .webext_tabs } });
 
     cl.send(proto.WebextSet{ .id = "shape@sketerm.test", .dir = ext_dir, .enabled = 1 });
     {
@@ -6773,8 +6589,7 @@ fn runShapeStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
         while (nowMs() < d) cl.pump(50);
     }
 
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-    if (!cl.waitBufferAfter(0, 20_000)) fail("stage 35a: no frame_buffer for the page view");
+    cl.openView(640, 480);
 
     // Publish a tab for the view BEFORE navigating: `sender.tab` is what
     // Dark Reader keys its per-tab state on, and it is only right if the
@@ -6801,13 +6616,7 @@ fn runShapeStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
         "package fetch, Ports from two frames, storage defaults, i18n placeholders)");
 
     cl.send(proto.WebextRemove{ .id = "shape@sketerm.test" });
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    {
-        const d = nowMs() + 2500;
-        while (nowMs() < d) cl.pump(50);
-    }
-    cl.deinit();
-    reapHelperTimeout(pid, "stage 35a", 30_000);
+    cl.stop("stage 35a");
 }
 
 fn uboPage(buf: []u8, port: u16) []const u8 {
@@ -6895,16 +6704,7 @@ fn runUboStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8, pinn
     var url_buf: [96]u8 = undefined;
     const page_url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/p", .{srv.lis.port}) catch fail("url");
 
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/ub.sock", .{dir}, 0) catch fail("stage 35b sock");
-    const pid = spawnHelper(exe, sock.ptr, cache_dir.ptr, "--ozone-platform=headless", null, false);
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-    {
-        const d = nowMs() + 15_000;
-        while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-    }
-    if (!cl.acks(.webext)) fail("stage 35b: hello_ack lacks the webext capability");
+    var cl = Client.launch(gpa, exe, dir, "ub", .{ .cache = cache_dir, .needs = &.{.webext} });
 
     cl.send(proto.WebextSet{ .id = ext_id, .dir = ext_dir, .enabled = 1 });
     {
@@ -6916,8 +6716,7 @@ fn runUboStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8, pinn
         fail("stage 35b: uBlock Origin's manifest did not load");
     }
 
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 800, .h = 600, .scale_x1000 = 1000, .context = 0 });
-    if (!cl.waitBufferAfter(0, 20_000)) fail("stage 35b: no frame_buffer for the page view");
+    cl.openView(800, 600);
     // The tab's url must be CURRENT: it is what `documentUrl` reports
     // for every subresource, and uBO decides first-vs-third party from
     // it. A GUI client re-posts the list on every navigation.
@@ -7034,13 +6833,7 @@ fn runUboStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8, pinn
     }
 
     cl.send(proto.WebextRemove{ .id = ext_id });
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    {
-        const d = nowMs() + 4000;
-        while (nowMs() < d) cl.pump(50);
-    }
-    cl.deinit();
-    reapHelperTimeout(pid, "stage 35b", 60_000);
+    cl.stop("stage 35b");
 }
 
 /// Unpack an XPI into `dest`, refusing any entry that escapes it.
@@ -7210,8 +7003,6 @@ fn runFilterSubscriptionStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: [
     var cache_buf: [4096]u8 = undefined;
     const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/filter-cache", .{dir}, 0) catch fail("stage 39 cache path");
     mkdirAllZ(cache);
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/f39.sock", .{dir}, 0) catch fail("stage 39 socket path");
 
     var http = HttpProbe{ .filter_router = true };
     if (!http.start()) fail("stage 39: loopback HTTP server would not start");
@@ -7229,19 +7020,9 @@ fn runFilterSubscriptionStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: [
     var cache_path_buf: [4096]u8 = undefined;
     const cache_path = std.fmt.bufPrint(&cache_path_buf, "{s}/sketerm/filters/{s}", .{ config_home, cache_name }) catch fail("stage 39 cache file path");
 
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-filter-sub" });
-    {
-        const deadline = nowMs() + 20_000;
-        while (cl.ack_proto == 0 and nowMs() < deadline) cl.pump(100);
-    }
-    if (cl.ack_proto != proto.PROTO_VERSION) fail("stage 39: no hello_ack");
-    if (!cl.acks(.filter_subscribe)) fail("stage 39: fetching is disabled (no filter-subscribe capability)");
+    var cl = Client.launch(gpa, exe, dir, "f39", .{ .cache = cache, .needs = &.{.filter_subscribe} });
 
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 320, .h = 240, .scale_x1000 = 1000, .context = 0 });
-    if (!cl.waitBufferAfter(0, 20_000)) fail("stage 39: no page view buffer");
+    cl.openView(320, 240);
 
     // The target must reach the server BEFORE subscription. This fails
     // if an old local file already happens to contain the probe rule.
@@ -7325,8 +7106,7 @@ fn runFilterSubscriptionStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: [
     cl.send(proto.InterceptSubscribe{ .update_hours = 1, .urls = &slow_urls });
     if (!waitHttpCount(&cl, &http.slow_hits, 1, 10_000)) fail("stage 39: slow teardown fetch never started");
     if (cl.sub_done_seq != seq) fail("stage 39: slow fetch completed before teardown could exercise cancellation");
-    cl.deinit();
-    reapHelperTimeout(pid, "stage 39 filter subscription", 15_000);
+    cl.leave("stage 39 filter subscription");
     pass("stage 39 filter subscription (fetch/reload, zero-hit block, rejected replacements, removal, teardown)");
 }
 
@@ -7345,42 +7125,19 @@ fn sigNoop(_: c_int) callconv(.c) void {}
 /// shared policy budget refusing fail-closed, the engine surviving one
 /// client's death and exiting with the last.
 fn runMultiClientStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/mc.sock", .{dir}, 0) catch fail("mc sock path");
-    var cache_buf: [96]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/mc-cache", .{dir}, 0) catch fail("mc cache path");
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-
     const alpha_page = "data:text/html,<html><head><title>mc:alpha</title></head><body>alpha</body></html>";
     const beta_page = "data:text/html,<html><head><title>mc:beta</title></head><body>beta</body></html>";
     const gamma_page = "data:text/html,<html><head><title>mc:gamma</title></head><body>gamma</body></html>";
 
     // ── mc1: two clients, both greeted ────────────────────────────
-    var a = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    a.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-mc-a" });
-    {
-        const d = nowMs() + 15_000;
-        while (a.ack_proto == 0 and nowMs() < d) a.pump(100);
-    }
-    if (a.ack_proto != proto.PROTO_VERSION) fail("stage mc1: client A got no hello_ack");
-    if (!a.acks(.multi_client)) fail("stage mc1: hello_ack lacks the multi-client capability");
+    var a = Client.launch(gpa, exe, dir, "mc", .{ .needs = &.{.multi_client} });
     // Negative control: a helper nobody started as a session client
     // must not present. This rig's helpers inherit the rig's own
     // WAYLAND_DISPLAY when there is one, and toplevels on the user's
     // desktop for every hidden view would be the bug the env flag exists
     // to prevent.
     if (a.acks(.presenter)) fail("stage mc1: a helper started without SKETERM_WEB_PRESENTER advertised the presenter");
-    var b = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    b.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-mc-b" });
-    {
-        const d = nowMs() + 15_000;
-        while (b.ack_proto == 0 and nowMs() < d) {
-            b.pump(50);
-            a.pump(0);
-        }
-    }
-    if (b.ack_proto != proto.PROTO_VERSION) fail("stage mc1: client B got no hello_ack (second client refused)");
+    var b = a.join("smoke-web-mc-b");
     pass("stage mc1 two clients greeted on one engine");
 
     // ── mc2: colliding view ids, own pages, own events ────────────
@@ -7503,15 +7260,14 @@ fn runMultiClientStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
     _ = c.usleep(300_000);
     {
         var status: c_int = 0;
-        if (c.waitpid(pid, &status, c.WNOHANG) == pid) {
+        if (c.waitpid(a.helper, &status, c.WNOHANG) == a.helper) {
             g_pid = -1;
             fail("stage mc5: the engine exited with the FIRST client instead of the last");
         }
     }
     b.send(proto.Navigate{ .view = 1, .url = beta_page });
     if (!b.waitTitle("mc:beta", 20_000)) fail("stage mc5: client B lost service when client A died");
-    b.deinit();
-    reapHelperTimeout(pid, "stage mc5 last-client exit", 30_000);
+    b.leave("stage mc5 last-client exit");
     pass("stage mc5 engine survived one client's death and exited with the last");
 }
 
@@ -7557,23 +7313,10 @@ const globals_page =
 /// (`gl:main=... frame=...`), copied into `out`. `bare` runs the helper
 /// with the semantic layer off: the engine exactly as it ships.
 fn globalsPrint(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8, url: []const u8, bare: bool, out: []u8) []const u8 {
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/gl{d}.sock", .{ dir, @intFromBool(bare) }, 0) catch fail("gl sock path");
-    var cache_buf: [96]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/gl{d}-cache", .{ dir, @intFromBool(bare) }, 0) catch fail("gl cache path");
     if (bare) _ = c.setenv("SKETERM_WEB_SEMANTIC", "off", 1);
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
+    var cl = Client.launch(gpa, exe, dir, if (bare) "gl1" else "gl0", .{});
     _ = unsetEnv("SKETERM_WEB_SEMANTIC");
-    g_pid = pid;
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-gl" });
-    {
-        const d = nowMs() + 15_000;
-        while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-    }
-    if (cl.ack_proto != proto.PROTO_VERSION) fail("stage gl: no hello_ack");
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-    if (!cl.waitBufferAfter(0, 20_000)) fail("stage gl: no frame_buffer");
+    cl.openView(640, 480);
     cl.navigate(url);
     if (!cl.waitTitle("gl:main=", 20_000)) {
         std.debug.print("smoke-web: stage gl title was \"{s}\"\n", .{cl.titleSlice()});
@@ -7583,8 +7326,7 @@ fn globalsPrint(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8, url
     const n = @min(t.len, out.len);
     @memcpy(out[0..n], t[0..n]);
     if (!bare) globalsDrive(&cl);
-    cl.deinit();
-    reapHelperTimeout(pid, "stage gl", 30_000);
+    cl.leave("stage gl");
     return out[0..n];
 }
 
@@ -7871,21 +7613,7 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         const url_a = std.fmt.bufPrintSentinel(&url_a_z, "socks5://127.0.0.1:{d}", .{probe_a.lis.port}, 0) catch unreachable;
         const url_b = std.fmt.bufPrintSentinel(&url_b_z, "socks5://127.0.0.1:{d}", .{probe_b.lis.port}, 0) catch unreachable;
 
-        var sock4_buf: [96]u8 = undefined;
-        const sock4 = std.fmt.bufPrintSentinel(&sock4_buf, "{s}/x.sock", .{dir}, 0) catch fail("socket path");
-        var cache4_buf: [128]u8 = undefined;
-        const cache4 = std.fmt.bufPrintSentinel(&cache4_buf, "{s}/cache-egress", .{dir}, 0) catch fail("cache path");
-        const eg_pid = spawnHelperArgs(exe, sock4.ptr, cache4.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--proxy", url_a.ptr });
-        g_pid = eg_pid;
-        var ec = Client{ .gpa = gpa, .fd = connectWithRetry(sock4.ptr, sock4.len) };
-        ec.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-egress" });
-        {
-            const deadline = nowMs() + 20_000;
-            while (ec.ack_proto == 0 and nowMs() < deadline) ec.pump(100);
-        }
-        if (ec.ack_proto != proto.PROTO_VERSION) fail("stage 26 route: no hello_ack from the routed helper");
-        if (!ec.acks(.contexts)) fail("stage 26 route: hello_ack lacks the contexts capability");
-        if (!ec.acks(.contexts_fail_closed)) fail("stage 26 route: hello_ack lacks the contexts-fail-closed capability");
+        var ec = Client.launch(gpa, exe, dir, "x", .{ .args = &.{ "--ozone-platform=headless", "--proxy", url_a.ptr }, .no_gpu = true, .needs = &.{ .contexts, .contexts_fail_closed } });
 
         // A nonzero context that was never created must not resolve to the
         // global context. The helper reports only this view's failure and
@@ -7957,21 +7685,7 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         // SAME container id: each instance's view leaves through its own
         // proxy and no other — isolation is per instance, which is what
         // makes a route correct by construction.
-        var sock5_buf: [96]u8 = undefined;
-        const sock5 = std.fmt.bufPrintSentinel(&sock5_buf, "{s}/y.sock", .{dir}, 0) catch fail("socket path");
-        var cache5_buf: [128]u8 = undefined;
-        const cache5 = std.fmt.bufPrintSentinel(&cache5_buf, "{s}/cache-egress-b", .{dir}, 0) catch fail("cache path");
-        const eg_b_pid = spawnHelperArgs(exe, sock5.ptr, cache5.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--proxy", url_b.ptr });
-        var eb = Client{ .gpa = gpa, .fd = connectWithRetry(sock5.ptr, sock5.len) };
-        eb.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-egress-b" });
-        {
-            const deadline = nowMs() + 20_000;
-            while (eb.ack_proto == 0 and nowMs() < deadline) {
-                eb.pump(50);
-                ec.pump(50);
-            }
-        }
-        if (eb.ack_proto != proto.PROTO_VERSION) fail("stage 27 isolation: no hello_ack from the second routed helper");
+        var eb = Client.launch(gpa, exe, dir, "y", .{ .args = &.{ "--ozone-platform=headless", "--proxy", url_b.ptr }, .no_gpu = true });
         probe_a.arm();
         eb.send(proto.ContextCreate{ .id = 10, .ephemeral = 1, .name = "egress-a", .proxy = "" });
         eb.send(proto.ViewCreate{ .view = egress_view_c, .w = 320, .h = 240, .scale_x1000 = 1000, .context = 10 });
@@ -8011,11 +7725,9 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
             const d = nowMs() + 2000;
             while (nowMs() < d and eb.fd >= 0) eb.pump(50);
         }
-        eb.deinit();
-        reapHelperTimeout(eg_b_pid, "stage 27 second route instance", 30_000);
-        g_pid = eg_pid;
-        ec.deinit();
-        reapHelperTimeout(eg_pid, "stages 26/27 route instance", 30_000);
+        eb.leave("stage 27 second route instance");
+        g_pid = ec.helper;
+        ec.leave("stages 26/27 route instance");
     }
 
     // Negative control: on a DIRECT instance a context-level `proxy`
@@ -8029,19 +7741,7 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         defer probe_c.shutdown();
         var url_c_buf: [64]u8 = undefined;
         const url_c = std.fmt.bufPrint(&url_c_buf, "socks5://127.0.0.1:{d}", .{probe_c.lis.port}) catch unreachable;
-        var sock_d_buf: [96]u8 = undefined;
-        const sock_d = std.fmt.bufPrintSentinel(&sock_d_buf, "{s}/xd.sock", .{dir}, 0) catch fail("socket path");
-        var cache_d_buf: [128]u8 = undefined;
-        const cache_d = std.fmt.bufPrintSentinel(&cache_d_buf, "{s}/cache-direct-ctx", .{dir}, 0) catch fail("cache path");
-        const d_pid = spawnHelper(exe, sock_d.ptr, cache_d.ptr, "--ozone-platform=headless", null, false);
-        g_pid = d_pid;
-        var dc = Client{ .gpa = gpa, .fd = connectWithRetry(sock_d.ptr, sock_d.len) };
-        dc.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-direct-ctx" });
-        {
-            const deadline = nowMs() + 20_000;
-            while (dc.ack_proto == 0 and nowMs() < deadline) dc.pump(100);
-        }
-        if (dc.ack_proto != proto.PROTO_VERSION) fail("stage 27 negative control: no hello_ack");
+        var dc = Client.launch(gpa, exe, dir, "xd", .{});
         dc.send(proto.ContextCreate{ .id = 14, .ephemeral = 1, .name = "ctx-proxy-only", .proxy = url_c });
         dc.send(proto.ViewCreate{ .view = egress_direct_view, .w = 320, .h = 240, .scale_x1000 = 1000, .context = 14 });
         // The host does not resolve, so a direct navigation ends in a
@@ -8070,8 +7770,7 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         if (direct_ice.udp == 0) fail("stage 26w webrtc: the direct control gathered no UDP candidate, so the routed result proves nothing on this host");
         pass("stage 26w webrtc (a routed instance gathers no UDP candidate; the direct control does)");
         dc.send(proto.ViewDestroy{ .view = webrtc_direct_view });
-        dc.deinit();
-        reapHelper(d_pid, "stage 27 negative control");
+        dc.leave("stage 27 negative control");
     }
 
     // An instance whose engine is not on the route FAILS CLOSED: the
@@ -8082,18 +7781,7 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
     // here: `--no-proxy-server` outranks the route's `--proxy-server`,
     // as a managed policy would.
     {
-        var sock_fail_buf: [96]u8 = undefined;
-        const sock_fail = std.fmt.bufPrintSentinel(&sock_fail_buf, "{s}/xf.sock", .{dir}, 0) catch fail("socket path");
-        var cache_fail_buf: [128]u8 = undefined;
-        const cache_fail = std.fmt.bufPrintSentinel(&cache_fail_buf, "{s}/cache-egress-fail", .{dir}, 0) catch fail("cache path");
-        const fail_pid = spawnHelperArgs(exe, sock_fail.ptr, cache_fail.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--no-proxy-server", "--proxy", "socks5://127.0.0.1:9" });
-        g_pid = fail_pid;
-        var fc = Client{ .gpa = gpa, .fd = connectWithRetry(sock_fail.ptr, sock_fail.len) };
-        fc.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-egress-fail" });
-        {
-            const deadline = nowMs() + 20_000;
-            while (fc.ack_proto == 0 and nowMs() < deadline) fc.pump(100);
-        }
+        var fc = Client.launch(gpa, exe, dir, "xf", .{ .args = &.{ "--ozone-platform=headless", "--no-proxy-server", "--proxy", "socks5://127.0.0.1:9" }, .no_gpu = true });
         if (!fc.acks(.contexts) or !fc.acks(.contexts_fail_closed))
             fail("stage 26 proxy refusal: helper lacks strict context support");
         if (!fc.waitSeq(&fc.route_refused_seq, 0, 10_000))
@@ -8127,24 +7815,16 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         if (fc.fb_seq != 0 or fc.dma_seq != 0 or fc.inline_seq != 0)
             fail("stage 26 proxy refusal: a failed egress view still received a frame buffer");
         pass("stage 26 proxy refusal (a refused route serves nothing: told after the handshake, context-0 and container views both refused, no buffer)");
-        fc.deinit();
-        reapHelper(fail_pid, "stage 26 proxy refusal");
+        fc.leave("stage 26 proxy refusal");
     }
 
     // The WebRTC half of the route is as load-bearing as the proxy: an
     // instance whose engine has the proxy but not the policy that keeps
     // UDP inside it fails closed the same way, and says why.
     {
-        var sock_w_buf: [96]u8 = undefined;
-        const sock_w = std.fmt.bufPrintSentinel(&sock_w_buf, "{s}/xw.sock", .{dir}, 0) catch fail("socket path");
-        var cache_w_buf: [128]u8 = undefined;
-        const cache_w = std.fmt.bufPrintSentinel(&cache_w_buf, "{s}/cache-webrtc-fail", .{dir}, 0) catch fail("cache path");
         _ = c.setenv("SKETERM_WEB_FAIL_WEBRTC_POLICY", "1", 1);
-        const w_pid = spawnHelperArgs(exe, sock_w.ptr, cache_w.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--proxy", "socks5://127.0.0.1:9" });
+        var wc = Client.launch(gpa, exe, dir, "xw", .{ .args = &.{ "--ozone-platform=headless", "--proxy", "socks5://127.0.0.1:9" }, .no_gpu = true });
         _ = unsetEnv("SKETERM_WEB_FAIL_WEBRTC_POLICY");
-        g_pid = w_pid;
-        var wc = Client{ .gpa = gpa, .fd = connectWithRetry(sock_w.ptr, sock_w.len) };
-        wc.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-webrtc-fail" });
         if (!wc.waitSeq(&wc.route_refused_seq, 0, 20_000))
             fail("stage 26 webrtc refusal: an instance whose WebRTC policy was refused never said so");
         if (std.mem.indexOf(u8, wc.route_refused_reason[0..wc.route_refused_len], "WebRTC") == null)
@@ -8153,8 +7833,7 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         if (!wc.waitSeq(&wc.view_create_fail_seq, 0, 10_000))
             fail("stage 26 webrtc refusal: a view of the refused instance was created");
         pass("stage 26 webrtc refusal (a refused WebRTC policy fails the route closed and names itself)");
-        wc.deinit();
-        reapHelper(w_pid, "stage 26 webrtc refusal");
+        wc.leave("stage 26 webrtc refusal");
     }
 
     // Stage 26h: a caller-given HTTP proxy route (`proxy:http://...`,
@@ -8169,19 +7848,9 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
         defer probe.shutdown();
         var url_buf: [64:0]u8 = undefined;
         const url = std.fmt.bufPrintSentinel(&url_buf, "http://127.0.0.1:{d}", .{probe.lis.port}, 0) catch unreachable;
-        var sock_buf: [96]u8 = undefined;
-        const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/xh.sock", .{dir}, 0) catch fail("socket path");
         var cache_buf: [128]u8 = undefined;
         const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/cache-http-proxy", .{dir}, 0) catch fail("cache path");
-        const pid = spawnHelperArgs(exe, sock.ptr, cache.ptr, &[_][*:0]const u8{ "--ozone-platform=headless", "--proxy", url.ptr, "--proxy-decides-addresses" });
-        g_pid = pid;
-        var hc = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        hc.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-http-proxy" });
-        {
-            const deadline = nowMs() + 20_000;
-            while (hc.ack_proto == 0 and nowMs() < deadline) hc.pump(100);
-        }
-        if (hc.ack_proto != proto.PROTO_VERSION) fail("stage 26h http proxy: no hello_ack from the routed helper");
+        var hc = Client.launch(gpa, exe, dir, "xh", .{ .cache = cache, .args = &.{ "--ozone-platform=headless", "--proxy", url.ptr, "--proxy-decides-addresses" }, .no_gpu = true });
         if (hc.route_refused_seq != 0) fail("stage 26h http proxy: the engine refused an http:// route proxy");
         hc.send(proto.ViewCreate{ .view = egress_view_a, .w = 320, .h = 240, .scale_x1000 = 1000, .context = 0 });
 
@@ -8222,8 +7891,7 @@ fn runRouteStages(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) v
             const d = nowMs() + 2000;
             while (nowMs() < d and hc.fd >= 0) hc.pump(50);
         }
-        hc.deinit();
-        reapHelperTimeout(pid, "stage 26h http proxy route instance", 30_000);
+        hc.leave("stage 26h http proxy route instance");
     }
 
     // A route the helper cannot honour exactly is refused at startup:
@@ -8271,23 +7939,15 @@ fn runRouteStartStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
     for ([_]*OwnRequestProbe{ &control, &elsewhere }, [_]bool{ false, true }) |net, routed| {
         var rules_buf: [96:0]u8 = undefined;
         const rules = std.fmt.bufPrintSentinel(&rules_buf, "--host-resolver-rules=MAP * 127.0.0.1:{d}, EXCLUDE 127.0.0.1", .{net.lis.port}, 0) catch unreachable;
-        var sock_buf: [96]u8 = undefined;
-        const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/xs{d}.sock", .{ dir, @intFromBool(routed) }, 0) catch fail("socket path");
-        var cache_buf: [128]u8 = undefined;
-        const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/cache-route-start-{d}", .{ dir, @intFromBool(routed) }, 0) catch fail("cache path");
         const tail = [_][*:0]const u8{ "--ozone-platform=headless", rules.ptr, "--proxy", proxy_url.ptr };
-        const pid = spawnHelperArgs(exe, sock.ptr, cache.ptr, if (routed) &tail else tail[0..2]);
-        g_pid = pid;
-        var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-route-start" });
+        var cl = Client.launch(gpa, exe, dir, if (routed) "xs1" else "xs0", .{ .args = if (routed) &tail else tail[0..2], .no_gpu = true });
         const seen = (if (routed) &proxy else net).waitOwn(&cl, 20_000);
         if (routed) {
             cl.pump(500);
             std.debug.print("smoke-web: MEASURED own requests of a routed helper: {d} at the proxy, {d} connections elsewhere\n", .{ proxy.own.load(.acquire), net.conns.load(.acquire) });
         }
         cl.teardown_allow_close = true;
-        cl.deinit();
-        reapHelper(pid, "stage 26s own requests");
+        cl.leave("stage 26s own requests");
         if (routed and net.conns.load(.acquire) != 0) {
             std.debug.print("smoke-web: {d} connections left the route, {d} of them the browser's own requests\n", .{ net.conns.load(.acquire), net.own.load(.acquire) });
             fail("stage 26s own requests: a routed helper connected DIRECT, outside its proxy");
@@ -8314,20 +7974,13 @@ fn runRouteProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const
     const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/page", .{origin.lis.port}) catch unreachable;
     var proxy_buf: [64:0]u8 = undefined;
     const proxy = std.fmt.bufPrintSentinel(&proxy_buf, "http://127.0.0.1:{d}", .{probe.lis.port}, 0) catch unreachable;
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/xp.sock", .{dir}, 0) catch fail("socket path");
-    var cache_buf: [128]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/cache-route-profile", .{dir}, 0) catch fail("cache path");
     const tail = [_][*:0]const u8{ "--ozone-platform=headless", "--proxy", proxy.ptr, "--proxy-decides-addresses" };
     const profile = proto.ContextCreate{ .id = 5, .ephemeral = 0, .name = "route-saved", .proxy = "" };
     const view = proto.ViewCreateUrl{ .view = egress_view_a, .w = 320, .h = 240, .scale_x1000 = 1000, .context = profile.id, .url = url };
 
     // Fresh, then as the first start left it on disk.
     for ([_][]const u8{ "first:via-proxy", "again:via-proxy" }, 1..) |want, start| {
-        const pid = spawnHelperArgs(exe, sock.ptr, cache.ptr, &tail);
-        g_pid = pid;
-        var pc = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        pc.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-route-profile" });
+        var pc = Client.launch(gpa, exe, dir, "xp", .{ .args = &tail, .no_gpu = true });
         const asked = nowMs();
         pc.send(profile);
         pc.send(view);
@@ -8351,8 +8004,7 @@ fn runRouteProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const
         pc.send(proto.FlushReq{ .token = 26 });
         if (!pc.waitSeq(&pc.flushed_seq, flushed, 15_000)) fail("stage 26p saved profile: the jar was never flushed");
         pc.teardown_allow_close = true;
-        pc.deinit();
-        reapHelperTimeout(pid, "stage 26p saved profile", 30_000);
+        pc.leave("stage 26p saved profile");
     }
     pass("stage 26p saved profile (fresh and from disk: page and service worker through the proxy, nothing direct)");
 }
@@ -8363,17 +8015,7 @@ const looping_page = "data:text/html,<title>hung:ready</title><body%20style=%22m
     "while(e.clientX<300||Date.now()-t<18000);document.title='hung:back'}</script></body>";
 
 fn runHungStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/hung.sock", .{dir}, 0) catch fail("hung sock path");
-    var cache_buf: [96]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/hung-cache", .{dir}, 0) catch fail("hung cache path");
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-hung" });
-    const acked_by = nowMs() + 15_000;
-    while (cl.ack_proto == 0 and nowMs() < acked_by) cl.pump(100);
-    if (!cl.acks(.page_hung)) fail("stage hu: hello_ack lacks the page-hung capability");
+    var cl = Client.launch(gpa, exe, dir, "hung", .{ .needs = &.{.page_hung} });
     cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
 
     const waitHung = struct {
@@ -8383,6 +8025,7 @@ fn runHungStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) voi
                 client.pump(100);
                 if (client.page_hung == hung and client.n_hung == n) return true;
             }
+            std.debug.print("smoke-web: the title is '{s}', hung {}, reported {d} times\n", .{ client.titleSlice(), client.page_hung, client.n_hung });
             return false;
         }
     }.waitHung;
@@ -8412,9 +8055,7 @@ fn runHungStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) voi
     if (!cl.crashed) fail("stage hu: a second Stop did not end the hanging page");
     cl.send(proto.Navigate{ .view = view_id, .url = looping_page });
     if (!cl.waitTitle("hung:ready", 30_000)) fail("stage hu: the view opened nothing after its page was ended");
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    cl.deinit();
-    reapHelper(pid, "stage hu");
+    cl.stop("stage hu");
     pass("stage hu hung page (reported, back by itself, Wait asks again, Stop ends the script and then the page, the view lives on)");
 }
 
@@ -8432,17 +8073,7 @@ fn runLoginStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
     var http = HttpProbe{ .body = login_page };
     if (!http.start()) fail("stage lw: HTTP fixture did not start");
     defer http.shutdown();
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/login.sock", .{dir}, 0) catch fail("login sock path");
-    var cache_buf: [96]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/login-cache", .{dir}, 0) catch fail("login cache path");
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-login" });
-    const acked_by = nowMs() + 15_000;
-    while (cl.ack_proto == 0 and nowMs() < acked_by) cl.pump(100);
-    if (!cl.acks(.login_watch)) fail("stage lw: hello_ack lacks the login-watch capability");
+    var cl = Client.launch(gpa, exe, dir, "login", .{ .needs = &.{.login_watch} });
     cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
 
     var n: u32 = 0;
@@ -8496,9 +8127,7 @@ fn runLoginStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
             fail("stage lw: another login than the one typed was told");
         }
     }
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    cl.deinit();
-    reapHelper(pid, "stage lw");
+    cl.stop("stage lw");
     pass("stage lw typed logins (only when asked for, told once the page went on, kept when it refuses, unseen by the page)");
 }
 
@@ -8510,17 +8139,7 @@ fn runPastStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) voi
     var http = HttpProbe{ .body = past_page };
     if (!http.start()) fail("stage np: HTTP fixture did not start");
     defer http.shutdown();
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/past.sock", .{dir}, 0) catch fail("past sock path");
-    var cache_buf: [96]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/past-cache", .{dir}, 0) catch fail("past cache path");
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-past" });
-    const acked_by = nowMs() + 15_000;
-    while (cl.ack_proto == 0 and nowMs() < acked_by) cl.pump(100);
-    if (!cl.acks(.nav_history)) fail("stage np: hello_ack lacks the nav-history capability");
+    var cl = Client.launch(gpa, exe, dir, "past", .{ .needs = &.{.nav_history} });
 
     var url_buf: [4][48]u8 = undefined;
     var urls: [4][]const u8 = undefined;
@@ -8584,9 +8203,7 @@ fn runPastStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) voi
     at(&cl, "/c", "*/c", false, false);
     _ = cl.drive(500, 0);
     if (cl.nav_back != 0) fail("stage np: Back goes to the blank page the view started with");
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    cl.deinit();
-    reapHelper(pid, "stage np");
+    cl.stop("stage np");
     pass("stage np kept history (back and forward beyond the engine's own list, a link ends what was ahead, a discarded view keeps it)");
 }
 
@@ -8595,14 +8212,7 @@ const buttons_page = "<title>-</title><body style='margin:0;height:100vh;touch-a
     "for(const k of ['down','move','up'])addEventListener('pointer'+k,e=>{s+=k[0]+e.buttons+' ';document.title='ptr '+s});document.title='ptr'</script>";
 
 fn runPointerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/pointer.sock", .{dir}, 0) catch fail("pointer sock path");
-    var cache_buf: [96]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/pointer-cache", .{dir}, 0) catch fail("pointer cache path");
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-pointer" });
+    var cl = Client.launch(gpa, exe, dir, "pointer", .{});
     cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
     cl.send(proto.Navigate{ .view = view_id, .url = "data:text/html," ++ buttons_page });
     if (!cl.waitTitle("ptr", 30_000)) fail("stage pb: the page never loaded");
@@ -8628,9 +8238,7 @@ fn runPointerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
         std.debug.print("smoke-web: want '{s}', the page heard '{s}'\n", .{ want, cl.titleSlice() });
         fail("stage pb: a drag does not reach the page with its button held");
     }
-    cl.send(proto.ViewDestroy{ .view = view_id });
-    cl.deinit();
-    reapHelper(pid, "stage pb");
+    cl.stop("stage pb");
     pass("stage pb mouse buttons (a page sees them held through a drag, and gone with the release)");
 }
 
@@ -8772,22 +8380,8 @@ fn runFedcmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
     defer fx.shutdown();
     var url_buf: [64]u8 = undefined;
     const url = std.fmt.bufPrint(&url_buf, "http://localhost:{d}/", .{fx.rp.port}) catch fail("stage fc url");
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/fc.sock", .{dir}, 0) catch fail("fc sock path");
-    var cache_buf: [96]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/fc-cache", .{dir}, 0) catch fail("fc cache path");
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-fc" });
-    {
-        const d = nowMs() + 15_000;
-        while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-    }
-    if (cl.ack_proto != proto.PROTO_VERSION) fail("stage fc: no hello_ack");
-    if (!cl.acks(.fedcm)) fail("stage fc: hello_ack lacks the fedcm capability");
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-    if (!cl.waitBufferAfter(0, 20_000)) fail("stage fc: no frame_buffer");
+    var cl = Client.launch(gpa, exe, dir, "fc", .{ .needs = &.{.fedcm} });
+    cl.openView(640, 480);
 
     // ── fc1: signed out of the provider -> its sign-in popup -> the account list -> the chosen token ──
     cl.navigate(url);
@@ -8844,13 +8438,7 @@ fn runFedcmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
     {
         cl.navigate(url);
         _ = cl.evalWait("med='required'", false, 15_000);
-        var ob = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        ob.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-fc-ob" });
-        {
-            const d = nowMs() + 15_000;
-            while (ob.ack_proto == 0 and nowMs() < d) pumpBoth(&ob, &cl, 50);
-        }
-        if (ob.ack_proto != proto.PROTO_VERSION) fail("stage fc3: the observer got no hello_ack");
+        var ob = cl.join("smoke-web-fc-ob");
         const target: u32 = proto.CONN_ID_WINDOW + view_id;
         ob.send(proto.ObserveEnable{ .enable = 1 });
         ob.send(proto.ObserveSubscribe{ .view = 1, .target = target, .control = 1 });
@@ -8949,8 +8537,7 @@ fn runFedcmStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) vo
     }
 
     if (fx.bare_hits.load(.acquire) != 0) fail("stage fc: a provider endpoint was fetched outside the engine's own sign-in requests");
-    cl.deinit();
-    reapHelperTimeout(pid, "stage fc", 30_000);
+    cl.leave("stage fc");
 }
 
 /// The default helper (semantic layer, console mirror) on `devtools_page`.
@@ -8960,21 +8547,8 @@ fn runDevtoolsTimingStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []con
     defer http.shutdown();
     var url_buf: [64]u8 = undefined;
     const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{http.lis.port}) catch fail("stage dt url");
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/dt.sock", .{dir}, 0) catch fail("dt sock path");
-    var cache_buf: [96]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/dt-cache", .{dir}, 0) catch fail("dt cache path");
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-dt" });
-    {
-        const d = nowMs() + 15_000;
-        while (cl.ack_proto == 0 and nowMs() < d) cl.pump(100);
-    }
-    if (cl.ack_proto != proto.PROTO_VERSION) fail("stage dt: no hello_ack");
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 640, .h = 480, .scale_x1000 = 1000, .context = 0 });
-    if (!cl.waitBufferAfter(0, 20_000)) fail("stage dt: no frame_buffer");
+    var cl = Client.launch(gpa, exe, dir, "dt", .{});
+    cl.openView(640, 480);
     cl.navigate(url);
     _ = cl.waitTitle("dt:", 30_000);
     const t = cl.titleSlice();
@@ -8987,18 +8561,11 @@ fn runDevtoolsTimingStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []con
     std.debug.print("smoke-web: stage dt console.table/console.log x100 = {d}, debugger = {d}us\n", .{ ratio, dbg });
     if (ratio > devtools_ratio_max_x100) fail("stage dt: console.table costs like DevTools is open (inspector previews?)");
     if (dbg > devtools_debugger_max_us) fail("stage dt: a `debugger` statement stalls (debugger agent enabled?)");
-    cl.deinit();
-    reapHelperTimeout(pid, "stage dt", 30_000);
+    cl.leave("stage dt");
     pass("stage dt console.table and debugger cost what they cost with DevTools closed");
 }
 
 fn runObserveStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/ob.sock", .{dir}, 0) catch fail("ob sock path");
-    var cache_buf: [96]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/ob-cache", .{dir}, 0) catch fail("ob cache path");
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
 
     // A red page that turns green and renames itself on a TRUSTED
     // click; a read-only observer's click must leave both unchanged.
@@ -9006,28 +8573,12 @@ fn runObserveStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     const beta_page = "data:text/html,<html><head><title>ob:beta</title></head><body>beta</body></html>";
     const gamma_page = "data:text/html,<html><head><title>ob:gamma</title></head><body>gamma</body></html>";
 
-    var a = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    a.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-ob-a" });
-    {
-        const d = nowMs() + 15_000;
-        while (a.ack_proto == 0 and nowMs() < d) a.pump(100);
-    }
-    if (a.ack_proto != proto.PROTO_VERSION) fail("stage ob1: client A got no hello_ack");
-    if (!a.acks(.observe)) fail("stage ob1: hello_ack lacks the observe capability");
+    var a = Client.launch(gpa, exe, dir, "ob", .{ .needs = &.{.observe} });
     a.send(proto.ViewCreate{ .view = 1, .w = 320, .h = 240, .scale_x1000 = 1000, .context = 0 });
     a.send(proto.Navigate{ .view = 1, .url = alpha_page });
     if (!a.waitTitle("ob:alpha", 30_000)) fail("stage ob1: client A never saw its page title");
 
-    var b = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    b.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-ob-b" });
-    {
-        const d = nowMs() + 15_000;
-        while (b.ack_proto == 0 and nowMs() < d) {
-            b.pump(50);
-            a.pump(0);
-        }
-    }
-    if (b.ack_proto != proto.PROTO_VERSION) fail("stage ob1: client B got no hello_ack");
+    var b = a.join("smoke-web-ob-b");
     // A is connection 1: its view 1 is engine-global 1 * WINDOW + 1.
     const a_view1: u32 = proto.CONN_ID_WINDOW + 1;
     const a_view2: u32 = proto.CONN_ID_WINDOW + 2;
@@ -9394,15 +8945,14 @@ fn runObserveStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
         fail("stage ob7: the owner was not told its watcher left");
     {
         var status: c_int = 0;
-        if (c.waitpid(pid, &status, c.WNOHANG) == pid) {
+        if (c.waitpid(a.helper, &status, c.WNOHANG) == a.helper) {
             g_pid = -1;
             fail("stage ob7: the engine exited when the observer left");
         }
     }
     a.send(proto.Navigate{ .view = 1, .url = gamma_page });
     if (!a.waitTitle("ob:gamma", 20_000)) fail("stage ob7: the owner's view did not survive the observer disconnecting");
-    a.deinit();
-    reapHelperTimeout(pid, "stage ob7 last-client exit", 30_000);
+    a.leave("stage ob7 last-client exit");
     pass("stage ob7 an observer disconnecting leaves the owner's views intact");
 }
 
@@ -9586,26 +9136,13 @@ fn encObserver(gpa: std.mem.Allocator, relay: *ThrottledRelay, a: *Client, name:
 /// observer that never opts in still gets `frame_inline`, and the same
 /// measurement on it is reported for comparison.
 fn runEncodedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/enc.sock", .{dir}, 0) catch fail("enc sock path");
-    var cache_buf: [96]u8 = undefined;
-    const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/enc-cache", .{dir}, 0) catch fail("enc cache path");
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-
-    var a = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    a.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-enc-owner" });
-    {
-        const d = nowMs() + 15_000;
-        while (a.ack_proto == 0 and nowMs() < d) a.pump(100);
-    }
-    if (!a.acks(.frames_encoded)) fail("stage enc1: hello_ack lacks the frames-encoded capability");
+    var a = Client.launch(gpa, exe, dir, "enc", .{ .needs = &.{.frames_encoded} });
     a.send(proto.ViewCreate{ .view = 1, .w = 640, .h = 400, .scale_x1000 = 1000, .context = 0 });
     a.send(proto.Navigate{ .view = 1, .url = enc_text_page });
     if (!a.waitTitle("enc:text", 30_000)) fail("stage enc1: the owner's text page never loaded");
 
     // ── enc1: lossless-only opt-in reproduces the text page exactly ──
-    const relay_b = ThrottledRelay.open(sock.ptr, sock.len, enc_rate);
+    const relay_b = ThrottledRelay.open(&a.sock, std.mem.sliceTo(&a.sock, 0).len, enc_rate);
     var b = encObserver(gpa, relay_b, &a, "smoke-web-enc-b", "enc1");
     b.send(proto.FrameEncode{ .view = 1, .codecs = "" });
     {
@@ -9676,7 +9213,7 @@ fn runEncodedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     // ── enc4: an observer that never opts in still gets frame_inline ──
     b.send(proto.ViewDestroy{ .view = 1 });
     encPump(&b, &a, 300);
-    const relay_c = ThrottledRelay.open(sock.ptr, sock.len, enc_rate);
+    const relay_c = ThrottledRelay.open(&a.sock, std.mem.sliceTo(&a.sock, 0).len, enc_rate);
     var cl = encObserver(gpa, relay_c, &a, "smoke-web-enc-legacy", "enc4");
     {
         const d = nowMs() + 20_000;
@@ -9702,32 +9239,7 @@ fn runEncodedStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) 
     relay_c.stop();
     b.deinit();
     relay_b.stop();
-    a.deinit();
-    reapHelperTimeout(pid, "stage enc last-client exit", 30_000);
-}
-
-/// Spawn a helper with an explicit argv tail — the flush/linger stages
-/// need three extra tokens (`--ozone-platform=headless --linger-ms N`),
-/// which outgrows spawnHelper's two optional slots.
-fn spawnHelperArgs(exe: [*:0]const u8, sock: [*:0]const u8, cache: [*:0]const u8, tail: []const [*:0]const u8) c.pid_t {
-    const pid = c.fork();
-    if (pid < 0) fail("fork");
-    if (pid != 0) return pid;
-    _ = c.setenv("SKETERM_WEB_GPU", "0", 1);
-    scrubProxyEnv();
-    var vec: [12:null]?[*:0]const u8 = @splat(null);
-    var n: usize = 0;
-    for ([_][*:0]const u8{ exe, "--socket", sock, "--cache-dir", cache }) |a| {
-        vec[n] = a;
-        n += 1;
-    }
-    for (tail) |a| {
-        vec[n] = a;
-        n += 1;
-    }
-    _ = c.execv(exe, @ptrCast(@constCast(&vec)));
-    c._exit(127);
-    unreachable;
+    a.leave("stage enc last-client exit");
 }
 
 /// View 1 in `ctx_id`, navigated to `url`, waiting for a title with
@@ -9789,8 +9301,6 @@ const SlowProfile = struct {
 /// meanwhile. The view opens when the profile does, however long that took
 /// within ten seconds, and after them it is refused with the cause.
 fn runSlowProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/sp.sock", .{dir}, 0) catch fail("stage sp sock path");
     var cache_buf: [96]u8 = undefined;
     const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/sp-cache", .{dir}, 0) catch fail("stage sp cache path");
     mkdirZ(cache);
@@ -9799,14 +9309,8 @@ fn runSlowProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
     var stuck: SlowProfile = .{};
     stuck.prepare(cache, "stuck-6");
 
-    const pid = spawnHelperArgs(exe, sock.ptr, cache.ptr, &.{"--ozone-platform=headless"});
-    g_pid = pid;
-    var a = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    a.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-sp-a" });
-    if (!a.waitSeq(&a.ack_proto, 0, 15_000)) fail("stage sp: handshake");
-    var b = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-    b.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-sp-b" });
-    if (!b.waitSeq(&b.ack_proto, 0, 15_000)) fail("stage sp: second handshake");
+    var a = Client.launch(gpa, exe, dir, "sp", .{ .cache = cache, .no_gpu = true });
+    var b = a.join("smoke-web-sp-b");
 
     const Rig = struct {
         fn open(client: *Client, view: u32, context: u32, title: []const u8) void {
@@ -9856,8 +9360,7 @@ fn runSlowProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
 
     b.teardown_allow_close = true;
     b.deinit();
-    a.deinit();
-    reapHelperTimeout(pid, "stage sp teardown", 30_000);
+    a.leave("stage sp teardown");
 }
 
 /// Flush + linger (capabilities "flush-store" and `--linger-ms`, the
@@ -9867,8 +9370,6 @@ fn runSlowProfileStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
 /// jar, and its TTL reap is the graceful drain (proven by the cookie
 /// being on disk afterwards with no explicit flush in between).
 fn runFlushLingerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u8) void {
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/fl.sock", .{dir}, 0) catch fail("fl sock path");
     var cache_buf: [96]u8 = undefined;
     const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/fl-cache", .{dir}, 0) catch fail("fl cache path");
 
@@ -9884,16 +9385,7 @@ fn runFlushLingerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
 
     // ── fl1: explicit flush beats kill -9 ─────────────────────────
     {
-        const pid = spawnHelperArgs(exe, sock.ptr, cache.ptr, &.{"--ozone-platform=headless"});
-        g_pid = pid;
-        var a = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        a.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-fl-a" });
-        {
-            const d = nowMs() + 15_000;
-            while (a.ack_proto == 0 and nowMs() < d) a.pump(100);
-        }
-        if (a.ack_proto != proto.PROTO_VERSION) fail("stage fl1: no hello_ack");
-        if (!a.acks(.flush)) fail("stage fl1: hello_ack lacks the flush-store capability");
+        var a = Client.launch(gpa, exe, dir, "fl", .{ .cache = cache, .no_gpu = true, .needs = &.{.flush} });
         a.send(proto.ContextCreate{ .id = ctx_id, .ephemeral = 0, .name = "flushdemo", .proxy = "" });
         openInProfile(&a, ctx_id, set_url, "jarA:", "stage fl1");
         if (std.mem.indexOf(u8, a.titleSlice(), jar_cookie) == null)
@@ -9907,9 +9399,9 @@ fn runFlushLingerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
         // The kill lands seconds after the write — squarely inside the
         // ~30s window Phase 0 measured cookies being LOST in without a
         // flush. Survival here is the flush frame working.
-        _ = c.kill(pid, c.SIGKILL);
+        _ = c.kill(a.helper, c.SIGKILL);
         var status: c_int = 0;
-        _ = c.waitpid(pid, &status, 0);
+        _ = c.waitpid(a.helper, &status, 0);
         g_pid = -1;
         a.teardown_allow_close = true;
         a.deinit();
@@ -9918,37 +9410,20 @@ fn runFlushLingerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
 
     // ── fl2: the flushed jar came back from disk ──────────────────
     {
-        const pid = spawnHelperArgs(exe, sock.ptr, cache.ptr, &.{"--ozone-platform=headless"});
-        g_pid = pid;
-        var b = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        b.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-fl-b" });
-        {
-            const d = nowMs() + 15_000;
-            while (b.ack_proto == 0 and nowMs() < d) b.pump(100);
-        }
-        if (b.ack_proto != proto.PROTO_VERSION) fail("stage fl2: no hello_ack");
+        var b = Client.launch(gpa, exe, dir, "fl", .{ .cache = cache, .no_gpu = true });
         b.send(proto.ContextCreate{ .id = ctx_id, .ephemeral = 0, .name = "flushdemo", .proxy = "" });
         openInProfile(&b, ctx_id, plain_url, "jarB:", "stage fl2");
         if (std.mem.indexOf(u8, b.titleSlice(), jar_cookie) == null) {
             std.debug.print("smoke-web: post-kill title was \"{s}\"\n", .{b.titleSlice()});
             fail("stage fl2: the flushed cookie did not survive kill -9 (flush_store did not reach disk)");
         }
-        b.deinit();
-        reapHelperTimeout(pid, "stage fl2 teardown", 30_000);
+        b.leave("stage fl2 teardown");
     }
     pass("stage fl2 the flushed cookie survived kill -9");
 
     // ── fl3: linger — the engine outlives its last client ─────────
     const lingered: c.pid_t = blk: {
-        const pid = spawnHelperArgs(exe, sock.ptr, cache.ptr, &.{ "--ozone-platform=headless", "--linger-ms", "6000" });
-        g_pid = pid;
-        var a = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        a.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-fl-c" });
-        {
-            const d = nowMs() + 15_000;
-            while (a.ack_proto == 0 and nowMs() < d) a.pump(100);
-        }
-        if (a.ack_proto != proto.PROTO_VERSION) fail("stage fl3: no hello_ack");
+        var a = Client.launch(gpa, exe, dir, "fl", .{ .cache = cache, .args = &.{ "--ozone-platform=headless", "--linger-ms", "6000" }, .no_gpu = true });
         a.send(proto.ContextCreate{ .id = ctx_id, .ephemeral = 0, .name = "flushdemo", .proxy = "" });
         openInProfile(&a, ctx_id, set_url, "jarA:", "stage fl3");
         a.teardown_allow_close = true;
@@ -9957,26 +9432,20 @@ fn runFlushLingerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
         // Last client gone; a lingering engine must NOT exit.
         _ = c.usleep(700_000);
         var status: c_int = 0;
-        if (c.waitpid(pid, &status, c.WNOHANG) == pid) {
+        if (c.waitpid(a.helper, &status, c.WNOHANG) == a.helper) {
             g_pid = -1;
             fail("stage fl3: the engine exited with its last client despite --linger-ms");
         }
 
         // A successor inside the window gets the same LIVE jar.
-        var b = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        b.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-fl-d" });
-        {
-            const d = nowMs() + 15_000;
-            while (b.ack_proto == 0 and nowMs() < d) b.pump(100);
-        }
-        if (b.ack_proto != proto.PROTO_VERSION) fail("stage fl3: the lingering engine refused a successor client");
+        var b = a.join("smoke-web-fl-d");
         b.send(proto.ContextCreate{ .id = ctx_id, .ephemeral = 0, .name = "flushdemo", .proxy = "" });
         openInProfile(&b, ctx_id, plain_url, "jarB:", "stage fl3 successor");
         if (std.mem.indexOf(u8, b.titleSlice(), jar_cookie) == null)
             fail("stage fl3: the successor did not see the lingering engine's live jar");
         b.teardown_allow_close = true;
         b.deinit();
-        break :blk pid;
+        break :blk a.helper;
     };
     pass("stage fl3 the engine lingered past its last client and served a successor the same jar");
 
@@ -10006,21 +9475,12 @@ fn runFlushLingerStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const 
 
         // The reap ran cef_shutdown (or the entry flush): fl3's cookie
         // must be on disk with no explicit flush ever sent for it.
-        const pid = spawnHelperArgs(exe, sock.ptr, cache.ptr, &.{"--ozone-platform=headless"});
-        g_pid = pid;
-        var d2 = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-        d2.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-fl-e" });
-        {
-            const d = nowMs() + 15_000;
-            while (d2.ack_proto == 0 and nowMs() < d) d2.pump(100);
-        }
-        if (d2.ack_proto != proto.PROTO_VERSION) fail("stage fl4: no hello_ack after the TTL reap");
+        var d2 = Client.launch(gpa, exe, dir, "fl", .{ .cache = cache, .no_gpu = true });
         d2.send(proto.ContextCreate{ .id = ctx_id, .ephemeral = 0, .name = "flushdemo", .proxy = "" });
         openInProfile(&d2, ctx_id, plain_url, "jarB:", "stage fl4");
         if (std.mem.indexOf(u8, d2.titleSlice(), jar_cookie) == null)
             fail("stage fl4: the TTL reap lost the jar (the reap was not the graceful path)");
-        d2.deinit();
-        reapHelperTimeout(pid, "stage fl4 teardown", 30_000);
+        d2.leave("stage fl4 teardown");
     }
     pass("stage fl4 the TTL reap was graceful: the jar survived with no explicit flush");
 }
@@ -10145,9 +9605,9 @@ fn runCookieSyncStage(gpa: std.mem.Allocator, exe: [*:0]const u8, dir: []const u
     // still passes and 42b finds NOTHING, which is the proof that
     // `can_save_cookie` sees response headers and not script writes.
     _ = c.setenv("SKETERM_WEB_COOKIE_SYNC_MS", c.getenv("SKETERM_SMOKE_CK_MS") orelse "1500", 1);
-    const pid_a = spawnHelperArgs(exe, sock_a.ptr, cache_a.ptr, &.{"--ozone-platform=headless"});
+    const pid_a = spawnHelper(exe, sock_a.ptr, cache_a.ptr, &.{"--ozone-platform=headless"}, true);
     g_pid = pid_a;
-    const pid_b = spawnHelperArgs(exe, sock_b.ptr, cache_b.ptr, &.{"--ozone-platform=headless"});
+    const pid_b = spawnHelper(exe, sock_b.ptr, cache_b.ptr, &.{"--ozone-platform=headless"}, true);
     g_pid_b = pid_b;
     _ = unsetEnv("SKETERM_WEB_COOKIE_SYNC_MS");
 
@@ -10637,7 +10097,8 @@ fn sendPack(cl: *Client, serial: u32, bytes: []const u8, chunk: usize) void {
 /// press duration, a landing inside the target, and two reaches onto
 /// one target that differ. Without a pack the direct click is
 /// unchanged, and a replay that cannot happen does nothing at all.
-fn runMotionStage(cl: *Client, gpa: std.mem.Allocator) void {
+fn runMotionStage(cl: *Client) void {
+    const gpa = cl.gpa;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11166,6 +10627,15 @@ const OWN_HELPER = [_]struct { name: [:0]const u8, stages: []const *const fn (st
     .{ .name = "ROUTE", .stages = &.{runRouteStages} },
 };
 
+/// Stages of BASE that can run alone, with its helper and view.
+const IN_BASE = [_]struct { only: [:0]const u8, stage: *const fn (*Client) void }{
+    .{ .only = "SKETERM_SMOKE_WEB_A11Y_ONLY", .stage = runA11yStages },
+    .{ .only = "SKETERM_SMOKE_WEB_REPAINT_ONLY", .stage = runRepaintStage },
+    .{ .only = "SKETERM_SMOKE_WEB_SHARE_ONLY", .stage = runClientShareStage },
+    .{ .only = "SKETERM_SMOKE_WEB_SCRIPTLESS_ONLY", .stage = runScriptlessStage },
+    .{ .only = "SKETERM_SMOKE_WEB_MOTION_ONLY", .stage = runMotionStage },
+};
+
 /// BASE is one helper through one long session.
 const SUITE = rigparts.Suite{
     .rig = "smoke-web",
@@ -11220,8 +10690,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 0;
     }
 
-    var sock_buf: [96]u8 = undefined;
-    const sock = std.fmt.bufPrintSentinel(&sock_buf, "{s}/w.sock", .{dir}, 0) catch fail("socket path");
     var cache_buf: [96]u8 = undefined;
     const cache = std.fmt.bufPrintSentinel(&cache_buf, "{s}/cache", .{dir}, 0) catch fail("cache path");
 
@@ -11230,80 +10698,21 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // Pinned to headless software rendering: 22 of the stages below
     // assert on pixels in the memfd, and the GPU path delivers dma-buf
     // planes instead. The GPU path gets its own helper in stage 24.
-    const pid = spawnHelper(exe, sock.ptr, cache.ptr, "--ozone-platform=headless", null, false);
-    g_pid = pid;
-
-    var cl = Client{ .gpa = gpa, .fd = connectWithRetry(sock.ptr, sock.len) };
-
-    // ── Stage 1: handshake ────────────────────────────────────────
-    cl.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web" });
-    {
-        const deadline = nowMs() + 15_000;
-        while (cl.ack_proto == 0 and nowMs() < deadline) cl.pump(100);
-    }
-    if (cl.ack_proto != proto.PROTO_VERSION) fail("stage 1 handshake: no hello_ack with proto 1");
-    if (!cl.acks(.frames_shm)) fail("stage 1 handshake: hello_ack lacks the frames-shm capability");
-    if (!cl.acks(.tls)) fail("stage 1 handshake: hello_ack lacks the tls capability");
-    if (!cl.acks(.permissions)) fail("stage 1 handshake: hello_ack lacks the permissions capability");
-    if (!cl.acks(.reader_ids)) fail("stage 1 handshake: hello_ack lacks the reader-ids capability");
-    if (!cl.acks(.semantic_request_ids)) fail("stage 1 handshake: hello_ack lacks semantic request ids");
+    var cl = Client.launch(gpa, exe, dir, "w", .{ .cache = cache, .needs = &.{ .frames_shm, .tls, .permissions, .reader_ids, .semantic_request_ids } });
     pass("stage 1 handshake");
 
     // ── Stage 2: paint into the shared memfd ──────────────────────
-    cl.send(proto.ViewCreate{ .view = view_id, .w = 800, .h = 600, .scale_x1000 = 1000, .context = 0 });
-    if (!cl.waitBufferAfter(0, 20_000)) fail("stage 2 paint: no frame_buffer for the new view");
+    cl.openView(800, 600);
     if (cl.fb.?.w != 800 or cl.fb.?.h != 600) fail("stage 2 paint: frame_buffer geometry is not 800x600");
     cl.navigate(red_page);
     if (!cl.waitCenterColor(.{ 0, 0, 255 }, 20_000)) fail("stage 2 paint: centre pixel never turned red");
     pass("stage 2 paint (memfd frame, centre pixel red)");
-    // Focused run for the accessibility family (stages 22k and 36),
-    // the READER_ONLY precedent.
-    if (c.getenv("SKETERM_SMOKE_WEB_A11Y_ONLY") != null) {
-        runA11yStages(&cl);
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        cl.deinit();
-        reapHelperTimeout(pid, "a11y-only teardown", 15_000);
+    for (IN_BASE) |part| {
+        if (c.getenv(part.only) == null) continue;
+        part.stage(&cl);
+        cl.stop(part.only);
         cleanup();
-        say("smoke-web: PASS (a11y only)");
-        return 0;
-    }
-
-    // Focused run for the repaint fence (stage 22r).
-    if (c.getenv("SKETERM_SMOKE_WEB_REPAINT_ONLY") != null) {
-        runRepaintStage(&cl);
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        cl.deinit();
-        reapHelperTimeout(pid, "repaint-only teardown", 15_000);
-        cleanup();
-        say("smoke-web: PASS (repaint only)");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_WEB_SHARE_ONLY") != null) {
-        runClientShareStage(&cl);
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        cl.deinit();
-        reapHelperTimeout(pid, "share-only teardown", 15_000);
-        cleanup();
-        say("smoke-web: PASS (client's share only)");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_WEB_SCRIPTLESS_ONLY") != null) {
-        runScriptlessStage(&cl);
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        cl.deinit();
-        reapHelperTimeout(pid, "scriptless-only teardown", 15_000);
-        cleanup();
-        say("smoke-web: PASS (script-less page only)");
-        return 0;
-    }
-    if (c.getenv("SKETERM_SMOKE_WEB_MOTION_ONLY") != null) {
-        runMotionStage(&cl, gpa);
-        pass("stage 3d motion replay");
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        cl.deinit();
-        reapHelperTimeout(pid, "motion-only teardown", 15_000);
-        cleanup();
-        say("smoke-web: PASS (motion only)");
+        say("smoke-web: PASS (one part)");
         return 0;
     }
 
@@ -11423,7 +10832,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     pass("stage 3c CSP spliced eval, act echoes, landed value");
 
     // ── Stage 3d: recorded-motion replay ──────────────────────────
-    runMotionStage(&cl, gpa);
+    runMotionStage(&cl);
     pass("stage 3d motion replay");
 
     // ── Stage 4: keyboard text entry ──────────────────────────────
@@ -12167,9 +11576,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     pass("stage 41 reader ids correlate overlap, refuse stale, and recover navigation/stop races");
     if (c.getenv("SKETERM_SMOKE_WEB_READER_ONLY") != null) {
-        cl.send(proto.ViewDestroy{ .view = view_id });
-        cl.deinit();
-        reapHelperTimeout(pid, "reader-only teardown", 15_000);
+        cl.stop("reader-only teardown");
         pass("reader-only semantic request correlation");
         cleanup();
         return 0;
@@ -13580,7 +12987,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         // The hand-rolled copy this used to be was the ONLY reap that
         // looked at the exit code; `reapHelperTimeout` now checks both,
         // so there is no second implementation to keep in step.
-        reapHelperTimeout(pid, "stage 23 teardown", 10_000);
+        reapHelperTimeout(cl.helper, "stage 23 teardown", 10_000);
         pass("stage 23 teardown (helper exited 0 on disconnect)");
     }
 
@@ -13596,18 +13003,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // client gets working frames either way, which is what a CI box
     // with no compositor must also prove.
     {
-        var sock2_buf: [96]u8 = undefined;
-        const sock2 = std.fmt.bufPrintSentinel(&sock2_buf, "{s}/g.sock", .{dir}, 0) catch fail("socket path");
-        const gpu_pid = spawnHelper(exe, sock2.ptr, cache.ptr, null, null, false);
-        g_pid = gpu_pid;
-        var gc = Client{ .gpa = gpa, .fd = connectWithRetry(sock2.ptr, sock2.len) };
-        gc.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-gpu" });
-        {
-            const deadline = nowMs() + 20_000;
-            while (gc.ack_proto == 0 and nowMs() < deadline) gc.pump(100);
-        }
-        if (gc.ack_proto != proto.PROTO_VERSION) fail("stage 24 gpu: no hello_ack from the auto-mode helper");
-        if (!gc.acks(.frames_shm)) fail("stage 24 gpu: frames-shm must stay advertised even in GPU mode");
+        var gc = Client.launch(gpa, exe, dir, "g", .{ .cache = cache, .args = &.{}, .needs = &.{.frames_shm} });
 
         // 640x480 logical at 1.5 = 960x720 physical, which is also the
         // scale contract the GPU path has to reproduce THROUGH a
@@ -13647,9 +13043,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (gc.fb.?.w != 960 or gc.fb.?.h != 720) fail("stage 24 gpu: the fallback buffer is not physical");
             pass("stage 24 gpu frames (no GPU available: automatic software fallback, memfd frames)");
         }
-        gc.send(proto.ViewDestroy{ .view = view_id });
-        gc.deinit();
-        reapHelper(gpu_pid, "stage 24 gpu");
+        gc.stop("stage 24 gpu");
     }
 
     // ── Stage 25: the GPU path can be refused ─────────────────────
@@ -13658,17 +13052,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // fallback caught: same binary, same host, no shared textures, no
     // capability, and the memfd path serving pixels as before.
     {
-        var sock3_buf: [96]u8 = undefined;
-        const sock3 = std.fmt.bufPrintSentinel(&sock3_buf, "{s}/s.sock", .{dir}, 0) catch fail("socket path");
-        const sw_pid = spawnHelper(exe, sock3.ptr, cache.ptr, null, null, true);
-        g_pid = sw_pid;
-        var sc = Client{ .gpa = gpa, .fd = connectWithRetry(sock3.ptr, sock3.len) };
-        sc.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-sw" });
-        {
-            const deadline = nowMs() + 20_000;
-            while (sc.ack_proto == 0 and nowMs() < deadline) sc.pump(100);
-        }
-        if (sc.ack_proto != proto.PROTO_VERSION) fail("stage 25 forced software: no hello_ack");
+        var sc = Client.launch(gpa, exe, dir, "s", .{ .cache = cache, .args = &.{}, .no_gpu = true });
         if (sc.acks(.frames_dmabuf)) fail("stage 25 forced software: frames-dmabuf advertised despite SKETERM_WEB_GPU=0");
         sc.send(proto.ViewCreate{ .view = view_id, .w = 320, .h = 240, .scale_x1000 = 1000, .context = 0 });
         sc.send(proto.Navigate{ .view = view_id, .url = red_page });
@@ -13676,9 +13060,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (sc.dma_seq != 0) fail("stage 25 forced software: a dma-buf frame arrived anyway");
         if (run.paints == 0 or sc.fb == null) fail("stage 25 forced software: nothing painted into a memfd");
         pass("stage 25 forced software (no capability, no GPU frames, memfd path intact)");
-        sc.send(proto.ViewDestroy{ .view = view_id });
-        sc.deinit();
-        reapHelper(sw_pid, "stage 25 forced software");
+        sc.stop("stage 25 forced software");
     }
 
     // ── Stage 37: cookie JAR isolation between containers ─────
@@ -13697,21 +13079,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // contexts makes cef_shutdown slower and noisier than stage 23's
     // budget allows.
     {
-        var sock5_buf: [96]u8 = undefined;
-        const sock5 = std.fmt.bufPrintSentinel(&sock5_buf, "{s}/j.sock", .{dir}, 0) catch fail("socket path");
         var cache5_buf: [128]u8 = undefined;
         const cache5 = std.fmt.bufPrintSentinel(&cache5_buf, "{s}/cache-jar", .{dir}, 0) catch fail("cache path");
-        const jar_pid = spawnHelper(exe, sock5.ptr, cache5.ptr, "--ozone-platform=headless", null, false);
-        g_pid = jar_pid;
-        var jc = Client{ .gpa = gpa, .fd = connectWithRetry(sock5.ptr, sock5.len) };
-        jc.send(proto.Hello{ .proto = proto.PROTO_VERSION, .client_name = "smoke-web-jar" });
-        {
-            const deadline = nowMs() + 20_000;
-            while (jc.ack_proto == 0 and nowMs() < deadline) jc.pump(100);
-        }
-        if (jc.ack_proto != proto.PROTO_VERSION) fail("stage 37 jars: no hello_ack from the jar helper");
-        if (!jc.acks(.contexts)) fail("stage 37 jars: hello_ack lacks the contexts capability");
-        if (!jc.acks(.sitedata)) fail("stage 37 jars: hello_ack lacks the sitedata capability");
+        var jc = Client.launch(gpa, exe, dir, "j", .{ .cache = cache5, .needs = &.{ .contexts, .sitedata } });
 
         var http = HttpProbe{ .body = jar_page };
         if (!http.start()) fail("stage 37 jars: could not start the loopback http probe");
@@ -13801,8 +13171,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             const d = nowMs() + 2000;
             while (nowMs() < d and jc.fd >= 0) jc.pump(50);
         }
-        jc.deinit();
-        reapHelperTimeout(jar_pid, "stage 37 jars", 30_000);
+        jc.leave("stage 37 jars");
         pass("stage 37 jars (same origin in two containers, cookie confined to the one that wrote it)");
     }
 
