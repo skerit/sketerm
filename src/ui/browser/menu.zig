@@ -939,7 +939,7 @@ pub fn onMenuClosePane(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 pub fn openTerminalAt(self: *BrowserView, tab: *BTab, path: []const u8) void {
     const ops = @import("ops.zig");
     if (ops.shellVerdict(self, tab) == .other_host and openTerminalTabAt(self, tab, path)) return;
-    const line = @import("../../filebrowser/shellverb.zig").cdLine(self.allocator, path) catch
+    const line = @import("../../filebrowser/shellverb.zig").cdLine(self.allocator, .of(ops.program(self)), path) catch
         return self.setStatus("the name of this folder cannot be typed into a shell");
     defer self.allocator.free(line);
     _ = ops.typeIntoShell(self, tab, line);

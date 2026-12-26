@@ -187,7 +187,7 @@ fn onInternalDrop(_: *c.GtkDropTarget, value: [*c]const c.GValue, _: f64, _: f64
     internal.state = "done";
     setText(&internal.mime, std.mem.span(@as([*:0]const u8, @ptrCast(c.g_type_name(value.*.g_type)))));
     if (dragspecs.holds(value)) {
-        const txt = dragspecs.quotedText(std.heap.c_allocator, value, false) catch return 0;
+        const txt = dragspecs.quotedText(std.heap.c_allocator, value, null) catch return 0;
         defer std.heap.c_allocator.free(txt);
         setText(&internal.data, txt);
     }

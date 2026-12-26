@@ -79,6 +79,14 @@ pub const Shell = enum {
         try self.appendWord(out, allocator, value);
     }
 
+    /// `value` bare when no shell reads anything into it (`appendQuoted`), else as `appendWord` does.
+    pub fn appendArg(self: Shell, out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: []const u8) !void {
+        if (value.len > 0 and for (value) |b| {
+            if (!shellSafeChar(b)) break false;
+        } else true) return out.appendSlice(allocator, value);
+        return self.appendWord(out, allocator, value);
+    }
+
     /// `value` as one quoted word. A key press (a tab, a line end) and bytes that are no text cannot be typed, so
     /// `printf` writes those.
     /// @return error.NoShellForm for a value that has no such word: csh has none for what cannot be typed, and the
@@ -263,6 +271,27 @@ test "unquote reads what printf %q of bash and zsh writes" {
     // Never a part of the text.
     try t.expectEqual(null, unquote(buf[0..3], "make"));
     try t.expectEqual(null, unquote(buf[0..3], "'make'"));
+}
+
+test "a dropped name is bare where it can be, and in the words of the shell where not" {
+    const t = std.testing;
+    for ([_]struct { Shell, []const u8, []const u8 }{
+        .{ .posix, "/home/user/file.txt", "/home/user/file.txt" },
+        .{ .fish, "/home/user/file.txt", "/home/user/file.txt" },
+        .{ .csh, "/home/user/file.txt", "/home/user/file.txt" },
+        .{ .posix, "/tmp/my file (1).png", "'/tmp/my file (1).png'" },
+        .{ .fish, "/tmp/my file (1).png", "'/tmp/my file (1).png'" },
+        .{ .posix, "/tmp/it's a\\", "'/tmp/it'\\''s a\\'" },
+        .{ .fish, "/tmp/it's a\\", "'/tmp/it\\'s a\\\\'" },
+        .{ .csh, "/tmp/wow!", "'/tmp/wow\\!'" },
+        .{ .fish, "/tmp/caf\xe9", "\"$(printf '/tmp/caf\\351')\"" },
+        .{ .posix, "", "''" },
+    }) |case| {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(t.allocator);
+        try case[0].appendArg(&out, t.allocator, case[1]);
+        try t.expectEqualStrings(case[2], out.items);
+    }
 }
 
 test "a variable is set in the words of each shell" {

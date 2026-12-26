@@ -1343,6 +1343,11 @@ pub fn shellVerdict(self: *BrowserView, tab: *BTab) shellverb.Verdict {
     );
 }
 
+/// The program at the prompt that `typeIntoShell` types at, "" = not known.
+pub fn program(self: *BrowserView) []const u8 {
+    return if (self.pane) |pane| pane.terminal.program() else "";
+}
+
 /// THE way a browser verb types into the pane's shell: refused (with
 /// the reason on the status line) unless that shell runs on the tab's
 /// host and is at a prompt, then typed and the shell face raised.
@@ -1368,8 +1373,7 @@ pub fn onMenuExportSel(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
         (&[_][]const u8{pp})[0..]
     else
         return menuDone(ctx);
-    const program = if (self.pane) |pane| pane.terminal.program() else "";
-    const line = shellverb.exportLine(self.allocator, .of(program), paths) catch {
+    const line = shellverb.exportLine(self.allocator, .of(program(self)), paths) catch {
         self.setStatus("a selected name cannot be typed into a shell");
         return menuDone(ctx);
     };

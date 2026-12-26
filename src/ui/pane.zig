@@ -2422,7 +2422,7 @@ fn onPointerShapeEvent(ctx: ?*anyopaque, name: []const u8) void {
     c.gtk_widget_set_cursor_from_name(@ptrCast(self.surface.area), &buf);
 }
 
-const appendShellQuoted = @import("../util/shellquote.zig").appendQuoted;
+const Shell = @import("../util/shellquote.zig").Shell;
 const dragspecs = @import("dragspecs.zig");
 
 fn onFileDrop(_: *c.GtkDropTarget, value: [*c]const c.GValue, _: f64, _: f64, user: ?*anyopaque) callconv(.c) c.gboolean {
@@ -2432,7 +2432,7 @@ fn onFileDrop(_: *c.GtkDropTarget, value: [*c]const c.GValue, _: f64, _: f64, us
     // carries; listing the specs type first only keeps GTK from
     // preferring the file list (and fetching remote entries for it).
     if (dragspecs.holds(value)) {
-        const txt = dragspecs.quotedText(self.allocator, value, true) catch return 0;
+        const txt = dragspecs.quotedText(self.allocator, value, .of(self.terminal.program())) catch return 0;
         defer self.allocator.free(txt);
         if (txt.len == 0) return 0;
         clipboard.pasteText(self.terminal, txt);
@@ -2471,6 +2471,7 @@ fn onFileDrop(_: *c.GtkDropTarget, value: [*c]const c.GValue, _: f64, _: f64, us
             return 1;
         }
 
+        const shell: Shell = .of(self.terminal.program());
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.allocator);
         var node = files;
@@ -2481,7 +2482,7 @@ fn onFileDrop(_: *c.GtkDropTarget, value: [*c]const c.GValue, _: f64, _: f64, us
             defer c.g_free(path_c);
             if (out.items.len > 0) out.append(self.allocator, ' ') catch return 0;
             const path = std.mem.span(@as([*:0]const u8, @ptrCast(path_c)));
-            appendShellQuoted(&out, self.allocator, path) catch return 0;
+            shell.appendArg(&out, self.allocator, path) catch return 0;
         }
         if (out.items.len == 0) return 0;
         // Trailing space so the user can keep typing arguments.
@@ -2523,23 +2524,6 @@ test "a pane says how its session ended, and where the details are" {
         try t.expect(std.mem.indexOf(u8, text, "crash") == null);
         try t.expect(std.mem.endsWith(u8, text, "It may still be running." ++ READABLE));
     }
-}
-
-test "appendShellQuoted passes safe paths bare, quotes the rest" {
-    const a = std.testing.allocator;
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(a);
-
-    try appendShellQuoted(&out, a, "/home/user/file.txt");
-    try std.testing.expectEqualStrings("/home/user/file.txt", out.items);
-
-    out.clearRetainingCapacity();
-    try appendShellQuoted(&out, a, "/tmp/my file (1).png");
-    try std.testing.expectEqualStrings("'/tmp/my file (1).png'", out.items);
-
-    out.clearRetainingCapacity();
-    try appendShellQuoted(&out, a, "/tmp/it's.txt");
-    try std.testing.expectEqualStrings("'/tmp/it'\\''s.txt'", out.items);
 }
 
 fn onAreaMap(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {

@@ -48,40 +48,26 @@ pub fn verdict(live: bool, shell_host: ?[]const u8, tab_host: ?[]const u8, alt_s
 /// the prompt is cleared instead of being prefixed to our command.
 pub const KILL_LINE = "\x15";
 
-/// `names` with a space between them as ONE quoted word: the bytes the files have, whatever text form a window holds.
-/// Bytes that are no text cannot be typed (a terminal line is UTF-8 to the shell's editor), and `$'\xe9'` is not known
-/// to fish, so `printf` writes them: `"$(printf 'caf\351')"` is the same in every shell.
-pub fn appendNames(out: *std.ArrayList(u8), allocator: std.mem.Allocator, names: []const []const u8) !void {
-    const joined = try std.mem.join(allocator, " ", names);
-    defer allocator.free(joined);
-    if (!rawname.isMarked(joined)) return shellquote.appendAlwaysQuoted(out, allocator, joined);
-    const bytes = try rawname.toBytes(allocator, joined);
+/// `names` with a space between them as ONE quoted word of `shell`: the bytes the files have, whatever text form a window
+/// holds.
+pub fn appendNames(out: *std.ArrayList(u8), allocator: std.mem.Allocator, shell: shellquote.Shell, names: []const []const u8) !void {
+    const bytes = try joined(allocator, names);
     defer allocator.free(bytes);
-    // The substitution drops line ends at its end: another name.
-    if (bytes[bytes.len - 1] == '\n') return error.NoShellForm;
-    try out.appendSlice(allocator, "\"$(printf '");
-    var rest: []const u8 = bytes;
-    while (rest.len > 0) {
-        const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch 0;
-        const text = n > 0 and n <= rest.len and std.unicode.utf8ValidateSlice(rest[0..n]);
-        if (text and rest[0] == '%') {
-            try out.appendSlice(allocator, "%%");
-        } else if (text and rest[0] >= ' ' and rest[0] != '\'' and rest[0] != '\\' and rest[0] != 0x7f) {
-            try out.appendSlice(allocator, rest[0..n]);
-        } else {
-            try out.print(allocator, "\\{o:0>3}", .{rest[0]});
-        }
-        rest = rest[if (text) n else 1..];
-    }
-    try out.appendSlice(allocator, "')\"");
+    return shell.appendWord(out, allocator, bytes);
 }
 
-/// `cd '<dir>'`.
-pub fn cdLine(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
+fn joined(allocator: std.mem.Allocator, names: []const []const u8) ![]u8 {
+    const text = try std.mem.join(allocator, " ", names);
+    defer allocator.free(text);
+    return rawname.toBytes(allocator, text);
+}
+
+/// `cd '<dir>'` in the words of `shell`.
+pub fn cdLine(allocator: std.mem.Allocator, shell: shellquote.Shell, dir: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, KILL_LINE ++ "cd ");
-    try appendNames(&out, allocator, &.{dir});
+    try appendNames(&out, allocator, shell, &.{dir});
     try out.append(allocator, '\n');
     return out.toOwnedSlice(allocator);
 }
@@ -93,9 +79,7 @@ pub fn exportLine(allocator: std.mem.Allocator, shell: shellquote.Shell, paths: 
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, KILL_LINE);
     for ([_][]const u8{ "SK_SEL", "SK_SEL_ALL" }, [_][]const []const u8{ paths[0..@min(1, paths.len)], paths }) |name, some| {
-        const joined = try std.mem.join(allocator, " ", some);
-        defer allocator.free(joined);
-        const bytes = try rawname.toBytes(allocator, joined);
+        const bytes = try joined(allocator, some);
         defer allocator.free(bytes);
         if (out.items.len > KILL_LINE.len) try out.appendSlice(allocator, "; ");
         try shell.appendSet(&out, allocator, name, bytes);
@@ -130,9 +114,19 @@ test "typing needs a live shell on the tab's host with no full-screen program" {
 
 test "typed lines clear the prompt and quote every path" {
     const a = tst.allocator;
-    const cd = try cdLine(a, "/d/it's");
-    defer a.free(cd);
-    try tst.expectEqualStrings("\x15cd '/d/it'\\''s'\n", cd);
+    // A name that needs no care looks the same in every shell; fish takes `\\` between quotes for one backslash.
+    for ([_]struct { shellquote.Shell, []const u8, []const u8 }{
+        .{ .posix, "/d/e f", "\x15cd '/d/e f'\n" },
+        .{ .fish, "/d/e f", "\x15cd '/d/e f'\n" },
+        .{ .csh, "/d/e f", "\x15cd '/d/e f'\n" },
+        .{ .posix, "/d/it's\\", "\x15cd '/d/it'\\''s\\'\n" },
+        .{ .fish, "/d/it's\\", "\x15cd '/d/it\\'s\\\\'\n" },
+        .{ .csh, "/d/it's!", "\x15cd '/d/it'\\''s\\!'\n" },
+    }) |case| {
+        const cd = try cdLine(a, case[0], case[1]);
+        defer a.free(cd);
+        try tst.expectEqualStrings(case[2], cd);
+    }
     for ([_]shellquote.Shell{ .posix, .fish }, [_][]const u8{
         "\x15SK_SEL='/a b'; SK_SEL_ALL='/a b /c'\\''d'\n",
         "\x15set -gx SK_SEL '/a b'; set -gx SK_SEL_ALL '/a b /c\\'d'\n",
@@ -151,7 +145,7 @@ test "a name that is no text reaches the program as the bytes it has" {
     const name = "/d/it's 5%\\ caf\xe9 \u{e9}\n.txt";
     const text = try rawname.toText(a, name);
     defer a.free(text);
-    const cd = try cdLine(a, text);
+    const cd = try cdLine(a, .posix, text);
     defer a.free(cd);
     try tst.expectEqualStrings("\x15cd \"$(printf '/d/it\\047s 5%%\\134 caf\\351 \u{e9}\\012.txt')\"\n", cd);
     // What a shell makes of it.
@@ -167,5 +161,5 @@ test "a name that is no text reaches the program as the bytes it has" {
 
     const bad = try rawname.toText(a, "\xe9\n");
     defer a.free(bad);
-    try tst.expectError(error.NoShellForm, cdLine(a, bad));
+    try tst.expectError(error.NoShellForm, cdLine(a, .posix, bad));
 }

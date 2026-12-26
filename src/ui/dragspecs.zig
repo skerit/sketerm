@@ -12,6 +12,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const dragout = @import("../filebrowser/dragout.zig");
+const Shell = @import("../util/shellquote.zig").Shell;
 
 var specs_gtype: c.GType = 0;
 
@@ -65,19 +66,19 @@ pub const Iter = struct {
 };
 
 /// The plain-text flavor of the same drag (`dragout.appendQuotedSpecs`),
-/// NUL-terminated; what terminal panes and text drops have always got. With
-/// `to_shell` a name that is no text is written so that a shell gets its bytes.
-pub fn quotedText(allocator: std.mem.Allocator, value: [*c]const c.GValue, to_shell: bool) ![:0]u8 {
+/// NUL-terminated; what text drops have always got. For a prompt each name is
+/// written so that its `shell` gets the bytes the file has.
+pub fn quotedText(allocator: std.mem.Allocator, value: [*c]const c.GValue, prompt: ?Shell) ![:0]u8 {
     var specs: std.ArrayList([]const u8) = .empty;
     defer specs.deinit(allocator);
     var it = Iter.init(value);
     while (it.next()) |rec| try specs.append(allocator, rec.spec);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    if (to_shell) {
+    if (prompt) |shell| {
         for (specs.items, 0..) |spec, i| {
             if (i > 0) try out.append(allocator, ' ');
-            try @import("../filebrowser/shellverb.zig").appendNames(&out, allocator, &.{spec});
+            try @import("../filebrowser/shellverb.zig").appendNames(&out, allocator, shell, &.{spec});
         }
     } else try dragout.appendQuotedSpecs(&out, allocator, specs.items);
     return out.toOwnedSliceSentinel(allocator, 0);
