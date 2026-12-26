@@ -1088,6 +1088,10 @@ test "a cut from a network mount that is mounted anew can go on, wherever it was
         \\  k=$((k+1)); many box/$k; [ "$how" = "$new" ] || mkdir -p to/$k
         \\  echo $at: $(broken SKETERM_FSJOB_${at}_DELAY_MS cross_copy mnt/$k to/$k "$how") $(cat to/$k/* | wc -l) there, $(ls -A box | wc -l) left
         \\done; done
+        \\# The folder there gets the number that the source had before.
+        \\umount mnt; sshfs box:$PWD/box mnt -o ssh_command=$PWD/sftp; many box/s/p; mkdir -p box/d/p; echo x > box/d/p/x; remember=$between
+        \\between='umount mnt; sshfs box:$PWD/box mnt -o ssh_command=$PWD/sftp; stat mnt/d/p > /dev/null'
+        \\broken SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy mnt/s/p mnt/d/p "$move"; ls box/s; cat box/d/p/* | wc -l; rm -r box/[sd]; between=$remember
         \\# Dropped: the source is under its own name again.
         \\many box/x; between="$between; : > jobs/1.cancel"; broken SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy mnt/x to/x "$new"; ls -A box
         \\
@@ -1100,6 +1104,8 @@ test "a cut from a network mount that is mounted anew can go on, wherever it was
         \\PRE_SYNC: 6 done 24 there, 0 left
         \\QUARANTINE: .sketerm-move done 24 there, 0 left
         \\DELETE: .sketerm-move done 24 there, 0 left
+        \\done
+        \\25
         \\.sketerm-move
         \\canceled
         \\x

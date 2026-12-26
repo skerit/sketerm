@@ -1772,7 +1772,8 @@ const CrossCopy = struct {
 
     /// Whether the entry at the destination is the source, renamed by an attempt that could not say so any more.
     fn movedHere(self: *CrossCopy, durable: CrossDurable, src_path: []const u8, now: ?fsdrive.Entry, dst_path: []const u8, there: fsdrive.Entry) bool {
-        if (durableMatchesRoot(durable, there)) return if (now) |e| !durableMatchesRoot(durable, e) else true;
+        // While something still has the name of the source, a number that a mount made up proves nothing.
+        if (durableMatchesRoot(durable, there)) return if (now) |e| !durableMatchesRoot(durable, e) and self.diskOf(.src, dst_path).kind != .other else true;
         if (now != null or !std.mem.eql(u8, durable.source_kind, there.kind) or self.diskOf(.src, dst_path).kind != .other) return false;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
