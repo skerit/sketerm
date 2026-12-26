@@ -1208,7 +1208,7 @@ fn closerFor(open: u8) ?u8 {
 /// caret on the (indented) middle line.
 ///
 /// Structure understanding is deliberately this shallow: bracket
-/// adjacency, not a tree walk. See docs/editor.md for the limits.
+/// adjacency, not a tree walk. See docs/editor-commands.md for the limits.
 pub fn newlineAutoIndent(alloc: Allocator, doc: *Document, sels: *SelectionSet, opts: IndentOpts) !void {
     if (sels.sels.items.len == 0) return;
     var arena = std.heap.ArenaAllocator.init(alloc);
