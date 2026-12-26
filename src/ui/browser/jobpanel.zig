@@ -1397,7 +1397,7 @@ pub fn onJobBtn(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
             },
             .pause => service.setPaused(token, true),
             .resume_ => service.setPaused(token, false),
-            .retry => service.retryMediated(token),
+            .retry => if (!jobs.retryAfterAck(self, token)) service.retryMediated(token),
             else => {},
         }
         self.renderJobs();

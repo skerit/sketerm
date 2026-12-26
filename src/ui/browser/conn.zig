@@ -1304,6 +1304,7 @@ fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{Mutati
         }
         const completed = self.copy_acks.orderedRemove(i);
         if (self.transfer_service) |service| _ = service.mediatedAcked(completed.token, completed.job);
+        if (completed.retry_wanted) @import("jobs.zig").retryAnswered(self, completed.token);
         self.allocator.free(completed.token);
         return false;
     }

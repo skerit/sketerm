@@ -43,6 +43,8 @@ pub const CopyAck = struct {
     hc: *HostConn,
     attempts: u8 = 0,
     retry_due_ms: i64 = 0,
+    /// The user pressed Retry meanwhile: it runs as soon as this is answered.
+    retry_wanted: bool = false,
 };
 
 pub fn feedTransfers(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, payload: []const u8) bool {
@@ -945,17 +947,67 @@ pub fn retryCopyJob(self: *BrowserView, row: *JobRow) void {
         return;
     };
     if (!service.restartMediatedAttempt(retry.token)) {
-        // The record refuses only while it still owes the daemon an
-        // acknowledgment; saying so beats a button that does nothing.
-        self.setStatusFmt("retry not started yet, the transfer is still settling: {s}", .{row.label});
         fresh.destroy(self.allocator);
+        if (retryAfterAck(self, retry.token)) return;
+        // The record owes the daemon an acknowledgment, and saying so beats a
+        // button that does nothing; or it left this window with a connection
+        // that was lost, and any window can run it.
+        if (service.mediatedAckPending(retry.token))
+            self.setStatusFmt("retry not started yet, the transfer is still settling: {s}", .{row.label})
+        else
+            service.retryMediated(retry.token);
         return;
     }
     fresh.attempts = 0;
+    if (fresh.coordinator.state == .dead)
+        fresh.coordinator = self.hostConnFor(fresh.coordinator.host) orelse fresh.coordinator;
     // The new attempt's row replaces this one once the daemon answers
     // (dropSupersededRetryRows); until then the button stays hidden.
     if (submitRetry(self, fresh)) row.retry_scheduled = true;
     self.renderJobs();
+}
+
+/// The Retry of a copy whose computer has yet to hear that the last try is
+/// over: ask it now, also where it did not answer lately (`mayAskHost` is for
+/// what nobody asked for), and try again when it says so. The window that asks
+/// can be another one than the one with the button.
+/// @return false when nobody waits for such an answer
+pub fn retryAfterAck(self: *BrowserView, token: []const u8) bool {
+    const service = self.transfer_service orelse return false;
+    for (service.drivers.items) |driver| {
+        const view = cast.userData(BrowserView, driver.ctx);
+        const at = ackOf(view, token) orelse continue;
+        view.copy_acks.items[at].retry_wanted = true;
+        const old = view.copy_acks.items[at].hc;
+        const hc = if (old.state == .dead) view.hostConnFor(old.host) orelse old else old;
+        // A dial that fails at once goes over the list as well.
+        if (ackOf(view, token)) |i| {
+            view.copy_acks.items[i].hc = hc;
+            view.copy_acks.items[i].retry_due_ms = 0;
+        }
+        self.setStatusFmt("trying again as soon as {s} answers", .{hc.label()});
+        pumpCopyAcks(view);
+        return true;
+    }
+    return false;
+}
+
+fn ackOf(self: *const BrowserView, token: []const u8) ?usize {
+    for (self.copy_acks.items, 0..) |ack, i| if (std.mem.eql(u8, ack.token, token)) return i;
+    return null;
+}
+
+/// Run the Retry that waited for the answer about `token`, in the window that
+/// shows the copy.
+pub fn retryAnswered(self: *BrowserView, token: []const u8) void {
+    const service = self.transfer_service orelse return;
+    for (service.drivers.items) |driver| {
+        const view = cast.userData(BrowserView, driver.ctx);
+        for (view.jobs.items) |row| if (row.retry) |retry| {
+            if (row.state == .failed and std.mem.eql(u8, retry.token, token)) return retryCopyJob(view, row);
+        };
+    }
+    service.retryMediated(token);
 }
 
 fn queueUserCopyAck(self: *BrowserView, token_in: []const u8, job: u64, host: []const u8) bool {

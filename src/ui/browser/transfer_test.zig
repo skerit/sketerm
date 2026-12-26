@@ -20,6 +20,7 @@ const conflict = @import("conflict.zig");
 const jobs = @import("jobs.zig");
 const ops = @import("ops.zig");
 const tabmove = @import("tabmove.zig");
+const hostlink = @import("../hostlink.zig");
 const BrowserView = @import("view.zig").BrowserView;
 
 const FAR = "ssh:far";
@@ -281,6 +282,8 @@ const Pane = struct {
         view.tabs.deinit(t.allocator);
         for (view.conns.items) |hc| hc.destroy(t.allocator);
         view.conns.deinit(t.allocator);
+        for (view.reconnects.items) |r| r.destroy(t.allocator);
+        view.reconnects.deinit(t.allocator);
     }
 
     fn paste(self: *Pane, to: usize, from: usize, rels: []const []const u8, cut: bool) !void {
@@ -315,6 +318,7 @@ const Pane = struct {
         // Its own idle callback stops for a view without widgets.
         _ = ops.stepPaste(&self.view);
         for (self.view.conns.items) |hc| {
+            if (hc.state != .ready) continue;
             hc.conn.flushQueued() catch {};
             _ = hc.conn.fillAvailable();
             while (hc.conn.takeFrame() catch null) |f| {
@@ -507,6 +511,78 @@ test "a cut goes on in the window its folder moves to: running, paused, or waiti
     try t.expectEqualStrings("", rig.list("near/src", &names));
     try t.expect(rig.ledgerEmpty());
     try t.expectEqual(@as(u32, 0), rig.service.illegal_transitions);
+}
+
+fn nobodyAnswers(_: ?[]const u8) ?muxclient.Conn {
+    return null;
+}
+
+test "a computer that rests after a failed dial holds back neither a paste nor a Retry" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const delay = file_transfers.retry_delay_ms;
+    file_transfers.retry_delay_ms = 50;
+    defer file_transfers.retry_delay_ms = delay;
+    for ([_][]const u8{ "near/src/new", "near/src/again" }) |rel| try rig.write(rel, rel);
+    var pane: Pane = undefined;
+    try pane.open(&rig);
+    defer pane.close();
+    const view = &pane.view;
+    const far = pane.tabs[Pane.far].hc;
+
+    // The window lost the other computer, and it does not answer.
+    far.state = .dead;
+    defer far.state = .ready;
+    hostlink.test_dial = nobodyAnswers;
+    defer hostlink.test_dial = null;
+    const gone = view.hostConnFor(FAR).?;
+    try t.expect(gone.state == .dead and hostlink.resting(FAR) and !view.mayAskHost(FAR));
+
+    // This computer's daemon asks by itself.
+    try pane.paste(Pane.far, Pane.near, &.{"near/src/new"}, true);
+    try pane.settle();
+    try t.expect(rig.holds("far/dst/new", "near/src/new") and !rig.exists("near/src/new"));
+
+    // A move failed, and the computer that ran it has yet to hear that this is known.
+    var src_buf: [256]u8 = undefined;
+    var dst_buf: [256]u8 = undefined;
+    const src = rig.path(&src_buf, "near/src/again");
+    const dst = rig.path(&dst_buf, "far/dst/again");
+    const JOB = 4242;
+    const token = rig.service.newUserCopy("", src, FAR, dst, true, true, 0, 1, "", @ptrCast(view)).?;
+    try t.expect(rig.service.noteMediatedTerminal(token, FAR, JOB, false));
+    rig.service.setMediatedFailed(token, "broke off", false);
+    const near = pane.tabs[Pane.near].hc;
+    const template: types.CopyRetry = .{
+        .coordinator = near,
+        .src_hc = near,
+        .dst_hc = gone,
+        .src_path = @constCast(src),
+        .dst_path = @constCast(dst),
+        .label = @constCast("again"),
+        .token = @constCast(token),
+        .dest_key = 1,
+        .move = true,
+        .no_replace = true,
+    };
+    const row = try t.allocator.create(types.JobRow);
+    row.* = .{ .hc = near, .job = JOB, .label = try t.allocator.dupe(u8, "again"), .op = .move, .state = .failed, .retry = template.clone(t.allocator).? };
+    try view.jobs.append(t.allocator, row);
+    // As after a lost connection (`conn.hostDied`).
+    rig.service.redispatchMediated(token);
+    try t.expectEqual(@as(usize, 1), view.copy_acks.items.len);
+
+    const dials = hostlink.dial_count;
+    view.retryCopyJob(row);
+    try t.expectEqual(dials + 1, hostlink.dial_count);
+    try t.expect(view.copy_acks.items[0].retry_wanted and rig.exists("near/src/again"));
+    // Asking on without the user waits for its time.
+    try t.expect(!view.mayAskHost(FAR));
+    far.state = .ready;
+    try pane.settle();
+    try t.expect(rig.holds("far/dst/again", "near/src/again") and !rig.exists("near/src/again"));
+    try t.expect(rig.ledgerEmpty() and view.jobs.items.len == 2);
 }
 
 test "a move, a merge and a delete of many leave behind only what they name" {
