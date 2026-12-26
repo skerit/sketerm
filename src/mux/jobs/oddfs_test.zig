@@ -882,6 +882,7 @@ test "a file that has another name for a moment gets its own one back" {
         \\seen() { echo $(cd box/d/$1 && find . -type f | sort | sed 's/skwas-.*/skwas/'), $(ls -A s) $([ ! -d s/$1 ] || (cd s/$1 && find . -type f | sort)); }
         \\new p; between='echo $(cd box/d/p && find . -name "*skwas*" | sed "s/skwas-.*/skwas/")'
         \\broken SKETERM_FSJOB_ASIDE_DELAY_MS cross_copy s/p mnt/d/p "$move"; seen p
+        \\echo one > s/one; echo one > box/d/one; broken SKETERM_FSJOB_ASIDE_DELAY_MS cross_copy s/one mnt/d/one "$move"; ls -A s; ls -A box/d; rm box/d/one
         \\# Dropped instead of tried again.
         \\new q; between=': > jobs/1.cancel'; broken SKETERM_FSJOB_ASIDE_DELAY_MS cross_copy s/q mnt/d/q "$move"; seen q; cat box/d/q/a
         \\# Killed between the two names, where a server makes the new one first.
@@ -898,6 +899,10 @@ test "a file that has another name for a moment gets its own one back" {
         \\./.a.skwas
         \\done
         \\./a ./c ./sub/b,
+        \\
+        \\done
+        \\one
+        \\p
         \\canceled
         \\./a ./c ./sub/b, q ./a ./c ./sub/b
         \\a

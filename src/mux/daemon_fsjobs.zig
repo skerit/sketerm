@@ -2181,6 +2181,37 @@ test "what a cut left in the source is told also when the daemon died before its
     }
 }
 
+test "a cut that broke off too often names the hidden source, and one that stopped keeps its reason" {
+    const t = std.testing;
+    for ([_][]const u8{ "running", "failed" }, [_][]const u8{ ".sketerm-move-9-ab", "is its disk mounted?" }) |state, words| {
+        const td = @import("../util/pathz.zig").TempDir.make("job-often") orelse return error.SkipZigTest;
+        defer td.remove();
+        var empty: [0]u8 = .{};
+        var d = Daemon{ .allocator = t.allocator, .listen_fd = -1, .sock_path = &empty, .fs_job_dir = @constCast(td.path()) };
+        defer {
+            for (d.fs_jobs.items) |job| job.deinit(false);
+            d.fs_jobs.deinit(t.allocator);
+        }
+        try fsjournal.save(td.path(), .{
+            .id = 9,
+            .op = "cross_copy",
+            .src = "/s/p",
+            .dst = "/d/p",
+            .delete_src = true,
+            .state = state,
+            .phase = "copied",
+            .source_quarantine = "/s/.sketerm-move-9-ab",
+            .message = "is its disk mounted?",
+            .recovery_attempts = 3,
+            .pid = std.math.maxInt(c.pid_t),
+        });
+        restoreFsJobs(&d);
+        const job = d.fs_jobs.items[0];
+        try t.expectEqual(FsJob.State.failed, job.state);
+        try t.expect(std.mem.indexOf(u8, job.message[0..job.message_len], words) != null);
+    }
+}
+
 test "a restored job is adopted from its helper, never from a process that took the pid" {
     const t = std.testing;
     const td = @import("../util/pathz.zig").TempDir.make("job-pid") orelse return error.SkipZigTest;

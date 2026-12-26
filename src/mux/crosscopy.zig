@@ -3143,7 +3143,10 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             return cc.emitFailure();
         }
     }
-    if (spec.delete_src and resume_phase >= fsjournal.phaseRank("copied") and !cc.stillThere(spec)) {
+    const copied = spec.delete_src and resume_phase >= fsjournal.phaseRank("copied");
+    // A single file may have its other name there (`ownEntry`).
+    if (copied and !cc.tidy(&.{ .allocator = allocator }, spec.dst, false)) return cc.emitFailure();
+    if (copied and !cc.stillThere(spec)) {
         if (cc.retryable_transport or !captured or resume_phase == fsjournal.phaseRank("copied")) return cc.emitFailure();
         if (!cc.restoreQuarantine(spec.src, durable.quarantine)) return cc.emitFailure();
         // A part of it may be deleted, and nobody can say of what is left whether that has a copy.
@@ -3192,7 +3195,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         _ = cc.sourceGone(active_src, false);
         return cc.emitFailure();
     }
-    if (spec.delete_src and journal_phase >= fsjournal.phaseRank(if (spec.no_replace) "destination_staged" else "rename_planned") and
+    if (spec.delete_src and (tree or !copied) and journal_phase >= fsjournal.phaseRank(if (spec.no_replace) "destination_staged" else "rename_planned") and
         !cc.tidy(&manifest, spec.dst, tree)) return cc.emitFailure();
     // Everything had its final name: it is only looked at.
     var again = spec.delete_src and resume_phase == fsjournal.phaseRank("copied");
