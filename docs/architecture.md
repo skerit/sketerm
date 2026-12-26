@@ -135,7 +135,8 @@ for the distinction between token-based callbacks and sources removed
 explicitly at teardown.
 
 For widget-attached callbacks the mechanisms are different and must not
-be mixed — `CLAUDE.md`'s memory-ownership section is the reference.
+be mixed — `src/ui/CLAUDE.md`, "Widgets and their contexts", is the
+reference.
 
 `gtk_widget_queue_draw` coalesces automatically within a frame, so
 several applied event batches inside one frame still produce one
@@ -164,8 +165,8 @@ No GC. Every allocation has a defined owner and a defined free
 site. Leak detection via GPA's debug mode during development.
 
 GTK signal contexts are the subtle case, because a callback can
-outlive what it points at: `CLAUDE.md`'s memory-ownership section is
-the reference, and its central rule is that the three mechanisms
+outlive what it points at: `src/ui/CLAUDE.md`, "Widgets and their
+contexts", is the reference, and its central rule is that the three mechanisms
 (widget-owned destroy notify, disconnect at teardown, liveness fence)
 are alternatives — never layers.
 
@@ -527,14 +528,18 @@ taskbar application and can be set as the system default browser.
 - `docs/lsp.md` — the editor's LSP client
 - `docs/display.md` — external display sessions (the headless test rig)
 - `docs/macos.md` — the macOS port's state and its platform seams
-- `docs/testing.md` — test roots, smoke rigs, what may not be Xvfb'd
+- `docs/building.md` — dependencies, the two codegen profiles, writing
+  for Zig 0.16 and 0.17
+- `docs/testing.md` — test roots, smoke rigs, coverage, what may not be
+  Xvfb'd, looking into a running system
+- `docs/packaging.md` — the installer, versions, desktop identities
 - `docs/protocols.md` — the escape sequences and protocols supported
 
-Nested `CLAUDE.md` files carry the invariants for the subsystems that
-have earned them: `src/mux/`, `src/ipc/`, `src/web/`, `src/lsp/` and
-`src/ui/browser/`. Read the one for the subsystem before changing it.
-The first three keep their detail (measurements, wire behaviour, why a
-rule exists) in `docs/internals/{mux,ipc,web}.md`.
+Nested `CLAUDE.md` files carry the invariants of a folder; the root one
+lists which folders have one. Read it, and those of the folders above,
+before changing anything there. `src/mux/`, `src/ipc/` and `src/web/`
+keep their detail (measurements, wire behaviour, why a rule exists) in
+`docs/internals/{mux,ipc,web}.md`.
 
 Planning documents (`plan*.md`, `milestones.md`, `risks.md`,
 `references.md`, `mux-design.md`, `render-thread-analysis.md`) are

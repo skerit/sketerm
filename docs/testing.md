@@ -49,14 +49,55 @@ reaching into `ui/` or `render/` belongs only in `tests.zig` -
 putting it in `tests_core.zig` breaks the build for `mux-portable`
 users.
 
+**Root assignment is enforced, not trusted.** `dist/test-test-roots.sh` runs as a dependency of
+`test`, `test-core`, `check-core` and `test-web`: it finds every `src/**.zig` carrying a `test`
+block and fails the build unless the right roots import it: core modules by BOTH `tests.zig` and
+`tests_core.zig`, `ui/`/`render/` and the listed GUI-dependency outliers by `tests.zig` only, and
+CEF-typed code by `src/webengine.zig` (the `zig build test-web` root, which needs a CEF install)
+and by neither other root. Duplicate imports fail too. So a test block in a module nobody imports
+is a build error rather than a test that silently never runs, and a GTK-free exception under
+`ui/` is one edit to that script's classification lists.
+
+**Before landing, `zig build test check-core` is enough.** Every test of `test-core` also runs in
+`test`; `check-core` only builds and links that root without GTK, which `test` cannot show.
+`test-core` is for a machine without a recent GTK (Ubuntu 22.04 ships 4.6 vs the 4.16 required),
+and for core work, where it is the quicker one.
+
+**`test` and `test-core` run as four processes side by side**, every fourth test each
+(`src/test_runner.zig` in front of the compiler's own runner; `-j` limits how many run at once).
+A test therefore has three others beside it, and the runs of other trees: a name in `/tmp` holds
+the pid or comes from `pathz.TempDir`. `XDG_RUNTIME_DIR` and `XDG_STATE_HOME` are a folder of the
+process's own, there is no session bus, and shells a test starts write no history. The
+`failed command` line of a failure names its `--share=2/4`; without `--listen=-` it runs that
+share again.
+
 On x86_64 Linux both steps deliberately use Zig's self-hosted x86
 backend and linker: the monolithic roots then compile in seconds
 instead of minutes. `-Dtest-llvm=true` switches to LLVM, for
 production-codegen parity or a suspected compiler-specific failure.
 
-`-Dtest-filter=TEXT` builds only the tests with TEXT in their name,
-which is `FILE.test.NAME` with dots for slashes:
-`zig build test -Dtest-filter=grid.screen` runs one file's.
+`-Dtest-filter=TEXT` builds only the tests with TEXT in their name, which is `FILE.test.NAME`
+with dots for slashes: `zig build test -Dtest-filter=grid.screen` runs one file's, in seconds
+instead of minutes (the old-daemon check of `test-skew` is left out then).
+
+## Coverage: which lines the tests run
+
+`zig build coverage` (Linux x86-64 only) runs the unit tests and the window rig as they are, with
+a library in them that marks every line at its first run, and prints a table per folder with the
+largest files and functions nothing runs. It takes no special build and hardly more time than the
+tests themselves, and says below its tables what it leaves out. `dist/coverage.py` and
+`dist/coverage.c` are all of it; the output is in `zig-out/coverage/`.
+
+```bash
+zig build coverage -Dcoverage=unit         # the unit tests alone (with -Dtest-filter: one file's)
+zig build coverage -Dcoverage=FILES,QUAKE  # parts of smoke-e2e
+zig build coverage -Dcoverage=tests        # tests.txt: time and lines of each, and lines only it runs
+# BEFORE.txt: a copy of lines.txt from before the tests changed
+python3 dist/coverage.py lost BEFORE.txt zig-out/coverage/lines.txt
+```
+
+A line that ran is not a line that was checked. Before a test goes, put the fault it was for into
+the code and see another test fail.
 
 ## Conformance suites
 
@@ -176,9 +217,11 @@ never derive `wl-*` paths yourself. `src/smoke/guirig.zig` does all
 of this for a small rig (`src/smoke_columns.zig` is a short one that
 starts from it), and `src/ipc/appdrive.zig` gives clicks, keys,
 screenshots and pixel diffs from Zig; `sketerm mcp`'s app tools give
-the same interactively.
+the same interactively. `src/smoke_e2e.zig` is the long form: private
+daemon, `display create`, `appdrive.App.attachExisting`, GUI child,
+`waitFirstWindow`.
 
-Two rig rules that cost real debugging time:
+Rig rules that cost real debugging time:
 
 - **Attach a viewer BEFORE starting the GUI.** The compositor brain
   is client-side, so an unattended hub never configures the toplevel
@@ -187,11 +230,44 @@ Two rig rules that cost real debugging time:
   `SKETERM_APP_ID`.** Otherwise prefs auto-save clobbers the real
   `config.conf` and GApplication uniqueness hands your test to a
   live instance.
+- **End the session by name and kill pids exactly.** `--ttl` is the backstop for what a crashed
+  rig leaves behind.
 
-Dead keys are covered end to end (`deadKeyStage`), using
-`display create --kb-layout` for the session keymap and
-`appdrive.App.tapKeyCodes` for raw evdev keycodes, because
-`typeText` / `pressKey` map CHARACTERS and skip every dead keysym.
+### Dead keys
+
+They are covered end to end (`deadKeyStage` in `src/smoke_e2e.zig`). Two things make it possible:
+`sketerm-mux display create --kb-layout <name>` picks the session keymap (us/gb/fr/be/de), and
+`appdrive.App.tapKeyCodes` injects raw evdev HARDWARE keycodes on the seat. Use `tapKeyCodes` for
+anything with no codepoint of its own: `typeText`/`pressKey` go through `src/ipc/xkblayout.zig`,
+which maps CHARACTERS and skips every dead keysym, so `^` is untypable through them. Evdev codes
+are keymap-independent and the session keymap does the rest (BE: 26 = `dead_circumflex`, 18 =
+`e`, i.e. xkb `<AD11>`/`<AD03>` minus the constant 8).
+
+The stage runs a SECOND display session (a session's keymap is fixed at creation) and a SECOND
+GUI instance, the latter deliberately WITHOUT `GTK_IM_MODULE=wayland`: that variable is what puts
+the main instance's editor face on a GtkIMMulticontext, and on Wayland a multicontext resolves to
+GTK's `wayland` IM module, which has no compose engine (see `src/ui/imhost.zig`). Composing is
+`GtkIMContextSimple`'s job. So the two instances test different halves and neither is redundant:
+the main one proves the IME/text-input-v3 path exists, the Belgian one proves `^`+`e` -> `ê` in
+both the terminal pane and an editor tab. Do not add an X path to "cover" any of this: X would
+test a different IM implementation.
+
+### A harness that starts a daemon
+
+One that starts it out of process arms `lifetime.arm()` first (`src/util/lifetime.zig`): a pipe
+whose read end is published as `$SKETERM_MUX_LIFETIME_FD` and inherited by every descendant,
+while only the harness holds the write end. `sketerm-mux` polls it and shuts down on EOF, so
+every broker below the harness (the one it spawned, the one `sketerm mcp` or a GUI autostarted,
+their workers) retires when the harness dies by ANY path, SIGKILL and panics included.
+`platform.dieWithParent` on exec'd children stays as the SIGKILL backstop for a wedged daemon; a
+forked child that does not exec must `dropWriteEnd()`.
+
+### Isolation on macOS
+
+It needs an explicit socket, not just XDG vars. On Darwin the runtime dir derives from `TMPDIR`,
+so isolating `XDG_CONFIG_HOME`/`XDG_STATE_HOME`/`SKETERM_APP_ID` is NOT enough: an "isolated" GUI
+still autostart-connects to the user's REAL daemon and its durable sessions. Always pass an
+explicit short `--socket` path (and point the GUI at it) on macOS.
 
 ## Benchmarks and tools
 
@@ -216,6 +292,31 @@ target full VT420. `docs/vttest.md` is the checklist of what we
 expect to pass and what we knowingly do not; it is a manual gate,
 not automated.
 
+## Looking into a running system
+
+- **Daemon log**: every daemon writes lifecycle + warnings to `$XDG_STATE_HOME/sketerm/mux.log`
+  (all instances share it; `[pid]` attributes lines; rotated at 2MB to `.old`).
+  `SKETERM_MUX_LOG=debug` adds wlhost tracing: pool mirror lifecycle (mapped/orphaned/reclaimed
+  with incarnation serials) and commit pixel-path TRANSITIONS ("commit resolves NO mirror" is the
+  silent-black-window failure class). `=off` disables the file, `=<path>` logs there at debug
+  level. Warnings always also hit stderr. Module: `src/mux/log.zig` (libc-only, no allocator).
+- **"App X renders wrong"**: `zig build replay -- capture.bin [cols rows]` replays raw PTY bytes
+  through parser→Screen and dumps the grid. Capture with a small `pty.fork` tee script.
+- **`sketerm doctor` lists every sketerm process of the current user** (`src/procinv.zig`):
+  daemons with the socket they should serve, session workers with their session name, file jobs,
+  keepers, GUI subcommands, browser helpers. It identifies by executable. Every self-exec passes
+  argv[0] `sketerm-mux` and `mux_main` renames the process (`src/mux/selfexec.zig`), so the names
+  in `ps` are right too. A daemon whose socket file is gone or answered by another daemon is a
+  doctor WARNING: its sessions are alive and unreachable, and doctor says whether it takes the
+  path back by itself (`src/mux/relisten.zig`) or is an older build that cannot. When hunting rig
+  leftovers, start with doctor under the isolated env, then match `/proc/<pid>/environ` against
+  the isolated dir.
+- **`sketerm doctor` attaches to every listed session once** (view-only, read-only, then detach
+  and close; `src/mux/attachprobe.zig`) and warns about each one that refuses, drops, sends no
+  snapshot, or sends one that does not restore, naming the worker's pid and build (an adopted
+  worker runs its old binary, which is how sessions list fine and attach never). TTL sessions are
+  skipped: a viewer would postpone their expiry.
+
 ## Known flakes and traps
 
 - The OCR (tesseract) tests can fail spuriously with leak warnings.
@@ -229,11 +330,8 @@ not automated.
   test instances by exact pid; for a daemon, list read-only with
   `pgrep -x sketerm-mux` and kill only the pid whose
   `/proc/<pid>/environ` contains your isolated `XDG_RUNTIME_DIR=`.
-- `sketerm doctor` lists every sketerm process of the current user,
-  including daemons older than 0.1.5 that re-exec'd via
-  `/proc/self/exe` with comm **"exe"** and are missed by
-  `pgrep -x sketerm-mux`. A stale test daemon can keep serving an
-  old binary on its socket.
+- A stale test daemon can keep serving an old binary on its socket:
+  `sketerm doctor` shows it (above).
 - Keep isolated socket paths SHORT (`sockaddr_un` caps at ~108
   bytes). A daemon under a deep scratch path fails to bind and the
   GUI silently autostarts the INSTALLED daemon instead.

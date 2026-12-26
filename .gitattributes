@@ -3,7 +3,7 @@
 # `pkgver` clean filter normalizes that one line on the way INTO git, so
 # the local rewrite is invisible; the real version is derived at build
 # time by pkgver() from build.zig.zon anyway, making the stored value
-# meaningless. Requires a local filter driver (see docs/packaging note):
+# meaningless. Requires a local filter driver (see docs/packaging.md):
 #
 #   git config filter.pkgver.clean  "sed -E 's/^pkgver=.*/pkgver=0.0.0/'"
 #   git config filter.pkgver.smudge cat

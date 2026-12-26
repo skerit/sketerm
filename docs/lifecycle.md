@@ -230,6 +230,13 @@ Gotchas that are easy to undo:
 - **The daemon sets `O_NONBLOCK` on the master a second time**, in
   `daemon_sessions.zig`, right after spawn. Its poll loop does bounded
   read rounds and cannot afford a blocking master.
+- **`writeAll` never blocks or spins.** `src/pty.zig` is GLib-free (only
+  daemons own PTYs): the per-Pty write queue (`WRITE_QUEUE_CAP`, 1 MiB) is
+  drained by `flushQueue` when the daemon's poll loop sees POLLOUT on the
+  session entry (`Daemon.tick` -> `flushSessionInput`). The only refusal is
+  the cap, reported through `WriteResult.first_drop` / `Flush.drained` so
+  the daemon logs it (a spin-then-drop fallback silently truncated pastes
+  into a slow child once).
 
 ## Window-size propagation
 
@@ -519,8 +526,8 @@ so committed local hydration can survive reconnect or sink rewiring.
 
 For widget-attached callbacks `DrainHandle` is the WRONG tool; the three
 mechanisms (widget-owned `GDestroyNotify`, disconnect at teardown,
-liveness fence) are alternatives and never layers. `CLAUDE.md`'s
-memory-ownership section is the reference, and `src/ui/panel/canary.zig`
+liveness fence) are alternatives and never layers. `src/ui/CLAUDE.md`,
+"Widgets and their contexts", is the reference, and `src/ui/panel/canary.zig`
 is a detector for when the choice was made wrong, not a fourth
 mechanism.
 
@@ -535,7 +542,9 @@ state:
   session opens (`src/ui/panelhost.zig`), panel picker store jobs
   (`src/ui/panelpicker.zig`),
 - gdk-pixbuf decode and file-browser thumbnailing
-  (`src/ui/browser/preview.zig`),
+  (`src/ui/browser/preview.zig`): a `GdkPixbuf` decode is a
+  self-contained pixel-buffer operation, not widget or render state, so
+  it may run off the main thread,
 - dialling the host of a file browser, a language server or a picker
   (`src/ui/hostlink.zig`), and the look at a remote file before an edit
   goes back to it (`src/ui/file_transfers.zig`),
@@ -666,9 +675,9 @@ lost connection could otherwise leak fds.
 3. Identity selection: `files` / `edit` / `web` / viewer / play
    invocations set `g_app.mode`, which picks the GApplication id suffix,
    `g_set_prgname` and the application name. The prgname must match the
-   desktop entry's `StartupWMClass` (see `CLAUDE.md`'s packaging
-   section). `SKETERM_APP_ID` overrides the base id so a test instance
-   cannot coalesce into the user's running one.
+   desktop entry's `StartupWMClass` (see `docs/packaging.md`).
+   `SKETERM_APP_ID` overrides the base id so a test instance cannot
+   coalesce into the user's running one.
 4. `daemonnotice.atStart`: a leftover local daemon from before a binary
    upgrade would keep serving old code forever, so a daemon of an OLDER
    build (`src/mux/upgrade.zig`) is asked to make room, and startup then
