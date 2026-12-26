@@ -907,7 +907,8 @@ const CrossCopy = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const was = self.statRequired(.dst, arena.allocator(), dst_dir) orelse return null;
-        const mark = hiddenName(".sketerm-move-", dst_dir, self.job_id, &buf[0]) orelse return null;
+        if (!self.dropLooks(dst_dir)) return null;
+        const mark = hiddenName(LOOK_PREFIX, dst_dir, self.job_id, &buf[0]) orelse return null;
         while (true) {
             break self.dst.mkdir(mark) catch |err| {
                 if (!self.recoverOrFail(.dst, "write", dst_dir, err)) return null;
@@ -915,13 +916,26 @@ const CrossCopy = struct {
             };
         }
         defer {
-            self.dst.deletePath(mark) catch {};
+            self.dropMark(mark);
             self.dst.utimens(dst_dir, was.atime_ms, was.mtime_ms) catch {};
         }
         const there = treePath(&buf[1], src_dir, std.fs.path.basename(mark)) orelse return null;
         const one = self.present(.src, there);
         if (one == null) self.fail("cannot look into {s} on {s}", .{ tailOf(src_dir), self.hostLabel(.src) });
         return one;
+    }
+
+    /// Remove what an attempt that was killed in `oneFolder` left in this folder.
+    fn dropLooks(self: *CrossCopy, dst_dir: []const u8) bool {
+        var own: [64]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&own, LOOK_PREFIX ++ "{d}-", .{self.job_id}) catch return true;
+        var listing = self.listSide(.dst, dst_dir) orelse return false;
+        defer listing.deinit();
+        for (listing.entries) |e| {
+            var buf: [4096]u8 = undefined;
+            if (std.mem.startsWith(u8, e.name, prefix) and std.mem.eql(u8, e.kind, "dir")) self.dropMark(treePath(&buf, dst_dir, e.name) orelse continue);
+        }
+        return true;
     }
 
     /// An answer where a clear yes is all that counts: without one the copy goes on.
@@ -2139,8 +2153,9 @@ const CrossCopy = struct {
 
     /// Make the folder `mark`. One that a killed attempt left there does as well.
     fn putMark(self: *CrossCopy, mark: []const u8) bool {
+        const lazy = self.dst.lazy;
         self.dst.lazy = self.waits(mark);
-        defer self.dst.lazy = false;
+        defer self.dst.lazy = lazy;
         self.dst.mkdir(mark) catch |err|
             return err == fsdrive.Error.FsOpFailed and std.mem.indexOf(u8, self.dst.lastErr(), "EXIST") != null;
         return true;
@@ -2148,8 +2163,9 @@ const CrossCopy = struct {
 
     /// Remove it, for good once the disk is synced: `rmdir` alone would let a power cut bring it back.
     fn dropMark(self: *CrossCopy, mark: []const u8) void {
+        const lazy = self.dst.lazy;
         self.dst.lazy = self.waits(mark);
-        defer self.dst.lazy = false;
+        defer self.dst.lazy = lazy;
         self.dst.deletePath(mark) catch {};
         self.unsettled = self.unsettled or self.dst.lazy;
     }
@@ -2509,6 +2525,7 @@ const CrossCopy = struct {
                 return null;
             }) break path;
         } else return false;
+        if (at.ptr == dst_root.ptr and std.mem.eql(u8, root.kind, "dir")) _ = self.dropLooks(at);
         const holds = (!std.mem.eql(u8, root.kind, "dir") or self.destinationShapeMatches(manifest, at)) and
             self.verifyDestination(manifest, src_root, at, root);
         if (self.retryable_transport) return null;
@@ -2703,6 +2720,9 @@ fn makeSourceQuarantine(src: []const u8, job_id: u64, out: []u8) ?[]const u8 {
 fn makeDestinationStage(dst: []const u8, job_id: u64, out: []u8) ?[]const u8 {
     return hiddenName(".sketerm-copy-", std.fs.path.dirname(dst) orelse return null, job_id, out);
 }
+
+/// The empty folder with which `oneFolder` looks.
+const LOOK_PREFIX = ".sketerm-look-";
 
 /// A name in `folder` that nothing had before.
 fn hiddenName(prefix: []const u8, folder: []const u8, job_id: u64, out: []u8) ?[]const u8 {

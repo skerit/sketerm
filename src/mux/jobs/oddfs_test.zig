@@ -740,12 +740,13 @@ const broken_off =
 test "a cut between network mounts that was killed can go on, wherever that was" {
     try expect(other_box ++ mount_box ++ broken_off ++
         \\mkdir box2 mnt2; sshfs box:$PWD/box2 mnt2 -o ssh_command=$PWD/sftp
-        \\between='find box2 -type f -name "p*" -printf "%i\n" > were'; k=0
+        \\# What a look for the source leaves when it is killed goes too.
+        \\between='find box2 -type f -name "p*" -printf "%i\n" > were; [ $k = 4 ] || [ ! -d mnt2/$k ] || mkdir mnt2/$k/.sketerm-look-1-x'; k=0
         \\for how in "$new" "$move"; do for at in PRE_SYNC PRE_INSTALL POST_INSTALL QUARANTINE; do
         \\  [ "$how" = "$new" ] || case $at in *INSTALL) continue; esac
         \\  k=$((k+1)); mkdir box/$k; for i in $(seq 24); do echo $i > box/$k/p$i; done
         \\  echo $at: $(broken SKETERM_FSJOB_${at}_DELAY_MS cross_copy mnt/$k mnt2/$k "$how")
-        \\  echo $(cat box2/$k/* | wc -l) there, $(ls -A box | wc -l) left, $(find box2/$k -type f -printf "%i\n" | grep -cxFf were) kept
+        \\  echo $(ls -A box2/$k | wc -l) there, $(ls -A box | wc -l) left, $(find box2/$k -type f -printf "%i\n" | grep -cxFf were) kept
         \\done; done
         \\
     ,
