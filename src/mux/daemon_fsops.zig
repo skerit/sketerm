@@ -1354,6 +1354,25 @@ fn entryAt(arena: std.mem.Allocator, path: []const u8) ?fsserve.Entry {
     return fsserve.statEntry(arena, std.fs.path.dirname(path) orelse "/", base);
 }
 
+/// Only a test sets it: what another program does right after the rename.
+var after_install_for_test: ?*const fn () void = null;
+
+/// Whether the file at `dest` is no longer the version the client knows; the refusal is sent then.
+fn refusedAsChanged(self: *Daemon, cl: *Client, r: FsOpReq, dest: [:0]const u8) bool {
+    const want = r.expected_mtime_ns orelse return false;
+    var st: c.struct_stat = undefined;
+    if (c.stat(dest, &st) != 0 or fsserve.mtimeNs(&st) == want) return false;
+    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena_state.deinit();
+    cl.queueJson(.fs_reply, .{
+        .req = r.req,
+        .ok = false,
+        .@"error" = "conflict",
+        .entry = entryAt(arena_state.allocator(), dest),
+    });
+    return true;
+}
+
 /// Atomic save: install the staged regular file `path` over `to`.
 ///
 /// The destination's permission bits and ownership are inherited (a
@@ -1383,23 +1402,9 @@ pub fn fsInstall(self: *Daemon, cl: *Client, r: FsOpReq) void {
     if ((tst.st_mode & c.S_IFMT) != c.S_IFREG)
         return fsReplyErr(cl, r.req, "staged path is not a regular file");
 
+    if (refusedAsChanged(self, cl, r, dest)) return;
     var dst: c.struct_stat = undefined;
     const dest_exists = c.stat(dest, &dst) == 0;
-    if (dest_exists) {
-        if (r.expected_mtime_ns) |want| {
-            if (fsserve.mtimeNs(&dst) != want) {
-                var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-                defer arena_state.deinit();
-                cl.queueJson(.fs_reply, .{
-                    .req = r.req,
-                    .ok = false,
-                    .@"error" = "conflict",
-                    .entry = entryAt(arena_state.allocator(), dest),
-                });
-                return;
-            }
-        }
-    }
 
     // One fd serves both the metadata inheritance and the durability
     // barrier; fchmod/fchown need ownership, not write access.
@@ -1414,6 +1419,15 @@ pub fn fsInstall(self: *Daemon, cl: *Client, r: FsOpReq) void {
     const sync_rc = c.fsync(fd);
     _ = c.close(fd);
     if (sync_rc != 0) return fsReplyErr(cl, r.req, "cannot fsync staged file");
+    // The sync can take long, and somebody may have written there meanwhile.
+    if (refusedAsChanged(self, cl, r, dest)) return;
+
+    // Read before the rename: after it another program may have put its own
+    // file there, and the client would take that one for what it saved.
+    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena_state.deinit();
+    var saved = entryAt(arena_state.allocator(), r.path);
+    if (saved) |*e| e.name = std.fs.path.basename(dest);
 
     const rc = c.rename(tmp, dest);
     if (rc != 0) {
@@ -1423,15 +1437,14 @@ pub fn fsInstall(self: *Daemon, cl: *Client, r: FsOpReq) void {
         }) catch "install rename failed";
         return fsReplyErr(cl, r.req, text);
     }
+    if (after_install_for_test) |f| f();
 
     // The rename stands, so nothing past it may answer "failed": the
     // client would keep its old baseline and refuse its own save later.
     syncParentDir(dest, "install");
 
-    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-    defer arena_state.deinit();
     // Without an entry the client says the save could not be confirmed.
-    cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .entry = entryAt(arena_state.allocator(), dest) });
+    cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .entry = saved });
 }
 
 /// The file service and its client over a socketpair, for tests that need the two together.
@@ -1634,6 +1647,36 @@ test "a save whose directory cannot be synced is still a save" {
     const saved = try svc.fs.writeFileAtomic(path, "landed", null);
     try testExpectFile(path, "landed");
     try t.expect(saved.mtime_ns != 0);
+}
+
+test "a save answers for its own file, also when another program replaces it at once" {
+    const t = std.testing;
+    var td = pathz.TempDir.make("saverace") orelse return error.SkipZigTest;
+    defer td.remove();
+    const Other = struct {
+        var file: TestFile = .{};
+        var new: TestFile = .{};
+        var path: [:0]const u8 = "";
+        var theirs: [:0]const u8 = "";
+        fn writes() void {
+            _ = c.rename(theirs.ptr, path.ptr);
+        }
+    };
+    Other.path = try Other.file.at(td.path(), "file");
+    Other.theirs = try Other.new.at(td.path(), "theirs");
+    var svc: TestService = undefined;
+    try svc.start(t.allocator);
+    defer svc.stop();
+    _ = try svc.fs.writeFileAtomic(Other.theirs, "their version", null);
+    after_install_for_test = Other.writes;
+    defer after_install_for_test = null;
+    const saved = try svc.fs.writeFileAtomic(Other.path, "ours", null);
+    after_install_for_test = null;
+    try testExpectFile(Other.path, "their version");
+    try t.expectEqual(4, saved.size);
+    // So the next save sees that the file is not the one it knows.
+    try t.expectError(error.Conflict, svc.fs.writeFileAtomic(Other.path, "ours again", saved.mtime_ns));
+    try testExpectFile(Other.path, "their version");
 }
 
 pub const AppEntry = struct {
