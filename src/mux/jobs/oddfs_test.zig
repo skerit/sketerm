@@ -304,6 +304,65 @@ test "a folder moved into one that holds a part of it, mounted there, deletes no
     );
 }
 
+test "a cut merged on one disk moves names and copies nothing" {
+    try expect(
+        \\mkdir -p s/p/new/deep s/p/both d/p/both; cd s/p; echo n > new/deep/n; echo b > both/b; ln both/b both/twin; ln -s n both/l
+        \\echo same > both/same; echo new > both/other; mkfifo new/pipe; ln both/b ../../d/p/both/twin; cd ../..
+        \\cd d/p/both; echo same > same; echo old > other; echo mine > mine; ln -s o l; chmod 750 .; cd ../../..
+        \\of() { (cd $1/p && stat -c '%i %n' new new/deep/n both/b both/other both/twin); }
+        \\cut() { job cross_copy s/$1 d/$1 '"resume":true,"delete_src":true'; }
+        \\before=$(of s); kept=$(stat -c %i d/p/both/same); cut p; ls s
+        \\[ "$before" = "$(of d)" ] && [ $kept = $(stat -c %i d/p/both/same) ] && echo moved
+        \\cd d/p; ls -R; cat both/other both/same both/mine; readlink both/l; stat -c '%a %n' both; stat -c '%h %n' both/twin; cd ../..
+        \\# A file in the place of a folder is seen before anything moves.
+        \\mkdir -p s/q/z d/q; touch s/q/a s/q/z/a d/q/z; cut q; echo $(ls s/q) - $(ls d/q)
+        \\# What is on another disk is copied, the rest is not.
+        \\mkdir -p s/r/far s/r/x d/r/far; touch s/r/far/a s/r/x/a; mount -t tmpfs none d/r/far; cut r; echo $(ls -A s) - $(ls -A d/r/*)
+        \\# Killed after the last step.
+        \\job cross_copy s/r d/r '"resume":true,"delete_src":true,"phase":"deleting","source_kind":"dir","source_dev":1,"source_ino":2'
+        \\mkdir flat; mount -t tmpfs -o casefold none flat 2>/dev/null || exit 0
+        \\cd flat; mkdir -p s/p d; echo one > s/p/Name; echo two > s/p/name; mkdir d/p; chattr +F d/p; echo old > d/p/NAME
+        \\cut p | sed 's/.* \(are the same\)/\1/'; cat d/p/name s/p/[Nn]ame | sort
+        \\
+    ,
+        \\done
+        \\moved
+        \\.:
+        \\both
+        \\new
+        \\
+        \\./both:
+        \\b
+        \\l
+        \\mine
+        \\other
+        \\same
+        \\twin
+        \\
+        \\./new:
+        \\deep
+        \\pipe
+        \\
+        \\./new/deep:
+        \\n
+        \\new
+        \\same
+        \\mine
+        \\n
+        \\750 both
+        \\2 both/twin
+        \\error: z is a folder on one side only, nothing was moved
+        \\a z - z
+        \\done
+        \\q - d/r/far: a d/r/x: a
+        \\done
+        \\are the same name on that disk, nothing more was moved
+        \\one
+        \\two
+        \\
+    );
+}
+
 test "a cut into a network mount whose server shows parts of the source there deletes nothing" {
     try expect(other_box ++ mount_box ++
         \\mkdir -p box/s/p/e box/d/p/e links; echo g > box/s/p/e/g; echo h > box/s/p/h

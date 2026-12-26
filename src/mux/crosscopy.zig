@@ -35,6 +35,7 @@ const emitCrossPhase = fsjob.emitCrossPhase;
 const persistCrossPhase = fsjob.persistCrossPhase;
 const emitCopyDone = fsjob.emitCopyDone;
 const stampEntry = @import("jobs/copy.zig").stampEntry;
+const movetree = @import("jobs/movetree.zig");
 const cancelRequested = fsjob.cancelRequested;
 const sleepMs = fsjob.sleepMs;
 const delayForTest = @import("jobs/common.zig").delayForTest;
@@ -152,6 +153,8 @@ const CrossCopy = struct {
     /// Those files and the folders they are in, by their place in the manifest,
     /// the root last. Null when an earlier attempt copied: all of them then.
     trusted: ?std.DynamicBitSetUnmanaged = null,
+    /// Whether something left the source without a copy.
+    moved_by_name: bool = false,
     /// Set while a reconnect is being reported, so the notice reaches
     /// the panel on the next progress line.
     notice_buf: [160]u8 = undefined,
@@ -1007,6 +1010,56 @@ const CrossCopy = struct {
         }
     }
 
+    /// What `movetree` tells while it moves the names of one folder into another.
+    const Mover = struct {
+        cc: *CrossCopy,
+        manifest: *const Manifest,
+        src_root: []const u8,
+
+        pub fn canceled(self: Mover) bool {
+            return self.cc.canceled();
+        }
+
+        pub fn joinTags(self: Mover, src_path: []const u8, dst_path: []const u8) bool {
+            return self.cc.carryAttrs(src_path, dst_path, true);
+        }
+
+        pub fn fail(self: Mover, comptime fmt: []const u8, args: anytype) void {
+            self.cc.fail(fmt, args);
+        }
+
+        pub fn moved(self: Mover, src_path: []const u8) void {
+            self.cc.moved_by_name = true;
+            self.cc.progress.setFile(src_path);
+            const rel = src_path[@min(src_path.len, self.src_root.len + 1)..];
+            const items = self.manifest.items.items;
+            var i = self.manifest.indexOf(rel) orelse return;
+            if (items[i].kind == .dir) i = std.sort.lowerBound(ManifestItem, items, rel, struct {
+                fn order(folder: []const u8, item: ManifestItem) std.math.Order {
+                    const len = @min(folder.len, item.rel.len);
+                    return switch (std.mem.order(u8, folder[0..len], item.rel[0..len])) {
+                        .eq => if (item.rel.len <= folder.len) .gt else std.math.order('/', item.rel[folder.len]),
+                        else => |o| o,
+                    };
+                }
+            }.order);
+            while (i < items.len and std.mem.startsWith(u8, items[i].rel, rel)) : (i += 1) {
+                if (items[i].rel.len > rel.len and items[i].rel[rel.len] != '/') break;
+                if (items[i].kind != .file) continue;
+                _ = self.cc.progress.add(items[i].size);
+                _ = self.cc.progress.entryDone();
+            }
+        }
+    };
+
+    /// On one disk nothing needs copying: move the names of the source into the folder that is there.
+    fn mergeByName(self: *CrossCopy, manifest: *const Manifest, src_root: []const u8, dst_root: []const u8, root: fsdrive.Entry) movetree.Outcome {
+        var own: Folders = .empty;
+        defer own.deinit(self.allocator);
+        if (!self.ownFolders(&own, manifest, root)) return .failed;
+        return movetree.into(self.allocator, Mover{ .cc = self, .manifest = manifest, .src_root = src_root }, &own, src_root, dst_root);
+    }
+
     const RenameMove = enum { moved, copy_fallback, failed };
 
     /// Same-host moves keep rename's atomic fast path. XDEV and
@@ -1673,7 +1726,7 @@ const CrossCopy = struct {
         return false;
     }
 
-    const Folders = std.AutoHashMapUnmanaged([2]u64, void);
+    const Folders = movetree.Folders;
 
     fn ownFolders(self: *CrossCopy, own: *Folders, manifest: *const Manifest, root: fsdrive.Entry) bool {
         const ok = blk: {
@@ -2175,6 +2228,8 @@ fn cancellationSpec(spec: Spec, phase: []const u8, durable: CrossDurable, progre
     return out;
 }
 
+const PARTLY_MOVED = "transfer canceled; what was not moved yet is still in its place";
+
 const DeleteCommit = enum { committed, canceled, failed };
 
 fn commitDeleting(spec: Spec, progress: *const Progress, durable: CrossDurable) DeleteCommit {
@@ -2327,7 +2382,7 @@ fn finishMoveCancellation(allocator: std.mem.Allocator, spec: Spec) u8 {
                         "source no longer matches the copied snapshot; cancellation remains pending",
                     );
             }
-            return emitCanceledAfterStageCleanup(allocator, spec, &src, "transfer canceled; source left in place");
+            return emitCanceledAfterStageCleanup(allocator, spec, &src, if (cc.here() and !spec.no_replace and spec.dst_host.len == 0) PARTLY_MOVED else "transfer canceled; source left in place");
         }
         if (phase == fsjournal.phaseRank("rename_planned") and
             std.mem.eql(u8, spec.src_host, spec.dst_host))
@@ -2431,9 +2486,10 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     // Older same-host attempts wrote `deleting` before rename reported
     // whether it had to fall back to copy. No quarantine means no copy
     // deletion ever started, so recover from the last honest boundary.
-    if (spec.delete_src and std.mem.eql(u8, spec.src_host, spec.dst_host) and
-        std.mem.eql(u8, spec.phase, "deleting") and spec.source_quarantine.len == 0)
-        spec.phase = "rename_planned";
+    // `mergeByName` writes it when only the empty source folder is left.
+    const emptied = spec.delete_src and std.mem.eql(u8, spec.src_host, spec.dst_host) and
+        std.mem.eql(u8, spec.phase, "deleting") and spec.source_quarantine.len == 0;
+    if (emptied) spec.phase = "rename_planned";
     if (spec.dst.len == 0) return emitError("cross_copy needs destination");
     if (spec.delete_src and spec.@"resume" and std.mem.eql(u8, spec.phase, "source_deleted")) {
         emit(.{
@@ -2523,6 +2579,20 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
                 return finishMoveCancellation(allocator, cancellationSpec(spec, "rename_planned", move_durable, &cc.progress));
             }
         }
+        if (emptied) {
+            var gone = std.heap.ArenaAllocator.init(allocator);
+            defer gone.deinit();
+            if (cc.statProbe(.src, gone.allocator(), spec.src) == null and CrossCopy.isNoEnt(cc.src) and
+                cc.statProbe(.dst, gone.allocator(), spec.dst) != null)
+            {
+                fsjob.durable_state.delete_started = true;
+                const saved = saveCrossPhase(spec, "source_deleted", &cc.progress, move_durable);
+                if (control) |guard| guard.release();
+                if (saved) emitCrossPhase("source_deleted", &cc.progress);
+                emitCopyDone(&cc.progress);
+                return 0;
+            }
+        }
         const rename_result = cc.tryRenameMove(spec.src, spec.dst, move_durable);
         if (rename_result == .moved) {
             fsjob.durable_state.delete_started = true;
@@ -2567,7 +2637,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             return cc.emitFailure();
         }
     }
-    const root = cc.statProbe(.src, arena.allocator(), active_src) orelse {
+    var root = cc.statProbe(.src, arena.allocator(), active_src) orelse {
         // Version-3 journals had no quarantine identity. Preserve their
         // established recovery rule, but new records never infer from
         // the destination while a quarantine path is known.
@@ -2604,6 +2674,37 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         return cc.emitFailure();
     }
     if (spec.delete_src and resume_phase == 0 and !cc.mayMove(&manifest, root, active_src)) return cc.emitFailure();
+    if (spec.delete_src and resume_phase == 0 and !spec.no_replace and cc.here() and std.mem.eql(u8, root.kind, "dir")) {
+        cc.progress.total = manifest.total;
+        cc.progress.entries_total = manifest.files;
+        switch (cc.mergeByName(&manifest, active_src, spec.dst, root)) {
+            .moved => switch (commitDeleting(spec, &cc.progress, move_durable)) {
+                .committed => {
+                    fsjob.durable_state.delete_started = true;
+                    delayDeletingForTest();
+                    if (!cc.deleteSourcePath(active_src, .dir, root.dev, root.ino)) return cc.emitFailure();
+                    if (!persistCrossPhase(spec, "source_deleted", &cc.progress, move_durable))
+                        return emitError("everything was moved but the durable move phase could not be saved");
+                    emitCopyDone(&cc.progress);
+                    return 0;
+                },
+                .canceled => return emitCanceledAfterStageCleanup(allocator, spec, &src, PARTLY_MOVED),
+                .failed => return emitError("move could not persist its last step"),
+            },
+            .canceled => return emitCanceledAfterStageCleanup(allocator, spec, &src, PARTLY_MOVED),
+            .failed => return cc.emitFailure(),
+            .rest => if (cc.moved_by_name) {
+                root = cc.statProbe(.src, arena.allocator(), active_src) orelse {
+                    cc.fail("cannot inspect {s} after a part of it was moved", .{tailOf(active_src)});
+                    return cc.emitFailure();
+                };
+                manifest.deinit();
+                manifest = .{ .allocator = allocator };
+                if (!cc.buildManifest(&manifest, active_src, "")) return cc.emitFailure();
+                manifest.sort();
+            },
+        }
+    }
 
     var destination_stage_buf: [4096]u8 = undefined;
     var stage_fingerprint_buf: [Sha256.digest_length * 2]u8 = undefined;
@@ -2670,8 +2771,9 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     }
 
     if (resume_phase == 0 and !already_installed) {
-        cc.progress.total = if (std.mem.eql(u8, root.kind, "file")) root.size else manifest.total;
-        cc.progress.entries_total = if (std.mem.eql(u8, root.kind, "dir")) manifest.files else 1;
+        // What was moved by name already is done.
+        cc.progress.total = cc.progress.done + if (std.mem.eql(u8, root.kind, "file")) root.size else manifest.total;
+        cc.progress.entries_total = cc.progress.entries_done + if (std.mem.eql(u8, root.kind, "dir")) manifest.files else 1;
         cc.progress.emitNow();
         const copied = if (std.mem.eql(u8, root.kind, "file"))
             cc.copyFile(active_src, copy_dst, root.size, spec.@"resume", spec.no_replace and !staged_root)
