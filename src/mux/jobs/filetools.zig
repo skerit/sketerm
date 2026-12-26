@@ -138,7 +138,7 @@ pub fn runCombine(job: *const Job) u8 {
     const base = spec.src[0..dot];
     var dz: [4096:0]u8 = undefined;
     const dst = pathz.pathZ(&dz, base) catch return job.emitError("path too long");
-    const out = c.open(dst, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC, @as(c.mode_t, 0o644));
+    const out = c.open(dst, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_CLOEXEC, @as(c.mode_t, 0o600));
     if (out < 0) return job.emitErrno("combine destination exists or unwritable");
     var ok = false;
     defer {
@@ -146,6 +146,7 @@ pub fn runCombine(job: *const Job) u8 {
         if (!ok) _ = c.unlink(dst);
     }
     var part: u32 = 1;
+    var first: c.struct_stat = undefined;
     var done: u64 = 0;
     while (part <= 999) : (part += 1) {
         var pz: [4200:0]u8 = undefined;
@@ -156,6 +157,7 @@ pub fn runCombine(job: *const Job) u8 {
             break;
         }
         defer _ = c.close(in);
+        if (part == 1 and c.fstat(in, &first) != 0) return job.emitErrno("combine stat");
         var buf: [1 << 16]u8 = undefined;
         while (true) {
             const n = c.read(in, &buf, buf.len);
@@ -173,6 +175,8 @@ pub fn runCombine(job: *const Job) u8 {
         }
         job.emit(.{ .ev = "progress", .done = done, .total = @as(u64, 0) });
     }
+    // Who may read the parts may read the whole.
+    if (c.fchmod(out, first.st_mode & 0o777) != 0) return job.emitErrno("combine permissions");
     if (c.fsync(out) != 0) return job.emitErrno("combine fsync");
     ok = true;
     job.emit(.{ .ev = "done", .done = done, .total = done, .path = base });

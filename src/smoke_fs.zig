@@ -4356,6 +4356,11 @@ fn bumpMtime(path: []const u8) void {
     if (c.utimensat(c.AT_FDCWD, p, &times, 0) != 0) fail("bump utimensat");
 }
 
+fn chmodPath(path: []const u8, mode: c.mode_t) void {
+    var z: [4096]u8 = undefined;
+    if (c.chmod(pathz.pathZ(&z, path) catch fail("chmod path"), mode) != 0) fail("chmod");
+}
+
 fn modeOf(path: []const u8) u32 {
     var z: [4096]u8 = undefined;
     var st: c.struct_stat = undefined;
@@ -5143,6 +5148,7 @@ fn jobVerbStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime ta
         const p4 = std.fmt.bufPrint(&pb[4], "{s}.004", .{src}) catch unreachable;
         if (fileSize(p1) != 400 or fileSize(p2) != 400 or fileSize(p3) != 200) fail("split part sizes");
         if (exists(p4)) fail("split made a spurious fourth part");
+        chmodPath(p1, 0o600);
 
         // Combine needs its destination free — the parts rebuild it.
         {
@@ -5155,6 +5161,7 @@ fn jobVerbStage(allocator: std.mem.Allocator, sock_path: []const u8, comptime ta
         if (cout.done != 1000) fail("combine done bytes");
         const back = fileSha(src) orelse fail("combined file missing");
         if (!std.mem.eql(u8, &back, &src_hash)) fail("combine content mismatch");
+        if (modeOf(src) != 0o600) fail("a joined file has other permissions than its first part");
     }
 
     // ── secure_delete ─────────────────────────────────────────
