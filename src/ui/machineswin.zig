@@ -330,7 +330,7 @@ fn newLabel(class: ?[*:0]const u8) *c.GtkWidget {
 
 fn setText(label: *c.GtkWidget, text: []const u8) void {
     var buf: [600:0]u8 = undefined;
-    const z = strz.copyZ(&buf, text);
+    const z = strz.copyZ(&buf, strz.clipUtf8(text, buf.len - 1));
     // A label that is set is measured again, whatever it said before.
     if (std.mem.orderZ(u8, c.gtk_label_get_text(@ptrCast(label)), z) != .eq) c.gtk_label_set_text(@ptrCast(label), z);
 }
@@ -554,12 +554,16 @@ const RowView = struct {
     name: *c.GtkWidget,
     sound: *c.GtkWidget,
     sound_text: *c.GtkWidget,
+    /// The second line, a label for each of `detailTexts`, and their box.
+    details: [DETAILS]*c.GtkWidget,
     detail: *c.GtkWidget,
     state: *c.GtkWidget,
     state_class: ?[*:0]const u8 = null,
     place: *c.GtkWidget,
     again: *c.GtkWidget,
     order: usize = 0,
+    /// What a search found it by that cannot be read on it.
+    found: *c.GtkWidget,
     matches: bool = true,
     /// Its session in `Overview.machines`, and the words a search finds it
     /// by.
@@ -627,9 +631,22 @@ fn newRow(self: *Overview, card: *Card, r: *const view.Row) ?*RowView {
     c.gtk_widget_set_hexpand(state, 1);
     c.gtk_box_append(@ptrCast(line), state);
     c.gtk_box_append(@ptrCast(texts), line);
-    const detail = newLabel("dim-label");
-    c.gtk_widget_add_css_class(detail, "sketerm-row-detail");
+    // A label for each, so that a long one leaves the others room.
+    const detail = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0).?;
+    var details: [DETAILS]*c.GtkWidget = undefined;
+    for (&details) |*label| {
+        label.* = newLabel("dim-label");
+        c.gtk_widget_add_css_class(label.*, "sketerm-row-detail");
+        c.gtk_box_append(@ptrCast(detail), label.*);
+    }
     c.gtk_box_append(@ptrCast(texts), detail);
+    const found = newLabel("dim-label");
+    c.gtk_widget_add_css_class(found, "sketerm-row-detail");
+    c.gtk_label_set_wrap(@ptrCast(found), 1);
+    c.gtk_label_set_wrap_mode(@ptrCast(found), c.PANGO_WRAP_WORD_CHAR);
+    c.gtk_label_set_lines(@ptrCast(found), 3);
+    c.gtk_widget_set_visible(found, 0);
+    c.gtk_box_append(@ptrCast(texts), found);
     c.gtk_box_append(@ptrCast(body), texts);
     const again = c.gtk_button_new_with_label("Start Again").?;
     keepKeyboard(again);
@@ -650,7 +667,9 @@ fn newRow(self: *Overview, card: *Card, r: *const view.Row) ?*RowView {
         .name = name,
         .sound = sound,
         .sound_text = sound_text,
+        .details = details,
         .detail = detail,
+        .found = found,
         .state = state,
         .place = place,
         .again = again,
@@ -684,7 +703,13 @@ fn updateRow(self: *Overview, v: *RowView, r: *const view.Row, now: i64) void {
     }
     setText(v.name, r.name);
     var detail: [500]u8 = undefined;
-    setTextOrHide(v.detail, detailText(&detail, r));
+    var any = false;
+    for (v.details, detailTexts(&detail, r)) |label, text| {
+        var line: [600]u8 = undefined;
+        setTextOrHide(label, if (any and text.len > 0) std.fmt.bufPrint(&line, SEP ++ "{s}", .{text}) catch text else text);
+        any = any or text.len > 0;
+    }
+    c.gtk_widget_set_visible(v.detail, @intFromBool(any));
     var state: [96]u8 = undefined;
     setText(v.state, view.stateText(&state, r, now));
     const class: ?[*:0]const u8 = switch (r.state) {
@@ -715,35 +740,98 @@ fn updateRow(self: *Overview, v: *RowView, r: *const view.Row, now: i64) void {
     v.words = folded(self.model.allocator(), view.haystack(self.model.allocator(), v.card.machine, r, now) catch "") catch "";
 }
 
-/// The second line of a row: what it is at, where, and with what.
-fn detailText(buf: []u8, r: *const view.Row) []const u8 {
+const SEP = "  \u{b7}  ";
+const DETAILS = 3;
+
+/// The second line of a row: what it works on, what it is at, and where and
+/// with what.
+fn detailTexts(buf: []u8, r: *const view.Row) [DETAILS][]const u8 {
     var w: std.Io.Writer = .fixed(buf);
     // The line its person typed says more than the program's name; an
     // assistant's options say less.
     const program = if (r.assistant.len == 0 and r.command.len > 0 and r.command.len <= 60) r.command else r.program;
-    var any = false;
-    for ([_][]const u8{ r.about, r.folder, program }) |text| {
-        if (text.len == 0 or std.mem.eql(u8, text, r.name)) continue;
-        w.print("{s}{s}", .{ if (any) "  \u{b7}  " else "", text }) catch break;
-        any = true;
+    for ([_][]const u8{ unlessName(r, r.folder), unlessName(r, program) }) |text| {
+        if (text.len > 0) w.print("{s}{s}", .{ if (w.end > 0) SEP else "", text }) catch break;
     }
     if (r.context_pct) |pct| if (pct >= 75) w.print(", context {d}% full", .{pct}) catch {};
-    return w.buffered();
+    return .{ unlessName(r, r.subject), unlessName(r, r.about), w.buffered() };
+}
+
+fn unlessName(r: *const view.Row, text: []const u8) []const u8 {
+    return if (std.ascii.eqlIgnoreCase(text, r.name)) "" else text;
+}
+
+/// Which texts of a row have no room to be read whole: its name, and each of
+/// `detailTexts`.
+const Cut = [1 + DETAILS]bool;
+
+fn cutOn(v: *const RowView) Cut {
+    var cut: Cut = undefined;
+    for (&cut, [_]*c.GtkWidget{v.name} ++ v.details) |*is, label| {
+        // One that was never on the screen has no width to be cut by.
+        is.* = c.gtk_widget_get_width(label) > 0 and c.pango_layout_is_ellipsized(c.gtk_label_get_layout(@ptrCast(label))) != 0;
+    }
+    return cut;
+}
+
+/// What a search for the folded words of `query` found `r` by that cannot be
+/// read on its row, so that nobody wonders why it is there; "" = nothing.
+fn foundText(arena: std.mem.Allocator, m: *const view.Machine, r: *const view.Row, now: i64, query: []const u8, cut: Cut) error{OutOfMemory}![]const u8 {
+    var detail: [500]u8 = undefined;
+    var state: [96]u8 = undefined;
+    var texts = [_][]const u8{r.name} ++ detailTexts(&detail, r) ++ [_][]const u8{ view.stateText(&state, r, now), r.playing, m.label };
+    for (texts[0..cut.len], cut) |*text, is| if (is) {
+        text.* = "";
+    };
+    const shown = try folded(arena, try std.mem.join(arena, " ", &texts));
+    const Hidden = struct { what: []const u8, text: []const u8, told: bool = false };
+    var hidden = [_]Hidden{
+        .{ .what = "Subject", .text = r.subject },
+        .{ .what = "Alias", .text = r.alias },
+        .{ .what = "Title", .text = r.title },
+        .{ .what = "Session", .text = r.session },
+        .{ .what = "Tab", .text = if (r.open) |o| o.tab else "" },
+        .{ .what = "Title bar", .text = r.doing },
+        .{ .what = "Note", .text = r.about },
+        .{ .what = "Command", .text = r.command },
+        .{ .what = "Program", .text = r.program },
+        .{ .what = "Folder", .text = r.cwd },
+        .{ .what = "Computer", .text = m.hostname },
+        .{ .what = "Address", .text = m.host },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    var words = std.mem.tokenizeAny(u8, query, " \t");
+    while (words.next()) |word| {
+        if (std.mem.indexOf(u8, shown, word) != null) continue;
+        for (&hidden) |*h| {
+            if (std.mem.indexOf(u8, try folded(arena, h.text), word) == null) continue;
+            if (!h.told) try out.print(arena, "{s}{s}: {s}", .{ if (out.items.len > 0) SEP else "", h.what, h.text });
+            h.told = true;
+            break;
+        }
+    }
+    return out.items;
 }
 
 fn setTip(v: *RowView, r: *const view.Row) void {
     var buf: [1200:0]u8 = undefined;
     var w: std.Io.Writer = .fixed(buf[0 .. buf.len - 1]);
     w.print("Session {s} on {s}", .{ r.session, v.card.machine.label }) catch {};
+    if (r.subject.len > 0) w.print("\nSubject: {s}", .{r.subject}) catch {};
+    if (r.about.len > 0 and !std.mem.eql(u8, r.about, r.doing)) w.print("\nNote: {s}", .{r.about}) catch {};
+    if (r.alias.len > 0) w.print("\nAlias: {s}", .{r.alias}) catch {};
     if (r.cwd.len > 0) w.print("\nFolder: {s}", .{r.cwd}) catch {};
     if (r.command.len > 0) w.print("\nCommand: {s}", .{r.command}) catch {};
     if (r.context_pct) |pct| w.print("\nIts context is {d}% full", .{pct}) catch {};
     if (r.state == .lost) w.writeAll(if (r.quit) "\nIt ended with the window that showed it" else if (r.crashed) "\nA crash of its program in the background ended it" else "\nA restart ended it") catch {};
     if (r.elsewhere) w.writeAll("\nShown in another program or on another computer") catch {};
-    const n = w.buffered().len;
+    // A text that did not fit may end within a character.
+    const n = strz.clipUtf8(w.buffered(), buf.len - 2).len;
     buf[n] = 0;
-    const old = c.gtk_widget_get_tooltip_text(v.detail);
-    if (old == null or std.mem.orderZ(u8, old, buf[0..n :0].ptr) != .eq) c.gtk_widget_set_tooltip_text(v.detail, buf[0..n :0].ptr);
+    for ([_]*c.GtkWidget{ v.name, v.detail }) |on| {
+        const old = c.gtk_widget_get_tooltip_text(on);
+        if (old == null or std.mem.orderZ(u8, old, buf[0..n :0].ptr) != .eq) c.gtk_widget_set_tooltip_text(on, buf[0..n :0].ptr);
+    }
 }
 
 fn byOrder(a: [*c]c.GtkListBoxRow, b: [*c]c.GtkListBoxRow, _: c.gpointer) callconv(.c) c_int {
@@ -942,6 +1030,8 @@ fn applySearch(self: *Overview) void {
             v.matches = (query.len == 0 and (!v.data.minor or card.unfolded)) or (query.len > 0 and hasAll(v.words, query));
             visible += @intFromBool(v.matches);
             c.gtk_widget_set_visible(v.row, @intFromBool(v.matches));
+            const found = if (query.len > 0 and v.matches) foundText(arena.allocator(), card.machine, v.data, clock.wallMs(), query, cutOn(v)) catch "" else "";
+            setTextOrHide(v.found, found);
         }
         c.gtk_widget_set_visible(card.fold, @intFromBool(query.len == 0 and card.machine.minorCount() > 0));
         const show = query.len == 0 or own or visible > 0;
@@ -958,7 +1048,7 @@ fn applySearch(self: *Overview) void {
     }
     c.gtk_widget_set_visible(self.apps_part, @intFromBool(apps > 0));
     c.gtk_widget_set_visible(self.nothing, @intFromBool(shown == 0 and apps == 0));
-    setText(self.nothing, "Nothing found. A search looks at names, folders, programs, computers and what a session is doing.");
+    setText(self.nothing, "Nothing found. A search looks at names, subjects, folders, programs, computers and what a session is doing.");
 
     if (!self.settling) if (self.chosen) |v| if (v.matches) return choose(self, v, false);
     choose(self, firstShown(self, query.len > 0), false);
@@ -1553,8 +1643,40 @@ test "a search needs every word, in any script's case" {
 
 test "a row's second line says what its name does not" {
     var buf: [500]u8 = undefined;
-    const claude: view.Row = .{ .name = "Magpie", .about = "Speed up the index", .folder = "~/magpie", .program = "claude", .assistant = "claude", .command = "cc magpie", .context_pct = 82, .state = .working, .session = "s1-1" };
-    try t.expectEqualStrings("Speed up the index  \u{b7}  ~/magpie  \u{b7}  claude, context 82% full", detailText(&buf, &claude));
-    const server: view.Row = .{ .name = "~/shop", .folder = "~/shop", .program = "node", .command = "npm run dev", .state = .busy, .session = "s1-2" };
-    try t.expectEqualStrings("npm run dev", detailText(&buf, &server));
+    const Case = struct { row: view.Row, says: [DETAILS][]const u8 };
+    for ([_]Case{
+        .{
+            .row = .{ .name = "Magpie", .about = "Speed up the index", .folder = "~/magpie", .program = "claude", .assistant = "claude", .command = "cc magpie", .context_pct = 82, .state = .working, .session = "s1-1" },
+            .says = .{ "", "Speed up the index", "~/magpie  \u{b7}  claude, context 82% full" },
+        },
+        .{
+            .row = .{ .name = "~/shop", .folder = "~/shop", .program = "node", .command = "npm run dev", .state = .busy, .session = "s1-2" },
+            .says = .{ "", "", "npm run dev" },
+        },
+        .{
+            .row = .{ .name = "Shop", .subject = "Checkout", .about = "Fix the total", .folder = "~/shop", .state = .quiet, .session = "s1-3" },
+            .says = .{ "Checkout", "Fix the total", "~/shop" },
+        },
+        .{
+            .row = .{ .name = "Blog", .subject = "blog", .folder = "~/work", .state = .quiet, .session = "s1-4" },
+            .says = .{ "", "", "~/work" },
+        },
+    }) |case| for (case.says, detailTexts(&buf, &case.row)) |want, text| try t.expectEqualStrings(want, text);
+}
+
+test "a row says what a search found it by when it does not show that" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const m: view.Machine = .{ .host = "me@10.0.0.5", .label = "attic", .hostname = "dev7", .here = false, .link = .answers };
+    const r: view.Row = .{ .name = "Front page", .subject = "Front page", .alias = "Blog-1", .folder = "~/work", .cwd = "/home/me/work", .program = "claude", .state = .waiting, .session = "s1-4" };
+    const whole: Cut = @splat(false);
+    for ([_][2][]const u8{
+        .{ "page claude waiting attic", "" },
+        .{ "blog front", "Alias: Blog-1" },
+        .{ "s1-4 10.0", "Session: s1-4  \u{b7}  Address: me@10.0.0.5" },
+        .{ "blog blog-1", "Alias: Blog-1" },
+    }) |case| try t.expectEqualStrings(case[1], try foundText(arena, &m, &r, 0, case[0], whole));
+    // A name too long for its row is told in full.
+    try t.expectEqualStrings("Subject: Front page", try foundText(arena, &m, &r, 0, "page claude", .{ true, false, false, false }));
 }
