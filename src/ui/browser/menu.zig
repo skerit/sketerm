@@ -575,7 +575,7 @@ fn buildCopyTo(self: *BrowserView, ctx: *MenuCtx, p: classicmenu.Menu) void {
     p.item("Copy Path", &onMenuCopyPath, ctx);
     p.item("Add to Collection", &onMenuRegisterAdd, ctx);
     p.item("Mark in Register...", &onMenuRegisterAddNamed, ctx);
-    p.item("Export Selection to Shell ($SK__SEL)", &onMenuExportSel, ctx);
+    p.item("Export Selection to Shell ($SK_SEL)", &onMenuExportSel, ctx);
 }
 
 /// The verbs that reshape an entry in place: rename variants, tags,
