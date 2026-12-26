@@ -1097,7 +1097,7 @@ test "copyOneFile resumes interrupted and write-failed regular files only after 
         try seedCopyFile(dst, "original");
         const pid = c.fork();
         if (pid == 0) {
-            _ = c.signal(c.SIGXFSZ, if (interrupt) &Limit.interrupt else c.SIG_IGN);
+            _ = c.signal(c.SIGXFSZ, if (interrupt) &Limit.interrupt else &platform.sigNoop);
             if (Limit.setrlimit(1, &.{ .cur = prefix, .max = prefix }) != 0) c._exit(2);
             _ = journal.lock() catch c._exit(3);
             var progress = Progress{ .quiet = true };
@@ -1158,7 +1158,7 @@ test "another job continues a failed copy's stage under its own policy, and only
         _ = c.unlink(dst);
         const pid = c.fork();
         if (pid == 0) {
-            _ = c.signal(c.SIGXFSZ, c.SIG_IGN);
+            _ = c.signal(c.SIGXFSZ, &platform.sigNoop);
             if (Limit.setrlimit(1, &.{ .cur = prefix, .max = prefix }) != 0) c._exit(2);
             c._exit(runCopy(&.{ .allocator = t.allocator, .spec = .{ .src = src, .dst = dst, .journal_dir = dir, .job_id = first, .no_replace = true, .keep_partial = case.keep } }));
         }
@@ -1288,7 +1288,7 @@ test "a Replace keeps the old folder until the new one is complete" {
     for ([_]bool{ false, true }) |killed| {
         const pid = c.fork();
         if (pid == 0) {
-            _ = c.signal(c.SIGXFSZ, if (killed) &Limit.die else c.SIG_IGN);
+            _ = c.signal(c.SIGXFSZ, if (killed) &Limit.die else &platform.sigNoop);
             if (Limit.setrlimit(1, &.{ .cur = 96 * 1024, .max = 96 * 1024 }) != 0) c._exit(2);
             c._exit(rig.replace("new", "old"));
         }
