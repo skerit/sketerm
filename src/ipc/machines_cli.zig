@@ -11,6 +11,8 @@ const hosts = @import("../machines/hosts.zig");
 const memory = @import("../machines/memory.zig");
 const mux_cli = @import("mux_cli.zig");
 const mux_client = @import("../mux/client.zig");
+const peerclient = @import("../mux/peerclient.zig");
+const peers = @import("../machines/peers.zig");
 const reflect = @import("../util/reflect.zig");
 const view = @import("../machines/view.zig");
 const Config = @import("../config.zig").Config;
@@ -22,6 +24,8 @@ const ANSWER_MS: i64 = 10_000;
 const Ask = struct {
     host: hosts.Host,
     listing: ?std.json.Parsed(mux_cli.Welcome) = null,
+    /// The assistants this computer knows, elsewhere too; only it is asked.
+    known: ?std.json.Parsed(peerclient.peermail.ListReply) = null,
 
     fn run(self: *Ask) void {
         const gpa = std.heap.c_allocator;
@@ -31,6 +35,10 @@ const Ask = struct {
         const f = conn.recvExpectFor(&.{.welcome}, ANSWER_MS) catch return;
         defer f.deinit(gpa);
         self.listing = std.json.parseFromSlice(mux_cli.Welcome, gpa, f.payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
+        if (self.host.spec.len > 0) return;
+        var peer: peerclient.Peer = .init(&conn);
+        defer peer.deinit();
+        self.known = peer.list(gpa, ANSWER_MS) catch null;
     }
 
     fn dial(gpa: std.mem.Allocator, spec: []const u8) !mux_client.Conn {
@@ -66,14 +74,20 @@ fn listAll(gpa: std.mem.Allocator, arena: std.mem.Allocator, json: bool) error{ 
         thread.* = std.Thread.spawn(.{}, Ask.run, .{ask}) catch null;
     }
     for (asks, threads) |*ask, thread| if (thread) |th| th.join() else ask.run();
-    defer for (asks) |*ask| if (ask.listing) |*l| l.deinit();
+    defer for (asks) |*ask| {
+        if (ask.listing) |*l| l.deinit();
+        if (ask.known) |*k| k.deinit();
+    };
+    // This computer is the first of them.
+    const known_peers: []const peerclient.peermail.PeerInfo = if (asks[0].known) |*k| k.value.peers else &.{};
 
     const now = clock.wallMs();
     const asked = try arena.alloc(view.Asked, asks.len);
     for (asks, asked) |*ask, *a| {
         const listing = if (ask.listing) |*l| &l.value else null;
+        const called = if (ask.listing) |*l| peers.fill(&l.value, known_peers) else "";
         if (listing) |w| _ = try mem.learn(ask.host.spec, w, now);
-        a.* = .{ .host = ask.host.spec, .label = ask.host.label, .listing = listing, .failed = listing == null };
+        a.* = .{ .host = ask.host.spec, .label = ask.host.label, .listing = listing, .failed = listing == null, .called = called };
     }
     if (path) |p| if (mem.unsaved()) mem.save(p) catch {};
 
@@ -103,11 +117,18 @@ fn writeText(arena: std.mem.Allocator, w: *std.Io.Writer, machines: []const view
         const rows = try arena.alloc([4][]const u8, m.rows.len);
         for (m.rows, rows) |*r, *row| {
             const program = if (r.assistant.len == 0 and r.command.len > 0) r.command else r.program;
+            var at: std.ArrayList(u8) = .empty;
+            try at.appendSlice(arena, program);
+            for ([_][]const u8{ r.subject, r.about }) |text| {
+                if (text.len == 0 or std.ascii.eqlIgnoreCase(text, r.name)) continue;
+                if (at.items.len > 0) try at.appendSlice(arena, if (at.items.len == program.len) ": " else ", ");
+                try at.appendSlice(arena, text);
+            }
             row.* = .{
                 r.name,
                 try arena.dupe(u8, view.stateText(&buf, r, now)),
                 r.folder,
-                try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ program, if (program.len > 0 and r.about.len > 0) ": " else "", r.about }),
+                at.items,
             };
         }
         try writeColumns(w, rows);
@@ -149,6 +170,10 @@ pub fn writeJson(arena: std.mem.Allocator, w: *std.Io.Writer, machines: []const 
     const Session = struct {
         session: []const u8,
         name: []const u8,
+        /// What its assistant works on, in its person's words, and what
+        /// that is called among the others.
+        subject: ?[]const u8,
+        alias: ?[]const u8,
         about: ?[]const u8,
         cwd: ?[]const u8,
         program: ?[]const u8,
@@ -179,6 +204,8 @@ pub fn writeJson(arena: std.mem.Allocator, w: *std.Io.Writer, machines: []const 
         for (m.rows, sessions) |*r, *s| s.* = .{
             .session = r.session,
             .name = r.name,
+            .subject = known(r.subject),
+            .alias = known(r.alias),
             .about = known(r.about),
             .cwd = known(r.cwd),
             .program = known(r.program),
@@ -218,7 +245,7 @@ test "the list reads in columns, and as JSON with what is known" {
     const HOUR = 3600 * 1000;
     const NOW = 1000 * HOUR;
     const rows = [_]view.Row{
-        .{ .name = "Magpie", .about = "Speed up the index", .folder = "~/magpie", .program = "claude", .assistant = "claude", .state = .waiting, .session = "s1-1", .alive = true },
+        .{ .name = "Magpie", .subject = "The index", .about = "Speed it up", .alias = "magpie", .folder = "~/magpie", .program = "claude", .assistant = "claude", .state = .waiting, .session = "s1-1", .alive = true },
         .{ .name = "sh\u{f6}p", .folder = "~/shop", .program = "node", .command = "npm run dev", .state = .lost, .ms = NOW - 2 * HOUR, .session = "s1-2" },
         .{ .name = "logs", .state = .quiet, .session = "logs", .alive = true },
     };
@@ -231,7 +258,7 @@ test "the list reads in columns, and as JSON with what is known" {
     try writeText(arena, &text.writer, &machines, NOW, false);
     try t.expectEqualStrings(
         \\This computer  Arch Linux, restarted 3 hours ago  Processor 12%
-        \\  Magpie  waiting for you    ~/magpie  claude: Speed up the index
+        \\  Magpie  waiting for you    ~/magpie  claude: The index, Speed it up
         \\  shöp    ended 2 hours ago  ~/shop    npm run dev
         \\  logs    quiet
         \\
@@ -245,6 +272,7 @@ test "the list reads in columns, and as JSON with what is known" {
     var json: std.Io.Writer.Allocating = .init(arena);
     try writeJson(arena, &json.writer, &machines);
     const back = try std.json.parseFromSliceLeaky(std.json.Value, arena, json.written(), .{});
+    try t.expectEqualStrings("The index", back.array.items[0].object.get("sessions").?.array.items[0].object.get("subject").?.string);
     const shop = back.array.items[0].object.get("sessions").?.array.items[1].object;
     try t.expectEqualStrings("npm run dev", shop.get("again").?.string);
     try t.expectEqual(@as(i64, NOW - 2 * HOUR), shop.get("lost_ms").?.integer);

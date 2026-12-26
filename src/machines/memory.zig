@@ -47,6 +47,10 @@ pub const Session = struct {
     assistant: []const u8 = "",
     /// What that assistant's conversation is resumed by.
     conversation: []const u8 = "",
+    /// What its person said that assistant works on, and what it is called
+    /// among the others.
+    subject: []const u8 = "",
+    alias: []const u8 = "",
     argv: []const []const u8 = &.{},
     started_ms: i64 = 0,
     /// When it was ended without anybody closing it; 0 = it still ran when
@@ -81,7 +85,7 @@ pub const Session = struct {
 const Ending = struct { ms: i64, quit: bool = false, crashed: bool = false, news: bool = false };
 
 /// The text fields of a session, for whoever copies or compares one.
-const SESSION_TEXT = .{ "name", "origin_id", "title", "doing", "cwd", "program", "command", "assistant", "conversation" };
+const SESSION_TEXT = .{ "name", "origin_id", "title", "doing", "cwd", "program", "command", "assistant", "conversation", "subject", "alias" };
 
 pub const Machine = struct {
     /// As it was last dialled ("box", "ssh:me@box"); "" = this computer.
@@ -413,8 +417,7 @@ fn withCrashed(a: std.mem.Allocator, old: ?*const Machine, w: *const mux_cli.Wel
         const s = known orelse try out.addOne(a);
         if (known == null) s.* = .{ .name = x.name, .origin_id = x.origin_id, .started_ms = x.started_ms };
         if (!std.mem.eql(u8, s.program, x.program)) {
-            s.assistant = "";
-            s.conversation = "";
+            inline for (.{ "assistant", "conversation", "subject", "alias" }) |field| @field(s, field) = "";
         }
         s.program = x.program;
         s.command = x.command;
@@ -490,7 +493,7 @@ fn merge(a: std.mem.Allocator, m: *Machine, host: []const u8, old: ?*const Machi
         };
         if (has_work) {
             const kept = try copiedSession(a, work.?);
-            inline for (.{ "doing", "program", "command", "assistant", "conversation", "argv" }) |field| @field(next, field) = @field(kept, field);
+            inline for (.{ "doing", "program", "command", "assistant", "conversation", "subject", "alias", "argv" }) |field| @field(next, field) = @field(kept, field);
             const ending = work.?.endingAt(ended_ms);
             next.back = true;
             next.lost_ms = ending.ms;
@@ -505,7 +508,12 @@ fn merge(a: std.mem.Allocator, m: *Machine, host: []const u8, old: ?*const Machi
             if (s.assistant) |*x| {
                 next.assistant = try a.dupe(u8, assistantName(x.app));
                 next.conversation = try a.dupe(u8, x.conversation);
-            }
+                next.subject = try a.dupe(u8, x.subject);
+                next.alias = try a.dupe(u8, x.alias);
+            } else if (same) |i| if (w.machine == null and std.mem.eql(u8, before[i].program, s.program)) {
+                // An older daemon tells of no assistant, and who knows of this one has not been asked yet.
+                inline for (.{ "assistant", "conversation", "subject", "alias" }) |field| @field(next, field) = try a.dupe(u8, @field(before[i], field));
+            };
         }
         try sessions.append(a, next);
     }
@@ -866,6 +874,34 @@ test "what a window shows completes an older daemon's list" {
     // This computer's idle, nameless shells are not worth a line.
     _ = try mem.learnOpen("", &.{.{ .name = "s1-2" }}, 4 * DAY);
     try t.expectEqual(@as(usize, 0), mem.machine("").?.sessions.len);
+}
+
+test "what an assistant works on is remembered, also from an older daemon that forgets to say" {
+    var mem: Memory = .init(t.allocator);
+    defer mem.deinit();
+    var told = [_]mux_cli.SessionInfo{.{ .name = "s1-1", .origin_id = "x", .assistant = .{ .app = "claude-code", .subject = "Front page", .alias = "front-page" } }};
+    var untold = [_]mux_cli.SessionInfo{.{ .name = "s1-1", .origin_id = "x" }};
+    _ = try mem.learn("old", &.{ .daemon_pid = 3, .sessions = &told }, DAY);
+    try t.expect(!(try mem.learn("old", &.{ .daemon_pid = 3, .sessions = &told }, DAY)).changed);
+    _ = try mem.learn("old", &.{ .daemon_pid = 3, .sessions = &untold }, DAY);
+    const kept = mem.machine("old").?.sessions[0];
+    try t.expectEqualStrings("Front page", kept.subject);
+    try t.expectEqualStrings("front-page", kept.alias);
+    try t.expectEqualStrings("claude", kept.assistant);
+    // Its daemon is another one now: what is started again keeps it too.
+    var none = [_]mux_cli.SessionInfo{};
+    _ = try mem.learn("old", &.{ .daemon_pid = 4, .sessions = &none }, 2 * DAY);
+    try t.expectEqualStrings("Front page", mem.machine("old").?.sessions[0].subject);
+    try t.expectEqualStrings("claude", mem.machine("old").?.sessions[0].assistant);
+    // Another program is in front now, which some older ones tell.
+    untold[0].program = "htop";
+    _ = try mem.learn("older", &.{ .daemon_pid = 3, .sessions = &told }, DAY);
+    _ = try mem.learn("older", &.{ .daemon_pid = 3, .sessions = &untold }, DAY);
+    try t.expectEqualStrings("", mem.machine("older").?.sessions[0].subject);
+    // A current one that names no assistant says that there is none.
+    _ = try mem.learn("new", &listing(&told, DAY, DAY), DAY);
+    _ = try mem.learn("new", &listing(&untold, DAY, DAY), DAY);
+    try t.expectEqualStrings("", mem.machine("new").?.sessions[0].subject);
 }
 
 test "the file survives another program, a forgotten computer and nonsense" {

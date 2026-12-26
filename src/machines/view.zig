@@ -29,6 +29,8 @@ pub const Asked = struct {
     listing: ?*const mux_cli.Welcome = null,
     /// The last try got no answer.
     failed: bool = false,
+    /// What others call that computer, which does not say it itself (`peers.fill`); "" = not known.
+    called: []const u8 = "",
 };
 
 /// A session that has a tab here.
@@ -72,8 +74,14 @@ pub const State = enum {
 pub const Row = struct {
     /// What to call it.
     name: []const u8,
-    /// What it works on; "" when that adds nothing to the name.
+    /// What its person said its assistant works on; the name when it has no other.
+    subject: []const u8 = "",
+    /// What it says itself it is at; "" when that adds nothing to the two above.
     about: []const u8 = "",
+    /// What its program writes in the title bar, which `about` may not be.
+    doing: []const u8 = "",
+    /// What its assistant is called among the others.
+    alias: []const u8 = "",
     /// The program or assistant in it; "" = only its shell, or not known.
     program: []const u8 = "",
     /// Its folder, with ~ for the home it is in.
@@ -125,6 +133,8 @@ pub const Link = enum {
 pub const Machine = struct {
     host: []const u8,
     label: []const u8,
+    /// Its own name for itself; "" = not known.
+    hostname: []const u8 = "",
     here: bool,
     link: Link,
     facts: ?mux_cli.Machine = null,
@@ -214,11 +224,12 @@ fn sameAsEarlier(earlier: []const Machine, a: *const Asked) bool {
 fn machineOf(arena: std.mem.Allocator, a: *const Asked, known: ?*const memory.Machine, open: []const Open) error{OutOfMemory}!Machine {
     const answered = a.listing != null and !a.failed;
     const facts = if (a.listing) |w| w.machine else null;
-    const hostname = if (facts) |f| f.hostname else if (known) |k| k.hostname else "";
+    const hostname = if (facts) |f| f.hostname else if (known) |k| (if (k.hostname.len > 0) k.hostname else a.called) else a.called;
     var m: Machine = .{
         .host = a.host,
         // Nobody knows a computer by its number.
         .label = if (hostname.len > 0 and isAddress(hostPart(a.host)) and std.mem.indexOf(u8, a.label, hostPart(a.host)) != null) hostname else a.label,
+        .hostname = hostname,
         .here = a.host.len == 0,
         .link = if (answered) .answers else if (a.failed) .silent else .asking,
         .facts = if (answered) facts else null,
@@ -227,11 +238,12 @@ fn machineOf(arena: std.mem.Allocator, a: *const Asked, known: ?*const memory.Ma
     const names: Names = .{ .label = m.label, .host = hostPart(a.host), .hostname = hostname };
     var rows: std.ArrayList(Row) = .empty;
     var apps: std.ArrayList(App) = .empty;
+    const tells = if (a.listing) |w| w.machine != null else false;
     if (answered) for (a.listing.?.sessions) |*s| {
         if (s.exited) continue;
         if (s.app) {
             try apps.append(arena, .{ .name = appName(s), .session = s.name, .origin_id = s.origin_id, .playing = try playingIn(arena, s) });
-        } else try rows.append(arena, try liveRow(arena, s, &names, m.here, known));
+        } else try rows.append(arena, try liveRow(arena, s, &names, m.here, known, tells));
     };
     m.apps = apps.items;
     if (known) |k| for (k.sessions) |*s| {
@@ -286,7 +298,8 @@ fn rowBefore(_: void, a: Row, b: Row) bool {
 /// Output this recent counts as "right now".
 const BUSY_MS: i64 = 5000;
 
-fn liveRow(arena: std.mem.Allocator, s: *const mux_cli.SessionInfo, names: *const Names, here: bool, known: ?*const memory.Machine) error{OutOfMemory}!Row {
+/// With `tells`, its daemon is one that lists the assistants in its sessions.
+fn liveRow(arena: std.mem.Allocator, s: *const mux_cli.SessionInfo, names: *const Names, here: bool, known: ?*const memory.Machine, tells: bool) error{OutOfMemory}!Row {
     const before: ?*const memory.Session = if (known) |k| for (k.sessions) |*b| {
         if (std.mem.eql(u8, b.name, s.name) and (b.lost_ms == 0 or b.back)) break b;
     } else null else null;
@@ -314,10 +327,12 @@ fn liveRow(arena: std.mem.Allocator, s: *const mux_cli.SessionInfo, names: *cons
     } else if (s.program.len > 0 and s.idle_ms < BUSY_MS) .busy else .quiet;
     const assistant = if (s.assistant) |*x| memory.assistantName(x.app) else "";
     const program = if (assistant.len > 0) assistant else s.program;
+    const last: ?*const memory.Session = if (s.assistant == null and !tells) before else null;
     const text = describe(.{
         .title = title,
         .session = s.name,
-        .topic = if (s.assistant) |*x| (if (x.note.len > 0) x.note else x.subject) else "",
+        .subject = if (s.assistant) |*x| x.subject else if (last) |b| b.subject else "",
+        .note = if (s.assistant) |*x| x.note else "",
         .doing = memory.plainTitle(s.title),
         .program = program,
         .command = s.command,
@@ -325,7 +340,10 @@ fn liveRow(arena: std.mem.Allocator, s: *const mux_cli.SessionInfo, names: *cons
     }, names);
     return .{
         .name = text.name,
+        .subject = text.subject,
         .about = text.about,
+        .doing = text.doing,
+        .alias = if (s.assistant) |*x| x.alias else if (last) |b| b.alias else "",
         .program = program,
         .folder = try folderOf(arena, s.cwd),
         .state = state,
@@ -333,7 +351,7 @@ fn liveRow(arena: std.mem.Allocator, s: *const mux_cli.SessionInfo, names: *cons
         .elsewhere = s.viewerCount() > 0,
         .playing = try playingIn(arena, s),
         .context_pct = if (s.assistant) |*x| x.context_pct else null,
-        .minor = program.len == 0 and title.len == 0 and sessname.isMinted(s.name) and (here or s.started_ms != 0),
+        .minor = program.len == 0 and title.len == 0 and text.subject.len == 0 and sessname.isMinted(s.name) and (here or s.started_ms != 0),
         .alive = true,
         .session = s.name,
         .origin_id = s.origin_id,
@@ -351,6 +369,7 @@ fn rememberedRow(arena: std.mem.Allocator, s: *const memory.Session, names: *con
     const text = describe(.{
         .title = s.title,
         .session = s.name,
+        .subject = s.subject,
         .doing = s.doing,
         .program = program,
         .command = s.command,
@@ -358,7 +377,10 @@ fn rememberedRow(arena: std.mem.Allocator, s: *const memory.Session, names: *con
     }, names);
     return .{
         .name = text.name,
+        .subject = text.subject,
         .about = text.about,
+        .doing = text.doing,
+        .alias = s.alias,
         .program = program,
         .folder = try folderOf(arena, s.cwd),
         .state = if (s.lost_ms != 0) .lost else .unseen,
@@ -416,31 +438,36 @@ fn isAddress(host: []const u8) bool {
 const Known = struct {
     title: []const u8,
     session: []const u8,
-    topic: []const u8 = "",
+    subject: []const u8 = "",
+    note: []const u8 = "",
     doing: []const u8,
     program: []const u8,
     command: []const u8 = "",
     cwd: []const u8,
 };
 
-/// The name a person would recognise, and what the session says it is at
-/// when that says more.
-fn describe(k: Known, names: *const Names) struct { name: []const u8, about: []const u8 } {
+/// The name a person would recognise, and what else is known of its work.
+/// A note never names a session: it changes all day.
+fn describe(k: Known, names: *const Names) struct { name: []const u8, subject: []const u8, about: []const u8, doing: []const u8 } {
     // A shell writes its folder and its computer in the title bar.
     const doing = if (k.program.len > 0 and !isPlaceTitle(k.doing) and !isShellTitle(k.doing, k.program, k.command) and !isJustProgram(k.doing, k.program)) k.doing else "";
-    const says = if (k.topic.len > 0) k.topic else doing;
+    const subject = ownName(k.subject, names);
     const given = ownName(k.title, names);
     const name = if (given.len > 0)
         given
     else if (!sessname.isMinted(k.session))
         ownName(k.session, names)
-    else if (says.len > 0)
-        says
+    else if (subject.len > 0)
+        subject
+    else if (doing.len > 0)
+        doing
     else if (lastFolder(k.cwd).len > 0)
         lastFolder(k.cwd)
     else
         k.session;
-    return .{ .name = name, .about = if (std.mem.eql(u8, says, name)) "" else says };
+    const says = if (k.note.len > 0) k.note else doing;
+    const known = std.ascii.eqlIgnoreCase(says, name) or std.ascii.eqlIgnoreCase(says, subject);
+    return .{ .name = name, .subject = subject, .about = if (known) "" else says, .doing = doing };
 }
 
 /// "Login @ box" in box's own list is "Login".
@@ -623,13 +650,15 @@ fn size(arena: std.mem.Allocator, bytes: u64) error{OutOfMemory}![]const u8 {
 pub fn haystack(arena: std.mem.Allocator, m: *const Machine, r: *const Row, now_ms: i64) error{OutOfMemory}![]const u8 {
     var buf: [96]u8 = undefined;
     return std.mem.join(arena, " ", &.{
-        r.name,                        r.about,
+        r.name,                        r.title,
+        r.subject,                     r.alias,
+        r.about,                       r.doing,
         r.program,                     r.command,
         r.folder,                      r.cwd,
         r.session,                     m.label,
-        hostPart(m.host),              stateText(&buf, r, now_ms),
+        hostPart(m.host),              m.hostname,
+        stateText(&buf, r, now_ms),    r.playing,
         if (r.open) |o| o.tab else "", if (r.playing.len > 0) "playing" else "",
-        r.playing,
     });
 }
 
@@ -833,6 +862,7 @@ test "each computer lists its sessions under the names their person knows" {
     try t.expectEqualStrings("cc magpie --resume 0f3a", try resumeLine(arena, &m.rows[0]));
     // Its subject names it, "Claude Code" says nothing.
     try t.expectEqualStrings("New front page", m.rows[1].name);
+    try t.expectEqualStrings("New front page", m.rows[1].subject);
     try t.expectEqualStrings("", m.rows[1].about);
     try t.expectEqual(State.working, m.rows[1].state);
     try t.expect(m.rows[4].minor);
@@ -863,6 +893,57 @@ test "each computer lists its sessions under the names their person knows" {
     try t.expectEqualStrings("quiet for 2 hours", stateText(&buf, htop, 0));
     try t.expectEqualStrings("Arch Linux, up 10 days", machineText(&buf, m, 20 * DAY));
     try t.expectEqualStrings("Arch Linux, restarted 3 hours ago", machineText(&buf, m, 10 * DAY + 3 * HOUR));
+}
+
+test "an assistant's subject is shown and found, whatever else names its session" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sessions = [_]mux_cli.SessionInfo{
+        .{ .name = "s1-1", .cwd = "/home/me/work", .title = "\u{2733} Fix the header", .assistant = .{ .app = "claude", .subject = "Blog", .alias = "blog", .note = "writing tests" } },
+        .{ .name = "s1-2", .cwd = "/home/me/work", .user_title = "Shop", .title = "Claude Code", .assistant = .{ .app = "claude", .subject = "Checkout @ Box", .alias = "checkout" } },
+        .{ .name = "s1-3", .cwd = "/home/me/docs", .title = "Claude Code", .assistant = .{ .app = "claude", .alias = "docs-1", .note = "reading" } },
+    };
+    const listing: mux_cli.Welcome = .{ .sessions = &sessions, .machine = .{ .hostname = "box" } };
+    const m = (try build(arena, &.{.{ .host = "me@10.0.0.5", .label = "me@10.0.0.5", .listing = &listing }}, &.{}, &.{}))[0];
+    // A note is news of the hour, and no name.
+    const blog = rowNamed(&m, "Blog").?;
+    try t.expectEqualStrings("writing tests", blog.about);
+    try t.expectEqualStrings("Checkout", rowNamed(&m, "Shop").?.subject);
+    try t.expectEqualStrings("reading", rowNamed(&m, "docs").?.about);
+    const Search = struct { row: []const u8, words: []const []const u8 };
+    for ([_]Search{
+        .{ .row = "Blog", .words = &.{ "blog", "writing tests", "Fix the header", "s1-1", "claude", "box", "10.0.0.5" } },
+        .{ .row = "Shop", .words = &.{ "Shop", "Checkout", "checkout", "~/work" } },
+        .{ .row = "docs", .words = &.{ "docs-1", "reading" } },
+    }) |case| {
+        const words = try haystack(arena, &m, rowNamed(&m, case.row).?, 0);
+        for (case.words) |w| try t.expect(std.mem.indexOf(u8, words, w) != null);
+    }
+}
+
+test "an older daemon's session keeps the subject it was last known by" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ran = [_]memory.Session{
+        .{ .name = "s1-1", .subject = "Blog", .alias = "blog", .cwd = "/home/me/work" },
+        .{ .name = "s1-2", .subject = "Shop", .cwd = "/home/me/shop", .lost_ms = DAY },
+    };
+    const box: memory.Machine = .{ .host = "me@10.0.0.5", .seen_ms = DAY, .sessions = &ran };
+    var sessions = [_]mux_cli.SessionInfo{.{ .name = "s1-1", .cwd = "/home/me/work", .started_ms = DAY }};
+    const older: mux_cli.Welcome = .{ .sessions = &sessions };
+    const m = (try build(arena, &.{.{ .host = "me@10.0.0.5", .label = "me@10.0.0.5", .listing = &older, .called = "attic" }}, &.{&box}, &.{}))[0];
+    try t.expectEqualStrings("attic", m.label);
+    try t.expectEqualStrings("blog", rowNamed(&m, "Blog").?.alias);
+    // It has a name, so it is none of the idle shells.
+    try t.expectEqual(@as(usize, 0), m.minorCount());
+    try t.expectEqual(State.lost, rowNamed(&m, "Shop").?.state);
+    // A current one says that nothing runs in it any more.
+    const current: mux_cli.Welcome = .{ .sessions = &sessions, .machine = .{} };
+    const now = (try build(arena, &.{.{ .host = "me@10.0.0.5", .label = "x", .listing = &current }}, &.{&box}, &.{}))[0];
+    try t.expect(rowNamed(&now, "Blog") == null);
+    try t.expectEqualStrings("", rowNamed(&now, "work").?.subject);
 }
 
 test "a computer that does not answer shows what ran there, a restarted one what it lost" {
