@@ -106,6 +106,7 @@ comptime {
     _ = @import("ipc/machines_cli.zig");
     _ = @import("machines/hosts.zig");
     _ = @import("machines/memory.zig");
+    _ = @import("machines/peers.zig");
     _ = @import("machines/view.zig");
     _ = @import("filebrowser/previewers.zig");
     _ = @import("filebrowser/pdflocal.zig");
