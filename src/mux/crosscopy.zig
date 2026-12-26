@@ -1938,7 +1938,7 @@ const CrossCopy = struct {
         var buf: [4096]u8 = undefined;
         const part = std.fmt.bufPrint(&buf, "{s}" ++ PART_SUFFIX, .{at}) catch at;
         if (phase < fsjournal.phaseRank("copied") and self.present(.dst, part) orelse false) return true;
-        return if (hidden) self.copyGone("what was copied to {s} is gone", parentOf(spec.dst)) else self.copyGone("{s} is missing", spec.dst);
+        return if (hidden) self.copyGone("nothing of the copy is in {s}", parentOf(spec.dst)) else self.copyGone("{s} is missing", spec.dst);
     }
 
     fn copyGone(self: *CrossCopy, comptime what: []const u8, path: []const u8) bool {

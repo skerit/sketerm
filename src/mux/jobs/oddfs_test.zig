@@ -1138,11 +1138,11 @@ test "a job goes on only where its copy is, not in the folder below a disk that 
         \\rounds "$new"
         \\
     ,
-        \\1 PRE_SYNC: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\1 PRE_SYNC: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 24 there
-        \\2 PRE_INSTALL: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\2 PRE_INSTALL: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 24 there
-        \\3 POST_INSTALL: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\3 POST_INSTALL: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 24 there
         \\4 QUARANTINE: error: nas/4 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 24 there
@@ -1154,11 +1154,11 @@ test "a job goes on only where its copy is, not in the folder below a disk that 
         \\  done, 0 left, 25 there
         \\8 DELETE: done, but the rest of 8 was not moved: its copy is gone; is its disk mounted?, 25 here, 0 below
         \\  done, but the rest of 8 was not moved: its copy is gone; is its disk mounted?, 24 left, 25 there
-        \\9 PRE_SYNC: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
+        \\9 PRE_SYNC: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
         \\  done, 24 left, 24 there
-        \\10 PRE_INSTALL: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
+        \\10 PRE_INSTALL: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
         \\  done, 24 left, 24 there
-        \\11 POST_INSTALL: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
+        \\11 POST_INSTALL: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
         \\  done, 24 left, 24 there
         \\read-only filesystem
         \\done
@@ -1166,7 +1166,7 @@ test "a job goes on only where its copy is, not in the folder below a disk that 
         \\read-only filesystem
         \\done
         \\24
-        \\12 PRE_SYNC: error: what was copied to nas is gone; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
+        \\12 PRE_SYNC: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
         \\  done, 0 left, 24 there
         \\13 PRE_INSTALL: error: destination exists: nas/13, 24 here, old mine
         \\  done, 0 left, 24 there
@@ -1339,7 +1339,7 @@ test "a copy stops when its hidden folder is gone, and begins again when that or
         \\killjob; rm hold; wait; $stage; cp -r p to/p; again cross_copy p to/p "$new" | sed "s,$PWD/,,"; ls p | wc -l
         \\
     ,
-        \\error: what was copied to to is gone
+        \\error: nothing of the copy is in to
         \\p
         \\x done
         \\p
@@ -1354,7 +1354,7 @@ test "a copy stops when its hidden folder is gone, and begins again when that or
         \\p
         \\mine
         \\24
-        \\error: what was copied to to is gone
+        \\error: nothing of the copy is in to
         \\p
         \\x done
         \\p
