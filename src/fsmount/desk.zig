@@ -38,7 +38,10 @@ pub const Request = struct {
     answered: bool = false,
     taken: bool = false,
     look_at_ms: ?i64 = null,
+    /// When the first outage it saw began. A link that comes and goes does not start its patience anew.
+    since_ms: ?i64 = null,
     // The worker's own, kept over a lost connection:
+    asked: u8 = 0,
     phase: enum { fresh, sent, made } = .fresh,
     before: ?outage.Ident = null,
 
@@ -149,6 +152,10 @@ pub const Desk = struct {
     pub fn setLink(self: *Desk, link: outage.Link) void {
         self.lock.lock();
         self.link = link;
+        var it = if (link.up) null else self.first;
+        while (it) |req| : (it = req.next) {
+            if (req.since_ms == null) req.since_ms = link.since_ms;
+        }
         self.lock.unlock();
         self.to_front.signal();
     }
@@ -346,9 +353,10 @@ pub const Desk = struct {
         const req = try self.allocator.create(Request);
         req.* = .{ .bytes = bytes, .class = class, .arrived_ms = nowMs() };
         self.lock.lock();
-        if (class) |cl| if (!self.link.up and cl != .landmark) {
-            self.dial_asked = true;
-        };
+        if (!self.link.up) {
+            req.since_ms = self.link.since_ms;
+            if (class != null and class.? != .landmark) self.dial_asked = true;
+        }
         req.prev = self.last;
         if (self.last) |l| l.next = req else self.first = req;
         self.last = req;
@@ -438,7 +446,8 @@ pub const Desk = struct {
                 c.FUSE_STATFS => if (self.spaceOf(hdr.nodeid)) |s| .{ .unique = hdr.unique, .what = .{ .space = s.out } } else null,
                 else => null,
             };
-            var own = outage.answerAt(self.limits, class, memory != null, self.link, req.arrived_ms) orelse continue;
+            const link: outage.Link = .{ .up = self.link.up, .since_ms = req.since_ms orelse self.link.since_ms };
+            var own = outage.answerAt(self.limits, class, memory != null, link, req.arrived_ms) orelse continue;
             if (self.unmounted and !self.link.up) own.at_ms = now;
             if (own.at_ms > now) {
                 next.* = @min(next.*, own.at_ms);
@@ -743,6 +752,27 @@ test "a request has one answer, whoever gives it" {
     _ = b.desk.answerDue();
     try t.expectEqual(@as(u64, 2), b.reply().?.unique);
     try t.expect(b.desk.isAnswered(second) and !b.desk.claim(second));
+    try t.expect(b.reply() == null);
+}
+
+test "a link that comes and goes does not keep a program waiting for ever" {
+    if (comptime !is_linux) return error.SkipZigTest;
+    var b: Bench = try .init(.{ .work_ms = 50_000 });
+    defer b.deinit();
+    b.ask(1, c.FUSE_WRITE, 5);
+    const now = nowMs();
+    b.desk.setLink(.{ .up = false, .since_ms = now - 40_000 });
+    try t.expect(b.desk.answerDue() > 0);
+    b.desk.setLink(.{});
+    b.ask(2, c.FUSE_WRITE, 5);
+    b.desk.setLink(.{ .up = false, .since_ms = now });
+    try t.expect(b.desk.answerDue() <= 10_000);
+    b.desk.setLink(.{});
+    b.desk.first.?.since_ms = now - 60_000;
+    try t.expectEqual(@as(c_int, -1), b.desk.answerDue());
+    b.desk.setLink(.{ .up = false, .since_ms = now });
+    _ = b.desk.answerDue();
+    try t.expectEqual(@as(u64, 1), b.reply().?.unique);
     try t.expect(b.reply() == null);
 }
 

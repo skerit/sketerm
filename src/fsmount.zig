@@ -1216,6 +1216,8 @@ pub fn unmount(mountpoint: [*:0]const u8) void {
 
 /// Silent connections that still hold an unanswered change. With all of them taken the worker waits.
 const MAX_LATE = 8;
+/// How many connections one request may outlive.
+const MAX_ASKED = 3;
 /// How long the end of the mount waits for the worker. Only an attempt to connect takes longer.
 const END_MS = 2_000;
 
@@ -1326,6 +1328,9 @@ fn execute(m: *Mount, req: *Request) void {
         if (!m.up and !m.redial()) return;
         // What an unanswered change did to its file is asked before the file counts as another one.
         if (m.checked != m.gen and req.phase != .sent) m.recheck() catch continue;
+        // It may be this very request that ends the daemon each time.
+        if (req.asked == MAX_ASKED) return m.deny(req, c.EIO);
+        req.asked += 1;
         m.step_ms = nowMs();
         handle(m, req) catch continue;
         return;

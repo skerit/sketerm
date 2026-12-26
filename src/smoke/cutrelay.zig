@@ -1,6 +1,7 @@
 //! A relay between a mux client and its daemon that cuts the connection at one exact request:
 //! after the daemon carried it out but before its answer is passed on, or before the daemon has
-//! it. Killing a daemon hits either case by luck only.
+//! it. Or it lets the connection fall silent there and delivers the request much later. Killing
+//! or stopping a daemon hits these cases by luck only.
 //!
 //! It runs as a process of its own, forked before the rig starts any thread, and is told what
 //! to do through shared memory.
@@ -13,7 +14,7 @@ const sockpath = @import("../mux/sockpath.zig");
 const wire = @import("../mux/wire.zig");
 const nowMs = @import("../util/clock.zig").nowMs;
 
-pub const Cut = enum(u8) { none, lose_answer, lose_request };
+pub const Cut = enum(u8) { none, lose_answer, lose_request, hold };
 
 const Control = struct {
     cut: std.atomic.Value(u8) = .init(0),
@@ -22,6 +23,10 @@ const Control = struct {
     /// The relay listens, which tells that a cleared `closed` was seen.
     listening: std.atomic.Value(bool) = .init(false),
     cuts: std.atomic.Value(u32) = .init(0),
+    /// Cuts still to come, one per request.
+    left: std.atomic.Value(u32) = .init(0),
+    /// Deliver what `hold` kept back.
+    release: std.atomic.Value(bool) = .init(false),
     op: [32]u8 = undefined,
     op_len: usize = 0,
 };
@@ -66,14 +71,23 @@ pub const Relay = struct {
 
     /// Cut at the next request for `op` ("write" is an fs_write frame, anything else an fs_op's name).
     pub fn arm(self: Relay, cut: Cut, op: []const u8, closed: bool) void {
+        self.armTimes(cut, op, closed, 1);
+    }
+
+    pub fn armTimes(self: Relay, cut: Cut, op: []const u8, closed: bool, times: u32) void {
         @memcpy(self.control.op[0..op.len], op);
         self.control.op_len = op.len;
         self.control.closed.store(closed, .release);
+        self.control.left.store(times, .release);
         self.control.cut.store(@intFromEnum(cut), .release);
     }
 
     pub fn cuts(self: Relay) u32 {
         return self.control.cuts.load(.acquire);
+    }
+
+    pub fn release(self: Relay) void {
+        self.control.release.store(true, .release);
     }
 
     pub fn open(self: Relay) void {
@@ -125,6 +139,8 @@ fn serve(control: *Control, front: []const u8, back: []const u8) !void {
     var client: c_int = -1;
     var daemon: c_int = -1;
     var asked: std.ArrayList(u8) = .empty;
+    // A connection that fell silent, and the request it still owes its daemon.
+    var held: struct { client: c_int = -1, daemon: c_int = -1, frame: []const u8 = "" } = .{};
     var buf: [256 * 1024]u8 = undefined;
     while (true) {
         if (listener < 0 and !control.closed.load(.acquire)) {
@@ -135,9 +151,25 @@ fn serve(control: *Control, front: []const u8, back: []const u8) !void {
             .{ .fd = if (client < 0) listener else -1, .events = c.POLLIN, .revents = 0 },
             .{ .fd = client, .events = c.POLLIN, .revents = 0 },
             .{ .fd = daemon, .events = c.POLLIN, .revents = 0 },
+            .{ .fd = held.daemon, .events = c.POLLIN, .revents = 0 },
+            .{ .fd = if (held.frame.len == 0) held.client else -1, .events = c.POLLIN, .revents = 0 },
         };
-        // The short timeout is for `closed`, which wakes nobody.
-        if (c.poll(&fds, fds.len, 5) <= 0) continue;
+        // The short timeout is for `closed` and `release`, which wake nobody.
+        const ready = c.poll(&fds, fds.len, 5);
+        if (held.frame.len > 0 and control.release.load(.acquire)) {
+            if (!sendAll(held.daemon, held.frame)) return error.Held;
+            held.frame = "";
+        }
+        if (ready <= 0) continue;
+        for ([_]c_int{ held.daemon, held.client }, [_]c_int{ held.client, held.daemon }, fds[3..5]) |from, to, fd| {
+            if (fd.revents == 0) continue;
+            const n = c.read(from, &buf, buf.len);
+            if (n > 0 and sendAll(to, buf[0..@intCast(n)])) continue;
+            _ = c.close(held.client);
+            _ = c.close(held.daemon);
+            held = .{};
+            break;
+        }
         var over = false;
         if (fds[0].revents != 0) {
             client = c.accept(listener, null, null);
@@ -160,12 +192,21 @@ fn serve(control: *Control, front: []const u8, back: []const u8) !void {
                 if (!here or cut == .lose_answer) over = !sendAll(daemon, asked.items[taken..][0..peeled.consumed]);
                 taken += peeled.consumed;
                 if (!here) continue;
+                if (cut == .hold) {
+                    held = .{ .client = client, .daemon = daemon, .frame = try a.dupe(u8, asked.items[taken - peeled.consumed ..]) };
+                    control.cut.store(@intFromEnum(Cut.none), .release);
+                    client = -1;
+                    daemon = -1;
+                    taken = asked.items.len;
+                    _ = control.cuts.fetchAdd(1, .acq_rel);
+                    break;
+                }
                 if (cut == .lose_answer) {
                     // Its answer is the proof that the daemon is done with it.
                     var pfd = c.struct_pollfd{ .fd = daemon, .events = c.POLLIN, .revents = 0 };
                     if (c.poll(&pfd, 1, 10_000) <= 0) return error.NoAnswer;
                 }
-                control.cut.store(@intFromEnum(Cut.none), .release);
+                if (control.left.fetchSub(1, .acq_rel) == 1) control.cut.store(@intFromEnum(Cut.none), .release);
                 if (control.closed.load(.acquire)) {
                     control.listening.store(false, .release);
                     _ = c.close(listener);

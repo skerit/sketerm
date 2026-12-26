@@ -525,7 +525,11 @@ fn lostAnswers(r: *Rig, relay: cutrelay.Relay) void {
 fn oneWrite(path: [:0]const u8, flags: c_int, text: []const u8, off: c.off_t) u8 {
     const fd = c.open(path.ptr, flags | c.O_CLOEXEC, @as(c_uint, 0o600));
     if (fd < 0) return @intCast(errno());
-    if (c.pwrite(fd, text.ptr, text.len, off) != @as(isize, @intCast(text.len))) return @intCast(errno());
+    if (c.pwrite(fd, text.ptr, text.len, off) != @as(isize, @intCast(text.len))) {
+        const err = errno();
+        _ = c.close(fd);
+        return @intCast(err);
+    }
     return if (c.close(fd) == 0) 0 else @intCast(errno());
 }
 
@@ -535,6 +539,18 @@ fn awaitCut(relay: cutrelay.Relay, before: u32) void {
         if (nowMs() > until) fail("the request never came to the relay");
         _ = c.usleep(500);
     }
+}
+
+/// A request that ends the connection each time is not asked for ever: it may be what kills the daemon.
+fn poison(r: *Rig, relay: cutrelay.Relay) void {
+    writeFile(r.src, "odd", "odd\n");
+    const before = relay.cuts();
+    relay.armTimes(.lose_request, "chmod", false, 100);
+    if (c.chmod(at(r.mnt, "odd").ptr, 0o600) != -1 or errno() != c.EIO) fail("a request that is never answered");
+    if (relay.cuts() != before + 3) fail("a request was not asked three times");
+    relay.arm(.none, "", false);
+    var st: c.struct_stat = undefined;
+    if (c.stat(at(r.mnt, "odd").ptr, &st) != 0 or st.st_mode & 0o777 != 0o644) fail("the mount after a request that is never answered");
 }
 
 /// While the connection is away somebody else changes the files.
@@ -714,7 +730,11 @@ fn heldWrite(path: [:0]const u8, text: []const u8, off: c.off_t, open: *std.atom
     if (fd < 0) return @intCast(errno());
     open.store(true, .release);
     while (!go.load(.acquire)) _ = c.usleep(1_000);
-    if (c.pwrite(fd, text.ptr, text.len, off) != @as(isize, @intCast(text.len))) return @intCast(errno());
+    if (c.pwrite(fd, text.ptr, text.len, off) != @as(isize, @intCast(text.len))) {
+        const err = errno();
+        _ = c.close(fd);
+        return @intCast(err);
+    }
     return if (c.close(fd) == 0) 0 else @intCast(errno());
 }
 
@@ -756,23 +776,6 @@ fn noneInherited(r: *Rig) void {
     }
 }
 
-/// The helper holds `count` connections: one it set aside, and the next.
-fn awaitSockets(pid: c.pid_t, count: usize) void {
-    const until = nowMs() + WAIT_MS;
-    while (nowMs() < until) {
-        var found: usize = 0;
-        for (3..64) |fd| {
-            var name_buf: [8]u8 = undefined;
-            var link_buf: [64]u8 = undefined;
-            const link = descriptor(&link_buf, pid, std.fmt.bufPrint(&name_buf, "{d}", .{fd}) catch unreachable);
-            if (std.mem.startsWith(u8, link, "socket:")) found += 1;
-        }
-        if (found >= count) return;
-        _ = c.usleep(10_000);
-    }
-    fail("the helper never set its silent connection aside");
-}
-
 /// The daemon stops for a while without going away: a full disk that spins up, a network that is gone.
 fn silent(r: *Rig) void {
     stage("silent: a write waits on its own connection");
@@ -791,24 +794,30 @@ fn silent(r: *Rig) void {
     expectFile(r, "slow", "0123456789ABC", "the write after a silence");
     r.awaitState("connected");
     r.unmount();
+}
 
+/// A write that the program was told had failed reaches the daemon after all, behind the back of the new connection.
+fn lateWrite(r: *Rig, relay: cutrelay.Relay) void {
     stage("silent: a write that comes late does not undo a newer one");
-    if (!r.mount(r.sock, .{ .question_ms = 300, .work_ms = 11_000 })) fail("mount for the late write");
+    writeFile(r.src, "slow", "0123456789");
     const fd = c.open(at(r.mnt, "slow").ptr, c.O_WRONLY | c.O_CLOEXEC);
     if (fd < 0) fail("open slow");
-    _ = c.kill(r.broker, c.SIGSTOP);
+    relay.arm(.hold, "write", false);
     if (c.pwrite(fd, "late", 4, 0) != -1 or errno() != c.ETIMEDOUT) fail("a silent write did not time out");
     _ = c.close(fd);
-    awaitSockets(r.helper, 2);
-    _ = c.kill(r.broker, c.SIGCONT);
+    r.awaitState("connected");
+    // The old connection may still deliver, so the file takes no change yet, and other files do.
+    const slow = at(r.mnt, "slow");
+    if (oneWrite(slow, c.O_WRONLY, "new!", 0) != c.EIO) fail("a file took a write that an older one could undo");
+    if (oneWrite(at(r.mnt, "quick"), c.O_WRONLY | c.O_CREAT, "quick", 0) != 0) fail("a silent write holds up other files");
+    expectFile(r, "slow", "0123456789", "the file while a write is under way");
+    relay.release();
     const until = nowMs() + WAIT_MS;
-    // Refused as long as the old one is under way.
-    while (oneWrite(at(r.mnt, "slow"), c.O_WRONLY, "new!", 0) != 0) {
+    while (oneWrite(slow, c.O_WRONLY, "new!", 0) != 0) {
         if (nowMs() > until) fail("the file never takes a write again");
         _ = c.usleep(10_000);
     }
-    expectFile(r, "slow", "new!456789ABC", "the newer write");
-    r.unmount();
+    expectFile(r, "slow", "new!456789", "the newer write");
 }
 
 fn basics(allocator: std.mem.Allocator, src: []const u8, mnt: []const u8) void {
@@ -1041,8 +1050,12 @@ pub fn main() u8 {
     const relay = cutrelay.Relay.start(front, r.sock) catch fail("start the relay");
     if (!r.mount(front, .{})) fail("mount over the relay");
     lostAnswers(&r, relay);
+    poison(&r, relay);
     stage("files changed meanwhile");
     meanwhile(&r, relay);
+    r.unmount();
+    if (!r.mount(front, .{ .question_ms = 300, .work_ms = 11_000 })) fail("mount over the relay again");
+    lateWrite(&r, relay);
     r.unmount();
     relay.stop();
 
