@@ -513,6 +513,7 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
         if (!r.lazy) {
             syncParentDir(r.path, "rename source");
             syncParentDir(r.to, "rename destination");
+            if (!platform.syncRenamedOnFat(to)) log.info("fs rename: fsync of '{s}' refused; the change stands but is not yet durable", .{r.to});
         }
         cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
     } else if (std.mem.eql(u8, r.op, "delete")) {

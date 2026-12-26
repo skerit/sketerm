@@ -2200,6 +2200,8 @@ const CrossCopy = struct {
     }
 
     fn installRenameOnce(self: *CrossCopy, stage: []const u8, dst_root: []const u8) InstallRename {
+        self.dst.lazy = self.waits(dst_root); // `run` has it synced
+        defer self.dst.lazy = false;
         self.dst.renameNoReplace(stage, dst_root) catch |err| {
             if (isTransportError(err)) return .transport;
             if (std.mem.indexOf(u8, self.dst.lastErr(), "EXIST") != null)
@@ -3018,6 +3020,8 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             }
         }
     }
+    const target_home = std.fs.path.dirname(spec.dst) orelse "/";
+    if (staged_root and many and cc.settle_at.len == 0) cc.settleLater(target_home);
     if (staged_root and !already_installed) {
         if (resume_phase < fsjournal.phaseRank("destination_staged")) {
             stage_fingerprint_buf = CrossCopy.fingerprint(root, &manifest);
@@ -3044,6 +3048,11 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             else
                 cc.emitFailure();
         delayForTest("SKETERM_FSJOB_POST_INSTALL_DELAY_MS");
+    }
+    if (staged_root) {
+        // Until its name is on the disk too, a power cut leaves the copy under a hidden one.
+        if (!cc.settle()) return cc.emitFailure();
+        if (already_installed and cc.settle_at.len == 0) for ([_][]const u8{ spec.dst, target_home }) |path| cc.dst.fsync(path) catch {};
     }
     if (!spec.delete_src) {
         emitCopyDone(&cc.progress);

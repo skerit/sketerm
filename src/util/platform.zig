@@ -522,13 +522,31 @@ pub fn lremovexattr(path: [*:0]const u8, name: [*:0]const u8) void {
 /// ino) are two files there, and one `syncfs` puts down everything written.
 /// False when in doubt, as for a network mount, FUSE or an overlay.
 pub fn onOwnDisk(fd: c_int) bool {
-    if (!is_linux) return false;
+    return diskOf(fd).kind != .other;
+}
+
+const Disk = struct {
+    kind: enum {
+        other,
+        journaled,
+        /// FAT, exFAT and ntfs3: a power cut can undo one half of a rename, and lose the file.
+        bare,
+    } = .other,
+    fat: bool = false,
+};
+
+pub fn diskOf(fd: c_int) Disk {
+    if (!is_linux) return .{};
     var st: [32]u64 = @splat(0); // struct statfs, which begins with the type
     const rc = std.os.linux.syscall2(.fstatfs, @as(usize, @bitCast(@as(isize, fd))), @intFromPtr(&st));
-    if (rc != 0) return false;
-    return switch (st[0]) {
-        0xEF53, 0x9123683E, 0x58465342, 0xF2F52010, 0x01021994, 0xCA451A4E, 0x2FC12FC1, 0x7366746E, 0x2011BAB0, 0x4D44 => true, // ext, btrfs, xfs, f2fs, tmpfs, bcachefs, zfs, ntfs3, exfat, fat
-        else => false,
+    if (rc != 0) return .{};
+    return .{
+        .kind = switch (st[0]) {
+            0xEF53, 0x9123683E, 0x58465342, 0xF2F52010, 0x01021994, 0xCA451A4E, 0x2FC12FC1 => .journaled, // ext, btrfs, xfs, f2fs, tmpfs, bcachefs, zfs
+            0x7366746E, 0x2011BAB0, 0x4D44 => .bare, // ntfs3, exfat, fat
+            else => .other,
+        },
+        .fat = st[0] == 0x4D44,
     };
 }
 
@@ -560,7 +578,26 @@ pub fn syncDisk(fd: c_int) bool {
     if (!is_linux) return false;
     const err = std.os.linux.errno(std.os.linux.syncfs(fd));
     if (err != .SUCCESS) std.c._errno().* = @intFromEnum(err);
-    return err == .SUCCESS;
+    // FAT, exFAT and ntfs3 tell the disk to empty its cache only for an `fsync`.
+    return err == .SUCCESS and c.fsync(fd) == 0;
+}
+
+/// FAT keeps the length of a file and where it begins beside its name, but
+/// writes them with the file: after a rename the name alone leads nowhere.
+/// The folder tells whether it is one: a look at the file would make a network
+/// mount forget what it remembers of it, which a move compares.
+pub fn syncRenamedOnFat(path: [*:0]const u8) bool {
+    if (!is_linux) return true;
+    var buf: [4096]u8 = undefined;
+    const parent = std.fmt.bufPrintSentinel(&buf, "{s}", .{std.fs.path.dirname(std.mem.span(path)) orelse "."}, 0) catch return true;
+    const dir = c.open(parent, c.O_RDONLY | c.O_CLOEXEC | c.O_DIRECTORY);
+    if (dir < 0) return true;
+    defer _ = c.close(dir);
+    if (!diskOf(dir).fat) return true;
+    const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NOFOLLOW | c.O_NONBLOCK);
+    if (fd < 0) return true;
+    defer _ = c.close(fd);
+    return c.fsync(fd) == 0;
 }
 
 /// Let the next read of `fd` come from the disk. After a write that failed the
@@ -581,10 +618,14 @@ pub fn cloneFile(to: c_int, from: c_int) bool {
 }
 
 pub fn pathOnOwnDisk(path: [*:0]const u8) bool {
+    return diskAt(path).kind != .other;
+}
+
+pub fn diskAt(path: [*:0]const u8) Disk {
     const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC | c.O_NONBLOCK | c.O_NOFOLLOW);
-    if (fd < 0) return false;
+    if (fd < 0) return .{};
     defer _ = c.close(fd);
-    return onOwnDisk(fd);
+    return diskOf(fd);
 }
 
 /// The next stretch of `fd` from `from` on that is not a hole, null when only a

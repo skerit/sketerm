@@ -146,7 +146,7 @@ test "a folder that holds another disk is not deleted, replaced or moved elsewhe
 /// did, without the notes they make for themselves.
 const traced =
     \\command -v strace >/dev/null && strace -qq -y -o log true 2>/dev/null || { echo skip; exit; }
-    \\printf '#!/bin/sh\nexec strace -f -qq -y -A -e trace=/rename,/unlink,rmdir,fsync,syncfs,ioctl,fadvise64 -o "%s/log" "%s" "$@"\n' "$PWD" "$mux" > traced
+    \\printf '#!/bin/sh\nexec strace -f -qq -y -A -e trace=/rename,/unlink,rmdir,fsync,syncfs,ioctl,fadvise64,fstatfs ${poke:+-e inject=fstatfs:poke_exit=@arg2=$poke} -o "%s/log" "%s" "$@"\n' "$PWD" "$mux" > traced
     \\chmod +x traced; mux=$PWD/traced; export SKETERM_MUX_BIN=$mux
     \\logged() { : > log; job "$@"; }
     \\order() { echo $(grep -vE '/run[/>]|/jobs[/>]' log | sed -nE 's/.*RENAME_EXCHANGE.*/swap/p;t;s/^[0-9]* *(fsync|syncfs|rename|unlink|rmdir)[a-z0-9]*\(.*/\1/p' | uniq); }
@@ -168,21 +168,21 @@ test "a copy of many files is on the disk before it counts, and each of a few is
         \\
     ,
         \\done
-        \\rename syncfs
+        \\rename syncfs fsync
         \\done
-        \\rename fsync rename syncfs
+        \\rename fsync rename syncfs fsync
         \\new7
         \\done
-        \\rename syncfs swap
+        \\rename syncfs fsync swap
         \\done
         \\fsync
         \\rename
         \\done
         \\fsync rename fsync
         \\done
-        \\fsync rename fsync rename syncfs
+        \\fsync rename fsync rename syncfs fsync
         \\done
-        \\fsync syncfs
+        \\fsync syncfs fsync
         \\25
         \\done
         \\1
@@ -201,11 +201,31 @@ test "a cut of many files deletes nothing before the copy is on the disk" {
     ,
         \\done
         \\done
-        \\rename syncfs rename fsync rename fsync unlink rmdir syncfs
+        \\rename syncfs fsync rename syncfs fsync rename fsync unlink rmdir syncfs fsync
         \\done
-        \\rename fsync rename fsync rename fsync syncfs rename fsync rmdir fsync rmdir unlink rmdir unlink rmdir syncfs
+        \\rename fsync rename fsync rename fsync syncfs fsync rename fsync rmdir fsync rmdir unlink rmdir unlink rmdir syncfs fsync
         \\s/p7
         \\f
+        \\
+    );
+}
+
+test "on FAT a new name is synced with the file" {
+    try expect(traced ++
+        \\export poke=444d000000000000; (mux=$2; job cross_copy traced twin)
+        \\move='"delete_src":true,"resume":true'; mkdir d; echo a > one; echo b > two
+        \\logged cross_copy one d/one "$move,\"no_replace\":true"; grep -c 'fsync([0-9]*<.*/d/one>)' log
+        \\logged copy two d/two; grep -c 'fsync([0-9]*<.*/d/two>)' log
+        \\cat d/one d/two
+        \\
+    ,
+        \\done
+        \\done
+        \\1
+        \\done
+        \\1
+        \\a
+        \\b
         \\
     );
 }

@@ -147,7 +147,7 @@ fn installStage(path: [:0]const u8, dst: []const u8, no_replace: bool, durable: 
         }
     } else if (c.rename(path, dp) != 0) return .{ .errno = "rename" };
     if (marked) |owned| stages.unmark(dp, path, .{ .dev = @intCast(owned.st_dev), .ino = @intCast(owned.st_ino) });
-    if (durable and !fsyncParent(dst)) return .{ .errno = "fsync destination parent" };
+    if (durable and !(fsyncParent(dst) and platform.syncRenamedOnFat(dp))) return .{ .errno = "fsync destination parent" };
     return .ok;
 }
 
