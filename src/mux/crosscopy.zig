@@ -176,14 +176,19 @@ const CrossCopy = struct {
     /// empty where each entry is synced by itself (`Settle`).
     settle_at: []const u8 = "",
     settle_dev: u64 = 0,
-    /// That disk, if it is one of this computer.
+    /// That disk, if it is one of this computer. Any other its daemon keeps open for us, by side: a sync
+    /// tells of a write that failed only to who had the disk open when it did.
     disk: ?settling.Settle = null,
+    held: [2]Held = .{ .{}, .{} },
+    /// That was lost with a connection after something was written, so nobody can say whether it is on the disk.
+    unheard: bool = false,
     /// How much of the copy was on the disk at the last sync, and when that was.
     settled: u64 = 0,
     settled_ms: i64 = 0,
     /// Folders at the destination that are on another disk than `settle_at`.
     far: std.ArrayListUnmanaged([]const u8) = .empty,
 
+    const Held = struct { at: []const u8 = "", id: u32 = 0 };
     const Folder = struct { id: [2]u64 = .{ 0, 0 }, atime_ms: i64 = 0, mtime_ms: i64 = 0 };
 
     const HashSeen = struct {
@@ -407,6 +412,13 @@ const CrossCopy = struct {
             fs.deinit();
             fs.* = fresh;
             fs.lazy = lazy;
+            const held = &self.held[@intFromEnum(side)];
+            if (held.id != 0) {
+                self.unheard = self.unheard or side == .dst;
+                const again = fs.holdDisk(held.at) catch continue;
+                held.id = if (again) |disk| disk.id else 0;
+                if (side == .dst) self.settle_dev = if (again) |disk| disk.dev else 0;
+            }
             self.notice("reconnected to {s}; resuming at {d} MB", .{
                 self.hostLabel(side), self.progress.done >> 20,
             });
@@ -481,18 +493,26 @@ const CrossCopy = struct {
 
     /// Let everything below the folder `at` wait for one sync, where its disk can do that.
     fn settleLater(self: *CrossCopy, at: []const u8) void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const e = self.statProbe(.dst, arena.allocator(), at) orelse return;
-        if (!std.mem.eql(u8, e.kind, "dir") or !(self.dst.canSettle(at) catch false)) return;
         if (self.dst_host.len == 0) {
             var z: [4096]u8 = undefined;
             self.disk = settling.Settle.begin(pathz.pathZ(&z, at) catch return) orelse return;
-        }
+            self.settle_dev = @intCast(self.disk.?.dev);
+        } else self.settle_dev = self.hold(.dst, at) orelse return;
         self.settle_at = at;
-        self.settle_dev = e.dev;
         self.settled = self.progress.done;
         self.settled_ms = nowMs();
+    }
+
+    /// Have the daemon of that side open the disk of the folder `at`. Returns the number of the disk.
+    fn hold(self: *CrossCopy, side: Side, at: []const u8) ?u64 {
+        while (true) {
+            const disk = (self.fsOf(side).holdDisk(at) catch |err| {
+                if (!isTransportError(err) or !self.reconnect(side)) return null;
+                continue;
+            }) orelse return null;
+            self.held[@intFromEnum(side)] = .{ .at = at, .id = disk.id };
+            return disk.dev;
+        }
     }
 
     /// Everything that was copied is on the disk of the destination.
@@ -503,7 +523,14 @@ const CrossCopy = struct {
                 self.fail("sync {s} on local: {s}", .{ tailOf(self.settle_at), fsserve.errnoName(@as(c_int, -1)) });
                 return false;
             }
-        } else if (!self.syncAt(.dst, self.settle_at)) return false;
+        } else {
+            const synced = !self.unheard and self.syncHeld(.dst);
+            if (self.unheard) {
+                self.retryable_transport = true;
+                self.fail("the connection to {s} was lost before the copy was on its disk", .{self.hostLabel(.dst)});
+            }
+            if (!synced or self.unheard) return false;
+        }
         self.settled = self.progress.done;
         self.settled_ms = nowMs();
         return true;
@@ -516,10 +543,12 @@ const CrossCopy = struct {
         return self.settle();
     }
 
-    fn syncAt(self: *CrossCopy, side: Side, path: []const u8) bool {
+    /// Sync the disk that `hold` opened.
+    fn syncHeld(self: *CrossCopy, side: Side) bool {
+        const path = self.held[@intFromEnum(side)].at;
         again: while (true) {
             const fs = self.fsOf(side);
-            const job = fs.startSettle(path) catch |err| {
+            const job = fs.startSettle(path, self.held[@intFromEnum(side)].id) catch |err| {
                 if (!self.recoverOrFail(side, "sync", path, err)) return false;
                 continue;
             };
@@ -714,6 +743,10 @@ const CrossCopy = struct {
             if (std.mem.eql(u8, e.kind, "file") and e.size == size)
                 self.hashRemember(.dst, e, &dh);
             if (sent) |from| self.checkRights(src_path, from.mode, e.mode);
+            if (waiting and e.dev != self.settle_dev) {
+                self.fail("another disk was mounted at {s} during the copy", .{tailOf(std.fs.path.dirname(dst_path) orelse "/")});
+                return false;
+            }
         }
         if (!self.progress.entryDone()) {
             self.fail("file-count overflow while copying {s}", .{tailOf(dst_path)});
@@ -2929,6 +2962,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
             if (!cc.copyLink(target, copy_dst, spec.no_replace and !staged_root)) break :blk false;
             break :blk cc.progress.entryDone();
         } else cc.copyManifest(&manifest, active_src, copy_dst, root, spec.@"resume", spec.no_replace and !staged_root, staged_root);
+        if (copied) delayForTest("SKETERM_FSJOB_PRE_SYNC_DELAY_MS");
         if (!copied or !cc.settle()) return cc.emitFailure();
         if (std.mem.eql(u8, root.kind, "dir")) {
             if (!cc.validateManifest(&manifest, active_src, root)) return cc.emitFailure();
@@ -3073,12 +3107,12 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
     delayDeletingForTest();
     if (std.mem.eql(u8, root.kind, "dir")) {
         const home = std.fs.path.dirname(spec.src) orelse "/";
-        src.lazy = many and src.canSettle(home) catch false;
+        src.lazy = many and cc.hold(.src, home) != null;
         if (!cc.deleteManifest(&manifest, active_src, spec.dst, root)) {
             return cc.emitFailure();
         }
         // Else a power cut could bring the source back under its hidden name.
-        if (src.lazy) _ = cc.syncAt(.src, home);
+        if (src.lazy) _ = cc.syncHeld(.src);
     } else if (!cc.deleteCopiedFile(&manifest.items.items[0], active_src, spec.dst)) {
         return cc.emitFailure();
     }

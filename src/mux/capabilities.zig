@@ -258,7 +258,9 @@ pub const Flag = enum {
     replace_keeps_old,
     /// `rename`, `mkdir` and `delete` with `lazy` leave out the sync of the
     /// folder, for a client that asks for the job `settle` afterwards: one sync
-    /// of the whole disk, which `statfs` promises with `settles`. `hash` with
+    /// of the whole disk, which `hold_disk` opened for this connection before
+    /// the first of them. A new connection has to begin anew: what was written
+    /// before may have failed without anybody hearing of it. `hash` with
     /// `lazy` is not in the job list afterwards, and with `verify` it reads from
     /// the disk what may be in memory only. Absent = every change is synced
     /// by itself, and a file by `fsync`.

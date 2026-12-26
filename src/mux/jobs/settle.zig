@@ -51,19 +51,14 @@ pub const Settle = struct {
     }
 };
 
-/// Whether the job `settle` can be trusted with what is below the folder `path`.
-pub fn works(path: [*:0]const u8) bool {
-    var disk = Settle.begin(path) orelse return false;
-    disk.end();
-    return true;
-}
+/// How many disks one client may have open at a daemon.
+pub const MAX_HELD = 8;
 
-/// Also tells of a write that failed before, unless somebody else asked since.
+/// The daemon hands down the disk that it opened for the client before the first write: one opened here would
+/// know nothing of a write that failed since, if somebody else synced the disk in between.
 pub fn run(job: *const Job) u8 {
-    var z: [4096]u8 = undefined;
-    var disk = Settle.begin(pathz.pathZ(&z, job.spec.src) catch return job.emitError("path too long")) orelse
-        return job.emitError("this disk cannot be synced as a whole");
-    defer disk.end();
+    if (job.spec.disk_fd < 0) return job.emitError("nobody kept the disk open");
+    var disk = Settle{ .fd = job.spec.disk_fd, .dev = 0, .last_ms = 0 };
     if (!disk.flush(0)) return job.emitErrno("sync");
     job.emit(.{ .ev = "done" });
     return 0;

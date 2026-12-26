@@ -218,6 +218,8 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
     }
     if (self.next_fs_job_id == std.math.maxInt(u64))
         return fsReplyErr(cl, r.req, "filesystem job identity namespace is exhausted");
+    if (op == .settle and (r.disk == 0 or r.disk > cl.disks.items.len))
+        return fsReplyErr(cl, r.req, "this disk is not held open");
     const job = spawnFsJob(self, cl, op, self.next_fs_job_id, .{
         .src = r.path,
         .dst = r.to,
@@ -243,6 +245,7 @@ pub fn fsStartJob(self: *Daemon, cl: *Client, r: FsOpReq) void {
         .owns_dst = op == .panelize and r.delete_destination,
         .owns_src = op == .preview_transport and r.delete_source,
         .unrecorded = op == .hash and r.lazy,
+        .disk_fd = if (op == .settle) cl.disks.items[r.disk - 1].fd else -1,
         .delete_src = op == .cross_copy and r.delete_src,
         .dial_tries = r.dial_tries,
         .verify = r.verify,
@@ -376,6 +379,8 @@ pub const FsJobArgs = struct {
     owns_src: bool = false,
     /// Its client waits for the end and asks no more.
     unrecorded: bool = false,
+    /// settle: the job inherits it.
+    disk_fd: c_int = -1,
     /// cross_copy move semantics: journaled, so a daemon-restart
     /// respawn still deletes the source instead of degrading to a copy.
     delete_src: bool = false,
@@ -430,6 +435,7 @@ pub fn spawnFsJob(self: *Daemon, owner: ?*Client, op: FsJob.Op, id: u64, args: F
         .@"resume" = resumable,
         .job_id = id,
         .journal_dir = if (ephemeral) "" else self.fs_job_dir,
+        .disk_fd = args.disk_fd,
         .within_ms = within_ms,
         .start_ms = args.start_ms,
         .max_matches = max_matches,
@@ -508,6 +514,7 @@ pub fn spawnFsJob(self: *Daemon, owner: ?*Client, op: FsJob.Op, id: u64, args: F
         _ = c.dup2(spec_pipe[0], 0);
         _ = c.dup2(out_pipe[1], 1);
         for ([_]c_int{ spec_pipe[0], spec_pipe[1], out_pipe[0], out_pipe[1] }) |fd| _ = c.close(fd);
+        if (args.disk_fd >= 0) _ = c.fcntl(args.disk_fd, c.F_SETFD, @as(c_int, 0));
         const argv = [_:null]?[*:0]const u8{ selfexec.BINARY, selfexec.Mode.job.flag().?.ptr, null };
         _ = c.execv(exe, @ptrCast(@constCast(&argv)));
         c._exit(127);

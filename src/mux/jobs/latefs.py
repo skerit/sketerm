@@ -1,0 +1,162 @@
+# A disk in memory at argv[1] that takes writes from the kernel's page cache, late, as a real one does, for
+# `oddfs_test.zig`. While the file argv[2] exists it refuses them, and appends the names to argv[2].refused.
+# Speaks the protocol of <linux/fuse.h> itself, since no library for it can be counted on.
+import ctypes, errno, os, stat, struct, sys
+
+point, bad = sys.argv[1:3]
+dev = os.open("/dev/fuse", os.O_RDWR)
+libc = ctypes.CDLL(None, use_errno=True)
+options = "fd=%d,rootmode=40000,user_id=%d,group_id=%d" % (dev, os.getuid(), os.getgid())
+if libc.mount(b"late", point.encode(), b"fuse", 0, options.encode()) != 0:
+    sys.exit("mount: " + os.strerror(ctypes.get_errno()))
+if os.fork() != 0:
+    os._exit(0)
+
+
+class Node:
+    def __init__(self, mode, target=b""):
+        self.mode, self.data, self.below, self.links = mode, bytearray(target), {}, 1
+        self.times = [0, 0, 0, 0]  # atime, its ns, mtime, its ns
+        nodes.append(self)
+        self.ino = len(nodes) - 1
+
+
+nodes = [None]
+Node(stat.S_IFDIR | 0o700)
+
+
+def attr(n):
+    a, an, m, mn = n.times
+    return struct.pack("<QQQQQQIIIIIIIIII", n.ino, len(n.data), len(n.data) // 512, a, m, m, an, mn, mn, n.mode, n.links, 0, 0, 0, 4096, 0)
+
+
+def entry(n):
+    return struct.pack("<QQQQII", n.ino, 0, 3600, 3600, 0, 0) + attr(n)
+
+
+def child(n, name):
+    if name not in n.below:
+        raise OSError(errno.ENOENT, "")
+    return n.below[name]
+
+
+def make(parent, name, mode, target=b""):
+    if name in parent.below:
+        raise OSError(errno.EEXIST, "")
+    parent.below[name] = Node(mode, target)
+    return parent.below[name]
+
+
+def move(source, folder, body, flags):
+    old, new = body.split(b"\0")[:2]
+    n = child(source, old)
+    if flags & 1 and new in folder.below:
+        raise OSError(errno.EEXIST, "")
+    if flags & 2:
+        source.below[old], folder.below[new] = child(folder, new), n
+        return b""
+    folder.below[new] = n
+    del source.below[old]
+    return b""
+
+
+def remove(n, name, folder):
+    gone = child(n, name)
+    if folder and gone.below:
+        raise OSError(errno.ENOTEMPTY, "")
+    gone.links -= 1
+    del n.below[name]
+    return b""
+
+
+def setattr(n, b):
+    valid, _, _, size, _, a, m, _, an, mn, _, mode = struct.unpack_from("<IIQQQQQQIIII", b)
+    if valid & 1:
+        n.mode = stat.S_IFMT(n.mode) | (mode & 0o7777)
+    if valid & 8:
+        n.data = n.data[:size].ljust(size, b"\0")
+    if valid & 16:
+        n.times[0:2] = a, an
+    if valid & 32:
+        n.times[2:4] = m, mn
+    return struct.pack("<QII", 3600, 0, 0) + attr(n)
+
+
+def write(n, b):
+    _, at, size = struct.unpack_from("<QQI", b)
+    if os.path.exists(bad):
+        with open(bad + ".refused", "a") as f:
+            f.write("%d\n" % n.ino)
+        raise OSError(errno.EIO, "")
+    if len(n.data) < at:
+        n.data.extend(bytes(at - len(n.data)))
+    n.data[at : at + size] = b[40 : 40 + size]
+    return struct.pack("<II", size, 0)
+
+
+def read(n, b):
+    _, at, size = struct.unpack_from("<QQI", b)
+    return bytes(n.data[at : at + size])
+
+
+def listing(n, b):
+    _, at, size = struct.unpack_from("<QQI", b)
+    out = b""
+    for i, (name, c) in enumerate(list(n.below.items())[at:], at + 1):
+        one = struct.pack("<QQII", c.ino, i, len(name), stat.S_IFMT(c.mode) >> 12) + name
+        one = one.ljust((len(one) + 7) & ~7, b"\0")
+        if len(out) + len(one) > size:
+            break
+        out += one
+    return out
+
+
+def create(n, b):
+    mode = struct.unpack_from("<II", b)[1]
+    return entry(make(n, b[16:-1], stat.S_IFREG | (mode & 0o7777))) + opened
+
+
+# Nobody else asks about it, so what the kernel remembers is always right; also what it could not write.
+opened = struct.pack("<QII", 0, 2, 0)
+answers = {
+    1: lambda n, b: entry(child(n, b[:-1])),
+    3: lambda n, b: struct.pack("<QII", 3600, 0, 0) + attr(n),
+    4: setattr,
+    5: lambda n, b: bytes(n.data),
+    6: lambda n, b: entry(make(n, b.split(b"\0")[0], stat.S_IFLNK | 0o777, b.split(b"\0")[1])),
+    8: lambda n, b: entry(make(n, b[16:-1], struct.unpack_from("<I", b)[0])),
+    9: lambda n, b: entry(make(n, b[8:-1], stat.S_IFDIR | (struct.unpack_from("<I", b)[0] & 0o7777))),
+    10: lambda n, b: remove(n, b[:-1], False),
+    11: lambda n, b: remove(n, b[:-1], True),
+    12: lambda n, b: move(n, nodes[struct.unpack_from("<Q", b)[0]], b[8:], 0),
+    14: lambda n, b: opened,
+    15: read,
+    16: write,
+    17: lambda n, b: struct.pack("<QQQQQIIII", 1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 4096, 255, 4096, 0) + bytes(24),
+    18: lambda n, b: b"",
+    20: lambda n, b: b"",
+    25: lambda n, b: b"",
+    26: lambda n, b: struct.pack("<IIIIHHIIHHIIHH", 7, 31, 1 << 17, 1 << 16 | 1 << 5 | 1, 16, 12, 1 << 17, 1, 0, 0, 0, 0, 0, 0) + bytes(20),
+    27: lambda n, b: bytes(16),
+    28: listing,
+    29: lambda n, b: b"",
+    30: lambda n, b: b"",
+    45: lambda n, b: move(n, nodes[struct.unpack_from("<QI", b)[0]], b[16:], struct.unpack_from("<QI", b)[1]),
+}
+while True:
+    try:
+        request = os.read(dev, 1 << 18)
+    except OSError as e:
+        if e.errno == errno.ENODEV:
+            break
+        continue
+    size, op, unique, ino = struct.unpack_from("<IIQQ", request)
+    if op in (2, 36, 42):  # forget, interrupt
+        continue
+    try:
+        if op not in answers:
+            raise OSError(errno.ENOSYS, "")
+        body, code = answers[op](nodes[ino] if ino else None, request[40:size]), 0
+    except OSError as e:
+        body, code = b"", -e.errno
+    os.write(dev, struct.pack("<IiQ", 16 + len(body), code, unique) + body)

@@ -137,6 +137,8 @@ pub const FsOpReq = struct {
     /// rename, mkdir, delete: the client asks for a sync of the disk later; hash:
     /// it waits for the answer, so no record is kept (`fs_settle`).
     lazy: bool = false,
+    /// settle: which of the disks that `hold_disk` opened for this client.
+    disk: u32 = 0,
     uid: ?u32 = null,
     gid: ?u32 = null,
     size: u64 = 0,
@@ -722,8 +724,18 @@ pub fn handleFsOp(self: *Daemon, cl: *Client, payload: []const u8) void {
             .files = st.files,
             .ffree = st.ffree,
             .namemax = st.namemax,
-            .settles = settle.works(p),
         });
+    } else if (std.mem.eql(u8, r.op, "hold_disk")) {
+        // Stays open until the client goes, and with it what the kernel remembers for this client alone.
+        var z: [4096]u8 = undefined;
+        const p = pathZ(&z, r.path) catch return fsReplyErr(cl, r.req, "path too long");
+        if (cl.disks.items.len == settle.MAX_HELD) return fsReplyErr(cl, r.req, "too many disks held open");
+        var disk = settle.Settle.begin(p) orelse return cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true });
+        cl.disks.append(cl.allocator, disk) catch {
+            disk.end();
+            return fsReplyErr(cl, r.req, "out of memory");
+        };
+        cl.queueJson(.fs_reply, .{ .req = r.req, .ok = true, .disk = cl.disks.items.len, .dev = @as(u64, @intCast(disk.dev)) });
     } else {
         fsReplyErr(cl, r.req, "unknown fs op");
     }

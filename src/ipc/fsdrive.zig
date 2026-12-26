@@ -275,7 +275,8 @@ pub const Reply = struct {
     files: u64 = 0,
     ffree: u64 = 0,
     namemax: u64 = 255,
-    settles: bool = false,
+    /// hold_disk: the name to ask a sync by, 0 when that disk cannot be synced as a whole; `dev` is its number.
+    disk: u32 = 0,
     home: []const u8 = "",
     cache: []const u8 = "",
     /// The HOST's freedesktop template directory (XDG_TEMPLATES_DIR),
@@ -846,6 +847,7 @@ pub const Fs = struct {
             create_mode: ?u32 = null,
             held: bool = false,
             lazy: bool = false,
+            disk: u32 = 0,
             verify: bool = false,
             uid: ?u32 = null,
             gid: ?u32 = null,
@@ -1188,14 +1190,20 @@ pub const Fs = struct {
         };
     }
 
-    /// Whether changes below the folder `path` may wait for one `startSettle` (`lazy`).
-    pub fn canSettle(self: *Fs, path: []const u8) Error!bool {
-        if (!self.conn.caps.fs_settle) return false;
+    /// A disk that the daemon has open for this connection, and for no other.
+    pub const Held = struct { id: u32, dev: u64 };
+
+    /// Let changes below the folder `path` wait for one `startSettle` (`lazy`). Asked before the first of them,
+    /// since Linux tells only those who had the disk open already that a write failed. Null when it must not be.
+    pub fn holdDisk(self: *Fs, path: []const u8) Error!?Held {
+        if (!self.conn.caps.fs_settle) return null;
         const req = self.nextReq();
-        try self.sendOp("statfs", req, .{ .path = path });
+        try self.sendOp("hold_disk", req, .{ .path = path });
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
-        return (try self.awaitReply(scratch.allocator(), req, OP_TIMEOUT_MS)).settles;
+        const got = self.awaitReply(scratch.allocator(), req, OP_TIMEOUT_MS) catch |err|
+            return if (err == Error.FsOpFailed) null else err;
+        return if (got.disk == 0) null else .{ .id = got.disk, .dev = got.dev };
     }
 
     fn simpleOp(self: *Fs, op: []const u8, args: anytype) Error!void {
@@ -1639,10 +1647,10 @@ pub const Fs = struct {
         return self.startJob("hash", .{ .path = path, .lazy = true, .verify = from_disk });
     }
 
-    /// Put everything that was written to the disk of the folder `path` on it.
-    pub fn startSettle(self: *Fs, path: []const u8) Error!u64 {
-        if (!self.conn.caps.fs_settle) return Error.BadRequest;
-        return self.startJob("settle", .{ .path = path });
+    /// Put everything on the disk that was written to it. `disk` is from `holdDisk` for the folder `path`, on
+    /// this very connection: any other answer would be about writes since then only.
+    pub fn startSettle(self: *Fs, path: []const u8, disk: u32) Error!u64 {
+        return self.startJob("settle", .{ .path = path, .disk = disk });
     }
 
     /// `git status` overlay for `root`; one "match" event per record

@@ -137,6 +137,8 @@ pub const Spec = struct {
     inherit_job: u64 = 0,
     job_id: u64 = 0,
     journal_dir: []const u8 = "",
+    /// settle: the disk, inherited open from the daemon.
+    disk_fd: c_int = -1,
     /// find: only entries modified within this window (0 = all).
     within_ms: u64 = 0,
     /// preview_stream: encode from this offset.

@@ -32,6 +32,7 @@ const prelude =
     \\  (export "$at=$PWD/hold"; job "$@") > said &
     \\  n=0; until [ -s hold ] || [ $n = 300 ]; do n=$((n+1)); sleep .01; done
     \\}
+    \\many() { mkdir -p $1; for i in $(seq 24); do echo $1$i > $1/$i; done; }
     \\
 ;
 
@@ -45,9 +46,9 @@ fn expect(script: []const u8, want: []const u8) !void {
     var buf: [512]u8 = undefined;
     var line: [16384]u8 = undefined;
     const file = try std.fmt.bufPrintSentinel(&buf, "{s}/script", .{td.path()}, 0);
-    const out = c.fopen(file.ptr, "wb") orelse return error.CreateFailed;
-    const wrote = c.fwrite(prelude, 1, prelude.len, out) + c.fwrite(script.ptr, 1, script.len, out);
-    if (c.fclose(out) != 0 or wrote != prelude.len + script.len) return error.WriteFailed;
+    try put(file, &.{ prelude, script });
+    var late_buf: [512]u8 = undefined;
+    try put(try std.fmt.bufPrintSentinel(&late_buf, "{s}/latefs.py", .{td.path()}, 0), &.{@embedFile("latefs.py")});
     // The script works in its own folder, and the build names the daemon from here.
     var real: [4096]u8 = undefined;
     const daemon = c.realpath(mux, &real) orelse return error.NoDaemon;
@@ -61,6 +62,13 @@ fn expect(script: []const u8, want: []const u8) !void {
     _ = c.pclose(pipe);
     if (std.mem.eql(u8, got[0..n], "skip\n")) return error.SkipZigTest;
     try t.expectEqualStrings(want, got[0..n]);
+}
+
+fn put(path: [:0]const u8, parts: []const []const u8) !void {
+    const out = c.fopen(path.ptr, "wb") orelse return error.CreateFailed;
+    var failed = false;
+    for (parts) |part| failed = c.fwrite(part.ptr, 1, part.len, out) != part.len or failed;
+    if (c.fclose(out) != 0 or failed) return error.WriteFailed;
 }
 
 test "a Replace stops when somebody writes into the old folder, and leaves the old one in the trash" {
@@ -142,7 +150,6 @@ const traced =
     \\chmod +x traced; mux=$PWD/traced; export SKETERM_MUX_BIN=$mux
     \\logged() { : > log; job "$@"; }
     \\order() { echo $(grep -vE '/run[/>]|/jobs[/>]' log | sed -nE 's/.*RENAME_EXCHANGE.*/swap/p;t;s/^[0-9]* *(fsync|syncfs|rename|unlink|rmdir)[a-z0-9]*\(.*/\1/p' | uniq); }
-    \\many() { mkdir -p $1; for i in $(seq 24); do echo $1$i > $1/$i; done; }
     \\
 ;
 
@@ -266,6 +273,49 @@ const mount_box =
     \\sshfs box:$PWD/box mnt -o ssh_command=$PWD/sftp 2>/dev/null || { echo skip; exit; }
     \\
 ;
+
+/// `late` is a disk that takes writes late (`latefs.py`), and refuses them while the file `bad` is there. The
+/// jobs, and the daemons here and on `box`, are told that it is an ext4 one.
+const late_disk =
+    \\inject=fstatfs:poke_exit=@arg2=53ef000000000000
+    \\command -v python3 >/dev/null && strace -qq -o log -e inject=$inject true 2>/dev/null || { echo skip; exit; }
+    \\printf '#!/bin/sh\nexec strace -f -qq -o /dev/null -e trace=fstatfs -e inject=%s "%s" "$@"\n' "$inject" "$mux" > poked
+    \\chmod +x poked; mux=$PWD/poked; mkdir late; python3 latefs.py late $PWD/bad 2>/dev/null || { echo skip; exit; }
+    \\(for at in run away; do
+    \\  XDG_RUNTIME_DIR=$PWD/$at XDG_STATE_HOME=$PWD/$at $mux --proxy </dev/null >/dev/null 2>&1 &
+    \\  until [ -S $at/sketerm/mux.sock ]; do sleep .01; done
+    \\done)
+    \\
+;
+
+test "a cut deletes nothing after a write that failed late, also when another program heard of it first" {
+    try expect(other_box ++ late_disk ++
+        \\cross='"delete_src":true,"resume":true'; k=0
+        \\for how in '"dst_host":"ssh:box"' '"dst_host":""'; do
+        \\  many s/p; : > bad; held SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy s/p late/$k "$cross,$how"
+        \\  sync -f late 2>/dev/null || echo heard; cat late/$k/7; rm bad; sync -f late && echo and nobody after that
+        \\  rm hold; wait; sed "s,$PWD/,," said; ls s/p | wc -l
+        \\  job cross_copy s/p late/$k "$cross,$how"; ls -A s; cat late/$k/* | wc -l; k=$((k+1))
+        \\done
+        \\
+    ,
+        \\heard
+        \\s/p7
+        \\and nobody after that
+        \\error: sync late on ssh:box: sync: IO
+        \\24
+        \\done
+        \\24
+        \\heard
+        \\s/p7
+        \\and nobody after that
+        \\error: sync late on local: IO
+        \\24
+        \\done
+        \\24
+        \\
+    );
+}
 
 test "Replace on a network mount, which cannot swap two names" {
     try expect(other_box ++ mount_box ++

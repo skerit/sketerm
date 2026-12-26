@@ -77,6 +77,7 @@ const wallMs = @import("../util/clock.zig").wallMs;
 const nowMs = @import("../util/clock.zig").nowMs;
 const crashlog = @import("../util/crashlog.zig");
 const Backoff = @import("../util/backoff.zig").Backoff;
+const settle = @import("jobs/settle.zig");
 
 /// The working directory of a session's child via `/proc/<pid>/cwd`. The
 /// daemon owns the PID, so this is authoritative even when the shell never
@@ -952,6 +953,8 @@ pub const Client = struct {
     /// The client asked to view only: it never takes the controller
     /// lease, not even when the session has none.
     read_only: bool = false,
+    /// Disks that the client writes to and will ask a sync of (`hold_disk`).
+    disks: std.ArrayListUnmanaged(settle.Settle) = .empty,
     /// A watcher (`AttachReq.view_only`): its input and resize are
     /// dropped until it acquires control. See `drivesTerminal`.
     view_only: bool = false,
@@ -1028,6 +1031,8 @@ pub const Client = struct {
 
     pub fn deinit(self: *Client) void {
         _ = c.close(self.fd);
+        for (self.disks.items) |*disk| disk.end();
+        self.disks.deinit(self.allocator);
         self.rbuf.deinit(self.allocator);
         self.wbuf.deinit(self.allocator);
         self.audio_wbuf.deinit(self.allocator);
