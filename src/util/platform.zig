@@ -1128,7 +1128,7 @@ pub const SigHandler = ?*const fn (c_int) callconv(.c) void;
 /// A null function pointer IS 0, which is what the macro expands to, so
 /// this is the same value with a type Zig can carry. `SIG_IGN` gets no
 /// twin on purpose — its raw value (1) violates fn-pointer alignment on
-/// aarch64-macos; use a no-op handler instead (`sigNoop` in mux_main).
+/// aarch64-macos; use the no-op handler `sigNoop` instead.
 pub const sig_dfl: SigHandler = null;
 
 /// Make the calling process die when its parent does. Called in a
@@ -1234,10 +1234,12 @@ pub fn exePathZ(buf: *[4096:0]u8) ?[:0]const u8 {
 /// not die. Every entry point that writes to sockets a peer can drop
 /// (the daemon, the MCP server, rigs hosting a daemon in-process) calls
 /// this once at startup.
-fn sigpipeNoop(_: c_int) callconv(.c) void {}
 pub fn ignoreSigpipe() void {
-    _ = c.signal(c.SIGPIPE, &sigpipeNoop);
+    _ = c.signal(c.SIGPIPE, &sigNoop);
 }
+
+/// To ignore a signal in every build (see `sig_dfl`); unlike an ignored one, it is back to its default after an exec.
+pub fn sigNoop(_: c_int) callconv(.c) void {}
 
 /// For a child just before its exec, which itself resets only what is caught: a program started with `&` by a
 /// script has SIGINT and SIGQUIT ignored, and would hand that down to everything it starts.

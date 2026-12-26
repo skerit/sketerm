@@ -843,7 +843,7 @@ test "a dialed hub link stays down until accepted and refused hellos preserve ba
 
 test "a final stored reply survives a simultaneous broken write and is not replayed" {
     // Match the daemon's SIGPIPE policy on platforms without MSG_NOSIGNAL.
-    const old_sigpipe = c.signal(c.SIGPIPE, c.SIG_IGN);
+    const old_sigpipe = c.signal(c.SIGPIPE, &platform.sigNoop);
     defer _ = c.signal(c.SIGPIPE, old_sigpipe);
     for ([_]bool{ false, true }) |immediate| {
         var h: TestHub = undefined;
