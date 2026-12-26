@@ -224,6 +224,7 @@ pub fn folders(rig: *Rig) error{Failed}!void {
     rig.app.dragDndBetween(three.win, tab.x, tab.y, two.win, drop.x, drop.y, 1) catch return rig.fail("the folder tab could not be dragged", .{});
     try manager.shows(two, "INNER", 2, 3);
     if (two.row("SECOND.txt", 15_000) == null) return rig.fail("the folder that moved has no icons", .{});
+    if (!two.selectedIs("SECOND.txt", 5_000)) return rig.fail("the icons that moved lost their selection", .{});
     try cursorGoes(rig, two, "Right", "THIRD.txt");
     writeFile(rig.text("{s}/HARBOR/INNER/LATER.txt", .{top}), "text\n", 0o600) catch return rig.fail("a file could not be written", .{});
     if (two.row("LATER.txt", 15_000) == null) return rig.fail("the folder that moved does not see a new file", .{});

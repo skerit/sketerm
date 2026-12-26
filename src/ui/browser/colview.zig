@@ -2432,20 +2432,6 @@ pub const FocusKeep = struct {
         return k;
     }
 
-    /// The cursor of a listing that goes to another window. Pressing the tab
-    /// to drag it took the focus out of the rows, so the row that was
-    /// selected last stands in for it then.
-    pub fn captureForMove(tab: *BTab) ?FocusKeep {
-        if (tab.view_mode == .icons) return null;
-        if (capture(tab, 0, itemCount(tab))) |k| return k;
-        const path = tab.selected.last() orelse return null;
-        var k: FocusKeep = .{ .pos = positionForPath(tab, path) orelse return null };
-        if (path.len > k.buf.len) return null;
-        @memcpy(k.buf[0..path.len], path);
-        k.len = path.len;
-        return k;
-    }
-
     pub fn restore(self: *const FocusKeep, tab: *BTab) void {
         const n = itemCount(tab);
         if (n == 0) return;

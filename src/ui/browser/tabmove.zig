@@ -124,7 +124,6 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     ops.cancelInlineRename(from, tab);
     const lost = tab.hc.state == .dead;
     const place = colview.placeOf(tab);
-    const cursor = colview.FocusKeep.captureForMove(tab);
 
     m.all(.commit) catch unreachable;
     for (from.tabs.items, 0..) |t, i| if (t == tab) {
@@ -133,11 +132,15 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     };
     const at = @min(index, to.tabs.items.len);
     to.tabs.insertAssumeCapacity(at, tab);
+    // A page that comes to the front gives the focus to the next widget in it:
+    // that took the cursor along, and in the icon view the selection.
+    c.gtk_widget_set_can_focus(tab.page, 0);
     to.tabhost.adopt(&from.tabhost, tab.page, at);
     tabdrag.install(tab);
     to.refreshStrip();
     from.refreshStrip();
     to.tabhost.setCurrentPage(tab.page);
+    c.gtk_widget_set_can_focus(tab.page, 1);
 
     @import("preview.zig").shareThumbs(from, to, tab.root.path);
     // Bound rows wait for pictures the old window asked for.
@@ -151,7 +154,6 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     m.resume_(to);
     m.resume_(from);
     winfaces.showBrowser(to);
-    if (cursor) |*row| row.restore(tab);
     colview.holdPlace(tab, place);
     if (unnamed) |file| say(to, "{s} keeps its name: Enter finishes a rename", .{file});
     if (m.stopped) |what| say(to, "{s} was stopped: this window is doing one already", .{what});
