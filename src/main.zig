@@ -284,7 +284,7 @@ const HELP_TEXT =
     \\                         daemon (SSH/UDP) for skew.
     \\
     \\Options:
-    \\  --restore             Load tabs from $XDG_STATE_HOME/sketerm/last.json
+    \\  --restore             Open the windows of $XDG_STATE_HOME/sketerm/last.json
     \\  --layout <path>       Load tabs from a layout file (.json or .layout)
     \\                        (Without either flag, sketerm auto-loads
     \\                        $XDG_STATE_HOME/sketerm/default.json if
@@ -811,7 +811,7 @@ fn makeApp(app_id: [*:0]const u8, flags: c.GApplicationFlags) *c.GApplication {
 fn onStartup(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
     // Graceful shutdown on SIGTERM / SIGHUP / SIGINT — these
     // call g_application_quit which fires our "shutdown" signal,
-    // letting saveLayoutQuietly run before exit.
+    // which saves the windows before exit.
     _ = c.g_unix_signal_add(c.SIGTERM, onSignalQuit, @ptrCast(app));
     _ = c.g_unix_signal_add(c.SIGHUP, onSignalQuit, @ptrCast(app));
     _ = c.g_unix_signal_add(c.SIGINT, onSignalQuit, @ptrCast(app));
@@ -905,14 +905,12 @@ fn onSignalQuit(user: ?*anyopaque) callconv(.c) c.gboolean {
 fn onSignalReloadConfig(_: ?*anyopaque) callconv(.c) c.gboolean {
     // g_unix_signal_add dispatches on the main thread; safe to
     // reach into Window from here. Every window has its own Config, so
-    // every window reloads; a secondary window used to keep the old one.
-    const primary = Window.primary orelse return 1;
-    const app = c.gtk_window_get_application(@ptrCast(primary.app_window));
+    // every window reloads.
+    const app: ?*c.GtkApplication = @ptrCast(@alignCast(c.g_application_get_default()));
     if (Window.liveWindows(g_app.allocator, app)) |wins| {
         defer g_app.allocator.free(wins);
         for (wins) |w| w.reloadConfigFromDisk();
-        if (wins.len == 0) primary.reloadConfigFromDisk();
-    } else |_| primary.reloadConfigFromDisk();
+    } else |_| {}
     return 1; // keep source — reload should be re-armable
 }
 
@@ -923,12 +921,16 @@ fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _:
     // Its last window is gone and the main loop ends with this turn: a
     // window opened now would hang on the dead one.
     if (secondstart.isClosing()) return secondstart.CLOSING;
-    if (Window.primary) |primary| if (primary.destroying) return secondstart.CLOSING;
     var argc: c_int = 0;
     const argv_raw = c.g_application_command_line_get_arguments(cmdline, &argc);
     defer c.g_strfreev(argv_raw);
 
     var saw_toggle = false;
+    // They belong to the start that names them: this may be a later one, in
+    // a program whose windows of its own are all closed.
+    g_app.restore = false;
+    if (g_app.layout_path) |old| g_app.allocator.free(old);
+    g_app.layout_path = null;
     var n: c_int = 0;
     while (n < argc) : (n += 1) {
         const a_raw = argv_raw[@intCast(n)];
@@ -941,9 +943,6 @@ fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _:
         } else if (std.mem.eql(u8, a, "--layout") and n + 1 < argc) {
             n += 1;
             const v = std.mem.span(@as([*:0]const u8, @ptrCast(argv_raw[@intCast(n)])));
-            // Free the prior dupe — `--toggle` re-enters command-line
-            // handling on every secondary invocation, and without this
-            // the path leaks once per call.
             if (g_app.layout_path) |old| g_app.allocator.free(old);
             g_app.layout_path = g_app.allocator.dupe(u8, v) catch null;
         } else if (std.mem.eql(u8, a, "--no-save")) {
@@ -1080,7 +1079,7 @@ fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _:
         // Activate the toggle action if a window already exists; if
         // we are the primary and no window yet, fall through to
         // activate so the first --toggle launches and shows.
-        const has_window = c.g_application_get_is_registered(app) != 0 and Window.primary != null;
+        const has_window = c.g_application_get_is_registered(app) != 0 and Window.any() != null;
         if (has_window) {
             c.g_action_group_activate_action(@ptrCast(app), "toggle", null);
             return 0;
@@ -1094,10 +1093,27 @@ fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _:
 }
 
 fn onToggleAction(_: *c.GSimpleAction, _: ?*c.GVariant, _: ?*anyopaque) callconv(.c) void {
-    // Quake mode is a property of the PRIMARY window (it owns the
-    // socket and the toggle action); secondary windows are ordinary.
-    const win = Window.primary orelse return;
-    win.toggleQuake();
+    if (Window.dropdown) |win| return win.toggleQuake();
+    // It was closed, and the others are ordinary windows: this makes a new one.
+    const beside = Window.any() orelse return;
+    const win = Window.initWithConfig(g_app.allocator, c.gtk_window_get_application(@ptrCast(beside.app_window)), beside.config.clone(g_app.allocator) catch null, true) catch |err| {
+        std.debug.print("sketerm: window failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    fillFirstWindow(win) catch |err| {
+        std.debug.print("sketerm: window failed: {s}\n", .{@errorName(err)});
+        return win.destroyToplevel();
+    };
+    win.present();
+}
+
+/// What a window of this program has in it when nothing else was asked for.
+fn fillFirstWindow(win: *Window) !void {
+    switch (g_app.mode) {
+        .files => try win.newBrowserTabFromReveal(null, null, null),
+        .web => try win.openWebTabs(&.{}, null),
+        else => try win.newShellTab(null),
+    }
 }
 
 fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
@@ -1169,25 +1185,22 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
     }
 
     // Launching an already-running identity again = one more window,
-    // the normal GApplication behaviour. It MUST be a secondary window:
-    // a second is_primary window would quit the whole app when closed
-    // and would take over "the primary". (This used to build a second
-    // primary and overwrite g_app.window with it.)
-    if (Window.primary) |primary| {
+    // the normal GApplication behaviour.
+    if (Window.any()) |beside| {
         if (g_app.mode == .files) {
             const spec = takeFilesPath();
             defer if (spec) |s| g_app.allocator.free(s);
             const reveal = takeFilesReveal();
             defer if (reveal) |s| g_app.allocator.free(s);
-            _ = primary.openFilesWindow(spec, reveal) catch |err|
+            _ = beside.openFilesWindow(spec, reveal) catch |err|
                 std.debug.print("sketerm: files window failed: {s}\n", .{@errorName(err)});
         } else if (g_app.mode == .web) {
             var req = takeWebRequest();
             defer req.deinit();
-            const opened = if (req.urls.len != 0) primary.openWebLinks(req.urls, req.route) else if (primary.openWebWindow(&.{}, req.route)) |_| {} else |err| err;
+            const opened = if (req.urls.len != 0) beside.openWebLinks(req.urls, req.route) else if (beside.openWebWindow(&.{}, req.route)) |_| {} else |err| err;
             opened catch |err| std.debug.print("sketerm: the browser could not open it: {s}\n", .{@errorName(err)});
         } else {
-            _ = primary.openShellWindow() catch |err|
+            _ = beside.openShellWindow() catch |err|
                 std.debug.print("sketerm: window failed: {s}\n", .{@errorName(err)});
         }
         return;
@@ -1200,28 +1213,39 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         Config.loadWithOverride(g_app.allocator, p)
     else
         null;
-    const window = Window.initWithConfig(g_app.allocator, app, cfg_override, true) catch |err| {
+    // The file manager never touches the terminal's saved layout:
+    // last.json / default.json belong to the terminal identity. So files
+    // mode neither saves nor restores a layout; its own state (per-folder
+    // view memory, registers, saved queries) is the browser's, and
+    // persists already. The browser keeps its session in its own file.
+    const winsession = @import("ui/winsession.zig");
+    const layout_mod = @import("layout.zig");
+    const terminal = g_app.mode == .terminal;
+    const last: winsession.Last = if (terminal and g_app.restore and g_app.layout_path == null) blk: {
+        const path = layout_mod.defaultSavePath(g_app.allocator) catch break :blk .none;
+        defer g_app.allocator.free(path);
+        break :blk .read(g_app.allocator, path);
+    } else .none;
+    defer last.deinit();
+    const window = Window.initWithConfig(g_app.allocator, app, cfg_override, last.dropdown()) catch |err| {
         std.debug.print("sketerm: window init failed: {s}\n", .{@errorName(err)});
         return;
     };
     window.debug_events = g_app.debug_events;
-    // The file manager never touches the terminal's saved layout:
-    // last.json / default.json describe ONE window of terminal tabs and
-    // belong to the terminal identity. So files mode neither saves nor
-    // restores a layout; its own state (per-folder view memory,
-    // registers, saved queries) is the browser's, and persists already.
-    window.save_on_close = !g_app.no_save and g_app.mode != .files and g_app.mode != .web;
     window.debug_images = g_app.debug_images;
     window.hold_override = g_app.hold;
-    Window.primary = window;
+    if (terminal and !g_app.no_save) winsession.keep(g_app.allocator);
 
     var loaded = false;
-    if (g_app.mode == .files or g_app.mode == .web) {
-        // no layout in files/web mode -- see save_on_close above
+    var shown = false;
+    if (!terminal) {
+        // no layout in files/web mode -- see above
     } else if (g_app.layout_path) |path| {
         loaded = window.loadLayoutFromPath(path) catch false;
     } else if (g_app.restore) {
-        loaded = window.loadLayoutDefault() catch false;
+        const restored = last.open(window);
+        loaded = restored.first;
+        shown = restored.shown;
     } else {
         // No explicit flag: try the user's saved default.json. Silent
         // no-op when the file isn't there (fresh install).
@@ -1255,7 +1279,8 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         };
     }
 
-    window.present();
+    // Restored windows are on the screen already, in their own order.
+    if (!shown) window.present();
     if (g_app.mode == .terminal) @import("ui/machinewatch.zig").start(g_app.allocator, app.?);
 }
 
@@ -1352,35 +1377,15 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
         @import("ui/hostmount.zig").shutdownAll();
         return;
     }
-    // GTK removes a normally closed primary from its window list before
-    // shutdown. Its destroy handler requests quit and leaves the Zig
-    // owner to us. Only live windows still have callable GTK pointers.
-    //
-    // Only the PRIMARY window's layout is saved: last.json holds one
-    // window's tabs (layout.Layout has no window dimension), so writing
-    // several would just leave the last one standing. Multi-window
-    // layout persistence needs a format change and is not attempted
-    // here.
     @import("ui/websession.zig").finish();
-    if (Window.liveWindows(g_app.allocator, gtk_app)) |wins| {
-        defer g_app.allocator.free(wins);
-        var closed_primary = Window.primary;
-        for (wins) |w| {
-            if (w == closed_primary) closed_primary = null;
-            shutdownWindow(w);
-        }
-        // Closed by its user, dirty files included.
-        journal.keep_unsaved = false;
-        if (closed_primary) |w| w.deinit();
-    } else |_| {
-        if (Window.primary) |w| {
-            journal.keep_unsaved = !w.destroying;
-            if (w.destroying) w.deinit() else shutdownWindow(w);
-            journal.keep_unsaved = false;
-        }
-    }
-    Window.primary = null;
+    @import("ui/winsession.zig").finish();
+    while (Window.any()) |w| shutdownWindow(w);
+    // Closed by their user, dirty files included: GTK does not list them any
+    // more, and the idle that frees them will not run.
+    journal.keep_unsaved = false;
     Window.flushTeardowns();
+    if (Window.control) |server| server.deinit();
+    Window.control = null;
     @import("ui/webstore.zig").shutdown();
     // After the windows: a FUSE mount can still be serving a file an
     // application opened from a pane, and the panes are what own those
@@ -1389,10 +1394,6 @@ fn onShutdown(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
 }
 
 fn shutdownWindow(w: *Window) void {
-    if (w.is_primary and w.save_on_close and !g_app.no_save and !w.layout_saved_final) {
-        w.saveLayoutQuietly();
-        w.layout_saved_final = true;
-    }
     w.detachWindowSignals();
     // Let page-detached release tab trees and widget-owned contexts
     // while their Window and its pane registry are still valid.

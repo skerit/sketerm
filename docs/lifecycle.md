@@ -681,10 +681,7 @@ one path per call.
 
 `onActivate` builds the window and its content:
 
-- If a primary window already exists, this launch is one MORE window,
-  and it is deliberately SECONDARY: a second `is_primary` window would
-  quit the whole app when closed and would clobber the process's notion
-  of the primary.
+- If a window already exists, this launch is one MORE window beside it.
 - Otherwise: `Window.initWithConfig`, then content from exactly one
   source - `--layout <path>`, else `--restore`
   (`$XDG_STATE_HOME/sketerm/last.json`), else the user's saved
@@ -698,23 +695,44 @@ still alive; GTK destroys them afterwards. Order matters:
 
 1. Free the pending request objects (viewer batch, play specs, editor
    and web requests).
-2. For EVERY live window, not just the primary: save the layout if this
-   is the primary window and saving is enabled, then
+2. Save the windows (below), then for every live window
    `detachWindowSignals()` and `Window.deinit()`. Handlers are detached
    first, or GTK's later destroy calls back into freed Window state.
-   Secondary windows (tab drag-out, repeat launch) own real panes and
-   GUI-owned sessions; skipping them leaked both.
+   Every window owns real panes and GUI-owned sessions; skipping one
+   leaked both.
 3. `hostmount.shutdownAll()` last, because a FUSE mount can still be
    serving a file a pane opened.
 
-Only the primary window's layout is written, to
-`$XDG_STATE_HOME/sketerm/last.json` (`layout.defaultSavePath`;
-`$HOME/.local/state/...` then `/tmp/sketerm-last.json` as fallbacks).
-`layout.Layout` has no window dimension, so writing several windows
-would just leave the last one standing. `default.json`
-(`layout.defaultLayoutPath`) is the separate, user-saved layout that is
-auto-loaded when no flag is given. `--no-save` suppresses the exit save;
-`layout_saved_final` keeps it from running twice.
+The windows are written to `$XDG_STATE_HOME/sketerm/last.json`
+(`layout.defaultSavePath`; `$HOME/.local/state/...` then
+`/tmp/sketerm-last.json` as fallbacks) by `src/ui/winsession.zig`, when the
+last one closes or the program is told to end. `default.json`
+(`layout.defaultLayoutPath`) is the separate, user-saved layout of one
+window that is auto-loaded when no flag is given. `--no-save` suppresses
+the save at the end.
+
+### Windows are equals
+
+Closing a window closes that window; the program ends with its last one,
+of whatever kind (`onWindowDestroyed`: a cast being played keeps it too).
+What there is one of belongs to the process and not to a window:
+
+- **The control socket** (`Window.control`) is there from the first window
+  to the end, and `Window.any()` answers it: the window used last. Every
+  window's shells get it as `$SKETERM_SOCKET`.
+- **The drop-down window** (`Window.dropdown`) is the first window. `--toggle`
+  shows and hides it, and only it is placed by the `quake_*` settings. No
+  other window takes that over when it closes; the next toggle opens a new
+  one.
+- **`last.json`** holds every window with its size. One the user closed is
+  not in it, but the last one is, and with it every window closed in the 5
+  seconds before (`winsession.Series`): a logout closes the windows one
+  after the other.
+
+Closing the last tab closes its window, except the only terminal window,
+which gets a fresh shell. The lists and managers opened from a window hold
+a pointer to it and close with it (`Window.closeTools`); a web popup is a
+window of its own and stays.
 
 ## Crash posture
 

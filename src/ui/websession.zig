@@ -7,8 +7,7 @@
 //! shown (`WebFace.asleep`), or forty tabs would load at once.
 //!
 //! A window the user closes leaves the session, except that the last one
-//! stays, and with it every window closed in the `GRACE_MS` before: a logout
-//! closes the windows one after the other.
+//! stays, and with it every window closed just before (`winsession.Series`).
 //!
 //! It also remembers what was closed since the start, for Reopen Closed Tab.
 //! That is in memory only, and private pages are not in it either.
@@ -23,14 +22,10 @@ const layout_mod = @import("../layout.zig");
 const web_model = @import("../web/model.zig");
 const webface = @import("webface.zig");
 const webgroup = @import("webgroup.zig");
+const winsession = @import("winsession.zig");
 const Window = @import("window.zig").Window;
 
-pub const SavedWindow = struct {
-    width: i32 = 0,
-    height: i32 = 0,
-    maximized: bool = false,
-    layout: layout_mod.Layout,
-};
+const SavedWindow = layout_mod.SavedWindow;
 
 pub const Session = struct {
     version: u32 = 1,
@@ -38,7 +33,6 @@ pub const Session = struct {
 };
 
 const SAVE_AFTER_MS: c_uint = 2_000;
-const GRACE_MS: i64 = 5_000;
 const MAX_CLOSED: usize = 25;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
@@ -55,9 +49,7 @@ const State = struct {
     timer: c.guint = 0,
     /// The hash of what is in the file, to write only what is new.
     written: u64 = 0,
-    /// The session as it was before the first window of a series closed.
-    before_close: ?[]u8 = null,
-    before_close_ms: i64 = 0,
+    series: winsession.Series = .{},
     closed: std.ArrayList(Closed) = .empty,
     gpa: std.mem.Allocator = undefined,
 };
@@ -92,23 +84,7 @@ pub fn start(gpa: std.mem.Allocator, first: *Window) bool {
     defer parsed.deinit();
     webface.setRestoreAsleep(true);
     defer webface.setRestoreAsleep(false);
-    var opened = false;
-    for (parsed.value.windows) |saved| {
-        if (!opened) opened = fill(first, saved) else openWindow(first, saved);
-    }
-    return opened;
-}
-
-fn openWindow(beside: *Window, saved: SavedWindow) void {
-    const win = beside.spawnSecondaryWindowHidden() orelse return;
-    if (fill(win, saved)) c.gtk_window_present(@ptrCast(win.app_window)) else win.destroyToplevel();
-}
-
-fn fill(win: *Window, saved: SavedWindow) bool {
-    if (saved.width > 0 and saved.height > 0)
-        c.gtk_window_set_default_size(@ptrCast(win.app_window), saved.width, saved.height);
-    if (saved.maximized) c.gtk_window_maximize(@ptrCast(win.app_window));
-    return (win.restoreTabs(saved.layout) catch 0) != 0;
+    return winsession.restore(first, parsed.value.windows).first;
 }
 
 /// A tab opened, closed, moved on or came to the front.
@@ -119,7 +95,7 @@ pub fn touch() void {
 
 fn onTimer(_: ?*anyopaque) callconv(.c) c.gboolean {
     state.timer = 0;
-    dropBeforeClose();
+    state.series.drop(state.gpa);
     if (snapshot(state.gpa)) |bytes| {
         defer state.gpa.free(bytes);
         write(bytes);
@@ -130,19 +106,15 @@ fn onTimer(_: ?*anyopaque) callconv(.c) c.gboolean {
 /// `win` closes, and nothing stops it any more.
 pub fn windowClosing(win: *Window) void {
     if (!state.live or win.popup_window) return;
-    const others = othersOpen(win);
+    const others = Window.other(win) != null;
     if (others) windowClosed(win);
     if (!state.enabled) return;
-    const now = clock.nowMs();
-    if (state.before_close == null or now - state.before_close_ms > GRACE_MS) {
-        dropBeforeClose();
-        state.before_close = snapshot(state.gpa);
-        state.before_close_ms = now;
-    }
+    state.series.closing(state.gpa, clock.nowMs(), &snapshot);
     dropTimer();
+    // A popup can outlive the last window, and a new one be opened beside it.
     if (others) {
-        state.timer = c.g_timeout_add(@intCast(GRACE_MS), @ptrCast(&onTimer), null);
-    } else finish();
+        state.timer = c.g_timeout_add(@intCast(winsession.GRACE_MS), @ptrCast(&onTimer), null);
+    } else writeLast();
 }
 
 /// The browser ends, its windows still open or just closed.
@@ -151,10 +123,12 @@ pub fn finish() void {
     state.live = false;
     dropTimer();
     defer forgetClosed();
-    defer dropBeforeClose();
-    if (!state.enabled) return;
-    const recent = state.before_close != null and clock.nowMs() - state.before_close_ms <= GRACE_MS;
-    if (recent) return write(state.before_close.?);
+    defer state.series.drop(state.gpa);
+    if (state.enabled) writeLast();
+}
+
+fn writeLast() void {
+    if (state.series.recent(clock.nowMs())) |bytes| return write(bytes);
     const bytes = snapshot(state.gpa) orelse return;
     defer state.gpa.free(bytes);
     write(bytes);
@@ -165,53 +139,17 @@ fn dropTimer() void {
     state.timer = 0;
 }
 
-fn dropBeforeClose() void {
-    if (state.before_close) |bytes| state.gpa.free(bytes);
-    state.before_close = null;
-}
-
-fn othersOpen(win: *Window) bool {
-    const wins = liveWindows(state.gpa) orelse return false;
-    defer state.gpa.free(wins);
-    for (wins) |w| if (w != win and !w.popup_window and !w.destroying) return true;
-    return false;
-}
-
-fn liveWindows(gpa: std.mem.Allocator) ?[]*Window {
-    const app = c.g_application_get_default() orelse return null;
-    return Window.liveWindows(gpa, @ptrCast(@alignCast(app))) catch null;
-}
-
 /// Every open window as JSON; null when none has a tab worth keeping, which
 /// leaves the file as it was.
 fn snapshot(gpa: std.mem.Allocator) ?[]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var out: std.ArrayList(SavedWindow) = .empty;
-    for (liveWindows(arena) orelse return null) |win| {
-        if (win.destroying or win.popup_window) continue;
-        const saved = windowState(win, arena) catch |err| {
-            std.debug.print("sketerm: browser session: a window could not be kept: {s}\n", .{@errorName(err)});
-            return null;
-        };
-        if (saved.layout.tabs.len == 0) continue;
-        out.append(arena, saved) catch return null;
-    }
-    if (out.items.len == 0) return null;
-    return std.json.Stringify.valueAlloc(gpa, Session{ .windows = out.items }, .{}) catch null;
-}
-
-fn windowState(win: *Window, arena: std.mem.Allocator) !SavedWindow {
-    var width: c_int = 0;
-    var height: c_int = 0;
-    c.gtk_window_get_default_size(@ptrCast(win.app_window), &width, &height);
-    return .{
-        .width = width,
-        .height = height,
-        .maximized = c.gtk_window_is_maximized(@ptrCast(win.app_window)) != 0,
-        .layout = try win.collectLayout(arena),
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const windows = winsession.collect(arena.allocator()) catch |err| {
+        std.debug.print("sketerm: browser session: a window could not be kept: {s}\n", .{@errorName(err)});
+        return null;
     };
+    if (windows.len == 0) return null;
+    return std.json.Stringify.valueAlloc(gpa, Session{ .windows = windows }, .{}) catch null;
 }
 
 // ── what was closed ──────────────────────────────────────────────
@@ -237,7 +175,7 @@ pub fn tabClosed(win: *Window, tab: *c.AdwTabPage) void {
 fn windowClosed(win: *Window) void {
     var arena = std.heap.ArenaAllocator.init(state.gpa);
     defer arena.deinit();
-    const saved = windowState(win, arena.allocator()) catch return;
+    const saved = winsession.windowState(win, arena.allocator()) catch return;
     for (saved.layout.tabs) |tab| if (hasAddress(tab.tree)) return remember(.window, saved);
 }
 
@@ -307,7 +245,7 @@ fn reopenWindow(win: *Window, json: []const u8) !void {
     defer saved.deinit();
     webface.setRestoreAsleep(true);
     defer webface.setRestoreAsleep(false);
-    openWindow(win, saved.value);
+    winsession.openBeside(win, saved.value);
 }
 
 fn write(bytes: []const u8) void {

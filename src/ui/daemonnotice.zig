@@ -90,7 +90,7 @@ pub fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
 
 /// @return false when this application has no window that can show it.
 fn say(app: ?*c.GtkApplication, text: []const u8) bool {
-    const overlay = if (@import("window.zig").Window.primary) |win|
+    const overlay = if (@import("window.zig").Window.any()) |win|
         win.toast_overlay
     else if (@import("editorwin.zig").EditorWindow.find(app)) |win|
         win.toasts

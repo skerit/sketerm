@@ -91,8 +91,7 @@ Gotchas that bite:
 - **In `sketerm files` a tab is a folder.** `winfaces.folderTabAction` hands the window's tab actions ("+",
   Ctrl+Shift+T, Alt+1..9, Ctrl+Tab) to the folder tabs, whose row shows from the second one on (`refreshStrip`);
   the window's own row shows only while a terminal is open beside them (`Window.refreshTabRow`). There is no ☰
-  there: the menu bar has everything. The last folder closes the window, and closing the first window hands its
-  role to another (`winfaces.heirOf`, also in `sketerm web`). `zig build smoke-files` drives it.
+  there: the menu bar has everything. The last folder closes the window. `zig build smoke-files` drives it.
 - **A rig asks the window where things are.** `browser-rows` reports the rows, the box of each name and the
   controls around them (`colview.Controls`), `browser-places` the sidebar, the status line and a toast. The e2e
   stages do it through `smoke/filespane.zig`: a fixed height is wrong again after the next change of layout.

@@ -50,8 +50,8 @@ const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// must not each open the same records.
 var recovery_offered: bool = false;
 
-/// Set by main around the teardown of windows nobody agreed to close (a signal, the primary window closing under
-/// the others): what their dirty tabs hold is then kept for the next launch, as after a crash.
+/// Set by main around the teardown of windows nobody agreed to close (a signal, a logout): what their dirty tabs
+/// hold is then kept for the next launch, as after a crash.
 pub var keep_unsaved: bool = false;
 /// How long such a quit waits for a snapshot already on its way to disk.
 const QUIT_WAIT_MS: i64 = 5000;

@@ -231,7 +231,7 @@ fn namedFile(allocator: std.mem.Allocator, req: ipc_protocol.Request) !?[]u8 {
 }
 
 /// The window a request that names no pane acts on: the one the user
-/// is actually looking at, else `self` (the socket owner).
+/// is actually looking at, else `self`.
 pub fn activeOrSelf(self: *Window) *Window {
     const app = c.gtk_window_get_application(@ptrCast(self.app_window)) orelse return self;
     const aw = c.gtk_application_get_active_window(app) orelse return self;
@@ -257,9 +257,8 @@ pub fn detachWindowSignals(self: *Window) void {
 }
 
 /// Run `f(win)` for every Window in this application until it returns
-/// a pane; the first non-null wins. The IPC server lives on the
-/// primary window, but panes can sit in secondary windows (tab
-/// drag-out), so pane resolution MUST span them all.
+/// a pane; the first non-null wins. A request reaches one window, and
+/// the pane it names can sit in any.
 pub fn findPaneAcrossWindows(self: *Window, ctx: anytype, f: *const fn (@TypeOf(ctx), *Window) ?*Pane) ?*Pane {
     const app = c.gtk_window_get_application(@ptrCast(self.app_window)) orelse return f(ctx, self);
     var node = c.gtk_application_get_windows(app);
@@ -522,8 +521,7 @@ pub fn tabRefById(self: *Window, id_opt: ?u32) ?TabRef {
     return null;
 }
 
-pub fn ipcDispatchTrampoline(ctx: *anyopaque, req: ipc_protocol.Request, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void {
-    const self: *Window = @ptrCast(@alignCast(ctx));
+pub fn ipcDispatchTrampoline(req: ipc_protocol.Request, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void {
     // Post-mortem breadcrumb: a crash while servicing a remote-control
     // command is otherwise invisible (the process just vanishes and only
     // the far-side daemon logs its clients going away).
@@ -535,8 +533,8 @@ pub fn ipcDispatchTrampoline(ctx: *anyopaque, req: ipc_protocol.Request, out: *s
         req.session orelse "-",
     });
     defer crashlog.clear();
-    if (self.destroying)
-        return ipc_protocol.writeErr(out, allocator, .unavailable, "the last window is closing") catch {};
+    const self = Window.any() orelse
+        return ipc_protocol.writeErr(out, allocator, .unavailable, "no window is open to do that in") catch {};
     ipcDispatch(self, req, out, allocator) catch |err| {
         // Name the error. A bare "internal error" tells the caller
         // nothing about WHICH way a command went wrong, and this is the
@@ -550,15 +548,15 @@ pub fn ipcDispatchTrampoline(ctx: *anyopaque, req: ipc_protocol.Request, out: *s
 }
 
 /// WINDOW RESOLUTION RULE for every command below. `self` is the
-/// window that owns the socket (the primary), which is NOT always
-/// the window a request means:
+/// window the socket's owner, the process, is asked in (`Window.any`),
+/// which is NOT always the window a request means:
 ///
 ///   - names a pane (--pane / --session, `--pane self` included):
 ///     acts on THAT pane's own window, via `ownerWindow`.
 ///   - names only a tab: the tab is looked up across every window
 ///     (`tabRefById`) and acted on in the window holding it.
 ///   - names neither (new-tab, new-browser-tab, attach-all, bare
-///     action): the ACTIVE window, else the socket owner
+///     action): the ACTIVE window, else `self`
 ///     (`activeOrSelf`): "the window I am looking at".
 ///   - `list` reports every window, each tab tagged with its
 ///     window id.

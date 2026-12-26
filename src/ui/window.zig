@@ -393,7 +393,6 @@ pub const Window = struct {
     /// bare "DaemonError".
     mux_attach_err: [192]u8 = undefined,
     mux_attach_err_len: usize = 0,
-    ipc: ?*ipc_server.Server = null,
     /// OSC 99 notifications awaiting a possible activation: token →
     /// originating pane + sanitized id (owned). Bounded ring — oldest
     /// evicted at 32; entries for closing panes dropped in unlistPane.
@@ -407,12 +406,6 @@ pub const Window = struct {
     /// Custom post-process shader source (one file read shared by
     /// every pane). `src` is window-allocator-owned.
     shader_source: shader_pass_mod.Source = .{},
-    /// Owns the IPC socket, and in a terminal the quake toggle and the
-    /// saved layout. The first window of the process; `primary` is it.
-    /// The others (tab drag-out, a repeat launch) close when their last
-    /// tab leaves. Closing the primary quits a terminal; in the file
-    /// manager and the browser another window takes over (`heirOf`).
-    is_primary: bool = false,
     /// A web POPUP window (`openWebPopupWindow`): a secondary window
     /// presenting one engine-opened page, transient for its opener,
     /// with no tab bar, no sidebar and no confirm-close prompts. It
@@ -430,16 +423,7 @@ pub const Window = struct {
     /// sentinel-terminated). All null when the script dir wasn't
     /// found; gated on Config.shell_integration at spawn time.
     shell_integration: shellintegration.Cache = .{},
-    /// Socket path, computed at init (before any spawn) so every
-    /// child gets SKETERM_SOCKET even if the listener starts later.
-    ipc_path: ?[:0]u8 = null,
     debug_events: bool = false,
-    /// Save the layout right before an X-button close destroys the
-    /// widget tree (the shutdown hook runs too late — tabs are gone).
-    save_on_close: bool = true,
-    /// A close-path save already ran; the shutdown hook must not
-    /// overwrite it with the post-teardown (empty) state.
-    layout_saved_final: bool = false,
     /// Last (visible|urgent|percent) published to the taskbar via
     /// the Unity LauncherEntry signal; dedups OSC progress floods.
     taskbar_sent: u32 = 0xFFFF_FFFF,
@@ -513,8 +497,41 @@ pub const Window = struct {
     /// borrow this slice, so nothing else may reallocate it.
     symbol_specs: std.ArrayList(@import("../render/atlas.zig").Atlas.SymbolMapSpec) = .empty,
 
-    /// The window with `is_primary`, for the application's own signals.
-    pub var primary: ?*Window = null;
+    /// The remote-control socket belongs to the process: whichever window
+    /// is there answers (`any`), from the first one's start to the end.
+    pub var control: ?*ipc_server.Server = null;
+
+    /// The window `--toggle` shows and hides, and the only one the
+    /// `quake_*` settings place: the first of the process. No other takes
+    /// that over when it closes; the next toggle makes a new one.
+    pub var dropdown: ?*Window = null;
+
+    /// $SKETERM_SOCKET of what this process starts.
+    pub fn controlPath() []const u8 {
+        return if (control) |server| server.path else "";
+    }
+
+    /// A window that stays, the one used last first; a web popup only when
+    /// there is no other. Null when only windows of another kind are left
+    /// (a cast being played).
+    pub fn any() ?*Window {
+        return other(null) orelse live(null, true);
+    }
+
+    /// Like `any`, but not `self`, and never a popup.
+    pub fn other(self: ?*Window) ?*Window {
+        return live(self, false);
+    }
+
+    fn live(besides: ?*Window, popups: bool) ?*Window {
+        const app = c.g_application_get_default() orelse return null;
+        var node = c.gtk_application_get_windows(@ptrCast(@alignCast(app)));
+        while (node != null) : (node = node.*.next) {
+            const win = remotectl.windowFromGtk(@ptrCast(@alignCast(node.*.data))) orelse continue;
+            if (win != besides and !win.destroying and (popups or !win.popup_window)) return win;
+        }
+        return null;
+    }
 
     pub fn init(allocator: std.mem.Allocator, app: ?*c.GtkApplication) !*Window {
         return initWithConfig(allocator, app, null, true);
@@ -556,7 +573,7 @@ pub const Window = struct {
         allocator: std.mem.Allocator,
         app: ?*c.GtkApplication,
         config_override: ?Config,
-        is_primary: bool,
+        is_dropdown: bool,
     ) !*Window {
         const self = try allocator.create(Window);
         errdefer allocator.destroy(self);
@@ -727,7 +744,6 @@ pub const Window = struct {
             .content_box = @ptrCast(@alignCast(content_box)),
             .allocator = allocator,
             .config = if (config_override) |co| co else Config.load(allocator),
-            .is_primary = is_primary,
             .id = next_window_id,
             .title_base = if (files_identity) FILES_TITLE else if (web_identity) WEB_TITLE else "sketerm",
             .search = .{ .bar = search_bar, .entry = search_entry, .label = search_label },
@@ -971,8 +987,8 @@ pub const Window = struct {
             c.G_CONNECT_DEFAULT,
         );
 
-        // Multi-window lifecycle: closing the primary quits the app
-        // (it owns IPC/quake/layout); a secondary frees its Zig state
+        // Multi-window lifecycle: a window frees its Zig state, and the last
+        // one ends the program
         // once the GTK destroy chain has unwound.
         _ = c.g_signal_connect_data(
             app_window,
@@ -1087,20 +1103,14 @@ pub const Window = struct {
         self.assistants = @import("assistants.zig").Watcher.start(self);
 
         // Remote-control socket (sketerm cli). Failure is non-fatal:
-        // the terminal works fine without scripting. Primary only —
-        // the socket path is keyed on the pid, so a secondary window
-        // would collide with (and clobber) the primary's socket.
-        if (is_primary) {
+        // the terminal works fine without scripting.
+        if (control == null) {
             if (ipc_server.defaultSocketPath(allocator, files_identity)) |sock_path| {
-                self.ipc_path = sock_path;
-                self.ipc = ipc_server.start(allocator, sock_path, @ptrCast(self), ipcDispatchTrampoline) catch |err| blk: {
+                control = ipc_server.start(allocator, sock_path, ipcDispatchTrampoline) catch |err| blk: {
                     std.debug.print("sketerm: remote control disabled: {s}\n", .{@errorName(err)});
+                    allocator.free(sock_path);
                     break :blk null;
                 };
-                if (self.ipc == null) {
-                    allocator.free(sock_path);
-                    self.ipc_path = null;
-                }
             } else |_| {}
         }
 
@@ -1120,9 +1130,11 @@ pub const Window = struct {
         // Quake placement replaces the 1000x700 default size, and
         // under layer-shell this is what turns the window into a layer
         // surface: it MUST run before the first map (nothing above
-        // realizes the window). Primary only: `--toggle` drives the
-        // primary window, and a secondary is an ordinary window.
-        if (is_primary) self.applyQuakeGeometry();
+        // realizes the window).
+        if (is_dropdown) {
+            dropdown = self;
+            self.applyQuakeGeometry();
+        }
 
         return self;
     }
@@ -1223,7 +1235,6 @@ pub const Window = struct {
         self.symbol_specs.deinit(self.allocator);
         self.bindings.deinit(self.allocator);
         self.closed.deinit(self.allocator);
-        if (self.ipc) |srv| srv.deinit(); // frees ipc_path (server owns it)
         if (self.bg_source.pixels) |px| c.stbi_image_free(px);
         if (self.shader_source.src) |s| self.allocator.free(s);
         if (self.shader_source.dir) |d| self.allocator.free(d);
@@ -1251,12 +1262,30 @@ pub const Window = struct {
         for (self.app_sessions.items) |as| as.terminal.closePanelOrigin();
         if (self.assistants) |watcher| watcher.sever();
         @import("prefs.zig").closeForWindow(@ptrCast(self));
+        self.closeTools();
         if (self.tab_sidebar) |sb| sb.sever();
         self.tab_sidebar = null;
         const sidebar_flush = self.config_save.teardown();
         if (sidebar_flush.source != 0) _ = c.g_source_remove(sidebar_flush.source);
         if (sidebar_flush.persist) winconfig_mod.persistConfig(self);
         @import("configwatch.zig").uninstall(self);
+    }
+
+    /// The lists and managers opened from this window hold a pointer to it
+    /// and go with it. A web popup is a window of its own and stays.
+    fn closeTools(self: *Window) void {
+        const toplevels = c.gtk_window_get_toplevels();
+        var i: c.guint = 0;
+        while (c.g_list_model_get_item(toplevels, i)) |item| {
+            defer c.g_object_unref(item);
+            const tool: *c.GtkWindow = @ptrCast(@alignCast(item));
+            const mine = @intFromPtr(c.gtk_window_get_transient_for(tool)) == @intFromPtr(self.app_window);
+            if (mine and remotectl.windowFromGtk(tool) == null) {
+                c.gtk_window_destroy(tool);
+                // It may have taken others along.
+                i = 0;
+            } else i += 1;
+        }
     }
 
     pub fn destroyToplevel(self: *Window) void {
@@ -1363,13 +1392,11 @@ pub const Window = struct {
     pub const newTabFromSpec = winlayout.newTabFromSpec;
     pub const tabSpec = winlayout.tabSpec;
     pub const restoreLastClosed = winlayout.restoreLastClosed;
-    pub const loadLayoutDefault = winlayout.loadLayoutDefault;
     pub const loadLayoutFromPath = winlayout.loadLayoutFromPath;
     pub const collectLayout = winlayout.collectLayout;
     pub const restoreTabs = winlayout.restoreTabsWithTree;
     pub const saveLayoutAs = winlayout.saveLayoutAs;
     pub const loadLayoutAs = winlayout.loadLayoutAs;
-    pub const saveLayoutQuietly = winlayout.saveLayoutQuietly;
     pub const duplicateCurrentTab = winlayout.duplicateCurrentTab;
     pub const saveDefaultLayout = winlayout.saveDefaultLayout;
     pub const loadDefaultLayoutIfPresent = winlayout.loadDefaultLayoutIfPresent;
@@ -1384,7 +1411,6 @@ pub const Window = struct {
     const verifyAllTabs = winlayout.verifyAllTabs;
     pub const verifyTabForest = winlayout.verifyTabForest;
     const widgetMatchesNode = winlayout.widgetMatchesNode;
-    const saveLayoutToDefault = winlayout.saveLayoutToDefault;
 
     // ── Hints / search / copy mode: split out to ui/modes.zig ──
     const modes = @import("modes.zig");
@@ -1470,7 +1496,6 @@ pub const Window = struct {
     pub const openBrowserHere = winfaces.openBrowserHere;
     pub const newBrowserSplit = winfaces.newBrowserSplit;
     pub const folderTabAction = winfaces.folderTabAction;
-    pub const heirOf = winfaces.heirOf;
     pub const transferService = winfaces.transferService;
     pub const installBrowserHooks = winfaces.installBrowserHooks;
 
@@ -1836,7 +1861,7 @@ pub const Window = struct {
                 .rows = @as(u16, 24),
                 .cols = @as(u16, 80),
                 .pane_id = pane_id,
-                .socket = if (self.ipc_path) |sp| @as([]const u8, sp) else "",
+                .socket = controlPath(),
                 .term = spec.term,
                 .color_term = spec.color_term,
                 .login_shell = spec.login_shell,
@@ -2028,7 +2053,6 @@ pub const Window = struct {
         };
         win.debug_events = self.debug_events;
         win.hold_override = self.hold_override;
-        win.save_on_close = self.save_on_close;
         return win;
     }
 
@@ -2118,9 +2142,7 @@ pub const Window = struct {
     }
 
     /// A repeat launch of this identity (`sketerm` again, no args):
-    /// another window with one shell tab. SECONDARY on purpose: a
-    /// second is_primary window would quit the whole app when closed
-    /// and would clobber the process's notion of "the primary".
+    /// another window with one shell tab.
     pub fn openShellWindow(self: *Window) !*Window {
         const win = self.spawnSecondaryWindow() orelse return error.WindowSpawnFailed;
         try win.newShellTab(null);
@@ -3621,7 +3643,7 @@ fn onShortcut(ctx: ?*anyopaque, action: @import("input.zig").Action) void {
         .attach_all => _ = self.attachAllSessions(null),
         // The user asked for this one, so a silent no-op is a lie: a
         // toast on top of the log line, but still no dialog.
-        .save_layout => self.saveLayoutToDefault() catch |err| {
+        .save_layout => @import("winsession.zig").saveNow(self.allocator) catch |err| {
             logActionError("save_layout", err);
             var msg: [160]u8 = undefined;
             showToast(self, std.fmt.bufPrint(&msg, "Could not save layout: {s}", .{@errorName(err)}) catch "Could not save layout");
@@ -4163,19 +4185,17 @@ fn onWindowCloseRequest(_: *c.GtkWindow, user: ?*anyopaque) callconv(.c) c.gbool
     const self = cast.userData(Window, user);
 
     if (deferWindowClose(self)) return 1;
-    @import("machinewatch.zig").windowClosing(self);
-    @import("websession.zig").windowClosing(self);
-    saveAcceptedClose(self);
+    windowCloses(self);
     self.beginDestroy();
     return 0;
 }
 
-/// Snapshot before GTK disposes the tabs, but only after every veto has cleared.
-fn saveAcceptedClose(self: *Window) void {
-    if (self.save_on_close and self.is_primary and !self.layout_saved_final) {
-        self.saveLayoutQuietly();
-        self.layout_saved_final = true;
-    }
+/// What is remembered of a window whose close nothing stops any more, before
+/// GTK takes its tabs apart.
+fn windowCloses(self: *Window) void {
+    @import("machinewatch.zig").windowClosing(self);
+    @import("websession.zig").windowClosing(self);
+    @import("winsession.zig").windowClosing(self);
 }
 
 fn deferWindowClose(self: *Window) bool {
@@ -4184,7 +4204,6 @@ fn deferWindowClose(self: *Window) bool {
     if (self.popup_window) return false;
 
     const toll = self.closeToll();
-    const effect: []const u8 = if (toll.windows > 1) "Closing this window quits sketerm and" else "Closing the window";
 
     // Unsaved editor buffers veto the close regardless of the
     // confirm_close policy — silent loss of edits is never OK.
@@ -4192,11 +4211,11 @@ fn deferWindowClose(self: *Window) bool {
         const dirty = toll.dirty;
         if (dirty > 0) {
             var body: [192:0]u8 = undefined;
-            const b = std.fmt.bufPrintSentinel(&body, "There {s} {d} editor file{s} with unsaved changes. {s} discards them.", .{
+            const b = std.fmt.bufPrintSentinel(&body, "There {s} {d} editor file{s} with unsaved changes. Closing the window discards {s}.", .{
                 if (dirty == 1) @as([]const u8, "is") else @as([]const u8, "are"),
                 dirty,
                 if (dirty == 1) @as([]const u8, "") else @as([]const u8, "s"),
-                effect,
+                if (dirty == 1) @as([]const u8, "it") else @as([]const u8, "them"),
             }, 0) catch "There are editor files with unsaved changes.";
             const pending = self.allocator.create(PendingCloseWin) catch return true;
             pending.* = .{ .win = self };
@@ -4221,12 +4240,12 @@ fn deferWindowClose(self: *Window) bool {
 
     const body_buf = std.fmt.allocPrintSentinel(
         self.allocator,
-        "There {s} {d} {s} open. {s} ends every shell.",
+        "There {s} {d} {s} in this window. Closing it ends {s}.",
         .{
             if (nshells == 1) @as([]const u8, "is") else @as([]const u8, "are"),
             nshells,
             if (nshells == 1) @as([]const u8, "shell") else @as([]const u8, "shells"),
-            effect,
+            if (nshells == 1) @as([]const u8, "it") else @as([]const u8, "them"),
         },
         0,
     ) catch return false;
@@ -4254,7 +4273,7 @@ fn onCloseWinResponse(user: ?*anyopaque, resp: []const u8) void {
     const pending = cast.userData(PendingCloseWin, user);
     defer pending.win.allocator.destroy(pending);
     if (std.mem.eql(u8, resp, "close")) {
-        saveAcceptedClose(pending.win);
+        windowCloses(pending.win);
         // Enter the same pre-destroy choke point as unprompted closes.
         pending.win.destroyToplevel();
     }
@@ -4375,9 +4394,8 @@ fn afterPageDetached(self: *Window) c.gboolean {
     if (windowEnding(self)) return 0;
     if (c.g_type_check_instance_is_a(@ptrCast(@alignCast(self.tab_view)), c.adw_tab_view_get_type()) == 0) return 0;
     if (c.adw_tab_view_get_n_pages(self.tab_view) == 0) {
-        if (self.is_primary and !files_identity and !web_identity) {
-            // Keep the primary alive with a fresh shell (it owns the
-            // IPC socket / quake toggle / layout persistence).
+        if (Window.application() == .terminal and !self.popup_window and Window.other(self) == null) {
+            // The only terminal window stays, with a fresh shell.
             self.newShellTab(null) catch |err| {
                 std.debug.print("sketerm: replacement tab spawn failed: {s}\n", .{@errorName(err)});
             };
@@ -4475,11 +4493,10 @@ fn reserveNativeDragDestination(source: *Window, destination: *Window) !void {
     try destination.reserveAdoptionCapacity(source.panes.items.len);
 }
 
-/// GTK destroy of the toplevel. A primary without an heir: quit the
-/// whole app (it owns the IPC socket and layout persistence; orphaned
-/// secondaries would be half-functional). Any other: free the Zig-side
-/// Window once the destroy chain has unwound — its pages already tore
-/// down via the unmapped path in onPageDetached.
+/// GTK destroy of the toplevel. The program ends with its last window, of
+/// whatever kind; the Zig-side Window is freed once the destroy chain has
+/// unwound, its pages already torn down via the unmapped path in
+/// onPageDetached.
 fn onWindowDestroyed(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
     const self = cast.userData(Window, user);
     if (!self.destroying) {
@@ -4492,28 +4509,25 @@ fn onWindowDestroyed(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
         if (c.getenv("SKETERM_VERIFY_WINDOW_TEARDOWN") != null) c.abort();
         self.beginDestroy();
     }
-    if (self.is_primary) if (self.heirOf()) |heir| {
-        self.is_primary = false;
-        heir.is_primary = true;
-        Window.primary = heir;
-        if (self.ipc) |server| {
-            server.dispatch_ctx = @ptrCast(heir);
-            heir.ipc = server;
-            heir.ipc_path = self.ipc_path;
-            self.ipc = null;
-            self.ipc_path = null;
-        }
-    } else {
+    if (Window.dropdown == self) Window.dropdown = null;
+    const app = c.g_application_get_default();
+    if (app == null or isLastToplevel(self, @ptrCast(@alignCast(app)))) {
         @import("secondstart.zig").beginClose();
-        const app = c.g_application_get_default();
         if (app != null) c.g_application_quit(@ptrCast(@alignCast(app)));
-        return;
-    };
+    }
     // A theme flip before the idle must not walk destroyed pane widgets.
     self.detachGlobalSignals();
     self.next_retired = retired_windows;
     retired_windows = self;
     self.free_idle = c.g_idle_add(&deferredWindowFree, self);
+}
+
+fn isLastToplevel(self: *Window, app: *c.GtkApplication) bool {
+    var node = c.gtk_application_get_windows(app);
+    while (node != null) : (node = node.*.next) {
+        if (@intFromPtr(node.*.data) != @intFromPtr(self.app_window)) return false;
+    }
+    return true;
 }
 
 var retired_windows: ?*Window = null;

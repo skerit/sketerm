@@ -874,15 +874,16 @@ editor_keybind.sort_lines =
 
 ### Quake mode
 
-Applied to the primary window when `quake_enabled` is on; `sketerm
---toggle` shows or hides the running instance (bind it to a
-compositor shortcut). A hidden window keeps its tabs, panes and
-sessions; the toggle hides rather than minimizes, because a layer
+Applied to the program's first window when `quake_enabled` is on; `sketerm
+--toggle` shows or hides that window (bind it to a compositor
+shortcut). The other windows are ordinary ones and stay so: once the
+drop-down window was closed, the next `--toggle` opens a new one. A
+hidden window keeps its tabs, panes and sessions; the toggle hides rather than minimizes, because a layer
 surface cannot be minimized and Wayland has no unminimize request.
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `quake_enabled` | bool | `false` | With it on, the primary window is placed from the monitor instead of the 1000x700 default. Switching it on at runtime re-places a live window; switching it off after the window became a layer surface takes effect at the next start (there is no way back to a plain toplevel). |
+| `quake_enabled` | bool | `false` | With it on, the drop-down window is placed from the monitor instead of the 1000x700 default. Switching it on at runtime re-places a live window; switching it off after the window became a layer surface takes effect at the next start (there is no way back to a plain toplevel). |
 | `quake_monitor` | string | unset | `active`, `primary`, a 0-based index, or a connector name such as `DP-1`. Empty, and anything unrecognised, resolves to `active`. Under layer-shell `active` leaves the output to the compositor (the focused output on KWin and wlroots); on the fallback it is the monitor the window is on. |
 | `quake_edge` | enum | `top` | `top`, `bottom`, `left`, `right`. Real under wlr-layer-shell: the window is anchored to that edge and a partial size is centred along it. On the fallback it is recorded and moves nothing -- see below. |
 | `quake_width_percent` | float | `100.0` | Clamped 1..100, of the target monitor. |
@@ -892,7 +893,7 @@ Two placement paths, chosen at runtime by `gtk_layer_is_supported()`
 (the library is linked, the compositor decides):
 
 - **wlr-layer-shell** (KWin, sway, Hyprland, every wlroots
-  compositor), through gtk4-layer-shell: the primary window is a
+  compositor), through gtk4-layer-shell: the drop-down window is a
   layer surface on the OVERLAY layer (it shows over fullscreen
   windows too), keyboard mode ON_DEMAND (it takes focus when shown
   and gives it up when you click elsewhere), no exclusive zone,

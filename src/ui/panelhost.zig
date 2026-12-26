@@ -2397,7 +2397,7 @@ fn startPanelTab(
         "/bin/bash";
     var spawned_name_buf: [64]u8 = undefined;
     const spawned_name = Window.nextSessionName(&spawned_name_buf);
-    const ipc_path = relay.window.ipc_path orelse "";
+    const ipc_path = Window.controlPath();
     const wayland = if (c.getenv("WAYLAND_DISPLAY")) |display| std.mem.span(display) else "";
 
     var copies_owned = false;

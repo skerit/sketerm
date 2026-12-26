@@ -1068,9 +1068,9 @@ pub fn applyConfigChangeOpts(self: *Window, new_cfg: *const Config, opts: ApplyO
             c.gtk_paned_set_position(@ptrCast(self.content_box), self.config.tab_sidebar_width);
         }
     }
-    // Quake geometry: primary only, and a no-op while quake is off —
-    // so a reload never resizes an ordinary window under the user.
-    if (self.is_primary) self.applyQuakeGeometry();
+    // Quake geometry: the drop-down window only, and a no-op while quake is
+    // off — so a reload never resizes an ordinary window under the user.
+    self.applyQuakeGeometry();
 
     // Start or stop the watcher if this config flipped config_auto_reload.
     @import("configwatch.zig").afterApply(self);

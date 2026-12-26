@@ -10,14 +10,13 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const protocol = @import("protocol.zig");
 
-pub const DispatchFn = *const fn (ctx: *anyopaque, req: protocol.Request, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void;
+pub const DispatchFn = *const fn (req: protocol.Request, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void;
 
 pub const Server = struct {
     allocator: std.mem.Allocator,
     service: *c.GSocketService,
     /// NUL-terminated socket path, owned.
     path: [:0]u8,
-    dispatch_ctx: *anyopaque,
     dispatch: DispatchFn,
 
     pub fn deinit(self: *Server) void {
@@ -57,7 +56,6 @@ pub const WEB_SOCKET_PREFIX = "web-";
 pub fn start(
     allocator: std.mem.Allocator,
     path: [:0]u8,
-    dispatch_ctx: *anyopaque,
     dispatch: DispatchFn,
 ) !*Server {
     const dir_end = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.BadPath;
@@ -91,7 +89,6 @@ pub fn start(
         .allocator = allocator,
         .service = service,
         .path = path,
-        .dispatch_ctx = dispatch_ctx,
         .dispatch = dispatch,
     };
     _ = c.g_signal_connect_data(service, "incoming", @ptrCast(&onIncoming), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
@@ -207,7 +204,7 @@ fn handleLine(server: *Server, line: []const u8, out: *std.ArrayList(u8)) void {
         return;
     };
     defer parsed.deinit();
-    server.dispatch(server.dispatch_ctx, parsed.value, out, server.allocator);
+    server.dispatch(parsed.value, out, server.allocator);
     // Dispatch must always answer; guard against a silent fallthrough.
     if (out.items.len == 0) {
         protocol.writeErr(out, server.allocator, .failed, "internal: no response") catch {};

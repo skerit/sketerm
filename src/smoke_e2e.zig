@@ -41,6 +41,7 @@ const editorops_stage = @import("smoke/editorops.zig");
 const webkeys_stage = @import("smoke/webkeys.zig");
 const weblogin_stage = @import("smoke/weblogin.zig");
 const extrows_stage = @import("smoke/extrows.zig");
+const windows_stage = @import("smoke/windows.zig");
 const rigwin = @import("smoke/rigwin.zig");
 const filespane = @import("smoke/filespane.zig");
 const FilesPane = filespane.FilesPane;
@@ -835,7 +836,7 @@ const PARTS = [_]Part{
         stage(filesReuseStage, .{ .app, .sock, .rt }, "files reuse: a second file-manager tab on the same host rode the first one's connection"),
     } },
     .{ .name = "WEB_POPUP", .needs_web = true, .focus = true, .stages = &.{
-        stage(webPopupStage, .{ .app, .sock }, "web popups: focused popup-window, self-close, tab popup and user-tab stage passed"),
+        stage(webPopupStage, .{ .app, .sock }, "web popups: focused popup-window, self-close, tab popup, user-tab and closed-opener stage passed"),
     } },
     .{ .name = "VIEWER", .own_windows = true, .stages = &.{
         stage(viewerMenuStage, .{ .app, .rt, .wl }, "image viewer: the canvas menu by mouse and keyboard, the size the header says, Properties, and a window 500 wide"),
@@ -851,7 +852,10 @@ const PARTS = [_]Part{
     } },
     // `sketerm --toggle` against a window that was placed by quake config from its first map.
     .{ .name = "QUAKE", .config = QUAKE_CONFIG_LINE, .stages = &.{
-        stage(quakeToggleStage, .{ .app, .sock, .rt, .wl }, "quake: link order, placement, --toggle hide/show with the pane intact, and live reload passed"),
+        stage(quakeToggleStage, .{ .app, .sock, .rt, .wl }, "quake: link order, placement, --toggle hide/show with the pane intact, live reload, and a new window for one that was closed passed"),
+    } },
+    .{ .name = "WINDOWS", .stages = &.{
+        stage(closeEachWindowStage, .{ .app, .rt, .wl }, "windows: the first of several closed alone, the others kept their shells and the control socket, the last one ended the program, and a logout's windows all came back"),
     } },
     .{ .name = "WEB_SCREEN", .needs_web = true, .stages = &.{
         stage(webScreenStage, .{ .app, .sock }, "web screen: focused real-geometry stage passed"),
@@ -1949,6 +1953,11 @@ fn restoredFocusStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []co
     if (!wsAction(allocator, sock, "next_tab", null)) return "next_tab failed";
     if (!waitListed(allocator, app, sock, "\"focused\":true", true)) return "no pane of the restored tab got the keys";
     return if (wsFocusedPane(allocator, sock) == 4) null else "a restored tab gave the keys to its second pane";
+}
+
+/// Each window closes on its own (`smoke/windows.zig`).
+fn closeEachWindowStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
+    return windows_stage.stage(allocator, app, rt, wl, childAppId("e2ewindows"), &startProgram, &windows_stage.closeEach);
 }
 
 /// Wait until `list` has `needle`, or has it no more.
@@ -6883,10 +6892,23 @@ fn webPopupStage(allocator: std.mem.Allocator, app: *appdrive.App, sock: [:0]con
     }
     if (!webPaneTitled(allocator, sock, opener_pane, "e2e-got-popup")) return "the user-opened page is gone after its window.close()";
 
-    var close_buf: [96]u8 = undefined;
-    const close_req = std.fmt.bufPrint(&close_buf, "{{\"cmd\":\"close-pane\",\"pane\":{d}}}\n", .{opener_pane}) catch return "close-pane request";
-    if (roundtrip(allocator, sock, close_req)) |r| allocator.free(r);
-    _ = waitPaneGone(allocator, sock, opener_pane, 10_000);
+    // 5. The window it was opened from closes, and a popup stays. A page that
+    // called window.close() opens nothing any more: this is a new one.
+    const reopened = roundtrip(allocator, sock, open_req) orelse return "opening the opener page once more failed";
+    defer allocator.free(reopened);
+    const last_pane = parseNumAfter(reopened, "\"pane\":") orelse return "the opener reply named no pane once more";
+    pumpFor(app, 1_000);
+    app.focusWindow(gui_win) catch return "the opener window could not be activated once more";
+    if (waitPageColor(app, gui_win, .magenta, 20_000) == null) return "the opener page was not painted once more";
+    const stays = for (0..5) |_| {
+        app.clickEx(gui_win, magenta_pt.x, magenta_pt.y, 1, 100, 1) catch return "clicking the popup half once more failed";
+        if (waitNewToplevel(app, known, 6_000)) |id| break id;
+    } else return "the popup did not open once more";
+    app.closeWindow(gui_win) catch return "the opener window could not be asked to close";
+    if (!waitWindowGone(app, gui_win, 10_000)) return "the opener window did not close";
+    pumpFor(app, 500);
+    if (app.windowGone(stays)) return "the popup closed with the window it was opened from";
+    if (!waitPaneGone(allocator, sock, last_pane, 10_000)) return "the opener page outlived its window, or nobody answers the control socket";
     return null;
 }
 
@@ -18291,30 +18313,55 @@ fn quakeToggleStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
     const deadline = clock.nowMs() + 20_000;
     while (clock.nowMs() < deadline) {
         if (app.windowGeometry(back)) |size| {
-            if (size.w == 1920 and size.h == 270) return null;
+            if (size.w == 1920 and size.h == 270) break;
         }
         pumpFor(app, 100);
+    } else {
+        const last = app.windowGeometry(back) orelse return "the quake window vanished during the live reload";
+        return whyf("quake_height_percent = 25 was not applied live: window is {d}x{d}, wanted 1920x270", .{ last.w, last.h });
     }
-    const last = app.windowGeometry(back) orelse return "the quake window vanished during the live reload";
-    return whyf("quake_height_percent = 25 was not applied live: window is {d}x{d}, wanted 1920x270", .{ last.w, last.h });
+    return quakeClosed(app, wl, back);
+}
+
+/// Closing the drop-down window leaves the others what they are, and the next toggle makes a new one.
+fn quakeClosed(app: *appdrive.App, wl: [*:0]const u8, dropdown: u32) ?[]const u8 {
+    if (quakeStart(wl, &.{})) |why| return why;
+    const plain = quakeWaitShown(app, dropdown, 30_000) orelse return "a second start opened no window";
+    _ = app.waitIdle(300, 5_000);
+    const before = app.windowGeometry(plain) orelse return "the ordinary window has no size";
+    app.closeWindow(dropdown) catch return "the quake window could not be asked to close";
+    if (!waitWindowGone(app, dropdown, 10_000)) return "the quake window did not close";
+    pumpFor(app, 500);
+    const after = app.windowGeometry(plain) orelse return "closing the quake window closed the other window";
+    if (after.w != before.w or after.h != before.h)
+        return whyf("the ordinary window became {d}x{d} when the quake window closed", .{ after.w, after.h });
+    if (quakeToggle(wl)) |why| return why;
+    const fresh = quakeWaitShown(app, plain, 30_000) orelse return "--toggle after the close brought no quake window";
+    if (quakeExpectSize(app, fresh, 1920, 270)) |why| return why;
+    if (app.windowGone(plain)) return "--toggle hid the ordinary window";
+    return null;
 }
 
 /// `sketerm --toggle` as the user runs it: a second process that hands
 /// its command line to the primary instance over the session bus.
 fn quakeToggle(wl: [*:0]const u8) ?[]const u8 {
-    const pid = spawnSketermChild(g_app_id, wl, &.{"--toggle"});
-    if (pid <= 0) return "fork for --toggle failed";
+    return quakeStart(wl, &.{"--toggle"});
+}
+
+fn quakeStart(wl: [*:0]const u8, args: []const [*:0]const u8) ?[]const u8 {
+    const pid = spawnSketermChild(g_app_id, wl, args);
+    if (pid <= 0) return "fork for a second start failed";
     var status: c_int = 0;
     const deadline = clock.nowMs() + 30_000;
     while (clock.nowMs() < deadline) {
         if (c.waitpid(pid, &status, c.WNOHANG) == pid) {
             if (c.WIFEXITED(status) and c.WEXITSTATUS(status) == 0) return null;
-            return whyf("`sketerm --toggle` exited with status {d}", .{status});
+            return whyf("a second start exited with status {d}", .{status});
         }
         _ = c.usleep(50_000);
     }
     reap(pid, c.SIGKILL, 0);
-    return "`sketerm --toggle` did not exit (no primary instance reachable on the session bus?)";
+    return "a second start did not exit (the first program not reachable on the session bus?)";
 }
 
 /// The window's visible size (its xdg window geometry: GTK's CSD

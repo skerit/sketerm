@@ -15,7 +15,7 @@ const readfile = @import("util/readfile.zig");
 /// Ceiling for a serialized layout, both on save and on load. It is
 /// deliberately far above any plausible session: at 1MB a big session
 /// (many tabs, long titles, browser/editor state per pane) could reach
-/// it, and the shutdown auto-save (`winlayout.saveLayoutQuietly`) then
+/// it, and the auto-save at the end (`winsession.finish`) then
 /// dropped the user's whole session with one stderr line. The refusal
 /// past this point stays — the serialize is in-memory, so a runaway is
 /// cheap to refuse and expensive to write. Note `atomicwrite` reserves
@@ -111,6 +111,87 @@ pub const Layout = struct {
     /// Index among saved tabs, independent of pinning and skipped transient tabs.
     selected_tab: ?u32 = null,
 };
+
+/// One window of several, as a session of windows is written. `dropdown` is
+/// true when a file does not say: what wrote it knew one window only.
+pub const SavedWindow = struct {
+    width: i32 = 0,
+    height: i32 = 0,
+    maximized: bool = false,
+    dropdown: bool = true,
+    hidden: bool = false,
+    layout: Layout,
+};
+
+/// `last.json`: a `Layout` with the first window's tabs, which is all that an
+/// older version writes or reads, and the other windows beside it.
+const SessionFile = struct {
+    version: u32 = 2,
+    tabs: []const TabSpec,
+    selected_tab: ?u32 = null,
+    width: i32 = 0,
+    height: i32 = 0,
+    maximized: bool = false,
+    dropdown: bool = true,
+    hidden: bool = false,
+    windows: []const SavedWindow = &.{},
+};
+
+/// The windows of a file. `list` is never empty and lives in `file`.
+pub const Session = struct {
+    file: std.json.Parsed(SessionFile),
+    list: []const SavedWindow,
+
+    pub fn deinit(self: Session) void {
+        self.file.deinit();
+    }
+};
+
+/// The bytes of a session file; `windows` has at least one.
+pub fn sessionBytes(allocator: std.mem.Allocator, windows: []const SavedWindow) ![]u8 {
+    const first = windows[0];
+    const file: SessionFile = .{
+        .tabs = first.layout.tabs,
+        .selected_tab = first.layout.selected_tab,
+        .width = first.width,
+        .height = first.height,
+        .maximized = first.maximized,
+        .dropdown = first.dropdown,
+        .hidden = first.hidden,
+        .windows = windows[1..],
+    };
+    return std.json.Stringify.valueAlloc(allocator, file, .{ .whitespace = .indent_2 });
+}
+
+/// Write what `sessionBytes` or its like made: private, whole or not at all.
+pub fn writeBytes(path: []const u8, bytes: []const u8) !void {
+    if (bytes.len > MAX_FILE_BYTES) return error.TooLarge;
+    try makeParentDirs(path);
+    try atomicwrite.writeFileExact(path, bytes, 0o600);
+}
+
+/// @return error.BadFile as `load` does. A plain layout is one window.
+pub fn loadSession(allocator: std.mem.Allocator, path: []const u8) !Session {
+    const bytes = (try readfile.sized(allocator, path, MAX_FILE_BYTES)) orelse return error.BadFile;
+    defer allocator.free(bytes);
+    const file = try std.json.parseFromSlice(SessionFile, allocator, bytes, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    errdefer file.deinit();
+    const v = file.value;
+    const list = try file.arena.allocator().alloc(SavedWindow, 1 + v.windows.len);
+    list[0] = .{
+        .width = v.width,
+        .height = v.height,
+        .maximized = v.maximized,
+        .dropdown = v.dropdown,
+        .hidden = v.hidden,
+        .layout = .{ .version = v.version, .tabs = v.tabs, .selected_tab = v.selected_tab },
+    };
+    @memcpy(list[1..], v.windows);
+    return .{ .file = file, .list = list };
+}
 
 // NOTE: a `cwdOfPid` used to live here as well as in the daemon, and the
 // two drifted — the daemon's copy never grew a macOS branch, which broke
@@ -213,6 +294,38 @@ test "a saved layout keeps every field, and an older file gets the defaults of w
     }} }, old.value);
 }
 
+test "a session file keeps every window, reads as the first one's layout and an old layout is one window" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var td = pathz_util.TempDir.make("session") orelse return error.SkipZigTest;
+    defer td.remove();
+    const path = try std.fmt.allocPrint(a, "{s}/last.json", .{td.path()});
+
+    const full = try @import("util/testjson.zig").filled(TabSpec, a);
+    const windows = [_]SavedWindow{
+        .{ .width = 900, .height = 600, .dropdown = false, .layout = .{ .selected_tab = 1, .tabs = &.{ full, full } } },
+        .{ .maximized = true, .hidden = true, .layout = .{ .selected_tab = 0, .tabs = &.{full} } },
+        .{ .dropdown = false, .layout = .{ .tabs = &.{} } },
+    };
+    try writeBytes(path, try sessionBytes(a, &windows));
+    const saved = try loadSession(a, path);
+    defer saved.deinit();
+    try t.expectEqualDeep(@as([]const SavedWindow, &windows), saved.list);
+    // What a version without windows reads in it.
+    const first = try load(a, path);
+    defer first.deinit();
+    try t.expectEqualDeep(windows[0].layout, first.value);
+
+    try save(a, windows[0].layout, path);
+    const old = try loadSession(a, path);
+    defer old.deinit();
+    try t.expectEqual(@as(usize, 1), old.list.len);
+    try t.expect(old.list[0].dropdown);
+    try t.expectEqualDeep(windows[0].layout, old.list[0].layout);
+}
+
 test "layout save accepts the load limit and preserves the old file on rejection" {
     const t = std.testing;
     var tmpl = "/tmp/sketerm-layout-size-XXXXXX".*;
@@ -276,7 +389,7 @@ test "layout save accepts the load limit and preserves the old file on rejection
 
 test "a session far larger than any real one stays inside the size ceiling" {
     // The ceiling exists to refuse a runaway, not to lose a session: the
-    // shutdown auto-save (winlayout.saveLayoutQuietly) cannot report a
+    // auto-save at the end (winsession.finish) cannot report a
     // refusal beyond one stderr line, so the headroom must be provable
     // rather than assumed. 200 tabs x 8 durable panes with long paths,
     // commands, titles and session names is already implausible.

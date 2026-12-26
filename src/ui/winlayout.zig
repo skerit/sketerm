@@ -480,52 +480,18 @@ pub fn restoreLastClosed(self: *Window) void {
     _ = c.gtk_widget_grab_focus(@ptrCast(pane.surface.area));
 }
 
-/// Load the default last.json and rebuild tabs from it.
-pub fn loadLayoutDefault(self: *Window) !bool {
-    const path = try layout_mod.defaultSavePath(self.allocator);
-    defer self.allocator.free(path);
-    return restoreLastFile(self, path, winmod.showToast);
-}
-
-fn restoreLastFile(self: *Window, path: []const u8, comptime notify: fn (*Window, []const u8) void) !bool {
-    var incomplete = false;
-    defer if (incomplete) {
-        self.save_on_close = false;
-        notify(self, "Restore incomplete. Autosave is off to protect last.json. Use Save Layout to keep changes.");
-    };
-
-    var parsed = layout_mod.load(self.allocator, path) catch |err| {
-        std.debug.print("sketerm: cannot load layout from {s}: {s}\n", .{ path, @errorName(err) });
-        var buf: [4096]u8 = undefined;
-        const z = try pathZ(&buf, path);
-        const rc = c.access(z, c.F_OK);
-        incomplete = rc == 0 or std.posix.errno(rc) != .NOENT;
-        return false;
-    };
-    defer parsed.deinit();
-
-    const count = restoreTabsWithTree(self, parsed.value) catch |err| {
-        incomplete = true;
-        return err;
-    };
-    // Never replace a recoverable last.json with only the surviving tabs.
-    if (count < parsed.value.tabs.len) {
-        incomplete = true;
-        std.debug.print("sketerm: restored {d}/{d} tabs; preserving {s} on exit\n", .{ count, parsed.value.tabs.len, path });
-    }
-    return count != 0;
-}
-
+/// Open the windows of a layout file, the first one's tabs in this window.
+/// @return whether this window got any.
 pub fn loadLayoutFromPath(self: *Window, path: []const u8) !bool {
     if (std.mem.endsWith(u8, path, ".layout")) {
         return loadLayoutSimple(self, path);
     }
-    var parsed = layout_mod.load(self.allocator, path) catch |err| {
+    const session = layout_mod.loadSession(self.allocator, path) catch |err| {
         std.debug.print("sketerm: cannot load layout from {s}: {s}\n", .{ path, @errorName(err) });
         return false;
     };
-    defer parsed.deinit();
-    return try restoreTabsWithTree(self, parsed.value) != 0;
+    defer session.deinit();
+    return @import("winsession.zig").restore(self, session.list).first;
 }
 
 /// Spawn every TabSpec, then re-apply the saved tab-tree nesting +
@@ -982,25 +948,6 @@ pub fn loadLayoutAs(self: *Window) void {
         &onLoadLayoutDone,
         @ptrCast(self),
     ) catch return;
-}
-
-/// Save current state to the default path.
-pub fn saveLayoutToDefault(self: *Window) !void {
-    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const path = try layout_mod.defaultSavePath(arena);
-    const layout = try self.collectLayout(arena);
-    try layout_mod.save(self.allocator, layout, path);
-}
-
-/// Save current state to the default path. Non-fatal: a failure is
-/// logged, never raised. Runs at shutdown too, where a toast could
-/// not be seen and a dialog would block teardown - so stderr (the
-/// GUI's log channel) is the only report.
-pub fn saveLayoutQuietly(self: *Window) void {
-    saveLayoutToDefault(self) catch |err| logActionError("save_layout", err);
 }
 
 /// Duplicate the focused tab — spawn a new tab inheriting the
@@ -1608,39 +1555,4 @@ test "failed restores leave holes in saved selection and count only opened tabs"
     try testing.expect(restoredPages(&pages, 1).selected == page);
     try testing.expect(restoredPages(&pages, 0).selected == null);
     try testing.expect(restoredPages(&pages, 2).selected == null);
-}
-
-test "a missing last.json allows autosave, an unrestorable tab protects the existing file" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/sketerm/last.json", .{&tmp.sub_path});
-    defer testing.allocator.free(path);
-
-    // Both paths must stop before a GTK widget or daemon is needed.
-    var win: Window = undefined;
-    win.allocator = testing.allocator;
-    win.tab_forest = winmod.TabForest.init(testing.allocator);
-    defer win.tab_forest.deinit();
-    win.save_on_close = true;
-    const Notice = struct {
-        var count: usize = 0;
-        var message: []const u8 = "";
-
-        fn record(_: *Window, text: []const u8) void {
-            count += 1;
-            message = text;
-        }
-    };
-    try testing.expect(!try restoreLastFile(&win, path, Notice.record));
-    try testing.expectEqual(@as(usize, 0), Notice.count);
-    try testing.expect(win.save_on_close);
-
-    var tab = nestedSpec(null, false);
-    tab.tree.pane.command = &.{};
-    try layout_mod.save(testing.allocator, .{ .tabs = &.{tab}, .selected_tab = 0 }, path);
-    try testing.expect(!try restoreLastFile(&win, path, Notice.record));
-    try testing.expectEqual(@as(usize, 1), Notice.count);
-    try testing.expect(std.mem.indexOf(u8, Notice.message, "last.json") != null);
-    try testing.expect(std.mem.indexOf(u8, Notice.message, "Save Layout") != null);
-    try testing.expect(!win.save_on_close);
 }

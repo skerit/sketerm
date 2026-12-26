@@ -41,7 +41,7 @@ pub fn toggleQuake(self: *Window) void {
 /// included its header, so every layer call sits behind this.
 const quake_layer_shell = @hasDecl(c, "gtk_layer_init_for_window");
 
-/// Place the primary window per the `quake_*` config: through the
+/// Place the drop-down window per the `quake_*` config: through the
 /// layer surface when the compositor has wlr-layer-shell, else the
 /// xdg-toplevel fallback (size, plus `fullscreen_on_monitor` at
 /// full coverage -- the one GTK4 call that names a monitor; the
@@ -52,7 +52,7 @@ const quake_layer_shell = @hasDecl(c, "gtk_layer_init_for_window");
 /// became a layer surface stays one until the next start, which
 /// is said on stderr.
 pub fn applyQuakeGeometry(self: *Window) void {
-    if (!self.is_primary) return;
+    if (self != Window.dropdown) return;
     const window: *c.GtkWindow = @ptrCast(@alignCast(self.app_window));
     if (!self.config.quake_enabled) {
         if (quakeIsLayerWindow(window)) {

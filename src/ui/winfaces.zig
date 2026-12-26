@@ -210,7 +210,12 @@ pub fn openWebTabs(self: *Window, urls: []const []u8, route: ?[]const u8) !void 
 /// The addresses another program hands to the running browser: pages of the
 /// window used last, which comes forward.
 pub fn openWebLinks(self: *Window, urls: []const []u8, route: ?[]const u8) !void {
-    const win = @import("remotectl.zig").activeOrSelf(self);
+    const active = @import("remotectl.zig").activeOrSelf(self);
+    // Not in a login window or whatever else a page opened.
+    const win = if (!active.popup_window) active else Window.other(null) orelse {
+        _ = try self.openWebWindow(urls, route);
+        return;
+    };
     const pane = if (route == null and win.browserPagesInSidebar()) win.selectedTabPane() else null;
     if (if (pane) |p| @import("webgroup.zig").Group.fromPane(p) else null) |group| {
         for (urls) |url| group.setActive(try group.newPage(url, null));
@@ -362,48 +367,17 @@ pub fn paneDirtyCount(pane: *Pane) usize {
     return ev.dirtyCount();
 }
 
-/// The window that takes the primary's place when this one closes. In
-/// the file manager and the browser every window is like the next, so
-/// closing the first one must not take the others along. Null in a
-/// terminal, where the primary's tabs are the saved layout, and when no
-/// other window is left.
-pub fn heirOf(self: *Window) ?*Window {
-    if (!Window.filesIdentity() and !Window.webIdentity()) return null;
-    const app: ?*c.GtkApplication = @ptrCast(@alignCast(c.g_application_get_default()));
-    const wins = Window.liveWindows(self.allocator, app) catch return null;
-    defer self.allocator.free(wins);
-    for (wins) |w| {
-        if (w != self and !w.destroying and !w.popup_window) return w;
-    }
-    return null;
-}
+/// What closing this window ends. `shells` counts the ones the user knows of
+/// (`Pane.shellKnown`): closing two folders side by side asked about "2 shells".
+pub const CloseToll = struct { shells: usize = 0, dirty: usize = 0 };
 
-/// `shells` counts the ones the user knows of (`Pane.shellKnown`):
-/// closing two folders side by side asked about "2 shells".
-pub const CloseToll = struct { windows: usize = 0, shells: usize = 0, dirty: usize = 0 };
-
-/// What closing this window ends. Closing a primary without an heir
-/// quits the application, so its toll counts every other window too.
 pub fn closeToll(self: *Window) CloseToll {
     var toll: CloseToll = .{};
-    addToll(&toll, self);
-    if (!self.is_primary or self.heirOf() != null) return toll;
-    const app: ?*c.GtkApplication = @ptrCast(@alignCast(c.g_application_get_default()));
-    const wins = Window.liveWindows(self.allocator, app) catch return toll;
-    defer self.allocator.free(wins);
-    for (wins) |w| {
-        // A web popup holds one engine-opened page and never prompts.
-        if (w != self and !w.popup_window) addToll(&toll, w);
-    }
-    return toll;
-}
-
-fn addToll(toll: *CloseToll, win: *Window) void {
-    toll.windows += 1;
-    for (win.panes.items) |p| {
+    for (self.panes.items) |p| {
         toll.shells += @intFromBool(p.shellKnown());
         toll.dirty += paneDirtyCount(p);
     }
+    return toll;
 }
 
 /// Put a browser face on `pane` itself (`sketerm files --here`):

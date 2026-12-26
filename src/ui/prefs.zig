@@ -2477,8 +2477,8 @@ fn windowPage(page: *c.AdwPreferencesPage, ctx: *Ctx) void {
     // Quake mode.
     const quake_group = c.adw_preferences_group_new();
     c.adw_preferences_group_set_title(@ptrCast(@alignCast(quake_group)), "Quake mode");
-    c.adw_preferences_group_set_description(@ptrCast(@alignCast(quake_group)), "Size the primary window from a monitor instead of the 1000x700 default, for a drop-down terminal toggled with `sketerm --toggle`.");
-    addSwitchRow(@ptrCast(@alignCast(quake_group)), ctx, "Enabled", "Apply the geometry below to the primary window.", &ctx.cfg.quake_enabled, applyOnly);
+    c.adw_preferences_group_set_description(@ptrCast(@alignCast(quake_group)), "Size the first window from a monitor instead of the 1000x700 default, for a drop-down terminal toggled with `sketerm --toggle`.");
+    addSwitchRow(@ptrCast(@alignCast(quake_group)), ctx, "Enabled", "Apply the geometry below to that window.", &ctx.cfg.quake_enabled, applyOnly);
     addEntryRowString(@ptrCast(@alignCast(quake_group)), ctx, "Monitor (active / primary / index / connector)", "", &ctx.cfg.quake_monitor, applyOnly);
     addQuakeEdgeRow(@ptrCast(@alignCast(quake_group)), ctx);
     addSpinRowF32Step(@ptrCast(@alignCast(quake_group)), ctx, "Width (% of monitor)", "", 1.0, 100.0, 5.0, 0, &ctx.cfg.quake_width_percent, applyOnly);

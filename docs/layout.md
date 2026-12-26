@@ -193,9 +193,16 @@ then `/tmp`), plus whatever the user picks explicitly:
 
 | Path             | Written by                                  | Read by                               |
 |------------------|---------------------------------------------|---------------------------------------|
-| `last.json`      | auto-save on clean exit, and the `save_layout` action | `--restore`                  |
+| `last.json`      | auto-save when the last window closes, and the `save_layout` action | `--restore`    |
 | `default.json`   | the `save_default_layout` action            | startup, when neither flag was passed |
 | any path         | the `save_layout_as` action                 | `--layout <path>` / `load_layout`     |
+
+`last.json` holds every window: its first one as the plain layout above,
+so that an older version still reads it, plus `width`, `height`,
+`maximized`, `dropdown` and `hidden`, and the others in `windows`, each
+`{width, height, maximized, dropdown, hidden, layout}`. A file without
+`windows` is one window. The other two files hold one window's tabs, and
+`--layout` opens either kind.
 
 Crash (uncaught signal) does not save. `--no-save` disables the
 auto-save entirely, and it is skipped for `files` and `web` mode

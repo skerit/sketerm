@@ -1307,7 +1307,7 @@ pub const Config = struct {
     // Quake mode (`sketerm --toggle`). Off by default: with it on,
     // the primary window is sized from the monitor instead of the
     // 1000x700 default.
-    /// Apply the quake geometry below to the primary window.
+    /// Apply the quake geometry below to the first window.
     quake_enabled: bool = false,
     /// Which monitor to drop onto: "active" (the one the window is
     /// on), "primary", a 0-based index, or a connector name ("DP-1").
