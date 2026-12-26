@@ -260,6 +260,16 @@ pub fn unreachableLine(stderr: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Whether ssh's stderr says that the login itself was turned down, which
+/// the same login will be again. Only ssh puts what it tried in brackets: a
+/// shell says "Permission denied" of a program it may not run.
+pub fn loginRefused(stderr: []const u8) bool {
+    for ([_][]const u8{ "Permission denied (", "Host key verification failed", "Too many authentication failures", "Authentication failed" }) |words| {
+        if (std.mem.indexOf(u8, stderr, words) != null) return true;
+    }
+    return false;
+}
+
 /// Moves sketerm's ControlPath directory (default `~/.ssh`), so a test can
 /// run masters the user's own sessions never see.
 pub const CONTROL_DIR_ENV = "SKETERM_SSH_CONTROL_DIR";
@@ -626,6 +636,10 @@ test "an unreachable host is told apart from a host that answered" {
     try t.expect(unreachableLine("Connection timed out during banner exchange\nConnection to 10.0.0.1 port 22 timed out\n") != null);
     // The host answered: auth, a missing command, nothing at all.
     try t.expect(unreachableLine("me@box: Permission denied (publickey).\n") == null);
+    try t.expect(loginRefused("Welcome\nme@box: Permission denied (publickey).\n"));
+    try t.expect(!loginRefused("sh: 1: /home/me/.cache/sketerm/mux/sketerm-mux-1: Permission denied\n"));
+    try t.expect(!loginRefused("ssh: connect to host box port 22: No route to host"));
+    try t.expect(!loginRefused(""));
     try t.expect(unreachableLine("sh: 1: sketerm-mux: not found\n") == null);
     try t.expect(unreachableLine("") == null);
 }

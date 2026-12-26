@@ -59,14 +59,6 @@ pub const Redial = struct {
     }
 };
 
-/// Whether ssh said that this login will not work by trying again.
-pub fn loginRefused(said: []const u8) bool {
-    for ([_][]const u8{ "Permission denied", "Host key verification failed", "Too many authentication failures" }) |words| {
-        if (std.mem.indexOf(u8, said, words) != null) return true;
-    }
-    return false;
-}
-
 /// Whether a signal that ends the wait of a program is pending, from its `/proc/<tid>/status`.
 /// The kernel reports every signal, but a finished child or a resized window must not break off
 /// a save. A signal that kills shows up as SIGKILL, whatever it was.
@@ -262,9 +254,6 @@ test "dialing starts without a pause, slows down, and stops knocking where the k
     for (0..10) |_| _ = r.pause(limits, 1_000, 20_000, false);
     try t.expectEqual(@as(i64, 30_000), r.pause(limits, 1_000, 900_000, false));
     try t.expectEqual(REFUSED_MS, r.pause(limits, 1_000, 1_050, true));
-    try t.expect(loginRefused("me@box: Permission denied (publickey)."));
-    try t.expect(!loginRefused("ssh: connect to host box port 22: No route to host"));
-    try t.expect(!loginRefused(""));
 }
 
 test "what an older daemon made is narrowed to what was asked for, and never widened for somebody else" {

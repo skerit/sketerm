@@ -24,6 +24,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const log = @import("log.zig");
 const muxclient = @import("client.zig");
+const sshroute = @import("sshroute.zig");
 const peermail = @import("peermail.zig");
 const peeraddr = @import("../ipc/peeraddr.zig");
 const wire = @import("wire.zig");
@@ -88,14 +89,9 @@ pub const DialWhy = struct { why: PeerLinkWhy, detail: []const u8 };
 pub fn dialWhy(err_name: []const u8, unreachable_line: []const u8, route_failure: []const u8, said: []const u8) DialWhy {
     if (unreachable_line.len > 0) return .{ .why = .@"unreachable", .detail = unreachable_line };
     if (route_failure.len > 0) return .{ .why = .dial_failed, .detail = route_failure };
-    for (AUTH_REFUSALS) |needle| {
-        if (std.mem.indexOf(u8, said, needle) != null) return .{ .why = .auth_failed, .detail = said };
-    }
+    if (sshroute.loginRefused(said)) return .{ .why = .auth_failed, .detail = said };
     return .{ .why = .dial_failed, .detail = if (said.len > 0) said else err_name };
 }
-
-/// What ssh writes when it reached the host and the login failed.
-const AUTH_REFUSALS = [_][]const u8{ "Permission denied", "Host key verification failed", "Too many authentication failures", "Authentication failed" };
 
 /// The detail of an `unsupported` link: the far daemon's version, and
 /// what it lacks.

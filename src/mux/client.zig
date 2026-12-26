@@ -1077,11 +1077,19 @@ pub const Conn = struct {
             .ssh => ssh_connect(allocator, remote.host, options),
             .tor => tor_connect(allocator, remote.host, options),
             .auto => auto_udp_connect(allocator, remote.host, options) catch |udp_err| blk: {
+                if (sshSaidNo(udp_err)) return udp_err;
                 var conn = try ssh_connect(allocator, remote.host, options);
                 conn.udp_error = udp_err;
                 break :blk conn;
             },
         };
+    }
+
+    /// Whether ssh failed for a reason that another try right away meets
+    /// again. Each try is one more login, and a server can lock out who
+    /// fails too often.
+    fn sshSaidNo(err: anyerror) bool {
+        return err == error.HostUnreachable or err == error.LoginRefused;
     }
 
     /// Human-readable cause for an automatic UDP -> SSH downgrade.
@@ -1320,6 +1328,11 @@ pub const Conn = struct {
         }
         push(&argv, &argc, null);
 
+        // What ssh said, as in `connectSshOnceUsing`.
+        const err_fd = scratchFile();
+        defer if (err_fd >= 0) {
+            _ = c.close(err_fd);
+        };
         const pid = c.fork();
         if (pid < 0) {
             _ = c.close(pipe_fds[0]);
@@ -1331,6 +1344,7 @@ pub const Conn = struct {
         }
         if (pid == 0) {
             _ = c.dup2(pipe_fds[1], 1);
+            if (err_fd >= 0) _ = c.dup2(err_fd, 2);
             _ = c.close(pipe_fds[0]);
             _ = c.close(pipe_fds[1]);
             if (in_fds[0] >= 0) {
@@ -1395,7 +1409,7 @@ pub const Conn = struct {
         }
         _ = c.close(pipe_fds[0]);
         reapBootstrapChild(pid);
-        const ann = announce orelse return error.SshTransportFailed;
+        const ann = announce orelse return sshBroke(err_fd);
         const parsed_ann = rudp.parseAnnounce(ann) orelse return error.SshTransportFailed;
         var port_buf: [8]u8 = undefined;
         const port = std.fmt.bufPrint(&port_buf, "{d}", .{parsed_ann.port}) catch unreachable;
@@ -1554,16 +1568,15 @@ pub const Conn = struct {
             // transient sshd stall on the first attempt must not
             // demote every remaining attempt to fast "command not
             // found" failures.
-            // A host ssh cannot reach at all does not answer a retry either.
             if (prepared) |p| {
                 if (connectSshOnceUsing(allocator, &plan, p.path, 20_000, options.ssh_master)) |conn| return conn else |err| {
-                    if (err == error.HostUnreachable) return err;
+                    if (sshSaidNo(err)) return err;
                 }
             }
             if (connectSshOnceUsing(allocator, &plan, null, 20_000, options.ssh_master)) |conn| {
                 return conn;
             } else |err| {
-                if (err == error.HostUnreachable or attempt + 1 >= 3) return err;
+                if (sshSaidNo(err) or attempt + 1 >= 3) return err;
                 _ = c.usleep(400_000);
             }
         }
@@ -1597,7 +1610,7 @@ pub const Conn = struct {
         defer if (prepared) |*p| p.deinit();
         if (prepared) |p| {
             if (connectSshOnceUsing(allocator, &plan, p.path, 5_000, options.ssh_master)) |conn| return conn else |err| {
-                if (err == error.HostUnreachable) return err;
+                if (sshSaidNo(err)) return err;
             }
         }
         return connectSshOnceUsing(allocator, &plan, null, 15_000, options.ssh_master);
@@ -1784,13 +1797,15 @@ pub const Conn = struct {
     }
 
     /// A direct ssh connect failed: `HostUnreachable` (noted for
-    /// `sshUnreachable`) when ssh could not reach it at all.
+    /// `sshUnreachable`) when ssh could not reach it at all, `LoginRefused`
+    /// when it was not let in.
     fn sshBroke(err_fd: c_int) anyerror {
         var buf: [1024]u8 = undefined;
         const said = scratchRead(err_fd, &buf);
         const kept = std.fmt.bufPrint(&ssh_said_buf, "{s}", .{tailLine(said)}) catch ssh_said_buf[0..];
         ssh_said_len = kept.len;
-        const line = sshroute.unreachableLine(said) orelse return error.SshTransportFailed;
+        const line = sshroute.unreachableLine(said) orelse
+            return if (sshroute.loginRefused(said)) error.LoginRefused else error.SshTransportFailed;
         const text = std.fmt.bufPrint(&ssh_unreachable_buf, "{s}", .{line}) catch ssh_unreachable_buf[0..];
         ssh_unreachable_len = text.len;
         return error.HostUnreachable;
@@ -3262,6 +3277,39 @@ test "UDP bootstrap sends the punch line with the pre-bound port on ssh stdin" {
     const nl = std.mem.indexOfScalar(u8, line[0..n], '\n') orelse return error.TestUnexpectedResult;
     const port = punch.parseLine(line[0 .. nl + 1]) orelse return error.TestUnexpectedResult;
     try std.testing.expect(port != 0);
+}
+
+test "a computer that does not let us in is asked once" {
+    const t = std.testing;
+    const writeFile = @import("../util/atomicwrite.zig").writeFile;
+    const td = @import("../util/pathz.zig").TempDir.make("refused") orelse return error.SkipZigTest;
+    defer td.remove();
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ssh = try std.fmt.allocPrintSentinel(arena, "{s}/ssh", .{td.path()}, 0);
+    var saved: EnvSave = .{};
+    try saved.override("SKETERM_SSH", ssh.ptr);
+    defer saved.restore();
+    for ([_]struct { said: []const u8, err: anyerror, logins: usize }{
+        .{ .said = "ssh: connect to host once port 22: Connection refused", .err = error.HostUnreachable, .logins = 1 },
+        .{ .said = "me@once: Permission denied (publickey).", .err = error.LoginRefused, .logins = 1 },
+        // A server too busy for more may let the next one in: one for UDP, three over SSH.
+        .{ .said = "Connection closed by 10.1.2.3 port 22", .err = error.SshTransportFailed, .logins = 4 },
+    }, 0..) |case, i| {
+        const log = try std.fmt.allocPrint(arena, "{s}/logins-{d}", .{ td.path(), i });
+        try writeFile(ssh, try std.fmt.allocPrint(arena,
+            \\#!/bin/sh
+            \\if [ "$1" = "-G" ]; then echo 'hostname 127.0.0.1'; exit 0; fi
+            \\echo login >> '{s}'
+            \\echo '{s}' >&2
+            \\exit 255
+            \\
+        , .{ log, case.said }), 0o755);
+        try t.expectError(case.err, Conn.connectRemote(t.allocator, "once", .{}));
+        const logins = try @import("../util/readfile.zig").cappedAlloc(arena, log, 4096);
+        try t.expectEqual(case.logins, std.mem.count(u8, logins, "login"));
+    }
 }
 
 test "ssh -G output without a hostname yields no target" {

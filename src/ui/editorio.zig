@@ -414,6 +414,7 @@ const IoJob = struct {
         const who = host orelse "the session daemon";
         self.setErr(switch (err) {
             error.HostUnreachable => std.fmt.bufPrint(&buf, "{s} does not answer", .{who}) catch "the computer does not answer",
+            error.LoginRefused => std.fmt.bufPrint(&buf, "{s} refused the login", .{who}) catch "the computer refused the login",
             error.Timeout => std.fmt.bufPrint(&buf, "{s} took too long to answer", .{who}) catch "no answer in time",
             else => @errorName(err),
         });

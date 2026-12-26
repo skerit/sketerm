@@ -37,6 +37,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("c.zig").c;
 const muxclient = @import("mux/client.zig");
+const sshroute = @import("mux/sshroute.zig");
 const fsdrive = @import("ipc/fsdrive.zig");
 const platform = @import("util/platform.zig");
 const Backoff = @import("util/backoff.zig").Backoff;
@@ -165,7 +166,7 @@ pub const Dialer = struct {
 
     /// The last failure will not go away by itself.
     fn refused() bool {
-        return outage.loginRefused(muxclient.sshSaid()) or outage.loginRefused(muxclient.routeFailure());
+        return sshroute.loginRefused(muxclient.sshSaid()) or sshroute.loginRefused(muxclient.routeFailure());
     }
 };
 
