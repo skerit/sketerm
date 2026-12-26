@@ -762,92 +762,81 @@ test "cosmetic: an empty engine hides nothing" {
     try std.testing.expectEqual(@as(usize, 0), css.len);
 }
 
-test "host-anchored rule blocks the host and its subdomains only" {
-    var e = try testEngine("||ads.example^\n");
-    defer e.deinit();
-    try std.testing.expect(e.match(testReq("http://ads.example/banner.png", "site.test", .image)));
-    try std.testing.expect(e.match(testReq("https://sub.ads.example/x", "site.test", .script)));
-    try std.testing.expect(e.match(testReq("https://ads.example:8080/x", "site.test", .script)));
-    // Not a subdomain, just a suffix string.
-    try std.testing.expect(!e.match(testReq("http://notads.example/banner.png", "site.test", .image)));
-    try std.testing.expect(!e.match(testReq("http://ads.example.evil/banner.png", "site.test", .image)));
-}
+/// One list and what it makes of requests: address, page's host, kind, blocked?
+const MatchCase = struct { list: []const u8, requests: []const struct { []const u8, []const u8, RType, bool } };
 
-test "host anchor with a path pattern" {
-    var e = try testEngine("||example.com/tracker/*\n");
-    defer e.deinit();
-    try std.testing.expect(e.match(testReq("https://example.com/tracker/pixel.gif", "a.test", .image)));
-    try std.testing.expect(!e.match(testReq("https://example.com/content/pixel.gif", "a.test", .image)));
-}
-
-test "plain substring and wildcard rules" {
-    var e = try testEngine(
-        \\/ad_pixel.
-        \\banner*install
-    );
-    defer e.deinit();
-    try std.testing.expect(e.match(testReq("http://x.test/ad_pixel.gif", "", .image)));
-    try std.testing.expect(!e.match(testReq("http://x.test/ad_pixels/no", "", .image)));
-    try std.testing.expect(e.match(testReq("http://x.test/banner/big/install.js", "", .script)));
-    try std.testing.expect(!e.match(testReq("http://x.test/install/banner.js", "", .script)));
-}
-
-test "start and end anchors" {
-    var e = try testEngine(
-        \\|http://track.
-        \\.swf|
-    );
-    defer e.deinit();
-    try std.testing.expect(e.match(testReq("http://track.test/x", "", .other)));
-    try std.testing.expect(!e.match(testReq("http://a.test/http://track.", "", .other)));
-    try std.testing.expect(e.match(testReq("http://a.test/movie.swf", "", .other)));
-    try std.testing.expect(!e.match(testReq("http://a.test/movie.swf?x=1", "", .other)));
-}
-
-test "separator ^ matches separators and the end, not word chars" {
-    var e = try testEngine("||example.com^ad^\n");
-    defer e.deinit();
-    try std.testing.expect(e.match(testReq("http://example.com/ad/1", "", .image)));
-    try std.testing.expect(e.match(testReq("http://example.com/ad", "", .image)));
-    try std.testing.expect(!e.match(testReq("http://example.com/admin", "", .image)));
-}
-
-test "type options include and negate" {
-    var e = try testEngine(
-        \\||scripts.test^$script
-        \\||noimg.test^$~image
-    );
-    defer e.deinit();
-    try std.testing.expect(e.match(testReq("http://scripts.test/a.js", "", .script)));
-    try std.testing.expect(!e.match(testReq("http://scripts.test/a.png", "", .image)));
-    try std.testing.expect(e.match(testReq("http://noimg.test/a.js", "", .script)));
-    try std.testing.expect(!e.match(testReq("http://noimg.test/a.png", "", .image)));
-}
-
-test "a typeless rule does not block a top-level document" {
-    var e = try testEngine(
-        \\||blocked.test^
-        \\||alsodoc.test^$document
-    );
-    defer e.deinit();
-    try std.testing.expect(!e.match(testReq("http://blocked.test/", "", .document)));
-    try std.testing.expect(e.match(testReq("http://blocked.test/x.js", "", .script)));
-    try std.testing.expect(e.match(testReq("http://alsodoc.test/", "", .document)));
-}
-
-test "third-party and first-party options" {
-    var e = try testEngine(
-        \\||cdn.test^$third-party
-        \\||self.test^$~third-party
-    );
-    defer e.deinit();
-    // cdn.test embedded by another site: third-party, blocked.
-    try std.testing.expect(e.match(testReq("http://cdn.test/x.js", "site.example", .script)));
-    // cdn.test on its own pages (same registrable domain): first-party.
-    try std.testing.expect(!e.match(testReq("http://cdn.test/x.js", "www.cdn.test", .script)));
-    // ~third-party = first-party only.
-    try std.testing.expect(e.match(testReq("http://self.test/x.js", "self.test", .script)));
-    try std.testing.expect(!e.match(testReq("http://self.test/x.js", "other.example", .script)));
+test "a list blocks what its rules name and nothing beside it" {
+    for ([_]MatchCase{
+        // A host anchor: the host and its subdomains, no suffix or prefix string.
+        .{ .list = "||ads.example^", .requests = &.{
+            .{ "http://ads.example/banner.png", "site.test", .image, true },
+            .{ "https://sub.ads.example/x", "site.test", .script, true },
+            .{ "https://ads.example:8080/x", "site.test", .script, true },
+            .{ "http://notads.example/banner.png", "site.test", .image, false },
+            .{ "http://ads.example.evil/banner.png", "site.test", .image, false },
+        } },
+        .{ .list = "||example.com/tracker/*", .requests = &.{
+            .{ "https://example.com/tracker/pixel.gif", "a.test", .image, true },
+            .{ "https://example.com/content/pixel.gif", "a.test", .image, false },
+        } },
+        // Plain substrings and wildcards.
+        .{ .list = "/ad_pixel.\nbanner*install", .requests = &.{
+            .{ "http://x.test/ad_pixel.gif", "", .image, true },
+            .{ "http://x.test/ad_pixels/no", "", .image, false },
+            .{ "http://x.test/banner/big/install.js", "", .script, true },
+            .{ "http://x.test/install/banner.js", "", .script, false },
+        } },
+        // Start and end anchors.
+        .{ .list = "|http://track.\n.swf|", .requests = &.{
+            .{ "http://track.test/x", "", .other, true },
+            .{ "http://a.test/http://track.", "", .other, false },
+            .{ "http://a.test/movie.swf", "", .other, true },
+            .{ "http://a.test/movie.swf?x=1", "", .other, false },
+        } },
+        // ^ is a separator or the end, never a word character.
+        .{ .list = "||example.com^ad^", .requests = &.{
+            .{ "http://example.com/ad/1", "", .image, true },
+            .{ "http://example.com/ad", "", .image, true },
+            .{ "http://example.com/admin", "", .image, false },
+        } },
+        .{ .list = "||scripts.test^$script\n||noimg.test^$~image", .requests = &.{
+            .{ "http://scripts.test/a.js", "", .script, true },
+            .{ "http://scripts.test/a.png", "", .image, false },
+            .{ "http://noimg.test/a.js", "", .script, true },
+            .{ "http://noimg.test/a.png", "", .image, false },
+        } },
+        // Without a type a rule leaves top-level documents alone.
+        .{ .list = "||blocked.test^\n||alsodoc.test^$document", .requests = &.{
+            .{ "http://blocked.test/", "", .document, false },
+            .{ "http://blocked.test/x.js", "", .script, true },
+            .{ "http://alsodoc.test/", "", .document, true },
+        } },
+        // Third-party: not the same registrable domain as the page.
+        .{ .list = "||cdn.test^$third-party\n||self.test^$~third-party", .requests = &.{
+            .{ "http://cdn.test/x.js", "site.example", .script, true },
+            .{ "http://cdn.test/x.js", "www.cdn.test", .script, false },
+            .{ "http://self.test/x.js", "self.test", .script, true },
+            .{ "http://self.test/x.js", "other.example", .script, false },
+        } },
+        .{ .list = "||wide.test^$domain=news.example|~sports.news.example", .requests = &.{
+            .{ "http://wide.test/x.js", "news.example", .script, true },
+            .{ "http://wide.test/x.js", "www.news.example", .script, true },
+            .{ "http://wide.test/x.js", "sports.news.example", .script, false },
+            .{ "http://wide.test/x.js", "other.example", .script, false },
+        } },
+        .{ .list = "||ads.test^\n@@||ads.test/allowed/*", .requests = &.{
+            .{ "http://ads.test/banner.png", "", .image, true },
+            .{ "http://ads.test/allowed/banner.png", "", .image, false },
+        } },
+        .{ .list = "", .requests = &.{.{ "http://ads.test/x.png", "a.test", .image, false }} },
+    }) |case| {
+        var e = try testEngine(case.list);
+        defer e.deinit();
+        for (case.requests) |req| {
+            errdefer std.debug.print("{s}\n  {s} on '{s}' as {t}\n", .{ case.list, req[0], req[1], req[2] });
+            try std.testing.expectEqual(req[3], e.match(testReq(req[0], req[1], req[2])));
+        }
+    }
 }
 
 test "registrable-domain approximation groups subdomains and co.uk" {
@@ -855,25 +844,6 @@ test "registrable-domain approximation groups subdomains and co.uk" {
     try std.testing.expect(!sameSite("one.com", "two.com"));
     try std.testing.expect(sameSite("shop.acme.co.uk", "www.acme.co.uk"));
     try std.testing.expect(!sameSite("acme.co.uk", "other.co.uk"));
-}
-
-test "domain= limits by document host, with exclusions" {
-    var e = try testEngine("||wide.test^$domain=news.example|~sports.news.example\n");
-    defer e.deinit();
-    try std.testing.expect(e.match(testReq("http://wide.test/x.js", "news.example", .script)));
-    try std.testing.expect(e.match(testReq("http://wide.test/x.js", "www.news.example", .script)));
-    try std.testing.expect(!e.match(testReq("http://wide.test/x.js", "sports.news.example", .script)));
-    try std.testing.expect(!e.match(testReq("http://wide.test/x.js", "other.example", .script)));
-}
-
-test "@@ exception overrides a block" {
-    var e = try testEngine(
-        \\||ads.test^
-        \\@@||ads.test/allowed/*
-    );
-    defer e.deinit();
-    try std.testing.expect(e.match(testReq("http://ads.test/banner.png", "", .image)));
-    try std.testing.expect(!e.match(testReq("http://ads.test/allowed/banner.png", "", .image)));
 }
 
 test "unsupported options drop the whole rule" {
@@ -914,10 +884,4 @@ test "hostOf and hostEndIn handle ports, credentials and no authority" {
     try std.testing.expectEqualStrings("example.com", hostOf("http://user:pw@example.com:8080/x"));
     try std.testing.expectEqualStrings("", hostOf("data:text/html,hi"));
     try std.testing.expectEqual(@as(?usize, null), hostEndIn("about:blank"));
-}
-
-test "an empty engine blocks nothing" {
-    var e = Engine.init(std.testing.allocator);
-    defer e.deinit();
-    try std.testing.expect(!e.match(testReq("http://ads.test/x.png", "a.test", .image)));
 }
