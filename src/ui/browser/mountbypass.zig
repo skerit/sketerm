@@ -148,15 +148,19 @@ fn dropProbe(self: *BrowserView, probe: *Probe) void {
     probe.destroy();
 }
 
-fn dropProbesFor(self: *BrowserView, tab: *BTab) void {
+/// @return whether one was under way
+pub fn dropProbesFor(self: *BrowserView, tab: *BTab) bool {
+    var any = false;
     var i: usize = 0;
     while (i < self.bypass_probes.items.len) {
         const p = self.bypass_probes.items[i];
         if (p.tab == tab) {
             _ = self.bypass_probes.orderedRemove(i);
             p.destroy();
+            any = true;
         } else i += 1;
     }
+    return any;
 }
 
 pub fn deinit(self: *BrowserView) void {
@@ -196,7 +200,7 @@ fn knownHosts(self: *BrowserView, out: *[32][]const u8) []const []const u8 {
 /// Start the identity check for a tab that just navigated to
 /// `local_path` under the mount `hit` describes.
 pub fn begin(self: *BrowserView, tab: *BTab, hit: *const mounts.Hit, local_path: []const u8) void {
-    dropProbesFor(self, tab);
+    _ = dropProbesFor(self, tab);
     const a = self.allocator;
     const probe = a.create(Probe) catch return;
     probe.* = .{

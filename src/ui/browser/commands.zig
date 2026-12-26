@@ -20,6 +20,7 @@ const ops = @import("ops.zig");
 const places = @import("places.zig");
 const props = @import("props.zig");
 const selection = @import("selection.zig");
+const tabmove = @import("tabmove.zig");
 const tabs = @import("tabs.zig");
 const views = @import("views.zig");
 const BTab = @import("types.zig").BTab;
@@ -90,6 +91,8 @@ pub fn run(self: *BrowserView, cmd: Command) void {
 
         .new_tab => nav.newTabHere(self),
         .new_window => openWindow(self, tab),
+        .move_to_new_window => if (available(self, cmd)) tabmove.toNewWindow(tab orelse return),
+        .move_to_window => tabmove.choose(self, tab orelse return),
         .reopen_tab => self.reopenClosedTab(),
         .close_tab => closeFolderTab(self, tab orelse return),
         .split_right => split(self, c.GTK_ORIENTATION_HORIZONTAL),
@@ -173,6 +176,11 @@ fn availableIn(self: *BrowserView, tab: ?*BTab, cmd: Command) bool {
 
         .places_sidebar, .info_panel, .transfer_center => true,
         .new_tab, .new_window, .close_window, .preferences => true,
+        .move_to_new_window => tab != null and tabmove.movable(tab.?) and self.tabs.items.len > 1,
+        .move_to_window => tab != null and tabmove.movable(tab.?) and blk: {
+            var buf: [tabmove.MAX_WINDOWS]*BrowserView = undefined;
+            break :blk tabmove.others(self, &buf).len > 0;
+        },
         .reopen_tab => self.closed_tabs.closed.items.len > 0,
         .close_tab => self.tabs.items.len > 1 or Window.filesIdentity(),
         .split_right, .split_down, .show_shell, .close_pane => self.pane != null,
@@ -246,14 +254,18 @@ pub fn keyLabel(allocator: std.mem.Allocator, win: ?*Window, cmd: Command) ?[:0]
     return input.actionKey(allocator, w.bindings.items, action);
 }
 
+/// Room for any `label`.
+pub const LABEL_MAX = 256;
+
 /// `cmd`'s name for a menu or the palette. Undo and Redo say what they
-/// would undo.
-pub fn label(view: ?*BrowserView, cmd: Command, buf: *[64]u8) [:0]const u8 {
+/// would undo, a move to the one other window which that is.
+pub fn label(view: ?*BrowserView, cmd: Command, buf: *[LABEL_MAX]u8) [:0]const u8 {
     const name = cmds.label(cmd);
     const v = view orelse return name;
     const stack = switch (cmd) {
         .undo => v.undo_stack.items,
         .redo => v.redo_stack.items,
+        .move_to_window => return tabmove.label(v, buf),
         else => return name,
     };
     if (stack.len == 0) return name;
@@ -276,7 +288,7 @@ pub fn addRow(
 ) void {
     const text = keyLabel(allocator, win, cmd);
     defer if (text) |s| allocator.free(s);
-    var buf: [64]u8 = undefined;
+    var buf: [LABEL_MAX]u8 = undefined;
     m.row(.{
         .label = label(view, cmd, &buf).ptr,
         .icon = .{ .name = cmds.icon(cmd).ptr },

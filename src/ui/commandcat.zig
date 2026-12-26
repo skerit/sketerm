@@ -255,7 +255,8 @@ pub const curated = [_]Row{
     .{ .group = .tabs, .icon = "document-edit-symbolic", .title = "Rename Tab…", .desc = "Give this tab a name of its own.", .action = .rename_tab, .in = terminal_app },
     .{ .group = .tabs, .icon = "color-select-symbolic", .title = "Set Tab Colour…", .desc = "Mark this tab with a colour.", .action = .color_tab, .in = terminal_app },
     .{ .group = .tabs, .icon = "view-pin-symbolic", .title = "Pin / Unpin Tab", .desc = "Keep this tab at the start of the row, or let it go.", .action = .toggle_pin_tab, .in = terminal_app },
-    .{ .group = .tabs, .icon = "window-new-symbolic", .title = "Move Tab to New Window", .desc = "Give this tab a window of its own.", .action = .detach_tab, .in = not_files_app },
+    .{ .group = .tabs, .icon = "window-new-symbolic", .title = "Move Tab to New Window", .desc = "Give this tab a window of its own.", .action = .detach_tab, .on = not_files, .in = not_files_app },
+    .{ .group = .tabs, .icon = "window-new-symbolic", .title = "Move Window Tab to New Window", .desc = "Give this window's tab, with everything in it, a window of its own.", .action = .detach_tab, .on = files_front, .in = not_files_app },
     .{ .group = .tabs, .icon = "window-close-symbolic", .title = "Close Tab", .desc = "Close this tab.", .action = .close_tab, .on = not_files },
     .{ .group = .tabs, .icon = "window-close-symbolic", .title = "Close Window Tab", .desc = "Close this window's tab with everything in it.", .action = .close_tab, .on = files_front, .in = not_files_app },
     .{ .group = .tabs, .icon = "edit-undo-symbolic", .title = "Restore Closed Tab", .desc = "Bring back the tab you closed last.", .action = .restore_closed_tab, .on = not_files, .in = not_web_app },
@@ -747,6 +748,8 @@ test "over a file browser its own commands stand in for the window's" {
     try t.expectEqual(Kind.file, pane.find("New Tab").?.kind);
     try t.expectEqual(Action.new_tab, pane.find("New Terminal Tab").?.action);
     try t.expectEqual(Action.close_tab, pane.find("Close Window Tab").?.action);
+    try t.expectEqual(Kind.file, pane.find("Move Tab to New Window").?.kind);
+    try t.expectEqual(Action.detach_tab, pane.find("Move Window Tab to New Window").?.action);
     try t.expectEqual(Action.split_h, pane.find("Split Left / Right (Terminal)").?.action);
     try t.expectEqual(Kind.file, pane.find("Split Left / Right").?.kind);
     try t.expect(!pane.has("New File Browser Pane (Split)"));

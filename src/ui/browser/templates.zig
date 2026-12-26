@@ -193,7 +193,7 @@ fn requestListing(self: *BrowserView, hc: *HostConn) void {
     self.sendOp(hc, .{ .req = self.templates.list_req, .op = "list", .path = dir });
 }
 
-fn closeMenu(self: *BrowserView) void {
+pub fn closeMenu(self: *BrowserView) void {
     if (self.templates.popover) |popover| {
         c.gtk_popover_popdown(@ptrCast(popover));
         c.g_object_unref(@ptrCast(popover));

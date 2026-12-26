@@ -255,7 +255,7 @@ pub fn renderTab(self: *BrowserView, tab: *BTab) void {
     // Fetching runs LAST: the rows it measures against are the ones
     // just built, and the request itself is coalesced behind a timer.
     if (mediacols.tabWantsMedia(tab)) {
-        mediacols.ensureScrollWatch(self, tab);
+        mediacols.ensureScrollWatch(tab);
         mediacols.schedule(self);
     }
 

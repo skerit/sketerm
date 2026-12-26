@@ -22,6 +22,7 @@ const commands = @import("commands.zig");
 const cssutil = @import("../cssutil.zig");
 const menu = @import("menu.zig");
 const places_ui = @import("places.zig");
+const tabmove = @import("tabmove.zig");
 const winfaces = @import("../winfaces.zig");
 const cast = @import("../../util/cast.zig");
 
@@ -33,6 +34,7 @@ const MENUS = [_]struct { which: Which, label: [*:0]const u8, sections: []const 
         .label = "File",
         .sections = &.{
             &.{ .new_tab, .new_window },
+            &.{ .move_to_new_window, .move_to_window },
             // `new_document` is a submenu here: the host's templates.
             &.{ .new_folder, .new_document },
             &.{ .terminal_here, .terminal_tab, .show_shell },
@@ -196,6 +198,8 @@ const Builder = struct {
 
     fn command(self: Builder, m: classicmenu.Menu, cmd: Command) void {
         if (cmd == .new_document) return self.documents(m);
+        // A submenu too, when there is a choice.
+        if (cmd == .move_to_window) if (self.view) |view| return tabmove.addRow(m, view, view.currentTab());
         const ctx = self.item(.{ .cmd = cmd }) orelse return;
         commands.addRow(m, self.allocator, self.win, self.view, cmd, &onItem, @ptrCast(ctx));
     }

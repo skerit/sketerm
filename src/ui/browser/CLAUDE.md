@@ -107,6 +107,17 @@ Gotchas that bite:
   Ctrl+Shift+T, Alt+1..9, Ctrl+Tab) to the folder tabs, whose row shows from the second one on (`refreshStrip`);
   the window's own row shows only while a terminal is open beside them (`Window.refreshTabRow`). There is no ☰
   there: the menu bar has everything. The last folder closes the window. `zig build smoke-files` drives it.
+- **A folder tab moves to another window alive** (`tabmove.zig`: the `BTab` itself goes, on another pane's lease of
+  the same process-wide link, so nothing is dialled or read again). Two rules keep that possible. A callback,
+  dialog or timer that belongs to a tab has the TAB as its user data and asks it for its view, never the view
+  itself. And a new `BrowserView` field that leads to a tab or a `HostConn` gets an answer in `tabmove.zig`: what
+  goes along, or why it stays; a test there names the field that has none. Work without a tab of its own (jobs,
+  undo, transfers) goes with the nearest folder (`filebrowser/tabmoves.zig` `takes`).
+- **What a drag's end means differs per desktop** (`tabdrag.zig`, `tabmoves.becomesWindow`): KWin sends
+  drop-performed and cancelled together for a drop that nobody wanted and only cancelled for Escape, Plasma's
+  desktop takes every drag that is not called a Firefox tab, and every GTK window takes a root window drop, our own
+  included. The e2e rig's compositor has none of this: try a change under a real KWin
+  (`kwin_wayland --virtual`, input through its `org_kde_kwin_fake_input`).
 - **A rig asks the window where things are.** `browser-rows` reports the rows, the box of each name and the
   controls around them (`colview.Controls`), `browser-places` the sidebar, the status line and a toast. The e2e
   stages do it through `smoke/filespane.zig`: a fixed height is wrong again after the next change of layout.

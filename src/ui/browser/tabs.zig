@@ -21,6 +21,8 @@ const classicmenu = @import("classicmenu.zig");
 const tabhost = @import("../tabhost.zig");
 const paths = @import("../../filebrowser/paths.zig");
 const dnd = @import("dnd.zig");
+const tabmove = @import("tabmove.zig");
+const file_commands = @import("../../filebrowser/commands.zig");
 const dropValueIntoAction = @import("ops.zig").dropValueIntoAction;
 const cast = @import("../../util/cast.zig");
 
@@ -310,8 +312,22 @@ fn tabForPage(self: *BrowserView, page: *c.GtkWidget) ?*BTab {
     return null;
 }
 
-fn menuExtra(ctx: ?*anyopaque, _: *c.GtkWidget, _: *classicmenu.Root, m: classicmenu.Menu) void {
+/// The tab a menu was opened on; owned by the menu.
+const OutCtx = struct { allocator: std.mem.Allocator, view: *BrowserView, page: *c.GtkWidget };
+
+fn onTabMenuMoveOut(_: ?*anyopaque, user: ?*anyopaque) callconv(.c) void {
+    const row = cast.userData(OutCtx, user);
+    if (tabForPage(row.view, row.page)) |tab| tabmove.toNewWindow(tab);
+}
+
+fn menuExtra(ctx: ?*anyopaque, page: *c.GtkWidget, root: *classicmenu.Root, m: classicmenu.Menu) void {
     const self = cast.userData(BrowserView, ctx);
+    const out = file_commands.Command.move_to_new_window;
+    const row = self.allocator.create(OutCtx) catch return;
+    row.* = .{ .allocator = self.allocator, .view = self, .page = page };
+    root.own(cast.destroyCtx(OutCtx), @ptrCast(row));
+    m.itemIconEnabled(file_commands.label(out), .{ .name = file_commands.icon(out).ptr }, self.tabs.items.len > 1, &onTabMenuMoveOut, @ptrCast(row));
+    tabmove.addRow(m, self, tabForPage(self, page));
     if (self.closed_tabs.closed.items.len == 0) return;
     var label: [96:0]u8 = undefined;
     const text = std.fmt.bufPrintSentinel(&label, "Reopen Closed Tab ({d})", .{

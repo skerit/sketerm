@@ -1693,16 +1693,37 @@ pub fn refreshJobsPanel(ctx: *anyopaque) void {
 /// another sketerm process) resumes them.
 pub fn unclaimMediated(self: *BrowserView) void {
     const service = self.transfer_service orelse return;
-    for (self.transfers.items) |t| {
-        if (t.token) |token| service.unclaimMediated(token);
+    eachMediated(self, service, file_transfers.Service.unclaimMediated);
+}
+
+/// Take over the claims on the transfers that came here from another view.
+pub fn reclaimMediated(self: *BrowserView) void {
+    const service = self.transfer_service orelse return;
+    eachMediated(self, Claim{ .service = service, .view = self }, Claim.record);
+    for (self.paste_runs.items) |run| if (run.manifest_token) |token| service.reclaimUserBatch(token, @ptrCast(self));
+    for (self.drop_probes.items) |probe| if (probe.manifest_token) |token| service.reclaimUserBatch(token, @ptrCast(self));
+    for (self.conflicts.queue.items) |item| if (item.manifest_token) |token| service.reclaimUserBatch(token, @ptrCast(self));
+}
+
+const Claim = struct {
+    service: *file_transfers.Service,
+    view: *BrowserView,
+
+    fn record(self: Claim, token: []const u8) void {
+        self.service.reclaimMediated(token, @ptrCast(self.view));
     }
-    for (self.copy_queue.items.items) |item| service.unclaimMediated(item.token);
-    for (self.deferred_transfers.items) |item| if (item.token) |token| service.unclaimMediated(token);
-    for (self.retry_pending.items) |retry| service.unclaimMediated(retry.token);
-    for (self.mediated_retry_tokens.items) |token| service.unclaimMediated(token);
-    for (self.pending_jobs.items) |item| if (item.retry) |retry| service.unclaimMediated(retry.token);
-    for (self.jobs.items) |item| if (item.retry) |retry| service.unclaimMediated(retry.token);
-    for (self.copy_acks.items) |ack| service.unclaimMediated(ack.token);
+};
+
+/// Call `each` on the ledger token of every transfer this view runs.
+fn eachMediated(self: *BrowserView, ctx: anytype, comptime each: fn (@TypeOf(ctx), []const u8) void) void {
+    for (self.transfers.items) |t| if (t.token) |token| each(ctx, token);
+    for (self.copy_queue.items.items) |item| each(ctx, item.token);
+    for (self.deferred_transfers.items) |item| if (item.token) |token| each(ctx, token);
+    for (self.retry_pending.items) |retry| each(ctx, retry.token);
+    for (self.mediated_retry_tokens.items) |token| each(ctx, token);
+    for (self.pending_jobs.items) |item| if (item.retry) |retry| each(ctx, retry.token);
+    for (self.jobs.items) |item| if (item.retry) |retry| each(ctx, retry.token);
+    for (self.copy_acks.items) |ack| each(ctx, ack.token);
 }
 
 pub fn startDaemonJob(self: *BrowserView, hc: *HostConn, comptime op: []const u8, path: []const u8, to: []const u8, label: []const u8) void {

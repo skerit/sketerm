@@ -204,7 +204,6 @@ pub const BrowserView = struct {
     op_batches: @import("opbatch.zig").State = .{},
     /// Batch renames (and their undo/redo) waiting for replies.
     rename_runs: std.ArrayList(*RenameRun) = .empty,
-    next_history_batch: u64 = 1,
     history_busy: bool = false,
     search_bar: *c.GtkWidget = undefined,
     search_entry: *c.GtkEntry = undefined,
@@ -914,6 +913,17 @@ pub const BrowserView = struct {
         // A pane owns at most one browser face; re-attaching would
         // orphan the previous one together with its connections.
         if (fromPane(pane)) |existing| return existing;
+        const self = try attachBare(allocator, pane);
+        self.openStartSpec(start_spec);
+        // The face is already showing (attachBrowser raised it) but had
+        // no tab to focus at the time.
+        self.focusListing();
+        return self;
+    }
+
+    /// A browser face without a tab yet, for one that comes from another
+    /// window (tabmove.zig).
+    pub fn attachBare(allocator: std.mem.Allocator, pane: *Pane) !*BrowserView {
         const self = try createCommon(allocator, null);
         self.pane = pane;
 
@@ -929,11 +939,6 @@ pub const BrowserView = struct {
         pane.attachBrowser(self.root_box, @ptrCast(self), prepareDestroyCb, destroyCb, focusCb);
         pane.faces.browser.zoom = @import("views.zig").zoomCb;
         pane.faces.browser.search = @import("commands.zig").searchCb;
-
-        self.openStartSpec(start_spec);
-        // The face is already showing (attachBrowser raised it) but had
-        // no tab to focus at the time.
-        self.focusListing();
         return self;
     }
 

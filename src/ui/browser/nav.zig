@@ -584,7 +584,7 @@ pub fn updateTabLabel(_: *BrowserView, tab: *BTab) void {
 }
 
 /// The folder's name, after that of its computer when it is another one.
-fn folderTitle(tab: *const BTab, buf: []u8) []const u8 {
+pub fn folderTitle(tab: *const BTab, buf: []u8) []const u8 {
     const base = std.fs.path.basename(tab.root.path);
     const name = if (base.len == 0) "/" else base;
     var place: [256]u8 = undefined;

@@ -874,8 +874,7 @@ pub fn beginPaste(
     };
     self.setStatusFmt("queuing 0 of {d} transfer(s)", .{run.total});
     self.renderJobs();
-    if (self.paste_idle == 0)
-        self.paste_idle = c.g_idle_add(@ptrCast(&onPasteIdle), @ptrCast(self));
+    armPaste(self);
     return complete;
 }
 
@@ -939,6 +938,12 @@ fn finishPasteRun(self: *BrowserView, run: *PasteRun) void {
         .nothing => self.setStatus("nothing to paste here"),
         .queued => self.setStatusFmt("{d} transfer(s) queued", .{run.admitted}),
     }
+}
+
+/// Hand out what `paste_runs` holds, an item per idle turn.
+pub fn armPaste(self: *BrowserView) void {
+    if (self.paste_idle == 0 and self.paste_runs.items.len > 0)
+        self.paste_idle = c.g_idle_add(@ptrCast(&onPasteIdle), @ptrCast(self));
 }
 
 fn onPasteIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
@@ -1094,8 +1099,7 @@ pub fn adoptPasteBatch(ctx: *anyopaque, rec: @import("../file_transfers.zig").Ba
     };
     self.setStatusFmt("recovering transfer batch: {d} item(s)", .{run.total});
     self.renderJobs();
-    if (self.paste_idle == 0)
-        self.paste_idle = c.g_idle_add(@ptrCast(&onPasteIdle), @ptrCast(self));
+    armPaste(self);
 }
 
 /// Resolve an interactive conflict through its deterministic manifest
@@ -2120,8 +2124,8 @@ fn reserveBatchSplit(self: *BrowserView, op: *UndoOp, n: usize) !*UndoOp {
     if (op.batch_members.len == 0) {
         op.batch_members = try a.alloc(bool, n);
         @memset(op.batch_members, true);
-        op.batch_id = self.next_history_batch;
-        self.next_history_batch += 1;
+        op.batch_id = next_history_batch;
+        next_history_batch += 1;
     }
     split.batch_id = op.batch_id;
     return split;
@@ -2287,6 +2291,8 @@ pub const InlineRename = struct {
     /// Guards re-entry: focus-leave fires again during teardown.
     done: bool = false,
     commit: bool = false,
+    /// Ended because the focus went elsewhere, which nobody may have meant.
+    left: bool = false,
 };
 
 /// Rename `path` in place: the row's name label is swapped for a
@@ -2372,7 +2378,9 @@ fn onInlineRenameKey(_: *c.GtkEventControllerKey, keyval: c_uint, _: c_uint, _: 
 }
 
 fn onInlineRenameFocusOut(_: *c.GtkEventControllerFocus, user: ?*anyopaque) callconv(.c) void {
-    finishInlineRenameDeferred(@ptrCast(@alignCast(user.?)), false);
+    const ctx = cast.userData(InlineRename, user);
+    if (!ctx.done) ctx.left = true;
+    finishInlineRenameDeferred(ctx, false);
 }
 
 /// End the edit on the next idle: the callers are the editor's own
@@ -2396,10 +2404,11 @@ fn inlineRenameIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     ctx.idle_source = 0;
     const self = ctx.view;
     const tab = ctx.tab;
+    const txt = c.gtk_editable_get_text(@ptrCast(ctx.text));
+    const name = std.mem.span(@as([*:0]const u8, @ptrCast(txt)));
+    const base = std.fs.path.basename(ctx.path);
+    if (ctx.left) if (unfinishedRename(self, tab)) |file| sayUnfinishedRename(self, file);
     if (ctx.commit) {
-        const txt = c.gtk_editable_get_text(@ptrCast(ctx.text));
-        const name = std.mem.span(@as([*:0]const u8, @ptrCast(txt)));
-        const base = std.fs.path.basename(ctx.path);
         if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) {
             self.setStatus("invalid name");
         } else if (!std.mem.eql(u8, name, base) and tabAlive(self, tab)) {
@@ -2408,6 +2417,19 @@ fn inlineRenameIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     }
     disposeInlineRename(ctx, true);
     return 0;
+}
+
+/// The file in `tab` that a new name was typed for, but no Enter after it.
+pub fn unfinishedRename(self: *BrowserView, tab: *BTab) ?[]const u8 {
+    const ctx = self.inline_rename orelse return null;
+    if (ctx.tab != tab) return null;
+    const typed = std.mem.span(@as([*:0]const u8, @ptrCast(c.gtk_editable_get_text(@ptrCast(ctx.text)))));
+    const base = std.fs.path.basename(ctx.path);
+    return if (std.mem.eql(u8, typed, base)) null else base;
+}
+
+pub fn sayUnfinishedRename(self: *BrowserView, file: []const u8) void {
+    self.setStatusFmt("{s} keeps its name: Enter finishes a rename", .{file});
 }
 
 /// Cancel and synchronously dispose the active edit, optionally only for `tab`.
@@ -2592,6 +2614,9 @@ pub fn feedRestore(self: *BrowserView, hc: *HostConn, ftype: wire.FrameType, pay
 
 pub const UNDO_CAP = 20;
 
+/// Of the whole process: a record can move to another window with its tab.
+var next_history_batch: u64 = 1;
+
 pub fn clearRedo(self: *BrowserView) void {
     for (self.redo_stack.items) |op| op.destroy(self.allocator);
     self.redo_stack.clearRetainingCapacity();
@@ -2607,10 +2632,7 @@ pub fn pushHistoryStack(self: *BrowserView, stack: *std.ArrayList(*UndoOp), op: 
         op.destroy(self.allocator);
         return;
     };
-    while (stack.items.len > UNDO_CAP) {
-        const old = stack.orderedRemove(0);
-        old.destroy(self.allocator);
-    }
+    trimHistory(self, stack);
 }
 
 pub fn makeUndo(
@@ -2937,6 +2959,19 @@ test "undo removes only the link or the folder that was made" {
         try t.expect(!view.history_busy and view.pending_history.items.len == 0);
         try t.expect(view.undo_stack.items.len == 0 and view.redo_stack.items.len == 0);
     }
+}
+
+/// Set `history_busy` by what is on its way, after records changed windows.
+pub fn recountHistory(self: *BrowserView) void {
+    self.history_busy = self.pending_history.items.len > 0;
+    for (self.pending_jobs.items) |pj| self.history_busy = self.history_busy or pj.history_op != null;
+    for (self.jobs.items) |job| self.history_busy = self.history_busy or job.history_op != null;
+    for (self.rename_runs.items) |run| self.history_busy = self.history_busy or run.history_op != null;
+}
+
+/// Drop the oldest of a stack that holds more than it may.
+pub fn trimHistory(self: *BrowserView, stack: *std.ArrayList(*UndoOp)) void {
+    while (stack.items.len > UNDO_CAP) stack.orderedRemove(0).destroy(self.allocator);
 }
 
 pub fn finishHistory(self: *BrowserView, op: *UndoOp, direction: HistoryDirection) void {

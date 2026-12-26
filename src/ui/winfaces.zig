@@ -51,6 +51,17 @@ pub fn newBrowserTabFromReveal(self: *Window, origin: ?*Pane, spec: ?[]const u8,
         paneBrowserSpec(p, &spec_buf)
     else
         null;
+    const pane = try newFilesPane(self);
+    const bv = @import("browser.zig").BrowserView.attach(self.allocator, pane, start_spec) catch |err| {
+        logActionError("new_browser_tab attach", err);
+        return err;
+    };
+    self.installBrowserHooks(bv);
+    if (reveal) |target| bv.queueReveal(target);
+}
+
+/// The pane of a new tab for a file browser.
+fn newFilesPane(self: *Window) !*Pane {
     // Take the pane the tab spawn APPENDED, exactly like
     // newBrowserSplit: focus does not reliably sit on the fresh
     // pane, and attaching to the focused one turned a PRE-EXISTING
@@ -58,13 +69,17 @@ pub fn newBrowserTabFromReveal(self: *Window, origin: ?*Pane, spec: ?[]const u8,
     const before = self.panes.items.len;
     try self.newShellTab("Files");
     if (self.panes.items.len <= before) return error.TabSpawnFailed;
-    const pane = self.panes.items[self.panes.items.len - 1];
-    const bv = @import("browser.zig").BrowserView.attach(self.allocator, pane, start_spec) catch |err| {
-        logActionError("new_browser_tab attach", err);
-        return err;
-    };
-    self.installBrowserHooks(bv);
-    if (reveal) |target| bv.queueReveal(target);
+    return self.panes.items[self.panes.items.len - 1];
+}
+
+/// A new window with a file browser that waits for a folder tab to be moved
+/// into it (`browser/tabmove.zig`).
+pub fn openBareFilesWindow(self: *Window) !*BrowserView {
+    const win = self.spawnSecondaryWindow() orelse return error.WindowSpawnFailed;
+    errdefer win.destroyToplevel();
+    const bv = try BrowserView.attachBare(win.allocator, try newFilesPane(win));
+    installBrowserHooks(win, bv);
+    return bv;
 }
 
 /// The file browser `win` has in front, else one of its others.

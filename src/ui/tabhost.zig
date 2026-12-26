@@ -331,6 +331,23 @@ pub const TabHost = struct {
         return handle;
     }
 
+    /// Take `page`, with its tab as it is, over from the notebook of `from`,
+    /// at `index` of this one.
+    pub fn adopt(self: *TabHost, from: *TabHost, page: *c.GtkWidget, index: usize) void {
+        const box = c.gtk_notebook_get_tab_label(from.notebook, page) orelse return;
+        const handle = cast.userData(TabLabel, c.g_object_get_data(@ptrCast(@alignCast(box)), "sketerm-tabhandle"));
+        _ = c.g_object_ref(@ptrCast(page));
+        defer c.g_object_unref(@ptrCast(page));
+        _ = c.g_object_ref(@ptrCast(box));
+        defer c.g_object_unref(@ptrCast(box));
+        from.removePage(page);
+        handle.host = self;
+        _ = c.gtk_notebook_insert_page(self.notebook, page, null, @intCast(index));
+        c.gtk_notebook_set_tab_label(self.notebook, page, box);
+        c.gtk_notebook_set_tab_reorderable(self.notebook, page, 1);
+        handle.nameTab();
+    }
+
     /// Remove a page (its handle is freed with the label widgets).
     pub fn removePage(self: *TabHost, page: *c.GtkWidget) void {
         if (self.strip) |*strip| return strip.remove(page);

@@ -57,7 +57,7 @@ pub fn hostConnFor(self: *BrowserView, host: ?[]const u8) ?*HostConn {
 }
 
 /// A HostConn with no connection yet, listed on the view.
-fn newHostConn(self: *BrowserView, host: ?[]const u8) ?*HostConn {
+pub fn newHostConn(self: *BrowserView, host: ?[]const u8) ?*HostConn {
     const hc = self.allocator.create(HostConn) catch return null;
     hc.* = .{
         .view = self,
@@ -286,7 +286,7 @@ pub fn wireReady(self: *BrowserView, hc: *HostConn) void {
 }
 
 /// Used both by readiness and an explicit retry while the replacement dials.
-fn rebindTab(self: *BrowserView, tab: *BTab, hc: *HostConn) void {
+pub fn rebindTab(self: *BrowserView, tab: *BTab, hc: *HostConn) void {
     tab.hc = hc;
     @import("diskusage.zig").rebind(tab, hc);
     tab.free_req = 0;

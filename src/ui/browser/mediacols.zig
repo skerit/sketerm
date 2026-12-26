@@ -309,19 +309,17 @@ fn onTimer(user: ?*anyopaque) callconv(.c) c.gboolean {
 
 /// Connect the tab's scroller once, so scrolling re-arms the fetch.
 /// Idempotent via a qdata flag: renderTab runs on every listing.
-pub fn ensureScrollWatch(self: *BrowserView, tab: *BTab) void {
+pub fn ensureScrollWatch(tab: *BTab) void {
     const sw: *c.GtkScrolledWindow = @ptrCast(@alignCast(tab.scroller));
     const adj = c.gtk_scrolled_window_get_vadjustment(sw) orelse return;
     if (c.g_object_get_data(@ptrCast(adj), "sketerm-media-scroll") != null) return;
-    c.g_object_set_data(@ptrCast(adj), "sketerm-media-scroll", @ptrCast(self));
-    _ = c.g_signal_connect_data(adj, "value-changed", @ptrCast(&onScrolled), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+    c.g_object_set_data(@ptrCast(adj), "sketerm-media-scroll", @ptrCast(tab));
+    _ = c.g_signal_connect_data(adj, "value-changed", @ptrCast(&onScrolled), @ptrCast(tab), null, c.G_CONNECT_DEFAULT);
 }
 
 fn onScrolled(_: *c.GtkAdjustment, user: ?*anyopaque) callconv(.c) void {
-    const self = cast.userData(BrowserView, user);
-    if (self.currentTab()) |tab| {
-        if (tabWantsMedia(tab)) schedule(self);
-    }
+    const tab = cast.userData(BTab, user);
+    if (tab.view.currentTab() == tab and tabWantsMedia(tab)) schedule(tab.view);
 }
 
 /// One candidate row: what the listbox is showing, in display order.

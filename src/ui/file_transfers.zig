@@ -2412,6 +2412,19 @@ pub const Service = struct {
         unclaimIntent(it);
     }
 
+    /// `driver` runs `token` in place of the view that did. A record nobody
+    /// holds stays that way.
+    pub fn reclaimMediated(self: *Service, token: []const u8, driver: *anyopaque) void {
+        const it = self.intentByToken(token) orelse return;
+        if (it.claimed) claimIntent(it, driver);
+    }
+
+    /// `reclaimMediated` for a whole paste.
+    pub fn reclaimUserBatch(self: *Service, token: []const u8, driver: *anyopaque) void {
+        const batch = self.batchByToken(token) orelse return;
+        if (batch.owner != null) batch.owner = driver;
+    }
+
     /// Hand a record whose view-side setup failed back through normal
     /// adoption immediately; paths come from the ledger, not from the
     /// dying queue object.

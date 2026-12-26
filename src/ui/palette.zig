@@ -313,7 +313,7 @@ fn fileRows(arena: std.mem.Allocator, view: *BrowserView) ![]const commandcat.Fi
     var out: std.ArrayList(commandcat.FileRow) = .empty;
     for (std.enums.values(file_commands.Command)) |cmd| {
         if (!file_commands.available(view, cmd)) continue;
-        var buf: [64]u8 = undefined;
+        var buf: [file_commands.LABEL_MAX]u8 = undefined;
         try out.append(arena, .{
             .cmd = cmd,
             .title = try arena.dupeSentinel(u8, file_commands.label(view, cmd, &buf), 0),

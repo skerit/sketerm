@@ -1394,6 +1394,18 @@ pub fn markThumbFailed(self: *BrowserView, hc: *HostConn, path: []const u8, mtim
     self.thumb_failed.put(owned, {}) catch self.allocator.free(owned);
 }
 
+/// Give `to` the pictures this window has of the files below `path`.
+pub fn shareThumbs(self: *BrowserView, to: *BrowserView, path: []const u8) void {
+    var it = self.thumbs.iterator();
+    while (it.next()) |kv| {
+        if (to.thumbs.count() >= THUMB_CACHE_CAP) return;
+        if (std.mem.indexOf(u8, kv.key_ptr.*, path) == null or to.thumbs.contains(kv.key_ptr.*)) continue;
+        const key = to.allocator.dupe(u8, kv.key_ptr.*) catch return;
+        to.thumbs.put(key, kv.value_ptr.*) catch return to.allocator.free(key);
+        _ = c.g_object_ref(@ptrCast(kv.value_ptr.*));
+    }
+}
+
 pub fn clearThumbCache(self: *BrowserView) void {
     var it = self.thumbs.iterator();
     while (it.next()) |kv| {

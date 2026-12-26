@@ -398,7 +398,7 @@ fn choiceButtonStyled(self: *BrowserView, box: *c.GtkWidget, label: [*:0]const u
 
 /// Build the decision popover once; the head item's details are filled
 /// in (and refilled) by refreshDialog.
-fn showDialog(self: *BrowserView) void {
+pub fn showDialog(self: *BrowserView) void {
     if (self.widgets_dead) return;
     // Open already: a conflict joined the queue's TAIL, so only the
     // heading's count changed and the head's buttons stay as they are.
@@ -539,7 +539,7 @@ fn onThumbTick(user: ?*anyopaque) callconv(.c) c.gboolean {
     return 1;
 }
 
-fn closeDialog(self: *BrowserView) void {
+pub fn closeDialog(self: *BrowserView) void {
     if (self.conflicts.popover) |popover| {
         c.gtk_popover_popdown(@ptrCast(popover));
         c.g_object_unref(@ptrCast(popover));

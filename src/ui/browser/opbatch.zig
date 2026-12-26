@@ -63,7 +63,7 @@ const Tally = struct {
     }
 };
 
-const Entry = struct {
+pub const Entry = struct {
     hc: *HostConn,
     /// The request, until its reply names a job.
     req: u32,
