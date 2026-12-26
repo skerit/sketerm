@@ -39,6 +39,8 @@ const AFTER_CLASS = "sketerm-fb-tab-after";
 const Carry = struct {
     /// Null once it closed.
     tab: ?*BTab,
+    /// Where its list was scrolled to, across and down.
+    place: [2]f64 = .{ 0, 0 },
     /// One of our windows took it.
     landed: bool = false,
     end: tabmoves.End = .{ .how = .finished },
@@ -130,7 +132,9 @@ fn tabType() c.GType {
 
 fn onBegin(_: *c.GtkDragSource, drag: *c.GdkDrag, user: ?*anyopaque) callconv(.c) void {
     clear();
-    carry = .{ .tab = cast.userData(BTab, user) };
+    const tab = cast.userData(BTab, user);
+    carry = .{ .tab = tab };
+    for (scrolls(tab), &carry.?.place) |adj, *at| at.* = c.gtk_adjustment_get_value(adj);
     _ = c.g_signal_connect_data(drag, "drop-performed", @ptrCast(&onLetGo), null, null, c.G_CONNECT_DEFAULT);
     const tops = c.gtk_window_get_toplevels();
     var i: c.guint = 0;
@@ -138,6 +142,18 @@ fn onBegin(_: *c.GtkDragSource, drag: *c.GdkDrag, user: ?*anyopaque) callconv(.c
         defer c.g_object_unref(item);
         watch(@ptrCast(@alignCast(item)));
     }
+}
+
+fn scrolls(tab: *BTab) [2]?*c.GtkAdjustment {
+    const list: *c.GtkScrolledWindow = @ptrCast(@alignCast(tab.scroller));
+    return .{ c.gtk_scrolled_window_get_hadjustment(list), c.gtk_scrolled_window_get_vadjustment(list) };
+}
+
+/// GTK scrolls a list whose edge something is dragged over, and the way out of
+/// its window leads over that of the tab itself.
+fn scrollBack(it: Carry) void {
+    const tab = it.tab orelse return;
+    for (scrolls(tab), it.place) |adj, at| c.gtk_adjustment_set_value(adj, at);
 }
 
 fn onLetGo(drag: *c.GdkDrag, _: ?*anyopaque) callconv(.c) void {
@@ -167,7 +183,10 @@ fn onEnd(_: *c.GtkDragSource, _: *c.GdkDrag, _: c.gboolean, _: ?*anyopaque) call
     if (it.end.let_go == null and tellsLetGo()) it.end.let_go = false;
     if (it.landed or !tabmoves.becomesWindow(it.end)) {
         // Waiting over a tab showed that one, as it does for a file.
-        if (it.tab) |tab| if (!it.landed) tab.view.tabhost.setCurrentPage(tab.page);
+        if (it.tab) |tab| if (!it.landed) {
+            tab.view.tabhost.setCurrentPage(tab.page);
+            scrollBack(it.*);
+        };
         return clear();
     }
     // The drag still stands on the tab's widget here.
@@ -193,6 +212,7 @@ fn onSettled(_: ?*anyopaque) callconv(.c) c.gboolean {
     const it = carry orelse return 0;
     clear();
     const tab = it.tab orelse return 0;
+    scrollBack(it);
     if (tabmoves.becomesWindow(it.end) and tab.view.tabs.items.len > 1) tabmove.toNewWindow(tab);
     return 0;
 }
@@ -344,6 +364,7 @@ fn onDrop(_: *c.GtkDropTarget, _: [*c]const c.GValue, x: f64, y: f64, user: ?*an
     const landing = landingAt(self, x, y) orelse return 0;
     const it = &(carry orelse return 0);
     const tab = it.tab orelse return 0;
+    scrollBack(it.*);
     if (tab.view == self) {
         const from = std.mem.indexOfScalar(*BTab, self.tabs.items, tab) orelse return 0;
         self.tabhost.movePage(tab.page, tabmoves.ownGap(landing.gap, from));

@@ -148,6 +148,7 @@ fn carry(tab: *BTab, to: *BrowserView, index: usize) Error!void {
     m.resume_(to);
     m.resume_(from);
     winfaces.showBrowser(to);
+    @import("colview.zig").holdPlace(tab);
     if (unnamed) |file| ops.sayUnfinishedRename(to, file);
     if (m.stopped) |what| to.setStatusFmt("{s} was stopped: this window is doing one already", .{what});
     if (from.tabs.items.len == 0) leaveEmpty(from);

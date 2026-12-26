@@ -1221,11 +1221,28 @@ pub fn anchorRow(tab: *BTab, path: []const u8) void {
     var it = boundRows(tab);
     while (it.next()) |br| {
         if (br.data.kind != .entry or !std.mem.eql(u8, br.data.path, path)) continue;
-        const cellobj = c.g_object_get_data(@ptrCast(@alignCast(br.root)), "sketerm-cellobj") orelse return;
-        const pos = c.gtk_column_view_cell_get_position(@ptrCast(@alignCast(cellobj)));
-        if (pos == c.GTK_INVALID_LIST_POSITION) return;
-        scrollToFixed(tab, pos, c.GTK_LIST_SCROLL_NONE);
-        return;
+        return anchorBound(tab, br);
+    }
+}
+
+fn anchorBound(tab: *BTab, br: BoundRow) void {
+    const cellobj = c.g_object_get_data(@ptrCast(@alignCast(br.root)), "sketerm-cellobj") orelse return;
+    const pos = c.gtk_column_view_cell_get_position(@ptrCast(@alignCast(cellobj)));
+    if (pos != c.GTK_INVALID_LIST_POSITION) scrollToFixed(tab, pos, c.GTK_LIST_SCROLL_NONE);
+}
+
+/// Undo the scrolling that GTK planned for the next layout: a list that gets
+/// the focus for the first time takes it on the first row it has a widget
+/// for, above the ones on screen, and goes there.
+pub fn holdPlace(tab: *BTab) void {
+    if (scrollToKeep(tab) == null) return;
+    var it = boundRows(tab);
+    while (it.next()) |br| {
+        const list = c.gtk_widget_get_parent(br.row) orelse continue;
+        const middle = @as(f32, @floatFromInt(c.gtk_widget_get_height(list))) / 2;
+        var at: c.graphene_rect_t = undefined;
+        if (c.gtk_widget_compute_bounds(br.row, list, &at) == 0) continue;
+        if (at.origin.y <= middle and at.origin.y + at.size.height > middle) return anchorBound(tab, br);
     }
 }
 
