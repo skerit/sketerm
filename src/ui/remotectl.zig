@@ -38,6 +38,20 @@ pub fn allocPaneId(_: *Window) u32 {
     return id;
 }
 
+/// Saved panes come back under their own number (`PaneSpec.pane_id`): no other
+/// pane may get it before them.
+pub fn reservePaneIds(saved: []const @import("../layout.zig").SavedWindow) void {
+    const Walk = struct {
+        fn tree(node: @import("../layout.zig").Tree) void {
+            switch (node) {
+                .pane => |p| next_pane_id = @max(next_pane_id, p.pane_id +| 1),
+                .split => |s| for (s.children) |child| tree(child),
+            }
+        }
+    };
+    for (saved) |win| for (win.layout.tabs) |tab| Walk.tree(tab.tree);
+}
+
 /// Process-global OSC 99 slot-token counter, like `next_pane_id`. The
 /// `app.notify-act` action is one per application, so a token must be
 /// unique across windows or window B's notification activates against
@@ -1297,6 +1311,7 @@ fn paneRoute(action: input.Action) PaneRoute {
         .reload_config,
         .prefs_open,
         .welcome_open,
+        .restart,
         .broadcast_cycle,
         .web_discard_background,
         .command_palette,

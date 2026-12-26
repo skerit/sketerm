@@ -49,6 +49,8 @@ const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// The recovery offer is per PROCESS, not per face: several editor faces
 /// must not each open the same records.
 var recovery_offered: bool = false;
+/// On while a restart opens its windows, each with the texts it had: what none of them took is offered after.
+pub var hold_offer: bool = false;
 
 /// Set by main around the teardown of windows nobody agreed to close (a signal, a logout): what their dirty tabs
 /// hold is then kept for the next launch, as after a crash.
@@ -394,7 +396,7 @@ pub fn buildBanner(view: *EditorView) void {
 /// Prune stale records and offer whatever a previous run left behind.
 /// Runs ONCE per process, from the first editor face.
 pub fn offerRecovery(view: *EditorView) void {
-    if (recovery_offered or !view.crash_recovery) return;
+    if (recovery_offered or hold_offer or !view.crash_recovery) return;
     recovery_offered = true;
     _ = journal.prune(view.allocator, MAX_AGE_MS) catch {};
     // Text of the editor's own window comes back by itself, in that window. Only with its session switched off

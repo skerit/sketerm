@@ -7,26 +7,28 @@ const c = @import("../c.zig").c;
 const appdrive = @import("../ipc/appdrive.zig");
 const clock = @import("../util/clock.zig");
 const ctlsock = @import("ctlsock.zig");
+const bindir = @import("bindir.zig");
 const patience = @import("patience.zig");
-
-pub const StartFn = *const fn (app_id: [:0]const u8, wl: [*:0]const u8, args: []const [*:0]const u8, env: []const [2][*:0]const u8) ?c.pid_t;
+const platform = @import("../util/platform.zig");
+const readfile = @import("../util/readfile.zig");
+const writeFile = @import("../util/atomicwrite.zig").writeFile;
 
 const Pane = struct { id: u32, title: []const u8 = "", cwd: []const u8 = "", focused: bool = false, zoomed: bool = false };
 const Tab = struct { id: u32, window: u32, title: []const u8 = "", selected: bool = false, panes: []const Pane = &.{} };
 const Listed = struct { ok: bool = false, tabs: []const Tab = &.{} };
-
-const QUIET = [_][2][*:0]const u8{ .{ "SKETERM_WELCOME", "0" }, .{ "SHELL", "/bin/sh" } };
 
 pub const Rig = struct {
     arena: std.mem.Allocator,
     app: *appdrive.App,
     rt: []const u8,
     wl: [*:0]const u8,
-    start: StartFn,
-    app_id: [:0]const u8 = "",
+    app_id: [:0]const u8,
+    /// What is started: the build under test, or a file that is replaced while it runs.
+    program: [*:0]const u8,
     pid: c.pid_t = 0,
     sock: [:0]const u8 = "",
-    seen: u32 = 0,
+    /// The windows told of already.
+    seen: std.ArrayList(u32) = .empty,
     why: []const u8 = "",
     shells: u32 = 0,
 
@@ -44,16 +46,38 @@ pub const Rig = struct {
         while (clock.nowMs() < until) _ = self.app.pumpOnce(20);
     }
 
+    fn start(self: *Rig, args: []const [*:0]const u8) !c.pid_t {
+        const pid = c.fork();
+        if (pid < 0) return self.fail("fork", .{});
+        if (pid > 0) return pid;
+        platform.dieWithParent();
+        for ([_][2][*:0]const u8{
+            .{ "SKETERM_APP_ID", self.app_id },
+            .{ "WAYLAND_DISPLAY", self.wl },
+            .{ "GDK_BACKEND", "wayland" },
+            .{ "LIBGL_ALWAYS_SOFTWARE", "1" },
+            .{ "GTK_A11Y", "none" },
+            .{ "SKETERM_WELCOME", "0" },
+            .{ "SHELL", "/bin/sh" },
+        }) |entry| _ = c.setenv(entry[0], entry[1], 1);
+        _ = @import("../util/env.zig").unset("DISPLAY");
+        var argv: [12:null]?[*:0]const u8 = @splat(null);
+        argv[0] = self.program;
+        for (args, argv[1..][0..args.len]) |arg, *to| to.* = arg;
+        _ = c.execv(self.program, @ptrCast(@constCast(&argv)));
+        c._exit(127);
+    }
+
     /// Start the program, and wait for its first window. @return that window.
     fn launch(self: *Rig, args: []const [*:0]const u8) !u32 {
-        self.pid = self.start(self.app_id, self.wl, args, &QUIET) orelse return self.fail("the program did not start", .{});
+        self.pid = try self.start(args);
         self.sock = self.text("{s}/sketerm/{d}.sock", .{ self.rt, self.pid });
         return self.newWindow("the program's first");
     }
 
     /// Start it once more: the running one opens what is asked for.
     fn again(self: *Rig, args: []const [*:0]const u8) !void {
-        const pid = self.start(self.app_id, self.wl, args, &QUIET) orelse return self.fail("the second start failed", .{});
+        const pid = try self.start(args);
         const by = clock.nowMs() + patience.wait(20_000);
         while (clock.nowMs() < by) : (self.pump(50)) {
             var status: c_int = 0;
@@ -70,8 +94,8 @@ pub const Rig = struct {
         const by = clock.nowMs() + patience.wait(20_000);
         while (clock.nowMs() < by) : (self.pump(50)) {
             for (self.app.windows.items) |w| {
-                if (w.popup or w.id <= self.seen or w.frames == 0) continue;
-                self.seen = w.id;
+                if (w.popup or w.frames == 0 or std.mem.indexOfScalar(u32, self.seen.items, w.id) != null) continue;
+                self.seen.append(self.arena, w.id) catch return self.fail("out of memory", .{});
                 return w.id;
             }
         }
@@ -136,15 +160,26 @@ pub const Rig = struct {
             try self.tell(.{ .cmd = "send-text", .pane = pane, .data = self.text("{s} > {s}.part && mv {s}.part {s}\n", .{ command, path, path, path }) });
             for (0..40) |_| {
                 self.pump(50);
-                if (@import("../util/readfile.zig").sized(self.arena, path, 4096) catch null) |bytes|
+                if (readfile.sized(self.arena, path, 4096) catch null) |bytes|
                     return std.mem.trim(u8, bytes, " \n");
             }
         }
         return self.fail("the shell of pane {d} did not do what was typed", .{pane});
     }
 
+    /// Wait for what a program writes in `path`.
+    fn written(self: *Rig, path: []const u8, what: []const u8) ![]const u8 {
+        const by = clock.nowMs() + patience.wait(20_000);
+        while (clock.nowMs() < by) : (self.pump(50)) {
+            const bytes = (readfile.sized(self.arena, path, 4096) catch null) orelse continue;
+            if (std.mem.endsWith(u8, bytes, "\n")) return std.mem.trim(u8, bytes, " \n");
+        }
+        return self.fail("{s} wrote nothing", .{what});
+    }
+
     fn shellPid(self: *Rig, pane: u32) !c.pid_t {
-        return std.fmt.parseInt(c.pid_t, try self.typed(pane, "echo $$"), 10) catch self.fail("a shell gave no pid", .{});
+        // On the other computer it is the account's shell, which may know no $$.
+        return std.fmt.parseInt(c.pid_t, try self.typed(pane, "sh -c 'echo $PPID'"), 10) catch self.fail("a shell gave no pid", .{});
     }
 
     fn shellEnds(self: *Rig, pid: c.pid_t) !void {
@@ -180,11 +215,11 @@ fn alive(pid: c.pid_t) bool {
 }
 
 /// Run `body` with a program of its own. @return why it failed.
-pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8, app_id: [:0]const u8, start: StartFn, body: *const fn (*Rig) error{Failed}!void) ?[]const u8 {
+pub fn stage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8, app_id: [:0]const u8, body: *const fn (*Rig) error{Failed}!void) ?[]const u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var rig: Rig = .{ .arena = arena.allocator(), .app = app, .rt = rt, .wl = wl, .start = start, .app_id = app_id };
-    for (app.windows.items) |w| rig.seen = @max(rig.seen, w.id);
+    var rig: Rig = .{ .arena = arena.allocator(), .app = app, .rt = rt, .wl = wl, .app_id = app_id, .program = bindir.path(.sketerm) };
+    for (app.windows.items) |w| rig.seen.append(rig.arena, w.id) catch return "out of memory";
     defer rig.stop();
     body(&rig) catch {
         const S = struct {
@@ -218,7 +253,7 @@ pub fn closeEach(rig: *Rig) error{Failed}!void {
         } else second_pane = p.id;
     };
     const cast = rig.text("{s}/windows.cast", .{rig.rt});
-    @import("../util/atomicwrite.zig").writeFile(cast, "{\"version\": 2, \"width\": 40, \"height\": 5}\n[0.1, \"o\", \"hello\\r\\n\"]\n", 0o600) catch
+    writeFile(cast, "{\"version\": 2, \"width\": 40, \"height\": 5}\n[0.1, \"o\", \"hello\\r\\n\"]\n", 0o600) catch
         return rig.fail("the cast could not be written", .{});
     try rig.again(&.{ "play", cast });
     const playing = try rig.newWindow("the cast's");
@@ -292,4 +327,151 @@ pub fn closeEach(rig: *Rig) error{Failed}!void {
     _ = try rig.newWindow("the second restored");
     const back = try rig.panes(3);
     if (back.len != 2 or back[0].window == back[1].window) return rig.fail("two windows were closed at a logout and {d} tabs came back", .{back.len});
+}
+
+/// What a pane is to its user, by its number: which shell, in which window and tab, zoomed or not.
+const Was = struct { pane: u32, shell: c.pid_t, title: []const u8, window: u32, tab: usize, zoomed: bool, selected: bool };
+
+fn note(rig: *Rig, all: []const Tab) error{Failed}![]const Was {
+    var out: std.ArrayList(Was) = .empty;
+    for (all, 0..) |tab, n| for (tab.panes) |p| {
+        out.append(rig.arena, .{
+            .pane = p.id,
+            .shell = 0,
+            .title = tab.title,
+            .window = tab.window,
+            .tab = n,
+            .zoomed = p.zoomed,
+            .selected = tab.selected,
+        }) catch return rig.fail("out of memory", .{});
+    };
+    std.mem.sort(Was, out.items, {}, struct {
+        fn less(_: void, a: Was, b: Was) bool {
+            return a.pane < b.pane;
+        }
+    }.less);
+    return out.items;
+}
+
+const UNSAVED = "not on disk yet ";
+
+/// "Restart Sketerm", with another file in the place of the one that runs, as after an update.
+pub fn restart(rig: *Rig) error{Failed}!void {
+    const dir = rig.text("zig-out/smoke-e2e/upgrade-{d}", .{c.getpid()});
+    defer @import("../util/pathz.zig").removeTree(dir);
+    _ = c.mkdir(dir, 0o755);
+    const installed = rig.text("{s}/sketerm", .{dir});
+    if (c.link(bindir.path(.sketerm), installed) != 0 or c.link(bindir.path(.@"sketerm-mux"), rig.text("{s}/sketerm-mux", .{dir})) != 0)
+        return rig.fail("the program could not be put in a folder of its own", .{});
+    rig.program = installed;
+
+    const doc = rig.text("{s}/restart.txt", .{rig.rt});
+    writeFile(doc, "saved\n", 0o600) catch return rig.fail("the document could not be written", .{});
+    const layout = rig.text("{s}/restart-layout.json", .{rig.rt});
+    writeFile(layout,
+        \\{"version":2,"selected_tab":1,"tabs":[
+        \\{"title":"left","title_locked":true,"tree":{"split":{"orientation":"horizontal","ratio":0.3,"children":[
+        \\{"pane":{"cwd":"/","command":["/bin/sh"]}},{"pane":{"cwd":"/","command":["/bin/sh"]}}]}}},
+        \\{"title":"far","title_locked":true,"tree":{"pane":{"cwd":"/","command":["/bin/sh"],"mux_session":"e2erestart","mux_host":"ssh:localhost"}}},
+        \\{"title":"right","title_locked":true,"tree":{"pane":{"cwd":"/","command":["/bin/sh"]}}}]}
+    , 0o600) catch return rig.fail("the layout could not be written", .{});
+    const first = try rig.launch(&.{ "--layout", layout });
+    try rig.again(&.{});
+    const second = try rig.newWindow("the second");
+    _ = try rig.panes(5);
+    // The third pane stands in for the one of the other computer, until that has its session.
+    const by = clock.nowMs() + patience.wait(30_000);
+    const far = found: while (clock.nowMs() < by) : (rig.pump(200)) {
+        for (try rig.panes(5)) |tab| if (std.mem.eql(u8, tab.title, "far") and tab.panes[0].id != 3) break :found tab.panes[0].id;
+    } else return rig.fail("the session of the other computer never came", .{});
+
+    var listed = try rig.panes(5);
+    const own = listed[if (std.mem.eql(u8, listed[0].title, "left") or std.mem.eql(u8, listed[0].title, "far") or std.mem.eql(u8, listed[0].title, "right")) listed.len - 1 else 0].panes[0].id;
+    var left: []const Pane = &.{};
+    for (listed) |tab| if (std.mem.eql(u8, tab.title, "left")) {
+        left = tab.panes;
+    };
+    if (left.len != 2) return rig.fail("the split of the layout is not there", .{});
+    try rig.tell(.{ .cmd = "split", .pane = own, .dir = "v" });
+    listed = try rig.panes(6);
+    var words: u32 = 0;
+    for (listed) |tab| for (tab.panes) |p| {
+        if (p.id > words) words = p.id;
+    };
+    // Text nobody saved, in the new half of the second window, and the other half fills the tab.
+    try rig.tell(.{ .cmd = "editor-here", .pane = words, .data = doc });
+    rig.pump(700);
+    try rig.tell(.{ .cmd = "send-text", .pane = words, .data = UNSAVED });
+    try rig.tell(.{ .cmd = "focus", .pane = own });
+    rig.pump(300);
+    try rig.action("zoom_pane", null);
+
+    // A program that runs in one of the shells, and what the others know of themselves.
+    const before = @constCast(try note(rig, try rig.panes(6)));
+    for (before) |*was| if (was.pane != words) {
+        was.shell = try rig.shellPid(was.pane);
+    };
+    const busy = left[1].id;
+    const busy_file = rig.text("{s}/busy", .{rig.rt});
+    try rig.tell(.{ .cmd = "send-text", .pane = busy, .data = rig.text("sh -c 'echo $$ > {s}; while read line; do echo $line > {s}; done'\n", .{ busy_file, busy_file }) });
+    const busy_pid = try rig.written(busy_file, "the program in a shell");
+    const pane_before = try rig.typed(own, "echo $SKETERM_PANE_ID $SKETERM_SOCKET");
+
+    // The update: the file that runs is gone, and another one has its name.
+    const started = rig.text("{s}/started", .{rig.rt});
+    var real: [4096:0]u8 = undefined;
+    if (c.realpath(bindir.path(.sketerm), &real) == null) return rig.fail("the program has no path", .{});
+    writeFile(installed, rig.text("#!/bin/sh\necho \"$@\" >> {s}\nexec {s} \"$@\"\n", .{ started, std.mem.sliceTo(&real, 0) }), 0o755) catch
+        return rig.fail("the program could not be replaced", .{});
+
+    const pid = rig.pid;
+    try rig.action("restart", null);
+    try rig.gone(first, "the first window of the old program");
+    try rig.gone(second, "the second window of the old program");
+    _ = try rig.newWindow("the first restarted");
+    _ = try rig.newWindow("the second restarted");
+    var status: c_int = 0;
+    if (c.waitpid(pid, &status, c.WNOHANG) != 0) return rig.fail("the program ended instead of starting anew ({d})", .{status});
+    const args = readfile.sized(rig.arena, started, 4096) catch null orelse return rig.fail("the installed program was not the one started", .{});
+    if (std.mem.indexOf(u8, args, "--version") == null) return rig.fail("the installed program was not tried first", .{});
+
+    const until = clock.nowMs() + patience.wait(30_000);
+    const after = back: while (true) : (rig.pump(200)) {
+        const now = try note(rig, try rig.panes(6));
+        var same = true;
+        for (before, now) |was, is| same = same and was.pane == is.pane;
+        if (same) break :back now;
+        if (clock.nowMs() >= until) return rig.fail("the panes have other numbers than before the restart", .{});
+    };
+    for (before, after) |was, is| {
+        if (!std.mem.eql(u8, was.title, is.title) and was.pane != own and was.pane != words) return rig.fail("tab \"{s}\" came back as \"{s}\"", .{ was.title, is.title });
+        if (was.zoomed != is.zoomed) return rig.fail("pane {d} was zoomed or not, and now it is the other", .{was.pane});
+        if (was.selected != is.selected) return rig.fail("another tab than \"{s}\" is in front", .{was.title});
+        for (before, after) |was2, is2| {
+            if ((was.window == was2.window) != (is.window == is2.window)) return rig.fail("the panes are spread over the windows differently", .{});
+            if ((was.tab == was2.tab) != (is.tab == is2.tab)) return rig.fail("the panes are spread over the tabs differently", .{});
+            if (was.window == was2.window and (was.tab < was2.tab) != (is.tab < is2.tab)) return rig.fail("the tabs are in another order", .{});
+        }
+        if (was.pane != words and was.pane != busy and try rig.shellPid(was.pane) != was.shell)
+            return rig.fail("pane {d} has another shell", .{was.pane});
+    }
+    if (far == own) return rig.fail("two panes have one number", .{});
+    _ = c.unlink(busy_file);
+    try rig.tell(.{ .cmd = "send-text", .pane = busy, .data = "still here\n" });
+    if (!std.mem.eql(u8, try rig.written(busy_file, "the program that ran on"), "still here")) return rig.fail("the program in a shell was not the same", .{});
+    if (!alive(std.fmt.parseInt(c.pid_t, busy_pid, 10) catch 0)) return rig.fail("the program in a shell ended", .{});
+    if (!std.mem.eql(u8, try rig.typed(own, "echo $SKETERM_PANE_ID $SKETERM_SOCKET"), pane_before)) return rig.fail("a shell knows itself by another number", .{});
+
+    // The words are back, and only there: not saved, and not offered as after a crash.
+    const said = rig.ask(.{ .cmd = "get-text", .pane = words }) orelse return rig.fail("the editor did not answer", .{});
+    if (std.mem.indexOf(u8, said, UNSAVED ++ "saved") == null) return rig.fail("the unsaved text did not come back: {s}", .{said});
+    const disk = readfile.sized(rig.arena, doc, 4096) catch null orelse "";
+    if (!std.mem.eql(u8, disk, "saved\n")) return rig.fail("the restart saved a document nobody saved", .{});
+
+    // A new shell gets a name of its own beside them.
+    try rig.tell(.{ .cmd = "new-tab" });
+    _ = try rig.panes(7);
+    // They are the windows' own sessions again: closing one ends its shell.
+    try rig.tell(.{ .cmd = "close-pane", .pane = left[0].id });
+    for (before) |was| if (was.pane == left[0].id) try rig.shellEnds(was.shell);
 }

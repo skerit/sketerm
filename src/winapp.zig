@@ -265,6 +265,14 @@ pub const WsHost = struct {
         return rw.overviewHash(Win, win_ops, seed, &self.windows);
     }
 
+    /// How many of its windows are being recorded.
+    pub fn recordings(self: *const WsHost) usize {
+        var n: usize = 0;
+        var it = self.windows.valueIterator();
+        while (it.next()) |w| n += @intFromBool(w.*.rec.active());
+        return n;
+    }
+
     pub fn takeOut(self: *WsHost) []const u8 {
         return self.out.items;
     }

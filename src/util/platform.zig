@@ -1288,6 +1288,18 @@ pub fn exePathZ(buf: *[4096:0]u8) ?[:0]const u8 {
     return buf[0..p.len :0];
 }
 
+/// The file this program was started from, which may be another build by now:
+/// an upgrade puts a new file in the place of the running one, and Linux then
+/// adds " (deleted)" to the name of the old.
+pub fn installedPathZ(buf: *[4096:0]u8) ?[:0]const u8 {
+    const running = exePathZ(buf) orelse return null;
+    const gone = " (deleted)";
+    if (!is_linux or !std.mem.endsWith(u8, running, gone)) return running;
+    const len = running.len - gone.len;
+    buf[len] = 0;
+    return buf[0..len :0];
+}
+
 /// C stdio streams. glibc exports stdin/stdout/stderr as extern
 /// `FILE *` variables, so `c.stdout` is a value. Darwin's <stdio.h>
 /// defines them as macros over __stdinp/__stdoutp/__stderrp, which

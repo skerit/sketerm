@@ -320,6 +320,9 @@ pub const curated = [_]Row{
     // Sketerm
     .{ .group = .sketerm, .icon = "preferences-system-symbolic", .title = "Preferences…", .desc = "Settings for how sketerm looks and works.", .action = .prefs_open },
     .{ .group = .sketerm, .icon = "view-refresh-symbolic", .title = "Reload Config", .desc = "Read the configuration file again.", .action = .reload_config },
+    .{ .group = .sketerm, .icon = "system-reboot-symbolic", .title = "Restart Sketerm", .also = "update upgrade new version", .desc = "Start it anew, after an update for instance. Windows, tabs and running shells come back.", .action = .restart, .in = terminal_app },
+    .{ .group = .sketerm, .icon = "system-reboot-symbolic", .title = "Restart Sketerm Files", .also = "update upgrade new version", .desc = "Start the file manager anew, after an update for instance. Its windows and folders come back.", .action = .restart, .in = files_app },
+    .{ .group = .sketerm, .icon = "system-reboot-symbolic", .title = "Restart Sketerm Web", .also = "update upgrade new version", .desc = "Start the browser anew, after an update for instance. Its windows and pages come back.", .action = .restart, .in = web_app },
     .{ .group = .sketerm, .icon = "help-about-symbolic", .title = "Welcome Tour…", .desc = "See once more what sketerm can do.", .action = .welcome_open },
 };
 

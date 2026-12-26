@@ -1009,6 +1009,14 @@ pub const AppHost = struct {
         return rw.overviewHash(Win, win_ops, seed, &self.windows);
     }
 
+    /// How many of its windows are being recorded.
+    pub fn recordings(self: *const AppHost) usize {
+        var n: usize = 0;
+        var it = self.windows.valueIterator();
+        while (it.next()) |w| n += @intFromBool(w.*.rec.active());
+        return n;
+    }
+
     pub fn presentAll(self: *AppHost) void {
         var it = self.windows.valueIterator();
         while (it.next()) |w| {

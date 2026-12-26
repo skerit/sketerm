@@ -197,6 +197,9 @@ pub fn newTabFromSpec(self: *Window, spec: @import("../layout.zig").TabSpec, at_
         winmod.syncSessionTitles(self, page);
     }
     if (spec.pinned) c.adw_tab_view_set_page_pinned(self.tab_view, page, 1);
+    if (Window.tabTreeOf(page)) |tree| if (savedPane(tree.root, spec.tree, "focused")) |pane| {
+        tree.last_focused = pane;
+    };
     if (spec.color) |col_str| {
         if (Window.parseHexRGB(col_str)) |col| self.setTabColor(page, col);
     }
@@ -207,6 +210,18 @@ pub fn newTabFromSpec(self: *Window, spec: @import("../layout.zig").TabSpec, at_
     // A restored/duplicated warn-tab starts clean: the warning is edge-
     // triggered on activity→silence, so it stays quiet until the tab
     // actually produces output and then falls silent. Nothing to anchor.
+}
+
+/// The pane built from the first spec below `saved` whose `flag` is set.
+fn savedPane(node: PaneTree.Node, saved: layout_mod.Tree, comptime flag: []const u8) ?*Pane {
+    switch (node) {
+        .leaf => |pane| return if (saved == .pane and @field(saved.pane, flag)) pane else null,
+        .split => |sp| {
+            if (saved != .split) return null;
+            for (sp.children, saved.split.children) |child, spec| if (savedPane(child, spec, flag)) |pane| return pane;
+            return null;
+        },
+    }
 }
 
 /// Re-apply a PaneSpec's saved shader state: preset by name
@@ -290,7 +305,7 @@ pub fn buildTreeWidget(self: *Window, tree: @import("../layout.zig").Tree, node_
                 .profile = profile,
             });
             pane.setSpawnArgv(argv_buf);
-            pane.setUnrestoredMux(p.mux_session, p.mux_host, p.cwd);
+            if (!p.owned) pane.setUnrestoredMux(p.mux_session, p.mux_host, p.cwd);
             // Restore extras the base factory doesn't cover: per-pane
             // font-size override + explicit shader preset/clear.
             if (p.font_size != null)
@@ -356,6 +371,13 @@ fn discardUnplacedTree(self: *Window, node: PaneTree.Node) void {
 }
 
 fn finishPaneRestore(self: *Window, pane: *Pane, p: layout_mod.PaneSpec, node_out: *PaneTree.Node) *c.GtkWidget {
+    restoreFaces(self, pane, p);
+    node_out.* = .{ .leaf = pane };
+    return pane.widget();
+}
+
+/// What the pane wears over its terminal.
+pub fn restoreFaces(self: *Window, pane: *Pane, p: layout_mod.PaneSpec) void {
     // Browser face: reattach with the saved internal tabs.
     if (p.browser != null or p.browser_tabs.len > 0) {
         const browser_mod = @import("browser.zig");
@@ -396,9 +418,6 @@ fn finishPaneRestore(self: *Window, pane: *Pane, p: layout_mod.PaneSpec, node_ou
             };
         }
     }
-
-    node_out.* = .{ .leaf = pane };
-    return pane.widget();
 }
 
 /// Each snapshot owns its strings until eviction or the end of a restore attempt.
@@ -513,6 +532,10 @@ pub fn restoreTabsWithTree(self: *Window, layout: layout_mod.Layout) !usize {
     if (applySavedNesting(&self.tab_forest, specs, pages)) self.forestChanged();
     const result = restoredPages(pages, layout.selected_tab);
     if (result.selected) |page| c.adw_tab_view_set_selected_page(self.tab_view, page);
+    for (specs, pages) |tab, page| {
+        const tree = Window.tabTreeOf(page orelse continue) orelse continue;
+        if (savedPane(tree.root, tab.tree, "zoomed")) |pane| self.zoomPane(pane);
+    }
     return result.count;
 }
 
@@ -570,7 +593,7 @@ pub fn loadLayoutSimple(self: *Window, path: []const u8) !bool {
 
 /// Build a Layout snapshot of the current window state.
 /// Caller must arena-free or otherwise track strings.
-pub fn collectLayout(self: *Window, arena: std.mem.Allocator) !layout_mod.Layout {
+pub fn collectLayout(self: *Window, arena: std.mem.Allocator, kept_as: layout_mod.Kept) !layout_mod.Layout {
     var tabs: std.ArrayList(layout_mod.TabSpec) = .empty;
     // Pages in the order they were SERIALIZED, which is what
     // `tree_parent` indexes — the loop below skips tabs (no root
@@ -585,7 +608,7 @@ pub fn collectLayout(self: *Window, arena: std.mem.Allocator) !layout_mod.Layout
     var i: c_int = 0;
     while (i < n_pages) : (i += 1) {
         const page = c.adw_tab_view_get_nth_page(self.tab_view, i).?;
-        const spec = (try tabSpec(self, arena, page)) orelse continue;
+        const spec = (try tabSpec(self, arena, page, kept_as)) orelse continue;
         if (page == selected) selected_tab = @intCast(tabs.items.len);
         try tabs.append(arena, spec);
         try kept.append(arena, page);
@@ -602,7 +625,7 @@ pub fn collectLayout(self: *Window, arena: std.mem.Allocator) !layout_mod.Layout
 /// kind that may be left out: an error must abort the snapshot before the
 /// atomic replacement. Its `tree_parent` is the caller's to fill in, once
 /// every kept tab has an index: a parent can sit AFTER its child.
-pub fn tabSpec(self: *Window, arena: std.mem.Allocator, page: *c.AdwTabPage) !?layout_mod.TabSpec {
+pub fn tabSpec(self: *Window, arena: std.mem.Allocator, page: *c.AdwTabPage, kept: layout_mod.Kept) !?layout_mod.TabSpec {
     const wrapper = c.adw_tab_page_get_child(page);
     const root = c.gtk_widget_get_first_child(@ptrCast(wrapper)) orelse return error.MissingChild;
 
@@ -613,9 +636,9 @@ pub fn tabSpec(self: *Window, arena: std.mem.Allocator, page: *c.AdwTabPage) !?l
     // Model-based serialization (correct even while zoomed);
     // widget walk only as fallback for a missing model.
     const tree = (if (Window.tabTreeOf(page)) |t|
-        try modelTreeToLayout(self, arena, t.root)
+        try modelTreeToLayout(self, arena, t.root, kept)
     else
-        try collectTree(self, arena, root)) orelse return null;
+        try collectTree(self, arena, root, kept)) orelse return null;
     return .{
         .title = try arena.dupe(u8, title),
         .tree = tree,
@@ -650,7 +673,7 @@ fn nothingKept(pages: anytype) bool {
 /// Null when the subtree holds nothing worth restoring (see
 /// `isTransientFace`); a split with one surviving child collapses to
 /// that child.
-pub fn collectTree(self: *Window, arena: std.mem.Allocator, w: *c.GtkWidget) !?layout_mod.Tree {
+pub fn collectTree(self: *Window, arena: std.mem.Allocator, w: *c.GtkWidget, kept: layout_mod.Kept) !?layout_mod.Tree {
     const is_paned = c.g_type_check_instance_is_a(
         @ptrCast(@alignCast(w)),
         c.gtk_paned_get_type(),
@@ -660,8 +683,8 @@ pub fn collectTree(self: *Window, arena: std.mem.Allocator, w: *c.GtkWidget) !?l
         const end = c.gtk_paned_get_end_child(@ptrCast(w)) orelse return error.MissingChild;
         const orientation = c.gtk_orientable_get_orientation(@ptrCast(@alignCast(w)));
         const ratio = splitRatioOf(w) orelse 0.5;
-        const first = try collectTree(self, arena, start);
-        const second = try collectTree(self, arena, end);
+        const first = try collectTree(self, arena, start, kept);
+        const second = try collectTree(self, arena, end, kept);
         return joinSplit(
             arena,
             if (orientation == c.GTK_ORIENTATION_HORIZONTAL) .horizontal else .vertical,
@@ -675,7 +698,7 @@ pub fn collectTree(self: *Window, arena: std.mem.Allocator, w: *c.GtkWidget) !?l
     for (self.panes.items) |p| {
         if (@intFromPtr(p.widget()) == @intFromPtr(w)) {
             if (isTransientFace(p)) return null;
-            return .{ .pane = try paneSpec(self, arena, p) };
+            return .{ .pane = try paneSpec(self, arena, p, kept) };
         }
     }
     return error.PaneNotFound;
@@ -684,7 +707,7 @@ pub fn collectTree(self: *Window, arena: std.mem.Allocator, w: *c.GtkWidget) !?l
 /// Serialize one pane's restore state (cwd, command, profile,
 /// shader, mux session) — shared by the model- and widget-based
 /// layout walkers.
-pub fn paneSpec(self: *Window, arena: std.mem.Allocator, p: *Pane) !layout_mod.PaneSpec {
+pub fn paneSpec(self: *Window, arena: std.mem.Allocator, p: *Pane, kept: layout_mod.Kept) !layout_mod.PaneSpec {
     {
         {
             // OSC 7 cwd if the shell reported it, else "/". (The shell
@@ -731,11 +754,13 @@ pub fn paneSpec(self: *Window, arena: std.mem.Allocator, p: *Pane) !layout_mod.P
             // saving their name would make restore recreate a non-ephemeral
             // session (leaking it + losing env parity). They restore as a
             // plain command/cwd local pane instead, re-routed through
-            // daemonSpawnPane (which re-marks them ephemeral).
+            // daemonSpawnPane (which re-marks them ephemeral). Across a
+            // restart they run on, and the name says which one it was.
             var mux_session: []const u8 = "";
             var mux_host: []const u8 = "";
+            const owned = if (p.terminal.remote) |r| r.ephemeral else false;
             if (p.terminal.remote) |r| {
-                if (!r.ephemeral) {
+                if (!owned or kept == .running) {
                     mux_session = try arena.dupe(u8, r.session);
                     if (r.host) |h| mux_host = try arena.dupe(u8, h);
                 }
@@ -775,7 +800,7 @@ pub fn paneSpec(self: *Window, arena: std.mem.Allocator, p: *Pane) !layout_mod.P
             };
             const editor_state = blk: {
                 const ev = @import("editorview.zig").EditorView.fromPane(p) orelse break :blk null;
-                const state = try ev.paneState(arena);
+                const state = if (kept == .running) try @import("editorsession.zig").halfState(ev, arena) else try ev.paneState(arena);
                 if (state.files.len == 0) break :blk null;
                 break :blk state;
             };
@@ -793,28 +818,37 @@ pub fn paneSpec(self: *Window, arena: std.mem.Allocator, p: *Pane) !layout_mod.P
                 .browser = browser_state,
                 .editor = editor_state,
                 .web = web_state,
+                .owned = owned and mux_session.len > 0,
+                .pane_id = if (kept == .running) p.id else 0,
+                .zoomed = kept == .running and self.zoom.pane == p,
+                .focused = kept == .running and isTabFocus(self, p),
             };
         }
     }
+}
+
+fn isTabFocus(self: *Window, p: *Pane) bool {
+    const tree = Window.tabTreeOf(winmod.tabPageForPane(self, p) orelse return false) orelse return false;
+    return tree.last_focused == p;
 }
 
 /// Serialize a model node to a layout tree. Split ratios are
 /// read live from the view handle (the GtkPaned) at save time. Null
 /// when the subtree holds nothing worth restoring — see
 /// `isTransientFace`.
-pub fn modelTreeToLayout(self: *Window, arena: std.mem.Allocator, node: PaneTree.Node) !?layout_mod.Tree {
+pub fn modelTreeToLayout(self: *Window, arena: std.mem.Allocator, node: PaneTree.Node, kept: layout_mod.Kept) !?layout_mod.Tree {
     switch (node) {
         .leaf => |p| {
             if (isTransientFace(p)) return null;
-            return .{ .pane = try paneSpec(self, arena, p) };
+            return .{ .pane = try paneSpec(self, arena, p, kept) };
         },
         .split => |sp| {
             const ratio: f32 = if (sp.view) |v|
                 splitRatioOf(@ptrCast(@alignCast(v))) orelse splitRatio(sp.ratio)
             else
                 splitRatio(sp.ratio);
-            const first = try modelTreeToLayout(self, arena, sp.children[0]);
-            const second = try modelTreeToLayout(self, arena, sp.children[1]);
+            const first = try modelTreeToLayout(self, arena, sp.children[0], kept);
+            const second = try modelTreeToLayout(self, arena, sp.children[1], kept);
             return joinSplit(
                 arena,
                 if (sp.orientation == .horizontal) .horizontal else .vertical,
@@ -992,9 +1026,9 @@ pub fn duplicateCurrentTab(self: *Window) void {
     const arena = arena_state.allocator();
 
     const tree_opt = (if (Window.tabTreeOf(sel)) |t|
-        modelTreeToLayout(self, arena, t.root)
+        modelTreeToLayout(self, arena, t.root, .ended)
     else
-        collectTree(self, arena, root.?)) catch |err| {
+        collectTree(self, arena, root.?, .ended)) catch |err| {
         std.debug.print("sketerm: duplicate split tree failed: {s}\n", .{@errorName(err)});
         return;
     };
@@ -1036,7 +1070,7 @@ pub fn saveDefaultLayout(self: *Window) void {
         reportLayoutSaveError(self, err);
         return;
     };
-    const layout = self.collectLayout(arena) catch |err| {
+    const layout = self.collectLayout(arena, .ended) catch |err| {
         std.debug.print("sketerm: collect layout failed: {s}\n", .{@errorName(err)});
         reportLayoutSaveError(self, err);
         return;
@@ -1088,7 +1122,7 @@ pub fn onSaveLayoutAsDone(user: ?*anyopaque, result: ?fpicker.Result) void {
     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const layout = self.collectLayout(arena) catch |err| {
+    const layout = self.collectLayout(arena, .ended) catch |err| {
         reportLayoutSaveError(self, err);
         return;
     };

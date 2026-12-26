@@ -10,6 +10,7 @@ const clock = @import("../util/clock.zig");
 const layout_mod = @import("../layout.zig");
 const winmod = @import("window.zig");
 const Window = winmod.Window;
+const muxtabs = @import("muxtabs.zig");
 
 pub const GRACE_MS: i64 = 5_000;
 
@@ -37,18 +38,18 @@ pub const Series = struct {
 };
 
 /// Every window with a tab worth keeping, the one used last in front.
-pub fn collect(arena: std.mem.Allocator) ![]const layout_mod.SavedWindow {
+pub fn collect(arena: std.mem.Allocator, kept: layout_mod.Kept) ![]const layout_mod.SavedWindow {
     const app: ?*c.GtkApplication = @ptrCast(@alignCast(c.g_application_get_default()));
     var out: std.ArrayList(layout_mod.SavedWindow) = .empty;
     for (try Window.liveWindows(arena, app)) |win| {
         if (win.destroying or win.popup_window) continue;
-        const saved = try windowState(win, arena);
+        const saved = try windowState(win, arena, kept);
         if (saved.layout.tabs.len != 0) try out.append(arena, saved);
     }
     return out.items;
 }
 
-pub fn windowState(win: *Window, arena: std.mem.Allocator) !layout_mod.SavedWindow {
+pub fn windowState(win: *Window, arena: std.mem.Allocator, kept: layout_mod.Kept) !layout_mod.SavedWindow {
     var width: c_int = 0;
     var height: c_int = 0;
     c.gtk_window_get_default_size(@ptrCast(win.app_window), &width, &height);
@@ -58,8 +59,30 @@ pub fn windowState(win: *Window, arena: std.mem.Allocator) !layout_mod.SavedWind
         .maximized = c.gtk_window_is_maximized(@ptrCast(win.app_window)) != 0,
         .dropdown = win == Window.dropdown,
         .hidden = c.gtk_widget_get_visible(win.app_window) == 0,
-        .layout = try win.collectLayout(arena),
+        .apps = if (kept == .running) try appsOf(win, arena) else &.{},
+        .layout = try win.collectLayout(arena, kept),
     };
+}
+
+fn appsOf(win: *Window, arena: std.mem.Allocator) ![]const layout_mod.AppSpec {
+    var out: std.ArrayList(layout_mod.AppSpec) = .empty;
+    for (win.app_sessions.items) |app| {
+        const remote = app.terminal.remote orelse continue;
+        if (app.doomed) continue;
+        try out.append(arena, .{
+            .session = try arena.dupe(u8, remote.session),
+            .host = if (remote.host) |host| try arena.dupe(u8, host) else "",
+        });
+    }
+    return out.items;
+}
+
+fn openApp(win: *Window, app: layout_mod.AppSpec) void {
+    _ = muxtabs.AttachJob.start(win, .{ .host = if (app.host.len > 0) app.host else null, .session = app.session }, &onApp, null);
+}
+
+fn onApp(_: ?*anyopaque, job: *muxtabs.AttachJob) void {
+    if (!job.finish()) std.debug.print("sketerm: the windows of '{s}' did not come back: {s}\n", .{ job.session, job.failureReason() });
 }
 
 /// `first`: whether the window that was there already has a tab now. `shown`: whether any window is on the screen.
@@ -79,6 +102,7 @@ pub fn restore(first: *Window, windows: []const layout_mod.SavedWindow) Restored
         const win = if (left == home) first else first.spawnSecondaryWindowHidden() orelse continue;
         const tabs = fill(win, saved);
         done.tabs += tabs;
+        for (saved.apps) |app| openApp(win, app);
         if (win == first) done.first = tabs != 0;
         if (tabs == 0) {
             if (win != first) win.destroyToplevel();
@@ -158,7 +182,7 @@ pub fn saveNow(allocator: std.mem.Allocator) !void {
 fn snapshot(allocator: std.mem.Allocator) ?[]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const windows = collect(arena.allocator()) catch |err| {
+    const windows = collect(arena.allocator(), .ended) catch |err| {
         winmod.logActionError("save_layout", err);
         return null;
     };

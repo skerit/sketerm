@@ -271,9 +271,7 @@ fn openFile(view: *EditorView, f: model.FileState, twice: bool) ?*ETab {
     if (f.text.len > 0) {
         // The other half has its text already.
         if (twice) if (editorjournal.tabOfRecord(view, f.text)) |tab| return view.openView(tab.file, @intCast(f.cursor), top);
-        if (editorjournal.takeBack(view, f.text)) |tab| {
-            tab.file.restored = true;
-            tab.anchor = .{ .line = @min(@as(usize, @intCast(f.top_line)), tab.doc.rope.lineCount() -| 1) };
+        if (takeText(view, f)) |tab| {
             // The record has one caret, and it may be the other half's.
             if (twice) tab.sels.sels.items[0] = .caret(charStart(tab, @intCast(f.cursor)));
             return tab;
@@ -283,6 +281,15 @@ fn openFile(view: *EditorView, f: model.FileState, twice: bool) ?*ETab {
     }
     if (f.spec.len == 0) return null;
     return view.openRestored(f.spec, @intCast(f.cursor), @intCast(f.top_line), f.project);
+}
+
+/// The unsaved text the session names for `f`, in a tab that shows the line it showed.
+pub fn takeText(view: *EditorView, f: model.FileState) ?*ETab {
+    if (f.text.len == 0) return null;
+    const tab = editorjournal.takeBack(view, f.text) orelse return null;
+    tab.file.restored = true;
+    tab.anchor = .{ .line = @min(@as(usize, @intCast(f.top_line)), tab.doc.rope.lineCount() -| 1) };
+    return tab;
 }
 
 /// `at`, or the start of the character it is in: the text may be newer than the session.

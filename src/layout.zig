@@ -66,7 +66,19 @@ pub const PaneSpec = struct {
     /// Web (browser) face: address + page zoom. Null = the pane wears
     /// no web face; older layout files parse into that.
     web: ?web_model.PaneState = null,
+    /// Written for a restart only (`Kept.running`): `mux_session` is the
+    /// pane's own and ends with it, unlike a durable one.
+    owned: bool = false,
+    /// Its shell has the number in $SKETERM_PANE_ID. 0 = any.
+    pane_id: u32 = 0,
+    zoomed: bool = false,
+    /// The one of its tab that had the keys last.
+    focused: bool = false,
 };
+
+/// Whether the panes' own sessions are over when this is read, as after a
+/// logout, or still run, as across a restart of the program alone.
+pub const Kept = enum { ended, running };
 
 pub const SplitSpec = struct {
     orientation: Orient,
@@ -120,8 +132,12 @@ pub const SavedWindow = struct {
     maximized: bool = false,
     dropdown: bool = true,
     hidden: bool = false,
+    /// Apps that show their own windows and have no tab. Restart only.
+    apps: []const AppSpec = &.{},
     layout: Layout,
 };
+
+pub const AppSpec = struct { session: []const u8, host: []const u8 = "" };
 
 /// `last.json`: a `Layout` with the first window's tabs, which is all that an
 /// older version writes or reads, and the other windows beside it.
@@ -134,6 +150,7 @@ const SessionFile = struct {
     maximized: bool = false,
     dropdown: bool = true,
     hidden: bool = false,
+    apps: []const AppSpec = &.{},
     windows: []const SavedWindow = &.{},
 };
 
@@ -158,6 +175,7 @@ pub fn sessionBytes(allocator: std.mem.Allocator, windows: []const SavedWindow) 
         .maximized = first.maximized,
         .dropdown = first.dropdown,
         .hidden = first.hidden,
+        .apps = first.apps,
         .windows = windows[1..],
     };
     return std.json.Stringify.valueAlloc(allocator, file, .{ .whitespace = .indent_2 });
@@ -187,6 +205,7 @@ pub fn loadSession(allocator: std.mem.Allocator, path: []const u8) !Session {
         .maximized = v.maximized,
         .dropdown = v.dropdown,
         .hidden = v.hidden,
+        .apps = v.apps,
         .layout = .{ .version = v.version, .tabs = v.tabs, .selected_tab = v.selected_tab },
     };
     @memcpy(list[1..], v.windows);
@@ -305,8 +324,8 @@ test "a session file keeps every window, reads as the first one's layout and an 
 
     const full = try @import("util/testjson.zig").filled(TabSpec, a);
     const windows = [_]SavedWindow{
-        .{ .width = 900, .height = 600, .dropdown = false, .layout = .{ .selected_tab = 1, .tabs = &.{ full, full } } },
-        .{ .maximized = true, .hidden = true, .layout = .{ .selected_tab = 0, .tabs = &.{full} } },
+        .{ .width = 900, .height = 600, .dropdown = false, .apps = &.{.{ .session = "s-1" }}, .layout = .{ .selected_tab = 1, .tabs = &.{ full, full } } },
+        .{ .maximized = true, .hidden = true, .apps = &.{.{ .session = "app", .host = "ssh:box" }}, .layout = .{ .selected_tab = 0, .tabs = &.{full} } },
         .{ .dropdown = false, .layout = .{ .tabs = &.{} } },
     };
     try writeBytes(path, try sessionBytes(a, &windows));

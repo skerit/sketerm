@@ -85,6 +85,9 @@ pub const Action = enum {
     /// Re-reads the file the process started from: an active
     /// `--config <path>` override, else the XDG search path.
     reload_config,
+    /// End this program and start the installed one anew, with the same
+    /// windows and the sessions that run in them (`restart.zig`).
+    restart,
     /// Open the app launcher (installed GUI apps on the focused
     /// pane's host — local daemon or SSH remote).
     launch_app,

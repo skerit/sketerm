@@ -1851,7 +1851,9 @@ pub const EditorView = struct {
             const idx = @min(state.active, state.files.len - 1);
             var front: ?*ETab = null;
             for (state.files, 0..) |f, i| {
-                const tab = self.openSpecRestored(
+                const taken = @import("editorsession.zig").takeText(self, f);
+                if (taken == null and f.spec.len == 0) continue;
+                const tab = taken orelse self.openSpecRestored(
                     f.spec,
                     @intCast(f.cursor),
                     if (f.top_line > 0) @intCast(f.top_line) else null,

@@ -28,6 +28,7 @@ const VERSION = @import("version.zig").string;
 const files_entry = @import("filebrowser/entry.zig");
 const editor_app = @import("editor_app.zig");
 const web_app = @import("web_app.zig");
+const restart = @import("ui/restart.zig");
 const secondstart = @import("ui/secondstart.zig");
 
 const App = struct {
@@ -379,9 +380,48 @@ const HELP_TEXT =
 var g_app: App = undefined;
 
 pub fn main(init: std.process.Init.Minimal) u8 {
+    const status = run(init);
+    // Asked to start anew: everything of this program is gone by now.
+    if (restart.isWanted()) restart.exec(restart_argv[0..restart_argc :null]);
+    return status;
+}
+
+/// The command line of the program that takes this one's place: its mode and
+/// the options that hold for as long as it runs. Its windows are in a file.
+var restart_argv: [12:null]?[*:0]const u8 = @splat(null);
+var restart_argc: usize = 0;
+
+fn noteRestartArgs() void {
+    const Args = struct {
+        fn add(arg: [*:0]const u8) void {
+            restart_argv[restart_argc] = arg;
+            restart_argc += 1;
+        }
+    };
+    Args.add("sketerm");
+    switch (g_app.mode) {
+        .terminal => {},
+        .files => Args.add("files"),
+        .web => Args.add("web"),
+        .editor => Args.add("edit"),
+        .viewer => Args.add("view"),
+    }
+    if (g_app.config_path) |path| {
+        const kept = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch return;
+        Args.add("--config");
+        Args.add(kept.ptr);
+    }
+    if (g_app.no_save) Args.add("--no-save");
+    if (g_app.hold) Args.add("--hold");
+    if (g_app.debug_events) Args.add("--debug-events");
+    if (g_app.debug_images) Args.add("--debug-images");
+}
+
+fn run(init: std.process.Init.Minimal) u8 {
     // Before GTK/GLib run: they unsetenv on their own (an inherited
     // DESKTOP_STARTUP_ID / XDG_ACTIVATION_TOKEN), past env.unset.
     @import("util/env.zig").detachEnviron();
+    restart.begin();
     const argv = init.args.vector;
     // Internal OpenSSH ProxyCommand. It is intentionally absent from help;
     // dispatch before application initialization, then discard the environment.
@@ -751,7 +791,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .web => web_app.APP_NAME,
     });
 
+    restart.init(std.mem.span(app_id), switch (g_app.mode) {
+        .terminal => "Sketerm",
+        .files => "Sketerm Files",
+        .viewer => viewer.APP_NAME,
+        .editor => editor_app.APP_NAME,
+        .web => web_app.APP_NAME,
+    });
     const status = secondstart.run(app_id, &makeApp, argc, c_argv);
+    if (restart.isWanted()) noteRestartArgs();
     releaseRequests();
     @import("ui/browser/ops.zig").shutdownClipboard();
     @import("ui/webext.zig").resetRegistry();
@@ -1221,7 +1269,8 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
     const winsession = @import("ui/winsession.zig");
     const layout_mod = @import("layout.zig");
     const terminal = g_app.mode == .terminal;
-    const last: winsession.Last = if (terminal and g_app.restore and g_app.layout_path == null) blk: {
+    const resumed: ?layout_mod.Session = if (g_app.layout_path == null) restart.take(g_app.allocator) else null;
+    const last: winsession.Last = if (resumed) |session| .{ .session = session } else if (terminal and g_app.restore and g_app.layout_path == null) blk: {
         const path = layout_mod.defaultSavePath(g_app.allocator) catch break :blk .none;
         defer g_app.allocator.free(path);
         break :blk .read(g_app.allocator, path);
@@ -1238,7 +1287,11 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
 
     var loaded = false;
     var shown = false;
-    if (!terminal) {
+    if (resumed) |session| {
+        const restored = restart.open(window, session);
+        loaded = restored.first;
+        shown = restored.shown;
+    } else if (!terminal) {
         // no layout in files/web mode -- see above
     } else if (g_app.layout_path) |path| {
         loaded = window.loadLayoutFromPath(path) catch false;
@@ -1258,7 +1311,7 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         defer if (spec) |s| g_app.allocator.free(s);
         const reveal = takeFilesReveal();
         defer if (reveal) |s| g_app.allocator.free(s);
-        window.newBrowserTabFromReveal(null, spec, reveal) catch |err| {
+        if (!loaded or spec != null) window.newBrowserTabFromReveal(null, spec, reveal) catch |err| {
             std.debug.print("sketerm: files tab failed: {s}\n", .{@errorName(err)});
             return;
         };
@@ -1267,7 +1320,10 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         var req = takeWebRequest();
         defer req.deinit();
         const websession = @import("ui/websession.zig");
-        const restored = !g_app.no_save and websession.start(g_app.allocator, window);
+        const restored = if (resumed != null and !g_app.no_save) blk: {
+            websession.resumed(g_app.allocator);
+            break :blk loaded;
+        } else !g_app.no_save and websession.start(g_app.allocator, window);
         if (!restored or req.urls.len > 0) window.openWebTabs(req.urls, req.route) catch |err| {
             std.debug.print("sketerm: web tab failed: {s}\n", .{@errorName(err)});
             return;

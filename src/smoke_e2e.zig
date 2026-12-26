@@ -857,6 +857,9 @@ const PARTS = [_]Part{
     .{ .name = "WINDOWS", .stages = &.{
         stage(closeEachWindowStage, .{ .app, .rt, .wl }, "windows: the first of several closed alone, the others kept their shells and the control socket, the last one ended the program, and a logout's windows all came back"),
     } },
+    .{ .name = "RESTART", .stages = &.{
+        stage(restartProgramStage, .{ .app, .rt, .wl }, "restart: the installed program took the place of the running one, with its windows, tabs, splits and unsaved text, and every shell was the same"),
+    } },
     .{ .name = "WEB_SCREEN", .needs_web = true, .stages = &.{
         stage(webScreenStage, .{ .app, .sock }, "web screen: focused real-geometry stage passed"),
     } },
@@ -1957,7 +1960,12 @@ fn restoredFocusStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []co
 
 /// Each window closes on its own (`smoke/windows.zig`).
 fn closeEachWindowStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
-    return windows_stage.stage(allocator, app, rt, wl, childAppId("e2ewindows"), &startProgram, &windows_stage.closeEach);
+    return windows_stage.stage(allocator, app, rt, wl, childAppId("e2ewindows"), &windows_stage.closeEach);
+}
+
+/// "Restart Sketerm" brings all of it back (`smoke/windows.zig`).
+fn restartProgramStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
+    return windows_stage.stage(allocator, app, rt, wl, childAppId("e2erestart"), &windows_stage.restart);
 }
 
 /// Wait until `list` has `needle`, or has it no more.

@@ -302,6 +302,14 @@ pub fn appendHelp(
     var zbuf: [64:0]u8 = undefined;
     const about = std.fmt.bufPrintSentinel(&zbuf, "About {s}", .{identity.appName()}, 0) catch "About";
     help.itemIcon(about.ptr, .{ .name = "help-about-symbolic" }, &onAbout, @ptrCast(ctx));
+    // The program's name, which is not that of an editor or a page in a tab.
+    const restart = @import("restart.zig");
+    const again = std.fmt.bufPrintSentinel(&zbuf, "Restart {s}", .{restart.name}, 0) catch "Restart";
+    help.itemIcon(again.ptr, .{ .name = "system-reboot-symbolic" }, &onRestart, null);
+}
+
+fn onRestart(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    @import("restart.zig").ask();
 }
 
 /// Open a menu below the button it belongs to. A button that refuses the

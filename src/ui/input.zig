@@ -472,6 +472,7 @@ pub fn actionLabel(a: Action) []const u8 {
         .tab_tree_next => "Next tab (tree order)",
         .tab_tree_prev => "Previous tab (tree order)",
         .reload_config => "Reload config from disk",
+        .restart => "Restart this program",
         .launch_app => "Launch app on this host…",
         .app_windows => "Computers and Sessions…",
         .goto_tab_1 => "Jump to tab 1",

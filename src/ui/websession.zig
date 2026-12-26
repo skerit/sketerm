@@ -65,6 +65,12 @@ pub fn setEnabled(on: bool) void {
     forget(state.gpa);
 }
 
+/// Keep the session from here on, whose windows are open already.
+pub fn resumed(gpa: std.mem.Allocator) void {
+    state.gpa = gpa;
+    state.live = true;
+}
+
 /// Open the last session, its first window in `first`.
 /// @return whether `first` has a tab now.
 pub fn start(gpa: std.mem.Allocator, first: *Window) bool {
@@ -144,7 +150,7 @@ fn dropTimer() void {
 fn snapshot(gpa: std.mem.Allocator) ?[]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const windows = winsession.collect(arena.allocator()) catch |err| {
+    const windows = winsession.collect(arena.allocator(), .ended) catch |err| {
         std.debug.print("sketerm: browser session: a window could not be kept: {s}\n", .{@errorName(err)});
         return null;
     };
@@ -168,14 +174,14 @@ pub fn tabClosed(win: *Window, tab: *c.AdwTabPage) void {
     if (!state.live or win.popup_window) return;
     var arena = std.heap.ArenaAllocator.init(state.gpa);
     defer arena.deinit();
-    const spec = (win.tabSpec(arena.allocator(), tab) catch return) orelse return;
+    const spec = (win.tabSpec(arena.allocator(), tab, .ended) catch return) orelse return;
     if (hasAddress(spec.tree)) remember(.tab, spec);
 }
 
 fn windowClosed(win: *Window) void {
     var arena = std.heap.ArenaAllocator.init(state.gpa);
     defer arena.deinit();
-    const saved = winsession.windowState(win, arena.allocator()) catch return;
+    const saved = winsession.windowState(win, arena.allocator(), .ended) catch return;
     for (saved.layout.tabs) |tab| if (hasAddress(tab.tree)) return remember(.window, saved);
 }
 

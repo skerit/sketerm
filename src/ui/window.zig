@@ -1405,7 +1405,7 @@ pub const Window = struct {
     const captureClosedTab = winlayout.captureClosedTab;
     const loadLayoutSimple = winlayout.loadLayoutSimple;
     const collectTree = winlayout.collectTree;
-    const paneSpec = winlayout.paneSpec;
+    pub const paneSpec = winlayout.paneSpec;
     const modelTreeToLayout = winlayout.modelTreeToLayout;
     const verifyTreeModel = winlayout.verifyTreeModel;
     const verifyAllTabs = winlayout.verifyAllTabs;
@@ -1800,8 +1800,10 @@ pub const Window = struct {
     /// window) share the same pid, so a per-window counter mints colliding
     /// `s<pid>-N` names and the daemon rejects the dupes ("session name already
     /// exists" → DaemonError), which dropped most tabs on a multi-tab load.
-    /// pid + this counter is unique within and across GUI processes/restarts.
-    var session_seq: u64 = 0;
+    /// pid + this counter is unique within and across GUI processes. The one
+    /// that takes this process over at a restart has the same pid and goes on
+    /// counting (`restart.zig`).
+    pub var session_seq: u64 = 0;
     pub fn nextSessionName(buf: []u8) []const u8 {
         session_seq += 1;
         return @import("../mux/sessname.zig").print(buf, .shell, c.getpid(), session_seq) catch "s0";
@@ -2308,7 +2310,11 @@ pub const Window = struct {
             self.unzoomPane();
             return;
         }
-        const pane = self.focusedPane() orelse return;
+        self.zoomPane(self.focusedPane() orelse return);
+    }
+
+    pub fn zoomPane(self: *Window, pane: *Pane) void {
+        if (self.zoom.pane != null) return;
         const page = tabPageForPane(self, pane) orelse return;
         const tab_child = c.adw_tab_page_get_child(page) orelse return;
 
@@ -2335,7 +2341,7 @@ pub const Window = struct {
         if (self.zoom.hidden.items.len == 0) return; // single pane — nothing to zoom
         self.zoom.pane = pane;
         termsinks_mod.titleFactChanged(self, pane, .zoom);
-        pane.grabFocus();
+        if (page == c.adw_tab_view_get_selected_page(self.tab_view)) pane.grabFocus();
     }
 
     pub fn unzoomPane(self: *Window) void {
@@ -3675,6 +3681,7 @@ fn onShortcut(ctx: ?*anyopaque, action: @import("input.zig").Action) void {
         .tab_tree_next => self.tabTreeStep(true),
         .tab_tree_prev => self.tabTreeStep(false),
         .reload_config => self.reloadConfigFromDisk(),
+        .restart => @import("restart.zig").ask(),
         .launch_app => if (self.focusedPane()) |p| @import("app_launcher.zig").open(self, p),
         .app_windows => @import("machineswin.zig").open(self),
         .goto_tab_1 => self.gotoTab(0),

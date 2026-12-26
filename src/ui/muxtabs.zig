@@ -586,6 +586,8 @@ pub fn restoreMuxPane(self: *Window, spec: layout_mod.PaneSpec) !*Pane {
         try conn.sendAttach(spec.mux_session, .{ .kind = "gui", .panel_rpc = conn.panel_rpc });
         break :blk conn.recvGuiAttach() catch |attach_err| {
             if (attach_err != error.DaemonError) return attach_err;
+            // The caller starts a shell of the pane's own in its place.
+            if (spec.owned) return error.SessionEnded;
             try FreshShell.of(self, spec.profile, spec.mux_session, spec.cwd).spawnOn(&conn, host != null);
             try conn.sendAttach(spec.mux_session, .{ .kind = "gui", .panel_rpc = conn.panel_rpc });
             break :blk try conn.recvGuiAttach();
@@ -594,11 +596,25 @@ pub fn restoreMuxPane(self: *Window, spec: layout_mod.PaneSpec) !*Pane {
     const snap = attached.snapshot;
     const identity = attached.identity;
     defer snap.deinit(self.allocator);
-    const pane = try makeRemotePaneFromSnap(self, conn, spec.mux_session, host, snap.payload, identity, null, .default, false);
+    const pane = try makeRemotePaneFromSnap(self, conn, spec.mux_session, host, snap.payload, identity, if (spec.pane_id != 0) spec.pane_id else null, .default, false);
+    // Only now: a pane that could not be made must not end its session.
+    if (spec.owned) if (pane.terminal.remote) |r| {
+        r.ephemeral = true;
+        pane.terminal.markLocalEcho();
+        setSavedArgv(self, pane, spec.command);
+    };
     const profile = self.findProfile(spec.profile);
     pane.active_profile = if (profile) |p| p.name else null;
     self.applyPaneConfig(pane, .{ .profile = profile, .font_size_override = spec.font_size });
     return pane;
+}
+
+fn setSavedArgv(self: *Window, pane: *Pane, command: []const []const u8) void {
+    var arena: std.heap.ArenaAllocator = .init(self.allocator);
+    defer arena.deinit();
+    const argv = arena.allocator().alloc([*:0]const u8, command.len) catch return;
+    for (command, argv) |arg, *to| to.* = (arena.allocator().dupeSentinel(u8, arg, 0) catch return).ptr;
+    pane.setSpawnArgv(argv);
 }
 
 /// One in-flight async remote-mux reattach (layout restore).
@@ -620,6 +636,9 @@ pub const MuxRestoreJob = struct {
     conn: ?mux_client.Conn = null,
     snap: ?mux_client.Conn.OwnedFrame = null,
     identity: mux_client.AttachIdentity = .{},
+    /// `PaneSpec.pane_id` and `.zoomed`.
+    saved_id: u32,
+    zoomed: bool,
     err_name: []const u8 = "unknown",
     /// Main-thread only: window torn down; idle must not touch it.
     canceled: bool = false,
@@ -637,7 +656,7 @@ pub const MuxRestoreJob = struct {
         options.tor_socks_endpoint = try a.dupe(u8, options.tor_socks_endpoint);
         const host = try a.dupe(u8, spec.mux_host);
         const session = try FreshShell.of(self, spec.profile, spec.mux_session, spec.cwd).clone(a);
-        job.* = .{ .arena = arena, .window = self, .pane_id = pane.id, .host = host, .options = options, .session = session };
+        job.* = .{ .arena = arena, .window = self, .pane_id = pane.id, .host = host, .options = options, .session = session, .saved_id = spec.pane_id, .zoomed = spec.zoomed };
         return job;
     }
 
@@ -758,7 +777,16 @@ pub fn onMuxRestoreDone(user: ?*anyopaque) callconv(.c) c_int {
     if (old.terminal.remote) |r| {
         if (!r.ephemeral) return 0;
     }
-    if (Window.paneDirtyCount(old) > 0) {
+    // Its browser, page or editor is taken off with the stand-in and put on
+    // the pane of the session, unsaved text by way of its record.
+    var faces: std.heap.ArenaAllocator = .init(win.allocator);
+    defer faces.deinit();
+    const texts_kept = if (@import("editorview.zig").EditorView.fromPane(old)) |view|
+        view.crash_recovery and @import("editorsession.zig").storeAll(view) == 0
+    else
+        true;
+    const worn: ?layout_mod.PaneSpec = win.paneSpec(faces.allocator(), old, .running) catch null;
+    if (Window.paneDirtyCount(old) > 0 and (!texts_kept or worn == null)) {
         var kept: [256]u8 = undefined;
         winmod.showToast(win, std.fmt.bufPrint(&kept, "'{s}' was not reattached: its pane has unsaved editor changes", .{job.session.name}) catch "Not reattached: the pane has unsaved editor changes");
         return 0;
@@ -768,7 +796,7 @@ pub fn onMuxRestoreDone(user: ?*anyopaque) callconv(.c) c_int {
     const remote = mux_client.RemoteSpec.parse(job.host);
     const used_ssh_fallback = mux_client.udpUpgradeEligible(job.host) and conn.transport == .ssh;
     job.conn = null; // ownership moves to makeRemotePaneFromSnap
-    const pane = makeRemotePaneFromSnap(win, conn, job.session.name, job.host, job.snap.?.payload, job.identity, null, .default, false) catch |err| {
+    const pane = makeRemotePaneFromSnap(win, conn, job.session.name, job.host, job.snap.?.payload, job.identity, if (job.saved_id != 0) job.saved_id else null, .default, false) catch |err| {
         std.debug.print(
             "sketerm: mux restore '{s}' @ {s}: pane build failed ({s})\n",
             .{ job.session.name, job.host, @errorName(err) },
@@ -778,11 +806,17 @@ pub fn onMuxRestoreDone(user: ?*anyopaque) callconv(.c) c_int {
     const profile = if (old.active_profile) |name| win.findProfile(name) else null;
     pane.active_profile = if (profile) |p| p.name else null;
     win.applyPaneConfig(pane, .{ .profile = profile, .font_size_override = old.surface.font_size });
+    const journal = @import("editorjournal.zig");
+    const kept_before = journal.keep_unsaved;
+    journal.keep_unsaved = texts_kept;
+    defer journal.keep_unsaved = kept_before;
     _ = win.swapPaneInPlace(old, pane) catch {
         // No tab slot to land in (mid-teardown) — drop the new pane.
         win.unlistPane(pane);
         return 0;
     };
+    if (worn) |spec| @import("winlayout.zig").restoreFaces(win, pane, spec);
+    if (job.zoomed) win.zoomPane(pane);
     if (used_ssh_fallback) {
         var msg: [256]u8 = undefined;
         winmod.showToast(win, std.fmt.bufPrint(&msg, "UDP unavailable for {s}; restored over SSH", .{remote.host}) catch "UDP unavailable; restored over SSH");

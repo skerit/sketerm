@@ -1075,7 +1075,7 @@ const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 /// Mark every descriptor from `first` up close-on-exec. Fork-child safe:
 /// raw syscalls and stack memory only. `how` exists so tests can force
 /// the fallbacks a pre-5.11 kernel or a /proc-less system takes.
-fn markCloexecFrom(first: c_int, how: CloexecPath) bool {
+pub fn markCloexecFrom(first: c_int, how: CloexecPath) bool {
     const linux = std.os.linux;
     if (how == .close_range) {
         const rc = linux.syscall3(.close_range, @intCast(first), std.math.maxInt(u32), CLOSE_RANGE_CLOEXEC);
@@ -1114,7 +1114,7 @@ fn markCloexecFrom(first: c_int, how: CloexecPath) bool {
     return true;
 }
 
-const CloexecPath = enum { close_range, proc, rlimit };
+pub const CloexecPath = enum { close_range, proc, rlimit };
 
 /// A close-on-exec pidfd for an unreaped child, or -1 where the kernel
 /// (pre-5.3) or platform has none and waits fall back to polling.
