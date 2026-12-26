@@ -1268,10 +1268,12 @@ test "a Replace keeps the old folder until the new one is complete" {
     for ([_][]const u8{ "jobs", "new", "old", "old/new" }) |name| try rig.dir(name);
     try rig.put("new/a", "fits");
     // A folder comes before the files, so this one is there when they fail.
-    var locked_buf: [2][256]u8 = undefined;
+    var locked_buf: [3][256]u8 = undefined;
     try rig.dir("new/locked");
     try rig.put("new/locked/a", "fits");
-    const locked = [_][:0]const u8{ rig.at(&locked_buf[0], "new/locked"), rig.at(&locked_buf[1], "old/locked") };
+    const locked = [_][:0]const u8{
+        rig.at(&locked_buf[0], "new/locked"), rig.at(&locked_buf[1], "old/locked"), rig.at(&locked_buf[2], "Trash/files/old.2/locked"),
+    };
     try t.expect(c.chmod(locked[0], 0o500) == 0);
     defer for (locked) |path| {
         _ = c.chmod(path, 0o700);
