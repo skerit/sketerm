@@ -1437,6 +1437,7 @@ pub const Api = struct {
     /// The prompt POST's deadline (`PROMPT_TIMEOUT_ENV` lowers it).
     prompt_timeout_ms: i64 = REQUEST_TIMEOUT_MS,
     lookup_ms: i64 = DELIVERY_LOOKUP_MS,
+    lookup_poll_ms: i64 = LOOKUP_POLL_MS,
 
     pub fn init(allocator: std.mem.Allocator, loaded: *const adapter.Loaded, limits: events.Limits, endpoint: Endpoint) !Api {
         var source = try Source.init(allocator, loaded, limits, null);
@@ -1864,7 +1865,7 @@ pub const Api = struct {
         var why = why_in;
         var ticket = ticket_in;
         while (true) {
-            const step_until = @min(until, clock.nowMs() + LOOKUP_POLL_MS);
+            const step_until = @min(until, clock.nowMs() + self.lookup_poll_ms);
             if (ticket) |tk| {
                 if (try self.awaitTicket(tk, step_until)) |done| switch (done) {
                     .response => return self.promptAnswered(req, done, true),
@@ -2884,14 +2885,46 @@ test "adopted history arms no turn and announces nothing" {
     try t.expectEqual(vocab.State.idle, rig.src.state);
 }
 
+/// An `Api` on the shipped adapter and the server it talks to, which answers
+/// what every connect asks for; a test routes what it is about.
+const ApiRig = struct {
+    srv: testserver.Server = .{},
+    set: adapter.Set,
+    api: Api = undefined,
+
+    fn init(self: *ApiRig, generation: enum { v1, v2 }) !void {
+        self.* = .{ .set = adapter.Set.init(t.allocator) };
+        errdefer self.set.deinit();
+        try self.set.loadShipped();
+        switch (generation) {
+            .v1 => {
+                try self.srv.start(t.allocator);
+                self.srv.route(V1_PROBE, .{ .body = "{\"healthy\":true}" });
+                self.srv.route("POST /session", .{ .body = "{\"id\":\"ses_root\",\"title\":\"agent\"}" });
+                self.srv.route("GET /session/status", .{ .body = "{}" });
+                self.srv.route("GET /permission", .{ .body = "[]" });
+                self.srv.route("GET /question", .{ .body = "[]" });
+                self.srv.route("GET /session/ses_root/message", .{ .body = "[]" });
+            },
+            .v2 => try v2Server(&self.srv),
+        }
+        errdefer self.srv.deinit();
+        self.api = try Api.init(t.allocator, self.set.get("opencode").?, .{}, .{ .port = self.srv.port(), .password = "secret" });
+    }
+
+    fn deinit(self: *ApiRig) void {
+        self.api.deinit();
+        self.srv.deinit();
+        self.set.deinit();
+    }
+};
+
 test "api: resuming a session too large to fetch whole reads only its recent end" {
-    var srv: testserver.Server = .{};
-    try srv.start(t.allocator);
-    defer srv.deinit();
-    srv.route(V1_PROBE, .{ .body = "{\"healthy\":true}" });
-    srv.route("GET /session/status", .{ .body = "{}" });
-    srv.route("GET /permission", .{ .body = "[]" });
-    srv.route("GET /question", .{ .body = "[]" });
+    var rig: ApiRig = undefined;
+    try rig.init(.v1);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     // The whole session, and even its newest RESUME_MESSAGES, exceed the
     // body cap; half of that fits.
     const huge: testserver.Reply = .{ .claim_length = http.MAX_BODY + 1, .close_after = true };
@@ -2901,11 +2934,6 @@ test "api: resuming a session too large to fetch whole reads only its recent end
         \\[{"info":{"id":"msg_u9","role":"user","sessionID":"ses_big"},"parts":[{"type":"text","text":"old question","id":"prt_u9","sessionID":"ses_big","messageID":"msg_u9"}]},
         \\ {"info":{"id":"msg_a9","role":"assistant","sessionID":"ses_big","time":{"created":1,"completed":2}},"parts":[{"type":"text","text":"old answer","time":{"start":1,"end":2},"id":"prt_a9","sessionID":"ses_big","messageID":"msg_a9"}]}]
     });
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    var api = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = srv.port(), .password = "" });
-    defer api.deinit();
     try api.connect("ses_big", clock.nowMs());
     try t.expectEqualStrings("ses_big", api.sessionId().?);
     try t.expectEqual(@as(usize, 2), api.source.records.items.len);
@@ -2944,24 +2972,14 @@ const provider_json =
 ;
 
 test "api: the facts document is the latest answer's tokens and its model's catalog entry" {
-    var srv: testserver.Server = .{};
-    try srv.start(t.allocator);
-    defer srv.deinit();
-    srv.route(V1_PROBE, .{ .body = "{\"healthy\":true}" });
-    srv.route("POST /session", .{ .body = "{\"id\":\"ses_root\",\"title\":\"agent\"}" });
-    srv.route("GET /session/status", .{ .body = "{}" });
-    srv.route("GET /permission", .{ .body = "[]" });
-    srv.route("GET /question", .{ .body = "[]" });
-    srv.route("GET /session/ses_root/message", .{ .body = "[]" });
+    var rig: ApiRig = undefined;
+    try rig.init(.v1);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     srv.route("GET /provider", .{ .body = "{\"all\":[{\"id\":\"openai\",\"models\":{\"gpt-x\":{\"name\":\"GPT X\",\"limit\":{\"context\":400000,\"output\":128000}}}}],\"connected\":[\"openai\"]}" });
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    const loaded = set.get("opencode").?;
-    var api = try Api.init(t.allocator, loaded, .{}, .{ .port = srv.port(), .password = "secret" });
-    defer api.deinit();
     try api.connect(null, clock.nowMs());
-    // A catalog loaded while the server starts (a model chosen at open)...
+    // A catalog rig.set.get("opencode").? while the server starts (a model chosen at open)...
     srv.route("GET /provider", .{ .body = "{\"all\":[{\"id\":\"openai\",\"models\":{\"gpt-x\":{\"name\":\"GPT X\",\"limit\":{\"context\":1050000}}}}],\"connected\":[\"openai\"]}" });
     _ = try api.listModels();
     // ...is read again for the facts once the server has settled.
@@ -2978,7 +2996,7 @@ test "api: the facts document is the latest answer's tokens and its model's cata
     , .{});
     try api.source.apply(ev, clock.nowMs());
     const doc = (try api.factsDocument(a)).?;
-    const vals = try facts.read(a, vocab_f, loaded.spec.facts.?.map, doc);
+    const vals = try facts.read(a, vocab_f, rig.set.get("opencode").?.spec.facts.?.map, doc);
     try t.expectEqual(@as(f64, 100000), vals[vocab_f.index("context_used_tokens").?].?);
     try t.expectEqual(@as(f64, 400000), vals[vocab_f.index("context_window_tokens").?].?);
     try t.expectEqual(@as(f64, 25), vals[vocab_f.index("context_used_percent").?].?);
@@ -2986,15 +3004,11 @@ test "api: the facts document is the latest answer's tokens and its model's cata
 }
 
 test "api: connect, submit with a chosen model and effort, answer, interrupt, commands, reconnect" {
-    var srv: testserver.Server = .{};
-    try srv.start(t.allocator);
-    defer srv.deinit();
-    srv.route(V1_PROBE, .{ .body = "{\"healthy\":true}" });
-    srv.route("POST /session", .{ .body = "{\"id\":\"ses_root\",\"title\":\"agent\"}" });
-    srv.route("GET /session/status", .{ .body = "{}" });
-    srv.route("GET /permission", .{ .body = "[]" });
-    srv.route("GET /question", .{ .body = "[]" });
-    srv.route("GET /session/ses_root/message", .{ .body = "[]" });
+    var rig: ApiRig = undefined;
+    try rig.init(.v1);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     srv.route("GET /provider", .{ .body = provider_json, .chunked = true });
     srv.route("POST /session/ses_root/prompt_async", .{ .status = 204, .events = &.{
         "{\"type\":\"message.updated\",\"properties\":{\"sessionID\":\"ses_root\",\"info\":{\"id\":\"msg_u1\",\"role\":\"user\",\"sessionID\":\"ses_root\"}}}",
@@ -3015,11 +3029,6 @@ test "api: connect, submit with a chosen model and effort, answer, interrupt, co
     srv.route("GET /command", .{ .body = "[{\"name\":\"review\",\"description\":\"review changes\",\"source\":\"command\",\"template\":\"x\",\"subtask\":true,\"hints\":[]}]" });
     srv.route("POST /session/ses_root/command", .{ .status = 400, .body = "{\"_tag\":\"InvalidRequestError\",\"message\":\"no such command\"}", .delay_ms = 100 });
 
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    var api = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = srv.port(), .password = "secret" });
-    defer api.deinit();
     try api.connect(null, clock.nowMs());
     try t.expectEqualStrings("ses_root", api.sessionId().?);
     // The probes found 1.x (2.x's probe answered 404) before the stream opened.
@@ -3052,7 +3061,7 @@ test "api: connect, submit with a chosen model and effort, answer, interrupt, co
     defer t.allocator.free(want_body);
     try t.expect(std.mem.endsWith(u8, sent, want_body));
     try t.expect(!api.last_submit.confirmed_late);
-    try pumpUntil(&api, struct {
+    try pumpUntil(api, struct {
         fn f(a: *Api) bool {
             return countKind(&a.source.queue, .needs_input) == 1;
         }
@@ -3062,7 +3071,7 @@ test "api: connect, submit with a chosen model and effort, answer, interrupt, co
     try api.answer("yes");
     try t.expect(std.mem.endsWith(u8, srv.lastRequest("POST /permission/per_1/reply").?, "{\"reply\":\"once\"}"));
     try t.expect(api.source.interaction() == null);
-    try pumpUntil(&api, struct {
+    try pumpUntil(api, struct {
         fn f(a: *Api) bool {
             return countKind(&a.source.queue, .done) == 1;
         }
@@ -3085,7 +3094,7 @@ test "api: connect, submit with a chosen model and effort, answer, interrupt, co
     // The command route answers late; its refusal becomes an error event.
     try api.runCommand("reveiw", "");
     try t.expect(std.mem.endsWith(u8, srv.waitRequest("POST /session/ses_root/command", clock.nowMs() + 2000).?, "{\"command\":\"reveiw\",\"arguments\":\"\",\"model\":\"openai/gpt-x\",\"variant\":\"high\"}"));
-    try pumpUntil(&api, struct {
+    try pumpUntil(api, struct {
         fn f(a: *Api) bool {
             return countKind(&a.source.queue, .@"error") == 1;
         }
@@ -3093,21 +3102,22 @@ test "api: connect, submit with a chosen model and effort, answer, interrupt, co
     try t.expect(std.mem.indexOf(u8, api.problem(), "no such command") != null);
 
     // The stream drops: connection_lost, then a reconnect and a resync.
-    const status_gets = countRequests(&srv, "GET /session/status");
+    const status_gets = countRequests(srv, "GET /session/status");
+    api.backoff.min_ms = 20;
     srv.endStreams();
-    try pumpUntil(&api, struct {
+    try pumpUntil(api, struct {
         fn f(a: *Api) bool {
             return a.source.state == .disconnected;
         }
     }.f);
     try t.expectEqual(@as(usize, 1), countKind(&api.source.queue, .connection_lost));
     srv.resumeStreams();
-    try pumpUntil(&api, struct {
+    try pumpUntil(api, struct {
         fn f(a: *Api) bool {
             return a.source.state == .idle;
         }
     }.f);
-    try t.expect(countRequests(&srv, "GET /session/status") > status_gets);
+    try t.expect(countRequests(srv, "GET /session/status") > status_gets);
     // A waiter learns the link is back without polling.
     try t.expectEqual(@as(usize, 1), countKind(&api.source.queue, .connection_restored));
     try t.expect(srv.lastRequest("GET /session/ses_root/message") != null);
@@ -3115,18 +3125,14 @@ test "api: connect, submit with a chosen model and effort, answer, interrupt, co
 }
 
 test "api: a session to resume is checked first; an unknown one is false, never adopted" {
-    var srv: testserver.Server = .{};
-    try srv.start(t.allocator);
-    defer srv.deinit();
-    srv.route(V1_PROBE, .{ .body = "{\"healthy\":true}" });
+    var rig: ApiRig = undefined;
+    try rig.init(.v1);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     srv.route("GET /session/ses_known", .{ .body = "{\"id\":\"ses_known\",\"title\":\"t\"}" });
     srv.route("GET /session/ses_nope", .{ .status = 404, .body = "{\"name\":\"NotFoundError\"}" });
     srv.route("GET /session/ses_err", .{ .status = 500, .body = "boom" });
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    var api = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = srv.port(), .password = "pw" });
-    defer api.deinit();
     try t.expect(try api.sessionExists("ses_known"));
     try t.expect(!try api.sessionExists("ses_nope"));
     try t.expectError(error.Rejected, api.sessionExists("ses_err"));
@@ -3134,16 +3140,12 @@ test "api: a session to resume is checked first; an unknown one is false, never 
 }
 
 test "api: a refused session create is Rejected with the status in problem()" {
-    var srv: testserver.Server = .{};
-    try srv.start(t.allocator);
-    defer srv.deinit();
-    srv.route(V1_PROBE, .{ .body = "{\"healthy\":true}" });
+    var rig: ApiRig = undefined;
+    try rig.init(.v1);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     srv.route("POST /session", .{ .status = 401, .body = "{\"_tag\":\"UnauthorizedError\",\"message\":\"no\"}" });
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    var api = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = srv.port(), .password = "pw" });
-    defer api.deinit();
     try t.expectError(error.Rejected, api.connect(null, clock.nowMs()));
     try t.expect(std.mem.indexOf(u8, api.problem(), "POST /session: 401") != null);
 }
@@ -3152,29 +3154,25 @@ test "api: a starting server that swallows requests is waited out by short fresh
     // opencode listens ~2 s after launch but answers only ~4.5 s in, and a
     // request sent in between is never answered: one long request (the
     // event stream's 10 s) hangs and fails; short probes get through.
-    var srv: testserver.Server = .{};
-    srv.deaf_until_ms = clock.nowMs() + 1200;
-    try srv.start(t.allocator);
-    defer srv.deinit();
-    srv.route(V1_PROBE, .{ .body = "{\"healthy\":true}" });
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    var api = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = srv.port(), .password = "pw" });
-    defer api.deinit();
+    var rig: ApiRig = undefined;
+    try rig.init(.v1);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
+    srv.deaf_until_ms = clock.nowMs() + 300;
 
     // The first probe lands in the deaf window: it times out, not hangs.
     const t0 = clock.nowMs();
-    try t.expect(!try api.probeReady(t0 + 300));
+    try t.expect(!try api.probeReady(t0 + 80));
     try t.expect(clock.nowMs() - t0 < 1000);
     try t.expect(std.mem.indexOf(u8, api.problem(), "Timeout") != null);
     var probes: u32 = 1;
-    while (!try api.probeReady(clock.nowMs() + 300)) {
+    while (!try api.probeReady(clock.nowMs() + 80)) {
         probes += 1;
         if (clock.nowMs() - t0 > 5000) return error.TestServerNeverAnswered;
     }
     try t.expect(probes >= 2);
-    try t.expect(clock.nowMs() - t0 >= 1100);
+    try t.expect(clock.nowMs() - t0 >= 280);
     // Every probe after a swallowed one dialed fresh: the server saw as
     // many connections as probes (the answered one keeps its keep-alive).
     try t.expect(srv.connections() >= probes);
@@ -3184,7 +3182,7 @@ test "api: a starting server that swallows requests is waited out by short fresh
     bad.auth = "Basic b3BlbmNvZGU6cmlnaHQ=";
     try bad.start(t.allocator);
     defer bad.deinit();
-    var api2 = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = bad.port(), .password = "wrong" });
+    var api2 = try Api.init(t.allocator, rig.set.get("opencode").?, .{}, .{ .port = bad.port(), .password = "wrong" });
     defer api2.deinit();
     try t.expectError(error.Unauthorized, api2.probeReady(clock.nowMs() + 1000));
 }
@@ -3239,21 +3237,15 @@ test "a prompt queued while the server works: the earlier answer keeps its job, 
 }
 
 test "api: free-text answers reject a permission with a message and give a question a custom answer" {
-    var srv: testserver.Server = .{};
-    try srv.start(t.allocator);
-    defer srv.deinit();
-    srv.route(V1_PROBE, .{ .body = "{\"healthy\":true}" });
-    srv.route("POST /session", .{ .body = "{\"id\":\"ses_root\"}" });
-    srv.route("GET /session/status", .{ .body = "{}" });
+    var rig: ApiRig = undefined;
+    try rig.init(.v1);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     srv.route("GET /permission", .{ .body = "[{\"id\":\"per_1\",\"sessionID\":\"ses_root\",\"permission\":\"bash\",\"patterns\":[\"touch x\"],\"always\":[]}]" });
     srv.route("GET /question", .{ .body = "[{\"id\":\"que_1\",\"sessionID\":\"ses_root\",\"questions\":[{\"question\":\"Which color?\",\"header\":\"Color\",\"options\":[{\"label\":\"red\"},{\"label\":\"blue\"}]}]}]" });
     srv.route("POST /permission/per_1/reply", .{ .body = "true" });
     srv.route("POST /question/que_1/reply", .{ .body = "true" });
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    var api = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = srv.port(), .password = "pw" });
-    defer api.deinit();
     try api.connect(null, clock.nowMs());
     // The permission is the oldest request: it shows first, and takes text.
     try t.expect(api.source.interaction().?.free_text);
@@ -3491,9 +3483,11 @@ fn v2Server(srv: *testserver.Server) !void {
 }
 
 test "api 2.x: detected from the server, prompt with a chosen model, permission, done, commands, interrupt" {
-    var srv: testserver.Server = .{};
-    try v2Server(&srv);
-    defer srv.deinit();
+    var rig: ApiRig = undefined;
+    try rig.init(.v2);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     const ev = struct {
         fn f(comptime ty: []const u8, comptime data: []const u8) []const u8 {
             return "{\"id\":\"e\",\"created\":1791127800000,\"type\":\"" ++ ty ++ "\",\"data\":{\"sessionID\":\"ses_2\"" ++ data ++ "}}";
@@ -3523,12 +3517,6 @@ test "api 2.x: detected from the server, prompt with a chosen model, permission,
     srv.route("GET /api/command", .{ .body = "{\"location\":{},\"data\":[{\"name\":\"review\",\"description\":\"review changes\"}]}" });
     srv.route("POST /api/session/ses_2/command", .{ .status = 404, .body = "{\"_tag\":\"CommandNotFoundError\",\"message\":\"Command not found: reveiw\"}" });
 
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    const loaded = set.get("opencode").?;
-    var api = try Api.init(t.allocator, loaded, .{}, .{ .port = srv.port(), .password = "secret" });
-    defer api.deinit();
     // The newest generation's probe answers: 2.x, without asking the 1.x one.
     try t.expect(try api.probeReady(clock.nowMs() + 2000));
     try t.expectEqualStrings("2", api.apiVersion().?);
@@ -3546,7 +3534,7 @@ test "api 2.x: detected from the server, prompt with a chosen model, permission,
     try t.expect(std.mem.endsWith(u8, srv.lastRequest("POST /api/session/ses_2/model").?, "{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-x\",\"variant\":\"high\"}}"));
     try t.expect(std.mem.endsWith(u8, srv.lastRequest("POST /api/session/ses_2/prompt").?, "\",\"text\":\"hello\",\"delivery\":\"queue\"}"));
     try t.expect(std.mem.indexOf(u8, srv.lastRequest("POST /api/session/ses_2/prompt").?, "{\"id\":\"msg_") != null);
-    try pumpUntil(&api, struct {
+    try pumpUntil(api, struct {
         fn f(a: *Api) bool {
             return countKind(&a.source.queue, .needs_input) == 1;
         }
@@ -3554,7 +3542,7 @@ test "api 2.x: detected from the server, prompt with a chosen model, permission,
     try t.expectEqualStrings("bash: rm x", api.source.interaction().?.title);
     try api.answer("yes");
     try t.expect(std.mem.endsWith(u8, srv.lastRequest("POST /api/session/ses_2/permission/per_1/reply").?, "{\"decision\":\"once\"}"));
-    try pumpUntil(&api, struct {
+    try pumpUntil(api, struct {
         fn f(a: *Api) bool {
             return countKind(&a.source.queue, .done) == 1;
         }
@@ -3565,9 +3553,9 @@ test "api 2.x: detected from the server, prompt with a chosen model, permission,
     };
     try t.expectEqualStrings("pong", done_text);
     // A second prompt sets no model again (nothing changed since).
-    const selects = countRequests(&srv, "POST /api/session/ses_2/model");
+    const selects = countRequests(srv, "POST /api/session/ses_2/model");
     try api.submit("again", null, null);
-    try t.expectEqual(selects, countRequests(&srv, "POST /api/session/ses_2/model"));
+    try t.expectEqual(selects, countRequests(srv, "POST /api/session/ses_2/model"));
 
     // Facts: the answer's tokens and its model's catalog entry.
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
@@ -3575,7 +3563,7 @@ test "api 2.x: detected from the server, prompt with a chosen model, permission,
     const a = arena_state.allocator();
     const facts = @import("facts.zig");
     const vocab_f = try facts.shipped();
-    const vals = try facts.read(a, vocab_f, loaded.spec.facts.?.map, (try api.factsDocument(a)).?);
+    const vals = try facts.read(a, vocab_f, rig.set.get("opencode").?.spec.facts.?.map, (try api.factsDocument(a)).?);
     try t.expectEqual(@as(f64, 100000), vals[vocab_f.index("context_used_tokens").?].?);
     try t.expectEqual(@as(f64, 400000), vals[vocab_f.index("context_window_tokens").?].?);
 
@@ -3584,7 +3572,7 @@ test "api 2.x: detected from the server, prompt with a chosen model, permission,
     try t.expectEqualStrings("review", cmds[0].name);
     try api.runCommand("reveiw", "x");
     try t.expect(std.mem.endsWith(u8, srv.waitRequest("POST /api/session/ses_2/command", clock.nowMs() + 2000).?, "{\"name\":\"reveiw\",\"text\":\"x\"}"));
-    try pumpUntil(&api, struct {
+    try pumpUntil(api, struct {
         fn f(x: *Api) bool {
             return countKind(&x.source.queue, .@"error") == 1;
         }
@@ -3596,9 +3584,11 @@ test "api 2.x: detected from the server, prompt with a chosen model, permission,
 }
 
 test "api 2.x: resume reads history newest-first pages oldest first, an unknown session is false, forms answer with values" {
-    var srv: testserver.Server = .{};
-    try v2Server(&srv);
-    defer srv.deinit();
+    var rig: ApiRig = undefined;
+    try rig.init(.v2);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     srv.route("GET /api/session/ses_nope", .{ .status = 404, .body = "{\"_tag\":\"SessionNotFoundError\",\"sessionID\":\"ses_nope\",\"message\":\"Session not found: ses_nope\"}" });
     srv.route("GET /api/session/ses_old", .{ .body = "{\"data\":{\"id\":\"ses_old\"}}" });
     srv.route(std.fmt.comptimePrint("GET /api/session/ses_old/message?limit={d}&order=desc", .{RESUME_MESSAGES}), .{ .body =
@@ -3616,11 +3606,6 @@ test "api 2.x: resume reads history newest-first pages oldest first, an unknown 
     });
     srv.route("POST /api/session/ses_old/form/frm_1/reply", .{ .status = 204 });
 
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    var api = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = srv.port(), .password = "pw" });
-    defer api.deinit();
     // Asked before the first connect, the generation is probed on demand.
     try t.expect(!try api.sessionExists("ses_nope"));
     try t.expectEqualStrings("2", api.apiVersion().?);
@@ -3649,16 +3634,13 @@ test "api 2.x: resume reads history newest-first pages oldest first, an unknown 
 }
 
 test "api: a server that answers no declared generation is refused at once, naming what it answered" {
-    var srv: testserver.Server = .{};
-    try srv.start(t.allocator);
-    defer srv.deinit();
+    var rig: ApiRig = undefined;
+    try rig.init(.v1);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     srv.route("GET /global/health", .{ .body = "<!doctype html>" });
     srv.route("GET /api/info", .{ .body = "<!doctype html>" });
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    var api = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = srv.port(), .password = "pw" });
-    defer api.deinit();
     try t.expectError(error.UnknownApi, api.probeReady(clock.nowMs() + 2000));
     try t.expect(std.mem.indexOf(u8, api.problem(), "GET /api/info answered 200 but not with JSON; GET /global/health answered 200 but not with JSON") != null);
     try t.expect(api.apiVersion() == null);
@@ -3703,33 +3685,24 @@ const LateCtx = struct {
 };
 
 test "api: a prompt answered too late is looked up by its id: found is sent once, a re-send reuses the id, lost is NotDelivered" {
-    var srv: testserver.Server = .{};
-    try srv.start(t.allocator);
-    defer srv.deinit();
+    var rig: ApiRig = undefined;
+    try rig.init(.v1);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     var ctx: LateCtx = .{};
     srv.hook = LateCtx.hook;
     srv.hook_ctx = &ctx;
-    srv.route(V1_PROBE, .{ .body = "{\"healthy\":true}" });
-    srv.route("POST /session", .{ .body = "{\"id\":\"ses_root\",\"title\":\"agent\"}" });
-    srv.route("GET /session/status", .{ .body = "{}" });
-    srv.route("GET /permission", .{ .body = "[]" });
-    srv.route("GET /question", .{ .body = "[]" });
-    srv.route("GET /session/ses_root/message", .{ .body = "[]" });
     // A busy server: it takes the prompt and answers after the deadline.
-    srv.route("POST /session/ses_root/prompt_async", .{ .status = 204, .delay_ms = 600 });
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    var api = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = srv.port(), .password = "pw" });
-    defer api.deinit();
-    api.prompt_timeout_ms = 100;
-    api.lookup_ms = 2000;
+    srv.route("POST /session/ses_root/prompt_async", .{ .status = 204, .delay_ms = 300 });
+    api.prompt_timeout_ms = 50;
+    api.lookup_poll_ms = 20;
     try api.connect(null, clock.nowMs());
 
     try api.submit("hello", null, null);
     try t.expect(api.last_submit.confirmed_late);
     try t.expect(!api.last_submit.already);
-    try t.expectEqual(@as(usize, 1), countRequests(&srv, "POST /session/ses_root/prompt_async"));
+    try t.expectEqual(@as(usize, 1), countRequests(srv, "POST /session/ses_root/prompt_async"));
     var id_buf: [64]u8 = undefined;
     const id = id_buf[0..api.last_submit.id_len];
     @memcpy(id, api.last_submit.id());
@@ -3737,83 +3710,76 @@ test "api: a prompt answered too late is looked up by its id: found is sent once
     // A re-send under the same id the session holds: nothing is sent.
     try api.submit("hello", null, id);
     try t.expect(api.last_submit.already);
-    try t.expectEqual(@as(usize, 1), countRequests(&srv, "POST /session/ses_root/prompt_async"));
+    try t.expectEqual(@as(usize, 1), countRequests(srv, "POST /session/ses_root/prompt_async"));
 
     // The request is lost: not answered in time, never in the session.
     ctx.lost = true;
     srv.route("POST /session/ses_root/prompt_async", .{ .status = 204, .delay_ms = 3000 });
-    api.lookup_ms = 400;
+    api.lookup_ms = 60;
     try t.expectError(error.NotDelivered, api.submit("again", null, null));
     try t.expect(std.mem.indexOf(u8, api.problem(), "NOT delivered, and not sent again") != null);
-    try t.expectEqual(@as(usize, 2), countRequests(&srv, "POST /session/ses_root/prompt_async"));
+    try t.expectEqual(@as(usize, 2), countRequests(srv, "POST /session/ses_root/prompt_async"));
 
     // A re-send the session does not hold goes out under its own id.
     srv.route("POST /session/ses_root/prompt_async", .{ .status = 204 });
+    api.prompt_timeout_ms = REQUEST_TIMEOUT_MS;
     try api.submit("hello", null, id);
     try t.expect(!api.last_submit.already and !api.last_submit.confirmed_late);
     const sent = srv.lastRequest("POST /session/ses_root/prompt_async").?;
     try t.expectEqualStrings(id, LateCtx.idOf(sent).?);
+    // The first answer still comes; nobody asks for it any more.
+    const until = clock.nowMs() + 5_000;
+    while (api.client.completions.items.len == 0 and clock.nowMs() < until) : (_ = c.usleep(5_000)) try api.client.service(clock.nowMs());
+    try t.expectEqual(@as(usize, 1), api.client.completions.items.len);
 }
 
 test "api: a prompt POST a stale reused connection lost is never resent: the lookup settles it" {
-    var srv: testserver.Server = .{};
-    try srv.start(t.allocator);
-    defer srv.deinit();
+    var rig: ApiRig = undefined;
+    try rig.init(.v1);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     var ctx: LateCtx = .{};
     srv.hook = LateCtx.hook;
     srv.hook_ctx = &ctx;
-    srv.route(V1_PROBE, .{ .body = "{\"healthy\":true}" });
-    srv.route("POST /session", .{ .body = "{\"id\":\"ses_root\",\"title\":\"agent\"}" });
-    srv.route("GET /session/status", .{ .body = "{}" });
-    srv.route("GET /permission", .{ .body = "[]" });
-    srv.route("GET /question", .{ .body = "[]" });
-    srv.route("GET /session/ses_root/message", .{ .body = "[]" });
     // The server shuts the kept-alive connection as the prompt arrives.
     srv.route("POST /session/ses_root/prompt_async", .{ .drop = true });
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    var api = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = srv.port(), .password = "pw" });
-    defer api.deinit();
-    api.lookup_ms = 2000;
+    api.lookup_poll_ms = 20;
     try api.connect(null, clock.nowMs());
     // It went out on a connection the setup requests kept, and the server
     // took it before it closed: found, sent once.
     try api.submit("hello", null, null);
     try t.expect(api.last_submit.confirmed_late);
-    try t.expectEqual(@as(usize, 1), countRequests(&srv, "POST /session/ses_root/prompt_async"));
+    try t.expectEqual(@as(usize, 1), countRequests(srv, "POST /session/ses_root/prompt_async"));
     // It did not: not delivered, still one POST more.
     ctx.lost = true;
-    api.lookup_ms = 400;
+    api.lookup_ms = 60;
     try t.expectError(error.NotDelivered, api.submit("again", null, null));
-    try t.expectEqual(@as(usize, 2), countRequests(&srv, "POST /session/ses_root/prompt_async"));
+    try t.expectEqual(@as(usize, 2), countRequests(srv, "POST /session/ses_root/prompt_async"));
 }
 
 test "api 2.x: a prompt answered too late is found in the session's inbox and sent once" {
-    var srv: testserver.Server = .{};
-    try v2Server(&srv);
-    defer srv.deinit();
+    var rig: ApiRig = undefined;
+    try rig.init(.v2);
+    defer rig.deinit();
+    const srv = &rig.srv;
+    const api = &rig.api;
     var ctx: LateCtx = .{ .v2 = true };
     srv.hook = LateCtx.hook;
     srv.hook_ctx = &ctx;
     // Answered long after the lookup found it in the inbox.
     srv.route("POST /api/session/ses_2/prompt", .{ .body = "{\"data\":{}}", .delay_ms = 3000 });
-    var set = adapter.Set.init(t.allocator);
-    defer set.deinit();
-    try set.loadShipped();
-    var api = try Api.init(t.allocator, set.get("opencode").?, .{}, .{ .port = srv.port(), .password = "pw" });
-    defer api.deinit();
-    api.prompt_timeout_ms = 100;
-    api.lookup_ms = 2000;
+    api.prompt_timeout_ms = 50;
+    api.lookup_poll_ms = 20;
     try api.connect(null, clock.nowMs());
     try api.submit("hello", null, null);
     try t.expect(api.last_submit.confirmed_late);
-    try t.expectEqual(@as(usize, 1), countRequests(&srv, "POST /api/session/ses_2/prompt"));
+    try t.expectEqual(@as(usize, 1), countRequests(srv, "POST /api/session/ses_2/prompt"));
     try t.expect(srv.lastRequest("GET /api/session/ses_2/inbox") != null);
     ctx.lost = true;
-    api.lookup_ms = 300;
+    api.lookup_ms = 60;
     try t.expectError(error.NotDelivered, api.submit("again", null, null));
-    try t.expectEqual(@as(usize, 2), countRequests(&srv, "POST /api/session/ses_2/prompt"));
+    try t.expectEqual(@as(usize, 2), countRequests(srv, "POST /api/session/ses_2/prompt"));
 }
 
 test "message ids: opencode's ascending form, its stamp cut to 48 bits like opencode's" {
