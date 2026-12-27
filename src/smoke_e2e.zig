@@ -10008,6 +10008,9 @@ fn filesBandStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const 
     defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
     const first = child.files.row("ANCHOR.txt", 40_000) orelse return "files band: the listing never rendered";
     _ = app.waitVisualSettle(child.win, 400, 10_000, 0.002, null);
+    const dragon = child.files.row("DRAGON.txt", 10_000) orelse return "files band: no DRAGON";
+    app.click(child.win, dragon.x, dragon.y, 1) catch return "files band: click failed";
+    if (!child.files.selects("DRAGON.txt", 10_000)) return "files band: a click did not select";
 
     const Held = struct {
         allocator: std.mem.Allocator,
@@ -10031,6 +10034,9 @@ fn filesBandStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const 
             for ([_][]const u8{ "ANCHOR.txt", "GARDEN.txt", "CANDLE.txt" }) |name|
                 if (!self.child.files.rowGone(name, 10_000)) return "files band: a deleted file kept its tile";
             if (self.child.files.row("HAMMER.txt", 10_000) == null) return "files band: a new file got no tile";
+            // From DRAGON, with two empty tiles before it that nobody sees.
+            self.app.pressKey(self.child.win, "Right") catch return "files band: Right failed";
+            if (!self.child.files.selects("FEATHER.txt", 10_000)) return "files band: Right did not go to the next file";
             viewerShot(self.allocator, self.app, self.child.win, "files-band-after");
             return null;
         }

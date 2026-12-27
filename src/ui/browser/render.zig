@@ -1091,8 +1091,11 @@ fn settleGridCursor(tab: *BTab) bool {
     const fb = tab.flowbox orelse return false;
     const box: *c.GtkWidget = @ptrCast(@alignCast(fb));
     const tile = c.gtk_widget_get_focus_child(box) orelse @import("colview.zig").keyboardTile(tab) orelse return false;
-    const at = c.gtk_flow_box_child_get_index(@ptrCast(tile));
-    if (at < 0) return false;
+    const index = c.gtk_flow_box_child_get_index(@ptrCast(tile));
+    if (index < 0) return false;
+    // GTK steps over the tiles that a rubber band left empty.
+    var at: c_int = 0;
+    for (0..@intCast(index)) |i| at += @intFromBool(!isDropped(fb, @intCast(i)));
     tab.flow_cursor_stale = false;
     const viewport: *c.GtkViewport = @ptrCast(@alignCast(c.gtk_widget_get_parent(box)));
     c.gtk_viewport_set_scroll_to_focus(viewport, 0);
