@@ -466,6 +466,13 @@ test "files entry: the first word says which program it is, and `files` after it
     try expectRequest(.window, &.{"local:/srv"}, &.{ "sketerm", "--no-save", "--config", "files", "files", "/srv" });
 }
 
+test "files entry: a computer named by its socket" {
+    try expectRequest(.window, &.{"sock:/run/mux.sock:/"}, &.{ "sketerm", "files", "sock:/run/mux.sock:" });
+    try expectRequest(.window, &.{"sock:/run/mux.sock:/srv"}, &.{ "sketerm", "files", "sock:/run/mux.sock:/srv" });
+    try std.testing.expectEqualStrings("sock:/run/mux.sock", placeOf("sock:/run/mux.sock:/").?.host.?);
+    try std.testing.expectEqualStrings("/", placeOf("sock:/run/mux.sock:/").?.path);
+}
+
 test "files entry: the sketerm-files binary name IS the subcommand" {
     try expectRequest(.window, &.{}, &.{"/usr/bin/sketerm-files"});
     try expectRequest(.window, &.{"local:/srv"}, &.{ "sketerm-files", "/srv" });

@@ -74,6 +74,13 @@ fn lists(what: []const u8, want: usize) !void {
     return rig.fail("{s}: {d} row(s), wanted {d}", .{ what, last, want });
 }
 
+/// Wait until the folder on screen lists something.
+fn anyRows(what: []const u8) !void {
+    var wait = rig.within(10_000);
+    while (wait.more()) if ((listing(struct { n_items: usize = 0 }, folder) orelse continue).n_items > 0) return;
+    return rig.fail("{s}: no rows", .{what});
+}
+
 /// Wait until the folder's rows are on screen, or until none is.
 /// @return the height of their list.
 fn listHeight(on_screen: bool, what: []const u8) !f64 {
@@ -351,6 +358,16 @@ fn relativePaths() !void {
     try shows(folder, "\".\" in a folder that ends in a colon", rig.path("given/Notes:", .{}), 3, 4);
     try call(top, &.{"./box:/deep"});
     try shows(folder, "a folder with a colon on the way", rig.path("given/box:/deep", .{}), 4, 5);
+
+    // A computer named by the socket of its daemon, which is this one's.
+    try call(top, &.{try std.fmt.allocPrintSentinel(rig.arena, "sock:{s}:", .{rig.mux_sock}, 0)});
+    try shows(folder, "a computer named by its socket", "/", 5, 6);
+    try anyRows("a computer named by its socket");
+    try call(top, &.{try std.fmt.allocPrintSentinel(rig.arena, "sock:{s}:{s}", .{ rig.mux_sock, rig.path("files", .{}) }, 0)});
+    try shows(folder, "a folder there", rig.path("files", .{}), 6, 7);
+    try lists("a folder there", 3);
+    // The second key goes to a row of the tab that it closes.
+    for (0..2) |_| try press("ctrl+w");
 
     try call(top, &.{"nosuch"});
     try shows(folder, "a name that is not there", rig.path("given/nosuch", .{}), 5, 6);

@@ -24,17 +24,10 @@ pub const Loc = struct {
 pub fn parseSpec(spec: []const u8) Loc {
     if (spec.len == 0) return .{ .host = null, .current_host = false, .path = "/" };
     if (spec[0] == '/') return .{ .host = null, .current_host = true, .path = spec };
-    if (model.hostOnlySpec(spec)) |host| {
-        if (std.mem.eql(u8, host, "local"))
-            return .{ .host = null, .current_host = false, .path = "/" };
-        return .{ .host = host, .current_host = false, .path = "/" };
-    }
     if (model.hostLen(spec)) |i| {
         const host = spec[0..i];
-        const path = spec[i + 1 ..];
-        if (host.len == 0 or std.mem.eql(u8, host, "local"))
-            return .{ .host = null, .current_host = false, .path = path };
-        return .{ .host = host, .current_host = false, .path = path };
+        const local = host.len == 0 or std.mem.eql(u8, host, "local");
+        return .{ .host = if (local) null else host, .current_host = false, .path = model.pathAfter(spec, i) };
     }
     return .{ .host = null, .current_host = true, .path = spec };
 }
@@ -457,6 +450,12 @@ test "parseSpec forms" {
     // Only the host that is a socket has a path of its own.
     l = parseSpec("sock:/run/x.sock:");
     try t.expectEqualStrings("sock:/run/x.sock", l.host.?);
+    for ([_][]const u8{ "/", "/srv", "/srv/Notes:" }) |path| {
+        var buf: [SPEC_BUF_LEN]u8 = undefined;
+        l = parseSpec(formatSpec(&buf, "sock:/run/x.sock", path));
+        try t.expectEqualStrings("sock:/run/x.sock", l.host.?);
+        try t.expectEqualStrings(path, l.path);
+    }
 }
 
 test "formatSpec round-trips through parseSpec" {

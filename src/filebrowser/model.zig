@@ -27,36 +27,30 @@ pub const ParsedSpec = struct {
     inherits_host: bool = false,
 };
 
-/// Return the host from a host-only root spec such as "box:". One with a
-/// slash is a folder whose name ends so (`local:/srv/Notes:`), except that a
-/// socket's host is a path.
-pub fn hostOnlySpec(spec: []const u8) ?[]const u8 {
-    if (spec.len < 2 or spec[spec.len - 1] != ':') return null;
-    const host = spec[0 .. spec.len - 1];
-    if (std.mem.indexOfScalar(u8, host, '/') != null and !std.mem.startsWith(u8, host, "sock:")) return null;
-    return host;
+/// Length of the host in "host:/path" or "host:", null when `spec` names none:
+/// what has a slash before the colon is a relative path (`./box:/srv`), except
+/// that the host of a socket is a path itself (`sock:/run/mux.sock:/srv`).
+pub fn hostLen(spec: []const u8) ?usize {
+    const socket = std.mem.startsWith(u8, spec, "sock:/");
+    const i = std.mem.indexOfPos(u8, spec, if (socket) "sock:/".len else 0, ":/") orelse
+        if (spec.len > 1 and spec[spec.len - 1] == ':') spec.len - 1 else return if (socket) spec.len else null;
+    return if (socket or std.mem.indexOfScalar(u8, spec[0..i], '/') == null) i else null;
 }
 
-/// Length of the host in "host:/path", null when `spec` names none: what has
-/// a slash before the colon is a relative path (`./box:/srv`).
-pub fn hostLen(spec: []const u8) ?usize {
-    const i = std.mem.indexOf(u8, spec, ":/") orelse return null;
-    return if (std.mem.indexOfScalar(u8, spec[0..i], '/') == null) i else null;
+/// The path behind the host of `len` bytes, which is its root when none is given.
+pub fn pathAfter(spec: []const u8, len: usize) []const u8 {
+    return if (len + 1 < spec.len) spec[len + 1 ..] else "/";
 }
 
 /// Parse a location; a bare path inherits `current_host`.
 pub fn parseSpec(spec: []const u8, current_host: []const u8) ParsedSpec {
     if (spec.len == 0) return .{ .ref = .{ .host = current_host, .path = "/" }, .inherits_host = true };
     if (spec[0] == '/') return .{ .ref = .{ .host = current_host, .path = spec }, .inherits_host = true };
-    if (hostOnlySpec(spec)) |host| return .{ .ref = .{
-        .host = if (std.mem.eql(u8, host, "local")) "" else host,
-        .path = "/",
-    } };
     if (hostLen(spec)) |i| {
         const host = spec[0..i];
         return .{ .ref = .{
-            .host = if (host.len == 0 or std.mem.eql(u8, host, "local")) "" else host,
-            .path = spec[i + 1 ..],
+            .host = if (std.mem.eql(u8, host, "local")) "" else host,
+            .path = pathAfter(spec, i),
         } };
     }
     return .{ .ref = .{ .host = current_host, .path = spec }, .inherits_host = true };
@@ -250,6 +244,9 @@ test "FileRef parses, formats, and keeps host identity explicit" {
     const local_root = parseSpec("local:", "remote").ref;
     try std.testing.expectEqualStrings("", local_root.host);
     try std.testing.expectEqualStrings("/", local_root.path);
+    const socket = parseSpec("sock:/run/mux.sock:/srv/Notes:", "").ref;
+    try std.testing.expectEqualStrings("sock:/run/mux.sock", socket.host);
+    try std.testing.expectEqualStrings("/srv/Notes:", socket.path);
     try std.testing.expectEqualStrings("archdev:/", try (FileRef{ .host = "archdev", .path = "" }).format(&buf));
 }
 
