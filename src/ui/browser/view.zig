@@ -986,7 +986,7 @@ pub const BrowserView = struct {
             tabsmod.showTabAt(self, index);
             // What kept it from opening then may be over.
             const tab = self.tabs.items[index];
-            if (tab.root.load_error != null) self.refreshTab(tab);
+            if (tab.root.unopened or tab.root.load_error != null) self.refreshTab(tab);
             return;
         }
         const place = files_entry.placeOf(spec) orelse return error.NoPath;

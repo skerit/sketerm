@@ -313,6 +313,9 @@ pub const Dir = struct {
     watch_limit: bool = false,
     /// Entries the listing left out because their name is not UTF-8.
     skipped_names: u32 = 0,
+    /// The host refused to open this directory, so nothing is watched
+    /// there: a refresh has to open it anew.
+    unopened: bool = false,
     /// Why the last listing of this directory was refused (owned), or
     /// null. It rides the DIR so it dies with it, and so every render
     /// keeps saying it: a status-bar line alone is erased by the next

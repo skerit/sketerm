@@ -937,9 +937,10 @@ pub fn openDir(self: *BrowserView, tab: *BTab, dir: *Dir) void {
 }
 
 /// Refetch a live dir's entries without dropping its view (the
-/// resync path): one-shot `list` reusing the Pending accumulator.
+/// resync path): one-shot `list` reusing the Pending accumulator. One that
+/// was refused has no view, and what a `list` shows would never change.
 pub fn refreshDir(self: *BrowserView, tab: *BTab, dir: *Dir) void {
-    self.queueListing(tab, dir, .list);
+    if (dir.unopened) self.resubscribeDir(tab, dir) else self.queueListing(tab, dir, .list);
 }
 
 /// Reload in place: reconnect without navigating or moving either history stack.
@@ -1057,6 +1058,38 @@ test "refresh reconnects in place and restores and refreshes Miller ancestors" {
     try t.expect(ancestor.view_id > old_ancestor_id);
     for (view.pending.items) |p|
         try t.expect(p.hc == &replacement and p.op == .open_view and !p.sent);
+}
+
+test "a directory that the host refused to open is opened anew by a refresh" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var view = BrowserView{ .allocator = a, .pane = null, .widgets_dead = true };
+    var hc = HostConn{ .view = &view, .host = null };
+    const dir = view.makeDir("/data/later") orelse return error.OutOfMemory;
+    var tab = BTab{
+        .view = &view,
+        .hc = &hc,
+        .root = dir,
+        .page = undefined,
+        .listing_box = undefined,
+        .colview = undefined,
+        .tab_label = undefined,
+    };
+    var buf: [128]u8 = undefined;
+    view.openDir(&tab, dir);
+    // Refused twice, then opened, and from then on a live view is kept.
+    for ([_]bool{ false, false, true }) |ok| {
+        const p = view.pending.items[0];
+        const id = dir.view_id;
+        try t.expect(view.pending.items.len == 1 and p.op == .open_view);
+        _ = view.onReply(&hc, try std.fmt.bufPrint(&buf, "{{\"req\":{d},\"ok\":{},\"error\":\"NOENT\",\"entries\":[]}}", .{ p.req, ok }));
+        try t.expectEqual(!ok, dir.load_error != null);
+        view.refreshDir(&tab, dir);
+        try t.expectEqual(ok, dir.view_id == id);
+    }
+    try t.expect(view.pending.items.len == 1 and view.pending.items[0].op == .list);
 }
 
 test "refresh retries an unsent query after an initial dial failure without subscribing its result root" {
@@ -1391,6 +1424,7 @@ fn dispatchReply(self: *BrowserView, hc: *HostConn, rep: WireReply) error{Mutati
     // Listing chunk run?
     for (self.pending.items, 0..) |p, i| {
         if (p.req != rep.req) continue;
+        if (p.op == .open_view) p.dir.unopened = !rep.ok;
         // A newer refresh owns the directory now. Its snapshot is the
         // only baseline allowed to replace the model; consume this old
         // chunk run without touching live rows.
@@ -2100,6 +2134,7 @@ fn resetForResubscribe(dir: *Dir, allocator: std.mem.Allocator, fresh_view: u32)
     dir.entries.clearRetainingCapacity();
     dir.loaded = false;
     dir.streaming = false;
+    dir.unopened = false;
     dir.clearLoadError();
     dir.view_id = fresh_view;
 }

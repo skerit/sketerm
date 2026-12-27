@@ -378,6 +378,16 @@ fn relativePaths() !void {
     try call(top, &.{"nosuch"});
     try saysInstead("the same once it is there", "Empty folder");
     try shows(folder, "the same once it is there", rig.path("given/nosuch", .{}), 5, 6);
+    _ = try rig.file("given/nosuch/new.txt", "");
+    try lists("a file made in it after that", 1);
+
+    try call(top, &.{"later"});
+    try saysInstead("another one", "This folder could not be opened");
+    _ = try rig.folder("given/later");
+    try press("ctrl+r");
+    try saysInstead("Refresh once it is there", "Empty folder");
+    _ = try rig.file("given/later/new.txt", "");
+    try lists("a file made in it after that", 1);
     try oneFolder();
 }
 
@@ -475,6 +485,17 @@ fn emptyTrash() !void {
     _ = c.chmod(trash, 0o700);
     try press("ctrl+r");
     try lists("the trash that can be read again", 1);
+    try oneFolder();
+
+    // One that could not be read from the start.
+    _ = c.chmod(trash, 0);
+    try call("/", &.{files});
+    try saysInstead("a trash that cannot be read, in a new tab", "This folder could not be opened");
+    _ = c.chmod(trash, 0o700);
+    try press("ctrl+r");
+    try lists("the same once it can be read", 1);
+    _ = try rig.file("data/Trash/files/more.txt", "");
+    try lists("one more in it after that", 2);
     try oneFolder();
 }
 
