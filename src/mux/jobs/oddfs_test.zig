@@ -1219,6 +1219,47 @@ test "a cut whose connection is lost leaves nothing behind that it looked with" 
     );
 }
 
+test "a cut from a computer whose old daemon cannot say what a disk is takes no other folder for the source" {
+    try expect(other_box ++ broken_off ++
+        \\command -v python3 >/dev/null || { echo skip; exit; }
+        \\# An old daemon does not say what kind of disk a folder is on.
+        \\cat > old.py <<'PY'
+        \\import os,subprocess,sys
+        \\p=subprocess.Popen(sys.argv[1:],stdout=subprocess.PIPE)
+        \\while True:
+        \\    b=os.read(p.stdout.fileno(),65536)
+        \\    if not b: break
+        \\    os.write(1,b.replace(b'fs_settle',b'fs_nettle').replace(b'fs-settle',b'fs-nettle'))
+        \\PY
+        \\printf '#!/bin/sh\n[ "$1" != -G ] || { echo hostname box; exit; }\nXDG_RUNTIME_DIR=%s XDG_STATE_HOME=%s exec python3 %s %s --proxy\n' "$PWD/away" "$PWD/away" "$PWD/old.py" "$mux" > ssh
+        \\mkdir stick to real; mount -t tmpfs none real; mount --bind real stick; from=stick to=to
+        \\far="$new,\"src_host\":\"ssh:box\""
+        \\for at in COUNTED PRE_SYNC QUARANTINE; do
+        \\  rm -rf real/* to/*; mount --bind real stick 2>/dev/null; many real/p
+        \\  between='umount stick; umount stick 2>/dev/null; mkdir -p stick/p'
+        \\  echo $at: $(broken SKETERM_FSJOB_${at}_DELAY_MS cross_copy stick/p to/p "$far"); ls -A stick; ls -A real | sed "s/-1-.*//"; mount --bind real stick; again cross_copy stick/p to/p "$far"; ls -A stick; cat to/p/* | wc -l
+        \\done
+        \\
+    ,
+        \\COUNTED: error: move source was replaced before copy fallback; retained it: stick/p
+        \\p
+        \\p
+        \\done
+        \\24
+        \\PRE_SYNC: error: move source was replaced before copy fallback; retained it: stick/p
+        \\p
+        \\p
+        \\done
+        \\24
+        \\QUARANTINE: error: p is not the folder this copy began with; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again
+        \\p
+        \\.sketerm-move
+        \\done
+        \\24
+        \\
+    );
+}
+
 /// `rounds HOW...` breaks a job off everywhere, starts it again after `$gone`, and once more after `$back`.
 const everywhere =
     \\copy='"resume":true'; k=0

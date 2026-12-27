@@ -1785,11 +1785,12 @@ const CrossCopy = struct {
     }
 
     /// Whether the entry at the path of the source is still the one of the record. A disk may get another device
-    /// number each time it is mounted, and files too on FAT and behind a mount.
+    /// number each time it is mounted, and files too on FAT and behind a mount. A daemon that cannot say what disk that
+    /// is may stand in the folder below one that is not mounted.
     fn isTheSource(self: *CrossCopy, durable: CrossDurable, path: []const u8, now: fsdrive.Entry) bool {
         if (!std.mem.eql(u8, durable.source_kind, now.kind)) return false;
         if (durable.source_ino == now.ino) return true;
-        return self.diskOf(.src, path).kind != .journaled;
+        return (self.src_host.len == 0 or self.src.conn.caps.fs_settle) and self.diskOf(.src, path).kind != .journaled;
     }
 
     /// Whether the entry at the destination is the source, renamed by an attempt that could not say so any more.
