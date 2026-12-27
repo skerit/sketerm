@@ -357,10 +357,15 @@ fn snapshotTab(box: [*c]c.GtkWidget, tab: *TabBar.Tab, snapshot: ?*c.GtkSnapshot
     c.gtk_snapshot_append_node(snapshot, effects);
 }
 
-/// This frame of the tab's effects, owned by the caller; null at rest.
+/// This frame of the tab's effects, owned by the caller; null at rest. The clip
+/// is for a tab narrower than its warning icon: GTK goes by the slot, which is
+/// never larger than the tab.
 fn effectsNode(tab: *TabBar.Tab) ?*c.GskRenderNode {
+    const area = tab_effects.paintArea(tab.tab_box) orelse return null;
     const snapshot = c.gtk_snapshot_new() orelse return null;
+    c.gtk_snapshot_push_clip(snapshot, &area);
     drawEffects(tab.tab_box, snapshot);
+    c.gtk_snapshot_pop(snapshot);
     return c.gtk_snapshot_free_to_node(snapshot);
 }
 
