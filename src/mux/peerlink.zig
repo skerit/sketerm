@@ -25,6 +25,7 @@ const c = @import("../c.zig").c;
 const log = @import("log.zig");
 const muxclient = @import("client.zig");
 const sshroute = @import("sshroute.zig");
+const logins = @import("logins.zig");
 const peermail = @import("peermail.zig");
 const peeraddr = @import("../ipc/peeraddr.zig");
 const wire = @import("wire.zig");
@@ -88,7 +89,7 @@ pub const DialWhy = struct { why: PeerLinkWhy, detail: []const u8 };
 /// else the error's name.
 pub fn dialWhy(err_name: []const u8, unreachable_line: []const u8, route_failure: []const u8, said: []const u8) DialWhy {
     if (unreachable_line.len > 0) return .{ .why = .@"unreachable", .detail = unreachable_line };
-    if (route_failure.len > 0) return .{ .why = .dial_failed, .detail = route_failure };
+    if (route_failure.len > 0) return .{ .why = if (sshroute.loginRefused(route_failure)) .auth_failed else .dial_failed, .detail = route_failure };
     if (sshroute.loginRefused(said)) return .{ .why = .auth_failed, .detail = said };
     return .{ .why = .dial_failed, .detail = if (said.len > 0) said else err_name };
 }
@@ -553,7 +554,9 @@ fn waitAfter(b: *Backoff, why: PeerLinkWhy, now: i64) i64 {
     return switch (why) {
         .taken => b.failAtLeast(now, peerhold.HELD_RETRY_MS),
         .unsupported => b.failLong(now),
-        .dialing, .@"unreachable", .auth_failed, .dial_failed, .refused, .dropped, .awaiting_dial, .greeting, .flapping => b.fail(now),
+        // Once more soon, for a key agent that is being unlocked.
+        .auth_failed => b.failAtLeast(now, if (b.attempts == 0) b.max_ms else logins.REFUSED_MS),
+        .dialing, .@"unreachable", .dial_failed, .refused, .dropped, .awaiting_dial, .greeting, .flapping => b.fail(now),
     };
 }
 
@@ -714,6 +717,13 @@ test "a link refused because another daemon holds it waits HELD_RETRY_MS, never 
     try t.expectEqual(RECONNECT.min_ms, waitAfter(&b, .dropped, 0));
     b.reset();
     try t.expectEqual(RECONNECT.max_ms, waitAfter(&b, .unsupported, 0));
+}
+
+test "a hub whose login is refused asks again after a minute, then every ten" {
+    var b = RECONNECT;
+    try t.expectEqual(RECONNECT.max_ms, waitAfter(&b, .auth_failed, 0));
+    for (0..3) |_| try t.expectEqual(logins.REFUSED_MS, waitAfter(&b, .auth_failed, 0));
+    try t.expectEqual(PeerLinkWhy.auth_failed, dialWhy("LoginRefused", "", "route hop b did not answer: me@b: Permission denied (publickey).", "").why);
 }
 
 test "a failed dial names why: unreachable, a refused login, a route's hop, else what ssh said or the error; an old daemon names its version" {

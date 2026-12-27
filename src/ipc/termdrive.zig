@@ -18,6 +18,7 @@ const keys = @import("keys.zig");
 const launch_cleanup = @import("launch_cleanup.zig");
 const tombstones = @import("../mux/tombstones.zig");
 const muxconnect = @import("muxconnect.zig");
+const logins = @import("../mux/logins.zig");
 const readfile = @import("../util/readfile.zig");
 
 const nowMs = @import("../util/clock.zig").nowMs;
@@ -1244,7 +1245,7 @@ pub const Term = struct {
             self.exited = true;
             return;
         }
-        if (self.reconnect_owner != null or self.reattach_spent or !self.reattachOnce()) {
+        if (self.reconnect_owner != null or self.reattach_spent or !self.reattachOnce(.unattended)) {
             // The session may well live on: `lost` says it is the link
             // that is gone, and `reconnect` may bring it back later.
             self.exited = true;
@@ -1258,10 +1259,10 @@ pub const Term = struct {
 
     /// One bounded reattach of a remote-mux session over a fresh ssh
     /// connection, resyncing the mirror from its snapshot.
-    fn reattachOnce(self: *Term) bool {
+    fn reattachOnce(self: *Term, who: logins.Who) bool {
         const host = self.remote_host orelse return false;
         self.reattach_spent = true;
-        var conn = muxconnect.connectSshOnce(self.allocator, host) catch return false;
+        var conn = muxconnect.connectSshOnce(self.allocator, host, who) catch return false;
         conn.setNonBlocking();
         conn.sendAttach(self.name, .{
             .origin_id = self.originSlice(),
@@ -1292,7 +1293,7 @@ pub const Term = struct {
     /// @return whether the session is reachable again.
     pub fn reconnect(self: *Term) bool {
         if (!self.lost) return !self.exited;
-        if (!self.reattachOnce()) return false;
+        if (!self.reattachOnce(.user)) return false;
         self.lost = false;
         self.exited = false;
         self.reattach_spent = false;

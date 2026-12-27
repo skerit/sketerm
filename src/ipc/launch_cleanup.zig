@@ -194,7 +194,7 @@ pub const Guard = struct {
             return custom.connect(custom.ctx, allocator);
         return switch (self.endpoint.target) {
             .local => |sock| muxclient.Conn.connectLocalAutostartAt(allocator, sock),
-            .remote => |host| muxconnect.connectSshOnce(allocator, host),
+            .remote => |host| muxconnect.connectSshOnce(allocator, host, .user),
         };
     }
 };

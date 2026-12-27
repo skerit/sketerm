@@ -292,7 +292,7 @@ pub const ReconnectJob = struct {
     fn run(self: *ReconnectJob) void {
         defer self.done.store(true, .release);
         const a = self.allocator;
-        var conn = muxconnect.connectSshOnce(a, self.host) catch return;
+        var conn = muxconnect.connectSshOnce(a, self.host, .unattended) catch return;
         conn.setNonBlocking();
         conn.last_err_len = 0;
         const origin: []const u8 = if (self.origin) |*o| o else "";

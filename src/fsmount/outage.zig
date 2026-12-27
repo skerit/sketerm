@@ -21,7 +21,7 @@ pub const Limits = struct {
 pub const LANDMARK_MS: i64 = 1_000;
 pub const FAST_MS: i64 = 100;
 /// The other computer turned our key down, and may ban an address that keeps trying.
-pub const REFUSED_MS: i64 = 10 * std.time.ms_per_min;
+pub const REFUSED_MS = @import("../mux/logins.zig").REFUSED_MS;
 /// A request cuts a pause short, but not below this.
 pub const EAGER_MS: i64 = 3_000;
 
