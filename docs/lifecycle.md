@@ -446,6 +446,14 @@ ends exits without joining it. `zig build smoke-fuse` runs the outages: a
 handover and a killed daemon under load, single answers cut at a relay
 (`src/smoke/cutrelay.zig`), a stopped daemon and one that stays away.
 
+A program is never told that a file does not exist because its computer is
+away, or because the kernel remembered the file that had the name before: a
+request for a file that is gone gets ESTALE, on which the kernel looks the
+name up again. After an unmount a container may still hold a copy of the
+mount, which keeps the file system alive in the kernel; the helper ends all
+the same once no program has a file open in it and nobody asked for anything
+for 2 seconds.
+
 ## Pane teardown
 
 `Pane.severFaces()` is THE pre-teardown entry point. It severs, in

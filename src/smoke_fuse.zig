@@ -21,6 +21,7 @@ const fsmount = @import("fsmount.zig");
 const desk = @import("fsmount/desk.zig");
 const outage = @import("fsmount/outage.zig");
 const pathz = @import("util/pathz.zig");
+const userns = @import("util/userns.zig");
 const nowMs = @import("util/clock.zig").nowMs;
 
 const RIG = "smoke-fuse";
@@ -1000,6 +1001,60 @@ fn noneInherited(r: *Rig) void {
     }
 }
 
+const Copy = struct {
+    state: std.atomic.Value(enum(u8) { starting, no_namespace, holds, was_served }) = .init(.starting),
+    read: std.atomic.Value(bool) = .init(false),
+};
+
+/// Has the mount in a namespace of its own, where nobody unmounts it, and a file open in it until it is told to read that.
+fn holdCopy(mnt: []const u8, copy: *Copy) u8 {
+    const linux = std.os.linux;
+    // Private: an unmount on the machine is not repeated here.
+    if (!userns.enter() or linux.errno(linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0)) != .SUCCESS) {
+        copy.state.store(.no_namespace, .release);
+        return 0;
+    }
+    const fd = c.open(at(mnt, "in.bin").ptr, DIRECT);
+    if (fd < 0) return trouble("open a file in the copy");
+    copy.state.store(.holds, .release);
+    while (!copy.read.load(.acquire)) _ = c.usleep(1_000);
+    var block: [4096]u8 align(4096) = undefined;
+    if (c.pread(fd, &block, block.len, 0) != block.len or block[1] != blockByte(0, 1)) return trouble("read in the copy after the unmount");
+    _ = c.close(fd);
+    copy.state.store(.was_served, .release);
+    while (true) _ = c.pause();
+}
+
+/// A container may keep a copy of the mount for as long as it runs. The helper ends all the same once nobody there works with it.
+fn copied(r: *Rig) void {
+    const LINGER_MS = 200;
+    if (!r.mount(r.sock, .{ .linger_ms = LINGER_MS })) fail("mount to be copied");
+    const copy = cutrelay.shared(Copy) orelse fail("shared memory");
+    copy.* = .{};
+    const holder = program(holdCopy, .{ r.mnt, copy });
+    const until = nowMs() + WAIT_MS;
+    while (copy.state.load(.acquire) == .starting) {
+        if (nowMs() > until or !isRunning(holder)) fail("the copy was never made");
+        _ = c.usleep(1_000);
+    }
+    if (copy.state.load(.acquire) == .no_namespace) {
+        std.debug.print(RIG ++ ":   not run: this machine gives no namespace\n", .{});
+        _ = awaitExit(holder, "a program without a namespace hangs");
+        return r.unmount();
+    }
+    fsmount.unmount(r.mnt.ptr);
+    if (isMounted(r.mnt)) fail("the mount is still there after the unmount");
+    _ = c.usleep(4 * LINGER_MS * 1_000);
+    if (!isRunning(r.helper)) fail("the helper left a program with an open file");
+    copy.read.store(true, .release);
+    r.awaitHelper(0);
+    if (copy.state.load(.acquire) != .was_served) fail("the helper ended before the program in the copy was served");
+    if (!isRunning(holder)) fail("the copy went before the helper");
+    _ = c.kill(holder, c.SIGKILL);
+    _ = awaitExit(holder, "the holder of the copy stays");
+    _ = c.munmap(copy, @sizeOf(Copy));
+}
+
 /// The daemon stops for a while without going away: a full disk that spins up, a network that is gone.
 fn silent(r: *Rig) void {
     stage("silent: a write waits on its own connection");
@@ -1295,6 +1350,8 @@ pub fn main() u8 {
 
     away(&r);
     silent(&r);
+    stage("a copy of the mount in another namespace");
+    copied(&r);
 
     r.stopBroker();
     // Never delete through a mount: what is behind it is not ours.

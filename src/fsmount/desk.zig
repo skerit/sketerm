@@ -70,8 +70,12 @@ pub const Desk = struct {
     worker_ended: std.atomic.Value(bool) = .init(false),
     /// Open files per node, folded. A collision makes a question wait as long as a program at work.
     open_files: [1024]std.atomic.Value(u32) = @splat(.init(0)),
-    /// The front's own: the mount left the file tree, and only the programs in it hold it.
+    /// Files and folders that programs have open, here or in a copy of the mount.
+    handles: std.atomic.Value(u32) = .init(0),
+    /// The front's own: the mount left the file tree, and only the programs in it, or a copy elsewhere, hold it.
     unmounted: bool = false,
+    /// The front's own: when a program last asked for something.
+    asked_ms: i64 = 0,
 
     lock: SpinLock = .init,
     // Under the lock:
@@ -143,6 +147,13 @@ pub const Desk = struct {
         return true;
     }
 
+    /// `claim` for the answer that hands a program an open file or folder, which its RELEASE gives back.
+    pub fn claimHandle(self: *Desk, req: *Request) bool {
+        if (!self.claim(req)) return false;
+        _ = self.handles.fetchAdd(1, .monotonic);
+        return true;
+    }
+
     pub fn isAnswered(self: *Desk, req: *Request) bool {
         self.lock.lock();
         defer self.lock.unlock();
@@ -189,9 +200,14 @@ pub const Desk = struct {
     pub fn dialAsked(self: *Desk) bool {
         self.lock.lock();
         defer self.lock.unlock();
+        return self.dial_asked or self.anyWaits();
+    }
+
+    /// Under the lock.
+    fn anyWaits(self: *Desk) bool {
         var it = self.first;
         while (it) |req| : (it = req.next) if (!req.answered and req.class != null) return true;
-        return self.dial_asked;
+        return false;
     }
 
     pub fn rememberRoot(self: *Desk, out: c.struct_fuse_attr_out) void {
@@ -233,7 +249,7 @@ pub const Desk = struct {
 
     // ── the front ───────────────────────────────────────────────
 
-    /// Serve the kernel until the mount is gone or `stopped` is set.
+    /// Serve the kernel until the mount is gone and nobody works in it, or `stopped` is set.
     /// @throws error.GaveUp when the other computer stayed away for `limits.give_up_ms`.
     pub fn run(self: *Desk, watch: ?MountWatch, stopped: *const std.atomic.Value(bool)) !void {
         // A request can be withdrawn between the poll and the read.
@@ -241,8 +257,12 @@ pub const Desk = struct {
         const buf = try self.allocator.alignedAlloc(u8, std.mem.Alignment.of(u64), MAX_WRITE + 64 * 1024);
         defer self.allocator.free(buf);
         while (!stopped.load(.acquire)) {
-            const timeout = self.answerDue();
+            var timeout = self.answerDue();
             if (self.gaveUp()) return error.GaveUp;
+            if (self.unmounted) {
+                const left = self.lingers(nowMs()) orelse return;
+                if (timeout < 0 or timeout > left) timeout = left;
+            }
             var fds = [_]c.struct_pollfd{
                 .{ .fd = self.fd, .events = c.POLLIN, .revents = 0 },
                 .{ .fd = self.to_front.read_fd, .events = c.POLLIN, .revents = 0 },
@@ -265,6 +285,20 @@ pub const Desk = struct {
             if (n == 0) return;
             self.accept(buf[0..@intCast(n)]);
         }
+    }
+
+    /// The kernel ends an unmounted file system when the last copy of the mount is gone, and a container keeps
+    /// its copy for as long as it runs. So only programs that work in it count.
+    /// @return the ms after which to ask again, null when nobody does.
+    fn lingers(self: *Desk, now: i64) ?c_int {
+        const quiet = now - self.asked_ms;
+        if (quiet < self.limits.linger_ms) return @intCast(self.limits.linger_ms - quiet);
+        if (self.handles.load(.monotonic) == 0) {
+            self.lock.lock();
+            defer self.lock.unlock();
+            if (!self.anyWaits()) return null;
+        }
+        return @intCast(self.limits.linger_ms);
     }
 
     /// Break off what the worker is doing.
@@ -322,7 +356,11 @@ pub const Desk = struct {
                 // The kernel asks for security.capability before every write: that must not cost a round trip, or wait.
                 return replyErr(self.fd, hdr.unique, c.ENODATA);
             },
-            c.FUSE_FORGET, c.FUSE_BATCH_FORGET, c.FUSE_RELEASE, c.FUSE_RELEASEDIR => null,
+            c.FUSE_RELEASE, c.FUSE_RELEASEDIR => blk: {
+                _ = self.handles.fetchSub(1, .monotonic);
+                break :blk null;
+            },
+            c.FUSE_FORGET, c.FUSE_BATCH_FORGET => null,
             c.FUSE_STATFS => .landmark,
             c.FUSE_GETATTR => if (hdr.nodeid == 1)
                 .landmark
@@ -356,6 +394,8 @@ pub const Desk = struct {
         @memcpy(bytes, raw);
         const req = try self.allocator.create(Request);
         req.* = .{ .bytes = bytes, .class = class, .arrived_ms = nowMs() };
+        // What a desktop asks about every mount it sees is no work in this one.
+        if (class != null and class.? != .landmark) self.asked_ms = req.arrived_ms;
         self.lock.lock();
         if (!self.link.up) {
             req.since_ms = self.link.since_ms;
@@ -500,7 +540,7 @@ pub fn drain(wake: platform.Wakeup) void {
 /// A lazy unmount takes the folder away while programs that wait inside keep the file system alive.
 pub const MountWatch = struct {
     fd: c_int,
-    id: u32,
+    device: Device,
 
     /// @param point the absolute path the kernel lists, its links resolved.
     pub fn init(allocator: std.mem.Allocator, point: []const u8) ?MountWatch {
@@ -511,11 +551,11 @@ pub const MountWatch = struct {
             return null;
         };
         defer allocator.free(text);
-        const id = mountOn(text, point) orelse {
+        const device = mountOn(text, point) orelse {
             _ = c.close(fd);
             return null;
         };
-        return .{ .fd = fd, .id = id };
+        return .{ .fd = fd, .device = device };
     }
 
     pub fn deinit(self: MountWatch) void {
@@ -526,9 +566,23 @@ pub const MountWatch = struct {
         if (c.lseek(self.fd, 0, c.SEEK_SET) != 0) return true;
         const text = readAll(allocator, self.fd) orelse return true;
         defer allocator.free(text);
-        return hasMount(text, self.id);
+        return hasMount(text, self.device);
     }
 };
+
+/// The file system, which a second mount of it (`mount --bind`) shares.
+const Device = struct { major: u32, minor: u32 };
+
+/// One line of /proc/self/mountinfo: "95 30 0:73 / /home/me/box rw,nosuid …".
+fn mountOf(line: []const u8) ?struct { device: Device, point: []const u8 } {
+    var fields = std.mem.tokenizeScalar(u8, line, ' ');
+    for (0..2) |_| _ = fields.next();
+    var numbers = std.mem.splitScalar(u8, fields.next() orelse return null, ':');
+    const major = std.fmt.parseInt(u32, numbers.first(), 10) catch return null;
+    const minor = std.fmt.parseInt(u32, numbers.rest(), 10) catch return null;
+    _ = fields.next();
+    return .{ .device = .{ .major = major, .minor = minor }, .point = fields.next() orelse return null };
+}
 
 fn readAll(allocator: std.mem.Allocator, fd: c_int) ?[]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -547,24 +601,22 @@ fn readAll(allocator: std.mem.Allocator, fd: c_int) ?[]u8 {
     }
 }
 
-/// The newest mount on `point`, by its id in the text of /proc/self/mountinfo.
-fn mountOn(text: []const u8, point: []const u8) ?u32 {
-    var found: ?u32 = null;
+/// The newest mount on `point`, in the text of /proc/self/mountinfo.
+fn mountOn(text: []const u8, point: []const u8) ?Device {
+    var found: ?Device = null;
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        var fields = std.mem.tokenizeScalar(u8, line, ' ');
-        const id = std.fmt.parseInt(u32, fields.next() orelse continue, 10) catch continue;
-        for (0..3) |_| _ = fields.next();
-        if (isPoint(fields.next() orelse continue, point)) found = id;
+        const mount = mountOf(line) orelse continue;
+        if (isPoint(mount.point, point)) found = mount.device;
     }
     return found;
 }
 
-fn hasMount(text: []const u8, id: u32) bool {
+fn hasMount(text: []const u8, device: Device) bool {
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        var fields = std.mem.tokenizeScalar(u8, line, ' ');
-        if ((std.fmt.parseInt(u32, fields.next() orelse continue, 10) catch continue) == id) return true;
+        const mount = mountOf(line) orelse continue;
+        if (std.meta.eql(mount.device, device)) return true;
     }
     return false;
 }
@@ -647,12 +699,38 @@ test "the mount is found by its point and missed once it is gone" {
         "90 30 0:71 / /home/me/my\\040box rw,nosuid - fuse.sketerm sketerm rw\n" ++
         "91 30 0:72 / /home/me/box rw,nosuid - fuse.sketerm sketerm rw\n" ++
         "95 30 0:73 / /home/me/box rw,nosuid - fuse.sketerm sketerm rw\n";
-    try t.expectEqual(@as(?u32, 90), mountOn(text, "/home/me/my box"));
+    try t.expectEqual(@as(?Device, .{ .major = 0, .minor = 71 }), mountOn(text, "/home/me/my box"));
     // Mounted twice: the newer one hides the other.
-    try t.expectEqual(@as(?u32, 95), mountOn(text, "/home/me/box"));
-    try t.expectEqual(@as(?u32, null), mountOn(text, "/home/me/bo"));
-    try t.expectEqual(@as(?u32, null), mountOn(text, "/home/me/box/in"));
-    try t.expect(hasMount(text, 95) and !hasMount(text, 9));
+    const newest = mountOn(text, "/home/me/box").?;
+    try t.expectEqual(@as(u32, 73), newest.minor);
+    try t.expect(mountOn(text, "/home/me/bo") == null);
+    try t.expect(mountOn(text, "/home/me/box/in") == null);
+    try t.expect(hasMount(text, newest) and !hasMount(text, .{ .major = 0, .minor = 7 }));
+    // Unmounted there, but still in the file tree at another place.
+    try t.expect(hasMount("99 30 0:73 / /srv/box rw - fuse.sketerm sketerm rw\n", newest));
+}
+
+test "an unmounted file system is served for as long as a program works in it" {
+    if (comptime !is_linux) return error.SkipZigTest;
+    var b: Bench = try .init(.{ .linger_ms = 1_000 });
+    defer b.deinit();
+    b.ask(1, c.FUSE_OPEN, 5);
+    const now = nowMs();
+    // A program between two requests.
+    try t.expect(b.desk.lingers(now).? > 0);
+    // One that waits for its answer, and one that has a file open.
+    try t.expect(b.desk.lingers(now + 60_000) != null);
+    const open = b.desk.take().?;
+    try t.expect(b.desk.claimHandle(open));
+    b.desk.finish(open);
+    try t.expect(b.desk.lingers(now + 60_000) != null);
+    // Whoever looks at every mount does not keep this one.
+    b.ask(2, c.FUSE_RELEASE, 5);
+    const before = b.desk.asked_ms;
+    b.ask(3, c.FUSE_STATFS, 1);
+    try t.expectEqual(before, b.desk.asked_ms);
+    b.desk.refuse(3, c.EIO);
+    try t.expectEqual(@as(?c_int, null), b.desk.lingers(now + 60_000));
 }
 
 /// A desk whose replies land in a pipe instead of the kernel.

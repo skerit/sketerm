@@ -1641,7 +1641,7 @@ fn serveOpendir(m: *Mount, req: *Request) Lost!void {
         dropDir(m, dh);
         return m.deny(req, c.ENOMEM);
     };
-    if (!m.desk.claim(req)) {
+    if (!m.desk.claimHandle(req)) {
         _ = m.dirs.remove(fh);
         return dropDir(m, dh);
     }
@@ -1715,7 +1715,7 @@ fn serveOpen(m: *Mount, req: *Request, a: std.mem.Allocator) Lost!void {
         m.note(id, e);
     }
     const fh = m.openFile(id) catch return m.deny(req, c.ENOMEM);
-    if (!m.desk.claim(req)) return m.closeFile(fh);
+    if (!m.desk.claimHandle(req)) return m.closeFile(fh);
     replyStruct(m.fuse_fd, req.head().unique, openOut(fh, in.flags));
 }
 
@@ -1916,7 +1916,7 @@ fn serveCreate(m: *Mount, req: *Request, a: std.mem.Allocator) Lost!void {
     m.note(id, e);
     const fh = m.openFile(id) catch return m.deny(req, c.ENOMEM);
     m.files.getPtr(fh).?.made = true;
-    if (!m.desk.claim(req)) {
+    if (!m.desk.claimHandle(req)) {
         m.closeFile(fh);
         return m.forget(id, 0);
     }
