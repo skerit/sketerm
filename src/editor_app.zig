@@ -137,6 +137,7 @@ pub fn collect(allocator: std.mem.Allocator, args: []const []const u8, cwd: ?[]c
             }
             // Unrecognised flags belong to the caller's own loop
             // (`sketerm edit --config x` still reaches --config).
+            if (invocation.takesValue(arg)) index += 1;
             if (arg.len > 0 and arg[0] == '-') continue;
         }
 
@@ -214,6 +215,15 @@ test "editor mode flags, line option and help" {
     var win = try collect(a, &.{ "sketerm", "edit", "--window" }, null);
     defer win.deinit();
     try std.testing.expectEqual(Mode.window, win.mode);
+}
+
+test "editor leaves an option its value" {
+    const a = std.testing.allocator;
+    var req = try collect(a, &.{ "sketerm", "edit", "--config", "x.conf", "doc.txt", "--layout", "y.json", "--no-save", "b.txt" }, "/work");
+    defer req.deinit();
+    try std.testing.expectEqual(@as(usize, 2), req.specs.len);
+    try std.testing.expectEqualStrings("local:/work/doc.txt", req.specs[0]);
+    try std.testing.expectEqualStrings("local:/work/b.txt", req.specs[1]);
 }
 
 test "editor treats flag-shaped names after the option terminator as files" {

@@ -13,6 +13,7 @@ const std = @import("std");
 const rawname = @import("../util/rawname.zig");
 const c = @import("../c.zig").c;
 const env = @import("../util/env.zig");
+const invocation = @import("../util/invocation.zig");
 const paths = @import("paths.zig");
 const percent = @import("../util/percent.zig");
 
@@ -153,8 +154,7 @@ fn locationIn(args: []const []const u8, i: usize) ?struct { flag: []const u8, ar
     if (std.mem.startsWith(u8, a, SELECT))
         return if (a.len > SELECT.len) .{ .flag = SELECT, .arg = a[SELECT.len..] } else null;
     if (a.len == 0 or a[0] == '-') return null;
-    // The value of a flag for the caller's own loop.
-    for ([_][]const u8{ "--config", "--layout" }) |flag| if (std.mem.eql(u8, args[i - 1], flag)) return null;
+    if (invocation.takesValue(args[i - 1])) return null;
     return .{ .flag = "", .arg = a };
 }
 

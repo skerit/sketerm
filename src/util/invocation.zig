@@ -29,6 +29,12 @@ pub fn start(args: []const []const u8, binary: []const u8, subcommands: []const 
     return null;
 }
 
+/// Whether the argument after `option` is its value. These are the options that
+/// `main.zig` reads itself, in front of a subcommand and behind it.
+pub fn takesValue(option: []const u8) bool {
+    return std.mem.eql(u8, option, "--config") or std.mem.eql(u8, option, "--layout");
+}
+
 // ─── tests ──────────────────────────────────────────────────────
 
 const t = std.testing;

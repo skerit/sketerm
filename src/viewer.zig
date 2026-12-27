@@ -202,7 +202,7 @@ pub fn collect(allocator: std.mem.Allocator, args: []const []const u8, cwd: ?[]c
         out.deinit(allocator);
     }
     var positional = false;
-    for (args[start..]) |arg| {
+    for (args[start..], start..) |arg, index| {
         if (!positional and std.mem.eql(u8, arg, "--")) {
             positional = true;
             continue;
@@ -211,7 +211,7 @@ pub fn collect(allocator: std.mem.Allocator, args: []const []const u8, cwd: ?[]c
             initial_index = std.fmt.parseInt(usize, arg["--initial=".len..], 10) catch 0;
             continue;
         }
-        if (!positional and arg.len > 0 and arg[0] == '-') continue;
+        if (!positional and ((arg.len > 0 and arg[0] == '-') or invocation.takesValue(args[index - 1]))) continue;
 
         const owned = try entry.resolveArgAlloc(allocator, arg, cwd);
         try out.append(allocator, owned);
@@ -304,6 +304,15 @@ test "viewer batch canonicalizes local URI relative and remote resources" {
     try std.testing.expectEqualStrings("local:/tmp/a b.png", batch.specs[0]);
     try std.testing.expectEqualStrings("local:/work/relative.jpg", batch.specs[1]);
     try std.testing.expectEqualStrings("user@box:/photos/c.webp", batch.specs[2]);
+}
+
+test "viewer leaves an option its value" {
+    const a = std.testing.allocator;
+    var batch = try collect(a, &.{ "sketerm", "view", "--config", "x.conf", "a.png", "--layout", "y.json", "b.png" }, "/work");
+    defer batch.deinit();
+    try std.testing.expectEqual(@as(usize, 2), batch.specs.len);
+    try std.testing.expectEqualStrings("local:/work/a.png", batch.specs[0]);
+    try std.testing.expectEqualStrings("local:/work/b.png", batch.specs[1]);
 }
 
 test "viewer batch preserves a long remote resource" {

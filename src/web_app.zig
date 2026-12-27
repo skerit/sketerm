@@ -110,6 +110,7 @@ pub fn collect(allocator: std.mem.Allocator, args: []const []const u8) !?Request
             }
             continue;
         }
+        if (invocation.takesValue(a)) i += 1;
         if (a.len == 0 or a[0] == '-') continue;
         const owned = try allocator.dupe(u8, a);
         errdefer allocator.free(owned);
@@ -145,6 +146,13 @@ test "collect keeps positional urls in order and skips flags" {
     try std.testing.expectEqualStrings("b.example", req.urls[1]);
 
     try std.testing.expect((try collect(alloc, &.{ "sketerm", "--version" })) == null);
+}
+
+test "collect leaves an option its value" {
+    var req = (try collect(std.testing.allocator, &.{ "sketerm-web", "--config", "x.conf", "a.example", "--layout", "y.json" })).?;
+    defer req.deinit();
+    try std.testing.expectEqual(@as(usize, 1), req.urls.len);
+    try std.testing.expectEqualStrings("a.example", req.urls[0]);
 }
 
 test "collect takes --route in the one route grammar and refuses the rest" {
