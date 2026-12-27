@@ -281,7 +281,7 @@ fn appendAurora(snapshot: ?*c.GtkSnapshot, texture: *c.GdkTexture, w: f32, y: f3
 
 /// Where an effect paints: all that is inside of the border, in the coordinates of the widget's content.
 /// The size of a widget leaves out its CSS padding, so x and y are negative as soon as a theme has any.
-fn paintArea(widget: *c.GtkWidget) ?c.graphene_rect_t {
+pub fn paintArea(widget: *c.GtkWidget) ?c.graphene_rect_t {
     var area: c.graphene_rect_t = undefined;
     if (c.gtk_widget_compute_bounds(widget, widget, &area) == 0) return null;
     var border: c.GtkBorder = undefined;

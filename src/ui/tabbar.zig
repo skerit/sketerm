@@ -17,6 +17,7 @@ const Config = @import("../config.zig").Config;
 const tab_effects = @import("tab_effects.zig");
 const cssutil = @import("cssutil.zig");
 const agentbadge = @import("agentbadge.zig");
+const stillnode = @import("stillnode.zig");
 
 const TAB_W: c_int = 170;
 
@@ -274,12 +275,16 @@ fn centerGroup(width: c_int, end: c_int, content: c_int) Span {
     return .{ .x = @max(@min(@divTrunc(width - w, 2), width - end - w), 0), .width = w };
 }
 
-/// Tab `snapshot`: draw the active effects BEHIND, then the tab's children
-/// (icon, title, close) on top so the text/button stay legible.
+/// Tab `snapshot`: the slot for the active effects BEHIND, then the tab's
+/// children (icon, title, close) on top so the text/button stay legible.
+/// The effects themselves change with every frame and this must not:
+/// `snapshotTab` puts them in the slot of the tree that GTK keeps.
 fn tabSnapshot(widget: [*c]c.GtkWidget, snapshot: ?*c.GtkSnapshot) callconv(.c) void {
-    drawEffects(widget, snapshot);
     const tab = tabOf(widget) orelse return;
     const selected = c.adw_tab_view_get_selected_page(tab.bar.view) == @as(?*c.AdwTabPage, tab.page);
+    const area = if (selected) null else tab_effects.paintArea(widget);
+    tab.setSlot(if (area) |a| stillnode.slot(&a) else null);
+    if (tab.slot) |slot| c.gtk_snapshot_append_node(snapshot, slot);
     var child = c.gtk_widget_get_first_child(widget);
     while (child != null) : (child = c.gtk_widget_get_next_sibling(child)) {
         // Keep the text/icons subdued without enclosing the animated
@@ -321,6 +326,51 @@ fn tabboxClassInit(klass: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
     wc.snapshot = tabboxSnapshot;
 }
 
+/// Draw one tab, shifted by `dx` (px), with its effects in their slot.
+fn snapshotTab(box: [*c]c.GtkWidget, tab: *TabBar.Tab, snapshot: ?*c.GtkSnapshot, dx: f64, place: ?stillnode.Place) void {
+    const effects = effectsNode(tab) orelse {
+        // At rest it is painted as GTK drew it, so no picture can outlive
+        // the scale or the place it was made for.
+        tab.still.clear();
+        return snapshotChildShifted(box, tab.child, snapshot, dx);
+    };
+    defer c.gsk_render_node_unref(effects);
+    const own = childNode(box, tab.child) orelse return;
+    defer c.gsk_render_node_unref(own);
+    // A tab that slides is on other pixels in each frame.
+    const still = if (place != null and @abs(dx) <= 0.01) tab.still.of(own, place.?) else own;
+
+    c.gtk_snapshot_save(snapshot);
+    defer c.gtk_snapshot_restore(snapshot);
+    c.gtk_snapshot_translate(snapshot, &.{ .x = @floatCast(dx), .y = 0 });
+    if (tab.slot) |slot| if (stillnode.replace(still, slot, effects)) |filled| {
+        defer c.gsk_render_node_unref(filled);
+        return c.gtk_snapshot_append_node(snapshot, filled);
+    };
+    // The theme wraps its tabs in something that `replace` cannot see
+    // through (a CSS filter): over the text is better than nowhere.
+    c.gtk_snapshot_append_node(snapshot, still);
+    const zero: c.graphene_point_t = .{ .x = 0, .y = 0 };
+    var at: c.graphene_point_t = undefined;
+    if (c.gtk_widget_compute_point(tab.tab_box, box, &zero, &at) == 0) return;
+    c.gtk_snapshot_translate(snapshot, &at);
+    c.gtk_snapshot_append_node(snapshot, effects);
+}
+
+/// This frame of the tab's effects, owned by the caller; null at rest.
+fn effectsNode(tab: *TabBar.Tab) ?*c.GskRenderNode {
+    const snapshot = c.gtk_snapshot_new() orelse return null;
+    drawEffects(tab.tab_box, snapshot);
+    return c.gtk_snapshot_free_to_node(snapshot);
+}
+
+/// What GTK paints for `child`, owned by the caller.
+fn childNode(box: [*c]c.GtkWidget, child: *c.GtkWidget) ?*c.GskRenderNode {
+    const snapshot = c.gtk_snapshot_new() orelse return null;
+    c.gtk_widget_snapshot_child(box, child, snapshot);
+    return c.gtk_snapshot_free_to_node(snapshot);
+}
+
 /// Draw one tabbox child, optionally shifted by `dx` (px).
 fn snapshotChildShifted(box: [*c]c.GtkWidget, child: [*c]c.GtkWidget, snapshot: ?*c.GtkSnapshot, dx: f64) void {
     if (@abs(dx) > 0.01) {
@@ -341,14 +391,17 @@ fn tabboxSnapshot(widget: [*c]c.GtkWidget, snapshot: ?*c.GtkSnapshot) callconv(.
     // separator travels with the tab). Pass 1 draws everything at rest /
     // slid; the dragged tab and its separator are deferred to pass 2 so
     // they float above their neighbours.
-    var deferred: [2]struct { ch: [*c]c.GtkWidget, dx: f64 } = undefined;
+    var deferred: [2]struct { ch: [*c]c.GtkWidget, tab: ?*TabBar.Tab, dx: f64 } = undefined;
     var ndef: usize = 0;
+    const place = stillnode.Place.of(widget);
     var child = c.gtk_widget_get_first_child(widget);
     while (child != null) : (child = c.gtk_widget_get_next_sibling(child)) {
         var dx: f64 = 0;
         var is_drag = false;
+        var tab: ?*TabBar.Tab = null;
         if (c.g_object_get_data(@ptrCast(@alignCast(child)), "sketerm-tab")) |d| {
             const t: *TabBar.Tab = @ptrCast(@alignCast(d));
+            tab = t;
             dx = t.drag_dx + t.slide;
             is_drag = t.dragging;
         } else if (c.g_object_get_data(@ptrCast(@alignCast(child)), "sketerm-sep-tab")) |d| {
@@ -357,13 +410,13 @@ fn tabboxSnapshot(widget: [*c]c.GtkWidget, snapshot: ?*c.GtkSnapshot) callconv(.
             is_drag = t.dragging;
         }
         if (is_drag and ndef < deferred.len) {
-            deferred[ndef] = .{ .ch = child, .dx = dx };
+            deferred[ndef] = .{ .ch = child, .tab = tab, .dx = dx };
             ndef += 1;
             continue;
         }
-        snapshotChildShifted(widget, child, snapshot, dx);
+        if (tab) |t| snapshotTab(widget, t, snapshot, dx, place) else snapshotChildShifted(widget, child, snapshot, dx);
     }
-    for (deferred[0..ndef]) |d| snapshotChildShifted(widget, d.ch, snapshot, d.dx);
+    for (deferred[0..ndef]) |d| if (d.tab) |t| snapshotTab(widget, t, snapshot, d.dx, place) else snapshotChildShifted(widget, d.ch, snapshot, d.dx);
 }
 fn tabboxchildClassInit(klass: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
     c.gtk_widget_class_set_css_name(@ptrCast(@alignCast(klass)), "tabboxchild");
@@ -479,6 +532,21 @@ pub const TabBar = struct {
         dragging: bool = false,
         /// Effects visible at the last tick, so expiry repaints once too.
         effect_mask: u64 = 0,
+        /// The node in the tab's own tree that the effects take the place
+        /// of (owned); null on the selected tab.
+        slot: ?*c.GskRenderNode = null,
+        /// The tab's own tree as painted below and above moving effects.
+        still: stillnode.Still = .{},
+
+        fn setSlot(self: *Tab, slot: ?*c.GskRenderNode) void {
+            if (self.slot) |old| c.gsk_render_node_unref(old);
+            self.slot = slot;
+        }
+
+        fn deinit(self: *Tab) void {
+            self.setSlot(null);
+            self.still.clear();
+        }
     };
 
     /// Live in-bar reorder state, mirroring AdwTabBox: one pressed tab
@@ -713,6 +781,7 @@ pub const TabBar = struct {
             }
             if (t.sep_before) |s| c.gtk_box_remove(@ptrCast(self.box), s);
             c.gtk_box_remove(@ptrCast(self.box), t.child);
+            t.deinit();
             self.allocator.destroy(t);
         }
         self.tabs.clearRetainingCapacity();
@@ -1135,6 +1204,7 @@ fn onTick(user: ?*anyopaque) callconv(.c) c.gboolean {
     if (!self.verify_teardown and c.gtk_widget_get_mapped(self.root) == 0) return 0;
     var any_active = false;
     var slides_changed = false;
+    var effects_changed = false;
     const dragging = if (self.reorder) |r| r.active else false;
     const selected = c.adw_tab_view_get_selected_page(self.view);
     for (self.tabs.items) |t| {
@@ -1154,11 +1224,11 @@ fn onTick(user: ?*anyopaque) callconv(.c) c.gboolean {
             }
         }
         any_active = any_active or animating;
-        if (mask != t.effect_mask or animating)
-            c.gtk_widget_queue_draw(t.tab_box);
+        effects_changed = effects_changed or mask != t.effect_mask or animating;
         t.effect_mask = mask;
     }
-    if (dragging or slides_changed) c.gtk_widget_queue_draw(self.box);
+    // Never the tabs themselves: `snapshotTab` changes what is in their slot.
+    if (dragging or slides_changed or effects_changed) c.gtk_widget_queue_draw(self.box);
     if (any_active or dragging or self.verify_teardown) self.ensureTick();
     // One-shot: ensureTick also handles map/unmap and teardown.
     return 0;
@@ -1577,8 +1647,10 @@ test "tab indicators keep moving, expire, and pause only when hidden" {
 
         /// Bits: animated texture / text. Reject the two render-tree
         /// shapes that made every tab allocate offscreen GPU targets.
-        fn directFlags(node: *c.GskRenderNode, renderer: *const tab_effects.Renderer) error{ GroupOpacityOffscreen, TextureScaleOffscreen }!u2 {
+        /// A cairo node is as bad: GSK rasterizes it again in each frame.
+        fn directFlags(node: *c.GskRenderNode, renderer: *const tab_effects.Renderer) error{ GroupOpacityOffscreen, TextureScaleOffscreen, DrawnInSoftware }!u2 {
             return switch (c.gsk_render_node_get_node_type(node)) {
+                c.GSK_CAIRO_NODE => error.DrawnInSoftware,
                 c.GSK_TEXTURE_NODE => @intFromBool(isAnimated(c.gsk_texture_node_get_texture(node), renderer)),
                 c.GSK_TEXTURE_SCALE_NODE => blk: {
                     // GTK may use scaled textures for static icons. It
@@ -1612,52 +1684,79 @@ test "tab indicators keep moving, expire, and pause only when hidden" {
             return texture != null and (texture == renderer.wash or texture == renderer.border);
         }
 
-        fn expectDirect(widget: *c.GtkWidget, renderer: *const tab_effects.Renderer) !void {
-            const paintable = c.gtk_widget_paintable_new(widget).?;
-            defer c.g_object_unref(paintable);
+        /// The tab as the strip paints it, its effects included.
+        fn painted(tab: *TabBar.Tab) !*c.GskRenderNode {
             const snapshot = c.gtk_snapshot_new();
-            c.gdk_paintable_snapshot(@ptrCast(paintable), @ptrCast(snapshot), @floatFromInt(c.gtk_widget_get_width(widget)), @floatFromInt(c.gtk_widget_get_height(widget)));
-            const node = c.gtk_snapshot_free_to_node(snapshot) orelse return error.TestUnexpectedResult;
+            snapshotTab(tab.bar.box, tab, snapshot, 0, stillnode.Place.of(tab.bar.box));
+            return c.gtk_snapshot_free_to_node(snapshot) orelse error.TestUnexpectedResult;
+        }
+
+        fn expectDirect(tab: *TabBar.Tab) !void {
+            const node = try painted(tab);
             defer c.gsk_render_node_unref(node);
-            try std.testing.expectEqual(@as(u2, 3), try directFlags(node, renderer));
+            try std.testing.expectEqual(@as(u2, 3), try directFlags(node, &tab.bar.effect_renderer));
+        }
+
+        fn png(tab: *TabBar.Tab) !*c.GBytes {
+            const node = try painted(tab);
+            defer c.gsk_render_node_unref(node);
+            const texture = c.gsk_renderer_render_texture(c.gtk_native_get_renderer(c.gtk_widget_get_native(tab.tab_box)), node, null).?;
+            defer c.g_object_unref(texture);
+            return c.gdk_texture_save_to_png_bytes(texture).?;
         }
     };
+    // A theme with a picture for the border of a tab, which GTK draws with cairo.
+    const css = c.gtk_css_provider_new();
+    defer c.g_object_unref(css);
+    c.gtk_css_provider_load_from_string(css, "tabbar tab { border: 3px solid transparent; border-image: linear-gradient(red, blue) 3; }");
+    c.gtk_style_context_add_provider_for_display(c.gtk_widget_get_display(window), @ptrCast(css), c.GTK_STYLE_PROVIDER_PRIORITY_USER);
     Probe.stream(bar, active, 500);
     const clock = c.gtk_widget_get_frame_clock(window).?;
     var before = c.gdk_frame_clock_get_frame_counter(clock);
     Probe.stream(bar, active, 400);
     std.debug.print("tab animation: initial frames={d}\n", .{c.gdk_frame_clock_get_frame_counter(clock) - before});
     try t.expect(c.gdk_frame_clock_get_frame_counter(clock) - before >= 5);
-    try Probe.expectDirect(bar.tabs.items[1].tab_box, &bar.effect_renderer);
+    const glowing = bar.tabs.items[1];
+    try Probe.expectDirect(glowing);
     // Negative control: the old whole-tab 55% opacity must be rejected
     // by the same check, even though its pixels still look correct.
-    c.gtk_widget_set_opacity(bar.tabs.items[1].tab_box, UNSELECTED_OPACITY);
+    c.gtk_widget_set_opacity(glowing.tab_box, UNSELECTED_OPACITY);
     Probe.stream(bar, active, 100);
-    try t.expectError(error.GroupOpacityOffscreen, Probe.expectDirect(bar.tabs.items[1].tab_box, &bar.effect_renderer));
-    c.gtk_widget_set_opacity(bar.tabs.items[1].tab_box, 1);
+    try t.expectError(error.GroupOpacityOffscreen, Probe.expectDirect(glowing));
+    c.gtk_widget_set_opacity(glowing.tab_box, 1);
     Probe.stream(bar, active, 100);
 
     // Do not equate an unfocused WINDOW with an inactive TAB: this must
     // keep flowing while the user works in a different application.
-    const widgetshot = @import("widgetshot.zig");
-    const image_before = try widgetshot.widgetPng(bar.tabs.items[1].tab_box);
+    const image_before = try Probe.png(glowing);
     defer c.g_bytes_unref(image_before);
-    const idle_before = try widgetshot.widgetPng(bar.tabs.items[0].tab_box);
+    const idle_before = try Probe.png(bar.tabs.items[0]);
     defer c.g_bytes_unref(idle_before);
+    // GTK takes a tab again when something in it changes, and a glow is not in it.
+    const own = c.gsk_render_node_ref(glowing.slot);
+    defer c.gsk_render_node_unref(own);
+    const pictured = c.gsk_render_node_ref(glowing.still.pictured);
+    defer c.gsk_render_node_unref(pictured);
     before = c.gdk_frame_clock_get_frame_counter(clock);
     Probe.stream(bar, active, 1200);
-    const image_after = try widgetshot.widgetPng(bar.tabs.items[1].tab_box);
+    try t.expectEqual(own, glowing.slot);
+    try t.expectEqual(pictured, glowing.still.pictured);
+    const image_after = try Probe.png(glowing);
     defer c.g_bytes_unref(image_after);
-    const idle_after = try widgetshot.widgetPng(bar.tabs.items[0].tab_box);
+    const idle_after = try Probe.png(bar.tabs.items[0]);
     defer c.g_bytes_unref(idle_after);
     std.debug.print("tab animation: sustained frames={d}, moving={any}, idle-stable={any}\n", .{ c.gdk_frame_clock_get_frame_counter(clock) - before, c.g_bytes_equal(image_before, image_after) == 0, c.g_bytes_equal(idle_before, idle_after) != 0 });
     try t.expect(c.gdk_frame_clock_get_frame_counter(clock) - before >= 25);
     try t.expect(c.g_bytes_equal(image_before, image_after) == 0);
     try t.expect(c.g_bytes_equal(idle_before, idle_after) != 0);
     try t.expect(bar.tabs.items[1].effect_mask != 0);
-    Probe.stream(bar, null, 3600); // stopped output fades away, then sleeps
+    // Stopped output fades away, then sleeps: later when the pictures above
+    // took long, which looks like a slow program (SUSTAIN_FACTOR).
+    for (0..40) |_| if (bar.tick_id != 0) Probe.stream(bar, null, 300);
     std.debug.print("tab animation: expired mask={d}, timer={d}\n", .{ bar.tabs.items[1].effect_mask, bar.tick_id });
     try t.expectEqual(@as(u64, 0), bar.tabs.items[1].effect_mask);
+    // Without a glow the tab is as GTK draws it, and no picture is kept.
+    try t.expectEqual(@as(?*c.GskRenderNode, null), glowing.still.source);
     try t.expectEqual(@as(c.guint, 0), bar.tick_id);
     before = c.gdk_frame_clock_get_frame_counter(clock);
     Probe.stream(bar, null, 200);
