@@ -127,6 +127,7 @@ const tr = @import("../editor/transaction.zig");
 const ediff = @import("../editor/diff.zig");
 const theme_mod = @import("../editor/theme.zig");
 const tabhost_mod = @import("tabhost.zig");
+const sever_mod = @import("sever.zig");
 const editortabs = @import("editortabs.zig");
 const tabstrip = @import("tabstrip.zig");
 const TabHost = tabhost_mod.TabHost;
@@ -1945,12 +1946,13 @@ pub const EditorView = struct {
         // into this face and cancel its coalescing timer, while the
         // GL area is still a live widget. Idempotent, and the area's
         // own ::destroy severs again on the paths that skip this one.
-        if (!self.widgets_dead and !widgets_dead) a11y.sever(@ptrCast(self.area));
+        const gone = self.widgets_dead or widgets_dead;
+        if (!gone) a11y.sever(@ptrCast(self.area));
         // Then the canvas's own signals, while the area is still a live
         // widget: they carry a raw *EditorView and this storage is
         // freed before GTK disposes the tree.
-        self.sever(self.widgets_dead or widgets_dead);
-        self.widgets_dead = self.widgets_dead or widgets_dead;
+        self.sever(gone);
+        self.widgets_dead = gone;
         // No-ops itself (through ownerWindow) once widgets_dead is set,
         // which is why the pane's verdict has to be folded in first and
         // our own unconditional `= true` comes after.
@@ -1966,6 +1968,12 @@ pub const EditorView = struct {
         // gtk_widget_set_parent and MUST be unparented before it
         // finalizes (menu.zig documents the same rule).
         if (self.lsp) |m| m.unparentPopups();
+        // The window can have its focus on the canvas until the next pane
+        // takes it, which this view does not live to hear.
+        if (!gone) {
+            sever_mod.tree(self.root_box, &.{ self, &self.tabhost });
+            if (self.tabhost.strip) |*strip| sever_mod.tree(strip.root, &.{strip});
+        }
     }
 
     /// This half of a window goes and the window stays: nothing of its widgets calls here any more. The caller then
@@ -2102,6 +2110,8 @@ pub const EditorView = struct {
             null,
             @ptrCast(self),
         );
+        // And those of its controllers.
+        sever_mod.tree(area_widget, &.{self});
         // The later widget destruction can no longer deliver
         // unrealize, so release the context-owned objects now, while
         // the context is still valid.
@@ -2189,7 +2199,7 @@ pub const EditorView = struct {
         self.keys.deinit(self.allocator);
         self.pass.deinit();
         self.font.deinit(self.allocator);
-        self.allocator.destroy(self);
+        @import("../util/gpa.zig").destroy(self.allocator, self);
     }
 
     /// Same reasoning as Pane.detachIm: the IM context is not owned
