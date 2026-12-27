@@ -644,81 +644,52 @@ pub fn journalFsJob(self: *Daemon, job: *FsJob) void {
 
 pub fn saveFsJob(self: *Daemon, job: *FsJob) !void {
     if (self.fs_job_dir.len == 0 or job.ephemeral) return;
-    // The helper writes copy/delete phase boundaries directly so they
-    // survive a daemon crash. A progress event already queued in its
-    // pipe must not race afterwards and overwrite that stronger proof.
-    var quarantine_buf: [4096]u8 = undefined;
-    var quarantine_len: usize = 0;
-    var destination_stage_buf: [4096]u8 = undefined;
-    var destination_stage_len: usize = 0;
-    var fingerprint_buf: [64]u8 = undefined;
-    var fingerprint_len: usize = 0;
-    var source_kind_buf: [16]u8 = undefined;
-    var source_kind_len: usize = 0;
-    var source_dev: u64 = 0;
-    var source_ino: u64 = 0;
+    // The record that is there is the base: what only the helper knows stays as it wrote that, since it may be all that
+    // leads to a hidden source, or says what the user has to be told. The helper also writes the steps itself, so that
+    // they survive a crash of the daemon, and a progress event that was still in its pipe must not undo one.
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
     var path_buf: [4096]u8 = undefined;
+    var rec = fsjournal.Record{ .id = job.id, .op = "" };
     if (std.fmt.bufPrint(&path_buf, "{s}/{d}.json", .{ self.fs_job_dir, job.id })) |path| {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        if (fsjournal.load(arena.allocator(), path)) |parsed_value| {
-            var parsed = parsed_value;
-            defer parsed.deinit();
-            job.done = @max(job.done, parsed.value.done);
-            job.total = @max(job.total, parsed.value.total);
-            job.resumed_from = @max(job.resumed_from, parsed.value.resumed_from);
-            job.files_done = @max(job.files_done, parsed.value.files_done);
-            job.files_total = @max(job.files_total, parsed.value.files_total);
-            if (fsjournal.phaseRank(parsed.value.phase) > fsjournal.phaseRank(job.phase[0..job.phase_len]))
-                job.setPhase(parsed.value.phase);
-            quarantine_len = @min(parsed.value.source_quarantine.len, quarantine_buf.len);
-            @memcpy(quarantine_buf[0..quarantine_len], parsed.value.source_quarantine[0..quarantine_len]);
-            destination_stage_len = @min(parsed.value.destination_stage.len, destination_stage_buf.len);
-            @memcpy(destination_stage_buf[0..destination_stage_len], parsed.value.destination_stage[0..destination_stage_len]);
-            fingerprint_len = @min(parsed.value.source_fingerprint.len, fingerprint_buf.len);
-            @memcpy(fingerprint_buf[0..fingerprint_len], parsed.value.source_fingerprint[0..fingerprint_len]);
-            source_kind_len = @min(parsed.value.source_kind.len, source_kind_buf.len);
-            @memcpy(source_kind_buf[0..source_kind_len], parsed.value.source_kind[0..source_kind_len]);
-            source_dev = parsed.value.source_dev;
-            source_ino = parsed.value.source_ino;
-        } else |_| {}
+        if (fsjournal.load(arena.allocator(), path)) |parsed| rec = parsed.value else |_| {}
     } else |_| {}
-    try fsjournal.save(self.fs_job_dir, .{
-        .id = job.id,
-        .op = @tagName(job.op),
-        .state = @tagName(job.state),
-        .src = job.src,
-        .dst = job.dst,
-        .pattern = job.pattern,
-        .src_host = job.src_host,
-        .dst_host = job.dst_host,
-        .@"resume" = job.resumable,
-        .conflict = job.conflict,
-        .no_replace = job.no_replace,
-        .delete_src = job.delete_src,
-        .verify = job.verify,
-        .phase = job.phase[0..job.phase_len],
-        .source_quarantine = quarantine_buf[0..quarantine_len],
-        .destination_stage = destination_stage_buf[0..destination_stage_len],
-        .source_fingerprint = fingerprint_buf[0..fingerprint_len],
-        .source_kind = source_kind_buf[0..source_kind_len],
-        .source_dev = source_dev,
-        .source_ino = source_ino,
-        .recovery_attempts = job.recovery_attempts,
-        .pid = job.pid,
-        .done = job.done,
-        .total = job.total,
-        .resumed_from = job.resumed_from,
-        .files_done = job.files_done,
-        .files_total = job.files_total,
-        .message = job.message[0..job.message_len],
-        // Of a preview it is what the file says, which no record keeps.
-        .text = if (job.op == .copy or job.op == .cross_copy) job.done_text[0..job.done_text_len] else "",
-        .error_kind = job.err_kind[0..job.err_kind_len],
-        .client_token = job.client_token,
-        .transfer_token = job.transfer_token,
-        .acknowledged = job.acknowledged,
-    });
+    job.done = @max(job.done, rec.done);
+    job.total = @max(job.total, rec.total);
+    job.resumed_from = @max(job.resumed_from, rec.resumed_from);
+    job.files_done = @max(job.files_done, rec.files_done);
+    job.files_total = @max(job.files_total, rec.files_total);
+    if (fsjournal.phaseRank(rec.phase) > fsjournal.phaseRank(job.phase[0..job.phase_len])) job.setPhase(rec.phase);
+    rec.version = fsjournal.VERSION;
+    rec.id = job.id;
+    rec.op = @tagName(job.op);
+    rec.state = @tagName(job.state);
+    rec.src = job.src;
+    rec.dst = job.dst;
+    rec.pattern = job.pattern;
+    rec.src_host = job.src_host;
+    rec.dst_host = job.dst_host;
+    rec.@"resume" = job.resumable;
+    rec.conflict = job.conflict;
+    rec.no_replace = job.no_replace;
+    rec.delete_src = job.delete_src;
+    rec.verify = job.verify;
+    rec.phase = job.phase[0..job.phase_len];
+    rec.recovery_attempts = job.recovery_attempts;
+    rec.pid = job.pid;
+    rec.done = job.done;
+    rec.total = job.total;
+    rec.resumed_from = job.resumed_from;
+    rec.files_done = job.files_done;
+    rec.files_total = job.files_total;
+    rec.message = job.message[0..job.message_len];
+    // Of a preview it is what the file says, which no record keeps.
+    if (job.done_text_len > 0 and (job.op == .copy or job.op == .cross_copy)) rec.text = job.done_text[0..job.done_text_len];
+    rec.error_kind = job.err_kind[0..job.err_kind_len];
+    rec.client_token = job.client_token;
+    rec.transfer_token = job.transfer_token;
+    rec.acknowledged = job.acknowledged;
+    try fsjournal.save(self.fs_job_dir, rec);
     // The helper cannot run defers after SIGKILL. Defer the terminal
     // event until EOF and retry a busy detached helper through terminal_pending.
     if (job.op == .copy and job.state == .canceled and job.out_fd < 0) {
@@ -2218,6 +2189,29 @@ test "a cut that broke off too often names the hidden source, and one that stopp
         try t.expectEqual(FsJob.State.failed, job.state);
         try t.expect(std.mem.indexOf(u8, job.message[0..job.message_len], words) != null);
     }
+}
+
+test "a job that is started again keeps what its helper wrote down" {
+    const t = std.testing;
+    const td = @import("../util/pathz.zig").TempDir.make("job-carry") orelse return error.SkipZigTest;
+    defer td.remove();
+    var empty: [0]u8 = .{};
+    var d = Daemon{ .allocator = t.allocator, .listen_fd = -1, .sock_path = &empty, .fs_job_dir = @constCast(td.path()) };
+    defer {
+        for (d.fs_jobs.items) |job| job.deinit(false);
+        d.fs_jobs.deinit(t.allocator);
+    }
+    var rec = fsjournal.Record{ .id = 9, .op = "cross_copy", .src = "/s", .dst = "/d", .delete_src = true };
+    const job = restoredFsJob(&d, rec, .cross_copy, .running) orelse return error.OutOfMemory;
+    rec.phase = "source_deleted";
+    rec.text = "a was not moved: it was changed meanwhile";
+    rec.source_quarantine = "/.sketerm-move-9-ab";
+    try fsjournal.save(td.path(), rec);
+    try saveFsJob(&d, job);
+    var path_buf: [512]u8 = undefined;
+    const saved = try fsjournal.load(t.allocator, try std.fmt.bufPrint(&path_buf, "{s}/9.json", .{td.path()}));
+    defer saved.deinit();
+    try t.expectEqualDeep(rec, saved.value);
 }
 
 test "a restored job is adopted from its helper, never from a process that took the pid" {
