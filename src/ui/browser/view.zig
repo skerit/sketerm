@@ -984,7 +984,8 @@ pub const BrowserView = struct {
     pub fn showFolder(self: *BrowserView, spec: []const u8) !void {
         if (self.tabOn(spec)) |index| {
             tabsmod.showTabAt(self, index);
-            // What kept it from opening then may be over.
+            // What kept it from opening then may be over, and a folder that
+            // was deleted can be there again.
             const tab = self.tabs.items[index];
             if (tab.root.unopened or tab.root.load_error != null) self.refreshTab(tab);
             return;
@@ -993,14 +994,18 @@ pub const BrowserView = struct {
         if (self.newTab(place.host, place.path) == null) return error.OutOfMemory;
     }
 
-    /// The index of the tab that lists the folder `spec` names.
+    /// The index of the tab that lists the folder `spec` names. One whose
+    /// folder was deleted while it was open comes after one that has it.
     pub fn tabOn(self: *const BrowserView, spec: []const u8) ?usize {
         const place = files_entry.placeOf(spec) orelse return null;
+        var gone: ?usize = null;
         for (self.tabs.items, 0..) |tab, i| {
-            if (!tabsmod.snapshotable(tab) or tab.root.gone or tab.usage != null) continue;
-            if (hostEq(tab.hc.host, place.host) and std.mem.eql(u8, tab.root.path, place.path)) return i;
+            if (!tabsmod.snapshotable(tab) or tab.usage != null) continue;
+            if (!hostEq(tab.hc.host, place.host) or !std.mem.eql(u8, tab.root.path, place.path)) continue;
+            if (!tab.root.gone) return i;
+            if (gone == null) gone = i;
         }
-        return null;
+        return gone;
     }
 
     /// Allocate the view and load its persisted user state (places,

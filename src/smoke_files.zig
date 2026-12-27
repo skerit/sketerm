@@ -392,6 +392,25 @@ fn relativePaths() !void {
     _ = try rig.file("given/later/new.txt", "");
     try lists("a file made in it after that", 1);
     try oneFolder();
+
+    // One that is deleted while its tab is open, and made again.
+    const deleted = try rig.folder("given/deleted");
+    try call(top, &.{"deleted"});
+    try saysInstead("a new folder", "Empty folder");
+    if (c.rmdir(deleted) != 0) return rig.fail("cannot delete {s}", .{deleted});
+    try saysInstead("the same once it is deleted", "This folder could not be opened");
+    try press("alt+1");
+    try call(top, &.{"deleted"});
+    try shows(folder, "asked for while it is not there", deleted, 1, 2);
+    try saysInstead("asked for while it is not there", "This folder could not be opened");
+    try press("alt+1");
+    _ = try rig.folder("given/deleted");
+    try call(top, &.{"deleted"});
+    try shows(folder, "asked for once it is there again", deleted, 1, 2);
+    try saysInstead("asked for once it is there again", "Empty folder");
+    _ = try rig.file("given/deleted/new.txt", "");
+    try lists("a file made in it after that", 1);
+    try oneFolder();
 }
 
 /// Every folder given gets a tab, in that order, and the first one is on screen.
