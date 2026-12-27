@@ -1169,6 +1169,32 @@ test "a cut within a network mount that was killed just after its rename replace
     );
 }
 
+test "a cut from a FAT card that was taken out meanwhile can go on" {
+    try expect(broken_off ++
+        \\inject=fstatfs:poke_exit=@arg2=444d000000000000
+        \\strace -qq -o log -e inject=$inject true 2>/dev/null || { echo skip; exit; }
+        \\printf '#!/bin/sh\nexec strace -f -qq -o /dev/null -e trace=fstatfs -e inject=%s "%s" "$@"\n' "$inject" "$mux" > poked; chmod +x poked
+        \\job cross_copy poked twin # starts the daemon, which is not told
+        \\mkdir card to again; for m in $mux $PWD/poked; do mux=$m
+        \\rm -rf jobs to/*; mount -t tmpfs none card; many card/p; held SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy card/p to/p "$new"; mv to/p to/q; rm hold; wait; cat said | sed "s,$PWD/,,"; ls -A card; mv to/q to/p
+        \\mount -t tmpfs none again; mkdir again/0 again/1 again/2; cp -a card/p again; rmdir again/[0-2]; mount --bind again card; umount again
+        \\again cross_copy card/p to/p "$new"; ls -A card; ls to/p | wc -l; done
+        \\
+    ,
+        \\done
+        \\error: nothing was moved: to/p does not keep the copy; is it the source under another name?
+        \\p
+        \\error: p is not the folder this copy began with; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again
+        \\p
+        \\24
+        \\error: nothing was moved: to/p does not keep the copy; is it the source under another name?
+        \\p
+        \\done
+        \\24
+        \\
+    );
+}
+
 test "a cut whose connection is lost leaves nothing behind that it looked with" {
     try expect(other_box ++ mount_box ++
         \\command -v python3 >/dev/null || { echo skip; exit; }
