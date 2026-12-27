@@ -710,7 +710,7 @@ pub fn userDirPath(body: []const u8, dir: UserDir, home: []const u8, buf: []u8) 
 /// a daemon too old to report it derives the same answer.
 /// @return null when neither variable names a directory.
 pub fn trashRoot(data_home: ?[]const u8, home: ?[]const u8, buf: []u8) ?[]const u8 {
-    if (data_home) |d| if (d.len > 0) return std.fmt.bufPrint(buf, "{s}/Trash", .{d}) catch null;
+    if (data_home) |d| if (d.len > 0) return std.fmt.bufPrint(buf, "{s}/Trash", .{std.mem.trimEnd(u8, d, "/")}) catch null;
     const h = home orelse return null;
     if (h.len == 0) return null;
     return std.fmt.bufPrint(buf, "{s}/.local/share/Trash", .{h}) catch null;
@@ -744,17 +744,24 @@ pub fn absentAt(path: []const u8, buf: *[4096]u8) ?Absent {
         const above = std.fs.path.dirname(path[0..end]) orelse return null;
         if (c.realpath(pathz.pathZ(&z, above) catch return null, buf)) |rp| {
             const real = std.mem.trimEnd(u8, std.mem.span(@as([*:0]const u8, @ptrCast(rp))), "/").len;
-            const rest = path[std.mem.trimEnd(u8, above, "/").len..std.mem.trimEnd(u8, path, "/").len];
-            if (real + rest.len > buf.len) return null;
-            @memcpy(buf[real..][0..rest.len], rest);
-            return .{ .path = buf[0 .. real + rest.len], .above = @max(real, 1) };
+            var len = real;
+            var words = std.mem.tokenizeScalar(u8, path[above.len..], '/');
+            while (words.next()) |word| {
+                if (std.mem.eql(u8, word, ".")) continue;
+                if (len + 1 + word.len > buf.len) return null;
+                buf[len] = '/';
+                @memcpy(buf[len + 1 ..][0..word.len], word);
+                len += 1 + word.len;
+            }
+            return .{ .path = buf[0..len], .above = @max(real, 1) };
         }
         end = above.len;
     }
 }
 
 /// Whether `path`, its links resolved, is this user's trash, which is there
-/// from the first time that something is thrown away.
+/// from the first time that something is thrown away. Without the folder for
+/// data nobody knows what is in the trash: its disk may be away.
 pub fn isOwnTrash(path: []const u8) bool {
     var dir_buf: [4096]u8 = undefined;
     const dir = trashFilesDir(envOpt("XDG_DATA_HOME"), envOpt("HOME"), &dir_buf) orelse return false;
@@ -762,9 +769,23 @@ pub fn isOwnTrash(path: []const u8) bool {
     var buf: [4096]u8 = undefined;
     const real = if (c.realpath(pathz.pathZ(&z, dir) catch return false, &buf)) |rp|
         std.mem.span(@as([*:0]const u8, @ptrCast(rp)))
+    else if (dataFolderIsThere())
+        (absentAt(dir, &buf) orelse return false).path
     else
-        (absentAt(dir, &buf) orelse return false).path;
+        return false;
     return std.mem.eql(u8, path, real);
+}
+
+/// Whether the folder that holds the trash exists. A new account has no
+/// `~/.local/share` yet, and there the home folder is enough.
+fn dataFolderIsThere() bool {
+    const home = std.mem.trimEnd(u8, envOpt("HOME") orelse "", "/");
+    const named = std.mem.trimEnd(u8, envOpt("XDG_DATA_HOME") orelse "", "/");
+    const usual = "/.local/share";
+    const folder = if (named.len == 0 or (std.mem.endsWith(u8, named, usual) and std.mem.eql(u8, named[0 .. named.len - usual.len], home))) home else named;
+    var z: [4096]u8 = undefined;
+    var st: c.struct_stat = undefined;
+    return c.stat(pathz.pathZ(&z, if (folder.len == 0) "/" else folder) catch return false, &st) == 0;
 }
 
 test "a folder that is not there is known by the nearest one that is" {
@@ -795,6 +816,40 @@ test "a folder that is not there is known by the nearest one that is" {
     for ([_][]const u8{ "data", "dead", "dead/files" }) |rel| try t.expect(absentAt(try at(a, top, rel), &buf) == null);
     _ = c.close(c.open(try at(a, top, "file"), c.O_CREAT | c.O_WRONLY, @as(c_uint, 0o600)));
     try t.expect(absentAt(try at(a, top, "file/x"), &buf) == null);
+}
+
+test "a trash can only be missing from a folder that is there" {
+    const t = std.testing;
+    const env = @import("../util/env.zig");
+    const td = pathz.TempDir.make("datahome") orelse return error.SkipZigTest;
+    defer td.remove();
+    var saved: env.SavedSet(&.{ "XDG_DATA_HOME", "HOME" }) = .{};
+    try saved.take();
+    defer saved.restore();
+    var top_buf: [4096]u8 = undefined;
+    const top = std.mem.span(@as([*:0]const u8, @ptrCast(c.realpath(td.pathZ(), &top_buf) orelse return error.SkipZigTest)));
+    var buf: [3][256]u8 = undefined;
+    for ([_][]const u8{ "data", "me" }) |name|
+        try t.expectEqual(@as(c_int, 0), c.mkdir(try std.fmt.bufPrintSentinel(&buf[0], "{s}/{s}", .{ top, name }, 0), 0o700));
+    for ([_]struct { data: ?[]const u8 = null, home: []const u8 = "me", trash: []const u8, own: bool }{
+        .{ .data = "data", .trash = "data/Trash/files", .own = true },
+        .{ .data = "data//", .trash = "data/Trash/files", .own = true },
+        .{ .data = "me/..//data/./", .trash = "data/Trash/files", .own = true },
+        .{ .data = "data", .trash = "me/.local/share/Trash/files", .own = false },
+        // A disk that is not there.
+        .{ .data = "away", .trash = "away/Trash/files", .own = false },
+        // An account that has no folder for data yet, however that is said.
+        .{ .trash = "me/.local/share/Trash/files", .own = true },
+        .{ .data = "me/.local/share/", .trash = "me/.local/share/Trash/files", .own = true },
+        .{ .home = "nobody", .trash = "nobody/.local/share/Trash/files", .own = false },
+    }) |case| {
+        _ = env.unset("XDG_DATA_HOME");
+        if (case.data) |data| _ = c.setenv("XDG_DATA_HOME", try std.fmt.bufPrintSentinel(&buf[0], "{s}/{s}", .{ top, data }, 0), 1);
+        _ = c.setenv("HOME", try std.fmt.bufPrintSentinel(&buf[1], "{s}/{s}", .{ top, case.home }, 0), 1);
+        const trash = try std.fmt.bufPrint(&buf[2], "{s}/{s}", .{ top, case.trash });
+        errdefer std.debug.print("XDG_DATA_HOME={s} HOME={s}\n", .{ case.data orelse "", case.home });
+        try t.expectEqual(case.own, isOwnTrash(trash));
+    }
 }
 
 /// `getenv` as an optional slice, for the env-fed callers of the

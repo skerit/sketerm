@@ -759,6 +759,12 @@ pub fn millisTimespec(ms: ?i64) c.struct_timespec {
 fn fsViewForRefresh(self: *Daemon, cl: *Client, r: FsOpReq) ?*FsView {
     for (self.fs_views.items) |v| {
         if (v.client != cl or v.id != r.view) continue;
+        // Back from a disk that was away, the trash can be empty.
+        if (v.gone and fsserve.isOwnTrash(v.path)) {
+            v.boundary.clear(self.allocator);
+            v.gone = false;
+            v.waits = true;
+        }
         if (v.waits) _ = stopsWaiting(self, v);
         if (!v.gone) return v;
         return if (fsReviveView(self, v, r.path)) v else null;
@@ -806,6 +812,8 @@ fn stopsWaiting(self: *Daemon, v: *FsView) bool {
     var watched: usize = 0;
     var buf: [4096]u8 = undefined;
     while (fsserve.absentAt(v.path, &buf)) |absent| {
+        // The folder that it would be in went away as well.
+        if (!fsserve.isOwnTrash(absent.path)) break;
         // Twice the same: nothing came before the watch did.
         if (absent.above == watched) return false;
         watched = absent.above;

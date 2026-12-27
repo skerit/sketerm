@@ -4877,7 +4877,7 @@ fn fileSize(path: []const u8) u64 {
 fn trashStage(allocator: std.mem.Allocator, sock_path: []const u8) void {
     const VIEW = 31;
     var pb: [4][4096]u8 = undefined;
-    const data = std.mem.span(c.getenv("XDG_DATA_HOME"));
+    const data = std.mem.trimEnd(u8, std.mem.span(c.getenv("XDG_DATA_HOME")), "/");
     const trash = std.fmt.bufPrintSentinel(&pb[0], "{s}/Trash", .{data}, 0) catch unreachable;
     const files = std.fmt.bufPrintSentinel(&pb[1], "{s}/files", .{trash}, 0) catch unreachable;
     var dbuf: [64]u8 = undefined;
@@ -4907,6 +4907,27 @@ fn trashStage(allocator: std.mem.Allocator, sock_path: []const u8) void {
             return false;
         }
     }.told;
+
+    // Whether the view says that there is nothing to list any more.
+    const toldOfError = struct {
+        fn toldOfError(fs_: *fsdrive.Fs, log: *DeltaLog, from: usize, path: []const u8) bool {
+            var seen = from;
+            var rounds: usize = 0;
+            while (rounds < 100) : (rounds += 1) {
+                log.pump(fs_);
+                while (seen < log.recs.items.len) : (seen += 1) {
+                    const rec = log.recs.items[seen];
+                    if (rec.view != VIEW) continue;
+                    if (rec.gone) return true;
+                    if (!rec.resync) continue;
+                    var l = fs_.listView(VIEW, path) catch return true;
+                    l.deinit();
+                }
+                _ = fs_.waitDelta(100);
+            }
+            return false;
+        }
+    }.toldOfError;
 
     {
         var l = fs.openView(VIEW, files) catch failErr("trash: one that is not there was refused", fs.lastErr());
@@ -4957,6 +4978,29 @@ fn trashStage(allocator: std.mem.Allocator, sock_path: []const u8) void {
     if (c.symlink("/no-such-disk/Trash", trash) != 0) fail("trash: link");
     if (fs.openView(VIEW, files)) |_| fail("trash: a link that leads nowhere opened") else |_| {}
     _ = c.unlink(trash);
+
+    // The whole data folder goes, as with a disk that is unmounted: before the trash was used, and after.
+    for ([_]bool{ false, true }) |used| {
+        if (used) mkdirAt(trash);
+        if (used) mkdirAt(files);
+        var l = fs.openView(VIEW, files) catch failErr("trash: open before the disk went", fs.lastErr());
+        l.deinit();
+        from = dlog.recs.items.len;
+        pathz.removeTree(data);
+        if (!toldOfError(&fs, &dlog, from, files)) fail("trash: a data folder that went away reads as an empty trash");
+        if (fs.openView(VIEW + 1, files)) |_| fail("trash: opened without a data folder") else |_| {}
+        mkdirAt(data);
+        var back = fs.listView(VIEW, files) catch failErr("trash: refresh once the disk is back", fs.lastErr());
+        back.deinit();
+        from = dlog.recs.items.len;
+        mkdirAt(trash);
+        mkdirAt(files);
+        if (!told(&fs, &dlog, from, files, 0)) fail("trash: the view is dead once the disk is back");
+        touch(files, "fourth.txt", "4\n");
+        if (dlog.expect(&fs, VIEW, "upsert", "fourth.txt") == null) fail("trash: what came after the disk was back never appeared");
+        fs.closeView(VIEW) catch failErr("trash: close after the disk came back", fs.lastErr());
+        pathz.removeTree(trash);
+    }
     std.debug.print("smoke-fs: trash: empty before its first use, live from then on, and errors stay errors\n", .{});
 }
 
@@ -5332,7 +5376,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const state_dir = std.fmt.bufPrintSentinel(&state_buf, "/tmp/sketerm-smoke-fs-state-{d}", .{c.getpid()}, 0) catch unreachable;
     _ = c.setenv("XDG_STATE_HOME", state_dir.ptr, 1);
     // A Replace puts the old folder in the trash, which is not the user's.
-    _ = c.setenv("XDG_DATA_HOME", state_dir.ptr, 1);
+    // The slash at the end is one that people write.
+    var data_buf: [136:0]u8 = undefined;
+    const data_dir = std.fmt.bufPrintSentinel(&data_buf, "{s}/data/", .{state_dir}, 0) catch unreachable;
+    _ = c.setenv("XDG_DATA_HOME", data_dir.ptr, 1);
     registerTmpRoot(state_dir);
     var gpa_state: std.heap.DebugAllocator(.{ .safety = true }) = .{};
     defer if (gpa_state.deinit() == .leak) {
