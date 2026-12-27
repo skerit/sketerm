@@ -237,7 +237,10 @@ replaces the real mount table (the `FILES_BYPASS` e2e stage uses it).
 
 **Trash is per host**: the daemon names its trash in the `homedir` reply (`fsserve.trashFilesDir`,
 the one rule); `HostConn.trashSpec` opens it, and a daemon too old to say gets the same rule applied
-to the home it reported. **Templates are listed through the daemon** (`templates.Cache` on each
+to the home it reported. No program makes the trash's folder before something is thrown away, so the
+daemon answers a view of its own trash that is not there with an empty listing, watches the nearest
+folder above it and sends `resync` when it comes (`FsView.waits`); a trash that is there and cannot
+be read stays an error. **Templates are listed through the daemon** (`templates.Cache` on each
 `HostConn`, refreshed on every New-menu open); the GUI's own opendir survives only for a daemon that
 reports no templates dir. **Compare/Sync never deletes silently**: every mirror deletion is listed
 in one confirmation and goes to that host's trash.

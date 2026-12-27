@@ -95,6 +95,8 @@ pub const ListingState = enum {
     failed,
     /// A real, readable, empty directory.
     empty,
+    /// The trash with nothing in it, or that nothing was ever put in.
+    empty_trash,
     /// A search / panelize / register tab whose rows are its results.
     no_matches,
     /// Rows are present; the listing area speaks for itself.
@@ -120,6 +122,7 @@ pub fn listingHeadline(state: ListingState) []const u8 {
         .listing => "Listing...",
         .failed => "",
         .empty => "Empty folder",
+        .empty_trash => "The trash is empty",
         .no_matches => "No matches",
         .populated => "",
     };
@@ -151,6 +154,7 @@ pub fn listingStatus(state: ListingState) []const u8 {
         .listing => "listing...",
         .failed => "",
         .empty => "Empty folder - 0 items",
+        .empty_trash => "The trash is empty - 0 items",
         .no_matches => "No matches - 0 items",
         .populated => "",
     };
@@ -240,7 +244,7 @@ test "listingState separates a failure from an empty folder" {
     try t.expectEqual(ListingState.failed, listingState(true, true, false, 3));
 
     // No two states may share their wording, in either surface.
-    const states = [_]ListingState{ .listing, .failed, .empty, .no_matches, .populated };
+    const states = std.enums.values(ListingState);
     for (states, 0..) |a, i| {
         for (states[i + 1 ..]) |b| {
             const ha = listingHeadline(a);

@@ -4872,6 +4872,94 @@ fn fileSize(path: []const u8) u64 {
 /// answers from the index verified against the files (a deleted file
 /// drops out), and the `tag_find` job walks for the tag -- finding a
 /// tag the index never saw, since the xattr is the truth.
+/// The trash of somebody who never threw anything away has no folder yet. A
+/// view of it is empty, makes nothing, and says when the first thing comes.
+fn trashStage(allocator: std.mem.Allocator, sock_path: []const u8) void {
+    const VIEW = 31;
+    var pb: [4][4096]u8 = undefined;
+    const data = std.mem.span(c.getenv("XDG_DATA_HOME"));
+    const trash = std.fmt.bufPrintSentinel(&pb[0], "{s}/Trash", .{data}, 0) catch unreachable;
+    const files = std.fmt.bufPrintSentinel(&pb[1], "{s}/files", .{trash}, 0) catch unreachable;
+    var dbuf: [64]u8 = undefined;
+    const dir = mkTmpDir(&dbuf, "trash");
+    mkdirAt(data);
+    if (c.access(trash, c.F_OK) == 0) fail("trash: another stage made one already");
+    var fs = fsdrive.Fs.connect(allocator, sock_path) catch fail("trash fs connect");
+    defer fs.deinit();
+    var dlog = DeltaLog{ .allocator = allocator };
+    defer dlog.deinit();
+
+    // How many entries the view has once the daemon said that it changed.
+    const told = struct {
+        fn told(fs_: *fsdrive.Fs, log: *DeltaLog, from: usize, path: []const u8, want: usize) bool {
+            var seen = from;
+            var rounds: usize = 0;
+            while (rounds < 100) : (rounds += 1) {
+                log.pump(fs_);
+                while (seen < log.recs.items.len) : (seen += 1) {
+                    if (log.recs.items[seen].view != VIEW or !log.recs.items[seen].resync) continue;
+                    var l = fs_.listView(VIEW, path) catch failErr("trash: listing after a change", fs_.lastErr());
+                    defer l.deinit();
+                    if (l.entries.len == want) return true;
+                }
+                _ = fs_.waitDelta(100);
+            }
+            return false;
+        }
+    }.told;
+
+    {
+        var l = fs.openView(VIEW, files) catch failErr("trash: one that is not there was refused", fs.lastErr());
+        defer l.deinit();
+        if (l.entries.len != 0 or !std.mem.eql(u8, l.path, files)) fail("trash: one that is not there is not empty");
+        var again = fs.listView(VIEW, files) catch failErr("trash: refresh of one that is not there", fs.lastErr());
+        defer again.deinit();
+        if (again.entries.len != 0) fail("trash: refresh of one that is not there is not empty");
+    }
+    if (c.access(trash, c.F_OK) == 0) fail("trash: looking made a folder");
+    // Any other folder that is not there is still an error.
+    const nope = std.fmt.bufPrint(&pb[2], "{s}/nope/files", .{data}) catch unreachable;
+    if (fs.openView(VIEW + 1, nope)) |_| fail("trash: a missing folder opened") else |_| {}
+
+    // The first thing thrown away, and one more now that the folder is watched.
+    touch(dir, "old.txt", "old\n");
+    const old = std.fmt.bufPrint(&pb[3], "{s}/old.txt", .{dir}) catch unreachable;
+    var from = dlog.recs.items.len;
+    const job = fs.startTrash(old) catch failErr("trash: start", fs.lastErr());
+    var end = fs.waitJobTerminal(job, 10_000) catch fail("trash: the job did not end");
+    defer end.deinit();
+    if (!std.mem.eql(u8, end.ev, "done")) fail("trash: the job failed");
+    if (!told(&fs, &dlog, from, files, 1)) fail("trash: the first thing in it never appeared");
+    touch(files, "second.txt", "2\n");
+    if (dlog.expect(&fs, VIEW, "upsert", "second.txt") == null) fail("trash: the second thing in it never appeared");
+
+    // Emptied by a program that takes the folders along, and filled again.
+    from = dlog.recs.items.len;
+    pathz.removeTree(trash);
+    if (!told(&fs, &dlog, from, files, 0)) fail("trash: its folder went, and it is not empty");
+    from = dlog.recs.items.len;
+    mkdirAt(trash);
+    _ = c.usleep(200_000);
+    mkdirAt(files);
+    if (!told(&fs, &dlog, from, files, 0)) fail("trash: its folder came back unnoticed");
+    touch(files, "third.txt", "3\n");
+    if (dlog.expect(&fs, VIEW, "upsert", "third.txt") == null) fail("trash: what came after it was emptied never appeared");
+    fs.closeView(VIEW) catch failErr("trash: close", fs.lastErr());
+
+    // One that is there and cannot be read says so, and so does a link to a disk that is away.
+    if (c.geteuid() != 0) {
+        _ = c.chmod(trash, 0);
+        if (fs.openView(VIEW, files)) |_| fail("trash: one that may not be read opened") else |_| {}
+        if (std.mem.indexOf(u8, fs.lastErr(), "ACCES") == null) failErr("trash: the wrong reason", fs.lastErr());
+        _ = c.chmod(trash, 0o700);
+    }
+    pathz.removeTree(trash);
+    if (c.symlink("/no-such-disk/Trash", trash) != 0) fail("trash: link");
+    if (fs.openView(VIEW, files)) |_| fail("trash: a link that leads nowhere opened") else |_| {}
+    _ = c.unlink(trash);
+    std.debug.print("smoke-fs: trash: empty before its first use, live from then on, and errors stay errors\n", .{});
+}
+
 fn tagStage(allocator: std.mem.Allocator, sock_path: []const u8) void {
     var dbuf: [64]u8 = undefined;
     const dir = mkTmpDir(&dbuf, "tags");
@@ -5263,6 +5351,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const d = daemon_mod.Daemon.init(allocator, sock_path) catch fail("daemon init");
     const th = std.Thread.spawn(.{}, daemonMain, .{d}) catch fail("thread spawn");
     fsStage(allocator, sock_path, "broker");
+    trashStage(allocator, sock_path);
     jobStage(allocator, sock_path, "broker");
     policyStage(allocator, sock_path, "broker");
     mediaStage(allocator, sock_path, "broker");

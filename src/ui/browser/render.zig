@@ -428,12 +428,13 @@ fn failureReason(tab: *BTab) ?[]const u8 {
 /// applyViewChrome, whose per-mode visibility it deliberately
 /// overrides.
 pub fn applyListingState(tab: *BTab) format.ListingState {
-    const state = format.listingState(
+    const listed = format.listingState(
         tab.root.loaded,
         failureReason(tab) != null,
         tab.root.isFlat(),
         tab.root.entries.items.len,
     );
+    const state = if (listed == .empty and fbpaths.isTrashDir(tab.root.path)) .empty_trash else listed;
     const show = state != .populated;
     c.gtk_widget_set_visible(tab.empty_box, @intFromBool(show));
     if (show) {
@@ -462,6 +463,7 @@ pub fn applyListingState(tab: *BTab) format.ListingState {
             c.gtk_label_set_text(tab.empty_detail, copyZ(&detail_buf, switch (state) {
                 .no_matches => "Nothing matched this query.",
                 .empty => "This folder has no items. Ctrl+H shows hidden files, if there are any.",
+                .empty_trash => "What you move to the trash shows up here.",
                 else => "",
             }));
         }

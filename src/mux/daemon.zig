@@ -2836,6 +2836,9 @@ pub const FsView = struct {
     /// The watched directory vanished (IN_DELETE_SELF & co) — the
     /// client got `gone:true`; kept only until it closes the view.
     gone: bool = false,
+    /// The view is of the trash and nothing was ever thrown away, so there is
+    /// no folder yet: `wd` watches the nearest one above it.
+    waits: bool = false,
     /// Comma-separated extended-attribute names this view asked for;
     /// deltas must carry the same attributes as the initial listing.
     attrs: []u8 = &.{},

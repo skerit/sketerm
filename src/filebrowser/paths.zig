@@ -275,6 +275,13 @@ pub fn isTrashPath(path: []const u8) bool {
     return false;
 }
 
+/// True when `path` is itself such a "files" dir, what a Trash place opens.
+pub fn isTrashDir(path: []const u8) bool {
+    if (!std.mem.eql(u8, std.fs.path.basename(path), "files")) return false;
+    const root = std.fs.path.basename(std.fs.path.dirname(path) orelse return false);
+    return std.mem.eql(u8, root, "Trash") or std.mem.startsWith(u8, root, ".Trash-");
+}
+
 /// True when directory `dir` IS `path` or lies inside it.
 ///
 /// The "a folder cannot be dropped into itself" rule. Both are
@@ -567,6 +574,11 @@ test "isTrashPath recognizes home and topdir trash" {
     try t.expect(isTrashPath("/mnt/data/.Trash-1000/files/a"));
     try t.expect(!isTrashPath("/mnt/data/.Trash-1000/info/a.trashinfo"));
     try t.expect(!isTrashPath("/home/x/Documents/a"));
+    try t.expect(isTrashDir("/home/x/.local/share/Trash/files"));
+    try t.expect(isTrashDir("/mnt/data/.Trash-1000/files"));
+    try t.expect(!isTrashDir("/home/x/.local/share/Trash/files/old/files"));
+    try t.expect(!isTrashDir("/home/x/.local/share/Trash"));
+    try t.expect(!isTrashDir("/files"));
 }
 
 test "millerNextSegment walks one level down toward the root" {

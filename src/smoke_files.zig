@@ -18,7 +18,8 @@
 //! folder alone.
 //!
 //! `sketerm files` reads a path without a slash in front as one of the folder
-//! it was typed in, and opens every path it is given.
+//! it was typed in, and opens every path it is given. A trash that nothing was
+//! ever put in is empty, and looking does not make its folder.
 //!
 //! State is read back with the `browser-rows` verification command.
 //! Screenshots land in zig-out/smoke-files-*.png.
@@ -26,6 +27,7 @@
 const std = @import("std");
 const c = @import("c.zig").c;
 const bindir = @import("smoke/bindir.zig");
+const pathz = @import("util/pathz.zig");
 const rig = @import("smoke/guirig.zig");
 const FilesPane = @import("smoke/filespane.zig").FilesPane;
 
@@ -406,6 +408,58 @@ fn severalFolders() !void {
     try inFront(folder);
 }
 
+/// The trash of somebody who never threw anything away: there is no folder for it yet, and looking makes none.
+fn emptyTrash() !void {
+    const trash = rig.path("data/Trash", .{});
+    const files = rig.path("data/Trash/files", .{});
+    try press("ctrl+t");
+    try reaches(folder, "a tab for the trash", .{ .folders = 2, .folder = 1, .folder_row = true });
+    try address(try std.fmt.allocPrint(rig.arena, "local:{s}", .{files}));
+    try press("Return");
+    try saysInstead("a trash that is not there yet", "The trash is empty");
+    rig.settle();
+    rig.shot("trash-empty", .{});
+    try press("ctrl+r");
+    rig.settle();
+    try saysInstead("the same after Refresh", "The trash is empty");
+    if (c.access(trash, c.F_OK) == 0) return rig.fail("looking into the trash made its folder", .{});
+
+    // Another program throws the first thing away, a folder at a time.
+    for ([_][:0]const u8{ trash, files }) |at| {
+        if (c.mkdir(at, 0o700) != 0) return rig.fail("cannot make {s}", .{at});
+        rig.pump(300);
+    }
+    _ = try rig.file("data/Trash/files/theirs.txt", "");
+    try lists("the first thing in the trash", 1);
+    // And one that empties it takes the folders along.
+    pathz.removeTree(trash);
+    try saysInstead("the trash without its folders", "The trash is empty");
+
+    // Ours, from the tab beside it.
+    const old = try rig.file("given/one/old.txt", "");
+    try call(rig.path("given/one", .{}), &.{"."});
+    try lists("a folder with something to throw away", 1);
+    try press("ctrl+a");
+    try press("Delete");
+    var wait = rig.within(10_000);
+    while (wait.more()) {
+        if (c.access(old, c.F_OK) != 0) break;
+    } else return rig.fail("Delete did not throw the file away", .{});
+    try press("alt+2");
+    try shows(folder, "the trash again", files, 1, 3);
+    try lists("our first thing in the trash", 1);
+    rig.settle();
+    rig.shot("trash-first", .{});
+
+    if (c.chmod(trash, 0) != 0) return rig.fail("cannot close {s}", .{trash});
+    try press("ctrl+r");
+    try saysInstead("a trash that cannot be read", "This folder could not be opened");
+    _ = c.chmod(trash, 0o700);
+    try press("ctrl+r");
+    try lists("the trash that can be read again", 1);
+    try oneFolder();
+}
+
 /// Every ssh leads to a computer that greets at length, refuses the login and counts.
 fn refusingComputer() !void {
     const ssh = try rig.file("refusing-ssh", try std.fmt.allocPrint(rig.arena,
@@ -467,6 +521,8 @@ fn refusedLogin() !void {
 
 fn run() !void {
     for ([_][]const u8{ "files/alpha.txt", "files/beta.txt", "files/gamma.txt" }) |name| _ = try rig.file(name, "");
+    // The trash is in there, and the user's own is not this rig's.
+    _ = c.setenv("XDG_DATA_HOME", try rig.folder("data"), 1);
     try refusingComputer();
     try rig.open("1600x1000");
     var back: [4096:0]u8 = undefined;
@@ -479,6 +535,8 @@ fn run() !void {
     try relativePaths();
     rig.stage = "several folders";
     try severalFolders();
+    rig.stage = "an empty trash";
+    try emptyTrash();
 
     rig.stage = "folder tabs";
     try folderTabs();

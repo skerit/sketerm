@@ -723,6 +723,80 @@ pub fn trashFilesDir(data_home: ?[]const u8, home: ?[]const u8, buf: []u8) ?[]co
     return std.fmt.bufPrint(buf, "{s}/files", .{root}) catch null;
 }
 
+/// A folder that is not there.
+pub const Absent = struct {
+    /// Its path, with the links in the part that exists resolved.
+    path: []const u8,
+    /// Length of that part: the nearest folder above it.
+    above: usize,
+};
+
+/// Look up a `path` that nothing is at. @return null when something is there
+/// after all, or on the way there: a link that leads nowhere, a folder that
+/// may not be searched.
+pub fn absentAt(path: []const u8, buf: *[4096]u8) ?Absent {
+    var end = std.mem.trimEnd(u8, path, "/").len;
+    while (true) {
+        var z: [4096]u8 = undefined;
+        var st: c.struct_stat = undefined;
+        const rc = c.lstat(pathz.pathZ(&z, path[0..end]) catch return null, &st);
+        if (rc == 0 or std.posix.errno(rc) != .NOENT) return null;
+        const above = std.fs.path.dirname(path[0..end]) orelse return null;
+        if (c.realpath(pathz.pathZ(&z, above) catch return null, buf)) |rp| {
+            const real = std.mem.trimEnd(u8, std.mem.span(@as([*:0]const u8, @ptrCast(rp))), "/").len;
+            const rest = path[std.mem.trimEnd(u8, above, "/").len..std.mem.trimEnd(u8, path, "/").len];
+            if (real + rest.len > buf.len) return null;
+            @memcpy(buf[real..][0..rest.len], rest);
+            return .{ .path = buf[0 .. real + rest.len], .above = @max(real, 1) };
+        }
+        end = above.len;
+    }
+}
+
+/// Whether `path`, its links resolved, is this user's trash, which is there
+/// from the first time that something is thrown away.
+pub fn isOwnTrash(path: []const u8) bool {
+    var dir_buf: [4096]u8 = undefined;
+    const dir = trashFilesDir(envOpt("XDG_DATA_HOME"), envOpt("HOME"), &dir_buf) orelse return false;
+    var z: [4096]u8 = undefined;
+    var buf: [4096]u8 = undefined;
+    const real = if (c.realpath(pathz.pathZ(&z, dir) catch return false, &buf)) |rp|
+        std.mem.span(@as([*:0]const u8, @ptrCast(rp)))
+    else
+        (absentAt(dir, &buf) orelse return false).path;
+    return std.mem.eql(u8, path, real);
+}
+
+test "a folder that is not there is known by the nearest one that is" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("absent") orelse return error.SkipZigTest;
+    defer td.remove();
+    var real_buf: [4096]u8 = undefined;
+    const top = std.mem.span(@as([*:0]const u8, @ptrCast(c.realpath(td.pathZ(), &real_buf) orelse return error.SkipZigTest)));
+    var a_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer a_state.deinit();
+    const a = a_state.allocator();
+    const at = struct {
+        fn at(arena: std.mem.Allocator, root: []const u8, rel: []const u8) ![:0]u8 {
+            return std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, rel }, 0);
+        }
+    }.at;
+    try t.expectEqual(@as(c_int, 0), c.mkdir(try at(a, top, "data"), 0o700));
+    try t.expectEqual(@as(c_int, 0), c.symlink("data", try at(a, top, "link")));
+    try t.expectEqual(@as(c_int, 0), c.symlink("nowhere", try at(a, top, "dead")));
+
+    var buf: [4096]u8 = undefined;
+    const absent = absentAt(try at(a, top, "link/Trash/files/"), &buf).?;
+    try t.expectEqualStrings(try at(a, top, "data/Trash/files"), absent.path);
+    try t.expectEqualStrings(try at(a, top, "data"), absent.path[0..absent.above]);
+    try t.expectEqualStrings("/no-such-folder/x", absentAt("/no-such-folder/x", &buf).?.path);
+    try t.expectEqual(@as(usize, 1), absentAt("/no-such-folder/x", &buf).?.above);
+    // There, or not for the lack of a folder.
+    for ([_][]const u8{ "data", "dead", "dead/files" }) |rel| try t.expect(absentAt(try at(a, top, rel), &buf) == null);
+    _ = c.close(c.open(try at(a, top, "file"), c.O_CREAT | c.O_WRONLY, @as(c_uint, 0o600)));
+    try t.expect(absentAt(try at(a, top, "file/x"), &buf) == null);
+}
+
 /// `getenv` as an optional slice, for the env-fed callers of the
 /// pure path rules above.
 pub fn envOpt(name: [*:0]const u8) ?[]const u8 {

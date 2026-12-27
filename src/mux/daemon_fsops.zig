@@ -759,6 +759,7 @@ pub fn millisTimespec(ms: ?i64) c.struct_timespec {
 fn fsViewForRefresh(self: *Daemon, cl: *Client, r: FsOpReq) ?*FsView {
     for (self.fs_views.items) |v| {
         if (v.client != cl or v.id != r.view) continue;
+        if (v.waits) _ = stopsWaiting(self, v);
         if (!v.gone) return v;
         return if (fsReviveView(self, v, r.path)) v else null;
     }
@@ -786,33 +787,55 @@ fn fsReviveView(self: *Daemon, v: *FsView, path: []const u8) bool {
     const path_owned = self.allocator.dupe(u8, canon) catch return false;
 
     // The old watch died with the old inode; a fresh one on the new
-    // directory is what makes deltas resume. dropFsViewAt's sharing
-    // rule applies here too (equal paths share one wd).
-    if (v.wd >= 0) {
-        var shared = false;
-        for (self.fs_views.items) |o| {
-            if (o != v and o.wd == v.wd) {
-                shared = true;
-                break;
-            }
-        }
-        if (!shared) self.fs_watch.remove(v.wd);
-        v.wd = -1;
-    }
+    // directory is what makes deltas resume.
+    unwatchView(self, v);
     self.allocator.free(v.path);
     v.path = path_owned;
     // The listing about to start is the new baseline, so any deferred
     // burst (including the gone verdict itself) is stale.
     v.boundary.clear(self.allocator);
     v.gone = false;
-    if (self.fs_watch.ensure()) {
-        var z2: [4096]u8 = undefined;
-        const cz = pathZ(&z2, v.path) catch return true;
-        const was_full = self.fs_watch.exhausted;
-        v.wd = self.fs_watch.add(cz);
-        noteWatchExhaustion(self, was_full, v.path);
-    }
+    v.wd = watchFolder(self, v.path);
     return true;
+}
+
+/// Look for the folder that `v` waits for, and watch the nearest one there is.
+/// @return true when the waiting is over: the view is on the folder, or it is
+/// `gone` and the next listing says what is there instead.
+fn stopsWaiting(self: *Daemon, v: *FsView) bool {
+    var watched: usize = 0;
+    var buf: [4096]u8 = undefined;
+    while (fsserve.absentAt(v.path, &buf)) |absent| {
+        // Twice the same: nothing came before the watch did.
+        if (absent.above == watched) return false;
+        watched = absent.above;
+        unwatchView(self, v);
+        v.wd = watchFolder(self, absent.path[0..absent.above]);
+    }
+    v.waits = false;
+    v.gone = !fsReviveView(self, v, v.path);
+    return true;
+}
+
+/// A watch on the folder `path`, -1 where there can be none.
+fn watchFolder(self: *Daemon, path: []const u8) c_int {
+    if (!self.fs_watch.ensure()) return -1;
+    var z: [4096]u8 = undefined;
+    const pz = pathZ(&z, path) catch return -1;
+    const was_full = self.fs_watch.exhausted;
+    const wd = self.fs_watch.add(pz);
+    noteWatchExhaustion(self, was_full, path);
+    return wd;
+}
+
+/// Let go of the watch of `v`. The kernel's goes only when no other view
+/// shares its wd (inotify hands equal paths the same wd).
+fn unwatchView(self: *Daemon, v: *FsView) void {
+    const wd = v.wd;
+    v.wd = -1;
+    if (wd < 0) return;
+    for (self.fs_views.items) |o| if (o.wd == wd) return;
+    self.fs_watch.remove(wd);
 }
 
 /// Log the MOMENT the watch backend runs out, once. `exhausted` is
@@ -872,25 +895,26 @@ pub fn fsOpenView(self: *Daemon, cl: *Client, r: FsOpReq) void {
     var z: [4096]u8 = undefined;
     const pz = pathZ(&z, r.path) catch return fsReplyErr(cl, r.req, "path too long");
     var real_buf: [4096]u8 = undefined;
+    var waits = false;
     const canon: []const u8 = if (c.realpath(pz, &real_buf)) |rp|
         std.mem.span(@as([*:0]const u8, @ptrCast(rp)))
-    else
-        return fsReplyErr(cl, r.req, fsserve.errnoName(@as(c_int, -1)));
+    else blk: {
+        const why = fsserve.errnoName(@as(c_int, -1));
+        // A trash without its folder is an empty one. Whoever throws the
+        // first thing away makes it, and not who looks.
+        const absent = fsserve.absentAt(r.path, &real_buf) orelse return fsReplyErr(cl, r.req, why);
+        if (!fsserve.isOwnTrash(absent.path)) return fsReplyErr(cl, r.req, why);
+        waits = true;
+        break :blk absent.path;
+    };
     var dst: c.struct_stat = undefined;
-    if (c.stat(@as([*:0]const u8, @ptrCast(real_buf[0..canon.len :0])), &dst) != 0 or
-        (dst.st_mode & c.S_IFMT) != c.S_IFDIR)
+    if (!waits and (c.stat(@as([*:0]const u8, @ptrCast(real_buf[0..canon.len :0])), &dst) != 0 or
+        (dst.st_mode & c.S_IFMT) != c.S_IFDIR))
         return fsReplyErr(cl, r.req, "not a directory");
 
     // Watch BEFORE listing: changes racing the listing surface as
     // deltas after it (upserts are idempotent), never fall in a gap.
-    var wd: c_int = -1;
-    if (self.fs_watch.ensure()) {
-        var z2: [4096]u8 = undefined;
-        const cz = pathZ(&z2, canon) catch return fsReplyErr(cl, r.req, "path too long");
-        const was_full = self.fs_watch.exhausted;
-        wd = self.fs_watch.add(cz);
-        noteWatchExhaustion(self, was_full, canon);
-    }
+    const wd = if (waits) -1 else watchFolder(self, canon);
     const view = self.allocator.create(FsView) catch return fsReplyErr(cl, r.req, "out of memory");
     const path_owned = self.allocator.dupe(u8, canon) catch {
         self.allocator.destroy(view);
@@ -907,6 +931,7 @@ pub fn fsOpenView(self: *Daemon, cl: *Client, r: FsOpReq) void {
         .id = r.view,
         .path = path_owned,
         .wd = wd,
+        .waits = waits,
         .attrs = attrs_owned,
         .raw_names = r.raw_names,
     };
@@ -914,9 +939,10 @@ pub fn fsOpenView(self: *Daemon, cl: *Client, r: FsOpReq) void {
         view.deinit();
         return fsReplyErr(cl, r.req, "out of memory");
     };
+    if (waits) _ = stopsWaiting(self, view);
     // Listing failure (dir vanished between checks) → the open as
     // a whole failed; the view must not linger daemon-side.
-    if (!fsStartListing(self, cl, r.req, canon, r.attrs, if (r.raw_names) .any else .utf8, view))
+    if (!fsStartListing(self, cl, r.req, view.path, r.attrs, if (r.raw_names) .any else .utf8, view))
         dropFsViewAt(self, self.fs_views.items.len - 1);
 }
 
@@ -993,8 +1019,7 @@ pub fn fsCloseView(self: *Daemon, cl: *Client, r: FsOpReq) void {
     fsReplyErr(cl, r.req, "no such view");
 }
 
-/// Remove fs_views[i]; the kernel watch goes only when no other
-/// view shares its wd (inotify hands equal paths the same wd).
+/// Remove fs_views[i], and its watch.
 pub fn dropFsViewAt(self: *Daemon, i: usize) void {
     const v = self.fs_views.swapRemove(i);
     // A dying view aborts its in-flight listing outright. Statting on
@@ -1023,16 +1048,7 @@ pub fn dropFsViewAt(self: *Daemon, i: usize) void {
             l.deinit();
         } else j += 1;
     }
-    if (v.wd >= 0) {
-        var shared = false;
-        for (self.fs_views.items) |o| {
-            if (o.wd == v.wd) {
-                shared = true;
-                break;
-            }
-        }
-        if (!shared) self.fs_watch.remove(v.wd);
-    }
+    unwatchView(self, v);
     v.deinit();
 }
 
@@ -1083,7 +1099,8 @@ pub fn fsStartListing(self: *Daemon, cl: *Client, req: u32, dir_path: []const u8
     // denial and a vanished directory indistinguishable, and a
     // client cannot report what it was never told.
     var why: []const u8 = "";
-    const names = fsserve.readNames(arena_state.allocator(), dir_path, fsserve.MAX_ENTRIES, rule, &why) catch {
+    const waits = if (view) |v| v.waits else false;
+    const names: fsserve.Names = if (waits) .{ .names = &.{}, .truncated = false } else fsserve.readNames(arena_state.allocator(), dir_path, fsserve.MAX_ENTRIES, rule, &why) catch {
         arena_state.deinit();
         fsReplyErr(cl, req, if (why.len > 0) why else "cannot open directory");
         return false;
@@ -1885,6 +1902,8 @@ pub fn fsWatchReadable(self: *Daemon) void {
             for (self.fs_views.items) |v| {
                 if (v.wd != ev.wd or v.gone) continue;
                 const pv = findOrAdd(arena, &touched, v) orelse continue;
+                // Whatever happens above it: it is looked for below.
+                if (v.waits) continue;
                 if (ev.isSelfGone()) {
                     pv.gone = true;
                     continue;
@@ -1923,6 +1942,16 @@ pub fn fsWatchReadable(self: *Daemon) void {
     }
 
     for (touched.items) |pv| {
+        // Some empty the trash by taking its folder away.
+        if (pv.gone and fsserve.isOwnTrash(pv.view.path)) {
+            pv.gone = false;
+            pv.resync = true;
+            pv.view.waits = true;
+            _ = stopsWaiting(self, pv.view);
+        } else if (pv.view.waits) {
+            if (!stopsWaiting(self, pv.view)) continue;
+            pv.resync = true;
+        }
         // A streamed snapshot is an older baseline. Keep every watch
         // verdict behind all overlapping snapshots for this view;
         // flushFsViewBoundary re-stats the bounded name set after the
