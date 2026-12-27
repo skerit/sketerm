@@ -9,6 +9,7 @@ const pathz = @import("../../util/pathz.zig");
 const platform = @import("../../util/platform.zig");
 const nowMs = @import("../../util/clock.zig").nowMs;
 const env = @import("../../util/env.zig");
+const logins = @import("../../mux/logins.zig");
 const muxclient = @import("../../mux/client.zig");
 const fsjournal = @import("../../mux/fsjournal.zig");
 const selfexec = @import("../../mux/selfexec.zig");
@@ -517,14 +518,14 @@ fn nobodyAnswers(_: ?[]const u8) ?muxclient.Conn {
     return null;
 }
 
-test "a computer that rests after a failed dial holds back neither a paste nor a Retry" {
+test "a computer that refuses the login holds back neither a paste nor a Retry, but what asks by itself" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
     const delay = file_transfers.retry_delay_ms;
     file_transfers.retry_delay_ms = 50;
     defer file_transfers.retry_delay_ms = delay;
-    for ([_][]const u8{ "near/src/new", "near/src/again" }) |rel| try rig.write(rel, rel);
+    for ([_][]const u8{ "near/src/new", "near/src/again", "near/src/late" }) |rel| try rig.write(rel, rel);
     var pane: Pane = undefined;
     try pane.open(&rig);
     defer pane.close();
@@ -535,9 +536,13 @@ test "a computer that rests after a failed dial holds back neither a paste nor a
     far.state = .dead;
     defer far.state = .ready;
     hostlink.test_dial = nobodyAnswers;
-    defer hostlink.test_dial = null;
+    logins.reset();
+    defer {
+        hostlink.test_dial = null;
+        logins.reset();
+    }
     const gone = view.hostConnFor(FAR).?;
-    try t.expect(gone.state == .dead and hostlink.resting(FAR) and !view.mayAskHost(FAR));
+    try t.expect(gone.state == .dead and conn.hostConnBy(view, FAR, .aside) == null);
 
     // This computer's daemon asks by itself.
     try pane.paste(Pane.far, Pane.near, &.{"near/src/new"}, true);
@@ -569,20 +574,36 @@ test "a computer that rests after a failed dial holds back neither a paste nor a
     const row = try t.allocator.create(types.JobRow);
     row.* = .{ .hc = near, .job = JOB, .label = try t.allocator.dupe(u8, "again"), .op = .move, .state = .failed, .retry = template.clone(t.allocator).? };
     try view.jobs.append(t.allocator, row);
+    for (0..2) |_| {
+        try t.expect(logins.begin(FAR, .user));
+        logins.end(FAR, .refused, "");
+    }
     // As after a lost connection (`conn.hostDied`).
-    rig.service.redispatchMediated(token);
-    try t.expectEqual(@as(usize, 1), view.copy_acks.items.len);
-
     const dials = hostlink.dial_count;
+    rig.service.redispatchMediated(token, .itself);
+    try t.expectEqual(@as(usize, 1), view.copy_acks.items.len);
+    try t.expectEqual(dials, hostlink.dial_count);
+
     view.retryCopyJob(row);
     try t.expectEqual(dials + 1, hostlink.dial_count);
     try t.expect(view.copy_acks.items[0].retry_wanted and rig.exists("near/src/again"));
     // Asking on without the user waits for its time.
-    try t.expect(!view.mayAskHost(FAR));
+    try t.expect(conn.hostConnBy(view, FAR, .aside) == null);
     far.state = .ready;
     try pane.settle();
     try t.expect(rig.holds("far/dst/again", "near/src/again") and !rig.exists("near/src/again"));
     try t.expect(rig.ledgerEmpty() and view.jobs.items.len == 2);
+
+    // One that no window holds any more.
+    far.state = .dead;
+    const late = rig.path(&src_buf, "near/src/late");
+    const lost = rig.service.newUserCopy("", late, FAR, rig.path(&dst_buf, "far/dst/late"), true, true, 0, 1, "", @ptrCast(view)).?;
+    rig.service.setMediatedFailed(lost, "broke off", true);
+    const before = hostlink.dial_count;
+    rig.service.retryMediated(lost);
+    try t.expectEqual(before + 1, hostlink.dial_count);
+    try pane.settle();
+    try t.expect(rig.holds("far/dst/late", "near/src/late") and !rig.exists("near/src/late") and rig.ledgerEmpty());
 }
 
 test "a move, a merge and a delete of many leave behind only what they name" {

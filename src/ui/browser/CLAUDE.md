@@ -430,9 +430,10 @@ Gotchas that bite:
 - **Every dial is a login, and a server locks out who fails too often** (`mux/logins.zig`). A dial
   that nobody asked for goes through `hostConnBy(.., .itself)`: after a refusal there is one more of
   those, then only the user's. What would dial on the side (the completion of a typed address, the
-  look behind a mount, a late acknowledgement) asks `mayAskHost` first. Refresh, navigation and
-  Retry always dial: a copy starts again only when the computer that ran it knows that its end was
-  seen, so Retry asks that one at once (`jobs.retryAfterAck`).
+  look behind a mount, a late acknowledgement) says `.aside` and gets no connection after any failed
+  dial. Refresh, navigation and Retry always dial: a transfer handed to a window says who wants it
+  (`MediatedRec.who`), and since a copy starts again only when the computer that ran it knows that
+  its end was seen, Retry asks that one at once (`jobs.retryAfterAck`).
 - **The keyboard goes back to the files through `focusListing`**, never by a grab on `tab.colview`:
   icons hide it.
 - **A tile gets the keyboard through `render.focusTile`.** GtkFlowBox (4.24) has a cursor of its own

@@ -22,6 +22,7 @@ const std = @import("std");
 const rawname = @import("../util/rawname.zig");
 const c = @import("../c.zig").c;
 const EnvSave = @import("../util/env.zig").Saved;
+const logins = @import("../mux/logins.zig");
 const muxclient = @import("../mux/client.zig");
 const wire = @import("../mux/wire.zig");
 const store = @import("../filebrowser/transfers.zig");
@@ -477,6 +478,8 @@ pub const MediatedRec = struct {
     retired: bool,
     attempts: u8,
     state: store.State,
+    /// Who wants it run now, for the dials that takes.
+    who: logins.Who,
 };
 
 pub const BatchSpec = struct {
@@ -1038,7 +1041,7 @@ pub const Service = struct {
     fn writeIntent(self: *Service, it: *Intent) void {
         if (!self.writeIntentOk(it)) return;
         if (it.mediated and !it.claimed and (it.ack_job != 0 or it.state == .queued or it.state == .waiting_retry))
-            self.handToDriver(it);
+            self.handToDriver(it, .itself);
     }
 
     fn writeWatch(self: *Service, w: *Watch) void {
@@ -1145,7 +1148,7 @@ pub const Service = struct {
                     // owner, so hand it back once its durable delay
                     // expires instead of feeding it to pump(), which
                     // intentionally handles daemon-owned work only.
-                    if (self.writeIntentOk(it)) self.handToDriver(it);
+                    if (self.writeIntentOk(it)) self.handToDriver(it, .itself);
                 }
             } else {
                 self.writeIntent(it);
@@ -1790,7 +1793,7 @@ pub const Service = struct {
                 it.mediated = true;
                 unclaimIntent(it);
                 self.writeIntent(it);
-                self.handToDriver(it);
+                self.handToDriver(it, .itself);
                 changed = true;
             }
             if (changed) self.refreshViews();
@@ -2234,7 +2237,7 @@ pub const Service = struct {
         return null;
     }
 
-    fn mediatedRec(it: *const Intent) MediatedRec {
+    fn mediatedRec(it: *const Intent, who: logins.Who) MediatedRec {
         return .{
             .record_version = it.record_version,
             .token = it.token,
@@ -2260,6 +2263,7 @@ pub const Service = struct {
             .retired = it.retired,
             .attempts = it.attempts,
             .state = it.state,
+            .who = who,
         };
     }
 
@@ -2281,7 +2285,7 @@ pub const Service = struct {
         for (self.drivers.items) |d| d.refresh(d.ctx);
     }
 
-    fn handToDriver(self: *Service, it: *Intent) void {
+    fn handToDriver(self: *Service, it: *Intent, who: logins.Who) void {
         if (it.claimed) return;
         if (it.state == .waiting_retry and it.retry_due_ms > nowMs()) {
             self.armTransferRetry();
@@ -2290,10 +2294,10 @@ pub const Service = struct {
         if (it.ack_job == 0 and (it.retired or it.state == .done or it.state == .canceled)) return;
         if (it.state == .failed and it.ack_job == 0) return;
         const driver = if (self.drivers.items.len > 0) self.drivers.items[0] else return;
-        self.handIntentTo(driver, it);
+        self.handIntentTo(driver, it, who);
     }
 
-    fn handIntentTo(self: *Service, driver: Driver, it: *Intent) void {
+    fn handIntentTo(self: *Service, driver: Driver, it: *Intent, who: logins.Who) void {
         if (it.claimed) return;
         if (it.state == .waiting_retry and it.retry_due_ms > nowMs()) {
             self.armTransferRetry();
@@ -2302,7 +2306,7 @@ pub const Service = struct {
         if (it.ack_job == 0 and (it.retired or it.state == .done or it.state == .canceled)) return;
         if (it.state == .failed and it.ack_job == 0) return;
         claimIntent(it, driver.ctx);
-        driver.callback(driver.ctx, mediatedRec(it));
+        driver.callback(driver.ctx, mediatedRec(it, who));
     }
 
     fn handBatchToDriver(self: *Service, batch: *UserBatch) void {
@@ -2320,7 +2324,7 @@ pub const Service = struct {
             if (!retained) return;
             if (batch.owner != driver.ctx) continue;
             for (batch.items) |item| {
-                if (self.intentByToken(item.token)) |it| self.handIntentTo(driver, it);
+                if (self.intentByToken(item.token)) |it| self.handIntentTo(driver, it, .itself);
             }
             return;
         }
@@ -2339,7 +2343,7 @@ pub const Service = struct {
         var i: usize = 0;
         while (i < self.intents.items.len) {
             const it = self.intents.items[i];
-            if (it.mediated and !self.childManifestExists(it.token, it.batch_token)) self.handToDriver(it);
+            if (it.mediated and !self.childManifestExists(it.token, it.batch_token)) self.handToDriver(it, .itself);
             if (i < self.intents.items.len and self.intents.items[i] == it) i += 1;
         }
     }
@@ -2428,10 +2432,10 @@ pub const Service = struct {
     /// Hand a record whose view-side setup failed back through normal
     /// adoption immediately; paths come from the ledger, not from the
     /// dying queue object.
-    pub fn redispatchMediated(self: *Service, token: []const u8) void {
+    pub fn redispatchMediated(self: *Service, token: []const u8, who: logins.Who) void {
         const it = self.intentByToken(token) orelse return;
         unclaimIntent(it);
-        self.handToDriver(it);
+        self.handToDriver(it, who);
     }
 
     pub fn redispatchUserBatch(self: *Service, token: []const u8) void {
@@ -3177,7 +3181,7 @@ pub const Service = struct {
         it.told_mtime_ns = 0;
         it.cancel_requested = false;
         if (!self.writeIntentOk(it)) return;
-        if (it.mediated) self.handToDriver(it) else self.pump();
+        if (it.mediated) self.handToDriver(it, .user) else self.pump();
         self.refreshViews();
     }
 

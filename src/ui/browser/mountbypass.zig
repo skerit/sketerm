@@ -20,6 +20,8 @@ const bypass = @import("../../filebrowser/bypass.zig");
 const confirm = @import("../confirm.zig");
 const mounts = @import("../../util/mounts.zig");
 const hostEq = @import("../../filebrowser/paths.zig").hostEq;
+const hostConnBy = @import("conn.zig").hostConnBy;
+const logins = @import("../../mux/logins.zig");
 const cast = @import("../../util/cast.zig");
 
 /// A mount whose identity check passed: later navigations under it
@@ -250,7 +252,7 @@ pub fn begin(self: *BrowserView, tab: *BTab, hit: *const mounts.Hit, local_path:
     var known_buf: [32][]const u8 = undefined;
     var cands: [bypass.MAX_CANDIDATES][]const u8 = undefined;
     switch (bypass.resolve(probe.source, knownHosts(self, &known_buf), rememberedHost(self, probe.source), &cands)) {
-        .host => |h| if (self.mayAskHost(h)) proceed(self, probe, h) else dropProbe(self, probe),
+        .host => |h| proceed(self, probe, h, .aside),
         .ambiguous => |list| askHost(self, probe, list),
     }
 }
@@ -326,7 +328,7 @@ fn onHostChosen(user: ?*anyopaque, resp: []const u8) void {
     if (index >= ask.count) return dropProbe(self, probe);
     const host = ask.hosts[index];
     if (c.gtk_check_button_get_active(@ptrCast(ask.remember)) != 0) rememberAlias(self, probe.source, host);
-    proceed(self, probe, host);
+    proceed(self, probe, host, .user);
 }
 
 fn rememberAlias(self: *BrowserView, source: []const u8, host: []const u8) void {
@@ -354,9 +356,9 @@ fn rememberAlias(self: *BrowserView, source: []const u8, host: []const u8) void 
 
 /// The host is decided: dial it (a connection may already exist) and
 /// stat both sides as soon as both daemons answer.
-fn proceed(self: *BrowserView, probe: *Probe, host: []const u8) void {
+fn proceed(self: *BrowserView, probe: *Probe, host: []const u8, who: logins.Who) void {
     probe.host = self.allocator.dupe(u8, host) catch return dropProbe(self, probe);
-    probe.hc = self.hostConnFor(host) orelse return dropProbe(self, probe);
+    probe.hc = hostConnBy(self, host, who) orelse return dropProbe(self, probe);
     sendStats(self, probe);
 }
 

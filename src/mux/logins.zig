@@ -16,6 +16,8 @@ pub const Who = enum {
     user,
     /// Nobody, in a window where somebody can ask for the next one.
     itself,
+    /// Nobody, for the sake of something that goes on without it: not after any failure, whatever it was.
+    aside,
     /// Nobody, and nobody sees that it failed either.
     unattended,
 };
@@ -46,8 +48,13 @@ const Entry = struct {
     }
 
     fn holds(self: *const Entry, who: Who, now: i64) bool {
-        if (who == .user or self.refused == 0) return false;
-        return !self.wait.due(now) or (who == .itself and self.refused >= ENOUGH);
+        const given_up = self.refused >= ENOUGH;
+        return switch (who) {
+            .user => false,
+            .itself => given_up or (self.refused > 0 and !self.wait.due(now)),
+            .aside => given_up or !self.wait.due(now),
+            .unattended => self.refused > 0 and !self.wait.due(now),
+        };
     }
 };
 
@@ -144,23 +151,13 @@ pub fn forgive() void {
     }
 }
 
-/// Whether the last dial failed so lately, for whatever reason, that nothing should have another made on the side.
-pub fn resting(spec: []const u8) bool {
+/// Whether `begin` would refuse `who` a dial now.
+pub fn held(spec: []const u8, who: Who) bool {
     const key = keyOf(spec) orelse return false;
     const now = clock.nowMs();
     guard.lock();
     defer guard.unlock();
-    const e = find(key) orelse return false;
-    return e.holds(.itself, now) or !e.wait.due(now);
-}
-
-/// Whether `begin` would not let a dial by itself be made now.
-pub fn held(spec: []const u8) bool {
-    const key = keyOf(spec) orelse return false;
-    const now = clock.nowMs();
-    guard.lock();
-    defer guard.unlock();
-    return if (find(key)) |e| e.holds(.itself, now) else false;
+    return if (find(key)) |e| e.holds(who, now) else false;
 }
 
 /// Whether the login was refused so often that nothing repeats it by itself.
@@ -225,35 +222,35 @@ test "after a refusal one more dial is made unasked, and none until somebody get
     var buf: [256]u8 = undefined;
     try t.expectEqualStrings("Box refused the login: Permission denied (publickey)", sentence(&buf, "ssh:box", "Box"));
     // Not at once: a key agent may be being unlocked.
-    try t.expect(resting("box") and held("box") and !givenUp("box") and !begin("box", .itself));
+    try t.expect(held("box", .aside) and held("box", .itself) and !givenUp("box") and !begin("box", .itself));
     waited("box");
-    try t.expect(!resting("box") and !held("box") and begin("box", .itself));
+    try t.expect(!held("box", .aside) and !held("box", .itself) and begin("box", .itself));
     end("box", .refused, "");
     try t.expectEqualStrings("Box refused the login", sentence(&buf, "box", "Box"));
     try t.expect(!begin("box", .unattended));
     waited("box");
     // By any way there: it is the same login.
     for ([_][]const u8{ "box", "udp:box", "ssh:box", "route:box#k3y" }) |spec|
-        try t.expect(givenUp(spec) and held(spec) and resting(spec) and !begin(spec, .itself));
-    try t.expect(!givenUp("me@box") and !resting("me@box") and !givenUp("route:box/inner"));
+        try t.expect(givenUp(spec) and held(spec, .itself) and held(spec, .aside) and !begin(spec, .itself) and !begin(spec, .aside));
+    try t.expect(!givenUp("me@box") and !held("me@box", .aside) and !givenUp("route:box/inner"));
     // Where nobody sees it, there is one now and then.
     try t.expect(begin("box", .unattended));
     end("box", .refused, "");
     try t.expect(!begin("box", .unattended));
     forgive();
-    try t.expect(!resting("box") and begin("box", .itself));
+    try t.expect(!held("box", .aside) and begin("box", .itself));
     end("box", .refused, "");
     // Who asks gets it, and a success is everybody's.
     try t.expect(begin("ssh:box", .user));
     end("ssh:box", .in, "");
-    try t.expect(!resting("box") and !givenUp("box") and begin("box", .itself));
+    try t.expect(!held("box", .aside) and !givenUp("box") and begin("box", .itself));
     end("box", .failed, "Connection refused");
     try t.expectEqualStrings("cannot connect to box: Connection refused", sentence(&buf, "box", "box"));
-    try t.expect(resting("box") and !held("box") and begin("box", .itself));
+    try t.expect(held("box", .aside) and !begin("box", .aside) and !held("box", .itself) and begin("box", .itself));
     end("box", .refused, "Host key verification failed");
     try t.expectEqualStrings("cannot connect to box: Host key verification failed", sentence(&buf, "box", "box"));
     reached("box");
-    try t.expect(!resting("box"));
+    try t.expect(!held("box", .aside));
     try t.expectEqualStrings("cannot connect to box", sentence(&buf, "box", "box"));
 }
 
@@ -283,7 +280,7 @@ test "a full table keeps those that failed, and dials the rest" {
         const spec = try std.fmt.bufPrint(&buf, "box{d}", .{i});
         try t.expect(begin(spec, .user));
         end(spec, .refused, "");
-        try t.expectEqual(i < entries.len, resting(spec));
+        try t.expectEqual(i < entries.len, held(spec, .aside));
     }
-    try t.expect(resting("box0"));
+    try t.expect(held("box0", .aside));
 }

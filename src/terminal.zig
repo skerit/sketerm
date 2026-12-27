@@ -1099,7 +1099,7 @@ pub const Terminal = struct {
             _ = c.g_source_remove(remote.reconnect_timer);
             remote.reconnect_timer = 0;
         }
-        if (who != .user) if (remote.host) |host| if (logins.held(host)) return self.scheduleReconnect();
+        if (who != .user) if (remote.host) |host| if (logins.held(host, who)) return self.scheduleReconnect();
         remote.bumpGeneration();
         const job = self.makeReconnectJob(false) orelse return self.scheduleReconnect();
         job.who = who;

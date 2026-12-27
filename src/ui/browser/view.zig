@@ -468,7 +468,6 @@ pub const BrowserView = struct {
 
     // conn.zig -- per-host connections, the fs wire, replies and deltas
     pub const hostConnFor = @import("conn.zig").hostConnFor;
-    pub const mayAskHost = @import("conn.zig").mayAskHost;
     pub const connectThreadMain = @import("conn.zig").connectThreadMain;
     pub const onConnectIdle = @import("conn.zig").onConnectIdle;
     pub const wireReady = @import("conn.zig").wireReady;

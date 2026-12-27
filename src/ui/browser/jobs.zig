@@ -10,6 +10,7 @@
 const std = @import("std");
 const rawname = @import("../../util/rawname.zig");
 const c = @import("../../c.zig").c;
+const logins = @import("../../mux/logins.zig");
 const wire = @import("../../mux/wire.zig");
 const file_transfers = @import("../file_transfers.zig");
 const fstransfer = @import("../../ipc/fstransfer.zig");
@@ -407,7 +408,7 @@ fn submitCrossCopy(self: *BrowserView, item: *CopyItem) void {
         const replacement = if (item.direct)
             self.hostConnFor(null)
         else
-            self.hostConnFor(item.coordinator.host);
+            hostConnBy(self, item.coordinator.host, .itself);
         if (replacement) |hc| {
             if (coordinatorSupports(hc, item.move, item.no_replace)) {
                 item.coordinator = hc;
@@ -450,14 +451,15 @@ fn submitCrossCopy(self: *BrowserView, item: *CopyItem) void {
         .direct = item.direct,
     };
     self.allocator.destroy(item);
-    _ = submitRetry(self, retry);
+    _ = submitRetry(self, retry, .itself);
 }
 
 /// Hand one cross-host copy to the coordinating daemon. Shared by the
 /// first submission and every resume, so a retry is the same request
 /// with the same idempotent `resume` flag -- never a second code path.
+/// @param who for the dials it takes when the coordinator is not connected
 /// @return false when nothing was sent (the record is destroyed then).
-fn submitRetry(self: *BrowserView, retry: *CopyRetry) bool {
+fn submitRetry(self: *BrowserView, retry: *CopyRetry, who: logins.Who) bool {
     const predecessor_token = self.allocator.dupe(u8, retry.token) catch {
         clearPredecessorRetryState(self, retry.token);
         retry.destroy(self.allocator);
@@ -486,7 +488,7 @@ fn submitRetry(self: *BrowserView, retry: *CopyRetry) bool {
         return true;
     }
     if (retry.coordinator.state != .ready) {
-        service.redispatchMediated(retry.token);
+        service.redispatchMediated(retry.token, who);
         retry.destroy(self.allocator);
         return false;
     }
@@ -721,7 +723,7 @@ pub fn onRetryTimer(user: ?*anyopaque) callconv(.c) c.gboolean {
         }
         _ = self.retry_pending.orderedRemove(i);
         retry.retry_due_ms = 0;
-        _ = submitRetry(self, retry);
+        _ = submitRetry(self, retry, .itself);
     }
     i = 0;
     while (i < self.mediated_retry_tokens.items.len) {
@@ -732,13 +734,13 @@ pub fn onRetryTimer(user: ?*anyopaque) callconv(.c) c.gboolean {
             continue;
         }
         _ = self.mediated_retry_tokens.orderedRemove(i);
-        if (self.transfer_service) |service| service.redispatchMediated(token);
+        if (self.transfer_service) |service| service.redispatchMediated(token, .itself);
         self.allocator.free(token);
     }
     for (self.copy_acks.items) |*ack| {
         if (ack.retry_due_ms > now) continue;
-        if (ack.hc.state == .dead and self.mayAskHost(ack.hc.host))
-            ack.hc = self.hostConnFor(ack.hc.host) orelse ack.hc;
+        if (ack.hc.state == .dead)
+            ack.hc = hostConnBy(self, ack.hc.host, .aside) orelse ack.hc;
         ack.retry_due_ms = 0;
     }
     pumpCopyAcks(self);
@@ -964,14 +966,13 @@ pub fn retryCopyJob(self: *BrowserView, row: *JobRow) void {
         fresh.coordinator = self.hostConnFor(fresh.coordinator.host) orelse fresh.coordinator;
     // The new attempt's row replaces this one once the daemon answers
     // (dropSupersededRetryRows); until then the button stays hidden.
-    if (submitRetry(self, fresh)) row.retry_scheduled = true;
+    if (submitRetry(self, fresh, .user)) row.retry_scheduled = true;
     self.renderJobs();
 }
 
 /// The Retry of a copy whose computer has yet to hear that the last try is
-/// over: ask it now, also where it did not answer lately (`mayAskHost` is for
-/// what nobody asked for), and try again when it says so. The window that asks
-/// can be another one than the one with the button.
+/// over: ask it now, also where it did not answer lately, and try again when it
+/// says so. The window that asks can be another one than the one with the button.
 /// @return false when nobody waits for such an answer
 pub fn retryAfterAck(self: *BrowserView, token: []const u8) bool {
     const service = self.transfer_service orelse return false;
@@ -1011,12 +1012,12 @@ pub fn retryAnswered(self: *BrowserView, token: []const u8) void {
     service.retryMediated(token);
 }
 
-fn queueUserCopyAck(self: *BrowserView, token_in: []const u8, job: u64, host: []const u8) bool {
+fn queueUserCopyAck(self: *BrowserView, token_in: []const u8, job: u64, host: []const u8, who: logins.Who) bool {
     if (job == 0) return true;
     for (self.copy_acks.items) |ack| {
         if (ack.job == job and std.mem.eql(u8, ack.token, token_in)) return true;
     }
-    const hc = self.hostConnFor(if (host.len == 0) null else host) orelse return false;
+    const hc = hostConnBy(self, if (host.len == 0) null else host, who) orelse return false;
     const token = self.allocator.dupe(u8, token_in) catch return false;
     self.copy_acks.append(self.allocator, .{
         .job = job,
@@ -1055,7 +1056,7 @@ fn acknowledgeUserCopy(self: *BrowserView, row: *JobRow, finish: bool) bool {
     if (!finish and service.mediatedCancelRequested(retry.token)) return true;
     const host = row.hc.host orelse "";
     if (!service.noteMediatedTerminal(retry.token, host, row.job, finish)) return false;
-    if (!queueUserCopyAck(self, retry.token, row.job, host)) service.unclaimMediated(retry.token);
+    if (!queueUserCopyAck(self, retry.token, row.job, host, .itself)) service.unclaimMediated(retry.token);
     return true;
 }
 
@@ -1602,7 +1603,7 @@ pub fn adoptMediated(ctx: *anyopaque, rec: @import("../file_transfers.zig").Medi
     if (rec.user_copy) {
         if (rec.ack_job != 0) {
             const service = self.transfer_service orelse return;
-            if (!queueUserCopyAck(self, rec.token, rec.ack_job, rec.ack_host)) {
+            if (!queueUserCopyAck(self, rec.token, rec.ack_job, rec.ack_host, rec.who)) {
                 service.unclaimMediated(rec.token);
                 return;
             }
@@ -1615,10 +1616,10 @@ pub fn adoptMediated(ctx: *anyopaque, rec: @import("../file_transfers.zig").Medi
         }
         if (rec.retired) return;
         if (copyTokenActive(self, rec.token)) return;
-        const src_hc = self.hostConnFor(if (rec.src_host.len == 0) null else rec.src_host) orelse return;
-        const dst_hc = self.hostConnFor(if (rec.dst_host.len == 0) null else rec.dst_host) orelse return;
+        const src_hc = hostConnBy(self, if (rec.src_host.len == 0) null else rec.src_host, rec.who) orelse return;
+        const dst_hc = hostConnBy(self, if (rec.dst_host.len == 0) null else rec.dst_host, rec.who) orelse return;
         const coordinator = if (rec.coordinator_set)
-            self.hostConnFor(if (rec.coordinator_host.len == 0) null else rec.coordinator_host)
+            hostConnBy(self, if (rec.coordinator_host.len == 0) null else rec.coordinator_host, rec.who)
         else
             null;
         const recovered_name = self.allocator.dupe(u8, std.fs.path.basename(rec.src_path)) catch null;
@@ -1639,8 +1640,8 @@ pub fn adoptMediated(ctx: *anyopaque, rec: @import("../file_transfers.zig").Medi
             if (std.mem.eql(u8, tok, rec.token)) return;
         }
     }
-    const src_hc = self.hostConnFor(if (rec.src_host.len == 0) null else rec.src_host) orelse return;
-    const dst_hc = self.hostConnFor(if (rec.dst_host.len == 0) null else rec.dst_host) orelse return;
+    const src_hc = hostConnBy(self, if (rec.src_host.len == 0) null else rec.src_host, rec.who) orelse return;
+    const dst_hc = hostConnBy(self, if (rec.dst_host.len == 0) null else rec.dst_host, rec.who) orelse return;
     const x = fstransfer.Xfer.init(
         self.allocator,
         src_hc.io(),

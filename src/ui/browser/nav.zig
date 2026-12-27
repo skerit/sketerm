@@ -1013,8 +1013,8 @@ pub fn renderPathCompletion(self: *BrowserView) void {
         self.showCompletionNames(raw[0 .. slash + 1], prefix, names.items);
         return;
     }
-    if (!self.mayAskHost(candidate_host)) return;
-    const hc = self.hostConnFor(candidate_host) orelse return;
+    // For every letter typed: not where the last dial just failed.
+    const hc = @import("conn.zig").hostConnBy(self, candidate_host, .aside) orelse return;
     if (hc.state != .ready) return;
     const request = self.allocator.create(PathCompletion) catch return;
     const display_owned = self.allocator.dupe(u8, raw[0 .. slash + 1]) catch {

@@ -51,12 +51,14 @@ pub fn hostConnFor(self: *BrowserView, host: ?[]const u8) ?*HostConn {
     return hostConnBy(self, host, .user);
 }
 
-/// `hostConnFor` for whoever wants it: what nobody asked for may not be dialled.
+/// `hostConnFor` for whoever wants it (`logins.zig` says who has to wait).
+/// @return null also for a dial on the side that has to: nothing is said of one that nobody knows about.
 pub fn hostConnBy(self: *BrowserView, host: ?[]const u8, who: logins.Who) ?*HostConn {
     if (liveConn(self, host)) |hc| return hc;
     if (self.lender) |lender| {
         if (hostEq(lender.host, host)) return leaseHostConn(self, lender.drain, host);
     }
+    if (who == .aside and hostlink.resting(host)) return null;
     return sharedHostConn(self, host, who);
 }
 
@@ -65,12 +67,6 @@ fn liveConn(self: *BrowserView, host: ?[]const u8) ?*HostConn {
         if (hc.state != .dead and hostEq(hc.host, host)) return hc;
     }
     return null;
-}
-
-/// Whether something nobody asked for by itself may use `hostConnFor`:
-/// not where that dials a host which just failed (`hostlink.resting`).
-pub fn mayAskHost(self: *BrowserView, host: ?[]const u8) bool {
-    return liveConn(self, host) != null or !hostlink.resting(host);
 }
 
 /// A HostConn with no connection yet, listed on the view.
@@ -442,7 +438,7 @@ fn onReconnectTick(user: ?*anyopaque) callconv(.c) c.gboolean {
             giveUp(self, h);
             return 0;
         }
-        if (dials(self, h) and logins.held(h)) {
+        if (dials(self, h) and logins.held(h, .itself)) {
             r.arm();
             return 0;
         }
@@ -707,7 +703,7 @@ pub fn hostDied(self: *BrowserView, hc: *HostConn) void {
             if (service.recordMediatedTransportLoss(transfer_loss.token, lost, transfer_loss.attempt_started))
                 _ = @import("jobs.zig").scheduleMediatedRetry(self, transfer_loss.token);
         }
-        for (redispatch_acks.items) |token| service.redispatchMediated(token);
+        for (redispatch_acks.items) |token| service.redispatchMediated(token, .itself);
     }
     self.renderJobs();
     // A host with tabs still on it gets re-dialed by timer. So does this

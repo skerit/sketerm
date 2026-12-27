@@ -8,6 +8,7 @@ const c = @import("../../c.zig").c;
 const unsetEnv = @import("../../util/env.zig").unset;
 const platform = @import("../../util/platform.zig");
 const wire = @import("../../mux/wire.zig");
+const hostConnBy = @import("conn.zig").hostConnBy;
 
 const BTab = @import("types.zig").BTab;
 const BrowserView = @import("view.zig").BrowserView;
@@ -993,11 +994,11 @@ pub fn adoptPasteBatch(ctx: *anyopaque, rec: @import("../file_transfers.zig").Ba
         }
     }
     const service = self.transfer_service orelse return;
-    const src_hc = self.hostConnFor(if (rec.src_host.len == 0) null else rec.src_host) orelse {
+    const src_hc = hostConnBy(self, if (rec.src_host.len == 0) null else rec.src_host, .itself) orelse {
         service.unclaimUserBatch(rec.token);
         return;
     };
-    const dst_hc = self.hostConnFor(if (rec.dst_host.len == 0) null else rec.dst_host) orelse {
+    const dst_hc = hostConnBy(self, if (rec.dst_host.len == 0) null else rec.dst_host, .itself) orelse {
         service.unclaimUserBatch(rec.token);
         return;
     };

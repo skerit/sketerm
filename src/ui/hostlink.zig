@@ -222,12 +222,10 @@ fn unlist(link: *Link) void {
     }
 }
 
-/// Whether the last dial of `host` failed so lately that only its user may
-/// have it dialled again (`logins.zig`). What dials on the side looks here
-/// first, such as the completion of an address, which would do it for every
-/// letter typed.
+/// Whether the last dial of `host` failed so lately that nothing has it dialled
+/// on the side (`logins.Who.aside`).
 pub fn resting(host: ?[]const u8) bool {
-    return logins.resting(host orelse return false);
+    return logins.held(host orelse return false, .aside);
 }
 
 /// Options for a remote dial, captured on the main thread.
@@ -267,8 +265,8 @@ pub fn lease(host: ?[]const u8, lessee: *Lessee, opts: DialOptions) State {
         return .dead;
     }
     if (test_dial) |dial| {
-        dial_count += 1;
         if (host) |h| if (!logins.begin(h, opts.who)) return failNow(link, lessee);
+        dial_count += 1;
         const dialled = dial(host);
         if (host) |h| logins.end(h, if (dialled != null) .in else .failed, "");
         if (dialled) |conn| {
