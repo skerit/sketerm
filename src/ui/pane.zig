@@ -1052,9 +1052,6 @@ pub const Pane = struct {
         const old = self.faces.browser.take();
         // No browser face left to return to.
         self.editor_prev_face = .terminal;
-        // Unparenting synchronously emits sorter and selection signals that
-        // still use BrowserView. Free it, and remove its mux watch, only
-        // after that GTK destruction chain has completed (Slot.teardown).
         self.dropFace(old);
         // No face left to go back to.
         if (!self.widgets_dead) setBrowserBanner(self, false);

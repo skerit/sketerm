@@ -82,10 +82,12 @@ const selmod = @import("selection.zig");
 const tabsmod = @import("tabs.zig");
 const tabhost_mod = @import("../tabhost.zig");
 const facehost = @import("../facehost.zig");
+const sever_mod = @import("../sever.zig");
 const templates_mod = @import("templates.zig");
 const mountbypass = @import("mountbypass.zig");
 const viewsmod = @import("views.zig");
 const cast = @import("../../util/cast.zig");
+const gpa = @import("../../util/gpa.zig");
 const classicmenu = @import("classicmenu.zig");
 
 /// Constrained-presentation hooks for the file PICKER (src/ui/
@@ -324,12 +326,10 @@ pub const BrowserView = struct {
     bar_idle_src: c.guint = 0,
     /// Delayed pane close while the toolbar popover dismisses.
     close_pane_src: c.guint = 0,
-    /// Set from the root box's ::destroy. Closing a pane destroys the
-    /// browser's widgets IMMEDIATELY but defers `Pane.deinit` (and so
-    /// this view's deinit) -- a deferred callback scheduled before the
-    /// close would otherwise run against destroyed widgets.
+    /// Set when the browser's widgets go: a deferred callback scheduled
+    /// before that would otherwise run against destroyed widgets.
     widgets_dead: bool = false,
-    /// True only after the root's destroy signal has actually fired.
+    /// Whether `onRootDestroy` has run or is cut off.
     root_destroyed: bool = false,
     /// Toolbar width the collapsed cluster gives back, so expanding
     /// cannot immediately re-trip the collapse (hysteresis).
@@ -1099,24 +1099,36 @@ pub const BrowserView = struct {
         self.deinit();
     }
 
-    /// `widgets_dead` is the pane's verdict on its subtree. On the
-    /// ordinary path (severFaces) it is false and the root's ::destroy
-    /// fires later, during gtk_box_remove; on the last-resort path
-    /// from `Pane.deinit` it is true and GTK has finalized everything,
-    /// so the flag has to be honoured BEFORE the inline-rename cancel,
-    /// which otherwise writes its label and box.
+    /// `widgets_dead` is the pane's verdict on its subtree: true on the
+    /// last-resort path from `Pane.deinit` only, when GTK has finalized
+    /// everything.
     fn prepareDestroyCb(ctx: *anyopaque, widgets_dead: bool) void {
         const self: *BrowserView = @ptrCast(@alignCast(ctx));
+        // Before the inline-rename cancel, which writes its label and box.
         if (widgets_dead) self.widgets_dead = true;
+        self.sever();
+    }
+
+    /// The widgets are about to go, and perhaps only after this view was
+    /// freed (sever.zig): nothing of them calls it any more. Idempotent.
+    pub fn sever(self: *BrowserView) void {
         self.verifyInlineRenameTeardown(null, "view");
         self.cancelInlineRename(null);
         if (!self.widgets_dead) {
-            for (self.tabs.items) |tab| {
-                tab.releaseSorter();
-                @import("colview.zig").clearColumns(tab);
-            }
+            for (self.tabs.items) |tab| self.severTab(tab);
+            sever_mod.tree(self.root_box, &.{ self, &self.tabhost });
+            self.root_destroyed = true;
         }
         self.fenceWidgets();
+    }
+
+    /// The same for the widgets of one tab, which is freed next.
+    pub fn severTab(self: *BrowserView, tab: *BTab) void {
+        tab.releaseSorter();
+        @import("colview.zig").clearColumnsForGood(tab);
+        if (tab.usage) |usage| sever_mod.tree(usage.page, &.{usage});
+        sever_mod.tree(tab.page, &.{tab});
+        if (self.tabhost.tabOf(tab.page)) |whole| sever_mod.tree(whole, &.{tab});
     }
 
     /// The widget tree is gone or about to go: fence every deferred
@@ -1127,10 +1139,7 @@ pub const BrowserView = struct {
     /// the ones cancelled outright are those whose callbacks do not
     /// (retry timer and jobs tick end in `renderJobs`, the tab-switch
     /// idle writes `hidden_toggle`, the completion debounce reads
-    /// `path_entry`). Cancelling at the owner is CLAUDE.md mechanism
-    /// 2: the view outlives its widgets, and this is the one choke
-    /// point both the root's ::destroy and the pane's prepare-destroy
-    /// reach.
+    /// `path_entry`). `deinit` removes every source that is left.
     fn fenceWidgets(self: *BrowserView) void {
         self.widgets_dead = true;
         @import("ops.zig").cancelExternalPaste(self, null);
@@ -1659,7 +1668,7 @@ pub const BrowserView = struct {
         // it: buildUi sank its floating ref, so this view holds the only
         // one. Last, because everything above may still read the toggle.
         c.g_object_unref(@ptrCast(self.hidden_toggle));
-        self.allocator.destroy(self);
+        gpa.destroy(self.allocator, self);
     }
 
     /// One toolbar button, with THIS view as its user data. The shape

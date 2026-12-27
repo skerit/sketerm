@@ -677,10 +677,7 @@ pub const PickerWindow = struct {
 
     fn onCloseRequest(_: *c.GtkWindow, user: ?*anyopaque) callconv(.c) c.gboolean {
         const self = cast.userData(PickerWindow, user);
-        // The widget tree is about to die; fence the browser's
-        // destroy-time signal storm (sorter/selection callbacks) the
-        // same way Pane.prepareDestroyCb does.
-        self.view.widgets_dead = true;
+        self.view.sever();
         if (!self.delivered) {
             self.delivered = true;
             self.cb(self.cb_ctx, null);
@@ -712,14 +709,13 @@ pub const PickerWindow = struct {
         return 0;
     }
 
-    /// Programmatic cancel (e.g. the portal's Request.Close): fence
-    /// the browser BEFORE the widget tree dies -- GtkWindow dispose
+    /// Programmatic cancel (e.g. the portal's Request.Close): cut the
+    /// browser off BEFORE the widget tree dies -- GtkWindow dispose
     /// destroys children before emitting "destroy", so the destroy
-    /// handler's fence is too late for the teardown signal storm --
-    /// then destroy; the callback fires with null via the destroy
-    /// fence.
+    /// handler is too late for what they report -- then destroy; the
+    /// callback fires with null via that handler.
     pub fn cancel(self: *PickerWindow) void {
-        self.view.widgets_dead = true;
+        self.view.sever();
         c.gtk_window_destroy(self.window);
     }
 
@@ -737,7 +733,7 @@ pub const PickerWindow = struct {
             .name = name,
             .filter_index = if (self.active_filter < self.filters.len) self.active_filter else null,
         });
-        self.view.widgets_dead = true;
+        self.view.sever();
         c.gtk_window_destroy(self.window);
     }
 
@@ -784,7 +780,7 @@ pub const PickerWindow = struct {
         if (self.delivered) return;
         self.delivered = true;
         self.cb(self.cb_ctx, null);
-        self.view.widgets_dead = true;
+        self.view.sever();
         c.gtk_window_destroy(self.window);
     }
 

@@ -21,6 +21,9 @@
 //! it was typed in, and opens every path it is given. A trash that nothing was
 //! ever put in is empty, and looking does not make its folder.
 //!
+//! A pane with folder tabs closes by a key that goes to a row in it, or for a
+//! session, and the program goes on.
+//!
 //! State is read back with the `browser-rows` verification command.
 //! Screenshots land in zig-out/smoke-files-*.png.
 
@@ -502,6 +505,84 @@ fn emptyTrash() !void {
     try oneFolder();
 }
 
+/// Put a file browser with a tab on each of `names` beside the first one; its first tab is where the
+/// first one is. It is the `folder` of what follows.
+fn paneBeside(names: []const [*:0]const u8) !void {
+    try rig.action("new_browser_split");
+    const first = folder;
+    var wait = rig.within(10_000);
+    while (folder == first and wait.more()) for ((try rig.tabs())[0].panes) |pane| {
+        if (pane.id != first) folder = pane.id;
+    };
+    if (folder == first) return rig.fail("no second file browser beside the first", .{});
+    try call(rig.path("given", .{}), try std.mem.concat(rig.arena, [*:0]const u8, &.{ &.{"--here"}, names }));
+    try rig.tell(.{ .cmd = "focus", .pane = folder });
+    rig.settle();
+}
+
+/// Select the file in the folder on screen with a click, so that the next key goes to its row.
+fn rowClicked() !void {
+    const files: FilesPane = .init(rig.allocator, rig.app, rig.win, folder, rig.gui_sock);
+    const row = files.row("row.txt", 10_000) orelse return rig.fail("no row to click", .{});
+    try rig.app.click(rig.win, row.x, row.y, 1);
+    if (!files.selectedIs("row.txt", 10_000)) return rig.fail("the click selected nothing", .{});
+}
+
+/// Wait until `first` is the only pane, and see that it goes on.
+fn goesOn(what: []const u8, first: u32) !void {
+    folder = first;
+    var wait = rig.within(10_000);
+    var panes: usize = 0;
+    while (wait.more()) {
+        var status: c_int = 0;
+        if (rig.isOver(rig.pid, &status)) return rig.fail("{s}: the program ended with it, status {x}", .{ what, @as(c_uint, @bitCast(status)) });
+        panes = 0;
+        for ((rig.ask(struct { tabs: []const rig.Tab = &.{} }, .{ .cmd = "list" }) orelse continue).tabs) |tab| panes += tab.panes.len;
+        if (panes == 1) break;
+    } else return rig.fail("{s}: {d} panes are left, not one", .{ what, panes });
+    // What went left something behind for later, which has its turn as well.
+    rig.settle();
+    try takesKeys("the pane beside it closed");
+    rig.say("{s}: the other goes on", .{what});
+}
+
+/// A pane that closes takes its folder tabs along, and what they still had to do.
+fn panesClose() !void {
+    const first = folder;
+    const top = rig.path("given", .{});
+    // Two listings side by side with names that can be read.
+    try rig.resize(1500, 900);
+    for ([_][]const u8{ "one", "two" }) |name| _ = try rig.file(try std.fmt.allocPrint(rig.arena, "given/{s}/row.txt", .{name}), "");
+    for (0..2) |_| {
+        // The tab in front is not the last one: its end shows another.
+        try paneBeside(&.{ "one", "two" });
+        try shows(folder, "a pane with three folders", rig.path("given/one", .{}), 1, 3);
+        try press("ctrl+shift+alt+w");
+        try goesOn("a pane with three folders closed", first);
+    }
+    for (0..2) |_| {
+        // The key that closes the tab goes to a row in it. The one that closes the pane keeps the row of tabs
+        // until it is dealt with, and that counts its tabs again as they go.
+        try paneBeside(&.{"one"});
+        try call(top, &.{ "--here", "two" });
+        try shows(folder, "the last of three folders", rig.path("given/two", .{}), 2, 3);
+        try rowClicked();
+        try press("ctrl+w");
+        try press("ctrl+shift+alt+w");
+        try goesOn("a pane closed right after one of its folders", first);
+    }
+
+    try paneBeside(&.{ "one", "two" });
+    try shows(folder, "a pane that a session will take", rig.path("given/one", .{}), 1, 3);
+    try rowClicked();
+    try rig.tell(.{ .cmd = "new-durable-tab", .pane = folder });
+    var wait = rig.within(10_000);
+    while (wait.more()) if (listing(Folders, folder) == null) break;
+    rig.settle();
+    try press("ctrl+shift+alt+w");
+    try goesOn("a pane taken by a session", first);
+}
+
 /// Every ssh leads to a computer that greets at length, refuses the login and counts.
 fn refusingComputer() !void {
     const ssh = try rig.file("refusing-ssh", try std.fmt.allocPrint(rig.arena,
@@ -566,6 +647,10 @@ fn run() !void {
     // The trash is in there, and the user's own is not this rig's.
     _ = c.setenv("XDG_DATA_HOME", try rig.folder("data"), 1);
     try refusingComputer();
+    // What is used after it was freed often still looks right: fill it with
+    // nonsense, and end at what GTK says about that.
+    _ = c.setenv("GLIBC_TUNABLES", "glibc.malloc.perturb=165", 1);
+    _ = c.setenv("G_DEBUG", "fatal-criticals", 1);
     try rig.open("1600x1000");
     var back: [4096:0]u8 = undefined;
     if (c.getcwd(&back, back.len) == null or c.chdir(rig.path("files", .{})) != 0) return rig.fail("cannot go to the folder", .{});
@@ -592,6 +677,8 @@ fn run() !void {
     try panelBehind();
     rig.stage = "a panel in front of the folder";
     try panelInFront();
+    rig.stage = "a pane that closes";
+    try panesClose();
     rig.stage = "two windows";
     try firstWindowCloses();
     rig.say("PASS: a tab is a folder, and every window closes on its own", .{});

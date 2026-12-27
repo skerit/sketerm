@@ -53,6 +53,15 @@ replaced hand-copied detach lists that the editor face was never added to. Add a
 prepare-destroy is handed the pane's `widgets_dead` so the last-resort call cannot touch
 finalized widgets.
 
+**The widgets of a face can go after the face was freed.** GTK holds every widget from the target
+of a key or a click up until that event is dealt with, so a pane closed by a key in it is disposed
+after `Slot.teardown` returned. Notebooks, lists and column views report while they go (another
+page, a lost selection, an unbound row). A face or a tab with such widgets calls `sever.tree`
+(`src/ui/sever.zig`) in its prepare-destroy: it disconnects every handler below a widget that has
+the face as its data, and needs no list. Free the struct with `gpa.destroy`, which fills it with
+nonsense in the build the rigs run: otherwise a callback that comes too late reads what still
+looks right, and no test sees it.
+
 ## Widgets and their contexts
 
 **A struct that keeps a raw `GtkWidget*` past the widget tree's lifetime must OWN a reference to
@@ -79,7 +88,8 @@ answered by hand every time. Source comments cite these as "mechanism 1/2/3":
    `G_SIGNAL_MATCH_DATA`): for data that must OUTLIVE the widget or is shared by several widgets.
    Correct but *conditional*: it holds only if EVERY teardown path reaches the disconnect, so use
    it only where a single choke point guarantees that (the `severFaces` shape, `Pane.deinit`, a
-   face's own `deinit`). `panel/view.zig`, `imhost.zig`, `remotectl.zig`, `configwatch.zig`.
+   face's own `deinit`). `sever.zig` (a whole tree), `panel/view.zig`, `imhost.zig`,
+   `remotectl.zig`, `configwatch.zig`.
    Owning a reference to the widget is NOT a substitute: our ref need not be the last one, so the
    widget's `::destroy` can still fire frames after we are freed.
 3. **A liveness fence**: for callbacks that are not widget-attached at all and so have no widget

@@ -1083,7 +1083,7 @@ pub const BTab = struct {
         self.clearNavError();
         self.vs.deinit(a);
         self.sel.deinit(a);
-        a.destroy(self);
+        @import("../../util/gpa.zig").destroy(a, self);
     }
 };
 

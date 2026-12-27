@@ -28,6 +28,14 @@ pub const Process = struct {
     }
 };
 
+/// `allocator.destroy(ptr)` for what GTK callbacks point at. Freed memory
+/// keeps its content, so a callback that comes too late finds everything in
+/// order; in a checked build it finds nonsense and the rigs see it end.
+pub fn destroy(allocator: std.mem.Allocator, ptr: anytype) void {
+    if (checked) @memset(std.mem.asBytes(ptr), 0xaa);
+    allocator.destroy(ptr);
+}
+
 /// Give every buffer over 1 MiB back to the kernel when it is freed. A
 /// long-lived session worker builds a snapshot of tens of MB per attach,
 /// and glibc otherwise raises its own threshold after the first one and

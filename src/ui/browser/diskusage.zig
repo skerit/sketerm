@@ -6,6 +6,7 @@ const model_mod = @import("../../filebrowser/diskusage.zig");
 const format = @import("../../filebrowser/format.zig");
 const toolbtn = @import("../toolbtn.zig");
 const iconload = @import("../iconload.zig");
+const sever = @import("../sever.zig");
 
 const BTab = @import("types.zig").BTab;
 const BrowserView = @import("view.zig").BrowserView;
@@ -542,6 +543,8 @@ pub fn forget(tab: *BTab) void {
         self.render_source = 0;
     }
     if (tab.view.widgets_dead) return;
+    // A row of it that has the keyboard outlives the page.
+    sever.tree(self.page, &.{self});
     c.gtk_widget_set_visible(tab.listing_box, 1);
     if (c.gtk_widget_get_parent(self.page)) |parent| c.gtk_box_remove(@ptrCast(parent), self.page);
     if (tab.view.currentTab() == tab) tab.view.syncPathEntry(tab);

@@ -479,7 +479,10 @@ cannot touch a widget subtree GTK has already finalized.
 
 Teardown order for a closing pane:
 
-1. `severFaces()` while the widgets are still alive.
+1. `severFaces()` while the widgets are still alive. It frees the faces.
+   Their widgets may live on until the key or click that closed the pane
+   is dealt with, so a face whose widgets report as they go cuts them off
+   first (`src/ui/sever.zig`).
 2. `Terminal.clearSinks()` calls `closePanelOrigin` to retire the
    attachment and panel work, then `clearSinksForRewire` to disconnect
    pane callbacks. The terminal token still resolves at this point.

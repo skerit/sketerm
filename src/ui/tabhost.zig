@@ -206,8 +206,6 @@ pub const TabHost = struct {
         c.gtk_notebook_set_scrollable(@ptrCast(notebook), 1);
         c.gtk_widget_set_hexpand(notebook, 1);
         c.gtk_widget_set_vexpand(notebook, 1);
-        for ([_][*:0]const u8{ "page-added", "page-removed", "page-reordered" }) |signal|
-            _ = c.g_signal_connect_data(notebook, signal, @ptrCast(&onTabsRenumbered), null, null, c.G_CONNECT_AFTER);
         return .{ .allocator = allocator, .notebook = @ptrCast(@alignCast(notebook)) };
     }
 
@@ -224,10 +222,11 @@ pub const TabHost = struct {
         cast.userData(TabLabel, user).nameTab();
     }
 
-    fn onTabsRenumbered(nb: *c.GtkNotebook, _: *c.GtkWidget, _: c_uint, _: ?*anyopaque) callconv(.c) void {
-        var i: c_int = 0;
-        while (c.gtk_notebook_get_nth_page(nb, i)) |page| : (i += 1) {
-            const box = c.gtk_notebook_get_tab_label(nb, page) orelse continue;
+    fn onTabsRenumbered(_: *c.GtkNotebook, _: *c.GtkWidget, _: c_uint, user: ?*anyopaque) callconv(.c) void {
+        const self = cast.userData(TabHost, user);
+        var i: usize = 0;
+        while (self.pageAt(i)) |page| : (i += 1) {
+            const box = self.labelOf(page) orelse continue;
             const handle = c.g_object_get_data(@ptrCast(@alignCast(box)), "sketerm-tabhandle") orelse continue;
             cast.userData(TabLabel, handle).nameTab();
         }
@@ -403,12 +402,17 @@ pub const TabHost = struct {
     }
 
     /// Wire the strip's empty-area gestures (right-click for the
-    /// consumer's menu, double-click for a new tab) and the
-    /// page-reordered relay. Install once, after the callbacks are
-    /// set and the host struct sits at its stable address.
+    /// consumer's menu, double-click for a new tab) and what a notebook
+    /// tells about its pages. Install once, before the first page, after
+    /// the callbacks are set and the host struct sits at its stable
+    /// address, which is the data `sever.tree` finds these handlers by.
     pub fn installStripGestures(self: *TabHost) void {
         const nb: *c.GtkWidget = self.widget();
-        if (self.strip) |*strip| strip.bind(self) else _ = c.g_signal_connect_data(nb, "page-reordered", @ptrCast(&onPageReordered), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+        if (self.strip) |*strip| strip.bind(self) else {
+            _ = c.g_signal_connect_data(nb, "page-reordered", @ptrCast(&onPageReordered), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
+            for ([_][*:0]const u8{ "page-added", "page-removed", "page-reordered" }) |signal|
+                _ = c.g_signal_connect_data(nb, signal, @ptrCast(&onTabsRenumbered), @ptrCast(self), null, c.G_CONNECT_AFTER);
+        }
         const rclick = c.gtk_gesture_click_new();
         c.gtk_gesture_single_set_button(@ptrCast(rclick), 3);
         _ = c.g_signal_connect_data(rclick, "pressed", @ptrCast(&onStripRightClick), @ptrCast(self), null, c.G_CONNECT_DEFAULT);

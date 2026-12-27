@@ -2307,8 +2307,7 @@ pub fn buildButton(self: *BrowserView, bar: *c.GtkWidget) void {
 
     c.gtk_popover_set_child(@ptrCast(popover), content);
     c.gtk_menu_button_set_popover(@ptrCast(btn), popover);
-    // The view outlives its widgets and renderJobs fences on
-    // `widgets_dead`, so these need no destroy notify (mechanism 2).
+    // Cut off by `BrowserView.sever` (mechanism 2).
     _ = c.g_signal_connect_data(popover, "show", @ptrCast(&onPopoverShow), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
     _ = c.g_signal_connect_data(popover, "closed", @ptrCast(&onPopoverClosed), @ptrCast(self), null, c.G_CONNECT_DEFAULT);
 

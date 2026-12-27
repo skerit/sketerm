@@ -11,6 +11,8 @@
 //! runs, then the widget leaves the wrapper box (only while the widget
 //! tree is alive), and only then `deinit` frees the face's state —
 //! unparenting synchronously emits signals the face still answers.
+//! Closed by a key or a click inside it, the widgets go after `deinit`: a
+//! face they report to then cuts them off in `prepare_destroy` (sever.zig).
 
 const c = @import("../c.zig").c;
 
