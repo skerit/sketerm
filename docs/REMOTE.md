@@ -43,10 +43,18 @@ artifacts cost no extra round trip. Remote requirements are just a POSIX
 `SKETERM_SSH` transport wrappers retain their historical argv by default. Set
 `SKETERM_MUX_PORTABLE` explicitly to opt such a wrapper into deployment.
 
-An already-running remote daemon is deliberately not replaced: its PTYs and
-forwarded-app state remain intact. The newly deployed binary is used when no
-daemon is running, such as after a reboot. There is currently no live session
-handover between daemon builds.
+Opening a terminal never replaces a remote daemon that already runs: that
+would cut the connection of every window that works there. The newly deployed
+binary is used when no daemon is running, such as after a reboot, or when the
+old daemon hands over to it. The file manager asks an older daemon for that when
+it connects; `sketerm mux server handover` asks on purpose, also a newer one,
+and says what it did or what is in the way.
+
+Sessions run on through a handover: each has a process of its own, which the new
+daemon takes over and which keeps the build it was started with until it ends.
+A daemon stays while it does work itself that would be lost, such as a copy or a
+port forward, and one from before handovers existed goes only when it is idle.
+`docs/lifecycle.md` ("Broker restarts") has the details.
 
 Manual deployment remains available when automatic deployment is unsuitable.
 The portable build is one static binary that runs on any Linux host matching
@@ -102,6 +110,7 @@ sketerm mux server          # TUI picker: list/attach/create/kill sessions
 sketerm mux ssh:server      # force the SSH-pipe transport
 sketerm mux tor:server      # force an SSH leg routed through Tor (below)
 sketerm mux server list     # scriptable variants: list | attach <name> | new | kill <name>
+sketerm mux server handover # replace the running daemon, keep its sessions
 ```
 
 The remote daemon is one process per user per host, started on demand by
