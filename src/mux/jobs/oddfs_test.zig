@@ -433,6 +433,14 @@ test "a cut that finds its copy forgotten says that the disk refused it, and goe
     );
 }
 
+test "a part beside its whole file does not stop a cut for good" {
+    try expect(other_box ++ broken_off ++
+        \\many s/p; mkdir late; between='echo part > "$(echo late/.sketerm-copy-*)/7.skpart"'
+        \\broken SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy s/p late/p "$new,\"dst_host\":\"ssh:box\""; ls -A s late; ls -A late/p | wc -l
+        \\
+    , "done\nlate:\np\n\ns:\n24\n");
+}
+
 test "a copy to a computer that restarts meanwhile says done only if everything is there" {
     try expect(other_box ++
         \\many new; ln -s 1 new/link; mkdir to

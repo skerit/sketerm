@@ -2471,7 +2471,10 @@ const CrossCopy = struct {
         while (i > 0) {
             i -= 1;
             const item = &have.items.items[i];
-            if (manifest.wants(item)) continue;
+            // A part beside the whole file is of no use to that, and nobody would take it away later.
+            const whole = if (std.mem.endsWith(u8, item.rel, PART_SUFFIX)) item.rel[0 .. item.rel.len - PART_SUFFIX.len] else "";
+            const idle = whole.len > 0 and have.indexOf(whole) != null and manifest.indexOf(item.rel) == null;
+            if (manifest.wants(item) and !idle) continue;
             var path_buf: [4096]u8 = undefined;
             const path = treePath(&path_buf, stage, item.rel) orelse {
                 self.fail("destination staging path is too long: {s}", .{tailOf(stage)});
