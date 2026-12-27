@@ -21,8 +21,12 @@ cross-origin ones that swap the renderer. Every perf result reports the rate
 the helper says is ACTIVE (`cpu_throttle`), so two runs are never compared
 across different rates unknowingly.
 
-Measured (smoke-mcp stage wp): a fixed busy loop took 29.3 ms at 1x, 80.8 ms
-at 4x, and 80.4 ms at 4x after a cross-origin navigation.
+Measured on a quiet machine: at 4x the main thread did 4.1 times less work than
+a worker of the same page at the same moment, also after a cross-origin
+navigation, whose very first script already ran throttled. smoke-mcp's WEBPERF
+compares that way because two timings of a loop, first at 1x and then at 4x,
+also show what else the machine was doing: their ratio was anything from 1.3 to
+9 while other programs came and went.
 
 ## `web_perf`
 

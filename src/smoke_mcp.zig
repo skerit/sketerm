@@ -6297,11 +6297,28 @@ fn evalNum(arena: std.mem.Allocator, m: *Mcp, body: []const u8, comptime what: [
     };
 }
 
-/// The fastest of three runs of a fixed busy loop, in ms of the page's own clock.
-fn busyMs(arena: std.mem.Allocator, m: *Mcp) f64 {
-    var best: f64 = std.math.inf(f64);
-    for (0..3) |_| best = @min(best, evalNum(arena, m, "const t=performance.now();let s=0;for(let i=0;i<20000000;i++)s+=i%3;window.__sink=s;return performance.now()-t;", "busy loop"));
-    return best;
+/// How many times slower the page's main thread is than a worker of the same
+/// page: the middle of nine windows of 100 ms. `cpu_throttle` holds back only
+/// the main thread, and both run at the same moment, so whatever else the
+/// machine does takes from both; a loop timed at 1x and again at 4x compares
+/// two moments (56 ms and 117 ms once, for a loop of 20 ms). The work is a call
+/// into the engine's own code: a loop in script changes speed with V8's tiers.
+fn mainThreadSlowdown(arena: std.mem.Allocator, m: *Mcp, comptime what: []const u8) f64 {
+    const body =
+        "const f=()=>{const d=new Float64Array(100000);return ms=>{const at=[],end=Date.now()+ms;" ++
+        "do{d.indexOf(1);at.push(performance.timeOrigin+performance.now())}while(Date.now()<end);return at}};" ++
+        "const w=new Worker(URL.createObjectURL(new Blob(['const run=('+f+')();onmessage=e=>{postMessage(0);postMessage(run(e.data))}'])));" ++
+        "const next=()=>new Promise((ok,no)=>{w.onmessage=e=>ok(e.data);w.onerror=e=>no(new Error(e.message))});" ++
+        "const run=f(),out=[];for(let n=0;n<9;n++){w.postMessage(150);await next();const theirs=next(),mine=run(100),t=await theirs;" ++
+        "const a=mine[0],b=mine[mine.length-1];out.push(t.filter(x=>x>a&&x<=b).length/Math.max(1,mine.length-1))}" ++
+        "w.terminate();return out.sort((x,y)=>x-y);";
+    const result = capSc(arena, m.callTool("web_eval", "{\"timeout_ms\":60000,\"body\":\"" ++ body ++ "\"}"), what, false);
+    const windows = result.get("value").?.object.get("value").?;
+    if (windows != .array or windows.array.items.len != 9) fail(what ++ ": not nine windows");
+    const v = windows.array.items;
+    const middle = jnum(v[4]);
+    std.debug.print("smoke-mcp: MEASURED a worker is {d:.2}x as fast as the main thread, {s} (windows {d:.2} to {d:.2})\n", .{ middle, what, jnum(v[0]), jnum(v[8]) });
+    return middle;
 }
 
 /// Stage wp: web_perf, web_cpu_profile (with source maps) and cpu_throttle
@@ -6328,19 +6345,14 @@ fn webPerfStage(allocator: std.mem.Allocator, exe: [*:0]const u8, rt: [:0]const 
         }
     }
 
-    // (1) cpu_throttle: a fixed loop is >= 2.5x slower at 4x, before and after a cross-origin navigation.
-    _ = capSc(arena, m.callTool("web_perf", "{\"cpu_throttle\":1}"), "throttle off", false);
-    const base = busyMs(arena, &m);
+    // (1) cpu_throttle: at 4x the main thread is >= 2.5x slower, also after a cross-origin navigation; at 1x again it is not.
     const set = capSc(arena, m.callTool("web_perf", "{\"cpu_throttle\":4}"), "throttle 4", false);
     if (jnum(set.get("cpu_throttle") orelse fail("web_perf has no cpu_throttle")) != 4) fail("web_perf does not echo the active cpu_throttle 4");
-    const slow = busyMs(arena, &m);
-    std.debug.print("smoke-mcp: MEASURED busy loop {d:.1}ms at 1x, {d:.1}ms at 4x ({d:.2}x)\n", .{ base, slow, slow / base });
-    if (slow < base * 2.5) fail("cpu_throttle 4 did not slow the page's busy loop 2.5x");
+    if (mainThreadSlowdown(arena, &m, "at 4x") < 2.5) fail("cpu_throttle 4 did not slow the page's main thread 2.5x");
     _ = capSc(arena, m.callTool("web_navigate", std.fmt.bufPrint(&args_buf, "{{\"url\":\"http://localhost:{d}/page\",\"snapshot\":\"none\"}}", .{http.lis.port}) catch unreachable), "cross-origin navigate", false);
-    const after = busyMs(arena, &m);
-    std.debug.print("smoke-mcp: MEASURED busy loop after a cross-origin navigation {d:.1}ms ({d:.2}x)\n", .{ after, after / base });
-    if (after < base * 2.5) fail("cpu_throttle was lost across a cross-origin navigation");
+    if (mainThreadSlowdown(arena, &m, "at 4x after a cross-origin navigation") < 2.5) fail("cpu_throttle was lost across a cross-origin navigation");
     _ = capSc(arena, m.callTool("web_perf", "{\"cpu_throttle\":1}"), "throttle off again", false);
+    if (mainThreadSlowdown(arena, &m, "at 1x again") >= 2.5) fail("cpu_throttle 1 left the page's main thread slowed down");
 
     // (2) web_perf: N forced layouts and new nodes between two calls; one key set.
     const first = capSc(arena, m.callTool("web_perf", "{}"), "perf first", false);
