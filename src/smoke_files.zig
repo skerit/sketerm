@@ -414,6 +414,9 @@ fn severalFolders() !void {
     try call(top, &.{ "--here", "one", "two" });
     try shows(folder, "--here", one, 1, 3);
     try oneFolder();
+    try call(top, &.{ "--here", "./Notes:" });
+    try shows(folder, "--here, a name that ends in a colon", rig.path("given/Notes:", .{}), 1, 2);
+    try oneFolder();
     try call(top, &.{ "--tab", "one", "two" });
     const pane = for (try rig.tabsReach(2)) |tab| {
         if (tab.panes.len > 0 and tab.panes[0].id != folder) break tab.panes[0].id;

@@ -326,10 +326,10 @@ pub fn editorInPane(allocator: std.mem.Allocator, here: bool, spec: ?[]const u8)
 
 pub fn browserInPane(allocator: std.mem.Allocator, here: bool, specs: []const []const u8) u8 {
     const flag: [*:0]const u8 = if (here) "--here" else "--tab";
-    // A command holds the bytes of the name, like an argument.
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
-    const names = @import("../util/rawname.zig").bytesIn(arena.allocator(), specs) catch return 1;
+    const names = arena.allocator().alloc([]const u8, specs.len) catch return 1;
+    for (names, specs) |*name, spec| name.* = @import("../filebrowser/entry.zig").sentAs(arena.allocator(), spec) catch return 1;
     var req: protocol.Request = .{
         .cmd = if (here) "browser-here" else "new-browser-tab",
         .data = if (names.len > 0) names[0] else null,

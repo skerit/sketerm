@@ -123,14 +123,27 @@ pub fn forwarded(arena: std.mem.Allocator, args: []const []const u8, cwd: ?[]con
     for (args, out, 0..) |a, *to, i| {
         const at = if (i < start) null else locationIn(args, i);
         const text = if (at) |it| blk: {
-            const bytes = try rawname.toBytes(arena, try locationAlloc(arena, it.arg, cwd));
-            // An older one takes `local:/x:` for a computer.
+            const spec = try locationAlloc(arena, it.arg, cwd);
+            if (it.flag.len == 0) break :blk try sentAs(arena, spec);
+            // What is selected can be a file, and its window shows this computer.
+            const bytes = try rawname.toBytes(arena, spec);
             const plain = if (std.mem.startsWith(u8, bytes, "local:")) bytes["local:".len..] else bytes;
             break :blk try std.mem.concat(arena, u8, &.{ it.flag, plain });
         } else a;
         to.* = (try arena.dupeSentinel(u8, text, 0)).ptr;
     }
     return out;
+}
+
+/// The folder of `spec` as bytes for a program that may be of 0.2.6. That one
+/// takes a name with a colon at its end for a computer's, so there a slash
+/// follows. It would look for a path without `local:` on the computer that its
+/// tab shows, and knows a computer named by its socket only without a path.
+pub fn sentAs(arena: std.mem.Allocator, spec: []const u8) ![]const u8 {
+    var buf: [paths.SPEC_BUF_LEN]u8 = undefined;
+    const bytes = try rawname.toBytes(arena, parentIfFile(&buf, spec));
+    if (std.mem.startsWith(u8, bytes, "sock:") and std.mem.endsWith(u8, bytes, ":/")) return bytes[0 .. bytes.len - 1];
+    return if (std.mem.endsWith(u8, bytes, ":")) try std.mem.concat(arena, u8, &.{ bytes, "/" }) else bytes;
 }
 
 /// Index of the first argument after the word that makes this a files
@@ -423,8 +436,8 @@ test "files entry: the running program gets every location as this one reads it"
     var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const typed = [_][]const u8{ "sketerm", "files", ".", "./caf\xe9", "box:/var", "file:///a%20b", "--select=x", "--config", "x.conf", "--new-window" };
-    const sent = [_][]const u8{ "sketerm", "files", "/srv/Notes:", "/srv/Notes:/caf\xe9", "box:/var", "/a b", "--select=/srv/Notes:/x", "--config", "x.conf", "--new-window" };
+    const typed = [_][]const u8{ "sketerm", "files", ".", "./caf\xe9", "box:/var", "box:/Notes:", "sock:/run/mux.sock:", "file:///a%20b", "--select=x", "--select=./x:", "--config", "x.conf", "--new-window" };
+    const sent = [_][]const u8{ "sketerm", "files", "local:/srv/Notes:/", "local:/srv/Notes:/caf\xe9", "box:/var", "box:/Notes:/", "sock:/run/mux.sock:", "local:/a b", "--select=/srv/Notes:/x", "--select=/srv/Notes:/x:", "--config", "x.conf", "--new-window" };
     const argv = try forwarded(arena, &typed, "/srv/Notes:");
     try t.expectEqual(sent.len, argv.len);
     for (sent, argv) |want, got| try t.expectEqualStrings(want, std.mem.span(got.?));
