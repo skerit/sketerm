@@ -412,6 +412,13 @@ const CrossCopy = struct {
     /// acknowledged so far. Giving up marks the attempt retryable, so
     /// the client ledger's transport policy takes over.
     fn reconnect(self: *CrossCopy, side: Side) bool {
+        if (self.redial(side)) return true;
+        // Else what was answered to an older question ("not there") would be taken for the answer to this one.
+        self.fsOf(side).setErr("");
+        return false;
+    }
+
+    fn redial(self: *CrossCopy, side: Side) bool {
         if (self.reconnects >= RECONNECT_BUDGET) {
             self.retryable_transport = true;
             self.fail("{s} host {s} kept dropping ({d} reconnects)", .{
@@ -2181,7 +2188,8 @@ const CrossCopy = struct {
     fn ownEntry(self: *CrossCopy, path: []const u8, folder: ?[]const u8) ?bool {
         // Opened for writing, a layer over the source gets a copy of its own, of the text too. A link that the server
         // follows leads nowhere now that the source is aside; it could not even get its name back.
-        _ = self.dst.write(path, 0, "", .{}) catch if (isNoEnt(self.dst) or self.diskOf(.dst, path).overlay) return false;
+        _ = self.dst.write(path, 0, "", .{}) catch |err|
+            if (!isTransportError(err) and (isNoEnt(self.dst) or self.diskOf(.dst, path).overlay)) return false;
         var buf: [2][4096]u8 = undefined;
         const hidden = asideName(path, &buf[0]) orelse return false;
         self.dst.lazy = true;
@@ -3462,6 +3470,18 @@ test "cross-copy source deletion recognizes idempotent NOENT" {
     try std.testing.expect(CrossCopy.noEntDetail("NOENT"));
     try std.testing.expect(CrossCopy.noEntDetail("delete failed: NOENT"));
     try std.testing.expect(!CrossCopy.noEntDetail("NOTEMPTY"));
+}
+
+test "a computer that does not answer any more has not said that something is gone" {
+    const t = std.testing;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    _ = c.close(pair[1]);
+    var src = fsdrive.Fs.initConn(t.allocator, .{ .allocator = t.allocator, .fd = pair[0] });
+    defer src.deinit();
+    src.setErr("NOENT");
+    var copy = CrossCopy{ .allocator = t.allocator, .src = &src, .dst = undefined, .src_host = "box", .dst_host = "", .reconnects = RECONNECT_BUDGET };
+    try t.expectEqual(null, copy.present(.src, "/f"));
 }
 
 test "cross-copy terminal errors classify permanent and transport failures" {
