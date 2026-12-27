@@ -250,6 +250,8 @@ const Tab = struct {
     const H = 24;
 
     fn init() Tab {
+        // Before GTK is initialised GSK (4.16) knows no nodes, and ends the program.
+        _ = c.gsk_color_node_get_type();
         const all = rect(0, 0, W, H);
         const back = c.gsk_color_node_new(&.{ .red = 0.1, .green = 0.1, .blue = 0.3, .alpha = 1 }, &all).?;
         defer c.gsk_render_node_unref(back);
