@@ -744,6 +744,20 @@ pub fn clearColumns(tab: *BTab) void {
     }
 }
 
+/// `clearColumns` for a tab that is freed right after. The cell that has the
+/// keyboard lives until the key that closes the tab is dealt with, and its
+/// unbind would look into the tab.
+pub fn clearColumnsForGood(tab: *BTab) void {
+    const cols = c.gtk_column_view_get_columns(tab.colview);
+    for (0..c.g_list_model_get_n_items(cols)) |i| {
+        const col = c.g_list_model_get_item(cols, @intCast(i)) orelse continue;
+        defer c.g_object_unref(col);
+        const factory = c.gtk_column_view_column_get_factory(@ptrCast(@alignCast(col))) orelse continue;
+        _ = c.g_signal_handlers_disconnect_matched(@ptrCast(factory), c.G_SIGNAL_MATCH_FUNC, 0, 0, null, @ptrCast(@constCast(&onNameUnbind)), null);
+    }
+    clearColumns(tab);
+}
+
 /// Auto-width Name consumes spare room. Once the user gives Name an
 /// explicit width, NO column expands: surplus room stays blank at the
 /// right, like Nemo. Handing the surplus to the last visible column
