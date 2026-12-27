@@ -24973,10 +24973,15 @@ is `zig fmt`-clean under 0.16.
 ## 2026-12-27: `sketerm files` with relative paths, several folders and an empty trash
 
 - `sketerm files .` opened home, or nothing while a file manager was open. The process that is
-  called makes every path a full one (`entry.collect`, `entry.forwarded`), so an older program that
-  runs opens it too. `box:/x` stays another computer; a folder called `box:` is `./box:`.
-- `local:/x/Notes:` was read as a computer because of the colon at its end (`model.hostOnlySpec`).
+  called makes every path a full one in one spelling (`one/../two` is `two`, unless `one` is a
+  link), and says it so that a running 0.2.6 opens it too (`entry.collect`, `entry.sentAs`).
+- `box:/x` is another computer and `./box:` a folder. `local:/x/Notes:` was read as a computer, and
+  `sock:/x.sock:` as one called `sock` (`model.hostLen`). `files` is the command only as the first
+  word, and the value of `--config` is no document for `edit`, `view` and `web`.
 - Every folder given gets a tab, the first in front, also with `--here` and `--tab` (`more` on the
-  control socket). A path that is not there gets a tab that says so.
+  control socket). One that is not there says so, and lives once it is there: the daemon keeps no
+  view of a folder that it refused, so a refresh opens it anew (`Dir.unopened`).
 - The trash of somebody who never threw anything away says "The trash is empty" and fills when the
-  first thing comes. Looking makes no folder (`FsView.waits` in the daemon).
+  first thing comes. Looking makes no folder (`FsView.waits` in the daemon). When the folder for
+  data is away, as with a disk, it is an error.
+- Ctrl+W in a tab whose row had the keyboard read that tab after it was freed.

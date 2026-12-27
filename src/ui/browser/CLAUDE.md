@@ -239,11 +239,13 @@ replaces the real mount table (the `FILES_BYPASS` e2e stage uses it).
 the one rule); `HostConn.trashSpec` opens it, and a daemon too old to say gets the same rule applied
 to the home it reported. No program makes the trash's folder before something is thrown away, so the
 daemon answers a view of its own trash that is not there with an empty listing, watches the nearest
-folder above it and sends `resync` when it comes (`FsView.waits`); a trash that is there and cannot
-be read stays an error. **Templates are listed through the daemon** (`templates.Cache` on each
-`HostConn`, refreshed on every New-menu open); the GUI's own opendir survives only for a daemon that
-reports no templates dir. **Compare/Sync never deletes silently**: every mirror deletion is listed
-in one confirmation and goes to that host's trash.
+folder above it and sends `resync` when it comes (`FsView.waits`). A trash that is there and cannot
+be read stays an error, and so does one whose folder for data is away (`fsserve.isOwnTrash`).
+**The daemon keeps no view of a folder that it refused to open** (`Dir.unopened`): `refreshDir`
+subscribes it anew, as a `list` would show it once and never again. **Templates are listed through
+the daemon** (`templates.Cache` on each `HostConn`, refreshed on every New-menu open); the GUI's own
+opendir survives only for a daemon that reports no templates dir. **Compare/Sync never deletes
+silently**: every mirror deletion is listed in one confirmation and goes to that host's trash.
 
 State files live in the state dir, resolved ONLY through `util/xdg.zig` (`$XDG_STATE_HOME/sketerm`,
 else `~/.local/state/sketerm`, never a `/tmp` fallback): `places.json` (bookmarks+labels, recent,
