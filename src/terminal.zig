@@ -1410,7 +1410,8 @@ pub const Terminal = struct {
         // A lent file-service lane pins the transport like a transfer does:
         // its open views live on this connection, not on the upgraded one.
         if (remote.upload != null or remote.download != null or remote.pending_record != 0 or remote.fs_lease != null) return 0;
-        if (job.control) {
+        // Another window may have taken control while this waited.
+        if (job.control and self.has_control) {
             if (job.conn) |*candidate| {
                 candidate.setNonBlocking();
                 candidate.queueFrame(.control_req, "{\"op\":\"takeover\"}") catch return 0;
@@ -4387,6 +4388,38 @@ test "a move to a better connection does nothing twice that the program did whil
     try rig.feedAt(10, &.{bell});
     try t.expectEqual(@as(u32, 5), rig.bells);
     try t.expect(rig.states.eql(.empty));
+}
+
+test "a move to a better connection takes control along only while this window has it" {
+    const t = std.testing;
+    for ([_]bool{ true, false }) |still| {
+        var rig: FrameRig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        rig.remote.origin_id = @constCast("0123456789abcdef0123456789abcdef");
+        var pair: [2]c_int = undefined;
+        try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
+        rig.remote.conn.fd = pair[0];
+        defer _ = c.close(pair[1]);
+        defer rig.term.dropTransport();
+        var now: std.ArrayList(u8) = .empty;
+        defer now.deinit(t.allocator);
+        try rig.snapshot(&now, rig.term.screen);
+
+        const job = rig.term.makeReconnectJob(true) orelse return error.NoJob;
+        defer job.destroy();
+        try t.expect(job.control);
+        rig.term.has_control = still;
+        var better: [2]c_int = undefined;
+        try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&better));
+        defer _ = c.close(better[1]);
+        job.conn = .{ .allocator = std.heap.c_allocator, .fd = better[0], .proto = mux_wire.PROTO_VERSION };
+        job.snapshot = try std.heap.c_allocator.dupe(u8, now.items);
+        _ = rig.term.finishTransportUpgrade(job);
+        try t.expectEqual(better[0], rig.remote.conn.fd);
+        var sent: [64]u8 = undefined;
+        try t.expectEqual(still, c.recv(better[1], &sent, sent.len, c.MSG_DONTWAIT) > 0);
+    }
 }
 
 test "a reset and a clear ask the session's daemon, or do this window where they cannot" {
