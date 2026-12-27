@@ -435,6 +435,54 @@ fn madeAgain(r: *Rig) void {
     }
 }
 
+/// Deleted on the other side as well, but known here from a look alone.
+fn madeAgainAfterLook(r: *Rig) void {
+    writeFile(r.src, "seen", "theirs\n");
+    if (!exists(r.mnt, "seen")) fail("look at a file");
+    if (c.unlink(at(r.src, "seen").ptr) != 0) fail("delete a file that was looked at");
+    writeFile(r.mnt, "seen", "ours\n");
+    expectFile(r, "seen", "ours\n", "a file made again after a look");
+    if (c.unlink(at(r.mnt, "seen").ptr) != 0) fail("unlink a file made again after a look");
+}
+
+const FOLDER = c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC;
+
+/// Look at `name` in an open folder, or at what is open itself, until the kernel's memory of it is over.
+fn expectMissing(fd: c_int, name: ?[:0]const u8) void {
+    const until = nowMs() + WAIT_MS;
+    var st: c.struct_stat = undefined;
+    while ((if (name) |n| c.fstatat(fd, n.ptr, &st, c.AT_SYMLINK_NOFOLLOW) else c.fstat(fd, &st)) == 0) {
+        if (nowMs() > until) fail("a part of a deleted tree is still there");
+        _ = c.usleep(10_000);
+    }
+    if (errno() == c.ENOENT) return;
+    std.debug.print(RIG ++ ": {s}: errno {d}\n", .{ name orelse "(open)", errno() });
+    fail("a part of a deleted tree is not reported as missing");
+}
+
+/// `rm`, `du` and `rsync` hold the folders of a tree open and ask for names in them. When the other side deletes
+/// the tree meanwhile, they go on after "No such file" and after nothing else.
+fn walked(r: *Rig) void {
+    if (c.mkdir(at(r.src, "tree").ptr, 0o755) != 0 or c.mkdir(at(r.src, "tree/sub").ptr, 0o755) != 0) fail("make a tree");
+    writeFile(r.src, "tree/theirs", "theirs\n");
+    const tree = c.open(at(r.mnt, "tree").ptr, FOLDER);
+    const sub = c.openat(tree, "sub", FOLDER);
+    writeFile(r.mnt, "tree/ours", "ours\n");
+    const held = c.openat(tree, "ours", c.O_RDWR | c.O_CLOEXEC);
+    if (tree < 0 or sub < 0 or held < 0 or !exists(r.mnt, "tree/theirs")) fail("open the tree");
+    for ([_][]const u8{ "tree/theirs", "tree/ours" }) |name| if (c.unlink(at(r.src, name).ptr) != 0) fail("delete a file of the tree");
+    for ([_][]const u8{ "tree/sub", "tree" }) |name| if (c.rmdir(at(r.src, name).ptr) != 0) fail("delete a folder of the tree");
+
+    for ([_]c_int{ held, sub, tree }) |fd| expectMissing(fd, null);
+    for ([_][:0]const u8{ "theirs", "ours", "sub" }) |name| expectMissing(tree, name);
+    if (c.unlinkat(tree, "theirs", 0) != -1 or errno() != c.ENOENT) fail("delete a file that is gone");
+    if (c.unlinkat(tree, "sub", c.AT_REMOVEDIR) != -1 or errno() != c.ENOENT) fail("delete a folder that is gone");
+    if (c.openat(tree, ".", FOLDER) != -1 or errno() != c.ENOENT) fail("open a folder that is gone");
+    if (c.ftruncate(held, 1) != -1 or errno() != c.ENOENT) fail("cut an open file that is gone");
+    if (c.fsync(held) != -1 or errno() != c.ENOENT) fail("sync an open file that is gone");
+    for ([_]c_int{ held, sub, tree }) |fd| _ = c.close(fd);
+}
+
 const Looks = struct {
     stop: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
@@ -478,7 +526,7 @@ fn savedOver(r: *Rig) void {
     }
     endLooks(looker, looks);
     var buf: [4096]u8 align(4096) = undefined;
-    if (c.pread(old, &buf, buf.len, 0) != -1 or errno() != c.ESTALE) fail("the old file, still open, got another error");
+    if (c.pread(old, &buf, buf.len, 0) != -1) fail("the old file, still open, was read as the new one");
     _ = c.close(old);
     if (c.unlink(at(r.mnt, "conf").ptr) != 0) fail("unlink the replaced file");
 }
@@ -731,7 +779,7 @@ fn permissions(r: *Rig, relay: cutrelay.Relay, old: bool) void {
     if (c.unlink(at(r.src, "key").ptr) != 0) fail("unlink the open key");
     const wrote = c.pwrite(fd, "again", 5, 0);
     if (old) {
-        if (wrote != -1 or errno() != c.ESTALE or exists(r.src, "key")) fail("a deleted key came back over an older daemon");
+        if (wrote != -1 or errno() != c.ENOENT or exists(r.src, "key")) fail("a deleted key came back over an older daemon");
     } else {
         if (wrote != 5) fail("write to the deleted key");
         expectMode(r, "key", 0o640, "a deleted key that was written again");
@@ -1320,6 +1368,9 @@ pub fn main() u8 {
     basics(r.allocator, r.src, r.mnt);
     stage("a name whose file was deleted on the other side");
     madeAgain(&r);
+    madeAgainAfterLook(&r);
+    stage("a tree that is deleted on the other side while a program is in it");
+    walked(&r);
     stage("a file that is replaced while others open it");
     savedOver(&r);
 

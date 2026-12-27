@@ -549,15 +549,39 @@ pub const Mount = struct {
     /// The errno for a program whose request the other side refused.
     fn refusal(m: *Mount, req: *Request, err: fsdrive.Error) i32 {
         const errno = errnoOf(err, m.fs.lastErr());
-        return if (errno == c.ENOENT and asksByNode(req.head().opcode)) c.ESTALE else errno;
+        return if (errno == c.ENOENT) m.missing(req, .deleted) else errno;
+    }
+
+    /// What a program hears about a file that is gone. The kernel asks by the node it found earlier, even while a
+    /// program opens a name to make a file there. ESTALE makes it look the name up again; ENOENT ends the matter.
+    /// So ENOENT is for whoever asked about the file itself, and for every folder: `rm` and `rsync` go on after it.
+    fn missing(m: *Mount, req: *const Request, how: enum { deleted, replaced }) i32 {
+        const hdr = req.head();
+        const held = m.nodeAt(hdr.nodeid) orelse return c.ENOENT;
+        const folder = hdr.nodeid == 1 or (held.seen != null and held.seen.?.dir);
+        if (folder) return c.ENOENT;
+        const by_name = switch (hdr.opcode) {
+            // O_TRUNC cuts the file without its descriptor, ftruncate with it. The permissions and the times say neither.
+            c.FUSE_SETATTR => blk: {
+                const in: *const c.struct_fuse_setattr_in = @ptrCast(req.body().ptr);
+                break :blk in.valid & c.FATTR_FH == 0 and (how == .replaced or in.valid & c.FATTR_SIZE != 0);
+            },
+            c.FUSE_OPEN => true,
+            // The first question of an open, of a stat and of an fstat, all alike. An fstat needs an open file.
+            c.FUSE_GETATTR => how == .replaced or held.opens == 0,
+            c.FUSE_READ, c.FUSE_WRITE, c.FUSE_FSYNC => false,
+            // Its name leads to the file that took its place.
+            else => how == .replaced,
+        };
+        return if (by_name) c.ESTALE else c.ENOENT;
     }
 
     /// The path of a node, or null when the program was told that it has none.
     fn pathFor(m: *Mount, req: *Request, nodeid: u64) ?[]const u8 {
         if (m.pathOf(nodeid)) |path| return path;
-        // The file was replaced, or cannot be proved to be the same after an outage. ESTALE makes the kernel look
-        // the name up again, and that finds the new file.
-        m.deny(req, c.ESTALE);
+        // After an outage nobody can prove that it is the same file: whoever asks has to look the name up again.
+        const unproved = if (m.nodeAt(nodeid)) |n| n.stale else false;
+        m.deny(req, if (unproved) c.ESTALE else m.missing(req, .replaced));
         return null;
     }
 
@@ -1381,29 +1405,6 @@ fn rest(m: *Mount) void {
     m.reapLate();
 }
 
-/// The kernel asks about a file it found earlier, not about a name. When that file is gone the name may be free, or
-/// lead to another one: ESTALE makes the kernel look the name up again and answer the program by that, where
-/// ENOENT would reach the program, even one that is making the file.
-fn asksByNode(opcode: u32) bool {
-    return switch (opcode) {
-        c.FUSE_GETATTR,
-        c.FUSE_SETATTR,
-        c.FUSE_OPEN,
-        c.FUSE_OPENDIR,
-        c.FUSE_ACCESS,
-        c.FUSE_READLINK,
-        c.FUSE_STATFS,
-        c.FUSE_GETXATTR,
-        c.FUSE_SETXATTR,
-        c.FUSE_READ,
-        c.FUSE_WRITE,
-        c.FUSE_FSYNC,
-        => true,
-        // READDIR stays with ENOENT, which the C library takes for the end of a deleted folder.
-        else => false,
-    };
-}
-
 /// Answer one request, over as many connections as that takes.
 fn execute(m: *Mount, req: *Request) void {
     if (req.class == null) return housekeep(m, req);
@@ -2193,7 +2194,7 @@ test "errnoOf maps daemon errno names" {
     try t.expectEqual(@as(i32, c.EIO), errnoOf(error.Timeout, ""));
 }
 
-test "a request for a file that is gone sends the kernel back to its name" {
+test "a file that is gone is missing, unless the kernel has to look at the name again" {
     const t = std.testing;
     if (comptime !is_linux) return error.SkipZigTest;
     var cache: TestCache = undefined;
@@ -2211,32 +2212,58 @@ test "a request for a file that is gone sends the kernel back to its name" {
     var renamed = try m.prepareRenamePaths("/source", "/target");
     defer renamed.deinit(t.allocator);
     renamed.commit(m);
-
-    var raw: [64]u8 align(8) = @splat(0);
+    var raw: [@sizeOf(c.struct_fuse_in_header) + @sizeOf(c.struct_fuse_setattr_in)]u8 align(8) = @splat(0);
     const hdr: *c.struct_fuse_in_header = @ptrCast(&raw);
+    const attrs: *c.struct_fuse_setattr_in = @ptrCast(@alignCast(raw[@sizeOf(c.struct_fuse_in_header)..].ptr));
     var req: Request = .{ .bytes = &raw, .class = .question, .arrived_ms = 0 };
     // The file was replaced here: its name leads to another one.
+    hdr.nodeid = target;
+    hdr.opcode = c.FUSE_OPEN;
     try t.expect(m.pathFor(&req, target) == null);
     var out: c.struct_fuse_out_header = undefined;
     try t.expectEqual(@as(isize, @sizeOf(@TypeOf(out))), c.read(fds[0], &out, @sizeOf(@TypeOf(out))));
     try t.expectEqual(@as(i32, -c.ESTALE), out.@"error");
 
-    // It was deleted on the other side.
-    m.fs.setErr("NOENT");
-    for ([_]struct { c_int, i32 }{
-        .{ c.FUSE_GETATTR, c.ESTALE },
-        .{ c.FUSE_OPEN, c.ESTALE },
-        .{ c.FUSE_WRITE, c.ESTALE },
-        .{ c.FUSE_LOOKUP, c.ENOENT },
-        .{ c.FUSE_CREATE, c.ENOENT },
-        .{ c.FUSE_RENAME2, c.ENOENT },
-        .{ c.FUSE_READDIR, c.ENOENT },
+    const file = try m.ensureNode("/file");
+    const folder = try m.ensureNode("/folder");
+    m.note(file, .{ .name = "file", .kind = "file" });
+    m.note(folder, .{ .name = "folder", .kind = "dir" });
+    const sized: u32 = c.FATTR_SIZE;
+    const Case = struct { op: c_int, valid: u32 = 0, deleted: i32 = c.ENOENT, replaced: i32 = c.ENOENT };
+    for ([_]Case{
+        .{ .op = c.FUSE_OPEN, .deleted = c.ESTALE, .replaced = c.ESTALE },
+        .{ .op = c.FUSE_GETATTR, .deleted = c.ESTALE, .replaced = c.ESTALE },
+        .{ .op = c.FUSE_SETATTR, .valid = sized, .deleted = c.ESTALE, .replaced = c.ESTALE },
+        .{ .op = c.FUSE_SETATTR, .valid = sized | c.FATTR_FH },
+        .{ .op = c.FUSE_SETATTR, .valid = c.FATTR_MODE, .replaced = c.ESTALE },
+        // `ln -sf` replaces a link, and a path may lead through it at that moment.
+        .{ .op = c.FUSE_READLINK, .replaced = c.ESTALE },
+        .{ .op = c.FUSE_READ },
+        .{ .op = c.FUSE_WRITE },
+        .{ .op = c.FUSE_FSYNC },
     }) |case| {
-        hdr.opcode = @intCast(case[0]);
-        try t.expectEqual(case[1], m.refusal(&req, error.FsOpFailed));
+        hdr.opcode = @intCast(case.op);
+        attrs.valid = case.valid;
+        hdr.nodeid = file;
+        try t.expectEqual(case.deleted, m.missing(&req, .deleted));
+        try t.expectEqual(case.replaced, m.missing(&req, .replaced));
+        // Whoever walks a tree that is deleted meanwhile goes on after ENOENT only.
+        for ([_]u64{ folder, 1 }) |id| {
+            hdr.nodeid = id;
+            try t.expectEqual(@as(i32, c.ENOENT), m.missing(&req, .deleted));
+            try t.expectEqual(@as(i32, c.ENOENT), m.missing(&req, .replaced));
+        }
     }
+    // With the file open it may be an fstat, which has no name to look up.
+    const fh = try m.openFile(file);
+    hdr.nodeid = file;
+    hdr.opcode = c.FUSE_GETATTR;
+    try t.expectEqual(@as(i32, c.ENOENT), m.missing(&req, .deleted));
+    m.closeFile(fh);
+
+    m.fs.setErr("NOENT");
+    try t.expectEqual(@as(i32, c.ESTALE), m.refusal(&req, error.FsOpFailed));
     m.fs.setErr("ACCES");
-    hdr.opcode = c.FUSE_OPEN;
     try t.expectEqual(@as(i32, c.EACCES), m.refusal(&req, error.FsOpFailed));
 }
 

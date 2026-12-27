@@ -447,12 +447,18 @@ handover and a killed daemon under load, single answers cut at a relay
 (`src/smoke/cutrelay.zig`), a stopped daemon and one that stays away.
 
 A program is never told that a file does not exist because its computer is
-away, or because the kernel remembered the file that had the name before: a
-request for a file that is gone gets ESTALE, on which the kernel looks the
-name up again. After an unmount a container may still hold a copy of the
-mount, which keeps the file system alive in the kernel; the helper ends all
-the same once no program has a file open in it and nobody asked for anything
-for 2 seconds.
+away. A file that is really gone is missing (ENOENT) to whoever asks, and so
+is a folder: `rm` and `rsync` go on after that. Only a request that may
+belong to a program opening the name gets ESTALE, on which the kernel looks
+the name up again: it may be free, or lead to the file that took its place
+(`Mount.missing`). The kernel's question at an open looks like the one of a
+stat or an inotify watch, so those get it too; a stat then ends as ENOENT, a
+watch on a file deleted within the last second as ESTALE.
+
+After an unmount a container may still hold a copy of the mount, which keeps
+the file system alive in the kernel. The helper ends all the same once no
+program has a file open in it and nobody asked for anything for
+2 seconds.
 
 ## Pane teardown
 
