@@ -1141,6 +1141,30 @@ test "a cut from a network mount that is mounted anew can go on, wherever it was
     );
 }
 
+test "a cut whose connection is lost leaves nothing behind that it looked with" {
+    try expect(other_box ++ mount_box ++
+        \\command -v python3 >/dev/null || { echo skip; exit; }
+        \\# The connection is lost when the folder that it looked with is to go.
+        \\cat > cut.py <<'PY'
+        \\import os,subprocess,sys
+        \\p=subprocess.Popen(sys.argv[1:],stdin=subprocess.PIPE)
+        \\while True:
+        \\    b=os.read(0,65536)
+        \\    if not b: break
+        \\    if b'"delete"' in b and b'.sketerm-look' in b and not os.path.exists('cut'): open('cut','w'); p.kill(); break
+        \\    p.stdin.write(b); p.stdin.flush()
+        \\PY
+        \\sed -i "s,exec ,exec python3 $PWD/cut.py ," ssh
+        \\mkdir box/p; many box/p; cp -r box/p box/q; ls mnt/p > /dev/null
+        \\job cross_copy mnt/p box/q '"delete_src":true,"resume":true,"dst_host":"ssh:box"'; ls cut; ls -A box box/q | grep sketerm || true
+        \\
+    ,
+        \\done
+        \\cut
+        \\
+    );
+}
+
 /// `rounds HOW...` breaks a job off everywhere, starts it again after `$gone`, and once more after `$back`.
 const everywhere =
     \\copy='"resume":true'; k=0

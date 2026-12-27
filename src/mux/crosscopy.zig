@@ -2013,7 +2013,10 @@ const CrossCopy = struct {
     fn dropMark(self: *CrossCopy, mark: []const u8) void {
         self.dst.lazy = true;
         defer self.dst.lazy = false;
-        self.dst.deletePath(mark) catch {};
+        while (true) {
+            self.dst.deletePath(mark) catch |err| if (isTransportError(err) and !self.retryable_transport and self.reconnect(.dst)) continue;
+            break;
+        }
         self.unsettled = true;
     }
 
