@@ -2984,18 +2984,24 @@ fn emitCrossDialFailure(spec: Spec, side: Side, host: []const u8) u8 {
     var w = std.Io.Writer.fixed(&buf);
     w.print("cannot reach {s} host {s}", .{ side.label(), host }) catch
         return emitErrorKind("unreachable", "cannot connect host");
+    // Only another key or the user helps, and the daemon's next helper for a
+    // cut would be one more refused login. A direct copy is tried by way of
+    // this computer first, which has keys of its own.
+    const to = if (side == .src) spec.src_host else spec.dst_host;
+    if (spec.dial_tries == 0 and logins.turnedDown(to)) {
+        var why: [320]u8 = undefined;
+        var said: [fsjob.MESSAGE_MAX]u8 = undefined;
+        const sentence = logins.sentence(&why, to, host);
+        if (!spec.delete_src or spec.source_quarantine.len == 0) return emitErrorKind("permanent", sentence);
+        return emitErrorKind("permanent", std.fmt.bufPrint(&said, "{s}; the source may be called {s} until it is tried again", .{
+            sentence, std.fs.path.basename(spec.source_quarantine),
+        }) catch sentence);
+    }
     if (spec.delete_src and
         fsjournal.phaseRank(spec.phase) >= fsjournal.phaseRank("rename_planned") and
         fsjournal.phaseRank(spec.phase) < fsjournal.phaseRank("source_deleted"))
     {
         return cancelCleanupRetry(w.buffered());
-    }
-    // Only another key or the user helps. A direct copy is tried by way of
-    // this computer first, which has keys of its own.
-    const to = if (side == .src) spec.src_host else spec.dst_host;
-    if (spec.dial_tries == 0 and logins.turnedDown(to)) {
-        var said: [320]u8 = undefined;
-        return emitErrorKind("permanent", logins.sentence(&said, to, host));
     }
     return emitErrorKind("unreachable", w.buffered());
 }
@@ -3495,6 +3501,25 @@ test "a copy that is refused the login is not tried again by itself, and says wh
         try t.expectEqual(@as(u8, 1), emitCrossDialFailure(.{ .src_host = "box", .dial_tries = tries }, .src, "box"));
         try t.expectEqualStrings(want[0], fsjob.durable_state.error_kind.slice());
         try t.expectEqualStrings(want[1], fsjob.durable_state.message.slice());
+    }
+    // A cut that broke off is not begun again by the daemon either, and says where its source is.
+    for ([_][]const u8{ "", "/src/.old" }, [_][]const u8{
+        "box refused the login: Permission denied (publickey)",
+        "box refused the login: Permission denied (publickey); the source may be called .old until it is tried again",
+    }) |hidden, want| {
+        fsjob.durable_state = .{ .defer_terminal = true };
+        const cut: Spec = .{ .dst_host = "box", .delete_src = true, .phase = "destination_staged", .source_quarantine = hidden };
+        _ = emitCrossDialFailure(cut, .dst, "box");
+        try t.expect(!fsjob.durable_state.retryable_cleanup);
+        try t.expectEqualStrings("permanent", fsjob.durable_state.error_kind.slice());
+        try t.expectEqualStrings(want, fsjob.durable_state.message.slice());
+        // One that is only out of reach goes on by itself.
+        logins.reset();
+        fsjob.durable_state = .{ .defer_terminal = true };
+        _ = emitCrossDialFailure(cut, .dst, "box");
+        try t.expect(fsjob.durable_state.retryable_cleanup);
+        try t.expect(logins.begin("box", .user));
+        logins.end("box", .refused, "Permission denied (publickey)");
     }
 }
 
