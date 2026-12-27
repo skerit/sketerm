@@ -164,18 +164,27 @@ something, each with a test in `mux/jobs/oddfs_test.zig` or `smoke_fs`:
   and the daemon's start give it back (`tidy`), and none deletes it, unless the real name has the
   same text again. If somebody saved another file under the real name meanwhile, both stay, the
   older one as `NAME.old-XXXXXXXX` (`keepBoth`).
-- Behind a mount no inode or device number is compared with one from before (`isTheSource`): a new
-  mount deals new ones.
+- Behind a mount and on FAT no inode or device number is compared with one from before
+  (`isTheSource`): a new mount deals new ones. The first record has the size and the time of the
+  source for that (`asItWas`). At a computer whose daemon is too old to name its disk the numbers
+  have to agree.
 - A cut that breaks off after its copy looks at everything again and copies nothing (`again`): equal
   files are only put on the disk, one that differs was changed by somebody since and stays on both
   sides, and one that is missing stops the cut. From the hidden name on, each file is compared once
   more just before it goes (`deleteCopied`).
-- A job that goes on, maybe by itself while the daemon starts, has to find what its record says is
-  at the target (`stillThere`), and the folder of the source on its disk (`sourceDiskThere`). A disk
-  that is not mounted leaves an empty folder, or another one of that name: the copy would go below
-  the mount and the source would be deleted. So the hidden folder is in the record before the source
-  is counted, and out again when nothing arrived (`endEarly`). Not told yet: a merge that broke off
-  while it copied, with a folder of that name below the mount.
+- A job that goes on, maybe by itself while the daemon starts, has to find the disk of the target
+  where it was mounted, with what had arrived (`stillThere`), and the folder of the source on its
+  disk (`sourceDiskThere`). A disk that is not mounted leaves an empty folder, or another one of
+  that name: the copy would go below the mount and the source would be deleted. So the first record,
+  before anything is counted, says where that disk was (`writeFirst`, `began.disk`). A missing
+  hidden folder says nothing until a byte arrived. A record without `began` is of an older version
+  and keeps the older rule.
+- Dismiss changes nothing on the disk, so nothing may happen after it: a job that is `failed` came
+  to its end and said why, and only a Retry starts it again (`phaseNeedsSafetyRecovery`).
+- What only the helper knows is in the record alone. The daemon writes over the record that is there
+  (`saveFsJob`) and never makes a new one from what it knows.
+- "Not there" counts only as the answer to the question just asked: `reconnect` forgets the last
+  answer of a computer that does not come back.
 - A cut that fails gives the source its name back, or once something may be deleted says its hidden
   one. That is `CrossCopy.emitFailure`, so no exit after `quarantineSource` may go around it.
 - The last rename is not on a server's disk until something there is synced, and a network mount
