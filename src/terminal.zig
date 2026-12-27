@@ -1401,9 +1401,35 @@ pub const Terminal = struct {
     fn scheduleReconnect(self: *Terminal) void {
         const remote = self.remote orelse return;
         if (!remote.awaitingReconnect() or remote.reconnect_timer != 0) return;
-        const delay: u32 = @intCast(remote.reconnect_backoff.fail(clock.nowMs()));
-        self.notifyConnectionState(.retry_wait, @max(1, delay / 1000));
+        _ = remote.reconnect_backoff.fail(clock.nowMs());
+        logins.on_refused.store(&onLoginRefused, .release);
+        self.armReconnect();
+    }
+
+    /// The next try is when it is due and no refused login holds it back, and the pane says so.
+    fn armReconnect(self: *Terminal) void {
+        const remote = self.remote orelse return;
+        if (remote.reconnect_timer != 0) _ = c.g_source_remove(remote.reconnect_timer);
+        const held = if (remote.host) |host| logins.heldFor(host) else 0;
+        const delay: u32 = @intCast(@max(remote.reconnect_backoff.retry_at_ms - clock.nowMs(), held, 0));
         remote.reconnect_timer = c.g_timeout_add(delay, @ptrCast(&reconnectTimer), self.drain.userData());
+        self.notifyConnectionState(.retry_wait, @max(1, (delay + 500) / 1000));
+    }
+
+    /// Any thread: some login was refused, so what a waiting terminal says of its next try may no longer hold.
+    fn onLoginRefused() void {
+        _ = c.g_idle_add(@ptrCast(&rearmHeld), null);
+    }
+
+    fn rearmHeld(_: ?*anyopaque) callconv(.c) c.gboolean {
+        const registry = if (DrainHandle.live) |*map| map else return 0;
+        var it = registry.valueIterator();
+        while (it.next()) |term| {
+            const remote = term.*.remote orelse continue;
+            if (remote.reconnect_timer == 0) continue;
+            if (remote.host) |host| if (logins.held(host, .itself)) term.*.armReconnect();
+        }
+        return 0;
     }
 
     fn reconnectTimer(user: ?*anyopaque) callconv(.c) c.gboolean {
@@ -3695,6 +3721,55 @@ test "retired drain tokens cannot reach a reused terminal address across registr
     try std.testing.expect(anchor.resolve() == &other);
     anchor.retire();
     try std.testing.expect(DrainHandle.live == null);
+}
+
+test "a terminal waits, and says so, for as long as a refused login holds it back" {
+    const t = std.testing;
+    const Said = struct {
+        var times: u32 = 0;
+        var seconds: u32 = 0;
+        fn note(_: ?*anyopaque, state: Terminal.ConnectionState, retry_seconds: u32) void {
+            if (state != .retry_wait) return;
+            times += 1;
+            seconds = retry_seconds;
+        }
+    };
+    logins.reset();
+    defer logins.reset();
+    defer logins.on_refused.store(null, .release);
+    var remote = Terminal.Remote{
+        .conn = .{ .allocator = t.allocator, .fd = -1 },
+        .session = @constCast("shown"),
+        .origin_name = @constCast("shown"),
+        .host = @constCast("box"),
+        .connected = false,
+        .predictor = undefined,
+    };
+    defer if (remote.reconnect_timer != 0) {
+        _ = c.g_source_remove(remote.reconnect_timer);
+    };
+    var term: Terminal = undefined;
+    term.remote = &remote;
+    term.on_connection_state = &Said.note;
+    term.user_ctx = null;
+    term.drain = try DrainHandle.registerTest(&term);
+    defer term.drain.retire();
+    Said.times = 0;
+
+    try t.expect(logins.begin("box", .itself));
+    term.scheduleReconnect();
+    try t.expectEqual(@as(u32, 1), Said.seconds);
+    // Another one's login there is refused: the next is 10 seconds away for everybody.
+    logins.end("box", .refused, "");
+    while (c.g_main_context_iteration(null, 0) != 0) {}
+    try t.expectEqual(@as(u32, 10), Said.seconds);
+    try t.expectEqual(@as(u32, 2), Said.times);
+    // Once more, and there is no next one. The pane asks `logins` for that.
+    try t.expect(logins.begin("box", .user));
+    logins.end("box", .refused, "");
+    while (c.g_main_context_iteration(null, 0) != 0) {}
+    try t.expectEqual(@as(u32, 3), Said.times);
+    try t.expect(logins.givenUp("box") and remote.reconnect_timer != 0);
 }
 
 test "reconnect backoff doubles and caps at thirty seconds" {

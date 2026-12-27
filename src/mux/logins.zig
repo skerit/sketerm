@@ -24,6 +24,8 @@ pub const Who = enum {
 
 /// So many refusals in a row, and nothing dials by itself any more: one that somebody asked for, and one more try.
 const ENOUGH = 2;
+/// How long after the first one: a key agent may be being unlocked.
+const SOON_MS: i64 = 10_000;
 /// How long a program that nobody sees waits after that. A usual server counts five in ten minutes.
 pub const REFUSED_MS: i64 = 10 * std.time.ms_per_min;
 /// How long a dial by itself waits to see what comes of another that is out.
@@ -36,6 +38,9 @@ const Entry = struct {
     key: u64 = 0,
     out: u32 = 0,
     refused: u32 = 0,
+    /// Until then a refusal holds back what dials by itself.
+    hold_until_ms: i64 = 0,
+    /// The wait for what would dial on the side, longer after each failure.
     wait: Backoff = .{ .min_ms = 10_000, .max_ms = 5 * std.time.ms_per_min },
     in_until_ms: i64 = 0,
     /// Whether the last one was refused, and what for.
@@ -44,22 +49,26 @@ const Entry = struct {
     why_len: usize = 0,
 
     fn idle(self: *const Entry) bool {
-        return self.out == 0 and self.wait.attempts == 0;
+        return self.out == 0 and self.refused == 0 and self.wait.attempts == 0;
     }
 
     fn holds(self: *const Entry, who: Who, now: i64) bool {
         const given_up = self.refused >= ENOUGH;
+        const held_back = now < self.hold_until_ms;
         return switch (who) {
             .user => false,
-            .itself => given_up or (self.refused > 0 and !self.wait.due(now)),
-            .aside => given_up or !self.wait.due(now),
-            .unattended => self.refused > 0 and !self.wait.due(now),
+            .itself => given_up or held_back,
+            .aside => given_up or held_back or !self.wait.due(now),
+            .unattended => held_back,
         };
     }
 };
 
 var entries: [64]Entry = @splat(.{});
 var guard: SpinLock = .{};
+
+/// Called after each refusal, on the thread that dialled.
+pub var on_refused: std.atomic.Value(?*const fn () void) = .init(null);
 
 /// The login behind a host spec, whatever carries the connection; null for one that takes none.
 fn keyOf(spec: []const u8) ?u64 {
@@ -111,15 +120,20 @@ pub fn begin(spec: []const u8, who: Who) bool {
 pub fn end(spec: []const u8, how: enum { in, refused, failed }, why_not: []const u8) void {
     const key = keyOf(spec) orelse return;
     const now = clock.nowMs();
+    defer if (how == .refused) if (on_refused.load(.acquire)) |tell| tell();
     guard.lock();
     defer guard.unlock();
     const e = find(key) orelse return;
     e.out -|= 1;
     if (how == .in) return cameIn(e, now);
     e.turned_down = how == .refused;
-    if (e.turned_down) e.refused +|= 1;
+    if (e.turned_down) {
+        e.refused +|= 1;
+        e.hold_until_ms = now + if (e.refused >= ENOUGH) REFUSED_MS else SOON_MS;
+        // It answers: whatever failed before, such as a network that was not up yet, is over.
+        e.wait.reset();
+    } else _ = e.wait.fail(now);
     e.in_until_ms = 0;
-    _ = if (e.refused >= ENOUGH) e.wait.failAtLeast(now, REFUSED_MS) else e.wait.fail(now);
     e.why_len = @min(why_not.len, e.why.len);
     @memcpy(e.why[0..e.why_len], why_not[0..e.why_len]);
 }
@@ -136,6 +150,7 @@ pub fn reached(spec: []const u8) void {
 fn cameIn(e: *Entry, now: i64) void {
     e.refused = 0;
     e.turned_down = false;
+    e.hold_until_ms = 0;
     e.wait.reset();
     e.why_len = 0;
     e.in_until_ms = now + ANSWER_MS;
@@ -147,6 +162,7 @@ pub fn forgive() void {
     defer guard.unlock();
     for (&entries) |*e| {
         e.refused = 0;
+        e.hold_until_ms = 0;
         e.wait.reset();
     }
 }
@@ -158,6 +174,16 @@ pub fn held(spec: []const u8, who: Who) bool {
     guard.lock();
     defer guard.unlock();
     return if (find(key)) |e| e.holds(who, now) else false;
+}
+
+/// In how many ms a dial by itself may be made. 0 = now, or never before somebody asks (`givenUp`).
+pub fn heldFor(spec: []const u8) i64 {
+    const key = keyOf(spec) orelse return 0;
+    const now = clock.nowMs();
+    guard.lock();
+    defer guard.unlock();
+    const e = find(key) orelse return 0;
+    return if (e.refused >= ENOUGH) 0 else @max(0, e.hold_until_ms - now);
 }
 
 /// Whether the login was refused so often that nothing repeats it by itself.
@@ -211,7 +237,9 @@ const t = std.testing;
 
 /// As if the wait after the last failure were over.
 fn waited(spec: []const u8) void {
-    find(keyOf(spec).?).?.wait.retry_at_ms = 0;
+    const e = find(keyOf(spec).?).?;
+    e.hold_until_ms = 0;
+    e.wait.retry_at_ms = 0;
 }
 
 test "after a refusal one more dial is made unasked, and none until somebody gets in" {
@@ -252,6 +280,30 @@ test "after a refusal one more dial is made unasked, and none until somebody get
     reached("box");
     try t.expect(!held("box", .aside));
     try t.expectEqualStrings("cannot connect to box", sentence(&buf, "box", "box"));
+}
+
+test "failures without a refusal do not lengthen the wait after one" {
+    reset();
+    defer reset();
+    for ([_]usize{ 6, 3 }, [_]u32{ 0, 1 }) |failures, refused| {
+        for (0..failures) |_| {
+            try t.expect(begin("box", .user));
+            end("box", .failed, "No route to host");
+        }
+        try t.expect(held("box", .aside) and held("box", .itself) == (refused > 0));
+        if (refused == 0) end("box", .refused, "");
+        try t.expect(held("box", .itself) and heldFor("box") > 0 and heldFor("box") <= SOON_MS);
+    }
+    waited("box");
+    try t.expect(begin("box", .itself));
+    end("box", .refused, "");
+    try t.expect(givenUp("box") and held("box", .itself) and heldFor("box") == 0);
+    // Neither does one that is over.
+    forgive();
+    end("box", .refused, "");
+    try t.expect(heldFor("box") > 0);
+    reached("box");
+    try t.expectEqual(@as(i64, 0), heldFor("box"));
 }
 
 test "many that dial by themselves at once are refused one login" {

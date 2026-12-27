@@ -1866,9 +1866,12 @@ fn onConnectionStateEvent(ctx: ?*anyopaque, state: Terminal.ConnectionState, ret
         .lost, .reconnecting => c.gtk_button_set_label(@ptrCast(self.connection_banner.?), "Connection lost. Reconnecting..."),
         .retry_wait => {
             const host = if (self.terminal.remote) |remote| remote.host orelse "" else "";
-            var why: [300]u8 = undefined;
+            var why_buf: [300]u8 = undefined;
+            const why = logins.sentence(&why_buf, host, mux_client.RemoteSpec.parse(host).host);
             const text = (if (logins.givenUp(host))
-                std.fmt.bufPrintSentinel(&buf, "Reconnect failed: {s}. Click to try again.", .{logins.sentence(&why, host, mux_client.RemoteSpec.parse(host).host)}, 0)
+                std.fmt.bufPrintSentinel(&buf, "Reconnect failed: {s}. Click to try again.", .{why}, 0)
+            else if (logins.turnedDown(host))
+                std.fmt.bufPrintSentinel(&buf, "Reconnect failed: {s}. Retrying in {d}s. Click to retry now.", .{ why, retry_seconds }, 0)
             else
                 std.fmt.bufPrintSentinel(&buf, "Reconnect failed. Retrying in {d}s. Click to retry now.", .{retry_seconds}, 0)) catch {
                 c.gtk_button_set_label(@ptrCast(self.connection_banner.?), "Reconnect failed. Click to retry now.");
