@@ -138,6 +138,7 @@ pub const RemoteLink = struct {
         var config = Config.load(std.heap.c_allocator);
         defer config.deinit();
         const opts: hostlink.DialOptions = .{
+            .who = .itself,
             .port_range = config.udpRange() orelse "",
             .tor_socks_endpoint = config.mux_tor_socks_endpoint,
         };

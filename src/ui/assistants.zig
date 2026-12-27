@@ -2477,14 +2477,19 @@ const FetchOp = struct {
         }
         // Connect only: a route ends in `--proxy --instance`, which never
         // starts a daemon; its refusal names the hop and why.
-        if (mux_cli.muxConnect(std.heap.c_allocator, key)) |conn| {
+        var cfg = Config.load(std.heap.c_allocator);
+        defer cfg.deinit();
+        var options = cfg.muxConnectOptions();
+        options.who = .itself;
+        if (mux_client.Conn.connectRemote(std.heap.c_allocator, key, options)) |conn| {
             var cc = conn;
             cc.setNonBlocking();
             return cc;
-        }
+        } else |_| {}
         self.idle = mux_client.routeRefusal() == .instance_down;
-        const why = mux_client.routeFailure();
-        const text = if (why.len > 0) why else "cannot connect";
+        const text = for ([_][]const u8{ mux_client.routeFailure(), mux_client.sshSaid() }) |why| {
+            if (why.len > 0) break why;
+        } else "cannot connect";
         const n = @min(text.len, self.why_buf.len);
         @memcpy(self.why_buf[0..n], text[0..n]);
         self.why_len = n;

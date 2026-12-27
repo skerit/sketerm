@@ -24,6 +24,7 @@ const layout_mod = @import("../layout.zig");
 const memory = @import("../machines/memory.zig");
 const mux_cli = @import("../ipc/mux_cli.zig");
 const mux_client = @import("../mux/client.zig");
+const logins = @import("../mux/logins.zig");
 const remotectl = @import("remotectl.zig");
 const terminal_mod = @import("../terminal.zig");
 const Terminal = terminal_mod.Terminal;
@@ -178,6 +179,7 @@ pub fn settled() bool {
 /// Ask every computer now, those that were silent too.
 pub fn refresh() void {
     const w = watch orelse return;
+    logins.forgive();
     syncHosts(w);
     for (w.hosts.items) |h| {
         h.next_ms = 0;
@@ -766,7 +768,9 @@ const Op = struct {
         if (op.spec.len == 0) return mux_client.Conn.connectLocalExisting(gpa);
         var cfg = Config.load(gpa);
         defer cfg.deinit();
-        return mux_client.Conn.connectRemote(gpa, op.spec, cfg.muxConnectOptions());
+        var options = cfg.muxConnectOptions();
+        if (op.end == null) options.who = .itself;
+        return mux_client.Conn.connectRemote(gpa, op.spec, options);
     }
 
     fn talk(op: *Op) bool {

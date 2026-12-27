@@ -28,8 +28,7 @@ const cast = @import("../util/cast.zig");
 const muxclient = @import("../mux/client.zig");
 const mux_wire = @import("../mux/wire.zig");
 const hostEq = @import("../filebrowser/paths.zig").hostEq;
-const Backoff = @import("../util/backoff.zig").Backoff;
-const clock = @import("../util/clock.zig");
+const logins = @import("../mux/logins.zig");
 
 /// How long an unused link stays open for the next lessee.
 pub const LINGER_MS: c.guint = 60_000;
@@ -204,9 +203,6 @@ pub const Link = struct {
 
 /// Every link in the process (main thread only).
 var links: std.ArrayList(*Link) = .empty;
-/// Hosts whose last dial failed, and how long that keeps `resting` true.
-const Failed = struct { host: []u8, wait: Backoff = .{ .min_ms = 10_000, .max_ms = 5 * 60_000 } };
-var failed: std.ArrayList(Failed) = .empty;
 /// The local daemon's stale-build check runs once per process, not per
 /// open: a leftover daemon from before an upgrade is replaced the first
 /// time this process reaches it.
@@ -227,28 +223,16 @@ fn unlist(link: *Link) void {
 }
 
 /// Whether the last dial of `host` failed so lately that only its user may
-/// have it dialled again: every dial is a login there, and a server can lock
-/// out who fails too often. What dials unasked looks here first, such as the
-/// completion of an address, which would do it for every letter typed.
+/// have it dialled again (`logins.zig`). What dials on the side looks here
+/// first, such as the completion of an address, which would do it for every
+/// letter typed.
 pub fn resting(host: ?[]const u8) bool {
-    for (failed.items) |*f| if (hostEq(f.host, host)) return !f.wait.due(clock.nowMs());
-    return false;
-}
-
-fn noteDial(host: ?[]const u8, ok: bool) void {
-    const name = host orelse return;
-    const at = for (failed.items, 0..) |*f, i| {
-        if (std.mem.eql(u8, f.host, name)) break i;
-    } else if (ok) return else at: {
-        const owned = alloc.dupe(u8, name) catch return;
-        failed.append(alloc, .{ .host = owned }) catch return alloc.free(owned);
-        break :at failed.items.len - 1;
-    };
-    if (ok) alloc.free(failed.swapRemove(at).host) else _ = failed.items[at].wait.fail(clock.nowMs());
+    return logins.resting(host orelse return false);
 }
 
 /// Options for a remote dial, captured on the main thread.
 pub const DialOptions = struct {
+    who: logins.Who = .user,
     /// Config.mux_udp_port_range (empty = unset).
     port_range: []const u8 = "",
     tor_socks_endpoint: []const u8 = "",
@@ -284,8 +268,9 @@ pub fn lease(host: ?[]const u8, lessee: *Lessee, opts: DialOptions) State {
     }
     if (test_dial) |dial| {
         dial_count += 1;
+        if (host) |h| if (!logins.begin(h, opts.who)) return failNow(link, lessee);
         const dialled = dial(host);
-        noteDial(host, dialled != null);
+        if (host) |h| logins.end(h, if (dialled != null) .in else .failed, "");
         if (dialled) |conn| {
             link.conn = conn;
             link.wire();
@@ -408,6 +393,7 @@ const DialJob = struct {
     host: []u8,
     port_range: []u8,
     tor_socks_endpoint: []u8,
+    who: logins.Who,
     ticket: ?muxclient.UdpTicket = null,
     result: ?muxclient.Conn = null,
 
@@ -422,6 +408,7 @@ const DialJob = struct {
         return .{
             .udp_port_range = if (self.port_range.len > 0) self.port_range else null,
             .tor_socks_endpoint = self.tor_socks_endpoint,
+            .who = self.who,
         };
     }
 };
@@ -434,7 +421,7 @@ fn startRemoteDial(link: *Link, host: []const u8, opts: DialOptions) !void {
     const range = try alloc.dupe(u8, opts.port_range);
     errdefer alloc.free(range);
     const tor = try alloc.dupe(u8, opts.tor_socks_endpoint);
-    job.* = .{ .link = link, .host = host_owned, .port_range = range, .tor_socks_endpoint = tor };
+    job.* = .{ .link = link, .host = host_owned, .port_range = range, .tor_socks_endpoint = tor, .who = opts.who };
     // Connection-ticket brokering: reach a UDP host's daemon over a
     // pre-minted single-use listener instead of a fresh ssh bootstrap.
     // A spawned files process gets its ticket from the GUI via env; a
@@ -490,6 +477,7 @@ fn upgradeReconnect(job: *DialJob, conn: muxclient.Conn) ?muxclient.Conn {
     var live = conn;
     if (!live.upgradeStaleIdle(alloc, job.host)) return live;
     live.deinit();
+    job.who = .itself;
     // Until the old one has left, a connection can still reach it.
     for (1..4) |attempt| {
         _ = c.usleep(@intCast(attempt * 200_000));
@@ -504,7 +492,6 @@ fn onDialIdle(user: ?*anyopaque) callconv(.c) c.gboolean {
     const result = job.result;
     job.destroy();
     dial_count += 1;
-    noteDial(link.host, result != null);
     const conn = result orelse {
         link.die();
         return 0;
@@ -629,7 +616,9 @@ fn noDial(_: ?[]const u8) ?muxclient.Conn {
 
 test "hostlink: a host that did not answer rests, until it does" {
     test_dial = noDial;
+    logins.reset();
     defer {
+        logins.reset();
         test_dial = null;
         closeIdleForTest();
         if (test_peer >= 0) _ = c.close(test_peer);
@@ -641,10 +630,10 @@ test "hostlink: a host that did not answer rests, until it does" {
     try testing.expectEqual(State.dead, lease("box", &a.lessee, .{}));
     try testing.expect(resting("box"));
     try testing.expect(!resting("me@box"));
-    // It waits longer each time, and its user can have it dialled all the same.
-    const first = failed.items[0].wait.delay_ms;
+    // Its user can have it dialled all the same.
+    const before = dial_count;
     try testing.expectEqual(State.dead, lease("box", &a.lessee, .{}));
-    try testing.expect(failed.items[0].wait.delay_ms > first);
+    try testing.expectEqual(before + 1, dial_count);
     test_dial = socketpairDial;
     try testing.expectEqual(State.ready, lease("box", &a.lessee, .{}));
     try testing.expect(!resting("box"));

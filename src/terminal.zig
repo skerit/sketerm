@@ -17,6 +17,7 @@ const Screen = @import("grid/screen.zig").Screen;
 const Pool = @import("grid/style_pool.zig").Pool;
 const percent = @import("util/percent.zig");
 const mux_client = @import("mux/client.zig");
+const logins = @import("mux/logins.zig");
 const mux_wire = @import("mux/wire.zig");
 const peermail = @import("mux/peermail.zig");
 const mux_snapshot = @import("mux/snapshot.zig");
@@ -606,6 +607,7 @@ pub const Terminal = struct {
         view_only: bool,
         control: bool,
         upgrade: bool = false,
+        who: logins.Who = .user,
         conn: ?mux_client.Conn = null,
         snapshot: ?[]u8 = null,
         session_missing: bool = false,
@@ -1055,7 +1057,7 @@ pub const Terminal = struct {
         }
         diag.print("sketerm: mux session '{s}': {s}; reconnecting\n", .{ remote.session, reason });
         self.notifyConnectionState(.lost, 0);
-        self.startReconnectAttempt();
+        self.startReconnectAttempt(.itself);
     }
 
     /// Close the connection and end what ran over it.
@@ -1090,15 +1092,17 @@ pub const Terminal = struct {
         self.syncPredictions();
     }
 
-    fn startReconnectAttempt(self: *Terminal) void {
+    fn startReconnectAttempt(self: *Terminal, who: logins.Who) void {
         const remote = self.remote orelse return;
         if (!remote.awaitingReconnect() or remote.reconnect_job_active) return;
         if (remote.reconnect_timer != 0) {
             _ = c.g_source_remove(remote.reconnect_timer);
             remote.reconnect_timer = 0;
         }
+        if (who != .user) if (remote.host) |host| if (logins.held(host)) return self.scheduleReconnect();
         remote.bumpGeneration();
         const job = self.makeReconnectJob(false) orelse return self.scheduleReconnect();
+        job.who = who;
         remote.reconnect_job_active = true;
         self.notifyConnectionState(.reconnecting, 0);
         const thread = std.Thread.spawn(.{}, reconnectThreadMain, .{job}) catch {
@@ -1235,6 +1239,7 @@ pub const Terminal = struct {
         return mux_client.Conn.connectRemote(a, host, .{
             .udp_port_range = if (job.port_range.len > 0) job.port_range else null,
             .tor_socks_endpoint = job.tor_socks_endpoint,
+            .who = job.who,
         });
     }
 
@@ -1405,7 +1410,7 @@ pub const Terminal = struct {
         const self = DrainHandle.resolveUser(user) orelse return 0;
         const remote = self.remote orelse return 0;
         remote.reconnect_timer = 0;
-        self.startReconnectAttempt();
+        self.startReconnectAttempt(.itself);
         return 0;
     }
 
@@ -1416,7 +1421,7 @@ pub const Terminal = struct {
             _ = c.g_source_remove(remote.reconnect_timer);
             remote.reconnect_timer = 0;
         }
-        self.startReconnectAttempt();
+        self.startReconnectAttempt(.user);
     }
 
     fn wireScreenSink(self: *Terminal) void {

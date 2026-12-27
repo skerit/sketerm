@@ -18,6 +18,7 @@ const Screen = @import("../grid/screen.zig").Screen;
 const Terminal = @import("../terminal.zig").Terminal;
 const DrainHandle = @import("../terminal.zig").DrainHandle;
 const mux_client = @import("../mux/client.zig");
+const logins = @import("../mux/logins.zig");
 const pathz = @import("../util/pathz.zig");
 const input = @import("input.zig");
 const a11y = @import("../a11y/atspi.zig");
@@ -1860,11 +1861,16 @@ fn onConnectionStateEvent(ctx: ?*anyopaque, state: Terminal.ConnectionState, ret
         "Its computer answers and no longer has this session. The text below is what it showed last."
     else
         "The session goes on without this window, unless its computer was stopped. Click to try now.");
-    var buf: [160:0]u8 = undefined;
+    var buf: [360:0]u8 = undefined;
     switch (state) {
         .lost, .reconnecting => c.gtk_button_set_label(@ptrCast(self.connection_banner.?), "Connection lost. Reconnecting..."),
         .retry_wait => {
-            const text = std.fmt.bufPrintSentinel(&buf, "Reconnect failed. Retrying in {d}s. Click to retry now.", .{retry_seconds}, 0) catch {
+            const host = if (self.terminal.remote) |remote| remote.host orelse "" else "";
+            var why: [300]u8 = undefined;
+            const text = (if (logins.givenUp(host))
+                std.fmt.bufPrintSentinel(&buf, "Reconnect failed: {s}. Click to try again.", .{logins.sentence(&why, host, mux_client.RemoteSpec.parse(host).host)}, 0)
+            else
+                std.fmt.bufPrintSentinel(&buf, "Reconnect failed. Retrying in {d}s. Click to retry now.", .{retry_seconds}, 0)) catch {
                 c.gtk_button_set_label(@ptrCast(self.connection_banner.?), "Reconnect failed. Click to retry now.");
                 c.gtk_widget_set_visible(self.connection_banner.?, 1);
                 return;

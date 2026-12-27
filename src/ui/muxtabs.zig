@@ -658,6 +658,7 @@ pub const MuxRestoreJob = struct {
         var options = self.config.muxConnectOptions();
         if (options.udp_port_range) |range| options.udp_port_range = try a.dupe(u8, range);
         options.tor_socks_endpoint = try a.dupe(u8, options.tor_socks_endpoint);
+        options.who = .itself;
         const host = try a.dupe(u8, spec.mux_host);
         const session = try FreshShell.of(self, spec.profile, spec.mux_session, spec.cwd).clone(a);
         job.* = .{ .arena = arena, .window = self, .pane_id = pane.id, .host = host, .options = options, .session = session, .saved_id = spec.pane_id, .zoomed = spec.zoomed, .recording = spec.recording };
