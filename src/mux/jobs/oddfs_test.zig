@@ -1250,6 +1250,27 @@ test "a cut to a network mount that broke off takes the version that was saved s
     );
 }
 
+test "a cut whose source vanished while it was deleted says where to look for it" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\mkdir -p box/s to off
+        \\# Deleted, and killed before that was written down; or its disk went away on the server, also in the middle of it.
+        \\for between in 'rm -r box/s/.sk*' 'mv box/s/.sk* off'; do
+        \\  rm -rf to/p off/.sk*; many box/s/p; broken SKETERM_FSJOB_DELETE_DELAY_MS cross_copy mnt/s/p to/p "$new" | sed 's/-1-[0-9a-f]*/-1/'; ls to/p | wc -l; ls -A off | sed 's/-1-.*//'
+        \\done
+        \\rm -rf jobs; mkdir disk; mount -t tmpfs none disk; many disk/q; held SKETERM_FSJOB_DELETE_DELAY_MS cross_copy disk/q to/q "$new"; mv disk/.sk* disk/away; rm hold; wait; sed 's/-1-[0-9a-f]*/-1/' said; ls to/q | wc -l
+        \\
+    ,
+        \\done, but the source was gone before it was deleted; if its disk went away, look for .sketerm-move-1 on it
+        \\24
+        \\done, but the source was gone before it was deleted; if its disk went away, look for .sketerm-move-1 on it
+        \\24
+        \\.sketerm-move
+        \\done, but the source was gone before it was deleted; if its disk went away, look for .sketerm-move-1 on it
+        \\24
+        \\
+    );
+}
+
 test "a cut whose connection is lost leaves nothing behind that it looked with" {
     try expect(other_box ++ mount_box ++
         \\command -v python3 >/dev/null || { echo skip; exit; }

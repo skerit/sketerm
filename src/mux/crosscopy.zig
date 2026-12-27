@@ -191,6 +191,7 @@ const CrossCopy = struct {
     dst_path: []const u8 = "",
     src_path: []const u8 = "",
     hidden: []const u8 = "",
+    vanished: bool = false,
     /// The folder being copied and how many of its entries are begun, how many a sync vouched for, and how many
     /// were begun when a connection was lost, and with it `held`: nobody heard whether those got to the disk.
     tree: ?Tree = null,
@@ -2672,9 +2673,13 @@ const CrossCopy = struct {
     /// before its reply arrived. Retrying then returns NOENT, which is
     /// the successful idempotent outcome rather than data loss.
     fn deleteSourcePath(self: *CrossCopy, path: []const u8, kind: ManifestKind, dev: u64, ino: u64) bool {
-        while (true) {
+        var again = false;
+        while (true) : (again = true) {
             self.src.deletePath(path) catch |err| {
-                if (err == fsdrive.Error.FsOpFailed and isNoEnt(self.src)) return true;
+                if (err == fsdrive.Error.FsOpFailed and isNoEnt(self.src)) {
+                    if (!again) self.tellVanished();
+                    return true;
+                }
                 if (!isTransportError(err)) {
                     self.failOp(.src, "delete", path, err);
                     return false;
@@ -2697,13 +2702,24 @@ const CrossCopy = struct {
         }
     }
 
+    /// Something of the hidden source was gone before it was deleted here. Its copy is there, but it may still be on a
+    /// disk that went away.
+    fn tellVanished(self: *CrossCopy) void {
+        if (self.vanished or self.hidden.len == 0) return;
+        self.vanished = true;
+        self.progress.tell("the source was gone before it was deleted; if its disk went away, look for {s} on it", .{std.fs.path.basename(self.hidden)});
+    }
+
     /// Delete a file or link of the source whose copy is there now, and leave any other.
     fn deleteCopied(self: *CrossCopy, manifest: *const Manifest, at: usize, src_path: []const u8, dst_path: []const u8) bool {
         const item = &manifest.items.items[at];
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const before = self.statProbe(.src, arena.allocator(), src_path) orelse {
-            if (isNoEnt(self.src)) return true;
+            if (isNoEnt(self.src)) {
+                self.tellVanished();
+                return true;
+            }
             self.fail("cannot prove source before deletion: {s}", .{tailOf(src_path)});
             return false;
         };
@@ -3246,6 +3262,9 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
                 return cc.emitFailure();
             }
             if (cc.present(.src, spec.src) orelse false) cc.progress.tell("what is in {f} now was not moved", .{Name{ .path = cc.name }});
+            // Behind a mount the folder beside it says nothing about a disk of the server.
+            cc.hidden = durable.quarantine;
+            if (cc.diskOf(.src, parentOf(spec.src)).kind == .other) cc.tellVanished();
             if (!persistCrossPhase(spec, "source_deleted", &cc.progress, durable))
                 return emitError("move completed but its durable phase could not be saved");
             emitCopyDone(&cc.progress);
