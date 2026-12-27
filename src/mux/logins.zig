@@ -20,6 +20,8 @@ pub const Who = enum {
     aside,
     /// Nobody, and nobody sees that it failed either.
     unattended,
+    /// The same, on a thread that has others to serve: it never waits for another dial.
+    unattended_now,
 };
 
 /// So many refusals in a row, and nothing dials by itself any more: one that somebody asked for, and one more try.
@@ -59,7 +61,7 @@ const Entry = struct {
             .user => false,
             .itself => given_up or held_back,
             .aside => given_up or held_back or !self.wait.due(now),
-            .unattended => held_back,
+            .unattended, .unattended_now => held_back,
         };
     }
 };
@@ -110,7 +112,8 @@ pub fn begin(spec: []const u8, who: Who) bool {
         defer guard.unlock();
         const e = findOrAdd(key) orelse return true;
         if (e.holds(who, now)) return false;
-        if (who != .user and e.out > 0 and now >= e.in_until_ms and now < patient_until) continue;
+        const waits = who != .user and who != .unattended_now;
+        if (waits and e.out > 0 and now >= e.in_until_ms and now < patient_until) continue;
         e.out += 1;
         return true;
     }
@@ -322,6 +325,17 @@ test "many that dial by themselves at once are refused one login" {
     for (&threads) |*th| th.* = try std.Thread.spawn(.{}, Server.dial, .{});
     for (threads) |th| th.join();
     try t.expectEqual(@as(u32, 1), Server.logins.load(.monotonic));
+}
+
+test "a thread with others to serve does not wait for the dial that is out" {
+    reset();
+    defer reset();
+    try t.expect(begin("box", .unattended));
+    const before = clock.nowMs();
+    try t.expect(begin("box", .unattended_now));
+    try t.expect(clock.nowMs() - before < PATIENCE_MS / 3);
+    for (0..2) |_| end("box", .refused, "");
+    try t.expect(!begin("box", .unattended_now));
 }
 
 test "a full table keeps those that failed, and dials the rest" {

@@ -88,7 +88,7 @@ User entry points: `sketerm ssh [-u] <host>`, `sketerm mux [host] [list|attach <
 **Every connect to another computer is a login, and a server locks out who fails too often.**
 `Conn.login` notes what comes of each one in `logins.zig`, and no ssh follows a `LoginRefused`.
 A timer, a poll or a restore says who it is (`ConnectOptions.who`, never `.user`) and dials on a
-worker thread, since it may have to wait for another dial there.
+worker thread, since it may have to wait for another dial there (`.unattended_now` never waits).
 A shared connection that is up takes no login: the deployment check rides it (`Leg.ride`), since a
 refused check ends the connect.
 

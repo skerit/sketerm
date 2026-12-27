@@ -1245,7 +1245,7 @@ pub const Term = struct {
             self.exited = true;
             return;
         }
-        if (self.reconnect_owner != null or self.reattach_spent or !self.reattachOnce(.unattended)) {
+        if (self.reconnect_owner != null or self.reattach_spent or !self.reattachOnce(.unattended_now)) {
             // The session may well live on: `lost` says it is the link
             // that is gone, and `reconnect` may bring it back later.
             self.exited = true;
