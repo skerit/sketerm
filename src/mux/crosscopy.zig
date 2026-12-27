@@ -2406,8 +2406,12 @@ const CrossCopy = struct {
     fn syncNew(self: *CrossCopy, folder: []const u8) bool {
         var buf: [4096]u8 = undefined;
         const path = hiddenName(LOOK_PREFIX, folder, self.job_id, &buf) orelse return false;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const was = self.statProbe(.dst, arena.allocator(), folder);
         self.dst.lazy = true;
         defer self.dst.lazy = false;
+        defer if (was) |e| self.dst.utimens(folder, e.atime_ms, e.mtime_ms) catch {};
         defer self.dst.deletePath(path) catch {};
         return self.writeChunk(path, 0, "", .{ .create = true }) and self.simpleDst("sync", path, fsdrive.Fs.fsync);
     }

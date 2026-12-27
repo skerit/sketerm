@@ -1271,6 +1271,24 @@ test "a cut whose source vanished while it was deleted says where to look for it
     );
 }
 
+test "a folder that a cut made on a network mount keeps the time of the source" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\mkdir -p s/p/sub box/to/p; echo 1 > s/p/f; echo 2 > s/p/sub/f; touch -d 2020-01-01 s/p/sub s/p
+        \\job cross_copy s/p mnt/to/p "$move"; date -r box/to/p/sub +%Y; ls -A box/to/p box/to/p/sub
+        \\
+    ,
+        \\done
+        \\2020
+        \\box/to/p:
+        \\f
+        \\sub
+        \\
+        \\box/to/p/sub:
+        \\f
+        \\
+    );
+}
+
 test "a cut whose connection is lost leaves nothing behind that it looked with" {
     try expect(other_box ++ mount_box ++
         \\command -v python3 >/dev/null || { echo skip; exit; }
