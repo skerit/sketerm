@@ -872,7 +872,10 @@ const PARTS = [_]Part{
         stage(offloadPolicyStage, .{ .app, .sock }, null),
         stage(killImagesStage, .{ .app, .sock, .rt }, "Kill Session: bounded image-rich auto/UDP split/tab kills passed; trace in zig-out/smoke-e2e-kill-wayland.log"),
     } },
-    .{ .name = "FILES_ICONS", .alone = true, .config = "files_default_view = icons\n", .stages = &.{files_select} },
+    .{ .name = "FILES_ICONS", .alone = true, .config = "files_default_view = icons\n", .stages = &.{
+        files_select,
+        stage(filesBandStage, .{ .app, .rt, .wl }, "files icons: tiles changed and went away under a rubber band, and one held at the edge scrolled the grid"),
+    } },
     .{ .name = "BADGE", .alone = true, .a11y = true, .stages = &.{badge} },
     .{ .name = "WEB_WATCH", .alone = true, .a11y = true, .needs_web = true, .stages = &.{web_watch} },
     .{ .name = "REMOTE_WEB_WATCH", .alone = true, .a11y = true, .needs_web = true, .gui_log = WATCH_GUI_LOG, .env = &.{WEB_STATS}, .stages = &.{remote_web_watch} },
@@ -9976,6 +9979,88 @@ fn waitExit(pid: c.pid_t, timeout_ms: i64) bool {
         _ = c.usleep(100_000);
     }
     return false;
+}
+
+/// A rubber band is over tiles that change and go away, then one is held at the edge of a grid that scrolls.
+/// GtkFlowBox used to draw the band from tiles that had been freed.
+fn filesBandStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: []const u8, wl: [*:0]const u8) ?[]const u8 {
+    var dir_buf: [512:0]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&dir_buf, "{s}/band", .{rt}, 0) catch return "files band: dir path";
+    _ = c.mkdir(dir.ptr, 0o700);
+    const File = struct {
+        fn path(buf: *[600:0]u8, folder: []const u8, name: []const u8) [:0]const u8 {
+            return std.fmt.bufPrintSentinel(buf, "{s}/{s}.txt", .{ folder, name }, 0) catch unreachable;
+        }
+    };
+    var buf: [600:0]u8 = undefined;
+    for ([_][]const u8{ "ANCHOR", "BASKET", "CANDLE", "DRAGON", "FEATHER", "GARDEN" }) |name|
+        if (!writeFile(File.path(&buf, dir, name), "x\n")) return "files band: seed create";
+
+    // Freed memory reads as garbage, so that a use of it shows.
+    _ = c.setenv("MALLOC_PERTURB_", "165", 1);
+    const child = launchRenameFiles(app, dir, "band", "", wl) orelse return "files band: the Files window never appeared";
+    _ = unsetEnv("MALLOC_PERTURB_");
+    defer if (renamefiles_pid > 0) reap(renamefiles_pid, c.SIGTERM, 3000);
+    const first = child.files.row("ANCHOR.txt", 40_000) orelse return "files band: the listing never rendered";
+    _ = app.waitVisualSettle(child.win, 400, 10_000, 0.002, null);
+
+    const Held = struct {
+        allocator: std.mem.Allocator,
+        app: *appdrive.App,
+        child: RenameFilesChild,
+        dir: []const u8,
+        wrong: ?[]const u8 = null,
+
+        fn change(user: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(user));
+            self.wrong = self.changed();
+        }
+
+        fn changed(self: *@This()) ?[]const u8 {
+            viewerShot(self.allocator, self.app, self.child.win, "files-band-before");
+            var path: [600:0]u8 = undefined;
+            // The first and the last under the band, between which it is drawn.
+            for ([_][]const u8{ "ANCHOR", "GARDEN", "CANDLE" }) |name| if (c.unlink(File.path(&path, self.dir, name).ptr) != 0) return "files band: unlink";
+            if (!writeFile(File.path(&path, self.dir, "BASKET"), "longer than it was\n")) return "files band: append";
+            if (!writeFile(File.path(&path, self.dir, "HAMMER"), "new\n")) return "files band: create";
+            for ([_][]const u8{ "ANCHOR.txt", "GARDEN.txt", "CANDLE.txt" }) |name|
+                if (!self.child.files.rowGone(name, 10_000)) return "files band: a deleted file kept its tile";
+            if (self.child.files.row("HAMMER.txt", 10_000) == null) return "files band: a new file got no tile";
+            viewerShot(self.allocator, self.app, self.child.win, "files-band-after");
+            return null;
+        }
+
+        fn hold(user: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(user));
+            if (self.child.files.row("BASKET.txt", 15_000) == null) self.wrong = "files band: held at the edge, the band did not scroll the grid";
+            viewerShot(self.allocator, self.app, self.child.win, "files-band-edge");
+        }
+    };
+    var world: Held = .{ .allocator = allocator, .app = app, .child = child, .dir = dir };
+    const win = app.winById(child.win) orelse return "files band: window vanished";
+    const w: f64 = @floatFromInt(win.w);
+    const h: f64 = @floatFromInt(win.h);
+    app.dragWhile(child.win, w - 40, h * 0.85, first.x - 20, first.y - 30, 1, &world, Held.change) catch return "files band: the drag failed";
+    if (world.wrong) |wrong| return wrong;
+    for ([_][]const u8{ "BASKET.txt", "DRAGON.txt", "FEATHER.txt" }) |name|
+        if (!child.files.selects(name, 10_000)) return "files band: a tile under the band was not selected";
+    if (child.files.selects("ANCHOR.txt", 0)) return "files band: a file that is gone is selected";
+
+    // Without a band the emptied tiles go too, and the grid is whole.
+    for (100..220) |n| {
+        var name: [8]u8 = undefined;
+        if (!writeFile(File.path(&buf, dir, std.fmt.bufPrint(&name, "MANY{d}", .{n}) catch unreachable), "x\n")) return "files band: more files";
+    }
+    if (!writeFile(File.path(&buf, dir, "ZEBRA"), "x\n")) return "files band: more files";
+    if (child.files.row("BASKET.txt", 20_000) == null) return "files band: the grid is not whole again";
+    app.pressKey(child.win, "End") catch return "files band: End failed";
+    // The grid scrolls while the pointer is above it.
+    if (child.files.row("ZEBRA.txt", 20_000) == null) return "files band: End did not show the last tile";
+    app.dragWhile(child.win, w - 40, h - 60, first.x, first.y - 130, 1, &world, Held.hold) catch return "files band: the second drag failed";
+    if (world.wrong) |wrong| return wrong;
+    if (!child.files.selects("BASKET.txt", 10_000)) return "files band: the band that scrolled did not select what it passed";
+    if (!closeRenameFiles(app, child)) return "files band: the Files window did not close cleanly";
+    return null;
 }
 
 /// The things a file manager does AFTER a mutation, and the editor

@@ -439,6 +439,8 @@ Gotchas that bite:
   that a plain grab leaves behind and that goes on pointing at a tile that was taken out: the next
   arrow key read freed memory and crashed. `settleGridCursor` puts it right before GTK answers such
   a key.
+- **A tile leaves the grid only through `render.dropTile`**: a rubber band is drawn from tiles that
+  GtkFlowBox does not let go of when they are taken out.
 - `BrowserView.ownerWindow()` is the route to `Window`/`Config` (browser code must not cache Window
   pointers).
 - Informational windows such as Preferences and About are separate, transient, non-modal toplevels

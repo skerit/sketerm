@@ -1047,6 +1047,9 @@ pub fn ensureFlowbox(self: *BrowserView, tab: *BTab) *c.GtkFlowBox {
     c.gtk_flow_box_set_homogeneous(@ptrCast(fb), 1);
     c.gtk_flow_box_set_max_children_per_line(@ptrCast(fb), 32);
     c.gtk_scrolled_window_set_child(@ptrCast(fs), fb);
+    // Where to scroll while a rubber band is held over an edge, and how far a page is. Focus scrolls by the viewport.
+    c.gtk_flow_box_set_hadjustment(@ptrCast(fb), c.gtk_scrolled_window_get_hadjustment(@ptrCast(fs)));
+    c.gtk_flow_box_set_vadjustment(@ptrCast(fb), c.gtk_scrolled_window_get_vadjustment(@ptrCast(fs)));
     // content box = miller_box | scroller | flow_scroller
     const content = c.gtk_widget_get_parent(tab.scroller);
     c.gtk_box_append(@ptrCast(content), fs);
@@ -1120,13 +1123,45 @@ fn onGridMoveCursor(fb: *c.GtkFlowBox, _: c_uint, _: c_int, _: c.gboolean, _: c.
     return 0;
 }
 
+/// Whether a rubber band may be on the grid. GtkFlowBox (4.24) draws one from the first tile under it to the last,
+/// and does not notice when one of those is taken out and freed.
+fn rubberBanded(fb: *c.GtkFlowBox) bool {
+    const controllers = c.gtk_widget_observe_controllers(@ptrCast(@alignCast(fb))) orelse return false;
+    defer c.g_object_unref(controllers);
+    var i: c.guint = 0;
+    while (c.g_list_model_get_item(controllers, i)) |item| : (i += 1) {
+        defer c.g_object_unref(item);
+        if (c.g_type_check_instance_is_a(@ptrCast(@alignCast(item)), c.gtk_gesture_drag_get_type()) == 0) continue;
+        if (c.gtk_gesture_is_recognized(@ptrCast(@alignCast(item))) != 0) return true;
+    }
+    return false;
+}
+
+/// The one way a tile leaves the grid. Under a rubber band it stays as an empty one that nobody sees, until the next
+/// render without a band.
+fn dropTile(tab: *BTab, fb: *c.GtkFlowBox, tile: *c.GtkWidget, banded: bool) void {
+    tab.flow_cursor_stale = true;
+    if (!banded) return c.gtk_flow_box_remove(fb, tile);
+    c.gtk_widget_set_visible(tile, 0);
+    c.g_object_set_data(@ptrCast(tile), "sketerm-thumb-img", null);
+    c.gtk_flow_box_child_set_child(@ptrCast(tile), null);
+    c.g_object_set_data(@ptrCast(tile), "sketerm-row", null);
+}
+
+fn isDropped(fb: *c.GtkFlowBox, position: c_int) bool {
+    const child = c.gtk_flow_box_get_child_at_index(fb, position) orelse return false;
+    return c.g_object_get_data(@ptrCast(child), "sketerm-row") == null;
+}
+
 pub fn renderGrid(self: *BrowserView, tab: *BTab) void {
     const fb = self.ensureFlowbox(tab);
     c.gtk_widget_set_visible(tab.flow_scroller.?, 1);
     tab.rendering = true;
     defer tab.rendering = false;
-    // Keep tile identity through streamed updates. Paths and presentation
-    // stamps are owned by RowCtx, never borrowed from the mutable listing.
+    const banded = rubberBanded(fb);
+    // Keep tile identity through streamed updates: a changed entry fills its
+    // tile anew. Presentation stamps are owned by RowCtx, never borrowed from
+    // the mutable listing.
     var retained: std.StringHashMap(*c.GtkFlowBoxChild) = .init(self.allocator);
     defer retained.deinit();
     var desired: std.StringHashMap(u64) = .init(self.allocator);
@@ -1150,22 +1185,18 @@ pub fn renderGrid(self: *BrowserView, tab: *BTab) void {
         child_widget = c.gtk_widget_get_next_sibling(widget);
         const data = c.g_object_get_data(@ptrCast(widget), "sketerm-row");
         const ctx: ?*RowCtx = if (data) |ptr| @ptrCast(@alignCast(ptr)) else null;
-        if (ctx) |row| {
-            if (desired.get(row.path)) |stamp| {
-                if (stamp == row.tile_stamp) {
-                    retained.put(row.path, @ptrCast(widget)) catch return;
-                    continue;
-                }
-            }
-        }
-        c.gtk_flow_box_remove(fb, widget);
-        tab.flow_cursor_stale = true;
+        if (ctx) |row| if (desired.getKey(row.path)) |path| {
+            retained.put(path, @ptrCast(widget)) catch return;
+            continue;
+        };
+        dropTile(tab, fb, widget, banded);
     }
     var position: c_int = 0;
     for (tab.root.entries.items) |e| {
         if (!views.entryVisible(tab, e)) continue;
         var full_buf: [4096]u8 = undefined;
         const full = tab.root.fullPath(e, &full_buf) orelse continue;
+        while (banded and isDropped(fb, position)) position += 1;
         if (retained.get(full)) |child| {
             if (c.gtk_flow_box_child_get_index(child) != position) {
                 _ = c.g_object_ref(child);
@@ -1173,6 +1204,8 @@ pub fn renderGrid(self: *BrowserView, tab: *BTab) void {
                 c.gtk_flow_box_insert(fb, @ptrCast(@alignCast(child)), position);
                 c.g_object_unref(child);
             }
+            const row: *RowCtx = @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(child), "sketerm-row")));
+            if (desired.get(full) != row.tile_stamp) fillTile(self, tab, fb, child, e);
         } else {
             insertTile(self, tab, fb, e, position);
         }
@@ -1277,6 +1310,14 @@ pub fn appendTile(self: *BrowserView, tab: *BTab, fb: *c.GtkFlowBox, e: Entry) v
 }
 
 fn insertTile(self: *BrowserView, tab: *BTab, fb: *c.GtkFlowBox, e: Entry, position: c_int) void {
+    const child = c.gtk_flow_box_child_new().?;
+    addEntryDragSource(tab, child);
+    fillTile(self, tab, fb, @ptrCast(child), e);
+    c.gtk_flow_box_insert(fb, child, position);
+}
+
+/// Show `e` on the tile `child`, whatever it showed before.
+fn fillTile(self: *BrowserView, tab: *BTab, fb: *c.GtkFlowBox, child: *c.GtkFlowBoxChild, e: Entry) void {
     var full_buf: [4096]u8 = undefined;
     const full = tab.root.fullPath(e, &full_buf) orelse return;
     const ctx = self.allocator.create(RowCtx) catch return;
@@ -1346,15 +1387,10 @@ fn insertTile(self: *BrowserView, tab: *BTab, fb: *c.GtkFlowBox, e: Entry, posit
     }
     c.gtk_box_append(@ptrCast(tile), lab);
 
-    const child = c.gtk_flow_box_child_new();
-    c.gtk_flow_box_child_set_child(@ptrCast(child), tile);
+    c.gtk_flow_box_child_set_child(child, tile);
     c.g_object_set_data_full(@ptrCast(child), "sketerm-row", @ptrCast(ctx), @ptrCast(&freeRowCtx));
-    if (thumb_pending) if (icon_img) |ic| {
-        c.g_object_set_data(@ptrCast(child), "sketerm-thumb-img", @ptrCast(ic));
-        c.g_object_set_data(@ptrCast(child), "sketerm-thumb-px", @ptrFromInt(@as(usize, @intCast(step.tile_icon_px))));
-    };
-    addEntryDragSource(tab, child);
-    c.gtk_flow_box_insert(fb, child, position);
+    c.g_object_set_data(@ptrCast(child), "sketerm-thumb-img", if (thumb_pending) @ptrCast(icon_img) else null);
+    c.g_object_set_data(@ptrCast(child), "sketerm-thumb-px", @ptrFromInt(@as(usize, @intCast(step.tile_icon_px))));
 }
 
 pub fn onGridChildActivated(_: *c.GtkFlowBox, child: *c.GtkFlowBoxChild, user: ?*anyopaque) callconv(.c) void {

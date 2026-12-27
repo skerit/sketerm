@@ -139,6 +139,16 @@ pub const FilesPane = struct {
         return false;
     }
 
+    /// Wait until the row called `name` is selected, whatever else is.
+    pub fn selects(self: *const FilesPane, name: []const u8, timeout_ms: i64) bool {
+        return self.reaches(name, timeout_ms, struct {
+            fn done(listing: Listing, wanted: []const u8) bool {
+                for (listing.selected) |path| if (std.mem.eql(u8, std.fs.path.basename(path), wanted)) return true;
+                return false;
+            }
+        }.done);
+    }
+
     /// Wait until the pane shows a folder called `name`.
     pub fn folderIs(self: *const FilesPane, name: []const u8, timeout_ms: i64) bool {
         return self.reaches(name, timeout_ms, struct {

@@ -2372,14 +2372,19 @@ pub const App = struct {
     /// Press-move-release drag. Motions go out in small bursts with
     /// pumps between so the app sees a gesture, not one event blob.
     pub fn drag(self: *App, win_id: u32, x1: f64, y1: f64, x2: f64, y2: f64, button: u32) Error!void {
-        return self.dragInner(win_id, x1, y1, .here, x2, y2, button, false, 0);
+        return self.dragInner(win_id, x1, y1, .here, x2, y2, button, false, .{});
     }
 
     /// drag() whose pointer rests at (x2,y2) for `hold_ms` before the
     /// release, as a hand that pauses does (GTK's edge autoscrolls run
     /// on exactly such a pause).
     pub fn dragHold(self: *App, win_id: u32, x1: f64, y1: f64, x2: f64, y2: f64, button: u32, hold_ms: i64) Error!void {
-        return self.dragInner(win_id, x1, y1, .here, x2, y2, button, false, hold_ms);
+        return self.dragInner(win_id, x1, y1, .here, x2, y2, button, false, .{ .ms = hold_ms });
+    }
+
+    /// drag() with the button still down at (x2,y2) while `during(user)` runs.
+    pub fn dragWhile(self: *App, win_id: u32, x1: f64, y1: f64, x2: f64, y2: f64, button: u32, user: *anyopaque, during: *const fn (*anyopaque) void) Error!void {
+        return self.dragInner(win_id, x1, y1, .here, x2, y2, button, false, .{ .during = during, .user = user });
     }
 
     /// drag() for a toolkit DRAG-AND-DROP destination. The release is
@@ -2393,7 +2398,7 @@ pub const App = struct {
     /// GtkDropTarget flows; pointer-grab drags (paned dividers) never
     /// flip the dnd state and should keep calling drag().
     pub fn dragDnd(self: *App, win_id: u32, x1: f64, y1: f64, x2: f64, y2: f64, button: u32) Error!void {
-        return self.dragInner(win_id, x1, y1, .here, x2, y2, button, true, 0);
+        return self.dragInner(win_id, x1, y1, .here, x2, y2, button, true, .{});
     }
 
     /// dragDnd() from `src_win` to (x2,y2) on ANOTHER toplevel of the
@@ -2404,17 +2409,18 @@ pub const App = struct {
         const src = self.winById(src_win) orelse return Error.NoSuchWindow;
         const dst = self.winById(dst_win) orelse return Error.NoSuchWindow;
         if (src.chan != dst.chan) return Error.NoSuchWindow;
-        return self.dragInner(src_win, x1, y1, .{ .window = dst_win }, x2, y2, button, true, 0);
+        return self.dragInner(src_win, x1, y1, .{ .window = dst_win }, x2, y2, button, true, .{});
     }
 
     /// dragDnd() that is let go beside every window of the client.
     pub fn dragDndOut(self: *App, win_id: u32, x1: f64, y1: f64, button: u32) Error!void {
-        return self.dragInner(win_id, x1, y1, .outside, x1, y1, button, true, 0);
+        return self.dragInner(win_id, x1, y1, .outside, x1, y1, button, true, .{});
     }
 
     const DragEnd = union(enum) { here, window: u32, outside };
+    const DragHold = struct { ms: i64 = 0, during: ?*const fn (*anyopaque) void = null, user: *anyopaque = undefined };
 
-    fn dragInner(self: *App, win_id: u32, x1: f64, y1: f64, to: DragEnd, x2: f64, y2: f64, button: u32, expect_dnd: bool, hold_ms: i64) Error!void {
+    fn dragInner(self: *App, win_id: u32, x1: f64, y1: f64, to: DragEnd, x2: f64, y2: f64, button: u32, expect_dnd: bool, hold: DragHold) Error!void {
         // `chan` is captured here and the `*Window` is never touched
         // again: every pump below can free it (native_sync prunes what
         // a resync replay did not re-announce, chan_close/toplevel_gone
@@ -2569,7 +2575,8 @@ pub const App = struct {
                 _ = self.pumpOnce(20);
             }
         }
-        if (hold_ms > 0) self.pumpFor(hold_ms);
+        if (hold.ms > 0) self.pumpFor(hold.ms);
+        if (hold.during) |run| run(hold.user);
         units.clearRetainingCapacity();
         wlpipe.appendSeatButton(&units, a, evdevButton(button), false) catch return Error.OutOfMemory;
         // Unconditional, on the captured channel: a button left
