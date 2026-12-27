@@ -1330,13 +1330,18 @@ const CrossCopy = struct {
     /// Same-host moves keep rename's atomic fast path. XDEV and
     /// destination collisions fall through to verified copy/delete;
     /// every other refusal remains an error rather than being hidden.
-    fn tryRenameMove(self: *CrossCopy, src_path: []const u8, dst_path: []const u8, durable: CrossDurable) RenameMove {
+    fn tryRenameMove(self: *CrossCopy, src_path: []const u8, dst_path: []const u8, durable: CrossDurable, resumed: bool) RenameMove {
+        // Whether an earlier try may have renamed it without a word.
+        var tried = resumed;
         while (true) {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
             const dst_current = self.statProbe(.src, arena.allocator(), dst_path);
             const src_current = self.statProbe(.src, arena.allocator(), src_path);
-            if (dst_current) |there| if (self.movedHere(durable, src_path, src_current, dst_path, there)) return .moved;
+            if (tried) if (dst_current) |there| if (self.movedHere(durable, src_path, src_current, dst_path, there)) {
+                if (src_current != null) self.progress.tell("what is in {f} now was not moved", .{Name{ .path = src_path }});
+                return .moved;
+            };
             const current = src_current orelse {
                 self.fail("cannot resolve same-host move source identity: {s}", .{tailOf(src_path)});
                 return .failed;
@@ -1345,10 +1350,16 @@ const CrossCopy = struct {
                 self.fail("same-host move source was replaced; retained it: {s}", .{tailOf(src_path)});
                 return .failed;
             }
+            // Where no number tells, a file that is there may be the source: moved, and edited since.
+            if (tried) if (dst_current) |there| if (!std.mem.eql(u8, there.kind, "dir") and !(asItWas(durable, current) orelse true) and self.diskOf(.src, src_path).kind != .journaled) {
+                self.fail("{s} was changed meanwhile, and may have been moved already; nothing was replaced. To begin anew, dismiss this and cut it again", .{std.fs.path.basename(src_path)});
+                return .failed;
+            };
             const result = if (self.no_replace) self.src.renameNoReplace(src_path, dst_path) else self.src.rename(src_path, dst_path);
             result catch |err| {
                 if (isTransportError(err)) {
                     if (!self.reconnect(.src)) return .failed;
+                    tried = true;
                     continue;
                 }
                 const detail = self.src.lastErr();
@@ -1781,13 +1792,26 @@ const CrossCopy = struct {
 
     /// Whether the entry at the destination is the source, renamed by an attempt that could not say so any more.
     fn movedHere(self: *CrossCopy, durable: CrossDurable, src_path: []const u8, now: ?fsdrive.Entry, dst_path: []const u8, there: fsdrive.Entry) bool {
-        // While something still has the name of the source, a number that a mount made up proves nothing.
-        if (durableMatchesRoot(durable, there)) return if (now) |e| !durableMatchesRoot(durable, e) and self.diskOf(.src, dst_path).kind != .other else true;
-        if (now != null or !std.mem.eql(u8, durable.source_kind, there.kind) or self.diskOf(.src, dst_path).kind != .other) return false;
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const beside = self.statProbe(.src, arena.allocator(), parentOf(src_path)) orelse return false;
-        return beside.dev == there.dev;
+        const same_number = durableMatchesRoot(durable, there);
+        const e = now orelse {
+            if (same_number) return true;
+            if (!std.mem.eql(u8, durable.source_kind, there.kind) or self.diskOf(.src, dst_path).kind == .journaled) return false;
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const beside = self.statProbe(.src, arena.allocator(), parentOf(src_path)) orelse return false;
+            return beside.dev == there.dev;
+        };
+        // Something has the name of the source. After a new mount its number may be anybody's, but not its size and time.
+        const still = asItWas(durable, e) orelse return same_number and !durableMatchesRoot(durable, e);
+        if (self.diskOf(.src, dst_path).kind == .journaled) return same_number and !durableMatchesRoot(durable, e);
+        return !still and asItWas(durable, there).?;
+    }
+
+    /// Whether this has the kind, the size and the time that the source had at first. Null when no record says those.
+    fn asItWas(durable: CrossDurable, now: fsdrive.Entry) ?bool {
+        const began = fsjob.durable_state.began orelse return null;
+        if (began.mtime_ns == 0) return null;
+        return std.mem.eql(u8, durable.source_kind, now.kind) and now.size == began.size and now.mtime_ns == began.mtime_ns;
     }
 
     fn verifyDestination(self: *CrossCopy, manifest: *const Manifest, src_root: []const u8, dst_root: []const u8, root: fsdrive.Entry) bool {
@@ -3167,7 +3191,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
                 return 0;
             }
         }
-        const rename_result = cc.tryRenameMove(spec.src, spec.dst, move_durable);
+        const rename_result = cc.tryRenameMove(spec.src, spec.dst, move_durable, journal_phase != 0);
         if (rename_result == .moved) {
             fsjob.durable_state.delete_started = true;
             cc.progress.done = 1;

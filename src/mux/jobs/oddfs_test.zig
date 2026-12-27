@@ -1141,6 +1141,34 @@ test "a cut from a network mount that is mounted anew can go on, wherever it was
     );
 }
 
+test "a cut within a network mount that was killed just after its rename replaces nothing" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\undone() { sed -i 's/"phase":"source_deleted"/"phase":"rename_planned"/;s/"state":"done"/"state":"running"/' jobs/1.json; }
+        \\old='touch -d 2020-01-01'; k=0
+        \\for between in 'echo new > $s' 'echo edited >> $d; echo new > $s' 'mv $d $s; echo older > $d'; do
+        \\  k=$((k+1)); s=box/s$k/f d=box/d$k/f; mkdir box/s$k box/d$k; echo one > $s; $old $s; echo old > $d
+        \\  rm -rf jobs; job cross_copy mnt/s$k/f mnt/d$k/f "$move"; undone; eval "$between"; again cross_copy mnt/s$k/f mnt/d$k/f "$move"; echo $(cat $s 2>/dev/null || echo gone) / $(cat $d)
+        \\done
+        \\rm -rf jobs; mkdir box/s box/d; many box/s/p; $old box/s/p; job cross_copy mnt/s/p mnt/d/p "$move"; undone; mkdir box/s/p; echo new > box/s/p/new; again cross_copy mnt/s/p mnt/d/p "$move"; ls box/s; ls box/d/p | wc -l
+        \\
+    ,
+        \\done
+        \\done, but what is in f now was not moved
+        \\new / one
+        \\done
+        \\error: f was changed meanwhile, and may have been moved already; nothing was replaced. To begin anew, dismiss this and cut it again
+        \\new / one edited
+        \\done
+        \\done
+        \\gone / one
+        \\done
+        \\done, but what is in p now was not moved
+        \\p
+        \\24
+        \\
+    );
+}
+
 test "a cut whose connection is lost leaves nothing behind that it looked with" {
     try expect(other_box ++ mount_box ++
         \\command -v python3 >/dev/null || { echo skip; exit; }
