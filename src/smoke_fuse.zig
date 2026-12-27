@@ -409,18 +409,94 @@ fn saveProgram(mnt: []const u8, board: *Board) u8 {
     return 0;
 }
 
+// ── names that lead to another file ─────────────────────────────
+
+/// Until the mount says that a file, deleted on the other side, is gone. The kernel remembers attributes for up to a second.
+fn awaitGone(r: *Rig, name: []const u8) void {
+    const until = nowMs() + WAIT_MS;
+    while (exists(r.mnt, name)) {
+        if (nowMs() > until) fail("a deleted file is still there");
+        _ = c.usleep(10_000);
+    }
+    if (errno() != c.ENOENT) fail("a deleted file is not reported as gone");
+}
+
+/// The kernel remembers names longer than attributes. A name whose file was deleted on the other side is free, so
+/// a program that makes the file must not hear that it does not exist.
+fn madeAgain(r: *Rig) void {
+    for (0..5) |_| {
+        writeFile(r.mnt, "again", "the first file\n");
+        if (c.unlink(at(r.src, "again").ptr) != 0) fail("delete a file on the other side");
+        awaitGone(r, "again");
+        writeFile(r.mnt, "again", "second\n");
+        expectFile(r, "again", "second\n", "a file that was made again");
+        if (c.unlink(at(r.mnt, "again").ptr) != 0) fail("unlink a file that was made again");
+    }
+}
+
+const Looks = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+    opened: std.atomic.Value(u32) = .init(0),
+    refused: std.atomic.Value(u32) = .init(0),
+};
+
+/// Opens and looks at a file by its name, which leads to a file at every moment.
+fn lookProgram(mnt: []const u8, name: []const u8, looks: *Looks) u8 {
+    while (!looks.stop.load(.acquire)) {
+        const fd = c.open(at(mnt, name).ptr, c.O_RDONLY | c.O_CLOEXEC);
+        if (fd >= 0) {
+            _ = c.close(fd);
+            _ = looks.opened.fetchAdd(1, .monotonic);
+        }
+        if (fd >= 0 and exists(mnt, name)) continue;
+        // Replaced again between the kernel's second look at the name and its open, or away for long. Never missing.
+        if (errno() != c.ESTALE and errno() != c.ETIMEDOUT) {
+            looks.failed.store(true, .release);
+            return trouble("look at a file that is always there");
+        }
+        _ = looks.refused.fetchAdd(1, .monotonic);
+    }
+    return 0;
+}
+
+/// Programs save by a rename over the old file, so its name always leads to a file, for whoever asks at whatever moment.
+fn savedOver(r: *Rig) void {
+    writeFile(r.mnt, "conf", "0\n");
+    const old = c.open(at(r.mnt, "conf").ptr, DIRECT);
+    if (old < 0) fail("open the file that is replaced");
+    const looks = cutrelay.shared(Looks) orelse fail("shared memory");
+    looks.* = .{};
+    const looker = program(lookProgram, .{ r.mnt, "conf", looks });
+    const until = nowMs() + WAIT_MS;
+    var saves: u32 = 0;
+    while (saves < 300 or looks.opened.load(.monotonic) < 300) : (saves += 1) {
+        if (nowMs() > until or looks.failed.load(.acquire)) break;
+        writeFile(r.mnt, "conf.new", "1\n");
+        if (c.rename(at(r.mnt, "conf.new").ptr, at(r.mnt, "conf").ptr) != 0) fail("replace a file");
+    }
+    endLooks(looker, looks);
+    var buf: [4096]u8 align(4096) = undefined;
+    if (c.pread(old, &buf, buf.len, 0) != -1 or errno() != c.ESTALE) fail("the old file, still open, got another error");
+    _ = c.close(old);
+    if (c.unlink(at(r.mnt, "conf").ptr) != 0) fail("unlink the replaced file");
+}
+
+fn endLooks(looker: c.pid_t, looks: *Looks) void {
+    looks.stop.store(true, .release);
+    if (!exited(awaitExit(looker, "a program that looks at a file hangs"), 0)) fail("a file that is there was reported as missing (above)");
+    std.debug.print(RIG ++ ":   opened by name {d} times, {d} refused\n", .{ looks.opened.load(.monotonic), looks.refused.load(.monotonic) });
+    if (looks.opened.load(.monotonic) < 20) fail("a file that is there could hardly be opened");
+    _ = c.munmap(looks, @sizeOf(Looks));
+}
+
 // ── outages under load ──────────────────────────────────────────
 
 /// Four programs work on, and the daemon goes and comes back three times.
 fn underLoad(r: *Rig, comptime how: enum { handover, kill }) void {
     for ([_][]const u8{ "log", "ring", "saved" }) |name| {
         _ = c.unlink(at(r.src, name).ptr);
-        // For up to a second the kernel still opens the old file by that name, which is gone.
-        const until = nowMs() + WAIT_MS;
-        while (exists(r.mnt, name)) {
-            if (nowMs() > until) fail("a deleted file is still there");
-            _ = c.usleep(10_000);
-        }
+        awaitGone(r, name);
     }
     const board = cutrelay.shared(Board) orelse fail("shared memory");
     board.* = .{};
@@ -430,6 +506,10 @@ fn underLoad(r: *Rig, comptime how: enum { handover, kill }) void {
         program(readProgram, .{ r.mnt, board }),
         program(saveProgram, .{ r.mnt, board }),
     };
+    // Its computer is away three times, and not once may it look deleted.
+    const looks = cutrelay.shared(Looks) orelse fail("shared memory");
+    looks.* = .{};
+    const looker = program(lookProgram, .{ r.mnt, "in.bin", looks });
     for (0..3) |_| {
         board.awaitProgress(programs.len);
         if (how == .handover) r.retireBroker() else r.killBroker();
@@ -440,6 +520,7 @@ fn underLoad(r: *Rig, comptime how: enum { handover, kill }) void {
     for (programs) |pid| {
         if (!exited(awaitExit(pid, "a program hangs"), 0)) fail("a program was not served well (above)");
     }
+    endLooks(looker, looks);
     checkLog(r, board.done[0].load(.acquire));
     checkRing(r, board.done[1].load(.acquire));
     std.debug.print(RIG ++ ":   {d} lines, {d} blocks, {d} reads, {d} saves, {d} refused\n", .{
@@ -649,7 +730,7 @@ fn permissions(r: *Rig, relay: cutrelay.Relay, old: bool) void {
     if (c.unlink(at(r.src, "key").ptr) != 0) fail("unlink the open key");
     const wrote = c.pwrite(fd, "again", 5, 0);
     if (old) {
-        if (wrote != -1 or errno() != c.ENOENT or exists(r.src, "key")) fail("a deleted key came back over an older daemon");
+        if (wrote != -1 or errno() != c.ESTALE or exists(r.src, "key")) fail("a deleted key came back over an older daemon");
     } else {
         if (wrote != 5) fail("write to the deleted key");
         expectMode(r, "key", 0o640, "a deleted key that was written again");
@@ -1182,6 +1263,10 @@ pub fn main() u8 {
     if (!std.mem.eql(u8, r.state(&state_buf), "connected")) fail("the state of a connected mount");
     noneInherited(&r);
     basics(r.allocator, r.src, r.mnt);
+    stage("a name whose file was deleted on the other side");
+    madeAgain(&r);
+    stage("a file that is replaced while others open it");
+    savedOver(&r);
 
     stage("handover under load");
     underLoad(&r, .handover);

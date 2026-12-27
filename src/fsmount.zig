@@ -543,15 +543,21 @@ pub const Mount = struct {
     /// Something that may be asked twice failed: the program hears of a refusal, `execute` of a lost connection.
     fn failed(m: *Mount, req: *Request, err: fsdrive.Error) Lost!void {
         if (linkGone(err)) return m.lost(err);
-        m.deny(req, errnoOf(err, m.fs.lastErr()));
+        m.deny(req, m.refusal(req, err));
+    }
+
+    /// The errno for a program whose request the other side refused.
+    fn refusal(m: *Mount, req: *Request, err: fsdrive.Error) i32 {
+        const errno = errnoOf(err, m.fs.lastErr());
+        return if (errno == c.ENOENT and asksByNode(req.head().opcode)) c.ESTALE else errno;
     }
 
     /// The path of a node, or null when the program was told that it has none.
     fn pathFor(m: *Mount, req: *Request, nodeid: u64) ?[]const u8 {
         if (m.pathOf(nodeid)) |path| return path;
-        // ESTALE makes the kernel look the name up again, and that finds the new file.
-        const stale = if (m.nodeAt(nodeid)) |n| n.stale else false;
-        m.deny(req, if (stale) c.ESTALE else c.ENOENT);
+        // The file was replaced, or cannot be proved to be the same after an outage. ESTALE makes the kernel look
+        // the name up again, and that finds the new file.
+        m.deny(req, c.ESTALE);
         return null;
     }
 
@@ -872,7 +878,7 @@ pub const Mount = struct {
 
     fn refuse(m: *Mount, req: *Request, err: fsdrive.Error) bool {
         req.phase = .fresh;
-        m.deny(req, errnoOf(err, m.fs.lastErr()));
+        m.deny(req, m.refusal(req, err));
         return false;
     }
 
@@ -1373,6 +1379,29 @@ fn rest(m: *Mount) void {
         if (!alive) m.linkDown(error.NotConnected);
     }
     m.reapLate();
+}
+
+/// The kernel asks about a file it found earlier, not about a name. When that file is gone the name may be free, or
+/// lead to another one: ESTALE makes the kernel look the name up again and answer the program by that, where
+/// ENOENT would reach the program, even one that is making the file.
+fn asksByNode(opcode: u32) bool {
+    return switch (opcode) {
+        c.FUSE_GETATTR,
+        c.FUSE_SETATTR,
+        c.FUSE_OPEN,
+        c.FUSE_OPENDIR,
+        c.FUSE_ACCESS,
+        c.FUSE_READLINK,
+        c.FUSE_STATFS,
+        c.FUSE_GETXATTR,
+        c.FUSE_SETXATTR,
+        c.FUSE_READ,
+        c.FUSE_WRITE,
+        c.FUSE_FSYNC,
+        => true,
+        // READDIR stays with ENOENT, which the C library takes for the end of a deleted folder.
+        else => false,
+    };
 }
 
 /// Answer one request, over as many connections as that takes.
@@ -2162,6 +2191,53 @@ test "errnoOf maps daemon errno names" {
     try t.expectEqual(@as(i32, c.EIO), errnoOf(error.FsOpFailed, "SUCCESS"));
     try t.expectEqual(@as(i32, c.EIO), errnoOf(error.FsOpFailed, "weird"));
     try t.expectEqual(@as(i32, c.EIO), errnoOf(error.Timeout, ""));
+}
+
+test "a request for a file that is gone sends the kernel back to its name" {
+    const t = std.testing;
+    if (comptime !is_linux) return error.SkipZigTest;
+    var cache: TestCache = undefined;
+    try cache.start();
+    defer cache.stop();
+    var fds: [2]c_int = undefined;
+    if (c.pipe(&fds) != 0) return error.Pipe;
+    defer for (fds) |fd| {
+        _ = c.close(fd);
+    };
+    const m = try Mount.init(t.allocator, "/", "test-gone", fds[1], .{});
+    defer m.deinit();
+    const target = try m.ensureNode("/target");
+    _ = try m.ensureNode("/source");
+    var renamed = try m.prepareRenamePaths("/source", "/target");
+    defer renamed.deinit(t.allocator);
+    renamed.commit(m);
+
+    var raw: [64]u8 align(8) = @splat(0);
+    const hdr: *c.struct_fuse_in_header = @ptrCast(&raw);
+    var req: Request = .{ .bytes = &raw, .class = .question, .arrived_ms = 0 };
+    // The file was replaced here: its name leads to another one.
+    try t.expect(m.pathFor(&req, target) == null);
+    var out: c.struct_fuse_out_header = undefined;
+    try t.expectEqual(@as(isize, @sizeOf(@TypeOf(out))), c.read(fds[0], &out, @sizeOf(@TypeOf(out))));
+    try t.expectEqual(@as(i32, -c.ESTALE), out.@"error");
+
+    // It was deleted on the other side.
+    m.fs.setErr("NOENT");
+    for ([_]struct { c_int, i32 }{
+        .{ c.FUSE_GETATTR, c.ESTALE },
+        .{ c.FUSE_OPEN, c.ESTALE },
+        .{ c.FUSE_WRITE, c.ESTALE },
+        .{ c.FUSE_LOOKUP, c.ENOENT },
+        .{ c.FUSE_CREATE, c.ENOENT },
+        .{ c.FUSE_RENAME2, c.ENOENT },
+        .{ c.FUSE_READDIR, c.ENOENT },
+    }) |case| {
+        hdr.opcode = @intCast(case[0]);
+        try t.expectEqual(case[1], m.refusal(&req, error.FsOpFailed));
+    }
+    m.fs.setErr("ACCES");
+    hdr.opcode = c.FUSE_OPEN;
+    try t.expectEqual(@as(i32, c.EACCES), m.refusal(&req, error.FsOpFailed));
 }
 
 test "rename-over preserves the replacement node and its owned key after forget" {
