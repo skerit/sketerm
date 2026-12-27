@@ -116,6 +116,8 @@ pub const Link = struct {
     direction: PeerLinkDirection = .outbound,
     phase: Phase = .waiting,
     backoff: Backoff = RECONNECT,
+    /// Logins refused since the last one that was not.
+    refused: u32 = 0,
     dial_pid: c.pid_t = -1,
     dial_fd: c_int = -1,
     dial_started_ms: i64 = 0,
@@ -395,6 +397,7 @@ pub const Links = struct {
         };
         defer parsed.deinit();
         const res = parsed.value;
+        if (res.ok) l.refused = 0;
         switch (verdict(res, !self.hub)) {
             .failed => {
                 if (fd >= 0) _ = c.close(fd);
@@ -403,7 +406,7 @@ pub const Links = struct {
             .unsupported => {
                 if (fd >= 0) _ = c.close(fd);
                 l.phase = .waiting;
-                const wait = waitAfter(&l.backoff, .unsupported, now);
+                const wait = waitAfter(l, .unsupported, now);
                 var db: [256]u8 = undefined;
                 const detail = unsupportedDetail(&db, res, !self.hub);
                 store.linkUnsupported(l.domain, wall);
@@ -526,7 +529,7 @@ pub const Links = struct {
             l.dial_fd = -1;
         }
         l.phase = .waiting;
-        const wait = waitAfter(&l.backoff, why, now);
+        const wait = waitAfter(l, why, now);
         store.linkWhy(l.domain, why, detail, wait, wall);
         log.warn("peer federation: dialing {s} failed ({s}: {s}); retrying in {d} s", .{ l.domain, why.label(), detail, @divTrunc(wait, 1000) });
     }
@@ -540,7 +543,7 @@ pub const Links = struct {
         l.broken = false;
         l.hangup = null;
         l.phase = .waiting;
-        const wait = waitAfter(&l.backoff, why, now);
+        const wait = waitAfter(l, why, now);
         log.warn("peer federation: link to {s} down ({s}: {s}); redialing in {d} s", .{ l.domain, why.label(), detail, @divTrunc(wait, 1000) });
         store.connGone(id, wall);
         store.linkWhy(l.domain, why, detail, wait, wall);
@@ -550,12 +553,14 @@ pub const Links = struct {
 /// How long a link waits before dialing again after failing for `why`:
 /// another daemon holding it is not retried at the floor, a daemon too
 /// old waits the ceiling.
-fn waitAfter(b: *Backoff, why: PeerLinkWhy, now: i64) i64 {
+fn waitAfter(l: *Link, why: PeerLinkWhy, now: i64) i64 {
+    const b = &l.backoff;
+    if (why == .auth_failed) l.refused +|= 1;
     return switch (why) {
         .taken => b.failAtLeast(now, peerhold.HELD_RETRY_MS),
         .unsupported => b.failLong(now),
         // Once more soon, for a key agent that is being unlocked.
-        .auth_failed => b.failAtLeast(now, if (b.attempts == 0) b.max_ms else logins.REFUSED_MS),
+        .auth_failed => b.failAtLeast(now, if (l.refused < 2) b.max_ms else logins.REFUSED_MS),
         .dialing, .@"unreachable", .dial_failed, .refused, .dropped, .awaiting_dial, .greeting, .flapping => b.fail(now),
     };
 }
@@ -711,18 +716,20 @@ test "the hub takes a call-in only from a configured inbound domain, and a newer
 }
 
 test "a link refused because another daemon holds it waits HELD_RETRY_MS, never the 2 s floor" {
-    var b = RECONNECT;
-    try t.expectEqual(peerhold.HELD_RETRY_MS, waitAfter(&b, .taken, 0));
-    b.reset();
-    try t.expectEqual(RECONNECT.min_ms, waitAfter(&b, .dropped, 0));
-    b.reset();
-    try t.expectEqual(RECONNECT.max_ms, waitAfter(&b, .unsupported, 0));
+    var l: Link = .{ .domain = &.{}, .spec = &.{} };
+    try t.expectEqual(peerhold.HELD_RETRY_MS, waitAfter(&l, .taken, 0));
+    l.backoff.reset();
+    try t.expectEqual(RECONNECT.min_ms, waitAfter(&l, .dropped, 0));
+    l.backoff.reset();
+    try t.expectEqual(RECONNECT.max_ms, waitAfter(&l, .unsupported, 0));
 }
 
 test "a hub whose login is refused asks again after a minute, then every ten" {
-    var b = RECONNECT;
-    try t.expectEqual(RECONNECT.max_ms, waitAfter(&b, .auth_failed, 0));
-    for (0..3) |_| try t.expectEqual(logins.REFUSED_MS, waitAfter(&b, .auth_failed, 0));
+    var l: Link = .{ .domain = &.{}, .spec = &.{} };
+    // However long the link was down before that for another reason.
+    for ([_]PeerLinkWhy{ .dropped, .@"unreachable" }) |why| _ = waitAfter(&l, why, 0);
+    try t.expectEqual(RECONNECT.max_ms, waitAfter(&l, .auth_failed, 0));
+    for (0..3) |_| try t.expectEqual(logins.REFUSED_MS, waitAfter(&l, .auth_failed, 0));
     try t.expectEqual(PeerLinkWhy.auth_failed, dialWhy("LoginRefused", "", "route hop b did not answer: me@b: Permission denied (publickey).", "").why);
 }
 
