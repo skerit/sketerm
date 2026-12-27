@@ -1693,7 +1693,9 @@ fn trashPaths(self: *BrowserView, hc: *HostConn, targets: []const []u8) void {
 /// the selection and the listing can change while the dialog is up.
 pub const DeleteReq = struct {
     allocator: std.mem.Allocator,
-    view: *BrowserView,
+    /// `places.serialOf` the view that asks: a script can close its pane
+    /// while the dialog is up.
+    view: u64,
     tab: *BTab,
     /// Whose files the dialog asks about: the tab can fall back to another
     /// computer while it is open, and the same paths may exist there.
@@ -1804,7 +1806,7 @@ pub fn confirmDeletePathsMode(self: *BrowserView, tab: *BTab, targets: []const [
         std.fmt.bufPrintSentinel(&msg, "Are you sure you want to {s} the {d} selected items?", .{ verb, n }, 0) catch "Permanently delete the selected items?";
     req.* = .{
         .allocator = a,
-        .view = self,
+        .view = @import("places.zig").serialOf(self),
         .tab = tab,
         .host = host,
         .paths = paths,
@@ -1857,9 +1859,7 @@ fn onDeleteChosen(user: ?*anyopaque, resp: []const u8) void {
     const req: *DeleteReq = @ptrCast(@alignCast(user.?));
     defer req.destroy();
     if (!std.mem.eql(u8, resp, "delete")) return;
-    const self = req.view;
-    if (self.widgets_dead) return;
-    deleteConfirmed(self, req);
+    deleteConfirmed(@import("places.zig").viewOf(req.view) orelse return, req);
 }
 
 pub fn deleteConfirmed(self: *BrowserView, req: *const DeleteReq) void {

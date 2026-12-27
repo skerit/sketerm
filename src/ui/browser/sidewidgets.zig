@@ -572,7 +572,8 @@ pub fn moveWidget(self: *BrowserView, si: usize, wi: usize, up: bool) void {
 /// and the form stays put while you switch kinds).
 const FormCtx = struct {
     allocator: std.mem.Allocator,
-    view: *BrowserView,
+    /// `places.serialOf` the view that asks: a script can close its pane meanwhile.
+    view: u64,
     section_index: usize,
     /// Editing an existing widget; null = adding.
     widget_index: ?usize,
@@ -651,7 +652,7 @@ pub fn openWidgetForm(self: *BrowserView, si: usize, wi: ?usize) void {
     };
     ctx.* = .{
         .allocator = self.allocator,
-        .view = self,
+        .view = places_ui.serialOf(self),
         .section_index = si,
         .widget_index = wi,
         .window = win,
@@ -693,7 +694,7 @@ fn onFormCancel(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 
 fn onFormSave(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(FormCtx, user);
-    const self = ctx.view;
+    const self = places_ui.viewOf(ctx.view) orelse return c.gtk_window_destroy(@ptrCast(ctx.window));
     const a = self.allocator;
     if (ctx.section_index >= self.widgets.sections.items.len) {
         c.gtk_window_destroy(@ptrCast(ctx.window));

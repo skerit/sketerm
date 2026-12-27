@@ -458,6 +458,8 @@ pub const CompareCtx = struct {
     pub fn close(self: *CompareCtx) void {
         if (self.window) |w| {
             self.window = null;
+            // The view may be gone when `free` runs.
+            self.view.compare = null;
             c.gtk_window_destroy(@ptrCast(w));
         }
     }
@@ -465,7 +467,7 @@ pub const CompareCtx = struct {
     /// g_object destroy-notify on the window: final cleanup.
     pub fn free(user: ?*anyopaque) callconv(.c) void {
         const self = cast.userData(CompareCtx, user);
-        if (self.view.compare == self) self.view.compare = null;
+        if (self.window != null and self.view.compare == self) self.view.compare = null;
         if (self.confirming) |pending| pending.of = null;
         self.window = null;
         for (self.hpairs.items) |pp| self.allocator.destroy(pp);

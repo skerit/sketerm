@@ -21,8 +21,8 @@
 //! it was typed in, and opens every path it is given. A trash that nothing was
 //! ever put in is empty, and looking does not make its folder.
 //!
-//! A pane with folder tabs closes by a key that goes to a row in it, or for a
-//! session, and the program goes on.
+//! A pane with folder tabs closes by a key that goes to a row in it, under a
+//! question it asked, or for a session, and the program goes on.
 //!
 //! State is read back with the `browser-rows` verification command.
 //! Screenshots land in zig-out/smoke-files-*.png.
@@ -571,6 +571,22 @@ fn panesClose() !void {
         try press("ctrl+shift+alt+w");
         try goesOn("a pane closed right after one of its folders", first);
     }
+
+    // A script closes the pane while it asks a question, which is answered after that.
+    try paneBeside(&.{ "one", "two" });
+    try shows(folder, "a pane that will ask", rig.path("given/one", .{}), 1, 3);
+    try rowClicked();
+    try press("shift+Delete");
+    rig.settle();
+    rig.shot("asks", .{});
+    try rig.tell(.{ .cmd = "close-pane", .pane = folder });
+    rig.settle();
+    for ([_][]const u8{ "Tab", "Return" }) |key| try press(key);
+    rig.settle();
+    // The keyboard was with the pane when the question came.
+    try rig.tell(.{ .cmd = "focus", .pane = first });
+    try goesOn("a pane closed while it asked something", first);
+    if (c.access(rig.path("given/one/row.txt", .{}), c.F_OK) != 0) return rig.fail("the answer deleted a file for a pane that is gone", .{});
 
     try paneBeside(&.{ "one", "two" });
     try shows(folder, "a pane that a session will take", rig.path("given/one", .{}), 1, 3);

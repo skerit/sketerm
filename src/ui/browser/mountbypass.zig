@@ -262,7 +262,8 @@ pub fn begin(self: *BrowserView, tab: *BTab, hit: *const mounts.Hit, local_path:
 /// dereferenced blindly: a navigation can drop it while the dialog is up.
 const Ask = struct {
     allocator: std.mem.Allocator,
-    view: *BrowserView,
+    /// `places.serialOf` the view that asks, which can go as well.
+    view: u64,
     probe: *Probe,
     remember: *c.GtkWidget,
     hosts: [bypass.MAX_CANDIDATES][]u8,
@@ -282,7 +283,7 @@ fn probeLive(self: *BrowserView, probe: *Probe) bool {
 fn askHost(self: *BrowserView, probe: *Probe, candidates: []const []const u8) void {
     const a = self.allocator;
     const ask = a.create(Ask) catch return dropProbe(self, probe);
-    ask.* = .{ .allocator = a, .view = self, .probe = probe, .remember = undefined, .hosts = undefined, .count = 0 };
+    ask.* = .{ .allocator = a, .view = @import("places.zig").serialOf(self), .probe = probe, .remember = undefined, .hosts = undefined, .count = 0 };
     for (candidates) |h| {
         ask.hosts[ask.count] = a.dupe(u8, h) catch break;
         ask.count += 1;
@@ -321,8 +322,8 @@ fn askHost(self: *BrowserView, probe: *Probe, candidates: []const []const u8) vo
 fn onHostChosen(user: ?*anyopaque, resp: []const u8) void {
     const ask = cast.userData(Ask, user);
     defer ask.destroy();
-    const self = ask.view;
-    if (self.widgets_dead or !probeLive(self, ask.probe)) return;
+    const self = @import("places.zig").viewOf(ask.view) orelse return;
+    if (!probeLive(self, ask.probe)) return;
     const probe = ask.probe;
     const index = std.fmt.parseInt(usize, resp, 10) catch return dropProbe(self, probe);
     if (index >= ask.count) return dropProbe(self, probe);

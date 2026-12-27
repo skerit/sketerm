@@ -941,6 +941,8 @@ pub fn cancelPathCompletion(self: *BrowserView) void {
     self.closePathCompletion();
 }
 
+const COMPLETION_OWNER = "sketerm-completion-owner";
+
 /// The completion popover OWNS the pointer the view holds to it
 /// (CLAUDE.md mechanism 1): the qdata notify below runs at the
 /// popover's finalize -- including the finalize GTK performs when the
@@ -950,24 +952,27 @@ pub fn cancelPathCompletion(self: *BrowserView) void {
 /// finalized widget and called `gtk_widget_get_parent` on it.
 const CompletionOwner = struct {
     allocator: std.mem.Allocator,
-    view: *BrowserView,
+    /// Null once `closePathCompletion` took the popover back.
+    view: ?*BrowserView,
     /// The popover this notify speaks for; a newer one must survive an
     /// older one's finalize.
     pop: *c.GtkWidget,
 
     fn free(user: ?*anyopaque) callconv(.c) void {
         const ctx = cast.userData(CompletionOwner, user);
-        if (ctx.view.completion_popover == ctx.pop) ctx.view.completion_popover = null;
+        if (ctx.view) |view| if (view.completion_popover == ctx.pop) {
+            view.completion_popover = null;
+        };
         ctx.allocator.destroy(ctx);
     }
 };
 
 pub fn closePathCompletion(self: *BrowserView) void {
     const pop = self.completion_popover orelse return;
-    // Unparenting drops the last reference, so the notify above nulls
-    // the field; clearing it here as well keeps the close idempotent
-    // for a popover something else still holds a reference to.
+    // Something else can still hold a reference, and then the notify above
+    // runs when this view may be gone.
     self.completion_popover = null;
+    if (c.g_object_get_data(@ptrCast(pop), COMPLETION_OWNER)) |data| cast.userData(CompletionOwner, data).view = null;
     if (c.gtk_widget_get_parent(pop) != null) c.gtk_widget_unparent(pop);
 }
 
@@ -1109,7 +1114,7 @@ pub fn showCompletionNames(self: *BrowserView, display_prefix: []const u8, prefi
     owner.* = .{ .allocator = self.allocator, .view = self, .pop = pop };
     c.g_object_set_data_full(
         @ptrCast(pop),
-        "sketerm-completion-owner",
+        COMPLETION_OWNER,
         @ptrCast(owner),
         @ptrCast(&CompletionOwner.free),
     );

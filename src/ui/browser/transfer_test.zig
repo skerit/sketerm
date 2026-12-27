@@ -726,7 +726,7 @@ test "a move, a merge and a delete of many leave behind only what they name" {
     var paths = [_][]u8{ try pathOf(&rig, "near/dst/a"), try pathOf(&rig, "near/src/shut/stuck"), try pathOf(&rig, "near/dst/both") };
     defer for (paths) |p| t.allocator.free(p);
     var dirs = [_]bool{ false, false, true };
-    var req = ops.DeleteReq{ .allocator = t.allocator, .view = &pane.view, .tab = here, .host = @constCast(FAR), .paths = &paths, .dirs = &dirs };
+    var req = ops.DeleteReq{ .allocator = t.allocator, .view = 0, .tab = here, .host = @constCast(FAR), .paths = &paths, .dirs = &dirs };
     ops.deleteConfirmed(&pane.view, &req);
     try pane.settle();
     try t.expectEqualStrings("a b both", rig.list("near/dst", &names));

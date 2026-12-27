@@ -37,7 +37,8 @@ const LiveView = struct {
     /// False only when an allocation failure prevented synchronization.
     synced: bool = true,
     /// Names this view to work that may outlive it (a drive being
-    /// mounted): never given out twice, unlike its address.
+    /// mounted, a question on the screen): never given out twice, unlike
+    /// its address.
     serial: u64 = 0,
 };
 
@@ -1291,17 +1292,22 @@ fn deviceRow(self: *BrowserView, r: drivewatch.Row) void {
     appendPlaceRowTip(self, hbox, ctx, if (tip) |t| t.ptr else null);
 }
 
-fn viewOf(serial: u64) ?*BrowserView {
+/// The view `serialOf` named, unless it or its widgets have gone.
+pub fn viewOf(serial: u64) ?*BrowserView {
     for (live_views.items) |entry| {
         if (entry.serial == serial) return if (entry.view.widgets_dead) null else entry.view;
     }
     return null;
 }
 
+pub fn serialOf(self: *BrowserView) u64 {
+    return if (registeredIndex(self)) |i| live_views.items[i].serial else 0;
+}
+
 fn askerFor(self: *BrowserView, new_tab: bool) drivewatch.Asker {
     const tab = self.currentTab();
     return .{
-        .view = if (registeredIndex(self)) |i| live_views.items[i].serial else 0,
+        .view = serialOf(self),
         .tab = if (tab) |t| @intFromPtr(t) else 0,
         .navigation = if (tab) |t| t.navigation_generation else 0,
         .new_tab = new_tab or tab == null,
@@ -1845,7 +1851,8 @@ fn onBookmarkMoveDown(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
 
 const NamePromptCtx = struct {
     allocator: std.mem.Allocator,
-    view: *BrowserView,
+    /// `serialOf` the view that asks: a script can close its pane meanwhile.
+    view: u64,
     purpose: enum { new_section, rename_bookmark, set_bookmark_icon, unlock_drive },
     /// Owned bookmark spec or drive; null for prompts without a target.
     target: ?[]u8,
@@ -1921,7 +1928,7 @@ fn openNamePrompt(
     } else null;
     ctx.* = .{
         .allocator = self.allocator,
-        .view = self,
+        .view = serialOf(self),
         .purpose = purpose,
         .target = target_owned,
         .window = win,
@@ -1947,7 +1954,7 @@ fn onNamePromptActivate(_: *c.GtkEntry, user: ?*anyopaque) callconv(.c) void {
 
 fn onNamePromptOk(_: *c.GtkButton, user: ?*anyopaque) callconv(.c) void {
     const ctx = cast.userData(NamePromptCtx, user);
-    const self = ctx.view;
+    const self = viewOf(ctx.view) orelse return c.gtk_window_destroy(@ptrCast(ctx.window));
     const text = std.mem.span(c.gtk_editable_get_text(@ptrCast(ctx.entry)));
     var nbuf: [512]u8 = undefined;
     defer std.crypto.secureZero(u8, &nbuf);
