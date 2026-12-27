@@ -1,5 +1,7 @@
 # A disk in memory at argv[1] that takes writes from the kernel's page cache, late, as a real one does, for
-# `oddfs_test.zig`. While the file argv[2] exists it refuses them, and appends the names to argv[2].refused.
+# `oddfs_test.zig`. While the file argv[2] exists it refuses them, and appends the names to argv[2].refused; when
+# something is in argv[2], the kernel also has to forget at once what was refused, as it may when memory is short
+# (only for files of one page: this waits until none of it is being written, and it is who writes).
 # With a third argument it takes them at once, and has one time for the text of a file and the last change, like FAT.
 # Speaks the protocol of <linux/fuse.h> itself, since no library for it can be counted on.
 import ctypes, errno, os, stat, struct, sys
@@ -162,3 +164,5 @@ while True:
     except OSError as e:
         body, code = b"", -e.errno
     os.write(dev, struct.pack("<IiQ", 16 + len(body), code, unique) + body)
+    if op == 16 and code != 0 and os.path.getsize(bad) > 0:  # before anybody who opens the file has an answer
+        os.write(dev, struct.pack("<IiQQqq", 40, 2, 0, ino, 0, 4096))

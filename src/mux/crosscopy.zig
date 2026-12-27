@@ -784,14 +784,17 @@ const CrossCopy = struct {
         defer arena_meta.deinit();
         const sent = self.statProbe(.src, arena_meta.allocator(), src_path);
         if (sent) |e| self.dst.utimens(part, e.atime_ms, e.mtime_ms) catch {};
+        const sh = self.hashCached(.src, src_path) orelse return false;
+        const before = self.fail_len;
         // The text of a file that is replaced must not be lost to a power cut
         // before the new one is on the disk.
-        if (!waiting or replaces orelse self.present(.dst, dst_path) orelse true) {
-            if (!self.simpleDst("fsync", part, fsdrive.Fs.fsync)) return false;
-        }
-        const sh = self.hashCached(.src, src_path) orelse return false;
-        const dh = (if (resumed_from > 0) self.hashFound(part) else self.hashCached(.dst, part)) orelse return false;
-        if (!std.mem.eql(u8, &sh, &dh)) {
+        const synced = (waiting and !(replaces orelse self.present(.dst, dst_path) orelse true)) or
+            self.simpleDst("fsync", part, fsdrive.Fs.fsync);
+        const found = if (!synced) null else if (resumed_from > 0) self.hashFound(part) else self.hashCached(.dst, part);
+        // A part that its disk refused in an earlier attempt may tell of that only now.
+        if (found == null and (resumed_from == 0 or self.retryable_transport)) return false;
+        self.fail_len = before;
+        if (found == null or !std.mem.eql(u8, &sh, &found.?)) {
             // A network mount says nothing when its server is full, or only later.
             const room = self.dst.statFs(parentOf(part)) catch null;
             const full = room != null and room.?.bavail *| room.?.frsize < size;
@@ -806,9 +809,12 @@ const CrossCopy = struct {
             }
             if (full) {
                 self.fail("{s}: no space left at the destination", .{tailOf(src_path)});
-            } else self.fail("{s}: checksum mismatch after transfer", .{tailOf(dst_path)});
+            } else if (!waiting or self.settle()) {
+                self.fail("{s}: checksum mismatch after transfer", .{tailOf(dst_path)});
+            } // Else the disk refused it, and says so, but memory had let go of it before anybody asked.
             return false;
         }
+        const dh = found.?;
         if (!self.mayReplace(src_path, dst_path)) {
             self.dst.deletePath(part) catch {};
             return false;
