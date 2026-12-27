@@ -1157,7 +1157,9 @@ fn onKey(keys: *c.GtkEventControllerKey, keyval: c.guint, _: c.guint, mods: c.Gd
         c.GDK_KEY_Return, c.GDK_KEY_KP_Enter => {
             // On a button, Enter is that button's.
             if (!typing) return 0;
-            if (self.chosen) |v| activate(self, v);
+            if (self.chosen) |v| activate(self, v) else if (cast.editableText(self.search).len > 0) {
+                if (Window.windowById(self.app, self.embedded_in)) |win| if (win.assistants) |w| w.openFirst();
+            }
             return 1;
         },
         else => {

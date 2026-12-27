@@ -4190,7 +4190,7 @@ fn assistantNamedWebStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
     // Let a poll find the engine (3 s tick) before a list is built.
     pumpFor(app, 4_000);
 
-    // "Computers and Sessions" lists it too, and its Watch opens the same tab.
+    // "Computers and Sessions" lists it too, and opens the same tab.
     {
         var before: [32]u32 = undefined;
         var before_n: usize = 0;
@@ -4211,11 +4211,16 @@ fn assistantNamedWebStage(allocator: std.mem.Allocator, app: *appdrive.App, sock
         const ov = ov_id orelse return "Computers and Sessions opened no window";
         app.resizeWindow(ov, 900, 1400) catch {};
         _ = app.waitVisualSettle(ov, 400, 5_000, 0.1, null);
-        if (pressNamed(allocator, app, "Watch Named review", ov, "zig-out/smoke-e2e-namedweb-overview.png", 30_000)) |why| return why;
+        // Enter opens the only one the search leaves.
+        if (!waitNamedButton(allocator, app, "Watch Named review", 30_000)) return "Computers and Sessions does not list the named assistant's browser";
+        app.typeText(ov, "named review") catch return "typing into the search failed";
+        _ = app.waitVisualSettle(ov, 400, 5_000, 0.1, null);
+        rigwin.savePng(app, ov, "zig-out/smoke-e2e-namedweb-overview.png");
+        app.pressKey(ov, "Return") catch return "Enter in the search failed";
         if (namedPageShown(allocator, app, sock_path, win_id)) |why| return why;
         closeAddedPanes(allocator, sock_path, app, keep_ids[0..keep_n]);
         _ = app.waitIdle(300, 5_000);
-        say("assistant named browser: Computers and Sessions listed it by its web_open name and Watch opened its page");
+        say("assistant named browser: Computers and Sessions listed it by its web_open name and Enter in the search opened its page");
     }
 
     if (waitPopup(app, false, 10_000) == null) return "a popup surface was already open before the chip was clicked";

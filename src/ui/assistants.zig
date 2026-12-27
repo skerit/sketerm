@@ -1149,6 +1149,19 @@ pub const Watcher = struct {
         return total;
     }
 
+    /// Do with the first row that `search` left what a click on it does.
+    pub fn openFirst(self: *Watcher) void {
+        var child = c.gtk_widget_get_first_child(self.embedded orelse return);
+        while (child) |w| : (child = c.gtk_widget_get_next_sibling(w)) {
+            const section = cast.userData(SectionView, c.g_object_get_data(@ptrCast(w), SECTION_VIEW_KEY) orelse continue);
+            var index: c_int = 0;
+            while (c.gtk_list_box_get_row_at_index(@ptrCast(section.list), index)) |row| : (index += 1) {
+                if (c.gtk_widget_get_visible(@ptrCast(row)) == 0) continue;
+                return onSessionRowActivated(@ptrCast(section.list), row, null);
+            }
+        }
+    }
+
     /// Re-list the registry: add newcomers, drop the departed, refresh
     /// the remote hosts' reports, then poll every idle daemon whose
     /// sessions a surface needs.
