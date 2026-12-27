@@ -74,7 +74,7 @@ pub const Desk = struct {
     handles: std.atomic.Value(u32) = .init(0),
     /// The front's own: the mount left the file tree, and only the programs in it, or a copy elsewhere, hold it.
     unmounted: bool = false,
-    /// The front's own: when a program last asked for something.
+    /// The front's own: when a program last asked for something, or the unmount was seen, whichever is later.
     asked_ms: i64 = 0,
 
     lock: SpinLock = .init,
@@ -274,7 +274,7 @@ pub const Desk = struct {
                 return error.PollFailed;
             }
             if (fds[1].revents != 0) drain(self.to_front);
-            if (fds[2].revents != 0) self.unmounted = !watch.?.listed(self.allocator);
+            if (fds[2].revents != 0) self.noticed(watch.?.listed(self.allocator), nowMs());
             if (fds[0].revents == 0) continue;
             const n = c.read(self.fd, buf.ptr, buf.len);
             if (n < 0) switch (std.posix.errno(n)) {
@@ -285,6 +285,12 @@ pub const Desk = struct {
             if (n == 0) return;
             self.accept(buf[0..@intCast(n)]);
         }
+    }
+
+    /// The list of mounts changed. The wait begins with the unmount: the mount may have been quiet for hours before.
+    fn noticed(self: *Desk, listed: bool, now: i64) void {
+        if (!listed and !self.unmounted) self.asked_ms = now;
+        self.unmounted = !listed;
     }
 
     /// The kernel ends an unmounted file system when the last copy of the mount is gone, and a container keeps
@@ -733,6 +739,26 @@ test "an unmounted file system is served for as long as a program works in it" {
     try t.expectEqual(@as(?c_int, null), b.desk.lingers(now + 60_000));
 }
 
+test "the wait after an unmount begins with the unmount" {
+    if (comptime !is_linux) return error.SkipZigTest;
+    var b: Bench = try .init(.{ .linger_ms = 1_000 });
+    defer b.deinit();
+    b.ask(1, c.FUSE_LOOKUP, 1);
+    b.desk.refuse(1, c.EIO);
+    const later = nowMs() + 60_000;
+    b.desk.noticed(true, later);
+    b.desk.noticed(false, later);
+    try t.expectEqual(@as(?c_int, 1_000), b.desk.lingers(later));
+    // Other mounts that come and go do not make it longer.
+    b.desk.noticed(false, later + 600);
+    try t.expectEqual(@as(?c_int, 400), b.desk.lingers(later + 600));
+    try t.expectEqual(@as(?c_int, null), b.desk.lingers(later + 1_000));
+    // A list that was read wrongly once, or a mount that came back.
+    b.desk.noticed(true, later + 2_000);
+    b.desk.noticed(false, later + 9_000);
+    try t.expectEqual(@as(?c_int, 1_000), b.desk.lingers(later + 9_000));
+}
+
 /// A desk whose replies land in a pipe instead of the kernel.
 const Bench = struct {
     desk: Desk,
@@ -868,7 +894,7 @@ test "a harmless signal leaves a program waiting, and an unmount lets it go" {
     b.desk.interrupted(1);
     try t.expect(b.desk.answerDue() <= SIGNAL_MS);
     try t.expect(b.reply() == null);
-    b.desk.unmounted = true;
+    b.desk.noticed(false, nowMs());
     _ = b.desk.answerDue();
     try t.expectEqual(@as(i32, c.ENOTCONN), b.reply().?.errno);
 }

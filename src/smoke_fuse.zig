@@ -142,7 +142,10 @@ const Rig = struct {
     }
 
     /// Mount over `sock`. @return false when this machine does not let us.
-    fn mount(self: *Rig, sock: []const u8, limits: outage.Limits) bool {
+    fn mount(self: *Rig, sock: []const u8, asked: outage.Limits) bool {
+        var limits = asked;
+        // Whoever runs beside this rig may hold a copy of the mount, and an unmount here waits for the helper's end.
+        if (limits.linger_ms == (outage.Limits{}).linger_ms) limits.linger_ms = 500;
         self.helper = c.fork();
         if (self.helper < 0) fail("fork the mount helper");
         if (self.helper == 0) c._exit(helperMain(sock, self.src, self.mnt, limits));
@@ -1103,6 +1106,39 @@ fn copied(r: *Rig) void {
     _ = c.munmap(copy, @sizeOf(Copy));
 }
 
+const Inside = struct {
+    there: std.atomic.Value(bool) = .init(false),
+    ask: std.atomic.Value(bool) = .init(false),
+};
+
+/// Is in the mounted folder with nothing open, as a build between two steps, and asks for a file when it is told to.
+fn askLater(mnt: []const u8, inside: *Inside) u8 {
+    if (c.chdir(at(mnt, "").ptr) != 0) return trouble("go into the mounted folder");
+    inside.there.store(true, .release);
+    while (!inside.ask.load(.acquire)) _ = c.usleep(1_000);
+    const fd = c.open("hello.txt", c.O_RDONLY | c.O_CLOEXEC);
+    if (fd < 0) return trouble("open a file after the unmount");
+    return if (c.close(fd) == 0) 0 else trouble("close a file after the unmount");
+}
+
+/// The time a program has after an unmount begins with the unmount, however long the mount was quiet before.
+fn unmountedInUse(r: *Rig) void {
+    // Nobody has asked this mount for anything yet, which is as quiet as it gets.
+    if (!r.mount(r.sock, .{ .linger_ms = 10_000 })) fail("mount to be worked in");
+    const inside = cutrelay.shared(Inside) orelse fail("shared memory");
+    inside.* = .{};
+    const worker = program(askLater, .{ r.mnt, inside });
+    awaitFlag(&inside.there, "a program never came into the mounted folder");
+    fsmount.unmount(r.mnt.ptr);
+    if (isMounted(r.mnt)) fail("the mount is still there after the unmount");
+    // For a helper that counts from before.
+    _ = c.usleep(300_000);
+    inside.ask.store(true, .release);
+    if (!exited(awaitExit(worker, "a program in an unmounted folder hangs"), 0)) fail("a program was cut off right after the unmount (above)");
+    r.awaitHelper(0);
+    _ = c.munmap(inside, @sizeOf(Inside));
+}
+
 /// The daemon stops for a while without going away: a full disk that spins up, a network that is gone.
 fn silent(r: *Rig) void {
     stage("silent: a write waits on its own connection");
@@ -1403,6 +1439,8 @@ pub fn main() u8 {
     silent(&r);
     stage("a copy of the mount in another namespace");
     copied(&r);
+    stage("an unmount while a program works there");
+    unmountedInUse(&r);
 
     r.stopBroker();
     // Never delete through a mount: what is behind it is not ours.

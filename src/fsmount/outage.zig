@@ -16,8 +16,8 @@ pub const Limits = struct {
     /// The mount ends. Time asleep does not count (a monotonic clock).
     give_up_ms: i64 = 12 * std.time.ms_per_hour,
     /// Unmounted, but a container has a copy of the mount, or a program its folder there: how long nobody may have
-    /// asked for anything, with no file open, before the helper ends.
-    linger_ms: i64 = 2_000,
+    /// asked for anything, with no file open, before the helper ends. A build pauses for longer than a few seconds.
+    linger_ms: i64 = 60_000,
 };
 
 /// How long a connected but busy link may keep a desktop from what is remembered anyway.

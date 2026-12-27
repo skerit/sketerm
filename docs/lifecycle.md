@@ -457,8 +457,8 @@ watch on a file deleted within the last second as ESTALE.
 
 After an unmount a container may still hold a copy of the mount, which keeps
 the file system alive in the kernel. The helper ends all the same once no
-program has a file open in it and nobody asked for anything for
-2 seconds.
+program has a file open in it and nobody asked for anything for a minute,
+counted from the unmount at the earliest.
 
 ## Pane teardown
 
