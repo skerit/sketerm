@@ -2079,7 +2079,7 @@ pub const WebFace = struct {
         self.auto_ops.deinit(self.allocator);
         self.auto_results.deinit(self.allocator);
         self.reader_guards.deinit(self.allocator);
-        self.allocator.destroy(self);
+        @import("../util/gpa.zig").destroy(self.allocator, self);
     }
 
     pub const autoClear = wf_auto.autoClear;

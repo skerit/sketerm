@@ -48,6 +48,7 @@ const facehost = @import("facehost.zig");
 const classicmenu = @import("browser/classicmenu.zig");
 const clipboard = @import("clipboard.zig");
 const tabhost = @import("tabhost.zig");
+const sever = @import("sever.zig");
 const tabforest = @import("tabforest.zig");
 const Pane = @import("pane.zig").Pane;
 const urlhost = @import("../web/urlhost.zig");
@@ -511,6 +512,7 @@ pub const Group = struct {
                 if (p.face.root_box != current) self.host.removePage(p.face.root_box);
             }
         }
+        if (!self.widgets_dead) sever.tree(self.host.widget(), &.{ self, &self.host });
         self.widgets_dead = true;
     }
 
@@ -520,7 +522,7 @@ pub const Group = struct {
         for (self.pages.items) |p| p.face.deinit();
         self.pages.deinit(self.allocator);
         self.forest.deinit();
-        self.allocator.destroy(self);
+        @import("../util/gpa.zig").destroy(self.allocator, self);
     }
 
     fn focusCb(ctx: *anyopaque) void {
