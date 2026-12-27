@@ -245,6 +245,7 @@ comptime {
     _ = @import("ui/editorconfig.zig");
     _ = @import("ui/winconfig.zig");
     _ = @import("ui/tab_effects.zig");
+    _ = @import("ui/stillnode.zig");
     _ = @import("ui/hostmount.zig");
     _ = @import("ui/image_decoder.zig");
     _ = @import("ui/image_canvas.zig");
