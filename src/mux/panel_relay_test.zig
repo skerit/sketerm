@@ -70,6 +70,12 @@ const Relay = struct {
         return self.d.panel_routes.items;
     }
 
+    /// All that is queued for `cl` goes out.
+    fn write(_: *Relay, cl: *Client) void {
+        cl.normal_bytes_written += cl.wbuf.items.len;
+        cl.wbuf.clearRetainingCapacity();
+    }
+
     fn emptyQueues(self: *Relay) void {
         for (self.d.clients.items) |cl| cl.wbuf.clearRetainingCapacity();
     }
@@ -231,7 +237,7 @@ test "panel relay selects the earliest panel-capable attachment, isolates caller
     try t.expectEqual(newer, r.routes()[0].presenter);
     const abandoned = r.routes()[0].route_id;
     first.dead = true;
-    d.panelClientDetached(first, "unused");
+    d.panelClientDetached(first, "unused", false);
     try t.expectEqual(@as(usize, 0), r.routes().len);
     try t.expectEqual(@as(usize, 0), newer.wbuf.items.len);
     try r.reply(newer, abandoned, "{\"ok\":true}");
@@ -255,7 +261,7 @@ test "panel relay cancellation removes exact queued frames and rebases later rou
     const last_start_before = r.routes()[2].presenter_stream_start;
     const middle_len = r.routes()[1].presenter_stream_len;
 
-    d.panelClientDetached(requesters[1], "requester detached");
+    d.panelClientDetached(requesters[1], "requester detached", false);
     try t.expectEqual(@as(usize, 2), r.routes().len);
     var ids_buf: [3]u64 = undefined;
     try t.expectEqualSlices(u64, &.{ first_route, last_route }, try panelRequestIds(presenter, &ids_buf));
@@ -270,7 +276,7 @@ test "panel relay cancellation removes exact queued frames and rebases later rou
     try t.expectEqualSlices(u64, &.{last_route}, try panelRequestIds(presenter, &ids_buf));
     try expectReply(requesters[0], 100, "timed out", &PRE_DELIVERY);
 
-    d.panelClientDetached(requesters[2], "requester detached");
+    d.panelClientDetached(requesters[2], "requester detached", false);
     try t.expectEqual(@as(usize, 0), r.routes().len);
     try t.expectEqual(@as(usize, 0), (try panelRequestIds(presenter, &ids_buf)).len);
     var rest = presenter.wbuf.items;
@@ -310,7 +316,7 @@ test "panel relay uses each requester's v1 or v2 presenter requirement" {
     presenter_v1.dead = true;
     try r.ask(requester_v1, 1, V1_CALL);
     try t.expectEqual(presenter_v2, r.routes()[0].presenter);
-    r.d.panelClientDetached(requester_v1, "test complete");
+    r.d.panelClientDetached(requester_v1, "test complete", false);
 
     // A v2 requester must never fall back to the surviving v1 presenter.
     presenter_v1.dead = false;
@@ -331,19 +337,36 @@ test "duplicate presenter attachment takes concurrent work after detach" {
     try r.ask(requester, 1, LIST);
     try t.expectEqual(first, r.routes()[0].presenter);
 
-    // Teardown races an already-routed request. Processing detach first must
-    // remove this attachment from presenter selection before the requester
-    // submits its next call; that call belongs to the surviving duplicate.
-    daemon_serve.handleFrame(r.d, first, .{ .ftype = .detach, .payload = "" });
-    try t.expect(first.attached == null);
-    try t.expectEqual(@as(usize, 0), r.routes().len);
-    // Nobody held control, so the other window hears one viewer less and no more.
-    _ = try testdaemon.answer(duplicate, .peer_info);
-    try expectReply(requester, 1, "", &PRE_DELIVERY);
+    // A request that was not even sent to the one that detaches goes to the
+    // surviving duplicate, and nobody has to ask again. So does one that was
+    // sent, where that one says it saw none it did not answer.
+    for ([_]bool{ false, true }) |sent| {
+        const leaving = if (sent) try r.attach(11, .gui, RPC) else first;
+        if (sent) {
+            try r.ask(requester, 1, LIST);
+            try t.expectEqual(leaving, r.routes()[0].presenter);
+            r.write(leaving);
+        }
+        daemon_serve.handleFrame(r.d, leaving, .{ .ftype = .detach, .payload = if (sent) "{\"panels_unseen\":true}" else "" });
+        try t.expect(leaving.attached == null);
+        try t.expectEqual(@as(usize, 1), r.routes().len);
+        try t.expectEqual(duplicate, r.routes()[0].presenter);
+        var ids: [2]u64 = undefined;
+        try t.expectEqualSlices(u64, &.{r.routes()[0].route_id}, try panelRequestIds(duplicate, &ids));
+        // Nobody held control, so the other window hears one viewer less and no more.
+        r.emptyQueues();
+        try r.reply(duplicate, r.routes()[0].route_id, "{\"ok\":true,\"panels\":[]}");
+        try expectReply(requester, 1, "\"panels\":[]", &.{});
+        r.emptyQueues();
+    }
+    // One that was sent, and nothing is said of it, may have been carried out.
+    const silent = try r.attach(12, .gui, RPC);
     try r.ask(requester, 1, LIST);
-    try t.expectEqual(duplicate, r.routes()[0].presenter);
-    try r.reply(duplicate, r.routes()[0].route_id, "{\"ok\":true,\"panels\":[]}");
-    try expectReply(requester, 1, "\"panels\":[]", &.{});
+    r.write(silent);
+    daemon_serve.handleFrame(r.d, silent, .{ .ftype = .detach, .payload = "" });
+    try t.expectEqual(@as(usize, 0), r.routes().len);
+    try expectReply(requester, 1, "", &UNCERTAIN);
+    r.emptyQueues();
 
     // A lower-id reconnection becomes the earliest attachment and wins routing.
     const reconnected = try r.attach(5, .gui, RPC);
@@ -374,6 +397,7 @@ test "panel route caps report explicit pre-delivery resend safety" {
         .deadline_ms = 1,
         .presenter_stream_start = 0,
         .presenter_stream_len = 1,
+        .json = "",
     };
     for ([_]struct { pending: usize, refusal: []const u8 }{
         .{ .pending = Daemon.PANEL_MAX_PENDING_PER_REQUESTER, .refusal = "requester panel route limit" },

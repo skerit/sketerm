@@ -1935,7 +1935,7 @@ pub fn handleAttach(self: *Daemon, cl: *Client, payload: []const u8) void {
     }
     // An exited session still here is answered with its final screen and
     // exit by the shared tail, never left wedged on a dead screen.
-    self.detachClientAttachment(cl, "panel presenter reattached after request delivery; delivery is uncertain, the mutation may have applied, and the request was NOT resent");
+    self.detachClientAttachment(cl, "panel presenter reattached after request delivery; delivery is uncertain, the mutation may have applied, and the request was NOT resent", false);
     attachClientToSession(self, cl, s, .{
         .kind = clientKindNamed(parsed.value.kind),
         .read_only = parsed.value.read_only,

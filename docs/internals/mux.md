@@ -747,7 +747,12 @@ therefore keeps working through a v2 daemon with v1 or v2 presenters, while a v2
 reaches a v1 presenter. There is deliberately no requester-to-presenter binding and no
 stickiness: when a presenter detaches or dies, the next request simply selects whichever
 compatible attachment is present then, so a GUI restart is picked up by the very next call with
-no invalidate dance. No compatible attachment at all fails the route pre-delivery with
+no invalidate dance. A request that the presenter which leaves never took up goes to that next one
+as well: one that was still queued for it, and every unanswered one when its `detach` says
+`panels_unseen`. The GUI says so when it exchanges a session's ssh connection for UDP: it waits
+until it has answered what it read (`Terminal.upgradeWaits`), then lets go of the old connection.
+Before that, a panel that was asked for in that moment was lost, and the assistant was told not to
+ask again. No compatible attachment at all fails the route pre-delivery with
 `no_compatible_gui` (resend-safe). The GUI registry keys relayed panels by the immutable session
 `origin_id` alone, not a Terminal pointer: duplicate viewers share panels, one viewer's
 reconnect/close cannot close the scope, and permanent last-viewer teardown does. GUIs that never

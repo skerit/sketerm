@@ -1549,6 +1549,12 @@ pub const AttachReq = struct {
     identity_first: bool = false,
 };
 
+/// The body of `detach`, which may be empty; a daemon from before it reads none.
+pub const DetachReq = struct {
+    /// A panel request that this client did not answer is one that it never read, so another may carry it out.
+    panels_unseen: bool = false,
+};
+
 pub const KillReq = struct {
     name: []const u8 = "",
     /// Optional lifetime fence: callers that know the immutable session

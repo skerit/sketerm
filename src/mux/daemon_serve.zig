@@ -291,7 +291,10 @@ pub fn handleFrame(self: *Daemon, cl: *Client, frame: wire.Frame) void {
         .spawn => self.handleSpawn(cl, frame.payload),
         .attach => self.handleAttach(cl, frame.payload),
         .detach => {
-            self.detachClientAttachment(cl, "panel presenter detached after request delivery; delivery is uncertain, the mutation may have applied, and the request was NOT resent");
+            const req = std.json.parseFromSlice(wire.DetachReq, self.allocator, frame.payload, .{ .ignore_unknown_fields = true }) catch null;
+            defer if (req) |r| r.deinit();
+            const unseen = if (req) |r| r.value.panels_unseen else false;
+            self.detachClientAttachment(cl, "panel presenter detached after request delivery; delivery is uncertain, the mutation may have applied, and the request was NOT resent", unseen);
             cl.queueJson(.ok, .{ .ok = true });
         },
         .control_req => self.handleControlReq(cl, frame.payload),

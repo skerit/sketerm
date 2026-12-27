@@ -1256,6 +1256,8 @@ pub const PanelRoute = struct {
     deadline_ms: i64,
     presenter_stream_start: u64,
     presenter_stream_len: usize,
+    /// The request (owned), for another presenter when this one goes before it took it up.
+    json: []const u8,
 };
 
 test "client audio lane preempts normal traffic only at frame boundaries" {
@@ -3442,6 +3444,7 @@ pub const Daemon = struct {
             j.deinit();
         }
         self.debug_jobs.deinit(self.allocator);
+        for (self.panel_routes.items) |route| self.allocator.free(route.json);
         self.panel_routes.deinit(self.allocator);
         for (self.fs_views.items) |v| v.deinit();
         self.fs_views.deinit(self.allocator);
@@ -4690,9 +4693,10 @@ pub const Daemon = struct {
 
     /// End one attachment without letting its queued replicas cross into the
     /// next role; unrelated connection-scoped replies remain in FIFO order.
-    pub fn detachClientAttachment(self: *Daemon, cl: *Client, presenter_error: []const u8) void {
+    /// @param panels_unseen see `panelClientDetached`.
+    pub fn detachClientAttachment(self: *Daemon, cl: *Client, presenter_error: []const u8, panels_unseen: bool) void {
         const was = cl.attached;
-        self.panelClientDetached(cl, presenter_error);
+        self.panelClientDetached(cl, presenter_error, panels_unseen);
         if (was) |s| {
             if (cl.write_lane == .audio) {
                 if (cl.write_frame_started) {
@@ -5314,9 +5318,11 @@ pub const Daemon = struct {
     /// one by client id. There is no requester-to-presenter binding — when a
     /// presenter detaches or dies, the next request simply selects whichever
     /// panel-capable attachment is present then.
-    fn panelPresenter(self: *Daemon, s: *Session, required_panel_rpc: u8) ?*Client {
+    /// @param leaving one that is on its way out, or null.
+    fn panelPresenter(self: *Daemon, s: *Session, required_panel_rpc: u8, leaving: ?*const Client) ?*Client {
         var selected: ?*Client = null;
         for (self.clients.items) |candidate| {
+            if (candidate == leaving) continue;
             if (!terminalViewer(candidate, s) or candidate.kind != .gui or
                 candidate.panel_rpc < required_panel_rpc)
                 continue;
@@ -5466,7 +5472,7 @@ pub const Daemon = struct {
             }
             const proven = proven_route_id != null and proven_route_id.? == route.route_id;
             const canceled = !proven and self.cancelQueuedPanelRoute(route);
-            _ = self.panel_routes.swapRemove(i);
+            self.endPanelRoute(i);
             if (!canceled)
                 self.queuePanelUncertain(route.requester, route.caller_id, message)
             else
@@ -5511,7 +5517,7 @@ pub const Daemon = struct {
             self.queuePanelPreDelivery(requester, envelope.id, "requester panel route limit reached before request delivery");
             return;
         }
-        const presenter = self.panelPresenter(s, requester.panel_rpc) orelse {
+        const presenter = self.panelPresenter(s, requester.panel_rpc, null) orelse {
             self.queuePanelPreDeliveryCode(
                 requester,
                 envelope.id,
@@ -5528,8 +5534,13 @@ pub const Daemon = struct {
             self.queuePanelPreDelivery(requester, envelope.id, "daemon could not allocate a panel route before delivery");
             return;
         };
+        const json = self.allocator.dupe(u8, envelope.json) catch {
+            self.queuePanelPreDelivery(requester, envelope.id, "daemon could not allocate a panel route before delivery");
+            return;
+        };
         const route_id = self.allocPanelRouteId();
-        const stream_start = self.queuePanelEnvelope(presenter, .panel_request, route_id, envelope.json) catch |err| {
+        const stream_start = self.queuePanelEnvelope(presenter, .panel_request, route_id, json) catch |err| {
+            self.allocator.free(json);
             self.queuePanelPreDelivery(requester, envelope.id, switch (err) {
                 error.TooLong => "panel request is too large before presenter delivery",
                 error.OutOfMemory => "daemon could not allocate panel delivery before any bytes were sent",
@@ -5548,7 +5559,21 @@ pub const Daemon = struct {
             .deadline_ms = nowMs() + PANEL_ROUTE_TIMEOUT_MS,
             .presenter_stream_start = stream_start,
             .presenter_stream_len = payload.len + 5,
+            .json = json,
         });
+    }
+
+    fn endPanelRoute(self: *Daemon, i: usize) void {
+        self.allocator.free(self.panel_routes.swapRemove(i).json);
+    }
+
+    /// Hand a request that its presenter never took up to the next one.
+    /// @return false when there is none that can take it.
+    fn movePanelRoute(self: *Daemon, route: *PanelRoute) bool {
+        const next = self.panelPresenter(route.session, route.panel_rpc, route.presenter) orelse return false;
+        route.presenter_stream_start = self.queuePanelEnvelope(next, .panel_request, route.route_id, route.json) catch return false;
+        route.presenter = next;
+        return true;
     }
 
     pub fn handlePanelReply(self: *Daemon, presenter: *Client, payload: []const u8) void {
@@ -5592,7 +5617,7 @@ pub const Daemon = struct {
                 presenter.queueErr("panel reply came from the wrong presenter");
                 return;
             }
-            _ = self.panel_routes.swapRemove(i);
+            self.endPanelRoute(i);
             if (!route.requester.dead and route.requester.attached == route.session) {
                 // The route is gone: a reply that cannot be relayed must
                 // still end the requester's wait, as an uncertain delivery.
@@ -5606,19 +5631,25 @@ pub const Daemon = struct {
         presenter.queueErr("unknown or expired panel route");
     }
 
-    /// Remove requester routes and fail routes whose selected presenter left.
-    pub fn panelClientDetached(self: *Daemon, cl: *Client, presenter_error: []const u8) void {
+    /// Remove requester routes. A request that the presenter which left never
+    /// took up goes to the next one; the others fail.
+    /// @param unseen the presenter says so of all it did not answer.
+    pub fn panelClientDetached(self: *Daemon, cl: *Client, presenter_error: []const u8, unseen: bool) void {
         var i: usize = 0;
         while (i < self.panel_routes.items.len) {
             const route = self.panel_routes.items[i];
             if (route.requester == cl) {
                 _ = self.cancelQueuedPanelRoute(route);
-                _ = self.panel_routes.swapRemove(i);
+                self.endPanelRoute(i);
                 continue;
             }
             if (route.presenter == cl) {
-                const canceled = self.cancelQueuedPanelRoute(route);
-                _ = self.panel_routes.swapRemove(i);
+                const canceled = self.cancelQueuedPanelRoute(route) or unseen;
+                if (canceled and self.movePanelRoute(&self.panel_routes.items[i])) {
+                    i += 1;
+                    continue;
+                }
+                self.endPanelRoute(i);
                 if (!canceled)
                     self.queuePanelUncertain(route.requester, route.caller_id, presenter_error)
                 else
@@ -5638,7 +5669,7 @@ pub const Daemon = struct {
                 continue;
             }
             const canceled = self.cancelQueuedPanelRoute(route);
-            _ = self.panel_routes.swapRemove(i);
+            self.endPanelRoute(i);
             if (!canceled)
                 self.queuePanelUncertain(route.requester, route.caller_id, "session closed after panel request delivery; delivery is uncertain, the mutation may have applied, and the request was NOT resent")
             else
@@ -5654,7 +5685,7 @@ pub const Daemon = struct {
                 !route.requester.panel_only or route.requester.panel_rpc < route.panel_rpc)
             {
                 _ = self.cancelQueuedPanelRoute(route);
-                _ = self.panel_routes.swapRemove(i);
+                self.endPanelRoute(i);
                 continue;
             }
             const message: ?[]const u8 = if (route.session.exited)
@@ -5669,7 +5700,7 @@ pub const Daemon = struct {
                 null;
             if (message) |msg| {
                 const canceled = self.cancelQueuedPanelRoute(route);
-                _ = self.panel_routes.swapRemove(i);
+                self.endPanelRoute(i);
                 if (!canceled) {
                     var buf: [256]u8 = undefined;
                     const uncertain = std.fmt.bufPrint(&buf, "{s} after request delivery; delivery is uncertain, the mutation may have applied, and the request was NOT resent", .{msg}) catch msg;
@@ -7355,7 +7386,7 @@ pub const Daemon = struct {
         }
         const was = cl.attached;
         if (was) |s| log.info("client gone (session '{s}')", .{s.name});
-        self.panelClientDetached(cl, "panel presenter disconnected after request delivery; delivery is uncertain, the mutation may have applied, and the request was NOT resent");
+        self.panelClientDetached(cl, "panel presenter disconnected after request delivery; delivery is uncertain, the mutation may have applied, and the request was NOT resent", false);
         // A pending broker rename whose requester died must free
         // the slot, or every later rename on this worker fails
         // "already in progress" (the 'n' reply would find no live
