@@ -36,6 +36,11 @@ const HOST_LIST_TIMEOUT_MS: i64 = 15_000;
 /// Redials of a dropped mux session: 1 s doubling to 30 s.
 const RECONNECT = Backoff{ .min_ms = 1000, .max_ms = 30_000 };
 
+/// A connection that is ready to replace another one looks this often whether that one is in the middle of something,
+/// and gives up after so long. A panel may take 30 s over its images.
+const UPGRADE_LOOK_MS = 50;
+const UPGRADE_WAIT_MS: i64 = 35_000;
+
 /// GUI-thread weak identity; detached workers may copy it but never resolve it.
 pub const DrainHandle = enum(usize) {
     _,
@@ -428,6 +433,9 @@ pub const Terminal = struct {
         upgrade_job_active: bool = false,
         reconnect_timer: c_uint = 0,
         reconnect_generation: u64 = 0,
+        /// Panel requests that came over this connection and wait for their
+        /// reply, which only this connection can carry.
+        panel_unanswered: u32 = 0,
         /// Bumped only when the attached connection is lost. Deferred panel
         /// work captures this value so a later reconnect cannot revive it.
         panel_generation: u64 = 1,
@@ -500,6 +508,14 @@ pub const Terminal = struct {
         /// (transport upgrade, state-changing requests) may start.
         fn isLive(self: *const Remote) bool {
             return self.canSend() and !self.destroying;
+        }
+
+        /// Whether closing the connection now loses a panel request, a file
+        /// that is being read, or what was typed.
+        fn midway(self: *const Remote) bool {
+            const unread = self.conn.unread();
+            return self.panel_unanswered > 0 or self.fs_reads.items.len > 0 or self.conn.wbuf.items.len > 0 or
+                (unread.len > 4 and unread[4] == @intFromEnum(mux_wire.FrameType.panel_request));
         }
 
         /// Transport lost on a still-running session outside teardown —
@@ -615,6 +631,15 @@ pub const Terminal = struct {
         crash: ?Crash = null,
         identity_mismatch: bool = false,
         rename_applied: bool = false,
+        /// An upgrade that waits for the connection it replaces: until when.
+        wait_until_ms: i64 = 0,
+
+        /// The terminal that this may still give a better connection.
+        fn upgradable(self: *const ReconnectJob) ?*Terminal {
+            const term = self.drain.resolve() orelse return null;
+            const remote = term.remote orelse return null;
+            return if (self.conn != null and remote.isLive() and remote.reconnect_generation == self.generation) term else null;
+        }
 
         fn destroy(self: *ReconnectJob) void {
             const a = std.heap.c_allocator;
@@ -1081,6 +1106,7 @@ pub const Terminal = struct {
         self.endFsLease();
         remote.conn.deinit();
         remote.pending_record = 0;
+        remote.panel_unanswered = 0;
         remote.host_list_sent_ms = 0;
         self.failPendingTicket();
         self.cancelRemoteFileReads();
@@ -1279,6 +1305,10 @@ pub const Terminal = struct {
 
     fn reconnectDone(user: ?*anyopaque) callconv(.c) c.gboolean {
         const job: *ReconnectJob = @ptrCast(@alignCast(user.?));
+        if (job.upgrade and upgradeWaits(job)) {
+            _ = c.g_timeout_add(UPGRADE_LOOK_MS, @ptrCast(&reconnectDone), @ptrCast(job));
+            return 0;
+        }
         defer job.destroy();
         const self = job.drain.resolve() orelse return 0;
         const remote = self.remote orelse return 0;
@@ -1352,6 +1382,25 @@ pub const Terminal = struct {
         return remote.connected;
     }
 
+    /// Whether an upgrade has to look again later, since the connection it
+    /// would close is in the middle of something. The daemon sends panel
+    /// requests over that one until it is gone, and can only tell whoever
+    /// asked that nobody knows what became of an unanswered one.
+    fn upgradeWaits(job: *ReconnectJob) bool {
+        const self = job.upgradable() orelse return false;
+        // What has arrived is seen to first. That can end the terminal.
+        _ = remoteSocketCb(-1, c.G_IO_IN, @ptrCast(self));
+        const still = job.upgradable() orelse return false;
+        if (!still.remote.?.midway()) return false;
+        const now = clock.nowMs();
+        if (job.wait_until_ms == 0) job.wait_until_ms = now + UPGRADE_WAIT_MS;
+        if (now < job.wait_until_ms) return true;
+        // Then it stays with the connection it has.
+        job.conn.?.deinit();
+        job.conn = null;
+        return false;
+    }
+
     fn finishTransportUpgrade(self: *Terminal, job: *ReconnectJob) c.gboolean {
         const remote = self.remote orelse return 0;
         if (!remote.isLive() or job.session_missing) return 0;
@@ -1385,7 +1434,8 @@ pub const Terminal = struct {
             remote.idle_kick_id = 0;
         }
         self.destroyAllChans();
-        remote.conn.queueFrame(.detach, "") catch {};
+        // `upgradeWaits` saw every request answered: any later one was not read.
+        remote.conn.queueJson(.detach, mux_wire.DetachReq{ .panels_unseen = true }) catch {};
         remote.conn.deinit();
         if (!self.installReattachedConn(remote, job)) return 0;
         diag.print("sketerm: mux session '{s}': upgraded to UDP\n", .{remote.session});
@@ -1805,6 +1855,7 @@ pub const Terminal = struct {
         const envelope = mux_wire.decodePanelEnvelope(payload) catch return;
         const remote = self.remote orelse return;
         if (!remote.canSend()) return;
+        remote.panel_unanswered += 1;
         if (self.on_panel_request) |dispatch| {
             dispatch(self.user_ctx, self, envelope.id, envelope.json);
         } else {
@@ -1816,6 +1867,7 @@ pub const Terminal = struct {
     pub fn replyPanelRequest(self: *Terminal, request_id: u64, response: []const u8) void {
         const remote = self.remote orelse return;
         if (!remote.canSend()) return;
+        remote.panel_unanswered -|= 1;
         const json = std.mem.trimEnd(u8, response, "\r\n");
         if (json.len == 0) return;
         remote.conn.queuePanelReply(request_id, json) catch {
@@ -4169,6 +4221,74 @@ test "panel request dispatch returns a correlated reply on the same connection" 
     const envelope = try mux_wire.decodePanelEnvelope(frame.payload);
     try std.testing.expectEqual(@as(u64, 0x1234), envelope.id);
     try std.testing.expectEqualStrings("{\"ok\":true,\"panels\":[]}", envelope.json);
+}
+
+test "a better connection waits until the one it replaces has answered its panel requests" {
+    const t = std.testing;
+    const a = t.allocator;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
+    var name = [_]u8{ 'b', 'o', 'x' };
+    var remote = Terminal.Remote{
+        .conn = .{ .allocator = a, .fd = pair[0], .proto = mux_wire.PROTO_VERSION, .panel_rpc = mux_wire.PANEL_RPC_VERSION },
+        .session = &name,
+        .origin_name = &name,
+        .origin_id = @constCast("0123456789abcdef0123456789abcdef"),
+        .predictor = undefined,
+    };
+    defer remote.conn.deinit();
+    remote.conn.setNonBlocking();
+    var peer = mux_client.Conn{ .allocator = a, .fd = pair[1], .proto = mux_wire.PROTO_VERSION, .panel_rpc = mux_wire.PANEL_RPC_VERSION };
+    defer peer.deinit();
+    const Asked = struct {
+        id: u64 = 0,
+        fn note(ctx: ?*anyopaque, _: *Terminal, request_id: u64, _: []const u8) void {
+            @as(*@This(), @ptrCast(@alignCast(ctx.?))).id = request_id;
+        }
+    };
+    var asked: Asked = .{};
+    var term: Terminal = undefined;
+    term.allocator = a;
+    term.remote = &remote;
+    term.has_control = false;
+    term.user_ctx = &asked;
+    term.on_panel_request = Asked.note;
+    _ = try DrainHandle.registerTest(&term);
+    defer term.drain.retire();
+    const h = try @import("parser/test_harness.zig").Harness.open(4, 2);
+    defer h.close();
+    term.screen = h.screen;
+    h.screen.dirty = false;
+
+    const job = term.makeReconnectJob(true) orelse return error.NoJob;
+    defer job.destroy();
+    var better: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&better));
+    defer _ = c.close(better[1]);
+    job.conn = .{ .allocator = std.heap.c_allocator, .fd = better[0] };
+    try t.expect(!Terminal.upgradeWaits(job));
+
+    // Half of a request is there, then all of it, unread both times.
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(a);
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(a);
+    try mux_wire.appendPanelEnvelope(&request, a, 77, "{\"cmd\":\"panel-show\"}");
+    try mux_wire.appendFrame(&frame, a, .panel_request, request.items);
+    for ([_][]const u8{ frame.items[0..12], frame.items[12..] }, [_]u64{ 0, 77 }) |part, id| {
+        try t.expectEqual(@as(isize, @intCast(part.len)), c.write(pair[1], part.ptr, part.len));
+        try t.expect(Terminal.upgradeWaits(job));
+        try t.expectEqual(id, asked.id);
+    }
+    term.replyPanelRequest(asked.id, "{\"ok\":true}");
+    try t.expect(!Terminal.upgradeWaits(job) and job.conn != null);
+    (try peer.recvExpectFor(&.{.panel_reply}, 1_000)).deinit(a);
+
+    // One that is never answered does not hold it for good.
+    remote.panel_unanswered = 1;
+    try t.expect(Terminal.upgradeWaits(job));
+    job.wait_until_ms = 1;
+    try t.expect(!Terminal.upgradeWaits(job) and job.conn == null);
 }
 
 test "a reset and a clear ask the session's daemon, or do this window where they cannot" {

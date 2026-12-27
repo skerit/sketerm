@@ -14331,6 +14331,47 @@ fn remotePanelAssetStage(allocator: std.mem.Allocator, app: *appdrive.App, gui_s
     if (!waitMuxSessionGone(allocator, private_sock, private_name))
         return "close_app did not remove the exact remote-side private app session";
 
+    const selective_a = std.fmt.allocPrintSentinel(allocator, "{s}/remote-selective-a.png", .{rt}, 0) catch
+        return "allocating remote selective path A failed";
+    defer allocator.free(selective_a);
+    defer _ = c.unlink(selective_a.ptr);
+    const selective_b = std.fmt.allocPrintSentinel(allocator, "{s}/remote-selective-b.png", .{rt}, 0) catch
+        return "allocating remote selective path B failed";
+    defer allocator.free(selective_b);
+    defer _ = c.unlink(selective_b.ptr);
+    if (!writeSolidPng(allocator, selective_a.ptr, 0x20, 0x80, 0xff) or
+        !writeSolidPng(allocator, selective_b.ptr, 0xff, 0x90, 0x20))
+        return "writing remote selective image fixtures failed";
+    var selective_buf: [2400]u8 = undefined;
+
+    // About now the GUI moves the session from ssh to UDP: its ssh took two
+    // seconds as well. Whatever is asked meanwhile is answered.
+    const moving_until = clock.nowMs() + 4_000;
+    var moving: u32 = 0;
+    while (clock.nowMs() < moving_until) : (moving += 1) {
+        const args = std.fmt.bufPrint(
+            &selective_buf,
+            "{{\"name\":\"remote-moving\",\"session\":\"remote-panel-assets\",\"target\":\"window\"," ++
+                "\"document\":{{\"title\":\"Moving\",\"root\":\"root\",\"components\":{{" ++
+                "\"root\":{{\"type\":\"column\",\"children\":[\"a\",\"b\"]}}," ++
+                "\"a\":{{\"type\":\"image\",\"src\":\"{s}\"}}," ++
+                "\"b\":{{\"type\":\"image\",\"src\":\"{s}\"}}}}}}}}",
+            .{ selective_a, selective_b },
+        ) catch return "formatting the show during the move failed";
+        const shown = m.call("ui_show", args, 45_000) orelse return "a ui_show while the session moved to UDP timed out";
+        if (mcpHas(shown, "isError") or !mcpHas(shown, "\"asset_failures\":0") or mcpCount(shown, "\"sha256\"") != 2)
+            return whyf("ui_show {d} while the session moved to UDP did not hydrate both images: {s}", .{ moving + 1, capsExcerpt(shown, "\"structuredContent\"") });
+        pumpFor(app, 20);
+    }
+    const moved = m.call("ui_close", "{\"name\":\"remote-moving\",\"session\":\"remote-panel-assets\"}", 20_000) orelse
+        return "closing the panel that was shown during the move timed out";
+    if (mcpHas(moved, "isError")) return "closing the panel that was shown during the move failed";
+    var moved_ms: u32 = 0;
+    while (hasToplevelOtherThan(app, known[0..n_known]) != null) : (moved_ms += 100) {
+        if (moved_ms >= 15_000 * PATIENCE) return "the panel that was shown during the move did not close";
+        pumpFor(app, 100);
+    }
+
     // First prove the non-asset product path: a native GTK control from the
     // remote origin must paint and return a real seat interaction to MCP.
     const control_show = m.call("ui_show",
@@ -14389,18 +14430,6 @@ fn remotePanelAssetStage(allocator: std.mem.Allocator, app: *appdrive.App, gui_s
 
     // Resolver preservation is selective. Once A is hydrated, remove its
     // source: a title-only patch and a reset of B must not consult A again.
-    const selective_a = std.fmt.allocPrintSentinel(allocator, "{s}/remote-selective-a.png", .{rt}, 0) catch
-        return "allocating remote selective path A failed";
-    defer allocator.free(selective_a);
-    defer _ = c.unlink(selective_a.ptr);
-    const selective_b = std.fmt.allocPrintSentinel(allocator, "{s}/remote-selective-b.png", .{rt}, 0) catch
-        return "allocating remote selective path B failed";
-    defer allocator.free(selective_b);
-    defer _ = c.unlink(selective_b.ptr);
-    if (!writeSolidPng(allocator, selective_a.ptr, 0x20, 0x80, 0xff) or
-        !writeSolidPng(allocator, selective_b.ptr, 0xff, 0x90, 0x20))
-        return "writing remote selective image fixtures failed";
-    var selective_buf: [2400]u8 = undefined;
     const selective_show_args = std.fmt.bufPrint(
         &selective_buf,
         "{{\"name\":\"remote-selective\",\"session\":\"remote-panel-assets\",\"target\":\"window\"," ++
@@ -14415,7 +14444,7 @@ fn remotePanelAssetStage(allocator: std.mem.Allocator, app: *appdrive.App, gui_s
     if (mcpHas(selective_show, "isError") or
         !mcpHas(selective_show, "\"asset_failures\":0") or
         mcpCount(selective_show, "\"sha256\"") != 2)
-        return "remote selective ui_show did not hydrate both images";
+        return whyf("remote selective ui_show did not hydrate both images: {s}", .{capsExcerpt(selective_show, "\"structuredContent\"")});
     waited = 0;
     const selective_win = while (waited < 25_000 * PATIENCE) : (waited += 200) {
         if (hasToplevelOtherThan(app, known[0..n_known])) |id| break id;
