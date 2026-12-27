@@ -388,8 +388,9 @@ fn severalFolders() !void {
     const two = rig.path("given/two", .{});
     const three = rig.path("given/three", .{});
     const uri = try std.fmt.allocPrintSentinel(rig.arena, "file://{s}", .{two}, 0);
-    try call(top, &.{ "one", uri, "three", "one/" });
-    try shows(folder, "three folders, one of them twice", one, 1, 4);
+    const slashes = try std.fmt.allocPrintSentinel(rig.arena, "{s}//three/.", .{top}, 0);
+    try call(top, &.{ "one", uri, "three", "one/", "one/../two", slashes });
+    try shows(folder, "three folders, each of them twice", one, 1, 4);
     rig.settle();
     rig.shot("several", .{});
     try press("alt+3");

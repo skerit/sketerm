@@ -16,6 +16,7 @@ const env = @import("../util/env.zig");
 const invocation = @import("../util/invocation.zig");
 const paths = @import("paths.zig");
 const percent = @import("../util/percent.zig");
+const pathz = @import("../util/pathz.zig");
 
 /// Where `sketerm files` puts the browser face.
 pub const Mode = enum {
@@ -217,35 +218,52 @@ pub fn resolveArgAlloc(allocator: std.mem.Allocator, arg: []const u8, cwd: ?[]co
     return paths.formatSpecAlloc(allocator, null, joined);
 }
 
-/// The spec of a location for somebody in the folder `cwd`. A full path and
-/// all that `paths.parseSpec` reads as a computer stay what they are, `~` is
-/// home, and anything else is a path from `cwd`: `./box:/x` for a folder whose
-/// name reads like a computer's. Nobody looks here whether it exists.
+/// The spec of a location for somebody in the folder `cwd`. What
+/// `paths.parseSpec` reads as a computer stays on it, `~` is home, and a path
+/// without a slash in front is one from `cwd`: `./box:/x` for a folder whose
+/// name reads like a computer's.
 fn locationAlloc(allocator: std.mem.Allocator, arg: []const u8, cwd: ?[]const u8) ![]u8 {
     const text = try normalizeArgAlloc(allocator, arg);
     defer allocator.free(text);
     const loc = paths.parseSpec(text);
-    if (!loc.current_host or loc.path[0] == '/') return paths.formatSpecAlloc(allocator, loc.host, loc.path);
     const home = loc.path[0] == '~' and (loc.path.len == 1 or loc.path[1] == '/');
-    const from = try rawname.toText(allocator, if (home) env.nonEmpty("HOME") orelse "/" else cwd orelse return error.NoFolder);
+    const from = try rawname.toText(allocator, if (loc.path[0] == '/') "" else if (home) env.nonEmpty("HOME") orelse "/" else cwd orelse return error.NoFolder);
     defer allocator.free(from);
-    // The dots in front are worked out, so that a folder which is open is
-    // recognised: the current folder is given without links, and the one
-    // above it is its parent. A later `..` may come after a link, which only
-    // the daemon can follow.
-    var base = std.mem.trimEnd(u8, from, "/");
-    var rest = loc.path[@intFromBool(home)..];
-    while (true) {
-        rest = std.mem.trimStart(u8, rest, "/");
-        const word = rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len];
-        if (std.mem.eql(u8, word, "..")) {
-            base = std.mem.trimEnd(u8, std.fs.path.dirname(base) orelse "", "/");
-        } else if (!std.mem.eql(u8, word, ".")) break;
-        rest = rest[word.len..];
-    }
-    const path = try std.mem.concat(allocator, u8, &.{ base, if (rest.len > 0) "/" else "", rest });
+    const path = try tidyPath(allocator, &.{ from, loc.path[@intFromBool(home)..] }, loc.host == null);
     defer allocator.free(path);
-    return paths.formatSpecAlloc(allocator, null, path);
+    return paths.formatSpecAlloc(allocator, loc.host, path);
+}
+
+/// `parts` as one path without what leads nowhere, so that a folder which is
+/// open is recognised: `//`, `.`, and `x/..` where `x` is a folder. After a
+/// link the `..` stays, as it goes to another place, and on another computer
+/// (not `here`) nobody can tell.
+fn tidyPath(allocator: std.mem.Allocator, parts: []const []const u8, here: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (parts) |part| {
+        var words = std.mem.tokenizeScalar(u8, part, '/');
+        while (words.next()) |word| {
+            if (std.mem.eql(u8, word, ".")) continue;
+            if (std.mem.eql(u8, word, "..") and (out.items.len == 0 or (here and isFolder(out.items)))) {
+                out.items.len = std.mem.lastIndexOfScalar(u8, out.items, '/') orelse 0;
+                continue;
+            }
+            try out.append(allocator, '/');
+            try out.appendSlice(allocator, word);
+        }
+    }
+    if (out.items.len == 0) try out.append(allocator, '/');
+    return out.toOwnedSlice(allocator);
+}
+
+/// Whether the last word of `path` is a folder on this computer: no link, and no `..`.
+fn isFolder(path: []const u8) bool {
+    if (std.mem.endsWith(u8, path, "/..")) return false;
+    var z: [4096]u8 = undefined;
+    const path_z = rawname.bytesZ(&z, path) orelse return false;
+    var st: c.struct_stat = undefined;
+    return c.lstat(path_z.ptr, &st) == 0 and (st.st_mode & c.S_IFMT) == c.S_IFDIR;
 }
 
 /// A file manager registered for `inode/directory` can still be handed
@@ -356,15 +374,13 @@ test "files entry: a relative path is one of the folder it was typed in" {
     for ([_]struct { []const u8, []const u8, []const u8 }{
         .{ ".", "/srv/a", "local:/srv/a" },
         .{ "./", "/srv/a", "local:/srv/a" },
-        .{ "..", "/srv/a", "local:/srv" },
-        .{ "../..", "/srv/a", "local:/" },
-        .{ "../../../b", "/srv/a", "local:/b" },
-        .{ ".././/b/c/", "/srv/a", "local:/srv/b/c/" },
+        .{ "..", "/usr/lib", "local:/usr" },
+        .{ "../..", "/usr/lib", "local:/" },
+        .{ "../../../b", "/usr/lib", "local:/b" },
+        .{ ".././/b/c/", "/usr/lib", "local:/usr/b/c" },
         .{ "sub/dir", "/srv/a", "local:/srv/a/sub/dir" },
         .{ ".hidden", "/", "local:/.hidden" },
         .{ ".", "/", "local:/" },
-        // `sub` can be a link, and then this is not the current folder.
-        .{ "sub/..", "/srv/a", "local:/srv/a/sub/.." },
         // Bytes that are no text, in the folder and in the name.
         .{ "\xe9", "/caf\xe9", "local:/caf\u{FFFD}\u{E0169}/\u{FFFD}\u{E0169}" },
 
@@ -381,7 +397,7 @@ test "files entry: a relative path is one of the folder it was typed in" {
         .{ "tor:box:/var", "/srv/a", "tor:box:/var" },
         .{ "file://box/var", "/srv/a", "box:/var" },
         .{ "./box:", "/srv/a", "local:/srv/a/box:" },
-        .{ "./box:/", "/srv/a", "local:/srv/a/box:/" },
+        .{ "./box:/", "/srv/a", "local:/srv/a/box:" },
         .{ "a/box:/b", "/srv/a", "local:/srv/a/a/box:/b" },
         .{ "10:30", "/srv/a", "local:/srv/a/10:30" },
         .{ ".", "/srv/Notes:", "local:/srv/Notes:" },
@@ -407,8 +423,8 @@ test "files entry: the running program gets every location as this one reads it"
     var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const typed = [_][]const u8{ "sketerm", "files", ".", "../caf\xe9", "box:/var", "file:///a%20b", "--select=x", "--config", "x.conf", "--new-window" };
-    const sent = [_][]const u8{ "sketerm", "files", "/srv/Notes:", "/srv/caf\xe9", "box:/var", "/a b", "--select=/srv/Notes:/x", "--config", "x.conf", "--new-window" };
+    const typed = [_][]const u8{ "sketerm", "files", ".", "./caf\xe9", "box:/var", "file:///a%20b", "--select=x", "--config", "x.conf", "--new-window" };
+    const sent = [_][]const u8{ "sketerm", "files", "/srv/Notes:", "/srv/Notes:/caf\xe9", "box:/var", "/a b", "--select=/srv/Notes:/x", "--config", "x.conf", "--new-window" };
     const argv = try forwarded(arena, &typed, "/srv/Notes:");
     try t.expectEqual(sent.len, argv.len);
     for (sent, argv) |want, got| try t.expectEqualStrings(want, std.mem.span(got.?));
@@ -464,6 +480,40 @@ test "files entry: the first word says which program it is, and `files` after it
     }) |args| try std.testing.expect(try testRequest(args) == null);
     // An option in front of it is no word.
     try expectRequest(.window, &.{"local:/srv"}, &.{ "sketerm", "--no-save", "--config", "files", "files", "/srv" });
+}
+
+test "files entry: a folder has one spelling" {
+    const t = std.testing;
+    const td = pathz.TempDir.make("spelling") orelse return error.SkipZigTest;
+    defer td.remove();
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "one", "one/deep", "two" }) |name|
+        try t.expectEqual(@as(c_int, 0), c.mkdir(try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ td.path(), name }, 0), 0o700));
+    try t.expectEqual(@as(c_int, 0), c.symlink("one/deep", try std.fmt.allocPrintSentinel(arena, "{s}/link", .{td.path()}, 0)));
+    for ([_][2][]const u8{
+        .{ "one/../two", "two" },
+        .{ "one/deep/../../two/", "two" },
+        .{ "./one//deep/.", "one/deep" },
+        .{ "two/../../two", "../two" },
+        // The folder above a link is not the one that the link is in.
+        .{ "link/../two", "link/../two" },
+        .{ "link/../../two", "link/../../two" },
+        // Nobody can say what is above a folder that is not there.
+        .{ "nosuch/../two", "nosuch/../two" },
+    }) |case| {
+        const want = if (std.mem.startsWith(u8, case[1], "../"))
+            try std.fmt.allocPrint(arena, "local:{s}/{s}", .{ std.fs.path.dirname(td.path()).?, case[1]["../".len..] })
+        else
+            try std.fmt.allocPrint(arena, "local:{s}/{s}", .{ td.path(), case[1] });
+        try t.expectEqualStrings(want, try locationAlloc(arena, case[0], td.path()));
+        // The same with the folder in front, or as an address.
+        for ([_][]const u8{ "", "local:", "file://" }) |front|
+            try t.expectEqualStrings(want, try locationAlloc(arena, try std.fmt.allocPrint(arena, "{s}{s}/{s}", .{ front, td.path(), case[0] }), "/"));
+    }
+    // Only that computer knows its links.
+    try t.expectEqualStrings("box:/srv/a/../b", try locationAlloc(arena, "box://srv/./a/../b/", "/"));
 }
 
 test "files entry: a computer named by its socket" {
