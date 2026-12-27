@@ -28,6 +28,7 @@ const platform = @import("../util/platform.zig");
 const pathZ = @import("../util/pathz.zig").pathZ;
 const filehash = @import("../util/filehash.zig");
 const sshroute = @import("sshroute.zig");
+const Conn = @import("client.zig").Conn;
 const portable = @import("portable.zig");
 
 const CHECK_UNSUPPORTED: u8 = 65;
@@ -194,8 +195,12 @@ pub fn forgetOutcome() void {
     last_outcome = .not_attempted;
 }
 
+/// ssh did not get in, and would not the next time either.
+const Refusal = error{ HostUnreachable, LoginRefused };
+
 /// Ensure the matching portable mux exists remotely; null preserves PATH fallback.
-pub fn prepare(allocator: std.mem.Allocator, plan: *const sshroute.Plan) ?Prepared {
+/// An error is the end of the whole connect, since each more ssh is one more failed login (`Conn.sshSaid` has why).
+pub fn prepare(allocator: std.mem.Allocator, plan: *const sshroute.Plan) Refusal!?Prepared {
     last_outcome = .not_attempted;
     // Existing test/transport wrappers expect only the historical proxy argv.
     // An explicit artifact opts a wrapper into deployment testing or use.
@@ -215,7 +220,9 @@ pub fn prepare(allocator: std.mem.Allocator, plan: *const sshroute.Plan) ?Prepar
         last_outcome = .ready;
         return prepared;
     }
-    const deployed = ensureUsing(allocator, plan, sshroute.sshBinary(), found.slice(), .{ .run = runSshCommand }) orelse return null;
+    var refusal: ?Refusal = null;
+    const deployed = ensureUsing(allocator, plan, sshroute.sshBinary(), found.slice(), .{ .ctx = &refusal, .run = runSshCommand }) orelse
+        return if (refusal) |err| err else null;
     deployMemoStamp(plan, &found.items[deployed.index].hash.hex);
     return deployed.prepared;
 }
@@ -431,7 +438,8 @@ fn sendBytes(fd: c_int, bytes: []const u8, deadline: i64) bool {
     return true;
 }
 
-fn runSshCommand(_: ?*anyopaque, plan: *const sshroute.Plan, ssh_bin: [*:0]const u8, command: [:0]const u8, input_path: ?[]const u8) u8 {
+/// @param ctx a `?Refusal` that is set when ssh did not get in, or null.
+fn runSshCommand(ctx: ?*anyopaque, plan: *const sshroute.Plan, ssh_bin: [*:0]const u8, command: [:0]const u8, input_path: ?[]const u8) u8 {
     var host_buf: [256:0]u8 = undefined;
     const host_z = std.fmt.bufPrintSentinel(&host_buf, "{s}", .{plan.destination}, 0) catch return 255;
     // OpenSSH 10.5 can detach a new ControlPersist master while this
@@ -464,6 +472,10 @@ fn runSshCommand(_: ?*anyopaque, plan: *const sshroute.Plan, ssh_bin: [*:0]const
     argv[n] = host_z.ptr;
     argv[n + 1] = if (input_path == null) "sh" else command.ptr;
 
+    const err_fd = Conn.scratchFile();
+    defer if (err_fd >= 0) {
+        _ = c.close(err_fd);
+    };
     const pid = c.fork();
     if (pid < 0) {
         _ = c.close(devnull);
@@ -474,6 +486,7 @@ fn runSshCommand(_: ?*anyopaque, plan: *const sshroute.Plan, ssh_bin: [*:0]const
     if (pid == 0) {
         _ = c.dup2(pair[1], 0);
         _ = c.dup2(devnull, 1);
+        if (err_fd >= 0) _ = c.dup2(err_fd, 2);
         _ = c.close(devnull);
         _ = c.close(pair[0]);
         _ = c.close(pair[1]);
@@ -527,8 +540,26 @@ fn runSshCommand(_: ?*anyopaque, plan: *const sshroute.Plan, ssh_bin: [*:0]const
     };
     _ = c.shutdown(pair[0], c.SHUT_WR);
     _ = c.close(pair[0]);
-    const status = reapChild(pid, deadline) orelse return 255;
-    return if (sent_ok) status else 255;
+    const status = reapChild(pid, deadline);
+    passOn(err_fd);
+    // 255 is ssh's own; anything else is an answer from over there.
+    if (status == 255) if (ctx) |out| switch (Conn.sshBroke(err_fd)) {
+        error.HostUnreachable, error.LoginRefused => |err| @as(*?Refusal, @ptrCast(@alignCast(out))).* = err,
+        else => {},
+    };
+    return if (sent_ok) status orelse 255 else 255;
+}
+
+/// What ssh wrote goes on to our stderr, as if it had not been kept.
+fn passOn(err_fd: c_int) void {
+    var buf: [4096]u8 = undefined;
+    var at: c.off_t = 0;
+    while (err_fd >= 0) {
+        const n = c.pread(err_fd, &buf, buf.len, at);
+        if (n <= 0) return;
+        _ = c.write(2, &buf, @intCast(n));
+        at += n;
+    }
 }
 
 const FakeRunner = struct {

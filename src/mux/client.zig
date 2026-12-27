@@ -129,6 +129,7 @@ pub const RemoteMode = sshroute.Mode;
 pub const RemoteSpec = sshroute.RemoteSpec;
 pub const RouteSpec = sshroute.RouteSpec;
 const proxyroute = @import("proxyroute.zig");
+const logins = @import("logins.zig");
 
 /// Why the last route connect on this thread failed (`Conn.connectRoute`).
 threadlocal var route_failure_buf: [384]u8 = undefined;
@@ -176,11 +177,24 @@ pub fn sshSaid() []const u8 {
     return ssh_said_buf[0..ssh_said_len];
 }
 
+/// The same for a person (`sshroute.reason`), after a route as well.
+threadlocal var reason_buf: [200]u8 = undefined;
+threadlocal var reason_len: usize = 0;
+
+fn noteReason(said: []const u8) void {
+    const text = sshroute.reason(said) orelse "";
+    reason_len = @min(text.len, reason_buf.len);
+    @memcpy(reason_buf[0..reason_len], text[0..reason_len]);
+}
+
 pub const ConnectOptions = struct {
     udp_port_range: ?[]const u8 = null,
     tor_socks_endpoint: []const u8 = @import("socks5_client.zig").DEFAULT_ENDPOINT,
     /// How old a login sketerm's own ControlMaster may carry into a new connection.
     ssh_master: sshmaster.Policy = .{},
+    /// Who wants the connection. Without a user it may wait for another one, and is not made (`LoginRefused`) where
+    /// the login keeps being refused.
+    who: logins.Who = .user,
 };
 
 const nowMs = @import("../util/clock.zig").nowMs;
@@ -1026,6 +1040,32 @@ pub const Conn = struct {
     /// budget the GUI already spent. The memo expires, so UDP gets
     /// retried once the network may have changed.
     pub fn connectRemote(allocator: std.mem.Allocator, spec: []const u8, options: ConnectOptions) !Conn {
+        return login(allocator, spec, options, dialRemote);
+    }
+
+    /// Every dial to another computer: what comes of it is noted for all who dial there (`logins.zig`).
+    fn login(allocator: std.mem.Allocator, spec: []const u8, options: ConnectOptions, comptime dial: anytype) anyerror!Conn {
+        ssh_unreachable_len = 0;
+        ssh_said_len = 0;
+        reason_len = 0;
+        route_failure_len = 0;
+        route_refusal = null;
+        // A route never deploys: no earlier connect's outcome may describe it.
+        deploy.forgetOutcome();
+        if (!logins.begin(spec, options.who)) {
+            ssh_said_len = logins.why(spec, ssh_said_buf[0..200]).len;
+            return error.LoginRefused;
+        }
+        if (dial(allocator, spec, options)) |conn| {
+            logins.end(spec, .in, "");
+            return conn;
+        } else |err| {
+            logins.end(spec, if (err == error.LoginRefused) .refused else .failed, reason_buf[0..reason_len]);
+            return err;
+        }
+    }
+
+    fn dialRemote(allocator: std.mem.Allocator, spec: []const u8, options: ConnectOptions) !Conn {
         if (std.mem.startsWith(u8, spec, "sock:")) return connectProbed(allocator, spec[5..]);
         if (RouteSpec.isRoute(spec)) return connectRoute(allocator, spec, options);
         const remote = RemoteSpec.parse(spec);
@@ -1235,7 +1275,7 @@ pub const Conn = struct {
 
         const deploy_plan = sshroute.Plan.init(host, .direct, @import("socks5_client.zig").DEFAULT_ENDPOINT) catch
             return error.BadPath;
-        var prepared = deploy.prepare(allocator, &deploy_plan);
+        var prepared = try deploy.prepare(allocator, &deploy_plan);
         defer if (prepared) |*p| p.deinit();
         var command_buf: [4300:0]u8 = undefined;
         const prepared_command: ?[:0]const u8 = if (prepared) |p| blk: {
@@ -1512,7 +1552,9 @@ pub const Conn = struct {
         }
         var port_buf: [8]u8 = undefined;
         const port = std.fmt.bufPrint(&port_buf, "{d}", .{ticket.port}) catch unreachable;
-        return connectUdpBridge(allocator, udp_host, port, ticket.keyhex(), -1, deadline);
+        const conn = try connectUdpBridge(allocator, udp_host, port, ticket.keyhex(), -1, deadline);
+        logins.reached(host);
+        return conn;
     }
 
     /// Connect to a REMOTE host's daemon by running
@@ -1533,10 +1575,10 @@ pub const Conn = struct {
 
     /// Route-aware SSH connect with every connect option (`udp_port_range` unused).
     pub fn connectSshWith(allocator: std.mem.Allocator, spec: []const u8, options: ConnectOptions) !Conn {
-        ssh_unreachable_len = 0;
-        ssh_said_len = 0;
-        // A route never deploys: no earlier connect's outcome may describe it.
-        deploy.forgetOutcome();
+        return login(allocator, spec, options, dialSsh);
+    }
+
+    fn dialSsh(allocator: std.mem.Allocator, spec: []const u8, options: ConnectOptions) !Conn {
         if (RouteSpec.isRoute(spec)) return connectRoute(allocator, spec, options);
         const remote = RemoteSpec.parse(spec);
         const route: sshroute.Route = switch (remote.mode) {
@@ -1550,7 +1592,7 @@ pub const Conn = struct {
     fn connectSshRoute(allocator: std.mem.Allocator, host: []const u8, route: sshroute.Route, options: ConnectOptions) !Conn {
         if (!validSshHost(host)) return error.BadPath;
         const plan = sshroute.Plan.init(host, route, options.tor_socks_endpoint) catch return error.BadPath;
-        var prepared = deploy.prepare(allocator, &plan);
+        var prepared = try deploy.prepare(allocator, &plan);
         defer if (prepared) |*p| p.deinit();
         // `sketerm app` opens TWO connections moments apart (the CLI to
         // spawn the session, then the GUI to attach). When the remote
@@ -1595,8 +1637,10 @@ pub const Conn = struct {
 
     /// `connectSshOnceWithEndpoint` with every connect option.
     pub fn connectSshOnceWith(allocator: std.mem.Allocator, spec: []const u8, options: ConnectOptions) !Conn {
-        ssh_unreachable_len = 0;
-        ssh_said_len = 0;
+        return login(allocator, spec, options, dialSshOnce);
+    }
+
+    fn dialSshOnce(allocator: std.mem.Allocator, spec: []const u8, options: ConnectOptions) !Conn {
         if (RouteSpec.isRoute(spec)) return connectRoute(allocator, spec, options);
         const remote = RemoteSpec.parse(spec);
         const route: sshroute.Route = switch (remote.mode) {
@@ -1698,13 +1742,16 @@ pub const Conn = struct {
         };
         // Every further hop is one more ssh handshake inside the budget.
         const budget: i64 = 20_000 + 10_000 * @as(i64, @intCast(route.hops().len - 1));
-        var prepared = deploy.prepare(allocator, &plan);
+        var prepared = deploy.prepare(allocator, &plan) catch |err| {
+            noteRouteFailure("route hop {s} did not answer: {s}", .{ route.hops()[0], sshSaid() });
+            return if (err == error.LoginRefused) err else error.RouteHopUnreachable;
+        };
         defer if (prepared) |*p| p.deinit();
         if (prepared) |p| {
             if (connectRouteOnce(allocator, &route, &plan, p.path, budget, options.ssh_master)) |conn| return conn else |err| switch (err) {
                 // Definitive answers from beyond the first hop; the PATH
                 // spelling of the first hop cannot change them.
-                error.RouteRefused, error.RouteHopTooOld => return err,
+                error.RouteRefused, error.RouteHopTooOld, error.LoginRefused => return err,
                 else => {},
             }
         }
@@ -1784,6 +1831,7 @@ pub const Conn = struct {
     fn routeBroke(host: []const u8, err: anyerror, err_fd: c_int, timeout_ms: i64) anyerror {
         var buf: [4096]u8 = undefined;
         const said = scratchRead(err_fd, &buf);
+        noteReason(said);
         if (proxyroute.refusedByOldBinary(said)) {
             noteRouteFailure("the sketerm-mux on {s} is too old for routes (it refused the route flags); update sketerm-mux there", .{host});
             return error.RouteHopTooOld;
@@ -1792,16 +1840,18 @@ pub const Conn = struct {
             noteRouteFailure("no answer from route hop {s} within {d}s", .{ host, @divTrunc(timeout_ms, 1000) });
             return error.RouteTimeout;
         }
-        noteRouteFailure("route hop {s} did not answer: {s}", .{ host, lastLine(said) });
-        return error.RouteHopUnreachable;
+        const refused = sshroute.refusedLine(said);
+        noteRouteFailure("route hop {s} did not answer: {s}", .{ host, refused orelse lastLine(said) });
+        return if (refused != null) error.LoginRefused else error.RouteHopUnreachable;
     }
 
     /// A direct ssh connect failed: `HostUnreachable` (noted for
     /// `sshUnreachable`) when ssh could not reach it at all, `LoginRefused`
     /// when it was not let in.
-    fn sshBroke(err_fd: c_int) anyerror {
+    pub fn sshBroke(err_fd: c_int) anyerror {
         var buf: [4096]u8 = undefined;
         const said = scratchRead(err_fd, &buf);
+        noteReason(said);
         const refused = sshroute.refusedLine(said);
         const kept = std.fmt.bufPrint(&ssh_said_buf, "{s}", .{refused orelse tailLine(said)}) catch ssh_said_buf[0..];
         ssh_said_len = kept.len;
@@ -1851,7 +1901,7 @@ pub const Conn = struct {
     }
 
     /// An unlinked, close-on-exec scratch file; -1 when none can be made.
-    fn scratchFile() c_int {
+    pub fn scratchFile() c_int {
         var tmpl: [4096:0]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&tmpl, "{s}/sketerm-route-XXXXXX", .{@import("../util/platform.zig").runtimeDir()}, 0) catch return -1;
         const fd = c.mkstemp(path.ptr);
@@ -3294,15 +3344,36 @@ test "a computer that does not let us in is asked once" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const ssh = try std.fmt.allocPrintSentinel(arena, "{s}/ssh", .{td.path()}, 0);
+    // Something to put there, which is a login of its own, and nothing remembered of it.
+    const portable = try std.fmt.allocPrintSentinel(arena, "{s}/portable", .{td.path()}, 0);
+    var exe: [4096]u8 = undefined;
+    var head: [@import("portable.zig").HEADER_LEN]u8 = undefined;
+    const own_path = @import("../util/platform.zig").exePath(&exe) orelse return error.SkipZigTest;
+    const own = c.open((try arena.dupeSentinel(u8, own_path, 0)).ptr, c.O_RDONLY | c.O_CLOEXEC);
+    if (own < 0) return error.SkipZigTest;
+    defer _ = c.close(own);
+    try t.expectEqual(@as(isize, head.len), c.read(own, &head, head.len));
+    try writeFile(portable, &head, 0o755);
     var saved: EnvSave = .{};
     try saved.override("SKETERM_SSH", ssh.ptr);
     defer saved.restore();
-    for ([_]struct { said: []const u8, err: anyerror, logins: usize }{
-        .{ .said = "ssh: connect to host once port 22: Connection refused", .err = error.HostUnreachable, .logins = 1 },
-        .{ .said = "me@once: Permission denied (publickey).", .err = error.LoginRefused, .logins = 1 },
-        .{ .said = &@as([5000]u8, @splat('*')) ++ "\nme@once: Permission denied (publickey).", .err = error.LoginRefused, .logins = 1 },
-        // A server too busy for more may let the next one in: one for UDP, three over SSH.
-        .{ .said = "Connection closed by 10.1.2.3 port 22", .err = error.SshTransportFailed, .logins = 4 },
+    var saved_portable: EnvSave = .{};
+    try saved_portable.override("SKETERM_MUX_PORTABLE", portable.ptr);
+    defer saved_portable.restore();
+    var saved_cache: EnvSave = .{};
+    try saved_cache.override("XDG_CACHE_HOME", (try arena.dupeSentinel(u8, td.path(), 0)).ptr);
+    defer saved_cache.restore();
+    logins.reset();
+    defer logins.reset();
+    const refused = "me@once: Permission denied (publickey).";
+    for ([_]struct { said: []const u8, err: anyerror, logins: usize = 1, spec: []const u8 = "once" }{
+        .{ .said = "ssh: connect to host once port 22: Connection refused", .err = error.HostUnreachable },
+        .{ .said = refused, .err = error.LoginRefused },
+        .{ .said = refused, .err = error.LoginRefused, .spec = "ssh:once" },
+        .{ .said = refused, .err = error.LoginRefused, .spec = "route:once/further" },
+        .{ .said = &@as([5000]u8, @splat('*')) ++ "\n" ++ refused, .err = error.LoginRefused },
+        // A server too busy for more may let the next one in: two for UDP, four over SSH.
+        .{ .said = "Connection closed by 10.1.2.3 port 22", .err = error.SshTransportFailed, .logins = 6 },
     }, 0..) |case, i| {
         const log = try std.fmt.allocPrint(arena, "{s}/logins-{d}", .{ td.path(), i });
         try writeFile(ssh, try std.fmt.allocPrint(arena,
@@ -3313,9 +3384,16 @@ test "a computer that does not let us in is asked once" {
             \\exit 255
             \\
         , .{ log, case.said }), 0o755);
-        try t.expectError(case.err, Conn.connectRemote(t.allocator, "once", .{}));
-        const logins = try @import("../util/readfile.zig").cappedAlloc(arena, log, 4096);
-        try t.expectEqual(case.logins, std.mem.count(u8, logins, "login"));
+        try t.expectError(case.err, Conn.connectRemote(t.allocator, case.spec, .{}));
+        const counted = try @import("../util/readfile.zig").cappedAlloc(arena, log, 4096);
+        try t.expectEqual(case.logins, std.mem.count(u8, counted, "login"));
+        if (case.err != error.LoginRefused) continue;
+        if (!RouteSpec.isRoute(case.spec)) try t.expectEqualStrings(refused, sshSaid());
+        // What nobody asked for is not tried at all, and says the same.
+        try t.expectError(error.LoginRefused, Conn.connectRemote(t.allocator, case.spec, .{ .who = .itself }));
+        try t.expectEqualStrings("Permission denied (publickey)", sshSaid());
+        const after = try @import("../util/readfile.zig").cappedAlloc(arena, log, 4096);
+        try t.expectEqual(counted.len, after.len);
     }
 }
 

@@ -85,6 +85,11 @@ Tor-routed SSH, `"route:a/b#key"` = a route (above), `"sock:/path"` = a local da
 User entry points: `sketerm ssh [-u] <host>`, `sketerm mux [host] [list|attach <name>|new|kill
 <name>]`, bare `sketerm mux` = TUI picker, "New Durable Tab" in the palette.
 
+**Every connect to another computer is a login, and a server locks out who fails too often.**
+`Conn.login` notes what comes of each one in `logins.zig`, and no ssh follows a `LoginRefused`.
+A timer, a poll or a restore says who it is (`ConnectOptions.who`, never `.user`) and dials on a
+worker thread, since it may have to wait for another dial there.
+
 **Welcome capabilities have ONE declaring table**, `src/mux/capabilities.zig`: `Flag` lists
 every boolean flag with its meaning and the client-side fallback for its absence,
 `capabilities.all` is what the daemon advertises (`WithFlags` appends the flags FLAT to the

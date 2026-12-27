@@ -234,6 +234,7 @@ comptime {
     _ = @import("mux/dbusconn.zig");
     _ = @import("mux/desktop.zig");
     _ = @import("mux/deploy.zig");
+    _ = @import("mux/logins.zig");
     _ = @import("mux/portable.zig");
     _ = @import("mux/socks5_client.zig");
     _ = @import("mux/sshroute.zig");

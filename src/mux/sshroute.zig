@@ -293,6 +293,29 @@ fn methodsDenied(line: []const u8) bool {
     return false;
 }
 
+/// Why a connect failed, for a person, from what ssh wrote: its own words,
+/// without the addresses. Null when nothing there is ssh's: a server's banner
+/// and what its programs print are not shown.
+pub fn reason(stderr: []const u8) ?[]const u8 {
+    const line = refusedLine(stderr) orelse unreachableLine(stderr) orelse ours: {
+        var it = std.mem.splitBackwardsScalar(u8, stderr, '\n');
+        while (it.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (std.mem.indexOf(u8, line, "sketerm-mux") != null and std.mem.indexOf(u8, line, "not found") != null) return "sketerm is not installed there";
+            for ([_][]const u8{ "ssh: ", "kex_exchange_identification: ", "Connection closed by ", "Connection reset by " }) |p| {
+                if (std.mem.startsWith(u8, line, p)) break :ours line;
+            }
+        }
+        return null;
+    };
+    for ([_][]const u8{ "Permission denied (", "Connection closed by ", "Connection reset by " }, [_]bool{ true, false, false }) |words, keep_rest| {
+        const at = std.mem.indexOf(u8, line, words) orelse continue;
+        return std.mem.trimEnd(u8, if (keep_rest) line[at..] else line[at..][0.."Connection closed".len], ". ");
+    }
+    const after = if (std.mem.lastIndexOf(u8, line, ": ")) |at| line[at + 2 ..] else line;
+    return std.mem.trimEnd(u8, after, ". ");
+}
+
 /// Moves sketerm's ControlPath directory (default `~/.ssh`), so a test can
 /// run masters the user's own sessions never see.
 pub const CONTROL_DIR_ENV = "SKETERM_SSH_CONTROL_DIR";
@@ -670,6 +693,22 @@ test "an unreachable host is told apart from a host that answered" {
     try t.expect(!loginRefused(""));
     try t.expect(unreachableLine("sh: 1: sketerm-mux: not found\n") == null);
     try t.expect(unreachableLine("") == null);
+}
+
+test "the reason for a person is what ssh said, and never a banner" {
+    const t = std.testing;
+    const banner = "*** Authorized use only: all of it is recorded ***\n";
+    for ([_][2][]const u8{
+        .{ banner ++ "me@box.example: Permission denied (publickey,password).\r\n", "Permission denied (publickey,password)" },
+        .{ "Received disconnect from 10.1.2.3 port 22:2: Too many authentication failures\nDisconnected from 10.1.2.3 port 22\n", "Too many authentication failures" },
+        .{ "No ED25519 host key is known for box and you have requested strict checking.\nHost key verification failed.\n", "Host key verification failed" },
+        .{ "ssh: connect to host box port 22: No route to host\r\n", "No route to host" },
+        .{ "ssh: Could not resolve hostname nope: Name or service not known", "Name or service not known" },
+        .{ "kex_exchange_identification: Connection closed by remote host\nConnection closed by 10.1.2.3 port 22\n", "Connection closed" },
+        .{ banner ++ "bash: line 1: sketerm-mux: command not found\n", "sketerm is not installed there" },
+    }) |case| try t.expectEqualStrings(case[1], reason(case[0]).?);
+    try t.expect(reason(banner) == null);
+    try t.expect(reason("") == null);
 }
 
 test "multiplexing uses sketerm's own ControlPath under the control dir" {
