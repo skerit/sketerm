@@ -17,6 +17,7 @@ const fsserve = @import("fsserve.zig");
 const tagindex = @import("tagindex.zig");
 const fsjournal = @import("fsjournal.zig");
 const muxclient = @import("client.zig");
+const logins = @import("logins.zig");
 const fsdrive = @import("../ipc/fsdrive.zig");
 const fsjob = @import("fsjob.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -429,7 +430,7 @@ const CrossCopy = struct {
                 side.label(), self.hostLabel(side), @divTrunc(wait_ms, 1000), backoff.attempts, backoff.limit,
             });
             sleepMs(@intCast(wait_ms));
-            const fresh = connectHostFs(self.allocator, self.hostOf(side)) catch continue;
+            const fresh = connectHostFs(self.allocator, self.hostOf(side)) catch |err| if (err == error.LoginRefused) break else continue;
             const fs = self.fsOf(side);
             const lazy = fs.lazy;
             fs.deinit();
@@ -2697,7 +2698,7 @@ fn connectHostFsRetrying(allocator: std.mem.Allocator, host: []const u8, side: S
     if (max_tries != 0) backoff.limit = @min(max_tries, RECONNECT_ATTEMPTS);
     while (true) {
         if (!allow_canceled and cancelRequested(spec)) return null;
-        if (connectHostFs(allocator, host)) |fs| return fs else |_| {}
+        if (connectHostFs(allocator, host)) |fs| return fs else |err| if (err == error.LoginRefused) return null;
         const wait_ms = backoff.fail(nowMs());
         if (backoff.exhausted()) break;
         var buf: [160]u8 = undefined;
@@ -2813,7 +2814,7 @@ fn cancelOutcome(cc: *const CrossCopy, retry_msg: []const u8, permanent_msg: []c
 fn connectCancellationHost(allocator: std.mem.Allocator, host: []const u8) ?fsdrive.Fs {
     var backoff = CLEANUP_RECONNECT;
     while (true) {
-        if (connectHostFs(allocator, host)) |fs| return fs else |_| {}
+        if (connectHostFs(allocator, host)) |fs| return fs else |err| if (err == error.LoginRefused) return null;
         const wait_ms = backoff.fail(nowMs());
         if (backoff.exhausted()) break;
         sleepMs(@intCast(wait_ms));
@@ -2988,6 +2989,13 @@ fn emitCrossDialFailure(spec: Spec, side: Side, host: []const u8) u8 {
         fsjournal.phaseRank(spec.phase) < fsjournal.phaseRank("source_deleted"))
     {
         return cancelCleanupRetry(w.buffered());
+    }
+    // Only another key or the user helps. A direct copy is tried by way of
+    // this computer first, which has keys of its own.
+    const to = if (side == .src) spec.src_host else spec.dst_host;
+    if (spec.dial_tries == 0 and logins.turnedDown(to)) {
+        var said: [320]u8 = undefined;
+        return emitErrorKind("permanent", logins.sentence(&said, to, host));
     }
     return emitErrorKind("unreachable", w.buffered());
 }
@@ -3468,6 +3476,26 @@ test "cross-copy terminal errors classify permanent and transport failures" {
     copy.retryable_transport = true;
     _ = copy.emitFailure();
     try std.testing.expectEqualStrings("transport", fsjob.durable_state.error_kind.slice());
+}
+
+test "a copy that is refused the login is not tried again by itself, and says why" {
+    const t = std.testing;
+    const saved = fsjob.durable_state;
+    defer fsjob.durable_state = saved;
+    logins.reset();
+    defer logins.reset();
+    try t.expect(logins.begin("box", .user));
+    logins.end("box", .refused, "Permission denied (publickey)");
+    // One that goes from computer to computer is tried by way of this one.
+    for ([_]u32{ 0, 2 }, [_][2][]const u8{
+        .{ "permanent", "box refused the login: Permission denied (publickey)" },
+        .{ "unreachable", "cannot reach source host box" },
+    }) |tries, want| {
+        fsjob.durable_state = .{ .defer_terminal = true };
+        try t.expectEqual(@as(u8, 1), emitCrossDialFailure(.{ .src_host = "box", .dial_tries = tries }, .src, "box"));
+        try t.expectEqualStrings(want[0], fsjob.durable_state.error_kind.slice());
+        try t.expectEqualStrings(want[1], fsjob.durable_state.message.slice());
+    }
 }
 
 test "cleanup-only retries and deferred cancellation begin with source deletion" {
