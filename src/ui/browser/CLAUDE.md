@@ -185,6 +185,10 @@ something, each with a test in `mux/jobs/oddfs_test.zig` or `smoke_fs`:
   (`saveFsJob`) and never makes a new one from what it knows.
 - "Not there" counts only as the answer to the question just asked: `reconnect` forgets the last
   answer of a computer that does not come back.
+- That the source is not there never means that it was moved: its disk may be away on the server, or
+  somebody renamed it. What is at the target has to be the source (`movedHere`), and once the record
+  says that a cut copies (`began.copying`) nothing there can be. A source that vanishes while it is
+  deleted has its copy, and the note at the end says where to look for the rest (`tellVanished`).
 - A cut that fails gives the source its name back, or once something may be deleted says its hidden
   one. That is `CrossCopy.emitFailure`, so no exit after `quarantineSource` may go around it.
 - The last rename is not on a server's disk until something there is synced, and a network mount
