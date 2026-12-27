@@ -15,12 +15,17 @@
 const std = @import("std");
 const baseName = @import("pathz.zig").baseName;
 
+/// The names with an identity of their own, for which no word names another.
+const IDENTITIES = [_][]const u8{ "sketerm-files", "sketerm-viewer", "sketerm-editor", "sketerm-web" };
+
 /// Index of the first argument belonging to this identity.
 /// @return 1 when argv0 IS `binary`, 2 when argv[1] is one of
 /// `subcommands`, null when this is another entry point.
 pub fn start(args: []const []const u8, binary: []const u8, subcommands: []const []const u8) ?usize {
     if (args.len == 0) return null;
-    if (std.mem.eql(u8, baseName(args[0]), binary)) return 1;
+    const name = baseName(args[0]);
+    if (std.mem.eql(u8, name, binary)) return 1;
+    for (IDENTITIES) |other| if (std.mem.eql(u8, name, other)) return null;
     if (args.len > 1) {
         for (subcommands) |word| {
             if (std.mem.eql(u8, args[1], word)) return 2;
@@ -33,6 +38,15 @@ pub fn start(args: []const []const u8, binary: []const u8, subcommands: []const 
 /// `main.zig` reads itself, in front of a subcommand and behind it.
 pub fn takesValue(option: []const u8) bool {
     return std.mem.eql(u8, option, "--config") or std.mem.eql(u8, option, "--layout");
+}
+
+/// Index of the first argument that is no option and no value of one.
+pub fn firstWord(args: []const []const u8) ?usize {
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (takesValue(args[i])) i += 1 else if (args[i].len > 0 and args[i][0] != '-') return i;
+    }
+    return null;
 }
 
 // ─── tests ──────────────────────────────────────────────────────
@@ -59,6 +73,9 @@ test "start matches every shipped identity and refuses the others" {
     // Another subcommand, and an empty argv.
     try t.expectEqual(@as(?usize, null), start(&.{ "sketerm", "mux" }, "sketerm-web", web));
     try t.expectEqual(@as(?usize, null), start(&.{}, "sketerm-web", web));
+    // A program with an identity of its own takes such a word as a name.
+    try t.expectEqual(@as(?usize, null), start(&.{ "sketerm-editor", "view" }, "sketerm-viewer", view));
+    try t.expectEqual(@as(?usize, null), start(&.{ "/usr/bin/sketerm-files", "web" }, "sketerm-web", web));
     // No subcommands at all is legal.
     try t.expectEqual(@as(?usize, null), start(&.{ "sketerm", "web" }, "sketerm-web", &.{}));
 }

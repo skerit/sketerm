@@ -899,10 +899,6 @@ fn filesRequest(allocator: std.mem.Allocator, argv: []const [*:0]const u8) !?fil
     const args = try allocator.alloc([]const u8, argv.len);
     defer allocator.free(args);
     for (argv, 0..) |a, n| args[n] = std.mem.span(a);
-    // `files_entry.collect` accepts a bare `files` ANYWHERE in argv, so a
-    // `sketerm web files` would otherwise start the file manager on top
-    // of the browser identity. The first word wins.
-    if (web_app.invocationStart(args) != null) return null;
     var cwd_buf: [4096:0]u8 = undefined;
     return files_entry.collect(allocator, args, currentFolder(&cwd_buf));
 }
@@ -932,9 +928,6 @@ fn editorRequest(allocator: std.mem.Allocator, argv: []const [*:0]const u8) ?edi
     const args = allocator.alloc([]const u8, argv.len) catch return null;
     defer allocator.free(args);
     for (argv, 0..) |a, n| args[n] = std.mem.span(a);
-    // Same first-word-wins rule the file manager applies: under the
-    // `sketerm-web` identity, `edit` is a URL to open, not a mode.
-    if (web_app.invocationStart(args) != null) return null;
     var cwd_buf: [4096:0]u8 = undefined;
     return editor_app.collect(allocator, args, currentFolder(&cwd_buf)) catch null;
 }
@@ -977,7 +970,6 @@ fn viewerRequest(allocator: std.mem.Allocator, argv: []const [*:0]const u8) bool
     const args = allocator.alloc([]const u8, argv.len) catch return false;
     defer allocator.free(args);
     for (argv, 0..) |arg, index| args[index] = std.mem.span(arg);
-    if (web_app.invocationStart(args) != null) return false;
     return viewer.invocationStart(args) != null;
 }
 

@@ -133,16 +133,15 @@ pub fn forwarded(arena: std.mem.Allocator, args: []const []const u8, cwd: ?[]con
 }
 
 /// Index of the first argument after the word that makes this a files
-/// invocation. argv[0] is the program name; a later bare `files` opens the
-/// subcommand, so a directory named "files" can still be passed after it. A
-/// binary NAMED sketerm-files is the subcommand itself: the distinct
-/// executable exists so taskbars that match windows by process cannot merge
-/// the file manager with the terminal.
+/// invocation: `files` as the first word, so that it stays a name behind
+/// another one (`sketerm edit files`). A binary NAMED sketerm-files is the
+/// subcommand itself: the distinct executable exists so taskbars that match
+/// windows by process cannot merge the file manager with the terminal.
 fn invocationStart(args: []const []const u8) ?usize {
-    for (args, 0..) |a, i| {
-        if (if (i == 0) invokedAsFiles(a) else std.mem.eql(u8, a, "files")) return i + 1;
-    }
-    return null;
+    if (args.len == 0) return null;
+    const word = invocation.firstWord(args);
+    const start = invocation.start(&.{ args[0], if (word) |i| args[i] else "" }, "sketerm-files", &.{"files"}) orelse return null;
+    return if (start == 1) 1 else word.? + 1;
 }
 
 const SELECT = "--select=";
@@ -156,15 +155,6 @@ fn locationIn(args: []const []const u8, i: usize) ?struct { flag: []const u8, ar
     if (a.len == 0 or a[0] == '-') return null;
     if (invocation.takesValue(args[i - 1])) return null;
     return .{ .flag = "", .arg = a };
-}
-
-/// True when argv[0] names the dedicated file-manager binary.
-fn invokedAsFiles(argv0: []const u8) bool {
-    const base = if (std.mem.lastIndexOfScalar(u8, argv0, '/')) |s|
-        argv0[s + 1 ..]
-    else
-        argv0;
-    return std.mem.eql(u8, base, "sketerm-files");
 }
 
 /// Host-qualified start location for a browser opened from a pane
@@ -464,6 +454,16 @@ test "files entry: reveal target is independent of start directory" {
 
 test "files entry: a directory named files is a location, not a second subcommand" {
     try expectRequest(.window, &.{"local:/home/u/files"}, &.{ "sketerm", "files", "files" });
+}
+
+test "files entry: the first word says which program it is, and `files` after it is a name" {
+    for ([_][]const []const u8{
+        &.{ "sketerm", "edit", "files", "--line", "5" }, &.{ "sketerm", "view", "files" },     &.{ "sketerm", "web", "files" },
+        &.{ "sketerm", "play", "files" },                &.{ "sketerm-editor", "files" },      &.{ "/usr/bin/sketerm-viewer", "files" },
+        &.{ "sketerm-web", "files" },                    &.{ "sketerm", "--layout", "files" },
+    }) |args| try std.testing.expect(try testRequest(args) == null);
+    // An option in front of it is no word.
+    try expectRequest(.window, &.{"local:/srv"}, &.{ "sketerm", "--no-save", "--config", "files", "files", "/srv" });
 }
 
 test "files entry: the sketerm-files binary name IS the subcommand" {

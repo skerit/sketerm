@@ -42,6 +42,7 @@ fn run() !void {
     try inBoth();
     try windowBeside();
     try twoPrograms();
+    try calledFiles();
     try whileClosing("1500", true);
     try whileClosing("60000", false);
     rig.say("PASS: the editor comes back as it was left", .{});
@@ -513,6 +514,28 @@ fn twoPrograms() !void {
         }
     }.ok);
     rig.say("a start with a file has the session too", .{});
+    try end(.close);
+}
+
+/// A document called like a word of the command line, a line in it, and an option that has a value.
+fn calledFiles() !void {
+    var text: std.ArrayList(u8) = .empty;
+    for (0..9) |_| try text.appendSlice(rig.arena, "a line\n");
+    const file = try rig.file("called/files", text.items);
+    const config = rig.path("sketerm/config.conf", .{});
+    var back: [4096:0]u8 = undefined;
+    if (c.getcwd(&back, back.len) == null or c.chdir(rig.path("called", .{})) != 0) return rig.fail("cannot go to the folder", .{});
+    defer _ = c.chdir(&back);
+    try start(&.{ "--config", config, "files", "--line", "5" }, &.{});
+    try titleHas("files");
+    const state = try saved("line 5 of the document", file, struct {
+        fn ok(path: [:0]const u8, s: session.State) bool {
+            const doc = find(s, path) orelse return false;
+            return doc.cursor == 4 * "a line\n".len;
+        }
+    }.ok);
+    if (find(state, config) != null) return rig.fail("the value of --config was opened too", .{});
+    rig.say("a document called \"files\" opened at its line, without the value of --config", .{});
     try end(.close);
 }
 
