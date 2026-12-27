@@ -2516,6 +2516,10 @@ fn disposeInlineRename(ctx: *InlineRename, refocus: bool) void {
     }
 
     if (!self.widgets_dead) {
+        // GTK takes the focus off everything around the widget that has it, but
+        // not from one that is out of the tree: the notebook of a pane that goes
+        // then looks for a focus it has lost.
+        if (self.focusIsOn(ctx.text)) self.focusListing();
         c.gtk_widget_set_visible(ctx.label, 1);
         if (c.gtk_widget_get_parent(ctx.text)) |parent|
             c.gtk_box_remove(@ptrCast(@alignCast(parent)), ctx.text);

@@ -22,7 +22,8 @@
 //! ever put in is empty, and looking does not make its folder.
 //!
 //! A pane with folder tabs closes by a key that goes to a row in it, under a
-//! question it asked, or for a session, and the program goes on.
+//! question it asked, during a rename, or for a session, and the program goes
+//! on.
 //!
 //! State is read back with the `browser-rows` verification command.
 //! Screenshots land in zig-out/smoke-files-*.png.
@@ -628,6 +629,14 @@ fn panesClose() !void {
     rig.settle();
     try press("ctrl+shift+alt+w");
     try goesOn("a pane taken by a session", first);
+
+    try paneBeside(&.{ "one", "two" });
+    try shows(folder, "a pane with a name to type", rig.path("given/one", .{}), 1, 3);
+    try rowClicked();
+    try press("F2");
+    rig.settle();
+    try press("ctrl+shift+alt+w");
+    try goesOn("a pane closed during a rename", first);
 }
 
 /// Every ssh leads to a computer that greets at length, refuses the login and counts.
