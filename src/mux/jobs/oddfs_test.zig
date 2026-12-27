@@ -1289,6 +1289,29 @@ test "a folder that a cut made on a network mount keeps the time of the source" 
     );
 }
 
+test "a cut whose connection is lost at its last step leaves nothing at the target" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\command -v python3 >/dev/null || { echo skip; exit; }
+        \\# The connection is lost when the file that made the last rename sure is to go.
+        \\cat > cut.py <<'PY'
+        \\import os,subprocess,sys
+        \\p=subprocess.Popen(sys.argv[1:],stdin=subprocess.PIPE)
+        \\while True:
+        \\    b=os.read(0,65536)
+        \\    if not b: break
+        \\    if b'"delete"' in b and b'.sketerm-look' in b and not os.path.exists('cut'): open('cut','w'); p.kill(); break
+        \\    p.stdin.write(b); p.stdin.flush()
+        \\PY
+        \\sed -i "s,exec ,exec python3 $PWD/cut.py ," ssh
+        \\many s/p; job cross_copy s/p mnt/p "$new,\"dst_host\":\"ssh:box\""; ls cut; ls -A s box box/p | grep sketerm || true
+        \\
+    ,
+        \\done
+        \\cut
+        \\
+    );
+}
+
 test "a cut whose connection is lost leaves nothing behind that it looked with" {
     try expect(other_box ++ mount_box ++
         \\command -v python3 >/dev/null || { echo skip; exit; }

@@ -2087,11 +2087,15 @@ const CrossCopy = struct {
     fn dropMark(self: *CrossCopy, mark: []const u8) void {
         self.dst.lazy = true;
         defer self.dst.lazy = false;
-        while (true) {
-            self.dst.deletePath(mark) catch |err| if (isTransportError(err) and !self.retryable_transport and self.reconnect(.dst)) continue;
-            break;
-        }
+        self.removeLook(mark);
         self.unsettled = true;
+    }
+
+    fn removeLook(self: *CrossCopy, path: []const u8) void {
+        while (true) {
+            self.dst.deletePath(path) catch |err| if (isTransportError(err) and !self.retryable_transport and self.reconnect(.dst)) continue;
+            return;
+        }
     }
 
     /// Whether the source can be deleted after the copy. A disk mounted in it
@@ -2412,7 +2416,7 @@ const CrossCopy = struct {
         self.dst.lazy = true;
         defer self.dst.lazy = false;
         defer if (was) |e| self.dst.utimens(folder, e.atime_ms, e.mtime_ms) catch {};
-        defer self.dst.deletePath(path) catch {};
+        defer self.removeLook(path);
         return self.writeChunk(path, 0, "", .{ .create = true }) and self.simpleDst("sync", path, fsdrive.Fs.fsync);
     }
 
