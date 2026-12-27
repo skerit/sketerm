@@ -24969,3 +24969,14 @@ is `zig fmt`-clean under 0.16.
   redraw. Under a band the tile of a file that is gone stays, empty, until the band is over; whoever
   counts tiles has to leave it out, as GTK does. A band held past the edge scrolls. The e2e part is
   FILES_ICONS.
+
+## 2026-12-27: `sketerm files` with relative paths, several folders and an empty trash
+
+- `sketerm files .` opened home, or nothing while a file manager was open. The process that is
+  called makes every path a full one (`entry.collect`, `entry.forwarded`), so an older program that
+  runs opens it too. `box:/x` stays another computer; a folder called `box:` is `./box:`.
+- `local:/x/Notes:` was read as a computer because of the colon at its end (`model.hostOnlySpec`).
+- Every folder given gets a tab, the first in front, also with `--here` and `--tab` (`more` on the
+  control socket). A path that is not there gets a tab that says so.
+- The trash of somebody who never threw anything away says "The trash is empty" and fills when the
+  first thing comes. Looking makes no folder (`FsView.waits` in the daemon).
