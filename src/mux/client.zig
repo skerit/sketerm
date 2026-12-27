@@ -1782,7 +1782,7 @@ pub const Conn = struct {
     /// Name why the route stopped at `host`: an older binary's refusal of
     /// the route flags, a timeout, or whatever ssh said.
     fn routeBroke(host: []const u8, err: anyerror, err_fd: c_int, timeout_ms: i64) anyerror {
-        var buf: [1024]u8 = undefined;
+        var buf: [4096]u8 = undefined;
         const said = scratchRead(err_fd, &buf);
         if (proxyroute.refusedByOldBinary(said)) {
             noteRouteFailure("the sketerm-mux on {s} is too old for routes (it refused the route flags); update sketerm-mux there", .{host});
@@ -1800,12 +1800,13 @@ pub const Conn = struct {
     /// `sshUnreachable`) when ssh could not reach it at all, `LoginRefused`
     /// when it was not let in.
     fn sshBroke(err_fd: c_int) anyerror {
-        var buf: [1024]u8 = undefined;
+        var buf: [4096]u8 = undefined;
         const said = scratchRead(err_fd, &buf);
-        const kept = std.fmt.bufPrint(&ssh_said_buf, "{s}", .{tailLine(said)}) catch ssh_said_buf[0..];
+        const refused = sshroute.refusedLine(said);
+        const kept = std.fmt.bufPrint(&ssh_said_buf, "{s}", .{refused orelse tailLine(said)}) catch ssh_said_buf[0..];
         ssh_said_len = kept.len;
         const line = sshroute.unreachableLine(said) orelse
-            return if (sshroute.loginRefused(said)) error.LoginRefused else error.SshTransportFailed;
+            return if (refused != null) error.LoginRefused else error.SshTransportFailed;
         const text = std.fmt.bufPrint(&ssh_unreachable_buf, "{s}", .{line}) catch ssh_unreachable_buf[0..];
         ssh_unreachable_len = text.len;
         return error.HostUnreachable;
@@ -1860,16 +1861,21 @@ pub const Conn = struct {
         return fd;
     }
 
-    /// What the scratch file holds, once ssh stopped writing to it (bounded).
+    /// The end of what the scratch file holds, once ssh stopped writing to it
+    /// (bounded): a server's banner comes first, and can be long.
     fn scratchRead(fd: c_int, buf: []u8) []const u8 {
         if (fd < 0) return "";
-        var last: isize = -1;
+        var last: i64 = -1;
         const until = nowMs() + 400;
         while (true) {
-            const n = c.pread(fd, buf.ptr, buf.len, 0);
-            if (n < 0) return "";
-            if (n == last or nowMs() >= until) return buf[0..@intCast(n)];
-            last = n;
+            var st: c.struct_stat = undefined;
+            if (c.fstat(fd, &st) != 0) return "";
+            const size: i64 = @intCast(st.st_size);
+            if (size == last or nowMs() >= until) {
+                const n = c.pread(fd, buf.ptr, buf.len, @max(0, size - @as(i64, @intCast(buf.len))));
+                return if (n > 0) buf[0..@intCast(n)] else "";
+            }
+            last = size;
             _ = c.usleep(100_000);
         }
     }
@@ -3294,6 +3300,7 @@ test "a computer that does not let us in is asked once" {
     for ([_]struct { said: []const u8, err: anyerror, logins: usize }{
         .{ .said = "ssh: connect to host once port 22: Connection refused", .err = error.HostUnreachable, .logins = 1 },
         .{ .said = "me@once: Permission denied (publickey).", .err = error.LoginRefused, .logins = 1 },
+        .{ .said = &@as([5000]u8, @splat('*')) ++ "\nme@once: Permission denied (publickey).", .err = error.LoginRefused, .logins = 1 },
         // A server too busy for more may let the next one in: one for UDP, three over SSH.
         .{ .said = "Connection closed by 10.1.2.3 port 22", .err = error.SshTransportFailed, .logins = 4 },
     }, 0..) |case, i| {

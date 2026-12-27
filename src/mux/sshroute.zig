@@ -261,11 +261,34 @@ pub fn unreachableLine(stderr: []const u8) ?[]const u8 {
 }
 
 /// Whether ssh's stderr says that the login itself was turned down, which
-/// the same login will be again. Only ssh puts what it tried in brackets: a
-/// shell says "Permission denied" of a program it may not run.
+/// the same login will be again.
 pub fn loginRefused(stderr: []const u8) bool {
-    for ([_][]const u8{ "Permission denied (", "Host key verification failed", "Too many authentication failures", "Authentication failed" }) |words| {
-        if (std.mem.indexOf(u8, stderr, words) != null) return true;
+    return refusedLine(stderr) != null;
+}
+
+/// The last line of ssh's stderr that says so.
+pub fn refusedLine(stderr: []const u8) ?[]const u8 {
+    var it = std.mem.splitBackwardsScalar(u8, stderr, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        for ([_][]const u8{ "Host key verification failed", "Too many authentication failures", "Authentication failed" }) |words| {
+            if (std.mem.indexOf(u8, line, words) != null) return line;
+        }
+        if (methodsDenied(line)) return line;
+    }
+    return null;
+}
+
+/// "Permission denied (publickey,password)". Only ssh names the ways to log
+/// in: other programs say it of a file, with an error number in the brackets.
+fn methodsDenied(line: []const u8) bool {
+    const words = "Permission denied (";
+    const list = line[(std.mem.indexOf(u8, line, words) orelse return false) + words.len ..];
+    var it = std.mem.splitScalar(u8, list[0 .. std.mem.indexOfScalar(u8, list, ')') orelse return false], ',');
+    while (it.next()) |method| {
+        for ([_][]const u8{ "publickey", "password", "keyboard-interactive", "hostbased", "gssapi-with-mic", "gssapi-keyex", "none" }) |known| {
+            if (std.mem.eql(u8, method, known)) return true;
+        }
     }
     return false;
 }
@@ -638,6 +661,11 @@ test "an unreachable host is told apart from a host that answered" {
     try t.expect(unreachableLine("me@box: Permission denied (publickey).\n") == null);
     try t.expect(loginRefused("Welcome\nme@box: Permission denied (publickey).\n"));
     try t.expect(!loginRefused("sh: 1: /home/me/.cache/sketerm/mux/sketerm-mux-1: Permission denied\n"));
+    try t.expect(!loginRefused("error: could not read ~/.cargo/env: Permission denied (os error 13)\nConnection closed by 10.1.2.3 port 22\n"));
+    for ([_][]const u8{ "publickey,gssapi-keyex,gssapi-with-mic,password", "keyboard-interactive", "publickey,otp" }) |methods| {
+        var buf: [128]u8 = undefined;
+        try t.expect(loginRefused(try std.fmt.bufPrint(&buf, "me@box: Permission denied ({s}).\r\n", .{methods})));
+    }
     try t.expect(!loginRefused("ssh: connect to host box port 22: No route to host"));
     try t.expect(!loginRefused(""));
     try t.expect(unreachableLine("sh: 1: sketerm-mux: not found\n") == null);
