@@ -1096,7 +1096,10 @@ fn settleGridCursor(tab: *BTab) bool {
     tab.flow_cursor_stale = false;
     const viewport: *c.GtkViewport = @ptrCast(@alignCast(c.gtk_widget_get_parent(box)));
     c.gtk_viewport_set_scroll_to_focus(viewport, 0);
+    // GTK rings the bell when its cursor was at that end already.
+    const quiet = c.g_signal_connect_data(fb, "keynav-failed", @ptrCast(&onAtEnd), null, null, c.G_CONNECT_DEFAULT);
     moveGridCursor(fb, c.GTK_MOVEMENT_BUFFER_ENDS, -1);
+    c.g_signal_handler_disconnect(fb, quiet);
     c.gtk_viewport_set_scroll_to_focus(viewport, 1);
     const rtl = c.gtk_widget_get_direction(box) == c.GTK_TEXT_DIR_RTL;
     if (at > 0) moveGridCursor(fb, c.GTK_MOVEMENT_VISUAL_POSITIONS, if (rtl) -at else at);
@@ -1108,6 +1111,10 @@ fn moveGridCursor(fb: *c.GtkFlowBox, step: c_uint, count: c_int) void {
     const keep_selection: c.gboolean = 1;
     var handled: c.gboolean = 0;
     c.g_signal_emit_by_name(fb, "move-cursor", step, count, extend, keep_selection, &handled);
+}
+
+fn onAtEnd(_: *c.GtkWidget, _: c.GtkDirectionType, _: ?*anyopaque) callconv(.c) c.gboolean {
+    return 1;
 }
 
 /// A key that GTK answers from its cursor, before it does.
