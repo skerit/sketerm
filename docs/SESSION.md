@@ -24984,4 +24984,11 @@ is `zig fmt`-clean under 0.16.
 - The trash of somebody who never threw anything away says "The trash is empty" and fills when the
   first thing comes. Looking makes no folder (`FsView.waits` in the daemon). When the folder for
   data is away, as with a disk, it is an error.
-- Ctrl+W in a tab whose row had the keyboard read that tab after it was freed.
+- Ctrl+W in a tab whose row had the keyboard read that tab after it was freed, and a pane closed by
+  its key read all of itself: with a tab in front that was not the last one, the program ended after
+  two to four times. GTK disposes what a key went to after the key is dealt with. `ui/sever.zig` now
+  cuts a face or a tab off from all its widgets first, also in the editor and the browser, and a
+  question that is answered after its pane went does nothing.
+- Freed memory keeps its content, so none of that showed in a rig. `gpa.destroy` fills these structs
+  with nonsense in the dev build, and `smoke-files` lets glibc and GTK do the same.
+- A tab whose folder was deleted is taken again once the folder is back.
