@@ -198,6 +198,13 @@ pub fn forgetOutcome() void {
 /// ssh did not get in, and would not the next time either.
 const Refusal = error{ HostUnreachable, LoginRefused };
 
+/// What came back when `runSshCommand` got no answer from the other computer.
+const Heard = struct {
+    refusal: ?Refusal = null,
+    /// Neither an answer nor a refusal.
+    nothing: bool = false,
+};
+
 /// Ensure the matching portable mux exists remotely; null preserves PATH fallback.
 /// An error is the end of the whole connect, since each more ssh is one more failed login (`Conn.sshSaid` has why).
 pub fn prepare(allocator: std.mem.Allocator, plan: *const sshroute.Plan) Refusal!?Prepared {
@@ -220,9 +227,15 @@ pub fn prepare(allocator: std.mem.Allocator, plan: *const sshroute.Plan) Refusal
         last_outcome = .ready;
         return prepared;
     }
-    var refusal: ?Refusal = null;
-    const deployed = ensureUsing(allocator, plan, sshroute.sshBinary(), found.slice(), .{ .ctx = &refusal, .run = runSshCommand }) orelse
-        return if (refusal) |err| err else null;
+    var heard: Heard = .{};
+    const deployed = ensureUsing(allocator, plan, sshroute.sshBinary(), found.slice(), .{ .ctx = &heard, .run = runSshCommand }) orelse {
+        if (heard.refusal) |err| return err;
+        // A shared connection that went dead under the check: what was in place there still is, most likely.
+        if (heard.nothing) for (found.slice()) |*artifact| {
+            if (deployMemoAge(plan, &artifact.hash.hex) != null) return remotePathFor(allocator, artifact);
+        };
+        return null;
+    };
     deployMemoStamp(plan, &found.items[deployed.index].hash.hex);
     return deployed.prepared;
 }
@@ -438,15 +451,29 @@ fn sendBytes(fd: c_int, bytes: []const u8, deadline: i64) bool {
     return true;
 }
 
-/// @param ctx a `?Refusal` that is set when ssh did not get in, or null.
+/// @param ctx a `Heard`, or null.
 fn runSshCommand(ctx: ?*anyopaque, plan: *const sshroute.Plan, ssh_bin: [*:0]const u8, command: [:0]const u8, input_path: ?[]const u8) u8 {
+    const heard: ?*Heard = if (ctx) |p| @ptrCast(@alignCast(p)) else null;
+    // Over a shared connection that is up the check takes no login, and that
+    // can be the only way in: the key agent is locked, or somebody typed a
+    // password.
+    const status = runSsh(heard, plan, ssh_bin, command, input_path, input_path == null);
+    // The upload keeps off it unless there is no other way, see `runSsh`.
+    if (input_path == null or heard == null or heard.?.refusal == null) return status;
+    heard.?.refusal = null;
+    return runSsh(heard, plan, ssh_bin, command, input_path, true);
+}
+
+/// @param ride over the shared connection, where one is up.
+fn runSsh(heard: ?*Heard, plan: *const sshroute.Plan, ssh_bin: [*:0]const u8, command: [:0]const u8, input_path: ?[]const u8, ride: bool) u8 {
     var host_buf: [256:0]u8 = undefined;
     const host_z = std.fmt.bufPrintSentinel(&host_buf, "{s}", .{plan.destination}, 0) catch return 255;
     // OpenSSH 10.5 can detach a new ControlPersist master while this
     // process is still feeding the upload on stdin. The mux channel then
     // stops draining after its window fills, poisoning later proxy dials.
-    // Deployment is infrequent and correctness matters more than reuse.
-    var route_args = plan.args(.{ .multiplex = false }) catch return 255;
+    // Deployment is infrequent and correctness matters more than reuse, so
+    // this never becomes the master.
+    var route_args = plan.args(.{ .ride = ride }) catch return 255;
     var pair: [2]c_int = undefined;
     if (platform.socketpairCloexec(&pair) != 0) return 255;
     const devnull = c.open("/dev/null", c.O_WRONLY | c.O_CLOEXEC);
@@ -543,9 +570,9 @@ fn runSshCommand(ctx: ?*anyopaque, plan: *const sshroute.Plan, ssh_bin: [*:0]con
     const status = reapChild(pid, deadline);
     passOn(err_fd);
     // 255 is ssh's own; anything else is an answer from over there.
-    if (status == 255) if (ctx) |out| switch (Conn.sshBroke(err_fd)) {
-        error.HostUnreachable, error.LoginRefused => |err| @as(*?Refusal, @ptrCast(@alignCast(out))).* = err,
-        else => {},
+    if ((status orelse 255) == 255) if (heard) |h| switch (if (status == null) error.Timeout else Conn.sshBroke(err_fd)) {
+        error.HostUnreachable, error.LoginRefused => |err| h.refusal = err,
+        else => h.nothing = input_path == null,
     };
     return if (sent_ok) status orelse 255 else 255;
 }
@@ -707,11 +734,12 @@ test "check and upload run through a real sh with the payload on stdin" {
     defer @import("../util/pathz.zig").removeTree(home);
     var ssh_buf: [160:0]u8 = undefined;
     const ssh = std.fmt.bufPrintSentinel(&ssh_buf, "{s}/fake-ssh", .{home}, 0) catch unreachable;
-    var script_buf: [320:0]u8 = undefined;
+    var script_buf: [400:0]u8 = undefined;
     const script = std.fmt.bufPrintSentinel(
         &script_buf,
         "#!/bin/sh\nHOME={s}; export HOME\n" ++
-            "for a in \"$@\"; do case \"$a\" in (ControlMaster=*|ControlPath=*|ControlPersist=*) exit 78;; esac; cmd=\"$a\"; done\n" ++
+            "shared=; for a in \"$@\"; do case \"$a\" in (ControlMaster=no|ControlPath=*) shared=1;; (ControlMaster=*|ControlPersist=*) exit 78;; esac; cmd=\"$a\"; done\n" ++
+            "[ \"$cmd\" = sh ] || [ ! \"$shared\" ] || exit 78\n" ++
             "exec sh -c \"$cmd\"\n",
         .{home},
         0,
@@ -798,6 +826,136 @@ test "every portable target's remote guard is in the check script" {
         try std.testing.expect(fake.arch_guard_ok);
         try std.testing.expect(fake.check_script_ok);
     }
+}
+
+/// A file in `dir` that passes for a daemon to put on another computer, its header taken from this program.
+pub fn testPortable(arena: std.mem.Allocator, dir: []const u8) ![:0]const u8 {
+    const path = try std.fmt.allocPrintSentinel(arena, "{s}/portable", .{dir}, 0);
+    var exe: [4096]u8 = undefined;
+    var head: [portable.HEADER_LEN]u8 = undefined;
+    const own_path = platform.exePath(&exe) orelse return error.SkipZigTest;
+    const own = c.open((try arena.dupeSentinel(u8, own_path, 0)).ptr, c.O_RDONLY | c.O_CLOEXEC);
+    if (own < 0) return error.SkipZigTest;
+    defer _ = c.close(own);
+    try std.testing.expectEqual(@as(isize, head.len), c.read(own, &head, head.len));
+    try @import("../util/atomicwrite.zig").writeFile(path, &head, 0o755);
+    return path;
+}
+
+test "a shared connection that is up lets us in where a login would be refused" {
+    const t = std.testing;
+    const logins = @import("logins.zig");
+    const writeFile = @import("../util/atomicwrite.zig").writeFile;
+    const Saved = @import("../util/env.zig").Saved;
+    const td = @import("../util/pathz.zig").TempDir.make("shared") orelse return error.SkipZigTest;
+    defer td.remove();
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const World = struct {
+        arena: std.mem.Allocator,
+        dir: []const u8,
+
+        fn path(self: @This(), name: []const u8) [:0]const u8 {
+            return std.fmt.allocPrintSentinel(self.arena, "{s}/{s}", .{ self.dir, name }, 0) catch unreachable;
+        }
+        /// How many logins the last `connects` took.
+        fn dials(self: @This()) usize {
+            return std.mem.count(u8, self.read("logins"), "login");
+        }
+        fn read(self: @This(), name: []const u8) []const u8 {
+            return @import("../util/readfile.zig").cappedAlloc(self.arena, self.path(name), 4096) catch "";
+        }
+        /// @return whether the connection came about.
+        fn connects(self: @This()) !bool {
+            _ = c.unlink(self.path("ran").ptr);
+            _ = c.unlink(self.path("logins").ptr);
+            var conn = Conn.connectRemote(t.allocator, "ssh:box", .{}) catch |err| {
+                try t.expectEqual(error.LoginRefused, err);
+                return false;
+            };
+            conn.deinit();
+            return true;
+        }
+    };
+    const world: World = .{ .arena = arena, .dir = td.path() };
+    var welcome: std.ArrayList(u8) = .empty;
+    try @import("wire.zig").appendFrame(&welcome, arena, .welcome, "{\"proto\":1}");
+    try writeFile(world.path("welcome"), welcome.items, 0o600);
+    // The shared connection is there while `up` is, and `key` is what a login needs.
+    try writeFile(world.path("ssh"), try std.fmt.allocPrint(arena,
+        \\#!/bin/sh
+        \\cd '{s}' || exit 9
+        \\for last; do :; done
+        \\shared=; [ -e up ] && case "$*" in *"ControlPath=$PWD/"*) shared=1;; esac
+        \\case "$*" in
+        \\  *' -G '*) echo 'hostname 127.0.0.1'; echo "controlpath $PWD/up"; exit;;
+        \\  *' -O check '*) [ "$shared" ] || exit 255; echo 'Master running (pid=7)'; exit;;
+        \\esac
+        \\if [ ! "$shared" ]; then
+        \\  echo login >> logins
+        \\  [ -e key ] || {{ echo 'me@box: Permission denied (publickey).' >&2; exit 255; }}
+        \\fi
+        \\case "$last" in *'/.upload-'*) cat > uploaded; exit 0;; esac
+        \\if [ "$last" = sh ]; then
+        \\  cat > /dev/null
+        \\  if [ -e lacks ]; then rm lacks; exit {d}; fi
+        \\  if [ -e breaks ]; then rm up breaks; echo 'mux_client_request_session: read from master failed: Broken pipe' >&2; exit 255; fi
+        \\  if [ -e ends ]; then rm up ends; fi
+        \\  exit {d}
+        \\fi
+        \\echo "$last" > ran
+        \\cat welcome
+        \\exec cat > /dev/null
+        \\
+    , .{ td.path(), CHECK_MISSING_BASE, CHECK_READY_BASE }), 0o755);
+    var saved: [5]Saved = @splat(.{});
+    defer for (&saved) |*s| s.restore();
+    try saved[0].take("SKETERM_SSH");
+    try saved[1].override("PATH", (try std.fmt.allocPrintSentinel(arena, "{s}:{s}", .{ td.path(), std.mem.span(c.getenv("PATH") orelse return error.SkipZigTest) }, 0)).ptr);
+    try saved[2].override("SKETERM_MUX_PORTABLE", (try testPortable(arena, td.path())).ptr);
+    try saved[3].override("XDG_CACHE_HOME", td.pathZ());
+    try saved[4].override(sshroute.CONTROL_DIR_ENV, td.pathZ());
+    logins.reset();
+    defer logins.reset();
+
+    // The key is locked, and nothing was ever checked there.
+    try writeFile(world.path("up"), "", 0o600);
+    try t.expect(try world.connects());
+    try t.expectEqual(@as(usize, 0), world.dials());
+    try t.expect(std.mem.startsWith(u8, world.read("ran"), "exec \"$HOME/.cache/sketerm/mux/"));
+    try t.expect(!logins.held("box", .aside));
+
+    // Our program is not there yet: putting it there is refused a login of its own, once.
+    const plan = testPlan("box");
+    var memo: [4096]u8 = undefined;
+    const checked = deployMemoPath(&memo, &plan, &filehash.sha256File(world.path("portable")).?.hex).?;
+    try t.expectEqual(@as(c_int, 0), c.unlink(checked.ptr));
+    try writeFile(world.path("lacks"), "", 0o600);
+    for ([_]usize{ 1, 0 }) |dials| {
+        try t.expect(try world.connects());
+        try t.expectEqual(dials, world.dials());
+        try t.expect(!logins.held("box", .aside));
+    }
+    try t.expectEqualStrings(world.read("portable"), world.read("uploaded"));
+
+    // It is time to check again, and then the shared connection goes: before the check is answered, or after it.
+    const long_ago: [2]c.struct_timespec = @splat(.{ .tv_sec = @intCast(@divTrunc(wallMs(), 1000) - DEPLOY_MEMO_TTL_S - 60) });
+    for ([_][]const u8{ "breaks", "ends" }) |how| {
+        try t.expectEqual(@as(c_int, 0), c.utimensat(c.AT_FDCWD, checked.ptr, &long_ago, 0));
+        try writeFile(world.path(how), "", 0o600);
+        try t.expect(!try world.connects());
+        try t.expectEqual(@as(usize, 1), world.dials());
+        try t.expect(logins.held("box", .itself) and !logins.givenUp("box"));
+        logins.reset();
+        try writeFile(world.path("up"), "", 0o600);
+    }
+    // With the key it is let in, and what was found there before is run.
+    try t.expectEqual(@as(c_int, 0), c.utimensat(c.AT_FDCWD, checked.ptr, &long_ago, 0));
+    for ([_][]const u8{ "key", "breaks" }) |name| try writeFile(world.path(name), "", 0o600);
+    try t.expect(try world.connects());
+    try t.expectEqual(@as(usize, 1), world.dials());
+    try t.expect(std.mem.startsWith(u8, world.read("ran"), "exec \"$HOME/.cache/sketerm/mux/"));
 }
 
 test "classify reads the artifact header from disk" {

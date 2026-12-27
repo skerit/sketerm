@@ -3345,15 +3345,7 @@ test "a computer that does not let us in is asked once" {
     const arena = arena_state.allocator();
     const ssh = try std.fmt.allocPrintSentinel(arena, "{s}/ssh", .{td.path()}, 0);
     // Something to put there, which is a login of its own, and nothing remembered of it.
-    const portable = try std.fmt.allocPrintSentinel(arena, "{s}/portable", .{td.path()}, 0);
-    var exe: [4096]u8 = undefined;
-    var head: [@import("portable.zig").HEADER_LEN]u8 = undefined;
-    const own_path = @import("../util/platform.zig").exePath(&exe) orelse return error.SkipZigTest;
-    const own = c.open((try arena.dupeSentinel(u8, own_path, 0)).ptr, c.O_RDONLY | c.O_CLOEXEC);
-    if (own < 0) return error.SkipZigTest;
-    defer _ = c.close(own);
-    try t.expectEqual(@as(isize, head.len), c.read(own, &head, head.len));
-    try writeFile(portable, &head, 0o755);
+    const portable = try deploy.testPortable(arena, td.path());
     var saved: EnvSave = .{};
     try saved.override("SKETERM_SSH", ssh.ptr);
     defer saved.restore();

@@ -239,6 +239,8 @@ pub const Leg = struct {
     /// Ride sketerm's own ControlMaster (`sshmaster.zig` governs its age).
     /// Direct routes only, and only where `multiplexAvailable()`.
     multiplex: bool = false,
+    /// Ride that ControlMaster only where one is up already, and never become it.
+    ride: bool = false,
 };
 
 /// Seconds every sketerm ssh/scp leg waits for its TCP connection.
@@ -387,8 +389,10 @@ pub const Plan = struct {
     /// Build one leg's options once, then append them to its argv.
     pub fn args(self: Plan, leg: Leg) !Args {
         var out = Args{ .route = self.route, .leg = leg };
-        out.leg.multiplex = leg.multiplex and self.route == .direct and multiplexAvailable();
-        if (out.leg.multiplex) {
+        const shares = self.route == .direct and multiplexAvailable();
+        out.leg.multiplex = leg.multiplex and shares;
+        out.leg.ride = leg.ride and shares;
+        if (out.leg.multiplex or out.leg.ride) {
             var dir_buf: [512:0]u8 = undefined;
             const dir = controlDir(&dir_buf) orelse return error.NoControlDir;
             const cp = std.fmt.bufPrintSentinel(&out.control, "ControlPath={s}/" ++ CONTROL_PREFIX ++ "%C", .{dir}, 0) catch return error.ControlPathTooLong;
@@ -489,13 +493,14 @@ pub const Args = struct {
             put(out, &n, "ClearAllForwardings=yes");
         }
         switch (self.route) {
-            .direct => if (leg.multiplex) {
+            .direct => if (leg.multiplex or leg.ride) {
                 // `%C` is a fixed-length hash, so the socket path stays
                 // well under the sun_path limit.
                 put(out, &n, "-o");
-                put(out, &n, "ControlMaster=auto");
+                put(out, &n, if (leg.multiplex) "ControlMaster=auto" else "ControlMaster=no");
                 put(out, &n, "-o");
                 put(out, &n, self.control[0..self.control_len :0]);
+                if (!leg.multiplex) return n;
                 put(out, &n, "-o");
                 put(out, &n, "ControlPersist=120");
             },
@@ -730,6 +735,11 @@ test "multiplexing uses sketerm's own ControlPath under the control dir" {
     const text = try joinedOptions(a, &args);
     try t.expect(std.mem.indexOf(u8, text, try std.fmt.allocPrint(a, "ControlPath={s}/sketerm-%C ", .{dir})) != null);
     try t.expect(std.mem.indexOf(u8, text, "ControlMaster=auto") != null);
+    // One that only rides never becomes the master.
+    var rider = try plan.args(.{ .ride = true });
+    const rides = try joinedOptions(a, &rider);
+    try t.expect(!rider.multiplexes() and std.mem.indexOf(u8, rides, "ControlPath=") != null);
+    try t.expect(std.mem.indexOf(u8, rides, "ControlMaster=no ") != null and std.mem.indexOf(u8, rides, "ControlPersist") == null);
     // A leg that does not ask stays off sketerm's master.
     var plain = try plan.args(.{});
     try t.expect(!plain.multiplexes());
