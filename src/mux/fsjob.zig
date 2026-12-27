@@ -288,10 +288,11 @@ pub const Began = struct {
     disk: Str(1024) = .{},
     size: u64 = 0,
     mtime_ns: i64 = 0,
+    copying: bool = false,
 
     fn of(record: ?fsjournal.Began) ?Began {
         const saved = record orelse return null;
-        var out = Began{ .size = saved.size, .mtime_ns = saved.mtime_ns };
+        var out = Began{ .size = saved.size, .mtime_ns = saved.mtime_ns, .copying = saved.copying };
         out.setDisk(saved.disk);
         return out;
     }
@@ -304,7 +305,7 @@ pub const Began = struct {
 
 fn beganRecord() ?fsjournal.Began {
     const now = if (durable_state.began) |*b| b else return null;
-    return .{ .disk = now.disk.slice(), .size = now.size, .mtime_ns = now.mtime_ns };
+    return .{ .disk = now.disk.slice(), .size = now.size, .mtime_ns = now.mtime_ns, .copying = now.copying };
 }
 
 pub threadlocal var durable_state: DurableState = .{};

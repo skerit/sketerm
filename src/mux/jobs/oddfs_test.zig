@@ -1195,6 +1195,61 @@ test "a cut from a FAT card that was taken out meanwhile can go on" {
     );
 }
 
+test "a source that is not there is no proof that it was moved" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\inject=fstatfs:poke_exit=@arg2=444d000000000000 real=$mux
+        \\strace -qq -o log -e inject=$inject true 2>/dev/null || { echo skip; exit; }
+        \\printf '#!/bin/sh\nexec strace -f -qq -o /dev/null -e trace=fstatfs -e inject=%s "%s" "$@"\n' "$inject" "$mux" > poked; chmod +x poked
+        \\job cross_copy poked twin # starts the daemon, which is not told
+        \\anew() { umount mnt; sshfs box:$PWD/box mnt -o ssh_command=$PWD/sftp; }
+        \\mkdir box/disk box/to off
+        \\for in in mnt box; do for at in COUNTED PRE_SYNC; do
+        \\  mux=$real; [ $in = mnt ] || mux=$PWD/poked # as if it were on FAT
+        \\  rm -rf box/to/p; many box/disk/p; mkdir box/to/p; echo old > box/to/p/old; touch -r box/disk/p box/to/p; anew
+        \\  between='mv box/disk/p off; anew'; echo $in $at: $(broken SKETERM_FSJOB_${at}_DELAY_MS cross_copy $in/disk/p $in/to/p "$move"), $(ls off/p | wc -l) left
+        \\  mv off/p box/disk; anew; again cross_copy $in/disk/p $in/to/p "$move"; ls -A box/disk; ls box/to/p | wc -l
+        \\done; done
+        \\# Renamed or not, before the record could say so: another file at the target is no proof.
+        \\echo one > box/disk/f; rm -rf jobs; job cross_copy mnt/disk/f mnt/to/f "$move"; sed -i 's/"phase":"source_deleted"/"phase":"rename_planned"/;s/"state":"done"/"state":"running"/' jobs/1.json
+        \\cp jobs/1.json saved; again cross_copy mnt/disk/f mnt/to/f "$move"; cp saved jobs/1.json; mv box/to/f off; echo other > box/to/f; anew; again cross_copy mnt/disk/f mnt/to/f "$move" | sed "s,$PWD/,,"
+        \\# After a new mount any number may be the one of the source.
+        \\rm -rf jobs box/to/p; many box/disk/p; mkdir box/to/p; echo old > box/to/p/old; between='mv box/disk/p off; anew; sed -i "s/\"source_dev\":[0-9]*,\"source_ino\":[0-9]*/\"source_dev\":$(stat -c %d,\"source_ino\":%i mnt/to/p)/" jobs/1.json; : > jobs/1.cancel'
+        \\broken SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy mnt/disk/p mnt/to/p "$move"
+        \\
+    ,
+        \\done
+        \\mnt COUNTED: error: cannot resolve same-host move source identity: mnt/disk/p, 24 left
+        \\done
+        \\25
+        \\mnt PRE_SYNC: error: cannot resolve same-host move source identity: mnt/disk/p, 24 left
+        \\done
+        \\25
+        \\box COUNTED: error: cannot resolve same-host move source identity: box/disk/p, 24 left
+        \\done
+        \\25
+        \\box PRE_SYNC: error: cannot resolve same-host move source identity: box/disk/p, 24 left
+        \\done
+        \\25
+        \\done
+        \\done
+        \\error: cannot resolve same-host move source identity: mnt/disk/f
+        \\error: source is missing before deletion committed; cancellation remains unresolved
+        \\
+    );
+}
+
+test "a cut to a network mount that broke off takes the version that was saved since" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\mkdir s; echo one > s/f; touch -d 2020-01-01 s/f; echo old > box/f
+        \\between='echo new version > s/f'; broken SKETERM_FSJOB_PRE_SYNC_DELAY_MS cross_copy s/f mnt/f "$move"; ls s; cat box/f
+        \\
+    ,
+        \\done
+        \\new version
+        \\
+    );
+}
+
 test "a cut whose connection is lost leaves nothing behind that it looked with" {
     try expect(other_box ++ mount_box ++
         \\command -v python3 >/dev/null || { echo skip; exit; }

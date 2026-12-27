@@ -1793,12 +1793,20 @@ const CrossCopy = struct {
         return (self.src_host.len == 0 or self.src.conn.caps.fs_settle) and self.diskOf(.src, path).kind != .journaled;
     }
 
-    /// Whether the entry at the destination is the source, renamed by an attempt that could not say so any more.
+    /// Whether an attempt before this one may have renamed the source and could not say so any more. Not once it is
+    /// written down that it is copied.
+    fn mayHaveRenamed(phase: []const u8) bool {
+        if (!std.mem.eql(u8, phase, "rename_planned")) return false;
+        return if (fsjob.durable_state.began) |began| !began.copying else true;
+    }
+
+    /// Whether the entry at the destination is the source, renamed by such an attempt.
     fn movedHere(self: *CrossCopy, durable: CrossDurable, src_path: []const u8, now: ?fsdrive.Entry, dst_path: []const u8, there: fsdrive.Entry) bool {
         const same_number = durableMatchesRoot(durable, there);
         const e = now orelse {
-            if (same_number) return true;
-            if (!std.mem.eql(u8, durable.source_kind, there.kind) or self.diskOf(.src, dst_path).kind == .journaled) return false;
+            // That it is not there proves nothing: its disk may be away, or somebody renamed it.
+            if (self.diskOf(.src, dst_path).kind == .journaled) return same_number;
+            if (!(asItWas(durable, there) orelse false)) return false;
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
             const beside = self.statProbe(.src, arena.allocator(), parentOf(src_path)) orelse return false;
@@ -2980,6 +2988,7 @@ fn finishMoveCancellation(allocator: std.mem.Allocator, spec: Spec) u8 {
         .src_host = spec.src_host,
         .dst_host = spec.src_host,
         .move = true,
+        .home = .{ parentOf(spec.src), parentOf(spec.dst) },
     };
     defer cc.deinitCaches();
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -2996,8 +3005,8 @@ fn finishMoveCancellation(allocator: std.mem.Allocator, spec: Spec) u8 {
             // journal write, destination identity proves completion.
             cc.fail_len = 0;
             _ = arena.reset(.retain_capacity);
-            if (cc.statProbe(.src, arena.allocator(), spec.dst)) |destination| {
-                if (CrossCopy.durableMatchesRoot(durable, destination)) {
+            if (CrossCopy.mayHaveRenamed(spec.phase)) if (cc.statProbe(.src, arena.allocator(), spec.dst)) |destination| {
+                if (cc.movedHere(durable, spec.src, null, spec.dst, destination)) {
                     var progress = Progress{
                         .done = @max(spec.done, 1),
                         .total = @max(spec.total, 1),
@@ -3009,7 +3018,7 @@ fn finishMoveCancellation(allocator: std.mem.Allocator, spec: Spec) u8 {
                     emitCopyDone(&progress);
                     return 0;
                 }
-            }
+            };
         }
         return cancelOutcome(
             &cc,
@@ -3180,7 +3189,8 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
                 return finishMoveCancellation(allocator, cancellationSpec(spec, "rename_planned", move_durable, &cc.progress));
             }
         }
-        if (emptied) {
+        // The versions that wrote this before they tried a rename have no `began`.
+        if (emptied and fsjob.durable_state.began != null) {
             var gone = std.heap.ArenaAllocator.init(allocator);
             defer gone.deinit();
             if (cc.statProbe(.src, gone.allocator(), spec.src) == null and CrossCopy.isNoEnt(cc.src) and
@@ -3194,7 +3204,7 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
                 return 0;
             }
         }
-        const rename_result = cc.tryRenameMove(spec.src, spec.dst, move_durable, journal_phase != 0);
+        const rename_result = cc.tryRenameMove(spec.src, spec.dst, move_durable, CrossCopy.mayHaveRenamed(spec.phase));
         if (rename_result == .moved) {
             fsjob.durable_state.delete_started = true;
             cc.progress.done = 1;
@@ -3282,6 +3292,10 @@ pub fn run(allocator: std.mem.Allocator, spec_in: Spec) u8 {
         // Versions before this one named the hidden folder only when it was made.
         if (durable.destination_stage.len == 0 and !cc.writeFirst(spec, &durable, &destination_stage_buf)) return cc.emitFailure();
     }
+    if (spec.delete_src and cc.oneHost() and resume_phase == 0) if (fsjob.durable_state.began) |*began| if (!began.copying) {
+        began.copying = true;
+        if (!persistCrossPhase(spec, "rename_planned", &cc.progress, durable)) return emitError("move could not persist that it copies");
+    };
     var manifest = CrossCopy.Manifest{ .allocator = allocator };
     defer manifest.deinit();
     if (std.mem.eql(u8, root.kind, "file") or std.mem.eql(u8, root.kind, "link")) {

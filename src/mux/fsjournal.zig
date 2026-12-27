@@ -15,6 +15,8 @@ pub const Began = struct {
     /// The size and the time of the source, which no mount makes up as it does numbers. No time: not known.
     size: u64 = 0,
     mtime_ns: i64 = 0,
+    /// A cut that could not be renamed: from now on nothing that is at the destination can be the source itself.
+    copying: bool = false,
 };
 
 pub const Record = struct {
