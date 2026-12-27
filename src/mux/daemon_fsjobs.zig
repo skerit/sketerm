@@ -995,8 +995,10 @@ pub fn restoredFsJob(self: *Daemon, rec: fsjournal.Record, op: FsJob.Op, state: 
     return job;
 }
 
+/// Whether a cut is to go on by itself because the source may still have its hidden name. One that came to its end and
+/// said why is left alone: he may have dismissed it since, and works on with a source that has its own name again.
 fn phaseNeedsSafetyRecovery(rec: fsjournal.Record) bool {
-    if (!rec.delete_src or !std.mem.eql(u8, rec.op, "cross_copy")) return false;
+    if (!rec.delete_src or !std.mem.eql(u8, rec.op, "cross_copy") or std.mem.eql(u8, rec.state, "failed")) return false;
     const phase = fsjournal.phaseRank(rec.phase);
     return phase >= fsjournal.phaseRank("copied") and phase < fsjournal.phaseRank("source_deleted");
 }
@@ -2181,9 +2183,10 @@ test "what a cut left in the source is told also when the daemon died before its
     }
 }
 
-test "a cut that broke off too often names the hidden source, and one that stopped keeps its reason" {
+test "a cut that broke off too often names the hidden source, and one that stopped keeps its reason and stays" {
     const t = std.testing;
-    for ([_][]const u8{ "running", "failed" }, [_][]const u8{ ".sketerm-move-9-ab", "is its disk mounted?" }) |state, words| {
+    // The helper of the last one was still at work when this daemon began.
+    for ([_][]const u8{ "running", "failed", "failed" }, [_][]const u8{ ".sketerm-move-9-ab", "is its disk mounted?", "is its disk mounted?" }, 0..) |state, words, case| {
         const td = @import("../util/pathz.zig").TempDir.make("job-often") orelse return error.SkipZigTest;
         defer td.remove();
         var empty: [0]u8 = .{};
@@ -2192,7 +2195,7 @@ test "a cut that broke off too often names the hidden source, and one that stopp
             for (d.fs_jobs.items) |job| job.deinit(false);
             d.fs_jobs.deinit(t.allocator);
         }
-        try fsjournal.save(td.path(), .{
+        const rec = fsjournal.Record{
             .id = 9,
             .op = "cross_copy",
             .src = "/s/p",
@@ -2202,10 +2205,15 @@ test "a cut that broke off too often names the hidden source, and one that stopp
             .phase = "copied",
             .source_quarantine = "/s/.sketerm-move-9-ab",
             .message = "is its disk mounted?",
-            .recovery_attempts = 3,
+            .recovery_attempts = if (case == 0) 3 else 0,
             .pid = std.math.maxInt(c.pid_t),
-        });
-        restoreFsJobs(&d);
+        };
+        try fsjournal.save(td.path(), rec);
+        if (case < 2) restoreFsJobs(&d) else {
+            _ = restoredFsJob(&d, rec, .cross_copy, .running) orelse return error.OutOfMemory;
+            refreshDetachedFsJobs(&d);
+            restartCrashedFsJobs(&d);
+        }
         const job = d.fs_jobs.items[0];
         try t.expectEqual(FsJob.State.failed, job.state);
         try t.expect(std.mem.indexOf(u8, job.message[0..job.message_len], words) != null);

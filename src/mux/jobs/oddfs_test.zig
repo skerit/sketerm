@@ -1005,6 +1005,34 @@ test "a cut that cannot go on after the copy leaves the source its name, or says
     );
 }
 
+test "a cut that failed does not go on by itself when the daemon starts again" {
+    try expect(other_box ++ mount_box ++ broken_off ++
+        \\mkdir -p run/sketerm/fsjobs to src far; mount -t tmpfs none to
+        \\restarted() { # with the record of the job, as if a daemon had started it
+        \\  kill -9 $(basename run/sketerm/mux-daemons/*.json .json); rm run/sketerm/mux-daemons/*; cp jobs/1.json run/sketerm/fsjobs/
+        \\  ($mux --proxy </dev/null >/dev/null 2>&1 &); until ls run/sketerm/mux-daemons/*.json >/dev/null 2>&1; do sleep .01; done; sleep .5
+        \\}
+        \\# The disk of the copy was away for a while.
+        \\many s/p; held SKETERM_FSJOB_QUARANTINE_DELAY_MS cross_copy s/p to/p "$new"; mv to/p to/q; rm hold; wait; sed "s,$PWD/,," said; mv to/q to/p
+        \\restarted; echo $(ls -A s) $(ls s/p | wc -l); again cross_copy s/p to/p "$new"; ls -A s; ls to/p | wc -l
+        \\# The source may not be deleted, and still has its hidden name.
+        \\printf '#!/bin/sh\nexec %s -P remove\n' "$sftp" > kept; chmod +x kept; many far/q; sshfs box:$PWD/far src -o ssh_command=$PWD/kept
+        \\rm -rf jobs; job cross_copy src/q to/q "$new" | sed 's/.*; //;s/-1-[0-9a-f]*/-1/'; umount src; sshfs box:$PWD/far src -o ssh_command=$PWD/sftp
+        \\restarted; ls -A far | sed 's/-1-.*//'; ls far/.sk* | wc -l; again cross_copy src/q to/q "$new"; ls -A far
+        \\
+    ,
+        \\error: nothing was moved: to/p does not keep the copy; is it the source under another name?
+        \\p 24
+        \\done
+        \\24
+        \\the source is called .sketerm-move-1 until this is tried again
+        \\.sketerm-move
+        \\24
+        \\done
+        \\
+    );
+}
+
 test "a cut into an overlay whose own layer got lost begins again" {
     try expect(broken_off ++
         \\over() { mount -t tmpfs none up; mkdir up/up up/work; mount -t overlay -o lowerdir=low,upperdir=up/up,workdir=up/work,userxattr none d/p/e 2>/dev/null || { echo skip; exit; }; }
