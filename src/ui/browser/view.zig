@@ -1120,19 +1120,25 @@ pub const BrowserView = struct {
         self.verifyInlineRenameTeardown(null, "view");
         self.cancelInlineRename(null);
         if (!self.widgets_dead) {
-            for (self.tabs.items) |tab| self.severTab(tab);
-            sever_mod.tree(self.root_box, &.{ self, &self.tabhost });
+            var pages: ?*c.GtkWidget = null;
+            for (self.tabs.items) |tab| {
+                self.severTab(tab, .with_view);
+                pages = c.gtk_widget_get_parent(tab.page);
+            }
+            sever_mod.treeBut(self.root_box, pages, &.{ self, &self.tabhost });
             self.root_destroyed = true;
         }
         self.fenceWidgets();
     }
 
-    /// The same for the widgets of one tab, which is freed next.
-    pub fn severTab(self: *BrowserView, tab: *BTab) void {
+    /// The same for the widgets of one tab, which is freed next; `with_view`
+    /// when the view is as well.
+    pub fn severTab(self: *BrowserView, tab: *BTab, how: enum { alone, with_view }) void {
         tab.releaseSorter();
         @import("colview.zig").clearColumnsForGood(tab);
-        if (tab.usage) |usage| sever_mod.tree(usage.page, &.{usage});
-        sever_mod.tree(tab.page, &.{tab});
+        const usage: *anyopaque = if (tab.usage) |usage| usage else tab;
+        const owners = [_]*anyopaque{ tab, usage, self, &self.tabhost };
+        sever_mod.tree(tab.page, owners[0..if (how == .alone) 2 else 4]);
         if (self.tabhost.tabOf(tab.page)) |whole| sever_mod.tree(whole, &.{tab});
     }
 

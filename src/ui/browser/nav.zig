@@ -253,7 +253,7 @@ pub fn closeTab(self: *BrowserView, tab: *BTab) void {
     // outlive the view (BTab.releaseSorter), and fencing the recycled
     // cells reads the view's list model.
     colview.invalidateBackingRefs(tab);
-    self.severTab(tab);
+    self.severTab(tab, .alone);
     @import("diskusage.zig").forget(tab);
     const page_idx = c.gtk_notebook_page_num(self.notebook, tab.page);
     if (page_idx >= 0) c.gtk_notebook_remove_page(self.notebook, page_idx);

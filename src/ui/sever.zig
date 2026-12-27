@@ -13,6 +13,12 @@ const c = @import("../c.zig").c;
 /// Disconnect every handler whose data is one of `owners` from `root` and all
 /// that is below it. A context of its own, with a destroy notify, stays.
 pub fn tree(root: *c.GtkWidget, owners: []const *anyopaque) void {
+    treeBut(root, null, owners);
+}
+
+/// `tree`, except for what is below `done`: a folder with 50,000 files shown
+/// as icons is not worth a second walk.
+pub fn treeBut(root: *c.GtkWidget, done: ?*c.GtkWidget, owners: []const *anyopaque) void {
     object(root, owners);
     const controllers = c.gtk_widget_observe_controllers(root);
     defer c.g_object_unref(@ptrCast(controllers));
@@ -27,8 +33,9 @@ pub fn tree(root: *c.GtkWidget, owners: []const *anyopaque) void {
         object(c.gtk_column_view_get_row_factory(view), owners);
         items(c.gtk_column_view_get_columns(view), owners);
     }
+    if (root == done) return;
     var child = c.gtk_widget_get_first_child(root);
-    while (child) |widget| : (child = c.gtk_widget_get_next_sibling(widget)) tree(widget, owners);
+    while (child) |widget| : (child = c.gtk_widget_get_next_sibling(widget)) treeBut(widget, done, owners);
 }
 
 fn items(list: ?*c.GListModel, owners: []const *anyopaque) void {
