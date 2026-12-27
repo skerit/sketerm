@@ -326,9 +326,12 @@ pub fn editorInPane(allocator: std.mem.Allocator, here: bool, spec: ?[]const u8)
 
 pub fn browserInPane(allocator: std.mem.Allocator, here: bool, spec: ?[]const u8) u8 {
     const flag: [*:0]const u8 = if (here) "--here" else "--tab";
+    // A command holds the bytes of the name, like an argument.
+    const bytes: ?[]u8 = if (spec) |s| @import("../util/rawname.zig").toBytes(allocator, s) catch return 1 else null;
+    defer if (bytes) |b| allocator.free(b);
     var req: protocol.Request = .{
         .cmd = if (here) "browser-here" else "new-browser-tab",
-        .data = spec,
+        .data = bytes,
     };
     // Same addressing as `sketerm cli --pane self`: stable session name
     // first, pane id as the fallback for an older GUI.

@@ -1057,6 +1057,8 @@ pub const RowsReport = struct {
     folder: usize = 0,
     folder_row: bool = false,
     window_row: bool = false,
+    /// The headline that stands in the place of the rows when there are none.
+    instead: []const u8 = "",
     controls: Controls,
     selected: []const []u8,
     rows: []RowGeometry,
@@ -1092,6 +1094,7 @@ pub fn rowsReport(tab: *BTab, out: []RowGeometry) RowsReport {
     rep.folder = std.mem.indexOfScalar(*BTab, tab.view.tabs.items, tab) orelse 0;
     rep.folder_row = c.gtk_notebook_get_show_tabs(tab.view.notebook) != 0;
     if (tab.view.ownerWindow()) |win| rep.window_row = c.gtk_widget_get_visible(win.tab_bar) != 0;
+    if (c.gtk_widget_get_visible(tab.empty_box) != 0) rep.instead = std.mem.span(c.gtk_label_get_text(tab.empty_title));
     if (focusedItem(tab)) |f| {
         rep.focus = f.pos;
         rep.focus_path = f.data.path;

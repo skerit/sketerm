@@ -982,7 +982,13 @@ pub const BrowserView = struct {
 
     /// Show the tab that is on the folder `spec` names, or open one there.
     pub fn showFolder(self: *BrowserView, spec: []const u8) !void {
-        if (self.tabOn(spec)) |index| return tabsmod.showTabAt(self, index);
+        if (self.tabOn(spec)) |index| {
+            tabsmod.showTabAt(self, index);
+            // What kept it from opening then may be over.
+            const tab = self.tabs.items[index];
+            if (tab.root.load_error != null) self.refreshTab(tab);
+            return;
+        }
         const place = files_entry.placeOf(spec) orelse return error.NoPath;
         if (self.newTab(place.host, place.path) == null) return error.OutOfMemory;
     }

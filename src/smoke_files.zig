@@ -17,6 +17,9 @@
 //! what a command opened. A panel that ends behind the folder leaves the
 //! folder alone.
 //!
+//! `sketerm files` reads a path without a slash in front as one of the folder
+//! it was typed in.
+//!
 //! State is read back with the `browser-rows` verification command.
 //! Screenshots land in zig-out/smoke-files-*.png.
 
@@ -279,6 +282,86 @@ fn firstWindowCloses() !void {
     if (status != 0) return rig.fail("the process did not end cleanly (status {x})", .{@as(c_uint, @bitCast(status))});
 }
 
+/// Wait until `pane` shows the folder `at` in its tab `index` of `of`.
+fn shows(pane: u32, what: []const u8, at: []const u8, index: usize, of: usize) !void {
+    const Shown = struct { path: []const u8 = "", folders: usize = 0, folder: usize = 0 };
+    var last: Shown = .{};
+    var wait = rig.within(10_000);
+    while (wait.more()) {
+        last = listing(Shown, pane) orelse continue;
+        if (std.mem.eql(u8, last.path, at) and last.folder == index and last.folders == of)
+            return rig.say("{s}: {s}, folder {d} of {d}", .{ what, at, index + 1, of });
+    }
+    return rig.fail("{s}: {s} is shown, folder {d} of {d}; wanted {s}, {d} of {d}", .{ what, last.path, last.folder + 1, last.folders, at, index + 1, of });
+}
+
+/// Wait until `words` stand in the place of the rows.
+fn saysInstead(what: []const u8, words: []const u8) !void {
+    var last: []const u8 = "";
+    var wait = rig.within(10_000);
+    while (wait.more()) {
+        last = (listing(struct { instead: []const u8 = "" }, folder) orelse continue).instead;
+        if (std.mem.eql(u8, last, words)) return rig.say("{s}: \"{s}\"", .{ what, words });
+    }
+    return rig.fail("{s}: \"{s}\" stands there, not \"{s}\"", .{ what, last, words });
+}
+
+/// Call `sketerm files` with `args` in the folder `at`, as from a shell in the folder's pane.
+fn call(at: [:0]const u8, args: []const [*:0]const u8) !void {
+    const argv = try std.mem.concat(rig.arena, [*:0]const u8, &.{ &.{ "/bin/sh", "-c", "cd \"$0\" && exec \"$@\"", at, bindir.path(.sketerm), "files" }, args });
+    const child = try rig.spawn(argv, &.{
+        .{ "SKETERM_APP_ID", rig.app_id },
+        .{ "SKETERM_SOCKET", rig.gui_sock },
+        .{ "SKETERM_PANE_ID", try std.fmt.allocPrintSentinel(rig.arena, "{d}", .{folder}, 0) },
+    });
+    var status: c_int = 0;
+    var wait = rig.within(20_000);
+    while (wait.more()) if (rig.isOver(child, &status))
+        return if (status == 0) {} else rig.fail("sketerm files {s} ended with status {x}", .{ args[0], @as(c_uint, @bitCast(status)) });
+    return rig.fail("sketerm files {s} did not hand on its command", .{args[0]});
+}
+
+/// Close folder tabs until one is left.
+fn oneFolder() !void {
+    while ((listing(Folders, folder) orelse return rig.fail("no folder to close", .{})).folders > 1) {
+        const before = listing(Folders, folder).?.folders;
+        try press("ctrl+w");
+        var wait = rig.within(10_000);
+        while (wait.more()) if ((listing(Folders, folder) orelse continue).folders < before) break;
+    }
+}
+
+/// A path without a slash in front is one of the folder the command was typed in, also when another program opens it.
+fn relativePaths() !void {
+    const top = rig.path("given", .{});
+    for ([_][]const u8{ "one", "two", "three", "Notes:", "box:/deep" }) |name| _ = try rig.folder(try std.fmt.allocPrint(rig.arena, "given/{s}", .{name}));
+    // How the program was started.
+    try shows(folder, "\".\" at the start", rig.path("files", .{}), 0, 1);
+
+    try call(rig.path("given/one", .{}), &.{".."});
+    try shows(folder, "\"..\"", top, 1, 2);
+    try call(top, &.{"one/"});
+    try shows(folder, "a name", rig.path("given/one", .{}), 2, 3);
+    try call(top, &.{"."});
+    try shows(folder, "\".\", which has a tab", top, 1, 3);
+    // Names that read like another computer's.
+    try call(rig.path("given/Notes:", .{}), &.{"."});
+    try shows(folder, "\".\" in a folder that ends in a colon", rig.path("given/Notes:", .{}), 3, 4);
+    try call(top, &.{"./box:/deep"});
+    try shows(folder, "a folder with a colon on the way", rig.path("given/box:/deep", .{}), 4, 5);
+
+    try call(top, &.{"nosuch"});
+    try shows(folder, "a name that is not there", rig.path("given/nosuch", .{}), 5, 6);
+    try saysInstead("a name that is not there", "This folder could not be opened");
+    rig.settle();
+    rig.shot("missing", .{});
+    _ = try rig.folder("given/nosuch");
+    try call(top, &.{"nosuch"});
+    try saysInstead("the same once it is there", "Empty folder");
+    try shows(folder, "the same once it is there", rig.path("given/nosuch", .{}), 5, 6);
+    try oneFolder();
+}
+
 /// Every ssh leads to a computer that greets at length, refuses the login and counts.
 fn refusingComputer() !void {
     const ssh = try rig.file("refusing-ssh", try std.fmt.allocPrint(rig.arena,
@@ -342,8 +425,14 @@ fn run() !void {
     for ([_][]const u8{ "files/alpha.txt", "files/beta.txt", "files/gamma.txt" }) |name| _ = try rig.file(name, "");
     try refusingComputer();
     try rig.open("1600x1000");
-    try rig.start(.{ .args = &.{ "files", rig.path("files", .{}) }, .socket = "files-" });
+    var back: [4096:0]u8 = undefined;
+    if (c.getcwd(&back, back.len) == null or c.chdir(rig.path("files", .{})) != 0) return rig.fail("cannot go to the folder", .{});
+    try rig.start(.{ .args = &.{ "files", "." }, .socket = "files-" });
+    _ = c.chdir(&back);
     folder = (try rig.tabsReach(1))[0].panes[0].id;
+
+    rig.stage = "relative paths";
+    try relativePaths();
 
     rig.stage = "folder tabs";
     try folderTabs();

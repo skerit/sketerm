@@ -27,10 +27,21 @@ pub const ParsedSpec = struct {
     inherits_host: bool = false,
 };
 
-/// Return the host from a host-only root spec such as "box:".
+/// Return the host from a host-only root spec such as "box:". One with a
+/// slash is a folder whose name ends so (`local:/srv/Notes:`), except that a
+/// socket's host is a path.
 pub fn hostOnlySpec(spec: []const u8) ?[]const u8 {
     if (spec.len < 2 or spec[spec.len - 1] != ':') return null;
-    return spec[0 .. spec.len - 1];
+    const host = spec[0 .. spec.len - 1];
+    if (std.mem.indexOfScalar(u8, host, '/') != null and !std.mem.startsWith(u8, host, "sock:")) return null;
+    return host;
+}
+
+/// Length of the host in "host:/path", null when `spec` names none: what has
+/// a slash before the colon is a relative path (`./box:/srv`).
+pub fn hostLen(spec: []const u8) ?usize {
+    const i = std.mem.indexOf(u8, spec, ":/") orelse return null;
+    return if (std.mem.indexOfScalar(u8, spec[0..i], '/') == null) i else null;
 }
 
 /// Parse a location; a bare path inherits `current_host`.
@@ -41,7 +52,7 @@ pub fn parseSpec(spec: []const u8, current_host: []const u8) ParsedSpec {
         .host = if (std.mem.eql(u8, host, "local")) "" else host,
         .path = "/",
     } };
-    if (std.mem.indexOf(u8, spec, ":/")) |i| {
+    if (hostLen(spec)) |i| {
         const host = spec[0..i];
         return .{ .ref = .{
             .host = if (host.len == 0 or std.mem.eql(u8, host, "local")) "" else host,

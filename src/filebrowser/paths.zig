@@ -29,7 +29,7 @@ pub fn parseSpec(spec: []const u8) Loc {
             return .{ .host = null, .current_host = false, .path = "/" };
         return .{ .host = host, .current_host = false, .path = "/" };
     }
-    if (std.mem.indexOf(u8, spec, ":/")) |i| {
+    if (model.hostLen(spec)) |i| {
         const host = spec[0..i];
         const path = spec[i + 1 ..];
         if (host.len == 0 or std.mem.eql(u8, host, "local"))
@@ -437,6 +437,19 @@ test "parseSpec forms" {
     l = parseSpec("local:");
     try t.expect(l.host == null and !l.current_host);
     try t.expectEqualStrings("/", l.path);
+    // A folder may have a colon at the end of its name, or on the way to it.
+    l = parseSpec("local:/srv/Notes:");
+    try t.expect(l.host == null and !l.current_host);
+    try t.expectEqualStrings("/srv/Notes:", l.path);
+    l = parseSpec("nas:/srv/Notes:");
+    try t.expectEqualStrings("nas", l.host.?);
+    try t.expectEqualStrings("/srv/Notes:", l.path);
+    l = parseSpec("./box:/srv");
+    try t.expect(l.current_host);
+    try t.expectEqualStrings("./box:/srv", l.path);
+    // Only the host that is a socket has a path of its own.
+    l = parseSpec("sock:/run/x.sock:");
+    try t.expectEqualStrings("sock:/run/x.sock", l.host.?);
 }
 
 test "formatSpec round-trips through parseSpec" {

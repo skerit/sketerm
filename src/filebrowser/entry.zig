@@ -5,13 +5,14 @@
 //!
 //! It is also the one way in for a file name from outside: an argument, a
 //! command on the control socket and the folder a shell reports hold the bytes
-//! of the file, and `normalizeArgAlloc`, `resolveArgAlloc` and `startSpec` give
-//! the text that windows use (`util/rawname.zig`). What a window already holds
+//! of the file, and `collect`, `normalizeArgAlloc`, `resolveArgAlloc` and
+//! `startSpec` give the text that windows use (`util/rawname.zig`). What a window already holds
 //! must not come through here again: `ui/siblingapp.zig` is the way out.
 
 const std = @import("std");
 const rawname = @import("../util/rawname.zig");
 const c = @import("../c.zig").c;
+const env = @import("../util/env.zig");
 const paths = @import("paths.zig");
 const percent = @import("../util/percent.zig");
 
@@ -30,48 +31,34 @@ pub const Mode = enum {
     tab,
 };
 
+/// What `sketerm files ...` was asked for. Its locations are specs that mean
+/// the same in every program, whatever folder that one is in.
 pub const Request = struct {
+    allocator: std.mem.Allocator,
     mode: Mode = .window,
-    /// Explicit start location (path, spec or file:// URI); null =
-    /// derive it from the invoking pane.
-    spec: ?[]const u8 = null,
-    /// Host-qualified file to select after the parent directory streams in.
-    reveal: ?[]const u8 = null,
+    /// Where to start, in the order given; none = derive it from the
+    /// invoking pane.
+    specs: [][]u8 = &.{},
+    /// File to select after its parent directory streams in.
+    reveal: ?[]u8 = null,
     /// `--new-window`: a window of its own, also while one is open that
-    /// the folder would otherwise become a tab of.
+    /// the folders would otherwise become tabs of.
     new_window: bool = false,
     /// `--help` / `-h` after the subcommand: print the usage text and
     /// do nothing else, whatever the mode says.
     help: bool = false,
-};
 
-/// A request with texts of its own, kept until there is a window for it.
-pub const Owned = struct {
-    allocator: std.mem.Allocator,
-    spec: ?[]u8 = null,
-    reveal: ?[]u8 = null,
-    new_window: bool = false,
-
-    /// `req`'s locations came from outside: they become text here.
-    pub fn of(allocator: std.mem.Allocator, req: Request) Owned {
-        return .{
-            .allocator = allocator,
-            .spec = if (req.spec) |s| normalizeArgAlloc(allocator, s) catch null else null,
-            .reveal = if (req.reveal) |s| normalizeArgAlloc(allocator, s) catch null else null,
-            .new_window = req.new_window,
-        };
-    }
-
-    pub fn deinit(self: *Owned) void {
-        if (self.spec) |s| self.allocator.free(s);
+    pub fn deinit(self: *Request) void {
+        for (self.specs) |s| self.allocator.free(s);
+        self.allocator.free(self.specs);
         if (self.reveal) |s| self.allocator.free(s);
         self.* = undefined;
     }
 
     /// Whether it goes to the window that is open. Without a folder it is
     /// the launcher that was clicked, which asks for another window.
-    pub fn joins(self: *const Owned) bool {
-        return self.spec != null and !self.new_window;
+    pub fn joins(self: *const Request) bool {
+        return self.specs.len > 0 and !self.new_window;
     }
 };
 
@@ -85,28 +72,21 @@ pub fn placeOf(spec: []const u8) ?struct { host: ?[]const u8, path: []const u8 }
     return .{ .host = loc.host, .path = if (trimmed.len == 0) "/" else trimmed };
 }
 
-/// Parse a `sketerm files ...` invocation out of a full argv (argv[0]
-/// included). Returns null when this is not a files invocation. Tokens
-/// we do not recognise are left for the caller's own flag loop, so
+/// Read a `sketerm files ...` invocation out of a full argv (argv[0]
+/// included), typed in the folder `cwd`. Null when this is not a files
+/// invocation; `error.NoFolder` for a relative path without a `cwd`. Flags we
+/// do not recognise are left for the caller's own loop, so
 /// `sketerm files --no-save` still reaches --no-save.
-pub fn parse(args: []const []const u8) ?Request {
-    var req: Request = .{};
-    var found = false;
-    for (args, 0..) |a, i| {
-        if (!found) {
-            // argv[0] is the program name; a later bare `files` opens
-            // the subcommand, so a directory named "files" can still be
-            // passed as the spec after it. A binary NAMED sketerm-files
-            // is the subcommand itself: the distinct executable exists
-            // so taskbars that match windows by process cannot merge
-            // the file manager with the terminal.
-            if (i == 0 and invokedAsFiles(a)) {
-                found = true;
-            } else if (i > 0 and std.mem.eql(u8, a, "files")) {
-                found = true;
-            }
-            continue;
-        }
+pub fn collect(allocator: std.mem.Allocator, args: []const []const u8, cwd: ?[]const u8) !?Request {
+    const start = invocationStart(args) orelse return null;
+    var req: Request = .{ .allocator = allocator };
+    errdefer req.deinit();
+    var specs: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (specs.items) |s| allocator.free(s);
+        specs.deinit(allocator);
+    }
+    for (args[start..], start..) |a, i| {
         if (std.mem.eql(u8, a, "--here")) {
             req.mode = .here;
         } else if (std.mem.eql(u8, a, "--tab")) {
@@ -117,15 +97,65 @@ pub fn parse(args: []const []const u8) ?Request {
             req.new_window = true;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             req.help = true;
-        } else if (std.mem.startsWith(u8, a, "--select=")) {
-            const value = a["--select=".len..];
-            if (value.len > 0) req.reveal = value;
-        } else if (req.spec == null and a.len > 0 and a[0] != '-') {
-            req.spec = a;
+        } else if (locationIn(args, i)) |at| {
+            const spec = try locationAlloc(allocator, at.arg, cwd);
+            if (at.flag.len > 0) {
+                if (req.reveal) |old| allocator.free(old);
+                req.reveal = spec;
+            } else {
+                errdefer allocator.free(spec);
+                try specs.append(allocator, spec);
+            }
         }
     }
-    if (!found) return null;
+    req.specs = try specs.toOwnedSlice(allocator);
     return req;
+}
+
+/// `args` as they go to the program that is running, each location as
+/// `collect` reads it here: that one is in another folder, and may be of an
+/// older version, which knows no relative path.
+pub fn forwarded(arena: std.mem.Allocator, args: []const []const u8, cwd: ?[]const u8) ![:null]?[*:0]u8 {
+    const start = invocationStart(args) orelse args.len;
+    const out = try arena.allocSentinel(?[*:0]u8, args.len, null);
+    for (args, out, 0..) |a, *to, i| {
+        const at = if (i < start) null else locationIn(args, i);
+        const text = if (at) |it| blk: {
+            const bytes = try rawname.toBytes(arena, try locationAlloc(arena, it.arg, cwd));
+            // An older one takes `local:/x:` for a computer.
+            const plain = if (std.mem.startsWith(u8, bytes, "local:")) bytes["local:".len..] else bytes;
+            break :blk try std.mem.concat(arena, u8, &.{ it.flag, plain });
+        } else a;
+        to.* = (try arena.dupeSentinel(u8, text, 0)).ptr;
+    }
+    return out;
+}
+
+/// Index of the first argument after the word that makes this a files
+/// invocation. argv[0] is the program name; a later bare `files` opens the
+/// subcommand, so a directory named "files" can still be passed after it. A
+/// binary NAMED sketerm-files is the subcommand itself: the distinct
+/// executable exists so taskbars that match windows by process cannot merge
+/// the file manager with the terminal.
+fn invocationStart(args: []const []const u8) ?usize {
+    for (args, 0..) |a, i| {
+        if (if (i == 0) invokedAsFiles(a) else std.mem.eql(u8, a, "files")) return i + 1;
+    }
+    return null;
+}
+
+const SELECT = "--select=";
+
+/// The location that argument `i` of a files invocation holds, and the flag
+/// in front of it.
+fn locationIn(args: []const []const u8, i: usize) ?struct { flag: []const u8, arg: []const u8 } {
+    const a = args[i];
+    if (std.mem.startsWith(u8, a, SELECT))
+        return if (a.len > SELECT.len) .{ .flag = SELECT, .arg = a[SELECT.len..] } else null;
+    if (a.len == 0 or a[0] == '-') return null;
+    // The value of a flag for the caller's own loop.
+    for ([_][]const u8{ "--config", "--layout" }) |flag| if (std.mem.eql(u8, args[i - 1], flag)) return null;
+    return .{ .flag = "", .arg = a };
 }
 
 /// True when argv[0] names the dedicated file-manager binary.
@@ -197,6 +227,37 @@ pub fn resolveArgAlloc(allocator: std.mem.Allocator, arg: []const u8, cwd: ?[]co
     return paths.formatSpecAlloc(allocator, null, joined);
 }
 
+/// The spec of a location for somebody in the folder `cwd`. A full path and
+/// all that `paths.parseSpec` reads as a computer stay what they are, `~` is
+/// home, and anything else is a path from `cwd`: `./box:/x` for a folder whose
+/// name reads like a computer's. Nobody looks here whether it exists.
+fn locationAlloc(allocator: std.mem.Allocator, arg: []const u8, cwd: ?[]const u8) ![]u8 {
+    const text = try normalizeArgAlloc(allocator, arg);
+    defer allocator.free(text);
+    const loc = paths.parseSpec(text);
+    if (!loc.current_host or loc.path[0] == '/') return paths.formatSpecAlloc(allocator, loc.host, loc.path);
+    const home = loc.path[0] == '~' and (loc.path.len == 1 or loc.path[1] == '/');
+    const from = try rawname.toText(allocator, if (home) env.nonEmpty("HOME") orelse "/" else cwd orelse return error.NoFolder);
+    defer allocator.free(from);
+    // The dots in front are worked out, so that a folder which is open is
+    // recognised: the current folder is given without links, and the one
+    // above it is its parent. A later `..` may come after a link, which only
+    // the daemon can follow.
+    var base = std.mem.trimEnd(u8, from, "/");
+    var rest = loc.path[@intFromBool(home)..];
+    while (true) {
+        rest = std.mem.trimStart(u8, rest, "/");
+        const word = rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len];
+        if (std.mem.eql(u8, word, "..")) {
+            base = std.mem.trimEnd(u8, std.fs.path.dirname(base) orelse "", "/");
+        } else if (!std.mem.eql(u8, word, ".")) break;
+        rest = rest[word.len..];
+    }
+    const path = try std.mem.concat(allocator, u8, &.{ base, if (rest.len > 0) "/" else "", rest });
+    defer allocator.free(path);
+    return paths.formatSpecAlloc(allocator, null, path);
+}
+
 /// A file manager registered for `inode/directory` can still be handed
 /// a FILE (drag onto the launcher, "Open With"). Browsing then starts
 /// in the file's PARENT directory -- the start location cannot express
@@ -218,10 +279,25 @@ pub fn parentIfFile(buf: []u8, spec: []const u8) []const u8 {
     return paths.formatSpec(buf, null, parent);
 }
 
+/// `collect` as in /home/u; null when it is no files invocation.
+fn testRequest(args: []const []const u8) !?Request {
+    return collect(std.testing.allocator, args, "/home/u");
+}
+
+/// What `args` asks for has to be these locations, in this mode.
+fn expectRequest(mode: Mode, specs: []const []const u8, args: []const []const u8) !void {
+    const t = std.testing;
+    var req = (try testRequest(args)).?;
+    defer req.deinit();
+    try t.expectEqual(mode, req.mode);
+    try t.expectEqual(specs.len, req.specs.len);
+    for (specs, req.specs) |want, got| try t.expectEqualStrings(want, got);
+}
+
 test "files entry: no files token" {
-    try std.testing.expect(parse(&.{ "sketerm", "--restore" }) == null);
+    try std.testing.expect(try testRequest(&.{ "sketerm", "--restore" }) == null);
     // argv[0] is never the subcommand.
-    try std.testing.expect(parse(&.{"files"}) == null);
+    try std.testing.expect(try testRequest(&.{"files"}) == null);
 }
 
 test "normalizeArgAlloc does not truncate long file URIs" {
@@ -258,31 +334,104 @@ test "resolveArgAlloc joins relative local paths onto cwd and keeps absolute, re
 }
 
 test "files entry: bare invocation defaults to the dedicated window" {
-    const req = parse(&.{ "sketerm", "files" }).?;
-    try std.testing.expectEqual(Mode.window, req.mode);
-    try std.testing.expect(req.spec == null);
-    try std.testing.expect(!req.help);
+    try expectRequest(.window, &.{}, &.{ "sketerm", "files" });
 }
 
-test "files entry: mode flags and spec" {
-    const here = parse(&.{ "sketerm", "files", "--here" }).?;
-    try std.testing.expectEqual(Mode.here, here.mode);
-
-    const tab = parse(&.{ "sketerm", "files", "--tab", "/srv" }).?;
-    try std.testing.expectEqual(Mode.tab, tab.mode);
-    try std.testing.expectEqualStrings("/srv", tab.spec.?);
-
-    // Spec before the flag parses the same way.
-    const both = parse(&.{ "sketerm", "files", "udp:box:/var", "--here" }).?;
-    try std.testing.expectEqual(Mode.here, both.mode);
-    try std.testing.expectEqualStrings("udp:box:/var", both.spec.?);
-
+test "files entry: mode flags and locations" {
+    try expectRequest(.here, &.{}, &.{ "sketerm", "files", "--here" });
+    try expectRequest(.tab, &.{"local:/srv"}, &.{ "sketerm", "files", "--tab", "/srv" });
+    // A location before the flag reads the same way.
+    try expectRequest(.here, &.{"udp:box:/var"}, &.{ "sketerm", "files", "udp:box:/var", "--here" });
     // --window is the explicit spelling of the default.
-    try std.testing.expectEqual(Mode.window, parse(&.{ "sketerm", "files", "--window" }).?.mode);
+    try expectRequest(.window, &.{}, &.{ "sketerm", "files", "--window" });
+}
+
+test "files entry: every location is taken, in the order given" {
+    try expectRequest(.window, &.{ "local:/srv", "box:/var", "local:/a b", "local:/home/u/c" }, &.{ "sketerm-files", "/srv", "box:/var", "file:///a%20b", "c" });
+    // What belongs to another flag is no location.
+    try expectRequest(.window, &.{ "local:/srv", "local:/var" }, &.{ "sketerm", "files", "/srv", "--config", "/etc/x.conf", "--no-save", "/var", "--layout", "y.json" });
+}
+
+test "files entry: a relative path is one of the folder it was typed in" {
+    const t = std.testing;
+    const saved = env.nonEmpty("HOME");
+    const kept: ?[:0]u8 = if (saved) |home| try t.allocator.dupeSentinel(u8, home, 0) else null;
+    defer {
+        if (kept) |home| {
+            _ = c.setenv("HOME", home.ptr, 1);
+            t.allocator.free(home);
+        } else _ = env.unset("HOME");
+    }
+    _ = c.setenv("HOME", "/home/me", 1);
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ ".", "/srv/a", "local:/srv/a" },
+        .{ "./", "/srv/a", "local:/srv/a" },
+        .{ "..", "/srv/a", "local:/srv" },
+        .{ "../..", "/srv/a", "local:/" },
+        .{ "../../../b", "/srv/a", "local:/b" },
+        .{ ".././/b/c/", "/srv/a", "local:/srv/b/c/" },
+        .{ "sub/dir", "/srv/a", "local:/srv/a/sub/dir" },
+        .{ ".hidden", "/", "local:/.hidden" },
+        .{ ".", "/", "local:/" },
+        // `sub` can be a link, and then this is not the current folder.
+        .{ "sub/..", "/srv/a", "local:/srv/a/sub/.." },
+        // Bytes that are no text, in the folder and in the name.
+        .{ "\xe9", "/caf\xe9", "local:/caf\u{FFFD}\u{E0169}/\u{FFFD}\u{E0169}" },
+
+        // Home, and a folder that is called so.
+        .{ "~", "/srv/a", "local:/home/me" },
+        .{ "~/docs", "/srv/a", "local:/home/me/docs" },
+        .{ "./~", "/srv/a", "local:/srv/a/~" },
+        .{ "~docs", "/srv/a", "local:/srv/a/~docs" },
+
+        // Another computer, and folders whose names read like one.
+        .{ "box:", "/srv/a", "box:/" },
+        .{ "box:/", "/srv/a", "box:/" },
+        .{ "me@box:/var", "/srv/a", "me@box:/var" },
+        .{ "tor:box:/var", "/srv/a", "tor:box:/var" },
+        .{ "file://box/var", "/srv/a", "box:/var" },
+        .{ "./box:", "/srv/a", "local:/srv/a/box:" },
+        .{ "./box:/", "/srv/a", "local:/srv/a/box:/" },
+        .{ "a/box:/b", "/srv/a", "local:/srv/a/a/box:/b" },
+        .{ "10:30", "/srv/a", "local:/srv/a/10:30" },
+        .{ ".", "/srv/Notes:", "local:/srv/Notes:" },
+    }) |case| {
+        const got = try locationAlloc(t.allocator, case[0], case[1]);
+        defer t.allocator.free(got);
+        try t.expectEqualStrings(case[2], got);
+        // And nobody reads it as something else after that.
+        const colon = std.mem.indexOf(u8, got, ":/").?;
+        const place = placeOf(got).?;
+        try t.expectEqualStrings(got[0..colon], place.host orelse "local");
+        const path = std.mem.trimEnd(u8, got[colon + 1 ..], "/");
+        try t.expectEqualStrings(if (path.len == 0) "/" else path, place.path);
+    }
+    // The current folder was deleted: only a relative path needs it.
+    try t.expectError(error.NoFolder, collect(t.allocator, &.{ "sketerm-files", "/srv", "a" }, null));
+    var req = (try collect(t.allocator, &.{ "sketerm-files", "/srv", "~" }, null)).?;
+    req.deinit();
+}
+
+test "files entry: the running program gets every location as this one reads it" {
+    const t = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const typed = [_][]const u8{ "sketerm", "files", ".", "../caf\xe9", "box:/var", "file:///a%20b", "--select=x", "--config", "x.conf", "--new-window" };
+    const sent = [_][]const u8{ "sketerm", "files", "/srv/Notes:", "/srv/caf\xe9", "box:/var", "/a b", "--select=/srv/Notes:/x", "--config", "x.conf", "--new-window" };
+    const argv = try forwarded(arena, &typed, "/srv/Notes:");
+    try t.expectEqual(sent.len, argv.len);
+    for (sent, argv) |want, got| try t.expectEqualStrings(want, std.mem.span(got.?));
+    // The other end is somewhere else, and reads the same.
+    var here = (try collect(t.allocator, &typed, "/srv/Notes:")).?;
+    defer here.deinit();
+    var there = (try collect(t.allocator, &sent, "/")).?;
+    defer there.deinit();
+    for (here.specs, there.specs) |want, got| try t.expectEqualStrings(want, got);
+    try t.expectEqualStrings(here.reveal.?, there.reveal.?);
 }
 
 test "files entry: a folder joins the open window unless a window of its own is asked for" {
-    const a = std.testing.allocator;
     const cases = [_]struct { args: []const []const u8, joins: bool }{
         .{ .args = &.{"sketerm-files"}, .joins = false },
         .{ .args = &.{ "sketerm-files", "--new-window" }, .joins = false },
@@ -291,14 +440,10 @@ test "files entry: a folder joins the open window unless a window of its own is 
         .{ .args = &.{ "sketerm", "files", "file:///srv/a%20b", "--select=file:///srv/a%20b/c" }, .joins = true },
     };
     for (cases) |case| {
-        var owned: Owned = .of(a, parse(case.args).?);
-        defer owned.deinit();
-        try std.testing.expectEqual(case.joins, owned.joins());
+        var req = (try testRequest(case.args)).?;
+        defer req.deinit();
+        try std.testing.expectEqual(case.joins, req.joins());
     }
-    var owned: Owned = .of(a, parse(cases[4].args).?);
-    defer owned.deinit();
-    try std.testing.expectEqualStrings("local:/srv/a b", owned.spec.?);
-    try std.testing.expectEqualStrings("local:/srv/a b/c", owned.reveal.?);
 }
 
 test "files entry: a location without a computer is on this one" {
@@ -311,43 +456,36 @@ test "files entry: a location without a computer is on this one" {
 }
 
 test "files entry: reveal target is independent of start directory" {
-    const req = parse(&.{ "sketerm-files", "user@box:/photos", "--select=user@box:/photos/cat.jpg" }).?;
-    try std.testing.expectEqualStrings("user@box:/photos", req.spec.?);
+    var req = (try testRequest(&.{ "sketerm-files", "user@box:/photos", "--select=user@box:/photos/cat.jpg" })).?;
+    defer req.deinit();
+    try std.testing.expectEqualStrings("user@box:/photos", req.specs[0]);
     try std.testing.expectEqualStrings("user@box:/photos/cat.jpg", req.reveal.?);
 }
 
-test "files entry: a directory named files is a spec, not a second subcommand" {
-    const req = parse(&.{ "sketerm", "files", "files" }).?;
-    try std.testing.expectEqualStrings("files", req.spec.?);
+test "files entry: a directory named files is a location, not a second subcommand" {
+    try expectRequest(.window, &.{"local:/home/u/files"}, &.{ "sketerm", "files", "files" });
 }
 
 test "files entry: the sketerm-files binary name IS the subcommand" {
-    const bare = parse(&.{"/usr/bin/sketerm-files"}).?;
-    try std.testing.expectEqual(Mode.window, bare.mode);
-    try std.testing.expect(bare.spec == null);
-
-    const spec = parse(&.{ "sketerm-files", "/srv" }).?;
-    try std.testing.expectEqualStrings("/srv", spec.spec.?);
-
-    // A dir named "files" after the binary name is a spec, never a
+    try expectRequest(.window, &.{}, &.{"/usr/bin/sketerm-files"});
+    try expectRequest(.window, &.{"local:/srv"}, &.{ "sketerm-files", "/srv" });
+    // A dir named "files" after the binary name is a location, never a
     // second subcommand token.
-    const dir = parse(&.{ "sketerm-files", "files" }).?;
-    try std.testing.expectEqualStrings("files", dir.spec.?);
+    try expectRequest(.window, &.{"local:/home/u/files"}, &.{ "sketerm-files", "files" });
 
     // Only the exact basename counts.
-    try std.testing.expect(parse(&.{"/usr/bin/sketerm-files-extra"}) == null);
-    try std.testing.expect(parse(&.{"sketerm"}) == null);
+    try std.testing.expect(try testRequest(&.{"/usr/bin/sketerm-files-extra"}) == null);
+    try std.testing.expect(try testRequest(&.{"sketerm"}) == null);
 }
 
 test "files entry: help wins over the mode" {
-    const req = parse(&.{ "sketerm", "files", "--here", "--help" }).?;
+    var req = (try testRequest(&.{ "sketerm", "files", "--here", "--help" })).?;
+    defer req.deinit();
     try std.testing.expect(req.help);
 }
 
 test "files entry: unknown flags are left for the caller" {
-    const req = parse(&.{ "sketerm", "files", "--no-save" }).?;
-    try std.testing.expect(req.spec == null);
-    try std.testing.expectEqual(Mode.window, req.mode);
+    try expectRequest(.window, &.{}, &.{ "sketerm", "files", "--no-save" });
 }
 
 test "files entry: startSpec host-qualifies a pane cwd" {

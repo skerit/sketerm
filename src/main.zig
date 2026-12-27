@@ -47,7 +47,7 @@ const App = struct {
     /// FACES: a browser pane inside a terminal window is unrelated.
     mode: Mode = .terminal,
     /// Where the file manager's next window or tab starts.
-    files_request: ?files_entry.Owned = null,
+    files_request: ?files_entry.Request = null,
     /// Ordered resource batch for the next standalone Viewer window.
     viewer_batch: ?viewer.Batch = null,
     /// Cast files (`sketerm play`) to open on the next activate, each
@@ -86,10 +86,13 @@ const FILES_HELP =
     \\                         used last (or the tab that shows it
     \\                         already comes forward); without one, and
     \\                         with --new-window, a window opens.
-    \\                         spec = /path, host:/path, udp:host:/path,
-    \\                         local:/path or a file:// URI (a file
-    \\                         opens its parent directory;
-    \\                         --select=<file> also selects it).
+    \\                         spec = a path, host:/path,
+    \\                         udp:host:/path, local:/path or a file://
+    \\                         URI (a file opens its parent directory;
+    \\                         --select=<file> also selects it). A path
+    \\                         without a slash in front starts at the
+    \\                         current folder: `.`, `..`, `src/ui`, and
+    \\                         `./box:` for a folder of that name.
     \\  sketerm files --here [spec]
     \\                         Turn the pane you typed this in INTO a
     \\                         browser (its shell stays underneath, one
@@ -148,7 +151,8 @@ const WEB_HELP =
 /// `sketerm files --help`: the global help's files block plus the flags
 /// only this subcommand takes.
 const FILES_USAGE =
-    \\Usage: sketerm files [--window | --here | --tab] [--select=<file>] [spec]
+    \\Usage: sketerm files [--window | --here | --tab] [--new-window]
+    \\                     [--select=<file>] [spec]
     \\
     \\
 ++ FILES_HELP ++
@@ -634,8 +638,18 @@ fn run(init: std.process.Init.Minimal) u8 {
         }
     }
 
+    // What goes to the program that opens the window, when it is not `argv`.
+    var sent_arena: std.heap.ArenaAllocator = .init(allocator);
+    defer sent_arena.deinit();
+    var sent: ?[:null]?[*:0]u8 = null;
+
     // `sketerm files ...`: three different programs behind one word.
-    if (filesRequest(allocator, argv)) |req| {
+    if (filesRequest(allocator, argv) catch |err| {
+        _ = c.fputs(filesRefusal(err), platform.stderr());
+        return 1;
+    }) |parsed| {
+        var req = parsed;
+        defer req.deinit();
         if (req.help) {
             _ = c.fputs(FILES_USAGE, platform.stdout());
             return 0;
@@ -654,7 +668,7 @@ fn run(init: std.process.Init.Minimal) u8 {
                 return @import("ipc/client.zig").browserInPane(
                     allocator,
                     req.mode == .here,
-                    req.spec,
+                    if (req.specs.len > 0) req.specs[0] else null,
                 );
             },
             // The dedicated file manager: its own identity, from here on
@@ -662,7 +676,10 @@ fn run(init: std.process.Init.Minimal) u8 {
             .window => {
                 g_app.mode = .files;
                 Window.setFilesIdentity();
-                g_app.files_request = .of(allocator, req);
+                sent = filesForwarded(sent_arena.allocator(), argv) catch |err| {
+                    _ = c.fputs(filesRefusal(err), platform.stderr());
+                    return 1;
+                };
             },
         }
     }
@@ -750,7 +767,7 @@ fn run(init: std.process.Init.Minimal) u8 {
     // (is_remote=false) and any subsequent invocation
     // (is_remote=true) — that's what makes `sketerm --toggle`
     // reach a running window.
-    const c_argv: [*c][*c]u8 = @ptrCast(@alignCast(@constCast(argv.ptr)));
+    const c_argv: [*c][*c]u8 = if (sent) |own| @ptrCast(own.ptr) else @ptrCast(@alignCast(@constCast(argv.ptr)));
     const argc: c_int = @intCast(argv.len);
 
     // SKETERM_APP_ID overrides the GApplication ID so a second instance
@@ -870,18 +887,39 @@ fn onStartup(app: ?*c.GApplication, _: ?*anyopaque) callconv(.c) void {
     _ = c.g_unix_signal_add(c.SIGUSR1, onSignalReloadConfig, null);
 }
 
-/// Parse argv as a `sketerm files ...` invocation, or null when it is
-/// not one. Result slices point into argv, which outlives the process's
-/// use of them.
-fn filesRequest(allocator: std.mem.Allocator, argv: []const [*:0]const u8) ?files_entry.Request {
-    const args = allocator.alloc([]const u8, argv.len) catch return null;
+/// This process's current folder, null when it was deleted.
+fn currentFolder(buf: *[4096:0]u8) ?[]const u8 {
+    return if (c.getcwd(buf, buf.len) != null) std.mem.span(@as([*:0]const u8, buf)) else null;
+}
+
+/// Parse argv as a `sketerm files ...` invocation typed in this process's
+/// folder, or null when it is not one. The caller owns the request.
+fn filesRequest(allocator: std.mem.Allocator, argv: []const [*:0]const u8) !?files_entry.Request {
+    const args = try allocator.alloc([]const u8, argv.len);
     defer allocator.free(args);
     for (argv, 0..) |a, n| args[n] = std.mem.span(a);
-    // `files_entry.parse` accepts a bare `files` ANYWHERE in argv, so a
+    // `files_entry.collect` accepts a bare `files` ANYWHERE in argv, so a
     // `sketerm web files` would otherwise start the file manager on top
     // of the browser identity. The first word wins.
     if (web_app.invocationStart(args) != null) return null;
-    return files_entry.parse(args);
+    var cwd_buf: [4096:0]u8 = undefined;
+    return files_entry.collect(allocator, args, currentFolder(&cwd_buf));
+}
+
+/// The command line of a files invocation for the program that opens the window.
+fn filesForwarded(arena: std.mem.Allocator, argv: []const [*:0]const u8) ![:null]?[*:0]u8 {
+    const args = try arena.alloc([]const u8, argv.len);
+    for (argv, args) |a, *to| to.* = std.mem.span(a);
+    var cwd_buf: [4096:0]u8 = undefined;
+    return files_entry.forwarded(arena, args, currentFolder(&cwd_buf));
+}
+
+/// Why a files invocation opens nothing.
+fn filesRefusal(err: anyerror) [*:0]const u8 {
+    return switch (err) {
+        error.NoFolder => "sketerm files: the current folder does not exist any more, so a relative path leads nowhere\n",
+        else => "sketerm files: out of memory\n",
+    };
 }
 
 /// Parse argv as a `sketerm edit ...` invocation, or null when it is
@@ -897,11 +935,7 @@ fn editorRequest(allocator: std.mem.Allocator, argv: []const [*:0]const u8) ?edi
     // `sketerm-web` identity, `edit` is a URL to open, not a mode.
     if (web_app.invocationStart(args) != null) return null;
     var cwd_buf: [4096:0]u8 = undefined;
-    const cwd: ?[]const u8 = if (c.getcwd(&cwd_buf, cwd_buf.len) != null)
-        std.mem.span(@as([*:0]const u8, &cwd_buf))
-    else
-        null;
-    return editor_app.collect(allocator, args, cwd) catch null;
+    return editor_app.collect(allocator, args, currentFolder(&cwd_buf)) catch null;
 }
 
 /// Parse argv as a `sketerm web ...` invocation, or null when it is
@@ -920,7 +954,9 @@ fn webRequest(allocator: std.mem.Allocator, argv: []const [*:0]const u8) ?web_ap
 /// only for a flag that FOLLOWS its own word, so `sketerm --help files`
 /// stays a request for the global text.
 fn subcommandOwnsHelp(allocator: std.mem.Allocator, argv: []const [*:0]const u8) bool {
-    if (filesRequest(allocator, argv)) |req| {
+    if (filesRequest(allocator, argv) catch null) |parsed| {
+        var req = parsed;
+        defer req.deinit();
         if (req.help) return true;
     }
     if (editorRequest(allocator, argv)) |parsed| {
@@ -1024,8 +1060,14 @@ fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _:
             const raw = argv_raw[index] orelse break;
             args[index] = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
         }
+        const cwd_raw = c.g_application_command_line_get_cwd(cmdline);
+        const cwd: ?[]const u8 = if (cwd_raw != null) std.mem.span(@as([*:0]const u8, @ptrCast(cwd_raw))) else null;
         if (g_app.files_request) |*old| old.deinit();
-        g_app.files_request = if (files_entry.parse(args)) |req| .of(g_app.allocator, req) else null;
+        g_app.files_request = files_entry.collect(g_app.allocator, args, cwd) catch |err| {
+            g_app.files_request = null;
+            c.g_application_command_line_printerr_literal(cmdline, filesRefusal(err));
+            return 1;
+        };
     } else if (g_app.mode == .editor) {
         const args = g_app.allocator.alloc([]const u8, @intCast(argc)) catch return 1;
         defer g_app.allocator.free(args);
@@ -1241,7 +1283,8 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         if (g_app.mode == .files) {
             var req = takeFilesRequest();
             defer req.deinit();
-            const opened = if (req.joins()) beside.openFolder(req.spec.?, req.reveal) else if (beside.openFilesWindow(req.spec, req.reveal)) |_| {} else |err| err;
+            const spec: ?[]const u8 = if (req.specs.len > 0) req.specs[0] else null;
+            const opened = if (req.joins()) beside.openFolder(spec.?, req.reveal) else if (beside.openFilesWindow(spec, req.reveal)) |_| {} else |err| err;
             opened catch |err| std.debug.print("sketerm: the file manager could not open it: {s}\n", .{@errorName(err)});
         } else if (g_app.mode == .web) {
             var req = takeWebRequest();
@@ -1310,7 +1353,8 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         // The browser tab IS the window's content: no stray shell tab.
         var req = takeFilesRequest();
         defer req.deinit();
-        const opened = if (!loaded) window.newBrowserTabFromReveal(null, req.spec, req.reveal) else if (req.spec) |spec| window.openFolder(spec, req.reveal) else {};
+        const first: ?[]const u8 = if (req.specs.len > 0) req.specs[0] else null;
+        const opened = if (!loaded) window.newBrowserTabFromReveal(null, first, req.reveal) else if (first) |spec| window.openFolder(spec, req.reveal) else {};
         opened catch |err| {
             std.debug.print("sketerm: files tab failed: {s}\n", .{@errorName(err)});
             return;
@@ -1343,7 +1387,7 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
 /// Take the pending `sketerm files [spec]` request OUT of the app
 /// state: ownership moves to the caller (which frees it), so a later
 /// invocation with no spec cannot inherit this one's.
-fn takeFilesRequest() files_entry.Owned {
+fn takeFilesRequest() files_entry.Request {
     const req = g_app.files_request orelse return .{ .allocator = g_app.allocator };
     g_app.files_request = null;
     return req;
