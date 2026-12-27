@@ -24668,3 +24668,304 @@ is `zig fmt`-clean under 0.16.
 - First coverage numbers of `src/ui` and `src/render`: 16.5% of the lines by the unit tests, 59%
   with the window rig, 66% with the small window rigs and smoke-mcp. The largest holes are copies
   between computers, large pastes, windows of forwarded apps, and the Open With and shader dialogs.
+
+## 2026-12-26: tests in half the lines, and a coverage command
+
+- `zig build coverage` says which lines the tests run (`dist/coverage.py`): of one build, or what a
+  second one no longer reaches (`lost`). `-Dtest-filter=<text>` builds only the tests so named.
+- The unit tests run as four processes side by side, 30 s instead of 90. They send no notification
+  without a session bus, leave the shell history alone, and never clear a folder with a mount in it.
+- About 19,000 lines of tests are gone with the same lines covered: a case is a row of a table or
+  one line of a rig (`src/smoke/guirig.zig` for the small window rigs). Each part was tried with
+  faults put in on purpose, which found some that nothing had noticed; those are caught now.
+- Tests that guard a cost compare a small and a big input (`util/growth.zig`) instead of waiting for
+  a ceiling of seconds.
+- smoke-mcp refuses an unknown part name; it ran the first part and passed. A unit test had been
+  running the installed `sketerm-mux`, because Zig 0.17 passes a build path relative.
+- `smoke-web-public` starts its browser when the rig's network is at rest: Chromium drops loads with
+  `ERR_NETWORK_CHANGED`, which a container or VPN that starts can cause on a real computer too.
+
+## 2026-12-26: crashes that leave a trace, and starts that go wrong
+
+- The crash of 24 December ("Show beside pane") is GTK's: its icon cache can hand out an icon that
+  another thread is freeing. `ui/iconguard.zig` lets an icon go on the main thread only.
+- A crash of the daemon, a session or a file job is written to `crash.log` with the instruction it
+  happened at, and `sketerm doctor` names those of the last week.
+- A session that is over has one display, the strip above its text. After a crash of its worker it
+  offers New Shell Here, and Computers and Sessions keeps it under Start Again; it read "no longer
+  available" and was forgotten. After unreadable data, or with a very old daemon, it offers Open
+  Again.
+- A stopping daemon tells each session's worker, and its last words get past the ssh proxy, so an
+  ended session is told from a lost connection.
+- A link opened in the moment sketerm closes is not lost (`ui/secondstart.zig`).
+- Ctrl+C works in the terminals of a sketerm that a script started with `&`: a new terminal begins
+  with the default signals, whatever its daemon ignores.
+- The accessibility helpers of a display session end with its worker, also when that is killed.
+
+## 2026-12-26: old and new sketerm side by side
+
+- Only a NEWER build replaces a running daemon (`mux/upgrade.zig`). Two builds in use took turns in
+  replacing each other's, and the file manager lost its connection each time.
+- `sketerm mux [host] handover` puts this program's daemon in place; its sessions go on. A window
+  says once that the background program is an older one. On another computer only the file manager
+  asks an older daemon to hand over, when it connects; opening a terminal never does.
+- test-skew has 0.2.6 and the build of 23 December as old sides.
+
+## 2026-12-26: the editor keeps up
+
+- A key in a line of 1 MB lays out what changed, not the whole line. The first split waits for no
+  shader. What is typed while a file is still being read goes into it (`editor/typeahead.zig`).
+- Add Caret Below and Above go back to the wanted column after a short line, and Up and Down keep
+  one for each caret; they sent all of them to the first one's column.
+- Markdown is indented by two spaces unless the file, `.editorconfig` or the user says otherwise.
+  `editor_tab_width = 0` is the new default, so a 4 somebody wrote is told apart. Tab on selected
+  lines reaches into numbered items, and a numbered list no longer counts as indentation of three.
+- The answer to a save describes the saved file. It described what was at the path a moment later,
+  so another program's change just then was taken for ours and overwritten by the next save. A look
+  at the disk that falls in a save is taken when it ends.
+- Ctrl+Tab ends when Ctrl is let go. A tab without a last-used pane gives the keys to the first pane
+  on screen.
+
+## 2026-12-26: cleared and reset means everywhere
+
+- Clear Scrollback and Clear Screen and Scrollback are done by the daemon (`clear_text`, 49): the
+  text is gone from the session, its log, every window and every later attach. Before, a password
+  came back with the next snapshot. An older daemon, a watcher or a lost connection: the window
+  clears its own copy and says that the text can come back.
+- `CSI 3 J`, `OSC 1337;ClearScrollback` and both commands are one function, `Screen.clearText`.
+- Reset Terminal is done by the daemon too (`reset_terminal`, 48), and RIS and DECSTR are checked
+  over every field of `Screen`: a new field has to say what a reset does to it.
+
+## 2026-12-26: messages between assistants, and what a page answers
+
+- A message to a session that sleeps is kept until it wakes, or its sender hears that it was not
+  read and it is kept a week longer. It was dropped after six hours, text and all. A restart keeps
+  every copy of a message to several, and mail written as its time runs out is still read.
+- `web_eval` says what it left out (`cuts`), and `out_file` and `strict` have no limit but 14 MiB of
+  JSON or 100 levels. Half an emoji in a page arrives as U+FFFD and no longer loses the answer;
+  `web_query` answers for the page as it is now. Facts: `web_eval.whole`, `web_lone_surrogates`,
+  `web_read.query_current`.
+- `web_act` filling a field right after a click could lose the text to the clicked link and say ok
+  with an empty value. The next action waits for the press to land, and the result says where the
+  focus is.
+- A page that hangs from one click is always reported: the question could overtake the click.
+
+## 2026-12-26: an untrusted page gets all its files
+
+- A page of 16 frames lost images although its budget was not spent: 256 waiting loads for the whole
+  helper were too few. Each view has its own queue now, at least as large as its `max_requests`, and
+  a free job goes to the view with the fewest running loads. The 15 s of a load start when it
+  leaves the queue. Facts: `max_queued_jobs` per view, `max_queued_bytes`, `queue_timeout_ms`.
+- Under Zig 0.17 `smoke-web-untrusted` kept a picked test for later runs; it no longer does.
+
+## 2026-12-26: files are copied and replaced without losing one
+
+- Reviews tried to lose files, and could. A failed transfer is continued only by the same command: a
+  copy never inherits the deletion or the overwriting of the move before it.
+- Replace never deletes the old folder. It goes to the trash, or stays as "X (old)" and the result
+  says so. It gives up when somebody writes into the old folder meanwhile.
+- Delete, Replace and moves refuse a folder that holds a mounted disk, by name; btrfs subvolumes are
+  ordinary folders.
+- An edit sent back to another computer replaces only the version it was made from (`copy_only_if`),
+  with older daemons too, and Retry only the version that was reported.
+- A merge joins tags; access lists go along on one computer; local copies keep holes; what could
+  not be kept is named. Undo removes only what was made.
+- A copy, a save, a joined file and a dropped file are private until they are whole, and never give
+  more access than their source did.
+- `jobs/oddfs_test.zig` runs file jobs on odd disks in private namespaces, `latefs.py` among them, a
+  filesystem that refuses writes late.
+
+## 2026-12-26: a copy is fast, and on the disk when it says so
+
+- Copying 1,000 small files takes 0.3 s instead of 21: the disk is synced once, before anything is
+  called done or deleted, not twice per file (`jobs/settle.zig`). A cut merged on one disk moves
+  names and copies nothing (`jobs/movetree.zig`); a big file on btrfs shares its content. A merge of
+  200 files through the daemon takes 0.2 s instead of 4, since the job's record is no longer saved
+  at every file.
+- Linux tells of a late write error only who had the disk open already. The daemon opens it before
+  the first write (`hold_disk`) and syncs through that handle; without it a cut to another computer
+  could delete a source whose copy never reached the disk there. What was not yet synced when a
+  connection was lost, or a write failed, is read back from the disk and not from memory.
+- FAT, exFAT and ntfs3 get an `fsync` after the one sync, since only that empties a stick's cache,
+  and a merge by cut copies there instead of renaming. A network mount syncs no folder: a small file
+  made and synced there takes the last rename along (`seal`).
+- A disk that turned read-only is a failure, and a full disk or NAS is said to be full. A power cut
+  can leave files empty under their final names: Skip Existing copies those again.
+
+## 2026-12-26: names that are no UTF-8, and mounts that come back
+
+- A file whose name is no UTF-8 is shown, can be used, pasted and typed into a shell as it is, and
+  its edits are sent back (`util/rawname.zig`).
+- A folder of another computer that is mounted connects again on its own after a lost connection,
+  and a new file in it is as private as its program asked, from the first byte (`fs_create_mode`).
+
+## 2026-12-26: words for the shell that is there
+
+- Names typed or dropped at a prompt are quoted for the shell in the pane: fish, POSIX or csh
+  (`shellquote.Shell`). Export Selection to Shell and Batch Rename in $EDITOR did nothing in fish.
+- A file dropped from another program on a local shell types its name again. Since the daemon owns
+  every session it had been copied into the shell's folder, which is for other computers.
+- `sketerm cli action` without `--pane` works on the window's current pane, also while the search
+  bar has the focus, and is an error when there is none. It answered ok and did nothing.
+
+## 2026-12-26: a new tab is a root, and the browser's row of tabs comes with the second one
+
+- "+", Ctrl+T and the menus passed the page in front as the opener, so a blank page was nested under
+  it. Where a page stands (`webgroup.Place`) and whose cookies and route it uses
+  (`webface.Identity`) are separate now: a blank page is a root, but as private and as routed as the
+  one beside it. `new_tab_after_current` puts it behind the whole tree in front, for window tabs
+  too, and pages are saved in tree order.
+- `sketerm web` hides the window's row of tabs until there are two; the assistants' badge then
+  stands in the header. A lone private tab keeps the row while the sidebar is hidden, because only
+  its colour says so. `toggle_tab_bar` is in the browser's palette and holds while tabs come and go.
+- Coming back to a browser's tab no longer leaves a strip of pages beside the tree. Quitting with a
+  page on full screen no longer disconnects a signal twice (`webfull.sever`).
+
+## 2026-12-26: windows are equals, and Restart Sketerm
+
+- Closing a terminal window closes that window only, the first one too; the program ends with its
+  last one. The control socket, the drop-down window and the saved layout belong to the process, not
+  to a first window, and `last.json` holds every window: those closed within 5 s of each other count
+  as one logout (`ui/winsession.zig`).
+- "Restart Sketerm" (menu, palette, `keybind.restart`) starts the installed version in the same
+  process and brings back windows, tabs, splits and the same running shells, also in Files, Web,
+  Editor and Viewer (`ui/restart.zig`). The new version is tried before anything closes, a question
+  appears only when something would be lost, and after a failed start the next one restores
+  everything. Window state that must come along goes in `SavedWindow` or `PaneSpec`.
+- Help became a submenu, so that the main menus fit their window.
+- smoke-e2e has WINDOWS and RESTART; smoke-edsession restarts two editor windows.
+
+## 2026-12-26: folder tabs move between Sketerm Files windows
+
+- A folder opened from a terminal, or with `sketerm files PATH`, is shown where it is open already,
+  and else joins the window used last (`files_open_window` and `--new-window` open one).
+- A tab is dragged to another window's row or files, or out of all windows, or moved by Move Tab to
+  Window. The live tab goes along on the shared connection with its history, selection, scroll
+  place, filter, search, running copies and undo (`browser/tabmove.zig`), and an emptied window
+  closes. A tab whose computer is away says so.
+- What the end of a drag means differs per desktop (`filebrowser/tabmoves.zig`, measured on KWin).
+  The e2e part is FILES_WINDOWS.
+
+## 2026-12-26: Computers and Sessions knows the subject
+
+- The subject you set for an assistant is on the row of its session, and names it when it has no
+  title or name. A search looks at subject, alias, note, title and command as well, and a row says
+  what it was found by when that cannot be read on it. The sessions that assistants opened are
+  searched too, by where they are now, and Enter opens the hit.
+- A daemon from before 23 December does not tell of assistants; for such a computer the window asks
+  the daemon of this one, which knows them over the link between assistants (`machines/peers.zig`),
+  so it costs no login. One that is linked under two names gets no subjects that way.
+- Subject and alias are remembered in `machines.json`; `sketerm mux list --all` tells the same, and
+  Search All Sessions uses the same names. `smoke-machines` has the real 0.2.6 daemon as its second
+  computer.
+
+## 2026-12-26: shorter notes for assistants
+
+- The root `CLAUDE.md` is a third of its size and keeps the rules that are expensive to break. The
+  rest moved to `src/ui`, `src/render` and `src/grid`, and to `docs/building.md`,
+  `docs/packaging.md` and `docs/testing.md`; about a dozen statements the code had outgrown were
+  corrected first. Folder notes do not show up by themselves in every tool, so the root starts by
+  saying to read them.
+
+## 2026-12-26: the key of a UDP connection
+
+- It goes to the local bridge over stdin. As an argument every user of the computer could read it.
+  Older clients still work; an older bridge falls back to ssh and says so.
+
+## 2026-12-27: a cut deletes only what it has proven to be somewhere else
+
+- A network mount makes up numbers for files and answers from memory, so there a cut asks with names
+  nobody has seen: a new hidden folder at the target must not show up in the source, and a file that
+  was there already must take another name for a moment (`.NAME.skwas-XXXXXXXX`). What cannot prove
+  itself stays in the source, and the job says so, also after a crash. Equal files are not replaced:
+  they keep rights and dates.
+- A job writes down first where the disk of its target is mounted. If that disk is missing when it
+  goes on, the copy would go below the mount and the source would be deleted. So it stops, deletes
+  nothing and asks for the disk. A cut that failed never goes on by itself: only Retry starts it.
+- Once all is copied, nothing is copied a second time: a file that changed since stays on both
+  sides, because nobody can tell which version is wanted. If somebody saved a file while it had its
+  other name, the older one is kept as `NAME.old-XXXXXXXX`. A copy whose source was edited before
+  that begins again.
+- A source that is not there is no proof that it was moved: its disk may be away on the server. The
+  record says when a cut copies (`began.copying`), after which nothing at the target can be the
+  source renamed; before that, on a share or FAT, size and time have to agree. What vanishes while
+  it is deleted has its copy, and the note names the hidden folder where the rest may be.
+- A cut that fails gives the source its name back, or says its hidden name (`.sketerm-move-...`)
+  once something may be deleted. No exit may go around `CrossCopy.emitFailure`.
+- The price is time: 200 files that are already on a share 20 ms away take about 48 s instead of
+  9.5 s in 0.2.6, some 8 round trips each. Asking for the names before the source is hidden would
+  help; the proof is then older than the deletion.
+- Random rounds through a daemon with full disks, missing disks, kills and lost connections, 890 and
+  then 365 on the last code, lost no file.
+- Still open: a cut that the daemon takes up after a reboot, before its disk is mounted, waits for
+  Retry; the daemon does not know of Dismiss, so it cannot try again by itself. Files can still end
+  below a missing mount in three cases: a plain copy on one computer (it keeps its source), a job
+  killed before its first record or, below a bind mount, before any progress was saved, and a merge
+  begun by an older build. A power cut in the middle of a folder's rename on exFAT can lose it (1 of
+  60). No real NAS, stick or phone and no two real computers have been tried.
+
+## 2026-12-27: a refused login does not add up
+
+- What dials by itself tries a computer that refuses the login once more, then waits for the user;
+  what nobody sees (links between daemons, assistants' lost sessions) asks every 10 minutes. Whoever
+  asks is never held back, and any success clears it for all (`mux/logins.zig`,
+  `ConnectOptions.who`). In 70 s a folder left alone made 8 logins and makes 2 now, five terminals
+  30 and 2; a copy made 24 and makes 1.
+- The first refusal holds the others back for 10 s, whatever failed before it. A link between
+  daemons counts refusals by themselves and waits a minute after the first.
+- A dial was two logins, because the look for our program on the other side makes its own, and its
+  refusal ends the connect. That look goes over the shared ssh connection when one is up
+  (`Leg.ride` in `mux/deploy.zig`), and so does the upload where its own login is refused: a locked
+  key agent keeps nobody out who can get in.
+- Files, the terminal's bar and a failed copy give ssh's reason, read from the end of what it said:
+  a long banner hid it. A new dial says who wants it; one on a thread that serves others is
+  `unattended_now` and never waits for another.
+- Tried with a fake ssh only.
+
+## 2026-12-27: a mounted folder says "No such file" only of what is gone
+
+- The kernel keeps a name for a second and asks about the file it had. Once that file was replaced
+  or deleted, the helper said ENOENT and the program heard it: opening a file while another program
+  saved it failed in 11% of the tries. A request that may belong to an open by name gets ESTALE now,
+  on which the kernel looks the name up again (`Mount.missing` in `fsmount.zig`). Folders always
+  give ENOENT, since `rm`, `du` and `rsync` hold them open and go on after nothing else.
+- An unmount does not reach a copy of the mount in a container, and the helper stayed for as long as
+  that ran. It ends once no file is open and nobody has asked for anything for a minute, counted
+  from the unmount (`Limits.linger_ms`).
+- Still open, and older: `>>` on a file that was deleted on the other side within the last second
+  can leave NUL bytes in place of its old length. No real other computer has been tried.
+
+## 2026-12-27: the move from ssh to UDP loses nothing and does nothing twice
+
+- A session on another computer starts over ssh and moves to UDP a few seconds later. The old
+  connection was closed at once, with a panel that was being shown over it: its images were missing,
+  and the assistant heard that it may not ask again. The move waits for the answers now
+  (`Terminal.upgradeWaits`), and after 35 s the session stays on ssh.
+- A panel request that a window never took up goes to the session's next window; a window that
+  detaches says so (`panels_unseen`). A daemon from before this can still lose one that is on its
+  way at that very moment.
+- What the program did during the move happens once: the screen stays when it is ahead of the new
+  connection's snapshot, and what that repeats is dropped by its number (`Remote.replay_seq`). Bells
+  rang again, and the program got its answers twice. Control that another window took meanwhile
+  stays there.
+
+## 2026-12-27: a glowing tab is drawn once
+
+- The tab strip took every glowing tab anew 30 times per second, and GTK draws the `border-image` of
+  a theme in software each time: with 13 hidden busy tabs 40% of a core. `ui/stillnode.zig` keeps a
+  widget's drawing, turns its cairo parts into pictures drawn once and leaves a slot for what moves.
+  A frame of those 13 beside the one in front costs 8.9 ms of processor time instead of 19, with the
+  same look and still 30 of them per second.
+- Whoever animates inside a widget with CSS should use it too. A theme with a CSS `filter` on a tab
+  gets the glow over its text. The strip's own test needs a display: `SKETERM_TEST_TAB_ACTIVITY=1`.
+- Measured with software and GL drawing; the Vulkan renderer would not start in our display.
+
+## 2026-12-27: the icon view keeps the keyboard, and its tiles
+
+- The keyboard stays in the icons after the address bar, a rename and a split (`focusListing` knows
+  both views), and F2 shows its entry there.
+- Tiles leave the icon view only through `render.dropTile`: GtkFlowBox keeps its cursor and the ends
+  of a rubber band on tiles that were taken out, and read freed memory at the next arrow key or
+  redraw. Under a band the tile of a file that is gone stays, empty, until the band is over; whoever
+  counts tiles has to leave it out, as GTK does. A band held past the edge scrolls. The e2e part is
+  FILES_ICONS.
