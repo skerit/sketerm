@@ -9,6 +9,9 @@
 //! closing the FIRST window leaves the others open, the remote-control
 //! socket included. The last folder of the last window ends the process.
 //!
+//! A computer that refuses the login is dialled when the user asks for it
+//! and hardly ever otherwise, and the window says what ssh said.
+//!
 //! The command palette offers the folder's own commands: it takes what is
 //! typed right after the key that opens it, and leaves the keyboard in
 //! what a command opened. A panel that ends behind the folder leaves the
@@ -18,7 +21,10 @@
 //! Screenshots land in zig-out/smoke-files-*.png.
 
 const std = @import("std");
+const c = @import("c.zig").c;
+const bindir = @import("smoke/bindir.zig");
 const rig = @import("smoke/guirig.zig");
+const FilesPane = @import("smoke/filespane.zig").FilesPane;
 
 pub fn main(init: std.process.Init.Minimal) !u8 {
     return rig.main(init, "files", run);
@@ -273,14 +279,76 @@ fn firstWindowCloses() !void {
     if (status != 0) return rig.fail("the process did not end cleanly (status {x})", .{@as(c_uint, @bitCast(status))});
 }
 
+/// Every ssh leads to a computer that greets at length, refuses the login and counts.
+fn refusingComputer() !void {
+    const ssh = try rig.file("refusing-ssh", try std.fmt.allocPrint(rig.arena,
+        \\#!/bin/sh
+        \\if [ "$1" = "-G" ]; then printf 'hostname 127.0.0.1\n'; exit 0; fi
+        \\echo login >> '{s}/logins'
+        \\printf '%05000d\n' 0 >&2
+        \\echo 'me@locked: Permission denied (publickey,password).' >&2
+        \\exit 255
+        \\
+    , .{rig.dir}));
+    if (c.chmod(ssh, 0o755) != 0) return rig.fail("cannot make {s} executable", .{ssh});
+    _ = c.setenv("SKETERM_SSH", ssh, 1);
+    // Something to put there, which is a login of its own.
+    _ = c.setenv("SKETERM_MUX_PORTABLE", bindir.path(.@"sketerm-mux"), 1);
+}
+
+fn logins(what: []const u8, want: usize, settle_ms: i64) !void {
+    const count = struct {
+        fn now() usize {
+            return std.mem.count(u8, rig.read(rig.path("logins", .{})) orelse "", "login\n");
+        }
+    };
+    var wait = rig.within(10_000);
+    while (count.now() < want and wait.more()) {}
+    rig.pump(settle_ms);
+    if (count.now() != want) return rig.fail("{s}: {d} login(s), wanted {d}", .{ what, count.now(), want });
+    rig.say("{s}: {d} login(s)", .{ what, want });
+}
+
+/// Type `text` in the place of the address.
+fn address(text: []const u8) !void {
+    try press("ctrl+l");
+    rig.settle();
+    try press("ctrl+a");
+    try rig.app.typeText(rig.win, text);
+}
+
+/// A server locks out who fails too often: only what the user asks for is tried there, and the window says why it failed.
+fn refusedLogin() !void {
+    const files: FilesPane = .init(rig.allocator, rig.app, rig.win, folder, rig.gui_sock);
+    try address("locked:/t");
+    try logins("an address of another computer", 1, 0);
+    for (0..8) |_| {
+        try rig.app.typeText(rig.win, "h");
+        rig.pump(300);
+    }
+    try logins("eight letters more", 1, 500);
+    try press("Return");
+    if (!files.says("locked refused the login: Permission denied (publickey,password) -- refresh to retry", 10_000)) return rig.fail("the window does not say why there is no folder", .{});
+    rig.shot("refused", .{});
+    try logins("Enter, and nothing for some seconds", 2, 6_000);
+    try press("ctrl+r");
+    try logins("Refresh", 3, 0);
+    try address(try std.fmt.allocPrint(rig.arena, "local:{s}", .{rig.path("files", .{})}));
+    try press("Return");
+    try lists("back in the folder", 3);
+}
+
 fn run() !void {
     for ([_][]const u8{ "files/alpha.txt", "files/beta.txt", "files/gamma.txt" }) |name| _ = try rig.file(name, "");
+    try refusingComputer();
     try rig.open("1600x1000");
     try rig.start(.{ .args = &.{ "files", rig.path("files", .{}) }, .socket = "files-" });
     folder = (try rig.tabsReach(1))[0].panes[0].id;
 
     rig.stage = "folder tabs";
     try folderTabs();
+    rig.stage = "a computer that refuses the login";
+    try refusedLogin();
     rig.stage = "a terminal beside";
     try terminalBeside();
     rig.stage = "the palette";

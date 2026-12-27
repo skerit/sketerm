@@ -21,6 +21,7 @@ const transfer = @import("../../filebrowser/transfer.zig");
 const ActiveTransfer = @import("types.zig").ActiveTransfer;
 const BTab = @import("types.zig").BTab;
 const BrowserView = @import("view.zig").BrowserView;
+const hostConnBy = @import("conn.zig").hostConnBy;
 const CopyRetry = @import("types.zig").CopyRetry;
 const EditWatch = @import("types.zig").EditWatch;
 const HistoryDirection = @import("types.zig").HistoryDirection;
@@ -1280,8 +1281,8 @@ pub fn pumpDeferredTransfers(self: *BrowserView) void {
     var i: usize = 0;
     while (i < self.deferred_transfers.items.len) {
         const d = self.deferred_transfers.items[i];
-        if (d.src_hc.state == .dead) d.src_hc = self.hostConnFor(d.src_hc.host) orelse d.src_hc;
-        if (d.dst_hc.state == .dead) d.dst_hc = self.hostConnFor(d.dst_hc.host) orelse d.dst_hc;
+        if (d.src_hc.state == .dead) d.src_hc = hostConnBy(self, d.src_hc.host, .itself) orelse d.src_hc;
+        if (d.dst_hc.state == .dead) d.dst_hc = hostConnBy(self, d.dst_hc.host, .itself) orelse d.dst_hc;
         if (d.wait_for_coordinator) {
             const coordinator = pickCoordinator(self, d.src_hc, d.dst_hc, d.delete_src_after, d.no_replace) orelse {
                 i += 1;
@@ -1292,7 +1293,7 @@ pub fn pumpDeferredTransfers(self: *BrowserView) void {
         }
         if (d.coordinator) |coordinator| {
             if (coordinator.state == .dead)
-                d.coordinator = self.hostConnFor(coordinator.host);
+                d.coordinator = hostConnBy(self, coordinator.host, .itself);
             if (d.coordinator == null or d.coordinator.?.state != .ready) {
                 i += 1;
                 continue;

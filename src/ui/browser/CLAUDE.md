@@ -427,12 +427,12 @@ Gotchas that bite:
 - **User actions** (`$XDG_CONFIG_HOME/sketerm/actions/*.action`) are parsed, matched and expanded by
   `filebrowser/useractions.zig` (Kind / Selection / Match / Ext / Hosts conditions, %f %F %n %d %h
   tokens, shell-quoted). A file without the new keys keeps its old meaning.
-- **Every dial is a login, and a server locks out who fails too often.** What dials without being
-  asked (the completion of a typed address, the look behind a mount, a late acknowledgement) asks
-  `mayAskHost` first: a host that failed rests for 10 seconds, doubling to 5 minutes
-  (`hostlink.resting`). Refresh, navigation and Retry always dial: a copy starts again only when the
-  computer that ran it knows that its end was seen, so Retry asks that one at once
-  (`jobs.retryAfterAck`).
+- **Every dial is a login, and a server locks out who fails too often** (`mux/logins.zig`). A dial
+  that nobody asked for goes through `hostConnBy(.., .itself)`: after a refusal there is one more of
+  those, then only the user's. What would dial on the side (the completion of a typed address, the
+  look behind a mount, a late acknowledgement) asks `mayAskHost` first. Refresh, navigation and
+  Retry always dial: a copy starts again only when the computer that ran it knows that its end was
+  seen, so Retry asks that one at once (`jobs.retryAfterAck`).
 - **The keyboard goes back to the files through `focusListing`**, never by a grab on `tab.colview`:
   icons hide it.
 - **A tile gets the keyboard through `render.focusTile`.** GtkFlowBox (4.24) has a cursor of its own

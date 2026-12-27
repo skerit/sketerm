@@ -15,6 +15,7 @@ const colview = @import("colview.zig");
 const mediacols = @import("mediacols.zig");
 const opbatch = @import("opbatch.zig");
 const muxclient = @import("../../mux/client.zig");
+const logins = @import("../../mux/logins.zig");
 const mux_wire = @import("../../mux/wire.zig");
 const DrainHandle = @import("../../terminal.zig").DrainHandle;
 
@@ -47,11 +48,16 @@ const hostlink = @import("../hostlink.zig");
 /// picker or a reopened picker on the same host joins instead of
 /// dialing again.
 pub fn hostConnFor(self: *BrowserView, host: ?[]const u8) ?*HostConn {
+    return hostConnBy(self, host, .user);
+}
+
+/// `hostConnFor` for whoever wants it: what nobody asked for may not be dialled.
+pub fn hostConnBy(self: *BrowserView, host: ?[]const u8, who: logins.Who) ?*HostConn {
     if (liveConn(self, host)) |hc| return hc;
     if (self.lender) |lender| {
         if (hostEq(lender.host, host)) return leaseHostConn(self, lender.drain, host);
     }
-    return sharedHostConn(self, host);
+    return sharedHostConn(self, host, who);
 }
 
 fn liveConn(self: *BrowserView, host: ?[]const u8) ?*HostConn {
@@ -87,7 +93,7 @@ pub fn newHostConn(self: *BrowserView, host: ?[]const u8) ?*HostConn {
 }
 
 /// A HostConn on the process's shared link to `host`.
-fn sharedHostConn(self: *BrowserView, host: ?[]const u8) ?*HostConn {
+fn sharedHostConn(self: *BrowserView, host: ?[]const u8, who: logins.Who) ?*HostConn {
     const hc = newHostConn(self, host) orelse return null;
     hc.lease = .{ .shared = .{
         .ctx = @ptrCast(hc),
@@ -96,7 +102,7 @@ fn sharedHostConn(self: *BrowserView, host: ?[]const u8) ?*HostConn {
         .on_ready = &onSharedReady,
         .on_failed = &onSharedFailed,
     } };
-    var opts: hostlink.DialOptions = .{ .window = self.ownerWindow() };
+    var opts: hostlink.DialOptions = .{ .who = who, .window = self.ownerWindow() };
     var cfg: ?@import("../../config.zig").Config = null;
     defer if (cfg) |*loaded| loaded.deinit();
     if (host != null) {
@@ -147,17 +153,18 @@ fn onSharedFailed(ctx: *anyopaque) void {
     const view = hc.view;
     hc.state = .dead;
     if (view.widgets_dead) return;
-    view.setStatusFmt("cannot connect to {s}", .{hc.label()});
-    if (hc.host) |h| view.scheduleReconnect(h);
+    var buf: [512]u8 = undefined;
+    const why = logins.sentence(&buf, hc.host orelse "", hc.label());
+    view.setStatusFmt("{s}", .{why});
     view.pumpCopyAcks();
     // Local PDF renders parked on this connection will never start.
     view.previewHostDied(hc);
     // The listings queued while connecting will never be answered.
     // Without this the tabs that asked for them sit at "Listing..."
     // for good, which reads like a slow host rather than a dead one.
-    var buf: [256]u8 = undefined;
-    const why = std.fmt.bufPrint(&buf, "cannot connect to {s}", .{hc.label()}) catch "cannot connect";
     view.failPendingListings(hc, why);
+    // Last, for it may say that the host is given up.
+    if (hc.host) |h| view.scheduleReconnect(h);
 }
 
 /// A HostConn riding the lender pane's session connection instead of a
@@ -352,6 +359,7 @@ const RECONNECT_LOCAL = Backoff{ .min_ms = 300, .max_ms = 5_000, .limit = 4 };
 /// A connection dropped while tabs were on it: retry by timer so a
 /// rebooted host comes back without the user re-navigating.
 pub fn scheduleReconnect(self: *BrowserView, host: ?[]const u8) void {
+    if (host) |h| if (dials(self, h) and logins.givenUp(h)) return giveUp(self, h);
     for (self.reconnects.items) |r| {
         if (hostEq(r.host, host)) return;
     }
@@ -369,6 +377,19 @@ pub fn scheduleReconnect(self: *BrowserView, host: ?[]const u8) void {
         return;
     };
     r.arm();
+}
+
+/// Whether a connection to `host` is a login of this view: the pane that
+/// lends it one logs in for itself.
+fn dials(self: *BrowserView, host: []const u8) bool {
+    return if (self.lender) |lender| !hostEq(lender.host, host) else true;
+}
+
+/// The host stays dead until the user asks for it.
+fn giveUp(self: *BrowserView, host: []const u8) void {
+    var buf: [512]u8 = undefined;
+    self.setStatusFmt("{s} -- refresh to retry", .{logins.sentence(&buf, host, host)});
+    self.clearReconnect(host);
 }
 
 pub fn clearReconnect(self: *BrowserView, host: ?[]const u8) void {
@@ -416,9 +437,18 @@ fn onReconnectTick(user: ?*anyopaque) callconv(.c) c.gboolean {
         self.clearReconnect(r.host);
         return 0;
     }
-    if (r.backoff.exhausted()) {
-        self.setStatusFmt("gave up reconnecting to {s} -- refresh to retry", .{r.name()});
-        self.clearReconnect(r.host);
+    if (r.host) |h| {
+        if (r.backoff.exhausted() or (dials(self, h) and logins.givenUp(h))) {
+            giveUp(self, h);
+            return 0;
+        }
+        if (dials(self, h) and logins.held(h)) {
+            r.arm();
+            return 0;
+        }
+    } else if (r.backoff.exhausted()) {
+        self.setStatus("gave up reconnecting to local -- refresh to retry");
+        self.clearReconnect(null);
         return 0;
     }
     _ = r.backoff.fail(clock.nowMs());
@@ -432,8 +462,9 @@ fn onReconnectTick(user: ?*anyopaque) callconv(.c) c.gboolean {
     };
     const n = @min(h.len, host_buf.len);
     @memcpy(host_buf[0..n], h[0..n]);
-    _ = self.hostConnFor(host_buf[0..n]);
+    // First, since a dial that fails at once may end `r`.
     r.arm();
+    _ = hostConnBy(self, host_buf[0..n], .itself);
     return 0;
 }
 
