@@ -68,14 +68,17 @@ pub fn newBrowserTabOn(self: *Window, origin: ?*Pane, specs: []const []const u8,
 
 /// A folder tab in `bv` for each of `specs`, behind the one on screen. One
 /// that has a tab already, in `bv` or in a window of `wins`, gets no second:
-/// the other window shows it.
+/// the other window shows it, and a tab of `bv` that could not open its
+/// folder tries again.
 fn openBehind(bv: *BrowserView, wins: []const *Window, specs: []const []const u8) void {
     const front = bv.currentTab() orelse return;
     for (specs) |spec| {
         var spec_buf: [@import("browser.zig").SPEC_BUF_LEN]u8 = undefined;
         const folder = files_entry.parentIfFile(&spec_buf, spec);
-        if (bv.tabOn(folder) != null) continue;
-        (browserOn(wins, folder) orelse bv).showFolder(folder) catch |err| logActionError("open a folder", err);
+        const here = bv.tabOn(folder);
+        if (here) |index| if (bv.tabs.items[index].root.load_error == null) continue;
+        const there = if (here == null) browserOn(wins, folder) else null;
+        (there orelse bv).showFolder(folder) catch |err| logActionError("open a folder", err);
     }
     const index = std.mem.indexOfScalar(@TypeOf(front), bv.tabs.items, front) orelse return;
     @import("browser/tabs.zig").showTabAt(bv, index);

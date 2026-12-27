@@ -408,8 +408,20 @@ fn relativePaths() !void {
     try call(top, &.{"deleted"});
     try shows(folder, "asked for once it is there again", deleted, 1, 2);
     try saysInstead("asked for once it is there again", "Empty folder");
-    _ = try rig.file("given/deleted/new.txt", "");
+    const inside = try rig.file("given/deleted/new.txt", "");
     try lists("a file made in it after that", 1);
+
+    // The same for one that is not the first of those asked for.
+    if (c.unlink(inside) != 0 or c.rmdir(deleted) != 0) return rig.fail("cannot delete {s}", .{deleted});
+    try saysInstead("deleted again", "This folder could not be opened");
+    _ = try rig.folder("given/deleted");
+    for ([_][]const u8{ "new", "more" }) |name| _ = try rig.file(try std.fmt.allocPrint(rig.arena, "given/deleted/{s}.txt", .{name}), "");
+    try call(top, &.{ "one", "deleted" });
+    try shows(folder, "asked for behind another", rig.path("given/one", .{}), 2, 3);
+    try press("alt+2");
+    try shows(folder, "the one behind it", deleted, 1, 3);
+    try saysInstead("the one behind it", "");
+    try lists("the one behind it", 2);
     try oneFolder();
 }
 
