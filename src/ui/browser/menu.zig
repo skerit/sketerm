@@ -885,15 +885,19 @@ fn localTemplatesDir(buf: []u8) ?[]const u8 {
     return buf[0..n];
 }
 
-pub fn onPopoverClosed(_: *c.GtkPopover, user: ?*anyopaque) callconv(.c) void {
+pub fn onPopoverClosed(_: *c.GtkWidget, user: ?*anyopaque) callconv(.c) void {
     if (user) |u| {
         const pop: *c.GtkWidget = @ptrCast(@alignCast(u));
         if (c.gtk_widget_get_parent(pop) != null) c.gtk_widget_unparent(pop);
     }
 }
 
+/// Take `popover` off its parent, which it has already, when it closes or the
+/// parent goes: GTK would leave it on there, and it is never freed then.
 pub fn connectPopoverAutoUnparent(popover: *c.GtkWidget) void {
     _ = c.g_signal_connect_data(popover, "closed", @ptrCast(&onPopoverClosed), @ptrCast(popover), null, c.G_CONNECT_DEFAULT);
+    if (c.gtk_widget_get_parent(popover)) |parent|
+        _ = c.g_signal_connect_object(parent, "destroy", @ptrCast(&onPopoverClosed), popover, c.G_CONNECT_DEFAULT);
 }
 
 /// Point `popover` at the whole of `anchor`, parent it there and unparent it again on close; the caller still pops it up.

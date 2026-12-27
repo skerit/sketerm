@@ -498,6 +498,9 @@ pub const Menu = struct {
         c.gtk_popover_set_position(@ptrCast(spop), c.GTK_POS_RIGHT);
         c.gtk_popover_set_child(@ptrCast(spop), wrapScroll(sbox, 700));
         c.gtk_widget_set_parent(spop, btn);
+        // A box that goes takes the menu off itself first, and then `detach`
+        // comes too late for the menus on its rows.
+        _ = c.g_signal_connect_object(btn, "destroy", @ptrCast(&onParentGone), spop, c.G_CONNECT_DEFAULT);
         const keys = c.gtk_event_controller_key_new();
         _ = c.g_signal_connect_data(keys, "key-pressed", @ptrCast(&onSubKey), @ptrCast(self.root), null, c.G_CONNECT_DEFAULT);
         c.gtk_widget_add_controller(spop, @ptrCast(keys));

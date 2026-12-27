@@ -22,8 +22,8 @@
 //! ever put in is empty, and looking does not make its folder.
 //!
 //! A pane with folder tabs closes by a key that goes to a row in it, under a
-//! question it asked, during a rename, or for a session, and the program goes
-//! on.
+//! question it asked, during a rename, with a menu open, or for a session, and
+//! the program goes on.
 //!
 //! State is read back with the `browser-rows` verification command.
 //! Screenshots land in zig-out/smoke-files-*.png.
@@ -637,6 +637,25 @@ fn panesClose() !void {
     rig.settle();
     try press("ctrl+shift+alt+w");
     try goesOn("a pane closed during a rename", first);
+
+    // A question below the address and a menu with menus in it go with the pane they are on.
+    for ([_][]const u8{ "a question", "a menu" }) |open| {
+        try paneBeside(&.{ "one", "two" });
+        try shows(folder, "a pane that will open something", rig.path("given/one", .{}), 1, 3);
+        try rowClicked();
+        if (std.mem.eql(u8, open, "a menu")) {
+            const files: FilesPane = .init(rig.allocator, rig.app, rig.win, folder, rig.gui_sock);
+            const row = files.row("row.txt", 10_000) orelse return rig.fail("no row to click", .{});
+            try rig.app.click(rig.win, row.x, row.y, 3);
+        } else try press("ctrl+s");
+        _ = try rig.popup(open);
+        try rig.tell(.{ .cmd = "close-pane", .pane = folder });
+        rig.settle();
+        try rig.tell(.{ .cmd = "focus", .pane = first });
+        try goesOn(try std.fmt.allocPrint(rig.arena, "a pane closed under {s}", .{open}), first);
+    }
+    // GTK says that of a widget it frees with another still on it, which is never freed then.
+    if (std.mem.indexOf(u8, complaints(), "children left") != null) return rig.fail("something stayed on a widget that is gone", .{});
 }
 
 /// Every ssh leads to a computer that greets at length, refuses the login and counts.
@@ -698,6 +717,25 @@ fn refusedLogin() !void {
     try lists("back in the folder", 3);
 }
 
+/// What the program says on stderr.
+fn complaints() []const u8 {
+    return rig.read(rig.path("complaints", .{})) orelse "";
+}
+
+/// Start the file manager in the folder `files`, with stderr where `complaints` finds it.
+fn startThere() !void {
+    const own = c.dup(2);
+    defer _ = c.close(own);
+    const file = c.open(rig.path("complaints", .{}), c.O_WRONLY | c.O_CREAT | c.O_APPEND, @as(c_uint, 0o600));
+    defer _ = c.close(file);
+    if (own < 0 or c.dup2(file, 2) < 0) return rig.fail("nowhere to put what the program says", .{});
+    defer _ = c.dup2(own, 2);
+    var back: [4096:0]u8 = undefined;
+    if (c.getcwd(&back, back.len) == null or c.chdir(rig.path("files", .{})) != 0) return rig.fail("cannot go to the folder", .{});
+    defer _ = c.chdir(&back);
+    try rig.start(.{ .args = &.{ "files", "." }, .socket = "files-" });
+}
+
 fn run() !void {
     for ([_][]const u8{ "files/alpha.txt", "files/beta.txt", "files/gamma.txt" }) |name| _ = try rig.file(name, "");
     // The trash is in there, and the user's own is not this rig's.
@@ -708,10 +746,8 @@ fn run() !void {
     _ = c.setenv("GLIBC_TUNABLES", "glibc.malloc.perturb=165", 1);
     _ = c.setenv("G_DEBUG", "fatal-criticals", 1);
     try rig.open("1600x1000");
-    var back: [4096:0]u8 = undefined;
-    if (c.getcwd(&back, back.len) == null or c.chdir(rig.path("files", .{})) != 0) return rig.fail("cannot go to the folder", .{});
-    try rig.start(.{ .args = &.{ "files", "." }, .socket = "files-" });
-    _ = c.chdir(&back);
+    defer std.debug.print("{s}", .{complaints()});
+    try startThere();
     folder = (try rig.tabsReach(1))[0].panes[0].id;
 
     rig.stage = "relative paths";
