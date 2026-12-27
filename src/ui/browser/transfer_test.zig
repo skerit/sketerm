@@ -59,6 +59,7 @@ pub const Rig = struct {
             \\done
             \\shift
             \\d="{s}/far"
+            \\[ -e "$d.down" ] && {{ cat "$d.down" >&2; exit 255; }}
             \\unset DBUS_SESSION_BUS_ADDRESS
             \\export XDG_RUNTIME_DIR="$d" XDG_STATE_HOME="$d" XDG_CONFIG_HOME="$d" HOME="$d" PATH="$d/bin:$PATH"
             \\exec /bin/sh -c "$*"
@@ -147,8 +148,12 @@ pub const Rig = struct {
     }
 
     fn release(self: *const Rig) void {
+        self.remove("hold");
+    }
+
+    fn remove(self: *const Rig, rel: []const u8) void {
         var buf: [256]u8 = undefined;
-        _ = c.unlink(self.path(&buf, "hold").ptr);
+        _ = c.unlink(self.path(&buf, rel).ptr);
     }
 
     /// The names in a folder, hidden ones too, sorted and joined.
@@ -344,6 +349,10 @@ const Pane = struct {
 
     fn idle(_: void, self: *Pane) bool {
         for (self.view.jobs.items) |row| if (!row.terminal() or row.retry_scheduled) return false;
+        return self.quiet();
+    }
+
+    fn quiet(self: *Pane) bool {
         return self.view.pending_jobs.items.len == 0 and self.view.copy_queue.items.items.len == 0 and
             self.view.retry_pending.items.len == 0 and self.view.pending_undo.items.len == 0 and
             self.view.copy_acks.items.len == 0 and self.view.op_batches.entries.items.len == 0;
@@ -516,6 +525,77 @@ test "a cut goes on in the window its folder moves to: running, paused, or waiti
 
 fn nobodyAnswers(_: ?[]const u8) ?muxclient.Conn {
     return null;
+}
+
+test "a cut to a computer that went away waits, or fails and goes on with Retry, also in another window" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const delay = file_transfers.retry_delay_ms;
+    file_transfers.retry_delay_ms = 50;
+    defer file_transfers.retry_delay_ms = delay;
+    try rig.mkdir("near/src/tree");
+    for ([_][]const u8{ "near/src/tree/one", "near/src/tree/two", "near/src/late" }) |rel| try rig.write(rel, rel);
+    var one: Pane = undefined;
+    try one.open(&rig);
+    defer one.close();
+    var two: Pane = undefined;
+    try two.open(&rig);
+    defer two.close();
+    one.other = &two;
+    two.other = &one;
+    try two.show(&two.tabs[Pane.far], "far/src");
+    const moving = &one.tabs[Pane.far];
+    const Row = struct {
+        fn failed(_: void, pane: *Pane) bool {
+            const rows = pane.view.jobs.items;
+            return rows.len == 1 and rows[0].state == .failed and !rows[0].retry_scheduled and Pane.quiet(pane);
+        }
+        fn waits(_: void, pane: *Pane) bool {
+            for (pane.view.jobs.items) |row| if (std.mem.indexOf(u8, row.messageText(), "retrying in") != null) return true;
+            return false;
+        }
+    };
+
+    // All of it is there under a hidden name when the helper dies, and the
+    // next one is refused.
+    try rig.hold();
+    try one.paste(Pane.far, Pane.near, &.{"near/src/tree"}, true);
+    try one.until("the copy to be staged", {}, &staged);
+    try rig.write("far.down", "me@far: Permission denied (publickey).\n");
+    try t.expect(c.kill(-rig.staged().?.helper, c.SIGKILL) == 0);
+    rig.release();
+    try one.until("the cut to fail", {}, &Row.failed);
+    try t.expect(std.mem.indexOf(u8, one.view.jobs.items[0].messageText(), "refused the login") != null);
+    try t.expect(!rig.exists("far/dst/tree") and rig.holds("near/src/tree/one", "near/src/tree/one"));
+
+    // Its folder goes to the other window, where a Retry is refused as well.
+    try tabmove.carryWork(moving, &two.view);
+    try t.expect(one.view.jobs.items.len == 0 and Row.failed({}, &two));
+    two.view.retryCopyJob(two.view.jobs.items[0]);
+    try t.expect(!Row.failed({}, &two));
+    try two.until("the cut to fail again", {}, &Row.failed);
+    try t.expect(!rig.exists("far/dst/tree") and rig.holds("near/src/tree/two", "near/src/tree/two"));
+    rig.remove("far.down");
+    two.view.retryCopyJob(two.view.jobs.items[0]);
+    try two.settle();
+    var names: [1024]u8 = undefined;
+    try t.expectEqualStrings("tree", rig.list("far/dst", &names));
+    try t.expect(rig.holds("far/dst/tree/one", "near/src/tree/one") and rig.holds("far/dst/tree/two", "near/src/tree/two"));
+
+    // One that finds nobody there waits by itself, and in the window it is in then.
+    try rig.write("far.down", "ssh: connect to host far port 22: No route to host\n");
+    try tabmove.carryWork(moving, &one.view);
+    try one.paste(Pane.far, Pane.near, &.{"near/src/late"}, true);
+    try one.until("the cut to wait", {}, &Row.waits);
+    try tabmove.carryWork(moving, &two.view);
+    try t.expect(Row.waits({}, &two) and !Row.waits({}, &one));
+    rig.remove("far.down");
+    try two.settle();
+    try t.expect(rig.holds("far/dst/late", "near/src/late"));
+    try t.expectEqualStrings("", rig.list("near/src", &names));
+    try t.expect(rig.ledgerEmpty());
+    try t.expectEqual(@as(u32, 0), rig.service.illegal_transitions);
 }
 
 test "a computer that refuses the login holds back neither a paste nor a Retry, but what asks by itself" {
