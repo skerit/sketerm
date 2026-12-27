@@ -278,9 +278,34 @@ const DurableState = struct {
     error_kind: Str(64) = .{},
     message: Str(MESSAGE_MAX) = .{},
     text: Str(LOST_MAX) = .{},
+    began: ?Began = null,
     defer_terminal: bool = false,
     terminal_event: Str(32 * 1024) = .{},
 };
+
+/// `fsjournal.Began`, in memory that lasts as long as the job.
+pub const Began = struct {
+    disk: Str(1024) = .{},
+    size: u64 = 0,
+    mtime_ns: i64 = 0,
+
+    fn of(record: ?fsjournal.Began) ?Began {
+        const saved = record orelse return null;
+        var out = Began{ .size = saved.size, .mtime_ns = saved.mtime_ns };
+        out.setDisk(saved.disk);
+        return out;
+    }
+
+    /// A path that is too long is as good as none: half of one would be another place.
+    pub fn setDisk(self: *Began, path: []const u8) void {
+        self.disk.set(if (path.len <= self.disk.buf.len) path else "");
+    }
+};
+
+fn beganRecord() ?fsjournal.Began {
+    const now = if (durable_state.began) |*b| b else return null;
+    return .{ .disk = now.disk.slice(), .size = now.size, .mtime_ns = now.mtime_ns };
+}
 
 pub threadlocal var durable_state: DurableState = .{};
 
@@ -579,6 +604,10 @@ pub fn serve(allocator: std.mem.Allocator) u8 {
     durable_state.progress.files_done = spec.files_done;
     durable_state.progress.files_total = spec.files_total;
     durable_state.progress.phase.set(spec.phase);
+    if (loadRecord(allocator, spec)) |saved| {
+        defer saved.deinit();
+        durable_state.began = Began.of(saved.value.began);
+    }
 
     const job = Job{ .allocator = allocator, .spec = spec };
     @import("../util/crashlog.zig").identify("sketerm-mux file job {d} ({s})", .{ spec.job_id, spec.op });
@@ -648,6 +677,14 @@ pub fn serve(allocator: std.mem.Allocator) u8 {
     return rc;
 }
 
+/// The record of this job as it is on the disk now.
+fn loadRecord(allocator: std.mem.Allocator, spec: Spec) ?std.json.Parsed(fsjournal.Record) {
+    if (spec.job_id == 0 or spec.journal_dir.len == 0) return null;
+    var buf: [4096]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}/{d}.json", .{ spec.journal_dir, spec.job_id }) catch return null;
+    return fsjournal.load(allocator, path) catch null;
+}
+
 fn saveHelperJournal(allocator: std.mem.Allocator, spec: Spec, state: []const u8) ![]const u8 {
     if (spec.job_id == 0 or spec.journal_dir.len == 0) return state;
     var control: ?fsjournal.ControlLock = null;
@@ -667,11 +704,9 @@ fn saveHelperJournal(allocator: std.mem.Allocator, spec: Spec, state: []const u8
     var old_source_kind = spec.source_kind;
     var old_source_dev = spec.source_dev;
     var old_source_ino = spec.source_ino;
-    var parsed_old: ?std.json.Parsed(fsjournal.Record) = null;
+    var parsed_old = loadRecord(allocator, spec);
     defer if (parsed_old) |*p| p.deinit();
-    var path_buf: [4096]u8 = undefined;
-    if (std.fmt.bufPrint(&path_buf, "{s}/{d}.json", .{ spec.journal_dir, spec.job_id })) |path| {
-        parsed_old = fsjournal.load(allocator, path) catch null;
+    {
         if (parsed_old) |*p| {
             acknowledged = p.value.acknowledged;
             old_done = p.value.done;
@@ -688,7 +723,7 @@ fn saveHelperJournal(allocator: std.mem.Allocator, spec: Spec, state: []const u8
             old_source_dev = p.value.source_dev;
             old_source_ino = p.value.source_ino;
         }
-    } else |_| {}
+    }
     const reported_phase = durable_state.progress.phase.slice();
     const phase = if (fsjournal.phaseRank(reported_phase) > fsjournal.phaseRank(old_phase)) reported_phase else old_phase;
     var saved_state: []const u8 = state;
@@ -725,6 +760,7 @@ fn saveHelperJournal(allocator: std.mem.Allocator, spec: Spec, state: []const u8
         .source_kind = old_source_kind,
         .source_dev = old_source_dev,
         .source_ino = old_source_ino,
+        .began = beganRecord(),
         .recovery_attempts = spec.recovery_attempts,
         .pid = c.getpid(),
         .done = @max(old_done, durable_state.progress.done),
@@ -774,6 +810,7 @@ pub fn saveCrossPhase(spec: Spec, phase: []const u8, progress: *const Progress, 
         .source_kind = durable.source_kind,
         .source_dev = durable.source_dev,
         .source_ino = durable.source_ino,
+        .began = beganRecord(),
         .recovery_attempts = spec.recovery_attempts,
         .pid = c.getpid(),
         .done = progress.done,
@@ -829,9 +866,7 @@ pub fn emitCopyDone(progress: *const Progress) void {
 
 /// The end of a move whose helper died after its last step, with what that wrote down.
 pub fn emitMoveDone(allocator: std.mem.Allocator, spec: Spec) void {
-    var path_buf: [4096]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "{s}/{d}.json", .{ spec.journal_dir, spec.job_id }) catch "";
-    const record = if (path.len > 0) fsjournal.load(allocator, path) catch null else null;
+    const record = loadRecord(allocator, spec);
     defer if (record) |r| r.deinit();
     durable_state.text.set(if (record) |r| r.value.text else "");
     emit(.{

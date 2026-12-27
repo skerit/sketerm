@@ -8,6 +8,15 @@ const atomicwrite = @import("../util/atomicwrite.zig");
 pub const VERSION: u32 = 5;
 pub const MIN_READ_VERSION: u32 = 1;
 
+/// What only the first attempt of a cross_copy can see, written down before it changes anything.
+pub const Began = struct {
+    /// Where the disk of the destination was mounted, empty when nobody could tell.
+    disk: []const u8 = "",
+    /// The size and the time of the source, which no mount makes up as it does numbers. No time: not known.
+    size: u64 = 0,
+    mtime_ns: i64 = 0,
+};
+
 pub const Record = struct {
     version: u32 = VERSION,
     id: u64,
@@ -52,6 +61,8 @@ pub const Record = struct {
     source_kind: []const u8 = "",
     source_dev: u64 = 0,
     source_ino: u64 = 0,
+    /// Null in a record of a version before this one.
+    began: ?Began = null,
     /// Automatic cleanup-helper restarts are bounded; validation or a
     /// deterministic crash must eventually fail closed with quarantine.
     recovery_attempts: u32 = 0,

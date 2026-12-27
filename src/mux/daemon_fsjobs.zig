@@ -2206,6 +2206,7 @@ test "a job that is started again keeps what its helper wrote down" {
     rec.phase = "source_deleted";
     rec.text = "a was not moved: it was changed meanwhile";
     rec.source_quarantine = "/.sketerm-move-9-ab";
+    rec.began = .{ .disk = "/d", .size = 3, .mtime_ns = 4 };
     try fsjournal.save(td.path(), rec);
     try saveFsJob(&d, job);
     var path_buf: [512]u8 = undefined;

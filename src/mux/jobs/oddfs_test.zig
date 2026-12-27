@@ -57,7 +57,7 @@ fn expect(script: []const u8, want: []const u8) !void {
     const cwd = std.mem.span(@as([*:0]const u8, @ptrCast(c.getcwd(&here, here.len) orelse return error.NoFolder)));
     const run = try std.fmt.bufPrintSentinel(&line, "timeout 60 " ++ unshare ++ "sh {s}/script {s} {s} {s}/.zig-cache/tmp/{s} 2>&1 </dev/null", .{ td.path(), td.path(), std.mem.span(@as([*:0]const u8, @ptrCast(daemon))), cwd, std.fs.path.basename(td.path()) }, 0);
     const pipe = c.popen(run.ptr, "r") orelse return error.PipeFailed;
-    var got: [8192]u8 = undefined;
+    var got: [16384]u8 = undefined;
     const n = c.fread(&got, 1, got.len, pipe);
     _ = c.pclose(pipe);
     if (std.mem.eql(u8, got[0..n], "skip\n")) return error.SkipZigTest;
@@ -1187,43 +1187,44 @@ test "a job goes on only where its copy is, not in the folder below a disk that 
         \\rounds "$new" "$move" "$copy,\"no_replace\":true"
         \\# An attempt that wrote nothing left nothing to look for.
         \\rm -rf jobs; many s/x; mkdir s/x/sub; mount --bind real s/x/sub; job cross_copy s/x nas/x "$new"; umount s/x/sub; again cross_copy s/x nas/x "$new"; rm -r nas/x
-        \\for what in "$new" "$copy,\"no_replace\":true"; do
+        \\for what in "$new" "$copy,\"no_replace\":true" "$move"; do
+        \\  case $what in *no_replace*) ;; *) mkdir nas/x; esac
         \\  rm -rf jobs; many s/x; mount -o remount,ro,bind nas; job cross_copy s/x nas/x "$what" | sed 's/.*: //'; mount -o remount,rw,bind nas
         \\  again cross_copy s/x nas/x "$what"; cat nas/x/* | wc -l; rm -r nas/x
         \\done
         \\# Another folder of that name is below.
         \\rm -rf s real/*; mkdir s; gone='umount nas; mkdir nas/$k; echo mine > nas/$k/mine; echo old > nas/$k/3'; back='rm -r nas/*; mount --bind real nas'
         \\after() { echo $(ls s/$k | wc -l) here, $(cat nas/$k/*); }
-        \\rounds "$new"
+        \\rounds "$new" "$move"
         \\
     ,
-        \\1 COUNTED: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
-        \\  error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 left, 0 there
-        \\2 PRE_SYNC: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\1 COUNTED: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 24 there
-        \\3 PRE_INSTALL: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\2 PRE_SYNC: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 24 there
-        \\4 POST_INSTALL: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\3 PRE_INSTALL: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 24 there
-        \\5 QUARANTINE: error: nas/5 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\4 POST_INSTALL: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\  done, 0 left, 24 there
+        \\5 QUARANTINE: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 24 there
         \\6 DELETE: done, but the rest of 6 was not moved: its copy is gone; is its disk mounted?, 25 here, 0 below
         \\  done, but the rest of 6 was not moved: its copy is gone; is its disk mounted?, 24 left, 24 there
-        \\7 COUNTED: error: nas/7 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\7 COUNTED: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 25 there
-        \\8 PRE_SYNC: error: nas/8 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\8 PRE_SYNC: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 25 there
-        \\9 QUARANTINE: error: nas/9 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
+        \\9 QUARANTINE: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 25 here, 0 below
         \\  done, 0 left, 25 there
         \\10 DELETE: done, but the rest of 10 was not moved: its copy is gone; is its disk mounted?, 25 here, 0 below
         \\  done, but the rest of 10 was not moved: its copy is gone; is its disk mounted?, 24 left, 25 there
-        \\11 COUNTED: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
-        \\  error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 24 left, 0 there
-        \\12 PRE_SYNC: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
+        \\11 COUNTED: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
         \\  done, 24 left, 24 there
-        \\13 PRE_INSTALL: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
+        \\12 PRE_SYNC: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
         \\  done, 24 left, 24 there
-        \\14 POST_INSTALL: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
+        \\13 PRE_INSTALL: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
+        \\  done, 24 left, 24 there
+        \\14 POST_INSTALL: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 25 here, 0 below
         \\  done, 24 left, 24 there
         \\error: sub is a disk of its own; copy the folder instead, nothing was moved
         \\done
@@ -1233,18 +1234,29 @@ test "a job goes on only where its copy is, not in the folder below a disk that 
         \\read-only filesystem
         \\done
         \\24
-        \\15 COUNTED: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
-        \\  error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 left, 0 there
-        \\16 PRE_SYNC: error: nothing of the copy is in nas; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
+        \\read-only filesystem
+        \\done
+        \\24
+        \\15 COUNTED: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
         \\  done, 0 left, 24 there
-        \\17 PRE_INSTALL: error: destination exists: nas/17, 24 here, old mine
+        \\16 PRE_SYNC: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
         \\  done, 0 left, 24 there
-        \\18 POST_INSTALL: error: destination exists: nas/18, 24 here, old mine
+        \\17 PRE_INSTALL: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
         \\  done, 0 left, 24 there
-        \\19 QUARANTINE: error: nas/19/1 is missing; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
+        \\18 POST_INSTALL: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
         \\  done, 0 left, 24 there
-        \\20 DELETE: done, but 9 was not moved: it or its copy was changed meanwhile, and 23 more like it, 24 here, old mine
-        \\  done, but 9 was not moved: it or its copy was changed meanwhile, and 23 more like it, 24 left, 24 there
+        \\19 QUARANTINE: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
+        \\  done, 0 left, 24 there
+        \\20 DELETE: done, but the rest of 20 was not moved: its copy is gone; is its disk mounted?, 24 here, old mine
+        \\  done, but the rest of 20 was not moved: its copy is gone; is its disk mounted?, 24 left, 24 there
+        \\21 COUNTED: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
+        \\  done, 0 left, 25 there
+        \\22 PRE_SYNC: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
+        \\  done, 0 left, 25 there
+        \\23 QUARANTINE: error: nas is on another disk than before; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 here, old mine
+        \\  done, 0 left, 25 there
+        \\24 DELETE: done, but the rest of 24 was not moved: its copy is gone; is its disk mounted?, 24 here, old mine
+        \\  done, but the rest of 24 was not moved: its copy is gone; is its disk mounted?, 24 left, 25 there
         \\
     );
 }
@@ -1259,8 +1271,8 @@ test "a job goes on only with its own source, not with what is below a disk that
         \\rounds "$new" "$move" "$copy,\"no_replace\":true"
         \\
     ,
-        \\1 COUNTED: error: nothing of the copy is in to; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 0 below
-        \\  error: nothing of the copy is in to; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 left, 0 there
+        \\1 COUNTED: error: cannot resolve same-host move source identity: stick/1, 0 below
+        \\  done, 0 left, 24 there
         \\2 PRE_SYNC: error: cannot resolve same-host move source identity: stick/2, 0 below
         \\  done, 0 left, 24 there
         \\3 PRE_INSTALL: error: stat stick/3 on local: NOENT, 0 below
@@ -1279,8 +1291,8 @@ test "a job goes on only with its own source, not with what is below a disk that
         \\  done, 0 left, 25 there
         \\10 DELETE: error: what is left of 10 is not there; is its disk mounted? If it is, all of it was moved: dismiss this, 0 below
         \\  done, 0 left, 25 there
-        \\11 COUNTED: error: nothing of the copy is in to; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 11 mine below
-        \\  error: nothing of the copy is in to; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and cut it again, 24 left, 0 there
+        \\11 COUNTED: error: same-host move source was replaced; retained it: stick/11, 11 mine below
+        \\  done, 0 left, 24 there
         \\12 PRE_SYNC: error: same-host move source was replaced; retained it: stick/12, 12 mine below
         \\  done, 0 left, 24 there
         \\13 PRE_INSTALL: error: move source was replaced before copy fallback; retained it: stick/13, 13 mine below
@@ -1299,8 +1311,8 @@ test "a job goes on only with its own source, not with what is below a disk that
         \\  done, 0 left, 25 there
         \\20 DELETE: error: what is left of 20 is not there; is its disk mounted? If it is, all of it was moved: dismiss this, 20 mine below
         \\  done, 0 left, 25 there
-        \\21 COUNTED: error: nothing of the copy is in to; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 21 mine below
-        \\  error: nothing of the copy is in to; is its disk mounted? Nothing was deleted. To begin anew, dismiss this and copy it again, 24 left, 0 there
+        \\21 COUNTED: error: 21 is not the folder this copy began with; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again, 21 mine below
+        \\  done, 24 left, 24 there
         \\22 PRE_SYNC: error: 22 is not the folder this copy began with; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again, 22 mine below
         \\  done, 24 left, 24 there
         \\23 PRE_INSTALL: error: 23 is not the folder this copy began with; is its disk mounted? What has arrived is kept. To copy it as it is now, dismiss this and copy again, 23 mine below
