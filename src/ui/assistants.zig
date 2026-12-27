@@ -2583,7 +2583,7 @@ fn rosterFingerprint(sessions: []const mux_cli.SessionInfo) u64 {
     var hash: u64 = 0;
     for (sessions) |s| {
         hash = std.hash.Wyhash.hash(hash, s.name);
-        hash = std.hash.Wyhash.hash(hash, s.title);
+        for ([_][]const u8{ s.title, s.cwd, s.program, s.command }) |text| hash = std.hash.Wyhash.hash(hash, text);
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&s.exited));
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&s.app));
         const viewers = s.viewerCount();
@@ -2906,6 +2906,18 @@ test "action buttons are named by verb and row; the list caps at 60% of the wind
     try t.expectEqualStrings("Show beside pane Login", accessibleName(&buf, .beside, "Login"));
     try t.expectEqual(@as(c_int, 600), listCap(1000));
     try t.expectEqual(@as(c_int, 480), listCap(0));
+}
+
+test "a session that went to another folder or program is news" {
+    const old: mux_cli.SessionInfo = .{ .name = "s1", .title = "fish", .cwd = "/a", .program = "fish", .command = "fish -l" };
+    var folder = old;
+    folder.cwd = "/b";
+    var program = old;
+    program.program = "vim";
+    var command = old;
+    command.command = "vim notes";
+    try t.expectEqual(rosterFingerprint(&.{old}), rosterFingerprint(&.{old}));
+    for ([_]mux_cli.SessionInfo{ folder, program, command }) |new| try t.expect(rosterFingerprint(&.{old}) != rosterFingerprint(&.{new}));
 }
 
 test "a roster change keeps every row whose identity holds" {
