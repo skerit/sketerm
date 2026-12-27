@@ -396,6 +396,9 @@ pub const Terminal = struct {
         force_control: bool = false,
         /// Sequence expected at the head of the next EVENTS frame.
         event_seq: u64 = 0,
+        /// Set while the connection that took over still sends what this
+        /// screen has had: the number its next event has. Below `event_seq`.
+        replay_seq: ?u64 = null,
         control_known: bool = false,
         /// Rename sent to the daemon, awaiting its OK. Committed to
         /// `session` on .ok, dropped on .err. Owned while non-null.
@@ -1415,7 +1418,13 @@ pub const Terminal = struct {
         }
         if (job.conn == null) return 0;
         const snapshot = job.snapshot orelse return 0;
-        self.applyRemoteSnapshot(snapshot) catch return 0;
+        const at = (mux_snapshot.peelEnvelope(snapshot) catch return 0).seq;
+        // What came while this waited is on the screen, and its bells,
+        // clipboard writes and answers to the program are done. Going back
+        // to the snapshot would do them again, so the screen stays, with its
+        // pictures, and `RemoteEvents` drops what the new connection repeats.
+        // At an equal number nothing repeats, but the size may be another.
+        if (remote.event_seq > at) remote.replay_seq = at else self.applyRemoteSnapshot(snapshot) catch return 0;
         if (!remote.isLive()) return 0;
         if (remote.watch_id != 0) {
             _ = c.g_source_remove(remote.watch_id);
@@ -1672,16 +1681,18 @@ pub const Terminal = struct {
                 const line_id_before = self.screen.next_line_id;
                 const event_remote = self.remote orelse return;
                 const old_seq = event_remote.event_seq;
-                event_remote.event_seq = mux_wire.applyEventFrame(
-                    frame.payload,
-                    old_seq,
-                    self.allocator,
-                    self,
-                    applyRemoteEvent,
-                ) catch {
+                const at = event_remote.replay_seq orelse old_seq;
+                var fresh = RemoteEvents{ .term = self, .seen = old_seq - at };
+                const next = mux_wire.applyEventFrame(frame.payload, at, self.allocator, &fresh, RemoteEvents.apply) catch {
                     self.transportLost("malformed event stream");
                     return;
                 };
+                if (next < old_seq) {
+                    event_remote.replay_seq = next;
+                    return;
+                }
+                event_remote.replay_seq = null;
+                event_remote.event_seq = next;
                 self.capSyncHold();
                 const any = event_remote.event_seq != old_seq;
                 if (any) self.activity_seq +%= 1;
@@ -1712,6 +1723,15 @@ pub const Terminal = struct {
                 }
             },
             .snapshot => {
+                // One from before what this screen shows was applied when it
+                // came over the connection before this one.
+                if (self.remote) |remote| if (remote.replay_seq != null) {
+                    const at = (mux_snapshot.peelEnvelope(frame.payload) catch return).seq;
+                    if (at < remote.event_seq) {
+                        remote.replay_seq = at;
+                        return;
+                    }
+                };
                 self.applyRemoteSnapshot(frame.payload) catch return;
             },
             // A clean termination frame — shell exited (.exit) or the session
@@ -2007,7 +2027,10 @@ pub const Terminal = struct {
             self.screen.rows,
             envelope.seq,
         });
-        if (self.remote) |remote| remote.event_seq = envelope.seq;
+        if (self.remote) |remote| {
+            remote.event_seq = envelope.seq;
+            remote.replay_seq = null;
+        }
         self.hash_valid = false;
         self.activity_seq +%= 1;
         if (self.remote) |remote| {
@@ -2048,6 +2071,17 @@ pub const Terminal = struct {
         if (self.on_render_request) |f| f(self.user_ctx);
         return 0;
     }
+
+    /// The events of one frame, less the first `seen`: this screen had them
+    /// from the connection before this one (`Remote.replay_seq`).
+    const RemoteEvents = struct {
+        term: *Terminal,
+        seen: u64,
+
+        fn apply(self: *RemoteEvents, ev: Event) void {
+            if (self.seen > 0) self.seen -= 1 else self.term.applyRemoteEvent(ev);
+        }
+    };
 
     fn applyRemoteEvent(self: *Terminal, ev: Event) void {
         if (self.debug_to_stderr) std.debug.print("sketerm: [{s}] {f}\n", .{
@@ -4291,6 +4325,70 @@ test "a better connection waits until the one it replaces has answered its panel
     try t.expect(!Terminal.upgradeWaits(job) and job.conn == null);
 }
 
+test "a move to a better connection does nothing twice that the program did while it waited" {
+    const t = std.testing;
+    const a = t.allocator;
+    var rig: FrameRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.remote.origin_id = @constCast("0123456789abcdef0123456789abcdef");
+    rig.term.wireScreenSink();
+    rig.term.on_bell = FrameRig.countBell;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(&pair));
+    rig.remote.conn.fd = pair[0];
+    defer _ = c.close(pair[1]);
+    defer rig.term.dropTransport();
+
+    const bell: Event = .{ .execute = 0x07 };
+    try rig.feed(&.{ .{ .print = 'a' }, bell });
+    var old: std.ArrayList(u8) = .empty;
+    defer old.deinit(a);
+    try rig.snapshot(&old, rig.term.screen);
+    try rig.feed(&.{ .{ .print = 'b' }, bell });
+    try rig.feed(&.{ .{ .print = 'c' }, bell, .{ .print = 'd' } });
+    const kept = rig.term.screen;
+    try t.expectEqual(@as(u32, 3), rig.bells);
+
+    var better: [2][2]c_int = undefined;
+    for (&better) |*p| try t.expectEqual(@as(c_int, 0), platform.socketpairCloexec(p));
+    defer for (better) |p| {
+        _ = c.close(p[1]);
+    };
+    try rig.move(better[0][0], old.items);
+    try t.expectEqual(kept, rig.term.screen);
+
+    // The same frames again, with the snapshot of a resize between them,
+    // and one that begins before what is shown and ends after it.
+    var pool = try Pool.init(a);
+    defer pool.deinit();
+    const small = try Screen.init(a, &pool, 5, 2);
+    defer small.deinit();
+    try rig.feedAt(2, &.{ .{ .print = 'b' }, bell });
+    var between: std.ArrayList(u8) = .empty;
+    defer between.deinit(a);
+    try rig.snapshotAt(4, &between, small);
+    rig.term.handleRemoteFrame(.{ .ftype = .snapshot, .payload = between.items });
+    try t.expectEqual(kept, rig.term.screen);
+    try t.expectEqual(@as(u32, 3), rig.bells);
+    try rig.feedAt(4, &.{ .{ .print = 'c' }, bell, .{ .print = 'd' }, .{ .print = 'e' }, bell });
+    try t.expectEqual(@as(u32, 4), rig.bells);
+    try rig.feedAt(9, &.{.{ .print = 'f' }});
+    try t.expectEqual(kept, rig.term.screen);
+    for ("abcdef", 0..) |ch, col| try t.expectEqual(@as(u32, ch), kept.cellAt(0, @intCast(col)).rune);
+
+    // A connection that fell behind goes on from a snapshot. One as new as
+    // the screen counts, since a resize has no number of its own.
+    try rig.move(better[1][0], old.items);
+    between.clearRetainingCapacity();
+    try rig.snapshotAt(10, &between, small);
+    rig.term.handleRemoteFrame(.{ .ftype = .snapshot, .payload = between.items });
+    try t.expectEqual(@as(u16, 5), rig.term.screen.cols);
+    try rig.feedAt(10, &.{bell});
+    try t.expectEqual(@as(u32, 5), rig.bells);
+    try t.expect(rig.states.eql(.empty));
+}
+
 test "a reset and a clear ask the session's daemon, or do this window where they cannot" {
     const a = std.testing.allocator;
     var pair: [2]c_int = undefined;
@@ -4954,6 +5052,7 @@ const FrameRig = struct {
     remote: Terminal.Remote,
     term: Terminal,
     paints: u32 = 0,
+    bells: u32 = 0,
     /// Every state the connection was reported in.
     states: std.EnumSet(Terminal.ConnectionState) = .empty,
 
@@ -4989,24 +5088,60 @@ const FrameRig = struct {
         self.paints += 1;
     }
 
+    fn countBell(ctx: ?*anyopaque) void {
+        const self: *FrameRig = @ptrCast(@alignCast(ctx.?));
+        self.bells += 1;
+    }
+
     fn noteState(ctx: ?*anyopaque, state: Terminal.ConnectionState, _: u32) void {
         const self: *FrameRig = @ptrCast(@alignCast(ctx.?));
         self.states.insert(state);
     }
 
+    /// The session goes on over `fd`, whose attach sent `payload`.
+    fn move(self: *FrameRig, fd: c_int, payload: []const u8) !void {
+        const job = self.term.makeReconnectJob(true) orelse return error.NoJob;
+        defer job.destroy();
+        job.conn = .{ .allocator = std.heap.c_allocator, .fd = fd, .proto = mux_wire.PROTO_VERSION };
+        job.snapshot = try std.heap.c_allocator.dupe(u8, payload);
+        _ = self.term.finishTransportUpgrade(job);
+        try std.testing.expectEqual(fd, self.remote.conn.fd);
+    }
+
+    /// Append the SNAPSHOT payload of `screen` as it is now.
+    fn snapshot(self: *FrameRig, out: *std.ArrayList(u8), screen: *Screen) !void {
+        return self.snapshotAt(self.remote.event_seq, out, screen);
+    }
+
+    fn snapshotAt(_: *FrameRig, seq: u64, out: *std.ArrayList(u8), screen: *Screen) !void {
+        const a = std.testing.allocator;
+        var head: [9]u8 = @splat(0);
+        std.mem.writeInt(u64, head[0..8], seq, .little);
+        try out.appendSlice(a, &head);
+        try mux_snapshot.serialize(screen, out, a);
+    }
+
     fn feed(self: *FrameRig, evs: []const Event) !void {
-        var w = try self.events(evs);
+        return self.feedAt(self.remote.event_seq, evs);
+    }
+
+    fn feedAt(self: *FrameRig, seq: u64, evs: []const Event) !void {
+        var w = try eventsAt(seq, evs);
         defer w.deinit();
         self.term.handleRemoteFrame(.{ .ftype = .events, .payload = w.buf.items });
     }
 
     /// The next EVENTS payload in `.buf`; the caller frees it.
     fn events(self: *FrameRig, evs: []const Event) !mux_wire.Writer {
+        return eventsAt(self.remote.event_seq, evs);
+    }
+
+    fn eventsAt(seq: u64, evs: []const Event) !mux_wire.Writer {
         const a = std.testing.allocator;
         var w = mux_wire.Writer.init(a);
         errdefer w.deinit();
         var head: [12]u8 = undefined;
-        std.mem.writeInt(u64, head[0..8], self.remote.event_seq, .little);
+        std.mem.writeInt(u64, head[0..8], seq, .little);
         std.mem.writeInt(u32, head[8..12], @intCast(evs.len), .little);
         try w.buf.appendSlice(a, &head);
         for (evs) |ev| try w.putEvent(ev);

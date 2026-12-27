@@ -752,8 +752,11 @@ as well: one that was still queued for it, and every unanswered one when its `de
 `panels_unseen`. The GUI says so when it exchanges a session's ssh connection for UDP: it waits
 until it has answered what it read (`Terminal.upgradeWaits`), then lets go of the old connection.
 Before that, a panel that was asked for in that moment was lost, and the assistant was told not to
-ask again. No compatible attachment at all fails the route pre-delivery with
-`no_compatible_gui` (resend-safe). The GUI registry keys relayed panels by the immutable session
-`origin_id` alone, not a Terminal pointer: duplicate viewers share panels, one viewer's
-reconnect/close cannot close the scope, and permanent last-viewer teardown does. GUIs that never
-negotiated panel_rpc remain terminal viewers but are not compatible presenters.
+ask again. During that wait the screen gets ahead of the snapshot which the new connection
+attached with, so it is kept, and what the new connection repeats is dropped by its number
+(`Remote.replay_seq`): applied again, it rang bells and answered the program a second time. No
+compatible attachment at all fails the route pre-delivery with `no_compatible_gui` (resend-safe).
+The GUI registry keys relayed panels by the immutable session `origin_id` alone, not a Terminal
+pointer: duplicate viewers share panels, one viewer's reconnect/close cannot close the scope, and
+permanent last-viewer teardown does. GUIs that never negotiated panel_rpc remain terminal viewers
+but are not compatible presenters.
