@@ -425,7 +425,7 @@ fn runInWindow(win: *Window, cmd: Command) void {
     const logActionError = @import("../window.zig").logActionError;
     switch (cmd) {
         .new_tab => win.newBrowserTabFrom(null, null) catch |err| logActionError("new_browser_tab", err),
-        .new_window => _ = win.openFilesWindow(null, null) catch |err| logActionError("new_files_window", err),
+        .new_window => _ = win.openFilesWindow(&.{}, null) catch |err| logActionError("new_files_window", err),
         .close_window => c.gtk_window_close(@ptrCast(win.app_window)),
         .preferences => win.openPrefs(),
         else => {},

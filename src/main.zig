@@ -78,14 +78,15 @@ else
 /// because `sketerm files --help` prints it on its own (see
 /// FILES_USAGE); the one text keeps the two answers from drifting.
 const FILES_HELP =
-    \\  sketerm files [spec]   File browser as its OWN application
+    \\  sketerm files [specs...] File browser as its OWN application
     \\                         ("Sketerm Files", own icon and taskbar
     \\                         entry, id dev.sker.sketerm.files), never
-    \\                         touching a running terminal. With a spec
-    \\                         the folder becomes a tab of the window
-    \\                         used last (or the tab that shows it
-    \\                         already comes forward); without one, and
-    \\                         with --new-window, a window opens.
+    \\                         touching a running terminal. Each folder
+    \\                         given becomes a tab of the window used
+    \\                         last, in that order and the first in
+    \\                         front (one that has a tab already gets no
+    \\                         second); without any, and with
+    \\                         --new-window, a window opens.
     \\                         spec = a path, host:/path,
     \\                         udp:host:/path, local:/path or a file://
     \\                         URI (a file opens its parent directory;
@@ -93,13 +94,13 @@ const FILES_HELP =
     \\                         without a slash in front starts at the
     \\                         current folder: `.`, `..`, `src/ui`, and
     \\                         `./box:` for a folder of that name.
-    \\  sketerm files --here [spec]
+    \\  sketerm files --here [specs...]
     \\                         Turn the pane you typed this in INTO a
     \\                         browser (its shell stays underneath, one
     \\                         toolbar click away). Talks to the running
     \\                         terminal over its socket; needs to be run
     \\                         from inside a sketerm pane.
-    \\  sketerm files --tab [spec]
+    \\  sketerm files --tab [specs...]
     \\                         Browser tab in the WINDOW that owns the
     \\                         pane you typed this in. Same requirement.
     \\                         Both default to the pane's own directory,
@@ -152,7 +153,7 @@ const WEB_HELP =
 /// only this subcommand takes.
 const FILES_USAGE =
     \\Usage: sketerm files [--window | --here | --tab] [--new-window]
-    \\                     [--select=<file>] [spec]
+    \\                     [--select=<file>] [specs...]
     \\
     \\
 ++ FILES_HELP ++
@@ -668,7 +669,7 @@ fn run(init: std.process.Init.Minimal) u8 {
                 return @import("ipc/client.zig").browserInPane(
                     allocator,
                     req.mode == .here,
-                    if (req.specs.len > 0) req.specs[0] else null,
+                    req.specs,
                 );
             },
             // The dedicated file manager: its own identity, from here on
@@ -1049,7 +1050,7 @@ fn onCommandLine(app: ?*c.GApplication, cmdline: ?*c.GApplicationCommandLine, _:
         }
     }
 
-    // A `sketerm files [spec]` forwarded into the running FILE-MANAGER
+    // A `sketerm files [specs...]` forwarded into the running FILE-MANAGER
     // instance: remember the requested location so activate opens it
     // there. Only this identity ever grows a browser window from
     // the command line -- a terminal instance is left alone.
@@ -1283,8 +1284,7 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         if (g_app.mode == .files) {
             var req = takeFilesRequest();
             defer req.deinit();
-            const spec: ?[]const u8 = if (req.specs.len > 0) req.specs[0] else null;
-            const opened = if (req.joins()) beside.openFolder(spec.?, req.reveal) else if (beside.openFilesWindow(spec, req.reveal)) |_| {} else |err| err;
+            const opened = if (req.joins()) beside.openFolders(req.specs, req.reveal) else if (beside.openFilesWindow(req.specs, req.reveal)) |_| {} else |err| err;
             opened catch |err| std.debug.print("sketerm: the file manager could not open it: {s}\n", .{@errorName(err)});
         } else if (g_app.mode == .web) {
             var req = takeWebRequest();
@@ -1353,8 +1353,7 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
         // The browser tab IS the window's content: no stray shell tab.
         var req = takeFilesRequest();
         defer req.deinit();
-        const first: ?[]const u8 = if (req.specs.len > 0) req.specs[0] else null;
-        const opened = if (!loaded) window.newBrowserTabFromReveal(null, first, req.reveal) else if (first) |spec| window.openFolder(spec, req.reveal) else {};
+        const opened = if (!loaded) window.newBrowserTabOn(null, req.specs, req.reveal) else if (req.specs.len > 0) window.openFolders(req.specs, req.reveal) else {};
         opened catch |err| {
             std.debug.print("sketerm: files tab failed: {s}\n", .{@errorName(err)});
             return;
@@ -1384,7 +1383,7 @@ fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
     if (g_app.mode == .terminal) @import("ui/machinewatch.zig").start(g_app.allocator, app.?);
 }
 
-/// Take the pending `sketerm files [spec]` request OUT of the app
+/// Take the pending `sketerm files [specs...]` request OUT of the app
 /// state: ownership moves to the caller (which frees it), so a later
 /// invocation with no spec cannot inherit this one's.
 fn takeFilesRequest() files_entry.Request {

@@ -44,7 +44,7 @@ desktop application.
 
 | Command | What you get |
 | --- | --- |
-| `sketerm files [path]` | File manager, local or `host:/path` |
+| `sketerm files [folders]` | File manager, local or `host:/path` |
 | `sketerm edit [files]` | Editor with Tree-sitter highlighting, multiple carets and LSP |
 | `sketerm web [url]` | Chromium-based browser (optional, via CEF) with an ad filter, reader mode and per-tab routing (direct, Tor, or through an SSH host) |
 | `sketerm view [images]` | Image viewer |
@@ -56,7 +56,9 @@ splits are in the command palette.
 
 A folder given to `sketerm files` joins the file manager window you used last,
 as a tab, unless a window shows it already: then that one comes forward.
-`--new-window` gives it a window of its own. A tab can be dragged
+Several folders each get a tab, in the order given, and the first is shown.
+A path can be relative, as in `sketerm files . ../photos`.
+`--new-window` gives them a window of their own. A tab can be dragged
 from one window to another, or out of them all to get its own window, and it
 keeps its history, its selection and the copies that run in it. *Move Tab to
 Window* in the File menu does the same.

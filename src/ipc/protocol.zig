@@ -28,6 +28,9 @@ pub const Request = struct {
     tab: ?u32 = null,
     /// send-text payload / set-title text.
     data: ?[]const u8 = null,
+    /// browser-here / new-browser-tab: folders after the one in `data`. A
+    /// program from before this field opens that one alone.
+    more: ?[]const []const u8 = null,
     /// send-text: wrap in bracketed-paste markers when the app
     /// enabled mode 2004 (mirrors interactive paste). Default raw.
     paste: bool = false,

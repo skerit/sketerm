@@ -18,7 +18,7 @@
 //! folder alone.
 //!
 //! `sketerm files` reads a path without a slash in front as one of the folder
-//! it was typed in.
+//! it was typed in, and opens every path it is given.
 //!
 //! State is read back with the `browser-rows` verification command.
 //! Screenshots land in zig-out/smoke-files-*.png.
@@ -362,6 +362,50 @@ fn relativePaths() !void {
     try oneFolder();
 }
 
+/// Every folder given gets a tab, in that order, and the first one is on screen.
+fn severalFolders() !void {
+    const top = rig.path("given", .{});
+    const one = rig.path("given/one", .{});
+    const two = rig.path("given/two", .{});
+    const three = rig.path("given/three", .{});
+    const uri = try std.fmt.allocPrintSentinel(rig.arena, "file://{s}", .{two}, 0);
+    try call(top, &.{ "one", uri, "three", "one/" });
+    try shows(folder, "three folders, one of them twice", one, 1, 4);
+    rig.settle();
+    rig.shot("several", .{});
+    try press("alt+3");
+    try shows(folder, "the second of them", two, 2, 4);
+    try press("alt+4");
+    try shows(folder, "the third of them", three, 3, 4);
+    try call(top, &.{ "two", "one" });
+    try shows(folder, "two that have a tab", two, 2, 4);
+    try oneFolder();
+
+    try call(top, &.{ "--here", "one", "two" });
+    try shows(folder, "--here", one, 1, 3);
+    try oneFolder();
+    try call(top, &.{ "--tab", "one", "two" });
+    const pane = for (try rig.tabsReach(2)) |tab| {
+        if (tab.panes.len > 0 and tab.panes[0].id != folder) break tab.panes[0].id;
+    } else return rig.fail("--tab: the tab has no pane", .{});
+    try shows(pane, "--tab", one, 0, 2);
+    for (0..2) |_| try rig.action("close_tab");
+    _ = try rig.tabsReach(1);
+
+    const first = rig.win;
+    try call(top, &.{ "--new-window", "one", "two" });
+    try windowsReach(2);
+    const second = rig.newWindow(first) orelse return rig.fail("--new-window opened no window", .{});
+    const other = for (try rig.tabsReach(2)) |tab| {
+        if (tab.panes.len > 0 and tab.panes[0].id != folder) break tab.panes[0].id;
+    } else return rig.fail("--new-window: the window has no pane", .{});
+    try shows(other, "--new-window", one, 0, 2);
+    try rig.app.closeWindow(second);
+    try windowsReach(1);
+    try rig.app.focusWindow(first);
+    try inFront(folder);
+}
+
 /// Every ssh leads to a computer that greets at length, refuses the login and counts.
 fn refusingComputer() !void {
     const ssh = try rig.file("refusing-ssh", try std.fmt.allocPrint(rig.arena,
@@ -433,6 +477,8 @@ fn run() !void {
 
     rig.stage = "relative paths";
     try relativePaths();
+    rig.stage = "several folders";
+    try severalFolders();
 
     rig.stage = "folder tabs";
     try folderTabs();

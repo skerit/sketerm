@@ -44,9 +44,14 @@ pub fn newBrowserTabFrom(self: *Window, origin: ?*Pane, spec: ?[]const u8) !void
 }
 
 pub fn newBrowserTabFromReveal(self: *Window, origin: ?*Pane, spec: ?[]const u8, reveal: ?[]const u8) !void {
+    return self.newBrowserTabOn(origin, if (spec) |s| &.{s} else &.{}, reveal);
+}
+
+/// `newBrowserTabFromReveal` with a folder tab for each of `specs`, the first in front.
+pub fn newBrowserTabOn(self: *Window, origin: ?*Pane, specs: []const []const u8, reveal: ?[]const u8) !void {
     var spec_buf: [@import("browser.zig").SPEC_BUF_LEN]u8 = undefined;
-    const start_spec: ?[]const u8 = if (spec) |s|
-        files_entry.parentIfFile(&spec_buf, s)
+    const start_spec: ?[]const u8 = if (specs.len > 0)
+        files_entry.parentIfFile(&spec_buf, specs[0])
     else if (origin) |p|
         paneBrowserSpec(p, &spec_buf)
     else
@@ -57,7 +62,24 @@ pub fn newBrowserTabFromReveal(self: *Window, origin: ?*Pane, spec: ?[]const u8,
         return err;
     };
     self.installBrowserHooks(bv);
+    if (specs.len > 1) openBehind(bv, &.{}, specs[1..]);
     if (reveal) |target| bv.queueReveal(target);
+}
+
+/// A folder tab in `bv` for each of `specs`, behind the one on screen. One
+/// that has a tab already, in `bv` or in a window of `wins`, gets no second:
+/// the other window shows it.
+fn openBehind(bv: *BrowserView, wins: []const *Window, specs: []const []const u8) void {
+    const front = bv.currentTab() orelse return;
+    for (specs) |spec| {
+        var spec_buf: [@import("browser.zig").SPEC_BUF_LEN]u8 = undefined;
+        const folder = files_entry.parentIfFile(&spec_buf, spec);
+        if (bv.tabOn(folder) != null) continue;
+        (browserOn(wins, folder) orelse bv).showFolder(folder) catch |err| logActionError("open a folder", err);
+    }
+    const index = std.mem.indexOfScalar(@TypeOf(front), bv.tabs.items, front) orelse return;
+    @import("browser/tabs.zig").showTabAt(bv, index);
+    bv.focusListing();
 }
 
 /// The pane of a new tab for a file browser.
@@ -89,22 +111,23 @@ pub fn frontBrowser(win: *Window) ?*BrowserView {
     return null;
 }
 
-/// A folder another program hands to the running file manager: the tab that
-/// shows it already, whichever window has that, else a new one in the window
-/// used last. The window comes forward.
-pub fn openFolder(self: *Window, spec: []const u8, reveal: ?[]const u8) !void {
+/// Folders another program hands to the running file manager: for the first
+/// the tab that shows it already, whichever window has that, else a new one in
+/// the window used last, and the others behind it. The window comes forward.
+pub fn openFolders(self: *Window, specs: []const []const u8, reveal: ?[]const u8) !void {
     const wins = try remotectl.liveWindows(self.allocator, c.gtk_window_get_application(@ptrCast(self.app_window)));
     defer self.allocator.free(wins);
     var spec_buf: [@import("browser.zig").SPEC_BUF_LEN]u8 = undefined;
-    const folder = files_entry.parentIfFile(&spec_buf, spec);
+    const folder = files_entry.parentIfFile(&spec_buf, specs[0]);
     const bv = browserOn(wins, folder) orelse for (wins) |win| {
         if (win.destroying) continue;
         if (frontBrowser(win)) |bv| break bv;
     } else {
-        _ = try self.openFilesWindow(spec, reveal);
+        _ = try self.openFilesWindow(specs, reveal);
         return;
     };
     try bv.showFolder(folder);
+    openBehind(bv, wins, specs[1..]);
     if (reveal) |target| bv.queueReveal(target);
     showBrowser(bv);
 }
@@ -444,25 +467,29 @@ pub fn closeToll(self: *Window) CloseToll {
     return toll;
 }
 
-/// Put a browser face on `pane` itself (`sketerm files --here`):
-/// the pane's shell stays alive underneath, one toolbar click away.
-/// A pane that ALREADY wears a browser face gains a browser tab
-/// instead -- re-attaching is a no-op that would silently drop the
+/// Put a browser face on `pane` itself (`sketerm files --here`), with a
+/// folder tab for each of `specs` and the first in front, or on the pane's
+/// own folder: the pane's shell stays alive underneath, one toolbar click
+/// away. A pane that ALREADY wears a browser face gains the tabs instead
+/// -- re-attaching is a no-op that would silently drop the
 /// requested location -- and shows it.
-pub fn openBrowserHere(self: *Window, pane: *Pane, spec: ?[]const u8) !void {
+pub fn openBrowserHere(self: *Window, pane: *Pane, specs: []const []const u8) !void {
     const browser_mod = @import("browser.zig");
     var spec_buf: [browser_mod.SPEC_BUF_LEN]u8 = undefined;
-    const start_spec: ?[]const u8 = if (spec) |s|
-        files_entry.parentIfFile(&spec_buf, s)
+    const start_spec: ?[]const u8 = if (specs.len > 0)
+        files_entry.parentIfFile(&spec_buf, specs[0])
     else
         paneBrowserSpec(pane, &spec_buf);
-    if (browser_mod.BrowserView.fromPane(pane)) |bv| {
-        if (start_spec) |s| _ = bv.newTabSpec(s);
+    const bv = if (browser_mod.BrowserView.fromPane(pane)) |bv| blk: {
+        if (specs.len > 0) try bv.showFolder(start_spec.?) else if (start_spec) |s| _ = bv.newTabSpec(s);
         if (!pane.browserFaceVisible()) pane.setBrowserVisible(true);
-        return;
-    }
-    const bv = try browser_mod.BrowserView.attach(self.allocator, pane, start_spec);
-    self.installBrowserHooks(bv);
+        break :blk bv;
+    } else blk: {
+        const bv = try browser_mod.BrowserView.attach(self.allocator, pane, start_spec);
+        self.installBrowserHooks(bv);
+        break :blk bv;
+    };
+    if (specs.len > 1) openBehind(bv, &.{}, specs[1..]);
 }
 
 /// Split the focused pane and give the new pane a browser face:

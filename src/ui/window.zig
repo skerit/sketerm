@@ -1474,7 +1474,8 @@ pub const Window = struct {
     pub const newBrowserTab = winfaces.newBrowserTab;
     pub const newBrowserTabFrom = winfaces.newBrowserTabFrom;
     pub const newBrowserTabFromReveal = winfaces.newBrowserTabFromReveal;
-    pub const openFolder = winfaces.openFolder;
+    pub const newBrowserTabOn = winfaces.newBrowserTabOn;
+    pub const openFolders = winfaces.openFolders;
     pub const newWebTab = winfaces.newWebTab;
     pub const newWebTabAt = winfaces.newWebTabAt;
     pub const newSavedWebTab = winfaces.newSavedWebTab;
@@ -2163,12 +2164,13 @@ pub const Window = struct {
 
     /// A repeat launch of the file-manager identity without a folder
     /// (`sketerm files` again): another browser window, the way a file
-    /// manager behaves; one with a folder is `openFolder`.
+    /// manager behaves; one with folders is `openFolders`, unless it asks
+    /// for a window of its own.
     /// Inherits this window's config; wears the files title/icon because
     /// the whole PROCESS does.
-    pub fn openFilesWindow(self: *Window, spec: ?[]const u8, reveal: ?[]const u8) !*Window {
+    pub fn openFilesWindow(self: *Window, specs: []const []const u8, reveal: ?[]const u8) !*Window {
         const win = self.spawnSecondaryWindow() orelse return error.WindowSpawnFailed;
-        try win.newBrowserTabFromReveal(null, spec, reveal);
+        try win.newBrowserTabOn(null, specs, reveal);
         return win;
     }
 
@@ -3784,7 +3786,7 @@ fn onShortcut(ctx: ?*anyopaque, action: @import("input.zig").Action) void {
         .record_session_stop => if (self.focusedPane()) |p| p.terminal.requestRecordStop(),
         .upload_file => openUploadDialog(self),
         .download_file => if (self.focusedPane()) |p| @import("remote_browser.zig").open(self, p),
-        .files_browse_here => if (self.focusedPane()) |p| self.openBrowserHere(p, null) catch |err|
+        .files_browse_here => if (self.focusedPane()) |p| self.openBrowserHere(p, &.{}) catch |err|
             logActionError("files_browse_here", err),
         .files_open_app => self.openInFilesApp(false),
         .files_open_window => self.openInFilesApp(true),

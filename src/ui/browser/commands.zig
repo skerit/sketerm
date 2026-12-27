@@ -448,7 +448,7 @@ fn openWindow(self: *BrowserView, tab: ?*BTab) void {
         if (tabs.snapshotable(t)) paths.formatSpec(&buf, t.hc.host, t.root.path) else null
     else
         null;
-    _ = win.openFilesWindow(spec, null) catch |err| logActionError("open_files_window", err);
+    _ = win.openFilesWindow(if (spec) |s| &.{s} else &.{}, null) catch |err| logActionError("open_files_window", err);
 }
 
 /// Close `tab`. The pane goes with its last folder tab in the file
