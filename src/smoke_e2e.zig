@@ -1011,6 +1011,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     _ = c.setenv("XDG_CACHE_HOME", rt.ptr, 1);
     @import("smoke/shadercache.zig").share();
     _ = c.setenv("XDG_DATA_HOME", rt.ptr, 1);
+    // Every GUI of the rig checks its pane tree after a split or a close
+    // (aborting when it diverged), and answers what only a rig asks.
+    _ = c.setenv("SKETERM_VERIFY_TREE", "1", 1);
     // A fish that finds no such folder reads every man page of the machine
     // for its completions, some ten seconds of processor time.
     for ([_][]const u8{ "fish", "fish/generated_completions" }) |dir| {
@@ -1327,10 +1330,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             // zwp_text_input_manager_v3 (comptime-asserted below).
             _ = c.setenv("GTK_IM_MODULE", "wayland", 1);
         }
-        // Cross-check the pane-tree model against the widget tree
-        // after every split/close — divergence aborts the app, which
-        // fails this harness.
-        _ = c.setenv("SKETERM_VERIFY_TREE", "1", 1);
         // The final SIGTERM happens after the terminal has committed a
         // real GL frame. Abort if any TerminalSurface reaches deinit
         // before its area signals, frame tick, and live GL state were
@@ -1516,6 +1515,12 @@ fn editorFaceStage(allocator: std.mem.Allocator, app: ?*appdrive.App, sock: [:0]
         if (!told(allocator, sock, .{ .cmd = "send-keys", .pane = pane, .data = chord })) return whyf("editor {s} not ok", .{chord});
     }
     if (!fileBecomes(allocator, file, "hello editor\nsecond line")) return "editor wrap/edge chord sequence did not round-trip through a save";
+    // Saved again while a save is under way: what came in between is saved too.
+    for ([_][]const u8{ ",", " and", " more" }) |text| {
+        if (!told(allocator, sock, .{ .cmd = "send-text", .pane = pane, .data = text })) return "editor third-line not ok";
+        if (!told(allocator, sock, .{ .cmd = "send-keys", .pane = pane, .data = "ctrl+s" })) return "editor ctrl+s not ok";
+    }
+    if (!fileBecomes(allocator, file, "hello editor\nsecond line, and more")) return "a save asked for during a save was not made";
 
     // A CLEAN buffer reloads itself, quietly. The rewrite is an ATOMIC one
     // (temp + rename, so a NEW inode), the case an mtime-only check misses,
@@ -2788,6 +2793,7 @@ fn treeSidebarStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_path:
         const win = mainWin(app);
         const x: f64 = @as(f64, @floatFromInt(win.w)) * 0.7;
         const y: f64 = @as(f64, @floatFromInt(win.h)) * 0.6;
+        calm(app); // the page that was stepped to is on screen
         app.click(win_id, x, y, 2) catch return "the middle click on the parent page's link failed";
         const nested_by = clock.nowMs() + patience.wait(10_000);
         while (nested_view == 0) {
@@ -7062,11 +7068,27 @@ fn acted(app: *appdrive.App, sock: [:0]const u8) void {
     ctlsock.acted(g_alloc, app, sock);
 }
 
-/// Until the main window has taken what was sent to it and drawn it. A
-/// window with something in it that never rests is taken as it is.
+/// Until the main GUI has taken what was sent to it, and two of its frames in
+/// a row are the same. Something that never rests is taken as it is.
 fn calm(app: *appdrive.App) void {
-    if (g_gui_sock.len > 0) acted(app, g_gui_sock);
-    _ = app.waitIdle(60, 1_000);
+    if (g_gui_sock.len == 0) {
+        _ = app.waitIdle(60, 1_000);
+        return;
+    }
+    acted(app, g_gui_sock);
+    const by = clock.nowMs() + 1_000;
+    while (clock.nowMs() < by) {
+        const before = pictures(app);
+        ctlsock.drawn(g_alloc, app, g_gui_sock);
+        if (pictures(app) == before) return;
+    }
+}
+
+/// What all windows show, as a number.
+fn pictures(app: *appdrive.App) u64 {
+    var hash = std.hash.Wyhash.init(0);
+    for (app.windows.items) |w| hash.update(w.pixels.items);
+    return hash.final();
 }
 
 /// Until the shell of `pane` has said something: a prompt. One that never
@@ -7519,7 +7541,7 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         const target_tab = tabOfPane(layout, target) orelse return "Kill Session: target missing before kill";
         if ((survivor_tab.id == target_tab.id) != (index == 0)) return "Kill Session: wrong split/tab placement";
         if (!told(allocator, sock_path, .{ .cmd = "focus", .pane = target })) return "Kill Session: target focus failed";
-        _ = app.drainLive(2_000);
+        calm(app);
         if (app.windows.items.len == 0) return "Kill Session: GUI window disappeared";
         const win = mainWin(app).id;
         const width: f64 = @floatFromInt(mainWin(app).w);
@@ -7543,7 +7565,11 @@ fn killSessionMenuStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
         }
         app.focusWindow(win) catch return "Kill Session: seat focus failed";
         app.clickEx(win, width * (if (index == 0) @as(f64, 0.75) else 0.5), height * 0.5, 3, 100, 1) catch return "Kill Session: right-click failed";
-        const menu = waitPopup(app, true, 10_000) orelse return "Kill Session: right-click opened no menu";
+        const menu = waitPopup(app, true, 10_000) orelse {
+            for (app.windows.items) |w| std.debug.print("smoke-e2e: window {d}: {d}x{d}, popup {}, {d} pictures, behind={}\n", .{ w.id, w.w, w.h, w.popup, w.frames, app.behind });
+            viewerShot(allocator, app, win, "kill-session-nomenu");
+            return "Kill Session: right-click opened no menu (zig-out/smoke-e2e-viewer-kill-session-nomenu.png)";
+        };
         if (!app.waitVisualSettle(menu, 120, 5_000, 0.1, null)) return "Kill Session: context menu did not settle";
         const session_row = waitOcrWordCenter(allocator, app, menu, "Session", 10_000) orelse {
             viewerShot(allocator, app, menu, "kill-session-menu");
@@ -8562,6 +8588,7 @@ fn viewerWhy(expected: []const u8) []const u8 {
 fn viewerShot(allocator: std.mem.Allocator, app: *appdrive.App, win_id: u32, tag: [*:0]const u8) void {
     var path_buf: [256:0]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "zig-out/smoke-e2e-viewer-{s}.png", .{std.mem.span(tag)}, 0) catch return;
+    if (app.winById(win_id)) |w| std.debug.print("smoke-e2e: diag picture {d}, committed {d} ms ago; behind={}, lagging={}\n", .{ w.frames, clock.nowMs() - w.last_commit_ms, app.behind, app.lagging });
     const shot = app.screenshotPng(win_id, 1024, null, 0) catch return;
     defer allocator.free(shot.png);
     writePng(path, shot.png);
@@ -9511,6 +9538,9 @@ fn findRenameControlSocket(allocator: std.mem.Allocator, rt: []const u8, main_so
     while (c.readdir(dir)) |ent| {
         const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.*.d_name)));
         if (!std.mem.endsWith(u8, name, ".sock") or std.mem.eql(u8, name, "mux.sock")) continue;
+        // The engine helper serves whoever connects first, and ends when
+        // that one leaves: its window would find nobody.
+        if (std.mem.startsWith(u8, name, @import("ipc/server.zig").WEB_SOCKET_PREFIX)) continue;
         const candidate = std.fmt.bufPrintSentinel(out, "{s}/sketerm/{s}", .{ rt, name }, 0) catch continue;
         if (std.mem.eql(u8, candidate, main_sock)) continue;
         const probe = roundtrip(allocator, candidate, "{\"cmd\":\"list\"}\n") orelse continue;
@@ -11268,21 +11298,25 @@ fn filesBrowserBugsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [
     const h = @as(f64, @floatFromInt(win.h));
     app.pressKey(child.win, "a") catch return "files bugs: type-ahead failed";
     child.files.acted();
+    const none = child.files.undos();
     app.pressKey(child.win, "Delete") catch return "files bugs: Delete failed";
     if (!waitPathState(aaa, false, 15_000, app)) {
         viewerShot(allocator, app, child.win, "files-bugs-trash");
         return "files bugs: Delete did not trash the type-ahead row";
     }
-    // The operation summary lives in the transfers ring's tooltip.
+    // The operation summary lives in the transfers ring's tooltip. GTK gives
+    // one up that is on its way when any row of the window goes, so the
+    // listing has to be done with the operation.
+    if (!child.files.undoable(none, 15_000)) return "files bugs: the finished trash cannot be taken back";
     if (!transferSummary(allocator, app, &child, "Trashed 1 item"))
         return "files bugs: the transfers tooltip did not report the trash as a trash";
     say("files bugs: the tooltip read \"Trashed 1 item\" for a trash");
     // Undo brings it back; the two finished jobs are different kinds.
     app.pressKey(child.win, "ctrl+z") catch return "files bugs: ctrl+z failed";
     if (!waitPathState(aaa, true, 15_000, app)) return "files bugs: undo did not restore the trashed file";
+    if (!child.files.selects("AAAROW.txt", 10_000)) return "files bugs: the restored row was not selected";
     if (!transferSummary(allocator, app, &child, "2 operations finished"))
         return "files bugs: trash + restore did not read as two finished operations";
-    if (!child.files.selects("AAAROW.txt", 10_000)) return "files bugs: the restored row was not selected";
 
     // -- 3. Keep Both keeps the extension --
     // The restored row is selected: copy it, paste it into DEEPER twice;
@@ -11455,8 +11489,10 @@ fn filesBrowserBugsStage(allocator: std.mem.Allocator, app: *appdrive.App, rt: [
 
 /// Match both facts in one panel frame, allowing different OCR passes for the title and small text.
 fn waitFilesInfo(allocator: std.mem.Allocator, app: *appdrive.App, win: u32, region: appdrive.App.Region, first: []const u8, second: []const u8) bool {
-    const deadline = clock.nowMs() + 15_000;
-    while (clock.nowMs() < deadline) {
+    const deadline = clock.nowMs() + patience.wait(15_000);
+    // One round of readings can take longer than all of that.
+    var looks: u32 = 0;
+    while (looks < 2 or clock.nowMs() < deadline) : (looks += 1) {
         pumpRenameFor(app, 50);
         _ = app.drainLive(2_000);
         restForReading(app, win);
@@ -16625,7 +16661,7 @@ fn editorPaneCloseStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
 /// about 6% of the window, the typed text and the caret under 1%.
 fn closeAsks(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8, pane: u32) ?[]const u8 {
     const win = mainWin(app).id;
-    _ = app.waitVisualSettle(win, 120, 5_000, 0.1, null); // the typing has painted
+    calm(app); // the typing is drawn, and the question before this one gone
     var ref = app.frameRef(win, true) orelse return "pane close: no baseline frame";
     defer ref.deinit(allocator);
     var buf: [96]u8 = undefined;
@@ -16634,7 +16670,7 @@ fn closeAsks(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]co
     defer allocator.free(resp);
     if (std.mem.indexOf(u8, resp, "\"error_code\":\"conflict\"") == null) return "pane close: closing a dirty split editor was not refused";
     if (!changedSince(app, win, &ref, 15_000, 3, null)) return "pane close: no question appeared";
-    _ = app.waitVisualSettle(win, 120, 5_000, 0.1, null); // past its opening animation
+    calm(app); // past its opening animation
     return null;
 }
 
@@ -20025,7 +20061,7 @@ fn assistantRemoteStage(allocator: std.mem.Allocator, app: *appdrive.App, sock_p
 /// Whether the transfers button's tooltip says `text`.
 fn transferSummary(allocator: std.mem.Allocator, app: *appdrive.App, child: *const RenameFilesChild, text: []const u8) bool {
     const win = child.win;
-    _ = app.waitVisualSettle(win, 120, 5_000, 0.1, null);
+    child.files.acted();
     const button = child.files.control(.transfers, 5_000) orelse return false;
     _ = app.moveMouse(win, button.x, button.y) catch return false;
     const tip = waitPopup(app, true, 5_000) orelse {

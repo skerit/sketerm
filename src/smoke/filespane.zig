@@ -254,7 +254,11 @@ pub const FilesPane = struct {
         while (true) {
             if (self.report()) |rep| {
                 defer rep.deinit();
-                if (done(rep.value.listing, wanted)) return true;
+                if (done(rep.value.listing, wanted)) {
+                    // What it says is on screen as well, for a click or a reading.
+                    ctlsock.drawn(self.allocator, self.app, std.mem.sliceTo(&self.sock, 0));
+                    return true;
+                }
             }
             if (clock.nowMs() >= deadline) return false;
             self.pump(30);

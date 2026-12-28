@@ -571,6 +571,24 @@ pub fn ipcDispatchTrampoline(req: ipc_protocol.Request, out: *std.ArrayList(u8),
     };
 }
 
+const WindowFrames = struct { window: usize, frames: i64 };
+
+fn windowFrames(buf: []WindowFrames) []const WindowFrames {
+    const tops = c.gtk_window_get_toplevels();
+    var n: usize = 0;
+    var i: c.guint = 0;
+    while (c.g_list_model_get_item(tops, i)) |item| : (i += 1) {
+        defer c.g_object_unref(item);
+        const window: *c.GtkWidget = @ptrCast(@alignCast(item));
+        if (n == buf.len or c.gtk_widget_get_mapped(window) == 0) continue;
+        const frames = c.gtk_widget_get_frame_clock(window) orelse continue;
+        buf[n] = .{ .window = @intFromPtr(window), .frames = c.gdk_frame_clock_get_frame_counter(frames) };
+        n += 1;
+        c.gtk_widget_queue_draw(window);
+    }
+    return buf[0..n];
+}
+
 /// WINDOW RESOLUTION RULE for every command below. `self` is the
 /// window the socket's owner, the process, is asked in (`Window.any`),
 /// which is NOT always the window a request means:
@@ -963,6 +981,14 @@ pub fn ipcDispatch(self: *Window, req: ipc_protocol.Request, out: *std.ArrayList
             .viewport = c.gtk_widget_get_width(tab.scroller),
             .columns = buf[0..n],
         });
+    } else if (eql(u8, req.cmd, "painted")) {
+        // Verification hook for smoke rigs: how many frames each window has
+        // drawn. Each is asked for one more, so a number that went up says
+        // that whatever was changed before the question is laid out and drawn.
+        if (c.getenv("SKETERM_VERIFY_TREE") == null)
+            return ipc_protocol.writeErr(out, allocator, .unavailable, "frames are reported only under SKETERM_VERIFY_TREE");
+        var buf: [64]WindowFrames = undefined;
+        try ipc_protocol.writeOk(out, allocator, "painted", windowFrames(&buf));
     } else if (eql(u8, req.cmd, "browser-rows")) {
         // Verification hook for smoke rigs: scroll offset, keyboard
         // focus, selection and the visible rows of the addressed pane's

@@ -56,8 +56,49 @@ pub fn roundtrip(
 /// answers later is not in it: that needs a wait of its own.
 pub fn acted(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8) void {
     app.awaitIntentsApplied(patience.wait(5_000)) catch {};
-    // The first answer can come from the round of its main loop that reads the input.
-    for (0..2) |_| if (roundtrip(allocator, app, sock_path, "{\"cmd\":\"list\"}\n")) |reply| allocator.free(reply);
-    const drawn = clock.nowMs() + 50;
-    while (clock.nowMs() < drawn) _ = app.pumpOnce(10);
+    // The answer can come from the round of its main loop that reads the input.
+    if (roundtrip(allocator, app, sock_path, "{\"cmd\":\"list\"}\n")) |reply| allocator.free(reply);
+    drawn(allocator, app, sock_path);
 }
+
+/// Until each window of the GUI has drawn a frame that began after this call,
+/// and `app` has it. No pause says so: on a busy machine a frame takes a
+/// second, and a click before it goes to what was there before.
+pub fn drawn(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8) void {
+    var before = Painted.ask(allocator, app, sock_path) orelse return;
+    defer before.deinit();
+    if (before.value.painted.len == 0) {
+        // It does not say (no SKETERM_VERIFY_TREE), or has no window.
+        const until = clock.nowMs() + 50;
+        while (clock.nowMs() < until) _ = app.pumpOnce(10);
+        return;
+    }
+    const by = clock.nowMs() + patience.wait(5_000);
+    while (clock.nowMs() < by) {
+        _ = app.pumpOnce(5);
+        var now = Painted.ask(allocator, app, sock_path) orelse return;
+        defer now.deinit();
+        if (now.value.after(before.value)) break;
+    } else std.debug.print("smoke: a window drew nothing for {d} s\n", .{@divTrunc(patience.wait(5_000), 1000)});
+    // The daemon has the frame by now, or reads it in the round of the first question.
+    for (0..2) |_| app.awaitIntentsApplied(patience.wait(5_000)) catch return;
+    _ = app.drainLive(patience.wait(2_000));
+}
+
+const Painted = struct {
+    painted: []const struct { window: usize, frames: i64 } = &.{},
+
+    fn ask(allocator: std.mem.Allocator, app: *appdrive.App, sock_path: [:0]const u8) ?std.json.Parsed(Painted) {
+        const reply = roundtrip(allocator, app, sock_path, "{\"cmd\":\"painted\"}\n") orelse return null;
+        defer allocator.free(reply);
+        return std.json.parseFromSlice(Painted, allocator, reply, .{ .ignore_unknown_fields = true }) catch null;
+    }
+
+    /// A window that is gone, or came in the meantime, holds nothing up.
+    fn after(self: Painted, before: Painted) bool {
+        for (self.painted) |now| for (before.painted) |was| {
+            if (now.window == was.window and now.frames <= was.frames) return false;
+        };
+        return true;
+    }
+};

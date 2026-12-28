@@ -242,18 +242,13 @@ pub const Rig = struct {
     }
 
     /// Click the "+" under the last row of the tree sidebar, and wait for
-    /// its blank page among `n`. It is the lowest thing there: what is
-    /// below it does nothing, so the clicks go up from there.
+    /// its blank page among `n`. It is the lowest thing there.
     fn plus(self: *Rig, n: usize) ?Row {
+        ctlsock.acted(self.arena.allocator(), self.app, self.sock);
         const win = self.app.winById(self.win) orelse return null;
-        const shadow = @max(@divTrunc(win.w - win.geo_w, 2), 0);
-        const x: usize = @intCast(shadow + 120);
-        var y: usize = lowestMark(win, x) orelse return null;
-        while (y > 60 and self.rows().len < n) : (y -= 10) {
-            self.app.clickEx(self.win, @floatFromInt(x), @floatFromInt(y), 1, 100, 1) catch return null;
-            const came = clock.nowMs() + 400;
-            while (self.rows().len < n and clock.nowMs() < came) self.pump(25);
-        }
+        const x: usize = @intCast(@max(@divTrunc(win.w - win.geo_w, 2), 0) + 120);
+        const y = lowestMark(win, x) orelse return null;
+        self.app.clickEx(self.win, @floatFromInt(x), @floatFromInt(y), 1, 100, 1) catch return null;
         return self.wait(n, "", 0);
     }
 
@@ -302,6 +297,8 @@ pub const Rig = struct {
     }
 
     pub fn clickAt(self: *Rig, across: i32, down: i32, button: u32) void {
+        // Where the page is that was shown last, once it is drawn.
+        ctlsock.acted(self.arena.allocator(), self.app, self.sock);
         const win = self.app.winById(self.win) orelse return;
         const x: f64 = @floatFromInt(@divTrunc(win.w * across, 100));
         const y: f64 = @floatFromInt(@divTrunc(win.h * down, 100));
