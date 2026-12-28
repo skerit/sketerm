@@ -1118,16 +1118,31 @@ fn facts(allocator: std.mem.Allocator, sock: []const u8, _: [*:0]const u8) void 
 /// real wl-clipboard apps: what an attach asks for (the hub's path, the
 /// lease, the paste byte) rides the append-only handoff to the worker.
 fn display(allocator: std.mem.Allocator, sock: []const u8, _: [*:0]const u8) void {
+    const shell = shellBeside(allocator, sock);
+    defer shell.deinit();
     @import("smoke_display.zig").run(allocator, sock);
     @import("smoke_paste.zig").run(allocator, sock);
+    shell.expect("echo a$((40 + 2))z\n", "a42z", "a shell does not answer after the display sessions of its daemon");
 }
 
 /// Correlated native-panel relay + panel-only attach isolation, and UDP
 /// connection tickets: an attached client's is minted by the worker, whose
 /// Daemon has an empty sock_path and must aim the listener via `broker_sock`.
 fn panel(allocator: std.mem.Allocator, sock: []const u8, _: [*:0]const u8) void {
+    const shell = shellBeside(allocator, sock);
+    defer shell.deinit();
     @import("smoke_panel_relay.zig").run(allocator, sock);
     @import("smoke_ticket.zig").run(allocator, sock);
+    shell.expect("echo a$((40 + 2))z\n", "a42z", "a shell does not answer after the panel sessions of its daemon");
+}
+
+/// A shell on the same daemon, attached all along: what the sessions of a
+/// part do must not reach it.
+fn shellBeside(allocator: std.mem.Allocator, sock: []const u8) *muxrig.Viewer(RIG) {
+    muxrig.once(RIG, allocator, sock, .spawn, .{ .name = "beside", .argv = [_][]const u8{"/bin/sh"}, .rows = @as(u16, 10), .cols = @as(u16, 60) }, .ok, "the shell beside");
+    const shell = muxrig.Viewer(RIG).attach(allocator, sock, "beside");
+    shell.expect("echo a$((20 + 1))z\n", "a21z", "the shell beside does not answer");
+    return shell;
 }
 
 /// Peer messaging between real MCP servers.
