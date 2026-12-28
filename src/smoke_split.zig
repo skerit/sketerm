@@ -28,8 +28,11 @@ const TOLERANCE = 6;
 const W = 1400;
 const H = 800;
 
+const PARTS = rig.Parts("split", &.{ .{ "DRAG", drags }, .{ "RESIZE", resized } });
+pub const SUITE = PARTS.suite;
+
 pub fn main(init: std.process.Init.Minimal) !u8 {
-    return rig.main(init, "split", run);
+    return rig.mainOf(init, PARTS);
 }
 
 const Title = struct { id: u32, x: f64, y: f64, menu_x: f64, menu_y: f64 };
@@ -61,18 +64,19 @@ fn checkSplit(want: f32, label: []const u8) !void {
 }
 
 /// An interactive-style resize: `step`-px configures down to `low` and back,
-/// letting the GUI lay out each one.
+/// about as fast as a hand's come. What the divider loses to rounding in one
+/// step adds up over a hundred of them.
 fn resizeRun(low: i32, step: i32) !void {
     var w: i32 = W;
     while (w > low) {
         w = @max(low, w - step);
         try rig.app.resizeWindow(rig.win, w, H);
-        rig.pump(30);
+        rig.pump(20);
     }
     while (w < W) {
         w = @min(W, w + step);
         try rig.app.resizeWindow(rig.win, w, H);
-        rig.pump(30);
+        rig.pump(20);
     }
 }
 
@@ -131,7 +135,8 @@ fn splitFromMainMenu() !u32 {
     return rig.fail("the menu's row did nothing", .{});
 }
 
-fn run() !void {
+/// The program at scale 1.3, with an even split. @return the pane beside pane 1.
+fn begin() !u32 {
     _ = try rig.file("sketerm/config.conf", "show_titlebar = true\n");
     try rig.open("1600x1000");
     try rig.start(.{});
@@ -145,20 +150,28 @@ fn run() !void {
     rig.settle();
     rig.say("GUI up: window buffer {d}x{d}, buffer scale {d}", .{ window.w, window.h, window.scale });
 
-    // ── 1. split a terminal pane: an even split ───────────────────
     const second = try splitFromMainMenu();
     try checkSplit(0.5, "after split");
     rig.shot("1-split", .{});
-    try typeAfterMainMenu();
+    return second;
+}
 
-    // ── 2. interactive-style resizes keep it even ─────────────────
-    for ([_]i32{ 7, 3, 13 }) |step| {
-        try resizeRun(800, step);
+/// Interactive-style resizes keep an even split even.
+fn resized() !void {
+    _ = try begin();
+    try typeAfterMainMenu();
+    for ([_][2]i32{ .{ 800, 7 }, .{ W - 200, 3 }, .{ 800, 13 } }) |run_of| {
+        const low, const step = run_of;
+        try resizeRun(low, step);
         try checkSplit(0.5, try std.fmt.allocPrint(rig.arena, "after a {d}-px resize run", .{step}));
     }
     rig.shot("2-resized", .{});
+    rig.say("PASS: an even split stays even through resizes at scale 1.3", .{});
+}
 
-    // ── 3. a drag becomes the new fraction and survives resizes ───
+/// A drag becomes the new fraction and survives resizes, and file views come back from a squeeze.
+fn drags() !void {
+    const second = try begin();
     const g = try geometry();
     try rig.app.drag(rig.win, g.handle_x, g.handle_y, g.handle_x - 300, g.handle_y, 1);
     rig.settle();
@@ -175,7 +188,7 @@ fn run() !void {
     rig.shot("3-dragged", .{});
     const even = (try geometry()).ratio;
 
-    // ── 4. two file views squeezed below their minimums and back ──
+    // Two file views squeezed below their minimums and back.
     for ([_]u32{ 1, second }) |pane| try rig.tell(.{ .cmd = "browser-here", .pane = pane });
     try checkSplit(even, "two file views");
     rig.shot("4-files", .{});
@@ -195,7 +208,7 @@ fn run() !void {
     if (left.id != 1 or right.id != second or left.x >= before.handle_x or right.x <= before.handle_x)
         return rig.fail("unexpected title positions before drag: left {d}, right {d}", .{ left.id, right.id });
     try rig.app.drag(rig.win, left.x, left.y, right.x, right.y, 1);
-    wait = rig.within(5_000);
+    var wait = rig.within(5_000);
     const moved = while (wait.more()) {
         const after = try geometry();
         const title = after.titles[0] orelse continue;
@@ -219,5 +232,5 @@ fn run() !void {
     } else return rig.fail("drag/close left the wrong panes: {s}", .{rig.answer});
     rig.shot("6-closed", .{});
     rig.say("title drag and non-terminal hamburger closed the intended pane", .{});
-    rig.say("PASS: splits hold their fraction through resizes, a drag and a squeeze at scale 1.3", .{});
+    rig.say("PASS: a split holds its fraction through a drag, resizes and a squeeze at scale 1.3", .{});
 }
