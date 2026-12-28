@@ -62,7 +62,7 @@ class Map(unittest.TestCase):
         subprocess.run(["git", "init", "-q", self.root], check=True)
         self.map = self.root / ".git/map.json"
         self.map.write_text(json.dumps(dict(
-            names=PARTS, programs=[[], [], [], [], ["sketerm-webengin"]], hashes=round_map.hashes(), others=round_map.others(),
+            names=PARTS, programs=[[], [], [], [], [round_map.ENGINE]], hashes=round_map.hashes(), others=round_map.others(),
             code={"a.zig": ["one", "three", "two"], "other.zig": ["other"], "uses.zig": ["uses", "not"]},
             ran={k: [PARTS.index(p) for p in who] for k, who in RAN["src"].items()})))
 

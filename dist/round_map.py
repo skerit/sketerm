@@ -9,6 +9,7 @@ import collections, glob, hashlib, importlib.util, json, os, re, subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+ENGINE = "sketerm-webengine"[:15]  # as the kernel names a process
 FN = re.compile(r"(\s*)(?:pub |export |inline |noinline |extern \"c\" |extern )*fn (@\"[^\"]*\"|\w+)\(")
 IMPORT = re.compile(r'(?:const (@"[^"]+"|\w+)(?:: type)? = )?@import\("([^"]+\.zig)"\)')
 
@@ -124,7 +125,8 @@ def write(out, programs_of, seconds, to):
             part_lines[part] |= lines & good
             for r in lines:
                 ran[keys[r]].add(part)
-    names = sorted(programs_of)
+    measured = set().union(*ran.values())
+    names = sorted(n for n in programs_of if n in measured)  # whoever hides the library from its programs always runs
     number = {n: i for i, n in enumerate(names)}
     data = dict(names=names, programs=[programs_of[n] for n in names], hashes=hashes(), others=others(),
                 code={p: sorted(f) for p, f in has_code.items()},
@@ -235,7 +237,7 @@ class Change:
         if part not in self.map["names"]:
             return True  # nobody has seen what it runs
         i = self.map["names"].index(part)
-        if "sketerm-webengin" in self.map["programs"][i] or part.startswith("unit-web"):
+        if ENGINE in self.map["programs"][i] or part.startswith("unit-web"):
             if "helper" in self.prefixes or self.below("webengine.zig"):
                 return True
         return i in self.parts

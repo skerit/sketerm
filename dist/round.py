@@ -6,7 +6,7 @@
     dist/round.py --changed    only what the change can touch (dist/round_map.py)
     dist/round.py e2e/FILES mcp   the parts whose names begin so
     dist/round.py --map        everything, writing the map for --changed and a coverage report
-    dist/round.py --list       the names, with the seconds and cores of last time
+    dist/round.py --list       the names, with the seconds and cores of last time (and --changed: only those)
 
 One `zig build round-build` makes every program; a part starts as soon as its
 programs are there, the one that took longest last time first, while there is
@@ -19,6 +19,9 @@ import argparse, contextlib, dataclasses, fcntl, glob, json, os, re, resource, s
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import round_map
+
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "zig-out/round"
 BIN = ROOT / "zig-out/dev-bin"
@@ -89,6 +92,7 @@ class Part:
         self.process = self.group = self.started = None
         self.cpu = self.peak = 0
         self.programs, self.folders, self.seen = set(), set(), set()
+        self.hidden = False  # it started a program of ours without the coverage library
         self.killed = ""
 
     @property
@@ -255,8 +259,10 @@ def look_into(part):
             if (pid, name) not in part.seen:
                 part.seen.add((pid, name))
                 part.programs.add(name)
-                for of in "environ", "cmdline":
-                    part.folders.update(re.findall(r"(/tmp/(?:sk|w[a-z]-)[^/\0:=]+)/", open(f"/proc/{pid}/{of}", errors="replace").read()))
+                env, args = (open(f"/proc/{pid}/{of}", errors="replace").read() for of in ("environ", "cmdline"))
+                part.folders.update(re.findall(r"(/tmp/(?:sk|w[a-z]-)[^/\0:=]+)/", env + args))
+                if name in ("sketerm", "sketerm-mux", "sketerm-mcp") and args and "COVERAGE_PART=" not in env:
+                    part.hidden = True
 
 
 def left_behind(part):
@@ -346,7 +352,7 @@ class Round:
             if self.options.map:
                 p.needs.add("coverage")
             p.took = self.times.get(p.name)
-            if "sketerm-webengin" in p.expected("programs", ()) and "helper" not in p.kinds:
+            if round_map.ENGINE in p.expected("programs", ()) and "helper" not in p.kinds:
                 p.kinds.append("helper")
             if self.wanted(p):
                 self.waiting.append(p)
@@ -427,7 +433,7 @@ class Round:
         if self.options.map and part is not self.build and not part.name.startswith("zig16"):
             env |= {"LD_PRELOAD": str(BIN / "libcoverage.so"), "COVERAGE_SRC": str(ROOT / "src") + "/", "COVERAGE_OUT": str(COVERAGE),
                     "COVERAGE_OF": ":".join(["sketerm", "sketerm-mux", "sketerm-mcp", "sketerm-lsp-stub", "unit-tests", *RIGS]),
-                    "SKETERM_SMOKE_PART": part.name.replace("/", "~")}
+                    "COVERAGE_PART": part.name.replace("/", "~")}
         with open(part.log, "wb") as log:
             part.process = subprocess.Popen(part.argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                             preexec_fn=child, start_new_session=True)
@@ -568,16 +574,20 @@ class Round:
         if late:
             for p in cut + self.waiting:
                 self.failed[p.name] = "not finished in time" if p in cut else "not started in time"
-        MEMORY.mkdir(parents=True, exist_ok=True)
+        if not (late or self.options.rest or self.options.parts or self.options.changed or "build" in self.failed):
+            here = {p.name for p in self.finished}
+            self.times = {name: t for name, t in self.times.items() if name in here}  # parts that are gone
         (MEMORY / "times.json").write_text(json.dumps(self.times, indent=0, sort_keys=True))
         code = self.report(late)
         if self.options.map and not self.options.parts:
             if self.failed:
-                say("round: no map: a part that failed has not run everything it runs")
-            else:
-                import round_map
-                round_map.write(str(COVERAGE), {p.name: sorted(p.programs) for p in self.finished},
-                                {p.name: round(p.seconds) for p in self.finished}, MEMORY / "map.json")
+                say("round: the map does not know the parts that failed, so --changed always runs them")
+            hidden = sorted(p.name for p in self.finished if p.hidden)
+            if hidden:
+                say(f"round: {len(hidden)} parts keep coverage from some of their programs, so --changed always runs them: {', '.join(hidden)}")
+            known = [p for p in self.finished if p.name not in self.failed and not p.hidden]
+            round_map.write(str(COVERAGE), {p.name: sorted(p.programs) for p in known},
+                            {p.name: round(p.seconds) for p in self.finished}, MEMORY / "map.json")
         return code
 
     def report(self, late):
@@ -612,7 +622,6 @@ def change():
     if not (MEMORY / "map.json").exists():
         say("round: no map yet (dist/round.py --map makes one), so everything runs")
         return None
-    import round_map
     found = round_map.Change(MEMORY / "map.json")
     say(f"round: {found.what()}")
     return found
@@ -701,6 +710,9 @@ def main():
     check_rigs_are_all_here()
     if options.list:
         times = json.loads((MEMORY / "times.json").read_text())
+        found = change() if options.changed else None
+        if found:
+            times = {name: t for name, t in times.items() if name in found.map["names"] and found.touches(name)}
         for name, t in sorted(times.items(), key=lambda x: -x[1]["seconds"]):
             print(f"{name:52}{t['seconds']:6.0f} s{t['cores']:6.1f} cores{t['megabytes']:7} MB")
         return 0

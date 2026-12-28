@@ -13,7 +13,7 @@
 //                   here, and PART/P.hits (one byte per row)
 //   COVERAGE_TESTS  also give each unit test its own marks: P.tests names the
 //                   tests by row, P.marks has {row, ms, count, rows...} for each
-//   SKETERM_SMOKE_PART  PART, else "all"
+//   COVERAGE_PART   PART, else what SKETERM_SMOKE_PART says, else "all"
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <elf.h>
@@ -303,7 +303,8 @@ static void *openFile(const char *path, int flags, size_t *size, int prot, int h
 
 __attribute__((constructor)) static void start(void) {
     realNames();
-    const char *of = getenv("COVERAGE_OF"), *src = getenv("COVERAGE_SRC"), *out = getenv("COVERAGE_OUT"), *part = getenv("SKETERM_SMOKE_PART");
+    const char *of = getenv("COVERAGE_OF"), *src = getenv("COVERAGE_SRC"), *out = getenv("COVERAGE_OUT"), *part = getenv("COVERAGE_PART");
+    if (!part) part = getenv("SKETERM_SMOKE_PART"); // which a rig may keep from its programs
     char exe[4096], stem[4200], path[4400];
     ssize_t l = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (!of || !src || !out || l <= 0) return;
